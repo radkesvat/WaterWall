@@ -260,8 +260,8 @@ The bridge stays in the path to parse packets and track the active source.
 - when every active line is paused, return packets are dropped rather than queued into an unbounded global buffer
 - resume makes the line selectable again, which restores its previous rendezvous winners
 
-A selected return held behind a blocked receiver keeps its original
-route. It must still match the active source generation when the receiver
+A return packet waiting behind a blocked receiver stays on the selected
+carrier. It must still match the active source generation when the receiver
 opens. Finish or Abort cancels the writer and parser for that carrier.
 Sensitive-mode Pong replies may cross an advisory hold without making the line
 eligible for ordinary return traffic.
@@ -300,18 +300,20 @@ fewer than 1,500 logical bytes when it needs more input. Oversized backing stora
 for that suffix is compacted; its allocation allowance is the larger of 128 KiB
 and one best-fit allocation for the suffix with the required padding.
 
-Large batches pause the stream reader while decoding continues on its own
-worker. A deferred batch may hold up to 16 MiB of logical bytes and 16 MiB
-of storage, including one extracted packet and its routing data. Additional
-reads wait in order. Those reads share 128 KiB of logical bytes and 2 MiB
-of storage, including the active nested read. Empty input retains nothing.
-Exceeding either limit closes only the affected carrier.
+A deferred batch may hold up to 16 MiB of data and 16 MiB of storage,
+including one extracted packet. Empty input retains nothing.
+While waiting to recheck a packet's source, the busy parser can admit
+more reads. Its private queue allows 128 KiB of data and 2 MiB of storage,
+including a queued read that has become active. Exceeding a parser limit
+closes only this carrier.
 
-A paused UDP listener drops arriving datagrams. For UDP sources, the bridge
-can therefore queue several small reads before it pauses the reader. It
-holds the reader at 64 KiB of queued input or 1 MiB of storage. Large active
-batches can still pause reads immediately. Other sources pause on the
-first queued read. The reader resumes when the parser drains.
+A paused UDP listener drops arriving datagrams. To allow short bursts,
+the bridge pauses an exact UDP source when the private queue reaches
+64 KiB of data or 1 MiB of storage. Other sources pause on the first
+queued read. A large active batch can pause any source immediately.
+While the reader gate is closed, later reads wait in WaterWall under
+the carrier's normal queue budget. After the batch drains, queued reads
+can complete a partial packet before the reader resumes.
 
 Each selected carrier can queue up to 2 MiB of return packet data and 8 MiB
 of buffer storage. The worker drops excess packets and rechecks ownership

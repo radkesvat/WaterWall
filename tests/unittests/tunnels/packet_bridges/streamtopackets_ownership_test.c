@@ -73,7 +73,7 @@ static line_t  *g_last_prev_line;
 static wid_t    g_last_prev_wid;
 static uint32_t g_prev_payload_count;
 static uint16_t g_last_prev_checksum;
-static uint16_t g_last_prev_port;
+static uint16_t g_last_packet_dest_port;
 static bool     g_last_prev_checksum_requested;
 static uint16_t g_last_prev_header_residual;
 static bool     g_last_prev_was_pong;
@@ -97,7 +97,7 @@ static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     discard    t;
     const bool is_pong             = streamtopacketsFrameMatchesFillByte(buf, kSensitivePongByte);
     g_last_prev_line               = l;
-    g_last_prev_port               = l->routing_context.peer_source_port;
+    g_last_packet_dest_port        = sbufGetLength(buf) >= 24 ? GET_BE16(sbufGetRawPtr(buf) + 22) : 0;
     g_last_prev_wid                = getCurrentWorkerWID();
     g_last_prev_was_pong           = is_pong;
     g_last_prev_checksum_requested = sbufGetRecalculateChecksum(buf);
@@ -133,7 +133,7 @@ static void resetObservations(void)
     g_last_next_source             = 0;
     g_next_payload_count           = 0;
     g_last_prev_line               = NULL;
-    g_last_prev_port               = 0;
+    g_last_packet_dest_port        = 0;
     g_last_prev_wid                = kInvalidWID;
     g_prev_payload_count           = 0;
     g_last_prev_checksum           = 0;
@@ -635,9 +635,9 @@ static void caseOversizedPacketConsumesChecksumRequest(void)
     tosRequireNoProcessApiCall();
 }
 
-static void caseDelayedReturnPressureRoutesAndClose(void)
+static void caseDelayedReturnPressureAndClose(void)
 {
-    twfSetCase("selected writes retain their return route and respect later Pause and retirement");
+    twfSetCase("selected writes retain their carrier and respect later Pause and retirement");
     tosResetProcessApi(true);
     fixtureSetup();
     line_t *carrier = lineCreateOnWorker(0);
@@ -660,36 +660,33 @@ static void caseDelayedReturnPressureRoutesAndClose(void)
                "an earlier selection ignored current pressure");
     tunnelReleaseDownstreamInput(g_fixture.prev, carrier);
 
-    carrier->routing_context.peer_source_port = 5000;
     for (unsigned i = 0; i < 2; ++i)
     {
-        feedReturnPacket(0xC0000201U, 443, 0x0A000001U, i == 0 ? local : foreign);
-        carrier->routing_context.peer_source_port++;
+        const uint16_t port = i == 0 ? local : foreign;
+        feedReturnPacket(0xC0000201U, 443, 0x0A000001U, port);
         pumpAllWorkers();
-        twfRequire(g_prev_payload_count == i + 1 && g_last_prev_port == 31999 &&
-                       carrier->routing_context.peer_source_port == 5001 + i,
-                   "the selected write lost its immutable UDP route or leaked it into live state");
+        twfRequire(g_prev_payload_count == i + 1 && g_last_prev_line == carrier && g_last_packet_dest_port == port,
+                   "the selected write lost its carrier or the packet endpoint");
     }
 
     streamtopackets_tstate_t *ts = tunnelGetState(g_fixture.s2p);
     ts->sensitive_mode           = true;
     tunnelHoldDownstreamInput(g_fixture.prev, carrier);
-    // Let the reader gate park the Ping before parser admission. The
-    // datagram route must survive both that WW queue and the Pong wait.
+    // Let the reader gate park the Ping before parser admission.
     for (unsigned i = 0; i < 2; ++i)
         feedPacket(carrier, 0x0A000001U, local, 0xC0000201U, 443);
     twfRequire(tunnelInputGated(g_fixture.s2p, carrier, true), "loaded carrier reader did not gate the next input");
     feedHeartbeat(carrier, kSensitivePingByte);
     twfRequire(linePayloadParked(carrier, true), "the Ping reached the parser before earlier reads drained");
-    carrier->routing_context.peer_source_port = 6000;
     pumpAllWorkers();
     twfRequire(! tunnelPayloadPending(carrier, false) && ! wloopDeferPending(&ls->read_input.wake) &&
                    ls->read_input.ready != NULL,
                "Pong left the parser or polled a blocked carrier");
     tunnelReleaseDownstreamInput(g_fixture.prev, carrier);
     pumpAllWorkers();
-    twfRequire(g_last_prev_was_pong && g_last_prev_port == 5002 && carrier->routing_context.peer_source_port == 6000,
-               "a delayed heartbeat did not reply on its input route");
+    twfRequire(g_last_prev_was_pong && g_last_prev_line == carrier &&
+                   carrier->routing_context.peer_source_port == 31999,
+               "a delayed heartbeat did not reply on its input carrier");
 
     resetObservations();
     lineRef(carrier);
@@ -2025,7 +2022,7 @@ int main(void)
     casePacketFinishAborts();
     caseDestroyAcceptsAnEmptyRegistry();
     caseDestroyRejectsResidualBorrowedRegistryLine();
-    caseDelayedReturnPressureRoutesAndClose();
+    caseDelayedReturnPressureAndClose();
     casePingBehindReturn(kEofBeforeReturn);
     casePingBehindReturn(kCloseBlockedReturn);
     casePingBehindReturn(kReleaseBlockedReturn);

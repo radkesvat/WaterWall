@@ -38,7 +38,8 @@ static void pqFillWriters(pq_fixture_t *f, size_t first, size_t second)
             twfRequire(! pqHeld(b), "a below-threshold writer acquired a hold");
     }
     muxTestSettle();
-    twfRequire(! pqDeliveries && muxOutputCharge(pqOutput(f)) == first + second,
+    twfRequire(! pqDeliveries &&
+                   muxOutputCharge(pqOutput(f)) == pqFrameCharge(first) + (second ? pqFrameCharge(second) : 0),
                "independent writers failed to seed exact storage charges");
 }
 
@@ -47,9 +48,9 @@ static void caseWriterShortage(bool below_resume, bool established, bool close_s
     twfSetCase("a blocked writer retries at exact fit even below the aggregate release threshold");
     pq_fixture_t f;
     pqSetup(&f);
-    pqWriterLimits(&f, 8192, 7168, 4096);
-    const size_t residual = below_resume ? 2048 : 5120;
-    const size_t required = 8192 - residual;
+    const uint32_t residual = pqFrameCharge(below_resume ? 2048 : 5120);
+    const uint32_t required = pqFrameCharge(below_resume ? 6144 : 3072);
+    pqWriterLimits(&f, residual + required, 7168, 4096);
     pqFillWriters(&f, 1024, residual);
     twfRequire(! pqHeld(f.child_l), "the paused carrier throttled an idle writer below high water");
     pq_state_t *child           = lineGetState(f.child_l, f.mux);
@@ -63,7 +64,7 @@ static void caseWriterShortage(bool below_resume, bool established, bool close_s
     twfRequire(! grant.commits && ! grant.settlements && ! pqDeliveries && child->writer && pqHeld(f.child_l) &&
                    child->child_flow.capacity_paused && ! child->child_flow.parent_write_paused &&
                    child->open_frame_submitted == established && ! pqOutput(&f)->sources_throttled &&
-                   muxOutputCharge(pqOutput(&f)) == 1024 + residual &&
+                   muxOutputCharge(pqOutput(&f)) == pqFrameCharge(1024) + residual &&
                    lineQueuedCost(f.child_l, ! kReceiveUp).charge == required &&
                    linePayloadParked(f.child_l, ! kReceiveUp) && ! tunnelDispatchHasRunnableEntries(f.child_l),
                "temporary shortage failed to park only the writer whose batch did not fit");
@@ -82,8 +83,9 @@ static void caseWriterShortage(bool below_resume, bool established, bool close_s
     if (! close_source)
     {
         twfRequire(pqDeliveries == 1 && grant.commits == 1 && grant.settlements == 1 && grant.delivered && marker &&
-                       ! child->writer && child->open_frame_submitted && muxOutputCharge(pqOutput(&f)) == 8192 &&
-                       pqOutput(&f)->sources_throttled && ! lineQueuedCost(f.child_l, ! kReceiveUp).charge,
+                       ! child->writer && child->open_frame_submitted &&
+                       muxOutputCharge(pqOutput(&f)) == residual + required && pqOutput(&f)->sources_throttled &&
+                       ! lineQueuedCost(f.child_l, ! kReceiveUp).charge,
                    "the first pop failed to admit exactly one whole writer turn");
         pqReleaseParent(&f);
     }
@@ -185,7 +187,8 @@ static void caseGrantPassesTurn(bool reject)
     bool        first = false, second = false;
     twfRequire(pqWriteGranted(&f, f.child_l, pqChargedBuffer(3072), &older, &first) == kTunnelPayloadQueued &&
                    pqWriteGranted(&f, young, pqChargedBuffer(512), &later, &second) == kTunnelPayloadQueued && first &&
-                   second && ! older.commits && ! later.commits && muxOutputCharge(pqOutput(&f)) == 6144,
+                   second && ! older.commits && ! later.commits &&
+                   muxOutputCharge(pqOutput(&f)) == pqFrameCharge(1024) + pqFrameCharge(5120),
                "a younger fitting writer jumped a pending turn");
     if (! reject)
     {
@@ -201,7 +204,8 @@ static void caseGrantPassesTurn(bool reject)
     muxTestSettle();
     twfRequire(older.commits == (unsigned) reject && older.settlements == (unsigned) reject && ! older.delivered &&
                    later.commits == 1 && later.settlements == 1 && later.delivered &&
-                   muxOutputCharge(pqOutput(&f)) == (reject ? 5632U : 6656U),
+                   muxOutputCharge(pqOutput(&f)) ==
+                       pqFrameCharge(5120) + pqFrameCharge(512) + (reject ? 0 : pqFrameCharge(1024)),
                "the eligible successor waited for unrelated capacity");
     pqReleaseParent(&f);
     if (! reject)
@@ -355,7 +359,7 @@ static void caseWriterCancellation(pq_wait_end_t end, bool controls)
     pqWriterLimits(&f, 32768, 24576, 0);
     pqFillWriters(&f, 16384, 0);
     buffer_budget_t input;
-    const size_t    cost = 17024;
+    const size_t    cost = pqFrameCharge(17024);
     if (end == kCancelInputOverflow)
     {
         bufferbudgetInit(&input, (buffer_budget_cost_t) {SIZE_MAX, cost});
@@ -403,7 +407,7 @@ static void caseImpossibleEmptyPair(void)
     mux_encoding_t geometry;
     twfRequire(muxMeasureEncoding(f.env.pool, NULL, true, &geometry) == kMuxEncodeSuccess,
                "failed to size an empty connection");
-    const uint32_t limit = (uint32_t) (geometry.charge + tunnelPayloadRecordCharge(f.mux, f.parent_l, true) - 1);
+    const uint32_t limit = (uint32_t) (geometry.charge + tunnelQueuedEventSize() - 1);
     pqWriterLimits(&f, limit, limit - 1, 0);
     pqFinish(f.mux, f.child_l);
     muxTestSettle();
@@ -418,7 +422,7 @@ static void caseDeferredEmptyPair(pq_wait_end_t end)
     twfSetCase("an empty connection keeps one deferred Open and Close under its original deadline");
     pq_fixture_t f;
     pqSetup(&f);
-    pqWriterLimits(&f, 8192, 7168, 0);
+    pqWriterLimits(&f, pqFrameCharge(8192), 7168, 0);
     pqFillWriters(&f, 8192, 0);
     pq_state_t *child  = lineGetState(f.child_l, f.mux);
     pq_state_t *parent = child->parent;
@@ -428,7 +432,7 @@ static void caseDeferredEmptyPair(pq_wait_end_t end)
     twfRequire(deadline && tunnelFinishIsDeferred(f.mux, f.child_l) && child->writer && ! child->open_frame_submitted &&
                    parent->parent_state->writer_head == child->writer &&
                    parent->parent_state->writer_tail == child->writer && ! pqDeliveries &&
-                   muxOutputCharge(pqOutput(&f)) == 8192U,
+                   muxOutputCharge(pqOutput(&f)) == pqFrameCharge(8192),
                "a blocked empty pair did not preserve the CID and its single obligation");
     twfRequire(wloopProcessEvents(f.env.loop, 0) == 0 && ! pqDeliveries && f.child_l->close_deadline_ms == deadline,
                "a waiting empty pair polled or refreshed the deadline");
@@ -577,9 +581,9 @@ static void caseDelayedBatch(bool missing_record, bool splice)
     twfRequire(muxMeasureEncoding(f.env.pool, input, ! kReceiveUp, &geometry) == kMuxEncodeSuccess &&
                    geometry.slots == 2,
                "failed to size the two-piece writer");
-    const size_t   record = tunnelPayloadRecordCharge(f.mux, f.parent_l, ! kReceiveUp);
+    const size_t   record = tunnelQueuedEventSize();
     const size_t   batch  = geometry.charge + geometry.slots * record;
-    const uint32_t limit  = (uint32_t) (batch + kPrevious - (missing_record ? record : 1));
+    const uint32_t limit  = (uint32_t) (batch + pqFrameCharge(kPrevious) - (missing_record ? record : 1));
     pqWriterLimits(&f, limit, limit - 1, 0);
     pqFillWriters(&f, kPrevious, 0);
     mux_parent_output_t *output = pqOutput(&f);
@@ -588,8 +592,8 @@ static void caseDelayedBatch(bool missing_record, bool splice)
     bool         marker = false;
     twfRequire(pqWriteGranted(&f, f.child_l, input, &grant, &marker) == kTunnelPayloadQueued && marker &&
                    ! grant.commits && ! grant.settlements && ! pqDeliveries && muxOutputCount(output) == 1 &&
-                   muxOutputCharge(output) == kPrevious && lineQueuedCost(f.child_l, ! kReceiveUp).charge == cost &&
-                   linePayloadParked(f.child_l, ! kReceiveUp),
+                   muxOutputCharge(output) == pqFrameCharge(kPrevious) &&
+                   lineQueuedCost(f.child_l, ! kReceiveUp).charge == cost && linePayloadParked(f.child_l, ! kReceiveUp),
                "the blocked batch consumed a grant or published a prefix");
     pqPauseAt = 1;
     pqReleaseParent(&f);
@@ -698,8 +702,8 @@ static void caseWriterRecheck(bool throttle)
                         : "a refill before entry makes the selected turn wait again without losing priority");
     pq_fixture_t f;
     pqSetup(&f);
-    const uint32_t after = 5120 + (uint32_t) (pooledBufferCharge(f.env.pool, true) +
-                                              tunnelPayloadRecordCharge(f.mux, f.parent_l, ! kReceiveUp));
+    const uint32_t after =
+        pqFrameCharge(5120) + (uint32_t) (pooledBufferCharge(f.env.pool, true) + tunnelQueuedEventSize());
     pqWriterLimits(&f, 8192, throttle ? after : 7168, 4096);
     pqFillWriters(&f, 1024, 5120);
     pq_state_t *parent = lineGetState(f.parent_l, f.mux);
@@ -738,7 +742,7 @@ static void caseCapacityAfterControl(void)
     twfSetCase("a control crossing high water without a held producer still wakes a waiting writer");
     pq_fixture_t f;
     pqSetup(&f);
-    pqWriterLimits(&f, 32768, 16385, 0);
+    pqWriterLimits(&f, 32768, pqFrameCharge(16384) + 1, 0);
     pqFillWriters(&f, 16384, 0);
     pq_state_t *parent  = lineGetState(f.parent_l, f.mux);
     line_t     *control = pqSibling(&f, parent, 102);

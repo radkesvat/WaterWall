@@ -1,9 +1,5 @@
 #include "internal.h"
 
-#include "net/datagram_peer.h"
-
-static_assert(kSocks5ServerUdpHeaderMaxLen >= sizeof(datagram_peer_t), "UDP reply reservation must fit the peer");
-
 static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, socks5server_lstate_t *client_ls,
                                  socks5server_remote_key_t *lookup)
 {
@@ -28,7 +24,6 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, socks5server_lst
     lineCopyIngressContext(remote_l, client_l);
     socks5AddressToContext(&remote_key->address, lineGetDestinationAddressContext(remote_l));
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(remote_l), IP_PROTO_UDP);
-    remote_l->wants_datagram_peer = true;
 
     if (! socks5server_remote_map_t_insert(&client_ls->udp_remote_lines, remote_key, remote_l).inserted)
         goto unpublished;

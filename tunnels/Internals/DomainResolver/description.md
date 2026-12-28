@@ -700,8 +700,10 @@ because it uses port 53.
 
 Each policy controls lookups owned by its consumer. TcpConnector, UdpConnector,
 TcpUdpConnector, Router, SOCKS5/Trojan/VLESS/VMess clients, HttpProxyClient,
-and ConnectionToPackets share this parser and backend. UdpConnector's
-packet-balanced destinations use their selected provider too. Omitted policies preserve
+and ConnectionToPackets share this parser and backend. In packet mode
+UdpConnector prepares its whole candidate list with the selected provider
+before sending the first datagram. An individual failure excludes just that
+target. The line closes if none survive. Omitted policies preserve
 existing defaults; proxy-local resolution and Router resolution remain disabled.
 There is no automatic transport-policy inheritance between nodes.
 
@@ -746,7 +748,9 @@ An observed reset, queue overflow or closing deadline cancels pending work.
 For datagrams and paths that can still select UDP, the resolver pauses
 the source during lookup only after storing the first datagram. Pausing
 earlier can cause the listener to drop that packet. The private queue allows 2 MiB
-of payload and 2 MiB of charge, including required per-datagram routes.
+of payload and 2 MiB of charge, including empty buffers. The same FIFO
+holds all startup datagrams on a line regardless of how many targets
+the connector prepares.
 It discards pending input on close.
 
 The DNS logger reports private queue and incoming DNS transport limit
@@ -766,7 +770,7 @@ retain their no-native-fallback behavior on transport errors and timeouts.
 
 Once the next node has received Init and the application queue has drained,
 the resolver switches to
-[transparent forwarding](../05-devguides/protocols/dns.mdx#application-backlog)
+[transparent forwarding](../../../WaterWall-Docs/docs/05-devguides/protocols/dns.mdx#application-backlog)
 on that normal line. It releases its protocol state and keeps forwarding
 at the same position until Finish. Any active hold from the connector
 stays in effect until the connector releases it. Generated DNS lines remain with their transport owner and

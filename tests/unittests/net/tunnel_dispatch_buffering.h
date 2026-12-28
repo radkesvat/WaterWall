@@ -446,46 +446,56 @@ static void caseBlockedGrant(void)
 
 static void receiveBlockedDatagram(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    discard            t;
-    routing_context_t *route = lineGetRoutingContext(line);
-    twfRequire(route->src_ctx.domain != NULL && ! route->src_ctx.domain_constant &&
-                   route->src_ctx.domain[0] == (char) ('a' + events.len) &&
-                   route->local_listener_port == 100 + events.len && route->peer_source_port == 200 + events.len &&
-                   sbufGetLength(buf) == events.len,
-               "a queued datagram lost its name, ports, empty body or FIFO position");
-    twfRecord(&events, route->src_ctx.domain[0]);
+    discard                  t;
+    const routing_context_t *flow  = lineGetRoutingContext(line);
+    const unsigned           index = events.len < 2 ? 1 : 0;
+    twfRequire(flow->src_ctx.domain_constant && strcmp(flow->src_ctx.domain, "a.test") == 0 &&
+                   flow->dest_ctx.port == 53 + index && flow->local_listener_port == 100 &&
+                   flow->peer_source_port == 200 + index && sbufGetLength(buf) == events.len % 2,
+               "a parked datagram changed line, name, ports, empty body or FIFO position");
+    twfRecord(&events, (char) ('a' + index * 2 + sbufGetLength(buf)));
     lineReuseBuffer(line, buf);
 }
 
 static void caseBlockedDatagrams(void)
 {
-    twfSetCase("empty UDP input owns its route across a blocked wait");
-    events                   = (twf_trace_t) {0};
-    path[kC]->fnPayloadU     = receiveBlockedDatagram;
-    line_t            *line  = createLine(path[kA]);
-    routing_context_t *route = lineGetRoutingContext(line);
-    twfRequire(addresscontextSetIpAddressPortProtocol(&route->dest_ctx, "127.0.0.1", 53, IP_PROTO_UDP),
-               "invalid UDP fixture");
-    tunnelNextUpstreamInit(path[kA], line);
-    tunnelHoldUpstreamInput(path[kC], line);
-    char name[] = "a.test";
-    addresscontextDomainSetConstMem(&route->src_ctx, name, 6);
+    twfSetCase("two UDP lines retain empty records and replay independently");
+    events               = (twf_trace_t) {0};
+    path[kC]->fnPayloadU = receiveBlockedDatagram;
+    line_t *lines[2];
     for (unsigned i = 0; i < 2; ++i)
     {
-        route->local_listener_port = 100 + i;
-        route->peer_source_port    = 200 + i;
-        sbuf_t      *buf           = queuedAllocation(64, i);
-        const size_t cost          = sbufGetQueueCharge(buf) + tunnelQueuedEventSize() + sizeof(*route) + sizeof(name);
-        tunnelNextUpstreamPayload(path[kB], line, buf);
-        twfRequire(lineQueuedCost(line, true).charge == (i + 1) * cost, "datagram charge omitted its snapshot");
-        ++name[0];
+        line_t            *line = lines[i] = createLine(path[kA]);
+        routing_context_t *flow            = lineGetRoutingContext(line);
+        twfRequire(
+            addresscontextSetIpAddressPortProtocol(&flow->dest_ctx, "127.0.0.1", (uint16_t) (53 + i), IP_PROTO_UDP),
+            "invalid UDP fixture");
+        addresscontextDomainSetConstMem(&flow->src_ctx, "a.test", 6);
+        flow->local_listener_port = 100;
+        flow->peer_source_port    = (uint16_t) (200 + i);
+        tunnelNextUpstreamInit(path[kA], line);
+        tunnelHoldUpstreamInput(path[kC], line);
+        for (unsigned j = 0; j < 2; ++j)
+        {
+            sbuf_t      *buf  = queuedAllocation(64, j);
+            const size_t cost = sbufGetQueueCharge(buf) + tunnelQueuedEventSize();
+            tunnelNextUpstreamPayload(path[kB], line, buf);
+            twfRequire(lineQueuedCost(line, true).charge == (j + 1) * cost, "incorrect UDP record charge");
+        }
     }
     twfRequire(! events.len, "UDP receiver ran before readiness");
-    tunnelReleaseUpstreamInput(path[kC], line);
-    twfRequireEqualText(events.seq, "ab", "missing blocked datagram");
-    twfRequire(route->src_ctx.domain == name && name[0] == 'c', "replay changed the live route");
-    closeHere(path[kA], line);
-    checkDeath(line);
+    tunnelReleaseUpstreamInput(path[kC], lines[1]);
+    twfRequireEqualText(events.seq, "cd", "replaying one UDP flow disturbed its sibling");
+    twfRequire(! lineQueuedCost(lines[1], true).charge && tunnelConsumerPaused(path[kA], lines[0], true),
+               "replay retained a charge or released pressure on another line");
+    tunnelReleaseUpstreamInput(path[kC], lines[0]);
+    twfRequireEqualText(events.seq, "cdab", "missing blocked datagram");
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        twfRequire(! lineQueuedCost(lines[i], true).charge, "UDP replay retained its charge");
+        closeHere(path[kA], lines[i]);
+        checkDeath(lines[i]);
+    }
     path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
 }
 

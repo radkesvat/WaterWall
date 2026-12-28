@@ -2,7 +2,7 @@
  * Covers: decoded TCP/UDP worker ownership, checksum requests and packet lifetime.
  * Setup: real worker queues, packet-line identities and shared fragment table.
  * Cases: cross/same/single-worker delivery; opaque and normal-line pass-through;
- * admission refusal, foreign cancellation, bypassed target, per-packet routes, late fragments and shutdown.
+ * admission refusal, foreign cancellation, bypassed target, packet contents, late fragments and shutdown.
  * Limits: kernel queue selection and decoder wire formats have separate coverage.
  * CTest: waterwall.packet_affinity_unit
  */
@@ -52,7 +52,7 @@ typedef struct affinity_fixture_s
     sbuf_t                    *retained;
     sbuf_t                    *nested;
     bool                       check_fragment_checksum;
-    bool                       check_routes;
+    bool                       check_bytes;
 } affinity_fixture_t;
 
 typedef struct forward_call_s
@@ -113,19 +113,11 @@ static void receivePacket(tunnel_t *t, line_t *line, sbuf_t *buf)
     fixture->ids[index]       = GET_BE16((const uint8_t *) sbufGetRawPtr(buf) + 4);
     fixture->requested        = packettunnelTakeChecksumRequest(buf);
     fixture->requests[index]  = fixture->requested;
-    if (fixture->check_routes)
+    if (fixture->check_bytes)
     {
-        routing_context_t *route    = &line->routing_context;
-        const unsigned     expected = 31 + index;
-        twfRequire(route->src_ctx.port == expected && route->dest_ctx.port == 2 * expected &&
-                       route->local_listener_port == 3 * expected && route->peer_source_port == 4 * expected,
-                   "queued packet used the destination worker or another packet's route");
-        twfRequire(route->src_ctx.domain != NULL && route->src_ctx.domain[0] == (char) ('a' + index) &&
-                       ! route->src_ctx.domain_constant && route->dest_ctx.domain != NULL &&
-                       route->dest_ctx.domain[0] == (char) ('A' + index) && addresscontextIsIp(&route->dest_ctx),
-                   "queued packet lost a borrowed name or numeric endpoint observation");
-        // Mutations during delivery must not alter either worker's persistent route.
-        routingcontextReset(route);
+        const uint8_t *bytes = sbufGetRawPtr(buf);
+        twfRequire(sbufGetLength(buf) == 36 && bytes[35] == index + 1,
+                   "queued packet lost its bytes or arrived out of order");
     }
     if (fixture->check_fragment_checksum)
     {
@@ -248,47 +240,27 @@ static void caseWorkerSelection(void)
     teardown(&fixture);
 }
 
-static void submitRoutedPacket(affinity_fixture_t *fixture, unsigned index, sbuf_t *buf)
+static void submitMarkedPacket(affinity_fixture_t *fixture, unsigned index, sbuf_t *buf)
 {
-    line_t            *source      = fixture->lines[getCurrentWorkerWID()];
-    routing_context_t *route       = &source->routing_context;
-    char               borrowed[]  = {(char) ('a' + index), 0};
-    uint8_t            observed[]  = {(uint8_t) ('A' + index), 0};
-    route->src_ctx.domain          = borrowed;
-    route->src_ctx.domain_len      = 1;
-    route->src_ctx.domain_constant = true;
-    const uint16_t port            = (uint16_t) (31 + index);
-    route->src_ctx.port            = port;
-    route->local_listener_port     = 3 * port;
-    route->peer_source_port        = 4 * port;
-    twfRequire(addresscontextSetIpAddressPort(&route->dest_ctx, "192.0.2.14", 2 * port) &&
-                   addresscontextSetObservedDomain(&route->dest_ctx, observed, 1),
-               "failed to prepare a routed test packet");
-    forwardPacket(fixture->affinity, source, buf);
-    borrowed[0] = 'x';
-    routingcontextReset(route);
+    // The marker is in the payload. Fragments of one datagram need a common IP ID.
+    sbufGetMutablePtr(buf)[35] = (uint8_t) (index + 1);
+    forwardPacket(fixture->affinity, fixture->lines[getCurrentWorkerWID()], buf);
 }
 
-static void casePacketRoutes(void)
+static void casePacketBytes(void)
 {
     affinity_fixture_t fixture;
     setup(&fixture, 4);
-    fixture.check_routes = true;
-    testWorkerBindWID(2);
-    fixture.lines[2]->routing_context.local_listener_port = 19;
-    testWorkerBindWID(0);
-    submitRoutedPacket(&fixture, 0, makePacket(17, 2, false, false));
-    submitRoutedPacket(&fixture, 1, makePacket(17, 2, true, true));
+    fixture.check_bytes = true;
+    submitMarkedPacket(&fixture, 0, makePacket(17, 2, false, false));
+    submitMarkedPacket(&fixture, 1, makePacket(17, 2, true, true));
     testWorkerBindWID(1);
-    submitRoutedPacket(&fixture, 2, makePacket(17, 2, true, false));
-    submitRoutedPacket(&fixture, 3, makePacket(17, 2, false, false));
+    submitMarkedPacket(&fixture, 2, makePacket(17, 2, true, false));
+    submitMarkedPacket(&fixture, 3, makePacket(17, 2, false, false));
     twfRequire(fixture.delivered == 0, "queued packet ran on its source worker");
     tosPumpWorker(&fixture.env, 2);
-    testWorkerBindWID(2);
-    twfRequire(fixture.delivered == 4 && fixture.lines[2]->routing_context.local_listener_port == 19,
-               "route restoration overwrote the destination worker's live context");
-    submitRoutedPacket(&fixture, 4, makePacket(17, 2, true, true));
-    teardown(&fixture); // Incomplete datagram still owns its route.
+    twfRequire(fixture.delivered == 4 && fixture.last_wid == 2, "staged and complete packets split workers");
+    teardown(&fixture);
 }
 
 static void caseFragmentFlow(void)
@@ -334,12 +306,12 @@ static void caseSettlement(unsigned mode)
         workerMessagesCloseAdmission(&fixture.env.workers[2]);
     sbuf_t *packet = makePacket(6, 2, false, false);
     sbufSetRecalculateChecksum(packet, true);
-    submitRoutedPacket(&fixture, 0, packet);
+    submitMarkedPacket(&fixture, 0, packet);
     if (mode == 1)
     {
         /* Admission closes before execution; cleanup runs on a foreign thread
          * identity and must not invoke the decoder or borrow either pool. */
-        submitRoutedPacket(&fixture, 1, makePacket(6, 2, false, false));
+        submitMarkedPacket(&fixture, 1, makePacket(6, 2, false, false));
         workerMessagesCloseAdmission(&fixture.env.workers[2]);
         testWorkerUnbindWID();
         workerMessagesCleanupPending(&fixture.env.workers[2]);
@@ -355,7 +327,7 @@ static void caseSettlement(unsigned mode)
     else if (mode == 3)
     {
         fixture.bypass_after_first = true;
-        submitRoutedPacket(&fixture, 1, makePacket(6, 2, false, false));
+        submitMarkedPacket(&fixture, 1, makePacket(6, 2, false, false));
         tosPumpWorker(&fixture.env, 2);
     }
     twfRequire(fixture.delivered == (mode == 3 ? 1U : 0U),
@@ -364,12 +336,12 @@ static void caseSettlement(unsigned mode)
     {
         /* Reuse both canceled records on different destinations. A stale
          * link would let the first worker consume the second worker's packet. */
-        fixture.check_routes = true;
-        submitRoutedPacket(&fixture, 0, makePacket(17, 1, false, false));
-        submitRoutedPacket(&fixture, 1, makePacket(17, 3, false, false));
+        fixture.check_bytes = true;
+        submitMarkedPacket(&fixture, 0, makePacket(17, 1, false, false));
+        submitMarkedPacket(&fixture, 1, makePacket(17, 3, false, false));
         tosPumpWorker(&fixture.env, 1);
         twfRequire(fixture.delivered == 1 && fixture.last_wid == 1 && ! fixture.requested,
-                   "reused packet inherited a canceled route, checksum request or queue link");
+                   "reused packet inherited a canceled checksum request or queue link");
         tosPumpWorker(&fixture.env, 3);
         twfRequire(fixture.delivered == 2 && fixture.last_wid == 3 && ! fixture.requested,
                    "canceled packet state crossed destination queues");
@@ -639,8 +611,8 @@ int main(void)
     caseInheritedBatch();
     testCaseSet("packet affinity same-worker closed admission");
     caseSameWorkerClosed();
-    testCaseSet("packet affinity queued routes and staged fragment metadata");
-    casePacketRoutes();
+    testCaseSet("packet affinity queued packets and staged fragment bytes");
+    casePacketBytes();
     testCaseSet("packet affinity worker selection");
     caseWorkerSelection();
     testCaseSet("packet affinity fragments");

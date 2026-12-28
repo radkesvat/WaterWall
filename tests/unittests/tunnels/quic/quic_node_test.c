@@ -19,11 +19,7 @@
 #include "QuicServer/interface.h"
 #endif
 #if QUIC_TEST_HAS_UDP_CONNECTOR
-#define kTunnelStateSize kUdpConnectorTunnelStateSize
-#define kLineStateSize   kUdpConnectorLineStateSize
-#include "UdpConnector/structure.h"
-#undef kLineStateSize
-#undef kTunnelStateSize
+#include "fixtures/protocols/udp_carrier.h"
 #endif
 
 #include "fixtures/controlled_clock.h"
@@ -442,27 +438,6 @@ static void testInitAndSignals(void)
 #endif
 }
 
-#if QUIC_TEST_HAS_UDP_CONNECTOR
-static void checkConfiguredPeer(line_t *l)
-{
-    address_context_t peer = {0};
-    twfRequire(addresscontextSetIpAddress(&peer, "127.0.0.3"), "configured QUIC peer address failed");
-    addresscontextSetPort(&peer, 12346);
-    tunnel_t              *connector               = tunnelCreate(NULL, sizeof(udpconnector_tstate_t), 0);
-    udpconnector_tstate_t *configured              = tunnelGetState(connector);
-    configured->dest_addr_selected.status          = kDvsConstant;
-    configured->dest_port_selected.status          = kDvsConstant;
-    configured->constant_dest_addr                 = peer;
-    udpconnector_domain_resolver_lstate_t prepared = {0};
-    twfRequire(udpconnectorDomainResolverPrepare(NULL, connector, l, &prepared),
-               "QUIC carrier UDP destination preparation failed");
-    tunnelDestroy(connector);
-    const address_context_t *selected = lineGetDestinationAddressContext(l);
-    twfRequire(selected->type_ip && selected->port == peer.port && ip_addr_cmp(&selected->ip_address, &peer.ip_address),
-               "QUIC carrier adapter selected the application's resolver instead of its configured peer");
-}
-#endif
-
 static void checkSplitLineContextAtInit(est_fixture_t *f, line_t *l)
 {
     const quic_tstate_t     *state    = tunnelGetState(f->node);
@@ -483,7 +458,7 @@ static void checkSplitLineContextAtInit(est_fixture_t *f, line_t *l)
                "split QUIC line copied the wrong transport protocol");
 #if QUIC_TEST_HAS_UDP_CONNECTOR
     if (state->client)
-        checkConfiguredPeer(l);
+        twfCheckConfiguredUdpPeer(l, 12346);
 #endif
 }
 

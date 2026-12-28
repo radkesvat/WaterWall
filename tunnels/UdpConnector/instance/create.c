@@ -7,29 +7,14 @@
 static void initializeTunnelCallbacks(tunnel_t *t)
 {
     t->onProtocolProgress = udpconnectorProgress;
-    t->onLineCleanup = udpconnectorLinestateDestroy;
-    t->fnInitU       = &udpconnectorTunnelUpstreamInit;
-    t->fnPayloadU    = &udpconnectorTunnelUpstreamPayload;
+    t->onLineCleanup      = udpconnectorLinestateDestroy;
+    t->fnInitU            = &udpconnectorTunnelUpstreamInit;
+    t->fnPayloadU         = &udpconnectorTunnelUpstreamPayload;
 
     t->onDescribe      = &udpconnectorTunnelDescribe;
     t->onWorkerQuiesce = &udpconnectorTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &udpconnectorTunnelOnWorkerStop;
     t->onDestroy       = &udpconnectorTunnelDestroy;
-}
-
-static bool usesMutablePacketRoutes(const udpconnector_tstate_t *ts)
-{
-    if (ts->balance_mode != kUdpConnectorBalanceModePacket)
-        return false;
-    if (ts->destinations_count == 0)
-        return udpconnectorDestinationUsesLineContext(&ts->dest_addr_selected, &ts->dest_port_selected);
-    for (uint32_t i = 0; i < ts->destinations_count; ++i)
-    {
-        const udpconnector_destination_t *destination = &ts->destinations[i];
-        if (udpconnectorDestinationUsesLineContext(&destination->dest_addr_selected, &destination->dest_port_selected))
-            return true;
-    }
-    return false;
 }
 
 static bool udpconnectorCreateInternalDomainResolver(tunnel_t *t, node_t *node)
@@ -38,11 +23,8 @@ static bool udpconnectorCreateInternalDomainResolver(tunnel_t *t, node_t *node)
 
     ts->domain_resolver_settings = dnsPolicyCreateResolverSettings(&ts->dns_policy);
 
-    if (! nodeConfigureChild(&ts->domain_resolver_node,
-                             nodeDomainResolverGet(),
-                             node,
-                             ".domain-resolver",
-                             ts->domain_resolver_settings))
+    if (! nodeConfigureChild(
+            &ts->domain_resolver_node, nodeDomainResolverGet(), node, ".domain-resolver", ts->domain_resolver_settings))
     {
         LOGF("UdpConnector: failed to configure internal DomainResolver node");
         return false;
@@ -55,7 +37,6 @@ static bool udpconnectorCreateInternalDomainResolver(tunnel_t *t, node_t *node)
         return false;
     }
 
-    domainresolverTunnelUseLineStrategy(ts->domain_resolver_tunnel, true);
     domainresolverTunnelSetPrepareHook(ts->domain_resolver_tunnel,
                                        t,
                                        sizeof(udpconnector_domain_resolver_lstate_t),
@@ -100,8 +81,8 @@ static bool parseBalanceMode(udpconnector_tstate_t *state, const cJSON *settings
 
 static bool parseDestinationWeight(const cJSON *settings, int index, uint32_t *weight)
 {
-    const cJSON *jweight = cJSON_GetObjectItemCaseSensitive(settings, "weight");
-    if (! cJSON_IsNumber(jweight) || jweight->valueint <= 0 || jweight->valuedouble != (double) jweight->valueint)
+    int64_t value;
+    if (jsonGetObjectIntegerInRange(settings, "weight", 1, UINT32_MAX, &value) != kJsonValuePresent)
     {
         LOGF("JSON Error: UdpConnector->settings->addresses[%d]->weight (positive integer field) : The value was empty "
              "or invalid",
@@ -109,14 +90,14 @@ static bool parseDestinationWeight(const cJSON *settings, int index, uint32_t *w
         return false;
     }
 
-    *weight = (uint32_t) jweight->valueint;
+    *weight = (uint32_t) value;
     return true;
 }
 
 static const cJSON *getDestinationArraySettings(const cJSON *settings)
 {
-    const cJSON *jaddresses = cJSON_GetObjectItemCaseSensitive(settings, "addresses");
-    const cJSON *jadresses  = cJSON_GetObjectItemCaseSensitive(settings, "adresses");
+    const cJSON *jaddresses    = cJSON_GetObjectItemCaseSensitive(settings, "addresses");
+    const cJSON *jadresses     = cJSON_GetObjectItemCaseSensitive(settings, "adresses");
     const cJSON *jdestinations = cJSON_GetObjectItemCaseSensitive(settings, "destinations");
 
     if ((jaddresses != NULL) + (jadresses != NULL) + (jdestinations != NULL) > 1)
@@ -142,7 +123,7 @@ static bool parseAddressSettings(dynamic_value_t *dest_addr_selected, address_co
 
     if (dest_addr_selected->status == kDvsEmpty)
     {
-        LOGF("JSON Error: %s->address (string field) : The vaule was empty or invalid", error_path);
+        LOGF("JSON Error: %s->address (string field) : The value was empty or invalid", error_path);
         return false;
     }
 
@@ -270,7 +251,7 @@ static bool parsePortStringSettings(const char *port_str, dynamic_value_t *dest_
 {
     if (stringLength(port_str) < 1)
     {
-        LOGF("JSON Error: %s->port (string | int field) : The vaule was empty or invalid", error_path);
+        LOGF("JSON Error: %s->port (string | int field) : The value was empty or invalid", error_path);
         return false;
     }
 
@@ -304,118 +285,84 @@ static bool parsePortSettings(dynamic_value_t *dest_port_selected, address_conte
                                        error_path);
     }
 
-    *dest_port_selected = parseDynamicNumericValueFromJsonObject(
-        settings, "port", 3, "src_context->port", "dest_context->port", "random[x,y]");
-
-    if (dest_port_selected->status == kDvsEmpty)
+    int64_t port;
+    if (! jsonGetIntegerInRange(jstr, 1, UINT16_MAX, &port))
     {
-        LOGF("JSON Error: %s->port (number field) : The vaule was empty or invalid", error_path);
+        LOGF("JSON Error: %s->port (number field) : expected a valid port number", error_path);
         return false;
     }
-
-    if (dest_port_selected->status == kDvsConstant)
-    {
-        if (dest_port_selected->integer == 0 || dest_port_selected->integer > UINT16_MAX)
-        {
-            LOGF("JSON Error: %s->port (number field) : expected a valid port number", error_path);
-            return false;
-        }
-        addresscontextSetPort(constant_dest_addr, (uint16_t) dest_port_selected->integer);
-    }
-
+    dest_port_selected->status = kDvsConstant;
+    addresscontextSetPort(constant_dest_addr, (uint16_t) port);
     return true;
 }
 
-static void cleanupDestinationArray(udpconnector_tstate_t *state)
+static bool parseDestinations(udpconnector_tstate_t *state, const cJSON *settings)
 {
-    if (state->destinations == NULL)
-    {
-        return;
-    }
+    const cJSON *array = getDestinationArraySettings(settings);
+    if (startupFailurePending())
+        return false;
 
-    for (uint32_t i = 0; i < state->destinations_count; ++i)
-    {
-        udpconnectorDestinationDeinit(&state->destinations[i]);
-    }
-
-    memoryFree(state->destinations);
-    state->destinations              = NULL;
-    state->destinations_count        = 0;
-    state->destinations_weight_total = 0;
-}
-
-static bool parseDestinationArray(udpconnector_tstate_t *state, const cJSON *settings, const cJSON *jaddresses)
-{
-    assert(jaddresses != NULL);
-
-    if (! cJSON_IsArray(jaddresses) || cJSON_GetArraySize(jaddresses) <= 0)
+    const int count = array == NULL ? 1 : cJSON_GetArraySize(array);
+    if (array != NULL && (! cJSON_IsArray(array) || count <= 0))
     {
         LOGF("JSON Error: UdpConnector->settings->addresses (array field) : The value was empty or invalid");
         startupFailureRecord(1);
         return false;
     }
-
-    if (cJSON_GetObjectItemCaseSensitive(settings, "address") != NULL ||
-        cJSON_GetObjectItemCaseSensitive(settings, "port") != NULL)
+    if (array != NULL && (cJSON_GetObjectItemCaseSensitive(settings, "address") != NULL ||
+                          cJSON_GetObjectItemCaseSensitive(settings, "port") != NULL))
     {
         LOGF("JSON Error: UdpConnector->settings : Use either \"address\"/\"port\" or \"addresses\", not both");
         startupFailureRecord(1);
         return false;
     }
 
-    const int destination_count = cJSON_GetArraySize(jaddresses);
-    size_t    destinations_size;
-    if (! memoryTryComputeArraySize((size_t) destination_count, sizeof(*state->destinations), &destinations_size))
+    size_t size;
+    if (! memoryTryComputeArraySize((size_t) count, sizeof(*state->destinations), &size))
     {
         LOGF("UdpConnector: destination metadata size is not representable");
         return false;
     }
 
-    state->destinations       = memoryAllocateZero(destinations_size);
-    state->destinations_count = (uint32_t) destination_count;
-
-    int          index = 0;
-    const cJSON *entry = NULL;
-    cJSON_ArrayForEach(entry, jaddresses)
+    state->destinations       = memoryAllocateZero(size);
+    state->destinations_count = (uint32_t) count;
+    const cJSON *entry        = array == NULL ? settings : array->child;
+    for (int i = 0; i < count; ++i, entry = entry->next)
     {
-        if (! cJSON_IsObject(entry) || entry->child == NULL)
+        udpconnector_destination_t *destination = &state->destinations[i];
+        char                        path[96]    = "UdpConnector->settings";
+        destination->weight                     = 1;
+        if (array != NULL)
         {
-            LOGF("JSON Error: UdpConnector->settings->addresses[%d] (object field) : The value was empty or invalid",
-                 index);
-            cleanupDestinationArray(state);
-            startupFailureRecord(1);
-            return false;
+            snprintf(path, sizeof(path), "UdpConnector->settings->addresses[%d]", i);
+            if (! cJSON_IsObject(entry) || entry->child == NULL)
+            {
+                LOGF("JSON Error: %s (object field) : The value was empty or invalid", path);
+                startupFailureRecord(1);
+                return false;
+            }
+            if (cJSON_HasObjectItem(entry, "domain-strategy") || cJSON_HasObjectItem(entry, "resolve-domains"))
+            {
+                LOGF("JSON Error: %s no longer accepts domain-strategy or resolve-domains; configure dns-behaviour "
+                     "on the node",
+                     path);
+                return false;
+            }
+            if (! parseDestinationWeight(entry, i, &destination->weight))
+                return false;
         }
-
-        udpconnector_destination_t *destination = &state->destinations[index];
-        char                        error_path[96];
-        snprintf(error_path, sizeof(error_path), "UdpConnector->settings->addresses[%d]", index);
-
-        if (cJSON_HasObjectItem(entry, "domain-strategy") || cJSON_HasObjectItem(entry, "resolve-domains"))
-        {
-            LOGF("JSON Error: %s no longer accepts domain-strategy or resolve-domains; configure dns-behaviour on the "
-                 "node",
-                 error_path);
-            cleanupDestinationArray(state);
-            return false;
-        }
-
-        if (! parseAddressSettings(
-                &destination->dest_addr_selected, &destination->constant_dest_addr, entry, error_path) ||
+        if (! parseAddressSettings(&destination->dest_addr_selected, &destination->constant_dest_addr, entry, path) ||
             ! parsePortSettings(&destination->dest_port_selected,
                                 &destination->constant_dest_addr,
                                 &destination->random_dest_port_x,
                                 &destination->random_dest_port_y,
                                 entry,
-                                error_path) ||
-            ! parseDestinationWeight(entry, index, &destination->weight))
-        {
-            cleanupDestinationArray(state);
+                                path))
             return false;
-        }
 
+        // Both count and each weight fit uint32_t, so the sum and
+        // every surviving subset fit uint64_t.
         state->destinations_weight_total += destination->weight;
-        index++;
     }
     return true;
 }
@@ -451,7 +398,6 @@ tunnel_t *udpconnectorTunnelCreate(node_t *node)
         udpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }
-    state->domain_strategy = state->dns_policy.strategy;
     getIntFromJsonObjectOrDefault(&(state->fwmark), settings, "fwmark", -1);
     if (! getPositiveIntFromJsonObjectOrBoolDefault(&state->send_buffer_size,
                                                     settings,
@@ -491,53 +437,12 @@ tunnel_t *udpconnectorTunnelCreate(node_t *node)
         return NULL;
     }
 
-    const cJSON *destination_array_settings = getDestinationArraySettings(settings);
-    if (UNLIKELY(startupFailurePending()))
-    {
-        udpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-    if (destination_array_settings != NULL)
-    {
-        if (! parseDestinationArray(state, settings, destination_array_settings))
-        {
-            udpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
-            return NULL;
-        }
-    }
-    else
-    {
-        if (! parseAddressSettings(
-                &state->dest_addr_selected, &state->constant_dest_addr, settings, "UdpConnector->settings"))
-        {
-            udpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
-            return NULL;
-        }
-
-        if (! parsePortSettings(&state->dest_port_selected,
-                                &state->constant_dest_addr,
-                                &state->random_dest_port_x,
-                                &state->random_dest_port_y,
-                                settings,
-                                "UdpConnector->settings"))
-        {
-            udpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
-            return NULL;
-        }
-    }
-
-    state->mutable_packet_routes = usesMutablePacketRoutes(state);
-    if (! udpconnectorCreateInternalDomainResolver(t, node))
+    if (! parseDestinations(state, settings) || ! udpconnectorCreateInternalDomainResolver(t, node))
     {
         udpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }
 
-    state->worker_pools = memoryAllocateZero(sizeof(*state->worker_pools) * getWorkersCount());
-    for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
-    {
-        state->worker_pools[wid].wid = wid;
-    }
-
+    state->workers = memoryAllocateZero(sizeof(*state->workers) * getWorkersCount());
     return t;
 }

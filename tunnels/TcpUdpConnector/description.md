@@ -155,7 +155,14 @@ has no default DNS branch; naming this node itself is not allowed.
 
 The disabled form is exactly `"dns-behaviour": {"resolve": false}`. It rejects `mode`, `strategy`, `servers` and `dns-next`. Empty/null/non-object policies, unknown fields and numeric strategies are rejected. Strategy names use the canonical lowercase strings above. `core-settings` chooses address preference only and never changes DNS transport.
 
-With `resolve: false`, destination preparation still runs. Numeric or already-resolved destinations work; unresolved hostnames fail through the normal line/datagram path without an OS/native DNS fallback.
+For a weighted list, use only one of `addresses`, `adresses` and
+`destinations`. TCP selects one target per line.
+
+With `resolve: false`, only numeric or already-resolved targets can
+succeed. There is no native DNS fallback. In UDP packet mode the child
+prepares all candidates before sending the first datagram. It selects by
+weight among usable targets on each send. Each UDP line owns one private
+socket per usable family.
 
 Both private TCP/UDP children use one authoritative provider, channel/cache owner and DNS-branch binding. This node has no default shared DNS entry; supply `dns-next` for chain mode.
 
@@ -263,7 +270,9 @@ Source-backed metadata:
 
 UDP receives remain ordinary buffers. On an eligible Linux chain, UDP sends accept ordinary data or a real prefix plus a private-pipe body as one datagram to its explicit destination, including empty datagrams. Supported layouts use pipe-to-socket splice. Highly fragmented pipes, or failure to establish a safe fragment bound before sending, use a complete ordinary fallback before socket assembly. Oversized datagrams are rejected without splitting.
 
-Pressure before assembly retains the existing drop policy, without a UDP retry queue. An incomplete splice or failed commit after priming retires only the affected socket; its associated normal lines close through their owners. Shared-socket peers can therefore close together. No truncated remainder is retried, and unrelated sockets remain active. Ordinary sends retain their existing error policy.
+Pressure before assembly drops the datagram without a retry queue.
+An incomplete splice or failed commit after priming closes the affected
+UDP line and its sockets. Other lines keep working. No suffix is retried.
 
 The flag does not bypass platform support, `misc.splice`, packet exclusion, or support from every node in the finalized chain, including all branches and private helpers. No end-to-end zero-copy or measured performance gain is promised.
 

@@ -54,18 +54,19 @@ wcrypto_status_t encryptionEncodeFrame(uint32_t algorithm, const uint8_t key[32]
     uint32_t ciphertext_length = plaintext_length + kEncryptionTagSize;
     uint32_t body_length       = kEncryptionNonceSize + ciphertext_length;
 
-    if (sbufGetWritableCapacity(*buffer) < ciphertext_length)
-        *buffer = sbufReserveSpace(*buffer, ciphertext_length);
-
+    /* Prepend while the checked headroom is available. Growing for the tag
+     * resets the cursor to the initial padding, which can be smaller. */
     uint8_t *frame = sbufShiftLeft(*buffer, kEncryptionFramePrefixSize);
     frame[0]       = kEncryptionTlsApplicationData;
     frame[1]       = kEncryptionTlsVersionMajor;
     frame[2]       = kEncryptionTlsVersionMinor;
     frame[3]       = (uint8_t) (body_length >> 8);
     frame[4]       = (uint8_t) body_length;
-    uint8_t *nonce = frame + kEncryptionTlsHeaderSize;
-    getRandomBytes(nonce, kEncryptionNonceSize);
+    getRandomBytes(frame + kEncryptionTlsHeaderSize, kEncryptionNonceSize);
 
+    *buffer                     = sbufReserveSpace(*buffer, kEncryptionFramePrefixSize + ciphertext_length);
+    frame                       = sbufGetMutablePtr(*buffer);
+    uint8_t         *nonce      = frame + kEncryptionTlsHeaderSize;
     uint8_t         *ciphertext = frame + kEncryptionFramePrefixSize;
     size_t           capacity   = sbufGetWritableCapacity(*buffer) - kEncryptionFramePrefixSize;
     wcrypto_status_t status     = encryptAead(

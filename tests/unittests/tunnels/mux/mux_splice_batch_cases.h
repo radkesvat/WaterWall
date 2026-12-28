@@ -157,8 +157,8 @@ static void caseSpliceBatchAdmission(unsigned mode)
     sbuf_t *large =
         bufferpoolGetBestFit(f.env.pool, kMuxMaxDataFrameLength, bufferpoolGetLargeBufferPadding(f.env.pool));
     sbuf_t      *small         = bufferpoolGetBestFit(f.env.pool, 3, bufferpoolGetLargeBufferPadding(f.env.pool));
-    const size_t ordinary_cost = sbufGetAllocationCharge(large) + sbufGetAllocationCharge(small) +
-                                 2 * tunnelPayloadRecordCharge(f.mux, f.parent_l, ! kReceiveUp);
+    const size_t ordinary_cost =
+        sbufGetAllocationCharge(large) + sbufGetAllocationCharge(small) + 2 * tunnelQueuedEventSize();
     bufferpoolReuseBuffer(f.env.pool, large);
     bufferpoolReuseBuffer(f.env.pool, small);
     pq_tstate_t *ts                  = tunnelGetState(f.mux);

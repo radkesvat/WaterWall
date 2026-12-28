@@ -136,15 +136,6 @@ static tunnel_dispatch_frame_t *currentFrame(tunnel_t *self, line_t *line)
                : NULL;
 }
 
-void tunnelSnapshotPayloadRoute(tunnel_t *self, line_t *line, TunnelRouteReconcile reconcile)
-{
-    tunnel_dispatch_frame_t *frame = currentFrame(self, line);
-    if (frame == NULL || frame->callback)
-        return;
-    frame->snapshot  = true;
-    frame->reconcile = reconcile;
-}
-
 uint64_t tunnelPayloadTimeMS(tunnel_t *self, line_t *line)
 {
     worker_t                      *worker = dispatchWorker(line);
@@ -162,24 +153,6 @@ static tunnel_t *resolveTarget(tunnel_t *start, const line_t *line, bool upstrea
         while (! tunnelIsEnabledForLine(start, line))
             start = upstream ? start->next : start->prev;
     return start;
-}
-
-static bool isDatagram(const line_t *line, const tunnel_t *receiver, bool upstream)
-{
-    if (addresscontextGetTransportOffer(&line->routing_context.dest_ctx) & kAddressContextTransportUdp)
-        return true;
-    // A later stream carrier may already have selected TCP. An input
-    // declared datagram-only still needs a route when its gate is closed.
-    const node_t *node = receiver->node;
-    return node && (upstream ? node->layer_group_prev_node : node->layer_group_next_node) == kNodeLayer4Datagram;
-}
-
-size_t tunnelPayloadRecordCharge(tunnel_t *receiver, line_t *line, bool upstream)
-{
-    const tunnel_dispatch_frame_t *busy = activeFrame(&dispatchWorker(line)->dispatch, line, receiver);
-    const bool                     snapshot =
-        isDatagram(line, receiver, upstream) || (busy && busy->snapshot && busy->upstream == upstream);
-    return sizeof(tunnel_dispatch_entry_t) + (snapshot ? routingcontextSnapshotCharge(&line->routing_context) : 0);
 }
 
 static void discardPayload(line_t *line, sbuf_t *payload)
@@ -581,8 +554,6 @@ static void disposeEvent(tunnel_dispatch_entry_t *entry, bool delivered)
     }
     if (entry->delivery.settle)
         entry->delivery.settle(entry->delivery.context, delivered);
-    if (entry->has_route)
-        routingcontextReset(entry->route);
     if (! line->is_packet_line)
         dispatchNotify(line, entry->upstream);
     if (entry->release_line)
@@ -891,7 +862,7 @@ static void requestTransition(tunnel_t *self, line_t *line, slot_transition_t re
                                                    .transition = request,
                                                    .upstream =
                                                        self == line->creator || lineNeighbor(line, self, true) != NULL};
-            dispatchEnqueue(&event, false);
+            dispatchEnqueue(&event);
         }
         else
             settleTransition(self, line, request);
@@ -1131,7 +1102,7 @@ static void checkGrantCancellation(const tunnel_payload_admission_t *admission, 
  * linked and charged through all retries. A blocked inline submission
  * takes the ordinary enqueue path exactly once. */
 static tunnel_payload_result_t deliverPayload(tunnel_dispatch_frame_t *frame, tunnel_dispatch_entry_t *event,
-                                              bool queued, bool snapshot, bool *admitted)
+                                              bool queued, bool *admitted)
 {
     tunnel_t                         *t         = frame->target;
     line_t                           *line      = frame->line;
@@ -1154,7 +1125,7 @@ static tunnel_payload_result_t deliverPayload(tunnel_dispatch_frame_t *frame, tu
                 slotInput(line, t, up)->capacity = true;
                 dispatchUpdateInput(line, t, up);
             }
-            else if (! dispatchEnqueue(event, snapshot))
+            else if (! dispatchEnqueue(event))
             {
                 checkGrantCancellation(admission, t, line);
                 return kTunnelPayloadRefused;
@@ -1227,7 +1198,7 @@ static void afterInit(line_t *line, tunnel_t *target, tunnel_t *predecessor)
     dispatchWakeProgress(line);
 }
 
-static tunnel_payload_result_t deliver(tunnel_dispatch_entry_t *event, bool queued, bool snapshot, bool *admitted)
+static tunnel_payload_result_t deliver(tunnel_dispatch_entry_t *event, bool queued, bool *admitted)
 {
     line_t            *line     = event->line;
     tunnel_t          *t        = event->start;
@@ -1277,7 +1248,7 @@ static tunnel_payload_result_t deliver(tunnel_dispatch_entry_t *event, bool queu
     else if (event->kind == kTunnelFlowFinish)
         result = deliverFinish(&frame, event);
     else if (event->kind == kTunnelFlowPayload)
-        result = deliverPayload(&frame, event, queued, snapshot, admitted);
+        result = deliverPayload(&frame, event, queued, admitted);
     else
         invokeFlow(&frame, NULL);
     leaveFrame(dispatch, &frame);
@@ -1323,18 +1294,11 @@ static tunnel_payload_result_t submitFlow(tunnel_dispatch_entry_t *event, bool *
     const bool         wait_init = ! init && ! line->is_packet_line && ! lineTunnelIsAttached(line, t);
     if (wait_init && ! awaitsInit(line, t))
         return kTunnelPayloadRefused;
-    const tunnel_dispatch_frame_t *busy = line->is_packet_line ? NULL : activeFrame(dispatch, line, t);
-    bool snapshot = line->is_packet_line || (event->payload && isDatagram(line, t, event->upstream));
+    const bool busy = ! line->is_packet_line && activeFrame(dispatch, line, t) != NULL;
     if (! wait_init && ! busy && canEnter(event))
-        return deliver(event, false, snapshot, admitted);
+        return deliver(event, false, admitted);
 
-    // Both directions wait for a busy slot. A reply keeps its own route.
-    if (event->payload && busy && busy->snapshot && busy->upstream == event->upstream)
-    {
-        snapshot         = true;
-        event->reconcile = busy->reconcile;
-    }
-    if (! dispatchEnqueue(event, snapshot))
+    if (! dispatchEnqueue(event))
         return kTunnelPayloadRefused;
     if (admitted)
         *admitted = true;
@@ -1389,7 +1353,7 @@ static tunnel_payload_result_t dispatchDirectional(worker_t *worker, tunnel_t *s
         .line = line, .sender = sender, .kind = kind, .upstream = upstream, .payload = payload};
     if (packet)
     {
-        event.sender = local ? frame->target : NULL;
+        event.sender       = local ? frame->target : NULL;
         event.packet_reply = payload && local && ! frame->callback && frame->upstream != upstream &&
                              tunnelIsEnabledForLine(event.sender, line);
         start = resolveTarget(start, line, upstream);
@@ -1523,22 +1487,9 @@ static size_t serviceEvent(tunnel_dispatch_t *dispatch, line_t *line)
         disposeEvent(event, true);
         return 0;
     }
-    dispatch->delivering = event;
-    routing_context_t saved;
-    if (event->has_route)
-    {
-        saved = line->routing_context;
-        if (event->reconcile)
-            event->reconcile(event->route, &saved);
-        line->routing_context = *event->route;
-    }
-    const tunnel_payload_result_t result = deliver(event, true, event->has_route, NULL);
-    if (event->has_route)
-    {
-        *event->route         = line->routing_context;
-        line->routing_context = saved;
-    }
-    dispatch->delivering = NULL;
+    dispatch->delivering                 = event;
+    const tunnel_payload_result_t result = deliver(event, true, NULL);
+    dispatch->delivering                 = NULL;
     if (result == kTunnelPayloadQueued)
         return 0;
     const size_t bytes = result == kTunnelPayloadInline ? event->cost.bytes : 0;

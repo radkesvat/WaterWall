@@ -49,8 +49,6 @@ typedef struct traffic_shaper_ops_s
     void (*state_changed)(void *context, bool has_work, bool externally_paused);
 } traffic_shaper_ops_t;
 
-typedef struct traffic_shaper_route_s        traffic_shaper_route_t;
-
 typedef struct traffic_shaper_refusal_sample_s
 {
     buffer_budget_cost_t used;
@@ -71,8 +69,6 @@ typedef struct traffic_shaper_s
     wloop_deferred_t                continuation;
     tunnel_drain_t                  pacing;        // One protected timer or owner-local turn.
     tunnel_t                       *owner;
-    traffic_shaper_route_t         *first_route;
-    traffic_shaper_route_t         *last_route;
     const traffic_shaper_ops_t     *ops;
     void                           *context;
     line_t                         *line;
@@ -95,8 +91,7 @@ typedef enum traffic_shaper_submit_e
 } traffic_shaper_submit_t;
 
 /* owner and upstream identify the sending slot and physical direction. The stable budget
- * may be shared by both directions. Queues allocate lazily. Packet and
- * datagram costs include the route retained for each queued delivery.
+ * may be shared by both directions. Queues allocate lazily.
  * yield_ms==0 defers one owner-local continuation per turn; a positive value
  * retains a consumer's historical timer cadence. allocation_charge chooses
  * resident allocation cost rather than splice logical queue geometry. Datagram

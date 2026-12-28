@@ -85,7 +85,7 @@ static void caseIndependentSpliceRetention(void)
             // Independent writers share the same retained output budget.
             line_t *writer = pqSibling(&f, parent, 200 + i);
             pqRetentionPipes[i / 3] = sbufSpliceMetadata(input).pipefd[0];
-            const size_t cost = sbufGetQueueCharge(input) + tunnelPayloadRecordCharge(f.mux, f.parent_l, ! kReceiveUp);
+            const size_t cost       = sbufGetQueueCharge(input) + tunnelQueuedEventSize();
             const size_t before = muxOutputCharge(pqOutput(&f));
             pqSend(f.mux, writer, input);
             twfRequire(muxOutputCharge(pqOutput(&f)) == before + cost,
@@ -141,7 +141,7 @@ static void caseQueuedSpliceOutlivesChild(void)
 
     sbuf_t *input     = pqSplicePattern(&f, 32);
     pqExpectedPipe    = sbufSpliceMetadata(input).pipefd[0];
-    const size_t cost = sbufGetQueueCharge(input) + tunnelPayloadRecordCharge(f.mux, f.parent_l, ! kReceiveUp);
+    const size_t cost = sbufGetQueueCharge(input) + tunnelQueuedEventSize();
     pqSend(f.mux, f.child_l, input);
     lineRef(f.child_l);
     pqFinish(f.mux, f.child_l);
@@ -244,7 +244,7 @@ static void caseSpliceLocalLimit(bool parent_output, bool refuse_entry)
     pqExpectSpliceChild       = true;
     if (parent_output)
     {
-        const size_t cost             = entry_charge + tunnelPayloadRecordCharge(f.mux, f.parent_l, ! kReceiveUp);
+        const size_t cost                        = entry_charge + tunnelQueuedEventSize();
         ts->limits.parent_write_limit = (uint32_t) (cost - (refuse_entry ? 1U : 0U));
         ts->limits.parent_write_pause_threshold  = 1;
         ts->limits.parent_write_resume_threshold = 0;

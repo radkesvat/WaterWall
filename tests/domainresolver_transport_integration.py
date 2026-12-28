@@ -61,6 +61,7 @@ class DnsFixture:
         self.tcp_prefixes = []
         self.lock = threading.Lock()
         self.release_abandoned = threading.Event()
+        self.release_balance = threading.Event()
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         self.udp = stack.enter_context(socket.socket(family, socket.SOCK_DGRAM))
         self.tcp = stack.enter_context(socket.socket(family))
@@ -94,6 +95,8 @@ class DnsFixture:
             return None
         if name.startswith("abandon"):
             self.release_abandoned.wait(timeout=3)
+        if name == "tcp-balance.test" and network == "tcp" and not self.release_balance.wait(timeout=5):
+            return None
         if name.startswith("slow"):
             time.sleep(.15)
         truncated = network == "udp" and name.startswith("tcp")
@@ -275,7 +278,6 @@ def check_fixed_udp(process, dns):
         for index, first in enumerate((b"\x00numeric", http, http)):
             port = APP + 21 + index
             target = b"\x00\x00\x00\x01" + socket.inet_aton(DIRECT_SOURCE) + struct.pack(">H", port)
-            sender = b"\x00\x00\x00\x01" + socket.inet_aton(HOST) + struct.pack(">H", SERVICE)
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as requested:
                 requested.bind((DIRECT_SOURCE, port))
                 for body in (first, b"later"):
@@ -288,8 +290,8 @@ def check_fixed_udp(process, dns):
                     data, peer = backend.recvfrom(1024)
                     require(data == body, "fixed datagram payload changed")
                     backend.sendto(body, peer)
-                    received, _ = client.recvfrom(1024)
-                    require(received == sender + body, f"wrong sender in SOCKS reply: {received!r}")
+                    received, source = client.recvfrom(1024)
+                    require(source == relay and received == target + body, f"wrong SOCKS reply: {received!r}")
                 if index == 1:
                     require(("fixed-udp.test", "udp") in dns.names, "configured DNS policy did not resolve the peer")
                     require(dns.query_types["fixed-udp.test"] == {b"\x00\x01"},
@@ -311,8 +313,8 @@ def udp_application(process, name, numeric=False):
             while True:
                 client.sendto(header + body, relay)
                 try:
-                    received, _ = client.recvfrom(65536)
-                    assert received[:4] == b"\x00\x00\x00\x01" and received[10:] == body, "UDP application echo changed"
+                    received, source = client.recvfrom(65536)
+                    require(source == relay and received == header + body, f"UDP application echo changed: {received!r}")
                     return
                 except TimeoutError:
                     assert time.monotonic() < deadline, "UDP application did not traverse combined provider"
@@ -419,7 +421,7 @@ def udp_balancing_config(mode, endpoint):
             policy["dns-next"] = "dns-out"
     settings = {"balance-mode": "packet", "dns-behaviour": policy,
                 "addresses": [{"address": address, "port": SERVICE, "weight": 1}
-                              for address in (HOST, "udp-balance.test", "tcp-balance.test")]}
+                              for address in (HOST, "udp-balance.test", "absent-balance.test", "tcp-balance.test")]}
     nodes = [node("in", "UdpListener", {"address": HOST, "port": APP}, "out"),
              node("out", "UdpConnector", settings)]
     if mode == "chain":
@@ -428,64 +430,72 @@ def udp_balancing_config(mode, endpoint):
 
 
 def run_udp_balancing(binary, mode):
-    """Initial and later weighted destinations share one selected DNS backend."""
+    """Keep the first datagram pending through the final TCP answer, then reuse the prepared list."""
     install_termination_handler()
     with RunDirectory("ww-udp-dns-policy-") as root, ExitStack() as stack:
         fixture = DnsFixture(stack, HOST, DNS)
         native = DnsFixture(stack, HOST, NATIVE, spoof=False)
         echo = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         echo.bind((HOST, SERVICE))
-
-        def serve_datagrams():
-            while True:
-                try:
-                    data, peer = echo.recvfrom(65536)
-                    echo.sendto(data, peer)
-                except OSError:
-                    return
-
-        DnsFixture.start(serve_datagrams)
+        echo.settimeout(3)
         (root / "config.json").write_text(json.dumps({"name": "udp-dns-policy", "nodes":
             udp_balancing_config(mode, f"{HOST}:{DNS}")}))
         (root / "core.json").write_text(json.dumps({**core_config(workers=2), "dns": {
-            "servers": [f"{HOST}:{NATIVE}"], "lookups": "b", "timeout-ms": 500,
-            "max-timeout-ms": 1000, "tries": 2}}))
+            "servers": [f"{HOST}:{NATIVE}"], "lookups": "b", "timeout-ms": 2000,
+            "max-timeout-ms": 3000, "tries": 2}}))
         with Process([binary], cwd=root, log_path=root / "stdout.log",
                      cleanup_signal=signal.SIGTERM) as process:
             client = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-            client.settimeout(.08)
-            received = set()
-            deadline = time.monotonic() + 10
-            for index in range(128):
-                process.check_running("UDP DNS policy runtime exited")
-                body = f"datagram-{index}".encode()
-                client.sendto(body, (HOST, APP))
-                try:
-                    reply, peer = client.recvfrom(65536)
-                    assert peer == (HOST, APP) and reply.startswith(b"datagram-"), "UDP echo changed"
-                    received.add(reply)
-                except TimeoutError:
-                    pass
-                assert time.monotonic() < deadline, "UDP DNS policy did not make progress"
-                expected = native if mode == "native" else fixture
-                if len(received) >= 16 and (mode == "disabled" or all(
-                        (name, network) in expected.names for name, network in
-                        (("udp-balance.test", "udp"), ("tcp-balance.test", "udp"),
-                         ("tcp-balance.test", "tcp")))):
-                    break
-            assert len(received) >= 16, "numeric UDP destinations stopped working"
-            if mode == "disabled":
-                assert fixture.counts == native.counts == {"udp": 0, "tcp": 0}, "disabled UDP queried DNS"
+            client.settimeout(3)
+            # Wait for the Linux listener bind so the very first application datagram
+            # reaches the line exactly once. A readiness exchange would warm its DNS cache.
+            deadline = time.monotonic() + 8
+            while not any(row.split()[1].endswith(f":{APP:04X}")
+                          for row in Path("/proc/net/udp").read_text().splitlines()[1:]):
+                process.check_running("UDP DNS policy runtime exited before bind")
+                require(time.monotonic() < deadline, "UDP DNS policy listener did not bind")
+                time.sleep(.02)
+
+            first = b"first datagram"
+            client.sendto(first, (HOST, APP))
+            expected, other = (native, fixture) if mode == "native" else (fixture, native)
+            if mode != "disabled":
+                queries = {("udp-balance.test", "udp"), ("absent-balance.test", "udp"),
+                           ("tcp-balance.test", "udp"), ("tcp-balance.test", "tcp")}
+                deadline = time.monotonic() + 3
+                while ("tcp-balance.test", "tcp") not in expected.names:
+                    process.check_running("UDP DNS policy runtime exited during preparation")
+                    require(time.monotonic() < deadline, f"missing preparation queries: {expected.names}")
+                    ready, _, _ = select.select([echo], [], [], .01)
+                    require(not ready, "application data escaped before the final DNS query")
+                ready, _, _ = select.select([echo], [], [], .1)
+                require(not ready, "application data escaped while the final DNS answer was withheld")
+                with expected.lock:
+                    require(set(expected.names) == queries, f"wrong preparation queries: {expected.names}")
+                    require(all(types == {b"\x00\x01"} for types in expected.query_types.values()),
+                            "packet DNS did not honor the IPv4-only policy")
+                    prepared = expected.names.copy()
+                expected.release_balance.set()
             else:
-                expected = native if mode == "native" else fixture
-                assert all((name, network) in expected.names for name, network in
-                           (("udp-balance.test", "udp"), ("tcp-balance.test", "udp"),
-                            ("tcp-balance.test", "tcp"))), "later UDP destinations bypassed selected DNS policy"
-                other = fixture if mode == "native" else native
-                assert other.counts == {"udp": 0, "tcp": 0}, f"UDP DNS transport fallback: {other.counts}"
+                prepared = {}
+
+            sender = None
+            for index in range(17):
+                body = first if index == 0 else f"datagram-{index}".encode()
+                if index:
+                    client.sendto(body, (HOST, APP))
+                data, peer = echo.recvfrom(65536)
+                require(data == body, f"wrong application datagram: {data!r}")
+                require(sender is None or sender == peer, "outgoing line changed its UDP socket")
+                sender = peer
+                echo.sendto(data, peer)
+                reply, source = client.recvfrom(65536)
+                require(source == (HOST, APP) and reply == body, f"UDP echo changed: {reply!r}")
             process.send_signal(signal.SIGTERM)
             require(process.wait(timeout=8) == 128 + signal.SIGTERM, "UDP DNS shutdown failed")
-    print(f"UDP packet balancing {mode}: initial/later DNS, TCP fallback, numeric destinations and no escape passed")
+            require(expected.names == prepared, f"unexpected UDP DNS activity: {expected.names}")
+            require(other.counts == {"udp": 0, "tcp": 0}, f"UDP DNS transport fallback: {other.counts}")
+    print(f"UDP packet balancing {mode} passed with one setup and no later DNS")
     return 0
 
 

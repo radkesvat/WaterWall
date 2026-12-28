@@ -6,33 +6,6 @@
 #include "tunnel_flow_advanced.h"
 #include "wloop_internal.h"
 
-/* There is one route per whole datagram, including a prepared head which
- * still awaits a grant. A split stream always uses the live line context.
- * This linked route FIFO was faster than an STC queue for bursts of 1 and
- * 128 packets in the benchmarks. See tests/benchmarks/README.md. */
-struct traffic_shaper_route_s
-{
-    routing_context_t       route;
-    traffic_shaper_route_t *next;
-};
-
-static size_t trafficshaperRouteCharge(const routing_context_t *route)
-{
-    return sizeof(traffic_shaper_route_t) - sizeof(*route) + routingcontextSnapshotCharge(route);
-}
-
-static traffic_shaper_route_t *trafficshaperTakeRoute(traffic_shaper_t *shaper)
-{
-    traffic_shaper_route_t *head = shaper->first_route;
-    if (head != NULL)
-    {
-        shaper->first_route = head->next;
-        if (head->next == NULL)
-            shaper->last_route = NULL;
-    }
-    return head;
-}
-
 static bool trafficshaperCostEmpty(buffer_budget_cost_t cost)
 {
     return cost.bytes == 0 && cost.charge == 0;
@@ -309,12 +282,6 @@ void trafficshaperDiscardPending(traffic_shaper_t *shaper)
         lineReuseBuffer(shaper->line, shaper->candidate);
         shaper->candidate = NULL;
     }
-    traffic_shaper_route_t *route;
-    while ((route = trafficshaperTakeRoute(shaper)) != NULL)
-    {
-        routingcontextReset(&route->route);
-        memoryFree(route);
-    }
     bufferqueueDestroy(&shaper->queue);
     trafficshaperRelease(shaper, shaper->retained_cost);
     trafficshaperNotify(shaper);
@@ -327,34 +294,22 @@ void trafficshaperDestroy(traffic_shaper_t *shaper)
     trafficshaperDiscardPending(shaper);
 }
 
-static void trafficshaperForward(traffic_shaper_t *shaper, sbuf_t *buffer, bool close_after,
-                                 traffic_shaper_route_t *route)
+static void trafficshaperForward(traffic_shaper_t *shaper, sbuf_t *buffer, bool close_after)
 {
     const traffic_shaper_ops_t *ops     = shaper->ops;
     void                       *context = shaper->context;
     line_t                     *line    = shaper->line;
-    if (! close_after && route == NULL)
+    if (! close_after && ! line->is_packet_line)
     {
         ops->forward(context, buffer);
         return;
     }
-    /* A normal flow or admitted wake protects this slot. A packet timer
-     * operates on the persistent worker line and needs a boundary around
-     * temporary route installation, even without an active traversal. */
+    // A packet timer can forward outside a traversal. Keep the forward
+    // and any quota-triggered close inside one operation.
     tunnel_t *owner = shaper->owner;
     wloop_t  *loop  = getCurrentWorker()->loop;
     wloopEnterOperation();
-    if (route != NULL)
-    {
-        routing_context_t saved = line->routing_context;
-        line->routing_context   = route->route;
-        memoryFree(route);
-        ops->forward(context, buffer);
-        routingcontextReset(&line->routing_context);
-        line->routing_context = saved;
-    }
-    else
-        ops->forward(context, buffer);
+    ops->forward(context, buffer);
     if (close_after && lineCanStartWork(line, owner))
         ops->close(context);
     wloopLeaveOperation(loop);
@@ -478,7 +433,7 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
             traffic_shaper_commit_t result = shaper->ops->commit(shaper->context, length, false, false);
             if (result == kTrafficShaperForward || result == kTrafficShaperForwardClose)
             {
-                trafficshaperForward(shaper, buffer, result == kTrafficShaperForwardClose, NULL);
+                trafficshaperForward(shaper, buffer, result == kTrafficShaperForwardClose);
                 if (replay && result == kTrafficShaperForward)
                     trafficshaperFinishHandoff(shaper);
                 return kTrafficShaperConsumed;
@@ -492,16 +447,7 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
         }
     }
 
-    const routing_context_t *route =
-        shaper->mode == kTrafficShaperDatagram || shaper->line->is_packet_line ? &shaper->line->routing_context : NULL;
-    buffer_budget_cost_t cost = trafficshaperCost(shaper, buffer);
-    if (route != NULL)
-    {
-        size_t extra = trafficshaperRouteCharge(route);
-        if (extra > SIZE_MAX - cost.charge)
-            return kTrafficShaperRefused;
-        cost.charge += extra;
-    }
+    const buffer_budget_cost_t cost = trafficshaperCost(shaper, buffer);
     // Refusal leaves an existing FIFO under its current timer or writer.
     // Acting on a transient hold here could withdraw its fair turn without
     // arranging a retry. The reservation itself is transactional.
@@ -515,16 +461,6 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
         if (trafficshaperPending(shaper) == 0)
             trafficshaperNotify(shaper);
         return kTrafficShaperRefused;
-    }
-    if (route != NULL)
-    {
-        traffic_shaper_route_t *entry = memoryAllocate(sizeof(*entry));
-        *entry                        = (traffic_shaper_route_t) {.route = routingcontextSnapshot(route)};
-        if (shaper->last_route != NULL)
-            shaper->last_route->next = entry;
-        else
-            shaper->first_route = entry;
-        shaper->last_route = entry;
     }
     if (! shaper->line->is_packet_line && trafficshaperCheckWriter(shaper) == kTunnelFlowStopped)
         return kTrafficShaperConsumed;
@@ -740,13 +676,9 @@ static void trafficshaperDrainAdmitted(void *userdata)
         trafficshaperClose(shaper);
         return;
     }
-    sbuf_t              *output = shaper->candidate;
-    buffer_budget_cost_t cost   = trafficshaperCost(shaper, output);
-    shaper->candidate           = NULL;
-    traffic_shaper_route_t *route = trafficshaperTakeRoute(shaper);
-    if (route != NULL)
-        cost.charge += trafficshaperRouteCharge(&route->route);
-    trafficshaperRelease(shaper, cost);
+    sbuf_t *output    = shaper->candidate;
+    shaper->candidate = NULL;
+    trafficshaperRelease(shaper, trafficshaperCost(shaper, output));
     if (! remaining && shaper->mode == kTrafficShaperDatagram && ! shaper->line->is_packet_line)
         tunnelCancelNotify(shaper->owner, shaper->line, shaper->upstream, kNotifyOutputSealed);
     /* Publish an empty FIFO after releasing costs and before delivery. */
@@ -754,7 +686,7 @@ static void trafficshaperDrainAdmitted(void *userdata)
     /* The provider has already rotated or removed any fair-turn ticket.
      * Its grant moves into forward, which owns any later settlement. */
     const bool final_stream = ! remaining && trafficshaperNormalStream(shaper) && result == kTrafficShaperForward;
-    trafficshaperForward(shaper, output, result == kTrafficShaperForwardClose, route);
+    trafficshaperForward(shaper, output, result == kTrafficShaperForwardClose);
     if (final_stream)
         trafficshaperFinishHandoff(shaper);
 }

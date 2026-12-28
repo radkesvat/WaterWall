@@ -134,7 +134,7 @@ receiver. On a worker packet line, a same-direction `Finish` can interrupt
 the batch. The publication gate then stops generation and the node recycles
 its remaining application buffer.
 
-Delayed duplicates keep the triggering packet or datagram's original route.
+Delayed duplicates use the same line. Packet addresses travel in the packet itself.
 The scheduler owns each copy on every submission result. On a normal line,
 the dispatcher propagates `Finish` and runs registered cleanup. Cleanup
 clears the trigger count and stops sends in both directions, including on abort.

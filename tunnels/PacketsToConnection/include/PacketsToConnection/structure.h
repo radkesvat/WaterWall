@@ -255,7 +255,7 @@ typedef struct ptc_lstate_s
     uint32_t                rx_uncredited;
     ptc_udp_flow_key_t      udp_flow_key;
     ip_addr_t               udp_local_addr;
-    ip_addr_t               udp_peer_addr;
+    ip_addr_t               peer_addr; // Original flow source for epoch checks, even after a hop rewrites the line.
     uint16_t                udp_local_port;
     uint16_t                udp_peer_port;
     line_t                 *owned_prev;

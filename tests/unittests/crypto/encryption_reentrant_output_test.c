@@ -34,7 +34,6 @@
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
-#include "net/datagram_peer.h"
 
 static twf_worker_env_t env;
 static tunnel_t        *prev, *encryption, *next;
@@ -462,38 +461,30 @@ static void testMixedDestinationMode(void)
     retire(stream);
 }
 
-static const char *const peers[] = {"192.0.2.7", "2001:db8::8", "192.0.2.9"};
-
-static void captureReply(tunnel_t *owner, line_t *line, sbuf_t *buf)
+/* Growing a full plaintext allocation calls sbufReserveSpace, whose
+ * dedicated allocation does not go through the pool ledger. */
+static void captureGrownReply(tunnel_t *owner, line_t *line, sbuf_t *buf)
 {
-    address_context_t sender = {0}, expected = {0};
-    twfRequire(outputs < ARRAY_SIZE(peers) && addresscontextSetIpAddressPort(&expected, peers[outputs], 8010 + outputs),
-               "invalid or duplicated reply");
-    twfRequire(datagramPeerTake(buf, &sender) && sender.port == expected.port &&
-                   ipAddrEqualsExact(&sender.ip_address, &expected.ip_address) && ! datagramPeerTake(buf, &sender),
-               "Encryption lost or corrupted a UDP reply sender");
-    captureDatagram(owner, line, buf);
+    captureDatagram(owner, line, twfTrackAcquired(buf));
 }
 
-static void testReplySender(void)
+static void testReplyBuffers(void)
 {
-    twfSetCase("Encryption preserves UDP sender through tag growth, in-place delivery and short headroom");
+    twfSetCase("Encryption preserves UDP replies through tag growth, in-place delivery and short headroom");
     encoding = ! ENCODE_UPSTREAM;
     outputs = finishes             = 0;
-    prev->fnPayloadD               = captureReply;
-    line_t *line                   = twfObservedLine(prev);
-    line->wants_datagram_peer      = true;
+    line_t            *line        = twfObservedLine(prev);
     address_context_t *destination = lineGetDestinationAddressContext(line);
     twfRequire(addresscontextSetIpAddressPortProtocol(destination, "192.0.2.1", 53, IP_PROTO_UDP), "invalid route");
     tunnelNextUpstreamInit(prev, line);
-    for (unsigned i = 0; i < ARRAY_SIZE(peers); ++i)
+    for (unsigned i = 0; i < 3; ++i)
     {
         sbuf_t *buf;
         if (encoding)
         {
             buf = bufferpoolGetSmallBuffer(env.pool);
             if (i == 2)
-                buf->data = buf->head + sizeof(datagram_peer_t);
+                buf->data = buf->head;
             expected_length = i == 0 ? sbufGetWritableCapacity(buf) : i == 1 ? 17 : 0;
             twfRequire(expected_length <= kEncryptionHardMaxFramePayload, "unexpected small buffer geometry");
             sbufSetLength(buf, expected_length);
@@ -504,14 +495,11 @@ static void testReplySender(void)
             expected_length = i == 2 ? 0 : 17;
             buf             = makeDatagram(expected_length, true);
         }
-        sockaddr_u sender = {0};
-        sockaddrSetIpAddressPort(&sender, peers[i], 8010 + i);
-        datagramPeerStore(buf, &sender);
+        prev->fnPayloadD = encoding && i == 0 ? captureGrownReply : captureDatagram;
         tunnelPrevDownstreamPayload(next, line, buf);
-        twfRequire(outputs == i + 1 && destination->port == 53, "encrypted reply delivery or route changed");
+        twfRequire(outputs == i + 1 && destination->port == 53, "encrypted reply delivery or endpoint changed");
     }
     retire(line);
-    prev->fnPayloadD = captureDatagram;
 }
 
 static void testDatagramBoundaries(bool encode)
@@ -619,9 +607,9 @@ int main(void)
     twfRequire(globalstateInitializeSecureRandom(), "secure random initialization failed");
     twfRequire(frandGlobalInit(), "random initialization failed");
     twfRequire(wCryptoGlobalInit() == kWCryptoOk, "crypto initialization failed");
-    twfWorkerEnvSetup(&env, 65536, kEncryptionFramePrefixSize + sizeof(datagram_peer_t));
+    twfWorkerEnvSetup(&env, 65536, kEncryptionFramePrefixSize);
     node_t descriptor             = nodeGet();
-    node_t source                 = {.type = (char *) "Source", .required_padding_left = sizeof(datagram_peer_t)};
+    node_t source                 = {.type = (char *) "Source"};
     descriptor.node_settings_json = cJSON_Parse("{\"password\":\"fixture\",\"kdf-iterations\":1}");
     prev                          = tunnelCreate(&source, 0, 0);
     encryption                    = descriptor.createHandle(&descriptor);
@@ -663,7 +651,7 @@ int main(void)
     for (size_t i = 0; i < sizeof(datagram_bytes); ++i)
         datagram_bytes[i] = (uint8_t) (i ^ (i >> 8));
     testMixedDestinationMode();
-    testReplySender();
+    testReplyBuffers();
     testDatagramBoundaries(true);
     testDatagramBoundaries(false);
     testDatagramReentry(true);

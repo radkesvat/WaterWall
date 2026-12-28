@@ -1,96 +1,109 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "net/tunnel_admission.h"
 
-bool udpconnectorLinestateInitialize(udpconnector_lstate_t *ls, tunnel_t *t, line_t *l)
+bool udpconnectorLinestateInitialize(udpconnector_lstate_t *ls, tunnel_t *t, line_t *line)
 {
-    *ls = (udpconnector_lstate_t) {
-        .tunnel                           = t,
-        .line                             = l,
-        .idle_handle                      = NULL,
-        .line_idle_id                     = 0,
-        .fixed_binding                    = NULL,
-        .peer_bindings                    = udpconnector_peer_binding_map_init(),
-        .bindings_head                    = NULL,
-        .bindings_count                   = 0,
-        .packet_dns_requests              = NULL,
-        .packet_destinations              = NULL,
-        .packet_destinations_count        = 0,
-        .packet_initial_destination_index = 0,
-        .established                      = false,
-        .route_destination_pinned         = false,
-    };
+    *ls                           = (udpconnector_lstate_t) {.tunnel = t, .line = line};
+    udpconnector_worker_t *worker = udpconnectorLineWorker(t, line);
+    if (worker->quiescing)
+        return false;
 
-    bufferbudgetInit(&ls->write_budget, (buffer_budget_cost_t) {kUdpMaxPauseQueueSize, kUdpMaxPauseQueueSize});
-    udpconnector_tstate_t *ts = tunnelGetState(t);
-    if (ts->balance_mode == kUdpConnectorBalanceModePacket)
+    if (worker->idle_table == NULL)
     {
-        uint32_t count = ts->destinations_count > 0 ? ts->destinations_count : 1;
-
-        size_t packet_destinations_size;
-        if (! memoryTryComputeArraySize((size_t) count, sizeof(*ls->packet_destinations), &packet_destinations_size))
-        {
-            LOGE("UdpConnector: packet destination cache size is not representable");
+        worker->idle_table = localIdleTableTryCreate(getWorkerLoop(lineGetWID(line)));
+        if (worker->idle_table == NULL)
             return false;
-        }
-
-        ls->packet_destinations       = memoryAllocateZero(packet_destinations_size);
-        ls->packet_destinations_count = count;
-        for (uint32_t i = 0; i < count; ++i)
-        {
-            ls->packet_destinations[i].pending_queue = bufferqueueCreate(kUdpPauseQueueCapacity);
-            bufferqueueAttachBudget(&ls->packet_destinations[i].pending_queue, &ls->write_budget);
-        }
     }
 
+    ls->idle_handle = localidletableCreateItem(
+        worker->idle_table, ++worker->next_line_idle_id, ls, udpconnectorOnIdleConnectionExpire, kUdpInitExpireTime);
+    if (ls->idle_handle == NULL)
+    {
+        LOGE("UdpConnector: failed to register idle item for line");
+        return false;
+    }
+
+    ls->next = worker->head;
+    if (ls->next != NULL)
+        ls->next->prev = ls;
+    worker->head = ls;
     return true;
 }
 
-static void udpconnectorCancelPacketDnsRequests(udpconnector_lstate_t *ls)
+static void udpconnectorRemoveLineIdle(udpconnector_lstate_t *ls)
 {
-    udpconnector_packet_dns_request_t *request = ls->packet_dns_requests;
-
-    while (request != NULL)
+    local_idle_item_t *item = ls->idle_handle;
+    ls->idle_handle         = NULL;
+    item->userdata          = NULL;
+    // A worker drain detaches the item before calling us.
+    if (item->table != NULL && ! localidletableRemoveIdleItem(item->table, item))
     {
-        udpconnector_packet_dns_request_t *next = request->next;
-        request->cancelled                      = true;
-        request->prev                           = NULL;
-        request->next                           = NULL;
-        request                                 = next;
-    }
-
-    ls->packet_dns_requests = NULL;
-}
-
-static void udpconnectorPacketDestinationCachesDestroy(udpconnector_lstate_t *ls)
-{
-    if (ls->packet_destinations != NULL)
-    {
-        for (uint32_t i = 0; i < ls->packet_destinations_count; ++i)
-        {
-            addresscontextReset(&ls->packet_destinations[i].dest_ctx);
-            bufferqueueDestroy(&ls->packet_destinations[i].pending_queue);
-        }
-
-        memoryFree(ls->packet_destinations);
-        ls->packet_destinations       = NULL;
-        ls->packet_destinations_count = 0;
-    }
-
-    addresscontextReset(&ls->packet_base_dest_ctx);
-}
-
-void udpconnectorReleasePacketState(udpconnector_lstate_t *ls)
-{
-    if (UNLIKELY(ls->idle_handle != NULL || ls->fixed_binding != NULL || ls->bindings_head != NULL ||
-                 ls->bindings_count != 0 || udpconnector_peer_binding_map_size(&ls->peer_bindings) != 0))
-    {
-        LOGF("UdpConnector: line state still owns an idle item or peer binding during destruction");
+        LOGF("UdpConnector: failed to remove idle item for line");
         abortProgramNow(1);
     }
+}
 
-    udpconnectorCancelPacketDnsRequests(ls);
-    udpconnectorPacketDestinationCachesDestroy(ls);
-    bufferbudgetAssertEmpty(&ls->write_budget);
-    udpconnector_peer_binding_map_drop(&ls->peer_bindings);
+static void detachSocket(wio_t **slot)
+{
+    wio_t *io = *slot;
+    if (io == NULL)
+        return;
+    *slot = NULL;
+    weventSetUserData(io, NULL);
+    wioSetCallBackRead(io, NULL);
+    wioSetCallBackClose(io, NULL);
+    wioClose(io);
+}
+
+static void detachResources(udpconnector_lstate_t *ls)
+{
+    // Only admitted items enter the worker list or acquire resources.
+    if (ls->idle_handle == NULL)
+        return;
+
+    if (ls->prev != NULL)
+        ls->prev->next = ls->next;
+    else
+        udpconnectorLineWorker(ls->tunnel, ls->line)->head = ls->next;
+    if (ls->next != NULL)
+        ls->next->prev = ls->prev;
+    ls->prev = ls->next = NULL;
+
+    udpconnectorRemoveLineIdle(ls);
+    udpIngressDrop(&ls->ingress, ls->line, ls->tunnel);
+    detachSocket(&ls->v4);
+    detachSocket(&ls->v6);
+    memoryFree(ls->targets);
+    ls->targets = NULL;
+}
+
+void udpconnectorLinestateDestroy(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
+{
+    discard reason;
+    assert(lineIsOnCurrentWorker(line));
+    udpconnector_lstate_t *ls = lineGetState(line, t);
+    detachResources(ls);
+    lineZeroState(ls, sizeof(*ls));
+}
+
+void udpconnectorRetire(udpconnector_lstate_t *ls)
+{
+    tunnel_t *t    = ls->tunnel;
+    line_t   *line = ls->line;
+    detachResources(ls);
+    if (line->close_deadline_ms != 0 || linePayloadParked(line, true) || linePayloadParked(line, false))
+        tunnelFailLine(t, line);
+    else
+        tunnelCloseFrom(t, line);
+}
+
+void udpconnectorOnIdleConnectionExpire(local_idle_item_t *idle)
+{
+    udpconnector_lstate_t *ls = idle->userdata;
+    assert(ls && ls->idle_handle == idle);
+    if (idle->table != NULL)
+        LOGW("UdpConnector: expired 1 udp connection");
+    udpconnectorRetire(ls);
 }

@@ -345,14 +345,15 @@ When a UDP datagram from an accepted association arrives:
 When a reply comes back from the next tunnel:
 
 - the reply payload is wrapped into a SOCKS5 UDP response header
-- the source address in that header identifies the remote endpoint associated with that reply
+- the source field identifies the requested endpoint
 - the wrapped datagram is sent back toward the previous node
 
-With `UdpConnector` on the same remote line and `"balance-mode": "packet"`,
-different servers can answer datagrams from one flow. Each reply carries the
-responding server's IP and port, even when replies arrive out of order or a
-queue delays the datagram. This requires the return path to preserve the
-datagram's sender metadata.
+Each reply carries the address type, exact address or domain bytes and
+port requested by the client. A DNS name stays a name after resolution.
+For example, if the client requests X and `UdpConnector` sends to
+configured servers A and B in packet mode, both replies identify X.
+This holds even if B answers first or a transform replaces the buffer.
+Each client and requested endpoint has a separate remote line.
 
 #### Outbound UDP processing
 

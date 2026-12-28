@@ -15,8 +15,8 @@ typedef atomic_u32_t line_allocation_refs_t;
 
 enum
 {
-    kLineMaxUsers   = 4,
-    kLineMarkSize   = 16,
+    kLineMaxUsers = 4,
+    kLineMarkSize = 16,
     // Both directions share these independent ceilings on a normal line.
     kLineQueueLimit     = 8U << 20,
     kLineControlReserve = 64U << 10,
@@ -68,32 +68,6 @@ typedef struct routing_context_s
     uint16_t          peer_source_port;    // Original sender's port, which can differ from src_ctx.port.
 } routing_context_t;
 
-/* A queued datagram owns both endpoints, including observations attached
- * to numeric addresses and names borrowed by the submitting callback. */
-static inline routing_context_t routingcontextSnapshot(const routing_context_t *route)
-{
-    return (routing_context_t) {
-        .src_ctx             = addresscontextSnapshot(&route->src_ctx),
-        .dest_ctx            = addresscontextSnapshot(&route->dest_ctx),
-        .local_listener_port = route->local_listener_port,
-        .peer_source_port    = route->peer_source_port,
-    };
-}
-
-static inline size_t routingcontextSnapshotCharge(const routing_context_t *route)
-{
-    return sizeof(*route) + addresscontextSnapshotNameBytes(&route->src_ctx) +
-           addresscontextSnapshotNameBytes(&route->dest_ctx);
-}
-
-static inline void routingcontextReset(routing_context_t *route)
-{
-    addresscontextReset(&route->src_ctx);
-    addresscontextReset(&route->dest_ctx);
-    route->local_listener_port = 0;
-    route->peer_source_port    = 0;
-}
-
 /*
  * A normal line connects the tunnels participating in one flow. A packet
  * line is shared by many packets on one worker. After publication only the
@@ -117,10 +91,9 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     uint8_t prefer_ordinary_read_upstream : 1;   // Prefer in-memory reads over splice from the listener toward next.
     uint8_t prefer_ordinary_read_downstream : 1; // Prefer in-memory reads over splice from the connector toward prev.
     uint8_t watch_eof_while_paused : 1; // Change through lineSetWatchEOFWhilePaused() to wake a parked listener.
-    uint8_t fallback_mode : 1;                   // Use fallback rules when choosing and closing the TCP connection.
-    uint8_t peer_write_shutdown : 1;             // The TCP peer stopped sending but may still receive.
-    uint8_t wants_datagram_peer : 1;             // Ask UdpConnector to save the sender with each reply.
-    uint8_t has_mark : 1;                        // A routing mark was assigned, even if all its bytes are zero.
+    uint8_t fallback_mode : 1;          // Use fallback rules when choosing and closing the TCP connection.
+    uint8_t peer_write_shutdown : 1;    // The TCP peer stopped sending but may still receive.
+    uint8_t has_mark : 1;               // A routing mark was assigned, even if all its bytes are zero.
 
     // Dispatch follows the same path through final cleanup, even after the creator retires.
     tunnel_t                 *creator;              // Tunnel that opened this line. NULL on raw and packet lines.
@@ -140,12 +113,12 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     buffer_budget_t           default_budget;
     line_direction_t          directions[2];
 
-    generic_pool_t **pools;            // Per-worker pools for returning this allocation after final release.
-    struct list_head progress_slots;   // At most one entry per interested receiver.
-    struct list_node progress_link;    // A line with pending progress is either ready or parked.
+    generic_pool_t **pools;          // Per-worker pools for returning this allocation after final release.
+    struct list_head progress_slots; // At most one entry per interested receiver.
+    struct list_node progress_link;  // A line with pending progress is either ready or parked.
     bool             progress_ready;
 
-    routing_context_t routing_context;           // Source, destination, transport and ports for this flow or packet.
+    routing_context_t routing_context;           // Flow metadata. Packet-specific addresses stay in the packet.
     line_mark_t       mark;                      // Optional 16-byte routing label, valid when has_mark is set.
     line_user_auth_t  user_auths[kLineMaxUsers]; // User identities and credentials recorded by authentication layers.
 

@@ -176,6 +176,9 @@ Consumers import helpers directly from support; CLI entry paths stay stable.
   marker before any network mutation, including installing cleanup handlers.
 - `wwtest.fixtures.stream_close` shares the upload and response exchanges for
   ENet, GNS and KCP. Each case selects the direction and endpoint.
+- [`wwtest.fixtures.socks_udp`](python/wwtest/fixtures/socks_udp.py) opens
+  loopback SOCKS associations and verifies complete datagrams in both directions.
+  Each probe controls backend replies and owns the sockets through its `ExitStack`.
 - `wwtest.speedtest.client_summary` checks one aggregate against the configured
   mode, streams and measured traffic. Keep workload-specific loss allowances
   at the call site.

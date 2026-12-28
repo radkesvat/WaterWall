@@ -1,12 +1,12 @@
 {
-  "name": "socks5-udp-pool-stale-reply-probe",
+  "name": "socks5-udp-outbound-isolation-probe",
   "nodes": [
     {
       "name": "proxy-listener",
       "type": "TcpUdpListener",
       "settings": {
         "address": "127.0.0.1",
-        "port": 24730,
+        "port": 24710,
         "nodelay": true
       },
       "next": "socks5-server"
@@ -27,7 +27,11 @@
       "type": "UdpConnector",
       "settings": {
         "address": "dest_context->address",
-        "port": "dest_context->port"
+        "port": "dest_context->port",
+        "dns-behaviour": {
+          "resolve": true,
+          "strategy": "only-ipv4"
+        }
       }
     }
   ]

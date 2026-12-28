@@ -2,7 +2,7 @@
 
 #include "buffer_budget.h"
 #include "buffer_stream.h"
-#include "routed_payload.h"
+#include "line.h"
 #include "wloop.h"
 
 enum
@@ -15,13 +15,9 @@ enum
     kIpv4StreamTurnPackets      = 64
 };
 
-/* A complete input can outlive its delivery frame. Preserve each read's
- * independent packet route and, for heartbeat replies, its carrier route. */
 typedef struct ipv4stream_batch_s
 {
     sbuf_t              *buf;
-    routing_context_t   *packet_route;
-    routing_context_t   *reply_route;
     buffer_budget_cost_t cost;
 } ipv4stream_batch_t;
 
@@ -36,7 +32,7 @@ typedef struct ipv4stream_batch_s
 typedef struct ipv4stream_input_s
 {
     ipv4stream_batch_queue_t pending;
-    ipv4stream_batch_t       active;
+    buffer_budget_cost_t     active_cost;
     buffer_budget_t          budget;
     wloop_deferred_t         wake;
     tunnel_t                *owner;
@@ -65,8 +61,7 @@ void ipv4streamInputReset(ipv4stream_input_t *input);
 
 /* Takes buf except on Rejected. A queued delivery follows every earlier
  * byte including the current batch's incomplete suffix. */
-ipv4stream_input_result_t ipv4streamInputAdmit(ipv4stream_input_t *input, buffer_stream_t *stream, sbuf_t *buf,
-                                               line_t *packet_line, line_t *reply_line);
+ipv4stream_input_result_t ipv4streamInputAdmit(ipv4stream_input_t *input, buffer_stream_t *stream, sbuf_t *buf);
 void                      ipv4streamInputAdvance(ipv4stream_input_t *input, buffer_stream_t *stream);
 
 /* Retain a large batch in place instead of expanding it into thousands of
@@ -76,4 +71,3 @@ void                      ipv4streamInputAdvance(ipv4stream_input_t *input, buff
  * batch and assumes responsibility for that release. */
 bool ipv4streamInputDefer(ipv4stream_input_t *input, buffer_stream_t *stream, tunnel_t *owner, line_t *carrier,
                           WLoopDeferredFn run);
-routing_context_t *ipv4streamInputCopyRoute(const routing_context_t *route);

@@ -4,7 +4,7 @@
  * and line pools. Calls to another line in either direction wait until the
  * current traversal returns. Self and ancestor calls wait for their own slot.
  * Also exercises transparent forwarding, protected cleanup, a large backlog, yield,
- * packet route snapshots and drain.
+ * packet ordering, checksum intent and drain.
  * Checks: brackets mark an active frame, lowercase letters record events
  * at their destinations, and capital letters identify recipients of Finish.
  * CTest: waterwall.tunnel_dispatch_unit
@@ -1862,56 +1862,53 @@ static void caseYield(twf_worker_env_t *env)
     checkDeath(l);
 }
 
-/* B borrows L1 and owns L2. Its input on L1 changes the destination on
- * L2 again before the worker can deliver through the transparent C. */
+/* B borrows L1 and owns L2. Each line keeps its own destination through
+ * the delayed handoff to the transparent C and the final recipient D. */
 static void sendCompanionDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    lineReuseBuffer(l, buf);
+    twfRequire(lineGetDestinationAddressContext(l)->port == 9000, "companion changed the client destination");
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
         tunnelDownstreamEst(t, other_line);
-    routing_context_t *route      = lineGetRoutingContext(other_line);
-    char               borrowed[] = "first";
-    addresscontextDomainSetConstMem(&route->src_ctx, borrowed, 5);
-    twfRequire(addresscontextSetObservedDomain(&route->dest_ctx, (const uint8_t *) "seen", 4), "missing observation");
-    route->local_listener_port = 101;
-    route->peer_source_port    = 202;
-    tunnelNextUpstreamPayload(t, other_line, payload(other_line, 'u'));
-    borrowed[0] = '!';
-    addresscontextReset(&route->src_ctx);
-    addresscontextDomainSetByString(&route->dest_ctx, "later");
-    route->local_listener_port = 303;
-    route->peer_source_port    = 404;
+    tunnelNextUpstreamPayload(t, other_line, buf);
 }
 
 static void receiveCompanionDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     routing_context_t *route = lineGetRoutingContext(l);
     twfRequire(l == other_line && t == path[kD] && route->local_listener_port == 101 &&
-                   route->peer_source_port == 202 && route->src_ctx.domain != NULL &&
+                   route->peer_source_port == 202 && route->dest_ctx.port == 53 && route->src_ctx.domain != NULL &&
                    strcmp(route->src_ctx.domain, "first") == 0 && ! route->src_ctx.domain_constant &&
                    addresscontextIsIp(&route->dest_ctx) && route->dest_ctx.domain != NULL &&
                    strcmp(route->dest_ctx.domain, "seen") == 0,
                "queued datagram lost its route, observation or borrowed name");
-    addresscontextDomainSetByString(&route->dest_ctx, "replacement");
     discard consume(l, buf);
 }
 
 static void caseDatagramRoute(twf_worker_env_t *env)
 {
-    twfSetCase("companion datagram owns its route through yield and retirement");
-    path[kB]->fnEstD     = countFiller;
-    path[kB]->fnPayloadU = sendCompanionDatagram;
-    path[kD]->fnPayloadU = receiveCompanionDatagram;
-    line_t *root         = createLine(path[kA]);
+    twfSetCase("companion line owns its endpoint through yield and retirement");
+    path[kB]->fnEstD           = countFiller;
+    path[kB]->fnPayloadU       = sendCompanionDatagram;
+    path[kD]->fnPayloadU       = receiveCompanionDatagram;
+    line_t            *root    = createLine(path[kA]);
+    routing_context_t *ingress = lineGetRoutingContext(root);
+    twfRequire(addresscontextSetIpAddressPortProtocol(&ingress->dest_ctx, "127.0.0.1", 9000, IP_PROTO_UDP),
+               "invalid UDP client endpoint");
+    addresscontextDomainSetConstMem(&ingress->src_ctx, "first", 5);
+    ingress->local_listener_port = 101;
+    ingress->peer_source_port    = 202;
     tunnelNextUpstreamInit(path[kA], root);
     for (unsigned mode = 0; mode < 3; ++mode)
     {
-        const bool cancel        = mode == 2;
-        events                   = (twf_trace_t) {0};
-        other_line               = createLine(path[kB]);
+        const bool cancel = mode == 2;
+        events            = (twf_trace_t) {0};
+        other_line        = createLine(path[kB]);
+        lineCopyIngressContext(other_line, root);
         routing_context_t *route = lineGetRoutingContext(other_line);
         twfRequire(addresscontextSetIpAddressPortProtocol(&route->dest_ctx, "127.0.0.2", 53, IP_PROTO_UDP),
                    "invalid datagram endpoint");
+        twfRequire(addresscontextSetObservedDomain(&route->dest_ctx, (const uint8_t *) "seen", 4),
+                   "missing observation");
         if (mode == 1)
             addresscontextSetTransportOffer(&route->dest_ctx, kAddressContextTransportBoth);
         tunnelNextUpstreamInit(path[kB], other_line);
@@ -1925,10 +1922,9 @@ static void caseDatagramRoute(twf_worker_env_t *env)
         if (! cancel)
         {
             twfRequireEqualText(events.seq, "u", "lost companion datagram");
-            twfRequire(route->src_ctx.domain == NULL && route->dest_ctx.domain != NULL &&
-                           strcmp(route->dest_ctx.domain, "later") == 0 && route->local_listener_port == 303 &&
-                           route->peer_source_port == 404,
-                       "delivery changed the current route");
+            twfRequire(route->dest_ctx.port == 53 && ingress->dest_ctx.port == 9000 &&
+                           ! lineQueuedCost(other_line, true).charge,
+                       "companion delivery changed endpoints or retained a charge");
             closeHere(path[kB], other_line);
         }
         checkDeath(other_line);
@@ -2093,35 +2089,27 @@ static void queuePacketBurst(tunnel_t *sink, line_t *packet, sbuf_t *buf)
 
 static void packetReply(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    discard                  t;
-    const routing_context_t *route = lineGetRoutingContext(l);
-    twfRequire(strcmp(route->dest_ctx.domain, "original.test") == 0 && route->peer_source_port == 77 &&
-                   route->src_ctx.type_ip && route->src_ctx.domain != NULL &&
-                   strcmp(route->src_ctx.domain, "seen") == 0,
-               "deferred packet used a later route");
+    discard t;
+    twfRequire(l->is_packet_line && sbufGetLength(buf) == 1 && *sbufGetRawPtr(buf) == 'p' + packet_count &&
+                   sbufGetRecalculateChecksum(buf) == (packet_count == 0),
+               "deferred packet changed bytes, order or checksum intent");
     ++packet_count;
     lineReuseBuffer(l, buf);
 }
 
 static void sendPacket(tunnel_t *sink, line_t *packet)
 {
-    routing_context_t *route = lineGetRoutingContext(packet);
-    addresscontextDomainSetByString(&route->dest_ctx, "original.test");
-    twfRequire(addresscontextSetIpAddress(&route->src_ctx, "127.0.0.1") &&
-                   addresscontextSetObservedDomain(&route->src_ctx, (const uint8_t *) "seen", 4),
-               "cannot set packet source");
-    route->peer_source_port = 77;
-    tunnelUpstreamPayload(sink, packet, payload(packet, 'p'));
-    addresscontextDomainSetByString(&route->dest_ctx, "changed.test");
-    addresscontextReset(&route->src_ctx);
-    route->peer_source_port = 78;
+    sbuf_t *buf = payload(packet, 'p');
+    sbufSetRecalculateChecksum(buf, true);
+    tunnelUpstreamPayload(sink, packet, buf);
 }
 
 static void publishFromNormalLine(tunnel_t *source, line_t *l)
 {
     line_t *packet = tunnelchainGetWorkerPacketLine(tunnelGetChain(source), lineGetWID(l));
     sendPacket(source->next, packet);
-    twfRequire(packet_count == 0 && lineRunnableEventCount(packet) == 1 && twfLineRefCount(packet) == 2,
+    tunnelUpstreamPayload(source->next, packet, payload(packet, 'q'));
+    twfRequire(packet_count == 0 && lineRunnableEventCount(packet) == 2 && twfLineRefCount(packet) == 2,
                "an idle packet line interrupted the normal callback or lost its reference");
 }
 
@@ -2155,15 +2143,13 @@ static void queueBeforePacketBypass(tunnel_t *source, line_t *normal, sbuf_t *bu
 
 static void casePacketOrder(tunnel_t *source, tunnel_t *relay, tunnel_t *sink, line_t *packet)
 {
-    twfSetCase("a normal-to-packet handoff queues a snapshot even on an idle packet line");
+    twfSetCase("a normal-to-packet handoff queues distinct opaque records on an idle packet line");
     line_t *normal = lineCreateForTunnel(source, 0);
     lineRef(normal);
     source->fnEstD   = publishFromNormalLine;
     sink->fnPayloadU = packetReply;
     tunnelDownstreamEst(source, normal);
-    twfRequire(packet_count == 1 && twfLineRefCount(packet) == 1 &&
-                   strcmp(packet->routing_context.dest_ctx.domain, "changed.test") == 0,
-               "packet handoff changed the source's later context");
+    twfRequire(packet_count == 2 && twfLineRefCount(packet) == 1, "packet handoff lost a record or leaked a reference");
     tunnelCloseFrom(source, normal);
     twfRequireOwnedLineReclaimed(normal, "normal source of a packet");
     packet_count           = 0;
@@ -2282,7 +2268,7 @@ static void casePacketAndStop(twf_worker_env_t *env)
     line_t         *packet  = tunnelchainGetWorkerPacketLine(chain, 0);
     twfRequirePacketHold(packet);
     casePacketOrder(source, first, sink, packet);
-    twfSetCase("packet snapshots, persistent lifetime and pending work at quiescence");
+    twfSetCase("packet bytes, persistent lifetime and pending work at quiescence");
     sink->fnPayloadU    = queuePacketBurst;
     sink->onLineCleanup = cleanupDuringPacketBurst;
     other_line          = lineCreateForTunnel(sink, 0);
@@ -2305,10 +2291,7 @@ static void casePacketAndStop(twf_worker_env_t *env)
     sendPacket(sink, packet);
     twfRequire(packet_count == 0 && twfLineRefCount(packet) == 2, "reply did not wait for the next turn");
     discard wloopProcessEvents(env->loop, 0);
-    twfRequire(packet_count == 1 && twfLineRefCount(packet) == 1 &&
-                   strcmp(packet->routing_context.dest_ctx.domain, "changed.test") == 0 &&
-                   packet->routing_context.peer_source_port == 78,
-               "packet delivery clobbered the current route");
+    twfRequire(packet_count == 1 && twfLineRefCount(packet) == 1, "packet delivery failed to settle after a yield");
     twfSetCase("a packet bypass preserves sink order after a different line drains");
     relay->fnPayloadU = yieldAfterBatch;
     sendPacket(relay, packet);
@@ -2494,7 +2477,7 @@ int main(void)
     caseFeedbackAcrossClose(&env, kFeedbackOnly);
     caseDecisionAfterByteLimit(&env);
     caseSocketAndFifo(&env);
-    caseDirectRouteExit(&env);
+    caseDirectDeliveryExit(&env);
     caseDatagramRoute(&env);
     caseLargeBacklog(&env);
     caseTransparentAndReuse(env.loop);

@@ -14,7 +14,7 @@ void domainresolverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     }
 
     /* A paused UDP source drops fresh arrivals. Keep the first
-     * datagram and its route before pausing even on a flexible offer. */
+     * datagram before pausing even on a flexible offer. */
     ls->stream = addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)) == kAddressContextTransportTcp &&
                  ! l->is_packet_line;
     if (! ls->stream)
@@ -25,17 +25,5 @@ void domainresolverTunnelUpstreamInit(tunnel_t *t, line_t *l)
         bufferqueueAttachBudget(&ls->pending, &ls->pending_budget);
     }
 
-    bool resolving = false;
-    if (UNLIKELY(! domainresolverStartResolveIfNeeded(t, l, ls, &resolving)))
-    {
-        domainresolverCloseLine(t, l);
-        return;
-    }
-
-    if (resolving)
-    {
-        return;
-    }
-
-    domainresolverOpenPath(t, l, false);
+    domainresolverStart(t, l, ls);
 }

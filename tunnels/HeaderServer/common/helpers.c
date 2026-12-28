@@ -68,14 +68,7 @@ bool headerserverLoadSettings(headerserver_tstate_t *ts, const cJSON *settings)
 
 void headerserverOpen(tunnel_t *t, line_t *l, sbuf_t *first)
 {
-    headerserver_lstate_t       *ls = lineGetState(l, t);
-    const headerserver_tstate_t *ts = tunnelGetState(t);
-    /* A queued datagram can reinstall a route captured before this Init.
-     * Decide on the incoming offer before a later selector changes it. */
-    const bool rewrite_datagrams =
-        ts->override_mode == kHeaderServerOverrideModeConstant &&
-        (addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)) & kAddressContextTransportUdp) != 0;
+    headerserver_lstate_t *ls = lineGetState(l, t);
     nextinitgateOpen(&ls->gate, t, l, first);
-    if (! rewrite_datagrams)
-        tunnelMakeTransparent(t, l);
+    tunnelMakeTransparent(t, l);
 }

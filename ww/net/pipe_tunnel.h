@@ -29,7 +29,10 @@ void pipetunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 /**
  * @brief Pipe to a specific WID.
  * Copies ingress metadata, the source line's current mark and destination transport
- * offer before destination-worker Init. A source transport's outstanding write
+ * offer before destination-worker Init. An offer allowing UDP also copies
+ * the destination and keeps whole datagrams in both directions for the
+ * lifetime of the pair. Only exact TCP permits splitting a handoff.
+ * A source transport's outstanding write
  * hold applies to the companion before Init. Each worker parks data until
  * its consumer is available and publishes its own hold to the other worker.
  *

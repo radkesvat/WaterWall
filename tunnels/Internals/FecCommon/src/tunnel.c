@@ -1,23 +1,11 @@
 #include "buffer_queue.h"
 #include "codec.h"
-#include "datagram_peer.h"
 #include "loggers/network_logger.h"
-#include "routed_payload.h"
 #include "settings.h"
 #include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
 #include "tunnel_progress.h"
-
-#define i_type fec_route_queue_t
-#define i_key  routing_context_t *
-#include "stc/deque.h"
-
-typedef struct fec_output_s
-{
-    buffer_queue_t         packets;
-    fec_route_queue_t      routes;
-} fec_output_t;
 
 typedef struct fec_line_s fec_line_t;
 
@@ -52,9 +40,8 @@ struct fec_line_s
     uint64_t        peer;
     uint64_t        deadline;
     buffer_budget_t budget;
-    fec_output_t       wire;
-    fec_output_t       plain;
-    routing_context_t *repair_route;
+    buffer_queue_t  wire;
+    buffer_queue_t  plain;
     bool            draining;
 };
 
@@ -101,83 +88,30 @@ static void armTimer(fec_line_t *ls)
     ls->deadline = next;
 }
 
-/* A later transform can select TCP for the carrier after FEC selected UDP.
- * Staged datagrams still need both endpoints, including borrowed names. */
-static routing_context_t *captureRoute(fec_line_t *ls, const routing_context_t *source)
-{
-    const buffer_budget_cost_t cost = {.charge = routingcontextSnapshotCharge(source)};
-    if (! bufferbudgetTryAcquire(&ls->budget, cost))
-        return NULL;
-    routing_context_t *route = memoryAllocate(sizeof(*route));
-    *route                   = routingcontextSnapshot(source);
-    return route;
-}
-
-static routing_context_t *releaseRoute(fec_line_t *ls, routing_context_t *route)
-{
-    bufferbudgetReleaseCharge(&ls->budget, routingcontextSnapshotCharge(route));
-    return route;
-}
-
-static void discardRepairRoute(fec_line_t *ls)
-{
-    if (ls->repair_route != NULL)
-    {
-        lineDiscardPayloadRoute(releaseRoute(ls, ls->repair_route));
-        ls->repair_route = NULL;
-    }
-}
-
 static void cancelWriters(fec_line_t *ls)
 {
     tunnelCancelUpstreamRetry(ls->tunnel, ls->line);
     tunnelCancelDownstreamRetry(ls->tunnel, ls->line);
 }
 
-static void discardQueue(fec_line_t *ls, fec_output_t *output)
+static void discardQueue(fec_line_t *ls, buffer_queue_t *output)
 {
     sbuf_t *buf;
-    while ((buf = bufferqueuePopFront(&output->packets)) != NULL)
-    {
+    while ((buf = bufferqueuePopFront(output)) != NULL)
         lineReuseBuffer(ls->line, buf);
-        lineDiscardPayloadRoute(releaseRoute(ls, fec_route_queue_t_pull_front(&output->routes)));
-    }
 }
-
-static void destroyQueue(fec_line_t *ls, fec_output_t *output)
-{
-    discardQueue(ls, output);
-    fec_route_queue_t_drop(&output->routes);
-    bufferqueueDestroy(&output->packets);
-}
-
-typedef struct fec_stage_s
-{
-    fec_line_t   *line;
-    const sbuf_t *original;
-} fec_stage_t;
 
 /* The codec owns its rows until it returns. Stage complete datagrams before
  * any callback that could synchronously close the line or generate a reply. */
 static void stageDatagram(void *user, const fec_header_t *header, const uint8_t *data, size_t length)
 {
-    fec_stage_t        *stage = user;
-    fec_line_t         *ls    = stage->line;
+    fec_line_t         *ls   = user;
     const fec_tunnel_t *ts   = tunnelGetState(ls->tunnel);
     buffer_pool_t      *pool = lineGetBufferPool(ls->line);
     const size_t        size = length + (header ? kFecHeaderSize : 0);
-    /* A direct original always stages first. Consume the association even
-     * on refusal so parity and reconstructed rows cannot inherit its peer. */
-    const sbuf_t *original = stage->original;
-    stage->original        = NULL;
-    uint16_t padding       = bufferpoolGetLargeBufferPadding(pool);
-    if (original != NULL && (original->flags & kSbufFlagDatagramPeer) != 0)
-        padding = max(padding, (uint16_t) sizeof(datagram_peer_t));
-    sbuf_t *buf = bufferpoolTryGetBestFit(pool, max(size, (size_t) 1), padding);
+    sbuf_t *buf = bufferpoolTryGetBestFit(pool, max(size, (size_t) 1), bufferpoolGetLargeBufferPadding(pool));
     if (! buf)
         return;
-    if (original != NULL)
-        datagramPeerCopy(original, buf);
 
     uint8_t *dest = sbufGetMutablePtr(buf);
     if (header)
@@ -190,20 +124,10 @@ static void stageDatagram(void *user, const fec_header_t *header, const uint8_t 
     if (length)
         memoryCopyLarge(dest, data, length);
     sbufSetLength(buf, size);
-    fec_output_t            *output = header ? &ls->wire : &ls->plain;
-    const routing_context_t *source =
-        header != NULL && header->actual != 0 ? ls->repair_route : lineGetRoutingContext(ls->line);
-    routing_context_t *route = captureRoute(ls, source);
-    if (route == NULL || ! bufferqueueTryPushBack(&output->packets, &buf))
-    {
-        /* UDP admission is per datagram. Never keep a partial packet or
-         * close unrelated work when a nested burst fills the queue. */
-        if (route != NULL)
-            lineDiscardPayloadRoute(releaseRoute(ls, route));
+    buffer_queue_t *output = header ? &ls->wire : &ls->plain;
+    /* UDP admission is per datagram. Drop a refused packet whole. */
+    if (! bufferqueueTryPushBack(output, &buf))
         bufferpoolReuseBuffer(pool, buf);
-        return;
-    }
-    fec_route_queue_t_push_back(&output->routes, route);
 }
 
 static void deliverDatagrams(fec_line_t *ls, bool independent);
@@ -213,19 +137,19 @@ static void deliverWritable(tunnel_t *t, line_t *line)
     deliverDatagrams(lineGetState(line, t), false);
 }
 
-static bool hasOutput(fec_line_t *ls, const fec_output_t *output, bool upstream)
+static bool hasOutput(fec_line_t *ls, const buffer_queue_t *output, bool upstream)
 {
-    return (bufferqueueGetEntryCount(&output->packets) || tunnelInputHeld(ls->tunnel, ls->line, upstream)) &&
+    return (bufferqueueGetEntryCount(output) || tunnelInputHeld(ls->tunnel, ls->line, upstream)) &&
            ! tunnelRetryPending(ls->tunnel, ls->line, upstream);
 }
 
-static fec_output_t *outputFor(fec_line_t *ls, bool upstream)
+static buffer_queue_t *outputFor(fec_line_t *ls, bool upstream)
 {
     const fec_tunnel_t *ts = tunnelGetState(ls->tunnel);
     return upstream == (ts->role == kFecClient) ? &ls->wire : &ls->plain;
 }
 
-static bool stopWriter(fec_line_t *ls, fec_output_t *output, bool upstream)
+static bool stopWriter(fec_line_t *ls, buffer_queue_t *output, bool upstream)
 {
     // Expiry, quiescence and retirement leave cleanup with the owner.
     // A sealed UDP output can discard obsolete whole datagrams while
@@ -234,22 +158,21 @@ static bool stopWriter(fec_line_t *ls, fec_output_t *output, bool upstream)
         return false;
     tunnelCancelRetry(ls->tunnel, ls->line, upstream);
     discardQueue(ls, output);
-    if (output == &ls->wire && ls->repair_route)
+    if (output == &ls->wire && fecEncoderDeadline(ls->encoder))
     {
         fecEncoderDiscardPending(ls->encoder);
-        discardRepairRoute(ls);
         armTimer(ls); // Preserve only the reverse decoder's expiry.
     }
     tunnelReleaseInput(ls->tunnel, ls->line, upstream);
     return true;
 }
 
-static void handoff(fec_line_t *ls, fec_output_t *output, bool upstream)
+static void handoff(fec_line_t *ls, buffer_queue_t *output, bool upstream)
 {
-    sbuf_t            *buf   = bufferqueuePopFront(&output->packets);
-    routing_context_t *route = releaseRoute(ls, fec_route_queue_t_pull_front(&output->routes));
-    lineDeliverRoutedPayload(
-        ls->line, upstream ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload, ls->tunnel, buf, route);
+    lineDeliverPayload(ls->line,
+                       upstream ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload,
+                       ls->tunnel,
+                       bufferqueuePopFront(output));
 }
 
 static void deliverDatagrams(fec_line_t *ls, bool independent)
@@ -270,10 +193,10 @@ static void deliverDatagrams(fec_line_t *ls, bool independent)
         const bool wire    = hasOutput(ls, &ls->wire, wire_up);
         if (! wire && ! hasOutput(ls, &ls->plain, ! wire_up))
             break;
-        fec_output_t *output   = wire ? &ls->wire : &ls->plain;
+        buffer_queue_t *output   = wire ? &ls->wire : &ls->plain;
         const bool    upstream = wire == wire_up;
         /* A parity or recovery burst can exceed the normal-line limit.
-         * Keep each unsent datagram and its route charged together. A
+         * Keep each unsent datagram charged in the output queue. A
          * suspended wire must still allow decoded traffic to progress. */
         // Give a queued peer change or Finish one turn before another
         // timer handoff. The writer then waits only on its output path.
@@ -294,9 +217,9 @@ static void deliverDatagrams(fec_line_t *ls, bool independent)
             if (tunnelConsumerPaused(t, line, upstream) || tunnelNeighborPayloadBlocked(t, line, upstream))
                 tunnelHoldInput(t, line, upstream);
         }
-        else if (bufferqueueGetEntryCount(&output->packets))
+        else if (bufferqueueGetEntryCount(output))
         {
-            bytes += sbufGetLength(bufferqueueFront(&output->packets));
+            bytes += sbufGetLength(bufferqueueFront(output));
             ++packets;
             handoff(ls, output, upstream);
         }
@@ -316,11 +239,7 @@ static void processDeadlines(fec_line_t *ls, uint64_t now)
         fecDecoderExpire(ls->decoder, now);
     const uint64_t deadline = fecEncoderDeadline(ls->encoder);
     if (deadline && now >= deadline)
-    {
-        fec_stage_t stage = {.line = ls};
-        fecEncoderFlush(ls->encoder, stageDatagram, &stage);
-        discardRepairRoute(ls);
-    }
+        fecEncoderFlush(ls->encoder, stageDatagram, ls);
 }
 
 static void fecTimerFired(wtimer_t *timer)
@@ -335,7 +254,7 @@ static void fecTimerFired(wtimer_t *timer)
         return;
     processDeadlines(ls, fecNowMs());
     armTimer(ls);
-    /* Route restoration still needs the allocation after an inline Finish. */
+    /* An inline Finish can retire the slot before the next admission check. */
     lineRef(line);
     deliverDatagrams(ls, true);
     lineUnref(line);
@@ -347,13 +266,6 @@ static void encode(fec_line_t *ls, const sbuf_t *buf, uint64_t now)
     const size_t        length = sbufGetLength(buf);
     if (length > ts->options.max_payload)
         return;
-    /* The first original fixes the route and deadline of the repair block. */
-    if (ls->repair_route == NULL)
-    {
-        ls->repair_route = captureRoute(ls, lineGetRoutingContext(ls->line));
-        if (ls->repair_route == NULL)
-            return;
-    }
     if (! ls->encoder)
     {
         do
@@ -362,10 +274,7 @@ static void encode(fec_line_t *ls, const sbuf_t *buf, uint64_t now)
         } while (ls->sender == 0);
         ls->encoder = fecEncoderCreate(ls->worker->codec, ls->sender);
     }
-    fec_stage_t stage = {.line = ls, .original = buf};
-    fecEncodePacket(ls->encoder, sbufGetRawPtr(buf), length, now, stageDatagram, &stage);
-    if (fecEncoderDeadline(ls->encoder) == 0)
-        discardRepairRoute(ls);
+    fecEncodePacket(ls->encoder, sbufGetRawPtr(buf), length, now, stageDatagram, ls);
 }
 
 static bool selectPeer(fec_line_t *ls, const fec_header_t *header, fec_role_t role)
@@ -388,7 +297,6 @@ static bool selectPeer(fec_line_t *ls, const fec_header_t *header, fec_role_t ro
     if (ls->peer != 0 || role == kFecServer)
     {
         fecEncoderDiscardPending(ls->encoder);
-        discardRepairRoute(ls);
         cancelWriters(ls);
         discardQueue(ls, &ls->wire);
         discardQueue(ls, &ls->plain);
@@ -404,14 +312,13 @@ static void decode(fec_line_t *ls, const sbuf_t *buf, uint64_t now)
     if (! fecReadHeader(sbufGetRawPtr(buf), sbufGetLength(buf), &ts->options, &header) ||
         ! selectPeer(ls, &header, ts->role))
         return;
-    fec_stage_t stage = {.line = ls, .original = header.actual == 0 ? buf : NULL};
     fecDecodePacket(ls->decoder,
                     &header,
                     sbufGetRawPtr(buf) + kFecHeaderSize,
                     sbufGetLength(buf) - kFecHeaderSize,
                     now,
                     stageDatagram,
-                    &stage);
+                    ls);
 }
 
 static void fecPayload(tunnel_t *t, line_t *line, sbuf_t *buf, bool upstream)
@@ -434,7 +341,6 @@ static void fecPayload(tunnel_t *t, line_t *line, sbuf_t *buf, bool upstream)
         decode(ls, buf, now);
     lineReuseBuffer(line, buf);
     armTimer(ls);
-    tunnelSnapshotPayloadRoute(t, line, NULL);
     deliverDatagrams(ls, false);
 }
 
@@ -476,10 +382,10 @@ static bool openLine(tunnel_t *t, line_t *line)
 
     const size_t limit = ts->options.byte_limit;
     bufferbudgetInit(&ls->budget, (buffer_budget_cost_t) {.bytes = limit, .charge = 4U * limit});
-    bufferqueueInitEmpty(&ls->wire.packets);
-    bufferqueueInitEmpty(&ls->plain.packets);
-    bufferqueueAttachBudget(&ls->wire.packets, &ls->budget);
-    bufferqueueAttachBudget(&ls->plain.packets, &ls->budget);
+    bufferqueueInitEmpty(&ls->wire);
+    bufferqueueInitEmpty(&ls->plain);
+    bufferqueueAttachBudget(&ls->wire, &ls->budget);
+    bufferqueueAttachBudget(&ls->plain, &ls->budget);
     return true;
 }
 
@@ -497,9 +403,8 @@ static void closeLine(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
         ls->next->prev = ls->prev;
 
     cancelTimer(ls);
-    discardRepairRoute(ls);
-    destroyQueue(ls, &ls->wire);
-    destroyQueue(ls, &ls->plain);
+    bufferqueueDestroy(&ls->wire);
+    bufferqueueDestroy(&ls->plain);
     bufferbudgetAssertEmpty(&ls->budget);
     fecEncoderDestroy(ls->encoder);
     fecDecoderDestroy(ls->decoder);
@@ -509,10 +414,7 @@ static void closeLine(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 static void fecUpstreamInit(tunnel_t *t, line_t *line)
 {
     if (openLine(t, line))
-    {
-        tunnelSnapshotPayloadRoute(t, line, NULL);
         tunnelNextUpstreamInit(t, line);
-    }
     else
         tunnelCloseFrom(t, line);
 }
@@ -520,10 +422,10 @@ static void fecUpstreamInit(tunnel_t *t, line_t *line)
 static void finish(tunnel_t *t, line_t *line, bool upstream)
 {
     fec_line_t   *ls     = lineGetState(line, t);
-    fec_output_t *output = outputFor(ls, upstream);
+    buffer_queue_t *output = outputFor(ls, upstream);
     /* A timer already in a handoff can receive Finish at this idle slot.
      * Cancel its suffix. Never generate new repairs or wait during close. */
-    while (! ls->draining && ! tunnelConsumerPaused(t, line, upstream) && bufferqueueGetEntryCount(&output->packets) &&
+    while (! ls->draining && ! tunnelConsumerPaused(t, line, upstream) && bufferqueueGetEntryCount(output) &&
            tunnelCanSend(t, line, upstream) && ! tunnelNeighborPayloadBlocked(t, line, upstream))
         handoff(ls, output, upstream);
 }

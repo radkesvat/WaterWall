@@ -198,8 +198,8 @@ When delayed delivery triggers:
 
 This is useful for testing timeout behavior, jitter tolerance, retransmission logic, and buffering correctness.
 
-A held packet or UDP payload keeps its original source, destination and
-ports through reordering, duplication or delay. On a normal line, the
+A delayed or reordered datagram stays on its original line. A worker
+packet carries its addresses in its bytes. On a normal line, the
 dispatcher propagates `Finish` to the remaining attached side. Registered
 cleanup releases held payloads in both directions, including on abort.
 

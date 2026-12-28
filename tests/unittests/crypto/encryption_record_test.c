@@ -133,15 +133,26 @@ static void testLimitsAndGrowth(uint32_t algorithm)
         bufferstreamDestroy(&stream);
     }
 
-    sbuf_t        *buffer      = twfTrackAcquired(sbufCreateWithPadding(64, kEncryptionFramePrefixSize));
-    const uint32_t full_length = sbufGetWritableCapacity(buffer);
-    twfRequire(full_length <= sizeof(payload), "growth fixture exceeds the record limit");
-    sbufSetLength(buffer, full_length);
-    sbufWrite(buffer, payload, full_length);
-    twfRequire(encryptionEncodeFrame(algorithm, key, &buffer) == kWCryptoOk,
-               "full plaintext allocation did not grow for its authentication tag");
-    twfTrackAcquired(buffer);
-    expectPlaintext(algorithm, buffer, payload, full_length);
+    for (unsigned shifted = 0; shifted < 2; ++shifted)
+    {
+        sbuf_t *buffer = twfTrackAcquired(sbufCreateWithPadding(64, shifted ? 0 : kEncryptionFramePrefixSize));
+        if (shifted)
+        {
+            /* The previous transform consumed a prefix. Growth resets the
+             * cursor to the original zero padding on this allocation. */
+            sbufWriteZeros(buffer, kEncryptionFramePrefixSize);
+            sbufSetLength(buffer, kEncryptionFramePrefixSize);
+            sbufShiftRight(buffer, kEncryptionFramePrefixSize);
+        }
+        const uint32_t full_length = sbufGetWritableCapacity(buffer);
+        twfRequire(full_length <= sizeof(payload), "growth fixture exceeds the record limit");
+        sbufSetLength(buffer, full_length);
+        sbufWrite(buffer, payload, full_length);
+        twfRequire(encryptionEncodeFrame(algorithm, key, &buffer) == kWCryptoOk,
+                   "full plaintext allocation did not grow for its authentication tag");
+        twfTrackAcquired(buffer);
+        expectPlaintext(algorithm, buffer, payload, full_length);
+    }
 }
 
 static void testInvalidHeaders(void)

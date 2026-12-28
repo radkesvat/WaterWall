@@ -9,7 +9,6 @@
 #include "loggers/internal_logger.h"
 #include "managers/node_manager.h"
 #include "managers/signal_manager.h"
-#include "routed_payload.h"
 #include "tunnel.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
@@ -20,8 +19,7 @@ typedef struct pipe_pair_s pipe_pair_t;
 
 enum
 {
-    kPipeReplayEntries    = 64,
-    kPipeCachedRouteSlots = 16
+    kPipeReplayEntries = 64
 };
 
 #ifdef WW_PIPE_TUNNEL_TEST_SEAM
@@ -52,26 +50,6 @@ typedef struct pipetunnel_state_s
     bool         pairs_lock_initialized;
 } pipetunnel_state_t;
 
-/* Only parked datagrams need extra storage. The buffer FIFO owns the
- * payload, and its identity selects the route among mixed deliveries. */
-typedef struct pipe_route_s
-{
-    sbuf_t            *payload;
-    routing_context_t *route;
-} pipe_route_t;
-
-#define i_type           pipe_route_queue_t
-#define i_key            pipe_route_t
-#define i_opt            c_no_clone
-#define i_keydrop(entry) lineDiscardPayloadRoute((entry)->route)
-#include "stc/queue.h"
-
-/* BufferQueue charges at least the header and alignment per accepted
- * buffer. Even if every entry has a route, STC's power-of-two ring and
- * spare slot fit its signed allocation size after buffer admission. */
-_Static_assert(SIZE_MAX / (sizeof(sbuf_t) + kSbufAllocationAlignment) <= PTRDIFF_MAX / (2 * sizeof(pipe_route_t)),
-               "PipeTunnel route ring cannot represent the payload queue");
-
 typedef struct pipe_flow_s
 {
     // A worker wake tells the producer to sample the latest published level.
@@ -80,7 +58,6 @@ typedef struct pipe_flow_s
     // The following fields belong to the receiving worker.
     bool                   replay_hold;
     wloop_deferred_t       wake;
-    pipe_route_queue_t     routes;
     buffer_queue_t         pending;
     close_drain_t          finish;
     pipe_pair_t           *pair;
@@ -96,6 +73,7 @@ struct pipe_pair_s
     line_t                  *borrowed_line;
     line_t                  *owned_line;
     PipeReleaseReservationFn release; // destination worker after publication
+    bool                     datagram; // Fixed for both directions before publication.
     atomic_u32_t             refs;
     atomic_bool              borrowed_attached;
     atomic_bool              owned_attached;
@@ -294,7 +272,6 @@ static void pipePairDetach(pipe_pair_t *pair, line_t *line)
     atomicStoreRelaxed(&incoming->held, false);
     pipeCancelWake(incoming);
     closeDrainEnd(&incoming->finish);
-    pipe_route_queue_t_drop(&incoming->routes);
     bufferqueueDestroy(&incoming->pending);
     pipetunnel_line_state_t *ls = lineGetState(line, pair->wrapper);
     assert(ls->pair == pair);
@@ -384,14 +361,14 @@ static void pipeDiscardPayload(sbuf_t *payload)
 static void cleanupQueuedPipeMessage(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
     discard      reason;
+    discard      arg3;
     pipe_flow_t *flow    = arg1;
     pipe_pair_t *pair    = flow->pair;
-    sbuf_t      *payload = arg3;
+    sbuf_t      *payload = arg2;
 
     /* Leave remaining attachments for worker Stop. Cancellation can run
      * on the destination worker before the sender's close returns. */
     atomicStoreExplicit(&pair->terminal, true, memory_order_release);
-    lineDiscardPayloadRoute(arg2);
     pipeDiscardPayload(payload);
     pipePairUnref(pair);
 }
@@ -442,14 +419,13 @@ static void pipeSyncSource(pipe_flow_t *flow)
         tunnelReleaseInput(pair->wrapper, line, up);
 }
 
-static void pipeDeliverPayload(pipe_flow_t *flow, sbuf_t *payload, routing_context_t *route)
+static void pipeDeliverPayload(pipe_flow_t *flow, sbuf_t *payload)
 {
     pipe_pair_t *pair = flow->pair;
-    lineDeliverRoutedPayload(pipeReceiver(flow),
-                             flow == &pair->up ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload,
-                             pair->wrapper,
-                             payload,
-                             route);
+    lineDeliverPayload(pipeReceiver(flow),
+                       flow == &pair->up ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload,
+                       pair->wrapper,
+                       payload);
 }
 
 static bool pipeDeliveryPending(pipe_flow_t *flow)
@@ -502,19 +478,18 @@ static void pipeScheduleReplay(pipe_flow_t *flow)
     }
 }
 
-static void pipeReceivePayload(pipe_flow_t *flow, sbuf_t *payload, routing_context_t *route)
+static void pipeReceivePayload(pipe_flow_t *flow, sbuf_t *payload)
 {
     pipe_pair_t *pair = flow->pair;
     line_t      *line = pipeReceiver(flow);
-    // Compact large stream allocations on the receiving worker. A routed
-    // datagram always crosses intact with its original snapshot.
+    // Compact large stream allocations on the receiving worker.
     const bool paused = pipeReceiverPaused(flow);
     if (! paused && ! flow->replay_hold && ! bufferqueueGetEntryCount(&flow->pending) &&
         tunnelDispatchCanStartBatch(line) && ! pipeDeliveryPending(flow) &&
-        (route != NULL ||
+        (pair->datagram ||
          (! tunnelStreamNeedsSplit(payload) && sbufGetQueueCharge(payload) <= 2U * kTunnelPayloadHandoffBytes)))
     {
-        pipeDeliverPayload(flow, payload, route);
+        pipeDeliverPayload(flow, payload);
         if (pipeDeliveryPending(flow))
             pipeScheduleReplay(flow);
         return;
@@ -522,12 +497,6 @@ static void pipeReceivePayload(pipe_flow_t *flow, sbuf_t *payload, routing_conte
 
     if (bufferqueueTryPushBack(&flow->pending, &payload))
     {
-        if (route != NULL)
-        {
-            /* Debug admission can replace an ordinary buffer. Match the
-             * queued identity when stream pieces precede this datagram. */
-            pipe_route_queue_t_push(&flow->routes, (pipe_route_t) {.payload = payload, .route = route});
-        }
         if (! paused)
             pipeScheduleReplay(flow);
         else if (! atomicLoadRelaxed(&flow->held))
@@ -538,7 +507,6 @@ static void pipeReceivePayload(pipe_flow_t *flow, sbuf_t *payload, routing_conte
     /* No policy budget. A buffer or aggregate outside BufferQueue's representable
      * geometry still fails this pair, including on 32-bit builds. */
     LOGW("PipeTunnel: parked payload queue is unrepresentable; closing connection");
-    lineDiscardPayloadRoute(route);
     lineReuseBuffer(line, payload);
     tunnelFailLine(pair->wrapper, line);
 }
@@ -578,7 +546,7 @@ static void pipeReceiveFinish(pipe_pair_t *pair, line_t *line, pipe_flow_t *flow
 }
 
 /* The message owns the pair independently of the receiving attachment. */
-static void pipeApplyMessage(pipe_flow_t *flow, pipe_message_type_t type, routing_context_t *route, sbuf_t *payload)
+static void pipeApplyMessage(pipe_flow_t *flow, pipe_message_type_t type, sbuf_t *payload)
 {
     pipe_pair_t *pair = flow->pair;
     tunnel_t    *t    = pair->wrapper;
@@ -588,7 +556,6 @@ static void pipeApplyMessage(pipe_flow_t *flow, pipe_message_type_t type, routin
     // A paused receiver can accept a post into its own FIFO without a flow call.
     if (! pipeMessageLineIsUsable(pair, line) || ! tunnelDispatchHasTime(line))
     {
-        lineDiscardPayloadRoute(route);
         pipeDiscardPayload(payload);
     }
     else
@@ -611,7 +578,7 @@ static void pipeApplyMessage(pipe_flow_t *flow, pipe_message_type_t type, routin
             pipeReceiveFinish(pair, line, flow);
             break;
         case kPipeMessagePayload:
-            pipeReceivePayload(flow, payload, route);
+            pipeReceivePayload(flow, payload);
             break;
         case kPipeMessageRecheck:
             // Acquire all stores coalesced behind this wake, including a
@@ -629,7 +596,8 @@ static void pipeApplyMessage(pipe_flow_t *flow, pipe_message_type_t type, routin
     static void name(void *worker, void *arg1, void *arg2, void *arg3)                                                 \
     {                                                                                                                  \
         discard worker;                                                                                                \
-        pipeApplyMessage(arg1, type, arg2, arg3);                                                                      \
+        discard arg3;                                                                                                  \
+        pipeApplyMessage(arg1, type, arg2);                                                                            \
     }
 
 PIPE_RECEIVER(pipeOnInit, kPipeMessageInit)
@@ -664,11 +632,10 @@ static pipe_send_result_t pipeSend(pipe_flow_t *flow, pipe_message_type_t type, 
         LOGF("PipeTunnel: message kind %d has no registered callback", (int) type);
         abortProgramNow(1);
     }
-    line_t            *line_to = pipeReceiver(flow);
-    routing_context_t *route   = payload == NULL ? NULL : lineCapturePayloadRoute(pipeReceiver(pipeOpposite(flow)));
+    line_t *line_to = pipeReceiver(flow);
     pipePairRef(pair);
     if (sendWorkerMessageForceQueueWithCleanup(
-            lineGetWID(line_to), callbacks[type], cleanupQueuedPipeMessage, flow, route, payload) ==
+            lineGetWID(line_to), callbacks[type], cleanupQueuedPipeMessage, flow, payload, NULL) ==
         kWorkerMessageSubmitAccepted)
         return kPipeSendAdmitted;
     return kPipeSendRefused;
@@ -745,21 +712,10 @@ static void pipeReplay(void *userdata)
             return;
         }
 
-        sbuf_t            *payload;
-        routing_context_t *route = NULL;
-        if (! pipe_route_queue_t_is_empty(&flow->routes) &&
-            pipe_route_queue_t_front(&flow->routes)->payload == bufferqueueFront(&flow->pending))
-        {
-            payload = bufferqueuePopFront(&flow->pending);
-            route   = pipe_route_queue_t_pull(&flow->routes).route;
-            if (pipe_route_queue_t_is_empty(&flow->routes) &&
-                pipe_route_queue_t_capacity(&flow->routes) >= kPipeCachedRouteSlots)
-                pipe_route_queue_t_take(&flow->routes, pipe_route_queue_t_init());
-        }
-        else
-            payload = tunnelPopStreamPiece(line, &flow->pending);
+        sbuf_t *payload =
+            pair->datagram ? bufferqueuePopFront(&flow->pending) : tunnelPopStreamPiece(line, &flow->pending);
         bytes += sbufGetLength(payload);
-        pipeDeliverPayload(flow, payload, route);
+        pipeDeliverPayload(flow, payload);
     }
 }
 
@@ -1216,7 +1172,13 @@ bool pipeToWithReservation(tunnel_t *t, line_t *line, wid_t wid_to, PipeReleaseR
     const line_mark_t *mark = lineGetMark(line);
     if (mark != NULL)
         lineSetMark(owned, mark);
-    addresscontextSetTransportOffer(lineGetDestinationAddressContext(owned), offer);
+    // A flexible offer can still select UDP after migration. Keep the
+    // records whole even if the child later narrows its own live offer.
+    const bool datagram = (offer & kAddressContextTransportUdp) != 0;
+    if (datagram)
+        *lineGetDestinationAddressContext(owned) = addresscontextSnapshot(destination);
+    else
+        addresscontextSetTransportOffer(lineGetDestinationAddressContext(owned), offer);
 
     /* Stage all metadata without publishing either line state. */
     *pair = (pipe_pair_t) {
@@ -1224,6 +1186,7 @@ bool pipeToWithReservation(tunnel_t *t, line_t *line, wid_t wid_to, PipeReleaseR
         .borrowed_line = line,
         .owned_line    = owned,
         .release       = release,
+        .datagram      = datagram,
     };
     atomic_init(&pair->refs, 0);
     atomic_init(&pair->borrowed_attached, false);

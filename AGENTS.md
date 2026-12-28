@@ -73,10 +73,8 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
    Owning a socket or device does not imply owning its line.
 2. Respect [tunnel state isolation](WaterWall-Docs/docs/05-devguides/doc1.mdx#tunnel-state-isolation).
    Never access another tunnel's private `tstate`, `lstate` or resources.
-   Send flow events through directional helpers. For other interactions use
-   explicitly shared metadata or documented interfaces. Rely on this contract
-   when simplifying code. Fix violations at their source. Avoid checks that
-   exist solely to accommodate a violation.
+   Use directional helpers for flow, shared metadata or documented interfaces
+   otherwise. Fix violations at their source. Avoid checks solely to mask them.
 3. Upstream goes toward `next`, downstream toward `prev`. Use
    `tunnelNextUpstream*` / `tunnelPrevDownstream*` for neighbors and
    `tunnelUpstream*` / `tunnelDownstream*` for resolved targets. Never invoke
@@ -91,7 +89,9 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
    and other lines (even Init). Ready lines rotate. Each serves its earliest
    eligible event. Never infer cross-line order or drain in a handler.
    [Rely on dispatcher guarantees](WaterWall-Docs/docs/05-devguides/part5-tunnel-anatomy.mdx#avoiding-redundant-checks-and-state).
-   Add state or hooks only for distinct duties. Keep one route per stream.
+   Add state or hooks only for distinct duties. One logical flow per normal
+   line. Decide each hop before forwarding Init. Never retarget between
+   Payloads or copy routes per buffer.
    The frame protects its slot across ordinary forwards without per-send
    references, life checks or scheduling. Apply protocol limits at delivery.
    Queued grants can be canceled. Protect shared resources separately.
@@ -107,9 +107,9 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
    forward directly. WW rejects new sends across sealed edges. Never start or wait
    for work toward a finished side. Register `onLineCleanup` once per tunnel
    with resources. Close only your slot with `tunnelCloseFrom(self, line)`.
-   After its last send and local drain a middle protocol may call
-   `tunnelMakeTransparent(self, line)` and return only if defaults cover all
-   queued and future events, including datagram routes. The slot stays attached.
+   After final send and drain, a middle hop may call
+   `tunnelMakeTransparent(self, line)` and return only if defaults cover
+   queued and future events. It stays attached.
    Cross-line requests bar independent work immediately and queue cleanup
    behind earlier submissions. Received Finish can win. It waits for earlier
    input. Submit final output and return, or `tunnelDeferFinish` and keep only
@@ -119,12 +119,13 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
    Abort cancels work and forces cleanup after traversal. The last participant
    and lifetime hold release the creator reference.
 7. Only worker packet lines allow `tunnelBypassLine()`. Only
-   `tunnelchainDestroy()` releases them. Classify packet Finish as
-   fatal, forwarded or intentionally absorbed for the exact role and direction.
-8. Payload sends transfer `sbuf_t` even on refusal. WW owns queued input
-   until entry or cancellation. Recycle only local buffers through the
-   correct pool. Check actual headroom and advertised `required_padding_left`
-   before prepending.
+   `tunnelchainDestroy()` releases them. Read addresses from validated packet
+   headers. Classify Finish by role and direction as fatal, forwarded or
+   intentionally absorbed.
+8. Payload transfers `sbuf_t` even on refusal. WW owns queued input until
+   entry or cancellation. Recycle local buffers only, via their pool.
+   Check actual headroom and advertised `required_padding_left` before
+   prepending. Keep datagrams whole, even empty ones.
 9. Never compare or index worker-owned state with raw `getWID()`. Use line,
    supplied worker, loop or checked current-worker context. Unregistered threads
    post to an explicit event worker and never borrow its pool.

@@ -465,15 +465,11 @@ static void runPacketDrain(traffic_shaper_t *shaper)
     wtimerDelete(timer);
 }
 
-static void checkPacketRoute(tunnel_t *t, line_t *line, sbuf_t *buf)
+static void checkPacedPacket(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    routing_context_t *route = lineGetRoutingContext(line);
-    twfRequire(route->src_ctx.domain != NULL && ! route->src_ctx.domain_constant &&
-                   strcmp(route->src_ctx.domain, "first") == 0 && route->dest_ctx.domain != NULL &&
-                   strcmp(route->dest_ctx.domain, "seen") == 0 && route->local_listener_port == 101 &&
-                   route->peer_source_port == 202,
-               "paced packet lost delivery-time routing metadata");
-    addresscontextDomainSetByString(&route->dest_ctx, "replaced");
+    twfRequire(sbufGetLength(buf) == 8 && sbufGetRawPtr(buf)[0] == 0xA1 && sbufGetRawPtr(buf)[7] == 0xB2 &&
+                   sbufGetRecalculateChecksum(buf),
+               "paced packet lost data or checksum intent");
     if (t->prev != NULL)
         twfNextPayload(t, line, buf);
     else
@@ -511,32 +507,29 @@ static void casePacketPacingAndFailure(bool upstream)
     twfRequire(*sent == 0 && trafficshaperPending(shaper) == 0, "unpayable packet blocked or escaped the FIFO");
 
     drainLineTokens(&fixture, line);
-    char               borrowed[] = "first";
-    routing_context_t *route      = lineGetRoutingContext(line);
-    addresscontextDomainSetConstMem(&route->src_ctx, borrowed, 5);
-    addresscontextDomainSetByString(&route->dest_ctx, "seen");
-    route->local_listener_port = 101;
-    route->peer_source_port    = 202;
-    fixture.next->fnPayloadU = fixture.prev->fnPayloadD = checkPacketRoute;
+    fixture.next->fnPayloadU = fixture.prev->fnPayloadD = checkPacedPacket;
     sbuf_t      *paced                                  = makePayload(&fixture, 8);
-    const size_t cost = sbufGetQueueCharge(paced) + routingcontextSnapshotCharge(route);
+    const size_t cost                                   = sbufGetQueueCharge(paced);
+    bufferbudgetInit(shaper->budget, (buffer_budget_cost_t) {8, cost - 1});
+    send(t, line, makePayload(&fixture, 8));
+    twfRequire(! trafficshaperPending(shaper) && ! shaper->timer && ! shaper->packet_hold &&
+                   bufferbudgetGetUsage(shaper->budget).charge == 0,
+               "one-byte overflow retained a packet, hold or timer");
+    bufferbudgetInit(shaper->budget, (buffer_budget_cost_t) {8, cost});
+    sbufGetMutablePtr(paced)[0] = 0xA1;
+    sbufGetMutablePtr(paced)[7] = 0xB2;
+    sbufSetRecalculateChecksum(paced, true);
     send(t, line, paced);
-    twfRequire(bufferbudgetGetUsage(shaper->budget).charge >= cost, "retained packet route was not charged");
-    borrowed[0] = 'X';
-    addresscontextReset(&route->src_ctx);
-    addresscontextDomainSetByString(&route->dest_ctx, "later");
-    route->local_listener_port = 303;
-    route->peer_source_port    = 404;
+    twfRequire(bufferbudgetGetUsage(shaper->budget).charge == cost && bufferbudgetGetUsage(shaper->budget).bytes == 8,
+               "packet did not fit at its exact charge");
     grantLineTokens(&fixture, line, 4);
     runPacketDrain(shaper);
     twfRequire(*sent == 0 && trafficshaperPending(shaper) == 1, "partial packet escaped the limiter");
     grantLineTokens(&fixture, line, 8);
     runPacketDrain(shaper);
     twfRequire(*sent == 8 && trafficshaperPending(shaper) == 0, "whole packet did not leave the FIFO");
-    twfRequire(route->src_ctx.domain == NULL && route->dest_ctx.domain != NULL &&
-                   strcmp(route->dest_ctx.domain, "later") == 0 && route->local_listener_port == 303 &&
-                   route->peer_source_port == 404 && bufferbudgetGetUsage(shaper->budget).charge == 0,
-               "paced packet changed the live route or retained its charge");
+    twfRequire(! bufferbudgetGetUsage(shaper->budget).charge && ! bufferbudgetGetUsage(shaper->budget).bytes,
+               "paced packet retained its charge");
     fixture.next->fnPayloadU = twfNextPayload;
     fixture.prev->fnPayloadD = twfPrevPayload;
     runPacketDrain(shaper);

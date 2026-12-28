@@ -2,7 +2,7 @@
  * Covers: packetgenerator orderly shutdown; the explicit inputs, callbacks and expected results below
  * define this suite.
  * Cases: caseHealthyWorkerArmsTheTimer, caseDownstreamFinishCancelsPendingTimer,
- * caseReentrantFinishStopsReadyBatch, caseDeadlineTimerFailure,
+ * caseReentrantFinishStopsReadyBatch, casePauseAndResume, caseDeadlineTimerFailure,
  * caseDueDeadlineTimerRearmAfterStopRequest, caseRefusedHandoffAborts
  * CTest: waterwall.packetgenerator_orderly_shutdown_test_unit
  */
@@ -73,9 +73,7 @@ typedef struct packetgenerator_fixture_s
     tunnel_t                      *next;
     tunnel_chain_t                *chain;
     line_t                        *packet_line;
-    packetgenerator_worker_state_t worker_slots[1];
-    packetgenerator_source_range_t source_ranges[1];
-    uint8_t                        packet_bytes[2];
+    packetgenerator_worker_state_t *worker_slots;
     worker_t                       worker;
 } packetgenerator_fixture_t;
 
@@ -100,37 +98,29 @@ static void fixtureSetup(packetgenerator_fixture_t *fixture)
 
     packetgenerator_tstate_t *state = tunnelGetState(fixture->sender);
     state->duration_ms              = kTestDurationMs;
-    state->total_packets            = 2;
-    state->source_ranges            = fixture->source_ranges;
+    state->source_ranges            = memoryAllocateZero(sizeof(*state->source_ranges));
+    state->source_ranges[0]         = (packetgenerator_source_range_t) {.base_host = UINT32_C(0xC6336401), .count = 2};
     state->source_range_count       = 1;
-    state->source_count             = 1;
-    state->packets_per_ip           = 2;
-    state->protocol_mode            = kPacketGeneratorProtocolIcmp;
-    state->fixed_packet_length      = 1;
-    state->bytes_per_source         = sizeof(fixture->packet_bytes);
-    state->bytes_per_source_repeat  = 1;
-    state->packet_bytes             = fixture->packet_bytes;
-    state->workers_count            = 1;
-    state->active_workers           = 1;
-    state->workers                  = fixture->worker_slots;
-    // Same monotonic base packetgeneratorPrepareRuntime publishes, so no time has
-    // elapsed against the schedule yet.
+    state->source_count             = 2;
+    state->packets_per_ip           = 1;
+    state->protocol_mode            = kPacketGeneratorProtocolUdp;
+    state->src_port                 = 40123;
+    state->dest_port                = 40234;
+    state->dest_addr_host           = UINT32_C(0xC0000201);
+    state->dest_addr_network        = lwip_htonl(state->dest_addr_host);
+    packetgeneratorPrepareRuntime(fixture->sender);
+    twfRequire(state->total_packets == 2 && state->workers != NULL, "failed to prepare two source packets");
+    fixture->worker_slots    = state->workers;
     state->schedule_start_ms = getHRTimeUs() / 1000U;
 
     // This worker owns only packet 1, whose deadline is the full duration away,
     // so the very first loop iteration has to wait rather than send.
     packetgenerator_worker_state_t *slot = &fixture->worker_slots[0];
-    slot->tunnel                         = fixture->sender;
-    slot->wid                            = 0;
     slot->packet_index_begin             = 1;
-    slot->packet_index_end               = 2;
     slot->next_packet_index              = 1;
 
     fixture->worker.wid  = 0;
     fixture->worker.loop = getWorkerLoop(0);
-
-    fixture->source_ranges[0].base_host = UINT32_C(0xC6336401);
-    fixture->source_ranges[0].count     = 1;
 }
 
 static void fixtureTeardown(packetgenerator_fixture_t *fixture)
@@ -140,7 +130,7 @@ static void fixtureTeardown(packetgenerator_fixture_t *fixture)
     twfRequire(lineIsAlive(fixture->packet_line), "worker released its packet line");
     twfChainDestroy(fixture->chain);
     tunnelDestroy(fixture->next);
-    tunnelDestroy(fixture->sender);
+    packetgeneratorTunnelDestroy(fixture->sender, wwLifecycleProcessShutdown());
     twfWorkerEnvTeardown(&fixture->env);
 }
 
@@ -269,6 +259,14 @@ static void caseReentrantFinishStopsReadyBatch(unsigned feedback, bool final_pac
 
 static void pauseFromFirstPacket(tunnel_t *next, line_t *packet, sbuf_t *buf)
 {
+    const uint8_t *bytes = sbufGetRawPtr(buf);
+    twfRequire(sbufGetLength(buf) == kPacketGeneratorUdpPacketLength && bytes[9] == IP_PROTO_UDP &&
+                   GET_BE32(bytes + 12) == UINT32_C(0xC6336401) + twfTrace(next)->next_payload &&
+                   GET_BE32(bytes + 16) == UINT32_C(0xC0000201) && GET_BE16(bytes + 20) == 40123 &&
+                   GET_BE16(bytes + 22) == 40234,
+               "generated datagram lost its endpoints or arrived out of order");
+    twfRequire(lineGetSourceAddressContext(packet)->port == 0 && lineGetDestinationAddressContext(packet)->port == 0,
+               "generator copied packet ports onto the shared worker line");
     twfNextPayload(next, packet, buf);
     if (twfTrace(next)->next_payload == 1)
     {

@@ -204,8 +204,7 @@ static void testDenseSlots(void)
                 "new or recycled line inherited ordinary-read preferences");
         require(! lineIsFallback(line) && ! lineHasPeerWriteShutdown(line),
                 "new or recycled line inherited fallback or peer write-shutdown state");
-        require(! line->watch_eof_while_paused && ! line->wants_datagram_peer,
-                "new or recycled line inherited an adapter request");
+        require(! line->watch_eof_while_paused, "new or recycled line inherited an adapter request");
         require(line->selected_route == NULL && line->pending_init == NULL && ! line->aborting,
                 "new or recycled line inherited a route or pending dispatch state");
         require(lineGetMark(line) == NULL && ! line->is_packet_line, "new normal line inherited a mark or packet role");
@@ -261,7 +260,6 @@ static void testDenseSlots(void)
         line->peer_write_shutdown             = true;
         line->has_mark                        = true;
         line->watch_eof_while_paused          = true;
-        line->wants_datagram_peer             = true;
         lineReleaseUnregistered(line);
         require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "dense line was not returned to its pool");
     }

@@ -26,9 +26,8 @@ void               packetAffinityDestroy(packet_affinity_t *affinity);
  * No original order across independent readers can be reconstructed here.
  *
  * Aggregate retention is bounded to 512 packets and 8 MiB per context, charging
- * sbuf allocation, queue record and copied route names through callback return.
- * Each queued packet owns its route. Each staged tail retains its own route
- * under the separate fragment budget. Capacity refusal drops the new packet. Worker
+ * sbuf allocation and queue record through callback return. Staged tails
+ * use the separate fragment budget. Capacity refusal drops the new packet. Worker
  * message refusal/cancellation drops that destination's accepted FIFO. The
  * caller must invoke Forward on the live source line's event worker. */
 void packetAffinityForward(packet_affinity_t *affinity, line_t *source_line, sbuf_t *buf);

@@ -10,7 +10,7 @@ void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match
         addresscontextSetTransportOffer(lineGetDestinationAddressContext(l), transport);
 
     ls->selected = match.target != NULL ? match.target : t->next;
-    routerinputReplay(&ls->input, t, l, ls->selected, ls->preserve_deliveries);
+    routerinputReplay(&ls->input, t, l, ls->selected);
     if (ls->selected == t->next)
         tunnelMakeTransparent(t, l);
 }

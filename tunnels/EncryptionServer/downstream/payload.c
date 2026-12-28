@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "net/datagram_peer.h"
 
 void encryptionserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -36,24 +35,7 @@ void encryptionserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
         return;
     }
 
-    /* A packet-balanced reply reserves the beginning of headroom for its
-     * sender. Grow both ends together before the codec can replace it. */
-    const uint16_t tagged_padding = kEncryptionFramePrefixSize + sizeof(datagram_peer_t);
-    if (ls->datagram && (buf->flags & kSbufFlagDatagramPeer) != 0 &&
-        (sbufGetHeadroom(buf) < tagged_padding || sbufGetTailroom(buf) < kEncryptionTagSize))
-    {
-        buffer_pool_t *pool        = lineGetBufferPool(l);
-        sbuf_t        *replacement = bufferpoolGetBestFit(
-            pool, plaintext_len + kEncryptionTagSize, max(tagged_padding, bufferpoolGetLargeBufferPadding(pool)));
-        sbufWriteBuf(replacement, buf, plaintext_len);
-        sbufSetLength(replacement, plaintext_len);
-        sbufSetRecalculateChecksum(replacement, sbufGetRecalculateChecksum(buf));
-        datagramPeerCopy(buf, replacement);
-        lineReuseBuffer(l, buf);
-        buf = replacement;
-    }
-    else
-        buf = sbufEnsureHeadroom(lineGetBufferPool(l), buf, kEncryptionFramePrefixSize);
+    buf = sbufEnsureHeadroom(lineGetBufferPool(l), buf, kEncryptionFramePrefixSize);
     if (encryptionEncodeFrame(ts->algorithm, ts->key, &buf) != kWCryptoOk)
     {
         LOGW("EncryptionServer: failed to encrypt payload, closing line");

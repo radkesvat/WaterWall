@@ -24,7 +24,7 @@ static bool fits(const mux_line_t *parent, const tunnel_payload_plan_t *plan)
 
 static bool measure(const mux_line_t *parent, const mux_encoding_t *geometry, tunnel_payload_plan_t *plan)
 {
-    const size_t record = tunnelPayloadRecordCharge(parent->t, parent->l, muxToCarrierUpstream(parent));
+    const size_t record = tunnelQueuedEventSize();
     plan->charge        = geometry->charge;
     plan->slots         = geometry->slots;
     if (! muxOutputFits(0, plan->charge, plan->slots, record, parent->parent_state->limits->parent_write_limit))

@@ -17,7 +17,7 @@ static unsigned frames;
 static unsigned frame_lengths[1024];
 static uint8_t  frame_marks[1024];
 static bool     close_in_payload;
-static bool     pause_after_yield, check_datagram_routes;
+static bool     pause_after_yield;
 static bool     close_in_resume;
 static bool     check_resume_progress;
 static unsigned owner_finishes, datagram_borrower_finishes;
@@ -56,15 +56,6 @@ static void consumed(tunnel_t *t, line_t *l, sbuf_t *b)
 {
     tunnel_t *controller = t->prev != NULL ? t->prev : t->next;
     unsigned  direction  = t == controller->next ? 0 : 1;
-    if (check_datagram_routes)
-    {
-        routing_context_t *route = lineGetRoutingContext(l);
-        require(route->src_ctx.port == 101 + frames && route->local_listener_port == 201 + frames &&
-                    route->peer_source_port == 301 + frames && route->dest_ctx.port == 401 + frames &&
-                    route->dest_ctx.domain != NULL && route->dest_ctx.domain[0] == (char) ('a' + frames),
-                "shaper changed a queued datagram route");
-        addresscontextReset(&route->dest_ctx);
-    }
     delivered[direction] += sbufGetLength(b);
     require(frames < 1024, "controller fixture frame capacity");
     frame_lengths[frames] = sbufGetLength(b);
@@ -325,9 +316,8 @@ static size_t controllerDatagramAllowance(tunnel_t *t, line_t *l, size_t *charge
     require(used.bytes == 0 && used.charge == 0, "datagram allowance fixture retained earlier input");
     buffer_pool_fit_t fit;
     require(bufferpoolQueryBestFit(lineGetBufferPool(l), 1, 0, &fit), "datagram fixture allocation geometry");
-    /* One queue link and an independently owned route accompany every
-     * datagram. The same charge is reserved at all three budget levels. */
-    *charge = fit.allocation_charge + sizeof(void *) + routingcontextSnapshotCharge(lineGetRoutingContext(l));
+    // A whole datagram reserves the same allocation at all three budget levels.
+    *charge            = fit.allocation_charge;
     const size_t count = min(limits.bytes, limits.charge / *charge);
     require(count > 256 && count + 1 <= ARRAY_SIZE(frame_lengths),
             "datagram fixture must exceed the former count cap within trace capacity");
@@ -1206,34 +1196,28 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     controllerPolicy(auth, 1, 1, 0);
     a                                                                   = authTestControllerCreate(auth);
     ((usercontroller_tstate_t *) tunnelGetState(a))->fixed_payload_mode = kUserControllerPayloadDatagram;
-    first                                                               = authTestControllerOpen(a);
-    char               borrowed[]                                       = "a.test";
-    routing_context_t *route                                            = lineGetRoutingContext(first);
-    check_datagram_routes                                               = true;
-    for (unsigned i = 0; i < 3; ++i)
-    {
-        borrowed[0] = (char) ('a' + i);
-        addresscontextDomainSetConstMem(&route->dest_ctx, borrowed, sizeof(borrowed) - 1);
-        addresscontextSetOnlyProtocol(&route->dest_ctx, IP_PROTO_UDP);
-        route->dest_ctx.port       = (uint16_t) (401 + i);
-        route->src_ctx.port        = (uint16_t) (101 + i);
-        route->local_listener_port = (uint16_t) (201 + i);
-        route->peer_source_port    = (uint16_t) (301 + i);
-        controllerSend(a, first, i == 0 ? 3 : i == 1 ? 0 : 1, i == 0 ? 'x' : i == 1 ? 0 : 'y', true);
-    }
-    borrowed[0] = 'z';
+    first                                                               = controllerCreateLine(a);
+    address_context_t *destination                                      = lineGetDestinationAddressContext(first);
+    addresscontextDomainSetConstMem(destination, "peer.test", 9);
+    addresscontextSetOnlyProtocol(destination, IP_PROTO_UDP);
+    destination->port = 5555;
+    tunnelNextUpstreamInit(a->prev, first);
+    controllerSend(a, first, 3, 'x', true);
+    controllerSend(a, first, 0, 0, true);
+    controllerSend(a, first, 1, 'y', true);
     require(controllerStats(auth).traffic.u == 0, "retained datagram charged before earned release");
     advance(1999);
     require(delivered[0] == 0 && frames == 0, "oversized datagram escaped before complete earned credit");
     advance(1);
     advance(0);
-    require(frames >= 2 && frame_lengths[0] == 3 && frame_lengths[1] == 0,
+    require(frames >= 2 && frame_lengths[0] == 3 && frame_marks[0] == 'x' && frame_lengths[1] == 0,
             "datagram split/merge or empty FIFO position");
     advance(1000);
     require(delivered[0] == 4 && frames == 3 && frame_marks[2] == 'y', "1 byte/s datagram progress");
-    require(route->dest_ctx.domain == borrowed && route->dest_ctx.domain[0] == 'z',
-            "shaper overwrote the current route");
-    check_datagram_routes = false;
+    require(destination->domain && destination->domain_constant &&
+                stringCompare(destination->domain, "peer.test") == 0 && destination->port == 5555 &&
+                destination->proto_udp,
+            "shaper changed the line's logical destination");
     controllerConsumerPressure(a, first, true, true);
     size_t       charge;
     const size_t allowance = controllerDatagramAllowance(a, first, &charge);

@@ -714,9 +714,8 @@ When the incoming
 offer allows UDP, Router keeps each delivery, including empty ones, in a FIFO
 and inspects the first entry directly. Only a decision spanning multiple
 deliveries needs a separate inspection copy. The FIFO admits at most 2 MiB of
-payload, 4 MiB of retained charge including route snapshots, and 1,024 deliveries
-during classification. Each queued datagram retains its own source,
-destination, peer port and listener port. Overflow closes the line through
+payload, 4 MiB of buffer charge and 1,024 deliveries during classification.
+Queued and later datagrams follow the same branch. Overflow closes the line through
 its initialized directions. Replay submits the original deliveries in order
 even when the selected branch uses TCP or changes its destination in `Init`.
 A reverse `Finish` waits until Router finishes submitting the batch. The dispatcher

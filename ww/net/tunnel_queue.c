@@ -147,7 +147,7 @@ void dispatchNotify(line_t *line, bool upstream)
 }
 
 /* Only at a stable queue boundary. A control owns exactly one record and
- * never a route. Count both directions, independently of budget bindings. */
+ * counts against the shared reserve regardless of Payload bindings. */
 static size_t queuedControls(const line_t *line)
 {
     assert(! line->is_packet_line && line->backlog_count >= line->directions[0].payloads &&
@@ -155,22 +155,18 @@ static size_t queuedControls(const line_t *line)
     return line->backlog_count - line->directions[0].payloads - line->directions[1].payloads;
 }
 
-static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, bool snapshot, buffer_budget_cost_t *cost)
+static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, buffer_budget_cost_t *cost)
 {
     if (! event->payload)
-    {
-        assert(! snapshot);
-        return ! snapshot && queuedControls(line) < kLineControlReserve / sizeof(*event);
-    }
+        return queuedControls(line) < kLineControlReserve / sizeof(*event);
 
     const bool        upstream = event->upstream;
     line_direction_t *dir      = &line->directions[upstream];
     if (! bufferbudgetTryGetCost(event->payload, cost))
         return false;
-    const size_t metadata = sizeof(*event) + (snapshot ? routingcontextSnapshotCharge(&line->routing_context) : 0);
-    if (cost->charge > SIZE_MAX - metadata)
+    if (cost->charge > SIZE_MAX - sizeof(*event))
         return false;
-    cost->charge += metadata;
+    cost->charge += sizeof(*event);
     if (dir->queued.charge > dir->ceiling || cost->charge > dir->ceiling - dir->queued.charge ||
         ! bufferbudgetTryAcquire(dir->budget, *cost))
         return false;
@@ -394,22 +390,19 @@ static void unlinkReceiverEvent(line_slot_extra_t *extra, tunnel_dispatch_entry_
     refreshReceiver(line, extra);
 }
 
-tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event, bool snapshot)
+tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event)
 {
     line_t              *line = event->line;
     buffer_budget_cost_t cost = {0};
-    if (! line->is_packet_line && ! reserveEvent(line, event, snapshot, &cost))
+    if (! line->is_packet_line && ! reserveEvent(line, event, &cost))
     {
         dispatchAbort(line);
         return NULL;
     }
 
-    tunnel_dispatch_entry_t *entry = memoryAllocate(sizeof(*entry) + (snapshot ? sizeof(routing_context_t) : 0));
+    tunnel_dispatch_entry_t *entry = memoryAllocate(sizeof(*entry));
     *entry                         = *event;
     entry->cost                    = cost;
-    entry->has_route               = snapshot;
-    if (snapshot)
-        *entry->route = routingcontextSnapshot(&line->routing_context);
     if (line->backlog_count++ == 0)
     {
         lineRef(line);
@@ -433,8 +426,8 @@ tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event, b
     return entry;
 }
 
-/* Called with a logical hold. An unlinked entry still owns its buffer,
- * route and grant through callback return or cancellation, but forwarding
+/* Called with a logical hold. An unlinked entry still owns its buffer
+ * and grant through callback return or cancellation, but forwarding
  * can immediately use the released allowance, including on a new binding. */
 void dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry)
 {

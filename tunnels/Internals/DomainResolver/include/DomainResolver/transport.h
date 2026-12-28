@@ -4,14 +4,12 @@
 
 typedef struct domainresolver_transport_s domainresolver_transport_t;
 
-/* Exactly one callback is supplied. Raw callers retain their own line guards. */
 typedef struct domainresolver_query_s
 {
     const char      *domain, *service;
     int              socktype, family;
     LineDnsResolveFn on_line;
     tunnel_t        *tunnel;
-    dns_resolve_cb   raw;
     void            *userdata;
 } domainresolver_query_t;
 

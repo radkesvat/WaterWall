@@ -24,8 +24,7 @@ typedef struct disturber_direction_lstate_s
     bool is_deadhang;      // the connection is dead, no packet type will be transmitted, but only close
     bool publication_open; // zeroed state cannot publish pending payload
 
-    sbuf_t            *held_payload;
-    routing_context_t *held_route; // Packet and UDP endpoints can change before the next payload.
+    sbuf_t *held_payload;
 
     noncrypto_percent_gate_t instant_close_gate;
     noncrypto_percent_gate_t middle_close_gate;

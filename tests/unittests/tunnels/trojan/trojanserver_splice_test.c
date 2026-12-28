@@ -822,7 +822,7 @@ static void testUdpSourceIdentity(void)
 
 static void testDomainAddressOwnership(void)
 {
-    twfSetCase("UDP domain reuse allocates only each queued route snapshot");
+    twfSetCase("UDP domain reuse keeps a single backend domain across queued datagrams");
     begin(false, false, 128);
     startUdp();
     uint8_t  wire[320];
@@ -837,8 +837,8 @@ static void testDomainAddressOwnership(void)
         count_domain_allocations = false;
     }
     printf("TrojanServer repeated-domain allocation calls: %u\n", domain_allocations);
-    twfRequire(domain_allocations == 2 && f.remote_count == 1 && f.calls_up == 3,
-               "UDP reuse lost the queued route or duplicated the backend domain");
+    twfRequire(domain_allocations == 0 && f.remote_count == 1 && f.calls_up == 3,
+               "UDP reuse lost a datagram or duplicated the backend domain");
     end();
 }
 

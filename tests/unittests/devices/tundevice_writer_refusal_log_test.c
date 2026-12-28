@@ -195,9 +195,10 @@ static void receiveFromDevice(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     require(tunnelchainIsWorkerPacketLine(t->chain, line) && lineIsOnCurrentWorker(line),
             "TUN publication missed its chain packet line");
-    require(line->routing_context.peer_source_port == 0, "TUN read inherited stale UDP routing metadata");
+    require(sbufGetLength(buf) == sizeof(written_packet) &&
+                GET_BE16((const uint8_t *) sbufGetRawPtr(buf) + 20) == 5900 + reads,
+            "TUN read lost its UDP source port or changed order");
     ++reads;
-    line->routing_context.peer_source_port = 4015;
     lineReuseBuffer(line, buf);
 }
 
@@ -225,7 +226,6 @@ int main(void)
                 tunnel, "TunDevice", tundeviceTunnelWritePayload, kPacketLifecycleAnchorPublishDownstream) &&
                 packettunnelLifecycleAnchorBind(tunnel),
             "TUN publication did not bind to previous");
-    line->routing_context.peer_source_port = 3107;
 
     int                 dummy_tun_device;
     tundevice_tstate_t *state = tunnelGetState(tunnel);
@@ -249,15 +249,16 @@ int main(void)
     testTrustedRepair(tunnel, line, env.worker_pool);
     tracked_pool        = env.worker_pool;
     tracked_reuse_count = 0;
-    for (unsigned i = 0; i < 2; ++i)
+    for (unsigned i = 0; i < 3; ++i)
     {
-        device_up      = i == 0;
+        device_up      = i < 2;
         tracked_buffer = bufferpoolGetSmallBuffer(env.worker_pool);
         fillValidIpv4(tracked_buffer);
+        PUT_BE16(sbufGetMutablePtr(tracked_buffer) + 20, (uint16_t) (5900 + i));
         tundeviceOnIPPacketReceived(state->tdev, tunnel, tracked_buffer, 0);
-        require(tracked_reuse_count == i + 1 && reads == 1, "TUN callback crossed stop or lost a packet");
-        require(lineIsAlive(line) && line->routing_context.peer_source_port == 3107,
-                "TUN publication replaced the live packet route");
+        require(tracked_reuse_count == i + 1 && reads == (device_up ? i + 1 : 2),
+                "TUN callback crossed stop or lost a packet");
+        require(lineIsAlive(line), "TUN publication retired the packet line");
     }
     tracked_pool = NULL;
     twfChainDestroy(chain);

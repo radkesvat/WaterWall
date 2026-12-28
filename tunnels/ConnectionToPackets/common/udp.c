@@ -1,6 +1,5 @@
 #include "structure.h"
 
-#include "routed_payload.h"
 #include "tunnel_flow_advanced.h"
 
 #include "loggers/network_logger.h"
@@ -264,7 +263,6 @@ void ctpUdpRecvCallback(void *arg, struct udp_pcb *upcb, struct pbuf *p, const i
     pbuf_free(p);
 
     /* UDP is intentionally lossy when the worker queue refuses admission. */
-    const line_task_submit_result_e result =
-        lineScheduleRoutedTaskWithBuf(l, ctpDeliverPayloadTask, 0, ls->tunnel, buf, NULL);
+    const line_task_submit_result_e result = lineScheduleTaskWithBuf(l, ctpDeliverPayloadTask, ls->tunnel, buf, NULL);
     discard result;
 }

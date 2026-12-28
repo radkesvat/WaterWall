@@ -728,9 +728,8 @@ void streamtopacketsQueueSelectedWrite(tunnel_t *t, streamtopackets_selected_lin
         selected->wid, streamtopacketsWriteSelectedLineOnWorker, streamtopacketsCleanupSelectedWrite, msg, NULL, NULL);
 }
 
-/* A selected return is independent work. Its line ID, source generation
- * and return route remain fixed until that exact slot retires. Preserve the
- * local FIFO across same-worker reversals and foreign worker messages. */
+/* A selected return keeps its line ID and source generation.
+ * Preserve the local FIFO across reversals and worker messages. */
 static bool canWrite(tunnel_t *t, line_t *l, const streamtopackets_lstate_t *ls)
 {
     return ls->tracked && ls->active && ! tunnelConsumerPaused(t, l, false) &&
@@ -758,7 +757,7 @@ void streamtopacketsDrainSelectedWrites(void *userdata)
             lineReuseBuffer(l, buf);
             continue;
         }
-        lineDeliverRoutedPayload(l, tunnelPrevDownstreamPayload, t, buf, ipv4streamInputCopyRoute(writer->route));
+        lineDeliverPayload(l, tunnelPrevDownstreamPayload, t, buf);
     }
 
     if (bufferqueueGetEntryCount(&writer->pending) != 0)
@@ -784,7 +783,7 @@ void streamtopacketsDeliverSelectedWrite(tunnel_t *t, line_t *l, uint64_t line_i
     if (bufferqueueGetEntryCount(&writer->pending) == 0 && tunnelDispatchCanStartBatch(l) &&
         ! streamtopacketsWritePending(t, l))
     {
-        lineDeliverRoutedPayload(l, tunnelPrevDownstreamPayload, t, buf, ipv4streamInputCopyRoute(writer->route));
+        lineDeliverPayload(l, tunnelPrevDownstreamPayload, t, buf);
         return;
     }
 

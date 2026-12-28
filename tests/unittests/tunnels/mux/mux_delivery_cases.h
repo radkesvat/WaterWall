@@ -617,7 +617,7 @@ static void casePauseDuringCarrierHandoff(void)
                    pqLargeRecords == 1 && ! pqHeld(writer) && ! pqDeliveries,
                "a parked delivery paused the writer or blocked the other direction");
     const size_t first           = muxOutputCharge(pqOutput(&f));
-    const size_t charge          = 512;
+    const size_t charge          = pqFrameCharge(512);
     sbuf_t      *second          = pqChargedBuffer(charge);
     sbufGetMutablePtr(second)[0] = patternByte(1);
     pqSend(f.mux, writer, second);

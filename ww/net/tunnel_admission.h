@@ -80,7 +80,7 @@ bool tunnelOutputOpen(tunnel_t *self, line_t *line, bool upstream);
 void tunnelDiscardInput(tunnel_t *self, line_t *line, bool upstream);
 
 /* Owner-worker accounting. Transfer only queued Payload in this direction,
- * including its record and any route snapshot. WW controls always use
+ * including its event record. WW controls always use
  * the shared line reserve. NULL restores the default Payload binding.
  * The ceiling is inclusive,
  * zero means zero, and external budgets must outlive the binding. */
@@ -91,8 +91,6 @@ size_t               lineQueuedPayloadCount(const line_t *line, bool upstream);
 bool                 linePayloadParked(const line_t *line, bool upstream);
 uint64_t             linePayloadAttempts(const line_t *line, bool upstream);
 size_t               tunnelQueuedEventSize(void);
-/* Record and any routing snapshot, excluding the buffer itself. */
-size_t tunnelPayloadRecordCharge(tunnel_t *receiver, line_t *line, bool upstream);
 
 /* A stable observer can outlive its protocol slot. update accounts for
  * Payload charge and parking without calling out. Refusal aborts this
@@ -130,10 +128,3 @@ static inline bool tunnelPayloadBatchShouldYield(const line_t *line, bool upstre
 /* Cached monotonic arrival time of queued input, including same-direction
  * inline relays. Direct input uses the current owner loop's cached time. */
 uint64_t tunnelPayloadTimeMS(tunnel_t *self, line_t *line);
-
-/* Keep endpoints for later input queued at this slot in the current flow
- * direction, even when a later hop selects a stream carrier. The optional
- * selector folds the live transport choice into the queued route at delivery.
- * It may not call out or use retired slot state. */
-typedef void (*TunnelRouteReconcile)(routing_context_t *queued, const routing_context_t *live);
-void tunnelSnapshotPayloadRoute(tunnel_t *self, line_t *line, TunnelRouteReconcile reconcile);

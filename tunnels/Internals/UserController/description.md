@@ -179,8 +179,8 @@ clamps transferable credit to ordinary capacity. Payloads over 65,535 bytes are 
 protocol-specific limits still apply.
 
 Both directions share the following limits. Allocation charge includes
-prepared fragments and the source, destination, names and ports kept for
-each queued datagram. Each direction with queued work needs one ticket.
+prepared fragments and the backing storage for queued datagrams,
+including empty ones. Each direction with queued work needs one ticket.
 
 | Scope | Logical bytes | Allocation charge | Queued direction tickets |
 | --- | ---: | ---: | ---: |

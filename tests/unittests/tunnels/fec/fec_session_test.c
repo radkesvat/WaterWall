@@ -8,7 +8,6 @@
 #include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/payload_gate.h"
-#include "net/datagram_peer.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
 #include "tunnel_progress.h"
@@ -36,12 +35,23 @@ static struct
     tunnel_t       *tunnels[kNodes];
     tunnel_chain_t *chain;
     line_t         *line;
-    bool            reply, finish_on_wire, finish_on_plain, reject_server;
+    bool            reply, finish_on_wire, finish_on_plain, reject_server, tcp_carrier;
     sbuf_t         *wire[65];
+    buffer_queue_t *staged;
     unsigned        emitted, delivered, received[256], inits, owner_finishes, service_finishes;
     size_t          lengths[256];
     unsigned        timers, reactions, feedback;
 } fixture;
+
+/* Observe the real output queue so the budget cases can bind a tight
+ * allowance while a held writer owns the first datagram. */
+bool __real_bufferqueueTryPushBack(buffer_queue_t *queue, sbuf_t **buf);
+bool __wrap_bufferqueueTryPushBack(buffer_queue_t *queue, sbuf_t **buf);
+bool __wrap_bufferqueueTryPushBack(buffer_queue_t *queue, sbuf_t **buf)
+{
+    fixture.staged = queue;
+    return __real_bufferqueueTryPushBack(queue, buf);
+}
 
 static uint64_t clock_us = 100000000;
 
@@ -72,6 +82,9 @@ static void serviceInit(tunnel_t *t, line_t *line)
     require(t == fixture.tunnels[kService] && lineIsAlive(line), "wrong service Init");
     require(addresscontextGetTransportOffer(lineGetDestinationAddressContext(line)) == kAddressContextTransportUdp,
             "server did not commit UDP before Init");
+    /* A datagram-to-stream adapter can select TCP for its next hop. */
+    if (fixture.tcp_carrier)
+        addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
     ++fixture.inits;
 }
 
@@ -129,9 +142,9 @@ static void plain(tunnel_t *t, line_t *line, sbuf_t *buf)
 
 static line_t *openLine(void)
 {
-    line_t *line              = twfObservedLine(fixture.tunnels[kSource]);
-    line->wants_datagram_peer = fixture.reply;
+    line_t *line = twfObservedLine(fixture.tunnels[kSource]);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), IP_PROTO_UDP);
+    addresscontextDomainSetConstMem(lineGetDestinationAddressContext(line), "logical.example", 15);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
     const unsigned before = fixture.inits;
     tunnelNextUpstreamInit(fixture.tunnels[kSource], line);
@@ -150,14 +163,13 @@ static void closeLine(line_t *line)
     twfReleaseObservedLine(line);
 }
 
-static void setupRoute(bool reply, const char *client, const char *server, bool ingress)
+static void setupRoute(bool reply, const char *client, const char *server, bool ingress, bool tcp_carrier)
 {
     memoryZero(&fixture, sizeof(fixture));
     fixture.reply           = reply;
+    fixture.tcp_carrier     = tcp_carrier;
     fixture.timers          = twfComponentTimers(getWorkerLoop(0));
-    fixture.nodes[kSource]  = (node_t) {.type                  = stringDuplicate("Source"),
-                                        .flags                 = kNodeFlagChainHead,
-                                        .required_padding_left = sizeof(datagram_peer_t)};
+    fixture.nodes[kSource]  = (node_t) {.type = stringDuplicate("Source"), .flags = kNodeFlagChainHead};
     if (ingress)
         fixture.nodes[kIngress] = (node_t) {.type = stringDuplicate("Ingress")};
     fixture.nodes[kClient]  = nodeFecClientGet();
@@ -198,7 +210,7 @@ static void setupRoute(bool reply, const char *client, const char *server, bool 
 
 static void setup(bool reply, const char *client, const char *server)
 {
-    setupRoute(reply, client, server, false);
+    setupRoute(reply, client, server, false, false);
 }
 
 static void teardown(void)
@@ -299,77 +311,36 @@ static void caseSettings(void)
 static const char four_two[] = "{\"data-shards\":4,\"parity-shards\":2}";
 static const char two_one[]  = "{\"data-shards\":2,\"parity-shards\":1}";
 
-static const char *const peers[] = {"2001:db8::8", "192.0.2.7"};
-
-static sbuf_t *withPeer(sbuf_t *buf, unsigned index)
-{
-    sockaddr_u sender = {0};
-    sockaddrSetIpAddressPort(&sender, peers[index], 8010 + index);
-    buf = sbufEnsureHeadroom(getCurrentWorkerBufferPool(), buf, sizeof(datagram_peer_t));
-    datagramPeerStore(buf, &sender);
-    return buf;
-}
-
-static void checkPeer(sbuf_t *buf, unsigned index)
-{
-    address_context_t actual = {0}, expected = {0};
-    if (index < ARRAY_SIZE(peers))
-    {
-        require(addresscontextSetIpAddressPort(&expected, peers[index], 8010 + index), "invalid peer");
-        require(datagramPeerTake(buf, &actual) && actual.port == expected.port &&
-                    ipAddrEqualsExact(&actual.ip_address, &expected.ip_address),
-                "FEC original lost its actual UDP sender");
-    }
-    require(! datagramPeerTake(buf, &actual), "generated or consumed datagram still reports a sender");
-}
-
 static void captureReply(tunnel_t *owner, line_t *line, sbuf_t *buf)
 {
-    // The second direct original also completes a repair. Neither recovered
-    // reply, including a singleton, has an observed sender of its own.
-    const unsigned expected[] = {0, 1, 1, 2, 2};
-    require(fixture.delivered < ARRAY_SIZE(expected), "duplicate FEC reply");
-    checkPeer(buf, expected[fixture.delivered]);
+    /* The second block's first original immediately recovers its missing peer.
+     * The final singleton repair delivers one more original. */
+    const uint8_t expected[] = {0, 1, 2, 3, 4};
+    const uint8_t tag        = sbufGetLength(buf) ? sbufGetRawPtr(buf)[0] : 0;
+    require(line == fixture.line && fixture.delivered < ARRAY_SIZE(expected) && tag == expected[fixture.delivered],
+            "reordered, duplicated or misdirected FEC reply");
     plain(owner, line, buf);
 }
 
-static void caseReplySender(void)
+static void caseReplyRecovery(void)
 {
-    testCaseSet("FEC sender metadata belongs to the individual original");
+    testCaseSet("FEC replaces storage for reversed originals, empty replies and recovered rows");
     setup(true, two_one, two_one);
     fixture.tunnels[kSource]->fnPayloadD = captureReply;
-    address_context_t *destination       = lineGetDestinationAddressContext(fixture.line);
-    require(addresscontextSetIpAddressPortProtocol(destination, "192.0.2.1", 53, IP_PROTO_UDP), "invalid route");
-    for (unsigned i = 0; i < 2; ++i)
-    {
-        sbuf_t *reply = bufferpoolGetSmallBuffer(getCurrentWorkerBufferPool());
-        if (i == 0)
-        {
-            fixture.lengths[1] = 1;
-            sbufSetLength(reply, 1);
-            sbufGetMutablePtr(reply)[0] = 1;
-        }
-        tunnelPrevDownstreamPayload(fixture.tunnels[kService], fixture.line, withPeer(reply, 1 - i));
-    }
+    sendDatagram(fixture.line, 1, 1);
+    sendDatagram(fixture.line, 0, 0);
     require(fixture.emitted == 3, "missing original or parity");
-    checkPeer(fixture.wire[0], 1);
-    checkPeer(fixture.wire[1], 0);
-    checkPeer(fixture.wire[2], 2);
-
-    // Inject replies out of order, as separate binding reads on the same line.
-    inject(fixture.line, withPeer(copyPacket(1), 0));
-    inject(fixture.line, withPeer(copyPacket(0), 1));
+    replay(1);
+    replay(0);
     sendDatagram(fixture.line, 2, 9);
     sendDatagram(fixture.line, 3, 5);
-    inject(fixture.line, withPeer(copyPacket(5), 0));
-    inject(fixture.line, withPeer(copyPacket(3), 1));
+    replay(5);
+    replay(3);
     sendDatagram(fixture.line, 4, 7);
     advance(20);
     require(fixture.emitted == 8, "timed repair lost a reply");
-    checkPeer(fixture.wire[7], 2);
-    inject(fixture.line, withPeer(copyPacket(7), 1));
-    require(fixture.delivered == 5 && fixture.received[3] == 1 && fixture.received[4] == 1 && destination->port == 53,
-            "reply routing, repair or delivery changed");
+    replay(7);
+    require(fixture.delivered == 5, "a direct or recovered reply was lost");
     teardown();
 }
 
@@ -666,59 +637,34 @@ static void caseRefusal(void)
     teardown();
 }
 
-static void captureRoute(tunnel_t *t, line_t *line, sbuf_t *buf)
+static void captureQueued(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    const unsigned     i      = fixture.emitted;
-    routing_context_t *route  = lineGetRoutingContext(line);
-    const bool         nested = i == 1;
-    require(route->src_ctx.domain != NULL && ! route->src_ctx.domain_constant &&
-                strcmp(route->src_ctx.domain, nested ? "inner" : "first") == 0 && route->dest_ctx.domain != NULL &&
-                strcmp(route->dest_ctx.domain, nested ? "next" : "seen") == 0 &&
-                route->local_listener_port == (nested ? 303 : 101) && route->peer_source_port == (nested ? 404 : 202),
-            "FEC staged payload or timed parity borrowed the wrong route");
+    const unsigned i = fixture.emitted;
+    require(line == fixture.line, "FEC output changed lines");
     capture(t, line, buf);
     if (i == 0)
     {
-        char name[] = "inner";
-        addresscontextDomainSetConstMem(&route->src_ctx, name, 5);
-        require(addresscontextSetObservedDomain(&route->dest_ctx, (const uint8_t *) "next", 4), "nested observation");
-        route->local_listener_port = 303;
-        route->peer_source_port    = 404;
         sendDatagram(line, 2, 12);
         require(fixture.emitted == 1, "nested input reentered the active datagram drain");
-        name[0] = 'X';
-        addresscontextReset(&route->src_ctx);
     }
-    addresscontextReset(&route->dest_ctx);
 }
 
-static void caseRoutedParity(bool reply, bool full, bool tcp_carrier)
+static void caseQueuedParity(bool reply, bool full, bool tcp_carrier)
 {
-    testCaseSet("FEC queued original keeps its route and parity uses the first route of the block");
+    testCaseSet("FEC queues nested input behind the first original and sends parity last");
     const char *settings = full ? two_one : four_two;
-    setup(reply, settings, settings);
-    fixture.tunnels[kWire]->fnPayloadU = fixture.tunnels[kWire]->fnPayloadD = captureRoute;
-    routing_context_t *route                                                = lineGetRoutingContext(fixture.line);
-    char               name[]                                               = "first";
-    addresscontextDomainSetConstMem(&route->src_ctx, name, 5);
-    require(addresscontextSetIpAddressPortProtocol(
-                &route->dest_ctx, "127.0.0.2", 53, tcp_carrier ? IP_PROTO_TCP : IP_PROTO_UDP) &&
-                addresscontextSetObservedDomain(&route->dest_ctx, (const uint8_t *) "seen", 4),
-            "route fixture");
-    route->local_listener_port = 101;
-    route->peer_source_port    = 202;
+    setupRoute(reply, settings, settings, false, tcp_carrier);
+    fixture.tunnels[kWire]->fnPayloadU = fixture.tunnels[kWire]->fnPayloadD = captureQueued;
+    address_context_t *destination = lineGetDestinationAddressContext(fixture.line);
     sendDatagram(fixture.line, 1, 13);
-    require(fixture.emitted == (full ? 3U : 2U) && route->src_ctx.domain == name && route->dest_ctx.domain != NULL &&
-                strcmp(route->dest_ctx.domain, "seen") == 0,
-            "wire output altered the caller's live route");
-    name[0] = 'X';
-    addresscontextReset(&route->src_ctx);
-    addresscontextDomainSetByString(&route->dest_ctx, "later");
-    route->peer_source_port = 505;
+    require(fixture.emitted == (full ? 3U : 2U) && sbufGetRawPtr(fixture.wire[0])[32] == 1 &&
+                sbufGetRawPtr(fixture.wire[1])[32] == 2,
+            "wrong original order or parity timing");
     advance(20);
-    require(fixture.emitted == 3 && route->src_ctx.domain == NULL && strcmp(route->dest_ctx.domain, "later") == 0 &&
-                route->peer_source_port == 505,
-            "timed repair changed the live route or lost a packet");
+    require(fixture.emitted == 3 && sbufGetRawPtr(fixture.wire[2])[18] == 2 &&
+                ! memcmp(sbufGetRawPtr(fixture.wire[0]) + 4, sbufGetRawPtr(fixture.wire[2]) + 4, 12) &&
+                destination->domain_constant && ! strcmp(destination->domain, "logical.example"),
+            "repair lost the encoder's sender or block, or changed the line destination");
     teardown();
 }
 
@@ -742,51 +688,66 @@ static bool sourcePaused(void)
     return tunnelConsumerPaused(fixture.tunnels[fixture.reply ? kService : kSource], fixture.line, ! fixture.reply);
 }
 
-static void captureGatedRoute(tunnel_t *t, line_t *line, sbuf_t *buf)
+static void captureGated(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    const routing_context_t *route  = lineGetRoutingContext(line);
-    const bool               second = fixture.emitted == 1;
-    require(route->src_ctx.domain && ! route->src_ctx.domain_constant &&
-                strcmp(route->src_ctx.domain, second ? "second" : "first") == 0 &&
-                route->peer_source_port == (second ? 202 : 101),
-            "a gated original or repair used the next datagram's route");
     capture(t, line, buf);
-    if (second)
+    if (fixture.emitted == 2)
         tunnelHoldInput(t, line, ! fixture.reply);
 }
 
-static void caseGatedRoutes(bool reply)
+static void caseGatedParity(bool reply)
 {
-    testCaseSet("FEC retains route ownership and one producer hold across consecutive receiver holds");
-    setup(reply, two_one, two_one);
+    testCaseSet("FEC keeps originals and parity in order through consecutive receiver holds");
+    setupRoute(reply, two_one, two_one, false, true);
     tunnel_t *receiver   = fixture.tunnels[kWire];
     tunnel_t *encoder    = fixture.tunnels[reply ? kServer : kClient];
     line_t   *line       = fixture.line;
-    receiver->fnPayloadU = receiver->fnPayloadD = captureGatedRoute;
+    receiver->fnPayloadU = receiver->fnPayloadD = captureGated;
     tunnelHoldInput(receiver, line, ! reply);
-    routing_context_t *route = lineGetRoutingContext(line);
-    // The carrier has already selected TCP. This input remains a UDP datagram.
-    addresscontextSetOnlyProtocol(&route->dest_ctx, IP_PROTO_TCP);
-    char name[] = "second";
-    addresscontextDomainSetConstMem(&route->src_ctx, "first", 5);
-    route->peer_source_port = 101;
     sendDatagram(line, 1, 13);
-    addresscontextDomainSetConstMem(&route->src_ctx, name, 6);
-    route->peer_source_port = 202;
     sendDatagram(line, 2, 12);
-    name[0] = 'X';
-    addresscontextReset(&route->src_ctx);
-    route->peer_source_port = 303;
     require(! fixture.emitted && sourcePaused() && tunnelInputHeld(encoder, line, ! reply) &&
                 tunnelReceiverPayloadPending(encoder, line, ! reply),
             "FEC did not keep the second datagram behind the first writer hold");
     tunnelReleaseInput(receiver, line, ! reply);
-    require(fixture.emitted == 2 && sourcePaused() && tunnelInputHeld(encoder, line, ! reply),
-            "FEC resumed before the final repair");
+    require(fixture.emitted == 2 && sourcePaused() && tunnelInputHeld(encoder, line, ! reply) &&
+                sbufGetRawPtr(fixture.wire[0])[32] == 1 && sbufGetRawPtr(fixture.wire[1])[32] == 2,
+            "FEC reordered originals or resumed before the final repair");
     tunnelReleaseInput(receiver, line, ! reply);
     require(fixture.emitted == 3 && ! sourcePaused() && ! tunnelInputHeld(encoder, line, ! reply) &&
-                ! route->src_ctx.domain && route->peer_source_port == 303,
-            "FEC duplicated pressure or changed the live route");
+                sbufGetRawPtr(fixture.wire[2])[18] == 2 && ! lineQueuedCost(line, ! reply).charge,
+            "FEC lost a repair, retained a dispatch charge or duplicated pressure");
+    teardown();
+}
+
+static void caseOutputBudget(bool reply, bool overflow)
+{
+    testCaseSet("FEC charges exactly the staged buffers across a rebind and a timed repair");
+    setup(reply, two_one, two_one);
+    tunnel_t *wire = fixture.tunnels[kWire];
+    tunnelHoldInput(wire, fixture.line, ! reply);
+    sendDatagram(fixture.line, 0, 0);
+
+    buffer_queue_t *output = fixture.staged;
+    require(output && bufferqueueGetEntryCount(output) == 1 && ! fixture.emitted, "missing held original");
+    const buffer_budget_cost_t cost    = bufferbudgetGetCost(bufferqueueFront(output));
+    buffer_budget_t           *initial = output->budget;
+    buffer_budget_t            tight;
+    // A singleton repair is the same size as the original.
+    bufferbudgetInit(&tight, (buffer_budget_cost_t) {.bytes = 2 * cost.bytes, .charge = 2 * cost.charge - overflow});
+    require(bufferqueueTryRebindBudget(output, &tight) && ! bufferbudgetGetUsage(initial).bytes &&
+                ! bufferbudgetGetUsage(initial).charge,
+            "FEC retained a separate charge after rebind");
+    advance(20);
+    const unsigned expected = overflow ? 1 : 2;
+    require(bufferqueueGetEntryCount(output) == expected &&
+                bufferbudgetGetUsage(&tight).charge == expected * cost.charge &&
+                bufferbudgetGetUsage(&tight).bytes == expected * cost.bytes,
+            "FEC lost an exact fit or admitted a repair one byte over budget");
+    tunnelReleaseInput(wire, fixture.line, ! reply);
+    require(fixture.emitted == expected && ! sourcePaused() && ! bufferbudgetGetUsage(&tight).charge &&
+                ! bufferbudgetGetUsage(&tight).bytes && bufferqueueTryRebindBudget(output, initial),
+            "FEC lost datagrams or retained pressure or budget after handoff");
     teardown();
 }
 
@@ -987,7 +948,7 @@ static void pauseAfterBurst(tunnel_t *t, line_t *line, sbuf_t *buf)
 
 static void caseBlockedParity(bool reply, bool cancel)
 {
-    testCaseSet("FEC retains a blocked parity burst and its routes without filling the dispatcher");
+    testCaseSet("FEC retains a blocked parity burst without filling the dispatcher");
     const char *settings = "{\"data-shards\":1,\"parity-shards\":40,\"send-mtu\":65535}";
     setup(reply, settings, settings);
     tunnel_t *receiver   = fixture.tunnels[kWire];
@@ -1078,7 +1039,7 @@ static void retireEncoderDuringExpiry(tunnel_t *t, line_t *line, sbuf_t *buf)
 static void caseTimerInlineFinish(void)
 {
     testCaseSet("an earlier relay can finish the encoder during independent parity output");
-    setupRoute(false, four_two, four_two, true);
+    setupRoute(false, four_two, four_two, true, false);
     for (uint8_t i = 1; i <= 3; ++i)
         sendDatagram(fixture.line, i, 9);
     fixture.tunnels[kWire]->fnPayloadU = retireEncoderDuringExpiry;
@@ -1159,7 +1120,7 @@ int main(void)
     atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_release);
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
     caseSettings();
-    caseReplySender();
+    caseReplyRecovery();
     caseRecovery(false);
     caseRecovery(true);
     casePartialBlock(false);
@@ -1176,10 +1137,14 @@ int main(void)
     for (unsigned tcp = 0; tcp < 2; ++tcp)
         for (unsigned reply = 0; reply < 2; ++reply)
             for (unsigned full = 0; full < 2; ++full)
-                caseRoutedParity(reply, full, tcp);
+                caseQueuedParity(reply, full, tcp);
     caseTimerYield();
-    caseGatedRoutes(false);
-    caseGatedRoutes(true);
+    for (unsigned reply = 0; reply < 2; ++reply)
+    {
+        caseGatedParity(reply);
+        caseOutputBudget(reply, false);
+        caseOutputBudget(reply, true);
+    }
     casePausedParity(false);
     casePausedParity(true);
     caseWriterYield(false);

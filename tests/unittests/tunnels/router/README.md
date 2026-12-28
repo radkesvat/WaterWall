@@ -19,7 +19,14 @@ inherited pressure, ordered replay during a hold, delivery of large
 buffers queued during branch Init, and Finish on a borrowed line. When a
 configured route selects the same entry as `next`, Router can become transparent
 while SniffRouter keeps its routing state. The fixture also checks Router's
-internal DomainResolver capability. Run it in both
+internal DomainResolver capability. Both routers replay the classification
+batch and reentrant datagrams, including an empty one, with the endpoint
+and pin state chosen by branch Init. In `testDatagramSelection()` the branch
+holds input after the first datagram. The creator tries to transfer the
+queued charge to a new budget, first one byte short and then at exact fit.
+Releasing the hold must preserve order and leave both budgets empty.
+The shared input fixture checks exact byte and retained buffer limits,
+overflow and cleanup. Run it in both
 `linux-unit-debug` and `linux-unit-release`. The existing node-layer units cover
 both routers' metadata and whole-chain eligibility, including an unselected
 blocking branch, disabled splice and unsupported builds.

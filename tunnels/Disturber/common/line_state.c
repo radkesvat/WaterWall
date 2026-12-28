@@ -1,4 +1,3 @@
-#include "routed_payload.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -58,12 +57,10 @@ void disturberLinestateDestroy(tunnel_t *t, line_t *l)
     if (ls->upstream.held_payload != NULL)
     {
         lineReuseBuffer(l, ls->upstream.held_payload);
-        lineDiscardPayloadRoute(ls->upstream.held_route);
     }
     if (ls->downstream.held_payload != NULL)
     {
         lineReuseBuffer(l, ls->downstream.held_payload);
-        lineDiscardPayloadRoute(ls->downstream.held_route);
     }
     lineZeroState(ls, sizeof(*ls));
 }

@@ -626,14 +626,6 @@ typedef struct dns_pending_query_s
 static int dnsTransportSubmitQuery(domainresolver_transport_t *transport, line_t *line,
                                    const domainresolver_query_t *query)
 {
-    if (query->raw != NULL)
-        return asyncdnsResolveFamily(&transport->resolver,
-                                     query->domain,
-                                     query->service,
-                                     query->socktype,
-                                     query->family,
-                                     query->raw,
-                                     query->userdata);
     return lineResolveDomainOnResolverFamilyAsync(line,
                                                   &transport->resolver,
                                                   query->domain,
@@ -660,15 +652,10 @@ static void dnsTransportRunQuery(void *userdata)
      * transfers completion to c-ares, including its shutdown path. */
     dnsTransportUnlinkQuery(pending);
     int status = transport->quiesced ? ARES_ECANCELLED : dnsTransportSubmitQuery(transport, pending->line, query);
-    if (status != ARES_SUCCESS)
-    {
-        if (query->raw != NULL)
-            query->raw(query->userdata, status, ares_strerror(status), NULL, 0);
-        else if (! asyncdnsStatusIsShutdown(status) && tunnelDispatchAdmitCallback(pending->line, query->tunnel))
-            query->on_line(query->tunnel, pending->line, query->userdata, status, ares_strerror(status), NULL, 0);
-    }
-    if (pending->line != NULL)
-        lineUnref(pending->line);
+    if (status != ARES_SUCCESS && ! asyncdnsStatusIsShutdown(status) &&
+        tunnelDispatchAdmitCallback(pending->line, query->tunnel))
+        query->on_line(query->tunnel, pending->line, query->userdata, status, ares_strerror(status), NULL, 0);
+    lineUnref(pending->line);
     memoryFree(pending);
 }
 
@@ -676,8 +663,7 @@ int domainresolverTransportResolve(domainresolver_transport_t *transport, line_t
                                    const domainresolver_query_t *query)
 {
     assert(currentThreadOwnsWorker(transport->wid) && lineGetWID(line) == transport->wid);
-    assert(query->raw == NULL || query->on_line == NULL);
-    if (query->domain == NULL || query->domain[0] == '\0' || (query->raw == NULL && query->on_line == NULL))
+    if (query->domain == NULL || query->domain[0] == '\0' || query->on_line == NULL)
         return ARES_EFORMERR;
     if (transport->quiesced)
         return ARES_ECANCELLED;
@@ -685,7 +671,7 @@ int domainresolverTransportResolve(domainresolver_transport_t *transport, line_t
      * Only the deferred path acquires its own line reference here. */
     if (tunnelDispatchCanStartBatch(line))
         return dnsTransportSubmitQuery(transport, line, query);
-    if (query->on_line != NULL && ! tunnelDispatchAdmitCallback(line, query->tunnel))
+    if (! tunnelDispatchAdmitCallback(line, query->tunnel))
         return ARES_ECANCELLED;
 
     /* A virtual socket can open and immediately close its own DNS line.
@@ -700,8 +686,7 @@ int domainresolverTransportResolve(domainresolver_transport_t *transport, line_t
 
     const size_t         charge  = sizeof(dns_pending_query_t) + domain_size + service_size;
     dns_pending_query_t *pending = memoryAllocate(charge);
-    *pending                     = (dns_pending_query_t) {
-                            .transport = transport, .line = query->on_line != NULL ? line : NULL, .query = *query, .charge = charge};
+    *pending = (dns_pending_query_t) {.transport = transport, .line = line, .query = *query, .charge = charge};
     memoryCopy(pending->names, query->domain, domain_size);
     pending->query.domain = pending->names;
     if (service_size != 0)
@@ -717,8 +702,7 @@ int domainresolverTransportResolve(domainresolver_transport_t *transport, line_t
         memoryFree(pending);
         return ARES_ECANCELLED;
     }
-    if (pending->line != NULL)
-        lineRef(pending->line);
+    lineRef(pending->line);
     return ARES_SUCCESS;
 }
 

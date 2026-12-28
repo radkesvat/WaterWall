@@ -1,8 +1,8 @@
 #pragma once
 
 #include "buffer_budget.h"
+#include "line.h"
 #include "local_widle_table.h"
-#include "routed_payload.h"
 #include "tunnel_flow_advanced.h"
 #include "tunnel_progress.h"
 
@@ -11,7 +11,6 @@
 typedef struct udp_ingress_packet_s
 {
     sbuf_t              *buf;
-    routing_context_t    route;
     buffer_budget_cost_t cost;
 } udp_ingress_packet_t;
 
@@ -33,10 +32,10 @@ _Static_assert(kUdpIngressMaxCharge <= PTRDIFF_MAX / 2, "UDP ingress ring exceed
 /* Only bursts need ring storage. */
 typedef struct udp_ingress_s
 {
-    udp_ingress_packet_t   first;
-    udp_ingress_queue_t    pending;
-    buffer_budget_t        budget;
-    bool                   upstream;
+    udp_ingress_packet_t first;
+    udp_ingress_queue_t  pending;
+    buffer_budget_t      budget;
+    bool                 upstream;
 } udp_ingress_t;
 
 static inline udp_ingress_packet_t udpIngressPop(udp_ingress_t **slot)
@@ -71,20 +70,17 @@ static inline void udpIngressDrop(udp_ingress_t **slot, line_t *line, tunnel_t *
     {
         udp_ingress_packet_t packet = udpIngressPop(slot);
         lineReuseBuffer(line, packet.buf);
-        routingcontextReset(&packet.route);
     } while (*slot != NULL);
 }
 
-/* Retain a whole datagram with its own route or drop the new input.
+/* Retain a whole datagram or drop the new input.
  * This allowance covers the local wait only. Receiver limits apply on entry. */
 WW_MUST_USE static inline bool udpIngressHold(udp_ingress_t **slot, line_t *line, bool upstream, sbuf_t *buf)
 {
-    buffer_budget_cost_t     cost  = bufferbudgetGetCost(buf);
-    const routing_context_t *route = &line->routing_context;
+    buffer_budget_cost_t cost = bufferbudgetGetCost(buf);
     /* Charge one pointer of queue overhead per datagram so admission
      * stays independent of whether the record is inline or in the ring. */
-    const size_t metadata =
-        sizeof(udp_ingress_packet_t) + sizeof(void *) - sizeof(*route) + routingcontextSnapshotCharge(route);
+    const size_t metadata = sizeof(udp_ingress_packet_t) + sizeof(void *);
     if (cost.charge > SIZE_MAX - metadata)
     {
         lineReuseBuffer(line, buf);
@@ -106,7 +102,7 @@ WW_MUST_USE static inline bool udpIngressHold(udp_ingress_t **slot, line_t *line
         lineReuseBuffer(line, buf);
         return false;
     }
-    const udp_ingress_packet_t packet = {.buf = buf, .route = routingcontextSnapshot(route), .cost = cost};
+    const udp_ingress_packet_t packet = {.buf = buf, .cost = cost};
     if (*slot == NULL)
     {
         queue->first = packet;
@@ -146,9 +142,8 @@ static inline void udpIngressReceive(udp_ingress_t **slot, line_t *line, tunnel_
         udpIngressArm(slot, line, t);
 }
 
-/* Enter only from the owner's delivery turn. The worker holds the
- * allocation through route restoration. Register the suffix before handing
- * off this datagram. The next turn waits for this delivery to settle. */
+/* Register the suffix before handing off this datagram. The next
+ * delivery turn waits for this delivery to settle. */
 static inline void udpIngressDeliver(udp_ingress_t **slot, line_t *line, tunnel_t *t, LineTaskFnWithBuf deliver)
 {
     if (tunnelConsumerPaused(t, line, (*slot)->upstream))
@@ -158,5 +153,5 @@ static inline void udpIngressDeliver(udp_ingress_t **slot, line_t *line, tunnel_
     }
     udp_ingress_packet_t packet = udpIngressPop(slot);
     udpIngressArm(slot, line, t);
-    lineDeliverPayloadSnapshot(line, deliver, t, packet.buf, &packet.route);
+    lineDeliverPayload(line, deliver, t, packet.buf);
 }

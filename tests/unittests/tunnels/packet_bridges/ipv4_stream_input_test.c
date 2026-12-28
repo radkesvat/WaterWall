@@ -27,33 +27,27 @@ typedef enum callback_action_e
 {
     kActionNone,
     kActionInject,
-    kActionByteOverflow,
-    kActionChargeOverflow,
-    kActionAggregateChargeOverflow,
-    kActionActiveOverflow,
     kActionReplyOnLast,
     kActionClose
 } callback_action_t;
 
 typedef struct input_fixture_s
 {
-    twf_worker_env_t       env;
-    tunnel_t              *bridge;
-    tunnel_t              *prev;
-    tunnel_t              *next;
-    tunnel_chain_t        *chain;
-    line_t                *packet_line;
-    line_t                *stream_line;
-    uint32_t               delivered;
-    uint32_t               finishes;
-    uint32_t               depth;
-    uint32_t               max_depth;
-    uint32_t               nested_sequence;
-    uint32_t               reply_bytes;
-    uint32_t               delivered_at_resume;
-    uint32_t               packets_per_route;
-    callback_action_t      action;
-    bool                   active_overflow_armed;
+    twf_worker_env_t  env;
+    tunnel_t         *bridge;
+    tunnel_t         *prev;
+    tunnel_t         *next;
+    tunnel_chain_t   *chain;
+    line_t           *packet_line;
+    line_t           *stream_line;
+    uint32_t          delivered;
+    uint32_t          finishes;
+    uint32_t          depth;
+    uint32_t          max_depth;
+    uint32_t          nested_sequence;
+    uint32_t          reply_bytes;
+    uint32_t          delivered_at_resume;
+    callback_action_t action;
 } input_fixture_t;
 
 static input_fixture_t f;
@@ -112,7 +106,9 @@ static void buildPacket(uint8_t *raw, uint32_t sequence)
     raw[0] = 0x45;
     PUT_BE16(raw + 2, kPacketBytes);
     raw[8] = 64;
-    raw[9] = 253;
+    raw[9] = 253; // Opaque IP protocol with no transport ports.
+    PUT_BE32(raw + 12, 0x0a000001U + sequence);
+    PUT_BE32(raw + 16, 0xc0000201U + sequence);
     PUT_BE32(raw + IP_HLEN, sequence);
     for (uint32_t i = IP_HLEN + 4; i < kPacketBytes; ++i)
         raw[i] = (uint8_t) (sequence ^ i);
@@ -219,9 +215,6 @@ static void recordPacket(tunnel_t *t, line_t *line, sbuf_t *buf)
     buildPacket(expected, f.delivered);
     twfRequire(sbufGetLength(buf) == kPacketBytes && memoryEqual(sbufGetRawPtr(buf), expected, kPacketBytes),
                "decoded packet bytes or FIFO sequence changed");
-    if (f.packets_per_route != 0)
-        twfRequire(line->routing_context.peer_source_port == 3001 + f.delivered / f.packets_per_route,
-                   "a deferred packet used another delivery's route");
     ++f.delivered;
     lineReuseBuffer(line, buf);
 
@@ -240,42 +233,6 @@ static void recordPacket(tunnel_t *t, line_t *line, sbuf_t *buf)
             f.action = action;
         else
             receive(makeInput(2, 0, f.reply_bytes));
-    }
-    else if (action == kActionByteOverflow)
-    {
-        receive(makeInput(2, 0, kIpv4StreamNestedBytes));
-        twfRequire(lineIsAlive(f.stream_line), "exact nested byte limit was rejected");
-        receive(makeInput(2, kIpv4StreamNestedBytes, 1));
-    }
-    else if (action == kActionChargeOverflow)
-    {
-        sbuf_t *large = twfTrackAcquired(sbufCreate(kIpv4StreamNestedCharge));
-        sbufSetLength(large, kPacketBytes);
-        buildPacket(sbufGetMutablePtr(large), 2);
-        receive(large);
-    }
-    else if (action == kActionAggregateChargeOverflow)
-    {
-        size_t charge = 0;
-        for (uint32_t i = 0;; ++i)
-        {
-            sbuf_t *input = makeInput(2, i, 1);
-            charge += sbufGetQueueCharge(input);
-            receive(input);
-            if (charge > kIpv4StreamNestedCharge)
-                break;
-            twfRequire(lineIsAlive(f.stream_line), "nested charge limit rejected an admitted prefix");
-        }
-    }
-    else if (action == kActionActiveOverflow)
-    {
-        receive(makeInput(2, 0, kIpv4StreamNestedBytes));
-        f.active_overflow_armed = true;
-    }
-    else if (f.active_overflow_armed && f.delivered == 3)
-    {
-        f.active_overflow_armed = false;
-        receive(makeInput(2, kIpv4StreamNestedBytes, 1));
     }
     else if (action == kActionClose)
     {
@@ -449,27 +406,68 @@ static void testReaderGate(uint32_t partial)
     fixtureTeardown();
 }
 
-static void testNestedRefusal(callback_action_t action)
+// A closed carrier gate normally parks these reads in WW. Exercise the
+// shared parser directly to check its private FIFO limits independently.
+static void testNestedBudget(bool charge)
 {
-    twfSetCase(action == kActionByteOverflow              ? "nested logical bytes refuse carrier"
-               : action == kActionChargeOverflow          ? "nested allocation charge refuses carrier"
-               : action == kActionAggregateChargeOverflow ? "nested aggregate charge refuses carrier"
-                                                          : "active nested input remains charged");
+    twfSetCase(charge ? "nested FIFO refuses excess storage" : "active nested read retains its byte charge");
     fixtureSetup();
-    // The packet route is independent of the carrier route. Exercise the
-    // charged parser FIFO used for reads which must capture both here.
-    f.packet_line->routing_context.peer_source_port = 3001;
-    f.action                                        = action;
-    receive(makeInput(0, 0, 2 * kPacketBytes));
+    ipv4stream_input_t input;
+    ipv4streamInputInit(&input);
+    buffer_stream_t stream = bufferstreamCreate(f.env.pool, 0);
+    twfRequire(ipv4streamInputAdmit(&input, &stream, makeInput(0, 0, 1)) == kIpv4StreamInputDrain,
+               "first partial read not admitted");
+    const size_t bytes  = charge ? 1 : kIpv4StreamNestedBytes;
+    sbuf_t      *queued = twfTrackAcquired(sbufCreate(charge ? kIpv4StreamNestedCharge / 2 : bytes));
+    sbufSetLength(queued, bytes);
+    sbufWriteZeros(queued, bytes);
+    const size_t expected = sbufGetQueueCharge(queued) + sizeof(ipv4stream_batch_t) + sizeof(void *);
+    twfRequire(ipv4streamInputAdmit(&input, &stream, queued) == kIpv4StreamInputQueued,
+               "admissible nested read was refused");
+    // Reject the same suffix both before and after the first queued read
+    // becomes active. Its reservation lasts until the whole batch settles.
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        if (i == 1)
+            ipv4streamInputAdvance(&input, &stream);
+        sbuf_t *extra = twfTrackAcquired(sbufCreate(charge ? kIpv4StreamNestedCharge / 2 : 1));
+        sbufSetLength(extra, 1);
+        *sbufGetMutablePtr(extra) = 0;
+        twfRequire(ipv4streamInputAdmit(&input, &stream, extra) == kIpv4StreamInputRejected,
+                   "oversized aggregate nested batch admitted");
+        bufferpoolReuseBuffer(f.env.pool, extra);
+        const buffer_budget_cost_t usage = bufferbudgetGetUsage(&input.budget);
+        twfRequire(usage.bytes == bytes && usage.charge == expected, "nested read lost its exact charge");
+    }
+    ipv4streamInputDestroy(&input);
+    bufferstreamDestroy(&stream);
+    fixtureTeardown();
+}
+
+#ifndef TEST_PACKETS_TO_STREAM
+static void testNestedRefusal(bool charge)
+{
+    twfSetCase(charge ? "excess nested allocation closes the carrier" : "excess nested bytes close the carrier");
+    fixtureSetup();
+    receive(makeInput(0, 0, kPacketBytes));
+    twfRequire(f.delivered == 0 && ! readerBlocked(), "first ownership check should leave room for in-flight input");
+    if (charge)
+    {
+        sbuf_t *large = twfTrackAcquired(sbufCreate(kIpv4StreamNestedCharge));
+        sbufSetLength(large, kPacketBytes);
+        buildPacket(sbufGetMutablePtr(large), 1);
+        receive(large);
+    }
+    else
+        receive(makeInput(1, 0, kIpv4StreamNestedBytes + 1));
     drainInput();
-    const uint32_t expected = action == kActionActiveOverflow ? 3 : 1;
-    twfRequire(f.delivered == expected && f.max_depth == 1, "refused nested input allowed further packet callbacks");
-    twfRequire(! lineIsAlive(f.stream_line) && f.finishes == 1,
-               "nested refusal did not finish the carrier exactly once");
+    twfRequire(! f.delivered && ! lineIsAlive(f.stream_line) && f.finishes == 1,
+               "nested refusal did not cancel the pending read and finish the carrier exactly once");
     twfRequire(lineIsAlive(f.packet_line), "nested refusal destroyed the persistent packet line");
     twfRequireNoLeakedBuffers();
     fixtureTeardown();
 }
+#endif
 
 static void testCloseDuringDelivery(void)
 {
@@ -497,37 +495,25 @@ static void testLastPacketFeedback(uint32_t bytes)
     fixtureTeardown();
 }
 
-static void testDeferredRoutes(bool reentry)
+static void testDeferredPackets(bool reentry)
 {
-    twfSetCase(reentry ? "reentrant carrier input follows packet route restoration"
-                       : "each partial drain and queued read preserve its packet route");
+    twfSetCase(reentry ? "reentrant carrier input follows earlier packet bytes"
+                       : "each partial drain and queued read preserve packet endpoints");
     fixtureSetup();
-    f.packets_per_route                             = 2;
-    f.packet_line->routing_context.peer_source_port = 3001;
     if (reentry)
     {
         f.action          = kActionInject;
         f.nested_sequence = 2;
-        wloopEnterOperation();
     }
+    wloopEnterOperation();
     receive(makeInput(0, 0, 2 * kPacketBytes));
-    f.packet_line->routing_context.peer_source_port = 3002;
-    if (reentry)
-    {
-        // The first packet's callback sees 3001. Its nested carrier read
-        // must wait for WW to restore the packet line before parser entry.
-        wloopLeaveOperation(f.env.loop);
-        if (! f.delivered)
-            discard wloopProcessEvents(f.env.loop, 0);
-    }
-    else
+    twfRequire(readerBlocked(), "a draining parser left the carrier gate open");
+    if (! reentry)
         receive(makeInput(2, 0, 2 * kPacketBytes));
-    twfRequire(! readerBlocked() && ipv4streamInputHasPending(&parserState()->read_input),
-               "a routed packet batch lost the independent route snapshot");
-    f.packet_line->routing_context.peer_source_port = 5000;
+    wloopLeaveOperation(f.env.loop);
     drainInput();
-    twfRequire(f.delivered == 4 && f.packet_line->routing_context.peer_source_port == 5000,
-               "packet snapshots leaked into the live route");
+    twfRequire(f.delivered == 4 && f.max_depth == 1 && ! readerBlocked() && ! readerPaused(),
+               "deferred packet delivery recursed, lost input or stranded the reader");
     fixtureTeardown();
 }
 
@@ -568,7 +554,6 @@ static void testDatagramReadBurst(void)
 {
     twfSetCase("a UDP receive burst fits before the first packet ownership recheck");
     fixtureSetupWithProtocol(IP_PROTO_UDP);
-    f.packets_per_route = 1;
     /* A paused UdpListener drops the next datagram. Fill the small ring,
      * then wrap and grow it on the next burst before the deferred drain. */
     for (unsigned count = 16; count <= 17; ++count)
@@ -577,7 +562,6 @@ static void testDatagramReadBurst(void)
         for (unsigned i = 0; i < count; ++i)
         {
             twfRequire(! readerPaused(), "reader pressure discarded a short UDP burst");
-            f.packet_line->routing_context.peer_source_port = (uint16_t) (3001 + first + i);
             receive(makeInput(first + i, 0, kPacketBytes));
         }
         twfRequire(f.delivered == first && ! readerPaused(), "UDP burst bypassed ownership or filled the parser");
@@ -632,6 +616,8 @@ int main(void)
 {
 #ifndef TEST_PACKETS_TO_STREAM
     testDatagramReadBurst();
+    testNestedRefusal(false);
+    testNestedRefusal(true);
 #endif
     testLargeBatch(300U * 1024U);
     testLargeBatch(1024U * 1024U);
@@ -641,15 +627,13 @@ int main(void)
     testNestedFifo();
     testReaderGate(0);
     testReaderGate(IP_HLEN);
-    testNestedRefusal(kActionByteOverflow);
-    testNestedRefusal(kActionChargeOverflow);
-    testNestedRefusal(kActionAggregateChargeOverflow);
-    testNestedRefusal(kActionActiveOverflow);
+    testNestedBudget(false);
+    testNestedBudget(true);
     testCloseDuringDelivery();
     testLastPacketFeedback(kPacketBytes);
     testLastPacketFeedback(300U * 1024U);
-    testDeferredRoutes(false);
-    testDeferredRoutes(true);
+    testDeferredPackets(false);
+    testDeferredPackets(true);
     testDeferredChargeRefusal();
     testEmptyInput();
     puts("ipv4_stream_input_test: all checks passed");

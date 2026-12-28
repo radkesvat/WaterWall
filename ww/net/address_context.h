@@ -74,20 +74,14 @@ static inline void addresscontextReset(address_context_t *ctx)
     ctx->type_ip = kCCTypeDomain;
 }
 
-/* Queued packets and datagrams can outlive a borrowed name. A snapshot
- * also keeps observations alongside numeric IPs. Charge the containing
- * record separately and use addresscontextReset() to release the result. */
-static inline size_t addresscontextSnapshotNameBytes(const address_context_t *source)
-{
-    return source->domain == NULL ? 0 : (size_t) source->domain_len + 1U;
-}
-
+/* A new companion or prepared target can outlive a borrowed name. Keep
+ * observations alongside numeric IPs. Release with addresscontextReset(). */
 static inline address_context_t addresscontextSnapshot(const address_context_t *source)
 {
     address_context_t snapshot = *source;
     if (source->domain != NULL)
     {
-        snapshot.domain = memoryAllocate(addresscontextSnapshotNameBytes(source));
+        snapshot.domain = memoryAllocate((size_t) source->domain_len + 1U);
         memoryCopy(snapshot.domain, source->domain, source->domain_len);
         snapshot.domain[source->domain_len] = '\0';
         snapshot.domain_constant            = false;

@@ -9,7 +9,6 @@
 #include "loggers/internal_logger.h"
 #include "net/node_layer_solver.h"
 #include "objects/node.h"
-#include "routed_payload.h"
 #include "utils/json_helpers.h"
 #include "wchecksum.h"
 
@@ -204,9 +203,7 @@ void packettunnelLifecycleAnchorPublish(tunnel_t *t, line_t *packet_line, sbuf_t
 
     lineRef(packet_line);
 
-    // A native read starts a new packet. Do not inherit endpoints from
-    // earlier work on the persistent worker line, even across a FIFO yield.
-    lineDeliverPayloadSnapshot(packet_line, anchor->publication_callback, anchor->publication_tunnel, buf, NULL);
+    lineDeliverPayload(packet_line, anchor->publication_callback, anchor->publication_tunnel, buf);
 
     if (! lineIsAlive(packet_line))
     {

@@ -363,15 +363,6 @@ void headerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     headerserver_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->gate.opened)
-    {
-        const headerserver_tstate_t *ts = tunnelGetState(t);
-        assert(ts->override_mode == kHeaderServerOverrideModeConstant);
-        addresscontextSetPort(lineGetDestinationAddressContext(l), ts->constant_port);
-        tunnelNextUpstreamPayload(t, l, buf);
-        return;
-    }
-
     if (sbufGetLength(buf) == 0)
     {
         lineReuseBuffer(l, buf);

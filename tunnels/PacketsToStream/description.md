@@ -286,12 +286,14 @@ fewer than 1,500 logical bytes when it needs more input. Oversized backing stora
 for that suffix is compacted; its allocation allowance is the larger of 128 KiB
 and one best-fit allocation for the suffix with the required padding.
 
-Large batches pause the stream reader while decoding continues on its own
-worker. A deferred batch may hold up to 16 MiB of logical bytes and 16 MiB
-of storage, including one extracted packet and its routing data. Additional
-reads wait in order. Those reads share 128 KiB of logical bytes and 2 MiB
-of storage, including the active nested read. Empty input retains nothing.
+A deferred batch may hold up to 16 MiB of data and 16 MiB of storage,
+including one extracted packet. Empty input retains nothing.
 Exceeding either limit closes the current carrier and schedules its replacement.
+
+While the parser drains a deferred batch, WaterWall holds later reads
+in the carrier's normal dispatch queue. They count against that line's
+queue budget. Once the batch drains, queued reads can enter the parser
+and complete a partial packet even while the reader remains paused.
 
 ### Node Metadata
 

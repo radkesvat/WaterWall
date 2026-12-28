@@ -117,13 +117,9 @@ static inline socks5_datagram_result_t socks5DecodeDatagram(const uint8_t *wire,
 
 /* Both UDP directions use RSV, FRAG and the same address field.
  * The caller still owns *buf_io on refusal. */
-static inline bool socks5WrapUdpPayload(tunnel_t *t, line_t *l, sbuf_t **buf_io, const address_context_t *target)
+static inline bool socks5WrapUdpAddress(tunnel_t *t, line_t *l, sbuf_t **buf_io, const socks_address_t *address)
 {
-    socks_address_t address;
-    if (! socks5AddressFromContext(target, &address))
-        return false;
-
-    const size_t   address_len = socksAddressEncodedLength(&address);
+    const size_t   address_len = socksAddressEncodedLength(address);
     const uint16_t header_len  = (uint16_t) (3 + address_len);
     if (address_len == 0 || header_len > t->node->required_padding_left)
         return false;
@@ -145,7 +141,13 @@ static inline bool socks5WrapUdpPayload(tunnel_t *t, line_t *l, sbuf_t **buf_io,
     uint8_t *header = sbufShiftLeft(buf, header_len);
     header[0] = header[1] = header[2] = 0;
     size_t     written;
-    const bool encoded = socksAddressEncode(&address, header + 3, address_len, &written);
+    const bool encoded = socksAddressEncode(address, header + 3, address_len, &written);
     assert(encoded && written == address_len);
     return encoded;
+}
+
+static inline bool socks5WrapUdpPayload(tunnel_t *t, line_t *l, sbuf_t **buf_io, const address_context_t *target)
+{
+    socks_address_t address;
+    return socks5AddressFromContext(target, &address) && socks5WrapUdpAddress(t, l, buf_io, &address);
 }

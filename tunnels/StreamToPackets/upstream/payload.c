@@ -6,17 +6,6 @@
 
 static void streamtopacketsContinueInput(void *userdata);
 
-static void streamtopacketsPauseReader(tunnel_t *t, line_t *l, line_t *packet_line, ipv4stream_input_t *input)
-{
-    // WW snapshots a datagram's carrier route. A separate packet route
-    // must be captured in the parser FIFO before the next peer arrives.
-    if (! lineHasPacketRoute(packet_line))
-        tunnelHoldUpstreamInput(t, l);
-    else if (! input->paused)
-        tunnelHoldPressure(t, l, true);
-    input->paused = true;
-}
-
 static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_line, streamtopackets_lstate_t *ls)
 {
     streamtopackets_tstate_t *ts    = tunnelGetState(t);
@@ -97,7 +86,10 @@ static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
         return;
     }
     if (input->draining && (bufferstreamGetLength(&ls->read_stream) >= IP_HLEN || ipv4streamInputHasPending(input)))
-        streamtopacketsPauseReader(t, l, packet_line, input);
+    {
+        tunnelHoldUpstreamInput(t, l);
+        input->paused = true;
+    }
 }
 
 static void streamtopacketsContinueInput(void *userdata)
@@ -132,11 +124,9 @@ void streamtopacketsProgress(tunnel_t *t, line_t *l)
 
 void streamtopacketsTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    streamtopackets_tstate_t       *ts          = tunnelGetState(t);
     streamtopackets_lstate_t       *line_ls     = lineGetState(l, t);
     line_t                         *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
-    const ipv4stream_input_result_t admission   = ipv4streamInputAdmit(
-        &line_ls->read_input, &line_ls->read_stream, buf, packet_line, ts->sensitive_mode ? l : NULL);
+    const ipv4stream_input_result_t admission = ipv4streamInputAdmit(&line_ls->read_input, &line_ls->read_stream, buf);
     if (admission == kIpv4StreamInputRejected)
     {
         const buffer_budget_cost_t usage           = bufferbudgetGetUsage(&line_ls->read_input.budget);
@@ -173,7 +163,8 @@ void streamtopacketsTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             if (used.bytes < kIpv4StreamNestedBytes / 2 && used.charge < kIpv4StreamNestedCharge / 2)
                 return;
         }
-        streamtopacketsPauseReader(t, l, packet_line, input);
+        tunnelHoldUpstreamInput(t, l);
+        input->paused = true;
     }
     else if (admission == kIpv4StreamInputDrain)
         streamtopacketsDrainInput(t, l, packet_line, line_ls);

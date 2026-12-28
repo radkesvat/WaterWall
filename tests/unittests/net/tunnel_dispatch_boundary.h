@@ -2,7 +2,6 @@
 
 /* waterwall.tunnel_dispatch_unit. The wake and an independent deferred
  * root run on the same worker in one poll. The second loop shares its WID. */
-#include "routed_payload.h"
 #include "wloop_internal.h"
 #include <fcntl.h>
 #include <unistd.h>
@@ -667,37 +666,38 @@ static void caseSocketAndFifo(twf_worker_env_t *env)
     path[kB]->fnPayloadU = observeUp;
 }
 
-static void checkRestoredRoute(tunnel_t *t, line_t *line)
+static void checkDeliveryExit(tunnel_t *t, line_t *line)
 {
-    discard t;
     observeOwner();
-    twfRequire(lineGetRoutingContext(line)->peer_source_port == 101, "decision inherited a temporary datagram route");
+    twfRequire(t == path[kB] && line == boundary.carrier, "decision changed participant");
     ++boundary.decisions;
 }
 
-static void observeTemporaryRoute(tunnel_t *t, line_t *line, sbuf_t *buf)
+static void requestDuringDelivery(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    twfRequire(t == path[kB] && lineGetRoutingContext(line)->peer_source_port == 202,
-               "direct handoff lost its detached datagram route");
     lineReuseBuffer(line, buf);
-    t->onProtocolProgress = checkRestoredRoute;
-    twfRequire(tunnelRequestTurn(t, line, true, false), "route decision was refused");
+    t->onProtocolProgress = checkDeliveryExit;
+    twfRequire(tunnelRequestTurn(t, line, true, false), "delivery decision was refused");
+}
+
+static void independentHandoff(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    tunnelNextUpstreamPayload(t, line, buf);
+    twfRequire(! boundary.decisions, "progress interrupted the independent handoff");
     boundary.returned = true;
 }
 
-static void caseDirectRouteExit(twf_worker_env_t *env)
+static void caseDirectDeliveryExit(twf_worker_env_t *env)
 {
-    twfSetCase("a direct routed handoff restores the line before running a feedback decision");
+    twfSetCase("a direct buffered handoff returns before its feedback decision");
     events       = (twf_trace_t) {0};
-    boundary     = (boundary_trace_t) {.env = env};
-    line_t *line = createLine(path[kA]);
+    boundary     = (boundary_trace_t) {.env = env, .carrier = createLine(path[kA])};
+    line_t *line = boundary.carrier;
     tunnelNextUpstreamInit(path[kA], line);
-    lineGetRoutingContext(line)->peer_source_port = 101;
-    routing_context_t snapshot                    = {.peer_source_port = 202};
-    path[kB]->fnPayloadU                          = observeTemporaryRoute;
-    lineDeliverPayloadSnapshot(line, tunnelNextUpstreamPayload, path[kA], payload(line, 'r'), &snapshot);
-    twfRequire(boundary.decisions == 1 && snapshot.peer_source_port == 0 && twfLineRefCount(line) == 2,
-               "direct handoff retained the decision or the detached route");
+    path[kB]->fnPayloadU = requestDuringDelivery;
+    lineDeliverPayload(line, independentHandoff, path[kA], payload(line, 'r'));
+    twfRequire(boundary.decisions == 1 && twfLineRefCount(line) == 2,
+               "direct handoff retained the decision or a reference");
     path[kB]->fnPayloadU = observeUp;
     closeHere(path[kA], line);
     checkDeath(line);

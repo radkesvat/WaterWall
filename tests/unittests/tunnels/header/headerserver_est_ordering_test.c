@@ -669,36 +669,39 @@ static void testQueuedStartup(void)
 }
 
 static bool split_datagrams;
-
-static void sendDatagram(est_fixture_t *f, unsigned index)
-{
-    address_context_t *dest = lineGetDestinationAddressContext(f->line);
-    twfRequire(addresscontextSetIpAddressPortProtocol(
-                   dest, index == 0 ? "127.0.0.1" : "127.0.0.2", (uint16_t) (9000 + index), IP_PROTO_UDP),
-               "invalid test datagram destination");
-    tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, index == 0 ? "A" : "B", 1));
-}
+static unsigned datagram_count;
 
 static void queueDatagrams(tunnel_t *owner, line_t *trigger)
 {
     discard        trigger;
     est_fixture_t *f = estContext(owner);
     tunnelNextUpstreamInit(owner, f->line);
-    sendDatagram(f, 0);
+    tunnelNextUpstreamPayload(owner, f->line, estBytes(f->line, "A", 1));
+    tunnelNextUpstreamPayload(owner, f->line, estBytes(f->line, "", 0));
     if (! split_datagrams)
-        sendDatagram(f, 1);
+        tunnelNextUpstreamPayload(owner, f->line, estBytes(f->line, "B", 1));
     twfRequire(f->init_count == 0 && f->up_len == 0, "UDP backend setup interrupted the current traversal");
+}
+
+static void selectDatagramPort(est_fixture_t *f, line_t *l)
+{
+    address_context_t *dest = lineGetDestinationAddressContext(l);
+    twfRequire(f->init_count == 1 && dest->port == 443, "selector missed the constant port at Init");
+    if (split_datagrams)
+        addresscontextSetPort(dest, 8443);
 }
 
 static void checkDatagramPort(est_fixture_t *f, line_t *l)
 {
     const address_context_t *dest = lineGetDestinationAddressContext(l);
-    twfRequire(dest->port == 443 && dest->proto_udp && addresscontextIsIpv4(dest) &&
-                   dest->ip_address.u_addr.ip4.addr == htonl(0x7f000000U + f->up_len),
-               "UDP receiver saw a stale port or lost the captured address");
+    twfRequire(dest->port == (split_datagrams ? 8443 : 443) && dest->proto_udp && addresscontextIsIpv4(dest) &&
+                   dest->ip_address.u_addr.ip4.addr == htonl(0x7f000001U),
+               "UDP receiver lost the destination selected during Init");
+    ++datagram_count;
+    twfRequire(f->up_len == (datagram_count < 3 ? 1U : 2U), "UDP replay changed datagram boundaries");
 }
 
-static void testConstantDatagramRoute(void)
+static void testConstantDatagramPort(void)
 {
     for (unsigned split = 0; split < 2; ++split)
     {
@@ -708,19 +711,23 @@ static void testConstantDatagramRoute(void)
         ts->override_mode         = kHeaderServerOverrideModeConstant;
         ts->constant_port         = 443;
         f.prev->fnEstD            = queueDatagrams;
+        f.on_init                 = selectDatagramPort;
         f.on_up                   = checkDatagramPort;
         split_datagrams           = split != 0;
-        addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_UDP);
+        datagram_count            = 0;
+        twfRequire(addresscontextSetIpAddressPortProtocol(
+                       lineGetDestinationAddressContext(f.line), "127.0.0.1", 9000, IP_PROTO_UDP),
+                   "invalid test datagram destination");
         line_t *trigger = twfObservedLine(f.prev);
         tunnelDownstreamEst(f.prev, trigger);
+        headerRequireTransparent(&f);
         if (split)
         {
-            twfRequire(f.up_len == 1, "first datagram waited for later input");
-            sendDatagram(&f, 1);
+            twfRequire(datagram_count == 2, "queued datagrams waited for later input");
+            tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, "B", 1));
         }
-        twfRequire(f.init_count == 1 && f.up_len == 2 && memoryCompare(f.up, "AB", 2) == 0 &&
-                       lineCanStartWork(f.line, f.node),
-                   "constant UDP override lost its forwarding role");
+        twfRequire(f.init_count == 1 && datagram_count == 3 && f.up_len == 2 && memoryCompare(f.up, "AB", 2) == 0,
+                   "constant UDP override lost a datagram");
         tunnelCloseFrom(f.prev, f.line);
         twfRequire(f.up_finish_count == 1 && f.down_finish_count == 0, "UDP override reflected or lost Finish");
         twfRequireLineStateZeroed(f.line, f.node, "constant UDP override retained state");
@@ -752,7 +759,7 @@ int main(void)
 {
     TEST_RUN_CASE(testStartupPause);
     TEST_RUN_CASE(testQueuedStartup);
-    TEST_RUN_CASE(testConstantDatagramRoute);
+    TEST_RUN_CASE(testConstantDatagramPort);
     TEST_RUN_CASE(testTruncatedHeader);
     TEST_RUN_CASE(testHeaderProtocol);
     TEST_RUN_CASE(testHeaderMark);

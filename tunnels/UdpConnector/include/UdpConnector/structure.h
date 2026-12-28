@@ -8,7 +8,7 @@ enum udp_connector_dynamic_value_status
 {
     kDvsFromSource = kDvsFirstOption,
     kDvsFromDest,
-    kDvsRandom // currently only meaningful for port selection
+    kDvsRandom
 };
 
 typedef enum udpconnector_balance_mode_e
@@ -16,200 +16,6 @@ typedef enum udpconnector_balance_mode_e
     kUdpConnectorBalanceModeConnection = 0,
     kUdpConnectorBalanceModePacket
 } udpconnector_balance_mode_e;
-
-typedef struct udpconnector_domain_resolver_lstate_s
-{
-    address_context_t initial_datagram_destination;
-    address_context_t packet_base_dest_ctx;
-    uint32_t          packet_initial_destination_index;
-    bool              route_destination_pinned;
-} udpconnector_domain_resolver_lstate_t;
-
-typedef struct udpconnector_packet_dns_request_s udpconnector_packet_dns_request_t;
-typedef struct udpconnector_packet_destination_s udpconnector_packet_destination_t;
-
-typedef struct udpconnector_peer_key_s
-{
-    uint16_t family; // AF_INET or AF_INET6
-    uint16_t port;   // port in network byte order
-    union {
-        uint32_t ipv4;     // network byte order
-        uint8_t  ipv6[16]; // 16 bytes
-    } addr;
-    uint32_t scope_id; // sin6_scope_id
-} udpconnector_peer_key_t;
-
-#if defined(UDPCONNECTOR_POOL_TEST_HOOKS)
-extern bool g_udpconnector_pool_test_force_hash_zero;
-extern bool g_udpconnector_pool_test_fail_socket_map_insert;
-extern bool g_udpconnector_pool_test_fail_line_map_insert;
-#endif
-
-static inline udpconnector_peer_key_t udpconnectorPeerKeyFromSockAddr(const sockaddr_u *sa)
-{
-    udpconnector_peer_key_t key;
-    memoryZero(&key, sizeof(key));
-    key.family = sa->sa.sa_family;
-    if (sa->sa.sa_family == AF_INET)
-    {
-        key.port      = sa->sin.sin_port;
-        key.addr.ipv4 = sa->sin.sin_addr.s_addr;
-        key.scope_id  = 0;
-    }
-    else if (sa->sa.sa_family == AF_INET6)
-    {
-        key.port = sa->sin6.sin6_port;
-        memoryCopy(key.addr.ipv6, sa->sin6.sin6_addr.s6_addr, sizeof(key.addr.ipv6));
-        key.scope_id = sa->sin6.sin6_scope_id;
-    }
-    return key;
-}
-
-static inline bool udpconnectorPeerKeyEquals(const udpconnector_peer_key_t *a, const udpconnector_peer_key_t *b)
-{
-    if (a->family != b->family || a->port != b->port)
-    {
-        return false;
-    }
-    if (a->family == AF_INET)
-    {
-        return a->addr.ipv4 == b->addr.ipv4;
-    }
-    if (a->family == AF_INET6)
-    {
-        return a->scope_id == b->scope_id && memoryCompare(a->addr.ipv6, b->addr.ipv6, sizeof(a->addr.ipv6)) == 0;
-    }
-    return false;
-}
-
-static inline size_t udpconnectorPeerKeyHash(const udpconnector_peer_key_t *key)
-{
-#if defined(UDPCONNECTOR_POOL_TEST_HOOKS)
-    if (g_udpconnector_pool_test_force_hash_zero)
-    {
-        return 0;
-    }
-#endif
-    uint64_t h = ((uint64_t) key->family << 16U) ^ (uint64_t) key->port;
-    if (key->family == AF_INET)
-    {
-        h ^= ((uint64_t) key->addr.ipv4) << 32U;
-    }
-    else if (key->family == AF_INET6)
-    {
-        uint64_t w0, w1;
-        memoryCopy(&w0, &key->addr.ipv6[0], 8);
-        memoryCopy(&w1, &key->addr.ipv6[8], 8);
-        h ^= w0 ^ (w1 << 1U) ^ (((uint64_t) key->scope_id) << 32U);
-    }
-    h ^= h >> 33U;
-    h *= 0xff51afd7ed558ccduLL;
-    h ^= h >> 33U;
-    h *= 0xc4ceb9fe1a85ec53uLL;
-    h ^= h >> 33U;
-    return (size_t) h;
-}
-
-typedef struct udpconnector_binding_s udpconnector_binding_t;
-
-#define i_type udpconnector_peer_binding_map // NOLINT
-#define i_key  udpconnector_peer_key_t       // NOLINT
-#define i_val  udpconnector_binding_t *      // NOLINT
-#define i_hash udpconnectorPeerKeyHash       // NOLINT
-#define i_eq   udpconnectorPeerKeyEquals     // NOLINT
-#include "stc/hmap.h"
-#undef i_eq
-#undef i_hash
-#undef i_val
-#undef i_key
-#undef i_type
-
-typedef udpconnector_peer_binding_map udpconnector_peer_binding_map_t;
-
-typedef enum udpconnector_pool_socket_state_e
-{
-    kUdpConnectorPoolSocketAccepting = 0,
-    kUdpConnectorPoolSocketDraining,
-    kUdpConnectorPoolSocketClosing
-} udpconnector_pool_socket_state_e;
-
-typedef struct udpconnector_worker_pool_s udpconnector_worker_pool_t;
-typedef struct udpconnector_pool_socket_s udpconnector_pool_socket_t;
-typedef struct udpconnector_lstate_s      udpconnector_lstate_t;
-
-struct udpconnector_pool_socket_s
-{
-    tunnel_t                        *tunnel;
-    udpconnector_worker_pool_t      *worker_pool;
-    wid_t                            wid;
-    int                              family;
-    udpconnector_pool_socket_state_e state;
-    wio_t                           *io;
-    udpconnector_peer_binding_map_t  peer_map;
-    uint32_t                         active_bindings_count;
-    bool                             linked;
-
-    udpconnector_pool_socket_t *prev;
-    udpconnector_pool_socket_t *next;
-};
-
-struct udpconnector_binding_s
-{
-    udpconnector_pool_socket_t *socket;
-    udpconnector_peer_key_t     peer_key;
-    sockaddr_u                  peer_addr;
-    line_t                     *line;
-    udpconnector_lstate_t      *ls;
-    bool                        active;
-    bool                        socket_linked;
-    bool                        line_linked;
-
-    udpconnector_binding_t *line_prev;
-    udpconnector_binding_t *line_next;
-};
-
-struct udpconnector_worker_pool_s
-{
-    wid_t                       wid;
-    bool                        quiescing;
-    uint64_t                    next_line_idle_id;
-    local_idle_table_t         *idle_table;
-    udpconnector_pool_socket_t *v4_sockets;
-    udpconnector_pool_socket_t *v6_sockets;
-    uint32_t                    v4_sockets_count;
-    uint32_t                    v6_sockets_count;
-    uint64_t                    active_bindings_count;
-};
-
-typedef struct udpconnector_tstate_s
-{
-    udpconnector_worker_pool_t *worker_pools; // worker-local pools for pooling UDP sockets
-
-    dns_policy_t  dns_policy;
-    node_t        domain_resolver_node;
-    tunnel_t     *domain_resolver_tunnel;
-    struct cJSON *domain_resolver_settings;
-
-    dynamic_value_t   dest_addr_selected; // selected destination address
-    dynamic_value_t   dest_port_selected; // selected destination port
-    address_context_t constant_dest_addr; // constant destination address for the connection
-    int               domain_strategy;    // DNS resolution strategy
-    int               fwmark;             // firewall mark on linux (beta)
-    int               send_buffer_size;   // optional socket SO_SNDBUF size
-    int               recv_buffer_size;   // optional socket SO_RCVBUF size
-    char             *interface_name;     // optional network device for outbound sockets
-    char             *source_ip;          // optional local source IP for outbound sockets
-
-    udpconnector_balance_mode_e balance_mode;
-    bool                        mutable_packet_routes;
-
-    uint16_t random_dest_port_x; // lower bound of random port range (used when dest_port_selected.status == kDvsRandom)
-    uint16_t random_dest_port_y; // upper bound of random port range (used when dest_port_selected.status == kDvsRandom)
-
-    struct udpconnector_destination_s *destinations;
-    uint32_t                           destinations_count;
-    uint64_t                           destinations_weight_total;
-} udpconnector_tstate_t;
 
 typedef struct udpconnector_destination_s
 {
@@ -221,141 +27,125 @@ typedef struct udpconnector_destination_s
     uint32_t          weight;
 } udpconnector_destination_t;
 
-struct udpconnector_packet_dns_request_s
+/* The resolver borrows only endpoints. Matching selectors supply weights
+ * in configuration order, or NULL for a single authoritative pin. */
+typedef struct udpconnector_domain_resolver_lstate_s
 {
-    tunnel_t *tunnel;
-    line_t   *line;
-    char     *domain;
-    uint32_t  destination_index;
-    uint16_t  port;
-    int       strategy;
-    bool      cancelled;
+    address_context_t                *endpoints;
+    const udpconnector_destination_t *selectors;
+    uint32_t                          count;
+} udpconnector_domain_resolver_lstate_t;
 
-    udpconnector_packet_dns_request_t *prev;
-    udpconnector_packet_dns_request_t *next;
-};
-
-struct udpconnector_packet_destination_s
+typedef struct udpconnector_target_s
 {
-    address_context_t dest_ctx;
-    buffer_queue_t    pending_queue;
-    bool              has_context : 1;
-    bool              resolving : 1;
-};
+    sockaddr_u addr;
+    uint64_t   cumulative_weight;
+    bool       used;
+} udpconnector_target_t;
+
+typedef struct udpconnector_lstate_s udpconnector_lstate_t;
+
+typedef struct udpconnector_worker_s
+{
+    udpconnector_lstate_t *head;
+    local_idle_table_t    *idle_table;
+    uint64_t               next_line_idle_id;
+    bool                   quiescing;
+} udpconnector_worker_t;
+
+typedef struct udpconnector_tstate_s
+{
+    udpconnector_worker_t *workers;
+
+    dns_policy_t  dns_policy;
+    node_t        domain_resolver_node;
+    tunnel_t     *domain_resolver_tunnel;
+    struct cJSON *domain_resolver_settings;
+
+    int   fwmark;
+    int   send_buffer_size;
+    int   recv_buffer_size;
+    char *interface_name;
+    char *source_ip;
+
+    udpconnector_balance_mode_e balance_mode;
+    udpconnector_destination_t *destinations;
+    uint32_t                    destinations_count;
+    uint64_t                    destinations_weight_total;
+} udpconnector_tstate_t;
 
 struct udpconnector_lstate_s
 {
-    tunnel_t                          *tunnel;      // reference to the tunnel
-    line_t                            *line;        // reference to the line
-    local_idle_item_t                 *idle_handle; // reference to the idle item for this line
-    uint64_t                           line_idle_id;
-    udpconnector_binding_t            *fixed_binding; // single binding for connection/pinned mode
-    udpconnector_peer_binding_map_t    peer_bindings; // map for packet mode
-    udpconnector_binding_t            *bindings_head; // doubly linked list of all bindings on this line
-    uint32_t                           bindings_count;
-    udpconnector_packet_dns_request_t *packet_dns_requests;
-    udpconnector_packet_destination_t *packet_destinations;
-    uint32_t                           packet_destinations_count;
-    uint32_t                           packet_initial_destination_index;
-    address_context_t                  packet_base_dest_ctx;
-    sockaddr_u                         peer_addr; // initial/selected remote peer for this line
-    // Aggregate retention across all packet-destination DNS queues.
-    buffer_budget_t write_budget;
-    udp_ingress_t  *ingress;
-    bool            established : 1; // whether downstream est was sent
-    bool            route_destination_pinned : 1;
-    bool            socket_lost : 1; // A binding is terminal. Block every send until the slot retires.
+    tunnel_t              *tunnel;
+    line_t                *line;
+    udpconnector_lstate_t *prev;
+    udpconnector_lstate_t *next;
+    local_idle_item_t     *idle_handle;
+    wio_t                 *v4;
+    wio_t                 *v6;
+    udp_ingress_t         *ingress;
+    udpconnector_target_t *targets;
+    uint64_t               total_weight;
+    uint32_t               target_count;
 };
 
 enum
 {
-    kTunnelStateSize       = sizeof(udpconnector_tstate_t),
-    kLineStateSize         = sizeof(udpconnector_lstate_t),
-    kUdpInitExpireTime     = 30 * 1000,
-    kUdpKeepExpireTime     = 300 * 1000,
-    kUdpMaxPauseQueueSize  = (1U << 24), // 16MB
-    kUdpMinPauseQueueSize  = (1U << 10), // 1KB
-    kUdpPauseQueueCapacity = 2
+    kTunnelStateSize   = sizeof(udpconnector_tstate_t),
+    kLineStateSize     = sizeof(udpconnector_lstate_t),
+    kUdpInitExpireTime = 30 * 1000,
+    kUdpKeepExpireTime = 300 * 1000
 };
 
-static inline void udpconnectorDestinationDeinit(udpconnector_destination_t *destination)
+#if defined(UDPCONNECTOR_TEST_HOOKS)
+extern uint64_t (*g_udpconnector_test_draw)(uint64_t total);
+extern bool g_udpconnector_test_interface_fallback;
+#endif
+
+static inline uint64_t udpconnectorDraw(uint64_t total)
 {
-    dynamicvalueDestroy(destination->dest_addr_selected);
-    dynamicvalueDestroy(destination->dest_port_selected);
+    assert(total > 0);
+#if defined(UDPCONNECTOR_TEST_HOOKS)
+    if (g_udpconnector_test_draw != NULL)
+        return g_udpconnector_test_draw(total);
+#endif
+    return fastRand64() % total;
 }
 
-static inline bool udpconnectorDynamicValueUsesLineContext(const dynamic_value_t *value)
+static inline udpconnector_worker_t *udpconnectorLineWorker(tunnel_t *t, line_t *line)
 {
-    return value->status == kDvsFromSource || value->status == kDvsFromDest;
+    assert(lineIsOnCurrentWorker(line));
+    udpconnector_tstate_t *ts = tunnelGetState(t);
+    return &ts->workers[lineGetWID(line)];
 }
 
-static inline bool udpconnectorDestinationUsesLineContext(const dynamic_value_t *dest_addr_selected,
-                                                          const dynamic_value_t *dest_port_selected)
+static inline wio_t *udpconnectorSocket(const udpconnector_lstate_t *ls, int family)
 {
-    return udpconnectorDynamicValueUsesLineContext(dest_addr_selected) ||
-           udpconnectorDynamicValueUsesLineContext(dest_port_selected);
+    assert(family == AF_INET || family == AF_INET6);
+    return family == AF_INET ? ls->v4 : ls->v6;
 }
-
-void udpconnectorProgress(tunnel_t *t, line_t *line);
 
 WW_EXPORT void         udpconnectorTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *udpconnectorTunnelCreate(node_t *node);
 WW_EXPORT api_result_t udpconnectorTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 bool udpconnectorTunnelDescribe(tunnel_t *t, topology_t *graph);
+void udpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void udpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void udpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void udpconnectorTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-
+bool udpconnectorPrepareTargets(tunnel_t *connector, line_t *line, udpconnector_domain_resolver_lstate_t *prepared);
+void udpconnectorReleaseTargets(udpconnector_domain_resolver_lstate_t *prepared);
 bool udpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);
 void udpconnectorDomainResolverUserStateDestroy(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);
 
-bool    udpconnectorLinestateInitialize(udpconnector_lstate_t *ls, tunnel_t *t, line_t *l);
-void    udpconnectorLinestateDestroy(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
-void    udpconnectorReleasePacketState(udpconnector_lstate_t *ls);
-bool    udpconnectorQueueWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue, sbuf_t **buf);
-sbuf_t *udpconnectorPopWrite(udpconnector_lstate_t *ls, buffer_queue_t *queue);
+void udpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void udpconnectorTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void udpconnectorProgress(tunnel_t *t, line_t *line);
+bool udpconnectorLinestateInitialize(udpconnector_lstate_t *ls, tunnel_t *t, line_t *line);
+void udpconnectorLinestateDestroy(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
+void udpconnectorRetire(udpconnector_lstate_t *ls);
+void udpconnectorOnIdleConnectionExpire(local_idle_item_t *idle);
 
-local_idle_table_t         *udpconnectorTryEnsureWorkerIdleTable(udpconnector_worker_pool_t *pool);
-local_idle_table_t         *udpconnectorGetLineIdleTable(udpconnector_tstate_t *ts, line_t *l);
-udpconnector_worker_pool_t *udpconnectorGetLineWorkerPool(udpconnector_tstate_t *ts, line_t *l);
-
-udpconnector_pool_socket_t *udpconnectorPoolSocketCreate(tunnel_t *t, udpconnector_worker_pool_t *pool, int family);
-void                        udpconnectorPoolSocketRetire(udpconnector_pool_socket_t *sock);
-
-/* A terminal socket detaches all bindings inline. Draining preserves existing bindings. */
-udpconnector_binding_t *udpconnectorAcquireBinding(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls,
-                                                   const sockaddr_u *peer_addr);
-
-void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf);
-void udpconnectorOnSocketClose(wio_t *io);
-
-void udpconnectorOnIdleConnectionExpire(local_idle_item_t *idle_udp);
-
-uint32_t                          udpconnectorSelectWeightedDestinationIndex(const udpconnector_tstate_t *ts);
-void                              udpconnectorSetupDestinationAddress(const dynamic_value_t   *dest_addr_selected,
-                                                                      const address_context_t *constant_dest_addr, address_context_t *dest_ctx,
-                                                                      const address_context_t *original_dest_ctx, const address_context_t *src_ctx);
-void                              udpconnectorSetupDestinationPort(const dynamic_value_t   *dest_port_selected,
-                                                                   const address_context_t *constant_dest_addr, uint16_t random_dest_port_x,
-                                                                   uint16_t random_dest_port_y, address_context_t *dest_ctx,
-                                                                   const address_context_t *original_dest_ctx, const address_context_t *src_ctx);
-const dns_resolved_addr_t        *udpconnectorSelectResolvedAddress(const dns_resolved_addr_t *addrs, size_t naddrs,
-                                                                    int strategy);
-bool udpconnectorApplyResolvedAddress(address_context_t *dest_ctx, const dns_resolved_addr_t *resolved);
-void udpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-
-#if defined(UDPCONNECTOR_POOL_TEST_HOOKS)
-uint32_t                         udpconnectorTestGetSocketCount(tunnel_t *t, wid_t wid, int family);
-uint32_t                         udpconnectorTestGetSocketBindingCount(const udpconnector_pool_socket_t *sock);
-udpconnector_pool_socket_state_e udpconnectorTestGetSocketState(const udpconnector_pool_socket_t *sock);
-wio_t                           *udpconnectorTestGetSocketWio(const udpconnector_pool_socket_t *sock);
-udpconnector_pool_socket_t      *udpconnectorTestGetFirstSocket(tunnel_t *t, wid_t wid, int family);
-udpconnector_binding_t          *udpconnectorTestGetLineFixedBinding(const udpconnector_lstate_t *ls);
-uint32_t                         udpconnectorTestGetLineBindingCount(const udpconnector_lstate_t *ls);
-udpconnector_binding_t          *udpconnectorTestGetLineFirstBinding(const udpconnector_lstate_t *ls);
-bool udpconnectorTestFlushPacketDestinationQueue(tunnel_t *t, line_t *l, uint32_t destination_index);
-udpconnector_packet_dns_request_t *udpconnectorTestCreatePacketDnsRequest(tunnel_t *t, line_t *line, uint32_t index);
-void udpconnectorTestCompletePacketDnsShutdown(udpconnector_packet_dns_request_t *request);
-#endif
+wio_t *udpconnectorOpenSocket(udpconnector_lstate_t *ls, int family);
+void   udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf);
+void   udpconnectorOnSocketClose(wio_t *io);

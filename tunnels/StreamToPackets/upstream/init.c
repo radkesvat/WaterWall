@@ -34,10 +34,9 @@ void streamtopacketsTunnelUpstreamInit(tunnel_t *t, line_t *l)
     }
 
     // A selected write may originate on another worker. Its registry token
-    // names this immutable route until Finish retires the association.
+    // identifies this carrier until Finish retires the association.
     line_ls->writer.owner   = t;
     line_ls->writer.carrier = l;
-    line_ls->writer.route   = lineCapturePayloadRoute(l);
     streamtopacketsSyncSelection(t, l);
     tunnelPrevDownstreamEst(t, l);
 }

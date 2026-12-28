@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 197
+EXPECTED_TOTAL_ABORTS = 192
 
 
 # ---------------------------------------------------------------------------
@@ -228,18 +228,12 @@ MANIFEST = [
      "helper/line-state invariant: TcpUdpListener helpers protocol flags"),
     ("tunnels/TesterServer/common/helpers.c", "testerserverResponseSendTask", 2, "LOGF",
      "helper/line-state invariant: TesterServer helpers packet line died and zero writable capacity"),
-    ("tunnels/UdpConnector/common/socket_pool.c", "udpconnectorRemoveLineIdle", 1, "LOGF",
-     "helper/line-state invariant: UdpConnector socket pool remove idle table"),
-    ("tunnels/UdpConnector/common/socket_pool.c", "udpconnectorBindingMapErase", 1, "LOGF",
-     "helper/line-state invariant: UdpConnector binding map publication agreement"),
-    ("tunnels/UdpConnector/common/socket_pool.c", "udpconnectorOnSocketClose", 2, "LOGF",
-     "helper/line-state invariant: UdpConnector closing socket binding ownership"),
-    ("tunnels/UdpConnector/common/line_state.c", "udpconnectorReleasePacketState", 1, "LOGF",
-     "helper/line-state invariant: UdpConnector line_state retained published ownership"),
+    ("tunnels/UdpConnector/common/line_state.c", "udpconnectorRemoveLineIdle", 1, "LOGF",
+     "helper/line-state invariant: UdpConnector removes the published idle item"),
     ("tunnels/UdpConnector/instance/stop.c", "udpconnectorTunnelOnWorkerStop", 1, "LOGF",
-     "shutdown invariant: UdpConnector worker drain must settle every socket binding"),
+     "shutdown invariant: UdpConnector worker drain must settle every line and socket"),
     ("tunnels/UdpConnector/instance/destroy.c", "udpconnectorTunnelDestroy", 1, "LOGF",
-     "shutdown invariant: UdpConnector destroy requires empty worker-local pools"),
+     "shutdown invariant: UdpConnector destroy requires empty worker inventories"),
     ("tunnels/AuthenticationClient/instance/start.c", "authenticationclientStartOnWorker0", 1, "LOGF",
      "worker-task invariant: AuthClient start worker 0"),
     ("tunnels/TesterClient/instance/start.c", "testerclientStartLine", 1, "LOGF",
@@ -348,8 +342,6 @@ MANIFEST = [
      "runtime address invariant: sockaddr conversion would otherwise use invalid address state"),
     ("ww/net/line.c", "lineUnref", 2, "LOGF",
      "runtime line-lifetime invariant: reference underflow or live final release"),
-    ("ww/net/line.c", "lineCapturePayloadRoute", 1, "LOGF",
-     "a route snapshot must be taken on the owning worker"),
     ("ww/net/line.h", "lineRetainAllocation", 1, "printError",
      "runtime line-lifetime invariant: zero references or reference overflow"),
     ("ww/net/line.h", "lineRef", 1, "printError",

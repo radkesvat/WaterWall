@@ -466,7 +466,8 @@ Important internal rules:
 - packet-line `Init` is a startup/bootstrap event, not a per-flow open
 - generated TCP/UDP Waterwall lines are owned by the packet worker that accepted the flow
 - lwIP callbacks return work to the owning line worker with `lineScheduleTask()`.
-  UDP delivery uses `lineScheduleRoutedTaskWithBuf()` to preserve both endpoints.
+  UDP delivery uses `lineScheduleTaskWithBuf()`. Source authorization checks
+  use the original flow peer even when a later node rewrites the line source.
   Every submission result transfers the buffer. A required control refusal makes
   the producer terminal in its owner engine. Cleanup runs on that owner
 - UDP idle close uses one cancellable owner-worker timer. The timer owns exactly one line reference while armed,

@@ -340,7 +340,7 @@ Both protocols charge each buffer in bytes using
 `sizeof(sbuf_t) + sbufGetTotalCapacity(buf) + kSbufAllocationAlignment`.
 This includes padding and the full allocation for an ordinary buffer
 or the logical capacity for splice. Reactive Mux also counts each queued
-record and any saved route, including names. Kernel pipe capacity is
+event record. Kernel pipe capacity is
 separate. Size process memory and descriptor limits independently.
 
 | Setting | Default | Meaning |
@@ -453,7 +453,7 @@ from `parent-buffer-limit`, which covers incoming assembly and child receive sto
 - `child-buffer-limit` `(integer, bytes, optional)`
   Positive ceiling for one child. The default depends on `misc.ram-profile`.
   Reactive Mux counts queued Payloads at every hop in the receive direction,
-  including event and route metadata. An exact fit succeeds.
+  including each event record. An exact fit succeeds.
 
 - `child-buffer-resume-threshold` `(integer, bytes, optional)`
   Defaults to `524288` (512 KiB). Positive values are capped at

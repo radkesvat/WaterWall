@@ -62,8 +62,7 @@ typedef struct wireguardserver_queue_s
 struct ingress_s
 {
     atomic_uint references;
-    // The line owner alone touches routing metadata and queued output.
-    routing_context_t       route;
+    // The line owner alone touches queued output.
     wireguardserver_queue_t output;
     tunnel_t               *owner;
     wmutex_t                lock;

@@ -688,7 +688,6 @@ static void replacePendingOriginalWorker(test_fixture_t *fixture, uint8_t index,
     require(lineIsOnCurrentWorker(pending->line), "ECH original replacement ran off the original owner worker");
 
     lineReuseBuffer(pending->line, pending->buf);
-    // Keep the original route when injecting a foreign owner.
     pending->line = foreign_line;
     pending->buf  = foreign_buf;
     ipmanipulatorFlowShardUnlock(shard);

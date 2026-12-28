@@ -490,6 +490,11 @@ static inline address_context_t *lineGetDestinationAddressContext(line_t *const 
 typedef void (*LineTaskFnWithBuf)(tunnel_t *t, line_t *l, sbuf_t *buf);
 typedef void (*LineTaskFnNoBuf)(tunnel_t *t, line_t *l);
 
+/* Deliver an independent buffered callback on the owner worker. Queued
+ * work waits for the outer operation to return. The caller protects the
+ * line through entry and transfers the buffer to the callback. */
+void lineDeliverPayload(line_t *line, LineTaskFnWithBuf fn, tunnel_t *t, sbuf_t *buf);
+
 /** Terminal reason delivered when an admitted or rejected line task will not execute. */
 typedef enum line_task_cancel_reason_e
 {

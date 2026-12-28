@@ -1,9 +1,6 @@
 #include "internal.h"
 #include "tunnel_dispatch.h"
 
-#include "loggers/network_logger.h"
-#include "net/datagram_peer.h"
-
 void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     socks5serverRequireCurrentLineWorker(l, "downstream Payload");
@@ -48,10 +45,8 @@ void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             return;
         }
 
-        address_context_t        sender = {0};
-        const address_context_t *source =
-            datagramPeerTake(buf, &sender) ? &sender : lineGetDestinationAddressContext(l);
-        if (! socks5WrapUdpPayload(t, l, &buf, source))
+        /* A later hop can rewrite the destination. Echo the exact SOCKS request. */
+        if (! socks5WrapUdpAddress(t, l, &buf, &ls->remote_key->address))
         {
             lineReuseBuffer(l, buf);
             socks5serverCloseUdpRemoteLine(t, l);

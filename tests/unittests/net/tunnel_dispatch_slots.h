@@ -209,69 +209,44 @@ static void caseBusyLifecycle(void)
     checkDeath(l);
 }
 
-static void selectQueuedPort(routing_context_t *queued, const routing_context_t *live)
-{
-    queued->local_listener_port = live->local_listener_port;
-}
-
 static void greetDuringInit(tunnel_t *t, line_t *l)
 {
-    initUp(t, l);
     address_context_t *dest     = lineGetDestinationAddressContext(l);
     const bool         datagram = addresscontextGetTransportOffer(dest) == kAddressContextTransportUdp;
+    // C decides its next hop after the upload is already waiting at B.
+    dest->port = 404;
+    initUp(t, l);
     tunnelPrevDownstreamPayload(t, l, payload(l, datagram ? 'g' : 's'));
-    // The live route already names a stream when the next datagram reaches B.
-    addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
 }
 
 static void openDatagramBranch(tunnel_t *t, line_t *l)
 {
     attach(t, l);
     twfRecord(&events, '[');
-    tunnelSnapshotPayloadRoute(t, l, selectQueuedPort);
-    routing_context_t *route = lineGetRoutingContext(l);
-    route->peer_source_port  = 101;
-    tunnelNextUpstreamInit(t, l);
-    twfRequire(tunnelReceiverPayloadPending(t, l, false) && ! tunnelReceiverPayloadPending(t, l, true),
-               "the greeting must wait only on the downstream input");
-    route->peer_source_port = 202;
     tunnelUpstreamPayload(t, l, payload(l, 'x'));
     twfRequire(tunnelReceiverPayloadPending(t, l, true), "the upload entered the busy slot");
-    route->peer_source_port    = 303;
-    route->local_listener_port = 404;
+    tunnelNextUpstreamInit(t, l);
+    twfRequire(tunnelReceiverPayloadPending(t, l, false) && tunnelReceiverPayloadPending(t, l, true),
+               "the greeting and upload must wait on independent inputs");
     twfRecord(&events, ']');
 }
 
 static void submitFromDecision(tunnel_t *t, line_t *l)
 {
-    discard t;
-    // A protected callback has no flow direction for a route override.
-    tunnelSnapshotPayloadRoute(path[kB], l, selectQueuedPort);
-    tunnelDownstreamPayload(path[kB], l, payload(l, 'd'));
-    lineGetRoutingContext(l)->peer_source_port = 505;
+    tunnelDownstreamPayload(t, l, payload(l, 'd'));
     twfRecord(&events, '|');
 }
 
 static void checkQueuedRoute(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    discard                  t;
-    const char               byte  = consume(l, buf);
-    const routing_context_t *route = lineGetRoutingContext(l);
-    if (byte == 'd')
-        twfRequire(route->peer_source_port == 505, "a decision supplied a flow snapshot");
-    if (byte == 'g')
-        twfRequire(route->peer_source_port == 101 && ! route->local_listener_port,
-                   "the greeting lost its datagram route or inherited the upload selection");
-    if (byte == 's')
-        twfRequire(route->peer_source_port == 303, "a stream reply inherited the upload's snapshot request");
-    if (byte == 'x')
-        twfRequire(route->peer_source_port == 202 && route->local_listener_port == 404,
-                   "the upload lost its saved route or branch selection");
+    twfRequire(t == path[kB] && lineGetDestinationAddressContext(l)->port == 404,
+               "a busy or reversed delivery missed the port selected during Init");
+    discard consume(l, buf);
 }
 
 static void caseDirectionalRoutes(uint8_t protocol)
 {
-    twfSetCase("only input queued in the active flow direction inherits route selection");
+    twfSetCase("both directions use the same selection after a busy Init");
     events               = (twf_trace_t) {0};
     path[kB]->fnInitU    = openDatagramBranch;
     path[kC]->fnInitU    = greetDuringInit;
@@ -280,9 +255,9 @@ static void caseDirectionalRoutes(uint8_t protocol)
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), protocol);
     tunnelNextUpstreamInit(path[kA], l);
     twfRequireEqualText(
-        events.seq, protocol == IP_PROTO_UDP ? "[]gx" : "[]sx", "greeting or upload reentered Init or changed order");
-    twfRequire(lineGetRoutingContext(l)->peer_source_port == 303, "delivery changed the live route");
-    events                      = (twf_trace_t) {0};
+        events.seq, protocol == IP_PROTO_UDP ? "[]xg" : "[]xs", "greeting or upload reentered Init or changed order");
+    twfRequire(lineGetDestinationAddressContext(l)->port == 404, "delivery changed the live route");
+    events                       = (twf_trace_t) {0};
     path[kB]->onProtocolProgress = submitFromDecision;
     twfRequire(tunnelRequestTurn(path[kB], l, false, false), "failed to schedule the owner decision");
     twfRequireEqualText(events.seq, "|d", "a downstream payload reentered the owner decision");

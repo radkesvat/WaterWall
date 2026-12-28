@@ -42,7 +42,10 @@ must retire the association without delivering the blocked datagram.
 The [Router case](../../../l4_payload_topology_test.py) combines a client route
 that waits for payload with a server selected by a rule. The
 [identity fixture](socks5server_udp_identity_test.c) keeps multiple ingress
-users, forces hash collisions and delivers queued replies in reverse order.
+users and forces hash collisions. It compares the complete SOCKS header
+against the request after a backend override and reversed delivery, including
+an empty response. Two clients can use the same backend without sharing a
+remote line. The first client also keeps separate lines for two destinations.
 
 ## UDP startup defaults
 

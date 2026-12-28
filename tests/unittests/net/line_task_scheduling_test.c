@@ -3,7 +3,7 @@
  * Cases: testShutdownContext, testSuccessfulSubmissions, testSynchronousRefusals,
  * testLineDeathNullAndBufferedSettlement, testParticipantRetirement, testCancellationInTaskBatch,
  * testTransparentParticipant, testQuiescenceSettlement, testTeardownSettlement, testTaskDuringBacklog,
- * testTimerInstallAdmissionBoundary, testPendingTimerLoopDestruction, testRoutedTask CTest:
+ * testTimerInstallAdmissionBoundary, testPendingTimerLoopDestruction, testDatagramTask CTest:
  * waterwall.line_task_scheduling_unit
  */
 /* Focused contract coverage for the four canonical line-task schedulers. */
@@ -18,7 +18,6 @@
 #include "ev_memory.h"
 #include "global_state.h"
 #include "master_pool.h"
-#include "routed_payload.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_progress.h"
 #include "wloop_internal.h"
@@ -819,16 +818,14 @@ static void observeDatagram(tunnel_t *owner, line_t *line, sbuf_t *buf)
 {
     routing_context_t *route = lineGetRoutingContext(line);
     require(route->local_listener_port == 9000 && route->peer_source_port == 9001 && route->src_ctx.port == 123 &&
-                route->dest_ctx.port == 456 && ! route->src_ctx.domain_constant &&
+                route->dest_ctx.port == 456 && route->src_ctx.domain_constant &&
                 strcmp(route->src_ctx.domain, "a.test") == 0 && strcmp(route->dest_ctx.domain, "b.test") == 0,
-            "delayed datagram used the following datagram's route");
-    /* A receiver can replace an owned name, then close during delivery. */
-    addresscontextDomainSetByString(&route->src_ctx, "new.test");
+            "delayed datagram lost its line context");
     probeTaskWithBuf(owner, line, buf);
     tunnelCloseFrom(owner, line);
 }
 
-static void testRoutedTask(line_task_test_env_t *env)
+static void testDatagramTask(line_task_test_env_t *env)
 {
     for (unsigned i = 0; i < 3; ++i)
     {
@@ -853,35 +850,29 @@ static void testRoutedTask(line_task_test_env_t *env)
         if (reject)
             workerMessagesEnqueueTestSetFailure(kWorkerMessageEnqueueFailWakeupPost);
         line_task_submit_result_e result =
-            lineScheduleRoutedTaskWithBuf(line, observeDatagram, delay, owner, buf, probeCancellation);
+            lineScheduleDelayedTaskWithBuf(line, observeDatagram, delay, owner, buf, probeCancellation);
         if (reject)
         {
-            require(result == kLineTaskSubmitRejectedSettled, "expected synchronous route refusal");
+            require(result == kLineTaskSubmitRejectedSettled, "expected synchronous task refusal");
             probe.expected_cancel_refcount = 3;
-            requireCancelDisposition(&probe, kLineTaskCancelEnqueueFailure, "route cancellation lost ownership");
+            requireCancelDisposition(&probe, kLineTaskCancelEnqueueFailure, "task cancellation lost ownership");
             tunnelCloseFrom(owner, line);
         }
         else
         {
             require(result == (delay == 0 ? kLineTaskSubmitAcceptedAsync : kLineTaskSubmitTimerArmed),
-                    "routed task admission failed");
-            source[0] = 'c';
-            addresscontextDomainSetByString(&route->dest_ctx, "d.test");
-            route->peer_source_port = 9002;
-            pumpOwnerUntilTerminal(&probe, "missing routed datagram");
-            requireTaskDisposition(&probe, "routed datagram settlement");
-            require(route->src_ctx.domain == source && strcmp(route->dest_ctx.domain, "d.test") == 0 &&
-                        route->peer_source_port == 9002,
-                    "task mutated live routing context");
+                    "datagram task admission failed");
+            pumpOwnerUntilTerminal(&probe, "missing delayed datagram");
+            requireTaskDisposition(&probe, "datagram settlement");
         }
         require(atomicLoadRelaxed(&probe.buffer_releases) == 1 && ! lineIsAlive(line) &&
                     atomicLoadU32Relaxed(&line->allocation_refs) == 1,
-                "routed task retained a buffer or line reference");
+                "datagram task retained a buffer or line reference");
         twfReleaseObservedLine(line);
         twfChainDestroy(owner->chain);
         tunnelDestroy(peer);
         tunnelDestroy(owner);
-        requirePoolBaseline(env, "routed task retained a scheduling record");
+        requirePoolBaseline(env, "datagram task retained a scheduling record");
     }
 }
 
@@ -1371,7 +1362,7 @@ int main(void)
     lineTaskEnvSetup(&env);
 
     testSuccessfulSubmissions(&env);
-    testRoutedTask(&env);
+    testDatagramTask(&env);
     testSynchronousRefusals(&env);
     testLineDeathNullAndBufferedSettlement(&env);
     testParticipantRetirement(&env, false);

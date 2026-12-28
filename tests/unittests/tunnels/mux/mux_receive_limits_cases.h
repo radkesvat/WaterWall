@@ -240,8 +240,7 @@ static void caseThousandsOfChildren(void)
             else
             {
                 const int    fd = sbufSpliceMetadata(input).pipefd[0];
-                const size_t cost =
-                    sbufGetQueueCharge(input) + tunnelPayloadRecordCharge(f.mux, parents[p], ! kReceiveUp);
+                const size_t cost = sbufGetQueueCharge(input) + tunnelQueuedEventSize();
                 pqSend(f.mux, children[p * 2500 + i], input);
                 twfRequire(fcntl(fd, F_GETFD) != -1 &&
                                muxOutputCharge(&parent->parent_state->output) == (i + 1U) * cost,

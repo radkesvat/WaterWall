@@ -72,6 +72,12 @@ def run(binary, mode, enabled, fallback_delay=7):
             {"name": "connect", "type": "UdpConnector" if udp else "TcpConnector",
              "settings": {"address": "dest_context->address", "port": "dest_context->port"}},
         ]
+        backend_host = "127.0.0.1"
+        if mode == "udp_noauth":
+            # The connector sends both flows to a different loopback address.
+            # The Trojan reply must still carry the requested 127.0.0.1 and port.
+            backend_host = "127.0.0.2"
+            nodes[2]["settings"]["address"] = backend_host
         if database:
             settings.pop("users")
             settings["auth-client-node-name"] = "auth-client"
@@ -99,8 +105,10 @@ def run(binary, mode, enabled, fallback_delay=7):
         kind = socket.SOCK_DGRAM if udp else socket.SOCK_STREAM
         with socket.socket(socket.AF_INET, kind) as backend, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as second:
             backend.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            backend.bind(("127.0.0.1", 27962)); backend.settimeout(15)
-            second.bind(("127.0.0.1", 27963)); second.settimeout(15)
+            backend.bind((backend_host, 27962))
+            backend.settimeout(15)
+            second.bind((backend_host, 27963))
+            second.settimeout(15)
             if not udp:
                 backend.listen()
             with (root / "stdout.log").open("w+") as log:

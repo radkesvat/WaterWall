@@ -95,7 +95,7 @@ void sniffrouterRouteTableDestroy(sniffrouter_tstate_t *ts);
 
 bool sniffrouterTunnelDescribe(tunnel_t *t, topology_t *graph);
 
-// A NULL target selects next. Detaches pending input before calling the branch.
+// A NULL target selects next. Submit branch Init before replaying the classification batch.
 void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target);
 
 void sniffrouterTunnelUpstreamInit(tunnel_t *t, line_t *l);

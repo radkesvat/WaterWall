@@ -89,14 +89,14 @@ static void pipeTestClearPrevious(tunnel_t *t, line_t *line, line_cleanup_reason
         atomicAddExplicit(&g_pipe_borrowed_finish_count, 1, memory_order_relaxed);
 }
 
-static void pipeTestOwnedInit(tunnel_t *t, line_t *line)
+static void pipeTestInit(tunnel_t *t, line_t *line, uint8_t offer)
 {
     require(lineCanStartWork(line, t) && lineCanStartWork(line, t->prev), "pipe child joined without its wrapper");
     *(uint8_t *) lineGetState(line, t) = 1;
     if (line->creator != t->prev)
         return; // Local pre-migration child remains attached through Finish.
     require(currentThreadOwnsWorker(lineGetWID(line)), "pipe Init ran outside its target worker");
-    require(addresscontextGetTransportOffer(lineGetDestinationAddressContext(line)) == kAddressContextTransportBoth,
+    require(addresscontextGetTransportOffer(lineGetDestinationAddressContext(line)) == offer,
             "pipe Init changed the source line transport offer");
     const line_mark_t *mark = lineGetMark(line);
     require(mark != NULL && memoryCompare(mark->bytes, kPipeMark.bytes, kLineMarkSize) == 0,
@@ -108,6 +108,48 @@ static void pipeTestOwnedInit(tunnel_t *t, line_t *line)
             "pipe Init lost ingress routing or identity");
     atomicStorePtrExplicit(&g_pipe_owned_line, line, memory_order_release);
     atomicAddExplicit(&g_pipe_init_count, 1, memory_order_release);
+}
+
+static void pipeTestOwnedInit(tunnel_t *t, line_t *line)
+{
+    pipeTestInit(t, line, kAddressContextTransportBoth);
+}
+
+static void pipeTestStreamInit(tunnel_t *t, line_t *line)
+{
+    if (line->creator != t->prev)
+        addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
+    pipeTestInit(t, line, kAddressContextTransportTcp);
+}
+
+static void pipeTestDatagramInit(tunnel_t *t, line_t *line)
+{
+    address_context_t *destination = lineGetDestinationAddressContext(line);
+    if (line->creator != t->prev)
+    {
+        addresscontextDomainSetConstMem(destination, "peer.test", 9);
+        destination->port = 5555;
+        addresscontextSetOnlyProtocol(destination, IP_PROTO_UDP);
+    }
+    else
+        require(destination->domain && ! destination->domain_constant &&
+                    stringCompare(destination->domain, "peer.test") == 0 && destination->port == 5555,
+                "UDP companion did not own the original destination before Init");
+    pipeTestInit(t, line, kAddressContextTransportUdp);
+}
+
+static void pipeTestFlexibleInit(tunnel_t *t, line_t *line)
+{
+    // A selector on the companion narrows its own offer. This cannot
+    // change the framing of messages crossing the existing pipe.
+    if (line->creator == t->prev)
+    {
+        address_context_t *destination = lineGetDestinationAddressContext(line);
+        require(addresscontextGetTransportOffer(destination) == kAddressContextTransportBoth,
+                "flexible offer lost before companion Init");
+        addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
+    }
+    pipeTestInit(t, line, kAddressContextTransportTcp);
 }
 
 typedef struct pipe_payload_lifetime_s
@@ -673,7 +715,7 @@ typedef struct pipe_message_case_fixture_s
     line_t         *owned;
 } pipe_message_case_fixture_t;
 
-static void pipeMessageCaseCreate(pipe_message_case_fixture_t *fixture)
+static void pipeMessageCaseCreateWithInit(pipe_message_case_fixture_t *fixture, TunnelFlowRoutineInit init)
 {
     memoryZero(fixture, sizeof(*fixture));
     atomicStoreRelaxed(&g_pipe_init_count, 0);
@@ -688,7 +730,7 @@ static void pipeMessageCaseCreate(pipe_message_case_fixture_t *fixture)
     require(fixture->previous != NULL && fixture->child != NULL, "failed to create pipe message endpoints");
     fixture->child->onLineCleanup    = pipeTestClearChild;
     fixture->previous->onLineCleanup = pipeTestClearPrevious;
-    fixture->child->fnInitU       = pipeTestOwnedInit;
+    fixture->child->fnInitU          = init;
     fixture->child->fnPayloadU    = pipeTestOwnedPayload;
     fixture->child->fnFinishU     = pipeTestOwnedFinish;
     fixture->previous->fnPayloadD = pipeTestBorrowedPayload;
@@ -703,6 +745,11 @@ static void pipeMessageCaseCreate(pipe_message_case_fixture_t *fixture)
     fixture->wrapper->onStart(fixture->wrapper);
 
     fixture->borrowed = pipeTestCreateSourceLine(fixture->chain);
+}
+
+static void pipeMessageCaseCreate(pipe_message_case_fixture_t *fixture)
+{
+    pipeMessageCaseCreateWithInit(fixture, pipeTestOwnedInit);
 }
 
 static void pipeMessageCasePublish(pipe_message_case_fixture_t *fixture)
@@ -1317,7 +1364,6 @@ static void pipeSendBurst(void *worker, void *arg1, void *arg2, void *unused)
     pipe_message_case_fixture_t *fixture = arg1;
     const pipe_burst_t          *burst   = arg2;
     require(((worker_t *) worker)->wid == 1, "wrong pipe burst worker");
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->owned), IP_PROTO_TCP);
     for (unsigned i = 0; i < burst->entries; ++i)
     {
         // The small first body needs compaction. It schedules replay while
@@ -1356,7 +1402,7 @@ static void pipeBurstResume(tunnel_t *t, line_t *line)
 static void pipeRunReplayLimit(bool entries, bool full)
 {
     pipe_message_case_fixture_t fixture;
-    pipeMessageCaseCreate(&fixture);
+    pipeMessageCaseCreateWithInit(&fixture, pipeTestStreamInit);
     fixture.previous->fnPayloadD     = pipeReceiveBurst;
     fixture.child->onRetryDownstream = pipeBurstResume;
     burst_fixture                    = &fixture;
@@ -1393,7 +1439,6 @@ static void pipeSendStream(void *worker, void *arg1, void *arg2, void *arg3)
     pipe_message_case_fixture_t *fixture  = arg1;
     const bool                   upstream = ((worker_t *) worker)->wid == 0;
     line_t                      *line     = upstream ? fixture->borrowed : fixture->owned;
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
     // A single large inline input also has to cross the worker boundary
     // and be split before the first blocked delivery.
     sbuf_t *large = arg2 == NULL ? NULL : sbufCreate(2 * kTunnelPayloadHandoffBytes + 1);
@@ -1419,7 +1464,8 @@ static void pipeSendStream(void *worker, void *arg1, void *arg2, void *arg3)
 static void pipeRunBlockedReceiver(bool upstream, bool large)
 {
     pipe_message_case_fixture_t fixture;
-    pipeMessageCaseSetup(&fixture);
+    pipeMessageCaseCreateWithInit(&fixture, pipeTestStreamInit);
+    pipeMessageCasePublish(&fixture);
     const wid_t sender        = upstream ? 0 : 1;
     const wid_t receiver      = upstream ? 1 : 0;
     fixture.child->fnPayloadU = fixture.previous->fnPayloadD = pipeReceiveStreamPiece;
@@ -1498,7 +1544,8 @@ static void pipeRunExpiredReceiver(void)
 static void pipeRunBlockedFinish(bool expire)
 {
     pipe_message_case_fixture_t fixture;
-    pipeMessageCaseSetup(&fixture);
+    pipeMessageCaseCreateWithInit(&fixture, pipeTestDatagramInit);
+    pipeMessageCasePublish(&fixture);
     pipeOnWorker(1, pipeSetReceiverBlocked, &fixture, &fixture);
     pipe_payload_lifetime_t lifetime;
     tunnelNextUpstreamPayload(fixture.previous, fixture.borrowed, pipeTestPayload(&lifetime));
@@ -1918,81 +1965,68 @@ static void pipeRunStalledDrain(void)
 
 enum
 {
-    kPipeParkedInputs = 18,
-    kPipeStreamIndex  = 6
+    kPipeParkedInputs = 18
 };
 static atomic_uint g_pipe_parked_deliveries;
 
+static size_t pipeDatagramLength(unsigned n)
+{
+    // Synthetic whole records can exceed the stream handoff size.
+    return n == 0 ? 0 : n == kPipeParkedInputs - 1 ? kTunnelPayloadHandoffBytes + 1U : 1U;
+}
+
 static void pipeCheckParkedPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
 {
-    discard                  t;
-    unsigned                 n     = atomicAddExplicit(&g_pipe_parked_deliveries, 1, memory_order_relaxed);
+    discard        t;
+    const unsigned n      = atomicAddExplicit(&g_pipe_parked_deliveries, 1, memory_order_relaxed);
+    const size_t   length = pipeDatagramLength(n);
+    require(n < kPipeParkedInputs && sbufGetLength(payload) == length &&
+                (! length || (sbufGetRawPtr(payload)[0] == n && sbufGetRawPtr(payload)[length - 1] == n)),
+            "pipe split a whole record or lost datagram order");
     const routing_context_t *route = lineGetRoutingContext(line);
-    require(n < kPipeParkedInputs && sbufGetLength(payload) == (n == 0 ? 0U : 1U) &&
-                (n == 0 || sbufGetRawPtr(payload)[0] == n),
-            "mixed pipe replay lost payload order or the empty datagram");
-    if (n == kPipeStreamIndex)
-        require(route->local_listener_port == 443 && route->peer_source_port == 53000,
-                "stream input consumed a parked datagram's route");
-    else
-        require(route->local_listener_port == 100 + n && route->peer_source_port == 200 + n &&
-                    route->src_ctx.port == 300 + n && route->dest_ctx.port == 400 + n &&
-                    route->src_ctx.domain != NULL &&
-                    stringCompare(route->src_ctx.domain, n % 2 ? "b.test" : "a.test") == 0 &&
-                    route->dest_ctx.domain != NULL &&
-                    stringCompare(route->dest_ctx.domain, n % 2 ? "d.test" : "c.test") == 0 &&
-                    ! route->dest_ctx.domain_constant && ! route->src_ctx.domain_constant && route->dest_ctx.proto_udp,
-                "parked datagram lost its own names, ports or offer");
+    require(route->local_listener_port == 443 && route->peer_source_port == 53000,
+            "parked datagram lost the ingress context");
+    if (addresscontextGetTransportOffer(&route->dest_ctx) == kAddressContextTransportUdp)
+        require(route->dest_ctx.domain && stringCompare(route->dest_ctx.domain, "peer.test") == 0 &&
+                    route->dest_ctx.port == 5555,
+                "parked datagram lost the logical endpoint");
     lineReuseBuffer(line, payload);
 }
 
-static void pipeSendMixedPayloads(void *worker, void *arg1, void *arg2, void *arg3)
+static void pipeSendDatagrams(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard                      arg2;
     discard                      arg3;
     pipe_message_case_fixture_t *fixture  = arg1;
-    bool                         upstream = ((worker_t *) worker)->wid == 0;
+    const bool                   upstream = ((worker_t *) worker)->wid == 0;
     line_t                      *line     = upstream ? fixture->borrowed : fixture->owned;
-    routing_context_t           *route    = lineGetRoutingContext(line);
-    /* A stream between routed datagrams must leave the next route in
-     * place, including after the parked queue grows. */
     for (unsigned n = 0; n < kPipeParkedInputs; ++n)
     {
-        char src[] = "a.test", dst[] = "c.test";
-        src[0] += n % 2;
-        dst[0] += n % 2;
-        addresscontextDomainSetConstMem(&route->src_ctx, src, 6);
-        addresscontextDomainSetConstMem(&route->dest_ctx, dst, 6);
-        route->local_listener_port = 100 + n;
-        route->peer_source_port    = 200 + n;
-        route->src_ctx.port        = 300 + n;
-        route->dest_ctx.port       = 400 + n;
-        addresscontextSetTransportOffer(
-            &route->dest_ctx, n == kPipeStreamIndex ? kAddressContextTransportTcp : kAddressContextTransportUdp);
-        sbuf_t *payload = sbufCreate(1);
-        sbufSetLength(payload, n == 0 ? 0 : 1);
-        if (n)
-            sbufGetMutablePtr(payload)[0] = (uint8_t) n;
+        const size_t length  = pipeDatagramLength(n);
+        sbuf_t      *payload = sbufCreate(length ? length : 1);
+        sbufSetLength(payload, length);
+        if (length)
+            memorySet(sbufGetMutablePtr(payload), (uint8_t) n, length);
         if (upstream)
             tunnelNextUpstreamPayload(fixture->previous, line, payload);
         else
             tunnelPrevDownstreamPayload(fixture->child, line, payload);
-        routingcontextReset(route);
     }
 }
 
-static void pipeRunParkedDatagrams(bool upstream)
+static void pipeRunParkedDatagrams(bool upstream, bool flexible)
 {
     pipe_message_case_fixture_t fixture;
-    pipeMessageCaseSetup(&fixture);
+    pipeMessageCaseCreateWithInit(&fixture, flexible ? pipeTestFlexibleInit : pipeTestDatagramInit);
+    fixture.child->fnPayloadU    = pipeCheckParkedPayload;
+    fixture.previous->fnPayloadD = pipeCheckParkedPayload;
+    pipeMessageCasePublish(&fixture);
     const wid_t sender   = upstream ? 0 : 1;
     const wid_t receiver = upstream ? 1 : 0;
     atomicStoreRelaxed(&g_pipe_parked_deliveries, 0);
-    fixture.child->fnPayloadU    = pipeCheckParkedPayload;
-    fixture.previous->fnPayloadD = pipeCheckParkedPayload;
     pipeOnWorker(receiver, pipeSetReceiverPaused, &fixture, &fixture);
     pipeWaitForQueue(sender);
-    pipeOnWorker(sender, pipeSendMixedPayloads, &fixture, NULL);
+    pipeOnWorker(sender, pipeSendDatagrams, &fixture, NULL);
     pipeWaitForQueue(receiver);
     require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == 0, "receiver ignored Pause on datagrams");
     pipeOnWorker(receiver, pipeSetReceiverBlocked, &fixture, &fixture);
@@ -2006,7 +2040,7 @@ static void pipeRunParkedDatagrams(bool upstream)
     /* Leave another batch parked for owner-worker cleanup. */
     pipeOnWorker(receiver, pipeSetReceiverPaused, &fixture, &fixture);
     pipeWaitForQueue(sender);
-    pipeOnWorker(sender, pipeSendMixedPayloads, &fixture, NULL);
+    pipeOnWorker(sender, pipeSendDatagrams, &fixture, NULL);
     pipeWaitForQueue(receiver);
     pipeMessageCaseDrainAndDestroy(&fixture);
     require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == kPipeParkedInputs, "Stop delivered a parked payload");
@@ -2036,8 +2070,10 @@ void testPipePausedReceiverReplay(void)
     pipeRunDepartedReader(false, false);
     pipeRunDepartedReader(true, true);
     pipeRunDepartedReader(false, true);
-    pipeRunParkedDatagrams(true);
-    pipeRunParkedDatagrams(false);
+    pipeRunParkedDatagrams(true, false);
+    pipeRunParkedDatagrams(false, false);
+    pipeRunParkedDatagrams(true, true);
+    pipeRunParkedDatagrams(false, true);
     pipeRunReceiverReplay(true);
     pipeRunReceiverReplay(false);
     pipeRunParkedReceiverClose(true);

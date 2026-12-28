@@ -22,15 +22,15 @@ if(LINUX AND TARGET DomainResolver)
 endif()
 
 if(LINUX AND TARGET TcpUdpConnector AND TARGET UdpConnector)
-  waterwall_add_native_executable(domainresolver_udp_routes_test SUPPORT
-    SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/domainresolver/domainresolver_udp_routes_test.c
+  waterwall_add_native_executable(domainresolver_udp_setup_test SUPPORT
+    SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/domainresolver/domainresolver_udp_setup_test.c
             ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/domainresolver/domainresolver_udp_lookup_fixture.c
     LIBRARIES TcpUdpConnector UdpConnector ww)
-  target_link_options(domainresolver_udp_routes_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
+  target_link_options(domainresolver_udp_setup_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
     "-Wl,--wrap=socket" "-Wl,--wrap=bind" "-Wl,--wrap=wioGet"
-    "-Wl,--wrap=wioWriteDatagramChecked" "-Wl,--wrap=lineResolveDomainServiceAsync" "-Wl,--wrap=workerResolveDomainServiceAsync")
-  waterwall_register_native_test(waterwall.domainresolver_udp_local_routes_unit
-    domainresolver_udp_routes_test "unit;tunnels;dns;udp;flow;lifetime"
+    "-Wl,--wrap=wioWriteDatagramChecked" "-Wl,--wrap=lineResolveDomainServiceAsync" "-Wl,--wrap=fastRand64")
+  waterwall_register_native_test(waterwall.domainresolver_udp_local_setup_unit
+    domainresolver_udp_setup_test "unit;tunnels;dns;udp;flow;lifetime"
     ARGUMENTS --local-udp AGGREGATE waterwall_unit_tests)
-  add_waterwall_unit_test(waterwall.domainresolver_udp_routes_unit domainresolver_udp_routes_test "unit;tunnels;dns;udp;flow;lifetime")
+  add_waterwall_unit_test(waterwall.domainresolver_udp_setup_unit domainresolver_udp_setup_test "unit;tunnels;dns;udp;flow;lifetime")
 endif()

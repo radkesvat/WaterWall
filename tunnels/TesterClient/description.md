@@ -125,8 +125,9 @@ Stream mode:
   Default: `1`
 
 - `dest-context` `(object)`
-  Optional initial destination context copied into each synthetic line before upstream `Init`.
-  This is intended for tests that need to verify tunnels which read `lineGetDestinationAddressContext(line)`.
+  `dest-context` seeds `lineGetDestinationAddressContext(line)` once
+  before upstream `Init`. This is setup metadata. In packet mode any
+  packet-specific addresses come from the packet bytes.
 
   Supported child fields:
   - `address` `(string)`

@@ -71,6 +71,11 @@ static bool prepareOwned(tunnel_t *helper, tunnel_t *owner, line_t *line, void *
     twfRequire(addresscontextDestinationIsPinned(target) && addresscontextIsResolverDns(target) && target->port == 53 &&
                    addresscontextIsIpType(target),
                "owned preparation lost authoritative target");
+    if (target->proto_udp)
+    {
+        domainresolverPrepareEndpoints(helper, line, target, 1);
+        twfRequire(ls->dns_transport && ! ls->endpoints, "DNS pin started application endpoint preparation");
+    }
     ((uint8_t *) storage)[0] = 0x5a;
     ++preparations;
     return ! preparation_refuses;
@@ -705,10 +710,12 @@ typedef struct family_result_s
     unsigned callbacks;
 } family_result_t;
 
-static void familyResolved(void *userdata, int status, const char *error, const dns_resolved_addr_t *addrs,
-                           size_t count)
+static void familyLineResolved(tunnel_t *t, line_t *line, void *userdata, int status, const char *error,
+                               const dns_resolved_addr_t *addrs, size_t count)
 {
-    discard          error;
+    discard t;
+    discard error;
+    twfRequire(lineIsAlive(line), "family lookup completed on a dead application line");
     family_result_t *result = userdata;
     twfRequire(status == ARES_SUCCESS && count == (result->family == AF_UNSPEC ? 2U : 1U),
                "family-constrained lookup returned the wrong result count");
@@ -716,14 +723,6 @@ static void familyResolved(void *userdata, int status, const char *error, const 
         twfRequire(result->family == AF_UNSPEC || addrs[i].family == result->family,
                    "family-constrained lookup returned another family");
     ++result->callbacks;
-}
-
-static void familyLineResolved(tunnel_t *t, line_t *line, void *userdata, int status, const char *error,
-                               const dns_resolved_addr_t *addrs, size_t count)
-{
-    discard t;
-    twfRequire(lineIsAlive(line), "family lookup completed on a dead application line");
-    familyResolved(userdata, status, error, addrs, count);
 }
 
 static void testQueryFamilies(tunnel_t *next, const asyncdns_options_t *options)
@@ -762,17 +761,23 @@ static void testQueryFamilies(tunnel_t *next, const asyncdns_options_t *options)
                 ts->strategy          = api == 0 ? strategy : (family == AF_INET ? kDsOnlyIpV6 : kDsOnlyIpV4);
                 addresscontextSetDomainStrategy(lineGetDestinationAddressContext(line),
                                                 api == 1 ? strategy : ts->strategy);
-                int status =
-                    api == 2 ? domainresolverTunnelResolveRawWithStrategy(
-                                   resolver, line, "family.test", NULL, SOCK_STREAM, strategy, familyResolved, &result)
-                             : domainresolverTunnelResolve(api == 1 ? helper : resolver,
-                                                           line,
-                                                           "family.test",
-                                                           NULL,
-                                                           SOCK_STREAM,
-                                                           familyLineResolved,
-                                                           resolver,
-                                                           &result);
+                int status = api == 2 ? domainresolverResolveWithStrategy(resolver,
+                                                                          line,
+                                                                          "family.test",
+                                                                          NULL,
+                                                                          SOCK_DGRAM,
+                                                                          strategy,
+                                                                          familyLineResolved,
+                                                                          resolver,
+                                                                          &result)
+                                      : domainresolverTunnelResolve(api == 1 ? helper : resolver,
+                                                                    line,
+                                                                    "family.test",
+                                                                    NULL,
+                                                                    SOCK_STREAM,
+                                                                    familyLineResolved,
+                                                                    resolver,
+                                                                    &result);
                 twfRequire(status == ARES_SUCCESS, "family lookup submission failed");
                 for (unsigned i = 0; i < 8 && result.callbacks == 0; ++i)
                     dnsTransportProcess(workers[0]);
@@ -901,8 +906,7 @@ static void checkResolvedApplication(tunnel_t *t, line_t *line)
                "application lifecycle ran before its DNS response");
 }
 
-static unsigned        nested_backlog;
-static family_result_t nested_line_result;
+static unsigned nested_backlog;
 
 static void ignoreNotification(tunnel_t *t, line_t *line)
 {
@@ -910,17 +914,13 @@ static void ignoreNotification(tunnel_t *t, line_t *line)
     discard line;
 }
 
-static void nestedRawResult(void *userdata, int status, const char *error, const dns_resolved_addr_t *addrs,
-                            size_t count)
+static void nestedResult(tunnel_t *application, line_t *line, void *userdata, int status, const char *error,
+                         const dns_resolved_addr_t *addrs, size_t count)
 {
-    if (asyncdnsStatusIsShutdown(status))
-        cancelled(userdata, status, error, addrs, count);
-    else
-    {
-        resolved(userdata, status, error, addrs, count);
-        const struct sockaddr_in *address = (const struct sockaddr_in *) &addrs[0].addr;
-        twfRequire(ntohs(address->sin_port) == 5300, "deferred lookup lost its service");
-    }
+    twfRequire(lineCanStartWork(line, application), "nested DNS result reached a retired line");
+    resolved(userdata, status, error, addrs, count);
+    const struct sockaddr_in *address = (const struct sockaddr_in *) &addrs[0].addr;
+    twfRequire(ntohs(address->sin_port) == 5300, "deferred lookup lost its service");
 }
 
 static void nestedLookup(tunnel_t *application, line_t *line, sbuf_t *buf)
@@ -931,12 +931,8 @@ static void nestedLookup(tunnel_t *application, line_t *line, sbuf_t *buf)
 
     char name[]    = "nested.test";
     char service[] = "5300";
-    twfRequire(domainresolverTunnelResolveRawWithStrategy(
-                   resolver, line, name, service, SOCK_DGRAM, kDsOnlyIpV4, nestedRawResult, NULL) == ARES_SUCCESS,
-               "raw lookup was refused in a consumer callback");
     twfRequire(domainresolverTunnelResolve(
-                   resolver, line, name, NULL, SOCK_DGRAM, familyLineResolved, application, &nested_line_result) ==
-                   ARES_SUCCESS,
+                   resolver, line, name, service, SOCK_DGRAM, nestedResult, application, NULL) == ARES_SUCCESS,
                "line-bound lookup was refused in a consumer callback");
     name[0] = service[0]                  = '\0';
     domainresolver_tstate_t    *ts        = tunnelGetState(resolver);
@@ -949,8 +945,8 @@ static void nestedLookup(tunnel_t *application, line_t *line, sbuf_t *buf)
         char        *oversized = memoryAllocate(kDnsTransportMaxQueryCharge);
         memorySet(oversized, 'x', kDnsTransportMaxQueryCharge - 1);
         oversized[kDnsTransportMaxQueryCharge - 1] = '\0';
-        twfRequire(domainresolverTunnelResolveRaw(resolver, line, oversized, NULL, SOCK_DGRAM, nestedRawResult, NULL) ==
-                           ARES_EREFUSED &&
+        twfRequire(domainresolverTunnelResolve(
+                       resolver, line, oversized, NULL, SOCK_DGRAM, nestedResult, application, NULL) == ARES_EREFUSED &&
                        transport->pending_query_charge == saved,
                    "lookup exceeded the provider's submission budget");
         memoryFree(oversized);
@@ -971,9 +967,7 @@ static void testNestedLookup(tunnel_t *source, tunnel_t *application)
                    : retire    ? "retire before deferred DNS submission"
                    : mode == 0 ? "consumer lookup at a dispatch turn boundary"
                                : "consumer lookup across a dispatch yield");
-        nested_line_result                   = (family_result_t) {.family = AF_INET};
         const unsigned initial_results       = results;
-        const unsigned initial_cancellations = cancellations;
         line_t        *line                  = twfObservedLine(source);
         twfRequire(addresscontextSetIpAddressPortProtocol(
                        lineGetDestinationAddressContext(line), "127.0.0.1", 53, IP_PROTO_UDP),
@@ -985,22 +979,23 @@ static void testNestedLookup(tunnel_t *source, tunnel_t *application)
             tunnelCloseFrom(source, line);
         if (cancel)
             domainresolverTunnelOnWorkerQuiesce(resolver, 0, wwLifecycleProcessShutdown());
+        domainresolver_transport_t *transport = ts->dns_workers[0];
         for (unsigned i = 0; i < 96 && ! cancel &&
-                             (results == initial_results || (! retire && nested_line_result.callbacks == 0) ||
+                             (transport->pending_query_charge || (! retire && results == initial_results) ||
                               lineRunnableEventCount(line) != 0);
              ++i)
             discard wloopProcessEvents(getWorkerLoop(0), 5);
-        domainresolver_transport_t *transport = ts->dns_workers[0];
-        twfRequire(results == initial_results + ! cancel && cancellations == initial_cancellations + cancel &&
-                       nested_line_result.callbacks == (! retire && ! cancel) && transport->pending_query_charge == 0 &&
+        twfRequire(results == initial_results + (! retire && ! cancel) && transport->pending_query_charge == 0 &&
                        list_empty(&transport->pending_queries),
-                   "provider lost a raw result, invoked a stale callback or retained a pending query");
+                   "provider lost a result, invoked a stale callback or retained a pending query");
         if (! retire)
             tunnelCloseFrom(source, line);
         domainresolverTransportDestroy(transport);
         ts->dns_workers[0] = NULL;
-        if (! cancel)
+        if (! cancel && ! retire)
             releaseObserved();
+        else
+            twfRequire(! observed_line, "canceled consumer lookup opened a DNS line");
         twfRequire(! lineIsAlive(line) && twfLineRefCount(line) == 1, "consumer lookup leaked a line reference");
         twfReleaseObservedLine(line);
     }

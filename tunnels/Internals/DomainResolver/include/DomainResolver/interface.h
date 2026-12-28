@@ -9,19 +9,18 @@ typedef bool (*domainresolver_prepare_fn)(tunnel_t *resolver, tunnel_t *owner, l
 typedef void (*domainresolver_user_lstate_destroy_fn)(tunnel_t *resolver, tunnel_t *owner, line_t *line,
                                                       void *user_lstate);
 
-/* A packet-balanced consumer can inherit either address when selecting a peer.
- * During replay these are the inputs captured with that queued datagram. */
-typedef struct domainresolver_datagram_route_s
-{
-    address_context_t source;
-    address_context_t destination;
-} domainresolver_datagram_route_t;
+/* A UDP prepare hook may register its entire destination list instead of
+ * resolving the logical line destination. The hook owns the array and names
+ * through Init or cancellation. Each entry supplies its own strategy and
+ * port. Entries still unresolved on handoff are unusable on this line. */
+WW_EXPORT void domainresolverPrepareEndpoints(tunnel_t *resolver, line_t *line, address_context_t *endpoints,
+                                              uint32_t count);
 
-/* Prepare owns the selected endpoint through connector Init or cancellation.
- * A mutable packet selector also needs an independent route for each queued input. */
-WW_EXPORT void domainresolverPrepareDatagrams(tunnel_t *resolver, line_t *line, address_context_t *initial_destination,
-                                              bool capture_routes);
-WW_EXPORT const domainresolver_datagram_route_t *domainresolverCurrentDatagramRoute(tunnel_t *resolver, line_t *line);
+static inline bool domainresolverEndpointUsable(const address_context_t *endpoint)
+{
+    return addresscontextHasPort(endpoint) && addresscontextGetSockAddrFamily(endpoint) != AF_UNSPEC &&
+           ! ipAddrIsAny(&endpoint->ip_address);
+}
 
 WW_EXPORT node_t nodeDomainResolverGet(void);
 WW_EXPORT void   domainresolverTunnelUseLineStrategy(tunnel_t *t, bool enabled);
@@ -46,14 +45,3 @@ WW_EXPORT enum domain_strategy domainresolverTunnelStrategy(tunnel_t *resolver);
  * Line-bound delivery is suppressed on retirement or shutdown. */
 WW_EXPORT int domainresolverTunnelResolve(tunnel_t *provider, line_t *line, const char *domain, const char *service,
                                           int socktype, LineDnsResolveFn cb, tunnel_t *callback_tunnel, void *userdata);
-/* A successful raw submission always calls cb once, including cancellation
- * before the deferred lookup starts, line death or resolver cleanup.
- * The caller retains its existing request/line reference and settlement rules. */
-WW_EXPORT int domainresolverTunnelResolveRaw(tunnel_t *provider, line_t *line, const char *domain, const char *service,
-                                             int socktype, dns_resolve_cb cb, void *userdata);
-/* Use the request's snapshotted strategy when its destination is independent
- * of the line's mutable destination context. Completion has the raw contract. */
-WW_EXPORT int domainresolverTunnelResolveRawWithStrategy(tunnel_t *provider, line_t *line, const char *domain,
-                                                         const char *service, int socktype,
-                                                         enum domain_strategy strategy, dns_resolve_cb cb,
-                                                         void *userdata);

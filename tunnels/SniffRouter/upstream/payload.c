@@ -43,7 +43,7 @@ void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tu
     wtimerDeleteAndClear(&ls->sniff_timer);
     ls->selected_target = target;
     ls->route_kind      = target != NULL ? kSniffRouteTarget : kSniffRouteDefault;
-    routerinputReplay(&ls->input, t, l, target != NULL ? target : t->next, ls->datagram_input);
+    routerinputReplay(&ls->input, t, l, target != NULL ? target : t->next);
     // A configured target remains a routing decision even when it names next.
     if (target == NULL)
         tunnelMakeTransparent(t, l);

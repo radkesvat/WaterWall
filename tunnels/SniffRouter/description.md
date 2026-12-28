@@ -196,10 +196,9 @@ uses `destination-domain` and `target`.
   offers both. The selected branch sees the exact protocol in `Init`. For UDP,
   a FIFO keeps each delivery, including empty datagrams. SniffRouter inspects
   the first datagram directly and combines bytes only if it needs more input.
-  Each queued datagram retains its own source, destination, peer port and
-  listener port. The FIFO admits at most 2 MiB of payload, 4 MiB of retained
-  charge including route snapshots, and 1,024 deliveries during
-  classification. Overflow
+  Queued and later datagrams follow the same branch. The FIFO admits
+  at most 2 MiB of payload, 4 MiB of buffer charge and 1,024 deliveries
+  during classification. Overflow
   closes only initialized sides. Replay preserves UDP contents, boundaries and
   order even if the branch changes the destination.
 - Only the selected branch inherits current pressure when its `Init` begins.

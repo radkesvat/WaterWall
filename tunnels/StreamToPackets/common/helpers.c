@@ -77,13 +77,8 @@ void streamtopacketsForwardDecodedPacket(tunnel_t *t, line_t *stream_line, sbuf_
         lineReuseBuffer(packet_line, packet);
         return;
     }
-    const streamtopackets_lstate_t *ls = lineGetState(stream_line, t);
     assert(tunnelDispatchCanStartBatch(packet_line));
-    lineDeliverRoutedPayload(packet_line,
-                             tunnelNextUpstreamPayload,
-                             t,
-                             packet,
-                             ipv4streamInputCopyRoute(ls->read_input.active.packet_route));
+    lineDeliverPayload(packet_line, tunnelNextUpstreamPayload, t, packet);
 }
 
 // Builds and sends a heartbeat pong. The on-wire format is a raw concatenation of IPv4 packets, so
@@ -115,6 +110,5 @@ void streamtopacketsSendSensitivePong(tunnel_t *t, line_t *stream_line)
         lineReuseBuffer(stream_line, buf);
         return;
     }
-    lineDeliverRoutedPayload(
-        stream_line, tunnelPrevDownstreamPayload, t, buf, ipv4streamInputCopyRoute(ls->read_input.active.reply_route));
+    lineDeliverPayload(stream_line, tunnelPrevDownstreamPayload, t, buf);
 }

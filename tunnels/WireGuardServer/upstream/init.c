@@ -70,7 +70,6 @@ void wireguardserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
     atomicAdd(&state->ingress_count, 1);
     ingress->awaiting_proof = true;
     ingress->line           = line;
-    ingress->route          = routingcontextSnapshot(lineGetRoutingContext(line));
     ingress->worker         = lineGetWID(line);
     ingress->ip             = source->ip_address;
     ingress->port           = peer_port;

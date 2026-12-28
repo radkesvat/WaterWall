@@ -64,13 +64,7 @@ static void packetstostreamDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
         }
         ++sent;
         if (independent)
-        {
-            lineDeliverRoutedPayload(packet_line,
-                                     tunnelPrevDownstreamPayload,
-                                     t,
-                                     packet_buffer,
-                                     ipv4streamInputCopyRoute(input->active.packet_route));
-        }
+            lineDeliverPayload(packet_line, tunnelPrevDownstreamPayload, t, packet_buffer);
         else
             tunnelPrevDownstreamPayload(t, packet_line, packet_buffer);
     }
@@ -79,6 +73,8 @@ static void packetstostreamDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
     {
         if (! input->paused)
             return;
+        // Keep pressure while waiting for feedback, but allow a queued
+        // read to complete any partial frame that remains after the drain.
         if (tunnelInputGated(t, l, false))
             tunnelHoldPressure(t, l, false);
         // A final packet can queue another read on this carrier.
@@ -95,13 +91,11 @@ static void packetstostreamDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
         packetstostreamCloseOutputLineAndScheduleRecreate(t, packet_line, ls);
         return;
     }
-    // The carrier queue owns ordinary reads. A nonempty packet context
-    // needs a separate snapshot per read in the bounded parser FIFO.
-    if (input->draining && ! lineHasPacketRoute(packet_line))
+    if (input->draining)
+    {
         tunnelHoldDownstreamInput(t, l);
-    else if (! input->paused)
-        tunnelHoldPressure(t, l, false);
-    input->paused = true;
+        input->paused = true;
+    }
 }
 
 static void packetstostreamContinueInput(void *userdata)
@@ -125,8 +119,7 @@ void packetstostreamTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
     assert(ls->line == l && ls->read_stream.pool != NULL);
 
-    const ipv4stream_input_result_t admission =
-        ipv4streamInputAdmit(&ls->read_input, &ls->read_stream, buf, packet_line, NULL);
+    const ipv4stream_input_result_t admission = ipv4streamInputAdmit(&ls->read_input, &ls->read_stream, buf);
     if (admission == kIpv4StreamInputRejected)
     {
         const buffer_budget_cost_t usage           = bufferbudgetGetUsage(&ls->read_input.budget);

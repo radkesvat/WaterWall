@@ -23,7 +23,6 @@ void streamtopacketsLinestateDestroy(streamtopackets_lstate_t *ls)
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->writer.wake);
     bufferqueueDestroy(&ls->writer.pending);
     bufferbudgetAssertEmpty(&ls->writer.budget);
-    lineDiscardPayloadRoute(ls->writer.route);
     ipv4streamInputDestroy(&ls->read_input);
     bufferstreamDestroy(&ls->read_stream);
     lineZeroState(ls, sizeof(*ls));

@@ -1,7 +1,7 @@
 /*
  * Covers: socks5server udp identity; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Cases: invalidDomain, spliceDatagrams, sendDatagram
+ * Cases: invalidDomain, spliceDatagrams, queuedReplyIdentity, fixedReplyIdentity, replacementAfterYield
  * CTest: waterwall.socks5server_udp_identity_unit
  */
 #ifndef _GNU_SOURCE
@@ -10,7 +10,6 @@
 #include "Socks5Server/internal.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/protocols/splice_source.h"
-#include "net/datagram_peer.h"
 #include "socks5server_lines.h"
 
 static tunnel_t        *server, *prev, *next;
@@ -63,7 +62,6 @@ static void initNext(tunnel_t *t, line_t *l)
     socks_address_t        original;
     twfRequire(socksAddressDecode(active_wire, active_length, &original) == kSocksAddressComplete, "fixture vector");
     twfRequire(ls->client_line == client && ls->client_line_ref_held, "remote parent was not published before Init");
-    twfRequire(l->wants_datagram_peer, "remote did not request the responding peer before Init");
     twfRequire(lineGetUserAuthCount(l) == 2 && lineGetUserAuthAt(l, 0)->has_credentials &&
                    stringCompare(lineGetUserAuthAt(l, 0)->credentials.username, "previous") == 0 &&
                    lineGetUserAuthAt(l, 1)->has_handle && lineGetUserAuthAt(l, 1)->handle.user_id == 42 &&
@@ -74,8 +72,8 @@ static void initNext(tunnel_t *t, line_t *l)
     twfRequire(addresscontextIsIp(source) && ipAddrEqualsExact(&source->ip_address, &client_source->ip_address) &&
                    source->port == client_source->port && source->proto_udp && ! source->proto_tcp,
                "UDP backend source identity missing before Init");
-    twfRequire(lineGetRoutingContext(l)->local_listener_port == 1080 &&
-                   lineGetRoutingContext(l)->peer_source_port == 53142,
+    twfRequire(lineGetRoutingContext(l)->local_listener_port == lineGetRoutingContext(client)->local_listener_port &&
+                   lineGetRoutingContext(l)->peer_source_port == lineGetRoutingContext(client)->peer_source_port,
                "UDP backend Init lost the relay or peer port");
     const address_context_t *destination = lineGetDestinationAddressContext(l);
     const void *destination_bytes        = original.kind == kSocksAddressDomain ? (const void *) destination->domain
@@ -100,7 +98,9 @@ static void initNext(tunnel_t *t, line_t *l)
         socks5server_remote_map_t_get(&parent->udp_remote_lines, ls->remote_key);
     twfRequire(entry && entry->second == l, "remote registry missing before Init");
     if (rewrite_destination)
-        addresscontextSetIpAddressPort(lineGetDestinationAddressContext(l), "203.0.113.9", 444);
+        twfRequire(addresscontextSetIpAddressPortProtocol(
+                       lineGetDestinationAddressContext(l), "203.0.113.9", 444, IP_PROTO_UDP),
+                   "invalid fixed UDP endpoint");
     if (fail_init)
         tunnelCloseFrom(t, l);
     else if (close_client_in_init)
@@ -121,7 +121,6 @@ static void reply(tunnel_t *t, line_t *l, sbuf_t *b)
     twfRequire(l == client && ! sbufIsSplice(b), "UDP response did not use ordinary provider-client storage");
     twfRequire(sbufGetLength(b) == reply_length && memoryEqual(sbufGetRawPtr(b), reply_bytes, reply_length),
                "UDP response bytes changed");
-    twfRequire((b->flags & kSbufFlagDatagramPeer) == 0, "UDP sender metadata leaked to provider");
     ++replies;
     lineReuseBuffer(l, b);
 }
@@ -145,15 +144,54 @@ static void finishNext(tunnel_t *t, line_t *l)
 static bool lineInfo(tunnel_t *t, const line_t *l, udplistener_dynamic_line_info_t *out)
 {
     discard t;
-    discard l;
-    *out = (udplistener_dynamic_line_info_t) {.is_dynamic       = true,
-                                              .expected_wid     = 0,
-                                              .generation       = 1,
-                                              .handle           = {.owner_wid = 0, .generation = 1},
-                                              .bound_local_port = 1080};
+    /* The fixture assigns each endpoint a distinct port and uses it as the generation. */
+    const uint16_t port = l->routing_context.local_listener_port;
+    *out                = (udplistener_dynamic_line_info_t) {
+                       .is_dynamic       = true,
+                       .expected_wid     = 0,
+                       .generation       = port,
+                       .handle           = {.owner_wid = 0, .generation = port},
+                       .bound_local_port = port,
+    };
     return true;
 }
-static void setup(void)
+static line_t *openClient(const char *source, uint16_t port)
+{
+    socks5server_tstate_t *ts      = tunnelGetState(server);
+    line_t                *ingress = twfObservedLine(prev);
+    twfRequire(addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(ingress), source, port, IP_PROTO_UDP),
+               "invalid UDP client address");
+    const char *local = addresscontextIsIpv4(lineGetSourceAddressContext(ingress)) ? "127.0.0.1" : "::1";
+    twfRequire(
+        addresscontextSetIpAddressPortProtocol(lineGetDestinationAddressContext(ingress), local, port, IP_PROTO_UDP),
+        "invalid UDP listener address");
+    lineGetRoutingContext(ingress)->local_listener_port = port;
+    lineGetRoutingContext(ingress)->peer_source_port    = port == 1080 ? 53142 : 53143;
+    lineAddAuthenticatedCredentials(ingress, "previous", "value");
+    socks5server_assoc_entry_t entry = {.generation     = port,
+                                        .owner_wid      = 0,
+                                        .dynamic_handle = {.owner_wid = 0, .generation = port},
+                                        .assigned_port  = port,
+                                        .user_handle    = {.generation = 5, .user_id = 42},
+                                        .auth_username  = stringDuplicate("fixture"),
+                                        .auth_password  = stringDuplicate("test"),
+                                        .active         = true};
+    entry.control                    = twfSocks5Control(prev, server, entry.dynamic_handle);
+    twfRequire(socks5server_assoc_map_t_insert(ts->worker_associations, port, entry).inserted, "fixture association");
+    tunnelNextUpstreamInit(prev, ingress);
+    twfRequire(linePrefersOrdinaryReadUpstream(ingress) && linePrefersOrdinaryReadDownstream(ingress),
+               "UDP client read preferences were not published during Init");
+    return ingress;
+}
+
+static void closeControl(uint16_t port)
+{
+    line_t *control = socks5serverFindWorkerAssociation(server, 0, port)->control;
+    tunnelCloseFrom(prev, control);
+    twfReleaseObservedLine(control);
+}
+
+static void setupWithSource(const char *source)
 {
     twfWorkerEnvSetup(&env, 8192, 300);
     server = twfSocks5Server();
@@ -169,31 +207,12 @@ static void setup(void)
     next->fnFinishU            = finishNext;
     tunnel_t *path[]           = {prev, server, next};
     chain                      = twfChainCreate(path, ARRAY_SIZE(path), false);
-    client                     = twfObservedLine(prev);
-    addresscontextSetIpAddressPort(lineGetSourceAddressContext(client), "127.0.0.1", 1234);
-    addresscontextSetOnlyProtocol(lineGetSourceAddressContext(client), IP_PROTO_UDP);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(client), IP_PROTO_UDP);
-    lineGetRoutingContext(client)->local_listener_port = 1080;
-    lineGetRoutingContext(client)->peer_source_port    = 53142;
     socks5server_tstate_t *ts                          = tunnelGetState(server);
     ts->workers_count                                  = 1;
     ts->worker_associations                            = memoryAllocateZero(sizeof(*ts->worker_associations));
     ts->dynamic_provider =
         (udplistener_dynamic_provider_t) {.instance = prev, .get_line_info = lineInfo, .close = twfSocks5CloseEndpoint};
-    lineAddAuthenticatedCredentials(client, "previous", "value");
-    socks5server_assoc_entry_t entry = {.generation     = 1,
-                                        .owner_wid      = 0,
-                                        .dynamic_handle = {.owner_wid = 0, .generation = 1},
-                                        .assigned_port  = 1080,
-                                        .user_handle    = {.generation = 5, .user_id = 42},
-                                        .auth_username  = stringDuplicate("fixture"),
-                                        .auth_password  = stringDuplicate("test"),
-                                        .active         = true};
-    entry.control                    = twfSocks5Control(prev, server, entry.dynamic_handle);
-    twfRequire(socks5server_assoc_map_t_insert(ts->worker_associations, 1, entry).inserted, "fixture association");
-    tunnelNextUpstreamInit(prev, client);
-    twfRequire(linePrefersOrdinaryReadUpstream(client) && linePrefersOrdinaryReadDownstream(client),
-               "UDP provider-client read preferences were not published during Init");
+    client  = openClient(source, 1080);
     created = delivered = finished = 0;
     expected                       = NULL;
     rewrite_destination = fail_init = close_client_in_init = close_client_in_finish = false;
@@ -201,6 +220,10 @@ static void setup(void)
     replies                                                                         = 0;
     reply_bytes                                                                     = NULL;
     reply_length                                                                    = 0;
+}
+static void setup(void)
+{
+    setupWithSource("127.0.0.1");
 }
 static void sendDatagram(const uint8_t *address, size_t length, line_t *remote)
 {
@@ -234,9 +257,7 @@ static void teardown(void)
     twfRequire(twfLineRefCount(client) == 1, "parent reference leak");
     twfReleaseObservedLine(client);
     socks5server_tstate_t *ts = tunnelGetState(server);
-    line_t                *control = socks5serverFindWorkerAssociation(server, 0, 1)->control;
-    tunnelCloseFrom(prev, control);
-    twfReleaseObservedLine(control);
+    closeControl(1080);
     socks5server_assoc_map_t_drop(ts->worker_associations);
     memoryFree(ts->worker_associations);
     twfChainDestroy(chain);
@@ -324,13 +345,7 @@ static void sourceIdentity(void)
     for (unsigned i = 0; i < 2; ++i)
     {
         twfSetCase("UDP backend preserves IPv4/IPv6 observed source before Init and recreation");
-        setup();
-        twfRequire(
-            addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(client), sources[i], 1234, IP_PROTO_UDP),
-            "invalid source fixture");
-        twfRequire(addresscontextSetIpAddressPortProtocol(
-                       lineGetDestinationAddressContext(client), "198.51.100.9", 8443, IP_PROTO_TCP),
-                   "invalid client destination fixture");
+        setupWithSource(sources[i]);
         sendDatagram(destination, sizeof(destination), NULL);
         twfRequire(created == 1 && delivered == 1, "first UDP backend was not created");
         tunnelCloseFrom(next, remotes[0]);
@@ -344,35 +359,47 @@ static void sourceIdentity(void)
         teardown();
     }
 }
-static void queuedReplySources(void)
+/* The fake connector alternates A and B on one backend line. Replies leave
+ * the connector as ordinary buffers and return in reverse order. */
+static buffer_queue_t delayed;
+static void           alternateBackends(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    twfSetCase("out-of-order UDP replies keep the actual peer without mutating the route");
+    payload(t, line, buf);
+    sbuf_t *response = bufferpoolGetSmallBuffer(env.pool);
+    if (delivered % 2 == 1)
+        sbufAppendBytesInPlace(response, "A", 1);
+    /* B returns an empty datagram. */
+    twfRequire(bufferqueueTryPushFront(&delayed, &response), "cannot queue UDP response");
+}
+
+static void queuedReplyIdentity(void)
+{
+    twfSetCase("reversed responses from two backends echo the original SOCKS address and port");
     setup();
-    const uint8_t target[] = {1, 127, 0, 0, 1, 0, 80};
-    sendDatagram(target, sizeof(target), NULL);
-
-    /* A delayed reply goes through BufferQueue. Debug insertion replaces
-     * the allocation, including the reserved sender storage. */
-    buffer_queue_t packets;
-    bufferqueueInitEmpty(&packets);
-    for (unsigned i = 0; i < 2; ++i)
+    rewrite_destination = true;
+    next->fnPayloadU    = alternateBackends;
+    bufferqueueInitEmpty(&delayed);
+    const uint8_t  domain[]  = {3, 6, 'X', '.', 'T', 'e', 'S', 't', 0x13, 0x89};
+    const uint8_t  ipv4[]    = {1, 127, 0, 0, 1, 0, 80};
+    const uint8_t  ipv6[]    = {4, 0x20, 1, 0x0d, 0xb8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x12, 0x34};
+    const uint8_t *targets[] = {domain, ipv4, ipv6};
+    const size_t   lengths[] = {sizeof(domain), sizeof(ipv4), sizeof(ipv6)};
+    for (size_t i = 0; i < ARRAY_SIZE(targets); ++i)
     {
-        sockaddr_u peer = {0};
-        sockaddrSetIpAddressPort(&peer, "127.0.0.2", 81 + i);
-        sbuf_t *packet = bufferpoolGetSmallBuffer(env.pool);
-        datagramPeerStore(packet, &peer);
-        twfRequire(bufferqueueTryPushFront(&packets, &packet), "UDP reply queue refused an empty reply");
+        sendDatagram(targets[i], lengths[i], NULL);
+        sendDatagram(targets[i], lengths[i], remotes[i]);
+        twfRequire(created == i + 1 && bufferqueueGetEntryCount(&delayed) == 2, "the two sends did not use one remote");
+        uint8_t expected_reply[kSocks5ServerUdpHeaderMaxLen + 1] = {0};
+        memoryCopy(expected_reply + 3, targets[i], lengths[i]);
+        reply_bytes  = expected_reply;
+        reply_length = 3 + lengths[i];
+        tunnelPrevDownstreamPayload(next, remotes[i], bufferqueuePopFront(&delayed));
+        expected_reply[reply_length++] = 'A';
+        tunnelPrevDownstreamPayload(next, remotes[i], bufferqueuePopFront(&delayed));
+        twfRequire(replies == 2 * (i + 1) && lineGetDestinationAddressContext(remotes[i])->port == 444,
+                   "reply framing lost a datagram or changed the backend endpoint");
     }
-
-    uint8_t response[] = {0, 0, 0, 1, 127, 0, 0, 2, 0, 82};
-    reply_bytes        = response;
-    reply_length       = sizeof(response);
-    tunnelPrevDownstreamPayload(next, remotes[0], bufferqueuePopFront(&packets));
-    response[9] = 81;
-    tunnelPrevDownstreamPayload(next, remotes[0], bufferqueuePopFront(&packets));
-    bufferqueueDestroy(&packets);
-    twfRequire(replies == 2 && lineGetDestinationAddressContext(remotes[0])->port == 80,
-               "reply metadata changed the outbound route");
+    bufferqueueDestroy(&delayed);
     teardown();
 }
 
@@ -381,33 +408,45 @@ static void fixedReply(tunnel_t *owner, line_t *l, sbuf_t *trigger)
     lineReuseBuffer(l, trigger);
     discard owner;
     twfRequire(l == client, "wrong trigger for fixed reply");
-    /* A fixed connector replied after the routing snapshot was restored.
-     * The downstream handoff crosses lines and must keep that sender. */
-    sockaddr_u peer = {0};
-    sockaddrSetIpAddressPort(&peer, "203.0.113.9", 444);
-    sbuf_t *buf = bufferpoolGetSmallBuffer(env.pool);
-    datagramPeerStore(buf, &peer);
-    tunnelPrevDownstreamPayload(next, remotes[0], buf);
+    tunnelPrevDownstreamPayload(next, remotes[0], bufferpoolGetSmallBuffer(env.pool));
     twfRequire(replies == 0, "fixed reply interrupted the client line");
 }
 
-static void fixedReplySource(void)
+static void fixedReplyIdentity(void)
 {
-    twfSetCase("a fixed reply keeps its actual peer after the requested route is restored");
+    twfSetCase("two associations using the same fixed backend keep distinct destinations and clients");
     setup();
     rewrite_destination    = true;
     const uint8_t target[] = {1, 127, 0, 0, 1, 0, 80};
+    const uint8_t other[]  = {1, 127, 0, 0, 2, 1, 187};
     sendDatagram(target, sizeof(target), NULL);
-    address_context_t *dest = lineGetDestinationAddressContext(remotes[0]);
-    twfRequire(dest->port == 444 && addresscontextSetIpAddressPortProtocol(dest, "127.0.0.1", 80, IP_PROTO_UDP),
-               "could not restore the requested route");
-    const uint8_t response[] = {0, 0, 0, 1, 203, 0, 113, 9, 1, 188};
-    reply_bytes              = response;
-    reply_length             = sizeof(response);
-    prev->fnPayloadU         = fixedReply;
-    tunnelUpstreamPayload(prev, client, bufferpoolGetSmallBuffer(lineGetBufferPool(client)));
+    sendDatagram(other, sizeof(other), NULL);
+    line_t *first = client;
+    client        = openClient("127.0.0.1", 1081);
+    sendDatagram(target, sizeof(target), NULL);
+    line_t *second = client;
+    twfRequire(created == 3 && delivered == 3, "distinct clients or destinations shared a backend line");
+
+    client                               = first;
+    uint8_t response[3 + sizeof(target)] = {0};
+    memoryCopy(response + 3, target, sizeof(target));
+    reply_bytes      = response;
+    reply_length     = sizeof(response);
+    prev->fnPayloadU = fixedReply;
+    tunnelUpstreamPayload(prev, client, bufferpoolGetSmallBuffer(env.pool));
     prev->fnPayloadU = retireOwner;
-    twfRequire(replies == 1 && dest->port == 80, "fixed reply failed to preserve the requested route");
+
+    client = second;
+    tunnelPrevDownstreamPayload(next, remotes[2], bufferpoolGetSmallBuffer(env.pool));
+    closeClient();
+    twfReleaseObservedLine(second);
+    closeControl(1081);
+
+    client = first;
+    memoryCopy(response + 3, other, sizeof(other));
+    tunnelPrevDownstreamPayload(next, remotes[1], bufferpoolGetSmallBuffer(env.pool));
+    twfRequire(replies == 3 && lineIsAlive(remotes[0]) && lineIsAlive(remotes[1]) && ! lineIsAlive(remotes[2]),
+               "retiring a client lost a reply or affected an unrelated destination");
     teardown();
 }
 
@@ -454,8 +493,8 @@ static void replacementAfterYield(void)
 int main(void)
 {
     invalidDomain();
-    queuedReplySources();
-    fixedReplySource();
+    queuedReplyIdentity();
+    fixedReplyIdentity();
     replacementAfterYield();
     sourceIdentity();
     spliceDatagrams();
@@ -497,6 +536,12 @@ int main(void)
     sendDatagram(long_domain, sizeof(long_domain), NULL);
     line_t *long_remote = remotes[created - 1];
     sendDatagram(long_domain, sizeof(long_domain), long_remote);
+    uint8_t expected_reply[kSocks5ServerUdpHeaderMaxLen] = {0};
+    memoryCopy(expected_reply + 3, long_domain, sizeof(long_domain));
+    reply_bytes  = expected_reply;
+    reply_length = sizeof(expected_reply);
+    tunnelPrevDownstreamPayload(next, long_remote, twfTrackAcquired(sbufCreateWithPadding(1, 0)));
+    twfRequire(replies == 1, "maximum domain response lost an empty body or failed to repair headroom");
     long_domain[256] = 'e';
     sendDatagram(long_domain, sizeof(long_domain), NULL);
     twfRequire(created == 49, "maximum domain identity was truncated");

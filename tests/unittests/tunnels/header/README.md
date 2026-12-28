@@ -12,9 +12,10 @@ transparent forwarding through the original hop. Cases with two lines competing 
 A response and close during startup must also survive a worker yield. The previous mock owns the normal line. HeaderServer
 and the next mock borrow it, with a held reference for post-Finish observations.
 
-For a constant UDP port, a companion queues Init and two datagrams together
-or sends the second after replay. The receiver checks the configured port
-and each distinct address while the datagram is installed. The
+For a constant UDP port, a companion queues Init and datagrams together,
+including an empty datagram. The next selector sees the configured port at
+Init. Its final choice must survive both queued and later input after
+HeaderServer becomes transparent. The
 [VLESS loopback fixture](../../../vlessserver_splice_integration.py) also
 binds both requested and configured ports and checks the receiving socket
 in connection and packet balance modes.

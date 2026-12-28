@@ -1,5 +1,4 @@
 #include "WireGuardServer/structure.h"
-#include "routed_payload.h"
 
 typedef struct send_s
 {
@@ -68,15 +67,13 @@ static void publish(server_t *state, ingress_t *ingress, uint64_t epoch, line_t 
     }
     if (ingress == NULL)
     {
-        // Inner IP packets have their own route, independent of the outer UDP peer.
-        lineDeliverPayloadSnapshot(line, tunnelNextUpstreamPayload, state->tunnel, packet, NULL);
+        lineDeliverPayload(line, tunnelNextUpstreamPayload, state->tunnel, packet);
         return;
     }
     // A hold after worker admission leaves this accepted datagram in flight.
     // The ingress holds the line until Finish. A receiver's close cannot
     // reach that slot until this worker job or output wake has returned.
-    routing_context_t route = routingcontextSnapshot(&ingress->route);
-    lineDeliverPayloadSnapshot(line, tunnelPrevDownstreamPayload, state->tunnel, packet, &route);
+    lineDeliverPayload(line, tunnelPrevDownstreamPayload, state->tunnel, packet);
 }
 
 static wireguardserver_delivery_t takeOutput(wireguardserver_queue_t *queue)

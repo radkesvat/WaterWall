@@ -7,7 +7,10 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 
 ## Overview
 
-`UdpConnector` is an outbound UDP client node. It manages worker-local UDP sockets, chooses a destination address and port, and forwards datagrams between the previous node and the selected remote peer.
+`UdpConnector` sends whole datagrams for one logical flow per line.
+Each active line owns one private UDP socket per usable address family.
+Packet balancing can send successive datagrams to different servers
+without changing the line's logical destination.
 
 In practice, this node is used at the end of a chain.
 
@@ -66,7 +69,7 @@ array and connect the neighboring nodes shown above.
 
   Choose exactly one style:
   - legacy single-destination fields: `address` and `port`
-  - weighted multi-destination field: `addresses` (the parser also accepts `adresses`)
+  - weighted multi-destination field: `addresses`
 
   Do not mix `addresses` with the top-level `address` / `port` fields.
 
@@ -99,7 +102,8 @@ array and connect the neighboring nodes shown above.
 - `addresses` `(array of objects)`
   Weighted destination list.
 
-  The parser also accepts the alias `adresses`, but `addresses` is the documented spelling.
+  Use one array key. The parser accepts `addresses`, `adresses` or
+  `destinations`. Do not combine a list with top-level `address` or `port`.
 
   Each object must contain:
   - `address`
@@ -108,7 +112,7 @@ array and connect the neighboring nodes shown above.
 
   `address` and `port` inside each element support the same forms as the legacy top-level fields.
 
-  `weight` must be a positive integer.
+  `weight` must be an integer from `1` through `4294967295`.
   By default, each new line chooses exactly one element from the array, with probability proportional to its weight.
 
 ### Optional `settings` Fields
@@ -120,7 +124,7 @@ array and connect the neighboring nodes shown above.
 
   Possible values:
   - `"connection"`: choose one target during upstream `init`; all packets on that WaterWall line keep using that target.
-  - `"packet"`: choose a target for each upstream payload packet before sending it.
+  - `"packet"` prepares all targets at setup and chooses by weight among usable targets for each datagram, including the first.
 
 - `large-send-buffer` `(boolean or positive integer)`
   Sets `SO_SNDBUF` on created UDP sockets.
@@ -139,7 +143,12 @@ array and connect the neighboring nodes shown above.
 
 - `interface` `(string)`
   Restricts the UDP socket to a local network device where supported.
-  On Linux this uses `SO_BINDTODEVICE`. On platforms without device binding, WaterWall falls back to binding the socket to the interface's IPv4 address.
+  WaterWall uses native device binding where available, including
+  `SO_BINDTODEVICE` on Linux. On platforms without device binding, specifying
+  `interface` requires a usable IPv4 address on that interface, even with
+  `source-ip`. Omit `source-ip` or set it to `0.0.0.0` to use the interface's
+  IPv4 address. A specific source address must match it. This fallback
+  cannot open an IPv6 socket. A failed family loses all its targets.
 
 - `source-ip` `(string)`
   Binds the UDP socket to a specific local source IP with an ephemeral source port.
@@ -151,15 +160,14 @@ array and connect the neighboring nodes shown above.
 
 ### DNS behaviour
 
-Resolving a hostname means looking up its IP address before sending a datagram.
-`UdpConnector` first selects its destination from the address and port settings.
-It looks up that destination only if it is an unresolved hostname and local
-resolution is enabled. A literal IP address or an already-resolved destination
-needs no lookup.
-
-The policy applies both at connection setup and when packet balancing later
-selects another destination. Without `dns-behaviour`, local resolution is enabled
-in `native` mode, using the core `dns.domain-strategy` preference.
+The connector looks up unresolved names only during setup. In
+`"connection"` mode it prepares the chosen destination. In `"packet"`
+mode it prepares the whole list before sending anything. Numeric and
+already-resolved addresses need no query. Without `dns-behaviour`,
+local resolution is enabled in `native` mode with the core
+`dns.domain-strategy` preference. A usable target needs a nonzero port
+and a concrete peer address. Wildcard addresses (`0.0.0.0` and `::`) cannot
+identify a replying peer.
 
 Configure this lookup with `settings.dns-behaviour`:
 
@@ -201,9 +209,8 @@ has no default DNS branch; naming this node itself is not allowed.
 
 The disabled form is exactly `"dns-behaviour": {"resolve": false}`. It rejects `mode`, `strategy`, `servers` and `dns-next`. Empty/null/non-object policies, unknown fields and numeric strategies are rejected. Strategy names use the canonical lowercase strings above. `core-settings` chooses address preference only and never changes DNS transport.
 
-With `resolve: false`, destination preparation still runs. Numeric or already-resolved destinations work; unresolved hostnames fail through the normal line/datagram path without an OS/native DNS fallback.
-
-The policy covers Init and later packet-balanced destination lookups. Each request retains its domain, port and effective strategy before mutable routing context can change.
+With `resolve: false`, only numeric or already-resolved targets can
+succeed. Unresolved names are ineligible. There is no native DNS fallback.
 
 See [DomainResolver](../../WaterWall-Docs/docs/02-noderefs/DomainResolver.mdx) for native, direct and protected-chain configuration examples and core option limits. This policy controls lookups owned by this node; it does not configure PTC fake DNS, TunDevice system DNS or every DNS source in the program.
 
@@ -264,24 +271,16 @@ See [DomainResolver](../../WaterWall-Docs/docs/02-noderefs/DomainResolver.mdx) f
 - Paused reads drop inbound datagrams instead of buffering them.
 - Local source ports are connector-managed and must not be used as line
   identifiers.
-- `PacketsToStream` currently bridges self-consistent IPv4 packets and does not
-  copy mutable per-packet routing context onto its normal output line. Use
-  `PacketsToConnection` for per-flow IPv4 TCP/UDP conversion, or a packet-capable
-  UDP adapter when direct packet-line routing semantics are required.
+- `PacketsToStream` carries complete IPv4 packets over a normal line.
+  Use `PacketsToConnection` for per-flow IPv4 TCP/UDP conversion.
 - Downstream `est` is triggered after the local UDP path is ready.
 
-At 1 KiB of retained payload or charge, the connector blocks its input
-and pauses the producer. Later datagrams wait in WaterWall with
-their own routes.
-When the DNS queues empty, input reopens for ordered replay.
-The producer stays paused through replay. A new lookup can renew the hold.
-The private queues accept an exact fit at
-16 MiB of payload and 16 MiB of storage charge, including padding and
-alignment. Even an empty buffer consumes charge.
-All packet-destination DNS queues on a line share this budget. The embedded
-resolver owns application payload queued during initialization. Overflow finishes
-only that association; other associations sharing its socket remain usable. Datagram socket writes retain the existing send/drop policy
-without a retry queue.
+During setup, DomainResolver retains whole datagrams in arrival order
+in a single queue limited to 2 MiB of payload and 2 MiB of storage charge.
+Even an empty buffer consumes charge. It pauses the source only after
+keeping the first datagram. Finish can cancel the queue. After setup
+each send uses one target. A failed send is dropped without retrying
+or picking another target.
 
 ## Implementation details
 
@@ -292,7 +291,7 @@ without a retry queue.
 - Resolves unresolved hostnames when local DNS is enabled.
 - Forwards upstream payload from the previous node to the remote UDP peer.
 - Forwards datagrams received from the remote UDP peer back downstream.
-- Routes received datagrams back to the originating line and drops datagrams from unregistered peers.
+- Drops replies from unknown or unused endpoints.
 - Tracks the UDP line with idle timeouts.
 - Applies optional socket options such as `SO_MARK`, device binding, and source-IP binding when supported by the platform.
 
@@ -303,16 +302,13 @@ need a `next` node.
 
 #### Socket setup
 
-During upstream `init`, `UdpConnector`:
-
-- computes the destination address and port for this line
-- maps `dns-behaviour.strategy` onto the line destination context
-- resolves an unresolved hostname if local DNS is enabled; IP destinations need no lookup
-- prepares worker-local UDP resources for the resolved destination
-- applies the configured buffers, source IP, interface, `fwmark`, and egress pin
-  to any socket it creates
-- starts receive processing as needed and stores independent line state and idle
-  tracking
+1. Prepare the selected targets and resolve their names on the owner worker.
+2. Register the idle timer and open one unconnected socket for each
+   usable family, binding an ephemeral source port. Apply the configured
+   buffers, `interface`, `fwmark`, source IP and egress pin to each socket.
+3. Exclude all targets of a family whose socket fails to start and recompute
+   the weights. If no target survives, close the line without `Est`.
+4. Start receiving and send downstream `Est` once.
 
 Unlike TCP, this tunnel does not perform a connection handshake.
 
@@ -346,17 +342,19 @@ normal later routing decisions.
 
 When `addresses` is used, the same selection rules apply inside each array element.
 In the default `"connection"` balance mode, the connector first picks one destination object by weight, then resolves that chosen object's `address` and `port` for the line.
-In `"packet"` balance mode, the weighted choice happens for every upstream payload packet. A normal line may use both IPv4 and IPv6 destinations. Socket selection and local source-port selection are managed internally.
+In `"packet"` mode each datagram uses a weighted draw over the surviving targets.
 
 #### Domain resolution
 
-The initial destination and lookup strategy survive routing changes until
-the connector establishes its binding or the line closes. A fixed peer
-needs only this initial selection.
+The embedded resolver processes one unresolved name at a time. A slow
+name delays the first send. In connection mode a failed target closes
+the line. In packet mode each failed target stays out for this line's
+lifetime. No target is refreshed in the background. A new line tries
+again.
 
-If local resolution is enabled and the selected address is an unresolved hostname, the internal `DomainResolver` submits asynchronous DNS on the line's worker during upstream `init`. Payloads that arrive before resolution completes are kept in the resolver's bounded pending queue. If the initial lookup fails, the resolver initiates close.
-
-With local resolution enabled, `"packet"` balance mode resolves additional hostnames lazily per destination object on each WaterWall line. The first packet that selects an unresolved domain starts one async DNS request for that destination and packets for that destination wait in a bounded queue. Destination resources are prepared before that queue is flushed; failure drops only the affected destination queue. Static destination contexts are cached, while destinations sourced from mutable line context are rebuilt before use. If mutable context changes while an earlier DNS request for the same destination slot is still pending, the new packet is dropped instead of being queued for the obsolete request. There is no time-based DNS cache and no per-packet DNS request.
+For example, with weights A = 3, B = 5 and C = 1, if B fails, A receives
+three of the four possible draws and C receives one. Draws are independent.
+Several successive datagrams may go to A.
 
 #### Establishment semantics
 
@@ -365,20 +363,22 @@ as flow control permits, before Est or any remote reply.
 
 #### Worker-local socket management
 
-Socket state is worker-local and address-family-aware. Replies are accepted only
-from expected peer endpoints; unknown sources are dropped. Local socket and
-source-port behavior is connector-managed and must not be used as line identity.
-Pause and idle state remain per line.
+Allow one descriptor and ephemeral port per active line, plus one more
+for each line using both IPv4 and IPv6. Check host port and descriptor
+limits, kernel socket buffers and Windows posted read buffers. After
+close, the OS may reuse a local address and port. A late reply from the
+same remote endpoint then cannot be distinguished by UDP addressing.
 
 #### Data flow direction
 
 - Previous node to remote peer: upstream payload -> UDP send
 - Remote peer to previous node: UDP receive -> downstream payload
 
-In both balance modes, received datagrams are accepted only from registered
-peers and routed to the originating line. If the owner requests the sender,
-each reply carries the IP address and port of the responding peer, including
-on fixed and pinned lines.
+Accept a reply only from an endpoint this line has successfully sent to
+on that socket, matching family, IP address, port and IPv6 scope. A delayed
+reply from any used endpoint is valid. An unused candidate cannot send
+an unsolicited reply. A SOCKS5 reply identifies the original requested
+address and port, even when servers answer out of order.
 
 #### Pause behavior
 
@@ -388,24 +388,23 @@ for that line wait in a bounded local receive queue.
 The connector checks the current hold on each arrival and before
 forwarding a queued datagram. An active hold drops the new arrival and any
 datagrams still in this line's local receive queue. A hold that clears
-between checks leaves that queue intact. Other lines on the socket keep
-receiving.
+between checks leaves that queue intact. Other lines keep receiving.
 
 #### Idle timeout behavior
 
 Each association starts with a 30-second timeout. A complete accepted
-reply or successful send extends it to 300 seconds from activity. A
-valid empty datagram counts. A paused receive, a failed socket send or
-a datagram waiting for DNS cannot refresh it. Expiry closes that line
-and can abort a blocked exchange. Other peers on the shared socket
-retain their own deadlines.
-If worker shutdown prevents registration of the first idle entry, the
-line closes before acquiring a socket binding.
+reply or successful send extends it to 300 seconds from activity. A valid
+empty datagram counts. A paused or rejected receive and a failed send
+cannot refresh it. Expiry closes only this line and can abort a blocked
+exchange. If the first idle registration fails, the line closes before
+opening any sockets.
 
 #### Random destination port selection
 
-If `port` uses `random(x,y)` with `"connection"` balance mode, the destination port is chosen once during line initialization. After that, the line keeps using that selected port for its lifetime.
-With `"packet"` balance mode, a `random(x,y)` port is selected when that destination object is first materialized on the line, then reused for later packets that choose the same destination object.
+Read all address and port selectors from the same line context at setup.
+For a static UdpListener, `src_context->port` is the listener port.
+The client's actual port is separate. Choose each selected `random(x,y)`
+port once per entry per line.
 
 ### Node Metadata
 
@@ -425,11 +424,8 @@ Source-backed metadata:
 
 UDP receives remain ordinary buffers. On an eligible Linux chain, UDP sends accept ordinary data or a real prefix plus a private-pipe body as one datagram to its explicit destination, including empty datagrams. Supported layouts use pipe-to-socket splice. Highly fragmented pipes, or failure to establish a safe fragment bound before sending, use a complete ordinary fallback before socket assembly. Oversized datagrams are rejected without splitting.
 
-Pressure before assembly retains the existing drop policy, without a UDP retry queue. An incomplete splice or failed commit after priming retires only the affected socket; its associated normal lines close through their owners. Shared-socket peers can therefore close together. No truncated remainder is retried, and unrelated sockets remain active. Ordinary sends retain their existing error policy.
+Pressure before assembly drops the datagram. A failed splice or commit
+after priming retires this line and closes its sockets. Other lines
+continue. No suffix is sent separately and no UDP retry is queued.
 
 The flag does not bypass platform support, `misc.splice`, packet exclusion, or support from every node in the finalized chain, including all branches and private helpers. No end-to-end zero-copy or measured performance gain is promised.
-
-Socket retirement detaches all affected bindings and discards their
-pending datagrams before notifying any owner. A late DNS answer cannot
-send them through a replacement socket. If a source finishes its own
-line first, it receives no Finish in reply.

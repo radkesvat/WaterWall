@@ -42,15 +42,13 @@ void smugglesnitrickSetFlowPassthrough(tunnel_t *t, uint32_t src_addr, uint32_t 
     discard dst_port;
 }
 
-static uint16_t captured_ports[kCapturedCapacity];
-
 static void capturePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     discard t;
 
     require(captured_count < kCapturedCapacity, "delay-barrier capture overflow");
     require(sbufGetLength(buf) >= 1U, "delay-barrier packet became empty");
-    captured_ports[captured_count] = l->routing_context.peer_source_port;
+    require(lineIsOnCurrentWorker(l), "delayed packet replayed on another worker");
     captured_ids[captured_count++] = *(const uint8_t *) sbufGetRawPtr(buf);
     sbufDestroy(buf);
 }
@@ -225,28 +223,21 @@ static void testKind(ipmanipulator_delay_barrier_kind_e kind)
     sbufDestroy(mixed_outputs[1].buf);
     generation = barrier->generation;
 
-    line->routing_context.peer_source_port = 3001;
     require(ipmanipulatorDelayBarrierTryEnqueue(t, kind, barrier, line, makePacket(1), false, &needs_schedule) &&
                 needs_schedule,
             "first FIFO packet did not arm the one release action");
-    line->routing_context.peer_source_port = 3002;
     require(ipmanipulatorDelayBarrierTryEnqueue(t, kind, barrier, line, makePacket(2), false, &needs_schedule) &&
                 ! needs_schedule,
             "second FIFO packet armed a duplicate release action");
-    line->routing_context.peer_source_port = 3003;
     require(ipmanipulatorDelayBarrierTryEnqueue(t, kind, barrier, line, makePacket(3), true, &needs_schedule),
             "terminal FIFO packet was not retained");
     ipmanipulatorFlowShardUnlock(shard);
 
     captured_count = 0;
-    line->routing_context.peer_source_port = 3004;
     ipmanipulatorDelayBarrierTestSetNow(100);
     ipmanipulatorDelayBarrierTestFire(t, &key, kind, generation);
     require(captured_count == 3 && captured_ids[0] == 1 && captured_ids[1] == 2 && captured_ids[2] == 3,
             "deadline release did not preserve FIFO/terminal order");
-    require(captured_ports[0] == 3001 && captured_ports[1] == 3002 && captured_ports[2] == 3003 &&
-                line->routing_context.peer_source_port == 3004,
-            "FIFO discarded a per-packet route");
     require(ipmanipulatorFlowTableCount(tableForKind(state, kind)) == 0,
             "terminal FIFO release did not remove the flow");
     require(atomicLoadU32Relaxed(&line->allocation_refs) == 1, "deadline release leaked retained line references");

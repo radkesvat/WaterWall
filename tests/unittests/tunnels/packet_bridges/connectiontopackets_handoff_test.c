@@ -28,7 +28,6 @@ static uint32_t     expected_output_length = 64;
 static void        *observed_budget;
 static unsigned     budget_frees;
 static bool         real_input;
-static uint16_t     expected_route;
 
 void __real_memoryFree(void *ptr);
 void __wrap_memoryFree(void *ptr);
@@ -139,10 +138,6 @@ static void packetOutput(tunnel_t *t, line_t *line, sbuf_t *buf)
                "queued packet lost the onward chain's padding");
     twfRequire(memcmp(sbufGetRawPtr(buf), expected_output_bytes, expected_output_length) == 0,
                "queued packet did not preserve its detached bytes");
-    twfRequire(line->routing_context.peer_source_port == expected_route, "CTP used a later packet route");
-    if (expected_route != 0)
-        twfRequire(stringCompare(lineGetDestinationAddressContext(line)->domain, "owner.test") == 0,
-                   "CTP lost a posted packet's domain");
     expected_output_buffer = NULL;
     ++output_deliveries;
     lineReuseBuffer(line, buf);
@@ -413,12 +408,11 @@ int main(void)
     tunnel_t *next = tunnelCreate(NULL, 0, 0);
     twfRequire(t != NULL && next != NULL, "handoff tunnel creation failed");
     tunnelBind(t, next);
-    next->fnPayloadU            = packetOutput;
-    t->fnPayloadD               = ctpTunnelDownstreamPayload;
-    tunnel_t       *path[]      = {t, next};
-    tunnel_chain_t *chain       = twfChainCreate(path, 2, true);
-    line_t         *packet_line = tunnelchainGetWorkerPacketLine(chain, 0);
-    ctp_tstate_t *state = tunnelGetState(t);
+    next->fnPayloadU       = packetOutput;
+    t->fnPayloadD          = ctpTunnelDownstreamPayload;
+    tunnel_t       *path[] = {t, next};
+    tunnel_chain_t *chain  = twfChainCreate(path, 2, true);
+    ctp_tstate_t   *state  = tunnelGetState(t);
     atomic_init(&state->stopping, false);
     quiescenceGateInit(&state->next_gate);
     twfRequire(quiescenceGateOpen(&state->next_gate), "next gate did not open");
@@ -436,10 +430,17 @@ int main(void)
     state->handoff_budget    = ctpHandoffBudgetCreate(emit_charge, 4);
     twfRequire(state->handoff_budget != NULL, "handoff budget creation failed");
     uint8_t bytes[64] = {0x45};
+    bytes[8]          = 64;
     bytes[9]          = IP_PROTO_UDP;
     PUT_BE16(bytes + 2, sizeof(bytes));
+    PUT_BE32(bytes + 12, 0x0a000001U);
+    PUT_BE32(bytes + 16, 0xc0000201U);
+    PUT_BE16(bytes + 20, 4100);
+    PUT_BE16(bytes + 22, 4200);
+    PUT_BE16(bytes + 24, sizeof(bytes) - IP_HLEN);
     for (unsigned i = 28; i < sizeof(bytes); ++i)
         bytes[i] = (uint8_t) i;
+    twfRequire(calcFullPacketChecksum(bytes, sizeof(bytes)), "UDP checksum construction");
     memoryCopy(expected_output_bytes, bytes, sizeof(bytes));
     uint8_t           queued_packet_bytes[16] = {0xA5};
     struct pbuf       next_packet             = {.payload = queued_packet_bytes, .len = 16, .tot_len = 16, .ref = 1};
@@ -458,10 +459,7 @@ int main(void)
                "output exceeded byte budget");
     wwLwipEngineLeave(engine, previous);
     memorySet(bytes, 0xA5, sizeof(bytes));
-    packet_line->routing_context.peer_source_port = 4100;
     settle(&env.worker, false);
-    twfRequire(packet_line->routing_context.peer_source_port == 4100, "CTP failed to restore the packet route");
-    packet_line->routing_context.peer_source_port = 0;
     memoryCopy(bytes, expected_output_bytes, sizeof(bytes));
     twfRequire(output_deliveries == 1, "accepted output did not deliver");
     requireEmpty(state->handoff_budget);
@@ -490,34 +488,29 @@ int main(void)
     refuse_queue = false;
     ctpHandoffBudgetDetach(state->handoff_budget);
 
-    state->handoff_budget = ctpHandoffBudgetCreate(4096, 2);
-    for (unsigned mode = 0; mode < 3; ++mode)
+    // Two packets with different UDP endpoints can share one packet worker.
+    // Reuse the pbuf before either posted callback runs.
+    state->handoff_budget = ctpHandoffBudgetCreate(2 * emit_charge, 2);
+    twfRequire(wwLwipEngineEnter(engine, &previous), "paired output engine entry");
+    for (unsigned i = 0; i < 2; ++i)
     {
-        char name[]                                   = "owner.test";
-        packet_line->routing_context.peer_source_port = expected_route = 4201;
-        addresscontextDomainSetConstMem(lineGetDestinationAddressContext(packet_line), name, sizeof(name) - 1);
-        refuse_queue = mode == 2;
-        twfRequire(wwLwipEngineEnter(engine, &previous), "routed output engine entry");
-        twfRequire(ctpNetifOutput(&ctx.netif, &p, NULL) == (refuse_queue ? ERR_MEM : ERR_OK),
-                   "routed output admission");
-        wwLwipEngineLeave(engine, previous);
-        if (! refuse_queue)
-        {
-            expected_output_buffer = queued[0].args[1];
-            twfRequire(state->handoff_budget->bytes >=
-                           emit_charge + routingcontextSnapshotCharge(&packet_line->routing_context),
-                       "CTP omitted the retained route from handoff charge");
-            packet_line->routing_context.peer_source_port = 4202;
-            name[0]                                       = 'X';
-            settle(&env.worker, mode == 1);
-            twfRequire(packet_line->routing_context.peer_source_port == 4202, "CTP did not restore its live route");
-            expected_output_buffer = NULL;
-        }
-        requireEmpty(state->handoff_budget);
-        routingcontextReset(&packet_line->routing_context);
+        PUT_BE16(bytes + 22, 4201 + i);
+        twfRequire(calcFullPacketChecksum(bytes, sizeof(bytes)), "paired UDP checksum");
+        twfRequire(ctpNetifOutput(&ctx.netif, &p, NULL) == ERR_OK, "paired output admission");
     }
-    expected_route = 0;
-    refuse_queue   = false;
+    wwLwipEngineLeave(engine, previous);
+    memorySet(bytes, 0xA5, sizeof(bytes));
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        twfRequire(queued_count == 2 - i && state->handoff_budget->bytes == (2 - i) * emit_charge,
+                   "queued CTP output was charged beyond its detached buffer");
+        PUT_BE16(expected_output_bytes + 22, 4201 + i);
+        twfRequire(calcFullPacketChecksum(expected_output_bytes, sizeof(bytes)), "paired UDP expectation");
+        expected_output_buffer = queued[0].args[1];
+        settle(&env.worker, false);
+    }
+    twfRequire(output_deliveries == 3, "paired output missed a packet");
+    requireEmpty(state->handoff_budget);
     ctpHandoffBudgetDetach(state->handoff_budget);
 
     /* Detached buffers stay close to packet size, independently of pool tiers. */

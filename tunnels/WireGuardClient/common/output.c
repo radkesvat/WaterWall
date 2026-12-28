@@ -1,4 +1,3 @@
-#include "routed_payload.h"
 #include "structure.h"
 
 static bool canTransmit(void *context, wireguard_peer_t *peer)
@@ -30,7 +29,7 @@ static void deliverInner(void *context, sbuf_t *packet, wireguard_peer_t *peer)
 
     wireguardclient_tstate_t *state = context;
     line_t                   *line  = tunnelchainGetWorkerPacketLine(state->tunnel->chain, 0);
-    lineDeliverPayloadSnapshot(line, tunnelPrevDownstreamPayload, state->tunnel, packet, NULL);
+    lineDeliverPayload(line, tunnelPrevDownstreamPayload, state->tunnel, packet);
 }
 
 static void keyUnavailable(void *context, sbuf_t *packet, wireguard_peer_t *peer)

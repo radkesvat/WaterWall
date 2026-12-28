@@ -184,7 +184,7 @@ bool muxSendParentOutput(tunnel_t *t, line_t *carrier, sbuf_t *buf, mux_line_t *
     if (! muxOutputFits(muxOutputCharge(output),
                         sbufGetQueueCharge(buf),
                         1,
-                        tunnelPayloadRecordCharge(t, carrier, output->upstream),
+                        tunnelQueuedEventSize(),
                         state->limits->parent_write_limit))
     {
         LOGE("Mux: carrier cannot admit a required frame (charge=%zu limit=%u)",

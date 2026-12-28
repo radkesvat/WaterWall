@@ -9,8 +9,7 @@ bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls)
     ptc_tstate_t *state = tunnelGetState(t);
     if (state->source_epoch != NULL &&
         UNLIKELY(ls->source_epoch == 0 ||
-                 state->source_epoch(state->source_epoch_context, &lineGetSourceAddressContext(l)->ip_address) !=
-                     ls->source_epoch))
+                 state->source_epoch(state->source_epoch_context, &ls->peer_addr) != ls->source_epoch))
     {
         ptcCloseLineForStop(t, l);
         return false;
@@ -79,7 +78,7 @@ void ptcRetryRead(tunnel_t *t, line_t *l)
 static void ptcSubmitHeldDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     buffer_pool_t *pool = lineGetBufferPool(l);
-    // Validate the source epoch against this packet's restored route.
+    // The source may have been revoked while this datagram waited.
     if (ptcEnsureNextInit(t, l, lineGetState(l, t)))
         tunnelNextUpstreamPayload(t, l, buf);
     else

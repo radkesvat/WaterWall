@@ -72,16 +72,14 @@ typedef struct streamtopackets_tstate_s
 
 typedef struct streamtopackets_writer_s
 {
-    buffer_queue_t         pending;
-    buffer_budget_t        budget;
-    wloop_deferred_t       wake;
-    tunnel_t              *owner;
-    line_t                *carrier;
-    routing_context_t     *route;
+    buffer_queue_t   pending;
+    buffer_budget_t  budget;
+    wloop_deferred_t wake;
+    tunnel_t        *owner;
+    line_t          *carrier;
 } streamtopackets_writer_t;
 
-/* Delayed returns and Pongs need a fresh generation check at handoff.
- * Keep the original packet and route in their respective owners. */
+/* Delayed returns and Pongs need a fresh generation check at handoff. */
 static inline bool streamtopacketsWritePending(tunnel_t *t, line_t *l)
 {
     return tunnelPayloadPending(l, false) || tunnelNeighborPayloadBlocked(t, l, false);

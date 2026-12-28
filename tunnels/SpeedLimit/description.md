@@ -263,8 +263,8 @@ the packet size (`sample_payload_bytes`) and maximum bucket credit (`max_credit_
 Waiting longer cannot make the packet fit. If the queue is full, only the arriving
 packet is dropped. If its drain timer fails, the affected direction discards its
 queue and releases its local pause. The worker packet line and the opposite queue
-remain available. The retained charge includes the saved routing information
-for each waiting packet. Packet Finish discards both queues, forwards in its
+remain available. Waiting packets retain their bytes and checksum requests.
+Packet Finish discards both queues, forwards in its
 received direction and preserves the worker packet line.
 
 In stream `pause` mode, orderly `Finish` submits accepted bytes to

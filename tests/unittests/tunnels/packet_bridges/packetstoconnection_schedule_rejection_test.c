@@ -537,46 +537,46 @@ static void caseUdpInitFeedback(void)
 static void establishOpenedService(tunnel_t *t, line_t *line)
 {
     twfNextInit(t, line);
+    // A later hop can replace shared line metadata while preparing its next hop.
+    twfRequire(addresscontextSetIpAddress(lineGetSourceAddressContext(line), "10.38.0.2"), "source rewrite failed");
     tunnelPrevDownstreamEst(t, line);
 }
 
 static uint64_t serviceEpoch(void *context, const ip_addr_t *source)
 {
-    discard              source;
     const ptc_fixture_t *f = context;
+    ip_addr_t            peer;
+    twfRequire(ipaddr_aton("10.37.0.1", &peer) && ipAddrCmp(source, &peer),
+               "authorization used a later hop's source instead of the original flow");
     // Two accepted writes retire the original private source scope.
     return f->trace.next_payload < 2 ? 1 : 2;
 }
 
-static void receiveRoutedDatagram(tunnel_t *t, line_t *line, sbuf_t *buf)
+static void receiveHeldDatagram(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
-    const unsigned           index  = twfTrace(t)->next_payload;
-    const address_context_t *source = lineGetSourceAddressContext(line);
-    twfRequire(index < 2 && line->routing_context.peer_source_port == 9000 + index && source->domain != NULL &&
-                   ! source->domain_constant && source->domain[0] == (char) ('a' + index),
-               "PTC reused a later UDP route or dispatched a retired source");
+    const unsigned index = twfTrace(t)->next_payload;
+    twfRequire(index < 2 && sbufGetLength(buf) == index && (index == 0 || sbufGetRawPtr(buf)[0] == 1),
+               "PTC reordered UDP datagrams or dispatched a retired source");
     twfNextPayload(t, line, buf);
 }
 
-static void queueRoutedDatagrams(wevent_t *event)
+static void queueHeldDatagrams(wevent_t *event)
 {
     ptc_fixture_t *f = weventGetUserdata(event);
     ptcOpenLineTask(f->ptc, f->line);
-    char name[] = "a.test";
     for (unsigned i = 0; i < 3; ++i)
     {
-        f->line->routing_context.peer_source_port = 9000 + i;
-        addresscontextDomainSetConstMem(lineGetSourceAddressContext(f->line), name, sizeof(name) - 1);
-        ptcDeliverPayloadTask(f->ptc, f->line, bufferpoolGetSmallBuffer(f->env.pool));
-        routingcontextReset(&f->line->routing_context);
-        ++name[0];
+        sbuf_t *buf = bufferpoolGetSmallBuffer(f->env.pool);
+        sbufSetLength(buf, i);
+        memorySet(sbufGetMutablePtr(buf), (int) i, i);
+        ptcDeliverPayloadTask(f->ptc, f->line, buf);
     }
     twfRequire(f->trace.next_payload == 0, "queued service replies did not hold UDP delivery");
 }
 
-static void caseUdpHeldRoutes(void)
+static void caseUdpHeldEpoch(void)
 {
-    twfSetCase("PTC restores each held UDP route and rechecks the source epoch on release");
+    twfSetCase("PTC checks the original flow's source epoch on each held datagram");
     ptc_fixture_t f;
     ptcFixtureSetup(&f);
     ptc_tstate_t *state         = tunnelGetState(f.ptc);
@@ -584,16 +584,20 @@ static void caseUdpHeldRoutes(void)
     state->source_epoch         = serviceEpoch;
     state->source_epoch_context = &f;
     f.next->fnInitU             = establishOpenedService;
-    f.next->fnPayloadU          = receiveRoutedDatagram;
+    f.next->fnPayloadU          = receiveHeldDatagram;
     f.ptc->fnEstD               = ptcTunnelDownstreamEst;
     ptc_lstate_t *ls            = lineGetState(f.line, f.ptc);
     enterEngine();
     ptcLinestateInitialize(ls, f.ptc, f.line, kPtcLineKindUdp, NULL);
+    twfRequire(ipaddr_aton("10.37.0.1", &ls->peer_addr), "invalid UDP peer");
+    addresscontextSetIpPortProtocol(lineGetSourceAddressContext(f.line), &ls->peer_addr, 9000, IP_PROTO_UDP);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_UDP);
     ls->source_epoch = 1;
     leaveEngine();
     lineRef(f.line);
-    wevent_t event = {.cb = queueRoutedDatagrams, .userdata = &f};
-    twfRequire(wloopPostEvent(f.env.loop, &event) && wloopProcessEvents(f.env.loop, 0) >= 0, "UDP route wake failed");
+    wevent_t event = {.cb = queueHeldDatagrams, .userdata = &f};
+    twfRequire(wloopPostEvent(f.env.loop, &event) && wloopProcessEvents(f.env.loop, 0) >= 0,
+               "UDP delivery wake failed");
     twfRequire(f.trace.next_payload == 2 && ! f.trace.next_finish && ! lineIsAlive(f.line),
                "stale UDP epoch did not abort the service");
     twfReleaseObservedLine(f.line);
@@ -854,7 +858,6 @@ static bool                         output_probe, output_refuse, output_inline;
 static unsigned                     output_messages, output_deliveries, output_allocations;
 static sbuf_t                      *output_buffer;
 static void                        *output_metadata;
-static bool                         output_routed;
 static WorkerMessageCallback        output_callback;
 static WorkerMessageCleanupCallback output_cleanup;
 static uint8_t                      output_bytes[257];
@@ -945,6 +948,11 @@ static void caseScopeRetirement(bool cancel)
         twfRequire(
             addresscontextSetIpAddress(lineGetSourceAddressContext(lines[i]), i == 3 ? "10.38.0.1" : "10.37.0.1"),
             "invalid service source address");
+        ptc_lstate_t *ls = lineGetState(lines[i], f.ptc);
+        ls->peer_addr    = lineGetSourceAddressContext(lines[i])->ip_address;
+        twfRequire(
+            addresscontextSetIpAddress(lineGetSourceAddressContext(lines[i]), i == 3 ? "10.37.0.2" : "10.38.0.2"),
+            "source rewrite failed");
     }
     // One flow already owes a FIN behind a blocked write. Two others
     // are still in the owner inventory when its source is withdrawn.
@@ -994,11 +1002,6 @@ static void outputSink(tunnel_t *t, line_t *line, sbuf_t *buffer)
                    memoryEqual(sbufGetRawPtr(buffer), output_bytes, sizeof(output_bytes)),
                "pbuf bytes changed");
     twfRequire(sbufGetHeadroom(buffer) >= 96, "packet output lost chain padding");
-    twfRequire(line->routing_context.peer_source_port == (output_routed ? 3021 : 0),
-               "queued PTC packet used a later live route");
-    if (output_routed)
-        twfRequire(stringCompare(lineGetSourceAddressContext(line)->domain, "owner.test") == 0,
-                   "queued PTC route lost its borrowed name");
     ++output_deliveries;
     lineReuseBuffer(line, buffer);
 }
@@ -1023,11 +1026,12 @@ static void queuePacketFeedback(tunnel_t *t, line_t *packet_line)
 
 static uint64_t testEpoch(void *context, const ip_addr_t *source)
 {
-    discard source;
+    twfRequire(ipAddrIsV4(source) && memoryEqual(&source->u_addr.ip4.addr, output_bytes + 16, 4),
+               "scoped output looked up the wrong packet destination");
     return *(const uint64_t *) context;
 }
 
-static void casePacketOutput(bool certified, unsigned settlement, bool chained, bool routed)
+static void casePacketOutput(bool certified, unsigned settlement, bool chained, bool scoped)
 {
     twfSetCase("PTC final output sbuf and certified inline dispatch");
     ptc_fixture_t fixture;
@@ -1067,16 +1071,31 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
     ptc_tstate_t              *state    = tunnelGetState(fixture.ptc);
     uint64_t                   epoch    = 5;
     interface_route_context_t *routes[] = {&route};
-    const bool                 scoped   = settlement >= 5;
+    const bool                 delayed  = settlement >= 5;
     if (scoped)
     {
         state->source_epoch         = testEpoch;
         state->source_epoch_context = &epoch;
         state->routes_v4            = routes;
         state->route_worker_count   = 1;
-        output_bytes[0]             = 0x45;
-        sink->fnPacketPauseD        = absorbControl;
-        fixture.ptc->fnInitU        = queuePacketFeedback;
+        // The chained pbuf splits the destination across two spans. The
+        // epoch lookup must use this datagram's complete destination.
+        memoryZero(output_bytes, IP_HLEN);
+        output_bytes[0] = 0x45;
+        PUT_BE16(output_bytes + 2, sizeof(output_bytes));
+        output_bytes[8] = 64;
+        output_bytes[9] = IP_PROTO_UDP;
+        PUT_BE32(output_bytes + 12, 0xc0000201U);
+        PUT_BE32(output_bytes + 16, 0x0a250001U + settlement);
+        PUT_BE16(output_bytes + 20, 53);
+        PUT_BE16(output_bytes + 22, 9000);
+        PUT_BE16(output_bytes + 24, sizeof(output_bytes) - IP_HLEN);
+        twfRequire(calcFullPacketChecksum(output_bytes, sizeof(output_bytes)), "invalid scoped UDP output");
+    }
+    if (delayed)
+    {
+        sink->fnPacketPauseD = absorbControl;
+        fixture.ptc->fnInitU = queuePacketFeedback;
         tunnelNextUpstreamInit(sink, fixture.packet_line);
         twfRequire(lineRunnableEventCount(fixture.packet_line) != 0, "missing backlog before scoped dispatch");
     }
@@ -1094,14 +1113,7 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
     output_messages = output_deliveries = output_allocations = 0;
     output_inline                                            = certified;
     output_refuse                                            = settlement == 1;
-    output_routed                                            = routed;
-    char name[]                                              = "owner.test";
-    if (routed)
-    {
-        fixture.packet_line->routing_context.peer_source_port = 3021;
-        addresscontextDomainSetConstMem(lineGetSourceAddressContext(fixture.packet_line), name, sizeof(name) - 1);
-    }
-    output_probe = true;
+    output_probe                                             = true;
     enterEngine();
     if (chained && ! certified && settlement == 0)
     {
@@ -1120,13 +1132,12 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
     leaveEngine();
     output_probe = false;
     twfRequire(result == (output_refuse && ! certified ? ERR_MEM : ERR_OK), "packet output result");
-    twfRequire((routed || scoped || output_allocations == 0) && g_twf_buffers.total_acquired == 1,
+    twfRequire((scoped || output_allocations == 0) && g_twf_buffers.total_acquired == 1,
                "output retained an intermediate packet allocation");
-    fixture.packet_line->routing_context.peer_source_port = 3999;
-    name[0]                                               = 'X';
     twfRequire(output_messages == (certified ? 0 : 1), "wrong output message count");
     if (! certified && ! output_refuse)
     {
+        twfRequire((output_metadata != NULL) == scoped, "only epoch-checked packets need a delivery record");
         if (settlement == 2 || settlement == 3)
         {
             if (settlement == 3)
@@ -1144,7 +1155,7 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
             if (settlement == 4)
                 quiescenceGateClose(&((ptc_tstate_t *) tunnelGetState(fixture.ptc))->output_gate);
             output_callback(&fixture.env.worker, fixture.ptc, output_buffer, output_metadata);
-            if (scoped)
+            if (delayed)
             {
                 twfRequire(output_deliveries == 0 && route.output_count == 1 && route.output_charge != 0,
                            "a tagged output entered the busy dispatcher unchecked");
@@ -1158,8 +1169,6 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
                                route.output_charge == 0,
                            "tagged output did not settle on its owner worker");
             }
-            twfRequire(fixture.packet_line->routing_context.peer_source_port == 3999,
-                       "PTC output leaked the temporary route");
         }
     }
     twfRequire(output_deliveries == ((certified || settlement == 0 || settlement == 5) ? 1 : 0),
@@ -1186,7 +1195,8 @@ int main(void)
         casePacketOutput(true, 0, chained, false);
         for (unsigned settlement = 0; settlement < 8; ++settlement)
         {
-            casePacketOutput(false, settlement, chained, false);
+            if (settlement < 5)
+                casePacketOutput(false, settlement, chained, false);
             casePacketOutput(false, settlement, chained, true);
         }
     }
@@ -1198,7 +1208,7 @@ int main(void)
     caseResumeWaitsForDeliveryHeadroom(false);
     caseResumeWaitsForDeliveryHeadroom(true);
     caseUdpInitFeedback();
-    caseUdpHeldRoutes();
+    caseUdpHeldEpoch();
     caseScopeRetirement(false);
     caseScopeRetirement(true);
     for (unsigned mode = 0; mode < 4; ++mode)

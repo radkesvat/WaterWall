@@ -28,11 +28,10 @@ typedef struct tunnel_dispatch_frame_s
     line_t                         *line;
     tunnel_t                       *target;
     tunnel_flow_kind_t              kind;
-    bool                            upstream, transparent, cleaning, snapshot;
-    bool                 callback; // A protected progress hook or external completion has no incoming direction.
-    uint16_t             notified[2];
-    bool                 finishing, deferred, complete_on_return;
-    TunnelRouteReconcile reconcile;
+    bool                            upstream, transparent, cleaning;
+    bool     callback; // A protected progress hook or external completion has no incoming direction.
+    uint16_t notified[2];
+    bool     finishing, deferred, complete_on_return;
 } tunnel_dispatch_frame_t;
 
 typedef struct tunnel_dispatch_entry_s
@@ -48,9 +47,7 @@ typedef struct tunnel_dispatch_entry_s
     uint64_t                  sequence, time_ms;
     tunnel_flow_kind_t        kind;
     slot_transition_t         transition;
-    bool                      upstream, packet_reply, has_route, capacity_wait, release_line;
-    TunnelRouteReconcile      reconcile;
-    routing_context_t         route[];
+    bool                      upstream, packet_reply, capacity_wait, release_line;
 } tunnel_dispatch_entry_t;
 
 /* An input orders Payloads and a possible final Finish. A gate can
@@ -156,7 +153,7 @@ void                     dispatchUpdateInput(line_t *line, tunnel_t *t, bool ups
 void                     dispatchNotify(line_t *line, bool upstream);
 void                     dispatchSetInputGate(line_t *line, tunnel_t *t, bool upstream, uint8_t mask, bool block);
 tunnel_dispatch_entry_t *dispatchFirstEvent(line_t *line);
-tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event, bool snapshot);
+tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event);
 void                     dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry);
 void                     dispatchReleaseBindings(line_t *line);
 

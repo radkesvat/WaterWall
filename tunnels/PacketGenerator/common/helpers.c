@@ -13,11 +13,6 @@ static uint32_t packetgeneratorMix32(uint32_t value)
     return value;
 }
 
-static bool packetgeneratorProtocolUsesPorts(uint8_t protocol)
-{
-    return protocol == IP_PROTO_TCP || protocol == IP_PROTO_UDP;
-}
-
 static uint8_t packetgeneratorGetSingleProtocolNumber(const packetgenerator_tstate_t *state)
 {
     switch (state->protocol_mode)
@@ -76,11 +71,7 @@ static void packetgeneratorResolveSourceAddress(const packetgenerator_tstate_t *
 static uint16_t packetgeneratorSelectSourcePort(const packetgenerator_tstate_t *state, uint32_t src_addr_host,
                                                 uint8_t protocol)
 {
-    if (! packetgeneratorProtocolUsesPorts(protocol))
-    {
-        return 0;
-    }
-
+    assert(protocol == IP_PROTO_TCP || protocol == IP_PROTO_UDP);
     if (! state->src_port_random)
     {
         return state->src_port;
@@ -251,13 +242,10 @@ static uint32_t packetgeneratorGlobalDeadlineMs(const packetgenerator_tstate_t *
 }
 
 static void packetgeneratorResolvePacketView(const packetgenerator_tstate_t *state, uint64_t packet_index,
-                                             const uint8_t **packet_ptr_out, uint16_t *packet_len_out,
-                                             uint32_t *src_addr_network_out, uint32_t *src_addr_host_out,
-                                             uint8_t *protocol_out)
+                                             const uint8_t **packet_ptr_out, uint16_t *packet_len_out)
 {
     uint64_t source_index;
     size_t   offset;
-    uint8_t  protocol;
     uint16_t packet_len;
 
     if (state->protocol_mode == kPacketGeneratorProtocolAll)
@@ -269,7 +257,6 @@ static void packetgeneratorResolvePacketView(const packetgenerator_tstate_t *sta
         const uint32_t protocol_index      = (uint32_t) (source_repeat_index % kPacketGeneratorProtocolsPerSource);
 
         source_index = packet_index / packets_per_source;
-        protocol     = (uint8_t) protocol_index;
         packet_len   = state->protocol_lengths[protocol_index];
         offset       = ((size_t) source_index * state->bytes_per_source) +
                  ((size_t) repeat_index * state->bytes_per_source_repeat) + state->protocol_offsets[protocol_index];
@@ -281,48 +268,13 @@ static void packetgeneratorResolvePacketView(const packetgenerator_tstate_t *sta
         const uint32_t repeat_index        = (uint32_t) source_repeat_index;
 
         source_index = packet_index / packets_per_source;
-        protocol     = packetgeneratorGetSingleProtocolNumber(state);
         packet_len   = state->fixed_packet_length;
         offset       = ((size_t) source_index * state->bytes_per_source) +
                  ((size_t) repeat_index * state->bytes_per_source_repeat);
     }
 
-    uint32_t src_addr_host    = 0;
-    uint32_t src_addr_network = 0;
-
-    packetgeneratorResolveSourceAddress(state, source_index, &src_addr_host, &src_addr_network);
-
-    *packet_ptr_out       = state->packet_bytes + offset;
-    *packet_len_out       = packet_len;
-    *src_addr_network_out = src_addr_network;
-    *src_addr_host_out    = src_addr_host;
-    *protocol_out         = protocol;
-}
-
-static void packetgeneratorApplyRoutingContext(const packetgenerator_tstate_t *state, line_t *l,
-                                               uint32_t src_addr_network, uint32_t src_addr_host, uint8_t protocol)
-{
-    routing_context_t *route     = lineGetRoutingContext(l);
-    ip_addr_t          src_ip    = {.type = IPADDR_TYPE_V4};
-    ip_addr_t          dest_ip   = {.type = IPADDR_TYPE_V4};
-    const uint16_t     src_port  = packetgeneratorSelectSourcePort(state, src_addr_host, protocol);
-    const uint16_t     dest_port = packetgeneratorProtocolUsesPorts(protocol) ? state->dest_port : 0;
-
-    src_ip.u_addr.ip4.addr  = src_addr_network;
-    dest_ip.u_addr.ip4.addr = state->dest_addr_network;
-
-    route->local_listener_port = 0;
-    route->peer_source_port    = 0;
-
-    if (protocol == IP_PROTO_TCP || protocol == IP_PROTO_UDP || protocol == IP_PROTO_ICMP)
-    {
-        addresscontextSetIpPortProtocol(&route->src_ctx, &src_ip, src_port, protocol);
-        addresscontextSetIpPortProtocol(&route->dest_ctx, &dest_ip, dest_port, protocol);
-        return;
-    }
-
-    addresscontextSetIpPortProtocol(&route->src_ctx, &src_ip, 0, IP_PROTO_PACKET);
-    addresscontextSetIpPortProtocol(&route->dest_ctx, &dest_ip, 0, IP_PROTO_PACKET);
+    *packet_ptr_out = state->packet_bytes + offset;
+    *packet_len_out = packet_len;
 }
 
 static sbuf_t *packetgeneratorAllocPacketBuffer(line_t *l, uint16_t packet_len)
@@ -499,9 +451,6 @@ static void packetgeneratorSendReadyPackets(void *userdata)
         const uint32_t current_deadline_ms = packetgeneratorGlobalDeadlineMs(state, current_index);
         const uint8_t *packet_ptr          = NULL;
         uint16_t       packet_len          = 0;
-        uint32_t       src_addr_network    = 0;
-        uint32_t       src_addr_host       = 0;
-        uint8_t        protocol            = 0;
 
         // Both "waiting" and "shutdown requested" must stop this loop: only a
         // reached deadline may resolve a packet view or advance the index.
@@ -510,13 +459,10 @@ static void packetgeneratorSendReadyPackets(void *userdata)
             return;
         }
 
-        packetgeneratorResolvePacketView(
-            state, current_index, &packet_ptr, &packet_len, &src_addr_network, &src_addr_host, &protocol);
+        packetgeneratorResolvePacketView(state, current_index, &packet_ptr, &packet_len);
 
         sbuf_t *buf = packetgeneratorAllocPacketBuffer(slot->line, packet_len);
         memoryCopy(sbufGetMutablePtr(buf), packet_ptr, packet_len);
-
-        packetgeneratorApplyRoutingContext(state, slot->line, src_addr_network, src_addr_host, protocol);
 
         /* A due one-shot that was not reset is reclaimed by the loop.
          * Publish progress before a receiver can pause or stop this worker. */

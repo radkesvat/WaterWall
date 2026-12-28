@@ -1,4 +1,3 @@
-#include "routed_payload.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -53,7 +52,7 @@ static void disturberScheduleForwardPayload(tunnel_t *t, line_t *l, sbuf_t *buf,
                                             disturber_payload_direction_e direction)
 {
     const line_task_submit_result_e result =
-        lineScheduleRoutedTaskWithBuf(l, disturberGetForwardPayloadFn(direction), 0, t, buf, NULL);
+        lineScheduleTaskWithBuf(l, disturberGetForwardPayloadFn(direction), t, buf, NULL);
     discard result;
 }
 
@@ -192,10 +191,8 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
              dir_name,
              ts->chance_payload_out_of_order);
 
-        sbuf_t            *held_buf   = dir_ls->held_payload;
-        routing_context_t *held_route = dir_ls->held_route;
+        sbuf_t *held_buf     = dir_ls->held_payload;
         dir_ls->held_payload = NULL;
-        dir_ls->held_route            = NULL;
 
         if (dup_buf != NULL)
         {
@@ -203,14 +200,13 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
         }
         disturberScheduleForwardPayload(t, l, buf, direction);
 
-        lineDeliverRoutedPayload(l, forward, t, held_buf, held_route);
+        forward(t, l, held_buf);
         return;
     }
 
     if (nonCryptoPercentGateStep(&dir_ls->payload_out_of_order_gate))
     {
         dir_ls->held_payload = buf;
-        dir_ls->held_route   = lineCapturePayloadRoute(l);
         if (dup_buf != NULL)
         {
             disturberScheduleForwardPayload(t, l, dup_buf, direction);
@@ -227,7 +223,7 @@ void disturberTunnelPayload(tunnel_t *t, line_t *l, sbuf_t *buf, disturber_paylo
              ts->chance_payload_delay);
         /* Fault-injection delay traffic is intentionally lossy on refusal. */
         const line_task_submit_result_e result =
-            lineScheduleRoutedTaskWithBuf(l, disturberGetForwardPayloadFn(direction), delay_ms, t, buf, NULL);
+            lineScheduleDelayedTaskWithBuf(l, disturberGetForwardPayloadFn(direction), delay_ms, t, buf, NULL);
         discard result;
         if (dup_buf != NULL)
         {

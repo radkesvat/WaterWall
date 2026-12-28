@@ -181,7 +181,6 @@ void wireguardserverDetachIngress(tunnel_t *t, line_t *line, line_cleanup_reason
         return; // Refused before an ingress could be published.
     lineZeroState(ls, sizeof(*ls));
     wireguardserverDiscardOutput(&ingress->output);
-    routingcontextReset(&ingress->route);
     if (ingress->previous != NULL)
         ingress->previous->next = ingress->next;
     else

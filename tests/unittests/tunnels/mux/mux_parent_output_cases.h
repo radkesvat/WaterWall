@@ -983,16 +983,26 @@ static void caseParentGateMutation(void)
     fixtureTeardown(&f);
 }
 
-static sbuf_t *pqChargedBuffer(size_t charge)
+enum
 {
-    // Padding and the WW record together span whole cache lines.
-    const size_t padding =
-        kCpuLineCacheSize - (sizeof(sbuf_t) + kSbufAllocationAlignment + tunnelQueuedEventSize()) % kCpuLineCacheSize;
-    const size_t overhead = sizeof(sbuf_t) + kSbufAllocationAlignment + padding;
-    twfRequire(charge > overhead + tunnelQueuedEventSize(), "fixture allocation cannot include its WW record");
-    charge -= tunnelQueuedEventSize();
-    sbuf_t *buf = twfTrackAcquired(sbufCreateWithPadding((uint32_t) (charge - overhead), padding));
-    twfRequire(sbufGetAllocationCharge(buf) == charge, "test charge geometry is not exact");
+    kPqPadding  = 32,
+    kPqOverhead = sizeof(sbuf_t) + kSbufAllocationAlignment + kPqPadding
+};
+
+// Use the largest ordinary allocation that fits. The WW record may have
+// different alignment from both the padding and the payload capacity.
+static uint32_t pqFrameCharge(size_t budget)
+{
+    const size_t overhead = kPqOverhead + tunnelQueuedEventSize();
+    twfRequire(budget >= overhead + kCpuLineCacheSize && budget <= UINT32_MAX, "invalid test frame budget");
+    return (uint32_t) (budget - (budget - overhead) % kCpuLineCacheSize);
+}
+
+static sbuf_t *pqChargedBuffer(size_t budget)
+{
+    const size_t charge = pqFrameCharge(budget) - tunnelQueuedEventSize();
+    sbuf_t      *buf    = twfTrackAcquired(sbufCreateWithPadding(charge - kPqOverhead, kPqPadding));
+    twfRequire(sbufGetQueueCharge(buf) == charge, "test charge geometry is not exact");
     sbufSetLength(buf, 1);
     sbufWriteUI8(buf, 17);
     return buf;
@@ -1015,10 +1025,19 @@ static void caseParentHardLimit(bool defaults, bool shutdown)
     pqParentPause(&f);
     pq_state_t *parent  = lineGetState(f.parent_l, f.mux);
     line_t     *sibling = pqSibling(&f, parent, 100);
-    pqSend(f.mux, f.child_l, pqChargedBuffer(threshold - 256));
+    // Include enough small records for the two writers' combined charge
+    // to span whole cache lines at the configured hard limit.
+    const size_t small = pqFrameCharge(512);
+    size_t       extra = 0;
+    while ((extra + 2 * small) % kCpuLineCacheSize)
+    {
+        pqSend(f.mux, f.child_l, pqChargedBuffer(small));
+        extra += small;
+    }
+    pqSend(f.mux, f.child_l, pqChargedBuffer(threshold - 256 - extra));
     twfRequire(! pqHeld(f.child_l) && ! pqOutput(&f)->sources_throttled,
                "below threshold writer changed aggregate gate");
-    pqSend(f.mux, sibling, pqChargedBuffer(limit - threshold + 256));
+    pqSend(f.mux, sibling, pqChargedBuffer(limit - muxOutputCharge(pqOutput(&f))));
     muxTestSettle();
     twfRequire(pqHeld(sibling) && pqOutput(&f)->sources_throttled && tunnelInputHeld(f.mux, sibling, ! kReceiveUp) &&
                    muxOutputCharge(pqOutput(&f)) == limit && ! pqDeliveries,
@@ -1229,8 +1248,13 @@ static void caseParentWriteConfiguration(void)
             cJSON_Delete(settings);
         }
     }
-    const uint32_t pairs[][2] = {
-        {0, 0}, {8388608, 0}, {0, 268435456}, {8192, 16384}, {16384, 16384}, {32768, 16384}, {0, 16384}};
+    const uint32_t pairs[][2] = {{0, 0},
+                                 {8388608, 0},
+                                 {0, 268435456},
+                                 {pqFrameCharge(8192), pqFrameCharge(16384)},
+                                 {16384, 16384},
+                                 {32768, 16384},
+                                 {0, 16384}};
     for (unsigned i = 0; i < ARRAY_SIZE(pairs); ++i)
     {
         cJSON *settings = pqSettings();
@@ -1268,12 +1292,13 @@ static void caseParentWriteConfiguration(void)
                 pqInstallHooks(&parsed);
                 pqParentPause(&parsed);
                 pqSend(mux, parsed.child_l, pqChargedBuffer(8192));
-                twfRequire(pqHeld(parsed.child_l) && muxOutputCharge(pqOutput(&parsed)) == 8192,
+                twfRequire(pqHeld(parsed.child_l) && muxOutputCharge(pqOutput(&parsed)) == pairs[i][0],
                            "runtime ignored parsed threshold");
                 pqReleaseParent(&parsed);
                 pqParentPause(&parsed);
                 pqSend(mux, parsed.child_l, pqChargedBuffer(16384));
-                twfRequire(muxOutputCharge(pqOutput(&parsed)) == 16384, "runtime rejected parsed hard-limit equality");
+                twfRequire(muxOutputCharge(pqOutput(&parsed)) == pairs[i][1],
+                           "runtime rejected parsed hard-limit equality");
                 lineRef(parsed.parent_l);
                 lineRef(parsed.child_l);
                 tunnelHoldPressure(pqSource(&parsed), parsed.child_l, kReceiveUp);
@@ -1463,13 +1488,13 @@ static void caseChildCloseRefusalDefersSibling(bool sibling_closes)
 
     pqParentPause(&f);
     pq_tstate_t *ts                          = tunnelGetState(f.mux);
-    ts->limits.parent_write_limit            = 8192;
-    ts->limits.parent_write_pause_threshold  = 8191;
+    ts->limits.parent_write_limit            = pqFrameCharge(8192);
+    ts->limits.parent_write_pause_threshold  = ts->limits.parent_write_limit - 1;
     ts->limits.parent_write_resume_threshold = 0;
     pqSend(f.mux, f.child_l, pqChargedBuffer(8192));
     muxTestSettle();
     twfRequire(((pq_state_t *) lineGetState(f.child_l, f.mux))->open_frame_submitted &&
-                   muxOutputCharge(pqOutput(&f)) == 8192,
+                   muxOutputCharge(pqOutput(&f)) == ts->limits.parent_write_limit,
                "the accepted Data did not fill the parent");
     wloopEnterOperation();
     pqFinish(f.mux, f.child_l);
@@ -1515,11 +1540,11 @@ static void caseParentAdmissionArithmetic(void)
     pq_tstate_t *ts                          = tunnelGetState(f.mux);
     ts->limits.parent_write_pause_threshold  = 1;
     ts->limits.parent_write_resume_threshold = 0;
-    ts->limits.parent_write_limit            = 8192;
+    ts->limits.parent_write_limit            = pqFrameCharge(8192);
     pqSend(f.mux, f.child_l, pqChargedBuffer(8192));
     muxTestSettle();
     twfRequire(pqDeliveries == 1 && ! muxOutputCount(pqOutput(&f)), "exact-fit writable admission did not drain");
-    ts->limits.parent_write_limit = 8191;
+    --ts->limits.parent_write_limit;
     pqSend(f.mux, f.child_l, pqChargedBuffer(8192));
     muxTestSettle();
     twfRequire(pqDeliveries == 1 && ! lineIsAlive(f.parent_l) && f.parent_l->aborting,
@@ -1551,7 +1576,7 @@ static void caseCarrierExpansion(bool shortage)
     tunnelFailLine(f.mux, f.parent_l);
     muxTestSettle();
     pq_tstate_t   *ts                        = tunnelGetState(f.mux);
-    const uint32_t limit                     = 8192 - shortage;
+    const uint32_t limit                     = pqFrameCharge(8192) - shortage;
     ts->limits.parent_write_limit            = limit;
     ts->limits.parent_write_pause_threshold  = 4096;
     ts->limits.parent_write_resume_threshold = 1024;
@@ -2191,8 +2216,8 @@ static void caseSpliceWaitingCancellation(void)
     const int    fd                          = sbufSpliceMetadata(input).pipefd[0];
     const size_t cost                        = sbufGetQueueCharge(input);
     pq_tstate_t *ts                          = tunnelGetState(f.mux);
-    ts->limits.parent_write_limit            = (uint32_t) (cost + tunnelQueuedEventSize() + 511);
-    ts->limits.parent_write_pause_threshold  = 513;
+    ts->limits.parent_write_limit            = (uint32_t) (cost + tunnelQueuedEventSize() + pqFrameCharge(512) - 1);
+    ts->limits.parent_write_pause_threshold  = pqFrameCharge(512) + 1;
     pqSend(f.mux, f.child_l, pqChargedBuffer(512));
     ts->limits.parent_write_resume_threshold = 0;
     pqSend(f.mux, f.child_l, input);

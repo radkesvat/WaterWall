@@ -14,7 +14,7 @@ It supports five modes.
 - consume the WaterWall 1-byte TCP/UDP header and set the destination transport to the decoded TCP or UDP
 - consume a 16-byte line mark and leave the carrier on TCP
 - consume HAProxy PROXY protocol v1 or v2 and write the advertised client IPv4 and port into `src_context`
-- set a constant destination port at startup and on each upstream datagram
+- set a constant destination port once during `Init`
 
 Header-parsing modes read a byte stream. A protocol override publishes TCP or UDP
 on its output. Line-mark, port-header and PROXY modes continue on a stream. Constant-port mode preserves streams and
@@ -114,7 +114,7 @@ Accepted values:
 | `"line->dest_ctx->protocol"` | Alias for `"dest_context->protocol"`. |
 | `"line-mark"` | Read exactly 16 raw bytes and assign them to the line before the next Init. |
 | `"proxy-protocol->source-fields"` | Read PROXY protocol v1 or v2, then set `src_ctx.ip` and `src_ctx.port`. |
-| `1` through `65535` | Set this port at startup and on each upstream datagram. |
+| `1` through `65535` | Set this port once during `Init`. |
 
 Startup fails if `override` is missing, is not one of the accepted strings, or
 is a number outside `1` through `65535`.
@@ -318,10 +318,9 @@ During upstream `Init`, it sets:
 lineGetDestinationAddressContext(line)->port = configured port
 ```
 
-Then it immediately forwards upstream `Init` to `next`. All upstream payload is
-forwarded unchanged. If the incoming line allows UDP, the server stays active
-and applies this port to every datagram, including the first queued one.
-The address can still change with each datagram.
+Then it forwards upstream `Init` and becomes transparent for TCP and UDP.
+A later node can refine the destination again. That decision applies to
+queued datagrams and all subsequent input on this line.
 
 ## Implementation details
 
@@ -331,7 +330,7 @@ The server publishes the chosen context before submitting the next `Init`.
 Constant-port mode does this immediately. Parsing modes wait for the full header.
 The next node sees current backpressure when its `Init` begins. The server sends the original tail before input submitted during `Init`.
 
-Except for the UDP port override, the server releases its parser after submitting the tail and remains attached as a
+The server releases its parser after submitting any tail and remains attached as a
 transparent relay. A response or `Finish` submitted during the next `Init` can
 arrive after this handoff. Repeated `Est` notifications still pass through.
 

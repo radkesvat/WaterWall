@@ -198,22 +198,18 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
     if (queue_ranges)
     {
-        address_context_t *destination = lineGetDestinationAddressContext(l);
+        twfRequire(lineGetDestinationAddressContext(l)->port == 53, "decoded datagram changed logical endpoint");
         if (plain_calls == 1)
         {
-            /* The first range holds B and C's header. Do not let it consume
-             * C through the Pause or use the second datagram's route. */
+            // The first range ends with C's header. Its body waits in the second range.
             const uint8_t ranges[] = {0, 1, 'B', 0, 1, 'C'};
-            destination->port      = 8001;
             decode(node, l, input(ranges, 5, pipe_ranges, 0));
 #ifdef TEST_UOT_SERVER
             tunnelHoldPressure(prev, l, false);
 #else
             tunnelHoldPressure(next, l, true);
 #endif
-            destination->port = 8002;
             decode(node, l, input(ranges + 5, 1, pipe_ranges, 0));
-            destination->port = 53;
             twfRequire(plain_calls == 1 && lineRunnableEventCount(l) == 2,
                        "stream decoder reentered before its active callback returned");
         }
@@ -221,9 +217,6 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             twfRequire((tunnelConsumerPaused(prev, l, true) || tunnelConsumerPaused(next, l, false)) && length == 1,
                        "a queued delivery overtook Pause or changed datagram boundaries");
-#ifdef TEST_UOT_SERVER
-            twfRequire(destination->port == 7999 + plain_calls, "datagram used the wrong delivery's route");
-#endif
         }
     }
     if (pause_output)
@@ -291,6 +284,7 @@ static void setup(uint8_t source_protocol)
 #endif
     line = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), source_protocol);
+    addresscontextSetPort(lineGetDestinationAddressContext(line), 53);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
     tunnelNextUpstreamInit(prev, line);
 }

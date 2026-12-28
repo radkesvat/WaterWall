@@ -15,6 +15,7 @@
 #include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/session_reader.h"
+#include "net/tunnel_admission.h"
 #include "net/tunnel_dispatch.h"
 #include "net/tunnel_progress.h"
 #include "settings_geometry_cases.h"
@@ -23,7 +24,7 @@
 #include "wloop_internal.h"
 
 #ifdef WATERWALL_KCP_TEST_UDP_CONNECTOR
-#include "UdpConnector/structure.h"
+#include "fixtures/protocols/udp_carrier.h"
 #endif
 
 #define require(c, m) TEST_REQUIRE(TEST_FAILURE_EXIT, c, m)
@@ -784,31 +785,6 @@ static void transportFinish(tunnel_t *t, line_t *line)
         require(! lineIsAlive(ep->app), "transport Finish ran before the application owner destroyed its line");
 }
 
-#ifdef WATERWALL_KCP_TEST_UDP_CONNECTOR
-static void checkConfiguredPeer(line_t *carrier)
-{
-    tunnel_t *connector = tunnelCreate(NULL, sizeof(udpconnector_tstate_t), 0);
-    require(connector != NULL, "failed to create UDP destination fixture");
-    udpconnector_tstate_t *settings     = tunnelGetState(connector);
-    settings->dest_addr_selected.status = kDvsConstant;
-    settings->dest_port_selected.status = kDvsConstant;
-    address_context_t *expected         = &settings->constant_dest_addr;
-    require(addresscontextSetIpAddressPortProtocol(expected, "127.0.0.3", 23456, IP_PROTO_UDP),
-            "invalid configured UDP peer");
-    line_t             selection = {0};
-    address_context_t *dest      = lineGetDestinationAddressContext(&selection);
-    addresscontextCopy(dest, lineGetDestinationAddressContext(carrier));
-    udpconnector_domain_resolver_lstate_t prepared = {0};
-    require(udpconnectorDomainResolverPrepare(NULL, connector, &selection, &prepared) && addresscontextIsIp(dest) &&
-                ip_addr_cmp(&dest->ip_address, &expected->ip_address) && dest->port == expected->port &&
-                ! prepared.route_destination_pinned,
-            "UdpConnector did not select the configured KCP peer");
-    addresscontextReset(dest);
-    addresscontextReset(expected);
-    tunnelDestroy(connector);
-}
-#endif
-
 static void wireReads(tunnel_t *t, line_t *line, bool stopped);
 
 static void wireInit(tunnel_t *t, line_t *line)
@@ -822,7 +798,7 @@ static void wireInit(tunnel_t *t, line_t *line)
     checkMetadata(line, ep->app, true);
 #ifdef WATERWALL_KCP_TEST_UDP_CONNECTOR
     if (active->check_configured_peer)
-        checkConfiguredPeer(line);
+        twfCheckConfiguredUdpPeer(line, 23456);
 #endif
     lineRef(line);
     require(lineGetWID(line) == lineGetWID(ep->app), "client transport moved workers");
@@ -1741,7 +1717,6 @@ static void caseReadyAdmission(bool fec, unsigned mode)
         twfParkPayload(&fixture.write_gate, fixture.wire, carrier, false);
         if (mode == 1)
         {
-            // Derive the route snapshot charge from this exact carrier.
             // READY is a wire Payload even though it controls the handshake.
             // Neither filler reaches the wire when READY fails admission.
             sbuf_t *sample = sbufCreateWithPadding(1, 32);
@@ -1750,7 +1725,8 @@ static void caseReadyAdmission(bool fec, unsigned mode)
             require(tunnelSubmitPayload(fixture.server, carrier, false, sample, NULL, NULL) == kTunnelPayloadQueued,
                     "carrier refused the first blocked packet");
             const size_t used   = lineQueuedCost(carrier, false).charge;
-            const size_t record = used - sample_charge;
+            const size_t record = tunnelQueuedEventSize();
+            require(used == sample_charge + record, "blocked UDP payload has an unexpected dispatch charge");
             sbuf_t      *filler = sbufCreateWithPadding(kLinePayloadLimit - used - record - sizeof(sbuf_t) -
                                                        kSbufAllocationAlignment - 32 - kCpuLineCacheSize,
                                                    32);

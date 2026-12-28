@@ -75,6 +75,8 @@ accepts arrays such as `[6, 17]` or `["TCP", "UDP"]`.
 
 - chain head only
 - accepts one or more IPv4 source ranges and one destination IPv4 address
+- writes endpoints into the generated packet bytes. The worker packet
+  line is shared across flows
 - `packets-per-ip` repeats each source IP `N` times, default `1`
 - `ALL` mode still emits `255` protocol variants per repeat
 - source ranges are processed in order and are not interleaved

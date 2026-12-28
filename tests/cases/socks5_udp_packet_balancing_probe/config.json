@@ -1,5 +1,5 @@
 {
-  "name": "socks5-udp-packet-pool-probe",
+  "name": "socks5-udp-packet-balancing-probe",
   "nodes": [
     {
       "name": "proxy-listener",
@@ -27,8 +27,21 @@
       "type": "UdpConnector",
       "settings": {
         "balance-mode": "packet",
-        "address": "dest_context->address",
-        "port": "dest_context->port"
+        "addresses": [
+          {
+            "address": "127.0.0.1",
+            "port": 24721,
+            "weight": 3
+          },
+          {
+            "address": "127.0.0.1",
+            "port": 24722,
+            "weight": 1
+          }
+        ],
+        "dns-behaviour": {
+          "resolve": false
+        }
       }
     }
   ]

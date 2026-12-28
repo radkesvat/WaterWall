@@ -3,7 +3,6 @@
 #include "wwapi.h"
 
 #include "flow_table.h"
-#include "net/routed_payload.h"
 
 /*
  * True when a packet line may join a retained group owned by @p owner_wid.
@@ -139,25 +138,23 @@ typedef enum ipmanipulator_config_validation_e
     kIpManipulatorConfigRejectSniBlenderWithPortGhost
 } ipmanipulator_config_validation_e;
 
-/* The chain keeps the worker line. Each retained packet owns its own
- * endpoints until handoff, even across a flow-table or worker transfer. */
+/* The chain owns the worker line. The buffer carries the packet's bytes and
+ * checksum request across flow-table and worker handoffs. */
 typedef struct ipmanipulator_captured_packet_s
 {
     line_t *line;
     sbuf_t *buf;
-    routing_context_t *route;
 } ipmanipulator_captured_packet_t;
 
 static inline ipmanipulator_captured_packet_t ipmanipulatorKeepPacket(line_t *line, sbuf_t *buf)
 {
-    return (ipmanipulator_captured_packet_t) {.line = line, .buf = buf, .route = lineCapturePayloadRoute(line)};
+    return (ipmanipulator_captured_packet_t) {.line = line, .buf = buf};
 }
 
 static inline void ipmanipulatorDiscardPacket(ipmanipulator_captured_packet_t *packet)
 {
     if (packet->buf != NULL)
         sbufDestroy(packet->buf);
-    lineDiscardPayloadRoute(packet->route);
     *packet = (ipmanipulator_captured_packet_t) {0};
 }
 
@@ -165,11 +162,10 @@ static inline void ipmanipulatorRecyclePacket(ipmanipulator_captured_packet_t *p
 {
     if (packet->buf != NULL)
         lineReuseBuffer(packet->line, packet->buf);
-    lineDiscardPayloadRoute(packet->route);
     *packet = (ipmanipulator_captured_packet_t) {0};
 }
 
-/* Consumes both payload and route. A foreign replay always returns to
+/* Consumes the payload. A foreign replay always returns to
  * normal egress on the packet owner. Any extra line hold stays with the caller. */
 bool ipmanipulatorReplayPacket(tunnel_t *t, ipmanipulator_captured_packet_t *packet, LineTaskFnWithBuf send);
 
@@ -189,7 +185,6 @@ typedef struct ipmanipulator_ordered_output_s
 {
     line_t           *line;
     sbuf_t           *buf;
-    routing_context_t *route;
     LineTaskFnWithBuf send;
     uint64_t          due_ms;
 } ipmanipulator_ordered_output_t;
@@ -407,7 +402,6 @@ typedef enum ipmanipulator_smuggle_fin_queue_direction_e
 
 typedef struct ipmanipulator_smuggle_fin_queued_packet_s
 {
-    routing_context_t                          *route;
     sbuf_t                                     *buf;
     ipmanipulator_smuggle_fin_queue_direction_e direction;
 } ipmanipulator_smuggle_fin_queued_packet_t;

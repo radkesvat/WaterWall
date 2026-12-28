@@ -176,7 +176,7 @@ static void retireWorker(void *worker, void *arg1, void *arg2, void *arg3)
     for (line_t *line = state->owned_lines ? state->owned_lines[wid] : NULL; line != NULL;)
     {
         const ptc_lstate_t *ls = lineGetState(line, t);
-        if (matches(&lineGetSourceAddressContext(line)->ip_address, &retire->network, &retire->mask))
+        if (matches(&ls->peer_addr, &retire->network, &retire->mask))
         {
             affected = true;
             tunnelFailLine(t, line);

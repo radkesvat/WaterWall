@@ -559,9 +559,12 @@ static void queueFeedback(tunnel_t *receiver, line_t *line)
 static void recordHandoff(tunnel_t *receiver, line_t *line, sbuf_t *packet)
 {
     const bool inner = tunnelchainIsWorkerPacketLine(receiver->chain, line);
-    twfRequire(line->routing_context.peer_source_port == (inner ? 0 : 42000),
-               "delayed output borrowed unrelated routing metadata");
-    twfRequire(sbufGetRawPtr(packet)[28] == ++published, "busy delivery reordered packets");
+    if (! inner)
+        twfRequire(line->routing_context.peer_source_port == 42000, "reply lost the ingress peer");
+    ++published;
+    const uint8_t *bytes = sbufGetRawPtr(packet);
+    twfRequire(sbufGetLength(packet) == 29 && GET_BE16(bytes + 20) == 40000 + published && bytes[28] == published,
+               "busy delivery reordered packets or lost their endpoints");
     lineReuseBuffer(line, packet);
 }
 
@@ -571,7 +574,7 @@ static void closeOnHandoff(tunnel_t *receiver, line_t *line, sbuf_t *packet)
     tunnelCloseFrom(receiver, line);
     server_line_t *slot = lineGetState(line, receiver->next);
     twfRequire(slot->ingress != NULL && line->routing_context.peer_source_port == 42000,
-               "receiver close detached ingress during route restoration");
+               "receiver close detached ingress before handoff returned");
 }
 
 static void caseBusyOutput(bool inner, output_settlement_t settlement, bool blocked)
@@ -606,8 +609,10 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
     size_t charge = 0;
     for (unsigned i = 1; i <= kBurst; ++i)
     {
-        sbuf_t *packet                = wgServerFixtureUdpPacket(&f, 40001);
+        sbuf_t *packet                = wgServerFixtureUdpPacket(&f, (uint16_t) (40000 + i));
         sbufGetMutablePtr(packet)[28] = (uint8_t) i;
+        twfRequire(calcFullPacketChecksum(sbufGetMutablePtr(packet), sbufGetLength(packet)),
+                   "failed to update packet checksum");
         charge += sbufGetAllocationCharge(packet) + sizeof(wireguardserver_delivery_t);
         if (inner)
             wireguardserverInner(f.state, packet, binding->peer);
@@ -644,7 +649,6 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
         const held_retirement_t *job = &jobs[i];
         job->callback(&f.env.workers[0], job->arg1, job->arg2, job->arg3);
     }
-    line->routing_context.peer_source_port = 1111;
     twfRequire(published == 0 && atomicLoad(&f.state->dispatch.count) == kBurst &&
                    (size_t) atomicLoad(&f.state->dispatch.bytes) == charge,
                "unsettled authenticated output lost its validation boundary or queue charge");
@@ -671,9 +675,8 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
         twfRequire(published == 1 && f.ingress[0] == NULL && f.ingress_finished == 1,
                    "first handoff did not cancel its sibling and release the exact ingress");
     else
-        twfRequire(published == (settlement == kPublishAll ? kBurst : 0) &&
-                       line->routing_context.peer_source_port == 1111,
-                   "stale output escaped or publication changed the receiving worker's live route");
+        twfRequire(published == (settlement == kPublishAll ? kBurst : 0),
+                   "stale output escaped or live packets were lost");
     if (! inner && settlement == kPublishAll)
         twfRequire(wireguardserver_fifo_t_capacity(&binding->ingress->output.pending) == 0,
                    "empty ingress retained the burst's packet storage");

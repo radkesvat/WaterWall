@@ -75,18 +75,18 @@ add_waterwall_probe_integration_test(
   30
 )
 add_waterwall_probe_integration_test(
-  waterwall.socks5_udp_outbound_pool_probe
-  socks5_udp_outbound_pool_probe
+  waterwall.socks5_udp_outbound_isolation_probe
+  socks5_udp_outbound_isolation_probe
   30
 )
 add_waterwall_probe_integration_test(
-  waterwall.socks5_udp_packet_pool_probe
-  socks5_udp_packet_pool_probe
+  waterwall.socks5_udp_packet_balancing_probe
+  socks5_udp_packet_balancing_probe
   30
 )
 add_waterwall_probe_integration_test(
-  waterwall.socks5_udp_pool_stale_reply_probe
-  socks5_udp_pool_stale_reply_probe
+  waterwall.socks5_udp_late_reply_probe
+  socks5_udp_late_reply_probe
   30
 )
 add_waterwall_integration_test(waterwall.socks5_noauth_udp_loopback socks5_noauth_udp_loopback)
