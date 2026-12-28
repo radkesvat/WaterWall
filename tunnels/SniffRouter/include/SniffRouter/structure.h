@@ -100,5 +100,3 @@ void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tu
 
 void sniffrouterTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void sniffrouterTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void sniffrouterTunnelUpstreamResume(tunnel_t *t, line_t *l);

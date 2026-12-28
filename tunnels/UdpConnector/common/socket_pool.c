@@ -2,6 +2,8 @@
 
 #include "loggers/network_logger.h"
 #include "net/datagram_peer.h"
+#include "net/tunnel_dispatch.h"
+#include "net/tunnel_flow_advanced.h"
 
 typedef struct udpconnector_retired_line_s
 {
@@ -534,7 +536,7 @@ void udpconnectorOnIdleConnectionExpire(local_idle_item_t *idle_udp)
 
 static void udpconnectorDetachResources(udpconnector_lstate_t *ls)
 {
-    udpIngressDrop(&ls->ingress, ls->line);
+    udpIngressDrop(&ls->ingress, ls->line, ls->tunnel);
     udpconnectorRemoveLineIdle(ls);
     while (ls->bindings_head != NULL)
     {
@@ -555,18 +557,17 @@ void udpconnectorLinestateDestroy(tunnel_t *t, line_t *l, line_cleanup_reason_t 
     lineZeroState(ls, sizeof(*ls));
 }
 
-static void deliverAfterEst(void *userdata)
+void udpconnectorProgress(tunnel_t *t, line_t *line)
 {
-    udpconnector_lstate_t *ls = userdata;
+    udpconnector_lstate_t *ls = lineGetState(line, t);
     /* Each queued packet came from a live binding. Detaching any of
      * those bindings retires this line and cancels the waiter. */
-    if (ls->socket_lost || ls->read_paused ||
-        udpconnectorGetLineWorkerPool(tunnelGetState(ls->tunnel), ls->line)->quiescing)
+    if (ls->socket_lost || udpconnectorGetLineWorkerPool(tunnelGetState(ls->tunnel), ls->line)->quiescing)
     {
-        udpIngressDrop(&ls->ingress, ls->line);
+        udpIngressDrop(&ls->ingress, ls->line, ls->tunnel);
         return;
     }
-    udpIngressDeliver(&ls->ingress, ls->line, ls->tunnel, tunnelPrevDownstreamPayload, deliverAfterEst, ls);
+    udpIngressDeliver(&ls->ingress, ls->line, ls->tunnel, tunnelPrevDownstreamPayload);
 }
 
 void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf)
@@ -595,7 +596,8 @@ void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf)
     assert(lineIsAlive(l) && lineIsOnCurrentWorker(l));
 
     tunnel_t *t = sock->tunnel;
-    if (ls->read_paused || ls->socket_lost || sock->worker_pool->quiescing || ! lineCanStartWork(l, t) ||
+    // Check admission before deciding whether to discard a paused reply.
+    if (ls->socket_lost || sock->worker_pool->quiescing || ! tunnelDispatchAdmitCallback(l, t) ||
         ! tunnelCanSend(t, l, false))
     {
         bufferpoolReuseBuffer(pool, buf);
@@ -613,26 +615,22 @@ void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf)
 
     if (! ls->established)
     {
-        // Own the datagram and sender before Est. A direct Pause or Finish
-        // can discard it, and later receives cannot overtake the first one.
+        if (tunnelConsumerPaused(t, l, false))
+        {
+            lineReuseBuffer(l, buf);
+            return;
+        }
+        // Keep the first sender and datagram through Est. Check the latest
+        // pressure again when the private queue can deliver.
         if (! udpIngressHold(&ls->ingress, l, false, buf))
             return;
         ls->established = true;
         localidletableKeepIdleItemForAtleast(ls->idle_handle->table, ls->idle_handle, kUdpKeepExpireTime);
         if (lineCallWithRef(l, tunnelPrevDownstreamEst, t) && lineCanStartWork(l, t))
-            udpIngressArm(&ls->ingress, l, t, deliverAfterEst, ls);
+            udpIngressArm(&ls->ingress, l, t);
         return;
     }
-    udpIngressReceive(&ls->ingress,
-                      l,
-                      t,
-                      false,
-                      buf,
-                      ls->idle_handle,
-                      kUdpKeepExpireTime,
-                      tunnelPrevDownstreamPayload,
-                      deliverAfterEst,
-                      ls);
+    udpIngressReceive(&ls->ingress, l, t, false, buf, ls->idle_handle, kUdpKeepExpireTime, tunnelPrevDownstreamPayload);
 }
 
 static void udpconnectorNotifyRetiredLines(tunnel_t *t, udpconnector_retired_line_t *retired)
@@ -643,7 +641,7 @@ static void udpconnectorNotifyRetiredLines(tunnel_t *t, udpconnector_retired_lin
         line_t                      *line = retired->line;
         /* Each entry pins its line. If an earlier notification caused a
          * sibling Finish, managed close ignores the already retired slot. */
-        if (lineIsAlive(line) && tunnelInputBlocked(t, line, true))
+        if (lineIsAlive(line) && tunnelInputGated(t, line, true))
             tunnelFailLine(t, line);
         else
             tunnelCloseFrom(t, line);

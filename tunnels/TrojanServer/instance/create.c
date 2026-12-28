@@ -393,14 +393,12 @@ tunnel_t *trojanserverTunnelCreate(node_t *node)
     t->fnInitU    = &trojanserverTunnelUpstreamInit;
     t->fnFinishU  = &trojanserverTunnelUpstreamFinish;
     t->fnPayloadU = &trojanserverTunnelUpstreamPayload;
-    t->fnPauseU   = &trojanserverTunnelUpstreamPause;
-    t->fnResumeU  = &trojanserverTunnelUpstreamResume;
+    t->onRetryUpstream = trojanserverFallbackTask;
     t->fnEstD     = &trojanserverTunnelDownstreamEst;
-    t->fnPayloadD = &trojanserverTunnelDownstreamPayload;
-    t->fnPauseD   = &trojanserverTunnelDownstreamPause;
-    t->fnResumeD  = &trojanserverTunnelDownstreamResume;
+    t->fnPayloadD      = &trojanserverTunnelDownstreamPayload;
 
     t->onPrepare = &trojanserverTunnelOnPrepair;
+    t->onProtocolProgress = trojanserverProgress;
     t->onLineCleanup = trojanserverCleanup;
     t->onDestroy = &trojanserverTunnelDestroy;
 

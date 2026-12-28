@@ -276,27 +276,27 @@ tunnel_t *packetcounterTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &packetcounterTunnelUpstreamInit;
-    t->fnEstU     = &packetcounterTunnelUpstreamEst;
-    t->fnFinishU  = &packetcounterTunnelUpstreamFinish;
-    t->fnPayloadU = &packetcounterTunnelUpstreamPayload;
-    t->fnPauseU   = &packetcounterTunnelUpstreamPause;
-    t->fnResumeU  = &packetcounterTunnelUpstreamResume;
+    t->fnInitU         = &packetcounterTunnelUpstreamInit;
+    t->fnEstU          = &packetcounterTunnelUpstreamEst;
+    t->fnFinishU       = &packetcounterTunnelUpstreamFinish;
+    t->fnPayloadU      = &packetcounterTunnelUpstreamPayload;
+    t->fnPacketPauseU  = &packetcounterTunnelUpstreamPause;
+    t->fnPacketResumeU = &packetcounterTunnelUpstreamResume;
 
-    t->fnInitD    = &packetcounterTunnelDownstreamInit;
-    t->fnEstD     = &packetcounterTunnelDownstreamEst;
-    t->fnFinishD  = &packetcounterTunnelDownstreamFinish;
-    t->fnPayloadD = &packetcounterTunnelDownstreamPayload;
-    t->fnPauseD   = &packetcounterTunnelDownstreamPause;
-    t->fnResumeD  = &packetcounterTunnelDownstreamResume;
+    t->fnInitD         = &packetcounterTunnelDownstreamInit;
+    t->fnEstD          = &packetcounterTunnelDownstreamEst;
+    t->fnFinishD       = &packetcounterTunnelDownstreamFinish;
+    t->fnPayloadD      = &packetcounterTunnelDownstreamPayload;
+    t->fnPacketPauseD  = &packetcounterTunnelDownstreamPause;
+    t->fnPacketResumeD = &packetcounterTunnelDownstreamResume;
 
     t->onPrepare = &packetcounterTunnelOnPrepair;
     t->onStart   = &packetcounterTunnelOnStart;
 
     t->onDestroy = &packetcounterTunnelDestroy;
 
-    packetcounter_tstate_t  *state    = tunnelGetState(t);
-    const cJSON             *settings = node->node_settings_json;
+    packetcounter_tstate_t *state    = tunnelGetState(t);
+    const cJSON            *settings = node->node_settings_json;
 
     if (UNLIKELY(! mutexTryInit(&state->state_mutex)))
     {

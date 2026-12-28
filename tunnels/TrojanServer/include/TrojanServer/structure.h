@@ -2,6 +2,7 @@
 
 #include "FallbackReplay/fallback_replay.h"
 #include "TrojanCommon/protocol.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 /* Each remote owns its immutable key; the client map borrows it until detach.
@@ -103,16 +104,11 @@ typedef struct trojanserver_lstate_s
 
     /* Independent UDP and fallback continuations can still receive input. */
     bool pumping : 1;
-    bool next_initialized : 1;
     bool prev_est_sent : 1; // Est has been sent toward prev on the client line.
 
-    /* UDP aggregates backend pressure and maps client permission to each backend.
-     * TCP/fallback use prev_paused/next_pause_sent only to replay pre-Init state;
-     * initialized same-line notifications are always forwarded, including repeats. */
-    bool next_paused : 1;     // This UDP backend asked its association to pause.
-    bool prev_paused : 1;     // Client reply pressure, including before branch selection.
-    bool prev_pause_sent : 1; // Association pressure was sent toward the carrier source.
-    bool next_pause_sent : 1; // Current client pressure was delivered to this producer.
+    /* WW records the received level. These bits track the receiver
+     * obligations on independently closing backend lines. */
+    bool next_paused : 1; // This UDP backend contributes to paused_remotes.
 
     /* Parser and authentication flags use the same group. */
     bool first_payload_seen : 1;
@@ -134,7 +130,6 @@ typedef struct trojanserver_lstate_s
     trojanserver_remote_map_t udp_remote_lines;
     size_t                    paused_remotes;
     uint16_t                  pending_udp;
-    tunnel_feedback_wait_t    input_ready;
     bool                      waiting_for_creator;
     bool                      orderly_finish;
 

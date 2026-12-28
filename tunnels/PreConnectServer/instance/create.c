@@ -15,13 +15,9 @@ tunnel_t *preconnectserverTunnelCreate(node_t *node)
     t->fnInitU       = &preconnectserverTunnelUpstreamInit;
     t->onLineCleanup = preconnectserverCleanup;
     t->fnPayloadU    = &preconnectserverTunnelUpstreamPayload;
-    t->fnPauseU      = &preconnectserverTunnelUpstreamPause;
-    t->fnResumeU     = &preconnectserverTunnelUpstreamResume;
 
     t->fnEstD     = &preconnectserverTunnelDownstreamEst;
     t->fnPayloadD = &preconnectserverTunnelDownstreamPayload;
-    t->fnPauseD   = &preconnectserverTunnelDownstreamPause;
-    t->fnResumeD  = &preconnectserverTunnelDownstreamResume;
 
     t->onWorkerQuiesce = &preconnectserverTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &preconnectserverTunnelOnWorkerStop;

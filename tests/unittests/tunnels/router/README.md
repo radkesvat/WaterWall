@@ -15,7 +15,7 @@ private-pipe and resident-prefix-plus-pipe input: split sniffing, exact initial
 replay, opaque forwarding in both directions, metadata-only Init commitment,
 complete oversized headers, and Finish during retained input or branch callbacks.
 It verifies transparent forwarding and zeroed state on the default route,
-repeatable advisory notifications, ordered replay through Pause, delivery of large
+inherited pressure, ordered replay during a hold, delivery of large
 buffers queued during branch Init, and Finish on a borrowed line. When a
 configured route selects the same entry as `next`, Router can become transparent
 while SniffRouter keeps its routing state. The fixture also checks Router's

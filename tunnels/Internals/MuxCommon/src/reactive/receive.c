@@ -18,10 +18,8 @@ static void runParser(void *userdata)
     {
         if (parent->parent_state->receive_finishing)
             tunnelCompleteFinish(parent->t, parent->l);
-        else if (muxToCarrierUpstream(parent))
-            tunnelUnblockDownstreamPayload(parent->t, parent->l);
         else
-            tunnelUnblockUpstreamPayload(parent->t, parent->l);
+            tunnelReleaseInput(parent->t, parent->l, ! muxToCarrierUpstream(parent));
     }
 }
 
@@ -31,9 +29,8 @@ static void wakeParser(void *userdata)
     discard     tunnelRunDrain(&parent->parent_state->parser, runParser, parent);
 }
 
-/* Bound each decoding turn even for empty frames. A short local input
- * gate keeps later batches in order. It never waits on a child or stops
- * carrier reads for a blocked destination. */
+/* Only the independent parser turn can hold this carrier. A blocked
+ * child or an incomplete frame still needs later carrier reads. */
 static void scheduleParser(mux_line_t *parent)
 {
     mux_parent_state_t *state = parent->parent_state;
@@ -47,12 +44,7 @@ static void scheduleParser(mux_line_t *parent)
         return;
     }
     if (! state->receive_finishing)
-    {
-        if (muxToCarrierUpstream(parent))
-            tunnelBlockDownstreamPayload(parent->t, parent->l);
-        else
-            tunnelBlockUpstreamPayload(parent->t, parent->l);
-    }
+        tunnelHoldInput(parent->t, parent->l, ! muxToCarrierUpstream(parent));
 }
 
 static void releaseAssembly(mux_parent_state_t *state)
@@ -93,7 +85,7 @@ void muxReactiveRevisit(mux_line_t *child, bool upstream)
     mux_line_t               *parent = child->parent;
     const mux_parent_state_t *state  = parent->parent_state;
     if (! state->receive_depth && muxReactiveHasPendingData(child) && splicestreamBodyBytes(state->read_stream) &&
-        (tunnelOutputSealed(child->t, child->l, upstream) || canStreamPartial(child, upstream)))
+        (tunnelStreamReaderGone(child->t, child->l, upstream) || canStreamPartial(child, upstream)))
         scheduleParser(parent);
 }
 
@@ -244,7 +236,7 @@ static bool receive(mux_line_t *parent)
         mux_line_t       *child = muxFindChildByConnectionId(parent, frame.cid);
         if (frame.flags == kMuxFlagData &&
             (! child || child->close_state != kMuxChildCloseOpen || ! tunnelDispatchAdmitCallback(child->l, t) ||
-             tunnelOutputSealed(t, child->l, upstream)))
+             tunnelStreamReaderGone(t, child->l, upstream)))
             state->discard_frame = true;
         const uint32_t count = (uint32_t) min(splicestreamBodyBytes(stream), (size_t) state->read_remaining);
         if (! count && state->read_remaining)

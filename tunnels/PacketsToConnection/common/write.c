@@ -75,7 +75,7 @@ void ptcAckQueuePopFront(ptc_lstate_t *ls)
 
 bool ptcPendingBytesWouldOverflow(const ptc_tstate_t *ts, const ptc_lstate_t *ls, uint32_t len)
 {
-    // Delivery headroom covers bytes delivered before Pause can take effect.
+    // The current payload can cross the limit before the input gate closes.
     const uint64_t maximum = (uint64_t) ts->max_pending_bytes + ts->pending_delivery_headroom;
     return ls->pending_bytes > maximum || len > maximum - ls->pending_bytes;
 }
@@ -268,7 +268,7 @@ err_t ptcTcpSendCompleteCallback(void *arg, struct tcp_pcb *tpcb, u16_t len)
             tunnelFailLine(ls->tunnel, ls->line);
             return ERR_ABRT;
         }
-        if (! ls->write_paused && ptcScheduleTcpControlLocked(ls, ptcResumeUpstreamTask, "write Resume"))
+        if (! ls->write_paused && ptcScheduleTcpControlLocked(ls, ptcResumeUpstreamTask, "write release"))
             return ERR_ABRT;
     }
 
@@ -283,9 +283,9 @@ err_t ptcTcpPollCallback(void *arg, struct tcp_pcb *tpcb)
     {
         return ERR_OK;
     }
-    if (ls->feedback_credit.retry_write != NULL)
+    if (ls->receive_credit.retry_write != NULL)
     {
-        wwLwipBridgeWakeWriter(&ls->feedback_credit, ls->tunnel, ls->line);
+        wwLwipBridgeWakeWriter(&ls->receive_credit, ls->tunnel, ls->line);
         return ERR_OK;
     }
     if (ls->write_retry_queued || ! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))

@@ -150,7 +150,6 @@ static void fixtureSetup(client_framing_fixture_t *fixture)
     fixture->next->fnFinishU           = absorbEvent;
     fixture->download_next->fnFinishU  = absorbEvent;
     fixture->prev->fnFinishD           = absorbEvent;
-    fixture->prev->fnPauseD = fixture->prev->fnResumeD = absorbEvent;
     tunnel_t *path[]                   = {fixture->prev, fixture->halfduplex, fixture->download_next, fixture->next};
     fixture->chain                     = twfChainCreate(path, split_paths ? 4 : 3, false);
 

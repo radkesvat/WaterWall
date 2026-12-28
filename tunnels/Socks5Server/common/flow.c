@@ -2,19 +2,11 @@
 
 bool socks5serverOpenTcp(tunnel_t *t, line_t *l, socks5server_lstate_t *ls)
 {
-    ls->phase            = kSocks5ServerPhaseConnectStarting;
-    ls->next_initialized = true;
+    ls->phase = kSocks5ServerPhaseConnectStarting;
     tunnelNextUpstreamInit(t, l);
     /* A rejected backend's queued Finish owns the failure reply. */
     if (! tunnelCanSend(t, l, true))
         return false;
-    if (ls->pending_read_pause && tunnelCanSend(t, l, false))
-    {
-        ls->pending_read_pause = false;
-        tunnelNextUpstreamPause(t, l);
-        if (! tunnelCanSend(t, l, true))
-            return false;
-    }
     /* Reverse replies already wait in dispatch. Address success to the
      * source before retiring the parser, ahead of any forwarded reply. */
     ls->phase              = kSocks5ServerPhaseTcpEstablished;

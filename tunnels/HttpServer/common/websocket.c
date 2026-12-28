@@ -53,7 +53,6 @@ static bool httpserverSendWebSocketControlFrame(tunnel_t *t, line_t *l, httpserv
     {
         /* Credit can end exactly at the last Close byte. End this provider
          * instead of requiring a subsequent empty DATA frame. */
-        ls->fin_sent = true;
         return httpserverTransportSendHttp2DataFrame(t, l, ls, buf, true);
     }
     return httpserverSendRawDown(t, l, ls, buf);

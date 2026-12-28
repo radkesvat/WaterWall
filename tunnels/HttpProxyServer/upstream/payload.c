@@ -9,18 +9,9 @@ static void startRoute(hps_session_t *s, tunnel_t *entry)
 {
     s->connect_at = hpsNowMs(s);
     tunnelSelectUpstreamInit(s->t, s->line, entry);
-    /* A client Pause can precede the request. Publish it only after
-     * selecting the branch, including the fallback entry. */
-    hps_direction_state_t *down = &s->directions[kHpsDownstream];
-    if (down->paused)
-    {
-        down->read_paused = true;
-        tunnelNextUpstreamPause(s->t, s->line);
-    }
     /* Let a rejection during Init win before committing CONNECT. A
      * parked banner or an upload waiting for 200 cannot prove readiness. */
-    if (s->phase == kHpsConnect &&
-        ! tunnelDecide(s->t, s->line, false, kTunnelDecisionDeliveryOrParked, false, &s->startup, hpsRun, s))
+    if (s->phase == kHpsConnect && ! tunnelNotifyDeliveryOrParked(s->t, s->line, false, false))
         tunnelFailLine(s->t, s->line);
 }
 

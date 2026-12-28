@@ -729,11 +729,8 @@ relay. A different target keeps the routing decision active until close.
 The dispatcher propagates `Finish` only along the selected path.
 Destination metadata published by sniffing remains on the line.
 
-Before selection, Router remembers an upstream `Pause` until `Resume` clears it.
-It delivers any outstanding `Pause` after branch `Init` and before replay.
-A signal submitted during `Init` follows the original payloads. Relay
-every signal in order, including repeats. Replay proceeds
-without waiting for `Resume`. Downstream signals continue toward the previous node.
+Only the selected branch inherits current pressure when its `Init` begins.
+A hold released before selection has no effect. Already admitted input replays in order.
 
 With DNS resolution enabled, an internal `DomainResolver` runs before step 1
 and hands the line to Router only after the destination is usable — see

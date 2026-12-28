@@ -189,7 +189,7 @@ typedef struct authenticationclient_tstate_s
     bool                                     write_admitted;
     bool                                     authenticated;
     bool                                     auth_rejected;
-    bool                                     write_paused;
+    bool write_paused; // Publish to status and foreign first-use callers under control_mutex.
     bool                                     auth_in_flight;
     bool                                     pull_in_flight;
     bool                                     push_in_flight;
@@ -209,7 +209,6 @@ typedef struct authenticationclient_tstate_s
 
     /* Worker 0 clears this slot under control_mutex before destroying the line. */
     line_t                        *control_line;
-    tunnel_feedback_wait_t         control_writes; // Only worker 0 touches the pending decision.
     wtimer_t                      *ping_timer;
     wtimer_t                      *sync_timer;
     wtimer_t                      *reconnect_timer;
@@ -332,20 +331,17 @@ void authenticationclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lif
 void authenticationclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void authenticationclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void authenticationclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void authenticationclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void authenticationclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void authenticationclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void authenticationclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void authenticationclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void authenticationclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void authenticationclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void authenticationclientLinestateInitialize(authenticationclient_lstate_t *ls, buffer_pool_t *pool);
 void authenticationclientLinestateDestroy(authenticationclient_lstate_t *ls);
 
 void authenticationclientOpenControlLine(tunnel_t *t);
-void authenticationclientAwaitControlWrites(tunnel_t *t, line_t *line);
+void authenticationclientRetryControl(tunnel_t *t, line_t *line);
+void authenticationclientControlReady(tunnel_t *t, line_t *line);
 void authenticationclientCloseControlLine(tunnel_t *t, line_t *l);
 void authenticationclientReleaseControlLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void authenticationclientUpdateRequestTimer(tunnel_t *t);

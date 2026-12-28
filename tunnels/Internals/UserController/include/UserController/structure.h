@@ -2,6 +2,7 @@
 
 #include "AuthenticationClient/interface.h"
 #include "interface.h"
+#include "net/traffic_shaper.h"
 #include "wwapi.h"
 
 typedef struct usercontroller_lstate_s usercontroller_lstate_t;
@@ -111,6 +112,7 @@ void usercontrollerBuildIpKey(line_t *l, user_ip_key_t *out);
 bool usercontrollerRegisterLine(tunnel_t *t, line_t *l, usercontroller_lstate_t *ls);
 void usercontrollerUnregisterLine(tunnel_t *t, line_t *l, usercontroller_lstate_t *ls);
 bool usercontrollerObserveDirectional(tunnel_t *t, usercontroller_lstate_t *ls, uint64_t bytes, bool upstream_payload);
+void        usercontrollerBindBandwidth(tunnel_t *t);
 void usercontrollerBandwidthInitialize(tunnel_t *t, line_t *l);
 void usercontrollerBandwidthDestroy(usercontroller_lstate_t *ls);
 void usercontrollerBandwidthQuiesce(usercontroller_lstate_t *ls);

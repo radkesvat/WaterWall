@@ -8,6 +8,7 @@
 #include "loggers/network_logger.h"
 #include "test_assert.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 #include "wevent.h"
 #include "wloop_internal.h"
 #include <math.h>
@@ -287,7 +288,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
         (last_response == kAuthenticationClientResponseTypeOk && pause_before_ack))
     {
         pause_before_session = pause_before_ack = false;
-        tunnelPrevDownstreamPause(t, l);
+        tunnelHoldPressure(t, l, true);
     }
     tunnelPrevDownstreamPayload(t, l, b);
     in_server = previous_clock;
@@ -520,9 +521,9 @@ static void startWithMultiplier(unsigned i, uint32_t multiplier)
     require(t != NULL && clients[i] == NULL, "duplicate client startup");
     endpoints[i]                      = NULL;
     clients[i]                        = t;
-    t->fnPauseD                       = authenticationclientTunnelDownstreamPause;
-    t->fnResumeD                      = authenticationclientTunnelDownstreamResume;
     t->onLineCleanup                  = authenticationclientReleaseControlLine;
+    t->onRetryUpstream                = authenticationclientRetryControl;
+    t->onProtocolProgress             = authenticationclientControlReady;
     t->fnFinishD                      = authenticationclientTunnelDownstreamFinish;
     t->fnEstD                         = authenticationclientTunnelDownstreamEst;
     t->fnPayloadD                     = authenticationclientTunnelDownstreamPayload;
@@ -792,7 +793,7 @@ static void testRequiredPullBeforeQueuedPush(void)
             "reconnect pull was not held by write pressure");
     authenticationclientRequestPush(clients[0]);
     hold_pull = true;
-    tunnelPrevDownstreamResume(transport, state(0)->control_line);
+    tunnelReleaseInput(transport, state(0)->control_line, true);
     require(pushes == 0 && state(0)->pull_in_flight, "queued push bypassed reconnect refresh");
     deliverHeldRequest();
     require(pushes == 0 && state(0)->progress_timer != NULL, "catch-up did not yield after capture");
@@ -807,7 +808,7 @@ static void testRequiredPullBeforeQueuedPush(void)
     traffic(0, 7);
     authenticationclientRequestPush(clients[0]);
     hold_pull = true;
-    tunnelPrevDownstreamResume(transport, state(0)->control_line);
+    tunnelReleaseInput(transport, state(0)->control_line, true);
     require(pushes == 2 && state(0)->pull_in_flight, "queued push bypassed post-ACK refresh");
     deliverHeldRequest();
     require(pushes == 3 && authTestPeerStats(server, 42).traffic.u == 22 && local(0, true) == 22,
@@ -2939,7 +2940,7 @@ static void testControllerClosingDeadline(void)
     disconnect(0);
     tunnel_t *controller = authTestControllerCreate(clients[0]);
     line_t   *closing = authTestControllerOpen(controller), *other = authTestControllerOpen(controller);
-    tunnelBlockUpstreamPayload(controller, closing);
+    tunnelHoldUpstreamInput(controller, closing);
     authTestControllerPayload(controller, closing);
     tunnelCloseFrom(controller->prev, closing);
     require(closing->close_item && lineCanStartWork(closing, controller) && lineIsAlive(other),
@@ -2983,7 +2984,7 @@ static void testOfflineControllerExpiry(void)
             authTestControllerHoldUpload(clients[0], false);
 #endif
         if (idle == 2)
-            tunnelDownstreamPause(controller, line);
+            tunnelHoldPressure(controller->next, line, true);
         authTestControllerPayload(controller, line);
         require(lineIsAlive(line) && local(0, false) == (idle == 2 ? 0 : 1),
                 "controller arrival queued/forwarding charge failed offline");
@@ -3656,7 +3657,7 @@ static void testStatsRefusalRecovery(void)
         pump(30000);
         require(ts->authenticated && ts->stats_push_refused && ts->pending_batch != NULL && ts->write_paused,
                 "successful Session cleared refusal before its matching ACK");
-        tunnelPrevDownstreamResume(transport, ts->control_line);
+        tunnelReleaseInput(transport, ts->control_line, true);
         for (unsigned i = 0; i < 4; ++i)
             pump(1);
         require(! ts->stats_push_refused && ts->pending_batch == NULL && ts->next_batch_sequence == sequence + 2 &&
@@ -3691,12 +3692,12 @@ static void testFirstUseDuringPausedCatchup(void)
     authenticationclient_tstate_t *ts = state(0);
     require(ts->catchup_entries_count == 1 && ts->progress_timer != NULL && pushes == 0,
             "reconnect did not yield after capturing the first account");
-    tunnelPrevDownstreamPause(transport, ts->control_line);
+    tunnelHoldPressure(transport, ts->control_line, true);
     user_handle_t other = {.generation = atomicLoadU64(&ts->users_generation), .user_id = 43};
     require(authenticationclientUserAddTraffic(clients[0], &other, 7, 0), "second account first use failed");
     pump(1);
     require(pushes == 0 && ts->push_requested, "paused first use was not retained");
-    tunnelPrevDownstreamResume(transport, ts->control_line);
+    tunnelReleaseInput(transport, ts->control_line, true);
     for (unsigned i = 0; i < 4; ++i)
         pump(1);
     require(pushes == 2 && authTestPeerStats(server, 42).traffic.u == 10 &&
@@ -3763,11 +3764,11 @@ static void testSynchronousPagesYield(void)
     for (unsigned i = 0; i < 8; ++i)
     {
         authenticationclientResumeSync(clients[0]);
-        tunnelPrevDownstreamResume(transport, ts->control_line);
+        tunnelReleaseInput(transport, ts->control_line, true);
     }
     authenticationclientRequestPull(clients[0]);
     require(page_requests == 1 && ts->pull_requested && ts->staging.position == 128,
-            "Resume or explicit pull bypassed the published page continuation");
+            "retry or explicit pull bypassed the published page continuation");
     /* Coalesced follow-up traversal is covered separately; isolate this pass. */
     ts->pull_requested = false;
     pump(0);
@@ -4397,6 +4398,7 @@ int main(void)
     testDistributedStream();
     testRetiredMembership();
     testPolicyExpiryClocks();
+    testQuietSubscriptionPressure();
     testIncrementalPolicy();
     testPolicyBalanceOrdering();
     testFreshEpochFailurePreservesSession();

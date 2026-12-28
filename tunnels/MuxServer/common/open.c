@@ -123,11 +123,13 @@ void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
         return;
     }
 
-    // Any inherited Pause follows Init on this service line. A reply
-    // from Init already sees the writer gate installed by muxJoinConnection.
+    // The writer gate precedes Init. Watch the selected service edge once it exists.
     lineRef(child_l);
     tunnelNextUpstreamInit(t, child_l);
     if (lineCanStartWork(child_l, t) && new_child_ls->parent == parent_ls)
+    {
         muxserverSyncChildSource(t, new_child_ls);
+        muxWatchChild(new_child_ls);
+    }
     lineUnref(child_l);
 }

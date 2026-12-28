@@ -11,6 +11,7 @@
  */
 #include "MuxCommon/mux_settings.h"
 #include "mux_tls_close_backpressure_fixture.h"
+#include "net/tunnel_flow_advanced.h"
 
 static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_control)
 {
@@ -31,7 +32,7 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
     mxbRunContinuations();
     mxbRequire(fixture.wire_pauses == startup_releases + 1 && fixture.wire_resumes == startup_releases,
                "TLS wire Pause did not emit exactly one FlowPause");
-    mxbRequire(mxbMuxClientChildIsPaused(&fixture) && tunnelInputBlocked(fixture.tls, fixture.child, false),
+    mxbRequire(mxbMuxClientChildIsPaused(&fixture) && tunnelConsumerPaused(fixture.tls, fixture.child, false),
                "real TlsServer wire Pause did not synchronously pause the MuxClient child");
 
     mxbMuxClientFeedParent(&fixture, cause == kMxbTerminalPeerClose);
@@ -82,7 +83,7 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
                    (credit ? fixture.tls_plaintext_bytes < kMxbPlaintextLength
                            : fixture.tls_plaintext_calls < fixture.expected_mux_data_frames),
                "nested TLS shaping Pause did not stop MuxClient during queued DATA");
-    mxbRequire(mxbTlsServerProducerPaused(&fixture) && tunnelInputBlocked(fixture.tls, fixture.child, false) &&
+    mxbRequire(mxbTlsServerProducerPaused(&fixture) && tunnelInputHeld(fixture.tls, fixture.child, false) &&
                    (credit ? mxbMuxClientChildIsPaused(&fixture) : ! lineTunnelIsAttached(fixture.child, fixture.mux)),
                "TlsServer shaping pressure did not stop the child");
     mxbRequire(mxbMuxClientChildQueuedBytes(&fixture) > 0, "MuxClient popped a second tranche after nested TLS Pause");

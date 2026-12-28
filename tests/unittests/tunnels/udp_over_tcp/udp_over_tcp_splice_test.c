@@ -6,6 +6,7 @@
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
+#include "tunnel_flow_advanced.h"
 
 #ifdef TEST_UOT_SERVER
 #include "UdpOverTcpServer/interface.h"
@@ -35,7 +36,7 @@ static line_t          *line;
 static uint8_t          wire[256 * 1024], plain[256 * 1024];
 static size_t           wire_length, plain_length, measured_reads;
 static uint32_t         datagrams[256];
-static unsigned         wire_calls, plain_calls, inits, finishes, pauses, resumes;
+static unsigned         wire_calls, plain_calls, inits, finishes;
 static bool             measuring, require_splice, close_output, inject_encode, inject_decode;
 static bool             pause_output, startup_payload, startup_pause, close_init, fail_queue;
 static bool             inject_large_decode, withhold_est;
@@ -112,20 +113,6 @@ static void finish(tunnel_t *t, line_t *l)
     ++finishes;
 }
 
-static void recordPause(tunnel_t *t, line_t *l)
-{
-    discard t;
-    discard l;
-    ++pauses;
-}
-
-static void resume(tunnel_t *t, line_t *l)
-{
-    discard t;
-    discard l;
-    ++resumes;
-}
-
 static void est(tunnel_t *t, line_t *l)
 {
     discard t;
@@ -157,10 +144,11 @@ static void init(tunnel_t *t, line_t *l)
         return;
     }
     if (startup_pause)
-        tunnelDownstreamPause(node, l);
+        tunnelHoldPressure(next, l, true);
     if (! withhold_est)
         tunnelPrevDownstreamEst(t, l);
-    twfRequire(wire_calls == 0 && pauses == 0, "Est or Pause reentered Init");
+    twfRequire(wire_calls == 0 && (! startup_pause || tunnelConsumerPaused(prev, l, true)),
+               "Est reentered Init or pressure was delayed");
 }
 
 static void captureWire(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -181,9 +169,9 @@ static void captureWire(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (pause_output)
     {
 #ifdef TEST_UOT_SERVER
-        tunnelUpstreamPause(node, l);
+        tunnelHoldPressure(prev, l, false);
 #else
-        tunnelDownstreamPause(node, l);
+        tunnelHoldPressure(next, l, true);
 #endif
     }
     if (inject_encode)
@@ -219,19 +207,19 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
             destination->port      = 8001;
             decode(node, l, input(ranges, 5, pipe_ranges, 0));
 #ifdef TEST_UOT_SERVER
-            tunnelUpstreamPause(node, l);
+            tunnelHoldPressure(prev, l, false);
 #else
-            tunnelDownstreamPause(node, l);
+            tunnelHoldPressure(next, l, true);
 #endif
             destination->port = 8002;
             decode(node, l, input(ranges + 5, 1, pipe_ranges, 0));
             destination->port = 53;
-            twfRequire(plain_calls == 1 && pauses == 0 && lineRunnableEventCount(l) == 3,
+            twfRequire(plain_calls == 1 && lineRunnableEventCount(l) == 2,
                        "stream decoder reentered before its active callback returned");
         }
         else
         {
-            twfRequire(pauses == plain_calls - 2 && length == 1,
+            twfRequire((tunnelConsumerPaused(prev, l, true) || tunnelConsumerPaused(next, l, false)) && length == 1,
                        "a queued delivery overtook Pause or changed datagram boundaries");
 #ifdef TEST_UOT_SERVER
             twfRequire(destination->port == 7999 + plain_calls, "datagram used the wrong delivery's route");
@@ -241,9 +229,9 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (pause_output)
     {
 #ifdef TEST_UOT_SERVER
-        tunnelDownstreamPause(node, l);
+        tunnelHoldPressure(next, l, true);
 #else
-        tunnelUpstreamPause(node, l);
+        tunnelHoldPressure(prev, l, false);
 #endif
     }
     if (inject_decode)
@@ -274,7 +262,7 @@ static void setup(uint8_t source_protocol)
 {
     expected_source_protocol = source_protocol;
     wire_length = plain_length = measured_reads = 0;
-    wire_calls = plain_calls = inits = finishes = pauses = resumes = 0;
+    wire_calls = plain_calls = inits = finishes = 0;
     measuring = require_splice = close_output = inject_encode = inject_decode = pause_output = false;
     inject_large_decode                                                                      = false;
     expected_identity                                                                        = NULL;
@@ -293,9 +281,7 @@ static void setup(uint8_t source_protocol)
     chain->supports_splice = WW_HAVE_SPLICE;
     prev->fnFinishD = next->fnFinishU = finish;
     next->fnInitU               = init;
-    prev->fnEstD                = est;
-    prev->fnPauseD = next->fnPauseU = recordPause;
-    prev->fnResumeD = next->fnResumeU = resume;
+    prev->fnEstD                      = est;
 #ifdef TEST_UOT_SERVER
     prev->fnPayloadD = captureWire;
     next->fnPayloadU = capturePlain;
@@ -401,7 +387,7 @@ static void testReentrantDecode(void)
     inject_decode = pause_output = true;
     decode(node, line, ordinary(data, sizeof(data)));
     twfRequire(plain_calls == 4 && datagrams[0] == 0 && plain_length == 3 && memcmp(plain, "ABN", 3) == 0 &&
-                   pauses == 4,
+                   (tunnelConsumerPaused(prev, line, true) || tunnelConsumerPaused(next, line, false)),
                "Pause stopped admitted frames or nested input overtook their suffix");
     teardown();
 }
@@ -462,8 +448,10 @@ static void testDeferredRanges(void)
         const uint8_t first[] = {0, 1, 'A'};
         decode(node, line, ordinary(first, sizeof(first)));
         queue_ranges = false;
-        twfRequire(lineIsAlive(line) && plain_calls == 3 && pauses == 1 && plain_length == 3 &&
-                       memcmp(plain, "ABC", 3) == 0 && lineGetDestinationAddressContext(line)->port == 53,
+        twfRequire(lineIsAlive(line) && plain_calls == 3 &&
+                       (tunnelConsumerPaused(prev, line, true) || tunnelConsumerPaused(next, line, false)) &&
+                       plain_length == 3 && memcmp(plain, "ABC", 3) == 0 &&
+                       lineGetDestinationAddressContext(line)->port == 53,
                    "deferred frame delivery changed the route or lost a datagram");
         teardown();
     }
@@ -588,11 +576,12 @@ static void testStartup(void)
     startup_pause = true;
     setup(IP_PROTO_TCP);
     checkInitialized();
-    twfRequire(pauses == 1, "Init-time Pause did not reach previous node");
-    tunnelDownstreamResume(node, line);
-    tunnelUpstreamPause(node, line);
-    tunnelUpstreamResume(node, line);
-    twfRequire(pauses == 2 && resumes == 2 && wire_calls == 0, "Pause/Resume lost forwarding or emitted bytes");
+    twfRequire(tunnelConsumerPaused(prev, line, true), "Init-time Pause did not reach previous node");
+    tunnelReleaseInput(next, line, true);
+    tunnelHoldPressure(prev, line, false);
+    tunnelReleaseInput(prev, line, false);
+    twfRequire(! tunnelConsumerPaused(prev, line, true) && ! tunnelConsumerPaused(next, line, false) && wire_calls == 0,
+               "Pause/Resume lost forwarding or emitted bytes");
     teardown();
     twfSetCase("encoder reentry follows the complete older datagram");
     setup(IP_PROTO_UDP);

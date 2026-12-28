@@ -17,7 +17,7 @@ void httpclientLinestateInitialize(httpclient_lstate_t *ls, tunnel_t *t, line_t 
     bufferqueueAttachBudget(&ls->pending_up, &ls->pending_up_budget);
     const httpclient_tstate_t *ts = tunnelGetState(t);
     h2DataInit(&ls->h2_data, lineGetBufferPool(l), kHttpClientHttp2DataBytes, ts->h2_limits.data_limit);
-    h2OutputInit(&ls->h2_output, t, l, true, httpclientResumeHttp2, ls);
+    h2OutputInit(&ls->h2_output, t, l, true);
     list_init(&ls->split_close_node);
 }
 
@@ -28,13 +28,11 @@ void httpclientLinestateDestroy(httpclient_lstate_t *ls)
         lineZeroState(ls, sizeof(*ls));
         return;
     }
-    tunnelCancelFeedback(&ls->startup.release);
     h2OutputDestroy(&ls->h2_output);
     httpclientSplitCancelStartup(ls);
     closeDrainEnd(&ls->detached_upload);
     httpclientOwnedLineUnlink(ls);
     list_del_init(&ls->split_close_node);
-    tunnelCancelFeedback(&ls->split_output);
     if (ls->session != NULL)
     {
         nghttp2_session_del(ls->session);
@@ -94,6 +92,7 @@ void httpclientCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
             httpclient_lstate_t *wire = lineGetState(ls->carrier_line, t);
             wire->application_line    = NULL;
             h2OutputDetachSource(&wire->h2_output);
+            httpReceiveUnlink(&wire->receive);
             tunnelFailLine(t, ls->carrier_line);
         }
         else if (ls->application_line)

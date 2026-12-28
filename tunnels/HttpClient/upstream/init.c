@@ -28,7 +28,7 @@ void httpclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     httpclient_lstate_t *ls = lineGetState(l, t);
     httpclientLinestateInitialize(ls, t, l);
     if (! httpclientUsesHttp2(ts) && (ts->websocket_enabled || ts->start_mode == kHttpClientStartRawUpgrade))
-        tunnelStartupHold(&ls->startup, t, l);
+        tunnelStartupHold(t, l);
     httpclientStartTransport(t, l);
 }
 
@@ -46,23 +46,16 @@ void httpclientStartTransport(tunnel_t *t, line_t *l)
              httpclientLogTextBytes(ts->path));
     }
 
-    /* An owned carrier Init can still be queued. Publish its association
-     * first and submit all opening bytes through the same ordered edge. */
+    /* The transport can sample pressure when it starts reading in Init.
+     * Keep negotiation reads open even if the application is paused. */
+    const bool http2  = ts->start_mode == kHttpClientStartHttp2;
+    ls->runtime_proto = http2                                     ? kHttpClientRuntimeHttp2
+                        : ts->start_mode == kHttpClientStartHttp1 ? kHttpClientRuntimeHttp1
+                                                                  : kHttpClientRuntimeWaitUpgrade;
+    httpclientUpdateRead(ls);
     tunnelNextUpstreamInit(t, l);
-    bool ok;
-    if (ts->start_mode == kHttpClientStartHttp2)
-    {
-        ls->runtime_proto = kHttpClientRuntimeHttp2;
-        ok                = httpclientTransportEnsureHttp2Session(t, l, ls);
-    }
-    else
-    {
-        const bool upgrade = ts->start_mode != kHttpClientStartHttp1;
-        ls->runtime_proto  = upgrade ? kHttpClientRuntimeWaitUpgrade : kHttpClientRuntimeHttp1;
-        ok                 = httpclientTransportSendHttp1RequestHeaders(t, l);
-    }
+    const bool ok =
+        http2 ? httpclientTransportEnsureHttp2Session(t, l, ls) : httpclientTransportSendHttp1RequestHeaders(t, l);
     if (! ok)
         httpclientTransportCloseBothDirections(t, l, ls);
-    else
-        httpclientUpdateRead(ls);
 }

@@ -17,8 +17,8 @@ tunnel_t *apiserverTunnelCreate(node_t *node)
     t->fnFinishU           = apiserverUpstreamFinish;
     t->onLineCleanup       = apiserverCleanup;
     t->fnPayloadU          = apiserverUpstreamPayload;
-    t->fnPauseU            = apiserverUpstreamPause;
-    t->fnResumeU           = apiserverUpstreamResume;
+    t->onRetryDownstream   = apiserverProgress;
+    t->onProtocolProgress  = apiserverProgress;
     t->onPrepare           = apiserverOnPrepair;
     t->onQuiesceRequest    = apiserverOnQuiesceRequest;
     t->onWorkerQuiesce     = apiserverOnWorkerQuiesce;

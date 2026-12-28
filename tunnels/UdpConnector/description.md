@@ -271,10 +271,11 @@ See [DomainResolver](../../WaterWall-Docs/docs/02-noderefs/DomainResolver.mdx) f
 - Downstream `est` is triggered after the local UDP path is ready.
 
 At 1 KiB of retained payload or charge, the connector blocks its input
-before sending Pause. Later datagrams wait in WaterWall with their own
-routes. When the DNS queues empty, reopen input for replay. Resume the
-producer only on an open edge after the earlier input settles. A new
-lookup can renew the hold. The private queues accept an exact fit at
+and pauses the producer. Later datagrams wait in WaterWall with
+their own routes.
+When the DNS queues empty, input reopens for ordered replay.
+The producer stays paused through replay. A new lookup can renew the hold.
+The private queues accept an exact fit at
 16 MiB of payload and 16 MiB of storage charge, including padding and
 alignment. Even an empty buffer consumes charge.
 All packet-destination DNS queues on a line share this budget. The embedded
@@ -381,12 +382,14 @@ on fixed and pinned lines.
 
 #### Pause behavior
 
-When paused, `UdpConnector` does not queue received datagrams.
+While an earlier datagram awaits delivery or feedback, later datagrams
+for that line wait in a bounded local receive queue.
 
-If a datagram arrives while reads are paused:
-
-- that datagram is dropped
-- reads continue again after resume
+The connector checks the current hold on each arrival and before
+forwarding a queued datagram. An active hold drops the new arrival and any
+datagrams still in this line's local receive queue. A hold that clears
+between checks leaves that queue intact. Other lines on the socket keep
+receiving.
 
 #### Idle timeout behavior
 

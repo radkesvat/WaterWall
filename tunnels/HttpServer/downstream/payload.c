@@ -1,12 +1,6 @@
 #include "structure.h"
-
-static void wireReady(void *userdata)
-{
-    httpserver_lstate_t *ls = userdata;
-    ls->source_paused       = false;
-    if (! httpserverRefreshSource(ls))
-        tunnelFailLine(ls->tunnel, ls->line);
-}
+#include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 void httpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
@@ -18,18 +12,19 @@ void httpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 
     assert(ls->service_started);
+    if (tunnelOutputSealed(t, l, false))
+    {
+        lineReuseBuffer(l, buf);
+        return;
+    }
     if (! httpserverTransportWriteResponse(t, l, ls, buf))
     {
         tunnelFailLine(t, l);
         return;
     }
-    /* HTTP/1 hands complete chunks or WebSocket frames to WW. A silent
-     * transport gate can hold those frames without an advisory Pause. */
-    if (ls->runtime_proto != kHttpServerRuntimeHttp2 && tunnelNeighborPayloadBlocked(t, l, false))
-    {
-        ls->source_paused = true;
-        if (! tunnelDecide(t, l, false, kTunnelDecisionWritable, false, &ls->source_resume, wireReady, ls) ||
-            ! httpserverRefreshSource(ls))
-            tunnelFailLine(t, l);
-    }
+    /* HTTP/1 hands complete chunks or WebSocket frames to WW. A capacity
+     * check can park a frame without applying pressure. */
+    if (ls->runtime_proto != kHttpServerRuntimeHttp2 && tunnelNeighborPayloadBlocked(t, l, false) &&
+        tunnelWriteDrain(t, l, false) == kTunnelFlowWaiting)
+        tunnelHoldDownstreamInput(t, l);
 }

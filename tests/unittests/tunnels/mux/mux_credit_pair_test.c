@@ -10,10 +10,12 @@
 #include "MuxCommon/mux_settings.h"
 #include "MuxCommon/mux_wire.h"
 #include "MuxServer/interface.h"
+#include "net/tunnel_flow_advanced.h"
 #include "wloop_internal.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/payload_gate.h"
 #include "fixtures/protocols/splice_source.h"
 
 enum
@@ -33,8 +35,8 @@ typedef struct stream_s
 {
     line_t *app, *service;
     size_t  sent_up, sent_down, received_up, received_down;
-    size_t  first_up, on_est, on_init, on_pause, on_resume;
-    bool    pause_in_init, finish_in_init, app_paused, service_paused;
+    size_t  first_up, on_est, on_init, on_resume;
+    bool    pause_in_init, finish_in_init;
 
     endpoint_close_t app_close, service_close;
 } stream_t;
@@ -42,13 +44,14 @@ typedef struct stream_s
 typedef struct pair_s
 {
     twf_worker_env_t env;
-    node_t           nodes[5];
+    twf_payload_gate_t wire_gate, reader_gate, peer_gate;
+    node_t             nodes[5], relay_node;
     tunnel_chain_t  *chain;
-    tunnel_t        *source, *client, *wire, *server, *sink;
+    tunnel_t          *source, *client, *wire, *server, *sink, *relay;
     line_t          *parent;
     sbuf_t          *held_wire;
     stream_t         streams[kSlots + 1], *opening;
-    unsigned         parents, services, up_writes, down_writes, splice_writes, producer_pauses;
+    unsigned           parents, services, up_writes, down_writes, splice_writes;
     unsigned         pause_write;
     bool             pause_start;
 } pair_t;
@@ -132,33 +135,24 @@ static void applicationEst(tunnel_t *source, line_t *line)
         sendBytes(s, true, s->on_est);
 }
 
-static void pauseProducer(tunnel_t *endpoint, line_t *line)
+static bool appPaused(stream_t *s)
 {
-    stream_t *s      = lookup(line);
-    bool     *paused = endpoint == pair->source ? &s->app_paused : &s->service_paused;
-    twfRequire(! *paused, "repeated Pause while another hold was active");
-    ++pair->producer_pauses;
-    *paused = true;
-    if (s->on_pause && endpoint == pair->source)
-    {
-        const size_t n = s->on_pause;
-        s->on_pause    = 0;
-        sendBytes(s, true, n);
-    }
+    return tunnelConsumerPaused(pair->source, s->app, true);
+}
+
+static bool servicePaused(stream_t *s)
+{
+    return tunnelConsumerPaused(pair->sink, s->service, false);
 }
 
 static void resumeProducer(tunnel_t *endpoint, line_t *line)
 {
-    stream_t *s      = lookup(line);
-    bool     *paused = endpoint == pair->source ? &s->app_paused : &s->service_paused;
-    twfRequire(*paused, "Resume without a matching Pause");
-    *paused = false;
-    if (s->on_resume && endpoint == pair->source)
-    {
-        const size_t n = s->on_resume;
-        s->on_resume   = 0;
-        sendBytes(s, true, n);
-    }
+    stream_t *s = lookup(line);
+    if (tunnelProduceUpstream(endpoint, line) != kTunnelFlowProceed)
+        return;
+    const size_t n = s->on_resume;
+    s->on_resume   = 0;
+    sendBytes(s, true, n);
 }
 
 static void applicationFinish(tunnel_t *source, line_t *line)
@@ -185,7 +179,7 @@ static void serviceInit(tunnel_t *sink, line_t *line)
     ++pair->services;
     lineRef(line);
     if (s->pause_in_init)
-        tunnelPrevDownstreamPause(sink, line);
+        tunnelHoldPressure(sink, line, true);
     if (lineIsAlive(line) && s->on_init)
         sendBytes(s, false, s->on_init);
     if (lineIsAlive(line) && s->finish_in_init)
@@ -217,7 +211,7 @@ static void wireInit(tunnel_t *wire, line_t *line)
     lineRef(line);
     tunnelNextUpstreamInit(wire, line);
     if (lineIsAlive(line) && pair->pause_start)
-        tunnelPrevDownstreamPause(wire, line);
+        tunnelHoldPressure(wire, line, true);
 }
 
 static void wireUp(tunnel_t *wire, line_t *line, sbuf_t *buf)
@@ -225,7 +219,7 @@ static void wireUp(tunnel_t *wire, line_t *line, sbuf_t *buf)
     ++pair->up_writes;
     pair->splice_writes += sbufIsSplice(buf);
     if (pair->pause_write && --pair->pause_write == 0)
-        tunnelPrevDownstreamPause(wire, line);
+        tunnelHoldPressure(wire, line, true);
     tunnelNextUpstreamPayload(wire, line, buf);
 }
 
@@ -236,7 +230,14 @@ static void wireDown(tunnel_t *wire, line_t *line, sbuf_t *buf)
     tunnelPrevDownstreamPayload(wire, line, buf);
 }
 
-static void setupPair(pair_t *f, uint8_t protocol, bool adaptive_server, bool one_parent_budget)
+typedef enum
+{
+    kDirect,
+    kAppRelay,
+    kServiceRelay
+} reader_path_t;
+
+static void setupPairPath(pair_t *f, uint8_t protocol, bool adaptive_server, bool one_parent_budget, reader_path_t path)
 {
     memoryZero(f, sizeof(*f));
     pair = f;
@@ -281,27 +282,44 @@ static void setupPair(pair_t *f, uint8_t protocol, bool adaptive_server, bool on
     f->server = f->nodes[3].createHandle(&f->nodes[3]);
     f->sink   = tunnelCreate(&f->nodes[4], 0, 0);
     twfRequire(f->source && f->client && f->wire && f->server && f->sink, "Mux pair construction failed");
+    f->source->onRetryUpstream = resumeProducer;
     f->source->fnEstD     = applicationEst;
-    f->source->fnPayloadD = consume;
-    f->source->fnPauseD   = pauseProducer;
-    f->source->fnResumeD  = resumeProducer;
+    f->source->fnPayloadD      = consume;
     f->source->fnFinishD  = applicationFinish;
     f->wire->fnInitU      = wireInit;
     f->wire->fnPayloadU   = wireUp;
     f->wire->fnPayloadD   = wireDown;
     f->sink->fnInitU      = serviceInit;
-    f->sink->fnPayloadU   = consume;
-    f->sink->fnPauseU     = pauseProducer;
-    f->sink->fnResumeU    = resumeProducer;
+    f->sink->fnPayloadU        = consume;
     f->sink->fnFinishU    = serviceFinish;
 
-    tunnel_t *nodes[] = {f->source, f->client, f->wire, f->server, f->sink};
-    for (uint16_t i = 1; i < ARRAY_SIZE(nodes); ++i)
-        tunnelBind(nodes[i - 1], nodes[i]);
-    f->chain = twfChainCreate(nodes, ARRAY_SIZE(nodes), false);
+    if (path != kDirect)
+    {
+        f->relay_node =
+            (node_t) {.type = (char *) "FixtureRelay", .flags = kNodeFlagStreamRelay | kNodeFlagSupportsSplice};
+        f->relay = tunnelCreate(&f->relay_node, 0, 0);
+        twfRequire(f->relay != NULL, "reader relay construction failed");
+    }
+    tunnel_t *nodes[] = {f->source, f->client, f->wire, f->server, f->sink, f->relay};
+    for (uint16_t i = 1; i < ARRAY_SIZE(f->nodes); ++i)
+    {
+        tunnel_t *from = nodes[i - 1];
+        if ((path == kAppRelay && from == f->source) || (path == kServiceRelay && from == f->server))
+        {
+            tunnelBind(from, f->relay);
+            from = f->relay;
+        }
+        tunnelBind(from, nodes[i]);
+    }
+    f->chain = twfChainCreate(nodes, ARRAY_SIZE(f->nodes) + (path != kDirect), false);
     f->client->onPrepare(f->client);
     f->server->onPrepare(f->server);
     twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "pair geometry rejected at prepare");
+}
+
+static void setupPair(pair_t *f, uint8_t protocol, bool adaptive_server, bool one_parent_budget)
+{
+    setupPairPath(f, protocol, adaptive_server, one_parent_budget, kDirect);
 }
 
 static void setup(pair_t *f)
@@ -366,6 +384,8 @@ static void teardown(void)
     tunnelDestroy(pair->source);
     tunnelDestroy(pair->wire);
     tunnelDestroy(pair->sink);
+    if (pair->relay)
+        tunnelDestroy(pair->relay);
     for (size_t i = 0; i < ARRAY_SIZE(pair->nodes); ++i)
     {
         cJSON_Delete(pair->nodes[i].node_settings_json);
@@ -383,40 +403,42 @@ static void nestedStartupAndClose(void)
     stream_t *s   = &f.streams[0];
     s->on_est     = kMuxMaxDataFrameLength + 701;
     s->on_init    = 17;
-    s->on_pause   = 31;
     s->on_resume  = 43;
     openApplication(s);
+    twfRequire(appPaused(s) && tunnelProduceUpstream(f.source, s->app) == kTunnelFlowWaiting,
+               "startup did not stop production and register a retry");
+    sendBytes(s, true, 31); // Already read before the hold.
     // The client queues its preface behind carrier Init before the
-    // transport's Pause reaches it. Only the two prefaces can cross.
-    twfRequire(f.up_writes == 1 && f.down_writes == 1 && s->app_paused && ! s->on_pause &&
-                   s->sent_up == s->on_est + 31 && ! s->received_up && ! s->service,
+    // transport applies its hold. Only the two prefaces can cross.
+    twfRequire(f.up_writes == 1 && f.down_writes == 1 && appPaused(s) && s->sent_up == s->on_est + 31 &&
+                   ! s->received_up && ! s->service,
                "paused startup leaked Data or lost the Est payload and nested late bytes");
-    tunnelPrevDownstreamResume(f.wire, f.parent);
+    tunnelReleaseInput(f.wire, f.parent, true);
     settle();
-    twfRequire(s->service && ! s->app_paused && ! s->on_resume, "preface did not release the startup hold");
+    twfRequire(s->service && ! appPaused(s) && ! s->on_resume, "preface did not release the startup hold");
     checkStream(s);
 
-    tunnelPrevDownstreamPause(f.sink, s->service);
-    tunnelNextUpstreamPause(f.source, s->app);
+    tunnelHoldPressure(f.sink, s->service, true);
+    tunnelHoldPressure(f.source, s->app, false);
     settle();
-    twfRequire(s->app_paused && s->service_paused, "both directions must honor FlowPause independently");
+    twfRequire(appPaused(s) && servicePaused(s), "both directions must honor FlowPause independently");
     sendBytes(s, true, 255);
     sendBytes(s, false, 309);
     twfRequire(s->received_up < s->sent_up && s->received_down < s->sent_down, "traffic bypassed a peer hold");
-    tunnelPrevDownstreamResume(f.sink, s->service);
+    tunnelReleaseInput(f.sink, s->service, true);
     settle();
-    twfRequire(! s->app_paused && s->service_paused && s->sent_up == s->received_up,
+    twfRequire(! appPaused(s) && servicePaused(s) && s->sent_up == s->received_up,
                "one Resume cleared both independent directions");
-    tunnelNextUpstreamResume(f.source, s->app);
+    tunnelReleaseInput(f.source, s->app, false);
     settle();
     checkStream(s);
 
-    tunnelNextUpstreamPause(f.wire, f.parent);
+    tunnelHoldPressure(f.wire, f.parent, false);
     const unsigned before = f.down_writes;
     sendBytes(s, false, kMuxMaxDataFrameLength + 51);
     finishService(s);
     twfRequire(f.down_writes == before && lineIsAlive(s->app), "service close bypassed carrier Pause");
-    tunnelNextUpstreamResume(f.wire, f.parent);
+    tunnelReleaseInput(f.wire, f.parent, false);
     settle();
     checkStream(s);
     twfRequire(! lineIsAlive(s->app), "application missed the service close after trailing DATA");
@@ -447,17 +469,17 @@ static void checkFreshProducer(bool release_due)
             f.env.loop->cur_hrtime += 1000;
         const unsigned before = f.up_writes;
         sendBytes(s, true, 11 + i);
-        twfRequire(! s->app_paused && f.up_writes > before, "fresh producer stalled behind a delivered reply");
+        twfRequire(! appPaused(s) && f.up_writes > before, "fresh producer stalled behind a delivered reply");
     }
     settle();
     checkStream(s);
     f.pause_write = 1;
     sendBytes(s, true, 7);
     settle();
-    twfRequire(s->app_paused, "queued transport Pause missed its writer");
-    tunnelPrevDownstreamResume(f.wire, f.parent);
+    twfRequire(appPaused(s), "queued transport Pause missed its writer");
+    tunnelReleaseInput(f.wire, f.parent, true);
     settle();
-    twfRequire(! s->app_paused, "transport Resume stranded an empty writer");
+    twfRequire(! appPaused(s), "transport Resume stranded an empty writer");
     checkStream(s);
     teardown();
 }
@@ -479,15 +501,14 @@ static void checkBatchedWrites(uint8_t protocol)
         openApplication(&f.streams[i]);
         settle();
         checkStream(&f.streams[i]);
-        twfRequire(f.streams[i].service && ! f.streams[i].app_paused && ! f.streams[i].service_paused,
+        twfRequire(f.streams[i].service && ! appPaused(&f.streams[i]) && ! servicePaused(&f.streams[i]),
                    "expected a writable child after startup");
     }
 
     // The first carrier write waits for this callback batch to return.
-    // Even a brief producer Pause can discard the rest of a UDP burst.
+    // UDP ingress can drop the rest of a burst if it observes a hold.
     for (unsigned up = 0; up < 2; ++up)
     {
-        const unsigned before = f.producer_pauses;
         wloopEnterOperation();
         for (unsigned i = 0; i < 6; ++i)
             sendBytes(&f.streams[i % 2], up, 11 + i);
@@ -497,11 +518,13 @@ static void checkBatchedWrites(uint8_t protocol)
         settle();
         checkStream(&f.streams[0]);
         checkStream(&f.streams[1]);
-        twfRequire(f.producer_pauses == before, "a runnable carrier write paused a producer");
+        for (unsigned i = 0; i < 2; ++i)
+            twfRequire(! appPaused(&f.streams[i]) && ! servicePaused(&f.streams[i]),
+                       "a runnable carrier write paused a producer");
         twfRequire(lineIsAlive(f.parent) && lineIsAlive(f.streams[0].service) && lineIsAlive(f.streams[1].service),
                    "burst retired the carrier or a child");
 
-        // The carrier can send Pause or block delivery silently. Only
+        // The carrier can hold the writer or block delivery silently. Only
         // the first two children have outstanding work during this stall.
         const unsigned writes = up ? f.up_writes : f.down_writes;
         wloopEnterOperation();
@@ -510,27 +533,27 @@ static void checkBatchedWrites(uint8_t protocol)
         if (up)
             sendBytes(&f.streams[1], true, 5);
         else
-            tunnelBlockDownstreamPayload(f.wire, f.parent);
+            twfParkPayload(&f.wire_gate, f.wire, f.parent, false);
         wloopLeaveOperation(f.env.loop);
         if (! up)
         {
-            twfRequire(f.streams[0].service_paused == credit && ! f.streams[1].service_paused,
+            twfRequire(servicePaused(&f.streams[0]) == credit && ! servicePaused(&f.streams[1]),
                        "silent carrier block applied the wrong producer pressure");
-            // A second writer arrives during Unblock. The earlier write
+            // A second writer arrives when the gate reopens. The earlier write
             // parks again before delivery, with no transport notification.
             wloopEnterOperation();
-            tunnelUnblockDownstreamPayload(f.wire, f.parent);
+            twfReleasePayload(&f.wire_gate);
             sendBytes(&f.streams[1], false, 5);
-            tunnelBlockDownstreamPayload(f.wire, f.parent);
+            twfParkPayload(&f.wire_gate, f.wire, f.parent, false);
             wloopLeaveOperation(f.env.loop);
         }
         for (unsigned i = 0; i < 3; ++i)
-            twfRequire((up ? f.streams[i].app_paused : f.streams[i].service_paused) == (credit && i < 2),
+            twfRequire((up ? appPaused(&f.streams[i]) : servicePaused(&f.streams[i])) == (credit && i < 2),
                        "late carrier pressure applied the wrong producer hold");
         if (! credit)
         {
             // Both writers can still add a small burst to the shared FIFO.
-            // A signaled Pause allows the first handoff. A silent gate holds it.
+            // An advisory hold allows the first handoff. A silent gate parks it.
             for (unsigned i = 0; i < 4; ++i)
                 sendBytes(&f.streams[i % 2], up, 11 + i);
             settle();
@@ -542,16 +565,15 @@ static void checkBatchedWrites(uint8_t protocol)
                            "Reactive Mux parked a small burst at a child below high water");
         }
         if (up)
-            tunnelPrevDownstreamResume(f.wire, f.parent);
+            tunnelReleaseInput(f.wire, f.parent, true);
         else
-            tunnelUnblockDownstreamPayload(f.wire, f.parent);
+            twfReleasePayload(&f.wire_gate);
         settle();
         for (unsigned i = 0; i < 3; ++i)
         {
             checkStream(&f.streams[i]);
-            twfRequire(! f.streams[i].app_paused && ! f.streams[i].service_paused, "writer missed Resume");
+            twfRequire(! appPaused(&f.streams[i]) && ! servicePaused(&f.streams[i]), "writer missed Resume");
         }
-        twfRequire(f.producer_pauses == before + (credit ? 2 : 0), "unexpected producer Pause during a carrier stall");
     }
 
     // The second write is a FlowPause for another child. A carrier
@@ -559,18 +581,18 @@ static void checkBatchedWrites(uint8_t protocol)
     wloopEnterOperation();
     f.pause_write = 2;
     sendBytes(&f.streams[0], true, 7);
-    tunnelNextUpstreamPause(f.source, f.streams[1].app);
+    tunnelHoldPressure(f.source, f.streams[1].app, false);
     wloopLeaveOperation(f.env.loop);
     settle();
-    twfRequire(! f.pause_write && f.streams[1].service_paused && ! f.streams[0].app_paused,
+    twfRequire(! f.pause_write && servicePaused(&f.streams[1]) && ! appPaused(&f.streams[0]),
                "a later control stalled a settled writer");
-    tunnelPrevDownstreamResume(f.wire, f.parent);
+    tunnelReleaseInput(f.wire, f.parent, true);
     settle();
-    twfRequire(f.streams[1].service_paused, "carrier Resume cleared a peer FlowPause");
-    tunnelNextUpstreamResume(f.source, f.streams[1].app);
+    twfRequire(servicePaused(&f.streams[1]), "carrier Resume cleared a peer FlowPause");
+    tunnelReleaseInput(f.source, f.streams[1].app, false);
     settle();
     checkStream(&f.streams[0]);
-    twfRequire(! f.streams[1].service_paused, "FlowResume stranded the other direction");
+    twfRequire(! servicePaused(&f.streams[1]), "FlowResume stranded the other direction");
     teardown();
 }
 
@@ -599,7 +621,6 @@ static void creditStagingPressure(void)
         const unsigned high = small ? 2 : 4;
         for (unsigned count = high - 1; count <= high; ++count)
         {
-            const unsigned before = f.producer_pauses;
             wloopEnterOperation();
             sendBytes(s, true, 1);
             for (unsigned i = 0; i < count; ++i)
@@ -608,11 +629,11 @@ static void creditStagingPressure(void)
                 *sbufAppendSpaceInPlace(buf, 1) = pattern(s, true, s->sent_up++);
                 tunnelNextUpstreamPayload(f.source, s->app, buf);
             }
+            twfRequire(appPaused(s) == (count == high), "staging pressure ignored retained charge");
             wloopLeaveOperation(f.env.loop);
             settle();
             checkStream(s);
-            twfRequire(f.producer_pauses == before + (count == high) && ! s->app_paused,
-                       "staging pressure ignored retained charge or stranded the writer");
+            twfRequire(! appPaused(s), "staging pressure ignored retained charge or stranded the writer");
         }
         teardown();
     }
@@ -625,20 +646,31 @@ static void holdWire(tunnel_t *wire, line_t *line, sbuf_t *buf)
     pair->held_wire = buf;
 }
 
-static void orderedReaderFinish(tunnel_t *endpoint, line_t *line)
+static void countReaderFinish(tunnel_t *endpoint, line_t *line)
 {
     stream_t         *s   = lookup(line);
     endpoint_close_t *end = endpoint == pair->source ? &s->app_close : &s->service_close;
-    checkStream(s);
     ++end->finishes;
 }
 
-static void checkOrderedReaderClose(bool up, bool resume_first)
+static void orderedReaderFinish(tunnel_t *endpoint, line_t *line)
 {
-    twfSetCase(up ? (resume_first ? "application Resume before ordered EOF" : "application Pause at ordered EOF")
-                  : (resume_first ? "service Resume before ordered EOF" : "service Pause at ordered EOF"));
+    checkStream(lookup(line));
+    countReaderFinish(endpoint, line);
+}
+
+static void checkOrderedReaderClose(bool up, bool resume_first, bool relayed)
+{
+    static char name[96];
+    snprintf(name,
+             sizeof(name),
+             "%s %s ordered EOF%s",
+             up ? "application" : "service",
+             resume_first ? "Resume before" : "Pause at",
+             relayed ? " through relay" : "");
+    twfSetCase(name);
     pair_t f;
-    setup(&f);
+    setupPairPath(&f, kMuxCredit, false, false, relayed ? (up ? kAppRelay : kServiceRelay) : kDirect);
     stream_t *s = &f.streams[0];
     // Earn the opening Release immediately, outside the observed feedback.
     s->on_est = 256U << 10;
@@ -656,29 +688,28 @@ static void checkOrderedReaderClose(bool up, bool resume_first)
         reader->fnFinishU = orderedReaderFinish;
 
     // The local endpoint has accepted an earlier write behind its gate.
-    tunnelSetPayloadBlocked(reader, local, ! up, true);
+    twfParkPayload(&f.reader_gate, reader, local, ! up);
     sendBytes(s, ! up, 1);
     settle();
     twfRequire(tunnelReceiverPayloadPending(reader, local, ! up), "expected an earlier reply in dispatch");
-    tunnelSetPayloadBlocked(peer, remote, up, true);
-    tunnelNextUpstreamPause(f.source, s->app);
-    tunnelPrevDownstreamPause(f.sink, s->service);
+    twfParkPayload(&f.peer_gate, peer, remote, up);
+    tunnelHoldPressure(f.source, s->app, false);
+    tunnelHoldPressure(f.sink, s->service, true);
     settle();
-    twfRequire(s->app_paused && s->service_paused, "both readers must hold their peer");
+    twfRequire(appPaused(s) && servicePaused(s), "both readers must hold their peer");
     if (resume_first)
     {
-        // An independent silent gate closes before the next dispatch turn.
-        // No local Pause remains for the dispatcher to withdraw at EOF.
-        wloopEnterOperation();
-        tunnelSetPayloadBlocked(reader, local, ! up, false);
-        if (up)
-            tunnelNextUpstreamResume(reader, local);
-        else
-            tunnelPrevDownstreamResume(reader, local);
-        tunnelSetPayloadBlocked(reader, local, ! up, true);
-        wloopLeaveOperation(f.env.loop);
+        // The silent gate stays closed. No local pressure remains
+        // for the dispatcher to withdraw at EOF.
+        tunnelReleaseInput(reader, local, ! up);
         settle();
-        twfRequire(up ? s->service_paused : s->app_paused, "live reader resumed its peer over a parked write");
+        twfRequire(up ? servicePaused(s) : appPaused(s), "live reader resumed its peer over a parked write");
+    }
+    else if (relayed)
+    {
+        // The relay can retain its own hold after the endpoint seals its
+        // edge. Mux may never see a change in its immediate consumer level.
+        tunnelHoldPressure(f.relay, local, ! up);
     }
 
     // The peer needs permission to read the ACK that opens its input.
@@ -702,18 +733,17 @@ static void checkOrderedReaderClose(bool up, bool resume_first)
     else
         tunnelPrevDownstreamPayload(f.wire, f.parent, control);
     settle();
-    twfRequire(! (up ? s->service_paused : s->app_paused), "peer could not resume reads after EOF");
-    tunnelSetPayloadBlocked(peer, remote, up, false);
-    if (up)
-        tunnelPrevDownstreamResume(peer, remote);
-    else
-        tunnelNextUpstreamResume(peer, remote);
+    twfRequire(! (up ? servicePaused(s) : appPaused(s)), "peer could not resume reads after EOF");
+    if (relayed && ! resume_first)
+        tunnelReleaseInput(f.relay, local, ! up);
+    twfReleasePayload(&f.peer_gate);
+    tunnelReleaseInput(peer, remote, up);
     settle();
     twfRequire((up ? s->received_up == s->sent_up : s->received_down == s->sent_down) &&
                    tunnelReceiverPayloadPending(reader, local, ! up) && ! s->app_close.finishes &&
                    ! s->service_close.finishes,
                "final write depended on the earlier reply or Finish overtook it");
-    tunnelSetPayloadBlocked(reader, local, ! up, false);
+    twfReleasePayload(&f.reader_gate);
     settle();
     checkStream(s);
     twfRequire(s->app_close.finishes == 1 && s->service_close.finishes == 1 && s->app_close.cleanups == 1 &&
@@ -728,8 +758,10 @@ static void orderedReaderClose(void)
 {
     for (unsigned up = 0; up < 2; ++up)
     {
-        checkOrderedReaderClose(up, false);
-        checkOrderedReaderClose(up, true);
+        checkOrderedReaderClose(up, false, false);
+        checkOrderedReaderClose(up, true, false);
+        checkOrderedReaderClose(up, false, true);
+        checkOrderedReaderClose(up, true, true);
     }
 }
 
@@ -762,7 +794,7 @@ static void checkFinalCarrierData(bool coalesced, bool reset)
     settle();
     checkStream(s);
     f.wire->fnPayloadU   = holdFinalData;
-    f.wire->fnPauseD     = closeAfterFinalData;
+    f.wire->fnEstD       = closeAfterFinalData;
     const unsigned bytes = coalesced ? 257 : 11;
     sendBytes(s, true, bytes);
     twfRequire(f.held_wire && s->received_up == 3, "missing final carrier data");
@@ -788,7 +820,7 @@ static void checkFinalCarrierData(bool coalesced, bool reset)
         lineReuseBuffer(f.parent, f.held_wire);
         f.held_wire = batch;
     }
-    tunnelPrevDownstreamPause(f.server, f.parent);
+    tunnelDownstreamEst(f.wire, f.parent);
     settle();
     /* The first handoff transfers before Reset, which cancels only
      * the packed suffix. Close must preserve the whole batch. */
@@ -846,9 +878,9 @@ static void deliverFinalData(stream_t *s, data_case_t kind, bool complete, bool 
     {
         // Pause after the peer committed DATA, before the carrier delivers it.
         if (up)
-            tunnelPrevDownstreamPause(pair->sink, s->service);
+            tunnelHoldPressure(pair->sink, s->service, true);
         else
-            tunnelNextUpstreamPause(pair->source, s->app);
+            tunnelHoldPressure(pair->source, s->app, false);
     }
     if (up)
         tunnelNextUpstreamPayload(pair->wire, pair->parent, buf);
@@ -885,10 +917,7 @@ static void checkCarrierLoss(data_case_t kind, bool abort_parent, bool complete,
         openApplication(other);
         settle();
         sibling = up ? other->service : other->app;
-        if (up)
-            tunnelBlockUpstreamPayload(receiver, sibling);
-        else
-            tunnelBlockDownstreamPayload(receiver, sibling);
+        twfParkPayload(&f.reader_gate, receiver, sibling, up);
         sendBytes(other, up, 1);
         settle();
         twfRequire(linePayloadParked(sibling, up), "sibling byte did not reach its own gate");
@@ -925,9 +954,9 @@ static void checkCarrierLoss(data_case_t kind, bool abort_parent, bool complete,
         twfRequire(! lineIsAlive(f.parent) && lineIsAlive(target) && ! end->finishes && *received == before,
                    "complete paused DATA did not survive parent loss");
         if (up)
-            tunnelPrevDownstreamResume(f.sink, target);
+            tunnelReleaseInput(f.sink, target, true);
         else
-            tunnelNextUpstreamResume(f.source, target);
+            tunnelReleaseInput(f.source, target, false);
         settle();
     }
     twfRequire(! lineIsAlive(f.parent) && ! lineIsAlive(target) && *received == before + expected,
@@ -940,10 +969,7 @@ static void checkCarrierLoss(data_case_t kind, bool abort_parent, bool complete,
         twfRequire(lineIsAlive(sibling) && linePayloadParked(sibling, up) && ! other_end->finishes &&
                        ! other_end->cleanups,
                    "carrier loss displaced a blocked sibling");
-        if (up)
-            tunnelUnblockUpstreamPayload(receiver, sibling);
-        else
-            tunnelUnblockDownstreamPayload(receiver, sibling);
+        twfReleasePayload(&f.reader_gate);
         settle();
         checkStream(other);
         twfRequire(! lineIsAlive(sibling) && other_end->finishes == 1 && other_end->cleanups == 1 &&
@@ -953,8 +979,76 @@ static void checkCarrierLoss(data_case_t kind, bool abort_parent, bool complete,
     teardown();
 }
 
+static void checkDepartedReaderLoss(bool up, bool abort_parent, bool relayed)
+{
+    static char name[96];
+    snprintf(name,
+             sizeof(name),
+             "%s after %s EOF%s",
+             abort_parent ? "carrier Abort" : "carrier Finish",
+             up ? "service" : "application",
+             relayed ? " through relay" : "");
+    twfSetCase(name);
+    pair_t f;
+    setupPairPath(&f, kMuxCredit, false, true, relayed ? (up ? kServiceRelay : kAppRelay) : kDirect);
+    if (relayed)
+    {
+        // Also exercise the deferred sibling close pass.
+        f.streams[1].on_est = 1;
+        openApplication(&f.streams[1]);
+        settle();
+        checkStream(&f.streams[1]);
+    }
+    stream_t *s = &f.streams[0];
+    s->on_est   = 1;
+    openApplication(s);
+    settle();
+    checkStream(s);
+    line_t           *target   = up ? s->service : s->app;
+    tunnel_t         *reader   = up ? f.sink : f.source;
+    endpoint_close_t *end      = up ? &s->service_close : &s->app_close;
+    const size_t     *received = up ? &s->received_up : &s->received_down;
+    const size_t      before   = *received;
+    reader->onLineCleanup      = endpointCleanup;
+    if (up)
+        reader->fnFinishU = countReaderFinish;
+    else
+        reader->fnFinishD = countReaderFinish;
+
+    // The endpoint already owns one write in WW. Only the next frame
+    // remains in Mux when the reader leaves and the carrier fails.
+    twfParkPayload(&f.reader_gate, reader, target, up);
+    sendBytes(s, up, 1);
+    settle();
+    deliverFinalData(s, up ? kLaterUpload : kReply, false, false);
+    const mux_line_t *child = lineGetState(target, up ? f.server : f.client);
+    twfRequire(tunnelReceiverPayloadPending(reader, target, up) && bufferqueueGetLength(&child->packed) == 3,
+               "expected a parked write and an unsubmitted three-byte prefix");
+    tunnelCloseAfterInput(reader, target, up);
+    if (abort_parent)
+        tunnelFailLine(f.wire, f.parent);
+    else
+        tunnelCloseFrom(f.wire, f.parent);
+    settle();
+    twfRequire(! lineIsAlive(f.parent) && lineIsAlive(target) && tunnelReceiverPayloadPending(reader, target, up) &&
+                   ! end->cleanups && ! end->finishes && *received == before,
+               "truncation after reader EOF canceled an earlier admitted write");
+    twfReleasePayload(&f.reader_gate);
+    settle();
+    twfRequire(! lineIsAlive(target) && *received == before + 1 && end->cleanups == 1 && end->finishes == 1 &&
+                   end->reason == kLineCleanupNormal,
+               "a departed reader lost its final write or received an obsolete prefix");
+    teardown();
+}
+
 static void carrierLossDuringData(void)
 {
+    for (unsigned up = 0; up < 2; ++up)
+        for (unsigned abort_parent = 0; abort_parent <= 1; ++abort_parent)
+        {
+            checkDepartedReaderLoss(up, abort_parent, false);
+            checkDepartedReaderLoss(up, abort_parent, true);
+        }
     for (unsigned kind = kFirstUpload; kind <= kReply; ++kind)
         for (unsigned abort_parent = 0; abort_parent <= 1; ++abort_parent)
             for (unsigned complete = 0; complete <= 1; ++complete)
@@ -1056,14 +1150,14 @@ static void scarceOpeningCredit(void)
     blocked->pause_in_init = true;
     openApplication(blocked);
     settle();                                  // Exchange prefaces before suppressing server feedback.
-    tunnelNextUpstreamPause(f.wire, f.parent); // Withhold FlowPause and RELEASE.
+    tunnelHoldPressure(f.wire, f.parent, false); // Withhold FlowPause and RELEASE.
     sendBytes(blocked, true, offer.child - 8);
     settle();
     twfRequire(blocked->service && blocked->received_up == 0, "the stalled child received DATA");
     openApplication(waiting);
     sendBytes(waiting, true, offer.floor + 9);
     settle();
-    twfRequire(! waiting->service && waiting->app_paused, "Open escaped with only eight shared bytes free");
+    twfRequire(! waiting->service && appPaused(waiting), "Open escaped with only eight shared bytes free");
     openApplication(small);
     sendBytes(small, true, offer.floor);
     settle();
@@ -1071,13 +1165,13 @@ static void scarceOpeningCredit(void)
     checkStream(small);
 
     f.opening = waiting;
-    tunnelPrevDownstreamResume(f.sink, blocked->service);
+    tunnelReleaseInput(f.sink, blocked->service, true);
     settle();
     checkStream(blocked);
     twfRequire(! waiting->service, "unpublished progress granted credit");
-    tunnelNextUpstreamResume(f.wire, f.parent);
+    tunnelReleaseInput(f.wire, f.parent, false);
     settle();
-    twfRequire(waiting->service && ! waiting->app_paused && f.services == 3,
+    twfRequire(waiting->service && ! appPaused(waiting) && f.services == 3,
                "waiting Open missed returned shared credit");
     checkStream(waiting);
 
@@ -1105,29 +1199,29 @@ static void independentSenderWindows(void)
     settle();
     // Withhold the server's Release. An adaptive sender must still accept
     // a fixed peer's entire upload up to its advertised hard limit.
-    tunnelNextUpstreamPause(f.wire, f.parent);
+    tunnelHoldPressure(f.wire, f.parent, false);
     sendBytes(s, true, 5U << 20);
     settle();
     checkStream(s);
-    twfRequire(! s->app_paused, "server imposed its local target on the fixed client");
-    tunnelNextUpstreamResume(f.wire, f.parent);
+    twfRequire(! appPaused(s), "server imposed its local target on the fixed client");
+    tunnelReleaseInput(f.wire, f.parent, false);
     settle();
 
     // Reverse the hold. The server stops at its initial target until the
     // first Release, then has enough room for a second uninterrupted burst.
-    tunnelPrevDownstreamPause(f.wire, f.parent);
+    tunnelHoldPressure(f.wire, f.parent, true);
     sendBytes(s, false, 5U << 20);
     settle();
-    twfRequire(s->received_down == (4U << 20) && s->service_paused, "server ignored its adaptive target");
-    tunnelPrevDownstreamResume(f.wire, f.parent);
+    twfRequire(s->received_down == (4U << 20) && servicePaused(s), "server ignored its adaptive target");
+    tunnelReleaseInput(f.wire, f.parent, true);
     settle();
     checkStream(s);
-    tunnelPrevDownstreamPause(f.wire, f.parent);
+    tunnelHoldPressure(f.wire, f.parent, true);
     sendBytes(s, false, 5U << 20);
     settle();
     checkStream(s);
-    twfRequire(! s->service_paused, "server failed to grow on a coalesced Release");
-    tunnelPrevDownstreamResume(f.wire, f.parent);
+    twfRequire(! servicePaused(s), "server failed to grow on a coalesced Release");
+    tunnelReleaseInput(f.wire, f.parent, true);
     settle();
     teardown();
 }
@@ -1141,8 +1235,8 @@ static void replaceParent(bool budgeted)
     openApplication(old);
     settle();
     twfRequire(old->service, "failed to attach the first service");
-    tunnelPrevDownstreamPause(f.wire, f.parent);
-    tunnelNextUpstreamPause(f.source, old->app);
+    tunnelHoldPressure(f.wire, f.parent, true);
+    tunnelHoldPressure(f.source, old->app, false);
     sendBytes(old, false, 333);
     settle();
     twfRequire(! old->received_down, "paused destination unexpectedly received a payload");
@@ -1157,7 +1251,7 @@ static void replaceParent(bool budgeted)
         openApplication(early);
         twfRequire(f.parents == 1 && ! lineIsAlive(early->app) && lineIsAlive(old->app),
                    "detached input lost its reservation or was evicted to open a parent");
-        tunnelNextUpstreamResume(f.source, old->app);
+        tunnelReleaseInput(f.source, old->app, false);
         settle();
         checkStream(old);
     }
@@ -1170,7 +1264,7 @@ static void replaceParent(bool budgeted)
     checkStream(fresh);
     if (! budgeted)
     {
-        tunnelNextUpstreamResume(f.source, old->app);
+        tunnelReleaseInput(f.source, old->app, false);
         settle();
         checkStream(old);
     }
@@ -1264,15 +1358,15 @@ static void spliceAndStagedSuffix(void)
     checkStream(s);
     twfRequire(f.splice_writes == 2, "eligible direct writes unnecessarily materialized the private pipe");
 
-    tunnelNextUpstreamPause(f.wire, f.parent);
-    tunnelPrevDownstreamPause(f.sink, s->service);
+    tunnelHoldPressure(f.wire, f.parent, false);
+    tunnelHoldPressure(f.sink, s->service, true);
     sendSplice(s, true);  // FlowPause is still waiting, retain in server receive queue.
     sendSplice(s, false); // A blocked server write must stage the full logical range.
     settle();
     twfRequire(s->received_up < s->sent_up && s->received_down < s->sent_down,
                "blocked pipe data escaped the staging or receive queue");
-    tunnelPrevDownstreamResume(f.sink, s->service);
-    tunnelNextUpstreamResume(f.wire, f.parent);
+    tunnelReleaseInput(f.sink, s->service, true);
+    tunnelReleaseInput(f.wire, f.parent, false);
     settle();
     checkStream(s);
     teardown();

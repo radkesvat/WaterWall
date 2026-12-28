@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_flow_advanced.h"
 
 void streamfragmenterLinestateInitialize(streamfragmenter_lstate_t *ls, tunnel_t *t, line_t *l)
 {
@@ -23,8 +24,6 @@ void streamfragmenterCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reaso
 {
     discard                    reason;
     streamfragmenter_lstate_t *ls = lineGetState(l, t);
-    tunnelCancelFeedback(&ls->handoff);
-    tunnelCancelFeedback(&ls->release);
     tunnelCancelDrain(&ls->timer_op);
     tunnelCancelDrain(&ls->wake_op);
     if (wloopDeferPending(&ls->wake))
@@ -62,8 +61,8 @@ void streamfragmenterTryTransparent(tunnel_t *t, line_t *l)
             tunnelCompleteFinish(t, l);
         return;
     }
-    if (ls->waiting_for_est || ls->draining || tunnelFeedbackPending(&ls->handoff) || wloopDeferPending(&ls->wake) ||
-        ls->head != NULL || ls->timer != NULL || ls->source_paused || ls->protocol == kStreamFragmenterCollecting)
+    if (ls->waiting_for_est || wloopDeferPending(&ls->wake) || ls->head || ls->timer ||
+        tunnelRetryPending(t, l, true) || tunnelInputHeld(t, l, true) || tunnelInputReleasing(t, l, true))
         return;
     if (ts->timed && getHRTimeUs() >= ls->deadline_us)
         ls->exhausted = true;

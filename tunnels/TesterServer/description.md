@@ -306,21 +306,24 @@ In packet mode:
 - when `packet-ipv4` is enabled, that packet must be a complete non-fragmented IPv4 packet with the configured
   protocol and the expected source and destination addresses for that direction
 - after a request packet is verified, a response packet for the same chunk index is queued
-- downstream response sending is scheduled on the line worker loop so request verification can complete cleanly first
+- the worker schedules the reply after verifying the request packet
 
 #### Response send and backpressure
 
-Responses always go back on the downstream path with `tunnelPrevDownstreamPayload()`.
+Stream responses travel downstream with `tunnelPrevDownstreamPayload()`.
+Packet responses follow the opposite direction to the incoming request.
 
 In stream mode:
 
 - with `streaming-response=false`, all response chunks are sent only after the full request sequence is verified
 - with `streaming-response=true`, response chunks are sent in order as request verification advances
-- upstream `Pause` and `Resume` toggle response sending for backpressure
+- the server checks current output pressure before sending each response
 
 By default, each task sends at most one response buffer, capped at the pool's large buffer size.
 The next task runs on a later loop turn without an added delay. With a positive `max-payload-size`,
 `split-payload-burst` and `split-payload-delay-ms` control pacing.
+The delay between bursts still applies when an intermediate relay
+queues the next request or releases a hold during response delivery.
 
 In packet mode:
 

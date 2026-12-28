@@ -16,8 +16,6 @@ add_library(ReverseClient STATIC
                     downstream/est.c
                     downstream/fin.c
                     downstream/payload.c
-                    downstream/pause.c
-                    downstream/resume.c
   
 )
 

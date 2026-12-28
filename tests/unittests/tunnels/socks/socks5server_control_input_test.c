@@ -18,6 +18,7 @@
 #include "fixtures/protocols/splice_source.h"
 #include "socks5server_lines.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 static tunnel_t        *server, *prev, *next;
 static line_t          *control;
@@ -258,7 +259,7 @@ static void initNext(tunnel_t *t, line_t *l)
         tunnelDownstreamPayload(server, l, bytes("R", 1));
     }
     if (pause_init)
-        tunnelDownstreamPause(server, l);
+        tunnelHoldPressure(next, l, true);
     if (queued_input != kNoQueuedInput)
     {
         if (queued_input == kLargeBacking)
@@ -307,11 +308,10 @@ static void setupMode(bool auth, bool udp_only)
     chain->supports_splice = WW_HAVE_SPLICE;
     prev->fnPayloadD = reply;
     prev->fnFinishD        = ownerFinish;
-    prev->fnEstD        = established;
-    prev->fnPauseD = prev->fnResumeD                = noop;
+    prev->fnEstD                                    = established;
     next->fnInitU                                   = initNext;
     next->fnPayloadU                                = upstream;
-    next->fnFinishU = next->fnPauseU = next->fnResumeU = noop;
+    next->fnFinishU                                 = noop;
     control                                         = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(control), IP_PROTO_TCP);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(control), IP_PROTO_TCP);
@@ -510,7 +510,7 @@ static void advisoryPause(void)
     sendBytes(data, sizeof(data));
     twfRequire(captured_len == 3 && memoryEqual(captured, "AIP", 3), "Init Pause delayed or reordered ready input");
     sendBytes("B", 1);
-    tunnelDownstreamResume(server, control);
+    tunnelReleaseInput(next, control, true);
     twfRequire(captured_len == 4 && memoryEqual(captured, "AIPB", 4), "Resume duplicated or reordered ready input");
     teardown();
 }
@@ -759,7 +759,7 @@ static void spliceNegotiation(void)
     sendBytes(wire, sizeof(wire));
     twfRequire(captured_len == 3 && memoryEqual(captured, "AIP", 3), "Init Pause delayed or reordered splice input");
     sendBytes("B", 1);
-    tunnelDownstreamResume(server, control);
+    tunnelReleaseInput(next, control, true);
     twfRequire(captured_len == 4 && memoryEqual(captured, "AIPB", 4), "Resume duplicated or reordered splice input");
     teardown();
     for (unsigned auth = 0; auth < 2; ++auth)

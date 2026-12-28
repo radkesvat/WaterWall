@@ -352,14 +352,11 @@ tunnel_t *vmessclientTunnelCreate(node_t *node)
     t->fnInitU    = &vmessclientTunnelUpstreamInit;
     t->fnFinishU  = &vmessclientTunnelUpstreamFinish;
     t->fnPayloadU = &vmessclientTunnelUpstreamPayload;
-    t->fnPauseU   = &vmessclientTunnelUpstreamPause;
-    t->fnResumeU  = &vmessclientTunnelUpstreamResume;
     t->fnEstD     = &vmessclientTunnelDownstreamEst;
     t->fnFinishD  = &vmessclientTunnelDownstreamFinish;
     t->fnPayloadD = &vmessclientTunnelDownstreamPayload;
-    t->fnPauseD   = &vmessclientTunnelDownstreamPause;
-    t->fnResumeD  = &vmessclientTunnelDownstreamResume;
 
+    t->onProtocolProgress = vmessclientProgress;
     t->onLineCleanup = vmessclientCleanup;
     t->onDestroy = &vmessclientTunnelDestroy;
 

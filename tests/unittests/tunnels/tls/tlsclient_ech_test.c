@@ -444,8 +444,6 @@ static void fixtureSetup(ech_fixture_t *f, bool correct_keys, bool secret_certif
     f->prev->fnFinishD  = prevFinish;
     tunnel_t *path[]    = {f->prev, f->tls, f->next};
     f->chain            = twfChainCreate(path, ARRAY_SIZE(path), false);
-    f->prev->fnPauseD   = nextFinish;
-    f->prev->fnResumeD  = nextFinish;
 }
 
 static void requireWireHello(const sbuf_t *hello, const char *expected_name)

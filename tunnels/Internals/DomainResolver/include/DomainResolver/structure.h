@@ -2,6 +2,7 @@
 
 #include "DomainResolver/interface.h"
 #include "DomainResolver/transport.h"
+#include "tunnel_progress.h"
 #include "tunnel_startup.h"
 #include "wwapi.h"
 
@@ -72,18 +73,14 @@ typedef enum
 {
     kDomainResolverSubmitLookup,
     kDomainResolverOpenResolved,
-    kDomainResolverReplayWrites,
-    kDomainResolverAwaitReceiver
+    kDomainResolverReplayWrites
 } domainresolver_replay_action_t;
 
-/* One wakeup for custom DNS submission, resolved Init, writes or feedback.
- * The owning slot cancels this record before closing or becoming transparent. */
+/* Only lookup submission and independent datagram work need a loop wake.
+ * A blocked normal datagram writer parks in the dispatcher instead. */
 typedef struct domainresolver_replay_s
 {
-    union {
-        wloop_deferred_t       wake;
-        tunnel_feedback_wait_t receiver;
-    };
+    wloop_deferred_t               wake;
     tunnel_t                      *resolver;
     line_t                        *line;
     domainresolver_replay_action_t action;
@@ -93,28 +90,22 @@ typedef struct domainresolver_lstate_s
 {
     // Only resolver-created DNS normal lines carry a transport association.
     void *dns_transport;
-    union {
-        tunnel_startup_t startup; // Normal stream, selected before the next Init changes the offer.
-        struct
-        {
-            // UDP must accept the initiating datagram before applying pressure.
-            buffer_budget_t                        pending_budget;
-            buffer_queue_t                         pending;
-            domainresolver_route_queue_t           routes;
-            const domainresolver_datagram_route_t *current_route;
-        };
-    };
+    // UDP must accept the initiating datagram before applying pressure.
+    buffer_budget_t                        pending_budget;
+    buffer_queue_t                         pending;
+    domainresolver_route_queue_t           routes;
+    const domainresolver_datagram_route_t *current_route;
     address_context_t                     *initial_datagram_destination;
     domainresolver_replay_t               *replay;
     bool                                   capture_datagram_routes;
     bool                                   init_dispatching;
     bool                                   draining;
     bool                                   stream;
-    bool                   pending_source_hold; // Local hold through last-write feedback, independent of next_paused.
-    bool                   next_paused;
-    bool                   prev_paused;
-    bool                   read_pause_sent; // Receiver pressure forwarded to next after Init.
-    bool                   source_paused;   // Combined DNS/backlog and next-side pressure sent to prev.
+    bool                                   pending_source_hold; // Local datagram hold through last-write feedback.
+    bool                                   packet_write_paused;
+    bool                                   packet_read_paused;
+    bool                                   packet_source_paused;
+    bool                                   packet_read_pause_sent; // Receiver pressure forwarded to next after Init.
     domainresolver_phase_t phase;
 } domainresolver_lstate_t;
 
@@ -124,6 +115,8 @@ enum
     kTunnelStateSize                           = sizeof(domainresolver_tstate_t),
     kLineStateSize                             = sizeof(domainresolver_lstate_t)
 };
+
+void domainresolverProgress(tunnel_t *t, line_t *line);
 
 WW_EXPORT tunnel_t    *domainresolverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t domainresolverTunnelApi(tunnel_t *instance, sbuf_t *message);
@@ -155,9 +148,9 @@ void domainresolverCloseLine(tunnel_t *t, line_t *l);
 /* Both operations can close the line or make the resolver transparent.
  * DNS completions and loop wakes run independently of a flow frame. */
 void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent);
-void domainresolverDrainPending(tunnel_t *t, line_t *l, bool independent);
+void domainresolverDrainPending(tunnel_t *t, line_t *l);
 
-void domainresolverUpdateSourcePressure(tunnel_t *t, line_t *l);
+void domainresolverUpdatePacketPressure(tunnel_t *t, line_t *l);
 
 bool      domainresolverConfigureTransport(tunnel_t *t, const cJSON *settings);
 tunnel_t *domainresolverDnsHeadOwner(tunnel_t *head);

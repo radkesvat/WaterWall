@@ -6,12 +6,11 @@
 
 static void initializeTunnelCallbacks(tunnel_t *t)
 {
-    t->fnInitU    = &tcpconnectorTunnelUpstreamInit;
-    t->fnFinishU  = &tcpconnectorTunnelUpstreamFinish;
-    t->onLineCleanup = tcpAdapterCleanup;
-    t->fnPayloadU = &tcpconnectorTunnelUpstreamPayload;
-    t->fnPauseU   = &tcpconnectorTunnelUpstreamPause;
-    t->fnResumeU  = &tcpconnectorTunnelUpstreamResume;
+    t->fnInitU           = &tcpconnectorTunnelUpstreamInit;
+    t->fnFinishU         = &tcpconnectorTunnelUpstreamFinish;
+    t->onLineCleanup     = tcpAdapterCleanup;
+    t->fnPayloadU        = &tcpconnectorTunnelUpstreamPayload;
+    t->onRetryDownstream = tcpAdapterRetryRead;
 
     t->onDescribe      = &tcpconnectorTunnelDescribe;
     t->onStart         = &tcpconnectorTunnelOnStart;

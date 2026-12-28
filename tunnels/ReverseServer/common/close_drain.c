@@ -1,3 +1,4 @@
+#include "../../Internals/paired_streams.h"
 #include "structure.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_stream.h"
@@ -73,7 +74,6 @@ void reverseserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_conte
     for (reverseserver_lstate_t *ls = ts->workers[wid].active; ls; ls = ls->next_active)
     {
         discard wloopDeferCancel(getWorkerLoop(wid), &ls->wake);
-        tunnelCancelFeedback(&ls->delivery);
         closeDrainCancelTimer(&ls->close_drain);
     }
 }
@@ -114,13 +114,6 @@ static void replayClose(void *userdata)
             reverseserverPumpClose(t, line);
             break;
         }
-        if (ls->source_paused)
-        {
-            // A departed peer no longer holds the survivor's read side.
-            ls->source_paused = false;
-            tunnelPrevDownstreamResume(t, line);
-            continue;
-        }
         if (reverseserverOutputPending(ls))
             break;
         if (ls->activation != NULL)
@@ -140,7 +133,7 @@ static void replayClose(void *userdata)
             reverseserverCloseLine(t, line);
             break;
         }
-        if (ls->output_paused)
+        if (pairedWaitWritable(t, line, false))
             break;
         sbuf_t *buf = tunnelPopStreamPiece(line, &ls->pending);
         bytes += sbufGetLength(buf);
@@ -155,7 +148,8 @@ static void replayClose(void *userdata)
 void reverseserverPumpClose(tunnel_t *t, line_t *line)
 {
     reverseserver_lstate_t *ls = lineGetState(line, t);
-    if (! wloopDeferPending(&ls->wake) && ! tunnelFeedbackPending(&ls->delivery))
+    if (! wloopDeferPending(&ls->wake) &&
+        ! tunnelNotifyPending(t, line, false, kNotifyDelivery | kNotifyGateOpen | kNotifyWritable))
         discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, replayClose, ls);
 }
 
@@ -182,7 +176,7 @@ void reverseserverFinishHalf(tunnel_t *t, line_t *line)
     receiver->reverse_line = from_user ? survivor : NULL;
     if (wloopDeferPending(&receiver->wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &receiver->wake);
-    tunnelCancelFeedback(&receiver->delivery);
+    tunnelCancelNotify(t, survivor, false, kNotifyPressure | kNotifyWritable | kNotifyDelivery | kNotifyGateOpen);
     source->phase = kReverseHalfClosed;
     if (receiver->activation == NULL && bufferqueueGetEntryCount(&receiver->pending) == 0 &&
         ! tunnelPayloadPending(survivor, false))
@@ -200,5 +194,6 @@ void reverseserverFinishHalf(tunnel_t *t, line_t *line)
         cancelCloseDrain(&receiver->close_drain, "close drain timer refused");
         return;
     }
+    tunnelReleaseUpstreamInput(t, survivor);
     reverseserverPumpClose(t, survivor);
 }

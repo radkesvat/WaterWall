@@ -182,8 +182,6 @@ static void fixtureSetupWithLargeAlpn(session_fixture_t *f, uint16_t version, bo
     f->next->fnFinishU  = ignoreControl;
     f->prev->fnPayloadD = prevPayload;
     f->prev->fnFinishD  = ignoreControl;
-    f->prev->fnPauseD   = ignoreControl;
-    f->prev->fnResumeD  = ignoreControl;
     tunnel_t *path[]    = {f->prev, f->tls, f->next};
     f->chain            = twfChainCreate(path, ARRAY_SIZE(path), false);
     f->takeover         = takeover;

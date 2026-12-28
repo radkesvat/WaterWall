@@ -145,7 +145,7 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
         preconnectclientRecordFailure(pool);
     }
 
-    tunnelCancelFeedback(&spare->delivery);
+    preconnectclientCancelProgress(spare);
     const bool failed = carrier->aborting || (taken && application->aborting) ||
                         origin == kPreConnectClientCloseHeldOverflow || wloopIsQuiescing(getCurrentWorkerLoop());
     bufferqueueDestroy(&spare->pending_payloads);

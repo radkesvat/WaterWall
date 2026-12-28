@@ -13,5 +13,5 @@ void testerserverTunnelDownstreamPause(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    ls->response_paused = true;
+    ls->packet_paused = true;
 }

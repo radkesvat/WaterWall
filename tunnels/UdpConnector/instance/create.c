@@ -6,11 +6,10 @@
 
 static void initializeTunnelCallbacks(tunnel_t *t)
 {
+    t->onProtocolProgress = udpconnectorProgress;
     t->onLineCleanup = udpconnectorLinestateDestroy;
     t->fnInitU       = &udpconnectorTunnelUpstreamInit;
-    t->fnPayloadU = &udpconnectorTunnelUpstreamPayload;
-    t->fnPauseU   = &udpconnectorTunnelUpstreamPause;
-    t->fnResumeU  = &udpconnectorTunnelUpstreamResume;
+    t->fnPayloadU    = &udpconnectorTunnelUpstreamPayload;
 
     t->onDescribe      = &udpconnectorTunnelDescribe;
     t->onWorkerQuiesce = &udpconnectorTunnelOnWorkerQuiesce;

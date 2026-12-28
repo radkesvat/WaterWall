@@ -18,53 +18,75 @@ void kcpserverSetCarrierReadHold(kcpserver_session_t *session, bool held)
     }
 }
 
-void kcpserverRelayToCarrier(kcpserver_carrier_t *carrier, TunnelFlowRoutineEst callback)
+/* Each service owns one share of its carrier's read suspension. */
+static void checkService(kcpserver_session_t *session)
 {
-    if (carrier->active)
-        callback(carrier->tunnel, carrier->line);
-}
-
-static void resumeService(void *user)
-{
-    kcpserver_session_t *session = user;
     kcpserver_carrier_t *carrier = session->carrier;
-    if (! carrier->active || ! session->service || ! tunnelCanSend(carrier->tunnel, session->service, true) ||
-        ! tunnelCanSend(carrier->tunnel, carrier->line, false) || carrier->transport_paused ||
-        kcpSessionIsPressured(session->engine))
-        return;
-    session->service_paused = false;
-    tunnelNextUpstreamResume(carrier->tunnel, session->service);
-}
-
-static void deliverServicePressure(kcpserver_session_t *session, bool paused)
-{
-    line_t *service = session->service;
-    kcpserver_carrier_t *carrier = session->carrier;
-    if (service == NULL || ! carrier->active)
-        return;
-    if (! paused)
+    if (sessionOutputLevel(carrier->tunnel, session->service, true))
     {
-        const bool waiting =
-            tunnelAfterLinkedPayload(service, carrier->line, false, &session->resume_feedback, resumeService, session);
-        discard waiting;
-        return;
+        session->output.release_reads = false;
+        kcpserverSetCarrierReadHold(session, true);
+        tunnelHoldPressure(carrier->tunnel, carrier->line, true);
     }
-    // A repeated carrier hold can reach us before the service has
-    // consumed its initial Pause and submitted writes. One notification
-    // covers that batch. Settled repeats are still relayed.
-    if (session->service_paused && tunnelDispatchHasRunnableEntries(service))
-        return;
-    session->service_paused = true;
-    tunnelNextUpstreamPause(carrier->tunnel, service);
+    else if (session->carrier_read_held)
+        sessionOutputAllowReads(&session->output, session->service);
 }
 
 void kcpserverSessionPressure(void *user, bool paused)
 {
     kcpserver_session_t *session = user;
-    sessionGateProducer(session->carrier->tunnel, session->service, false, paused);
-    if (! session->carrier->transport_paused && session->service_paused != paused)
+    if (session->carrier->active)
+        sessionUpdateProducer(&session->output, session->carrier->line, session->service, paused);
+}
+
+static void sessionProgress(tunnel_t *t, line_t *line, kcpserver_session_t *session)
+{
+    kcpserver_carrier_t *carrier = session->carrier;
+    line_t              *service = session->service;
+    if (! carrier->active || ! kcpSessionIsAlive(session->engine) || ! sessionAdmitDrive(t, carrier->line, service))
+        return;
+    if (service)
     {
-        deliverServicePressure(session, paused);
+        if (line == service && tunnelNotified(t, line, true, kNotifyPressure))
+            checkService(session);
+        if (line == carrier->line && tunnelNotified(t, line, false, kNotifyPressure | kNotifyTurn))
+            kcpserverSessionPressure(session, kcpSessionIsPressured(session->engine));
+        if (sessionRecheckProducer(&session->output, line, carrier->line, service) &&
+            ! kcpSessionIsPressured(session->engine))
+            tunnelReleaseDownstreamInput(t, service);
+        if (sessionRecheckReads(&session->output, line, carrier->line, service))
+        {
+            kcpserverSetCarrierReadHold(session, false);
+            if (! carrier->carrier_read_holds)
+                tunnelReleaseUpstreamInput(t, carrier->line);
+        }
+    }
+    if (sessionOutputReady(&session->output, carrier->line, service, session->carrier_read_held))
+        kcpSessionContinue(session->engine);
+}
+
+void kcpserverProtocolProgress(tunnel_t *t, line_t *line)
+{
+    kcpserver_lstate_t *ls = lineGetState(line, t);
+    if (ls->kind == kKcpServerService)
+    {
+        sessionProgress(t, line, ls->session);
+        return;
+    }
+    // A single carrier notification serves every session. Native progress
+    // can detach any of them, including the last owner of a drain.
+    kcpserver_session_t *sessions[kKcpMaximumSessions];
+    size_t               count = 0;
+    for (kcpserver_session_t *session = ls->carrier->sessions; session; session = session->next)
+    {
+        assert(count < ARRAY_SIZE(sessions));
+        kcpSessionRetain(session->engine);
+        sessions[count++] = session;
+    }
+    for (size_t i = 0; i < count; ++i)
+    {
+        sessionProgress(t, line, sessions[i]);
+        kcpSessionRelease(sessions[i]->engine);
     }
 }
 
@@ -72,25 +94,9 @@ void kcpserverStartService(kcpserver_session_t *session)
 {
     kcpserver_carrier_t *carrier = session->carrier;
     kcp_session_t       *engine  = session->engine;
-    /* CONFIRM runs on the carrier. Service Init queues ahead of pressure and data. */
+    sessionLinkCarrier(&session->output, carrier->line, session->service);
     tunnelNextUpstreamInit(carrier->tunnel, session->service);
-    if ((carrier->transport_paused && tunnelCanSend(carrier->tunnel, carrier->line, false)) ||
-        kcpSessionIsPressured(engine))
-    {
-        deliverServicePressure(session, true);
-    }
+    checkService(session);
     kcpSessionSetReady(engine);
     kcpSessionStart(engine);
-}
-
-void kcpserverRelayToServices(kcpserver_carrier_t *carrier, bool paused)
-{
-    /* From the carrier handler, every service is a different line. Pressure
-     * joins each service's FIFO behind its Init before any sibling runs. */
-    carrier->transport_paused = paused;
-    for (kcpserver_session_t *session = carrier->sessions; session != NULL; session = session->next)
-    {
-        if (! kcpSessionIsPressured(session->engine))
-            deliverServicePressure(session, paused);
-    }
 }

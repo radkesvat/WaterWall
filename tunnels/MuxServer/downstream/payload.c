@@ -11,7 +11,11 @@ void muxserverTunnelDownstreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
     }
     muxserver_lstate_t *child_ls = lineGetState(child_l, t);
 
-    assert(child_ls->is_child);
+    if (! child_ls->is_child)
+    {
+        muxReactiveDeliver(child_ls, buf);
+        return;
+    }
 
     if (UNLIKELY(child_ls->close_state != kMuxChildCloseOpen))
     {
@@ -33,5 +37,5 @@ void muxserverTunnelDownstreamPayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
     if (child_ls->parent->parent_state->credit != NULL)
         muxCreditSend(child_ls->parent->parent_state->credit, child_ls->connection_id, buf);
     else
-        discard muxReactiveSend(child_ls, buf);
+        muxReactiveSend(child_ls, buf);
 }

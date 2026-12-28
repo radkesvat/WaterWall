@@ -12,9 +12,5 @@ tunnel_t *connectionstripeclientTunnelCreate(node_t *node)
     t->fnFinishU  = connectionstripeclientTunnelUpstreamFinish;
     t->fnFinishD  = connectionstripeclientTunnelDownstreamFinish;
     t->fnEstD     = connectionstripeclientTunnelDownstreamEst;
-    t->fnPauseU   = connectionstripeclientTunnelUpstreamPause;
-    t->fnPauseD   = connectionstripeclientTunnelDownstreamPause;
-    t->fnResumeU  = connectionstripeclientTunnelUpstreamResume;
-    t->fnResumeD  = connectionstripeclientTunnelDownstreamResume;
     return t;
 }

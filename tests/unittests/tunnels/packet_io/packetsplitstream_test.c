@@ -136,8 +136,8 @@ static void checkSplit(bool refuse)
         tunnelNextUpstreamInit(head, packet);
         for (unsigned i = 0; i < 2; ++i)
         {
-            tunnelNextUpstreamPause(head, packet);
-            tunnelPrevDownstreamResume(down_node.instance, packet);
+            tunnelPacketNextUpstreamPause(head, packet);
+            tunnelPacketPrevDownstreamResume(down_node.instance, packet);
             tunnelNextUpstreamPayload(head, packet, bufferpoolGetSmallBuffer(env.pool));
             tunnelPrevDownstreamPayload(down_node.instance, packet, bufferpoolGetSmallBuffer(env.pool));
         }

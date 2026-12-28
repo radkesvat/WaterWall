@@ -12,7 +12,7 @@
 //
 // Upstream (toward next) events are upper case, downstream (toward prev) events are lower case:
 //
-//   I/i Init   E/e Est   P/p Payload   F/f Finish   U/u Pause   R/r Resume
+//   I/i Init   E/e Est   P/p Payload   F/f Finish   (packet only) U/u Pause   R/r Resume
 
 enum
 {
@@ -172,8 +172,8 @@ static tunnel_t *twfCreatePrevTunnelWithState(twf_trace_t *trace, size_t line_st
     t->fnEstD     = twfPrevEst;
     t->fnPayloadD = twfPrevPayload;
     t->fnFinishD  = twfPrevFinish;
-    t->fnPauseD   = twfPrevPause;
-    t->fnResumeD  = twfPrevResume;
+    t->fnPacketPauseD  = twfPrevPause;
+    t->fnPacketResumeD = twfPrevResume;
     return t;
 }
 
@@ -195,7 +195,7 @@ static tunnel_t *twfCreateNextTunnel(twf_trace_t *trace)
     t->fnEstU     = twfNextEst;
     t->fnPayloadU = twfNextPayload;
     t->fnFinishU  = twfNextFinish;
-    t->fnPauseU   = twfNextPause;
-    t->fnResumeU  = twfNextResume;
+    t->fnPacketPauseU  = twfNextPause;
+    t->fnPacketResumeU = twfNextResume;
     return t;
 }

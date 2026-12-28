@@ -24,6 +24,7 @@
     TEST_EQUAL_SIZE(TEST_FAILURE_QUICK_EXIT, actual, expected, message)
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "net/tunnel_flow_advanced.h"
 
 enum
 {
@@ -547,7 +548,8 @@ static void caseQuiescenceDropsPayload(bool parent_input, bool paused)
     fixtureSetup(&fixture, 128);
     muxclient_lstate_t *child_ls  = lineGetState(fixture.child_l, fixture.mux);
     muxclient_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
-    child_ls->paused              = paused;
+    if (paused)
+        tunnelHoldPressure(fixture.prev, fixture.child_l, false);
     muxclientTunnelOnWorkerQuiesce(fixture.mux, 0, wwLifecycleProcessShutdown());
 
     // A neighbour can synchronously flush final bytes before propagating Finish.
@@ -571,7 +573,7 @@ static void caseQuiescenceDropsPayload(bool parent_input, bool paused)
     twfRequire(child_ls->l == fixture.child_l && child_ls->parent == parent_ls,
                "quiesced payload changed child membership before Finish");
     twfRequire(! child_ls->open_frame_submitted && ! child_ls->child_flow.peer_flow_paused &&
-                   child_ls->paused == paused,
+                   tunnelConsumerPaused(fixture.mux, fixture.child_l, false) == paused,
                "quiesced payload changed wire or flow-control state");
     requireEqualCharge(frameCost(child_ls->l).charge, 0, "quiesced payload retained child charge");
     requireEqualCharge(
@@ -680,7 +682,8 @@ static void caseFragmentedPausedFrameKeepsCarrierRemainder(void)
     fixtureSetup(&fixture, 14097);
     muxclient_lstate_t *child   = lineGetState(fixture.child_l, fixture.mux);
     muxclient_lstate_t *parent = lineGetState(fixture.parent_l, fixture.mux);
-    frameBlock(&fixture, fixture.child_l);
+    fixture.next->fnPayloadU    = frameConsumeControl;
+    tunnelHoldInput(fixture.prev, fixture.child_l, false);
     child->open_frame_submitted = true;
     const uint32_t first_bytes = 17;
     const uint32_t frame_bytes = kMuxFrameLength + 4097;
@@ -706,7 +709,7 @@ static void caseFragmentedPausedFrameKeepsCarrierRemainder(void)
                "completed frame crossed Block or was not retained as one entry");
     twfRequire(splicestreamBodyBytes(parent->parent_state->read_stream) == 10000,
                "incomplete DATA for the blocked child left the parser");
-    frameUnblock(&fixture, fixture.child_l);
+    tunnelReleaseInput(fixture.prev, fixture.child_l, false);
     muxTestSettle();
     twfRequire(fixture.trace.prev_payload_bytes == 14097 && frameCost(child->l).charge == 0 &&
                    splicestreamBodyBytes(parent->parent_state->read_stream) == 0,
@@ -728,7 +731,7 @@ static void strictParentPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         strict_pause_next = false;
         strict_paused     = true;
-        tunnelPrevDownstreamPause(t, l);
+        tunnelHoldPressure(t, l, true);
     }
 }
 
@@ -744,12 +747,12 @@ static void caseStrictParentPause(void)
     tunnelNextUpstreamPayload(fixture.prev, fixture.child_l, makePatternPayload(&fixture, 1));
     line_t *sibling = createClientSibling(&fixture, parent, 8);
     ((muxclient_lstate_t *) lineGetState(sibling, fixture.mux))->open_frame_submitted = false;
-    tunnelNextUpstreamPause(fixture.prev, sibling);
+    tunnelHoldPressure(fixture.prev, sibling, false);
     tunnelNextUpstreamPayload(fixture.prev, sibling, makePatternPayload(&fixture, 2));
-    tunnelNextUpstreamPause(fixture.prev, fixture.child_l);
+    tunnelHoldPressure(fixture.prev, fixture.child_l, false);
     twfRequireEqualU32(fixture.trace.next_payload, 1, "output crossed transport Pause");
     strict_paused = false;
-    tunnelPrevDownstreamResume(fixture.next, fixture.parent_l);
+    tunnelReleaseInput(fixture.next, fixture.parent_l, true);
     muxTestSettle();
     twfRequireEqualU32(fixture.trace.next_payload, 4, "Resume did not drain all output");
     frame_view_t frames[8];

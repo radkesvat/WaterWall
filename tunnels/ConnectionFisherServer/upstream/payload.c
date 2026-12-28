@@ -41,8 +41,6 @@ void connectionfisherserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t 
     }
 
     tunnelNextUpstreamInit(t, l);
-    if (ls->pending_next_pause && tunnelCanSend(t, l, false))
-        tunnelNextUpstreamPause(t, l);
     tunnelNextUpstreamPayload(t, l, buf);
     tunnelMakeTransparent(t, l);
 }

@@ -1,5 +1,6 @@
 #include "structure.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 #include "loggers/network_logger.h"
 
@@ -171,13 +172,9 @@ static void initializeMainLineConnection(tunnel_t *t, line_t *main, sbuf_t *init
         (buffer_budget_cost_t) {.bytes = kHalfDuplexServerStartupBytes, .charge = kHalfDuplexServerStartupCharge});
     bufferqueueInitEmpty(&ls->startup_pending);
     bufferqueueAttachBudget(&ls->startup_pending, &ls->startup_budget);
-    ls->startup_active                        = true;
-    const halfduplexserver_lstate_t *download = lineGetState(ls->download_line, ls->download_tunnel);
-    /* Both submissions wait behind this transport callback. Keep the
-     * initial body on the service until it can observe feedback from Init. */
+    ls->startup_active = true;
     tunnelNextUpstreamInit(t, main);
-    if (download->transport_paused && tunnelCanSend(ls->download_tunnel, ls->download_line, false))
-        tunnelNextUpstreamPause(t, main);
+    halfduplexserverBindService(ls);
     halfduplexserverScheduleStartup(t, main);
 }
 
@@ -420,7 +417,7 @@ void halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             line_t                    *main    = ls->main_line;
             halfduplexserver_lstate_t *main_ls = lineGetState(main, owner);
-            if (main_ls->startup_active || main_ls->next_paused)
+            if (main_ls->startup_active || tunnelConsumerPaused(owner, main, true))
             {
                 main_ls->startup_active = true;
                 sbuf_t *ordinary        = sbufTryEnsureOrdinary(lineGetBufferPool(l), buf);
@@ -457,12 +454,7 @@ void halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                 // The first retained delivery owns a local producer hold.
                 // A ready in-process source could otherwise send its entire
                 // stream before the worker gets a chance to replay startup.
-                tunnelBlockUpstreamPayload(t, l);
-                if (! main_ls->source_paused)
-                {
-                    main_ls->source_paused = true;
-                    tunnelPrevDownstreamPause(t, l);
-                }
+                tunnelHoldUpstreamInput(t, l);
                 return;
             }
             tunnelNextUpstreamPayload(owner, main, buf);

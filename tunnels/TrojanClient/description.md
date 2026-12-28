@@ -242,8 +242,8 @@ raw password.
 
 **Keep a positive timeout for UDP over TLS.** With `first-payload-timeout-ms`
 set to `0`, the client can send the association header during listener Init.
-While the TLS handshake is pending, `TlsClient` can queue that header and send
-Pause. If `UdpListener` is paused when Init returns, it drops the datagram
+While the TLS handshake is pending, `TlsClient` can queue that header and pause
+its source. If `UdpListener` is paused when Init returns, it drops the datagram
 that opened the association. The default `400` ms lets the client send the
 header and first datagram together.
 
@@ -291,14 +291,14 @@ In UDP mode:
 
 `Init` prepares the destination and initializes the next node.
 The first eligible application payload may arrive before transport `Est`, during its
-callback, or after Pause. It is sent immediately with the complete request
+callback, or during an advisory hold. It is sent immediately with the complete request
 in one ordinary buffer, including one UDP frame header when applicable. Ordinary input
 is reused in place when its headroom fits all headers. Otherwise a best-fit ordinary
 buffer is allocated; any resident prefix and private-pipe body are copied in order.
 Empty TCP input does not trigger a request. Empty Trojan UDP datagrams are valid.
 
 Direct TCP transport `Est` reaches the live application promptly, including repeated
-notifications, independently of protocol data and Pause. UDP carrier establishment
+notifications, independently of protocol data and pressure. UDP carrier establishment
 maps once to its application. The client starts the deadline on the sending
 line as soon as it submits `Init` to the next node. In UDP mode, the carrier's
 `Init` may still be queued. A zero deadline submits the request immediately
@@ -306,17 +306,16 @@ after `Init`. Data generated later by `Est` follows in order.
 
 `settings.first-payload-timeout-ms` defaults to **400**, accepts integers from **0** to
 **4,294,967,295**, and rejects other types and ranges. Zero disables deliberate waiting.
-Paused time counts. On direct TCP, expiry sends one header-only request even after
-Pause; all Pause/Resume notifications pass through, including duplicates, without
-retaining consumer-pause state. On an owned UDP carrier, the client is the exact-line
-head and retains producer control: an idle header due during carrier Pause waits for
-Resume. An eligible payload arriving first cancels the timer and sends the combined
-output. Duplicate Est/Resume cannot repeat the request or reset its deadline. Finish
+Paused time counts. Direct TCP sends the header when the timer expires,
+even during an advisory hold. A UDP carrier checks its own consumer when
+the header becomes due and waits while that consumer is paused. An eligible
+payload arriving first cancels the wait and sends a combined request.
+Repeated Est or pressure changes cannot repeat the header or restart the deadline. Finish
 cancels the timer.
 One ordinary output does not promise one syscall, TCP packet, or TLS record.
 
-Direct TCP and per-datagram upstream forwarding do not wait for Est or Resume and do
-not keep application output queues. Trojan has no success response; downstream TCP is opaque from Init.
+Direct TCP and per-datagram upstream forwarding need no Est or separate
+application output queue. Trojan has no success response; downstream TCP is opaque from Init.
 The client records the TCP request as sent and cancels its timer before
 submitting the request. A nested application payload follows that request
 without a second header. After submission, the client releases its setup
@@ -324,12 +323,12 @@ state and stays on the line to forward events transparently until Finish.
 UDP application and carrier lines remain active for framing and signal mapping.
 
 UDP application lines remain borrowed UDP-facing lines. The client creates one dependent,
-owned TCP carrier on the application's worker and maps Est, Pause/Resume and Finish to
+owned TCP carrier on the application's worker and maps Est, pressure and Finish to
 that association. The request uses `0.0.0.0:0`; each frame encodes its destination, length and CRLF.
 The decoder submits up to 64 datagrams per pass. It keeps any remaining
 wire bytes in the bounded reader and resumes on the same worker after
 earlier deliveries settle. Later input follows those bytes in FIFO order.
-Pause does not interrupt an admitted batch. Finish, malformed input or
+A hold does not interrupt an admitted batch. Finish, malformed input or
 a parser storage failure stops delivery and closes the association. Queued data for a
 retired receiver is discarded. The application owner drains its line
 during shutdown.

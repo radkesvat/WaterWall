@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 enum
@@ -89,7 +90,6 @@ typedef struct halfduplexserver_lstate_s
     tunnel_t              *upload_tunnel;
     tunnel_t              *download_tunnel;
     enum connection_status state;
-    bool                   transport_paused;
 
     halfduplex_pair_id_t pair_id;
     // Only the owned main line attaches/owns startup resources.
@@ -98,9 +98,6 @@ typedef struct halfduplexserver_lstate_s
     buffer_budget_t                    startup_budget;
     buffer_queue_t                     startup_pending;
     bool                               startup_active;
-    tunnel_feedback_wait_t             startup_feedback;
-    bool                               next_paused;
-    bool                               source_paused;
     struct halfduplexserver_lstate_s  *next_service;
     struct halfduplexserver_lstate_s **service_link;
     close_drain_t                      close_drain;
@@ -144,14 +141,10 @@ bool halfduplexserverTunnelDescribe(tunnel_t *t, topology_t *graph);
 void halfduplexserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void halfduplexserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void halfduplexserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void halfduplexserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void halfduplexserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void halfduplexserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void halfduplexserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void halfduplexserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void halfduplexserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void halfduplexserverLinestateInitialize(halfduplexserver_lstate_t *ls);
 void halfduplexserverLinestateDestroy(halfduplexserver_lstate_t *ls);
@@ -179,8 +172,10 @@ static inline uint64_t halfduplexserverWaitingLimit(line_t *line)
     return (uint64_t) kMaxBuffering * max(UINT64_C(1), (basis + 32767) / 32768);
 }
 
+void halfduplexserverProgress(tunnel_t *t, line_t *line);
 void halfduplexserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void halfduplexserverRegisterService(tunnel_t *t, line_t *main);
+void halfduplexserverBindService(halfduplexserver_lstate_t *service);
 void halfduplexserverScheduleStartup(tunnel_t *t, line_t *main);
 void halfduplexserverCloseGroup(tunnel_t *actor, line_t *main, line_t *finished, const char *reason);
 void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line);

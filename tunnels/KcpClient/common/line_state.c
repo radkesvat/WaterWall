@@ -7,9 +7,8 @@
 kcp_session_t *kcpclientDetach(kcpclient_lstate_t *ls)
 {
     kcpclient_session_t *session = ls->session;
-    tunnelCancelFeedback(&session->resume_feedback);
-    tunnelCancelFeedback(&session->output.handoff[ls->role == kKcpClientTransport]);
-    tunnelCancelFeedback(&session->output.resume_reads);
+    if (session->application && session->transport)
+        sessionOutputCancel(&session->output, session->transport, session->application);
     if (ls->role == kKcpClientApplication)
         session->application = NULL;
     else
@@ -29,38 +28,33 @@ void kcpclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
     kcpSessionRelease(engine);
 }
 
-static void resumeApplication(void *user)
+static void clientPressure(void *user, bool paused)
 {
     kcpclient_session_t *session = user;
-    if (! session->application || ! session->transport ||
-        ! tunnelCanSend(session->tunnel, session->application, false) ||
-        ! tunnelCanSend(session->tunnel, session->transport, true) || session->carrier_paused ||
-        kcpSessionIsPressured(session->engine))
-        return;
-    session->producer_paused = false;
-    tunnelPrevDownstreamResume(session->tunnel, session->application);
+    sessionUpdateProducer(&session->output, session->transport, session->application, paused);
 }
 
-static void signalPressure(kcpclient_session_t *session, bool paused)
+void kcpclientProtocolProgress(tunnel_t *t, line_t *line)
 {
-    if (session->application == NULL || ! kcpSessionIsAlive(session->engine))
+    kcpclient_lstate_t  *ls        = lineGetState(line, t);
+    kcpclient_session_t *session   = ls->session;
+    line_t              *transport = session->transport;
+    line_t              *app       = session->application;
+    if (! transport || ! sessionAdmitDrive(t, transport, app))
         return;
-    if (paused)
+    if (app)
     {
-        session->producer_paused = true;
-        tunnelPrevDownstreamPause(session->tunnel, session->application);
-        return;
+        if (line == app && tunnelNotified(t, line, false, kNotifyPressure))
+            kcpclientCheckApplication(session);
+        if (line == transport && tunnelNotified(t, line, true, kNotifyPressure))
+            clientPressure(session, kcpSessionIsPressured(session->engine));
+        if (sessionRecheckProducer(&session->output, line, transport, app) && ! kcpSessionIsPressured(session->engine))
+            tunnelReleaseUpstreamInput(t, app);
+        if (sessionRecheckReads(&session->output, line, transport, app))
+            kcpclientReleaseReadHold(session);
     }
-    const bool waiting = tunnelAfterLinkedPayload(
-        session->application, session->transport, true, &session->resume_feedback, resumeApplication, session);
-    discard waiting;
-}
-
-void kcpclientSetCarrierPaused(kcpclient_session_t *session, bool paused)
-{
-    session->carrier_paused = paused;
-    if (! kcpSessionIsPressured(session->engine))
-        signalPressure(session, paused);
+    if (sessionOutputReady(&session->output, transport, app, session->application_read_hold))
+        kcpSessionContinue(session->engine);
 }
 
 static bool clientAdmitDrive(void *user)
@@ -73,7 +67,15 @@ static session_output_result_t clientCheckOutput(void *user, bool wire, unsigned
 {
     kcpclient_session_t *session = user;
     line_t              *target  = wire ? session->transport : session->application;
-    return sessionOutputCheck(&session->output, target, wire, backlog && session->application_read_hold, sent, false);
+    return sessionOutputCheck(&session->output,
+                              target,
+                              wire,
+                              backlog && session->application_read_hold,
+                              sent,
+                              false,
+                              backlog,
+                              kcpSessionContinue,
+                              session->engine);
 }
 
 static void clientEmit(void *user, sbuf_t *packet)
@@ -98,8 +100,7 @@ static bool clientPeerClose(void *user)
     {
         if (tunnelOutputSealed(session->tunnel, application, false))
             return false;
-        tunnelCancelFeedback(&session->resume_feedback);
-        sessionOutputCancel(&session->output);
+        sessionOutputCancel(&session->output, session->transport, session->application);
         session->application = NULL;
         sessionCloseDetachedApplication(session->tunnel, application, true);
     }
@@ -121,17 +122,7 @@ void kcpclientReleaseReadHold(void *user)
         return;
     }
     if (held)
-        tunnelNextUpstreamResume(session->tunnel, transport);
-}
-
-static void clientPressure(void *user, bool paused)
-{
-    kcpclient_session_t *session = user;
-    sessionGateProducer(session->tunnel, session->application, true, paused);
-    /* A pending release still holds the producer. Recheck both reasons
-     * after in-flight output and any ACKs have reached their receivers. */
-    if (! session->carrier_paused && session->producer_paused != paused)
-        signalPressure(session, paused);
+        tunnelReleaseDownstreamInput(session->tunnel, transport);
 }
 
 static void clientTerminal(void *user, kcp_result_t result)
@@ -147,8 +138,7 @@ static void clientTerminal(void *user, kcp_result_t result)
 
     /* The dead engine cannot admit work. Each published slot holds its own
      * session reference until its managed cleanup or a competing Finish. */
-    tunnelCancelFeedback(&session->resume_feedback);
-    sessionOutputCancel(&session->output);
+    sessionOutputCancel(&session->output, session->transport, session->application);
     if (session->prev != NULL)
         session->prev->next = session->next;
     else
@@ -237,8 +227,7 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
         return false;
     }
 
-    session->output =
-        (session_output_t) {.owner = t, .client = true, .run = kcpSessionContinue, .session = session->engine};
+    session->output = (session_output_t) {.owner = t, .client = true};
     kcpSessionRetain(session->engine); // Application slot.
     *application_ls                  = (kcpclient_lstate_t) {.session = session, .role = kKcpClientApplication};
     kcpclient_lstate_t *transport_ls = lineGetState(transport, t);
@@ -251,6 +240,8 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
 
     /* From application Init, the fresh transport's Init and HELLO queue in order. */
     tunnelNextUpstreamInit(t, transport);
+    kcpclientCheckApplication(session);
+    sessionLinkCarrier(&session->output, transport, application);
     kcpSessionStart(session->engine);
     return true;
 }

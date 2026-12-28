@@ -1,3 +1,4 @@
+#include "../../Internals/paired_pressure.h"
 #include "internal.h"
 
 static void setLineProtocol(line_t *l, uint8_t protocol)
@@ -29,6 +30,8 @@ void vmessclientStartUdpCarrier(tunnel_t *t, line_t *l, vmessclient_lstate_t *ls
     setLineProtocol(carrier, IP_PROTO_TCP);
     ls->carrier_line = carrier;
     vmessclientStartNext(t, carrier);
+    if (lineCanStartWork(carrier, t))
+        pairedPressureStart(t, l, carrier);
 }
 
 static sbuf_t *termination(line_t *l, vmessclient_lstate_t *ls)
@@ -68,6 +71,8 @@ void vmessclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
     if (peer != NULL)
     {
         vmessclient_lstate_t *other = lineGetState(peer, t);
+        const bool            app   = ls->kind == kVmessClientLineKindUdpApplication;
+        pairedPressureStop(t, app ? l : peer, app ? peer : l);
         other->application_line = other->carrier_line = NULL;
         other->phase                                  = kVmessClientPhaseClosed;
         ls->application_line = ls->carrier_line = NULL;

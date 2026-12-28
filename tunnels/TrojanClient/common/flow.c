@@ -1,12 +1,12 @@
+#include "ProxyClientCommon/udp_progress.h"
 #include "internal.h"
 #include "tunnel_dispatch.h"
-#include "tunnel_pressure.h"
 
 /* The caller supplies a flow frame or a physical timer-root reference. */
 static void sendDueRequest(tunnel_t *t, line_t *l, bool independent)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload) || ls->carrier_paused)
+    if (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload))
         return;
 
     const bool direct = ls->kind == kTrojanClientLineKindDirect;
@@ -16,20 +16,14 @@ static void sendDueRequest(tunnel_t *t, line_t *l, bool independent)
         tunnelMakeTransparent(t, l);
 }
 
-static void sendIdleHeader(void *owner)
+void trojanclientSendIdleHeader(trojanclient_lstate_t *ls)
 {
-    trojanclient_lstate_t *ls   = owner;
     line_t                *line = ls->line;
     tunnel_t              *t    = ls->tunnel;
-    if (ls->request_sent || ls->carrier_paused ||
-        (ls->kind == kTrojanClientLineKindUdpCarrier && ! tunnelDispatchAdmitCallback(ls->application_line, t)))
+    if (ls->phase == kTrojanClientPhaseClosed || ls->request_sent)
         return;
-    if (ls->kind == kTrojanClientLineKindUdpCarrier && tunnelPressurePending(t, line, true))
-    {
-        if (! tunnelDecide(t, line, true, kTunnelDecisionPressure, false, &ls->due_wake, sendIdleHeader, ls))
-            tunnelFailLine(t, line);
+    if (ls->kind == kTrojanClientLineKindUdpCarrier && ! proxyClientIdleCarrierReady(t, line, ls->application_line))
         return;
-    }
     lineRef(line);
     sendDueRequest(t, line, true);
     lineUnref(line);
@@ -41,7 +35,7 @@ static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t
     if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
         return;
     if (event == kFirstPayloadWindowDue)
-        sendIdleHeader(ls);
+        trojanclientSendIdleHeader(ls);
     else
     {
         assert(event == kFirstPayloadWindowRearmFailed);
@@ -91,23 +85,4 @@ void trojanclientOnNextEstablished(tunnel_t *t, line_t *l, trojanclient_lstate_t
         ls->phase = kTrojanClientPhaseEstablished;
         tunnelPrevDownstreamEst(t, ls->application_line);
     }
-}
-
-void trojanclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
-{
-    trojanclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kTrojanClientPhaseClosed)
-        return;
-    assert(ls->kind != kTrojanClientLineKindUdpApplication);
-    if (ls->kind == kTrojanClientLineKindDirect)
-    {
-        tunnelPrevDownstreamPressure(t, l, paused);
-        return;
-    }
-    if (ls->carrier_paused == paused)
-        return;
-    ls->carrier_paused = paused;
-    tunnelPrevDownstreamPressure(t, ls->application_line, paused);
-    if (! paused && lineCanStartWork(ls->application_line, t))
-        sendDueRequest(t, l, false);
 }

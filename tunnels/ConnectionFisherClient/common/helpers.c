@@ -1,3 +1,4 @@
+#include "../../Internals/paired_streams.h"
 #include "structure.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_stream.h"
@@ -15,15 +16,19 @@ void connectionfisherclientSendPing(tunnel_t *t, line_t *child)
     tunnelNextUpstreamPayload(t, child, buf);
 }
 
-void connectionfisherclientPauseMain(tunnel_t *t, line_t *main_line)
+/* The race must accept FISH! from every candidate. Only the selected
+ * transport inherits application pressure. */
+static void applicationChanged(connectionfisherclient_lstate_t *ls)
 {
-    connectionfisherclient_lstate_t *ls = lineGetState(main_line, t);
-    tunnelBlockUpstreamPayload(t, main_line);
-    if (! ls->pause_sent_to_prev)
-    {
-        ls->pause_sent_to_prev = true;
-        tunnelPrevDownstreamPause(t, main_line);
-    }
+    assert(ls->selected_child);
+    const bool paused = pairedConsumerPaused(ls->owner, ls->line, false);
+    pairedSourcePressure(ls->owner, ls->selected_child, false, paused);
+}
+
+static void transportChanged(connectionfisherclient_lstate_t *ls)
+{
+    if (pairedConsumerPaused(ls->owner, ls->line, true) && tunnelDispatchAdmitCallback(ls->main_line, ls->owner))
+        tunnelHoldUpstreamInput(ls->owner, ls->main_line);
 }
 
 static void finishDrain(connectionfisherclient_lstate_t *ls, const char *reason)
@@ -47,7 +52,7 @@ static void closeDrainExpired(close_drain_t *drain)
 
 /* The winner owns this wake. Upload feedback and any call on the
  * other line wait for its return. Recheck both lines on each restart
- * and wait for the last write's Pause before releasing the source. */
+ * and check pressure from the last write before releasing the source. */
 static void drainPendingUploads(void *userdata)
 {
     connectionfisherclient_lstate_t *ls        = userdata;
@@ -68,13 +73,17 @@ static void drainPendingUploads(void *userdata)
             finishDrain(ls, "close drain deadline ended");
             return;
         }
-        if (main_line ? tunnelLinkedDeliveryPending(main_line, child, true) : tunnelDeliveryPending(child, true))
+        // Wait on the endpoint with unfinished work. Parked main input
+        // depends on this drain and must not prevent the next write.
+        if (main_line && tunnelDispatchHasRunnableEntries(main_line))
         {
-            // An echo or Pause can queue more work on the main line.
-            // Revalidate both at delivery. Stop owns a refused wake.
-            const bool waiting =
-                main_line ? tunnelAfterLinkedPayload(main_line, child, true, &ls->feedback, drainPendingUploads, ls)
-                          : tunnelAfterPayload(child, true, &ls->feedback, drainPendingUploads, ls);
+            const bool waiting = tunnelNotifyIdle(t, main_line, true, false);
+            discard    waiting;
+            return;
+        }
+        if (tunnelDeliveryPending(child, true))
+        {
+            const bool waiting = tunnelNotifyDelivery(t, child, true, false);
             discard    waiting;
             return;
         }
@@ -82,19 +91,14 @@ static void drainPendingUploads(void *userdata)
         {
             if (main_line == NULL)
                 finishDrain(ls, NULL);
-            else if (! ls->pause_from_next && queue_owner->pause_sent_to_prev)
+            else if (! pairedConsumerPaused(t, child, true))
             {
                 bufferqueueDestroy(&queue_owner->pending_up);
-                tunnelUnblockUpstreamPayload(t, main_line);
-                // The next input, even an empty one, schedules this pump again.
-                if (tunnelReceiverPayloadPending(t, main_line, true))
-                    return;
-                queue_owner->pause_sent_to_prev = false;
-                tunnelPrevDownstreamResume(t, main_line);
+                tunnelReleaseUpstreamInput(t, main_line);
             }
             return;
         }
-        if (ls->pause_from_next)
+        if (pairedWaitWritable(t, child, true))
             return;
         if (pieces_left-- == 0 || bytes_submitted >= kTunnelPayloadHandoffBytes)
         {
@@ -113,22 +117,13 @@ static void drainPendingUploads(void *userdata)
 
 void connectionfisherclientScheduleUploadDrain(connectionfisherclient_lstate_t *ls)
 {
-    if (wloopDeferPending(&ls->wake) || tunnelFeedbackPending(&ls->feedback))
+    if (wloopDeferPending(&ls->wake) ||
+        tunnelNotifyPending(ls->owner, ls->line, true, kNotifyDelivery | kNotifyWritable) ||
+        (ls->main_line && tunnelNotifyPending(ls->owner, ls->main_line, true, kNotifyIdle)))
         return;
-    if (ls->main_line == NULL)
-    {
-        /* Pause prevents a new write. The last handoff may already
-         * belong to WW and settle without a transport Resume. */
-        if (! closeDrainIsActive(&ls->close_drain) ||
-            (ls->pause_from_next && bufferqueueGetEntryCount(&ls->pending_up) != 0))
-            return;
-    }
-    else
-    {
-        connectionfisherclient_lstate_t *main_ls = lineGetState(ls->main_line, ls->owner);
-        if (ls->pause_from_next || ! main_ls->pause_sent_to_prev)
-            return;
-    }
+    if (ls->main_line == NULL ? ! closeDrainIsActive(&ls->close_drain)
+                              : ! tunnelInputHeld(ls->owner, ls->main_line, true))
+        return;
     /* Child cleanup cancels the wake. The upload drain checks its slot before work.
      * Quiescence can refuse a wake. Stop owns every group and detached drain. */
     discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, drainPendingUploads, ls);
@@ -158,7 +153,7 @@ bool connectionfisherclientTransferWinner(tunnel_t *t, line_t *main)
     else if (! tunnelCanSend(t, winner, true))
         return false;
 
-    tunnelCancelFeedback(&child->feedback);
+    tunnelCancelNotify(t, winner, true, kNotifyPressure | kNotifyDelivery | kNotifyWritable);
     const uint64_t                   deadline = tunnelFinishTimeMS(t, main) + kCloseDrainTimeoutMs;
     connectionfisherclient_tstate_t *ts       = tunnelGetState(t);
     closeDrainBeginAt(&child->close_drain, &ts->workers[lineGetWID(main)].drains, closeDrainExpired, deadline);
@@ -175,19 +170,39 @@ bool connectionfisherclientTransferWinner(tunnel_t *t, line_t *main)
     ls->open_child_count               = 0;
     child->main_line                   = NULL;
     lineUnref(main);
-    if (ls->pause_from_prev)
-        tunnelNextUpstreamResume(t, winner);
+    tunnelReleaseDownstreamInput(t, winner);
     connectionfisherclientScheduleUploadDrain(child);
     return true;
 }
 
-static void transferAfterSelection(void *userdata)
+void connectionfisherclientProgress(tunnel_t *t, line_t *line)
 {
-    connectionfisherclient_lstate_t *ls = userdata;
-    if (! connectionfisherclientTransferWinner(ls->owner, ls->line))
-        tunnelFailLine(ls->owner, ls->line);
-    else
-        tunnelCompleteFinish(ls->owner, ls->line);
+    connectionfisherclient_lstate_t *ls = lineGetState(line, t);
+    if (ls->role == kConnectionFisherClientRoleMain)
+    {
+        if (tunnelNotified(t, line, true, kNotifyTurn))
+        {
+            // A candidate won after main Finish. Transfer the final upload
+            // under the protection of the deferred main slot.
+            if (connectionfisherclientTransferWinner(t, line))
+                tunnelCompleteFinish(t, line);
+            else
+                tunnelFailLine(t, line);
+            return;
+        }
+        if (tunnelNotified(t, line, false, kNotifyPressure))
+            applicationChanged(ls);
+        if (tunnelNotified(t, line, true, kNotifyIdle))
+            drainPendingUploads(lineGetState(ls->selected_child, t));
+        return;
+    }
+    const bool pressure = tunnelNotified(t, line, true, kNotifyPressure);
+    if (pressure)
+        transportChanged(ls);
+    if (tunnelNotified(t, line, true, kNotifyDelivery | kNotifyWritable))
+        drainPendingUploads(ls);
+    else if (pressure && ! tunnelConsumerPaused(t, line, true))
+        connectionfisherclientScheduleUploadDrain(ls);
 }
 
 void connectionfisherclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
@@ -200,20 +215,17 @@ void connectionfisherclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecy
     for (connectionfisherclient_lstate_t *ls = worker->mains; ls != NULL; ls = ls->next_main)
     {
         wtimerDeleteAndClear(&ls->selection_timer);
-        tunnelCancelFeedback(&ls->feedback);
         tunnelCancelDrain(&ls->selection_timeout);
         if (ls->selected_child != NULL)
         {
             connectionfisherclient_lstate_t *child = lineGetState(ls->selected_child, t);
             discard                          wloopDeferCancel(loop, &child->wake);
-            tunnelCancelFeedback(&child->feedback);
         }
     }
     for (close_drain_t *drain = worker->drains; drain != NULL; drain = drain->next)
     {
         connectionfisherclient_lstate_t *child = container_of(drain, connectionfisherclient_lstate_t, close_drain);
         discard                          wloopDeferCancel(loop, &child->wake);
-        tunnelCancelFeedback(&child->feedback);
         closeDrainCancelTimer(drain);
     }
 }
@@ -281,15 +293,12 @@ static void selectChild(tunnel_t *t, line_t *child)
     {
         bufferstreamDestroy(&ls->read_stream);
         ls->read_stream = (buffer_stream_t) {0};
-        if (! tunnelDecide(
-                t, main_line, true, kTunnelDecisionReady, true, &main_ls->feedback, transferAfterSelection, main_ls))
+        if (! tunnelRequestTurn(t, main_line, true, true))
             tunnelFailLine(t, main_line);
         return;
     }
-    if (ls->pause_from_next)
-        connectionfisherclientPauseMain(t, main_line);
-    if (main_ls->pause_from_prev && tunnelCanSend(t, main_line, false))
-        tunnelNextUpstreamPause(t, child);
+    applicationChanged(main_ls);
+    transportChanged(ls);
 
     /* A coalesced body is the first reply. Its submission precedes any
      * request induced by the owner or the independent backlog producer. */

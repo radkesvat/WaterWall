@@ -100,36 +100,26 @@ sbuf_t *muxEncodeSingle(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool 
     return muxEncodeDataFrame(pool, input, cid, prepend_open);
 }
 
-mux_encode_result_t muxEncodeBatch(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool prepend_open,
-                                   mux_parent_output_t *output, size_t limit)
+void muxEncodeBatch(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool prepend_open,
+                    const mux_encoding_t *geometry, void (*emit)(void *context, sbuf_t *frame), void *context)
 {
-    assert(sbufGetLength(input) > kMuxMaxDataFrameLength && output->pending.budget == NULL);
-    mux_encoding_t            geometry;
-    const mux_encode_result_t result = muxMeasureEncoding(pool, input, prepend_open, &geometry);
-    const size_t              used   = bufferqueueGetCharge(&output->pending);
-    if (result != kMuxEncodeSuccess || used > limit || geometry.charge > limit - used ||
-        ! bufferqueueReserveExtra(&output->pending, geometry.slots))
-    {
-        bufferpoolReuseBuffer(pool, input);
-        return result == kMuxEncodeSuccess ? kMuxEncodeLimit : result;
-    }
-
-    // A pipe can use savings on earlier pieces. Never borrow spare
-    // capacity outside this delivery's prepared allocation.
-    const size_t reserved  = used + geometry.charge;
-    size_t       remaining = geometry.charge;
+    assert(sbufGetLength(input) > kMuxMaxDataFrameLength);
+    // Earlier pipe pieces may leave enough room for a later pipe.
+    // Always retain the fallback allowance for all remaining frames.
+    size_t reserved  = geometry->charge;
+    size_t remaining = reserved;
     while (sbufGetLength(input))
     {
         const size_t count = MIN_SIZE(sbufGetLength(input), kMuxMaxDataFrameLength);
-        remaining -= count == kMuxMaxDataFrameLength ? geometry.full_charge : remaining;
-        const size_t allowance = reserved - bufferqueueGetCharge(&output->pending) - remaining;
-        sbuf_t      *piece     = sbufIsSplice(input) ? batchPipe(pool, geometry.padding, count, allowance) : NULL;
-        piece                  = sbufMoveRangeTo(pool, input, piece, count, count, geometry.padding);
+        remaining -= count == kMuxMaxDataFrameLength ? geometry->full_charge : remaining;
+        const size_t allowance = reserved - remaining;
+        sbuf_t      *piece     = sbufIsSplice(input) ? batchPipe(pool, geometry->padding, count, allowance) : NULL;
+        piece                  = sbufMoveRangeTo(pool, input, piece, count, count, geometry->padding);
         piece                  = muxEncodeDataFrame(pool, piece, cid, prepend_open);
         prepend_open           = false;
         assert(sbufGetQueueCharge(piece) <= allowance);
-        discard bufferqueuePushBack(&output->pending, piece);
+        reserved -= sbufGetQueueCharge(piece);
+        emit(context, piece);
     }
     bufferpoolReuseBuffer(pool, input);
-    return kMuxEncodeSuccess;
 }

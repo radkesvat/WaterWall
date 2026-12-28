@@ -12,11 +12,7 @@ bool vlessclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void vlessclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void vlessclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void vlessclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void vlessclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void vlessclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void vlessclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void vlessclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void vlessclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 bool vlessclientDomainResolverPrepare(tunnel_t *resolver, tunnel_t *client, line_t *l, void *user_lstate);

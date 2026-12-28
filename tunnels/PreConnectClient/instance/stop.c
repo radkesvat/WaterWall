@@ -9,6 +9,8 @@ void preconnectclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_life
     preconnectclient_tstate_t      *ts   = tunnelGetState(t);
     preconnectclient_worker_pool_t *pool = &ts->workers[wid];
     wtimerDeleteAndClear(&pool->retry_timer);
+    for (preconnectclient_spare_t *spare = pool->owned_spares; spare; spare = spare->owned_next)
+        preconnectclientCancelProgress(spare);
     if (pool->unused_spares != NULL)
     {
         localidletableQuiesce(pool->unused_spares);

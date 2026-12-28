@@ -12,13 +12,11 @@ static void configureTunnelCallbacks(tunnel_t *t)
 {
     t->onLineCleanup = tlsclientCleanup;
     t->fnInitU    = &tlsclientTunnelUpstreamInit;
-    t->fnPauseU      = tlsclientTunnelUpstreamPause;
-    t->fnResumeU     = tlsclientTunnelUpstreamResume;
-    t->fnFinishU  = &tlsclientTunnelUpstreamFinish;
+    t->fnFinishU         = &tlsclientTunnelUpstreamFinish;
     t->fnPayloadU = &tlsclientTunnelUpstreamPayload;
     t->fnPayloadD    = &tlsclientTunnelDownstreamPayload;
-    t->fnPauseD   = &tlsclientTunnelDownstreamPause;
-    t->fnResumeD  = &tlsclientTunnelDownstreamResume;
+    t->payloadAdmissionU = &tlsclientPlaintextAdmission;
+    t->onRetryUpstream   = tlsclientWireReady;
 
     t->onDestroy = &tlsclientTunnelDestroy;
 }

@@ -5,8 +5,7 @@ void reverseserverEnterWaiting(reverseserver_waitlist_t *list, reverseserver_lst
     assert(half->phase == kReverseHalfOpening);
     assert((half->user_line == NULL) != (half->reverse_line == NULL));
 
-    line_t *line                 = half->user_line != NULL ? half->user_line : half->reverse_line;
-    line->watch_eof_while_paused = true;
+    lineSetWatchEOFWhilePaused(half->line, true);
 
     /* Match from the head of each list. The oldest user gets the freshest link. */
     half->phase = kReverseHalfWaiting;
@@ -33,8 +32,7 @@ void reverseserverEnterWaiting(reverseserver_waitlist_t *list, reverseserver_lst
 void reverseserverLeaveWaiting(reverseserver_waitlist_t *list, reverseserver_lstate_t *half, reverseserver_phase_t next)
 {
     assert(half->phase == kReverseHalfWaiting && (half->prev != NULL || list->head == half));
-    line_t *line                 = half->user_line != NULL ? half->user_line : half->reverse_line;
-    line->watch_eof_while_paused = false;
+    lineSetWatchEOFWhilePaused(half->line, false);
     if (half->prev != NULL)
         half->prev->next = half->next;
     else

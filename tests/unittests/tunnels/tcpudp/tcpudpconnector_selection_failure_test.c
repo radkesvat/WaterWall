@@ -9,6 +9,8 @@
 
 #include "fixtures/managed_lines.h"
 #include "net/tunnel_dispatch.h"
+#include "net/tunnel_flow_advanced.h"
+#include "net/tunnel_progress.h"
 
 enum
 {
@@ -148,12 +150,15 @@ static void requireSelected(const char *case_name, protocol_flags_t destination,
                "selected child did not see an exact destination");
     // Mutating routing metadata after selection cannot switch branches.
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), expect_tcp ? IP_PROTO_UDP : IP_PROTO_TCP);
-    tunnelNextUpstreamPause(fixture.prev, l);
-    tunnelNextUpstreamResume(fixture.prev, l);
+    tunnelHoldDownstreamInput(fixture.prev, l);
+    twfRequire(tunnelConsumerPaused(child, l, false) && tunnelConsumerPaused(entry, l, false),
+               "reply pressure missed the selected branch");
+    tunnelReleaseDownstreamInput(fixture.prev, l);
+    twfRequire(! tunnelConsumerPaused(child, l, false), "release missed the selected branch");
     tunnelNextUpstreamPayload(fixture.prev, l, bufferpoolGetSmallBuffer(lineGetBufferPool(l)));
     tunnelPrevDownstreamEst(child, l);
     // The selected entry can hold a final write after the wrapper retires.
-    tunnelBlockUpstreamPayload(entry, l);
+    tunnelHoldUpstreamInput(entry, l);
     sbuf_t *last = bufferpoolGetSmallBuffer(lineGetBufferPool(l));
     sbufWrite(last, "x", 1);
     sbufSetLength(last, 1);
@@ -161,9 +166,9 @@ static void requireSelected(const char *case_name, protocol_flags_t destination,
     tunnelCloseFrom(fixture.prev, l);
     twfRequire(tunnelReceiverPayloadPending(entry, l, true) && ! lineTunnelIsAttached(l, fixture.connector),
                "the final write bypassed the selected entry or kept the wrapper attached");
-    twfRequireEqualText(receiving->seq, "IURP", "Finish overtook the final write");
-    tunnelUnblockUpstreamPayload(entry, l);
-    twfRequireEqualText(receiving->seq, "IURPPF", "selected branch lost events during close");
+    twfRequireEqualText(receiving->seq, "IP", "Finish overtook the final write");
+    tunnelReleaseUpstreamInput(entry, l);
+    twfRequireEqualText(receiving->seq, "IPPF", "selected branch lost events during close");
     twfRequireEqualU32(receiving->next_payload_bytes, 1, "the selected branch lost the queued byte");
     twfRequireEqualText(other->seq, "", "unused branch received events");
     twfRequireEqualText(fixture.trace.seq, "e", "source received a reflection");
@@ -171,10 +176,11 @@ static void requireSelected(const char *case_name, protocol_flags_t destination,
     fixtureTeardown(&fixture);
 }
 
-static void fillReverseQueue(tunnel_t *child, line_t *line)
+static void fillReverseQueue(tunnel_t *child, line_t *line, sbuf_t *trigger)
 {
+    lineReuseBuffer(line, trigger);
     for (unsigned i = 0; i <= kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownstreamPause(child, line);
+        tunnelPrevDownstreamEst(child, line);
 }
 
 static void testSimultaneousSelection(bool drain)
@@ -190,17 +196,18 @@ static void testSimultaneousSelection(bool drain)
     tunnelNextUpstreamInit(f.prev, udp);
     if (drain)
     {
-        f.udp_connector->fnPauseU = fillReverseQueue;
-        tunnelNextUpstreamPause(f.prev, udp);
+        f.udp_connector->fnPayloadU = fillReverseQueue;
+        tunnelNextUpstreamPayload(f.prev, udp, bufferpoolGetSmallBuffer(lineGetBufferPool(udp)));
         twfRequire(lineRunnableEventCount(udp) == 1 && f.trace.len == kTunnelDispatchQuantum &&
                        lineCanStartWork(udp, f.udp_connector),
                    "UDP feedback did not span a worker turn");
-        f.trace.len = 0;
+        f.trace.len    = 0;
         f.trace.seq[0] = '\0';
     }
     else
         tunnelCloseFrom(f.udp_entry, udp);
-    tunnelNextUpstreamPause(f.prev, tcp);
+    tunnelHoldPressure(f.prev, tcp, false);
+    twfRequire(tunnelConsumerPaused(f.tcp_connector, tcp, false), "TCP pressure missed the selected branch");
     tunnelDispatchQuiesce(&f.env.worker);
     tunnelDispatchDrain(&f.env.worker);
     twfRequireEqualText(f.udp.seq, drain ? "I" : "IF", "UDP participant did not respect shutdown or orderly close");
@@ -209,7 +216,7 @@ static void testSimultaneousSelection(bool drain)
 
     twfRequire(lineCanStartWork(tcp, f.tcp_connector), "UDP loss retired TCP child");
     tunnelCloseFrom(f.prev, tcp);
-    twfRequireEqualText(f.tcp.seq, "IU", "worker stop generated an orderly TCP Finish");
+    twfRequireEqualText(f.tcp.seq, "I", "worker stop generated an orderly TCP Finish");
     twfRequireEqualText(f.trace.seq, drain ? "" : "f", "TCP shutdown reflected Finish");
     twfReleaseObservedLine(tcp);
     fixtureTeardown(&f);

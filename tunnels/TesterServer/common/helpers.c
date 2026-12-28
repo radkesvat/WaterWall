@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
 
@@ -808,28 +809,27 @@ void testerserverHandlePacketStatelessRequestPayload(tunnel_t *t, line_t *l, sbu
 
 void testerserverScheduleResponseSend(tunnel_t *t, line_t *l, testerserver_lstate_t *ls)
 {
-    testerserver_tstate_t *ts = tunnelGetState(t);
-
-    if (ls->terminal_failure || ls->response_send_scheduled || ls->response_sent || ls->response_paused)
-    {
+    const testerserver_tstate_t *ts = tunnelGetState(t);
+    if (ls->terminal_failure || ls->response_send_scheduled || ls->response_sent)
         return;
-    }
 
     if (ts->packet_mode)
     {
-        if (bufferqueueGetEntryCount(&ls->response_queue) == 0)
-        {
+        if (ls->packet_paused || bufferqueueGetEntryCount(&ls->response_queue) == 0)
             return;
-        }
     }
-    else if (! tunnelCanSend(t, l, false) || (! ts->streaming_response && ! ls->response_ready) ||
-             ls->response_tx_index >= ls->request_rx_index)
-    {
+    else if ((! ts->streaming_response && ! ls->response_ready) || ls->response_tx_index >= ls->request_rx_index ||
+             tunnelProduceDownstream(t, l) != kTunnelFlowProceed)
         return;
-    }
 
-    ls->response_send_scheduled            = true;
-    const line_task_submit_result_e result = lineScheduleTask(l, testerserverResponseSendTask, t, NULL);
+    // A queued request can extend the prefix, but cannot bypass a split delay.
+    const bool split = ! ts->packet_mode && ts->max_payload_size && ls->split_payloads_sent >= ts->split_payload_burst;
+    if (split)
+        ls->split_payloads_sent = 0;
+    ls->response_send_scheduled = true;
+    const line_task_submit_result_e result =
+        split ? lineScheduleDelayedTask(l, testerserverResponseSendTask, ts->split_payload_delay_ms, t, NULL)
+              : lineScheduleTask(l, testerserverResponseSendTask, t, NULL);
     if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
     {
         ls->response_send_scheduled = false;
@@ -838,64 +838,42 @@ void testerserverScheduleResponseSend(tunnel_t *t, line_t *l, testerserver_lstat
     }
     else
     {
-        assert(result == kLineTaskSubmitAcceptedAsync);
+        assert(result ==
+               (split && ts->split_payload_delay_ms ? kLineTaskSubmitTimerArmed : kLineTaskSubmitAcceptedAsync));
     }
 }
 
-static void testerserverBurstSettled(void *userdata)
+static void continueResponseSend(tunnel_t *t, line_t *l, testerserver_lstate_t *ls)
 {
-    testerserver_lstate_t       *ls = userdata;
-    tunnel_t                    *t  = ls->tunnel;
-    line_t                      *l  = ls->line;
-    const testerserver_tstate_t *ts = tunnelGetState(t);
-    if (ts->packet_mode)
-    {
-        ls->response_send_scheduled = false;
-        if (ls->terminal_failure)
-            return;
-        const uint8_t count = testerserverGetChunkCount(t);
-        if (ls->request_rx_index == count && ls->response_tx_index == count &&
-            bufferqueueGetEntryCount(&ls->response_queue) == 0)
-            ls->response_sent = true;
-        else
-            testerserverScheduleResponseSend(t, l, ls);
-        return;
-    }
-    if (ls->response_paused || ls->response_tx_index == ls->request_rx_index || ! tunnelCanSend(t, l, false))
-    {
-        ls->response_send_scheduled = false;
-        ls->split_payloads_sent     = 0;
-        return;
-    }
+    ls->response_send_scheduled = false;
+    if (ls->response_tx_index == ls->request_rx_index && ! tunnelPayloadPending(l, true))
+        ls->split_payloads_sent = 0;
+    testerserverScheduleResponseSend(t, l, ls);
+}
 
-    // A queued request can extend the writable prefix. Resume must not
-    // start a second sender or bypass the configured inter-burst delay.
-    if (ts->max_payload_size == 0 || ls->split_payloads_sent < ts->split_payload_burst)
-    {
-        ls->response_send_scheduled = false;
-        testerserverScheduleResponseSend(t, l, ls);
-        return;
-    }
+void testerserverOnProduce(tunnel_t *t, line_t *l)
+{
+    continueResponseSend(t, l, lineGetState(l, t));
+}
 
-    ls->split_payloads_sent                = 0;
-    const uint32_t                  delay  = ts->split_payload_delay_ms;
-    const line_task_submit_result_e result = lineScheduleDelayedTask(l, testerserverResponseSendTask, delay, t, NULL);
-    if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
-    {
-        ls->response_send_scheduled = false;
-        LOGE("TesterServer: failed to schedule split response progress");
-        testerserverFail(t, l, "response progress task admission failed");
-    }
+void testerserverPacketSettled(tunnel_t *t, line_t *l)
+{
+    testerserver_lstate_t *ls   = lineGetState(l, t);
+    ls->response_send_scheduled = false;
+    if (ls->terminal_failure)
+        return;
+    const uint8_t count = testerserverGetChunkCount(t);
+    if (ls->request_rx_index == count && ls->response_tx_index == count &&
+        bufferqueueGetEntryCount(&ls->response_queue) == 0)
+        ls->response_sent = true;
     else
-    {
-        assert(result == (delay == 0 ? kLineTaskSubmitAcceptedAsync : kLineTaskSubmitTimerArmed));
-    }
+        testerserverScheduleResponseSend(t, l, ls);
 }
 
 void testerserverResponseSendTask(tunnel_t *t, line_t *l)
 {
     testerserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->terminal_failure || ! ls->response_send_scheduled || (! l->is_packet_line && ! tunnelCanSend(t, l, false)))
+    if (ls->terminal_failure || ! ls->response_send_scheduled)
     {
         return;
     }
@@ -903,11 +881,9 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
     testerserver_tstate_t *ts   = tunnelGetState(t);
     buffer_pool_t         *pool = lineGetBufferPool(l);
 
-    ls->line   = l;
-    ls->tunnel = t;
     if (ts->packet_mode)
     {
-        while (! ls->response_paused && bufferqueueGetEntryCount(&ls->response_queue) > 0)
+        while (! ls->packet_paused && bufferqueueGetEntryCount(&ls->response_queue) > 0)
         {
             if (! tunnelDispatchCanStartBatch(l))
                 break;
@@ -930,18 +906,22 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
             }
         }
 
-        if (! tunnelAfterPayload(l, ls->response_to_next, &ls->feedback, testerserverBurstSettled, ls))
+        if (! tunnelNotifyDelivery(t, l, ls->response_to_next, false))
             ls->response_send_scheduled = false;
         return;
     }
 
     const uint8_t chunk_count = testerserverGetChunkCount(t);
     size_t        bytes       = 0;
-    for (unsigned count = 0; count < 64 && bytes < kTunnelPayloadHandoffBytes && ! ls->response_paused &&
-                             ls->response_tx_index < ls->request_rx_index && tunnelCanSend(t, l, false) &&
-                             ! tunnelProducerShouldYield(l, false);
+    for (unsigned count = 0;
+         count < 64 && bytes < kTunnelPayloadHandoffBytes && ls->response_tx_index < ls->request_rx_index;
          ++count)
     {
+        if (tunnelProduceDownstream(t, l) != kTunnelFlowProceed)
+        {
+            ls->response_send_scheduled = false;
+            return;
+        }
         uint32_t chunk_size = testerserverGetChunkSize(t, ls->response_tx_index);
         uint32_t remaining  = chunk_size - ls->response_tx_offset;
         uint32_t max_len    = min(bufferpoolGetLargeBufferSize(pool), (uint32_t) kTunnelPayloadHandoffBytes);
@@ -978,10 +958,18 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
         if (ts->max_payload_size == 0 || ++ls->split_payloads_sent >= ts->split_payload_burst)
             break;
     }
-    // A queued Resume can extend the current split burst. Reconcile
-    // that pressure before deciding whether to spend its pacing delay.
-    const tunnel_decision_kind_t kind =
-        tunnelProducerShouldYield(l, false) ? kTunnelDecisionProducer : kTunnelDecisionPressure;
-    if (ls->response_sent || ! tunnelDecide(t, l, false, kind, false, &ls->feedback, testerserverBurstSettled, ls))
+    if (ls->response_sent)
+    {
         ls->response_send_scheduled = false;
+        return;
+    }
+    // A returning request may still be queued at a relay. Keep the slice
+    // count through the yield without waiting for all uploads to drain.
+    if (ts->max_payload_size && ls->response_tx_index == ls->request_rx_index && tunnelPayloadPending(l, true))
+    {
+        if (tunnelYieldDownstreamProducer(t, l) == kTunnelFlowStopped)
+            ls->response_send_scheduled = false;
+        return;
+    }
+    continueResponseSend(t, l, ls);
 }

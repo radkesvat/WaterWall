@@ -2,6 +2,7 @@
 #include "MuxCommon/credit/packed.h"
 #include "MuxCommon/credit/parent.h"
 #include "loggers/network_logger.h"
+#include "tunnel_progress.h"
 
 /* Work, feedback, releases and closing deadlines are independent. An
  * inactive CID never participates in a pump walk. */
@@ -30,8 +31,6 @@ typedef struct
 
 struct mux_session_s
 {
-    mux_credit_parent_t   *owner;
-    tunnel_feedback_wait_t handoff, reader_sealed;
     mux_link_t             links[kListCount];
     mux_credit_t           tx;
     mux_window_t           window;

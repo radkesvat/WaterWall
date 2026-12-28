@@ -1,5 +1,6 @@
 #include "transport.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 #include "loggers/network_logger.h"
 
@@ -41,7 +42,7 @@ static bool sendNghttp2OutboundFrames(httpclient_lstate_t *ls)
     unsigned frames  = 0;
     while (true)
     {
-        if (! httpclientCloseDrainAllowed(ls) || ! h2OutputCheck(&ls->h2_output, ls->next_paused, written, frames))
+        if (! httpclientCloseDrainAllowed(ls) || ! h2OutputCheck(&ls->h2_output, written, frames))
             return false;
         if (ls->h2_output.waiting)
             return true;
@@ -95,7 +96,7 @@ bool httpclientRefreshSource(httpclient_lstate_t *ls)
 {
     httpclientUpdateRead(ls);
     line_t *source = httpclientDownstreamTargetLine(ls, ls->line);
-    return h2OutputUpdateSource(&ls->h2_output, &ls->h2_data, source, ls->next_paused);
+    return h2OutputUpdateSource(&ls->h2_output, &ls->h2_data, source);
 }
 
 static bool sendNghttp2Outbound(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
@@ -105,16 +106,15 @@ static bool sendNghttp2Outbound(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
     return sendNghttp2OutboundFrames(ls) && httpclientRefreshSource(ls);
 }
 
-void httpclientResumeHttp2(void *userdata)
+void httpclientResumeHttp2(httpclient_lstate_t *ls)
 {
-    httpclient_lstate_t *ls = userdata;
     tunnel_t            *t  = ls->tunnel;
     line_t              *l  = ls->line;
-    // The writer decision admits the wire. A linked upload still depends on the application.
+    // The writer turn admits the wire. A linked upload still depends on the application.
     if (ls->application_line && ! tunnelDispatchAdmitCallback(ls->application_line, t))
         return;
     ls->h2_output.waiting = false;
-    if (! sendNghttp2Outbound(t, l, ls))
+    if (! (tunnelOutputSealed(t, l, true) ? httpclientRefreshSource(ls) : sendNghttp2Outbound(t, l, ls)))
         httpclientTransportCloseBothDirections(t, l, ls);
     else
         httpclientProgressClose(t, l, ls);

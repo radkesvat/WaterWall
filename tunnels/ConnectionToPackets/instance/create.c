@@ -7,17 +7,19 @@
 
 static void initializeTunnelCallbacks(tunnel_t *t)
 {
-    t->onLineCleanup = ctpCleanupLine;
-    t->fnInitU    = &ctpTunnelUpstreamInit;
-    t->fnFinishU  = &ctpTunnelUpstreamFinish;
-    t->fnPayloadU = &ctpTunnelUpstreamPayload;
-    t->fnPauseU   = &ctpTunnelUpstreamPause;
-    t->fnResumeU  = &ctpTunnelUpstreamResume;
-    t->fnEstD     = &ctpTunnelDownstreamEst;
-    t->fnFinishD  = &ctpTunnelDownstreamFinish;
-    t->fnPayloadD = &ctpTunnelDownstreamPayload;
-    t->fnPauseD   = &ctpTunnelDownstreamPause;
-    t->fnResumeD  = &ctpTunnelDownstreamResume;
+    t->onRetryDownstream  = ctpRetryRead;
+    t->onProtocolProgress = ctpProtocolProgress;
+    t->onLineCleanup      = ctpCleanupLine;
+    t->fnInitU            = &ctpTunnelUpstreamInit;
+    t->fnFinishU          = &ctpTunnelUpstreamFinish;
+    t->fnPayloadU         = &ctpTunnelUpstreamPayload;
+    t->fnPacketPauseU     = &ctpTunnelUpstreamPause;
+    t->fnPacketResumeU    = &ctpTunnelUpstreamResume;
+    t->fnEstD             = &ctpTunnelDownstreamEst;
+    t->fnFinishD          = &ctpTunnelDownstreamFinish;
+    t->fnPayloadD         = &ctpTunnelDownstreamPayload;
+    t->fnPacketPauseD     = &ctpTunnelDownstreamPause;
+    t->fnPacketResumeD    = &ctpTunnelDownstreamResume;
 
     t->onDescribe       = &ctpTunnelDescribe;
     t->onPrepare        = &ctpTunnelOnPrepair;
@@ -40,11 +42,8 @@ static bool ctpCreateInternalDomainResolver(tunnel_t *t, node_t *node)
     ctp_tstate_t *ts = tunnelGetState(t);
 
     ts->domain_resolver_settings = dnsPolicyCreateResolverSettings(&ts->dns_policy);
-    if (! nodeConfigureChild(&ts->domain_resolver_node,
-                             nodeDomainResolverGet(),
-                             node,
-                             ".domain-resolver",
-                             ts->domain_resolver_settings))
+    if (! nodeConfigureChild(
+            &ts->domain_resolver_node, nodeDomainResolverGet(), node, ".domain-resolver", ts->domain_resolver_settings))
     {
         LOGF("ConnectionToPackets: failed to configure internal DomainResolver node");
         return false;

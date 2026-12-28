@@ -122,11 +122,11 @@ If the limit is `1 MB/s` and Waterwall is running with `4` workers, the practica
 
 Use this for stream traffic where data should wait.
 
-When the bucket is empty:
-
-- payload is queued inside the tunnel
-- the source side is paused with Waterwall backpressure callbacks
-- queued data is released later as tokens refill
+When a stream payload needs more credit, `SpeedLimit` retains it and
+holds further input in that direction. WaterWall pauses the source and
+queues in-flight input. A worker timer handles credit refill. WaterWall
+wakes the writer when a blocked receiver becomes ready, even without
+a new packet or a timer tick.
 
 This is the right choice for TCP-style chains.
 
@@ -237,8 +237,8 @@ For stream traffic, `SpeedLimit` may release only part of a large queued buffer,
 
 This helps preserve ordering while still shaping the average speed.
 
-When the queue empties, the tunnel resumes its source once external pressure
-has also cleared.
+WaterWall combines the local stream hold with the consumer's hold
+and releases the source once both have cleared.
 
 #### In `drop` mode
 
@@ -269,7 +269,7 @@ received direction and preserves the worker packet line.
 
 In stream `pause` mode, orderly `Finish` submits accepted bytes to
 the open receiver in FIFO order. This can release up to 16 MiB without
-waiting for rate credit or advisory Pause. Blocked output stays ahead
+waiting for rate credit or for a consumer hold to clear. Blocked output stays ahead
 of onward `Finish` in WaterWall even after this node releases its local
 state. Loss of required stream output or expiry of the closing deadline
 aborts the line.
@@ -287,14 +287,13 @@ When a stream reader leaves permanently, SpeedLimit discards its pending
 replies without waiting for more credit. It releases any hold caused by
 those replies so earlier writes in the other direction can finish.
 
-On a normal stream, a retained suffix blocks further input in that
-direction and sends Pause. In-flight data waits in WaterWall. Consumer
-Pause independently stops the timer drain. A blocked receiver keeps
-the suffix pending without polling, even if it blocks silently. Unblock
-or Resume restarts eligible output. The source resumes after the
-shaper's backlog, pending input and last-write feedback have settled
-and both holds have cleared. Timer creation or reset failure aborts the
-stream and releases both queues.
+A normal stream can retain one accepted input per direction, including
+any prepared slice and its suffix. Further arrivals wait in WaterWall's
+separate line queue. The writer waits without polling while the consumer
+is paused or the next receiver lacks capacity. The source resumes after
+the final handoff, replay and release of consumer pressure. A capacity
+stall during replay keeps the same source hold. Timer creation or reset failure aborts the stream and
+releases both queues.
 
 Rate credit uses elapsed monotonic time. Normal-line output reserves
 credit before submission. Canceled delivery returns the reservation

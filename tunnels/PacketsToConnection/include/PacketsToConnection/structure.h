@@ -108,10 +108,9 @@ enum
 
     /*
      * Upper bound on the TCP bytes one flow may retain while lwIP has not taken
-     * or acknowledged them. `Pause` is advisory between tunnels - a neighbour may
-     * already have a queued callback, may race the pause, or may simply be
-     * defective - so the queue needs a real admission limit rather than a
-     * cooperative one. The default covers lwIP's full send capacity because
+     * or acknowledged them. Input gating starts after the current payload.
+     * Reserve headroom for that payload and check every admission.
+     * The default covers the full send capacity because
      * this budget includes bytes copied into lwIP but not yet acknowledged.
      */
     kPtcDefaultMaxPendingBytes = TCP_SND_BUF,
@@ -250,27 +249,24 @@ typedef struct ptc_lstate_s
      * number - a fully written buffer waits only in `ack_queue`, and a partially
      * written one has already been shifted, so its visible length shrank.
      */
-    uint32_t           pending_bytes;
-    ww_lwip_bridge_credit_t feedback_credit;
+    uint32_t                pending_bytes;
+    ww_lwip_bridge_credit_t receive_credit;
     udp_ingress_t          *udp_ingress;
-    uint32_t           rx_uncredited;
-    uint32_t           read_paused_len;
-    ptc_udp_flow_key_t udp_flow_key;
-    ip_addr_t          udp_local_addr;
-    ip_addr_t          udp_peer_addr;
-    uint16_t           udp_local_port;
-    uint16_t           udp_peer_port;
-    line_t            *owned_prev;
-    line_t            *owned_next;
-    uint64_t           source_epoch;
-    uint8_t            kind;
-    bool                    write_paused;     // Local queue or ACK budget is blocked.
-    bool                    write_pause_sent; // The service still holds our Pause.
-    bool               read_paused;
-    bool               next_init_sent;
-    bool               write_poll_armed;
-    bool               write_retry_queued;
-    bool               owned_registered;
+    uint32_t                rx_uncredited;
+    ptc_udp_flow_key_t      udp_flow_key;
+    ip_addr_t               udp_local_addr;
+    ip_addr_t               udp_peer_addr;
+    uint16_t                udp_local_port;
+    uint16_t                udp_peer_port;
+    line_t                 *owned_prev;
+    line_t                 *owned_next;
+    uint64_t                source_epoch;
+    uint8_t                 kind;
+    bool                    write_paused; // Local queue or ACK budget is blocked.
+    bool                    next_init_sent;
+    bool                    write_poll_armed;
+    bool                    write_retry_queued;
+    bool                    owned_registered;
     /* Set inside the owner engine after required scheduled control is
      * refused. The existing owned-line registry is the allocation-free final
      * owner; the owner worker clears this flag while closing the line. */
@@ -294,7 +290,7 @@ typedef enum ptc_tcp_drain_adopt_result_e
 typedef struct my_custom_pbuf
 {
     struct pbuf_custom p;
-    sbuf_t            *sbuf; /* NULL after ownership transfers to TCP receive staging. */
+    sbuf_t            *sbuf;              /* NULL after ownership transfers to TCP receive staging. */
     size_t             allocation_charge; /* Retained input storage until custom pbuf release. */
     bool               recovery_allocation;
     buffer_pool_t     *origin_pool;
@@ -327,8 +323,6 @@ void ptcTunnelUpstreamResume(tunnel_t *t, line_t *l);
 void ptcTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void ptcTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void ptcTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void ptcTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void ptcTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 /* Initializes state and retains one line reference until LinestateDestroy. */
 void ptcLinestateInitialize(ptc_lstate_t *ls, tunnel_t *t, line_t *l, ptc_line_kind_t kind, void *pcb);
@@ -374,7 +368,6 @@ void ptcDetachTcpPcbLocked(ptc_lstate_t *ls);
 /* All receive-credit helpers require the current owner engine. */
 bool ptcReceiveCreditAccumulateLocked(ptc_lstate_t *ls, uint32_t amount);
 void ptcReceiveCreditRollbackLocked(ptc_lstate_t *ls, uint32_t amount);
-bool ptcPausedReadAccumulateLocked(ptc_lstate_t *ls, uint32_t amount);
 bool ptcReturnReceiveCreditLocked(ptc_lstate_t *ls, uint32_t amount);
 void ptcDetachUdpFlowLocked(ptc_lstate_t *ls);
 void ptcOwnedLineRegister(ptc_lstate_t *ls);
@@ -386,7 +379,8 @@ bool ptcArmUdpIdleOnOwnerThread(ptc_lstate_t *ls);
 void ptcCancelUdpIdleTimer(ptc_lstate_t *ls);
 bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls);
 void ptcOpenLineTask(tunnel_t *t, line_t *l);
-void ptcAwaitFeedback(ptc_lstate_t *ls);
+void ptcRetryRead(tunnel_t *t, line_t *l);
+void ptcProtocolProgress(tunnel_t *t, line_t *l);
 void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf);
 void ptcCloseLineTask(tunnel_t *t, line_t *l);
 void ptcResumeUpstreamTask(tunnel_t *t, line_t *l);

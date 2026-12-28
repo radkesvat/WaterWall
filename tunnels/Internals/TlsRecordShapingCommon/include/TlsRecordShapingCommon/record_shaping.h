@@ -75,7 +75,6 @@ typedef struct tlsrecordshaping_output_queue_s
     buffer_stream_t                    ciphertext_stream;
     struct tlsrecordshaping_storage_s *storage;
     buffer_budget_t                    budget;
-    tunnel_feedback_wait_t             wire_ready;
     bool                               initialized;
 } tlsrecordshaping_output_queue_t;
 

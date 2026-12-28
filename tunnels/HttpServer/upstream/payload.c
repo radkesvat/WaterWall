@@ -83,15 +83,8 @@ static bool processPayload(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 
 static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 
-static void releaseReader(void *userdata)
+void httpserverResumeReceive(httpserver_lstate_t *ls)
 {
-    httpserver_lstate_t *ls = userdata;
-    httpReceiveDone(&ls->receive, ls->tunnel, ls->line, true, releaseReader);
-}
-
-static void resumeReceive(void *userdata)
-{
-    httpserver_lstate_t *ls = userdata;
     if (ls->split_close == kHttpServerSplitCloseNone)
         discard drainReceivedInput(ls->tunnel, ls->line, ls);
 }
@@ -100,20 +93,12 @@ void httpserverUpdateRead(httpserver_lstate_t *ls)
 {
     const bool control =
         ls->next_finished || (ls->runtime_proto == kHttpServerRuntimeHttp2 && h2DataPendingBytes(&ls->h2_data) != 0);
-    httpReceiveControl(&ls->receive, ls->tunnel, ls->line, true, control, resumeReceive);
+    httpReceiveControl(&ls->receive, ls->tunnel, ls->line, true, control);
 }
 
-void httpserverReadPressure(tunnel_t *t, line_t *l, bool paused)
+void httpserverLinkReader(httpserver_lstate_t *wire, line_t *target)
 {
-    const httpserver_lstate_t *ls   = lineGetState(l, t);
-    line_t                    *wire = l;
-    if (ls->split_role == kHttpServerSplitRoleMain)
-        wire = ls->split_upload_line;
-    if (wire == NULL)
-        return;
-
-    httpserver_lstate_t *wire_ls = lineGetState(wire, t);
-    httpReceivePressure(&wire_ls->receive, t, wire, true, paused, resumeReceive);
+    httpReceiveLink(&wire->receive, wire->tunnel, wire->line, target, true);
 }
 
 static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
@@ -122,7 +107,7 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
     for (unsigned slices = 0; ls->split_close == kHttpServerSplitCloseNone; ++slices)
     {
         line_t                     *target = httpserverUpstreamTargetLine(ls, l);
-        const http_receive_result_t ready  = httpReceiveCheck(receive, t, l, target, true, slices, resumeReceive);
+        const http_receive_result_t ready  = httpReceiveCheck(receive, t, l, target, true, slices);
         if (ready == kHttpReceiveWaiting)
             return true;
         if (ready == kHttpReceiveRejected)
@@ -132,7 +117,7 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
         }
         if (! httpReceiveHasInput(receive))
         {
-            releaseReader(ls);
+            httpReceiveDone(&ls->receive, t, l, true);
             break;
         }
         if (ls->split_role == kHttpServerSplitRoleUnknown || ls->split_role == kHttpServerSplitRoleUpload ||
@@ -143,14 +128,11 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
                 return false;
             if (ls->split_role == kHttpServerSplitRoleUpload && ls->h1_request_finished)
             {
-                /* This transport carries one request. Release any trailing
-                 * bytes now, even when the paired download outlives it. */
+                /* The service edge can seal with a response still parked.
+                 * This one-request upload no longer has a body consumer. */
                 bufferstreamEmpty(&ls->in_stream);
-                if (receive->active != NULL)
-                {
-                    lineReuseBuffer(l, receive->active);
-                    receive->active = NULL;
-                }
+                httpReceiveRetireSplit(receive, t, l, true);
+                break;
             }
         }
         else if (! processPayload(t, l, ls))

@@ -807,8 +807,7 @@ static void requireOrdinaryClientHelloProfile(tunnel_t *tls, buffer_pool_t *pool
     next->fnInitU    = captureOrdinaryInit;
     next->fnPayloadU = captureOrdinaryPayload;
 
-    prev->fnPauseD = captureOrdinaryControl;
-    next->fnFinishU = captureOrdinaryControl;
+    next->fnFinishU    = captureOrdinaryControl;
     tls->fnInitU    = tlsclientTunnelUpstreamInit;
     tls->fnFinishU  = tlsclientTunnelUpstreamFinish;
     tls->onLineCleanup = tlsclientCleanup;
@@ -1484,8 +1483,7 @@ static void testOrdinaryLargeClientHelloIsCompletelyDrained(void)
     ts->alpn_wire_len            = kTestLargeAlpnWireSize;
     ts->sni                      = (char *) (uintptr_t) "example.com";
 
-    prev->fnPauseD = captureOrdinaryControl;
-    next->fnFinishU = captureOrdinaryControl;
+    next->fnFinishU    = captureOrdinaryControl;
     tls->fnInitU    = tlsclientTunnelUpstreamInit;
     tls->fnFinishU  = tlsclientTunnelUpstreamFinish;
     tls->onLineCleanup = tlsclientCleanup;

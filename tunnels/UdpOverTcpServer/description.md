@@ -150,7 +150,7 @@ on its turn. The decoder aborts the line if it cannot retain an incomplete frame
 Upstream `Init` requires TCP in the destination transport offer. An incompatible
 offer closes the line before the next hop opens. On acceptance the node
 initializes its framing state, publishes UDP and forwards `Init`. Data can flow
-before `Est`. The node forwards `Est`, `Pause` and `Resume`, including repeats.
+before `Est`. The node forwards repeated `Est` notifications. WaterWall tracks backpressure independently in each direction. A hold stops new production while already admitted data continues in order.
 
 The node borrows its normal line. An upstream `Finish` with a partial
 header or datagram aborts that line. WaterWall propagates clean `Finish`
@@ -166,8 +166,8 @@ intact. The decoder caches only the two-byte length header and extracts each com
 buffer, with ordinary fallback when pipe resources are unavailable.
 
 UDP datagram boundaries remain intact, and the TCP carrier remains eligible for splice. Any UDP socket
-materialization fallback belongs to the UDP sender. Complete frames in an admitted stream input continue
-after Pause; Finish or admission refusal stops processing.
+materialization fallback belongs to the UDP sender. The decoder finishes complete frames from
+already accepted input even when the producer is paused. Finish or an admission refusal stops processing.
 
 ### Node Metadata
 

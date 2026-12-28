@@ -20,6 +20,7 @@
 #include "master_pool.h"
 #include "routed_payload.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_progress.h"
 #include "wloop_internal.h"
 #include "worker.h"
 #include "worker_messages.h"
@@ -91,7 +92,6 @@ typedef struct foreign_submit_s
     foreign_submit_kind_e     kind;
     line_task_submit_result_e result;
 } foreign_submit_t;
-
 
 static const ww_lifecycle_context_t *testShutdownContext(void)
 {
@@ -743,7 +743,7 @@ static void testLineDeathNullAndBufferedSettlement(line_task_test_env_t *env)
 
 static void consumeTurn(tunnel_t *t, line_t *line)
 {
-    // A close withdraws Pause and Resume. Keep ordinary queued work ahead of Finish.
+    // Queue one full worker turn of controls ahead of Finish.
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
         tunnelPrevDownstreamEst(t, line);
 }
@@ -754,10 +754,10 @@ static void finishLater(tunnel_t *t, line_t *line)
     tunnelCloseFrom(t, line);
 }
 
-static void pauseLater(tunnel_t *t, line_t *line)
+static void estLater(tunnel_t *t, line_t *line)
 {
     consumeTurn(t, line);
-    tunnelPrevDownstreamPause(t, line);
+    tunnelPrevDownstreamEst(t, line);
 }
 
 static void acceptWhileActive(tunnel_t *t, line_t *line)
@@ -795,12 +795,11 @@ static line_t *createManagedLine(tunnel_t *owner, tunnel_t *relay, tunnel_t *pee
     }
     else
         tunnelBind(owner, peer);
-    owner->fnEstD      = acceptWhileActive;
-    owner->fnPauseD    = acceptWhileActive;
-    owner->fnFinishD   = acceptFinish;
-    peer->fnFinishU    = acceptFinish;
-    peer->fnInitU      = init;
-    tunnel_t *slots[]  = {owner, peer, relay};
+    owner->fnEstD     = acceptWhileActive;
+    owner->fnFinishD  = acceptFinish;
+    peer->fnFinishU   = acceptFinish;
+    peer->fnInitU     = init;
+    tunnel_t *slots[] = {owner, peer, relay};
     discard   twfChainCreate(slots, relay ? 3 : 2, false);
     line_t   *line = twfObservedLine(owner);
     tunnelNextUpstreamInit(owner, line);
@@ -936,23 +935,26 @@ static void testParticipantRetirement(line_task_test_env_t *env, bool buffered)
     requirePoolBaseline(env, "closing task retained a scheduling record");
 }
 
-static void retireTaskPeer(tunnel_t *t, line_t *line)
+static void retireTaskPeer(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
+    lineReuseBuffer(line, buf);
     tunnelCloseFrom(t, line);
 }
 
 static void triggerTaskRetirement(tunnel_t *owner, line_t *line)
 {
-    tunnelNextUpstreamPause(owner, line);
+    sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+    sbufAppendBytesInPlace(buf, "x", 1);
+    tunnelNextUpstreamPayload(owner, line, buf);
     require(! lineCanStartWork(line, owner->next) && lineIsAlive(line) && lineRunnableEventCount(line) == 1,
             "first task did not leave the peer retired and owner Finish pending");
 }
 
 static void triggerTaskAbort(tunnel_t *owner, line_t *line)
 {
-    // The blocked peer must queue even one byte. Its allocation plus metadata
-    // exceeds the 8 MiB shared charge limit, requesting forced cleanup.
-    sbuf_t *buf = sbufCreate(8U << 20);
+    // The blocked peer must queue even one byte. The full allocation
+    // plus record metadata exceeds the shared Payload charge limit.
+    sbuf_t *buf = sbufCreate(kLinePayloadLimit);
     sbufSetLength(buf, 1);
     sbufGetMutablePtr(buf)[0] = 0;
     tunnelNextUpstreamPayload(owner, line, buf);
@@ -965,11 +967,11 @@ static void testCancellationInTaskBatch(line_task_test_env_t *env, line_task_can
 {
     line_task_probe_t probe;
     probeReset(&probe);
-    const bool aborting             = reason == kLineTaskCancelLineAborting;
-    tunnel_t *owner                = probeTunnelCreate(&probe);
-    tunnel_t *peer                 = probeTunnelCreate(&probe);
-    peer->fnPauseU                 = retireTaskPeer;
-    line_t *line = createManagedLine(owner, NULL, peer, aborting ? tunnelBlockUpstreamPayload : acceptWhileActive);
+    const bool aborting = reason == kLineTaskCancelLineAborting;
+    tunnel_t  *owner    = probeTunnelCreate(&probe);
+    tunnel_t  *peer     = probeTunnelCreate(&probe);
+    peer->fnPayloadU    = retireTaskPeer;
+    line_t *line        = createManagedLine(owner, NULL, peer, aborting ? tunnelHoldUpstreamInput : acceptWhileActive);
     tracked_buffer_lifetime_t lifetime;
     sbuf_t                   *buf = createTrackedPooledBuffer(line, &probe, &lifetime);
 
@@ -1069,7 +1071,7 @@ static void testTransparentParticipant(line_task_test_env_t *env, bool delayed)
     line_t   *line    = createManagedLine(owner, relay, peer, acceptWhileActive);
     owner->fnPayloadD = unexpectedPayload;
     peer->fnPayloadU  = unexpectedPayload;
-    relay->fnPauseD   = unexpectedRelaySignal;
+    relay->fnEstD     = unexpectedRelaySignal;
     tracked_buffer_lifetime_t lifetime;
     sbuf_t                   *buf = createTrackedPooledBuffer(line, &probe, &lifetime);
     if (delayed)
@@ -1096,7 +1098,7 @@ static void testTransparentParticipant(line_task_test_env_t *env, bool delayed)
 
     /* A real forwarding call from the peer remains valid. The old protocol
      * cannot manufacture new output after surrendering its state. */
-    tunnelPrevDownstreamPause(peer, line);
+    tunnelPrevDownstreamEst(peer, line);
     for (unsigned up = 0; up < 2; ++up)
     {
         atomicStoreRelaxed(&probe.buffer_releases, 0);
@@ -1122,20 +1124,18 @@ static void testTaskDuringBacklog(line_task_test_env_t *env)
     probeReset(&probe);
     tunnel_t *owner = probeTunnelCreate(&probe);
     tunnel_t *peer  = probeTunnelCreate(&probe);
-    line_t   *line  = createBackloggedLine(owner, NULL, peer, pauseLater);
+    line_t   *line  = createBackloggedLine(owner, NULL, peer, estLater);
     require(lineScheduleTask(line, probeTask, owner, probeCancellation) == kLineTaskSubmitAcceptedAsync,
             "could not schedule on a backlogged line");
-    enum
-    {
-        kExtraPauses = 8192
-    };
-    for (unsigned i = 0; i < kExtraPauses; ++i)
-        tunnelPrevDownstreamPause(peer, line);
-    require(lineRunnableEventCount(line) == kExtraPauses + 1 && lineCanStartWork(line, owner),
+    // Fill the control allowance, including the Est left by estLater.
+    const size_t controls = kLineControlReserve / tunnelQueuedEventSize();
+    for (size_t i = 1; i < controls; ++i)
+        tunnelPrevDownstreamEst(peer, line);
+    require(lineRunnableEventCount(line) == controls && lineCanStartWork(line, owner),
             "queued controls prevented independent work");
     pumpOwnerUntilTerminal(&probe, "task did not run during a dispatch backlog");
     requireTaskDisposition(&probe, "accepted task was canceled under load");
-    for (unsigned i = 0; i <= kExtraPauses / kTunnelDispatchQuantum && lineRunnableEventCount(line); ++i)
+    for (size_t i = 0; i <= controls / kTunnelDispatchQuantum && lineRunnableEventCount(line); ++i)
         discard wloopProcessEvents(getWorkerLoop(0), 0);
     require(lineIsAlive(line) && ! lineRunnableEventCount(line), "pending controls did not drain normally");
     tunnelCloseFrom(owner, line);

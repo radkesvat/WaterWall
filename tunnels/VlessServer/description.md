@@ -382,11 +382,11 @@ Response format:
 ```
 
 Every same-line TCP and fallback Est is forwarded, including repeats, independently of the response header and output
-Pause. Owned UDP backend Est maps to its client association once. The `00 00` header is sent exactly once, together with
+pressure. Owned UDP backend Est maps to its client association once. The `00 00` header is sent exactly once, together with
 the complete first nonempty TCP reply or first framed UDP reply in one ordinary buffer, including a valid reply received
 before Est. An empty UDP reply is valid: its first combined response is `00 00 00 00`, containing the response header
 and the datagram's zero length.
-Est, Resume and empty TCP replies never send a standalone header; there is no header-only timer. A connection that closes
+Est, pressure changes and empty TCP replies never send a standalone header. There is no header-only timer. A connection that closes
 without a backend reply sends no VLESS response bytes. Later replies keep the normal splice-capable forwarding path.
 This avoids a deliberate header-only write, but does not guarantee TCP packet or TLS record boundaries.
 
@@ -395,11 +395,11 @@ settles initialization and earlier input, then releases its protocol state.
 The node stays in the line to forward events transparently until Finish.
 UDP and fallback remain active for framing, backend cleanup and branch routing.
 
-TCP relays every Pause and Resume. Scheduled fallback batches wait for
-branch permission. Large batches keep their place between 1 MiB handoffs. UDP replies cross from the backend
-to the client line in order. Replies submitted before Pause can still arrive.
-Resume does not repeat those replies.
-A Pause received before backend Init reaches the selected branch once unless a newer signal supersedes it.
+The selected TCP branch inherits current receive pressure at Init.
+Scheduled fallback batches wait for branch permission and keep their
+place between 1 MiB handoffs. UDP replies cross from the backend to the
+client line in order. A reply already submitted can still arrive during
+a hold and is delivered only once.
 Each new or recreated UDP backend inherits the observed peer and listener ports separately, along with
 current receiver pressure. Input submitted during Init or replay follows the original bytes.
 
@@ -450,7 +450,7 @@ storage when that fits the limits, preserving byte order and the scheduled delay
 are not intentionally delayed.
 
 An upstream `Finish` does not keep the remaining intentional delay alive. Outside branch Init, accepted queued bytes
-are submitted in one FIFO batch before fallback `Finish`, including during advisory Pause. During branch
+are submitted in one FIFO batch before fallback `Finish`, including during an advisory hold. During branch
 Init, the still-local delayed batch is discarded and fallback is closed. The finished source receives no reflected
 callbacks. Delay and jitter are only mitigations; they do not prove timing indistinguishability. Measure the deployment
 path and choose values that match the service being impersonated.
@@ -532,7 +532,7 @@ limits, not RSS/kernel-pipe-memory limits or size limits on an already-ready syn
 The UDP decoder submits up to 64 datagrams per pass. It preserves any
 unread wire suffix in the bounded reader. Later input follows that suffix.
 The same worker continues an admitted batch after earlier deliveries
-settle, even under Pause. While an old backend's final reply and Finish
+settle, even during a hold. While an old backend's final reply and Finish
 are pending, keep the next frame in the reader. After removal, that
 unassigned frame can create a replacement for the fixed target.
 Assigned datagrams stay with their original backend.

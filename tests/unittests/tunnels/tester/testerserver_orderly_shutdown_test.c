@@ -17,10 +17,13 @@
  */
 #include "TesterServer/interface.h"
 #include "TesterServer/structure.h"
+#include "fixtures/payload_gate.h"
+#include "tunnel_progress.h"
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/managed_lines.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 enum
 {
@@ -117,7 +120,12 @@ static void fixtureSetup(testerserver_fixture_t *fixture, bool packet_mode, bool
     ts->split_payload_burst   = 1;
 
     fixture->tester->fnInitU    = testerserverTunnelUpstreamInit;
+    if (! packet_mode)
+    {
+        fixture->tester->onRetryDownstream = testerserverOnProduce;
+    }
     fixture->tester->onLineCleanup = testerserverCleanup;
+    fixture->tester->onProtocolProgress = testerserverPacketSettled;
     fixture->tester->fnFinishU     = testerserverTunnelUpstreamFinish;
     fixture->tester->fnPayloadU = testerserverTunnelUpstreamPayload;
     fixture->tester->fnPayloadD = testerserverTunnelDownstreamPayload;
@@ -325,7 +333,7 @@ static void caseStatelessCorruptChecksumIsNotRepaired(void)
             configurePacketTransport(&fixture, cases[i].transport);
             testerserver_lstate_t *ls      = lineGetState(fixture.line, fixture.tester);
             ls->flow_id                    = 1;
-            ls->response_paused            = true;
+            ls->packet_paused              = true;
             sbuf_t        *request         = testerserverCreatePayload(fixture.tester,
                                                         fixture.line,
                                                         1,
@@ -570,14 +578,15 @@ static void finishOnResponse(tunnel_t *owner, line_t *line, sbuf_t *buf)
 
 static void caseDefaultStreamResponseTurns(bool blocked, bool abort_line)
 {
-    twfSetCase("TesterServer yields between ordinary response buffers even without a Pause");
+    twfSetCase("TesterServer yields between ordinary response buffers even without pressure");
     testerserver_borrowed_fixture_t f;
     borrowedFixtureSetup(&f, "{\"chunk-count\":2}");
     tunnelNextUpstreamInit(f.owner, f.line);
     submitRequestChunk(f.owner, f.tester, f.line, 0);
     submitRequestChunk(f.owner, f.tester, f.line, 1);
+    twf_payload_gate_t gate = {0};
     if (blocked)
-        tunnelBlockDownstreamPayload(f.owner, f.line);
+        twfParkPayload(&gate, f.owner, f.line, false);
     testerserver_lstate_t *ls = lineGetState(f.line, f.tester);
     for (unsigned i = 1; i <= 2; ++i)
     {
@@ -601,7 +610,7 @@ static void caseDefaultStreamResponseTurns(bool blocked, bool abort_line)
             borrowedFixtureTeardown(&f);
             return;
         }
-        tunnelUnblockDownstreamPayload(f.owner, f.line);
+        twfReleasePayload(&gate);
         twfRequireEqualU32(f.trace.prev_payload, 2, "unblocking lost or duplicated a response buffer");
     }
     tunnelCloseFrom(f.owner, f.line);
@@ -630,9 +639,11 @@ static void resumeAndSubmitNextRequest(tunnel_t *owner, line_t *line, sbuf_t *bu
     twfPrevPayload(owner, line, buf);
     if (twfTrace(owner)->prev_payload == 1)
     {
-        submitRequestChunk(owner, owner->next, line, 1);
-        tunnelNextUpstreamPause(owner, line);
-        tunnelNextUpstreamResume(owner, line);
+        const testerserver_borrowed_fixture_t *fixture =
+            container_of(twfTrace(owner), testerserver_borrowed_fixture_t, trace);
+        submitRequestChunk(owner, fixture->tester, line, 1);
+        tunnelHoldPressure(owner, line, false);
+        tunnelReleaseInput(owner, line, false);
     }
 }
 
@@ -648,31 +659,47 @@ static void fireSplitTimer(tos_worker_env_t *env)
     tosPumpWorker(env, 0);
 }
 
-static void caseBorrowedSplitResumePreservesDelay(void)
+static void caseBorrowedSplitResumePreservesDelay(bool through_relay)
 {
-    twfSetCase("testerserver reentrant request and Resume preserve the split timer");
+    twfSetCase(through_relay ? "testerserver preserves the split timer through a passive relay"
+                             : "testerserver reentrant request and a release preserve the split timer");
     testerserver_borrowed_fixture_t fixture;
-    borrowedFixtureSetup(&fixture,
-                         "{\"chunk-count\":2,\"max-payload-size\":1,\"split-payload-burst\":1,"
-                         "\"split-payload-delay-ms\":10000,\"streaming-response\":true}");
+    // The reversing request can wait one hop away from the test server.
+    tunnel_t *relay = through_relay ? tunnelCreate(NULL, 0, 0) : NULL;
+    twfRequire(! through_relay || relay, "could not create the passive relay");
+    borrowedFixtureSetupPath(&fixture,
+                             "{\"chunk-count\":2,\"max-payload-size\":1,\"split-payload-burst\":1,"
+                             "\"split-payload-delay-ms\":10000,\"streaming-response\":true}",
+                             relay);
     fixture.owner->fnPayloadD = resumeAndSubmitNextRequest;
     tunnelNextUpstreamInit(fixture.owner, fixture.line);
     submitRequestChunk(fixture.owner, fixture.tester, fixture.line, 0);
     tosPumpWorker(&fixture.env, 0);
 
-    twfRequireEqualU32(fixture.trace.prev_payload_bytes, 1, "nested request or Resume bypassed the split delay");
-    twfRequireEqualU32(line_task_submissions, 1, "nested request or Resume scheduled a second response sender");
+    twfRequireEqualU32(fixture.trace.prev_payload_bytes, 1, "nested request or a release bypassed the split delay");
+    twfRequireEqualU32(line_task_submissions, 1, "nested request or a release scheduled a second response sender");
     twfRequireEqualU32(delayed_line_task_submissions, 1, "first slice did not arm one continuation");
 
     fireSplitTimer(&fixture.env);
     twfRequireEqualU32(
         fixture.trace.prev_payload_bytes, 2, "first timer lost the reentrant request or exceeded its burst");
+    tunnelHoldPressure(fixture.owner, fixture.line, false);
     fireSplitTimer(&fixture.env);
-    twfRequireEqualU32(fixture.trace.prev_payload_bytes, 3, "second timer lost the last response byte");
+    twfRequire(fixture.trace.prev_payload_bytes == 2 && twfComponentTimers(fixture.env.loops[0]) == 0 &&
+                   delayed_line_task_submissions == 2 && line_task_submissions == 1,
+               "an expired timer sent while paused or posted another timer");
+    tunnelReleaseInput(fixture.owner, fixture.line, false);
+    tunnelReleaseInput(fixture.owner, fixture.line, false);
+    tosPumpWorker(&fixture.env, 0);
+    twfRequire(fixture.trace.prev_payload_bytes == 3 && line_task_submissions == 2 &&
+                   delayed_line_task_submissions == 2,
+               "repeated release lost the last byte, reset the delay or duplicated the sender");
     twfRequireEqualU32(twfComponentTimers(fixture.env.loops[0]), 0, "completed response left a split timer");
     tunnelCloseFrom(fixture.owner, fixture.line);
     tosRequireNoProcessApiCall();
     borrowedFixtureTeardown(&fixture);
+    if (relay)
+        tunnelDestroy(relay);
 }
 
 static void yieldBeforeNextRequest(tunnel_t *owner, line_t *line, sbuf_t *buf)
@@ -681,14 +708,13 @@ static void yieldBeforeNextRequest(tunnel_t *owner, line_t *line, sbuf_t *buf)
     if (twfTrace(owner)->prev_payload != 1)
         return;
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelNextUpstreamPause(owner, line);
+        tunnelDownstreamEst(owner, line);
     submitRequestChunk(owner, owner->next, line, 1);
-    tunnelNextUpstreamResume(owner, line);
 }
 
 static void caseBorrowedSplitBurstAcrossYield(void)
 {
-    twfSetCase("testerserver preserves the two-slice burst across a queued request and Resume");
+    twfSetCase("testerserver preserves the two-slice burst across a queued request");
     testerserver_borrowed_fixture_t fixture;
     borrowedFixtureSetup(&fixture,
                          "{\"chunk-count\":2,\"max-payload-size\":1,\"split-payload-burst\":2,"
@@ -698,10 +724,11 @@ static void caseBorrowedSplitBurstAcrossYield(void)
     submitRequestChunk(fixture.owner, fixture.tester, fixture.line, 0);
     twfRequire(wloopProcessEvents(fixture.env.loops[0], 10) >= 0, "first response wake failed");
     testerserver_lstate_t *ls = lineGetState(fixture.line, fixture.tester);
-    twfRequire(lineRunnableEventCount(fixture.line) == 2 && ls->response_paused && ls->response_send_scheduled &&
-                   tunnelFeedbackPending(&ls->feedback) && fixture.trace.prev_payload_bytes == 1 &&
-                   delayed_line_task_submissions == 0 && line_task_submissions == 1,
-               "feedback yield lost or replaced the active sender");
+    twfRequire(
+        lineRunnableEventCount(fixture.line) == 1 && ! tunnelConsumerPaused(fixture.tester, fixture.line, false) &&
+            tunnelPayloadPending(fixture.line, true) && ls->split_payloads_sent == 1 &&
+            fixture.trace.prev_payload_bytes == 1 && delayed_line_task_submissions == 0 && line_task_submissions == 1,
+        "feedback yield lost or replaced the active sender");
     tosPumpWorker(&fixture.env, 0);
     twfRequire(fixture.trace.prev_payload_bytes == 2 && delayed_line_task_submissions == 1 &&
                    line_task_submissions == 2,
@@ -723,8 +750,9 @@ typedef struct response_drain_s
 
 /* Queue output ahead of the owner's Finish across a real worker turn.
  * The upstream receiver must retire before that output reaches the owner. */
-static void closeAfterSplitResponse(tunnel_t *middle, line_t *line)
+static void closeAfterSplitResponse(tunnel_t *middle, line_t *line, sbuf_t *trigger)
 {
+    lineReuseBuffer(line, trigger);
     response_drain_t *drain = container_of(twfTrace(middle), response_drain_t, trace);
     twfRequire(drain->pending != NULL, "missing response at close");
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
@@ -747,7 +775,11 @@ static void holdSplitResponse(tunnel_t *middle, line_t *line, sbuf_t *buf)
     twfRequire(drain->pending == NULL, "TesterServer sent Payload after local Finish");
     drain->pending = buf;
     if (drain->close_during_send)
-        tunnelUpstreamPause(middle, line);
+    {
+        tunnelHoldPressure(middle, line, false);
+        middle->fnPayloadU = closeAfterSplitResponse;
+        tunnelUpstreamPayload(middle, line, bufferpoolGetSmallBuffer(lineGetBufferPool(line)));
+    }
 }
 
 static void caseBorrowedDelayedSplitStopsAfterLocalFinish(bool close_during_send)
@@ -757,8 +789,7 @@ static void caseBorrowedDelayedSplitStopsAfterLocalFinish(bool close_during_send
     response_drain_t drain  = {.close_during_send = close_during_send};
     tunnel_t        *middle = twfCreatePrevTunnel(&drain.trace);
     middle->fnEstD                         = tunnelDefaultDownstreamEst;
-    middle->fnPayloadD      = holdSplitResponse;
-    middle->fnPauseU                       = closeAfterSplitResponse;
+    middle->fnPayloadD                     = holdSplitResponse;
     borrowedFixtureSetupPath(
         &fixture, "{\"chunk-count\":2,\"max-payload-size\":1,\"split-payload-delay-ms\":10000}", middle);
 
@@ -771,7 +802,9 @@ static void caseBorrowedDelayedSplitStopsAfterLocalFinish(bool close_during_send
     expireSplitTimer(&fixture.env);
     if (! close_during_send)
     {
-        tunnelNextUpstreamPause(fixture.owner, fixture.line);
+        middle->fnPayloadU = closeAfterSplitResponse;
+        tunnelNextUpstreamPayload(
+            fixture.owner, fixture.line, bufferpoolGetSmallBuffer(lineGetBufferPool(fixture.line)));
         twfRequire(lineIsAlive(fixture.line) && ! lineTunnelIsAttached(fixture.line, fixture.tester) &&
                        fixture.trace.prev_finish == 0 && lineRunnableEventCount(fixture.line) == 1 &&
                        fixture.line->backlog_count == 2,
@@ -1318,7 +1351,7 @@ static void casePacketConsumerAffinity(bool enabled, bool downstream)
         testWorkerBindWID(wid);
         testerserver_lstate_t *ls = lineGetState(packet_lines[wid], tester);
         testerserverLinestateInitialize(ls, lineGetBufferPool(packet_lines[wid]));
-        ls->response_paused = true;
+        ls->packet_paused = true;
     }
     testWorkerBindWID(1);
     sbuf_t *packet = testerserverCreatePayload(
@@ -1373,7 +1406,8 @@ int main(void)
     caseDefaultStreamResponseTurns(true, false);
     caseDefaultStreamResponseTurns(true, true);
     caseBorrowedFinishOnFinalResponse();
-    caseBorrowedSplitResumePreservesDelay();
+    caseBorrowedSplitResumePreservesDelay(false);
+    caseBorrowedSplitResumePreservesDelay(true);
     caseBorrowedSplitBurstAcrossYield();
     caseBorrowedDelayedSplitStopsAfterLocalFinish(false);
     caseBorrowedDelayedSplitStopsAfterLocalFinish(true);

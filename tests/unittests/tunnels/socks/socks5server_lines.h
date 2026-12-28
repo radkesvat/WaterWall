@@ -14,13 +14,9 @@ static inline tunnel_t *twfSocks5Server(void)
     t->fnInitU    = socks5serverTunnelUpstreamInit;
     t->fnFinishU  = socks5serverTunnelUpstreamFinish;
     t->fnPayloadU = socks5serverTunnelUpstreamPayload;
-    t->fnPauseU   = socks5serverTunnelUpstreamPause;
-    t->fnResumeU  = socks5serverTunnelUpstreamResume;
-    t->fnEstD     = socks5serverTunnelDownstreamEst;
+    t->fnEstD        = socks5serverTunnelDownstreamEst;
     t->fnFinishD  = socks5serverTunnelDownstreamFinish;
-    t->fnPayloadD = socks5serverTunnelDownstreamPayload;
-    t->fnPauseD   = socks5serverTunnelDownstreamPause;
-    t->fnResumeD  = socks5serverTunnelDownstreamResume;
+    t->fnPayloadD    = socks5serverTunnelDownstreamPayload;
     return t;
 }
 

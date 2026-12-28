@@ -55,8 +55,8 @@ tunnel_t *adapterCreate(node_t *node, size_t tstate_size, size_t lstate_size, ad
     switch (edge)
     {
     case kAdapterChainHead:
-        t->fnPauseU   = disabledRoutine;
-        t->fnResumeU  = disabledRoutine;
+        t->fnPacketPauseU  = disabledRoutine;
+        t->fnPacketResumeU = disabledRoutine;
         t->fnInitU    = disabledRoutine;
         t->fnEstU     = disabledRoutine;
         t->fnFinishU  = disabledRoutine;
@@ -64,8 +64,8 @@ tunnel_t *adapterCreate(node_t *node, size_t tstate_size, size_t lstate_size, ad
         break;
 
     case kAdapterChainEnd:
-        t->fnPauseD   = disabledRoutine;
-        t->fnResumeD  = disabledRoutine;
+        t->fnPacketPauseD  = disabledRoutine;
+        t->fnPacketResumeD = disabledRoutine;
         t->fnInitD    = disabledRoutine;
         t->fnEstD     = disabledRoutine;
         t->fnFinishD  = disabledRoutine;

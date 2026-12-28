@@ -11,6 +11,7 @@ static inline int trojanserverCompareUserHash(const void *left, const void *righ
 }
 
 void trojanserverLinestateInitialize(trojanserver_lstate_t *ls, tunnel_t *t, line_t *l, trojanserver_line_kind_t kind);
+void trojanserverProgress(tunnel_t *t, line_t *line);
 void trojanserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void trojanserverLinestateDestroy(trojanserver_lstate_t *ls);
 void trojanserverTunnelstateDestroy(trojanserver_tstate_t *ts);
@@ -19,13 +20,12 @@ void trojanserverTunnelstateDestroy(trojanserver_tstate_t *ts);
 bool trojanserverPump(tunnel_t *t, line_t *l);
 
 void trojanserverOnNextEstablished(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls);
+void                     trojanserverFallbackTask(tunnel_t *t, line_t *l);
 bool trojanserverSendFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, sbuf_t *buf);
 fallback_replay_result_e trojanserverDrainFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls,
                                                           bool *dispatched);
 
 bool trojanserverIsUdp(const trojanserver_lstate_t *ls);
-void trojanserverSetPrevPaused(tunnel_t *t, line_t *l, bool paused);
-void trojanserverSetNextPaused(tunnel_t *t, line_t *l, bool paused);
 
 /* Shared implementation helpers; callbacks retain their directional admission. */
 void                       trojanserverApplyDestinationContext(line_t *l, const socks_address_t *target, bool udp);

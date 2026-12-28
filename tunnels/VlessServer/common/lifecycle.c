@@ -1,17 +1,5 @@
+#include "../../Internals/paired_pressure.h"
 #include "internal.h"
-
-/* A retiring fixed destination leaves unassigned input with the
- * association. Recheck the live member after the old callback returns. */
-static void remoteRetired(void *userdata)
-{
-    vlessserver_lstate_t *client = userdata;
-    vlessserverReconcileUdpSourcePermission(client->tunnel, client->line);
-    if (client->waiting_for_remote)
-    {
-        client->waiting_for_remote = false;
-        discard vlessserverDrainUdpPackets(client->tunnel, client->line, client);
-    }
-}
 
 /* Only the remote holds a link reference. Clear both links before
  * requesting peer cleanup or returning its pressure permission. */
@@ -28,12 +16,15 @@ void vlessserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
         vlessserver_lstate_t *client = lineGetState(client_l, t);
         assert(client->udp_remote_line == l);
         client->udp_remote_line    = NULL;
-        client->udp_backend_paused = false;
+        pairedPressureStop(t, client_l, l);
+        if (lineCanStartWork(client_l, t))
+            tunnelReleaseUpstreamInput(t, client_l);
     }
     else if (remote_l != NULL)
     {
         vlessserver_lstate_t *remote = lineGetState(remote_l, t);
         assert(remote->client_line == l);
+        pairedPressureStop(t, l, remote_l);
         remote->client_line = NULL;
         remote->phase       = kVlessServerPhaseClosing;
         lineUnref(l);
@@ -50,10 +41,8 @@ void vlessserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
     if (client_l != NULL)
     {
         vlessserver_lstate_t *client = lineGetState(client_l, t);
-        if (lineCanStartWork(client_l, t) && ! wloopIsQuiescing(getCurrentWorkerLoop()) &&
-            (client->waiting_for_remote || client->udp_source_pause_sent) &&
-            ! tunnelDecide(
-                t, client_l, true, kTunnelDecisionReady, false, &client->remote_ready, remoteRetired, client))
+        if (lineCanStartWork(client_l, t) && ! wloopIsQuiescing(getCurrentWorkerLoop()) && client->waiting_for_remote &&
+            ! tunnelRequestTurn(t, client_l, true, false))
             tunnelFailLine(t, client_l);
         lineUnref(client_l);
     }

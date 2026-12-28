@@ -250,12 +250,12 @@ void ptcTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     if (outcome == kPtcWritePause || outcome == kPtcWriteReuseAndPause)
     {
-        tunnelBlockDownstreamPayload(t, l);
-        if (! ls->write_pause_sent && tunnelCanSend(t, l, true) && ptcNextGateEnter(t))
+        if (! ptcNextGateEnter(t))
         {
-            ls->write_pause_sent = true;
-            tunnelNextUpstreamPause(t, l);
-            ptcNextGateLeave(t);
+            ptcCloseLineForStop(t, l);
+            return;
         }
+        tunnelHoldDownstreamInput(t, l);
+        ptcNextGateLeave(t);
     }
 }

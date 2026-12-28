@@ -113,8 +113,6 @@ WW_EXPORT api_result_t softiplimiterTunnelApi(tunnel_t *instance, sbuf_t *messag
 
 void softiplimiterTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void softiplimiterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void softiplimiterTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void softiplimiterTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void softiplimiterTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 

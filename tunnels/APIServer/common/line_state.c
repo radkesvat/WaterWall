@@ -1,5 +1,6 @@
 #include "APIServer/structure.h"
 #include "loggers/network_logger.h"
+#include "tunnel_progress.h"
 
 bool apiserverReserve(apiserver_lstate_t *ls, size_t charge)
 {
@@ -58,8 +59,8 @@ void apiserverAbandonJob(apiserver_lstate_t *ls)
 
 void apiserverCancelWakeups(apiserver_lstate_t *ls)
 {
-    tunnelCancelFeedback(&ls->delivery);
-    tunnelCancelFeedback(&ls->release);
+    tunnelCancelNotify(ls->tunnel, ls->line, false, kNotifyDelivery);
+    tunnelCancelDownstreamRetry(ls->tunnel, ls->line);
     if (wloopDeferPending(&ls->continuation))
         discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->continuation);
     wtimerDeleteAndClear(&ls->timer);

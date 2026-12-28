@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
 #include "tunnel_dispatch.h"
@@ -43,36 +44,47 @@ bool authenticationclientAdmitControlWork(tunnel_t *t)
     return ts->control_line && tunnelDispatchAdmitCallback(ts->control_line, t);
 }
 
-static void settleControlWrites(void *userdata)
+/* Only the control worker admits production. Publish a parked turn to
+ * status and first-use callers without exposing owner-local line state. */
+bool authenticationclientCanProduce(tunnel_t *t)
 {
-    tunnel_t                      *t  = userdata;
-    authenticationclient_tstate_t *ts = tunnelGetState(t);
-    // A refused Init seals this edge before the queued Finish arrives.
-    if (! tunnelCanSend(t, ts->control_line, true))
-        return;
-    mutexLock(&ts->control_mutex);
-    const bool starting = ! ts->write_admitted;
-    const bool admitted = ! ts->stopping && ! ts->continuity_error;
-    ts->write_admitted  = admitted;
-    const bool writable = admitted && ! ts->write_paused;
-    mutexUnlock(&ts->control_mutex);
+    authenticationclient_tstate_t *ts   = tunnelGetState(t);
+    line_t                        *line = ts->control_line;
+    if (! line || ! ts->write_admitted || ts->write_paused)
+        return false;
+    const tunnel_progress_t progress = tunnelProduceUpstream(t, line);
+    if (progress == kTunnelFlowWaiting)
+    {
+        mutexLock(&ts->control_mutex);
+        ts->write_paused = true;
+        mutexUnlock(&ts->control_mutex);
+    }
+    return progress == kTunnelFlowProceed;
+}
 
-    if (! writable)
-        return;
-    if (starting)
-        discard authenticationclientSendAuthenticate(t);
-    else
+void authenticationclientRetryControl(tunnel_t *t, line_t *line)
+{
+    authenticationclient_tstate_t *ts = tunnelGetState(t);
+    assert(line == ts->control_line);
+    mutexLock(&ts->control_mutex);
+    ts->write_paused = false;
+    mutexUnlock(&ts->control_mutex);
+    if (tunnelCanSend(t, line, true))
         authenticationclientResumeSync(t);
 }
 
-void authenticationclientAwaitControlWrites(tunnel_t *t, line_t *line)
+void authenticationclientControlReady(tunnel_t *t, line_t *line)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
-    // Respect queued pressure on this generation. An outstanding Est
-    // does not prevent publishing the first request and its deadline.
-    const bool admitted =
-        tunnelDecide(t, line, true, kTunnelDecisionPressure, false, &ts->control_writes, settleControlWrites, t);
-    discard    admitted; // Stop owns a control line still starting at quiescence.
+    // A refused Init seals this edge before the queued Finish arrives.
+    if (line != ts->control_line || ! tunnelCanSend(t, line, true))
+        return;
+    mutexLock(&ts->control_mutex);
+    const bool admitted = ! ts->stopping && ! ts->continuity_error;
+    ts->write_admitted  = admitted;
+    mutexUnlock(&ts->control_mutex);
+    if (admitted)
+        discard authenticationclientSendAuthenticate(t);
 }
 
 void authenticationclientOpenControlLine(tunnel_t *t)
@@ -131,7 +143,11 @@ void authenticationclientOpenControlLine(tunnel_t *t)
     mutexUnlock(&ts->control_mutex);
 
     if (lineCallWithRef(line, tunnelNextUpstreamInit, t) && ts->control_line == line)
-        authenticationclientAwaitControlWrites(t, line);
+    {
+        // Settle Init before reserving the first request. Est can still be queued.
+        const bool admitted = tunnelNotifyInit(t, line, true, false);
+        discard admitted; // Stop owns startup if quiescence has closed admission.
+    }
 }
 
 void authenticationclientReleaseControlLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
@@ -139,7 +155,6 @@ void authenticationclientReleaseControlLine(tunnel_t *t, line_t *l, line_cleanup
     assert(currentThreadOwnsWorker(0));
     authenticationclient_tstate_t *ts      = tunnelGetState(t);
     const bool                     verbose = ts->verbose;
-    tunnelCancelFeedback(&ts->control_writes);
 
     mutexLock(&ts->control_mutex);
     assert(ts->control_line == l);

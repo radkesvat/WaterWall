@@ -118,7 +118,7 @@ There are no additional tunnel-specific optional settings in the current impleme
 - Reads payload from the previous node.
 - Applies the configured obfuscation method before sending payload to the next node.
 - Applies the same operation again on downstream payload returning from the next node.
-- Forwards all init, est, finish, pause, and resume events without changing their meaning.
+- Forwards all Init, Est and Finish events without changing their meaning.
 
 Because XOR is symmetrical, the same transform is used in both directions.
 
@@ -152,14 +152,14 @@ This only imitates the post-handshake TLS record shape. It is not a real TLS han
 It simply forwards:
 
 - Upstream Init and downstream Est.
-- Pause, Resume and Finish in either direction.
+- Finish in either direction.
 - Downstream Init and upstream Est only on worker packet lines.
 
 Framed normal streams initialize their receive state during upstream Init.
 WaterWall propagates clean Finish in the incoming direction. A partial
 record at the end of the framed input aborts that normal line. Registered
 cleanup releases the reader once.
-Pause/Resume always relay transparently and do not gate encoding or decoding.
+WaterWall tracks backpressure independently in each direction. A hold stops new production while already admitted data continues in order.
 
 #### Implementation details
 
@@ -192,7 +192,7 @@ With TLS-like framing enabled on ordinary streams, large deliveries split into
 records of at most 65,535 body bytes, applying XOR and skip per record. One encoded
 aggregate is sent per delivery. Receivers reassemble fragmented headers/bodies,
 coalesce complete records into one onward callback, and retain partial tails.
-Pause/Resume relay transparently, including repeats; complete records decode without waiting for Resume.
+Complete records decode even while the producer is paused.
 Incoming bytes plus any retained partial record are bounded by
 a fixed **2,162,692 bytes** (`2 MiB + 65,540`), independent of pool sizes, RAM
 profile and splice settings. The 65,535-byte record-body limit is separate. Malformed records

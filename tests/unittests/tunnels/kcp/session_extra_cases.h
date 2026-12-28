@@ -273,14 +273,45 @@ typedef enum
     kGatedSend
 } carrier_end_t;
 
-static void releaseAppWrite(void *line)
+static void caseParkedReaderEOF(bool server, bool resume)
 {
-    tunnelUnblockDownstreamPayload(active->source, line);
-}
-
-static void releaseServiceWrite(void *line)
-{
-    tunnelUnblockUpstreamPayload(active->service, line);
+    testCaseSet("KCP read EOF reopens ACK ingress without losing an earlier adapter write");
+    fixture_t fixture;
+    setup(&fixture, false, 3000, 3000, 1500);
+    endpoint_t *ep = openApp();
+    established(ep);
+    fixture.enforce_read_pause = true;
+    tunnel_t      *reader      = server ? fixture.service : fixture.source;
+    line_t        *line        = server ? ep->service : ep->app;
+    tunnel_drain_t write       = {0};
+    twfParkPayload(&fixture.write_gate, reader, line, server);
+    require(tunnelRetainDrain(reader, line, &write), "could not retain adapter write");
+    sendBytes(ep, ! server, 47);
+    pump(50);
+    require(lineQueuedCost(line, server).bytes == 47, "expected one reply at the closed adapter gate");
+    // A second reply stays private to KCP. Waiting for the first after
+    // EOF would prevent KCP from processing any ACKs behind the second.
+    sendBytes(ep, ! server, 23);
+    parkLastWrite(ep, server);
+    pump(10);
+    kcp_session_t *sender = server ? ep->server_session : ep->client_session;
+    require(ikcp_peeksize(kcpSessionControlBlock(sender)) == 24, "expected a private KCP reply");
+    applicationReadPressure(ep, server, true);
+    if (resume)
+        applicationReadPressure(ep, server, false);
+    require(fixture.wire_pauses[server] == 1 && ! fixture.wire_resumes[server],
+            "KCP released a live reader's hold before delivery");
+    tunnelCloseAfterInput(reader, line, server);
+    pump(500);
+    require(fixture.wire_resumes[server] == 1 && ep->received[server] == ep->sent[server] &&
+                lineQueuedCost(line, server).bytes == 47 && ! ep->received[! server],
+            "a parked adapter write blocked the final upload after read EOF");
+    require(tunnelRunDrain(&write, twfReleaseSessionWrite, &fixture.write_gate), "lost adapter write");
+    pump(500);
+    require(ep->received_at_finish[! server] == 47 && ep->received_at_finish[server] == ep->sent[server] &&
+                fixture.wire_resumes[server] == 1 && kcpSessionCloseConfirmed(sender),
+            "KCP lost an accepted write, skipped Finish or resumed twice");
+    teardown();
 }
 
 static void caseCarrierEndWithParkedReply(bool fec, unsigned direction, carrier_end_t ending)
@@ -295,7 +326,7 @@ static void caseCarrierEndWithParkedReply(bool fec, unsigned direction, carrier_
     tunnel_t      *reader   = direction ? fixture.source : fixture.service;
     kcp_session_t *receiver = direction ? ep->client_session : ep->server_session;
     tunnel_drain_t write    = {0};
-    (direction ? tunnelBlockDownstreamPayload : tunnelBlockUpstreamPayload)(reader, app);
+    twfParkPayload(&fixture.write_gate, reader, app, ! direction);
     require(tunnelRetainDrain(reader, app, &write), "could not retain adapter write");
 
     sendBytes(ep, direction, 47);
@@ -350,7 +381,7 @@ static void caseCarrierEndWithParkedReply(bool fec, unsigned direction, carrier_
     if (sibling)
         require(sibling->service_aborts == 1 && ! lineIsAlive(sibling->service),
                 "one session's CLOSE preserved an unrelated service");
-    const bool released = tunnelRunDrain(&write, direction ? releaseAppWrite : releaseServiceWrite, app);
+    const bool released = tunnelRunDrain(&write, twfReleaseSessionWrite, &fixture.write_gate);
     dispatchTurns();
     const unsigned finishes = direction ? ep->app_finishes : ep->service_finishes;
     const unsigned aborts   = direction ? ep->app_aborts : ep->service_aborts;

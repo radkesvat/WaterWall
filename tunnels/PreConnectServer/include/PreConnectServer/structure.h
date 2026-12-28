@@ -33,13 +33,9 @@ void preconnectserverTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *con
 
 void preconnectserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void preconnectserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void preconnectserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void preconnectserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void preconnectserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void preconnectserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void preconnectserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void preconnectserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void preconnectserverLinestateInitialize(preconnectserver_lstate_t *ls, tunnel_t *t, line_t *l);
 void preconnectserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);

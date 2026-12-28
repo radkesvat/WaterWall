@@ -15,7 +15,6 @@ tunnel_t *streamfragmenterTunnelCreate(node_t *node)
     t->fnFinishU  = streamfragmenterTunnelUpstreamFinish;
     t->onLineCleanup = streamfragmenterCleanup;
     t->fnEstD     = streamfragmenterTunnelDownstreamEst;
-    t->fnPauseD   = streamfragmenterTunnelDownstreamPause;
-    t->fnResumeD  = streamfragmenterTunnelDownstreamResume;
+    t->onRetryUpstream = streamfragmenterDrain;
     return t;
 }

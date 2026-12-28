@@ -12,9 +12,7 @@ tunnel_t *headerserverTunnelCreate(node_t *node)
 
     t->fnInitU    = &headerserverTunnelUpstreamInit;
     t->onLineCleanup = headerserverCleanup;
-    t->fnPayloadU = &headerserverTunnelUpstreamPayload;
-    t->fnPauseU   = &headerserverTunnelUpstreamPause;
-    t->fnResumeU     = &headerserverTunnelUpstreamResume;
+    t->fnPayloadU    = &headerserverTunnelUpstreamPayload;
 
     headerserver_tstate_t *ts = tunnelGetState(t);
     if (! headerserverLoadSettings(ts, node->node_settings_json))

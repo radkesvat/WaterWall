@@ -2,6 +2,7 @@
 
 /* Owner-worker state shared by scheduling, queue accounting and delivery. */
 #include "tunnel_dispatch.h"
+#include "tunnel_progress.h"
 #include "tunnel_route_internal.h"
 #include "wloop_internal.h"
 
@@ -28,9 +29,10 @@ typedef struct tunnel_dispatch_frame_s
     tunnel_t                       *target;
     tunnel_flow_kind_t              kind;
     bool                            upstream, transparent, cleaning, snapshot;
-    bool                            callback; // A protected decision or external completion has no incoming direction.
-    bool                            finishing, deferred, complete_on_return, withdrawing;
-    TunnelRouteReconcile            reconcile;
+    bool                 callback; // A protected progress hook or external completion has no incoming direction.
+    uint16_t             notified[2];
+    bool                 finishing, deferred, complete_on_return;
+    TunnelRouteReconcile reconcile;
 } tunnel_dispatch_frame_t;
 
 typedef struct tunnel_dispatch_entry_s
@@ -53,28 +55,46 @@ typedef struct tunnel_dispatch_entry_s
 
 /* An input orders Payloads and a possible final Finish. A gate can
  * remove the entire input from consideration without walking its queue. */
+enum
+{
+    kInputHold     = 1U,
+    kInputReplay   = 2U, // During startup, consumer pressure stops even a late upload.
+    kInputAllGates = kInputHold | kInputReplay
+};
+
 typedef struct tunnel_input_s
 {
     struct list_head queued;
-    size_t           pending, payloads, pressure;
+    size_t           pending, payloads;
     size_t           runnable, parked;
-    bool             blocked, capacity, paused, sealed, withdraw;
+    uint8_t          gates;
+    bool             local_paused, consumer_paused;
+    bool             require_control, startup_replay;
+    bool             capacity, sealed;
     bool             finish, discard_payloads;
+
+    bool             notify_resume, writer, retry_drain, capacity_limited, wake_for_eof_watch;
+    bool             release_pending, observed_pause;
+    uint16_t         notify, drain_notify;
+    size_t           max_pending;
+    TunnelProgressFn released; // Optional completion of a managed input release.
 } tunnel_input_t;
 
 typedef struct line_slot_extra_s
 {
     tunnel_input_t           input[2];
     struct list_head         pending;   // Both directions in submission order, including the transition.
-    struct list_head         controls;  // Init, Est, Pause and Resume can pass a held input.
+    struct list_head         controls;  // Init and Est can pass a held input.
     struct list_node         ready;     // Linked in ready_receivers exactly while candidate is set.
     tunnel_dispatch_entry_t *candidate; // Earliest eligible event at this slot.
     tunnel_dispatch_entry_t *transition;
-    struct list_head         decisions, drains;
+    struct list_head         drains;
+    struct list_node         progress;
     struct list_node         action;
     tunnel_t                *target;
     uint64_t                 finish_time_ms;
     slot_finish_t            finish;
+    uint8_t                  next_turn;
     bool                     init_held, hold_uploads, finish_upstream, local_eof;
     bool                     observed_finish, cancel_drain, cleaning, close;
 } line_slot_extra_t;
@@ -119,14 +139,9 @@ static inline tunnel_input_t *slotInput(line_t *line, const tunnel_t *t, bool up
     return extra ? &extra->input[upstream] : NULL;
 }
 
-static inline bool dispatchIsPressure(tunnel_flow_kind_t kind)
-{
-    return kind == kTunnelFlowPause || kind == kTunnelFlowResume;
-}
-
 static inline bool inputHeld(const tunnel_input_t *input)
 {
-    return input != NULL && (input->blocked || input->capacity);
+    return input != NULL && (input->gates || input->capacity);
 }
 
 worker_t *dispatchWorker(const line_t *line);
@@ -139,14 +154,30 @@ void                     releaseSlotExtra(line_t *line, tunnel_t *t);
 void                     dispatchScheduleAction(line_t *line, line_slot_extra_t *extra);
 void                     dispatchUpdateInput(line_t *line, tunnel_t *t, bool upstream);
 void                     dispatchNotify(line_t *line, bool upstream);
-void                     dispatchSetBlocked(line_t *line, tunnel_t *t, bool upstream, bool block);
+void                     dispatchSetInputGate(line_t *line, tunnel_t *t, bool upstream, uint8_t mask, bool block);
 tunnel_dispatch_entry_t *dispatchFirstEvent(line_t *line);
 tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event, bool snapshot);
 void                     dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry);
 void                     dispatchReleaseBindings(line_t *line);
 
-void dispatchWakeDecisions(line_t *line);
-void dispatchRunDecision(tunnel_dispatch_t *dispatch);
-void dispatchCancelDecisions(tunnel_dispatch_t *dispatch);
-void dispatchRevokeSlot(line_slot_extra_t *extra, bool keep_drains);
-void dispatchRunCallback(line_t *line, tunnel_t *self, TunnelFeedbackFn run, void *userdata);
+typedef enum
+{
+    kRevokeAll,
+    kRevokeOrdinary,
+    kRevokeDrains
+} progress_revocation_t;
+
+void dispatchWakeProgress(line_t *line);
+void dispatchUpdateProducerLimits(line_t *line, bool upstream);
+void dispatchRunProgress(tunnel_dispatch_t *dispatch);
+void dispatchCancelProgress(tunnel_dispatch_t *dispatch);
+void dispatchRevokeSlot(line_t *line, line_slot_extra_t *extra, progress_revocation_t mode);
+void dispatchRunCallback(line_t *line, tunnel_t *self, TunnelDrainFn run, void *userdata);
+
+void dispatchRefreshProgress(line_t *line, line_slot_extra_t *extra);
+bool dispatchMayRun(line_t *line, tunnel_t *owner, bool drain);
+bool dispatchProducerHeld(const line_direction_t *dir, bool resuming);
+void dispatchReleaseInput(tunnel_t *t, line_t *line, bool up);
+void dispatchFlowAttach(line_t *line, tunnel_t *receiver, tunnel_t *predecessor);
+void dispatchFlowSealed(line_t *line, line_slot_extra_t *extra, bool upstream);
+void dispatchFlowRetire(line_t *line, line_slot_extra_t *extra, bool transparent);

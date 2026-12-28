@@ -7,11 +7,9 @@ static void tcpudplistenerConfigureCallbacks(tunnel_t *t)
     t->fnEstD     = &tcpudplistenerTunnelDownstreamEst;
     t->fnFinishD  = &tcpudplistenerTunnelDownstreamFinish;
     t->fnPayloadD = &tcpudplistenerTunnelDownstreamPayload;
-    t->fnPauseD   = &tcpudplistenerTunnelDownstreamPause;
-    t->fnResumeD  = &tcpudplistenerTunnelDownstreamResume;
 
-    t->onDescribe   = &tcpudplistenerTunnelDescribe;
-    t->onDestroy    = &tcpudplistenerTunnelDestroy;
+    t->onDescribe = &tcpudplistenerTunnelDescribe;
+    t->onDestroy  = &tcpudplistenerTunnelDestroy;
 }
 
 static bool tcpudplistenerConfigureChildNode(node_t *child, node_t template_node, const node_t *owner,

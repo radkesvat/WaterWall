@@ -237,8 +237,8 @@ callbacks without becoming a third application route.
 The wrapper's only custom flow handler is upstream `Init`. It calls
 `tunnelSelectUpstreamInit()` with the selected entry. An invalid offer
 closes the affected line before either child starts. The default upstream
-`Payload`, `Pause` and `Resume` handlers follow the selected branch even
-though the wrapper has no static `next`. `Est` and replies travel downstream.
+`Payload` handler follows the selected branch even though the wrapper has
+no static `next`. WaterWall tracks pressure along that same branch. `Est` and replies travel downstream.
 
 The wrapper borrows the normal application line and stays active without
 private per-line state or a cleanup hook. WaterWall follows the selected

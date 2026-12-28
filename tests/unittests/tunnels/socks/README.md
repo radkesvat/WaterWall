@@ -18,21 +18,28 @@ including an empty datagram before the proxy answers.
 The native fixtures are [socks5client_reply_input_test.c](socks5client_reply_input_test.c),
 [socks5server_control_input_test.c](socks5server_control_input_test.c), and
 [socks_est_flow_test.c](socks_est_flow_test.c). They also cover Init/Est reentry,
-repeatable TCP notifications, blocked direct TCP uploads, replay interrupted by
-a new Pause, reply-before-body ordering, UDP startup thresholds, overlapping
+idempotent TCP holds, blocked direct TCP uploads, replay interrupted by
+a new hold, reply-before-body ordering, UDP startup thresholds, overlapping
 control and relay pressure, and the separate dispatcher and UDP queue limits.
+The UDP companion case also queues a datagram while one transport is held and
+releases it in the same worker turn. The FIFO must drain even when that hold
+has already cleared by the time the transport's decision runs.
 TCP payloads queued during server CONNECT Init or the client reply tail stay
 ordered across handoff, even for large bursts and pipe-backed buffers.
 The shared [client](socks5client_lines.h) and [server](socks5server_lines.h)
 helpers install real flow handlers before indexing the mock endpoints. After
 negotiation, the direct TCP slot stays attached for transparent forwarding.
 The UDP application and each carrier stay active. Last-write tests queue 63,
-64 and 65 feedback events before Pause. The source hold lasts through a worker
-yield. Stop can cancel a pending application wake before relay output.
+64 and 65 Est events and apply a hold on the final write. The source sees
+the hold across a worker yield. Stop can cancel a pending application wake before relay output.
 The [socket fixture](../../../socks5_splice_integration.py) documents its exact CTest variants.
 
-The UDP flow test withholds relay Est through the first drain. The
-[Router case](../../../l4_payload_topology_test.py) combines a client route
+The UDP flow test withholds relay Est through the first drain.
+`blockRelayReplay()` closes the relay input silently before the application
+wake. Check that the retained datagrams and their storage charge stay on
+the application until the gate opens. Closing either side while parked
+must retire the association without delivering the blocked datagram.
+The [Router case](../../../l4_payload_topology_test.py) combines a client route
 that waits for payload with a server selected by a rule. The
 [identity fixture](socks5server_udp_identity_test.c) keeps multiple ingress
 users, forces hash collisions and delivers queued replies in reverse order.

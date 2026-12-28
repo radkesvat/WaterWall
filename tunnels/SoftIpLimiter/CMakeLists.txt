@@ -7,8 +7,6 @@ add_library(SoftIpLimiter STATIC
     common/line_state.c
     upstream/init.c
     upstream/payload.c
-    upstream/pause.c
-    upstream/resume.c
     downstream/payload.c
 )
 

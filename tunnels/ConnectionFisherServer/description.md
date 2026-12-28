@@ -67,11 +67,11 @@ Both values are fixed ASCII `5`-byte markers.
 - upstream `Init` only initializes local line state
 - upstream `Init` is intentionally delayed toward `next`
 - the continuing path is published before next Init, and every transport `Est` is forwarded in order, including repeated Est from Init
-- a Resume received before next Init clears the pending upstream Pause
-- after next Init starts, `Pause` / `Resume` are forwarded transparently in both directions, including repeats
+- the backend inherits the current hold on replies at Init
+- each consumer’s pressure reaches its producer through the server
 
 Submit the continuing path before replay. A body coalesced with `FISH?`
-stays ahead of bytes arriving during next Init and pending Pause replay.
+stays ahead of bytes arriving during next Init.
 The server allows 2 MiB of payload and 8 MiB of buffer charge for the
 first body. Later input waits at the receiving slot and consumes none of
 that allowance. A partial probe retains at most
@@ -83,7 +83,7 @@ upstream traversal. Repeated Est still reaches the owner. Application data
 can proceed without waiting for Est. A closing receiver discards any later
 delivery addressed to its retired slot.
 
-After submitting next Init, outstanding Pause and the first body, the
+After submitting next Init and the first body, the
 server switches to transparent forwarding. The worker delivers input
 and signals submitted during Init after that body. The slot stays attached until Finish.
 

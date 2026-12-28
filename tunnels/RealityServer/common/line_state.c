@@ -1,3 +1,4 @@
+#include "../../Internals/paired_pressure.h"
 #include "structure.h"
 
 #include "tunnel_dispatch.h"
@@ -16,7 +17,6 @@ void realityserverLinestateInitialize(realityserver_lstate_t *ls, buffer_pool_t 
 void realityserverLinestateDestroy(realityserver_lstate_t *ls)
 {
     assert(ls->peer == NULL && ls->visitor_link == NULL);
-    tunnelCancelFeedback(&ls->cover_resume);
     bufferstreamDestroy(&ls->read_stream);
     realityserverTlsParserDestroy(&ls->client_hello_parser);
     realityserverTlsParserDestroy(&ls->server_hello_parser);
@@ -24,6 +24,15 @@ void realityserverLinestateDestroy(realityserver_lstate_t *ls)
     realityserverTls12RecordTrackerDestroy(&ls->server_record_tracker);
     realityserverTlsRecordBoundaryTrackerDestroy(&ls->destination_record_boundary);
     lineZeroState(ls, sizeof(*ls));
+}
+
+void realityserverProtocolProgress(tunnel_t *t, line_t *line)
+{
+    const realityserver_lstate_t *ls = lineGetState(line, t);
+    // The visitor's upstream consumer holds the frontend. The frontend's
+    // downstream consumer holds the visitor until the handoff cutoff.
+    assert(ls->peer != NULL);
+    pairedPressureProgress(t, line, ls->peer, ls->visitor_link != NULL);
 }
 
 /* A protected return always arrives on the frontend. A visitor delivers
@@ -57,6 +66,7 @@ static void detachVisitor(tunnel_t *t, line_t *frontend, line_t *visitor)
     realityserver_lstate_t *front = lineGetState(frontend, t);
     realityserver_lstate_t *cover = lineGetState(visitor, t);
     assert(front->peer == visitor && cover->peer == frontend);
+    pairedPressureStop(t, frontend, visitor);
     front->peer                    = NULL;
     cover->peer                    = NULL;
     front->destination_up_finished = true;

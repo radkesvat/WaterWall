@@ -1,3 +1,4 @@
+#include "../../Internals/paired_pressure.h"
 #include "internal.h"
 
 static void setLineProtocol(line_t *l, uint8_t protocol)
@@ -27,6 +28,8 @@ void trojanclientStartUdpCarrier(tunnel_t *t, line_t *l, trojanclient_lstate_t *
     setLineProtocol(carrier, IP_PROTO_TCP);
     ls->carrier_line = carrier;
     trojanclientStartNext(t, carrier, l);
+    if (lineCanStartWork(carrier, t))
+        pairedPressureStart(t, l, carrier);
 }
 
 /* Every member detaches its peer before handing it to the dispatcher.
@@ -39,6 +42,8 @@ void trojanclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
     if (peer != NULL)
     {
         trojanclient_lstate_t *other = lineGetState(peer, t);
+        const bool             app   = ls->kind == kTrojanClientLineKindUdpApplication;
+        pairedPressureStop(t, app ? l : peer, app ? peer : l);
         other->application_line = other->carrier_line = NULL;
         other->phase                                  = kTrojanClientPhaseClosed;
         ls->application_line = ls->carrier_line = NULL;

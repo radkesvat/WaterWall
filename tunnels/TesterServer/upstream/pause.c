@@ -6,5 +6,5 @@ void testerserverTunnelUpstreamPause(tunnel_t *t, line_t *l)
 {
     testerserver_lstate_t *ls = lineGetState(l, t);
 
-    ls->response_paused = true;
+    ls->packet_paused = true;
 }

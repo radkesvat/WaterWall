@@ -61,7 +61,7 @@ bool authenticationclientSendGetAllUsers(tunnel_t *t)
     mutexLock(&ts->control_mutex);
     ts->pull_requested = true;
     mutexUnlock(&ts->control_mutex);
-    if (! authenticationclientAdmitControlWork(t))
+    if (! authenticationclientAdmitControlWork(t) || ! authenticationclientCanProduce(t))
         return false;
     const bool sent = startRequestedPull(t);
     if (! sent)
@@ -99,6 +99,8 @@ static bool tryReport(tunnel_t *t)
  * peer can acknowledge and complete the resulting refresh before we return. */
 static bool driveSync(tunnel_t *t)
 {
+    if (! authenticationclientCanProduce(t))
+        return false;
     authenticationclient_tstate_t *ts = tunnelGetState(t);
     mutexLock(&ts->control_mutex);
     const bool authenticated = ts->authenticated;

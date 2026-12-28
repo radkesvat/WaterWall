@@ -358,7 +358,7 @@ A finite upload that needs a later response must use a known length.
 HttpProxyClient submits each chunk's body and trailing CRLF before
 processing the source's orderly `Finish`. If the response is incomplete
 and the worker still accepts work, the client submits `0\r\n\r\n`
-after earlier chunks, even during advisory Pause. WaterWall orders
+after earlier chunks, even if the transport has asked the source to pause. WaterWall orders
 `Finish` behind that output without waiting for a response.
 
 A charged prefix alone cannot complete a managed upload. For example,
@@ -382,14 +382,14 @@ incomplete upload; the origin should consume the bytes it needs before respondin
 ### Response and Connection Behavior
 
 The client submits the request header immediately after the following `Init`,
-even during advisory Pause. The header can reach the transport before the
+even if the transport has asked the source to pause. The header can reach the transport before the
 source receives feedback from `Init`. Each transport `Est`, including repeats,
 passes to the source independently of the proxy's acceptance decision.
 
 CONNECT pauses its source at startup. The dispatcher holds in-flight
-uploads until a successful final response and a writable path. A delivered
-Pause stops further replay. Resume follows the proxy's own backlog and
-last-write feedback once both holds clear. Source `Finish` waits behind
+uploads until a successful final response and a writable path. If the
+transport pauses again, replay stops at the next unsent upload. The source
+can continue once replay finishes and the transport is ready. Source `Finish` waits behind
 earlier uploads, including during negotiation. A stalled close is subject
 to the line's closing deadline.
 
@@ -400,8 +400,8 @@ at a blocked application or is discarded for a closed one.
 
 HTTP mode sends its body immediately after the request header and can receive
 a response while uploading. The current chunk and its suffix stay together
-through Pause. After startup, pressure signals pass through in both directions,
-including duplicates.
+if the transport pauses. After startup, each producer sees the current
+pressure in its direction.
 
 Both modes remain active for the lifetime of the line: CONNECT retains its
 configured idle deadline after negotiation, and HTTP mode also retains body
@@ -445,13 +445,13 @@ ordinary reads by default and handles both ordinary and splice input in all
 phases. Adding TlsClient disables splice for the chain. Splice support does not
 guarantee zero-copy on every delivery.
 
-Origin DNS and CONNECT use the same line. By default, uploads, replies
-and control records share **8 MiB of queued storage**. Each record costs
-space, including its buffer capacity, padding and overhead. At full
-charge a direct read can still deliver a CONNECT response inline if no
-older work prevents it. A reply from a different line must queue. That
-reply, a queued pressure signal or a queued `Finish` aborts the line if
-its complete charge cannot fit.
+Origin DNS and CONNECT use the same line. By default, queued uploads and
+replies share **8,128 KiB** including records, buffer capacity, padding and
+overhead. WaterWall reserves **64 KiB** separately for control records
+such as `Est` and `Finish`. A full data queue still permits these
+controls and an eligible inline CONNECT response. An HTTP 200 that must
+queue needs room for its entire data charge. Overflow of either queue
+aborts the line.
 
 Each input delivered to the client is limited to **2 MiB**. A response buffer
 that needs parsing must also fit 2 MiB of queue charge after materialization.

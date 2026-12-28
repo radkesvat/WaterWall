@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 /* Consume the complete first reply on every path. Its header and body share one ordinary buffer. */
 static sbuf_t *vlessserverPrependFirstResponse(line_t *l, sbuf_t *body)
@@ -81,21 +82,6 @@ void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
     assert(bufferqueueGetEntryCount(&ls->pending_up) == 0 && bufferreaderLength(&ls->reader) == 0);
     tunnelPrevDownstreamPayload(t, l, buf);
     tunnelMakeTransparent(t, l);
-}
-
-void vlessserverReconcileUdpSourcePermission(tunnel_t *t, line_t *client_l)
-{
-    vlessserver_lstate_t *client = lineGetState(client_l, t);
-    if (client->phase == kVlessServerPhaseClosing || client->tunnel != t ||
-        client->udp_backend_paused == client->udp_source_pause_sent)
-        return;
-    /* Publish before submission. A later Resume delivery can close
-     * the client or install a paused replacement backend. */
-    client->udp_source_pause_sent = client->udp_backend_paused;
-    if (client->udp_source_pause_sent)
-        tunnelPrevDownstreamPause(t, client_l);
-    else if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(client_l))))
-        tunnelPrevDownstreamResume(t, client_l);
 }
 
 void vlessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)

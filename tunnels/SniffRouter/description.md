@@ -202,10 +202,8 @@ uses `destination-domain` and `target`.
   classification. Overflow
   closes only initialized sides. Replay preserves UDP contents, boundaries and
   order even if the branch changes the destination.
-- Before selection, an upstream `Pause` stays pending until `Resume` clears it.
-  SniffRouter delivers any outstanding `Pause` after branch `Init`, before
-  replay. Signals submitted during `Init` follow the original payloads,
-  including repeated notifications. Replay proceeds without waiting for `Resume`.
+- Only the selected branch inherits current pressure when its `Init` begins.
+A hold released before selection has no effect. Already admitted input replays in order.
 - When no route matches, SniffRouter submits Init and the initial replay,
   then clears its protocol state and forwards transparently at the same
   position. An explicitly matched route remains active, including one that

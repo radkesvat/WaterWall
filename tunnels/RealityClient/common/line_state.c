@@ -9,7 +9,6 @@ void realityclientLinestateInitialize(realityclient_lstate_t *ls, buffer_pool_t 
 
 void realityclientLinestateDestroy(realityclient_lstate_t *ls)
 {
-    tunnelCancelFeedback(&ls->startup.release);
     bufferstreamDestroy(&ls->read_stream);
     bufferstreamDestroy(&ls->handoff_stream);
     lineZeroState(ls, sizeof(*ls));

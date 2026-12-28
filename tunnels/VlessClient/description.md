@@ -301,7 +301,7 @@ Response format:
 
 `Init` prepares the destination and initializes the next node.
 The first eligible application payload may arrive before transport `Est`, during its
-callback, or after Pause. It is sent immediately with the complete request
+callback, or during an advisory hold. It is sent immediately with the complete request
 in one ordinary buffer, including one UDP frame header when applicable. Ordinary input
 is reused in place when its headroom fits all headers. Otherwise a best-fit ordinary
 buffer is allocated; any resident prefix and private-pipe body are copied in order.
@@ -309,7 +309,7 @@ Empty TCP input does not trigger a request. An empty UDP datagram emits a `00 00
 initial request when it is the first application payload.
 
 Every direct TCP transport `Est` reaches the live application, including repeats,
-independently of protocol data and Pause. UDP carrier Est maps to its application
+independently of protocol data and pressure. UDP carrier Est maps to its application
 once. The client starts the deadline on the sending line as soon as it
 submits `Init` to the next node. In UDP mode, the carrier's `Init` may still
 be queued. A zero deadline submits the request immediately after `Init`.
@@ -317,17 +317,16 @@ Data generated later by `Est` follows in order.
 
 `settings.first-payload-timeout-ms` defaults to **400**, accepts integers from **0** to
 **4,294,967,295**, and rejects other types and ranges. Zero disables deliberate waiting.
-Paused time counts. On direct TCP, expiry sends one header-only request even after
-Pause; all Pause/Resume notifications pass through, including duplicates, without
-retaining consumer-pause state. On an owned UDP carrier, the client is the exact-line
-head and retains producer control: an idle header due during carrier Pause waits for
-Resume. An eligible payload arriving first cancels the timer and sends the combined
-output. Duplicate Est/Resume cannot repeat the request or reset its deadline. Finish
+Paused time counts. Direct TCP sends the header when the timer expires,
+even during an advisory hold. A UDP carrier checks its own consumer when
+the header becomes due and waits while that consumer is paused. An eligible
+payload arriving first cancels the wait and sends a combined request.
+Repeated Est or pressure changes cannot repeat the header or restart the deadline. Finish
 cancels the timer.
 One ordinary output does not promise one syscall, TCP packet, or TLS record.
 
-Direct TCP and per-datagram upstream forwarding do not wait for Est or Resume and do
-not keep application output queues. VLESS downstream parsing validates version 0 and consumes exactly the response header and its addons, at most 257 bytes. Nonempty addons are skipped with a warning. Outbound input never waits for this response.
+Direct TCP and per-datagram upstream forwarding need no Est or separate
+application output queue. VLESS downstream parsing validates version 0 and consumes exactly the response header and its addons, at most 257 bytes. Nonempty addons are skipped with a warning. Outbound input never waits for this response.
 
 After submitting the TCP request, consuming the complete response header
 and draining earlier input, the client releases its protocol state.
@@ -335,12 +334,12 @@ The node remains in the line and forwards subsequent events transparently
 until Finish. Completing only the request or response is insufficient.
 
 UDP application lines remain borrowed UDP-facing lines. The client creates one dependent,
-owned TCP carrier on the application's worker and maps Est, Pause/Resume and Finish to
+owned TCP carrier on the application's worker and maps Est, pressure and Finish to
 that association. The request carries the fixed target; each frame has a two-byte big-endian length.
 The decoder submits up to 64 datagrams per pass. It keeps any remaining
 wire bytes in the bounded reader and resumes on the same worker after
 earlier deliveries settle. Later input follows those bytes in FIFO order.
-Pause does not interrupt an admitted batch. Finish, malformed input or
+A hold does not interrupt an admitted batch. Finish, malformed input or
 a parser storage failure stops delivery and closes the association. Queued data for a
 retired receiver is discarded. The application owner drains its line
 during shutdown.

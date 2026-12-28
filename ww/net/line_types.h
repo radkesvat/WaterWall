@@ -17,11 +17,15 @@ enum
 {
     kLineMaxUsers   = 4,
     kLineMarkSize   = 16,
-    kLineQueueLimit = 8U << 20
+    // Both directions share these independent ceilings on a normal line.
+    kLineQueueLimit     = 8U << 20,
+    kLineControlReserve = 64U << 10,
+    kLinePayloadLimit   = kLineQueueLimit - kLineControlReserve
 };
 
-/* A direction owns its cost, even when both directions or several lines
- * share an allowance. A queued event never caches a budget pointer. */
+/* A direction owns its Payload cost, even when both directions or several
+ * lines share an allowance. A queued event never caches a budget pointer.
+ * The line's control allowance stays separate through every rebind. */
 typedef struct line_direction_s
 {
     buffer_budget_t                       *budget;
@@ -112,7 +116,7 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     uint8_t user_count;                          // Number of occupied entries at the start of user_auths.
     uint8_t prefer_ordinary_read_upstream : 1;   // Prefer in-memory reads over splice from the listener toward next.
     uint8_t prefer_ordinary_read_downstream : 1; // Prefer in-memory reads over splice from the connector toward prev.
-    uint8_t watch_eof_while_paused : 1;          // Ask TcpListener to report EOF during Pause if no data is pending.
+    uint8_t watch_eof_while_paused : 1; // Change through lineSetWatchEOFWhilePaused() to wake a parked listener.
     uint8_t fallback_mode : 1;                   // Use fallback rules when choosing and closing the TCP connection.
     uint8_t peer_write_shutdown : 1;             // The TCP peer stopped sending but may still receive.
     uint8_t wants_datagram_peer : 1;             // Ask UdpConnector to save the sender with each reply.
@@ -128,7 +132,7 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     struct list_head         *dispatch_queue;       // Runnable, parked, pending Abort or NULL while unlinked.
     struct list_head          events;               // All queued events, in submission order.
     struct list_head          ready_receivers;      // Normal slots ordered by their earliest eligible event.
-    struct list_head          actions;              // Pressure withdrawal and competing closes.
+    struct list_head          actions;              // Input discards and competing closes.
     uint64_t                  next_sequence;
     uint64_t                  close_deadline_ms;
     struct local_idle_item_s *close_item;
@@ -137,7 +141,9 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     line_direction_t          directions[2];
 
     generic_pool_t **pools;            // Per-worker pools for returning this allocation after final release.
-    struct list_head feedback_waiters; // Continuations blocked here, including producers on other lines.
+    struct list_head progress_slots;   // At most one entry per interested receiver.
+    struct list_node progress_link;    // A line with pending progress is either ready or parked.
+    bool             progress_ready;
 
     routing_context_t routing_context;           // Source, destination, transport and ports for this flow or packet.
     line_mark_t       mark;                      // Optional 16-byte routing label, valid when has_mark is set.

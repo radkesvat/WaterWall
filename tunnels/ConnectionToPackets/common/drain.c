@@ -736,7 +736,6 @@ ctp_tcp_drain_adopt_result_t ctpTcpDrainAdoptLocked(tunnel_t *t, ctp_lstate_t *l
         ctpTcpReturnReceiveCreditLocked(ls, ls->rx_uncredited);
         tcp_output(ls->tcp_pcb);
     }
-    ls->read_paused_len = 0;
 
     ctpFlowMarkDrainingLocked(t, ls);
     ls->tcp_pcb = NULL;

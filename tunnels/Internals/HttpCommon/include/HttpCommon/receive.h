@@ -2,9 +2,11 @@
 
 #include "HttpCommon/websocket_decoder.h"
 #include "line.h"
+#include "tunnel_progress.h"
 
 enum
 {
+    kHttpReceiveProgress     = kNotifyTurn | kNotifyIdle | kNotifyGateOpen | kNotifyPressure | kNotifyDelivery,
     kHttpReceiveSliceBytes   = 16 * 1024,
     kHttpReceiveStreamBytes  = 64 * 1024,
     kHttpReceiveStreamCharge = 2 * 1024 * 1024
@@ -16,9 +18,13 @@ typedef struct http_receive_s
 {
     sbuf_t                *active;
     sbuf_t                *websocket_body;
-    tunnel_feedback_wait_t wake;
+    /* Only a separate application/service needs to map its receiver to
+     * the wire. Cancel notifications before either association retires. */
+    tunnel_t              *owner;
+    line_t                *wire, *target;
+    bool                   upstream;
     unsigned               bodies;
-    bool                   draining, held, paused, paired_prefix, separate, control_input, pause_sent;
+    bool                   draining, held, paired_prefix, separate, control_input;
 } http_receive_t;
 
 typedef enum http_receive_result_e
@@ -48,12 +54,12 @@ http_websocket_result_t httpReceiveWebSocketStep(http_receive_t *receive, http_w
 /* Bound both shared-line and independent receives. A protocol expecting
  * handshake bytes or credit can keep its wire reader open through pressure. */
 http_receive_result_t httpReceiveCheck(http_receive_t *receive, tunnel_t *t, line_t *wire, line_t *target,
-                                       bool upstream, unsigned slices, TunnelFeedbackFn resume);
-void httpReceiveDone(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream, TunnelFeedbackFn release);
+                                       bool upstream, unsigned slices);
+void                  httpReceiveDone(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream);
 /* After detaching a split body consumer, discard its cursor and release
  * the wire producer while the opposite transport finishes writing. */
 void httpReceiveRetireSplit(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream);
-void httpReceivePressure(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream, bool paused,
-                         TunnelFeedbackFn resume);
-void httpReceiveControl(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream, bool required,
-                        TunnelFeedbackFn resume);
+void httpReceiveLink(http_receive_t *receive, tunnel_t *t, line_t *wire, line_t *target, bool upstream);
+void httpReceiveTargetProgress(http_receive_t *receive);
+void httpReceiveUnlink(http_receive_t *receive);
+void httpReceiveControl(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream, bool required);

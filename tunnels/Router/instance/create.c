@@ -55,9 +55,7 @@ tunnel_t *routerTunnelCreate(node_t *node)
 
     t->fnInitU    = &routerTunnelUpstreamInit;
     t->onLineCleanup = routerCleanup;
-    t->fnPayloadU = &routerTunnelUpstreamPayload;
-    t->fnPauseU   = &routerTunnelUpstreamPause;
-    t->fnResumeU     = &routerTunnelUpstreamResume;
+    t->fnPayloadU    = &routerTunnelUpstreamPayload;
     t->onDescribe    = &routerTunnelDescribe;
     t->onDestroy  = &routerTunnelDestroy;
 

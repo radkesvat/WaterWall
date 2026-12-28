@@ -20,10 +20,8 @@ void vmessclientLinestateDestroy(vmessclient_lstate_t *ls)
         atomicDecU64Relaxed(ls->kind == kVmessClientLineKindUdpCarrier ? &ts->stats.active_carriers
                                                                        : &ts->stats.active_applications);
     }
-    tunnelCancelFeedback(&ls->input_ready);
     if (wloopDeferPending(&ls->input_wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);
-    tunnelCancelFeedback(&ls->due_wake);
     firstPayloadWindowCancel(&ls->first_payload);
     addresscontextReset(&ls->target_addr);
     vmessBodyDestroy(&ls->output_crypto);

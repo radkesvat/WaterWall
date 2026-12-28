@@ -145,9 +145,8 @@ A decoded frame can produce several Payload callbacks; frame boundaries are not
 application callback boundaries. If the connection ends during a frame, its
 already delivered application prefix stays delivered. Both nodes borrow the
 normal line and transform every payload, so neither can permanently bypass itself.
-Pause and Resume use transparent default forwarding in both directions, including repeated
-notifications. Available admitted bytes drain immediately without waiting for
-Resume. Input submitted to a busy node stays in the worker FIFO until
+WaterWall tracks backpressure independently in each direction. A hold stops new production while already admitted data continues in order.
+Input submitted to a busy node stays in the worker FIFO until
 its turn. The decoder validates the header as soon as it has enough
 bytes. The encoder counts the actual OPEN length, every 19-byte frame
 prefix and the stored frames before handing off a multi-frame batch.

@@ -224,7 +224,7 @@ when efficient batching matters more than isolated write latency.
   `send-buffer-limit` or outstanding messages reach 4,096. This includes
   queued data and data awaiting acknowledgement. It releases that hold once
   bytes fall to half the limit or less and at most 2,048 messages remain.
-  A Pause from the previous node keeps the producer paused independently.
+  Pressure from the previous node keeps the producer paused independently.
 - A write that would exceed the send budget or the hard limit of 8,192
   outstanding messages closes the connection before GNS receives any part
   of that write. Within these bounds, one write can cross twice
@@ -266,8 +266,8 @@ when efficient batching matters more than isolated write latency.
   If the service remains open, GNS can defer `Finish` to deliver
   complete messages and contiguous stream data in order.
   Delivery beyond a gap is not guaranteed.
-- If the receiver pauses or blocks, delivery can continue after Resume or
-  Unblock until WaterWall's line close deadline. Bytes already handed to
+- If the receiver pauses or blocks, delivery can continue when the receiver
+  is ready again, until WaterWall's line close deadline. Bytes already handed to
   WaterWall stay ahead of `Finish`. Forced Abort and shutdown skip this
   final pass. If the session ends while it still holds decoded bytes
   owed to the service, WaterWall aborts the stream.
@@ -283,7 +283,7 @@ when efficient batching matters more than isolated write latency.
 | Transfers are slow, while the link has capacity | `send-rate` is the limit. The default is 262144 bytes per second. Raise it on the side that sends, and raise `send-buffer-limit` there and `receive-buffer-limit` on the other side with it. |
 | Raising `send-rate` does not make transfers faster | Either `send-buffer-limit` holds the sender back, or the rate is above what the path carries and GNS repeats the dropped packets. Raise the limits with the rate, and keep the rate at or below the path's capacity. |
 | Startup fails and names `send-mtu`, although the node does not set it | Core `misc.mtu` is below `228`. Set `send-mtu` in the node. |
-| Log line `the send limit refused a payload` | A write exceeded the send budget or message limit, or the next node offered data after the refusal threshold was crossed. Check write sizes and whether the application producer honors Pause. |
+| Log line `the send limit refused a payload` | A write exceeded the send budget or message limit, or the next node offered data after the refusal threshold was crossed. Check write sizes and whether the application producer respects backpressure. |
 | Debug log shows `refused_datagrams` at session end | This count appears only if the carrier queue filled. Check worker load and burst size before raising `carrier-queue-limit`. A larger queue can use more memory per connection. |
 | Startup warns about `send-rate` and `close-drain-timeout-ms` | At this rate, even one 64 KiB message takes longer than the configured deadline. Allow enough time to send the expected backlog and receive acknowledgements. WaterWall keeps the configured deadline. |
 | Log line `close delivery unconfirmed at the fixed deadline` | The peer did not acknowledge the last bytes within `close-drain-timeout-ms`. Check loss on the path, or raise the timeout for slow paths. |

@@ -23,8 +23,6 @@ void wireguardclientRetireCarrier(tunnel_t *t, line_t *line, line_cleanup_reason
     discard                   reason;
     wireguardclient_tstate_t *state = tunnelGetState(t);
     assert(state->carrier == line);
-    tunnelCancelFeedback(&state->feedback);
     state->carrier = NULL;
-    state->paused  = false;
     lineZeroState(lineGetState(line, t), sizeof(wireguardclient_carrier_phase_t));
 }

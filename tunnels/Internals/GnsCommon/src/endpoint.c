@@ -5,6 +5,7 @@
 
 #include "../../session_output.h"
 #include "loggers/network_logger.h"
+#include "tunnel_progress.h"
 
 typedef struct gns_association_s gns_association_t;
 
@@ -46,16 +47,12 @@ struct gns_association_s
     gns_association_t     *prev;
     gns_association_t     *next;
     session_output_t       output;
-    tunnel_feedback_wait_t resume_feedback;
     wid_t                  wid;
     bool                   carrier_established;
     bool                   application_established;
-    bool                   carrier_write_paused;     /* the UDP adapter asks the stream producer to stop */
-    bool                   application_write_paused; /* the stream consumer asks the UDP adapter to stop reads */
-    bool                   producer_paused;          /* combined local and carrier hold sent to the producer */
+    bool                   carrier_read_hold; /* the stream consumer asks the UDP adapter to stop reads */
     wloop_deferred_t       start_wake;
-    tunnel_feedback_wait_t start_feedback;
-    bool                   client_start_pending; /* client: awaiting carrier admission or Resume */
+    bool                   client_start_pending; /* client: awaiting carrier admission or capacity */
 };
 
 /* A native session can terminate before an already queued companion event. Each attached slot keeps
@@ -78,8 +75,7 @@ static gns_session_t *endpointTake(tunnel_t *t, line_t *line)
     if (*link == NULL)
         return a->session; // Native termination already detached this member.
     assert(*link == line);
-    tunnelCancelFeedback(&a->resume_feedback);
-    sessionOutputCancel(&a->output);
+    sessionOutputCancel(&a->output, a->carrier, a->application);
     *link = NULL;
     return a->session;
 }
@@ -113,7 +109,8 @@ static session_output_result_t associationCheckOutput(void *user, bool wire, uns
 {
     gns_association_t *a      = user;
     line_t            *target = wire ? a->carrier : a->application;
-    return sessionOutputCheck(&a->output, target, wire, a->application_write_paused, sent, terminal);
+    return sessionOutputCheck(
+        &a->output, target, wire, a->carrier_read_hold, sent, terminal, true, gnsSessionContinue, a->session);
 }
 
 static void associationEmit(void *user, sbuf_t *packet)
@@ -135,40 +132,18 @@ static void associationPayload(void *user, sbuf_t *payload)
 
 static bool scheduleClientStart(gns_association_t *a);
 
-static void resumeProducer(void *user)
-{
-    gns_association_t           *a  = user;
-    const gns_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
-    if (! endpointAdmissionOpen(ts, a->wid) || ! sessionOutputCanResume(&a->output, a->carrier, a->application) ||
-        a->carrier_write_paused || gnsSessionIsPressured(a->session))
-        return;
-    a->producer_paused = false;
-    if (a->client_start_pending && ! scheduleClientStart(a))
-        return;
-    ts->output->application_resume(a->tunnel, a->application);
-}
-
 static void associationPressure(void *user, bool send_hold)
 {
     gns_association_t *a = user;
-    const bool         paused = send_hold || a->carrier_write_paused;
-    sessionGateProducer(a->tunnel, a->application, a->output.client, send_hold);
-    if (a->application == NULL || a->producer_paused == paused ||
-        ! tunnelCanSend(a->tunnel, a->application, ! a->output.client))
-        return;
-    if (! paused)
+    /* A first write can replace the pending producer release that
+     * startClient was waiting for. That write needs startup to drain. */
+    if (send_hold && a->client_start_pending)
     {
-        /* A carrier write or an older application callback can still
-         * impose pressure. Both slots cancel this decision on detach. */
-        const gns_endpoint_tstate_t *ts      = tunnelGetState(a->tunnel);
-        const bool                   waiting = tunnelAfterLinkedPayload(
-            a->application, a->carrier, ts->role == kGnsClientEndpoint, &a->resume_feedback, resumeProducer, a);
-        discard waiting;
-        return;
+        a->output.release_producer = false;
+        if (! scheduleClientStart(a))
+            return;
     }
-    a->producer_paused              = true;
-    const gns_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
-    ts->output->application_pause(a->tunnel, a->application);
+    sessionUpdateProducer(&a->output, a->carrier, a->application, send_hold);
 }
 
 static void copyCompanionContext(line_t *companion, const line_t *original, uint8_t protocol)
@@ -208,10 +183,9 @@ static void serverPromote(gns_association_t *a)
     copyCompanionContext(service, a->carrier, IP_PROTO_TCP);
     a->application = service;
     endpointAttach(a, service, kGnsApplicationLine);
-    /* The carrier handler or native owner callback encloses promotion.
-     * Service feedback waits. Init precedes pressure and stream bytes. */
+    sessionLinkCarrier(&a->output, a->carrier, service);
     tunnelNextUpstreamInit(t, service);
-    associationPressure(a, gnsSessionIsPressured(a->session));
+    sessionReadLevel(&a->output, a->carrier, a->application, &a->carrier_read_hold);
 }
 
 static void associationConnected(void *user)
@@ -239,9 +213,7 @@ static void associationTerminal(void *user, gns_session_result_t result)
     }
 
     /* The session has stopped all native work. Unlink it before either close can run another callback. */
-    tunnelCancelFeedback(&a->resume_feedback);
-    sessionOutputCancel(&a->output);
-    tunnelCancelFeedback(&a->start_feedback);
+    sessionOutputCancel(&a->output, a->carrier, a->application);
     if (wloopDeferPending(&a->start_wake))
         discard wloopDeferCancel(getWorkerLoop(a->wid), &a->start_wake);
     if (a->prev != NULL)
@@ -323,8 +295,7 @@ static gns_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *appl
         memoryFree(a);
         return NULL;
     }
-    a->output =
-        (session_output_t) {.owner = t, .client = config.client, .run = gnsSessionContinue, .session = a->session};
+    a->output                     = (session_output_t) {.owner = t, .client = config.client};
     gns_endpoint_worker_t *worker = &ts->workers[wid];
     a->next                       = worker->associations;
     if (a->next != NULL)
@@ -338,7 +309,7 @@ static gns_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *appl
     return a;
 }
 
-/* Carrier Init and its pressure feedback can both queue. Start native GNS only on an owner turn
+/* Carrier Init can queue. Start native GNS only on an owner turn
  * where the carrier is attached and writable. The original connect/close timers run throughout.
  * A pending wake belongs to the worker inventory and is canceled before terminal cleanup. */
 static void startClient(void *user)
@@ -347,17 +318,19 @@ static void startClient(void *user)
     const gns_endpoint_tstate_t *ts      = tunnelGetState(a->tunnel);
     line_t                      *carrier = a->carrier;
     if (! a->client_start_pending || ! endpointAdmissionOpen(ts, a->wid) || ! carrier ||
-        ! tunnelCanSend(a->tunnel, carrier, true) || a->carrier_write_paused ||
-        tunnelFeedbackPending(&a->resume_feedback))
+        ! tunnelCanSend(a->tunnel, carrier, true) || a->output.release_producer)
         return;
     // The carrier belongs to this association. Its Init can still be
     // queued behind another line. A detached application may have left
     // bytes to drain, so never require its presence or an application Est.
     const bool attached = tunnelNeighborIsAttached(a->tunnel, carrier, true);
-    if (! attached || tunnelPressurePending(a->tunnel, carrier, true))
+    if (! attached || tunnelConsumerPaused(a->tunnel, carrier, true) || tunnelPressureChanged(a->tunnel, carrier, true))
     {
-        const tunnel_decision_kind_t kind = attached ? kTunnelDecisionPressure : kTunnelDecisionInit;
-        if (! tunnelDecide(a->tunnel, carrier, true, kind, false, &a->start_feedback, startClient, a))
+        // Startup must not refresh the carrier sample before the producer
+        // has seen it. A writable wake also survives a transient hold.
+        const bool armed = attached ? tunnelNotifyWritable(a->tunnel, carrier, true, false)
+                                    : tunnelNotifyInit(a->tunnel, carrier, true, false);
+        if (! armed)
             gnsSessionAbort(a->session, kGnsSessionAborted);
         return;
     }
@@ -367,8 +340,7 @@ static void startClient(void *user)
 
 static bool scheduleClientStart(gns_association_t *a)
 {
-    if (tunnelFeedbackPending(&a->start_feedback) || wloopDeferPending(&a->start_wake) ||
-        wloopDefer(getWorkerLoop(a->wid), &a->start_wake, startClient, a))
+    if (wloopDeferPending(&a->start_wake) || wloopDefer(getWorkerLoop(a->wid), &a->start_wake, startClient, a))
         return true;
     gnsSessionAbort(a->session, kGnsSessionAborted);
     return false;
@@ -405,6 +377,8 @@ static bool clientAdmit(tunnel_t *t, line_t *application)
     a->client_start_pending = true;
     /* Carrier Init queues behind application Init. The wake checks readiness. */
     tunnelNextUpstreamInit(t, carrier);
+    sessionLinkCarrier(&a->output, carrier, application);
+    sessionReadLevel(&a->output, a->carrier, a->application, &a->carrier_read_hold);
     discard scheduleClientStart(a);
     return true;
 }
@@ -491,9 +465,8 @@ void gnsEndpointCarrierEst(tunnel_t *t, line_t *line)
 
 /* Only a carrier-owned drain turn may hand off the next private buffer.
  * Reader departure can instead wake us on the application line. */
-static void drainReceived(void *user)
+static void drainReceived(gns_association_t *a)
 {
-    gns_association_t *a           = user;
     tunnel_t          *t           = a->tunnel;
     line_t            *application = a->application;
     const bool         upstream    = ! a->output.client;
@@ -504,64 +477,48 @@ static void drainReceived(void *user)
         gnsSessionAbort(a->session, kGnsSessionAborted);
         return;
     }
-    if (a->application_write_paused)
+    if (tunnelConsumerPaused(t, application, upstream) || tunnelDeliveryPending(application, upstream))
+    {
+        if (! sessionAwaitReceive(&a->output, a->carrier, application))
+            gnsSessionAbort(a->session, kGnsSessionAborted);
         return;
+    }
     sbuf_t *buffer = gnsSessionTakeReceived(a->session);
     if (tunnelSubmitPayload(t, application, upstream, buffer, NULL, NULL) == kTunnelPayloadRefused)
         gnsSessionAbort(a->session, kGnsSessionCapacityFailure);
     else if (! gnsSessionHasUndeliveredStream(a->session))
         gnsSessionAbort(a->session, kGnsSessionAborted);
-    else if (! sessionAwaitReceive(&a->output, a->carrier, application, false, drainReceived, a))
+    else if (! sessionAwaitReceive(&a->output, a->carrier, application))
         gnsSessionAbort(a->session, kGnsSessionAborted);
 }
 
-static void resumeCarrier(void *user)
-{
-    gns_association_t           *a  = user;
-    const gns_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
-    if (! endpointAdmissionOpen(ts, a->wid) ||
-        ! sessionReleaseCarrierReads(&a->output, a->carrier, a->application, &a->application_write_paused))
-        return;
-    ts->output->carrier_resume(a->tunnel, a->carrier);
-}
-
-void gnsEndpointSetApplicationPaused(tunnel_t *t, line_t *line, bool paused)
+static void endpointProgress(tunnel_t *t, line_t *line)
 {
     gns_endpoint_lstate_t *ls = lineGetState(line, t);
-    assert(ls->role == kGnsApplicationLine && ls->association != NULL);
-    gns_association_t           *a  = ls->association;
-    const gns_endpoint_tstate_t *ts = tunnelGetState(t);
-    if (! gnsSessionIsAlive(a->session) || a->carrier == NULL)
+    gns_association_t     *a  = ls->association;
+    if (! a->carrier || ! endpointAdmissionOpen(tunnelGetState(t), a->wid))
         return;
+    const bool up = a->output.client;
     if (tunnelFinishIsDeferred(t, a->carrier))
     {
-        a->application_write_paused = paused;
-        if (! sessionAwaitReceive(&a->output, a->carrier, line, paused, drainReceived, a))
+        if (line == a->carrier)
+            drainReceived(a);
+        else if (! tunnelRequestTurn(t, a->carrier, ! up, true))
             gnsSessionAbort(a->session, kGnsSessionAborted);
         return;
     }
-    if (paused)
-    {
-        tunnelCancelFeedback(&a->output.resume_reads);
-        a->application_write_paused = true;
-        ts->output->carrier_pause(t, a->carrier);
-    }
-    else
-        sessionOutputAllowReads(&a->output, a->carrier, line, resumeCarrier, a);
-}
-
-void gnsEndpointSetCarrierPaused(tunnel_t *t, line_t *line, bool paused)
-{
-    gns_endpoint_lstate_t *ls = lineGetState(line, t);
-    assert(ls->role == kGnsCarrierLine && ls->association != NULL);
-    gns_association_t *a = ls->association;
-    if (! gnsSessionIsAlive(a->session))
+    if (! sessionAdmitDrive(t, a->carrier, a->application))
         return;
-    a->carrier_write_paused = paused;
-    associationPressure(a, gnsSessionIsPressured(a->session));
-    /* A detached application may still have queued bytes to drain. */
-    if (a->client_start_pending && ! paused && endpointAdmissionOpen(tunnelGetState(t), a->wid))
-        discard scheduleClientStart(a);
+
+    if (a->application)
+        sessionPairProgress(
+            &a->output, line, a->carrier, a->application, gnsSessionIsPressured(a->session), &a->carrier_read_hold);
+    /* A first write or a detaching application may also have replaced the
+     * producer release. The owner turn checks both readiness conditions. */
+    if (a->client_start_pending && ! a->output.release_producer && ! scheduleClientStart(a))
+        return;
+    if (sessionOutputReady(&a->output, a->carrier, a->application, a->carrier_read_hold))
+        gnsSessionContinue(a->session);
 }
 
 void gnsEndpointApplicationFinish(tunnel_t *t, line_t *line)
@@ -570,8 +527,8 @@ void gnsEndpointApplicationFinish(tunnel_t *t, line_t *line)
     assert(ls->role == kGnsApplicationLine && ls->association != NULL);
     gns_association_t     *a       = ls->association;
     gns_endpoint_tstate_t *ts                = tunnelGetState(t);
-    const bool release_read_hold = a->application_write_paused;
-    a->application_write_paused  = false;
+    const bool             release_read_hold = a->carrier_read_hold;
+    a->carrier_read_hold                     = false;
     gns_session_t *session                   = endpointTake(t, line);
     if (gnsSessionIsAlive(session))
     {
@@ -580,12 +537,12 @@ void gnsEndpointApplicationFinish(tunnel_t *t, line_t *line)
         else
         {
             gnsSessionAppFinishAt(session, tunnelFinishTimeMS(t, line));
-            if (gnsSessionIsAlive(session) && a->client_start_pending && ! a->carrier_write_paused)
+            if (gnsSessionIsAlive(session) && a->client_start_pending)
                 discard scheduleClientStart(a);
             /* A detached application cannot release its hold. Admit ACKs for the remaining drain. */
             if (release_read_hold && gnsSessionIsAlive(session) && a->carrier != NULL &&
                 endpointAdmissionOpen(ts, a->wid))
-                ts->output->carrier_resume(t, a->carrier);
+                tunnelReleaseInput(t, a->carrier, ! a->output.client);
         }
     }
 }
@@ -606,11 +563,8 @@ void gnsEndpointCarrierFinish(tunnel_t *t, line_t *line)
         gnsSessionCarrierFinish(session);
         if (gnsSessionHasUndeliveredStream(session))
         {
-            tunnelCancelFeedback(&a->resume_feedback);
-            if (! sessionBeginReceive(&a->output, line, application, &a->application_write_paused, drainReceived, a))
+            if (! sessionBeginReceive(&a->output, line, application))
                 gnsSessionAbort(session, kGnsSessionAborted);
-            else if (! a->producer_paused)
-                ts->output->application_pause(t, application);
             return;
         }
     }
@@ -633,9 +587,7 @@ static void endpointOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     ts->workers[wid].quiescing = true;
     for (gns_association_t *a = ts->workers[wid].associations; a != NULL; a = a->next)
     {
-        tunnelCancelFeedback(&a->resume_feedback);
-        sessionOutputCancel(&a->output);
-        tunnelCancelFeedback(&a->start_feedback);
+        sessionOutputCancel(&a->output, a->carrier, a->application);
         if (wloopDeferPending(&a->start_wake))
             discard wloopDeferCancel(getWorkerLoop(wid), &a->start_wake);
         gnsSessionQuiesce(a->session);
@@ -707,6 +659,7 @@ tunnel_t *gnsEndpointCreate(node_t *node, gns_endpoint_role_t role, const gns_ou
     }
     ts->workers_count   = getWorkersCount();
     ts->workers         = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
+    t->onProtocolProgress = endpointProgress;
     t->onLineCleanup    = endpointDetach;
     t->onQuiesceRequest = endpointOnQuiesceRequest;
     t->onWorkerQuiesce  = endpointOnWorkerQuiesce;

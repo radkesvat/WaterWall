@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "routed_payload.h"
+#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
 

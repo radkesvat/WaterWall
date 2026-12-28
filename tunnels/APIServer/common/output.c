@@ -37,7 +37,7 @@ bool apiserverPublishResponse(apiserver_lstate_t *ls, const char *error, const n
         ls->output_size = 0;
         return apiserverPublishResponse(ls, "timeout", NULL, kApiResultError, NULL, 0);
     }
-    /* Request and output windows are separate, including during transport Pause. */
+    /* Request and output windows are separate, including while transport output is paused. */
     ls->requests->deadline_ms = 0;
     ls->output_deadline       = now + ts->limits.output_timeout_ms;
     ls->close_after_output    = ls->requests->close || (error && strcmp(error, "timeout") == 0);

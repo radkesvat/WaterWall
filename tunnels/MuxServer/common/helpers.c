@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 
 static void muxserverRunDeferredClose(tunnel_t *t, line_t *child_l, bool stopping);
 
@@ -280,7 +281,7 @@ static void muxserverCollectParentStats(muxserver_lstate_t *parent_ls, muxserver
         }
         if (child_ls->child_flow.peer_flow_paused)
             stats->peer_flow_paused++;
-        if (child_ls->paused)
+        if (tunnelConsumerPaused(child_ls->t, child_ls->l, true))
         {
             stats->child_write_paused++;
         }
@@ -328,10 +329,10 @@ static void muxserverParentStatsLogTask(tunnel_t *t, line_t *parent_l)
          stats.child_write_paused,
          muxChildQueueUsage(parent_ls->parent_state).charge,
          splicestreamCharge(parent_ls->parent_state->read_stream),
-         (size_t) bufferqueueGetLength(&output->pending),
-         bufferqueueGetCharge(&output->pending),
-         (size_t) bufferqueueGetEntryCount(&output->pending),
-         boolToYesNo(output->transport_paused),
+         (size_t) muxOutputBytes(output),
+         muxOutputCharge(output),
+         (size_t) muxOutputCount(output),
+         boolToYesNo(tunnelConsumerPaused(t, parent_l, false)),
          boolToYesNo(output->sources_throttled),
          stats.parent_write_paused,
          stats.peer_flow_paused,
@@ -509,9 +510,7 @@ void muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool pau
     assert(child->parent == NULL);
     assert(child->close_state == kMuxChildCloseParentGonePending ||
            child->close_state == kMuxChildCloseParentGoneDraining);
-    const bool already_blocked = child->detached_registered && child->paused;
-    child->paused              = paused;
-    if (paused == already_blocked)
+    if (paused == child->detached_blocked)
         return;
 
     muxserver_worker_state_t      *worker   = muxserverGetWorkerState(t, child->l);
@@ -519,6 +518,7 @@ void muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool pau
     if (! paused)
     {
         muxserverReleaseBlockedQuota(registry, child);
+        child->detached_blocked = false;
         if (child->close_state == kMuxChildCloseParentGonePending)
             muxserverRemoveDetachedChild(t, child->l, child, &worker->pending_close_budget);
         return;
@@ -555,6 +555,7 @@ void muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool pau
     if (! child->detached_registered)
         muxserverRegisterDetachedChild(t, child->l, child);
     /* Registration already proved that the full registry count and charge fit. */
+    child->detached_blocked = true;
     ++registry->blocked_count;
     registry->blocked_charge += charge;
 }
@@ -562,12 +563,8 @@ void muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool pau
 static void muxserverRunDeferredClose(tunnel_t *t, line_t *child_l, bool stopping)
 {
     muxserver_lstate_t *child = lineGetState(child_l, t);
-    assert(child->is_child && ! child->parent);
-    if (stopping || child->close_state == kMuxChildCloseLocalPending)
-    {
-        tunnelFailLine(t, child_l);
+    if (! muxBeginCreditDrain(child, stopping))
         return;
-    }
     if (child->close_state == kMuxChildCloseParentGonePending)
     {
         if (! child->detached_registered)
@@ -609,7 +606,7 @@ static void muxserverReleaseParent(tunnel_t *t, line_t *parent_l)
         muxserver_lstate_t *child = parent->child_next;
         if (muxDetachCreditChild(child, &ts->memory_budget))
         {
-            if (child->paused)
+            if (tunnelConsumerPaused(t, child->l, true))
                 muxserverSetDetachedPaused(t, child, true);
             else if (UNLIKELY(! bufferqueueTryRebindBudget(&child->packed, &worker_state->pending_close_budget)))
             {
@@ -652,7 +649,7 @@ void muxserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
         muxCleanupAssociation(ls, reason);
     else if (ls->detached_registered)
     {
-        if (ls->paused)
+        if (ls->detached_blocked)
             muxserverReleaseBlockedQuota(muxserverGetDetachedRegistry(t, line), ls);
         muxserverRemoveDetachedChild(t, line, ls, NULL);
     }

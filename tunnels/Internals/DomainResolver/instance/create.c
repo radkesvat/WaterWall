@@ -19,24 +19,26 @@ tunnel_t *domainresolverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->onLineCleanup = domainresolverLineCleanup;
-    t->fnInitU    = &domainresolverTunnelUpstreamInit;
-    t->fnFinishU  = &domainresolverTunnelUpstreamFinish;
-    t->fnPayloadU = &domainresolverTunnelUpstreamPayload;
-    t->fnPauseU   = &domainresolverTunnelUpstreamPause;
-    t->fnResumeU  = &domainresolverTunnelUpstreamResume;
+    t->onProtocolProgress = domainresolverProgress;
+    t->onLineCleanup   = domainresolverLineCleanup;
+    t->onRetryUpstream = domainresolverDrainPending;
+    t->fnInitU         = &domainresolverTunnelUpstreamInit;
+    t->fnFinishU       = &domainresolverTunnelUpstreamFinish;
+    t->fnPayloadU      = &domainresolverTunnelUpstreamPayload;
+    t->fnPacketPauseU  = &domainresolverTunnelUpstreamPause;
+    t->fnPacketResumeU = &domainresolverTunnelUpstreamResume;
 
-    t->fnEstD     = &domainresolverTunnelDownstreamEst;
-    t->fnFinishD  = &domainresolverTunnelDownstreamFinish;
-    t->fnPayloadD = &domainresolverTunnelDownstreamPayload;
-    t->fnPauseD   = &domainresolverTunnelDownstreamPause;
-    t->fnResumeD  = &domainresolverTunnelDownstreamResume;
+    t->fnEstD          = &domainresolverTunnelDownstreamEst;
+    t->fnFinishD       = &domainresolverTunnelDownstreamFinish;
+    t->fnPayloadD      = &domainresolverTunnelDownstreamPayload;
+    t->fnPacketPauseD  = &domainresolverTunnelDownstreamPause;
+    t->fnPacketResumeD = &domainresolverTunnelDownstreamResume;
 
     t->onDescribe         = domainresolverTunnelDescribe;
     t->onValidateTopology = domainresolverTunnelValidateTopology;
-    t->onWorkerQuiesce = &domainresolverTunnelOnWorkerQuiesce;
-    t->onWorkerStop    = &domainresolverTunnelOnWorkerStop;
-    t->onDestroy       = &domainresolverTunnelDestroy;
+    t->onWorkerQuiesce    = &domainresolverTunnelOnWorkerQuiesce;
+    t->onWorkerStop       = &domainresolverTunnelOnWorkerStop;
+    t->onDestroy          = &domainresolverTunnelDestroy;
 
     domainresolver_tstate_t *ts       = tunnelGetState(t);
     const cJSON             *settings = node->node_settings_json;

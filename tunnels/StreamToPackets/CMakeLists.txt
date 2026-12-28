@@ -13,8 +13,6 @@ add_library(StreamToPackets STATIC
                     upstream/est.c
                     upstream/fin.c
                     upstream/payload.c
-                    upstream/pause.c
-                    upstream/resume.c
                     downstream/init.c
                     downstream/est.c
                     downstream/fin.c

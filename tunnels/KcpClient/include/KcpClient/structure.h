@@ -4,6 +4,7 @@
 
 #include "../../../Internals/session_output.h"
 #include "KcpCommon/session.h"
+#include "tunnel_progress.h"
 
 typedef struct kcpclient_session_s kcpclient_session_t;
 
@@ -43,11 +44,8 @@ struct kcpclient_session_s
     kcp_session_t         *engine;
     kcpclient_session_t   *prev;
     kcpclient_session_t   *next;
-    tunnel_feedback_wait_t resume_feedback;
     session_output_t       output;
     wid_t                  wid;
-    bool                   carrier_paused;
-    bool                   producer_paused;
     bool                   application_read_hold;
     bool                   application_est_delivered;
 };
@@ -60,6 +58,7 @@ void kcpclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
 void kcpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void kcpclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 
+void kcpclientProtocolProgress(tunnel_t *t, line_t *line);
 void kcpclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void kcpclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void kcpclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
@@ -68,13 +67,8 @@ void kcpclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void kcpclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void kcpclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void kcpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void kcpclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void kcpclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 kcp_session_t *kcpclientDetach(kcpclient_lstate_t *ls);
 bool kcpclientSessionCreate(tunnel_t *t, line_t *application);
 void           kcpclientReleaseReadHold(void *user);
-void kcpclientSetReadHold(tunnel_t *t, line_t *l, bool paused);
-void kcpclientSetCarrierPaused(kcpclient_session_t *session, bool paused);
-void           kcpclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void           kcpclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
+void           kcpclientCheckApplication(kcpclient_session_t *session);

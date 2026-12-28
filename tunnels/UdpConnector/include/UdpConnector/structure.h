@@ -260,14 +260,11 @@ struct udpconnector_lstate_s
     address_context_t                  packet_base_dest_ctx;
     sockaddr_u                         peer_addr; // initial/selected remote peer for this line
     // Aggregate retention across all packet-destination DNS queues.
-    buffer_budget_t        write_budget;
-    tunnel_feedback_wait_t write_feedback;
-    udp_ingress_t         *ingress;
-    bool   read_paused : 1;      // whether the read is paused
-    bool   established : 1;      // whether downstream est was sent
-    bool   queue_pause_sent : 1; // whether downstream pause was sent for the queue
-    bool   route_destination_pinned : 1;
-    bool              socket_lost : 1; // A binding is terminal. Block every send until the slot retires.
+    buffer_budget_t write_budget;
+    udp_ingress_t  *ingress;
+    bool            established : 1; // whether downstream est was sent
+    bool            route_destination_pinned : 1;
+    bool            socket_lost : 1; // A binding is terminal. Block every send until the slot retires.
 };
 
 enum
@@ -299,6 +296,8 @@ static inline bool udpconnectorDestinationUsesLineContext(const dynamic_value_t 
            udpconnectorDynamicValueUsesLineContext(dest_port_selected);
 }
 
+void udpconnectorProgress(tunnel_t *t, line_t *line);
+
 WW_EXPORT void         udpconnectorTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *udpconnectorTunnelCreate(node_t *node);
 WW_EXPORT api_result_t udpconnectorTunnelApi(tunnel_t *instance, sbuf_t *message);
@@ -308,8 +307,6 @@ void udpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_c
 
 void udpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void udpconnectorTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void udpconnectorTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void udpconnectorTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 bool udpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);
 void udpconnectorDomainResolverUserStateDestroy(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);

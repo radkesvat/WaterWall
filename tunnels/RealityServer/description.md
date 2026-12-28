@@ -109,19 +109,14 @@ the visitor before starting protected `next` on the incoming line. Late
 visitor replies cannot enter the protected stream.
 
 The server forwards every transport `Est` from the active branch, including repeats.
-It relays `Pause` and `Resume` independently in each direction.
+While the visitor is active, each side's current read hold applies to the
+other line. The protected service inherits the frontend's current hold
+when it joins the line. A hold that cleared before then has no effect.
 
-- A frontend `Pause` applies to the visitor and stays pending for protected `next`.
-  If still current after protected `Init`, the server forwards it once before the first
-  application payload. An earlier `Resume` cancels it. Ready data can still flow during `Pause`.
-- A visitor `Pause` stops frontend reads. The server releases that hold after protected
-  `Init` for TLS 1.2 or after sending the ACK for TLS 1.3. The server first checks
-  queued pressure on the protected path. If that path also paused reads, they
-  remain stopped until its `Resume`.
-
-During protected startup the worker orders later input behind earlier wire bytes.
-A Resume submitted during Init follows the outstanding Pause and original tail.
-The worker delivers later input after the current protected write completes.
+Visitor pressure stops affecting frontend reads after protected `Init`
+for TLS 1.2 or after the ACK for TLS 1.3, so the client can send its
+confirmation. Any hold from the protected service remains independent.
+Earlier wire bytes stay ahead of input arriving during protected startup.
 The node stays active in both modes.
 Authorized traffic needs record cryptography and sequencing, while visitor traffic needs destination routing
 and branch cleanup, so neither mode can use permanent bypass.

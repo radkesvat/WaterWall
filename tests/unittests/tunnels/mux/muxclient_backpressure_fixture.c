@@ -9,6 +9,7 @@
  * CTest: waterwall.muxclient_tlsserver_close_backpressure_unit
  */
 #include "MuxClient/structure.h"
+#include "net/tunnel_flow_advanced.h"
 
 #include "MuxCommon/mux_settings.h"
 #include "mux_tls_close_backpressure_fixture.h"
@@ -78,14 +79,15 @@ void mxbMuxClientFinishParent(mxb_fixture_t *fixture)
 
 bool mxbMuxClientChildIsPaused(const mxb_fixture_t *fixture)
 {
-    return ((muxclient_lstate_t *) lineGetState(fixture->child, fixture->mux))->paused;
+    return tunnelConsumerPaused(fixture->mux, fixture->child, false);
 }
 
 bool mxbMuxClientChildIsPeerDraining(const mxb_fixture_t *fixture)
 {
     muxclient_lstate_t *child = lineGetState(fixture->child, fixture->mux);
     if (fixture->credit)
-        return child->parent && child->paused && child->child_flow.source_pause_notified;
+        return child->parent && mxbMuxClientChildIsPaused(fixture) &&
+               tunnelConsumerPaused(fixture->tls, fixture->child, fixture->client);
     return ! lineTunnelIsAttached(fixture->child, fixture->mux) && fixture->child->close_deadline_ms;
 }
 

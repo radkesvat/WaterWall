@@ -8,9 +8,11 @@ zeroed protocol storage, timer removal and final pool return.
 - [Client race](connectionfisherclient_reentrant_selection_test.c) covers
   queued probe and reply order, sibling loss, companion Init behind a large
   backlog, selection timeout and the winner’s independent output drain. The
-  final-write cases place 63, 64 or 65 feedback events before Pause.
+  final-write cases queue 63, 64 or 65 queued responses and hold the transport.
+  A receiver at capacity keeps a private upload in the FIFO. An already admitted upload
+  can survive application Finish in the winner’s WW queue.
 - [Server ordering](connectionfisherserver_est_reentry_test.c) injects input
-  directly during backend Init and Pause replay. A transport Est goes through
+  during backend Init while the reply producer is held. A transport Est goes through
   the worker FIFO after upstream replay.
 - [Buffer and splice cases](connectionfisher_splice_test.c) build both roles
   with and without splice. The read wrapper checks that ready traffic

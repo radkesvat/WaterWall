@@ -147,7 +147,7 @@ static void providerCloseDynamicClient(tunnel_t *t, udplistener_dynamic_endpoint
 
     /* The real provider owns the close. Ask its callback to retire the
      * line after this control frame has returned. */
-    tunnelUpstreamPause(fixture->prev, fixture->client);
+    tunnelDownstreamEst(fixture->prev, fixture->client);
 }
 
 static void ownerClose(tunnel_t *t, line_t *l)
@@ -178,7 +178,7 @@ static void closeControlDuringRemoteInit(tunnel_t *t, line_t *l)
     fixture->remote = l;
     ++fixture->remote_init_calls;
     lineRef(l);
-    tunnelUpstreamPause(fixture->prev, fixture->control);
+    tunnelDownstreamEst(fixture->prev, fixture->control);
     twfRequire(lineIsAlive(fixture->control) && ! fixture->provider_closed,
                "control close nested in a different line’s Init");
 }
@@ -233,7 +233,7 @@ static void fixtureSetupGroup(socks5server_close_fixture_t *fixture, bool close_
     *(socks5server_close_fixture_t **) tunnelGetState(fixture->provider) = fixture;
     *(socks5server_close_fixture_t **) tunnelGetState(fixture->next)     = fixture;
     *(socks5server_close_fixture_t **) tunnelGetState(fixture->prev)     = fixture;
-    fixture->prev->fnPauseU                                              = ownerClose;
+    fixture->prev->fnEstD                                                = ownerClose;
     fixture->prev->fnPayloadD                                            = closeClientFromPrevPayload;
     fixture->next->fnInitU    = close_on_init ? closeControlDuringRemoteInit : ready;
     fixture->next->fnPayloadU = receiveDatagram;

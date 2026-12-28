@@ -144,8 +144,8 @@ limit until an authenticated reverse peer is available. An existing application
 backlog remains queued after pairing while its consumer is paused.
 After Est, an unpaired user source is paused. A fully authenticated reverse source
 is also held while unpaired. Pairing sends activation and drains eligible older
-bytes before releasing these holds. Consumer Pause keeps its source held; clearing
-a waiting hold never overrides it. Holds and consumer pressure survive migration.
+bytes before releasing these holds. A source also waits for its
+consumer to become ready. Holds and consumer pressure survive migration.
 
 When a waiting TCP peer closes with no unread input, `TcpListener` can
 report EOF while paused. The server removes that half from matching.
@@ -172,9 +172,10 @@ The prefix is also sent for users that send immediately; it always precedes
 application data and never reaches the destination. There are no later activation
 headers. Fragmentation and a prefix coalesced with application data are supported.
 
-ReverseServer hands off activation once even if the reverse side is paused, in a
-separate buffer containing no application data. Buffered application bytes still
-wait for Resume. The receiving transport may queue activation until it can write.
+ReverseServer sends activation once in a separate buffer. Activation can cross
+an advisory hold. If the receiver blocks its input, the server keeps the
+prefix until that input opens. Buffered application bytes wait for a writable
+consumer. The receiving transport may queue activation until it can write.
 
 Random lengths avoid one fixed activation size. The plaintext length field and
 traffic timing remain visible without an enclosing encrypted transport; this is
@@ -186,19 +187,19 @@ After pairing:
 
 - reverse-side payload is forwarded to the local side
 - local-side payload is forwarded to the reverse side
-- pause and resume are forwarded across the pair
+- each consumer’s current pressure controls the other half’s source
 
 After an orderly paired Finish, the surviving half owns queued application bytes
 that were accepted for it. The activation prefix, if still pending for that
-half, precedes body bytes, and application output waits for its Resume. The
+half, precedes body bytes, and application output waits for a writable consumer. The
 survivor stays with its original peer through delivery. WaterWall propagates
 `Finish` after the last handoff. New connections continue to wait for a match.
 Receiver closure or worker shutdown cancels the remainder. If required bytes
 remain 30 seconds after the source submitted `Finish`, the survivor aborts.
 
 Buffered application bytes preserve FIFO order during activation and initial replay.
-Retained application output waits for Resume when its consumer is paused; ready
-payloads continue to use direct forwarding.
+Retained output waits for its consumer to accept each piece. Ready payloads
+use direct forwarding.
 
 #### Cross-worker pairing
 
@@ -230,8 +231,9 @@ A refused admission closes the waiting half, or both halves if already paired.
 A pending activation holds both sources. After activation each leg can
 replay independently in pieces of up to 1 MiB. Ready payloads skip the
 waiting FIFO. WaterWall queues cross-line deliveries on the receiving
-line. By default both directions on that line share one 8 MiB storage
-budget, separate from the per-half application FIFO.
+line. By default both directions on that line share up to 8,128 KiB for
+queued Payloads and a separate 64 KiB for queued WaterWall controls such
+as Init, Est and Finish. These limits are independent of the per-half application FIFO.
 
 #### Establishment semantics
 
@@ -250,7 +252,7 @@ ReverseServer materializes each complete splice payload into ordinary memory in
 both directions while the half is unpaired. This covers handshake validation,
 handshake removal, waiting FIFOs and replay when pairing moves to another
 worker. Handshake completion alone does not end materialization: waiting storage
-remains ordinary until pairing completes. Initial replay and application input queued behind older bytes or receiver Pause
+remains ordinary until pairing completes. Initial replay and application input queued behind older bytes or a paused receiver
 also use ordinary storage. Ready paired payloads pass through
 unchanged in both directions.
 

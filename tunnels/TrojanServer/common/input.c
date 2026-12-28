@@ -2,6 +2,7 @@
 
 #include "TrojanCommon/input.h"
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 
 void trojanserverResetHeader(trojanserver_lstate_t *ls)
 {
@@ -86,12 +87,7 @@ bool trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
     }
     ls->branch           = kTrojanServerBranchTrojan;
     ls->phase            = kTrojanServerPhaseTcpConnecting;
-    ls->next_initialized = true;
     tunnelNextUpstreamInit(t, l);
-    if (ls->prev_paused && ! tunnelCanSend(t, l, false))
-        ls->prev_paused = false;
-    if (ls->prev_paused)
-        trojanserverSetPrevPaused(t, l, true);
     return true;
 }
 

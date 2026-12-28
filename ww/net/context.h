@@ -21,8 +21,6 @@ typedef struct context_s
     uint8_t init : 1;
     uint8_t est : 1;
     uint8_t finish : 1;
-    uint8_t pause : 1;
-    uint8_t resume : 1;
 } context_t;
 
 /**
@@ -128,32 +126,6 @@ static inline context_t *contextCreatePayload(line_t *const line,
 {
     context_t *c = contextCreate(line);
     c->payload   = payload;
-    return c;
-}
-
-/**
- * @brief Create a pause-event context.
- *
- * @param line Target line.
- * @return context_t* Context with `pause` flag set.
- */
-static inline context_t *contextCreatePause(line_t *const line)
-{
-    context_t *c = contextCreate(line);
-    c->pause     = true;
-    return c;
-}
-
-/**
- * @brief Create a resume-event context.
- *
- * @param line Target line.
- * @return context_t* Context with `resume` flag set.
- */
-static inline context_t *contextCreateResume(line_t *const line)
-{
-    context_t *c = contextCreate(line);
-    c->resume    = true;
     return c;
 }
 

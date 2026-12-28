@@ -248,13 +248,13 @@ ordering, exactly as it is over any network. A peer that requires strictly order
 back must not depend on this node while stream lines are joining or leaving. Steady-state per-packet round-robin is
 never used.
 
-#### Pause and resume behavior
+#### Flow control
 
-This node is an endpoint for each borrowed stream line and maps it to a separate worker packet line. It must retain
-per-carrier flow control and cannot permanently bypass itself: parsing, source ownership and return selection remain
-necessary for every packet. Repeated Pause or Resume is idempotent; Pause notifications are not counted holds.
-
-Pause is per stream line, not global:
+Each borrowed stream line has its own pressure state. Its worker publishes
+availability for return traffic to the other workers and rechecks the
+current state before sending a selected packet. A held line leaves the
+selection pool until its consumer is ready again. Other lines keep working.
+The bridge stays in the path to parse packets and track the active source.
 
 - a paused line is excluded from new flow selection, and its flows move to the remaining active lines
 - when every active line is paused, return packets are dropped rather than queued into an unbounded global buffer
@@ -263,7 +263,7 @@ Pause is per stream line, not global:
 A selected return held behind a blocked receiver keeps its original
 route. It must still match the active source generation when the receiver
 opens. Finish or Abort cancels the writer and parser for that carrier.
-Sensitive-mode Pong replies may cross Pause without making the line
+Sensitive-mode Pong replies may cross an advisory hold without making the line
 eligible for ordinary return traffic.
 
 #### Finish behavior
@@ -309,7 +309,7 @@ Exceeding either limit closes only the affected carrier.
 
 A paused UDP listener drops arriving datagrams. For UDP sources, the bridge
 can therefore queue several small reads before it pauses the reader. It
-requests Pause at 64 KiB of queued input or 1 MiB of storage. Large active
+holds the reader at 64 KiB of queued input or 1 MiB of storage. Large active
 batches can still pause reads immediately. Other sources pause on the
 first queued read. The reader resumes when the parser drains.
 

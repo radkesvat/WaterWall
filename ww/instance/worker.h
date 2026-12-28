@@ -27,11 +27,11 @@ typedef struct tunnel_dispatch_s
     struct list_head                runnable; // Ready lines, one turn each.
     struct list_head                parked;   // Only blocked work or empty gates. No wake needed.
     struct list_head                aborts;   // Forced cleanup takes priority over ordinary work.
-    struct list_head                feedback_ready;
-    struct list_head                decisions; // All registrations, ready or parked, for quiescence.
+    struct list_head                progress_ready;
+    struct list_head                progress_parked; // Other lines with pending slot notifications.
     struct local_idle_table_s      *closing;
     wloop_deferred_t                wake;
-    unsigned                        decisions_left;
+    unsigned                        progress_left;
     bool                            driving, stopping, draining;
 } tunnel_dispatch_t;
 

@@ -18,10 +18,10 @@ tunnel_t *reverseclientTunnelCreate(node_t *node)
 
     t->fnEstD     = &reverseclientTunnelDownstreamEst;
     t->onLineCleanup = reverseclientCleanup;
+    t->onProtocolProgress = reverseclientProgress;
     t->fnFinishD  = &reverseclientTunnelDownstreamFinish;
     t->fnPayloadD = &reverseclientTunnelDownstreamPayload;
-    t->fnPauseD   = &reverseclientTunnelDownstreamPause;
-    t->fnResumeD  = &reverseclientTunnelDownstreamResume;
+    t->onRetryUpstream    = reverseclientWriteHandshake;
 
     t->onStart         = &reverseclientTunnelOnStart;
     t->onWorkerQuiesce = &reverseclientTunnelOnWorkerQuiesce;

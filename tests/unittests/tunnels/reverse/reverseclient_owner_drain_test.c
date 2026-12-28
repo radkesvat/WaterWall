@@ -3,11 +3,12 @@
  * this suite.
  * Cases: testConnectingPairDrain, testActivePairDrain, testSpliceActivation, testStartupPause,
  * testActivationBeforeEst, testReentrantInitClose, testFinishBeforeDrainDoesNotDuplicateClose,
- * testDueSpareSurvivesQuiesce, startup Pause, bounded opening, recovery, settings and stop races
+ * testDueSpareSurvivesQuiesce, startup hold, bounded opening, recovery, settings and stop races
  * CTest: waterwall.reverseclient_owner_drain_unit
  */
 #include "Bridge/peer.h"
 #include "ReverseClient/structure.h"
+#include "fixtures/payload_gate.h"
 #if defined(WW_REVERSECLIENT_QUEUE_LINK_WRAP)
 #include "fixtures/controlled_clock.h"
 #endif
@@ -25,6 +26,7 @@
 #include "global_state.h"
 #include "splice_buffer.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 #include "wloop_internal.h"
 #include "worker_messages.h"
 
@@ -41,6 +43,7 @@ typedef enum endpoint_behavior_e
 
 typedef struct reverseclient_fixture_s
 {
+    twf_payload_gate_t  gate;
     tunnel_t           *prev;
     tunnel_t           *reverse;
     tunnel_t           *next;
@@ -63,13 +66,10 @@ typedef struct reverseclient_fixture_s
     unsigned int        upstream_finish_count, upstream_abort_count, downstream_abort_count;
     unsigned int        downstream_finish_count;
     unsigned int        handshake_count;
-    unsigned int        upstream_pause_count;
-    unsigned int        upstream_resume_count;
-    unsigned int        downstream_pause_count;
-    unsigned int        downstream_resume_count;
+    bool                held_at_init;
     bool                downstream_init_returned;
     void (*during_downstream_init)(line_t *line);
-    void (*on_downstream_pause)(line_t *line);
+    void (*after_held_init)(line_t *line);
     bool                nested_during_init;
     bool                nested_overflow;
     bool                capture_application;
@@ -172,10 +172,10 @@ static void nextInit(tunnel_t *next, line_t *line)
     }
     else if (fixture->behavior == kEndpointPauseDuringInit)
     {
-        tunnelPrevDownstreamPause(fixture->next, line);
-        tunnelPrevDownstreamResume(fixture->next, line);
-        require(fixture->handshake_count == 0, "Resume inside Init sent a premature handshake");
-        tunnelPrevDownstreamPause(fixture->next, line);
+        tunnelHoldPressure(fixture->next, line, true);
+        tunnelReleaseInput(fixture->next, line, true);
+        require(fixture->handshake_count == 0, "release inside Init sent a premature handshake");
+        tunnelHoldPressure(fixture->next, line, true);
     }
     else if (fixture->behavior == kEndpointCloseDuringInit)
     {
@@ -256,23 +256,14 @@ static void nextFinish(tunnel_t *next, line_t *line)
     g_fixture->upstream_finish_count++;
 }
 
-static void nextPause(tunnel_t *next, line_t *line)
-{
-    require(next == g_fixture->next && line == g_fixture->upstream_line, "Pause used the wrong reverse line");
-    ++g_fixture->upstream_pause_count;
-}
-
-static void nextResume(tunnel_t *next, line_t *line)
-{
-    require(next == g_fixture->next && line == g_fixture->upstream_line, "Resume used the wrong reverse line");
-    ++g_fixture->upstream_resume_count;
-}
-
 static void prevInit(tunnel_t *prev, line_t *line)
 {
     discard prev;
     g_fixture->downstream_line = line;
     g_fixture->downstream_init_count++;
+    g_fixture->held_at_init = tunnelConsumerPaused(prev, line, false);
+    if (g_fixture->after_held_init && g_fixture->held_at_init)
+        tunnelDownstreamEst(prev, line);
     if (g_fixture->close_downstream_init)
     {
         discard wloopCloseNormalAdmission(getWorkerLoop(lineGetWID(line)));
@@ -325,7 +316,7 @@ static void prevPayload(tunnel_t *prev, line_t *line, sbuf_t *buf)
             g_fixture->delayed_pause = false;
             for (unsigned i = 0; i < 80; ++i)
                 tunnelPrevDownstreamEst(prev, line);
-            tunnelPrevDownstreamPause(prev, line);
+            tunnelHoldPressure(prev, line, true);
         }
     }
     else if (g_fixture->expected_payload != NULL)
@@ -342,18 +333,10 @@ static void prevFinish(tunnel_t *prev, line_t *line)
     g_fixture->downstream_finish_count++;
 }
 
-static void prevPause(tunnel_t *prev, line_t *line)
+static void duringHold(tunnel_t *prev, line_t *line)
 {
-    require(prev == g_fixture->prev && line == g_fixture->downstream_line, "Pause used the wrong destination line");
-    ++g_fixture->downstream_pause_count;
-    if (g_fixture->on_downstream_pause)
-        g_fixture->on_downstream_pause(line);
-}
-
-static void prevResume(tunnel_t *prev, line_t *line)
-{
-    require(prev == g_fixture->prev && line == g_fixture->downstream_line, "Resume used the wrong destination line");
-    ++g_fixture->downstream_resume_count;
+    require(tunnelConsumerPaused(prev, line, false), "destination lost its hold during Init");
+    g_fixture->after_held_init(line);
 }
 
 static void fixtureSetup(reverseclient_fixture_t *fixture, endpoint_behavior_e behavior)
@@ -385,23 +368,21 @@ static void fixtureSetup(reverseclient_fixture_t *fixture, endpoint_behavior_e b
     require(fixture->prev != NULL && fixture->reverse != NULL && fixture->next != NULL,
             "failed to create ReverseClient owner fixture tunnels");
 
-    fixture->next->fnInitU       = nextInit;
-    fixture->next->fnPayloadU    = nextPayload;
-    fixture->next->fnFinishU     = nextFinish;
-    fixture->next->onLineCleanup = fixture->prev->onLineCleanup = endpointCleanup;
-    fixture->next->fnPauseU      = nextPause;
-    fixture->next->fnResumeU     = nextResume;
-    fixture->prev->fnInitU       = prevInit;
-    fixture->prev->fnPayloadU    = prevPayload;
-    fixture->prev->fnFinishU     = prevFinish;
-    fixture->prev->fnPauseU      = prevPause;
-    fixture->prev->fnResumeU     = prevResume;
-    fixture->reverse->onLineCleanup                             = reverseclientCleanup;
-    fixture->reverse->fnFinishD  = reverseclientTunnelDownstreamFinish;
-    fixture->reverse->fnPayloadD = reverseclientTunnelDownstreamPayload;
-    fixture->reverse->fnEstD     = reverseclientTunnelDownstreamEst;
-    fixture->reverse->fnPauseD   = reverseclientTunnelDownstreamPause;
-    fixture->reverse->fnResumeD  = reverseclientTunnelDownstreamResume;
+    fixture->next->fnInitU               = nextInit;
+    fixture->next->fnPayloadU            = nextPayload;
+    fixture->next->fnFinishU             = nextFinish;
+    fixture->next->onLineCleanup         = endpointCleanup;
+    fixture->prev->onLineCleanup         = endpointCleanup;
+    fixture->prev->fnInitU               = prevInit;
+    fixture->prev->fnEstD                = duringHold;
+    fixture->prev->fnPayloadU            = prevPayload;
+    fixture->prev->fnFinishU             = prevFinish;
+    fixture->reverse->onLineCleanup      = reverseclientCleanup;
+    fixture->reverse->onProtocolProgress = reverseclientProgress;
+    fixture->reverse->fnFinishD          = reverseclientTunnelDownstreamFinish;
+    fixture->reverse->fnPayloadD         = reverseclientTunnelDownstreamPayload;
+    fixture->reverse->fnEstD             = reverseclientTunnelDownstreamEst;
+    fixture->reverse->onRetryUpstream    = reverseclientWriteHandshake;
 
     static node_t bridge_node = {.type = (char *) "Bridge"};
     fixture->reverse_bridge   = tunnelCreate(&bridge_node, sizeof(bridge_tstate_t), 0);
@@ -793,8 +774,8 @@ static sbuf_t *activationPart(const uint8_t *bytes, uint32_t count)
 static void activateDuringHandshake(tunnel_t *next, line_t *line, sbuf_t *buf)
 {
     nextPayload(next, line, buf);
-    require(g_fixture->handshake_count == 1, "nested Resume sent a duplicate handshake");
-    tunnelPrevDownstreamResume(g_fixture->next, line);
+    require(g_fixture->handshake_count == 1, "nested release sent a duplicate handshake");
+    tunnelReleaseInput(g_fixture->next, line, true);
     const uint8_t prefix[] = {0, 0, 0, 4};
     tunnelPrevDownstreamPayload(g_fixture->next, line, activationPart(prefix, sizeof(prefix)));
 }
@@ -806,10 +787,11 @@ static void testDeferredHandshake(void)
     fixture.next->fnPayloadU = activateDuringHandshake;
     createFirstPair(&fixture);
     require(fixture.handshake_count == 0, "sent handshake while the transport was paused");
-    tunnelPrevDownstreamResume(fixture.next, fixture.upstream_line);
-    tunnelPrevDownstreamResume(fixture.next, fixture.upstream_line);
-    require(fixture.handshake_count == 1 && fixture.downstream_init_count == 1 && fixture.downstream_resume_count == 1,
-            "deferred handshake lost activation or mishandled Resume");
+    tunnelReleaseInput(fixture.next, fixture.upstream_line, true);
+    tunnelReleaseInput(fixture.next, fixture.upstream_line, true);
+    require(fixture.handshake_count == 1 && fixture.downstream_init_count == 1 &&
+                ! tunnelConsumerPaused(fixture.prev, fixture.downstream_line, false),
+            "deferred handshake lost activation or mishandled release");
     quiesceAndDrain(&fixture);
     fixtureTeardown(&fixture);
 }
@@ -817,7 +799,7 @@ static void testDeferredHandshake(void)
 static void blockHandshake(tunnel_t *next, line_t *line)
 {
     nextInit(next, line);
-    tunnelBlockUpstreamPayload(next, line);
+    tunnelHoldUpstreamInput(next, line);
 }
 
 static void unsolicitedActivation(tunnel_t *next, line_t *line)
@@ -843,10 +825,53 @@ static void testHandshakeGate(bool unsolicited)
     }
     else
     {
-        require(! tunnelPayloadPending(fixture.upstream_line, true), "silent gate accepted a premature handshake");
-        tunnelUnblockUpstreamPayload(fixture.next, fixture.upstream_line);
-        require(fixture.handshake_count == 1, "opening a silent gate did not wake the pending handshake");
+        require(! tunnelPayloadPending(fixture.upstream_line, true), "closed input accepted a premature handshake");
+        tunnelReleaseUpstreamInput(fixture.next, fixture.upstream_line);
+        require(fixture.handshake_count == 1, "opening the input did not wake the pending handshake");
     }
+    quiesceAndDrain(&fixture);
+    fixtureTeardown(&fixture);
+}
+
+static void receiveHandshakeOrProbe(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    if (sbufGetLength(buf))
+    {
+        nextPayload(t, line, buf);
+        return;
+    }
+    require(! g_fixture->handshake_count, "handshake overtook the transport's earlier work");
+    lineReuseBuffer(line, buf);
+}
+
+static void testHandshakePressureAndGate(bool resume_first)
+{
+    reverseclient_fixture_t fixture;
+    fixtureSetup(&fixture, kEndpointLeaveConnecting);
+    fixture.next->fnInitU = blockHandshake;
+    createFirstPair(&fixture);
+    line_t *line = fixture.upstream_line;
+    // The transport's own empty probe reaches admission before the
+    // pending handshake. Capacity and pressure can now clear separately.
+    fixture.next->fnPayloadU = receiveHandshakeOrProbe;
+    twfParkPayload(&fixture.gate, fixture.next, line, true);
+    sbuf_t *probe = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+    sbufSetLength(probe, 0);
+    tunnelUpstreamPayload(fixture.next, line, probe);
+    tunnelHoldPressure(fixture.next, line, true);
+    if (resume_first)
+        tunnelReleaseInput(fixture.next, line, true);
+    else
+        twfReleasePayload(&fixture.gate);
+    require(tunnelRetryPending(fixture.reverse, line, true) && ! fixture.handshake_count &&
+                lineQueuedPayloadCount(line, true) == (unsigned) resume_first,
+            "clearing one hold admitted the handshake or lost its wake");
+    if (resume_first)
+        twfReleasePayload(&fixture.gate);
+    else
+        tunnelReleaseInput(fixture.next, line, true);
+    require(! tunnelRetryPending(fixture.reverse, line, true) && fixture.handshake_count == 1,
+            "the last hold failed to release exactly one handshake");
     quiesceAndDrain(&fixture);
     fixtureTeardown(&fixture);
 }
@@ -1045,27 +1070,27 @@ static void testRecovery(bool expire)
 static void resumeDuringDestinationInit(line_t *line)
 {
     require(line == g_fixture->downstream_line, "destination Init used the wrong line");
-    tunnelPrevDownstreamResume(g_fixture->next, g_fixture->upstream_line);
+    tunnelReleaseInput(g_fixture->next, g_fixture->upstream_line, true);
 }
 
-static void payloadDuringReplayedPause(line_t *line)
+static void payloadAfterHeldInit(line_t *line)
 {
     require(line == g_fixture->downstream_line && g_fixture->downstream_init_returned &&
                 g_fixture->delivered_buffers == 0,
-            "pending Pause was delivered before Init returned or after the initial body");
+            "unexpected order of destination Init and initial body");
     tunnelPrevDownstreamPayload(g_fixture->next, g_fixture->upstream_line, activationPart((const uint8_t *) "last", 4));
 }
 
-static void closeDuringReplayedPause(line_t *line)
+static void closeAfterHeldInit(line_t *line)
 {
-    payloadDuringReplayedPause(line);
+    payloadAfterHeldInit(line);
     discard wloopCloseNormalAdmission(getWorkerLoop(lineGetWID(line)));
     tunnelCloseFrom(g_fixture->prev, line);
 }
 
 typedef enum startup_pause_case_e
 {
-    kStartupPauseReplay,
+    kStartupHoldThroughInit,
     kStartupPauseCancelBeforeInit,
     kStartupPauseCancelDuringInit,
     kStartupPauseClose
@@ -1077,56 +1102,54 @@ static void testStartupPause(startup_pause_case_e mode)
     fixtureSetup(&fixture, kEndpointEstablish);
     fixture.capture_application = fixture.nested_during_init = true;
     createFirstPair(&fixture);
-    tunnelPrevDownstreamPause(fixture.next, fixture.upstream_line);
-    tunnelPrevDownstreamPause(fixture.next, fixture.upstream_line);
-    require(fixture.downstream_pause_count == 0, "Pause reached the destination before Init");
+    tunnelHoldPressure(fixture.next, fixture.upstream_line, true);
+    tunnelHoldPressure(fixture.next, fixture.upstream_line, true);
+    require(! fixture.downstream_init_count, "hold reached the destination before Init");
     if (mode == kStartupPauseCancelBeforeInit)
-        tunnelPrevDownstreamResume(fixture.next, fixture.upstream_line);
+        tunnelReleaseInput(fixture.next, fixture.upstream_line, true);
     else if (mode == kStartupPauseCancelDuringInit)
         fixture.during_downstream_init = resumeDuringDestinationInit;
     else
-        fixture.on_downstream_pause =
-            mode == kStartupPauseClose ? closeDuringReplayedPause : payloadDuringReplayedPause;
-    require(fixture.downstream_resume_count == 0, "Resume reached the destination before Init");
+        fixture.after_held_init = mode == kStartupPauseClose ? closeAfterHeldInit : payloadAfterHeldInit;
+    require(! fixture.downstream_init_count, "release reached the destination before Init");
 
     const uint8_t bytes[] = {0, 0, 0, 4, 'h', 'e', 'a', 'd'};
     tunnelPrevDownstreamPayload(fixture.next, fixture.upstream_line, activationPart(bytes, sizeof(bytes)));
     settleActivation(&fixture);
     if (mode == kStartupPauseClose)
     {
-        require(fixture.downstream_pause_count == 1 && fixture.delivered_buffers == 0 &&
-                    activeFixtureCount(&fixture) == 0 &&
+        require(fixture.held_at_init && fixture.delivered_buffers == 0 && activeFixtureCount(&fixture) == 0 &&
                     masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == (fixture.replacement ? 2 : 0) &&
                     fixture.upstream_finish_count == 1 && fixture.downstream_finish_count == 0,
-                "Finish from replayed Pause leaked retained input, owned lines or reflected Finish");
+                "Finish after a held Init leaked retained input, owned lines or reflected Finish");
     }
     else
     {
-        const bool replay = mode == kStartupPauseReplay;
-        require(fixture.downstream_pause_count == (replay ? 1U : 0U) &&
+        const bool replay = mode == kStartupHoldThroughInit;
+        require(fixture.held_at_init == (mode != kStartupPauseCancelBeforeInit) &&
+                    tunnelConsumerPaused(fixture.prev, fixture.downstream_line, false) == replay &&
                     fixture.application_length == (replay ? 12U : 8U) &&
                     memcmp(fixture.application, "headtaillast", fixture.application_length) == 0,
-                "startup Pause was lost, replayed after Resume, or reordered admitted application data");
-        fixture.on_downstream_pause = NULL;
-        unsigned prior_resumes      = fixture.downstream_resume_count;
-        const unsigned prior_pauses       = fixture.upstream_pause_count;
-        const unsigned prior_releases     = fixture.upstream_resume_count;
-        require(prior_pauses == 1 && prior_releases == 1, "startup FIFO did not hold and release its producer once");
+                "startup lost the current hold or reordered admitted application data");
+        fixture.after_held_init = NULL;
+        require(! tunnelConsumerPaused(fixture.next, fixture.upstream_line, false),
+                "startup FIFO retained its source hold");
         for (unsigned repeat = 0; repeat < 2; ++repeat)
         {
-            tunnelPrevDownstreamPause(fixture.next, fixture.upstream_line);
-            tunnelPrevDownstreamPause(fixture.prev, fixture.downstream_line);
+            tunnelHoldPressure(fixture.next, fixture.upstream_line, true);
+            tunnelHoldPressure(fixture.prev, fixture.downstream_line, true);
         }
-        for (unsigned repeat = 0; repeat < 2; ++repeat)
-        {
-            tunnelPrevDownstreamResume(fixture.next, fixture.upstream_line);
-            tunnelPrevDownstreamResume(fixture.prev, fixture.downstream_line);
-        }
-        require(fixture.downstream_pause_count == (replay ? 3U : 2U) &&
-                    fixture.downstream_resume_count == prior_resumes + 2 &&
-                    fixture.upstream_pause_count == prior_pauses + 2 &&
-                    fixture.upstream_resume_count == prior_releases + 2,
-                "active Pause/Resume notifications were dropped or mapped to the wrong half");
+        require(tunnelConsumerPaused(fixture.next, fixture.upstream_line, false) &&
+                    tunnelConsumerPaused(fixture.prev, fixture.downstream_line, false),
+                "a hold missed its paired source");
+        tunnelReleaseUpstreamInput(fixture.next, fixture.upstream_line);
+        require(tunnelConsumerPaused(fixture.next, fixture.upstream_line, false) &&
+                    ! tunnelConsumerPaused(fixture.prev, fixture.downstream_line, false),
+                "one release cleared the opposite hold");
+        tunnelReleaseUpstreamInput(fixture.prev, fixture.downstream_line);
+        settleActivation(&fixture);
+        require(! tunnelConsumerPaused(fixture.next, fixture.upstream_line, false),
+                "a repeated hold needed two releases");
     }
     quiesceAndDrain(&fixture);
     fixtureTeardown(&fixture);
@@ -1267,13 +1290,15 @@ static void testActivationPressure(void)
     tunnelPrevDownstreamPayload(fixture.next, fixture.upstream_line, activationPart(bytes, sizeof(bytes)));
     settleActivation(&fixture);
     require(! fixture.delayed_pause && fixture.delivered_buffers == 1 && fixture.application_length == 4 &&
-                fixture.upstream_resume_count == 0 && ! memcmp(fixture.application, "head", 4),
-            "deferred destination Pause released older input or the source hold");
-    tunnelPrevDownstreamResume(fixture.prev, fixture.downstream_line);
+                tunnelConsumerPaused(fixture.next, fixture.upstream_line, false) &&
+                ! memcmp(fixture.application, "head", 4),
+            "deferred destination hold released older input or the source hold");
+    tunnelReleaseInput(fixture.prev, fixture.downstream_line, true);
     settleActivation(&fixture);
-    require(fixture.delivered_buffers == 2 && fixture.application_length == 8 && fixture.upstream_resume_count == 1 &&
+    require(fixture.delivered_buffers == 2 && fixture.application_length == 8 &&
+                ! tunnelConsumerPaused(fixture.next, fixture.upstream_line, false) &&
                 ! memcmp(fixture.application, "headtail", 8),
-            "destination Resume did not finish setup exactly once");
+            "destination release did not finish setup exactly once");
     quiesceAndDrain(&fixture);
     fixtureTeardown(&fixture);
 }
@@ -1287,21 +1312,21 @@ static void testBlockedActivation(bool expire_transport)
     const uint8_t bytes[] = {0, 0, 0, 4, 'h', 'e', 'a', 'd'};
     tunnelPrevDownstreamPayload(fixture.next, fixture.upstream_line, activationPart(bytes, sizeof(bytes)));
     line_t *destination = fixture.downstream_line;
-    tunnelBlockUpstreamPayload(fixture.prev, destination);
+    twfParkPayload(&fixture.gate, fixture.prev, destination, true);
     settleActivation(&fixture);
     reverseclient_pair_t *pair = ((reverseclient_lstate_t *) lineGetState(destination, fixture.reverse))->pair;
     require(tunnelPayloadPending(destination, true) && ! tunnelDispatchHasRunnableEntries(destination) &&
-                fixture.upstream_resume_count == 0 && ! fixture.delivered_buffers &&
+                tunnelConsumerPaused(fixture.next, fixture.upstream_line, false) && ! fixture.delivered_buffers &&
                 bufferqueueGetEntryCount(&pair->activation.pending) == 1,
             "parked initial body advanced activation or released its source");
 #if defined(WW_REVERSECLIENT_QUEUE_LINK_WRAP)
     if (expire_transport)
     {
-        // The destination owns "head" already. The replay wake still needs
-        // the transport to be eligible before it can take "tail".
+        // The Bridge has already accepted "head". Recheck the transport
+        // deadline before handing off the private "tail".
         line_t *transport = fixture.upstream_line;
         lineRef(transport);
-        tunnelBlockDownstreamPayload(fixture.reverse, transport);
+        tunnelHoldDownstreamInput(fixture.reverse, transport);
         tunnelPrevDownstreamPayload(fixture.next, transport, activationPart(bytes + 4, 1));
         tunnelCloseFrom(fixture.next, transport);
         require(transport->close_deadline_ms && tunnelReceiverPayloadPending(fixture.reverse, transport, false),
@@ -1310,7 +1335,7 @@ static void testBlockedActivation(bool expire_transport)
         lineUnref(transport);
     }
 #endif
-    tunnelUnblockUpstreamPayload(fixture.prev, destination);
+    twfReleasePayload(&fixture.gate);
     if (expire_transport)
     {
 #if defined(WW_REVERSECLIENT_QUEUE_LINK_WRAP)
@@ -1321,9 +1346,15 @@ static void testBlockedActivation(bool expire_transport)
                 "expired transport released its pending tail into the destination");
     }
     else
+    {
+        // The delivery notification runs on the destination. Replay needs
+        // a worker turn where both the destination and transport are idle.
+        settleActivation(&fixture);
         require(fixture.delivered_buffers == 2 && fixture.application_length == 8 &&
-                    fixture.upstream_resume_count == 1 && ! memcmp(fixture.application, "headtail", 8),
+                    ! tunnelConsumerPaused(fixture.next, fixture.upstream_line, false) &&
+                    ! memcmp(fixture.application, "headtail", 8),
                 "activation did not continue after delivery became ready");
+    }
     quiesceAndDrain(&fixture);
     fixtureTeardown(&fixture);
 }
@@ -1364,7 +1395,7 @@ static void testTransportFinishDuringActivation(activation_drain_t mode)
     tunnelPrevDownstreamPayload(fixture.next, transport, activationPart(bytes, sizeof(bytes)));
     line_t *destination = fixture.downstream_line;
     lineRef(destination);
-    tunnelPrevDownstreamPause(fixture.prev, destination);
+    tunnelHoldPressure(fixture.prev, destination, true);
 #if defined(WW_REVERSECLIENT_QUEUE_LINK_WRAP)
     refuse_drain_timer = mode == kActivationTimerRefused;
 #endif
@@ -1374,7 +1405,7 @@ static void testTransportFinishDuringActivation(activation_drain_t mode)
 #endif
     twfReleaseObservedLine(transport);
     require(fixture.upstream_finish_count == 0 && ! fixture.delivered_buffers,
-            "transport EOF reflected Finish or delivered through destination Pause");
+            "transport EOF reflected Finish or delivered through destination hold");
 
     if (mode != kActivationTimerRefused)
     {
@@ -1383,8 +1414,8 @@ static void testTransportFinishDuringActivation(activation_drain_t mode)
         require(pair && ! pair->transport_line && pair->drain.timer,
                 "drain retained a departed source or lacked a timer");
         const uint64_t deadline = pair->drain.deadline_ms;
-        tunnelPrevDownstreamPause(fixture.prev, destination);
-        require(pair->drain.deadline_ms == deadline, "repeat Pause extended activation drain");
+        tunnelHoldPressure(fixture.prev, destination, true);
+        require(pair->drain.deadline_ms == deadline, "repeat hold extended activation drain");
         if (mode == kActivationStop)
         {
             quiesceFixture(&fixture);
@@ -1402,7 +1433,7 @@ static void testTransportFinishDuringActivation(activation_drain_t mode)
             tunnelCloseFrom(fixture.prev, destination);
         else
         {
-            tunnelPrevDownstreamResume(fixture.prev, destination);
+            tunnelReleaseInput(fixture.prev, destination, true);
             settleActivation(&fixture);
         }
     }
@@ -1756,6 +1787,8 @@ int main(void)
     testDeferredHandshake();
     testHandshakeGate(false);
     testHandshakeGate(true);
+    testHandshakePressureAndGate(false);
+    testHandshakePressureAndGate(true);
     testCloseBeforeHandshake(false);
     testCloseBeforeHandshake(true);
     testIncompleteExpiry(kEndpointLeaveConnecting);
@@ -1765,7 +1798,7 @@ int main(void)
     testRecovery(true);
     testConnectingPairDrain();
     testActivePairDrain();
-    testStartupPause(kStartupPauseReplay);
+    testStartupPause(kStartupHoldThroughInit);
     testStartupPause(kStartupPauseCancelBeforeInit);
     testStartupPause(kStartupPauseCancelDuringInit);
     testStartupPause(kStartupPauseClose);

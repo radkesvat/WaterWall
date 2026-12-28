@@ -1,5 +1,6 @@
 #include "transport.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 #include "loggers/network_logger.h"
 
@@ -149,9 +150,12 @@ static bool sendResponseBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sb
     return httpserverSendRawDown(t, l, ls, buf);
 }
 
-static void resumeResponse(void *userdata)
+static void resumeResponse(httpserver_lstate_t *ls)
 {
-    httpserver_lstate_t *ls = userdata;
+    /* A departing download no longer needs output. Its own Finish
+     * detaches the service and retires the surviving upload. */
+    if (tunnelOutputSealed(ls->tunnel, ls->line, false))
+        return;
     // The service can be closing after in-band EOF with earlier responses still parked.
     if (ls->split_main_line && ! tunnelDispatchHasTime(ls->split_main_line))
         return;
@@ -159,39 +163,86 @@ static void resumeResponse(void *userdata)
         tunnelFailLine(ls->tunnel, ls->line);
 }
 
-static void resumeService(void *userdata)
+void httpserverWireReady(tunnel_t *t, line_t *l)
 {
-    httpserver_lstate_t *main = userdata;
-    if (main->split_download_line && main->source_paused)
+    httpserver_lstate_t *ls = lineGetState(l, t);
+    if (ls->split_role == kHttpServerSplitRoleDownload)
     {
-        main->source_paused = false;
-        tunnelNextUpstreamResume(main->tunnel, main->line);
+        resumeResponse(ls);
+        return;
     }
+    if (ls->runtime_proto == kHttpServerRuntimeHttp2)
+    {
+        httpserverResumeHttp2(ls);
+        return;
+    }
+    if (! tunnelOutputSealed(t, l, false) && tunnelWriteDrain(t, l, false) != kTunnelFlowProceed)
+        return;
+    tunnelReleaseDownstreamInput(t, l);
 }
 
 bool httpserverAwaitResponseWire(httpserver_lstate_t *ls)
 {
     assert(ls->split_role == kHttpServerSplitRoleDownload);
     if (ls->split_main_line)
+        tunnelHoldDownstreamInput(ls->tunnel, ls->split_main_line);
+    if (tunnelNotifyPending(ls->tunnel, ls->line, false, kNotifyTurn))
+        return true;
+    const tunnel_progress_t progress = tunnelWriteDrain(ls->tunnel, ls->line, false);
+    if (progress != kTunnelFlowProceed)
+        return progress == kTunnelFlowWaiting;
+    return tunnelRequestTurn(ls->tunnel, ls->line, false, true);
+}
+
+/* Service replies belong to the download half only. A blocked writer
+ * already has its own release wake. Watch for the next hold while clear. */
+bool httpserverWatchDownload(httpserver_lstate_t *ls)
+{
+    tunnel_t *t = ls->tunnel;
+    if (! ls->split_main_line || ! tunnelOutputOpen(t, ls->line, false) ||
+        ! tunnelDispatchAdmitCallback(ls->split_main_line, t))
+        return true;
+    if (tunnelConsumerPaused(t, ls->line, false))
+        return httpserverAwaitResponseWire(ls);
+    return tunnelNotifyPressure(t, ls->line, false, false);
+}
+
+void httpserverProgress(tunnel_t *t, line_t *l)
+{
+    httpserver_lstate_t *ls    = lineGetState(l, t);
+    const bool           write = tunnelNotified(t, l, false, kNotifyTurn);
+    if (! write && tunnelNotified(t, l, false, kNotifyPressure) && ! httpserverWatchDownload(ls))
     {
-        tunnel_t            *t      = ls->tunnel;
-        line_t              *source = ls->split_main_line;
-        httpserver_lstate_t *main   = lineGetState(source, t);
-        tunnelCancelFeedback(&main->source_resume);
-        tunnelBlockDownstreamPayload(t, source);
-        if (! main->source_paused && tunnelCanSend(t, source, true))
-        {
-            main->source_paused = true;
-            tunnelNextUpstreamPause(t, source);
-        }
+        tunnelFailLine(t, l);
+        return;
     }
-    return ls->prev_paused || tunnelFeedbackPending(&ls->source_resume) ||
-           tunnelDecide(
-               ls->tunnel, ls->line, false, kTunnelDecisionWritable, true, &ls->source_resume, resumeResponse, ls);
+    if (tunnelNotified(t, l, true, kHttpReceiveProgress))
+    {
+        if (ls->split_role == kHttpServerSplitRoleMain)
+        {
+            httpserver_lstate_t *upload = lineGetState(ls->split_upload_line, t);
+            httpReceiveTargetProgress(&upload->receive);
+            return;
+        }
+        /* The reader can close this wire. Leave a simultaneous writer
+         * turn to WW so retirement can revoke it. */
+        if (write && ! tunnelRequestTurn(t, l, false, true))
+            tunnelFailLine(t, l);
+        else
+            httpserverResumeReceive(ls);
+        return;
+    }
+    if (write)
+    {
+        if (ls->split_close == kHttpServerSplitCloseFinish)
+            tunnelCloseFrom(t, l);
+        else
+            httpserverWireReady(t, l);
+    }
 }
 
 /* Split DATA belongs to this download across service retirement. Keep the
- * encoder cursor through the final delivery, including an empty silent gate. */
+ * encoder cursor through the final delivery, including a held receiver. */
 static bool drainResponse(tunnel_t *t, line_t *wire, httpserver_lstate_t *ls)
 {
     const bool closing = ls->split_close == kHttpServerSplitCloseResponse;
@@ -200,16 +251,16 @@ static bool drainResponse(tunnel_t *t, line_t *wire, httpserver_lstate_t *ls)
     {
         if (! tunnelCanSend(t, wire, false))
             return false;
-        if (ls->prev_paused || tunnelNeighborPayloadBlocked(t, wire, false) || tunnelPressurePending(t, wire, false) ||
-            httpOutputAtLimit(written, count))
+        const bool paused = tunnelConsumerPaused(t, wire, false);
+        if (paused || tunnelNeighborPayloadBlocked(t, wire, false) || httpOutputAtLimit(written, count))
         {
             if (ls->response_body && sbufGetQueueCharge(ls->response_body) > kHttpServerPendingCharge)
                 return false;
             /* A cross-line header or short reply normally settles when
              * this frame returns. Recheck it once before gating service. */
-            if (count && ! closing && ! ls->prev_paused && ! httpOutputAtLimit(written, count) &&
+            if (count && ! closing && ! paused && ! httpOutputAtLimit(written, count) &&
                 tunnelDispatchHasRunnableEntries(wire))
-                return tunnelDecide(t, wire, false, kTunnelDecisionReady, true, &ls->source_resume, resumeResponse, ls);
+                return tunnelRequestTurn(t, wire, false, true);
             return httpserverAwaitResponseWire(ls);
         }
         if (! ls->h1_response_headers_sent)
@@ -235,18 +286,15 @@ static bool drainResponse(tunnel_t *t, line_t *wire, httpserver_lstate_t *ls)
     }
     if (closing)
     {
-        ls->fin_sent = true;
         if (! httpserverTransportSendHttp1FinalChunk(t, wire))
             return false;
         tunnelCompleteFinish(t, wire);
     }
     else if (ls->split_main_line)
     {
-        httpserver_lstate_t *main = lineGetState(ls->split_main_line, t);
-        tunnelUnblockDownstreamPayload(t, main->line);
-        if (main->source_paused && tunnelCanSend(t, main->line, true) && ! tunnelFeedbackPending(&main->source_resume))
-            return tunnelDecide(
-                t, main->line, false, kTunnelDecisionInputDrained, false, &main->source_resume, resumeService, main);
+        if (! httpserverWatchDownload(ls))
+            return false;
+        tunnelReleaseDownstreamInput(t, ls->split_main_line);
     }
     return true;
 }
@@ -280,7 +328,8 @@ bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_
 
     if (payload != NULL)
         ls->response_body = payload;
-    return tunnelFeedbackPending(&ls->source_resume) || drainResponse(t, l, ls);
+    return tunnelNotifyPending(ls->tunnel, ls->line, false, kNotifyTurn) || tunnelRetryPending(t, l, false) ||
+           drainResponse(t, l, ls);
 }
 
 bool httpserverTransportFlushPendingDown(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)

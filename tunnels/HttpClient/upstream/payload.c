@@ -6,7 +6,7 @@ static void writeUpload(tunnel_t *t, line_t *l, sbuf_t *buf)
     httpclient_lstate_t *ls = lineGetState(l, t);
     const httpclient_tstate_t *ts = tunnelGetState(t);
 
-    if (ls->websocket_close_received || ls->h2_stream_failed)
+    if (ls->websocket_close_received || ls->h2_stream_failed || tunnelOutputSealed(t, l, true))
     {
         lineReuseBuffer(l, buf);
         return;

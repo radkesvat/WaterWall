@@ -41,12 +41,12 @@ static void caseCreditPendingSelection(uint8_t mode, bool retire_health)
     line_t             *carrier     = parent->l;
     lineRef(carrier);
     const mux_cid_t cid = application->connection_id;
-    twfRequire(f.trace.next_payload_bytes == kMuxCreditPrefaceLength && application->child_flow.source_pause_notified,
+    twfRequire(f.trace.next_payload_bytes == kMuxCreditPrefaceLength && tunnelConsumerPaused(f.prev, child, true),
                "pending handshake did not submit the preface and throttle the producer");
     healthSend(&f, child);
     twfRequire(f.trace.next_payload_bytes == kMuxCreditPrefaceLength, "pending DATA escaped before negotiation");
     creditClientReply(&f, carrier, mode == kConcurrencyModeFixedConnectionsCount ? 1U : 4U);
-    twfRequire(! application->child_flow.source_pause_notified &&
+    twfRequire(! tunnelConsumerPaused(f.prev, child, true) &&
                    f.trace.next_payload_bytes == kMuxCreditPrefaceLength + 2 * kMuxFrameLength + 4,
                "negotiation did not drain pending Open and DATA");
     fixtureFinishChild(&f, child);
@@ -124,7 +124,7 @@ static void creditClientPauseDuringSelection(tunnel_t *next, line_t *carrier, sb
     twfNextPayload(next, carrier, buf);
     if (f->trace.next_payload == 1)
     {
-        tunnelNextUpstreamPause(f->prev, f->children[0]);
+        tunnelHoldPressure(f->prev, f->children[0], false);
         creditClientReply(f, carrier, 1);
     }
     else if (f->trace.next_payload == 2)
@@ -152,10 +152,10 @@ static void caseCreditEarlyPause(void)
     f.prev->fnEstD            = creditClientSendInEst;
     line_t             *child = fixtureOpenChild(&f);
     muxclient_lstate_t *state = lineGetState(child, f.mux);
-    twfRequire(lineIsAlive(child) && f.trace.prev_est == 1 && f.trace.prev_payload == 0 && state->paused &&
-                   bufferqueueGetLength(&state->packed) == 1,
+    twfRequire(lineIsAlive(child) && f.trace.prev_est == 1 && f.trace.prev_payload == 0 &&
+                   tunnelConsumerPaused(f.mux, child, false) && bufferqueueGetLength(&state->packed) == 1,
                "synchronous DATA bypassed a Pause received during selection");
-    tunnelNextUpstreamResume(f.prev, child);
+    tunnelReleaseInput(f.prev, child, false);
     muxTestSettle();
     twfRequire(f.trace.prev_payload_bytes == 1 && bufferqueueGetLength(&state->packed) == 0,
                "Resume did not settle the paused early reply");

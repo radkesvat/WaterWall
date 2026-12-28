@@ -15,19 +15,19 @@ tunnel_t *bridgeTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &bridgeTunnelUpstreamInit;
-    t->fnEstU     = &bridgeTunnelUpstreamEst;
-    t->fnFinishU  = &bridgeTunnelUpstreamFinish;
-    t->fnPayloadU = &bridgeTunnelUpstreamPayload;
-    t->fnPauseU   = &bridgeTunnelUpstreamPause;
-    t->fnResumeU  = &bridgeTunnelUpstreamResume;
+    t->fnInitU         = &bridgeTunnelUpstreamInit;
+    t->fnEstU          = &bridgeTunnelUpstreamEst;
+    t->fnFinishU       = &bridgeTunnelUpstreamFinish;
+    t->fnPayloadU      = &bridgeTunnelUpstreamPayload;
+    t->fnPacketPauseU  = &bridgeTunnelUpstreamPause;
+    t->fnPacketResumeU = &bridgeTunnelUpstreamResume;
 
-    t->fnInitD    = &bridgeTunnelDownstreamInit;
-    t->fnEstD     = &bridgeTunnelDownstreamEst;
-    t->fnFinishD  = &bridgeTunnelDownstreamFinish;
-    t->fnPayloadD = &bridgeTunnelDownstreamPayload;
-    t->fnPauseD   = &bridgeTunnelDownstreamPause;
-    t->fnResumeD  = &bridgeTunnelDownstreamResume;
+    t->fnInitD         = &bridgeTunnelDownstreamInit;
+    t->fnEstD          = &bridgeTunnelDownstreamEst;
+    t->fnFinishD       = &bridgeTunnelDownstreamFinish;
+    t->fnPayloadD      = &bridgeTunnelDownstreamPayload;
+    t->fnPacketPauseD  = &bridgeTunnelDownstreamPause;
+    t->fnPacketResumeD = &bridgeTunnelDownstreamResume;
 
     t->onDescribe = &bridgeTunnelDescribe;
 
@@ -64,7 +64,7 @@ tunnel_t *bridgeTunnelCreate(node_t *node)
     }
 
     bridge_tstate_t *state = tunnelGetState(t);
-    state->pair_node = pair_node;
+    state->pair_node       = pair_node;
 
     return t;
 }

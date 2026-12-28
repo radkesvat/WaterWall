@@ -253,11 +253,16 @@ That means the next node should expect to receive traffic from accepted clients 
 
 #### Flow control and buffering
 
-A direct send that leaves bytes unsent blocks downstream input before
-pausing the next node. Queued output reaches the same pressure level at
-4 KiB pending or 1 MiB of charge. An empty socket queue reopens the input.
-Resume follows on the open edge after both queues and earlier reactions
-settle, including a replay that blocks again.
+The listener checks for pressure after submitting `Init`
+and after handing off each read from the client. If a hold starts between
+reads, one more buffer can enter WaterWall or the socket can report EOF.
+After a handoff sees pressure, further reads wait until the path is ready.
+
+A direct send that leaves bytes unsent blocks downstream input and
+pauses the producer. Queued writes apply the same hold at 4 KiB pending
+or 1 MiB of storage charge. Once the socket drains, WaterWall reopens
+input for ordered replay. The producer stays paused until replay finishes,
+including any write that blocks again.
 
 WIO owns one write queue per socket. It includes the write in progress
 and accepts an exact fit at 16 MiB of pending bytes and 16 MiB of storage

@@ -337,7 +337,7 @@ With the default `passthrough` behavior, the node keeps forwarding without IP ch
 - the limiter does not insert an identity row
 - `simultaneous-user-limit` and `tolerance-ms` no longer apply to that line
 - the complete buffered data is replayed unchanged to the next node
-- future payload, `Est`, `Pause`, `Resume`, and `Finish` callbacks pass through normally
+- future payload, `Est` and `Finish` callbacks pass through normally
 
 This is useful when the following `VlessServer` or `TrojanServer` has its own fallback behavior, or when the same chain is
 intentionally shared with non-VLESS/Trojan probes. Use `close` when this node should be a strict gate and malformed early
@@ -420,10 +420,8 @@ Raw VLESS UUIDs and raw Trojan SHA224 values are not logged.
 
 ### Operational Notes
 
-After admission or passthrough the node submits the next `Init`, replays any
-pending upstream `Pause` and sends the original bytes. A `Resume`
-delivered before opening clears the Pause. A `Resume` submitted during
-Init follows the original bytes. The worker holds later input in order.
+After admission or passthrough the next node inherits current pressure at `Init`.
+The original bytes precede any input submitted during `Init`.
 The node stays active, relays every `Est` and releases
 any IP admission when its slot retires.
 

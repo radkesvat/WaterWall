@@ -18,7 +18,7 @@ See [trojanserver_splice_test.c](trojanserver_splice_test.c) for the native fixt
 
 Client flow-control cases cover ordinary combined first requests, timeout
 configuration and cancellation, pre-Est input, UDP batches that finish through
-Pause and exact retention limits. Socket cases check later TCP splice traffic
+an advisory hold and exact retention limits. Socket cases check later TCP splice traffic
 after the deliberately materialized first request, timer fallback and shutdown
 while waiting. The client/server source comments give the native selections.
 
@@ -26,9 +26,11 @@ The native cases use pooled normal lines and keep observation references
 through retirement. `testUdpParserTurns` sends 4,096 datagrams to 64 new
 destinations while the client is paused. A later payload opens a 65th
 destination. The test checks body and endpoint order, pressure release,
-first Init behind 4,097 queued Resume notifications and Stop with a parser
+first Init while the source fills its control reserve with Est and Stop with a parser
 wakeup pending. The client `testUdpPause` also checks close on the first and
-65th deliveries.
+65th deliveries. The [destination tests](trojanserver_udp_dispatch.h) also
+attach a backend between a wire hold and release in the same worker turn.
+All destinations must observe the release, including the newest one.
 `caseSourceCloseDuringStartup` in the fallback lifetime fixture distinguishes
 a reply submitted during Init from the later delivery of that reply.
 
@@ -37,7 +39,7 @@ a reply submitted during Init from the later delivery of that reply.
 One Linux GCC Debug run per implementation used the same no-splice fixture
 inputs, first with the original code and then with each change in place.
 The UDP case sent 17 rounds of one-byte datagrams to 64 IPv4 destinations,
-then issued Pause and Resume. Both runs delivered all 1,088 datagrams and
+then applied and released a hold. Both runs delivered all 1,088 datagrams and
 issued 64 callbacks for each signal. The account case built 1,024 local
 users, looked up each in input order and checked one miss. All returned
 credentials and lookup results matched.

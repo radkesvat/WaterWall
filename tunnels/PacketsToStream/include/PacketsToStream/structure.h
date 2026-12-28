@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Ipv4StreamCodec/input.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum packetstostream_packet_validation_level_e
@@ -32,7 +33,6 @@ typedef struct packetstostream_lstate_s
     bool                   awaiting_pong;    // On packet lines: whether a ping is in flight
     bool                   recreation_queued;
     wloop_deferred_t       recreate_retry;
-    tunnel_feedback_wait_t resume_feedback;
 
 } packetstostream_lstate_t;
 
@@ -69,8 +69,6 @@ void packetstostreamTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void packetstostreamTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void packetstostreamTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void packetstostreamTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void packetstostreamTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void packetstostreamTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void packetstostreamLinestateInitialize(packetstostream_lstate_t *ls, buffer_pool_t *pool);
 void packetstostreamLinestateDestroy(packetstostream_lstate_t *ls);
@@ -85,6 +83,7 @@ void packetstostreamTimeoutTimerCallback(wtimer_t *timer);
 void packetstostreamOpenOutputLine(tunnel_t *t, line_t *packet_line);
 void packetstostreamScheduleRecreateOutputLine(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls);
 void packetstostreamResetOutputLineState(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls);
+void packetstostreamProgress(tunnel_t *t, line_t *line);
 void packetstostreamRetireOutputLine(tunnel_t *t, line_t *stream_line, line_cleanup_reason_t reason);
 void packetstostreamCloseOutputLineAndScheduleRecreate(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls);
 // created means the new stream is attached. Its Init can still be queued.

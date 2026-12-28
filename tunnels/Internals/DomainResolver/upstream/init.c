@@ -13,7 +13,7 @@ void domainresolverTunnelUpstreamInit(tunnel_t *t, line_t *l)
         return;
     }
 
-    /* A UDP source drops fresh arrivals after Pause. Keep the first
+    /* A paused UDP source drops fresh arrivals. Keep the first
      * datagram and its route before pausing even on a flexible offer. */
     ls->stream = addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)) == kAddressContextTransportTcp &&
                  ! l->is_packet_line;

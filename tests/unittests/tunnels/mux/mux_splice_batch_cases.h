@@ -14,8 +14,7 @@ static void pqBatchSink(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     if (pqDeliveries == 0)
     {
-        twfRequire(bufferqueueGetEntryCount(&pqOutput(pqFixture)->pending) == 1,
-                   "first batch callback preceded complete FIFO publication");
+        twfRequire(muxOutputCount(pqOutput(pqFixture)) == 1, "first batch callback preceded complete FIFO publication");
         /* A real prefix may force complete ordinary fallback after partial splice progress. */
     }
     if ((buf->flags & kSbufFlagSplice) != 0)
@@ -45,14 +44,6 @@ static sbuf_t *pqLargeSplice(pq_fixture_t *f)
     }
     memoryFree(bytes);
     return input;
-}
-
-static void pqBatchResume(tunnel_t *t, line_t *l)
-{
-    if (pqResumes == 0)
-        pqFifoResume(t, l);
-    else
-        pqSourceResume(t, l);
 }
 
 static void caseSpliceBatch(unsigned mode)
@@ -87,17 +78,21 @@ static void caseSpliceBatch(unsigned mode)
         pq_tstate_t *ts                   = tunnelGetState(f.mux);
         ts->limits.parent_write_pause_threshold  = 512 * 1024;
         ts->limits.parent_write_resume_threshold = 256 * 1024;
-        pqSource(&f)->pqResumeSlot        = pqBatchResume;
+        pqParentPause(&f);
     }
     lineRef(f.parent_l);
     lineRef(f.child_l);
     pqSend(f.mux, f.child_l, pqLargeSplice(&f));
     muxTestSettle();
+    if (mode == 5)
+    {
+        pqWaitForProduction(f.child_l, pqFifoRetry);
+        pqReleaseParent(&f);
+    }
     if (mode == 0)
-        twfRequire(pqDeliveries == 0 && bufferqueueGetEntryCount(&pqOutput(&f)->pending) == 2,
-                   "paused batch was not fully retained");
+        twfRequire(pqDeliveries == 0 && muxOutputCount(pqOutput(&f)) == 2, "paused batch was not fully retained");
     if (mode == 1)
-        twfRequire(pqDeliveries == 1 && bufferqueueGetEntryCount(&pqOutput(&f)->pending) == 1,
+        twfRequire(pqDeliveries == 1 && muxOutputCount(pqOutput(&f)) == 1,
                    "Pause during first frame failed to preserve admitted remainder");
     if (mode <= 1)
         pqParentResume(&f);
@@ -124,11 +119,11 @@ static void caseSpliceBatch(unsigned mode)
         }
         twfRequire(offset == pqBatchLength, "batch lost bytes");
         if (mode == 5)
-            twfRequire(pqResumes >= 1 && frames[count - 1].length == 4,
+            twfRequire(pqRetries == 1 && frames[count - 1].length == 4,
                        "early resumed output overtook admitted batch remainder");
         if (mode == 3)
             twfRequire(frames[count - 1].flags == kMuxFlagClose, "reentrant Close preceded admitted Data");
-        twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) == 0, "batch drain leaked cost");
+        twfRequire(muxOutputCharge(pqOutput(&f)) == 0, "batch drain leaked cost");
     }
     else
         twfRequire(pqDeliveries == 1, "parent death delivered or retained residual batch");
@@ -162,7 +157,8 @@ static void caseSpliceBatchAdmission(unsigned mode)
     sbuf_t *large =
         bufferpoolGetBestFit(f.env.pool, kMuxMaxDataFrameLength, bufferpoolGetLargeBufferPadding(f.env.pool));
     sbuf_t      *small         = bufferpoolGetBestFit(f.env.pool, 3, bufferpoolGetLargeBufferPadding(f.env.pool));
-    const size_t ordinary_cost = sbufGetAllocationCharge(large) + sbufGetAllocationCharge(small);
+    const size_t ordinary_cost = sbufGetAllocationCharge(large) + sbufGetAllocationCharge(small) +
+                                 2 * tunnelPayloadRecordCharge(f.mux, f.parent_l, ! kReceiveUp);
     bufferpoolReuseBuffer(f.env.pool, large);
     bufferpoolReuseBuffer(f.env.pool, small);
     pq_tstate_t *ts                  = tunnelGetState(f.mux);
@@ -180,8 +176,7 @@ static void caseSpliceBatchAdmission(unsigned mode)
     twfRequire(pqDeliveries == 0, "refused or paused batch emitted output");
     if (mode == 0)
     {
-        twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) <= ordinary_cost &&
-                       bufferqueueGetEntryCount(&pqOutput(&f)->pending) == 2,
+        twfRequire(muxOutputCharge(pqOutput(&f)) <= ordinary_cost && muxOutputCount(pqOutput(&f)) == 2,
                    "greedy pipe selection refused ordinary-fitting batch equality");
     }
     else

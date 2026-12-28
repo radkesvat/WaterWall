@@ -1,3 +1,4 @@
+#include "tunnel_flow_advanced.h"
 /*
  * Covers: both Bridge orientations on managed lines and worker packet lines.
  * Checks: exact route, lifecycle, pressure and opaque ordinary/splice bytes.
@@ -74,10 +75,10 @@ static tunnel_t *fixtureBridge(void)
     t->fnEstD     = bridgeTunnelDownstreamEst;
     t->fnPayloadU = bridgeTunnelUpstreamPayload;
     t->fnPayloadD = bridgeTunnelDownstreamPayload;
-    t->fnPauseU   = bridgeTunnelUpstreamPause;
-    t->fnPauseD   = bridgeTunnelDownstreamPause;
-    t->fnResumeU  = bridgeTunnelUpstreamResume;
-    t->fnResumeD  = bridgeTunnelDownstreamResume;
+    t->fnPacketPauseU  = bridgeTunnelUpstreamPause;
+    t->fnPacketPauseD  = bridgeTunnelDownstreamPause;
+    t->fnPacketResumeU = bridgeTunnelUpstreamResume;
+    t->fnPacketResumeD = bridgeTunnelDownstreamResume;
     t->fnFinishU  = bridgeTunnelUpstreamFinish;
     t->fnFinishD  = bridgeTunnelDownstreamFinish;
     return t;
@@ -115,10 +116,10 @@ static void bridgeRoute(bool splice, bool packet, bool destination)
     target->fnFinishD      = bridgeFinish;
     target->fnPayloadU     = bridgeReceive;
     target->fnPayloadD     = bridgeReceive;
-    target->fnPauseU       = bridgePause;
-    target->fnPauseD       = bridgePause;
-    target->fnResumeU      = bridgeResume;
-    target->fnResumeD      = bridgeResume;
+    target->fnPacketPauseU  = bridgePause;
+    target->fnPacketPauseD  = bridgePause;
+    target->fnPacketResumeU = bridgeResume;
+    target->fnPacketResumeD = bridgeResume;
     line_t *line           = packet ? tunnelchainGetWorkerPacketLine(chain, 0) : twfObservedLine(source);
     bridge.source          = source;
     bridge.target          = target;
@@ -136,17 +137,28 @@ static void bridgeRoute(bool splice, bool packet, bool destination)
     bridge.expected = easyPayload(splice);
     if (packet && destination)
     {
-        tunnelPrevDownstreamPause(source, line);
-        tunnelPrevDownstreamResume(source, line);
+        tunnelPacketPrevDownstreamPause(source, line);
+        tunnelPacketPrevDownstreamResume(source, line);
         tunnelPrevDownstreamPayload(source, line, bridge.expected);
     }
     else
     {
-        tunnelNextUpstreamPause(source, line);
-        tunnelNextUpstreamResume(source, line);
+        if (packet)
+        {
+            tunnelPacketNextUpstreamPause(source, line);
+            tunnelPacketNextUpstreamResume(source, line);
+        }
+        else
+        {
+            tunnelHoldDownstreamInput(source, line);
+            easyRequire(tunnelConsumerPaused(target, line, false), "selected Bridge lost pressure");
+            tunnelReleaseDownstreamInput(source, line);
+            easyRequire(! tunnelConsumerPaused(target, line, false), "selected Bridge retained pressure");
+        }
         tunnelNextUpstreamPayload(source, line, bridge.expected);
     }
-    easyRequire(bridge.expected == NULL && bridge.paused == 1 && bridge.resumed == 1, "Bridge lost body or pressure");
+    easyRequire(bridge.expected == NULL && bridge.paused == packet && bridge.resumed == packet,
+                "Bridge lost body or pressure");
     bridge.target   = source;
     bridge.expected = easyPayload(splice);
     if (packet && ! destination)

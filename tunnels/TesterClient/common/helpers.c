@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
 #include "tunnel_dispatch.h"
@@ -668,61 +669,43 @@ bool testerclientVerifyChunk(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t chunk_
 
 bool testerclientScheduleRequestSend(tunnel_t *t, line_t *l, testerclient_lstate_t *ls)
 {
-    if (ls->terminal_failure || ls->request_send_scheduled || ls->request_complete || ! ls->request_ready ||
-        ls->request_paused || (! l->is_packet_line && ! tunnelCanSend(t, l, true)))
-    {
+    if (ls->terminal_failure || ls->request_send_scheduled || ls->request_complete || ! ls->request_ready)
         return true;
-    }
+    const testerclient_tstate_t *ts = tunnelGetState(t);
+    if (ts->packet_mode ? ls->packet_paused : tunnelProduceUpstream(t, l) != kTunnelFlowProceed)
+        return true;
 
-    ls->request_send_scheduled             = true;
-    const line_task_submit_result_e result = lineScheduleTask(l, testerclientRequestSendTask, t, NULL);
+    // A pressure wake may split the burst. Only its last slice spends the delay.
+    const bool split = ! ts->packet_mode && ts->max_payload_size && ls->split_payloads_sent >= ts->split_payload_burst;
+    if (split)
+        ls->split_payloads_sent = 0;
+    ls->request_send_scheduled = true;
+    const line_task_submit_result_e result =
+        split ? lineScheduleDelayedTask(l, testerclientRequestSendTask, ts->split_payload_delay_ms, t, NULL)
+              : lineScheduleTask(l, testerclientRequestSendTask, t, NULL);
     if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
     {
         ls->request_send_scheduled = false;
         testerclientFail(t, l, "failed to schedule request progress");
         return false;
     }
-    assert(result == kLineTaskSubmitAcceptedAsync);
+    assert(result == (split && ts->split_payload_delay_ms ? kLineTaskSubmitTimerArmed : kLineTaskSubmitAcceptedAsync));
     return true;
 }
 
-static void testerclientBurstSettled(void *userdata)
+void testerclientOnProduce(tunnel_t *t, line_t *l)
 {
-    tunnel_t              *t   = userdata;
-    testerclient_tstate_t *ts  = tunnelGetState(t);
-    const wid_t            wid = getCurrentWorkerWID();
-    line_t *l = ts->packet_mode ? tunnelchainGetWorkerPacketLine(tunnelGetChain(t), wid) : ts->workers[wid].line;
-    testerclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->request_complete || ls->request_paused || (! ts->packet_mode && ! tunnelCanSend(t, l, true)))
-    {
-        ls->request_send_scheduled = false;
-        ls->split_payloads_sent    = 0;
-        if (ls->request_complete && ls->close_after_request)
-            testerclientCloseVerified(t, l);
-        return;
-    }
+    discard testerclientScheduleRequestSend(t, l, lineGetState(l, t));
+}
 
-    // Pressure feedback can split a configured burst over several owner
-    // tasks. Only the last slice spends the pacing delay.
-    if (ts->packet_mode || ts->max_payload_size == 0 || ls->split_payloads_sent < ts->split_payload_burst)
-    {
-        ls->request_send_scheduled = false;
+void testerclientBurstSettled(tunnel_t *t, line_t *l)
+{
+    testerclient_lstate_t *ls  = lineGetState(l, t);
+    ls->request_send_scheduled = false;
+    if (l->is_packet_line)
         discard testerclientScheduleRequestSend(t, l, ls);
-        return;
-    }
-
-    ls->split_payloads_sent                = 0;
-    const uint32_t                  delay  = ts->split_payload_delay_ms;
-    const line_task_submit_result_e result = lineScheduleDelayedTask(l, testerclientRequestSendTask, delay, t, NULL);
-    if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
-    {
-        ls->request_send_scheduled = false;
-        testerclientFail(t, l, "failed to schedule split request progress");
-    }
-    else
-    {
-        assert(result == (delay == 0 ? kLineTaskSubmitAcceptedAsync : kLineTaskSubmitTimerArmed));
-    }
+    else if (ls->close_after_request)
+        testerclientCloseVerified(t, l);
 }
 
 void testerclientRequestSendTask(tunnel_t *t, line_t *l)
@@ -731,20 +714,26 @@ void testerclientRequestSendTask(tunnel_t *t, line_t *l)
     buffer_pool_t         *pool = lineGetBufferPool(l);
     testerclient_tstate_t *ts   = tunnelGetState(t);
 
-    /* Keep the sender reserved through feedback and any split delay. */
-    if (! ls->request_send_scheduled || ls->terminal_failure || (! ts->packet_mode && ! tunnelCanSend(t, l, true)))
+    /* Keep the sender reserved through delivery and any split delay. */
+    if (! ls->request_send_scheduled || ls->terminal_failure)
         return;
 
     const uint8_t chunk_count = testerclientGetChunkCount(t);
 
     size_t bytes = 0;
-    for (unsigned count = 0;
-         count < 64 && bytes < kTunnelPayloadHandoffBytes && ! ls->request_paused && ls->request_tx_index < chunk_count;
+    for (unsigned count = 0; count < 64 && bytes < kTunnelPayloadHandoffBytes && ls->request_tx_index < chunk_count;
          ++count)
     {
-        if (ts->packet_mode ? ! tunnelDispatchCanStartBatch(l)
-                            : ! tunnelCanSend(t, l, true) || tunnelProducerShouldYield(l, true))
-            break;
+        if (ts->packet_mode)
+        {
+            if (ls->packet_paused || ! tunnelDispatchCanStartBatch(l))
+                break;
+        }
+        else if (tunnelProduceUpstream(t, l) != kTunnelFlowProceed)
+        {
+            ls->request_send_scheduled = false;
+            return;
+        }
         uint32_t chunk_size = testerclientGetChunkSize(t, ls->request_tx_index);
         uint32_t remaining  = chunk_size - ls->request_tx_offset;
         uint32_t max_len    = min(bufferpoolGetLargeBufferSize(pool), (uint32_t) kTunnelPayloadHandoffBytes);
@@ -779,7 +768,7 @@ void testerclientRequestSendTask(tunnel_t *t, line_t *l)
         tunnelNextUpstreamPayload(t, l, buf);
         if (ts->packet_mode && ls->terminal_failure)
             break;
-        // A transport on another line can still be waiting to deliver Pause.
+        // A transport on another line still needs a turn to update pressure.
         // Yield after one stream buffer unless split mode specifies a burst.
         if (! ts->packet_mode && (ts->max_payload_size == 0 || ++ls->split_payloads_sent >= ts->split_payload_burst))
             break;
@@ -787,31 +776,40 @@ void testerclientRequestSendTask(tunnel_t *t, line_t *l)
 
     if (ts->packet_mode)
     {
-        if (ls->request_complete || ls->terminal_failure ||
-            ! tunnelAfterPayload(l, true, &ls->feedback, testerclientBurstSettled, t))
+        if (ls->request_complete || ls->terminal_failure || ! tunnelNotifyDelivery(t, l, true, false))
             ls->request_send_scheduled = false;
         return;
     }
 
-    // A verified early response may request close as soon as the final
-    // handoff settles. Earlier bursts can share the direction's budget.
-    const tunnel_decision_kind_t kind = ls->request_complete                 ? kTunnelDecisionDelivery
-                                        : tunnelProducerShouldYield(l, true) ? kTunnelDecisionProducer
-                                                                             : kTunnelDecisionPressure;
-    if (! tunnelDecide(t, l, true, kind, false, &ls->feedback, testerclientBurstSettled, t))
+    if (! ls->request_complete)
+    {
         ls->request_send_scheduled = false;
+        discard testerclientScheduleRequestSend(t, l, ls);
+        return;
+    }
+    // A verified early response may request close as soon as the final handoff settles.
+    if (! tunnelNotifyDelivery(t, l, true, false))
+        ls->request_send_scheduled = false;
+}
+
+/* request_complete allows an inline reply to the last buffer. Until
+ * delivery settles, a receiver can still be waiting for capacity to take that buffer. */
+static bool testerclientRequestSettled(const testerclient_lstate_t *ls)
+{
+    return ls->request_complete && ! ls->request_send_scheduled;
 }
 
 void testerclientWatchdogTask(tunnel_t *t, line_t *l)
 {
     testerclient_lstate_t *ls = lineGetState(l, t);
+    const bool             settled = testerclientRequestSettled(ls);
 
-    if (! ls->terminal_failure && (! ls->request_complete || ! ls->response_complete))
+    if (! ls->terminal_failure && (! settled || ! ls->response_complete))
     {
-        LOGE("TesterClient: worker %u timed out after %u ms (request_complete=%d, response_index=%u)",
+        LOGE("TesterClient: worker %u timed out after %u ms (request_settled=%d, response_index=%u)",
              (unsigned int) lineGetWID(l),
              (unsigned int) kTesterClientWatchdogMs,
-             (int) ls->request_complete,
+             (int) settled,
              (unsigned int) ls->response_rx_index);
 
         testerclientFail(t, l, "watchdog expired before the integrity exchange completed");
@@ -939,11 +937,11 @@ void testerclientCloseCompletedStreamTask(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    if (! ls->request_complete || tunnelFeedbackPending(&ls->feedback))
+    if (! testerclientRequestSettled(ls))
     {
         /* An early verified reply can precede the last request bytes.
          * The existing sender, peer Finish or original watchdog settles
-         * the stream. Waiting for Resume must not create a polling timer. */
+         * the stream. A held producer waits for its retry without polling. */
         ls->close_after_request = true;
         return;
     }

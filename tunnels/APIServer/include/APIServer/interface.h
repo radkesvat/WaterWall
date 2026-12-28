@@ -13,5 +13,3 @@ void apiserverDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 void apiserverUpstreamInit(tunnel_t *t, line_t *line);
 void apiserverUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *payload);
 void apiserverUpstreamFinish(tunnel_t *t, line_t *line);
-void apiserverUpstreamPause(tunnel_t *t, line_t *line);
-void apiserverUpstreamResume(tunnel_t *t, line_t *line);

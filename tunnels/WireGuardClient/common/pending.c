@@ -37,9 +37,10 @@ static void discardExpiredPending(wireguardclient_tstate_t *state, uint32_t now)
 void wireguardclientStartPendingHandshake(wireguardclient_tstate_t *state)
 {
     wireguard_peer_t *peer = state->engine.first_peer;
-    /* A queued packet can start the first attempt. Only the protocol timer owns retries. */
-    if (state->pending_count != 0 && ! peer->curr_keypair.valid && ! peer->retry_handshake &&
-        wireguardclientReadyForData(state))
+    /* Request carrier readiness even with a valid key. A blocked fresh
+     * packet just became the first FIFO entry. Only the timer owns retries. */
+    if (state->pending_count != 0 && wireguardclientReadyForData(state) && ! peer->curr_keypair.valid &&
+        ! peer->retry_handshake)
         discard wireguardifStartHandshake(&state->engine, peer, false);
 }
 

@@ -147,7 +147,5 @@ bool routerTunnelDescribe(tunnel_t *t, topology_t *graph);
 // --- upstream callbacks ---
 void routerTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void routerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void routerTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void routerTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 // --- downstream callbacks ---

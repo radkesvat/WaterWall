@@ -58,7 +58,7 @@ static void waitingForCommand(tunnel_t *t, line_t *l)
     socks5client_lstate_t *ls = lineGetState(l, t);
     socks5clientLinestateInitialize(ls, t, l, kSocks5ClientLineKindDirect);
     ls->phase = kSocks5ClientPhaseWaitCommand;
-    tunnelStartupHold(&ls->startup, t, l);
+    tunnelStartupHold(t, l);
     tunnelNextUpstreamInit(t, l);
 }
 
@@ -172,7 +172,7 @@ int main(int argc, char **argv)
         tunnel_t *prev = tunnelCreate(NULL, 0, 0), *next = tunnelCreate(NULL, 0, 0);
         tunnelBind(prev, client);
         tunnelBind(client, next);
-        prev->fnPauseD = prev->fnResumeD = prev->fnFinishD = next->fnInitU = next->fnFinishU = noop;
+        prev->fnFinishD = next->fnInitU = next->fnFinishU = noop;
         client->fnInitU                             = waitingForCommand;
         tunnel_t       *path[]                      = {prev, client, next};
         tunnel_chain_t *chain                       = twfChainCreate(path, ARRAY_SIZE(path), false);
@@ -222,7 +222,7 @@ int main(int argc, char **argv)
                     twfRequire(lineCanStartWork(l, client) &&
                                    lineQueuedCost(l, true).bytes == kSocks5ClientMaxPendingUpBytes + 1,
                                "an in-budget TCP upload hit the separate UDP byte limit");
-                    b = twfTrackAcquired(sbufCreateWithPadding(kLineQueueLimit, 64));
+                    b = twfTrackAcquired(sbufCreateWithPadding(kLinePayloadLimit, 64));
                     sbufSetLength(b, 1);
                     tunnelNextUpstreamPayload(prev, l, b);
                     twfRequire(l->aborting && ! lineQueuedCost(l, true).charge,

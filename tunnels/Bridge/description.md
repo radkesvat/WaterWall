@@ -111,7 +111,9 @@ Bridge B:
 
 - Pairs itself with another node by name.
 - Selects a normal stream route or connects two directions on a worker packet line.
-- Relays `init`, `est`, `payload`, `finish`, `pause`, and `resume` without adding its own protocol.
+- Relays `Init`, `Est`, `Payload` and `Finish`. Normal lines carry pressure
+  as state along the selected route. Only worker packet lines relay
+  `Pause` and `Resume` events.
 
 This node is a pure relay. It does not create its own transport and it does not parse payload.
 

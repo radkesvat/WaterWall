@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 
 static void logHandshakeComplete(line_t *l, tlsclient_lstate_t *ls)
 {
@@ -50,11 +51,14 @@ static tlsclient_handshake_result_t completeHandshake(tunnel_t *t, line_t *l, tl
     if (ls->verbose)
         logHandshakeComplete(l, ls);
     ls->handshake_completed = true;
-    if (ls->read_paused && tunnelCanSend(t, l, false))
-        tunnelNextUpstreamPause(t, l);
+    tunnelRequireControlInput(t, l, false, false);
     if (! ts->handshake_takeover_enabled)
     {
-        return tunnelStartupOpenGated(&ls->startup) ? kTlsClientHandshakeComplete : kTlsClientHandshakeFailed;
+        /* Finished reverses direction. Keep the existing startup hold
+         * until the wire accepts it, including through a capacity stall. */
+        if (tunnelWriteUpstream(t, l) == kTunnelFlowProceed)
+            tunnelReleaseUpstreamInput(t, l);
+        return kTlsClientHandshakeComplete;
     }
 
     /* The owner can release TLS or take the unread tail. It cannot

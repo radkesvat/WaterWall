@@ -8,7 +8,7 @@ static bool vmessserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_re
     return result == kFallbackReplayOk;
 }
 
-static void vmessserverFallbackTask(tunnel_t *t, line_t *l)
+void vmessserverFallbackTask(tunnel_t *t, line_t *l)
 {
     vmessserver_lstate_t *ls = lineGetState(l, t);
     discard vmessserverFallbackResult(t, l, fallbackReplayOnTask(&ls->fallback, t, l, vmessserverFallbackTask));
@@ -56,13 +56,6 @@ bool vmessserverStartFallback(tunnel_t *t, line_t *l)
     if (! lineCanStartWork(l, t))
         return false;
     fallbackReplayMarkInitialized(&ls->fallback);
-    if (ls->response_paused && tunnelCanSend(t, l, false))
-    {
-        ls->response_paused = false;
-        tunnelNextUpstreamPause(t, l);
-        if (! lineCanStartWork(l, t))
-            return false;
-    }
     return vmessserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, vmessserverFallbackTask));
 failed:
     tunnelCloseFrom(t, l);

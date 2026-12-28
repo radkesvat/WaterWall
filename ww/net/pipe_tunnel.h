@@ -30,8 +30,8 @@ void pipetunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
  * @brief Pipe to a specific WID.
  * Copies ingress metadata, the source line's current mark and destination transport
  * offer before destination-worker Init. A source transport's outstanding write
- * hold parks return traffic and notifies the initialized target before upstream
- * replay. Each receiving worker retains paused payload in FIFO order until Resume.
+ * hold applies to the companion before Init. Each worker parks data until
+ * its consumer is available and publishes its own hold to the other worker.
  *
  * Both wrapper and child have already joined this transport. On success
  * transfer setup bytes through pipeReplayUpstreamPieces() for a stream,

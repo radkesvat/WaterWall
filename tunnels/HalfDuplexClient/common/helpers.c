@@ -1,44 +1,33 @@
+#include "../../Internals/paired_streams.h"
 #include "structure.h"
 
-void halfduplexclientSetPrevPaused(tunnel_t *t, line_t *main, bool paused)
+static void applicationChanged(halfduplexclient_pair_t *pair)
 {
-    halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, main);
-    if (pair->download == NULL)
+    if (! pair->main || ! pair->download)
         return;
-    pair->download_read_paused = paused;
-    if (paused)
-        tunnelNextUpstreamPause(t, pair->download);
-    else
-        tunnelNextUpstreamResume(t, pair->download);
+    const bool paused = pairedConsumerPaused(pair->tunnel, pair->main, false);
+    pairedSourcePressure(pair->tunnel, pair->download, false, paused);
 }
 
-void halfduplexclientSetNextPaused(tunnel_t *t, line_t *child, bool paused)
+static void transportChanged(halfduplexclient_pair_t *pair)
 {
-    halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, child);
-    if (child == pair->upload)
-        pair->upload_paused = paused;
-    else if (child == pair->download)
-        pair->download_paused = paused;
-    else
+    tunnel_t *t = pair->tunnel;
+    if (! tunnelDispatchAdmitCallback(pair->main, t))
         return;
-    if (pair->main == NULL)
-    {
-        if (! paused)
-            halfduplexclientSchedulePump(pair);
-        return;
-    }
-    if (pair->upload_paused || pair->download_paused)
-    {
-        // After upload retirement, keep the advisory hold but let late input drain.
-        if (pair->upload != NULL)
-            tunnelBlockUpstreamPayload(t, pair->main);
-        if (! pair->source_pause_sent)
-        {
-            pair->source_pause_sent = true;
-            tunnelPrevDownstreamPause(t, pair->main);
-        }
-        return;
-    }
-    if (pair->source_pause_sent)
+    // Both transports must be ready before releasing application uploads.
+    const bool upload   = pair->upload && pairedConsumerPaused(t, pair->upload, true);
+    const bool download = pair->download && pairedConsumerPaused(t, pair->download, true);
+    if (! pair->upload)
+        // Keep accepting obsolete uploads for discard while the download survives.
+        pairedSourcePressure(t, pair->main, true, download);
+    else if (upload || download)
+        tunnelHoldUpstreamInput(t, pair->main);
+    else if (tunnelInputHeld(t, pair->main, true))
         halfduplexclientSchedulePump(pair);
+}
+
+void halfduplexclientBindPair(halfduplexclient_pair_t *pair)
+{
+    applicationChanged(pair);
+    transportChanged(pair);
 }

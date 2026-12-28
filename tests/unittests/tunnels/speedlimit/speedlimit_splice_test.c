@@ -1,5 +1,5 @@
 /*
- * SpeedLimit byte/order, private-pipe splitting, consumer Pause, combined source
+ * SpeedLimit byte/order, private-pipe splitting, consumer pressure, combined source
  * holds, reentrant close/input and finite byte/charge admission.
  * Uses real worker-local pools and timers; callbacks are driven with a fixed
  * cached clock. No throughput claims. Both build variants compile the actual
@@ -14,6 +14,8 @@
 #include "fixtures/protocols/splice_source.h"
 #include "loggers/internal_logger.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
 #include "wloop_internal.h"
 
 #include <unistd.h>
@@ -32,11 +34,11 @@ static tunnel_t        *node, *prev, *next;
 static line_t          *line;
 static uint8_t          received[2 * kTunnelPayloadHandoffBytes + 32];
 static size_t           received_length, materialized;
-static unsigned         payloads, pauses, resumes, finishes;
+static unsigned         payloads, retries, finishes;
 static bool upstream, measuring, expect_splice, expect_ordinary, pause_output, close_output, close_resume, inject_input;
-static bool    finish_source_on_pause, inside_payload, nested_finish;
+static bool     inside_payload, nested_finish;
 static unsigned final_writes;
-static bool     probe_final_reentry, block_output;
+static bool     probe_final_reentry, block_output, block_replay;
 static size_t  bytes_at_finish;
 static sbuf_t *expected_identity;
 static bool    independent_sources;
@@ -123,20 +125,25 @@ static void submit(sbuf_t *buf)
         tunnelDownstreamPayload(node, line, buf);
 }
 
+static bool producerPaused(void)
+{
+    return tunnelConsumerPaused(upstream ? prev : next, line, upstream);
+}
+
 static void pauseConsumer(void)
 {
-    if (upstream)
-        tunnelDownstreamPause(node, line);
-    else
-        tunnelUpstreamPause(node, line);
+    tunnelHoldPressure(upstream ? next : prev, line, upstream);
 }
 
 static void resumeConsumer(void)
 {
-    if (upstream)
-        tunnelDownstreamResume(node, line);
-    else
-        tunnelUpstreamResume(node, line);
+    tunnelReleaseInput(upstream ? next : prev, line, upstream);
+}
+
+static void waitForRelease(void)
+{
+    twfRequire(tunnelProduce(upstream ? prev : next, line, upstream) == kTunnelFlowWaiting,
+               "expected a parked producer");
 }
 
 static void finish(tunnel_t *t, line_t *l)
@@ -154,21 +161,10 @@ static void init(tunnel_t *t, line_t *l)
     twfRequire(l == line, "SpeedLimit must forward Init on the original line");
 }
 
-static void pauseSource(tunnel_t *t, line_t *l)
-{
-    ++pauses;
-    if (finish_source_on_pause)
-    {
-        finish_source_on_pause = false;
-        /* The producer can still hand off already admitted input on Pause. */
-        submit(ordinary("BCD", 3));
-        tunnelCloseFrom(t, l);
-    }
-}
-
 static void resumeSource(tunnel_t *t, line_t *l)
 {
-    ++resumes;
+    twfRequire(tunnelProduce(t, l, upstream) == kTunnelFlowProceed, "early producer retry");
+    ++retries;
     if (close_resume)
         tunnelCloseFrom(t, l);
 }
@@ -217,19 +213,18 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     if (feedback_count != 0)
     {
-        for (unsigned i = 1; i < feedback_count; ++i)
-            resumeConsumer();
+        for (unsigned i = 0; i < feedback_count; ++i)
+            tunnelDownstreamEst(prev, l);
         pauseConsumer();
-        twfRequire(! (upstream ? state()->up.externally_paused : state()->down.externally_paused),
-                   "reversed pressure entered the active receiver");
+        twfRequire(tunnelConsumerPaused(node, l, upstream), "consumer pressure was not visible immediately");
     }
-    if (block_output)
+    if (block_output || (block_replay && payloads == 2))
     {
-        block_output = false;
+        block_output = block_replay = false;
         if (upstream)
-            tunnelBlockUpstreamPayload(t, l);
+            tunnelHoldUpstreamInput(t, l);
         else
-            tunnelBlockDownstreamPayload(t, l);
+            tunnelHoldDownstreamInput(t, l);
     }
     if (pause_output)
         pauseConsumer();
@@ -240,13 +235,13 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 static void setupNodes(bool up, const char *work_mode, const char *limit_mode)
 {
-    finish_source_on_pause = inside_payload = nested_finish   = false;
+    inside_payload = nested_finish                            = false;
     final_writes                                              = 0;
     feedback_count                                            = 0;
     bytes_at_finish                                           = 0;
     upstream                                                  = up;
     received_length = materialized = 0;
-    payloads = pauses = resumes = finishes = 0;
+    payloads = retries = finishes = 0;
     measuring = expect_splice = expect_ordinary = pause_output = close_output = close_resume = inject_input = false;
     expected_identity                                                                                       = NULL;
     twfWorkerEnvSetup(&env, 8192, kPadding);
@@ -265,8 +260,8 @@ static void setupNodes(bool up, const char *work_mode, const char *limit_mode)
     prev->fnPayloadD = next->fnPayloadU = receive;
     next->fnInitU                       = init;
     prev->fnFinishD = next->fnFinishU = finish;
-    prev->fnPauseD = next->fnPauseU = pauseSource;
-    prev->fnResumeD = next->fnResumeU = resumeSource;
+    prev->fnEstD                      = init;
+    prev->onRetryUpstream = next->onRetryDownstream = resumeSource;
 }
 
 static void startPath(tunnel_t **path, uint16_t count, uint8_t source, uint8_t destination, bool packet)
@@ -368,13 +363,13 @@ static void testExpiredTimer(bool up)
      * submission to notice that the closing deadline has passed. */
     twfSetTimeMS(line->close_deadline_ms);
     tick();
-    twfRequire(line->aborting && ! lineIsAlive(line) && ! payloads && ! resumes && ! finishes,
+    twfRequire(line->aborting && ! lineIsAlive(line) && ! payloads && ! finishes,
                "expired pacing wake retained the line or delivered output");
     teardown();
     twfSetTimeMS(0);
 }
 
-static void finishSealedUpload(uint64_t now, const char *expected, unsigned releases)
+static void finishSealedUpload(uint64_t now, const char *expected)
 {
     tokens(2);
     resumeConsumer();
@@ -385,8 +380,8 @@ static void finishSealedUpload(uint64_t now, const char *expected, unsigned rele
     }
     const size_t bytes = strlen(expected);
     twfRequire(! lineIsAlive(line) && ! line->aborting && finishes == 1 && bytes_at_finish == bytes &&
-                   received_length == bytes && memoryEqual(received, expected, bytes) && resumes == releases,
-               "a sealed reply prevented ordered delivery, Resume or Finish");
+                   received_length == bytes && memoryEqual(received, expected, bytes),
+               "a sealed reply prevented ordered delivery or Finish");
     teardown();
     twfSetTimeMS(0);
 }
@@ -401,17 +396,17 @@ static void testSealedReply(bool up, bool held)
     tokens(0);
     tunnel_t         *consumer = up ? next : prev;
     traffic_shaper_t *reply    = up ? &state()->down : &state()->up;
-    (up ? tunnelBlockUpstreamPayload : tunnelBlockDownstreamPayload)(consumer, line);
-    pauseConsumer();
+    tunnelHoldInput(consumer, line, up);
     submit(ordinary("A", 1));
     submit(ordinary("B", 1));
-    twfRequire(tunnelReceiverPayloadPending(node, line, up) && pauses == 1, "second write did not park");
+    twfRequire(tunnelReceiverPayloadPending(node, line, up) && producerPaused(), "second write did not park");
 
     // The consumer needs its reply path released before it can accept A and B.
     if (held)
     {
         discard tunnelSubmitPayload(consumer, line, ! up, ordinary("R", 1), NULL, NULL);
-        twfRequire(reply->timer && reply->timer->next_timeout > (now + close_ms) * 1000 && pauses == 2 && ! resumes,
+        twfRequire(reply->timer && reply->timer->next_timeout > (now + close_ms) * 1000 && producerPaused() &&
+                       tunnelConsumerPaused(consumer, line, ! up),
                    "the live reply did not hold its producer past the close deadline");
     }
     const uint32_t timeout       = GSTATE.line_close_timeout_ms;
@@ -421,30 +416,28 @@ static void testSealedReply(bool up, bool held)
     if (! held)
         discard tunnelSubmitPayload(consumer, line, ! up, ordinary("R", 1), NULL, NULL);
     discard wloopProcessEvents(env.loop, 0);
-    twfRequire(lineCanStartWork(line, node) && ! reply->timer && ! reply->retained_cost.charge && pauses == 1U + held &&
-                   resumes == held,
+    twfRequire(lineCanStartWork(line, node) && ! reply->timer && ! reply->retained_cost.charge &&
+                   ! tunnelConsumerPaused(consumer, line, ! up),
                "a sealed reply retained its charge or kept its producer paused");
     twfRequire(! received_length && ! finishes && tunnelReceiverPayloadPending(node, line, up),
                "discarding the reply released the independent upload hold");
 
-    (up ? tunnelUnblockUpstreamPayload : tunnelUnblockDownstreamPayload)(consumer, line);
-    finishSealedUpload(now, "AB", held);
+    finishSealedUpload(now, "AB");
 }
 
 static void testSealedReplyAtYield(bool up)
 {
-    twfSetCase("a yielded Pause withdrawal cannot restart a sealed reply timer");
+    twfSetCase("releasing a hold across a yield cannot restart a sealed reply timer");
     const uint64_t now = twfRealTimeMS();
     twfSetTimeMS(now);
     setup(up, "pause", "per-line");
     tunnel_t         *consumer = up ? next : prev;
     traffic_shaper_t *reply    = up ? &state()->down : &state()->up;
-    (up ? tunnelNextUpstreamPause : tunnelPrevDownstreamPause)(up ? prev : next, line);
+    tunnelHoldPressure(up ? prev : next, line, ! up);
     discard tunnelSubmitPayload(consumer, line, ! up, ordinary("R", 1), NULL, NULL);
     discard tunnelSubmitPayload(consumer, line, ! up, ordinary("r", 1), NULL, NULL);
 
-    // Exhaust the worker turn. The seal wake releases R while the
-    // withdrawal of the reader's Pause and the queued r are still due.
+    // Exhaust the worker turn before the reader seals its edge.
     tokens(1);
     feedback_count = kTunnelDispatchQuantum + 1;
     submit(ordinary("Z", 1));
@@ -452,12 +445,13 @@ static void testSealedReplyAtYield(bool up)
     submit(ordinary("A", 1));
     submit(ordinary("B", 1));
     tunnelCloseFrom(up ? prev : next, line);
-    twfRequire(reply->externally_paused && reply->input_release && ! reply->retained_cost.charge && ! resumes,
-               "expected the seal wake before withdrawal");
+    twfRequire(! tunnelConsumerPaused(node, line, ! up) && ! reply->retained_cost.charge,
+               "a sealed reader retained pressure or credit");
     discard wloopProcessEvents(env.loop, 0);
-    twfRequire(! reply->timer && ! reply->locally_paused && resumes == 1 && received_length == 1,
+    twfRequire(! reply->timer && ! tunnelInputHeld(node, line, ! up) && ! tunnelInputReleasing(node, line, ! up) &&
+                   ! tunnelConsumerPaused(consumer, line, ! up) && received_length == 1,
                "withdrawal rearmed a sealed writer or failed to release its producer");
-    finishSealedUpload(now, "ZAB", 1);
+    finishSealedUpload(now, "ZAB");
 }
 
 static void testSerialLimiters(bool up, bool late)
@@ -479,13 +473,12 @@ static void testSerialLimiters(bool up, bool late)
     // The consumer needs its read side back before it can accept them.
     tunnel_t *source   = up ? prev : next;
     tunnel_t *consumer = up ? next : prev;
-    (up ? tunnelBlockDownstreamPayload : tunnelBlockUpstreamPayload)(source, line);
-    (up ? tunnelNextUpstreamPause : tunnelPrevDownstreamPause)(source, line);
-    (up ? tunnelBlockUpstreamPayload : tunnelBlockDownstreamPayload)(consumer, line);
-    (up ? tunnelPrevDownstreamPause : tunnelNextUpstreamPause)(consumer, line);
+    tunnelHoldInput(source, line, ! up);
+    tunnelHoldInput(consumer, line, up);
     submit(ordinary("A", 1));
     submit(ordinary("B", 1));
-    twfRequire(pauses == 2 && ! resumes && tunnelReceiverPayloadPending(node, line, up),
+    twfRequire(producerPaused() && tunnelConsumerPaused(consumer, line, ! up) &&
+                   tunnelReceiverPayloadPending(node, line, up),
                "expected the second write behind the first limiter's gate");
 
     if (! late)
@@ -496,11 +489,11 @@ static void testSerialLimiters(bool up, bool late)
     discard wloopProcessEvents(env.loop, 0);
     // The return edge of the slow limiter is still connected. The reply
     // cannot reach a reader, so leave both bytes of credit for the upload.
-    twfRequire(! tunnelOutputSealed(slow, line, ! up) && tunnelOutputSealed(node, line, ! up) && pauses == 2 &&
-                   resumes == 1 && ! received_length && ! finishes,
+    twfRequire(! tunnelOutputSealed(slow, line, ! up) && tunnelOutputSealed(node, line, ! up) &&
+                   ! tunnelConsumerPaused(consumer, line, ! up) && tunnelConsumerPaused(node, line, up) &&
+                   ! received_length && ! finishes,
                "an obsolete reply kept the consumer paused or cleared the independent upload hold");
-    (up ? tunnelUnblockUpstreamPayload : tunnelUnblockDownstreamPayload)(consumer, line);
-    (up ? tunnelPrevDownstreamResume : tunnelNextUpstreamResume)(consumer, line);
+    resumeConsumer();
     for (unsigned ms = 1; ms < kSpeedLimitDefaultTickMs && lineIsAlive(line); ++ms)
     {
         twfSetTimeMS(now + ms);
@@ -526,23 +519,23 @@ static void testPausedTimer(bool up)
     tokens(8);
     tick();
     twfRequire(payloads == 0 && bufferqueueGetLength(queue()) == 8, "paused timer sent queued bytes to its consumer");
-    twfRequire(timer() == NULL && resumes == 0, "paused backlog kept polling or released source");
+    twfRequire(timer() == NULL && producerPaused(), "paused backlog kept polling or released source");
     tokens(0);
+    waitForRelease();
     close_resume = true;
     resumeConsumer();
     close_resume = false;
-    twfRequire(lineIsAlive(line), "external Resume reached a source still held by its local backlog");
-    twfRequire(resumes == 0 && pauses == 1, "external Resume transiently released a locally held source");
+    twfRequire(lineIsAlive(line), "consumer release reached a source still held by its local backlog");
+    twfRequire(producerPaused() && ! retries, "consumer release transiently released a locally held source");
     tokens(8);
+    pause_output = true;
     tick();
-    twfRequire(received_length == 8 && memoryCompare(received, "ABCDEFGH", 8) == 0, "Resume lost queued bytes");
-    pauseConsumer();
-    tick();
-    twfRequire(resumes == 0, "empty-queue tick ignored renewed external Pause");
+    twfRequire(received_length == 8 && memoryCompare(received, "ABCDEFGH", 8) == 0, "retry lost queued bytes");
+    twfRequire(! timer() && producerPaused(), "final handoff polled or ignored renewed consumer hold");
     resumeConsumer();
-    twfRequire(resumes == 1, "source did not resume when both holds cleared");
+    twfRequire(retries == 1 && ! producerPaused(), "source did not resume when both holds cleared");
     resumeConsumer();
-    twfRequire(resumes == 1, "duplicate Resume emitted another source notification");
+    twfRequire(retries == 1, "duplicate release emitted another source notification");
     teardown();
 }
 
@@ -562,15 +555,13 @@ static void testSplit(bool up, bool splice, uint32_t prefix, const char *mode)
     twfRequire(materialized == 0, "feasible split read pipe bytes into userspace");
     tokens(32);
     tick();
-    twfRequire(received_length == 2, "timer sent remainder after reentrant Pause");
+    twfRequire(received_length == 2, "timer sent remainder after a renewed hold");
     pause_output = false;
     resumeConsumer();
-    tick();
-    tick();
-    twfRequire(received_length == 9 && memoryCompare(received, "ABCDEFGHB", 9) == 0,
+    twfRequire(! timer() && received_length == 9 && memoryCompare(received, "ABCDEFGHB", 9) == 0,
                "nested input overtook the older private-pipe remainder");
     twfRequire(materialized == 0, "opaque remainder was materialized");
-    twfRequire(resumes == 1, "split backlog failed to release its source");
+    twfRequire(! producerPaused(), "split backlog failed to release its source");
     teardown();
 }
 
@@ -655,7 +646,7 @@ static void testForwardAndDrop(bool up, bool splice)
     twfRequire(payloads == 1 && received_length == 5, "drop mode failed whole-buffer grant");
     expected_identity = NULL;
     submit(input("discard", 7, splice, 0));
-    twfRequire(payloads == 1 && timer() == NULL && pauses == 0, "drop mode queued or emitted ungranted data");
+    twfRequire(payloads == 1 && timer() == NULL && ! producerPaused(), "drop mode queued or emitted ungranted data");
     teardown();
     setup(up, "pause", "per-line");
     buf               = input("whole", 5, splice, 1);
@@ -672,6 +663,7 @@ static void testClose(bool up, bool from_resume)
     if (from_resume)
     {
         pauseConsumer();
+        waitForRelease();
         close_resume = true;
         resumeConsumer();
     }
@@ -774,8 +766,7 @@ static void testEmpty(void)
     submit(input("", 0, WW_HAVE_SPLICE, 0));
     tokens(1);
     tick();
-    tick();
-    twfRequire(received_length == 1 && resumes == 1, "empty queued payload stalled source Resume");
+    twfRequire(! timer() && received_length == 1 && ! producerPaused(), "empty queued payload stalled the source");
     teardown();
 }
 
@@ -790,22 +781,29 @@ bool             __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
     return false;
 }
 
-static void testResetRefusal(bool up, bool from_resume)
+/* A second worker may consume shared credit after preview, forcing the
+ * timer reserved for the next slice to be reset for a later credit tick. */
+static traffic_shaper_commit_t loseCredit(void *context, size_t bytes, bool queued, bool remaining)
 {
-    setup(up, "pause", "per-line");
-    tokens(0);
-    submit(ordinary("A", 1));
-    twfRequire(timer() != NULL, "initial drain timer was not armed");
-    if (from_resume)
-        pauseConsumer();
-
+    discard context;
+    twfRequire(queued && remaining && bytes == 1 && timer(), "missing reserved continuation");
     refused_reset = timer();
-    // A repeat Resume also has to settle the pending timer reset. Later
-    // input waits in WW and cannot invoke the shaper while its gate is closed.
-    resumeConsumer();
+    return kTrafficShaperWait;
+}
 
-    twfRequire(! refused_reset && ! lineIsAlive(line) && line->aborting && finishes == 0 && payloads == 0 &&
-                   resumes == 0,
+static void testResetRefusal(bool up)
+{
+    setup(up, "pause", "all-lines");
+    tokens(0);
+    submit(ordinary("AB", 2));
+    twfRequire(timer() != NULL, "initial drain timer was not armed");
+    traffic_shaper_t    *shaper = up ? &state()->up : &state()->down;
+    traffic_shaper_ops_t ops    = *shaper->ops;
+    ops.commit                  = loseCredit;
+    shaper->ops                 = &ops;
+    tokens(1);
+    tick();
+    twfRequire(! refused_reset && ! lineIsAlive(line) && line->aborting && finishes == 0 && payloads == 0,
                "refused timer reset retained the line instead of closing without output");
     twfRequireLineStateZeroed(line, node, "refused timer reset retained queues or timers");
     teardown();
@@ -925,7 +923,7 @@ static void testFinishDrain(bool up, bool receiver_closes)
     else
         tunnelNextUpstreamPayload(prev, line, toward_source);
     twfRequire(trafficshaperPending(up ? &state()->down : &state()->up) == 1, "setup did not retain both directions");
-    unsigned pauses_before = pauses;
+    twfRequire(producerPaused(), "source did not observe held output");
     pause_output           = true;
     close_output           = receiver_closes;
     probe_final_reentry    = true;
@@ -936,8 +934,7 @@ static void testFinishDrain(bool up, bool receiver_closes)
                "Finish did not synchronously deliver the accepted bytes in order to the live receiver");
     /* The receiver's own upload hold is withdrawn when the opposite edge
      * seals. No notification may reach either endpoint after retirement. */
-    twfRequire(! lineIsAlive(line) && pauses == pauses_before && resumes == (receiver_closes ? 0U : 1U) &&
-                   finishes == (receiver_closes ? 0U : 1U),
+    twfRequire(! lineIsAlive(line) && finishes == (receiver_closes ? 0U : 1U),
                "Finish did not release only the live receiver");
     if (! receiver_closes)
         twfRequire(bytes_at_finish == 8 && ! nested_finish, "Finish overtook the synchronous final delivery");
@@ -948,10 +945,12 @@ static void testSourceFinishDuringPayload(bool up)
 {
     setup(up, "pause", "per-line");
     tokens(1);
-    pause_output           = true;
-    finish_source_on_pause = true;
+    pause_output = true;
     submit(ordinary("A", 1));
-    twfRequire(! lineIsAlive(line) && received_length == 4 && memoryCompare(received, "ABCD", 4) == 0 && pauses == 1 &&
+    twfRequire(producerPaused(), "producer did not observe a hold during the first handoff");
+    submit(ordinary("BCD", 3)); // Already admitted before the producer observed pressure.
+    tunnelCloseFrom(up ? prev : next, line);
+    twfRequire(! lineIsAlive(line) && received_length == 4 && memoryCompare(received, "ABCD", 4) == 0 &&
                    finishes == 1 && bytes_at_finish == 4 && ! nested_finish,
                "queued source Finish overtook the suffix or reentered the original payload");
     teardown();
@@ -984,8 +983,9 @@ static void testWorkerPacketStop(void)
     setupWithProtocols(true, "pause", "per-line", 0, IP_PROTO_TCP, true);
     line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
     next->fnInitU  = packetInit;
+    prev->fnPacketPauseD = packetInit;
     tunnelNextUpstreamInit(prev, packet);
-    tunnelPrevDownstreamPause(next, packet);
+    tunnelPacketPrevDownstreamPause(next, packet);
     tunnelNextUpstreamPayload(prev, packet, ordinary("queued", 6));
     speedlimit_lstate_t *packet_state = lineGetState(packet, node);
     twfRequire(trafficshaperPending(&packet_state->up) == 1, "packet output was not retained");
@@ -1006,25 +1006,87 @@ static void testReleaseAcrossYield(bool up, unsigned count)
     tokens(1);
     feedback_count = count;
     tick();
-    traffic_shaper_t *shaper = up ? &state()->up : &state()->down;
-    twfRequire(payloads == 1 && pauses == 1 && resumes == 0 && shaper->locally_paused,
-               "final write lost its local hold");
+    twfRequire(payloads == 1 && producerPaused() && ! timer() && ! tunnelInputHeld(node, line, up),
+               "final write polled, blocked input or resumed the producer");
     if (count > kTunnelDispatchQuantum)
     {
-        twfRequire(! shaper->externally_paused && lineRunnableEventCount(line) == 1,
-                   "final Pause did not wait for the next turn");
-        tick();
-        twfRequire(shaper->locally_paused && resumes == 0 && ! timer() && shaper->handoff,
-                   "empty release tick overtook older feedback");
+        twfRequire(tunnelConsumerPaused(node, line, up) && lineRunnableEventCount(line) == 1,
+                   "pressure did not survive a pending delivery across a yield");
         discard wloopProcessEvents(env.loop, 0);
     }
-    twfRequire(shaper->externally_paused && resumes == 0, "last Pause lost before release");
-    if (timer() != NULL)
-        tick();
-    twfRequire(resumes == 0 && ! shaper->locally_paused, "external Pause lost on local release");
+    twfRequire(tunnelConsumerPaused(node, line, up) && ! tunnelInputReleasing(node, line, up) && producerPaused(),
+               "renewed pressure lost on local release");
     resumeConsumer();
     resumeConsumer();
-    twfRequire(resumes == 1 && timer() == NULL, "producer failed to resume exactly once without fresh input");
+    twfRequire(! producerPaused() && timer() == NULL, "producer failed to resume exactly once without fresh input");
+    teardown();
+}
+
+static void holdFirstWrite(tunnel_t *t, line_t *l, sbuf_t *buf)
+{
+    if (! payloads)
+        tunnelHoldInput(t, l, upstream);
+    if (upstream)
+        tunnelNextUpstreamPayload(t, l, buf);
+    else
+        tunnelPrevDownstreamPayload(t, l, buf);
+}
+
+static void testBlockedFinalWrite(bool up, bool resume_first)
+{
+    twfSetCase("a blocked final handoff wakes only after both the gate and consumer pressure clear");
+    setupNodes(up, "pause", "per-line");
+    // The relay gates input while the final consumer independently applies pressure.
+    tunnel_t *relay = tunnelCreate(NULL, 0, 0);
+    twfRequire(relay != NULL, "construct held relay");
+    relay->fnPayloadU = relay->fnPayloadD = holdFirstWrite;
+    tunnel_t *path[]                      = {prev, up ? node : relay, up ? relay : node, next};
+    startPath(path, ARRAY_SIZE(path), 0, IP_PROTO_TCP, false);
+    tokens(0);
+    submit(ordinary("A", 1));
+    submit(ordinary("B", 1));
+    pause_output = true;
+    tokens(2);
+    tick();
+    pause_output = false;
+    twfRequire(received_length == 1 && producerPaused() && ! timer() && tunnelReceiverPayloadPending(node, line, up),
+               "a final write relied on a timer for handoff, replay or pressure release");
+
+    for (unsigned step = 0; step < 2; ++step)
+    {
+        if (resume_first == (step == 0))
+            resumeConsumer();
+        else
+            tunnelReleaseInput(relay, line, up);
+        discard wloopProcessEvents(env.loop, 0);
+        if (step == 0)
+            twfRequire(producerPaused() && received_length == 1 && ! timer(), "one release cleared both holds");
+    }
+    twfRequire(received_length == 2 && memoryEqual(received, "AB", 2) && ! timer() && ! producerPaused() &&
+                   ! tunnelPayloadPending(line, up),
+               "relay and consumer holds failed to settle the held input in order");
+    releasePath();
+    tunnelDestroy(relay);
+    destroyNodes();
+}
+
+static void testReplayReblocks(bool up)
+{
+    twfSetCase("a final replayed grant encounters a new consumer hold");
+    setup(up, "pause", "per-line");
+    tokens(0);
+    submit(ordinary("A", 1));
+    submit(ordinary("B", 1));
+    block_replay = true;
+    tokens(2);
+    tick();
+    twfRequire(received_length == 2 && memoryEqual(received, "AB", 2) && ! timer() && producerPaused() &&
+                   tunnelRetryPending(node, line, up) && ! tunnelPayloadPending(line, up),
+               "release overtook a consumer hold after the last in-flight grant");
+    (up ? tunnelReleaseUpstreamInput : tunnelReleaseDownstreamInput)(up ? next : prev, line);
+    discard wloopProcessEvents(env.loop, 0);
+    twfRequire(! producerPaused() && ! tunnelRetryPending(node, line, up) && ! timer() && payloads == 2,
+               "final grant polling, duplicate send or stranded source");
     teardown();
 }
 
@@ -1038,29 +1100,31 @@ static void testBlockedOutput(bool up, bool final, bool cancel)
     tokens(1);
     tick();
     if (! final)
+    {
         submit(ordinary("C", 1));
-    tick();
-    twfRequire(received_length == 1 && ! resumes && ! timer() && bufferqueueGetLength(queue()) == ! final &&
-                   tunnelReceiverPayloadPending(node, line, up) == ! final,
-               "consumer block leaked a second grant, sent Resume or kept polling");
+        tick();
+    }
+    twfRequire(received_length == 1 && producerPaused() && ! timer() && tunnelRetryPending(node, line, up) &&
+                   bufferqueueGetLength(queue()) == ! final && tunnelReceiverPayloadPending(node, line, up) == ! final,
+               "consumer block leaked a second grant, released the producer or kept polling");
     if (cancel)
     {
         tunnelFailLine(up ? prev : next, line);
-        twfRequire(! lineIsAlive(line) && received_length == 1 && ! resumes && ! finishes,
+        twfRequire(! lineIsAlive(line) && received_length == 1 && ! finishes,
                    "Abort waited for a blocked receiver or leaked a suffix");
     }
     else
     {
         tokens(2);
         if (up)
-            tunnelUnblockUpstreamPayload(next, line);
+            tunnelReleaseUpstreamInput(next, line);
         else
-            tunnelUnblockDownstreamPayload(prev, line);
+            tunnelReleaseDownstreamInput(prev, line);
         discard wloopProcessEvents(env.loop, 0);
         for (unsigned i = 0; i < 3 && timer(); ++i)
             tick();
         twfRequire(received_length == (final ? 1U : 3U) && memoryEqual(received, "ABC", received_length) &&
-                       resumes == 1 && pauses == 1 && ! timer() && ! tunnelPayloadPending(line, up),
+                       ! producerPaused() && ! timer() && ! tunnelPayloadPending(line, up),
                    "unblock failed to deliver the ordered suffix and release producer pressure");
     }
     teardown();
@@ -1083,14 +1147,15 @@ static void testLargePacedWrite(bool up, bool terminal)
     {
         tokens(length);
         tick();
-        twfRequire(received_length == kTunnelPayloadHandoffBytes && ! resumes &&
+        twfRequire(received_length == kTunnelPayloadHandoffBytes && producerPaused() &&
                        bufferqueueGetLength(queue()) == length - kTunnelPayloadHandoffBytes,
                    "a paced output turn consumed an oversized handoff");
         tick();
         tick();
-        tick();
+        twfRequire(! timer(), "completed stream left a redundant release timer");
     }
-    twfRequire(received_length == length && payloads == 3 && resumes == ! terminal && lineIsAlive(line) != terminal,
+    twfRequire(received_length == length && payloads == 3 && (terminal || ! producerPaused()) &&
+                   lineIsAlive(line) != terminal,
                "a large queued write lost a slice or its final settlement");
     for (unsigned i = 0; i < length; ++i)
         twfRequire(received[i] == (uint8_t) i, "a large paced write reordered bytes");
@@ -1128,11 +1193,10 @@ static void testLargeSharedQueue(void)
         memorySet(sbufGetMutablePtr(buf), (uint8_t) index, kTunnelPayloadHandoffBytes);
         submit(buf);
     }
-    twfRequire(pauses == 1 && resumes == 0 && ! received_length &&
-                   bufferqueueGetLength(queue()) == kTunnelPayloadHandoffBytes &&
+    twfRequire(producerPaused() && ! received_length && bufferqueueGetLength(queue()) == kTunnelPayloadHandoffBytes &&
                    lineQueuedCost(line, true).bytes == (64U << 20) && ! lineRunnableEventCount(line),
                "SpeedLimit failed to gate its bounded queue");
-    for (unsigned turn = 0; ! resumes; ++turn)
+    for (unsigned turn = 0; producerPaused(); ++turn)
     {
         twfRequire(turn < 128 && lineIsAlive(line), "large queue stalled or closed");
         tokens(kExpectedBytes);
@@ -1141,7 +1205,7 @@ static void testLargeSharedQueue(void)
         else
             twfRequire(wloopProcessEvents(env.loop, 0) >= 0, "could not run large queue replay");
     }
-    twfRequire(received_length == (65U << 20) && pauses == 1 && resumes == 1 && ! trafficshaperPending(&state()->up) &&
+    twfRequire(received_length == (65U << 20) && ! producerPaused() && ! trafficshaperPending(&state()->up) &&
                    ! lineQueuedCost(line, true).charge,
                "large replay lost bytes or released its producer early");
     teardown();
@@ -1176,6 +1240,9 @@ int main(void)
     testRetryRounding();
     for (unsigned up = 0; up < 2; ++up)
     {
+        testReplayReblocks(up);
+        testBlockedFinalWrite(up, true);
+        testBlockedFinalWrite(up, false);
         testBlockedOutput(up, false, false);
         testBlockedOutput(up, true, false);
         testBlockedOutput(up, false, true);
@@ -1187,8 +1254,7 @@ int main(void)
         for (unsigned count = kTunnelDispatchQuantum - 1; count <= kTunnelDispatchQuantum + 1; ++count)
             testReleaseAcrossYield(up, count);
         testQuiesce(up);
-        testResetRefusal(up, false);
-        testResetRefusal(up, true);
+        testResetRefusal(up);
         testExpiredTimer(up);
         testSealedReply(up, true);
         testSealedReply(up, false);

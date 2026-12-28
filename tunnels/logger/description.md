@@ -152,8 +152,8 @@ Default:
 
 All non-payload callbacks are pure pass-through operations:
 
-- upstream `Init`, `Finish`, `Pause`, `Resume` and packet-only `Est` forward to the next node
-- downstream `Est`, `Finish`, `Pause`, `Resume` and packet-only `Init` forward to the previous node
+- upstream `Init`, `Finish`, packet-only `Pause`, `Resume` and `Est` forward to the next node
+- downstream `Est`, `Finish`, packet-only `Pause`, `Resume` and `Init` forward to the previous node
 
 `LoggerTunnel` does not create lines, destroy lines, hold extra line references, or add per-line state.
 

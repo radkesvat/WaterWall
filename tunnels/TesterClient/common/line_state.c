@@ -11,7 +11,7 @@ void testerclientLinestateInitialize(testerclient_lstate_t *ls, buffer_pool_t *p
                                    .request_tx_offset              = 0,
                                    .packet_stateless_response_mask = 0,
                                    .request_ready                  = false,
-                                   .request_paused                 = false,
+                                   .packet_paused                  = false,
                                    .request_send_scheduled         = false,
                                    .request_complete               = false,
                                    .response_complete              = false};
@@ -19,7 +19,6 @@ void testerclientLinestateInitialize(testerclient_lstate_t *ls, buffer_pool_t *p
 
 void testerclientLinestateDestroy(testerclient_lstate_t *ls)
 {
-    tunnelCancelFeedback(&ls->feedback);
     bufferstreamDestroy(&ls->read_stream);
 
     lineZeroState(ls, sizeof(*ls));

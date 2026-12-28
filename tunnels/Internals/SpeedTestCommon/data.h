@@ -39,6 +39,18 @@ static inline bool speedtestVerifyPattern(const uint8_t *ptr, uint32_t len, uint
     return true;
 }
 
+/* The task, its pacing timer and protocol feedback share one reservation.
+ * While WW owns the retry, a competing ACK can revisit the producer but
+ * cannot replace its wake. Check again on entry before allocating a piece. */
+static inline bool speedtestMayProduce(tunnel_t *t, line_t *line, bool upstream, bool *scheduled)
+{
+    *scheduled = false;
+    if (tunnelProduce(t, line, upstream) != kTunnelFlowProceed)
+        return false;
+    *scheduled = true;
+    return true;
+}
+
 static inline sbuf_t *speedtestBuffer(line_t *line, uint32_t length)
 {
     buffer_pool_t *pool = lineGetBufferPool(line);

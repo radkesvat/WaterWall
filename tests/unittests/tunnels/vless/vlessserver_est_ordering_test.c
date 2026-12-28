@@ -5,8 +5,9 @@
  * pooled lines and no network I/O. Run waterwall.vlessserver_est_ordering_unit.
  */
 #include "VlessServer/internal.h"
-#include "fixtures/protocols/protocol_est_ordering_fixture.h"
+#include "fixtures/protocols/est_backend_probe.h"
 #include "tunnel_admission.h"
+#include "tunnel_flow_advanced.h"
 
 static line_t *backendLine(est_fixture_t *f)
 {
@@ -27,7 +28,7 @@ static void nestedFromEst(est_fixture_t *f, line_t *l)
     f->on_est = NULL; /* Inject one nested notification; continuing TCP forwards it. */
     tunnelDownstreamEst(f->node, backendLine(f));
     tunnelDownstreamPayload(f->node, backendLine(f), estBytes(l, "Y", 1));
-    tunnelUpstreamPause(f->node, l);
+    tunnelHoldPressure(f->prev, l, false);
     applicationInput(f, 'B');
 }
 
@@ -66,17 +67,15 @@ static void setupVless(est_fixture_t *f, vlessserver_user_t *user)
     estFixtureBindNode(f, tunnelCreate(&descriptor, sizeof(vlessserver_tstate_t), sizeof(vlessserver_lstate_t)));
     /* A resolved signal lets an owner callback trigger real peer loss
      * on that endpoint's line, including an independently owned backend. */
-    f->next->fnPauseD        = backendLoss;
+    f->next->fnEstD = backendLoss;
+    estProbeBackends(f);
     f->node->fnInitU         = vlessserverTunnelUpstreamInit;
     f->node->fnPayloadU      = vlessserverTunnelUpstreamPayload;
     f->node->fnFinishU       = vlessserverTunnelUpstreamFinish;
-    f->node->fnPauseU        = vlessserverTunnelUpstreamPause;
-    f->node->fnResumeU       = vlessserverTunnelUpstreamResume;
     f->node->fnEstD          = vlessserverTunnelDownstreamEst;
     f->node->fnPayloadD      = vlessserverTunnelDownstreamPayload;
     f->node->onLineCleanup   = vlessserverCleanup;
-    f->node->fnPauseD        = vlessserverTunnelDownstreamPause;
-    f->node->fnResumeD       = vlessserverTunnelDownstreamResume;
+    f->node->onProtocolProgress = vlessserverProgress;
     vlessserver_tstate_t *ts = tunnelGetState(f->node);
     memoryZero(user, sizeof(*user));
     memorySet(user->uuid, 0x42, sizeof(user->uuid));
@@ -120,7 +119,7 @@ static void testEarlyReplyAndEstOrdering(bool udp, bool early_reply)
     f.on_est  = nestedFromEst;
     f.on_up   = nestedFromInput;
     if (early_reply)
-        tunnelUpstreamPause(f.node, f.line); /* Est runs after Init has replayed this hold. */
+        tunnelHoldPressure(f.prev, f.line, false); /* Est runs after Init has replayed this hold. */
     sendRequest(&f, &user, udp);
     twfRequire(f.est_count == (udp ? 1U : 2U + early_reply) && f.init_count == 1,
                "VlessServer suppressed repeated TCP Est or duplicated UDP association Est");
@@ -128,12 +127,13 @@ static void testEarlyReplyAndEstOrdering(bool udp, bool early_reply)
      * which reverses direction after that submission. */
     twfRequire(f.up_len == 3 && memoryCompare(f.up, "ACB", 3) == 0,
                "VlessServer nested Init/Est input overtook original input");
-    twfRequire(f.pause_count == 1U + early_reply, "VlessServer lost pre-Init or Est-generated receiver pressure");
+    twfRequire(tunnelConsumerPaused(f.next, backendLine(&f), false),
+               "VlessServer lost pre-Init or Est-generated receiver pressure");
     size_t first_reply = udp ? 5 : 3;
     if (udp)
     {
         twfRequire(tunnelIsEnabledForLine(f.node, f.line), "VlessServer lost its UDP association");
-        tunnelUpstreamResume(f.node, f.line);
+        tunnelReleaseInput(f.prev, f.line, false);
     }
     const uint8_t  tcp_expected[] = {0, 0, 'X', 'Z', 'Y'};
     const uint8_t  udp_expected[] = {0, 0, 0, 1, 'X', 0, 1, 'Z', 0, 1, 'Y'};
@@ -178,7 +178,7 @@ static void observeReplyResume(tunnel_t *t, line_t *l)
 static void pauseFromFirstDrainedReply(est_fixture_t *f, line_t *l)
 {
     f->on_down = NULL;
-    tunnelUpstreamPause(f->node, l);
+    tunnelHoldPressure(f->prev, l, false);
 }
 
 static void queueUdpRepliesThenPause(est_fixture_t *f, line_t *l)
@@ -203,7 +203,7 @@ static void testUdpResponsePausesOnReentry(void)
     twfRequire(f.down_len == sizeof(expected) && memoryCompare(f.down, expected, sizeof(expected)) == 0 &&
                    f.pause_count == 1,
                "VlessServer lost admitted replies or the queued receiver Pause");
-    tunnelUpstreamResume(f.node, f.line);
+    tunnelReleaseInput(f.prev, f.line, false);
     twfRequire(f.down_len == sizeof(expected), "VlessServer replayed admitted replies on Resume");
     closeFixture(&f);
 }
@@ -211,7 +211,7 @@ static void testUdpResponsePausesOnReentry(void)
 static void queuePausedReplyFromEst(est_fixture_t *f, line_t *l)
 {
     f->on_est = NULL;
-    tunnelUpstreamPause(f->node, l);
+    tunnelHoldPressure(f->prev, l, false);
     tunnelDownstreamPayload(f->node, l, estBytes(l, "X", 1));
     if (queue_second_reply)
         tunnelDownstreamPayload(f->node, l, estBytes(l, "Y", 1));
@@ -227,7 +227,7 @@ static void replyDuringEst(est_fixture_t *f, line_t *l)
     twfRequire(lineRunnableEventCount(target) == before + 1 && f->down_len == 0 && ! ls->response_sent,
                "reply reached VlessServer before the Est receiver returned");
     tunnelDownstreamEst(f->node, target);
-    tunnelUpstreamResume(f->node, l);
+    tunnelReleaseInput(f->prev, l, false);
 }
 
 static void testReplyDuringEst(bool udp)
@@ -254,10 +254,10 @@ static void testTcpResponseDrainsThroughPause(bool second_reply)
     est_fixture_t      f;
     vlessserver_user_t user;
     setupVless(&f, &user);
-    f.next->fnPauseU      = observeReplyPause;
-    f.next->fnResumeU     = observeReplyResume;
-    f.prev->fnPauseD      = observeReplyPause;
-    f.prev->fnResumeD     = observeReplyResume;
+    est_backend_blocked = observeReplyPause;
+    est_backend_ready   = observeReplyResume;
+    static twf_flow_probe_t source;
+    twfProbeFlow(&source, f.prev, f.line, true, observeReplyPause, observeReplyResume);
     queue_second_reply    = second_reply;
     reply_backend_paused  = false;
     reply_backend_resumes = 0;
@@ -265,27 +265,27 @@ static void testTcpResponseDrainsThroughPause(bool second_reply)
     twfRequire(tunnelIsEnabledForLine(f.node, f.line), "VlessServer turned transparent before its response header");
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelUpstreamPause(f.node, f.line);
-        tunnelDownstreamPause(f.node, f.line);
+        tunnelHoldPressure(f.prev, f.line, false);
+        tunnelHoldPressure(f.next, f.line, true);
     }
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelUpstreamResume(f.node, f.line);
-        tunnelDownstreamResume(f.node, f.line);
+        tunnelReleaseInput(f.prev, f.line, false);
+        tunnelReleaseInput(f.next, f.line, true);
     }
-    twfRequire(f.pause_count == 4 && reply_backend_resumes == 4,
-               "VlessServer suppressed repeated TCP Pause or Resume before handoff");
+    twfRequire(f.pause_count == 2 && reply_backend_resumes == 2,
+               "duplicate TCP holds or releases changed permission twice before handoff");
     f.on_est  = queuePausedReplyFromEst;
     f.on_down = pauseFromFirstDrainedReply;
     tunnelDownstreamEst(f.node, f.line);
     const uint8_t expected[] = {0, 0, 'X', 'Y'};
     twfRequire(f.down_len == sizeof(expected) - ! second_reply && memoryCompare(f.down, expected, f.down_len) == 0 &&
-                   reply_backend_paused && reply_backend_resumes == 4,
+                   reply_backend_paused && reply_backend_resumes == 2,
                "VlessServer response ordering waited for Resume or overrode nested Pause");
     twfRequire(tunnelIsTransparentForLine(f.node, f.line), "VlessServer retained settled response state during Pause");
     twfRequireLineStateZeroed(f.line, f.node, "VlessServer retained state after handoff");
-    tunnelUpstreamResume(f.node, f.line);
-    twfRequire(! reply_backend_paused && reply_backend_resumes == 5,
+    tunnelReleaseInput(f.prev, f.line, false);
+    twfRequire(! reply_backend_paused && reply_backend_resumes == 3,
                "transparent VlessServer did not forward the later receiver Resume");
     closeFixture(&f);
 }
@@ -312,11 +312,13 @@ static void testCloseDuringEst(void)
 static void finishBackendFromEst(est_fixture_t *f, line_t *l)
 {
     discard l;
-    tunnelDownstreamPause(f->next, backendLine(f));
+    tunnelDownstreamEst(f->next, backendLine(f));
 }
 
-static void retireWithInput(tunnel_t *t, line_t *line)
+static void retireWithInput(tunnel_t *t, line_t *line, sbuf_t *trigger)
 {
+    lineReuseBuffer(line, trigger);
+    t->fnPayloadU    = estPayload;
     est_fixture_t *f = estContext(t);
     tunnelPrevDownstreamPayload(t, line, estBytes(line, "X", 1));
     for (unsigned i = 0; i < 130; ++i)
@@ -335,9 +337,8 @@ static void testRetiringBackend(void)
     sendRequest(&f, &user, true);
     line_t *old = backendLine(&f);
     lineRef(old);
-    f.next->fnResumeU = retireWithInput;
-    tunnelUpstreamResume(f.next, old);
-    f.next->fnResumeU        = estFlow;
+    f.next->fnPayloadU = retireWithInput;
+    tunnelUpstreamPayload(f.next, old, estBytes(old, "", 0));
     vlessserver_lstate_t *ls = lineGetState(f.line, f.node);
     twfRequire(ls->waiting_for_remote && ls->udp_remote_line == old && f.init_count == 1 && f.up_len == 1 &&
                    bufferreaderLength(&ls->reader) == 3,
@@ -380,7 +381,7 @@ static void testBackendFinishDuringEst(void)
 
 static void submitOversizedResponse(est_fixture_t *f, line_t *l, sbuf_t *buf)
 {
-    bool                          oversized_charge = sbufGetQueueCharge(buf) > kLineQueueLimit;
+    const bool oversized_charge          = sbufGetQueueCharge(buf) > kLinePayloadLimit - tunnelQueuedEventSize();
     const tunnel_payload_result_t result = tunnelSubmitPayload(f->next, l, false, buf, NULL, NULL);
     if (f->on_est)
         twfRequire(result == (oversized_charge ? kTunnelPayloadRefused : kTunnelPayloadQueued) &&
@@ -392,7 +393,7 @@ static void submitOversizedResponse(est_fixture_t *f, line_t *l, sbuf_t *buf)
 
 static void overflowResponseBytes(est_fixture_t *f, line_t *l)
 {
-    tunnelUpstreamPause(f->node, l);
+    tunnelHoldPressure(f->prev, l, false);
     sbuf_t *large = bufferpoolGetBestFit(lineGetBufferPool(l), kVlessServerMaxPendingBytes + 1, 16);
     sbufSetLength(large, kVlessServerMaxPendingBytes + 1);
     submitOversizedResponse(f, l, large);
@@ -429,7 +430,7 @@ static void testResponseLimit(est_inject_fn inject, bool queued)
     estFixtureDestroy(&f);
 }
 
-static void closeOnReplayedPause(tunnel_t *t, line_t *l)
+static void closeOnInheritedHold(tunnel_t *t, line_t *l)
 {
     est_fixture_t *f = estContext(t);
     ++f->pause_count;
@@ -443,7 +444,7 @@ static void verifyStartup(est_fixture_t *f, line_t *line)
                    dest->port == 443 && dest->proto_tcp && addresscontextIsIpv4(dest) && ! f->up_len &&
                    ! f->pause_count,
                "TCP branch entered before identity and destination were complete");
-    tunnelUpstreamPause(f->node, line);
+    tunnelHoldPressure(f->prev, line, false);
     applicationInput(f, 'B');
 }
 
@@ -454,8 +455,8 @@ static void testCanceledStartupPressure(void)
     vlessserver_user_t user;
     setupVless(&f, &user);
     f.on_init = verifyStartup;
-    tunnelNextUpstreamPause(f.prev, f.line);
-    tunnelNextUpstreamResume(f.prev, f.line);
+    tunnelHoldPressure(f.prev, f.line, false);
+    tunnelReleaseInput(f.prev, f.line, false);
     twfRequire(! f.init_count && ! f.pause_count, "pending pressure opened a branch");
     sendRequest(&f, &user, false);
     twfRequire(f.init_count == 1 && f.pause_count == 1 && f.up_len == 2 && memoryEqual(f.up, "AB", 2),
@@ -470,17 +471,16 @@ static void testPauseBeforeBranchInit(bool udp, bool close)
     setupVless(&f, &user);
     f.on_init = initEst;
     if (close)
-        f.next->fnPauseU = closeOnReplayedPause;
-    tunnelUpstreamPause(f.node, f.line);
+        est_backend_blocked = closeOnInheritedHold;
+    tunnelHoldPressure(f.prev, f.line, false);
     twfRequire(f.pause_count == 0, "VlessServer sent Pause before backend Init");
     sendRequest(&f, &user, udp);
-    twfRequire(f.pause_count == 1 && f.est_count == 1,
-               "VlessServer did not replay stored receiver Pause after exact backend Init");
+    twfRequire(f.pause_count == 1 && f.est_count == 1, "VlessServer backend did not inherit receiver pressure at Init");
     if (close && udp)
     {
         twfRequire(lineIsAlive(f.line) && backendLine(&f) == f.line && f.up_len == 0 && f.down_len == 0,
                    "UDP backend loss before first payload stranded the owner or delivered rejected bytes");
-        f.next->fnPauseU = estPause;
+        est_backend_blocked = estPause;
         applicationInput(&f, 'B');
         twfRequire(f.init_count == 2 && f.pause_count == 2 && f.est_count == 1 && f.up_len == 1 && f.up[0] == 'B',
                    "replacement UDP backend lost receiver pressure or repeated Est");
@@ -489,8 +489,8 @@ static void testPauseBeforeBranchInit(bool udp, bool close)
     else if (close)
     {
         twfRequire(! lineIsAlive(f.line) && f.up_len == 0 && f.down_len == 0,
-                   "VlessServer continued initial input after replayed Pause closed the backend");
-        twfRequireLineStateZeroed(f.line, f.node, "VlessServer retained state after Pause replay close");
+                   "VlessServer continued initial input after the held backend closed");
+        twfRequireLineStateZeroed(f.line, f.node, "VlessServer retained state after the held backend closed");
         estFixtureDestroy(&f);
     }
     else
@@ -510,7 +510,7 @@ static void testPauseBeforeBranchInit(bool udp, bool close)
                            memoryCompare(f.up, "AB", 2) == 0,
                        "VlessServer recreated backend lost Pause, input, or client Est identity");
         }
-        tunnelUpstreamResume(f.node, f.line);
+        tunnelReleaseInput(f.prev, f.line, false);
         twfRequire(f.down_len == 0, "VlessServer Resume emitted a standalone response header");
         tunnelDownstreamPayload(f.node, backendLine(&f), estBytes(f.line, "X", 1));
         const uint8_t expected_tcp[] = {0, 0, 'X'};

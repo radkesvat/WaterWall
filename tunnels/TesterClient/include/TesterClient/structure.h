@@ -69,8 +69,7 @@ typedef struct testerclient_tstate_s
 
 typedef struct testerclient_lstate_s
 {
-    tunnel_feedback_wait_t feedback;
-    buffer_stream_t        read_stream;
+    buffer_stream_t read_stream;
 
     uint8_t  request_tx_index;
     uint8_t  response_rx_index;
@@ -81,7 +80,7 @@ typedef struct testerclient_lstate_s
 
     bool terminal_failure;
     bool request_ready;
-    bool request_paused;
+    bool packet_paused;
     bool request_send_scheduled;
     bool request_complete;
     bool response_complete;
@@ -131,6 +130,8 @@ bool     testerclientVerifyChunk(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t ch
                                  testerclient_direction_e direction, uint32_t *bad_offset, uint8_t *expected,
                                  uint8_t *actual);
 void     testerclientRequestSendTask(tunnel_t *t, line_t *l);
+void     testerclientOnProduce(tunnel_t *t, line_t *l);
+void     testerclientBurstSettled(tunnel_t *t, line_t *l);
 void     testerclientWatchdogTask(tunnel_t *t, line_t *l);
 void     testerclientCloseCompletedStreamTask(tunnel_t *t, line_t *l);
 /* Returns false after a scheduling refusal has settled the request. */

@@ -1,5 +1,6 @@
 #include "net/tunnel_dispatch.h"
 #include "structure.h"
+#include "tunnel_flow_advanced.h"
 
 #include "loggers/network_logger.h"
 
@@ -9,13 +10,11 @@ static void streamtopacketsPauseReader(tunnel_t *t, line_t *l, line_t *packet_li
 {
     // WW snapshots a datagram's carrier route. A separate packet route
     // must be captured in the parser FIFO before the next peer arrives.
-    if (! lineHasPacketRoute(packet_line) && ! tunnelInputBlocked(t, l, true))
-        tunnelBlockUpstreamPayload(t, l);
-    if (! input->paused)
-    {
-        input->paused = true;
-        tunnelPrevDownstreamPause(t, l);
-    }
+    if (! lineHasPacketRoute(packet_line))
+        tunnelHoldUpstreamInput(t, l);
+    else if (! input->paused)
+        tunnelHoldPressure(t, l, true);
+    input->paused = true;
 }
 
 static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_line, streamtopackets_lstate_t *ls)
@@ -36,8 +35,7 @@ static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
         // A sealed return leaves any selected writes for cleanup. Waiting for
         // them here would pin the reads ahead of Finish and prevent cleanup.
         const bool reply = ping && ! tunnelOutputSealed(t, l, false);
-        if (resumed && reply &&
-            streamtopacketsWaitForWrite(t, l, &ls->writer.pong, streamtopacketsContinueInput, input))
+        if (resumed && reply && streamtopacketsWaitForWrite(t, l))
             return;
         input->ready = NULL;
         if (! resumed && ! ping && ! streamtopacketsValidatePacket(ts->packet_validation_level, packet, "upstream"))
@@ -54,8 +52,8 @@ static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
             lineReuseBuffer(l, packet);
             bufferstreamEmpty(&ls->read_stream);
             ipv4streamInputReset(input);
-            if (tunnelInputBlocked(t, l, true))
-                tunnelUnblockUpstreamPayload(t, l);
+            if (tunnelInputGated(t, l, true))
+                tunnelHoldPressure(t, l, true);
             return;
         }
 
@@ -80,15 +78,15 @@ static void streamtopacketsDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
 
     if (! input->draining)
     {
-        if (tunnelInputBlocked(t, l, true))
-            tunnelUnblockUpstreamPayload(t, l);
+        if (tunnelInputGated(t, l, true))
+            tunnelHoldPressure(t, l, true);
         if (! input->paused || streamtopacketsPublishedGeneration(ts) != ls->source_generation)
             return;
         // A final packet can queue another read on this carrier.
         if (tunnelDispatchCanStartBatch(l) && tunnelDispatchCanStartBatch(packet_line))
         {
             input->paused = false;
-            tunnelPrevDownstreamResume(t, l);
+            tunnelReleaseUpstreamInput(t, l);
             return;
         }
     }
@@ -114,6 +112,22 @@ static void streamtopacketsContinueInput(void *userdata)
     // exits immediately and cancels any future input continuation.
     line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
     streamtopacketsDrainInput(t, l, packet_line, lineGetState(l, t));
+}
+
+void streamtopacketsProgress(tunnel_t *t, line_t *l)
+{
+    if (tunnelNotified(t, l, false, kNotifyPressure))
+        streamtopacketsSyncSelection(t, l);
+    if (! tunnelNotified(t, l, false, kNotifyGateOpen | kNotifyDelivery))
+        return;
+
+    // Selected returns and the reader's Pong share one carrier. Let
+    // earlier returns go first and recheck the gate before the Pong.
+    streamtopackets_lstate_t *ls = lineGetState(l, t);
+    if (bufferqueueGetEntryCount(&ls->writer.pending) && ! wloopDeferPending(&ls->writer.wake))
+        streamtopacketsDrainSelectedWrites(&ls->writer);
+    if (ls->read_input.ready && ! wloopDeferPending(&ls->read_input.wake))
+        streamtopacketsContinueInput(&ls->read_input);
 }
 
 void streamtopacketsTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)

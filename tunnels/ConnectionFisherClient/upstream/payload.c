@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_flow_advanced.h"
 
 #include "loggers/network_logger.h"
 
@@ -13,7 +14,8 @@ void connectionfisherclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t 
         lineReuseBuffer(l, buf);
         return;
     }
-    if (ls->selected_child != NULL && ! ls->pause_sent_to_prev)
+    if (ls->selected_child != NULL && ! tunnelInputReleasing(t, l, true) &&
+        ! tunnelConsumerPaused(t, ls->selected_child, true))
     {
         if (tunnelSubmitPayload(t, ls->selected_child, true, buf, NULL, NULL) == kTunnelPayloadRefused)
             tunnelFailLine(t, l);
@@ -54,7 +56,7 @@ void connectionfisherclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t 
         tunnelFailLine(t, l);
         return;
     }
-    connectionfisherclientPauseMain(t, l);
+    tunnelHoldUpstreamInput(t, l);
     if (ls->selected_child != NULL)
         connectionfisherclientScheduleUploadDrain(lineGetState(ls->selected_child, t));
 }

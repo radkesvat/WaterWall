@@ -215,17 +215,16 @@ tunnel_t *testerserverTunnelCreate(node_t *node)
     }
 
     t->onLineCleanup = testerserverCleanup;
-    t->fnInitU    = &testerserverTunnelUpstreamInit;
-    t->fnFinishU  = &testerserverTunnelUpstreamFinish;
-    t->fnPayloadU = &testerserverTunnelUpstreamPayload;
-    t->fnPauseU   = &testerserverTunnelUpstreamPause;
-    t->fnResumeU  = &testerserverTunnelUpstreamResume;
-    t->fnInitD    = &testerserverTunnelDownstreamInit;
-    t->fnEstD     = &testerserverTunnelDownstreamEst;
-    t->fnFinishD  = &testerserverTunnelDownstreamFinish;
-    t->fnPayloadD = &testerserverTunnelDownstreamPayload;
-    t->fnPauseD   = &testerserverTunnelDownstreamPause;
-    t->fnResumeD  = &testerserverTunnelDownstreamResume;
+    t->onProtocolProgress = testerserverPacketSettled;
+    t->fnInitU         = &testerserverTunnelUpstreamInit;
+    t->fnFinishU       = &testerserverTunnelUpstreamFinish;
+    t->fnPayloadU      = &testerserverTunnelUpstreamPayload;
+    t->fnInitD         = &testerserverTunnelDownstreamInit;
+    t->fnEstD          = &testerserverTunnelDownstreamEst;
+    t->fnFinishD       = &testerserverTunnelDownstreamFinish;
+    t->fnPayloadD      = &testerserverTunnelDownstreamPayload;
+    t->fnPacketPauseD  = &testerserverTunnelDownstreamPause;
+    t->fnPacketResumeD = &testerserverTunnelDownstreamResume;
 
     t->onPrepare    = &testerserverTunnelOnPrepair;
     t->onWorkerStop = &testerserverTunnelOnWorkerStop;
@@ -240,6 +239,15 @@ tunnel_t *testerserverTunnelCreate(node_t *node)
 
     getBoolFromJsonObjectOrDefault(&ts->packet_mode, settings, "packet-mode", false);
     node->layer_group = ts->packet_mode ? kNodeLayer3 : kNodeLayer4;
+    if (ts->packet_mode)
+    {
+        t->fnPacketPauseU  = &testerserverTunnelUpstreamPause;
+        t->fnPacketResumeU = &testerserverTunnelUpstreamResume;
+    }
+    else
+    {
+        t->onRetryDownstream = testerserverOnProduce;
+    }
     getBoolFromJsonObjectOrDefault(&ts->packet_stateless, settings, "packet-stateless", false);
     getBoolFromJsonObjectOrDefault(&ts->packet_init_on_start, settings, "packet-init-on-start", false);
     getBoolFromJsonObjectOrDefault(&ts->streaming_response, settings, "streaming-response", false);

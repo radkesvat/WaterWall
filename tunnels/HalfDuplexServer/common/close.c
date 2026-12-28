@@ -188,12 +188,13 @@ void halfduplexserverCloseGroup(tunnel_t *actor, line_t *main, line_t *finished,
     if (download)
     {
         lineRef(download);
+        tunnelCancelNotify(down, download, false, kNotifyPressure);
         detachTransport(down, download);
     }
     ls->upload_line = ls->download_line = NULL;
     ls->upload_tunnel = ls->download_tunnel = NULL;
     ls->state                               = kCsServiceFinishPending;
-    tunnelCancelFeedback(&ls->startup_feedback);
+    tunnelCancelNotify(owner, main, true, kNotifyPressure | kNotifyDelivery | kNotifyWritable);
     if (wloopDeferPending(&ls->close_deferred))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->close_deferred);
     closeDrainEnd(&ls->close_drain);
@@ -252,7 +253,6 @@ void halfduplexserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_co
     halfduplexserver_worker_t *worker = &ts->workers[wid];
     for (halfduplexserver_lstate_t *ls = worker->services; ls != NULL; ls = ls->next_service)
     {
-        tunnelCancelFeedback(&ls->startup_feedback);
         discard wloopDeferCancel(getWorkerLoop(wid), &ls->close_deferred);
         closeDrainCancelTimer(&ls->close_drain);
     }

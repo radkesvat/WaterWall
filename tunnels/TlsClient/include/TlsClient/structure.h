@@ -2,7 +2,6 @@
 
 #include "TlsRecordShapingCommon/record_shaping.h"
 #include "interface.h"
-#include "tunnel_startup.h"
 #include "wwapi.h"
 
 #include <openssl/bio.h>
@@ -49,13 +48,11 @@ typedef struct tlsclient_lstate_s
     SSL                            *ssl;
     BIO                            *rbio;
     BIO                            *wbio;
-    tunnel_startup_t                startup;
     buffer_stream_t                 takeover_stream;
     tlsrecordshaping_output_queue_t shaping_output;
     tlsrecordshaping_state_t        shaping_state;
     wtimer_t                       *shaping_output_timer;
     wloop_deferred_t                output_wake;
-    tunnel_feedback_wait_t          direct_ready;
     tlsclient_takeover_phase_t      takeover_phase;
     // Reality binds the visible ClientHello, including when ECH hides a different inner random.
     uint8_t                         outer_client_random[SSL3_RANDOM_SIZE];
@@ -71,8 +68,6 @@ typedef struct tlsclient_lstate_s
     bool shaping_timer_failure_logged;
     bool shaping_metadata_error;
     bool verbose;
-    bool next_paused;
-    bool read_paused;
 } tlsclient_lstate_t;
 
 enum
@@ -134,13 +129,10 @@ WW_EXPORT bool                              tlsclientTunnelCompleteTakeover(tunn
 void tlsclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void tlsclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void tlsclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void tlsclientYieldOutput(tlsclient_lstate_t *ls);
 
-void tlsclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void tlsclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
-void tlsclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void tlsclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void tlsclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
+void                                    tlsclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+extern const tunnel_payload_admission_t tlsclientPlaintextAdmission;
+void                                    tlsclientWireReady(tunnel_t *t, line_t *l);
 
 typedef enum tlsclient_handshake_result_e
 {

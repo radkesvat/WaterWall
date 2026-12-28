@@ -12,6 +12,7 @@
  */
 
 #include "WireGuardClient/structure.h"
+#include "tunnel_flow_advanced.h"
 
 #include "../support/c/fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
@@ -748,7 +749,7 @@ static void runPauseBurstWorkload(bench_env_t *env, const char *name, uint32_t c
         resetCapture(&env->capture, 0, batch_packets, packet_len, true);
 
         testWorkerBindWID(0);
-        tunnelPrevDownstreamPause(env->carrier_sink, env->state->carrier);
+        tunnelHoldPressure(env->carrier_sink, env->state->carrier, true);
         const uint64_t pause_ns = benchNowNs();
 
         uint32_t disp_drops_in_cycle = 0;
@@ -788,7 +789,7 @@ static void runPauseBurstWorkload(bench_env_t *env, const char *name, uint32_t c
         }
 
         const uint64_t resume_ns = benchNowNs();
-        tunnelPrevDownstreamResume(env->carrier_sink, env->state->carrier);
+        tunnelReleaseUpstreamInput(env->carrier_sink, env->state->carrier);
         pumpWorker(env, 0);
 
         const uint64_t deadline_ns = resume_ns + (uint64_t) kBenchDrainTimeoutMs * UINT64_C(1000000);

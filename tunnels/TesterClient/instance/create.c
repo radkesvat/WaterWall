@@ -315,17 +315,16 @@ tunnel_t *testerclientTunnelCreate(node_t *node)
     }
 
     t->onLineCleanup = testerclientCleanup;
-    t->fnInitU    = &testerclientTunnelUpstreamInit;
-    t->fnFinishU  = &testerclientTunnelUpstreamFinish;
-    t->fnPayloadU = &testerclientTunnelUpstreamPayload;
-    t->fnPauseU   = &testerclientTunnelUpstreamPause;
-    t->fnResumeU  = &testerclientTunnelUpstreamResume;
-    t->fnInitD    = &testerclientTunnelDownstreamInit;
-    t->fnEstD     = &testerclientTunnelDownstreamEst;
-    t->fnFinishD  = &testerclientTunnelDownstreamFinish;
-    t->fnPayloadD = &testerclientTunnelDownstreamPayload;
-    t->fnPauseD   = &testerclientTunnelDownstreamPause;
-    t->fnResumeD  = &testerclientTunnelDownstreamResume;
+    t->onProtocolProgress = testerclientBurstSettled;
+    t->fnInitU         = &testerclientTunnelUpstreamInit;
+    t->fnFinishU       = &testerclientTunnelUpstreamFinish;
+    t->fnPayloadU      = &testerclientTunnelUpstreamPayload;
+    t->fnPacketPauseU  = &testerclientTunnelUpstreamPause;
+    t->fnPacketResumeU = &testerclientTunnelUpstreamResume;
+    t->fnInitD         = &testerclientTunnelDownstreamInit;
+    t->fnEstD          = &testerclientTunnelDownstreamEst;
+    t->fnFinishD       = &testerclientTunnelDownstreamFinish;
+    t->fnPayloadD      = &testerclientTunnelDownstreamPayload;
 
     t->onPrepare    = &testerclientTunnelOnPrepair;
     t->onWorkerStop = &testerclientTunnelOnWorkerStop;
@@ -344,11 +343,14 @@ tunnel_t *testerclientTunnelCreate(node_t *node)
     node->layer_group = ts->packet_mode ? kNodeLayer3 : kNodeLayer4;
     if (ts->packet_mode)
     {
+        t->fnPacketPauseD  = &testerclientTunnelDownstreamPause;
+        t->fnPacketResumeD = &testerclientTunnelDownstreamResume;
         node->flags |= kNodeFlagHandlesPacketHeadInit;
         t->fnInitU = testerclientStartLine;
     }
     else
     {
+        t->onRetryUpstream = testerclientOnProduce;
         t->onStart = testerclientTunnelOnStart;
     }
     getBoolFromJsonObjectOrDefault(&ts->packet_stateless, settings, "packet-stateless", false);

@@ -2,6 +2,7 @@
 
 #include "ReverseClient/reverseclient_activation.h"
 #include "ReverseClient/reverseclient_handshake.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef struct reverseclient_pair_s reverseclient_pair_t;
@@ -47,8 +48,6 @@ typedef struct reverseclient_activation_s
     uint8_t                     header[kReverseActivationHeaderSize];
     uint8_t                     header_length;
     bool                        dispatching;
-    bool                        source_held;
-    bool                        destination_paused;
 } reverseclient_activation_t;
 
 struct reverseclient_pair_s
@@ -57,7 +56,6 @@ struct reverseclient_pair_s
     reverseclient_pair_t  *prev;
     local_idle_item_t     *idle_handle;
     wloop_deferred_t       wake;
-    tunnel_feedback_wait_t delivery;
     close_drain_t          drain;
     unsigned               refs;
     bool                   closing;
@@ -68,9 +66,6 @@ struct reverseclient_pair_s
     reverseclient_activation_t      activation;
     reverseclient_pair_phase_e      phase;
     bool                            handshake_submitted : 1;
-    bool                            destination_init_sent : 1;
-    bool                            pending_destination_pause : 1;
-    bool                            destination_read_paused : 1;
 };
 
 // Until activation, this pair submits exactly one upstream payload to
@@ -126,10 +121,9 @@ void reverseclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void reverseclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void reverseclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void reverseclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void reverseclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void reverseclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void reverseclientLinestateInitialize(reverseclient_lstate_t *ls, reverseclient_pair_t *pair);
+void reverseclientProgress(tunnel_t *t, line_t *line);
 void reverseclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void reverseclientLinestateDestroy(reverseclient_lstate_t *ls);
 
@@ -137,7 +131,7 @@ void   reverseclientQueueInitialRefill(tunnel_t *t, wid_t wid);
 void   reverseclientRefill(tunnel_t *t, wid_t wid);
 void   reverseclientOpenPair(tunnel_t *t, wid_t wid);
 void   reverseclientScheduleWake(reverseclient_pair_t *pair);
-void   reverseclientTrySendHandshake(reverseclient_pair_t *pair);
+void   reverseclientWriteHandshake(tunnel_t *t, line_t *transport);
 void   reverseclientReceiveActivation(reverseclient_pair_t *pair, sbuf_t *buf);
 void   reverseclientMarkActive(reverseclient_pair_t *pair);
 void   reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_origin_e origin);

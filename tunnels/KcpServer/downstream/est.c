@@ -9,6 +9,7 @@ void kcpserverTunnelDownstreamEst(tunnel_t *t, line_t *l)
     if (! ls->session->service_est_delivered)
     {
         ls->session->service_est_delivered = true;
-        kcpserverRelayToCarrier(ls->carrier, tunnelPrevDownstreamEst);
+        if (ls->carrier->active)
+            tunnelPrevDownstreamEst(t, ls->carrier->line);
     }
 }

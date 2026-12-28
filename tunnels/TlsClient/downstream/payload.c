@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_progress.h"
 
 enum tlsclient_read_result_e
 {

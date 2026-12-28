@@ -1,5 +1,7 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
 
 static bool bodyRange(const hpc_lstate_t *ls, size_t n)
 {
@@ -128,10 +130,8 @@ void httpproxyclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *b)
             if (ts->connect)
             {
                 hpcReleaseResponseStorage(ls);
-                if (! tunnelStartupOpen(&ls->startup, false))
-                    goto close;
-                if (ls->read_paused && tunnelCanSend(t, l, false))
-                    tunnelNextUpstreamPause(t, l);
+                tunnelRequireControlInput(t, l, false, false);
+                tunnelStartupOpen(t, l, false);
             }
             else if (ls->body.kind == kHpsBodyDone)
                 goto close;

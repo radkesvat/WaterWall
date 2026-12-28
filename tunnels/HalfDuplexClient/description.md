@@ -210,12 +210,11 @@ The temporary upload FIFO holds input during child pressure or replay. It
 allows up to 2 MiB of logical bytes and 8 MiB of queue charge. While the
 download intro is blocked, the entire first queued upload still counts
 toward both limits. Later input waits behind the first upload.
-An unsent upload waits while its transport remains paused.
+The client keeps each queued upload until its transport is writable.
 Replay waits for delivery and pressure feedback between writes.
 The application resumes only after both children release pressure and older
-input has drained. While the path stays open, application read `Pause` and
-`Resume` reach download in order after `Init`, including repeats. Closing
-an edge cancels queued pressure on that edge. Ready data skips the upload
+input has drained. The application’s current read hold controls the download
+source. Closing an edge removes its hold. Ready data skips the upload
 FIFO and queues on the receiving line. The client maps data, pressure and closure
 between the borrowed main line and its owned children.
 
@@ -227,7 +226,7 @@ aborts setup while the application is active.
 When the application finishes after both child Inits have been submitted, the client detaches the
 borrowed main line. If upload data remains, the client publishes any pending
 intros with their shared pair ID and drains admitted bytes in order, observing
-each transport's Pause. It releases the application's download read hold, then
+each transport's readiness. It releases the application's download read hold, then
 finishes upload and keeps download available for peer completion. An early
 download Finish after delivery of its intro leaves the upload drain running.
 The two transports share a 30-second drain deadline measured from submission

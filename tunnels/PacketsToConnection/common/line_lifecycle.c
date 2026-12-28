@@ -152,9 +152,9 @@ bool ptcRequiredControlRefusedLocked(ptc_lstate_t *ls, const char *operation)
  * caller must tell lwIP that the PCB was aborted. */
 bool ptcScheduleTcpControlLocked(ptc_lstate_t *ls, LineTaskFnNoBuf task, const char *operation)
 {
-    if (ls->feedback_credit.retry_write != NULL)
+    if (ls->receive_credit.retry_write != NULL)
     {
-        wwLwipBridgeWakeWriter(&ls->feedback_credit, ls->tunnel, ls->line);
+        wwLwipBridgeWakeWriter(&ls->receive_credit, ls->tunnel, ls->line);
         return false;
     }
     if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))

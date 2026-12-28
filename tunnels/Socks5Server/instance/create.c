@@ -188,15 +188,11 @@ tunnel_t *socks5serverTunnelCreate(node_t *node)
     t->fnEstU     = &socks5serverTunnelUpstreamEst;
     t->fnFinishU  = &socks5serverTunnelUpstreamFinish;
     t->fnPayloadU = &socks5serverTunnelUpstreamPayload;
-    t->fnPauseU   = &socks5serverTunnelUpstreamPause;
-    t->fnResumeU  = &socks5serverTunnelUpstreamResume;
 
     t->fnInitD    = &socks5serverTunnelDownstreamInit;
     t->fnEstD     = &socks5serverTunnelDownstreamEst;
     t->fnFinishD  = &socks5serverTunnelDownstreamFinish;
     t->fnPayloadD = &socks5serverTunnelDownstreamPayload;
-    t->fnPauseD   = &socks5serverTunnelDownstreamPause;
-    t->fnResumeD  = &socks5serverTunnelDownstreamResume;
 
     t->onPrepare = &socks5serverTunnelOnPrepare;
 

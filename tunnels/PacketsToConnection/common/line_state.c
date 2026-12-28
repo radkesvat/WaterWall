@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-/* UDP allocates its ingress queue only while feedback is outstanding. */
+/* UDP allocates its ingress queue only while waiting for delivery. */
 void ptcLinestateInitialize(ptc_lstate_t *ls, tunnel_t *t, line_t *l, ptc_line_kind_t kind, void *pcb)
 {
     lineRef(l);
@@ -85,8 +85,8 @@ void ptcLinestateDestroy(ptc_lstate_t *ls)
     line_t        *l    = ls->line;
     buffer_pool_t *pool = getWorkerBufferPool(wid);
 
-    udpIngressDrop(&ls->udp_ingress, l);
-    wwLwipBridgeCancelCredit(&ls->feedback_credit, ls->line);
+    udpIngressDrop(&ls->udp_ingress, l, ls->tunnel);
+    wwLwipBridgeCancelCredit(&ls->receive_credit, ls->line);
     ptcCancelUdpIdleTimer(ls);
     ptcOwnedLineUnregister(ls);
 

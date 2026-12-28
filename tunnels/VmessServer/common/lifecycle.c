@@ -1,3 +1,4 @@
+#include "../../Internals/paired_pressure.h"
 #include "auth.h"
 #include "internal.h"
 
@@ -27,6 +28,7 @@ static line_t *detachBackend(vmessserver_lstate_t *backend)
     if (backend->line_kind == kVmessServerLineKindTcpService)
     {
         assert(client->tcp_service_line == backend->line);
+        pairedPressureStop(backend->tunnel, wire, backend->line);
         client->tcp_service_line = NULL;
         client->next_finished    = true;
     }
@@ -40,12 +42,14 @@ static line_t *detachBackend(vmessserver_lstate_t *backend)
             --client->udp_destination_count;
         }
         else
+        {
             client->udp_remote_line = NULL;
+            tunnelCancelNotify(backend->tunnel, wire, false, kNotifyPressure);
+        }
         if (backend->backend_paused)
         {
             assert(client->paused_backends);
             --client->paused_backends;
-            client->udp_backend_paused = client->paused_backends != 0;
         }
     }
     backend->client_line          = NULL;
@@ -53,23 +57,11 @@ static line_t *detachBackend(vmessserver_lstate_t *backend)
     return wire;
 }
 
-static void memberRetired(void *userdata)
-{
-    vmessserver_lstate_t *client = userdata;
-    if (client->next_finished)
-    {
-        vmessserverFinishResponse(client->tunnel, client->line);
-        return;
-    }
-    vmessserverUpdateUdpSourcePause(client->tunnel, client->line);
-    if (client->input_bytes)
-        vmessserverProcessInput(client->tunnel, client->line);
-}
-
 static void releaseBackend(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
     vmessserver_lstate_t *backend = lineGetState(line, t);
     const bool            tcp     = backend->line_kind == kVmessServerLineKindTcpService;
+    const bool            backend_was_paused = backend->backend_paused;
     line_t               *wire    = detachBackend(backend);
     vmessserverUnregisterBackend(backend);
     vmessserverLinestateDestroy(backend);
@@ -79,7 +71,12 @@ static void releaseBackend(tunnel_t *t, line_t *line, line_cleanup_reason_t reas
     /* Only the wire owns the response suffix, EOF and record counters.
      * Start its deadline at service loss. A failed stream owes no EOF.
      * Loss of one UDP backend is local to that exact association. */
-    if (lineCanStartWork(wire, t))
+    if (tcp && tunnelFinishIsDeferred(t, wire))
+    {
+        // The retiring service can no longer accept the wire's final input.
+        tunnelFailLine(t, wire);
+    }
+    else if (lineCanStartWork(wire, t))
     {
         vmessserver_lstate_t *client = lineGetState(wire, t);
         const bool            wake_reader = client->waiting_for_remote == line;
@@ -87,12 +84,11 @@ static void releaseBackend(tunnel_t *t, line_t *line, line_cleanup_reason_t reas
             client->waiting_for_remote = NULL;
         if (tcp && reason == kLineCleanupAbort)
             tunnelFailLine(t, wire);
-        else if (tcp || wake_reader || client->udp_backend_paused != client->udp_source_pause_sent)
+        else if (tcp || wake_reader || (backend_was_paused && ! client->paused_backends))
         {
             if (tcp)
                 tunnelCloseSide(t, wire, true);
-            if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(wire))) &&
-                ! tunnelDecide(t, wire, false, kTunnelDecisionReady, tcp, &client->member_ready, memberRetired, client))
+            if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(wire))) && ! tunnelRequestTurn(t, wire, false, tcp))
                 tunnelFailLine(t, wire);
         }
     }

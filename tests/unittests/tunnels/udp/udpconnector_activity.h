@@ -1,5 +1,34 @@
 #pragma once
+#include "fixtures/payload_gate.h"
 #include "udp_activity.h"
+
+static void testPausedConnectorReadAtDeadline(void)
+{
+    twfSetCase("a paused UDP reply checks its own line deadline before the next sweep");
+    test_fixture_t f;
+    setupFixtureMode(&f, kUdpConnectorBalanceModeConnection);
+    activitySetup();
+    line_t                *line  = createAndInitLineIpv4(&f, "127.0.0.1", 20001);
+    line_t                *peer  = createAndInitLineIpv4(&f, "127.0.0.1", 20002);
+    udpconnector_lstate_t *ls    = lineGetState(line, f.connector);
+    udpconnector_lstate_t *other = lineGetState(peer, f.connector);
+    twfRequire(ls->fixed_binding->socket == other->fixed_binding->socket, "expected a shared UDP socket");
+    wio_t *io = ls->fixed_binding->socket->io;
+    wioSetPeerAddr(io, &ls->peer_addr.sa, sockaddrLen(&ls->peer_addr));
+    queueHeldClose(f.prev, f.connector, line, false);
+    wloopEnterOperation();
+    twfSetTimeMS(line->close_deadline_ms);
+    udpconnectorOnSocketRecvFrom(io, makeDatagram(&f, ""));
+    twfRequire(line->aborting && ! f.payload_calls, "paused UDP reply missed the closing deadline");
+    twfSetTimeMS(0);
+    wloopLeaveOperation(f.env.loop);
+    twfReleaseObservedLine(line);
+    twfRequire(lineCanStartWork(peer, f.connector) && other->fixed_binding->socket->io == io && wioIsOpened(io),
+               "expiry retired the shared UDP socket");
+    closeFixtureLine(f.prev, peer);
+    twfRequireNoLeakedBuffers();
+    teardownFixture(&f);
+}
 
 static void testConnectorActivity(void)
 {
@@ -35,9 +64,9 @@ static void testConnectorActivity(void)
                "empty send missed the correct peer");
 
     wioSetPeerAddr(io, &la->peer_addr.sa, sockaddrLen(&la->peer_addr));
-    tunnelNextUpstreamPause(f.prev, a);
+    tunnelHoldDownstreamInput(f.prev, a);
     udpconnectorOnSocketRecvFrom(io, makeDatagram(&f, ""));
-    tunnelNextUpstreamResume(f.prev, a);
+    tunnelReleaseDownstreamInput(f.prev, a);
     twfRequire(! f.payload_calls && la->idle_handle->expire_at_ms == initial,
                "paused input counted as accepted UDP activity");
     localidletableTestSetNowMS(table, initial);
@@ -51,7 +80,8 @@ static void testConnectorActivity(void)
     twfRequire(f.payload_calls == 1 && f.last_payload_line == b && f.last_payload_len == 0 &&
                    lb->idle_handle->expire_at_ms == initial + kUdpKeepExpireTime,
                "empty accepted reply missed its deadline");
-    tunnelBlockDownstreamPayload(f.prev, b);
+    twf_payload_gate_t gate = {0};
+    twfParkPayload(&gate, f.prev, b, false);
     udpconnectorOnSocketRecvFrom(io, makeDatagram(&f, "park"));
     localidletableTestSetNowMS(table, lb->idle_handle->expire_at_ms);
     localidletableTestRunExpiry(table);

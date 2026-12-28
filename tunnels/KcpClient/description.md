@@ -294,23 +294,19 @@ KCP keeps pending replies for a paused reader. When the reader closes,
 KCP discards replies still inside the protocol so ACKs can release the last
 write. Earlier bytes queued at the TCP adapter can still drain.
 
-The client combines its local KCP backlog pressure with carrier pressure before
-notifying the previous application stream. The application remains paused while
-either reason is active. Carrier Pause/Resume notifications, including repeats,
-are relayed only when the local KCP hold is absent. Local pressure transitions
-notify the application only while the carrier is not paused; neither reason can
-release the other's hold. Application-side Pause/Resume controls reads on the
-carrier. After local Finish or peer CLOSE starts closing and detaches the
-application, the client releases that application's hold so the live carrier
-can receive ACKs during the drain.
+The client pauses the application producer while either the local KCP
+backlog or the carrier is under pressure. It checks both conditions
+before allowing new reads. In the other direction, a paused application
+reader holds carrier reads. When local Finish or peer CLOSE detaches
+the application, the client releases its hold so the carrier can receive
+ACKs during the drain.
 
 After admitting the complete input and settling KCP packet output, the node
 compares queued and unacknowledged KCP segments with `kcp-send-buffer-limit`.
 Crossing above the threshold sets the local hold; falling below it clears that
 hold, and equality preserves its state. When the setting is `0`, the threshold
 is derived from the current KCP windows. ACK-only input can clear the local hold
-without another outgoing packet. The client records pressure before sending the
-notification and stops sending notifications after application Finish.
+without another outgoing packet.
 
 The setting remains a soft segment-count threshold, not a hard memory or
 admission limit. Ready KCP data, acknowledgements, retransmissions and due pings

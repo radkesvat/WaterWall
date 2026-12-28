@@ -18,8 +18,6 @@ bool udpconnectorLinestateInitialize(udpconnector_lstate_t *ls, tunnel_t *t, lin
         .packet_destinations_count        = 0,
         .packet_initial_destination_index = 0,
         .established                      = false,
-        .read_paused                      = false,
-        .queue_pause_sent                 = false,
         .route_destination_pinned         = false,
     };
 
@@ -91,7 +89,6 @@ void udpconnectorReleasePacketState(udpconnector_lstate_t *ls)
         abortProgramNow(1);
     }
 
-    tunnelCancelFeedback(&ls->write_feedback);
     udpconnectorCancelPacketDnsRequests(ls);
     udpconnectorPacketDestinationCachesDestroy(ls);
     bufferbudgetAssertEmpty(&ls->write_budget);

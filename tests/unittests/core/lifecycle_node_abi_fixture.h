@@ -20,7 +20,10 @@ typedef struct lifecycle_node_fixture_snapshot_s
     size_t                      tunnel_state_offset;
     size_t                      line_state_offset;
     unsigned int                normal_inits, normal_finishes, normal_cleanups, abort_cleanups;
-    unsigned int                packet_pauses, packet_finishes;
+    unsigned int                producer_wakes;
+    unsigned int                protocol_wakes;
+    bool                        invalid_progress;
+    unsigned int                packet_pauses, packet_resumes, packet_finishes;
     bool                        init_admitted, finish_retiring, cleanup_retiring;
     unsigned int                count;
     unsigned int                stages[kLifecycleNodeFixtureStageCount];

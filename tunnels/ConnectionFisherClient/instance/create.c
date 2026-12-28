@@ -33,16 +33,13 @@ tunnel_t *connectionfisherclientTunnelCreate(node_t *node)
     connectionfisherclient_tstate_t *ts = tunnelGetState(t);
 
     t->onLineCleanup   = connectionfisherclientCleanup;
+    t->onProtocolProgress = connectionfisherclientProgress;
     t->fnInitU         = &connectionfisherclientTunnelUpstreamInit;
     t->fnFinishU       = &connectionfisherclientTunnelUpstreamFinish;
     t->fnPayloadU      = &connectionfisherclientTunnelUpstreamPayload;
-    t->fnPauseU        = &connectionfisherclientTunnelUpstreamPause;
-    t->fnResumeU       = &connectionfisherclientTunnelUpstreamResume;
     t->fnEstD          = &connectionfisherclientTunnelDownstreamEst;
     t->fnFinishD       = &connectionfisherclientTunnelDownstreamFinish;
     t->fnPayloadD      = &connectionfisherclientTunnelDownstreamPayload;
-    t->fnPauseD        = &connectionfisherclientTunnelDownstreamPause;
-    t->fnResumeD       = &connectionfisherclientTunnelDownstreamResume;
     t->onWorkerQuiesce = &connectionfisherclientQuiesceDrains;
     t->onWorkerStop    = &connectionfisherclientStopDrains;
 

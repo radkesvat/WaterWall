@@ -10,19 +10,19 @@ tunnel_t *packetsplitstreamTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &packetsplitstreamTunnelUpstreamInit;
-    t->fnEstU     = &packetsplitstreamTunnelUpstreamEst;
-    t->fnFinishU  = &packetsplitstreamTunnelUpstreamFinish;
-    t->fnPayloadU = &packetsplitstreamTunnelUpstreamPayload;
-    t->fnPauseU   = &packetsplitstreamTunnelUpstreamPause;
-    t->fnResumeU  = &packetsplitstreamTunnelUpstreamResume;
+    t->fnInitU         = &packetsplitstreamTunnelUpstreamInit;
+    t->fnEstU          = &packetsplitstreamTunnelUpstreamEst;
+    t->fnFinishU       = &packetsplitstreamTunnelUpstreamFinish;
+    t->fnPayloadU      = &packetsplitstreamTunnelUpstreamPayload;
+    t->fnPacketPauseU  = &packetsplitstreamTunnelUpstreamPause;
+    t->fnPacketResumeU = &packetsplitstreamTunnelUpstreamResume;
 
     t->fnInitD   = &packetsplitstreamTunnelDownstreamInit;
     t->fnEstD    = &packetsplitstreamTunnelDownstreamEst;
     t->fnFinishD = &packetsplitstreamTunnelDownstreamFinish;
 
-    t->fnPauseD  = &packetsplitstreamTunnelDownstreamPause;
-    t->fnResumeD = &packetsplitstreamTunnelDownstreamResume;
+    t->fnPacketPauseD  = &packetsplitstreamTunnelDownstreamPause;
+    t->fnPacketResumeD = &packetsplitstreamTunnelDownstreamResume;
 
     t->onDescribe = &packetsplitstreamTunnelDescribe;
 

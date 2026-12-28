@@ -5,7 +5,6 @@
 typedef struct connectionfisherserver_lstate_s
 {
     bool            probe_received;
-    bool            pending_next_pause;
     buffer_stream_t in_stream;
 } connectionfisherserver_lstate_t;
 
@@ -23,8 +22,6 @@ WW_EXPORT api_result_t connectionfisherserverTunnelApi(tunnel_t *instance, sbuf_
 
 void connectionfisherserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void connectionfisherserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void connectionfisherserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void connectionfisherserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void connectionfisherserverLinestateInitialize(connectionfisherserver_lstate_t *ls, line_t *l);
 void connectionfisherserverLinestateDestroy(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);

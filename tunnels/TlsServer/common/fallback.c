@@ -1,32 +1,17 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 
 void tlsserverStartProtectedBranch(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
     assert(ls->handshake_completed && ! ls->protected_init_sent && ! ls->fallback_mode);
     ls->protected_init_sent = true;
     tunnelNextUpstreamInit(t, l);
-    if (ls->prev_paused && tunnelCanSend(t, l, false))
-        tlsserverPauseBackend(t, l);
-}
-
-void tlsserverTunnelDownstreamPause(tunnel_t *t, line_t *l)
-{
-    tlsserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->fallback_mode)
-        fallbackReplayPressure(&ls->fallback, t, l, true);
-    else
-        tunnelPrevDownstreamPause(t, l);
-}
-
-void tlsserverTunnelDownstreamResume(tunnel_t *t, line_t *l)
-{
-    tlsserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->fallback_mode)
-        fallbackReplayPressure(&ls->fallback, t, l, false);
-    else
-        tunnelPrevDownstreamResume(t, l);
+    /* A queued ticket parks the greeting at plaintext admission. Only
+     * actual wire pressure should also hold the service producer. */
+    if (tunnelWriteDownstream(t, l) == kTunnelFlowWaiting && tunnelConsumerPaused(t, l, false))
+        tunnelHoldDownstreamInput(t, l);
 }
 
 static bool tlsserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_result_e result)
@@ -39,7 +24,7 @@ static bool tlsserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_resu
     return result == kFallbackReplayOk;
 }
 
-static void tlsserverDelayedFallbackPayloadTask(tunnel_t *t, line_t *l)
+void tlsserverDelayedFallbackPayloadTask(tunnel_t *t, line_t *l)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
     discard             tlsserverFallbackResult(
@@ -89,8 +74,6 @@ bool tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
     if (! tunnelCanSend(t, l, true))
         return false;
     fallbackReplayMarkInitialized(&ls->fallback);
-    if (ls->prev_paused && tunnelCanSend(t, l, false))
-        tunnelNextUpstreamPause(t, l);
     return tlsserverFallbackResult(
         t, l, fallbackReplayInitDone(&ls->fallback, t, l, tlsserverDelayedFallbackPayloadTask));
 }

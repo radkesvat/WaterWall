@@ -54,13 +54,11 @@ bool socks5clientStartUdpRelayLine(tunnel_t *t, line_t *control_l, socks5client_
 
     application_ls->phase = kSocks5ClientPhaseEstablished;
     tunnelNextUpstreamInit(t, udp_l);
-    if (application_ls->prev_paused)
-        tunnelNextUpstreamPause(t, udp_l);
+    socks5clientWatchReplyPressure(application_ls);
+    socks5clientDrainDatagrams(t, application_l);
     const socks5client_tstate_t *ts = tunnelGetState(t);
     if (ts->verbose)
         LOGD("Socks5Client: SOCKS5 UDP association completed");
-    /* Wait for queued Init and pressure, never for relay Est. */
-    socks5clientDrainDatagrams(t, application_l);
     return true;
 }
 
@@ -72,12 +70,13 @@ void socks5clientStartUdpAssociation(tunnel_t *t, line_t *l, socks5client_lstate
     ls->control_line = control_l;
     tunnelNextUpstreamInit(t, control_l);
     socks5clientSendGreeting(t, control_l, control_ls);
+    socks5clientDrainDatagrams(t, l);
 }
 
 void socks5clientForwardUdpApplicationPayload(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, sbuf_t *buf)
 {
-    if (ls->phase == kSocks5ClientPhaseEstablished && ! ls->next_paused && ! wloopDeferPending(&ls->wake) &&
-        ! tunnelFeedbackPending(&ls->relay_ready) && bufferqueueGetEntryCount(&ls->pending_up) == 0 &&
+    if (ls->phase == kSocks5ClientPhaseEstablished && ! socks5clientTransportsPaused(ls) &&
+        ! socks5clientReplayPending(ls) && bufferqueueGetEntryCount(&ls->pending_up) == 0 &&
         ! tunnelPayloadPending(ls->udp_line, true))
     {
         if (lineCanStartWork(ls->udp_line, t) && tunnelCanSend(t, ls->udp_line, true) &&

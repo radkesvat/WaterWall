@@ -79,10 +79,10 @@ static void setup(void)
     tunnelBind(server, next);
     prev->fnFinishD  = noop;
     prev->fnPayloadD = payload;
-    prev->fnPauseD = prev->fnResumeD = prev->fnEstD = noop;
+    prev->fnEstD                                    = noop;
     next->fnInitU                                   = initNext;
     next->fnPayloadU                                = payload;
-    next->fnFinishU = next->fnPauseU = next->fnResumeU = noop;
+    next->fnFinishU                                 = noop;
     tunnel_t *path[]                                = {prev, server, next};
     chain                                           = twfChainCreate(path, ARRAY_SIZE(path), false);
     client                                          = twfObservedLine(prev);

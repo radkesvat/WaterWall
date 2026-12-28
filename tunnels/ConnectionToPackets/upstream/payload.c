@@ -10,8 +10,8 @@ static atomic_log_rate_limiter_t ctp_admission_log;
  * path that follows would hand them to the graceful closer. Refusing first keeps
  * the limit an admission decision rather than a delivery decision.
  *
- * Delivery headroom covers input already delivered before Pause can take
- * effect. The configured budget and entry limit remain bounded admission rules.
+ * Delivery headroom covers the current payload before the gate closes.
+ * The configured budget and entry limit remain bounded admission rules.
  *
  * Returns the name of the limit that refused the payload, or NULL to admit it.
  */

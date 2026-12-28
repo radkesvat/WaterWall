@@ -135,7 +135,7 @@ disturbance's sequence and outcomes may naturally occur in runs.
 
 ### What It Does
 
-- Forwards normal line events and payload through the chain.
+- Forwards normal line events and payload through the chain. WaterWall tracks pressure independently in each direction. Only worker packet lines forward Pause and Resume.
 - Randomly closes connections at startup or mid-stream.
 - Randomly drops payload.
 - Randomly duplicates payload.

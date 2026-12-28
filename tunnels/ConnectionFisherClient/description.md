@@ -75,17 +75,17 @@ sends `Est`. Probes never wait for it, and a `FISH!` reply never generates it.
 - upstream `Init` on the original line allocates per-line bridge state and spawns the child lines
 - child lines are initialized before any buffered payload is released
 - upstream payload received before selection is queued in a normal `buffer_queue_t`
-- once a winner is selected, the independent queued-payload drain preserves FIFO and honors child transport Pause
+- once a winner is selected, the independent queued-payload drain preserves FIFO and waits for the chosen transport to accept each write
 
 The upstream application backlog allows 2 MiB of logical bytes and 8 MiB
 of queue charge. Its first retained payload blocks further uploads at
 this node and pauses the application source. Later input waits in WW.
-The selected child’s transport Pause adds a separate hold. Probes and replies
+Pressure from the selected transport also holds uploads. Probes and replies
 can still complete. Reply pressure from the application side takes effect on
 the selected carrier after its handshake.
 
 The winner drains the FIFO in ordered pieces of up to 1 MiB plus framing.
-It waits for delivery and feedback from each write, including the last one
+It checks readiness before each write and waits for delivery, including the last one
 before releasing the application source. New input joins the tail. Empty staged TCP buffers consume no entry.
 
 The first eligible candidate whose complete `FISH!` is processed wins.
@@ -118,8 +118,8 @@ The child lines created by `ConnectionFisherClient` are internal bridge lines.
 - they must never be sent to `prev`
 - the original line is valid only toward `prev`
 
-After selection, the tunnel bridges payload, `Pause`, `Resume` and `Finish`
-between the main line and the winner.
+After selection, the tunnel bridges payload and `Finish` between the
+main line and the winner. Each consumer controls the other line’s producer.
 
 ### Splice Support and Setup Retirement
 

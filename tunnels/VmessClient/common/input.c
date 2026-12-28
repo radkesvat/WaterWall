@@ -1,3 +1,4 @@
+#include "ProxyClientCommon/udp_progress.h"
 #include "internal.h"
 #include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
@@ -75,13 +76,6 @@ static int readResponse(vmessclient_lstate_t *ls)
 /* Keep the unparsed suffix and its original reservation on the
  * carrier. A later turn can use free capacity on the linked application
  * even if unrelated control traffic or replies are still queued. */
-static void resumeInput(void *userdata)
-{
-    vmessclient_lstate_t *ls = userdata;
-    if (ls->application_line && lineCanStartWork(ls->application_line, ls->tunnel))
-        vmessclientReceive(ls->tunnel, ls->line);
-}
-
 static void continueInput(void *userdata)
 {
     vmessclient_lstate_t *ls          = userdata;
@@ -92,7 +86,7 @@ static void continueInput(void *userdata)
         return;
     if (tunnelPayloadBatchShouldYield(application, false, kVmessClientUdpBurst))
     {
-        if (! tunnelContinueProducer(t, l, application, false, kVmessClientUdpBurst, &ls->input_ready, resumeInput, ls))
+        if (! tunnelNotifyCapacity(t, application, false, false, kVmessClientUdpBurst))
             vmessclientCloseLine(t, l, kVmessClientCloseInternal);
         return;
     }
@@ -198,7 +192,7 @@ void vmessclientReceive(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
     if (ls->phase == kVmessClientPhaseClosed || wloopDeferPending(&ls->input_wake) ||
-        tunnelFeedbackPending(&ls->input_ready))
+        proxyClientInputPending(t, l, ls->application_line))
         return;
     line_t *application = ls->kind == kVmessClientLineKindUdpCarrier ? ls->application_line : l;
     int     result      = ls->response_complete ? 1 : readResponse(ls);
@@ -209,4 +203,21 @@ void vmessclientReceive(tunnel_t *t, line_t *l)
     }
     else if (result > 0)
         drainRecords(t, l, application, ls);
+}
+
+void vmessclientProgress(tunnel_t *t, line_t *line)
+{
+    vmessclient_lstate_t *ls = lineGetState(line, t);
+    if (ls->carrier_line)
+    {
+        proxyClientApplicationProgress(t, line, ls->carrier_line);
+        return;
+    }
+    if (! ls->application_line)
+        return;
+    pairedPressureProgress(t, line, ls->application_line, true);
+    if (tunnelNotified(t, line, true, kNotifyPressure) && firstPayloadWindowIsDue(&ls->first_payload))
+        vmessclientSendIdleHeader(ls);
+    if (tunnelNotified(t, line, false, kNotifyTurn))
+        continueInput(ls);
 }

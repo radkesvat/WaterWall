@@ -1,31 +1,22 @@
+#include "ProxyClientCommon/udp_progress.h"
 #include "internal.h"
 #include "tunnel_dispatch.h"
-#include "tunnel_pressure.h"
 
 static void sendDueRequest(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase != kVmessClientPhaseClosed && ! ls->request_sent && firstPayloadWindowIsDue(&ls->first_payload) &&
-        ! ls->carrier_paused)
+    if (ls->phase != kVmessClientPhaseClosed && ! ls->request_sent && firstPayloadWindowIsDue(&ls->first_payload))
         vmessclientTransmit(t, l, NULL);
 }
 
-static void sendIdleHeader(void *owner)
+void vmessclientSendIdleHeader(vmessclient_lstate_t *ls)
 {
-    vmessclient_lstate_t *ls   = owner;
     line_t               *line = ls->line;
     tunnel_t             *t    = ls->tunnel;
-    if (ls->phase == kVmessClientPhaseClosed || ls->request_sent || ls->carrier_paused ||
-        (ls->kind == kVmessClientLineKindUdpCarrier && ! tunnelDispatchAdmitCallback(ls->application_line, t)))
+    if (ls->phase == kVmessClientPhaseClosed || ls->request_sent)
         return;
-    /* A pending carrier Pause has priority over an idle timer. Quiescence
-     * cancels the wake, leaving cleanup to the application owner's drain. */
-    if (tunnelPressurePending(t, line, true))
-    {
-        if (! tunnelDecide(t, line, true, kTunnelDecisionPressure, false, &ls->due_wake, sendIdleHeader, ls))
-            tunnelFailLine(t, line);
+    if (ls->kind == kVmessClientLineKindUdpCarrier && ! proxyClientIdleCarrierReady(t, line, ls->application_line))
         return;
-    }
     sendDueRequest(t, line);
 }
 
@@ -35,7 +26,7 @@ static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t
     if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
         return;
     if (event == kFirstPayloadWindowDue)
-        sendIdleHeader(owner);
+        vmessclientSendIdleHeader(ls);
     else
     {
         assert(event == kFirstPayloadWindowRearmFailed);
@@ -77,25 +68,6 @@ void vmessclientOnNextEstablished(tunnel_t *t, line_t *l, vmessclient_lstate_t *
         return;
     ls->phase = kVmessClientPhaseEstablished;
     tunnelPrevDownstreamEst(t, ls->kind == kVmessClientLineKindUdpCarrier ? ls->application_line : l);
-}
-
-void vmessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused)
-{
-    vmessclient_lstate_t *ls = lineGetState(l, t);
-    assert(ls->kind != kVmessClientLineKindUdpApplication);
-    if (ls->phase == kVmessClientPhaseClosed)
-        return;
-    if (ls->kind == kVmessClientLineKindDirect)
-    {
-        tunnelPrevDownstreamPressure(t, l, paused);
-        return;
-    }
-    if (ls->carrier_paused == paused)
-        return;
-    ls->carrier_paused = paused;
-    tunnelPrevDownstreamPressure(t, ls->application_line, paused);
-    if (! paused && lineCanStartWork(ls->application_line, t))
-        sendDueRequest(t, l);
 }
 
 /* Only application Payload supplies a body. A first-write deadline can

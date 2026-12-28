@@ -1,4 +1,6 @@
 #include "internal.h"
+#include "tunnel_flow_advanced.h"
+
 void httpproxyclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     hpc_tstate_t *ts = tunnelGetState(t);
@@ -16,7 +18,11 @@ void httpproxyclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
         return;
     }
     if (ts->connect)
-        tunnelStartupHold(&ls->startup, t, l);
+    {
+        /* The response opens the upload gate, even for a paused client. */
+        tunnelRequireControlInput(t, l, false, true);
+        tunnelStartupHold(t, l);
+    }
     tunnelNextUpstreamInit(t, l);
     if (! hpcAllowed(t, l))
         return;

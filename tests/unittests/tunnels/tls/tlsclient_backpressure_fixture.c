@@ -9,6 +9,7 @@
  * CTest: waterwall.muxserver_tlsclient_close_backpressure_unit
  */
 #include "TlsClient/structure.h"
+#include "tunnel_flow_advanced.h"
 
 #include "../mux/mux_tls_close_backpressure_fixture.h"
 
@@ -29,12 +30,12 @@ void mxbTlsClientCreate(mxb_fixture_t *fixture)
 
 void mxbTlsClientPauseWire(mxb_fixture_t *fixture)
 {
-    tunnelPrevDownstreamPause(fixture->wire, fixture->child);
+    tunnelHoldPressure(fixture->wire, fixture->child, true);
 }
 
 void mxbTlsClientResumeWire(mxb_fixture_t *fixture)
 {
-    tunnelPrevDownstreamResume(fixture->wire, fixture->child);
+    tunnelReleaseInput(fixture->wire, fixture->child, true);
 }
 
 size_t mxbTlsClientShapedBytes(const mxb_fixture_t *fixture)
@@ -45,5 +46,6 @@ size_t mxbTlsClientShapedBytes(const mxb_fixture_t *fixture)
 
 bool mxbTlsClientProducerPaused(const mxb_fixture_t *fixture)
 {
-    return ((tlsclient_lstate_t *) lineGetState(fixture->child, fixture->tls))->shaping_producer_paused;
+    return tunnelInputHeld(fixture->tls, fixture->child, true) ||
+           tunnelConsumerPaused(fixture->tls, fixture->child, true);
 }

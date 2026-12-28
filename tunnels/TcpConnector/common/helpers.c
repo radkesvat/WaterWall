@@ -39,8 +39,7 @@ void tcpconnectorOnOutBoundConnected(wio_t *upstream_io)
              SOCKADDR_STR(wioGetPeerAddr(upstream_io), peeraddrstr));
     }
 
-    tcpAdapterApplyReadPreference(lstate);
-    if (! lstate->read_paused && wioRead(upstream_io) != 0)
+    if (! tcpAdapterStartRead(lstate))
         return;
 
     // WIO has started connecting writes. A short write never delays Est.

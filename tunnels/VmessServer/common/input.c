@@ -102,9 +102,8 @@ static size_t pendingDeliveries(tunnel_t *t, const vmessserver_lstate_t *ls, lin
 
 static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls, bool resume_udp);
 
-static void continueInput(void *userdata)
+static void continueInput(vmessserver_lstate_t *ls)
 {
-    vmessserver_lstate_t *ls   = userdata;
     tunnel_t             *t    = ls->tunnel;
     line_t               *line = ls->line;
     if (! lineCanStartWork(line, t) || ls->next_finished)
@@ -113,10 +112,11 @@ static void continueInput(void *userdata)
     discard pendingDeliveries(t, ls, &waiting);
     if (waiting)
     {
-        const bool admitted =
-            ls->tcp_service_line
-                ? tunnelContinueProducer(t, line, waiting, true, kVmessServerBurst, &ls->input_ready, continueInput, ls)
-                : tunnelAfterLinkedPayload(line, waiting, true, &ls->input_ready, continueInput, ls);
+        ls->waiting_for_remote = waiting;
+        if (! tunnelDispatchAdmitCallback(waiting, t))
+            return; // Cleanup of that member wakes the surviving carrier.
+        const bool admitted = ls->tcp_service_line ? tunnelNotifyCapacity(t, waiting, true, false, kVmessServerBurst)
+                                                   : tunnelNotifyDelivery(t, waiting, true, false);
         if (! admitted)
             tunnelFailLine(t, line);
         return;
@@ -153,7 +153,8 @@ static bool drainRecords(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls, bool 
          * receiver before assigning the remainder of this resumed batch. */
         if (resume_udp && selected && tunnelPayloadPending(selected, true))
         {
-            if (! tunnelAfterLinkedPayload(l, selected, true, &ls->input_ready, continueInput, ls))
+            ls->waiting_for_remote = selected;
+            if (! tunnelNotifyDelivery(t, selected, true, false))
                 goto failed;
             return true;
         }
@@ -248,25 +249,33 @@ close:
     return false;
 }
 
-static void drainFinalInput(void *userdata);
-
-/* Finish can enter between decoder batches. Resume the closing wire's
- * parser only after earlier service writes and their reactions settle. */
+/* The service first settles earlier writes. It then wakes the closing
+ * wire after its own runnable reactions, never waiting on parked input. */
 static void awaitFinalInput(vmessserver_lstate_t *ls)
 {
-    if (! tunnelAfterLinkedPayloadFor(
-            ls->tunnel, ls->line, ls->tcp_service_line, true, true, &ls->input_ready, drainFinalInput, ls))
+    line_t *service        = ls->tcp_service_line;
+    ls->waiting_for_remote = service;
+    if (! service || ! tunnelNotifyDelivery(ls->tunnel, service, true, false))
         tunnelFailLine(ls->tunnel, ls->line);
 }
 
-static void drainFinalInput(void *userdata)
+void vmessserverResumeInput(vmessserver_lstate_t *ls)
 {
-    vmessserver_lstate_t *ls = userdata;
+    if (! tunnelFinishIsDeferred(ls->tunnel, ls->line))
+    {
+        continueInput(ls);
+        return;
+    }
     tunnel_t             *t  = ls->tunnel;
     line_t               *l = ls->line, *service = ls->tcp_service_line;
     if (! service || ! lineCanStartWork(service, t) || ! tunnelCanSend(t, service, true))
     {
         tunnelFailLine(t, l);
+        return;
+    }
+    if (tunnelDeliveryPending(service, true))
+    {
+        awaitFinalInput(ls);
         return;
     }
     if (! drainRecords(t, l, ls, false))
@@ -287,8 +296,10 @@ void vmessserverFinishInput(vmessserver_lstate_t *ls)
             tunnelFailLine(ls->tunnel, ls->line);
         return;
     }
-    tunnelCancelFeedback(&ls->input_ready);
-    tunnelCancelFeedback(&ls->response_wake);
+    if (ls->waiting_for_remote)
+        tunnelCancelNotify(ls->tunnel, ls->waiting_for_remote, true, kNotifyCapacity | kNotifyDelivery);
+    tunnelCancelNotify(ls->tunnel, ls->line, false, kNotifyGateOpen);
+    tunnelCancelDownstreamRetry(ls->tunnel, ls->line);
     if (wloopDeferPending(&ls->input_wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->input_wake);
     tunnelDeferFinish(ls->tunnel, ls->line);
@@ -301,7 +312,7 @@ void vmessserverProcessInput(tunnel_t *t, line_t *l)
 {
     vmessserver_lstate_t *ls = lineGetState(l, t);
     if (ls->phase == kVmessServerPhaseClosing || ls->next_finished || ls->waiting_for_remote ||
-        wloopDeferPending(&ls->input_wake) || tunnelFeedbackPending(&ls->input_ready))
+        wloopDeferPending(&ls->input_wake) || tunnelNotifyPending(t, l, true, kNotifyTurn | kNotifyIdle))
         return;
     if (ls->phase == kVmessServerPhaseWaitInitial && ! vmessserverHandleInitialRequest(t, l, ls))
         return;

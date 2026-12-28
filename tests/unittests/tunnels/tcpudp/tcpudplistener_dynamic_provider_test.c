@@ -8,6 +8,7 @@
 #include "UdpListener/interface.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
+#include "net/tunnel_flow_advanced.h"
 
 static void testMergedIngress(void)
 {
@@ -20,8 +21,6 @@ static void testMergedIngress(void)
     wrapper->fnEstD                = tcpudplistenerTunnelDownstreamEst;
     wrapper->fnFinishD             = tcpudplistenerTunnelDownstreamFinish;
     wrapper->fnPayloadD            = tcpudplistenerTunnelDownstreamPayload;
-    wrapper->fnPauseD              = tcpudplistenerTunnelDownstreamPause;
-    wrapper->fnResumeD             = tcpudplistenerTunnelDownstreamResume;
     tcpudplistener_tstate_t *state = tunnelGetState(wrapper);
     state->tcp_listener            = twfCreatePrevTunnel(&tcp);
     state->udp_listener            = twfCreatePrevTunnel(&udp);
@@ -45,17 +44,21 @@ static void testMergedIngress(void)
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(b), IP_PROTO_TCP);
     tunnelPrevDownstreamEst(end, b);
     tunnelPrevDownstreamEst(end, a);
-    tunnelPrevDownstreamPause(end, b);
+    tunnelHoldUpstreamInput(end, b);
+    twfRequire(tunnelConsumerPaused(state->udp_listener, b, true) &&
+                   ! tunnelConsumerPaused(state->tcp_listener, a, true),
+               "pressure crossed merged listeners after rewriting the source");
     tunnelPrevDownstreamPayload(end, a, bufferpoolGetSmallBuffer(lineGetBufferPool(a)));
     tunnelCloseFrom(end, a);
     twfReleaseObservedLine(a);
     twfRequireEqualText(tcp.seq, "epf", "TCP events were misrouted");
     twfRequire(lineCanStartWork(b, state->udp_listener), "TCP closure took down the UDP child");
-    tunnelPrevDownstreamResume(end, b);
+    tunnelReleaseUpstreamInput(end, b);
+    twfRequire(! tunnelConsumerPaused(state->udp_listener, b, true), "release missed the UDP source");
     tunnelPrevDownstreamPayload(end, b, bufferpoolGetSmallBuffer(lineGetBufferPool(b)));
     tunnelCloseFrom(state->udp_listener, b);
     twfReleaseObservedLine(b);
-    twfRequireEqualText(udp.seq, "eurp", "UDP events were misrouted");
+    twfRequireEqualText(udp.seq, "ep", "UDP events were misrouted");
     twfRequireEqualText(service.seq, "IIF", "listener finish was missed or reflected");
     twfRequireNoLeakedBuffers();
     twfChainDestroy(chain);

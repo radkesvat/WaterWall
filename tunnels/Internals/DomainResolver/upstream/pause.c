@@ -3,9 +3,9 @@
 void domainresolverTunnelUpstreamPause(tunnel_t *t, line_t *l)
 {
     domainresolver_lstate_t *ls = lineGetState(l, t);
-    ls->prev_paused             = true;
-    if (ls->phase != kDomainResolverPhaseOpen || ls->read_pause_sent)
+    ls->packet_read_paused      = true;
+    if (ls->phase != kDomainResolverPhaseOpen || ls->packet_read_pause_sent)
         return;
-    ls->read_pause_sent = true;
-    tunnelNextUpstreamPause(t, l);
+    ls->packet_read_pause_sent = true;
+    tunnelPacketNextUpstreamPause(t, l);
 }

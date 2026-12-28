@@ -16,7 +16,8 @@ static inline hps_tstate_t *hpsSettings(hps_session_t *s)
 
 void hpsDetachTimer(hps_session_t *s);
 void hpsCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
-void hpsRun(void *userdata);
+void hpsRun(hps_session_t *s);
+void hpsProgress(tunnel_t *t, line_t *l);
 void hpsSchedulePump(hps_session_t *s);
 void hpsFinish(hps_session_t *s, hps_direction_t d);
 void hpsReceive(hps_session_t *s, hps_direction_t d, sbuf_t *buf);

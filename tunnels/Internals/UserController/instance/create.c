@@ -110,15 +110,12 @@ tunnel_t *usercontrollerTunnelCreate(node_t *node)
     t->fnEstU     = &usercontrollerTunnelUpstreamEst;
     t->fnFinishU  = &usercontrollerTunnelUpstreamFinish;
     t->fnPayloadU = &usercontrollerTunnelUpstreamPayload;
-    t->fnPauseU   = &usercontrollerTunnelUpstreamPause;
-    t->fnResumeU  = &usercontrollerTunnelUpstreamResume;
+    usercontrollerBindBandwidth(t);
 
     t->fnEstD     = &usercontrollerTunnelDownstreamEst;
     t->fnInitD    = &usercontrollerTunnelDownstreamInit;
     t->fnFinishD  = &usercontrollerTunnelDownstreamFinish;
     t->fnPayloadD = &usercontrollerTunnelDownstreamPayload;
-    t->fnPauseD   = &usercontrollerTunnelDownstreamPause;
-    t->fnResumeD  = &usercontrollerTunnelDownstreamResume;
 
     t->onPrepare        = &usercontrollerTunnelOnPrepair;
     t->onStart          = &usercontrollerTunnelOnStart;

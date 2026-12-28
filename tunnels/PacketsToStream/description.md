@@ -224,32 +224,32 @@ point correct packets are read again. No input pattern can crash the node, read 
 - a head that looks like a valid IPv4 header is trusted for its declared size only
 - forward progress of at least one byte is guaranteed on every step
 
-#### Pause and resume behavior
+#### Flow control
 
-This node owns the stream-facing line and maps it to a separate worker packet line. It keeps endpoint flow control
-and cannot permanently bypass itself: IPv4 parsing, line-identity mapping and line recreation remain necessary.
-Repeated Pause or Resume is idempotent; Pause notifications are not counted holds.
+`PacketsToStream` owns the stream line and maps it to a separate worker
+packet line. It stays in the path to parse IPv4 packets and replace a
+closed carrier. The bridge checks the carrier's current upload pressure.
+If the consumer is still paused when the worker handles the change, the
+bridge sends `Pause` to the packet source. It sends `Resume` on the packet
+line only after the carrier is ready and earlier work on both lines settles.
+A short hold that clears before the check leaves the packet source running.
 
-When the downstream side pauses the stream-facing line, `PacketsToStream` marks the packet-facing side paused and
-propagates pause back to the previous packet-side node.
-
-While paused, if the previous node ignores backpressure:
-
-- incoming packet payload is dropped instead of buffered
-
-A Resume releases packet forwarding once feedback on the stream and packet
-lines settles. An intervening Pause keeps the producer held.
+The bridge also pauses the packet source when queued uploads on the
+normal carrier reach 1 MiB of data or half the effective Payload storage
+limit (4,064 KiB by default). Queued WW controls use a separate allowance.
+The source resumes once the carrier drains and the consumer is ready.
+Packets arriving while paused are dropped.
 
 A sealed carrier cannot take new packets or heartbeats. Finish and Abort
 both detach the old carrier, cancel pending parser work and schedule a
 replacement while the worker accepts new work. The packet line stays live.
 After creating a live, unpaused stream line, the node sends Resume to the packet
 source. This releases pressure left by an earlier stream without waiting
-for another packet or Est. A Pause during the new line's Init keeps the source
+for another packet or Est. A hold that persists through Init keeps the source
 paused. Any packet or heartbeat that triggered creation is settled before this Resume can release more input.
 
-Sensitive-mode heartbeat Ping still sends while paused; Pause does not suspend the Pong deadline or reopen ordinary
-packet forwarding.
+Sensitive-mode Ping can still cross an advisory hold. The Pong deadline
+continues to run, and the heartbeat cannot reopen ordinary packet forwarding.
 
 #### Finish and line recreation
 

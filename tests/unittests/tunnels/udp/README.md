@@ -1,7 +1,7 @@
 # UDP socket association coverage
 
 The [UdpConnector socket-pool fixture](udpconnector_socket_pool_test.c) covers
-queue publication before Pause and an exact shared packet DNS capacity
+queue publication before a producer hold and an exact shared packet DNS capacity
 ceiling with empty datagrams. Its binding table and real socket peers also cover
 collision, worker/instance isolation, late replies, retirement and packet-mode
 multi-destination ownership. The source lists the exact CTest selection.
@@ -9,9 +9,9 @@ multi-destination ownership. The source lists the exact CTest selection.
 The [feedback fixture](../../../support/c/fixtures/protocols/adapter_feedback.h)
 can leave a known number of runnable lines across the next custom-event wake. Receive two
 datagrams before Est feedback, then change the live route. Check the original
-route and sender for each delivered datagram, or complete disposal on Pause,
-Finish or socket loss. Pause followed by Resume must still discard earlier
-input. A DNS completion must preserve its own pressure if a queued datagram
+route and sender for each delivered datagram, or complete disposal on an
+active hold, Finish or socket loss. A hold that clears before the next
+receive or private delivery must preserve the queued datagrams. A DNS completion must preserve its own pressure if a queued datagram
 opens another lookup. A terminal write detaches every binding on the shared
 socket before returning. Abort a blocked line with no remaining writer.
 Other lines can close in order. Both UDP fixtures check that the descriptor slot

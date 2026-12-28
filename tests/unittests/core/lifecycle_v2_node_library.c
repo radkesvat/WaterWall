@@ -81,10 +81,38 @@ static void fixtureInit(tunnel_t *t, line_t *line)
     snapshot.init_admitted     = lineTunnelIsAttached(line, t) && lineCanStartWork(line, t);
 }
 
-static void fixturePause(tunnel_t *t, line_t *line)
+static void fixturePacketPause(tunnel_t *t, line_t *line)
 {
-    if (line->is_packet_line && lineCanStartWork(line, t))
-        ++snapshot.packet_pauses;
+    if (! line->is_packet_line || ! lineCanStartWork(line, t))
+        snapshot.invalid_progress = true;
+    ++snapshot.packet_pauses;
+}
+
+static void fixturePacketResume(tunnel_t *t, line_t *line)
+{
+    if (! line->is_packet_line || ! lineCanStartWork(line, t))
+        snapshot.invalid_progress = true;
+    ++snapshot.packet_resumes;
+}
+
+static bool fixtureActiveSlot(tunnel_t *t, line_t *line)
+{
+    return ! line->is_packet_line && lineCanStartWork(line, t) &&
+           (uintptr_t) lineGetState(line, t) - (uintptr_t) line == snapshot.line_state_offset;
+}
+
+static void fixtureProduce(tunnel_t *t, line_t *line)
+{
+    if (! fixtureActiveSlot(t, line))
+        snapshot.invalid_progress = true;
+    ++snapshot.producer_wakes;
+}
+
+static void fixtureProtocolProgress(tunnel_t *t, line_t *line)
+{
+    if (! fixtureActiveSlot(t, line))
+        snapshot.invalid_progress = true;
+    ++snapshot.protocol_wakes;
 }
 
 static bool fixtureRetiring(tunnel_t *t, line_t *line)
@@ -193,10 +221,10 @@ static tunnel_t *fixtureCreate(node_t *node)
     t->fnEstD           = fixtureFlow;
     t->fnFinishU        = fixtureFinish;
     t->fnFinishD        = fixtureFlow;
-    t->fnPauseU         = fixturePause;
-    t->fnPauseD         = fixtureFlow;
-    t->fnResumeU        = fixtureFlow;
-    t->fnResumeD        = fixtureFlow;
+    t->fnPacketPauseU   = fixturePacketPause;
+    t->fnPacketPauseD   = fixtureFlow;
+    t->fnPacketResumeU  = fixturePacketResume;
+    t->fnPacketResumeD  = fixtureFlow;
     t->onPrepare        = fixtureStatus;
     t->onStart          = fixtureStatus;
     t->onQuiesceRequest = fixtureQuiesceRequest;
@@ -206,6 +234,11 @@ static tunnel_t *fixtureCreate(node_t *node)
     t->onStop           = fixtureStop;
     t->onDestroy        = fixtureDestroy;
     t->node             = node;
+
+    // Upstream pressure controls this terminal's downstream producer.
+    // Worker packet lines retain the explicit upstream handlers.
+    t->onRetryDownstream = fixtureProduce;
+    t->onProtocolProgress = fixtureProtocolProgress;
     return t;
 }
 

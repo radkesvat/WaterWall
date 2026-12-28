@@ -1,3 +1,4 @@
+#include "tunnel_flow_advanced.h"
 /*
  * Covers: EncryptionClient/Server retain explicit direction and borrowed-line lifetime.
  * Setup: real pooled line, worker pool and AEAD. A receiving endpoint requests local
@@ -39,8 +40,6 @@ static twf_worker_env_t env;
 static tunnel_t        *prev, *encryption, *next;
 static bool             encoding, close_on_output;
 static unsigned         outputs, finishes;
-static unsigned         pauses;
-static unsigned         resumes;
 static sbuf_t          *reentrant_input;
 static uint32_t         expected_length;
 static uint8_t          datagram_bytes[kEncryptionHardMaxFramePayload + 1];
@@ -87,20 +86,6 @@ static void capture(tunnel_t *t, line_t *line, sbuf_t *buffer)
         closeFromOutput(t, line);
 }
 
-static void capturePause(tunnel_t *t, line_t *line)
-{
-    discard t;
-    discard line;
-    ++pauses;
-}
-
-static void captureResume(tunnel_t *t, line_t *line)
-{
-    discard t;
-    discard line;
-    ++resumes;
-}
-
 static void captureDatagram(tunnel_t *t, line_t *line, sbuf_t *buffer)
 {
     const bool expect_upstream = encoding ? ENCODE_UPSTREAM : ! ENCODE_UPSTREAM;
@@ -124,10 +109,7 @@ static void captureDatagram(tunnel_t *t, line_t *line, sbuf_t *buffer)
     {
         sbuf_t *nested  = reentrant_input;
         reentrant_input = NULL;
-        if (expect_upstream)
-            tunnelPrevDownstreamPause(t, line);
-        else
-            tunnelNextUpstreamPause(t, line);
+        tunnelHoldPressure(t, line, expect_upstream);
 
         if (encoding)
             encodePayload(encryption, line, nested);
@@ -563,16 +545,19 @@ static void testDatagramReentry(bool encode)
 {
     twfSetCase("Encryption preserves datagram delivery through reentrant Pause, input and Finish");
     encoding = encode;
-    outputs = finishes = pauses = resumes = 0;
+    outputs = finishes          = 0;
     line_t *line                = newLine(0, kAddressContextTransportUdp);
     reentrant_input             = makeDatagram(19, ! encode);
     deliverDatagram(line, 19);
-    twfRequire(outputs == 2 && pauses == 1 && lineIsAlive(line), "reentrant datagram duplicated, lost or paused");
+    twfRequire(outputs == 2 && tunnelConsumerPaused(encryption, line, encode ? ENCODE_UPSTREAM : ! ENCODE_UPSTREAM) &&
+                   lineIsAlive(line),
+               "reentrant datagram duplicated, lost or paused");
 
     outputs         = 0;
     close_on_output = true;
     deliverDatagram(line, 7);
-    twfRequire(resumes == 1, "closing the paused edge did not release its producer exactly once");
+    twfRequire(! tunnelConsumerPaused(encryption, line, encode ? ENCODE_UPSTREAM : ! ENCODE_UPSTREAM),
+               "closing the paused edge did not release its producer");
     endClosed(line);
     close_on_output = false;
 }
@@ -646,13 +631,9 @@ int main(void)
     tunnelBind(encryption, next);
     prev->fnPayloadD        = capture;
     prev->fnFinishD         = ownerFinish;
-    prev->fnPauseD          = capturePause;
-    prev->fnResumeD         = captureResume;
     next->fnInitU           = tailInit;
     next->fnPayloadU        = capture;
     next->fnFinishU         = tailFinish;
-    next->fnPauseU          = capturePause;
-    next->fnResumeU         = captureResume;
     encryption_tstate_t *ts = tunnelGetState(encryption);
     ts->algorithm           = kEncryptionAlgorithmChaCha20Poly1305;
     ts->max_frame_payload   = 16;

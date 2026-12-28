@@ -9,12 +9,7 @@
  */
 void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls, buffer_pool_t *pool)
 {
-    *ls = (streamtopackets_lstate_t) {.read_stream       = bufferstreamCreate(pool, 0),
-                                      .line_id           = 0,
-                                      .source_generation = 0,
-                                      .tracked           = false,
-                                      .active            = false,
-                                      .write_paused      = false};
+    *ls = (streamtopackets_lstate_t) {.read_stream = bufferstreamCreate(pool, 0)};
     ipv4streamInputInit(&ls->read_input);
     bufferbudgetInit(&ls->writer.budget,
                      (buffer_budget_cost_t) {kStreamToPacketsWriteBytes, kStreamToPacketsWriteCharge});
@@ -24,8 +19,6 @@ void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls, buffer_poo
 
 void streamtopacketsLinestateDestroy(streamtopackets_lstate_t *ls)
 {
-    tunnelCancelFeedback(&ls->writer.writable);
-    tunnelCancelFeedback(&ls->writer.pong);
     if (wloopDeferPending(&ls->writer.wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->writer.wake);
     bufferqueueDestroy(&ls->writer.pending);

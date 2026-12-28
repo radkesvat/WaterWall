@@ -41,7 +41,7 @@ static inline line_t *lineCheckout(wid_t current, generic_pool_t **pools, wid_t 
     };
 
     // Install both self-references only after the allocation has its final address.
-    l->default_budget.limits = (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = kLineQueueLimit};
+    l->default_budget.limits = (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = kLinePayloadLimit};
     for (unsigned up = 0; up < 2; ++up)
     {
         l->directions[up].budget  = &l->default_budget;
@@ -394,6 +394,10 @@ static inline bool lineIsFallback(const line_t *line)
     return line->fallback_mode;
 }
 
+/* Ask the listener on this normal line to notice idle EOF during a
+ * read hold. Use this setter even if reading has already stopped. */
+void lineSetWatchEOFWhilePaused(line_t *line, bool watch);
+
 /* A fallback connector records confirmed peer write shutdown. A tunnel
  * mapping that path may propagate the observation to a companion line
  * or clear it when retiring the fallback branch. */
@@ -702,7 +706,7 @@ int lineResolveDomainOnResolverFamilyAsync(line_t *const line, dns_resolver_t *r
  * The helper releases its temporary reference before returning. If it returns
  * false, the callback destroyed the line and callers must touch neither the
  * line nor its destroyed line state. A true result proves only logical life.
- * Queued feedback waits for the enclosing event callback and its batch.
+ * Queued replies waits for the enclosing event callback and its batch.
  * Participation, protocol phase, membership and pending sibling associations may still
  * have changed. Remove a local validity check only if every reachable retirement
  * of that exact state also kills this exact line before the callback returns.
@@ -729,7 +733,7 @@ static inline bool lineCallWithRef(line_t *const line, LineTaskFnNoBuf task, tun
  * The helper releases its temporary reference before returning. If it returns
  * false, the callback destroyed the line and callers must touch neither the
  * line nor its destroyed line state. A true result proves only logical life.
- * Queued feedback waits for the enclosing event callback and its batch.
+ * Queued replies waits for the enclosing event callback and its batch.
  * Participation, protocol phase, membership and pending sibling associations may still
  * have changed. Remove a local validity check only if every reachable retirement
  * of that exact state also kills this exact line before the callback returns.

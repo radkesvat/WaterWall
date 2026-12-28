@@ -107,9 +107,6 @@ typedef struct speedtestclient_tstate_s
 
 typedef struct speedtestclient_lstate_s
 {
-    tunnel_feedback_wait_t  feedback;
-    tunnel_t               *tunnel;
-    line_t                 *line;
     splice_stream_t        *recv_stream;
     speedtest_data_t        data;
     uint32_t                stream_id;
@@ -137,7 +134,6 @@ typedef struct speedtestclient_lstate_s
     bool                    hello_sent;
     bool                    retry_scheduled;
     bool                    ack_received;
-    bool                    send_paused;
     bool                    send_scheduled;
     bool                    report_scheduled;
     bool                    sender_finished;
@@ -158,14 +154,12 @@ void speedtestclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycl
 void speedtestclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void speedtestclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void speedtestclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void speedtestclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void speedtestclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void speedtestclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void speedtestclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void speedtestclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void speedtestclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void speedtestclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
+void speedtestclientOnProduce(tunnel_t *t, line_t *l);
+void speedtestclientProgress(tunnel_t *t, line_t *l);
 
 void speedtestclientLinestateInitialize(speedtestclient_lstate_t *ls, tunnel_t *t, line_t *l, uint32_t stream_id);
 void speedtestclientLinestateDestroy(speedtestclient_lstate_t *ls);

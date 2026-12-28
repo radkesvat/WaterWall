@@ -3,22 +3,20 @@
 #include "wwapi.h"
 
 #include "net/tunnel_dispatch.h"
+#include "net/tunnel_flow_advanced.h"
+#include "net/tunnel_progress.h"
 #include "session_output_result.h"
 
-/* A native session owns its datagrams and decoded records until handoff.
- * The two destinations are independent. The worker inventory owns the wake
- * records and cancels them before releasing either session or slot. */
+/* Staged datagrams and decoded records belong to the native session until
+ * handoff. The two outputs can block independently. A KCP server carrier
+ * can serve several sessions and has only one slot for their notifications. */
 typedef struct session_output_s
 {
-    tunnel_feedback_wait_t handoff[2];
-    tunnel_feedback_wait_t resume_reads;
-    tunnel_feedback_wait_t reader_gone;
-    wloop_deferred_t       continuation;
-    tunnel_t              *owner;
-    void (*run)(void *);
-    void *session;
-    bool  client;
-    bool  consumer_wait;
+    wloop_deferred_t continuation;
+    tunnel_t        *owner;
+    bool             client, shared_carrier;
+    bool             release_producer, release_reads;
+    bool             waiting_wire, waiting_plain;
 } session_output_t;
 
 enum
@@ -26,31 +24,65 @@ enum
     kSessionOutputQuantum = 64
 };
 
-/* A timer or carrier ACK can wake a session while application Finish
- * waits behind a blocked write. Check both links once on entry. Before
- * service creation and after application detach only the carrier remains. */
 static inline bool sessionAdmitDrive(tunnel_t *owner, line_t *carrier, line_t *application)
 {
     return tunnelDispatchAdmitCallback(carrier, owner) &&
            (application == NULL || tunnelDispatchAdmitCallback(application, owner));
 }
 
-static inline void sessionOutputCancel(session_output_t *output)
+/* A replay or a native ACK can sample a level before its next notification.
+ * Requesting pressure again moves the baseline to the level we act on. */
+static inline bool sessionOutputLevel(tunnel_t *owner, line_t *line, bool upstream)
 {
-    tunnelCancelFeedback(&output->handoff[false]);
-    tunnelCancelFeedback(&output->handoff[true]);
-    tunnelCancelFeedback(&output->resume_reads);
-    tunnelCancelFeedback(&output->reader_gone);
+    if (! tunnelCanSend(owner, line, upstream))
+        return false;
+    const bool armed = tunnelNotifyPressure(owner, line, upstream, false);
+    return armed && tunnelConsumerPaused(owner, line, upstream);
+}
+
+static inline bool sessionCarrierPaused(session_output_t *output, line_t *carrier)
+{
+    tunnel_t *owner = output->owner;
+    // Refresh all siblings if a new service samples an unreported level.
+    if (output->shared_carrier && tunnelPressureChanged(owner, carrier, false))
+    {
+        const bool armed = tunnelRequestTurn(owner, carrier, false, false);
+        discard    armed;
+    }
+    return sessionOutputLevel(owner, carrier, output->client);
+}
+
+static inline void sessionLinkCarrier(session_output_t *output, line_t *carrier, line_t *application)
+{
+    if (sessionCarrierPaused(output, carrier))
+        tunnelHoldPressure(output->owner, application, output->client);
+}
+
+static inline void sessionCancelMember(tunnel_t *owner, line_t *line)
+{
+    if (! line)
+        return;
+    const unsigned flags = kNotifyPressure | kNotifyDelivery | kNotifyTurn | kNotifyIdle | kNotifyReaderGone |
+                           kNotifyInit | kNotifyWritable;
+    tunnelCancelNotify(owner, line, true, flags);
+    tunnelCancelNotify(owner, line, false, flags);
+}
+
+static inline void sessionOutputCancel(session_output_t *output, line_t *carrier, line_t *application)
+{
+    sessionCancelMember(output->owner, application);
+    if (! output->shared_carrier)
+        sessionCancelMember(output->owner, carrier);
+    output->release_producer = output->release_reads = false;
+    output->waiting_plain = output->waiting_wire = false;
     if (wloopDeferPending(&output->continuation))
         discard wloopDeferCancel(output->continuation.loop, &output->continuation);
 }
 
-/* Only after detachment. No transport can take more writes or reopen
- * the gate. Cancel its queued input without committing those handoffs.
- * The application still receives earlier replies in the other direction. */
+/* No transport can take more writes. Remove the gate's parked input before
+ * requesting close. The application still receives earlier replies. */
 static inline void sessionCloseDetachedApplication(tunnel_t *owner, line_t *application, bool client)
 {
-    // At an independent teardown root the discard can run a parked Finish.
     lineRef(application);
     tunnelDiscardInput(owner, application, client);
     if (lineCanStartWork(application, owner))
@@ -58,153 +90,257 @@ static inline void sessionCloseDetachedApplication(tunnel_t *owner, line_t *appl
     lineUnref(application);
 }
 
-/* Local session backlog stops application input even if a carrier
- * signal already holds the producer. Keep the datagram reader open for
- * acknowledgements. A relayed carrier Pause alone needs no local gate. */
-static inline void sessionGateProducer(tunnel_t *owner, line_t *application, bool client, bool blocked)
+/* A pending source release waits for runnable input on the source, then
+ * for earlier handoffs and their replies on the destination. Never include
+ * the source's parked input: it can depend on this very release. */
+static inline bool sessionDeliverySettled(tunnel_t *owner, line_t *source, line_t *destination, bool upstream)
 {
-    if (! application || ! lineCanStartWork(application, owner) ||
-        tunnelInputBlocked(owner, application, client) == blocked)
-        return;
-    if (client)
-        (blocked ? tunnelBlockUpstreamPayload : tunnelUnblockUpstreamPayload)(owner, application);
+    bool armed;
+    if (tunnelDispatchHasRunnableEntries(source))
+        armed = tunnelNotifyIdle(owner, source, upstream, false);
+    else if (tunnelDeliveryPending(destination, upstream))
+        armed = tunnelNotifyDelivery(owner, destination, upstream, false);
     else
-        (blocked ? tunnelBlockDownstreamPayload : tunnelUnblockDownstreamPayload)(owner, application);
+        return true;
+    discard armed; // Stop and retirement own remaining work.
+    return false;
 }
 
-static inline bool sessionOutputCanResume(session_output_t *output, line_t *carrier, line_t *application)
+/* Local pressure gates uploads. A carrier hold alone leaves in-flight
+ * writes eligible. ACK input is on the other line and remains open. */
+static inline void sessionUpdateProducer(session_output_t *output, line_t *carrier, line_t *application,
+                                         bool local_hold)
 {
-    tunnel_t *owner = output->owner;
-    return carrier && application && lineCanStartWork(carrier, owner) && lineCanStartWork(application, owner) &&
-           tunnelCanSend(owner, carrier, output->client) && tunnelCanSend(owner, application, ! output->client);
+    tunnel_t  *owner = output->owner;
+    const bool up    = output->client;
+    if (! application || ! carrier || ! lineCanStartWork(application, owner))
+        return;
+    output->release_producer = false;
+    if (local_hold)
+    {
+        tunnelHoldInput(owner, application, up);
+        return;
+    }
+    // Even after the producer seals its edge, earlier writes must drain.
+    if (! tunnelCanSend(owner, application, ! up))
+    {
+        tunnelReleaseInput(owner, application, up);
+        return;
+    }
+    const bool carrier_hold = sessionCarrierPaused(output, carrier);
+    if (carrier_hold || tunnelInputHeld(owner, application, up))
+        tunnelHoldPressure(owner, application, up);
+    if (! carrier_hold)
+    {
+        output->release_producer = true;
+        const bool armed         = tunnelRequestTurn(owner, application, up, false);
+        discard    armed;
+    }
 }
 
-/* A departing application can leave accepted writes behind our own
- * send gate. Its local pressure withdrawal must let carrier ACKs in
- * before Finish can reach the session. With no such suffix the normal
- * detach path releases the read hold. Never restart that producer. */
+static inline bool sessionRecheckProducer(session_output_t *output, line_t *line, line_t *carrier, line_t *application)
+{
+    if (! output->release_producer ||
+        ! tunnelNotified(output->owner, line, output->client, kNotifyTurn | kNotifyDelivery | kNotifyIdle) ||
+        ! sessionDeliverySettled(output->owner, application, carrier, output->client))
+        return false;
+    output->release_producer = false;
+    return tunnelCanSend(output->owner, carrier, output->client) &&
+           tunnelCanSend(output->owner, application, ! output->client) && ! sessionCarrierPaused(output, carrier);
+}
+
+/* The reader can depart behind a parked reply while the last uploads
+ * still need ACKs. Reader loss and delivery can wake either receive job. */
+static inline void sessionWatchReader(session_output_t *output, line_t *application)
+{
+    const bool armed = tunnelNotifyReaderGone(output->owner, application, ! output->client, false);
+    discard    armed;
+}
+
+static inline void sessionOutputAllowReads(session_output_t *output, line_t *application)
+{
+    output->release_reads = true;
+    sessionWatchReader(output, application);
+    const bool armed = tunnelRequestTurn(output->owner, application, ! output->client, false);
+    discard    armed;
+}
+
 static inline bool sessionCanResumeCarrier(tunnel_t *owner, line_t *carrier, line_t *application, bool client)
 {
     if (! carrier || ! application || ! lineCanStartWork(carrier, owner) || ! tunnelCanSend(owner, carrier, client))
         return false;
     const bool open = tunnelCanSend(owner, application, ! client);
-    return lineCanStartWork(application, owner) && (open || tunnelReceiverPayloadPending(owner, application, client));
+    return lineCanStartWork(application, owner) && (open || tunnelReceiverPayloadPending(owner, application, client) ||
+                                                    tunnelPayloadPending(application, ! client));
 }
 
-static inline void sessionOutputAllowReads(session_output_t *output, line_t *carrier, line_t *application,
-                                           void (*run)(void *), void *user)
+static inline bool sessionRecheckReads(session_output_t *output, line_t *line, line_t *carrier, line_t *application)
 {
-    const bool waiting =
-        tunnelAfterLinkedPayload(carrier, application, ! output->client, &output->resume_reads, run, user);
-    discard waiting;
+    if (! output->release_reads ||
+        ! tunnelNotified(
+            output->owner, line, ! output->client, kNotifyTurn | kNotifyIdle | kNotifyDelivery | kNotifyReaderGone))
+        return false;
+    tunnel_t  *t    = output->owner;
+    const bool up   = ! output->client;
+    const bool gone = tunnelStreamReaderGone(t, application, up);
+    if (! gone && ! sessionDeliverySettled(t, carrier, application, up))
+        return false;
+    output->release_reads = false;
+    if (! output->waiting_plain)
+        tunnelCancelNotify(t, application, up, kNotifyReaderGone);
+    return gone || ! sessionOutputLevel(t, application, up);
 }
 
-/* The protocol limits each record to one ordinary pool buffer. An empty
- * direction always fits one, including routing metadata for a datagram.
- * Pending work is tried again after delivery and its feedback, never by
- * polling. A terminal batch has only this call and keeps no wake. */
+/* ENet and GNS pair one carrier with one application. KCP services
+ * instead contribute individual holds to a shared carrier. */
+static inline void sessionReadLevel(session_output_t *output, line_t *carrier, line_t *application, bool *read_hold)
+{
+    const bool up = ! output->client;
+    if (sessionOutputLevel(output->owner, application, up))
+    {
+        output->release_reads = false;
+        *read_hold            = true;
+        tunnelHoldPressure(output->owner, carrier, up);
+    }
+    else if (*read_hold)
+        sessionOutputAllowReads(output, application);
+}
+
+static inline void sessionPairProgress(session_output_t *output, line_t *line, line_t *carrier, line_t *application,
+                                       bool send_hold, bool *read_hold)
+{
+    tunnel_t  *owner = output->owner;
+    const bool up    = output->client;
+    if (line == application && tunnelNotified(owner, line, ! up, kNotifyPressure))
+        sessionReadLevel(output, carrier, application, read_hold);
+    if (line == carrier && tunnelNotified(owner, line, up, kNotifyPressure))
+        sessionUpdateProducer(output, carrier, application, send_hold);
+    if (sessionRecheckProducer(output, line, carrier, application) && ! send_hold)
+        tunnelReleaseInput(owner, application, up);
+    if (sessionRecheckReads(output, line, carrier, application))
+    {
+        // A sealed application can still be draining a socket write
+        // outside WW. Keep its hold for Finish to release on detach.
+        const bool resume = sessionCanResumeCarrier(owner, carrier, application, up);
+        if (resume || tunnelOutputSealed(owner, carrier, up))
+            *read_hold = false;
+        if (resume)
+            tunnelReleaseInput(owner, carrier, ! up);
+    }
+}
+
+/* Check after the application has admitted a complete native message.
+ * KCP can hand off the first record from an admitted datagram. Its suffix
+ * and all other stream queues must respect the current reader level. */
 static inline session_output_result_t sessionOutputCheck(session_output_t *output, line_t *line, bool wire, bool paused,
-                                                         unsigned sent, bool terminal)
+                                                         unsigned sent, bool terminal, bool backlog,
+                                                         void (*resume)(void *), void *session)
 {
-    if (line == NULL || ! lineCanStartWork(line, output->owner))
+    if (! line || ! lineCanStartWork(line, output->owner))
         return kSessionOutputWait;
     const bool upstream = wire == output->client;
-    if (! tunnelCanSend(output->owner, line, upstream))
+    const bool open     = tunnelCanSend(output->owner, line, upstream);
+    if (! wire && lineCanStartWork(line, output->owner) && tunnelStreamReaderGone(output->owner, line, upstream))
+        return kSessionOutputDiscard;
+    if (! open)
+        return kSessionOutputWait;
+    const bool held = ! wire && backlog && tunnelConsumerPaused(output->owner, line, upstream);
+    if (terminal)
+        return wire || (! paused && ! held) ? kSessionOutputReady : kSessionOutputWait;
+    if (! wire && (held || paused))
     {
-        // Finish can wait behind a final write that needs ACKs from this
-        // very input. Only the sealed application edge makes DATA obsolete.
-        // Expiry in tunnelCanSend revokes work instead.
-        if (! wire && lineCanStartWork(line, output->owner) && tunnelOutputSealed(output->owner, line, upstream))
-            return kSessionOutputDiscard;
+        // The driver can observe a transient pause before its mapping runs.
+        // Recheck once in case it clears without a pressure notification.
+        if (! paused && ! output->waiting_plain)
+        {
+            const bool armed = tunnelRequestTurn(output->owner, line, upstream, false);
+            discard    armed;
+        }
+        output->waiting_plain = true;
+        sessionWatchReader(output, line);
         return kSessionOutputWait;
     }
-    if (terminal)
-    {
-        // WW queues a terminal batch in order even when a receiver gate
-        // is closed. Explicit pressure still forbids a new stream handoff.
-        return wire || ! paused ? kSessionOutputReady : kSessionOutputWait;
-    }
-    if (! wire)
-    {
-        output->consumer_wait = paused;
-        if (paused)
-            return kSessionOutputWait;
-    }
-    tunnel_feedback_wait_t *handoff = &output->handoff[wire];
-    if (tunnelFeedbackPending(handoff) || wloopDeferPending(&output->continuation))
+    if ((wire ? output->waiting_wire : output->waiting_plain) || wloopDeferPending(&output->continuation))
         return kSessionOutputWait;
     if (tunnelDeliveryPending(line, upstream))
     {
-        const bool waiting = tunnelAfterPayload(line, upstream, handoff, output->run, output->session);
-        discard    waiting;
+        if (wire)
+            output->waiting_wire = true;
+        else
+        {
+            output->waiting_plain = true;
+            sessionWatchReader(output, line);
+        }
+        const bool armed = tunnelNotifyDelivery(output->owner, line, upstream, false);
+        discard    armed;
         return kSessionOutputWait;
     }
     if (sent >= kSessionOutputQuantum)
     {
-        discard wloopDefer(getWorkerLoop(lineGetWID(line)), &output->continuation, output->run, output->session);
+        discard wloopDefer(getWorkerLoop(lineGetWID(line)), &output->continuation, resume, session);
         return kSessionOutputWait;
     }
     return kSessionOutputReady;
 }
 
-static inline void sessionOutputResume(session_output_t *output, line_t *application)
+/* A notification can cover both a producer release and a private suffix.
+ * Recheck each output, including a sibling's new handoff on a shared wire. */
+static inline bool sessionOutputReady(session_output_t *output, line_t *carrier, line_t *application, bool read_hold)
 {
-    if (output->consumer_wait)
+    bool ready = false;
+    if (output->waiting_wire && carrier)
     {
-        output->consumer_wait = false;
-        const bool waiting =
-            tunnelAfterPayload(application, ! output->client, &output->handoff[false], output->run, output->session);
-        discard waiting;
+        if (tunnelDeliveryPending(carrier, output->client))
+        {
+            const bool armed = tunnelNotifyDelivery(output->owner, carrier, output->client, false);
+            discard    armed;
+        }
+        else
+        {
+            output->waiting_wire = false;
+            ready                = true;
+        }
     }
-}
-
-static inline bool sessionReleaseCarrierReads(session_output_t *output, line_t *carrier, line_t *application,
-                                              bool *paused)
-{
-    // The carrier can seal its edge before Finish reaches the session.
-    // Remember Resume for the receive drain even if reads cannot restart.
-    if (tunnelOutputSealed(output->owner, carrier, output->client))
+    if (output->waiting_plain && application)
     {
-        *paused = false;
-        return false;
+        const bool up   = ! output->client;
+        const bool gone = tunnelStreamReaderGone(output->owner, application, up);
+        if (! gone && tunnelDeliveryPending(application, up))
+        {
+            const bool armed = tunnelNotifyDelivery(output->owner, application, up, false);
+            discard    armed;
+        }
+        else if (gone || (! read_hold && ! tunnelConsumerPaused(output->owner, application, up)))
+        {
+            output->waiting_plain = false;
+            if (! output->release_reads)
+                tunnelCancelNotify(output->owner, application, up, kNotifyReaderGone);
+            ready = true;
+        }
     }
-    if (! sessionCanResumeCarrier(output->owner, carrier, application, output->client))
-        return false;
-    *paused = false;
-    sessionOutputResume(output, application);
-    return true;
+    return ready;
 }
 
-/* A finished carrier cannot send or restart reads. Its deferred slot owns
- * the private receive suffix until the live application accepts it. The
- * application can close behind a parked write without ever sending Resume. */
-static inline bool sessionAwaitReceive(session_output_t *output, line_t *carrier, line_t *application, bool paused,
-                                       TunnelFeedbackFn run, void *user)
-{
-    return paused ||
-           tunnelAfterLinkedPayloadFor(
-               output->owner, carrier, application, ! output->client, true, &output->handoff[false], run, user);
-}
-
-static inline bool sessionBeginReceive(session_output_t *output, line_t *carrier, line_t *application, bool *paused,
-                                       TunnelFeedbackFn run, void *user)
+/* After carrier Finish only the carrier's protected drain may advance the
+ * receive cursor. Reader departure also wakes that drain independently. */
+static inline bool sessionAwaitReceive(session_output_t *output, line_t *carrier, line_t *application)
 {
     tunnel_t *owner = output->owner;
-    // Resume may already have arrived and be waiting for an earlier
-    // handoff. Preserve its effect when canceling the carrier read wake.
-    if (tunnelFeedbackPending(&output->resume_reads))
-        *paused = false;
-    sessionOutputCancel(output);
+    bool      up    = ! output->client;
+    if (tunnelConsumerPaused(owner, application, up))
+        return tunnelNotifyPressure(owner, application, up, false);
+    if (tunnelDeliveryPending(application, up))
+        return tunnelNotifyDelivery(owner, application, up, false);
+    return tunnelRequestTurn(owner, carrier, up, true);
+}
+
+static inline bool sessionBeginReceive(session_output_t *output, line_t *carrier, line_t *application)
+{
+    tunnel_t *owner = output->owner;
+    sessionOutputCancel(output, carrier, application);
     tunnelDeferFinish(owner, carrier);
     tunnelDiscardInput(owner, application, output->client);
-    sessionGateProducer(owner, application, output->client, true);
-    return tunnelDecide(owner,
-                        application,
-                        ! output->client,
-                        kTunnelDecisionStreamReaderGone,
-                        false,
-                        &output->reader_gone,
-                        run,
-                        user) &&
-           sessionAwaitReceive(output, carrier, application, *paused, run, user);
+    tunnelHoldInput(owner, application, output->client);
+    return tunnelNotifyReaderGone(owner, application, ! output->client, false) &&
+           sessionAwaitReceive(output, carrier, application);
 }

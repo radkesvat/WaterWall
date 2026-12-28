@@ -371,8 +371,8 @@ Both connections inherit the application's source address, peer port, listener
 port and user entries. Each starts with its own TCP destination and no line mark.
 `HttpClient` prepares both connections and checks for early closure before
 sending the upload header, download header and queued upload data in order.
-The connections can arrive at the server in either order. Application
-Pause and Resume control the download. Waiting upload data can pause
+The connections can arrive at the server in either order. The application can
+pause and resume the download independently of the upload. Waiting upload data can pause
 the application until the queue drains, delivery settles and transport pressure clears.
 If the application closes while body bytes await the opening headers,
 finish both headers first. The upload sends those bytes and the terminal
@@ -521,7 +521,9 @@ transports stop opening. Worker Stop settles any split closes still queued after
 the originating Finish returns.
 
 HTTP/2 pauses the application above **1 MiB** of pending upload data and resumes
-below **256 KiB** when the next transport is ready. `http2-data-limit` caps
+below **256 KiB** when the next transport is ready. While the upload needs
+more credit, the client keeps reading the transport for window updates even
+if the application has paused downloads. `http2-data-limit` caps
 pending bytes and retained buffer charge independently. A partial write reduces
 pending bytes, but the buffer remains charged until release. Exceeding either
 limit closes the connection. The separate handshake queue allows **2 MiB** of
@@ -567,8 +569,9 @@ only accepts ordinary HTTP/1.1, set `http-version` to `1`.
 Unexpected `101` replies are treated as errors.
 
 During an HTTP/1.1 WebSocket or custom upgrade, uploads wait for the
-opening reply. They share the default 8 MiB line budget for buffer and
-event charges across both directions. After acceptance, uploads and a
+opening reply. By default both directions share 8,128 KiB for queued
+Payload buffers and their records. WaterWall reserves another 64 KiB
+on that line for its control records. After acceptance, uploads and a
 waiting `Finish` proceed in order as transport pressure permits.
 A failed opening cancels waiting data. Split connections retain separate
 upload and download transports.

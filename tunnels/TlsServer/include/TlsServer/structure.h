@@ -50,8 +50,6 @@ typedef struct tlsserver_lstate_s
     wtimer_t                       *handshake_deadline_timer;
     wtimer_t                       *shaping_output_timer;
     wloop_deferred_t                output_wake;
-    tunnel_feedback_wait_t          direct_ready;
-    tunnel_feedback_wait_t          release;
     fallback_replay_t               fallback;
     buffer_budget_t                 fallback_budget;
     buffer_stream_t                 fallback_probe;
@@ -65,8 +63,6 @@ typedef struct tlsserver_lstate_s
     bool protected_init_sent;
     bool fallback_mode;
     bool upstream_finished;
-    bool prev_paused;
-    bool backend_paused;
     bool shaping_producer_paused;
     /* Monotonic: once true, an uninitialized shaping_output is intentional. */
     bool shaping_retired;
@@ -112,10 +108,8 @@ bool tlsserverTunnelDescribe(tunnel_t *t, topology_t *graph);
 void tlsserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void tlsserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void tlsserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void tlsserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void tlsserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
-void tlsserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void tlsserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
+extern const tunnel_payload_admission_t tlsserverPlaintextAdmission;
+void                                    tlsserverWireReady(tunnel_t *t, line_t *l);
 
 void tlsserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void tlsserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
@@ -135,14 +129,12 @@ int    tlsserverOnAlpnSelect(SSL *ssl, const unsigned char **out, unsigned char 
 void   tlsserverPrintSSLState(const SSL *ssl);
 void   tlsserverPrintSSLError(void);
 bool   tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool independent);
-void   tlsserverPauseBackend(tunnel_t *t, line_t *l);
-void   tlsserverResumeBackend(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 bool   tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool force, bool independent);
-void   tlsserverYieldOutput(tlsserver_lstate_t *ls);
 bool   tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool independent);
 void   tlsserverCancelShapedOutputTimer(tlsserver_lstate_t *ls);
 void   tlsserverStartProtectedBranch(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 bool   tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
+void   tlsserverDelayedFallbackPayloadTask(tunnel_t *t, line_t *l);
 bool   tlsserverSendFallbackPayload(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, sbuf_t *buf);
 bool   tlsserverArmHandshakeDeadline(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 void   tlsserverDisarmHandshakeDeadline(tlsserver_lstate_t *ls);

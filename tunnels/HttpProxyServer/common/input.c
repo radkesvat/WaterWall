@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 #include "tunnel_stream.h"
 
 /* Shared bounded storage and HTTP framing for both Payload callbacks. */
@@ -295,9 +296,10 @@ static void acceptPayload(hps_session_t *s, hps_direction_t d, sbuf_t *buf)
     }
 
     /* A delivery can exceed the remainder allowance by the available
-     * working space. Process that prefix before retaining the suffix. */
+     * working space. Fill that space even if a newly selected branch is
+     * paused. The pump checks pressure before writing to the branch. */
     dir->incoming = buf;
-    while (dir->incoming && sbufGetLength(dir->incoming) > allowance && ! dir->paused && s->phase != kHpsError &&
+    while (dir->incoming && sbufGetLength(dir->incoming) > allowance && s->phase != kHpsError &&
            s->phase != kHpsClosed && s->phase != kHpsAbort)
     {
         size_t room = hpsSettings(s)->max_pending - hpsPendingBytes(s);

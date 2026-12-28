@@ -1,5 +1,7 @@
 #pragma once
 
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 enum
@@ -43,13 +45,8 @@ typedef struct halfduplexclient_pair_s
     struct halfduplexclient_pair_s  *next;
     struct halfduplexclient_pair_s **link;
     wloop_deferred_t                 wake;
-    tunnel_feedback_wait_t           delivery;
     halfduplexclient_intro_phase_t   intro_phase;
     bool                             ending;
-    bool                             upload_paused;
-    bool                             download_paused;
-    bool                             download_read_paused;
-    bool                             source_pause_sent;
     bool                             est_forwarded;
 } halfduplexclient_pair_t;
 
@@ -74,14 +71,16 @@ bool halfduplexclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 void halfduplexclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void halfduplexclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void halfduplexclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void halfduplexclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void halfduplexclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void halfduplexclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void halfduplexclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void halfduplexclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void halfduplexclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void halfduplexclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
+
+static inline bool halfduplexclientTransportPaused(const halfduplexclient_pair_t *pair)
+{
+    return (pair->upload && tunnelConsumerPaused(pair->tunnel, pair->upload, true)) ||
+           (pair->download && tunnelConsumerPaused(pair->tunnel, pair->download, true));
+}
 
 static inline halfduplexclient_pair_t *halfduplexclientGetPair(tunnel_t *t, line_t *line)
 {
@@ -101,11 +100,11 @@ static inline void halfduplexclientSetPair(tunnel_t *t, line_t *line, halfduplex
 halfduplexclient_pair_t *halfduplexclientCreatePair(tunnel_t *t, line_t *main);
 void                     halfduplexclientReleasePair(halfduplexclient_pair_t *pair);
 void                     halfduplexclientDiscardUpload(halfduplexclient_pair_t *pair);
+void                     halfduplexclientProgress(tunnel_t *t, line_t *line);
 void                     halfduplexclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void                     halfduplexclientEndPair(halfduplexclient_pair_t *pair, const char *reason);
 bool                     halfduplexclientBeginDrain(halfduplexclient_pair_t *pair, uint64_t deadline);
+void                     halfduplexclientBindPair(halfduplexclient_pair_t *pair);
 void                     halfduplexclientSchedulePump(halfduplexclient_pair_t *pair);
 void                     halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void                     halfduplexclientStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void halfduplexclientSetNextPaused(tunnel_t *t, line_t *line, bool paused);
-void halfduplexclientSetPrevPaused(tunnel_t *t, line_t *main, bool paused);

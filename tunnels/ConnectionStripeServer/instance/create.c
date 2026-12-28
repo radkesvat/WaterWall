@@ -12,10 +12,6 @@ tunnel_t *connectionstripeserverTunnelCreate(node_t *node)
     t->fnFinishU  = connectionstripeserverTunnelUpstreamFinish;
     t->fnFinishD  = connectionstripeserverTunnelDownstreamFinish;
     t->fnEstD     = connectionstripeserverTunnelDownstreamEst;
-    t->fnPauseU   = connectionstripeserverTunnelUpstreamPause;
-    t->fnPauseD   = connectionstripeserverTunnelDownstreamPause;
-    t->fnResumeU  = connectionstripeserverTunnelUpstreamResume;
-    t->fnResumeD  = connectionstripeserverTunnelDownstreamResume;
 
     tunnel_t *wrapper = pipetunnelCreate(t);
     if (! wrapper)

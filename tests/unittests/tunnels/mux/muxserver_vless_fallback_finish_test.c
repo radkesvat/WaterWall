@@ -12,8 +12,10 @@
 
 #include "VlessServer/internal.h"
 
+#include "fixtures/payload_gate.h"
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
 #include "muxserver_fixture.h"
+#include "net/tunnel_progress.h"
 
 enum
 {
@@ -212,7 +214,9 @@ static void caseBlockedFallback(bool lose_parent)
     queueFallbackFifo(&fixture);
     tunnel_t *branch = fixture.fallback.fallback;
     line_t   *child  = fixture.child;
-    tunnelBlockUpstreamPayload(branch, child);
+    // Park the terminal handoff without sending a Mux FlowPause frame.
+    twf_payload_gate_t gate = {0};
+    twfParkPayload(&gate, branch, child, true);
     if (lose_parent)
         tunnelCloseFrom(fixture.prev, fixture.parent);
     else
@@ -235,7 +239,7 @@ static void caseBlockedFallback(bool lose_parent)
     twfRequire(! fixture.fallback.payload_calls && ! fixture.fallback.finish_calls &&
                    lineQueuedCost(child, true).charge == usage.charge,
                "late fallback timer reentered the retired VLESS slot");
-    tunnelUnblockUpstreamPayload(branch, child);
+    twfReleasePayload(&gate);
     muxTestSettle();
     twfRequire(! lineIsAlive(child) && ! child->aborting && ! lineQueuedCost(child, true).charge &&
                    fixture.fallback.payload_calls == 1 && fixture.fallback.finish_calls == 1 &&

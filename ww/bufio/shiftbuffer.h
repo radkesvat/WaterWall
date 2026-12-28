@@ -697,7 +697,9 @@ static inline void sbufWrite(sbuf_t *restrict const b, const void *restrict cons
  */
 static inline void sbufWriteLarge(sbuf_t *restrict const b, const void *restrict const buffer, const size_t len)
 {
-    memoryCopyLarge(sbufGetMutablePtr(b), buffer, len);
+    // Every valid sbuf range fits uint32_t, accepted by both the signed AVX count and size_t in memcpy.
+    assert(len <= sbufGetWritableCapacity(b));
+    memoryCopyLarge(sbufGetMutablePtr(b), buffer, (uint32_t) len);
 }
 
 /**
@@ -717,8 +719,7 @@ static inline void sbufWriteZeros(sbuf_t *restrict const b, const size_t len)
  */
 static inline void sbufWriteBuf(sbuf_t *restrict const to, const sbuf_t *restrict const from, size_t length)
 {
-    assert(sbufGetWritableCapacity(to) >= length);
-    memoryCopyLarge(sbufGetMutablePtr(to), sbufGetRawPtr(from), length);
+    sbufWriteLarge(to, sbufGetRawPtr(from), length);
 }
 
 /**
@@ -890,7 +891,7 @@ static sbuf_t *debugBufferWontBeReused(sbuf_t *b)
     {
         /* Queue ownership changes preserve the same datagram. The duplicate
          * has identical headroom, including the owner's sender snapshot. */
-        memoryCopyLarge(nbuf->head, b->head, sbufGetHeadroom(b));
+        memoryCopyLarge(nbuf->head, b->head, (uint32_t) sbufGetHeadroom(b));
         nbuf->flags |= kSbufFlagDatagramPeer;
     }
     sbufDestroy(b);

@@ -1,3 +1,4 @@
+#include "../../Internals/paired_streams.h"
 #include "structure.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_stream.h"
@@ -21,24 +22,52 @@ static void beginReplay(reverseserver_lstate_t *half)
     half->replay_admitted_buffers = 0;
 }
 
-static void deliverySettled(void *userdata)
-{
-    reverseserver_lstate_t *target = userdata;
-    if (target->phase == kReverseHalfPaired)
-        reverseserverDrainPair(target->tunnel, target->user_line);
-    else if (target->phase == kReverseHalfDraining)
-        reverseserverPumpClose(target->tunnel, target->line);
-}
-
 bool reverseserverOutputPending(reverseserver_lstate_t *target)
 {
+    if (tunnelNotifyPending(target->tunnel, target->line, false, kNotifyDelivery | kNotifyGateOpen | kNotifyWritable))
+        return true;
+    // Activation alone can cross an advisory hold. A closed input gate
+    // still keeps the prefix on the surviving half until handoff.
+    if (target->activation && tunnelCanSend(target->tunnel, target->line, false) &&
+        tunnelNeighborPayloadBlocked(target->tunnel, target->line, false))
+    {
+        const bool waiting = tunnelNotifyGateOpen(target->tunnel, target->line, false, false);
+        discard    waiting;
+        return true;
+    }
     if (! tunnelPayloadPending(target->line, false))
         return false;
     // The target survives a source Finish. Its wake then resumes the
     // detached drain. Target cleanup cancels either form of the wait.
-    const bool waiting = tunnelAfterPayload(target->line, false, &target->delivery, deliverySettled, target);
+    const bool waiting = tunnelNotifyDelivery(target->tunnel, target->line, false, false);
     discard    waiting;
     return true;
+}
+
+/* Binding starts with both waiting holds. After activation each leg can
+ * follow its own consumer once its earlier handoffs have settled. */
+static void refreshDestination(reverseserver_lstate_t *target)
+{
+    if (target->phase != kReverseHalfPaired)
+        return;
+    tunnel_t                     *t      = target->tunnel;
+    line_t                       *source = target->user_line == target->line ? target->reverse_line : target->user_line;
+    const reverseserver_lstate_t *input  = lineGetState(source, t);
+    const bool                    paused = pairedConsumerPaused(t, target->line, false);
+    pairedSourcePressure(t, source, true, paused || input->replaying || bufferqueueGetEntryCount(&input->pending));
+}
+
+void reverseserverProgress(tunnel_t *t, line_t *line)
+{
+    reverseserver_lstate_t *target = lineGetState(line, t);
+    if (tunnelNotified(t, line, false, kNotifyPressure))
+        refreshDestination(target);
+    if (! tunnelNotified(t, line, false, kNotifyDelivery | kNotifyGateOpen | kNotifyWritable))
+        return;
+    if (target->phase == kReverseHalfPaired)
+        reverseserverDrainPair(t, target->user_line);
+    else if (target->phase == kReverseHalfDraining)
+        reverseserverPumpClose(t, line);
 }
 
 static void replayPair(void *userdata)
@@ -67,8 +96,7 @@ static void replayPair(void *userdata)
             return;
         if (spare->activation != NULL)
         {
-            // Only activation may cross consumer Pause. No admitted user
-            // input can overtake this independently owned prefix.
+            // No admitted user input can overtake this independent prefix.
             sbuf_t *activation = spare->activation;
             spare->activation  = NULL;
             user->prefix_sent  = true;
@@ -85,8 +113,10 @@ static void replayPair(void *userdata)
             beginReplay(spare);
         }
         const bool user_busy = reverseserverOutputPending(user);
-        const bool upload    = ! reverse_busy && ! spare->output_paused && bufferqueueGetEntryCount(&user->pending);
-        const bool download  = ! user_busy && ! user->output_paused && bufferqueueGetEntryCount(&spare->pending);
+        const bool upload =
+            ! reverse_busy && bufferqueueGetEntryCount(&user->pending) && ! pairedWaitWritable(t, reverse_line, false);
+        const bool download =
+            ! user_busy && bufferqueueGetEntryCount(&spare->pending) && ! pairedWaitWritable(t, user_line, false);
         if (upload || download)
         {
             if (! user->replaying)
@@ -105,13 +135,13 @@ static void replayPair(void *userdata)
         // After activation each leg can make progress independently.
         user->replaying  = reverse_busy;
         spare->replaying = user_busy;
-        reverseserverReconcileSource(t, user_line);
+        refreshDestination(spare);
         if (! tunnelDispatchCanStartBatch(user_line) || ! tunnelDispatchCanStartBatch(reverse_line))
         {
             reverseserverDrainPair(t, user_line);
             return;
         }
-        reverseserverReconcileSource(t, reverse_line);
+        refreshDestination(user);
         break;
     }
 }
@@ -143,8 +173,8 @@ void reverseserverForwardPairedPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     reverseserver_lstate_t *ls     = lineGetState(line, t);
     line_t                 *target = ls->user_line == line ? ls->reverse_line : ls->user_line;
-    reverseserver_lstate_t *other  = lineGetState(target, t);
-    if (ls->replaying || other->output_paused || bufferqueueGetEntryCount(&ls->pending) != 0)
+    const bool              paused = tunnelConsumerPaused(t, target, false);
+    if (ls->replaying || paused || bufferqueueGetEntryCount(&ls->pending) != 0)
     {
         // A late reply can overflow this FIFO before the reader's Finish
         // transfers the opposite queue to its surviving destination.
@@ -153,8 +183,8 @@ void reverseserverForwardPairedPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
             lineReuseBuffer(line, buf);
             return;
         }
-        if (reverseserverRetainPayload(t, line, buf) && ! other->output_paused &&
-            ! tunnelFeedbackPending(&other->delivery))
+        if (reverseserverRetainPayload(t, line, buf) &&
+            ! tunnelNotifyPending(t, target, false, kNotifyDelivery | kNotifyGateOpen | kNotifyWritable))
             reverseserverDrainPair(t, ls->user_line);
         return;
     }

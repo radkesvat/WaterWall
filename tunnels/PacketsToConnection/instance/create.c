@@ -68,20 +68,20 @@ tunnel_t *ptcTunnelCreate(node_t *node)
     ptc_tstate_t *ts       = tunnelGetState(t);
     const cJSON  *settings = node->node_settings_json;
 
+    t->onRetryUpstream    = ptcRetryRead;
+    t->onProtocolProgress = ptcProtocolProgress;
     t->onLineCleanup = ptcCleanupLine;
-    t->fnInitU    = &ptcTunnelUpstreamInit;
-    t->fnPayloadU = &ptcTunnelUpstreamPayload;
+    t->fnInitU            = &ptcTunnelUpstreamInit;
+    t->fnPayloadU         = &ptcTunnelUpstreamPayload;
     // The packet adapter on the prev side only sends upstream Init/Payload on the packet
     // line; Est/Finish/Pause/Resume are never expected there, so wire them as guards.
 
-    t->fnFinishU  = &ptcTunnelUpstreamFinish;
-    t->fnPauseU   = &ptcTunnelUpstreamPause;
-    t->fnResumeU  = &ptcTunnelUpstreamResume;
-    t->fnPayloadD = &ptcTunnelDownstreamPayload;
-    t->fnFinishD  = &ptcTunnelDownstreamFinish;
-    t->fnEstD     = &ptcTunnelDownstreamEst;
-    t->fnPauseD   = &ptcTunnelDownstreamPause;
-    t->fnResumeD  = &ptcTunnelDownstreamResume;
+    t->fnFinishU       = &ptcTunnelUpstreamFinish;
+    t->fnPacketPauseU  = &ptcTunnelUpstreamPause;
+    t->fnPacketResumeU = &ptcTunnelUpstreamResume;
+    t->fnPayloadD      = &ptcTunnelDownstreamPayload;
+    t->fnFinishD       = &ptcTunnelDownstreamFinish;
+    t->fnEstD          = &ptcTunnelDownstreamEst;
 
     t->onStart          = &ptcTunnelOnStart;
     t->onQuiesceRequest = &ptcTunnelOnQuiesceRequest;

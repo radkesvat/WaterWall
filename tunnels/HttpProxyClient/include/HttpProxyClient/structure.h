@@ -44,7 +44,6 @@ struct hpc_lstate_s
     line_t                     *line;
     hpc_lstate_t               *timer_prev, *timer_next;
     wtimer_t                   *timer;
-    tunnel_startup_t            startup;
     sbuf_t                     *request;
     char                       *carry, *saved_header;
     size_t                      carry_length;
@@ -55,5 +54,4 @@ struct hpc_lstate_s
     bool                        header_started : 1;
     bool                        status_line_done : 1;
     bool                        accepted : 1;
-    bool                        read_paused : 1; // Saved consumer pressure while CONNECT needs its reply.
 };

@@ -126,8 +126,6 @@ void tcpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_c
 void tcpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void tcpconnectorTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void tcpconnectorTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void tcpconnectorTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void tcpconnectorTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 bool tcpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);
 

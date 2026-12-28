@@ -6,7 +6,10 @@
 #include "AuthenticationClient/interface.h"
 #include "TrojanServer/interface.h"
 #include "TrojanServer/internal.h"
+#include "fixtures/protocols/flow_probe.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
+#include "wloop_internal.h"
 
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
 #include "fixtures/protocols/proxy_splice_faults.h"
@@ -162,8 +165,9 @@ static void requireUdpRetention(void)
 }
 /* A resolved signal lets the mock at the opposite endpoint initiate
  * its own managed close, including when a sibling is active. */
-static void loseEndpoint(tunnel_t *t, line_t *l)
+static void loseEndpoint(tunnel_t *t, line_t *l, sbuf_t *trigger)
 {
+    lineReuseBuffer(l, trigger);
     tunnelCloseFrom(t, l);
 }
 
@@ -173,7 +177,7 @@ static void drainWorker(void)
     {
         const trojanserver_lstate_t *ls = lineGetState(f.line, f.t);
         bool                         pending = lineRunnableEventCount(f.line) != 0 ||
-                       (ls->waiting_for_creator || tunnelFeedbackPending(&ls->input_ready)) ||
+                       (ls->waiting_for_creator || tunnelNotifyPending(f.t, f.line, true, kNotifyTurn)) ||
                        wloopDeferPending(&f.env.worker.dispatch.wake);
         for (unsigned j = 0; j < f.remote_count; ++j)
             pending |= lineRunnableEventCount(f.remotes[j]) != 0;
@@ -192,18 +196,18 @@ static void act(tunnel_t *self, unsigned boundary, line_t *l)
     f.action        = 0;
     if (action == 1 || action == 2)
     {
-        tunnelDownstreamPause(f.t, l);
+        tunnelHoldPressure(f.fallback_inits ? f.fallback : f.next, l, true);
         if (action == 2)
-            tunnelDownstreamResume(f.t, l);
+            tunnelReleaseInput(f.fallback_inits ? f.fallback : f.next, l, true);
     }
     if (action == 3 || action == 4)
     {
         f.down_paused = true;
-        tunnelUpstreamPause(f.t, f.line);
+        tunnelHoldPressure(f.prev, f.line, false);
         if (action == 4)
         {
             f.down_paused = false;
-            tunnelUpstreamResume(f.t, f.line);
+            tunnelReleaseInput(f.prev, f.line, false);
         }
     }
     if (action == 5)
@@ -215,12 +219,13 @@ static void act(tunnel_t *self, unsigned boundary, line_t *l)
         if (self == f.prev)
             tunnelCloseFrom(self, f.line);
         else
-            tunnelUpstreamPause(f.prev, f.line);
+            tunnelUpstreamPayload(f.prev, f.line, bufferpoolGetSmallBuffer(lineGetBufferPool(f.line)));
     }
     if (action == 8)
     {
         if (self == f.prev)
-            tunnelDownstreamPause(f.fallback_inits ? f.fallback : f.next, l);
+            tunnelDownstreamPayload(
+                f.fallback_inits ? f.fallback : f.next, l, bufferpoolGetSmallBuffer(lineGetBufferPool(l)));
         else
             tunnelCloseFrom(self, l);
     }
@@ -230,7 +235,7 @@ static void act(tunnel_t *self, unsigned boundary, line_t *l)
         if (boundary == 7 && target == l && f.remote_count > 2)
             target = f.remotes[2];
         if (lineIsAlive(target))
-            tunnelDownstreamPause(f.next, target);
+            tunnelDownstreamPayload(f.next, target, bufferpoolGetSmallBuffer(lineGetBufferPool(target)));
     }
     if (action == 10)
         tunnelDownstreamEst(f.t, l);
@@ -247,7 +252,7 @@ static void act(tunnel_t *self, unsigned boundary, line_t *l)
             tunnelUpstreamPayload(f.t, f.line, bytes(data, f.admission_bytes, false, 320));
         if (f.queue_extra)
         {
-            sbuf_t *extra = twfTrackAcquired(sbufCreateWithPadding(kLineQueueLimit, 320));
+            sbuf_t *extra = twfTrackAcquired(sbufCreateWithPadding(kLinePayloadLimit, 320));
             sbufSetLength(extra, f.admission_bytes ? 1 : 0);
             tunnelUpstreamPayload(f.t, f.line, extra);
         }
@@ -284,13 +289,13 @@ static void act(tunnel_t *self, unsigned boundary, line_t *l)
     {
         for (unsigned repeat = 0; repeat < 2; ++repeat)
         {
-            tunnelUpstreamPause(f.t, l);
-            tunnelDownstreamPause(f.t, l);
+            tunnelHoldPressure(f.prev, l, false);
+            tunnelHoldPressure(f.fallback_inits ? f.fallback : f.next, l, true);
         }
         for (unsigned repeat = 0; repeat < 2; ++repeat)
         {
-            tunnelUpstreamResume(f.t, l);
-            tunnelDownstreamResume(f.t, l);
+            tunnelReleaseInput(f.prev, l, false);
+            tunnelReleaseInput(f.fallback_inits ? f.fallback : f.next, l, true);
         }
     }
 }
@@ -455,6 +460,15 @@ static void onInit(tunnel_t *t, line_t *l)
                 addresscontextSetIpAddressPort(lineGetDestinationAddressContext(l), "203.0.113.9", 444);
         }
     }
+    if (tunnelCanSend(t, l, false))
+    {
+        static twf_flow_probe_t sink[129];
+        twf_flow_probe_t       *probe = &sink[l == f.line ? 0 : f.remote_count];
+        twfProbeFlow(probe, t, l, false, NULL, onResume);
+        probe->blocked = onPause;
+        if (tunnelConsumerPaused(t, l, false))
+            onPause(t, l);
+    }
     act(t, 1, l);
     if (lineIsAlive(l) && ((trojanserver_lstate_t *) lineGetState(l, f.t))->phase != kTrojanServerPhaseClosing &&
         f.auto_est)
@@ -480,16 +494,14 @@ static void beginWithSettings(bool fallback, bool database, uint32_t pool, const
     tunnelBind(f.prev, f.t);
     tunnelBind(f.t, f.next);
     tunnelBindDown(f.t, f.fallback);
-    f.prev->fnPauseU = loseEndpoint;
-    f.next->fnPauseD = f.fallback->fnPauseD = loseEndpoint;
+    f.prev->fnPayloadU = loseEndpoint;
+    f.next->fnPayloadD = f.fallback->fnPayloadD = loseEndpoint;
     f.prev->fnPayloadD = f.next->fnPayloadU = f.fallback->fnPayloadU = capture;
     f.prev->fnFinishD                                                = ownerFinish;
     f.next->fnInitU = f.fallback->fnInitU = onInit;
     f.next->fnFinishU = f.fallback->fnFinishU = branchFinish;
     f.next->onLineCleanup = f.fallback->onLineCleanup = branchCleanup;
-    f.prev->fnEstD                      = onEst;
-    f.prev->fnPauseD = f.next->fnPauseU = f.fallback->fnPauseU = onPause;
-    f.prev->fnResumeD = f.next->fnResumeU = f.fallback->fnResumeU = onResume;
+    f.prev->fnEstD                                                = onEst;
     f.auto_est                                                    = true;
     f.database                                                    = database;
     trojanserver_tstate_t *ts                                     = tunnelGetState(f.t);
@@ -502,7 +514,9 @@ static void beginWithSettings(bool fallback, bool database, uint32_t pool, const
     f.chain->supports_splice = WW_HAVE_SPLICE;
     f.line                   = twfObservedLine(f.prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_TCP);
+    static twf_flow_probe_t source;
     tunnelNextUpstreamInit(f.prev, f.line);
+    twfProbeFlow(&source, f.prev, f.line, true, onPause, onResume);
 }
 
 static void begin(bool fallback, bool database, uint32_t pool)
@@ -861,7 +875,7 @@ static void testUdpIdentity(void)
         identityDatagram(wire, sizeof(wire), NULL);
     }
     twfRequire(f.remote_count == 46, "map growth aliased a destination");
-    tunnelDownstreamPause(f.t, f.remotes[0]);
+    tunnelHoldPressure(f.next, f.remotes[0], true);
     tunnelCloseFrom(f.next, f.remotes[0]);
     trojanserver_lstate_t *ls = lineGetState(f.line, f.t);
     twfRequire(trojanserver_remote_map_t_size(&ls->udp_remote_lines) == 45 && f.resumes == 1,
@@ -1059,14 +1073,15 @@ static void testReentrancy(void)
         f.boundary = 1;
         f.action   = 14;
         tunnelUpstreamPayload(f.t, f.line, bytes(wire, request_length, true, 320));
-        twfRequire(f.pauses == 4 && f.resumes == 4, "active TCP/fallback suppressed repeated Pause/Resume in Init");
+        twfRequire(! f.pauses && ! f.resumes && ! tunnelConsumerPaused(f.prev, f.line, true),
+                   "transient Init pressure escaped");
         end();
         for (unsigned resumed = 0; resumed < 2; ++resumed)
         {
             begin(fallback, false, 128);
-            tunnelUpstreamPause(f.t, f.line);
+            tunnelHoldPressure(f.prev, f.line, false);
             if (resumed)
-                tunnelUpstreamResume(f.t, f.line);
+                tunnelReleaseInput(f.prev, f.line, false);
             request_length = request(wire, 0, false);
             if (fallback)
                 wire[0] = 'x';
@@ -1091,9 +1106,9 @@ static void testReentrancy(void)
                     tunnelDownstreamPayload(f.t, f.line, bytes("reply", 5, true, 320));
                 if (boundary >= 5)
                 {
-                    tunnelDownstreamPause(f.t, f.line);
+                    tunnelHoldPressure(f.fallback_inits ? f.fallback : f.next, f.line, true);
                     if (boundary == 6)
-                        tunnelDownstreamResume(f.t, f.line);
+                        tunnelReleaseInput(f.fallback_inits ? f.fallback : f.next, f.line, true);
                 }
                 twfRequire(! lineIsAlive(f.line), "callback death left client alive");
                 if (! fallback && boundary <= 3)
@@ -1126,8 +1141,8 @@ static void testReentrancy(void)
         if (action == 3)
             twfRequire(f.down_len == 1, "reply Pause stopped admitted TCP");
         f.down_paused = false;
-        tunnelUpstreamResume(f.t, f.line);
-        tunnelDownstreamResume(f.t, f.line);
+        tunnelReleaseInput(f.prev, f.line, false);
+        tunnelReleaseInput(f.fallback_inits ? f.fallback : f.next, f.line, true);
         twfRequire(f.up_len == 2 && memcmp(f.up, "AB", 2) == 0 && f.down_len == 1, "Resume stranded TCP FIFO");
         end();
     }
@@ -1253,22 +1268,22 @@ static void testUdpPressure(void)
     startUdp();
     datagram(1001, "A", 1, true);
     datagram(1002, "B", 1, true);
-    tunnelDownstreamPause(f.t, f.remotes[0]);
-    tunnelDownstreamPause(f.t, f.remotes[1]);
-    tunnelDownstreamPause(f.t, f.remotes[0]);
+    tunnelHoldPressure(f.next, f.remotes[0], true);
+    tunnelHoldPressure(f.next, f.remotes[1], true);
+    tunnelHoldPressure(f.next, f.remotes[0], true);
     datagram(1002, "C", 1, true);
     datagram(1001, "D", 1, true);
     twfRequire(f.calls_up == 4 && f.pauses == 1, "backend Pause stopped input or contributions repeated");
-    tunnelDownstreamResume(f.t, f.remotes[1]);
-    tunnelDownstreamResume(f.t, f.remotes[1]);
+    tunnelReleaseInput(f.next, f.remotes[1], true);
+    tunnelReleaseInput(f.next, f.remotes[1], true);
     twfRequire(f.calls_up == 4 && f.resumes == 0, "one Resume overrode another backend Pause");
     tunnelCloseFrom(f.next, f.remotes[0]);
     twfRequire(f.calls_up == 4 && memcmp(f.up, "ABCD", 4) == 0 && f.resumes == 1,
                "closing paused backend stranded input");
     twfRequire(f.ports[2] == 1002 && f.ports[3] == 1001, "destination order changed");
     f.down_paused = true;
-    tunnelUpstreamPause(f.t, f.line);
-    tunnelUpstreamPause(f.t, f.line);
+    tunnelHoldPressure(f.prev, f.line, false);
+    tunnelHoldPressure(f.prev, f.line, false);
     twfRequire(f.pauses == 2, "repeated client Pause notified the same backend twice");
     unsigned count = f.calls_down;
     tunnelDownstreamPayload(f.t, f.remotes[1], bytes("R", 1, true, 0));
@@ -1278,11 +1293,11 @@ static void testUdpPressure(void)
     twfRequire(f.calls_down == count + 2, "admitted backend replies waited for client Resume");
     for (unsigned i = 0; i < f.remote_count; ++i)
         if (lineIsAlive(f.remotes[i]))
-            twfRequire(((trojanserver_lstate_t *) lineGetState(f.remotes[i], f.t))->next_pause_sent,
+            twfRequire(tunnelConsumerPaused(f.next, f.remotes[i], false),
                        "new initialized backend missed client source Pause");
     f.down_paused = false;
-    tunnelUpstreamResume(f.t, f.line);
-    tunnelUpstreamResume(f.t, f.line);
+    tunnelReleaseInput(f.prev, f.line, false);
+    tunnelReleaseInput(f.prev, f.line, false);
     twfRequire(f.pauses == 3 && f.resumes == 3, "new backend or repeated Resume changed pressure counts");
     twfRequire(f.calls_down == 2 && f.down[11] == 'R' && f.down[23] == 'Z', "shared reply FIFO reordered backends");
     end();
@@ -1310,7 +1325,7 @@ static void testUdpPressure(void)
     f.action   = 1;
     datagram(1001, "A", 1, true);
     twfRequire(f.calls_up == 1, "backend Init Pause stranded admitted datagram");
-    tunnelDownstreamResume(f.t, f.remotes[0]);
+    tunnelReleaseInput(f.next, f.remotes[0], true);
     twfRequire(f.calls_up == 1 && f.up[0] == 'A', "selected body lost on Resume");
     end();
 }
@@ -1394,7 +1409,7 @@ static void testFallbackLocalReplies(void)
         f.auto_est = false;
         tunnelUpstreamPayload(f.t, f.line, bytes("probe", 5, true, 320));
         f.down_paused = true;
-        tunnelUpstreamPause(f.t, f.line);
+        tunnelHoldPressure(f.prev, f.line, false);
         f.boundary = 4;
         f.action   = action;
         tunnelDownstreamPayload(f.t, f.line, bytes("A", 1, true, 320));
@@ -1492,11 +1507,11 @@ static void testBackendReentrancy(void)
         if (boundary >= 5)
         {
             f.down_paused = true;
-            tunnelUpstreamPause(f.t, f.line);
+            tunnelHoldPressure(f.prev, f.line, false);
             if (boundary == 6)
             {
                 f.down_paused = false;
-                tunnelUpstreamResume(f.t, f.line);
+                tunnelReleaseInput(f.prev, f.line, false);
             }
         }
         if (boundary == 2 || boundary == 4)
@@ -1517,10 +1532,10 @@ static void testBackendReentrancy(void)
     f.boundary    = 5;
     f.action      = 9;
     f.down_paused = true;
-    tunnelUpstreamPause(f.t, f.line);
+    tunnelHoldPressure(f.prev, f.line, false);
     twfRequire(! lineIsAlive(f.remotes[1]) && lineIsAlive(f.line), "fan-out sibling removal failed");
     f.down_paused = false;
-    tunnelUpstreamResume(f.t, f.line);
+    tunnelReleaseInput(f.prev, f.line, false);
     end();
     begin(false, false, 128);
     startUdp();
@@ -1529,21 +1544,20 @@ static void testBackendReentrancy(void)
     f.boundary    = 5;
     f.action      = 4;
     f.down_paused = true;
-    tunnelUpstreamPause(f.t, f.line);
-    twfRequire(! ((trojanserver_lstate_t *) lineGetState(f.line, f.t))->prev_paused, "nested fan-out Resume lost");
+    tunnelHoldPressure(f.prev, f.line, false);
+    twfRequire(! tunnelConsumerPaused(f.t, f.line, false), "nested fan-out Resume lost");
     for (unsigned i = 0; i < 2; ++i)
-        twfRequire(! ((trojanserver_lstate_t *) lineGetState(f.remotes[i], f.t))->next_pause_sent,
-                   "stale fan-out Pause survived inline Resume");
+        twfRequire(! tunnelConsumerPaused(f.next, f.remotes[i], false), "stale fan-out Pause survived inline Resume");
     end();
     begin(false, false, 128);
     startUdp();
     datagram(1001, "A", 1, true);
-    tunnelDownstreamPause(f.t, f.remotes[0]);
+    tunnelHoldPressure(f.next, f.remotes[0], true);
     uint8_t  wire[32];
     uint32_t n = frame(wire, 0, 1001, "B", 1);
     tunnelUpstreamPayload(f.t, f.line, bytes(wire, 1, true, 320));
     unsigned resumes = f.resumes;
-    tunnelDownstreamResume(f.t, f.remotes[0]);
+    tunnelReleaseInput(f.next, f.remotes[0], true);
     twfRequire(f.resumes == resumes + 1, "incomplete frame withheld producer Resume");
     tunnelUpstreamPayload(f.t, f.line, bytes(wire + 1, n - 1, true, 320));
     twfRequire(f.calls_up == 2 && memcmp(f.up, "AB", 2) == 0, "incomplete frame did not recover");
@@ -1553,15 +1567,15 @@ static void testBackendReentrancy(void)
     datagram(1001, "A", 1, true);
     datagram(1002, "B", 1, true);
     f.down_paused = true;
-    tunnelUpstreamPause(f.t, f.line);
+    tunnelHoldPressure(f.prev, f.line, false);
     tunnelDownstreamPayload(f.t, f.remotes[0], bytes("kept", 4, true, 320));
     tunnelCloseFrom(f.next, f.remotes[0]);
     f.down_paused = false;
-    tunnelUpstreamResume(f.t, f.line);
+    tunnelReleaseInput(f.prev, f.line, false);
     twfRequire(f.calls_down == 1 && memcmp(f.down + 11, "kept", 4) == 0, "ready reply did not survive backend removal");
     datagram(1003, "C", 1, true);
     f.down_paused = true;
-    tunnelUpstreamPause(f.t, f.line);
+    tunnelHoldPressure(f.prev, f.line, false);
     tunnelDownstreamPayload(f.t, f.remotes[1], bytes("queued", 6, true, 320));
     twfRequire(f.calls_down == 2, "admitted shutdown reply stalled at Pause");
     // Association close may synchronously remove an unvisited sibling.
@@ -1598,7 +1612,8 @@ static void testAdmittedBatches(void)
     f.action   = 1;
     tunnelUpstreamPayload(f.t, f.line, bytes(wire, 11 * 4096, false, 320));
     trojanserver_lstate_t *ls = lineGetState(f.line, f.t);
-    twfRequire((ls->waiting_for_creator || tunnelFeedbackPending(&ls->input_ready)) && ls->pending_udp != 0 &&
+    twfRequire((ls->waiting_for_creator || tunnelNotifyPending(f.t, f.line, true, kNotifyTurn)) &&
+                   ls->pending_udp != 0 &&
                    bufferreaderLength(&ls->reader) == 11 * (4096 - f.calls_up - ls->pending_udp),
                "coalesced input missed the worker yield or lost the unread suffix");
     drainWorker();
@@ -1656,15 +1671,14 @@ static void testAdmittedBatches(void)
     memoryFree(wire);
 }
 
-enum
+static void queueFirstBackend(tunnel_t *owner, line_t *line, sbuf_t *trigger)
 {
-    kQueuedResumes = 4097
-};
-
-static void queueFirstBackend(tunnel_t *owner, line_t *line)
-{
-    for (unsigned i = 0; i < kQueuedResumes; ++i)
-        tunnelDownstreamResume(owner, line);
+    lineReuseBuffer(line, trigger);
+    const size_t controls = kLineControlReserve / tunnelQueuedEventSize();
+    for (size_t i = 0; i < controls; ++i)
+        tunnelDownstreamEst(owner, line);
+    twfRequire(lineRunnableEventCount(line) == controls && lineQueuedCost(line, false).charge == 0,
+               "queued Est signals used Payload space or exceeded the control reserve");
     uint8_t        bytes_on_wire[12];
     const uint32_t length = frame(bytes_on_wire, 0, 1001, "A", 1);
     tunnelNextUpstreamPayload(owner, line, bytes(bytes_on_wire, length, false, 320));
@@ -1675,8 +1689,9 @@ static void queueFirstBackend(tunnel_t *owner, line_t *line)
 /* The current traversal belongs to the source. It can submit a complete
  * datagram to the server, then finish before the backend Init, Payload
  * and managed close have had their turn. */
-static void submitLastDatagram(tunnel_t *owner, line_t *line)
+static void submitLastDatagram(tunnel_t *owner, line_t *line, sbuf_t *trigger)
 {
+    lineReuseBuffer(line, trigger);
     uint8_t        bytes_on_wire[12];
     const uint32_t length = frame(bytes_on_wire, 0, 1001, "A", 1);
     tunnelNextUpstreamPayload(owner, line, bytes(bytes_on_wire, length, true, 320));
@@ -1701,9 +1716,9 @@ static void testCarrierFinishBeforeDelivery(void)
     twfSetCase("orderly carrier Finish cannot revoke an earlier datagram on the live backend");
     begin(false, false, 128);
     startUdp();
-    f.prev->fnPauseU   = submitLastDatagram;
+    f.prev->fnPayloadU = submitLastDatagram;
     f.next->fnPayloadU = observeLastDatagram;
-    tunnelUpstreamPause(f.prev, f.line);
+    tunnelUpstreamPayload(f.prev, f.line, bufferpoolGetSmallBuffer(lineGetBufferPool(f.line)));
     drainWorker();
     twfRequire(! lineIsAlive(f.line) && f.inits == 1 && f.branch_finishes == 1 && f.calls_down == 0 && f.ests == 0 &&
                    f.finishes == 0,
@@ -1732,7 +1747,7 @@ static void testUdpParserTurns(void)
     twfSetCase("4,096 datagrams preserve destinations and order through pressure and new backends");
     begin(false, false, 128);
     startUdp();
-    tunnelUpstreamPause(f.t, f.line);
+    tunnelHoldPressure(f.prev, f.line, false);
     uint8_t *wire   = memoryAllocate(12 * 4096);
     uint32_t length = 0;
     for (unsigned i = 0; i < 4096; ++i)
@@ -1744,8 +1759,8 @@ static void testUdpParserTurns(void)
     f.action   = 1;
     tunnelUpstreamPayload(f.t, f.line, bytes(wire, length, false, 320));
     trojanserver_lstate_t *ls = lineGetState(f.line, f.t);
-    twfRequire((ls->waiting_for_creator || tunnelFeedbackPending(&ls->input_ready)) && ls->pending_udp != 0 &&
-                   ls->pending_udp <= 64 && f.inits && f.calls_up < 64,
+    twfRequire((ls->waiting_for_creator || tunnelNotifyPending(f.t, f.line, true, kNotifyTurn)) &&
+                   ls->pending_udp != 0 && ls->pending_udp <= 64 && f.inits && f.calls_up < 64,
                "worker did not yield with initial writes and feedback still queued");
     datagram(1064, "Z", 1, true);
     drainWorker();
@@ -1763,7 +1778,7 @@ static void testUdpParserTurns(void)
     }
     for (unsigned i = 0; i < ARRAY_SIZE(seen); ++i)
         twfRequire(seen[i] == (i == 64 ? 1U : 64U), "per-destination burst count changed");
-    tunnelUpstreamResume(f.t, f.line);
+    tunnelReleaseInput(f.prev, f.line, false);
     drainWorker();
     twfRequire(f.resumes == 65, "backend permission fan-out missed a peer across a yield");
     end();
@@ -1789,7 +1804,7 @@ static void testUdpParserTurns(void)
     twfSetCase("remembered receiver Pause causes selected backend loss before first delivery");
     begin(false, false, 128);
     startUdp();
-    tunnelUpstreamPause(f.t, f.line);
+    tunnelHoldPressure(f.prev, f.line, false);
     f.boundary = 5;
     f.action   = 8;
     datagram(1001, "A", 1, true);
@@ -1807,7 +1822,8 @@ static void testUdpParserTurns(void)
         startUdp();
         tunnelUpstreamPayload(f.t, f.line, bytes(wire, length, false, 320));
         ls = lineGetState(f.line, f.t);
-        twfRequire((ls->waiting_for_creator || tunnelFeedbackPending(&ls->input_ready)) && ls->pending_udp != 0,
+        twfRequire((ls->waiting_for_creator || tunnelNotifyPending(f.t, f.line, true, kNotifyTurn)) &&
+                       ls->pending_udp != 0,
                    "shutdown fixture did not retain an input obligation");
         if (stop)
         {
@@ -1822,22 +1838,24 @@ static void testUdpParserTurns(void)
             tunnelCloseFrom(f.prev, f.line);
             drainWorker();
         }
-        twfRequire(! lineIsAlive(f.line) && ! (ls->waiting_for_creator || tunnelFeedbackPending(&ls->input_ready)) &&
+        twfRequire(! lineIsAlive(f.line) &&
+                       ! (ls->waiting_for_creator || tunnelNotifyPending(f.t, f.line, true, kNotifyTurn)) &&
                        f.calls_up <= 64,
                    "shutdown continued parsing or leaked a carrier");
         end();
     }
     memoryFree(wire);
 
-    twfSetCase("backend Init and first datagram follow a large backlog of Resume notifications");
+    twfSetCase("backend Init and first datagram follow a large backlog of Est notifications");
     begin(false, false, 128);
     startUdp();
-    f.prev->fnPauseU = queueFirstBackend;
-    tunnelUpstreamPause(f.prev, f.line);
+    f.prev->fnPayloadU = queueFirstBackend;
+    tunnelUpstreamPayload(f.prev, f.line, bufferpoolGetSmallBuffer(lineGetBufferPool(f.line)));
     drainWorker();
+    // The first backend also establishes the client association once.
     twfRequire(lineIsAlive(f.line) && f.inits == 1 && f.calls_up == 1 && f.finishes == 0 &&
-                   f.resumes == kQueuedResumes && f.branch_finishes == 0 && f.up_len == 1 && f.up[0] == 'A' &&
-                   f.ports[0] == 1001,
+                   f.ests == 1 + kLineControlReserve / tunnelQueuedEventSize() && f.branch_finishes == 0 &&
+                   f.up_len == 1 && f.up[0] == 'A' && f.ports[0] == 1001,
                "queued backend startup lost earlier work or the first datagram");
     end();
 }
@@ -1874,14 +1892,14 @@ static void testRetentionAndIndependentDelay(void)
     begin(false, false, 128);
     startUdp();
     datagram(1001, "init", 4, true);
-    tunnelBlockUpstreamPayload(f.t, f.remotes[0]);
+    tunnelHoldUpstreamInput(f.t, f.remotes[0]);
     uint32_t n = 0;
     for (unsigned i = 0; i < 64; ++i)
         n += frame(wire + n, 0, 1001, NULL, 0);
     const uint32_t suffix = frame(wire + n, 3, 1002, NULL, UINT16_MAX);
     tunnelUpstreamPayload(f.t, f.line, bytes(wire, n + suffix, false, 320));
     trojanserver_lstate_t *ls = lineGetState(f.line, f.t);
-    twfRequire((ls->waiting_for_creator || tunnelFeedbackPending(&ls->input_ready)) &&
+    twfRequire((ls->waiting_for_creator || tunnelNotifyPending(f.t, f.line, true, kNotifyTurn)) &&
                    bufferreaderLength(&ls->reader) == suffix,
                "worker yield failed to preserve the next full datagram");
     tunnelUpstreamPayload(f.t, f.line, bytes(wire, kTrojanServerMaxWireBytes - suffix, false, 320));
@@ -1889,7 +1907,8 @@ static void testRetentionAndIndependentDelay(void)
                "exact wire budget was not charged while waiting for the worker");
     tunnelUpstreamPayload(f.t, f.line, bytes("x", 1, false, 320));
     drainWorker();
-    twfRequire(! lineIsAlive(f.line) && ! (ls->waiting_for_creator || tunnelFeedbackPending(&ls->input_ready)),
+    twfRequire(! lineIsAlive(f.line) &&
+                   ! (ls->waiting_for_creator || tunnelNotifyPending(f.t, f.line, true, kNotifyTurn)),
                "wire overflow left a parser wake or reopened the association");
     end();
 
@@ -1920,7 +1939,7 @@ static void testRetentionAndIndependentDelay(void)
         f.action   = 6;
         tunnelUpstreamPayload(f.t, f.line, bytes(wire, n, false, 320));
         twfRequire(f.calls_down == 1 && f.down[0] == 'Z' && f.ests == 0, "synchronous Init reply waited for Est");
-        tunnelDownstreamPause(f.t, f.line);
+        tunnelHoldPressure(f.fallback_inits ? f.fallback : f.next, f.line, true);
         tunnelUpstreamPayload(f.t, f.line, bytes("X", 1, true, 320));
         twfRequire(fallback ? f.replay[f.replay_len - 1] == 'X' : f.up_len == 1,
                    "admitted TCP or inline fallback waited for Resume");
@@ -1931,14 +1950,14 @@ static void testRetentionAndIndependentDelay(void)
     begin(true, false, 128);
     ((trojanserver_tstate_t *) tunnelGetState(f.t))->fallback_replay_config.delay_ms = 7;
     tunnelUpstreamPayload(f.t, f.line, bytes("A", 1, true, 320));
-    tunnelDownstreamPause(f.t, f.line);
+    tunnelHoldPressure(f.fallback_inits ? f.fallback : f.next, f.line, true);
     tunnelUpstreamPayload(f.t, f.line, bytes("B", 1, true, 320));
     fallbackFinishDriveDelayedTask();
     twfRequire(! f.calls_fallback && ! g_fallback_finish_task.pending, "due batch crossed Pause or retried its timer");
     tunnelUpstreamPayload(f.t, f.line, bytes("C", 1, true, 320));
     twfRequire(tunnelReceiverPayloadPending(f.t, f.line, true) && ! g_fallback_finish_task.pending,
                "new input joined a paused batch after its delay elapsed");
-    tunnelDownstreamResume(f.t, f.line);
+    tunnelReleaseInput(f.fallback_inits ? f.fallback : f.next, f.line, true);
     twfRequire(f.calls_fallback == 1 && f.replay_len == 2 && memcmp(f.replay, "AB", 2) == 0 &&
                    g_fallback_finish_task.pending,
                "Resume lost the due batch or skipped the next delay");
@@ -2138,6 +2157,7 @@ int main(void)
     testFallback();
     testFallbackLocalReplies();
     testLimitsAndFailures();
+    testTransientReceiverHold();
     testDestinationRotation();
     testRetiringDestination();
     testCreatorCapacity();

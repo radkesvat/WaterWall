@@ -1,6 +1,7 @@
 #include "../common/transport.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 
 /* Finish decoding the current slice before taking another one. The receive
  * owner releases the unread suffix and closes on false. */
@@ -72,15 +73,8 @@ static void rejectInput(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 
 static void drainReceive(httpclient_lstate_t *ls);
 
-static void releaseReader(void *userdata)
+void httpclientResumeReceive(httpclient_lstate_t *ls)
 {
-    httpclient_lstate_t *ls = userdata;
-    httpReceiveDone(&ls->receive, ls->tunnel, ls->line, false, releaseReader);
-}
-
-static void resumeReceive(void *userdata)
-{
-    httpclient_lstate_t *ls = userdata;
     if (! ls->split_retiring)
         drainReceive(ls);
 }
@@ -92,22 +86,12 @@ void httpclientUpdateRead(httpclient_lstate_t *ls)
         ls->runtime_proto == kHttpClientRuntimeWaitUpgrade || (ts->websocket_enabled && ! ls->websocket_active);
     const bool control = negotiating || ls->prev_finished ||
                          (ls->runtime_proto == kHttpClientRuntimeHttp2 && h2DataPendingBytes(&ls->h2_data) != 0);
-    httpReceiveControl(&ls->receive, ls->tunnel, ls->line, false, control, resumeReceive);
+    httpReceiveControl(&ls->receive, ls->tunnel, ls->line, false, control);
 }
 
-void httpclientReadPressure(tunnel_t *t, line_t *l, bool paused)
+void httpclientLinkReader(httpclient_lstate_t *wire, line_t *target)
 {
-    const httpclient_lstate_t *ls   = lineGetState(l, t);
-    line_t                    *wire = l;
-    if (ls->line_role == kHttpClientLineApplication)
-        wire = ls->carrier_line;
-    else if (ls->split_role == kHttpClientSplitRoleMain)
-        wire = ls->split_download_line;
-    if (wire == NULL)
-        return;
-
-    httpclient_lstate_t *wire_ls = lineGetState(wire, t);
-    httpReceivePressure(&wire_ls->receive, t, wire, false, paused, resumeReceive);
+    httpReceiveLink(&wire->receive, wire->tunnel, wire->line, target, false);
 }
 
 void httpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -139,7 +123,7 @@ static void drainReceive(httpclient_lstate_t *ls)
     for (unsigned slices = 0;; ++slices)
     {
         line_t                     *target = httpclientDownstreamTargetLine(ls, l);
-        const http_receive_result_t ready  = httpReceiveCheck(receive, t, l, target, false, slices, resumeReceive);
+        const http_receive_result_t ready  = httpReceiveCheck(receive, t, l, target, false, slices);
         if (ready == kHttpReceiveWaiting)
             return;
         if (ready == kHttpReceiveRejected)
@@ -178,7 +162,7 @@ static void drainReceive(httpclient_lstate_t *ls)
             return;
         }
     }
-    releaseReader(ls);
+    httpReceiveDone(&ls->receive, t, l, false);
     if (ls->split_role == kHttpClientSplitRoleNone)
         httpclientUpdateRead(ls);
     if (ls->pending_up_draining)
@@ -191,11 +175,11 @@ static void drainReceive(httpclient_lstate_t *ls)
         }
     }
     /* A deferred wire EOF must reach close processing with uploads still gated. */
-    else if (! ls->next_finished && ls->startup.owner != NULL && ! ls->startup.ready &&
-             (ls->websocket_active || ls->runtime_proto == kHttpClientRuntimeUpgradedRaw))
+    else if (! ls->next_finished && tunnelInputHeld(t, l, true) &&
+             ((ls->runtime_proto == kHttpClientRuntimeHttp1 && ls->websocket_active) ||
+              ls->runtime_proto == kHttpClientRuntimeUpgradedRaw))
     {
-        if (! tunnelStartupOpen(&ls->startup, ! ls->websocket_active))
-            httpclientTransportCloseBothDirections(t, l, ls);
+        tunnelStartupOpen(t, l, ! ls->websocket_active);
         return;
     }
     httpclientProgressClose(t, l, ls);

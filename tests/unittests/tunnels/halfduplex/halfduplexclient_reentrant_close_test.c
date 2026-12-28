@@ -9,6 +9,8 @@
 /* Synchronous sibling close may re-entrantly finish the borrowed main line. */
 
 #include "HalfDuplexClient/structure.h"
+#include "fixtures/payload_gate.h"
+#include "tunnel_flow_advanced.h"
 
 #include "fixtures/controlled_clock.h"
 #include "fixtures/managed_lines.h"
@@ -47,12 +49,13 @@ wtimer_t *__wrap_wtimerAddDeadline(wloop_t *loop, wtimer_cb callback, uint32_t d
 
 typedef struct runtime_fixture_s
 {
+    twf_payload_gate_t    gate;
     twf_worker_env_t      env;
     tunnel_chain_t       *chain;
     node_t                client_node;
     tunnel_t             *client, *prev, *next, *download_next;
     line_t               *main, *upload, *download;
-    unsigned              mode, init_count, est_count, pause_count, resume_count, read_pauses, read_resumes;
+    unsigned              mode, init_count, est_count;
     unsigned              upload_callbacks, download_callbacks, finishes;
     unsigned              owner_finishes, upload_finishes, download_finishes;
     unsigned              owner_aborts, upload_aborts, download_aborts;
@@ -60,7 +63,7 @@ typedef struct runtime_fixture_s
     size_t                upload_length;
     uint8_t               response[32];
     size_t                response_length;
-    bool                  injected, close_upload_during_drain, inject_large_ready_upload;
+    bool                  owner_lost, close_upload_during_drain, inject_large_ready_upload;
     bool                  retain_main, finish_on_resume, retirement_case, delayed_pause;
     upload_finish_stage_t upload_finish_stage;
 } runtime_fixture_t;
@@ -94,6 +97,8 @@ static void runtimeOwnerFinish(tunnel_t *t, line_t *l)
     ++r.owner_finishes;
     twfRequire(lineIsAlive(l), "owner lost main before the terminal callback");
 }
+static void runtimeOwnerLoss(tunnel_t *t, line_t *l);
+
 static void runtimeChildFinish(tunnel_t *t, line_t *l)
 {
     twfRequire(t == (l == r.upload ? r.next : r.download_next), "Finish used the wrong branch");
@@ -104,55 +109,45 @@ static void runtimeChildFinish(tunnel_t *t, line_t *l)
     else
         ++r.download_finishes;
     if (r.mode == 14 && l == r.upload && lineIsAlive(r.download))
-        tunnelUpstreamPause(r.download_next, r.download);
+        tunnelDownstreamEst(r.download_next, r.download);
     if (r.mode == 17 && l == r.upload)
-        tunnelDownstreamResume(r.prev, r.main);
-}
-static void runtimePause(tunnel_t *t, line_t *l)
-{
-    discard t;
-    twfRequire(l == r.main, "Pause escaped child mapping");
-    ++r.pause_count;
-    if (r.upload_finish_stage == kUploadFinishDuringUploadIntro && r.upload_callbacks)
-        tunnelUpstreamPause(r.next, r.upload);
-    if ((r.mode == 8 || r.mode == 9) && ! r.injected)
     {
-        r.injected = true;
-        tunnelNextUpstreamPayload(r.prev, l, runtimePayload("A", 1));
-        tunnelNextUpstreamPause(r.prev, l);
+        r.prev->fnEstD = runtimeOwnerLoss;
+        tunnelDownstreamEst(r.prev, r.main);
     }
 }
-static void runtimeResume(tunnel_t *t, line_t *l)
+static bool uploadHeld(void)
 {
-    discard t;
-    twfRequire(l == r.main, "Resume escaped child mapping");
-    ++r.resume_count;
-    if (r.finish_on_resume || r.mode == 6 || r.mode == 17)
-    {
-        tunnelCloseFrom(t, l);
-    }
+    return tunnelConsumerPaused(r.prev, r.main, true);
 }
-static void runtimeReadPause(tunnel_t *t, line_t *l)
+
+static bool downloadHeld(void)
 {
-    // A cross-line owner action runs on the target's own callback.
-    if (l == r.upload || r.mode == 14)
-    {
-        if (r.upload_finish_stage == kUploadFinishDuringUploadIntro)
-            twfRequire(tunnelReceiverPayloadPending(r.client, r.main, true),
-                       "intro callback did not retain the paused upload");
-        tunnelCloseFrom(t, l);
-        return;
-    }
-    twfRequire(t == r.download_next, "read Pause used the wrong branch");
-    twfRequire(l == r.download, "application read Pause used uninitialized/wrong child");
-    ++r.read_pauses;
+    return tunnelConsumerPaused(r.download_next, r.download, false);
 }
-static void runtimeReadResume(tunnel_t *t, line_t *l)
+
+static void runtimeOwnerLoss(tunnel_t *t, line_t *l)
 {
-    twfRequire(t == r.download_next, "read Resume used the wrong branch");
-    twfRequire(l == r.download, "application read Resume used uninitialized/wrong child");
-    ++r.read_resumes;
+    twfRequire(t == r.prev && l == r.main, "closure targeted the wrong application");
+    r.owner_lost = true;
+    tunnelCloseFrom(t, l);
 }
+
+static void runtimeTransportLoss(tunnel_t *t, line_t *l)
+{
+    twfRequire(l == r.upload || (l == r.download && r.mode == 14), "loss used the wrong child");
+    if (r.upload_finish_stage == kUploadFinishDuringUploadIntro)
+        twfRequire(tunnelReceiverPayloadPending(r.client, r.main, true),
+                   "intro callback did not retain the paused upload");
+    tunnelCloseFrom(t, l);
+}
+
+static void closeWhenReleased(void)
+{
+    r.prev->onRetryUpstream = runtimeOwnerLoss;
+    twfRequire(tunnelWriteUpstream(r.prev, r.main) == kTunnelFlowWaiting, "expected a held upload before owner close");
+}
+
 static void runtimeEstablished(tunnel_t *t, line_t *l)
 {
     discard t;
@@ -163,7 +158,14 @@ static void runtimeEstablished(tunnel_t *t, line_t *l)
         tunnelCloseFrom(t, l);
     }
     else if (r.mode != 7 && (r.mode < 10 || r.mode == 14))
-        tunnelNextUpstreamPayload(r.prev, l, runtimePayload(r.mode == 8 || r.mode == 9 ? "B" : "A", 1));
+    {
+        tunnelNextUpstreamPayload(r.prev, l, runtimePayload("A", 1));
+        if (r.mode == 8 || r.mode == 9)
+        {
+            tunnelHoldPressure(r.prev, l, false);
+            tunnelNextUpstreamPayload(r.prev, l, runtimePayload("B", 1));
+        }
+    }
 }
 static void runtimeInitialize(tunnel_t *t, line_t *l)
 {
@@ -176,23 +178,23 @@ static void runtimeInitialize(tunnel_t *t, line_t *l)
         r.download = l;
     if (r.mode == 0 && r.init_count == 1)
     {
-        tunnelNextUpstreamPause(r.prev, r.main);
-        tunnelNextUpstreamResume(r.prev, r.main);
+        tunnelHoldPressure(r.prev, r.main, false);
+        tunnelReleaseInput(r.prev, r.main, false);
     }
     if (r.mode == 8 || r.mode == 9)
     {
         if (r.init_count == 1 || r.mode == 9)
-            tunnelPrevDownstreamPause(t, l);
+            tunnelHoldPressure(t, l, true);
     }
     if (r.retirement_case && r.upload_finish_stage == kUploadFinishDuringDownloadIntro)
     {
         if (r.init_count == 1)
-            tunnelPrevDownstreamPause(t, l);
+            tunnelHoldPressure(t, l, true);
     }
     if (r.retirement_case && r.upload_finish_stage == kUploadFinishDuringDownloadInit)
     {
         if (r.init_count == 2)
-            tunnelUpstreamPause(r.next, r.upload);
+            tunnelDownstreamEst(r.next, r.upload);
         return;
     }
     if (r.mode == 3 || r.mode == 4)
@@ -202,7 +204,7 @@ static void runtimeInitialize(tunnel_t *t, line_t *l)
         return;
     }
     if (r.mode == 18 && l == r.download)
-        tunnelBlockUpstreamPayload(t, l);
+        twfParkPayload(&r.gate, t, l, true);
     if (r.mode != 7)
         tunnelPrevDownstreamEst(t, l);
 }
@@ -250,17 +252,19 @@ static void runtimeReceive(tunnel_t *t, line_t *l, sbuf_t *buf)
         r.delayed_pause = false;
         for (unsigned i = 0; i < 80; ++i)
             tunnelPrevDownstreamEst(t, l);
-        tunnelPrevDownstreamPause(t, l);
+        tunnelHoldPressure(t, l, true);
     }
     if (r.retirement_case)
     {
         if (r.upload_finish_stage == kUploadFinishDuringDownloadIntro && l == r.download)
-            tunnelUpstreamPause(r.next, r.upload);
+            tunnelDownstreamEst(r.next, r.upload);
         if (r.upload_finish_stage == kUploadFinishDuringUploadIntro && l == r.upload)
         {
-            tunnelPrevDownstreamPause(r.next, r.upload);
+            tunnelHoldPressure(r.next, r.upload, true);
             tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("queued", 6));
-            tunnelUpstreamPause(r.next, r.upload);
+            if (r.finish_on_resume)
+                closeWhenReleased();
+            tunnelDownstreamEst(r.next, r.upload);
         }
     }
     if (l == r.download)
@@ -268,12 +272,15 @@ static void runtimeReceive(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (r.mode == 1)
         {
             tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("B", 1));
-            tunnelPrevDownstreamPause(r.next, r.upload);
+            tunnelHoldPressure(r.next, r.upload, true);
         }
         if (r.mode == 5)
             tunnelCloseFrom(t, l);
         if (r.mode == 6)
-            tunnelDownstreamResume(r.prev, r.main);
+        {
+            r.prev->fnEstD = runtimeOwnerLoss;
+            tunnelDownstreamEst(r.prev, r.main);
+        }
     }
 }
 
@@ -289,8 +296,9 @@ static void runtimeResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
 }
 
-static void startAndUpload(tunnel_t *owner, line_t *line)
+static void startAndUpload(tunnel_t *owner, line_t *line, sbuf_t *buf)
 {
+    lineReuseBuffer(line, buf);
     tunnelNextUpstreamInit(owner, line);
     tunnelNextUpstreamPayload(owner, line, runtimePayload("A", 1));
     twfRequire(! r.init_count && ! r.download_callbacks && ! r.upload_callbacks,
@@ -315,21 +323,18 @@ static void runtimeSetup(void)
     ts->upload_tunnel             = r.next;
     ts->download_tunnel           = r.download_next;
     r.prev->onLineCleanup = r.next->onLineCleanup = r.download_next->onLineCleanup = runtimeCleanup;
+
     r.prev->fnFinishD             = runtimeOwnerFinish;
     r.prev->fnPayloadD            = runtimeResponse;
     r.prev->fnEstD                = runtimeEstablished;
-    r.prev->fnPauseD              = runtimePause;
-    r.prev->fnResumeD             = runtimeResume;
+    r.next->fnEstD                = runtimeTransportLoss;
+    r.download_next->fnEstD       = runtimeTransportLoss;
     r.next->fnInitU               = runtimeInitialize;
     r.download_next->fnInitU      = runtimeInitialize;
     r.next->fnFinishU             = runtimeChildFinish;
     r.download_next->fnFinishU    = runtimeChildFinish;
     r.next->fnPayloadU            = runtimeReceive;
     r.download_next->fnPayloadU   = runtimeReceive;
-    r.next->fnPauseU              = runtimeReadPause;
-    r.download_next->fnPauseU     = runtimeReadPause;
-    r.next->fnResumeU             = runtimeReadResume;
-    r.download_next->fnResumeU    = runtimeReadResume;
     tunnel_t *path[]              = {r.prev, r.client, r.download_next, r.next};
     r.chain                       = twfChainCreate(path, split_paths ? 4 : 3, false);
     r.main                        = twfObservedLine(r.prev);
@@ -338,8 +343,8 @@ static void runtimeSetup(void)
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(r.main), IP_PROTO_TCP);
     if (r.mode == 18)
     {
-        r.prev->fnPauseU = startAndUpload;
-        tunnelUpstreamPause(r.prev, r.main);
+        r.prev->fnPayloadU = startAndUpload;
+        tunnelUpstreamPayload(r.prev, r.main, runtimePayload("start", 5));
     }
     else
         tunnelNextUpstreamInit(r.prev, r.main);
@@ -388,7 +393,7 @@ static void runRuntimeCase(unsigned mode)
     runtimeSetup();
     if (mode >= 10 && mode <= 13)
     {
-        tunnelBlockUpstreamPayload(r.download_next, r.download);
+        twfParkPayload(&r.gate, r.download_next, r.download, true);
         if (mode == 11 || mode == 13)
         {
             const size_t length = mode == 11 ? kHalfDuplexClientMaxPendingBytes + 1U : 0;
@@ -405,10 +410,10 @@ static void runRuntimeCase(unsigned mode)
             twfRequire(lineIsAlive(r.main) &&
                            bufferqueueGetEntryCount(&halfduplexclientGetPair(r.client, r.main)->pending) == 1,
                        "exact temporary input bound refused");
-            tunnelUnblockUpstreamPayload(r.download_next, r.download);
+            twfReleasePayload(&r.gate);
             if (mode == 10)
             {
-                twfRequire(r.upload_length == kHLFDIntroSize + kTunnelPayloadHandoffBytes && ! r.resume_count,
+                twfRequire(r.upload_length == kHLFDIntroSize + kTunnelPayloadHandoffBytes && uploadHeld(),
                            "large retained intro did not yield with the unsent suffix held");
                 runtimeTurn();
                 runtimeTurn();
@@ -446,22 +451,21 @@ static void runRuntimeCase(unsigned mode)
     {
         if (mode == 1)
         {
-            twfRequire(r.download_callbacks == 1 && ! r.upload_callbacks && ! r.resume_count &&
+            twfRequire(r.download_callbacks == 1 && ! r.upload_callbacks && uploadHeld() &&
                            tunnelReceiverPayloadPending(r.client, r.main, true),
                        "download reaction failed to hold both the unsent intro and nested input");
-            tunnelPrevDownstreamResume(r.next, r.upload);
+            tunnelReleaseInput(r.next, r.upload, true);
             runtimeTurn();
         }
         if (mode == 0)
         {
-            twfRequire(r.read_pauses == 1 && r.read_resumes == 1,
-                       "queued read notifications did not follow download Init");
-            tunnelNextUpstreamPause(r.prev, r.main);
-            tunnelNextUpstreamPause(r.prev, r.main);
-            tunnelNextUpstreamResume(r.prev, r.main);
-            tunnelNextUpstreamResume(r.prev, r.main);
-            twfRequire(r.read_pauses == 3 && r.read_resumes == 3,
-                       "application read notifications were filtered after child Init");
+            twfRequire(! downloadHeld(), "transient hold survived Init");
+            tunnelHoldPressure(r.prev, r.main, false);
+            tunnelHoldPressure(r.prev, r.main, false);
+            twfRequire(downloadHeld() && ! tunnelConsumerPaused(r.next, r.upload, false),
+                       "application reply pressure was mapped to the wrong transport");
+            tunnelReleaseInput(r.prev, r.main, false);
+            twfRequire(! downloadHeld(), "repeated hold required two releases");
         }
         if (mode == 7)
         {
@@ -470,13 +474,13 @@ static void runRuntimeCase(unsigned mode)
         }
         if (mode == 8 || mode == 9)
         {
-            twfRequire(r.upload_length == 0 && r.est_count == 1 && r.read_pauses == 1,
-                       "Init backlog drained through Pause or lost pending read Pause");
-            tunnelPrevDownstreamResume(r.next, r.upload);
+            twfRequire(r.upload_length == 0 && r.est_count == 1 && downloadHeld(),
+                       "Init backlog drained through hold or lost pending read hold");
+            tunnelReleaseInput(r.next, r.upload, true);
             if (mode == 9)
             {
-                twfRequire(r.upload_length == 0 && r.resume_count == 0, "one child Resume cleared sibling pressure");
-                tunnelPrevDownstreamResume(r.download_next, r.download);
+                twfRequire(r.upload_length == 0 && uploadHeld(), "one child release cleared sibling pressure");
+                tunnelReleaseInput(r.download_next, r.download, true);
             }
             runtimeTurn();
         }
@@ -500,7 +504,7 @@ static void runRuntimeCase(unsigned mode)
                        "exact temporary byte limit truncated input");
         if (mode == 1)
             twfRequire(bufferqueueGetEntryCount(&halfduplexclientGetPair(r.client, r.main)->pending) == 0,
-                       "first-intro nested batch stranded behind Pause");
+                       "first-intro nested batch stranded behind hold");
         if (mode == 12)
             twfRequire(r.upload_callbacks == 1, "temporary charge equality lost empty admitted inputs");
         tunnelCloseFrom(r.prev, r.main);
@@ -518,11 +522,12 @@ static void caseSourceFinishDrainsUpload(source_close_case_t scenario)
     memoryZero(&r, sizeof(r));
     r.mode = 16;
     runtimeSetup();
-    tunnelNextUpstreamPause(r.prev, r.main);
-    tunnelBlockUpstreamPayload(r.download_next, r.download);
+    tunnelHoldPressure(r.prev, r.main, false);
+    twfRequire(downloadHeld(), "application did not hold downloads");
+    twfParkPayload(&r.gate, r.download_next, r.download, true);
     tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("AB", 2));
-    tunnelPrevDownstreamPause(r.next, r.upload);
-    tunnelUnblockUpstreamPayload(r.download_next, r.download);
+    tunnelHoldPressure(r.next, r.upload, true);
+    twfReleasePayload(&r.gate);
     twfRequire(! r.upload_length && r.download_callbacks == 1, "upload escaped pressure during download setup");
     halfduplexclient_tstate_t *ts = tunnelGetState(r.client);
 
@@ -530,7 +535,7 @@ static void caseSourceFinishDrainsUpload(source_close_case_t scenario)
     tunnelCloseFrom(r.prev, r.main);
     refuse_close_timer = false;
     runtimeTurn();
-    twfRequire(r.read_pauses == 1 && r.read_resumes == 1 && r.download_callbacks == 1,
+    twfRequire((! lineIsAlive(r.download) || ! downloadHeld()) && r.download_callbacks == 1,
                "source Finish left an obsolete download hold or skipped its intro");
     if (scenario != kUploadDrainTimerRefused)
     {
@@ -538,8 +543,8 @@ static void caseSourceFinishDrainsUpload(source_close_case_t scenario)
                        ts->pairs[0]->deadline.timer != NULL,
                    "source Finish retired a child before its paused body drained");
         const uint64_t deadline = ts->pairs[0]->deadline.deadline_ms;
-        tunnelPrevDownstreamPause(r.next, r.upload);
-        twfRequire(ts->pairs[0]->deadline.deadline_ms == deadline, "repeat Pause restarted the upload drain deadline");
+        tunnelHoldPressure(r.next, r.upload, true);
+        twfRequire(ts->pairs[0]->deadline.deadline_ms == deadline, "repeat hold restarted the upload drain deadline");
     }
     if (scenario == kSourceDrainAfterDownloadFinish)
     {
@@ -563,7 +568,7 @@ static void caseSourceFinishDrainsUpload(source_close_case_t scenario)
     else if (scenario < kUploadDrainDeadline)
     {
         r.close_upload_during_drain = scenario == kUploadClosedDuringDrain;
-        tunnelPrevDownstreamResume(r.next, r.upload);
+        tunnelReleaseInput(r.next, r.upload, true);
         runtimeTurn();
     }
 
@@ -604,12 +609,12 @@ static void caseDownloadEOFDuringDrain(bool partial)
     runtimeSetup();
     r.download_next->fnFinishU = deferDownloadFinish;
 
-    // Stop before the upload intro under Pause, or after the first piece at the handoff limit.
-    tunnelBlockUpstreamPayload(r.download_next, r.download);
+    // Stop before the upload intro under hold, or after the first piece at the handoff limit.
+    twfParkPayload(&r.gate, r.download_next, r.download, true);
     tunnelNextUpstreamPayload(r.prev, r.main, partial ? pendingLimitPayload(false) : runtimePayload("AB", 2));
     if (! partial)
-        tunnelPrevDownstreamPause(r.next, r.upload);
-    tunnelUnblockUpstreamPayload(r.download_next, r.download);
+        tunnelHoldPressure(r.next, r.upload, true);
+    twfReleasePayload(&r.gate);
     twfRequire(r.download_callbacks == 1 &&
                    r.upload_length == (partial ? kHLFDIntroSize + kTunnelPayloadHandoffBytes : 0),
                "expected a delivered download intro and a retained upload");
@@ -619,7 +624,7 @@ static void caseDownloadEOFDuringDrain(bool partial)
     twfRequire(! lineIsAlive(r.main) && tunnelFinishIsDeferred(r.download_next, r.download),
                "expected detached application and unfinished download EOF");
     if (! partial)
-        tunnelPrevDownstreamResume(r.next, r.upload);
+        tunnelReleaseInput(r.next, r.upload, true);
     runtimeTurn();
     runtimeTurn();
 
@@ -641,8 +646,8 @@ static void caseUploadFinishKeepsResponse(upload_finish_stage_t stage, bool hold
     twfSetCase(stage == kUploadFinishDuringDownloadInit    ? "HalfDuplex upload Finish during download Init"
                : stage == kUploadFinishDuringDownloadIntro ? "HalfDuplex upload Finish before upload intro"
                : stage == kUploadFinishDuringUploadIntro   ? "HalfDuplex upload Finish during upload intro"
-               : finish_on_resume                          ? "HalfDuplex upload retirement Resume closes application"
-               : hold_download                             ? "HalfDuplex upload retirement preserves download Pause"
+               : finish_on_resume                          ? "HalfDuplex upload retirement release closes application"
+               : hold_download                             ? "HalfDuplex upload retirement preserves download hold"
                : retain_main                               ? "HalfDuplex response tail with borrowed main retained"
                                                            : "HalfDuplex upload-first Finish preserves response tail");
     memoryZero(&r, sizeof(r));
@@ -661,7 +666,7 @@ static void caseUploadFinishKeepsResponse(upload_finish_stage_t stage, bool hold
 
     if (stage == kUploadFinishDuringDownloadIntro)
     {
-        tunnelPrevDownstreamResume(r.next, r.upload);
+        tunnelReleaseInput(r.next, r.upload, true);
         runtimeTurn();
     }
     if (stage == kUploadFinishDuringDownloadInit || stage == kUploadFinishDuringDownloadIntro)
@@ -685,13 +690,15 @@ static void caseUploadFinishKeepsResponse(upload_finish_stage_t stage, bool hold
     {
         if (stage == kUploadFinishAfterStartup)
         {
-            twfRequire(r.pause_count == 1 && r.resume_count == 1, "initial handoff lost pressure settlement");
-            r.pause_count = r.resume_count = 0;
+            twfRequire(! uploadHeld(), "initial handoff lost pressure settlement");
             r.finish_on_resume             = finish_on_resume;
             tunnelPrevDownstreamPayload(r.download_next, r.download, runtimePayload(prefix, sizeof(prefix)));
-            tunnelPrevDownstreamPause(r.next, r.upload);
+            tunnelHoldPressure(r.next, r.upload, true);
             if (hold_download)
-                tunnelPrevDownstreamPause(r.download_next, r.download);
+                tunnelHoldPressure(r.download_next, r.download, true);
+            twfRequire(uploadHeld(), "child hold did not reach the application");
+            if (finish_on_resume)
+                closeWhenReleased();
             tunnelCloseFrom(r.next, r.upload);
         }
         runtimeTurn();
@@ -699,13 +706,12 @@ static void caseUploadFinishKeepsResponse(upload_finish_stage_t stage, bool hold
         if (! finish_on_resume)
             twfRequire(lineIsAlive(r.main) && lineIsAlive(r.download),
                        "upload Finish closed download before the response tail arrived");
-        twfRequireEqualU32(r.pause_count, 1, "upload pressure was not mapped to main exactly once");
-        twfRequireEqualU32(
-            r.resume_count, hold_download ? 0 : 1, "upload retirement did not reconcile aggregate producer pressure");
+        if (! finish_on_resume)
+            twfRequire(uploadHeld() == hold_download, "retirement lost the surviving child's pressure");
         if (finish_on_resume)
         {
             twfRequire(! lineIsAlive(r.main) && ! lineIsAlive(r.download),
-                       "application Finish during retirement Resume retained the pair");
+                       "application Finish during retirement release retained the pair");
             twfRequireEqualU32(r.owner_finishes, 0, "retirement reflected Finish toward the closing application");
             twfRequireEqualU32(r.download_finishes, 1, "reentrant application Finish did not close download once");
         }
@@ -722,15 +728,15 @@ static void caseUploadFinishKeepsResponse(upload_finish_stage_t stage, bool hold
             twfRequireEqualU32(r.upload_callbacks, upload_callbacks, "late application payload reached retired upload");
             twfRequire(bufferqueueGetEntryCount(&pair->pending) == 0,
                        "late application payload was queued after upload retirement");
-            tunnelNextUpstreamPause(r.prev, r.main);
-            tunnelNextUpstreamResume(r.prev, r.main);
-            twfRequireEqualU32(r.read_pauses, 1, "application Pause lost the surviving download mapping");
-            twfRequireEqualU32(r.read_resumes, 1, "application Resume lost the surviving download mapping");
+            tunnelHoldPressure(r.prev, r.main, false);
+            twfRequire(downloadHeld(), "application pressure lost the surviving download mapping");
+            tunnelReleaseInput(r.prev, r.main, false);
+            twfRequire(! downloadHeld(), "held download did not restart");
             if (hold_download)
             {
-                tunnelPrevDownstreamResume(r.download_next, r.download);
+                tunnelReleaseInput(r.download_next, r.download, true);
                 runtimeTurn();
-                twfRequireEqualU32(r.resume_count, 1, "download Resume stranded main after upload retirement");
+                twfRequire(! uploadHeld(), "download release stranded main after upload retirement");
             }
             if (stage == kUploadFinishDuringUploadIntro)
                 tunnelPrevDownstreamPayload(r.download_next, r.download, runtimePayload(prefix, sizeof(prefix)));
@@ -762,17 +768,16 @@ static void startEstablishedPair(void)
     runtimeSetup();
     tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("A", 1));
     twfRequire(r.upload_callbacks == 1 && r.download_callbacks == 1 && r.upload_length == kHLFDIntroSize + 1 &&
-                   r.upload_bytes[kHLFDIntroSize] == 'A' && r.pause_count == 1 && r.resume_count == 1,
+                   r.upload_bytes[kHLFDIntroSize] == 'A' && ! uploadHeld(),
                "both introductions and A must settle before upload retirement");
-    r.pause_count = r.resume_count = 0;
 }
 
 static void parkApplicationInput(unsigned count)
 {
-    tunnelPrevDownstreamPause(r.next, r.upload);
+    tunnelHoldPressure(r.next, r.upload, true);
     for (unsigned i = 0; i < count; ++i)
         tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("X", 1));
-    twfRequire(r.pause_count == 1 && ! r.resume_count && lineQueuedPayloadCount(r.main, true) == count &&
+    twfRequire(uploadHeld() && lineQueuedPayloadCount(r.main, true) == count &&
                    ! tunnelPayloadPending(r.upload, true) && r.upload_callbacks == 1,
                "input was not parked at the client on the main line");
 }
@@ -783,12 +788,12 @@ static void caseRetiredUploadTail(bool blocked, bool same_turn)
     startEstablishedPair();
     parkApplicationInput(1);
     if (blocked)
-        tunnelBlockDownstreamPayload(r.prev, r.main);
+        tunnelHoldDownstreamInput(r.prev, r.main);
     if (same_turn)
     {
-        // Withdraw Pause explicitly so both Finishes can enter before the main line's discard action.
+        // Withdraw hold explicitly so both Finishes can enter before the main line's discard action.
         wloopEnterOperation();
-        tunnelPrevDownstreamResume(r.next, r.upload);
+        tunnelReleaseInput(r.next, r.upload, true);
     }
     tunnelCloseFrom(r.next, r.upload);
     tunnelPrevDownstreamPayload(r.download_next, r.download, runtimePayload("tail", 4));
@@ -804,7 +809,7 @@ static void caseRetiredUploadTail(bool blocked, bool same_turn)
         twfRequire(lineIsAlive(r.main) && ! r.owner_finishes && ! r.response_length &&
                        tunnelReceiverPayloadPending(r.prev, r.main, false),
                    "download Finish lost or passed the blocked reply");
-        tunnelUnblockDownstreamPayload(r.prev, r.main);
+        tunnelReleaseDownstreamInput(r.prev, r.main);
     }
     twfRequire(r.response_length == 4 && memoryEqual(r.response, "tail", 4) && r.owner_finishes == 1 &&
                    ! r.owner_aborts && r.upload_callbacks == 1,
@@ -822,7 +827,7 @@ static void lateApplicationInput(tunnel_t *owner, line_t *main, sbuf_t *buf)
 
 static void caseRetiredUploadPressure(bool late)
 {
-    twfSetCase("HalfDuplexClient settles obsolete input through a second transport Pause");
+    twfSetCase("HalfDuplexClient settles obsolete input through a second transport hold");
     startEstablishedPair();
     parkApplicationInput(late ? 1 : 160);
     tunnelCloseFrom(r.next, r.upload);
@@ -834,24 +839,22 @@ static void caseRetiredUploadPressure(bool late)
         tunnelPrevDownstreamPayload(r.download_next, r.download, runtimePayload("R", 1));
         runtimeTurn();
         twfRequire(lineIsAlive(r.main), "late input ended the response path");
-        const halfduplexclient_pair_t *pair = halfduplexclientGetPair(r.client, r.main);
-        twfRequire(tunnelReceiverPayloadPending(r.client, r.main, true) && tunnelFeedbackPending(&pair->delivery) &&
-                       pair->delivery.kind == kTunnelDecisionInputDrained && ! r.resume_count,
-                   "late input did not cross a yield under the original producer hold");
+        twfRequire(tunnelReceiverPayloadPending(r.client, r.main, true) && ! tunnelInputHeld(r.client, r.main, true),
+                   "late input did not cross a yield through the obsolete upload");
     }
-    tunnelPrevDownstreamPause(r.download_next, r.download);
+    tunnelHoldPressure(r.download_next, r.download, true);
     runtimeTurn();
-    twfRequire(lineIsAlive(r.main) && ! r.resume_count && ! tunnelInputBlocked(r.client, r.main, true),
+    twfRequire(lineIsAlive(r.main) && uploadHeld() && ! tunnelInputGated(r.client, r.main, true),
                "download pressure released the producer or blocked obsolete input");
-    tunnelPrevDownstreamResume(r.download_next, r.download);
+    tunnelReleaseInput(r.download_next, r.download, true);
     for (unsigned i = 0; i < 10; ++i)
         runtimeTurn();
     twfRequire(lineIsAlive(r.main) && lineIsAlive(r.download), "repeated pressure ended the response path");
     const halfduplexclient_pair_t *pair = halfduplexclientGetPair(r.client, r.main);
-    twfRequire(r.pause_count == 1 && r.resume_count == 1 && r.upload_callbacks == 1 &&
-                   ! lineQueuedPayloadCount(r.main, true) && ! tunnelFeedbackPending(&pair->delivery) &&
-                   ! wloopDeferPending(&pair->wake) && ! pair->source_pause_sent,
-               "obsolete input stranded the producer or caused duplicate Resume");
+    twfRequire(! uploadHeld() && r.upload_callbacks == 1 && ! lineQueuedPayloadCount(r.main, true) &&
+                   ! tunnelNotifyPending(r.client, r.download, true, kNotifyDelivery | kNotifyWritable) &&
+                   ! wloopDeferPending(&pair->wake) && ! tunnelInputReleasing(r.client, r.main, true),
+               "obsolete input stranded the producer or caused duplicate release");
     tunnelCloseFrom(r.download_next, r.download);
     runtimeTeardown();
 }
@@ -862,7 +865,7 @@ static void caseRequiredUploadLost(bool at_transport)
     startEstablishedPair();
     if (at_transport)
     {
-        tunnelBlockUpstreamPayload(r.next, r.upload);
+        twfParkPayload(&r.gate, r.next, r.upload, true);
         tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("X", 1));
         twfRequire(tunnelReceiverPayloadPending(r.next, r.upload, true), "upload did not reach the transport queue");
     }
@@ -900,7 +903,7 @@ static void caseSynchronousSiblingCloseSurvivesReentrantMainFinish(void)
     r.mode = 17;
     runtimeSetup();
     halfduplexclientEndPair(halfduplexclientGetPair(r.client, r.main), NULL);
-    twfRequire(r.owner_finishes == 0 && r.upload_finishes == 1 && r.download_finishes == 1 && r.resume_count == 1,
+    twfRequire(r.owner_finishes == 0 && r.upload_finishes == 1 && r.download_finishes == 1 && r.owner_lost,
                "group teardown reflected or duplicated sibling close");
     runtimeTeardown();
 
@@ -909,7 +912,7 @@ static void caseSynchronousSiblingCloseSurvivesReentrantMainFinish(void)
     runtimeSetup();
     halfduplexclientQuiesceDrains(r.client, 0, NULL);
     halfduplexclientStopDrains(r.client, 0, NULL);
-    twfRequire(r.owner_aborts == 1 && r.upload_aborts == 1 && r.download_aborts == 1 && ! r.resume_count,
+    twfRequire(r.owner_aborts == 1 && r.upload_aborts == 1 && r.download_aborts == 1 && ! r.owner_lost,
                "forced worker stop emitted ordinary callbacks or failed to clean up siblings");
     runtimeTeardown();
 }
@@ -920,27 +923,27 @@ static void caseDelayedPressure(bool stop)
     memoryZero(&r, sizeof(r));
     r.mode = 16;
     runtimeSetup();
-    tunnelPrevDownstreamPause(r.next, r.upload);
+    tunnelHoldPressure(r.next, r.upload, true);
     tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("A", 1));
     r.delayed_pause = true;
-    tunnelPrevDownstreamResume(r.next, r.upload);
+    tunnelReleaseInput(r.next, r.upload, true);
     if (stop)
     {
         halfduplexclientQuiesceDrains(r.client, 0, NULL);
         halfduplexclientStopDrains(r.client, 0, NULL);
         runtimeTurn();
-        twfRequire(! r.upload_callbacks && ! r.resume_count, "worker Stop allowed a late replay");
+        twfRequire(! r.upload_callbacks && ! lineIsAlive(r.main), "worker Stop allowed a late replay");
     }
     else
     {
         runtimeTurn();
-        twfRequire(r.upload_callbacks == 1 && ! r.resume_count && lineRunnableEventCount(r.upload) != 0,
+        twfRequire(r.upload_callbacks == 1 && uploadHeld() && lineRunnableEventCount(r.upload) != 0,
                    "source resumed before all transport feedback");
         runtimeTurn();
-        twfRequire(! r.resume_count, "late Pause failed to protect the producer");
-        tunnelPrevDownstreamResume(r.next, r.upload);
+        twfRequire(uploadHeld(), "late hold failed to protect the producer");
+        tunnelReleaseInput(r.next, r.upload, true);
         runtimeTurn();
-        twfRequire(r.resume_count == 1, "final producer Resume missing or repeated");
+        twfRequire(! uploadHeld(), "final producer release missing or repeated");
         tunnelCloseFrom(r.download_next, r.download);
     }
     runtimeTeardown();
@@ -959,8 +962,9 @@ static void caseSourceDeadline(bool expired)
                    tunnelReceiverPayloadPending(r.client, r.main, true),
                "expected a parked application Finish");
 
-    tunnelPrevDownstreamResume(r.next, r.upload);
+    // The writable notification can run before the release returns.
     twfSetTimeMS(r.main->close_deadline_ms - (expired ? 0 : 1));
+    tunnelReleaseInput(r.next, r.upload, true);
     runtimeTurn();
     runtimeTurn();
     if (expired)
@@ -977,26 +981,51 @@ static void caseSourceDeadline(bool expired)
     twfSetTimeMS(0);
 }
 
+static void caseHoldClearsBeforeRetry(void)
+{
+    twfSetCase("HalfDuplexClient retries a private upload after a hold clears in the same turn");
+    memoryZero(&r, sizeof(r));
+    r.mode = 16;
+    runtimeSetup();
+    // An admitted payload can observe a hold before either transport
+    // decision runs. Its retry must use the level it just observed.
+    wloopEnterOperation();
+    tunnelHoldPressure(r.next, r.upload, true);
+    tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("A", 1));
+    halfduplexclient_pair_t *pair = halfduplexclientGetPair(r.client, r.main);
+    twfRequire(uploadHeld() && ! r.upload_callbacks && bufferqueueGetEntryCount(&pair->pending) == 1,
+               "the in-flight upload did not wait for the paused transport");
+    tunnelReleaseUpstreamInput(r.next, r.upload);
+    wloopLeaveOperation(r.env.loop);
+    runtimeTurn();
+    twfRequire(! uploadHeld() && r.upload_callbacks == 1 && r.upload_length == kHLFDIntroSize + 1 &&
+                   r.upload_bytes[kHLFDIntroSize] == 'A',
+               "the release stranded or duplicated the private upload");
+    tunnelCloseFrom(r.download_next, r.download);
+    runtimeTeardown();
+}
+
 static void caseParkedDelivery(void)
 {
     twfSetCase("HalfDuplexClient waits for a parked upload before releasing its source");
     memoryZero(&r, sizeof(r));
     r.mode = 16;
     runtimeSetup();
-    tunnelPrevDownstreamPause(r.next, r.upload);
+    tunnelHoldPressure(r.next, r.upload, true);
     tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("A", 1));
     tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("B", 1));
-    tunnelBlockUpstreamPayload(r.next, r.upload);
-    tunnelPrevDownstreamResume(r.next, r.upload);
+    twfParkPayload(&r.gate, r.next, r.upload, true);
+    tunnelReleaseInput(r.next, r.upload, true);
     runtimeTurn();
     runtimeTurn();
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(r.client, r.main);
-    twfRequire(! r.upload_callbacks && ! r.resume_count && ! wloopDeferPending(&pair->wake) &&
+    twfRequire(! r.upload_callbacks && uploadHeld() && ! wloopDeferPending(&pair->wake) &&
                    tunnelPayloadPending(r.upload, true) && tunnelReceiverPayloadPending(r.client, r.main, true) &&
+                   tunnelNotifyPending(r.client, r.upload, true, kNotifyDelivery) &&
                    bufferqueueGetEntryCount(&pair->pending) == 0,
                "parked upload advanced the queue, polled or released pressure");
-    tunnelUnblockUpstreamPayload(r.next, r.upload);
-    twfRequire(r.upload_length == kHLFDIntroSize + 2 && r.resume_count == 1 &&
+    twfReleasePayload(&r.gate);
+    twfRequire(r.upload_length == kHLFDIntroSize + 2 && ! uploadHeld() &&
                    memoryEqual(r.upload_bytes + kHLFDIntroSize, "AB", 2),
                "unblock failed to deliver the upload in order");
     tunnelCloseFrom(r.download_next, r.download);
@@ -1010,12 +1039,12 @@ static void caseParkedDownloadIntro(bool charge, bool overflow)
     memoryZero(&r, sizeof(r));
     r.mode = 16;
     runtimeSetup();
-    tunnelBlockUpstreamPayload(r.download_next, r.download);
+    twfParkPayload(&r.gate, r.download_next, r.download, true);
     tunnelNextUpstreamPayload(r.prev, r.main, pendingLimitPayload(charge));
     runtimeTurn();
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(r.client, r.main);
     twfRequire(tunnelPayloadPending(r.download, true) && ! wloopDeferPending(&pair->wake) && ! r.download_callbacks &&
-                   ! r.upload_callbacks && ! r.resume_count,
+                   ! r.upload_callbacks && uploadHeld(),
                "blocked download intro advanced upload, polled or released the source");
     if (overflow)
     {
@@ -1025,24 +1054,24 @@ static void caseParkedDownloadIntro(bool charge, bool overflow)
                    "late input bypassed the full upload gate");
         tunnelDiscardInput(r.download_next, r.download, true);
         twfRequire(! lineIsAlive(r.main) && ! lineIsAlive(r.upload) && ! lineIsAlive(r.download) &&
-                       ! r.download_callbacks && ! r.upload_callbacks && ! r.resume_count,
+                       ! r.download_callbacks && ! r.upload_callbacks,
                    "blocked download intro allowed the pending upload limit to be exceeded");
     }
     else
     {
-        tunnelUnblockUpstreamPayload(r.download_next, r.download);
+        twfReleasePayload(&r.gate);
         twfRequire(r.download_callbacks == 1 && r.upload_callbacks == 1 && r.upload_bytes[0] == kHLFDCmdUpload &&
                        memoryEqual(r.upload_bytes + kHLFDPairIdOffset, r.pair_id, kHLFDPairIdSize),
                    "download settlement did not release a matching upload intro");
         if (! charge)
         {
-            twfRequire(r.upload_length == kHLFDIntroSize + kTunnelPayloadHandoffBytes && ! r.resume_count,
+            twfRequire(r.upload_length == kHLFDIntroSize + kTunnelPayloadHandoffBytes && uploadHeld(),
                        "large upload failed to yield after the first piece");
             runtimeTurn();
             runtimeTurn();
         }
         twfRequire(r.upload_length == kHLFDIntroSize + (charge ? 0 : kHalfDuplexClientMaxPendingBytes) &&
-                       r.resume_count == 1,
+                       ! uploadHeld(),
                    "an exact-limit upload failed to drain");
         tunnelCloseFrom(r.download_next, r.download);
     }
@@ -1067,7 +1096,7 @@ static void caseQueuedInitAndBody(bool cancel)
     }
     else
     {
-        tunnelUnblockUpstreamPayload(r.download_next, r.download);
+        twfReleasePayload(&r.gate);
         runtimeTurn();
         twfRequire(r.download_callbacks == 1 && r.upload_callbacks == 1 && r.upload_length == kHLFDIntroSize + 1 &&
                        r.upload_bytes[kHLFDIntroSize] == 'A' &&
@@ -1112,6 +1141,7 @@ int main(void)
         caseParkedDownloadIntro(false, false);
         caseParkedDownloadIntro(true, false);
         caseParkedDelivery();
+        caseHoldClearsBeforeRetry();
         caseSourceDeadline(false);
         caseSourceDeadline(true);
         caseDownloadEOFDuringDrain(false);

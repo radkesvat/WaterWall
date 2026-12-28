@@ -2,6 +2,7 @@
 
 #include "ReverseClient/reverseclient_activation.h"
 #include "ReverseClient/reverseclient_handshake.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum reverseserver_phase_e
@@ -23,7 +24,6 @@ typedef struct reverseserver_lstate_s
     tunnel_t                       *tunnel;
     line_t                         *line;
     wloop_deferred_t                wake;
-    tunnel_feedback_wait_t          delivery;
     /* Only the opening side is set until pairing. Both lines are borrowed. */
     line_t *user_line;
     line_t *reverse_line;
@@ -41,8 +41,6 @@ typedef struct reverseserver_lstate_s
     bool                  replaying;
     bool                  prefix_sent;
     bool                  prefer_download;
-    bool                  output_paused;
-    bool                  source_paused;
 } reverseserver_lstate_t;
 
 typedef struct reverseserver_waitlist_s
@@ -89,12 +87,11 @@ WW_EXPORT api_result_t reverseserverTunnelApi(tunnel_t *instance, sbuf_t *messag
 void reverseserverTunnelUpstreamInit(tunnel_t *t, line_t *line);
 void reverseserverTunnelUpstreamFinish(tunnel_t *t, line_t *line);
 void reverseserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
-void reverseserverTunnelUpstreamPause(tunnel_t *t, line_t *line);
-void reverseserverTunnelUpstreamResume(tunnel_t *t, line_t *line);
 
 void reverseserverTunnelDownstreamEst(tunnel_t *t, line_t *user_line);
 
 reverseserver_lstate_t *reverseserverLinestateInitialize(tunnel_t *t, line_t *line, bool user);
+void                    reverseserverProgress(tunnel_t *t, line_t *line);
 void                    reverseserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void reverseserverLinestateDestroy(reverseserver_lstate_t *ls);
 
@@ -112,9 +109,7 @@ void    reverseserverDrainPair(tunnel_t *t, line_t *user_line);
 bool    reverseserverOutputPending(reverseserver_lstate_t *target);
 void    reverseserverForwardPairedPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
 
-void reverseserverSetOutputPaused(tunnel_t *t, line_t *line, bool paused);
 bool reverseserverRetainPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
-void reverseserverReconcileSource(tunnel_t *t, line_t *line);
 
 void reverseserverCloseLine(tunnel_t *t, line_t *line);
 void reverseserverFinishHalf(tunnel_t *t, line_t *line);

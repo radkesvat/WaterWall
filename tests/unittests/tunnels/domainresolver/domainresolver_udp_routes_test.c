@@ -7,6 +7,7 @@
 #include "UdpConnector/interface.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/protocols/udp_local_socket.h"
+#include "net/tunnel_flow_advanced.h"
 
 unsigned route_write_count;
 wio_t   *route_output;
@@ -90,9 +91,7 @@ tunnel_t *routeFixtureOpen(bool combined, void (*on_est)(tunnel_t *, line_t *), 
     tunnel_t *source = tunnelCreate(&source_node, 0, 0);
     connector        = nodemanagerCreateTunnelInstance(&connector_node);
     twfRequire(source != NULL && connector != NULL, "connector fixture construction failed");
-    source->fnEstD    = on_est;
-    source->fnPauseD  = ignoreSignal;
-    source->fnResumeD = ignoreSignal;
+    source->fnEstD          = on_est;
     source->fnFinishD = sourceFinish;
     source_node.instance    = source;
     connector_node.instance = connector;
@@ -282,8 +281,9 @@ static void testFixedRoute(bool cancel)
     }
     else
     {
-        source->fnPauseU = resolveDuringReplay;
-        tunnelUpstreamPause(source, line);
+        source->fnEstD = resolveDuringReplay;
+        tunnelDownstreamEst(source, line);
+        source->fnEstD = ignoreSignal;
         twfRequire(lineGetDestinationAddressContext(line)->ip_address.u_addr.ip4.addr == htonl(0x7f000008U),
                    "initial DNS answer overwrote the producer's restored route");
         setRoute(line, "127.0.0.9", 20009);
@@ -293,13 +293,14 @@ static void testFixedRoute(bool cancel)
                    "connector Est did not leave the datagram with the resolver until feedback settled");
         setRoute(line, "127.0.0.10", 20010);
         tunnel_t *receiver = source->next->next;
-        tunnelBlockUpstreamPayload(receiver, line);
+        tunnelHoldUpstreamInput(receiver, line);
         discard wloopProcessEvents(env.loop, 0);
         twfRequire(route_write_count == 0 && ls->pending_source_hold && bufferqueueGetEntryCount(&ls->pending) == 1 &&
+                       tunnelRetryPending(source->next, line, true) && ! ls->replay &&
                        ! tunnelPayloadPending(line, true),
-                   "resolver handed off a datagram while its receiving slot was blocked");
-        tunnelUnblockUpstreamPayload(receiver, line);
-        // A scoped writable decision can hand off the borrowed route on
+                   "resolver did not park a single writer at the held receiver");
+        tunnelReleaseUpstreamInput(receiver, line);
+        // The managed writer can hand off the borrowed route on
         // the next independent owner turn. No new input should be required.
         for (unsigned i = 0; i < 4 && ! route_write_count; ++i)
             discard wloopProcessEvents(env.loop, 0);
@@ -321,8 +322,6 @@ static void testPendingClose(bool over_limit)
     /* Hold the mocked DNS reply so the resolver owns the queued datagram
      * and route before the connector can establish the line. */
     tunnel_t *source = routeFixtureOpen(false, ignoreSignal, udp_settings);
-    if (! over_limit)
-        source->fnPauseD = closeOnPause;
     line_t *line = routeFixtureCreateLine(source);
     setRoute(line, "127.0.0.1", 20001);
     routeFixtureBeginLookup(source, line);
@@ -330,7 +329,11 @@ static void testPendingClose(bool over_limit)
     if (over_limit)
         sendNearChargeLimit(source, line);
     else
+    {
         sendByte(source, line, 'B');
+        twfRequire(tunnelConsumerPaused(source, line, true), "resolver failed to hold its source");
+        closeOnPause(source, line);
+    }
     twfRequire(! lineIsAlive(line) && route_write_count == 0 && source_finishes == (over_limit ? 1U : 0U),
                "pending datagram close lost or reflected Finish");
     routeFixtureSettleLookup(line);

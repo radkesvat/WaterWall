@@ -185,8 +185,8 @@ static void testPacketLifecycle(void)
     tunnel_t *t = createConfiguredTunnel(100, false, &node);
     tunnel_t *prev, *next;
     bindRecordingNeighbors(t, &prev, &next);
-    prev->fnInitD = prev->fnEstD = prev->fnPauseD = prev->fnResumeD = prev->fnFinishD = recordControl;
-    next->fnInitU = next->fnEstU = next->fnPauseU = next->fnResumeU = next->fnFinishU = recordControl;
+    prev->fnInitD = prev->fnEstD = prev->fnPacketPauseD = prev->fnPacketResumeD = prev->fnFinishD = recordControl;
+    next->fnInitU = next->fnEstU = next->fnPacketPauseU = next->fnPacketResumeU = next->fnFinishU = recordControl;
     for (wid_t wid = 0; wid < 2; ++wid)
     {
         testWorkerBindWID(wid);
@@ -198,10 +198,10 @@ static void testPacketLifecycle(void)
         tunnelPrevDownstreamEst(next, packet);
         for (unsigned repeat = 0; repeat < 2; ++repeat)
         {
-            tunnelNextUpstreamPause(prev, packet);
-            tunnelPrevDownstreamPause(next, packet);
-            tunnelNextUpstreamResume(prev, packet);
-            tunnelPrevDownstreamResume(next, packet);
+            tunnelPacketNextUpstreamPause(prev, packet);
+            tunnelPacketPrevDownstreamPause(next, packet);
+            tunnelPacketNextUpstreamResume(prev, packet);
+            tunnelPacketPrevDownstreamResume(next, packet);
         }
         tunnelNextUpstreamFinish(prev, packet);
         tunnelPrevDownstreamFinish(next, packet);

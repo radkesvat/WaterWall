@@ -144,17 +144,11 @@ tunnel_t *loggertunnelTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &loggertunnelTunnelUpstreamInit;
-    t->fnEstU     = &loggertunnelTunnelUpstreamEst;
+    // Both packet-only lifecycle directions pass through this observer.
+    t->fnEstU     = tunnelNextUpstreamEst;
+    t->fnInitD    = tunnelPrevDownstreamInit;
     t->fnPayloadU = &loggertunnelTunnelUpstreamPayload;
-    t->fnPauseU   = &loggertunnelTunnelUpstreamPause;
-    t->fnResumeU  = &loggertunnelTunnelUpstreamResume;
-
-    t->fnInitD    = &loggertunnelTunnelDownstreamInit;
-    t->fnEstD     = &loggertunnelTunnelDownstreamEst;
     t->fnPayloadD = &loggertunnelTunnelDownstreamPayload;
-    t->fnPauseD   = &loggertunnelTunnelDownstreamPause;
-    t->fnResumeD  = &loggertunnelTunnelDownstreamResume;
 
     t->onStop    = &loggertunnelTunnelOnStop;
     t->onDestroy = &loggertunnelTunnelDestroy;

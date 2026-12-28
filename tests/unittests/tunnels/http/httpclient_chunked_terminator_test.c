@@ -48,6 +48,7 @@ static void fixtureSetup(httpclient_chunked_fixture_t *fixture)
     tunnelBind(fixture->prev, fixture->http);
     tunnelBind(fixture->http, fixture->next);
 
+    fixture->http->onProtocolProgress = httpclientProgress;
     fixture->http->onLineCleanup = httpclientCleanupLine;
     fixture->http->fnInitU    = responseInit;
     fixture->http->fnPayloadD = httpclientTunnelDownstreamPayload;

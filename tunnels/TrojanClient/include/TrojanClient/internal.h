@@ -12,8 +12,9 @@ void trojanclientStartUdpCarrier(tunnel_t *t, line_t *l, trojanclient_lstate_t *
 void trojanclientStartNext(tunnel_t *t, line_t *l, line_t *application);
 void trojanclientOnNextEstablished(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls);
 
+void trojanclientSendIdleHeader(trojanclient_lstate_t *ls);
+void trojanclientProgress(tunnel_t *t, line_t *line);
 void trojanclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
-void trojanclientSetNextPaused(tunnel_t *t, line_t *l, bool paused);
 
 /* Shared implementation helpers; callbacks retain their directional admission. */
 bool                   trojanclientSendInitialRequest(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls, sbuf_t *body);

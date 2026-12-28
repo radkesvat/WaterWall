@@ -26,8 +26,7 @@ void halfduplexserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
             service->download_line   = NULL;
             service->download_tunnel = NULL;
             ls->main_line            = NULL;
-            if (ls->transport_paused)
-                tunnelNextUpstreamResume(owner, main);
+            tunnelReleaseDownstreamInput(owner, main);
         }
         else
         {
@@ -48,10 +47,9 @@ void halfduplexserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
         download->upload_tunnel             = NULL;
         service->upload_line                = NULL;
         service->upload_tunnel              = NULL;
-        service->source_paused              = false;
         ls->main_line                       = NULL;
         // A wake waiting on this upload must move to the surviving service.
-        tunnelCancelFeedback(&service->startup_feedback);
+        tunnelCancelNotify(owner, main, true, kNotifyDelivery | kNotifyWritable | kNotifyPressure);
         halfduplexserverBeginServiceClose(owner, main, tunnelFinishTimeMS(t, l) + kCloseDrainTimeoutMs);
         /* A service on a secondary branch has a different owning tunnel.
          * Its next owner turn also orders any outstanding Init and bytes. */

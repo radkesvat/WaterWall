@@ -14,6 +14,7 @@
 #include "MuxCommon/credit/wire.h"
 #include "MuxCommon/mux_wire.h"
 #include "mux_fixture.h"
+#include "net/tunnel_flow_advanced.h"
 
 #include "test_assert.h"
 
@@ -24,7 +25,7 @@ void mxbObservePlaintext(tunnel_t *tls, line_t *child, const sbuf_t *buf)
 {
     mxb_fixture_t *fixture = active_tls;
     mxbRequire(fixture && tls == fixture->tls && fixture->child == child && fixture->negotiated &&
-                   ! tunnelInputBlocked(tls, child, ! fixture->client),
+                   ! tunnelInputHeld(tls, child, ! fixture->client),
                "plaintext entered TLS while the receiver was blocked");
     ++fixture->tls_plaintext_calls;
     fixture->tls_plaintext_bytes += sbufGetLength(buf);
@@ -281,7 +282,7 @@ static void wireFinish(tunnel_t *wire, line_t *child)
         ++fixture->child_owner_finish_calls;
 }
 
-static void wirePressure(tunnel_t *wire, line_t *child)
+static void wireEst(tunnel_t *wire, line_t *child)
 {
     mxb_fixture_t *fixture = *(mxb_fixture_t **) tunnelGetState(wire);
     mxbRequire(fixture->child == child && ! fixture->wire_finish_calls, "pressure on a retired TLS child");
@@ -303,15 +304,13 @@ void mxbTlsCreate(mxb_fixture_t *fixture, bool outbound, tunnel_t *(*create)(nod
         fixture->wire->fnInitU    = mxbCaptureChild;
         fixture->wire->fnPayloadU = wirePayload;
         fixture->wire->fnFinishU  = wireFinish;
-        fixture->wire->fnPauseU = fixture->wire->fnResumeU = wirePressure;
         tunnelBind(fixture->tls, fixture->wire);
     }
     else
     {
         fixture->wire->fnPayloadD = wirePayload;
         fixture->wire->fnFinishD  = wireFinish;
-        fixture->wire->fnPauseD = fixture->wire->fnResumeD = wirePressure;
-        fixture->wire->fnEstD                              = wirePressure;
+        fixture->wire->fnEstD     = wireEst;
         tunnelBind(fixture->wire, fixture->tls);
     }
 }
@@ -340,7 +339,7 @@ static void handshake(mxb_fixture_t *fixture)
     }
     drainPeer(fixture);
     mxbRequire(! fixture->decrypted_length && lineCanStartWork(fixture->child, fixture->tls) &&
-                   ! tunnelInputBlocked(fixture->tls, fixture->child, ! fixture->client),
+                   ! tunnelInputHeld(fixture->tls, fixture->child, ! fixture->client),
                "TLS did not complete startup and release plaintext");
 }
 

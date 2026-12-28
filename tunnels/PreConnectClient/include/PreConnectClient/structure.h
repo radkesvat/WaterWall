@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef struct preconnectclient_spare_s preconnectclient_spare_t;
@@ -50,16 +51,12 @@ struct preconnectclient_spare_s
     /* Downstream payload from next before the spare is taken, and during the handoff. */
     buffer_queue_t         pending_payloads;
     buffer_budget_t        pending_budget;
-    tunnel_feedback_wait_t delivery;
-    bool            pending_pause : 1;
-    bool              handing_off : 1;
-    bool              read_paused : 1;
+    bool                   handing_off;
 };
 
 typedef struct preconnectclient_lstate_s
 {
     preconnectclient_spare_t *spare;
-    bool                      direct; /* Only during a direct Init before transparent handoff. */
 } preconnectclient_lstate_t;
 
 typedef enum preconnectclient_close_origin_e
@@ -96,14 +93,10 @@ void preconnectclientTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *con
 
 void preconnectclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void preconnectclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void preconnectclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void preconnectclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void preconnectclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void preconnectclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void preconnectclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void preconnectclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void preconnectclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void preconnectclientLinestateInitialize(preconnectclient_lstate_t *ls, preconnectclient_spare_t *spare);
 void preconnectclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
@@ -119,4 +112,6 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
 
 /* Replies queue until application Init returns. */
 void preconnectclientHandoff(preconnectclient_spare_t *spare, line_t *application);
+void preconnectclientProgress(tunnel_t *t, line_t *l);
+void preconnectclientCancelProgress(preconnectclient_spare_t *spare);
 void preconnectclientAwaitDelivery(preconnectclient_spare_t *spare);

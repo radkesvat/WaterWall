@@ -1,5 +1,6 @@
 #include "loggers/network_logger.h"
 #include "net/tunnel_dispatch.h"
+#include "net/tunnel_flow_advanced.h"
 #include "structure.h"
 
 static void fragmentTimer(wtimer_t *timer);
@@ -12,13 +13,8 @@ static void runBurst(void *userdata)
     tunnelRunDrain(&ls->wake_op, continueDrain, ls);
 }
 
-void streamfragmenterYieldDrain(streamfragmenter_lstate_t *ls)
+static void yieldDrain(streamfragmenter_lstate_t *ls)
 {
-    ls->draining = false;
-    /* A withdrawn Pause cannot reopen the consumer's sealed edge. */
-    if (wloopDeferPending(&ls->wake) || tunnelFeedbackPending(&ls->handoff) ||
-        tunnelOutputSealed(ls->tunnel, ls->line, true))
-        return;
     if (! tunnelRetainDrain(ls->tunnel, ls->line, &ls->wake_op) ||
         ! wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->wake, runBurst, ls))
         tunnelFailLine(ls->tunnel, ls->line);
@@ -42,43 +38,40 @@ void streamfragmenterLogRetentionRefusal(streamfragmenter_lstate_t *ls, const ch
          (unsigned) kStreamFragmenterHardJobs);
 }
 
-static void releaseSource(void *userdata)
+static bool canWrite(tunnel_t *t, line_t *line)
 {
-    streamfragmenter_lstate_t *ls   = userdata;
-    tunnel_t                  *t    = ls->tunnel;
-    line_t                    *line = ls->line;
-    if (tunnelInputBlocked(t, line, true) || tunnelFeedbackPending(&ls->handoff))
-        return;
-    ls->source_paused = false;
-    if (! ls->next_paused)
-        tunnelPrevDownstreamResume(t, line);
-    streamfragmenterTryTransparent(t, line);
+    tunnel_progress_t progress =
+        tunnelFinishIsDeferred(t, line) ? tunnelWriteDrain(t, line, true) : tunnelWriteUpstream(t, line);
+    if (progress == kTunnelFlowStopped && ! tunnelOutputSealed(t, line, true))
+        tunnelFailLine(t, line);
+    return progress == kTunnelFlowProceed;
 }
 
-// The high watermark gates only this receiver. Keep one source hold
-// across a low-watermark replay that reaches the high watermark again.
-static void updatePressure(tunnel_t *t, line_t *l)
+// Retain the producer hold across a replay that reaches high water again.
+// The FIFO can still own jobs when both low watermarks permit more input.
+static bool updatePressure(tunnel_t *t, line_t *l)
 {
     streamfragmenter_lstate_t *ls    = lineGetState(l, t);
     const buffer_budget_cost_t usage = bufferbudgetGetUsage(&ls->budget);
     if (usage.charge >= kStreamFragmenterHighCharge || ls->job_count >= kStreamFragmenterHighJobs)
+        tunnelHoldUpstreamInput(t, l);
+    else if (! tunnelRetryPending(t, l, true))
     {
-        tunnelBlockUpstreamPayload(t, l);
-        if (! ls->source_paused)
+        const bool release = usage.charge <= kStreamFragmenterLowCharge && ls->job_count <= kStreamFragmenterLowJobs &&
+                             tunnelInputHeld(t, l, true);
+        // A final slice or replayed input can silently close the next gate.
+        // Reacquire the hold before the pending release can make us transparent.
+        if ((release || tunnelInputReleasing(t, l, true)) && tunnelCanSend(t, l, false) &&
+            tunnelNeighborPayloadBlocked(t, l, true) && ! canWrite(t, l))
         {
-            ls->source_paused = true;
-            if (! ls->next_paused)
-                tunnelPrevDownstreamPause(t, l);
+            if (! release && tunnelRetryPending(t, l, true))
+                tunnelHoldUpstreamInput(t, l);
+            return false;
         }
-        return;
+        if (release)
+            tunnelReleaseInputThen(t, l, true, streamfragmenterTryTransparent);
     }
-    if (! ls->source_paused || usage.charge > kStreamFragmenterLowCharge || ls->job_count > kStreamFragmenterLowJobs ||
-        tunnelFeedbackPending(&ls->handoff))
-        return;
-    tunnelUnblockUpstreamPayload(t, l);
-    if (tunnelCanSend(t, l, false) &&
-        ! tunnelDecide(t, l, true, kTunnelDecisionInputDrained, false, &ls->release, releaseSource, ls))
-        tunnelFailLine(t, l);
+    return ! l->aborting;
 }
 
 bool streamfragmenterEnqueue(tunnel_t *t, line_t *l, sbuf_t *buf, uint64_t cuts, streamfragmenter_job_kind_t kind)
@@ -232,40 +225,24 @@ static sbuf_t *takeSlice(streamfragmenter_lstate_t *ls, const streamfragmenter_t
     return output;
 }
 
-static bool waitForOutput(streamfragmenter_lstate_t *ls)
-{
-    tunnel_t *t = ls->tunnel;
-    line_t   *l = ls->line;
-    if (! tunnelNeighborPayloadBlocked(t, l, true) && ! tunnelPressurePending(t, l, true))
-        return false;
-    ls->draining = false;
-    if (! tunnelDecide(t, l, true, kTunnelDecisionWritable, true, &ls->handoff, continueDrain, ls))
-        tunnelFailLine(t, l);
-    return true;
-}
-
 void streamfragmenterDrain(tunnel_t *t, line_t *l)
 {
     streamfragmenter_lstate_t *ls = lineGetState(l, t);
     /* The consumer owns earlier handoffs through its own close. Leave
      * the private suffix for cleanup if no further handoff is possible. */
-    if (ls->draining || tunnelOutputSealed(t, l, true))
+    if (tunnelOutputSealed(t, l, true))
         return;
-    if (wloopDeferPending(&ls->wake) || tunnelFeedbackPending(&ls->handoff))
+    if (wloopDeferPending(&ls->wake) || tunnelRetryPending(t, l, true))
     {
-        updatePressure(t, l);
+        discard updatePressure(t, l);
         return;
     }
-    ls->draining = true;
     const streamfragmenter_tstate_t *ts = tunnelGetState(t);
     size_t                           bytes   = 0;
     unsigned                         entries = 0;
     for (;;)
     {
-        if (ls->source_paused && ! ls->next_paused && tunnelCanSend(t, l, false) && waitForOutput(ls))
-            return;
-        updatePressure(t, l);
-        if (l->aborting)
+        if (! updatePressure(t, l))
             return;
         if (ls->protocol == kStreamFragmenterCollecting && getHRTimeUs() >= ls->assembly_deadline_us)
             streamfragmenterCandidateFallback(t, l);
@@ -288,13 +265,11 @@ void streamfragmenterDrain(tunnel_t *t, line_t *l)
             weventSetUserData(ls->timer, ls);
             break;
         }
-        if (ls->next_paused)
-            break;
-        if (waitForOutput(ls))
+        if (! canWrite(t, l))
             return;
         if (bytes >= kTunnelPayloadHandoffBytes || entries == 64)
         {
-            streamfragmenterYieldDrain(ls);
+            yieldDrain(ls);
             return;
         }
 
@@ -307,6 +282,5 @@ void streamfragmenterDrain(tunnel_t *t, line_t *l)
         if (! tunnelCanSend(t, l, true))
             return; // Abort or the consumer's close owns outstanding jobs.
     }
-    ls->draining = false;
     streamfragmenterTryTransparent(t, l);
 }

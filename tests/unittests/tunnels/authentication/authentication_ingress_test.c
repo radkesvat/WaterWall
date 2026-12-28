@@ -10,6 +10,7 @@
 #include "loggers/network_logger.h"
 #include "test_assert.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 #include "wendian.h"
 #include "wevent.h"
 #define require(c, m) TEST_REQUIRE(TEST_FAILURE_EXIT, c, m)
@@ -109,7 +110,7 @@ static void init(tunnel_t *t, line_t *l)
 {
     dispatching_init = true;
     if (pause_on_init)
-        tunnelPrevDownstreamPause(t, l);
+        tunnelHoldPressure(t, l, true);
     tunnelNextUpstreamInit(t, l);
     dispatching_init = false;
 }
@@ -364,10 +365,10 @@ static void setup(uint32_t medium)
     transport->fnPayloadD = output;
     transport->fnEstD     = established;
     client->onLineCleanup = authenticationclientReleaseControlLine;
+    client->onRetryUpstream = authenticationclientRetryControl;
+    client->onProtocolProgress = authenticationclientControlReady;
     client->fnFinishD     = authenticationclientTunnelDownstreamFinish;
-    client->fnEstD        = authenticationclientTunnelDownstreamEst;
-    client->fnPauseD      = authenticationclientTunnelDownstreamPause;
-    client->fnResumeD     = authenticationclientTunnelDownstreamResume;
+    client->fnEstD          = authenticationclientTunnelDownstreamEst;
     client->fnPayloadD    = authenticationclientTunnelDownstreamPayload;
     tunnelBind(client, transport);
     tunnelBind(transport, server);
@@ -621,8 +622,8 @@ static void testEarlyAuthentication(bool paused)
     if (paused)
     {
         require(authenticate_requests == 0 && state()->pending_count == 0 && state()->request_timer == NULL,
-                "Authenticate escaped an Init-time Pause");
-        tunnelPrevDownstreamResume(transport, observed_line);
+                "Authenticate escaped an Init-time hold");
+        tunnelReleaseInput(transport, observed_line, true);
         drainOutput();
     }
     require(authenticate_requests == 1 && ! state()->connected && state()->authenticated &&

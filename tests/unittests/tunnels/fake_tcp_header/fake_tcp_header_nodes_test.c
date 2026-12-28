@@ -786,7 +786,7 @@ static tunnel_t *recordingTunnel(void)
     t->fnPayloadU = recordUp;
     t->fnPayloadD = recordDown;
     t->fnInitU = t->fnInitD = t->fnEstU = t->fnEstD = t->fnFinishU = t->fnFinishD = recordUnexpected;
-    t->fnPauseU = t->fnPauseD = t->fnResumeU = t->fnResumeD = recordUnexpected;
+    t->fnPacketPauseU = t->fnPacketPauseD = t->fnPacketResumeU = t->fnPacketResumeD = recordUnexpected;
     return t;
 }
 static void makeNative(uint8_t *packet, uint8_t protocol)

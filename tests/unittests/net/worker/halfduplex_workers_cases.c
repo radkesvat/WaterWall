@@ -3,6 +3,8 @@
  * the driver for ordering and CLI. */
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
+#include "net/tunnel_flow_advanced.h"
+#include "net/tunnel_progress.h"
 #include "tunnel_dispatch.h"
 #include "worker_fixture.h"
 
@@ -17,7 +19,7 @@ typedef struct half_worker_fixture_s
     tunnel_chain_t *chain;
     line_t         *halves[2], *main;
     sbuf_t         *expected;
-    atomic_uint     finishes, payloads, pauses, resumes, upload_pauses, upload_resumes;
+    atomic_uint     finishes, payloads, resumes, upload_pauses, upload_resumes;
     bool            download_first;
     bool            in_init;
 } half_worker_fixture_t;
@@ -51,15 +53,19 @@ static void halfWorkerEst(tunnel_t *t, line_t *line)
     require(t == hw.transport_prev[lineGetWID(line)], "HalfDuplex Est used wrong ingress");
     require(lineIsOnCurrentWorker(line), "HalfDuplex Est on wrong worker");
 }
-static void halfUploadPause(tunnel_t *t, line_t *line)
+static void halfUploadHold(tunnel_t *t, line_t *line)
 {
     const unsigned upload = hw.download_first ? 1 : 0;
+    require(tunnelConsumerPaused(t, line, true) && tunnelProduceUpstream(t, line) == kTunnelFlowWaiting,
+            "HalfDuplex startup failed to throttle upload");
     require(lineIsOnCurrentWorker(line) && t == hw.transport_prev[upload] && line == hw.halves[upload],
             "HalfDuplex local startup hold used the wrong ingress");
     atomicAddExplicit(&hw.upload_pauses, 1, memory_order_release);
 }
 static void halfUploadResume(tunnel_t *t, line_t *line)
 {
+    if (tunnelProduceUpstream(t, line) != kTunnelFlowProceed)
+        return;
     const unsigned upload = hw.download_first ? 1 : 0;
     require(lineIsOnCurrentWorker(line) && t == hw.transport_prev[upload] && line == hw.halves[upload],
             "HalfDuplex startup Resume used the wrong ingress");
@@ -104,23 +110,18 @@ static void halfWorkerPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     sbufDestroy(ordinary);
     atomicAddExplicit(&hw.payloads, 1, memory_order_release);
 }
-static void halfWorkerPause(tunnel_t *t, line_t *line)
-{
-    require(t == hw.next && line == hw.main && ! hw.in_init && lineIsOnCurrentWorker(line),
-            "HalfDuplex download pressure used wrong application or Init ordering");
-    atomicAddExplicit(&hw.pauses, 1, memory_order_release);
-}
 static void halfWorkerResume(tunnel_t *t, line_t *line)
 {
     require(t == hw.next && line == hw.main && lineIsOnCurrentWorker(line),
             "HalfDuplex download resume used wrong application");
-    atomicAddExplicit(&hw.resumes, 1, memory_order_release);
+    if (tunnelProduceDownstream(t, line) == kTunnelFlowProceed)
+        atomicAddExplicit(&hw.resumes, 1, memory_order_release);
 }
 static void halfWorkerReleasePressure(worker_t *worker, void *arg1, void *arg2, void *arg3)
 {
     discard arg2;
     discard arg3;
-    tunnelNextUpstreamResume(hw.transport_prev[worker->wid], hw.halves[worker->wid]);
+    tunnelReleaseInput(hw.transport_prev[worker->wid], hw.halves[worker->wid], false);
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
 }
 static void halfWorkerCreate(worker_t *worker, void *arg1, void *arg2, void *arg3)
@@ -134,7 +135,12 @@ static void halfWorkerCreate(worker_t *worker, void *arg1, void *arg2, void *arg
     tunnelNextUpstreamInit(hw.transport_prev[index], line);
     bool download = (index == 0) == hw.download_first;
     if (download)
-        tunnelNextUpstreamPause(hw.transport_prev[index], line);
+        tunnelHoldPressure(hw.transport_prev[index], line, false);
+    else if (tunnelConsumerPaused(hw.transport_prev[index], line, true))
+        halfUploadHold(hw.transport_prev[index], line);
+    else
+        require(tunnelNotifyPressure(hw.transport_prev[index], line, true, false),
+                "failed to observe startup upload pressure");
     uint8_t intro[21] = {0};
     intro[0]          = download ? kHLFDCmdDownload : kHLFDCmdUpload;
     intro[16]         = 73;
@@ -161,15 +167,16 @@ static void halfWorkerWait(atomic_uint *value, unsigned target)
     }
     require(atomicLoadExplicit(value, memory_order_acquire) == target, "HalfDuplex cross-worker callback missing");
 }
-/* Keep a backlog on the first half while the other worker's PipeTunnel
- * Init and replayed intro arrive. The companion must still queue its Est. */
+/* Keep several turns on the first half while the other worker's PipeTunnel
+ * Init and replayed intro arrive. Leave control space for the actual Est. */
 enum
 {
-    kHalfWorkerBacklog = 4097
+    kHalfWorkerBacklog = 3 * kTunnelDispatchQuantum + 1
 };
 
-static void halfFillDuringSetup(tunnel_t *t, line_t *line)
+static void halfFillDuringSetup(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
+    sbufDestroy(buf);
     for (unsigned i = 0; i < kHalfWorkerBacklog + kTunnelDispatchQuantum; ++i)
         tunnelDownstreamEst(t, line);
 }
@@ -205,7 +212,6 @@ void testHalfDuplexWorkers(void)
             memoryZero(&hw, sizeof(hw));
             atomic_init(&hw.finishes, 0);
             atomic_init(&hw.payloads, 0);
-            atomic_init(&hw.pauses, 0);
             atomic_init(&hw.resumes, 0);
             atomic_init(&hw.upload_pauses, 0);
             atomic_init(&hw.upload_resumes, 0);
@@ -219,19 +225,18 @@ void testHalfDuplexWorkers(void)
             tunnelBind(hw.prev, hw.wrapper);
             tunnelBind(hw.wrapper, hw.server);
             tunnelBind(hw.server, hw.next);
-            hw.prev->fnPauseD    = halfUploadPause;
-            hw.prev->fnResumeD   = halfUploadResume;
+            hw.prev->onRetryUpstream    = halfUploadResume;
+            hw.prev->onProtocolProgress = halfUploadHold;
             hw.prev->fnEstD      = halfWorkerEst;
             hw.prev->fnFinishD   = halfWorkerFinish;
             hw.prev->fnPayloadD  = halfWorkerPayload;
             hw.next->fnInitU     = halfWorkerInit;
-            hw.next->fnPauseU    = halfWorkerPause;
-            hw.next->fnResumeU   = halfWorkerResume;
+            hw.next->onRetryDownstream  = halfWorkerResume;
             hw.next->fnPayloadU  = halfWorkerPayload;
             hw.transport_prev[0] = hw.transport_prev[1] = hw.prev;
             const bool backlog                          = mode == 3;
             if (backlog)
-                hw.prev->fnPauseU = halfFillDuringSetup;
+                hw.prev->fnPayloadU = halfFillDuringSetup;
             else if (mode != 0)
             {
                 hw.peer_wrapper = halfduplexserverTunnelCreate(&server_node);
@@ -239,8 +244,8 @@ void testHalfDuplexWorkers(void)
                 hw.peer = *(tunnel_t **) tunnelGetState(hw.peer_wrapper);
                 ((halfduplexserver_tstate_t *) tunnelGetState(hw.peer))->owner = hw.server;
                 hw.peer_prev                                                   = tunnelCreate(NULL, 0, 0);
-                hw.peer_prev->fnPauseD                                         = halfUploadPause;
-                hw.peer_prev->fnResumeD                                        = halfUploadResume;
+                hw.peer_prev->onRetryUpstream                                  = halfUploadResume;
+                hw.peer_prev->onProtocolProgress                               = halfUploadHold;
                 hw.peer_prev->fnEstD                                           = halfWorkerEst;
                 hw.peer_prev->fnFinishD                                        = halfWorkerFinish;
                 hw.peer_prev->fnPayloadD                                       = halfWorkerPayload;
@@ -262,7 +267,7 @@ void testHalfDuplexWorkers(void)
             waitForAtomicBool(&done, "second half not created");
             if (backlog)
             {
-                tunnelUpstreamPause(hw.prev, hw.halves[0]);
+                tunnelUpstreamPayload(hw.prev, hw.halves[0], halfWorkerBytes("fill", 4));
                 require(lineRunnableEventCount(hw.halves[0]) == kHalfWorkerBacklog &&
                             wloopDeferPending(&getWorker(0)->dispatch.wake),
                         "destination setup did not leave the expected backlog");
@@ -270,7 +275,9 @@ void testHalfDuplexWorkers(void)
             halfWorkerWait(&hw.payloads, 2);
             halfWorkerWait(&hw.upload_pauses, 1);
             halfWorkerWait(&hw.upload_resumes, 1);
-            halfWorkerWait(&hw.pauses, 1);
+            require(tunnelConsumerPaused(hw.next, hw.main, false) &&
+                        tunnelProduceDownstream(hw.next, hw.main) == kTunnelFlowWaiting,
+                    "HalfDuplex download did not hold the application after Init");
             atomicStoreExplicit(&done, false, memory_order_release);
             if (hw.download_first)
                 halfWorkerReleasePressure(getWorker(0), &done, NULL, NULL);

@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_flow_advanced.h"
 
 #include "Ipv4StreamCodec/codec.h"
 #include "net/tunnel_dispatch.h"
@@ -225,7 +226,8 @@ void packetstostreamScheduleRecreateOutputLine(tunnel_t *t, line_t *packet_line,
 
 void packetstostreamResetOutputLineState(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls)
 {
-    tunnelCancelFeedback(&ls->resume_feedback);
+    // Carrier notifications retire with its slot. The packet line survives.
+    tunnelCancelNotify(t, packet_line, true, kNotifyIdle);
     ls->line             = NULL;
     ls->paused           = false;
     ls->awaiting_pong    = false;
@@ -264,6 +266,27 @@ void packetstostreamCloseOutputLineAndScheduleRecreate(tunnel_t *t, line_t *pack
     packetstostreamScheduleRecreateOutputLine(t, packet_line, ls);
 }
 
+/* A live carrier controls a separate packet source. Deliver packet
+ * controls only when the carrier level still differs at the boundary. */
+static void syncCarrierPressure(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls)
+{
+    line_t    *carrier = ls->line;
+    const bool waiting = tunnelNotifyPressure(t, carrier, true, false);
+    discard waiting;
+    if (tunnelConsumerPaused(t, carrier, true))
+    {
+        tunnelCancelNotify(t, carrier, true, kNotifyDelivery);
+        tunnelCancelNotify(t, packet_line, true, kNotifyIdle);
+        if (! ls->paused)
+        {
+            ls->paused = true;
+            tunnelPacketPrevDownstreamPause(t, packet_line);
+        }
+    }
+    else if (ls->paused)
+        packetstostreamResumePacketSource(t, packet_line, ls);
+}
+
 line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls, bool *created)
 {
     *created = false;
@@ -300,30 +323,50 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
         return NULL;
     if (ls->line != new_line || ! tunnelCanSend(t, new_line, true))
         return NULL;
+    syncCarrierPressure(t, packet_line, ls);
+    if (ls->line != new_line)
+        return NULL;
     *created = true;
     return new_line;
 }
 
-static void releasePacketSource(void *userdata)
-{
-    tunnel_t                 *t           = userdata;
-    line_t                   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), getCurrentWorkerWID());
-    packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
-    // Pause and carrier detach cancel this exact decision before replacement.
-    assert(ls->line != NULL);
-    if (! lineCanStartWork(ls->line, t) || ! tunnelCanSend(t, ls->line, true))
-        return;
-    ls->paused = false;
-    tunnelPrevDownstreamResume(t, packet_line);
-}
-
 void packetstostreamResumePacketSource(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls)
 {
-    // Est on the packet line can cause a final write to this carrier.
-    // Keep an existing hold published through transient Resume, Pause pairs.
-    const bool admitted =
-        tunnelAfterLinkedPayload(packet_line, ls->line, true, &ls->resume_feedback, releasePacketSource, t);
-    discard admitted; // Worker Stop owns the still-paused source after quiescence.
+    // Opening the carrier and crossing high water can happen in one
+    // worker batch. Both owe the source the same single Resume.
+    if (tunnelNotifyPending(t, packet_line, true, kNotifyIdle) ||
+        tunnelNotifyPending(t, ls->line, true, kNotifyDelivery))
+        return;
+
+    // A packet-side Est can submit more carrier output. Settle both lines
+    // and make the final decision on the packet source's own turn.
+    const bool admitted = tunnelDeliveryPending(ls->line, true) ? tunnelNotifyDelivery(t, ls->line, true, false)
+                                                                : tunnelNotifyIdle(t, packet_line, true, false);
+    discard    admitted; // Worker Stop owns the still-paused source after quiescence.
+}
+
+void packetstostreamProgress(tunnel_t *t, line_t *line)
+{
+    line_t                   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(line));
+    packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
+    line_t                   *carrier     = ls->line;
+    if (! carrier || ! lineCanStartWork(carrier, t) || ! tunnelCanSend(t, carrier, true))
+        return;
+
+    if (tunnelNotified(t, line, true, kNotifyPressure) || tunnelConsumerPaused(t, carrier, true))
+    {
+        // Refresh the observed level. A release before the next pressure
+        // notification must still wake the paused packet source.
+        syncCarrierPressure(t, packet_line, ls);
+        return;
+    }
+    if (line != packet_line || tunnelDeliveryPending(carrier, true))
+    {
+        packetstostreamResumePacketSource(t, packet_line, ls);
+        return;
+    }
+    ls->paused = false;
+    tunnelPacketPrevDownstreamResume(t, packet_line);
 }
 
 void packetstostreamHeartbeatTimerCallback(wtimer_t *timer)

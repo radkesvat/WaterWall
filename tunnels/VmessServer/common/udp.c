@@ -1,6 +1,6 @@
 #include "internal.h"
 #include "tunnel_dispatch.h"
-#include "tunnel_pressure.h"
+#include "tunnel_flow_advanced.h"
 
 bool vmessserverUdpMember(tunnel_t *t, const vmessserver_lstate_t *client, line_t *remote)
 {
@@ -15,27 +15,25 @@ bool vmessserverUdpMember(tunnel_t *t, const vmessserver_lstate_t *client, line_
 void vmessserverUpdateUdpSourcePause(tunnel_t *t, line_t *client_l)
 {
     vmessserver_lstate_t *client = lineGetState(client_l, t);
-    if (client->phase == kVmessServerPhaseClosing || client->tunnel != t ||
-        client->udp_backend_paused == client->udp_source_pause_sent)
-        return;
-    /* Publish before reentry. Resume may replace the backend and acquire a new
-     * hold, or destroy this client; nothing writes state after the callback. */
-    client->udp_source_pause_sent = client->udp_backend_paused;
-    if (client->udp_source_pause_sent)
-        tunnelPrevDownstreamPause(t, client_l);
+    if (client->paused_backends)
+        tunnelHoldPressure(t, client_l, true);
     else if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(client_l))))
-        tunnelPrevDownstreamResume(t, client_l);
+        tunnelReleaseUpstreamInput(t, client_l);
 }
 
-void vmessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused)
+void vmessserverBackendChanged(vmessserver_lstate_t *remote)
 {
-    vmessserver_lstate_t *remote   = lineGetState(remote_l, t);
+    tunnel_t             *t        = remote->tunnel;
+    line_t               *remote_l = remote->line;
     line_t               *client_l = remote->client_line;
     if (client_l == NULL || ! tunnelDispatchAdmitCallback(client_l, t) || ! tunnelCanSend(t, remote_l, true))
         return;
     vmessserver_lstate_t *client = lineGetState(client_l, t);
     if (! vmessserverUdpMember(t, client, remote_l))
         return;
+    if (! tunnelNotifyPressure(t, remote_l, true, false))
+        return;
+    const bool paused = tunnelConsumerPaused(t, remote_l, true);
     if (remote->backend_paused != paused)
     {
         remote->backend_paused = paused;
@@ -47,63 +45,14 @@ void vmessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused)
             --client->paused_backends;
         }
     }
-    client->udp_backend_paused = client->paused_backends != 0;
     vmessserverUpdateUdpSourcePause(t, client_l);
-}
-
-static void continuePermission(void *userdata)
-{
-    vmessserver_lstate_t *ls = userdata;
-    vmessserverNotifyUdpPermission(ls->tunnel, ls->line);
-}
-
-/* Native UDP relays wire pressure to its one current destination. */
-void vmessserverNotifyUdpPermission(tunnel_t *t, line_t *client_l)
-{
-    vmessserver_lstate_t *client = lineGetState(client_l, t);
-    assert(! client->packetaddr);
-    if (! tunnelCanSend(t, client_l, false))
-        return;
-
-    /* A newer suffix may have arrived while the last write was blocked.
-     * Its writer will recheck permission after it drains. */
-    if (client->response_paused)
-        tunnelCancelFeedback(&client->permission_wake);
-    else if (tunnelFeedbackPending(&client->response_wake))
-        return;
-    else if (tunnelNeighborPayloadBlocked(t, client_l, false) || tunnelPressurePending(t, client_l, false))
-    {
-        if (! tunnelDecide(t,
-                           client_l,
-                           false,
-                           kTunnelDecisionWritable,
-                           false,
-                           &client->permission_wake,
-                           continuePermission,
-                           client))
-            tunnelFailLine(t, client_l);
-        return;
-    }
-    line_t *line = client->udp_remote_line;
-    if (! line || ! lineCanStartWork(line, t) || ! tunnelCanSend(t, line, true))
-        return;
-    vmessserver_lstate_t *remote = lineGetState(line, t);
-    if (remote->backend_pause_sent == client->response_paused)
-        return;
-    remote->backend_pause_sent = client->response_paused;
-    tunnelNextUpstreamPressure(t, line, client->response_paused);
 }
 
 void vmessserverHoldPacketWriter(vmessserver_lstate_t *backend)
 {
     tunnel_t *t    = backend->tunnel;
     line_t   *line = backend->line;
-    tunnelBlockDownstreamPayload(t, line);
-    if (! backend->backend_pause_sent && tunnelCanSend(t, line, true))
-    {
-        backend->backend_pause_sent = true;
-        tunnelNextUpstreamPause(t, line);
-    }
+    tunnelHoldDownstreamInput(t, line);
 }
 
 /* Other destinations learn of high water only when they have a reply.
@@ -131,16 +80,6 @@ static void parkReply(tunnel_t *t, line_t *line, const tunnel_payload_plan_t *pl
 
 const tunnel_payload_admission_t vmessserverResponseAdmission = {.check = checkReply, .park = parkReply};
 
-static void packetInputDrained(void *userdata)
-{
-    vmessserver_lstate_t *backend = userdata;
-    if (! backend->client_line || ! tunnelDispatchAdmitCallback(backend->client_line, backend->tunnel))
-        return;
-    vmessserver_lstate_t *client = lineGetState(backend->client_line, backend->tunnel);
-    client->reply_resume_due     = true;
-    vmessserverSchedulePacketReplies(client);
-}
-
 /* The wire's writable turn protects the table. Open the input even for
  * a sealed producer, whose last accepted reply still precedes Finish. */
 void vmessserverReleasePacketWriters(vmessserver_lstate_t *client)
@@ -148,36 +87,16 @@ void vmessserverReleasePacketWriters(vmessserver_lstate_t *client)
     tunnel_t                   *t  = client->tunnel;
     const vmessserver_tstate_t *ts = tunnelGetState(t);
     client->replies_throttled      = false;
-    client->reply_resume_due       = false;
     for (size_t i = 0; i < ts->packetaddr_max_destinations; ++i)
     {
         line_t *line = client->udp_destinations[i];
         if (! line || ! lineCanStartWork(line, t))
             continue;
-        vmessserver_lstate_t *backend = lineGetState(line, t);
-        if (tunnelInputBlocked(t, line, false))
+        if (tunnelInputHeld(t, line, false))
         {
-            tunnelUnblockDownstreamPayload(t, line);
+            tunnelReleaseDownstreamInput(t, line);
             tunnelWakePayload(t, line, false);
         }
-        if (! backend->backend_pause_sent || ! tunnelCanSend(t, line, true))
-            continue;
-        if (tunnelReceiverPayloadPending(t, line, false))
-        {
-            if (! tunnelDecide(t,
-                               line,
-                               false,
-                               kTunnelDecisionInputDrained,
-                               false,
-                               &backend->permission_wake,
-                               packetInputDrained,
-                               backend))
-                tunnelFailLine(t, line);
-            continue;
-        }
-        tunnelCancelFeedback(&backend->permission_wake);
-        backend->backend_pause_sent = false;
-        tunnelNextUpstreamResume(t, line);
     }
 }
 
@@ -252,14 +171,11 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, vmessserver_lsta
     /* A fresh creator cannot receive reverse Finish before the flow,
      * authentication continuation or parser wake returns. */
     if (client->replies_throttled)
-        tunnelBlockDownstreamPayload(t, remote_l);
+        tunnelHoldDownstreamInput(t, remote_l);
     tunnelNextUpstreamInit(t, remote_l);
-    if ((client->packetaddr ? client->replies_throttled : client->response_paused) &&
-        tunnelCanSend(t, client_l, false) && tunnelCanSend(t, remote_l, true))
-    {
-        remote->backend_pause_sent = true;
-        tunnelNextUpstreamPause(t, remote_l);
-    }
+    vmessserverBackendChanged(remote);
+    if (! client->packetaddr)
+        vmessserverWatchUdpPermission(client);
     return remote_l;
 }
 

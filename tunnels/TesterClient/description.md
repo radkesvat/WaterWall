@@ -217,7 +217,7 @@ Packet mode with synthetic IPv4 packets:
 - in packet mode, `max-payload-size` reduces the effective chunk size before packet generation; it does not split one
   logical packet into multiple packets
 - packet mode accepts upstream `Init` from NodeManager on the worker packet line
-- `UpstreamEst`, `UpstreamPayload`, `UpstreamPause`, `UpstreamResume`, and `UpstreamFinish` are
+- upstream `Est`, `Payload`, and `Finish` are
   disabled on this chain head
 
 ## Implementation details
@@ -328,7 +328,8 @@ On worker packet lines, the first downstream `Est` starts sending by default. Se
 to start after `Init` with the configured `packet-start-delay-ms`. The delay applies even if the next node sends
 `Est` or `Resume` during `Init`. The worker schedules a single request sender.
 
-A downstream `Pause` suspends sending until `Resume`.
+On normal lines the client checks current pressure before sending and
+requests a retry if blocked. Packet lines use `Pause` and `Resume`.
 
 #### Response verification
 
@@ -340,7 +341,7 @@ In stream mode:
 - each complete expected chunk is read and verified in order
 - with `allow-early-response=false`, any response payload before request completion is treated as failure
 - trailing bytes after the expected sequence are treated as failure
-- once verification completes, that worker is marked successful
+- the worker records verification immediately and counts success when its stream closes normally
 
 In packet mode:
 
@@ -358,17 +359,17 @@ The client marks the request complete before handing off the final bytes,
 so a response to that delivery can arrive immediately. With
 `allow-early-response=true`, the client can verify a complete stream
 response while it still has request bytes to send. After all workers
-verify their responses, each worker closes its remaining stream once it
-sends the last request bytes. A peer `Finish` after verification also
+verify their responses, each worker waits for delivery of its last
+request buffer before closing. A peer `Finish` after verification also
 completes that stream, even if some request bytes remain unsent.
 An `Abort` during the exchange fails the test, including while a worker
 waits for its last request buffer to reach the next node. Closing the
 worker during shutdown releases the stream without declaring success.
 
 The original `30000 ms` watchdog still applies while a request waits for
-`Resume`. An early response does not extend the deadline. A failed packet
-test stops sending and leaves the worker packet line available for cleanup
-at worker Stop.
+output to reopen or while its final buffer waits for delivery. An early response
+does not extend the deadline. A failed packet test stops sending and
+leaves the worker packet line available for cleanup at worker Stop.
 
 If downstream `Finish` does arrive before full response verification, it is treated as a failure. In packet mode,
 downstream `Finish` is also considered a bug because worker packet lines are runtime-persistent helper lines, not

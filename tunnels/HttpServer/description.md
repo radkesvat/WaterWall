@@ -448,7 +448,9 @@ Request `END_STREAM` is recorded internally and does not become upstream `Finish
 
 Incoming HTTP/2 bytes are fed to nghttp2 in 16 KiB slices to prevent receive stalls on large buffers.
 The server sends the response on the same stream. It asks the backend to pause above **1 MiB** of pending response data and resume below
-**256 KiB** when the transport is ready. `http2-data-limit` caps pending bytes
+**256 KiB** when the transport is ready. While the response needs more credit,
+the server keeps reading for window updates even if the backend has paused
+request data. `http2-data-limit` caps pending bytes
 and retained buffer charge independently. A partial write reduces pending bytes,
 but the buffer remains charged until release. Exceeding either limit closes
 the connection.

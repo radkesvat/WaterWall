@@ -5,6 +5,7 @@
 #include "socket_manager_internal.h"
 
 #include "global_state.h"
+#include "line.h"
 #include "local_widle_table.h"
 #include "loggers/internal_logger.h"
 #include "socket_manager_iptables_recovery.h"

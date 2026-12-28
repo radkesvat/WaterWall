@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_flow_advanced.h"
 
 #include "loggers/network_logger.h"
 
@@ -64,9 +65,9 @@ void reverseserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
             return;
         }
         reverseserverEnterWaiting(&worker_state->reverse_links, state);
+        tunnelHoldPressure(t, line, true);
     }
     assert(state->phase == kReverseHalfWaiting);
-    reverseserverReconcileSource(t, line);
     reverseserverMatchReverse(t, line);
     if (opening && state->migrated)
     {

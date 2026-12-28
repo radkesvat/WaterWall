@@ -358,8 +358,8 @@ static void setup(void *worker_ptr, void *a, void *b, void *c)
     (void) a;
     (void) b;
     (void) c;
-    wid_t         wid  = ((worker_t *) worker_ptr)->wid;
-    ctp_tstate_t *ts   = tunnelGetState(ctp);
+    wid_t         wid = ((worker_t *) worker_ptr)->wid;
+    ctp_tstate_t *ts  = tunnelGetState(ctp);
     CHECK(packet_initialized[wid]);
     reserve_bytes[wid] = ctpDrainBudgetReserve(ts, kCtpMaxDrainBytesTotal / 2 + 1);
     rendezvous();
@@ -431,8 +431,6 @@ int main(void)
     source->fnEstD     = sourceEst;
     source->fnPayloadD = sourcePayload;
     source->fnFinishD  = sourceFinish;
-    source->fnPauseD   = absorb;
-    source->fnResumeD  = absorb;
     wire->fnInitU      = wireInit;
     wire->fnPayloadU   = wireUp;
     wire->fnPayloadD   = wireDown;

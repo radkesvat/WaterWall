@@ -24,4 +24,5 @@ void halfduplexclientTunnelUpstreamInit(tunnel_t *t, line_t *main)
     halfduplexclientSetPair(t, pair->download, pair);
     tunnelSelectUpstreamInit(t, pair->upload, ts->upload_tunnel);
     tunnelSelectUpstreamInit(t, pair->download, ts->download_tunnel);
+    halfduplexclientBindPair(pair);
 }

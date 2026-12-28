@@ -48,8 +48,8 @@ static void branchSetup(bool with_prefix, bool merge)
     branch.d      = tunnelCreate(NULL, 0, 0);
     branch.prefix = tunnelCreate(NULL, 0, 0);
     twfRequire(branch.b && branch.d && branch.prefix, "failed to allocate branch relays");
-    branch.b->fnInitU    = branchInit;
-    branch.b->fnPayloadU = branchPayload;
+    branch.b->fnInitU       = branchInit;
+    branch.b->fnPayloadU    = branchPayload;
     branch.b->onLineCleanup = branchCleanup;
 
     if (merge)
@@ -95,16 +95,17 @@ static line_t *branchOpen(tunnel_t *owner, bool alternate)
     return l;
 }
 
-static void queueBranchBacklog(tunnel_t *t, line_t *l)
+static void queueBranchBacklog(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    for (unsigned i = 0; i < kBurstPauses; ++i)
-        tunnelPrevDownstreamPause(t, l);
+    lineReuseBuffer(l, buf);
+    for (unsigned i = 0; i < kBurstCount; ++i)
+        tunnelPrevDownstreamPayload(t, l, sbufCreate(0));
 }
 
-static void branchQueueInit(tunnel_t *t, line_t *l)
+static void branchQueueInit(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
+    lineReuseBuffer(l, buf);
     discard t;
-    discard l;
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
         tunnelDownstreamEst(branch.b, other_line);
     tunnelSelectUpstreamInit(branch.b, other_line, branch.prefix);
@@ -190,8 +191,8 @@ static void caseUnchosenBackEdge(bool merged)
         tunnelBindUp(owner, b);
     tunnel_t       *nodes[] = {a, b, c, owner};
     tunnel_chain_t *chain   = twfChainCreate(nodes, merged ? 4 : 3, false);
-    a->fnPauseU             = queueBranchBacklog;
-    owner->fnPauseD         = countPause;
+    a->fnPayloadU           = queueBranchBacklog;
+    owner->fnPayloadD       = receiveBurst;
     for (unsigned draining = 0; draining < 2; ++draining)
     {
         line_t *l = twfObservedLine(owner);
@@ -204,16 +205,17 @@ static void caseUnchosenBackEdge(bool merged)
         if (draining)
         {
             buffer_budget_t burst;
-            bufferbudgetInit(&burst, (buffer_budget_cost_t) {SIZE_MAX, 32U << 20});
-            twfRequire(lineTryRebindBudget(owner, l, false, &burst, SIZE_MAX) &&
-                           lineTryRebindBudget(owner, l, true, &burst, SIZE_MAX),
-                       "could not bind burst budget");
-            tunnelUpstreamPause(a, l);
-            twfRequire(lineRunnableEventCount(l) == kBurstPauses - kTunnelDispatchQuantum && ! l->aborting,
+            bindBurst(owner, l, false, &burst);
+            const unsigned recycled = twfRecycleCount();
+            tunnelUpstreamPayload(a, l, payload(l, 'q'));
+            twfRequire(lineRunnableEventCount(l) == kBurstCount - kTunnelDispatchQuantum && ! l->aborting &&
+                           burst_received == kTunnelDispatchQuantum,
                        "a large backlog aborted the selected line before shutdown");
             tunnelDispatchQuiesce(&env.worker);
             tunnelDispatchDrain(&env.worker);
-            twfRequire(l->aborting && l->selected_route == NULL, "forced cleanup retained a selected route");
+            twfRequire(l->aborting && l->selected_route == NULL && ! l->backlog_count && ! burst.used.charge &&
+                           burst_received == kTunnelDispatchQuantum && twfRecycleCount() == recycled + 1 + kBurstCount,
+                       "forced cleanup lost the route, delivered stale input or leaked burst records");
         }
         else
             tunnelCloseFrom(a, l);
@@ -287,12 +289,12 @@ static void caseBranchRoutes(twf_worker_env_t *env)
         tunnelNextUpstreamPayload(branch.a, a, payload(a, 'c'));
         tunnelNextUpstreamPayload(branch.x, x, payload(x, 'e'));
         tunnelPrevDownstreamEst(branch.e, x);
-        tunnelPrevDownstreamPause(branch.c, a);
+        tunnelPrevDownstreamEst(branch.c, a);
         tunnelPrevDownstreamPayload(branch.e, x, payload(x, 'x'));
-        tunnelPrevDownstreamResume(branch.c, a);
+        tunnelPrevDownstreamPayload(branch.c, a, payload(a, 'c'));
         tunnelCloseFrom(branch.e, x);
         twfRequireEqualText(branch.x_events.seq, "epf", "alternate reply or Finish used a different input");
-        twfRequireEqualText(branch.a_events.seq, "ur", "alternate loss affected the default input");
+        twfRequireEqualText(branch.a_events.seq, "ep", "alternate loss affected the default input");
         twfReleaseObservedLine(x);
         tunnelCloseFrom(branch.a, a);
         twfRequireEqualText(branch.e_events.seq, "IP", "alternate received reflection or default traffic");
@@ -311,14 +313,14 @@ static void caseBranchRoutes(twf_worker_env_t *env)
         twfReleaseObservedLine(reuse);
 
         twfSetCase("a pending alternate Init survives normal close and is canceled by Abort");
-        branch.b->fnEstD   = countPause;
-        branch.c->fnPauseU = branchQueueInit;
-        line_t *root       = branchOpen(branch.a, false);
+        branch.b->fnEstD     = countFiller;
+        branch.c->fnPayloadU = branchQueueInit;
+        line_t *root         = branchOpen(branch.a, false);
         for (unsigned aborting = 0; aborting < 2; ++aborting)
         {
             other_line                                        = twfObservedLine(branch.b);
             *(tunnel_t **) lineGetState(other_line, branch.b) = branch.prefix;
-            tunnelNextUpstreamPause(branch.b, root);
+            tunnelNextUpstreamPayload(branch.b, root, payload(root, 'i'));
             twfRequire(lineRunnableEventCount(other_line) == 1, "selected Init did not survive the yield");
             tunnelCloseFrom(branch.b, other_line);
             checkFresh(branch.prefix, other_line);
@@ -350,14 +352,14 @@ static void caseBranchRoutes(twf_worker_env_t *env)
 static line_t *branchBeforeDrain(line_t **active)
 {
     branchSetup(true, true);
-    branch.e->fnPauseU = tunnelPrevDownstreamPause;
-    *active            = branchOpen(branch.x, true);
+    branch.e->fnPayloadU = tunnelPrevDownstreamPayload;
+    *active              = branchOpen(branch.x, true);
     tunnelMakeTransparent(branch.prefix, *active);
     checkTransparent(branch.prefix, *active);
-    tunnelUpstreamPause(branch.e, *active);
+    tunnelUpstreamPayload(branch.e, *active, payload(*active, 'x'));
     twfRequire(lineRunnableEventCount(*active) == 1, "active selector had no outstanding work at quiescence");
     line_t *l = branchOpen(branch.x, true);
-    tunnelUpstreamPause(branch.e, l);
+    tunnelUpstreamPayload(branch.e, l, payload(l, 'y'));
     twfRequire(lineRunnableEventCount(l) == 1, "selected line had no outstanding work at quiescence");
     // Retire B now, leaving a gap between the creator and the remaining branch.
     tunnelCloseFrom(branch.b, l);

@@ -26,8 +26,8 @@
 // wtimerAdd injection
 // ---------------------------------------------------------------------------
 
-static bool g_timer_fails                  = false;
-static bool g_timer_reset_requests_stop    = false;
+static bool g_timer_fails               = false;
+static bool g_timer_reset_requests_stop = false;
 
 wtimer_t *__real_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uint32_t repeat);
 wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uint32_t repeat);
@@ -89,13 +89,13 @@ static void fixtureSetup(packetgenerator_fixture_t *fixture)
     fixture->next = twfCreateNextTunnel(&fixture->trace);
     tunnelBind(fixture->sender, fixture->next);
 
-    fixture->sender->fnEstD    = packetgeneratorTunnelDownstreamEst;
-    fixture->sender->fnPauseD  = packetgeneratorTunnelDownstreamPause;
-    fixture->sender->fnResumeD = packetgeneratorTunnelDownstreamResume;
-    fixture->sender->fnFinishD = packetgeneratorTunnelDownstreamFinish;
-    tunnel_t *path[]           = {fixture->sender, fixture->next};
-    fixture->chain             = twfChainCreate(path, ARRAY_SIZE(path), true);
-    fixture->packet_line       = tunnelchainGetWorkerPacketLine(fixture->chain, 0);
+    fixture->sender->fnEstD          = packetgeneratorTunnelDownstreamEst;
+    fixture->sender->fnPacketPauseD  = packetgeneratorTunnelDownstreamPause;
+    fixture->sender->fnPacketResumeD = packetgeneratorTunnelDownstreamResume;
+    fixture->sender->fnFinishD       = packetgeneratorTunnelDownstreamFinish;
+    tunnel_t *path[]                 = {fixture->sender, fixture->next};
+    fixture->chain                   = twfChainCreate(path, ARRAY_SIZE(path), true);
+    fixture->packet_line             = tunnelchainGetWorkerPacketLine(fixture->chain, 0);
     tunnelNextUpstreamInit(fixture->sender, fixture->packet_line);
 
     packetgenerator_tstate_t *state = tunnelGetState(fixture->sender);
@@ -237,8 +237,8 @@ static void caseReentrantFinishStopsReadyBatch(unsigned feedback, bool final_pac
 
     if (final_packet)
         slot->packet_index_end = 1;
-    g_feedback_count          = feedback;
-    fixture.next->fnPayloadU  = finishSenderDuringPayload;
+    g_feedback_count         = feedback;
+    fixture.next->fnPayloadU = finishSenderDuringPayload;
 
     packetgeneratorStartWorker(&fixture.worker, fixture.sender, NULL, NULL);
 
@@ -274,8 +274,8 @@ static void pauseFromFirstPacket(tunnel_t *next, line_t *packet, sbuf_t *buf)
     {
         for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
             tunnelPrevDownstreamEst(next, packet);
-        tunnelPrevDownstreamPause(next, packet);
-        tunnelPrevDownstreamPause(next, packet);
+        tunnelPacketPrevDownstreamPause(next, packet);
+        tunnelPacketPrevDownstreamPause(next, packet);
     }
 }
 
@@ -289,17 +289,17 @@ static void casePauseAndResume(bool stop)
     slot->packet_index_begin              = 0;
     state->schedule_start_ms              = 0;
     fixture.next->fnPayloadU              = pauseFromFirstPacket;
-    tunnelPrevDownstreamPause(fixture.next, fixture.packet_line);
+    tunnelPacketPrevDownstreamPause(fixture.next, fixture.packet_line);
     packetgeneratorStartWorker(&fixture.worker, fixture.sender, NULL, NULL);
     twfRequireEqualU32(fixture.trace.next_payload, 0, "startup ignored an early Pause");
-    tunnelPrevDownstreamResume(fixture.next, fixture.packet_line);
-    tunnelPrevDownstreamResume(fixture.next, fixture.packet_line);
+    tunnelPacketPrevDownstreamResume(fixture.next, fixture.packet_line);
+    tunnelPacketPrevDownstreamResume(fixture.next, fixture.packet_line);
     discard wloopProcessEvents(fixture.env.loop, 0);
     twfRequireEqualU32(fixture.trace.next_payload, 1, "producer sent ahead of queued Pause");
     discard wloopProcessEvents(fixture.env.loop, 0);
     twfRequireEqualU32(fixture.trace.next_payload, 1, "producer resumed without permission");
-    tunnelPrevDownstreamResume(fixture.next, fixture.packet_line);
-    tunnelPrevDownstreamResume(fixture.next, fixture.packet_line);
+    tunnelPacketPrevDownstreamResume(fixture.next, fixture.packet_line);
+    tunnelPacketPrevDownstreamResume(fixture.next, fixture.packet_line);
     if (stop)
         packetgeneratorTunnelOnWorkerQuiesce(fixture.sender, 0, wwLifecycleProcessShutdown());
     discard wloopProcessEvents(fixture.env.loop, 0);

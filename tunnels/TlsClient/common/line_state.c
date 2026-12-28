@@ -153,8 +153,6 @@ void tlsclientLinestateRelease(tlsclient_lstate_t *ls)
     }
 
     ls->resources_released = true;
-    tunnelCancelFeedback(&ls->startup.release);
-    tunnelCancelFeedback(&ls->direct_ready);
     if (wloopDeferPending(&ls->output_wake))
         discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->output_wake);
 

@@ -147,10 +147,8 @@ void socks5clientDrainHandshakeInput(tunnel_t *t, line_t *l, socks5client_lstate
 
     /* The ready response tail owns its original storage. Further bodies
      * wait behind it and can retain their private pipes. */
-    if (ls->prev_paused && tunnelCanSend(t, l, false))
-        tunnelNextUpstreamPause(t, l);
+    tunnelRequireControlInput(t, l, false, false);
     while (! bufferstreamIsEmpty(&ls->in_stream))
         tunnelPrevDownstreamPayload(t, l, bufferstreamTakeChunk(&ls->in_stream));
-    if (! tunnelStartupOpen(&ls->startup, true))
-        tunnelCloseFrom(t, l);
+    tunnelStartupOpen(t, l, true);
 }

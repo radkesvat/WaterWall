@@ -72,7 +72,7 @@ static void publish(server_t *state, ingress_t *ingress, uint64_t epoch, line_t 
         lineDeliverPayloadSnapshot(line, tunnelNextUpstreamPayload, state->tunnel, packet, NULL);
         return;
     }
-    // A Pause after worker admission leaves this accepted datagram in flight.
+    // A hold after worker admission leaves this accepted datagram in flight.
     // The ingress holds the line until Finish. A receiver's close cannot
     // reach that slot until this worker job or output wake has returned.
     routing_context_t route = routingcontextSnapshot(&ingress->route);
@@ -93,7 +93,6 @@ static void releaseOutputStorage(wireguardserver_queue_t *queue)
 
 void wireguardserverDiscardOutput(wireguardserver_queue_t *queue)
 {
-    tunnelCancelFeedback(&queue->writable);
     if (wloopDeferPending(&queue->wake))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &queue->wake);
     while (! wireguardserver_fifo_t_is_empty(&queue->pending))
@@ -101,7 +100,7 @@ void wireguardserverDiscardOutput(wireguardserver_queue_t *queue)
     releaseOutputStorage(queue);
 }
 
-static void flushOutput(void *userdata)
+void wireguardserverFlushOutput(void *userdata)
 {
     enum
     {
@@ -125,9 +124,8 @@ static void flushOutput(void *userdata)
             const bool blocked = tunnelNeighborPayloadBlocked(state->tunnel, line, false);
             if (blocked || tunnelDeliveryPending(line, false))
             {
-                const tunnel_decision_kind_t kind = blocked ? kTunnelDecisionWritable : kTunnelDecisionDelivery;
-                const bool                   waiting =
-                    tunnelDecide(state->tunnel, line, false, kind, false, &queue->writable, flushOutput, queue);
+                const bool waiting = blocked ? tunnelNotifyGateOpen(state->tunnel, line, false, false)
+                                             : tunnelNotifyDelivery(state->tunnel, line, false, false);
                 if (! waiting)
                     wireguardserverDiscardOutput(queue);
                 return;
@@ -144,7 +142,7 @@ static void flushOutput(void *userdata)
         if (ingress != NULL)
             releaseOutputStorage(queue);
     }
-    else if (! wloopDefer(getCurrentWorkerLoop(), &queue->wake, flushOutput, queue))
+    else if (! wloopDefer(getCurrentWorkerLoop(), &queue->wake, wireguardserverFlushOutput, queue))
         wireguardserverDiscardOutput(queue);
 }
 
@@ -171,7 +169,7 @@ static void offerOutput(server_t *state, ingress_t *ingress, uint64_t epoch, sbu
         goto refuse;
     if (empty)
     {
-        if (! wloopDefer(getCurrentWorkerLoop(), &queue->wake, flushOutput, queue))
+        if (! wloopDefer(getCurrentWorkerLoop(), &queue->wake, wireguardserverFlushOutput, queue))
         {
             wireguardDispatchRelease(&state->dispatch, charge);
             goto refuse;

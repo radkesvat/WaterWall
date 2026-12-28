@@ -14,8 +14,8 @@ tunnel_t *authTestPeerCreate(void)
     t->fnInitU                        = authenticationserverTunnelUpstreamInit;
     t->fnPayloadU                     = authenticationserverTunnelUpstreamPayload;
     t->onLineCleanup                  = authenticationserverReleaseLine;
-    t->fnPauseU                       = authenticationserverTunnelUpstreamPause;
-    t->fnResumeU                      = authenticationserverTunnelUpstreamResume;
+    t->onRetryDownstream              = authenticationserverResponseWritable;
+    t->onProtocolProgress             = authenticationserverProgress;
     authenticationserver_tstate_t *ts = tunnelGetState(t);
     authenticationserverInitializeAccountingClock(ts);
     authenticationserverInitializeExportLimit(ts);

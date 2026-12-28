@@ -6,7 +6,7 @@
  * queues intact for drain. */
 enum
 {
-    // Each eligible exit has separate budgets for deliveries and decisions.
+    // Each eligible exit has separate budgets for deliveries and progress callbacks.
     // Only the scheduled fairness wake can resume a yielded suffix.
     kTunnelDispatchQuantum = 64
 };
@@ -16,7 +16,7 @@ void tunnelDispatchDrain(worker_t *worker);
 
 /* Owner worker. Admit a fresh operation on a normal line, including a
  * timer or loop wake. Check each linked owner before using its work.
- * A flow callback or scoped decision already has admission on its line. */
+ * A flow callback or progress callback already has admission on its line. */
 bool tunnelDispatchAdmitCallback(line_t *line, tunnel_t *owner);
 
 /* Owner worker. Check only expiry and Abort for an otherwise authorized

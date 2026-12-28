@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 
 void tlsclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
@@ -62,8 +63,9 @@ void tlsclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 
     /* A takeover owner holds its own application input. The private
      * TLS path must remain open to its post-handshake control records. */
+    tunnelRequireControlInput(t, l, false, true);
     if (! ts->handshake_takeover_enabled)
-        tunnelStartupHold(&ls->startup, t, l);
+        tunnelHoldUpstreamInput(t, l);
     tunnelNextUpstreamInit(t, l);
 
     tlsclientLogSSLState(ls);

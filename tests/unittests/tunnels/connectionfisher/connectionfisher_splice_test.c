@@ -5,6 +5,7 @@
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
+#include "tunnel_flow_advanced.h"
 
 #ifdef TEST_FISHER_SERVER
 #include "ConnectionFisherServer/interface.h"
@@ -271,7 +272,7 @@ static void setup(void)
     tunnelBind(prev, node);
     tunnelBind(node, next);
     prev->fnFinishD = next->fnFinishU = finish;
-    prev->fnEstD = prev->fnPauseD = prev->fnResumeD = next->fnPauseU = next->fnResumeU = noop;
+    prev->fnEstD                      = noop;
     prev->fnPayloadD = next->fnPayloadU = capture;
     next->fnInitU                       = init;
     tunnel_t *path[]                    = {prev, node, next};
@@ -511,19 +512,19 @@ static void testLimitsAndClose(void)
 #ifndef TEST_FISHER_SERVER
 static void testPausedBacklog(void)
 {
-    twfSetCase("selected child Pause retains private backlog until Resume and then retires its queue");
+    twfSetCase("selected child hold retains private backlog until release and then retires its queue");
     setup();
     connectionfisherclient_lstate_t *child = lineGetState(children[0], node);
-    tunnelPrevDownstreamPause(next, children[0]);
+    tunnelHoldPressure(next, children[0], true);
     upstream(input("Q", 1, WW_HAVE_SPLICE));
     handshake(input(MARKER, 5, WW_HAVE_SPLICE));
     connectionfisherclient_lstate_t *main_ls = lineGetState(main_line, node);
     twfRequire(calls[0] == 0 && bufferqueueGetEntryCount(&main_ls->pending_up) == 1 && child->read_stream.pool == NULL,
-               "selection drained through Pause or retained the parser");
-    tunnelPrevDownstreamResume(next, children[0]);
+               "selection drained through hold or retained the parser");
+    tunnelReleaseInput(next, children[0], true);
     discard wloopProcessEvents(env.loop, 0);
     twfRequire(lengths[0] == 1 && output[0][0] == 'Q' && pipe_calls[0] == (unsigned) WW_HAVE_SPLICE,
-               "Resume lost or materialized the queued private body");
+               "release lost or materialized the queued private body");
     checkRetired();
     teardown();
 }

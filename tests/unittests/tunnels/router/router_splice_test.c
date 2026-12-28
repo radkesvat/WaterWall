@@ -7,6 +7,7 @@
  */
 #include "Router/interface.h"
 #include "fixtures/splice_inventory.h"
+#include "tunnel_flow_advanced.h"
 
 #include "test_assert.h"
 
@@ -92,16 +93,15 @@ typedef struct router_fixture_s
     bool            expect_splice;
     bool            close_on_init;
     bool            close_on_payload;
-    bool            close_on_pause;
+    bool            close_after_extra_input;
     unsigned        owner_finishes;
     bool            reenter_init;
     bool            reenter_empty;
     bool            reenter_payload;
     bool            reenter_splice;
-    bool            reenter_pause;
+    bool            extra_input_in_init;
     sbuf_t         *queued_input;
     bool            init_running;
-    bool            pause_running;
     bool            record_startup;
     bool            record_callbacks;
     const char     *init_signals;
@@ -109,10 +109,6 @@ typedef struct router_fixture_s
     unsigned        callback_count;
     char            startup_bytes[256];
     uint32_t        startup_length;
-    unsigned        upstream_pauses;
-    unsigned        upstream_resumes;
-    unsigned        downstream_pauses;
-    unsigned        downstream_resumes;
     unsigned        downstream_ests;
     const uint8_t  *datagram_bytes[8];
     uint32_t        datagram_lengths[8];
@@ -137,52 +133,12 @@ static void sendUpstreamSignals(tunnel_t *t, line_t *l, const char *signals)
     for (; signals != NULL && *signals != '\0'; ++signals)
     {
         if (*signals == 'U')
-            tunnelUpstreamPause(t, l);
+            tunnelHoldPressure(t, l, false);
         else
         {
             require(*signals == 'R', "invalid fixture pressure signal");
-            tunnelUpstreamResume(t, l);
+            tunnelReleaseDownstreamInput(t, l);
         }
-    }
-}
-
-static void closeBranch(tunnel_t *t, line_t *l);
-
-static void pauseSignal(tunnel_t *t, line_t *l)
-{
-    if (t == fixture->prev)
-        ++fixture->downstream_pauses;
-    else
-    {
-        require(t == fixture->expected_receiver, "Pause reached the wrong route");
-        ++fixture->upstream_pauses;
-        recordCallback('U');
-        if (fixture->reenter_pause)
-        {
-            fixture->reenter_pause = false;
-            fixture->pause_running = true;
-            tunnelUpstreamPayload(fixture->router, l, payload("Q", 1, false, 0));
-            fixture->pause_running = false;
-        }
-        if (fixture->close_on_pause)
-        {
-            closeBranch(t, l);
-            return;
-        }
-        recordCallback('u');
-    }
-}
-
-static void resumeSignal(tunnel_t *t, line_t *l)
-{
-    discard l;
-    if (t == fixture->prev)
-        ++fixture->downstream_resumes;
-    else
-    {
-        require(t == fixture->expected_receiver, "Resume reached the wrong route");
-        ++fixture->upstream_resumes;
-        recordCallback('R');
     }
 }
 
@@ -207,26 +163,24 @@ static void requireRouteState(router_fixture_t *f, bool transparent)
 
 static void repeatSignals(router_fixture_t *f)
 {
-    const unsigned up_pauses    = f->upstream_pauses;
-    const unsigned down_pauses  = f->downstream_pauses;
-    const unsigned up_resumes   = f->upstream_resumes;
-    const unsigned down_resumes = f->downstream_resumes;
     const unsigned down_ests    = f->downstream_ests;
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelUpstreamPause(f->router, f->line);
-        tunnelDownstreamPause(f->router, f->line);
+        tunnelHoldPressure(f->prev, f->line, false);
+        tunnelHoldPressure(f->expected_receiver, f->line, true);
+        require(tunnelConsumerPaused(f->prev, f->line, true) &&
+                    tunnelConsumerPaused(f->expected_receiver, f->line, false),
+                "selected path lost a hold");
         tunnelDownstreamEst(f->router, f->line);
     }
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelUpstreamResume(f->router, f->line);
-        tunnelDownstreamResume(f->router, f->line);
+        tunnelReleaseDownstreamInput(f->prev, f->line);
+        tunnelReleaseUpstreamInput(f->expected_receiver, f->line);
+        require(! tunnelConsumerPaused(f->prev, f->line, true) &&
+                    ! tunnelConsumerPaused(f->expected_receiver, f->line, false),
+                "selected path retained a hold");
     }
-    require(f->upstream_pauses == up_pauses + 2 && f->downstream_pauses == down_pauses + 2,
-            "repeat Pause did not reach the selected path");
-    require(f->upstream_resumes == up_resumes + 2 && f->downstream_resumes == down_resumes + 2,
-            "repeat Resume did not reach the selected path");
     require(f->downstream_ests == down_ests + 2, "repeat Est did not reach the previous side");
 }
 
@@ -260,7 +214,7 @@ static void closeBranch(tunnel_t *t, line_t *l)
 
 static void completeDelayedFinish(router_fixture_t *f, unsigned earlier_inputs)
 {
-    // The branch closed before input submitted during Init, Pause or the
+    // The branch closed before input submitted during Init or the
     // first write could return to the selector. Each still takes a dispatch turn.
     require(lineIsAlive(f->line) && lineTunnelIsAttached(f->line, f->router) &&
                 ! lineTunnelIsAttached(f->line, f->expected_receiver) && f->finishes == 0 &&
@@ -287,7 +241,9 @@ static void init(tunnel_t *t, line_t *l)
     recordCallback('I');
     ++fixture->inits;
     fixture->init_running = true;
-    sendUpstreamSignals(fixture->router, l, fixture->init_signals);
+    require(tunnelConsumerPaused(t, l, false) == tunnelConsumerPaused(fixture->router, l, false),
+            "new branch did not inherit the current level before Init");
+    sendUpstreamSignals(fixture->prev, l, fixture->init_signals);
     if (fixture->queued_input != NULL)
         tunnelUpstreamPayload(fixture->router, l, fixture->queued_input);
     else if (fixture->reenter_init)
@@ -296,9 +252,14 @@ static void init(tunnel_t *t, line_t *l)
         if (fixture->reenter_empty)
             tunnelUpstreamPayload(fixture->router, l, payload("", 0, false, 0));
     }
+    if (fixture->extra_input_in_init && ! fixture->close_on_init)
+    {
+        require(tunnelConsumerPaused(t, l, false), "nested input lost the inherited hold");
+        tunnelUpstreamPayload(fixture->router, l, payload("Q", 1, false, 0));
+    }
     fixture->init_running = false;
     recordCallback('i');
-    if (fixture->close_on_init)
+    if (fixture->close_on_init || fixture->close_after_extra_input)
         closeBranch(t, l);
 }
 
@@ -306,7 +267,6 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     require(t == fixture->expected_receiver, "payload reached the wrong route/direction");
     require(! fixture->init_running, "startup payload escaped before the selected Init returned");
-    require(! fixture->pause_running, "startup payload escaped before pending Pause returned");
     recordCallback('P');
     if (fixture->datagram_count != 0)
     {
@@ -369,8 +329,8 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (fixture->reenter_payload)
         {
             fixture->reenter_payload = false;
-            tunnelDownstreamPause(fixture->router, l);
-            tunnelDownstreamPause(fixture->router, l);
+            tunnelHoldPressure(t, l, true);
+            tunnelHoldPressure(t, l, true);
             tunnelUpstreamPayload(fixture->router, l, payload("P", 1, false, 0));
         }
         if (fixture->close_on_payload)
@@ -412,9 +372,7 @@ static void setupRoute(router_fixture_t *f, bool sniffrouter, bool target, bool 
     require(f->prev && f->next && f->target, "construct fixture endpoints");
     f->prev->fnPayloadD = f->next->fnPayloadU = f->target->fnPayloadU = receive;
     f->prev->fnFinishD = f->next->fnFinishU = f->target->fnFinishU = finish;
-    f->next->fnInitU = f->target->fnInitU = init;
-    f->prev->fnPauseD = f->next->fnPauseU = f->target->fnPauseU = pauseSignal;
-    f->prev->fnResumeD = f->next->fnResumeU = f->target->fnResumeU = resumeSignal;
+    f->next->fnInitU = f->target->fnInitU                          = init;
     f->prev->fnEstD                                                = established;
     if (borrowed)
     {
@@ -956,7 +914,7 @@ static void testStartupReplay(bool sniffrouter, bool target, bool metadata)
     require(f.startup_length == prefix + 2, "startup replay lost nested payload");
     require(metadata || memcmp(f.startup_bytes, request, prefix) == 0, "nested input overtook sniffed input");
     require(memcmp(f.startup_bytes + prefix, "IP", 2) == 0, "nested startup payload reordered");
-    require(f.downstream_pauses == 2 && f.upstream_resumes == 0, "startup replay incorrectly required Resume");
+    require(tunnelConsumerPaused(f.prev, f.line, true), "startup replay incorrectly required Resume");
     requireRouteState(&f, ! target);
     teardown(&f);
 }
@@ -967,22 +925,20 @@ static void testPendingPause(bool sniffrouter, bool target)
     {
         const char *early_signals;
         const char *init_signals;
-        const char *trace;
-        unsigned    pauses;
-        unsigned    resumes;
+        bool        paused;
         bool        nested_payload;
     } cases[] = {
-        {"U", "", "IiUuP", 1, 0, false},
-        {"UU", "", "IiUuP", 1, 0, false},
-        {"UR", "", "IiP", 0, 0, false},
-        {"URU", "", "IiUuP", 1, 0, false},
-        {"R", "", "IiP", 0, 0, false},
-        {"U", "R", "IiUuPR", 1, 1, false},
-        {"U", "U", "IiUuPUu", 2, 0, false},
-        {"U", "UU", "IiUuPUuUu", 3, 0, false},
-        {"U", "UR", "IiUuPUuR", 2, 1, false},
-        {"U", "RU", "IiUuPRUu", 2, 1, false},
-        {"U", "", "IiUuPPP", 1, 0, true},
+        {"U", "", true, false},
+        {"UU", "", true, false},
+        {"UR", "", false, false},
+        {"URU", "", true, false},
+        {"R", "", false, false},
+        {"U", "R", false, false},
+        {"U", "U", true, false},
+        {"U", "UU", true, false},
+        {"U", "UR", false, false},
+        {"U", "RU", true, false},
+        {"U", "", true, true},
     };
     static const char request[] = "GET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
     const uint32_t    length    = sizeof(request) - 1;
@@ -996,15 +952,16 @@ static void testPendingPause(bool sniffrouter, bool target)
         f.record_callbacks = true;
         f.init_signals     = cases[i].init_signals;
         f.reenter_init     = cases[i].nested_payload;
-        f.reenter_pause    = cases[i].nested_payload;
+        f.extra_input_in_init = cases[i].nested_payload;
         tunnelUpstreamPayload(f.router, f.line, payload(request, split, false, 0));
-        sendUpstreamSignals(f.router, f.line, cases[i].early_signals);
+        sendUpstreamSignals(f.prev, f.line, cases[i].early_signals);
         require(f.inits == 0 && f.callback_count == 0, "pressure reached a branch before Init");
         tunnelUpstreamPayload(f.router, f.line, payload(request + split, length - split, false, 0));
 
-        require(strcmp(f.callback_trace, cases[i].trace) == 0, "pending Pause callback order changed");
-        require(f.upstream_pauses == cases[i].pauses && f.upstream_resumes == cases[i].resumes,
-                "pending Pause was lost, duplicated or replayed after Resume");
+        require(strcmp(f.callback_trace, cases[i].nested_payload ? "IiPPP" : "IiP") == 0,
+                "startup callback order changed");
+        require(tunnelConsumerPaused(f.expected_receiver, f.line, false) == cases[i].paused,
+                "branch lost latest pressure");
         require(f.startup_length == length + (cases[i].nested_payload ? 2U : 0U), "pending Pause lost startup payload");
         require(memcmp(f.startup_bytes, request, length) == 0, "pending Pause reordered the classified input");
         if (cases[i].nested_payload)
@@ -1024,10 +981,10 @@ static void testPendingPauseBoundary(bool sniffrouter, bool target, bool during_
     f.record_startup   = true;
     f.record_callbacks = true;
     f.reenter_init     = true;
-    f.reenter_pause    = true;
+    f.extra_input_in_init     = true;
     f.close_on_init    = during_init;
-    f.close_on_pause   = ! during_init;
-    tunnelUpstreamPause(f.router, f.line);
+    f.close_after_extra_input = ! during_init;
+    tunnelHoldPressure(f.prev, f.line, false);
     static const char request[] = "GET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
     sbuf_t           *buf       = payload(request, sizeof(request) - 1, false, 0);
     atomic_uint       disposed  = 0;
@@ -1037,8 +994,7 @@ static void testPendingPauseBoundary(bool sniffrouter, bool target, bool during_
 
     if (delayed_finish)
         completeDelayedFinish(&f, during_init ? 1 : 2);
-    require(strcmp(f.callback_trace, during_init ? "IiF" : "IiUF") == 0,
-            "pending Pause continued after a terminal callback");
+    require(strcmp(f.callback_trace, "IiF") == 0, "pending Pause continued after a terminal callback");
     require(f.inits == 1 && f.finishes == 1 && f.payloads == 0, "pending Pause leaked payload after Finish");
     require(atomic_load(&disposed) == 1, "pending Pause did not settle the classified input exactly once");
     require(atomicLoadU32Relaxed(&line->allocation_refs) == 1, "pending Pause leaked a line reference");
@@ -1099,11 +1055,11 @@ static void testExplicitNextTarget(bool sniffrouter)
     else
         ((router_tstate_t *) tunnelGetState(f.router))->rules[0].target_tunnel = f.next;
     tunnelUpstreamInit(f.router, f.line);
-    tunnelUpstreamPause(f.router, f.line);
+    tunnelHoldPressure(f.prev, f.line, false);
     static const char request[] = "GET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
     expect(&f, request, sizeof(request) - 1, false, NULL);
     tunnelUpstreamPayload(f.router, f.line, payload(request, sizeof(request) - 1, false, 0));
-    require(f.upstream_pauses == 1, "explicit next target lost pending Pause");
+    require(tunnelConsumerPaused(f.expected_receiver, f.line, false), "explicit next target lost pending Pause");
     requireRouteState(&f, ! sniffrouter);
     repeatSignals(&f);
     require(f.downstream_ests == 2, "explicit route lost repeated downstream Est");

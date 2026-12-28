@@ -52,7 +52,6 @@ static void cleanupMain(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_c
     *ls->link = ls->next_main;
     if (ls->next_main != NULL)
         ls->next_main->link = ls->link;
-    tunnelCancelFeedback(&ls->feedback);
     tunnelCancelDrain(&ls->selection_timeout);
     wtimerDeleteAndClear(&ls->selection_timer);
 
@@ -66,7 +65,6 @@ static void cleanupMain(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_c
         connectionfisherclient_lstate_t *member = lineGetState(child, t);
         assert(member->main_line == ls->line);
         member->main_line = NULL;
-        tunnelCancelFeedback(&member->feedback);
         discard wloopDeferCancel(getCurrentWorkerLoop(), &member->wake);
         lineUnref(ls->line);
     }
@@ -86,7 +84,6 @@ static void cleanupMain(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_c
 static void cleanupChild(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_cleanup_reason_t reason)
 {
     discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->wake);
-    tunnelCancelFeedback(&ls->feedback);
     closeDrainEnd(&ls->close_drain);
     bufferstreamDestroy(&ls->read_stream);
 
@@ -99,7 +96,11 @@ static void cleanupChild(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_
     ls->main_line                      = NULL;
     const bool winner                  = group->selected_child == ls->line;
     if (winner)
+    {
+        tunnelCancelNotify(t, main, false, kNotifyPressure);
+        tunnelCancelNotify(t, main, true, kNotifyIdle | kNotifyTurn);
         group->selected_child = NULL;
+    }
     if (--group->open_child_count == 0)
     {
         if ((reason == kLineCleanupAbort && winner) || bufferqueueGetEntryCount(&group->pending_up) != 0 ||

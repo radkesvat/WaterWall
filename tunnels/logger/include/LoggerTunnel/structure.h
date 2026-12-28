@@ -42,17 +42,8 @@ WW_EXPORT tunnel_t    *loggertunnelTunnelCreate(node_t *node);
 WW_EXPORT api_result_t loggertunnelTunnelApi(tunnel_t *instance, sbuf_t *message);
 void                   loggertunnelTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 
-void loggertunnelTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void loggertunnelTunnelUpstreamEst(tunnel_t *t, line_t *l);
 void loggertunnelTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void loggertunnelTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void loggertunnelTunnelUpstreamResume(tunnel_t *t, line_t *l);
-
-void loggertunnelTunnelDownstreamInit(tunnel_t *t, line_t *l);
-void loggertunnelTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void loggertunnelTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void loggertunnelTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void loggertunnelTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 char *loggertunnelBuildStaticPath(const char *prefix, const char *suffix);
 void  loggertunnelHandlePayload(tunnel_t *t, sbuf_t *buf, bool is_upstream);

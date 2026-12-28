@@ -13,7 +13,10 @@ void wireguardserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
     server_t *state = tunnelGetState(t);
     if (state->ingress_heads != NULL)
         for (ingress_t *ingress = state->ingress_heads[wid]; ingress != NULL; ingress = ingress->next)
+        {
+            tunnelCancelNotify(t, ingress->line, false, kNotifyPressure | kNotifyGateOpen | kNotifyDelivery);
             wireguardserverDiscardOutput(&ingress->output);
+        }
     if (wid != 0)
         return;
     wireguardserverDiscardOutput(&state->packet_output);

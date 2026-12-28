@@ -138,13 +138,11 @@ static void authenticationserverInitializeCallbacks(tunnel_t *t)
     t->fnInitU    = &authenticationserverTunnelUpstreamInit;
     t->onLineCleanup = authenticationserverReleaseLine;
     t->fnPayloadU = &authenticationserverTunnelUpstreamPayload;
-    t->fnPauseU   = &authenticationserverTunnelUpstreamPause;
-    t->fnResumeU  = &authenticationserverTunnelUpstreamResume;
+    t->onRetryDownstream = authenticationserverResponseWritable;
+    t->onProtocolProgress = authenticationserverProgress;
     t->fnEstD     = &authenticationserverTunnelDownstreamEst;
     t->fnFinishD  = &authenticationserverTunnelDownstreamFinish;
-    t->fnPayloadD = &authenticationserverTunnelDownstreamPayload;
-    t->fnPauseD   = &authenticationserverTunnelDownstreamPause;
-    t->fnResumeD  = &authenticationserverTunnelDownstreamResume;
+    t->fnPayloadD        = &authenticationserverTunnelDownstreamPayload;
 
     t->onStart         = &authenticationserverTunnelOnStart;
     t->onWorkerQuiesce = &authenticationserverTunnelOnWorkerQuiesce;

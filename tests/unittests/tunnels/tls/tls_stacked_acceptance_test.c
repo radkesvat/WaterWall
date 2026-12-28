@@ -5,7 +5,9 @@
 #include "TlsClient/interface.h"
 #include "TlsServer/structure.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "net/tunnel_progress.h"
 #include "tls_peer_fixture.h"
+#include "tunnel_flow_advanced.h"
 #include "wfrand.h"
 
 static tls_peer_t front, back;
@@ -27,13 +29,9 @@ static void frontendCiphertext(tunnel_t *wire, line_t *line, sbuf_t *buf)
     lineReuseBuffer(line, buf);
     if (queue_final_flight && ! final_queued && tlsPeerHandshake(&front))
     {
-        /* The client answers from the opposite traversal. Pressure and
-         * its cancellation consume a worker quantum before Finished. */
+        /* Queue independent downstream work before the client Finished. */
         for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        {
-            tunnelNextUpstreamPause(wire, line);
-            tunnelNextUpstreamResume(wire, line);
-        }
+            tunnelDownstreamEst(wire, line);
         twfRequire(SSL_write(front.ssl, "first", 5) == 5, "queued client application write");
         tlsPeerSubmit(&front, wire, line);
         final_queued = true;

@@ -14,10 +14,6 @@ bool vmessserverTunnelDescribe(tunnel_t *t, topology_t *graph);
 void vmessserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void vmessserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void vmessserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void vmessserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void vmessserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void vmessserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void vmessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void vmessserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void vmessserverTunnelDownstreamResume(tunnel_t *t, line_t *l);

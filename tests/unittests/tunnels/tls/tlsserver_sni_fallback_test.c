@@ -6,6 +6,7 @@
  */
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
 #include "tlsserver_managed_fixture.h"
+#include "tunnel_flow_advanced.h"
 
 /* Real SSL_accept and original wire replay; the test owns the normal line. */
 typedef struct fixture_s
@@ -37,10 +38,10 @@ static void coverInit(tunnel_t *t, line_t *l)
         twfRequire(! g_fallback_finish_task.pending, "drain scheduled before fallback Init returned");
         if (init_action == 4)
         {
-            tunnelDownstreamPause(t->prev, l);
-            tunnelDownstreamResume(t->prev, l);
+            tunnelHoldPressure(t, l, true);
+            tunnelReleaseInput(t, l, true);
             twfRequire(! g_fallback_finish_task.pending, "re-entrant Resume scheduled an Init-time drain");
-            tunnelDownstreamPause(t->prev, l);
+            tunnelHoldPressure(t, l, true);
         }
         else if (init_action == 5)
         {
@@ -53,7 +54,7 @@ static void coverInit(tunnel_t *t, line_t *l)
     }
     if (init_action == 1)
     {
-        tunnelDownstreamPause(t->prev, l);
+        tunnelHoldPressure(t, l, true);
     }
     else if (init_action == 2)
     {
@@ -205,23 +206,20 @@ enum receiver_pressure_action
 };
 
 static enum receiver_pressure_action receiver_action;
+static bool                          close_held_branch;
 
 static void receiverPressureInit(tunnel_t *t, line_t *l)
 {
     twfNextInit(t, l);
     if (receiver_action == kReceiverResume || receiver_action == kReceiverResumePause)
-        tunnelUpstreamResume(t->prev, l);
+        tunnelReleaseInput(t->prev->prev, l, false);
     if (receiver_action == kReceiverPause || receiver_action == kReceiverPauseResume ||
         receiver_action == kReceiverResumePause)
-        tunnelUpstreamPause(t->prev, l);
+        tunnelHoldPressure(t->prev->prev, l, false);
     if (receiver_action == kReceiverPauseResume)
-        tunnelUpstreamResume(t->prev, l);
-}
-
-static void receiverPauseClosesOwner(tunnel_t *t, line_t *l)
-{
-    twfNextPause(t, l);
-    tunnelPrevDownstreamEst(t, l);
+        tunnelReleaseInput(t->prev->prev, l, false);
+    if (close_held_branch && tunnelConsumerPaused(t, l, false))
+        tunnelPrevDownstreamEst(t, l);
 }
 
 static void receiverPressureCase(bool fallback, bool paused, enum receiver_pressure_action action, bool close,
@@ -235,10 +233,9 @@ static void receiverPressureCase(bool fallback, bool paused, enum receiver_press
     tunnel_t    *branch                                                             = fallback ? f.cover : f.next;
     twf_trace_t *trace = fallback ? &f.fallback : &f.protected;
     branch->fnInitU    = receiverPressureInit;
-    if (close)
-        branch->fnPauseU = receiverPauseClosesOwner;
+    close_held_branch                                                               = close;
     if (paused)
-        tunnelUpstreamPause(f.tls, f.line);
+        tunnelHoldPressure(f.prev, f.line, false);
     twfRequire(trace->len == 0, "receiver pressure escaped before branch Init");
     uint8_t bytes[8192];
     size_t  n = hello(&f, bytes, sizeof(bytes), false);
@@ -249,11 +246,11 @@ static void receiverPressureCase(bool fallback, bool paused, enum receiver_press
     if (close)
     {
         twfRequire(! lineIsAlive(f.line) && trace->next_finish == 1,
-                   "branch continued after replayed receiver Pause closed its owner");
+                   "branch continued after inherited pressure closed its owner");
         if (fallback)
         {
             twfRequire(trace->next_payload == 1 && trace->capture_len == n && memcmp(f.captured, bytes, n) == 0,
-                       "close during replayed Pause lost the initialized fallback transcript");
+                       "close under inherited pressure lost the initialized fallback transcript");
         }
         else
         {
@@ -264,19 +261,13 @@ static void receiverPressureCase(bool fallback, bool paused, enum receiver_press
     {
         bool expected =
             action == kReceiverPause || action == kReceiverResumePause || (action == kReceiverUnchanged && paused);
-        bool actual = false;
-        for (uint32_t i = 0; i < trace->len; ++i)
-        {
-            if (trace->seq[i] == 'U')
-                actual = true;
-            else if (trace->seq[i] == 'R')
-                actual = false;
-        }
-        twfRequire(actual == expected, "selected branch received stale or missing receiver pressure");
+        twfRequire(tunnelConsumerPaused(branch, f.line, false) == expected,
+                   "selected branch received stale or missing receiver pressure");
         if (expected)
         {
-            tunnelUpstreamResume(f.tls, f.line);
-            twfRequire(trace->seq[trace->len - 1] == 'R', "selected branch did not receive receiver Resume");
+            tunnelReleaseInput(f.prev, f.line, false);
+            twfRequire(! tunnelConsumerPaused(branch, f.line, false),
+                       "selected branch did not receive receiver Resume");
         }
     }
     teardown(&f);
@@ -369,7 +360,7 @@ static void reentrantInitCase(uint32_t delay_ms, int action, bool plaintext)
             {
                 twfRequire(! f.fallback.capture_len && ! g_fallback_finish_task.pending,
                            "delayed transcript bypassed the final Init Pause");
-                tunnelDownstreamResume(f.tls, f.line);
+                tunnelReleaseInput(f.cover, f.line, true);
             }
         }
         twfRequire(f.fallback.capture_len == n + 5 && memcmp(f.captured, bytes, n) == 0 &&

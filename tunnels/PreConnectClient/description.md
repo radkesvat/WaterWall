@@ -104,10 +104,11 @@ owned by `PreConnectClient`, created and registered on its worker before `next`
 receives `Init`. Taking a spare links these two existing lifetimes; it does not
 transfer ownership of the application line or replace the spare's empty context.
 
-During application `Init` the client reports `Est` and any held `Pause`.
+During application `Init` the client reports `Est` and checks whether the
+carrier is ready for uploads.
 If the spare has server-first data, the client pauses carrier reads while
 delivering that data to the application. New input waits behind the held
-bytes. Application pressure can stop delivery between pieces. Carrier reads
+bytes. Each piece stays in the queue until the application can accept it. Carrier reads
 resume only after delivery and pressure feedback settle. If the carrier
 finishes first, the application can still resume to collect the held suffix
 before closing. Application close can discard bytes addressed to it without

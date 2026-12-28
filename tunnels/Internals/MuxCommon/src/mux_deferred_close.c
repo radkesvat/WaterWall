@@ -2,6 +2,7 @@
 
 #include "line.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_progress.h"
 
 void muxDeferredCloseAdd(mux_deferred_closes_t *queue, mux_deferred_close_t *item, line_t *line)
 {

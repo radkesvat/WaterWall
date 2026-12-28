@@ -29,8 +29,6 @@ bool tcpudplistenerTunnelDescribe(tunnel_t *t, topology_t *graph);
 void tcpudplistenerTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void tcpudplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void tcpudplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void tcpudplistenerTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void tcpudplistenerTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void      tcpudplistenerValidateSource(line_t *l);
 void      tcpudplistenerTunnelstateDestroy(tcpudplistener_tstate_t *ts);

@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_flow_advanced.h"
 
 void reverseserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
 {
@@ -29,6 +30,6 @@ void reverseserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
     reverseserver_tstate_t *ts = tunnelGetState(t);
     reverseserverEnterWaiting(&ts->workers[lineGetWID(line)].users, state);
     tunnelPrevDownstreamEst(t, line);
-    reverseserverReconcileSource(t, line);
+    tunnelHoldPressure(t, line, true);
     reverseserverMatchUser(t, line);
 }

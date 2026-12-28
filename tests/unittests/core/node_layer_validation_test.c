@@ -1227,6 +1227,40 @@ static node_t makeTail(enum node_layer_group input, unsigned splice_flags)
                      .can_have_prev         = true};
 }
 
+static void absorbSignal(tunnel_t *self, line_t *line)
+{
+    discard self;
+    discard line;
+}
+
+static void testRetryRegistrations(void)
+{
+    testCaseSet("normal retries and packet callbacks coexist without a flow mode");
+    node_t sink      = makeTail(kNodeLayer4Stream, kNodeFlagNone);
+    node_t middle    = makeLoggerTunnelNode("relay");
+    middle.hash_name = 2;
+    middle.next      = sink.name;
+    middle.hash_next = sink.hash_name;
+    node_t    source = makeStreamHead(&middle);
+    tunnel_t *head   = adapterCreate(&source, 0, 0, kAdapterChainHead);
+    tunnel_t *relay  = tunnelCreate(&middle, 0, 0);
+    tunnel_t *tail   = adapterCreate(&sink, 0, 0, kAdapterChainEnd);
+    require(head != NULL && relay != NULL && tail != NULL, "could not create flow registration fixtures");
+    tunnel_t *roots[] = {head, relay, tail};
+
+    head->onRetryUpstream    = absorbSignal;
+    tail->onRetryDownstream  = absorbSignal;
+    relay->onRetryUpstream   = absorbSignal;
+    relay->onRetryDownstream = absorbSignal;
+    head->fnPacketPauseD     = absorbSignal;
+    tail->fnPacketResumeU    = absorbSignal;
+    tunnel_chain_t *chain    = assembleOneChain(roots, ARRAY_SIZE(roots), 1);
+    tunnelchainDestroy(chain);
+    tunnelDestroy(head);
+    tunnelDestroy(relay);
+    tunnelDestroy(tail);
+}
+
 typedef struct
 {
     tunnel_layer_side_t side;
@@ -2501,6 +2535,7 @@ int main(void)
     testFullChainSolvingAndIndexing(false);
     testFullChainSolvingAndIndexing(true);
     testTopologyValidationRefusal();
+    testRetryRegistrations();
     testConflictingPredecessors();
     testUnfixedLayerRelations();
     testValidOppositeLayerChainL3toL4();

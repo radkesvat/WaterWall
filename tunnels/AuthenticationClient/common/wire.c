@@ -91,6 +91,9 @@ bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const ui
     authenticationclient_tstate_t *ts                                           = tunnelGetState(t);
     uint8_t                        token[kAuthenticationClientSessionTokenSize] = {0};
     uint32_t                       correlation_id                               = 0;
+    // A previously admitted batch can encounter pressure after its first request.
+    if (! authenticationclientCanProduce(t))
+        return false;
     uint64_t                       now_ms                                       = wloopNowMonotonicMS(getWorkerLoop(0));
 
     mutexLock(&ts->control_mutex);

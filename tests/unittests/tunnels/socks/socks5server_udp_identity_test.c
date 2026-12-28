@@ -43,14 +43,15 @@ static sbuf_t *spliceBytes(const void *data, size_t len, size_t prefix, bool hea
     return b;
 }
 
-static void retireOwner(tunnel_t *t, line_t *l)
+static void retireOwner(tunnel_t *t, line_t *l, sbuf_t *trigger)
 {
+    lineReuseBuffer(l, trigger);
     tunnelCloseFrom(t, l);
 }
 
 static void closeClient(void)
 {
-    tunnelUpstreamPause(prev, client);
+    tunnelUpstreamPayload(prev, client, bufferpoolGetSmallBuffer(lineGetBufferPool(client)));
 }
 static void initNext(tunnel_t *t, line_t *l)
 {
@@ -160,7 +161,7 @@ static void setup(void)
     next   = tunnelCreate(NULL, 0, 0);
     tunnelBind(prev, server);
     tunnelBind(server, next);
-    prev->fnPauseU             = retireOwner;
+    prev->fnPayloadU           = retireOwner;
     prev->fnPayloadD           = reply;
     prev->fnFinishD            = ownerFinish;
     next->fnInitU              = initNext;
@@ -375,8 +376,9 @@ static void queuedReplySources(void)
     teardown();
 }
 
-static void fixedReply(tunnel_t *owner, line_t *l)
+static void fixedReply(tunnel_t *owner, line_t *l, sbuf_t *trigger)
 {
+    lineReuseBuffer(l, trigger);
     discard owner;
     twfRequire(l == client, "wrong trigger for fixed reply");
     /* A fixed connector replied after the routing snapshot was restored.
@@ -402,16 +404,19 @@ static void fixedReplySource(void)
     const uint8_t response[] = {0, 0, 0, 1, 203, 0, 113, 9, 1, 188};
     reply_bytes              = response;
     reply_length             = sizeof(response);
-    prev->fnResumeU          = fixedReply;
-    tunnelUpstreamResume(prev, client);
+    prev->fnPayloadU         = fixedReply;
+    tunnelUpstreamPayload(prev, client, bufferpoolGetSmallBuffer(lineGetBufferPool(client)));
+    prev->fnPayloadU = retireOwner;
     twfRequire(replies == 1 && dest->port == 80, "fixed reply failed to preserve the requested route");
     teardown();
 }
 
 static const uint8_t retiringTarget[] = {1, 127, 0, 0, 1, 0, 80};
 
-static void retireWithInput(tunnel_t *owner, line_t *remote)
+static void retireWithInput(tunnel_t *owner, line_t *remote, sbuf_t *trigger)
 {
+    lineReuseBuffer(remote, trigger);
+    next->fnPayloadU = payload;
     tunnelPrevDownstreamPayload(owner, remote, bufferpoolGetSmallBuffer(env.pool));
     for (unsigned i = 0; i < 130; ++i)
         tunnelPrevDownstreamEst(owner, remote);
@@ -427,9 +432,9 @@ static void replacementAfterYield(void)
     const uint8_t response[] = {0, 0, 0, 1, 127, 0, 0, 1, 0, 80};
     reply_bytes              = response;
     reply_length             = sizeof(response);
-    next->fnResumeU          = retireWithInput;
-    tunnelBlockDownstreamPayload(prev, client);
-    tunnelUpstreamResume(next, remotes[0]);
+    next->fnPayloadU         = retireWithInput;
+    tunnelHoldDownstreamInput(prev, client);
+    tunnelUpstreamPayload(next, remotes[0], bufferpoolGetSmallBuffer(lineGetBufferPool(remotes[0])));
     twfRequire(lineRunnableEventCount(remotes[0]) && ! lineCanStartWork(remotes[0], next) &&
                    lineQueuedPayloadCount(client, false) == 1 && ! replies && created == 1 && delivered == 1,
                "old reply or old Finish crossed a sealed destination");
@@ -440,7 +445,7 @@ static void replacementAfterYield(void)
     sendDatagram(retiringTarget, sizeof(retiringTarget), NULL);
     twfRequire(created == 2 && delivered == 2 && lineCanStartWork(remotes[1], server),
                "replacement missed fresh input or received stale work");
-    tunnelUnblockDownstreamPayload(prev, client);
+    tunnelReleaseDownstreamInput(prev, client);
     twfRequire(replies == 1 && lineCanStartWork(remotes[1], server) && ! lineQueuedCost(client, false).charge,
                "an old reply affected replacement ownership");
     teardown();

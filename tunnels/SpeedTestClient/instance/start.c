@@ -2,13 +2,9 @@
 
 #include "loggers/network_logger.h"
 
-static void speedtestclientStartHello(void *userdata)
+static void speedtestclientStartHello(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls)
 {
-    speedtestclient_lstate_t *ls    = userdata;
-    tunnel_t                 *t     = ls->tunnel;
-    line_t                   *l     = ls->line;
     speedtestclient_tstate_t *state = tunnelGetState(t);
-    ls->send_scheduled              = false;
     if (atomicLoadRelaxed(&state->stopping) || ! tunnelCanSend(t, l, true) || ! speedtestclientScheduleSend(t, l, ls))
         return;
 
@@ -50,14 +46,9 @@ static void speedtestclientStartStream(void *worker, void *arg1, void *arg2, voi
     speedtestclientLinestateInitialize(ls, t, l, stream_id);
     assert(state->owned_lines[stream_id] == NULL);
     state->owned_lines[stream_id] = l;
-    // Keep Resume from scheduling a second sender. A queued rejection
-    // seals the edge immediately, even if Finish runs on a later turn.
-    ls->send_scheduled = true;
+    // Refusal seals the edge even if Finish runs on a later turn.
     tunnelNextUpstreamInit(t, l);
-    if (! tunnelPressurePending(t, l, true))
-        speedtestclientStartHello(ls);
-    else if (! tunnelDecide(t, l, true, kTunnelDecisionPressure, false, &ls->feedback, speedtestclientStartHello, ls))
-        ls->send_scheduled = false;
+    speedtestclientStartHello(t, l, ls);
 }
 
 static void speedtestclientCleanupStartStream(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)

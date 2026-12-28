@@ -1,6 +1,7 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
 #include "tunnel_admission.h"
+#include "tunnel_flow_advanced.h"
 
 static void usercontrollerLogOversize(const usercontroller_direction_t *direction, log_rate_limiter_report_t report)
 {
@@ -191,25 +192,6 @@ static void usercontrollerBandwidthForward(void *context, sbuf_t *buf)
         tunnelPrevDownstreamPayload(direction->tunnel, direction->line, buf);
 }
 
-static void usercontrollerBandwidthPressure(void *context, bool paused)
-{
-    usercontroller_direction_t *direction = context;
-    if (direction->upstream)
-    {
-        if (paused)
-            tunnelPrevDownstreamPause(direction->tunnel, direction->line);
-        else
-            tunnelPrevDownstreamResume(direction->tunnel, direction->line);
-    }
-    else
-    {
-        if (paused)
-            tunnelNextUpstreamPause(direction->tunnel, direction->line);
-        else
-            tunnelNextUpstreamResume(direction->tunnel, direction->line);
-    }
-}
-
 static void usercontrollerBandwidthClose(void *context)
 {
     /* A quota-ending handoff may have synchronously retired our line state. */
@@ -276,12 +258,39 @@ static const traffic_shaper_ops_t usercontrollerBandwidthOps = {
     .preview       = usercontrollerBandwidthPreview,
     .commit        = usercontrollerBandwidthCommit,
     .forward       = usercontrollerBandwidthForward,
-    .pressure      = usercontrollerBandwidthPressure,
     .close         = usercontrollerBandwidthClose,
     .reserve       = usercontrollerBandwidthReserve,
     .release       = usercontrollerBandwidthRelease,
     .state_changed = usercontrollerBandwidthStateChanged,
 };
+
+static void bandwidthProgress(tunnel_t *t, line_t *line)
+{
+    usercontroller_lstate_t *ls = usercontrollerGetLineState(t, line);
+    trafficshaperProgress(&ls->directions[0].shaper, &ls->directions[1].shaper);
+}
+
+static void uploadWritable(tunnel_t *t, line_t *line)
+{
+    trafficshaperWritable(&usercontrollerGetLineState(t, line)->directions[0].shaper);
+}
+
+static void downloadWritable(tunnel_t *t, line_t *line)
+{
+    trafficshaperWritable(&usercontrollerGetLineState(t, line)->directions[1].shaper);
+}
+
+void usercontrollerBindBandwidth(tunnel_t *t)
+{
+    // Worker packet lines retain the explicit producer mapping.
+    t->fnPacketPauseU    = usercontrollerTunnelUpstreamPause;
+    t->fnPacketResumeU   = usercontrollerTunnelUpstreamResume;
+    t->fnPacketPauseD    = usercontrollerTunnelDownstreamPause;
+    t->fnPacketResumeD   = usercontrollerTunnelDownstreamResume;
+    t->onProtocolProgress = bandwidthProgress;
+    t->onRetryUpstream   = uploadWritable;
+    t->onRetryDownstream = downloadWritable;
+}
 
 void usercontrollerBandwidthInitialize(tunnel_t *t, line_t *l)
 {
@@ -344,10 +353,10 @@ void usercontrollerBandwidthSubmit(tunnel_t *t, line_t *l, sbuf_t *buf, bool ups
         return;
     }
     // Unlimited, empty directions keep the transparent path, including payload
-    // arriving through advisory Pause. A configuration race is revalidated by
+    // arriving during an advisory hold. A configuration race is revalidated by
     // the same commit used by queued delivery; Wait enters bounded retention.
-    if (trafficshaperPending(&direction->shaper) == 0 && ! direction->shaper.locally_paused &&
-        ! direction->shaper.handoff)
+    if (trafficshaperPending(&direction->shaper) == 0 && ! direction->shaper.packet_hold &&
+        (l->is_packet_line || ! tunnelInputReleasing(t, l, upstream)))
     {
         usercontroller_tstate_t *ts = tunnelGetState(t);
         user_bandwidth_result_t  preview =
@@ -390,7 +399,8 @@ void usercontrollerBandwidthSetExternalPause(tunnel_t *t, line_t *l, bool upstre
 {
     usercontroller_lstate_t    *ls        = usercontrollerGetLineState(t, l);
     usercontroller_direction_t *direction = &ls->directions[upstream ? 0 : 1];
-    if ((l->is_packet_line && ls->phase != kUserControllerOpen) || direction->shaper.stopped)
+    assert(l->is_packet_line);
+    if (ls->phase != kUserControllerOpen || direction->shaper.stopped)
         return;
     bool limited = false;
     if (ls->managed)
@@ -405,11 +415,13 @@ void usercontrollerBandwidthSetExternalPause(tunnel_t *t, line_t *l, bool upstre
                                                      ls->payload_mode == kUserControllerPayloadDatagram);
         limited = result.limited;
     }
-    if (! ls->managed ||
-        (! limited && trafficshaperPending(&direction->shaper) == 0 && ! direction->shaper.locally_paused))
+    if (! limited && ! trafficshaperPending(&direction->shaper) && ! direction->shaper.packet_hold)
     {
-        direction->shaper.externally_paused = paused;
-        usercontrollerBandwidthPressure(direction, paused);
+        direction->shaper.explicit_pause = paused;
+        if (upstream)
+            (paused ? tunnelPacketPrevDownstreamPause : tunnelPacketPrevDownstreamResume)(t, l);
+        else
+            (paused ? tunnelPacketNextUpstreamPause : tunnelPacketNextUpstreamResume)(t, l);
         return;
     }
     trafficshaperSetExternalPause(&direction->shaper, paused);

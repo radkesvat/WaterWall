@@ -40,7 +40,7 @@ typedef struct
 /* Submit to the selected neighbor on a normal line. Takes the buffer on
  * every result. An optional sticky marker is set before inline entry or
  * after enqueue, never retained or reset. Neither success proves receipt
- * on the wire or completion of queued feedback. A direct call outside a
+ * on the wire or completion of queued reactions. A direct call outside a
  * callback can return after the line has closed. */
 tunnel_payload_result_t tunnelSubmitPayload(tunnel_t *self, line_t *line, bool upstream, sbuf_t *payload,
                                             bool *admitted, const tunnel_payload_delivery_t *delivery);
@@ -72,7 +72,6 @@ typedef struct
 } tunnel_payload_admission_t;
 
 void tunnelWakePayload(tunnel_t *self, line_t *line, bool upstream);
-bool tunnelInputBlocked(tunnel_t *self, line_t *line, bool upstream);
 /* Pure readiness check for a shared writer's output on its owner worker.
  * The owner checks tunnelCanSend again before acting to enforce expiry. */
 bool tunnelOutputOpen(tunnel_t *self, line_t *line, bool upstream);
@@ -80,8 +79,10 @@ bool tunnelOutputOpen(tunnel_t *self, line_t *line, bool upstream);
  * items or that return path is obsolete. Required stream loss uses Abort. */
 void tunnelDiscardInput(tunnel_t *self, line_t *line, bool upstream);
 
-/* Owner-worker accounting. Transfer only the queued share of this
- * direction. NULL restores the line default. The ceiling is inclusive,
+/* Owner-worker accounting. Transfer only queued Payload in this direction,
+ * including its record and any route snapshot. WW controls always use
+ * the shared line reserve. NULL restores the default Payload binding.
+ * The ceiling is inclusive,
  * zero means zero, and external budgets must outlive the binding. */
 WW_MUST_USE bool     lineTryRebindBudget(tunnel_t *self, line_t *line, bool upstream, buffer_budget_t *destination,
                                          size_t ceiling);
@@ -90,10 +91,14 @@ size_t               lineQueuedPayloadCount(const line_t *line, bool upstream);
 bool                 linePayloadParked(const line_t *line, bool upstream);
 uint64_t             linePayloadAttempts(const line_t *line, bool upstream);
 size_t               tunnelQueuedEventSize(void);
+/* Record and any routing snapshot, excluding the buffer itself. */
+size_t tunnelPayloadRecordCharge(tunnel_t *receiver, line_t *line, bool upstream);
 
-/* A stable observer can outlive its protocol slot. update accounts
- * for detached reservations without calling out. Refusal aborts this
- * line. It cannot refuse release. changed may schedule a decision.
+/* A stable observer can outlive its protocol slot. update accounts for
+ * Payload charge and parking without calling out. Refusal aborts this
+ * line. It cannot refuse release. changed may request a turn on
+ * queue, gate and lifecycle changes. For an obligation that depends on
+ * the consumer level alone use tunnelNotifyPressure.
  * release relinquishes the binding at final retirement. */
 typedef struct tunnel_budget_observer_s
 {

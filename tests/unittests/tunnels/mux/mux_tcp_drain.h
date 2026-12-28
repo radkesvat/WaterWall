@@ -17,7 +17,6 @@ static struct
     local_idle_table_t *idle;
     wio_t              *io;
     size_t              accepted, limit, held_charge;
-    unsigned            pauses, resumes;
     int                 fd, peer;
     bool                primed;
 } pqTcp = {.fd = -1};
@@ -106,43 +105,13 @@ static tunnel_t *frameCreateTcpEndpoint(twf_trace_t *trace)
     return endpoint;
 }
 
-static void pqObserveTcpPause(tunnel_t *relay, line_t *line)
-{
-    twfRequire(line == pqFixture->child_l && ++pqTcp.pauses == 1, "the sixth write issued a second local Pause");
-    if (kReceiveUp)
-        tunnelPrevDownstreamPause(relay, line);
-    else
-        tunnelNextUpstreamPause(relay, line);
-}
-
-static void pqObserveTcpResume(tunnel_t *relay, line_t *line)
-{
-    twfRequire(line == pqFixture->child_l && ++pqTcp.resumes == 1 && pqSlowWrites == 64 && ! frameQueued(line) &&
-                   wioCheckWriteComplete(pqTcp.io),
-               "the TCP endpoint sent Resume before both queues drained");
-    if (kReceiveUp)
-        tunnelPrevDownstreamResume(relay, line);
-    else
-        tunnelNextUpstreamResume(relay, line);
-}
-
 static void pqStartTcpStall(pq_fixture_t *f)
 {
-    if (kReceiveUp)
-    {
-        f->hops[0]->fnPauseD  = pqObserveTcpPause;
-        f->hops[0]->fnResumeD = pqObserveTcpResume;
-    }
-    else
-    {
-        f->hops[0]->fnPauseU  = pqObserveTcpPause;
-        f->hops[0]->fnResumeU = pqObserveTcpResume;
-    }
     uint8_t start[kMuxFrameLength + 1];
     appendInputFrame(start, 0, kTestChildCid, kMuxFlagData, 1, 0);
     pqReceiveBytes(f, start, sizeof(start));
     muxTestSettle();
-    twfRequire(pqTcp.pauses == 1 && ! pqTcp.resumes && wioGetWriteBufSize(pqTcp.io) == 1,
+    twfRequire(tunnelConsumerPaused(f->hops[0], f->child_l, kReceiveUp) && wioGetWriteBufSize(pqTcp.io) == 1,
                "the initial stalled byte failed to start TCP pressure");
 }
 
@@ -157,9 +126,11 @@ static void pqDrainTcp(pq_fixture_t *f, bool second)
 
 static void pqEndTcpDrain(pq_fixture_t *f, bool peer_close)
 {
-    twfRequire(pqTcp.accepted == 1U + 64U * kMuxMaxDataFrameLength && pqTcp.pauses == 1 &&
-                   pqTcp.resumes == (unsigned) ! peer_close,
-               "the TCP drain changed bytes or sent a signal after the return edge sealed");
+    twfRequire(pqTcp.accepted == 1U + 64U * kMuxMaxDataFrameLength &&
+                   (peer_close ? ! lineIsAlive(f->child_l)
+                               : wioCheckWriteComplete(pqTcp.io) &&
+                                     ! tunnelConsumerPaused(f->hops[0], f->child_l, kReceiveUp)),
+               "the TCP drain changed bytes, retained a suffix or left pressure after the last write");
     if (! peer_close)
     {
         pqFinish(f->mux, f->child_l);

@@ -25,7 +25,6 @@ typedef enum realityclient_phase_e
 
 typedef struct realityclient_lstate_s
 {
-    tunnel_startup_t startup;
     bool             preparing_takeover;
     buffer_stream_t  read_stream;
     buffer_stream_t  handoff_stream;
@@ -47,7 +46,6 @@ typedef struct realityclient_lstate_s
     bool                  handoff_request_sent : 1;
     bool                  handoff_ack_authenticated : 1;
     bool                  handoff_confirm_sent : 1;
-    bool                  read_paused : 1;
 } realityclient_lstate_t;
 
 typedef enum realityclient_read_result_e
@@ -70,15 +68,11 @@ bool realityclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void realityclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void realityclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void realityclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void realityclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void realityclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void realityclientHandshakeReady(tunnel_t *t, line_t *l);
-bool realityclientReleaseApplication(tunnel_t *t, line_t *l, realityclient_lstate_t *ls);
+void realityclientReleaseApplication(tunnel_t *t, line_t *l);
 void realityclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void realityclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void realityclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void realityclientLinestateInitialize(realityclient_lstate_t *ls, buffer_pool_t *pool);
 void realityclientLinestateDestroy(realityclient_lstate_t *ls);

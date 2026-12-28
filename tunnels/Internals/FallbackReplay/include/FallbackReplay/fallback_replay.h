@@ -38,7 +38,6 @@ typedef struct fallback_replay_s
     const fallback_replay_config_t *config;
     tunnel_t                       *branch;
     wloop_deferred_t                deferred;
-    tunnel_feedback_wait_t          writable;
     line_t                         *deferred_line;
     tunnel_t                       *deferred_owner;
     LineTaskFnNoBuf                 deferred_task;
@@ -47,25 +46,24 @@ typedef struct fallback_replay_s
     bool                            dispatching : 1;
     bool                            scheduled : 1;
     bool                            closing : 1;
-    bool                            paused : 1;
-    bool                            held : 1;
 } fallback_replay_t;
 
 /* Consumes transcript on every result, leaving it empty and unbound. Preserves
  * its existing budget accounting, rebinding to budget if necessary. Refusal
  * recycles the entire transcript. When enabled, positive-delay ordinary batches
  * retry charge admission in best-fit storage. On success, default missing,
- * unpinned destination transport to TCP for the raw stream. Publish the node's fallback phase before
- * calling branch Init after Begin succeeds. No callbacks run in Begin. */
+ * unpinned destination transport to TCP for the raw stream.
+ * Register the node's replay task as onRetryUpstream. Publish the fallback phase before branch Init.
+ * No callbacks run in Begin. */
 fallback_replay_result_e fallbackReplayBegin(fallback_replay_t *replay, line_t *line, tunnel_t *branch,
                                              const fallback_replay_config_t *config, buffer_budget_t *budget,
                                              buffer_queue_t *transcript);
 
 /* Call immediately after successful branch Init and a surviving node-state
- * check, BEFORE replaying Pause. The startup FIFO barrier remains held. */
+ * check. The startup FIFO barrier remains held. */
 void fallbackReplayMarkInitialized(fallback_replay_t *replay);
 
-/* Release the startup barrier after Pause replay. Only bytes delivered so far
+/* Release the startup barrier after branch Init. Only bytes delivered so far
  * belong to this initial batch. Zero delay submits it together. Positive delay
  * schedules one FIFO drain, even if jitter selects a zero-ms timer. */
 fallback_replay_result_e fallbackReplayInitDone(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
@@ -80,11 +78,7 @@ fallback_replay_result_e fallbackReplayInitDone(fallback_replay_t *replay, tunne
 fallback_replay_result_e fallbackReplaySubmit(fallback_replay_t *replay, tunnel_t *owner, line_t *line, sbuf_t *payload,
                                               LineTaskFnNoBuf task);
 
-/* Relay branch pressure. A due batch retains the producer hold until
- * its last write and any resulting feedback settle. */
-void fallbackReplayPressure(fallback_replay_t *replay, tunnel_t *owner, line_t *line, bool paused);
-
-/* The node's scheduled callback resolves its embedded replay and calls OnTask.
+/* The node's scheduled callback and writer wake both call OnTask.
  * A late callback after Destroy is a harmless Gone result. */
 fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
                                               LineTaskFnNoBuf task);

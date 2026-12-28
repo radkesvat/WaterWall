@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_progress.h"
 
 static const tcpconnector_destination_t *selectWeightedDestination(const tcpconnector_tstate_t *ts)
 {

@@ -2,6 +2,7 @@
 
 #include "line.h"
 #include "local_widle_table.h"
+#include "tunnel_progress.h"
 
 enum
 {
@@ -12,19 +13,13 @@ enum
 
 typedef struct tcp_adapter_s
 {
-    tunnel_t              *tunnel;
-    line_t                *line;
-    wio_t                 *io;
-    local_idle_item_t     *idle_handle;
-    uint64_t               active_idle_timeout_ms;
-    tunnel_drain_t         write;
-    tunnel_feedback_wait_t resume;
-    tunnel_feedback_wait_t read_ready;
-    bool                   write_upstream : 1; // Connector writes upstream, listener writes downstream.
-    bool                   starting : 1;
-    bool                   read_paused : 1;
-    bool                   write_blocked : 1;
-    bool                   write_paused : 1;
+    tunnel_t          *tunnel;
+    line_t            *line;
+    wio_t             *io;
+    local_idle_item_t *idle_handle;
+    uint64_t           active_idle_timeout_ms;
+    tunnel_drain_t     write;
+    bool               write_upstream : 1; // Connector writes upstream, listener writes downstream.
 } tcp_adapter_t;
 
 static inline bool tcpAdapterWriteNeedsBlock(wio_t *io, bool direct)
@@ -51,11 +46,14 @@ static inline void tcpAdapterApplyReadPreference(const tcp_adapter_t *ls)
         wioDisableSplice(ls->io);
 }
 
+/* Arm the first receive or its retry. Registration failure can close the socket. */
+WW_MUST_USE bool tcpAdapterStartRead(tcp_adapter_t *ls);
+void             tcpAdapterRetryRead(tunnel_t *t, line_t *line);
+
 /* On success the adapter owns the socket. On refusal the caller still owns it. */
 WW_MUST_USE bool tcpAdapterAttach(tunnel_t *t, line_t *line, wio_t *io, local_idle_table_t *table, bool write_upstream,
                                   uint64_t initial_ms, uint64_t active_ms);
 void             tcpAdapterOnRead(wio_t *io, sbuf_t *buf);
-void             tcpAdapterResumeRead(tcp_adapter_t *ls);
 void             tcpAdapterOnWriteComplete(wio_t *io);
 void             tcpAdapterWrite(tcp_adapter_t *ls, sbuf_t *buf);
 void             tcpAdapterFinish(tcp_adapter_t *ls, bool linger, uint64_t max_discard_bytes);

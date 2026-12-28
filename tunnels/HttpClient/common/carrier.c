@@ -54,6 +54,7 @@ static void closeCarrier(tunnel_t *t, line_t *carrier, bool received)
     }
 
     h2OutputDetachSource(&ls->h2_output);
+    httpReceiveUnlink(&ls->receive);
     if (! received)
         tunnelCloseFrom(t, carrier);
     if (application)
@@ -98,6 +99,7 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
     *lineGetDestinationAddressContext(carrier) = addresscontextSnapshot(lineGetDestinationAddressContext(application));
 
     httpclientOwnedLineRegister(ls);
+    httpclientLinkReader(ls, application);
 
     /* Carrier Init and its opening bytes wait behind this application
      * callback. No upload or Finish can have run on the new association. */

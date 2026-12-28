@@ -51,17 +51,15 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onRetryDownstream  = muxReactiveDrain;
+    t->onProtocolProgress = muxProtocolProgress;
     t->onLineCleanup = muxserverCleanup;
     t->fnInitU    = &muxserverTunnelUpstreamInit;
     t->fnFinishU  = &muxserverTunnelUpstreamFinish;
-    t->fnPayloadU = &muxserverTunnelUpstreamPayload;
-    t->fnPauseU   = &muxserverTunnelUpstreamPause;
-    t->fnResumeU  = &muxserverTunnelUpstreamResume;
+    t->fnPayloadU    = &muxserverTunnelUpstreamPayload;
     t->fnEstD     = &muxserverTunnelDownstreamEst;
     t->fnFinishD  = &muxserverTunnelDownstreamFinish;
-    t->fnPayloadD = &muxserverTunnelDownstreamPayload;
-    t->fnPauseD   = &muxserverTunnelDownstreamPause;
-    t->fnResumeD  = &muxserverTunnelDownstreamResume;
+    t->fnPayloadD    = &muxserverTunnelDownstreamPayload;
 
     t->onWorkerQuiesce = &muxserverTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &muxserverTunnelOnWorkerStop;

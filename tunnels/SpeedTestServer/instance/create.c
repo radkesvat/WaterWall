@@ -12,16 +12,15 @@ tunnel_t *speedtestserverTunnelCreate(node_t *node)
     }
 
     t->onLineCleanup = speedtestserverCleanup;
-    t->fnInitU    = &speedtestserverTunnelUpstreamInit;
-    t->fnFinishU  = &speedtestserverTunnelUpstreamFinish;
-    t->fnPayloadU = &speedtestserverTunnelUpstreamPayload;
-    t->fnPauseU   = &speedtestserverTunnelUpstreamPause;
-    t->fnResumeU  = &speedtestserverTunnelUpstreamResume;
-    t->fnEstD     = &speedtestserverTunnelDownstreamEst;
-    t->fnFinishD  = &speedtestserverTunnelDownstreamFinish;
-    t->fnPayloadD = &speedtestserverTunnelDownstreamPayload;
-    t->fnPauseD   = &speedtestserverTunnelDownstreamPause;
-    t->fnResumeD  = &speedtestserverTunnelDownstreamResume;
+    t->fnInitU       = &speedtestserverTunnelUpstreamInit;
+    t->fnFinishU     = &speedtestserverTunnelUpstreamFinish;
+    t->fnPayloadU    = &speedtestserverTunnelUpstreamPayload;
+    t->fnEstD        = &speedtestserverTunnelDownstreamEst;
+    t->fnFinishD     = &speedtestserverTunnelDownstreamFinish;
+    t->fnPayloadD    = &speedtestserverTunnelDownstreamPayload;
+
+    t->onRetryDownstream = speedtestserverOnProduce;
+    t->onProtocolProgress = speedtestserverProgress;
 
     t->onPrepare = &speedtestserverTunnelOnPrepair;
 

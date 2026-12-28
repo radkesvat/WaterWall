@@ -4,6 +4,7 @@
  * CTest: waterwall.obfuscator_large_stream_unit
  */
 #include "ObfuscatorCommon/codec.h"
+#include "tunnel_flow_advanced.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 
@@ -86,10 +87,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     if (pause_on_delivery)
     {
-        if (t->prev != NULL)
-            tunnelPrevDownstreamPause(t, l);
-        else
-            tunnelNextUpstreamPause(t, l);
+        tunnelHoldPressure(t, l, t->prev != NULL);
     }
 }
 
@@ -180,11 +178,13 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
             {
                 line_t *line = reverse ? cl : sl;
                 trace        = (twf_trace_t) {0};
-                tunnelUpstreamPause(decoder, line);
-                tunnelUpstreamPause(decoder, line);
-                tunnelDownstreamPause(decoder, line);
-                tunnelDownstreamPause(decoder, line);
-                twfRequire(strcmp(trace.seq, "UUuu") == 0, "repeated Pause was not relayed in both directions");
+                for (unsigned i = 0; i < 2; ++i)
+                {
+                    tunnelHoldPressure(decoder->prev, line, false);
+                    tunnelHoldPressure(decoder->next, line, true);
+                    twfRequire(tunnelConsumerPaused(decoder, line, true) && tunnelConsumerPaused(decoder, line, false),
+                               "wrong bidirectional consumer state");
+                }
 
                 sbuf_t *partial = sbufCreateWithPadding(6, 128);
                 sbufMoveTo(partial, encoded, 6);
@@ -193,17 +193,22 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
                 else
                     tunnelDownstreamPayload(decoder, line, partial);
                 twfRequire(calls == 0, "decoder forwarded an incomplete record");
-                tunnelUpstreamResume(decoder, line);
-                tunnelUpstreamResume(decoder, line);
-                tunnelDownstreamResume(decoder, line);
-                tunnelDownstreamResume(decoder, line);
-                twfRequire(strcmp(trace.seq, "UUuuRRrr") == 0,
-                           "incomplete record suppressed repeated Resume in either direction");
+                for (unsigned i = 0; i < 2; ++i)
+                {
+                    tunnelReleaseInput(decoder->prev, line, false);
+                    tunnelReleaseInput(decoder->next, line, true);
+                    twfRequire(! tunnelConsumerPaused(decoder, line, true) &&
+                                   ! tunnelConsumerPaused(decoder, line, false),
+                               "wrong bidirectional consumer state");
+                }
                 twfRequire(calls == 0, "Resume forwarded an incomplete record");
-                tunnelUpstreamPause(decoder, line);
-                tunnelUpstreamPause(decoder, line);
-                tunnelDownstreamPause(decoder, line);
-                tunnelDownstreamPause(decoder, line);
+                for (unsigned i = 0; i < 2; ++i)
+                {
+                    tunnelHoldPressure(decoder->prev, line, false);
+                    tunnelHoldPressure(decoder->next, line, true);
+                    twfRequire(tunnelConsumerPaused(decoder, line, true) && tunnelConsumerPaused(decoder, line, false),
+                               "wrong bidirectional consumer state");
+                }
             }
             if (reverse)
                 tunnelDownstreamPayload(client, cl, encoded);
@@ -225,12 +230,14 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
             {
                 twfRequire(calls == 1 && received == length, "Pause delayed complete decoded output until Resume");
                 line_t *line = reverse ? cl : sl;
-                tunnelUpstreamResume(decoder, line);
-                tunnelUpstreamResume(decoder, line);
-                tunnelDownstreamResume(decoder, line);
-                tunnelDownstreamResume(decoder, line);
-                twfRequire(strcmp(trace.seq, reverse ? "UUuuRRrrUUuuURRrr" : "UUuuRRrrUUuuuRRrr") == 0,
-                           "decoder suppressed or reordered repeated advisory signals");
+                for (unsigned i = 0; i < 2; ++i)
+                {
+                    tunnelReleaseInput(decoder->prev, line, false);
+                    tunnelReleaseInput(decoder->next, line, true);
+                    twfRequire(! tunnelConsumerPaused(decoder, line, true) &&
+                                   ! tunnelConsumerPaused(decoder, line, false),
+                               "wrong bidirectional consumer state");
+                }
             }
             twfRequire(calls == 1, "decoder did not deliver one complete batch through Pause");
         }
@@ -409,7 +416,7 @@ static void testFixedRetention(bool server, uint32_t ordinary_size, uint32_t spl
     line_t         *line        = twfObservedLine(prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
     tunnelNextUpstreamInit(prev, line);
-    tunnelUpstreamPause(t, line);
+    tunnelHoldPressure(prev, line, false);
 
     // The fixed decoder bound is 2 MiB plus one maximum five-byte-header record.
     const uint32_t limit = 2U * 1024U * 1024U + 65540U;
@@ -449,7 +456,7 @@ static void testFixedRetention(bool server, uint32_t ordinary_size, uint32_t spl
         tunnelDownstreamPayload(t, line, input);
     twfRequire(! lineIsAlive(line), "Obfuscator retention limit grew with pool geometry");
     twfRequire(line->aborting && trace.prev_finish == 0 && trace.next_finish == 0 &&
-                   strcmp(trace.seq, server ? (repeat_est ? "IUPee" : "IUP") : (repeat_est ? "IUpee" : "IUp")) == 0,
+                   strcmp(trace.seq, server ? (repeat_est ? "IPee" : "IP") : (repeat_est ? "Ipee" : "Ip")) == 0,
                "Obfuscator lost Est or allowed a successful close after stream refusal");
     twfRequireLineStateZeroed(line, t, "Obfuscator overflow retained stream state");
     twfRequire(twfLineRefCount(line) == 1, "Obfuscator overflow did not settle its line references");

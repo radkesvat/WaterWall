@@ -12,6 +12,7 @@
  */
 #include "TlsServer/structure.h"
 #include "fixtures/managed_lines.h"
+#include "tunnel_flow_advanced.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "wloop_internal.h"
@@ -128,8 +129,8 @@ static void fixtureSetup(tlsserver_fixture_t *fixture)
     fixture->chain               = twfChainCreate(path, ARRAY_SIZE(path), false);
     fixture->tls->fnPayloadU     = tlsserverTunnelUpstreamPayload;
     fixture->tls->fnPayloadD     = tlsserverTunnelDownstreamPayload;
-    fixture->tls->fnPauseU       = tlsserverTunnelUpstreamPause;
-    fixture->tls->fnResumeU      = tlsserverTunnelUpstreamResume;
+    fixture->tls->payloadAdmissionD = &tlsserverPlaintextAdmission;
+    fixture->tls->onRetryDownstream = tlsserverWireReady;
     tlsserver_tstate_t *ts       = tunnelGetState(fixture->tls);
     ts->threadlocal_ssl_contexts = fixture->ssl_ctx_slot;
     ts->handshake_timeout_ms     = kTestHandshakeTimeoutMs;
@@ -261,7 +262,7 @@ static void caseHandshakeCancellation(handshake_cancel_t cause)
     const uint32_t refs = twfLineRefCount(l);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
     tunnelNextUpstreamInit(fixture.prev, l);
-    tunnelNextUpstreamPause(fixture.prev, l);
+    tunnelHoldPressure(fixture.prev, l, false);
     sbuf_t *fragment = bufferpoolGetSmallBuffer(fixture.env.pool);
     sbufSetLength(fragment, 1);
     sbufGetMutablePtr(fragment)[0] = 0x16;

@@ -238,7 +238,7 @@ void lineUnref(line_t *l)
            l->selected_route == NULL && l->pending_init == NULL && l->default_budget.used.charge == 0 &&
            l->directions[0].queued.charge == 0 && l->directions[1].queued.charge == 0 && ! l->blocked_inputs);
 
-    assert(l->feedback_waiters.next == NULL || list_empty(&l->feedback_waiters));
+    assert(l->progress_slots.next == NULL || list_empty(&l->progress_slots));
 
     /* Every line pool in a chain has one item geometry and one shared master.
      * Pool zero is therefore stable allocator metadata even when the line's
@@ -498,7 +498,7 @@ void lineDeliverPayloadSnapshot(line_t *line, LineTaskFnWithBuf fn, tunnel_t *t,
 {
     assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
     assert(snapshot != NULL || line->is_packet_line);
-    /* A direct handoff can queue a decision or close as well as a reply.
+    /* A direct handoff can request a turn or close as well as a reply.
      * Restore the live route before any of them observes this line. */
     wloop_t *loop = getCurrentWorker()->loop;
     wloopEnterOperation();

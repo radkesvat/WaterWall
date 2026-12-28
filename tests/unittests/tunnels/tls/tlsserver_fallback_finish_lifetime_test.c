@@ -9,6 +9,7 @@
  * CTest: waterwall.tlsserver_fallback_finish_lifetime_unit
  */
 #include "tlsserver_managed_fixture.h"
+#include "tunnel_flow_advanced.h"
 
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
 
@@ -36,8 +37,8 @@ static void injectTlsNonterminal(fallback_finish_fixture_t *fallback, line_t *li
 
     tunnelDownstreamPayload(node, line, fallbackFinishMakePayload(lineGetBufferPool(line), "reply"));
     tunnelDownstreamEst(node, line);
-    tunnelDownstreamPause(node, line);
-    tunnelDownstreamResume(node, line);
+    tunnelHoldPressure(fallback->fallback, line, true);
+    tunnelReleaseInput(fallback->fallback, line, true);
 }
 
 static void injectTlsBranchFinish(fallback_finish_fixture_t *fallback, line_t *line)
@@ -49,7 +50,7 @@ static void injectTlsBranchFinish(fallback_finish_fixture_t *fallback, line_t *l
 
 static void injectTlsPause(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    tunnelDownstreamPause(fallback->node, line);
+    tunnelHoldPressure(fallback->fallback, line, true);
 }
 
 static uint8_t payloadPatternByte(uint32_t index)
@@ -273,7 +274,7 @@ static void caseOrdinaryDelayedBatchWaitsForResume(void)
     fallbackFinishDriveDelayedTask();
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "first batch did not coalesce");
     twfRequireEqualText((const char *) fixture.fallback.received, "one-two-three", "delayed batch lost FIFO order");
-    twfRequireEqualText(fixture.trace.seq, "u", "first Pause was not relayed");
+    twfRequire(tunnelConsumerPaused(fixture.prev, fixture.line, true), "first Pause was not relayed");
     twfRequire(! g_fallback_finish_task.pending, "paused fallback scheduled another payload from the original batch");
 
     twfRequire(tlsserverSendFallbackPayload(
@@ -285,11 +286,13 @@ static void caseOrdinaryDelayedBatchWaitsForResume(void)
     fallbackFinishDriveDelayedTask();
     twfRequire(fixture.fallback.payload_calls == 1 && ! g_fallback_finish_task.pending,
                "a due batch ran through Pause or retried its timer");
-    tunnelPrevDownstreamResume(fixture.fallback.fallback, fixture.line);
+    tunnelReleaseInput(fixture.fallback.fallback, fixture.line, true);
     twfRequireEqualU32(fixture.fallback.payload_calls, 2, "Resume did not release a due batch");
-    twfRequireEqualText(fixture.trace.seq, "u", "the second write's Pause escaped the local hold");
-    tunnelPrevDownstreamResume(fixture.fallback.fallback, fixture.line);
-    twfRequireEqualText(fixture.trace.seq, "ur", "last-write release did not resume the source exactly once");
+    twfRequire(tunnelConsumerPaused(fixture.prev, fixture.line, true),
+               "the second write's Pause escaped the local hold");
+    tunnelReleaseInput(fixture.fallback.fallback, fixture.line, true);
+    twfRequire(! tunnelConsumerPaused(fixture.prev, fixture.line, true),
+               "last-write release did not resume the source exactly once");
     twfRequireEqualText(
         (const char *) fixture.fallback.received, "one-two-threeheld", "retained fallback bytes changed ordering");
 
@@ -328,9 +331,9 @@ static void caseZeroDelayStartupPreservesFifo(bool independent)
                            : "TlsServer busy slot delivers Init and Pause input after its transcript");
     tlsserver_fallback_fixture_t fixture;
     fixtureSetupWithDelay(&fixture, 0, false);
-    tunnelNextUpstreamPause(fixture.prev, fixture.line);
+    tunnelHoldPressure(fixture.prev, fixture.line, false);
     fixture.fallback.inject_during_init  = injectTlsInitPayload;
-    fixture.fallback.inject_during_pause = injectTlsPausePayload;
+    fixture.fallback.inject_on_held_init = injectTlsPausePayload;
 
     sbuf_t *probe = fallbackFinishMakePayload(fixture.env.pool, "first");
     if (independent)
@@ -348,7 +351,7 @@ static void caseZeroDelayStartupPreservesFifo(bool independent)
     twfRequire(! g_fallback_finish_task.pending, "zero-delay startup left a scheduled drain");
 
     closeFromPreviousOwner(&fixture);
-    twfRequireEqualU32(fixture.fallback.resume_calls, 1, "peer close did not withdraw the startup Pause");
+    twfRequire(fixture.fallback.held_at_init, "branch Init did not inherit receiver pressure");
     releaseOwnerReference(&fixture);
     fixtureDestroyClosedLine(&fixture);
 }
@@ -391,7 +394,7 @@ static void caseZeroDelayIsInlineThroughPause(void)
                "zero-delay fallback payload was rejected");
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "zero-delay fallback Payload was not delivered inline");
     twfRequire(! g_fallback_finish_task.pending, "zero-delay inline fallback admitted a delayed task");
-    twfRequireEqualText(fixture.trace.seq, "u", "inline fallback Pause was not forwarded");
+    twfRequire(tunnelConsumerPaused(fixture.prev, fixture.line, true), "inline fallback Pause was not forwarded");
     twfRequire(lineIsAlive(fixture.line), "inline fallback Pause unexpectedly closed the line");
 
     /* Pause alone does not create a queue on the zero-delay path. */
@@ -415,7 +418,7 @@ static void caseAlreadyPausedCloseFlushesLocalBatch(void)
     fixtureSetup(&fixture);
     tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.node);
 
-    tunnelDownstreamPause(fixture.node, fixture.line);
+    tunnelHoldPressure(fixture.fallback.fallback, fixture.line, true);
     twfRequire(tlsserverSendFallbackPayload(
                    fixture.node, fixture.line, ls, fallbackFinishMakePayload(fixture.env.pool, "final")),
                "paused fallback payload was not retained locally");

@@ -209,8 +209,8 @@ up native compatibility.
   If the application remains open, ENet can defer `Finish` to deliver
   contiguous decoded bytes in order.
   Delivery beyond a gap is not guaranteed.
-- If the receiver pauses or blocks, delivery can continue after Resume or
-  Unblock until WaterWall's line close deadline. Bytes already handed to
+- If the receiver pauses or blocks, delivery can continue when the receiver
+  is ready again, until WaterWall's line close deadline. Bytes already handed to
   WaterWall stay ahead of `Finish`. Forced Abort and shutdown skip this
   final pass. If the session ends while it still holds decoded bytes
   owed to the application, WaterWall aborts the stream.
@@ -224,7 +224,7 @@ up native compatibility.
 | The stream opens, but no data arrives and the connection times out | The carrier being ready only means that the UDP socket exists. Check that the datagrams reach an `EnetServer` and that the answers come back, and that no hop drops datagrams of `send-mtu` size. |
 | One transfer is slow on a long path, while the link has capacity | This is ENet's window of 64 KiB per round trip. Parallel streams each get their own window, and `ConnectionStripeClient` before this node gives one stream several connections. |
 | Startup fails and names `send-mtu`, although the node does not set it | Core `misc.mtu` is below `604`. Set `send-mtu` in the node. |
-| Log line `the send limit refused a payload` | The previous node kept sending after Pause. Check the nodes before `EnetClient`, or raise `send-buffer-limit`. |
+| Log line `the send limit refused a payload` | The previous node kept sending while paused. Check the nodes before `EnetClient`, or raise `send-buffer-limit`. |
 | Log line `close delivery unconfirmed at the fixed deadline` | The peer did not acknowledge the last bytes within `close-drain-timeout-ms`. Check loss on the path, or raise the timeout for slow paths. |
 
 ## Implementation details

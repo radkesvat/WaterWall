@@ -2,6 +2,8 @@
  * Real worker queue, control lines, timers and parsing with a controlled clock. */
 #include "AuthenticationClient/structure.h"
 #include "application_shutdown.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
 #define TWF_CUSTOM_PROCESS_API_WRAPS
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
@@ -132,7 +134,7 @@ static void init(tunnel_t *t, line_t *l)
     else if (establish)
         tunnelPrevDownstreamEst(t, l);
     else if (pause_init)
-        tunnelPrevDownstreamPause(t, l);
+        tunnelHoldPressure(t, l, true);
     --depth;
 }
 static void finish(tunnel_t *t, line_t *l)
@@ -204,10 +206,10 @@ static authenticationclient_tstate_t *setup(void)
     transport        = tunnelCreate(NULL, 0, 0);
     twfRequire(client != NULL && transport != NULL, "tunnel creation failed");
     client->onLineCleanup = authenticationclientReleaseControlLine;
+    client->onRetryUpstream = authenticationclientRetryControl;
+    client->onProtocolProgress = authenticationclientControlReady;
     client->fnFinishD     = authenticationclientTunnelDownstreamFinish;
-    client->fnEstD        = authenticationclientTunnelDownstreamEst;
-    client->fnPauseD      = authenticationclientTunnelDownstreamPause;
-    client->fnResumeD     = authenticationclientTunnelDownstreamResume;
+    client->fnEstD          = authenticationclientTunnelDownstreamEst;
     client->fnPayloadD    = authenticationclientTunnelDownstreamPayload;
     transport->fnInitU    = init;
     transport->fnFinishU  = finish;
@@ -238,7 +240,10 @@ static void openAuthenticated(authenticationclient_tstate_t *ts)
                "fixture did not open a paused control line");
     /* Model a validated session before exposing request-specific test state. */
     ts->authenticated = true;
-    ts->write_paused  = false;
+    ts->pull_requested = ts->pull_required = false;
+    tunnelReleaseInput(transport, ts->control_line, true);
+    twfRequire(! ts->write_paused && ! sends, "unexpected production from fixture startup");
+    ts->pull_requested = ts->pull_required = true;
 }
 
 static void teardown(void)
@@ -381,7 +386,7 @@ static void testControlLineWake(void)
                        "pending Est delayed Authenticate submission or its request deadline");
         else
             twfRequire(! sends && ! ts->request_timer && ! ts->pending_count,
-                       "pending refusal or Pause admitted a control request");
+                       "refusal or active pressure admitted a control request");
         pump(0);
         if (fail_init)
             twfRequire(! ts->control_line && ts->reconnect_timer && ! sends && ! ts->request_timer,
@@ -392,7 +397,7 @@ static void testControlLineWake(void)
             {
                 twfRequire(ts->write_paused && ! sends && ! ts->request_timer,
                            "a paused control line started Authenticate");
-                tunnelPrevDownstreamResume(transport, ts->control_line);
+                tunnelReleaseInput(transport, ts->control_line, true);
             }
             twfRequire(sends == 1 && ts->pending_count == 1 && ts->request_timer &&
                            last_type == kAuthenticationClientRequestTypeAuthenticate,
@@ -411,12 +416,12 @@ static void testControlGenerationReplacement(void)
     pause_init                = true;
     authenticationclientOpenControlLine(client);
     line_t *old = ts->control_line;
-    twfRequire(old && lineRunnableEventCount(old) && tunnelFeedbackPending(&ts->control_writes) &&
-                   ! ts->write_admitted && ! sends,
-               "missing old control pressure decision");
+    twfRequire(old && ! lineRunnableEventCount(old) && tunnelRetryPending(client, old, true) && ts->write_admitted &&
+                   ts->write_paused && ! sends,
+               "missing parked writer on the old control generation");
     lineRef(old);
     tunnelFailLine(transport, old);
-    twfRequire(! lineIsAlive(old) && ! ts->control_line && ! tunnelFeedbackPending(&ts->control_writes) &&
+    twfRequire(! lineIsAlive(old) && ! ts->control_line && ! tunnelNotifyPending(client, old, true, kNotifyInit) &&
                    ts->reconnect_work_pending,
                "Abort retained control generation or its wake");
     pump(0);
@@ -424,7 +429,7 @@ static void testControlGenerationReplacement(void)
     twfRequire(ts->control_line && ts->control_line != old && ts->write_paused && ! sends && ! ts->request_timer &&
                    ! ts->pending_count,
                "stale control decision authorized a replacement");
-    tunnelPrevDownstreamResume(transport, ts->control_line);
+    tunnelReleaseInput(transport, ts->control_line, true);
     twfRequire(sends == 1 && ts->pending_count == 1 && ts->request_timer &&
                    last_type == kAuthenticationClientRequestTypeAuthenticate,
                "new control generation did not authenticate exactly once");
@@ -545,7 +550,7 @@ static void testExpiredControlLine(void)
     ts->request_timeout_ms                 = 0;
     twfRequire(authenticationclientSendPing(client), "could not start a control request");
     line_t *line = ts->control_line;
-    tunnelBlockDownstreamPayload(client, line);
+    tunnelHoldDownstreamInput(client, line);
     reply(25, last_id, true);
     tunnelCloseFrom(transport, line);
     twfRequire(ts->control_line == line && line->close_item && lineCanStartWork(line, client) && ts->pending_count == 1,
@@ -569,7 +574,7 @@ static void testPausedProgress(void)
     ts->pull_requested = ts->pull_required = true;
     authenticationclientScheduleSyncProgress(client);
     twfRequire(ts->progress_timer != NULL, "eligible synchronization did not schedule progress");
-    authenticationclientTunnelDownstreamPause(client, ts->control_line);
+    tunnelHoldPressure(transport, ts->control_line, true);
     authenticationclientResumeSync(client);
     for (unsigned i = 0; i < 20; ++i)
     {
@@ -577,8 +582,8 @@ static void testPausedProgress(void)
         twfRequire(ts->progress_timer == NULL && ts->pending_count == 0,
                    "paused synchronization armed repeated progress work");
     }
-    authenticationclientTunnelDownstreamResume(client, ts->control_line);
-    twfRequire(ts->pull_in_flight && ts->pending_count == 1, "Resume did not continue remembered synchronization");
+    tunnelReleaseInput(transport, ts->control_line, true);
+    twfRequire(ts->pull_in_flight && ts->pending_count == 1, "retry did not continue remembered synchronization");
     teardown();
 }
 
@@ -926,13 +931,13 @@ static void testLiveWindows(void)
     reply(25, last_id, true);
     twfRequire(ts->pending_count == 0 && ts->push_in_flight, "sample reply settled billing or leaked pending work");
     ts->push_in_flight = false;
-    tunnelDownstreamPause(client, ts->control_line);
+    tunnelHoldPressure(transport, ts->control_line, true);
     discard userAccountTrafficScaled(user, 5, 6, 2000, 0, NULL);
     pump(500);
     twfRequire(sends == 1 && ts->live.pending && ts->live.count == 1, "paused sample escaped");
     pump(500);
     twfRequire(sends == 1 && ts->live.pending && ts->live.count == 0, "stale sample not replaced");
-    tunnelDownstreamResume(client, ts->control_line);
+    tunnelReleaseInput(transport, ts->control_line, true);
     pump(0);
     twfRequire(sends == 2 && cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(last_live, "rows")) == 0 &&
                    strcmp(cJSON_GetObjectItemCaseSensitive(last_live, "seq")->valuestring, "3") == 0,
@@ -989,13 +994,13 @@ static void testMultipartLiveWindow(void)
                        kAuthenticationMaxBatchEntries &&
                    cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(last_live, "last")),
                "first sample part did not yield at the row limit");
-    tunnelDownstreamPause(client, ts->control_line);
+    tunnelHoldPressure(transport, ts->control_line, true);
     reply_type = kAuthenticationClientResponseTypeOk;
     reply(25, last_id, true);
     pump(1);
     twfRequire(sends == 1 && live->pending && ! wloopDeferPending(&live->continuation),
                "paused continuation wrote or kept polling");
-    tunnelDownstreamResume(client, ts->control_line);
+    tunnelReleaseInput(transport, ts->control_line, true);
     pump(0);
     twfRequire(sends == 2 && ! live->pending && live->rows == NULL &&
                    cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(last_live, "rows")) == 1 &&

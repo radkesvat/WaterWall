@@ -19,7 +19,6 @@ void halfduplexserverLinestateDestroy(halfduplexserver_lstate_t *ls)
     }
     if (wloopDeferPending(&ls->close_deferred))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->close_deferred);
-    tunnelCancelFeedback(&ls->startup_feedback);
     closeDrainEnd(&ls->close_drain);
     sbuf_t *initial     = ls->startup_initial;
     ls->startup_initial = NULL;

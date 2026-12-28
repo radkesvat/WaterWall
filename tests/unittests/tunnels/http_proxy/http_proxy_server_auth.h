@@ -379,13 +379,12 @@ static void fallbackPressure(tunnel_chain_t *chain)
         if (before == 2)
             submitClientPressure(false);
         sendBytes(false, kFallbackRequest);
-        require(producer_paused[1] == (before == 1), "fallback Init lost the latest reader pressure");
+        require(producerPaused(1) == (before == 1), "fallback Init lost the latest reader pressure");
         sendBytes(true, "reply");
         require(received_len == (before == 1 ? 0U : 5U), "fallback ignored reader permission");
         if (before == 1)
             submitClientPressure(false);
-        require(! producer_paused[1] && ! stringCompare(received, "reply"),
-                "fallback Resume did not release its reply");
+        require(! producerPaused(1) && ! stringCompare(received, "reply"), "fallback Resume did not release its reply");
         backendEof();
         require(! lineIsAlive(client) && client_finishes == 1 && ! closes, "fallback EOF was reflected");
         finishCase();
@@ -397,10 +396,7 @@ static void fallbackPressure(tunnel_chain_t *chain)
         resetClient(chain);
         delay_establishment = true;
         if (paused)
-        {
-            tunnelBlockDownstreamPayload(prev, client);
-            submitClientPressure(true);
-        }
+            tunnelHoldDownstreamInput(prev, client);
         sendBytes(false, kFallbackRequest);
         require(! sent_len && ! closes && ! establishments,
                 "fallback Init EOF emitted replay, Est or reflected Finish");
@@ -408,9 +404,7 @@ static void fallbackPressure(tunnel_chain_t *chain)
         {
             require(lineIsAlive(client) && ! received_len && lineHasPeerWriteShutdown(client),
                     "a held fallback reply lost the backend write shutdown");
-            tunnelUnblockDownstreamPayload(prev, client);
-            if (lineCanStartWork(client, prev))
-                submitClientPressure(false);
+            tunnelReleaseDownstreamInput(prev, client);
         }
         require(! lineIsAlive(client) && client_finishes == 1 && ! stringCompare(received, "raw local reply\r\n"),
                 "a fallback reply from Init did not precede Finish");
@@ -454,13 +448,13 @@ static void fallbackBoundaries(tunnel_chain_t *chain)
     delay_establishment = true;
     pause_on_init       = true;
     sendBytes(false, raw);
-    require(backend == fallback && ! sent_len && producer_paused[0],
+    require(backend == fallback && ! sent_len && producerPaused(0),
             "fallback did not retain the full request under Init pressure");
     sendBytes(true, "raw reply while request is paused");
-    require(! stringCompare(received, "raw reply while request is paused") && ! producer_paused[1],
+    require(! stringCompare(received, "raw reply while request is paused") && ! producerPaused(1),
             "the full replay budget blocked the independent response");
     submitBackendPressure(false);
-    require(sent_len == boundary && ! memoryCompare(sent, raw, boundary) && ! producer_paused[0],
+    require(sent_len == boundary && ! memoryCompare(sent, raw, boundary) && ! producerPaused(0),
             "the held replay lost its header or active suffix");
     const size_t before = received_len;
     raw[boundary]       = 'x';

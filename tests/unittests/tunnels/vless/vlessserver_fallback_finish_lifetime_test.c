@@ -10,13 +10,12 @@ typedef vlessserver_lstate_t fallback_server_lstate_t;
 #define kFallbackServerMaxPendingBytes        kVlessServerMaxPendingBytes
 #define fallbackServerLinestateInitialize     vlessserverLinestateInitialize
 #define fallbackServerStartFallback           vlessserverStartFallback
+#define fallbackServerTask                    vlessserverFallbackTask
 #define fallbackServerSendFallbackPayload     vlessserverSendFallbackPayload
 #define fallbackServerTunnelUpstreamPayload   vlessserverTunnelUpstreamPayload
 #define fallbackServerTunnelUpstreamFinish    vlessserverTunnelUpstreamFinish
 #define fallbackServerTunnelDownstreamPayload vlessserverTunnelDownstreamPayload
 #define fallbackServerTunnelDownstreamEst     vlessserverTunnelDownstreamEst
-#define fallbackServerTunnelDownstreamPause   vlessserverTunnelDownstreamPause
-#define fallbackServerTunnelDownstreamResume  vlessserverTunnelDownstreamResume
 #define fallbackServerCleanup                 vlessserverCleanup
 
 static void fallbackServerRetainInitialTranscript(fallback_server_lstate_t *ls, buffer_pool_t *pool);

@@ -120,10 +120,8 @@ The decoder drains available body bytes, then checks the 16 MiB storage
 charge limit on incomplete input. It tries beneficial compaction before
 closing a line for excess charge. Validated frame lengths
 guarantee an incomplete remainder smaller than 1 MiB + 5 bytes, including the header.
-Pause is forwarded promptly and does not interrupt
-that synchronous batch. Pause and Resume relay transparently, including repeats;
-ready Pong output does not wait for Resume. The worker queues Pong replies
-in order. The node keeps no separate pending-Pong queue. Framing continues for the whole connection, so this node
+Backpressure leaves the current batch intact. The worker queues each ready Pong in order,
+even while the producer is paused. The node keeps no separate pending-Pong queue. Framing continues for the whole connection, so this node
 remains active and cannot permanently bypass itself.
 
 A malformed frame length or a failure to retain incomplete input aborts

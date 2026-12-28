@@ -1,5 +1,30 @@
 #pragma once
+#include "fixtures/payload_gate.h"
+#include "net/tunnel_flow_advanced.h"
 #include "udp_activity.h"
+
+static void testPausedListenerReadAtDeadline(void)
+{
+    twfSetCase("a paused UDP peer checks its closing deadline before dropping input");
+    udplistener_test_fixture_t f;
+    setupFixture(&f);
+    local_idle_table_t *tables[1] = {NULL};
+    udpsock_t           socket    = {.idle_tables = tables, .listener_fd = -1};
+    sendFiltered(&f, &socket);
+    line_t *line = f.accepted_line;
+    lineRef(line);
+    queueHeldClose(f.next, f.listener, line, true);
+    wloopEnterOperation();
+    twfSetTimeMS(line->close_deadline_ms);
+    sendFiltered(&f, &socket);
+    twfRequire(line->aborting && f.accepted_payload_calls == 1, "paused UDP peer missed the closing deadline");
+    twfSetTimeMS(0);
+    wloopLeaveOperation(f.env.loop);
+    twfReleaseObservedLine(line);
+    socketmanagerDrainUdpSocketForWorker(&socket, 0);
+    twfRequireNoLeakedBuffers();
+    teardownFixture(&f);
+}
 
 static wio_t *activitySocket(wloop_t *loop, uint16_t port)
 {
@@ -48,9 +73,9 @@ static void testDynamicActivity(void)
                "dynamic endpoint started without an active idle item");
 
     localidletableTestSetNowMS(item->table, now + 100);
-    tunnelPrevDownstreamPause(f.next, line);
+    tunnelHoldUpstreamInput(f.next, line);
     udplistenerOnDynamicEndpointRead(ep->wio, bufferpoolGetSmallBuffer(f.env.pool));
-    tunnelPrevDownstreamResume(f.next, line);
+    tunnelReleaseUpstreamInput(f.next, line);
     activity_error = EAGAIN;
     tunnelPrevDownstreamPayload(f.next, line, bufferpoolGetSmallBuffer(f.env.pool));
     twfRequire(activity_sends == 1 && f.accepted_payload_calls == 1 && item->expire_at_ms == now + kUdpKeepExpireTime,
@@ -76,7 +101,8 @@ static void testDynamicActivity(void)
     lineRef(line);
     ls   = lineGetState(line, f.listener);
     item = ls->idle_handle;
-    tunnelBlockUpstreamPayload(f.next, line);
+    twf_payload_gate_t gate = {0};
+    twfParkPayload(&gate, f.next, line, true);
     udplistenerOnDynamicEndpointRead(ep->wio, bufferpoolGetSmallBuffer(f.env.pool));
     twfRequire(linePayloadParked(line, true), "no datagram parked at expiry");
     localidletableTestSetNowMS(item->table, item->expire_at_ms);
@@ -103,6 +129,7 @@ static void testStaticWriteReceipts(void)
     listener->fnPayloadD    = udplistenerTunnelDownstreamPayload;
     listener->fnFinishD     = udplistenerTunnelDownstreamFinish;
     listener->onLineCleanup = udplistenerLinestateDestroy;
+    listener->onProtocolProgress = udplistenerProgress;
     tunnelBind(listener, next);
     tunnel_chain_t     *chain     = twfChainCreateForWorkers((tunnel_t *[]) {listener, next}, 2, false, 2);
     wio_t              *io        = activitySocket(env.loops[0], 35002);

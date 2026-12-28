@@ -12,9 +12,10 @@ void vlessclientStartUdpCarrier(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls
 void vlessclientStartNext(tunnel_t *t, line_t *l, line_t *application);
 void vlessclientOnNextEstablished(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls);
 
+void vlessclientSendIdleHeader(vlessclient_lstate_t *ls);
+void vlessclientProgress(tunnel_t *t, line_t *line);
 void vlessclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void vlessclientTryCompleteTcp(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls);
-void vlessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused);
 
 /* Shared implementation helpers; callbacks retain their directional admission. */
 bool    vlessclientSendInitialRequest(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls, sbuf_t *body);

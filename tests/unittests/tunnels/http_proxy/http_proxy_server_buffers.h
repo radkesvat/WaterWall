@@ -400,7 +400,7 @@ static void splitHeaderAtHighWater(tunnel_chain_t *chain)
         memorySet(prefix + start, 'x', fill);
         memoryCopy(prefix + start + fill, "\r\n\r", 4);
         submitBody(d, makeInput(client, prefix, 0));
-        require(lineIsAlive(client) && ! producer_paused[d] && ! tunnelInputBlocked(proxy, client, ! d) &&
+        require(lineIsAlive(client) && ! producerPaused(d) && ! tunnelInputHeld(proxy, client, ! d) &&
                     ! (d ? received_len : opens),
                 "incomplete header paused its producer or escaped before the final LF");
         sendBytes(d, "\n");
@@ -436,7 +436,7 @@ static void largeDeliveries(tunnel_chain_t *chain, bool delayed, bool close_reta
         text[prefix + i] = (char) ('a' + i % 23);
     text[prefix + n] = 0;
     sendBytes(false, text);
-    require(lineIsAlive(client) && producer_paused[0] && request_writes && sent_len < n && ! strstr(received, "503"),
+    require(lineIsAlive(client) && producerPaused(0) && request_writes && sent_len < n && ! strstr(received, "503"),
             "large request did not retain its suffix under Pause");
     requireRetainedBounds(session());
     if (close_retained)
@@ -467,7 +467,7 @@ static void largeDeliveries(tunnel_chain_t *chain, bool delayed, bool close_reta
     text[prefix + n] = 0;
     pause_response   = true;
     sendBytes(true, text);
-    require(lineIsAlive(client) && producer_paused[1] && client_writes && received_len < n,
+    require(lineIsAlive(client) && producerPaused(1) && client_writes && received_len < n,
             "large response did not retain its suffix under Pause");
     requireRetainedBounds(session());
     submitClientPressure(false);

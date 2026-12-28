@@ -5,6 +5,7 @@
 #include "MuxCommon/mux_settings.h"
 #include "MuxCommon/reactive/pressure.h"
 #include "MuxCommon/reactive/retention.h"
+#include "tunnel_progress.h"
 
 typedef struct mux_line_s mux_line_t;
 typedef struct mux_writer_wait_s mux_writer_wait_t;
@@ -37,6 +38,7 @@ typedef enum
 typedef struct mux_role_s
 {
     mux_orientation_t orientation;
+    void (*set_blocked)(tunnel_t *, mux_line_t *child, bool blocked);
     void (*defer)(tunnel_t *, mux_line_t *child);
     void (*loss)(tunnel_t *, line_t *parent, bool notify);
     void (*open)(tunnel_t *, line_t *parent, mux_cid_t); // Server only.
@@ -108,8 +110,6 @@ struct mux_line_s
     buffer_queue_t           packed; // Credit Mux only.
     mux_receive_binding_t   *binding;
     mux_writer_wait_t       *writer;
-    tunnel_feedback_wait_t  *release;
-    tunnel_feedback_wait_t  *handoff; // Allocated only for blocked child delivery.
     mux_line_t              *detached_prev, *detached_next;
     local_idle_item_t       *child_idle_item;
     uint64_t                creation_epoch;
@@ -117,7 +117,7 @@ struct mux_line_s
     mux_child_close_state_t close_state;
     uint32_t                children_count;
     bool                    is_child : 1;
-    bool                    paused : 1;
+    bool                     detached_blocked : 1; // Packed Credit child owns a blocked quota entry.
     bool                    flow_paused_sent : 1;
     bool                    parent_finishing : 1;
     bool                     open_frame_submitted : 1;
@@ -156,7 +156,7 @@ void muxInitLine(mux_line_t *ls, const mux_limits_t *limits, mux_memory_budget_t
 void muxInitCredit(mux_line_t *parent, mux_credit_worker_t *worker, mux_memory_budget_t *budget, bool keepalive,
                    bool adaptive);
 void muxDestroyLine(mux_line_t *ls, mux_memory_budget_t *budget);
-void muxCancelWait(tunnel_feedback_wait_t **wait);
+void muxProtocolProgress(tunnel_t *t, line_t *line);
 
 void                 muxIndexChild(mux_line_t *parent, mux_line_t *child);
 WW_MUST_USE bool     muxJoinConnection(mux_line_t *parent, mux_line_t *child);
@@ -167,22 +167,26 @@ void        muxLeaveConnection(mux_line_t *child);
 void        muxCleanupAssociation(mux_line_t *child, line_cleanup_reason_t reason);
 mux_line_t *muxFindChildByConnectionId(mux_line_t *parent, mux_cid_t cid);
 
-void muxPauseTransport(mux_line_t *parent);
+void muxWatchChild(mux_line_t *child);
+void muxWaitForConsumer(mux_line_t *child, bool upstream);
 void muxReactivePeerPressure(mux_line_t *child, bool paused);
 
 /* Reactive Mux owns encoded output on the carrier before notifying a writer.
  * A local handoff takes ownership on every outcome. */
-bool muxReactiveSend(mux_line_t *child, sbuf_t *buf);
+void muxReactiveSend(mux_line_t *child, sbuf_t *buf);
 bool muxReactiveSendClose(tunnel_t *t, line_t *carrier, mux_cid_t cid, bool open_submitted);
 bool muxSendParentOutput(tunnel_t *t, line_t *carrier, sbuf_t *buf, mux_line_t *child, uint8_t flag);
 bool muxSendControlFrame(tunnel_t *t, line_t *carrier, mux_line_t *parent, line_t *child, mux_cid_t cid, uint8_t flag);
-void muxReactiveSignal(mux_line_t *child, bool paused);
 void muxReactiveObserve(mux_line_t *child);
 void muxReactiveSyncSource(mux_line_t *child);
 void muxReactiveWakeWriter(mux_line_t *parent);
 void muxReactiveForgetWriter(mux_line_t *child);
 void muxReactiveFinishChild(mux_line_t *child);
-bool muxReactiveCanSendDirect(const mux_line_t *parent);
+bool muxReactiveBindOutput(mux_line_t *parent, mux_memory_budget_t *budget);
+void muxReactiveUnlinkOutput(mux_parent_output_t *output);
+void muxReactiveDeliver(mux_line_t *parent, sbuf_t *buf);
+void muxReactiveWireProgress(mux_line_t *child);
+void muxReactiveEmptyTurn(mux_line_t *child);
 extern const tunnel_payload_admission_t muxReactiveAdmission;
 void muxReactiveDrain(tunnel_t *t, line_t *carrier);
 
@@ -200,4 +204,6 @@ void muxReactiveRevisit(mux_line_t *child, bool upstream);
 /* After muxMemoryDetachQueues(), detach each Credit child before notifying
  * any sibling. Only a surviving queue needs rebinding for the drain. */
 WW_MUST_USE bool         muxDetachCreditChild(mux_line_t *child, mux_memory_budget_t *budget);
+/* Recheck the reader before each detached turn. Return on false after a close or Abort request. */
+WW_MUST_USE bool         muxBeginCreditDrain(mux_line_t *child, bool stopping);
 mux_child_drain_result_t muxDrainPacked(mux_line_t *child, mux_memory_budget_t *budget);

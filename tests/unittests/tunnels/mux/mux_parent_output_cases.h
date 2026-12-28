@@ -9,6 +9,10 @@
  * structure-header and macro isolation.
  */
 /* Shared behavioral cases, included by the two existing Mux framing fixtures. */
+#include "fixtures/payload_gate.h"
+#include "net/tunnel_flow_advanced.h"
+#include "net/tunnel_progress.h"
+
 #ifdef MUX_OUTPUT_CLIENT
 #define pq_fixture_t         muxclient_fixture_t
 #define pq_state_t           muxclient_lstate_t
@@ -16,8 +20,6 @@
 #define pqSend               tunnelUpstreamPayload
 #define pqReceive            tunnelDownstreamPayload
 #define pqChildDeliveries(f) ((f)->trace.prev_payload)
-#define pqPause              tunnelDownstreamPause
-#define pqResume             tunnelDownstreamResume
 #define pqFinish(t, line)    closeFrameEndpoint((t)->prev, line)
 #define pqCreate             muxclientTunnelCreate
 #define pqDestroy            muxclientTunnelDestroy
@@ -26,11 +28,7 @@
 #define pqParentSink(f)      ((f)->next)
 #define pqSource(f)          ((f)->prev)
 #define pqPayloadSlot        fnPayloadU
-#define pqPauseSlot          fnPauseD
-#define pqResumeSlot         fnResumeD
 #define pqCapture            twfNextPayload
-#define pqChildPause         tunnelUpstreamPause
-#define pqChildResume        tunnelUpstreamResume
 #define pqQuiesce            muxclientTunnelOnWorkerQuiesce
 #define pqStop               muxclientTunnelOnWorkerStop
 #else
@@ -40,8 +38,6 @@
 #define pqSend               tunnelDownstreamPayload
 #define pqReceive            tunnelUpstreamPayload
 #define pqChildDeliveries(f) ((f)->trace.next_payload)
-#define pqPause              tunnelUpstreamPause
-#define pqResume             tunnelUpstreamResume
 #define pqFinish(t, line)    closeFrameEndpoint((t)->next, line)
 #define pqCreate             muxserverTunnelCreate
 #define pqDestroy            muxserverTunnelDestroy
@@ -50,11 +46,7 @@
 #define pqParentSink(f)      ((f)->prev)
 #define pqSource(f)          ((f)->next)
 #define pqPayloadSlot        fnPayloadD
-#define pqPauseSlot          fnPauseU
-#define pqResumeSlot         fnResumeU
 #define pqCapture            twfPrevPayload
-#define pqChildPause         tunnelDownstreamPause
-#define pqChildResume        tunnelDownstreamResume
 #define pqQuiesce            muxserverTunnelOnWorkerQuiesce
 #define pqStop               muxserverTunnelOnWorkerStop
 #endif
@@ -92,51 +84,59 @@ void           *__wrap_memoryAllocate(size_t size)
 }
 
 static pq_fixture_t *pqFixture;
-static unsigned      pqPauses, pqResumes, pqDeliveries;
-static bool          pqTransportPaused;
+static unsigned      pqRetries, pqDeliveries;
 static unsigned      pqPauseAt, pqNestedAt, pqToggleAt, pqKeepaliveAt, pqLossAt;
-static bool          pqReblockOnResume, pqResumeInPause;
-static line_t       *pqRemoveOnPause;
-static bool          pqCloseSelfOnPause;
 
-/* A sibling callback can only signal the endpoint which owns the
- * requested close. Use its otherwise idle control direction as the fault
- * injection hook. The endpoint then retires itself on the target line. */
+/* Each synthetic endpoint owns its own hold. Keep this advisory so a
+ * consumer gate can be tested independently of the carrier's state. */
+static bool pqHeld(line_t *line)
+{
+    return tunnelConsumerPaused(pqSource(pqFixture), line, ! kReceiveUp);
+}
+
+static void pqWaitForProduction(line_t *line, TunnelProgressFn job)
+{
+    tunnel_t *source = pqSource(pqFixture);
+    if (kReceiveUp)
+        source->onRetryDownstream = job;
+    else
+        source->onRetryUpstream = job;
+    twfRequire(pqHeld(line) && tunnelProduce(source, line, ! kReceiveUp) == kTunnelFlowWaiting,
+               "a held source did not park its next operation");
+}
+
+static void pqReady(tunnel_t *source, line_t *line)
+{
+    twfRequire(source == pqSource(pqFixture) && tunnelProduce(source, line, ! kReceiveUp) == kTunnelFlowProceed,
+               "source retry ran without permission");
+    ++pqRetries;
+}
+
+/* Route the fault through the endpoint's own callback. Cross-line
+ * requests wait for normal dispatch, including behind earlier work. */
 static void pqRequestParentLoss(pq_fixture_t *f)
 {
-#ifdef MUX_OUTPUT_CLIENT
-    f->next->fnPauseU = closeFrameEndpoint;
-    tunnelUpstreamPause(f->next, f->parent_l);
-#else
-    f->prev->fnPauseD = closeFrameEndpoint;
-    tunnelDownstreamPause(f->prev, f->parent_l);
-#endif
+    pqParentSink(f)->fnEstD = closeFrameEndpoint;
+    tunnelDownstreamEst(pqParentSink(f), f->parent_l);
 }
 
 static void pqRequestChildClose(pq_fixture_t *f)
 {
-#ifdef MUX_OUTPUT_CLIENT
-    f->prev->fnResumeD = closeFrameEndpoint;
-    tunnelDownstreamResume(f->prev, f->child_l);
-#else
-    f->next->fnResumeU = closeFrameEndpoint;
-    tunnelUpstreamResume(f->next, f->child_l);
-#endif
+    pqSource(f)->fnEstD = closeFrameEndpoint;
+    tunnelDownstreamEst(pqSource(f), f->child_l);
 }
 
 static void pqParentPause(pq_fixture_t *f)
 {
-    pqTransportPaused = true;
-    pqPause(f->mux, f->parent_l);
+    tunnelHoldPressure(pqParentSink(f), f->parent_l, ! kReceiveUp);
 }
 
 static void pqParentResume(pq_fixture_t *f)
 {
-    pqTransportPaused = false;
-    pqResume(f->mux, f->parent_l);
+    tunnelReleaseInput(pqParentSink(f), f->parent_l, ! kReceiveUp);
 }
 
-/* Only fixture roots run the owner loop. Injected Resume from a callback
+/* Only fixture roots run the owner loop. A release in a callback
  * leaves that work to the outermost turn. */
 static void pqReleaseParent(pq_fixture_t *f)
 {
@@ -146,7 +146,9 @@ static void pqReleaseParent(pq_fixture_t *f)
 
 static void pqSink(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    twfRequire(! pqTransportPaused, "strict parent received output while paused");
+    // A parked handoff replays before the carrier releases its producer.
+    twfRequire(! tunnelConsumerPaused(pqFixture->mux, l, ! kReceiveUp) || tunnelInputReleasing(t, l, ! kReceiveUp),
+               "strict parent received fresh output while paused");
     ++pqDeliveries;
     pqCapture(t, l, buf);
     if (pqDeliveries == pqLossAt)
@@ -171,51 +173,12 @@ static void pqSink(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 }
 
-static void pqSourcePause(tunnel_t *t, line_t *l)
-{
-    discard t;
-    ++pqPauses;
-    if (pqCloseSelfOnPause && l == pqFixture->child_l)
-    {
-        pqFinish(pqFixture->mux, l);
-        return;
-    }
-    if (pqResumeInPause)
-    {
-        pqResumeInPause = false;
-        pqParentResume(pqFixture);
-    }
-    if (pqRemoveOnPause)
-    {
-        line_t *victim  = pqRemoveOnPause;
-        pqRemoveOnPause = NULL;
-        pqFinish(pqFixture->mux, victim);
-    }
-}
-
-static void pqSourceResume(tunnel_t *t, line_t *l)
-{
-    discard t;
-    ++pqResumes;
-    if (pqReblockOnResume)
-    {
-        pqReblockOnResume = false;
-        pqParentPause(pqFixture);
-        pqSend(pqFixture->mux, l, makePatternPayload(pqFixture, 1));
-    }
-}
-
 static void pqInstallHooks(pq_fixture_t *f)
 {
     pqFixture = f;
-    pqPauses = pqResumes = pqDeliveries = 0;
+    pqRetries = pqDeliveries = 0;
     pqPauseAt = pqNestedAt = pqToggleAt = pqKeepaliveAt = pqLossAt = 0;
-    pqTransportPaused = pqReblockOnResume = pqResumeInPause = false;
-    pqRemoveOnPause                                         = NULL;
-    pqCloseSelfOnPause                                      = false;
-    pqParentSink(f)->pqPayloadSlot                          = pqSink;
-    pqSource(f)->pqPauseSlot                                = pqSourcePause;
-    pqSource(f)->pqResumeSlot                               = pqSourceResume;
+    pqParentSink(f)->pqPayloadSlot                                 = pqSink;
 }
 
 static void pqSetup(pq_fixture_t *f)
@@ -261,7 +224,7 @@ static mux_parent_output_t *pqOutput(pq_fixture_t *f)
 static void pqWatermarks(pq_fixture_t *f, uint32_t high, uint32_t low)
 {
     pq_tstate_t   *ts                        = tunnelGetState(f->mux);
-    const uint32_t cost                      = (uint32_t) pooledBufferCharge(f->env.pool, false);
+    const uint32_t cost = (uint32_t) (pooledBufferCharge(f->env.pool, false) + tunnelQueuedEventSize());
     ts->limits.parent_write_pause_threshold  = high * cost;
     ts->limits.parent_write_resume_threshold = low * cost;
 }
@@ -269,34 +232,33 @@ static void pqWatermarks(pq_fixture_t *f, uint32_t high, uint32_t low)
 static line_t *pqJoinThrottled(pq_fixture_t *f, pq_state_t *parent, mux_cid_t cid)
 {
     line_t *line = pqSibling(f, parent, cid);
-    twfRequire(tunnelInputBlocked(f->mux, line, ! kReceiveUp), "new child missed the shared gate at startup");
-    /* The synthetic sibling supplies its own Init. Publish the inherited
-     * hold once its source has joined, as in the two production roles. */
-    muxReactiveSyncSource(lineGetState(line, f->mux));
+    twfRequire(tunnelInputHeld(f->mux, line, ! kReceiveUp), "new child missed the shared gate at startup");
+    twfRequire(pqHeld(line), "the joining producer missed inherited pressure");
     return line;
 }
 
 static void caseKeepaliveParentPause(void)
 {
-    twfSetCase("keepalive controls obey Pause and share ordinary FIFO order and charge");
+    twfSetCase("keepalive controls obey carrier pressure and share ordinary FIFO order and charge");
     pq_fixture_t f;
     pqSetup(&f);
     pqPauseAt = pqKeepaliveAt = 1;
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
-    twfRequire(pqTransportPaused && pqDeliveries == 1 && bufferqueueGetCharge(&pqOutput(&f)->pending) != 0,
-               "reentrant Pong replies escaped Pause or lost their charge");
+    twfRequire(tunnelConsumerPaused(f.mux, f.parent_l, ! kReceiveUp) && pqDeliveries == 1 &&
+                   muxOutputCharge(pqOutput(&f)) != 0,
+               "reentrant Pong replies escaped the carrier hold or lost their charge");
     pq_state_t *parent  = lineGetState(f.parent_l, f.mux);
     line_t     *sibling = pqSibling(&f, parent, 100);
     pqSend(f.mux, sibling, makePatternPayload(&f, 2));
-    const size_t charge = bufferqueueGetCharge(&pqOutput(&f)->pending);
+    const size_t charge = muxOutputCharge(pqOutput(&f));
     twfRequire(charge != 0 && pqDeliveries == 1, "ordinary output escaped Pause");
     discard     muxSendControlFrame(f.mux, f.parent_l, parent, f.child_l, 93, kMuxFlagPing);
-    twfRequire(pqDeliveries == 1 && bufferqueueGetCharge(&pqOutput(&f)->pending) > charge,
+    twfRequire(pqDeliveries == 1 && muxOutputCharge(pqOutput(&f)) > charge,
                "paused Ping escaped its FIFO or lost its charge");
     pqReleaseParent(&f);
     frame_view_t   frames[16];
     const uint32_t count = parseFrames(f.capture, f.trace.capture_len, frames, 16);
-    twfRequire(pqDeliveries == 5 && bufferqueueGetCharge(&pqOutput(&f)->pending) == 0 && count >= 5 &&
+    twfRequire(pqDeliveries == 5 && muxOutputCharge(pqOutput(&f)) == 0 && count >= 5 &&
                    frames[count - 4].flags == kMuxFlagPong && frames[count - 4].cid == 91 &&
                    frames[count - 3].flags == kMuxFlagPong && frames[count - 3].cid == 92 &&
                    frames[count - 2].flags == kMuxFlagData && frames[count - 1].flags == kMuxFlagPing &&
@@ -337,7 +299,7 @@ static void caseKeepaliveParentLoss(void)
 
 static void caseParentPumpReentrancy(void)
 {
-    twfSetCase("parent FIFO handles repeated signals, nested output and synchronous Pause+Resume");
+    twfSetCase("parent FIFO handles repeated holds, nested output and a transient release cycle");
     pq_fixture_t f;
     pqSetup(&f);
     pqWatermarks(&f, 5, 1);
@@ -353,19 +315,19 @@ static void caseParentPumpReentrancy(void)
     twfRequire(muxSendControlFrame(f.mux, f.parent_l, parent, f.child_l, kTestChildCid, kMuxFlagFlowResume),
                "queued FlowResume failed");
     pqParentPause(&f);
-    twfRequire(pqPauses == 0 && pqResumes == 0 && pqDeliveries == 1, "carrier Pause escaped below high water");
-    const size_t charge = bufferqueueGetCharge(&pqOutput(&f)->pending);
+    twfRequire(! pqHeld(f.child_l) && ! pqHeld(second) && ! pqHeld(third) && pqDeliveries == 1,
+               "carrier Pause escaped below high water");
+    const size_t charge = muxOutputCharge(pqOutput(&f));
     pqPauseAt           = 2;
     pqReleaseParent(&f);
-    twfRequire(pqDeliveries == 2 && bufferqueueGetCharge(&pqOutput(&f)->pending) < charge &&
-                   bufferqueueGetCharge(&pqOutput(&f)->pending) > 0,
+    twfRequire(pqDeliveries == 2 && muxOutputCharge(pqOutput(&f)) < charge && muxOutputCharge(pqOutput(&f)) > 0,
                "Pause during drain lost residual accounting");
     pqNestedAt = 3;
     pqToggleAt = 3;
     pqReleaseParent(&f);
     pqReleaseParent(&f);
-    twfRequire(pqDeliveries == 6 && bufferqueueGetCharge(&pqOutput(&f)->pending) == 0 && pqPauses == 0 &&
-                   pqResumes == 0,
+    twfRequire(pqDeliveries == 6 && muxOutputCharge(pqOutput(&f)) == 0 && ! pqHeld(f.child_l) && ! pqHeld(second) &&
+                   ! pqHeld(third),
                "nested output was stranded, duplicated, or caused source pressure");
     frame_view_t frames[8];
     unsigned     n = parseFrames(f.capture, f.trace.capture_len, frames, 8);
@@ -382,10 +344,10 @@ static void caseParentPumpReentrancy(void)
     fixtureTeardown(&f);
 }
 
-static void pqEarlyResume(tunnel_t *t, line_t *l)
+static void pqEarlyRetry(tunnel_t *t, line_t *l)
 {
-    twfRequire(bufferqueueGetCharge(&pqOutput(pqFixture)->pending) > 0, "producer release waited for an empty FIFO");
-    pqSourceResume(t, l);
+    twfRequire(muxOutputCharge(pqOutput(pqFixture)) > 0, "producer release waited for an empty FIFO");
+    pqReady(t, l);
 }
 
 static void caseBlockedWriterBelowHighWater(void)
@@ -400,14 +362,13 @@ static void caseBlockedWriterBelowHighWater(void)
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
     pq_state_t *writer = lineGetState(f.child_l, f.mux);
     pq_state_t *idle   = lineGetState(sibling, f.mux);
-    twfRequire(pqPauses == 0 && ! writer->child_flow.parent_write_paused && ! idle->child_flow.parent_write_paused &&
-                   ! pqOutput(&f)->sources_throttled && pqDeliveries == 0,
+    twfRequire(! pqHeld(f.child_l) && ! pqHeld(sibling) && ! writer->child_flow.parent_write_paused &&
+                   ! idle->child_flow.parent_write_paused && ! pqOutput(&f)->sources_throttled && pqDeliveries == 0,
                "transport Pause propagated to a source below high water");
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 0));
-    twfRequire(! pqPauses && bufferqueueGetEntryCount(&pqOutput(&f)->pending) == 2,
-               "a subsequent write stalled below high water");
+    twfRequire(! pqHeld(f.child_l) && muxOutputCount(pqOutput(&f)) == 2, "a subsequent write stalled below high water");
     pqReleaseParent(&f);
-    twfRequire(! pqPauses && ! pqResumes && pqDeliveries == 2 && bufferqueueGetCharge(&pqOutput(&f)->pending) == 0,
+    twfRequire(! pqHeld(f.child_l) && ! pqHeld(sibling) && pqDeliveries == 2 && muxOutputCharge(pqOutput(&f)) == 0,
                "carrier recovery lost DATA or signaled an unpaused source");
     fixtureTeardown(&f);
 }
@@ -418,16 +379,16 @@ static void caseParentEarlyRelease(void)
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t *ts                   = tunnelGetState(f.mux);
-    const size_t charge               = pooledBufferCharge(f.env.pool, false);
+    const size_t charge                      = (pooledBufferCharge(f.env.pool, false) + tunnelQueuedEventSize());
     ts->limits.parent_write_pause_threshold  = (uint32_t) (2 * charge);
     ts->limits.parent_write_resume_threshold = (uint32_t) charge;
     ts->limits.parent_write_limit            = (uint32_t) (4 * charge);
-    pqSource(&f)->pqResumeSlot        = pqEarlyResume;
     pqParentPause(&f);
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 2));
+    pqWaitForProduction(f.child_l, pqEarlyRetry);
     pqReleaseParent(&f);
-    twfRequire(pqResumes == 1 && bufferqueueGetCharge(&pqOutput(&f)->pending) == 0, "early release failed to drain");
+    twfRequire(pqRetries == 1 && muxOutputCharge(pqOutput(&f)) == 0, "early release failed to drain");
     fixtureTeardown(&f);
 }
 
@@ -437,7 +398,7 @@ static void caseParentResumeBoundary(unsigned mode)
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t   *ts                 = tunnelGetState(f.mux);
-    const uint32_t cost               = (uint32_t) pooledBufferCharge(f.env.pool, false);
+    const uint32_t cost               = (uint32_t) (pooledBufferCharge(f.env.pool, false) + tunnelQueuedEventSize());
     ts->limits.parent_write_pause_threshold  = 3 * cost;
     ts->limits.parent_write_resume_threshold = cost + (mode == 2 ? 1 : 0);
     ts->limits.parent_write_limit            = 6 * cost;
@@ -446,35 +407,32 @@ static void caseParentResumeBoundary(unsigned mode)
         pqSend(f.mux, f.child_l, makePatternPayload(&f, i + 1));
     pqPauseAt = 1;
     pqReleaseParent(&f);
-    twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) == 2 * cost && pqResumes == 0,
-               "released above resume threshold");
+    twfRequire(muxOutputCharge(pqOutput(&f)) == 2 * cost && pqHeld(f.child_l), "released above resume threshold");
     pqPauseAt = 2;
     pqReleaseParent(&f);
-    twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) == cost && pqResumes == 0,
-               "released before observing transport Pause");
-    pqSource(&f)->pqResumeSlot = pqEarlyResume;
+    twfRequire(muxOutputCharge(pqOutput(&f)) == cost && pqHeld(f.child_l), "released before observing transport Pause");
+    pqWaitForProduction(f.child_l, pqEarlyRetry);
     pqPauseAt                  = 3;
     pqReleaseParent(&f);
-    twfRequire(pqResumes == 1 && ! pqOutput(&f)->sources_throttled, "writable low queue did not release");
+    twfRequire(pqRetries == 1 && ! pqOutput(&f)->sources_throttled, "writable low queue did not release");
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 4));
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 5));
-    twfRequire(pqPauses == 1 && ! pqOutput(&f)->sources_throttled &&
-                   bufferqueueGetCharge(&pqOutput(&f)->pending) == 2 * cost,
+    twfRequire(! pqHeld(f.child_l) && ! pqOutput(&f)->sources_throttled && muxOutputCharge(pqOutput(&f)) == 2 * cost,
                "carrier Pause reapplied pressure before the next high-water crossing");
     pqPauseAt = 0;
     pqReleaseParent(&f);
     fixtureTeardown(&f);
 }
 
-static void pqFifoResume(tunnel_t *t, line_t *l)
+static void pqFifoRetry(tunnel_t *t, line_t *l)
 {
-    if (l == pqFixture->child_l && ! pqResumes)
+    if (l == pqFixture->child_l && ! pqRetries)
     {
-        pqEarlyResume(t, l);
+        pqEarlyRetry(t, l);
         pqSend(pqFixture->mux, l, makePatternPayload(pqFixture, 4));
     }
     else
-        pqSourceResume(t, l);
+        pqReady(t, l);
 }
 
 static void caseParentResumeFIFO(void)
@@ -483,15 +441,15 @@ static void caseParentResumeFIFO(void)
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t   *ts                 = tunnelGetState(f.mux);
-    const uint32_t cost               = (uint32_t) pooledBufferCharge(f.env.pool, false);
+    const uint32_t cost               = (uint32_t) (pooledBufferCharge(f.env.pool, false) + tunnelQueuedEventSize());
     ts->limits.parent_write_pause_threshold  = 2 * cost;
     ts->limits.parent_write_resume_threshold = cost;
     ts->limits.parent_write_limit            = 8 * cost;
     pqParentPause(&f);
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 2));
-    pqChildPause(f.mux, f.child_l);
-    pqSource(&f)->pqResumeSlot = pqFifoResume;
+    tunnelHoldPressure(pqSource(&f), f.child_l, kReceiveUp);
+    pqWaitForProduction(f.child_l, pqFifoRetry);
     pqReleaseParent(&f);
     frame_view_t frames[5];
     unsigned     n = parseFrames(f.capture, f.trace.capture_len, frames, 5);
@@ -508,13 +466,12 @@ static void caseParentResumeFIFO(void)
 
 static unsigned pqFairSeen[2000];
 static bool     pqFairRefill;
-static void     pqFairResume(tunnel_t *t, line_t *l)
+static void     pqFairRetry(tunnel_t *t, line_t *l)
 {
-    discard     t;
+    pqReady(t, l);
     pq_state_t *child = lineGetState(l, pqFixture->mux);
     twfRequire(child->connection_id >= 100 && child->connection_id < 2100, "unexpected fairness child");
     pqFairSeen[child->connection_id - 100]++;
-    ++pqResumes;
     if (pqFairRefill)
     {
         pqParentPause(pqFixture);
@@ -525,7 +482,7 @@ static void     pqFairResume(tunnel_t *t, line_t *l)
 static void pqDiscardSink(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     discard t;
-    twfRequire(! pqTransportPaused, "fairness pump wrote through Pause");
+    twfRequire(! tunnelConsumerPaused(pqFixture->mux, l, ! kReceiveUp), "fairness pump wrote through Pause");
     ++pqDeliveries;
     lineReuseBuffer(l, buf);
 }
@@ -536,17 +493,16 @@ static void caseParentFairness(void)
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t   *ts                 = tunnelGetState(f.mux);
-    const uint32_t cost               = (uint32_t) pooledBufferCharge(f.env.pool, false);
+    const uint32_t cost               = (uint32_t) (pooledBufferCharge(f.env.pool, false) + tunnelQueuedEventSize());
     ts->limits.parent_write_pause_threshold  = 2 * cost;
     ts->limits.parent_write_resume_threshold = cost;
     ts->limits.parent_write_limit            = 4 * cost;
     pq_state_t *parent                = lineGetState(f.parent_l, f.mux);
-    /* Keep the fixture child peer-paused; it must never receive a local Resume. */
+    /* A local release must leave the fixture child held by its peer. */
     pq_state_t *fixture_child = lineGetState(f.child_l, f.mux);
     muxReactivePeerPressure(fixture_child, true);
     line_t    **children = memoryAllocate(2000 * sizeof(*children));
     children[0]                     = pqSibling(&f, parent, 100);
-    pqSource(&f)->pqResumeSlot      = pqFairResume;
     pqParentSink(&f)->pqPayloadSlot = pqDiscardSink;
     memoryZero(pqFairSeen, sizeof(pqFairSeen));
     pqFairRefill = true;
@@ -555,14 +511,17 @@ static void caseParentFairness(void)
     pqSend(f.mux, children[0], makePatternPayload(&f, 1));
     for (unsigned i = 1; i < 2000; ++i)
         children[i] = pqJoinThrottled(&f, parent, 100 + i);
+    for (unsigned i = 0; i < 2000; ++i)
+        pqWaitForProduction(children[i], pqFairRetry);
     for (unsigned round = 0; round < 2; ++round)
     {
         for (unsigned i = 0; i < 2000; ++i)
         {
-            const unsigned before = pqResumes;
+            const unsigned before = pqRetries;
             pqReleaseParent(&f);
-            twfRequire(pqResumes == before + 1 && pqOutput(&f)->sources_throttled,
+            twfRequire(pqRetries == before + 1 && pqOutput(&f)->sources_throttled,
                        "interrupted pass resumed an obsolete remainder");
+            pqWaitForProduction(children[i], pqFairRetry);
         }
         for (unsigned i = 0; i < 2000; ++i)
             twfRequire(pqFairSeen[i] == round + 1, "list position starved a stable eligible child");
@@ -570,9 +529,10 @@ static void caseParentFairness(void)
     /* Two complete FIFO rounds put the first child back at the head. */
     pqDestroySibling(&f, children[0]);
     children[0]  = pqJoinThrottled(&f, parent, 100);
+    pqWaitForProduction(children[0], pqFairRetry);
     pqFairRefill = false;
     pqReleaseParent(&f);
-    twfRequire(pqResumes == 6000 && ! pqOutput(&f)->sources_throttled && fixture_child->child_flow.peer_flow_paused &&
+    twfRequire(pqRetries == 6000 && ! pqOutput(&f)->sources_throttled && fixture_child->child_flow.peer_flow_paused &&
                    ! fixture_child->child_flow.parent_write_paused,
                "final release erased peer gate or stranded output");
     for (unsigned i = 0; i < 2000; ++i)
@@ -586,11 +546,10 @@ static void caseParentFairness(void)
 static unsigned pqResumeMutationMode;
 static line_t  *pqMutationSibling;
 static line_t  *pqMutationAdded;
-static void     pqMutationResume(tunnel_t *t, line_t *l)
+static void     pqMutationRetry(tunnel_t *t, line_t *l)
 {
-    discard t;
-    ++pqResumes;
-    if (pqResumes != 1)
+    pqReady(t, l);
+    if (pqRetries != 1)
         return;
     pq_state_t *parent = lineGetState(pqFixture->parent_l, pqFixture->mux);
     if (pqResumeMutationMode == 0)
@@ -616,21 +575,21 @@ static void caseParentResumeMutation(unsigned mode)
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t   *ts                                               = tunnelGetState(f.mux);
-    const uint32_t cost                                             = (uint32_t) pooledBufferCharge(f.env.pool, false);
+    const uint32_t cost = (uint32_t) (pooledBufferCharge(f.env.pool, false) + tunnelQueuedEventSize());
     ts->limits.parent_write_pause_threshold                         = 2 * cost;
     ts->limits.parent_write_resume_threshold                        = cost;
     ts->limits.parent_write_limit                                   = 8 * cost;
     pq_state_t *parent                                              = lineGetState(f.parent_l, f.mux);
     pqMutationAdded                                                 = NULL;
     pqResumeMutationMode                                            = mode;
-    pqSource(&f)->pqResumeSlot                                      = pqMutationResume;
     lineRef(f.parent_l);
     lineRef(f.child_l);
     pqParentPause(&f);
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
     pqMutationSibling = pqJoinThrottled(&f, parent, 101);
-    twfRequire(pqPauses == 2, "mutation fixture did not establish both holds");
+    pqWaitForProduction(f.child_l, pqMutationRetry);
+    pqWaitForProduction(pqMutationSibling, pqMutationRetry);
     pqReleaseParent(&f);
     if (mode == 2)
     {
@@ -639,10 +598,10 @@ static void caseParentResumeMutation(unsigned mode)
         pqMutationSibling = NULL;
     }
     else if (mode == 4)
-        twfRequire(pqResumes == 1 && bufferqueueGetCharge(&pqOutput(&f)->pending) == cost,
-                   "quiescence allowed payload or further Resume");
+        twfRequire(pqRetries == 1 && muxOutputCharge(pqOutput(&f)) == cost,
+                   "quiescence allowed payload or another retry");
     else
-        twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) == 0, "mutation stranded retained output");
+        twfRequire(muxOutputCharge(pqOutput(&f)) == 0, "mutation stranded retained output");
     if (pqMutationAdded)
         pqDestroySibling(&f, pqMutationAdded);
     if (pqMutationSibling)
@@ -670,11 +629,11 @@ static void caseWriterDirectPause(bool transient)
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 0));
     muxTestSettle();
     pq_state_t *child = lineGetState(f.child_l, f.mux);
-    twfRequire(pqDeliveries == 1 && pqOutput(&f)->transport_paused == ! transient && ! pqPauses &&
-                   ! child->child_flow.parent_write_paused && ! pqOutput(&f)->sources_throttled,
+    twfRequire(pqDeliveries == 1 && tunnelConsumerPaused(f.mux, f.parent_l, ! kReceiveUp) == ! transient &&
+                   ! pqHeld(f.child_l) && ! child->child_flow.parent_write_paused && ! pqOutput(&f)->sources_throttled,
                "direct handoff confused transport permission with source pressure");
     pqReleaseParent(&f);
-    twfRequire(! pqResumes && ! pqPauses, "direct handoff generated a source pressure cycle");
+    twfRequire(! pqHeld(f.child_l), "direct handoff left the source held");
     fixtureTeardown(&f);
 }
 
@@ -692,11 +651,12 @@ static void caseControlIsNotWriter(void)
     for (size_t i = 0; i < ARRAY_SIZE(flags); ++i)
         twfRequire(muxSendControlFrame(f.mux, f.parent_l, parent, f.child_l, kTestChildCid, flags[i]),
                    "control admission failed");
-    twfRequire(pqOutput(&f)->sources_throttled && ! pqPauses && ! parent->parent_state->local_holds.count &&
+    twfRequire(pqOutput(&f)->sources_throttled && ! pqHeld(f.child_l) && ! parent->parent_state->local_holds.count &&
                    ! pqDeliveries,
                "control was misattributed as child production");
     pqReleaseParent(&f);
-    twfRequire(! pqOutput(&f)->sources_throttled && ! pqResumes && pqDeliveries == 3, "control FIFO did not settle");
+    twfRequire(! pqOutput(&f)->sources_throttled && ! pqHeld(f.child_l) && pqDeliveries == 3,
+               "control FIFO did not settle");
     fixtureTeardown(&f);
 }
 
@@ -706,29 +666,30 @@ static void caseWriterLowBoundary(int delta)
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t   *ts                 = tunnelGetState(f.mux);
-    const uint32_t charge             = (uint32_t) pooledBufferCharge(f.env.pool, false);
+    const uint32_t charge             = (uint32_t) (pooledBufferCharge(f.env.pool, false) + tunnelQueuedEventSize());
     ts->limits.parent_write_pause_threshold  = 2 * charge;
     ts->limits.parent_write_resume_threshold = (uint32_t) ((int64_t) charge + delta);
     pqParentPause(&f);
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 2));
-    twfRequire(pqPauses == 1 && pqOutput(&f)->sources_throttled, "writer missed the high-water crossing");
+    twfRequire(pqHeld(f.child_l) && pqOutput(&f)->sources_throttled, "writer missed the high-water crossing");
+    pqWaitForProduction(f.child_l, pqReady);
     pqPauseAt = 2;
     pqReleaseParent(&f);
-    twfRequire(pqDeliveries == 2 && pqResumes == (delta < 0 ? 0U : 1U) &&
+    twfRequire(pqDeliveries == 2 && pqRetries == (delta < 0 ? 0U : 1U) &&
                    pqOutput(&f)->sources_throttled == (delta < 0),
                "writer ignored low water or post-delivery Pause");
     pqReleaseParent(&f);
-    twfRequire(pqResumes == 1, "writable empty parent lost its wakeup");
+    twfRequire(pqRetries == 1, "writable empty parent lost its wakeup");
     fixtureTeardown(&f);
 }
 
-static void pqResumeAfterInput(tunnel_t *t, line_t *line)
+static void pqRetryAfterInput(tunnel_t *t, line_t *line)
 {
     twfRequire(! tunnelReceiverPayloadPending(pqFixture->mux, line, ! kReceiveUp) &&
-                   ! tunnelInputBlocked(pqFixture->mux, line, ! kReceiveUp),
+                   ! tunnelInputHeld(pqFixture->mux, line, ! kReceiveUp),
                "producer resumed before Mux consumed its parked input");
-    pqSourceResume(t, line);
+    pqReady(t, line);
 }
 
 static void caseSparseWriters(void)
@@ -752,20 +713,22 @@ static void caseSparseWriters(void)
     pqObserveSnapshot   = true;
     pqSend(f.mux, f.child_l, crossing);
     muxTestSettle();
-    twfRequire(pqPauses == 1 && pqOutput(&f)->sources_throttled && tunnelInputBlocked(f.mux, f.child_l, ! kReceiveUp),
+    twfRequire(pqHeld(f.child_l) && pqOutput(&f)->sources_throttled && tunnelInputHeld(f.mux, f.child_l, ! kReceiveUp),
                "crossing high water failed to isolate the active writer");
     pqSend(f.mux, first, first_input);
     pqSend(f.mux, last, last_input);
     muxTestSettle();
-    twfRequire(pqPauses == 3 && parent->parent_state->local_holds.count == 3 &&
-                   bufferqueueGetEntryCount(&pqOutput(&f)->pending) == 3 && linePayloadParked(first, ! kReceiveUp) &&
+    twfRequire(pqHeld(f.child_l) && pqHeld(first) && pqHeld(last) && parent->parent_state->local_holds.count == 3 &&
+                   muxOutputCount(pqOutput(&f)) == 3 && linePayloadParked(first, ! kReceiveUp) &&
                    linePayloadParked(last, ! kReceiveUp),
                "later producers were not individually parked at Mux");
-    pqSource(&f)->pqResumeSlot = pqResumeAfterInput;
+    pqWaitForProduction(f.child_l, pqRetryAfterInput);
+    pqWaitForProduction(first, pqRetryAfterInput);
+    pqWaitForProduction(last, pqRetryAfterInput);
     pqReleaseParent(&f);
     pqObserveSnapshot = false;
     twfRequire(pqLargestAllocation < 2000 * sizeof(line_t *), "source pressure allocated a population-wide snapshot");
-    twfRequire(pqPauses == 3 && pqResumes == 3 && pqDeliveries == 5 && ! parent->parent_state->local_holds.count &&
+    twfRequire(pqRetries == 3 && pqDeliveries == 5 && ! parent->parent_state->local_holds.count &&
                    ! lineQueuedPayloadCount(first, ! kReceiveUp) && ! lineQueuedPayloadCount(last, ! kReceiveUp),
                "release lost a parked writer or signaled an idle sibling");
     frame_view_t frames[6];
@@ -780,15 +743,13 @@ static line_t *pqReleaseVictims[2];
 static bool    pqDetachOnly;
 static void    pqKillLaterWaiters(tunnel_t *t, line_t *l)
 {
-    discard t;
-    discard l;
-    ++pqResumes;
-    twfRequire(pqResumes == 1, "destroyed or detached child was resumed");
+    pqReady(t, l);
+    twfRequire(pqRetries == 1, "destroyed or detached child was resumed");
     for (unsigned i = 0; i < 2; ++i)
     {
         line_t *victim = pqReleaseVictims[i];
-        twfRequire(tunnelInputBlocked(pqFixture->mux, victim, ! kReceiveUp),
-                   "later sibling released before the first Resume callback");
+        twfRequire(tunnelInputHeld(pqFixture->mux, victim, ! kReceiveUp),
+                   "later sibling released before the first producer retry");
         pqFinish(pqFixture->mux, victim);
 #ifdef MUX_OUTPUT_CLIENT
         if (pqDetachOnly)
@@ -801,7 +762,7 @@ static void    pqKillLaterWaiters(tunnel_t *t, line_t *l)
 
 static void caseWriterSiblingDeath(bool detach_only)
 {
-    twfSetCase("local release skips later siblings destroyed or detached by the first Resume");
+    twfSetCase("local release skips later siblings destroyed or detached by the first producer retry");
     pq_fixture_t f;
     pqSetup(&f);
     pqWatermarks(&f, 1, 0);
@@ -810,12 +771,13 @@ static void caseWriterSiblingDeath(bool detach_only)
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
     for (unsigned i = 0; i < 2; ++i)
         pqReleaseVictims[i] = pqJoinThrottled(&f, parent, 101 + i);
-    twfRequire(pqPauses == 3, "release fixture missed inherited source pressure");
-    pqDetachOnly               = detach_only;
-    pqSource(&f)->pqResumeSlot = pqKillLaterWaiters;
+    pqDetachOnly = detach_only;
+    pqWaitForProduction(f.child_l, pqKillLaterWaiters);
+    for (unsigned i = 0; i < 2; ++i)
+        pqWaitForProduction(pqReleaseVictims[i], pqKillLaterWaiters);
     pqReleaseParent(&f);
-    twfRequire(pqResumes == 1 && parent->children_count == 1 && parent->parent_state->local_holds.count == 0 &&
-                   bufferqueueGetCharge(&pqOutput(&f)->pending) == 0,
+    twfRequire(pqRetries == 1 && parent->children_count == 1 && parent->parent_state->local_holds.count == 0 &&
+                   muxOutputCharge(pqOutput(&f)) == 0,
                "sibling removal left registry, buffer, or callback ownership");
 #ifdef MUX_OUTPUT_CLIENT
     if (detach_only)
@@ -830,10 +792,9 @@ static void caseWriterSiblingDeath(bool detach_only)
 }
 
 static bool pqWriterKillsParent;
-static void pqWriterDestructivePause(tunnel_t *t, line_t *l)
+static void pqRetireHeldWriter(tunnel_t *t, line_t *l)
 {
-    discard t;
-    ++pqPauses;
+    twfRequire(t == pqSource(pqFixture) && pqHeld(l), "the writer lost its pressure before retirement");
     if (pqWriterKillsParent)
     {
         pqRequestParentLoss(pqFixture);
@@ -846,19 +807,20 @@ static void pqWriterDestructivePause(tunnel_t *t, line_t *l)
     pqFixture->child_l = NULL;
 }
 
-static void caseWriterPauseDeath(bool parent_death)
+static void caseHeldWriterDeath(bool parent_death)
 {
-    twfSetCase("non-opening writer Pause can destroy writer or parent before submission returns");
+    twfSetCase("a held writer can retire itself or its parent before the FIFO drains");
     pq_fixture_t f;
     pqSetup(&f);
     pqWatermarks(&f, 1, 0);
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
     pqWriterKillsParent       = parent_death;
-    pqSource(&f)->pqPauseSlot = pqWriterDestructivePause;
+    pqSource(&f)->fnEstD      = pqRetireHeldWriter;
     pqParentPause(&f);
     /* Teardown verifies the final observer reference on each allocation. */
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
-    twfRequire(pqPauses == 1 && f.child_l == NULL, "destructive writer callback was lost or repeated");
+    tunnelDownstreamEst(pqSource(&f), f.child_l);
+    twfRequire(f.child_l == NULL, "destructive writer callback was lost");
     if (! parent_death)
     {
         pq_state_t *parent = lineGetState(f.parent_l, f.mux);
@@ -871,11 +833,10 @@ static void caseWriterPauseDeath(bool parent_death)
 
 static void pqLowWaterRefill(tunnel_t *t, line_t *l)
 {
-    discard t;
-    ++pqResumes;
-    twfRequire(pqDeliveries == (pqResumes == 1 ? 2U : 3U),
+    pqReady(t, l);
+    twfRequire(pqDeliveries == (pqRetries == 1 ? 2U : 3U),
                "release continued above low water or waited for a nonexistent event");
-    if (pqResumes == 1)
+    if (pqRetries == 1)
         pqSend(pqFixture->mux, l, makePatternPayload(pqFixture, 5));
 }
 
@@ -889,12 +850,11 @@ static void caseWriterRefillAboveLowWater(void)
     pqParentPause(&f);
     for (unsigned i = 1; i <= 4; ++i)
         pqSend(f.mux, f.child_l, makePatternPayload(&f, i));
-    discard pqJoinThrottled(&f, parent, 101);
-    discard pqJoinThrottled(&f, parent, 102);
-    twfRequire(pqPauses == 3, "refill fixture did not establish three holds");
-    pqSource(&f)->pqResumeSlot = pqLowWaterRefill;
+    pqWaitForProduction(f.child_l, pqLowWaterRefill);
+    pqWaitForProduction(pqJoinThrottled(&f, parent, 101), pqLowWaterRefill);
+    pqWaitForProduction(pqJoinThrottled(&f, parent, 102), pqLowWaterRefill);
     pqReleaseParent(&f);
-    twfRequire(pqResumes == 3 && pqDeliveries == 5 && parent->parent_state->local_holds.count == 0,
+    twfRequire(pqRetries == 3 && pqDeliveries == 5 && parent->parent_state->local_holds.count == 0,
                "local release lost a waiter after a refill");
     frame_view_t frames[6];
     unsigned     count = parseFrames(f.capture, f.trace.capture_len, frames, 6);
@@ -930,7 +890,7 @@ static void caseParentGate(bool resume_in_pause)
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t *ts                  = tunnelGetState(f.mux);
-    const size_t charge              = pooledBufferCharge(f.env.pool, false);
+    const size_t charge                      = (pooledBufferCharge(f.env.pool, false) + tunnelQueuedEventSize());
     ts->limits.parent_write_pause_threshold  = (uint32_t) (2 * charge);
     ts->limits.parent_write_resume_threshold = 0;
     ts->limits.parent_write_limit            = (uint32_t) (4 * charge);
@@ -938,83 +898,100 @@ static void caseParentGate(bool resume_in_pause)
     line_t     *sibling                      = pqSibling(&f, parent, 101);
     pqParentPause(&f);
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
-    twfRequire(! pqPauses && bufferqueueGetCharge(&pqOutput(&f)->pending) == charge &&
-                   ! pqOutput(&f)->sources_throttled,
+    twfRequire(! pqHeld(f.child_l) && muxOutputCharge(pqOutput(&f)) == charge && ! pqOutput(&f)->sources_throttled,
                "below high water unexpectedly held a writer");
-    pqResumeInPause = resume_in_pause;
     pqSend(f.mux, sibling, makePatternPayload(&f, 1));
     muxTestSettle();
-    twfRequire(pqPauses == 1, "exact high water missed the crossing writer or paused an earlier writer");
-    if (! resume_in_pause)
+    twfRequire(pqHeld(sibling) && ! pqHeld(f.child_l),
+               "exact high water missed the crossing writer or paused an earlier writer");
+    pqWaitForProduction(sibling, pqReady);
+    if (resume_in_pause)
+        pqReleaseParent(&f);
+    else
     {
-        twfRequire(tunnelInputBlocked(f.mux, sibling, ! kReceiveUp) &&
-                       ! tunnelInputBlocked(f.mux, f.child_l, ! kReceiveUp),
+        twfRequire(tunnelInputHeld(f.mux, sibling, ! kReceiveUp) && ! tunnelInputHeld(f.mux, f.child_l, ! kReceiveUp),
                    "the shared threshold held the wrong source");
         pqSend(f.mux, f.child_l, makePatternPayload(&f, 2));
-        twfRequire(pqPauses == 2 && linePayloadParked(f.child_l, ! kReceiveUp) &&
-                       bufferqueueGetCharge(&pqOutput(&f)->pending) == 2 * charge,
+        twfRequire(pqHeld(f.child_l) && pqHeld(sibling) && linePayloadParked(f.child_l, ! kReceiveUp) &&
+                       muxOutputCharge(pqOutput(&f)) == 2 * charge,
                    "an earlier writer bypassed the closed gate or lost its next write");
         pqParentPause(&f);
         twfRequire(muxSendControlFrame(f.mux, f.parent_l, parent, f.child_l, 91, kMuxFlagPong),
                    "a writer gate blocked independent control input");
-        twfRequire(pqPauses == 2, "additional retained output repeated Pause");
+        pqWaitForProduction(f.child_l, pqReady);
         pqPauseAt = 3;
         pqReleaseParent(&f);
-        twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) == 0 && pqOutput(&f)->sources_throttled &&
-                       pqResumes == 0,
+        twfRequire(muxOutputCharge(pqOutput(&f)) == 0 && pqOutput(&f)->sources_throttled && pqRetries == 0,
                    "empty but paused transport released sources");
         pqReleaseParent(&f);
     }
-    twfRequire(pqResumes == (resume_in_pause ? 1U : 2U) && pqDeliveries == (resume_in_pause ? 2U : 4U) &&
+    twfRequire(pqRetries == (resume_in_pause ? 1U : 2U) && pqDeliveries == (resume_in_pause ? 2U : 4U) &&
                    ! pqOutput(&f)->sources_throttled && ! lineQueuedPayloadCount(f.child_l, ! kReceiveUp) &&
-                   ! bufferqueueGetCharge(&pqOutput(&f)->pending),
+                   ! muxOutputCharge(pqOutput(&f)),
                "gate failed to settle after Resume");
     fixtureTeardown(&f);
 }
 
+static void pqRefillParent(tunnel_t *source, line_t *line)
+{
+    pqReady(source, line);
+    if (pqRetries == 1)
+    {
+        pqParentPause(pqFixture);
+        pqSend(pqFixture->mux, line, makePatternPayload(pqFixture, 1));
+    }
+}
+
 static void caseParentGateMutation(void)
 {
-    twfSetCase("pressure callbacks survive sibling deletion, renewed pressure and peer holds");
+    twfSetCase("requested retries survive sibling deletion, renewed pressure and peer holds");
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t *ts                  = tunnelGetState(f.mux);
-    const size_t charge              = pooledBufferCharge(f.env.pool, false);
+    const size_t charge                      = (pooledBufferCharge(f.env.pool, false) + tunnelQueuedEventSize());
     ts->limits.parent_write_pause_threshold  = (uint32_t) charge;
     ts->limits.parent_write_resume_threshold = 0;
     ts->limits.parent_write_limit            = (uint32_t) (4 * charge);
     pq_state_t *parent               = lineGetState(f.parent_l, f.mux);
-    line_t     *victim               = pqSibling(&f, parent, 100);
-    pqRemoveOnPause                          = victim;
+    line_t     *victim                       = pqSibling(&f, parent, 100);
     pqParentPause(&f);
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
     muxTestSettle();
-    twfRequire(pqPauses == 1 && parent->children_count == 1, "writer Pause did not retire the sibling cleanly");
-    discard pqJoinThrottled(&f, parent, 101);
-    twfRequire(pqPauses == 2, "new sibling missed the active gate");
-    pqReblockOnResume = true;
+    twfRequire(pqHeld(f.child_l) && ! pqHeld(victim), "writer hold leaked to its idle sibling");
+    pqFinish(f.mux, victim);
+    twfRequire(parent->children_count == 1, "sibling did not retire cleanly during pressure");
+    pqWaitForProduction(f.child_l, pqRefillParent);
+    pqWaitForProduction(pqJoinThrottled(&f, parent, 101), pqRefillParent);
     pqReleaseParent(&f);
-    twfRequire(pqResumes == 1 && pqOutput(&f)->sources_throttled, "obsolete Resume pass released another source");
+    twfRequire(pqRetries == 1 && pqOutput(&f)->sources_throttled, "obsolete release pass woke another source");
+    pqWaitForProduction(f.child_l, pqRefillParent);
     pqReleaseParent(&f);
-    twfRequire(! pqOutput(&f)->sources_throttled && pqResumes == 3, "new gate did not release exactly once");
+    twfRequire(! pqOutput(&f)->sources_throttled && pqRetries == 3, "new gate did not release exactly once");
     pq_state_t *child = lineGetState(f.child_l, f.mux);
     pqParentPause(&f);
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
+    pqWaitForProduction(f.child_l, pqRefillParent);
     muxReactivePeerPressure(child, true);
     muxReactivePeerPressure(child, false);
-    twfRequire(child->child_flow.parent_write_paused && pqResumes == 3, "peer Resume bypassed local gate");
+    twfRequire(child->child_flow.parent_write_paused && pqRetries == 3, "peer Resume bypassed local gate");
     muxReactivePeerPressure(child, true);
     pqReleaseParent(&f);
-    twfRequire(child->child_flow.peer_flow_paused && ! child->child_flow.parent_write_paused && pqResumes == 3,
+    twfRequire(child->child_flow.peer_flow_paused && ! child->child_flow.parent_write_paused && pqRetries == 3,
                "local release erased peer pressure");
     muxReactivePeerPressure(child, false);
-    twfRequire(pqResumes == 4, "clearing both holds did not release the source once");
+    twfRequire(pqRetries == 4, "clearing both holds did not release the source once");
     fixtureTeardown(&f);
 }
 
 static sbuf_t *pqChargedBuffer(size_t charge)
 {
-    const size_t overhead = sizeof(sbuf_t) + kSbufAllocationAlignment + 64;
-    sbuf_t      *buf      = twfTrackAcquired(sbufCreateWithPadding((uint32_t) (charge - overhead), 64));
+    // Padding and the WW record together span whole cache lines.
+    const size_t padding =
+        kCpuLineCacheSize - (sizeof(sbuf_t) + kSbufAllocationAlignment + tunnelQueuedEventSize()) % kCpuLineCacheSize;
+    const size_t overhead = sizeof(sbuf_t) + kSbufAllocationAlignment + padding;
+    twfRequire(charge > overhead + tunnelQueuedEventSize(), "fixture allocation cannot include its WW record");
+    charge -= tunnelQueuedEventSize();
+    sbuf_t *buf = twfTrackAcquired(sbufCreateWithPadding((uint32_t) (charge - overhead), padding));
     twfRequire(sbufGetAllocationCharge(buf) == charge, "test charge geometry is not exact");
     sbufSetLength(buf, 1);
     sbufWriteUI8(buf, 17);
@@ -1039,11 +1016,12 @@ static void caseParentHardLimit(bool defaults, bool shutdown)
     pq_state_t *parent  = lineGetState(f.parent_l, f.mux);
     line_t     *sibling = pqSibling(&f, parent, 100);
     pqSend(f.mux, f.child_l, pqChargedBuffer(threshold - 256));
-    twfRequire(! pqPauses && ! pqOutput(&f)->sources_throttled, "below threshold writer changed aggregate gate");
+    twfRequire(! pqHeld(f.child_l) && ! pqOutput(&f)->sources_throttled,
+               "below threshold writer changed aggregate gate");
     pqSend(f.mux, sibling, pqChargedBuffer(limit - threshold + 256));
     muxTestSettle();
-    twfRequire(pqPauses == 1 && pqOutput(&f)->sources_throttled && tunnelInputBlocked(f.mux, sibling, ! kReceiveUp) &&
-                   bufferqueueGetCharge(&pqOutput(&f)->pending) == limit && ! pqDeliveries,
+    twfRequire(pqHeld(sibling) && pqOutput(&f)->sources_throttled && tunnelInputHeld(f.mux, sibling, ! kReceiveUp) &&
+                   muxOutputCharge(pqOutput(&f)) == limit && ! pqDeliveries,
                "an independent eligible writer could not reach the exact hard limit");
     lineRef(f.parent_l);
     lineRef(f.child_l);
@@ -1059,7 +1037,7 @@ static void caseParentHardLimit(bool defaults, bool shutdown)
     else
     {
 #ifdef MUX_OUTPUT_CLIENT
-        pqChildPause(f.mux, f.child_l);
+        tunnelHoldPressure(pqSource(&f), f.child_l, kReceiveUp);
 #else
         parent->parent_state->keepalive = true;
         pqReceive(f.mux, f.parent_l, muxControlFrame(f.mux, f.parent_l, 99, kMuxFlagPing, false));
@@ -1290,16 +1268,15 @@ static void caseParentWriteConfiguration(void)
                 pqInstallHooks(&parsed);
                 pqParentPause(&parsed);
                 pqSend(mux, parsed.child_l, pqChargedBuffer(8192));
-                twfRequire(pqPauses == 1 && bufferqueueGetCharge(&pqOutput(&parsed)->pending) == 8192,
+                twfRequire(pqHeld(parsed.child_l) && muxOutputCharge(pqOutput(&parsed)) == 8192,
                            "runtime ignored parsed threshold");
                 pqReleaseParent(&parsed);
                 pqParentPause(&parsed);
                 pqSend(mux, parsed.child_l, pqChargedBuffer(16384));
-                twfRequire(bufferqueueGetCharge(&pqOutput(&parsed)->pending) == 16384,
-                           "runtime rejected parsed hard-limit equality");
+                twfRequire(muxOutputCharge(pqOutput(&parsed)) == 16384, "runtime rejected parsed hard-limit equality");
                 lineRef(parsed.parent_l);
                 lineRef(parsed.child_l);
-                pqChildPause(mux, parsed.child_l);
+                tunnelHoldPressure(pqSource(&parsed), parsed.child_l, kReceiveUp);
                 muxTestSettle();
                 twfRequireLineStateZeroed(parsed.parent_l, mux, "runtime ignored parsed hard limit");
                 twfRequireLineStateZeroed(parsed.child_l, mux, "parsed hard-limit cleanup retained child");
@@ -1428,7 +1405,7 @@ static void caseParentQueuedChildClose(bool with_data)
     lineUnref(f.child_l);
 #endif
     pqReleaseParent(&f);
-    twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) == 0, "drain leaked output charge");
+    twfRequire(muxOutputCharge(pqOutput(&f)) == 0, "drain leaked output charge");
     frame_view_t frames[4];
     unsigned     count = parseFrames(f.capture, f.trace.capture_len, frames, 4);
 #ifdef MUX_OUTPUT_CLIENT
@@ -1475,7 +1452,6 @@ static void caseChildCloseRefusalDefersSibling(bool sibling_closes)
     pqClosingSibling        = sibling;
     pqOriginalCloseReturned = false;
 #ifdef MUX_OUTPUT_CLIENT
-    tunnelNextUpstreamResume(f.prev, sibling);
     f.prev->fnFinishD = pqFinishSiblingAfterClose;
 #else
     f.next->fnFinishU = pqFinishSiblingAfterClose;
@@ -1493,7 +1469,7 @@ static void caseChildCloseRefusalDefersSibling(bool sibling_closes)
     pqSend(f.mux, f.child_l, pqChargedBuffer(8192));
     muxTestSettle();
     twfRequire(((pq_state_t *) lineGetState(f.child_l, f.mux))->open_frame_submitted &&
-                   bufferqueueGetCharge(&pqOutput(&f)->pending) == 8192,
+                   muxOutputCharge(pqOutput(&f)) == 8192,
                "the accepted Data did not fill the parent");
     wloopEnterOperation();
     pqFinish(f.mux, f.child_l);
@@ -1525,38 +1501,97 @@ static void caseChildCloseRefusalDefersSibling(bool sibling_closes)
     fixtureTeardown(&f);
 }
 
-static void caseParentAdmissionArithmeticAndDirect(void)
+static void caseParentAdmissionArithmetic(void)
 {
-    twfSetCase("retention arithmetic rejects overflow while writable direct output has no retention bound");
+    twfSetCase("a writable parent still accounts for every frame and its WW record");
+    const size_t record = tunnelQueuedEventSize();
+    twfRequire(! muxOutputFits(SIZE_MAX - 4, 5, 1, record, SIZE_MAX) &&
+                   ! muxOutputFits(0, 0, SIZE_MAX, record, SIZE_MAX) &&
+                   muxOutputFits(0, 8192, 2, record, 8192 + 2 * record) &&
+                   ! muxOutputFits(0, 8192, 2, record, 8192 + 2 * record - 1),
+               "carrier charge arithmetic lost a record or wrapped");
     pq_fixture_t f;
     pqSetup(&f);
-    pq_tstate_t *ts                  = tunnelGetState(f.mux);
+    pq_tstate_t *ts                          = tunnelGetState(f.mux);
     ts->limits.parent_write_pause_threshold  = 1;
     ts->limits.parent_write_resume_threshold = 0;
-    ts->limits.parent_write_limit            = 2;
-    pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
-    pq_state_t *child = lineGetState(f.child_l, f.mux);
-    twfRequire(pqDeliveries == 1 && pqOutput(&f)->pending.q.cbuf == NULL && ! frameQueued(child->l),
-               "direct path allocated a queue or applied the retention limit");
-    mux_parent_output_t output = {0};
-    bufferqueueInitEmpty(&output.pending);
-    // Inject an unrepresentable sum without allocating SIZE_MAX bytes.
-    output.pending.total_charge = SIZE_MAX - 4;
-    sbuf_t *buf      = makePatternPayload(&f, 0);
-    sbuf_t *original = buf;
-    twfRequire(! muxParentOutputEnqueue(&output, &buf, SIZE_MAX) && original == buf &&
-                   bufferqueueGetEntryCount(&output.pending) == 0,
-               "overflowing admission changed ownership");
-    output.pending.total_charge = 0;
-    lineReuseBuffer(f.parent_l, buf);
-    bufferqueueDestroy(&output.pending);
+    ts->limits.parent_write_limit            = 8192;
+    pqSend(f.mux, f.child_l, pqChargedBuffer(8192));
+    muxTestSettle();
+    twfRequire(pqDeliveries == 1 && ! muxOutputCount(pqOutput(&f)), "exact-fit writable admission did not drain");
+    ts->limits.parent_write_limit = 8191;
+    pqSend(f.mux, f.child_l, pqChargedBuffer(8192));
+    muxTestSettle();
+    twfRequire(pqDeliveries == 1 && ! lineIsAlive(f.parent_l) && f.parent_l->aborting,
+               "a writable carrier accepted an established oversized frame");
     fixtureTeardown(&f);
 }
 
-static void pqPauseSiblingAfterClose(tunnel_t *t, line_t *l)
+/* A larger allocation at the next carrier hop must still fit the
+ * very same direction. Keep the application bytes identical. */
+static void pqExpandCarrier(tunnel_t *relay, line_t *line, sbuf_t *buf)
 {
-    twfRequire(l == pqClosingSibling, "parent high water paused the wrong child during Close");
-    pqSourcePause(t, l);
+    sbuf_t *expanded = pqChargedBuffer(8192);
+    sbufSetLength(expanded, sbufGetLength(buf));
+    sbufWriteBuf(expanded, buf, sbufGetLength(buf));
+    lineReuseBuffer(line, buf);
+    if (kReceiveUp)
+        tunnelPrevDownstreamPayload(relay, line, expanded);
+    else
+        tunnelNextUpstreamPayload(relay, line, expanded);
+}
+
+static void caseCarrierExpansion(bool shortage)
+{
+    twfSetCase("a transformed carrier frame shares its hard bound and reservation through final delivery");
+    pq_fixture_t f;
+    pqSetup(&f);
+    // Construct a second carrier after configuring the exact production
+    // limits. The original, unmetered carrier is no longer needed.
+    tunnelFailLine(f.mux, f.parent_l);
+    muxTestSettle();
+    pq_tstate_t   *ts                        = tunnelGetState(f.mux);
+    const uint32_t limit                     = 8192 - shortage;
+    ts->limits.parent_write_limit            = limit;
+    ts->limits.parent_write_pause_threshold  = 4096;
+    ts->limits.parent_write_resume_threshold = 1024;
+    mux_memory_budget_t *budget              = &ts->memory_budget;
+    const uint64_t       reservation         = (uint64_t) ts->limits.parent_buffer_limit + limit;
+    muxMemoryBudgetInit(budget, reservation, ts->limits.parent_buffer_limit, limit);
+    twfRequire(muxMemoryReserveParent(budget, NULL), "could not reserve the expansion carrier");
+    f.parent_l                      = frameParent(&f);
+    f.child_l                       = frameChild(&f, f.parent_l, kTestChildCid, true);
+    f.relay->pqPayloadSlot          = pqExpandCarrier;
+    pqParentSink(&f)->pqPayloadSlot = pqCapture;
+    twf_payload_gate_t gate         = {0};
+    twfParkPayload(&gate, pqParentSink(&f), f.parent_l, ! kReceiveUp);
+    pqSend(f.mux, f.child_l, pqChargedBuffer(512));
+    muxTestSettle();
+    if (shortage)
+    {
+        twfRequire(! lineIsAlive(f.parent_l) && f.parent_l->aborting && ! f.trace.capture_len,
+                   "a later hop exceeded the hard carrier charge");
+    }
+    else
+    {
+        twfRequire(muxOutputCharge(pqOutput(&f)) == limit && pqOutput(&f)->sources_throttled &&
+                       ! tunnelReceiverPayloadPending(f.mux, f.parent_l, ! kReceiveUp) &&
+                       tunnelReceiverPayloadPending(pqParentSink(&f), f.parent_l, ! kReceiveUp) &&
+                       atomicLoadU64Relaxed(&budget->used) == reservation,
+                   "the transformed record escaped charge or failed to close admission");
+        tunnelCloseFrom(f.mux, f.parent_l);
+        muxTestSettle();
+        twfRequire(! lineTunnelIsAttached(f.parent_l, f.mux) && lineIsAlive(f.parent_l) &&
+                       atomicLoadU64Relaxed(&budget->used) == limit,
+                   "retiring Mux released the surviving carrier reservation");
+        twfReleasePayload(&gate);
+        muxTestSettle();
+        twfRequire(! lineIsAlive(f.parent_l) && ! f.parent_l->aborting && f.trace.capture_len == kMuxFrameLength + 1 &&
+                       f.capture[kMuxFrameLength] == 17,
+                   "final handoff lost the transformed frame or finish");
+    }
+    twfRequire(! atomicLoadU64Relaxed(&budget->used), "carrier settlement left a node reservation");
+    fixtureTeardown(&f);
 }
 
 /* The framing fixtures build an empty parent directly, bypassing selection
@@ -1592,22 +1627,20 @@ static void caseQueueLimitCloseCannotReenterChild(bool node_budget)
     if (node_budget)
         pqBudgetFixtureParent(&f, 1);
     child->open_frame_submitted = true;
-    line_t *sibling    = pqSibling(&f, parent, 100);
-    pqClosingSibling          = sibling;
-    pqSource(&f)->pqPauseSlot = pqPauseSiblingAfterClose;
+    line_t *sibling             = pqSibling(&f, parent, 100);
     pqParentPause(&f);
     lineRef(f.child_l);
     wloopEnterOperation();
-    twfRequire(! queueDecoded(child, makePatternPayload(&f, 1)) && f.child_l->aborting && ! pqPauses,
-               "queue-limit rejection nested a surviving child's callback");
+    twfRequire(! queueDecoded(child, makePatternPayload(&f, 1)) && f.child_l->aborting && ! pqHeld(sibling),
+               "queue-limit rejection held a surviving child");
     wloopLeaveOperation(f.env.loop);
     muxTestSettle();
     twfRequireLineStateZeroed(f.child_l, f.mux, "queue-limit victim state survived Close");
-    twfRequire(! pqPauses && pqOutput(&f)->sources_throttled && ! tunnelInputBlocked(f.mux, sibling, ! kReceiveUp),
+    twfRequire(! pqHeld(sibling) && pqOutput(&f)->sources_throttled && ! tunnelInputHeld(f.mux, sibling, ! kReceiveUp),
                "a required Close paused an idle sibling or left the writer open");
     pqSend(f.mux, sibling, pqChargedBuffer(512));
     muxTestSettle();
-    twfRequire(pqPauses == 1 && linePayloadParked(sibling, ! kReceiveUp),
+    twfRequire(pqHeld(sibling) && linePayloadParked(sibling, ! kReceiveUp),
                "the sibling's first write did not wait behind Close");
 #ifndef MUX_OUTPUT_CLIENT
     lineUnref(f.child_l);
@@ -1615,8 +1648,9 @@ static void caseQueueLimitCloseCannotReenterChild(bool node_budget)
 #else
     lineUnref(f.child_l);
 #endif
+    pqWaitForProduction(sibling, pqReady);
     pqReleaseParent(&f);
-    twfRequire(pqResumes == 1, "parent low water did not release the deferred sibling Pause");
+    twfRequire(pqRetries == 1, "parent low water did not release the deferred sibling Pause");
     frame_view_t   frames[2];
     const unsigned count = parseFrames(f.capture, f.trace.capture_len, frames, 2);
     twfRequire(count == 2 && frames[0].flags == kMuxFlagClose && frames[0].cid == kTestChildCid &&
@@ -1627,7 +1661,7 @@ static void caseQueueLimitCloseCannotReenterChild(bool node_budget)
 }
 
 /* The prefix elicits a reply that fills the paused writer. Its producer
- * closes on Pause while the rest of the inbound DATA is still missing. */
+ * closes while the writer is held and the rest of the DATA is missing. */
 static void pqReplyOnReceive(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
 #ifdef MUX_OUTPUT_CLIENT
@@ -1659,9 +1693,7 @@ static void caseChildCloseKeepsParentParsing(void)
     discard child;
     f.next->fnPayloadU = pqReplyOnReceive;
 #endif
-    line_t *sibling                                       = pqSibling(&f, parent, 100);
-    ((pq_state_t *) lineGetState(sibling, f.mux))->paused = false;
-    pqCloseSelfOnPause                                    = true;
+    line_t *sibling = pqSibling(&f, parent, 100);
     pqParentPause(&f);
     lineRef(f.child_l);
 
@@ -1670,7 +1702,10 @@ static void caseChildCloseKeepsParentParsing(void)
     sbufGetMutablePtr(prefix)[kMuxFrameLength] = 17;
     pqReceive(f.mux, f.parent_l, prefix);
     muxTestSettle();
-    twfRequire(pqChildDeliveries(&f) == 1 && pqPauses == 1 && ! lineIsAlive(f.child_l),
+    twfRequire(pqHeld(f.child_l), "the reply failed to hold its source");
+    pqFinish(f.mux, f.child_l);
+    muxTestSettle();
+    twfRequire(pqChildDeliveries(&f) == 1 && ! lineIsAlive(f.child_l),
                "child did not close after receiving the available prefix");
     sbuf_t  *suffix = makePatternPayload(&f, 2 + kMuxFrameLength + 1);
     uint8_t *data   = sbufGetMutablePtr(suffix);
@@ -1680,7 +1715,7 @@ static void caseChildCloseKeepsParentParsing(void)
     data[2 + kMuxFrameLength] = 34;
     pqReceive(f.mux, f.parent_l, suffix);
 
-    twfRequire(lineIsAlive(f.parent_l) && ! lineIsAlive(f.child_l), "Pause did not close only its child");
+    twfRequire(lineIsAlive(f.parent_l) && ! lineIsAlive(f.child_l), "retiring the held child also closed its parent");
     twfRequire(splicestreamLength(parent->parent_state->read_stream) == 0, "complete sibling frame remained stranded");
     twfRequire(pqChildDeliveries(&f) == 2 && f.trace.capture_len == 2 && f.capture[0] == 17 && f.capture[1] == 34,
                "sibling payload was not delivered immediately and intact");
@@ -1689,8 +1724,7 @@ static void caseChildCloseKeepsParentParsing(void)
 
     pqDispatchDeferredWork(&f);
     lineUnref(f.child_l);
-    f.child_l          = sibling;
-    pqCloseSelfOnPause = false;
+    f.child_l = sibling;
     fixtureTeardown(&f);
 }
 
@@ -1890,7 +1924,7 @@ static void caseSpliceManyIncompleteFragments(bool splice_input, bool complete, 
     pq_state_t *parent            = lineGetState(f.parent_l, f.mux);
     pq_state_t *child             = lineGetState(f.child_l, f.mux);
     if (paused_child)
-        frameBlock(&f, f.child_l);
+        tunnelHoldInput(pqSource(&f), f.child_l, kReceiveUp);
     const uint32_t payload_length = 160;
     sbuf_t        *header         = bufferpoolGetSmallBuffer(f.env.pool);
     sbufSetLength(header, kMuxFrameLength);
@@ -1923,7 +1957,8 @@ static void caseSpliceManyIncompleteFragments(bool splice_input, bool complete, 
                    "streaming fragments lost aggregate queue accounting");
     }
     if (paused_child)
-        pqUnblockDecodedChild(&f);
+        tunnelReleaseInput(pqSource(&f), f.child_l, kReceiveUp);
+    muxTestSettle();
     twfRequire(pqDeliveredChildBytes == received && frameCost(child->l).charge == 0 &&
                    muxChildQueueUsage(parent->parent_state).charge == 0 &&
                    splicestreamBodyBytes(parent->parent_state->read_stream) == 0,
@@ -1980,7 +2015,7 @@ static void casePausedSplitFramesRetainWholeEntries(bool splice_input)
     pq_state_t  *child     = lineGetState(f.child_l, f.mux);
     const size_t payload   = (size_t) kSplitFrames * kMuxMaxDataFrameLength;
     setReceiveLimits(parent, &ts->limits, (uint32_t) (2U * payload), ts->limits.parent_buffer_limit);
-    frameBlock(&f, f.child_l);
+    tunnelHoldInput(pqSource(&f), f.child_l, kReceiveUp);
     pqExpectedChildLength  = (uint32_t) payload + kMuxMaxDataFrameLength;
     pqExpectSpliceChild    = -1;
     pqExpectedPipe         = -1;
@@ -2026,7 +2061,8 @@ static void casePausedSplitFramesRetainWholeEntries(bool splice_input)
                "the incomplete frame left the parser for the paused child");
 
     // Resume drains the retained frames, then the kept body, in stream order.
-    pqUnblockDecodedChild(&f);
+    tunnelReleaseInput(pqSource(&f), f.child_l, kReceiveUp);
+    muxTestSettle();
     twfRequire(pqDeliveredChildBytes == payload + kSplitKept && frameCost(child->l).charge == 0 &&
                    splicestreamBodyBytes(parent->parent_state->read_stream) == 0,
                "Resume did not deliver the retained frames and the kept body");
@@ -2092,16 +2128,14 @@ static void caseSpliceParentOutput(bool paused)
     pqExpectedPipe      = sbufSpliceMetadata(input).pipefd[0];
     pqParentPipeFDs[0]  = pqExpectedPipe;
     pqParentPipeFDCount = 1;
+    const size_t cost   = sbufGetQueueCharge(input) + tunnelQueuedEventSize();
     pqSend(f.mux, f.child_l, input);
     if (paused)
     {
-        const sbuf_t *retained = bufferqueueFront(&pqOutput(&f)->pending);
-        twfRequire(retained == input && (retained->flags & kSbufFlagSplice) != 0 && pqDeliveries == 0,
+        twfRequire(muxOutputCount(pqOutput(&f)) == 1 && pqDeliveries == 0,
                    "parent failed to retain its original pipe or wrote through Pause");
-        const size_t cost = sbufGetQueueCharge(retained);
-        requireEqualCharge(bufferqueueGetCharge(&pqOutput(&f)->pending),
-                           cost,
-                           "parent splice output omitted logical capacity from queue charge");
+        requireEqualCharge(
+            muxOutputCharge(pqOutput(&f)), cost, "parent splice output omitted logical capacity from queue charge");
         twfRequire(pqMaterializedBodyBytes == 0, "paused parent materialized its body");
         int available = -1;
         twfRequire(ioctl(pqExpectedPipe, FIONREAD, &available) == 0 && available == 32,
@@ -2119,11 +2153,11 @@ static void caseSpliceParentOutput(bool paused)
                    "second queued parent body was consumed before Resume");
         pqPauseAt = 1;
         pqReleaseParent(&f);
-        twfRequire(pqDeliveries == 1 && bufferqueueGetCharge(&pqOutput(&f)->pending) != 0,
+        twfRequire(pqDeliveries == 1 && muxOutputCharge(pqOutput(&f)) != 0,
                    "Pause during pipe drain lost residual ownership or allowed another Payload");
         pqPauseAt = 0;
         pqReleaseParent(&f);
-        twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) == 0 && pqSpliceParentDeliveries == 2,
+        twfRequire(muxOutputCharge(pqOutput(&f)) == 0 && pqSpliceParentDeliveries == 2,
                    "queued output did not drain and settle its retained pipes");
     }
     else
@@ -2146,9 +2180,9 @@ static void caseSpliceParentOutput(bool paused)
     fixtureTeardown(&f);
 }
 
-static void caseSpliceDirectOnlyCancellation(void)
+static void caseSpliceWaitingCancellation(void)
 {
-    twfSetCase("canceling a direct-only writer consumes its pipe once without a carrier write");
+    twfSetCase("canceling a capacity waiter consumes its pipe once without a carrier write");
     pq_fixture_t f;
     pqSetup(&f);
     pqSetSpliceSinks(&f);
@@ -2157,15 +2191,16 @@ static void caseSpliceDirectOnlyCancellation(void)
     const int    fd                          = sbufSpliceMetadata(input).pipefd[0];
     const size_t cost                        = sbufGetQueueCharge(input);
     pq_tstate_t *ts                          = tunnelGetState(f.mux);
-    ts->limits.parent_write_limit            = (uint32_t) cost - 1;
-    ts->limits.parent_write_pause_threshold  = 1;
+    ts->limits.parent_write_limit            = (uint32_t) (cost + tunnelQueuedEventSize() + 511);
+    ts->limits.parent_write_pause_threshold  = 513;
+    pqSend(f.mux, f.child_l, pqChargedBuffer(512));
     ts->limits.parent_write_resume_threshold = 0;
     pqSend(f.mux, f.child_l, input);
     int available = -1;
     twfRequire(! pqDeliveries && linePayloadParked(f.child_l, ! kReceiveUp) &&
                    lineQueuedCost(f.child_l, ! kReceiveUp).charge == cost + tunnelQueuedEventSize() &&
                    ioctl(fd, FIONREAD, &available) == 0 && available == 32,
-               "a direct-only writer lost the deferred pipe");
+               "a capacity waiter lost the deferred pipe");
     tunnelFailLine(f.mux, f.parent_l);
     muxTestSettle();
     twfRequire(! lineIsAlive(f.child_l) && ! lineIsAlive(f.parent_l) && ! pqDeliveries &&
@@ -2182,11 +2217,9 @@ static void caseSpliceDirectOnlyCancellation(void)
 
 static void pqAccountingChildSink(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    const size_t remaining = l->close_deadline_ms ? tunnelQueuedEventSize() : 0;
-    twfRequire(frameCost(l).charge == remaining && ! frameQueued(l),
-               "popped child charge was not released before callback");
+    twfRequire(! frameCost(l).charge && ! frameQueued(l), "popped child charge was not released before callback");
     const buffer_budget_cost_t usage = bufferbudgetGetUsage(l->directions[kReceiveUp].budget);
-    twfRequire(usage.bytes == 0 && usage.charge == remaining, "budget still charged a popped child payload");
+    twfRequire(! usage.bytes && ! usage.charge, "budget still charged a popped child payload");
     pqSpliceChildSink(t, l, buf);
 }
 
@@ -2236,10 +2269,10 @@ static void caseAccountedSpliceLifecycle(unsigned detach, bool discard_queue)
         f.parent_l = NULL;
 #endif
         pq_tstate_t *ts = tunnelGetState(f.mux);
-        const size_t charge = cost + tunnelQueuedEventSize();
-        twfRequire(! lineTunnelIsAttached(f.child_l, f.mux) && frameCost(f.child_l).charge == charge &&
-                       bufferbudgetGetUsage(&ts->worker_states[0].reactive.detached).charge == charge,
-                   "detachment released or duplicated the pending pipe and Finish charges");
+        twfRequire(! lineTunnelIsAttached(f.child_l, f.mux) && f.child_l->backlog_count == 2 &&
+                       frameCost(f.child_l).charge == cost &&
+                       bufferbudgetGetUsage(&ts->worker_states[0].reactive.detached).charge == cost,
+                   "detachment released the pending pipe or charged its following Finish");
     }
     int available = -1;
     twfRequire(ioctl(pqExpectedPipe, FIONREAD, &available) == 0 && available == 32 && pqSpliceChildDeliveries == 0,
@@ -2268,21 +2301,18 @@ static void caseAccountedSpliceLimitRefusal(void)
     twfSetCase("transactional parent charge refusal publishes no pipe cost and consumes no body");
     pq_fixture_t f;
     pqSetup(&f);
-    mux_parent_output_t output = {0};
-    bufferqueueInitEmpty(&output.pending);
 
     sbuf_t   *buf                    = pqSplicePattern(&f, 32);
     sbuf_t   *original               = buf;
     const int fd                     = sbufSpliceMetadata(buf).pipefd[0];
-    const size_t limit                  = sbufGetQueueCharge(buf) - 1;
-    twfRequire(! muxParentOutputEnqueue(&output, &buf, limit), "exceeded charge limit admitted a pipe");
+    const size_t limit                  = sbufGetQueueCharge(buf) + tunnelQueuedEventSize() - 1;
+    twfRequire(! muxOutputFits(0, sbufGetQueueCharge(buf), 1, tunnelQueuedEventSize(), limit),
+               "exceeded charge limit admitted a pipe");
     int available = -1;
-    twfRequire(buf == original && bufferqueueGetCharge(&output.pending) == 0 &&
-                   bufferqueueGetEntryCount(&output.pending) == 0 && ioctl(fd, FIONREAD, &available) == 0 &&
-                   available == 32,
+    twfRequire(buf == original && ! muxOutputCharge(pqOutput(&f)) && ! muxOutputCount(pqOutput(&f)) &&
+                   ioctl(fd, FIONREAD, &available) == 0 && available == 32,
                "failed parent admission changed candidate ownership, body, or resource counters");
     lineReuseBuffer(f.child_l, buf);
-    muxParentOutputDestroy(&output, f.env.pool);
     fixtureTeardown(&f);
 }
 #endif
@@ -2342,34 +2372,37 @@ static void caseMaximumFittingSplice(void)
 
 static void caseChildPauseWithoutQueuedData(void)
 {
-    twfSetCase("child Pause/Resume signals the peer immediately without queued data or duplicate controls");
+    twfSetCase("only lasting child pressure reaches the peer, even with no queued data");
     pq_fixture_t f;
     pqSetup(&f);
     pq_state_t *child = lineGetState(f.child_l, f.mux);
 #ifdef MUX_OUTPUT_CLIENT
     child->open_frame_submitted = true;
-    tunnelNextUpstreamPause(f.prev, f.child_l);
-    tunnelNextUpstreamPause(f.prev, f.child_l);
-#else
-    tunnelPrevDownstreamPause(f.next, f.child_l);
-    tunnelPrevDownstreamPause(f.next, f.child_l);
 #endif
+    // A hold and release in the same turn leave no wire history.
+    wloopEnterOperation();
+    tunnelHoldPressure(pqSource(&f), f.child_l, kReceiveUp);
+    twfRequire(tunnelConsumerPaused(f.mux, f.child_l, kReceiveUp) && ! pqDeliveries,
+               "a child hold was delayed or synchronously sent a control");
+    tunnelReleaseInput(pqSource(&f), f.child_l, kReceiveUp);
+    wloopLeaveOperation(f.env.loop);
+    muxTestSettle();
+    twfRequire(! tunnelConsumerPaused(f.mux, f.child_l, kReceiveUp) && ! child->flow_paused_sent && ! pqDeliveries,
+               "transient child pressure leaked onto the wire");
+
+    tunnelHoldPressure(pqSource(&f), f.child_l, kReceiveUp);
+    tunnelHoldPressure(pqSource(&f), f.child_l, kReceiveUp);
     frame_view_t frames[2];
-    twfRequire(child->paused && child->flow_paused_sent && frameQueued(child->l) == 0 &&
-                   parseFrames(f.capture, f.trace.capture_len, frames, 2) == 1 &&
+    twfRequire(tunnelConsumerPaused(f.mux, child->l, kReceiveUp) && child->flow_paused_sent &&
+                   frameQueued(child->l) == 0 && parseFrames(f.capture, f.trace.capture_len, frames, 2) == 1 &&
                    frames[0].flags == kMuxFlagFlowPause && frames[0].cid == kTestChildCid,
-               "child Pause waited for buffered data or sent duplicate FlowPause");
-#ifdef MUX_OUTPUT_CLIENT
-    tunnelNextUpstreamResume(f.prev, f.child_l);
-    tunnelNextUpstreamResume(f.prev, f.child_l);
-#else
-    tunnelPrevDownstreamResume(f.next, f.child_l);
-    tunnelPrevDownstreamResume(f.next, f.child_l);
-#endif
-    twfRequire(! child->paused && ! child->flow_paused_sent &&
+               "child hold waited for buffered data or sent duplicate FlowPause");
+    tunnelReleaseInput(pqSource(&f), f.child_l, kReceiveUp);
+    tunnelReleaseInput(pqSource(&f), f.child_l, kReceiveUp);
+    twfRequire(! tunnelConsumerPaused(f.mux, child->l, kReceiveUp) && ! child->flow_paused_sent &&
                    parseFrames(f.capture, f.trace.capture_len, frames, 2) == 2 &&
                    frames[1].flags == kMuxFlagFlowResume && frames[1].cid == kTestChildCid,
-               "child Resume lost or duplicated its matching FlowResume");
+               "child release lost or duplicated its matching FlowResume");
     fixtureTeardown(&f);
 }
 
@@ -2386,10 +2419,10 @@ static void pqOpeningPauseSink(tunnel_t *t, line_t *l, sbuf_t *buf)
     switch (pqOpeningPauseMode)
     {
     case 3:
-        tunnelNextUpstreamResume(pqFixture->prev, pqFixture->child_l);
+        tunnelReleaseInput(pqFixture->prev, pqFixture->child_l, false);
         break;
     case 4:
-        tunnelNextUpstreamPause(pqFixture->prev, pqFixture->child_l);
+        tunnelHoldPressure(pqFixture->prev, pqFixture->child_l, false);
         break;
     case 5:
         pqRequestChildClose(pqFixture);
@@ -2419,13 +2452,13 @@ static void caseClientPauseBeforeOpen(unsigned representation, unsigned mode)
     pqParentSink(&f)->pqPayloadSlot = pqOpeningPauseSink;
     pqOpeningPauseMode              = mode;
     pq_state_t *child               = lineGetState(f.child_l, f.mux);
-    tunnelNextUpstreamPause(f.prev, f.child_l);
-    twfRequire(child->paused && ! child->flow_paused_sent && pqDeliveries == 0,
+    tunnelHoldPressure(f.prev, f.child_l, false);
+    twfRequire(tunnelConsumerPaused(f.mux, child->l, kReceiveUp) && ! child->flow_paused_sent && pqDeliveries == 0,
                "child emitted FlowPause before its Open");
     if (mode == 1)
         pqParentPause(&f);
     if (mode == 2)
-        tunnelNextUpstreamResume(f.prev, f.child_l);
+        tunnelReleaseInput(f.prev, f.child_l, false);
     lineRef(f.parent_l);
     lineRef(f.child_l);
     sbuf_t *input;
@@ -2468,7 +2501,7 @@ static void caseClientPauseBeforeOpen(unsigned representation, unsigned mode)
     {
         twfRequire(frames[count - 1].flags == kMuxFlagFlowPause && child->flow_paused_sent,
                    "paused child did not signal the peer immediately after Open/Data");
-        tunnelNextUpstreamResume(f.prev, f.child_l);
+        tunnelReleaseInput(f.prev, f.child_l, false);
         twfRequire(! child->flow_paused_sent, "resumed child retained its sent-pause latch");
         count = parseFrames(f.capture, f.trace.capture_len, frames, ARRAY_SIZE(frames));
         twfRequire(count == data_frames + 3U && frames[count - 1].flags == kMuxFlagFlowResume,
@@ -2530,7 +2563,7 @@ static void caseDetachedLimitBeforeDeferredResume(bool count_limit)
     line_t     *ready             = pqSibling(&f, parent, 100);
     blocked->open_frame_submitted = true;
     frameBlock(&f, f.child_l);
-    pqChildPause(f.mux, f.child_l);
+    tunnelHoldPressure(pqSource(&f), f.child_l, kReceiveUp);
     uint8_t input[kMuxFrameLength + 1U];
     appendInputFrame(input, 0, kTestChildCid, kMuxFlagData, 1, 0x7b);
     pqReceiveBytes(&f, input, sizeof(input));
@@ -2621,11 +2654,10 @@ static void caseOverlappingParentLossQuota(bool count_limit, bool reblock)
     // A holds one record and B holds two. Once B is writable, either
     // C or D can fit alongside A, but the next arrival reaches the limit.
     const size_t           cost   = frameCost(children[0]).charge;
-    const size_t           finish = tunnelQueuedEventSize();
     mux_reactive_worker_t *worker = &ts->worker_states[0].reactive;
-    twfRequire(cost && 4 * cost + 2 * finish <= UINT32_MAX, "invalid quota fixture cost");
+    twfRequire(cost && 4 * cost <= UINT32_MAX, "invalid quota fixture cost");
     ts->limits.detached_child_limit  = count_limit ? 3 : 0;
-    ts->limits.detached_buffer_limit = count_limit ? 0 : (uint32_t) (4 * cost + 2 * finish);
+    ts->limits.detached_buffer_limit = count_limit ? 0 : (uint32_t) (4 * cost);
     pqQuotaWriter                    = children[1];
     pqQuotaWriterCalls               = 0;
     pqReblockDetached                = reblock;
@@ -2639,14 +2671,13 @@ static void caseOverlappingParentLossQuota(bool count_limit, bool reblock)
     pqOriginalCloseReturned = false;
     pqLoseFixtureParent(&f, parents[0]);
     muxTestSettle();
-    twfRequire(
-        worker->detached_count == 2 && worker->blocked_count == 2 && worker->blocked_charge == 3 * cost + 2 * finish &&
-            atomicLoadU64Relaxed(&ts->memory_budget.used) == ts->memory_budget.parent_charge + 3 * cost + 2 * finish,
-        "first loss freed a live binding or charged it twice");
+    twfRequire(worker->detached_count == 2 && worker->blocked_count == 2 && worker->blocked_charge == 3 * cost &&
+                   atomicLoadU64Relaxed(&ts->memory_budget.used) == ts->memory_budget.parent_charge + 3 * cost,
+               "first loss freed a live binding or charged it twice");
     wloopEnterOperation();
     frameUnblock(&f, pqQuotaWriter);
-    twfRequire(worker->blocked_count == 1 && worker->blocked_charge == cost + finish &&
-                   bufferbudgetGetUsage(&worker->detached).charge == 3 * cost + 2 * finish && ! pqQuotaWriterCalls,
+    twfRequire(worker->blocked_count == 1 && worker->blocked_charge == cost &&
+                   bufferbudgetGetUsage(&worker->detached).charge == 3 * cost && ! pqQuotaWriterCalls,
                "eligibility did not remove the blocked quota while retaining the queued reservation");
     pqLoseFixtureParent(&f, parents[1]);
     pqOriginalCloseReturned = true;
@@ -2656,8 +2687,7 @@ static void caseOverlappingParentLossQuota(bool count_limit, bool reblock)
     twfRequire(pqQuotaWriterCalls == (reblock ? 1U : 2U) && pqQuotaWriter->aborting == reblock &&
                    ! lineIsAlive(pqQuotaWriter) && lineIsAlive(children[0]) &&
                    (lineIsAlive(children[2]) != lineIsAlive(children[3])) && children[5 - kept]->aborting &&
-                   worker->blocked_count == 2 && worker->detached_count == 2 &&
-                   worker->blocked_charge == 3 * cost + 2 * finish &&
+                   worker->blocked_count == 2 && worker->detached_count == 2 && worker->blocked_charge == 3 * cost &&
                    atomicLoadU64Relaxed(&ts->memory_budget.used) == worker->blocked_charge,
                "later loss or reblocking displaced an older service or retained a failed transfer");
     frameUnblock(&f, children[0]);
@@ -2982,10 +3012,9 @@ static void caseInvalidFrameLength(uint32_t length, uint8_t flag, bool unknown_c
     pq_tstate_t *ts = tunnelGetState(f.mux);
     discard      ts;
     /* A second independent parent must remain usable after malformed input. */
-    line_t     *other_parent                                      = frameParent(&f);
-    pq_state_t *other                                             = lineGetState(other_parent, f.mux);
-    line_t *other_child                                       = pqSibling(&f, other, 99);
-    ((pq_state_t *) lineGetState(other_child, f.mux))->paused = false;
+    line_t     *other_parent = frameParent(&f);
+    pq_state_t *other        = lineGetState(other_parent, f.mux);
+    line_t     *other_child  = pqSibling(&f, other, 99);
     uint8_t wire[2 * kMuxFrameLength + 1];
     writeFrameHeader(wire, length, flag, unknown_cid ? UINT32_MAX : kTestChildCid);
     writeFrameHeader(wire + kMuxFrameLength, 1, kMuxFlagData, kTestChildCid);
@@ -3146,16 +3175,16 @@ static void pqNestedResumeCallback(tunnel_t *t, line_t *l, sbuf_t *buf)
 #endif
     if (pqChildDeliveries(pqFixture) != 1)
         return;
-    pqChildPause(pqFixture->mux, l);
+    tunnelHoldPressure(pqSource(pqFixture), l, kReceiveUp);
 
     uint8_t suffix[1 + kMuxFrameLength + 1] = {0x22};
     writeFrameHeader(suffix + 1, 3, kMuxFlagData, kTestChildCid);
     suffix[1 + kMuxFrameLength] = 0x33;
     pqReceiveBytes(pqFixture, suffix, sizeof(suffix));
 #ifdef MUX_OUTPUT_CLIENT
-    tunnelNextUpstreamResume(pqFixture->prev, l);
+    tunnelReleaseInput(pqFixture->prev, l, false);
 #else
-    tunnelPrevDownstreamResume(pqFixture->next, l);
+    tunnelReleaseInput(pqFixture->next, l, true);
 #endif
     pq_state_t *parent = lineGetState(pqFixture->parent_l, pqFixture->mux);
     pqNestedCaptured   = pqFixture->trace.capture_len;
@@ -3211,44 +3240,40 @@ static void pqReceiveOne(tunnel_t *t, line_t *child, sbuf_t *buf)
 
 static bool                   pqStopSecond;
 static unsigned               pqTurns;
-static tunnel_feedback_wait_t pqTurnPressure;
 
 /* This receiver's decision follows Mux's backlog observation after
  * record one. The new Pause races the carrier handoff of FlowResume. */
-static void pqPauseDuringFlowResume(void *userdata)
+static void pqPauseDuringFlowResume(tunnel_t *receiver, line_t *line)
 {
-    pq_fixture_t *f     = userdata;
+    twfRequire(tunnelNotified(receiver, line, kReceiveUp, kNotifyTurn), "receiver did not get its turn");
+    pq_fixture_t *f     = pqFixture;
     pq_state_t   *child = lineGetState(f->child_l, f->mux);
     twfRequire(! child->flow_paused_sent && pqReceivedBytes == 1 && frameCost(f->child_l).bytes == 1,
                "the wire decision did not run with one runnable byte left");
     if (pqStopSecond)
         frameBlock(f, f->child_l);
-    pqChildPause(f->mux, f->child_l);
+    tunnelHoldPressure(pqSource(f), f->child_l, kReceiveUp);
 }
 
 static void pqFirstDuringResume(tunnel_t *receiver, line_t *line, sbuf_t *buf)
 {
     pqReceiveOne(receiver, line, buf);
     if (pqReceivedBytes == 1)
-        twfRequire(tunnelDecide(receiver,
-                                line,
-                                kReceiveUp,
-                                kTunnelDecisionReady,
-                                false,
-                                &pqTurnPressure,
-                                pqPauseDuringFlowResume,
-                                pqFixture),
-                   "receiver could not queue the second Pause");
+    {
+        receiver->onProtocolProgress = pqPauseDuringFlowResume;
+        twfRequire(tunnelRequestTurn(receiver, line, kReceiveUp, false), "receiver could not queue the second Pause");
+    }
 }
 
-/* Place the Unblock just before the last event turn. Reentering this
- * callback always queues, so production scheduling drives the suffix. */
+/* The carrier has no earlier work. Its first Est runs inline, then
+ * self-dispatch consumes all but one queued turn before releasing the
+ * child. The child's own parked input cannot affect this count. */
 static void pqReleaseAtBoundary(tunnel_t *receiver, line_t *line)
 {
-    if (++pqTurns < kTunnelDispatchQuantum - 1)
-        pqResume(receiver, line);
+    if (++pqTurns < kTunnelDispatchQuantum)
+        tunnelDownstreamEst(receiver, line);
     else
-        frameUnblock(pqFixture, line);
+        frameUnblock(pqFixture, pqFixture->child_l);
 }
 
 static void caseFlowResumeAcrossYield(bool block)
@@ -3277,15 +3302,16 @@ static void caseFlowResumeAcrossYield(bool block)
     twfRequire(child->flow_paused_sent && frameQueued(f.child_l) == 2 &&
                    frameCost(f.child_l).charge == 2 * decodedCost(f.env.pool, 1),
                "Q=T at a gate did not trigger a backlog Pause");
-    pqSource(&f)->pqResumeSlot = pqReleaseAtBoundary;
-    pqResume(pqSource(&f), f.child_l);
-    twfRequire(pqReceivedBytes == 1 && frameQueued(f.child_l) == 1 && pqTurns == kTunnelDispatchQuantum - 1,
+    pqParentSink(&f)->fnEstD = pqReleaseAtBoundary;
+    tunnelDownstreamEst(pqParentSink(&f), f.parent_l);
+    twfRequire(pqReceivedBytes == 1 && frameQueued(f.child_l) == 1 && pqTurns == kTunnelDispatchQuantum,
                "the first record did not hit the dispatch yield");
     muxTestSettle();
-    twfRequire(child->paused && child->flow_paused_sent && pqReceivedBytes == (block ? 1U : 2U) &&
-                   frameCost(f.child_l).bytes == (size_t) block && linePayloadParked(f.child_l, kReceiveUp) == block,
+    twfRequire(tunnelConsumerPaused(f.mux, child->l, kReceiveUp) && child->flow_paused_sent &&
+                   pqReceivedBytes == (block ? 1U : 2U) && frameCost(f.child_l).bytes == (size_t) block &&
+                   linePayloadParked(f.child_l, kReceiveUp) == block,
                "Pause changed local eligibility or Block lost a parked byte");
-    pqChildResume(f.mux, f.child_l);
+    tunnelReleaseInput(pqSource(&f), f.child_l, kReceiveUp);
     if (block)
     {
         twfRequire(child->flow_paused_sent && pqReceivedBytes == 1, "Resume bypassed a still-blocked delivery");
@@ -3346,6 +3372,9 @@ static void pqSlowAndFastSink(tunnel_t *t, line_t *child, sbuf_t *buf)
         return;
     }
     twfRequire(wioCheckWriteComplete(pqTcp.io), "a record entered while WIO held an earlier suffix");
+    if (lineTunnelIsAttached(child, pqFixture->mux))
+        twfRequire(tunnelConsumerPaused(pqFixture->mux, child, kReceiveUp),
+                   "TCP released the producer before replaying its parked input");
 #else
     twfRequire(! pqPartial, "a record entered before the earlier suffix drained");
 #endif
@@ -3396,7 +3425,7 @@ static void caseSlowChildWithHealthySibling(bool peer_close)
 #else
     pqPartial                   = NULL;
     frameBlock(&f, f.child_l);
-    pqChildPause(f.mux, f.child_l);
+    tunnelHoldPressure(pqSource(&f), f.child_l, kReceiveUp);
 #endif
     for (unsigned i = 1; i <= 64; ++i)
     {
@@ -3419,17 +3448,18 @@ static void caseSlowChildWithHealthySibling(bool peer_close)
 #else
     frameUnblock(&f, f.child_l);
 #endif
-    twfRequire(pqSlowWrites == 2 && frameQueued(f.child_l) == 62 && child->paused,
+    twfRequire(pqSlowWrites == 2 && frameQueued(f.child_l) == 62 && tunnelConsumerPaused(f.mux, child->l, kReceiveUp),
                "first Unblock did not yield under the original Pause");
     muxTestSettle();
 #ifdef MUX_FRAME_TCP_ADAPTER
     twfRequire(wioGetWriteBufSize(pqTcp.io) == kMuxMaxDataFrameLength / 2 &&
-                   wioGetWriteCharge(pqTcp.io) == pqTcp.held_charge && pqTcp.pauses == 1 && ! pqTcp.resumes,
+                   wioGetWriteCharge(pqTcp.io) == pqTcp.held_charge &&
+                   tunnelConsumerPaused(f.hops[0], f.child_l, kReceiveUp),
                "the sixth write lost its WIO suffix, allocation charge or original Pause");
 #else
     twfRequire(pqPartial && sbufGetLength(pqPartial) == kMuxMaxDataFrameLength / 2, "missing simulated write suffix");
 #endif
-    twfRequire(pqSlowWrites == 6 && child->paused && child->flow_paused_sent &&
+    twfRequire(pqSlowWrites == 6 && tunnelConsumerPaused(f.mux, child->l, kReceiveUp) && child->flow_paused_sent &&
                    frameCost(child->l).bytes == 58U * kMuxMaxDataFrameLength &&
                    muxChildQueueUsage(parent->parent_state).charge == frameCost(child->l).charge,
                "sixth write failed to preserve the socket suffix and the remaining Mux queue");
@@ -3464,7 +3494,7 @@ static void caseSlowChildWithHealthySibling(bool peer_close)
 #ifndef MUX_FRAME_TCP_ADAPTER
     twfRequire(pqDeliveries == 1, "the gate model released wire pressure before Resume");
     if (! peer_close)
-        pqChildResume(f.mux, f.child_l);
+        tunnelReleaseInput(pqSource(&f), f.child_l, kReceiveUp);
     muxTestSettle();
 #endif
     frame_view_t controls[2];
@@ -3521,10 +3551,10 @@ static void caseParkedChild(bool parent_loss)
 #ifdef MUX_OUTPUT_CLIENT
     ((pq_state_t *) lineGetState(f.child_l, f.mux))->open_frame_submitted = true;
     f.prev->fnPayloadD          = pqReceiveOne;
-    tunnelBlockDownstreamPayload(f.prev, f.child_l);
+    tunnelHoldDownstreamInput(f.prev, f.child_l);
 #else
     f.next->fnPayloadU = pqReceiveOne;
-    tunnelBlockUpstreamPayload(f.next, f.child_l);
+    tunnelHoldUpstreamInput(f.next, f.child_l);
 #endif
     for (unsigned i = 0; i < 2; ++i)
     {
@@ -3539,9 +3569,9 @@ static void caseParkedChild(bool parent_loss)
                    frameQueued(f.child_l) == 2 && linePayloadParked(f.child_l, kReceiveUp),
                "Mux lost its suffix or polled a blocked sink");
 #ifdef MUX_OUTPUT_CLIENT
-    tunnelUnblockDownstreamPayload(f.prev, f.child_l);
+    tunnelReleaseDownstreamInput(f.prev, f.child_l);
 #else
-    tunnelUnblockUpstreamPayload(f.next, f.child_l);
+    tunnelReleaseUpstreamInput(f.next, f.child_l);
 #endif
     muxTestSettle();
     twfRequire(pqReceivedBytes == 2 && lineIsAlive(f.child_l) != parent_loss && lineIsAlive(f.parent_l) != parent_loss,
@@ -3549,48 +3579,43 @@ static void caseParkedChild(bool parent_loss)
     fixtureTeardown(&f);
 }
 
-static void pqSilentGate(tunnel_t *relay, line_t *carrier, sbuf_t *buf)
+static void pqReholdCarrier(tunnel_t *relay, line_t *carrier, sbuf_t *buf)
 {
     if (kReceiveUp)
-    {
-        tunnelBlockDownstreamPayload(relay, carrier);
         tunnelPrevDownstreamPayload(relay, carrier, buf);
-    }
     else
-    {
-        tunnelBlockUpstreamPayload(relay, carrier);
         tunnelNextUpstreamPayload(relay, carrier, buf);
-    }
+    tunnelHoldInput(relay, carrier, ! kReceiveUp);
 }
 
-static void caseSilentWriterGate(void)
+static void caseWriterRehold(void)
 {
-    twfSetCase("a known receiver gate stops the writer even when no carrier handoff is pending");
+    twfSetCase("a relay re-hold stops the writer even after the carrier queue empties");
     pq_fixture_t f;
     pqSetup(&f);
     pqWatermarks(&f, 1, 0);
-    f.relay->pqPayloadSlot = pqSilentGate;
+    f.relay->pqPayloadSlot = pqReholdCarrier;
     if (kReceiveUp)
-        tunnelBlockDownstreamPayload(f.relay, f.parent_l);
+        tunnelHoldDownstreamInput(f.relay, f.parent_l);
     else
-        tunnelBlockUpstreamPayload(f.relay, f.parent_l);
+        tunnelHoldUpstreamInput(f.relay, f.parent_l);
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
     muxTestSettle();
-    twfRequire(! pqDeliveries && pqPauses == 1 && ! pqResumes &&
-                   bufferqueueGetEntryCount(&pqOutput(&f)->pending) == 1 &&
-                   ! tunnelPayloadPending(f.parent_l, ! kReceiveUp),
-               "known receiver gate did not keep the new frame in Mux");
+    pqWaitForProduction(f.child_l, pqReady);
+    twfRequire(! pqDeliveries && pqHeld(f.child_l) && ! pqRetries && muxOutputCount(pqOutput(&f)) == 1 &&
+                   tunnelReceiverPayloadPending(f.mux, f.parent_l, ! kReceiveUp),
+               "known receiver gate did not keep the new frame at the carrier Mux slot");
     for (unsigned pass = 0; pass < 2; ++pass)
     {
-        // The relay silently blocks again as it accepts the last frame.
+        // The relay holds again after forwarding the last frame.
         if (kReceiveUp)
-            tunnelUnblockDownstreamPayload(f.relay, f.parent_l);
+            tunnelReleaseDownstreamInput(f.relay, f.parent_l);
         else
-            tunnelUnblockUpstreamPayload(f.relay, f.parent_l);
+            tunnelReleaseUpstreamInput(f.relay, f.parent_l);
         muxTestSettle();
-        twfRequire(pqDeliveries == 1 && pqPauses == 1 && pqResumes == pass &&
-                       pqOutput(&f)->sources_throttled == ! pass && ! bufferqueueGetCharge(&pqOutput(&f)->pending),
-                   "the empty writer ignored a silent reblock or missed its final wake");
+        twfRequire(pqDeliveries == 1 && pqHeld(f.child_l) == ! pass && pqRetries == pass &&
+                       pqOutput(&f)->sources_throttled == ! pass && ! muxOutputCharge(pqOutput(&f)),
+                   "the empty writer ignored a relay re-hold or missed its final wake");
     }
     fixtureTeardown(&f);
 }
@@ -3603,23 +3628,25 @@ static void caseParkedCarrier(void)
     pqInstallHooks(&f);
     pqWatermarks(&f, 2, 1);
 #ifdef MUX_OUTPUT_CLIENT
-    tunnelBlockUpstreamPayload(f.next, f.parent_l);
+    tunnelHoldUpstreamInput(f.next, f.parent_l);
 #else
-    tunnelBlockDownstreamPayload(f.prev, f.parent_l);
+    tunnelHoldDownstreamInput(f.prev, f.parent_l);
 #endif
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 2 * kMuxMaxDataFrameLength));
     muxTestSettle();
-    twfRequire(! pqDeliveries && pqPauses == 1 && ! pqResumes && pqOutput(&f)->sources_throttled &&
-                   bufferqueueGetEntryCount(&pqOutput(&f)->pending) == 1 &&
-                   bufferqueueGetLength(&pqOutput(&f)->pending) == kMuxMaxBufferedFrameLength,
+    pqWaitForProduction(f.child_l, pqReady);
+    twfRequire(! pqDeliveries && pqHeld(f.child_l) && ! pqRetries && pqOutput(&f)->sources_throttled &&
+                   muxOutputCount(pqOutput(&f)) == 2 &&
+                   muxOutputBytes(pqOutput(&f)) ==
+                       2 * kMuxMaxBufferedFrameLength + (! kReceiveUp ? kMuxFrameLength : 0),
                "a blocked parent leaked frames, producer permission or Mux ownership");
 #ifdef MUX_OUTPUT_CLIENT
-    tunnelUnblockUpstreamPayload(f.next, f.parent_l);
+    tunnelReleaseUpstreamInput(f.next, f.parent_l);
 #else
-    tunnelUnblockDownstreamPayload(f.prev, f.parent_l);
+    tunnelReleaseDownstreamInput(f.prev, f.parent_l);
 #endif
     muxTestSettle();
-    twfRequire(pqDeliveries == 2 && pqResumes == 1 && ! bufferqueueGetCharge(&pqOutput(&f)->pending),
+    twfRequire(pqDeliveries == 2 && pqRetries == 1 && ! muxOutputCharge(pqOutput(&f)),
                "a carrier unblock failed to finish a two-frame write");
     frame_view_t   frames[3];
     const uint32_t count = parseFrames(f.capture, f.trace.capture_len, frames, 3);
@@ -3630,6 +3657,49 @@ static void caseParkedCarrier(void)
     twfRequire(count == 2, "server sent an extra frame");
     requireReassembledPattern(frames, count, 2 * kMuxMaxDataFrameLength);
 #endif
+    fixtureTeardown(&f);
+}
+
+static void caseParserYieldBeforeFinish(void)
+{
+    twfSetCase("a parser yield holds a later read and Finish while carrier controls run in order");
+    pq_fixture_t f;
+    pqSetup(&f);
+    pqReceivedBytes             = 0;
+    pq_state_t *child           = lineGetState(f.child_l, f.mux);
+    child->open_frame_submitted = true;
+    if (kReceiveUp)
+        f.next->fnPayloadU = pqReceiveOne;
+    else
+        f.prev->fnPayloadD = pqReceiveOne;
+
+    uint8_t  batch[64 * (kMuxFrameLength + 1) + kMuxFrameLength];
+    uint32_t off = 0;
+    for (unsigned i = 0; i < 64; ++i)
+        off = appendInputFrame(batch, off, kTestChildCid, kMuxFlagData, 1, patternByte(i));
+    appendInputFrame(batch, off, kTestChildCid, kMuxFlagFlowPause, 0, 0);
+    frameBlock(&f, f.child_l);
+    pqReceiveBytes(&f, batch, sizeof(batch));
+    twfRequire(tunnelInputHeld(f.mux, f.parent_l, kReceiveUp) && ! child->child_flow.peer_flow_paused &&
+                   frameQueued(f.child_l) == 64,
+               "a control bypassed the parser quantum");
+
+    uint8_t tail[2 * kMuxFrameLength + 1];
+    appendInputFrame(tail, 0, kTestChildCid, kMuxFlagFlowResume, 0, 0);
+    appendInputFrame(tail, kMuxFrameLength, kTestChildCid, kMuxFlagData, 1, patternByte(64));
+    pqReceiveBytes(&f, tail, sizeof(tail));
+    pqLoseFixtureParent(&f, f.parent_l);
+    twfRequire(linePayloadParked(f.parent_l, kReceiveUp) && lineIsAlive(f.parent_l) && frameQueued(f.child_l) == 64,
+               "the later read or Finish bypassed the scheduled parser");
+    muxTestSettle();
+    twfRequire(! lineIsAlive(f.parent_l) && ! f.parent_l->aborting && lineIsAlive(f.child_l) &&
+                   frameQueued(f.child_l) == 65 && ! pqReceivedBytes,
+               "the parser waited for a paused child or lost input before Finish");
+    frameUnblock(&f, f.child_l);
+    muxTestSettle();
+    twfRequire(! lineIsAlive(f.child_l) && ! f.child_l->aborting && pqReceivedBytes == 65 &&
+                   f.trace.next_finish + f.trace.prev_finish == 1,
+               "the last queued byte failed to precede child Finish");
     fixtureTeardown(&f);
 }
 
@@ -3665,13 +3735,16 @@ static void caseCoalescedDataAcrossTurns(void)
     frameBlock(&f, f.child_l);
     pqReceive(f.mux, f.parent_l, buf);
     twfRequire(frameQueued(f.child_l) == 64 && wloopDeferPending(&parent->parent_state->continuation) &&
-                   parent->parent_state->assembly_charge && ! child->flow_paused_sent,
+                   parent->parent_state->assembly_charge && ! child->flow_paused_sent &&
+                   tunnelInputHeld(f.mux, f.parent_l, kReceiveUp) &&
+                   tunnelConsumerPaused(pqParentSink(&f), f.parent_l, kReceiveUp),
                "a single turn bypassed the parser quantum, lost assembly charge or signaled too early");
     muxTestSettle();
     twfRequire(lineCanStartWork(f.child_l, f.mux) && child->flow_paused_sent && frameQueued(f.child_l) == kFrames &&
                    ! pqReceivedBytes &&
                    muxChildQueueUsage(parent->parent_state).charge == frameCost(f.child_l).charge &&
-                   ! parent->parent_state->assembly_charge,
+                   ! parent->parent_state->assembly_charge && ! tunnelInputHeld(f.mux, f.parent_l, kReceiveUp) &&
+                   ! tunnelConsumerPaused(pqParentSink(&f), f.parent_l, kReceiveUp),
                "carrier continuation lost a parked delivery or left an uncharged backlog");
     frameUnblock(&f, f.child_l);
     twfRequire(pqReceivedBytes == kTunnelDispatchQuantum && frameQueued(f.child_l) == kFrames - kTunnelDispatchQuantum,
@@ -3691,6 +3764,8 @@ static void caseCoalescedDataAcrossTurns(void)
 
 static void runParentOutputCases(void)
 {
+    caseSerialReaderEOF(false);
+    caseSerialReaderEOF(true);
     caseDetachedGrowth(false, false);
     caseDetachedGrowth(false, true);
     caseDetachedGrowth(true, false);
@@ -3718,6 +3793,7 @@ static void runParentOutputCases(void)
 #endif
     }
 #endif
+    caseParserYieldBeforeFinish();
     caseCoalescedDataAcrossTurns();
     caseFlowResumeAcrossYield(false);
     caseFlowResumeAcrossYield(true);
@@ -3726,7 +3802,7 @@ static void runParentOutputCases(void)
     caseFullFramesAtChildLimit();
     caseParkedChild(false);
     caseParkedChild(true);
-    caseSilentWriterGate();
+    caseWriterRehold();
     caseParkedCarrier();
     caseChildPauseWithoutQueuedData();
 #ifdef MUX_OUTPUT_CLIENT
@@ -3751,8 +3827,8 @@ static void runParentOutputCases(void)
     caseWriterSiblingDeath(true);
 #endif
     caseWriterRefillAboveLowWater();
-    caseWriterPauseDeath(false);
-    caseWriterPauseDeath(true);
+    caseHeldWriterDeath(false);
+    caseHeldWriterDeath(true);
     caseParentEarlyRelease();
     caseParentResumeBoundary(0);
     caseParentResumeBoundary(2);
@@ -3786,7 +3862,7 @@ static void runParentOutputCases(void)
     casePausedSplitFramesRetainWholeEntries(true);
     caseSpliceParentOutput(false);
     caseSpliceParentOutput(true);
-    caseSpliceDirectOnlyCancellation();
+    caseSpliceWaitingCancellation();
     caseSpliceIncompleteCarrier();
     for (unsigned paused = 0; paused < 2; ++paused)
         for (unsigned in_pipe = 0; in_pipe < 2; ++in_pipe)
@@ -3811,7 +3887,9 @@ static void runParentOutputCases(void)
     caseDetachedLimitBeforeDeferredResume(true);
     for (unsigned i = 0; i < 4; ++i)
         caseOverlappingParentLossQuota((i & 1) != 0, (i & 2) != 0);
-    caseParentAdmissionArithmeticAndDirect();
+    caseCarrierExpansion(false);
+    caseCarrierExpansion(true);
+    caseParentAdmissionArithmetic();
     caseParentPumpReentrancy();
     caseKeepaliveParentPause();
     caseKeepaliveParentLoss();

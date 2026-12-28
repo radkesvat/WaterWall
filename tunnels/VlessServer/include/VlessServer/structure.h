@@ -2,6 +2,7 @@
 
 #include "FallbackReplay/fallback_replay.h"
 #include "VlessCommon/protocol.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum vlessserver_line_kind_e
@@ -64,7 +65,6 @@ typedef struct vlessserver_lstate_s
     /* Parser input remains unbound; selected TCP/fallback output transfers
      * into pending_up before its separate budget is attached. */
     buffer_reader_t         reader;
-    tunnel_feedback_wait_t  input_ready;
     wloop_deferred_t        input_wake; // Resume the wire suffix after the queued datagrams.
     buffer_queue_t          pending_up;
     uint8_t                 header[kVlessMaxRequestLen];
@@ -77,15 +77,9 @@ typedef struct vlessserver_lstate_s
     vlessserver_line_kind_t line_kind;
 
     bool response_sent : 1;
-    bool transport_est_sent : 1;
-    bool response_paused : 1;        // Current receiver pressure survives UDP backend replacement.
-    bool pending_receiver_pause : 1; // Pause owed to this branch when Init returns.
-    /* Client-side upstream permission: current backend contribution and emitted hold. */
-    bool udp_backend_paused : 1;
+    bool                   transport_est_sent : 1;
     bool                   waiting_for_remote : 1;
     bool                   orderly_finish : 1;
-    tunnel_feedback_wait_t remote_ready;
-    bool udp_source_pause_sent : 1;
 } vlessserver_lstate_t;
 
 enum

@@ -160,10 +160,10 @@ bool packettunnelConfigureLifecycleAnchor(tunnel_t *t, const char *name, TunnelF
     t->fnEstD    = packettunnelLifecycleAnchorAbsorb;
     t->fnFinishU = packettunnelLifecycleAnchorUpstreamFinish;
     t->fnFinishD = packettunnelLifecycleAnchorDownstreamFinish;
-    t->fnPauseU  = packettunnelLifecycleAnchorAbsorb;
-    t->fnPauseD  = packettunnelLifecycleAnchorAbsorb;
-    t->fnResumeU = packettunnelLifecycleAnchorAbsorb;
-    t->fnResumeD = packettunnelLifecycleAnchorAbsorb;
+    t->fnPacketPauseU  = packettunnelLifecycleAnchorAbsorb;
+    t->fnPacketPauseD  = packettunnelLifecycleAnchorAbsorb;
+    t->fnPacketResumeU = packettunnelLifecycleAnchorAbsorb;
+    t->fnPacketResumeD = packettunnelLifecycleAnchorAbsorb;
 
     t->fnPayloadU = write_payload;
     t->fnPayloadD = write_payload;

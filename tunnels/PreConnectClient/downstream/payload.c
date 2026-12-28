@@ -16,7 +16,7 @@ void preconnectclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
     {
         if (spare->handing_off)
         {
-            tunnelBlockDownstreamPayload(t, l);
+            tunnelHoldInput(t, l, false);
             preconnectclientAwaitDelivery(spare);
         }
         tunnelPrevDownstreamPayload(t, spare->application, buf);

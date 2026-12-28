@@ -237,7 +237,8 @@ Download halves are not buffered the same way. They are mainly stored as waiting
 
 #### Pause and resume behavior
 
-If the download transport line is paused or resumed by the previous side, `HalfDuplexServer` forwards that pause or resume to the main line toward the next node.
+A read hold on the download transport pauses the reply producer on the main line.
+The server checks the current hold when it pairs the lines and when it changes.
 
 A pause from the next side blocks upload input and pauses the upload producer. Once the service resumes, `HalfDuplexServer` replays earlier input before resuming the producer.
 
@@ -247,9 +248,9 @@ This matches the direction of traffic pressure:
 - backpressure from the service side affects the upload path
 
 A half that was moved to another worker receives its payload through PipeTunnel.
-When its consumer sends Pause, the receiving worker holds later buffers for
+While its consumer is paused, the receiving worker holds later buffers for
 that direction in arrival order, including buffers already in its worker inbox.
-The sending worker can see the pause on its next send. On Resume, the receiver
+The sending worker can see the pause on its next send. When the hold clears, the receiver
 forwards held buffers until its consumer pauses again or the queue empties.
 Once the queue is empty and the consumer is ready, the pipe resumes the producer.
 For a download through Reality, this defers record allocation for held payload
@@ -257,12 +258,12 @@ until the download transport can accept more records.
 
 PipeTunnel applies no configured size limit to these per-direction queues.
 Memory use depends on how much data was already in flight and how much more the
-producer sends during Pause. The waiting-upload limit above applies separately
+producer sends while paused. The waiting-upload limit above applies separately
 to halves that are still waiting for a match.
 
 The server remains an endpoint for each exact line: it borrows the two transports
 and owns the reconstructed main line. It stays active to map payload and
-pressure and coordinate closure across all three lines. Service `Pause`
+pressure and coordinate closure across all three lines. Service pressure
 blocks the upload input. When the service becomes writable, the server
 replays earlier input before resuming the producer.
 
@@ -276,9 +277,8 @@ record's owner through PipeTunnel. Entries with incomplete intros are discarded.
 
 After pairing, upload Finish detaches that transport. When retained startup
 bytes remain, their service drain starts on a later owner-worker loop turn.
-Resume before that turn records permission without starting delivery. The
-service receives the initial body and admitted startup FIFO in order as its
-Pause permits, then receives one Finish. A download that closes independently
+On that turn the server checks whether the service is writable. It sends
+the initial body and queued startup bytes in order, then one Finish. A download that closes independently
 cancels its pending notification. The original 30-second deadline includes
 any time spent waiting for a match.
 Service closure or worker shutdown settles the remaining drain. An early
@@ -338,13 +338,15 @@ pressure checked between writes. For a live upload, the server can combine
 the final tail into one piece. During an upload close, it keeps entries
 separate. A blocked service write stays subject to the same close deadline.
 
-Replay begins on the owner loop after service `Init`. A `Resume` during startup
-records permission. Source `Resume` follows earlier startup output and the
-service’s response to it. The barrier ends immediately before the final tail handoff, allowing
+Replay begins on the owner loop after service `Init`. Each piece waits
+for a writable service. The server releases the upload source only after
+the last startup write settles and the service is ready. The barrier ends immediately before the final tail handoff, allowing
 later arrivals to follow all older bytes. Ready forwarding preserves ordinary
 and splice buffers. WaterWall queues cross-line deliveries on the receiving
-line. By default the two directions on that line share an 8 MiB storage
-budget, separate from the startup FIFO. Orderly upload `Finish` keeps
+line. By default both directions on that line share up to 8,128 KiB for
+queued Payloads and a separate 64 KiB for queued WaterWall controls such
+as Init, Est and Finish. These limits are independent of the startup FIFO.
+Orderly upload `Finish` keeps
 startup buffers on the owned service line until handoff or cancellation. Budget
 cost is released as each entry is handed off or recycled.
 

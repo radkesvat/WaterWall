@@ -7,6 +7,7 @@
 #include "ConnectionFisherServer/structure.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
+#include "tunnel_flow_advanced.h"
 
 typedef struct fixture_s
 {
@@ -15,7 +16,8 @@ typedef struct fixture_s
     twf_trace_t      trace;
     tunnel_t        *server, *prev, *next;
     line_t          *line;
-    unsigned         inits, ests, replies, bodies, finishes, pauses[2], resumes[2];
+    unsigned         inits, ests, replies, bodies, finishes;
+    bool             paused_at_init;
     bool             close_on_est, nested_reply, nested_est, close_on_init;
     bool             submit_at_init, resume_on_init, nested_pause, finish_on_pause;
     char             body[32];
@@ -71,8 +73,16 @@ static void onInit(tunnel_t *t, line_t *l)
         twfRequire(lineCanStartWork(l, f.server) && ! f.bodies, "input interrupted the original Init");
         return;
     }
+    f.paused_at_init = tunnelConsumerPaused(t, l, false);
     if (f.resume_on_init)
-        tunnelUpstreamResume(f.server, l);
+        tunnelReleaseDownstreamInput(f.prev, l);
+    if (f.paused_at_init && f.nested_pause)
+        tunnelUpstreamPayload(f.server, l, payload("P"));
+    if (f.paused_at_init && f.finish_on_pause)
+    {
+        tunnelCloseFrom(t, l);
+        return;
+    }
     if (f.close_on_init)
     {
         tunnelCloseFrom(t, l);
@@ -92,30 +102,6 @@ static void onBody(tunnel_t *t, line_t *l, sbuf_t *buf)
     ++f.bodies;
     lineReuseBuffer(l, buf);
 }
-static void onPause(tunnel_t *t, line_t *l)
-{
-    ++f.pauses[t == f.prev];
-    if (t != f.next)
-        return;
-    twfRequire(f.inits == 1, "Pause reached an uninitialized next side");
-    if (f.finish_on_pause)
-    {
-        tunnelCloseFrom(t, l);
-        return;
-    }
-    if (f.nested_pause)
-    {
-        f.nested_pause = false;
-        tunnelUpstreamPayload(f.server, l, payload("P"));
-    }
-}
-static void onResume(tunnel_t *t, line_t *l)
-{
-    discard l;
-    ++f.resumes[t == f.prev];
-    if (t == f.next)
-        twfRequire(f.inits == 1 && f.body_len != 0, "Resume overtook Init or first body");
-}
 static void setup(void)
 {
     memoryZero(&f, sizeof(f));
@@ -129,9 +115,7 @@ static void setup(void)
     f.prev->fnPayloadD    = onReply;
     f.prev->fnFinishD     = ownerFinish;
     f.next->fnInitU       = onInit;
-    f.next->fnPayloadU    = onBody;
-    f.prev->fnPauseD = f.next->fnPauseU = onPause;
-    f.prev->fnResumeD = f.next->fnResumeU = onResume;
+    f.next->fnPayloadU                    = onBody;
     tunnel_t *path[]                      = {f.prev, f.server, f.next};
     f.chain                               = twfChainCreate(path, ARRAY_SIZE(path), false);
     f.line                                = twfObservedLine(f.prev);
@@ -200,43 +184,44 @@ int main(void)
                    strcmp(f.body, "ABX") == 0,
                "queued input overtook the original body or was lost at handoff");
     teardown();
-    twfSetCase("Fisher server reconciles pre-Init Pause, drains through pressure and hands off");
+    twfSetCase("Fisher backend inherits the current reply hold at Init");
     for (unsigned mode = 0; mode < 3; ++mode)
     {
         setup();
-        tunnelUpstreamPause(f.server, f.line);
-        tunnelUpstreamPause(f.server, f.line);
-        twfRequire(f.pauses[0] == 0, "pre-Init Pause escaped");
+        tunnelHoldPressure(f.prev, f.line, false);
+        tunnelHoldPressure(f.prev, f.line, false);
+        twfRequire(tunnelConsumerPaused(f.server, f.line, false) && ! f.inits, "early hold opened the backend");
         f.nested_pause = mode == 0;
         if (mode == 1)
-            tunnelUpstreamResume(f.server, f.line);
+            tunnelReleaseDownstreamInput(f.prev, f.line);
         f.resume_on_init = mode == 2;
         tunnelUpstreamPayload(f.server, f.line, payload("FISH?A"));
-        twfRequire(f.pauses[0] == (mode != 1) && f.resumes[0] == (mode == 2),
-                   "wrong Pause replay before the queued Resume");
+        twfRequire(f.paused_at_init == (mode != 1) && tunnelConsumerPaused(f.next, f.line, false) == (mode == 0),
+                   "wrong level at Init or after release");
         twfRequire(strcmp(f.body, mode == 0 ? "AP" : "A") == 0,
-                   "Pause callback overtook original input or stopped ready replay");
-        twfRequire(tunnelIsTransparentForLine(f.server, f.line), "Pause prevented transparent handoff");
-        const unsigned prior_pauses = f.pauses[0], prior_resumes = f.resumes[0];
+                   "input submitted during Init overtook the original body");
+        twfRequire(tunnelIsTransparentForLine(f.server, f.line), "hold prevented transparent handoff");
         for (unsigned repeat = 0; repeat < 2; ++repeat)
         {
-            tunnelUpstreamPause(f.server, f.line);
-            tunnelUpstreamResume(f.server, f.line);
-            tunnelDownstreamPause(f.server, f.line);
-            tunnelDownstreamResume(f.server, f.line);
+            tunnelHoldPressure(f.prev, f.line, false);
+            tunnelHoldPressure(f.next, f.line, true);
         }
-        twfRequire(f.pauses[0] == prior_pauses + 2 && f.resumes[0] == prior_resumes + 2 && f.pauses[1] == 2 &&
-                       f.resumes[1] == 2,
-                   "handoff lost repeated pressure notifications");
+        twfRequire(tunnelConsumerPaused(f.next, f.line, false) && tunnelConsumerPaused(f.prev, f.line, true),
+                   "handoff lost a directional hold");
+        tunnelReleaseDownstreamInput(f.prev, f.line);
+        twfRequire(! tunnelConsumerPaused(f.next, f.line, false) && tunnelConsumerPaused(f.prev, f.line, true),
+                   "releasing reply pressure also released uploads");
+        tunnelReleaseUpstreamInput(f.next, f.line);
+        twfRequire(! tunnelConsumerPaused(f.prev, f.line, true), "repeated upload hold did not clear");
         teardown();
     }
-    twfSetCase("Fisher server releases retained first body when Pause replay finishes borrowed state");
+    twfSetCase("Fisher server releases retained first body when a paused backend closes during Init");
     setup();
     f.finish_on_pause = true;
-    tunnelUpstreamPause(f.server, f.line);
+    tunnelHoldPressure(f.prev, f.line, false);
     tunnelUpstreamPayload(f.server, f.line, payload("FISH?A"));
     twfRequire(! lineIsAlive(f.line) && f.bodies == 0 && f.finishes == 1,
-               "backend Finish during Pause delivered body to a retired receiver");
+               "backend Finish during a held Init delivered body to a retired receiver");
     twfRequireLineStateZeroed(f.line, f.server, "borrowed Finish retained server state");
     teardown();
     puts("connectionfisherserver_est_reentry_test: all cases passed");

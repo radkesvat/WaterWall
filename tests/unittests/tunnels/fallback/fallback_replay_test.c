@@ -124,6 +124,7 @@ static void setup(replay_fixture_t *fixture)
     *(replay_fixture_t **) tunnelGetState(fixture->node) = fixture;
     fixture->branch.node                                 = fixture->node;
     fixture->node->onLineCleanup                         = releaseReplay;
+    fixture->node->onRetryUpstream                       = replayTask;
     fallbackFinishCreateBranch(&fixture->branch);
     fixture->branch.fallback->fnPayloadU = capturePayload;
     tunnelBindDown(fixture->node, fixture->branch.fallback);
@@ -192,7 +193,7 @@ static void queueDuringInit(fallback_finish_fixture_t *branch, line_t *line)
     replay_fixture_t *fixture = *(replay_fixture_t **) tunnelGetState(branch->node);
     /* Only B reaches the replay buffer on this turn. C remains in the dispatcher. */
     for (unsigned i = 1; i < kTunnelDispatchQuantum; ++i)
-        tunnelUpstreamPause(branch->fallback, line);
+        tunnelPrevDownstreamEst(branch->fallback, line);
     tunnelUpstreamPayload(branch->node, line, largeOrdinary(fixture, "B"));
     tunnelUpstreamPayload(branch->node, line, largeOrdinary(fixture, "C"));
     twfRequire(lineCanStartWork(line, branch->node) && ! branch->payload_calls && ! g_fallback_finish_task.pending,
@@ -248,10 +249,9 @@ static void caseQueuedStartup(void)
         replay_test_state_t *state        = replayState(&fixture);
         bufferbudgetInit(&state->budget, (buffer_budget_cost_t) {3, charge});
         tunnelUpstreamPayload(fixture.node, fixture.line, first);
-        twfRequire(fixture.branch.pause_calls == kTunnelDispatchQuantum - 1 &&
-                       wloopDeferPending(&fixture.env.worker.dispatch.wake) &&
-                       lineRunnableEventCount(fixture.line) == 1 && state->budget.used.charge == charge &&
-                       state->budget.used.bytes == 2 && g_fallback_finish_task.pending,
+        twfRequire(wloopDeferPending(&fixture.env.worker.dispatch.wake) && lineRunnableEventCount(fixture.line) == 1 &&
+                       state->budget.used.charge == charge && state->budget.used.bytes == 2 &&
+                       g_fallback_finish_task.pending,
                    "queued C was charged before delivery or B was not compacted");
         if (mode == kStop)
         {

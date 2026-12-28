@@ -6,12 +6,15 @@
 #include "AuthenticationClient/interface.h"
 #include "VlessServer/interface.h"
 #include "VlessServer/internal.h"
+#include "fixtures/protocols/flow_probe.h"
+#include "tunnel_flow_advanced.h"
 
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/auth_warning.h"
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
 #include "fixtures/protocols/proxy_splice_faults.h"
 #include "fixtures/protocols/splice_source.h"
+#include "net/tunnel_flow_advanced.h"
 
 typedef vlessserver_tstate_t proxy_server_state_t;
 #include "fixtures/protocols/proxy_server_topology.h"
@@ -132,8 +135,9 @@ static void requireUdpRetention(void)
 }
 /* A backend can trigger owner loss, but only the owner may retire itself.
  * The resolved signal enters its mock callback on the application line. */
-static void loseEndpoint(tunnel_t *t, line_t *l)
+static void loseEndpoint(tunnel_t *t, line_t *l, sbuf_t *trigger)
 {
+    lineReuseBuffer(l, trigger);
     tunnelCloseFrom(t, l);
 }
 
@@ -161,18 +165,18 @@ static void act(tunnel_t *self, unsigned boundary, line_t *l)
     f.action        = 0;
     if (action == 1 || action == 2)
     {
-        tunnelDownstreamPause(f.t, l);
+        tunnelHoldPressure(f.fallback_inits ? f.fallback : f.next, l, true);
         if (action == 2)
-            tunnelDownstreamResume(f.t, l);
+            tunnelReleaseInput(f.fallback_inits ? f.fallback : f.next, l, true);
     }
     if (action == 3 || action == 4)
     {
         f.down_paused = true;
-        tunnelUpstreamPause(f.t, f.line);
+        tunnelHoldPressure(f.prev, f.line, false);
         if (action == 4)
         {
             f.down_paused = false;
-            tunnelUpstreamResume(f.t, f.line);
+            tunnelReleaseInput(f.prev, f.line, false);
         }
     }
     if (action == 5)
@@ -189,7 +193,7 @@ static void act(tunnel_t *self, unsigned boundary, line_t *l)
         if (self == f.prev)
             tunnelCloseFrom(self, f.line);
         else
-            tunnelUpstreamPause(f.prev, f.line);
+            tunnelUpstreamPayload(f.prev, f.line, bufferpoolGetSmallBuffer(lineGetBufferPool(f.line)));
     }
     if (action == 8)
         tunnelCloseFrom(self, l);
@@ -199,7 +203,7 @@ static void act(tunnel_t *self, unsigned boundary, line_t *l)
         if (boundary == 7 && target == l && f.remote_count > 2)
             target = f.remotes[2];
         if (lineIsAlive(target))
-            tunnelDownstreamPause(f.next, target);
+            tunnelDownstreamPayload(f.next, target, bufferpoolGetSmallBuffer(lineGetBufferPool(target)));
     }
     if (action == 10)
         tunnelDownstreamEst(f.t, l);
@@ -427,6 +431,15 @@ static void onInit(tunnel_t *t, line_t *l)
                        "UDP backend destination or protocol changed before Init");
         }
     }
+    if (tunnelCanSend(t, l, false))
+    {
+        static twf_flow_probe_t sink[129];
+        twf_flow_probe_t       *probe = &sink[l == f.line ? 0 : f.remote_count];
+        twfProbeFlow(probe, t, l, false, NULL, onResume);
+        probe->blocked = onPause;
+        if (tunnelConsumerPaused(t, l, false))
+            onPause(t, l);
+    }
     act(t, 1, l);
     if (lineIsAlive(l) && ((vlessserver_lstate_t *) lineGetState(l, f.t))->phase != kVlessServerPhaseClosing &&
         f.auto_est)
@@ -452,16 +465,14 @@ static void beginWithSettings(bool fallback, bool database, uint32_t pool, const
     tunnelBind(f.prev, f.t);
     tunnelBind(f.t, f.next);
     tunnelBindDown(f.t, f.fallback);
-    f.prev->fnPauseU = loseEndpoint;
-    f.next->fnPauseD = f.fallback->fnPauseD = loseEndpoint;
+    f.prev->fnPayloadU = loseEndpoint;
+    f.next->fnPayloadD = f.fallback->fnPayloadD = loseEndpoint;
     f.prev->fnPayloadD = f.next->fnPayloadU = f.fallback->fnPayloadU = capture;
     f.prev->fnFinishD                                                = ownerFinish;
     f.next->fnInitU = f.fallback->fnInitU = onInit;
     f.next->fnFinishU = f.fallback->fnFinishU = branchFinish;
     f.next->onLineCleanup = f.fallback->onLineCleanup = branchCleanup;
-    f.prev->fnEstD                      = onEst;
-    f.prev->fnPauseD = f.next->fnPauseU = f.fallback->fnPauseU = onPause;
-    f.prev->fnResumeD = f.next->fnResumeU = f.fallback->fnResumeU = onResume;
+    f.prev->fnEstD                                                = onEst;
     f.auto_est                                                    = true;
     f.database                                                    = database;
     vlessserver_tstate_t *ts                                      = tunnelGetState(f.t);
@@ -474,7 +485,9 @@ static void beginWithSettings(bool fallback, bool database, uint32_t pool, const
     f.chain->supports_splice = WW_HAVE_SPLICE;
     f.line                   = twfObservedLine(f.prev);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_TCP);
+    static twf_flow_probe_t source;
     tunnelNextUpstreamInit(f.prev, f.line);
+    twfProbeFlow(&source, f.prev, f.line, true, onPause, onResume);
 }
 static void begin(bool fallback, bool database, uint32_t pool)
 {
@@ -562,7 +575,7 @@ static void testUdpPressureRelease(void)
     begin(false, false, 128);
     startUdp();
     datagram(443, "A", 1, true);
-    tunnelDownstreamPause(f.t, f.remotes[0]);
+    tunnelHoldPressure(f.next, f.remotes[0], true);
     twfRequire(f.source_paused, "backend did not stop the source");
     tunnelCloseFrom(f.next, f.remotes[0]);
     twfRequire(! f.source_paused && f.source_resumes == 1, "removed backend stranded the paused source");
@@ -571,11 +584,11 @@ static void testUdpPressureRelease(void)
     twfRequire(f.remote_count == 2 && f.calls_up == 2 && ! memcmp(f.up, "AB", 2) && f.ests == 1 &&
                    f.branch_finishes == 0,
                "released source did not replace backend or reflected Finish");
-    tunnelDownstreamResume(f.t, f.remotes[1]);
-    tunnelDownstreamPause(f.t, f.remotes[1]);
-    tunnelDownstreamPause(f.t, f.remotes[1]);
-    tunnelDownstreamResume(f.t, f.remotes[1]);
-    tunnelDownstreamResume(f.t, f.remotes[1]);
+    tunnelReleaseInput(f.next, f.remotes[1], true);
+    tunnelHoldPressure(f.next, f.remotes[1], true);
+    tunnelHoldPressure(f.next, f.remotes[1], true);
+    tunnelReleaseInput(f.next, f.remotes[1], true);
+    tunnelReleaseInput(f.next, f.remotes[1], true);
     twfRequire(f.source_pauses == 2 && f.source_resumes == 2, "duplicate signals created extra holds/releases");
     tunnelCloseFrom(f.next, f.remotes[1]);
     twfRequire(f.source_resumes == 2, "unpaused close emitted Resume");
@@ -587,9 +600,9 @@ static void testUdpPressureRelease(void)
         begin(false, false, 128);
         startUdp();
         datagram(443, "A", 1, true);
-        tunnelDownstreamPause(f.t, f.remotes[0]);
+        tunnelHoldPressure(f.next, f.remotes[0], true);
         /* Receiver pressure is independent and must reach the replacement. */
-        tunnelUpstreamPause(f.t, f.line);
+        tunnelHoldPressure(f.prev, f.line, false);
         f.close_on_resume   = mode == 0;
         f.resume_input      = mode != 0;
         f.pause_replacement = mode == 2;
@@ -604,7 +617,7 @@ static void testUdpPressureRelease(void)
                            f.calls_up == 2 && f.ests == 1 && f.pauses == (mode == 2 ? 4 : 3) &&
                            f.source_paused == (mode == 2),
                        "replacement pressure or association state was overwritten");
-            tunnelDownstreamResume(f.t, f.remotes[1]);
+            tunnelReleaseInput(f.next, f.remotes[1], true);
             twfRequire(! f.source_paused, "replacement pressure could not release");
         }
         end();
@@ -613,7 +626,7 @@ static void testUdpPressureRelease(void)
     begin(false, false, 128);
     startUdp();
     datagram(443, "A", 1, true);
-    tunnelDownstreamPause(f.t, f.remotes[0]);
+    tunnelHoldPressure(f.next, f.remotes[0], true);
     wloopRequestQuiesce(f.env.loop);
     twfRequire(! wloopIsQuiescing(f.env.loop), "request prematurely closed the owner's phase");
     f.resume_input = true;
@@ -629,7 +642,7 @@ static void testUdpPressureRelease(void)
         begin(false, false, 128);
         startUdp();
         datagram(443, "A", 1, true);
-        tunnelDownstreamPause(f.t, f.remotes[0]);
+        tunnelHoldPressure(f.next, f.remotes[0], true);
         if (shutdown)
         {
             wloopCloseNormalAdmission(f.env.loop);
@@ -662,8 +675,8 @@ static void testFirstResponse(void)
                 tunnelUpstreamPayload(f.t, f.line, bytes(wire, n, false, 320));
                 line_t *backend = udp ? f.remotes[0] : f.line;
                 twfRequire(f.ests == ! early && f.calls_down == 0, "Est emitted a standalone response header");
-                tunnelUpstreamPause(f.t, f.line);
-                tunnelUpstreamResume(f.t, f.line);
+                tunnelHoldPressure(f.prev, f.line, false);
+                tunnelReleaseInput(f.prev, f.line, false);
                 if (! udp)
                     tunnelDownstreamPayload(f.t, backend, bytes("", 0, mode != 0, 320));
                 twfRequire(f.calls_down == 0, "Resume or empty input emitted a standalone response header");
@@ -676,7 +689,7 @@ static void testFirstResponse(void)
                     sbufWrite(first, "re", 2);
                 }
                 /* A synchronous admitted reply can complete after receiver Pause. */
-                tunnelUpstreamPause(f.t, f.line);
+                tunnelHoldPressure(f.prev, f.line, false);
                 tunnelDownstreamPayload(f.t, backend, first);
                 const uint8_t  tcp_expected[] = {0, 0, 'r', 'e', 'p', 'l', 'y'};
                 const uint8_t  udp_expected[] = {0, 0, 0, 5, 'r', 'e', 'p', 'l', 'y'};
@@ -694,7 +707,7 @@ static void testFirstResponse(void)
                     twfRequireLineStateZeroed(f.line, f.t, "TCP handoff retained server state");
                 tunnelDownstreamEst(f.t, backend);
                 tunnelDownstreamEst(f.t, backend);
-                tunnelUpstreamResume(f.t, f.line);
+                tunnelReleaseInput(f.prev, f.line, false);
                 twfRequire(f.ests == (udp ? 1U : 2U + ! early) && f.calls_down == 1,
                            "repeated Est was suppressed on TCP or repeated the response header");
                 sbuf_t *later = bytes("tail", 4, true, 320);
@@ -923,7 +936,7 @@ static void testFallbackLocalReplies(void)
         f.auto_est = false;
         tunnelUpstreamPayload(f.t, f.line, bytes("probe", 5, true, 320));
         f.down_paused = true;
-        tunnelUpstreamPause(f.t, f.line);
+        tunnelHoldPressure(f.prev, f.line, false);
         f.boundary = 4;
         f.action   = action;
         tunnelDownstreamPayload(f.t, f.line, bytes("A", 1, true, 320));
@@ -1402,14 +1415,14 @@ static void testEmptyUdpReplies(void)
             f.auto_est = ! early;
             startUdp();
             line_t *backend = f.remotes[0];
-            tunnelUpstreamPause(f.t, f.line);
+            tunnelHoldPressure(f.prev, f.line, false);
             tunnelDownstreamPayload(f.t, backend, bytes("", 0, mode != 0, mode == 1 ? 320 : 0));
             twfRequire(lineIsAlive(f.line) && lineIsAlive(backend) && f.calls_down == 1 && f.down_len == 4 &&
                            ! memcmp(f.down, "\0\0\0\0", 4) && ! f.last_splice && f.ests == ! early,
                        "first empty UDP reply lost combined headers, waited for Est or used a pipe body");
             tunnelDownstreamEst(f.t, backend);
             tunnelDownstreamEst(f.t, backend);
-            tunnelUpstreamResume(f.t, f.line);
+            tunnelReleaseInput(f.prev, f.line, false);
             twfRequire(f.ests == 1 && f.calls_down == 1 && f.down_len == 4,
                        "Est or Resume duplicated the first empty UDP reply");
             tunnelDownstreamPayload(f.t, backend, bytes("", 0, mode != 0, mode == 1 ? 320 : 0));
@@ -1454,7 +1467,7 @@ static void testReentry(void)
             else
                 wire[n++] = 'A';
             if (boundary == 5)
-                tunnelUpstreamPause(f.t, f.line);
+                tunnelHoldPressure(f.prev, f.line, false);
             tunnelUpstreamPayload(f.t, f.line, bytes(wire, n, true, 320));
             if (boundary == 4)
                 tunnelDownstreamPayload(f.t, udp ? f.remotes[0] : f.line, bytes("reply", 5, true, 320));
@@ -1471,20 +1484,6 @@ static void testReentry(void)
     end();
 }
 
-static bool fallback_reply_paused;
-
-static void fallbackReplyPause(tunnel_t *t, line_t *l)
-{
-    fallback_reply_paused = true;
-    onPause(t, l);
-}
-
-static void fallbackReplyResume(tunnel_t *t, line_t *l)
-{
-    fallback_reply_paused = false;
-    onResume(t, l);
-}
-
 static void testFallbackReceiverPressure(void)
 {
     twfSetCase("fallback preserves current receiver pressure across Init");
@@ -1493,28 +1492,22 @@ static void testFallbackReceiverPressure(void)
         for (unsigned i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i)
         {
             begin(true, false, 128);
-            fallback_reply_paused = false;
-            f.fallback->fnPauseU  = fallbackReplyPause;
-            f.fallback->fnResumeU = fallbackReplyResume;
             if (paused)
-                tunnelUpstreamPause(f.t, f.line);
+                tunnelHoldPressure(f.prev, f.line, false);
             twfRequire(f.pauses == 0, "receiver Pause escaped before fallback Init");
             f.boundary = 1;
             f.action   = actions[i];
             tunnelUpstreamPayload(f.t, f.line, bytes("probe", 5, true, 320));
             bool expected = actions[i] == 3 || (actions[i] == 0 && paused);
-            twfRequire(fallback_reply_paused == expected,
+            twfRequire(tunnelConsumerPaused(f.fallback, f.line, false) == expected,
                        "fallback backend received stale or missing receiver pressure after Init");
-            twfRequire(((vlessserver_lstate_t *) lineGetState(f.line, f.t))->response_paused == expected,
+            twfRequire(tunnelConsumerPaused(f.t, f.line, false) == expected,
                        "fallback receiver pressure state did not follow nested callbacks");
-            if (actions[i] == 4)
-                twfRequire(f.pauses == 1 + paused && f.resumes == 1, "fallback lost an early Pause or later Resume");
-            if (actions[i] == 3)
-                twfRequire(f.pauses == 1 + paused, "fallback lost an early or repeated Pause");
             if (expected)
             {
-                tunnelUpstreamResume(f.t, f.line);
-                twfRequire(! fallback_reply_paused, "fallback did not release receiver pressure");
+                tunnelReleaseInput(f.prev, f.line, false);
+                twfRequire(! tunnelConsumerPaused(f.fallback, f.line, false),
+                           "fallback did not release receiver pressure");
             }
             end();
         }
@@ -1522,9 +1515,9 @@ static void testFallbackReceiverPressure(void)
     for (unsigned action = 7; action <= 8; ++action)
     {
         begin(true, false, 128);
-        tunnelUpstreamPause(f.t, f.line);
+        tunnelHoldPressure(f.prev, f.line, false);
         f.boundary = 5;
-        f.action   = action; /* Close from either side during the replayed Pause. */
+        f.action   = action; /* Close from either side on observing the inherited hold. */
         tunnelUpstreamPayload(f.t, f.line, bytes("probe", 5, true, 320));
         /* Source Finish may flush one final admitted batch outside Init;
          * backend Finish must receive neither replay nor reflected Finish. */
@@ -1694,11 +1687,11 @@ static void testRepresentationsAndPipePressure(void)
     begin(true, false, 128);
     ((vlessserver_tstate_t *) tunnelGetState(f.t))->fallback_replay_config.delay_ms = 7;
     tunnelUpstreamPayload(f.t, f.line, bytes("probe", 5, true, 320));
-    tunnelDownstreamPause(f.t, f.line);
+    tunnelHoldPressure(f.fallback, f.line, true);
     tunnelUpstreamPayload(f.t, f.line, bytes("-tail", 5, false, 320));
     fallbackFinishDriveDelayedTask();
     twfRequire(! f.calls_fallback && ! g_fallback_finish_task.pending, "due batch crossed Pause or retried its timer");
-    tunnelDownstreamResume(f.t, f.line);
+    tunnelReleaseInput(f.fallback, f.line, true);
     twfRequire(f.calls_fallback == 1 && f.replay_len == 10 && ! memcmp(f.replay, "probe-tail", 10) &&
                    f.last_splice == (WW_HAVE_SPLICE != 0) && ! g_fallback_finish_task.pending,
                "Resume lost a due batch, reordered its FIFO or changed its representation");
@@ -1706,7 +1699,7 @@ static void testRepresentationsAndPipePressure(void)
     begin(true, false, 128);
     ((vlessserver_tstate_t *) tunnelGetState(f.t))->fallback_replay_config.delay_ms = 7;
     tunnelUpstreamPayload(f.t, f.line, bytes("probe", 5, true, 320));
-    tunnelDownstreamPause(f.t, f.line);
+    tunnelHoldPressure(f.fallback, f.line, true);
     end();
     twfRequire(f.calls_fallback == 1 && f.replay_len == 5 && ! memcmp(f.replay, "probe", 5) &&
                    f.last_splice == (WW_HAVE_SPLICE != 0),

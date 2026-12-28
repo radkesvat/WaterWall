@@ -21,7 +21,7 @@ A new stream from the same source must reject the old generation's write.
 The buffer ledger and line pool must balance after settlement.
 
 `caseTakeoverCancelsUnpublishedTraffic()` replaces the selected generation
-while a write waits for its owner turn or a silent gate. Releasing the
+while a write waits for its owner turn or receiver admission. Releasing the
 old gate must leave the new owner's packets and routes untouched.
 
 ## lwIP normal flows
@@ -37,7 +37,10 @@ connection on that worker gets an ACK one millisecond before its deadline.
 Check the last suffix after handoff and every byte before FIN. Reset and
 drain-budget refusal must cancel the remaining work. The
 [receive fixture](packetstoconnection_receive_batch_test.c) checks receive
-credit through parked delivery and a complete window preceding FIN.
+credit below high water and a complete window preceding FIN on an already
+backlogged line. The shared `kPeerFinWithTail` case keeps a second receive
+in the bridge while the opposite writer needs an ACK. Releasing it must
+preserve the first deadline. Expiry or Abort cancels the suffix.
 
 The [PTC scheduling fixture](packetstoconnection_schedule_rejection_test.c)
 also retires a source range containing a closing, an aborting and an active

@@ -6,7 +6,8 @@
 #include "settings.h"
 #include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
-#include "tunnel_pressure.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
 
 #define i_type fec_route_queue_t
 #define i_key  routing_context_t *
@@ -16,9 +17,6 @@ typedef struct fec_output_s
 {
     buffer_queue_t         packets;
     fec_route_queue_t      routes;
-    tunnel_feedback_wait_t writable;
-    tunnel_feedback_wait_t release;
-    bool                   paused, held;
 } fec_output_t;
 
 typedef struct fec_line_s fec_line_t;
@@ -130,10 +128,14 @@ static void discardRepairRoute(fec_line_t *ls)
     }
 }
 
+static void cancelWriters(fec_line_t *ls)
+{
+    tunnelCancelUpstreamRetry(ls->tunnel, ls->line);
+    tunnelCancelDownstreamRetry(ls->tunnel, ls->line);
+}
+
 static void discardQueue(fec_line_t *ls, fec_output_t *output)
 {
-    tunnelCancelFeedback(&output->writable);
-    tunnelCancelFeedback(&output->release);
     sbuf_t *buf;
     while ((buf = bufferqueuePopFront(&output->packets)) != NULL)
     {
@@ -206,17 +208,15 @@ static void stageDatagram(void *user, const fec_header_t *header, const uint8_t 
 
 static void deliverDatagrams(fec_line_t *ls, bool independent);
 
-static void deliverReady(void *userdata)
+static void deliverWritable(tunnel_t *t, line_t *line)
 {
-    // The decision owns the slot for this writer turn.
-    deliverDatagrams(userdata, false);
+    deliverDatagrams(lineGetState(line, t), false);
 }
 
-static bool hasOutput(const fec_output_t *output)
+static bool hasOutput(fec_line_t *ls, const fec_output_t *output, bool upstream)
 {
-    return ! output->paused && ! tunnelFeedbackPending(&output->writable) &&
-           ((output->held && ! tunnelFeedbackPending(&output->release)) ||
-            bufferqueueGetEntryCount(&output->packets) != 0);
+    return (bufferqueueGetEntryCount(&output->packets) || tunnelInputHeld(ls->tunnel, ls->line, upstream)) &&
+           ! tunnelRetryPending(ls->tunnel, ls->line, upstream);
 }
 
 static fec_output_t *outputFor(fec_line_t *ls, bool upstream)
@@ -225,73 +225,23 @@ static fec_output_t *outputFor(fec_line_t *ls, bool upstream)
     return upstream == (ts->role == kFecClient) ? &ls->wire : &ls->plain;
 }
 
-static void signalSource(fec_line_t *ls, bool upstream, bool pause)
+static bool stopWriter(fec_line_t *ls, fec_output_t *output, bool upstream)
 {
-    if (upstream)
-        tunnelPrevDownstreamPressure(ls->tunnel, ls->line, pause);
-    else
-        tunnelNextUpstreamPressure(ls->tunnel, ls->line, pause);
-}
-
-static void gateInput(fec_line_t *ls, bool upstream, bool block)
-{
-    if (upstream)
-        (block ? tunnelBlockUpstreamPayload : tunnelUnblockUpstreamPayload)(ls->tunnel, ls->line);
-    else
-        (block ? tunnelBlockDownstreamPayload : tunnelUnblockDownstreamPayload)(ls->tunnel, ls->line);
-}
-
-static bool waitWritable(fec_line_t *ls, fec_output_t *output, bool upstream)
-{
-    // A gate may reopen silently. Wait only for this direction's next
-    // handoff and return pressure, never for input held by this writer.
-    return tunnelDecide(
-        ls->tunnel, ls->line, upstream, kTunnelDecisionWritable, false, &output->writable, deliverReady, ls);
-}
-
-/* Preserve repeated notifications on the ordinary relay path. A delayed
- * repair can become ready under Pause, before the next original arrives. */
-static void pressure(tunnel_t *t, line_t *line, bool upstream, bool pause)
-{
-    fec_line_t   *ls     = lineGetState(line, t);
-    fec_output_t *output = outputFor(ls, upstream);
-    const bool    was_paused = output->paused;
-    output->paused       = pause;
-    if (pause)
+    // Expiry, quiescence and retirement leave cleanup with the owner.
+    // A sealed UDP output can discard obsolete whole datagrams while
+    // the opposite writer still needs its input and deadline.
+    if (! tunnelOutputSealed(ls->tunnel, ls->line, upstream))
+        return false;
+    tunnelCancelRetry(ls->tunnel, ls->line, upstream);
+    discardQueue(ls, output);
+    if (output == &ls->wire && ls->repair_route)
     {
-        tunnelCancelFeedback(&output->release);
-        gateInput(ls, upstream, true);
+        fecEncoderDiscardPending(ls->encoder);
+        discardRepairRoute(ls);
+        armTimer(ls); // Preserve only the reverse decoder's expiry.
     }
-    // A due repair can be waiting behind repeated Resume notifications.
-    // Only an actual hold needs to delay release through the writer.
-    if (! pause && (output->held || (was_paused && bufferqueueGetEntryCount(&output->packets))))
-    {
-        output->held = true;
-        discard waitWritable(ls, output, upstream); // Quiescence leaves queued datagrams with the owner.
-    }
-    else if (! output->held)
-    {
-        if (! pause)
-            gateInput(ls, upstream, false);
-        signalSource(ls, upstream, pause);
-    }
-}
-
-static void fecUpstreamPause(tunnel_t *t, line_t *line)
-{
-    pressure(t, line, false, true);
-}
-static void fecUpstreamResume(tunnel_t *t, line_t *line)
-{
-    pressure(t, line, false, false);
-}
-static void fecDownstreamPause(tunnel_t *t, line_t *line)
-{
-    pressure(t, line, true, true);
-}
-static void fecDownstreamResume(tunnel_t *t, line_t *line)
-{
-    pressure(t, line, true, false);
+    tunnelReleaseInput(ls->tunnel, ls->line, upstream);
+    return true;
 }
 
 static void handoff(fec_line_t *ls, fec_output_t *output, bool upstream)
@@ -316,32 +266,33 @@ static void deliverDatagrams(fec_line_t *ls, bool independent)
     size_t   bytes           = 0;
     while (! ls->worker->quiescing && ! atomicLoadRelaxed(&ts->stopping))
     {
-        const bool wire = hasOutput(&ls->wire);
-        if (! wire && ! hasOutput(&ls->plain))
+        const bool wire_up = ts->role == kFecClient;
+        const bool wire    = hasOutput(ls, &ls->wire, wire_up);
+        if (! wire && ! hasOutput(ls, &ls->plain, ! wire_up))
             break;
-        fec_output_t      *output   = wire ? &ls->wire : &ls->plain;
-        const bool         upstream = wire == (ts->role == kFecClient);
+        fec_output_t *output   = wire ? &ls->wire : &ls->plain;
+        const bool    upstream = wire == wire_up;
         /* A parity or recovery burst can exceed the normal-line limit.
          * Keep each unsent datagram and its route charged together. A
          * suspended wire must still allow decoded traffic to progress. */
-        const bool blocked = tunnelNeighborPayloadBlocked(t, line, upstream);
         // Give a queued peer change or Finish one turn before another
         // timer handoff. The writer then waits only on its output path.
         // Each submitted repair already carries the original peer ID.
-        const bool defer = independent && tunnelDispatchHasRunnableEntries(line);
-        if (blocked || defer || packets == 64 || bytes >= kTunnelPayloadHandoffBytes ||
-            tunnelPressurePending(t, line, upstream))
+        const bool defer = (independent && tunnelDispatchHasRunnableEntries(line)) || packets == 64 ||
+                           bytes >= kTunnelPayloadHandoffBytes;
+        const tunnel_progress_t progress =
+            defer ? tunnelYieldWriter(t, line, upstream) : tunnelWrite(t, line, upstream);
+        if (progress == kTunnelFlowStopped)
         {
-            if (! waitWritable(ls, output, upstream))
+            if (! stopWriter(ls, output, upstream))
                 break;
-            if (! blocked)
-                continue;
-            tunnelCancelFeedback(&output->release);
-            gateInput(ls, upstream, true);
-            if (output->held)
-                continue;
-            output->held = true;
-            signalSource(ls, upstream, true);
+        }
+        else if (progress == kTunnelFlowWaiting)
+        {
+            // A voluntary yield alone does not stop the producer. Keep
+            // queued input behind a writer blocked by pressure or a gate.
+            if (tunnelConsumerPaused(t, line, upstream) || tunnelNeighborPayloadBlocked(t, line, upstream))
+                tunnelHoldInput(t, line, upstream);
         }
         else if (bufferqueueGetEntryCount(&output->packets))
         {
@@ -350,21 +301,7 @@ static void deliverDatagrams(fec_line_t *ls, bool independent)
             handoff(ls, output, upstream);
         }
         else
-        {
-            gateInput(ls, upstream, false);
-            // Replay can produce another block of parity and close the
-            // writer again. A release wait must never park that writer.
-            if (tunnelReceiverPayloadPending(t, line, upstream))
-            {
-                if (! tunnelDecide(
-                        t, line, upstream, kTunnelDecisionInputDrained, false, &output->release, deliverReady, ls))
-                    break;
-                continue;
-            }
-            tunnelCancelFeedback(&output->release);
-            output->held = false;
-            signalSource(ls, upstream, false);
-        }
+            tunnelReleaseInput(t, line, upstream);
         /* An earlier relay can reject nested input. Its same-direction
          * Finish reaches the idle timer slot even while this receiver runs. */
         if (independent && ! lineCanStartWork(line, t))
@@ -452,6 +389,7 @@ static bool selectPeer(fec_line_t *ls, const fec_header_t *header, fec_role_t ro
     {
         fecEncoderDiscardPending(ls->encoder);
         discardRepairRoute(ls);
+        cancelWriters(ls);
         discardQueue(ls, &ls->wire);
         discardQueue(ls, &ls->plain);
     }
@@ -585,9 +523,8 @@ static void finish(tunnel_t *t, line_t *line, bool upstream)
     fec_output_t *output = outputFor(ls, upstream);
     /* A timer already in a handoff can receive Finish at this idle slot.
      * Cancel its suffix. Never generate new repairs or wait during close. */
-    while (! ls->draining && ! output->paused && bufferqueueGetEntryCount(&output->packets) &&
-           tunnelCanSend(t, line, upstream) && ! tunnelNeighborPayloadBlocked(t, line, upstream) &&
-           ! tunnelPressurePending(t, line, upstream))
+    while (! ls->draining && ! tunnelConsumerPaused(t, line, upstream) && bufferqueueGetEntryCount(&output->packets) &&
+           tunnelCanSend(t, line, upstream) && ! tunnelNeighborPayloadBlocked(t, line, upstream))
         handoff(ls, output, upstream);
 }
 
@@ -617,10 +554,7 @@ static void fecWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_
     worker->quiescing    = true;
     for (fec_line_t *ls = worker->lines; ls; ls = ls->next)
     {
-        tunnelCancelFeedback(&ls->wire.writable);
-        tunnelCancelFeedback(&ls->plain.writable);
-        tunnelCancelFeedback(&ls->wire.release);
-        tunnelCancelFeedback(&ls->plain.release);
+        cancelWriters(ls);
         cancelTimer(ls);
     }
 }
@@ -656,18 +590,16 @@ tunnel_t *fecTunnelCreate(node_t *node, fec_role_t role)
     ts->role         = role;
     ts->workers      = memoryAllocateZero(sizeof(*ts->workers) * getWorkersCount());
     atomic_init(&ts->stopping, false);
-    t->fnInitU          = fecUpstreamInit;
-    t->fnPayloadU       = fecUpstreamPayload;
-    t->fnPayloadD       = fecDownstreamPayload;
-    t->fnFinishU        = fecUpstreamFinish;
-    t->fnFinishD        = fecDownstreamFinish;
-    t->onLineCleanup    = closeLine;
-    t->fnPauseU         = fecUpstreamPause;
-    t->fnResumeU        = fecUpstreamResume;
-    t->fnPauseD         = fecDownstreamPause;
-    t->fnResumeD        = fecDownstreamResume;
-    t->onQuiesceRequest = fecQuiesceRequest;
-    t->onWorkerQuiesce  = fecWorkerQuiesce;
-    t->onDestroy        = fecDestroyTunnel;
+    t->fnInitU           = fecUpstreamInit;
+    t->fnPayloadU        = fecUpstreamPayload;
+    t->fnPayloadD        = fecDownstreamPayload;
+    t->fnFinishU         = fecUpstreamFinish;
+    t->fnFinishD         = fecDownstreamFinish;
+    t->onLineCleanup     = closeLine;
+    t->onRetryUpstream   = deliverWritable;
+    t->onRetryDownstream = deliverWritable;
+    t->onQuiesceRequest  = fecQuiesceRequest;
+    t->onWorkerQuiesce   = fecWorkerQuiesce;
+    t->onDestroy         = fecDestroyTunnel;
     return t;
 }

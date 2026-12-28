@@ -752,7 +752,7 @@ acknowledge uncertain reports from the old lineage.
   allocation charge per line. The aggregate response allocation limit across a server's lines
   is 256 MiB. Refusal closes only that line and releases its retained storage.
 - Responses drain in FIFO order through at most 16 KiB stream chunks, preserving chain padding across
-  worker turns. Pause gates endpoint output; active backing allocations remain charged until release.
+  worker turns. The server waits for a writable output and keeps active buffers charged until delivery.
 - Temporary construction retains at most one bounded response frame, one growing message (each at most 16 MiB plus
   envelope), one bounded serialized JSON text (16 MiB plus five spare printer bytes), and one output chunk. Allocation
   replacement may briefly overlap old/new storage. Message construction grows capacity geometrically within the cap. JSON trees, account tables, pools and transport queues are separate;
@@ -1988,9 +1988,9 @@ message requests close with `tunnelCloseFrom(t, line)`. Only the
 initialized path toward the owner receives orderly Finish. Abort skips
 ordinary Finish and runs the same cleanup.
 
-Before resuming a backlog on the owning worker, wait for earlier chunks
-and their return pressure. If a receiver blocks silently, the writer
-wakes when that input reopens. Line and server reservations remain
+Before sending a queued chunk, the owning worker waits for earlier chunks
+to reach the receiver and checks current output pressure. A blocked writer
+requests one retry when the path reopens. Line and server reservations remain
 charged until delivery settles or the endpoint retires.
 
 ### User Database Performance

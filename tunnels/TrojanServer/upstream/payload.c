@@ -39,7 +39,7 @@ void trojanserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
     /* A suspended datagram pump cannot drain this input yet. */
-    if (ls->waiting_for_creator || tunnelFeedbackPending(&ls->input_ready))
+    if (ls->waiting_for_creator || tunnelNotifyPending(t, l, true, kNotifyTurn))
     {
         assert(trojanserverIsUdp(ls));
         if (! bufferreaderSettle(&ls->reader, kTrojanServerMaxInputCharge))

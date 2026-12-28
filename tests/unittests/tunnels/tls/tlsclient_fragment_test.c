@@ -7,6 +7,8 @@
 #include "TlsClient/structure.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
+#include "net/tunnel_progress.h"
+#include "tunnel_flow_advanced.h"
 #include "wloop_internal.h"
 
 static twf_worker_env_t env;
@@ -208,7 +210,7 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         /* The TLS startup hold absorbs the duplicate Pause. Transport
          * Est still reaches the owner and can close during this write. */
-        tunnelPrevDownstreamPause(backend, l);
+        tunnelHoldPressure(backend, l, true);
         tunnelPrevDownstreamEst(backend, l);
     }
 }
@@ -251,8 +253,6 @@ static void openLine(const char *settings)
     twfRequire(previous != NULL, "source constructor failed");
     previous->fnFinishD   = previousFinish;
     previous->fnEstD      = previousEst;
-    previous->fnPauseD    = previousSignal;
-    previous->fnResumeD   = previousSignal;
     backend               = tunnelCreate(&backend_node, 0, 0);
     twfRequire(backend != NULL, "backend constructor failed");
     backend_node.instance = backend;
@@ -357,22 +357,22 @@ int main(void)
     memoryZero(sbufGetMutablePtr(upload), sbufGetLength(upload));
     tunnelNextUpstreamPayload(previous, line, upload);
     twfRequire(tunnelReceiverPayloadPending(tls, line, true), "missing held application input");
-    tunnelPrevDownstreamPause(backend, line);
+    tunnelHoldPressure(backend, line, true);
     tunnelPrevDownstreamEst(backend, line);
     twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && prev_est == 1 && ! writes,
                "wire Pause stopped Est or leaked fragments");
-    tunnelBlockUpstreamPayload(transport_helper, line);
-    tunnelPrevDownstreamResume(backend, line);
+    tunnelHoldUpstreamInput(transport_helper, line);
+    tunnelReleaseInput(backend, line, true);
     twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && ! writes && fs->head && ! wloopDeferPending(&fs->wake),
                "fragmenter polled or wrote through the blocked transport helper");
-    tunnelUnblockUpstreamPayload(transport_helper, line);
+    tunnelReleaseUpstreamInput(transport_helper, line);
     for (unsigned i = 0; i < 4 && writes < 3; ++i)
         twfRequire(wloopProcessEvents(env.loop, 0) >= 0, "queued suffix wake");
     twfRequire(prev_est == 1 && writes == 3 && lengths[0] == 250 && lengths[1] == 50 && wire_size == expected_size &&
                    memoryCompare(wire, expected, expected_size) == 0 && tunnelReceiverPayloadPending(tls, line, true),
                "fragmented ClientHello stalled behind the held upload or changed bytes");
     twfRequire(tunnelIsTransparentForLine(fragment, line), "completed private fragment helper still active");
-    tunnelPrevDownstreamResume(backend, line);
+    tunnelReleaseInput(backend, line, true);
     twfRequire(writes == 3, "Resume repeated completed output");
     sourceFinish();
     twfRequire(line->close_item && tunnelReceiverPayloadPending(tls, line, true) && ! next_finishes,
@@ -429,7 +429,7 @@ int main(void)
         {
             twfRequire(line->close_item && writes == 1 && ! next_finishes,
                        "paused ClientHello suffix lost its ordered Finish");
-            tunnelPrevDownstreamResume(backend, line);
+            tunnelReleaseInput(backend, line, true);
         }
         for (unsigned i = 0; i < 8 && lineIsAlive(line); ++i)
             twfRequire(wloopProcessEvents(env.loop, 0) >= 0, "fragment close continuation");

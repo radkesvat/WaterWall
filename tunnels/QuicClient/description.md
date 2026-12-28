@@ -156,17 +156,16 @@ The client relays each carrier `Est` downstream to its application. The
 server relays each service `Est` downstream to its carrier. The handshake
 and stream opening proceed independently of these notifications.
 Before readiness, client application data waits in FIFO order under hard
-budgets. Carrier Pause and Resume propagate to the application, including
-repeats, while the local send hold is clear. A carrier Resume cannot
-clear that local hold. QUIC loss alarms, ACK processing and ordered ready
-output continue through advisory Pause.
+budgets. Carrier pressure and the local send queue can each pause the
+application producer. It can resume once both conditions clear. QUIC
+loss alarms, ACK processing and ordered output already ready to send
+continue while the producer is paused.
 QUIC blocks application input and pauses the producer when any
 retained byte count, entry count or allocation charge exceeds three quarters
 of its limit. It resumes only when all three fall below one half; equality
 preserves the hold. The allocation limit is twice the byte budget. ACK-only
 input can release accepted send storage and clear this pressure.
-WaterWall replays queued writes when the local hold clears. A carrier
-Pause keeps the producer paused independently.
+WaterWall replays queued writes when the local hold clears.
 
 Configured byte and entry limits apply independently to the documented
 backlogs. WaterWall-owned retained allocation charge is also bounded to twice
@@ -174,14 +173,14 @@ the associated byte budget. Accepted send chunks remain charged while
 unacknowledged; a later ACK cannot bypass an earlier outstanding ledger entry.
 These limits do not claim a hard cap on every QUICHE heap allocation.
 
-An adjacent UDP adapter may stop reads during an external Pause, including
+An adjacent UDP adapter may stop reads while the application reader is paused, including
 ACK ingress. A finite pause can recover; a sufficiently long pause may expire
 QUIC deadlines. Both nodes block splice and do not implement connection pooling,
 migration across carrier lines, NAT-rebinding reassociation, resumption or 0-RTT.
 
 While the application path is open, QUIC waits for WaterWall to hand off
-earlier decoded bytes before processing the peer's stream FIN. A temporary
-Pause preserves that order.
+earlier decoded bytes before processing the peer's stream FIN. This order
+also holds when the application pauses temporarily.
 
 If the application's TCP adapter sees EOF on a read, replies that WaterWall
 already queued there can still drain in order. Once the path to the

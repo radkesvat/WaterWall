@@ -5,6 +5,7 @@
 #include "HttpServer/interface.h"
 #include "HttpServer/structure.h"
 #include "fixtures/managed_lines.h"
+#include "net/tunnel_flow_advanced.h"
 #include "worker_fixture.h"
 
 enum
@@ -55,19 +56,20 @@ static void serviceInit(tunnel_t *t, line_t *line)
     tunnelPrevDownstreamEst(t, line);
 }
 
-static void servicePause(tunnel_t *t, line_t *line)
-{
-    require(t == hw.service && line == hw.main && lineIsOnCurrentWorker(line) && atomicLoadRelaxed(&hw.bytes) == 0,
-            "saved download pressure arrived after upload bytes");
-    atomicAddExplicit(&hw.pauses, 1, memory_order_release);
-}
 static void serviceResume(tunnel_t *t, line_t *line)
 {
     require(t == hw.service && line == hw.main && lineIsOnCurrentWorker(line), "wrong split Resume path");
-    atomicAddExplicit(&hw.resumes, 1, memory_order_release);
+    if (tunnelProduceDownstream(t, line) == kTunnelFlowProceed)
+        atomicAddExplicit(&hw.resumes, 1, memory_order_release);
 }
 static void serviceBody(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
+    if (atomicLoadRelaxed(&hw.bytes) == 0)
+    {
+        require(tunnelConsumerPaused(t, line, false) && tunnelProduceDownstream(t, line) == kTunnelFlowWaiting,
+                "saved download pressure arrived after upload bytes");
+        atomicAddExplicit(&hw.pauses, 1, memory_order_release);
+    }
     require(t == hw.service && line == hw.main && lineIsOnCurrentWorker(line) && atomicLoadRelaxed(&hw.pauses) == 1,
             "split upload bypassed pressure or service Init");
     const size_t length = sbufGetLength(buf);
@@ -141,7 +143,7 @@ static void perform(worker_t *worker, void *signal, void *argument, void *unused
         tunnelNextUpstreamInit(hw.owner, line);
         if (wid == hw.download)
         {
-            tunnelNextUpstreamPause(hw.owner, line);
+            tunnelHoldPressure(hw.owner, line, false);
             tunnelNextUpstreamPayload(
                 hw.owner,
                 line,
@@ -158,7 +160,7 @@ static void perform(worker_t *worker, void *signal, void *argument, void *unused
         break;
     }
     case kResume:
-        tunnelNextUpstreamResume(hw.owner, hw.halves[wid]);
+        tunnelReleaseInput(hw.owner, hw.halves[wid], false);
         break;
     case kReply:
         tunnelPrevDownstreamPayload(hw.service, hw.main, makePayload(hw.main, "reply", 0));
@@ -238,8 +240,7 @@ void testHttpSplitWorkers(void)
             hw.service->fnInitU    = serviceInit;
             hw.service->fnPayloadU = serviceBody;
             hw.service->fnFinishU  = serviceFinish;
-            hw.service->fnPauseU   = servicePause;
-            hw.service->fnResumeU  = serviceResume;
+            hw.service->onRetryDownstream = serviceResume;
             tunnel_t       *path[] = {hw.owner, hw.wrapper, hw.http, hw.service};
             tunnel_chain_t *chain  = twfChainCreateForWorkers(path, ARRAY_SIZE(path), false, getWorkersCount());
             hw.wrapper->onStart(hw.wrapper);

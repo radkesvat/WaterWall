@@ -1,21 +1,8 @@
+#include "../../Internals/paired_pressure.h"
 #include "internal.h"
 #include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
-
-void vlessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused)
-{
-    vlessserver_lstate_t *remote   = lineGetState(remote_l, t);
-    line_t               *client_l = remote->client_line;
-    /* WW withdraws a delivered Pause as the edge seals. Keep the
-     * carrier hold until cleanup removes the retired association. */
-    if (client_l == NULL || ! tunnelDispatchAdmitCallback(client_l, t) || ! tunnelCanSend(t, remote_l, true))
-        return;
-    vlessserver_lstate_t *client = lineGetState(client_l, t);
-    if (client->udp_remote_line != remote_l)
-        return;
-    client->udp_backend_paused = paused;
-    vlessserverReconcileUdpSourcePermission(t, client_l);
-}
+#include "tunnel_flow_advanced.h"
 
 static line_t *vlessserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, vlessserver_lstate_t *client_ls)
 {
@@ -38,10 +25,9 @@ static line_t *vlessserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l
     vlessserverApplyDestinationContext(remote_l, &client_ls->udp_target, true);
     client_ls->udp_remote_line = remote_l;
     /* A protected carrier turn publishes the association before Init.
-     * Submit permission and datagrams behind that selected Init. */
+     * Publish permission before the queued Init and datagrams can run. */
     tunnelNextUpstreamInit(t, remote_l);
-    if (client_ls->response_paused && tunnelCanSend(t, client_l, false))
-        tunnelNextUpstreamPause(t, remote_l);
+    pairedPressureStart(t, client_l, remote_l);
     return remote_l;
 }
 
@@ -54,12 +40,28 @@ bool vlessserverStartUdpBranch(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls,
     return true;
 }
 
-/* Yield between batches of datagrams. Receiver Pause still applies to every new
- * backend, including one recreated for the suffix on a later turn. */
-static void resumeParser(void *userdata)
+/* A destination slot reports capacity. Only the carrier runs the parser.
+ * Retirement of the same destination can wake it for a replacement. */
+void vlessserverProgress(tunnel_t *t, line_t *line)
 {
-    vlessserver_lstate_t *ls = userdata;
-    discard               vlessserverDrainUdpPackets(ls->tunnel, ls->line, ls);
+    vlessserver_lstate_t *ls = lineGetState(line, t);
+    if (ls->line_kind == kVlessServerLineKindUdpRemote)
+    {
+        line_t *client = ls->client_line;
+        if (! client || ! tunnelDispatchAdmitCallback(client, t))
+            return;
+        pairedPressureProgress(t, line, client, true);
+        if (tunnelNotified(t, line, true, kNotifyCapacity) && ! tunnelRequestTurn(t, client, true, false))
+            tunnelFailLine(t, client);
+        return;
+    }
+    if (ls->udp_remote_line)
+        pairedPressureProgress(t, line, ls->udp_remote_line, false);
+    if (tunnelNotified(t, line, true, kNotifyTurn))
+    {
+        ls->waiting_for_remote = false;
+        discard vlessserverDrainUdpPackets(t, line, ls);
+    }
 }
 
 static void continueInput(void *userdata)
@@ -67,16 +69,17 @@ static void continueInput(void *userdata)
     vlessserver_lstate_t *ls = userdata;
     tunnel_t             *t  = ls->tunnel;
     line_t               *l  = ls->line;
-    if (! lineCanStartWork(l, t))
+    if (! tunnelDispatchAdmitCallback(l, t))
         return;
     line_t *remote = ls->udp_remote_line;
     if (remote && tunnelPayloadBatchShouldYield(remote, true, kVlessUdpBurst))
     {
-        if (! tunnelContinueProducer(t, l, remote, true, kVlessUdpBurst, &ls->input_ready, resumeParser, ls))
+        ls->waiting_for_remote = true;
+        if (tunnelDispatchAdmitCallback(remote, t) && ! tunnelNotifyCapacity(t, remote, true, false, kVlessUdpBurst))
             tunnelFailLine(t, l);
         return;
     }
-    if (! tunnelDecide(t, l, true, kTunnelDecisionReady, false, &ls->input_ready, resumeParser, ls))
+    if (! tunnelRequestTurn(t, l, true, false))
         tunnelFailLine(t, l);
 }
 

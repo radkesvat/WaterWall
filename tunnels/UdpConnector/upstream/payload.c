@@ -4,6 +4,7 @@
 
 #include "loggers/dns_logger.h"
 #include "net/tunnel_dispatch.h"
+#include "net/tunnel_flow_advanced.h"
 
 typedef enum udpconnector_packet_peer_result_e
 {
@@ -37,14 +38,11 @@ static bool queueWrite(tunnel_t *t, line_t *l, udpconnector_lstate_t *ls, buffer
     }
     const buffer_budget_cost_t used = bufferbudgetGetUsage(&ls->write_budget);
     if (used.bytes >= kUdpMinPauseQueueSize || used.charge >= kUdpMinPauseQueueSize)
-    {
-        tunnelBlockUpstreamPayload(t, l);
-        if (! ls->queue_pause_sent && tunnelCanSend(t, l, false))
-        {
-            ls->queue_pause_sent = true;
-            tunnelPrevDownstreamPause(t, l);
-        }
-    }
+        tunnelHoldUpstreamInput(t, l);
+    else if (tunnelInputReleasing(t, l, true))
+        // A small lookup started during replay keeps the existing Pause,
+        // while other queued destinations may still enter below threshold.
+        tunnelHoldPressure(t, l, true);
     return true;
 }
 
@@ -130,34 +128,12 @@ static void udpconnectorWriteToPeer(tunnel_t *t, line_t *l, udpconnector_tstate_
     discard udpconnectorWriteUsingBinding(l, ts, ls, binding, buf);
 }
 
-static void releaseQueuedSender(void *userdata)
-{
-    udpconnector_lstate_t *ls = userdata;
-    assert(ls->queue_pause_sent);
-    if (ls->socket_lost || bufferbudgetGetUsage(&ls->write_budget).charge > 0 ||
-        udpconnectorGetLineWorkerPool(tunnelGetState(ls->tunnel), ls->line)->quiescing)
-        return;
-    ls->queue_pause_sent = false;
-    tunnelPrevDownstreamResume(ls->tunnel, ls->line);
-}
-
 static void udpconnectorMaybeResumeQueuedSender(udpconnector_lstate_t *ls)
 {
-    if (bufferbudgetGetUsage(&ls->write_budget).charge != 0)
-        return;
-
-    // Called from a protected Payload or a DNS callback holding the line.
-    // Open even a sealed edge so older input can run ahead of Finish.
-    tunnel_t *t    = ls->tunnel;
-    line_t   *line = ls->line;
-    if (tunnelInputBlocked(t, line, true))
-        tunnelUnblockUpstreamPayload(t, line);
-    if (lineCanStartWork(line, t) && ls->queue_pause_sent && tunnelCanSend(t, line, false))
-    {
-        const bool admitted = tunnelDecide(
-            t, line, true, kTunnelDecisionInputDrained, false, &ls->write_feedback, releaseQueuedSender, ls);
-        discard admitted; // Quiescence keeps the hold through owner drain.
-    }
+    // All destinations share one hold. Open for earlier input even after
+    // the sender closes, so Finish can follow the last admitted datagram.
+    if (bufferbudgetGetUsage(&ls->write_budget).charge == 0)
+        tunnelReleaseUpstreamInput(ls->tunnel, ls->line);
 }
 
 static void udpconnectorPacketDestinationDropPending(udpconnector_lstate_t             *ls,

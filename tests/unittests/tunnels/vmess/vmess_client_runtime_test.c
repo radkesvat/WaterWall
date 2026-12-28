@@ -6,9 +6,11 @@
 #include "fixtures/dispatch_timers.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/protocols/flow_probe.h"
 #include "fixtures/protocols/proxy_deadline.h"
 #include "loggers/network_logger.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 #include "wloop_internal.h"
 
 #include "vectors.h"
@@ -171,7 +173,7 @@ static void queueAtLimit(bool upload, bool oversized)
     const unsigned count = oversized ? 1 : f.charge_limit ? 1024 : 2;
     const unsigned calls = upload ? f.up_calls : f.down_calls;
     const size_t   overhead  = tunnelQueuedEventSize() + sizeof(sbuf_t) + kSbufAllocationAlignment + 64;
-    size_t         remaining = kLineQueueLimit - count * overhead;
+    size_t         remaining = kLinePayloadLimit - count * overhead;
     for (unsigned i = 0; i < count; ++i)
     {
         const int    step   = i + 1 == count ? f.limit_step : 0;
@@ -194,7 +196,7 @@ static void queueAtLimit(bool upload, bool oversized)
             tunnelPrevDownstreamPayload(f.next, f.carrier, buf);
         const bool refused = f.charge_limit && step > 0;
         if (f.charge_limit && ! step && i + 1 == count)
-            twfRequire(! remaining && lineQueuedCost(f.application, upload).charge == kLineQueueLimit,
+            twfRequire(! remaining && lineQueuedCost(f.application, upload).charge == kLinePayloadLimit,
                        "dispatcher did not charge all record storage");
         twfRequire((upload ? f.up_calls : f.down_calls) == calls &&
                        lineRunnableEventCount(f.application) == i + ! refused &&
@@ -242,7 +244,7 @@ static void act(unsigned boundary)
     if (action == 5)
         reply("nested");
     if (action == 6)
-        tunnelDownstreamPause(f.client, f.carrier);
+        tunnelHoldPressure(f.next, f.carrier, true);
     if (action == 7 || action == 8)
     {
         vmessclient_lstate_t      *ls      = lineGetState(f.carrier, f.client);
@@ -254,6 +256,8 @@ static void act(unsigned boundary)
         twfRequire(bufferpoolQueryBestFit(lineGetBufferPool(f.application), sizeof(chunk), 64, &fit),
                    "nested transmit fixture geometry");
         const size_t count = (kVmessClientMaxOrderCharge - initial.charge) / fit.allocation_charge + (action == 8);
+        twfRequire(count <= kLinePayloadLimit / (fit.allocation_charge + tunnelQueuedEventSize()),
+                   "queued writes no longer fit the dispatcher's Payload limit");
         f.queued_bytes     = count * sizeof(chunk);
         for (size_t i = 0; i < count; ++i)
             sendApplication(chunk, sizeof(chunk));
@@ -273,8 +277,8 @@ static void act(unsigned boundary)
         twfRequire(bufferpoolQueryBestFit(lineGetBufferPool(f.carrier), sizeof(body), 64, &fit),
                    "nested receive fixture geometry");
         /* Bound both the allocation and the full encoded reply. */
-        const size_t count =
-            min(kVmessClientMaxOrderCharge / fit.allocation_charge, (size_t) kVmessClientMaxOrderBytes / 1024);
+        const size_t count = min(kLinePayloadLimit / (fit.allocation_charge + tunnelQueuedEventSize()),
+                                 (size_t) kVmessClientMaxOrderBytes / 1024);
         f.queued_bytes     = count * (sizeof(body) - 1);
         for (size_t i = 0; i < count; ++i)
             reply(body);
@@ -345,8 +349,13 @@ static void nextFinish(tunnel_t *t, line_t *l)
     ++f.transport_finishes;
     f.up_size_at_finish = f.up_size;
 }
+static void pauseSignal(tunnel_t *t, line_t *l);
+static void resumeSignal(tunnel_t *t, line_t *l);
 static void nextInit(tunnel_t *t, line_t *l)
 {
+    static twf_flow_probe_t sink;
+    if (tunnelCanSend(t, l, false))
+        twfProbeFlow(&sink, t, l, false, pauseSignal, resumeSignal);
     discard t;
     ++f.init_count;
     if (f.carrier == NULL)
@@ -430,10 +439,11 @@ static cJSON *configuration(const char *security, bool udp)
 }
 /* Queue independent application work in front of the new carrier.
  * Its Init and request must progress during that backlog. */
-static void queueCarrier(tunnel_t *owner, line_t *application)
+static void queueCarrier(tunnel_t *owner, line_t *application, sbuf_t *trigger)
 {
+    lineReuseBuffer(application, trigger);
     for (unsigned i = 0; i < queued_before_init; ++i)
-        tunnelDownstreamResume(owner, application);
+        tunnelDownstreamEst(owner, application);
     tunnelNextUpstreamInit(owner, application);
     vmessclient_lstate_t *app = lineGetState(application, f.client);
     f.carrier                 = app->carrier_line;
@@ -507,9 +517,7 @@ static void begin(cJSON *settings, bool udp)
     f.next->fnInitU    = nextInit;
     f.prev->fnEstD     = established;
     f.prev->fnPayloadD = f.next->fnPayloadU = payload;
-    f.prev->fnPauseD = f.next->fnPauseU = pauseSignal;
-    f.prev->fnResumeD = f.next->fnResumeU = resumeSignal;
-    f.boundary                            = 1;
+    f.boundary                              = 1;
     f.action                              = initial_action;
     if (initial_resolved_ip != NULL)
     {
@@ -525,11 +533,13 @@ static void begin(cJSON *settings, bool udp)
         wloopBeginQuiesce(f.env.loop);
     if (initial_action == kInitQueuedCarrier || initial_action == kInitStopBeforeCarrier)
     {
-        f.prev->fnPauseU = queueCarrier;
-        tunnelUpstreamPause(f.prev, f.application);
+        f.prev->fnPayloadU = queueCarrier;
+        tunnelUpstreamPayload(f.prev, f.application, bufferpoolGetSmallBuffer(lineGetBufferPool(f.application)));
         return;
     }
     tunnelNextUpstreamInit(f.prev, f.application);
+    static twf_flow_probe_t source;
+    twfProbeFlow(&source, f.prev, f.application, true, pauseSignal, resumeSignal);
 }
 static void end(void)
 {
@@ -659,7 +669,7 @@ static void timing(void)
         twfRequire(ls->first_payload.timer != NULL && f.up_calls == 0, "live Init did not arm one idle timer");
         pump(25);
         twfRequire(udp ? f.up_size == 0 : f.up_size != 0, "idle header pressure semantics changed");
-        tunnelDownstreamResume(f.client, f.carrier);
+        tunnelReleaseInput(f.next, f.carrier, true);
         twfRequire(f.up_calls == 1 && f.est_count == 0, "idle request did not send exactly once without Est");
         readRequest();
         twfRequire(f.up_size == f.request_size, "idle request contains body");
@@ -766,7 +776,8 @@ static void stopWorker(void)
 
 static void queuedCarrierStartup(void)
 {
-    const unsigned counts[] = {kTunnelDispatchQuantum - 1, kTunnelDispatchQuantum, kTunnelDispatchQuantum + 1, 4097};
+    const unsigned counts[] = {
+        kTunnelDispatchQuantum - 1, kTunnelDispatchQuantum, kTunnelDispatchQuantum + 1, 4 * kTunnelDispatchQuantum + 1};
     for (size_t i = 0; i < ARRAY_SIZE(counts); ++i)
     {
         queued_before_init = counts[i];
@@ -798,13 +809,14 @@ static void queuedCarrierStartup(void)
     end();
 }
 
-static void queueCarrierPressure(tunnel_t *owner, line_t *application)
+static void queueCarrierPressure(tunnel_t *owner, line_t *application, sbuf_t *trigger)
 {
+    lineReuseBuffer(application, trigger);
     discard owner;
     discard application;
     for (unsigned i = 0; i < 3 * kTunnelDispatchQuantum; ++i)
         tunnelPrevDownstreamEst(f.next, f.carrier);
-    tunnelPrevDownstreamPause(f.next, f.carrier);
+    tunnelHoldPressure(f.next, f.carrier, true);
 }
 
 static void queuedCarrierTimer(void)
@@ -825,15 +837,17 @@ static void queuedCarrierTimer(void)
     for (unsigned stop = 0; stop < 2; ++stop)
     {
         begin(configuration("aes-128-gcm", true), true);
-        f.prev->fnPauseU = queueCarrierPressure;
-        tunnelUpstreamPause(f.prev, f.application);
+        f.prev->fnPayloadU = queueCarrierPressure;
+        tunnelUpstreamPayload(f.prev, f.application, bufferpoolGetSmallBuffer(lineGetBufferPool(f.application)));
         vmessclient_lstate_t *ls = lineGetState(f.carrier, f.client);
-        twfRequire(lineRunnableEventCount(f.carrier) > kTunnelDispatchQuantum && f.pauses == 0,
+        twfRequire(lineRunnableEventCount(f.carrier) > kTunnelDispatchQuantum &&
+                       tunnelConsumerPaused(f.client, f.carrier, true),
                    "carrier pressure did not wait beyond the worker turn");
         ls->first_payload.deadline_us = getHRTimeUs() - 1;
         wtimerTestMakePendingOneShot(ls->first_payload.timer);
         discard wloopProcessEvents(f.env.loop, 0);
-        twfRequire(tunnelFeedbackPending(&ls->due_wake) && f.up_calls == 0,
+        twfRequire(firstPayloadWindowIsDue(&ls->first_payload) &&
+                       tunnelNotifyPending(f.client, f.carrier, true, kNotifyPressure) && f.up_calls == 0,
                    "timer did not retain the idle request behind pressure");
         if (stop)
             stopWorker();
@@ -844,7 +858,7 @@ static void queuedCarrierTimer(void)
             twfRequire(f.est_count == 1 && f.pauses == 1 && f.up_calls == 0 &&
                            firstPayloadWindowIsDue(&ls->first_payload),
                        "idle header overtook queued pressure or lost the elapsed timer");
-            tunnelPrevDownstreamResume(f.next, f.carrier);
+            tunnelReleaseInput(f.next, f.carrier, true);
             twfRequire(f.up_calls == 1 && ! firstPayloadWindowIsDue(&ls->first_payload),
                        "carrier failed to deliver the due idle header once");
         }
@@ -852,8 +866,9 @@ static void queuedCarrierTimer(void)
     }
 }
 
-static void queueWireBatch(tunnel_t *owner, line_t *application)
+static void queueWireBatch(tunnel_t *owner, line_t *application, sbuf_t *trigger)
 {
+    lineReuseBuffer(application, trigger);
     discard owner;
     discard application;
     sbuf_t *batch = f.wire_batch;
@@ -882,8 +897,8 @@ static void coalescedUdp(void)
         }
         f.wire_batch = bytes(f.carrier, wire, used);
         memoryFree(wire);
-        f.prev->fnPauseU = queueWireBatch;
-        tunnelUpstreamPause(f.prev, f.application);
+        f.prev->fnPayloadU = queueWireBatch;
+        tunnelUpstreamPayload(f.prev, f.application, bufferpoolGetSmallBuffer(lineGetBufferPool(f.application)));
         vmessclient_lstate_t *ls = lineGetState(f.carrier, f.client);
         twfRequire(lineCanStartWork(f.application, f.client) && f.down_calls > 0 &&
                        f.down_calls <= kTunnelDispatchQuantum &&
@@ -955,17 +970,17 @@ static void reentryAndPressure(void)
     for (unsigned udp = 0; udp < 2; ++udp)
     {
         begin(configuration("aes-128-gcm", udp), udp);
-        tunnelDownstreamPause(f.client, f.carrier);
-        tunnelDownstreamPause(f.client, f.carrier);
+        tunnelHoldPressure(f.next, f.carrier, true);
+        tunnelHoldPressure(f.next, f.carrier, true);
         sendApplication("A", 1);
         f.boundary = 3;
         f.action   = 1;
         sendApplication("B", 1);
         expectTx("ABnested", 8);
-        tunnelDownstreamResume(f.client, f.carrier);
-        tunnelDownstreamResume(f.client, f.carrier);
+        tunnelReleaseInput(f.next, f.carrier, true);
+        tunnelReleaseInput(f.next, f.carrier, true);
         if (! udp)
-            twfRequire(f.pauses == 2 && f.resumes == 2, "direct TCP suppressed duplicate pressure");
+            twfRequire(f.pauses == 1 && f.resumes == 1, "direct TCP lost a pressure change");
         f.boundary = 4;
         f.action   = 5;
         reply("outer");
@@ -986,7 +1001,9 @@ static void reentryAndPressure(void)
         begin(configuration("none", false), false);
         f.boundary = action == 9 ? 4 : 3;
         f.action   = action;
-        uint8_t active[32768];
+        /* Use a large-tier active head so the two transmit cases straddle
+         * the private budget while both queued batches fit in dispatch. */
+        uint8_t active[MEDIUM_BUFFER_SIZE_RAM_HIGH + 1U];
         memorySet(active, 'a', sizeof(active));
         sendApplication(active, sizeof(active));
         if (action == 9)

@@ -14,6 +14,7 @@
 
 #include "internal_types/list.h"
 #include "nghttp2/nghttp2.h"
+#include "tunnel_progress.h"
 
 #define i_type hmap_httpserver_split_t      // NOLINT
 #define i_key  hash_t                       // NOLINT
@@ -75,7 +76,6 @@ typedef struct httpserver_lstate_s
     context_queue_t        events_up;
     h2_data_queue_t        h2_data;
     h2_output_t            h2_output;
-    tunnel_feedback_wait_t source_resume;
 
     httpserver_runtime_proto_t runtime_proto;
 
@@ -115,10 +115,7 @@ typedef struct httpserver_lstate_s
     bool h2_path_matches : 1;
     bool h2_stream_closed : 1;
     bool h2_stream_reset : 1;
-    bool fin_sent : 1;
     bool h2_end_stream_emitted : 1;
-    bool source_paused : 1;       // our output backlog paused next
-    bool prev_paused : 1;         // prev paused next through us
     bool prev_finished : 1;
     bool next_finished : 1;
     bool service_started : 1; // the accepted opening has submitted service Init
@@ -210,14 +207,10 @@ WW_EXPORT api_result_t httpserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 void httpserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void httpserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void httpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void httpserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void httpserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void httpserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void httpserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void httpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void httpserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void httpserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t *l);
 void httpserverCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
@@ -245,6 +238,7 @@ bool httpserverTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpserver_ls
 bool httpserverTransportQueuePendingDown(line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
 bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
 bool httpserverAwaitResponseWire(httpserver_lstate_t *ls);
+bool httpserverWatchDownload(httpserver_lstate_t *ls);
 bool httpserverTransportFlushPendingDown(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *buf);
 bool httpserverTransportDetectRuntimeProtocol(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
@@ -256,9 +250,12 @@ bool httpserverServiceStart(tunnel_t *t, line_t *line);
 bool httpserverRefreshSource(httpserver_lstate_t *ls);
 void httpserverFinishInput(httpserver_lstate_t *ls);
 void httpserverProgressClose(httpserver_lstate_t *ls);
+void httpserverLinkReader(httpserver_lstate_t *wire, line_t *target);
 void httpserverUpdateRead(httpserver_lstate_t *ls);
-void httpserverReadPressure(tunnel_t *t, line_t *l, bool paused);
-void httpserverResumeHttp2(void *userdata);
+void httpserverResumeHttp2(httpserver_lstate_t *ls);
+void httpserverProgress(tunnel_t *t, line_t *l);
+void httpserverResumeReceive(httpserver_lstate_t *ls);
+void httpserverWireReady(tunnel_t *t, line_t *l);
 
 /* The caller retains its wire across callbacks and rechecks its exact slot. */
 line_t *httpserverUpstreamTargetLine(httpserver_lstate_t *ls, line_t *fallback);

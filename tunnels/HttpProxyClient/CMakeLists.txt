@@ -2,7 +2,7 @@ add_library(HttpProxyClient STATIC
     instance/chain.c instance/create.c instance/node.c instance/api.c instance/destroy.c instance/stop.c
     common/settings.c common/request.c common/lifecycle.c
     upstream/init.c upstream/payload.c upstream/fin.c
-    downstream/payload.c downstream/fin.c downstream/pause.c downstream/resume.c)
+    downstream/payload.c downstream/fin.c)
 target_include_directories(HttpProxyClient PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(HttpProxyClient PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/HttpProxyClient)
 target_link_libraries(HttpProxyClient PUBLIC HttpProxyCommon PRIVATE DomainResolver ww)

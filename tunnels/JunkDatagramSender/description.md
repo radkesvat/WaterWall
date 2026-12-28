@@ -9,7 +9,7 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 
 `JunkDatagramSender` is a composable middle tunnel that injects generated junk datagram payloads before the first upstream payloads of a line. It is intended for camouflage and protocol-noise experiments around UDP-like paths, while still preserving Waterwall's normal line lifecycle and callback directions.
 
-The node forwards `Init` normally, then sends generated junk payloads when upstream payload callbacks arrive. The real upstream payload is forwarded after that junk batch has been sent. Regular payloads after the configured trigger count, downstream payloads, `Est`, `Pause` and `Resume` otherwise pass through unchanged.
+The node forwards `Init` normally, then sends generated junk payloads when upstream payload callbacks arrive. The real upstream payload is forwarded after that junk batch has been sent. Regular payloads after the configured trigger count, downstream payloads and `Est` otherwise pass through unchanged. Only worker packet lines forward `Pause` and `Resume`.
 
 When datagram generation is enabled, a normal line selects UDP from the
 destination offer before `Init` continues. A line without a UDP offer is

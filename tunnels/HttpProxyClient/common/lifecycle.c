@@ -1,6 +1,7 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_progress.h"
 
 uint64_t hpcNow(line_t *l)
 {
@@ -13,7 +14,6 @@ bool hpcAllowed(tunnel_t *t, line_t *l)
 }
 void hpcDetachTimer(hpc_lstate_t *ls)
 {
-    tunnelCancelFeedback(&ls->startup.release);
     if (! ls->timer)
         return;
     hpc_tstate_t *ts = tunnelGetState(ls->t);

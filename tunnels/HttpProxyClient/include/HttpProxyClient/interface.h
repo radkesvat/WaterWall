@@ -11,7 +11,5 @@ void                   httpproxyclientTunnelUpstreamPayload(tunnel_t *t, line_t 
 void                   httpproxyclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void                   httpproxyclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *b);
 void                   httpproxyclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void                   httpproxyclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void                   httpproxyclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 bool                   httpproxyclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 bool hpcDomainResolverPrepare(tunnel_t *resolver, tunnel_t *owner, line_t *l, void *user_lstate);

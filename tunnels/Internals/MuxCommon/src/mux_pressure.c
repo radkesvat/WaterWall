@@ -20,7 +20,7 @@ void muxPressureSample(mux_pressure_t *p, mux_pressure_child_t *child, mux_press
 void muxPressureOutput(mux_pressure_t *p)
 {
     if (p && p->output)
-        observe(&p->peak_output, muxPressureQueue(&p->output->pending));
+        observe(&p->peak_output, muxPressureDirection(p->output->carrier, p->output->upstream));
 }
 
 void muxPressureFeedback(mux_pressure_t *p, bool added)
@@ -114,9 +114,9 @@ void muxPressureLocal(mux_pressure_t *p, mux_pressure_child_t *child, mux_cid_t 
          child->peak.bytes,
          child->peak.charge,
          child->peak.items,
-         bufferqueueGetLength(&output->pending),
-         bufferqueueGetCharge(&output->pending),
-         bufferqueueGetEntryCount(&output->pending),
+         muxOutputBytes(output),
+         muxOutputCharge(output),
+         muxOutputCount(output),
          p->pending_controls);
     child->request_us = 0;
     if (! pause)
@@ -139,9 +139,9 @@ void muxPressurePeer(mux_pressure_t *p, mux_pressure_child_t *child, mux_cid_t c
          p->client ? "upload" : "download",
          (unsigned long long) child->peer_ordinal,
          (unsigned long long) committed,
-         bufferqueueGetLength(&p->output->pending),
-         bufferqueueGetCharge(&p->output->pending),
-         bufferqueueGetEntryCount(&p->output->pending),
+         muxOutputBytes(p->output),
+         muxOutputCharge(p->output),
+         muxOutputCount(p->output),
          p->pending_controls);
 }
 

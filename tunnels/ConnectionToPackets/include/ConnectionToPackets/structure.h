@@ -431,25 +431,22 @@ struct ctp_lstate_s
     uint64_t last_drop_log_ms;
 
     /*
-     * Bytes copied out of lwIP but not yet returned with tcp_recved(). The
-     * paused bytes and delivered bytes awaiting feedback are subsets.
+     * Bytes copied out of lwIP but not yet returned with tcp_recved(). This
+     * includes staged bytes and the submitted prefix waiting for a retry.
      * The independent closer settles the whole amount on carrier retirement.
      */
-    ww_lwip_bridge_credit_t feedback_credit;
+    ww_lwip_bridge_credit_t receive_credit;
     udp_ingress_t          *udp_ingress;
-    uint32_t rx_uncredited;
-    uint32_t read_paused_len;
+    uint32_t                rx_uncredited;
 
     uint8_t kind;
     bool    flow_registered; /* protected by the owner engine */
     bool    connected;       // lwIP will accept payload for this flow
     bool    est_sent;        // Est was already reported toward prev
     bool    write_blocked;   // lwIP cannot take more bytes right now
-    bool    write_paused;    // a Pause was sent toward prev and not yet resumed
     line_t *terminal_prev;
     line_t *terminal_next;
     bool    terminal_pending;
-    bool    read_paused;      // prev cannot accept downstream payload right now
     bool    write_poll_armed; // a tcp_poll retry is installed for a blocked write
 
     /* Owner-local latch bounds queued retry tasks from poll and sent callbacks. */
@@ -545,7 +542,8 @@ void ctpCloseLineTask(tunnel_t *t, line_t *l);
  */
 bool ctpArmConnectDeadline(tunnel_t *t, line_t *l, ctp_lstate_t *ls);
 void ctpCancelConnectDeadline(ctp_lstate_t *ls);
-void ctpAwaitFeedback(ctp_lstate_t *ls);
+void ctpRetryRead(tunnel_t *t, line_t *l);
+void ctpProtocolProgress(tunnel_t *t, line_t *l);
 void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf);
 void ctpEstablishedTask(tunnel_t *t, line_t *l);
 void ctpResumeWriteTask(tunnel_t *t, line_t *l);

@@ -17,6 +17,7 @@ Each normal line selects and records its framing from the destination
 offer at `Init`. TCP selects the stream codec, UDP selects the datagram
 codec, and an offer of both selects TCP. The selected transport is published
 before the next node receives `Init`.
+Backpressure is independent in each direction. Already admitted data continues in order.
 
 ## Typical placement
 

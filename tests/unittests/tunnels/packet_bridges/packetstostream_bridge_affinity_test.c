@@ -45,8 +45,9 @@ static uint32_t g_prev_payload_count;
 
 static bool g_close_stream_line_on_payload;
 
-static void closeOnPacket(tunnel_t *t, line_t *l)
+static void closeOnPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
+    lineReuseBuffer(l, buf);
     tunnelCloseFrom(t, l);
 }
 
@@ -66,7 +67,10 @@ static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
         // A terminal on the carrier initiates its own close. Delivery on
         // this other line must wait for the packet frame to return.
-        tunnelNextUpstreamResume(g_fixture.p2s, g_fixture.stream_line);
+        sbuf_t *trigger = bufferpoolGetSmallBuffer(lineGetBufferPool(g_fixture.stream_line));
+        sbufSetLength(trigger, 1);
+        *sbufGetMutablePtr(trigger) = 'C';
+        tunnelNextUpstreamPayload(g_fixture.p2s, g_fixture.stream_line, trigger);
         twfRequire(lineCanStartWork(g_fixture.stream_line, g_fixture.next), "a different line nested");
     }
 }
@@ -74,10 +78,10 @@ static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 static void fixtureSetup(void)
 {
     memoryZero(&g_fixture, sizeof(g_fixture));
-    g_last_prev_line                      = NULL;
-    g_last_prev_wid                       = kInvalidWID;
-    g_prev_payload_count                  = 0;
-    g_close_stream_line_on_payload        = false;
+    g_last_prev_line               = NULL;
+    g_last_prev_wid                = kInvalidWID;
+    g_prev_payload_count           = 0;
+    g_close_stream_line_on_payload = false;
 
     tosWorkerEnvSetup(&g_fixture.env, kTestWorkers, kTestLargeBufferSize, kTestSmallBufferSize);
 
@@ -89,12 +93,13 @@ static void fixtureSetup(void)
     tunnelBind(g_fixture.prev, g_fixture.p2s);
     tunnelBind(g_fixture.p2s, g_fixture.next);
 
-    g_fixture.prev->fnPayloadD = recordPrevPayload;
-    g_fixture.next->fnResumeU  = closeOnPacket;
-    g_fixture.p2s->fnInitU     = packetstostreamTunnelUpstreamInit;
-    g_fixture.p2s->fnPayloadD  = packetstostreamTunnelDownstreamPayload;
+    g_fixture.prev->fnPayloadD   = recordPrevPayload;
+    g_fixture.next->fnPayloadU   = closeOnPacket;
+    g_fixture.p2s->fnInitU       = packetstostreamTunnelUpstreamInit;
+    g_fixture.p2s->fnPayloadD    = packetstostreamTunnelDownstreamPayload;
     g_fixture.p2s->onLineCleanup = packetstostreamRetireOutputLine;
-    g_fixture.p2s->fnFinishD   = packetstostreamTunnelDownstreamFinish;
+    g_fixture.p2s->onProtocolProgress = packetstostreamProgress;
+    g_fixture.p2s->fnFinishD     = packetstostreamTunnelDownstreamFinish;
 
     packetstostream_tstate_t *ts = tunnelGetState(g_fixture.p2s);
     ts->packet_validation_level  = kPacketsToStreamPacketValidationNone;
@@ -318,13 +323,11 @@ static void caseReceiverCloseStopsDeferredExtraction(void)
     tosResetProcessApi(true);
     fixtureSetup();
     const uint16_t port = portForAffinityWid(2);
-    g_fixture.next->fnResumeU = twfNextResume;
     feedTwoDownstreamPackets(port, port);
     pumpAllWorkers();
     twfRequireEqualU32(g_prev_payload_count, 2, "the baseline read lost a complete packet");
 
-    g_prev_payload_count = 0;
-    g_fixture.next->fnResumeU      = closeOnPacket;
+    g_prev_payload_count           = 0;
     g_close_stream_line_on_payload = true;
     feedTwoDownstreamPackets(port, port);
     twfRequire(! lineIsAlive(g_fixture.stream_line), "the owner did not settle the receiver close");

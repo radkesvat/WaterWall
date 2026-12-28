@@ -12,7 +12,10 @@
  * CTest: waterwall.socks5client_est_flow_unit; waterwall.socks5server_est_flow_unit
  */
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/payload_gate.h"
+#include "fixtures/protocols/flow_probe.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 #include "wloop_internal.h"
 #ifdef SOCKS_EST_SERVER
 #include "Socks5Server/internal.h"
@@ -30,6 +33,7 @@
 #endif
 
 static tunnel_t *node, *prev, *next;
+static twf_flow_probe_t source_probe, read_probe[2];
 static line_t   *application, *transport;
 static char      upstream[32], downstream[32];
 static size_t    up_len, down_len;
@@ -47,7 +51,7 @@ static char     greeting_seq[32];
 static size_t   greeting_seq_len;
 #endif
 
-static void repeatedSignals(void);
+static void repeatedSignals(bool negotiating);
 
 static void createTunnels(void)
 {
@@ -142,8 +146,8 @@ static void sourcePause(tunnel_t *t, line_t *l)
         return;
     twfRequire(tunnelIsEnabledForLine(node, l), "SOCKS retired before publishing its protocol hold");
     socksLstate *ls = lineGetState(l, node);
-    twfRequire(udp_case ? ls->source_pause_sent : ls->startup.owner == node,
-               "source Pause preceded notification publication");
+    twfRequire(udp_case ? tunnelConsumerPaused(prev, application, true) : tunnelInputHeld(node, l, true),
+               "source stopped before the protocol applied its hold");
     if (close_in_source_pause)
     {
         tunnelCloseFrom(t, l);
@@ -156,7 +160,7 @@ static void sourcePause(tunnel_t *t, line_t *l)
         tunnelDownstreamPayload(node, transport, bytes(transport, method, sizeof(method)));
         const uint8_t response[] = {5, 0, 0, 1, 127, 0, 0, 1, 0, 80};
         tunnelDownstreamPayload(node, transport, bytes(transport, response, sizeof(response)));
-        twfRequire(lineCanStartWork(l, node) && tunnelFeedbackPending(&ls->startup.release),
+        twfRequire(lineCanStartWork(l, node) && tunnelConsumerPaused(prev, l, true) && ! source_resumes,
                    "nested negotiation released the source before final-write feedback");
         return;
     }
@@ -166,7 +170,7 @@ static void sourcePause(tunnel_t *t, line_t *l)
                             : tunnelReceiverPayloadPending(node, l, true),
                    "source Pause preceded older input admission");
         tunnelUpstreamPayload(node, l, bytes(l, "D", 1));
-        tunnelDownstreamResume(node, transport);
+        tunnelReleaseInput(next, transport, true);
         twfRequire(source_resumes == 0, "transport Resume released the local protocol hold");
     }
 #endif
@@ -183,11 +187,13 @@ static void sourceResume(tunnel_t *t, line_t *l)
 #ifndef SOCKS_EST_SERVER
     socksLstate *ls = lineGetState(l, node);
     if (udp_case)
-        twfRequire(! ls->source_pause_sent && ! ls->next_paused && ! wloopDeferPending(&ls->wake) &&
-                       bufferqueueGetEntryCount(&ls->pending_up) == 0 && ls->phase == kSocks5ClientPhaseEstablished,
+        twfRequire(! tunnelConsumerPaused(prev, application, true) && ! socks5clientTransportsPaused(ls) &&
+                       ! wloopDeferPending(&ls->wake) && bufferqueueGetEntryCount(&ls->pending_up) == 0 &&
+                       ls->phase == kSocks5ClientPhaseEstablished,
                    "source resumed before protocol backlog/transport hold cleared");
     else
-        twfRequire(! tunnelReceiverPayloadPending(node, l, true) && ls->startup.owner == NULL,
+        twfRequire(! tunnelReceiverPayloadPending(node, l, true) && ! tunnelInputHeld(node, l, true) &&
+                       ! tunnelInputReleasing(node, l, true),
                    "source resumed before the last startup upload settled");
 #endif
     ++source_resumes;
@@ -223,12 +229,13 @@ static void upstreamData(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         reenter_data = false;
         twfRequire(tunnelIsEnabledForLine(node, application), "SOCKS retired inside its FIFO drain");
-        /* A TCP writer blocks before asking the source to pause. Earlier
-         * application work may reach its input before the Pause returns. */
+        /* Earlier application work may reach the input before a hold
+         * returns to the producer. UDP still accepts in-flight traffic. */
         if (! udp_case)
-            tunnelBlockUpstreamPayload(t, l);
+            tunnelHoldUpstreamInput(t, l);
         tunnelUpstreamPayload(node, application, bytes(application, "C", 1));
-        tunnelDownstreamPause(node, l);
+        if (udp_case)
+            tunnelHoldPressure(next, l, true);
         twfRequire(tunnelIsEnabledForLine(node, application), "nested FIFO input retired an active drain");
     }
 }
@@ -276,12 +283,13 @@ static void established(tunnel_t *t, line_t *l)
         return;
     }
     if (pause_in_est)
-        tunnelUpstreamPause(node, application);
+        tunnelHoldPressure(prev, application, false);
     tunnelUpstreamPayload(node, application, bytes(application, "B", 1));
 }
 
 static void initializeNext(tunnel_t *t, line_t *l)
 {
+    twfProbeFlow(&read_probe[lineGetDestinationAddressContext(l)->proto_udp], t, l, false, readPause, readResume);
     discard t;
     transport = l;
 #ifdef SOCKS_EST_SERVER
@@ -292,10 +300,10 @@ static void initializeNext(tunnel_t *t, line_t *l)
     {
         twfRequire(reply_count == 0 && down_len == 0, "CONNECT reply or backend body escaped next Init");
         twfRequire(tunnelIsEnabledForLine(node, l), "SOCKS server retired inside next Init");
-        tunnelPrevDownstreamPause(t, l);
-        tunnelPrevDownstreamPause(t, l);
-        tunnelPrevDownstreamResume(t, l);
-        tunnelPrevDownstreamResume(t, l);
+        tunnelHoldPressure(t, l, true);
+        tunnelHoldPressure(t, l, true);
+        tunnelReleaseInput(t, l, true);
+        tunnelReleaseInput(t, l, true);
         twfRequire(source_pauses == 0 && source_resumes == 0, "feedback interrupted Init");
     }
 #else
@@ -304,32 +312,22 @@ static void initializeNext(tunnel_t *t, line_t *l)
 #endif
 }
 
-static void repeatedSignals(void)
+static void repeatedSignals(bool negotiating)
 {
-    unsigned pauses = source_pauses, resumes = source_resumes;
-    unsigned expected = 2;
-#ifndef SOCKS_EST_SERVER
-    if (tunnelIsEnabledForLine(node, application))
-    {
-        socksLstate *ls = lineGetState(application, node);
-        if (ls->startup.owner != NULL)
-            expected = 0;
-    }
-#endif
-    tunnelDownstreamPause(node, application);
-    tunnelDownstreamPause(node, application);
-    tunnelDownstreamResume(node, application);
-    tunnelDownstreamResume(node, application);
-    twfRequire(source_pauses == pauses + expected && source_resumes == resumes + expected,
-               "TCP downstream signals did not preserve combined producer pressure");
-    pauses  = read_pause_count;
-    resumes = read_resume_count;
-    tunnelUpstreamPause(node, application);
-    tunnelUpstreamPause(node, application);
-    tunnelUpstreamResume(node, application);
-    tunnelUpstreamResume(node, application);
-    twfRequire(read_pause_count == pauses + expected && read_resume_count == resumes + expected,
-               "TCP read pressure blocked negotiation or lost a ready notification");
+    tunnelHoldPressure(next, application, true);
+    tunnelHoldPressure(next, application, true);
+    twfRequire(tunnelConsumerPaused(prev, application, true), "TCP upload pressure did not reach the source");
+    tunnelReleaseInput(next, application, true);
+    tunnelReleaseInput(next, application, true);
+    twfRequire(tunnelConsumerPaused(prev, application, true) == negotiating,
+               "duplicate releases changed the negotiation hold");
+    tunnelHoldPressure(prev, application, false);
+    tunnelHoldPressure(prev, application, false);
+    twfRequire(tunnelConsumerPaused(next, application, false) == ! negotiating,
+               "TCP read pressure blocked negotiation or failed to reach the ready transport");
+    tunnelReleaseInput(prev, application, false);
+    tunnelReleaseInput(prev, application, false);
+    twfRequire(! tunnelConsumerPaused(next, application, false), "TCP read pressure survived release");
 }
 
 static void transparentTraffic(void)
@@ -354,7 +352,7 @@ static void finishPendingNegotiation(void)
     const uint8_t method[]   = {5, 0};
     const uint8_t accepted[] = {5, 0, 0, 1, 127, 0, 0, 1, 0, 80};
     tunnelPrevDownstreamPayload(next, application, bytes(application, method, sizeof(method)));
-    tunnelPrevDownstreamResume(next, application);
+    tunnelReleaseInput(next, application, true);
     tunnelPrevDownstreamPayload(next, application, bytes(application, accepted, sizeof(accepted)));
     twfRequire(! lineIsAlive(application) && up_len == 1 && upstream[0] == 'A' && ! source_resumes &&
                    next_finishes == 1,
@@ -366,8 +364,9 @@ static void startTcpWithInput(void *userdata)
 {
     discard userdata;
     tunnelUpstreamInit(node, application);
+    twfProbeFlow(&source_probe, prev, application, true, sourcePause, sourceResume);
     if (transport_pause_first)
-        tunnelDownstreamPause(node, transport);
+        tunnelHoldPressure(next, transport, true);
     tunnelUpstreamPayload(node, application, bytes(application, "A", 1));
     twfRequire(greeting_count == 1 && est_count == 0 && ! source_pauses && ! up_len,
                "TCP greeting did not start after Init or feedback interrupted the source");
@@ -383,14 +382,10 @@ static void run(bool close_now, bool udp)
     prev->fnEstD     = established;
     prev->fnFinishD  = ownerFinish;
     prev->fnPayloadD = downstreamData;
-    prev->fnPauseD  = sourcePause;
-    prev->fnResumeD = sourceResume;
     source_pauses = source_resumes = next_finishes = source_finishes = 0;
     next->fnInitU = initializeNext;
     next->fnFinishU                                                  = nextFinish;
-    next->fnResumeU                                = readResume;
-    next->fnPauseU                 = readPause;
-    next->fnPayloadU               = upstreamData;
+    next->fnPayloadU                                                 = upstreamData;
     tunnel_chain_t *chain                                            = startChain();
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(application), IP_PROTO_TCP);
     up_len = down_len = est_count = greeting_count = command_count = reply_count                    = read_pause_count =
@@ -405,6 +400,7 @@ static void run(bool close_now, bool udp)
     ts->allow_connect = true;
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(application), IP_PROTO_TCP);
     tunnelUpstreamInit(node, application);
+    twfProbeFlow(&source_probe, prev, application, true, sourcePause, sourceResume);
     const uint8_t method[] = {5, 1, 0};
     tunnelUpstreamPayload(node, application, bytes(application, method, sizeof(method)));
     twfRequire(tunnelIsEnabledForLine(node, application), "SOCKS server retired before CONNECT request");
@@ -418,7 +414,7 @@ static void run(bool close_now, bool udp)
         tunnelDownstreamEst(node, application);
         twfRequire(est_count == 2 && reply_count == 1 && down_len == 1, "repeated Est changed SOCKS reply/body work");
         transparentTraffic();
-        repeatedSignals();
+        repeatedSignals(false);
     }
 #else
     ts->target_addr_source = ts->target_port_source = kDvsConstant;
@@ -433,6 +429,7 @@ static void run(bool close_now, bool udp)
     if (udp)
     {
         tunnelUpstreamInit(node, application);
+        twfProbeFlow(&source_probe, prev, application, true, sourcePause, sourceResume);
         twfRequire(greeting_count == 1 && est_count == 0, "UDP greeting did not start after Init without Est");
         tunnelUpstreamPayload(node, application, bytes(application, "A", 1));
     }
@@ -454,13 +451,13 @@ static void run(bool close_now, bool udp)
                        greeting_count == 1 && command_count == 1,
                    "nested setup lost queued input or protocol hold release");
         transparentTraffic();
-        repeatedSignals();
+        repeatedSignals(false);
         goto client_done;
     }
     twfRequire(source_pauses == 1 && source_resumes == 0, "protocol wait lost its combined source pressure");
     twfRequire(up_len == 0 && greeting_count == 1, "application escaped before negotiation");
     if (! udp)
-        tunnelDownstreamPause(node, control);
+        tunnelHoldPressure(next, control, true);
     tunnelDownstreamEst(node, control);
     if (close_now && ! udp)
         finishPendingNegotiation();
@@ -476,9 +473,9 @@ static void run(bool close_now, bool udp)
         twfRequire(command_count == 1 && ! read_pause_count && ! read_resume_count,
                    "application Pause stopped reads before the command reply");
         if (! udp && transport_resume_first)
-            repeatedSignals();
+            repeatedSignals(true);
         if (! transport_resume_first)
-            tunnelDownstreamPause(node, control);
+            tunnelHoldPressure(next, control, true);
         const uint8_t response[] = {5, 0, 0, 1, 127, 0, 0, 1, 0, 80};
         reenter_data             = ! udp && ! transport_resume_first;
         tunnelDownstreamPayload(node, control, bytes(control, response, sizeof(response)));
@@ -496,22 +493,21 @@ static void run(bool close_now, bool udp)
                        "SOCKS UDP boundary retired protocol state");
             twfRequire(up_len == 0 && est_count == 1, "UDP protocol completion ignored owned transport pressure");
             reenter_data = true;
-            tunnelDownstreamResume(node, control);
+            tunnelReleaseInput(next, control, true);
             discard wloopProcessEvents(env.loop, 0);
             twfRequire(up_len == 1 && upstream[0] == 'A', "UDP drain ignored nested Pause");
-            tunnelDownstreamResume(node, transport);
+            tunnelReleaseInput(next, transport, true);
         }
         else if (! transport_resume_first)
         {
             twfRequire(source_pauses == 1 && source_resumes == 0 && ! up_len &&
                            tunnelReceiverPayloadPending(node, application, true),
                        "local FIFO release cleared transport Pause or retired its tracking");
-            tunnelDownstreamResume(node, control);
+            tunnelReleaseInput(next, control, true);
             twfRequire(up_len == 1 && upstream[0] == 'A' && ! source_resumes &&
-                           tunnelReceiverPayloadPending(next, application, true),
+                           tunnelReceiverPayloadPending(node, application, true),
                        "TCP replay crossed the writer gate set by A");
-            tunnelUnblockUpstreamPayload(next, control);
-            tunnelDownstreamResume(node, control);
+            tunnelReleaseUpstreamInput(next, control);
         }
         discard wloopProcessEvents(env.loop, 0);
         twfRequire(up_len == (transport_resume_first ? 2U
@@ -528,7 +524,7 @@ static void run(bool close_now, bool udp)
         if (! udp)
         {
             transparentTraffic();
-            repeatedSignals();
+            repeatedSignals(false);
         }
     }
 client_done:
@@ -590,7 +586,9 @@ static void waitForNegotiation(tunnel_t *t, line_t *l)
                                     lineGetDestinationAddressContext(l)->proto_udp ? kSocks5ClientLineKindUdpApplication
                                                                                    : kSocks5ClientLineKindDirect);
     if (ls->kind == kSocks5ClientLineKindDirect)
-        tunnelStartupHold(&ls->startup, t, l);
+        tunnelStartupHold(t, l);
+    else
+        socks5clientStartUdpAssociation(t, l, ls);
 }
 
 static void pendingBoundary(bool entries)
@@ -600,8 +598,8 @@ static void pendingBoundary(bool entries)
     twfWorkerEnvSetup(&env, 4096, 300);
     createTunnels();
     prev->fnFinishD = ownerFinish;
-    prev->fnPauseD = prev->fnResumeD = noop;
-    prev->fnPayloadD                 = discardPayload;
+    prev->fnPayloadD = discardPayload;
+    next->fnPayloadU = discardPayload;
     next->fnFinishU = next->fnInitU = noop;
     node->fnInitU                = waitForNegotiation;
     tunnel_chain_t *chain        = startChain();
@@ -615,7 +613,8 @@ static void pendingBoundary(bool entries)
     tunnelNextUpstreamInit(prev, application);
     const size_t count     = entries ? 1 : 64;
     const size_t overhead  = sizeof(sbuf_t) + kSbufAllocationAlignment + 64 + (entries ? 0 : tunnelQueuedEventSize());
-    size_t       remaining = kLineQueueLimit - count * overhead;
+    const size_t limit     = entries ? kSocks5ClientMaxPendingCharge : kLinePayloadLimit;
+    size_t       remaining = limit - count * overhead;
     for (size_t i = 0; i < count; ++i)
     {
         const size_t capacity = (remaining / (count - i)) & ~(size_t) kCpuLineCacheSizeMin1;
@@ -625,11 +624,11 @@ static void pendingBoundary(bool entries)
         tunnelUpstreamPayload(node, application, buf);
     }
     twfRequire(! remaining && (entries ? bufferqueueGetCharge(&ls->pending_up)
-                                       : lineQueuedCost(application, true).charge) == kLineQueueLimit,
+                                       : lineQueuedCost(application, true).charge) == limit,
                "pending boundary omitted retained storage");
     twfRequire(lineIsAlive(application), "SOCKS refused exact pending boundary");
     if (entries)
-        twfRequire(ls->source_pause_sent && bufferqueueGetEntryCount(&ls->pending_up) == 1 &&
+        twfRequire(tunnelConsumerPaused(prev, application, true) && bufferqueueGetEntryCount(&ls->pending_up) == 1 &&
                        ! bufferqueueGetLength(&ls->pending_up),
                    "an empty UDP allocation did not apply storage pressure");
     else
@@ -703,10 +702,10 @@ static void borrowedFinish(borrowed_finish_point_t point)
     twf_worker_env_t env;
     twfWorkerEnvSetup(&env, 4096, 300);
     createTunnels();
-    prev->fnEstD = prev->fnPauseD = prev->fnResumeD = noop;
+    prev->fnEstD                                    = noop;
     prev->fnFinishD                                 = ownerFinish;
     prev->fnPayloadD                                = discardPayload;
-    next->fnInitU = next->fnPauseU = next->fnResumeU = noop;
+    next->fnInitU                                   = noop;
     next->fnFinishU                = nextFinish;
     next->fnPayloadU               = discardPayload;
     borrowed_finishes = borrowed_payloads = next_finishes = source_finishes = 0;
@@ -724,7 +723,7 @@ static void borrowedFinish(borrowed_finish_point_t point)
     {
         if (point == kBorrowedInit)
         {
-            tunnelNextUpstreamPause(prev, application);
+            tunnelHoldPressure(prev, application, false);
             next->fnInitU = finishBorrowed;
             next_closed   = true;
         }
@@ -749,9 +748,9 @@ static void borrowedFinish(borrowed_finish_point_t point)
             next->fnInitU = finishBorrowed;
         next->fnPayloadU = finishBorrowedPayload;
     }
-    if (point == kBorrowedPause)
-        prev->fnPauseD = finishBorrowed;
     tunnelNextUpstreamInit(prev, application);
+    if (point == kBorrowedPause)
+        twfProbeFlow(&source_probe, prev, application, true, finishBorrowed, NULL);
     if (point == kBorrowedHandshake)
     {
         next_closed      = true;
@@ -770,7 +769,7 @@ static void borrowedFinish(borrowed_finish_point_t point)
         if (point == kBorrowedUpstream)
             next->fnPayloadU = finishBorrowedPayload;
         if (point == kBorrowedResume)
-            prev->fnResumeD = finishBorrowed;
+            twfProbeFlow(&source_probe, prev, application, true, NULL, finishBorrowed);
         if (lineIsAlive(application))
         {
             const uint8_t response[] = {5, 0, 0, 1, 127, 0, 0, 1, 0, 80};
@@ -790,9 +789,9 @@ static void borrowedFinish(borrowed_finish_point_t point)
     }
     if (point == kBorrowedDownstream)
     {
-        next->fnPauseU   = enqueueReplies;
+        twfProbeFlow(&read_probe[0], next, application, false, enqueueReplies, NULL);
         prev->fnPayloadD = finishBorrowedPayload;
-        tunnelNextUpstreamPause(prev, application);
+        tunnelHoldPressure(prev, application, false);
     }
     twfRequire(! lineIsAlive(application) && borrowed_finishes == 1 && borrowed_payloads <= 1,
                "SOCKS sent more callbacks after the receiver retired");
@@ -836,9 +835,36 @@ static void recordUdpCompanionFinish(tunnel_t *t, line_t *l)
 
 static void initWithoutEst(tunnel_t *t, line_t *l)
 {
+    twfProbeFlow(&read_probe[lineGetDestinationAddressContext(l)->proto_udp], t, l, false, readPause, readResume);
     discard t;
     transport = l;
     twfRequire(up_len == 0, "queued packet escaped before relay Init returned");
+}
+
+/* One read already belongs to the application. It observes a companion
+ * hold before the companion's pressure decision is allowed to enter. */
+static void transientCompanionHold(void *arg)
+{
+    line_t *companion = arg;
+    tunnelHoldPressure(next, companion, true);
+    tunnelNextUpstreamPayload(prev, application, bytes(application, "E", 1));
+    const socksLstate *app = lineGetState(application, node);
+    twfRequire(bufferqueueGetEntryCount(&app->pending_up) == 1 && tunnelConsumerPaused(prev, application, true),
+               "late application input did not retain the datagram behind the sampled hold");
+    tunnelReleaseInput(next, companion, true);
+}
+
+static void blockRelayReplay(wloop_t *loop, line_t *relay, size_t count)
+{
+    const socksLstate *app    = lineGetState(application, node);
+    const size_t       charge = bufferqueueGetCharge(&app->pending_up);
+    tunnelHoldUpstreamInput(next, relay);
+    discard wloopProcessEvents(loop, 0);
+    twfRequire(bufferqueueGetEntryCount(&app->pending_up) == count &&
+                   bufferqueueGetCharge(&app->pending_up) == charge && ! tunnelPayloadPending(relay, true) &&
+                   tunnelConsumerPaused(prev, application, true) &&
+                   tunnelNotifyPending(node, relay, true, kNotifyPressure) && ! wloopDeferPending(&app->wake),
+               "a relay hold moved a private datagram out of the application FIFO or lost its wake");
 }
 
 static void udpCombinedCompanionPressure(bool by_bytes)
@@ -850,12 +876,8 @@ static void udpCombinedCompanionPressure(bool by_bytes)
     prev->fnEstD     = recordSimpleEst;
     prev->fnFinishD  = ownerFinish;
     prev->fnPayloadD = downstreamData;
-    prev->fnPauseD   = sourcePause;
-    prev->fnResumeD  = sourceResume;
     next->fnInitU    = initWithoutEst;
     next->fnFinishU  = recordUdpCompanionFinish;
-    next->fnResumeU  = readResume;
-    next->fnPauseU   = readPause;
     next->fnPayloadU = upstreamData;
 
     tunnel_chain_t *chain = startChain();
@@ -881,6 +903,7 @@ static void udpCombinedCompanionPressure(bool by_bytes)
     addresscontextSetIpPort(&ts->target_addr, &ip, 80);
 
     tunnelUpstreamInit(node, application);
+    twfProbeFlow(&source_probe, prev, application, true, sourcePause, sourceResume);
     udp_control = transport;
     twfRequire(udp_control != NULL && greeting_count == 1, "UDP control did not initialize and greet");
     tunnelDownstreamEst(node, udp_control);
@@ -890,7 +913,7 @@ static void udpCombinedCompanionPressure(bool by_bytes)
     twfRequire(source_pauses == 0 && up_len == 0, "short UDP startup burst paused or escaped negotiation");
     tunnelUpstreamPayload(node, application, bytes(application, "C", 1));
     twfRequire(source_pauses == 1 && source_resumes == 0 && up_len == 0, "UDP startup watermark was ignored");
-    tunnelDownstreamResume(node, udp_control);
+    tunnelReleaseInput(next, udp_control, true);
     twfRequire(source_resumes == 0, "control Resume cleared the UDP startup hold");
     const uint8_t method[] = {5, 0};
     tunnelDownstreamPayload(node, udp_control, bytes(udp_control, method, sizeof(method)));
@@ -898,17 +921,24 @@ static void udpCombinedCompanionPressure(bool by_bytes)
     const uint8_t response[] = {5, 0, 0, 1, 127, 0, 0, 1, 0, 80};
     tunnelDownstreamPayload(node, udp_control, bytes(udp_control, response, sizeof(response)));
     udp_relay = transport;
-    discard wloopProcessEvents(env.loop, 0);
     twfRequire(udp_relay != NULL && udp_relay != udp_control, "UDP relay companion was not created");
+    if (by_bytes)
+    {
+        blockRelayReplay(env.loop, udp_relay, 3);
+        tunnelHoldPressure(next, udp_control, true);
+        tunnelReleaseUpstreamInput(next, udp_relay);
+        twfRequire(! up_len && ! source_resumes, "the relay gate bypassed a newer control hold");
+        tunnelReleaseInput(next, udp_control, true);
+    }
+    discard wloopProcessEvents(env.loop, 0);
 
-    socksLstate *app_ls   = lineGetState(application, node);
-    socksLstate *ctrl_ls  = lineGetState(udp_control, node);
-    socksLstate *relay_ls = lineGetState(udp_relay, node);
+    socksLstate *app_ls = lineGetState(application, node);
     twfRequire(lineIsAlive(application) && lineIsAlive(udp_control) && lineIsAlive(udp_relay),
                "UDP association did not stay active");
-    twfRequire(app_ls->phase == kSocks5ClientPhaseEstablished && ! app_ls->source_pause_sent && ! app_ls->next_paused &&
-                   ! wloopDeferPending(&app_ls->wake) && bufferqueueGetEntryCount(&app_ls->pending_up) == 0 &&
-                   ! ctrl_ls->next_paused && ! relay_ls->next_paused,
+    twfRequire(app_ls->phase == kSocks5ClientPhaseEstablished && ! tunnelConsumerPaused(prev, application, true) &&
+                   ! socks5clientTransportsPaused(app_ls) && ! wloopDeferPending(&app_ls->wake) &&
+                   bufferqueueGetEntryCount(&app_ls->pending_up) == 0 &&
+                   ! tunnelConsumerPaused(node, udp_control, true) && ! tunnelConsumerPaused(node, udp_relay, true),
                "UDP association did not start with clear pressure and local holds");
     twfRequire(source_pauses == 1 && source_resumes == 1 && up_len == 3 && memoryEqual(upstream, "ABC", 3),
                "UDP startup failed to drain in order without relay Est");
@@ -923,35 +953,76 @@ static void udpCombinedCompanionPressure(bool by_bytes)
         const unsigned pauses_before  = source_pauses;
         const unsigned resumes_before = source_resumes;
 
-        tunnelDownstreamPause(node, first);
-        twfRequire(source_pauses == pauses_before + 1 && source_resumes == resumes_before && app_ls->next_paused &&
-                       app_ls->source_pause_sent,
+        tunnelHoldPressure(next, first, true);
+        twfRequire(source_pauses == pauses_before + 1 && source_resumes == resumes_before &&
+                       socks5clientTransportsPaused(app_ls) && tunnelConsumerPaused(prev, application, true),
                    "pausing first UDP companion did not pause application");
 
         tunnelUpstreamPayload(node, application, bytes(application, "D", 1));
         twfRequire(up_len == 3 + order && bufferqueueGetEntryCount(&app_ls->pending_up) == 1,
                    "late UDP input bypassed pressure on an empty FIFO");
-        tunnelDownstreamPause(node, second);
-        twfRequire(source_pauses == pauses_before + 1 && source_resumes == resumes_before && app_ls->next_paused &&
-                       app_ls->source_pause_sent,
+        tunnelHoldPressure(next, second, true);
+        twfRequire(source_pauses == pauses_before + 1 && source_resumes == resumes_before &&
+                       socks5clientTransportsPaused(app_ls) && tunnelConsumerPaused(prev, application, true),
                    "pausing second UDP companion emitted spurious pressure or cleared hold");
 
-        tunnelDownstreamResume(node, first);
-        twfRequire(source_resumes == resumes_before && app_ls->next_paused && app_ls->source_pause_sent,
+        tunnelReleaseInput(next, first, true);
+        twfRequire(source_resumes == resumes_before && socks5clientTransportsPaused(app_ls) &&
+                       tunnelConsumerPaused(prev, application, true),
                    "resuming one UDP companion released application while the other hold remained");
 
         twfRequire(up_len == 3 + order, "releasing the first hold drained a paused UDP relay");
-        tunnelDownstreamResume(node, second);
+        tunnelReleaseInput(next, second, true);
         discard wloopProcessEvents(env.loop, 0);
         twfRequire(up_len == 4 + order && upstream[3 + order] == 'D', "last release failed to drain UDP input");
-        twfRequire(source_resumes == resumes_before + 1 && ! app_ls->next_paused && ! app_ls->source_pause_sent,
+        twfRequire(source_resumes == resumes_before + 1 && ! socks5clientTransportsPaused(app_ls) &&
+                       ! tunnelConsumerPaused(prev, application, true),
                    "resuming second UDP companion did not resume application after both holds cleared");
+    }
+    for (unsigned order = 0; order < 2; ++order)
+    {
+        wloopInvokeNormalCallback(env.loop, transientCompanionHold, order ? udp_control : udp_relay);
+        discard wloopProcessEvents(env.loop, 0);
+        twfRequire(up_len == 6 + order && upstream[5 + order] == 'E' &&
+                       ! bufferqueueGetEntryCount(&app_ls->pending_up) &&
+                       ! tunnelConsumerPaused(prev, application, true),
+                   "a companion release before the decision ran stranded the datagram or source hold");
     }
     twfRequire(read_pause_count == 0 && read_resume_count == 0, "companion downstream pressure leaked upstream");
     twfRequireEqualU32(next_finishes, 0, "companion received unexpected Finish before close");
     twfRequireEqualU32(udp_control_finishes, 0, "control companion finished before close");
     twfRequireEqualU32(udp_relay_finishes, 0, "relay companion finished before close");
 
+    twf_payload_gate_t gate = {0};
+    if (by_bytes)
+    {
+        wloopInvokeNormalCallback(env.loop, transientCompanionHold, udp_relay);
+        blockRelayReplay(env.loop, udp_relay, 1);
+    }
+    else
+    {
+        // An admitted live datagram still uses the normal direct handoff.
+        const size_t before = up_len;
+        twfParkPayload(&gate, next, udp_relay, true);
+        tunnelNextUpstreamPayload(prev, application, bytes(application, "L", 1));
+        twfRequire(up_len == before && tunnelPayloadPending(udp_relay, true) &&
+                       ! bufferqueueGetEntryCount(&app_ls->pending_up),
+                   "the live datagram moved into the private replay queue");
+        // A second datagram arriving while L is parked must stay charged
+        // to the application until that exact relay handoff completes.
+        tunnelNextUpstreamPayload(prev, application, bytes(application, "M", 1));
+        discard wloopProcessEvents(env.loop, 0);
+        twfRequire(up_len == before && lineQueuedPayloadCount(udp_relay, true) == 1 &&
+                       bufferqueueGetEntryCount(&app_ls->pending_up) == 1 &&
+                       bufferqueueGetCharge(&app_ls->pending_up) && tunnelConsumerPaused(prev, application, true) &&
+                       tunnelNotifyPending(node, udp_relay, true, kNotifyCapacity) &&
+                       ! wloopDeferPending(&app_ls->wake),
+                   "the next datagram bypassed a parked live handoff or lost its capacity wake");
+        twfReleasePayload(&gate);
+        twfRequire(up_len == before + 2 && memoryEqual(upstream + before, "LM", 2) &&
+                       ! bufferqueueGetCharge(&app_ls->pending_up) && ! tunnelConsumerPaused(prev, application, true),
+                   "the relay lost an admitted datagram or retained the private hold");
+    }
     addresscontextReset(&ts->target_addr);
     lineRef(udp_control);
     lineRef(udp_relay);
@@ -979,14 +1050,15 @@ static void finalWritePressure(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (up_len == 0)
         return;
     for (unsigned i = 0; i < final_burst; ++i)
-        tunnelPrevDownstreamResume(t, l);
-    tunnelPrevDownstreamPause(t, l);
+        tunnelPrevDownstreamEst(t, l);
+    tunnelHoldPressure(t, l, true);
 }
 
 typedef enum
 {
     kFeedbackDeliver,
     kFeedbackQuiesce,
+    kFeedbackRelayGone,
     kFeedbackExpire,
     kFeedbackExpireControl
 } feedback_action_t;
@@ -998,8 +1070,6 @@ static void testFinalFeedback(bool udp, unsigned count, feedback_action_t action
     twfWorkerEnvSetup(&env, 4096, 300);
     createTunnels();
     prev->fnEstD          = recordSimpleEst;
-    prev->fnPauseD        = sourcePause;
-    prev->fnResumeD       = sourceResume;
     prev->fnFinishD       = ownerFinish;
     next->fnInitU         = initWithoutEst;
     next->fnPayloadU      = finalWritePressure;
@@ -1017,12 +1087,21 @@ static void testFinalFeedback(bool udp, unsigned count, feedback_action_t action
     ts->udp_startup_bytes                           = 65536;
     addresscontextSetIpAddressPort(&ts->target_addr, "127.0.0.1", 80);
     tunnelNextUpstreamInit(prev, application);
+    twfProbeFlow(&source_probe, prev, application, true, sourcePause, sourceResume);
     tunnelNextUpstreamPayload(prev, application, bytes(application, "A", 1));
     const uint8_t method[] = {5, 0};
     tunnelPrevDownstreamPayload(next, transport, bytes(transport, method, sizeof(method)));
     const uint8_t response[] = {5, 0, 0, 1, 127, 0, 0, 1, 0, 80};
     tunnelPrevDownstreamPayload(next, transport, bytes(transport, response, sizeof(response)));
-    if (action == kFeedbackExpire)
+    if (action == kFeedbackRelayGone)
+    {
+        twfSetCase("a blocked SOCKS5 relay closes before startup replay");
+        blockRelayReplay(env.loop, transport, 1);
+        tunnelCloseFrom(next, transport);
+        twfRequire(! up_len && ! source_resumes && ! lineIsAlive(application),
+                   "loss of the parked relay delivered a datagram or retained the application");
+    }
+    else if (action == kFeedbackExpire)
     {
         twfSetCase("expired SOCKS5 application cannot replay a queued UDP datagram");
         twfSetTimeMS(twfRealTimeMS());
@@ -1061,21 +1140,20 @@ static void testFinalFeedback(bool udp, unsigned count, feedback_action_t action
     {
         for (unsigned i = 0; i < 4; ++i)
             discard wloopProcessEvents(env.loop, 0);
-        twfRequire(source_pauses == 1 && source_resumes == 0 && up_len == 1 &&
-                       (udp ? ((socksLstate *) lineGetState(application, node))->next_paused
-                            : tunnelIsTransparentForLine(node, application)),
-                   "final write released source before queued Pause settled");
-        tunnelPrevDownstreamResume(next, transport);
+        twfRequire(
+            source_pauses == 1 && source_resumes == 0 && up_len == 1 &&
+                (udp ? tunnelConsumerPaused(node, transport, true) : tunnelIsTransparentForLine(node, application)),
+            "final write released source before queued Pause settled");
+        tunnelReleaseInput(next, transport, true);
         discard wloopProcessEvents(env.loop, 0);
         twfRequire(up_len == 1 && source_resumes == 1 && tunnelIsTransparentForLine(node, application) == ! udp,
                    "last Resume lost the source hold or retired the wrong role");
     }
     if (action == kFeedbackDeliver || action == kFeedbackQuiesce)
         tunnelCloseFrom(prev, application);
-    twfRequire(next_finishes == (action != kFeedbackDeliver ? 0U
-                                 : udp                      ? 2U
-                                                            : 1U) &&
-                   source_finishes == 0,
+    const unsigned relay_closed  = action == kFeedbackRelayGone;
+    const unsigned expected_next = action == kFeedbackDeliver ? 1U + udp : relay_closed;
+    twfRequire(next_finishes == expected_next && source_finishes == relay_closed,
                "pending feedback leaked a transport");
     twfReleaseObservedLine(application);
     twfChainDestroy(chain);
@@ -1173,13 +1251,19 @@ static void greetingRecordNextFinish(tunnel_t *t, line_t *l)
 
 static void greetingPauseControlInit(tunnel_t *t, line_t *l)
 {
+    twfProbeFlow(&read_probe[lineGetDestinationAddressContext(l)->proto_udp],
+                 t,
+                 l,
+                 false,
+                 greetingRecordNextPause,
+                 greetingRecordNextResume);
     discard t;
     twfRequire(udp_control == NULL && ! lineGetDestinationAddressContext(l)->proto_udp,
                "unexpected line initialized during control greeting test");
     appendGreetingEvent('I');
     udp_control = l;
     lineRef(udp_control);
-    tunnelDownstreamPause(node, l);
+    tunnelHoldPressure(next, l, true);
 }
 
 static void greetingFinishOnPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -1208,17 +1292,14 @@ static void udpControlGreetingFinishReentry(void)
     prev->fnInitD    = greetingUnexpectedPrev;
     prev->fnEstD     = greetingRecordPrevEst;
     prev->fnPayloadD = greetingUnexpectedPrevBuf;
-    prev->fnPauseD   = greetingRecordPrevPause;
-    prev->fnResumeD  = greetingRecordPrevResume;
     prev->fnFinishD  = greetingOwnerFinish;
     next->fnInitU    = greetingPauseControlInit;
     next->fnEstU     = greetingUnexpectedNext;
     next->fnPayloadU = greetingFinishOnPayload;
-    next->fnPauseU   = greetingRecordNextPause;
-    next->fnResumeU  = greetingRecordNextResume;
     next->fnFinishU  = greetingRecordNextFinish;
 
     tunnel_chain_t *chain = startChain();
+    twfProbeFlow(&source_probe, prev, application, true, greetingRecordPrevPause, greetingRecordPrevResume);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(application), IP_PROTO_TCP);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(application), IP_PROTO_UDP);
 
@@ -1307,6 +1388,7 @@ int main(void)
         testFinalFeedback(true, count, kFeedbackDeliver);
     }
     testFinalFeedback(true, 0, kFeedbackQuiesce);
+    testFinalFeedback(true, 0, kFeedbackRelayGone);
     testFinalFeedback(true, 0, kFeedbackExpire);
     testFinalFeedback(true, 0, kFeedbackExpireControl);
 #endif

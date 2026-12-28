@@ -1,4 +1,5 @@
 #include "transport.h"
+#include "tunnel_dispatch.h"
 
 #include "http_base64.h"
 #include "loggers/network_logger.h"
@@ -35,7 +36,7 @@ static bool sendNghttp2OutboundFrames(httpserver_lstate_t *ls)
     unsigned frames  = 0;
     while (true)
     {
-        if (! h2OutputCheck(&ls->h2_output, ls->prev_paused, written, frames))
+        if (! h2OutputCheck(&ls->h2_output, written, frames))
             return false;
         if (ls->h2_output.waiting)
             return true;
@@ -84,13 +85,12 @@ bool httpserverSendNghttp2Outbound(tunnel_t *t, line_t *l, httpserver_lstate_t *
     return sendNghttp2OutboundFrames(ls) && httpserverRefreshSource(ls);
 }
 
-void httpserverResumeHttp2(void *userdata)
+void httpserverResumeHttp2(httpserver_lstate_t *ls)
 {
-    httpserver_lstate_t *ls = userdata;
     tunnel_t            *t  = ls->tunnel;
     line_t              *l  = ls->line;
     ls->h2_output.waiting = false;
-    if (! httpserverSendNghttp2Outbound(t, l, ls))
+    if (! (tunnelOutputSealed(t, l, false) ? httpserverRefreshSource(ls) : httpserverSendNghttp2Outbound(t, l, ls)))
         tunnelFailLine(t, l);
     else
         httpserverProgressClose(ls);

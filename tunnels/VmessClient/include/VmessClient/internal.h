@@ -9,8 +9,9 @@ void vmessclientStartUdpCarrier(tunnel_t *t, line_t *l, vmessclient_lstate_t *ls
 void vmessclientStartNext(tunnel_t *t, line_t *l);
 void vmessclientOnNextEstablished(tunnel_t *t, line_t *l, vmessclient_lstate_t *ls);
 void vmessclientCloseLine(tunnel_t *t, line_t *l, vmessclient_close_origin_t origin);
+void vmessclientSendIdleHeader(vmessclient_lstate_t *ls);
+void vmessclientProgress(tunnel_t *t, line_t *line);
 void vmessclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
-void vmessclientSetNextPaused(tunnel_t *t, line_t *l, bool paused);
 bool vmessclientCommitRequest(vmessclient_lstate_t *ls, uint8_t *out, size_t capacity, size_t *written);
 void vmessclientTransmit(tunnel_t *t, line_t *l, sbuf_t *buf);
 void vmessclientReceive(tunnel_t *t, line_t *l);

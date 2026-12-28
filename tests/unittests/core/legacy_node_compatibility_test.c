@@ -5,8 +5,9 @@
  * topology is implied.
  * Cases: libraryDirectory, verifyRejectedLibrary, verifyExternalNodeAbiV3
  * Checks: Missing and previous external-node ABI versions are rejected before calling nodeGet;
- * the current external node agrees on state layout and admission. The host delivers normal
- * Finish, normal and abort cleanup, packet events and ordered lifecycle stages.
+ * the current external node agrees on state layout and admission. The host checks normal
+ * pressure, cancels and rearms a producer retry and checks Finish, cleanup, packet events and ordered
+ * lifecycle stages.
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
  * or application-throughput behavior.
  * CTest: waterwall.external_node_abi_v3_unit
@@ -20,6 +21,8 @@
 #include "fixtures/worker_registry_fixture.h"
 #include "lifecycle_node_abi_fixture.h"
 #include "managers/node_manager.h"
+#include "net/tunnel_flow_advanced.h"
+#include "net/tunnel_progress.h"
 #include "node_builder/node_library.h"
 
 #ifdef OS_WIN
@@ -264,8 +267,9 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     require(tunnel != NULL, "current external-node ABI tunnel construction failed");
     lifecycle_node_fixture_snapshot_t snapshot;
     get_snapshot(&snapshot);
-    require(snapshot.tunnel_state_offset == offsetof(tunnel_t, state),
-            "external node and host disagree on tunnel state offset");
+    require(snapshot.tunnel_state_offset == offsetof(tunnel_t, state) &&
+                (uintptr_t) tunnelGetState(tunnel) % kCpuLineCacheSize == 0,
+            "external node and host disagree on tunnel state offset or alignment");
     tunnel_t        owner = {.node = &node, .lstate_size = kCpuLineCacheSize};
     tunnel_chain_t *chain = tunnelchainCreate(1);
     tunnelchainInsert(chain, &owner);
@@ -295,9 +299,6 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
     require(is_alive(packet), "external node missed the worker packet line's chain hold");
     tunnelNextUpstreamInit(&owner, packet);
-    tunnelNextUpstreamPause(&owner, packet);
-    get_snapshot(&snapshot);
-    require(snapshot.packet_pauses == 1, "external terminal missed packet Pause");
     for (unsigned fail = 0; fail < 2; ++fail)
     {
         line_t *line = lineCreateForTunnel(&owner, 0);
@@ -312,11 +313,58 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
                 "external node and host disagree on line state offset");
         require(snapshot.normal_inits == fail + 1 && snapshot.init_admitted && lineCanStartWork(line, tunnel),
                 "external terminal missed Init or started with admission closed");
+
+        // Releasing pressure must never manufacture a progress callback.
+        if (! fail)
+        {
+            tunnelHoldDownstreamInput(&owner, line);
+            tunnelReleaseDownstreamInput(&owner, line);
+            get_snapshot(&snapshot);
+            require(! tunnelConsumerPaused(tunnel, line, false) && ! snapshot.producer_wakes &&
+                        ! snapshot.invalid_progress,
+                    "an idle pressure cycle ran the external producer");
+        }
+
+        // Only the host needs runtime symbols. Cancel the retry while the
+        // consumer is still paused, keeping the creator and observer holds.
+        tunnelHoldDownstreamInput(&owner, line);
+        require(tunnelProduceDownstream(tunnel, line) == kTunnelFlowWaiting && tunnelRetryPending(tunnel, line, false),
+                "downstream producer did not park a retry");
+        tunnelCancelDownstreamRetry(tunnel, line);
+        tunnelCancelDownstreamRetry(tunnel, line);
+        require(! tunnelRetryPending(tunnel, line, false) && atomicLoadU32Relaxed(&line->allocation_refs) == 2,
+                "canceling the external producer left a retry or changed the baseline references");
+
+        // Rearm once even while this module handles an independent packet Resume.
+        require(tunnelProduceDownstream(tunnel, line) == kTunnelFlowWaiting &&
+                    tunnelProduceDownstream(tunnel, line) == kTunnelFlowWaiting &&
+                    tunnelRetryPending(tunnel, line, false) && tunnelNotifyPressure(tunnel, line, false, false) &&
+                    tunnelNotifyPending(tunnel, line, false, kNotifyPressure) &&
+                    atomicLoadU32Relaxed(&line->allocation_refs) == 2,
+                "downstream producer did not wait for one release");
+        tunnelPacketNextUpstreamPause(&owner, packet);
+        tunnelPacketNextUpstreamResume(&owner, packet);
+        get_snapshot(&snapshot);
+        require(snapshot.packet_pauses == fail + 1 && snapshot.packet_resumes == fail + 1 &&
+                    tunnelConsumerPaused(tunnel, line, false) && snapshot.producer_wakes == fail &&
+                    ! snapshot.invalid_progress,
+                "packet pressure missed its handlers or affected the waiting normal producer");
         if (fail)
             tunnelFailLine(&owner, line);
         else
+        {
+            tunnelReleaseDownstreamInput(&owner, line);
+            get_snapshot(&snapshot);
+            require(snapshot.producer_wakes == 1 && snapshot.protocol_wakes == 1 && ! snapshot.invalid_progress &&
+                        ! tunnelRetryPending(tunnel, line, false) &&
+                        tunnelProduceDownstream(tunnel, line) == kTunnelFlowProceed,
+                    "the host did not wake the external producer once after release");
             tunnelCloseFrom(&owner, line);
+        }
         get_snapshot(&snapshot);
+        require(snapshot.producer_wakes == 1 && snapshot.protocol_wakes == 1 && ! snapshot.invalid_progress &&
+                    snapshot.packet_pauses == fail + 1 && snapshot.packet_resumes == fail + 1,
+                "retirement restarted the external producer or used the packet handler");
         require(snapshot.normal_finishes == 1 && snapshot.finish_retiring,
                 "external terminal expected one graceful Finish with admission closed and none on Abort");
         require(snapshot.normal_cleanups == 1 && snapshot.abort_cleanups == fail && snapshot.cleanup_retiring,

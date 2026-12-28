@@ -16,6 +16,7 @@
  */
 #include "MuxServer/structure.h"
 
+#include "net/tunnel_flow_advanced.h"
 #include "test_assert.h"
 
 #define requireEqualCharge(actual, expected, message)                                                                  \
@@ -357,7 +358,7 @@ static void casePerParentAdmissionRejectsWithClose(bool blocked)
     ts->limits.max_children = 1;
 
     if (blocked)
-        tunnelNextUpstreamPause(fixture.prev, fixture.parent_l);
+        tunnelHoldPressure(fixture.prev, fixture.parent_l, false);
 
     const mux_cid_t rejected_cid = kTestChildCid + 100U;
     sbuf_t         *open         = bufferpoolGetLargeBuffer(fixture.env.pool);
@@ -368,7 +369,7 @@ static void casePerParentAdmissionRejectsWithClose(bool blocked)
     if (blocked)
     {
         twfRequire(fixture.trace.prev_payload == 0, "rejected Open reply bypassed Pause");
-        tunnelNextUpstreamResume(fixture.prev, fixture.parent_l);
+        tunnelReleaseInput(fixture.prev, fixture.parent_l, false);
         muxTestSettle();
     }
     muxserver_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
@@ -702,7 +703,8 @@ static void caseFragmentedPausedFrameKeepsCarrierRemainder(void)
     fixtureSetup(&fixture, 14097);
     muxserver_lstate_t *child  = lineGetState(fixture.child_l, fixture.mux);
     muxserver_lstate_t *parent = lineGetState(fixture.parent_l, fixture.mux);
-    frameBlock(&fixture, fixture.child_l);
+    fixture.prev->fnPayloadD   = frameConsumeControl;
+    tunnelHoldInput(fixture.next, fixture.child_l, true);
     const uint32_t first_bytes = 17;
     const uint32_t frame_bytes = kMuxFrameLength + 4097;
     const uint32_t trailing    = kMuxFrameLength + 10000;
@@ -727,7 +729,7 @@ static void caseFragmentedPausedFrameKeepsCarrierRemainder(void)
                "completed frame crossed Block or was not retained as one entry");
     twfRequire(splicestreamBodyBytes(parent->parent_state->read_stream) == 10000,
                "incomplete DATA for the blocked child left the parser");
-    frameUnblock(&fixture, fixture.child_l);
+    tunnelReleaseInput(fixture.next, fixture.child_l, true);
     muxTestSettle();
     twfRequire(fixture.trace.next_payload_bytes == 14097 && frameCost(child->l).charge == 0 &&
                    splicestreamBodyBytes(parent->parent_state->read_stream) == 0,
@@ -749,7 +751,7 @@ static void caseKeepaliveReply(bool enabled, bool paused)
     ts->keepalive          = enabled;
     ((muxserver_lstate_t *) lineGetState(f.parent_l, f.mux))->parent_state->keepalive = enabled;
     if (paused)
-        tunnelNextUpstreamPause(f.prev, f.parent_l);
+        tunnelHoldPressure(f.prev, f.parent_l, false);
     const uint32_t tokens[] = {kTestChildCid, UINT32_MAX, 0};
     for (size_t i = 0; i < ARRAY_SIZE(tokens); ++i)
     {
@@ -767,7 +769,7 @@ static void caseKeepaliveReply(bool enabled, bool paused)
     if (paused)
     {
         twfRequire(f.trace.capture_len == 0, "Pong replies escaped Pause");
-        tunnelNextUpstreamResume(f.prev, f.parent_l);
+        tunnelReleaseInput(f.prev, f.parent_l, false);
         muxTestSettle();
     }
     frame_view_t frames[3];

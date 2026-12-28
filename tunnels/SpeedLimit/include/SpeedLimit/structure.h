@@ -1,5 +1,6 @@
 #pragma once
 
+#include "net/traffic_shaper.h"
 #include "wwapi.h"
 
 typedef struct speedlimit_lstate_s speedlimit_lstate_t;

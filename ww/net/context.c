@@ -29,18 +29,6 @@ void contextApplyOnTunnelU(context_t *c, tunnel_t *t)
         tunnelUpstreamEst(t, c->line);
         return;
     }
-
-    if (c->pause)
-    {
-        tunnelUpstreamPause(t, c->line);
-        return;
-    }
-
-    if (c->resume)
-    {
-        tunnelUpstreamResume(t, c->line);
-        return;
-    }
     assert(false);
 }
 
@@ -67,18 +55,6 @@ void contextApplyOnTunnelD(context_t *c, tunnel_t *t)
     if (c->est)
     {
         tunnelDownstreamEst(t, c->line);
-        return;
-    }
-
-    if (c->pause)
-    {
-        tunnelDownstreamPause(t, c->line);
-        return;
-    }
-
-    if (c->resume)
-    {
-        tunnelDownstreamResume(t, c->line);
         return;
     }
     assert(false);

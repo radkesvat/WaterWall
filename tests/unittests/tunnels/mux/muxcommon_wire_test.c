@@ -370,6 +370,27 @@ static void testCompleteFrameParsing(buffer_pool_t *pool)
     splicestreamDestroy(stream);
 }
 
+static void captureFrame(void *context, sbuf_t *frame)
+{
+    discard bufferqueuePushBack(context, frame);
+}
+
+/* This fixture owns no carrier. Collect encoded frames for inspection
+ * after checking their complete storage cost, including WW records. */
+static bool captureBatch(buffer_pool_t *pool, sbuf_t *input, bool prepend_open, buffer_queue_t *output, size_t limit)
+{
+    mux_encoding_t plan;
+    require(muxMeasureEncoding(pool, input, prepend_open, &plan) == kMuxEncodeSuccess,
+            "large batch measurement failed");
+    if (! muxOutputFits(0, plan.charge, plan.slots, tunnelQueuedEventSize(), limit))
+    {
+        bufferpoolReuseBuffer(pool, input);
+        return false;
+    }
+    muxEncodeBatch(pool, input, kTestCid, prepend_open, &plan, captureFrame, output);
+    return true;
+}
+
 #if WW_HAVE_SPLICE
 static void testSpliceMuxPaths(buffer_pool_t *pool)
 {
@@ -408,16 +429,15 @@ static void testSpliceMuxPaths(buffer_pool_t *pool)
     sbuf_t        *batch_input    = tryMakeLargeSplicePattern(pool, payload_length, "large Mux splice batch");
     if (batch_input != NULL)
     {
-        mux_parent_output_t output         = {0};
+        buffer_queue_t output;
 
-        bufferqueueInitEmpty(&output.pending);
-        require(muxEncodeBatch(pool, batch_input, kTestCid, false, &output, SIZE_MAX) == kMuxEncodeSuccess,
-                "large splice batch encoding failed");
-        require(bufferqueueGetEntryCount(&output.pending) == 2, "large batch did not preserve frame boundaries");
+        bufferqueueInitEmpty(&output);
+        require(captureBatch(pool, batch_input, false, &output, SIZE_MAX), "large splice batch encoding failed");
+        require(bufferqueueGetEntryCount(&output) == 2, "large batch did not preserve frame boundaries");
         uint32_t offset = 0;
-        while (bufferqueueGetEntryCount(&output.pending) != 0)
+        while (bufferqueueGetEntryCount(&output) != 0)
         {
-            sbuf_t *encoded = bufferqueuePopFront(&output.pending);
+            sbuf_t *encoded = bufferqueuePopFront(&output);
             encoded         = sbufEnsureOrdinary(pool, encoded);
             frame_view_t frame[1];
             require(parseFrames(encoded, frame, 1) == 1, "batch item has wrong frame count");
@@ -425,9 +445,9 @@ static void testSpliceMuxPaths(buffer_pool_t *pool)
                 require(frame[0].data[i] == patternByte(offset++), "batch bytes changed");
             bufferpoolReuseBuffer(pool, encoded);
         }
-        require(offset == payload_length && bufferqueueGetCharge(&output.pending) == 0,
+        require(offset == payload_length && bufferqueueGetCharge(&output) == 0,
                 "batch lost bytes or retained queue charge");
-        muxParentOutputDestroy(&output, pool);
+        bufferqueueDestroy(&output);
     }
 
     {
@@ -495,17 +515,19 @@ static void testBatchFallbackEquality(void)
             fallback.pool, kMuxMaxDataFrameLength + 1U, "Mux batch fallback equality/refusal");
         if (input == NULL)
             break;
-        mux_parent_output_t output = {0};
-        bufferqueueInitEmpty(&output.pending);
+        buffer_queue_t output;
+        bufferqueueInitEmpty(&output);
         const bool accepted =
-            muxEncodeBatch(fallback.pool, input, kTestCid, true, &output, limit - refuse) == kMuxEncodeSuccess;
+            captureBatch(fallback.pool, input, true, &output, limit + 2 * tunnelQueuedEventSize() - refuse);
         require(accepted == (refuse == 0), "ordinary fallback batch equality/refusal boundary changed");
-        require(bufferqueueGetCharge(&output.pending) == (refuse ? 0 : limit),
+        require(bufferqueueGetCharge(&output) == (refuse ? 0 : limit),
                 "batch fallback charged a prediction instead of actual output");
-        c_foreach(entry, ww_sbuffer_queue_t, output.pending.q)
+        c_foreach(entry, ww_sbuffer_queue_t, output.q)
             require(! sbufIsSplice(*entry.ref), "insufficient onward headroom retained a destination pipe");
-        muxParentOutputDestroy(&output, fallback.pool);
-        require(bufferqueueGetCharge(&output.pending) == 0, "fallback batch cleanup leaked charge");
+        while (bufferqueueGetEntryCount(&output))
+            bufferpoolReuseBuffer(fallback.pool, bufferqueuePopFront(&output));
+        bufferqueueDestroy(&output);
+        require(bufferqueueGetCharge(&output) == 0, "fallback batch cleanup leaked charge");
     }
     testPoolDestroy(&fallback);
 }
@@ -527,17 +549,16 @@ static void testBatchWithRetainedIncoming(buffer_pool_t *pool)
         require(splicestreamPush(incoming, retained_input), "incoming fixture refused");
     require(splicestreamLength(incoming) > 0, "incoming fixture retained no pipe payload");
     const size_t        before = splicestreamCharge(incoming);
-    mux_parent_output_t output = {0};
-    bufferqueueInitEmpty(&output.pending);
-    require(muxEncodeBatch(pool, input, kTestCid, true, &output, SIZE_MAX) == kMuxEncodeSuccess,
-            "incoming retention blocked independent output batch");
+    buffer_queue_t      output;
+    bufferqueueInitEmpty(&output);
+    require(captureBatch(pool, input, true, &output, SIZE_MAX), "incoming retention blocked independent output batch");
     require(splicestreamCharge(incoming) == before, "output batch changed incoming ownership");
-    c_foreach(entry, ww_sbuffer_queue_t, output.pending.q)
+    c_foreach(entry, ww_sbuffer_queue_t, output.q)
         require(! sbufIsSplice(*entry.ref), "exhausted inventory did not select complete ordinary output");
-    while (bufferqueueGetEntryCount(&output.pending) != 0)
-        bufferpoolReuseBuffer(pool, bufferqueuePopFront(&output.pending));
-    require(bufferqueueGetCharge(&output.pending) == 0, "batch drain retained charge");
-    muxParentOutputDestroy(&output, pool);
+    while (bufferqueueGetEntryCount(&output) != 0)
+        bufferpoolReuseBuffer(pool, bufferqueuePopFront(&output));
+    require(bufferqueueGetCharge(&output) == 0, "batch drain retained charge");
+    bufferqueueDestroy(&output);
     splicestreamDestroy(incoming);
     testPoolDestroy(&retained);
 }
@@ -623,15 +644,15 @@ static void testQueuedSbufCharge(buffer_pool_t *pool)
 static void testEncodeCase(buffer_pool_t *pool, uint32_t payload_length, bool prepend_open, uint32_t data_frames)
 {
     sbuf_t             *input  = makePayload(pool, payload_length);
-    mux_parent_output_t output = {0};
-    bufferqueueInitEmpty(&output.pending);
+    buffer_queue_t      output;
+    bufferqueueInitEmpty(&output);
     frame_view_t frames[8];
     sbuf_t      *items[8];
     uint32_t     count = 0;
     require(data_frames <= ARRAY_SIZE(items), "too many test frames");
     mux_encoding_t plan;
     require(muxMeasureEncoding(pool, input, prepend_open, &plan) == kMuxEncodeSuccess && plan.slots == data_frames &&
-                sbufGetLength(input) == payload_length && ! output.pending.q.cbuf,
+                sbufGetLength(input) == payload_length && ! output.q.cbuf,
             "measurement consumed input, changed the deque or miscounted slots");
     if (data_frames == 1)
     {
@@ -640,13 +661,11 @@ static void testEncodeCase(buffer_pool_t *pool, uint32_t payload_length, bool pr
     }
     else
     {
-        require(muxEncodeBatch(pool, input, kTestCid, prepend_open, &output, SIZE_MAX) == kMuxEncodeSuccess,
-                "ordinary batch encoding failed");
-        require(bufferqueueGetEntryCount(&output.pending) == data_frames &&
-                    bufferqueueGetCharge(&output.pending) == plan.charge,
+        muxEncodeBatch(pool, input, kTestCid, prepend_open, &plan, captureFrame, &output);
+        require(bufferqueueGetEntryCount(&output) == data_frames && bufferqueueGetCharge(&output) == plan.charge,
                 "ordinary batch differed from the readiness projection");
         for (uint32_t i = 0; i < data_frames; ++i)
-            items[i] = bufferqueuePopFront(&output.pending);
+            items[i] = bufferqueuePopFront(&output);
     }
     for (uint32_t i = 0; i < data_frames; ++i)
     {
@@ -662,7 +681,7 @@ static void testEncodeCase(buffer_pool_t *pool, uint32_t payload_length, bool pr
     requirePayload(frames, count, prepend_open ? 1U : 0U, payload_length);
     for (uint32_t i = 0; i < data_frames; ++i)
         bufferpoolReuseBuffer(pool, items[i]);
-    muxParentOutputDestroy(&output, pool);
+    bufferqueueDestroy(&output);
 }
 
 static void testEncodingAndOwnership(buffer_pool_t *pool)
@@ -692,16 +711,17 @@ static void testEncodingAndOwnership(buffer_pool_t *pool)
                 bufferpoolQueryBestFit(pool, 1, padding, &tail),
             "ordinary batch geometry failed");
     const size_t        limit  = full.allocation_charge + tail.allocation_charge;
-    mux_parent_output_t output = {0};
-    bufferqueueInitEmpty(&output.pending);
+    buffer_queue_t      output;
+    bufferqueueInitEmpty(&output);
     for (unsigned refuse = 0; refuse < 2; ++refuse)
     {
         input                      = makePayload(pool, kMuxMaxDataFrameLength + 1U);
-        mux_encode_result_t result = muxEncodeBatch(pool, input, kTestCid, false, &output, limit - refuse);
-        require(result == (refuse ? kMuxEncodeLimit : kMuxEncodeSuccess) &&
-                    bufferqueueGetCharge(&output.pending) == (refuse ? 0 : limit),
+        const bool accepted = captureBatch(pool, input, false, &output, limit + 2 * tunnelQueuedEventSize() - refuse);
+        require(accepted == (refuse == 0) && bufferqueueGetCharge(&output) == (refuse ? 0 : limit),
                 "ordinary batch admission lost equality or published a partial batch");
-        muxParentOutputDestroy(&output, pool);
+        while (bufferqueueGetEntryCount(&output))
+            bufferpoolReuseBuffer(pool, bufferqueuePopFront(&output));
+        bufferqueueDestroy(&output);
     }
     sbuf_t *reacquired = bufferpoolGetLargeBuffer(pool);
     require(sbufGetTotalCapacityNoPadding(reacquired) == bufferpoolGetLargeBufferSize(pool),
@@ -709,17 +729,11 @@ static void testEncodingAndOwnership(buffer_pool_t *pool)
     bufferpoolReuseBuffer(pool, reacquired);
 
     input                  = bufferpoolGetLargeBuffer(pool);
-    sbuf_t *original_input = input;
     input->len             = UINT32_MAX;
-    require(muxEncodeBatch(pool, input, kTestCid, true, &output, SIZE_MAX) == kMuxEncodeLengthOverflow &&
-                ! bufferqueueGetEntryCount(&output.pending),
+    require(muxMeasureEncoding(pool, input, true, &plan) == kMuxEncodeLengthOverflow && input->len == UINT32_MAX,
             "unrepresentable encoded length did not fail before admission");
-    muxParentOutputDestroy(&output, pool);
-
-    reacquired = bufferpoolGetLargeBuffer(pool);
-    require(reacquired == original_input, "failed encode did not recycle its input exactly once");
-    bufferpoolReuseBuffer(pool, reacquired);
-
+    input->len = 0;
+    bufferpoolReuseBuffer(pool, input);
     testEncodeCase(pool, 0, false, 1);
     testEncodeCase(pool, 0, true, 1);
     testEncodeCase(pool, kMuxMaxDataFrameLength - 1U, false, 1);
@@ -880,34 +894,26 @@ static void testQueueCapacityCharge(buffer_pool_t *pool)
 
 static void testRetainedOutputAccounting(buffer_pool_t *pool)
 {
-    mux_parent_output_t output = {0};
-    bufferqueueInitEmpty(&output.pending);
-    sbuf_t      *first        = makePayload(pool, 1);
-    const size_t first_charge = sbufGetQueueCharge(first);
-    require(muxParentOutputEnqueue(&output, &first, first_charge), "parent ordinary equality refused");
+    const size_t record = tunnelQueuedEventSize();
+    sbuf_t      *first  = makePayload(pool, 1);
+    const size_t charge = sbufGetQueueCharge(first);
+    const size_t used   = charge + record;
+    require(muxOutputFits(0, charge, 1, record, used) && ! muxOutputFits(0, charge, 1, record, used - 1),
+            "ordinary frame did not include its WW record exactly once");
+    require(! muxOutputFits(used, SIZE_MAX, 1, record, SIZE_MAX) &&
+                ! muxOutputFits(used, charge, SIZE_MAX, record, SIZE_MAX) &&
+                ! muxOutputFits(used, charge, 1, record, used - 1),
+            "overflow or an overdrawn budget admitted a new frame");
+    bufferpoolReuseBuffer(pool, first);
 #if WW_HAVE_SPLICE
-    sbuf_t      *pipe     = makeSplicePattern(pool, 32);
-    sbuf_t      *original = pipe;
-    const size_t charge   = sbufGetQueueCharge(pipe);
-    require(! muxParentOutputEnqueue(&output, &pipe, first_charge + charge - 1) && pipe == original &&
-                bufferqueueGetCharge(&output.pending) == first_charge,
-            "refusal changed ownership or charge");
-    require(muxParentOutputEnqueue(&output, &pipe, first_charge + charge) && pipe == original,
-            "pipe equality admission replaced body");
+    sbuf_t      *pipe        = makeSplicePattern(pool, 32);
+    const size_t pipe_charge = sbufGetQueueCharge(pipe);
+    const size_t limit       = used + pipe_charge + record;
+    require(! muxOutputFits(used, pipe_charge, 1, record, limit - 1) &&
+                muxOutputFits(used, pipe_charge, 1, record, limit),
+            "a queued splice frame lost the previous frame or its record charge");
+    requireSpliceBody(pool, pipe, 32, "output measurement corrupted pipe");
 #endif
-    sbuf_t *entry = bufferqueuePopFront(&output.pending);
-    require(sbufGetLength(entry) == 1, "output FIFO reordered entries");
-    bufferpoolReuseBuffer(pool, entry);
-#if WW_HAVE_SPLICE
-    require(bufferqueueGetCharge(&output.pending) == charge, "ordinary pop changed retained splice queue charge");
-    entry = bufferqueuePopFront(&output.pending);
-    require(entry == original && bufferqueueGetCharge(&output.pending) == 0, "pipe pop did not settle before transfer");
-    requireSpliceBody(pool, entry, 32, "output retention corrupted pipe");
-#endif
-    entry = makePayload(pool, 0);
-    require(muxParentOutputEnqueue(&output, &entry, SIZE_MAX), "empty output refused");
-    muxParentOutputDestroy(&output, pool);
-    require(bufferqueueGetCharge(&output.pending) == 0, "output destruction retained charge");
 }
 
 static void testHeaderPeekBoundaries(buffer_pool_t *pool)

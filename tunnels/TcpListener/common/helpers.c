@@ -82,18 +82,12 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
     socketacceptresultDestroy(data);
 
     // Init always precedes the first Payload, including on a fresh companion.
-    // Apply synchronous mode and pressure changes before the first receive.
-    ls->starting = true;
     if (! lineCallWithRef(l, tunnelNextUpstreamInit, t) || ! lineCanStartWork(l, t) || ls->io != io)
         return;
-    ls->starting = false;
     if (! tunnelCanSend(t, l, true))
         return;
-    tcpAdapterApplyReadPreference(ls);
-    if (! ls->read_paused)
-        discard wioRead(io);
-    else if (l->watch_eof_while_paused)
-        discard wioPauseTcpReadWatchingEOF(io);
+    const bool started = tcpAdapterStartRead(ls);
+    discard    started; // Registration failure has already retired the socket.
     return;
 
 refuse_socket:

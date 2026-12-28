@@ -53,9 +53,6 @@ typedef struct testerserver_tstate_s
 
 typedef struct testerserver_lstate_s
 {
-    tunnel_feedback_wait_t feedback;
-    tunnel_t              *tunnel;
-    line_t                *line;
     buffer_stream_t        read_stream;
     buffer_queue_t         response_queue;
 
@@ -66,7 +63,7 @@ typedef struct testerserver_lstate_s
     uint32_t split_payloads_sent;
 
     bool response_ready;
-    bool response_paused;
+    bool packet_paused;
     bool response_send_scheduled;
     bool response_sent;
     bool response_to_next;
@@ -116,4 +113,6 @@ bool     testerserverVerifyChunk(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t ch
 void     testerserverHandlePacketRequestPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void     testerserverHandlePacketStatelessRequestPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void     testerserverResponseSendTask(tunnel_t *t, line_t *l);
+void     testerserverOnProduce(tunnel_t *t, line_t *l);
+void     testerserverPacketSettled(tunnel_t *t, line_t *l);
 void     testerserverScheduleResponseSend(tunnel_t *t, line_t *l, testerserver_lstate_t *ls);

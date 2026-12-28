@@ -197,7 +197,7 @@ acknowledgment follows in-order consumption of all preceding records, even if
 CLOSE arrives first on another member.
 Once the service closes, Stripe consumes incoming data in order and returns
 credit without calling the service, even while a final service write is
-waiting. A temporarily paused service still receives its data after Resume.
+waiting. A temporarily paused service still receives its data when it is ready again.
 A drain deadline bounds that work. Unexpected
 loss of any member aborts the whole session; group members do not retransmit
 each other's lost data.

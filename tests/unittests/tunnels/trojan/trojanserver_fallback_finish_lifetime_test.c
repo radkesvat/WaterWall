@@ -9,6 +9,7 @@
  * CTest: waterwall.trojanserver_fallback_finish_lifetime_unit
  */
 #include "TrojanServer/internal.h"
+#include "tunnel_flow_advanced.h"
 
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
 
@@ -40,8 +41,8 @@ static void injectTrojanNonterminal(fallback_finish_fixture_t *fallback, line_t 
 
     tunnelPrevDownstreamPayload(branch, line, fallbackFinishMakePayload(lineGetBufferPool(line), "reply"));
     tunnelPrevDownstreamEst(branch, line);
-    tunnelPrevDownstreamPause(branch, line);
-    tunnelPrevDownstreamResume(branch, line);
+    tunnelHoldPressure(branch, line, true);
+    tunnelReleaseInput(branch, line, true);
 }
 
 static void injectTrojanBranchFinish(fallback_finish_fixture_t *fallback, line_t *line)
@@ -51,7 +52,7 @@ static void injectTrojanBranchFinish(fallback_finish_fixture_t *fallback, line_t
 
 static void injectTrojanPause(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    tunnelPrevDownstreamPause(fallback->fallback, line);
+    tunnelHoldPressure(fallback->fallback, line, true);
 }
 
 static void fixtureSetupUnselected(trojanserver_fallback_fixture_t *fixture)
@@ -65,13 +66,12 @@ static void fixtureSetupUnselected(trojanserver_fallback_fixture_t *fixture)
     tunnelBind(fixture->prev, fixture->node);
     fixture->node->fnInitU    = trojanserverTunnelUpstreamInit;
     fixture->node->fnFinishU  = trojanserverTunnelUpstreamFinish;
-    fixture->node->fnPauseU   = trojanserverTunnelUpstreamPause;
-    fixture->node->fnPayloadU = trojanserverTunnelUpstreamPayload;
+    fixture->node->fnPayloadU      = trojanserverTunnelUpstreamPayload;
+    fixture->node->onRetryUpstream = trojanserverFallbackTask;
     fixture->node->fnPayloadD = trojanserverTunnelDownstreamPayload;
     fixture->node->fnEstD     = trojanserverTunnelDownstreamEst;
-    fixture->node->fnPauseD   = trojanserverTunnelDownstreamPause;
-    fixture->node->fnResumeD  = trojanserverTunnelDownstreamResume;
-    fixture->node->onLineCleanup = trojanserverCleanup;
+    fixture->node->onLineCleanup   = trojanserverCleanup;
+    fixture->node->onProtocolProgress = trojanserverProgress;
 
     fixture->fallback.node = fixture->node;
     fallbackFinishCreateBranch(&fixture->fallback);
@@ -253,7 +253,7 @@ static void caseOrdinaryDelayedBatchWaitsForResume(void)
     fallbackFinishDriveDelayedTask();
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "first batch did not coalesce");
     twfRequireEqualText((const char *) fixture.fallback.received, "one-two-three", "delayed batch lost FIFO order");
-    twfRequireEqualText(fixture.trace.seq, "u", "first Pause was not relayed");
+    twfRequire(tunnelConsumerPaused(fixture.prev, fixture.line, true), "first Pause was not relayed");
     twfRequire(! g_fallback_finish_task.pending, "drained fallback batch scheduled an empty task");
 
     twfRequire(trojanserverSendFallbackPayload(
@@ -264,11 +264,13 @@ static void caseOrdinaryDelayedBatchWaitsForResume(void)
     fallbackFinishDriveDelayedTask();
     twfRequire(fixture.fallback.payload_calls == 1 && ! g_fallback_finish_task.pending,
                "a due batch ran through Pause or retried its timer");
-    tunnelPrevDownstreamResume(fixture.fallback.fallback, fixture.line);
+    tunnelReleaseInput(fixture.fallback.fallback, fixture.line, true);
     twfRequireEqualU32(fixture.fallback.payload_calls, 2, "Resume did not release a due batch");
-    twfRequireEqualText(fixture.trace.seq, "u", "the second write's Pause escaped the local hold");
-    tunnelPrevDownstreamResume(fixture.fallback.fallback, fixture.line);
-    twfRequireEqualText(fixture.trace.seq, "ur", "last-write release did not resume the source exactly once");
+    twfRequire(tunnelConsumerPaused(fixture.prev, fixture.line, true),
+               "the second write's Pause escaped the local hold");
+    tunnelReleaseInput(fixture.fallback.fallback, fixture.line, true);
+    twfRequire(! tunnelConsumerPaused(fixture.prev, fixture.line, true),
+               "last-write release did not resume the source exactly once");
     twfRequireEqualText(
         (const char *) fixture.fallback.received, "one-two-threeheld", "retained fallback bytes changed ordering");
 
@@ -293,7 +295,7 @@ static void caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake(void)
                "zero-delay fallback payload was rejected");
     twfRequireEqualU32(fixture.fallback.payload_calls, 1, "zero-delay fallback Payload was not delivered inline");
     twfRequire(! g_fallback_finish_task.pending, "zero-delay inline fallback admitted a delayed task");
-    twfRequireEqualText(fixture.trace.seq, "u", "inline fallback Pause was not forwarded");
+    twfRequire(tunnelConsumerPaused(fixture.prev, fixture.line, true), "inline fallback Pause was not forwarded");
     twfRequire(lineIsAlive(fixture.line), "inline fallback Pause unexpectedly closed the line");
 
     twfRequire(trojanserverSendFallbackPayload(
@@ -302,8 +304,9 @@ static void caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake(void)
     twfRequire(! g_fallback_finish_task.pending, "paused zero-delay fallback scheduled payload");
     twfRequireEqualU32(fixture.fallback.payload_calls, 2, "paused zero-delay fallback stranded admitted bytes");
 
-    tunnelDownstreamResume(fixture.node, fixture.line);
-    twfRequireEqualText(fixture.trace.seq, "uur", "zero-delay fallback repeated Pause/Resume was not forwarded");
+    tunnelReleaseInput(fixture.fallback.fallback, fixture.line, true);
+    twfRequire(! tunnelConsumerPaused(fixture.prev, fixture.line, true),
+               "zero-delay fallback retained pressure after release");
     twfRequire(! g_fallback_finish_task.pending, "zero-delay Resume created an unnecessary drain");
 
     twfRequire(trojanserverSendFallbackPayload(
@@ -393,8 +396,8 @@ static void caseZeroDelayStartupPreservesFifo(bool independent)
     fixtureSetupUnselected(&fixture);
     ((trojanserver_tstate_t *) tunnelGetState(fixture.node))->fallback_replay_config.delay_ms = 0;
     fixture.fallback.inject_during_init                                                       = injectTrojanInitInput;
-    fixture.fallback.inject_during_pause                                                      = injectTrojanPauseInput;
-    tunnelNextUpstreamPause(fixture.prev, fixture.line);
+    fixture.fallback.inject_on_held_init                                                      = injectTrojanPauseInput;
+    tunnelHoldPressure(fixture.prev, fixture.line, false);
     startFallbackWithProbe(&fixture, independent);
     twfRequireEqualU32(fixture.fallback.payload_calls, independent ? 1 : 3, "unexpected startup batch count");
     twfRequireEqualText((const char *) fixture.fallback.received, "probe-init-pause", "startup input overtook replay");
@@ -409,15 +412,15 @@ static void caseSourceCloseDuringStartup(void)
     for (unsigned root = 0; root < 2; ++root)
         for (unsigned during_pause = 0; during_pause < 2; ++during_pause)
         {
-            twfSetCase(root ? "root close distinguishes branch Init from Pause"
+            twfSetCase(root ? "root close cancels unfinished Init with or without a receiver hold"
                             : "reverse Est closes the source after the submitted branch Init");
             trojanserver_fallback_fixture_t fixture;
             fixtureSetupUnselected(&fixture);
             fixture.prev->fnEstD = fallbackFinishOwnerClosesOnEst;
             if (during_pause)
             {
-                tunnelNextUpstreamPause(fixture.prev, fixture.line);
-                fixture.fallback.inject_during_pause = fallbackFinishBranchEst;
+                tunnelHoldPressure(fixture.prev, fixture.line, false);
+                fixture.fallback.inject_on_held_init = fallbackFinishBranchEst;
             }
             else
                 fixture.fallback.inject_during_init = fallbackFinishBranchEst;
@@ -425,7 +428,7 @@ static void caseSourceCloseDuringStartup(void)
             startFallbackWithProbe(&fixture, root);
             twfRequire(! lineIsAlive(fixture.line), "source close during startup left its line alive");
             twfRequireEqualU32(fixture.fallback.init_calls, 1, "fallback Init count changed");
-            const bool flushed = ! root || during_pause;
+            const bool flushed = ! root;
             twfRequireEqualU32(fixture.fallback.payload_calls, flushed, "startup close used the wrong Init barrier");
             if (flushed)
                 twfRequireEqualText((const char *) fixture.fallback.received, "probe", "Pause close lost transcript");
@@ -476,7 +479,7 @@ static void caseAlreadyPausedCloseFlushesLocalBatch(void)
     fixtureSetup(&fixture);
     trojanserver_lstate_t *ls = lineGetState(fixture.line, fixture.node);
 
-    tunnelDownstreamPause(fixture.node, fixture.line);
+    tunnelHoldPressure(fixture.fallback.fallback, fixture.line, true);
     twfRequire(trojanserverSendFallbackPayload(
                    fixture.node, fixture.line, ls, fallbackFinishMakePayload(fixture.env.pool, "discard")),
                "paused fallback payload was not retained locally");
@@ -528,7 +531,7 @@ static void caseMixedSpliceFinalBatch(void)
         sbufSetLength(large, large_size);
         twfRequire(trojanserverSendFallbackPayload(fixture.node, fixture.line, ls, large), "large fallback rejected");
         if (paused)
-            tunnelDownstreamPause(fixture.node, fixture.line);
+            tunnelHoldPressure(fixture.fallback.fallback, fixture.line, true);
         closeFromPreviousOwner(&fixture);
         twfRequire(fixture.fallback.payload_calls == 1, "source Finish lost or split the final batch");
         twfRequire(fixture.fallback.finish_calls == 1, "mixed fallback Finish not settled once");
@@ -536,7 +539,7 @@ static void caseMixedSpliceFinalBatch(void)
         twfRequire(memcmp(fixture.fallback.received_prefix, prefix, count) == 0, "private prefix changed");
         for (unsigned i = 0; i < kFallbackFinishCaptureSpan; ++i)
             twfRequire(fixture.fallback.received_suffix[i] == 'B', "large fallback suffix changed");
-        twfRequireEqualText(fixture.trace.seq, paused ? "u" : "", "final batch reflected a callback");
+        twfRequireEqualText(fixture.trace.seq, "", "final batch reflected a callback");
         fallbackFinishDriveDelayedTask();
         releaseOwnerReference(&fixture);
         fixtureDestroyClosedLine(&fixture);

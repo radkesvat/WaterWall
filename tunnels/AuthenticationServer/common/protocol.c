@@ -6,9 +6,11 @@
 #include "policy.h"
 #include "store_internal.h"
 #include "structure.h"
+#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 #include "wendian.h"
 
 sbuf_t *authenticationserverCreateResponseFrame(line_t *l, uint8_t response_type,
@@ -154,15 +156,21 @@ static void settleResponse(authenticationserver_lstate_t *ls)
 
 static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls, bool fresh);
 
-static void responseWake(void *userdata)
+void authenticationserverResponseWritable(tunnel_t *t, line_t *l)
 {
-    authenticationserver_lstate_t *ls   = userdata;
-    line_t                        *line = ls->response_line;
-    tunnel_t                      *t    = ls->response_tunnel;
-    /* The owner cancels this wake before clearing the slot. Reverse
-     * Finish waits until the whole wake returns. */
-    if (lineCanStartWork(line, t))
-        discard drainResponses(t, line, ls, false);
+    discard drainResponses(t, l, lineGetState(l, t), false);
+}
+
+void authenticationserverProgress(tunnel_t *t, line_t *l)
+{
+    authenticationserver_lstate_t *ls = lineGetState(l, t);
+    if (tunnelNotified(t, l, false, kNotifyPressure) && ! authenticationserverWatchSubscription(t, l, ls))
+    {
+        authenticationserverCloseLine(t, l, ls, "could not follow subscription progress");
+        return;
+    }
+    if (tunnelNotified(t, l, false, kNotifyDelivery))
+        discard drainResponses(t, l, ls, false);
 }
 
 static void responseDeferred(void *userdata)
@@ -172,28 +180,35 @@ static void responseDeferred(void *userdata)
         discard drainResponses(ls->response_tunnel, ls->response_line, ls, false);
 }
 
+static bool responseScheduled(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
+{
+    return wloopDeferPending(&ls->response_wake) || tunnelNotifyPending(t, l, false, kNotifyDelivery) ||
+           tunnelRetryPending(t, l, false);
+}
+
 static bool waitForResponseTurn(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
 {
-    if (wloopDeferPending(&ls->response_wake) || tunnelFeedbackPending(&ls->response_delivery))
+    if (responseScheduled(t, l, ls))
         return true;
-    ls->response_line   = l;
-    ls->response_tunnel = t;
-    bool admitted;
     if (tunnelPayloadPending(l, false))
-        admitted = tunnelAfterPayload(l, false, &ls->response_delivery, responseWake, ls);
-    else if (tunnelNeighborPayloadBlocked(t, l, false) || tunnelPressurePending(t, l, false))
-        admitted = tunnelDecide(t, l, false, kTunnelDecisionWritable, false, &ls->response_delivery, responseWake, ls);
+    {
+        if (tunnelNotifyDelivery(t, l, false, false))
+            return true;
+    }
     else
-        admitted = wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->response_wake, responseDeferred, ls);
-    if (admitted)
-        return true;
+    {
+        ls->response_line   = l;
+        ls->response_tunnel = t;
+        if (wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->response_wake, responseDeferred, ls))
+            return true;
+    }
     authenticationserverCloseLine(t, l, ls, "could not resume response delivery");
     return false;
 }
 
 static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls, bool fresh)
 {
-    if (ls->response_draining)
+    if (ls->response_draining || responseScheduled(t, l, ls))
     {
         return true;
     }
@@ -205,14 +220,24 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
         if (ls->active_response_cost.budget == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0)
             return true;
         /* A new response may submit one chunk in the request's turn.
-         * A silent gate can hold later chunks with no outstanding event. */
+         * A held consumer can stop later chunks without a queued event. */
         if (tunnelPayloadPending(l, false))
             return waitForResponseTurn(t, l, ls);
         settleResponse(ls);
-        if (ls->response_paused || (ls->active_response == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0))
+        if (ls->active_response == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0)
             return true;
-        if (remaining_chunks == 0 ||
-            (! fresh && (tunnelNeighborPayloadBlocked(t, l, false) || tunnelPressurePending(t, l, false))))
+        if (! fresh || tunnelConsumerPaused(t, l, false))
+        {
+            const tunnel_progress_t writer = tunnelWriteDownstream(t, l);
+            if (writer == kTunnelFlowWaiting)
+                return true;
+            if (writer == kTunnelFlowStopped)
+            {
+                authenticationserverCloseLine(t, l, ls, "response writer stopped");
+                return false;
+            }
+        }
+        if (remaining_chunks == 0)
             return waitForResponseTurn(t, l, ls);
         --remaining_chunks;
         fresh = false;
@@ -252,7 +277,7 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
             bufferpoolReuseBuffer(ls->pool, chunk);
             chunk = compact;
         }
-        /* A direct Flush outside the loop can still deliver a nested
+        /* A direct handoff outside the loop can still deliver a nested
          * request or retire this session before the helper returns. */
         ls->response_draining = true;
         tunnelPrevDownstreamPayload(t, l, chunk);
@@ -260,16 +285,6 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
             return false;
         ls->response_draining = false;
     }
-}
-
-bool authenticationserverFlushResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
-{
-    /* A Resume can be followed by another Pause or close in this batch.
-     * Yield once, then wait on delivery and the exact writer dependencies. */
-    if (! ls->response_draining && ! tunnelDispatchCanStartBatch(l) &&
-        (ls->active_response_cost.budget || bufferqueueGetEntryCount(&ls->response_queue)))
-        return waitForResponseTurn(t, l, ls);
-    return drainResponses(t, l, ls, false);
 }
 
 static bool authenticationserverReserveResponseCharge(authenticationserver_tstate_t *ts,
@@ -303,7 +318,12 @@ static bool authenticationserverSendOrQueueResponse(tunnel_t *t, line_t *l, auth
         authenticationserverCloseLine(t, l, ls, "response storage limit");
         return false;
     }
-    return ls->response_paused || drainResponses(t, l, ls, fresh);
+    if (! authenticationserverWatchSubscription(t, l, ls))
+    {
+        authenticationserverCloseLine(t, l, ls, "could not follow subscription progress");
+        return false;
+    }
+    return drainResponses(t, l, ls, fresh);
 }
 
 static bool authenticationserverReadMessageHeader(authenticationserver_lstate_t *ls, uint32_t *message_body_len)

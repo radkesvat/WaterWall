@@ -39,6 +39,15 @@ foreach(side IN ITEMS Client Server)
   endif()
 endforeach()
 
+if(LINUX AND TARGET Bgp4Server AND TARGET SpeedLimit AND TARGET DomainResolver)
+  waterwall_add_native_executable(bgp4_flow_test SUPPORT SOURCES
+    ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/bgp/bgp4_flow_test.c
+    ${WATERWALL_LINE_FAILURE_WW_SOURCES})
+  target_link_libraries(bgp4_flow_test PRIVATE Bgp4Server SpeedLimit DomainResolver ww)
+  target_link_options(bgp4_flow_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=getHRTimeUs")
+  add_waterwall_unit_test(waterwall.bgp4_flow_unit bgp4_flow_test "unit;tunnels;bgp4;speedlimit;dns;flow;lifetime")
+endif()
+
 if(TARGET Bgp4Client AND TARGET Bgp4Server)
   waterwall_add_native_executable(bgp4_large_stream_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/bgp/bgp4_large_stream_test.c ${WATERWALL_LINE_FAILURE_WW_SOURCES})
   target_link_libraries(bgp4_large_stream_test PRIVATE Bgp4Client Bgp4Server ww)

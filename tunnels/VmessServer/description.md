@@ -308,10 +308,9 @@ The extra line represents a lifetime boundary; it adds no socket, dial or user s
 Managed UserController sees decoded application traffic once, on the service leg.
 
 The service can start on a later worker turn. Its target and identity stay
-available while Init waits. If the receiver paused before startup, the
-server submits that Pause after Init and before the first decoded bytes.
-A service that rejects Init receives no plaintext. Later pressure changes
-follow in order. Transmission can begin without waiting for Est.
+available while Init waits. The service and wire lines share current
+pressure in each direction while linked. A service that rejects Init
+receives no plaintext. Transmission can begin without waiting for Est.
 For TCP and UDP each pass allows up to 64 records, including earlier
 pending deliveries across all destinations. The carrier keeps remaining
 input within its limits.

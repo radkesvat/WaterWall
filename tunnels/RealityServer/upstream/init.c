@@ -1,3 +1,4 @@
+#include "../../Internals/paired_pressure.h"
 #include "structure.h"
 
 void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
@@ -56,4 +57,5 @@ void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     worker->visitors = cover;
 
     tunnelSelectUpstreamInit(t, visitor, ts->destination_tunnel);
+    pairedPressureStart(t, l, visitor);
 }

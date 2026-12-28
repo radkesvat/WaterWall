@@ -4,6 +4,7 @@
 #include "loggers/network_logger.h"
 #include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 static const char *domainresolverCopyDomainForLog(const address_context_t *dest_ctx, char domain[256])
 {
@@ -16,20 +17,20 @@ static const char *domainresolverCopyDomainForLog(const address_context_t *dest_
     return domain;
 }
 
-void domainresolverUpdateSourcePressure(tunnel_t *t, line_t *l)
+void domainresolverUpdatePacketPressure(tunnel_t *t, line_t *l)
 {
+    assert(l->is_packet_line);
     domainresolver_lstate_t *ls     = lineGetState(l, t);
-    assert(! ls->stream);
-    const bool               paused = ls->pending_source_hold || ls->next_paused;
-    if (ls->source_paused == paused)
+    const bool               paused = ls->pending_source_hold || ls->packet_write_paused;
+    if (ls->packet_source_paused == paused)
         return;
-    // Ownership, received permission and emitted state are all authoritative
-    // before a source callback can admit nested input or finish the line.
-    ls->source_paused = paused;
+
+    // Packet callbacks use their own pressure levels and never enter WW's normal-line gate.
+    ls->packet_source_paused = paused;
     if (paused)
-        tunnelPrevDownstreamPause(t, l);
+        tunnelPacketPrevDownstreamPause(t, l);
     else
-        tunnelPrevDownstreamResume(t, l);
+        tunnelPacketPrevDownstreamResume(t, l);
 }
 
 void domainresolverPrepareDatagrams(tunnel_t *resolver, line_t *line, address_context_t *initial_destination,
@@ -112,9 +113,8 @@ static void replayPending(void *userdata)
     assert(ls->replay == replay);
     ls->replay = NULL;
     memoryFree(replay);
-    /* Only the writable decision has already admitted this slot. A loop
-     * wake can outlive the deadline while startup input holds Finish. */
-    if (action == kDomainResolverAwaitReceiver || tunnelDispatchAdmitCallback(l, t))
+    // A loop wake can outlive the deadline while startup input holds Finish.
+    if (tunnelDispatchAdmitCallback(l, t))
     {
         /* A loop wake owns no line reference. A same-direction admission
          * failure can retire this slot during an independent replay. */
@@ -127,7 +127,7 @@ static void replayPending(void *userdata)
         else if (action == kDomainResolverOpenResolved)
             openResolvedPath(t, l);
         else
-            domainresolverDrainPending(t, l, true);
+            domainresolverDrainPending(t, l);
         lineUnref(l);
     }
 }
@@ -140,9 +140,7 @@ static bool scheduleReplay(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, 
     replay->line                    = l;
     replay->action                  = action;
     ls->replay                      = replay;
-    if (action == kDomainResolverAwaitReceiver
-            ? tunnelDecide(t, l, true, kTunnelDecisionWritable, false, &replay->receiver, replayPending, replay)
-            : wloopDefer(getWorkerLoop(lineGetWID(l)), &replay->wake, replayPending, replay))
+    if (wloopDefer(getWorkerLoop(lineGetWID(l)), &replay->wake, replayPending, replay))
         return true;
     domainresolverCloseLine(t, l);
     return false;
@@ -161,82 +159,83 @@ static void openResolvedPath(tunnel_t *t, line_t *l)
     domainresolverOpenPath(t, l, true);
 }
 
-static void openResolvedStream(void *userdata)
+void domainresolverProgress(tunnel_t *t, line_t *line)
 {
-    tunnel_startup_t *startup = userdata;
-    tunnel_t         *t       = startup->owner;
-    line_t           *line    = startup->line;
+    domainresolver_lstate_t *ls = lineGetState(line, t);
+    if (ls->dns_transport)
+    {
+        domainresolverTransportWritable(t, line);
+        return;
+    }
+    // A queued connector Init must finish borrowing the prepared settings.
+    if (tunnelNotified(t, line, true, kNotifyInit))
+    {
+        tunnelStartupOpen(t, line, true);
+        return;
+    }
     // A clean EOF can leave accepted uploads ahead of Finish. With no
     // such input, the closing source no longer needs a connection.
     if (tunnelCanSend(t, line, false) || tunnelReceiverPayloadPending(t, line, true))
         domainresolverOpenPath(t, line, true);
 }
 
-static void releaseResolvedStream(void *userdata)
-{
-    tunnel_startup_t *startup = userdata;
-    if (! tunnelStartupOpen(startup, true))
-        domainresolverCloseLine(startup->owner, startup->line);
-}
-
-void domainresolverDrainPending(tunnel_t *t, line_t *l, bool independent)
+void domainresolverDrainPending(tunnel_t *t, line_t *l)
 {
     domainresolver_lstate_t *ls = lineGetState(l, t);
     assert(! ls->stream);
     if (ls->phase != kDomainResolverPhaseOpen || ls->init_dispatching || ls->draining || ls->replay != NULL)
     {
-        domainresolverUpdateSourcePressure(t, l);
+        if (l->is_packet_line)
+            domainresolverUpdatePacketPressure(t, l);
         return;
     }
-    ls->draining = true;
+
     unsigned entries = 0;
     size_t   bytes   = 0;
     while (ls->pending_source_hold)
     {
         const bool empty = bufferqueueGetEntryCount(&ls->pending) == 0;
-        if (! empty && ls->next_paused)
+        if (! empty && l->is_packet_line && ls->packet_write_paused)
             break;
-        /* The connector borrows the detached route only during delivery. */
-        if (! empty && ! l->is_packet_line && tunnelNeighborPayloadBlocked(t, l, true))
+        /* Keep the item and route together until the first consumer can
+         * take them. The connector borrows the route only during delivery. */
+        if (! empty && ! l->is_packet_line)
         {
-            if (! scheduleReplay(t, l, ls, kDomainResolverAwaitReceiver))
+            // A direct registration can run the writer before returning.
+            const tunnel_progress_t progress = tunnelWriteUpstream(t, l);
+            if (progress == kTunnelFlowWaiting)
                 return;
-            break;
+            if (progress == kTunnelFlowStopped)
+            {
+                // A sealed egress already has a Finish that cancels this FIFO.
+                if (lineCanStartWork(l, t) && ! tunnelOutputSealed(t, l, true))
+                    domainresolverCloseLine(t, l);
+                return;
+            }
         }
 
-        /* A worker yield can leave the last write's Pause queued. Wait
-         * for feedback before both the next write and the final release. */
+        /* Keep the FIFO cursor and its hold across a worker yield. */
         if (! tunnelDispatchCanStartBatch(l) || (! empty && (entries == 64 || bytes >= kTunnelPayloadHandoffBytes)))
         {
-            if (! scheduleReplay(t, l, ls, kDomainResolverReplayWrites))
-                return;
-            break;
+            discard scheduleReplay(t, l, ls, kDomainResolverReplayWrites);
+            return;
         }
         if (empty)
         {
             ls->pending_source_hold = false;
-            break;
+            if (l->is_packet_line)
+                break;
+            tunnelReleaseInputThen(t, l, true, tunnelMakeTransparent);
+            return;
         }
         ++entries;
         bytes += sbufGetLength(bufferqueueFront(&ls->pending));
+        ls->draining = true;
         if (! deliverPending(t, l, ls))
             return;
+        ls->draining = false;
     }
-    ls->draining = false;
-    domainresolverUpdateSourcePressure(t, l);
-    /* At an independent root, Resume can close the line or trigger a
-     * second drain that already made the resolver transparent. */
-    if (independent && ! lineCanStartWork(l, t))
-        return;
-    if (ls->phase == kDomainResolverPhaseOpen && ! ls->init_dispatching && ! ls->draining &&
-        ! ls->pending_source_hold && bufferqueueGetEntryCount(&ls->pending) == 0 &&
-        ! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l))
-    {
-        /* Next consumed its prepare state during Init. Only matched
-         * neighbour permissions remain. Later callbacks can pass directly. */
-        assert(ls->source_paused == ls->next_paused && ls->read_pause_sent == ls->prev_paused);
-        tunnelMakeTransparent(t, l);
-    }
+    domainresolverUpdatePacketPressure(t, l);
 }
 
 void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent)
@@ -253,23 +252,24 @@ void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent)
         return;
 
     ls->init_dispatching = false;
-    if (! l->is_packet_line && ! tunnelCanSend(t, l, false))
-        ls->prev_paused = false;
-    if (ls->prev_paused && ! ls->read_pause_sent)
+    if (l->is_packet_line && ls->packet_read_paused && ! ls->packet_read_pause_sent)
     {
-        ls->read_pause_sent = true;
-        tunnelNextUpstreamPause(t, l);
+        ls->packet_read_pause_sent = true;
+        tunnelPacketNextUpstreamPause(t, l);
         if (independent && ! lineCanStartWork(l, t))
             return;
     }
 
     if (! ls->stream)
     {
-        domainresolverDrainPending(t, l, independent);
+        if (! l->is_packet_line && ! ls->pending_source_hold)
+            tunnelMakeTransparent(t, l);
+        else
+            domainresolverDrainPending(t, l);
         return;
     }
 
-    if (ls->startup.owner == NULL)
+    if (! tunnelInputHeld(t, l, true))
     {
         // Without a lookup the next Init ran inline. Dispatch forwards
         // any queued uploads and replies through this same slot.
@@ -280,13 +280,11 @@ void domainresolverOpenPath(tunnel_t *t, line_t *l, bool independent)
     // Keep the DNS gate until Init returns, even with no upload.
     if (! tunnelNeighborIsAttached(t, l, true))
     {
-        if (tunnelCanSend(t, l, true) &&
-            ! tunnelDecide(
-                t, l, true, kTunnelDecisionInit, false, &ls->startup.release, releaseResolvedStream, &ls->startup))
+        if (tunnelCanSend(t, l, true) && ! tunnelNotifyInit(t, l, true, false))
             domainresolverCloseLine(t, l);
         return;
     }
-    releaseResolvedStream(&ls->startup);
+    tunnelStartupOpen(t, l, true);
 }
 
 static void domainresolverLogResolved(const char *domain, const address_context_t *dest_ctx)
@@ -368,8 +366,7 @@ static void domainresolverOnDnsResolved(tunnel_t *t, line_t *l, void *userdata, 
     {
         // Leave the DNS callback before entering another tunnel. A cache
         // hit can arrive inside the original Init.
-        if (! tunnelDecide(
-                t, l, true, kTunnelDecisionReady, false, &ls->startup.release, openResolvedStream, &ls->startup))
+        if (! tunnelRequestTurn(t, l, true, false))
             domainresolverCloseLine(t, l);
         return;
     }
@@ -409,7 +406,7 @@ bool domainresolverStartResolveIfNeeded(tunnel_t *t, line_t *l, domainresolver_l
     ls->phase                               = kDomainResolverPhaseResolving;
     *started_out                            = true;
     if (ls->stream)
-        tunnelStartupHold(&ls->startup, t, l);
+        tunnelStartupHold(t, l);
     const domainresolver_tstate_t *provider = ts->provider != NULL ? tunnelGetState(ts->provider) : ts;
     if (provider->mode != kDomainResolverModeNative)
     {
@@ -540,8 +537,15 @@ void domainresolverQueuePayload(tunnel_t *t, line_t *l, domainresolver_lstate_t 
             };
             domainresolver_route_queue_t_push_back(&ls->routes, route);
         }
-        ls->pending_source_hold = true;
-        domainresolverDrainPending(t, l, false);
+        if (! ls->pending_source_hold)
+        {
+            ls->pending_source_hold = true;
+            // Keep admitting in-flight datagrams into this bounded FIFO
+            // with their routes. A gate would change their Finish order.
+            if (! l->is_packet_line)
+                tunnelHoldPressure(t, l, true);
+        }
+        domainresolverDrainPending(t, l);
         return;
     }
     if (route_admitted && ls->capture_datagram_routes)

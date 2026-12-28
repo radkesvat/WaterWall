@@ -116,9 +116,7 @@ tunnel_t *softiplimiterTunnelCreate(node_t *node)
 
     t->fnInitU    = &softiplimiterTunnelUpstreamInit;
     t->onLineCleanup = softiplimiterCleanup;
-    t->fnPayloadU = &softiplimiterTunnelUpstreamPayload;
-    t->fnPauseU   = &softiplimiterTunnelUpstreamPause;
-    t->fnResumeU     = &softiplimiterTunnelUpstreamResume;
+    t->fnPayloadU    = &softiplimiterTunnelUpstreamPayload;
     t->fnPayloadD = &softiplimiterTunnelDownstreamPayload;
 
     t->onDestroy = &softiplimiterTunnelDestroy;

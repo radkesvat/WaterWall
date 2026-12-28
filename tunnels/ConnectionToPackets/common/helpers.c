@@ -1,6 +1,8 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
 
 /* Deadlines are observed by different event workers. Use one monotonic clock,
  * independent of each loop's cached time. */
@@ -135,8 +137,9 @@ bool ctpRequiredControlRefusedLocked(tunnel_t *t, ctp_lstate_t *ls, const char *
     LOGE("ConnectionToPackets: required owner control '%s' was refused; flow detached", operation);
     if (! signalmanagerRequestShutdownPreservingAcceptedStatus(1))
     {
-        LOGF("ConnectionToPackets: required owner control '%s' was refused; flow detached, orderly shutdown unavailable",
-             operation);
+        LOGF(
+            "ConnectionToPackets: required owner control '%s' was refused; flow detached, orderly shutdown unavailable",
+            operation);
         abortProgramNow(1);
     }
     return aborted;
@@ -386,7 +389,7 @@ static bool ctpDetachCarrier(tunnel_t *t, ctp_lstate_t *ls, bool graceful)
         ww_lwip_engine_t *previous;
         const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
         assert(entered);
-        discard entered;
+        discard    entered;
         const bool aborted = ctpDetachFlowLocked(t, ls, graceful);
         wwLwipEngineLeave(ls->engine, previous);
         return aborted;
@@ -443,7 +446,7 @@ void ctpCloseLineTask(tunnel_t *t, line_t *l)
         tunnelFailLine(t, l);
         return;
     }
-    wwLwipBridgePeerFinished(&ls->feedback_credit, t, l, true, ctpResumeWriteTask);
+    wwLwipBridgePeerFinished(&ls->receive_credit, t, l, false, ctpResumeWriteTask);
     ctpPrevGateLeave(t);
 }
 
@@ -538,70 +541,45 @@ void ctpCancelConnectDeadline(ctp_lstate_t *ls)
 // Owner-worker delivery
 // ---------------------------------------------------------------------------
 
-static void ctpSettleFeedback(void *userdata)
+static void ctpRead(tunnel_t *t, line_t *l, ctp_lstate_t *ls, sbuf_t *buf)
 {
-    ctp_lstate_t  *ls                 = userdata;
-    tunnel_t      *t                  = ls->tunnel;
-    if (wwLwipBridgeContinueReceive(&ls->feedback_credit, ls->tunnel, ls->line, ls->read_paused, ctpDeliverPayloadTask))
-        return;
-    const uint32_t received           = ls->feedback_credit.pending;
-    ls->feedback_credit.pending       = 0;
-    if (ls->tcp_pcb == NULL || ctpTunnelIsStopping(t))
+    const bool     retry    = buf == NULL;
+    const uint32_t received = wwLwipBridgeReceive(&ls->receive_credit, t, l, false, buf);
+    // A refused required control can detach the PCB before owner cleanup.
+    if (! received || ! ls->tcp_pcb || ctpTunnelIsStopping(t))
         return;
 
-    // A Resume can be followed by another Pause in the same wake.
-    // Combine its held subset with newly delivered bytes only after both settle.
-    const bool update_window = ! ls->read_paused && ls->read_paused_len != 0;
-    if (received != 0 || update_window)
-    {
-        ww_lwip_engine_t *previous;
-        const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
-        assert(entered);
-        discard entered;
-        assert(received <= UINT32_MAX - ls->read_paused_len);
-        ls->read_paused_len += received;
-        if (! ls->read_paused)
-        {
-            ctpTcpReturnReceiveCreditLocked(ls, ls->read_paused_len);
-            ls->read_paused_len = 0;
-            if (update_window)
-                tcp_output(ls->tcp_pcb);
-        }
-        wwLwipEngineLeave(ls->engine, previous);
-        if (update_window)
-            ctpDrainTerminalLinesOnCurrentWorker(t, lineGetWID(ls->line));
-    }
+    ww_lwip_engine_t *previous;
+    const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
+    assert(entered);
+    discard entered;
+    ctpTcpReturnReceiveCreditLocked(ls, received);
+    if (retry)
+        tcp_output(ls->tcp_pcb);
+    wwLwipEngineLeave(ls->engine, previous);
+    if (retry)
+        ctpDrainTerminalLinesOnCurrentWorker(t, lineGetWID(l));
 }
 
-static void ctpResumeWriter(void *userdata)
+void ctpRetryRead(tunnel_t *t, line_t *l)
 {
-    ctp_lstate_t *ls = userdata;
-    tunnel_t     *t  = ls->tunnel;
-    if (ls->tcp_pcb != NULL && ! ctpTunnelIsStopping(t) && ! ls->write_blocked && ls->write_paused &&
-        tunnelCanSend(t, ls->line, false) && ctpPrevGateEnter(t))
-    {
-        ls->write_paused = false;
-        tunnelPrevDownstreamResume(t, ls->line);
-        ctpPrevGateLeave(t);
-    }
+    if (ctpTunnelIsStopping(t) || ! ctpPrevGateEnter(t))
+        return;
+    ctpRead(t, l, lineGetState(l, t), NULL);
+    ctpPrevGateLeave(t);
 }
 
-void ctpAwaitFeedback(ctp_lstate_t *ls)
+void ctpProtocolProgress(tunnel_t *t, line_t *l)
 {
-    wwLwipBridgeAwaitFeedback(
-        &ls->feedback_credit, ls->tunnel, ls->line, false, ls->read_paused_len, ctpSettleFeedback, ls);
-}
-
-static void ctpDeliverHeldDatagram(void *userdata)
-{
-    ctp_lstate_t *ls = userdata;
-    tunnel_t     *t  = ls->tunnel;
+    ctp_lstate_t *ls = lineGetState(l, t);
+    if (! tunnelNotified(t, l, false, kNotifyDelivery) || ! ls->udp_ingress)
+        return;
     if (ctpTunnelIsStopping(t) || ! ctpPrevGateEnter(t))
     {
-        udpIngressDrop(&ls->udp_ingress, ls->line);
+        udpIngressDrop(&ls->udp_ingress, ls->line, t);
         return;
     }
-    udpIngressDeliver(&ls->udp_ingress, ls->line, t, tunnelPrevDownstreamPayload, ctpDeliverHeldDatagram, ls);
+    udpIngressDeliver(&ls->udp_ingress, ls->line, t, tunnelPrevDownstreamPayload);
     ctpPrevGateLeave(t);
 }
 
@@ -618,32 +596,18 @@ void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    const bool is_tcp = ls->kind == kCtpLineKindTcp;
-
-    if (ls->read_paused && ! is_tcp)
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
-
     if (! ctpPrevGateEnter(t))
     {
         lineReuseBuffer(l, buf);
         return;
     }
 
-    if (is_tcp)
+    if (ls->kind == kCtpLineKindTcp)
     {
-        sbuf_t *piece =
-            wwLwipBridgeReceive(&ls->feedback_credit, l, false, buf, ls->read_paused && ls->read_paused_len != 0);
-        if (piece != NULL)
-            tunnelPrevDownstreamPayload(t, l, piece);
-        if (lineCanStartWork(l, t))
-            ctpAwaitFeedback(ls);
+        ctpRead(t, l, ls, buf);
     }
     else
-        udpIngressReceive(
-            &ls->udp_ingress, l, t, false, buf, NULL, 0, tunnelPrevDownstreamPayload, ctpDeliverHeldDatagram, ls);
+        udpIngressReceive(&ls->udp_ingress, l, t, false, buf, NULL, 0, tunnelPrevDownstreamPayload);
     ctpPrevGateLeave(t);
 }
 
@@ -752,25 +716,13 @@ void ctpApplyWriteBackpressure(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->write_blocked)
-    {
-        tunnelBlockUpstreamPayload(t, l);
-        if (! ls->write_paused && tunnelCanSend(t, l, false) && ctpPrevGateEnter(t))
-        {
-            ls->write_paused = true;
-            tunnelPrevDownstreamPause(t, l);
-            ctpPrevGateLeave(t);
-        }
+    if (! ctpPrevGateEnter(t))
         return;
-    }
-    if (tunnelInputBlocked(t, l, true))
-        tunnelUnblockUpstreamPayload(t, l);
-    if (lineCanStartWork(l, t) && ls->write_paused && tunnelCanSend(t, l, false))
-    {
-        const bool waiting = tunnelDecide(
-            t, l, true, kTunnelDecisionInputDrained, false, &ls->feedback_credit.writer, ctpResumeWriter, ls);
-        discard waiting;
-    }
+    if (ls->write_blocked)
+        tunnelHoldUpstreamInput(t, l);
+    else
+        tunnelReleaseUpstreamInput(t, l);
+    ctpPrevGateLeave(t);
 }
 
 void ctpDetachWorkerLines(tunnel_t *t, wid_t wid)
@@ -783,8 +735,9 @@ void ctpDetachWorkerLines(tunnel_t *t, wid_t wid)
     for (ctp_lstate_t *ls = ts->active_lines[wid]; ls != NULL; ls = ls->active_next)
     {
         ctpCancelConnectDeadline(ls);
-        udpIngressDrop(&ls->udp_ingress, ls->line);
-        wwLwipBridgeCancelCredit(&ls->feedback_credit, ls->line);
+        udpIngressDrop(&ls->udp_ingress, ls->line, t);
+        tunnelCancelDownstreamRetry(t, ls->line);
+        wwLwipBridgeCancelCredit(&ls->receive_credit, ls->line);
         if (ls->engine != NULL)
         {
             ww_lwip_engine_t *previous;

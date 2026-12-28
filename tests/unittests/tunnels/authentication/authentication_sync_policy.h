@@ -235,6 +235,72 @@ static void testPolicyHistoryGap(void)
     stream_fixture = false;
 }
 
+static void testQuietSubscriptionPressure(void)
+{
+    stream_fixture = true;
+    setup(1);
+    authTestPeerEnableSync(server);
+    start(0);
+    for (unsigned i = 0; i < 6; ++i)
+        pump(1);
+    authenticationclient_tstate_t *ts   = state(0);
+    line_t                        *line = ts->control_line;
+    require(line && ts->authenticated && ! ts->pending_count && ! authTestPeerOutputPending(server, line),
+            "expected an idle policy subscription");
+
+    // The policy pump sees the hold, but both pressure changes finish in
+    // one worker batch before the subscription decision can run.
+    require(lineScheduleTask(line, tunnelHoldDownstreamInput, transport, NULL) == kLineTaskSubmitAcceptedAsync,
+            "could not queue policy output hold");
+    cJSON_Delete(apiPatch("{\"enabled\":false}", NULL));
+    require(lineScheduleTask(line, tunnelReleaseDownstreamInput, transport, NULL) == kLineTaskSubmitAcceptedAsync,
+            "could not queue policy output release");
+    pump(0);
+    require(ts->control_line == line && ts->policy_revision == 1,
+            "policy delivery waited for a timer after output reopened in the pump's batch");
+
+    // A release between bursts must clear the old deadline even with no replies queued.
+    tunnelHoldPressure(transport, line, false);
+    pump(59000);
+    tunnelReleaseInput(transport, line, false);
+    pump(1000);
+    authTestPeerTickPolicy(server);
+    pump(0);
+    require(ts->control_line == line, "released pressure left an expired policy deadline");
+
+    // The converse matters too. A pump that sends between two holds
+    // proves that the second stall needs a fresh deadline.
+    tunnelHoldPressure(transport, line, false);
+    pump(59999);
+    require(lineScheduleTask(line, tunnelReleaseDownstreamInput, transport, NULL) == kLineTaskSubmitAcceptedAsync,
+            "could not queue policy output release");
+    cJSON_Delete(apiPatch("{\"enabled\":true}", NULL));
+    require(lineScheduleTask(line, tunnelHoldDownstreamInput, transport, NULL) == kLineTaskSubmitAcceptedAsync,
+            "could not queue policy output hold");
+    pump(1);
+    authTestPeerTickPolicy(server);
+    pump(0);
+    require(ts->control_line == line && ts->policy_revision == 2,
+            "policy pump kept the first deadline after sending between holds");
+    tunnelReleaseDownstreamInput(transport, line);
+    pump(0);
+    require(! ts->pending_count && ! authTestPeerOutputPending(server, line),
+            "expected an idle policy subscription after release");
+
+    tunnelHoldPressure(transport, line, false);
+    pump(59999);
+    tunnelHoldPressure(transport, line, false);
+    authTestPeerTickPolicy(server);
+    pump(0);
+    require(ts->control_line == line, "policy pressure closed the subscription before 60 seconds");
+    pump(1);
+    authTestPeerTickPolicy(server);
+    pump(0);
+    require(! ts->control_line, "a repeated hold extended the quiet subscription stall deadline");
+    teardown();
+    stream_fixture = false;
+}
+
 static void testPolicyExpiryClocks(void)
 {
     stream_fixture = true;

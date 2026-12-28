@@ -411,12 +411,10 @@ ptc_tcp_drain_adopt_result_t ptcTcpDrainAdoptLocked(tunnel_t *t, ptc_lstate_t *l
     /* Unwritten bytes are a suffix of the bounded pending acknowledgement records. */
     assert(queued <= ls->pending_bytes && queued <= UINT32_MAX);
 
-    if (! ptcPausedReadAccumulateLocked(ls, 0) ||
-        (ls->rx_uncredited > 0 && ! ptcReturnReceiveCreditLocked(ls, ls->rx_uncredited)))
+    if (ls->rx_uncredited > 0 && ! ptcReturnReceiveCreditLocked(ls, ls->rx_uncredited))
     {
         return kPtcTcpDrainFailed;
     }
-    ls->read_paused_len = 0;
 
     if (! ptcDrainBudgetReserve(ts, (uint32_t) queued))
     {

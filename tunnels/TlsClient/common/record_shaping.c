@@ -2,6 +2,7 @@
 
 #include "loggers/network_logger.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 size_t tlsclientRecordPaddingCallback(SSL *ssl, uint8_t type, size_t plaintext_len, size_t max_padding, void *arg)
 {
@@ -39,31 +40,58 @@ void tlsclientCancelShapedOutputTimer(tlsclient_lstate_t *ls)
     wtimerDeleteAndClear(&ls->shaping_output_timer);
 }
 
-static void tlsclientContinueOutput(void *userdata);
+static void tlsclientContinueOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool independent);
 
-// Writable decisions already enter through the dispatcher. Timers and
-// loop wakes must admit the slot before touching the record queue.
+/* Timer and loop callbacks can lose the slot during replay. The WW
+ * writer wake below enters in a protected frame on this same line. */
 static void tlsclientWakeOutput(void *userdata)
 {
     tlsclient_lstate_t *ls = userdata;
-    if (tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
-        tlsclientContinueOutput(ls);
+    line_t             *l  = ls->line;
+    if (! tunnelDispatchAdmitCallback(l, ls->tunnel))
+        return;
+    lineRef(l);
+    tlsclientContinueOutput(ls->tunnel, l, ls, true);
+    lineUnref(l);
 }
 
-void tlsclientYieldOutput(tlsclient_lstate_t *ls)
+static void tlsclientYieldOutput(tlsclient_lstate_t *ls)
 {
-    /* A duplicate wake keeps its original place. Quiescence detaches
-     * the wake and leaves accepted records with the slot for Finish. */
+    /* A duplicate keeps its place. Quiescence detaches the wake and
+     * leaves the bounded backlog with this slot for cleanup. */
     discard wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->output_wake, tlsclientWakeOutput, ls);
 }
+
+/* A wire hold discovered between batches parks the next plaintext
+ * grant in WW. Takeover and fallback must still pass their wire input. */
+static tunnel_readiness_t checkPlaintext(tunnel_t *t, line_t *l, const sbuf_t *buf, tunnel_payload_plan_t *plan)
+{
+    discard buf;
+    discard plan;
+    if (((const tlsclient_tstate_t *) tunnelGetState(t))->handshake_takeover_enabled)
+        return kPayloadReady;
+    return tunnelConsumerPaused(t, l, true) ? kPayloadBlocked : kPayloadReady;
+}
+
+static void parkPlaintext(tunnel_t *t, line_t *l, const tunnel_payload_plan_t *plan)
+{
+    discard                 plan;
+    const tunnel_progress_t progress = tunnelWriteUpstream(t, l);
+    if (progress != kTunnelFlowWaiting)
+        tunnelWakePayload(t, l, true);
+}
+
+const tunnel_payload_admission_t tlsclientPlaintextAdmission = {.check = checkPlaintext, .park = parkPlaintext};
 
 static bool tlsclientSetShapingPressure(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool pause, bool independent)
 {
     if (pause == ls->shaping_producer_paused || ls->upstream_finished)
         return true;
     ls->shaping_producer_paused = pause;
-    if (! ls->next_paused && ! tunnelFeedbackPending(&ls->direct_ready))
-        tunnelStartupPressure(&ls->startup, t, l, pause);
+    if (pause)
+        tunnelHoldUpstreamInput(t, l);
+    else if (! tunnelRetryPending(t, l, true))
+        tunnelReleaseUpstreamInput(t, l);
     return ! independent || (lineCanStartWork(l, t) && ! ls->resources_released);
 }
 
@@ -114,7 +142,7 @@ static bool tlsclientUpdateShapingBackpressure(tunnel_t *t, line_t *l, tlsclient
 
     /* After the final shaped record, keep later writes behind its deadline. */
     const bool pause =
-        exhausted || tunnelFeedbackPending(&ls->shaping_output.wire_ready) ||
+        exhausted || tunnelRetryPending(t, l, true) ||
         (wloopDeferPending(&ls->output_wake) && ! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output)) ||
         tlsrecordshapingOutputQueueShouldPause(&ls->shaping_output, ls->shaping_producer_paused);
     return tlsclientSetShapingPressure(t, l, ls, pause, independent);
@@ -132,34 +160,34 @@ bool tlsclientDrainShapedOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, 
     }
 
     wloop_t *loop = getWorkerLoop(lineGetWID(l));
-    for (size_t sent = 0; force || (! ls->next_paused && ! wloopDeferPending(&ls->output_wake) &&
-                                    ! tunnelFeedbackPending(&ls->shaping_output.wire_ready));
-         ++sent)
+    for (size_t sent = 0; force || (! wloopDeferPending(&ls->output_wake) && ! tunnelRetryPending(t, l, true)); ++sent)
     {
         const uint64_t now_ms = wloopNowMonotonicMS(loop);
         if (! force)
         {
             const sbuf_t *head = tlsrecordshapingOutputQueuePeekReady(&ls->shaping_output, now_ms);
-            if (head == NULL)
+            /* A final handoff can silently close the wire. Settle that
+             * handoff before retiring the FIFO and reopening plaintext. */
+            if (head == NULL && sent == 0)
                 break;
-            if (sent == kTlsRecordShapingTurnRecords)
+            if (head != NULL && sent == kTlsRecordShapingTurnRecords)
             {
                 tlsclientYieldOutput(ls);
                 break;
             }
-            if (tunnelNeighborPayloadBlocked(t, l, true) || tunnelPressurePending(t, l, true))
+            const tunnel_progress_t progress = tunnelWriteUpstream(t, l);
+            /* A wire-side Finish can seal this edge after the previous
+             * handoff. Its cleanup owns the undeliverable suffix. */
+            if (progress == kTunnelFlowStopped)
+                return tunnelOutputSealed(t, l, true);
+            if (progress == kTunnelFlowWaiting)
             {
-                if (! tunnelDecide(t,
-                                   l,
-                                   true,
-                                   kTunnelDecisionWritable,
-                                   false,
-                                   &ls->shaping_output.wire_ready,
-                                   tlsclientContinueOutput,
-                                   ls))
+                if (! tlsclientSetShapingPressure(t, l, ls, true, independent))
                     return false;
                 break;
             }
+            if (head == NULL)
+                break;
         }
         sbuf_t *record = tlsrecordshapingOutputQueuePopReady(&ls->shaping_output, now_ms, force);
         if (record == NULL)
@@ -172,18 +200,29 @@ bool tlsclientDrainShapedOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, 
     return tlsclientUpdateShapingBackpressure(t, l, ls, independent);
 }
 
-static void tlsclientContinueOutput(void *userdata)
+static void tlsclientContinueOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool independent)
 {
-    tlsclient_lstate_t *ls = userdata;
-    tunnel_t           *t  = ls->tunnel;
-    line_t             *l  = ls->line;
-    lineRef(l);
-    const bool ok = (! ls->shaping_output.initialized || tlsclientDrainShapedOutput(t, l, ls, false, true)) &&
-                    (! ls->shaping_retired || tlsclientSetShapingPressure(t, l, ls, false, true)) &&
-                    (! ls->shaping_output.initialized || tlsclientScheduleShapedOutput(t, l, ls, true));
-    if (! ok && lineCanStartWork(l, t) && ! ls->resources_released)
+    if ((! tlsclientDrainShapedOutput(t, l, ls, false, independent) ||
+         ! tlsclientScheduleShapedOutput(t, l, ls, independent)) &&
+        lineCanStartWork(l, t) && ! ls->resources_released)
         tunnelFailLine(t, l);
-    lineUnref(l);
+}
+
+void tlsclientWireReady(tunnel_t *t, line_t *l)
+{
+    tlsclient_lstate_t     *ls       = lineGetState(l, t);
+    const tunnel_progress_t progress = tunnelWriteUpstream(t, l);
+    if (progress == kTunnelFlowWaiting)
+        return;
+    tunnelWakePayload(t, l, true);
+    if (progress == kTunnelFlowStopped)
+        return;
+    /* An inbound callback may have started draining a due prefix
+     * before its timer fired. Finish that work on the writer wake. */
+    if (ls->shaping_producer_paused)
+        tlsclientContinueOutput(t, l, ls, false);
+    else
+        tunnelReleaseUpstreamInput(t, l);
 }
 
 static void tlsclientShapingOutputTimerCallback(wtimer_t *timer)
@@ -213,9 +252,8 @@ bool tlsclientScheduleShapedOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *l
     }
 
     wloop_t *loop = getWorkerLoop(lineGetWID(l));
-    while (ls->shaping_output_timer == NULL && ! ls->shaping_retired && ! ls->next_paused &&
-           ! tunnelFeedbackPending(&ls->shaping_output.wire_ready) && ! wloopDeferPending(&ls->output_wake) &&
-           ! wloopIsQuiescing(loop))
+    while (ls->shaping_output_timer == NULL && ! ls->shaping_retired && ! tunnelOutputSealed(t, l, true) &&
+           ! tunnelRetryPending(t, l, true) && ! wloopDeferPending(&ls->output_wake) && ! wloopIsQuiescing(loop))
     {
         uint32_t delay_ms;
         if (! tlsrecordshapingOutputQueueNextDelay(&ls->shaping_output, wloopNowMonotonicMS(loop), &delay_ms))

@@ -103,8 +103,6 @@ typedef struct socks5server_lstate_s
     socks5server_phase_t                  phase;
     socks5server_line_kind_t              kind;
 
-    bool next_initialized : 1;
-    bool pending_read_pause : 1; // Replay only a Pause received before the next side was initialized.
     bool connect_reply_sent : 1;
     bool client_line_ref_held : 1;
     bool udp_first_payload_validated : 1;
@@ -128,12 +126,8 @@ void socks5serverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void socks5serverTunnelUpstreamEst(tunnel_t *t, line_t *l);
 void socks5serverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void socks5serverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void socks5serverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void socks5serverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void socks5serverTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void socks5serverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void socks5serverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void socks5serverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void socks5serverTunnelDownstreamResume(tunnel_t *t, line_t *l);

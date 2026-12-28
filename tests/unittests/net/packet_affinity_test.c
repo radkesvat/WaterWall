@@ -548,7 +548,7 @@ static void     receiveFinish(tunnel_t *t, line_t *line)
 static void receiveAndReply(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     receivePacket(t, line, buf);
-    tunnelPrevDownstreamPause(t, line);
+    tunnelPacketPrevDownstreamPause(t, line);
 }
 
 static void receiveReply(tunnel_t *t, line_t *line)
@@ -569,7 +569,7 @@ static void caseDirectionalTunnel(flow_affinity_direction_t direction)
     twfRequire(previous != NULL, "could not create opposite-direction observer");
     *(affinity_fixture_t **) tunnelGetState(previous) = &fixture;
     previous->fnPayloadD                              = receivePacket;
-    previous->fnPauseD                                = receiveReply;
+    previous->fnPacketPauseD                          = receiveReply;
     fixture.tunnel->fnPayloadU = direction == kFlowAffinityUpstream ? receiveAndReply : receivePacket;
     tunnelBind(previous, helper);
     tunnelBind(helper, fixture.tunnel);
@@ -593,7 +593,7 @@ static void caseDirectionalTunnel(flow_affinity_direction_t direction)
     twfRequire(fixture.replies == (direction == kFlowAffinityUpstream ? 1U : 0U), "missing or duplicated packet reply");
     /* A terminal packet neighbor may finish this worker lane while an older
      * payload is queued. Nothing may arrive toward that side afterwards. */
-    finishes               = 0;
+    finishes                  = 0;
     previous->fnFinishD       = receiveFinish;
     fixture.tunnel->fnFinishU = receiveFinish;
     if (direction == kFlowAffinityUpstream)

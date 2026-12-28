@@ -96,13 +96,13 @@ static void estFinish(tunnel_t *t, line_t *l)
         ++f->down_finish_count;
 }
 
-static void estPause(tunnel_t *t, line_t *l)
+static inline void estPause(tunnel_t *t, line_t *l)
 {
     discard l;
     ++estContext(t)->pause_count;
 }
 
-static void estFlow(tunnel_t *t, line_t *l)
+static inline void estFlow(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
@@ -134,9 +134,6 @@ static void estFixtureBindNodeFrom(est_fixture_t *f, tunnel_t *node, tunnel_t *h
     f->prev->fnPayloadD                         = estPayload;
     f->next->fnFinishU                          = estFinish;
     f->prev->fnFinishD                          = estFinish;
-    f->next->fnPauseU                           = estPause;
-    f->next->fnResumeU                          = estFlow;
-    f->prev->fnPauseD = f->prev->fnResumeD = estFlow;
     if (head)
         tunnelBind(head, f->prev);
     tunnel_t      *path[] = {head, f->prev, f->node, f->next};

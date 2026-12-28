@@ -8,6 +8,7 @@
 #include "fixtures/managed_lines.h"
 #include "loggers/dns_logger.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 #include "wloop_internal.h"
 
 /* The prepare hook selects framing on this side. The next Init can repurpose
@@ -24,16 +25,16 @@ typedef struct resolver_framing_case_s
 } resolver_framing_case_t;
 
 static const resolver_framing_case_t *finish_framing;
-static tunnel_t        *resolver;
-static LineDnsResolveFn dns_callback;
-static line_t          *dns_line;
-static tunnel_t        *dns_tunnel;
-static void            *dns_userdata;
-static bool             finish_in_init, inject_after_first;
-static char             wire[8];
+static tunnel_t                      *resolver;
+static LineDnsResolveFn               dns_callback;
+static line_t                        *dns_line;
+static tunnel_t                      *dns_tunnel;
+static void                          *dns_userdata;
+static bool                           finish_in_init, inject_after_first;
+static char                           wire[8];
 static size_t                         wire_length;
 static unsigned                       established_count, init_count, source_pause_count;
-static unsigned                       held_pause_count, held_resume_count, pressure_action;
+static unsigned                       pressure_action;
 enum
 {
     kRefusedReplay = 10,
@@ -43,14 +44,14 @@ enum
     kFeedbackWithoutPause,
     kLoopFeedback,
 };
-static bool                           pressure_only, initiating_source_paused;
-static bool                           use_prepare_state;
-static unsigned                       prepare_destroy_count;
-static unsigned                       next_finish_count;
-static bool                           close_during_final_handoff;
-static char             limit_log[1024];
-static unsigned         limit_log_count;
-static int              limit_log_level;
+static bool     pressure_only, pause_on_init, packet_source_paused;
+static bool     use_prepare_state;
+static unsigned prepare_destroy_count;
+static unsigned next_finish_count;
+static bool     close_during_final_handoff;
+static char     limit_log[1024];
+static unsigned limit_log_count;
+static int      limit_log_level;
 
 static void captureLimitLog(int level, const char *text, int length)
 {
@@ -78,12 +79,9 @@ static bool prepareAcrossYield(tunnel_t *t, tunnel_t *owner, line_t *l, void *st
 {
     if (! prepareLine(t, owner, l, state))
         return false;
-    /* Leave one balanced pair pending when the DNS result arrives. */
-    for (unsigned i = 0; i <= kTunnelDispatchQuantum / 2; ++i)
-    {
-        tunnelPrevDownstreamPause(t, l);
-        tunnelPrevDownstreamResume(t, l);
-    }
+    /* Queued Est events leave the resolver's next Init behind a worker yield. */
+    for (unsigned i = 0; i < kTunnelDispatchQuantum + 2; ++i)
+        tunnelPrevDownstreamEst(t, l);
     return true;
 }
 
@@ -114,12 +112,6 @@ static tunnel_chain_t *applicationChain(bool packet)
     tunnel_t *path[] = {resolver->prev, resolver, resolver->next};
     return twfChainCreate(path, ARRAY_SIZE(path), packet);
 }
-static bool isInitiatingSource(tunnel_t *t)
-{
-    return t == resolver->prev;
-}
-static void resumeConsumer(line_t *l);
-
 int __wrap_lineResolveDomainServiceAsync(line_t *line, const char *domain, const char *service, int socktype,
                                          LineDnsResolveFn callback, tunnel_t *t, void *userdata);
 int __wrap_lineResolveDomainServiceAsync(line_t *line, const char *domain, const char *service, int socktype,
@@ -158,93 +150,37 @@ static void submit(line_t *l, char c)
 {
     tunnelNextUpstreamPayload(resolver->prev, l, payload(l, c));
 }
-/* Simulate consumer feedback at the resolver, including before egress Init. */
 static void pauseConsumer(line_t *l)
 {
-    tunnelDownstreamPause(resolver, l);
+    if (l->is_packet_line)
+        tunnelPacketDownstreamPause(resolver, l);
+    else
+        tunnelHoldPressure(resolver->next, l, true);
 }
+
 static void pauseSource(line_t *l)
 {
-    tunnelNextUpstreamPause(resolver->prev, l);
+    if (l->is_packet_line)
+        tunnelPacketNextUpstreamPause(resolver->prev, l);
+    else
+        tunnelHoldPressure(resolver->prev, l, false);
 }
-static void onPause(tunnel_t *t, line_t *l)
+
+static void packetPause(tunnel_t *t, line_t *l)
 {
-    if (! isInitiatingSource(t))
+    twfRequire(l->is_packet_line, "unexpected packet pressure");
+    if (t == resolver->prev)
     {
+        twfRequire(! packet_source_paused, "duplicate packet source hold");
+        packet_source_paused = true;
+    }
+    else
         ++source_pause_count;
-        return;
-    }
-    ++held_pause_count;
-    twfRequire(! initiating_source_paused, "duplicated source Pause for overlapping pressure reasons");
-    initiating_source_paused = true;
-    if (lineCanStartWork(l, resolver))
-    {
-        domainresolver_lstate_t *ls = lineGetState(l, resolver);
-        if (! ls->stream && ls->pending_source_hold)
-            twfRequire(bufferqueueGetEntryCount(&ls->pending) != 0 && bufferqueueGetCharge(&ls->pending) != 0,
-                       "source Pause preceded FIFO/accounting publication");
-    }
-    if (pressure_only && pressure_action == 1)
-    {
-        pressure_action = 0;
-        submit(l, 'B');
-    }
-    else if (pressure_only && pressure_action == 2)
-    {
-        pressure_action = 0;
-        closeInitiator(l);
-    }
-    else if (pressure_only && pressure_action == 3)
-    {
-        pressure_action = 0;
-        resumeConsumer(l);
-        twfRequire(held_resume_count == 0, "adjacent Resume released DNS source hold");
-        submit(l, 'B');
-    }
 }
-static void onResume(tunnel_t *t, line_t *l)
-{
-    if (! isInitiatingSource(t))
-        return;
-    if (! initiating_source_paused)
-    {
-        twfRequire(pressure_only && pressure_action == 9 && held_resume_count == 1,
-                   "source Resume without an outstanding hold");
-        requireTransparent(l);
-        pressure_action = 0;
-        ++held_resume_count;
-        return;
-    }
-    if (lineCanStartWork(l, resolver))
-    {
-        domainresolver_lstate_t *ls = lineGetState(l, resolver);
-        twfRequire(ls->stream ? ! tunnelReceiverPayloadPending(resolver, l, true)
-                              : ! ls->pending_source_hold && bufferqueueGetEntryCount(&ls->pending) == 0 &&
-                                    bufferqueueGetCharge(&ls->pending) == 0 && ! ls->next_paused,
-                   "source Resume preceded empty writable FIFO");
-    }
-    initiating_source_paused = false;
-    ++held_resume_count;
-    if (pressure_only && pressure_action == 5)
-    {
-        pressure_action = 0;
-        submit(l, 'C');
-        pauseConsumer(l);
-    }
-    else if (pressure_only && pressure_action == 6)
-    {
-        pressure_action = 0;
-        closeInitiator(l);
-    }
-    else if (pressure_only && pressure_action == 9)
-    {
-        resumeConsumer(l);
-        twfRequire(held_resume_count == 1, "duplicate transport signal reentered the source");
-    }
-}
+
 static void resumeConsumer(line_t *l)
 {
-    tunnelDownstreamResume(resolver, l);
+    tunnelReleaseUpstreamInput(resolver->next, l);
 }
 static void resumeAndReplay(line_t *l)
 {
@@ -257,7 +193,8 @@ static void finishReadyStream(void *userdata)
 {
     line_t *l = userdata;
     resumeConsumer(l);
-    twfRequire(! wire_length && ! held_resume_count, "resolver drained inside the signaling callback");
+    twfRequire(! wire_length && tunnelConsumerPaused(resolver->prev, l, true),
+               "resolver drained inside the signaling callback");
     closeInitiator(l);
 }
 
@@ -293,6 +230,8 @@ static void finishConsumer(tunnel_t *t, line_t *l)
 static void onEst(tunnel_t *t, line_t *l)
 {
     discard t;
+    if (! init_count)
+        return;
     ++established_count;
     if (pressure_only)
         return;
@@ -305,6 +244,8 @@ static void onEst(tunnel_t *t, line_t *l)
 static void onInit(tunnel_t *t, line_t *l)
 {
     ++init_count;
+    if (pause_on_init)
+        pauseConsumer(l);
     twfRequire(lineCanStartWork(l, resolver), "resolver cleared its state before next Init returned");
     if (use_prepare_state)
         twfRequire(prepare_destroy_count == 0 && *(uint8_t *) domainresolverTunnelGetUserLineState(resolver, l) == 0x5A,
@@ -352,7 +293,7 @@ static void onPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (pressure_action == kFeedbackWithoutPause)
             tunnelPrevDownstreamEst(t, l);
         else
-            tunnelPrevDownstreamPause(t, l);
+            tunnelHoldPressure(t, l, true);
     }
     if (inject_after_first)
     {
@@ -395,14 +336,13 @@ static void run(bool close_now, bool literal, enum resolver_finish_case mode, co
     next->fnInitU    = onInit;
     prev->fnPayloadD = next->fnPayloadU = onPayload;
     prev->fnEstD                        = onEst;
-    prev->fnPauseD = next->fnPauseU = onPause;
-    prev->fnResumeD = next->fnResumeU = onResume;
-    prev->fnFinishD                   = ownerFinish;
-    next->fnFinishU                   = mode == kResolverKeepOpen ? noop : finishConsumer;
-    domainresolver_tstate_t *ts       = tunnelGetState(resolver);
-    ts->strategy                      = kDsOnlyIpV4;
-    use_prepare_state                 = true;
-    prepare_destroy_count             = 0;
+    prev->fnPacketPauseD = next->fnPacketPauseU = packetPause;
+    prev->fnFinishD                             = ownerFinish;
+    next->fnFinishU                             = mode == kResolverKeepOpen ? noop : finishConsumer;
+    domainresolver_tstate_t *ts                 = tunnelGetState(resolver);
+    ts->strategy                                = kDsOnlyIpV4;
+    use_prepare_state                           = true;
+    prepare_destroy_count                       = 0;
     domainresolverTunnelSetPrepareHook(
         resolver, next, 33, delayed ? prepareAcrossYield : prepareLine, destroyPreparedLine);
     /* Normal application paths and the persistent packet line use the
@@ -425,9 +365,10 @@ static void run(bool close_now, bool literal, enum resolver_finish_case mode, co
         if (framing->flexible_offer)
             addresscontextSetTransportOffer(dest, kAddressContextTransportBoth);
     }
-    pressure_only    = delayed;
-    held_pause_count = held_resume_count = pressure_action = 0;
-    initiating_source_paused                               = false;
+    pressure_only        = delayed;
+    pressure_action      = 0;
+    pause_on_init        = ! delayed && ! close_now && ! literal;
+    packet_source_paused = false;
 
     finish_in_init     = close_now;
     inject_after_first = false;
@@ -440,7 +381,7 @@ static void run(bool close_now, bool literal, enum resolver_finish_case mode, co
         twfRequire(lineCanStartWork(line, resolver), "resolver cleared its state before DNS completed");
         if (delayed)
         {
-            twfRequire(lineRunnableEventCount(line) == 3, "DNS result needs an outstanding dispatch turn");
+            twfRequire(lineRunnableEventCount(line) == 2, "DNS result needs an outstanding dispatch turn");
             if (mode >= kResolverFinishWithUpload)
             {
                 submit(line, 'x');
@@ -456,8 +397,8 @@ static void run(bool close_now, bool literal, enum resolver_finish_case mode, co
         {
             submit(line, 'A');
             pauseSource(line);
-            if (! close_now)
-                pauseConsumer(line); // A held receiver must claim pressure before replay begins.
+            if (! packet_line)
+                twfRequire(tunnelConsumerPaused(prev, line, true), "DNS did not hold upload before egress Init");
         }
         dns_resolved_addr_t answer = {.family = AF_INET, .addrlen = sizeof(struct sockaddr_in)};
         struct sockaddr_in *addr   = (struct sockaddr_in *) &answer.addr;
@@ -474,7 +415,7 @@ static void run(bool close_now, bool literal, enum resolver_finish_case mode, co
                            "DNS completion cleared the prepared settings before consumption");
             if (mode == kResolverBackloggedInit)
                 twfRequire(tunnelCanSend(resolver, line, true) && ! tunnelNeighborIsAttached(resolver, line, true) &&
-                               tunnelInputBlocked(resolver, line, true),
+                               tunnelInputHeld(resolver, line, true),
                            "DNS must submit Init behind earlier events and hold the gate through delivery");
             discard wloopProcessEvents(env.loop, 0);
             if (mode == kResolverFinishWithUpload)
@@ -496,12 +437,13 @@ static void run(bool close_now, bool literal, enum resolver_finish_case mode, co
     if (! close_now)
     {
         twfRequire(init_count == 1 && established_count == 1, "resolver did not forward Est after Init");
-        twfRequire(held_pause_count == 1 && held_resume_count == 0, "DNS/order pressure was not held exactly once");
-        twfRequire(source_pause_count == 1, "DNS Init replay duplicated an already forwarded source Pause");
+        twfRequire(packet_line ? packet_source_paused && source_pause_count == 1
+                               : tunnelConsumerPaused(prev, line, true) && tunnelConsumerPaused(next, line, false),
+                   "upload and download holds did not reach their respective producers");
         if (literal)
         {
             // With no DNS backlog, the resolver becomes transparent before Est.
-            // The source's reply B crosses it before the following Pause.
+            // The source's admitted reply B crosses the advisory hold.
             requireTransparent(line);
             twfRequire(wire_length == 1 && wire[0] == 'B', "literal Est output was lost or reordered");
         }
@@ -533,25 +475,23 @@ static void run(bool close_now, bool literal, enum resolver_finish_case mode, co
             twfRequireEqualU32((uint32_t) wire_length, expected_bytes, "source Finish lost accepted DNS FIFO bytes");
             twfRequire(memoryEqual(wire, "AB", wire_length) && next_finish_count == (next_closes ? 0U : 1U),
                        "source Finish changed final DNS callback order");
-            twfRequire(held_pause_count == 1 && held_resume_count == 0,
-                       "final DNS handoff reflected pressure to the retired source");
+            twfRequire(packet_line ? packet_source_paused : ! lineTunnelIsAttached(line, prev),
+                       "final DNS handoff reattached a retired source");
             goto teardown;
         }
         inject_after_first = ! literal;
         if (! literal)
         {
             resumeAndReplay(line);
-            twfRequire(wire_length == 3 && memoryEqual(wire, "ABC", 3) && ! held_resume_count &&
-                           initiating_source_paused,
-                       "a late Pause passed already accepted input or allowed an early Resume");
-            requireTransparent(line);
+            twfRequire(wire_length == 1 && wire[0] == 'A' && tunnelConsumerPaused(prev, line, true) &&
+                           tunnelReceiverPayloadPending(resolver, line, true),
+                       "a renewed hold did not park later uploads during replay");
             resumeConsumer(line);
-            twfRequire(wire_length == 3 && memoryEqual(wire, "ABC", 3), "DNS FIFO changed after Resume");
+            twfRequire(wire_length == 3 && memoryEqual(wire, "ABC", 3), "DNS FIFO changed after release");
         }
         else
             resumeConsumer(line);
-        twfRequire(held_resume_count == 1 && ! initiating_source_paused,
-                   "completed FIFO failed to release source pressure");
+        twfRequire(! tunnelConsumerPaused(prev, line, true), "completed FIFO failed to release source pressure");
         requireTransparent(line);
         twfRequire(prepare_destroy_count == 1, "resolver failed to destroy prepare state exactly once");
         pressure_only        = true;
@@ -566,7 +506,7 @@ static void run(bool close_now, bool literal, enum resolver_finish_case mode, co
                    "transparent resolver lost bidirectional payload");
         pauseConsumer(line);
         resumeConsumer(line);
-        twfRequire(! initiating_source_paused, "transparent resolver lost source pressure notifications");
+        twfRequire(! tunnelConsumerPaused(prev, line, true), "transparent resolver lost pressure release");
         requireTransparent(line);
         closeInitiator(line);
     }
@@ -604,65 +544,35 @@ teardown:
 
 static void checkDelayedFeedback(wloop_t *loop, line_t *line, unsigned action)
 {
-    domainresolver_lstate_t *ls = lineGetState(line, resolver);
-    if (action == kFeedbackWithoutPause)
-    {
-        requireTransparent(line);
-        // The resolver already decided to release. Its Resume starts a
-        // new traversal, so it must queue behind the remaining Est events.
-        twfRequire(held_pause_count == 1 && ! held_resume_count && initiating_source_paused &&
-                       tunnelPressurePending(resolver->prev, line, true) && lineRunnableEventCount(line) &&
-                       wire_length == 1 && wire[0] == 'A',
-                   "the release decision waited for unrelated Est or its Resume overtook queued work");
-        settleDispatch(loop);
-        twfRequire(held_resume_count == 1 && ! initiating_source_paused,
-                   "the resolver waited for a Resume that the consumer never owed");
-        return;
-    }
-    twfRequire(lineCanStartWork(line, resolver) && tunnelFeedbackPending(&ls->startup.release) &&
-                   ! tunnelPayloadPending(line, true) && wire_length == 1 && wire[0] == 'A',
-               "an empty queue released the resolver before final-write feedback");
-    while (lineRunnableEventCount(line) > kTunnelDispatchQuantum)
-        twfRequire(wloopProcessEvents(loop, 0) >= 0, "could not run the pending feedback");
-    twfRequire(lineRunnableEventCount(line) && tunnelFeedbackPending(&ls->startup.release) &&
-                   ! ls->startup.next_paused && held_resume_count == 0,
-               "replay stopped waiting with feedback still queued");
+    const bool paused = action != kFeedbackWithoutPause;
+    twfRequire(wire_length == 1 && wire[0] == 'A' && lineRunnableEventCount(line) &&
+                   tunnelConsumerPaused(resolver->prev, line, true) == paused,
+               "unrelated Est backlog hid the current consumer state");
+    requireTransparent(line);
     if (action == kInputBeforeFeedback)
         submit(line, 'B');
     else if (action == kFinishBeforeFeedback)
         closeInitiator(line);
     settleDispatch(loop);
-    twfRequire(held_pause_count == 1 && held_resume_count == 0 && initiating_source_paused && wire_length == 1,
-               "late feedback caused a premature Resume or write");
     if (action == kFinishBeforeFeedback)
     {
         twfRequire(! lineIsAlive(line) && lineRunnableEventCount(line) == 0,
-                   "source Finish did not cancel the resolver wake");
+                   "source Finish did not retire the transparent resolver");
         return;
     }
     if (action == kInputBeforeFeedback)
-    {
-        twfRequire(lineCanStartWork(line, resolver) && ls->startup.next_paused &&
-                       tunnelReceiverPayloadPending(resolver, line, true),
-                   "in-flight input skipped the paused resolver");
-        resumeAndReplay(line);
-        twfRequire(wire_length == 2 && wire[1] == 'B', "Resume did not replay the in-flight byte");
-        requireTransparent(line);
-    }
-    else
-    {
-        requireTransparent(line);
+        twfRequire(wire_length == 2 && wire[1] == 'B', "the transparent resolver lost admitted input");
+    if (paused)
         resumeConsumer(line);
-    }
-    twfRequire(held_resume_count == 1 && ! initiating_source_paused, "consumer Resume did not release the source once");
+    twfRequire(! tunnelConsumerPaused(resolver->prev, line, true), "consumer release did not reach the source");
 }
 
 static void resolveFromLoop(void *userdata)
 {
     dns_callback(dns_tunnel, dns_line, dns_userdata, ARES_SUCCESS, NULL, userdata, 1);
-    const domainresolver_lstate_t *ls = lineGetState(dns_line, resolver);
-    twfRequire(! init_count && ! established_count && tunnelFeedbackPending(&ls->startup.release) &&
-                   tunnelReceiverPayloadPending(resolver, dns_line, true) && ! held_resume_count && ! wire_length,
+    twfRequire(! init_count && ! established_count && tunnelNotifyPending(resolver, dns_line, true, kNotifyTurn) &&
+                   tunnelReceiverPayloadPending(resolver, dns_line, true) &&
+                   tunnelConsumerPaused(resolver->prev, dns_line, true) && ! wire_length,
                "resolved Init or replay ran inside the answering callback");
 }
 
@@ -670,10 +580,21 @@ static void startPressure(void *userdata)
 {
     line_t *line = userdata;
     tunnelNextUpstreamInit(resolver->prev, line);
-    if (pressure_action == 4)
-        pauseConsumer(line);
     submit(line, 'A');
-    twfRequire(! held_pause_count && ! wire_length, "DNS feedback interrupted admitted input");
+    twfRequire(tunnelConsumerPaused(resolver->prev, line, true) && ! wire_length,
+               "the DNS gate was not observable during the initiating callback");
+    if (pressure_action == 1)
+        submit(line, 'B');
+    else if (pressure_action == 2)
+        closeInitiator(line);
+    else if (pressure_action == 3)
+    {
+        tunnelHoldPressure(resolver->prev, line, false);
+        tunnelReleaseDownstreamInput(resolver->prev, line);
+        twfRequire(tunnelConsumerPaused(resolver->prev, line, true),
+                   "changing read pressure cleared the DNS upload hold");
+        submit(line, 'B');
+    }
 }
 
 static void runPressure(unsigned action)
@@ -688,39 +609,34 @@ static void runPressure(unsigned action)
     tunnelBind(prev, resolver);
     tunnelBind(resolver, next);
     next->fnInitU    = onInit;
-    prev->fnPayloadD = next->fnPayloadU = onPayload;
-    prev->fnEstD                        = onEst;
-    prev->fnPauseD = next->fnPauseU = onPause;
-    prev->fnResumeD = next->fnResumeU                                = onResume;
+    prev->fnPayloadD = next->fnPayloadU                              = onPayload;
+    prev->fnEstD                                                     = onEst;
     prev->fnFinishD                                                  = ownerFinish;
     next->fnFinishU                                                  = noop;
     ((domainresolver_tstate_t *) tunnelGetState(resolver))->strategy = kDsOnlyIpV4;
     tunnel_chain_t    *chain                                         = applicationChain(false);
     line_t            *line                                          = twfObservedLine(prev);
-    address_context_t *dest = lineGetDestinationAddressContext(line);
+    address_context_t *dest                                          = lineGetDestinationAddressContext(line);
     addresscontextDomainSet(dest, "resolver.invalid", 16);
     addresscontextSetPort(dest, 80);
     addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
 
     pressure_only   = true;
     pressure_action = action;
-    finish_in_init = inject_after_first = initiating_source_paused = false;
-    init_count = established_count = wire_length = source_pause_count = held_pause_count = held_resume_count = 0;
+    finish_in_init = inject_after_first = pause_on_init = false;
+    init_count = established_count = wire_length = source_pause_count = 0;
+    pause_on_init                                                     = action == 2 || action == 4;
     wloopInvokeNormalCallback(env.loop, startPressure, line);
-    twfRequire(held_pause_count == 1 && held_resume_count == 0 && wire_length == 0,
-               "first retained input did not stop initiating source");
+    twfRequire(! wire_length, "DNS input reached the transport too early");
     if (lineIsAlive(line))
     {
-        domainresolver_lstate_t *ls = lineGetState(line, resolver);
-        twfRequire(ls->startup.owner == resolver && ! ls->prev_paused,
+        twfRequire(tunnelInputHeld(resolver, line, true) && ! tunnelConsumerPaused(resolver, line, false),
                    "DNS hold was stored as received read permission");
-        resumeConsumer(line);
-        twfRequire(held_resume_count == 0, "Resume bypassed unresolved DNS gate");
         if (action == 8)
         {
             // Tiny inputs remain bounded by allocation charge, including buffer overhead.
             sbuf_t      *sample      = payload(line, 'x');
-            const size_t max_buffers = (8U << 20) / (sbufGetQueueCharge(sample) + tunnelQueuedEventSize());
+            const size_t max_buffers = kLinePayloadLimit / (sbufGetQueueCharge(sample) + tunnelQueuedEventSize());
             lineReuseBuffer(line, sample);
             unsigned     admitted    = 1;
             while (lineIsAlive(line) && admitted <= max_buffers)
@@ -729,7 +645,7 @@ static void runPressure(unsigned action)
                 ++admitted;
             }
             settleDispatch(env.loop);
-            twfRequire(! lineIsAlive(line) && held_resume_count == 0 && ! tunnelPayloadPending(line, true),
+            twfRequire(admitted == max_buffers + 1 && ! lineIsAlive(line) && ! tunnelPayloadPending(line, true),
                        "DNS charge overflow survived or resumed source");
         }
         else
@@ -744,8 +660,8 @@ static void runPressure(unsigned action)
             {
                 wloop_deferred_t wake = {0};
                 twfRequire(wloopDefer(env.loop, &wake, resolveFromLoop, &answer) &&
-                               wloopProcessEvents(env.loop, 0) >= 0 && established_count && held_resume_count == 0 &&
-                               wire_length == 1,
+                               wloopProcessEvents(env.loop, 0) >= 0 && established_count &&
+                               tunnelConsumerPaused(prev, line, true) && wire_length == 1,
                            "DNS reply did not settle Est before replay");
             }
             else
@@ -756,28 +672,50 @@ static void runPressure(unsigned action)
                 tunnelDispatchQuiesce(getCurrentWorker());
                 wloopQuiesceNormalWork(env.loop);
                 tunnelDispatchDrain(getCurrentWorker());
-                twfRequire(! lineIsAlive(line) && ! init_count && ! wire_length && ! held_resume_count,
+                twfRequire(! lineIsAlive(line) && ! init_count && ! wire_length,
                            "refused DNS decision leaked the line or resumed the source");
             }
             else if (action >= kDelayedPause)
                 checkDelayedFeedback(env.loop, line, action);
             else if (action == 2)
+            {
+                twfRequire(lineIsAlive(line) && ! wire_length && tunnelReceiverPayloadPending(resolver, line, true),
+                           "source EOF during lookup bypassed a held connector");
+                resumeConsumer(line);
                 twfRequire(! lineIsAlive(line) && ! line->aborting && init_count == 1 && ! established_count &&
-                               ! held_resume_count && wire_length == 1 && wire[0] == 'A',
-                           "source EOF during Pause lost the accepted upload or reflected a reply");
-            else if (action == 6 || action == 7)
-                twfRequire(! lineIsAlive(line), "DNS pressure callback close left line alive");
+                               wire_length == 1 && wire[0] == 'A',
+                           "source EOF during lookup lost the accepted upload or reflected a reply");
+            }
+            else if (action == 7)
+                twfRequire(! lineIsAlive(line), "consumer close left line alive");
             else
             {
+                if (action == 4)
+                {
+                    twfRequire(! wire_length && tunnelConsumerPaused(prev, line, true),
+                               "an Init hold leaked an upload");
+                    resumeConsumer(line);
+                }
+                twfRequire(! tunnelConsumerPaused(prev, line, true), "DNS hold survived replay");
+                requireTransparent(line);
+                if (action == 5)
+                {
+                    submit(line, 'C');
+                    pauseConsumer(line);
+                }
+                if (action == 9)
+                    resumeConsumer(line);
                 const char *expected = action == 1 || action == 3 ? "AB" : action == 5 ? "AC" : "A";
                 twfRequire(wire_length == strlen(expected) && memoryEqual(wire, expected, wire_length),
                            "source pressure reentry reordered bytes");
-                twfRequire(init_count == 1 && established_count == 1 && held_resume_count == (action == 9 ? 2U : 1U),
+                twfRequire(init_count == 1 && established_count == 1 &&
+                               tunnelConsumerPaused(prev, line, true) == (action == 5),
                            "pressure stopped DNS/Est or failed final source release");
-                if (action == 5)
-                    twfRequire(held_pause_count == 2 && initiating_source_paused,
-                               "Resume callback's new adjacent Pause was overwritten");
-                requireTransparent(line);
+                if (action == 6)
+                {
+                    closeInitiator(line);
+                    twfRequire(! lineIsAlive(line), "close after DNS release left line alive");
+                }
             }
         }
     }
@@ -848,8 +786,8 @@ static void runGreeting(uint8_t protocol, enum greeting_case mode)
     {
         // A producer on another line can submit Init and its first upload together.
         line_t                *trigger = twfObservedLine(prev);
-        tunnel_feedback_wait_t wake    = {0};
-        twfRequire(tunnelDecide(prev, trigger, true, kTunnelDecisionReady, false, &wake, startCompanion, line),
+        tunnel_drain_t         wake    = {0};
+        twfRequire(tunnelRetainDrain(prev, trigger, &wake) && tunnelRunDrain(&wake, startCompanion, line),
                    "failed to start companion");
         closeInitiator(trigger);
         twfReleaseObservedLine(trigger);
@@ -912,7 +850,7 @@ static bool startup_overflow;
 
 static sbuf_t *budgetUpload(size_t reserve)
 {
-    const size_t   limit  = 8U << 20;
+    const size_t   limit    = kLinePayloadLimit;
     const uint32_t length = 2U << 20;
     const size_t   overhead = sizeof(sbuf_t) + kSbufAllocationAlignment + tunnelQueuedEventSize();
     const size_t   capacity = (limit - reserve - overhead) / kCpuLineCacheSize * kCpuLineCacheSize;
@@ -926,12 +864,15 @@ static sbuf_t *budgetUpload(size_t reserve)
 
 static void fillBudgetInInit(tunnel_t *t, line_t *line)
 {
-    discard t;
     ++init_count;
-    // Fill the dispatcher at the busy resolver, leaving no room for an extra Pause.
+    // The full Payload allowance must still leave room for a queued Est.
     tunnelUpstreamPayload(resolver, line, budgetUpload(0));
     twfRequire(lineCanStartWork(line, resolver) && budget_wire_bytes == 0 && lineRunnableEventCount(line) == 1,
                "resolver failed to queue input during Init");
+    tunnelPrevDownstreamEst(t, line);
+    twfRequire(lineCanStartWork(line, resolver) && lineRunnableEventCount(line) == 2 &&
+                   lineQueuedCost(line, false).charge == 0,
+               "queued Est consumed Payload allowance during Init");
     if (startup_overflow)
     {
         sbuf_t *empty = twfTrackAcquired(sbufCreate(8192));
@@ -943,7 +884,7 @@ static void fillBudgetInInit(tunnel_t *t, line_t *line)
 
 static void runBudget(bool overflow, bool resolve_first, bool literal)
 {
-    twfSetCase("DomainResolver shares its dispatcher allowance with queued startup feedback");
+    twfSetCase("DomainResolver shares the Payload limit with replies and reserves room for Est");
     twf_worker_env_t env;
     twfWorkerEnvSetup(&env, 4096, 32);
     node_t node = {.type = (char *) "DomainResolver"};
@@ -956,8 +897,6 @@ static void runBudget(bool overflow, bool resolve_first, bool literal)
     tunnelBind(resolver, next);
     prev->fnEstD                                                     = onEst;
     prev->fnPayloadD                                                 = onBudgetReply;
-    prev->fnPauseD                                                   = onPause;
-    prev->fnResumeD                                                  = onResume;
     prev->fnFinishD                                                  = ownerFinish;
     next->fnInitU                                                    = literal ? fillBudgetInInit : onBudgetInit;
     next->fnPayloadU                                                 = onBudgetPayload;
@@ -965,16 +904,16 @@ static void runBudget(bool overflow, bool resolve_first, bool literal)
     ((domainresolver_tstate_t *) tunnelGetState(resolver))->strategy = kDsOnlyIpV4;
     tunnel_chain_t    *chain                                         = applicationChain(false);
     line_t            *line                                          = twfObservedLine(prev);
-    address_context_t *dest = lineGetDestinationAddressContext(line);
+    address_context_t *dest                                          = lineGetDestinationAddressContext(line);
     if (literal)
         addresscontextSetIpAddress(dest, "127.0.0.1");
     else
         addresscontextDomainSet(dest, "resolver.invalid", 16);
     addresscontextSetPort(dest, 80);
     addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
-    finish_in_init = inject_after_first = initiating_source_paused = false;
-    pressure_only                                                  = true;
-    pressure_action = held_pause_count = held_resume_count = init_count = established_count = 0;
+    finish_in_init = inject_after_first = pause_on_init = false;
+    pressure_only                                       = true;
+    pressure_action = init_count = established_count = 0;
     budget_wire_bytes = budget_next_finishes = budget_replies = 0;
     startup_overflow                                          = overflow;
     tunnelNextUpstreamInit(prev, line);
@@ -983,14 +922,14 @@ static void runBudget(bool overflow, bool resolve_first, bool literal)
     if (literal)
     {
         settleDispatch(env.loop);
-        twfRequire(init_count == 1 && ! held_pause_count && ! held_resume_count,
+        twfRequire(init_count == 1 && (overflow || ! tunnelConsumerPaused(prev, line, true)),
                    "numeric startup lost Init or generated pressure");
         if (overflow)
             twfRequire(line->aborting && ! lineIsAlive(line) && ! budget_next_finishes && ! budget_wire_bytes,
                        "synchronous overflow delivered input or sent Finish");
         else
         {
-            twfRequire(budget_wire_bytes == limit, "numeric startup lost the queued upload");
+            twfRequire(budget_wire_bytes == limit && established_count == 1, "numeric startup lost upload or Est");
             requireTransparent(line);
             closeInitiator(line);
         }
@@ -998,7 +937,7 @@ static void runBudget(bool overflow, bool resolve_first, bool literal)
         goto teardown;
     }
     sbuf_t      *sample     = payload(line, 'R');
-    const size_t reply_cost = 2 * tunnelQueuedEventSize() + sbufGetQueueCharge(sample);
+    const size_t reply_cost = tunnelQueuedEventSize() + sbufGetQueueCharge(sample);
     lineReuseBuffer(line, sample);
     sbuf_t      *upload = budgetUpload(resolve_first ? reply_cost : 0);
     const size_t length = sbufGetLength(upload);
@@ -1009,7 +948,7 @@ static void runBudget(bool overflow, bool resolve_first, bool literal)
 
     if (resolve_first)
     {
-        pauseConsumer(line);
+        pause_on_init              = true;
         dns_resolved_addr_t answer = {.family = AF_INET, .addrlen = sizeof(struct sockaddr_in)};
         struct sockaddr_in *addr   = (struct sockaddr_in *) &answer.addr;
         addr->sin_family           = AF_INET;
@@ -1023,14 +962,14 @@ static void runBudget(bool overflow, bool resolve_first, bool literal)
         sbuf_t *empty = twfTrackAcquired(sbufCreate(8192));
         sbufSetLength(empty, 0);
         tunnelNextUpstreamPayload(prev, line, empty);
-        twfRequire(! lineIsAlive(line) && held_resume_count == 0, "empty buffer escaped allocation-charge limit");
+        twfRequire(! lineIsAlive(line), "empty buffer escaped allocation-charge limit");
         twfRequire(line->aborting && ! budget_next_finishes, "overflow finished the next side gracefully");
     }
     else
     {
         resumeAndReplay(line);
         settleDispatch(env.loop);
-        twfRequire(budget_wire_bytes == length && held_resume_count == 1,
+        twfRequire(budget_wire_bytes == length && ! tunnelConsumerPaused(prev, line, true),
                    "large DNS backlog did not drain and release source pressure");
         requireTransparent(line);
         closeInitiator(line);
@@ -1063,8 +1002,7 @@ static void runLimitLogging(void)
     twfRequire(resolver != NULL && prev != NULL && next != NULL, "failed to create application limit fixture");
     tunnelBind(prev, resolver);
     tunnelBind(resolver, next);
-    prev->fnFinishD = ownerFinish;
-    prev->fnPauseD = prev->fnResumeD = noop;
+    prev->fnFinishD                  = ownerFinish;
     domainresolver_tstate_t *ts      = tunnelGetState(resolver);
     ts->strategy                     = kDsOnlyIpV4;
     tunnel_chain_t *chain            = applicationChain(false);

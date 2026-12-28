@@ -1,6 +1,10 @@
+#include "../../Internals/paired_pressure.h"
 #include "internal.h"
 #include "loggers/network_logger.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
+
+static bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted);
 
 static sbuf_t *encodeFrame(line_t *line, vmessserver_lstate_t *ls, const uint8_t *data, size_t size, bool eof,
                            wcrypto_status_t *status)
@@ -58,7 +62,7 @@ void vmessserverFinishResponse(tunnel_t *t, line_t *line)
 {
     vmessserver_lstate_t *ls = lineGetState(line, t);
     assert(ls->line_kind == kVmessServerLineKindClient && ls->tcp_service_line == NULL && ls->next_finished);
-    if (tunnelFeedbackPending(&ls->response_wake))
+    if (tunnelNotifyPending(t, line, false, kNotifyGateOpen))
         return;
     if (bufferqueueGetEntryCount(&ls->pending_down))
     {
@@ -74,43 +78,56 @@ void vmessserverFinishResponse(tunnel_t *t, line_t *line)
     tunnelCompleteFinish(t, line);
 }
 
-static void continueResponse(void *userdata)
+static bool vmessserverCheckUdpWriter(tunnel_t *t, line_t *line, bool yield)
 {
-    vmessserver_lstate_t *ls   = userdata;
-    tunnel_t             *t    = ls->tunnel;
-    line_t               *line = ls->line;
-    if (vmessserverDrainResponse(t, line, false) && ls->request.command == kVmessCmdUdp && ! ls->packetaddr &&
-        ! ls->response_paused)
-        vmessserverNotifyUdpPermission(t, line);
+    const tunnel_progress_t progress = yield ? tunnelYieldWriter(t, line, false) : tunnelWriteDownstream(t, line);
+    if (progress == kTunnelFlowStopped && lineCanStartWork(line, t) && ! tunnelOutputSealed(t, line, false))
+    {
+        vmessserverReason(lineGetState(line, t), kVmessServerReasonAdmission);
+        tunnelFailLine(t, line);
+    }
+    return progress == kTunnelFlowProceed;
 }
 
-static void waitForWriter(vmessserver_lstate_t *ls)
+/* Native UDP returns permission only after earlier wire writes settle.
+ * Refresh the sampled hold on writer retries too. */
+void vmessserverWatchUdpPermission(vmessserver_lstate_t *client)
 {
-    const bool tcp = ls->request.command == kVmessCmdTcp;
-    if (! tunnelDecide(
-            ls->tunnel, ls->line, false, kTunnelDecisionWritable, tcp, &ls->response_wake, continueResponse, ls))
-    {
-        vmessserverReason(ls, kVmessServerReasonAdmission);
-        tunnelFailLine(ls->tunnel, ls->line);
-    }
+    tunnel_t             *t       = client->tunnel;
+    line_t               *backend = client->udp_remote_line;
+    assert(! client->packetaddr);
+    if (! backend || ! tunnelDispatchAdmitCallback(backend, t) || ! tunnelCanSend(t, backend, true) ||
+        ! tunnelCanSend(t, client->line, false))
+        return;
+    if (pairedConsumerPaused(t, client->line, false))
+        tunnelHoldPressure(t, backend, false);
+    else if (vmessserverCheckUdpWriter(t, client->line, false))
+        tunnelReleaseDownstreamInput(t, backend);
+}
+
+/* Both a UDP suffix and the final permission change depend on this same
+ * wire output. Recheck the live backend only after draining the suffix. */
+void vmessserverUdpWritable(tunnel_t *t, line_t *line)
+{
+    vmessserver_lstate_t *ls = lineGetState(line, t);
+    if (vmessserverDrainResponse(t, line, false) && ! ls->packetaddr)
+        vmessserverWatchUdpPermission(ls);
 }
 
 void vmessserverSchedulePacketReplies(vmessserver_lstate_t *client)
 {
-    if (! client->response_paused && ! tunnelFeedbackPending(&client->response_wake) &&
-        (bufferqueueGetEntryCount(&client->pending_down) || client->reply_resume_due))
-        waitForWriter(client);
+    // Enter on the wire's own turn even when a backend can enqueue inline.
+    discard vmessserverCheckUdpWriter(client->tunnel, client->line, true);
 }
 
-bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
+static bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
 {
     vmessserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->closing_output || tunnelFeedbackPending(&ls->response_wake))
+    if (ls->closing_output || tunnelNotifyPending(t, line, false, kNotifyGateOpen))
         return false;
     const bool tcp  = ls->request.command == kVmessCmdTcp;
     unsigned   sent = 0;
-    while ((bufferqueueGetEntryCount(&ls->pending_down) || ls->reply_resume_due) &&
-           (tcp || admitted || ! ls->response_paused))
+    while (bufferqueueGetEntryCount(&ls->pending_down) || ls->replies_throttled)
     {
         /* Start a fresh delivery immediately. A private suffix must wait
          * for earlier writes and their feedback, also after service loss. */
@@ -122,15 +139,20 @@ bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
                 tunnelFailLine(t, line);
             return false;
         }
-        if (! admitted && (tunnelNeighborPayloadBlocked(t, line, false) || tunnelPressurePending(t, line, false) ||
-                           (ls->packetaddr && sent == kVmessServerBurst)))
+        if (! admitted && tcp && tunnelNeighborPayloadBlocked(t, line, false))
         {
-            waitForWriter(ls);
+            if (! tunnelNotifyGateOpen(t, line, false, true))
+            {
+                vmessserverReason(ls, kVmessServerReasonAdmission);
+                tunnelFailLine(t, line);
+            }
             return false;
         }
-        /* Even the last handoff can reblock the wire or send Pause. */
-        if (ls->reply_resume_due && bufferbudgetAtLowWater(bufferbudgetGetUsage(&ls->response_budget),
-                                                           bufferbudgetGetLimits(&ls->response_budget)))
+        if (! admitted && ! tcp && ! vmessserverCheckUdpWriter(t, line, ls->packetaddr && sent == kVmessServerBurst))
+            return false;
+        /* Even the last handoff can block the wire or apply a hold. */
+        if (ls->replies_throttled && bufferbudgetAtLowWater(bufferbudgetGetUsage(&ls->response_budget),
+                                                            bufferbudgetGetLimits(&ls->response_budget)))
         {
             vmessserverReleasePacketWriters(ls);
             if (! bufferqueueGetEntryCount(&ls->pending_down))
@@ -227,7 +249,6 @@ void vmessserverForwardResponse(vmessserver_lstate_t *backend, sbuf_t *buf, size
                                     bufferbudgetGetLimits(&ls->response_budget)))
         {
             ls->replies_throttled = true;
-            ls->reply_resume_due  = true;
             vmessserverHoldPacketWriter(backend);
         }
         vmessserverSchedulePacketReplies(ls);
@@ -254,4 +275,70 @@ void vmessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vmessserver_lstate
         client_ls->transport_est_sent = true;
         tunnelPrevDownstreamEst(t, client);
     }
+}
+
+static void backendProgress(tunnel_t *t, line_t *line, vmessserver_lstate_t *backend)
+{
+    line_t *wire = backend->client_line;
+    if (! wire)
+        return;
+    if (tunnelNotified(t, line, true, kNotifyPressure))
+    {
+        if (backend->line_kind == kVmessServerLineKindTcpService)
+            pairedPressureSync(t, line, wire, true);
+        else
+            vmessserverBackendChanged(backend);
+    }
+    if (! tunnelNotified(t, line, true, kNotifyCapacity | kNotifyDelivery))
+        return;
+    vmessserver_lstate_t *client = lineGetState(wire, t);
+    if (client->waiting_for_remote != line)
+        return;
+    client->waiting_for_remote = NULL;
+    const bool closing         = tunnelFinishIsDeferred(t, wire);
+    if (! closing && ! tunnelDispatchAdmitCallback(wire, t))
+        return;
+    // A final TCP drain and UDP reassignment wait for runnable reactions.
+    const bool armed = tunnelNotified(t, line, true, kNotifyDelivery) ? tunnelNotifyIdle(t, wire, true, closing)
+                                                                      : tunnelRequestTurn(t, wire, true, false);
+    if (! armed)
+        tunnelFailLine(t, wire);
+}
+
+void vmessserverProgress(tunnel_t *t, line_t *line)
+{
+    vmessserver_lstate_t *ls = lineGetState(line, t);
+    if (ls->line_kind != kVmessServerLineKindClient)
+    {
+        backendProgress(t, line, ls);
+        return;
+    }
+    if (tunnelNotified(t, line, false, kNotifyPressure))
+    {
+        if (ls->tcp_service_line)
+            pairedPressureSync(t, line, ls->tcp_service_line, false);
+        else if (ls->udp_remote_line)
+            vmessserverWatchUdpPermission(ls);
+    }
+    // A departing service hands any remaining response to the wire.
+    if (ls->next_finished)
+    {
+        vmessserverFinishResponse(t, line);
+        return;
+    }
+    // Both directions can be ready. A reblocked writer still owes the
+    // upload a turn, but a terminal write can retire this slot inline.
+    if (tunnelNotified(t, line, false, kNotifyGateOpen))
+    {
+        discard vmessserverDrainResponse(t, line, false);
+        if (! lineCanStartWork(line, t))
+            return;
+    }
+    const bool retired = tunnelNotified(t, line, false, kNotifyTurn);
+    if (retired)
+        vmessserverUpdateUdpSourcePause(t, line);
+    if (tunnelNotified(t, line, true, kNotifyTurn | kNotifyIdle))
+        vmessserverResumeInput(ls);
+    else if (retired && ls->input_bytes)
+        vmessserverProcessInput(t, line);
 }

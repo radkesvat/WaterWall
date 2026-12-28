@@ -487,12 +487,10 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
     t->fnInitU    = &vmessserverTunnelUpstreamInit;
     t->fnFinishU  = &vmessserverTunnelUpstreamFinish;
     t->fnPayloadU = &vmessserverTunnelUpstreamPayload;
-    t->fnPauseU   = &vmessserverTunnelUpstreamPause;
-    t->fnResumeU  = &vmessserverTunnelUpstreamResume;
+    t->onRetryDownstream = vmessserverUdpWritable;
+    t->onRetryUpstream   = vmessserverFallbackTask;
     t->fnEstD     = &vmessserverTunnelDownstreamEst;
-    t->fnPayloadD = &vmessserverTunnelDownstreamPayload;
-    t->fnPauseD   = &vmessserverTunnelDownstreamPause;
-    t->fnResumeD  = &vmessserverTunnelDownstreamResume;
+    t->fnPayloadD        = &vmessserverTunnelDownstreamPayload;
 
     t->payloadAdmissionD = &vmessserverResponseAdmission;
 
@@ -500,6 +498,7 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
     t->onWorkerQuiesce  = vmessserverAuthOnWorkerQuiesce;
     t->onWorkerStop     = vmessserverAuthOnWorkerStop;
     t->onPrepare        = &vmessserverTunnelOnPrepair;
+    t->onProtocolProgress = vmessserverProgress;
     t->onLineCleanup    = vmessserverCleanup;
     t->onDestroy        = &vmessserverTunnelDestroy;
 

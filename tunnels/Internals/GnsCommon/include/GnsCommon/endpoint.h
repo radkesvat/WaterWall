@@ -19,19 +19,15 @@ typedef enum gns_endpoint_role_e
     kGnsServerEndpoint,
 } gns_endpoint_role_t;
 
-/* Payload and pressure follow each role's actual neighbor. Both Init calls go upstream. Only the client
+/* Payload follows each role's actual neighbor. Both Init calls go upstream. Only the client
  * maps carrier readiness to its application, and only the server maps service readiness to its carrier.
  * Session termination closes each remaining slot through the dispatcher. */
 typedef struct gns_output_s
 {
     TunnelFlowRoutineEst     application_est;
     TunnelFlowRoutinePayload application_payload;
-    TunnelFlowRoutinePause   application_pause;
-    TunnelFlowRoutineResume  application_resume;
     TunnelFlowRoutineEst     carrier_est;
     TunnelFlowRoutinePayload carrier_payload;
-    TunnelFlowRoutinePause   carrier_pause;
-    TunnelFlowRoutineResume  carrier_resume;
 } gns_output_t;
 
 /* Creates the tunnel with the shared state, the parsed settings and the lifecycle hooks. The node registers its
@@ -46,7 +42,5 @@ void gnsEndpointApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
 void gnsEndpointCarrierPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
 void gnsEndpointApplicationEst(tunnel_t *t, line_t *line); /* server's owned application line */
 void gnsEndpointCarrierEst(tunnel_t *t, line_t *line);
-void gnsEndpointSetApplicationPaused(tunnel_t *t, line_t *line, bool paused);
-void gnsEndpointSetCarrierPaused(tunnel_t *t, line_t *line, bool paused);
 void gnsEndpointApplicationFinish(tunnel_t *t, line_t *line);
 void gnsEndpointCarrierFinish(tunnel_t *t, line_t *line);

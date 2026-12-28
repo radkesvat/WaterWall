@@ -71,10 +71,10 @@ static void installRecorders(tunnel_t *t)
     t->fnEstD    = recordEst;
     t->fnFinishU = recordFinish;
     t->fnFinishD = recordFinish;
-    t->fnPauseU  = recordPause;
-    t->fnPauseD  = recordPause;
-    t->fnResumeU = recordResume;
-    t->fnResumeD = recordResume;
+    t->fnPacketPauseU  = recordPause;
+    t->fnPacketPauseD  = recordPause;
+    t->fnPacketResumeU = recordResume;
+    t->fnPacketResumeD = recordResume;
 }
 
 static void testPacketTunnelLifecycleCallbacksPassThrough(void)
@@ -100,8 +100,8 @@ static void testPacketTunnelLifecycleCallbacksPassThrough(void)
         lifecycle_callback_t upstream, downstream;
     } events[] = {{kCallbackInit, tunnelUpstreamInit, tunnelDownstreamInit},
                   {kCallbackEst, tunnelUpstreamEst, tunnelDownstreamEst},
-                  {kCallbackPause, tunnelUpstreamPause, tunnelDownstreamPause},
-                  {kCallbackResume, tunnelUpstreamResume, tunnelDownstreamResume},
+                  {kCallbackPause, tunnelPacketUpstreamPause, tunnelPacketDownstreamPause},
+                  {kCallbackResume, tunnelPacketUpstreamResume, tunnelPacketDownstreamResume},
                   {kCallbackFinish, tunnelUpstreamFinish, tunnelDownstreamFinish}};
     // Both Init directions and both Finish directions reuse the very same line.
     for (unsigned bypass = 0; bypass < 2; ++bypass)

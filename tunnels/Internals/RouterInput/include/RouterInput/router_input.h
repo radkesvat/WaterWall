@@ -14,7 +14,6 @@ typedef struct router_input_s
     buffer_queue_t       datagrams;
     router_route_queue_t routes;
     size_t               route_charge;
-    bool                 pending_pause;
     sbuf_t              *pending; // stream bytes, or a private inspection copy while datagrams are queued
 } router_input_t;
 

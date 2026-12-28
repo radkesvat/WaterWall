@@ -293,9 +293,9 @@ ctp_flush_result_t ctpFlushPendingLocked(ctp_lstate_t *ls)
  * records the terminal line for owner reconciliation. */
 static bool ctpQueueWriteRetryLocked(ctp_lstate_t *ls)
 {
-    if (ls->feedback_credit.retry_write != NULL)
+    if (ls->receive_credit.retry_write != NULL)
     {
-        wwLwipBridgeWakeWriter(&ls->feedback_credit, ls->tunnel, ls->line);
+        wwLwipBridgeWakeWriter(&ls->receive_credit, ls->tunnel, ls->line);
         return false;
     }
     if (ls->write_retry_queued || ! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
@@ -316,7 +316,7 @@ static bool ctpQueueWriteRetryLocked(ctp_lstate_t *ls)
 }
 
 /* Preserve the scheduled callback boundary even though poll runs on the
- * owner loop: flushing here could lead to a neighboring Resume inside lwIP. */
+ * owner loop. Replaying a queued write here would reenter lwIP. */
 err_t ctpTcpPollCallback(void *arg, struct tcp_pcb *tpcb)
 {
     ctp_lstate_t *ls = arg;
@@ -513,10 +513,9 @@ err_t ctpTcpSentCallback(void *arg, struct tcp_pcb *tpcb, u16_t len)
         return aborted ? ERR_ABRT : ERR_OK;
     }
 
-    if (! ls->write_blocked && (ls->write_paused || tunnelInputBlocked(ls->tunnel, ls->line, true)))
+    if (! ls->write_blocked && tunnelInputHeld(ls->tunnel, ls->line, true))
     {
-        // Still inside lwIP with the owner engine held, so the Resume toward prev
-        // has to be scheduled rather than called here.
+        // Leave the owner engine before releasing queued writes for replay.
         if (ctpQueueWriteRetryLocked(ls))
         {
             return ERR_ABRT;

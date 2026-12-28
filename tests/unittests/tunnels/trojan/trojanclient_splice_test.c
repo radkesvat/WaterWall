@@ -4,7 +4,9 @@
  * CTest: waterwall.trojanclient_splice_unit and waterwall.trojanclient_no_splice_unit
  */
 #include "TrojanClient/interface.h"
+#include "fixtures/protocols/flow_probe.h"
 #include "internal.h"
+#include "tunnel_flow_advanced.h"
 
 #include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
@@ -114,21 +116,21 @@ static void performAction(unsigned boundary)
     if (action == 1 || action == 2)
     {
         f.paused_up = true;
-        tunnelDownstreamPause(f.t, f.carrier);
+        tunnelHoldPressure(f.next, f.carrier, true);
         if (action == 2)
         {
             f.paused_up = false;
-            tunnelDownstreamResume(f.t, f.carrier);
+            tunnelReleaseInput(f.next, f.carrier, true);
         }
     }
     if (action == 3 || action == 4)
     {
         f.paused_down = true;
-        tunnelUpstreamPause(f.t, f.application);
+        tunnelHoldPressure(f.prev, f.application, false);
         if (action == 4)
         {
             f.paused_down = false;
-            tunnelUpstreamResume(f.t, f.application);
+            tunnelReleaseInput(f.prev, f.application, false);
         }
     }
     if (action == 5)
@@ -193,8 +195,13 @@ enum
     kInitEstWithPayload,
 };
 static const uint64_t first_payload_cached_us = UINT64_C(5000000000789);
+static void           paused(tunnel_t *t, line_t *l);
+static void           resumed(tunnel_t *t, line_t *l);
 static void nextInit(tunnel_t *t, line_t *l)
 {
+    static twf_flow_probe_t sink;
+    if (tunnelCanSend(t, l, false))
+        twfProbeFlow(&sink, t, l, false, paused, resumed);
     ++f.inits;
     f.carrier = l;
     if (l != f.application)
@@ -352,9 +359,7 @@ static void beginWithOptions(bool udp, const char *target, uint32_t pool_size, u
     f.next->fnInitU    = nextInit;
     f.prev->fnEstD     = established;
     f.prev->fnPayloadD = f.next->fnPayloadU = receive;
-    f.prev->fnPauseD = f.next->fnPauseU = paused;
-    f.prev->fnResumeD = f.next->fnResumeU = resumed;
-    f.boundary                            = 1;
+    f.boundary                              = 1;
     f.action                              = init_action;
     f.expect_init_refusal                 = admission != 0;
     if (admission != 0)
@@ -364,6 +369,9 @@ static void beginWithOptions(bool udp, const char *target, uint32_t pool_size, u
     }
     f.init_time = wloopNowLoopRunTime(f.env.loop);
     tunnelNextUpstreamInit(f.prev, f.application);
+    static twf_flow_probe_t source;
+    twfProbeFlow(&source, f.prev, f.application, true, paused, resumed);
+
     if (udp && lineIsAlive(f.application))
         twfRequire(lineGetDestinationAddressContext(f.application)->proto_udp, "application context changed to TCP");
 }
@@ -485,21 +493,21 @@ static void testTcp(bool pipe)
     begin(false, "127.0.0.1", 65536, 0, true);
     for (unsigned repeat = 0; repeat < 2; ++repeat)
     {
-        tunnelUpstreamResume(f.t, f.application);
-        tunnelDownstreamResume(f.t, f.carrier);
+        tunnelReleaseInput(f.prev, f.application, false);
+        tunnelReleaseInput(f.next, f.carrier, true);
     }
     for (unsigned repeat = 0; repeat < 2; ++repeat)
     {
-        tunnelUpstreamPause(f.t, f.application);
-        tunnelDownstreamPause(f.t, f.carrier);
+        tunnelHoldPressure(f.prev, f.application, false);
+        tunnelHoldPressure(f.next, f.carrier, true);
     }
     for (unsigned repeat = 0; repeat < 2; ++repeat)
     {
-        tunnelUpstreamResume(f.t, f.application);
-        tunnelDownstreamResume(f.t, f.carrier);
+        tunnelReleaseInput(f.prev, f.application, false);
+        tunnelReleaseInput(f.next, f.carrier, true);
     }
-    twfRequire(f.pauses == 4 && f.resumes == 8 && f.requests == 0,
-               "TCP suppressed repeatable advisory notifications or emitted an early request");
+    twfRequire(f.pauses == 2 && f.resumes == 2 && f.requests == 0,
+               "duplicate TCP holds changed permission twice or emitted an early request");
     tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, pipe, 320));
     tunnelUpstreamPayload(f.t, f.application, bytes("B", 1, pipe, 320));
     tunnelDownstreamPayload(f.t, f.carrier, bytes("X", 1, pipe, 320));
@@ -537,7 +545,7 @@ static void testRequestAndPause(void)
     twfRequire(f.up[58] == 1 && f.up[59] == 3 && f.up[60] == 255 && f.up[318] == '\r' && f.up[319] == '\n',
                "request encoding changed");
     f.paused_up = false;
-    tunnelDownstreamResume(f.t, f.carrier);
+    tunnelReleaseInput(f.next, f.carrier, true);
     twfRequire(f.requests == 1 && f.up_len == 321, "Resume duplicated request");
     end();
 }
@@ -711,7 +719,7 @@ static void testUdpPause(void)
             twfRequire(bufferreaderLength(&ls->reader) == 0 && bufferreaderEntryCount(&ls->reader) == 0,
                        "ready datagrams retained for Resume");
             f.paused_down = false;
-            tunnelUpstreamResume(f.t, f.application);
+            tunnelReleaseInput(f.prev, f.application, false);
             twfRequire(f.deliveries_down == frames, "Resume replayed batch");
         }
         end();
@@ -827,7 +835,7 @@ static void testLargeDatagramRun(bool blocked)
         length += frame(wire + length, 0, body, sizeof(body));
     }
     if (blocked)
-        tunnelBlockDownstreamPayload(f.prev, f.application);
+        tunnelHoldDownstreamInput(f.prev, f.application);
     tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
     memoryFree(wire);
     trojanclient_lstate_t *ls = lineGetState(f.carrier, f.t);
@@ -843,7 +851,7 @@ static void testLargeDatagramRun(bool blocked)
         twfRequire(held && lineIsAlive(f.application) && ! wloopDeferPending(&ls->input_wake) &&
                        ! wloopDeferPending(&f.env.worker.dispatch.wake) && bufferreaderLength(&ls->reader) == held,
                    "parser polled or consumed a blocked datagram suffix");
-        tunnelUnblockDownstreamPayload(f.prev, f.application);
+        tunnelReleaseDownstreamInput(f.prev, f.application);
     }
     for (unsigned i = 0; i < count && f.deliveries_down < count; ++i)
         twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "UDP parser continuation");
@@ -972,9 +980,9 @@ static void testFailuresAndClose(void)
                             f.t, f.carrier, bytes(udp ? "\1\177\0\0\1\1\xbb\0\1\r\nC" : "A", udp ? 12 : 1, true, 320));
                     if (boundary >= 6)
                     {
-                        tunnelDownstreamPause(f.t, f.carrier);
+                        tunnelHoldPressure(f.next, f.carrier, true);
                         if (boundary == 7)
-                            tunnelDownstreamResume(f.t, f.carrier);
+                            tunnelReleaseInput(f.next, f.carrier, true);
                     }
                 }
                 twfRequire(! lineIsAlive(f.application), "Finish callback did not close application");
@@ -1061,7 +1069,7 @@ static void testPrefixesAndFragments(void)
     n = frame(wire, 0, NULL, 1500);
     memset(wire + 11, 'x', 1500);
     f.paused_down = true;
-    tunnelUpstreamPause(f.t, f.application);
+    tunnelHoldPressure(f.prev, f.application, false);
     for (unsigned i = 0; i < n; ++i)
     {
         tunnelDownstreamPayload(f.t, f.carrier, bytes(wire + i, 1, false, 320));
@@ -1069,7 +1077,7 @@ static void testPrefixesAndFragments(void)
     }
     twfRequire(lineIsAlive(f.application) && f.deliveries_down == 3, "valid fragment count rejected");
     f.paused_down = false;
-    tunnelUpstreamResume(f.t, f.application);
+    tunnelReleaseInput(f.prev, f.application, false);
     twfRequire(f.deliveries_down == 3 && f.down_len == 1511, "fragmented datagram boundary changed");
     end();
 
@@ -1323,7 +1331,7 @@ static void testTimers(void)
         beginWithTimeout(udp, "127.0.0.1", 128, 1, false, 0);
         twfRequire(f.ests == 0 && f.requests == 1 && f.pauses == 1 && twfComponentTimers(f.env.loop) == 0,
                    "zero timeout waited for future Init feedback or lost the queued Pause");
-        tunnelDownstreamResume(f.t, f.carrier);
+        tunnelReleaseInput(f.next, f.carrier, true);
         establish();
         twfRequire(f.requests == 1 && f.ests == (udp ? 1U : 2U), "Resume or Est stranded or repeated the request");
         end();
@@ -1390,7 +1398,7 @@ static void testTimers(void)
             else
             {
                 if (mode != 4)
-                    tunnelDownstreamPause(f.t, f.carrier);
+                    tunnelHoldPressure(f.next, f.carrier, true);
                 ls->first_payload.deadline_us = getHRTimeUs() - 1;
                 wtimerTestMakePendingOneShot(ls->first_payload.timer);
                 if (mode == 4)
@@ -1408,14 +1416,14 @@ static void testTimers(void)
                                    ls->first_payload.timer == NULL,
                                "due header ignored the exact-line role or retained executing one-shot");
                     if (mode == 5)
-                        tunnelDownstreamResume(f.t, f.carrier);
+                        tunnelReleaseInput(f.next, f.carrier, true);
                     else if (mode == 6)
                         tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, true, 320));
                     else
                     {
                         f.boundary = 7;
                         f.action   = 5;
-                        tunnelDownstreamResume(f.t, f.carrier);
+                        tunnelReleaseInput(f.next, f.carrier, true);
                     }
                     twfRequire(f.requests == 1 && ! firstPayloadWindowIsDue(&ls->first_payload) &&
                                    twfComponentTimers(f.env.loop) == 0 &&
@@ -1423,7 +1431,7 @@ static void testTimers(void)
                                                      : udp     ? 11 + 1
                                                                : 1),
                                "due header duplicated, failed to combine, or failed Resume");
-                    tunnelDownstreamResume(f.t, f.carrier);
+                    tunnelReleaseInput(f.next, f.carrier, true);
                     twfRequire(f.requests == 1, "duplicate Resume repeated request");
                 }
             }

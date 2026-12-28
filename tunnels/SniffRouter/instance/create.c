@@ -268,9 +268,7 @@ tunnel_t *sniffrouterTunnelCreate(node_t *node)
 
     t->fnInitU    = &sniffrouterTunnelUpstreamInit;
     t->onLineCleanup = sniffrouterCleanup;
-    t->fnPayloadU = &sniffrouterTunnelUpstreamPayload;
-    t->fnPauseU   = &sniffrouterTunnelUpstreamPause;
-    t->fnResumeU     = &sniffrouterTunnelUpstreamResume;
+    t->fnPayloadU    = &sniffrouterTunnelUpstreamPayload;
     t->onDescribe    = &sniffrouterTunnelDescribe;
     t->onDestroy  = &sniffrouterTunnelDestroy;
 

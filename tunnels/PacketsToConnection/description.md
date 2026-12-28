@@ -121,7 +121,7 @@ The TCP admission bound is `P + L`, where `P = max-pending-bytes` and
 With the default 2 MiB budget, the combined limit is 4 MiB in S1 and
 18 MiB in L2. Each acknowledgement record charges the original payload
 length until fully acknowledged. One TCP flow can retain at most 1,024
-records. The bridge blocks further input and sends Pause while the charge
+records. The bridge holds input and pauses the service while the charge
 exceeds `P`, all records are in use or a write has an unsent suffix.
 Later deliveries wait at the bridge input. An individual write that
 cannot fit the admission bound aborts that TCP flow. UDP is unaffected.
@@ -529,39 +529,37 @@ That matches Waterwall's direction rules for internally created lines.
 
 The shared packet line is not destroyed by these flow closes. It remains alive until the tunnel chain is destroyed.
 
-### Pause / Resume
+### Flow control
 
 #### TCP
 
-TCP backpressure is integrated with Waterwall:
-
-- on `ERR_MEM` the bridge tries smaller writes and queues any remaining downstream bytes in order
-- the bridge blocks its downstream input before asking the service to pause
-- an ACK or poll wakes the writer. Replay can block again without a duplicate Pause
-- an open service receives one Resume after retained input and write pressure clear
-- acknowledgement records keep their totals and remaining-byte arithmetic at 32 bits, so one stream buffer may exceed
+- On `ERR_MEM` the bridge tries smaller writes and queues the unsent suffix.
+- The bridge holds downstream input while the writer lacks capacity.
+  An ACK or poll can let queued writes replay in order. If a write stalls
+  again, the service stays paused until the bridge drains that backlog.
+- Acknowledgement records keep their totals and remaining-byte arithmetic at 32 bits, so one stream buffer may exceed
   65535 bytes even though each individual lwIP sent callback reports a 16-bit count. Empty TCP buffers are consumed
-  without entering the write or acknowledgement queues
+  without entering the write or acknowledgement queues.
 
-For receive-side backpressure:
-
-- the bridge waits for queued feedback before returning credit. Downstream
-  `Pause` withholds that credit even when it arrives in another dispatch turn
-- downstream `Resume` releases the deferred credit once pressure has settled
+The bridge sends TCP data upstream in pieces of up to 1 MiB. After
+each piece it checks whether the service is paused or the next handoff
+is blocked at high water. If so, it keeps the remaining bytes and
+withholds receive credit until it can continue.
+Otherwise it can return credit while WaterWall still has queued data.
+A clean FIN starts the close deadline. The bridge submits the remaining
+bytes in order before closing that edge.
 
 #### UDP
 
-UDP has no true stream backpressure model.
+The bridge checks UDP pressure when a datagram arrives for delivery and
+again before draining its local queue. If the consumer is paused at either
+check, the bridge drops incoming and locally queued datagrams. A hold
+that clears between checks leaves the queue intact. A datagram already
+handed off to WaterWall can still reach its receiver.
 
-Current behavior:
-
-- downstream `Pause` marks the flow paused
-- `Pause` drops incoming datagrams and any held while waiting for Init or delivery feedback
-- downstream `Resume` clears the paused state
-- downstream application payloads are limited to the IPv4 UDP maximum of `65507` bytes; larger buffers are dropped
-  without narrowing through lwIP's 16-bit APIs, while an empty UDP payload remains a valid header-only datagram
-
-A later Resume admits only fresh input.
+Downstream application payloads are limited to the IPv4 UDP maximum of
+`65507` bytes. Larger buffers are dropped before calling lwIP's 16-bit
+APIs. An empty UDP payload remains a valid header-only datagram.
 
 ### Node Metadata
 

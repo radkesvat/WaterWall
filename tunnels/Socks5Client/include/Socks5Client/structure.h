@@ -2,6 +2,7 @@
 
 #include "DomainResolver/interface.h"
 #include "SocksAddress/address_codec.h"
+#include "tunnel_progress.h"
 #include "tunnel_startup.h"
 #include "wwapi.h"
 
@@ -61,23 +62,13 @@ typedef struct socks5client_lstate_s
     line_t           *udp_line;
     address_context_t target_addr;
     buffer_stream_t   in_stream;
-    union {
-        tunnel_startup_t startup; // Direct TCP only.
-        struct
-        {
-            // UDP uses configurable burst thresholds and two independent transports.
-            wloop_deferred_t       wake;
-            tunnel_feedback_wait_t relay_ready;
-            buffer_budget_t        pending_budget;
-            buffer_queue_t         pending_up;
-        };
-    };
+    // UDP uses configurable burst thresholds and two independent transports.
+    wloop_deferred_t         wake;
+    buffer_budget_t          pending_budget;
+    buffer_queue_t           pending_up;
     socks5client_phase_t     phase;
     socks5client_line_kind_t kind;
     bool                     control_est_forwarded : 1;
-    bool                     next_paused : 1; // Next-side consumer pressure; combined on the application line.
-    bool                     prev_paused : 1; // Save read pressure until command acceptance.
-    bool                     source_pause_sent : 1;
 } socks5client_lstate_t;
 
 enum
@@ -99,11 +90,7 @@ bool socks5clientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void socks5clientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void socks5clientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void socks5clientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void socks5clientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void socks5clientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void socks5clientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void socks5clientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void socks5clientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 bool socks5clientDomainResolverPrepare(tunnel_t *resolver, tunnel_t *client, line_t *l, void *user_lstate);

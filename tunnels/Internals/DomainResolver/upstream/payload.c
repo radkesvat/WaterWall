@@ -10,7 +10,7 @@ void domainresolverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    /* In-flight input can arrive while the empty FIFO still awaits Pause. */
+    /* In-flight input can arrive before an empty FIFO releases its hold. */
     if (ls->phase == kDomainResolverPhaseResolving || ls->init_dispatching || ls->draining || ls->pending_source_hold)
     {
         domainresolverQueuePayload(t, l, ls, buf);

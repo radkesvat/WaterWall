@@ -136,10 +136,8 @@ typedef struct authenticationserver_lstate_s
     sbuf_t                        *active_response;
     buffer_pool_t                 *pool;
     wloop_deferred_t               response_wake;
-    tunnel_feedback_wait_t         response_delivery;
     tunnel_t                      *response_tunnel;
     line_t                        *response_line;
-    bool                           response_paused;
     bool                           response_draining;
     bool                           reject_further_input;
 } authenticationserver_lstate_t;
@@ -212,14 +210,10 @@ void authenticationserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_
 void authenticationserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void authenticationserverReleaseLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void authenticationserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void authenticationserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void authenticationserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void authenticationserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void authenticationserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void authenticationserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void authenticationserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void authenticationserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void authenticationserverLinestateInitialize(authenticationserver_lstate_t *ls, buffer_pool_t *pool);
 void authenticationserverLinestateDestroy(authenticationserver_lstate_t *ls);
@@ -271,7 +265,8 @@ void authenticationserverAuthClientsDestroy(authenticationserver_tstate_t *ts);
 void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls);
 bool authenticationserverInputTokenValid(tunnel_t *t, const line_t *l, buffer_stream_t *stream);
 /* A flow frame, a line task or the wake's observation reference holds l. */
-bool authenticationserverFlushResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls);
+void authenticationserverResponseWritable(tunnel_t *t, line_t *l);
+void authenticationserverProgress(tunnel_t *t, line_t *l);
 void authenticationserverCloseLine(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls, const char *reason);
 
 sbuf_t *authenticationserverCreateResponseFrame(line_t *l, uint8_t response_type,

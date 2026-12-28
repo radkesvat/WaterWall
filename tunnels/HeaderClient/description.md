@@ -415,7 +415,8 @@ If the first upstream payload is empty, the tunnel still sends the configured he
 then releases the saved bytes and stays in the chain as a transparent relay.
 A payload submitted during this handoff keeps its original bytes.
 Protocol and line-mark modes snapshot their values in `Init`.
-Port and PROXY modes reserve no line state. Pressure signals remain repeatable.
+Port and PROXY modes reserve no line state. WaterWall keeps the current
+pressure in each direction as the node becomes transparent.
 
 ### What It Does
 
@@ -425,7 +426,7 @@ Port and PROXY modes reserve no line state. Pressure signals remain repeatable.
 - Supports the 2-byte port, 1-byte TCP/UDP protocol and 16-byte line-mark headers.
 - Supports IPv4-only HAProxy PROXY protocol v1 and v2 headers with a configured frontend IPv4 address.
 - Forwards every later upstream payload unchanged.
-- Forwards downstream payload, `Est`, `Pause`, and `Resume` unchanged.
+- Forwards downstream payload and `Est` unchanged.
 - Uses the default `Finish` handlers in every mode.
 
 ### Direction Behavior
@@ -435,9 +436,8 @@ Port and PROXY modes reserve no line state. Pressure signals remain repeatable.
 | upstream `Init` | Admit a TCP carrier, snapshot the protocol byte or line mark when configured, and publish exact TCP before forwarding to `next`. |
 | upstream first payload | Prepend the configured header, then forward to `next`. |
 | later upstream payload | Forward unchanged to `next`. |
-| upstream pause/resume | Forward to `next`. |
 | downstream payload | Forward unchanged to the previous node. |
-| downstream `Est` / pause / resume | Forward to the previous node. |
+| downstream `Est` | Forward to the previous node. |
 
 `UpstreamEst` and `DownstreamInit` are disabled callbacks for this node.
 

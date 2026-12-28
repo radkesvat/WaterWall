@@ -4,9 +4,11 @@
 #include "AuthenticationClient/structure.h"
 #include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/payload_gate.h"
 #include "fixtures/protocols/splice_source.h"
 #include "fixtures/splice_inventory.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 #include "fixtures/user_runtime.h"
 #include "test_assert.h"
@@ -15,10 +17,10 @@
 #include "HttpProxyServer/internal.h"
 #include "splice_buffer.h"
 #include "wevent.h"
+#include "wloop_internal.h"
 
 #ifdef HPS_CLOCK_TEST
 #include "fixtures/controlled_clock.h"
-#include "wloop_internal.h"
 #endif
 
 #if WW_HAVE_SPLICE
@@ -32,14 +34,14 @@ static unsigned    opens, closes, client_finishes, establishments, fallback_open
 static unsigned    source_cleanups, backend_cleanups, aborted_endpoints, client_writes, request_writes;
 static size_t      received_len, sent_len, received_at_finish, sent_at_finish;
 static char        received[4 * 1024 * 1024 + 65536], sent[4 * 1024 * 1024];
-static bool        producer_paused[2], delay_establishment, refuse, finish_request, pause_request, pause_response;
+static bool        delay_establishment, refuse, finish_request, pause_request, pause_response;
 static bool        in_backend_init, establish_on_request, pause_on_init, answer_on_request;
 static unsigned    init_burst;
 static const char *init_banner;
 static unsigned    representation;
 static uintptr_t   last_wrapper[2];
 static unsigned    splice_writes[2];
-static unsigned    close_on; /* Client close during Init, Est, Payload, Pause or Resume. */
+static unsigned    close_on; /* Client close during Init, Est, Payload or a pressure change. */
 
 static const char get_request[]     = "GET http://127.0.0.1:80/a HTTP/1.1\r\nHost: ignored.test\r\n\r\n";
 static const char connect_request[] = "CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n";
@@ -107,16 +109,37 @@ static void finishCase(void)
     client = NULL;
 }
 
+static bool close_after_pressure;
+
+static bool producerPaused(unsigned downstream)
+{
+    tunnel_t *producer = downstream ? backend : prev;
+    return producer && lineTunnelIsAttached(client, producer) && tunnelConsumerPaused(producer, client, ! downstream);
+}
+
 static void submitClientPressure(bool paused)
 {
-    (paused ? tunnelNextUpstreamPause : tunnelNextUpstreamResume)(prev, client);
+    if (paused)
+        tunnelHoldPressure(prev, client, false);
+    else
+        tunnelReleaseDownstreamInput(prev, client);
     settleServer();
 }
 
 static void submitBackendPressure(bool paused)
 {
     require(backend != NULL, "pressure from an inactive backend");
-    (paused ? tunnelPrevDownstreamPause : tunnelPrevDownstreamResume)(backend, client);
+    if (paused)
+        tunnelHoldPressure(backend, client, true);
+    else
+        tunnelReleaseUpstreamInput(backend, client);
+    if ((paused && (close_on == 4 || close_on == 8)) || (! paused && close_on == 5))
+    {
+        require(tunnelConsumerPaused(prev, client, true) == paused, "wrong pressure at source close");
+        close_on             = 0;
+        close_after_pressure = true;
+        tunnelDownstreamEst(prev, client);
+    }
     settleServer();
 }
 
@@ -202,7 +225,7 @@ static void previousEst(tunnel_t *t, line_t *l)
 {
     require(t == prev && l == client && ! in_backend_init, "Est escaped its line or entered unfinished Init");
     ++establishments;
-    if (close_on == 1 || close_on == 2)
+    if (close_on == 1 || close_on == 2 || close_after_pressure)
         clientClose();
 }
 
@@ -219,25 +242,13 @@ static void previousPayload(tunnel_t *t, line_t *l, sbuf_t *b)
     }
 }
 
-static void previousPause(tunnel_t *t, line_t *l)
-{
-    require(t == prev && l == client, "wrong source Pause");
-    producer_paused[0] = true;
-    if (close_on == 4 || close_on == 8)
-        clientClose();
-}
-
-static void previousResume(tunnel_t *t, line_t *l)
-{
-    require(t == prev && l == client, "wrong source Resume");
-    producer_paused[0] = false;
-    if (close_on == 5)
-        clientClose();
-}
+static twf_payload_gate_t relay_gates[2];
 
 static void endpointCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     require(l == client, "cleanup received a different line");
+    // A canceled handoff has no explicit release before this line is reused.
+    relay_gates[t == prev].line = NULL;
     aborted_endpoints += reason == kLineCleanupAbort;
     if (t == prev)
         ++source_cleanups;
@@ -254,18 +265,6 @@ static void backendFinish(tunnel_t *t, line_t *l)
     require(l == client && t == backend && ! closes, "wrong or duplicate backend Finish");
     ++closes;
     sent_at_finish = sent_len;
-}
-
-static void backendPause(tunnel_t *t, line_t *l)
-{
-    require(t == backend && l == client && ! in_backend_init, "wrong or premature backend Pause");
-    producer_paused[1] = true;
-}
-
-static void backendResume(tunnel_t *t, line_t *l)
-{
-    require(t == backend && l == client && ! in_backend_init, "wrong or premature backend Resume");
-    producer_paused[1] = false;
 }
 
 static void backendInit(tunnel_t *t, line_t *l)
@@ -289,7 +288,7 @@ static void backendInit(tunnel_t *t, line_t *l)
     for (unsigned i = 0; i < init_burst; ++i)
         tunnelPrevDownstreamEst(t, l);
     if (pause_on_init)
-        tunnelPrevDownstreamPause(t, l);
+        tunnelHoldPressure(t, l, true);
     if (init_banner)
         tunnelPrevDownstreamPayload(t, l, makeInput(l, init_banner, representation));
     if (refuse)
@@ -326,10 +325,10 @@ static void resetClient(tunnel_chain_t *chain)
     sent[0] = received[0] = 0;
     splice_writes[0] = splice_writes[1] = 0;
     last_wrapper[0] = last_wrapper[1] = 0;
-    producer_paused[0] = producer_paused[1] = false;
     delay_establishment = refuse = finish_request = pause_request = pause_response = false;
     in_backend_init = establish_on_request = pause_on_init = answer_on_request = false;
     close_on                                                                   = 0;
+    close_after_pressure                                                       = false;
     init_banner                                                                = NULL;
     client                                                                     = twfObservedLine(prev);
     lineGetRoutingContext(client)->local_listener_port                         = 8080;
@@ -521,7 +520,7 @@ static void connectAdmissionCases(tunnel_chain_t *chain)
         delay_establishment = true;
         submitClientPressure(true);
         sendBytes(false, early);
-        require(backend && ! client_writes && ! request_writes && producer_paused[1],
+        require(backend && ! client_writes && ! request_writes && producerPaused(1),
                 "a paused client allowed an early CONNECT handoff");
         sendBytes(true, "banner");
         if (eof)
@@ -650,10 +649,10 @@ static void openRelay(tunnel_chain_t *chain)
 
 static void relayGate(bool down, bool blocked)
 {
-    if (down)
-        (blocked ? tunnelBlockDownstreamPayload : tunnelUnblockDownstreamPayload)(prev, client);
+    if (blocked)
+        twfParkPayload(&relay_gates[down], down ? prev : next, client, ! down);
     else
-        (blocked ? tunnelBlockUpstreamPayload : tunnelUnblockUpstreamPayload)(next, client);
+        twfReleasePayload(&relay_gates[down]);
     settleServer();
 }
 
@@ -690,7 +689,7 @@ static void blockedRelay(tunnel_chain_t *chain)
         }
     }
 
-    /* A waits at the backend. Its Pause leaves an in-flight B inside the
+    /* A waits at the backend. Its hold leaves an in-flight B inside the
      * proxy and C in dispatch. EOF can cancel A or follow its delivery. */
     for (unsigned first = 0; first < 2; ++first)
     {
@@ -698,7 +697,7 @@ static void blockedRelay(tunnel_chain_t *chain)
         relayGate(false, true);
         sendBytes(false, "AA");
         wloopEnterOperation();
-        tunnelPrevDownstreamPause(next, client);
+        tunnelHoldPressure(next, client, true);
         tunnelNextUpstreamPayload(prev, client, makeInput(client, "BB", representation));
         tunnelNextUpstreamPayload(prev, client, makeInput(client, "CC", representation));
         wloopLeaveOperation(getWorkerLoop(0));
@@ -733,40 +732,48 @@ static void blockedRelay(tunnel_chain_t *chain)
     finishCase();
 }
 
+static const char *parkChunkStream(tunnel_chain_t *chain, bool down, const char *body)
+{
+    const char *post  = "POST http://a/ HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const char *reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    resetClient(chain);
+    sendBytes(false, down ? get_request : post);
+    if (down)
+        sendBytes(true, reply);
+    const char *start = down ? received + received_len : sent + sent_len;
+    relayGate(down, true);
+    sendBytes(down, body);
+    require(tunnelReceiverPayloadPending(down ? prev : next, client, ! down) && ! *start,
+            "expected the first chunk fragment parked at the receiver");
+    return start;
+}
+
 static void blockedChunkStream(tunnel_chain_t *chain)
 {
     /* A single input can generate many small writes. A silent receiver
      * must keep the suffix in the parser, including across Finish. */
-    const char *post       = "POST http://a/ HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
-    const char *reply      = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-    char        body[1024] = {0};
+    char body[1024] = {0};
     for (unsigned i = 0; i < 100; ++i)
         strcat(body, "1\r\nx\r\n");
     strcat(body, "0\r\n\r\n");
     for (unsigned down = 0; down < 2; ++down)
     {
-        resetClient(chain);
-        sendBytes(false, down ? get_request : post);
-        if (down)
-            sendBytes(true, reply);
-        const char *start = down ? received + received_len : sent + sent_len;
-        relayGate(down, true);
-        sendBytes(down, body);
+        const char *start = parkChunkStream(chain, down, body);
         if (! down)
         {
             /* A transport may need to read credit before it can accept
              * this body. Client departure must release its read hold. */
             wloopEnterOperation();
-            tunnelNextUpstreamPause(prev, client);
+            tunnelHoldPressure(prev, client, false);
             for (unsigned i = 0; i < 3; ++i)
                 tunnelPrevDownstreamPayload(next, client, makeInput(client, "HTTP/1.1 100 Continue\r\n\r\n", 0));
             wloopLeaveOperation(getWorkerLoop(0));
             settleServer();
-            require(producer_paused[1] && tunnelReceiverPayloadPending(proxy, client, false), "missing reply pressure");
+            require(producerPaused(1) && tunnelReceiverPayloadPending(proxy, client, false), "missing reply pressure");
         }
         (down ? backendEof : clientClose)();
         if (! down)
-            require(! producer_paused[1] && ! tunnelInputBlocked(proxy, client, false) && ! received_len,
+            require(! producerPaused(1) && ! tunnelInputHeld(proxy, client, false) && ! received_len,
                     "client departure held up backend credit while the upload was draining");
         require(lineIsAlive(client) && ! *start && lineQueuedPayloadCount(client, ! down) <= 1 &&
                     ! lineRunnableEventCount(client),
@@ -775,6 +782,19 @@ static void blockedChunkStream(tunnel_chain_t *chain)
         require(! lineIsAlive(client) && ! client->aborting && ! stringCompare(start, body) &&
                     client_finishes == down && closes == ! down,
                 "unblocking HTTP lost chunk data or Finish");
+        finishCase();
+
+        /* This time the body receiver sees EOF while draining its first
+         * accepted fragment. No later fragment may be sent or polled. */
+        start = parkChunkStream(chain, down, body);
+        tunnelCloseAfterInput(down ? prev : next, client, ! down);
+        require(! wloopDeferPending(&getWorker(0)->dispatch.wake) && ! *start,
+                "the proxy polled a closed body receiver or released its write early");
+        relayGate(down, false);
+        require(! lineIsAlive(client) && ! client->aborting && ! stringCompare(start, "1\r\n") &&
+                    client_finishes == 1 && closes == 1 &&
+                    (down ? received_at_finish == received_len : sent_at_finish == sent_len),
+                "the draining receiver lost its last fragment or accepted another");
         finishCase();
     }
 }
@@ -792,9 +812,9 @@ static void pressureCases(tunnel_chain_t *chain)
     memorySet(reply + prefix, 'x', n);
     reply[prefix + n] = 0;
     submitBody(true, makeInput(client, reply, 0));
-    require(producer_paused[0] && ! received_len, "expected client pressure during the response");
+    require(producerPaused(0) && ! received_len, "expected client pressure during the response");
     backendEof();
-    require(! producer_paused[0] && ! received_len, "response drain kept its reader from processing credit");
+    require(! producerPaused(0) && ! received_len, "response drain kept its reader from processing credit");
     relayGate(true, false);
     const char *body = strstr(received, "\r\n\r\n");
     require(! lineIsAlive(client) && client_finishes == 1 && body && strlen(body + 4) == n,
@@ -807,13 +827,13 @@ static void pressureCases(tunnel_chain_t *chain)
     submitClientPressure(true);
     sendBytes(false, "upload");
     sendBytes(true, "reply");
-    require(producer_paused[0] && producer_paused[1] && ! sent_len && ! received_len,
+    require(producerPaused(0) && producerPaused(1) && ! sent_len && ! received_len,
             "CONNECT ignored receiver pressure");
     submitClientPressure(false);
-    require(! stringCompare(received, "reply") && ! sent_len && producer_paused[0] && ! producer_paused[1],
+    require(! stringCompare(received, "reply") && ! sent_len && producerPaused(0) && ! producerPaused(1),
             "client Resume cleared the independent upload hold");
     submitBackendPressure(false);
-    require(! stringCompare(sent, "upload") && ! producer_paused[0], "backend Resume stranded the upload");
+    require(! stringCompare(sent, "upload") && ! producerPaused(0), "backend Resume stranded the upload");
     finishCase();
 
     resetClient(chain);
@@ -823,10 +843,10 @@ static void pressureCases(tunnel_chain_t *chain)
     sendBytes(false, "POST http://a/ HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n");
     const size_t before = sent_len;
     sendBytes(false, "abc");
-    require(! establishments && producer_paused[0] && producer_paused[1] && sent_len == before,
+    require(! establishments && producerPaused(0) && producerPaused(1) && sent_len == before,
             "the backend's startup Pause did not hold later HTTP input");
     submitClientPressure(false);
-    require(! producer_paused[1] && sent_len == before, "response Resume unblocked a paused upload");
+    require(! producerPaused(1) && sent_len == before, "response Resume unblocked a paused upload");
     submitBackendPressure(false);
     require(! establishments && strstr(sent, "\r\n\r\nabc") && session()->connect_at,
             "pre-Est Resume lost HTTP data or its deadline");
@@ -858,7 +878,7 @@ static void finalServerUpload(tunnel_chain_t *chain)
         resetClient(chain);
         sendBytes(false, requests[mode == 0 ? 0 : mode == 1 || mode == 3 ? 1 : 2]);
         const size_t start = sent_len;
-        tunnelBlockUpstreamPayload(next, client);
+        relayGate(false, true);
         submitBackendPressure(true);
         sendBytes(false, bodies[mode]);
         require(sent_len == start, "upload crossed a closed backend gate");
@@ -869,7 +889,7 @@ static void finalServerUpload(tunnel_chain_t *chain)
             tunnelFailLine(next, client);
         }
         else if (lineIsAlive(client))
-            relayGate(false, false); /* A final handoff needs no advisory Resume. */
+            relayGate(false, false); /* Final handoff can proceed with advisory pressure. */
         settleServer();
         require(! lineIsAlive(client) && client->aborting == (truncate || cancel) && closes == ! (truncate || cancel) &&
                     ! client_finishes,
@@ -924,9 +944,9 @@ static void transparentEntry(tunnel_chain_t *chain)
     sendBytes(false, "after-init");
     require(! stringCompare(sent, "after-init"), "the transparent entry lost a Payload");
     submitClientPressure(true);
-    require(producer_paused[1], "the transparent entry lost Pause");
+    require(producerPaused(1), "the transparent entry lost Pause");
     submitClientPressure(false);
-    require(! producer_paused[1], "the transparent entry lost Resume");
+    require(! producerPaused(1), "the transparent entry lost Resume");
     clientClose();
     require(closes == 1 && ! lineIsAlive(client), "the transparent entry lost Finish");
     finishCase();
@@ -1118,21 +1138,19 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     entry       = tunnelCreate(NULL, 0, 0);
     require(proxy && local_proxy && prev && next && fallback && entry, "proxy fixture construction");
     useProxy(proxy);
-    prev->fnFinishD          = previousFinish;
-    prev->fnEstD             = previousEst;
-    prev->fnPayloadD         = previousPayload;
-    prev->fnPauseD           = previousPause;
-    prev->fnResumeD          = previousResume;
+    prev->fnFinishD  = previousFinish;
+    prev->fnEstD     = previousEst;
+    prev->fnPayloadD = previousPayload;
+
     prev->onLineCleanup      = endpointCleanup;
     tunnel_t *destinations[] = {next, fallback};
     for (size_t i = 0; i < ARRAY_SIZE(destinations); ++i)
     {
-        tunnel_t *t      = destinations[i];
-        t->fnInitU       = backendInit;
-        t->fnFinishU     = backendFinish;
-        t->fnPayloadU    = backendPayload;
-        t->fnPauseU      = backendPause;
-        t->fnResumeU     = backendResume;
+        tunnel_t *t   = destinations[i];
+        t->fnInitU    = backendInit;
+        t->fnFinishU  = backendFinish;
+        t->fnPayloadU = backendPayload;
+
         t->onLineCleanup = endpointCleanup;
     }
     tunnel_t       *path[] = {prev, proxy, next, fallback, entry, local_proxy};

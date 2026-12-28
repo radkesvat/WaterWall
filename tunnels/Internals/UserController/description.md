@@ -192,23 +192,29 @@ These are resource ceilings, not configurable bandwidth rates. Stream admission 
 the affected line and discards retained bytes. Datagram overflow drops
 only the newly refused datagram. Accepted FIFO entries survive.
 Required timer or continuation refusal closes the affected line in either mode.
-When the stream shaper retains a suffix it blocks input from that
-producer and asks it to pause. Further in-flight input waits in WaterWall.
-After the private suffix drains, the controller reopens that input and
-checks the last write's feedback before releasing the producer.
+The stream shaper can retain one accepted input per direction.
+Additional in-flight input waits in WaterWall's separate line queue.
+WaterWall reopens that input after the final handoff, then waits for
+replay to finish and consumer pressure to clear before resuming the producer.
 
 When a stream reader leaves permanently, the controller discards its queued
 replies without charging quota. It releases their queue reservation and
-the associated Pause so earlier writes in the other direction can finish.
+the associated hold so earlier writes in the other direction can finish.
 
 The controller charges only delivered bytes. When the receiving hop blocks
 delivery, the shaper keeps its queued data and yields its turn to other lines
 using the same account. Reverse traffic remains independently eligible.
-Consumer Pause stops that direction's drain and fair-turn eligibility. Resume arranges progress before notifying the
-producer. For streams, local shaping pressure and external consumer pressure are independent holds. Datagram backlog
-alone never sends producer Pause/Resume: UDP producers may drop arrivals while paused, before this node's queue is full.
-Datagrams continue entering the bounded queue while waiting for rate credit; explicit external consumer Pause/Resume
-still applies and is propagated to the producer.
+When a consumer pauses, a line waiting for credit yields its turn to
+other lines on the same account. It rechecks credit when output reopens. On streams,
+both the consumer and the shaper must release their holds before the
+source resumes. Datagrams can still enter the bounded FIFO while
+waiting for rate credit. Datagram backlog alone never pauses the
+producer, since UDP adapters can drop arrivals while paused. The producer still sees
+consumer pressure. Once the hold clears, the controller retries the
+queued datagrams in order.
+If that destination has closed, the controller discards its queued
+datagrams without charging quota and frees the account's turn for
+other lines, even while a reply keeps the association open.
 
 The first positive arrival starts first-use expiry and reporting, including
 offline and discounted traffic. Each slice reserves its rate credit before
@@ -294,7 +300,7 @@ wall/accounting clock metadata; unchanged pulls never extend an existing countdo
 
 - On orderly stream `Finish`, submit accepted bytes to the open receiver
   on the original line in order. Final slices of up to 16 KiB bypass
-  pacing, fair-turn waits and advisory Pause. Eligibility and quota
+  pacing, fair-turn waits and advisory holds. Eligibility and quota
   checks still apply. Blocked writes stay ahead of onward `Finish` until
   delivery, failure or the closing deadline. Cleanup releases connection
   and IP reservations. Datagram `Finish` discards queued datagrams.

@@ -185,8 +185,8 @@ configuration error.
 
   The server submits `Init` before replay. Only payload is delayed. This small delay exists to reduce
   timing-based active-probe fingerprints where a detector compares how quickly an invalid probe is handed to fallback.
-  Set to `0` to disable the intentional delay. The server then submits accepted input without delay, even after
-  Pause. The worker delivers later input after the initial replay.
+  Set to `0` to disable the intentional delay. The server then submits accepted input without delay, even during
+  an advisory hold. The worker delivers later input after the initial replay.
 
   This value must be calibrated against the public behavior the fallback should resemble. The important question is
   whether the fallback branch would answer faster or slower than that behavior, not whether it is co-located or remote.
@@ -431,14 +431,14 @@ fallback branch with the original buffered bytes preserved. `TrojanServer` does 
 doing this.
 
 The server submits `Init` before replay. During normal live operation, nonzero delay uses the configured delay
-and jitter. At delay zero, the server submits accepted input without delay, even under Pause. Branch Init and replay
+and jitter. At delay zero, the server submits accepted input without delay, even during an advisory hold. Branch Init and replay
 precede newer input. The delayed FIFO is bounded to 2 MiB of logical bytes and 8 MiB of queue charge
 per line. Before refusing ordinary input on charge pressure, it coalesces the batch into
 best-fit storage when that fits the limits, preserving byte order and the scheduled delay. Downstream responses from
 fallback are not intentionally delayed.
 
 Scheduled fallback output waits for branch permission and sends at most 1 MiB per handoff. On upstream `Finish`, the server submits at most one final FIFO batch before fallback `Finish`,
-including when the branch has requested Pause. A branch still inside Init discards the local batch. Delay and jitter are
+including when the branch has paused its input. A branch still inside Init discards the local batch. Delay and jitter are
 only mitigations; they do not prove timing indistinguishability. Measure the deployment path and choose values that match
 the service being impersonated.
 
@@ -549,27 +549,26 @@ handles are recorded before main branch Init.
 
 TCP bodies remain opaque after the request. The worker delivers later
 input after the initial body. The server submits
-valid input after Init without waiting for Est or Resume. It remembers
-the latest Pause or Resume before branch selection. On an initialized TCP
-path it relays every notification, including repeats. Delayed fallback
-can hold the source while the selected branch is blocked.
-After passing on the pending pressure and draining earlier input on
-normal TCP, the server releases its protocol state. It stays attached
+valid input after Init without waiting for Est. The selected branch
+inherits current receive pressure at Init. A delayed fallback batch
+can hold the source while that branch is blocked.
+After draining earlier input on normal TCP, the server releases its
+protocol state. It stays attached
 to forward events transparently until Finish. Published credentials
 remain on the line. UDP and fallback keep their protocol state.
 
 The server submits Init to the selected fallback branch before replaying
 the inspected prefix and untouched input tail exactly once, ahead of
 newer input. At zero delay, the server submits the saved bytes in one
-batch. The worker delivers input submitted during Init or Pause separately
+batch. The worker delivers input submitted during Init or replay separately
 afterward. The delay and jitter apply only to payloads. Delayed
 replay waits for branch permission and submits up to 1 MiB per handoff.
 Mixed or pipe-backed assembly uses exact movement with ordinary fallback.
 An orderly source Finish can submit one final batch to an initialized
-branch without waiting for Resume.
+branch even during an advisory hold.
 
 Fallback can submit a local reply without Est and immediately follow it
-with Finish. These reverse callbacks queue in order. Even after Pause
+with Finish. These reverse callbacks queue in order. Even during a hold
 the client receives an admitted reply before Finish. Replies to the
 final batch after the source has finished stop at the retired slot.
 
@@ -577,7 +576,7 @@ UDP reads the 11-byte IPv4, 23-byte IPv6 or `8 + domain_length` header
 and extracts exactly one body, including an empty datagram. The server
 owns a normal backend line per destination on the client worker. It
 registers that line with its destination and the client's identities
-before submitting Init, current receiver pressure and the first body.
+before submitting Init and the first body.
 
 Each paused backend contributes once to stopping new input from the
 carrier. The source resumes when all contributions clear. Client
@@ -592,7 +591,7 @@ Order is preserved **per destination**. For example, after `X1, X2, Y1`
 in one read, Y can receive `Y1` before X receives `X2`. X still receives
 its own datagrams in order. A blocked X leaves Y runnable. The first
 backend Est maps once to the client association. Framed replies may
-precede Est or follow Pause.
+precede Est or arrive during a hold.
 
 A failed Init, loss during pressure or delivery, and backend queue
 overflow remove only that destination. The carrier and other backends

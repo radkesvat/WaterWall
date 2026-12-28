@@ -4,13 +4,9 @@ add_library(GnsClient STATIC
   common/output.c
   upstream/init.c
   upstream/payload.c
-  upstream/pause.c
-  upstream/resume.c
   upstream/fin.c
   downstream/est.c
   downstream/payload.c
-  downstream/pause.c
-  downstream/resume.c
   downstream/fin.c
 )
 target_include_directories(GnsClient PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

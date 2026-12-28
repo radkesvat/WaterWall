@@ -35,9 +35,8 @@ WW_MUST_USE sbuf_t *muxEncodeSingle(buffer_pool_t *pool, sbuf_t *input, mux_cid_
  */
 WW_EXPORT bool muxTryComputeEncodedLength(uint32_t payload_length, bool prepend_open, uint32_t *encoded_length);
 
-/* Consume a larger stream input on every result. Reserve the complete
- * batch, then append one independently owned buffer per Data frame.
- * Refusal leaves the parent FIFO unchanged. No callbacks or other wire
- * publication until the caller can account for the entire batch. */
-WW_EXPORT mux_encode_result_t muxEncodeBatch(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool prepend_open,
-                                             mux_parent_output_t *output, size_t limit);
+/* The caller admits the whole measured batch first. Each emit consumes
+ * one frame without a callout, preserving order through the last piece. */
+WW_EXPORT void muxEncodeBatch(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool prepend_open,
+                              const mux_encoding_t *geometry, void (*emit)(void *context, sbuf_t *frame),
+                              void                 *context);

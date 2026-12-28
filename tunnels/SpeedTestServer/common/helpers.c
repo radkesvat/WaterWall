@@ -1,5 +1,6 @@
 #include "structure.h"
 #include "tunnel_admission.h"
+#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
 
@@ -285,13 +286,14 @@ static void speedtestserverSendAck(tunnel_t *t, line_t *l, speedtestserver_lstat
 
 bool speedtestserverScheduleSend(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
 {
-    if (ls->closing || ls->send_scheduled || ls->sender_finished || ls->send_paused || ! ls->hello_received ||
-        ! tunnelCanSend(t, l, false))
+    if (ls->closing || ls->send_scheduled || ls->sender_finished || ! ls->hello_received)
     {
         return true;
     }
 
-    ls->send_scheduled                     = true;
+    if (! speedtestMayProduce(t, l, false, &ls->send_scheduled))
+        return true;
+
     const line_task_submit_result_e result = lineScheduleTask(l, speedtestserverSendTask, t, NULL);
     if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
     {
@@ -301,6 +303,11 @@ bool speedtestserverScheduleSend(tunnel_t *t, line_t *l, speedtestserver_lstate_
     }
     assert(result == kLineTaskSubmitAcceptedAsync);
     return true;
+}
+
+void speedtestserverOnProduce(tunnel_t *t, line_t *l)
+{
+    discard speedtestserverScheduleSend(t, l, lineGetState(l, t));
 }
 
 bool speedtestserverScheduleReport(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
@@ -325,42 +332,6 @@ bool speedtestserverScheduleReport(tunnel_t *t, line_t *l, speedtestserver_lstat
 }
 
 static void speedtestserverTryComplete(tunnel_t *t, line_t *l);
-
-static void speedtestserverBurstSettled(void *userdata)
-{
-    speedtestserver_lstate_t *ls = userdata;
-    /* The upload may end between pieces of a download. Its REPORT must
-     * follow the last piece, even if the measurement window has elapsed. */
-    if (! ls->data.offset && ls->upload && ls->receiver_finished && ! ls->upload_report_sent &&
-        ! tunnelFeedbackPending(&ls->upload_feedback) && ! speedtestserverSendReport(ls->tunnel, ls->line, ls, false))
-        return;
-    ls->send_scheduled           = false;
-    if (ls->sender_finished)
-        speedtestserverTryComplete(ls->tunnel, ls->line);
-    else
-        discard speedtestserverScheduleSend(ls->tunnel, ls->line, ls);
-}
-
-static void speedtestserverSettleBurst(speedtestserver_lstate_t *ls)
-{
-    if (! tunnelCanSend(ls->tunnel, ls->line, false))
-        return;
-    // Keep the terminal REPORT reserved through delivery. DATA can
-    // continue while earlier frames still occupy part of the direction.
-    const bool waiting =
-        ls->sender_finished ? tunnelDeliveryPending(ls->line, false) : tunnelProducerShouldYield(ls->line, false);
-    if (! waiting)
-        speedtestserverBurstSettled(ls);
-    else if (! tunnelDecide(ls->tunnel,
-                            ls->line,
-                            false,
-                            ls->sender_finished ? kTunnelDecisionDelivery : kTunnelDecisionProducer,
-                            false,
-                            &ls->feedback,
-                            speedtestserverBurstSettled,
-                            ls))
-        ls->send_scheduled = false;
-}
 
 static void speedtestserverSendEnd(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
 {
@@ -392,25 +363,34 @@ static void speedtestserverSendEnd(tunnel_t *t, line_t *l, speedtestserver_lstat
     }
     // The peer can send its own END or Finish while accepting REPORT.
     // Keep this sender reserved until either cleanup or settled completion.
-    speedtestserverSettleBurst(ls);
+    if (! tunnelCanSend(t, l, false))
+        return;
+    if (! tunnelDeliveryPending(l, false))
+    {
+        ls->send_scheduled = false;
+        speedtestserverTryComplete(t, l);
+    }
+    else if (! tunnelNotifyDelivery(t, l, false, false))
+        ls->send_scheduled = false;
 }
 
 void speedtestserverSendTask(tunnel_t *t, line_t *l)
 {
     speedtestserver_lstate_t *ls    = lineGetState(l, t);
-    if (! ls->send_scheduled || ! tunnelCanSend(t, l, false))
+    if (! ls->send_scheduled)
         return;
-    if (ls->closing || ls->send_paused || ls->sender_finished || ! ls->hello_received)
+    if (ls->closing || ls->sender_finished || ! ls->hello_received)
     {
         ls->send_scheduled = false;
         return;
     }
 
-    // Several streams can share one worker wake before a carrier can send Pause.
+    // Give the shared carrier a turn to update pressure between batches.
     const int burst_limit = ls->mode == kSpeedTestServerModeUdp ? kSpeedTestServerMaxBurstFrames : 1;
-    for (int burst = 0; burst < burst_limit && tunnelCanSend(t, l, false) && ! tunnelProducerShouldYield(l, false);
-         ++burst)
+    for (int burst = 0; burst < burst_limit; ++burst)
     {
+        if (! speedtestMayProduce(t, l, false, &ls->send_scheduled))
+            return;
         const uint64_t now_ms = speedtestserverNowMs();
         const uint64_t now_us = speedtestserverNowUs();
         const bool     first  = ls->data.offset == 0;
@@ -471,7 +451,16 @@ void speedtestserverSendTask(tunnel_t *t, line_t *l)
         tunnelPrevDownstreamPayload(t, l, buf);
     }
 
-    speedtestserverSettleBurst(ls);
+    // A pending upload REPORT may follow a completed frame, never
+    // interrupt its body. The next DATA turn has its own pressure check.
+    if (! ls->data.offset && ls->upload && ls->receiver_finished && ! ls->upload_report_sent &&
+        ! tunnelNotifyPending(t, l, true, kNotifyDelivery))
+    {
+        if (! tunnelCanSend(t, l, false) || ! speedtestserverSendReport(t, l, ls, false))
+            return;
+    }
+    ls->send_scheduled = false;
+    discard speedtestserverScheduleSend(t, l, ls);
 }
 
 static void speedtestserverLogInterval(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls, bool final)
@@ -638,12 +627,22 @@ static void speedtestserverHandleData(tunnel_t *t, line_t *l, const speedtestser
     speedtestserverUpdateJitter(&ls->receiver, ls, frame);
 }
 
-static void speedtestserverFinishUpload(void *userdata)
+static void speedtestserverFinishUpload(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
 {
-    speedtestserver_lstate_t *ls = userdata;
-    tunnel_t                 *t  = ls->tunnel;
-    line_t                   *l  = ls->line;
     if (ls->data.offset == 0 && speedtestserverSendReport(t, l, ls, false))
+        speedtestserverTryComplete(t, l);
+}
+
+void speedtestserverProgress(tunnel_t *t, line_t *l)
+{
+    speedtestserver_lstate_t *ls = lineGetState(l, t);
+    // Both directions can settle in the same turn. Release the download
+    // sender before the upload REPORT can complete and close the stream.
+    if (tunnelNotified(t, l, false, kNotifyDelivery))
+        ls->send_scheduled = false;
+    if (tunnelNotified(t, l, true, kNotifyDelivery))
+        speedtestserverFinishUpload(t, l, ls);
+    else
         speedtestserverTryComplete(t, l);
 }
 
@@ -682,12 +681,11 @@ static bool speedtestserverHandleEnd(tunnel_t *t, line_t *l, const speedtestserv
     // The download sender can have its own decision pending on this line.
     if (ls->mode == kSpeedTestServerModeTcp && tunnelDeliveryPending(l, true))
     {
-        if (! tunnelDecide(
-                t, l, true, kTunnelDecisionDelivery, false, &ls->upload_feedback, speedtestserverFinishUpload, ls))
+        if (! tunnelNotifyDelivery(t, l, true, false))
             speedtestserverFailLine(t, l, "failed to settle upload END");
     }
     else
-        speedtestserverFinishUpload(ls);
+        speedtestserverFinishUpload(t, l, ls);
     return false;
 }
 

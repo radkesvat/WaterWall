@@ -17,6 +17,7 @@ static void releaseServiceSlot(tunnel_t *t)
 static const mux_role_t muxserverRole = {
     .release_slot = releaseServiceSlot,
     .orientation  = kMuxChildrenTowardNext,
+    .set_blocked  = muxserverSetDetachedPaused,
     .defer        = muxserverDeferChild,
     .loss         = muxserverHandleParentLoss,
     .activity     = muxserverChildActivity,

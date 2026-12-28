@@ -3,6 +3,7 @@
 #include "WireGuardClient/interface.h"
 #include "WireGuardCommon/dispatch.h"
 #include "WireGuardCommon/engine.h"
+#include "tunnel_progress.h"
 
 enum
 {
@@ -27,10 +28,8 @@ typedef struct wireguardclient_tstate_s
     uint64_t               carrier_id;
     address_context_t      endpoint;
     wtimer_t              *timer;
-    tunnel_feedback_wait_t feedback;
     uint32_t               last_attempt;
     bool                   attempted;
-    bool                   paused;
     sbuf_t                *pending[kClientPendingMaxPackets];
     unsigned               pending_head, pending_count;
     size_t                 pending_charge;
@@ -40,6 +39,7 @@ typedef struct wireguardclient_tstate_s
 
 extern const wireguard_callbacks_t wireguardclientEngineCallbacks;
 
+void    wireguardclientCarrierProgress(tunnel_t *t, line_t *line);
 void    wireguardclientRetireCarrier(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void    wireguardclientWaitForCarrier(wireguardclient_tstate_t *state);
 line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state);

@@ -2,6 +2,7 @@
 #include "HttpCommon/split_finish.h"
 #include "transport.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 #include "loggers/network_logger.h"
 
@@ -374,6 +375,7 @@ static void splitClearPeerReference(tunnel_t *t, line_t *peer_line, line_t *dead
     httpserver_lstate_t *peer_ls = lineGetState(peer_line, t);
     if (peer_ls->split_main_line == dead_line)
     {
+        httpReceiveUnlink(&peer_ls->receive);
         peer_ls->split_main_line = NULL;
     }
     if (peer_ls->split_upload_line == dead_line)
@@ -459,31 +461,20 @@ static void splitCloseDeferred(void *userdata)
 static void splitRetire(httpserver_lstate_t *ls, httpserver_split_close_t how)
 {
     assert(ls->split_close == kHttpServerSplitCloseNone);
+    if (ls->split_role == kHttpServerSplitRoleDownload)
+        tunnelCancelDownstreamRetry(ls->tunnel, ls->line);
     ls->split_main_line     = NULL;
     ls->split_upload_line   = NULL;
     ls->split_download_line = NULL;
     ls->split_close         = how;
     ls->next_finished       = true;
-    tunnelCancelFeedback(&ls->source_resume);
+    tunnelCancelNotify(ls->tunnel, ls->line, false, kNotifyTurn | kNotifyPressure);
     if (ls->split_role == kHttpServerSplitRoleUpload)
         httpReceiveRetireSplit(&ls->receive, ls->tunnel, ls->line, true);
     /* Service retirement releases an upload already draining its EOF.
      * The download may still have a response and a terminal chunk. */
     if (ls->prev_finished && tunnelFinishIsDeferred(ls->tunnel, ls->line))
         tunnelCompleteFinish(ls->tunnel, ls->line);
-}
-
-static void closeCompanion(void *userdata)
-{
-    httpserver_lstate_t *ls = userdata;
-    tunnelCloseFrom(ls->tunnel, ls->line);
-}
-
-static void finishCompanion(tunnel_t *t, line_t *companion)
-{
-    httpserver_lstate_t *ls = lineGetState(companion, t);
-    if (! tunnelDecide(t, companion, false, kTunnelDecisionReady, false, &ls->source_resume, closeCompanion, ls))
-        tunnelFailLine(t, companion);
 }
 
 static void splitQueueRetired(tunnel_t *t, line_t *l)
@@ -605,9 +596,8 @@ static bool splitPair(tunnel_t *t, line_t *upload_line, line_t *download_line)
     uls->receive.draining        = true;
 
     tunnelNextUpstreamInit(t, main_line);
-    /* A different line cannot enter before this pairing callback returns.
-     * Its Init, saved Pause and waiting body use the same upstream edge. */
-    if (dls->prev_paused && tunnelCanSend(t, download_line, false) && ! httpserverAwaitResponseWire(dls))
+    httpserverLinkReader(uls, main_line);
+    if (! httpserverWatchDownload(dls))
         return false;
     return own_receive_guard ? httpserverDrainSplitInput(t, upload_line)
                              : httpserverTransportDrainHttp1RequestBody(t, upload_line, uls);
@@ -626,7 +616,6 @@ static void splitApplyParsedHeader(line_t *l, httpserver_lstate_t *ls, size_t he
 
     if (role == kHttpServerSplitRoleUpload)
     {
-        ls->prev_paused       = false;
         ls->split_upload_line = l;
         ls->h1_body_mode      = info->framing.mode;
         ls->h1_body_remaining = info->framing.length;
@@ -900,7 +889,7 @@ void httpserverSplitDownstreamFinish(tunnel_t *t, line_t *l)
         splitRetire(dls, kHttpServerSplitCloseResponse);
         if (upload)
             splitRetire(lineGetState(upload, t), kHttpServerSplitCloseFinish);
-        if (httpSplitStartFinish(t, download, false, upload, finishCompanion))
+        if (httpSplitStartFinish(t, download, false, upload))
             splitQueueRetired(t, download);
         else
             tunnelFailLine(t, download);

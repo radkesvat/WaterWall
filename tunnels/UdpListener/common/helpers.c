@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "net/tunnel_dispatch.h"
 
 void udplistenerOnConnectionExpire(local_idle_item_t *idle_udp)
 {
@@ -109,9 +110,14 @@ static udplistener_lstate_t *resolvePeer(udp_payload_t *data)
     return ls;
 }
 
-static void deliverAfterInit(void *userdata)
+void udplistenerProgress(tunnel_t *t, line_t *line)
 {
-    udplistener_lstate_t *ls = userdata;
+    if (tunnelNotified(t, line, false, kNotifyTurn))
+    {
+        tunnelCloseFrom(t, line);
+        return;
+    }
+    udplistener_lstate_t *ls = lineGetState(line, t);
     if (ls->source_kind == kUdpListenerSourceStatic)
     {
         if (udpsockIsRetired(ls->uio))
@@ -123,16 +129,17 @@ static void deliverAfterInit(void *userdata)
         if (ep == NULL || ep->state != kDynamicEndpointActive || ep->line != ls->line)
             goto drop;
     }
-    udpIngressDeliver(&ls->ingress, ls->line, ls->tunnel, tunnelNextUpstreamPayload, deliverAfterInit, ls);
+    udpIngressDeliver(&ls->ingress, ls->line, ls->tunnel, tunnelNextUpstreamPayload);
     return;
 
 drop:
-    udpIngressDrop(&ls->ingress, ls->line);
+    udpIngressDrop(&ls->ingress, ls->line, ls->tunnel);
 }
 
 void udplistenerReceive(udplistener_lstate_t *ls, sbuf_t *buf)
 {
-    if (ls->read_paused || ! lineCanStartWork(ls->line, ls->tunnel) || ! tunnelCanSend(ls->tunnel, ls->line, true))
+    // A paused peer still needs its closing deadline checked on receive.
+    if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel) || ! tunnelCanSend(ls->tunnel, ls->line, true))
         lineReuseBuffer(ls->line, buf);
     else
         udpIngressReceive(&ls->ingress,
@@ -142,9 +149,7 @@ void udplistenerReceive(udplistener_lstate_t *ls, sbuf_t *buf)
                           buf,
                           ls->idle_handle,
                           kUdpKeepExpireTime,
-                          tunnelNextUpstreamPayload,
-                          deliverAfterInit,
-                          ls);
+                          tunnelNextUpstreamPayload);
 }
 
 void onUdpListenerFilteredPayloadReceived(wevent_t *ev)

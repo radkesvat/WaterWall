@@ -123,7 +123,7 @@ front of them must use the same `reverse-secret-length` and `reverse-secret`.
 - Once assigned, opens a line at the paired service Bridge and forwards payload in both directions.
 - Replenishes the spare pool on activation and healthy expiry, with backoff after failures.
 
-The client owns both lines. Each starts upstream and returns data and pressure downstream. The client relays those events upstream on the other line.
+The client owns both lines. Each starts upstream. The client sends returning data upstream on the other line and holds the corresponding source while its consumer is paused.
 
 ### Detailed Behavior
 
@@ -152,8 +152,8 @@ For each spare reverse connection, `ReverseClient` creates two internal lines:
 
 After outbound `Init`, the client sends one handshake as soon as the
 transport can accept it, without waiting for `Est`. The client checks
-pending flow control first. An active `Pause` delays the handshake until
-`Resume`. A blocked receiver must reopen its input. Closing the link
+flow control first. A hold delays the handshake until the consumer is
+ready. A blocked receiver must reopen its input. Closing the link
 cancels the pending handshake. The client closes a link if it receives
 nonempty input before handing the handshake to the next node.
 
@@ -190,11 +190,10 @@ After pairing:
 - Local side to remote side: service Bridge → `ReverseClient` → peer transport
 - Remote side to local side: peer transport → `ReverseClient` → service Bridge
 
-Before destination Init, the client remembers a transport Pause until Resume.
-It relays any outstanding Pause to the destination before the initial body.
-Replay sends a large body in ordered pieces, targeting 1 MiB plus framing.
-A blocked destination holds the next piece until delivery. A destination
-Pause suspends replay until Resume. Additional queued input holds the
+When the destination opens, the client checks whether the transport can
+accept replies. Replay sends a large body in ordered pieces, targeting
+1 MiB plus framing. Each piece waits for a writable destination and the
+previous delivery to settle. Additional queued input holds the
 transport until the backlog empties and destination pressure clears.
 The client continues to map both directions for the life of the pair.
 

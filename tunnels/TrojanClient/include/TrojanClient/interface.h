@@ -12,11 +12,7 @@ bool trojanclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void trojanclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void trojanclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void trojanclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void trojanclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void trojanclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void trojanclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void trojanclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void trojanclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 bool trojanclientDomainResolverPrepare(tunnel_t *resolver, tunnel_t *client, line_t *l, void *user_lstate);

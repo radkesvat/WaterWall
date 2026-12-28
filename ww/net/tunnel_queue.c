@@ -1,5 +1,8 @@
 #include "tunnel_dispatch_internal.h"
 
+static_assert(kLineControlReserve / sizeof(tunnel_dispatch_entry_t) >= kMaxChainLen + kTunnelDispatchQuantum,
+              "WW control reserve must cover the longest chain plus one dispatch quantum");
+
 line_slot_extra_t *ensureSlotExtra(line_t *line, tunnel_t *t)
 {
     line_slot_extra_t **slot = slotExtraAddress(line, t);
@@ -19,8 +22,8 @@ void releaseSlotExtra(line_t *line, tunnel_t *t)
         return;
     assert(! extra->input[0].pending && ! extra->input[1].pending && ! queueHasEntries(&extra->pending) &&
            ! queueHasEntries(&extra->controls) && ! extra->candidate && ! extra->ready.next &&
-           ! queueHasEntries(&extra->drains) && ! queueHasEntries(&extra->decisions) && ! extra->transition &&
-           ! extra->action.next);
+           ! queueHasEntries(&extra->drains) && ! extra->progress.next && ! extra->transition && ! extra->action.next &&
+           ! inputHeld(&extra->input[0]) && ! inputHeld(&extra->input[1]));
     *slot = NULL;
     memoryFree(extra);
 }
@@ -51,7 +54,8 @@ bool lineTryRebindBudget(tunnel_t *self, line_t *line, bool upstream, buffer_bud
         dir->observer = NULL;
     // A larger binding can release a producer without another dequeue.
     // Only schedule it here. The owner is still publishing the binding.
-    dispatchWakeDecisions(line);
+    dispatchUpdateProducerLimits(line, upstream);
+    dispatchWakeProgress(line);
     return true;
 }
 
@@ -65,6 +69,7 @@ void lineObserveBudget(tunnel_t *self, line_t *line, bool upstream, const tunnel
 
 void dispatchReleaseBindings(line_t *line)
 {
+    assert(! line->backlog_count && ! queueHasEntries(&line->events));
     for (unsigned up = 0; up < 2; ++up)
     {
         line_direction_t *dir = &line->directions[up];
@@ -109,18 +114,16 @@ bool tunnelPayloadPending(const line_t *line, bool upstream)
     return lineQueuedPayloadCount(line, upstream) != 0;
 }
 
-bool tunnelReceiverPayloadPending(tunnel_t *self, line_t *line, bool upstream)
+size_t tunnelReceiverPayloadCount(tunnel_t *self, line_t *line, bool upstream)
 {
     discard               dispatchWorker(line);
     const tunnel_input_t *input = slotInput(line, self, upstream);
-    return input != NULL && input->payloads != 0;
+    return input ? input->payloads : 0;
 }
 
-bool tunnelInputBlocked(tunnel_t *self, line_t *line, bool upstream)
+bool tunnelReceiverPayloadPending(tunnel_t *self, line_t *line, bool upstream)
 {
-    discard               dispatchWorker(line);
-    const tunnel_input_t *input = slotInput(line, self, upstream);
-    return input != NULL && input->blocked;
+    return tunnelReceiverPayloadCount(self, line, upstream) != 0;
 }
 
 size_t tunnelQueuedEventSize(void)
@@ -143,11 +146,26 @@ void dispatchNotify(line_t *line, bool upstream)
         observer->changed(observer->context);
 }
 
+/* Only at a stable queue boundary. A control owns exactly one record and
+ * never a route. Count both directions, independently of budget bindings. */
+static size_t queuedControls(const line_t *line)
+{
+    assert(! line->is_packet_line && line->backlog_count >= line->directions[0].payloads &&
+           line->backlog_count - line->directions[0].payloads >= line->directions[1].payloads);
+    return line->backlog_count - line->directions[0].payloads - line->directions[1].payloads;
+}
+
 static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, bool snapshot, buffer_budget_cost_t *cost)
 {
+    if (! event->payload)
+    {
+        assert(! snapshot);
+        return ! snapshot && queuedControls(line) < kLineControlReserve / sizeof(*event);
+    }
+
     const bool        upstream = event->upstream;
     line_direction_t *dir      = &line->directions[upstream];
-    if (event->payload != NULL && ! bufferbudgetTryGetCost(event->payload, cost))
+    if (! bufferbudgetTryGetCost(event->payload, cost))
         return false;
     const size_t metadata = sizeof(*event) + (snapshot ? routingcontextSnapshotCharge(&line->routing_context) : 0);
     if (cost->charge > SIZE_MAX - metadata)
@@ -156,8 +174,7 @@ static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, boo
     if (dir->queued.charge > dir->ceiling || cost->charge > dir->ceiling - dir->queued.charge ||
         ! bufferbudgetTryAcquire(dir->budget, *cost))
         return false;
-    const bool parked = dir->parked || (event->payload != NULL &&
-                                        (event->capacity_wait || inputHeld(slotInput(line, event->start, upstream))));
+    const bool parked = dir->parked || event->capacity_wait || inputHeld(slotInput(line, event->start, upstream));
     if (! observeCost(dir, dir->queued.charge + cost->charge, parked))
     {
         bufferbudgetRelease(dir->budget, *cost);
@@ -261,22 +278,33 @@ void dispatchUpdateInput(line_t *line, tunnel_t *t, bool upstream)
         dispatchAbort(line);
     dispatchSchedule(getCurrentWorker(), line);
     dispatchNotify(line, upstream);
-    dispatchWakeDecisions(line);
+    dispatchWakeProgress(line);
 }
 
-void dispatchSetBlocked(line_t *line, tunnel_t *t, bool upstream, bool block)
+/* Keep an empty gate visible to worker drain exactly once. A capacity
+ * wait always has a queued record, so it needs no extra inventory entry. */
+void dispatchSetInputGate(line_t *line, tunnel_t *t, bool upstream, uint8_t mask, bool block)
 {
-    line_slot_extra_t *extra = ensureSlotExtra(line, t);
-    tunnel_input_t    *input = &extra->input[upstream];
-    if (input->blocked == block)
+    tunnel_input_t *input    = &ensureSlotExtra(line, t)->input[upstream];
+    const uint8_t   previous = input->gates;
+    input->gates             = block ? previous | mask : previous & ~mask;
+    if (previous == input->gates)
         return;
-    if (upstream && block && extra->init_held)
-        extra->hold_uploads = true;
-    input->blocked = block;
-    if (block)
+
+    if (! previous)
+    {
         ++line->blocked_inputs;
-    else
+        line_slot_extra_t *extra = slotExtra(line, t);
+        if (upstream && extra->init_held)
+            extra->hold_uploads = true;
+    }
+    else if (! input->gates)
+    {
+        assert(line->blocked_inputs);
         --line->blocked_inputs;
+    }
+    // A replay hold alone can allow completion on an empty input, so
+    // update a pending release even if another gate remains closed.
     dispatchUpdateInput(line, t, upstream);
 }
 
@@ -327,8 +355,6 @@ static void linkReceiverEvent(line_slot_extra_t *extra, tunnel_dispatch_entry_t 
         ++line->runnable_event_count;
         if (entry->kind == kTunnelFlowInit)
             line->pending_init = entry->start;
-        else if (dispatchIsPressure(entry->kind))
-            ++input->pressure;
     }
     refreshReceiver(line, extra);
 }
@@ -364,8 +390,6 @@ static void unlinkReceiverEvent(line_slot_extra_t *extra, tunnel_dispatch_entry_
         --line->runnable_event_count;
         if (entry->kind == kTunnelFlowInit)
             line->pending_init = NULL;
-        else if (dispatchIsPressure(entry->kind))
-            --input->pressure;
     }
     refreshReceiver(line, extra);
 }
@@ -402,7 +426,10 @@ tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event, b
     else
         linkReceiverEvent(extra, entry);
     dispatchSchedule(getCurrentWorker(), line);
-    dispatchNotify(line, dispatchIsPressure(entry->kind) ? ! up : up);
+    // A producer can reach high water while parked on pressure alone.
+    if (! line->is_packet_line && entry->payload)
+        dispatchUpdateProducerLimits(line, up);
+    dispatchNotify(line, up);
     return entry;
 }
 
@@ -422,22 +449,29 @@ void dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry)
     if (line->is_packet_line)
     {
         --line->runnable_event_count;
-        if (! extra->input[0].pending && ! extra->input[1].pending)
+        if (! extra->progress.next && ! extra->input[0].pending && ! extra->input[1].pending)
             releaseSlotExtra(line, t);
     }
     else
     {
-        line_direction_t *dir = &line->directions[up];
         unlinkReceiverEvent(extra, entry);
-        bufferbudgetRelease(dir->budget, entry->cost);
-        dir->queued.charge -= entry->cost.charge;
-        dir->queued.bytes -= entry->cost.bytes;
-        if (UNLIKELY(! observeCost(dir, dir->queued.charge, dir->parked != 0)))
+        if (entry->payload)
         {
-            LOGF("A queue observer refused a release");
-            abortProgramNow(1);
+            line_direction_t *dir = &line->directions[up];
+            bufferbudgetRelease(dir->budget, entry->cost);
+            dir->queued.charge -= entry->cost.charge;
+            dir->queued.bytes -= entry->cost.bytes;
+            if (UNLIKELY(! observeCost(dir, dir->queued.charge, dir->parked != 0)))
+            {
+                LOGF("A queue observer refused a release");
+                abortProgramNow(1);
+            }
         }
     }
     entry->release_line = --line->backlog_count == 0;
     dispatchSchedule(getCurrentWorker(), line);
+    // Observe low water before a receiver can refill this direction.
+    // Ready callbacks still recheck on entry after delivery or settlement.
+    if (! line->is_packet_line && entry->payload)
+        dispatchUpdateProducerLimits(line, up);
 }

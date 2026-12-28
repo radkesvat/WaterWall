@@ -1,13 +1,7 @@
 #include "runtime.h"
 
 #include "loggers/network_logger.h"
-
-void quicForwardApplicationFlow(quic_context_t *context, bool paused)
-{
-    const quic_tstate_t *state  = tunnelGetState(context->tunnel);
-    LineTaskFnNoBuf      signal = paused ? state->output->application_pause : state->output->application_resume;
-    signal(context->tunnel, context->application_line);
-}
+#include "tunnel_flow_advanced.h"
 
 static bool needsApplicationPressure(quic_context_t *context)
 {
@@ -27,9 +21,8 @@ static bool needsApplicationPressure(quic_context_t *context)
            charge > charge_limit * 3 / 4;
 }
 
-static void releaseApplicationPressure(void *userdata)
+void quicReleaseApplicationPressure(quic_context_t *context)
 {
-    quic_context_t *context = userdata;
     assert(context->attached && context->application_line != NULL && context->carrier_line != NULL);
     const quic_tstate_t *state = tunnelGetState(context->tunnel);
     if (atomicLoadRelaxed(&state->stopping) || state->workers[context->wid].quiescing ||
@@ -37,42 +30,47 @@ static void releaseApplicationPressure(void *userdata)
         ! tunnelCanSend(context->tunnel, context->carrier_line, state->client) || needsApplicationPressure(context))
         return;
     context->pressure = false;
-    if (! context->carrier_paused)
-        quicForwardApplicationFlow(context, false);
+    if (! quicCarrierPaused(context))
+        tunnelReleaseInput(context->tunnel, context->application_line, state->client);
 }
 
 void quicResumeApplication(quic_context_t *context)
 {
     const quic_tstate_t *state   = tunnelGetState(context->tunnel);
-    const bool           waiting = tunnelAfterLinkedPayload(context->application_line,
-                                                  context->carrier_line,
-                                                  state->client,
-                                                  &context->release_pressure,
-                                                  releaseApplicationPressure,
-                                                  context);
-    discard              waiting;
+    context->release_pressure    = tunnelRequestTurn(context->tunnel, context->application_line, state->client, false);
 }
 
 void quicUpdateApplicationPressure(quic_context_t *context)
 {
-    if (context->application_line == NULL)
+    line_t *app = context->application_line;
+    if (! app)
         return;
-    const quic_tstate_t *state   = tunnelGetState(context->tunnel);
-    const bool           blocked = needsApplicationPressure(context);
-    sessionGateProducer(context->tunnel, context->application_line, state->client, blocked);
-    if (context->draining || context->pressure == blocked)
-        return;
-    if (context->pressure)
+    tunnel_t            *t     = context->tunnel;
+    const quic_tstate_t *state = tunnelGetState(t);
+    const bool           up    = state->client;
+    if (needsApplicationPressure(context))
     {
-        /* An ACK can lower the ledger while a carrier Pause or additional
-         * application data still awaits delivery. Keep the hold until both
-         * lines settle. Shutdown and detachment cancel without resuming. */
-        quicResumeApplication(context);
-        return;
+        context->release_pressure = false;
+        context->pressure         = true;
+        tunnelHoldInput(t, app, up);
     }
-    context->pressure = true;
-    if (! context->carrier_paused)
-        quicForwardApplicationFlow(context, true);
+    else if (context->pressure)
+    {
+        // An ACK can free ledger space while carrier feedback is still
+        // queued. Replay admitted writes but keep new production paused.
+        if (tunnelInputHeld(t, app, up))
+            tunnelHoldPressure(t, app, up);
+        if (! context->draining && ! context->release_pressure)
+            quicResumeApplication(context);
+    }
+}
+
+static void waitDelivery(quic_context_t *context, line_t *line, bool upstream)
+{
+    if (tunnelNotifyDelivery(context->tunnel, line, upstream, false))
+        context->output_ready = line;
+    else
+        quicRetire(context, true);
 }
 
 static sbuf_t *takePayload(quic_context_t *context, ww_quic_event_t event);
@@ -100,9 +98,7 @@ static bool quicDeliverEvent(quic_context_t *context)
         // earlier writes but they must no longer hold up incoming ACKs.
         if (application && ! gone && tunnelDeliveryPending(application, ! state->client))
         {
-            const bool waiting =
-                tunnelAfterPayload(application, ! state->client, &context->output_ready, quicWake, context);
-            discard waiting;
+            waitDelivery(context, application, ! state->client);
             return false;
         }
         ww_quic_engine_consume(context->engine);
@@ -136,13 +132,12 @@ static bool quicDeliverEvent(quic_context_t *context)
         return true;
     }
     /* The event ring already owns this record. Keep it at the head until
-     * the previous handoff and any resulting signals have settled. The
+     * the previous handoff and its feedback have settled. The
      * carrier timer continues to service QUICHE's own alarms. */
     const bool upstream = wire == state->client;
     if (tunnelDeliveryPending(line, upstream))
     {
-        const bool waiting = tunnelAfterPayload(line, upstream, &context->output_ready, quicWake, context);
-        discard    waiting;
+        waitDelivery(context, line, upstream);
         return false;
     }
     sbuf_t *buffer = takePayload(context, event);
@@ -350,7 +345,7 @@ static void drainReceived(quic_context_t *context)
         quicRetire(context, false);
         return;
     }
-    if (quicDrainExpired(context) || tunnelFeedbackPending(&context->output_ready))
+    if (quicDrainExpired(context) || context->output_ready)
         return;
 
     for (unsigned work = 0; work < kQuicPumpWork; ++work)
@@ -382,9 +377,7 @@ static void drainReceived(quic_context_t *context)
         }
         if (tunnelDeliveryPending(application, upstream))
         {
-            if (! tunnelAfterLinkedPayloadFor(
-                    t, carrier, application, upstream, true, &context->output_ready, quicWake, context))
-                quicRetire(context, true);
+            waitDelivery(context, application, upstream);
             return;
         }
         sbuf_t *buffer = takePayload(context, event);
@@ -405,7 +398,9 @@ static void drainReceived(quic_context_t *context)
             return;
         }
     }
-    if (! tunnelDecide(t, carrier, upstream, kTunnelDecisionReady, true, &context->output_ready, quicWake, context))
+    if (tunnelRequestTurn(t, carrier, upstream, true))
+        context->output_ready = carrier;
+    else
         quicRetire(context, true);
 }
 
@@ -443,10 +438,12 @@ void quicPump(quic_context_t *context)
     {
         if (quicDrainExpired(context))
             break;
-        if (! tunnelFeedbackPending(&context->output_ready) && quicDeliverEvent(context))
+        if (! context->output_ready && quicDeliverEvent(context))
         {
             continue;
         }
+        if (! context->attached)
+            break;
         /* A blocked event can precede CLOSED in the same FIFO. An expired
          * engine has no next alarm and cannot wait for the consumer. */
         if (ww_quic_engine_closed(context->engine))
@@ -454,7 +451,7 @@ void quicPump(quic_context_t *context)
             quicFail(context, ww_quic_engine_error(context->engine));
             break;
         }
-        if (tunnelFeedbackPending(&context->output_ready))
+        if (context->output_ready)
             break;
         if (quicFeedCarrierDatagram(context))
         {

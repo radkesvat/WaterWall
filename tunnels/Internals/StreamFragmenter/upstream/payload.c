@@ -1,5 +1,6 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
+#include "tunnel_flow_advanced.h"
 
 static bool commitHello(tunnel_t *t, line_t *l)
 {
@@ -233,11 +234,12 @@ void streamfragmenterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                 cuts |= UINT64_C(1) << i;
     }
 
-    if (cuts == 0 && ls->head == NULL && ! ls->draining && ! ls->waiting_for_est &&
-        ! tunnelFeedbackPending(&ls->handoff) && ! wloopDeferPending(&ls->wake) && ! ls->next_paused)
+    if (cuts == 0 && ! ls->head && ! ls->waiting_for_est && ! tunnelRetryPending(t, l, true) &&
+        ! tunnelConsumerPaused(t, l, true))
     {
         tunnelNextUpstreamPayload(t, l, buf);
-        streamfragmenterTryTransparent(t, l);
+        // A replayed immediate handoff can block the last source release.
+        streamfragmenterDrain(t, l);
         return;
     }
     if (! streamfragmenterEnqueue(t, l, buf, cuts, kStreamFragmenterJobOrdinary))

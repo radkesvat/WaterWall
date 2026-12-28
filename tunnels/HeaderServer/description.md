@@ -329,13 +329,11 @@ The address can still change with each datagram.
 
 The server publishes the chosen context before submitting the next `Init`.
 Constant-port mode does this immediately. Parsing modes wait for the full header.
-The server submits any outstanding upstream `Pause` and the original
-tail. A `Resume` received before opening clears that Pause. A `Resume`
-or new input submitted during Init follows the tail.
+The next node sees current backpressure when its `Init` begins. The server sends the original tail before input submitted during `Init`.
 
 Except for the UDP port override, the server releases its parser after submitting the tail and remains attached as a
 transparent relay. A response or `Finish` submitted during the next `Init` can
-arrive after this handoff. Repeated `Est`, `Pause` and `Resume` still pass through.
+arrive after this handoff. Repeated `Est` notifications still pass through.
 
 ### Direction Behavior
 
@@ -344,8 +342,6 @@ arrive after this handoff. Repeated `Est`, `Pause` and `Resume` still pass throu
 | upstream `Init` | Initialize local state, but delay `next` init until the configured header is decoded. |
 | upstream payload before header | Buffer until the full configured header is available. |
 | upstream payload after header | Forward to `next`. |
-| upstream pause/resume before header | Keep the latest outstanding pause. A resume clears it. |
-| upstream pause/resume after header | Forward to `next`. |
 | downstream callbacks before header | No next participant has joined yet. |
 | downstream callbacks after header | Forward to the previous node. |
 

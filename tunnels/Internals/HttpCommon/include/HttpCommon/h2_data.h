@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nghttp2/nghttp2.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef struct h2_data_item_s h2_data_item_t;
@@ -77,17 +78,13 @@ void h2DataDestroyAfterSession(h2_data_queue_t *queue);
  * cannot prevent WINDOW_UPDATE from making room for the next input. */
 typedef struct h2_output_s
 {
-    tunnel_feedback_wait_t wake, release;
     struct h2_handoff_s   *handoff;
     tunnel_t              *owner;
-    line_t                *wire, *source;
-    TunnelFeedbackFn       resume;
-    void                  *userdata;
-    bool                   upstream, waiting, transport_hold, data_hold, source_blocked, pause_sent;
+    line_t                *wire;
+    bool                   upstream, waiting, data_hold;
 } h2_output_t;
 
-void h2OutputInit(h2_output_t *output, tunnel_t *owner, line_t *wire, bool upstream, TunnelFeedbackFn resume,
-                  void *userdata);
+void h2OutputInit(h2_output_t *output, tunnel_t *owner, line_t *wire, bool upstream);
 void h2OutputDestroy(h2_output_t *output);
 void h2OutputDetachSource(h2_output_t *output);
 
@@ -95,12 +92,11 @@ void h2OutputDetachSource(h2_output_t *output);
  * The bundled client preface is already in one owned buffer. */
 bool h2OutputSend(h2_output_t *output, const uint8_t *bytes, size_t length);
 bool h2OutputSendBuffer(h2_output_t *output, sbuf_t *buf);
-bool h2OutputCheck(h2_output_t *output, bool paused, size_t written, unsigned spans);
-bool h2OutputResume(h2_output_t *output);
-/* Check after END_STREAM serialization. A Pause or an empty gate can
+bool h2OutputCheck(h2_output_t *output, size_t written, unsigned spans);
+/* Check after END_STREAM serialization. Advisory pressure or an empty gate can
  * block a future write without holding the completed terminal span. */
 bool h2OutputDelivered(const h2_output_t *output);
-bool h2OutputUpdateSource(h2_output_t *output, h2_data_queue_t *data, line_t *source, bool paused);
+bool h2OutputUpdateSource(h2_output_t *output, h2_data_queue_t *data, line_t *source);
 
 static inline bool h2DataShouldPauseSource(const h2_data_queue_t *queue)
 {

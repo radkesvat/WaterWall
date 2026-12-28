@@ -16,12 +16,8 @@ add_library(VlessServer STATIC
     upstream/init.c
     upstream/fin.c
     upstream/payload.c
-    upstream/pause.c
-    upstream/resume.c
     downstream/est.c
     downstream/payload.c
-    downstream/pause.c
-    downstream/resume.c
 )
 
 if(NOT TARGET AuthenticationClient)

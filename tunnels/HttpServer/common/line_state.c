@@ -17,7 +17,7 @@ void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t 
     bufferqueueAttachBudget(&ls->pending_down, &ls->pending_down_budget);
     const httpserver_tstate_t *ts = tunnelGetState(t);
     h2DataInit(&ls->h2_data, lineGetBufferPool(l), kTunnelPayloadHandoffBytes, ts->h2_limits.data_limit);
-    h2OutputInit(&ls->h2_output, t, l, false, httpserverResumeHttp2, ls);
+    h2OutputInit(&ls->h2_output, t, l, false);
 }
 
 void httpserverLinestateDestroy(httpserver_lstate_t *ls)
@@ -28,7 +28,6 @@ void httpserverLinestateDestroy(httpserver_lstate_t *ls)
     {
         list_del(&ls->split_entry);
     }
-    tunnelCancelFeedback(&ls->source_resume);
     h2OutputDestroy(&ls->h2_output);
     if (ls->session != NULL)
     {

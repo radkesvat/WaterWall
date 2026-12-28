@@ -100,7 +100,7 @@ In passive mode:
 
 - upstream `Init` sends downstream `Est` to the previous side
 - upstream payload is dropped and recycled
-- upstream `Finish`, `Pause` and `Resume` are absorbed. Upstream `Est` is valid only on worker packet lines
+- the node absorbs upstream `Finish`. On worker packet lines it also absorbs upstream `Est`, `Pause` and `Resume`
 - downstream callbacks are disabled by the adapter edge
 
 Passive mode does not close the line by itself. It consumes payload until the previous side closes the line.

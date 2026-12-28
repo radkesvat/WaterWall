@@ -3,8 +3,12 @@
 #include "UserController/structure.h"
 #include "authentication_sync_peer.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/payload_gate.h"
 #include "test_assert.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
+#include "wloop_internal.h"
 
 #define require(c, m) TEST_REQUIRE(TEST_FAILURE_EXIT, c, m)
 
@@ -16,7 +20,6 @@ static bool     close_in_payload;
 static bool     pause_after_yield, check_datagram_routes;
 static bool     close_in_resume;
 static bool     check_resume_progress;
-static unsigned pauses, resumes;
 static unsigned owner_finishes, datagram_borrower_finishes;
 static unsigned observed_finishes;
 
@@ -72,7 +75,7 @@ static void consumed(tunnel_t *t, line_t *l, sbuf_t *b)
         pause_after_yield = false;
         for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
             tunnelPrevDownstreamEst(t, l);
-        tunnelPrevDownstreamPause(t, l);
+        tunnelHoldPressure(t, l, true);
     }
     if (close_in_payload)
     {
@@ -87,16 +90,20 @@ static void finishReceiverDuringPayload(tunnel_t *next, line_t *line, sbuf_t *pa
     tunnelCloseFrom(next, line);
 }
 
-static void paused(tunnel_t *t, line_t *l)
+static bool producerPaused(tunnel_t *controller, line_t *line, bool upstream)
 {
-    discard t;
-    discard l;
-    ++pauses;
+    return tunnelConsumerPaused(upstream ? controller->prev : controller->next, line, upstream);
+}
+
+static void waitForProducer(tunnel_t *controller, line_t *line, bool upstream)
+{
+    require(tunnelProduce(upstream ? controller->prev : controller->next, line, upstream) == kTunnelFlowWaiting,
+            "producer retry did not park behind active pressure");
 }
 
 static void resumed(tunnel_t *t, line_t *l)
 {
-    ++resumes;
+    require(tunnelProduce(t, l, t->prev == NULL) == kTunnelFlowProceed, "early producer retry");
     tunnel_t *controller = t->next != NULL ? t->next : t->prev;
     if (check_resume_progress)
     {
@@ -105,7 +112,7 @@ static void resumed(tunnel_t *t, line_t *l)
         traffic_shaper_t        *shaper = &ls->directions[t == controller->prev ? 0 : 1].shaper;
         require(trafficshaperPending(shaper) != 0 &&
                     (wloopDeferPending(&shaper->continuation) || shaper->timer != NULL),
-                "external Resume must schedule retained datagrams before notifying producer");
+                "a producer retry left retained datagrams without a wake");
     }
     if (close_in_resume)
     {
@@ -125,10 +132,7 @@ static tunnel_t *controllerNode(tunnel_t *auth)
     controller->fnEstD     = usercontrollerTunnelDownstreamEst;
     controller->fnFinishD  = usercontrollerTunnelDownstreamFinish;
     controller->fnPayloadD = usercontrollerTunnelDownstreamPayload;
-    controller->fnPauseU   = usercontrollerTunnelUpstreamPause;
-    controller->fnResumeU  = usercontrollerTunnelUpstreamResume;
-    controller->fnPauseD   = usercontrollerTunnelDownstreamPause;
-    controller->fnResumeD       = usercontrollerTunnelDownstreamResume;
+    usercontrollerBindBandwidth(controller);
     usercontroller_tstate_t *ts = tunnelGetState(controller);
     ts->auth_client_tunnel      = auth;
     ts->fixed_payload_mode      = kUserControllerPayloadStream;
@@ -145,13 +149,11 @@ tunnel_t *authTestControllerCreate(tunnel_t *auth)
     head->fnFinishD  = finished;
     head->fnEstD     = initialized;
     head->fnPayloadD = consumed;
-    head->fnPauseD   = paused;
-    head->fnResumeD  = resumed;
+    head->onRetryUpstream   = resumed;
     tail->fnInitU    = initialized;
     tail->fnFinishU  = initialized;
     tail->fnPayloadU = consumed;
-    tail->fnPauseU   = paused;
-    tail->fnResumeU  = resumed;
+    tail->onRetryDownstream = resumed;
     tunnelBind(head, controller);
     tunnelBind(controller, tail);
     twfChainCreate((tunnel_t *[]) {head, controller, tail}, 3, false);
@@ -224,7 +226,7 @@ void authTestControllerDestroy(tunnel_t *controller)
 static void controllerTraceReset(void)
 {
     memoryZero(delivered, sizeof(delivered));
-    frames = pauses = resumes = 0;
+    frames         = 0;
     owner_finishes = datagram_borrower_finishes = 0;
     close_in_payload = close_in_resume = false;
     check_resume_progress              = false;
@@ -271,17 +273,44 @@ static void controllerPolicy(tunnel_t *auth, uint64_t up, uint64_t down, uint64_
 
 static void controllerConsumerPressure(tunnel_t *t, line_t *l, bool upstream, bool pause)
 {
-    if (upstream)
-    {
-        if (pause)
-            tunnelDownstreamPause(t, l);
-        else
-            tunnelDownstreamResume(t, l);
-    }
-    else if (pause)
-        tunnelUpstreamPause(t, l);
+    tunnel_t *consumer = upstream ? t->next : t->prev;
+    if (pause)
+        tunnelHoldPressure(consumer, l, upstream);
     else
-        tunnelUpstreamResume(t, l);
+        tunnelReleaseInput(consumer, l, upstream);
+}
+
+static void controllerRelayPressure(tunnel_t *auth, bool upstream)
+{
+    controllerTraceReset();
+    controllerPolicy(auth, 0, 0, 0);
+    tunnel_t *t    = authTestControllerCreate(auth);
+    line_t   *line = twfObservedLine(t->prev);
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
+    tunnelNextUpstreamInit(t->prev, line);
+    controllerConsumerPressure(t, line, upstream, true);
+    controllerConsumerPressure(t, line, upstream, true);
+    require(producerPaused(t, line, upstream) && ! lineRunnableEventCount(line),
+            "pressure should propagate without events");
+    const user_handle_t user = {.generation = authenticationclientUsersGeneration(auth), .user_id = 42};
+    lineAddUser(line, &user, NULL, NULL);
+    require(usercontrollerTunnelTryManageLine(t, line) == kUserAdmissionOk, "late stream promotion under pressure");
+    controllerConsumerPressure(t, line, upstream, true);
+    require(producerPaused(t, line, upstream), "unlimited stream lost pressure");
+    controllerPolicy(auth, 100, 100, 0);
+    controllerConsumerPressure(t, line, upstream, true);
+    controllerSend(t, line, 1, 'a', upstream);
+    require(producerPaused(t, line, upstream) && ! frames && tunnelInputHeld(t, line, upstream),
+            "finite stream lost the received hold");
+    controllerConsumerPressure(t, line, upstream, false);
+    controllerConsumerPressure(t, line, upstream, false);
+    require(! producerPaused(t, line, upstream) && frames == 1 && frame_marks[0] == 'a',
+            "finite stream left a stale hold or lost its pending grant");
+    controllerPolicy(auth, 0, 0, 0);
+    controllerConsumerPressure(t, line, upstream, false);
+    require(! producerPaused(t, line, upstream), "returning to unlimited bandwidth left a stale hold");
+    controllerClose(t, line);
+    authTestControllerDestroy(t);
 }
 
 #if defined(AUTHENTICATION_SYNC_HAVE_PROXY)
@@ -305,6 +334,52 @@ static size_t controllerDatagramAllowance(tunnel_t *t, line_t *l, size_t *charge
     return count;
 }
 
+static void controllerSealedDatagram(tunnel_t *auth, bool upstream, bool held)
+{
+    /* Finish waits behind opposite input. Release a departed destination's
+     * turn before the next refill, even when pressure must be withdrawn. */
+    controllerTraceReset();
+    controllerPolicy(auth, 0, 0, 0);
+    controllerPolicy(auth, 100, 100, 0);
+    tunnel_t *a                                                         = authTestControllerCreate(auth);
+    ((usercontroller_tstate_t *) tunnelGetState(a))->fixed_payload_mode = kUserControllerPayloadDatagram;
+    line_t *first                                                       = authTestControllerOpen(a);
+    line_t *second                                                      = authTestControllerOpen(a);
+    if (held)
+        controllerConsumerPressure(a, first, upstream, true);
+    controllerSend(a, first, 11, 'x', upstream);
+    usercontroller_direction_t *output = &usercontrollerGetLineState(a, first)->directions[! upstream];
+    require(output->ticket && (held || output->shaper.timer), "datagram must retain an unspent turn");
+    (upstream ? tunnelHoldDownstreamInput : tunnelHoldUpstreamInput)(a, first);
+    controllerSend(a, first, 1, 'r', ! upstream);
+    tunnelCloseFrom(upstream ? a->next : a->prev, first);
+    require(lineCanStartWork(first, a) && tunnelReceiverPayloadPending(a, first, ! upstream) &&
+                ! producerPaused(a, first, upstream),
+            "datagram withdrawal crossed the parked Finish");
+    controllerSend(a, second, 10, 'b', upstream);
+    require(frames == 1 && frame_marks[0] == 'b' && ! output->ticket && ! output->shaper.timer &&
+                ! wloopDeferPending(&output->shaper.continuation),
+            "a departed datagram consumer kept the live line's fair turn");
+    (upstream ? tunnelReleaseDownstreamInput : tunnelReleaseUpstreamInput)(a, first);
+    const user_stat_t stats = controllerStats(auth);
+    require(! lineIsAlive(first) && ! first->aborting && frames == 2 && frame_marks[1] == 'r' &&
+                stats.traffic.u == delivered[0] && stats.traffic.d == delivered[1],
+            "datagram withdrawal lost the surviving reply or charged a drop");
+    twfReleaseObservedLine(first);
+    controllerClose(a, second);
+    authTestControllerDestroy(a);
+}
+
+static void controllerDatagramDuringHold(tunnel_t *t, line_t *line, bool upstream, uint8_t mark)
+{
+    // Both changes finish before the worker can run its pressure decision.
+    wloopEnterOperation();
+    controllerConsumerPressure(t, line, upstream, true);
+    controllerSend(t, line, 1, mark, upstream);
+    controllerConsumerPressure(t, line, upstream, false);
+    wloopLeaveOperation(getWorkerLoop(lineGetWID(line)));
+}
+
 static void controllerDatagramPressureCases(tunnel_t *auth, void (*advance)(unsigned))
 {
     for (unsigned direction = 0; direction < 2; ++direction)
@@ -320,13 +395,21 @@ static void controllerDatagramPressureCases(tunnel_t *auth, void (*advance)(unsi
         require(delivered[direction] == 100, "datagram initial burst");
         size_t       charge;
         const size_t allowance = controllerDatagramAllowance(a, first, &charge);
-        for (size_t i = 0; i < allowance; ++i)
+        for (size_t i = 0; i + 1 < allowance; ++i)
             controllerSend(a, first, 1, 'q', upstream);
-        controllerSend(a, first, 1, 'x', upstream);
+        // A final in-flight datagram fits. Its writer retry restores the ticket.
+        controllerDatagramDuringHold(a, first, upstream, 'q');
         usercontroller_lstate_t *ls = usercontrollerGetLineState(a, first);
+        require(trafficshaperPending(&ls->directions[direction].shaper) == allowance &&
+                    ls->directions[direction].shaper.timer && ! tunnelRetryPending(a, first, upstream),
+                "accepted datagram failed to return to its credit timer");
+        controllerSend(a, first, 1, 'x', upstream);
+        // With the queue full, a refused arrival in the same sequence
+        // must leave the accepted FIFO eligible to drain on its timer.
+        controllerDatagramDuringHold(a, first, upstream, 'x');
         require(lineIsAlive(first) && trafficshaperPending(&ls->directions[direction].shaper) == allowance &&
                     ls->budget.used.bytes == allowance && ls->budget.used.charge == allowance * charge &&
-                    ls->budget.limits.charge - ls->budget.used.charge < charge && pauses == 0 && resumes == 0,
+                    ls->budget.limits.charge - ls->budget.used.charge < charge && ! producerPaused(a, first, upstream),
                 "local datagram backlog must admit up to its bound without pausing the producer");
         user_stat_t stats = controllerStats(auth);
         require((upstream ? stats.traffic.u : stats.traffic.d) == 100, "retained or overflow datagram charged quota");
@@ -334,8 +417,9 @@ static void controllerDatagramPressureCases(tunnel_t *auth, void (*advance)(unsi
         advance(100);
         for (size_t i = 0; i < allowance; ++i)
             advance(0);
-        require(frames == allowance + 1 && delivered[direction] == allowance + 100 && pauses == 0 && resumes == 0,
-                "datagram drain lost accepted packets or emitted a local Resume");
+        require(frames == allowance + 1 && delivered[direction] == allowance + 100 &&
+                    ! producerPaused(a, first, upstream),
+                "datagram drain lost accepted packets or retained a producer hold");
         for (unsigned i = 1; i < frames; ++i)
             require(frame_lengths[i] == 1 && frame_marks[i] == 'q', "overflow changed the accepted datagram FIFO");
         require(trafficshaperPending(&ls->directions[direction].shaper) == 0 && ls->directions[direction].ticket == 0 &&
@@ -355,31 +439,43 @@ static void controllerDatagramPressureCases(tunnel_t *auth, void (*advance)(unsi
         first                                                               = authTestControllerOpen(a);
         line_t *second                                                      = authTestControllerOpen(b);
         controllerSend(a, first, 11, 'a', upstream);
+        ls                        = usercontrollerGetLineState(a, first);
+        traffic_shaper_t *pending = &ls->directions[direction].shaper;
+        require(tunnelNotifyPending(a, first, upstream, kNotifyPressure) && pending->timer,
+                "an eligible shared ticket missed a credit wait");
         controllerConsumerPressure(a, first, upstream, true);
+        require(! pending->timer && ! tunnelNotifyPending(a, first, upstream, kNotifyPressure) &&
+                    tunnelRetryPending(a, first, upstream),
+                "a held shared ticket kept its rate timer or lost its writer");
         controllerConsumerPressure(a, first, upstream, true);
         controllerSend(b, second, 10, 'b', upstream);
         advance(1000);
-        require(frames == 1 && frame_marks[0] == 'b' && delivered[direction] == 10 && pauses == 1 && resumes == 0,
-                "consumer Pause failed to gate datagrams, yield its fair turn, or forward producer pressure");
+        require(frames == 1 && frame_marks[0] == 'b' && delivered[direction] == 10 &&
+                    producerPaused(a, first, upstream),
+                "consumer pressure failed to gate datagrams, yield its fair turn, or forward producer pressure");
         ls = usercontrollerGetLineState(a, first);
         require(ls->directions[direction].shaper.timer == NULL &&
                     ! wloopDeferPending(&ls->directions[direction].shaper.continuation),
                 "externally paused datagrams must not poll for credit");
+        waitForProducer(a, first, upstream);
         check_resume_progress = true;
         controllerConsumerPressure(a, first, upstream, false);
-        require(! check_resume_progress && pauses == 1 && resumes == 1,
-                "consumer Resume must reach producer while datagrams remain queued");
+        require(! check_resume_progress && ! producerPaused(a, first, upstream),
+                "producer did not retry while datagrams remained queued");
         advance(0);
         advance(100);
         require(frames == 2 && frame_lengths[1] == 11 && frame_marks[1] == 'a' && delivered[direction] == 21 &&
-                    pauses == 1 && resumes == 1 && ls->directions[direction].ticket == 0,
+                    ! producerPaused(a, first, upstream) && ls->directions[direction].ticket == 0,
                 "resumed datagram did not drain whole and settle its final ticket without extra pressure");
         controllerClose(a, first);
         controllerClose(b, second);
         authTestControllerDestroy(a);
         authTestControllerDestroy(b);
 
-        /* Producer Resume can synchronously close after progress is arranged.
+        controllerSealedDatagram(auth, upstream, true);
+        controllerSealedDatagram(auth, upstream, false);
+
+        /* A producer retry can close while the shaper retains datagrams.
          * The queued packet is discarded without charging or a later callback. */
         controllerTraceReset();
         controllerPolicy(auth, 0, 0, 0);
@@ -390,16 +486,17 @@ static void controllerDatagramPressureCases(tunnel_t *auth, void (*advance)(unsi
         controllerSend(a, first, 11, 'c', upstream);
         controllerConsumerPressure(a, first, upstream, true);
         advance(1000);
+        waitForProducer(a, first, upstream);
         check_resume_progress = close_in_resume = true;
         controllerConsumerPressure(a, first, upstream, false);
-        require(! check_resume_progress && ! close_in_resume && ! lineIsAlive(first) && pauses == 1 && resumes == 1,
-                "datagram external Resume close reentry did not settle the line");
+        require(! check_resume_progress && ! close_in_resume && ! lineIsAlive(first),
+                "datagram consumer release close reentry did not settle the line");
         twfReleaseObservedLine(first);
         authTestControllerDestroy(a);
         advance(0);
         stats = controllerStats(auth);
         require(frames == 0 && stats.traffic.u == 0 && stats.traffic.d == 0,
-                "Resume-close delivered or charged discarded datagrams");
+                "closing on retry delivered or charged discarded datagrams");
     }
 }
 
@@ -433,7 +530,7 @@ static void controllerFinalDrain(tunnel_t *auth, void (*advance)(unsigned), bool
     tunnelCloseFrom(t->next, source);
     require(! lineIsAlive(source) && source->aborting == large && observed_finishes == ! large &&
                 delivered[1] == expected && frames == 1 && frame_marks[0] == 'a' &&
-                controllerStats(auth).traffic.d == expected && resumes == 0,
+                controllerStats(auth).traffic.d == expected,
             "downstream Finish must abort only if the quota-ending slice leaves required bytes");
     twfReleaseObservedLine(source);
     advance(1000);
@@ -508,8 +605,9 @@ static void retireReceiver(tunnel_t *receiver, line_t *line)
     tunnelCloseFrom(receiver, line);
 }
 
-static void submitPastRetiredReceiver(tunnel_t *producer, line_t *line)
+static void submitPastRetiredReceiver(tunnel_t *producer, line_t *line, sbuf_t *trigger)
 {
+    lineReuseBuffer(line, trigger);
     const bool upstream   = producer->prev == NULL;
     tunnel_t  *controller = upstream ? producer->next : producer->prev;
     tunnel_t  *receiver   = upstream ? controller->next : controller->prev;
@@ -536,15 +634,15 @@ static void controllerRetiredReceiver(tunnel_t *auth, bool upstream, bool in_ini
         line = controllerCreateLine(t);
         if (in_init)
             t->next->fnInitU = retireReceiver;
-        t->prev->fnPauseU = submitPastRetiredReceiver;
-        tunnelUpstreamPause(t->prev, line);
+        t->prev->fnPayloadU = submitPastRetiredReceiver;
+        tunnelUpstreamPayload(t->prev, line, bufferpoolGetSmallBuffer(lineGetBufferPool(line)));
     }
     else
     {
         line              = authTestControllerOpen(t);
-        t->next->fnPauseD = submitPastRetiredReceiver;
+        t->next->fnPayloadD = submitPastRetiredReceiver;
         t->next->fnFinishU = finished;
-        tunnelDownstreamPause(t->next, line);
+        tunnelDownstreamPayload(t->next, line, bufferpoolGetSmallBuffer(lineGetBufferPool(line)));
     }
     const uint64_t bytes = in_init ? 0 : 2;
     user_stat_t    stats = controllerStats(auth);
@@ -557,15 +655,30 @@ static void controllerRetiredReceiver(tunnel_t *auth, bool upstream, bool in_ini
     authTestControllerDestroy(t);
 }
 
-/* The first turn ends just after the controller submits to a receiver
- * with an older Pause. That Pause can retire it before delivery. */
+/* Queue empty payloads at the receiver to end the turn directly after
+ * submission. The last marker can retire the receiver before the grant. */
+static unsigned markers;
+static bool     retire_at_marker;
+
+static void receiveGrant(tunnel_t *receiver, line_t *line, sbuf_t *payload)
+{
+    if (sbufGetLength(payload))
+    {
+        consumed(receiver, line, payload);
+        return;
+    }
+    lineReuseBuffer(line, payload);
+    if (++markers == kTunnelDispatchQuantum && retire_at_marker)
+        retireReceiver(receiver, line);
+}
+
 static void queueControllerGrant(tunnel_t *owner, line_t *line)
 {
     tunnel_t *controller = owner->next;
     for (unsigned i = 1; i < kTunnelDispatchQuantum; ++i)
-        tunnelUpstreamResume(controller->next, line);
+        tunnelUpstreamPayload(controller->next, line, bufferpoolGetSmallBuffer(lineGetBufferPool(line)));
     controllerSend(controller, line, 3, 'q', true);
-    tunnelUpstreamPause(controller->next, line);
+    tunnelUpstreamPayload(controller->next, line, bufferpoolGetSmallBuffer(lineGetBufferPool(line)));
 }
 
 static void controllerDeferredGrant(tunnel_t *auth, void (*advance)(unsigned), bool retire, bool revoke)
@@ -576,12 +689,13 @@ static void controllerDeferredGrant(tunnel_t *auth, void (*advance)(unsigned), b
     tunnel_t *t     = authTestControllerCreate(auth);
     line_t   *line  = authTestControllerOpen(t);
     t->prev->fnEstD = queueControllerGrant;
-    if (retire)
-        t->next->fnPauseU = retireReceiver;
+    markers             = 0;
+    retire_at_marker    = retire;
+    t->next->fnPayloadU = receiveGrant;
     tunnelDownstreamEst(t->prev, line);
     TEST_EQUAL_UINT(
         TEST_FAILURE_EXIT, controllerStats(auth).traffic.u, 0, "FIFO admission spent quota before delivery");
-    require(lineRunnableEventCount(line) == 2 && resumes == kTunnelDispatchQuantum - 1 && lineCanStartWork(line, t) &&
+    require(lineRunnableEventCount(line) == 2 && markers == kTunnelDispatchQuantum - 1 && lineCanStartWork(line, t) &&
                 frames == 0,
             "controller closed or bypassed the older work before the grant");
     if (revoke)
@@ -617,7 +731,7 @@ typedef enum
 static void blockAfterPrefix(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     consumed(t, line, buf);
-    tunnelBlockDownstreamPayload(t, line);
+    tunnelHoldDownstreamInput(t, line);
 }
 
 static void controllerDeferredFinish(tunnel_t *auth, void (*advance)(unsigned), finish_outcome_t outcome)
@@ -630,8 +744,7 @@ static void controllerDeferredFinish(tunnel_t *auth, void (*advance)(unsigned), 
     controllerPolicy(auth, 1, 1, outcome == kFinishQuotaAtPrefix ? prefix : prefix + 4);
     tunnel_t *t    = authTestControllerCreate(auth);
     line_t   *line = authTestControllerOpen(t);
-    tunnelBlockDownstreamPayload(t->prev, line);
-    controllerConsumerPressure(t, line, false, true);
+    tunnelHoldDownstreamInput(t->prev, line);
     sbuf_t *buf = bufferpoolGetBestFit(lineGetBufferPool(line), kUserBandwidthStreamQuantum + 3, 0);
     memset(sbufAppendSpaceInPlace(buf, kUserBandwidthStreamQuantum), 'a', kUserBandwidthStreamQuantum);
     sbufAppendBytesInPlace(buf, "bbb", 3);
@@ -644,7 +757,7 @@ static void controllerDeferredFinish(tunnel_t *auth, void (*advance)(unsigned), 
     if (outcome == kFinishRevokeBetween)
     {
         t->prev->fnPayloadD = blockAfterPrefix;
-        tunnelUnblockDownstreamPayload(t->prev, line);
+        tunnelReleaseDownstreamInput(t->prev, line);
         require(frames == 1 && delivered[1] == prefix && lineQueuedPayloadCount(line, false) == 1 &&
                     ! lineRunnableEventCount(line) && ! owner_finishes,
                 "second final download grant crossed a renewed gate");
@@ -658,7 +771,7 @@ static void controllerDeferredFinish(tunnel_t *auth, void (*advance)(unsigned), 
     if (retire)
         tunnelCloseFrom(t->prev, line);
     else
-        tunnelUnblockDownstreamPayload(t->prev, line);
+        tunnelReleaseDownstreamInput(t->prev, line);
     advance(0);
     const unsigned expected = retire || outcome == kFinishRevokeBefore ? 0U : failed ? 1U : 2U;
     require(! lineIsAlive(line) && line->aborting == failed && owner_finishes == (outcome == kFinishAll) &&
@@ -725,29 +838,35 @@ static void controllerBlockedOutput(tunnel_t *auth, void (*advance)(unsigned), b
     tunnel_t *a = authTestControllerCreate(auth), *b = authTestControllerCreate(auth);
     line_t   *first = authTestControllerOpen(a), *second = authTestControllerOpen(b);
     if (upstream)
-        tunnelBlockUpstreamPayload(a->next, first);
+        tunnelHoldUpstreamInput(a->next, first);
     else
-        tunnelBlockDownstreamPayload(a->prev, first);
+        tunnelHoldDownstreamInput(a->prev, first);
     controllerSend(a, first, 11, 'a', upstream);
     advance(0);
     usercontroller_lstate_t *ls     = usercontrollerGetLineState(a, first);
     traffic_shaper_t        *shaper = &ls->directions[! upstream].shaper;
-    require(! frames && pauses == 1 && ! resumes && ! shaper->timer && shaper->retained_cost.bytes == 11 &&
+    require(! frames && producerPaused(a, first, upstream) && ! shaper->timer && shaper->retained_cost.bytes == 11 &&
+                tunnelRetryPending(a, first, upstream) && tunnelInputHeld(a, first, upstream) &&
                 ! tunnelPayloadPending(first, upstream),
             "a blocked delivery consumed a grant or left the shaper polling");
+    // The consumer opens for input while keeping advisory pressure.
+    controllerConsumerPressure(a, first, upstream, true);
+    require(producerPaused(a, first, upstream) && ! shaper->timer && ! wloopDeferPending(&shaper->continuation) &&
+                tunnelRetryPending(a, first, upstream),
+            "opening the input gate stole the writer turn under pressure");
     controllerSend(b, second, 10, 'b', upstream);
     controllerSend(a, first, 10, 'r', ! upstream);
     advance(0);
-    require(frames == 2 && delivered[0] == 10 && delivered[1] == 10 && ! resumes,
+    require(frames == 2 && delivered[0] == 10 && delivered[1] == 10 && producerPaused(a, first, upstream),
             "a blocked shaper retained the user's fair turn or stopped the reverse direction");
     if (upstream)
-        tunnelUnblockUpstreamPayload(a->next, first);
+        tunnelReleaseUpstreamInput(a->next, first);
     else
-        tunnelUnblockDownstreamPayload(a->prev, first);
+        tunnelReleaseDownstreamInput(a->prev, first);
     advance(1000);
     advance(1000);
     user_stat_t stats = controllerStats(auth);
-    require(delivered[! upstream] == 21 && delivered[upstream] == 10 && pauses == 1 && resumes == 1 &&
+    require(delivered[! upstream] == 21 && delivered[upstream] == 10 && ! producerPaused(a, first, upstream) &&
                 stats.traffic.u == delivered[0] && stats.traffic.d == delivered[1] && ! ls->budget.used.charge,
             "a resumed grant lost delivery, accounting or producer release");
     controllerClose(a, first);
@@ -768,11 +887,11 @@ static void controllerSealedReply(tunnel_t *auth, void (*advance)(unsigned), boo
     tunnel_t                   *consumer = upstream ? t->next : t->prev;
     usercontroller_direction_t *reply    = &usercontrollerGetLineState(t, line)->directions[upstream];
     controllerSend(t, line, 1, 'X', ! upstream); // Spend the one-byte reply burst.
-    (upstream ? tunnelBlockUpstreamPayload : tunnelBlockDownstreamPayload)(consumer, line);
-    controllerConsumerPressure(t, line, upstream, true);
+    (upstream ? tunnelHoldUpstreamInput : tunnelHoldDownstreamInput)(consumer, line);
     controllerSend(t, line, 1, 'A', upstream);
     controllerSend(t, line, 1, 'B', upstream);
-    require(delivered[upstream] == 1 && pauses == 1 && tunnelReceiverPayloadPending(t, line, upstream),
+    require(delivered[upstream] == 1 && producerPaused(t, line, upstream) &&
+                tunnelReceiverPayloadPending(t, line, upstream),
             "expected one delivered reply and a parked second write");
 
     // The consumer cannot resume the upload while its reply producer is paused.
@@ -782,7 +901,8 @@ static void controllerSealedReply(tunnel_t *auth, void (*advance)(unsigned), boo
         controllerSend(t, line, 1, 'r', ! upstream); // Another in-flight reply parks in WW.
         require(reply->ticket && reply->shaper.timer &&
                     reply->shaper.timer->next_timeout > getHRTimeUs() + close_ms * 1000U &&
-                    tunnelReceiverPayloadPending(t, line, ! upstream) && pauses == 2 && ! resumes,
+                    tunnelReceiverPayloadPending(t, line, ! upstream) && producerPaused(t, line, upstream) &&
+                    producerPaused(t, line, ! upstream),
                 "expected a live reply waiting for credit beyond the close deadline");
     }
     const uint32_t timeout       = GSTATE.line_close_timeout_ms;
@@ -793,19 +913,18 @@ static void controllerSealedReply(tunnel_t *auth, void (*advance)(unsigned), boo
         controllerSend(t, line, 4096, 'R', ! upstream);
     advance(0);
     require(lineCanStartWork(line, t) && ! reply->ticket && ! reply->shaper.retained_cost.charge &&
-                ! reply->shaper.timer && ! tunnelReceiverPayloadPending(t, line, ! upstream) && pauses == 1U + held &&
-                resumes == held,
+                ! reply->shaper.timer && ! tunnelReceiverPayloadPending(t, line, ! upstream) &&
+                ! producerPaused(t, line, ! upstream),
             "a sealed reply retained its ticket, queued input or producer hold");
     require(frames == 1 && ! owner_finishes && tunnelReceiverPayloadPending(t, line, upstream),
             "discarding the reply released the independent upload hold");
 
-    (upstream ? tunnelUnblockUpstreamPayload : tunnelUnblockDownstreamPayload)(consumer, line);
-    controllerConsumerPressure(t, line, upstream, false);
+    (upstream ? tunnelReleaseUpstreamInput : tunnelReleaseDownstreamInput)(consumer, line);
     advance(0);
     const user_stat_t stats = controllerStats(auth);
-    require(! lineIsAlive(line) && ! line->aborting && owner_finishes == 1 && resumes == held && frames == 3 &&
-                frame_marks[1] == 'A' && frame_marks[2] == 'B' && delivered[! upstream] == 2 &&
-                delivered[upstream] == 1 && stats.traffic.u == delivered[0] && stats.traffic.d == delivered[1],
+    require(! lineIsAlive(line) && ! line->aborting && owner_finishes == 1 && frames == 3 && frame_marks[1] == 'A' &&
+                frame_marks[2] == 'B' && delivered[! upstream] == 2 && delivered[upstream] == 1 &&
+                stats.traffic.u == delivered[0] && stats.traffic.d == delivered[1],
             "a stale reply was charged or prevented the ordered upload and Finish");
     authTestControllerCheckReleased(auth);
     twfReleaseObservedLine(line);
@@ -821,10 +940,8 @@ static void controllerCancelSharedGrant(tunnel_t *auth, bool upstream)
     line_t                          *first = authTestControllerOpen(t), *second = authTestControllerOpen(t);
     const user_handle_t              user = {.generation = authenticationclientUsersGeneration(auth), .user_id = 42};
     const user_bandwidth_direction_t flow = upstream ? kUserBandwidthUpload : kUserBandwidthDownload;
-    if (upstream)
-        tunnelBlockUpstreamPayload(t->next, first);
-    else
-        tunnelBlockDownstreamPayload(t->prev, first);
+    twf_payload_gate_t               gate = {0};
+    twfParkPayload(&gate, upstream ? t->next : t->prev, first, upstream);
     controllerSend(t, first, 4, 'x', upstream);
     controllerSend(t, second, 6, 'y', upstream);
     controllerSend(t, first, 10, 'r', ! upstream);
@@ -917,6 +1034,9 @@ static void controllerDeferredStop(tunnel_t *auth)
     tunnel_t *t     = authTestControllerCreate(auth);
     line_t   *line  = authTestControllerOpen(t);
     t->prev->fnEstD = queueControllerGrant;
+    markers             = 0;
+    retire_at_marker    = false;
+    t->next->fnPayloadU = receiveGrant;
     tunnelDownstreamEst(t->prev, line);
     require(lineRunnableEventCount(line) == 2 && frames == 0, "missing grant at Stop");
     worker_t *worker = getCurrentWorker();
@@ -967,16 +1087,17 @@ static void controllerLargeSharedQueue(tunnel_t *auth, void (*advance)(unsigned)
         tunnelNextUpstreamPayload(controller->prev, line, buf);
     }
     usercontroller_lstate_t *ls = usercontrollerGetLineState(controller, line);
-    require(! delivered[0] && pauses == 1 && ! resumes && ls->budget.used.bytes == kUserBandwidthStreamQuantum &&
+    require(! delivered[0] && producerPaused(controller, line, true) &&
+                ls->budget.used.bytes == kUserBandwidthStreamQuantum &&
                 lineQueuedCost(line, true).bytes == (64U << 20) && ! lineRunnableEventCount(line),
             "large replay exhausted private storage instead of gating the controller");
-    for (unsigned turn = 0; ! resumes; ++turn)
+    for (unsigned turn = 0; producerPaused(controller, line, true); ++turn)
     {
         require(turn < 512 && lineIsAlive(line), "large queue stalled or closed");
         advance(10);
     }
     require(delivered[0] == (64U << 20) + kUserBandwidthStreamQuantum &&
-                controllerStats(auth).traffic.u == delivered[0] && pauses == 1 && resumes == 1 &&
+                controllerStats(auth).traffic.u == delivered[0] && ! producerPaused(controller, line, true) &&
                 ! ls->budget.used.charge && ! lineQueuedCost(line, true).charge,
             "large queue release lost data, leaked charge or double counted grants");
     controllerClose(controller, line);
@@ -990,6 +1111,7 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     {
         controllerSealedReply(auth, advance, up, true);
         controllerSealedReply(auth, advance, up, false);
+        controllerRelayPressure(auth, up);
     }
     controllerLargeSharedQueue(auth, advance);
     controllerBlockedOutput(auth, advance, true);
@@ -1033,8 +1155,8 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     authTestControllerDestroy(a);
     authTestControllerDestroy(b);
 
-    /* Consumer Pause removes fair-turn eligibility while retaining costs.
-     * Resume arranges its future drain before any reentrant producer callback. */
+    /* Consumer pressure removes fair-turn eligibility while retaining costs.
+     * The producer can close from its retry after the last write. */
     controllerTraceReset();
     controllerPolicy(auth, 100, 100, 0);
     advance(1000);
@@ -1047,16 +1169,17 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     require(delivered[0] == 0 && controllerStats(auth).traffic.u == 0, "paused consumer received/charged queued bytes");
     controllerConsumerPressure(a, first, true, false);
     advance(0);
-    require(delivered[0] == 10 && pauses == 1 && resumes == 0, "local and external pressure were not combined");
+    require(delivered[0] == 10 && producerPaused(a, first, true), "local and external pressure were not combined");
+    waitForProducer(a, first, true);
     close_in_resume = true;
     advance(100);
     advance(0);
-    require(delivered[0] == 20 && ! lineIsAlive(first), "Resume reentry cleanup or drain progress");
+    require(delivered[0] == 20 && ! lineIsAlive(first), "producer retry missed cleanup or drain progress");
     twfReleaseObservedLine(first);
     authTestControllerDestroy(a);
 
-    /* The final delivery fills a dispatch turn. The scheduled empty
-     * queue release must observe the yet-undelivered Pause. */
+    /* The final delivery fills a dispatch turn. The source release
+     * must observe the current consumer state. */
     controllerTraceReset();
     controllerPolicy(auth, 100, 100, 0);
     advance(1000);
@@ -1064,15 +1187,15 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     first = authTestControllerOpen(a);
     controllerSend(a, first, 11, 't', true);
     advance(0);
-    require(delivered[0] == 10 && pauses == 1, "did not retain a final stream byte");
+    require(delivered[0] == 10 && producerPaused(a, first, true), "did not retain a final stream byte");
     pause_after_yield = true;
     advance(100);
     advance(0);
-    require(! pause_after_yield && delivered[0] == 11 && pauses == 1 && resumes == 0,
-            "early release overtook pending Pause");
+    require(! pause_after_yield && delivered[0] == 11 && producerPaused(a, first, true),
+            "early release ignored a renewed hold");
     controllerConsumerPressure(a, first, true, false);
     advance(0);
-    require(resumes == 1, "external release failed to settle empty local hold");
+    require(! producerPaused(a, first, true), "external release failed to settle empty local hold");
     controllerClose(a, first);
     authTestControllerDestroy(a);
 

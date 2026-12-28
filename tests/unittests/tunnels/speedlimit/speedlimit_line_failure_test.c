@@ -1,7 +1,7 @@
 /*
  * Covers: speedlimit line failure.
  * Cases: caseFirstUpstreamScheduleFails, caseFirstDownstreamScheduleFails,
- * caseRescheduleAfterPartialSliceFails, caseFinalResumeTickFails, caseResumeScheduleFails,
+ * caseRescheduleAfterPartialSliceFails, caseFinalWriteNeedsNoTimer, caseResumeScheduleFails,
  * caseFailureWithSharedCredit
  * CTest: waterwall.speedlimit_line_failure_unit
  */
@@ -12,15 +12,16 @@
  * per-line resource failure. SpeedLimit must recycle everything it owned, abort that line and run each
  * cleanup exactly once without an orderly Finish. Every other line must stay usable.
  *
- * The four initial/drain scheduling points and both Resume rearm paths are covered:
+ * Initial and partial schedules, final handoff and retry rearm are covered.
  *   1. the first upstream schedule, with every byte still in the queue;
  *   2. the first downstream schedule, same ownership state;
  *   3. a reschedule after a partial slice, with a detached send buffer in flight;
- *   4. the final local-resume tick, with the whole front buffer detached.
+ *   4. a final stream handoff when a new timer would be refused.
  */
 #include "SpeedLimit/interface.h"
 #include "SpeedLimit/structure.h"
 #include "fixtures/managed_lines.h"
+#include "tunnel_flow_advanced.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "loggers/network_logger.h"
@@ -281,7 +282,8 @@ static void caseRescheduleAfterPartialSliceFails(void)
     // The first schedule succeeds, so the payload is queued and the previous side is paused.
     timerInjectionReset(0);
     tunnelUpstreamPayload(fixture.speedlimit, l, makePayload(&fixture, kTestPayloadLength));
-    twfRequireEqualText(fixture.trace.seq, "Iu", "the queued payload did not pause the previous side");
+    twfRequireEqualText(fixture.trace.seq, "I", "queued payload reached the next side");
+    twfRequire(tunnelConsumerPaused(fixture.prev, l, true), "queued payload failed to pause its source");
 
     speedlimit_lstate_t *ls = lineGetState(l, fixture.speedlimit);
     twfRequire(ls->up.timer != NULL, "the first upstream drain timer was not armed");
@@ -294,7 +296,7 @@ static void caseRescheduleAfterPartialSliceFails(void)
     timerInjectionReset(1);
     trafficshaperTimerCallback(armed_timer);
 
-    twfRequireEqualText(fixture.trace.seq, "Iu", "an orderly Finish escaped after required bytes were lost");
+    twfRequireEqualText(fixture.trace.seq, "I", "an orderly Finish escaped after required bytes were lost");
     twfRequire(l->aborting, "missing Abort on drain refusal");
     twfRequireEqualU32(fixture.trace.next_payload, 0, "the detached slice was forwarded after the close decision");
     // one detached slice plus the remainder still sitting in the queue
@@ -314,9 +316,9 @@ static void caseRescheduleAfterPartialSliceFails(void)
     fixtureTeardown(&fixture);
 }
 
-static void caseFinalResumeTickFails(void)
+static void caseFinalWriteNeedsNoTimer(void)
 {
-    twfSetCase("final local-resume tick fails");
+    twfSetCase("a final stream write and release need no follow-up timer");
 
     speedlimit_fixture_t fixture;
     fixtureSetup(&fixture);
@@ -331,24 +333,26 @@ static void caseFinalResumeTickFails(void)
 
     timerInjectionReset(0);
     tunnelUpstreamPayload(fixture.speedlimit, l, makePayload(&fixture, kTestSmallPayloadSize));
-    twfRequireEqualText(fixture.trace.seq, "Iu", "the queued payload did not pause the previous side");
+    twfRequireEqualText(fixture.trace.seq, "I", "queued payload reached the next side");
+    twfRequire(tunnelConsumerPaused(fixture.prev, l, true), "queued payload failed to pause its source");
 
     speedlimit_lstate_t *ls          = lineGetState(l, fixture.speedlimit);
     wtimer_t            *armed_timer = ls->up.timer;
     twfRequire(armed_timer != NULL, "the first upstream drain timer was not armed");
 
-    // Exactly enough tokens to drain the queue completely, so the only remaining work is the local-resume tick.
+    // A final slice with no rate work left must not depend on a timer.
     grantLineTokens(&fixture, l, kTestSmallPayloadSize);
     timerInjectionReset(1);
     trafficshaperTimerCallback(armed_timer);
 
-    twfRequireEqualText(fixture.trace.seq, "Iu", "an orderly Finish escaped after required bytes were lost");
-    twfRequire(l->aborting, "missing Abort on drain refusal");
-    twfRequireEqualU32(fixture.trace.next_payload, 0, "the detached buffer was forwarded after the close decision");
-    twfRequireEqualU32(
-        twfRecycleCount() - recycled_start, 1, "the detached front buffer was not recycled exactly once");
-    twfRequireLineStateZeroed(l, fixture.speedlimit, "the failing line state was not zeroed");
-    twfRequire(! lineIsAlive(l) && twfLineRefCount(l) == 1, "failed line retained a participant or reference");
+    twfRequire(g_timer_calls == 0 && ! ls->up.timer && lineCanStartWork(l, fixture.speedlimit),
+               "final stream write attempted an unnecessary timer");
+    twfRequireEqualText(fixture.trace.seq, "IP", "missing completed write");
+    twfRequire(! tunnelConsumerPaused(fixture.prev, l, true), "a completed write did not release its source");
+    twfRequireEqualU32(twfRecycleCount() - recycled_start, 1, "the transferred front buffer was not recycled once");
+    tunnelCloseFrom(fixture.prev, l);
+    twfRequireLineStateZeroed(l, fixture.speedlimit, "completed line state was not zeroed");
+    twfRequire(! lineIsAlive(l) && twfLineRefCount(l) == 1, "completed line retained a participant or reference");
 
     g_last_timer = armed_timer;
     releaseOrphanedTimer();
@@ -361,7 +365,7 @@ static void caseFinalResumeTickFails(void)
 
 static void caseResumeScheduleFails(bool upstream)
 {
-    twfSetCase("consumer Resume cannot arm queued drain");
+    twfSetCase("consumer release cannot arm queued drain");
     speedlimit_fixture_t fixture;
     fixtureSetup(&fixture);
     line_t *l = twfObservedLine(fixture.prev);
@@ -375,23 +379,16 @@ static void caseResumeScheduleFails(bool upstream)
         tunnelDownstreamPayload(fixture.speedlimit, l, makePayload(&fixture, 8));
     speedlimit_lstate_t *ls      = lineGetState(l, fixture.speedlimit);
     wtimer_t            *pending = upstream ? ls->up.timer : ls->down.timer;
-    if (upstream)
-        tunnelDownstreamPause(fixture.speedlimit, l);
-    else
-        tunnelUpstreamPause(fixture.speedlimit, l);
+    tunnelHoldPressure(upstream ? fixture.next : fixture.prev, l, upstream);
     trafficshaperTimerCallback(pending);
     releaseOrphanedTimer();
     twfRequire(fixture.trace.next_payload == 0 && fixture.trace.prev_payload == 0,
-               "paused drain sent payload before Resume failure");
+               "paused drain sent payload before retry failure");
     timerInjectionReset(1);
-    if (upstream)
-        tunnelDownstreamResume(fixture.speedlimit, l);
-    else
-        tunnelUpstreamResume(fixture.speedlimit, l);
-    twfRequireEqualText(fixture.trace.seq,
-                        upstream ? "Iu" : "IU",
-                        "Resume timer failure did not close both directions without releasing source");
-    twfRequireLineStateZeroed(l, fixture.speedlimit, "Resume timer failure retained queued state");
+    tunnelReleaseInput(upstream ? fixture.next : fixture.prev, l, upstream);
+    twfRequireEqualText(
+        fixture.trace.seq, "I", "retry timer failure did not close both directions without releasing source");
+    twfRequireLineStateZeroed(l, fixture.speedlimit, "retry timer failure retained queued state");
     requireSiblingLineStillWorks(&fixture);
     twfReleaseObservedLine(l);
     fixtureTeardown(&fixture);
@@ -437,7 +434,7 @@ static void caseFailureWithSharedCredit(void)
     tunnelNextUpstreamInit(fixture.prev, survivor);
     discard speedlimitPeekAvailableUnits(fixture.speedlimit, failed);
     settings->worker_buckets[0].tokens_units = 0;
-    tunnelPrevDownstreamPause(fixture.next, survivor);
+    tunnelHoldPressure(fixture.next, survivor, true);
     tunnelNextUpstreamPayload(fixture.prev, survivor, makePayload(&fixture, kTestSmallPayloadSize));
     tunnelPrevDownstreamPayload(fixture.next, failed, makePayload(&fixture, kTestSmallPayloadSize));
 
@@ -445,12 +442,12 @@ static void caseFailureWithSharedCredit(void)
     timerInjectionReset(1);
     tunnelNextUpstreamPayload(fixture.prev, failed, makePayload(&fixture, kTestPayloadLength));
     twfRequire(fixture.owner_cleanups == 1 && fixture.borrower_cleanups == 1, "missing forced cleanup");
-    twfRequireEqualText(fixture.trace.seq, "IIuU", "failure sent an unexpected payload or terminal callback");
+    twfRequireEqualText(fixture.trace.seq, "II", "failure sent an unexpected payload or terminal callback");
     twfRequire(! lineIsAlive(failed) && lineIsAlive(survivor), "failure closed the wrong set of lines");
     twfRequireEqualU32(twfRecycleCount() - recycled, 2, "failure did not release both of its queued buffers");
 
     tunnelCloseFrom(fixture.prev, survivor);
-    twfRequireEqualText(fixture.trace.seq, "IIuUPF", "the surviving line lost its paused output or Finish order");
+    twfRequireEqualText(fixture.trace.seq, "IIPF", "the surviving line lost its paused output or Finish order");
     twfRequireEqualU32(fixture.trace.next_payload_bytes, kTestSmallPayloadSize, "the surviving line lost queued bytes");
     twfReleaseObservedLine(failed);
     twfReleaseObservedLine(survivor);
@@ -543,23 +540,35 @@ static void casePacketPacingAndFailure(bool upstream)
     fixture.next->fnPayloadU = twfNextPayload;
     fixture.prev->fnPayloadD = twfPrevPayload;
     runPacketDrain(shaper);
-    twfRequire(! shaper->locally_paused, "successful packet delivery held its producer");
+    twfRequire(! shaper->packet_hold, "successful packet delivery held its producer");
 
     drainLineTokens(&fixture, line);
     /* Force ordinary queue admission refusal while one packet waits. */
     bufferbudgetInit(shaper->budget, (buffer_budget_cost_t) {8, kSpeedLimitMaxQueueCharge});
     send(t, line, makePayload(&fixture, 8));
     send(t, line, makePayload(&fixture, 1));
-    twfRequire(trafficshaperPending(shaper) == 1 && shaper->locally_paused, "refusal discarded admitted packets");
+    twfRequire(trafficshaperPending(shaper) == 1 && shaper->packet_hold, "refusal discarded admitted packets");
     reply(t, line, makePayload(&fixture, 3));
     timerInjectionReset(1);
     runPacketDrain(shaper);
-    twfRequire(trafficshaperPending(shaper) == 0 && ! shaper->locally_paused && trafficshaperPending(opposite) == 1 &&
+    twfRequire(trafficshaperPending(shaper) == 0 && ! shaper->packet_hold && trafficshaperPending(opposite) == 1 &&
                    lineIsAlive(line) && fixture.trace.prev_finish == 0 && fixture.trace.next_finish == 0,
                "timer refusal damaged the shared packet line, sibling direction or producer hold");
     grantLineTokens(&fixture, line, 4);
     send(t, line, makePayload(&fixture, 4));
     twfRequire(*sent == 12, "the packet direction did not recover after timer refusal");
+
+    // The packet role still needs an independent release turn, even
+    // with an exact grant. Refuse it after the whole packet is detached.
+    drainLineTokens(&fixture, line);
+    timerInjectionReset(0);
+    send(t, line, makePayload(&fixture, 4));
+    grantLineTokens(&fixture, line, 4);
+    timerInjectionReset(1);
+    runPacketDrain(shaper);
+    twfRequire(*sent == 12 && g_timer_calls == 1 && trafficshaperPending(shaper) == 0 && ! shaper->packet_hold &&
+                   trafficshaperPending(opposite) == 1 && lineIsAlive(line),
+               "a refused final packet timer leaked its candidate or damaged the other direction");
 
     speedlimitTunnelWorkerQuiesce(t, 0, wwLifecycleStartupRollback());
     speedlimitTunnelWorkerStop(t, 0, wwLifecycleStartupRollback());
@@ -601,7 +610,7 @@ int main(void)
     caseFirstUpstreamScheduleFails();
     caseFirstDownstreamScheduleFails();
     caseRescheduleAfterPartialSliceFails();
-    caseFinalResumeTickFails();
+    caseFinalWriteNeedsNoTimer();
     caseResumeScheduleFails(true);
     caseResumeScheduleFails(false);
     caseFailureWithSharedCredit();

@@ -8,6 +8,8 @@
 #include "SpeedLimit/structure.h"
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/payload_gate.h"
+#include "tunnel_flow_advanced.h"
 
 #include <pthread.h>
 
@@ -24,7 +26,6 @@ typedef struct credit_probe_s
     line_t            *line;
     sbuf_t            *input;
     sbuf_t            *output;
-    unsigned           pauses;
     unsigned           finishes;
 } credit_probe_t;
 
@@ -61,12 +62,6 @@ static void receiverFinish(tunnel_t *t, line_t *line)
     ++probe->finishes;
 }
 
-static void sourcePause(tunnel_t *t, line_t *line)
-{
-    discard t;
-    ++probeFor(line)->pauses;
-}
-
 static void submit(credit_probe_t *probe)
 {
     int rc = pthread_barrier_wait(probe->barrier);
@@ -98,7 +93,6 @@ static void caseConcurrentCredit(bool shared)
     twfRequire(owner != NULL && shaper != NULL && next != NULL, "credit fixture setup");
     tunnelBind(owner, shaper);
     tunnelBind(shaper, next);
-    owner->fnPauseD          = sourcePause;
     next->fnInitU            = receiverInit;
     next->fnPayloadU         = receiverPayload;
     next->fnFinishU          = receiverFinish;
@@ -134,8 +128,8 @@ static void caseConcurrentCredit(bool shared)
         speedlimit_lstate_t *ls      = lineGetState(probe->line, shaper);
         bool                 waiting = probe->output == NULL;
         direct += ! waiting;
-        twfRequire(probe->pauses == (unsigned) waiting && trafficshaperPending(&ls->up) == (size_t) waiting &&
-                       (ls->up.timer != NULL) == waiting,
+        twfRequire(tunnelConsumerPaused(owner, probe->line, true) == waiting &&
+                       trafficshaperPending(&ls->up) == (size_t) waiting && (ls->up.timer != NULL) == waiting,
                    "wrong local pressure or pending timer after grant");
         tunnelCloseFrom(owner, probe->line);
         twfRequire(probe->finishes == 1 && sbufGetLength(probe->output) == kBytes, "final handoff count or size");
@@ -208,7 +202,8 @@ static void caseQueuedCredit(bool shared)
     tunnelNextUpstreamInit(owner, first);
     tunnelNextUpstreamInit(owner, second);
     received[0] = received[1] = 0;
-    tunnelBlockUpstreamPayload(next, first);
+    twf_payload_gate_t gate   = {0};
+    twfParkPayload(&gate, next, first, true);
     tunnelNextUpstreamPayload(owner, first, payload(first, 4));
     tunnelNextUpstreamPayload(owner, second, payload(second, 8));
     tunnelPrevDownstreamPayload(next, first, payload(first, 4));

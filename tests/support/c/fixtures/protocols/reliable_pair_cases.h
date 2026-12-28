@@ -7,6 +7,7 @@
  * and timers_at_start. Teardown inspects every slot and the shared line pool. */
 #include "fixtures/managed_lines.h"
 #include "net/tunnel_dispatch.h"
+#include "net/tunnel_progress.h"
 #include "wloop_internal.h"
 
 static void caseIncompatibleOffers(void)
@@ -72,11 +73,11 @@ static void caseCarrierInitRefusal(void)
 static void releaseAndRevokeCarrier(void *userdata)
 {
     const bool *finish = userdata;
-    tunnelPrevDownstreamResume(active->wire, active->transport);
+    tunnelReleaseUpstreamInput(active->wire, active->transport);
     if (*finish)
         tunnelCloseFrom(active->wire, active->transport);
     else
-        tunnelPrevDownstreamPause(active->wire, active->transport);
+        tunnelHoldPressure(active->wire, active->transport, true);
     twfRequire(active->app_resumes == 0 && active->app_finishes == 0,
                "carrier feedback crossed into the application during the worker callback");
 }
@@ -87,7 +88,7 @@ static void caseCarrierResumeRevoked(void)
     for (unsigned ending = 0; ending < 2; ++ending)
     {
         openPair(&fixture, kDefaultSettings);
-        tunnelPrevDownstreamPause(fixture.wire, fixture.transport);
+        tunnelHoldPressure(fixture.wire, fixture.transport, true);
         twfRequire(fixture.app_pauses == 1, "carrier did not hold the application");
         bool             finish = ending != 0;
         wloop_deferred_t wake   = {0};
@@ -99,8 +100,13 @@ static void caseCarrierResumeRevoked(void)
                    "a transient carrier Resume escaped before the final hold or Finish");
         if (! finish)
         {
-            tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
-            twfRequire(fixture.app_resumes == 1, "stable carrier Resume was lost");
+            twfExerciseLinkedRelease(fixture.wire, fixture.transport, true);
+            twfRequire(fixture.app_resumes == 1 && ! tunnelConsumerPaused(fixture.source, fixture.app, true),
+                       "renewal during a linked release stranded the application producer");
+            tunnelHoldPressure(fixture.source, fixture.app, false);
+            twfRequire(fixture.wire_read_paused[0], "the application did not hold carrier reads");
+            twfExerciseLinkedRelease(fixture.source, fixture.app, false);
+            twfRequire(! fixture.wire_read_paused[0], "renewal during a linked release stranded carrier reads");
         }
         teardown();
     }
@@ -143,7 +149,7 @@ static void checkFinishBehindSendGate(reply_case_t scenario)
         fixture.hold_wire     = true;
         if (scenario != kNoReply)
             sendBytes(! side, 47);
-        (side ? tunnelPrevDownstreamPause : tunnelNextUpstreamPause)(owner, application);
+        tunnelHoldPressure(owner, application, side);
         parkFinalUpload(side);
         twfRequire(fixture.wire_read_paused[side], "fixture did not pause ACK reads");
 
@@ -152,7 +158,7 @@ static void checkFinishBehindSendGate(reply_case_t scenario)
         fixture.hold_wire = false;
         if (scenario == kReplyBeforeResume)
         {
-            (side ? tunnelPrevDownstreamResume : tunnelNextUpstreamResume)(owner, application);
+            (side ? tunnelReleaseUpstreamInput : tunnelReleaseDownstreamInput)(owner, application);
             twfRequire(pumpUntilWithin(transferDone, 3000), "a live reader lost its reply after Resume");
         }
         finishApplication(side);
@@ -204,21 +210,99 @@ static bool serviceParked(void)
     return tunnelPayloadPending(active->service_line, true) && ! tunnelDispatchHasRunnableEntries(active->service_line);
 }
 
+static bool finalServiceUploadReceived(void)
+{
+    return active->received[1] == active->sent[1];
+}
+
+static void deferServiceFinish(tunnel_t *service, line_t *line)
+{
+    serviceFinish(service, line);
+    tunnelDeferFinish(service, line);
+}
+
+static void completeServiceWrite(void *userdata)
+{
+    tunnelCompleteFinish(active->service, userdata);
+}
+
 static void caseParkedService(void)
 {
     static fixture_t fixture;
     openPair(&fixture, "{}");
-    tunnelBlockUpstreamPayload(fixture.service, fixture.service_line);
+    twfParkPayload(&fixture.write_gate, fixture.service, fixture.service_line, true);
     sendBytes(0, kChunk);
     twfRequire(pumpUntilWithin(serviceParked, 3000), "the service did not park a stream handoff");
     sendBytes(0, kChunk);
-    tunnelPrevDownstreamPause(fixture.service, fixture.service_line);
-    tunnelPrevDownstreamResume(fixture.service, fixture.service_line);
+    tunnelHoldPressure(fixture.service, fixture.service_line, true);
+    tunnelReleaseUpstreamInput(fixture.service, fixture.service_line);
     twfRequire(fixture.wire_pauses[1] == 1 && fixture.wire_resumes[1] == 0 && fixture.received[0] == 0,
                "service Resume reopened carrier reads before delivery");
-    tunnelUnblockUpstreamPayload(fixture.service, fixture.service_line);
+    twfReleasePayload(&fixture.write_gate);
     twfRequire(pumpUntilWithin(transferDone, 3000) && fixture.wire_resumes[1] == 1,
                "the blocked stream lost data or stranded carrier reads");
+    teardown();
+
+    // Read EOF seals the adapter while it still owes one write. A pending
+    // Resume or the withdrawal itself must reopen ACK ingress before that
+    // write drains, so the last service upload can reach the peer.
+    for (unsigned resumed = 0; resumed < 2; ++resumed)
+    {
+        openPair(&fixture, kDefaultSettings);
+        line_t        *line  = fixture.service_line;
+        tunnel_drain_t write = {0};
+        twfParkPayload(&fixture.write_gate, fixture.service, line, true);
+        twfRequire(tunnelRetainDrain(fixture.service, line, &write), "could not retain service write");
+        sendBytes(0, 47);
+        twfRequire(pumpUntilWithin(serviceParked, 3000), "the service did not park a reply");
+        fixture.hold_wire = true;
+        tunnelHoldPressure(fixture.service, line, true);
+        if (resumed)
+        {
+            tunnelReleaseUpstreamInput(fixture.service, line);
+            sendBytes(1, 37); // The adapter write alone delays Finish.
+        }
+        else
+            parkFinalUpload(1);
+        twfRequire(fixture.wire_read_paused[1], "the live service lost its read hold");
+        tunnelCloseAfterInput(fixture.service, line, true);
+        twfRequire(fixture.wire_resumes[1] == 1 && ! fixture.wire_read_paused[1],
+                   "the departing service kept ACKs behind its earlier write");
+        fixture.hold_wire = false;
+        twfRequire(pumpUntilWithin(finalServiceUploadReceived, 3000) && serviceParked() && ! fixture.received[0],
+                   "the final upload stalled or the adapter lost its earlier write");
+        twfRequire(tunnelRunDrain(&write, twfReleaseSessionWrite, &fixture.write_gate),
+                   "the service lost its adapter write");
+        twfRequire(pumpUntilWithin(allFinished, 5000) && transferDone() && fixture.received_at_finish[0] == 47 &&
+                       fixture.service_finishes == 1 && fixture.app_finishes == 1 && fixture.wire_resumes[1] == 1,
+                   "the service lost an accepted write, skipped Finish or resumed twice");
+        teardown();
+    }
+
+    // The adapter has accepted the write. Only its private socket drain
+    // delays Finish, so neither direction has a pending Payload in WW.
+    openPair(&fixture, kDefaultSettings);
+    line_t        *line        = fixture.service_line;
+    tunnel_drain_t write       = {0};
+    fixture.service->fnFinishU = deferServiceFinish;
+    sendBytes(0, 47);
+    twfRequire(pumpUntilWithin(transferDone, 3000), "the service did not accept the reply");
+    twfRequire(tunnelRetainDrain(fixture.service, line, &write), "could not retain service drain");
+    tunnelHoldInput(fixture.service, line, true);
+    twfRequire(fixture.wire_read_paused[1], "the service did not pause carrier reads");
+    fixture.hold_wire = true;
+    sendBytes(1, 37);
+    tunnelCloseAfterInput(fixture.service, line, true);
+    twfRequire(tunnelFinishIsDeferred(fixture.service, line) && ! tunnelPayloadPending(line, true) &&
+                   ! tunnelPayloadPending(line, false),
+               "only the service socket drain should delay Finish");
+    twfRequire(tunnelRunDrain(&write, completeServiceWrite, line), "service lost its socket drain");
+    twfRequire(fixture.wire_resumes[1] == 1 && ! fixture.wire_read_paused[1],
+               "service EOF lost the carrier read hold before Finish released it");
+    fixture.hold_wire = false;
+    twfRequire(pumpUntilWithin(allFinished, 5000) && transferDone() && fixture.app_finishes == 1 &&
+                   fixture.service_finishes == 1 && fixture.wire_resumes[1] == 1,
+               "service drain lost the last upload or repeated Finish");
     teardown();
 }
 
@@ -235,14 +319,14 @@ static void caseTerminalHandoff(void)
     {
         const bool cancel = action == kCancel;
         openPair(&fixture, "{}");
-        tunnelBlockUpstreamPayload(fixture.service, fixture.service_line);
+        twfParkPayload(&fixture.write_gate, fixture.service, fixture.service_line, true);
         sendBytes(0, action == kAbortCarrier ? 251 : kChunk);
         twfRequire(pumpUntilWithin(serviceParked, 3000), "the service did not park a terminal handoff");
         if (action == kAbortCarrier)
         {
             /* The entire small message is already in WW. A later Pause
              * and carrier Abort must preserve this queued delivery. */
-            tunnelPrevDownstreamPause(fixture.service, fixture.service_line);
+            tunnelHoldPressure(fixture.service, fixture.service_line, true);
             twfRequire(fixture.wire_read_paused[1], "the service did not pause carrier reads");
             tunnelFailLine(fixture.wire, fixture.carrier);
         }
@@ -254,7 +338,7 @@ static void caseTerminalHandoff(void)
         if (cancel)
             tunnelFailLine(fixture.service, fixture.service_line);
         else
-            tunnelUnblockUpstreamPayload(fixture.service, fixture.service_line);
+            twfReleasePayload(&fixture.write_gate);
         twfRequire(! lineIsAlive(fixture.service_line) && fixture.service_line->aborting == cancel &&
                        fixture.service_finishes == 1U - cancel &&
                        (cancel ? ! fixture.received[0] : fixture.received[0] > 0) &&
@@ -277,11 +361,11 @@ static void caseParkedCarrier(void)
     for (unsigned finish = 0; finish < 2; ++finish)
     {
         openPair(&fixture, "{}");
-        tunnelBlockUpstreamPayload(fixture.wire, fixture.transport);
+        twfParkPayload(&fixture.write_gate, fixture.wire, fixture.transport, true);
         sendBytes(0, kChunk);
         twfRequire(pumpUntilWithin(wireParked, 3000), "the carrier did not park a datagram");
-        tunnelPrevDownstreamPause(fixture.wire, fixture.transport);
-        tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
+        tunnelHoldPressure(fixture.wire, fixture.transport, true);
+        tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
         twfRequire(fixture.app_pauses == 1 && fixture.app_resumes == 0 && fixture.received[0] == 0,
                    "carrier Resume overtook a parked datagram");
         if (finish)
@@ -292,7 +376,7 @@ static void caseParkedCarrier(void)
         }
         else
         {
-            tunnelUnblockUpstreamPayload(fixture.wire, fixture.transport);
+            twfReleasePayload(&fixture.write_gate);
             twfRequire(pumpUntilWithin(transferResumed, 3000), "unblocked native output stalled");
         }
         teardown();

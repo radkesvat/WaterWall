@@ -4,6 +4,7 @@
 
 #include "../../../Internals/session_output.h"
 #include "KcpCommon/session.h"
+#include "tunnel_progress.h"
 
 typedef struct kcpserver_carrier_s kcpserver_carrier_t;
 typedef struct kcpserver_session_s kcpserver_session_t;
@@ -42,9 +43,7 @@ struct kcpserver_session_s
     kcpserver_session_t   *prev;
     kcp_session_t         *engine;
     line_t                *service; // Managed creator slot, detached before Finish callouts.
-    tunnel_feedback_wait_t resume_feedback;
     session_output_t       output;
-    bool                   service_paused; // Last combined pressure delivered to this service.
     bool                   carrier_read_held;
     bool                   service_est_delivered;
     kcp_settings_t         offered_settings;
@@ -70,7 +69,6 @@ struct kcpserver_carrier_s
     kcp_settings_t       offered_settings;
     bool                 pending;
     bool                 active;
-    bool                 transport_paused;
 };
 
 WW_EXPORT tunnel_t    *kcpserverTunnelCreate(node_t *node);
@@ -82,14 +80,11 @@ void                   kcpserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const
 void                   kcpserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void                   kcpserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void                   kcpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void                   kcpserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void                   kcpserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 void                   kcpserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void                   kcpserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void                   kcpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void                   kcpserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void                   kcpserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 bool                   kcpserverLinestateInitialize(kcpserver_lstate_t *ls, line_t *l, tunnel_t *t);
+void                   kcpserverProtocolProgress(tunnel_t *t, line_t *line);
 void                   kcpserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void                   kcpserverCarrierRetain(kcpserver_carrier_t *carrier);
 void                   kcpserverCarrierRelease(kcpserver_carrier_t *carrier);
@@ -103,7 +98,5 @@ bool kcpserverCarrierControl(kcpserver_carrier_t *carrier, uint8_t kind, const u
 bool kcpserverArmPending(kcpserver_carrier_t *carrier, uint64_t deadline);
 
 void kcpserverSetCarrierReadHold(kcpserver_session_t *session, bool held);
-void kcpserverRelayToCarrier(kcpserver_carrier_t *carrier, TunnelFlowRoutineEst callback);
 void kcpserverSessionPressure(void *user, bool paused);
 void kcpserverStartService(kcpserver_session_t *session);
-void kcpserverRelayToServices(kcpserver_carrier_t *carrier, bool paused);

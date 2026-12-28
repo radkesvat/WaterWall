@@ -75,17 +75,17 @@ void tunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
 }
 
 // Default upstream pause function
-void tunnelDefaultUpstreamPause(tunnel_t *self, line_t *line)
+void tunnelPacketDefaultUpstreamPause(tunnel_t *self, line_t *line)
 {
     assert(self->next != NULL || (! line->is_packet_line && lineNeighbor(line, self, true) != NULL));
-    tunnelNextUpstreamPause(self, line);
+    tunnelPacketNextUpstreamPause(self, line);
 }
 
 // Default upstream resume function
-void tunnelDefaultUpstreamResume(tunnel_t *self, line_t *line)
+void tunnelPacketDefaultUpstreamResume(tunnel_t *self, line_t *line)
 {
     assert(self->next != NULL || (! line->is_packet_line && lineNeighbor(line, self, true) != NULL));
-    tunnelNextUpstreamResume(self, line);
+    tunnelPacketNextUpstreamResume(self, line);
 }
 
 // The dispatcher reserves downstream Init for packet lines.
@@ -119,17 +119,17 @@ void tunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payloa
 }
 
 // Default downstream pause function
-void tunnelDefaultDownstreamPause(tunnel_t *self, line_t *line)
+void tunnelPacketDefaultDownstreamPause(tunnel_t *self, line_t *line)
 {
     assert(self->prev != NULL || line->selected_route != NULL);
-    tunnelPrevDownstreamPause(self, line);
+    tunnelPacketPrevDownstreamPause(self, line);
 }
 
 // Default downstream resume function
-void tunnelDefaultDownstreamResume(tunnel_t *self, line_t *line)
+void tunnelPacketDefaultDownstreamResume(tunnel_t *self, line_t *line)
 {
     assert(self->prev != NULL || line->selected_route != NULL);
-    tunnelPrevDownstreamResume(self, line);
+    tunnelPacketPrevDownstreamResume(self, line);
 }
 
 // Default function to prepare the tunnel
@@ -251,10 +251,10 @@ tunnel_t *tunnelCreate(node_t *node, size_t tstate_size, size_t lstate_size)
                               .fnEstD           = &tunnelDefaultDownstreamEst,
                               .fnFinishU        = &tunnelDefaultUpstreamFinish,
                               .fnFinishD        = &tunnelDefaultDownstreamFinish,
-                              .fnPauseU         = &tunnelDefaultUpstreamPause,
-                              .fnPauseD         = &tunnelDefaultDownstreamPause,
-                              .fnResumeU        = &tunnelDefaultUpstreamResume,
-                              .fnResumeD        = &tunnelDefaultDownstreamResume,
+                              .fnPacketPauseU   = &tunnelPacketDefaultUpstreamPause,
+                              .fnPacketPauseD   = &tunnelPacketDefaultDownstreamPause,
+                              .fnPacketResumeU  = &tunnelPacketDefaultUpstreamResume,
+                              .fnPacketResumeD  = &tunnelPacketDefaultDownstreamResume,
                               .onPrepare        = &tunnelDefaultOnPrepare,
                               .onStart          = &tunnelDefaultOnStart,
                               .onQuiesceRequest = &tunnelDefaultOnQuiesceRequest,

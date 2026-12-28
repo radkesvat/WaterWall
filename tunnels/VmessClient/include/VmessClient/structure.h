@@ -2,6 +2,7 @@
 #include "DomainResolver/interface.h"
 #include "ProxyClientCommon/first_payload_window.h"
 #include "VmessCommon/record_reader.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum vmessclient_protocol_e
@@ -86,10 +87,8 @@ typedef struct vmessclient_lstate_s
     vmessclient_phase_t         phase;
     address_context_t           target_addr;
     first_payload_window_t      first_payload;
-    bool                        request_sent, carrier_paused;
+    bool                        request_sent;
     bool                        response_complete;
-    tunnel_feedback_wait_t      input_ready;
-    tunnel_feedback_wait_t      due_wake;
     wloop_deferred_t            input_wake;
     bool                        stats_counted, reason_recorded;
     vmess_packet_addr_t         packet_target;

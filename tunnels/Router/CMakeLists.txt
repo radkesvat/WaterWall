@@ -28,9 +28,7 @@ add_library(Router STATIC
     instance/destroy.c
     instance/node.c
     upstream/init.c
-    upstream/pause.c
     upstream/payload.c
-    upstream/resume.c
 )
 
 target_include_directories(Router PRIVATE

@@ -3,6 +3,7 @@
 #include "HttpProxyClient/internal.h"
 #include "SpeedLimit/interface.h"
 #include "fixtures/protocols/adapter_feedback.h"
+#include "tunnel_progress.h"
 
 #define kLineStateSize   kLimiterLineSize
 #define kTunnelStateSize kLimiterTunnelSize
@@ -20,6 +21,7 @@ typedef struct
     bool              header, second_input, reblock;
     size_t            charged, length;
     traffic_shaper_t *private_suffix;
+    twf_payload_gate_t gate;
     char              body[kUserBandwidthStreamQuantum + 128];
 } upload_fixture_t;
 
@@ -40,7 +42,7 @@ void __wrap_httpproxyclientTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf
     if (upload.reblock)
     {
         upload.reblock = false;
-        tunnelBlockUpstreamPayload(t, line);
+        twfParkPayload(&upload.gate, t, line, true);
     }
     __real_httpproxyclientTunnelUpstreamPayload(t, line, buf);
 }
@@ -129,8 +131,8 @@ static void openUpload(tunnel_t *auth, bool limit)
     upload.transport  = tunnelCreate(NULL, 0, 0);
     require(upload.proxy != NULL && upload.source != NULL && upload.transport != NULL, "upload setup");
     upload.source->onLineCleanup = upload.controller->onLineCleanup = upload.proxy->onLineCleanup = uploadCleanup;
-    upload.source->fnPauseD = upload.source->fnResumeD = upload.source->fnEstD = initialized;
-    upload.transport->fnInitU = upload.transport->fnPauseU = upload.transport->fnResumeU = initialized;
+    upload.source->fnEstD                                                                         = initialized;
+    upload.transport->fnInitU                                                                     = initialized;
     upload.transport->fnPayloadU                                                         = uploadOutput;
     upload.transport->fnFinishU                                                          = uploadFinish;
     upload.transport->onLineCleanup                                                      = transportCleanup;
@@ -271,7 +273,7 @@ static void uploadBlockedGrants(tunnel_t *auth, void (*advance)(unsigned), bool 
 {
     controllerPolicy(auth, 0, 0, at_quota ? 3 : 32);
     openUpload(auth, false);
-    tunnelBlockUpstreamPayload(upload.proxy, upload.line);
+    twfParkPayload(&upload.gate, upload.proxy, upload.line, true);
     submitUpload("abc", 3);
     if (suffix)
         submitUpload("def", 3);
@@ -285,12 +287,12 @@ static void uploadBlockedGrants(tunnel_t *auth, void (*advance)(unsigned), bool 
         if (revoke_after)
         {
             upload.reblock = true;
-            tunnelUnblockUpstreamPayload(upload.proxy, upload.line);
+            twfReleasePayload(&upload.gate);
             require(upload.grants == 1 && lineQueuedPayloadCount(upload.line, true) == 1, "failed to split grants");
         }
         twf_adapter_yield_t pending;
         twfAdapterYieldStart(&pending, 1);
-        tunnelUnblockUpstreamPayload(upload.proxy, upload.line);
+        twfReleasePayload(&upload.gate);
         require(upload.grants == (unsigned) revoke_after && lineRunnableEventCount(upload.line),
                 "a grant bypassed a pending worker yield");
         revokeUpload(auth);
@@ -299,7 +301,7 @@ static void uploadBlockedGrants(tunnel_t *auth, void (*advance)(unsigned), bool 
         closeUpload(true, revoke_after ? 3 : 0, revoke_after, revoke_after ? "3\r\nabc\r\n" : "");
         return;
     }
-    tunnelUnblockUpstreamPayload(upload.proxy, upload.line);
+    twfReleasePayload(&upload.gate);
     if (suffix && at_quota)
         closeUpload(true, 3, 1, "3\r\nabc\r\n");
     else if (suffix)
@@ -359,14 +361,14 @@ void authTestControllerUploadCases(tunnel_t *auth, void (*advance)(unsigned))
         controllerPolicy(auth, 1, 0, 3);
         openUpload(auth, false);
         if (delayed)
-            tunnelBlockUpstreamPayload(upload.proxy, upload.line);
+            twfParkPayload(&upload.gate, upload.proxy, upload.line, true);
         submitUpload("abc", 3);
         require(! upload.grants, "upload escaped pacing before Finish");
         tunnelCloseFrom(upload.source, upload.line);
         if (delayed)
         {
             require(! upload.grants && upload.cleanup == 1, "grant was not retained across retirement");
-            tunnelUnblockUpstreamPayload(upload.proxy, upload.line);
+            twfReleasePayload(&upload.gate);
         }
         closeUpload(false, 3, 1, "3\r\nabc\r\n0\r\n\r\n");
     }

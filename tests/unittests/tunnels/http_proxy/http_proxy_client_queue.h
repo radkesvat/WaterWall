@@ -1,5 +1,5 @@
 /*
- * Covers: CONNECT upload and control admission under a shared 8 MiB WW budget.
+ * Covers: CONNECT upload and control admission with the Payload budget full.
  * Setup: Included by http_proxy_client_lifecycle_test.c using its connected endpoints.
  * CTest: Shared header; see the including suite for execution.
  */
@@ -7,11 +7,11 @@ typedef enum
 {
     kInlineReply,
     kOverflowPayload,
-    kOverflowFinish,
+    kQueuedFinish,
     kOverflowReply,
     kQueuedReply,
-    kOverflowPause,
-    kOverflowResume
+    kQueuedPause,
+    kQueuedResume
 } full_queue_case_t;
 
 static unsigned full_cleanups[3], full_aborts, other_uploads;
@@ -29,18 +29,30 @@ static void fullCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 static void fullReversal(tunnel_t *t, line_t *l)
 {
     if (full_resume)
-        tunnelNextUpstreamResume(t, l);
+        tunnelReleaseDownstreamInput(t, l);
     else
-        tunnelNextUpstreamPause(t, l);
-    require(! lineCanStartWork(l, t), "pressure reversal fit in a full queue");
+        tunnelHoldPressure(t, l, false);
+    require(lineCanStartWork(l, t) && lineRunnableEventCount(l) == 0 &&
+                lineQueuedCost(l, true).charge == kLinePayloadLimit,
+            "pressure reversal was refused or charged against parked uploads");
 }
 
 static void fullRead(void *userdata)
 {
     tunnelPrevDownstreamPayload(next, line, userdata);
     require(((hpc_lstate_t *) lineGetState(line, proxy))->accepted && writes == 1 &&
-                lineQueuedCost(line, true).charge == kLineQueueLimit && ! lineQueuedCost(line, false).charge,
+                lineQueuedCost(line, true).charge == kLinePayloadLimit && ! lineQueuedCost(line, false).charge,
             "eligible header-only reply consumed budget or replayed inside the read");
+}
+
+static void fullReadAndClose(void *userdata)
+{
+    fullRead(userdata);
+    const size_t uploads = lineQueuedPayloadCount(line, true);
+    tunnelCloseFrom(prev, line);
+    require(line->close_item && line->backlog_count == uploads + 1 &&
+                lineQueuedCost(line, true).charge == kLinePayloadLimit,
+            "Finish could not follow a full replay queue");
 }
 
 static void unrelatedInit(tunnel_t *t, line_t *l)
@@ -68,7 +80,7 @@ static void fullQueue(void)
     line_t         *other        = twfObservedLine(source);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(other), IP_PROTO_TCP);
     tunnelNextUpstreamInit(source, other);
-    for (unsigned which = kInlineReply; which <= kOverflowResume; ++which)
+    for (unsigned which = kInlineReply; which <= kQueuedResume; ++which)
     {
         openLine(connect_settings);
         prev->onLineCleanup = proxy->onLineCleanup = next->onLineCleanup = fullCleanup;
@@ -77,10 +89,11 @@ static void fullQueue(void)
         const tunnel_payload_delivery_t trace    = {.context = &count, .commit = commitUpload, .settle = settleUpload};
         static const char               header[] = "HTTP/1.1 200 OK\r\n\r\n";
         sbuf_t                         *reply    = input(header, sizeof(header) - 1);
-        const size_t                    reserved = which == kQueuedReply ? 2 : which == kOverflowReply ? 1 : 0;
-        const size_t                    records  = 2048 - reserved;
-        const size_t                    limit    = kLineQueueLimit - reserved * tunnelQueuedEventSize() -
-                             (which == kQueuedReply ? sbufGetQueueCharge(reply) : 0);
+        /* Reserve one complete data record only in the case where the
+         * queued 200 must fit. A parked Finish uses its own control space. */
+        const size_t records = 2048 - (which == kQueuedReply);
+        const size_t limit =
+            kLinePayloadLimit - (which == kQueuedReply ? tunnelQueuedEventSize() + sbufGetQueueCharge(reply) : 0);
         const size_t overhead  = sizeof(sbuf_t) + kSbufAllocationAlignment + 64;
         size_t       remaining = limit - records * (tunnelQueuedEventSize() + overhead);
         for (size_t i = 0; i < records; ++i)
@@ -98,37 +111,43 @@ static void fullQueue(void)
                 "parked uploads mischarged or runnable before acceptance");
         switch ((full_queue_case_t) which)
         {
-        case kInlineReply:
-            wloopInvokeNormalCallback(getWorkerLoop(0), fullRead, reply);
-            reply = NULL;
-            break;
         case kOverflowPayload:
             sendText(false, "x");
             break;
-        case kOverflowPause:
-        case kOverflowResume:
-            full_resume  = which == kOverflowResume;
-            prev->fnEstD = fullReversal;
-            tunnelPrevDownstreamEst(proxy, line);
+        case kQueuedPause:
+        case kQueuedResume:
+        case kInlineReply:
+        case kQueuedFinish:
+            if (which == kQueuedPause || which == kQueuedResume)
+            {
+                full_resume = which == kQueuedResume;
+                if (full_resume)
+                    tunnelHoldPressure(prev, line, false);
+                prev->fnEstD = fullReversal;
+                tunnelPrevDownstreamEst(proxy, line);
+                require(! lineRunnableEventCount(line) && ! tunnelConsumerPaused(next, line, false),
+                        "download pressure blocked the CONNECT reply");
+            }
+            wloopInvokeNormalCallback(getWorkerLoop(0), which == kQueuedFinish ? fullReadAndClose : fullRead, reply);
+            reply = NULL;
             break;
-        case kOverflowFinish:
         case kOverflowReply:
         case kQueuedReply:
             sourceClose();
-            if (reserved)
-            {
-                require(lineIsAlive(line) && line->close_item && ! lineRunnableEventCount(line) &&
-                            lineQueuedCost(line, true).charge == limit + tunnelQueuedEventSize(),
-                        "orderly Finish did not park behind blocked uploads");
-                tunnelPrevDownstreamPayload(next, line, reply);
-                reply = NULL;
-            }
+            require(lineIsAlive(line) && line->close_item && ! lineRunnableEventCount(line) &&
+                        line->backlog_count == records + 1 && lineQueuedCost(line, true).charge == limit,
+                    "orderly Finish did not park independently behind blocked uploads");
+            /* A parked Finish at the proxy forces the 200 to queue. */
+            require(tunnelSubmitPayload(next, line, false, reply, NULL, NULL) ==
+                        (which == kQueuedReply ? kTunnelPayloadQueued : kTunnelPayloadRefused),
+                    "queued 200 did not require a complete Payload reservation");
+            reply = NULL;
             break;
         }
         if (reply)
             lineReuseBuffer(line, reply);
         settleClient();
-        if (which == kInlineReply || which == kQueuedReply)
+        if (which != kOverflowPayload && which != kOverflowReply)
         {
             const char *body = strstr(sent, "\r\n\r\n");
             require(body && stringLength(body + 4) == records && count.delivered == records &&
@@ -136,7 +155,9 @@ static void fullQueue(void)
                     "upload replay lost a grant or byte");
             for (size_t i = 0; i < records; ++i)
                 require(body[4 + i] == (char) ('a' + i % 26), "upload replay reordered bytes");
-            if (which == kInlineReply)
+            require((lineIsAlive(line) ? tunnelConsumerPaused(next, line, false) : false) == (which == kQueuedPause),
+                    "saved download pressure was lost or replayed twice");
+            if (which == kInlineReply || which == kQueuedPause || which == kQueuedResume)
                 sourceClose();
             require(! lineIsAlive(line) && ! full_aborts && finishes == 1 && ! previous_finishes,
                     "clean replay did not end in a single ordered Finish");
@@ -166,29 +187,28 @@ static void connectReadPressure(void)
     {
         openLine(connect_settings);
         sendText(false, "upload");
-        tunnelBlockDownstreamPayload(prev, line);
-        tunnelNextUpstreamPause(prev, line);
-        require(! pauses[1] && ! tunnelInputBlocked(proxy, line, false), "saved Pause blocked CONNECT reads");
+        tunnelHoldDownstreamInput(prev, line);
+        require(! tunnelConsumerPaused(next, line, false) && ! tunnelInputHeld(proxy, line, false),
+                "saved Pause blocked CONNECT reads");
         if (outcome == 1)
         {
-            tunnelUnblockDownstreamPayload(prev, line);
-            tunnelNextUpstreamResume(prev, line);
+            tunnelReleaseDownstreamInput(prev, line);
         }
         if (outcome == 2)
             sourceClose();
         sendText(true, "HTTP/1.1 200 OK\r\n\r\nbanner");
-        require(writes == 2 && strstr(sent, "\r\n\r\nupload") && pauses[1] == (outcome == 0) && ! resumes[1],
+        require(writes == 2 && strstr(sent, "\r\n\r\nupload") &&
+                    tunnelConsumerPaused(next, line, false) == (outcome == 0),
                 "CONNECT lost uploads or applied obsolete read pressure");
         if (! outcome)
         {
             require(! received_length && tunnelReceiverPayloadPending(prev, line, false),
                     "coalesced banner bypassed the downstream gate");
-            tunnelUnblockDownstreamPayload(prev, line);
-            tunnelNextUpstreamResume(prev, line);
+            tunnelReleaseDownstreamInput(prev, line);
             settleClient();
-            require(resumes[1] == 1, "download producer did not restart");
+            require(! tunnelConsumerPaused(next, line, false), "download producer did not restart");
         }
-        require(outcome == 2 ? ! lineIsAlive(line) && ! received_length && ! resumes[0] && finishes == 1
+        require(outcome == 2 ? ! lineIsAlive(line) && ! received_length && finishes == 1
                              : ! stringCompare(received, "banner"),
                 "banner lost, repeated or delivered to a closed source");
         closeLine();

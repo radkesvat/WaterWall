@@ -193,7 +193,7 @@ Byte-pressure watermarks exclude only the header and body bytes already copied
 into the current incomplete frame: `input_bytes - (header_size + frame_used)`.
 Those bytes still count toward the hard input limit. Queued complete requests,
 raw backlog and fragment/entry limits continue to exert pressure. Bounded parser
-continuations Resume the source when only incomplete input remains, so a permitted
+continuations release the input hold when only incomplete input remains, so a permitted
 large request can finish even when its size exceeds the high watermark.
 
 When older requests leave too little room for the next frame, APIServer

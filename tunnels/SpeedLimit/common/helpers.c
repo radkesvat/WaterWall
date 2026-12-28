@@ -199,26 +199,6 @@ static void speedlimitForward(void *context, sbuf_t *buffer)
     speedlimitForwardGranted(state->tunnel, state->line, direction->upstream, buffer);
 }
 
-static void speedlimitPressure(void *context, bool paused)
-{
-    speedlimit_direction_t *direction = context;
-    speedlimit_lstate_t    *state     = direction->state;
-    if (direction->upstream)
-    {
-        if (paused)
-            tunnelPrevDownstreamPause(state->tunnel, state->line);
-        else
-            tunnelPrevDownstreamResume(state->tunnel, state->line);
-    }
-    else
-    {
-        if (paused)
-            tunnelNextUpstreamPause(state->tunnel, state->line);
-        else
-            tunnelNextUpstreamResume(state->tunnel, state->line);
-    }
-}
-
 static void speedlimitClose(void *context)
 {
     speedlimit_direction_t *direction = context;
@@ -231,20 +211,22 @@ static void speedlimitClose(void *context)
 
     /* A refused timer cannot drain this FIFO. Keep the shared worker line and the opposite direction live. */
     traffic_shaper_t *shaper         = direction->upstream ? &state->up : &state->down;
-    const bool        external_hold  = shaper->externally_paused;
-    const bool        release_source = shaper->locally_paused && ! external_hold;
+    const bool        external_hold  = shaper->explicit_pause;
+    const bool        release_source = shaper->packet_hold && ! external_hold;
     trafficshaperDestroy(shaper);
     speedlimitInitShaper(direction);
-    shaper->externally_paused = external_hold;
+    shaper->explicit_pause = external_hold;
     if (release_source)
-        speedlimitPressure(direction, false);
+    {
+        if (direction->upstream)
+            tunnelPacketPrevDownstreamResume(state->tunnel, state->line);
+        else
+            tunnelPacketNextUpstreamResume(state->tunnel, state->line);
+    }
 }
 
-const traffic_shaper_ops_t speedlimitShaperOps = {.preview  = speedlimitPreview,
-                                                  .commit   = speedlimitCommit,
-                                                  .forward  = speedlimitForward,
-                                                  .pressure = speedlimitPressure,
-                                                  .close    = speedlimitClose};
+const traffic_shaper_ops_t speedlimitShaperOps = {
+    .preview = speedlimitPreview, .commit = speedlimitCommit, .forward = speedlimitForward, .close = speedlimitClose};
 
 void speedlimitLogDrop(tunnel_t *t, line_t *line, size_t bytes, bool upstream)
 {

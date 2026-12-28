@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_progress.h"
 
 static uint32_t packetgeneratorMix32(uint32_t value)
 {

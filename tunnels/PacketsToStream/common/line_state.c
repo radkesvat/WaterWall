@@ -17,7 +17,6 @@ void packetstostreamLinestateDestroy(packetstostream_lstate_t *ls)
 {
     if (wloopDeferPending(&ls->recreate_retry))
         discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->recreate_retry);
-    tunnelCancelFeedback(&ls->resume_feedback);
     if (ls->read_stream.pool != NULL)
     {
         ipv4streamInputDestroy(&ls->read_input);

@@ -111,7 +111,8 @@ static void liveWritePart(void *context)
     tunnel_t                      *t    = context;
     authenticationclient_tstate_t *ts   = tunnelGetState(t);
     authenticationclient_live_t   *live = &ts->live;
-    if (! live->pending || ! authenticationclientAdmitControlWork(t) || ! liveMayWrite(ts))
+    if (! live->pending || ! authenticationclientAdmitControlWork(t) || ! liveMayWrite(ts) ||
+        ! authenticationclientCanProduce(t))
         return;
     if (authenticationclientLocalTimeMS() >= live->next_ms)
     {

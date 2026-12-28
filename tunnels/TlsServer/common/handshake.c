@@ -87,7 +87,9 @@ enum tlsserver_handshake_result_e tlsserverPerformHandshake(tunnel_t *t, line_t 
         return kTlsServerHandshakeFatal;
     }
 
-    if (! tlsserverFlushSslOutput(t, l, ls, false))
+    /* A reversed flight can exhaust the line queue. Abort bars opening
+     * the service even while this handshake frame still owns its state. */
+    if (! tlsserverFlushSslOutput(t, l, ls, false) || ! lineCanStartWork(l, t))
     {
         LOGW("TlsServer: TLS handshake failed while flushing handshake output");
         return kTlsServerHandshakeFatal;

@@ -3,14 +3,15 @@
  * Setup: Existing worker/line and buffer-ledger fixture; the previous mock owns
  * the normal line, while the gate and next mock borrow it. An observation
  * reference permits assertions after the owner closes the line.
- * Cases: line ordering, nested input from Init/Pause/Payload, latest early pressure, repeated
+ * Cases: line ordering, nested input from Init and Payload, latest early pressure, repeated
  * open signals, direct open input, large and empty queued inputs, nullable first input,
- * and Init/Pause/Payload closing either local state or the whole line.
+ * and Init and Payload closing either local state or the whole line.
  * CTest: waterwall.next_init_gate_unit
  */
 #include "NextInitGate/next_init_gate.h"
 #include "fixtures/protocols/protocol_est_ordering_fixture.h"
 #include "tunnel_admission.h"
+#include "tunnel_flow_advanced.h"
 
 typedef struct gate_state_s
 {
@@ -20,7 +21,7 @@ typedef struct gate_state_s
 
 static char   trace[32];
 static size_t trace_length;
-static void (*pause_hook)(est_fixture_t *, line_t *);
+static void (*held_init)(est_fixture_t *, line_t *);
 
 static gate_state_t *gateState(est_fixture_t *f)
 {
@@ -73,26 +74,12 @@ static void gatePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelMakeTransparent(t, l);
 }
 
-static void gatePause(tunnel_t *t, line_t *l)
-{
-    gate_state_t *state = lineGetState(l, t);
-    if (nextinitgateSignal(&state->gate, true))
-        tunnelNextUpstreamPause(t, l);
-}
-
-static void gateResume(tunnel_t *t, line_t *l)
-{
-    gate_state_t *state = lineGetState(l, t);
-    if (nextinitgateSignal(&state->gate, false))
-        tunnelNextUpstreamResume(t, l);
-}
-
 static void signalGate(est_fixture_t *f, bool paused)
 {
     if (paused)
-        tunnelUpstreamPause(f->node, f->line);
+        tunnelHoldPressure(f->prev, f->line, false);
     else
-        tunnelUpstreamResume(f->node, f->line);
+        tunnelReleaseInput(f->prev, f->line, false);
 }
 
 static void submit(est_fixture_t *f, const char *bytes)
@@ -100,30 +87,17 @@ static void submit(est_fixture_t *f, const char *bytes)
     tunnelUpstreamPayload(f->node, f->line, estBytes(f->line, bytes, strlen(bytes)));
 }
 
-static void paused(tunnel_t *t, line_t *l)
-{
-    est_fixture_t *f = estContext(t);
-    twfRequire(f->init_count == 1, "Pause reached next before its Init");
-    twfRequire(! gateState(f)->gate.pause_latched, "pending Pause was not cleared before callback");
-    event('U');
-    if (pause_hook != NULL)
-        pause_hook(f, l);
-}
-
-static void resumed(tunnel_t *t, line_t *l)
-{
-    discard        l;
-    est_fixture_t *f = estContext(t);
-    twfRequire(f->init_count == 1, "Resume reached next before its Init");
-    twfRequire(! gateState(f)->gate.pause_latched, "Resume retained an obsolete early Pause");
-    event('R');
-}
-
 static void initialized(est_fixture_t *f, line_t *l)
 {
     twfRequire(gateState(f)->gate.opened, "startup not published before Init");
     twfRequire(twfLineRefCount(l) == 2, "startup took a redundant line reference");
     event('I');
+    if (tunnelConsumerPaused(f->next, l, false))
+    {
+        event('U');
+        if (held_init)
+            held_init(f, l);
+    }
 }
 
 static void payload(est_fixture_t *f, line_t *l)
@@ -139,18 +113,14 @@ static void setup(est_fixture_t *f)
     f->node->fnInitU    = gateInit;
     f->node->fnPayloadU = gatePayload;
     f->node->onLineCleanup = retire;
-    f->node->fnPauseU   = gatePause;
-    f->node->fnResumeU  = gateResume;
     tunnelNextUpstreamInit(f->prev, f->line);
     twfRequire(! gateState(f)->gate.opened, "new gate is not waiting for next Init");
     handoff_after_open = false;
     f->on_init         = initialized;
     f->on_up           = payload;
-    f->next->fnPauseU  = paused;
-    f->next->fnResumeU = resumed;
     trace_length       = 0;
     trace[0]           = '\0';
-    pause_hook         = NULL;
+    held_init          = NULL;
 }
 
 static void teardown(est_fixture_t *f)
@@ -177,7 +147,7 @@ static void nestedInit(est_fixture_t *f, line_t *l)
     submit(f, "B");
 }
 
-static void nestedPause(est_fixture_t *f, line_t *l)
+static void nestedHeldInit(est_fixture_t *f, line_t *l)
 {
     discard l;
     submit(f, "C");
@@ -198,22 +168,22 @@ static void testNestedOrder(void)
     setup(&f);
     f.on_init  = nestedInit;
     f.on_up    = nestedPayload;
-    pause_hook = nestedPause;
+    held_init  = nestedHeldInit;
     signalGate(&f, true);
     signalGate(&f, true);
     twfRequire(trace_length == 0, "waiting gate called its uninitialized next");
     openReady(&f, "A");
-    twfRequire(stringCompare(trace, "IUABCDE") == 0 && memoryCompare(f.up, "ABCDE", 5) == 0,
-               "nested Init/Pause/Payload input violated startup FIFO order");
+    twfRequire(stringCompare(trace, "IUACBDE") == 0 && memoryCompare(f.up, "ACBDE", 5) == 0,
+               "nested Init and Payload input violated startup FIFO order");
     f.on_up    = payload;
-    pause_hook = NULL;
+    held_init  = NULL;
     signalGate(&f, true);
     signalGate(&f, true);
     signalGate(&f, false);
     signalGate(&f, false);
+    twfRequire(! tunnelConsumerPaused(f.next, f.line, false), "release did not reach active branch");
     submit(&f, "F");
-    twfRequire(stringCompare(trace, "IUABCDEUURRF") == 0 && f.init_count == 1,
-               "open gate suppressed repeated signals or restarted next");
+    twfRequire(stringCompare(trace, "IUACBDEF") == 0 && f.init_count == 1, "open gate restarted next");
     teardown(&f);
 }
 
@@ -226,10 +196,6 @@ static void signalInInit(est_fixture_t *f, line_t *l)
 
 static void testLatestPressureAndNullFirst(void)
 {
-    next_init_gate_t gate = {0};
-    twfRequire(! nextinitgateSignal(&gate, true) && gate.pause_latched && ! nextinitgateSignal(&gate, false) &&
-                   ! gate.pause_latched,
-               "early Resume did not cancel Pause");
     for (unsigned scenario = 0; scenario < 4; ++scenario)
     {
         est_fixture_t f;
@@ -243,8 +209,11 @@ static void testLatestPressureAndNullFirst(void)
             pause_in_init = scenario == 2;
             f.on_init     = signalInInit;
         }
+        twfRequire(tunnelConsumerPaused(f.node, f.line, false) == (scenario != 0),
+                   "gate lost the latest delivered pressure level before Init");
         openReady(&f, scenario == 3 ? NULL : "A");
-        const char *expected[] = {"IA", "IUAR", "IUAU", "IU"};
+        const char *expected[] = {"IA", "IUA", "IUA", "IU"};
+        twfRequire(tunnelConsumerPaused(f.next, f.line, false) == (scenario >= 2), "Init lost final pressure level");
         twfRequire(stringCompare(trace, expected[scenario]) == 0, "startup replayed stale or duplicate pressure");
         teardown(&f);
     }
@@ -255,13 +224,13 @@ static void testWithdrawnPressure(void)
     est_fixture_t f;
     setup(&f);
     signalGate(&f, true);
-    tunnelBlockUpstreamPayload(f.node, f.line);
+    tunnelHoldUpstreamInput(f.node, f.line);
     submit(&f, "A");
     tunnelCloseFrom(f.prev, f.line);
-    twfRequire(! gateState(&f)->gate.pause_latched && ! f.init_count && ! f.up_finish_count,
+    twfRequire(! tunnelConsumerPaused(f.node, f.line, false) && ! f.init_count && ! f.up_finish_count,
                "withdrawal failed to clear saved pressure or opened the fresh slot");
     f.on_init = NULL;
-    tunnelUnblockUpstreamPayload(f.node, f.line);
+    tunnelReleaseUpstreamInput(f.node, f.line);
     twfRequire(stringCompare(trace, "A") == 0 && f.init_count == 1 && f.up_finish_count == 1 && ! lineIsAlive(f.line),
                "early Finish lost its original input or sent stale pressure");
     teardown(&f);
@@ -327,7 +296,7 @@ static void closeHere(est_fixture_t *f, unsigned point)
     if (close_owner)
         tunnelCloseFrom(f->next, f->line);
     else
-        tunnelUpstreamResume(f->node, f->line);
+        tunnelPrevDownstreamEst(f->next, f->line);
 }
 
 static void closingInit(est_fixture_t *f, line_t *l)
@@ -336,9 +305,9 @@ static void closingInit(est_fixture_t *f, line_t *l)
     closeHere(f, 0);
 }
 
-static void closingPause(est_fixture_t *f, line_t *l)
+static void closingHeldInit(est_fixture_t *f, line_t *l)
 {
-    nestedPause(f, l);
+    nestedHeldInit(f, l);
     closeHere(f, 1);
 }
 
@@ -366,9 +335,9 @@ static void testCallbackRetirement(void)
             handoff_after_open = mode == kReceiverCloseAndHandoff;
             f.on_init   = closingInit;
             f.on_up     = closingPayload;
-            pause_hook  = closingPause;
+            held_init          = closingHeldInit;
             signalGate(&f, true);
-            f.node->fnResumeU = handOff;
+            f.node->fnEstD = handOff;
             submit(&f, "A");
             // The fixture's independent observation reference permits these postconditions.
             twfRequire(lineIsAlive(f.line) == ! close_owner && twfLineRefCount(f.line) == (close_owner ? 1U : 2U),
@@ -376,13 +345,9 @@ static void testCallbackRetirement(void)
             twfRequire(f.down_finish_count == (unsigned) close_owner && f.up_finish_count == 0 &&
                            (close_owner || tunnelIsTransparentForLine(f.node, f.line)),
                        "lost Finish or handoff during the startup callback");
-            const char *expected[] = {"I", "IU", "IUA"};
-            /* In case 2 each body submits Resume. The first performs the
-             * handoff and the other two reach the forwarding default. */
+            const char *expected[] = {"IU", "IU", "IUA"};
             twfRequireEqualText(trace,
-                                close_owner  ? expected[point]
-                                : point == 2 ? "IUABCRR"
-                                             : "IUABC",
+                                close_owner ? expected[point] : "IUACB",
                                 "startup forwarded after retirement or lost a signal after handoff");
             twfRequire(f.up_len == (close_owner ? (point == 2 ? 1U : 0U) : 3U),
                        "startup called next after callback retirement");

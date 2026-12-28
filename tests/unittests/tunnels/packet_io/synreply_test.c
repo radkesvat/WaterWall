@@ -276,8 +276,8 @@ static void setupChain(const char *settings)
     fixture.prev->fnPayloadD = fixture.next->fnPayloadU = recordPayload;
     fixture.prev->fnInitD = fixture.next->fnInitU = recordInit;
     fixture.prev->fnEstD = fixture.next->fnEstU = recordEst;
-    fixture.prev->fnPauseD = fixture.next->fnPauseU = recordPause;
-    fixture.prev->fnResumeD = fixture.next->fnResumeU = recordResume;
+    fixture.prev->fnPacketPauseD = fixture.next->fnPacketPauseU = recordPause;
+    fixture.prev->fnPacketResumeD = fixture.next->fnPacketResumeU = recordResume;
     fixture.prev->fnFinishD = fixture.next->fnFinishU = recordFinish;
     tunnelBind(fixture.prev, fixture.synreply);
     tunnelBind(fixture.synreply, fixture.next);
@@ -638,13 +638,13 @@ static void checkLifecycle(void)
     tunnelPrevDownstreamEst(fixture.next, line);
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelNextUpstreamPause(fixture.prev, line);
-        tunnelPrevDownstreamPause(fixture.next, line);
+        tunnelPacketNextUpstreamPause(fixture.prev, line);
+        tunnelPacketPrevDownstreamPause(fixture.next, line);
     }
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelNextUpstreamResume(fixture.prev, line);
-        tunnelPrevDownstreamResume(fixture.next, line);
+        tunnelPacketNextUpstreamResume(fixture.prev, line);
+        tunnelPacketPrevDownstreamResume(fixture.next, line);
     }
     const event_t signals[] = {{kInit, true},
                                {kInit, false},

@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
 
@@ -49,5 +50,7 @@ void testerserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     /* LinestateDestroy also clears terminal scalar state.  A null stream pool
      * means there are no pooled buffers to recycle, not that this packet line
      * has no state left to settle. */
+    tunnelCancelNotify(t, packet_line, true, kNotifyDelivery);
+    tunnelCancelNotify(t, packet_line, false, kNotifyDelivery);
     testerserverLinestateDestroy(lineGetState(packet_line, t));
 }

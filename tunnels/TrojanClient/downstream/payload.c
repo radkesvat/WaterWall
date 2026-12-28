@@ -1,3 +1,4 @@
+#include "ProxyClientCommon/udp_progress.h"
 #include "internal.h"
 #include "loggers/network_logger.h"
 #include "tunnel_admission.h"
@@ -23,13 +24,6 @@ static void settleUdpInput(trojanclient_lstate_t *ls)
  * reverse Finish until the enclosing callback returns. */
 static void runInput(tunnel_t *t, line_t *l, trojanclient_lstate_t *ls);
 
-static void resumeInput(void *userdata)
-{
-    trojanclient_lstate_t *ls = userdata;
-    if (ls->application_line && lineCanStartWork(ls->application_line, ls->tunnel))
-        runInput(ls->tunnel, ls->line, ls);
-}
-
 static void continueInput(void *userdata)
 {
     trojanclient_lstate_t *ls = userdata;
@@ -40,7 +34,7 @@ static void continueInput(void *userdata)
         return;
     if (tunnelPayloadBatchShouldYield(application, false, kTrojanUdpBurst))
     {
-        if (! tunnelContinueProducer(t, l, application, false, kTrojanUdpBurst, &ls->input_ready, resumeInput, ls))
+        if (! tunnelNotifyCapacity(t, application, false, false, kTrojanUdpBurst))
             tunnelCloseFrom(t, l);
         return;
     }
@@ -117,10 +111,27 @@ void trojanclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelCloseFrom(t, l);
         return;
     }
-    if (wloopDeferPending(&ls->input_wake) || tunnelFeedbackPending(&ls->input_ready))
+    if (wloopDeferPending(&ls->input_wake) || proxyClientInputPending(t, l, ls->application_line))
     {
         settleUdpInput(ls);
         return;
     }
     runInput(t, l, ls);
+}
+
+void trojanclientProgress(tunnel_t *t, line_t *line)
+{
+    trojanclient_lstate_t *ls = lineGetState(line, t);
+    if (ls->carrier_line)
+    {
+        proxyClientApplicationProgress(t, line, ls->carrier_line);
+        return;
+    }
+    if (! ls->application_line)
+        return;
+    pairedPressureProgress(t, line, ls->application_line, true);
+    if (tunnelNotified(t, line, true, kNotifyPressure) && firstPayloadWindowIsDue(&ls->first_payload))
+        trojanclientSendIdleHeader(ls);
+    if (tunnelNotified(t, line, false, kNotifyTurn))
+        continueInput(ls);
 }

@@ -231,8 +231,8 @@ static void submitDownstreamBatch(tunnel_t *self, line_t *line)
 static void fixtureQueueBothDirections(junk_fixture_t *fixture)
 {
     tunnelNextUpstreamPayload(fixture->prev, fixture->line, fixturePayload(fixture->line));
-    fixture->junk->fnResumeD = submitDownstreamBatch;
-    tunnelPrevDownstreamResume(fixture->next, fixture->line);
+    fixture->junk->fnEstD = submitDownstreamBatch;
+    tunnelPrevDownstreamEst(fixture->next, fixture->line);
 
     twfRequireEqualU32(fixture->trace.next_payload, 2, "upstream junk and application payload did not publish");
     twfRequireEqualU32(fixture->trace.prev_payload, 1, "downstream immediate junk did not publish");

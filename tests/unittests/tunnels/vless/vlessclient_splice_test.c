@@ -5,10 +5,12 @@
  */
 #include "VlessClient/interface.h"
 #include "dns_strategy.h"
+#include "fixtures/protocols/flow_probe.h"
 #include "internal.h"
 #include "loggers/network_logger.h"
 #include "splice_buffer.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 #include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
@@ -131,21 +133,21 @@ static void performAction(unsigned boundary)
     if (action == 1 || action == 2)
     {
         f.paused_up = true;
-        tunnelDownstreamPause(f.t, f.carrier);
+        tunnelHoldPressure(f.next, f.carrier, true);
         if (action == 2)
         {
             f.paused_up = false;
-            tunnelDownstreamResume(f.t, f.carrier);
+            tunnelReleaseInput(f.next, f.carrier, true);
         }
     }
     if (action == 3 || action == 4)
     {
         f.paused_down = true;
-        tunnelUpstreamPause(f.t, f.application);
+        tunnelHoldPressure(f.prev, f.application, false);
         if (action == 4)
         {
             f.paused_down = false;
-            tunnelUpstreamResume(f.t, f.application);
+            tunnelReleaseInput(f.prev, f.application, false);
         }
     }
     if (action == 5)
@@ -263,8 +265,13 @@ enum
     kInitQueuedCarrier,
 };
 static const uint64_t first_payload_cached_us = UINT64_C(5000000000789);
+static void           paused(tunnel_t *t, line_t *l);
+static void           resumed(tunnel_t *t, line_t *l);
 static void nextInit(tunnel_t *t, line_t *l)
 {
+    static twf_flow_probe_t sink;
+    if (tunnelCanSend(t, l, false))
+        twfProbeFlow(&sink, t, l, false, paused, resumed);
     ++f.inits;
     if (l != f.application && f.carrier != l)
         lineRef(l);
@@ -375,10 +382,11 @@ static unsigned queued_before_init;
 /* A caller in an upstream frame queues reverse filler, then starts the
  * application. The new carrier must keep its prepared state until Init,
  * even when a close is already queued behind the first request. */
-static void queueCarrier(tunnel_t *owner, line_t *application)
+static void queueCarrier(tunnel_t *owner, line_t *application, sbuf_t *trigger)
 {
+    lineReuseBuffer(application, trigger);
     for (unsigned i = 0; i < queued_before_init; ++i)
-        tunnelDownstreamResume(owner, application);
+        tunnelDownstreamEst(owner, application);
     tunnelNextUpstreamInit(owner, application);
     vlessclient_lstate_t *app = lineGetState(application, f.t);
     f.carrier                 = app->carrier_line;
@@ -449,9 +457,7 @@ static void beginWithOptions(bool udp, const char *target, uint32_t pool_size, u
     f.next->fnInitU    = nextInit;
     f.prev->fnEstD     = established;
     f.prev->fnPayloadD = f.next->fnPayloadU = receive;
-    f.prev->fnPauseD = f.next->fnPauseU = paused;
-    f.prev->fnResumeD = f.next->fnResumeU = resumed;
-    f.boundary                            = 1;
+    f.boundary                              = 1;
     f.action                              = init_action;
     f.expect_init_refusal                 = admission != 0;
     if (admission != 0)
@@ -462,11 +468,14 @@ static void beginWithOptions(bool udp, const char *target, uint32_t pool_size, u
     f.init_time = wloopNowLoopRunTime(f.env.loop);
     if (init_action == kInitQueuedCarrier)
     {
-        f.prev->fnPauseU = queueCarrier;
-        tunnelUpstreamPause(f.prev, f.application);
+        f.prev->fnPayloadU = queueCarrier;
+        tunnelUpstreamPayload(f.prev, f.application, bufferpoolGetSmallBuffer(lineGetBufferPool(f.application)));
     }
     else
         tunnelNextUpstreamInit(f.prev, f.application);
+    static twf_flow_probe_t source;
+    twfProbeFlow(&source, f.prev, f.application, true, paused, resumed);
+
     if (udp && lineIsAlive(f.application))
         twfRequire(lineGetDestinationAddressContext(f.application)->proto_udp, "application context changed to TCP");
 }
@@ -616,21 +625,21 @@ static void testTcp(bool pipe)
     begin(false, "127.0.0.1", 65536, 0, true);
     for (unsigned repeat = 0; repeat < 2; ++repeat)
     {
-        tunnelUpstreamResume(f.t, f.application);
-        tunnelDownstreamResume(f.t, f.carrier);
+        tunnelReleaseInput(f.prev, f.application, false);
+        tunnelReleaseInput(f.next, f.carrier, true);
     }
     for (unsigned repeat = 0; repeat < 2; ++repeat)
     {
-        tunnelUpstreamPause(f.t, f.application);
-        tunnelDownstreamPause(f.t, f.carrier);
+        tunnelHoldPressure(f.prev, f.application, false);
+        tunnelHoldPressure(f.next, f.carrier, true);
     }
     for (unsigned repeat = 0; repeat < 2; ++repeat)
     {
-        tunnelUpstreamResume(f.t, f.application);
-        tunnelDownstreamResume(f.t, f.carrier);
+        tunnelReleaseInput(f.prev, f.application, false);
+        tunnelReleaseInput(f.next, f.carrier, true);
     }
-    twfRequire(f.pauses == 4 && f.resumes == 8 && f.requests == 0,
-               "TCP suppressed repeatable advisory notifications or emitted an early request");
+    twfRequire(f.pauses == 2 && f.resumes == 2 && f.requests == 0,
+               "duplicate TCP holds changed permission twice or emitted an early request");
     tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, pipe, 320));
     tunnelUpstreamPayload(f.t, f.application, bytes("B", 1, pipe, 320));
     tunnelDownstreamPayload(f.t, f.application, bytes("\0\0X", 3, false, 320));
@@ -671,7 +680,7 @@ static void testRequests(void)
                 establish();
                 twfRequire(f.ests == (udp ? 1U : 3U) && f.requests == 1, "combined send or early Est gated by Pause");
                 f.paused_up = false;
-                tunnelDownstreamResume(f.t, f.carrier);
+                tunnelReleaseInput(f.next, f.carrier, true);
                 twfRequire(f.requests == 1 && f.up_len == lengths[form] + (udp ? 3 : 1), "request size changed");
                 twfRequire(f.up[18] == (udp ? 2 : 1) && f.up[19] == 1 && f.up[20] == 187, "command/port changed");
                 if (form == 0)
@@ -838,7 +847,7 @@ static void testPressure(void)
             twfRequire(bufferreaderLength(&ls->reader) == 0 && bufferreaderEntryCount(&ls->reader) == 0,
                        "ready datagrams retained for Resume");
             f.paused_down = false;
-            tunnelUpstreamResume(f.t, f.application);
+            tunnelReleaseInput(f.prev, f.application, false);
             twfRequire(f.deliveries_down == frames, "Resume replayed batch");
         }
         end();
@@ -861,7 +870,7 @@ static void testPressure(void)
     begin(true, "127.0.0.1", 128, 0, false);
     establish();
     response();
-    tunnelBlockDownstreamPayload(f.prev, f.application);
+    tunnelHoldDownstreamInput(f.prev, f.application);
     uint8_t empty[2 * kVlessUdpBurst] = {0};
     tunnelDownstreamPayload(f.t, f.carrier, bytes(empty, sizeof(empty), false, 320));
     length = frame(wire, "Z", 1);
@@ -869,13 +878,15 @@ static void testPressure(void)
     const vlessclient_lstate_t *carrier = lineGetState(f.carrier, f.t);
     discard                     wloopProcessEvents(f.env.loop, 0);
     twfRequire(lineQueuedPayloadCount(f.application, false) == kVlessUdpBurst && ! f.deliveries_down &&
-                   bufferreaderLength(&carrier->reader) == length && tunnelFeedbackPending(&carrier->input_ready) &&
+                   bufferreaderLength(&carrier->reader) == length &&
+                   tunnelNotifyPending(f.t, f.application, false, kNotifyCapacity) &&
                    ! wloopDeferPending(&carrier->input_wake) && ! wloopDeferPending(&f.env.worker.dispatch.wake),
                "reader ignored empty parked datagrams or polled the gate");
-    tunnelUnblockDownstreamPayload(f.prev, f.application);
+    tunnelReleaseDownstreamInput(f.prev, f.application);
     discard wloopProcessEvents(f.env.loop, 0);
     twfRequire(f.deliveries_down == kVlessUdpBurst + 1 && f.down_len == 1 && f.down[0] == 'Z' &&
-                   ! bufferreaderLength(&carrier->reader) && ! tunnelFeedbackPending(&carrier->input_ready),
+                   ! bufferreaderLength(&carrier->reader) &&
+                   ! tunnelNotifyPending(f.t, f.application, false, kNotifyCapacity),
                "capacity return lost the reserved suffix or reordered the final datagram");
     end();
 }
@@ -903,7 +914,7 @@ static void testLargeDatagramRun(bool blocked)
         length += body_size;
     }
     if (blocked)
-        tunnelBlockDownstreamPayload(f.prev, f.application);
+        tunnelHoldDownstreamInput(f.prev, f.application);
     tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
     memoryFree(wire);
     vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
@@ -919,7 +930,7 @@ static void testLargeDatagramRun(bool blocked)
         twfRequire(held && lineIsAlive(f.application) && ! wloopDeferPending(&ls->input_wake) &&
                        ! wloopDeferPending(&f.env.worker.dispatch.wake) && bufferreaderLength(&ls->reader) == held,
                    "parser polled or consumed a blocked datagram suffix");
-        tunnelUnblockDownstreamPayload(f.prev, f.application);
+        tunnelReleaseDownstreamInput(f.prev, f.application);
     }
     for (unsigned i = 0; i < count && f.deliveries_down < count; ++i)
         twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "UDP parser continuation");
@@ -1139,9 +1150,9 @@ static void testFailuresAndClose(void)
                         tunnelDownstreamPayload(f.t, f.carrier, bytes(udp ? "\0\1C" : "A", udp ? 3 : 1, true, 320));
                     if (boundary >= 6)
                     {
-                        tunnelDownstreamPause(f.t, f.carrier);
+                        tunnelHoldPressure(f.next, f.carrier, true);
                         if (boundary == 7)
-                            tunnelDownstreamResume(f.t, f.carrier);
+                            tunnelReleaseInput(f.next, f.carrier, true);
                     }
                 }
                 twfRequire(! lineIsAlive(f.application), "Finish callback did not close application");
@@ -1247,13 +1258,13 @@ static void testPrefixes(void)
     tunnelDownstreamPayload(f.t, f.carrier, bytes("D", 1, false, 320));
     twfRequire(f.down_len == 8 && memcmp(f.down, "bodyABCD", 8) == 0, "mixed assembly changed");
     f.paused_down = true;
-    tunnelUpstreamPause(f.t, f.application);
+    tunnelHoldPressure(f.prev, f.application, false);
     tunnelDownstreamPayload(f.t, f.carrier, bytes("\5\334", 2, false, 320));
     for (unsigned i = 0; i < 1500; ++i)
         tunnelDownstreamPayload(f.t, f.carrier, bytes("X", 1, false, 320));
     twfRequire(lineIsAlive(f.application), "wire fragments consumed output-entry budget");
     f.paused_down = false;
-    tunnelUpstreamResume(f.t, f.application);
+    tunnelReleaseInput(f.prev, f.application, false);
     twfRequire(f.deliveries_down == 3 && f.down_len == 1508, "fragment boundaries lost");
     end();
     /* A queued carrier Init can already have an initial request behind it.
@@ -1444,7 +1455,7 @@ static void testOwnerDrain(void)
         {
             response();
             f.paused_down = true;
-            tunnelUpstreamPause(f.t, f.application);
+            tunnelHoldPressure(f.prev, f.application, false);
             tunnelDownstreamPayload(f.t, f.carrier, bytes("\0\7partial", 9, true, 320));
         }
         end();
@@ -1453,7 +1464,8 @@ static void testOwnerDrain(void)
 }
 static void testQueuedCarrierStartup(void)
 {
-    const unsigned counts[] = {kTunnelDispatchQuantum - 1, kTunnelDispatchQuantum, kTunnelDispatchQuantum + 1, 4097};
+    const unsigned counts[] = {
+        kTunnelDispatchQuantum - 1, kTunnelDispatchQuantum, kTunnelDispatchQuantum + 1, 4 * kTunnelDispatchQuantum + 1};
     for (size_t i = 0; i < ARRAY_SIZE(counts); ++i)
     {
         twfSetCase("carrier startup across one or many dispatch turns");
@@ -1473,23 +1485,24 @@ static void testQueuedCarrierStartup(void)
     }
 }
 
-static void queueCarrierPressure(tunnel_t *owner, line_t *application)
+static void queueCarrierPressure(tunnel_t *owner, line_t *application, sbuf_t *trigger)
 {
+    lineReuseBuffer(application, trigger);
     discard owner;
     discard application;
     for (unsigned i = 0; i < 3 * kTunnelDispatchQuantum; ++i)
         tunnelDownstreamEst(f.t, f.carrier);
-    tunnelDownstreamPause(f.t, f.carrier);
+    tunnelHoldPressure(f.next, f.carrier, true);
 }
 
 static void testQueuedCarrierTimer(void)
 {
     twfSetCase("carrier idle timer respects reverse feedback waiting beyond the worker turn");
     begin(true, "127.0.0.1", 128, 0, false);
-    f.prev->fnPauseU = queueCarrierPressure;
-    tunnelUpstreamPause(f.prev, f.application);
+    f.prev->fnPayloadU = queueCarrierPressure;
+    tunnelUpstreamPayload(f.prev, f.application, bufferpoolGetSmallBuffer(lineGetBufferPool(f.application)));
     vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-    twfRequire(lineRunnableEventCount(f.carrier) > kTunnelDispatchQuantum && f.pauses == 0,
+    twfRequire(lineRunnableEventCount(f.carrier) > kTunnelDispatchQuantum && tunnelConsumerPaused(f.t, f.carrier, true),
                "pressure fixture did not cross a turn");
     ls->first_payload.deadline_us = getHRTimeUs() - 1;
     wtimerTestMakePendingOneShot(ls->first_payload.timer);
@@ -1497,7 +1510,7 @@ static void testQueuedCarrierTimer(void)
         discard wloopProcessEvents(f.env.loop, 0);
     twfRequire(f.ests == 1 && f.pauses == 1 && f.requests == 0 && firstPayloadWindowIsDue(&ls->first_payload),
                "idle header overtook queued pressure or lost the elapsed timer");
-    tunnelDownstreamResume(f.t, f.carrier);
+    tunnelReleaseInput(f.next, f.carrier, true);
     twfRequire(f.requests == 1 && f.up_len == 26 && ! firstPayloadWindowIsDue(&ls->first_payload),
                "carrier failed to deliver the due idle header once");
     end();
@@ -1696,7 +1709,7 @@ static void testTimers(void)
         beginWithTimeout(udp, "127.0.0.1", 128, 1, false, 0);
         twfRequire(f.ests == 0 && f.requests == 1 && f.pauses == 1 && twfComponentTimers(f.env.loop) == 0,
                    "zero timeout waited for future Init feedback or lost the queued Pause");
-        tunnelDownstreamResume(f.t, f.carrier);
+        tunnelReleaseInput(f.next, f.carrier, true);
         establish();
         twfRequire(f.requests == 1 && f.ests == (udp ? 1U : 2U), "Resume or Est stranded or repeated the request");
         end();
@@ -1771,7 +1784,7 @@ static void testTimers(void)
             else
             {
                 if (mode != 4)
-                    tunnelDownstreamPause(f.t, f.carrier);
+                    tunnelHoldPressure(f.next, f.carrier, true);
                 ls->first_payload.deadline_us = getHRTimeUs() - 1;
                 wtimerTestMakePendingOneShot(ls->first_payload.timer);
                 if (mode == 4)
@@ -1789,14 +1802,14 @@ static void testTimers(void)
                                    ls->first_payload.timer == NULL,
                                "due header ignored the exact-line role or retained executing one-shot");
                     if (mode == 5)
-                        tunnelDownstreamResume(f.t, f.carrier);
+                        tunnelReleaseInput(f.next, f.carrier, true);
                     else if (mode == 6)
                         tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, true, 320));
                     else
                     {
                         f.boundary = 7;
                         f.action   = 5;
-                        tunnelDownstreamResume(f.t, f.carrier);
+                        tunnelReleaseInput(f.next, f.carrier, true);
                     }
                     twfRequire(f.requests == 1 && ! firstPayloadWindowIsDue(&ls->first_payload) &&
                                    twfComponentTimers(f.env.loop) == 0 &&
@@ -1804,7 +1817,7 @@ static void testTimers(void)
                                                      : udp     ? 2 + 1
                                                                : 1),
                                "due header duplicated, failed to combine, or failed Resume");
-                    tunnelDownstreamResume(f.t, f.carrier);
+                    tunnelReleaseInput(f.next, f.carrier, true);
                     twfRequire(f.requests == 1, "duplicate Resume repeated request");
                     if (! udp)
                         requireTcpTransparent();

@@ -64,8 +64,6 @@ typedef struct apiserver_lstate_s
     line_t                     *line;
     wtimer_t                   *timer;
     wloop_deferred_t            continuation;
-    tunnel_feedback_wait_t      delivery;
-    tunnel_feedback_wait_t      release;
     buffer_budget_t             budget;
     uint64_t                    session_token;
     uint64_t                    request_token;
@@ -90,9 +88,7 @@ typedef struct apiserver_lstate_s
     uint8_t                    *output;
     size_t                      output_size;
     size_t                      output_offset;
-    bool                        output_paused : 1;
-    bool                        input_paused : 1;
-    bool                        input_blocked : 1;
+    bool                        input_limited : 1; // Hysteresis covers both closed and predictive pressure.
     bool                        close_after_output : 1;
     bool                        quiesced : 1;
     bool                        authenticated : 1;

@@ -19,7 +19,10 @@
 
 #include "UdpConnector/interface.h"
 #include "UdpConnector/structure.h"
+#include "fixtures/payload_gate.h"
 #include "net/datagram_peer.h"
+#include "net/tunnel_flow_advanced.h"
+#include "net/tunnel_progress.h"
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/protocols/adapter_feedback.h"
@@ -139,8 +142,7 @@ typedef struct test_fixture_s
     uint32_t         est_calls;
     uint32_t         payload_calls;
     uint32_t         finish_calls;
-    uint32_t         pause_calls;
-    uint32_t         resume_calls;
+
     line_t          *last_payload_line;
     char             last_payload_data[256];
     uint32_t         last_payload_len;
@@ -152,8 +154,7 @@ typedef struct test_fixture_s
     bool             pause_reentrant_on_est;
     bool              resume_after_est_pause;
     bool              check_receive_order;
-    bool             inject_on_pause;
-    bool             finish_on_pause;
+
     void (*on_finish)(struct test_fixture_s *, line_t *);
     line_t  *retirement_lines[2];
     unsigned retirement_path;
@@ -272,9 +273,9 @@ static void prevDownstreamEst(tunnel_t *t, line_t *l)
     ++fixture->est_calls;
     if (fixture->pause_reentrant_on_est && l == fixture->reentrant_close_line)
     {
-        tunnelNextUpstreamPause(t, l);
+        tunnelHoldDownstreamInput(t, l);
         if (fixture->resume_after_est_pause)
-            tunnelNextUpstreamResume(t, l);
+            tunnelReleaseDownstreamInput(t, l);
     }
     if (fixture->close_reentrant_on_est && l == fixture->reentrant_close_line)
     {
@@ -330,38 +331,6 @@ static void prevDownstreamFinish(tunnel_t *t, line_t *l)
     }
 }
 
-static void prevDownstreamPause(tunnel_t *t, line_t *l)
-{
-    test_fixture_t *fixture = *(test_fixture_t **) tunnelGetState(t);
-    ++fixture->pause_calls;
-    if (fixture->inject_on_pause || fixture->finish_on_pause)
-    {
-        udpconnector_lstate_t *ls = lineGetState(l, fixture->connector);
-        twfRequire(ls->queue_pause_sent && tunnelInputBlocked(fixture->connector, l, true) &&
-                       bufferqueueGetEntryCount(&ls->packet_destinations[0].pending_queue) == 1,
-                   "UDP Pause preceded FIFO/latch publication");
-        if (fixture->finish_on_pause)
-        {
-            tunnelCloseFrom(t, l);
-            return;
-        }
-        fixture->inject_on_pause = false;
-        sbuf_t *buf              = sbufCreate(1);
-        sbufSetLength(buf, 1);
-        sbufWrite(buf, "B", 1);
-        tunnelNextUpstreamPayload(t, l, buf);
-        twfRequire(bufferqueueGetEntryCount(&ls->packet_destinations[0].pending_queue) == 1,
-                   "reversal ran while the Pause handler was active");
-    }
-}
-
-static void prevDownstreamResume(tunnel_t *t, line_t *l)
-{
-    test_fixture_t *fixture = *(test_fixture_t **) tunnelGetState(t);
-    discard         l;
-    ++fixture->resume_calls;
-}
-
 #ifdef OS_LINUX
 #include "fixtures/protocols/udp_local_socket.h"
 #endif
@@ -389,8 +358,6 @@ static void setupFixtureSettings(test_fixture_t *fixture, const char *settings)
     fixture->prev->fnEstD     = prevDownstreamEst;
     fixture->prev->fnPayloadD = prevDownstreamPayload;
     fixture->prev->fnFinishD  = prevDownstreamFinish;
-    fixture->prev->fnPauseD   = prevDownstreamPause;
-    fixture->prev->fnResumeD  = prevDownstreamResume;
 
     fixture->connector_node                    = nodeUdpConnectorGet();
     fixture->connector_node.name               = (char *) "udp-test";
@@ -664,12 +631,13 @@ static void testCase1_DifferentPeersShareSocket(void)
     io                             = est_ls->fixed_binding->socket->io;
     wioSetPeerAddr(io, &est_source.sa, sockaddrLen(&est_source));
     udpconnectorOnSocketRecvFrom(io, makeDatagram(&fixture, "pause_during_est"));
-    twfRequire(est_ls->established && est_ls->read_paused, "fallback Est did not retain Pause");
+    twfRequire(est_ls->established && tunnelConsumerPaused(fixture.connector, l1, false),
+               "fallback Est did not retain Pause");
     twfRequireEqualU32(fixture.est_calls, 1, "fallback Est was not delivered exactly once");
     twfRequireEqualU32(fixture.payload_calls, 0, "fallback Est Pause was followed by Payload");
     twfRequireNoLeakedBuffers();
 
-    tunnelNextUpstreamResume(fixture.prev, l1);
+    tunnelReleaseDownstreamInput(fixture.prev, l1);
     udpconnectorOnSocketRecvFrom(io, makeDatagram(&fixture, "after_resume"));
     twfRequireEqualU32(fixture.est_calls, 1, "Resume repeated Est");
     twfRequireEqualU32(fixture.payload_calls, 1, "Resume failed to restore datagram delivery");
@@ -708,9 +676,12 @@ static void receiveBeforeEstFeedback(wevent_t *event)
     // Even an empty datagram consumes retained allocation charge.
     wioHandleRead(io, twfTrackAcquired(sbufCreateWithPadding(8U << 20, 32)));
     addresscontextSetPort(lineGetDestinationAddressContext(line), 22000);
-    twfRequire(lineIsAlive(line) && fixture->payload_calls == 0 && fixture->est_calls == 1 && ! ls->read_paused &&
-                   ls->ingress != NULL && tunnelFeedbackPending(&ls->ingress->feedback),
-               "UDP receive escaped before Est feedback");
+    const bool paused = fixture->pause_reentrant_on_est && ! fixture->resume_after_est_pause;
+    twfRequire(lineIsAlive(line) && ! fixture->payload_calls && fixture->est_calls == 1 &&
+                   tunnelConsumerPaused(fixture->connector, line, false) == paused &&
+                   (paused ? ls->ingress == NULL
+                           : ls->ingress && tunnelNotifyPending(fixture->connector, line, false, kNotifyDelivery)),
+               "UDP receive overlooked the current Est hold or escaped before delivery");
     if (event->privdata != NULL)
         wioClose(io);
 }
@@ -731,12 +702,13 @@ static void testReceiveEstFeedback(receive_est_case_t mode, bool yield_first)
     fixture.est_calls              = 0;
     fixture.reentrant_close_line   = line;
     fixture.close_reentrant_on_est = mode == kEstFinish;
-    fixture.pause_reentrant_on_est = mode == kEstPause || mode == kEstPauseResume || mode == kEstQuiesce;
+    fixture.pause_reentrant_on_est = mode == kEstPause || mode == kEstPauseResume;
     fixture.resume_after_est_pause = mode == kEstPauseResume;
     fixture.check_receive_order    = true;
     const bool parked              = mode == kEstDeliver && yield_first;
-    if (parked)
-        tunnelBlockDownstreamPayload(fixture.prev, line);
+    twf_payload_gate_t gate                = {0};
+    if (parked || mode == kEstQuiesce)
+        twfParkPayload(&gate, fixture.prev, line, false);
     twf_adapter_yield_t test       = {0};
     if (yield_first)
         twfAdapterYieldStart(&test, kTunnelDispatchQuantum);
@@ -747,7 +719,7 @@ static void testReceiveEstFeedback(receive_est_case_t mode, bool yield_first)
     if (yield_first)
     {
         twfAdapterYieldFinish(&test);
-        if (fixture.pause_reentrant_on_est || mode == kEstFinish)
+        if (mode == kEstFinish)
             twfRequire(lineRunnableEventCount(line) != 0 && fixture.payload_calls == 0,
                        "pending Est feedback was overtaken across the yield");
         if (mode == kEstQuiesce)
@@ -755,7 +727,7 @@ static void testReceiveEstFeedback(receive_est_case_t mode, bool yield_first)
             twfRequire(wloopCloseNormalAdmission(fixture.env.loop), "UDP admission closed before Stop");
             wloopBeginQuiesce(fixture.env.loop);
             tunnelDispatchQuiesce(&fixture.env.worker);
-            twfRequire(ls->ingress != NULL && ! tunnelFeedbackPending(&ls->ingress->feedback),
+            twfRequire(ls->ingress != NULL && ! tunnelNotifyPending(fixture.connector, line, false, kNotifyDelivery),
                        "quiescence left receive service armed or lost the owned datagrams");
             fixture.connector->onWorkerQuiesce(fixture.connector, 0, wwLifecycleProcessShutdown());
             wloopQuiesceNormalWork(fixture.env.loop);
@@ -769,10 +741,11 @@ static void testReceiveEstFeedback(receive_est_case_t mode, bool yield_first)
         twfRequire(tunnelPayloadPending(line, false) && ! tunnelDispatchHasRunnableEntries(line) &&
                        ls->ingress != NULL && fixture.payload_calls == 0,
                    "the second UDP reply overtook a parked first reply");
-        tunnelUnblockDownstreamPayload(fixture.prev, line);
+        twfReleasePayload(&gate);
     }
-    twfRequireEqualU32(
-        fixture.payload_calls, mode == kEstDeliver ? kEstReplyCount : 0, "incorrect UDP startup delivery count");
+    twfRequireEqualU32(fixture.payload_calls,
+                       (mode == kEstDeliver || mode == kEstPauseResume) ? kEstReplyCount : 0,
+                       "incorrect UDP startup delivery count");
     if (mode == kEstFinish || mode == kEstSocketLoss || mode == kEstQuiesce)
     {
         twfRequire(! lineIsAlive(line) && fixture.finish_calls == (mode == kEstSocketLoss),
@@ -781,7 +754,7 @@ static void testReceiveEstFeedback(receive_est_case_t mode, bool yield_first)
     }
     else
     {
-        twfRequire(ls->read_paused == (mode == kEstPause) && ls->ingress == NULL &&
+        twfRequire(tunnelConsumerPaused(fixture.connector, line, false) == (mode == kEstPause) && ls->ingress == NULL &&
                        lineGetDestinationAddressContext(line)->port == 22000,
                    "UDP startup lost pressure, retained a datagram, or corrupted the live route");
         closeFixtureLine(fixture.prev, line);
@@ -948,6 +921,7 @@ static void testCase6_WorkerAndConnectorPoolIsolation(void)
     first->node             = &source_node;
     c1->fnInitU = c2->fnInitU = initBindingSlot;
     c1->onLineCleanup = c2->onLineCleanup = udpconnectorLinestateDestroy;
+    c1->onProtocolProgress = c2->onProtocolProgress = udpconnectorProgress;
     tunnelBind(first, c1);
     tunnelBind(second, c2);
     tunnel_t       *path[] = {first, c1, second, c2};
@@ -1086,7 +1060,7 @@ static void testCase9_LinePauseAndResume(void)
     line_t *l1 = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
     line_t *l2 = createAndInitLineIpv4(&fixture, "127.0.0.1", 20002);
 
-    tunnelNextUpstreamPause(fixture.prev, l1);
+    tunnelHoldDownstreamInput(fixture.prev, l1);
 
     udpconnector_lstate_t *ls1 = lineGetState(l1, fixture.connector);
     wio_t                 *io  = ls1->fixed_binding->socket->io;
@@ -1103,7 +1077,7 @@ static void testCase9_LinePauseAndResume(void)
     twfRequireEqualU32(fixture.payload_calls, 1, "active line B must receive reply");
     twfRequire(fixture.last_payload_line == l2, "payload must be for line B");
 
-    tunnelNextUpstreamResume(fixture.prev, l1);
+    tunnelReleaseDownstreamInput(fixture.prev, l1);
 
     sockaddrSetIpAddressPort(&src, "127.0.0.1", 20001);
     wioSetPeerAddr(io, &src.sa, sockaddrLen(&src));
@@ -2016,7 +1990,7 @@ static void testPoisonedSocketBatch(void)
                "pending DNS requests retained authority or lost their allocation holds");
     udpconnectorTestCompletePacketDnsShutdown(first);
     udpconnectorTestCompletePacketDnsShutdown(second);
-    twfRequire(fixture.finish_calls == 1 && fixture.resume_calls == 0, "late DNS completion called a retired sibling");
+    twfRequire(fixture.finish_calls == 1, "late DNS completion called a retired sibling");
     twfReleaseObservedLine(a);
     twfReleaseObservedLine(b);
     twfRequireNoLeakedBuffers();
@@ -2111,13 +2085,18 @@ static void testPacketDnsPressureFeedback(dns_replay_t mode)
     setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
     line_t *line                 = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
     fixture.reentrant_close_line = line;
-    fixture.inject_on_pause      = mode == kDnsYieldAtConnector;
     udpconnector_lstate_t *ls    = lineGetState(line, fixture.connector);
     setPendingPacketDns(&fixture, line);
     sbuf_t *first = twfTrackAcquired(sbufCreate(kUdpMinPauseQueueSize));
     sbufSetLength(first, 1);
     tunnelNextUpstreamPayload(fixture.prev, line, first);
-    twfRequire(fixture.pause_calls == 1, "initial DNS wait did not pause");
+    twfRequire(tunnelConsumerPaused(fixture.prev, line, true), "initial DNS wait did not pause");
+    if (mode == kDnsYieldAtConnector)
+    {
+        sbuf_t *second = twfTrackAcquired(sbufCreate(1));
+        sbufAppendBytesInPlace(second, "B", 1);
+        tunnelNextUpstreamPayload(fixture.prev, line, second);
+    }
     twf_adapter_yield_t pending = {0};
     if (mode != kDnsReply)
         twfAdapterYieldStart(&pending, kTunnelDispatchQuantum);
@@ -2133,19 +2112,22 @@ static void testPacketDnsPressureFeedback(dns_replay_t mode)
         // Only a datagram already at the connector keeps the original hold.
         const bool at_input = mode == kDnsYieldAtConnector;
         tunnel_t  *receiver = at_input ? fixture.connector : udpconnectorTunnelGetEntryTunnel(fixture.connector);
-        twfRequire(tunnelReceiverPayloadPending(receiver, line, true) && ls->queue_pause_sent == at_input &&
-                       fixture.resume_calls == 0,
+        twfRequire(tunnelReceiverPayloadPending(receiver, line, true) &&
+                       tunnelInputReleasing(fixture.connector, line, true) == at_input &&
+                       tunnelConsumerPaused(fixture.prev, line, true) == at_input,
                    "UDP release waited on the wrong input");
         discard wloopProcessEvents(fixture.env.loop, 0);
     }
-    const unsigned  cycles = mode == kDnsYieldAtResolver ? 2 : 1;
     buffer_queue_t *queue  = &ls->packet_destinations[0].pending_queue;
-    twfRequire(fixture.resume_calls == cycles - 1 && fixture.pause_calls == cycles && ls->queue_pause_sent &&
-                   bufferqueueGetEntryCount(queue) == 1 && memoryEqual(sbufGetRawPtr(bufferqueueFront(queue)), "B", 1),
+    twfRequire(tunnelConsumerPaused(fixture.prev, line, true) && bufferqueueGetEntryCount(queue) == 1 &&
+                   memoryEqual(sbufGetRawPtr(bufferqueueFront(queue)), "B", 1),
                "UDP DNS replay lost a datagram or its pressure hold");
+    if (mode == kDnsYieldAtConnector)
+        twfRequire(bufferbudgetGetUsage(&ls->write_budget).charge < kUdpMinPauseQueueSize &&
+                       ! tunnelInputGated(fixture.connector, line, true),
+                   "replayed subthreshold lookup closed the gate before reaching 1 KiB");
     refuseResolvedPeer(&fixture, line);
-    twfRequire(fixture.resume_calls == cycles && ! ls->queue_pause_sent,
-               "UDP DNS queue did not release its final hold once");
+    twfRequire(! tunnelConsumerPaused(fixture.prev, line, true), "UDP DNS queue did not release its final hold once");
     closeFixtureLine(fixture.prev, line);
     twfRequireNoLeakedBuffers();
     teardownFixture(&fixture);
@@ -2155,21 +2137,24 @@ static void testQueueAdmission(void)
 {
     for (unsigned close_on_pause = 0; close_on_pause < 2; ++close_on_pause)
     {
-        twfSetCase("UDP DNS queue publishes older input before reentrant Pause");
+        twfSetCase("UDP DNS queue publishes older input before holding later datagrams");
         test_fixture_t fixture;
         setupFixtureMode(&fixture, kUdpConnectorBalanceModePacket);
         line_t *line = createAndInitLineIpv4(&fixture, "127.0.0.1", 20001);
         setPendingPacketDns(&fixture, line);
-        udpconnector_lstate_t *ls = lineGetState(line, fixture.connector);
-        fixture.inject_on_pause   = ! close_on_pause;
-        fixture.finish_on_pause   = close_on_pause;
+        udpconnector_lstate_t *ls                = lineGetState(line, fixture.connector);
         sbuf_t *buf               = sbufCreate(kUdpMinPauseQueueSize);
         sbufSetLength(buf, 1);
         sbufWrite(buf, "A", 1);
         tunnelNextUpstreamPayload(fixture.prev, line, buf);
-        twfRequireEqualU32(fixture.pause_calls, 1, "UDP Pause was duplicated by reentry");
-        if (! close_on_pause)
+        twfRequire(tunnelConsumerPaused(fixture.prev, line, true) && tunnelInputHeld(fixture.connector, line, true) &&
+                       bufferqueueGetEntryCount(&ls->packet_destinations[0].pending_queue) == 1,
+                   "DNS pressure did not protect the first queued datagram");
+        if (close_on_pause)
+            tunnelCloseFrom(fixture.prev, line);
+        else
         {
+            tunnelNextUpstreamPayload(fixture.prev, line, makeDatagram(&fixture, "B"));
             udpconnector_packet_destination_t *cache = &ls->packet_destinations[0];
             twfRequire(bufferqueueGetEntryCount(&cache->pending_queue) == 1 &&
                            lineQueuedPayloadCount(line, true) == 1 && linePayloadParked(line, true) &&
@@ -2191,7 +2176,8 @@ static void testQueueAdmission(void)
             expected_datagrams = NULL;
 #endif
             twfRequire(! bufferbudgetGetUsage(&ls->write_budget).charge && ! lineQueuedPayloadCount(line, true) &&
-                           ! tunnelInputBlocked(fixture.connector, line, true) && fixture.resume_calls == 1,
+                           ! tunnelInputGated(fixture.connector, line, true) &&
+                           ! tunnelConsumerPaused(fixture.prev, line, true),
                        "DNS replay retained accounting or failed to release the producer");
             tunnelCloseFrom(fixture.prev, line);
         }
@@ -2270,10 +2256,12 @@ static void testPacketDnsQuiesceDoesNotResume(void)
     udpconnector_packet_destination_t *cache = &ls->packet_destinations[0];
     testQueueWrite(ls, &cache->pending_queue, makeDatagram(&fixture, "pending DNS"));
     cache->resolving     = true;
-    ls->queue_pause_sent = true;
+    tunnelHoldUpstreamInput(fixture.connector, line);
+    twfRequire(tunnelConsumerPaused(fixture.prev, line, true) && tunnelInputHeld(fixture.connector, line, true),
+               "pending DNS hold was not published");
     const uint32_t refs  = twfLineRefCount(line);
     udpconnectorTestCompletePacketDnsShutdown(udpconnectorTestCreatePacketDnsRequest(fixture.connector, line, 0));
-    twfRequire(fixture.resume_calls == 0 && fixture.finish_calls == 0,
+    twfRequire(tunnelConsumerPaused(fixture.prev, line, true) && fixture.finish_calls == 0,
                "DNS quiescence emitted an application callback");
     twfRequire(lineIsAlive(line) && twfLineRefCount(line) == refs && ls->packet_dns_requests == NULL,
                "DNS quiescence failed to settle its borrowed-line reference");
@@ -2304,6 +2292,7 @@ int main(int argc, char **argv)
     if (argc == 2 && stringCompare(argv[1], "--activity") == 0)
     {
         controlled_udp_sockets = true;
+        testPausedConnectorReadAtDeadline();
         testConnectorActivity();
         testQueueAdmission();
         for (dns_replay_t mode = kDnsReply; mode <= kDnsYieldAtResolver; ++mode)

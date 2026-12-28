@@ -278,7 +278,7 @@ For `CONNECT`:
 - the requested destination is copied into `lineGetDestinationAddressContext(line)`
 - the transport protocol is set to TCP
 - upstream `Init` is sent to the next tunnel
-- if the next node closes during `Init` or startup `Pause` replay, the server sends a SOCKS5 failure reply
+- if the next node closes during `Init`, the server sends a SOCKS5 failure reply
 - otherwise it sends success before backend responses. Later failure, including delayed DNS rejection, closes the stream
 - after success, ready payload drains in FIFO order, including bytes received during `Init`
 - downstream `Est` is forwarded in order, including repeats
@@ -430,12 +430,10 @@ Source-backed metadata:
 
 A TCP-only server also skips the per-worker UDP association maps.
 
-The server relays repeated TCP pressure and transport Est notifications.
-A Pause received before next Init is replayed once that side is initialized.
-A Resume received before opening clears it. A Resume submitted during
-Init follows the original request body. The success reply and accepted
-bodies do not wait for Resume. The worker delivers later input after
-the original request body.
+The server forwards repeated transport Est notifications. The selected
+TCP service inherits the current receive hold during Init. The server
+submits the success reply and accepted body in order, even during an
+advisory hold. Later input follows the original request body.
 
 Once the server has submitted CONNECT success and the original tail, it
 releases its protocol state.

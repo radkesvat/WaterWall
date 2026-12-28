@@ -160,8 +160,7 @@ bool quicReadCommonSettings(const node_t *node, quic_node_settings_t *settings)
 
 bool quicConfigureTunnel(tunnel_t *t, const quic_node_settings_t *settings, const quic_output_t *output)
 {
-    assert(output != NULL && output->wire_payload != NULL && output->application_payload != NULL &&
-           output->application_pause != NULL && output->application_resume != NULL);
+    assert(output != NULL && output->wire_payload != NULL && output->application_payload != NULL);
     const ww_quic_settings_t *engine     = &settings->engine;
     char                      error[512] = {0};
     ww_quic_config_t         *config     = ww_quic_config_create(engine, error, sizeof(error));

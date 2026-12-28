@@ -1,5 +1,6 @@
 #include "net/tunnel_dispatch.h"
 #include "structure.h"
+#include "tunnel_flow_advanced.h"
 
 #include "loggers/network_logger.h"
 
@@ -78,13 +79,13 @@ static void packetstostreamDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
     {
         if (! input->paused)
             return;
-        if (tunnelInputBlocked(t, l, false))
-            tunnelUnblockDownstreamPayload(t, l);
+        if (tunnelInputGated(t, l, false))
+            tunnelHoldPressure(t, l, false);
         // A final packet can queue another read on this carrier.
         if (tunnelDispatchCanStartBatch(l) && tunnelDispatchCanStartBatch(packet_line))
         {
             input->paused = false;
-            tunnelNextUpstreamResume(t, l);
+            tunnelReleaseDownstreamInput(t, l);
             return;
         }
     }
@@ -96,13 +97,11 @@ static void packetstostreamDrainInput(tunnel_t *t, line_t *l, line_t *packet_lin
     }
     // The carrier queue owns ordinary reads. A nonempty packet context
     // needs a separate snapshot per read in the bounded parser FIFO.
-    if (input->draining && ! lineHasPacketRoute(packet_line) && ! tunnelInputBlocked(t, l, false))
-        tunnelBlockDownstreamPayload(t, l);
-    if (! input->paused)
-    {
-        input->paused = true;
-        tunnelNextUpstreamPause(t, l);
-    }
+    if (input->draining && ! lineHasPacketRoute(packet_line))
+        tunnelHoldDownstreamInput(t, l);
+    else if (! input->paused)
+        tunnelHoldPressure(t, l, false);
+    input->paused = true;
 }
 
 static void packetstostreamContinueInput(void *userdata)

@@ -9,6 +9,7 @@
 #include "fixtures/worker_lines.h"
 #include "test_assert.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
@@ -23,19 +24,21 @@ unsigned long long        __wrap_getHRTimeUs(void)
 typedef struct deadline_fixture_s
 {
     twf_worker_env_t env;
+    node_t           server_node;
     tunnel_t        *prev, *server, *next;
     tunnel_chain_t  *chain;
     line_t          *line;
-    unsigned         next_init, next_pause, next_payload, next_finish, prev_finish;
+    unsigned         next_init, next_payload, next_finish, prev_finish;
     unsigned         close_during_init;
     bool             reenter_during_init, resume_in_init;
-    unsigned         next_resume;
+    bool             paused_at_init;
 } deadline_fixture_t;
 
 static deadline_fixture_t *fixture;
 
-static void ownerAbort(tunnel_t *t, line_t *l)
+static void ownerAbort(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
+    lineReuseBuffer(l, buf);
     tunnelCloseFrom(t, l);
 }
 
@@ -43,11 +46,12 @@ static void nextInit(tunnel_t *t, line_t *l)
 {
     require(l == fixture->line, "wrong backend line");
     ++fixture->next_init;
+    fixture->paused_at_init = tunnelConsumerPaused(t, l, false);
     if (fixture->resume_in_init)
-        tunnelNextUpstreamResume(fixture->prev, l);
+        tunnelReleaseInput(fixture->prev, l, false);
     if (fixture->close_during_init == 1)
     {
-        tunnelUpstreamPause(fixture->prev, l);
+        tunnelUpstreamPayload(fixture->prev, l, bufferpoolGetSmallBuffer(lineGetBufferPool(l)));
         require(lineIsAlive(l) && ! lineCanStartWork(l, fixture->prev), "owner loss did not wait for Init");
     }
     else if (fixture->close_during_init == 2)
@@ -63,22 +67,6 @@ static void nextInit(tunnel_t *t, line_t *l)
         tunnelNextUpstreamPayload(fixture->prev, l, buf);
         require(fixture->next_payload == 0, "nested input escaped the opening FIFO during Init");
     }
-}
-
-static void nextPause(tunnel_t *t, line_t *l)
-{
-    discard t;
-    require(l == fixture->line && fixture->next_init == 1 && (fixture->next_pause != 0 || fixture->next_payload == 0),
-            "pending Pause must follow Init and precede the first payload");
-    ++fixture->next_pause;
-}
-
-static void nextResume(tunnel_t *t, line_t *l)
-{
-    discard t;
-    require(l == fixture->line && fixture->next_init == 1 && fixture->next_pause >= 1 && fixture->next_payload == 4,
-            "Resume interrupted the first payload or canceled the latched Pause during Init");
-    ++fixture->next_resume;
 }
 
 static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -123,24 +111,17 @@ static void setupLine(deadline_fixture_t *f, bool initialize)
 {
     memoryZero(f, sizeof(*f));
     twfWorkerEnvSetup(&f->env, 65536, 0);
-    fixture   = f;
-    f->prev   = tunnelCreate(NULL, 0, 0);
-    f->server = tunnelCreate(
-        NULL, sizeof(preconnectserver_tstate_t) + sizeof(local_idle_table_t *), sizeof(preconnectserver_lstate_t));
-    f->next = tunnelCreate(NULL, 0, 0);
+    fixture             = f;
+    f->prev             = tunnelCreate(NULL, 0, 0);
+    f->server_node.type = (char *) "PreConnectServer";
+    f->server           = preconnectserverTunnelCreate(&f->server_node);
+    f->next             = tunnelCreate(NULL, 0, 0);
     require(f->prev != NULL && f->server != NULL && f->next != NULL, "failed to create test tunnels");
-    f->prev->fnPauseU        = ownerAbort;
-    f->prev->fnFinishD       = prevFinish;
-    f->server->fnInitU       = preconnectserverTunnelUpstreamInit;
-    f->server->onLineCleanup = preconnectserverCleanup;
-    f->server->fnPayloadU    = preconnectserverTunnelUpstreamPayload;
-    f->server->fnPauseU      = preconnectserverTunnelUpstreamPause;
-    f->next->fnInitU         = nextInit;
-    f->next->fnPauseU        = nextPause;
-    f->server->fnResumeU     = preconnectserverTunnelUpstreamResume;
-    f->next->fnResumeU       = nextResume;
-    f->next->fnPayloadU      = nextPayload;
-    f->next->fnFinishU       = nextFinish;
+    f->prev->fnPayloadU = ownerAbort;
+    f->prev->fnFinishD  = prevFinish;
+    f->next->fnInitU    = nextInit;
+    f->next->fnPayloadU = nextPayload;
+    f->next->fnFinishU  = nextFinish;
     tunnelBind(f->prev, f->server);
     tunnelBind(f->server, f->next);
     tunnel_t *path[]                 = {f->prev, f->server, f->next};
@@ -230,17 +211,18 @@ static void testEmptyBeforeFirstByte(void)
     deadline_fixture_t f;
     setup(&f);
     const uint64_t deadline = lineState()->idle_handle->expire_at_ms;
-    tunnelNextUpstreamPause(f.prev, f.line);
+    tunnelHoldPressure(f.prev, f.line, false);
     fake_now_us = (deadline - 1U) * 1000U;
     sendEmpty();
-    require(lineIsAlive(f.line) && f.next_init == 0 && f.next_pause == 0 && ! lineState()->gate.opened &&
-                lineState()->idle_handle != NULL && lineState()->idle_handle->expire_at_ms == deadline,
+    require(lineIsAlive(f.line) && f.next_init == 0 && tunnelConsumerPaused(f.server, f.line, false) &&
+                ! lineState()->gate.opened && lineState()->idle_handle != NULL &&
+                lineState()->idle_handle->expire_at_ms == deadline,
             "empty input opened the backend or changed the first-byte deadline");
     sendFirst();
     fake_now_us = 0;
-    require(f.next_init == 1 && f.next_pause == 1 && f.next_payload == 4 &&
-                tunnelIsTransparentForLine(f.server, f.line),
-            "first bytes failed to open the backend and replay the pending Pause");
+    require(f.next_init == 1 && f.paused_at_init && tunnelConsumerPaused(f.next, f.line, false) &&
+                f.next_payload == 4 && tunnelIsTransparentForLine(f.server, f.line),
+            "the backend did not inherit the active hold at Init");
     teardown();
 }
 
@@ -249,20 +231,20 @@ static void testStartupPressure(bool in_init)
     deadline_fixture_t f;
     setup(&f);
     f.resume_in_init = in_init;
-    tunnelNextUpstreamPause(f.prev, f.line);
-    tunnelNextUpstreamPause(f.prev, f.line);
+    tunnelHoldPressure(f.prev, f.line, false);
+    tunnelHoldPressure(f.prev, f.line, false);
     if (! in_init)
-        tunnelNextUpstreamResume(f.prev, f.line);
+        tunnelReleaseInput(f.prev, f.line, false);
     sendFirst();
-    require(f.next_pause == in_init && f.next_resume == in_init && f.next_payload == 4,
+    require(f.paused_at_init == in_init && ! tunnelConsumerPaused(f.next, f.line, false) && f.next_payload == 4,
             "wrong early pressure after opening");
     if (in_init)
     {
-        tunnelNextUpstreamPause(f.prev, f.line);
-        tunnelNextUpstreamPause(f.prev, f.line);
-        tunnelNextUpstreamResume(f.prev, f.line);
-        tunnelNextUpstreamResume(f.prev, f.line);
-        require(f.next_pause == 3 && f.next_resume == 3, "transparent forwarding suppressed repeated pressure");
+        tunnelHoldPressure(f.prev, f.line, false);
+        tunnelHoldPressure(f.prev, f.line, false);
+        require(tunnelConsumerPaused(f.next, f.line, false), "transparent hop lost a live hold");
+        tunnelReleaseInput(f.prev, f.line, false);
+        require(! tunnelConsumerPaused(f.next, f.line, false), "repeated hold required two releases");
     }
     teardown();
 }

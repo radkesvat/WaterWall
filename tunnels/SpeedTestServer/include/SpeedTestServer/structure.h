@@ -85,10 +85,6 @@ typedef struct speedtestserver_tstate_s
 
 typedef struct speedtestserver_lstate_s
 {
-    tunnel_feedback_wait_t  feedback;
-    tunnel_feedback_wait_t  upload_feedback;
-    tunnel_t               *tunnel;
-    line_t                 *line;
     splice_stream_t        *recv_stream;
     speedtest_data_t        data;
     uint32_t                stream_id;
@@ -118,7 +114,6 @@ typedef struct speedtestserver_lstate_s
     speedtestserver_stats_t sender;
     speedtestserver_stats_t receiver;
     bool                    hello_received;
-    bool                    send_paused;
     bool                    send_scheduled;
     bool                    report_scheduled;
     bool                    sender_finished;
@@ -137,14 +132,12 @@ void speedtestserverTunnelOnPrepair(tunnel_t *t);
 void speedtestserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void speedtestserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void speedtestserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void speedtestserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void speedtestserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
+void speedtestserverOnProduce(tunnel_t *t, line_t *l);
+void speedtestserverProgress(tunnel_t *t, line_t *l);
 
 void speedtestserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void speedtestserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void speedtestserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void speedtestserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void speedtestserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void speedtestserverLinestateInitialize(speedtestserver_lstate_t *ls, tunnel_t *t, line_t *l);
 void speedtestserverLinestateDestroy(speedtestserver_lstate_t *ls);

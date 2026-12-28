@@ -120,22 +120,21 @@ tunnel_t *packetstostreamTunnelCreate(node_t *node)
 
     packetstostream_tstate_t *ts = tunnelGetState(t);
 
-    t->onLineCleanup = packetstostreamRetireOutputLine;
-    t->fnInitU    = &packetstostreamTunnelUpstreamInit;
-    t->fnEstU     = &packetstostreamTunnelUpstreamEst;
-    t->fnFinishU  = &packetstostreamTunnelUpstreamFinish;
-    t->fnPayloadU = &packetstostreamTunnelUpstreamPayload;
-    t->fnPauseU   = &packetstostreamTunnelUpstreamPause;
-    t->fnResumeU  = &packetstostreamTunnelUpstreamResume;
+    t->onLineCleanup   = packetstostreamRetireOutputLine;
+    t->onProtocolProgress = packetstostreamProgress;
+    t->fnInitU         = &packetstostreamTunnelUpstreamInit;
+    t->fnEstU          = &packetstostreamTunnelUpstreamEst;
+    t->fnFinishU       = &packetstostreamTunnelUpstreamFinish;
+    t->fnPayloadU      = &packetstostreamTunnelUpstreamPayload;
+    t->fnPacketPauseU  = &packetstostreamTunnelUpstreamPause;
+    t->fnPacketResumeU = &packetstostreamTunnelUpstreamResume;
 
     t->fnInitD    = &packetstostreamTunnelDownstreamInit;
     t->fnEstD     = &packetstostreamTunnelDownstreamEst;
     t->fnFinishD  = &packetstostreamTunnelDownstreamFinish;
     t->fnPayloadD = &packetstostreamTunnelDownstreamPayload;
-    t->fnPauseD   = &packetstostreamTunnelDownstreamPause;
-    t->fnResumeD  = &packetstostreamTunnelDownstreamResume;
 
-    t->onStart         = &packetstostreamTunnelOnStart;
+    t->onStart = &packetstostreamTunnelOnStart;
 
     t->onWorkerQuiesce = &packetstostreamTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &packetstostreamTunnelOnWorkerStop;
@@ -166,8 +165,8 @@ tunnel_t *packetstostreamTunnelCreate(node_t *node)
 
         /* The worker count is 8-bit, so the pointer array cannot overflow. */
         const size_t timer_array_bytes = (size_t) workers_count * sizeof(wtimer_t *);
-        ts->worker_timers         = memoryAllocateZero(timer_array_bytes);
-        ts->worker_timeout_timers = memoryAllocateZero(timer_array_bytes);
+        ts->worker_timers              = memoryAllocateZero(timer_array_bytes);
+        ts->worker_timeout_timers      = memoryAllocateZero(timer_array_bytes);
     }
 
     return t;

@@ -1,6 +1,7 @@
 #include "MuxClient/parent.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_progress.h"
 
 static void muxclientPingExpired(local_idle_item_t *item);
 static void muxclientPongDeadlineExpired(local_idle_item_t *item);
@@ -64,11 +65,10 @@ static bool muxclientProbeParent(tunnel_t *t, line_t *l)
     const uint64_t now = wloopNowMonotonicMS(getWorkerLoop(lineGetWID(l)));
     if (state->awaiting_pong || now < state->next_ping_at_ms)
         return true;
-    /* An unsent probe retains its due time without entering the FIFO or
+    /* An unsent probe retains its due time without queueing or
      * starting a reply deadline. */
-    if ((state->credit != NULL && ! muxCreditReady(state->credit)) || state->output.transport_paused ||
+    if ((state->credit != NULL && ! muxCreditReady(state->credit)) || tunnelConsumerPaused(t, l, true) ||
         muxParentOutputBusy(&state->output) || ! tunnelDispatchCanStartBatch(l) || tunnelPayloadPending(l, true) ||
-        bufferqueueGetEntryCount(&state->output.pending) != 0 ||
         (! state->credit && tunnelNeighborPayloadBlocked(t, l, true)))
         return true;
 
@@ -79,10 +79,13 @@ static bool muxclientProbeParent(tunnel_t *t, line_t *l)
     state->next_ping_at_ms    = now + ts->ping_interval_ms;
     state->pong_deadline_item = muxclientCreateKeepaliveItem(
         parent, &state->pong_deadline_item, muxclientPongDeadlineExpired, ts->pong_timeout_ms);
-    // Both timer callers retain the parent. Ping needs no encoded FIFO entry.
-    // The handoff can queue child output in the selected protocol's pump.
+    if (! state->credit)
+        return muxSendParentOutput(t, l, buf, NULL, kMuxFlagPing);
+
+    // Both timer callers retain the parent across the Credit handoff.
     muxclientWriteDirect(t, l, &state->output, buf);
-    muxclientDrainParentOutput(t, l);
+    if (muxParentActive(t, l) && ! muxParentOutputBusy(&state->output))
+        muxCreditPump(state->credit);
     return muxOutputParent(t, l) != NULL;
 }
 

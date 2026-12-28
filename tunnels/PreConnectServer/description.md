@@ -29,12 +29,10 @@ TcpListener -> TlsServer -> PreConnectServer -> TcpConnector
 
 - The server selects TCP at `Init`. An offer without TCP closes the line.
 - While waiting, the server discards empty buffers without extending the
-  deadline or changing a pending `Pause`.
-- The first nonempty payload triggers `Init` toward `next`. After `Init`,
-  the server relays any outstanding `Pause`, then forwards the original
-  payload and any bytes that arrived meanwhile in order. An early `Resume`
-  clears a pending `Pause`. A `Resume` submitted during `Init` follows
-  the first payload.
+  deadline or affecting flow control.
+- The first nonempty payload triggers `Init` toward `next`. The new branch
+  immediately inherits any current hold on replies. The server forwards
+  the first payload before any input that arrived during `Init`.
 - A line that sends no bytes before its monotonic
   `initial-idle-timeout-ms` deadline is closed. Each worker maintains its own
   waiting-line expiry table. If the expiry callback has not run yet, a first
@@ -57,9 +55,9 @@ starts an orderly close toward the previous node. WaterWall releases
 the line after all participants retire.
 
 The first nonempty payload removes the deadline before opening the next
-branch. Later input waits at the receiving slot behind `Init`, any live
-`Pause` and the first payload. Closing the input side withdraws its saved
-hold even before a queued `Resume` can run. After that first handoff the server clears its protocol
+branch. Later input waits at the receiving slot behind `Init` and the
+first payload. Closing the input side withdraws its hold. After that first
+handoff the server clears its protocol
 state and forwards waiting and future events transparently.
 A queued `Finish` still follows the initialized path.
 

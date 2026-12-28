@@ -67,8 +67,8 @@ void muxCreditAttach(mux_credit_parent_t *credit, mux_cid_t cid, line_t *child, 
 void muxCreditDetach(mux_credit_parent_t *credit, mux_cid_t cid, bool reset);
 
 /* Each operation below can close either exact line. Input transfers on all
- * paths. Start after carrier Init (client) or before Est (server). Parent
- * Resume clears output.transport_paused then calls muxCreditPump. */
+ * paths. Start after carrier Init (client) or before Est (server). Output waits
+ * resume the pump when the carrier can write again. */
 void muxCreditStart(mux_credit_parent_t *credit);
 void muxCreditPump(mux_credit_parent_t *credit);
 void muxCreditReceive(mux_credit_parent_t *credit, sbuf_t *buf);
@@ -76,4 +76,8 @@ void muxCreditReceive(mux_credit_parent_t *credit, sbuf_t *buf);
  * detaching any child. Transfer complete residual input to live CIDs. */
 void muxCreditFinishInput(mux_credit_parent_t *credit);
 void muxCreditSend(mux_credit_parent_t *credit, mux_cid_t cid, sbuf_t *buf);
-void muxCreditSetPaused(mux_credit_parent_t *credit, mux_cid_t cid, bool paused);
+/* Route progress on the exact carrier or attached child to its pump. */
+void muxCreditParentProgress(mux_credit_parent_t *credit);
+void muxCreditChildProgress(mux_credit_parent_t *credit, mux_cid_t cid);
+/* Observe pressure once the consumer edge exists. */
+void muxCreditObserve(mux_credit_parent_t *credit, mux_cid_t cid);

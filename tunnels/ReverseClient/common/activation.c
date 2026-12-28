@@ -1,3 +1,4 @@
+#include "../../Internals/paired_streams.h"
 #include "structure.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_stream.h"
@@ -74,12 +75,24 @@ static void queueNestedPayload(reverseclient_pair_t *pair, sbuf_t *buf)
     }
     activation->reentry_bytes += (uint32_t) length;
     ++activation->reentry_deliveries;
-    if (! activation->source_held)
+    tunnelHoldPressure(pair->t, pair->transport_line, false);
+}
+
+static void refreshPair(reverseclient_pair_t *pair)
+{
+    tunnel_t  *t           = pair->t;
+    line_t    *destination = pair->destination_line;
+    line_t    *transport   = pair->transport_line;
+    const bool paused      = pairedConsumerPaused(t, destination, true);
+    if (transport)
     {
-        activation->source_held = true;
-        if (! activation->destination_paused)
-            tunnelNextUpstreamPause(pair->t, pair->transport_line);
+        const bool returning = pairedConsumerPaused(t, transport, true);
+        pairedSourcePressure(t, destination, false, returning);
+        if (! pair->activation.dispatching || paused)
+            pairedSourcePressure(t, transport, false, paused);
     }
+    if (! paused && pair->activation.dispatching)
+        reverseclientScheduleWake(pair);
 }
 
 static void replay(void *userdata)
@@ -108,24 +121,9 @@ static void replay(void *userdata)
             reverseclientScheduleWake(pair);
             break;
         }
-        if (! transport && pair->destination_read_paused)
-        {
-            pair->destination_read_paused = false;
-            tunnelNextUpstreamResume(t, destination);
-            continue;
-        }
-        if (pair->pending_destination_pause)
-        {
-            pair->pending_destination_pause = false;
-            if (! transport || ! tunnelCanSend(t, transport, true))
-                continue;
-            pair->destination_read_paused   = true;
-            tunnelNextUpstreamPause(t, destination);
-            continue;
-        }
         if (tunnelPayloadPending(destination, true))
         {
-            const bool waiting = tunnelAfterPayload(destination, true, &pair->delivery, replay, pair);
+            const bool waiting = tunnelNotifyDelivery(t, destination, true, false);
             discard    waiting; // Pair retirement and worker Stop own cancellation.
             break;
         }
@@ -134,14 +132,11 @@ static void replay(void *userdata)
             activation->dispatching = false;
             if (! transport)
                 reverseclientClosePair(pair, kReverseClientCloseInternal);
-            else if (activation->source_held && ! activation->destination_paused)
-            {
-                activation->source_held = false;
-                tunnelNextUpstreamResume(t, transport);
-            }
+            else
+                refreshPair(pair);
             break;
         }
-        if (activation->destination_paused)
+        if (pairedWaitWritable(t, destination, true))
             break;
 
         sbuf_t *buf;
@@ -165,11 +160,21 @@ static void replay(void *userdata)
     }
 }
 
+void reverseclientProgress(tunnel_t *t, line_t *line)
+{
+    reverseclient_pair_t *pair = ((reverseclient_lstate_t *) lineGetState(line, t))->pair;
+    if (tunnelNotified(t, line, true, kNotifyPressure))
+        refreshPair(pair);
+    if (tunnelNotified(t, line, true, kNotifyDelivery | kNotifyWritable))
+        replay(pair);
+}
+
 void reverseclientScheduleWake(reverseclient_pair_t *pair)
 {
     // The pair is registered through cancellation or delivery. Stop
     // handles any refusal after the loop has closed normal admission.
-    if (! wloopDeferPending(&pair->wake) && ! tunnelFeedbackPending(&pair->delivery))
+    if (! wloopDeferPending(&pair->wake) &&
+        ! tunnelNotifyPending(pair->t, pair->destination_line, true, kNotifyDelivery | kNotifyWritable))
         discard wloopDefer(getCurrentWorkerLoop(), &pair->wake, replay, pair);
 }
 
@@ -179,7 +184,7 @@ static void startDestination(reverseclient_pair_t *pair, sbuf_t *buf)
     line_t                     *destination = pair->destination_line;
     tunnel_t                   *t           = pair->t;
 
-    /* Keep the coalesced body ahead of input arriving during Init, Pause or replay. */
+    /* Keep the coalesced body ahead of input arriving during Init or replay. */
     if (sbufGetLength(buf) == 0)
     {
         lineReuseBuffer(pair->transport_line, buf);
@@ -195,11 +200,10 @@ static void startDestination(reverseclient_pair_t *pair, sbuf_t *buf)
         activation->initial_payload = buf;
     }
 
-    activation->dispatching     = true;
-    pair->destination_init_sent = true;
+    activation->dispatching          = true;
     const reverseclient_tstate_t *ts = tunnelGetState(t);
     tunnelSelectUpstreamInit(t, destination, ts->destination_entry);
-    reverseclientScheduleWake(pair);
+    refreshPair(pair);
 }
 
 void reverseclientReceiveActivation(reverseclient_pair_t *pair, sbuf_t *buf)

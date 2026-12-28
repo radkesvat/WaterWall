@@ -2,12 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void tlsserverWireReady(void *userdata)
-{
-    tlsserver_lstate_t *ls = userdata;
-    tlsserverResumeBackend(ls->tunnel, ls->line, ls);
-}
-
 void tlsserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
@@ -45,18 +39,10 @@ void tlsserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             goto failed;
         sbufShiftRight(buf, (size_t) written);
     }
-    /* A transport can block without Pause. Gate the next plaintext input
-     * until it has accepted the current ciphertext and can receive again. */
-    if ((tunnelNeighborPayloadBlocked(t, l, false) || tunnelPressurePending(t, l, false)) && tunnelCanSend(t, l, false))
-    {
-        if (! tunnelDecide(t, l, false, kTunnelDecisionWritable, false, &ls->direct_ready, tlsserverWireReady, ls))
-        {
-            lineReuseBuffer(l, buf);
-            tunnelFailLine(t, l);
-            return;
-        }
-        tlsserverPauseBackend(t, l);
-    }
+    /* The current batch is already handed off. An admission stall can still
+     * prevent the transport from accepting the next plaintext input. */
+    if (tunnelWriteDownstream(t, l) == kTunnelFlowWaiting)
+        tunnelHoldDownstreamInput(t, l);
     lineReuseBuffer(l, buf);
     return;
 

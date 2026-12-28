@@ -1,4 +1,6 @@
 #include "WireGuardServer/structure.h"
+#include "tunnel_admission.h"
+#include "tunnel_flow_advanced.h"
 
 enum
 {
@@ -112,8 +114,18 @@ void wireguardserverRetryOrphanCloses(server_t *state)
 bool wireguardserverIngressAvailable(ingress_t *ingress, bool require_writable)
 {
     mutexLock(&ingress->lock);
-    const bool available =
-        ingress->line != NULL && ! atomicLoad(&ingress->closing) && (! require_writable || ! ingress->paused);
+    line_t *line      = ingress->line;
+    bool    available = line && ! atomicLoad(&ingress->closing);
+    if (available && require_writable)
+    {
+        // A previous job in this worker batch can change the hold before
+        // the owner publishes it. Keep the probe side-effect free under lock.
+        if (currentThreadOwnsWorker(ingress->worker))
+            available = lineCanStartWork(line, ingress->owner) && tunnelOutputOpen(ingress->owner, line, false) &&
+                        ! tunnelConsumerPaused(ingress->owner, line, false);
+        else
+            available = ! ingress->paused;
+    }
     mutexUnlock(&ingress->lock);
     return available;
 }

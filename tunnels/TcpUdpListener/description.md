@@ -187,8 +187,8 @@ close or message the associated TCP control line.
 - creates one internal `TcpListener`
 - creates one internal `UdpListener`
 - passes the same `settings` object to both child listeners
-- forwards Init, payload and pressure upstream from either listener
-- lets WaterWall order Finish on the selected path
+- forwards Init and payload upstream from either listener
+- lets WaterWall track pressure and order Finish on the selected path
 - returns downstream events through the child that accepted the line
 
 ### Lifecycle And Direction Rules

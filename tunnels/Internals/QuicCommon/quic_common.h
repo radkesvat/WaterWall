@@ -11,8 +11,6 @@ typedef struct quic_output
 {
     TunnelFlowRoutinePayload wire_payload;
     TunnelFlowRoutinePayload application_payload;
-    TunnelFlowRoutinePause   application_pause;
-    TunnelFlowRoutineResume  application_resume;
 } quic_output_t;
 
 typedef struct quic_worker
@@ -54,6 +52,7 @@ bool quicConfigureTunnel(tunnel_t *t, const quic_node_settings_t *settings, cons
 /* A client opens the next-side carrier at once. A server waits for
  * authenticated stream opening before creating its next-side service. */
 void quicStartLine(tunnel_t *t, line_t *line);
+void quicProtocolProgress(tunnel_t *t, line_t *line);
 void quicSlotDestroy(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void quicSubmitApplication(tunnel_t *t, line_t *l, sbuf_t *buffer);
 void quicSubmitCarrier(tunnel_t *t, line_t *l, sbuf_t *buffer);
@@ -63,8 +62,6 @@ void quicSubmitCarrier(tunnel_t *t, line_t *l, sbuf_t *buffer);
 void quicFinishApplication(tunnel_t *t, line_t *l);
 void quicFinishCarrier(tunnel_t *t, line_t *l);
 void quicRelayEst(tunnel_t *t, line_t *l);
-void quicSetApplicationPaused(tunnel_t *t, line_t *l, bool paused);
-void quicSetCarrierPaused(tunnel_t *t, line_t *l, bool paused);
 
 void quicCloseAdmission(tunnel_t *t);
 void quicQuiesceWorker(tunnel_t *t, wid_t wid);

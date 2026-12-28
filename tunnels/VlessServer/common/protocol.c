@@ -1,6 +1,7 @@
 #include "internal.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 
 /* Gather exactly one destination. Partial fields stay in the reader until the next callback. */
 static vless_header_result_t readDestination(vlessserver_lstate_t *ls, address_context_t *out)
@@ -73,8 +74,6 @@ static bool vlessserverStartTcpBranch(tunnel_t *t, line_t *l, const address_cont
     /* TCP selection and its retained tail belong to the same input frame. */
     ls->phase = kVlessServerPhaseTcp;
     tunnelNextUpstreamInit(t, l);
-    if (ls->response_paused && tunnelCanSend(t, l, false))
-        tunnelNextUpstreamPause(t, l);
     sbuf_t *out;
     while ((out = bufferqueuePopFront(&ls->pending_up)) != NULL)
         tunnelNextUpstreamPayload(t, l, out);

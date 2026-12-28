@@ -23,6 +23,7 @@ static void muxclientCheckIdle(tunnel_t *t, line_t *parent_l)
 
 static const mux_role_t muxclientRole = {
     .orientation = kMuxChildrenTowardPrev,
+    .set_blocked = muxclientSetDetachedPaused,
     .defer       = muxclientDeferChild,
     .loss        = muxclientHandleParentLoss,
     .idle        = muxclientCheckIdle,

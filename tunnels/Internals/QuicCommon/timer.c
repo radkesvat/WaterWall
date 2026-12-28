@@ -1,11 +1,16 @@
 #include "runtime.h"
 
+void quicCancelProgress(quic_context_t *context)
+{
+    sessionCancelMember(context->tunnel, context->application_line);
+    sessionCancelMember(context->tunnel, context->carrier_line);
+    context->release_pressure = context->resume_carrier = false;
+    context->output_ready                               = NULL;
+}
+
 void quicCancelWakeups(quic_context_t *context)
 {
-    tunnelCancelFeedback(&context->release_pressure);
-    tunnelCancelFeedback(&context->resume_carrier);
-    tunnelCancelFeedback(&context->output_ready);
-    tunnelCancelFeedback(&context->reader_gone);
+    quicCancelProgress(context);
     if (wloopDeferPending(&context->pump_deferred))
         discard wloopDeferCancel(getWorkerLoop(context->wid), &context->pump_deferred);
     wtimerDeleteAndClear(&context->timer);

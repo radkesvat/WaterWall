@@ -145,10 +145,10 @@ static tunnel_t completeTunnel(void)
         .fnEstD           = tunnelFlow,
         .fnFinishU        = tunnelFlow,
         .fnFinishD        = tunnelFlow,
-        .fnPauseU         = tunnelFlow,
-        .fnPauseD         = tunnelFlow,
-        .fnResumeU        = tunnelFlow,
-        .fnResumeD        = tunnelFlow,
+        .fnPacketPauseU   = tunnelFlow,
+        .fnPacketPauseD   = tunnelFlow,
+        .fnPacketResumeU  = tunnelFlow,
+        .fnPacketResumeD  = tunnelFlow,
         .onPrepare        = tunnelStatus,
         .onStart          = tunnelStatus,
         .onQuiesceRequest = tunnelLifecycle,
@@ -181,10 +181,10 @@ static void verifyTotalCallbackChecker(void)
     REQUIRE_MISSING_CALLBACK(fnEstD);
     REQUIRE_MISSING_CALLBACK(fnFinishU);
     REQUIRE_MISSING_CALLBACK(fnFinishD);
-    REQUIRE_MISSING_CALLBACK(fnPauseU);
-    REQUIRE_MISSING_CALLBACK(fnPauseD);
-    REQUIRE_MISSING_CALLBACK(fnResumeU);
-    REQUIRE_MISSING_CALLBACK(fnResumeD);
+    REQUIRE_MISSING_CALLBACK(fnPacketPauseU);
+    REQUIRE_MISSING_CALLBACK(fnPacketPauseD);
+    REQUIRE_MISSING_CALLBACK(fnPacketResumeU);
+    REQUIRE_MISSING_CALLBACK(fnPacketResumeD);
     REQUIRE_MISSING_CALLBACK(onPrepare);
     REQUIRE_MISSING_CALLBACK(onStart);
     REQUIRE_MISSING_CALLBACK(onQuiesceRequest);

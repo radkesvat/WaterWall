@@ -15,5 +15,3 @@ void wireguardclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *packet
 void wireguardclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void wireguardclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *packet);
 void wireguardclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void wireguardclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void wireguardclientTunnelDownstreamResume(tunnel_t *t, line_t *l);

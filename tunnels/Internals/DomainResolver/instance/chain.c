@@ -14,6 +14,11 @@ tunnel_t *domainresolverDnsHeadOwner(tunnel_t *head)
 
 /* The head is the creator on this branch. Its private virtual socket
  * belongs to the resolver and never enters the application callback path. */
+static void domainresolverDnsHeadProgress(tunnel_t *head, line_t *line)
+{
+    domainresolverTransportWritable(domainresolverDnsHeadOwner(head), line);
+}
+
 static void domainresolverDnsHeadEst(tunnel_t *head, line_t *line)
 {
     domainresolverTransportEst(domainresolverDnsHeadOwner(head), line);
@@ -27,16 +32,6 @@ static void domainresolverDnsHeadCleanup(tunnel_t *head, line_t *line, line_clea
 static void domainresolverDnsHeadPayload(tunnel_t *head, line_t *line, sbuf_t *buffer)
 {
     domainresolverTransportPayload(domainresolverDnsHeadOwner(head), line, buffer);
-}
-
-static void domainresolverDnsHeadPause(tunnel_t *head, line_t *line)
-{
-    domainresolverTransportPause(domainresolverDnsHeadOwner(head), line);
-}
-
-static void domainresolverDnsHeadResume(tunnel_t *head, line_t *line)
-{
-    domainresolverTransportResume(domainresolverDnsHeadOwner(head), line);
 }
 
 tunnel_t *domainresolverCreateDnsHead(tunnel_t *owner)
@@ -56,10 +51,9 @@ tunnel_t *domainresolverCreateDnsHead(tunnel_t *owner)
         return NULL;
     ((domainresolver_dns_head_t *) tunnelGetState(head))->owner = owner;
     head->fnEstD                                                = domainresolverDnsHeadEst;
+    head->onProtocolProgress                                    = domainresolverDnsHeadProgress;
     head->onLineCleanup                                         = domainresolverDnsHeadCleanup;
     head->fnPayloadD                                            = domainresolverDnsHeadPayload;
-    head->fnPauseD                                              = domainresolverDnsHeadPause;
-    head->fnResumeD                                             = domainresolverDnsHeadResume;
     ts->dns_head_node.instance                                  = head;
     return head;
 }

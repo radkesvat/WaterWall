@@ -37,8 +37,7 @@ void muxclientTunnelUpstreamInit(tunnel_t *t, line_t *child_l)
     }
     parent_ls->connection_id = new_cid;
 
-    // The writer gate is already in place. WW orders any inherited
-    // Pause behind Est, even if the producer writes from Est.
+    // The writer gate is already in place for a producer that writes from Est.
     tunnelPrevDownstreamEst(t, child_l);
     muxclientSyncChildSource(t, child_ls);
 }

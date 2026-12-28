@@ -3,6 +3,7 @@
 #include "splice_buffer.h"
 #include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 #include "wfrand.h"
 
 static bool fallbackReplayBatchFits(fallback_replay_t *replay, buffer_pool_t *pool, size_t additional_bytes)
@@ -140,7 +141,7 @@ static fallback_replay_result_e fallbackReplaySchedule(fallback_replay_t *replay
 {
     if (replay->closing)
         return kFallbackReplayGone;
-    if (replay->startup || replay->dispatching || replay->scheduled || replay->held ||
+    if (replay->startup || replay->dispatching || replay->scheduled || tunnelInputHeld(owner, line, true) ||
         bufferqueueGetEntryCount(&replay->pending) == 0)
         return kFallbackReplayOk;
     if (replay->config->delay_ms == 0 && replay->config->zero_delay_mode == kFallbackReplayCallerDriven)
@@ -274,48 +275,17 @@ fallback_replay_result_e fallbackReplaySubmit(fallback_replay_t *replay, tunnel_
     return fallbackReplaySchedule(replay, owner, line, task);
 }
 
-static void fallbackReplayWritable(void *userdata)
+/* A due batch belongs to this delay window. Keep later uploads with WW
+ * through its final piece, including the feedback from that handoff. */
+static fallback_replay_result_e fallbackReplayWait(tunnel_t *owner, line_t *line, tunnel_progress_t progress)
 {
-    /* The scoped decision already admitted and protects this slot. */
-    fallback_replay_t *replay = userdata;
-    replay->deferred_task(replay->deferred_owner, replay->deferred_line);
-}
-
-/* Freeze the due batch. Later input belongs to a later delay window and
- * stays with the dispatcher while this writer waits for the selected hop. */
-static fallback_replay_result_e waitForBranch(fallback_replay_t *replay, tunnel_t *owner, line_t *line)
-{
-    if (! replay->held)
-    {
-        replay->held = true;
-        tunnelBlockUpstreamPayload(owner, line);
-        if (! replay->paused)
-        {
-            tunnelPrevDownstreamPause(owner, line);
-            if (! lineCanStartWork(line, owner))
-                return kFallbackReplayGone;
-        }
-    }
-    if (! replay->paused &&
-        ! tunnelDecide(
-            owner, line, true, kTunnelDecisionWritable, false, &replay->writable, fallbackReplayWritable, replay))
+    if (! lineCanStartWork(line, owner) || tunnelOutputSealed(owner, line, true))
+        return kFallbackReplayGone;
+    if (progress == kTunnelFlowStopped)
         return kFallbackReplayRefused;
-    return kFallbackReplayOk;
-}
-
-void fallbackReplayPressure(fallback_replay_t *replay, tunnel_t *owner, line_t *line, bool paused)
-{
-    replay->paused = paused;
-    if (replay->held)
-    {
-        if (! paused && waitForBranch(replay, owner, line) == kFallbackReplayRefused)
-            tunnelFailLine(owner, line);
-        return;
-    }
-    if (paused)
-        tunnelPrevDownstreamPause(owner, line);
-    else
-        tunnelPrevDownstreamResume(owner, line);
+    assert(progress == kTunnelFlowWaiting);
+    tunnelHoldUpstreamInput(owner, line);
+    return lineCanStartWork(line, owner) ? kFallbackReplayOk : kFallbackReplayGone;
 }
 
 fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
@@ -329,8 +299,9 @@ fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_
     if (replay->startup || replay->dispatching)
         return kFallbackReplayOk;
 
-    if (replay->paused || tunnelPressurePending(owner, line, true) || tunnelNeighborPayloadBlocked(owner, line, true))
-        return waitForBranch(replay, owner, line);
+    const tunnel_progress_t progress = tunnelWriteUpstream(owner, line);
+    if (progress != kTunnelFlowProceed)
+        return fallbackReplayWait(owner, line, progress);
 
     sbuf_t *batch = fallbackReplayTakeBatch(replay, lineGetBufferPool(line), kTunnelPayloadHandoffBytes);
     if (batch != NULL)
@@ -341,14 +312,21 @@ fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_
         fallback_replay_result_e result = fallbackReplayDispatch(replay, owner, line, batch, task);
         if (result != kFallbackReplayOk)
             return result;
-        if (more || replay->held)
-            return waitForBranch(replay, owner, line);
+        if (more || tunnelInputHeld(owner, line, true))
+        {
+            /* Publish the hold before yielding. The next piece or final
+             * settlement can run before an independent task returns. */
+            tunnelHoldUpstreamInput(owner, line);
+            if (! lineCanStartWork(line, owner) || tunnelOutputSealed(owner, line, true))
+                return kFallbackReplayGone;
+            if (tunnelYieldWriter(owner, line, true) == kTunnelFlowStopped)
+                return kFallbackReplayRefused;
+            return lineCanStartWork(line, owner) ? kFallbackReplayOk : kFallbackReplayGone;
+        }
     }
-    else if (replay->held)
+    else if (tunnelInputHeld(owner, line, true))
     {
-        replay->held = false;
-        tunnelUnblockUpstreamPayload(owner, line);
-        tunnelPrevDownstreamResume(owner, line);
+        tunnelReleaseUpstreamInput(owner, line);
         if (! lineCanStartWork(line, owner))
             return kFallbackReplayGone;
     }
@@ -391,7 +369,6 @@ void fallbackReplayCloseFromPrev(fallback_replay_t *replay, line_t *line)
 
 void fallbackReplayDestroy(fallback_replay_t *replay, buffer_pool_t *pool)
 {
-    tunnelCancelFeedback(&replay->writable);
     if (wloopDeferPending(&replay->deferred))
         discard wloopDeferCancel(replay->deferred.loop, &replay->deferred);
     fallbackReplayDiscardPending(replay, pool);

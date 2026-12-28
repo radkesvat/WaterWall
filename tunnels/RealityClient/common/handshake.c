@@ -1,12 +1,12 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 
-bool realityclientReleaseApplication(tunnel_t *t, line_t *l, realityclient_lstate_t *ls)
+void realityclientReleaseApplication(tunnel_t *t, line_t *l)
 {
-    if (ls->read_paused && tunnelCanSend(t, l, false))
-        tunnelNextUpstreamPause(t, l);
-    return tunnelStartupOpen(&ls->startup, false);
+    tunnelRequireControlInput(t, l, false, false);
+    tunnelStartupOpen(t, l, false);
 }
 
 static void realityclientClearHandshakeTemporaries(tlsclient_handshake_binding_t  *tls_binding,
@@ -74,7 +74,8 @@ void realityclientHandshakeReady(tunnel_t *t, line_t *l)
         if (tlsclientTunnelDeinitAfterHandshake(ts->tls_tunnel, l, &pending_raw))
         {
             ls->phase = kRealityClientPhaseRealityActive;
-            accepted  = realityclientReleaseApplication(t, l, ls);
+            realityclientReleaseApplication(t, l);
+            accepted = true;
         }
     }
     else if (ls->tls_version == kRealityV2Tls13 && tlsclientTunnelBeginTakeoverDrain(ts->tls_tunnel, l, &pending_raw))

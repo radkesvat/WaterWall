@@ -18,11 +18,8 @@ void socks5clientLinestateInitialize(socks5client_lstate_t *ls, tunnel_t *t, lin
 
 void socks5clientLinestateDestroy(socks5client_lstate_t *ls)
 {
-    if (ls->kind == kSocks5ClientLineKindDirect)
-        tunnelCancelFeedback(&ls->startup.release);
-    else if (ls->kind == kSocks5ClientLineKindUdpApplication)
+    if (ls->kind == kSocks5ClientLineKindUdpApplication)
     {
-        tunnelCancelFeedback(&ls->relay_ready);
         if (wloopDeferPending(&ls->wake))
             discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->wake);
         bufferqueueDestroy(&ls->pending_up);

@@ -1,3 +1,4 @@
+#include "../../Internals/paired_pressure.h"
 #include "auth.h"
 #include "internal.h"
 
@@ -104,16 +105,11 @@ static bool startTcpService(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
         service_ls->owned_next->owned_prev = service_ls;
     ts->owned_backends[wid] = service_ls;
 
-    /* The service orders Init, the saved receiver hold and the first body.
-     * A later Est reaction is a new permission change on that same edge. */
+    /* Publish both ends before Init and inherit pressure before the first body. */
     tunnelNextUpstreamInit(t, service);
     if (! lineCanStartWork(line, t) || ! tunnelCanSend(t, service, true))
         return false;
-    if (ls->response_paused && tunnelCanSend(t, line, false))
-    {
-        ls->response_paused = false;
-        tunnelNextUpstreamPause(t, service);
-    }
+    pairedPressureStart(t, line, service);
     return true;
 }
 

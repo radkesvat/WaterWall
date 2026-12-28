@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MuxCommon/mux_line.h"
+#include "fixtures/payload_gate.h"
 #include "mux_fixture.h"
 
 /* Configure exact synthetic limits on a newly built, still empty parent.
@@ -17,6 +18,46 @@ static void setReceiveLimits(mux_line_t *parent, mux_limits_t *limits, uint32_t 
                    "could not set the fixture's receive ceiling");
 }
 
+/* Several CIDs can independently stall at this test endpoint. A
+ * capacity wait tests delivery separately from advisory pressure. */
+static line_t *decodedGates[32];
+
+static tunnel_readiness_t checkDecodedGate(tunnel_t *t, line_t *line, const sbuf_t *buf, tunnel_payload_plan_t *plan)
+{
+    discard t;
+    discard buf;
+    discard plan;
+    for (size_t i = 0; i < ARRAY_SIZE(decodedGates); ++i)
+        if (decodedGates[i] == line)
+            return kPayloadBlocked;
+    return kPayloadReady;
+}
+
+static void setDecodedGate(tunnel_t *receiver, line_t *line, bool upstream, bool blocked)
+{
+    static const tunnel_payload_admission_t rule = {.check = checkDecodedGate, .park = twfPayloadGateWait};
+    const tunnel_payload_admission_t **slot = upstream ? &receiver->payloadAdmissionU : &receiver->payloadAdmissionD;
+    twfRequire(! *slot || *slot == &rule, "decoded gate would replace another admission rule");
+    *slot        = &rule;
+    size_t empty = ARRAY_SIZE(decodedGates);
+    for (size_t i = 0; i < ARRAY_SIZE(decodedGates); ++i)
+    {
+        if (decodedGates[i] == line)
+        {
+            if (! blocked)
+            {
+                decodedGates[i] = NULL;
+                tunnelWakePayload(receiver, line, upstream);
+            }
+            return;
+        }
+        if (! decodedGates[i])
+            empty = i;
+    }
+    twfRequire(blocked && empty < ARRAY_SIZE(decodedGates), "no matching test gate");
+    decodedGates[empty] = line;
+}
+
 /* Directly inject a decoded delivery into the normal WW receive direction.
  * The destination supplies the gate. The parser cases use carrier frames. */
 static bool queueDecoded(mux_line_t *child, sbuf_t *buf)
@@ -24,10 +65,7 @@ static bool queueDecoded(mux_line_t *child, sbuf_t *buf)
     tunnel_t *mux      = child->t;
     line_t   *line     = child->l;
     bool      upstream = ! muxToCarrierUpstream(child->parent);
-    if (upstream)
-        tunnelBlockUpstreamPayload(mux->next, line);
-    else
-        tunnelBlockDownstreamPayload(mux->prev, line);
+    setDecodedGate(upstream ? mux->next : mux->prev, line, upstream, true);
     buf = muxPrepareQueuedPayload(lineGetBufferPool(line), buf);
     return tunnelSubmitPayload(mux, line, upstream, buf, NULL, NULL) == kTunnelPayloadQueued;
 }
@@ -97,10 +135,7 @@ static void exerciseSkewedArrival(tunnel_t *mux, line_t *carrier, line_t *older,
                    lineQueuedCost(older, up).charge == 2 * charge &&
                    muxChildQueueUsage(parent->parent_state).charge == 2 * charge,
                "arrival overflow displaced a larger sibling or released an unrelated charge");
-    if (up)
-        tunnelUnblockUpstreamPayload(mux->next, older);
-    else
-        tunnelUnblockDownstreamPayload(mux->prev, older);
+    setDecodedGate(up ? mux->next : mux->prev, older, up, false);
     twfRequire((up ? trace->next_payload_bytes : trace->prev_payload_bytes) == 2 * kEntry &&
                    ! muxChildQueueUsage(parent->parent_state).charge,
                "the surviving child could not drain both earlier records");

@@ -1,6 +1,7 @@
 #include "HttpCommon/receive.h"
 #include "tunnel_admission.h"
-#include "tunnel_pressure.h"
+#include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 enum
 {
@@ -37,7 +38,7 @@ bool httpReceiveSettle(buffer_stream_t *stream, size_t max_bytes)
 
 void httpReceiveDestroy(http_receive_t *receive, buffer_pool_t *pool)
 {
-    tunnelCancelFeedback(&receive->wake);
+    httpReceiveUnlink(receive);
     if (receive->active != NULL)
         bufferpoolReuseBuffer(pool, receive->active);
     if (receive->websocket_body != NULL)
@@ -78,61 +79,90 @@ http_websocket_result_t httpReceiveWebSocketStep(http_receive_t *receive, http_w
     return kHttpWebSocketData;
 }
 
-static void updatePressure(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream)
+void httpReceiveUnlink(http_receive_t *receive)
 {
-    const bool pause = receive->held || (receive->paused && ! receive->control_input);
-    if (receive->pause_sent == pause || ! tunnelCanSend(t, wire, ! upstream) ||
-        (! pause && tunnelFeedbackPending(&receive->wake)))
-        return;
-    receive->pause_sent = pause;
-    if (upstream)
-        tunnelPrevDownstreamPressure(t, wire, pause);
-    else
-        tunnelNextUpstreamPressure(t, wire, pause);
+    if (receive->target)
+    {
+        tunnelCancelNotify(receive->owner, receive->target, receive->upstream, kNotifyPressure | kNotifyDelivery);
+        receive->target = NULL;
+    }
 }
 
 void httpReceiveRetireSplit(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream)
 {
-    /* Each terminal writer can be waiting on the other reader's Pause.
-     * The retired leg discards later input and needs no delivery wake. */
-    const bool held       = receive->held;
-    const bool pause_sent = receive->pause_sent;
+    /* Neither the body nor its consumer can hold the surviving writer. */
+    tunnelCancelNotify(t, wire, upstream, kNotifyTurn | kNotifyIdle | kNotifyGateOpen | kNotifyPressure);
     httpReceiveDestroy(receive, lineGetBufferPool(wire));
-    *receive = (http_receive_t) {.pause_sent = pause_sent};
-    if (held)
-        (upstream ? tunnelUnblockUpstreamPayload : tunnelUnblockDownstreamPayload)(t, wire);
-    updatePressure(receive, t, wire, upstream);
+    *receive = (http_receive_t) {0};
+    tunnelReleaseInput(t, wire, upstream);
 }
 
-static void wakeReader(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream, TunnelFeedbackFn resume)
+/* A separate consumer only needs to wake a free reader. The body cursor
+ * has its own wake and control reads ignore inherited pressure. */
+static void updateReader(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream)
 {
-    if (receive->held && ! tunnelFeedbackPending(&receive->wake) &&
-        ! tunnelDecide(t, wire, upstream, kTunnelDecisionReady, true, &receive->wake, resume, lineGetState(wire, t)))
-        tunnelFailLine(t, wire);
+    if (receive->held)
+        return;
+    line_t *target = receive->target;
+    if (target && ! receive->control_input && tunnelOutputOpen(t, target, upstream))
+    {
+        if (! tunnelNotifyPressure(t, target, upstream, false))
+        {
+            tunnelFailLine(t, wire);
+            return;
+        }
+        if (tunnelConsumerPaused(t, target, upstream))
+        {
+            tunnelHoldPressure(t, wire, upstream);
+            return;
+        }
+    }
+    else if (target)
+        tunnelCancelNotify(t, target, upstream, kNotifyPressure);
+    tunnelReleaseInput(t, wire, upstream);
 }
 
-void httpReceivePressure(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream, bool paused,
-                         TunnelFeedbackFn resume)
+void httpReceiveTargetProgress(http_receive_t *receive)
 {
-    receive->paused = paused;
-    updatePressure(receive, t, wire, upstream);
-    if (! paused)
-        wakeReader(receive, t, wire, upstream, resume);
+    tunnel_t *t    = receive->owner;
+    line_t   *wire = receive->wire;
+    if (receive->held)
+    {
+        /* Recheck the body destination in the parser's own frame after
+         * earlier wire reactions settle. Parked wire input needs us. */
+        if (! tunnelNotifyIdle(t, wire, receive->upstream, true))
+            tunnelFailLine(t, wire);
+    }
+    else if (tunnelDispatchAdmitCallback(wire, t))
+        updateReader(receive, t, wire, receive->upstream);
 }
 
-void httpReceiveControl(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream, bool required,
-                        TunnelFeedbackFn resume)
+void httpReceiveLink(http_receive_t *receive, tunnel_t *t, line_t *wire, line_t *target, bool upstream)
+{
+    assert(target && target != wire && ! receive->target);
+    receive->owner    = t;
+    receive->wire     = wire;
+    receive->target   = target;
+    receive->upstream = upstream;
+    httpReceiveTargetProgress(receive);
+}
+
+void httpReceiveControl(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream, bool required)
 {
     if (receive->control_input == required)
         return;
     receive->control_input = required;
-    updatePressure(receive, t, wire, upstream);
+    tunnelRequireControlInput(t, wire, upstream, required);
+    updateReader(receive, t, wire, upstream);
     if (required && receive->held)
     {
         /* A reader parked on the body consumer can now be needed for
          * WINDOW_UPDATE. The wire may already hold those bytes. */
-        tunnelCancelFeedback(&receive->wake);
-        wakeReader(receive, t, wire, upstream, resume);
+        if (receive->target)
+            tunnelCancelNotify(t, receive->target, upstream, kNotifyDelivery | kNotifyPressure);
+        tunnelCancelNotify(t, wire, upstream, kNotifyIdle | kNotifyGateOpen | kNotifyPressure);
+        if (! tunnelRequestTurn(t, wire, upstream, true))
+            tunnelFailLine(t, wire);
     }
 }
 
@@ -149,7 +179,7 @@ static bool receiveCursorFits(const http_receive_t *receive)
 }
 
 http_receive_result_t httpReceiveCheck(http_receive_t *receive, tunnel_t *t, line_t *wire, line_t *target,
-                                       bool upstream, unsigned slices, TunnelFeedbackFn resume)
+                                       bool upstream, unsigned slices)
 {
     if (slices == 0)
         receive->bodies = 0;
@@ -158,7 +188,7 @@ http_receive_result_t httpReceiveCheck(http_receive_t *receive, tunnel_t *t, lin
     const bool more = httpReceiveHasInput(receive);
     const bool limit      = more && (slices >= kHttpReceiveQuantum || (slices != 0 && receive->websocket_body != NULL));
     const bool needs_body = target != NULL && ! receive->control_input;
-    const bool paused     = needs_body && receive->paused && more && (receive->held || limit);
+    const bool paused     = needs_body && more && (receive->held || limit) && tunnelConsumerPaused(t, target, upstream);
     /* A shared-line direction includes this reader's later input. Only
      * the immediate consumer can hold this reader's handoffs. */
     const bool busy = needs_body && (receive->separate ? receiveTargetBusy(receive, target, upstream)
@@ -170,70 +200,30 @@ http_receive_result_t httpReceiveCheck(http_receive_t *receive, tunnel_t *t, lin
 
     if (! receive->held)
     {
-        /* A replay can renew the same hold before the earlier cursor's
-         * pending producer release. The reader now needs the wake. */
-        tunnelCancelFeedback(&receive->wake);
+        if (receive->target)
+            tunnelCancelNotify(t, receive->target, upstream, kNotifyPressure);
         receive->held = true;
-        if (upstream)
-            tunnelBlockUpstreamPayload(t, wire);
-        else
-            tunnelBlockDownstreamPayload(t, wire);
-        updatePressure(receive, t, wire, upstream);
+        tunnelHoldInput(t, wire, upstream);
     }
+    bool waiting;
     if (paused)
-        return kHttpReceiveWaiting;
-    if (tunnelFeedbackPending(&receive->wake))
-        return kHttpReceiveWaiting;
-    if (busy && receive->separate)
-    {
-        if (! tunnelAfterLinkedPayloadFor(
-                t, wire, target, upstream, true, &receive->wake, resume, lineGetState(wire, t)))
-            return kHttpReceiveRejected;
-    }
-    else if (! tunnelDecide(t,
-                            wire,
-                            upstream,
-                            busy ? kTunnelDecisionWritable : kTunnelDecisionReady,
-                            true,
-                            &receive->wake,
-                            resume,
-                            lineGetState(wire, t)))
-        return kHttpReceiveRejected;
-    return kHttpReceiveWaiting;
+        waiting = tunnelNotifyPressure(t, target, upstream, true);
+    else if (busy && receive->separate)
+        waiting = tunnelNotifyDelivery(t, target, upstream, true);
+    else if (busy)
+        waiting = tunnelNotifyGateOpen(t, wire, upstream, true);
+    else
+        waiting = tunnelRequestTurn(t, wire, upstream, true);
+    return waiting ? kHttpReceiveWaiting : kHttpReceiveRejected;
 }
 
-void httpReceiveDone(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream, TunnelFeedbackFn release)
+void httpReceiveDone(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream)
 {
     receive->draining      = false;
     receive->paired_prefix = false;
     if (receive->held)
     {
         receive->held = false;
-        if (upstream)
-            tunnelUnblockUpstreamPayload(t, wire);
-        else
-            tunnelUnblockDownstreamPayload(t, wire);
+        updateReader(receive, t, wire, upstream);
     }
-
-    /* A completed cursor releases its input immediately. Reuse its
-     * wake to settle in-flight wire input and the final body's feedback
-     * before sending the one matching Resume on a live edge. */
-    if (! receive->pause_sent || (receive->paused && ! receive->control_input) ||
-        tunnelFeedbackPending(&receive->wake) || ! tunnelCanSend(t, wire, ! upstream))
-        return;
-    const bool pending = tunnelReceiverPayloadPending(t, wire, upstream);
-    if (pending || (! receive->control_input && tunnelPressurePending(t, wire, upstream)))
-    {
-        if (! tunnelDecide(t,
-                           wire,
-                           upstream,
-                           pending ? kTunnelDecisionInputDrained : kTunnelDecisionPressure,
-                           true,
-                           &receive->wake,
-                           release,
-                           lineGetState(wire, t)))
-            tunnelFailLine(t, wire);
-        return;
-    }
-    updatePressure(receive, t, wire, upstream);
 }

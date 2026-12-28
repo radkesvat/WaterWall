@@ -13,6 +13,7 @@
 #include "UdpListener/interface.h"
 #include "UdpListener/structure.h"
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
+#include "fixtures/payload_gate.h"
 #include "fixtures/protocols/adapter_feedback.h"
 #include "fixtures/protocols/udp_splice_fixture.h"
 #include "fixtures/raw_line.h"
@@ -165,11 +166,10 @@ static void setupFixture(udplistener_test_fixture_t *fixture)
     twfRequire(fixture->provider.close != NULL, "provider.close is null");
     twfRequire(fixture->provider.get_line_info != NULL, "provider.get_line_info is null");
     fixture->listener->onLineCleanup = udplistenerLinestateDestroy;
+    fixture->listener->onProtocolProgress = udplistenerProgress;
     fixture->listener->fnEstD     = udplistenerTunnelDownstreamEst;
     fixture->listener->fnFinishD  = udplistenerTunnelDownstreamFinish;
-    fixture->listener->fnPayloadD = udplistenerTunnelDownstreamPayload;
-    fixture->listener->fnPauseD   = udplistenerTunnelDownstreamPause;
-    fixture->listener->fnResumeD  = udplistenerTunnelDownstreamResume;
+    fixture->listener->fnPayloadD    = udplistenerTunnelDownstreamPayload;
     fixture->next = tunnelCreate(NULL, sizeof(udplistener_test_fixture_t *), 0);
     twfRequire(fixture->next != NULL, "failed to create dynamic endpoint recording tunnel");
     *(udplistener_test_fixture_t **) tunnelGetState(fixture->next) = fixture;
@@ -207,13 +207,13 @@ static void observeEndpointLoss(tunnel_t *owner, udplistener_dynamic_endpoint_ha
     f->provider.close(f->listener, handle);
 }
 
-static void closeProviderFromPeerDecision(void *userdata)
+static void closeProviderFromPeerCallback(void *userdata)
 {
     udplistener_test_fixture_t *f = userdata;
     f->provider.close(f->listener, f->reentrant_close_handle);
     twfRequire(! udplistenerFindDynamicEndpoint(f->listener, f->reentrant_close_handle) &&
                    lineTunnelIsAttached(f->accepted_line, f->next) && ! f->accepted_finish_calls,
-               "provider close interrupted its peer's active decision");
+               "provider close interrupted its peer's active callback");
 }
 
 static void testProviderLoss(void)
@@ -265,16 +265,10 @@ static void testProviderLoss(void)
                 }
                 if (mode == 5)
                 {
-                    tunnel_feedback_wait_t wait = {0};
-                    twfRequire(tunnelDecide(f.next,
-                                            f.accepted_line,
-                                            true,
-                                            kTunnelDecisionReady,
-                                            false,
-                                            &wait,
-                                            closeProviderFromPeerDecision,
-                                            &f),
-                               "provider peer decision refused");
+                    tunnel_drain_t wait = {0};
+                    twfRequire(tunnelRetainDrain(f.next, f.accepted_line, &wait) &&
+                                   tunnelRunDrain(&wait, closeProviderFromPeerCallback, &f),
+                               "provider peer callback refused");
                 }
                 else
                     wioCloseWithError(ep->wio, EIO);
@@ -400,6 +394,7 @@ static void testDynamicEndpointNonzeroOwnerWorker(void)
     twfRequire(fixture.listener != NULL && fixture.next != NULL, "failed to create nonzero-worker UdpListener chain");
     *(udplistener_nonzero_worker_fixture_t **) tunnelGetState(fixture.next) = &fixture;
     fixture.listener->onLineCleanup                                         = udplistenerLinestateDestroy;
+    fixture.listener->onProtocolProgress                                    = udplistenerProgress;
     fixture.next->fnInitU                                                   = recordNonzeroWorkerEndpointInit;
     fixture.next->fnPayloadU                                                = recordNonzeroWorkerEndpointPayload;
     fixture.next->fnFinishU                                                 = recordNonzeroWorkerEndpointFinish;
@@ -695,7 +690,7 @@ static void testDynamicEndpointInitCanCloseItselfReentrantly(unsigned terminatio
     twfRequire(udplistenerFindDynamicEndpoint(fixture.listener, res.handle) == NULL,
                "re-entrant endpoint close left a registry entry behind");
     line_t *line = fixture.accepted_line;
-    twfRequire(tunnelFeedbackPending(&ep->close_wake), "provider close decision was lost");
+    twfRequire(tunnelNotifyPending(fixture.listener, line, false, kNotifyTurn), "provider close turn was lost");
     twfRequire(lineIsAlive(line) && fixture.accepted_payload_calls == 0,
                "retiring provider published its pending input or interrupted the other tunnel");
     twfRequire(! fixture.provider.get_line_info(fixture.listener, line, &(udplistener_dynamic_line_info_t) {0}),
@@ -768,12 +763,12 @@ static void testDynamicEndpointIngressPinningPauseAndFinish(void)
     twfRequire(lineGetRoutingContext(line)->local_listener_port == res.bound_local_port,
                "dynamic client line lost its bound listener port");
 
-    tunnelPrevDownstreamPause(fixture.next, line);
+    tunnelHoldUpstreamInput(fixture.next, line);
     payload = bufferpoolGetSmallBuffer(fixture.env.pool);
     sbufSetLength(payload, 1);
     udplistenerOnDynamicEndpointRead(ep->wio, payload);
     twfRequireEqualU32(fixture.accepted_payload_calls, 1, "pause did not drop dynamic endpoint ingress");
-    tunnelPrevDownstreamResume(fixture.next, line);
+    tunnelReleaseUpstreamInput(fixture.next, line);
 
     payload = bufferpoolGetSmallBuffer(fixture.env.pool);
     sbufSetLength(payload, 1);
@@ -1047,6 +1042,7 @@ static void testStaticSpliceRetirement(void)
         tunnel_t   *next   = twfCreateNextTunnel(&trace);
         tunnelBind(source, next);
         source->onLineCleanup         = udplistenerLinestateDestroy;
+        source->onProtocolProgress    = udplistenerProgress;
         source->fnPayloadD            = udplistenerTunnelDownstreamPayload;
         source->fnFinishD             = udplistenerTunnelDownstreamFinish;
         tunnel_t           *path[]    = {source, next};
@@ -1207,8 +1203,8 @@ static void sendFiltered(udplistener_test_fixture_t *fixture, udpsock_t *socket)
 static void pauseStaticPeer(tunnel_t *t, line_t *line)
 {
     recordEndpointInit(t, line);
-    tunnelPrevDownstreamPause(t, line);
-    tunnelPrevDownstreamResume(t, line);
+    tunnelHoldUpstreamInput(t, line);
+    tunnelReleaseUpstreamInput(t, line);
 }
 
 static void receiveStaticBatch(wevent_t *event)
@@ -1216,13 +1212,13 @@ static void receiveStaticBatch(wevent_t *event)
     udplistener_test_fixture_t *fixture = weventGetUserdata(event);
     sendFiltered(fixture, event->privdata);
     sendFiltered(fixture, event->privdata);
-    twfRequire(fixture->accepted_init_calls == 1 && fixture->accepted_payload_calls == 0,
-               "first delivery bypassed a pending startup pause");
+    twfRequire(fixture->accepted_init_calls == 1 && fixture->accepted_payload_calls == 2,
+               "a cleared startup hold discarded fresh UDP input");
 }
 
 static void testStaticInitPause(bool yield_first)
 {
-    twfSetCase("static UDP peer drops input waiting for Init Pause even when immediately resumed");
+    twfSetCase("static UDP uses current pressure at ingress and on private replay");
     udplistener_test_fixture_t fixture;
     setupFixture(&fixture);
     local_idle_table_t *tables[1] = {NULL};
@@ -1238,27 +1234,33 @@ static void testStaticInitPause(bool yield_first)
     lineRef(line);
     udplistener_lstate_t *ls = lineGetState(line, fixture.listener);
     if (yield_first)
-    {
         twfAdapterYieldFinish(&test);
-        twfRequire(ls->ingress != NULL && tunnelFeedbackPending(&ls->ingress->feedback),
-                   "static peer released input before the older FIFO suffix");
-        discard wloopProcessEvents(fixture.env.loop, 0);
+
+    // One datagram is already in dispatch. A private suffix must sample
+    // the latest pressure on the next arrival or on its own turn.
+    twf_payload_gate_t gate = {0};
+    for (unsigned incoming = 0; incoming < 2; ++incoming)
+    {
+        const unsigned before = fixture.accepted_payload_calls;
+        twfParkPayload(&gate, fixture.next, line, true);
+        sendFiltered(&fixture, &socket);
+        sendFiltered(&fixture, &socket);
+        twfRequire(tunnelPayloadPending(line, true) && ! tunnelDispatchHasRunnableEntries(line) && ls->ingress != NULL,
+                   "the second datagram crossed a still-parked handoff");
+        tunnelHoldPressure(fixture.next, line, true);
+        if (incoming)
+        {
+            sendFiltered(&fixture, &socket);
+            twfRequire(! ls->ingress, "an observed hold retained the private backlog");
+        }
+        twfReleasePayload(&gate);
+        twfRequire(fixture.accepted_payload_calls == before + 1 && ls->ingress == NULL,
+                   "an observed hold discarded an admitted datagram or released private input");
+        tunnelReleaseUpstreamInput(fixture.next, line);
+        sendFiltered(&fixture, &socket);
+        twfRequire(fixture.accepted_payload_calls == before + 2 && fixture.accepted_init_calls == 1,
+                   "static UDP peer did not accept fresh data after release");
     }
-    twfRequire(ls->ingress == NULL && ! ls->read_paused && fixture.accepted_payload_calls == 0,
-               "Resume resurrected a paused datagram");
-    sendFiltered(&fixture, &socket);
-    twfRequire(fixture.accepted_payload_calls == 1 && fixture.accepted_init_calls == 1,
-               "static UDP peer did not accept fresh data after Resume");
-    tunnelBlockUpstreamPayload(fixture.next, line);
-    sendFiltered(&fixture, &socket);
-    sendFiltered(&fixture, &socket);
-    twfRequire(tunnelPayloadPending(line, true) && ! tunnelDispatchHasRunnableEntries(line) && ls->ingress != NULL,
-               "the second datagram crossed a still-parked handoff");
-    tunnelPrevDownstreamPause(fixture.next, line);
-    tunnelPrevDownstreamResume(fixture.next, line);
-    tunnelUnblockUpstreamPayload(fixture.next, line);
-    twfRequire(fixture.accepted_payload_calls == 2 && ls->ingress == NULL,
-               "peer Pause discarded an admitted datagram or released held input");
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
     twfRequire(fixture.accepted_finish_calls == 1 && tables[0] == NULL, "peer drain failed");
     twfReleaseObservedLine(line);
@@ -1327,6 +1329,7 @@ int main(int argc, char **argv)
 #endif
         testProviderLoss();
         testStaticWriteReceipts();
+        testPausedListenerReadAtDeadline();
         testDynamicActivity();
         testStaticInitRefusal();
         testStaticInitPause(false);

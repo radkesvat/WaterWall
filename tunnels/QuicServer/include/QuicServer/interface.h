@@ -14,11 +14,7 @@ void quicserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_
 void quicserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void quicserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void quicserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void quicserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void quicserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void quicserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void quicserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void quicserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void quicserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void quicserverTunnelDownstreamResume(tunnel_t *t, line_t *l);

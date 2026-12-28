@@ -7,9 +7,8 @@ or UDP to the next Init and preserves the source and destination endpoint. Inval
 protocol bytes close the line. The line-mark case splits a 16-byte mark across two
 deliveries, checks that the next Init sees the complete mark with TCP, and verifies
 that only the trailing payload reaches the branch. The fixture also checks repeated
-Est and Pause/Resume, retirement after the initial FIFO drains, zeroed state and
-transparent forwarding through the original hop. Cases with 63, 64 or 65
-earlier events exercise delayed Init and FIFO order on a separate line.
+Est and idempotent holds, retirement after the initial FIFO drains, zeroed state and
+transparent forwarding through the original hop. Cases with two lines competing for one dispatch quantum exercise delayed Init and FIFO order on a separate line.
 A response and close during startup must also survive a worker yield. The previous mock owns the normal line. HeaderServer
 and the next mock borrow it, with a held reference for post-Finish observations.
 

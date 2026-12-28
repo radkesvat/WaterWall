@@ -143,7 +143,7 @@ static void caseCheckedPayload(twf_worker_env_t *env)
         }
         else
         {
-            twfRequireEqualText(events.seq, reject ? "r" : "rx", "a pending write passed its Init or Resume");
+            twfRequireEqualText(events.seq, reject ? "e" : "ex", "a pending write passed its Init or Est");
             closeHere(path[kA], l);
         }
         checkDeath(l);
@@ -211,7 +211,7 @@ static void caseCapacityHandoff(twf_worker_env_t *env)
                        capacity_parks == 1 && ! lineRunnableEventCount(line),
                    "capacity check did not park inline input");
         wloopEnterOperation();
-        tunnelBlockUpstreamPayload(path[kC], line);
+        tunnelHoldUpstreamInput(path[kC], line);
         tunnelWakePayload(path[kC], line, true);
         makeTransparent(path[kC], line);
         checkTransparent(path[kC], line);

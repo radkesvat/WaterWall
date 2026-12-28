@@ -55,20 +55,25 @@ static void      frameAttachTcp(tunnel_t *t, line_t *line);
 static tunnel_t *frameCreateTcpEndpoint(twf_trace_t *trace);
 #endif
 
+/* Keep wire controls separate from the decoded application capture. */
+static void frameConsumeControl(tunnel_t *receiver, line_t *carrier, sbuf_t *buf)
+{
+    discard     receiver;
+    mux_frame_t frame;
+    twfRequire(sbufGetLength(buf) == kMuxFrameLength, "unexpected wire frame");
+    muxDecodeFrameHeader(sbufGetRawPtr(buf), &frame);
+    twfRequire(frame.flags == kMuxFlagFlowPause || frame.flags == kMuxFlagFlowResume, "unexpected control");
+    lineReuseBuffer(carrier, buf);
+}
+
 static void frameBlock(mux_frame_fixture_t *f, line_t *line)
 {
-    if (kReceiveUp)
-        tunnelBlockUpstreamPayload(f->next, line);
-    else
-        tunnelBlockDownstreamPayload(f->prev, line);
+    setDecodedGate(kReceiveUp ? f->next : f->prev, line, kReceiveUp, true);
 }
 
 static void frameUnblock(mux_frame_fixture_t *f, line_t *line)
 {
-    if (kReceiveUp)
-        tunnelUnblockUpstreamPayload(f->next, line);
-    else
-        tunnelUnblockDownstreamPayload(f->prev, line);
+    setDecodedGate(kReceiveUp ? f->next : f->prev, line, kReceiveUp, false);
 }
 
 static buffer_budget_cost_t frameCost(const line_t *line)
@@ -185,12 +190,14 @@ static line_t *frameChild(mux_frame_fixture_t *f, line_t *parent, mux_cid_t cid,
     discard opened;
     twfRequire(muxJoinConnection(lineGetState(parent, f->mux), child), "failed to attach the child receive direction");
     tunnelNextUpstreamInit(f->mux, line);
+    muxWatchChild(child);
     return line;
 }
 #endif
 
 static void frameStart(mux_frame_fixture_t *f, mux_cid_t cid)
 {
+    memoryZero(decodedGates, sizeof(decodedGates));
     frameFixture = f;
     f->observers = NULL;
     f->prev      = frameEndpoint(&f->trace, false);

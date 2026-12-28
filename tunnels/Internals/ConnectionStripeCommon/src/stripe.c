@@ -1,5 +1,8 @@
 #include "ConnectionStripeCommon/stripe.h"
+#include "../../session_output.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
 
@@ -68,14 +71,12 @@ struct stripe_line_s
     stripe_line_t          *pending_prev;
     stripe_line_t          *pending_next;
     local_idle_item_t      *deadline;
-    tunnel_feedback_wait_t  handoff;
     splice_frame_reader_t   reader;
     uint8_t                 intro[kStripeJoinSize];
     uint16_t                intro_have;
     uint16_t                index;
     stripe_line_role_t      role;
     bool                    pending;
-    bool                    paused;
     bool                    client_join_pending;
     bool                    retiring;
 };
@@ -108,7 +109,6 @@ struct stripe_session_s
     local_idle_item_t          *drain_deadline;
     wloop_deferred_t            finish_deferred;
     wloop_deferred_t            pump_deferred;
-    tunnel_feedback_wait_t      input_drained;
     uint64_t                    tx_accepted;
     uint64_t                    tx_offset;
     uint64_t                    tx_index;
@@ -132,7 +132,6 @@ struct stripe_session_s
     bool                        ready : 1;
     bool                        established : 1;
     bool                        source_paused : 1;
-    bool                        receive_paused : 1;
     bool                        local_close : 1;
     bool                        close_sent : 1;
     bool                        close_acked : 1;
@@ -212,9 +211,16 @@ static void stripeReleaseInventory(stripe_session_t *s)
     memoryFree(s);
 }
 
-static void stripeMemberReady(void *userdata)
+static void stripeMemberReady(tunnel_t *t, line_t *line)
 {
-    stripePump(userdata);
+    stripe_line_t *member = lineGetState(line, t);
+    if (! member->retiring && member->session && ! member->session->closed)
+        stripePump(member->session);
+}
+
+static bool stripeOutputUpstream(const stripe_line_t *ls)
+{
+    return ls->role == stripeState(ls->tunnel)->output->owned_line_role;
 }
 
 /* Each member has one output direction. A blocked application holds its
@@ -222,22 +228,17 @@ static void stripeMemberReady(void *userdata)
  * members available even when no new input arrives. */
 static bool stripeOutputPending(stripe_line_t *ls)
 {
-    if (tunnelFeedbackPending(&ls->handoff))
+    const bool upstream = stripeOutputUpstream(ls);
+    if (tunnelNotifyPending(ls->tunnel, ls->line, upstream, kNotifyInit | kNotifyDelivery) ||
+        ! tunnelCanSend(ls->tunnel, ls->line, upstream))
         return true;
-    const bool upstream = ls->role == stripeState(ls->tunnel)->output->owned_line_role;
-    if (! tunnelCanSend(ls->tunnel, ls->line, upstream))
-        return true; // Exact membership is settling through Finish or Abort.
-    tunnel_decision_kind_t kind;
+    bool waiting;
     if (upstream && ! tunnelNeighborIsAttached(ls->tunnel, ls->line, true))
-        kind = kTunnelDecisionInit;
+        waiting = tunnelNotifyInit(ls->tunnel, ls->line, upstream, false);
     else if (tunnelPayloadPending(ls->line, upstream))
-        kind = kTunnelDecisionDelivery;
-    else if (tunnelPressurePending(ls->tunnel, ls->line, upstream))
-        kind = kTunnelDecisionPressure;
+        waiting = tunnelNotifyDelivery(ls->tunnel, ls->line, upstream, false);
     else
         return false;
-    const bool waiting =
-        tunnelDecide(ls->tunnel, ls->line, upstream, kind, false, &ls->handoff, stripeMemberReady, ls->session);
     discard waiting; // Worker Stop settles the inventory if admission closes.
     return true;
 }
@@ -256,7 +257,6 @@ static void stripeLineClear(tunnel_t *t, line_t *line, line_cleanup_reason_t rea
             s->lanes[ls->index] = NULL;
         stripeAbort(s, "member aborted");
     }
-    tunnelCancelFeedback(&ls->handoff);
     stripeUnlinkPending(ls);
     if (spliceframereaderIsAttached(&ls->reader))
         spliceframereaderDestroy(&ls->reader);
@@ -276,7 +276,6 @@ static void stripeRetireLine(tunnel_t *t, line_t *line)
     // The slot and its reader belong to the exact line until cleanup.
     lineRef(line);
     stripe_line_t *ls = lineGetState(line, t);
-    tunnelCancelFeedback(&ls->handoff);
     ls->retiring      = true;
 }
 
@@ -311,7 +310,6 @@ static void stripeAbortGroup(stripe_session_t *s, const char *reason, bool defer
 {
     assert(! s->closed);
     s->closed = true;
-    tunnelCancelFeedback(&s->input_drained);
     if (wloopDeferPending(&s->pump_deferred))
         discard wloopDeferCancel(getWorkerLoop(s->wid), &s->pump_deferred);
     LOGD("ConnectionStripe%s: session closed: %s",
@@ -482,7 +480,7 @@ static stripe_delivery_t stripeSend(stripe_session_t *s, unsigned index, sbuf_t 
 
 static stripe_delivery_t stripeClientSendJoin(stripe_session_t *s, stripe_line_t *ls)
 {
-    assert(ls->client_join_pending && ! ls->paused);
+    assert(ls->client_join_pending && ! tunnelConsumerPaused(ls->tunnel, ls->line, true));
     sbuf_t  *intro = stripeBuffer(s, kStripeJoinSize);
     uint8_t *p     = sbufGetMutablePtr(intro);
     stripeHeader(p, kStripeJoin, kStripeJoinBodySize, 0, 0);
@@ -490,7 +488,7 @@ static stripe_delivery_t stripeClientSendJoin(stripe_session_t *s, stripe_line_t
     PUT_BE16(p + 40, ls->index);
     PUT_BE16(p + 42, s->count);
     PUT_BE32(p + 44, stripeState(s->tunnel)->receive_window);
-    /* Count this handoff before the transport can submit Resume or READY. */
+    /* Count this handoff before the transport can submit READY. */
     ls->client_join_pending = false;
     ++s->joined;
     return stripeSend(s, ls->index, intro);
@@ -505,6 +503,11 @@ static bool stripeControl(stripe_session_t *s, uint8_t type, uint64_t offset, ui
     return stripeSend(s, 0, buf) == kStripeDelivered;
 }
 
+static bool stripeMemberPaused(stripe_line_t *ls)
+{
+    return sessionOutputLevel(ls->tunnel, ls->line, stripeOutputUpstream(ls));
+}
+
 static int stripeWritableLane(stripe_session_t *s)
 {
     for (unsigned n = 0; n < s->count; ++n)
@@ -513,7 +516,7 @@ static int stripeWritableLane(stripe_session_t *s)
         if (s->lanes[i])
         {
             stripe_line_t *ls = lineGetState(s->lanes[i], s->tunnel);
-            if (! ls->paused && ! stripeOutputPending(ls))
+            if (! stripeMemberPaused(ls) && ! stripeOutputPending(ls))
                 return (int) i;
         }
     }
@@ -525,11 +528,11 @@ static bool stripeHasCredit(const stripe_session_t *s)
     return s->tx_index - s->tx_ack_index < kStripeFrameWindow && s->tx_offset - s->tx_ack_offset < s->peer_window;
 }
 
-static bool stripeSourcePressure(stripe_session_t *s, bool can_resume)
+static void stripeSourcePressure(stripe_session_t *s, bool can_resume)
 {
     assert(! s->closed);
     if (! s->application)
-        return false;
+        return;
     assert(! s->local_close);
     stripe_state_t *ts     = stripeState(s->tunnel);
     const size_t    charge = bufferbudgetGetUsage(&s->tx_budget).charge;
@@ -541,36 +544,19 @@ static bool stripeSourcePressure(stripe_session_t *s, bool can_resume)
     // JOIN and gap-filling DATA must still be readable.
     const bool incoming = ts->role == kStripeClientEndpoint;
     if (charge >= (uint64_t) ts->max_buffered * 3 / 4)
-        (incoming ? tunnelBlockUpstreamPayload : tunnelBlockDownstreamPayload)(s->tunnel, s->application);
-    if (pause == s->source_paused || (! pause && ! can_resume))
-        return false;
-    if (! pause)
     {
-        (incoming ? tunnelUnblockUpstreamPayload : tunnelUnblockDownstreamPayload)(s->tunnel, s->application);
-        if (tunnelReceiverPayloadPending(s->tunnel, s->application, incoming))
-        {
-            // Keep the other direction and all lane readers independent of
-            // this input. Even an empty replay owes a final Resume check.
-            const bool waiting = tunnelDecide(s->tunnel,
-                                              s->application,
-                                              incoming,
-                                              kTunnelDecisionInputDrained,
-                                              false,
-                                              &s->input_drained,
-                                              stripeMemberReady,
-                                              s);
-            discard    waiting;
-            return false;
-        }
+        s->source_paused = true;
+        tunnelHoldInput(s->tunnel, s->application, incoming);
+        return;
     }
+    // A credit-only hold must not reopen an existing high-water gate.
+    if (pause == s->source_paused || (! pause && ! can_resume))
+        return;
     s->source_paused = pause;
-    if (! tunnelCanSend(s->tunnel, s->application, ! incoming))
-        return false;
     if (pause)
-        ts->output->application_pause(s->tunnel, s->application);
+        tunnelHoldPressure(s->tunnel, s->application, incoming);
     else
-        ts->output->application_resume(s->tunnel, s->application);
-    return true;
+        tunnelReleaseInput(s->tunnel, s->application, incoming);
 }
 
 static bool stripeStartDrain(stripe_session_t *s, uint64_t submitted_ms)
@@ -598,8 +584,7 @@ static bool stripeBeginClose(stripe_session_t *s, uint64_t submitted_ms)
     assert(! s->closed);
     if (s->local_close)
         return true;
-    s->local_close    = true;
-    s->receive_paused = false;
+    s->local_close = true;
     if (stripeStartDrain(s, submitted_ms))
         return true;
     stripeAbort(s, "drain admission closed");
@@ -683,7 +668,7 @@ static stripe_delivery_t stripePendingJoin(stripe_session_t *s)
         if (s->lanes[i] == NULL)
             continue;
         stripe_line_t *ls = lineGetState(s->lanes[i], s->tunnel);
-        if (ls->client_join_pending && ! ls->paused && ! stripeOutputPending(ls))
+        if (ls->client_join_pending && ! stripeMemberPaused(ls) && ! stripeOutputPending(ls))
         {
             return stripeClientSendJoin(s, ls);
         }
@@ -731,7 +716,7 @@ static void stripeWake(void *userdata)
                     return;
                 continue;
             }
-            const bool              consume  = ! pending && (! reader || ! s->receive_paused);
+            const bool consume = ! pending && (! reader || ! stripeMemberPaused(lineGetState(reader, s->tunnel)));
             const stripe_delivery_t delivery = consume ? stripeDeliver(s, reader) : kStripeNoDelivery;
             if (delivery == kStripeAborted)
                 return;
@@ -761,7 +746,6 @@ static void stripeWake(void *userdata)
                 if (! stripeBeginClose(s, getHRTimeUs() / 1000U))
                     return;
                 line_t *app    = s->application;
-                tunnelCancelFeedback(&s->input_drained);
                 s->application = NULL;
                 if (app)
                 {
@@ -789,9 +773,8 @@ static void stripeWake(void *userdata)
                 return;
             }
         }
-        // Resume can elicit a final Payload and Finish in the same reply.
-        if (! stripeSourcePressure(s, true))
-            return;
+        stripeSourcePressure(s, true);
+        return;
     }
     stripePump(s);
 }
@@ -805,7 +788,7 @@ static void stripePump(stripe_session_t *s)
     // release that hold after draining the protocol's separate queues.
     if (! wloopDeferPending(&s->pump_deferred))
         discard wloopDefer(getWorkerLoop(s->wid), &s->pump_deferred, stripeWake, s);
-    discard stripeSourcePressure(s, false);
+    stripeSourcePressure(s, false);
 }
 
 void connectionstripeApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
@@ -1239,11 +1222,9 @@ static void stripeFinish(tunnel_t *t, line_t *line, stripe_line_role_t role)
         return;
     assert(! s->closed);
     ls->retiring = true;
-    tunnelCancelFeedback(&ls->handoff);
     if (role == kStripeApplicationLine)
     {
         assert(s->application == line);
-        tunnelCancelFeedback(&s->input_drained);
         s->application = NULL;
         if (! s->ready && s->tx_accepted == 0)
             stripeAbort(s, "application finished before group readiness");
@@ -1273,29 +1254,6 @@ void connectionstripeTransportFinish(tunnel_t *t, line_t *line)
     stripeFinish(t, line, kStripeTransportLine);
 }
 
-static void stripePressure(tunnel_t *t, line_t *line, stripe_line_role_t role, bool paused)
-{
-    stripe_line_t    *ls = lineGetState(line, t);
-    stripe_session_t *s  = ls->session;
-    assert(ls->role == role);
-    if (ls->retiring)
-        return;
-    ls->paused = paused;
-    if (! s)
-        return;
-    if (role == kStripeApplicationLine)
-        s->receive_paused = paused;
-    stripePump(s);
-}
-
-void connectionstripeSetApplicationPaused(tunnel_t *t, line_t *line, bool paused)
-{
-    stripePressure(t, line, kStripeApplicationLine, paused);
-}
-void connectionstripeSetTransportPaused(tunnel_t *t, line_t *line, bool paused)
-{
-    stripePressure(t, line, kStripeTransportLine, paused);
-}
 void connectionstripeClientTransportEstablished(tunnel_t *t, line_t *line)
 {
     stripe_line_t *ls = lineGetState(line, t);
@@ -1320,23 +1278,6 @@ static void stripeWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_conte
         localidletableQuiesce(w->timers);
     for (stripe_session_t *s = w->head; s; s = s->next)
     {
-        tunnelCancelFeedback(&s->input_drained);
-        if (! s->closed)
-        {
-            if (s->application)
-            {
-                stripe_line_t *app = lineGetState(s->application, t);
-                tunnelCancelFeedback(&app->handoff);
-            }
-            for (unsigned i = 0; i < s->count; ++i)
-            {
-                if (s->lanes[i])
-                {
-                    stripe_line_t *lane = lineGetState(s->lanes[i], t);
-                    tunnelCancelFeedback(&lane->handoff);
-                }
-            }
-        }
         if (wloopDeferPending(&s->pump_deferred))
             discard wloopDeferCancel(getWorkerLoop(wid), &s->pump_deferred);
         if (wloopDeferPending(&s->finish_deferred))
@@ -1471,10 +1412,11 @@ tunnel_t *connectionstripeCreate(node_t *node, stripe_endpoint_role_t role, cons
     assert(node);
     assert(role == kStripeClientEndpoint || role == kStripeServerEndpoint);
     assert(output && output->init_owned && output->est_borrowed && output->transport_payload &&
-           output->application_payload && output->application_pause && output->application_resume);
+           output->application_payload);
     tunnel_t *t = tunnelCreate(node, sizeof(stripe_state_t), sizeof(stripe_line_t));
     if (! t)
         return NULL;
+    t->onProtocolProgress = stripeMemberReady;
     t->onLineCleanup   = stripeLineClear;
     t->onDestroy       = stripeDestroy;
     stripe_state_t *ts = stripeState(t);

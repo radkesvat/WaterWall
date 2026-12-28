@@ -13,17 +13,10 @@ void halfduplexclientTunnelDownstreamFinish(tunnel_t *t, line_t *child)
         bufferqueueGetEntryCount(&pair->pending) != 0 || (pair->upload && tunnelPayloadPending(pair->upload, true));
     const bool main_pending = pair->upload && pair->main && tunnelReceiverPayloadPending(t, pair->main, true);
 
-    tunnelCancelFeedback(&pair->delivery);
     if (upload)
-    {
-        pair->upload        = NULL;
-        pair->upload_paused = false;
-    }
+        pair->upload = NULL;
     else
-    {
-        pair->download        = NULL;
-        pair->download_paused = false;
-    }
+        pair->download = NULL;
 
     /* A detached upload no longer depends on the download once the
      * introduction was *delivered*. An in-flight intro can be canceled. */
@@ -41,9 +34,7 @@ void halfduplexclientTunnelDownstreamFinish(tunnel_t *t, line_t *child)
         if (pair->main != NULL)
         {
             tunnelDiscardInput(t, pair->main, true);
-            tunnelUnblockUpstreamPayload(t, pair->main);
-            if (pair->source_pause_sent && ! pair->download_paused)
-                halfduplexclientSchedulePump(pair);
+            halfduplexclientBindPair(pair);
         }
         return;
     }

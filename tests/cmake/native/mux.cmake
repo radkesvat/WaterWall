@@ -42,7 +42,6 @@ foreach(mux_side Client Server)
       ${WATERWALL_LINE_FAILURE_WRAPS}
       "-Wl,--wrap=memoryAllocate"
       "-Wl,--wrap=getHRTimeUs"
-      "-Wl,--wrap=bufferqueueCanReserveExtra"
       "-Wl,--wrap=sbufConcat"
       "-Wl,--wrap=sbufSpliceReadToBuffer"
       "-Wl,--wrap=sbufReadRangeToMemory"

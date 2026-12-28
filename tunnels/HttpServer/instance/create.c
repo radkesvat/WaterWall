@@ -69,18 +69,16 @@ tunnel_t *httpserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->onLineCleanup = httpserverCleanupLine;
-    t->fnInitU    = &httpserverTunnelUpstreamInit;
-    t->fnFinishU  = &httpserverTunnelUpstreamFinish;
-    t->fnPayloadU = &httpserverTunnelUpstreamPayload;
-    t->fnPauseU   = &httpserverTunnelUpstreamPause;
-    t->fnResumeU  = &httpserverTunnelUpstreamResume;
+    t->onProtocolProgress = httpserverProgress;
+    t->onLineCleanup     = httpserverCleanupLine;
+    t->fnInitU           = &httpserverTunnelUpstreamInit;
+    t->fnFinishU         = &httpserverTunnelUpstreamFinish;
+    t->fnPayloadU        = &httpserverTunnelUpstreamPayload;
+    t->onRetryDownstream = httpserverWireReady;
 
     t->fnEstD     = &httpserverTunnelDownstreamEst;
     t->fnFinishD  = &httpserverTunnelDownstreamFinish;
     t->fnPayloadD = &httpserverTunnelDownstreamPayload;
-    t->fnPauseD   = &httpserverTunnelDownstreamPause;
-    t->fnResumeD  = &httpserverTunnelDownstreamResume;
 
     t->onDestroy = &httpserverTunnelDestroy;
 

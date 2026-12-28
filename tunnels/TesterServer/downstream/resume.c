@@ -13,6 +13,6 @@ void testerserverTunnelDownstreamResume(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    ls->response_paused = false;
+    ls->packet_paused = false;
     testerserverScheduleResponseSend(t, l, ls);
 }

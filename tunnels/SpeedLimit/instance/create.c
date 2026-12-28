@@ -180,6 +180,24 @@ static bool finalizeRateMath(speedlimit_tstate_t *state, int workers_count)
     return true;
 }
 
+static void bandwidthProgress(tunnel_t *t, line_t *line)
+{
+    speedlimit_lstate_t *ls = lineGetState(line, t);
+    trafficshaperProgress(&ls->up, &ls->down);
+}
+
+static void uploadWritable(tunnel_t *t, line_t *line)
+{
+    speedlimit_lstate_t *ls = lineGetState(line, t);
+    trafficshaperWritable(&ls->up);
+}
+
+static void downloadWritable(tunnel_t *t, line_t *line)
+{
+    speedlimit_lstate_t *ls = lineGetState(line, t);
+    trafficshaperWritable(&ls->down);
+}
+
 tunnel_t *speedlimitTunnelCreate(node_t *node)
 {
     const int workers_count = getWorkersCount();
@@ -199,12 +217,16 @@ tunnel_t *speedlimitTunnelCreate(node_t *node)
     t->fnInitU         = &speedlimitTunnelUpstreamInit;
     t->fnFinishU       = &speedlimitTunnelUpstreamFinish;
     t->fnPayloadU      = &speedlimitTunnelUpstreamPayload;
-    t->fnPauseU        = &speedlimitTunnelUpstreamPause;
-    t->fnResumeU       = &speedlimitTunnelUpstreamResume;
+    t->fnPacketPauseU  = &speedlimitTunnelUpstreamPause;
+    t->fnPacketResumeU = &speedlimitTunnelUpstreamResume;
     t->fnFinishD       = &speedlimitTunnelDownstreamFinish;
     t->fnPayloadD      = &speedlimitTunnelDownstreamPayload;
-    t->fnPauseD        = &speedlimitTunnelDownstreamPause;
-    t->fnResumeD       = &speedlimitTunnelDownstreamResume;
+    t->fnPacketPauseD  = &speedlimitTunnelDownstreamPause;
+    t->fnPacketResumeD = &speedlimitTunnelDownstreamResume;
+
+    t->onProtocolProgress = bandwidthProgress;
+    t->onRetryUpstream   = uploadWritable;
+    t->onRetryDownstream = downloadWritable;
 
     const cJSON         *settings = node->node_settings_json;
     speedlimit_tstate_t *state    = tunnelGetState(t);

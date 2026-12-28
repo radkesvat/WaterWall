@@ -83,14 +83,10 @@ void muxclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void muxclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void muxclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void muxclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void muxclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void muxclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void muxclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void muxclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void muxclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void muxclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void muxclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
 void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l, bool is_child,
                                   mux_cid_t connection_id);
@@ -113,5 +109,3 @@ void muxclientHandleParentLoss(tunnel_t *t, line_t *parent_l, bool notify_parent
 void muxclientRegisterParent(muxclient_tstate_t *ts, muxclient_lstate_t *ls);
 void muxclientUnregisterParent(muxclient_tstate_t *ts, muxclient_lstate_t *ls);
 void muxclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-
-void muxclientDrainParentOutput(tunnel_t *t, line_t *parent_l);

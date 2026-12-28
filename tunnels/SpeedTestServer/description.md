@@ -209,7 +209,7 @@ ordinary memory; enabling splice does not make payload generation zero-copy.
 Each line bounds retained incomplete-frame storage to `2 * (16 MiB + 48)` charged
 bytes, compacting before refusing excess storage. This bound applies only to the queue.
 
-Each send task respects `Pause`. Per stream it sends up to 1 MiB of one
+Each send task checks current output pressure. Per stream it sends up to 1 MiB of one
 TCP `DATA` body or up to 32 complete UDP `DATA` frames. A larger TCP frame
 keeps one header and the configured `payload-size` across tasks. If a
 failure prevents the sender from completing that body, it aborts the

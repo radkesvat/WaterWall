@@ -1,3 +1,4 @@
+#include "../../Internals/paired_streams.h"
 #include "structure.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_stream.h"
@@ -15,6 +16,8 @@ void halfduplexserverRegisterService(tunnel_t *t, line_t *main)
         ls->next_service->service_link = &ls->next_service;
     worker->services = ls;
 }
+
+static void serviceChanged(halfduplexserver_lstate_t *ls);
 
 static sbuf_t *takeStartupTail(halfduplexserver_lstate_t *ls)
 {
@@ -65,7 +68,7 @@ static void replayStartup(void *userdata)
                 halfduplexserverCloseGroup(t, main, NULL, "service close drain timer refused");
                 return;
             }
-            const bool waiting = tunnelAfterPayload(main, true, &ls->startup_feedback, replayStartup, ls);
+            const bool waiting = tunnelNotifyDelivery(t, main, true, false);
             discard    waiting;
             return;
         }
@@ -73,35 +76,20 @@ static void replayStartup(void *userdata)
         {
             // Init may have submitted an upload still waiting at the
             // ingress. Its first retained delivery will wake this service.
-            if (! draining && ! ls->source_paused &&
+            if (! draining && ! tunnelInputHeld(ls->upload_tunnel, ls->upload_line, true) &&
                 tunnelReceiverPayloadPending(ls->upload_tunnel, ls->upload_line, true))
                 return;
             ls->startup_active = false;
             bufferbudgetAssertEmpty(&ls->startup_budget);
             if (draining)
                 halfduplexserverCloseGroup(t, main, NULL, NULL);
-            else if (! ls->next_paused && ls->source_paused)
-            {
-                tunnelUnblockUpstreamPayload(ls->upload_tunnel, ls->upload_line);
-                if (tunnelReceiverPayloadPending(ls->upload_tunnel, ls->upload_line, true))
-                {
-                    const bool waiting = tunnelDecide(ls->upload_tunnel,
-                                                      ls->upload_line,
-                                                      true,
-                                                      kTunnelDecisionInputDrained,
-                                                      false,
-                                                      &ls->startup_feedback,
-                                                      replayStartup,
-                                                      ls);
-                    discard    waiting;
-                    return;
-                }
-                ls->source_paused = false;
-                tunnelPrevDownstreamResume(ls->upload_tunnel, ls->upload_line);
-            }
+            else if (tunnelConsumerPaused(t, main, true))
+                serviceChanged(ls);
+            else
+                tunnelReleaseUpstreamInput(ls->upload_tunnel, ls->upload_line);
             break;
         }
-        if (ls->next_paused)
+        if (pairedWaitWritable(t, main, true))
         {
             if (draining && ! closeDrainArm(&ls->close_drain, getCurrentWorkerLoop()))
                 halfduplexserverCloseGroup(t, main, NULL, "service close drain timer refused");
@@ -137,10 +125,54 @@ static void replayStartup(void *userdata)
 void halfduplexserverScheduleStartup(tunnel_t *t, line_t *main)
 {
     halfduplexserver_lstate_t *ls = lineGetState(main, t);
-    if (ls->state != kCsService || tunnelFeedbackPending(&ls->startup_feedback) ||
+    if (ls->state != kCsService || tunnelNotifyPending(t, main, true, kNotifyDelivery | kNotifyWritable) ||
         wloopDeferPending(&ls->close_deferred))
         return;
     /* Quiescence can refuse or cancel this wake. The worker's service
      * inventory still owns the line, both buffered inputs and its deadline. */
     discard wloopDefer(getCurrentWorkerLoop(), &ls->close_deferred, replayStartup, ls);
+}
+
+static void downloadChanged(halfduplexserver_lstate_t *ls)
+{
+    const bool paused = pairedConsumerPaused(ls->download_tunnel, ls->download_line, false);
+    pairedSourcePressure(ls->ingress_tunnel, ls->main_line, false, paused);
+}
+
+static void serviceChanged(halfduplexserver_lstate_t *ls)
+{
+    const bool paused = pairedConsumerPaused(ls->ingress_tunnel, ls->main_line, true);
+    if (paused)
+    {
+        if (tunnelDispatchAdmitCallback(ls->upload_line, ls->upload_tunnel))
+            tunnelHoldUpstreamInput(ls->upload_tunnel, ls->upload_line);
+    }
+    else
+        halfduplexserverScheduleStartup(ls->ingress_tunnel, ls->main_line);
+}
+
+void halfduplexserverProgress(tunnel_t *t, line_t *line)
+{
+    halfduplexserver_lstate_t *ls = lineGetState(line, t);
+    if (tunnelNotified(t, line, false, kNotifyPressure))
+    {
+        // A secondary transport can belong to a different tunnel from
+        // the one that creates and owns the service line.
+        tunnel_t *owner = halfduplexserverOwner(t);
+        if (tunnelDispatchAdmitCallback(ls->main_line, owner))
+            downloadChanged(lineGetState(ls->main_line, owner));
+        return;
+    }
+    if (tunnelNotified(t, line, true, kNotifyPressure))
+        serviceChanged(ls);
+    if (tunnelNotified(t, line, true, kNotifyDelivery | kNotifyWritable) && ! wloopDeferPending(&ls->close_deferred))
+        replayStartup(ls);
+}
+
+void halfduplexserverBindService(halfduplexserver_lstate_t *service)
+{
+    // A transport can already have pressure before its introduction identifies its role.
+    downloadChanged(service);
+    if (service->upload_line)
+        serviceChanged(service);
 }

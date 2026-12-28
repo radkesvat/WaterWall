@@ -4,6 +4,7 @@
 #include "ProxyClientCommon/destination.h"
 #include "ProxyClientCommon/first_payload_window.h"
 #include "VlessCommon/protocol.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum vlessclient_phase_e
@@ -59,7 +60,6 @@ typedef struct vlessclient_lstate_s
 
     /* Worker-owned transport, dispatch and parser flags share storage. */
     bool request_sent : 1;
-    bool carrier_paused : 1; // UDP carrier-head permission for the independent idle-header producer.
     bool response_complete : 1;
 
     /* Only the line sending the request owns a snapshot of the prepared target. */
@@ -68,9 +68,7 @@ typedef struct vlessclient_lstate_s
     /* Transport context and the independent first-payload deadline. */
     tunnel_t              *tunnel;
     first_payload_window_t first_payload;
-    tunnel_feedback_wait_t input_ready;
     wloop_deferred_t       input_wake; // Resume a coalesced wire batch after queued datagrams.
-    tunnel_feedback_wait_t due_wake;   // Allow queued carrier pressure to arrive before an idle timer write.
 
     /* Keep an incomplete frame or a coalesced wire suffix in order.
      * Enforce retained charge before returning to an outer parser, yielding
