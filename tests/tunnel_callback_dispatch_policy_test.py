@@ -34,8 +34,8 @@ OBSOLETE_API = (
 CALLBACK_NAME = rf"fn(?:Init|Est|Payload|Finish|PacketPause|PacketResume)[UD]|onLineCleanup|{PROGRESS_HOOK}"
 DISPATCH_NAME = (
     r"tunnelDispatchFlow|lineRegisterParticipant|lineCheckout|slot_storage|"
-    r"lineSlotPhase|lineSlotExtraOffset|lineStateOffset|kLineSlot(?:Fresh|Active|Retiring|Deferred|Transparent|Retired)|"
-    r"line_slot_extra_[st]|slotExtra(?:Address)?|ensureSlotExtra|releaseSlotExtra|"
+    r"lineSlotPhase|lineDispatchSlotOffset|lineStateOffset|kLineSlot(?:Fresh|Active|Retiring|Deferred|Transparent|Retired)|"
+    r"line_dispatch_slot_[st]|dispatchSlot|bindDispatchSlot|resetDispatchSlot|resetIdlePacketSlot|"
     r"tunnel_dispatch(?:_frame|_entry)?_[st]|currentFrame|activeFrame|wakeProgress|checkProgress|"
     r"input_(?:storage|segment)_[st]|tunnel_flow_state_[st]|tunnel_input_[st]|slotInput|inputHeld|slotFlow|flowWorker|ensureFlow|"
     r"tunnelDefaultPressurePair|adapterDisabledPressurePair|tunnelValidateFlow|"
@@ -49,7 +49,7 @@ DISPATCH_NAME = (
     r"dispatch(?:RunCallback|RunProgress|WakeProgress|RefreshProgress|CancelProgress|ReleaseInput|RevokeSlot)"
 )
 DISPATCH_MEMBER = (
-    r"participant_count|slot_count|backlog_count|pending_init|default_budget|blocked_inputs|"
+    r"participant_count|slot_count|slot_bytes|backlog_count|pending_init|default_budget|blocked_inputs|"
     r"runnable_event_count|ready_receivers|progress_(?:slots|link|ready)|feedback_waiters|close_item|dispatch_link|dispatch_queue"
 )
 OWNER_HELPER = (
@@ -227,10 +227,11 @@ def check_examples():
         ("line->\n slot_count = 0;", [(2, "slot_count")]),
         ("line.backlog_count = 0; line.default_budget = NULL;", [(1, "backlog_count"), (1, "default_budget")]),
         ("lineSlotPhase(l, t) == kLineSlotActive;", [(1, "lineSlotPhase"), (1, "kLineSlotActive")]),
-        ("lineSlotExtraOffset(n); lineStateOffset(n);", [(1, "lineSlotExtraOffset"), (1, "lineStateOffset")]),
-        ("line_slot_extra_t *x = slotExtra(l, t);", [(1, "line_slot_extra_t"), (1, "slotExtra")]),
-        ("*slotExtraAddress(l, t) = NULL;", [(1, "slotExtraAddress")]),
-        ("ensureSlotExtra(l, t);", [(1, "ensureSlotExtra")]),
+        ("lineDispatchSlotOffset(n); lineStateOffset(n);", [(1, "lineDispatchSlotOffset"), (1, "lineStateOffset")]),
+        ("line_dispatch_slot_t *x = dispatchSlot(l, t);", [(1, "line_dispatch_slot_t"), (1, "dispatchSlot")]),
+        ("line->slot_bytes = 0;", [(1, "slot_bytes")]),
+        ("bindDispatchSlot(l, t);", [(1, "bindDispatchSlot")]),
+        ("resetDispatchSlot(x); resetIdlePacketSlot(l, x);", [(1, "resetDispatchSlot"), (1, "resetIdlePacketSlot")]),
     ]
     # Apply the same obsolete-name checks to runtime and fixture code.
     shared = [

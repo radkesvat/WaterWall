@@ -198,24 +198,15 @@ static void testPaths(uint16_t count, bool joined, bool private_inlet)
         tunnelDestroy(helper.instance);
 }
 
-typedef struct
+static bool describeHelper(tunnel_t *owner, topology_t *graph)
 {
-    tunnel_t *helpers[kCpuLineCacheSize / sizeof(void *)];
-} helper_set_t;
-
-static bool describeHelpers(tunnel_t *owner, topology_t *graph)
-{
-    const helper_set_t *state = tunnelGetState(owner);
-    for (size_t i = 0; i < ARRAY_SIZE(state->helpers); ++i)
-        if (! topologyShare(graph, owner, state->helpers[i]))
-            return false;
-    return true;
+    return topologyShare(graph, owner, *(tunnel_t **) tunnelGetState(owner));
 }
 
 static void testAggregateOverflow(bool padding)
 {
     // One unrelated component precedes the failing group. Neither can escape rollback.
-    testCaseSet(padding ? "aggregate padding overflow" : "stateless helpers overflow dispatch storage");
+    testCaseSet(padding ? "aggregate padding overflow" : "one stateless helper overflows dispatch storage");
     const uint64_t limit = min((uint64_t) UINT32_MAX, (uint64_t) SIZE_MAX - kCpuLineCacheSize);
     const uint32_t item  = (uint32_t) (limit & ~((uint64_t) kCpuLineCacheSize - 1U));
     const uint32_t size  = padding ? 0 : item - lineStateOffset(1);
@@ -225,29 +216,22 @@ static void testAggregateOverflow(bool padding)
     node_t owner_node                = testNode("owner", kNodeFlagNoChain);
     node_t helper                    = testNode("helper", kNodeFlagNoChain);
     owner_node.required_padding_left = padding ? UINT16_MAX - 31 : 0;
-    tunnel_t *owner = owner_node.instance = tunnelCreate(&owner_node, sizeof(helper_set_t), size);
+    tunnel_t *owner = owner_node.instance = tunnelCreate(&owner_node, sizeof(tunnel_t *), size);
     unrelated.instance                    = tunnelCreate(&unrelated, 0, 0);
-    require(owner && unrelated.instance, "failed to create aggregate-size fixture");
-    owner->onDescribe   = describeHelpers;
-    helper_set_t *state = tunnelGetState(owner);
-    for (size_t i = 0; i < ARRAY_SIZE(state->helpers); ++i)
-    {
-        state->helpers[i] = tunnelCreate(&helper, 0, 0);
-        require(state->helpers[i] != NULL, "failed to create stateless helper");
-    }
-    tunnel_t            *roots[] = {unrelated.instance, owner};
+    helper.instance                       = tunnelCreate(&helper, 0, 0);
+    require(owner && unrelated.instance && helper.instance, "failed to create aggregate-size fixture");
+    owner->onDescribe                    = describeHelper;
+    *(tunnel_t **) tunnelGetState(owner) = helper.instance;
+    tunnel_t            *roots[]         = {unrelated.instance, owner};
     tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
     size_t               count   = 0;
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
     require(! topologyBuild(roots, ARRAY_SIZE(roots), 0, chains, &count), "oversized component was accepted");
     require(wwStartupContextEnd(&startup).exit_code == 1 && count == 0, "oversized component escaped rollback");
-    require(! owner->chain && ! unrelated.instance->chain, "failed topology retained a component");
-    for (size_t i = 0; i < ARRAY_SIZE(state->helpers); ++i)
-    {
-        require(state->helpers[i]->chain == NULL, "failed topology retained a helper");
-        tunnelDestroy(state->helpers[i]);
-    }
+    require(! owner->chain && ! unrelated.instance->chain && ! helper.instance->chain,
+            "failed topology retained a component or helper");
+    tunnelDestroy(helper.instance);
     tunnelDestroy(owner);
     tunnelDestroy(unrelated.instance);
 }

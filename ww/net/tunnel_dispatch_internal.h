@@ -85,7 +85,7 @@ typedef struct tunnel_input_s
     TunnelProgressFn released; // Optional completion of a managed input release.
 } tunnel_input_t;
 
-typedef struct line_slot_extra_s
+typedef struct line_dispatch_slot_s
 {
     tunnel_input_t           input[2];
     struct list_head         pending;   // Both directions in submission order, including the transition.
@@ -96,13 +96,13 @@ typedef struct line_slot_extra_s
     struct list_head         drains;
     struct list_node         progress;
     struct list_node         action;
-    tunnel_t                *target;
+    tunnel_t                *target; // Owner for queued work and callbacks. NULL until first use.
     uint64_t                 finish_time_ms;
     slot_finish_t            finish;
     uint8_t                  next_turn;
     bool                     init_held, hold_uploads, finish_upstream, local_eof;
     bool                     observed_finish, cancel_drain, cleaning, close;
-} line_slot_extra_t;
+} line_dispatch_slot_t;
 
 static inline bool queueHasEntries(const struct list_head *queue)
 {
@@ -126,27 +126,36 @@ static inline void dispatchUnlink(struct list_node *node)
     }
 }
 
-static inline line_slot_extra_t **slotExtraAddress(line_t *line, const tunnel_t *t)
+static inline size_t lineDispatchSlotOffset(uint16_t slot_count)
+{
+    return ALIGN2(offsetof(line_t, slot_storage) + 2U * slot_count, _Alignof(line_dispatch_slot_t));
+}
+
+static inline line_dispatch_slot_t *dispatchSlot(line_t *line, const tunnel_t *t)
 {
     assert(t->chain_index < line->slot_count);
-    line_slot_extra_t **slots = (void *) ((uint8_t *) line + lineSlotExtraOffset(line->slot_count));
+    line_dispatch_slot_t *slots = (void *) ((uint8_t *) line + lineDispatchSlotOffset(line->slot_count));
     return &slots[t->chain_index];
 }
 
-static inline line_slot_extra_t *slotExtra(line_t *line, const tunnel_t *t)
+/* A queued Init can bind a fresh receiver before it joins the line.
+ * Queries and immediate handoffs leave an unused slot untouched. */
+static inline line_dispatch_slot_t *bindDispatchSlot(line_t *line, tunnel_t *t)
 {
-    return *slotExtraAddress(line, t);
+    line_dispatch_slot_t *slot = dispatchSlot(line, t);
+    assert(! slot->target || slot->target == t);
+    slot->target = t;
+    return slot;
 }
 
 static inline tunnel_input_t *slotInput(line_t *line, const tunnel_t *t, bool upstream)
 {
-    line_slot_extra_t *extra = slotExtra(line, t);
-    return extra ? &extra->input[upstream] : NULL;
+    return &dispatchSlot(line, t)->input[upstream];
 }
 
 static inline bool inputHeld(const tunnel_input_t *input)
 {
-    return input != NULL && (input->gates || input->capacity);
+    return input->gates || input->capacity;
 }
 
 worker_t *dispatchWorker(const line_t *line);
@@ -154,9 +163,9 @@ void      dispatchSchedule(worker_t *worker, line_t *line);
 void      dispatchAbort(line_t *line);
 void      dispatchRequestBoundary(worker_t *worker);
 
-line_slot_extra_t       *ensureSlotExtra(line_t *line, tunnel_t *t);
-void                     releaseSlotExtra(line_t *line, tunnel_t *t);
-void                     dispatchScheduleAction(line_t *line, line_slot_extra_t *extra);
+void                     resetDispatchSlot(line_dispatch_slot_t *slot);
+void                     resetIdlePacketSlot(line_t *line, line_dispatch_slot_t *slot);
+void                     dispatchScheduleAction(line_t *line, line_dispatch_slot_t *slot);
 void                     dispatchUpdateInput(line_t *line, tunnel_t *t, bool upstream);
 void                     dispatchNotify(line_t *line, bool upstream);
 void                     dispatchSetInputGate(line_t *line, tunnel_t *t, bool upstream, uint8_t mask, bool block);
@@ -176,16 +185,16 @@ void dispatchWakeProgress(line_t *line);
 void dispatchUpdateProducerLimits(line_t *line, bool upstream);
 void dispatchRunProgress(tunnel_dispatch_t *dispatch);
 void dispatchCancelProgress(tunnel_dispatch_t *dispatch);
-void dispatchRevokeSlot(line_t *line, line_slot_extra_t *extra, progress_revocation_t mode);
+void dispatchRevokeSlot(line_t *line, line_dispatch_slot_t *slot, progress_revocation_t mode);
 void dispatchRunCallback(line_t *line, tunnel_t *self, TunnelDrainFn run, void *userdata);
 
-void dispatchRefreshProgress(line_t *line, line_slot_extra_t *extra);
+void dispatchRefreshProgress(line_t *line, line_dispatch_slot_t *slot);
 bool dispatchMayRun(line_t *line, tunnel_t *owner, bool drain);
 bool dispatchProducerHeld(const line_direction_t *dir, bool resuming);
 void dispatchReleaseInput(tunnel_t *t, line_t *line, bool up);
 void dispatchFlowAttach(line_t *line, tunnel_t *receiver, tunnel_t *predecessor);
-void dispatchFlowSealed(line_t *line, line_slot_extra_t *extra, bool upstream);
-void dispatchFlowRetire(line_t *line, line_slot_extra_t *extra, bool transparent);
+void dispatchFlowSealed(line_t *line, line_dispatch_slot_t *slot, bool upstream);
+void dispatchFlowRetire(line_t *line, line_dispatch_slot_t *slot, bool transparent);
 
 /* Reservations follow a direction across budget transfers. Only the owner
  * of the failed operation decides whether refusal is terminal. */

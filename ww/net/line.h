@@ -25,7 +25,8 @@ void lineClearUsers(line_t *const line);
  * callers always get their pool family and slot count together below. */
 static inline line_t *lineCheckout(wid_t current, generic_pool_t **pools, wid_t wid, uint16_t slot_count)
 {
-    assert(slot_count <= kMaxChainLen && lineStateOffset(slot_count) <= genericpoolGetItemSize(pools[current]));
+    const size_t state_offset = lineStateOffset(slot_count);
+    assert(slot_count <= kMaxChainLen && state_offset <= genericpoolGetItemSize(pools[current]));
     line_t *l = genericpoolGetItem(pools[current]);
 
     *l = (line_t) {
@@ -33,6 +34,7 @@ static inline line_t *lineCheckout(wid_t current, generic_pool_t **pools, wid_t 
         .wid             = wid,
         .lifetime_holds  = 1,
         .slot_count      = slot_count,
+        .slot_bytes      = (uint32_t) (state_offset - sizeof(line_t)),
         .pools           = pools,
 
         // Port setters need a default address family.
@@ -321,7 +323,7 @@ static inline const line_user_auth_t *lineGetUserAuthAt(const line_t *const line
  */
 static inline void *lineGetState(line_t *l, const tunnel_t *t)
 {
-    return (uint8_t *) l + lineStateOffset(l->slot_count) + t->lstate_offset;
+    return (uint8_t *) l + sizeof(line_t) + l->slot_bytes + t->lstate_offset;
 }
 
 /**

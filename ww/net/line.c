@@ -294,7 +294,7 @@ void lineUnref(line_t *l)
      * Pool zero is therefore stable allocator metadata even when the line's
      * routing owner differs. It also avoids indexing by pseudo/invalid TLS. */
     generic_pool_t *const provenance_pool = l->pools[0];
-    // Phase bytes survive retirement. Transport, dispatch pointers and protocol storage must be clear.
+    // Phase bytes survive retirement. Transport, dispatch slots and protocol storage must be clear.
     debugAssertZeroBuf(l->slot_storage + l->slot_count,
                        genericpoolGetItemSize(provenance_pool) - offsetof(line_t, slot_storage) - l->slot_count);
 

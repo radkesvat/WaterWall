@@ -28,23 +28,20 @@ static worker_t *flowWorker(line_t *line)
 
 bool tunnelConsumerPaused(tunnel_t *self, line_t *line, bool upstream)
 {
-    discard               flowWorker(line);
-    const tunnel_input_t *input = slotInput(line, self, upstream);
-    return input && input->consumer_paused;
+    discard flowWorker(line);
+    return slotInput(line, self, upstream)->consumer_paused;
 }
 
 bool tunnelInputHeld(tunnel_t *self, line_t *line, bool upstream)
 {
-    discard               flowWorker(line);
-    const tunnel_input_t *input = slotInput(line, self, upstream);
-    return input != NULL && (input->gates & (kInputHold | kInputCallback));
+    discard flowWorker(line);
+    return (slotInput(line, self, upstream)->gates & (kInputHold | kInputCallback)) != 0;
 }
 
 bool tunnelInputAwaitingResume(tunnel_t *self, line_t *line, bool upstream)
 {
-    discard               flowWorker(line);
-    const tunnel_input_t *input = slotInput(line, self, upstream);
-    return input && (input->gates & kInputCallback);
+    discard flowWorker(line);
+    return (slotInput(line, self, upstream)->gates & kInputCallback) != 0;
 }
 
 bool tunnelInputGated(tunnel_t *self, line_t *line, bool upstream)
@@ -55,16 +52,14 @@ bool tunnelInputGated(tunnel_t *self, line_t *line, bool upstream)
 
 bool tunnelInputReleasing(tunnel_t *self, line_t *line, bool upstream)
 {
-    discard               flowWorker(line);
-    const tunnel_input_t *input = slotInput(line, self, upstream);
-    return input && input->release_pending;
+    discard flowWorker(line);
+    return slotInput(line, self, upstream)->release_pending;
 }
 
 bool tunnelRetryPending(tunnel_t *self, line_t *line, bool upstream)
 {
-    discard               flowWorker(line);
-    const tunnel_input_t *input = slotInput(line, self, upstream);
-    return input && input->notify_resume;
+    discard flowWorker(line);
+    return slotInput(line, self, upstream)->notify_resume;
 }
 
 void lineSetWatchEOFWhilePaused(line_t *line, bool watch)
@@ -84,8 +79,8 @@ void lineSetWatchEOFWhilePaused(line_t *line, bool watch)
  * direction. A local hold never prevents a writer draining its own output. */
 static bool effectivePause(const tunnel_input_t *input)
 {
-    return input && (input->local_paused || (input->gates & kInputCallback) ||
-                     (input->consumer_paused && ! input->require_control));
+    return input->local_paused || (input->gates & kInputCallback) ||
+           (input->consumer_paused && ! input->require_control);
 }
 
 /* Walk the selected route back toward the producer. Stop at an unchanged
@@ -96,16 +91,14 @@ static void propagate(line_t *line, tunnel_t *receiver, bool up)
 {
     const tunnel_input_t *input  = slotInput(line, receiver, up);
     const bool            paused = effectivePause(input);
-    while (! input || ! input->sealed)
+    while (! input->sealed)
     {
         tunnel_t *source = lineNeighbor(line, receiver, ! up);
         if (! source || ! lineTunnelIsAttached(line, source))
             break;
-        tunnel_input_t *next = slotInput(line, source, up);
-        if ((next && next->consumer_paused) == paused)
+        if (slotInput(line, source, up)->consumer_paused == paused)
             break;
-        if (! next)
-            next = &ensureSlotExtra(line, source)->input[up];
+        tunnel_input_t *next  = &bindDispatchSlot(line, source)->input[up];
         next->consumer_paused = paused;
         if (next->startup_replay)
             dispatchSetInputGate(line, source, up, kInputReplay, paused);
@@ -123,7 +116,7 @@ void dispatchFlowAttach(line_t *line, tunnel_t *receiver, tunnel_t *predecessor)
 {
     const tunnel_input_t *input = slotInput(line, predecessor, false);
     if (effectivePause(input) && ! input->sealed)
-        ensureSlotExtra(line, receiver)->input[false].consumer_paused = true;
+        bindDispatchSlot(line, receiver)->input[false].consumer_paused = true;
 }
 
 void tunnelRequireControlInput(tunnel_t *self, line_t *line, bool up, bool required)
@@ -132,7 +125,7 @@ void tunnelRequireControlInput(tunnel_t *self, line_t *line, bool up, bool requi
     if (line->aborting || worker->dispatch.stopping || wloopIsQuiescing(worker->loop))
         return;
     assert(lineTunnelIsAttached(line, self) && tunnelIsEnabledForLine(self, line));
-    tunnel_input_t *input = &ensureSlotExtra(line, self)->input[up];
+    tunnel_input_t *input = &bindDispatchSlot(line, self)->input[up];
     if (input->require_control == required)
         return;
     wloopEnterOperation();
@@ -144,40 +137,40 @@ void tunnelRequireControlInput(tunnel_t *self, line_t *line, bool up, bool requi
 
 /* A renewed hold or a departed producer invalidates the completion.
  * The independent output retry still belongs to the writer. */
-static void cancelRelease(line_t *line, line_slot_extra_t *extra, bool up)
+static void cancelRelease(line_t *line, line_dispatch_slot_t *slot, bool up)
 {
-    tunnel_input_t *input = &extra->input[up];
+    tunnel_input_t *input = &slot->input[up];
     if (input->release_pending)
     {
         input->release_pending = false;
         input->released        = NULL;
-        dispatchRefreshProgress(line, extra);
+        dispatchRefreshProgress(line, slot);
     }
 }
 
 /* Sealing the input loses its producer, and the same edge was the
  * consumer of data in the other direction. Preserve local input gates. */
-void dispatchFlowSealed(line_t *line, line_slot_extra_t *extra, bool up)
+void dispatchFlowSealed(line_t *line, line_dispatch_slot_t *slot, bool up)
 {
-    cancelRelease(line, extra, up);
-    tunnel_input_t *output = &extra->input[! up];
+    cancelRelease(line, slot, up);
+    tunnel_input_t *output = &slot->input[! up];
     if (output->consumer_paused)
     {
         output->consumer_paused = false;
         if (output->startup_replay)
-            dispatchSetInputGate(line, extra->target, ! up, kInputReplay, false);
-        propagate(line, extra->target, ! up);
+            dispatchSetInputGate(line, slot->target, ! up, kInputReplay, false);
+        propagate(line, slot->target, ! up);
     }
 }
 
-void dispatchFlowRetire(line_t *line, line_slot_extra_t *extra, bool transparent)
+void dispatchFlowRetire(line_t *line, line_dispatch_slot_t *slot, bool transparent)
 {
     for (unsigned up = 0; up < 2; ++up)
     {
-        tunnel_input_t *input = &extra->input[up];
+        tunnel_input_t *input = &slot->input[up];
         input->local_paused = input->require_control = input->startup_replay = false;
         if (transparent)
-            propagate(line, extra->target, up);
+            propagate(line, slot->target, up);
         assert(! input->release_pending && ! input->notify_resume && ! input->notify);
     }
 }
@@ -189,9 +182,9 @@ static void holdInput(tunnel_t *self, line_t *line, bool up, bool gate)
         return;
     assert(lineTunnelIsAttached(line, self) && tunnelIsEnabledForLine(self, line));
     wloopEnterOperation();
-    line_slot_extra_t *extra = ensureSlotExtra(line, self);
-    tunnel_input_t    *input = &extra->input[up];
-    cancelRelease(line, extra, up);
+    line_dispatch_slot_t *slot  = bindDispatchSlot(line, self);
+    tunnel_input_t       *input = &slot->input[up];
+    cancelRelease(line, slot, up);
     if (! input->local_paused)
     {
         input->local_paused = true;
@@ -233,7 +226,7 @@ static void releaseInput(tunnel_t *self, line_t *line, bool up, TunnelProgressFn
 {
     worker_t       *worker = flowWorker(line);
     tunnel_input_t *input  = slotInput(line, self, up);
-    if (! input || ! input->local_paused || line->aborting || tunnelInputReleasing(self, line, up))
+    if (! input->local_paused || line->aborting || input->release_pending)
         return;
 
     wloopEnterOperation();
@@ -254,7 +247,7 @@ static void releaseInput(tunnel_t *self, line_t *line, bool up, TunnelProgressFn
         // callback must cancel the release before the source can resume.
         input->release_pending = true;
         input->released        = done;
-        dispatchRefreshProgress(line, slotExtra(line, self));
+        dispatchRefreshProgress(line, dispatchSlot(line, self));
     }
     else
     {
@@ -286,7 +279,7 @@ void tunnelReleaseInput(tunnel_t *self, line_t *line, bool upstream)
 void dispatchApplyInputResult(tunnel_t *self, line_t *line, bool up, input_result_t result)
 {
     tunnel_input_t *input   = slotInput(line, self, up);
-    const bool      blocked = input && (input->gates & kInputCallback);
+    const bool      blocked = (input->gates & kInputCallback) != 0;
     if (result == kInputBlocked)
     {
         if (! blocked)
@@ -306,7 +299,7 @@ void dispatchApplyInputResult(tunnel_t *self, line_t *line, bool up, input_resul
     dispatchSetInputGate(line, self, up, kInputCallback, false);
     if (release)
         releaseInput(self, line, up, NULL, false);
-    dispatchRefreshProgress(line, slotExtra(line, self));
+    dispatchRefreshProgress(line, dispatchSlot(line, self));
 }
 
 void tunnelResumeInput(tunnel_t *self, line_t *line, bool up)
@@ -315,10 +308,10 @@ void tunnelResumeInput(tunnel_t *self, line_t *line, bool up)
     if (! tunnelDispatchAdmitCallback(line, self))
         return;
     tunnel_input_t *input = slotInput(line, self, up);
-    if (! input || ! (input->gates & kInputCallback) || input->resume_input || input->discard_payloads)
+    if (! (input->gates & kInputCallback) || input->resume_input || input->discard_payloads)
         return;
     input->resume_input = true;
-    dispatchRefreshProgress(line, slotExtra(line, self));
+    dispatchRefreshProgress(line, dispatchSlot(line, self));
     if (! worker->dispatch.active && ! worker->dispatch.driving)
         wloopRequestBoundary(worker->loop);
 }
@@ -344,7 +337,7 @@ void dispatchUpdateProducerLimits(line_t *line, bool up)
     struct list_node *node;
     list_for_each(node, &line->progress_slots)
     {
-        tunnel_input_t *input = &list_entry(node, line_slot_extra_t, progress)->input[up];
+        tunnel_input_t *input = &list_entry(node, line_dispatch_slot_t, progress)->input[up];
         if (input->notify_resume && ! input->writer)
             input->capacity_limited = dispatchProducerHeld(dir, input->capacity_limited);
     }
@@ -365,7 +358,7 @@ static tunnel_progress_t checkProgress(tunnel_t *self, line_t *line, bool up, pr
         return kTunnelFlowStopped;
 
     tunnel_input_t *input = slotInput(line, self, up);
-    if (input && input->notify_resume)
+    if (input->notify_resume)
     {
         // A seal makes the pending turn responsible for reporting output
         // loss. A timer in this batch must not settle the same job first.
@@ -398,14 +391,13 @@ static tunnel_progress_t checkProgress(tunnel_t *self, line_t *line, bool up, pr
         tunnelFailLine(self, line);
         return kTunnelFlowStopped;
     }
-    line_slot_extra_t *extra  = ensureSlotExtra(line, self);
-    input                     = &extra->input[up];
-    input->notify_resume      = true;
-    input->writer             = role == kProgressWriter;
-    input->retry_drain        = drain;
-    input->capacity_limited   = capacity;
-    input->wake_for_eof_watch = request == kProgressListenerRead && ! line->watch_eof_while_paused;
-    dispatchRefreshProgress(line, extra);
+    line_dispatch_slot_t *slot = bindDispatchSlot(line, self);
+    input->notify_resume       = true;
+    input->writer              = role == kProgressWriter;
+    input->retry_drain         = drain;
+    input->capacity_limited    = capacity;
+    input->wake_for_eof_watch  = request == kProgressListenerRead && ! line->watch_eof_while_paused;
+    dispatchRefreshProgress(line, slot);
     if (! worker->dispatch.active && ! worker->dispatch.driving)
         wloopRequestBoundary(worker->loop);
     return kTunnelFlowWaiting;
@@ -444,11 +436,11 @@ tunnel_progress_t tunnelYieldWriter(tunnel_t *self, line_t *line, bool upstream)
 
 void tunnelCancelRetry(tunnel_t *self, line_t *line, bool upstream)
 {
-    discard            flowWorker(line);
-    line_slot_extra_t *extra = slotExtra(line, self);
-    if (extra && extra->input[upstream].notify_resume)
+    discard               flowWorker(line);
+    line_dispatch_slot_t *slot = dispatchSlot(line, self);
+    if (slot->input[upstream].notify_resume)
     {
-        extra->input[upstream].notify_resume = false;
-        dispatchRefreshProgress(line, extra);
+        slot->input[upstream].notify_resume = false;
+        dispatchRefreshProgress(line, slot);
     }
 }

@@ -112,6 +112,7 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     uint64_t                  close_deadline_ms;
     struct local_idle_item_s *close_item;
     unsigned                  blocked_inputs;
+    uint32_t                  slot_bytes; // Additional bytes beyond sizeof(line_t) before protocol storage.
     buffer_budget_t           default_budget;
     line_direction_t          directions[2];
 
@@ -124,24 +125,12 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     line_mark_t       mark;                      // Optional 16-byte routing label, valid when has_mark is set.
     line_user_auth_t  user_auths[kLineMaxUsers]; // User identities and credentials recorded by authentication layers.
 
-    // WW owns slot phases, incoming transports and optional dispatch pointers. Protocol reservations start at
-    // lineStateOffset().
+    // WW owns the phase and transport bytes followed by the aligned array of dispatch slots.
     uint8_t slot_storage[];
 } GNU_ATTR_ALIGNED_LINE_CACHE line_t;
 
-struct line_slot_extra_s;
-
-/* Pack the arrays separately so a phase byte never costs a whole
- * pointer's worth of padding. The first protocol slot starts on a cache line. */
-static inline size_t lineSlotExtraOffset(uint16_t slot_count)
-{
-    return ALIGN2(offsetof(line_t, slot_storage) + 2U * slot_count, sizeof(struct line_slot_extra_s *));
-}
-
-static inline size_t lineStateOffset(uint16_t slot_count)
-{
-    return ALIGN2(lineSlotExtraOffset(slot_count) + slot_count * sizeof(struct line_slot_extra_s *), kCpuLineCacheSize);
-}
+/* The host computes this cache-aligned offset using the private dispatch layout. */
+size_t lineStateOffset(uint16_t slot_count);
 
 static inline size_t lineRunnableEventCount(const line_t *line)
 {

@@ -274,23 +274,15 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
             "external node and host disagree on tunnel state offset or alignment");
     tunnel_t        owner = {.node = &node, .lstate_size = kCpuLineCacheSize};
     tunnel_chain_t *chain = tunnelchainCreate(1);
-    tunnelchainInsert(chain, &owner);
-    // Owner -> stateless host relays -> external terminal. Enough slots
-    // put the protocol area beyond sizeof(line_t) even with tail padding.
-    tunnel_t *relays[kCpuLineCacheSize / sizeof(void *)];
-    tunnel_t *prev = &owner;
-    for (size_t i = 0; i < ARRAY_SIZE(relays); ++i)
-    {
-        relays[i] = tunnelCreate(&node, 0, 0);
-        require(relays[i] != NULL, "failed to create a host relay");
-        tunnelBind(prev, relays[i]);
-        tunnelchainInsert(chain, relays[i]);
-        prev = relays[i];
-    }
-    tunnelBind(prev, tunnel);
-    tunnelchainInsert(chain, tunnel);
-    require(tunnel->chain_index == ARRAY_SIZE(relays) + 1 && tunnel->lstate_offset == owner.lstate_size,
-            "host did not assign the external terminal its own slot after the stateless relays");
+    // The host relay adds one dispatch slot without moving the terminal's relative protocol offset.
+    tunnel_t *relay = tunnelCreate(&node, 0, 0);
+    require(relay != NULL, "failed to create a host relay");
+    tunnelBind(&owner, relay);
+    tunnelBind(relay, tunnel);
+    require(tunnelchainInsert(chain, &owner) && tunnelchainInsert(chain, relay) && tunnelchainInsert(chain, tunnel),
+            "failed to assemble the external fixture chain");
+    require(tunnel->chain_index == 2 && tunnel->lstate_offset == owner.lstate_size,
+            "host did not assign the external terminal its own slot after the stateless relay");
     chain->contains_packet_node = true;
     require(tunnelchainFinalize(chain), "failed to finalize external fixture chain");
     const wid_t saved_workers       = GSTATE.workers_count;
@@ -300,6 +292,9 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     testWorkerBindWID(0);
     line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
     require(is_alive(packet), "external node missed the worker packet line's chain hold");
+    const size_t state_at = lineStateOffset(chain->tunnels.len);
+    require(state_at > sizeof(line_t) && sizeof(line_t) + packet->slot_bytes == state_at,
+            "worker packet line omitted the inline dispatch slots");
     tunnelNextUpstreamInit(&owner, packet);
     sbuf_t *packet_item = sbufCreate(0);
     sbufSetRecalculateChecksum(packet_item, true);
@@ -317,8 +312,8 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
         get_snapshot(&snapshot);
         require(snapshot.stream_payloads == fail + 1 && snapshot.packet_payloads == 1 && ! snapshot.invalid_progress,
                 "external terminal received the wrong input kind, count or packet metadata");
-        require(line->slot_count == chain->tunnels.len && lineStateOffset(line->slot_count) > sizeof(line_t) &&
-                    snapshot.line_state_offset == lineStateOffset(chain->tunnels.len) + owner.lstate_size,
+        require(line->slot_count == chain->tunnels.len && line->slot_bytes == packet->slot_bytes &&
+                    snapshot.line_state_offset == state_at + owner.lstate_size,
                 "external node and host disagree on line state offset");
         require(snapshot.normal_inits == fail + 1 && snapshot.init_admitted && lineCanStartWork(line, tunnel),
                 "external terminal missed Init or started with admission closed");
@@ -389,8 +384,7 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
                 snapshot.normal_cleanups == 1 && snapshot.abort_cleanups == 1,
             "packet Finish missed the external terminal or retired its worker packet line");
     tunnelchainDestroy(chain);
-    for (size_t i = 0; i < ARRAY_SIZE(relays); ++i)
-        tunnelDestroy(relays[i]);
+    tunnelDestroy(relay);
     tunnel->prev  = NULL;
     tunnel->next  = NULL;
     tunnel->chain = NULL;

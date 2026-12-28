@@ -281,18 +281,18 @@ static void caseCanceledDrain(twf_worker_env_t *env)
 
 static void caseImmediateRetry(void)
 {
-    twfSetCase("immediate checks and idle cancellation need no hook or retry allocation");
+    twfSetCase("immediate checks and idle cancellation leave dispatch slots untouched");
     tunnel_t *owner = path[kC];
     line_t   *line  = managedLine();
-    // C has no downstream hook. The untouched line needs only phase bytes.
+    // C has no downstream hook.
     tunnelCancelDownstreamRetry(owner, line);
     twfRequire(! tunnelRetryPending(owner, line, false) && tunnelProduceDownstream(owner, line) == kTunnelFlowProceed &&
                    tunnelWriteDownstream(owner, line) == kTunnelFlowProceed &&
                    tunnelProduceDownstream(owner, line) == kTunnelFlowProceed &&
                    ! tunnelRetryPending(owner, line, false) && twfLineRefCount(line) == 2,
                "an immediate check subscribed or retained a role");
-    for (size_t i = lineSlotExtraOffset(line->slot_count); i < lineStateOffset(line->slot_count); ++i)
-        twfRequire(((const uint8_t *) line)[i] == 0, "an idle operation allocated lazy slot storage");
+    for (unsigned i = 0; i < kCount; ++i)
+        checkDispatchClear(path[i], line);
     closeHere(path[kA], line);
     managedDeath(line);
 }

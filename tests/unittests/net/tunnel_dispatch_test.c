@@ -11,7 +11,7 @@
  */
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
-#include "tunnel_dispatch.h"
+#include "tunnel_dispatch_internal.h"
 #include "tunnel_flow_advanced.h"
 #include "tunnel_progress.h"
 #include "wloop_internal.h"
@@ -88,6 +88,12 @@ static void checkTransparent(tunnel_t *t, line_t *l)
 static void checkFresh(tunnel_t *t, line_t *l)
 {
     twfRequire(! lineTunnelIsAttached(l, t) && tunnelIsEnabledForLine(t, l), "unused slot lost its fresh state");
+}
+
+static void checkDispatchClear(tunnel_t *t, line_t *line)
+{
+    static const uint8_t zero[sizeof(line_dispatch_slot_t)] = {0};
+    twfRequire(! memcmp(dispatchSlot(line, t), zero, sizeof(zero)), "idle slot retained dispatch state");
 }
 
 static void checkRetired(tunnel_t *t, line_t *l)
@@ -2149,6 +2155,7 @@ static void caseTransparentAndReuse(wloop_t *loop)
     tunnelNextUpstreamInit(path[kA], l);
     tunnelNextUpstreamPayload(path[kA], l, payload(l, 'y'));
     checkTransparent(path[kD], l);
+    twfRequire(dispatchSlot(l, path[kD])->target == path[kD], "transparent cleanup reset an attached relay");
     closeHere(path[kA], l);
     twfRequireEqualText(events.seq, "[]yBCE", "queued delivery or Finish invoked the retired protocol");
     checkDeath(l);
@@ -2157,6 +2164,7 @@ static void caseTransparentAndReuse(wloop_t *loop)
 #if BYPASS_GENERIC_POOL != 1
     twfRequire(fresh == l, "fixture did not exercise pooled reuse");
 #endif
+    checkDispatchClear(path[kD], fresh);
     tunnelNextUpstreamInit(path[kA], fresh);
     wloopProcessEvents(loop, 0);
     twfRequire(lineCanStartWork(fresh, path[kA]), "stale work closed a reused line");
@@ -2350,9 +2358,11 @@ static void casePacketProgressBypass(twf_worker_env_t *env)
     tunnelDownstreamPayload(source, packet, payload(packet, 'x'));
     twfRequire(filler_count == kTunnelDispatchQuantum && ! tunnelIsEnabledForLine(relay, packet) && ! events.len,
                "packet progress did not bypass the relay before the next event pass");
+    checkDispatchClear(relay, packet);
     discard wloopProcessEvents(env->loop, 0);
     twfRequireEqualText(events.seq, "hx", "packet progress bypass lost or reordered its output and queued input");
     twfRequire(! tunnelNotifyPending(relay, packet, true, kNotifyIdle), "bypassed relay retained its idle wake");
+    checkDispatchClear(sink, packet);
     twfRequirePacketHold(packet);
     twfChainDestroy(chain);
     tunnelDestroy(source);
@@ -2544,6 +2554,7 @@ int main(void)
     // The A -> B -> C -> D -> E path visits slots in both index directions.
     tunnel_t       *nodes[] = {path[kD], path[kA], path[kE], path[kB], path[kC]};
     tunnel_chain_t *chain   = twfChainCreate(nodes, ARRAY_SIZE(nodes), false);
+    caseInlineInit();
     caseFifo();
     caseSelfReplay(&env);
     caseBusyAncestor(&env);

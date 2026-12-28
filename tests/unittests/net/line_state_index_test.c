@@ -3,6 +3,7 @@
  * Cases: large offsets, dense slot clearing, size limits, physical references and domain release.
  * CTest: waterwall.line_state_index_unit
  */
+#include "tunnel_dispatch_internal.h"
 #include "wwapi.h"
 
 #include "test_assert.h"
@@ -197,9 +198,15 @@ static void testDenseSlots(void)
                     line->creator == NULL && ! lineHasParticipants(line),
                 "fresh allocation did not have one raw hold and no participants");
         require(line->slot_count == kMaxChainLen, "line checkout truncated its runtime slot count");
+        require(sizeof(line_t) + line->slot_bytes == state_at, "line checkout cached the wrong protocol offset");
+        uint8_t *slots = (uint8_t *) line + lineDispatchSlotOffset(line->slot_count);
         for (size_t i = 0; i < ARRAY_SIZE(tunnels); ++i)
+        {
+            require((uint8_t *) dispatchSlot(line, tunnels[i]) == slots + i * sizeof(line_dispatch_slot_t),
+                    "dispatch slot is outside the indexed inline array");
             require(! lineTunnelIsAttached(line, tunnels[i]) && tunnelIsEnabledForLine(tunnels[i], line),
                     "new or recycled line inherited a slot");
+        }
         require(! linePrefersOrdinaryReadUpstream(line) && ! linePrefersOrdinaryReadDownstream(line),
                 "new or recycled line inherited ordinary-read preferences");
         require(! lineIsFallback(line) && ! lineHasPeerWriteShutdown(line),
@@ -218,9 +225,10 @@ static void testDenseSlots(void)
         require((uintptr_t) line % kCpuLineCacheSize == 0, "line allocation is not cache aligned");
         uint8_t *states = (uint8_t *) line + state_at;
         require((uintptr_t) states % kCpuLineCacheSize == 0, "protocol storage must start on a cache boundary");
-        for (size_t byte = 0; byte < item_size - state_at; ++byte)
+        for (size_t byte = offsetof(line_t, slot_storage); byte < item_size; ++byte)
         {
-            require(states[byte] == 0, "line creation left state or terminal padding dirty");
+            require(((const uint8_t *) line)[byte] == 0,
+                    "line creation left dispatch, protocol or padding bytes dirty");
         }
 
         for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i)
@@ -291,12 +299,12 @@ static void testSizeLimits(void)
     for (uint16_t count = 0; count <= kMaxChainLen; ++count)
     {
         const size_t metadata_end = offsetof(line_t, slot_storage) + 2U * count;
-        const size_t extras     = lineSlotExtraOffset(count);
-        const size_t end        = extras + count * sizeof(struct line_slot_extra_s *);
-        const size_t start      = lineStateOffset(count);
-        require(extras >= metadata_end && extras - metadata_end < sizeof(struct line_slot_extra_s *) &&
-                    extras % _Alignof(struct line_slot_extra_s *) == 0,
-                "runtime pointer table overlaps phase or transport bytes or is misaligned");
+        const size_t slots        = lineDispatchSlotOffset(count);
+        const size_t alignment    = _Alignof(line_dispatch_slot_t);
+        const size_t end          = slots + count * sizeof(line_dispatch_slot_t);
+        const size_t start        = lineStateOffset(count);
+        require(slots >= metadata_end && slots - metadata_end < alignment && slots % alignment == 0,
+                "inline slots overlap phase or transport bytes or are misaligned");
         require(start >= end && start - end < kCpuLineCacheSize && start % kCpuLineCacheSize == 0,
                 "runtime slots overlap protocol state or have excessive padding");
         require(tunnelchainTryComputeLineItemSize(32, count, &value) && value == start + kCpuLineCacheSize,

@@ -26,7 +26,7 @@ void dispatchInputOpen(input_t *view, tunnel_t *self, line_t *line, bool upstrea
     if (! line->is_packet_line)
     {
         tunnel_input_t *input = slotInput(line, self, upstream);
-        if (input)
+        if (input->delivered.first)
         {
             view->delivered  = input->delivered;
             input->delivered = (input_storage_t) {0};
@@ -923,8 +923,8 @@ void dispatchInputClose(input_t *view, bool keep)
         return;
     if (keep && retainArrival(view, SIZE_MAX))
     {
-        ensureSlotExtra(view->line, view->self)->input[view->upstream].delivered = view->delivered;
-        view->delivered                                                          = (input_storage_t) {0};
+        bindDispatchSlot(view->line, view->self)->input[view->upstream].delivered = view->delivered;
+        view->delivered                                                           = (input_storage_t) {0};
         return;
     }
     if (keep && ! view->line->aborting)

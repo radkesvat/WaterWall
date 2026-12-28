@@ -135,6 +135,27 @@ static void controlReleased(void *context)
     ++controls.releases;
 }
 
+static void caseInlineInit(void)
+{
+    twfSetCase("inline Init notifies once per attached hop and forwarding leaves idle slots clear");
+    const tunnel_budget_observer_t observer = {.changed = controlChanged};
+    events                                  = (twf_trace_t) {0};
+    memoryZero(&controls, sizeof(controls));
+    bufferbudgetInit(&controls.budget, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
+    line_t *line = createLine(path[kA]);
+    twfRequire(lineTryRebindBudget(path[kA], line, true, &controls.budget, 0), "failed to bind before Init");
+    lineObserveBudget(path[kA], line, true, &observer);
+    tunnelNextUpstreamInit(path[kA], line);
+    twfRequireEqualU32(controls.changes, kCount - 1, "idle Init refreshed a receiver without waiting input");
+    tunnelNextUpstreamPayload(path[kA], line, payload(line, 'x'));
+    twfRequireEqualText(events.seq, "[x]", "the idle path did not forward inline");
+    for (unsigned i = 0; i < kCount; ++i)
+        checkDispatchClear(path[i], line);
+    closeHere(path[kA], line);
+    bufferbudgetAssertEmpty(&controls.budget);
+    checkDeath(line);
+}
+
 static input_result_t fillControls(tunnel_t *t, line_t *line, input_t *input)
 {
     sbuf_t *buf = inputTake(input);

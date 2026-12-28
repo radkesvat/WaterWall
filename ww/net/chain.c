@@ -7,9 +7,15 @@
 #include "global_state.h"
 #include "line.h"
 #include "objects/node.h"
-#include "tunnel_input_internal.h"
+#include "tunnel_dispatch_internal.h"
 
 #include "loggers/internal_logger.h"
+
+size_t lineStateOffset(uint16_t slot_count)
+{
+    const size_t end = lineDispatchSlotOffset(slot_count) + slot_count * sizeof(line_dispatch_slot_t);
+    return ALIGN2(end, kCpuLineCacheSize);
+}
 
 bool tunnelchainTryComputeLineItemSize(uint32_t aggregate_lstate_size, uint16_t slot_count, uint32_t *item_size)
 {
