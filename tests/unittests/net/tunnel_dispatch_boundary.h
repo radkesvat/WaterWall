@@ -56,18 +56,20 @@ static void cascadeToChild(tunnel_t *t, line_t *line)
     tunnelPrevDownstreamEst(t, boundary.child);
 }
 
-static void prepareBoundaryBurst(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t prepareBoundaryBurst(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (sbufGetRawPtr(buf)[0] == 'c')
     {
         lineReuseBuffer(line, buf);
         cascadeToChild(t, line);
-        return;
+        return kInputReady;
     }
     twfRequire(! boundary.returned && line == boundary.carrier, "fresh root did not enter inline");
     lineReuseBuffer(line, buf);
     for (unsigned i = 0; i < boundary.submitted; ++i)
         tunnelPrevDownstreamEst(t, line);
+    return kInputReady;
 }
 
 static void observeBurst(tunnel_t *t, line_t *line)
@@ -189,8 +191,9 @@ static void releaseQuietInput(tunnel_t *t, line_t *line, line_cleanup_reason_t r
     cleanup(t, line, reason);
 }
 
-static void abortDuringTurn(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t abortDuringTurn(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t    *buf  = inputTake(input);
     const char byte = consume(line, buf);
     if (byte == 'a')
     {
@@ -199,6 +202,7 @@ static void abortDuringTurn(tunnel_t *t, line_t *line, sbuf_t *buf)
     }
     else if (byte == 'b' || byte == 'c')
         twfRequire(! lineIsAlive(boundary.child), "a new turn began before Abort settled");
+    return kInputReady;
 }
 
 /* Processing a on X aborts Y. Cleanup of Y wakes Z with b while X
@@ -248,14 +252,14 @@ static void caseAbortBeforeRotation(twf_worker_env_t *env)
 
 /* X.a, Y.b, X.c and X.a, X.c, Y.b produce the same two ready queues.
  * If X is parked until Y is ready, reopening X puts it behind Y. */
-static void queueRotation(tunnel_t *t, line_t *x, sbuf_t *buf)
+static input_result_t queueRotation(tunnel_t *t, line_t *x, input_t *input)
 {
     line_t *y = boundary.quiet;
     if (boundary.submitted)
-        prepareBoundaryBurst(t, x, buf);
+        discard prepareBoundaryBurst(t, x, input);
     else
     {
-        lineReuseBuffer(x, buf);
+        inputDrop(input);
         tunnelPrevDownstreamPayload(t, x, payload(x, 'a'));
         if (boundary.interleaved)
             tunnelPrevDownstreamPayload(t, y, payload(y, 'b'));
@@ -263,6 +267,7 @@ static void queueRotation(tunnel_t *t, line_t *x, sbuf_t *buf)
     }
     if (! boundary.interleaved)
         tunnelPrevDownstreamPayload(t, y, payload(y, 'b'));
+    return kInputReady;
 }
 
 static void startRotation(void *userdata)
@@ -281,14 +286,16 @@ static void startRotation(void *userdata)
     boundary.returned = true;
 }
 
-static void recordRotation(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t recordRotation(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     observeOwner();
     const char byte = consume(line, buf);
     twfRequire(t == path[kA] && line == (byte == 'b' ? boundary.quiet : boundary.carrier),
                "a rotated payload entered the wrong slot");
     if (boundary.submitted)
         twfRequire(filler_count == 1, "the quiet line did not get turn two");
+    return kInputReady;
 }
 
 static void caseReadyLineOrder(twf_worker_env_t *env)
@@ -581,18 +588,20 @@ static void observeSocketCleanup(wio_t *io)
     twfRecord(&events, 's');
 }
 
-static void finalInput(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t finalInput(tunnel_t *t, line_t *line, input_t *input)
 {
     observeOwner();
     twfRequire(boundary.notifications == 1 && fcntl(boundary.descriptors[0], F_GETFD) == -1 && errno == EBADF,
                "FIFO delivery preceded socket retirement");
-    acceptInput(t, line, buf);
+    discard acceptInput(t, line, input);
     wioClose(boundary.second);
     twfRequire(boundary.notifications == 2 && ! admission.settlements, "a queued payload delayed close notification");
+    return kInputReady;
 }
 
-static void requestTerminal(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t requestTerminal(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(checkedInput(t, line, false, buf) == kTunnelPayloadQueued && admission.marker,
                "final payload was not admitted in order");
     twfRecord(&events, 't');
@@ -604,6 +613,7 @@ static void requestTerminal(tunnel_t *t, line_t *line, sbuf_t *buf)
                    tunnelDispatchHasRunnableEntries(line) && ! wioExists(boundary.env->loop, boundary.descriptors[0]),
                "terminal owner did not retire inline or drained the reverse queue early");
     boundary.returned = true;
+    return kInputReady;
 }
 
 static void requestTerminalInWake(wevent_t *ev)
@@ -673,11 +683,13 @@ static void checkDeliveryExit(tunnel_t *t, line_t *line)
     ++boundary.decisions;
 }
 
-static void requestDuringDelivery(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t requestDuringDelivery(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
     t->onProtocolProgress = checkDeliveryExit;
     twfRequire(tunnelRequestTurn(t, line, true, false), "delivery decision was refused");
+    return kInputReady;
 }
 
 static void independentHandoff(tunnel_t *t, line_t *line, sbuf_t *buf)
@@ -713,14 +725,16 @@ static void registerShutdownDecisions(void *userdata)
                "failed to park decisions for quiescence");
 }
 
-static void largeReturn(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t largeReturn(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     observeOwner();
     twfRequire(t == path[kA] && line == boundary.carrier && sbufGetLength(buf) == kTunnelPayloadHandoffBytes,
                "byte-limit case delivered the wrong handoff");
     lineReuseBuffer(line, buf);
     if (++boundary.delivered == 2)
         retireFeedbackSocket();
+    return kInputReady;
 }
 
 static void submitAfterByteLimit(tunnel_t *t, line_t *userdata)
@@ -738,8 +752,9 @@ static void submitAfterByteLimit(tunnel_t *t, line_t *userdata)
                "decision overtook a runnable control or renewed the byte allowance");
 }
 
-static void queueLargeReturns(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t queueLargeReturns(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
     for (unsigned i = 0; i < 2; ++i)
     {
@@ -750,6 +765,7 @@ static void queueLargeReturns(tunnel_t *t, line_t *line, sbuf_t *buf)
     tunnelDownstreamEst(t, line);
     t->onProtocolProgress = submitAfterByteLimit;
     twfRequire(tunnelRequestTurn(t, line, true, false), "failed to arm a decision on a busy line");
+    return kInputReady;
 }
 
 static void caseDecisionAfterByteLimit(twf_worker_env_t *env)

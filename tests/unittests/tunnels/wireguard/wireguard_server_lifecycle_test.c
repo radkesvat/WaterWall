@@ -556,8 +556,9 @@ static void queueFeedback(tunnel_t *receiver, line_t *line)
         tunnelPrevDownstreamEst(packet ? receiver : receiver->next, line);
 }
 
-static void recordHandoff(tunnel_t *receiver, line_t *line, sbuf_t *packet)
+static input_result_t recordHandoff(tunnel_t *receiver, line_t *line, input_t *input)
 {
+    sbuf_t    *packet = inputTake(input);
     const bool inner = tunnelchainIsWorkerPacketLine(receiver->chain, line);
     if (! inner)
         twfRequire(line->routing_context.peer_source_port == 42000, "reply lost the ingress peer");
@@ -566,15 +567,17 @@ static void recordHandoff(tunnel_t *receiver, line_t *line, sbuf_t *packet)
     twfRequire(sbufGetLength(packet) == 29 && GET_BE16(bytes + 20) == 40000 + published && bytes[28] == published,
                "busy delivery reordered packets or lost their endpoints");
     lineReuseBuffer(line, packet);
+    return kInputReady;
 }
 
-static void closeOnHandoff(tunnel_t *receiver, line_t *line, sbuf_t *packet)
+static input_result_t closeOnHandoff(tunnel_t *receiver, line_t *line, input_t *input)
 {
-    recordHandoff(receiver, line, packet);
+    discard recordHandoff(receiver, line, input);
     tunnelCloseFrom(receiver, line);
     server_line_t *slot = lineGetState(line, receiver->next);
     twfRequire(slot->ingress != NULL && line->routing_context.peer_source_port == 42000,
                "receiver close detached ingress before handoff returned");
+    return kInputReady;
 }
 
 static void caseBusyOutput(bool inner, output_settlement_t settlement, bool blocked)

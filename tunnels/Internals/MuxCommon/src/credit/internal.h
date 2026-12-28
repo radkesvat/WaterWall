@@ -91,8 +91,8 @@ struct mux_credit_parent_s
     buffer_budget_t     *inbound;
     bool                 input_failed, finishing;
     mux_frame_t          frame;
-    size_t               turn_bytes;
-    uint32_t             remaining;
+    size_t               turn_bytes, assembly_charge;
+    uint32_t             remaining, observed;
     uint32_t             pong;
     mux_cid_t            pending_writer;
     uint16_t             padding;

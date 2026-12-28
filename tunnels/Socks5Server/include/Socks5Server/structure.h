@@ -94,7 +94,6 @@ typedef struct socks5server_lstate_s
 {
     tunnel_t                             *tunnel;
     line_t                               *line;
-    buffer_stream_t                       in_stream;
     socks5server_remote_map_t             udp_remote_lines;
     line_t                               *client_line;
     user_handle_t                         user_handle;
@@ -125,9 +124,9 @@ void socks5serverTunnelOnPrepare(tunnel_t *t);
 void socks5serverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void socks5serverTunnelUpstreamEst(tunnel_t *t, line_t *l);
 void socks5serverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void socks5serverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t socks5serverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void socks5serverTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void socks5serverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void socks5serverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);

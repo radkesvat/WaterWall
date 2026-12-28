@@ -88,8 +88,9 @@ void easyExpect(easy_fixture_t *f, sbuf_t *buf, const void *bytes, uint32_t leng
         f->metadata = sbufSpliceMetadata(buf);
 }
 
-static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receive(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t         *buf = inputTake(input);
     easy_fixture_t *f = fixture;
     easyRequire(l == f->line, "forwarding changed exact line identity");
     if (t == f->next)
@@ -130,6 +131,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         tunnelCloseFrom(t, l);
     }
+    return kInputReady;
 }
 static void finish(tunnel_t *t, line_t *l)
 {

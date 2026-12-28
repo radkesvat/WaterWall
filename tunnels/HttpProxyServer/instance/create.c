@@ -18,6 +18,8 @@ tunnel_t *httpproxyserverTunnelCreate(node_t *node)
     t->fnInitU         = httpproxyserverTunnelUpstreamInit;
     t->fnFinishU       = httpproxyserverTunnelUpstreamFinish;
     t->onProtocolProgress = hpsProgress;
+    t->onRetryUpstream    = hpsProgress;
+    t->onRetryDownstream  = hpsProgress;
     t->onLineCleanup   = hpsCleanupLine;
     t->fnPayloadU      = httpproxyserverTunnelUpstreamPayload;
     t->fnEstD          = httpproxyserverTunnelDownstreamEst;
@@ -31,6 +33,7 @@ tunnel_t *httpproxyserverTunnelCreate(node_t *node)
         LOGF("HttpProxyServer: invalid settings, authentication selection, or missing next node");
         goto fail;
     }
+    t->required_input_upstream = t->required_input_downstream = max(ts->max_header, kHpsTrailerLimit);
     ts->worker_count = getWorkersCount();
     ts->workers      = memoryAllocateZero(sizeof(*ts->workers) * ts->worker_count);
     if (ts->auth_mode == kHpsAuthTracked)

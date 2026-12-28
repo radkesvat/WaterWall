@@ -1363,7 +1363,7 @@ static void testRouterInitClearsDetectedProtocolsAndPreservesRouteControl(void)
     require(addresscontextDestinationIsPinned(dest), "Router Init erased the destination pin");
     require(addresscontextIsResolverDns(dest), "Router Init erased resolver DNS origin");
     require(ls->selected == NULL, "Router upstream init did not initialize line state");
-    require(ls->input.pending == NULL, "Router upstream init left pending payload state");
+    require(ls->input.inspection == NULL, "Router upstream init left pending payload state");
     require(gRouterFallbackInitCalls == 0, "payload-dependent Router rule selection initialized a branch too early");
 
     destroyRouterLine(router, line);

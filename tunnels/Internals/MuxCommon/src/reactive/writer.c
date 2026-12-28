@@ -15,11 +15,15 @@ struct mux_writer_wait_s
     bool                   selected;
 };
 
-static bool fits(const mux_line_t *parent, const tunnel_payload_plan_t *plan)
+static tunnel_readiness_t capacity(const mux_line_t *parent, const tunnel_payload_plan_t *plan)
 {
     const mux_parent_state_t *state = parent->parent_state;
     const size_t              used  = muxOutputCharge(&state->output);
-    return used <= state->limits->parent_write_limit && plan->charge <= state->limits->parent_write_limit - used;
+    if (used <= state->limits->parent_write_limit && plan->charge <= state->limits->parent_write_limit - used)
+        return kPayloadReady;
+    // A receiver waiting for the rest of a header cannot release storage
+    // until another frame arrives. Park only if earlier work can drain.
+    return lineDrainableCost(parent->l, state->output.upstream).charge ? kPayloadBlocked : kPayloadImpossible;
 }
 
 static bool measure(const mux_line_t *parent, const mux_encoding_t *geometry, tunnel_payload_plan_t *plan)
@@ -66,7 +70,7 @@ static tunnel_readiness_t check(tunnel_t *t, line_t *line, const sbuf_t *buf, tu
         const mux_parent_state_t *state = child->parent_state;
         // A writable low-water crossing belongs to the oldest held
         // producer before the next frame leaves the carrier.
-        if (state->local_holds.head && muxOutputCharge(&state->output) <= state->limits->parent_write_resume_threshold)
+        if (state->local_holds.head && muxOutputBacklog(&state->output) <= state->limits->parent_write_resume_threshold)
             return kPayloadBlocked;
         return tunnelConsumerPaused(t, line, up) || tunnelNeighborPayloadBlocked(t, line, up) ? kPayloadBlocked
                                                                                               : kPayloadReady;
@@ -94,7 +98,10 @@ static tunnel_readiness_t check(tunnel_t *t, line_t *line, const sbuf_t *buf, tu
     const mux_writer_wait_t *first = firstEligible(parent);
     if (first && first->child != child)
         return kPayloadBlocked;
-    return fits(parent, plan) ? kPayloadReady : kPayloadBlocked;
+    const tunnel_readiness_t ready = capacity(parent, plan);
+    if (ready == kPayloadImpossible)
+        plan->reason = kMuxEncodeLimit;
+    return ready;
 }
 
 void muxReactiveWakeWriter(mux_line_t *parent)
@@ -102,7 +109,7 @@ void muxReactiveWakeWriter(mux_line_t *parent)
     if (! muxParentActive(parent->t, parent->l))
         return;
     mux_writer_wait_t *wait = firstEligible(parent);
-    if (! wait || wait->selected || ! fits(parent, &wait->plan))
+    if (! wait || wait->selected || capacity(parent, &wait->plan) == kPayloadBlocked)
         return;
     wait->selected    = true;
     mux_line_t *child = wait->child;
@@ -238,8 +245,8 @@ static void impossible(tunnel_t *t, line_t *line, const tunnel_payload_plan_t *p
         return;
     if (child->open_frame_submitted && plan->reason == kMuxEncodeLimit)
     {
-        // An established encoded batch cannot be represented in the empty
-        // carrier budget. Close carrier admission before grant settlement can run.
+        // The established batch cannot fit and no earlier output can
+        // release space. Close admission before grant settlement can run.
         parent->parent_finishing = true;
         LOGW("Mux: complete encoded batch exceeds parent write limit (cid=%u charge=%zu limit=%u)",
              child->connection_id,
@@ -279,12 +286,19 @@ void muxReactiveEmptyTurn(mux_line_t *child)
         tunnelFailLine(child->t, child->l);
         return;
     }
-    if (firstEligible(parent) != wait || ! fits(parent, &wait->plan))
+    const tunnel_readiness_t ready = capacity(parent, &wait->plan);
+    if (firstEligible(parent) != wait || ready == kPayloadBlocked)
     {
         wait->selected = false;
         return;
     }
     muxReactiveForgetWriter(child);
+    if (ready == kPayloadImpossible)
+    {
+        muxReactiveWakeWriter(parent);
+        tunnelFailLine(child->t, child->l);
+        return;
+    }
     if (sendPair(child))
         tunnelCompleteFinish(child->t, child->l);
 }
@@ -307,10 +321,19 @@ void muxReactiveFinishChild(mux_line_t *child)
         tunnelFailLine(child->t, child->l);
         return;
     }
-    if (! firstEligible(parent) && fits(parent, &plan))
+    if (! firstEligible(parent))
     {
-        discard sendPair(child);
-        return;
+        const tunnel_readiness_t ready = capacity(parent, &plan);
+        if (ready == kPayloadImpossible)
+        {
+            tunnelFailLine(child->t, child->l);
+            return;
+        }
+        if (ready == kPayloadReady)
+        {
+            discard sendPair(child);
+            return;
+        }
     }
     tunnelDeferFinish(child->t, child->l);
     queueWriter(child, &plan, true);

@@ -62,11 +62,11 @@ void kcpclientProtocolProgress(tunnel_t *t, line_t *line);
 void kcpclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void kcpclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void kcpclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void kcpclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t kcpclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void kcpclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void kcpclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void kcpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t kcpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 kcp_session_t *kcpclientDetach(kcpclient_lstate_t *ls);
 bool kcpclientSessionCreate(tunnel_t *t, line_t *application);

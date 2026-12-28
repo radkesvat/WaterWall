@@ -458,7 +458,18 @@ bool topologyBuild(tunnel_t *const *roots, size_t root_count, wid_t workers, tun
     topology_t graph = {.roots = roots, .root_count = root_count};
     bool ok = describeTopology(&graph) && resolveLinks(&graph) && buildGroups(&graph, workers, chains, chain_count) &&
               validateTopology(&graph, chains, *chain_count);
-    if (! ok)
+    if (ok)
+    {
+        /* A fallback can select the same first hop as a companion's
+         * ordinary output. The merged edge must cover both choices. */
+        c_foreach(it, topology_links_t, graph.links)
+        {
+            const topology_link_t *link = it.ref;
+            if (link->kind == kBranch && link->from->next == link->to && ! link->from->tunnel->separate_branch_lines)
+                link->from->tunnel->separate_input_lines = false;
+        }
+    }
+    else
     {
         startupFailureRecord(1);
         while (*chain_count)

@@ -33,6 +33,7 @@ tunnel_t *apiserverTunnelCreate(node_t *node)
         apiserverDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }
+    t->required_input_upstream = ts->limits.max_request_envelope;
     ts->domain = nodeApiDomainCreate(ts->limits.max_memory, ts->limits.max_jobs, apiserverComplete, t);
     if (! ts->domain)
     {

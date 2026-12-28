@@ -2,15 +2,17 @@
 
 #include "loggers/network_logger.h"
 
-void testerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t testerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                *buf = inputTake(input);
     testerserver_tstate_t *ts = tunnelGetState(t);
     if (ts->upstream_affinity != NULL)
     {
         packetAffinityForward(ts->upstream_affinity, l, buf);
-        return;
+        return kInputReady;
     }
     testerserverTunnelUpstreamPayloadAfterAffinity(t, l, buf);
+    return kInputReady;
 }
 
 void testerserverTunnelUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -44,62 +46,29 @@ void testerserverTunnelUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf
         return;
     }
 
-    bufferstreamPush(&ls->read_stream, buf);
-    bool request_progressed = false;
-
-    if (bufferstreamGetLength(&ls->read_stream) > testerserverGetRemainingBytes(t, ls->request_rx_index))
+    if (sbufGetLength(buf) > testerserverGetRemainingBytes(t, ls->request_rx_index) - ls->request_rx_offset)
     {
-        testerserverFail(t, l, "buffered request exceeds remaining expected bytes");
+        lineReuseBuffer(l, buf);
+        testerserverFail(t, l, "request exceeds remaining expected bytes");
         return;
     }
-
-    const uint8_t chunk_count = testerserverGetChunkCount(t);
-
-    while (ls->request_rx_index < chunk_count &&
-           bufferstreamGetLength(&ls->read_stream) >= testerserverGetChunkSize(t, ls->request_rx_index))
+    const uint8_t before = ls->request_rx_index;
+    if (! testerserverVerifyStreamInput(t, l, buf))
     {
-        uint32_t bad_offset = 0;
-        uint8_t  expected   = 0;
-        uint8_t  actual     = 0;
-        sbuf_t  *chunk_buffer =
-            bufferstreamReadExact(&ls->read_stream, testerserverGetChunkSize(t, ls->request_rx_index));
-
-        if (! testerserverVerifyChunk(t,
-                                      l,
-                                      chunk_buffer,
-                                      ls->request_rx_index,
-                                      kTesterServerDirectionRequest,
-                                      &bad_offset,
-                                      &expected,
-                                      &actual))
-        {
-            lineReuseBuffer(l, chunk_buffer);
-            LOGE("TesterServer: worker %u request chunk %u mismatch at byte %u (expected=0x%02x actual=0x%02x)",
-                 (unsigned int) lineGetWID(l),
-                 (unsigned int) ls->request_rx_index,
-                 (unsigned int) bad_offset,
-                 (unsigned int) expected,
-                 (unsigned int) actual);
-            testerserverFail(t, l, "request chunk did not match the expected pattern");
-            return;
-        }
-
-        lineReuseBuffer(l, chunk_buffer);
-        ls->request_rx_index += 1;
-        request_progressed = true;
+        lineReuseBuffer(l, buf);
+        testerserverFail(t, l, "request chunk did not match the expected pattern");
+        return;
     }
+    lineReuseBuffer(l, buf);
 
-    if (ls->request_rx_index == chunk_count)
+    if (ls->request_rx_index == testerserverGetChunkCount(t))
     {
-        // Admission capped the buffered bytes at the exact remaining sequence length.
-        assert(bufferstreamIsEmpty(&ls->read_stream));
-
         ls->response_ready = true;
         testerserverScheduleResponseSend(t, l, ls);
         return;
     }
 
-    if (request_progressed && ts->streaming_response)
+    if (ls->request_rx_index != before && ts->streaming_response)
     {
         testerserverScheduleResponseSend(t, l, ls);
     }

@@ -291,8 +291,9 @@ In UDP mode:
 
 `Init` prepares the destination and initializes the next node.
 The first eligible application payload may arrive before transport `Est`, during its
-callback, or during an advisory hold. It is sent immediately with the complete request
-in one ordinary buffer, including one UDP frame header when applicable. Ordinary input
+callback, or during an advisory hold. The complete request and first TCP piece
+or whole UDP datagram share one ordinary buffer. A TCP piece carries at most
+1 MiB of data, with any remaining bytes following in order. Ordinary input
 is reused in place when its headroom fits all headers. Otherwise a best-fit ordinary
 buffer is allocated; any resident prefix and private-pipe body are copied in order.
 Empty TCP input does not trigger a request. Empty Trojan UDP datagrams are valid.
@@ -325,31 +326,25 @@ UDP application and carrier lines remain active for framing and signal mapping.
 UDP application lines remain borrowed UDP-facing lines. The client creates one dependent,
 owned TCP carrier on the application's worker and maps Est, pressure and Finish to
 that association. The request uses `0.0.0.0:0`; each frame encodes its destination, length and CRLF.
-The decoder submits up to 64 datagrams per pass. It keeps any remaining
-wire bytes in the bounded reader and resumes on the same worker after
-earlier deliveries settle. Later input follows those bytes in FIFO order.
-A hold does not interrupt an admitted batch. Finish, malformed input or
-a parser storage failure stops delivery and closes the association. Queued data for a
-retired receiver is discarded. The application owner drains its line
-during shutdown.
+The decoder submits up to 64 datagrams per pass. The wire line keeps
+any remaining bytes ahead of later input. The same worker resumes when
+the application can accept another batch. At transport EOF the decoder
+drains complete frames first. A truncated final frame aborts the
+association. The application owner drains both lines during shutdown.
 
 ### Splice and retention
 
-The first request plus payload is ordinary; the request itself is at most 320 bytes.
+The first request uses ordinary storage and has a maximum length of 320 bytes.
 Later opaque TCP preserves its original ordinary or splice representation. UDP sends
 prepend at most 263 bytes within the advertised 331-byte padding budget. Header parsing and exact body
 movement preserve boundaries and use complete ordinary fallback when padding or pipe
 capacity requires it. Receive extraction preserves full onward padding.
 
-| Retained parser input | Inclusive logical limit |
-| --- | --- |
-| UDP wire input, including active head and cached header | 2,162,950 bytes (2 MiB plus one 65,798-byte maximum frame) |
-| UDP body | 65,535 bytes; empty bodies are valid |
-
-Equality passes; overflow or parser queue refusal closes the association. There is no
-retained decoded-output queue or 1,024-record limit on an admitted batch. Fragment
-counts do not consume output slots. These are logical protocol limits, independent
-of buffer-pool size, RAM profile, and pipe capacity. Oversized local datagrams are
+A datagram can span many reads. WaterWall charges partial frames and
+queued input to the same line budget. It can compact small fragments and
+retains complete datagrams in order until the application is ready.
+Storage refusal closes the affected association. Each UDP body carries
+0 through 65,535 bytes. Oversized local datagrams are
 dropped; malformed received frames close the association. Received source addresses are validated without changing the application destination.
 
 The two-byte body length supports 0 through 65,535 payload bytes in either direction;
@@ -359,14 +354,6 @@ For example, ordinary IPv4 UDP permits at most 65,507 payload bytes without IP
 options, and a path or peer may impose a lower limit. Each accepted payload remains
 one datagram: TCP may split the encoded frame into reads, but Trojan never truncates
 the payload or turns it into several application datagrams.
-
-UDP receive storage is compacted when the active head and queued input exceed
-8 MiB of queue-capacity charge. Before yielding, waiting for more bytes
-or storing input while a wakeup is pending, the decoder checks this limit on the
-entire unread suffix. Compaction preserves byte order and cached headers.
-A valid datagram may span any number of fragments. If compact storage
-cannot fit the charge allowance, the association closes and releases its
-retained input.
 
 Splice requires `misc.splice`, a supported build and support from every node in the
 final chain, including internal helpers. `DomainResolver` supports splice. `TlsClient`

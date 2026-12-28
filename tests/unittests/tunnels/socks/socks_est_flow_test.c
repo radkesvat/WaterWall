@@ -199,8 +199,9 @@ static void sourceResume(tunnel_t *t, line_t *l)
     ++source_resumes;
 }
 
-static void upstreamData(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t upstreamData(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t        *buf = inputTake(incoming);
     discard        t;
     const uint8_t *p      = sbufGetRawPtr(buf);
     uint32_t       length = sbufGetLength(buf);
@@ -212,7 +213,7 @@ static void upstreamData(tunnel_t *t, line_t *l, sbuf_t *buf)
         else
             ++command_count;
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
     if (udp_case)
     {
@@ -238,10 +239,12 @@ static void upstreamData(tunnel_t *t, line_t *l, sbuf_t *buf)
             tunnelHoldPressure(next, l, true);
         twfRequire(tunnelIsEnabledForLine(node, application), "nested FIFO input retired an active drain");
     }
+    return kInputReady;
 }
 
-static void downstreamData(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t downstreamData(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t        *buf = inputTake(input);
     discard        t;
     const uint32_t length = sbufGetLength(buf);
     const uint8_t *p      = sbufGetRawPtr(buf);
@@ -255,7 +258,7 @@ static void downstreamData(tunnel_t *t, line_t *l, sbuf_t *buf)
             ++reply_count;
         }
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
     twfRequire(reply_count == 1, "backend body preceded command reply");
 #endif
@@ -263,6 +266,7 @@ static void downstreamData(tunnel_t *t, line_t *l, sbuf_t *buf)
     memoryCopy(downstream + down_len, p, length);
     down_len += length;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void established(tunnel_t *t, line_t *l)
@@ -570,10 +574,12 @@ client_done:
     twfWorkerEnvTeardown(&env);
 }
 
-static void discardPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t discardPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 #ifndef SOCKS_EST_SERVER
@@ -655,11 +661,13 @@ static void finishBorrowed(tunnel_t *t, line_t *l)
     twfRequire(lineIsAlive(l) && ! lineCanStartWork(l, t), "close interrupted the endpoint callback");
 }
 
-static void finishBorrowedPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t finishBorrowedPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     ++borrowed_payloads;
     lineReuseBuffer(l, buf);
     finishBorrowed(t, l);
+    return kInputReady;
 }
 
 typedef enum borrowed_finish_point_e
@@ -1044,14 +1052,15 @@ static void udpCombinedCompanionPressure(bool by_bytes)
 
 static unsigned final_burst;
 
-static void finalWritePressure(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t finalWritePressure(tunnel_t *t, line_t *l, input_t *input)
 {
-    upstreamData(t, l, buf);
+    discard upstreamData(t, l, input);
     if (up_len == 0)
-        return;
+        return kInputReady;
     for (unsigned i = 0; i < final_burst; ++i)
         tunnelPrevDownstreamEst(t, l);
     tunnelHoldPressure(t, l, true);
+    return kInputReady;
 }
 
 typedef enum
@@ -1171,11 +1180,13 @@ static void greetingUnexpectedPrev(tunnel_t *t, line_t *l)
     twfRequire(false, "unexpected downstream flow callback during control greeting reentry");
 }
 
-static void greetingUnexpectedPrevBuf(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t greetingUnexpectedPrevBuf(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     lineReuseBuffer(l, buf);
     twfRequire(false, "unexpected downstream payload during control greeting reentry");
+    return kInputReady;
 }
 
 static void greetingUnexpectedNext(tunnel_t *t, line_t *l)
@@ -1266,8 +1277,9 @@ static void greetingPauseControlInit(tunnel_t *t, line_t *l)
     tunnelHoldPressure(next, l, true);
 }
 
-static void greetingFinishOnPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t greetingFinishOnPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t        *buf = inputTake(input);
     discard        t;
     const uint8_t *p      = sbufGetRawPtr(buf);
     uint32_t       length = sbufGetLength(buf);
@@ -1281,6 +1293,7 @@ static void greetingFinishOnPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     twfRequire(lineIsAlive(udp_control) && lineIsAlive(application) && source_finishes == 0,
                "cross-line handoff interrupted greeting delivery");
     twfRequireEqualText(greeting_seq, "IP", "feedback overtook the already queued greeting");
+    return kInputReady;
 }
 
 static void udpControlGreetingFinishReentry(void)

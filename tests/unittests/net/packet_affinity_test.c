@@ -99,7 +99,7 @@ static void endBatch(void *context)
     ++((affinity_fixture_t *) context)->batch_ends;
 }
 
-static void receivePacket(tunnel_t *t, line_t *line, sbuf_t *buf)
+static void consumePacket(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     affinity_fixture_t *fixture = *(affinity_fixture_t **) tunnelGetState(t);
     twfRequire(lineIsOnCurrentWorker(line), "decoded packet ran on another line's worker");
@@ -146,6 +146,12 @@ static void receivePacket(tunnel_t *t, line_t *line, sbuf_t *buf)
     lineReuseBuffer(line, buf);
 }
 
+static input_result_t receivePacket(tunnel_t *t, line_t *line, input_t *input)
+{
+    consumePacket(t, line, inputTake(input));
+    return kInputReady;
+}
+
 static void setupChain(affinity_fixture_t *fixture, tunnel_t **path, uint16_t count)
 {
     // Install a specialized path only before publishing the first packet.
@@ -166,7 +172,7 @@ static void setup(affinity_fixture_t *fixture, wid_t workers)
     twfRequire(fixture->tunnel != NULL, "could not create decoder fixture");
     *(affinity_fixture_t **) tunnelGetState(fixture->tunnel) = fixture;
     setupChain(fixture, &fixture->tunnel, 1);
-    fixture->affinity = packetAffinityCreate(fixture->tunnel, receivePacket);
+    fixture->affinity = packetAffinityCreate(fixture->tunnel, consumePacket);
     twfRequire(fixture->affinity != NULL, "could not create packet affinity");
 }
 
@@ -517,10 +523,11 @@ static void     receiveFinish(tunnel_t *t, line_t *line)
     ++finishes;
 }
 
-static void receiveAndReply(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t receiveAndReply(tunnel_t *t, line_t *line, input_t *input)
 {
-    receivePacket(t, line, buf);
+    discard receivePacket(t, line, input);
     tunnelPacketPrevDownstreamPause(t, line);
+    return kInputReady;
 }
 
 static void receiveReply(tunnel_t *t, line_t *line)

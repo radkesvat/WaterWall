@@ -30,14 +30,15 @@ static socks5_input_result_t rejectCommand(tunnel_t *t, line_t *l, uint8_t statu
     return rejectControl(t, l, socks5serverCreateCommandReply(l, status, NULL));
 }
 
-static socks5_input_result_t parseMethod(tunnel_t *t, line_t *l, socks5server_lstate_t *ls)
+static socks5_input_result_t parseMethod(tunnel_t *t, line_t *l, socks5server_lstate_t *ls, stream_input_t *stream)
 {
-    uint8_t      header[2];
-    const size_t available = bufferstreamGetLength(&ls->in_stream);
-    if (available < sizeof(header))
+    const size_t available = streamAvailable(stream);
+    if (available < 2)
         return kSocks5InputNeedMore;
 
-    bufferstreamCopyBytesAt(&ls->in_stream, 0, header, sizeof(header));
+    const uint8_t *header = streamPeek(stream, 2);
+    if (header == NULL)
+        return kSocks5InputClosed;
     if (header[0] != kSocks5Version)
     {
         tunnelCloseFrom(t, l);
@@ -45,14 +46,16 @@ static socks5_input_result_t parseMethod(tunnel_t *t, line_t *l, socks5server_ls
     }
 
     const uint8_t count = header[1];
-    if (available < sizeof(header) + count)
+    if (available < 2U + count)
         return kSocks5InputNeedMore;
 
     const socks5server_tstate_t *ts       = tunnelGetState(t);
     const uint8_t                method   = ts->no_auth ? kSocks5NoAuthMethod : kSocks5UserPassMethod;
-    sbuf_t                      *greeting = socks5ReadPrefix(l, &ls->in_stream, sizeof(header) + count);
-    const bool                   offered  = memchr(sbufGetRawPtr(greeting) + sizeof(header), method, count) != NULL;
-    lineReuseBuffer(l, greeting);
+    const uint8_t               *greeting = streamPeek(stream, 2U + count);
+    if (greeting == NULL)
+        return kSocks5InputClosed;
+    const bool offered = memchr(greeting + 2U, method, count) != NULL;
+    streamConsume(stream, 2U + count);
 
     if (! offered)
     {
@@ -68,14 +71,16 @@ static socks5_input_result_t parseMethod(tunnel_t *t, line_t *l, socks5server_ls
     return sendControlReply(t, l, socks5serverCreateMethodReply(l, method));
 }
 
-static socks5_input_result_t parseAuthentication(tunnel_t *t, line_t *l, socks5server_lstate_t *ls)
+static socks5_input_result_t parseAuthentication(tunnel_t *t, line_t *l, socks5server_lstate_t *ls,
+                                                 stream_input_t *stream)
 {
-    uint8_t      header[2];
-    const size_t available = bufferstreamGetLength(&ls->in_stream);
-    if (available < sizeof(header))
+    const size_t available = streamAvailable(stream);
+    if (available < 2)
         return kSocks5InputNeedMore;
 
-    bufferstreamCopyBytesAt(&ls->in_stream, 0, header, sizeof(header));
+    const uint8_t *header = streamPeek(stream, 2);
+    if (header == NULL)
+        return kSocks5InputClosed;
     if (header[0] != kSocks5AuthVersion)
     {
         socks5serverLogAuthRejected(t, l, 0, "invalid username-password auth version");
@@ -84,19 +89,24 @@ static socks5_input_result_t parseAuthentication(tunnel_t *t, line_t *l, socks5s
     }
 
     const uint8_t username_len    = header[1];
-    const size_t  password_offset = sizeof(header) + username_len + 1;
+    const size_t  password_offset = 2U + username_len + 1;
     if (available < password_offset)
         return kSocks5InputNeedMore;
-    const uint8_t password_len = bufferstreamViewByteAt(&ls->in_stream, password_offset - 1);
+    const uint8_t *name = streamPeek(stream, password_offset);
+    if (name == NULL)
+        return kSocks5InputClosed;
+    const uint8_t password_len = name[password_offset - 1];
     if (available < password_offset + password_len)
         return kSocks5InputNeedMore;
 
-    sbuf_t        *auth     = socks5ReadPrefix(l, &ls->in_stream, password_offset + password_len);
-    const uint8_t *username = sbufGetRawPtr(auth) + sizeof(header);
-    const uint8_t *password = sbufGetRawPtr(auth) + password_offset;
+    const uint8_t *auth = streamPeek(stream, password_offset + password_len);
+    if (auth == NULL)
+        return kSocks5InputClosed;
+    const uint8_t *username = auth + 2U;
+    const uint8_t *password = auth + password_offset;
     const bool     authenticated =
         socks5serverAuthenticateAndPublish(t, l, username, username_len, password, password_len, &ls->user_handle);
-    lineReuseBuffer(l, auth);
+    streamConsume(stream, password_offset + password_len);
 
     sbuf_t *reply = socks5serverCreateAuthReply(l, authenticated ? 0x00 : 0x01);
     if (! authenticated)
@@ -150,21 +160,32 @@ static socks5_input_result_t startUdpAssociation(tunnel_t *t, line_t *l, socks5s
     /* The TCP line only keeps the association alive. Datagrams arrive separately. */
     ls->phase              = kSocks5ServerPhaseUdpControl;
     ls->connect_reply_sent = true;
-    bufferstreamEmpty(&ls->in_stream);
+    input_t *input         = tunnelInput(t, l, true);
+    while (inputHasItem(input))
+        inputDrop(input);
     return sendControlReply(t, l, reply);
 }
 
-static socks5_input_result_t parseRequest(tunnel_t *t, line_t *l, socks5server_lstate_t *ls)
+static socks5_input_result_t parseRequest(tunnel_t *t, line_t *l, socks5server_lstate_t *ls, stream_input_t *stream)
 {
-    const size_t available = bufferstreamGetLength(&ls->in_stream);
+    const size_t available = streamAvailable(stream);
     if (available < 4)
         return kSocks5InputNeedMore;
 
-    uint8_t      request[3 + kSocksAddressMaxEncoded];
-    const size_t peek = min(sizeof(request), available);
-    bufferstreamCopyBytesAt(&ls->in_stream, 0, request, peek);
-    if (request[0] != kSocks5Version || request[2] != 0)
+    const uint8_t *header = streamPeek(stream, min(available, (size_t) 5));
+    if (header == NULL)
+        return kSocks5InputClosed;
+    if (header[0] != kSocks5Version || header[2] != 0)
         return rejectCommand(t, l, kSocks5ReplyGeneralFailure);
+    const size_t peek = socks5CommandLength(header, available);
+    if (peek == 0 || (available >= 5 && header[3] == kSocksAddressDomain && header[4] == 0))
+        return rejectCommand(t, l, kSocks5ReplyAddrNotSupported);
+    if (available < peek)
+        return kSocks5InputNeedMore;
+    const uint8_t *request = streamPeek(stream, peek);
+    if (request == NULL)
+        return kSocks5InputClosed;
+    const uint8_t command = request[1];
 
     address_context_t            target   = {0};
     size_t                       consumed = 0;
@@ -174,13 +195,13 @@ static socks5_input_result_t parseRequest(tunnel_t *t, line_t *l, socks5server_l
     if (parsed == kSocksAddressInvalid)
         return rejectCommand(t, l, kSocks5ReplyAddrNotSupported);
 
-    lineReuseBuffer(l, socks5ReadPrefix(l, &ls->in_stream, 3 + consumed));
+    streamConsume(stream, 3 + consumed);
 
     const socks5server_tstate_t *ts = tunnelGetState(t);
     socks5_input_result_t        result;
-    if (request[1] == kSocks5CommandConnect && ts->allow_connect)
+    if (command == kSocks5CommandConnect && ts->allow_connect)
         result = startConnect(t, l, ls, &target);
-    else if (request[1] == kSocks5CommandUdpAssoc && ts->allow_udp)
+    else if (command == kSocks5CommandUdpAssoc && ts->allow_udp)
         result = startUdpAssociation(t, l, ls, &target);
     else
         result = rejectCommand(t, l, kSocks5ReplyCmdNotSupported);
@@ -191,28 +212,31 @@ static socks5_input_result_t parseRequest(tunnel_t *t, line_t *l, socks5server_l
 }
 
 /* Only the current control delivery advances negotiation. */
-bool socks5serverControlDrainInput(tunnel_t *t, line_t *l, socks5server_lstate_t *ls)
+void socks5serverControlDrainInput(tunnel_t *t, line_t *l, socks5server_lstate_t *ls, input_t *input)
 {
+    stream_input_t *stream = inputStream(input);
+    streamDiscardEmpty(stream);
     for (;;)
     {
         socks5_input_result_t result;
         switch (ls->phase)
         {
         case kSocks5ServerPhaseWaitMethod:
-            result = parseMethod(t, l, ls);
+            result = parseMethod(t, l, ls, stream);
             break;
         case kSocks5ServerPhaseWaitAuth:
-            result = parseAuthentication(t, l, ls);
+            result = parseAuthentication(t, l, ls, stream);
             break;
         case kSocks5ServerPhaseWaitRequest:
             /* CONNECT may hand off the slot as its last action. */
-            return parseRequest(t, l, ls) != kSocks5InputClosed;
+            discard parseRequest(t, l, ls, stream);
+            return;
         default:
-            assert(ls->phase == kSocks5ServerPhaseUdpControl);
-            return true;
+            assert(false);
+            return;
         }
 
         if (result != kSocks5InputAdvanced)
-            return result == kSocks5InputNeedMore;
+            return;
     }
 }

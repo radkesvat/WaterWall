@@ -40,20 +40,8 @@ void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    /* The first reply (including UDP length, excluding the response
-     * header) must fit even if it is empty. */
-    const bool                 tcp  = ls->phase == kVlessServerPhaseTcp;
-    const buffer_budget_cost_t cost = bufferbudgetGetCost(buf);
-    if (cost.bytes > kVlessServerMaxPendingBytes || cost.charge > kVlessServerMaxPendingCharge)
-    {
-        lineReuseBuffer(l, buf);
-        if (tcp && cost.bytes)
-            tunnelFailLine(t, l);
-        else
-            tunnelCloseFrom(t, l);
-        return;
-    }
-    if (cost.bytes == 0)
+    const bool tcp = ls->phase == kVlessServerPhaseTcp;
+    if (sbufGetLength(buf) == 0)
     {
         lineReuseBuffer(l, buf);
         return;
@@ -69,19 +57,7 @@ void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
     ls->response_sent = true;
-    if (! tcp)
-    {
-        /* The backend owns this frame. Keep the association for later
-         * datagram framing and pressure, including backend replacement. */
-        tunnelPrevDownstreamPayload(t, l, buf);
-        return;
-    }
-
-    /* The request and original tail completed before this first reply.
-     * Subsequent TCP events, including queued replies, use the defaults. */
-    assert(bufferqueueGetEntryCount(&ls->pending_up) == 0 && bufferreaderLength(&ls->reader) == 0);
     tunnelPrevDownstreamPayload(t, l, buf);
-    tunnelMakeTransparent(t, l);
 }
 
 void vlessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)

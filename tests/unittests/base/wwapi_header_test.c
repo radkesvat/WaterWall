@@ -12,6 +12,40 @@
 #error "wwapi.h must not include logging headers or select a logger"
 #endif
 
+_Static_assert(_Generic(((tunnel_t *) 0)->fnPayloadU,
+                   input_result_t (*)(tunnel_t *, line_t *, input_t *): 1,
+                   default: 0),
+               "receivers borrow input and return readiness");
+_Static_assert(_Generic(((tunnel_t *) 0)->fnPayloadD, TunnelFlowRoutinePayload: 1, default: 0),
+               "both directions must share one receiving signature");
+_Static_assert(_Generic(&tunnelNextUpstreamPayload, TunnelPayloadSender: 1, default: 0),
+               "upstream sends must still transfer an owned buffer");
+_Static_assert(_Generic(&tunnelPrevDownstreamPayload, void (*)(tunnel_t *, line_t *, sbuf_t *): 1, default: 0),
+               "downstream sends must still transfer an owned buffer");
+_Static_assert(_Generic(((packet_lifecycle_anchor_t *) 0)->publication_callback, TunnelPayloadSender: 1, default: 0),
+               "packet device publication must use the owned sender signature");
+_Static_assert(_Generic(&tunnelInput, input_t *(*) (tunnel_t *, line_t *, bool): 1, default: 0) &&
+                   _Generic(&tunnelResumeInput, void (*)(tunnel_t *, line_t *, bool): 1, default: 0) &&
+                   _Generic(&tunnelYieldInput, void (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "WW must expose input to the owning handler and support directional wakeups");
+_Static_assert(_Generic(&lineResolveInputTransport, void (*)(tunnel_t *, line_t *, uint8_t): 1, default: 0) &&
+                   _Generic(&lineSelectInputTransport, uint8_t (*)(tunnel_t *, line_t *, uint8_t): 1, default: 0),
+               "nodes can resolve a pending transport explicitly or by selecting an allowed protocol");
+_Static_assert(_Generic((stream_input_t *) 0, input_t *: 0, default: 1),
+               "byte operations must require the distinct stream view");
+_Static_assert(_Generic(&inputHasItem, bool (*)(const input_t *): 1, default: 0),
+               "input presence must be independent of length");
+_Static_assert(_Generic(&inputForward, void (*)(input_t *): 1, default: 0) &&
+                   _Generic(&inputDrop, void (*)(input_t *): 1, default: 0) &&
+                   _Generic(&inputTake, sbuf_t *(*) (input_t *): 1, default: 0),
+               "item operations must use the common view");
+_Static_assert(_Generic(&inputStream, stream_input_t *(*) (input_t *): 1, default: 0) &&
+                   _Generic(&streamAvailable, size_t (*)(const stream_input_t *): 1, default: 0) &&
+                   _Generic(&streamPeek, const uint8_t *(*) (stream_input_t *, size_t): 1, default: 0) &&
+                   _Generic(&streamConsume, void (*)(stream_input_t *, size_t): 1, default: 0) &&
+                   _Generic(&streamTakeBytes, sbuf_t *(*) (stream_input_t *, size_t): 1, default: 0),
+               "wwapi.h must expose typed stream operations");
+
 _Static_assert(_Generic(((tunnel_t *) 0)->onRetryUpstream, TunnelProgressFn: 1, default: 0),
                "wwapi.h must expose the upstream retry");
 _Static_assert(_Generic(((tunnel_t *) 0)->onRetryDownstream, TunnelProgressFn: 1, default: 0),

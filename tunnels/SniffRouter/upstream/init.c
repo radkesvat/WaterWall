@@ -6,7 +6,7 @@ void sniffrouterTunnelUpstreamInit(tunnel_t *t, line_t *l)
 
     sniffrouterLinestateInitialize(ls);
     address_context_t *dest      = lineGetDestinationAddressContext(l);
-    const uint8_t      transport = addresscontextSelectTransport(dest, kAddressContextTransportBoth);
+    const uint8_t      transport = lineSelectInputTransport(t, l, kAddressContextTransportBoth);
     if (transport == 0)
     {
         tunnelLogTransportRefusal(t, dest, kAddressContextTransportBoth);
@@ -14,7 +14,6 @@ void sniffrouterTunnelUpstreamInit(tunnel_t *t, line_t *l)
         return;
     }
     addresscontextSetTransportOffer(dest, transport);
-    ls->datagram_input = transport == kAddressContextTransportUdp;
 
     // With no routes we can start a server-first protocol immediately.
     const sniffrouter_tstate_t *ts = tunnelGetState(t);

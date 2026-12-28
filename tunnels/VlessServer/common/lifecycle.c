@@ -41,9 +41,8 @@ void vlessserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
     if (client_l != NULL)
     {
         vlessserver_lstate_t *client = lineGetState(client_l, t);
-        if (lineCanStartWork(client_l, t) && ! wloopIsQuiescing(getCurrentWorkerLoop()) && client->waiting_for_remote &&
-            ! tunnelRequestTurn(t, client_l, true, false))
-            tunnelFailLine(t, client_l);
+        if (client->waiting_for_remote)
+            vlessserverResumeInput(t, client_l);
         lineUnref(client_l);
     }
 }

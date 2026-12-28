@@ -1,16 +1,25 @@
 #include "VlessCommon/protocol.h"
 
-sbuf_t *vlessTakeUdpPacket(buffer_reader_t *reader)
+bool vlessPeekUdpPacket(stream_input_t *stream, uint16_t *length)
 {
-    if (! bufferreaderGather(reader, kVlessUdpHeaderLen))
-        return NULL;
+    const size_t available = streamAvailable(stream);
+    if (available < kVlessUdpHeaderLen)
+        return false;
+    const uint8_t *header = streamPeek(stream, kVlessUdpHeaderLen);
+    if (! header)
+        return false;
+    *length = ((uint16_t) header[0] << 8U) | header[1];
+    return available >= kVlessUdpHeaderLen + (size_t) *length;
+}
 
-    /* An incomplete body leaves its length prefix cached for the next delivery. */
-    const uint8_t *header = bufferreaderHeader(reader);
-    uint16_t       length = ((uint16_t) header[0] << 8U) | header[1];
-    if (! bufferreaderBodyReady(reader, length))
-        return NULL;
-    return bufferreaderTakeBody(reader, length);
+sbuf_t *vlessTakeUdpPacket(line_t *line, stream_input_t *stream, uint16_t length)
+{
+    assert(streamAvailable(stream) >= kVlessUdpHeaderLen + (size_t) length);
+    streamConsume(stream, kVlessUdpHeaderLen);
+    if (length)
+        return streamTakeBytes(stream, length);
+    buffer_pool_t *pool = lineGetBufferPool(line);
+    return bufferpoolGetBestFit(pool, 0, bufferpoolGetLargeBufferPadding(pool));
 }
 
 sbuf_t *vlessPrependUdpHeader(buffer_pool_t *pool, sbuf_t *body)

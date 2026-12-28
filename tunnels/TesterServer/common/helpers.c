@@ -614,6 +614,49 @@ sbuf_t *testerserverCreatePayload(tunnel_t *t, line_t *l, uint8_t chunk_index, u
     return buf;
 }
 
+/* A normal test sequence can cross TCP deliveries or several UDP
+ * datagrams. Verify the complete item once, retaining only an offset
+ * into the deterministic pattern for the next arrival. */
+bool testerserverVerifyStreamInput(tunnel_t *t, line_t *l, const sbuf_t *buf)
+{
+    testerserver_lstate_t *ls        = lineGetState(l, t);
+    const uint8_t         *bytes     = sbufGetRawPtr(buf);
+    size_t                 available = sbufGetLength(buf);
+    assert(! sbufIsSplice(buf));
+    while (available != 0)
+    {
+        const uint8_t  index = ls->request_rx_index;
+        const uint32_t size  = testerserverGetChunkSize(t, index);
+        const uint32_t count = (uint32_t) min(available, (size_t) (size - ls->request_rx_offset));
+        if (index == 0 && ls->request_rx_offset == 0)
+            ls->flow_id = testerserverDecodeFlowId(bytes[0], kTesterServerDirectionRequest);
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const uint32_t offset  = ls->request_rx_offset + i;
+            const uint8_t expected = testerserverPatternByte(offset, index, ls->flow_id, kTesterServerDirectionRequest);
+            if (bytes[i] != expected)
+            {
+                LOGE("TesterServer: worker %u request chunk %u mismatch at byte %u (expected=0x%02x actual=0x%02x)",
+                     (unsigned) lineGetWID(l),
+                     (unsigned) index,
+                     (unsigned) offset,
+                     (unsigned) expected,
+                     (unsigned) bytes[i]);
+                return false;
+            }
+        }
+        available -= count;
+        bytes += count;
+        ls->request_rx_offset += count;
+        if (ls->request_rx_offset == size)
+        {
+            ++ls->request_rx_index;
+            ls->request_rx_offset = 0;
+        }
+    }
+    return true;
+}
+
 bool testerserverVerifyChunk(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t chunk_index,
                              testerserver_direction_e direction, uint32_t *bad_offset, uint8_t *expected,
                              uint8_t *actual)

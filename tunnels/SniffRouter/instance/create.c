@@ -305,6 +305,8 @@ tunnel_t *sniffrouterTunnelCreate(node_t *node)
         goto fail;
     }
 
+    if (ts->routes_count)
+        t->required_input_upstream = kRouterInputMaxPrefix;
     return t;
 
 fail:

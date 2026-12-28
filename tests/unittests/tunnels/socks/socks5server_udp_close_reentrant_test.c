@@ -78,8 +78,9 @@ static void countNextFinish(tunnel_t *t, line_t *l)
     }
 }
 
-static void closeClientFromPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t closeClientFromPrevPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                       *buf     = inputTake(input);
     socks5server_close_fixture_t *fixture = *(socks5server_close_fixture_t **) tunnelGetState(t);
 
     twfRequire(l == fixture->client, "Socks5Server delivered the remote response on the wrong client line");
@@ -88,6 +89,7 @@ static void closeClientFromPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     tunnelCloseFrom(t, l);
     twfRequire(lineIsAlive(l) && ! lineCanStartWork(l, t), "owner close interrupted its own payload");
+    return kInputReady;
 }
 
 static void finishClientFromLocalClose(tunnel_t *t, line_t *l)
@@ -161,13 +163,15 @@ static void ready(tunnel_t *t, line_t *l)
     discard l;
 }
 
-static void receiveDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receiveDatagram(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                       *buf     = inputTake(input);
     socks5server_close_fixture_t *fixture = *(socks5server_close_fixture_t **) tunnelGetState(t);
     twfRequire(l == fixture->remote && ! fixture->upstream_finish_calls && sbufGetLength(buf) == 0,
                "first empty datagram crossed the wrong role or followed Finish");
     ++fixture->remote_payload_calls;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void closeControlDuringRemoteInit(tunnel_t *t, line_t *l)

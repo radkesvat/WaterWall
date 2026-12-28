@@ -3,11 +3,12 @@
  * Setup: Included by trojanserver_splice_test.c with its real parser and backend capture.
  * CTest: Shared header; see the including suite for execution.
  */
-static void dropSecondDestination(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t dropSecondDestination(tunnel_t *t, line_t *line, input_t *input)
 {
-    capture(t, line, buf);
+    discard capture(t, line, input);
     if (line == f.remotes[1])
         tunnelCloseFrom(t, line);
+    return kInputReady;
 }
 
 static void twoDestinations(void)
@@ -77,8 +78,9 @@ static void testDestinationRotation(void)
     }
 }
 
-static void retireBeforeLookup(tunnel_t *t, line_t *line, sbuf_t *trigger)
+static input_result_t retireBeforeLookup(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(line, trigger);
     f.next->fnPayloadU = capture;
     tunnelPrevDownstreamPayload(t, line, bytes("old", 3, true, 320));
@@ -87,6 +89,7 @@ static void retireBeforeLookup(tunnel_t *t, line_t *line, sbuf_t *trigger)
     /* The carrier runs before the old Finish reaches the creator. */
     datagram(1001, "stale", 5, true);
     datagram(1002, "Y", 1, true);
+    return kInputReady;
 }
 
 static void testRetiringDestination(void)
@@ -148,11 +151,15 @@ static void testCreatorCapacity(void)
         twoDestinations();
         line_t *x = f.remotes[0];
         tunnelHoldUpstreamInput(f.t, x);
-        tunnelNextUpstreamPayload(f.prev, f.line, bytes(wire, length, false, 320));
+        tunnelNextUpstreamPayload(f.prev, f.line, bytes(wire, length - 1, false, 320));
         const trojanserver_lstate_t *carrier = lineGetState(f.line, f.t);
+        twfRequire(carrier->pending_udp == kTrojanUdpBurst && ! carrier->waiting_for_creator &&
+                       ! tunnelInputAwaitingResume(f.t, f.line, true) && tunnelInputBytes(f.t, f.line, true) == 11,
+                   "partial UDP body waited for creator capacity");
+        tunnelNextUpstreamPayload(f.prev, f.line, bytes(wire + length - 1, 1, true, 320));
         twfRequire(carrier->pending_udp == kTrojanUdpBurst && carrier->waiting_for_creator &&
                        ! tunnelNotifyPending(f.t, f.line, true, kNotifyTurn) && ! lineRunnableEventCount(x) &&
-                       bufferreaderLength(&carrier->reader) == 12 && ! f.calls_up,
+                       tunnelInputBytes(f.t, f.line, true) == 12 && ! f.calls_up,
                    "creator cap dropped the suffix, polled or counted beyond 64");
         if (cancel)
             tunnelFailLine(f.t, x);
@@ -160,7 +167,7 @@ static void testCreatorCapacity(void)
             tunnelReleaseUpstreamInput(f.t, x);
         drainWorker();
         twfRequire(lineIsAlive(f.line) && ! carrier->pending_udp && ! carrier->waiting_for_creator &&
-                       ! bufferreaderLength(&carrier->reader) && f.calls_up == (cancel ? 1 : kTrojanUdpBurst + 1) &&
+                       ! tunnelInputBytes(f.t, f.line, true) && f.calls_up == (cancel ? 1 : kTrojanUdpBurst + 1) &&
                        f.ports[f.calls_up - 1] == 1002 && f.up[f.up_len - 1] == 'Y',
                    "released creator capacity failed to wake the charged suffix");
         end();

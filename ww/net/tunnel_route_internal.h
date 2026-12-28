@@ -42,6 +42,32 @@ static inline tunnel_t *lineNeighbor(const line_t *line, tunnel_t *self, bool up
     return upstream ? self->next : self->prev;
 }
 
+/* One transport byte per incoming edge, indexed by its upstream receiver.
+ * The reverse direction sees that same edge, even after a converter has
+ * published an unrelated offer farther along this line. */
+void lineCaptureInputTransport(line_t *line, tunnel_t *receiver);
+
+static inline uint8_t lineInputTransport(const line_t *line, tunnel_t *self, bool upstream)
+{
+    if (line->is_packet_line)
+        return kAddressContextTransportNone;
+    const tunnel_t *receiver = upstream ? self : lineNeighbor(line, self, true);
+    if (receiver == NULL)
+        return kAddressContextTransportNone;
+    assert(receiver->chain_index < line->slot_count);
+    return line->slot_storage[line->slot_count + receiver->chain_index];
+}
+
+static inline bool lineInputIsStream(const line_t *line, tunnel_t *self, bool upstream)
+{
+    return lineInputTransport(line, self, upstream) == kAddressContextTransportTcp;
+}
+
+static inline bool lineInputIsDatagram(const line_t *line, tunnel_t *self, bool upstream)
+{
+    return lineInputTransport(line, self, upstream) == kAddressContextTransportUdp;
+}
+
 static inline bool freshSlot(const line_t *line, const tunnel_t *t)
 {
     return lineSlotPhase(line, t) == kLineSlotFresh;
@@ -67,10 +93,8 @@ static inline bool selectEdge(line_t *line, tunnel_t *from, tunnel_t *to)
 
     const bool      ordinary = from->next == to && to->prev == from;
     tunnel_route_t *route    = line->selected_route;
-    if (route == NULL)
+    if (route == NULL && ! ordinary)
     {
-        if (ordinary)
-            return true; // The default successor is the fresh target checked above.
         tunnel_t *next = lineNeighbor(line, from, true);
         if (next != NULL && ! freshSlot(line, next))
             return false;
@@ -78,23 +102,28 @@ static inline bool selectEdge(line_t *line, tunnel_t *from, tunnel_t *to)
         route                = memoryAllocate(sizeof(*route));
         *route               = (tunnel_route_t) {.tail = to, .first = {.from = from, .to = to}};
         line->selected_route = route;
-        return true;
     }
-
-    if (route->tail != from)
-        return false;
-    route->tail = to;
-    if (! ordinary)
+    else if (route != NULL)
     {
-        tunnel_edge_t *edge = memoryAllocate(sizeof(*edge));
-        *edge               = (tunnel_edge_t) {.from = from, .to = to, .next = route->first.next};
-        route->first.next   = edge;
+        if (route->tail != from)
+            return false;
+        route->tail = to;
+        if (! ordinary)
+        {
+            tunnel_edge_t *edge = memoryAllocate(sizeof(*edge));
+            *edge               = (tunnel_edge_t) {.from = from, .to = to, .next = route->first.next};
+            route->first.next   = edge;
+        }
     }
+    lineCaptureInputTransport(line, to);
     return true;
 }
 
 static inline void releaseRoute(line_t *line)
 {
+    memoryZero(line->slot_storage + line->slot_count, line->slot_count);
+    if (line->selected_route == NULL)
+        return;
     tunnel_edge_t *edge = line->selected_route->first.next;
     while (edge != NULL)
     {

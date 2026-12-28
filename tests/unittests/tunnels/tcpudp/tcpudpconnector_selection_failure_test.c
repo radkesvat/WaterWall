@@ -176,11 +176,13 @@ static void requireSelected(const char *case_name, protocol_flags_t destination,
     fixtureTeardown(&fixture);
 }
 
-static void fillReverseQueue(tunnel_t *child, line_t *line, sbuf_t *trigger)
+static input_result_t fillReverseQueue(tunnel_t *child, line_t *line, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(line, trigger);
     for (unsigned i = 0; i <= kTunnelDispatchQuantum; ++i)
         tunnelPrevDownstreamEst(child, line);
+    return kInputReady;
 }
 
 static void testSimultaneousSelection(bool drain)

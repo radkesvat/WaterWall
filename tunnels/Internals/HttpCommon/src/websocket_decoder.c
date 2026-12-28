@@ -1,26 +1,60 @@
 #include "HttpCommon/websocket_decoder.h"
+#include "HttpCommon/buffers.h"
 
 static bool httpWebSocketOpcodeIsSupported(uint8_t opcode)
 {
     return opcode == 0 || opcode == 1 || opcode == 2 || opcode == 8 || opcode == 9 || opcode == 10;
 }
 
-http_websocket_result_t httpWebSocketDecoderStep(http_websocket_decoder_t *state, buffer_stream_t *stream,
-                                                 bool expect_masked, sbuf_t **out)
+static void consumeDecoded(http_websocket_input_t input, size_t n)
 {
-    assert(state != NULL && stream != NULL && stream->pool != NULL && out != NULL);
+    sbuf_t *buf = *input.decoded;
+    if (sbufGetLength(buf) == n)
+    {
+        bufferpoolReuseBuffer(input.pool, buf);
+        *input.decoded = NULL;
+    }
+    else
+        sbufShiftRight(buf, n);
+}
+
+static sbuf_t *takeBody(http_websocket_input_t input, size_t n)
+{
+    if (input.wire)
+        return streamTakeBytes(input.wire, n);
+    sbuf_t *buf = *input.decoded;
+    if (sbufGetLength(buf) == n)
+    {
+        *input.decoded = NULL;
+        return buf;
+    }
+    sbuf_t *piece = httpDataBuffer(input.pool, n);
+    sbufAppendBytesInPlace(piece, sbufGetRawPtr(buf), n);
+    consumeDecoded(input, n);
+    return piece;
+}
+
+http_websocket_result_t httpWebSocketDecoderStep(http_websocket_decoder_t *state, http_websocket_input_t input,
+                                                 bool expect_masked, bool allow_data, unsigned *steps_left,
+                                                 sbuf_t **out)
+{
+    assert(state && steps_left && out && ((input.wire != NULL) != (input.decoded != NULL)));
     *out = NULL;
 
     for (;;)
     {
-        size_t available = bufferstreamGetLength(stream);
+        size_t available = input.wire       ? streamAvailable(input.wire)
+                           : *input.decoded ? sbufGetLength(*input.decoded)
+                                            : 0;
         if (! state->active)
         {
             if (available < 2)
                 return kHttpWebSocketNeedMore;
 
-            uint8_t head[14];
-            bufferstreamCopyBytesAt(stream, 0, head, 2);
+            const uint8_t *head =
+                input.wire ? streamPeek(input.wire, min(available, (size_t) 14)) : sbufGetRawPtr(*input.decoded);
+            if (! head)
+                return kHttpWebSocketError;
             const bool    fin    = (head[0] & 0x80U) != 0;
             const uint8_t opcode = head[0] & 0x0FU;
             const bool    masked = (head[1] & 0x80U) != 0;
@@ -34,7 +68,6 @@ http_websocket_result_t httpWebSocketDecoderStep(http_websocket_decoder_t *state
             {
                 if (available < 4)
                     return kHttpWebSocketNeedMore;
-                bufferstreamCopyBytesAt(stream, 2, head + 2, 2);
                 length = ((uint64_t) head[2] << 8) | head[3];
                 header = 4;
             }
@@ -42,7 +75,6 @@ http_websocket_result_t httpWebSocketDecoderStep(http_websocket_decoder_t *state
             {
                 if (available < 10)
                     return kHttpWebSocketNeedMore;
-                bufferstreamCopyBytesAt(stream, 2, head + 2, 8);
                 length = 0;
                 for (size_t i = 2; i < 10; ++i)
                     length = (length << 8) | head[i];
@@ -58,11 +90,13 @@ http_websocket_result_t httpWebSocketDecoderStep(http_websocket_decoder_t *state
                 .remaining = (uint32_t) length, .opcode = opcode, .active = true, .masked = masked};
             if (masked)
             {
-                bufferstreamCopyBytesAt(stream, header, state->mask_key, 4);
+                memoryCopy(state->mask_key, head + header, 4);
                 header += 4;
             }
-            sbuf_t *framing = bufferstreamReadExact(stream, header);
-            bufferpoolReuseBuffer(stream->pool, framing);
+            if (input.wire)
+                streamConsume(input.wire, header);
+            else
+                consumeDecoded(input, header);
             available -= header;
         }
 
@@ -75,9 +109,14 @@ http_websocket_result_t httpWebSocketDecoderStep(http_websocket_decoder_t *state
         const uint32_t take =
             control ? state->remaining
                     : (uint32_t) min((size_t) min(state->remaining, kHttpWebSocketBodySliceBytes), available);
+        if (! *steps_left || (take && ! control && ! allow_data))
+            return kHttpWebSocketYield;
+        --*steps_left;
         if (take > 0)
         {
-            *out = bufferstreamReadExact(stream, take);
+            *out = takeBody(input, take);
+            if (! *out)
+                return kHttpWebSocketError;
             if (state->masked)
             {
                 uint8_t *data = sbufGetMutablePtr(*out);

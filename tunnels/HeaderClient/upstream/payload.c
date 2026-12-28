@@ -146,8 +146,9 @@ static uint32_t headerclientBuildHeader(tunnel_t *t, line_t *l, uint8_t out[kHea
     }
 }
 
-void headerclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t headerclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t  *buf = inputTake(input);
     uint8_t  header[kHeaderClientMaxHeaderSize];
     uint32_t header_len = headerclientBuildHeader(t, l, header);
     if (UNLIKELY(header_len == 0 || header_len > t->node->required_padding_left || header_len > sbufGetHeadroom(buf)))
@@ -155,11 +156,12 @@ void headerclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         LOGE("HeaderClient: could not build or prepend configured header");
         lineReuseBuffer(l, buf);
         tunnelFailLine(t, l);
-        return;
+        return kInputReady;
     }
 
     sbufShiftLeft(buf, header_len);
     sbufWrite(buf, header, header_len);
     tunnelNextUpstreamPayload(t, l, buf);
     tunnelMakeTransparent(t, l);
+    return kInputReady;
 }

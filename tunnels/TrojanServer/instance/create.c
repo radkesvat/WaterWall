@@ -368,9 +368,6 @@ static bool trojanserverParseOptions(trojanserver_tstate_t *ts, const cJSON *set
         LOGF("JSON Error: TrojanServer must enable at least one of connect/udp");
         return false;
     }
-    replay->max_batch_bytes  = kTrojanServerMaxPendingBytes;
-    replay->compact_ordinary = true;
-    replay->zero_delay_mode  = kFallbackReplayCallerDriven;
     if (replay->delay_ms == 0 && replay->jitter_ms > 0)
     {
         LOGD(
@@ -428,6 +425,7 @@ tunnel_t *trojanserverTunnelCreate(node_t *node)
         t->onDescribe = &trojanserverTunnelDescribe;
     }
 
+    t->required_input_upstream           = ts->allow_udp ? kTrojanMaxUdpFrame : kTrojanMaxRequestLen;
     const bool                  stream   = ts->allow_connect;
     const bool                  datagram = ts->allow_udp;
     const enum node_layer_group logical_side =
@@ -438,5 +436,6 @@ tunnel_t *trojanserverTunnelCreate(node_t *node)
         ts->user_controller_node.layer_group_prev_node = logical_side;
         ts->user_controller_node.layer_group_next_node = logical_side;
     }
+    t->separate_input_lines = ! ts->allow_connect;
     return t;
 }

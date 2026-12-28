@@ -378,6 +378,9 @@ tunnel_t *vmessclientTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->required_input_downstream = ! (ts->options & VMESS_OPTION_CHUNK)     ? VMESS_RESPONSE_WIRE_MAX
+                                   : ts->options & VMESS_OPTION_AUTH_LENGTH ? VMESS_MAX_BODY_WIRE_SIZE
+                                                                            : UINT16_MAX;
     if (ts->framing_transports != kAddressContextTransportBoth)
         node->flags |= kNodeFlagDnsTransportUnsupported;
 
@@ -391,5 +394,6 @@ tunnel_t *vmessclientTunnelCreate(node_t *node)
         node->layer_group_prev_node = kNodeLayer4Datagram;
     else if (ts->framing_transports == kAddressContextTransportTcp)
         node->layer_group_prev_node = kNodeLayer4Stream;
+    t->separate_input_lines = ts->framing_transports == kAddressContextTransportUdp;
     return t;
 }

@@ -19,7 +19,7 @@ void socks5serverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason
 
 void socks5serverTunnelstateDestroy(socks5server_tstate_t *ts);
 bool                        socks5serverOpenTcp(tunnel_t *t, line_t *l, socks5server_lstate_t *ls);
-bool                        socks5serverControlDrainInput(tunnel_t *t, line_t *l, socks5server_lstate_t *ls);
+void socks5serverControlDrainInput(tunnel_t *t, line_t *l, socks5server_lstate_t *ls, input_t *input);
 void socks5serverCloseUdpRemoteLine(tunnel_t *t, line_t *remote_l);
 void socks5serverHandleUdpClientPayload(tunnel_t *t, line_t *l, socks5server_lstate_t *ls, sbuf_t *buf);
 socks5server_assoc_entry_t *socks5serverFindWorkerAssociation(tunnel_t *t, wid_t wid, uint64_t generation);

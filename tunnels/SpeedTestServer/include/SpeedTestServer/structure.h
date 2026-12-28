@@ -12,7 +12,6 @@ enum
     kSpeedTestServerDefaultIntervalMs = 1000,
     kSpeedTestServerMaxPayloadSize    = 16U * 1024U * 1024U,
     kSpeedTestServerMaxUdpPayloadSize = 65000U - kSpeedTestServerFrameHeaderSize,
-    kSpeedTestServerMaxRecvCharge     = 2U * (kSpeedTestServerMaxPayloadSize + kSpeedTestServerFrameHeaderSize),
     kSpeedTestServerMaxBurstFrames    = 32,
     kSpeedTestServerUdpFinalRepeats   = 3
 };
@@ -85,7 +84,7 @@ typedef struct speedtestserver_tstate_s
 
 typedef struct speedtestserver_lstate_s
 {
-    splice_stream_t        *recv_stream;
+    speedtest_receive_t     receive;
     speedtest_data_t        data;
     uint32_t                stream_id;
     uint32_t                duration_ms;
@@ -131,15 +130,15 @@ void speedtestserverTunnelOnPrepair(tunnel_t *t);
 
 void speedtestserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void speedtestserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void speedtestserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t speedtestserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void speedtestserverOnProduce(tunnel_t *t, line_t *l);
 void speedtestserverProgress(tunnel_t *t, line_t *l);
 
 void speedtestserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void speedtestserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void speedtestserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t speedtestserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
-void speedtestserverLinestateInitialize(speedtestserver_lstate_t *ls, tunnel_t *t, line_t *l);
+void speedtestserverLinestateInitialize(speedtestserver_lstate_t *ls, tunnel_t *t);
 void speedtestserverLinestateDestroy(speedtestserver_lstate_t *ls);
 
 uint64_t speedtestserverNowMs(void);
@@ -155,6 +154,6 @@ void    speedtestserverSendTask(tunnel_t *t, line_t *l);
 void    speedtestserverReportTask(tunnel_t *t, line_t *l);
 bool     speedtestserverScheduleSend(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls);
 bool     speedtestserverScheduleReport(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls);
-void    speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf);
+void     speedtestserverProcessIncoming(tunnel_t *t, line_t *l, input_t *input);
 void     speedtestserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void    speedtestserverFailLine(tunnel_t *t, line_t *l, const char *reason);

@@ -2,6 +2,7 @@
 
 /* Owner-worker state shared by scheduling, queue accounting and delivery. */
 #include "tunnel_dispatch.h"
+#include "tunnel_input_internal.h"
 #include "tunnel_progress.h"
 #include "tunnel_route_internal.h"
 #include "wloop_internal.h"
@@ -32,6 +33,10 @@ typedef struct tunnel_dispatch_frame_s
     bool     callback; // A protected progress hook or external completion has no incoming direction.
     uint16_t notified[2];
     bool     finishing, deferred, complete_on_return;
+    bool     opened[2], timed[2], yield_input;
+    uint64_t time_us[2];  // Timestamp of the item currently being relayed.
+    uint64_t delivery_ms; // Cached loop time at the original Payload submission.
+    input_t  views[2];
 } tunnel_dispatch_frame_t;
 
 typedef struct tunnel_dispatch_entry_s
@@ -44,7 +49,7 @@ typedef struct tunnel_dispatch_entry_s
     sbuf_t                   *payload;
     tunnel_payload_delivery_t delivery;
     buffer_budget_cost_t      cost;
-    uint64_t                  sequence, time_ms;
+    uint64_t                  sequence, time_us, delivery_ms;
     tunnel_flow_kind_t        kind;
     slot_transition_t         transition;
     bool                      upstream, packet_reply, capacity_wait, release_line;
@@ -56,16 +61,19 @@ enum
 {
     kInputHold     = 1U,
     kInputReplay   = 2U, // During startup, consumer pressure stops even a late upload.
-    kInputAllGates = kInputHold | kInputReplay
+    kInputCallback = 4U, // Only the handler result changes this gate.
+    kInputAllGates = kInputHold | kInputReplay | kInputCallback
 };
 
 typedef struct tunnel_input_s
 {
+    input_storage_t  delivered;
     struct list_head queued;
     size_t           pending, payloads;
     size_t           runnable, parked;
     uint8_t          gates;
     bool             local_paused, consumer_paused;
+    bool             resume_input, drainable;
     bool             require_control, startup_replay;
     bool             capacity, sealed;
     bool             finish, discard_payloads;
@@ -154,7 +162,7 @@ void                     dispatchNotify(line_t *line, bool upstream);
 void                     dispatchSetInputGate(line_t *line, tunnel_t *t, bool upstream, uint8_t mask, bool block);
 tunnel_dispatch_entry_t *dispatchFirstEvent(line_t *line);
 tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event);
-void                     dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry);
+void                     dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry, bool transfer);
 void                     dispatchReleaseBindings(line_t *line);
 
 typedef enum
@@ -178,3 +186,11 @@ void dispatchReleaseInput(tunnel_t *t, line_t *line, bool up);
 void dispatchFlowAttach(line_t *line, tunnel_t *receiver, tunnel_t *predecessor);
 void dispatchFlowSealed(line_t *line, line_slot_extra_t *extra, bool upstream);
 void dispatchFlowRetire(line_t *line, line_slot_extra_t *extra, bool transparent);
+
+/* Reservations follow a direction across budget transfers. Only the owner
+ * of the failed operation decides whether refusal is terminal. */
+bool dispatchInputAcquire(line_t *line, bool up, buffer_budget_cost_t cost);
+void dispatchInputRelease(line_t *line, bool up, buffer_budget_cost_t cost);
+void dispatchInputTime(input_t *view, uint64_t time_us);
+void dispatchResumeInput(tunnel_dispatch_frame_t *frame, bool up);
+void dispatchApplyInputResult(tunnel_t *self, line_t *line, bool up, input_result_t result);

@@ -10,8 +10,9 @@ static uint32_t pqBatchLength;
 static unsigned pqBatchAction;
 static unsigned pqBatchSpliceFrames;
 
-static void pqBatchSink(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pqBatchSink(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t *buf = inputTake(incoming);
     if (pqDeliveries == 0)
     {
         twfRequire(muxOutputCount(pqOutput(pqFixture)) == 1, "first batch callback preceded complete FIFO publication");
@@ -22,11 +23,12 @@ static void pqBatchSink(tunnel_t *t, line_t *l, sbuf_t *buf)
         ++pqBatchSpliceFrames;
         buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
     }
-    pqSink(t, l, buf);
+    pqObserveCarrier(t, l, buf);
     if (pqDeliveries == 1 && pqBatchAction == 1)
         pqRequestChildClose(pqFixture);
     if (pqDeliveries == 1 && pqBatchAction == 2)
         closeFrameEndpoint(t, l);
+    return kInputReady;
 }
 
 static sbuf_t *pqLargeSplice(pq_fixture_t *f)

@@ -160,14 +160,18 @@ void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context
         ctp_lstate_t *ls    = lineGetState(normal_line, bridge);
         require(state->terminal_lines[wid] == NULL && ctp_flow_map_t_size(&state->flows) == 0,
                 "CTP owner drain retained terminal or flow registration");
-        if (refuse_submission && ! udp_init_scenario)
-            require(! lineIsAlive(normal_line), "refusal discarded required bytes without aborting the stream");
+        if (! udp_init_scenario)
+        {
+            // Worker drain cancels WW-retained TCP input before node
+            // cleanup, even if the final control submission succeeded.
+            require(! lineIsAlive(normal_line) && normal_line->aborting && lineInputCost(normal_line, true).charge == 0,
+                    "worker drain left required TCP input or reported an ordinary Finish");
+        }
         else
         {
             require(lineIsAlive(normal_line) && ls->tunnel == bridge && ls->tcp_pcb == NULL,
                     "CTP owner drain did not preserve source-owned normal line state");
-            require(bufferqueueGetLength(&ls->pending_queue) == (udp_init_scenario ? 0 : 19),
-                    "CTP released source-owned pending lifetime early");
+            require(! tunnelInputHasItem(bridge, normal_line, true), "UDP Init unexpectedly retained input");
             tunnelFailLine(source, normal_line);
         }
         require(neighbor_finishes == 0, "CTP reflected a Finish during source settlement");
@@ -249,6 +253,7 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
 #if TEST_CONNECTION_TO_PACKETS
     normal_line = lineCreateForTunnel(source, kOwner);
     wwLwipEngineLeave(engine, previous);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(normal_line), IP_PROTO_TCP);
     tunnelNextUpstreamInit(source, normal_line);
     require(wwLwipEngineEnter(engine, &previous), "owner engine unavailable after carrier Init");
 #else
@@ -264,11 +269,13 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
     ls->tcp_pcb  = pcb;
     ls->flow_key = (ctp_flow_key_t) {.local_port = 40001, .remote_port = 80, .protocol = IP_PROTO_TCP};
     require(ctpFlowRegister(bridge, ls, pcb, IP_PROTO_TCP), "CTP flow registration failed");
-    require(bufferqueueTryPushBack(&ls->pending_queue, &retained_buffer), "CTP retained-buffer setup failed");
+    wwLwipEngineLeave(engine, previous);
+    tunnelNextUpstreamPayload(source, normal_line, retained_buffer);
+    require(tunnelInputBytes(bridge, normal_line, true) == 19, "CTP retained-buffer setup failed");
+    require(wwLwipEngineEnter(engine, &previous), "owner engine unavailable after carrier Payload");
     tcp_arg(pcb, ls);
     tcp_recv(pcb, ctpTcpRecvCallback);
     tcp_sent(pcb, ctpTcpSentCallback);
-    tcp_poll(pcb, ctpTcpPollCallback, kCtpWritePollInterval);
     tcp_err(pcb, ctpTcpErrorCallback);
     pcb->connected     = ctpTcpConnectedCallback;
     const err_t result = pcb->connected(pcb->callback_arg, pcb, ERR_OK);
@@ -283,18 +290,17 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
 #else
     ptc_lstate_t *ls = lineGetState(normal_line, bridge);
     ptcLinestateInitialize(ls, bridge, normal_line, kPtcLineKindTcp, pcb);
+    pcb->snd_buf = 0;
     wwLwipEngineLeave(engine, previous);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(normal_line), IP_PROTO_TCP);
     require(ptcEnsureNextInit(bridge, normal_line, ls), "service Init refused");
-    require(wwLwipEngineEnter(engine, &previous), "owner engine unavailable after service Init");
-    ptcReserveWriteSlots(ls);
-    ptcAckQueuePushBack(ls, retained_buffer, 19);
-    ptcPauseQueuePushBack(ls, retained_buffer);
-    retained_buffer = sbuf_ack_queue_t_front(&ls->ack_queue)->buf;
+    tunnelPrevDownstreamPayload(next, normal_line, retained_buffer);
+    require(tunnelInputBytes(bridge, normal_line, false) == 19 && ls->pending_bytes == 19 && ls->write_poll_armed,
+            "PTC retained-buffer setup failed");
+    require(wwLwipEngineEnter(engine, &previous), "owner engine unavailable after service Payload");
     tcp_arg(pcb, ls);
     tcp_recv(pcb, lwipThreadPtcTcpRecvCallback);
     tcp_sent(pcb, ptcTcpSendCompleteCallback);
-    tcp_poll(pcb, ptcTcpPollCallback, kPtcWritePollInterval);
-    ls->write_poll_armed = true;
     tcp_err(pcb, lwipThreadPtcTcpConnectionErrorCallback);
     const err_t result = pcb->recv(pcb->callback_arg, pcb, NULL, ERR_OK);
     require((ls->tcp_pcb != NULL) == ! refuse_submission && ls->terminal_required == refuse_submission &&
@@ -333,7 +339,9 @@ static void setupBridge(void)
     bridge->onLineCleanup = ctpCleanupLine;
     bridge->fnFinishU   = ctpTunnelUpstreamFinish;
     bridge->fnInitU     = udp_init_scenario ? ctpTunnelUpstreamInit : initFixtureTcp;
+    bridge->fnPayloadU       = ctpTunnelUpstreamPayload;
     ctp_tstate_t *state = tunnelGetState(bridge);
+    state->max_pending_bytes = kCtpDefaultMaxPendingBytes;
     require(ctpFlowRegistryInitialize(state), "CTP registry initialization failed");
     state->netifs_count   = 2;
     state->netifs         = memoryAllocateZero(2 * sizeof(*state->netifs));

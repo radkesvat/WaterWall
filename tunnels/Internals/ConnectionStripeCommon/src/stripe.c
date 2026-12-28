@@ -71,9 +71,6 @@ struct stripe_line_s
     stripe_line_t          *pending_prev;
     stripe_line_t          *pending_next;
     local_idle_item_t      *deadline;
-    splice_frame_reader_t   reader;
-    uint8_t                 intro[kStripeJoinSize];
-    uint16_t                intro_have;
     uint16_t                index;
     stripe_line_role_t      role;
     bool                    pending;
@@ -258,8 +255,6 @@ static void stripeLineClear(tunnel_t *t, line_t *line, line_cleanup_reason_t rea
         stripeAbort(s, "member aborted");
     }
     stripeUnlinkPending(ls);
-    if (spliceframereaderIsAttached(&ls->reader))
-        spliceframereaderDestroy(&ls->reader);
     lineZeroState(ls, sizeof(*ls));
     if (s != NULL)
     {
@@ -273,7 +268,7 @@ static void stripeRetireLine(tunnel_t *t, line_t *line)
 {
     if (line == NULL)
         return;
-    // The slot and its reader belong to the exact line until cleanup.
+    // The slot and its input belong to the exact line until cleanup.
     lineRef(line);
     stripe_line_t *ls = lineGetState(line, t);
     ls->retiring      = true;
@@ -928,29 +923,20 @@ static bool stripeAcceptControl(stripe_session_t *s, uint8_t type, uint64_t offs
 
 static void stripeServerReady(stripe_session_t *s);
 
-static void stripeReadFrames(tunnel_t *t, line_t *line, sbuf_t *buf, bool completes_join)
+static void stripeReadFrames(tunnel_t *t, line_t *line, stream_input_t *stream, bool completes_join)
 {
     stripe_line_t    *ls = lineGetState(line, t);
     stripe_session_t *s  = ls->session;
     assert(s && ls->role == kStripeTransportLine);
-    splice_frame_admit_t result = spliceframereaderAdmit(&ls->reader, buf);
-    // Only the two transport Payload handlers enter this reader. The final
-    // JOIN can start a frame. Application Init queues on a different line.
-    assert(result != kSpliceFrameQueued);
-    if (completes_join && (result == kSpliceFrameDrain || result == kSpliceFrameEmpty))
+    // JOIN and its suffix are already in order on this member. Only
+    // incomplete frames can remain here. The indexed window owns whole DATA.
+    if (completes_join)
         stripeServerReady(s);
-    if (result == kSpliceFrameEmpty)
-        return;
-    if (result != kSpliceFrameDrain)
+    while (streamAvailable(stream) >= kStripeHeaderSize)
     {
-        stripeAbort(s, "frame parser admission refused");
-        return;
-    }
-    for (;;)
-    {
-        const uint8_t *p = spliceframereaderPeekHeader(&ls->reader);
+        const uint8_t *p = streamPeek(stream, kStripeHeaderSize);
         if (! p)
-            break;
+            return;
         uint8_t  type   = p[0];
         uint32_t length = GET_BE32(p + 4);
         uint64_t offset = GET_BE64(p + 8);
@@ -964,17 +950,19 @@ static void stripeReadFrames(tunnel_t *t, line_t *line, sbuf_t *buf, bool comple
             stripeAbort(s, "invalid frame header, lane or readiness");
             return;
         }
-        if (! spliceframereaderBodyReady(&ls->reader, length))
+        if (streamAvailable(stream) - kStripeHeaderSize < length)
             break;
+        streamConsume(stream, kStripeHeaderSize);
         bool valid;
         if (data)
         {
-            sbuf_t *body = spliceframereaderTakeFrame(&ls->reader, length);
+            sbuf_t *body = streamTakeBytes(stream, length);
+            if (! body)
+                return;
             valid        = stripeAcceptData(s, offset, aux, body);
         }
         else
         {
-            spliceframereaderDiscardFrame(&ls->reader, 0);
             valid = stripeAcceptControl(s, type, offset, aux);
         }
         if (! valid)
@@ -984,7 +972,7 @@ static void stripeReadFrames(tunnel_t *t, line_t *line, sbuf_t *buf, bool comple
         }
         stripePump(s);
     }
-    if (! spliceframereaderEndDrain(&ls->reader))
+    if (! streamSettle(stream, stripeState(t)->max_buffered))
         stripeAbort(s, "frame parser retained allocation-charge limit exceeded");
 }
 
@@ -994,13 +982,6 @@ static void stripeLineInit(tunnel_t *t, line_t *line, stripe_session_t *s, strip
     *ls = (stripe_line_t) {.session = s, .line = line, .tunnel = t, .role = role, .index = (uint16_t) index};
     if (s != NULL)
         ++s->attached;
-    if (role == kStripeTransportLine)
-        spliceframereaderInit(&ls->reader,
-                              lineGetBufferPool(line),
-                              kStripeHeaderSize,
-                              stripeState(t)->max_buffered,
-                              stripeState(t)->max_buffered,
-                              tunnelGetChain(t)->supports_splice);
 }
 
 static void stripeServerReady(stripe_session_t *s)
@@ -1023,7 +1004,7 @@ static void stripeServerReady(stripe_session_t *s)
 /* A server inlet remains unassociated until its full bounded JOIN is known.
  * Worker routing uses immutable configuration and ID bytes, never foreign line
  * state. The replay through PipeTunnel initializes a fresh target line. */
-static void stripeServerJoin(tunnel_t *t, line_t *line, sbuf_t *buf)
+static void stripeServerJoin(tunnel_t *t, line_t *line, stream_input_t *stream)
 {
     stripe_line_t  *ls        = lineGetState(line, t);
     stripe_state_t *ts        = stripeState(t);
@@ -1035,15 +1016,18 @@ static void stripeServerJoin(tunnel_t *t, line_t *line, sbuf_t *buf)
         rejection = "JOIN admission closed";
         goto reject;
     }
-    const size_t take = min(sbufGetLength(buf), (size_t) (kStripeJoinSize - ls->intro_have));
-    sbufReadRangeToMemory(buf, ls->intro + ls->intro_have, take);
-    ls->intro_have += (uint16_t) take;
-    if (ls->intro_have != kStripeJoinSize)
+    if (streamAvailable(stream) < kStripeJoinSize)
     {
-        lineReuseBuffer(line, buf);
+        if (! streamSettle(stream, ts->max_buffered))
+        {
+            rejection = "JOIN exceeds max-buffered-bytes";
+            goto reject;
+        }
         return;
     }
-    const uint8_t *p      = ls->intro;
+    const uint8_t *p = streamPeek(stream, kStripeJoinSize);
+    if (! p)
+        return;
     uint16_t       index  = GET_BE16(p + 40);
     uint16_t       count  = GET_BE16(p + 42);
     uint32_t       window = GET_BE32(p + 44);
@@ -1057,31 +1041,21 @@ static void stripeServerJoin(tunnel_t *t, line_t *line, sbuf_t *buf)
     wid_t target = (wid_t) (id.hash % ts->worker_count);
     if (target != lineGetWID(line))
     {
-        if (sbufGetLength(buf) > ts->max_buffered)
+        if (streamAvailable(stream) - kStripeJoinSize > ts->max_buffered)
         {
             rejection = "JOIN replay exceeds max-buffered-bytes";
             goto reject;
         }
-        buffer_pool_t *pool   = lineGetBufferPool(line);
-        size_t         length = kStripeJoinSize + sbufGetLength(buf);
-        sbuf_t        *replay = sbufCreateWithPadding(length, bufferpoolGetSmallBufferPadding(pool));
-        sbufSetLength(replay, length);
-        memoryCopy(sbufGetMutablePtr(replay), ls->intro, kStripeJoinSize);
-        sbufReadRangeToMemory(buf, sbufGetMutablePtr(replay) + kStripeJoinSize, sbufGetLength(buf));
-        bufferpoolReuseBuffer(pool, buf);
-        if (pipeTo(t, line, target))
+        if (! pipeTo(t, line, target))
         {
-            stripeUnlinkPending(ls);
-            // The local parser remains attached until the wrapper retires
-            // this original transport. Only the companion processes JOIN.
-            ls->retiring = true;
-            discard pipeReplayUpstreamPayload(t, line, replay);
-        }
-        else
-        {
-            bufferpoolReuseBuffer(pool, replay);
             tunnelCloseFrom(t, line);
+            return;
         }
+        stripeUnlinkPending(ls);
+        ls->retiring = true;
+        // Transfer the original JOIN and any DATA before the wrapper can
+        // submit a later arrival. Only the companion processes the JOIN.
+        discard pipeReplayUpstreamInput(t, line, stream);
         return;
     }
     stripe_worker_t  *w     = stripeWorker(t, target);
@@ -1109,24 +1083,26 @@ static void stripeServerJoin(tunnel_t *t, line_t *line, sbuf_t *buf)
     ls->index       = index;
     s->lanes[index] = line;
     ++s->joined;
-    stripeReadFrames(t, line, buf, s->joined == s->count);
+    streamConsume(stream, kStripeJoinSize);
+    stripeReadFrames(t, line, stream, s->joined == s->count);
     return;
 reject:
     LOGD("ConnectionStripeServer: transport rejected: %s", rejection);
-    lineReuseBuffer(line, buf);
     tunnelCloseFrom(t, line);
 }
 
-void connectionstripeTransportPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+void connectionstripeTransportPayload(tunnel_t *t, line_t *line, input_t *input)
 {
     stripe_line_t *ls = lineGetState(line, t);
     assert(ls->role == kStripeTransportLine);
+    stream_input_t *stream = inputStream(input);
+    streamDiscardEmpty(stream);
     if (ls->retiring)
-        lineReuseBuffer(line, buf);
-    else if (! ls->session)
-        stripeServerJoin(t, line, buf);
+        return;
+    if (! ls->session)
+        stripeServerJoin(t, line, stream);
     else
-        stripeReadFrames(t, line, buf, false);
+        stripeReadFrames(t, line, stream, false);
 }
 
 void connectionstripeClientInit(tunnel_t *t, line_t *app)
@@ -1134,7 +1110,7 @@ void connectionstripeClientInit(tunnel_t *t, line_t *app)
     stripe_state_t *ts = stripeState(t);
     assert(ts->role == kStripeClientEndpoint);
     address_context_t *destination = lineGetDestinationAddressContext(app);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (lineSelectInputTransport(t, app, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, app);
@@ -1181,7 +1157,7 @@ void connectionstripeServerInit(tunnel_t *t, line_t *line)
     stripe_state_t *ts = stripeState(t);
     assert(ts->role == kStripeServerEndpoint);
     address_context_t *destination = lineGetDestinationAddressContext(line);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (lineSelectInputTransport(t, line, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, line);
@@ -1251,6 +1227,13 @@ void connectionstripeApplicationFinish(tunnel_t *t, line_t *line)
 
 void connectionstripeTransportFinish(tunnel_t *t, line_t *line)
 {
+    stripe_line_t *ls = lineGetState(line, t);
+    if (! ls->retiring && tunnelInputBytes(t, line, ! stripeOutputUpstream(ls)))
+    {
+        // A truncated JOIN, frame header or DATA body cannot complete.
+        tunnelFailLine(t, line);
+        return;
+    }
     stripeFinish(t, line, kStripeTransportLine);
 }
 
@@ -1416,6 +1399,10 @@ tunnel_t *connectionstripeCreate(node_t *node, stripe_endpoint_role_t role, cons
     tunnel_t *t = tunnelCreate(node, sizeof(stripe_state_t), sizeof(stripe_line_t));
     if (! t)
         return NULL;
+    if (role == kStripeServerEndpoint)
+        t->required_input_upstream = kStripeHeaderSize + kStripeMaxFrame;
+    else
+        t->required_input_downstream = kStripeHeaderSize + kStripeMaxFrame;
     t->onProtocolProgress = stripeMemberReady;
     t->onLineCleanup   = stripeLineClear;
     t->onDestroy       = stripeDestroy;
@@ -1434,5 +1421,6 @@ tunnel_t *connectionstripeCreate(node_t *node, stripe_endpoint_role_t role, cons
         ts->workers[i].sessions = stripe_map_t_init();
     t->onWorkerQuiesce = stripeWorkerQuiesce;
     t->onWorkerStop    = stripeWorkerStop;
+    t->separate_input_lines = true;
     return t;
 }

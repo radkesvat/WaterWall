@@ -176,19 +176,25 @@ static void envTeardown(test_env_t *env)
     masterpoolDestroy(env->splice_master);
 }
 
-static void capturePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
+static void captureBuffer(sbuf_t *buf)
 {
-    discard t;
-    discard l;
-
     require(captured_count < kCapturedPackets, "captured packet array overflow");
     captured[captured_count++] = buf;
 }
 
-static void captureFirstThenBypass(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t capturePacket(tunnel_t *t, line_t *l, input_t *input)
 {
-    capturePacket(t, l, buf);
+    discard t;
+    discard l;
+    captureBuffer(inputTake(input));
+    return kInputReady;
+}
+
+static input_result_t captureFirstThenBypass(tunnel_t *t, line_t *l, input_t *input)
+{
+    captureBuffer(inputTake(input));
     tunnelBypassLine(t->prev != NULL ? t->prev : t->next, l);
+    return kInputReady;
 }
 
 static sbuf_t *makeTcpPacket(test_env_t *env, uint16_t packet_len)
@@ -313,10 +319,14 @@ static void requireTcpChecksumMatchesRealProtocol(const sbuf_t *buf)
     sbufDestroy(copy);
 }
 
-static void finalizeAndCapture(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t finalizeAndCapture(tunnel_t *t, line_t *l, input_t *input)
 {
+    discard t;
+    discard l;
+    sbuf_t *buf = inputTake(input);
     require(packettunnelConsumeChecksumRequest(buf), "packet writer rejected fixture");
-    capturePacket(t, l, buf);
+    captureBuffer(buf);
+    return kInputReady;
 }
 
 #ifdef TEST_PROTOSWAP_IPOVERRIDER
@@ -389,12 +399,13 @@ static sbuf_t     *duplicate_source_probe;
 static bool        duplicate_reentry_done;
 static bool        duplicate_request_snapshots[4];
 
-static void captureWithDuplicateReentry(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t captureWithDuplicateReentry(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     require(captured_count < ARRAY_SIZE(duplicate_request_snapshots), "duplicate reentry capture overflow");
     duplicate_request_snapshots[captured_count] = sbufGetRecalculateChecksum(buf);
     require(packettunnelConsumeChecksumRequest(buf), "duplicate checksum repair failed");
-    capturePacket(t, l, buf);
+    captureBuffer(buf);
     if (! duplicate_reentry_done)
     {
         duplicate_reentry_done = true;
@@ -407,6 +418,7 @@ static void captureWithDuplicateReentry(tunnel_t *t, line_t *l, sbuf_t *buf)
         require(sbufGetRecalculateChecksum(duplicate_source_probe),
                 "nested delivery changed the retained original request");
     }
+    return kInputReady;
 }
 
 static void testDuplicateRequestsSurviveReentry(test_env_t *env)

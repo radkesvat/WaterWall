@@ -194,10 +194,12 @@ static void loseCarrier(tunnel_t *t, line_t *carrier)
     tunnelCloseFrom(t, carrier);
 }
 
-static void withdrawCarrier(tunnel_t *t, line_t *carrier, sbuf_t *buf)
+static input_result_t withdrawCarrier(tunnel_t *t, line_t *carrier, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(carrier, buf);
     loseCarrier(t, carrier);
+    return kInputReady;
 }
 
 static void triggerCarrier(tunnel_t *t, line_t *carrier)
@@ -251,8 +253,9 @@ static void prevFinish(tunnel_t *t, line_t *l)
     ++fixture->prev_finishes;
 }
 
-static void prevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t prevPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     ++fixture->handoff_payload;
     fixture->delivered += sbufGetLength(buf);
@@ -260,6 +263,7 @@ static void prevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (fixture->pause_on_first && fixture->handoff_payload == 1)
         tunnelHoldPressure(t, l, false);
     discard closeDuringHandoff(l, 3);
+    return kInputReady;
 }
 
 static void fixtureSetupWithMinimum(refill_fixture_t *f, uint32_t minimum)
@@ -345,6 +349,16 @@ static void sendHeld(uint32_t size)
     tunnelPrevDownstreamPayload(fixture->next, l, buf);
 }
 
+static void refuseRetention(void)
+{
+    // Exhaust this spare's actual directional charge without changing the
+    // other retries or waiting for the allocator to fail.
+    line_t *carrier = fixture->upstream;
+    require(lineTryRebindBudget(fixture->client, carrier, false, NULL, lineInputCost(carrier, false).charge),
+            "cannot set the spare's data ceiling");
+    sendHeld(1);
+}
+
 static void requireBackoff(unsigned streak)
 {
     uint32_t base = kPreConnectClientRetryBaseMs;
@@ -402,11 +416,10 @@ static void testRepeatedRefusal(void)
         const unsigned previous = min(i, (unsigned) kPreConnectClientFailureStreakCap);
         runOpen();
         require(box()->failure_streak == previous, "Est erased an outstanding failure streak");
-        sendHeld(kPreConnectClientHeldBytes / 2);
-        require(f.upstream != NULL &&
-                    bufferqueueGetLength(&box()->owned_spares->pending_payloads) == kPreConnectClientHeldBytes / 2,
+        sendHeld((128U << 10));
+        require(f.upstream != NULL && tunnelInputBytes(f.client, f.upstream, false) == (128U << 10),
                 "valid held bytes were not retained");
-        sendHeld(kPreConnectClientHeldBytes / 2 + 1U);
+        refuseRetention();
         requireRetired();
         require(f.aborts == i + 1U && ! f.finishes && f.delivered == 0,
                 "held-data refusal duplicated Finish or published bytes");
@@ -415,20 +428,53 @@ static void testRepeatedRefusal(void)
     fixtureTeardown();
 }
 
-static void testHeldChargeRefusal(void)
+static line_t *applicationLine(void);
+
+static void testLargeGreeting(void)
 {
     refill_fixture_t f;
     fixtureSetup(&f);
     runOpen();
-    /* A single byte can retain more capacity than the entire queue permits. */
-    sbuf_t *buf = bufferpoolGetBestFit(lineGetBufferPool(f.upstream), kPreConnectClientHeldCharge, 0);
+    // Compact the first oversized allocation, then deliver a greeting
+    // spanning two maximum handoffs and a suffix, without another read.
+    line_t *carrier = f.upstream;
+    sbuf_t *buf     = bufferpoolGetBestFit(lineGetBufferPool(carrier), 32U << 20, 0);
     sbufSetLength(buf, 1);
-    sbufWrite(buf, "x", 1);
-    require(sbufGetQueueCharge(buf) > kPreConnectClientHeldCharge, "fixture did not exceed the charge limit");
-    tunnelPrevDownstreamPayload(f.next, f.upstream, buf);
-    requireRetired();
-    require(f.aborts == 1 && ! f.finishes && f.delivered == 0, "charge refusal did not retire the spare exactly once");
-    requireBackoff(1);
+    sbufWriteUI8(buf, 'x');
+    tunnelPrevDownstreamPayload(f.next, carrier, buf);
+    require(tunnelInputBytes(f.client, carrier, false) == 1 &&
+                lineInputCost(carrier, false).charge < kLinePayloadLimit &&
+                lineDrainableCost(carrier, false).charge == lineInputCost(carrier, false).charge,
+            "oversized allocation remained pinned by an unused spare");
+    sendHeld(0);
+    sendHeld(2 * kTunnelPayloadHandoffBytes + 1);
+    line_t *application = applicationLine();
+    tunnelNextUpstreamInit(f.prev, application);
+    for (unsigned i = 0; i < 8 && f.delivered < 2 * kTunnelPayloadHandoffBytes + 2; ++i)
+        discard wloopProcessEvents(f.env.loop, 0);
+    require(f.delivered == 2 * kTunnelPayloadHandoffBytes + 2 && f.handoff_payload == 4 &&
+                ! lineInputCost(carrier, false).charge && ! tunnelInputHasItem(f.client, carrier, false),
+            "greeting changed size, emitted an empty item or left a retained suffix");
+    fixtureTeardown();
+
+    // A large first reply can also arrive after assignment. Its wake is
+    // application readiness, even when no further carrier bytes arrive.
+    fixtureSetup(&f);
+    runOpen();
+    carrier     = f.upstream;
+    application = applicationLine();
+    tunnelNextUpstreamInit(f.prev, application);
+    tunnelHoldPressure(f.prev, application, false);
+    sendHeld(kTunnelPayloadHandoffBytes + 1U);
+    require(! f.delivered && lineDrainableCost(carrier, false).bytes == kTunnelPayloadHandoffBytes + 1U &&
+                tunnelInputHeld(f.client, carrier, false),
+            "active handoff did not retain the pressured reply");
+    tunnelReleaseDownstreamInput(f.prev, application);
+    for (unsigned i = 0; i < 4 && f.delivered < kTunnelPayloadHandoffBytes + 1U; ++i)
+        discard wloopProcessEvents(f.env.loop, 0);
+    require(f.delivered == kTunnelPayloadHandoffBytes + 1U && f.handoff_payload == 2 &&
+                ! lineInputCost(carrier, false).charge && ! tunnelInputHeld(f.client, carrier, false),
+            "a released active reply lost a piece or its final wake");
     fixtureTeardown();
 }
 
@@ -449,7 +495,7 @@ static void testRecovery(bool expire, bool close_during_take)
     refill_fixture_t f;
     fixtureSetup(&f);
     runOpen();
-    sendHeld(kPreConnectClientHeldBytes + 1U);
+    refuseRetention();
     requireBackoff(1);
     runOpen();
     require(box()->failure_streak == 1 && box()->ready_count == 1, "Est prematurely ended recovery");
@@ -544,7 +590,7 @@ static void testSingleFlightRecovery(void)
     require(box()->connecting_count == 4 && f.pending_count == 2, "wrong initial reservation count");
 
     // Fail one of the two already-started lines while two healthy opens are queued.
-    sendHeld(kPreConnectClientHeldBytes + 1U);
+    refuseRetention();
     require(box()->failure_streak == 1 && box()->connecting_count == 3 && box()->retry_timer == NULL,
             "recovery started before outstanding opens settled");
     const unsigned opens = f.opens;
@@ -555,7 +601,7 @@ static void testSingleFlightRecovery(void)
 
     // The remaining started connection is allowed to settle, not aborted.
     f.upstream = box()->owned_spares->carrier;
-    sendHeld(kPreConnectClientHeldBytes + 1U);
+    refuseRetention();
     requireRetired();
     requireBackoff(2);
 
@@ -605,7 +651,7 @@ static void testRecoveryRefusals(void)
     fixtureSetup(&f);
     runOpen();
     f.refuse_timer = true;
-    sendHeld(kPreConnectClientHeldBytes + 1U);
+    refuseRetention();
     requireRetired();
     require(box()->failure_streak == 1 && box()->retry_timer == NULL && box()->connecting_count == 0,
             "timer refusal retained a reservation");
@@ -688,11 +734,13 @@ static void testExpiredSelection(bool have_fresh)
     fixtureTeardown();
 }
 
-static void establishThenWithdraw(tunnel_t *next, line_t *carrier, sbuf_t *buf)
+static input_result_t establishThenWithdraw(tunnel_t *next, line_t *carrier, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(carrier, buf);
     tunnelPrevDownstreamEst(next, carrier);
     tunnelCloseFrom(next, carrier);
+    return kInputReady;
 }
 
 static void testWithdrawnSelection(bool have_fresh, bool parked)
@@ -899,8 +947,9 @@ static void testLateInitAndQueuedOpen(bool have_table)
     fixtureTeardown();
 }
 
-static void receiveDuringHandoff(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receiveDuringHandoff(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     ++fixture->handoff_payload;
     require(sbufGetLength(buf) == fixture->handoff_payload, "reentrant payload overtook an older buffer");
@@ -910,6 +959,7 @@ static void receiveDuringHandoff(tunnel_t *t, line_t *l, sbuf_t *buf)
         sendHeld(3);
         require(fixture->handoff_payload == 1, "nested payload escaped during replay");
     }
+    return kInputReady;
 }
 
 static void testHandoffOrdering(void)
@@ -938,12 +988,10 @@ static void testBlockedHandoff(void)
     f.block_handoff = f.pause_on_first = true;
     line_t *application                = applicationLine();
     tunnelNextUpstreamInit(f.prev, application);
-    preconnectclient_spare_t *spare = box()->owned_spares;
     require(! f.delivered && tunnelConsumerPaused(f.next, f.upstream, false) &&
                 ! tunnelPayloadPending(application, false) &&
                 tunnelNotifyPending(f.client, application, false, kNotifyWritable) &&
-                ! tunnelDispatchHasRunnableEntries(application) &&
-                bufferqueueGetEntryCount(&spare->pending_payloads) == 2,
+                ! tunnelDispatchHasRunnableEntries(application) && tunnelInputBytes(f.client, f.upstream, false) == 3,
             "blocked owner did not keep the carrier held with both pieces unsent");
     sendHeld(3);
     require(tunnelReceiverPayloadPending(f.client, f.upstream, false), "in-flight input overtook held server data");
@@ -958,13 +1006,15 @@ static void testBlockedHandoff(void)
     fixtureTeardown();
 }
 
-static void receiveParkedUpload(tunnel_t *t, line_t *carrier, sbuf_t *buf)
+static input_result_t receiveParkedUpload(tunnel_t *t, line_t *carrier, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     require(t == fixture->next && carrier == fixture->upstream && ! fixture->finishes && ! fixture->uploads &&
                 sbufGetLength(buf) == 2 && memoryEqual(sbufGetRawPtr(buf), "AB", 2),
             "carrier lost or reordered the final upload");
     ++fixture->uploads;
     lineReuseBuffer(carrier, buf);
+    return kInputReady;
 }
 
 static void testDeferredApplicationEOF(bool carrier_finished)
@@ -990,8 +1040,8 @@ static void testDeferredApplicationEOF(bool carrier_finished)
     }
     else
     {
-        /* Both greetings stay private behind the reader hold. The third
-         * waits in WW on the carrier alongside the upload. */
+        /* The first two greetings are delivered but unread. The third
+         * waits for admission alongside the upload. */
         sendHeld(3);
         tunnelHoldUpstreamInput(f.next, carrier);
         sbuf_t *upload = bufferpoolGetSmallBuffer(lineGetBufferPool(application));
@@ -1106,7 +1156,7 @@ static void testPausedHandoffFinish(handoff_result_t result)
     if (result == kHandoffCancel)
     {
         require(! tunnelPayloadPending(application, false) && tunnelFinishIsDeferred(f.client, carrier) &&
-                    bufferqueueGetEntryCount(&box()->owned_spares->pending_payloads) == 1,
+                    tunnelInputBytes(f.client, carrier, false) == 2,
                 "parked final handoff released the closing carrier");
         tunnelFailLine(f.client, carrier);
     }
@@ -1150,14 +1200,16 @@ static void testHandoffClose(unsigned event, bool from_carrier)
     fixtureTeardown();
 }
 
-static void receiveDirect(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receiveDirect(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     require(addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)) == kAddressContextTransportUdp &&
                 sbufGetLength(buf) == 0,
             "direct application lost its offer or empty datagram");
     ++fixture->direct_payload;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void testDirectReentry(void)
@@ -1181,14 +1233,16 @@ static void testDirectReentry(void)
     fixtureTeardown();
 }
 
-static void queueFeedback(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t queueFeedback(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t      *buf   = inputTake(input);
     const size_t count = sbufGetLength(buf);
     lineReuseBuffer(l, buf);
     for (size_t i = 0; i < count; ++i)
         tunnelPrevDownstreamEst(t, l);
     tunnelHoldPressure(t, l, true);
     tunnelReleaseUpstreamInput(t, l);
+    return kInputReady;
 }
 
 static void testQueuedFeedback(void)
@@ -1259,7 +1313,7 @@ int main(void)
     testQueuedFeedback();
     testDetachedCarrier();
     testRepeatedRefusal();
-    testHeldChargeRefusal();
+    testLargeGreeting();
     testRecovery(true, false);
     testRecovery(false, false);
     testRecovery(false, true);

@@ -30,9 +30,7 @@ WW_EXPORT tunnel_t    *bgp4clientTunnelCreate(node_t *node);
 WW_EXPORT api_result_t bgp4clientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void bgp4clientTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void bgp4clientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t bgp4clientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void bgp4clientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void bgp4clientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-
-void bgp4clientLinestateInitialize(bgp4client_lstate_t *ls, line_t *l, bool splice_output);
+input_result_t bgp4clientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);

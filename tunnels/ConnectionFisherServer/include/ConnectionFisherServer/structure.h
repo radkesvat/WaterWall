@@ -5,14 +5,11 @@
 typedef struct connectionfisherserver_lstate_s
 {
     bool            probe_received;
-    buffer_stream_t in_stream;
 } connectionfisherserver_lstate_t;
 
 enum
 {
     kConnectionFisherServerHandshakeLength   = 5,
-    kConnectionFisherServerMaxPendingBytes   = 2 * 1024 * 1024,
-    kConnectionFisherServerMaxPendingCharge  = 8U * 1024U * 1024U,
     kTunnelStateSize                         = 0,
     kLineStateSize                           = sizeof(connectionfisherserver_lstate_t)
 };
@@ -21,10 +18,10 @@ WW_EXPORT tunnel_t    *connectionfisherserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t connectionfisherserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void connectionfisherserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void connectionfisherserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t connectionfisherserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
-void connectionfisherserverLinestateInitialize(connectionfisherserver_lstate_t *ls, line_t *l);
+void connectionfisherserverLinestateInitialize(connectionfisherserver_lstate_t *ls);
 void connectionfisherserverLinestateDestroy(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
-/* Consumes buf. Returns only a valid probe's coalesced body, if present. */
-sbuf_t *connectionfisherserverHandleHandshakePayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void connectionfisherserverTunnelUpstreamFinish(tunnel_t *t, line_t *line);
+bool connectionfisherserverReadProbe(tunnel_t *t, line_t *line, stream_input_t *stream);

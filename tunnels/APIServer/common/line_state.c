@@ -60,6 +60,7 @@ void apiserverAbandonJob(apiserver_lstate_t *ls)
 void apiserverCancelWakeups(apiserver_lstate_t *ls)
 {
     tunnelCancelNotify(ls->tunnel, ls->line, false, kNotifyDelivery);
+    tunnelCancelNotify(ls->tunnel, ls->line, true, kNotifyTurn);
     tunnelCancelDownstreamRetry(ls->tunnel, ls->line);
     if (wloopDeferPending(&ls->continuation))
         discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->continuation);
@@ -75,23 +76,10 @@ void apiserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
     apiserver_tstate_t *ts = tunnelGetState(t);
     apiserverCancelWakeups(ls);
     apiserverAbandonJob(ls);
-    while (ls->input_head)
-    {
-        api_input_t *input = ls->input_head;
-        ls->input_head     = input->next;
-        memorySecureZero(sbufGetMutablePtr(input->buffer), sbufGetLength(input->buffer));
-        lineReuseBuffer(ls->line, input->buffer);
-        apiserverRelease(ls, input->charge);
-        memoryFree(input);
-    }
+    if (ls->input_charge)
+        apiserverRelease(ls, ls->input_charge);
     while (ls->requests)
         apiserverReleaseRequest(ls);
-    if (ls->frame)
-    {
-        apiserverRelease(ls, ls->frame_capacity);
-        memorySecureZero(ls->frame, ls->frame_used);
-        memoryFree(ls->frame);
-    }
     if (ls->output)
     {
         apiserverRelease(ls, ls->output_size);

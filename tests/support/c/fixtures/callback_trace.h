@@ -83,7 +83,7 @@ static void twfNextEst(tunnel_t *t, line_t *l)
     twfRecord(trace, 'E');
 }
 
-static void twfNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static void twfRecordNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     twf_trace_t *trace = twfTrace(t);
     ++trace->next_payload;
@@ -91,6 +91,12 @@ static void twfNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     twfCapture(trace, buf);
     twfRecord(trace, 'P');
     lineReuseBuffer(l, buf);
+}
+
+static input_result_t twfNextPayload(tunnel_t *t, line_t *l, input_t *input)
+{
+    twfRecordNextPayload(t, l, inputTake(input));
+    return kInputReady;
 }
 
 static void twfNextFinish(tunnel_t *t, line_t *l)
@@ -129,7 +135,7 @@ static void twfPrevEst(tunnel_t *t, line_t *l)
     twfRecord(trace, 'e');
 }
 
-static void twfPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static void twfRecordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     twf_trace_t *trace = twfTrace(t);
     ++trace->prev_payload;
@@ -137,6 +143,12 @@ static void twfPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     twfCapture(trace, buf);
     twfRecord(trace, 'p');
     lineReuseBuffer(l, buf);
+}
+
+static input_result_t twfPrevPayload(tunnel_t *t, line_t *l, input_t *input)
+{
+    twfRecordPrevPayload(t, l, inputTake(input));
+    return kInputReady;
 }
 
 static void twfPrevFinish(tunnel_t *t, line_t *l)

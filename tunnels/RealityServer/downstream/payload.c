@@ -102,13 +102,14 @@ static void realityserverSendCover(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 }
 
-void realityserverTunnelDownstreamPayload(tunnel_t *t, line_t *source, sbuf_t *buf)
+input_result_t realityserverTunnelDownstreamPayload(tunnel_t *t, line_t *source, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     line_t *l = realityserverFrontend(t, source);
     if (l == NULL)
     {
         lineReuseBuffer(source, buf);
-        return;
+        return kInputReady;
     }
     if (l == source)
     {
@@ -116,7 +117,7 @@ void realityserverTunnelDownstreamPayload(tunnel_t *t, line_t *source, sbuf_t *b
             lineReuseBuffer(l, buf);
         else
             realityserverSendPlaintext(t, l, buf);
-        return;
+        return kInputReady;
     }
     /* The visitor owns this callback. The frontend is a separate line
      * and cannot execute callbacks until the visitor returns. */
@@ -125,4 +126,5 @@ void realityserverTunnelDownstreamPayload(tunnel_t *t, line_t *source, sbuf_t *b
         tunnelPrevDownstreamPayload(t, l, buf);
     else
         realityserverSendCover(t, l, buf);
+    return kInputReady;
 }

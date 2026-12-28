@@ -143,25 +143,27 @@ This means the previous node should treat this tunnel as packet-preserving, whil
 
 #### Stream buffering behavior
 
-Incoming stream bytes wait in a read stream until complete datagrams can be extracted.
+WaterWall retains incomplete input until a whole frame is available.
 After complete frames drain, the 16-bit wire length leaves at most 65,536 bytes
 of incomplete input, including the two-byte header. The decoder accepts wire lengths
 from 0 through 65,535 bytes. The outbound datagram limit is 65,505 bytes.
 
-Retained buffer charge is capped at 4 MiB, with beneficial compaction attempted after complete frames drain.
-The worker queues later input in order and transfers each buffer to the decoder
-on its turn. The decoder aborts the line if it cannot retain an incomplete frame. The parser never discards arbitrary stream bytes to continue.
+WaterWall charges unread stream data, queued input and temporary
+extraction storage to the same line budget. The decoder takes a
+new turn after 64 frames or at least 1 MiB if another complete frame
+waits. It needs no new carrier bytes to continue. Losing required
+storage aborts the carrier.
 
 #### Lifecycle behavior
 
 Upstream `Init` requires UDP in the destination transport offer. An incompatible
 offer closes the line before the next hop opens. On acceptance the node
-initializes its framing state, publishes TCP and forwards `Init`. Data can flow
+records the incoming transport, publishes TCP and forwards `Init`. Data can flow
 before `Est`. The node forwards repeated `Est` notifications. WaterWall tracks backpressure independently in each direction. A hold stops new production while already admitted data continues in order.
 
 The node borrows its normal line. A downstream `Finish` with a partial
 header or datagram aborts that line. WaterWall propagates clean `Finish`
-in the incoming direction. Registered cleanup releases framing state once.
+in the incoming direction. WaterWall releases unread input at cleanup.
 
 ### Splice Support
 
@@ -169,12 +171,12 @@ Both nodes accept ordinary buffers and private-pipe bodies. A short prefix
 reservation triggers buffer replacement that preserves every byte.
 Each outbound UDP datagram keeps its body,
 gains a resident two-byte length prefix, and is forwarded in one callback. Oversized datagrams are dropped
-intact. The decoder caches only the two-byte length header and extracts each complete datagram as one owned
+intact. The decoder peeks only at the two-byte length header and extracts each complete datagram as one owned
 buffer, with ordinary fallback when pipe resources are unavailable.
 
 UDP datagram boundaries remain intact, and the TCP carrier remains eligible for splice. Any UDP socket
 materialization fallback belongs to the UDP sender. The decoder finishes complete frames from
-already accepted input even when the producer is paused. Finish or an admission refusal stops processing.
+already accepted input even when the producer is paused. At `Finish` it drains complete frames before rejecting any truncated tail.
 
 ### Node Metadata
 

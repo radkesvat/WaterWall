@@ -19,18 +19,6 @@
 #include "fixtures/protocols/proxy_splice_faults.h"
 #include "fixtures/protocols/splice_source.h"
 
-static char admission_log[2048];
-
-static void captureAdmissionLog(int level, const char *text, int length)
-{
-    discard level;
-    if (length <= 0 || strstr(text, "VlessClient: closing connection: receive input admission refused") == NULL)
-        return;
-    const size_t count = min((size_t) length, sizeof(admission_log) - 1);
-    memoryCopy(admission_log, text, count);
-    admission_log[count] = '\0';
-}
-
 static test_splice_inventory_hold_t held_pipes;
 
 typedef struct fixture_s
@@ -90,17 +78,17 @@ static sbuf_t   *bytes(const void *data, uint32_t len, bool pipe, uint16_t paddi
 
 static sbuf_t *oversizedBytes(const void *data, uint32_t len)
 {
-    sbuf_t *b = twfTrackAcquired(sbufCreateWithPadding(kVlessClientMaxInputCharge + 1024, 320));
+    sbuf_t *b = twfTrackAcquired(sbufCreateWithPadding(kLinePayloadLimit + 1024, 320));
     sbufWrite(b, data, len);
     sbufSetLength(b, len);
-    twfRequire(sbufGetQueueCharge(b) > kVlessClientMaxInputCharge, "fixture did not exceed retained charge");
+    twfRequire(sbufGetQueueCharge(b) > kLinePayloadLimit, "fixture did not exceed retained charge");
     return b;
 }
 
 static void requireUdpRetentionSettled(vlessclient_lstate_t *ls)
 {
-    size_t charge = bufferreaderCharge(&ls->reader);
-    twfRequire(charge <= kVlessClientMaxInputCharge, "UDP retained input exceeded its charge threshold");
+    size_t charge = lineInputCost(ls->line, false).charge;
+    twfRequire(charge <= kLinePayloadLimit, "UDP retained input exceeded its charge threshold");
 }
 
 enum
@@ -167,9 +155,9 @@ static void performAction(unsigned boundary)
         tunnelDownstreamPayload(f.t, f.carrier, bytes("\0\1C", 3, false, 320));
     if (action == 11)
     {
-        uint8_t *data = memoryAllocate(kVlessClientMaxOrderBytes);
-        memset(data, 'r', kVlessClientMaxOrderBytes);
-        tunnelDownstreamPayload(f.t, f.carrier, bytes(data, kVlessClientMaxOrderBytes, false, 320));
+        uint8_t *data = memoryAllocate((2 * kTunnelPayloadHandoffBytes));
+        memset(data, 'r', (2 * kTunnelPayloadHandoffBytes));
+        tunnelDownstreamPayload(f.t, f.carrier, bytes(data, (2 * kTunnelPayloadHandoffBytes), false, 320));
         if (f.inject_extra)
             tunnelDownstreamPayload(f.t, f.carrier, bytes("x", 1, false, 320));
         memoryFree(data);
@@ -191,11 +179,11 @@ static void performAction(unsigned boundary)
     if (action == 16)
     {
         vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-        twfRequire(bufferreaderLength(&ls->reader) == 3 && f.down_len == 1,
+        twfRequire(tunnelInputBytes(f.t, f.carrier, false) == 3 && f.down_len == 1,
                    "application callback entered an active parser or lost the incomplete suffix");
         requireUdpRetentionSettled(ls);
         tunnelDownstreamPayload(f.t, f.carrier, bytes("CD", 2, f.retention_pipe, 320));
-        twfRequire(f.down_len == 1 && bufferreaderLength(&ls->reader) == 3,
+        twfRequire(f.down_len == 1 && tunnelInputBytes(f.t, f.carrier, false) == 3,
                    "carrier input reentered across the application line");
     }
     if (action == 12)
@@ -309,8 +297,9 @@ static void established(tunnel_t *t, line_t *l)
     ++f.ests;
     performAction(3);
 }
-static void receive(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t receive(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b       = inputTake(input);
     bool up      = t == f.next;
     bool request = up && f.requests == 0;
 
@@ -351,6 +340,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *b)
         }
         performAction(up ? 4 : 5);
     }
+    return kInputReady;
 }
 static void paused(tunnel_t *t, line_t *l)
 {
@@ -382,8 +372,9 @@ static unsigned queued_before_init;
 /* A caller in an upstream frame queues reverse filler, then starts the
  * application. The new carrier must keep its prepared state until Init,
  * even when a close is already queued behind the first request. */
-static void queueCarrier(tunnel_t *owner, line_t *application, sbuf_t *trigger)
+static input_result_t queueCarrier(tunnel_t *owner, line_t *application, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(application, trigger);
     for (unsigned i = 0; i < queued_before_init; ++i)
         tunnelDownstreamEst(owner, application);
@@ -398,13 +389,13 @@ static void queueCarrier(tunnel_t *owner, line_t *application, sbuf_t *trigger)
     const vlessclient_lstate_t *carrier = lineGetState(f.carrier, f.t);
     twfRequire(carrier->request_sent && ! lineCanStartWork(f.carrier, f.t) && f.requests == 0,
                "queued carrier close lost startup state or reopened its timer");
+    return kInputReady;
 }
 
 static void beginWithOptions(bool udp, const char *target, uint32_t pool_size, unsigned init_action, bool context,
                              unsigned admission, uint32_t timeout_ms)
 {
     memoryZero(&f, sizeof(f));
-    admission_log[0] = '\0';
     memoryZero(&splice_faults, sizeof(splice_faults));
     f.udp                                           = udp;
     twfWorkerEnvSetupWithBufferSizes(&f.env, pool_size, 512, setup_padding, 8192, pool_size);
@@ -614,7 +605,10 @@ static void testResponse(bool pipe)
                 if (! udp)
                     requireTcpTransparent();
                 if (pipe && WW_HAVE_SPLICE && (! udp || f.last_splice))
-                    twfRequire(f.parser_reads == header + (udp ? 2 : 0), "parser read pipe body");
+                    /* Addons can go directly from the pipe to the discard
+                     * sink. Only the response and length may leave the pipe. */
+                    twfRequire(f.parser_reads + splice_faults.discarded == header + (udp ? 2 : 0),
+                               "parser read or discarded pipe body");
                 end();
             }
         }
@@ -791,9 +785,8 @@ static void testEmptyUdp(bool pipe)
                            memcmp(f.down, "ABC", f.down_len) == 0,
                        "empty UDP lost datagrams or changed frame order");
             vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-            twfRequire(ls->response_complete && bufferreaderLength(&ls->reader) == 0 &&
-                           bufferreaderHeadLength(&ls->reader) == 0 && bufferreaderEntryCount(&ls->reader) == 0 &&
-                           bufferreaderHeaderLength(&ls->reader) == 0 && ! wloopDeferPending(&ls->input_wake),
+            twfRequire(ls->response_complete && ! tunnelInputHasItem(f.t, f.carrier, false) &&
+                           ! lineInputCost(f.carrier, false).charge,
                        "empty UDP retained framing or parser accounting");
             tunnelDownstreamPayload(f.t, f.carrier, bytes("\0\1D", 3, pipe, 320));
             twfRequire(f.deliveries_down == count + 1 && f.down_lengths[count] == 1 &&
@@ -819,11 +812,12 @@ static void testPressure(void)
         f.boundary = 5;
         f.action   = close == 1 ? kActionApplicationFinish : close == 0 ? 3 : 0;
         tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
-        twfRequire(f.deliveries_down == (close == 1 ? 1U : 64U),
+        const unsigned first = f.deliveries_down;
+        twfRequire(close == 1 ? first == 1 : first && first < frames,
                    "large admitted batch missed its first dispatch yield");
-        const vlessclient_lstate_t *carrier = lineGetState(f.carrier, f.t);
-        twfRequire(close == 1 ? ! lineIsAlive(f.carrier) && ! wloopDeferPending(&carrier->input_wake)
-                              : wloopDeferPending(&carrier->input_wake),
+        twfRequire(close == 1
+                       ? ! lineIsAlive(f.carrier) && ! lineInputCost(f.carrier, false).charge
+                       : tunnelInputAwaitingResume(f.t, f.carrier, false) && tunnelInputHasItem(f.t, f.carrier, false),
                    "carrier did not retain its suffix until application closure");
         if (close == 2)
             f.action = kActionApplicationFinish;
@@ -831,20 +825,17 @@ static void testPressure(void)
         {
             wloopCloseNormalAdmission(f.env.loop);
             wloopQuiesceNormalWork(f.env.loop);
-            twfRequire(! wloopDeferPending(&carrier->input_wake), "Stop left a runnable parser");
+            twfRequire(! wloopDeferPending(&f.env.worker.dispatch.wake), "Stop left a runnable parser");
             finishFromApplication();
         }
-        for (unsigned turn = 0;
-             turn < 100 && (wloopDeferPending(&carrier->input_wake) || wloopDeferPending(&f.env.worker.dispatch.wake));
-             ++turn)
+        for (unsigned turn = 0; turn < 100 && wloopDeferPending(&f.env.worker.dispatch.wake); ++turn)
             discard wloopProcessEvents(f.env.loop, 0);
-        const unsigned expected = close == 1 ? 1 : close == 2 ? 65 : close == 3 ? 64 : frames;
+        const unsigned expected = close == 1 ? 1 : close == 2 ? first + 1 : close == 3 ? first : frames;
         twfRequire(f.deliveries_down == expected && lineIsAlive(f.application) == ! close,
                    "batch paused early, continued after Finish, or lost its application");
         if (! close)
         {
-            vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-            twfRequire(bufferreaderLength(&ls->reader) == 0 && bufferreaderEntryCount(&ls->reader) == 0,
+            twfRequire(! tunnelInputHasItem(f.t, f.carrier, false) && ! lineInputCost(f.carrier, false).charge,
                        "ready datagrams retained for Resume");
             f.paused_down = false;
             tunnelReleaseInput(f.prev, f.application, false);
@@ -875,17 +866,16 @@ static void testPressure(void)
     tunnelDownstreamPayload(f.t, f.carrier, bytes(empty, sizeof(empty), false, 320));
     length = frame(wire, "Z", 1);
     tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
-    const vlessclient_lstate_t *carrier = lineGetState(f.carrier, f.t);
     discard                     wloopProcessEvents(f.env.loop, 0);
     twfRequire(lineQueuedPayloadCount(f.application, false) == kVlessUdpBurst && ! f.deliveries_down &&
-                   bufferreaderLength(&carrier->reader) == length &&
+                   tunnelInputBytes(f.t, f.carrier, false) == length &&
                    tunnelNotifyPending(f.t, f.application, false, kNotifyCapacity) &&
-                   ! wloopDeferPending(&carrier->input_wake) && ! wloopDeferPending(&f.env.worker.dispatch.wake),
+                   tunnelInputAwaitingResume(f.t, f.carrier, false) && ! wloopDeferPending(&f.env.worker.dispatch.wake),
                "reader ignored empty parked datagrams or polled the gate");
     tunnelReleaseDownstreamInput(f.prev, f.application);
     discard wloopProcessEvents(f.env.loop, 0);
     twfRequire(f.deliveries_down == kVlessUdpBurst + 1 && f.down_len == 1 && f.down[0] == 'Z' &&
-                   ! bufferreaderLength(&carrier->reader) &&
+                   ! tunnelInputBytes(f.t, f.carrier, false) &&
                    ! tunnelNotifyPending(f.t, f.application, false, kNotifyCapacity),
                "capacity return lost the reserved suffix or reordered the final datagram");
     end();
@@ -900,9 +890,8 @@ static void testLargeDatagramRun(bool blocked)
         count     = 33,
         body_size = UINT16_MAX - 16
     };
-    static_assert(count * (body_size + 2) <= kVlessClientMaxUdpBufferedBytes, "wire exceeds reader");
     static_assert(count * body_size > 2 * kTunnelPayloadHandoffBytes, "test must cross a dispatch allowance");
-    uint8_t *wire   = memoryAllocate(kVlessClientMaxUdpBufferedBytes);
+    uint8_t *wire   = memoryAllocate(count * (body_size + 2));
     uint32_t length = 0;
     establish();
     response();
@@ -917,18 +906,17 @@ static void testLargeDatagramRun(bool blocked)
         tunnelHoldDownstreamInput(f.prev, f.application);
     tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, length, false, 320));
     memoryFree(wire);
-    vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-    twfRequire(lineIsAlive(f.application) && wloopDeferPending(&ls->input_wake) &&
-                   (blocked ? ! f.deliveries_down : f.deliveries_down > 0) &&
-                   f.down_len <= kTunnelPayloadHandoffBytes + UINT16_MAX,
+    twfRequire(lineIsAlive(f.application) && (blocked ? tunnelInputAwaitingResume(f.t, f.carrier, false) : true) &&
+                   (blocked ? ! f.deliveries_down : f.deliveries_down > 0) && f.down_len <= count * body_size,
                "large coalesced datagrams exceeded a turn or closed the application");
     if (blocked)
     {
-        const size_t held = bufferreaderLength(&ls->reader);
+        const size_t held = tunnelInputBytes(f.t, f.carrier, false);
         for (unsigned i = 0; i < 3; ++i)
             twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "could not settle carrier feedback");
-        twfRequire(held && lineIsAlive(f.application) && ! wloopDeferPending(&ls->input_wake) &&
-                       ! wloopDeferPending(&f.env.worker.dispatch.wake) && bufferreaderLength(&ls->reader) == held,
+        twfRequire(held && lineIsAlive(f.application) && tunnelInputAwaitingResume(f.t, f.carrier, false) &&
+                       ! wloopDeferPending(&f.env.worker.dispatch.wake) &&
+                       tunnelInputBytes(f.t, f.carrier, false) == held,
                    "parser polled or consumed a blocked datagram suffix");
         tunnelReleaseDownstreamInput(f.prev, f.application);
     }
@@ -959,8 +947,8 @@ static void testUdpRetention(bool pipe)
                "valid fragmented UDP body was rejected or delivered incomplete");
     vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
     requireUdpRetentionSettled(ls);
-    twfRequire(bufferreaderLength(&ls->reader) == sizeof(payload) + 1 &&
-                   bufferreaderHeaderLength(&ls->reader) == sizeof(header),
+    twfRequire(tunnelInputBytes(f.t, f.carrier, false) == sizeof(payload) + 1 &&
+                   lineInputCost(f.carrier, false).bytes == sizeof(payload) + 1,
                "fragment compaction changed parser accounting");
     tunnelDownstreamPayload(f.t, f.carrier, bytes(payload + sizeof(payload) - 1, 1, pipe, 320));
     twfRequire(f.deliveries_down == 1 && f.down_len == sizeof(payload) &&
@@ -977,8 +965,7 @@ static void testUdpRetention(bool pipe)
                "oversized backing prevented complete UDP delivery");
     ls = lineGetState(f.carrier, f.t);
     requireUdpRetentionSettled(ls);
-    twfRequire(bufferreaderLength(&ls->reader) == 3 && bufferreaderHeaderLength(&ls->reader) == 2 &&
-                   memoryEqual(bufferreaderHeader(&ls->reader), "\0\3", 2),
+    twfRequire(tunnelInputBytes(f.t, f.carrier, false) == 3 && lineInputCost(f.carrier, false).bytes == 3,
                "suffix compaction changed cached header or body length");
     tunnelDownstreamPayload(f.t, f.carrier, bytes("CD", 2, pipe, 320));
     twfRequire(f.deliveries_down == 2 && f.down_len == 4 && memcmp(f.down, "ABCD", 4) == 0,
@@ -1000,56 +987,98 @@ static void testUdpRetention(bool pipe)
 
 static void testUdpRetentionRefusal(void)
 {
-    twfSetCase("UDP compact-storage refusal during a yield closes both lines and releases retained input");
-    begin(true, "127.0.0.1", 2 * kVlessClientMaxInputCharge, 0, false);
+    twfSetCase("UDP carrier overflow at a blocked application releases retained input");
+    begin(true, "127.0.0.1", 2 * kLinePayloadLimit, 0, false);
     establish();
     response();
     tunnelDownstreamPayload(f.t, f.carrier, bytes("\0\1A", 3, false, 320));
-    /* A batch of empty datagrams leaves the first length byte queued.
-     * The remainder exceeds the medium pool's 64 KiB capacity. */
+    /* A partial length still admits its second byte. Only the complete
+     * empty frame parks, so the oversized delivery must then queue. */
+    tunnelHoldDownstreamInput(f.prev, f.application);
     uint8_t burst[2U * kVlessUdpBurst + 1] = {0};
-    burst[sizeof(burst) - 1]               = UINT8_MAX;
     tunnelDownstreamPayload(f.t, f.carrier, bytes(burst, sizeof(burst), false, 320));
-    vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-    twfRequire(wloopDeferPending(&ls->input_wake) && bufferreaderLength(&ls->reader) == 1,
-               "UDP parser did not retain the partial length through its yield");
+    twfRequire(tunnelInputBytes(f.t, f.carrier, false) == 1 && ! tunnelInputAwaitingResume(f.t, f.carrier, false) &&
+                   ! tunnelNotifyPending(f.t, f.application, false, kNotifyCapacity),
+               "partial UDP length waited for application capacity");
+    tunnelDownstreamPayload(f.t, f.carrier, bytes("\0", 1, true, 320));
+    twfRequire(tunnelInputBytes(f.t, f.carrier, false) == 2 && tunnelInputAwaitingResume(f.t, f.carrier, false) &&
+                   tunnelNotifyPending(f.t, f.application, false, kNotifyCapacity),
+               "completed UDP frame did not park behind the full application");
     const uint32_t length    = kVlessMaxUdpBody + 4;
     uint8_t       *wire      = memoryAllocate(length);
     memset(wire, 'C', length);
     wire[0] = wire[1] = UINT8_MAX;
     wire[length - 2] = wire[length - 1] = 0;
-    tunnelDownstreamPayload(f.t, f.carrier, oversizedBytes(wire + 1, length - 1));
+    tunnelDownstreamPayload(f.t, f.carrier, oversizedBytes(wire, length));
     memoryFree(wire);
-    twfRequire(f.finishes == 1 && f.transport_finishes == 1 && f.deliveries_down == 1 + kVlessUdpBurst &&
-                   f.down[0] == 'A',
-               "compact-storage refusal duplicated Finish or delivered retained input after closure");
+    twfRequire(f.carrier->aborting && f.application->aborting && ! f.finishes && ! f.transport_finishes &&
+                   f.deliveries_down == 1 && f.down[0] == 'A',
+               "queued carrier overflow delivered retained input after closure");
     end();
+}
+
+static void testCarrierFinish(void)
+{
+    uint8_t wire[1024];
+    twfSetCase("carrier EOF drains a final empty UDP frame parked behind application capacity");
+    begin(true, "127.0.0.1", 128, 0, false);
+    establish();
+    response();
+    tunnelHoldDownstreamInput(f.prev, f.application);
+    uint32_t length = 0;
+    for (unsigned i = 0; i < kVlessUdpBurst; ++i)
+        length += frame(wire + length, "x", 1);
+    length += frame(wire + length, "", 0);
+    tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, length, true, 320));
+    twfRequire(! f.deliveries_down && tunnelInputAwaitingResume(f.t, f.carrier, false),
+               "the application did not hold the final frame");
+    tunnelCloseFrom(f.next, f.carrier);
+    twfRequire(tunnelFinishIsDeferred(f.t, f.carrier) && tunnelInputHasItem(f.t, f.carrier, false),
+               "carrier Finish skipped the delivered suffix");
+    tunnelReleaseDownstreamInput(f.prev, f.application);
+    for (unsigned turn = 0; turn < 16 && lineIsAlive(f.application); ++turn)
+        discard wloopProcessEvents(f.env.loop, 0);
+    twfRequire(! lineIsAlive(f.application) && ! lineIsAlive(f.carrier) && ! f.carrier->aborting &&
+                   f.deliveries_down == kVlessUdpBurst + 1 && f.down_len == kVlessUdpBurst &&
+                   ! lineInputCost(f.carrier, false).charge,
+               "carrier Finish lost or repeated a complete datagram");
+    end();
+
+    twfSetCase("carrier EOF rejects a short header or missing UDP body");
+    for (unsigned body = 0; body < 2; ++body)
+    {
+        begin(true, "127.0.0.1", 128, 0, false);
+        establish();
+        response();
+        const uint32_t size = frame(wire, "Z", 1);
+        tunnelDownstreamPayload(f.t, f.carrier, bytes(wire, body ? size - 1 : 1, true, 320));
+        twfRequire(tunnelInputHasItem(f.t, f.carrier, false) && ! tunnelInputHeld(f.t, f.carrier, false),
+                   "partial UDP frame blocked its only producer");
+        tunnelCloseFrom(f.next, f.carrier);
+        twfRequire(! lineIsAlive(f.application) && f.application->aborting && ! lineIsAlive(f.carrier) &&
+                       f.carrier->aborting && ! f.deliveries_down && ! lineInputCost(f.carrier, false).charge,
+                   "truncated UDP frame reached an application or completed normally");
+        end();
+    }
 }
 
 static void testLimits(uint32_t pool_size)
 {
-    twfSetCase("parser retained-byte equality and one-over refusal");
+    twfSetCase("WW charges a retained prefix at the exact byte limit and aborts one over");
     for (unsigned udp = 0; udp < 2; ++udp)
     {
         begin(udp, "127.0.0.1", pool_size, 0, false);
-        vlessclient_lstate_t *ls    = lineGetState(f.carrier, f.t);
-        size_t                limit = udp ? kVlessClientMaxUdpBufferedBytes : kVlessClientMaxTcpWireBytes;
-        uint8_t              *data  = memoryAllocateZero(limit);
-        /* Prepare the maximum retained input in the protocol reader.
-         * The next real callback must refuse before parsing it. */
-        sbuf_t *held = bytes(data, (uint32_t) limit, false, 320);
-        twfRequire(bufferreaderTryPush(&ls->reader, &held, limit), "reader rejected exact input");
-        twfRequire(lineIsAlive(f.application) && bufferreaderLength(&ls->reader) == limit,
-                   "exact retained limit refused");
-        tunnelDownstreamPayload(f.t, f.carrier, bytes("x", 1, false, 320));
-        twfRequire(! lineIsAlive(f.application), "retained input overflow survived");
-        char expected_limit[64];
-        snprintf(expected_limit, sizeof(expected_limit), "byte_limit=%zu", limit);
-        twfRequire(strstr(admission_log, "byte limit exceeded") != NULL &&
-                       strstr(admission_log, expected_limit) != NULL &&
-                       strstr(admission_log, "incoming_bytes=1") != NULL,
-                   "byte refusal diagnostic lost its actual reason, incoming bytes or applicable limit");
-        memoryFree(data);
+        buffer_budget_t budget;
+        bufferbudgetInit(&budget, (buffer_budget_cost_t) {1, kLinePayloadLimit});
+        twfRequire(lineTryRebindBudget(f.t, f.carrier, false, &budget, SIZE_MAX), "bind carrier budget");
+        tunnelDownstreamPayload(f.t, f.carrier, bytes("\0", 1, false, 320));
+        twfRequire(lineIsAlive(f.application) && tunnelInputBytes(f.t, f.carrier, false) == 1 &&
+                       bufferbudgetGetUsage(&budget).bytes == 1 && ! tunnelInputHeld(f.t, f.carrier, false),
+                   "partial header missed its charge or stalled the next fragment");
+        tunnelDownstreamPayload(f.t, f.carrier, bytes("\1", 1, false, 320));
+        twfRequire(! lineIsAlive(f.application) && f.carrier->aborting && f.application->aborting,
+                   "retained input overflow survived");
+        bufferbudgetAssertEmpty(&budget);
         end();
     }
 }
@@ -1067,8 +1096,8 @@ static void testNestedTcpRetention(void)
         /* A full 2 MiB replay yields before the second record. */
         if (extra)
             twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "could not run the remaining TCP delivery");
-        twfRequire(lineIsAlive(f.application) && f.down_len == 1U + kVlessClientMaxOrderBytes + extra &&
-                       f.down[0] == 'A' && f.down[kVlessClientMaxOrderBytes] == 'r' &&
+        twfRequire(lineIsAlive(f.application) && f.down_len == 1U + (2 * kTunnelPayloadHandoffBytes) + extra &&
+                       f.down[0] == 'A' && f.down[(2 * kTunnelPayloadHandoffBytes)] == 'r' &&
                        (! extra || f.down[f.down_len - 1] == 'x'),
                    "queued body bytes were lost or reordered");
         requireTcpTransparent();
@@ -1113,14 +1142,13 @@ static void testFailuresAndClose(void)
     twfSetCase("parser admission refusal and Finish at real callback boundaries");
     for (unsigned udp = 0; udp < 2; ++udp)
     {
-        if (udp || true)
         {
             begin(udp, "127.0.0.1", 128, 0, false);
-            splice_faults.fail_queue = true;
+            twfRequire(lineTryRebindBudget(f.t, f.carrier, false, NULL, 0), "bind zero carrier ceiling");
             tunnelDownstreamPayload(f.t, f.carrier, bytes("x", 1, true, 320));
-            twfRequire(! lineIsAlive(f.application) && f.application->aborting == ! udp && ! splice_faults.fail_queue &&
-                           strstr(admission_log, "queue admission failed") != NULL,
-                       "parser queue refusal did not close or incorrectly blamed a byte or charge limit");
+            twfRequire(! lineIsAlive(f.application) && f.application->aborting &&
+                           ! lineInputCost(f.carrier, false).charge,
+                       "retained parser charge refusal left flow alive");
             end();
         }
         for (unsigned action = kActionApplicationFinish; action <= kActionTransportFinish; ++action)
@@ -1235,9 +1263,7 @@ static void testPrefixes(void)
                    f.down[0] == 'A' && memcmp(f.down_lengths, expected_lengths, sizeof(expected_lengths)) == 0,
                "empty UDP across resident prefix and pipe changed later frame");
     twfRequire(! WW_HAVE_SPLICE || f.parser_reads + splice_faults.reads == 5, "empty UDP materialized a pipe body");
-    vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-    twfRequire(bufferreaderLength(&ls->reader) == 0 && bufferreaderHeaderLength(&ls->reader) == 0 &&
-                   bufferreaderHeadLength(&ls->reader) == 0 && bufferreaderEntryCount(&ls->reader) == 0,
+    twfRequire(! tunnelInputHasItem(f.t, f.carrier, false) && ! lineInputCost(f.carrier, false).charge,
                "empty UDP prefix retained input");
     end();
     beginWithTimeout(true, "127.0.0.1", 128, 0, false, 0);
@@ -1485,14 +1511,16 @@ static void testQueuedCarrierStartup(void)
     }
 }
 
-static void queueCarrierPressure(tunnel_t *owner, line_t *application, sbuf_t *trigger)
+static input_result_t queueCarrierPressure(tunnel_t *owner, line_t *application, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(application, trigger);
     discard owner;
     discard application;
     for (unsigned i = 0; i < 3 * kTunnelDispatchQuantum; ++i)
         tunnelDownstreamEst(f.t, f.carrier);
     tunnelHoldPressure(f.next, f.carrier, true);
+    return kInputReady;
 }
 
 static void testQueuedCarrierTimer(void)
@@ -1846,7 +1874,7 @@ static void testTimers(void)
 
 static void testNestedClients(void)
 {
-    twfSetCase("nested clients combine a 1 MiB body before Est");
+    twfSetCase("nested clients frame a 1 MiB body in bounded pieces before Est");
     char domain[256];
     memset(domain, 'a', 255);
     domain[255] = 0;
@@ -1868,11 +1896,16 @@ static void testNestedClients(void)
     tunnelUpstreamInit(f.t, f.application);
     uint32_t length = 1024 * 1024;
     uint8_t *data   = memoryAllocate(length);
-    memset(data, 'x', length);
+    for (uint32_t i = 0; i < length; ++i)
+        data[i] = (uint8_t) (i % 251);
+    /* Submit C from inside the first handoff. The inner client's
+     * remaining body must precede that later application write. */
+    f.boundary = 2;
+    f.action   = 5;
     tunnelUpstreamPayload(f.t, f.application, bytes(data, length, false, 320));
-    twfRequire(f.requests == 1 && f.deliveries_up == 0 && ! f.last_splice && f.up_len == length + 556 &&
-                   memcmp(f.up + 556, data, length) == 0,
-               "nested first requests split or truncated body");
+    twfRequire(f.requests == 1 && f.deliveries_up == 2 && ! f.last_splice && f.up_len == length + 556 + 1 &&
+                   memcmp(f.up + 556, data, length) == 0 && f.up[f.up_len - 1] == 'C',
+               "nested first requests lost their header or let a later write pass the split body");
     memoryFree(data);
     sbuf_t *later = bytes("later", 5, true, 320);
     tunnelUpstreamPayload(f.t, f.application, later);
@@ -1962,8 +1995,7 @@ static void testExistingAssociationAfterAdmissionClose(void)
 int main(void)
 {
     logger_t *logger = createNetworkLogger(NULL, false);
-    twfRequire(logger != NULL, "could not create VLESS admission diagnostic logger");
-    loggerSetHandler(logger, captureAdmissionLog);
+    twfRequire(logger != NULL, "could not create VLESS logger");
     testInitAdmission();
     testExistingAssociationAfterAdmissionClose();
     testQueuedCarrierStartup();
@@ -1992,6 +2024,7 @@ int main(void)
     testUdpRetention(true);
     testUdpRetentionRefusal();
     testNestedTcpRetention();
+    testCarrierFinish();
     testLimits(128);
     testLimits(128 * 1024);
     testFailuresAndClose();

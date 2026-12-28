@@ -290,14 +290,15 @@ typedef enum
 
 static drain_case_t scenario;
 static uint32_t     first_size, second_size;
-static void         servicePayload(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t servicePayload(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t        *buf    = inputTake(input);
     const bool     first  = twfTrace(next)->next_payload == 0;
     const uint32_t length = first ? first_size : second_size;
     twfRequire(sbufGetLength(buf) == length && sbufGetRawPtr(buf)[0] == (uint8_t) length &&
                    lineQueuedPayloadCount(line, true) == (size_t) first,
                "service delivery reordered a retained record or released the wrong count");
-    twfNextPayload(next, line, buf);
+    twfRecordNextPayload(next, line, buf);
     if (first && scenario == kCloseDuringPayload)
         tunnelCloseFrom(next, line);
     else if (first && scenario == kReblock)
@@ -305,6 +306,7 @@ static void         servicePayload(tunnel_t *next, line_t *line, sbuf_t *buf)
         setDecodedGate(next, line, true, true);
         tunnelHoldPressure(next, line, true);
     }
+    return kInputReady;
 }
 
 static void caseOrderedDrain(bool parent_loss, drain_case_t mode, uint32_t first, uint32_t second)

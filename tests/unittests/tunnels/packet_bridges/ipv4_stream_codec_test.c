@@ -5,6 +5,7 @@
  * Node delivery admission and lifecycle are covered by the bridge fixtures.
  */
 #include "Ipv4StreamCodec/codec.h"
+#include "fixtures/single_worker.h"
 
 static int  g_failures         = 0;
 static bool g_separate_entries = false;
@@ -38,13 +39,65 @@ static uint32_t buildIpv4(uint8_t *dst, uint16_t total_len, uint8_t proto, uint8
     return total_len;
 }
 
-// Pushes raw bytes into the stream, fragmenting them across pooled buffers of at most chunk bytes so
-// the parser is exercised with both merge-eligible and capacity-limited separate entries.
-static void pushBytes(buffer_stream_t *bs, buffer_pool_t *pool, const uint8_t *data, uint32_t len, uint32_t chunk)
+/* Real normal-line delivery owns all pending fragments. The fixture
+ * captures decoded packets only, so assertions can inspect each output
+ * after a fragment or group of fragments. */
+typedef struct codec_fixture_s
 {
-    uint32_t     off              = 0;
-    const size_t previous_entries = bufferstreamGetEntryCount(bs);
-    size_t       pushed           = 0;
+    tunnel_t      *owner;
+    tunnel_t      *reader;
+    line_t        *line;
+    buffer_queue_t packets;
+} codec_fixture_t;
+
+static void initializeReader(tunnel_t *t, line_t *line)
+{
+    discard t;
+    discard line;
+}
+
+static input_result_t decode(tunnel_t *t, line_t *line, input_t *input)
+{
+    codec_fixture_t *fixture = *(codec_fixture_t **) tunnelGetState(t);
+    twfRequire(fixture->line == line, "codec delivery changed lines");
+    stream_input_t *stream = inputStream(input);
+    twfRequire(stream != NULL, "decoder did not receive a stream view");
+    if (! g_separate_entries)
+        streamDiscardEmpty(stream);
+
+    sbuf_t *packet;
+    while ((packet = ipv4streamReadPacket(stream)))
+        bufferqueuePushBack(&fixture->packets, packet);
+    return kInputReady;
+}
+
+static void resetReader(codec_fixture_t *f)
+{
+    if (f->line)
+    {
+        twfRequire(! bufferqueueGetEntryCount(&f->packets), "fixture left decoded packets unread");
+        tunnelCloseFrom(f->owner, f->line);
+        twfReleaseObservedLine(f->line);
+    }
+    f->line = twfObservedLine(f->owner);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->line), IP_PROTO_TCP);
+    tunnelNextUpstreamInit(f->owner, f->line);
+}
+
+static bool nextPacket(codec_fixture_t *f, sbuf_t **out)
+{
+    *out = bufferqueuePopFront(&f->packets);
+    return *out != NULL;
+}
+
+static size_t unreadBytes(codec_fixture_t *f)
+{
+    return tunnelInputBytes(f->reader, f->line, true);
+}
+
+static void pushBytes(codec_fixture_t *bs, buffer_pool_t *pool, const uint8_t *data, uint32_t len, uint32_t chunk)
+{
+    uint32_t off = 0;
     if (chunk == 0)
     {
         chunk = len;
@@ -70,25 +123,18 @@ static void pushBytes(buffer_stream_t *bs, buffer_pool_t *pool, const uint8_t *d
         }
         sbufSetLength(b, n);
         memoryCopy(sbufGetMutablePtr(b), data + off, n);
-        bufferstreamPush(bs, b);
+        tunnelNextUpstreamPayload(bs->owner, bs->line, b);
+        twfRequire(lineCanStartWork(bs->line, bs->reader), "decoder aborted on valid fixture geometry");
         off += n;
-        ++pushed;
-    }
-    /* Reads may combine storage and leave a residual tail with spare capacity.
-     * Starting empty proves the separate-entry geometry without constraining reads. */
-    if (g_separate_entries && previous_entries == 0)
-    {
-        require(bufferstreamGetEntryCount(bs) == previous_entries + pushed,
-                "fragment fixture did not retain each separate entry");
     }
 }
 
 // Extracts every packet currently available, recycling each one and returning how many were read.
-static int drainCount(buffer_stream_t *bs, buffer_pool_t *pool)
+static int drainCount(codec_fixture_t *bs, buffer_pool_t *pool)
 {
     int     n = 0;
     sbuf_t *p = NULL;
-    while (ipv4streamTryReadPacket(bs, &p))
+    while (nextPacket(bs, &p))
     {
         require(p != NULL, "drain: extractor returned true with NULL packet");
         n++;
@@ -97,7 +143,7 @@ static int drainCount(buffer_stream_t *bs, buffer_pool_t *pool)
     return n;
 }
 
-static void testSinglePacket(buffer_stream_t *bs, buffer_pool_t *pool)
+static void testSinglePacket(codec_fixture_t *bs, buffer_pool_t *pool)
 {
     uint8_t  raw[64];
     uint32_t len = buildIpv4(raw, 40, IP_PROTO_TCP, 0xAB);
@@ -105,7 +151,7 @@ static void testSinglePacket(buffer_stream_t *bs, buffer_pool_t *pool)
     pushBytes(bs, pool, raw, len, 0);
 
     sbuf_t *p = NULL;
-    require(ipv4streamTryReadPacket(bs, &p), "single: expected a packet");
+    require(nextPacket(bs, &p), "single: expected a packet");
     require(p != NULL && sbufGetLength(p) == 40, "single: wrong extracted length");
     if (p != NULL)
     {
@@ -113,11 +159,11 @@ static void testSinglePacket(buffer_stream_t *bs, buffer_pool_t *pool)
         require(d[IP_HLEN] == 0xAB && d[39] == 0xAB, "single: payload mismatch");
         bufferpoolReuseBuffer(pool, p);
     }
-    require(! ipv4streamTryReadPacket(bs, &p), "single: stream should be empty now");
-    require(bufferstreamGetLength(bs) == 0, "single: leftover bytes");
+    require(! nextPacket(bs, &p), "single: stream should be empty now");
+    require(unreadBytes(bs) == 0, "single: leftover bytes");
 }
 
-static void testTwoConcatenated(buffer_stream_t *bs, buffer_pool_t *pool)
+static void testTwoConcatenated(codec_fixture_t *bs, buffer_pool_t *pool)
 {
     uint8_t  raw[200];
     uint32_t a = buildIpv4(raw, 40, IP_PROTO_UDP, 0x11);
@@ -126,20 +172,20 @@ static void testTwoConcatenated(buffer_stream_t *bs, buffer_pool_t *pool)
     pushBytes(bs, pool, raw, a + b, 16); // small fragments
 
     sbuf_t *p = NULL;
-    require(ipv4streamTryReadPacket(bs, &p), "concat: expected first packet");
+    require(nextPacket(bs, &p), "concat: expected first packet");
     require(p != NULL && sbufGetLength(p) == 40, "concat: first length wrong");
     if (p)
         bufferpoolReuseBuffer(pool, p);
 
-    require(ipv4streamTryReadPacket(bs, &p), "concat: expected second packet");
+    require(nextPacket(bs, &p), "concat: expected second packet");
     require(p != NULL && sbufGetLength(p) == 75, "concat: second length wrong");
     if (p)
         bufferpoolReuseBuffer(pool, p);
 
-    require(! ipv4streamTryReadPacket(bs, &p), "concat: stream should be empty");
+    require(! nextPacket(bs, &p), "concat: stream should be empty");
 }
 
-static void testSplitPacket(buffer_stream_t *bs, buffer_pool_t *pool)
+static void testSplitPacket(codec_fixture_t *bs, buffer_pool_t *pool)
 {
     uint8_t  raw[128];
     uint32_t len = buildIpv4(raw, 100, IP_PROTO_TCP, 0x5A);
@@ -147,21 +193,21 @@ static void testSplitPacket(buffer_stream_t *bs, buffer_pool_t *pool)
     // First only part of the header.
     pushBytes(bs, pool, raw, 8, 0);
     sbuf_t *p = NULL;
-    require(! ipv4streamTryReadPacket(bs, &p), "split: should wait for full header");
+    require(! nextPacket(bs, &p), "split: should wait for full header");
 
     // Rest of the header + part of the body.
     pushBytes(bs, pool, raw + 8, 50, 0);
-    require(! ipv4streamTryReadPacket(bs, &p), "split: should wait for full body");
+    require(! nextPacket(bs, &p), "split: should wait for full body");
 
     // Remainder.
     pushBytes(bs, pool, raw + 58, len - 58, 0);
-    require(ipv4streamTryReadPacket(bs, &p), "split: expected packet once complete");
+    require(nextPacket(bs, &p), "split: expected packet once complete");
     require(p != NULL && sbufGetLength(p) == 100, "split: wrong length");
     if (p)
         bufferpoolReuseBuffer(pool, p);
 }
 
-static void testGarbagePrefixRecovers(buffer_stream_t *bs, buffer_pool_t *pool)
+static void testGarbagePrefixRecovers(codec_fixture_t *bs, buffer_pool_t *pool)
 {
     // A run of bytes that can never begin a valid IPv4 packet (version nibble 0), followed by a real
     // packet. The parser must drop the garbage and recover the valid packet intact.
@@ -173,7 +219,7 @@ static void testGarbagePrefixRecovers(buffer_stream_t *bs, buffer_pool_t *pool)
 
     sbuf_t *p   = NULL;
     bool    got = false;
-    while (ipv4streamTryReadPacket(bs, &p))
+    while (nextPacket(bs, &p))
     {
         require(p != NULL, "garbage-prefix: NULL packet");
         if (p != NULL && sbufGetLength(p) == 60)
@@ -188,14 +234,14 @@ static void testGarbagePrefixRecovers(buffer_stream_t *bs, buffer_pool_t *pool)
             bufferpoolReuseBuffer(pool, p);
     }
     require(got, "garbage-prefix: valid packet was not recovered after garbage");
-    require(bufferstreamGetLength(bs) < (size_t) IP_HLEN, "garbage-prefix: parser did not drain");
+    require(unreadBytes(bs) < (size_t) IP_HLEN, "garbage-prefix: parser did not drain");
 }
 
 // Feeds adversarial patterns and asserts the parser always terminates, never returns a bogus
 // success, and makes forward progress (drains to less than a header, or extracts something). If any
 // pattern caused an unbounded loop the test process would hang; if it read out of bounds the
-// buffer_stream debug asserts / sanitizers would trip.
-static void testAdversarialNoCrash(buffer_stream_t *bs, buffer_pool_t *pool)
+// WW stream debug assertions / sanitizers would trip.
+static void testAdversarialNoCrash(codec_fixture_t *bs, buffer_pool_t *pool)
 {
     uint8_t garbage[1024];
 
@@ -203,28 +249,28 @@ static void testAdversarialNoCrash(buffer_stream_t *bs, buffer_pool_t *pool)
     memorySet(garbage, 0x40, sizeof(garbage));
     pushBytes(bs, pool, garbage, sizeof(garbage), 64);
     drainCount(bs, pool);
-    require(bufferstreamGetLength(bs) < (size_t) IP_HLEN, "adversarial 0x40: did not drain");
+    require(unreadBytes(bs) < (size_t) IP_HLEN, "adversarial 0x40: did not drain");
 
     // Pattern 2: all 0xFF -> version 15, non-IPv4 everywhere.
     memorySet(garbage, 0xFF, sizeof(garbage));
     pushBytes(bs, pool, garbage, sizeof(garbage), 7);
     drainCount(bs, pool);
-    require(bufferstreamGetLength(bs) < (size_t) IP_HLEN, "adversarial 0xFF: did not drain");
+    require(unreadBytes(bs) < (size_t) IP_HLEN, "adversarial 0xFF: did not drain");
 
     // Pattern 3: all 0x60 -> version 6 (IPv6), must be dropped entirely.
     memorySet(garbage, 0x60, sizeof(garbage));
     pushBytes(bs, pool, garbage, sizeof(garbage), 100);
     drainCount(bs, pool);
-    require(bufferstreamGetLength(bs) < (size_t) IP_HLEN, "adversarial 0x60 (ipv6): did not drain");
+    require(unreadBytes(bs) < (size_t) IP_HLEN, "adversarial 0x60 (ipv6): did not drain");
 
     // Drain whatever residue is left so the stream is clean for the next test.
-    bufferstreamEmpty(bs);
+    resetReader(bs);
 }
 
 // The documented worst case: a head that *looks* like a valid IPv4 packet but is really garbage. The
 // parser must trust the size field (waiting, then forwarding a garbage-sized packet) without ever
 // crashing, and must resync afterwards.
-static void testLooksValidWorstCase(buffer_stream_t *bs, buffer_pool_t *pool)
+static void testLooksValidWorstCase(codec_fixture_t *bs, buffer_pool_t *pool)
 {
     enum
     {
@@ -238,19 +284,19 @@ static void testLooksValidWorstCase(buffer_stream_t *bs, buffer_pool_t *pool)
     // Only the 20-byte header is present: parser must wait, not crash, not extract.
     pushBytes(bs, pool, head, IP_HLEN, 0);
     sbuf_t *p = NULL;
-    require(! ipv4streamTryReadPacket(bs, &p), "worst-case: must wait for claimed size");
-    require(bufferstreamGetLength(bs) == (size_t) IP_HLEN, "worst-case: must keep buffered head");
+    require(! nextPacket(bs, &p), "worst-case: must wait for claimed size");
+    require(unreadBytes(bs) == (size_t) IP_HLEN, "worst-case: must keep buffered head");
 
     // Provide the remaining claimed bytes: the parser forwards the garbage-sized packet (size 1000)
     // exactly as the size field demanded. This is acceptable per the contract.
     uint8_t filler[kWorstCasePacketLength - IP_HLEN];
     memorySet(filler, 0x99, sizeof(filler));
     pushBytes(bs, pool, filler, sizeof(filler), 128);
-    require(ipv4streamTryReadPacket(bs, &p), "worst-case: should forward the sized packet");
+    require(nextPacket(bs, &p), "worst-case: should forward the sized packet");
     require(p != NULL && sbufGetLength(p) == kWorstCasePacketLength, "worst-case: forwarded wrong size");
     if (p)
         bufferpoolReuseBuffer(pool, p);
-    require(bufferstreamGetLength(bs) == 0, "worst-case: stream should be drained");
+    require(unreadBytes(bs) == 0, "worst-case: stream should be drained");
 }
 
 // Bounded pseudo-random fuzz: many rounds of random bytes (in random fragment sizes). Each round
@@ -261,7 +307,7 @@ static void testLooksValidWorstCase(buffer_stream_t *bs, buffer_pool_t *pool)
 // "valid-looking but waiting" head is completed and consumed inside the gap, after which every head
 // is 0x00 (structurally invalid) so the parser resynchronizes onto the sentinel. This deterministically
 // proves recovery: no random prefix can permanently desynchronize the extractor.
-static void testFuzzRecovers(buffer_stream_t *bs, buffer_pool_t *pool)
+static void testFuzzRecovers(codec_fixture_t *bs, buffer_pool_t *pool)
 {
     uint32_t seed = 0xC0FFEEu;
     for (int round = 0; round < 100; ++round)
@@ -278,7 +324,7 @@ static void testFuzzRecovers(buffer_stream_t *bs, buffer_pool_t *pool)
 
         sbuf_t *p     = NULL;
         int     guard = 0;
-        while (ipv4streamTryReadPacket(bs, &p)) // must always terminate
+        while (nextPacket(bs, &p)) // must always terminate
         {
             require(p != NULL, "fuzz: success with NULL packet");
             if (p)
@@ -296,7 +342,7 @@ static void testFuzzRecovers(buffer_stream_t *bs, buffer_pool_t *pool)
         pushBytes(bs, pool, pkt, plen, 9);
 
         bool got = false;
-        while (ipv4streamTryReadPacket(bs, &p))
+        while (nextPacket(bs, &p))
         {
             if (p != NULL && sbufGetLength(p) == 64)
             {
@@ -310,7 +356,7 @@ static void testFuzzRecovers(buffer_stream_t *bs, buffer_pool_t *pool)
                 bufferpoolReuseBuffer(pool, p);
         }
         require(got, "fuzz: sentinel packet not recovered after garbage and clean gap");
-        bufferstreamEmpty(bs);
+        resetReader(bs);
     }
 }
 
@@ -355,7 +401,7 @@ static void testIsForwardable(buffer_pool_t *pool, bool (*is_forwardable)(const 
     bufferpoolReuseBuffer(pool, big);
 }
 
-static void testFrameBoundaries(buffer_stream_t *bs, buffer_pool_t *pool)
+static void testFrameBoundaries(codec_fixture_t *bs, buffer_pool_t *pool)
 {
     const uint16_t lengths[] = {IP_HLEN, 60, kMaxAllowedPacketLength};
     uint8_t        raw[kMaxAllowedPacketLength + 1];
@@ -367,10 +413,10 @@ static void testFrameBoundaries(buffer_stream_t *bs, buffer_pool_t *pool)
             raw[0] = 0x4F; /* Maximum IPv4 options header, without a body. */
         pushBytes(bs, pool, raw, len - 1, 7);
         sbuf_t *packet = NULL;
-        require(! ipv4streamTryReadPacket(bs, &packet), "boundary: incomplete packet must wait");
+        require(! nextPacket(bs, &packet), "boundary: incomplete packet must wait");
         require(packet == NULL, "boundary: waiting returned a buffer");
         pushBytes(bs, pool, raw + len - 1, 1, 1);
-        require(ipv4streamTryReadPacket(bs, &packet), "boundary: complete packet was rejected");
+        require(nextPacket(bs, &packet), "boundary: complete packet was rejected");
         if (packet != NULL)
         {
             require(sbufGetLength(packet) == len && memoryEqual(sbufGetRawPtr(packet), raw, len),
@@ -378,18 +424,18 @@ static void testFrameBoundaries(buffer_stream_t *bs, buffer_pool_t *pool)
             require(ipv4streamIsForwardablePacket(packet), "boundary: complete packet not forwardable");
             bufferpoolReuseBuffer(pool, packet);
         }
-        require(bufferstreamGetLength(bs) == 0, "boundary: unexpected remainder");
+        require(unreadBytes(bs) == 0, "boundary: unexpected remainder");
     }
 
     buildIpv4(raw, sizeof(raw), 253, 0);
     pushBytes(bs, pool, raw, sizeof(raw), 19);
     sbuf_t *packet = NULL;
-    require(! ipv4streamTryReadPacket(bs, &packet), "boundary: oversized frame was accepted");
-    require(bufferstreamGetLength(bs) < IP_HLEN, "boundary: oversized header did not resynchronize");
-    bufferstreamEmpty(bs);
+    require(! nextPacket(bs, &packet), "boundary: oversized frame was accepted");
+    require(unreadBytes(bs) < IP_HLEN, "boundary: oversized header did not resynchronize");
+    resetReader(bs);
 }
 
-static void testResyncWindowBoundaries(buffer_stream_t *bs, buffer_pool_t *pool)
+static void testResyncWindowBoundaries(codec_fixture_t *bs, buffer_pool_t *pool)
 {
     const uint32_t offsets[] = {235, 236, 237, 255, 256, 257};
     uint8_t        raw[320];
@@ -400,17 +446,17 @@ static void testResyncWindowBoundaries(buffer_stream_t *bs, buffer_pool_t *pool)
         buildIpv4(raw + offset, 40, 253, 0xA5);
         pushBytes(bs, pool, raw, offset + IP_HLEN - 1, 11);
         sbuf_t *packet = NULL;
-        require(! ipv4streamTryReadPacket(bs, &packet), "window: partial candidate must wait");
-        require(bufferstreamGetLength(bs) == IP_HLEN - 1, "window: incomplete header was discarded");
+        require(! nextPacket(bs, &packet), "window: partial candidate must wait");
+        require(unreadBytes(bs) == IP_HLEN - 1, "window: incomplete header was discarded");
         pushBytes(bs, pool, raw + offset + IP_HLEN - 1, 40 - IP_HLEN + 1, 3);
-        require(ipv4streamTryReadPacket(bs, &packet), "window: candidate was not recovered");
+        require(nextPacket(bs, &packet), "window: candidate was not recovered");
         if (packet != NULL)
         {
             require(sbufGetLength(packet) == 40 && memoryEqual(sbufGetRawPtr(packet), raw + offset, 40),
                     "window: recovered bytes differ");
             bufferpoolReuseBuffer(pool, packet);
         }
-        require(bufferstreamGetLength(bs) == 0, "window: unexpected remainder");
+        require(unreadBytes(bs) == 0, "window: unexpected remainder");
     }
 }
 
@@ -564,13 +610,20 @@ static void testValidationModes(buffer_pool_t *pool)
 int main(void)
 {
     testCaseSet("ipv4_stream_codec_test");
-    master_pool_t *mp_large  = masterpoolCreateWithCapacity(64);
-    master_pool_t *mp_small  = masterpoolCreateWithCapacity(64);
-    master_pool_t *mp_medium = masterpoolCreateWithCapacity(64);
-    buffer_pool_t *pool      = bufferpoolCreate(
-        mp_large, mp_medium, mp_small, 64, 8192, MEDIUM_BUFFER_SIZE_RAM_HIGH, SMALL_BUFFER_SIZE, 8192, 8192);
-
-    buffer_stream_t bs = bufferstreamCreate(pool, 0);
+    twfRuntimeSetup();
+    buffer_pool_t  *pool = getCurrentWorkerBufferPool();
+    codec_fixture_t bs   = {.owner  = tunnelCreate(NULL, 0, 0),
+                            .reader = tunnelCreate(NULL, sizeof(codec_fixture_t *), 0)};
+    twfRequire(bs.owner && bs.reader, "codec fixture allocation");
+    bufferqueueInitEmpty(&bs.packets);
+    bs.reader->fnInitU                              = initializeReader;
+    bs.reader->fnPayloadU                           = decode;
+    bs.reader->required_input_upstream              = kMaxAllowedPacketLength;
+    *(codec_fixture_t **) tunnelGetState(bs.reader) = &bs;
+    tunnelBind(bs.owner, bs.reader);
+    tunnel_t       *path[] = {bs.owner, bs.reader};
+    tunnel_chain_t *chain  = twfChainCreate(path, 2, false);
+    resetReader(&bs);
 
     for (unsigned layout = 0; layout < 2; ++layout)
     {
@@ -584,13 +637,19 @@ int main(void)
         testFuzzRecovers(&bs, pool);
         testFrameBoundaries(&bs, pool);
         testResyncWindowBoundaries(&bs, pool);
-        bufferstreamEmpty(&bs);
+        resetReader(&bs);
     }
     testCaseSet("shared outgoing IPv4 framing");
     testIsForwardable(pool, ipv4streamIsForwardablePacket);
     testValidationModes(pool);
 
-    bufferstreamDestroy(&bs);
+    tunnelCloseFrom(bs.owner, bs.line);
+    twfReleaseObservedLine(bs.line);
+    bufferqueueDestroy(&bs.packets);
+    twfChainDestroy(chain);
+    tunnelDestroy(bs.owner);
+    tunnelDestroy(bs.reader);
+    twfRuntimeTeardown();
 
     if (g_failures == 0)
     {

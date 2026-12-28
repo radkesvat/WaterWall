@@ -3,20 +3,25 @@
 
 /* Never consume a byte of TCP body or
  * the first UDP frame as response metadata, including coalesced pipe input. */
-vless_header_result_t vlessclientReadResponse(vlessclient_lstate_t *ls)
+vless_header_result_t vlessclientReadResponse(vlessclient_lstate_t *ls, stream_input_t *stream)
 {
-    if (! bufferreaderGather(&ls->reader, kVlessResponseLen))
+    const size_t available = streamAvailable(stream);
+    if (available < kVlessResponseLen)
         return kVlessHeaderIncomplete;
-    if (UNLIKELY(ls->header[0] != kVlessVersion))
+    const uint8_t *header = streamPeek(stream, kVlessResponseLen);
+    if (! header)
+        return kVlessHeaderInvalid;
+    if (UNLIKELY(header[0] != kVlessVersion))
     {
-        LOGE("VlessClient: invalid response header version=%u", (unsigned) ls->header[0]);
+        LOGE("VlessClient: invalid response header version=%u", (unsigned) header[0]);
         return kVlessHeaderInvalid;
     }
-    if (! bufferreaderGather(&ls->reader, kVlessResponseLen + ls->header[1]))
+    const size_t length = kVlessResponseLen + header[1];
+    if (available < length)
         return kVlessHeaderIncomplete;
-    if (ls->header[1] != 0)
-        LOGW("VlessClient: accepting response header with non-empty addons (len=%u)", (unsigned) ls->header[1]);
-    bufferreaderConsumeHeader(&ls->reader);
+    if (header[1])
+        LOGW("VlessClient: accepting response header with non-empty addons (len=%u)", (unsigned) header[1]);
+    streamConsume(stream, length);
     ls->response_complete = true;
     return kVlessHeaderReady;
 }

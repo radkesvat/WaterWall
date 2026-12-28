@@ -82,6 +82,10 @@ static void fixtureSetup(muxserver_vless_fixture_t *fixture)
     fixture->vless->onLineCleanup = vlessserverCleanup;
     fixture->vless->fnPayloadU = vlessserverTunnelUpstreamPayload;
     fixture->vless->fnFinishU     = vlessserverTunnelUpstreamFinish;
+    fixture->vless->fnFinishD               = vlessserverTunnelDownstreamFinish;
+    fixture->vless->onRetryUpstream         = vlessserverFallbackTask;
+    fixture->vless->onProtocolProgress      = vlessserverProgress;
+    fixture->vless->required_input_upstream = kVlessMaxRequestLen;
 
     fixture->fallback.node = fixture->vless;
     fallbackFinishCreateBranch(&fixture->fallback);
@@ -91,7 +95,6 @@ static void fixtureSetup(muxserver_vless_fixture_t *fixture)
     vless_ts->fallback_tunnel                        = fixture->fallback.fallback;
     vless_ts->fallback_replay_config.delay_ms        = 7;
     vless_ts->fallback_replay_config.jitter_ms       = 0;
-    vless_ts->fallback_replay_config.max_batch_bytes = kVlessServerMaxPendingBytes;
 
     fallbackFinishResetScheduledTask();
     fixture->chain = twfChainCreate(

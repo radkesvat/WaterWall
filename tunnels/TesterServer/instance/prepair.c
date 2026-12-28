@@ -11,9 +11,7 @@ static void testerserverPreparePacketWorker(void *worker, void *arg1, void *arg2
     line_t                *line  = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), owner->wid);
     testerserver_lstate_t *ls    = lineGetState(line, t);
 
-    // Another packet head may already have delivered Init through a Bridge.
-    if (ls->read_stream.pool == NULL)
-        testerserverLinestateInitialize(ls, lineGetBufferPool(line));
+    testerserverPreparePacketLine(ls);
 }
 
 void testerserverTunnelOnPrepair(tunnel_t *t)

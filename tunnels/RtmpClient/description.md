@@ -70,7 +70,9 @@ values. Configure authentication separately when the deployment requires it.
 
 The sender reserves 8,192 bytes of the window for control traffic. A larger window can improve throughput
 on high-latency links by letting the sender transmit more data while acknowledgements travel back.
-It also raises the amount this node can queue per connection when the application is slow.
+It also raises the amount of decoded data this node can retain per
+connection when the application is slow. Unread application and carrier
+input share WaterWall's normal line budget.
 
 ## Usage and troubleshooting
 

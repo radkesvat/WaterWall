@@ -7,6 +7,7 @@ static void configureTunnelCallbacks(tunnel_t *t)
     t->fnInitU    = &realityserverTunnelUpstreamInit;
     t->fnFinishU  = &realityserverTunnelUpstreamFinish;
     t->fnPayloadU = &realityserverTunnelUpstreamPayload;
+    t->required_input_upstream = kRealityServerTlsHeaderSize + kRealityV2MaxTlsRecordBody;
     t->fnEstD     = &realityserverTunnelDownstreamEst;
     t->fnFinishD  = &realityserverTunnelDownstreamFinish;
     t->fnPayloadD = &realityserverTunnelDownstreamPayload;
@@ -123,5 +124,6 @@ tunnel_t *realityserverTunnelCreate(node_t *node)
 
     ts->workers_count = getWorkersCount();
     ts->workers       = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
+    t->separate_branch_lines = true;
     return t;
 }

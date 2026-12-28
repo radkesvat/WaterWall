@@ -236,8 +236,9 @@ static void prevDownstreamEst(tunnel_t *t, line_t *l)
     ++fixture->est_calls;
 }
 
-static void prevDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t prevDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t         *buf        = inputTake(input);
     test_fixture_t *fixture    = *(test_fixture_t **) tunnelGetState(t);
     unsigned        i          = fixture->payload_calls++;
     fixture->last_payload_line = l;
@@ -261,6 +262,7 @@ static void prevDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                    "burst lost the original line, order or datagram boundary");
     }
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static udpconnector_worker_t *fixtureWorker(test_fixture_t *f)

@@ -2,7 +2,6 @@
 
 sbuf_t *hpcBuffer(line_t *l, size_t n)
 {
-    assert(n <= kHpcDeliveryLimit);
     buffer_pool_t *pool = lineGetBufferPool(l);
     return bufferpoolGetBestFit(pool, n, bufferpoolGetLargeBufferPadding(pool));
 }

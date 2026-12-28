@@ -708,7 +708,9 @@ first payload -> buffer/sniff -> ordered rules -> branch Init -> replay
 
 Input submitted during branch `Init` or replay waits in this line's queue
 until Router finishes submitting the initial batch.
-The first complete delivery can exceed the sniff window.
+The first complete delivery can exceed the sniff window. The line's shared input budget
+covers an incomplete stream prefix and any gathering. Replay sends
+up to 1 MiB at a time.
 
 When the incoming
 offer allows UDP, Router keeps each delivery, including empty ones, in a FIFO

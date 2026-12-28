@@ -21,21 +21,24 @@ static unsigned int forwarded_downstream;
 static line_t      *forwarded_line;
 static sbuf_t      *forwarded_buffer;
 
-
-static void recordUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t recordUpstream(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     ++forwarded_upstream;
     forwarded_line   = l;
     forwarded_buffer = buf;
+    return kInputReady;
 }
 
-static void recordDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t recordDownstream(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     ++forwarded_downstream;
     forwarded_line   = l;
     forwarded_buffer = buf;
+    return kInputReady;
 }
 
 static tunnel_t *createConfiguredTunnel(int chance, bool only120, node_t *node)

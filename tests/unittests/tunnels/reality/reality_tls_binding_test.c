@@ -906,30 +906,12 @@ static void testTls12RecordTrackerFailures(void)
     realityserverTls12RecordTrackerDestroy(&tracker);
 }
 
-static sbuf_t *createPooledBuffer(buffer_pool_t *pool, const uint8_t *data, size_t len)
-{
-    sbuf_t *buf = bufferpoolGetSmallBuffer(pool);
-    require(len <= sbufGetWritableCapacity(buf), "partial-state test buffer is too large");
-    sbufSetLength(buf, (uint32_t) len);
-    memoryCopy(sbufGetMutablePtr(buf), data, len);
-    return buf;
-}
-
 static void testLinestateDestroyClearsPartialTlsState(void)
 {
-    master_pool_t *large_master  = masterpoolCreateWithCapacity(8);
-    master_pool_t *small_master  = masterpoolCreateWithCapacity(8);
-    master_pool_t *medium_master = masterpoolCreateWithCapacity(8);
-    master_pool_t *splice_master = masterpoolCreateWithCapacity(8);
-    buffer_pool_t *pool          = bufferpoolCreate(
-        large_master, medium_master, small_master, 8, 8192, MEDIUM_BUFFER_SIZE_RAM_HIGH, 1024, 8192, 8192);
     uint32_t                aligned_size = tunnelGetCorrectAlignedLineStateSize(sizeof(realityserver_lstate_t));
     realityserver_lstate_t *ls           = memoryAllocateCacheAlignedZero(aligned_size);
     require(ls != NULL, "failed to allocate aligned RealityServer line state");
-    realityserverLinestateInitialize(ls, pool);
-
-    const uint8_t queued_upstream[] = {0x16, 0x03, 0x03, 0x00, 0x20, 0xaa};
-    bufferstreamPush(&ls->read_stream, createPooledBuffer(pool, queued_upstream, sizeof(queued_upstream)));
+    realityserverLinestateInitialize(ls);
 
     uint8_t body[128];
     uint8_t handshake[160];
@@ -962,8 +944,7 @@ static void testLinestateDestroyClearsPartialTlsState(void)
     require(realityserverTls12RecordTrackerFeed(&ls->client_record_tracker, record, 3) &&
                 realityserverTls12RecordTrackerFeed(&ls->server_record_tracker, record, 2),
             "partial TLS record-header accumulation failed");
-    require(ls->client_record_tracker.record_header_length == 3 &&
-                ls->server_record_tracker.record_header_length == 2 && bufferstreamGetLength(&ls->read_stream) != 0,
+    require(ls->client_record_tracker.record_header_length == 3 && ls->server_record_tracker.record_header_length == 2,
             "line state did not retain all intended partial parser/tracker data");
     memorySet(ls->session_id, 0xa7, sizeof(ls->session_id));
     memorySet(ls->c2s_key, 0xb8, sizeof(ls->c2s_key));
@@ -976,15 +957,6 @@ static void testLinestateDestroyClearsPartialTlsState(void)
     }
 
     memoryFreeAligned(ls);
-    bufferpoolDestroy(pool);
-    masterpoolMakeEmpty(large_master);
-    masterpoolMakeEmpty(small_master);
-    masterpoolMakeEmpty(medium_master);
-    masterpoolMakeEmpty(splice_master);
-    masterpoolDestroy(large_master);
-    masterpoolDestroy(small_master);
-    masterpoolDestroy(medium_master);
-    masterpoolDestroy(splice_master);
 }
 
 int main(void)

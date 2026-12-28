@@ -68,20 +68,15 @@ enum tlsserver_handshake_result_e tlsserverPerformHandshake(tunnel_t *t, line_t 
     {
         ls->tls_committed = true;
         /* HelloRetryRequest also commits the route. It does not admit a service. */
-        bufferstreamEmpty(&ls->fallback_probe);
+        if (ts->fallback_tunnel && ts->expected_sni)
+        {
+            stream_input_t *stream = inputStream(tunnelInput(t, l, true));
+            streamConsume(stream, streamAvailable(stream));
+        }
     }
 
     if (failed && ! ls->tls_committed && ts->fallback_tunnel != NULL)
     {
-        if (! ls->fallback_probe_tls_like && bufferstreamIsEmpty(&ls->fallback_probe))
-        {
-            if (ls->verbose)
-            {
-                LOGD("TlsServer: OpenSSL rejected non-TLS bytes before ServerHello; switching to fallback");
-            }
-            return kTlsServerHandshakeFallback;
-        }
-
         LOGW("TlsServer: OpenSSL rejected TLS-looking bytes before ServerHello; closing connection");
         discard tlsserverFlushSslOutput(t, l, ls, false);
         return kTlsServerHandshakeFatal;

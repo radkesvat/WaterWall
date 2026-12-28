@@ -61,7 +61,6 @@ typedef struct socks5client_lstate_s
     line_t           *control_line;
     line_t           *udp_line;
     address_context_t target_addr;
-    buffer_stream_t   in_stream;
     // UDP uses configurable burst thresholds and two independent transports.
     wloop_deferred_t         wake;
     buffer_budget_t          pending_budget;
@@ -78,7 +77,6 @@ enum
     kSocks5ClientMaxPendingUpBytes   = 2U * 1024U * 1024U,
     kSocks5ClientMaxPendingCharge    = 8U * 1024U * 1024U,
     kSocks5ClientUdpStartupCharge    = 1024U * 1024U,
-    kSocks5ClientMaxHandshakeBytes   = 4096,
     kSocks5ClientUdpHeaderMaxLen     = 3 + kSocksAddressMaxEncoded
 };
 
@@ -89,8 +87,9 @@ WW_EXPORT api_result_t socks5clientTunnelApi(tunnel_t *instance, sbuf_t *message
 bool socks5clientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void socks5clientTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void socks5clientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t socks5clientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
+void           socks5clientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void socks5clientTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void socks5clientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t socks5clientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 bool socks5clientDomainResolverPrepare(tunnel_t *resolver, tunnel_t *client, line_t *l, void *user_lstate);

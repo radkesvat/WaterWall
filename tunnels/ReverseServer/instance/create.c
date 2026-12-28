@@ -70,6 +70,7 @@ tunnel_t *reverseserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->separate_input_lines = true;
     tunnel_t *pipe_tunnel = pipetunnelCreate(t);
     if (! pipe_tunnel)
     {

@@ -16,7 +16,6 @@ enum
     kSpeedTestClientDefaultUdpPayloadSize  = 3800U,
     kSpeedTestClientDefaultUdpBandwidthBps = 10U * 1000U * 1000U,
     kSpeedTestClientMaxPayloadSize         = 16U * 1024U * 1024U,
-    kSpeedTestClientMaxRetainedCharge      = 2U * (kSpeedTestClientMaxPayloadSize + kSpeedTestClientFrameHeaderSize),
     kSpeedTestClientMaxUdpPayloadSize      = 65000U - kSpeedTestClientFrameHeaderSize,
     kSpeedTestClientMaxBurstFrames         = 32,
     kSpeedTestClientUdpFinalRepeats        = 3
@@ -107,7 +106,7 @@ typedef struct speedtestclient_tstate_s
 
 typedef struct speedtestclient_lstate_s
 {
-    splice_stream_t        *recv_stream;
+    speedtest_receive_t     receive;
     speedtest_data_t        data;
     uint32_t                stream_id;
     uint32_t                expected_reports;
@@ -153,11 +152,11 @@ void speedtestclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycl
 
 void speedtestclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void speedtestclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void speedtestclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t speedtestclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void speedtestclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void speedtestclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void speedtestclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t speedtestclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void speedtestclientOnProduce(tunnel_t *t, line_t *l);
 void speedtestclientProgress(tunnel_t *t, line_t *l);
 
@@ -179,6 +178,6 @@ void    speedtestclientWatchdogTask(tunnel_t *t, line_t *l);
 /* Both helpers return false after a refusal has closed the owned line. */
 bool    speedtestclientScheduleSend(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls);
 bool    speedtestclientScheduleReport(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls);
-void    speedtestclientProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf);
+void    speedtestclientProcessIncoming(tunnel_t *t, line_t *l, input_t *input);
 void    speedtestclientFailLine(tunnel_t *t, line_t *l, const char *reason);
 void    speedtestclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);

@@ -52,14 +52,16 @@ static void onEst(tunnel_t *t, line_t *l)
     if (f.nested_est)
         tunnelUpstreamPayload(f.server, l, payload("C"));
 }
-static void onReply(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t onReply(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     twfRequire(sbufGetLength(buf) == 5 && memcmp(sbufGetRawPtr(buf), "FISH!", 5) == 0, "probe reply changed");
     ++f.replies;
     lineReuseBuffer(l, buf);
     if (f.nested_reply)
         tunnelUpstreamPayload(f.server, l, payload("B"));
+    return kInputReady;
 }
 static void onInit(tunnel_t *t, line_t *l)
 {
@@ -92,8 +94,9 @@ static void onInit(tunnel_t *t, line_t *l)
     tunnelPrevDownstreamEst(t, l);
     twfRequire(f.ests == 0, "Est interrupted Init");
 }
-static void onBody(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t onBody(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     size_t  n = sbufGetLength(buf);
     twfRequire(f.body_len + n < sizeof(f.body), "body fixture overflow");
@@ -101,6 +104,7 @@ static void onBody(tunnel_t *t, line_t *l, sbuf_t *buf)
     f.body_len += n;
     ++f.bodies;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 static void setup(void)
 {

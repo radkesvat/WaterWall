@@ -61,4 +61,4 @@ void rawsocketOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context);
 
 void rawsocketOnIPPacketReceived(struct capture_device_s *cdev, void *userdata, sbuf_t *buf, wid_t wid);
 // bi-directional stream payload (upstream / downstream) to write to raw device
-void rawsocketWriteStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t rawsocketWriteStreamPayload(tunnel_t *t, line_t *l, input_t *input);

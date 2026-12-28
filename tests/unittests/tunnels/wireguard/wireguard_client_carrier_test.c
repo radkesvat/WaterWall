@@ -146,8 +146,9 @@ static void carrierInit(tunnel_t *t, line_t *line)
         }
     }
 }
-static void carrierPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t carrierPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     if (remote_engine.first_peer != NULL)
     {
         wireguardCommonReceive(&remote_engine, packet, &carrier_source, 51820);
@@ -168,7 +169,7 @@ static void carrierPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
             advance_clock_to          = now_millis + 1U;
             discard submitInnerPacket(t->prev, id);
         }
-        return;
+        return kInputReady;
     }
     ++carrier_sends;
     if (carrier_sends == 1)
@@ -188,6 +189,7 @@ static void carrierPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
         twfRequire(state->carrier == line && ! lineCanStartWork(line, t),
                    "old carrier was reused before its queued Finish");
     }
+    return kInputReady;
 }
 static void carrierFinish(tunnel_t *t, line_t *line)
 {
@@ -505,13 +507,15 @@ static void holdCarrier(tunnel_t *sink, line_t *carrier)
     tunnelHoldPressure(sink, carrier, true);
 }
 
-static void resumeBeforeYield(tunnel_t *sink, line_t *carrier, sbuf_t *trigger)
+static input_result_t resumeBeforeYield(tunnel_t *sink, line_t *carrier, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     twfRequire(sbufGetLength(trigger) == 1 && *sbufGetRawPtr(trigger) == 'R', "unexpected carrier payload");
     lineReuseBuffer(carrier, trigger);
     tunnelReleaseUpstreamInput(sink, carrier);
     for (unsigned i = 0; i < 65; ++i)
         tunnelPrevDownstreamEst(sink, carrier);
+    return kInputReady;
 }
 
 static size_t packetBetweenCarrierSignals(wireguardclient_tstate_t *state, char id)

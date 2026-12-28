@@ -96,15 +96,9 @@ typedef enum mux_peek_result_e
     kMuxPeekInvalidMagic
 } mux_peek_result_t;
 
-/** No I/O or consumption. Reject an oversized length as soon as the header is
- * complete, for every frame type. Ready does not require any body bytes. */
-WW_EXPORT mux_peek_result_t muxPeekFrameHeader(const splice_stream_t *stream, mux_frame_t *frame);
-/** Diagnose kMuxPeekInvalidLength on a Reactive Mux carrier before teardown. */
-void muxLogRejectedReactiveHeader(const char *role, const char *node_label, const splice_stream_t *stream,
-                                  mux_length_t length);
-
-/** Consume header and exact body. Returns only the owned body with onward
- * padding; optional splice assembly may return a complete ordinary fallback. */
-WW_EXPORT sbuf_t *muxReadFrameBody(splice_stream_t *stream, const mux_frame_t *frame, bool prefer_splice);
+/** Pass a complete eight-byte header or NULL when still incomplete.
+ * Reject oversized lengths immediately, regardless of type or CID. */
+WW_EXPORT mux_peek_result_t muxInspectHeader(const uint8_t *header, mux_frame_t *frame);
+void muxLogRejectedReactiveHeader(const char *role, const char *node_label, const uint8_t *header, mux_length_t length);
 
 #endif // MUX_COMMON_MUX_WIRE_H_

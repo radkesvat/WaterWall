@@ -2,28 +2,20 @@
 
 #include "loggers/network_logger.h"
 
-void authenticationserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t authenticationserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     authenticationserver_tstate_t *ts = tunnelGetState(t);
     authenticationserver_lstate_t *ls = lineGetState(l, t);
-
     if (ls->reject_further_input)
     {
-        lineReuseBuffer(l, buf);
-        authenticationserverCloseLine(t, l, ls, "input after rejected authentication");
-        return;
+        authenticationserverCloseLine(t, l, "input after rejected authentication");
+        return kInputReady;
     }
 
-    if (sbufGetLength(buf) == 0)
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
+    stream_input_t *stream = inputStream(input);
     if (ts->verbose)
-    {
-        LOGD("AuthenticationServer: upstream payload bytes=%zu", sbufGetLength(buf));
-    }
-
-    bufferstreamPush(&ls->read_stream, buf);
-    authenticationserverProcessRequests(t, l, ls);
+        LOGD("AuthenticationServer: upstream payload bytes=%zu", sbufGetLength(streamArrival(stream)));
+    streamDiscardEmpty(stream);
+    authenticationserverProcessRequests(t, l, ls, stream);
+    return kInputReady;
 }

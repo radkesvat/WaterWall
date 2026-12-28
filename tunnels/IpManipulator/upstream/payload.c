@@ -11,8 +11,9 @@
 #include "tricks/synfinsni/trick.h"
 #include "tricks/tcpbitchange/trick.h"
 
-void ipmanipulatorUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t ipmanipulatorUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     assert(lineIsOnCurrentWorker(l));
 
     ipmanipulator_tstate_t *state = tunnelGetState(t);
@@ -21,10 +22,11 @@ void ipmanipulatorUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         /* Native tuples must reach their owner before a stateful trick retains
          * a packet. Encoding still happens only at final egress. */
         packetAffinityForward(state->upstream_affinity, l, buf);
-        return;
+        return kInputReady;
     }
 
     ipmanipulatorUpstreamPayloadAfterAffinity(t, l, buf);
+    return kInputReady;
 }
 
 void ipmanipulatorUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)

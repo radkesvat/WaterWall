@@ -142,8 +142,7 @@ typedef struct httpclient_lstate_s
     nghttp2_session *session;
 
     http_receive_t  receive;
-    buffer_stream_t in_stream;
-    buffer_queue_t  pending_up;
+    buffer_queue_t  pending_up; // Only the independent stay-alive carrier accepts early transfers.
     buffer_budget_t pending_up_budget;
     context_queue_t events_down;
     h2_data_queue_t h2_data;
@@ -206,7 +205,6 @@ enum
     kHttpClientPendingMaxBytes  = 2 * 1024 * 1024,
     kHttpClientPendingMaxCharge = 8 * 1024 * 1024,
 
-    kHttpClientHttp1NestedMaxCharge  = 2 * 1024 * 1024,
     kHttpClientHttp2DataBytes        = 16 * 1024 - 9,
     kHttpClientHttp2SettingsMaxCount = 5,
     kHttpClientHttp2StreamWindow     = 6 * 1024 * 1024,
@@ -226,7 +224,7 @@ WW_EXPORT api_result_t httpclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void httpclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void httpclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void httpclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t httpclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void httpclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void httpclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
@@ -236,7 +234,7 @@ void httpclientResumeHttp2(httpclient_lstate_t *ls);
 void httpclientProgress(tunnel_t *t, line_t *l);
 void httpclientResumeReceive(httpclient_lstate_t *ls);
 void httpclientWireReady(tunnel_t *t, line_t *l);
-void httpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t httpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void httpclientLinestateInitialize(httpclient_lstate_t *ls, tunnel_t *t, line_t *l);
 void               httpclientCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
@@ -261,7 +259,7 @@ void httpclientPeerClose(httpclient_lstate_t *ls);
 void httpclientFinishInput(httpclient_lstate_t *ls);
 void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 /* Consumes buf on every result; false asks the caller to close its exact line/association. */
-bool httpclientQueuePendingUp(line_t *l, httpclient_lstate_t *ls, sbuf_t *buf);
+bool httpclientQueueCarrierUpload(line_t *l, httpclient_lstate_t *ls, sbuf_t *buf);
 
 size_t httpclientBuildHttp2Settings(const httpclient_tstate_t *ts,
                                     nghttp2_settings_entry     settings[kHttpClientHttp2SettingsMaxCount]);
@@ -287,7 +285,8 @@ bool httpclientTransportHandleUpgradeAccepted(tunnel_t *t, line_t *l, httpclient
 bool httpclientTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *payload,
                                            bool end_stream);
 
-/* Drained covers the carrier's startup queue only. DATA can still be waiting for credit. */
+/* Drained covers direct WW startup input or the stay-alive carrier's
+ * accepted uploads. Its DATA provider may still wait for peer credit. */
 typedef enum httpclient_upload_result_e
 {
     kHttpClientUploadWaiting,
@@ -298,7 +297,7 @@ typedef enum httpclient_upload_result_e
 WW_MUST_USE httpclient_upload_result_t httpclientTransportFlushPendingUp(tunnel_t *t, line_t *l,
                                                                          httpclient_lstate_t *ls);
 
-bool httpclientTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *buf);
+bool httpclientTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, stream_input_t *wire);
 bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 bool httpclientTransportDrainHttp1ChunkedBody(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
 bool httpclientTransportDrainHttp1Body(tunnel_t *t, line_t *l, httpclient_lstate_t *ls);
@@ -311,9 +310,6 @@ void httpclientSplitUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void httpclientSplitUpstreamFinish(tunnel_t *t, line_t *l);
 void httpclientSplitCancelStartup(httpclient_lstate_t *ls);
 void httpclientSplitDownstreamFinish(tunnel_t *t, line_t *l);
-
-/* Internal receive dispatch; public split input uses the serialized Payload entry. */
-bool httpclientSplitProcessDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 
 void httpclientSplitRejectInput(tunnel_t *t, line_t *l);
 void httpclientSplitAbort(tunnel_t *t, line_t *line);

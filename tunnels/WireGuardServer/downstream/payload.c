@@ -55,8 +55,9 @@ static void freeArgument(void *argument)
     memoryFree(argument);
 }
 
-void wireguardserverTunnelDownstreamPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
+input_result_t wireguardserverTunnelDownstreamPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t   *packet = inputTake(input);
     server_t *state = tunnelGetState(t);
     assert(tunnelchainIsWorkerPacketLine(t->chain, line));
     discard   line;
@@ -67,4 +68,5 @@ void wireguardserverTunnelDownstreamPayload(tunnel_t *t, line_t *line, sbuf_t *p
         *epoch = destinationBindingEpoch(state, packet);
     }
     wireguardDispatch(&state->dispatch, 0, t, packet, epoch, sendInner, epoch != NULL ? freeArgument : NULL);
+    return kInputReady;
 }

@@ -1,9 +1,10 @@
 #include "internal.h"
 #include "tunnel_dispatch.h"
 
-void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     socks5serverRequireCurrentLineWorker(l, "downstream Payload");
+    sbuf_t                *buf = inputTake(input);
     socks5server_lstate_t *ls = lineGetState(l, t);
 
     if (ls->kind == kSocks5ServerLineKindControlTcp)
@@ -11,7 +12,7 @@ void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         /* Successful CONNECT has already handed off to the defaults.
          * A refused Init may still have queued a reply before its Finish. */
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
 
     if (ls->kind == kSocks5ServerLineKindUdpRemote)
@@ -19,7 +20,7 @@ void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (ls->phase == kSocks5ServerPhaseClosing)
         {
             lineReuseBuffer(l, buf);
-            return;
+            return kInputReady;
         }
 
         line_t *client_l = ls->client_line;
@@ -28,7 +29,7 @@ void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             lineReuseBuffer(l, buf);
             socks5serverCloseUdpRemoteLine(t, l);
-            return;
+            return kInputReady;
         }
 
         socks5server_lstate_t *client_ls = lineGetState(client_l, t);
@@ -42,7 +43,7 @@ void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             lineReuseBuffer(l, buf);
             socks5serverCloseUdpRemoteLine(t, l);
-            return;
+            return kInputReady;
         }
 
         /* A later hop can rewrite the destination. Echo the exact SOCKS request. */
@@ -50,11 +51,11 @@ void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             lineReuseBuffer(l, buf);
             socks5serverCloseUdpRemoteLine(t, l);
-            return;
+            return kInputReady;
         }
 
         tunnelPrevDownstreamPayload(t, client_l, buf);
-        return;
+        return kInputReady;
     }
 
     if (ls->kind == kSocks5ServerLineKindUdpClient)
@@ -62,14 +63,15 @@ void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         /* A dynamic client line never initializes its next side; fail closed. */
         lineReuseBuffer(l, buf);
         socks5serverRejectUdpClientLine(t, l);
-        return;
+        return kInputReady;
     }
 
     if (ls->kind == kSocks5ServerLineKindRejected)
     {
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
 
     tunnelPrevDownstreamPayload(t, l, buf);
+    return kInputReady;
 }

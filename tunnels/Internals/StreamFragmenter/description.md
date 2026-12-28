@@ -70,8 +70,8 @@ Payload arrival, including empty, bypassed, too-short, and uncut payloads. Timed
 mode starts at the first downstream Est by default, or at this node's upstream
 Init when `wait-for-est` is `false`, and accepts arrivals strictly before its monotonic
 deadline. Pre-Est arrivals remain eligible in timed mode with the startup wait;
-counter mode still counts those arrivals normally. Eligibility and random
-selections are fixed at arrival, even if a job waits beyond that deadline.
+counter mode still counts those arrivals normally. Eligibility uses the original
+arrival time. Random choices are made once on delivery and survive retries.
 
 In default stream mode, for each eligible payload, bypass is evaluated first. Otherwise every applicable
 cut receives an independent percentage roll. A cut applies only when its offset
@@ -142,8 +142,8 @@ TCP cut profiles.
 
 #### Waiting for transport establishment
 
-By default (`wait-for-est: true`), all upstream input enters the existing bounded FIFO
-before Est, including empty, bypassed and no-longer-eligible payloads. No fragment
+By default (`wait-for-est: true`), WaterWall retains upstream input before
+Est, including empty, bypassed and no-longer-eligible payloads. No fragment
 delay starts and no upstream output is sent yet. TLS assembly can have its own
 deadline timer during this wait. Downstream data can still flow. Pressure applies
 independently in each direction.
@@ -167,16 +167,11 @@ so this setting does not guarantee packet boundaries or spacing on the wire.
 
 ### FIFO, pressure, and shutdown
 
-The per-line FIFO owns pending jobs and the active remainder. The worker delivers
-later input after the current handler returns. Only jobs retained by the
-fragmenter count against its limits. Bypassed payloads and arrivals after
-eligibility ends still follow older work.
-
-WaterWall combines the consumer's current hold with local backlog pressure
-on uploads. Downloads keep their independent pressure state. A paused or blocked
-receiver keeps the remaining jobs in the FIFO. A scheduled fragment can span several handoffs of up
-to 1 MiB each. The next selected delay starts only after the previous
-fragment has been handed off in full.
+WaterWall holds the active remainder and queues later arrivals in order.
+A wait for Est, a fragment delay or a blocked output pauses the upload
+source. A partial ClientHello stays open for more input. Downloads have
+independent pressure. Each handoff carries at most 1 MiB. The next
+selected delay starts only after the previous fragment has transferred.
 
 After shaping eligibility ends or initial TLS handling finishes, the node
 switches to transparent forwarding once the startup wait, retained work,
@@ -187,24 +182,11 @@ eligibility is checked on input or drain. Disabled shaping can become
 transparent after submitting Init with `wait-for-est: false`, or after
 the first Est and queued input have settled with the default wait.
 
-The fixed per-line budget includes waiting jobs and the active remainder:
-
-| Limit | Value |
-| --- | --- |
-| Hard capacity charge and logical bytes | 8 MiB |
-| Hard payload-job count | 1,024 |
-| Pause source | At 6 MiB capacity charge or 768 jobs |
-| Release local pressure | At/below 3 MiB charge and 384 jobs |
-
-Capacity charge uses WaterWall's buffer-budget accounting, including empty
-buffers and retained ordinary allocation capacity. It is not an RSS or physical
-kernel-pipe-memory limit. Job metadata is bounded by the job count. Fragment
-extraction additionally uses one transient output buffer before transferring it
-to the next node. At either high watermark, WaterWall closes this input
-before pausing the source. It reopens when both low watermarks and the
-last handoff permit. Reaching a high watermark during replay keeps the
-same source hold. This private job budget is independent of the line queue
-that holds in-flight input before the fragmenter accepts it.
+Both directions share the line's data budget. The default 8,128 KiB covers
+waiting submissions, unread bytes, buffer capacity, per-item metadata
+and temporary extraction storage. A separate 64 KiB is reserved for
+WaterWall controls. Even an empty arrival occupies storage and consumes
+one counter selection. A retry of the final handoff consumes no selection.
 
 After clean source close, accepted jobs keep their order and any remaining
 delay. A writer retry rechecks the receiver when a gate opens. Once the

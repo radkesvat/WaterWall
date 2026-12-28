@@ -25,6 +25,6 @@ WW_EXPORT api_result_t blackholeTunnelApi(tunnel_t *instance, sbuf_t *message);
 void blackholeTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void blackholeTunnelUpstreamEst(tunnel_t *t, line_t *l);
 void blackholeTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void blackholeTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t blackholeTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void blackholeTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void blackholeTunnelUpstreamResume(tunnel_t *t, line_t *l);

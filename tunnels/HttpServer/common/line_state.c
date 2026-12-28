@@ -6,15 +6,16 @@ void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t 
 {
     *ls = (httpserver_lstate_t) {.tunnel        = t,
                                  .line          = l,
-                                 .in_stream     = bufferstreamCreate(lineGetBufferPool(l), 0),
+                                 .receive       = {.wire            = l,
+                                                   .owner           = t,
+                                                   .upstream        = true,
+                                                   .h2_remaining    = NGHTTP2_CLIENT_MAGIC_LEN,
+                                                   .h2_length_bytes = 3},
                                  .events_up     = contextqueueCreate(),
                                  .runtime_proto = kHttpServerRuntimeUnknown,
                                  .h1_body_mode  = kHttpServerH1BodyNone,
                                  .split_role    = kHttpServerSplitRoleNone};
     bufferqueueInitEmpty(&ls->pending_down);
-    bufferbudgetInit(&ls->pending_down_budget,
-                     (buffer_budget_cost_t) {kHttpServerPendingBytes, kHttpServerPendingCharge});
-    bufferqueueAttachBudget(&ls->pending_down, &ls->pending_down_budget);
     const httpserver_tstate_t *ts = tunnelGetState(t);
     h2DataInit(&ls->h2_data, lineGetBufferPool(l), kTunnelPayloadHandoffBytes, ts->h2_limits.data_limit);
     h2OutputInit(&ls->h2_output, t, l, false);
@@ -36,8 +37,7 @@ void httpserverLinestateDestroy(httpserver_lstate_t *ls)
     }
 
     h2DataDestroyAfterSession(&ls->h2_data);
-    httpReceiveDestroy(&ls->receive, ls->in_stream.pool);
-    bufferstreamDestroy(&ls->in_stream);
+    httpReceiveDestroy(&ls->receive, lineGetBufferPool(ls->line));
     if (ls->response_body != NULL)
         lineReuseBuffer(ls->line, ls->response_body);
     bufferqueueDestroy(&ls->pending_down);

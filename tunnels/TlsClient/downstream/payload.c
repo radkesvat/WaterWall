@@ -39,38 +39,38 @@ static enum tlsclient_read_result_e readDecryptedData(tunnel_t *t, line_t *l, tl
     }
 }
 
-void tlsclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t tlsclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *incoming)
 {
     tlsclient_tstate_t *ts = tunnelGetState(t);
     tlsclient_lstate_t *ls = lineGetState(l, t);
 
     if (ls->upstream_finished)
     {
-        lineReuseBuffer(l, buf);
-        return;
+        inputDrop(incoming);
+        return kInputReady;
     }
 
     if (ls->takeover_phase == kTlsClientTakeoverDrain || ls->takeover_phase == kTlsClientTakeoverPassthrough)
     {
-        tunnelPrevDownstreamPayload(t, l, buf);
-        return;
+        inputForward(incoming);
+        return kInputReady;
     }
 
-    if (UNLIKELY(sbufGetLength(buf) == 0))
+    if (UNLIKELY(inputLength(incoming) == 0))
     {
-        lineReuseBuffer(l, buf);
-        return;
+        inputDrop(incoming);
+        return kInputReady;
     }
 
     if (UNLIKELY(! ls->handshake_completed))
     {
-        const tlsclient_handshake_result_t result = tlsclientConsumeHandshake(t, l, ls, buf);
+        const tlsclient_handshake_result_t result = tlsclientConsumeHandshake(t, l, ls, incoming);
         if (result == kTlsClientHandshakeFailed)
             goto failed;
         if (result != kTlsClientHandshakeComplete || ts->handshake_takeover_enabled)
-            return;
+            return kInputReady;
     }
-    else if (UNLIKELY(! tlsclientFeedCiphertext(ls, buf)))
+    else if (UNLIKELY(! tlsclientFeedCiphertext(ls, inputTake(incoming))))
     {
         goto failed;
     }
@@ -81,7 +81,7 @@ void tlsclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     switch (readDecryptedData(t, l, ls))
     {
     case kTlsClientReadClosed:
-        return;
+        return kInputReady;
     case kTlsClientReadFailed:
         goto failed;
     case kTlsClientReadIdle:
@@ -92,7 +92,7 @@ void tlsclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (UNLIKELY(! tlsclientFlushSslOutput(t, l, ls, false)))
         goto failed;
 
-    return;
+    return kInputReady;
 
 failed:
     LOGD("TlsClient: downstream TLS processing failed");
@@ -105,4 +105,11 @@ failed:
         tunnelFailLine(t, l);
     else
         tlsclientCloseLineBidirectional(t, l);
+    return kInputReady;
+}
+
+void tlsclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
+{
+    if (tunnelInputHasItem(t, l, false))
+        tunnelFailLine(t, l);
 }

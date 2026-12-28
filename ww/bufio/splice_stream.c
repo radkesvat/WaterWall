@@ -257,25 +257,31 @@ void splicestreamMoveFrameToOrdinary(splice_stream_t *s, sbuf_t *dest, uint32_t 
     discard streamMoveBody(s, dest, bytes, true);
 }
 
-static void streamDiscardPipe(splice_stream_t *s, sbuf_t *source, uint32_t bytes)
+void splicestreamDiscardRange(sbuf_t *source, size_t bytes, int *discard_fd)
 {
+    assert(bytes <= sbufGetLength(source));
+    const size_t prefix = min(bytes, sbufGetResidentPrefixLength(source));
+    sbufShiftRight(source, prefix);
+    bytes -= prefix;
+    if (! bytes)
+        return;
 #if WW_HAVE_SPLICE
-    if (s->discard_fd == -1)
+    if (*discard_fd == -1)
     {
         do
-            s->discard_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
-        while (s->discard_fd < 0 && errno == EINTR);
-        if (s->discard_fd < 0)
-            s->discard_fd = -2;
+            *discard_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        while (*discard_fd < 0 && errno == EINTR);
+        if (*discard_fd < 0)
+            *discard_fd = -2;
     }
     const splice_buffer_metadata_t metadata = sbufSpliceMetadata(source);
-    while (bytes != 0 && s->discard_fd >= 0)
+    while (bytes != 0 && *discard_fd >= 0)
     {
-        const ssize_t result = splice(metadata.pipefd[0], NULL, s->discard_fd, NULL, bytes, SPLICE_F_NONBLOCK);
+        const ssize_t result = splice(metadata.pipefd[0], NULL, *discard_fd, NULL, bytes, SPLICE_F_NONBLOCK);
         if (result > 0)
         {
             sbufSpliceConsumeBody(source, (size_t) result);
-            bytes -= (uint32_t) result;
+            bytes -= (size_t) result;
             continue;
         }
         const int error = result < 0 ? errno : 0;
@@ -283,8 +289,8 @@ static void streamDiscardPipe(splice_stream_t *s, sbuf_t *source, uint32_t bytes
             continue;
         if (result < 0 && (error == EINVAL || error == ENOSYS || error == EOPNOTSUPP || error == EPERM))
         {
-            close(s->discard_fd);
-            s->discard_fd = -2;
+            close(*discard_fd);
+            *discard_fd = -2;
             break;
         }
         /* A read fallback handles temporary splice refusal, and still fails
@@ -299,18 +305,25 @@ static void streamDiscardPipe(splice_stream_t *s, sbuf_t *source, uint32_t bytes
         uint8_t scratch[4096];
         do
         {
-            const uint32_t count = min(bytes, (uint32_t) sizeof(scratch));
+            const size_t count = min(bytes, sizeof(scratch));
             sbufReadRangeToMemory(source, scratch, count);
             bytes -= count;
         } while (bytes != 0);
     }
 #else
-    discard s;
-    discard source;
-    discard bytes;
+    discard discard_fd;
     LOGF("SpliceStream: pipe source on unsupported build");
     abortProgramNow(1);
 #endif
+}
+
+void splicestreamCloseDiscard(int *discard_fd)
+{
+#if WW_HAVE_SPLICE
+    if (*discard_fd >= 0)
+        close(*discard_fd);
+#endif
+    *discard_fd = -1;
 }
 
 void splicestreamDiscardFrame(splice_stream_t *s, uint32_t bytes)
@@ -326,10 +339,7 @@ void splicestreamDiscardFrameChunk(splice_stream_t *s, uint32_t bytes, bool fini
     {
         sbuf_t        *source = streamHead(s);
         const uint32_t count  = min(remaining, sbufGetLength(source));
-        const uint32_t prefix = min(count, sbufGetResidentPrefixLength(source));
-        sbufShiftRight(source, prefix);
-        if (count != prefix)
-            streamDiscardPipe(s, source, count - prefix);
+        splicestreamDiscardRange(source, count, &s->discard_fd);
         remaining -= count;
         streamRecycleEmptyHead(s);
     }
@@ -344,9 +354,6 @@ void splicestreamDestroy(splice_stream_t *s)
         bufferpoolReuseBuffer(s->pool, streamDetachHead(s));
     bufferqueueDestroy(&s->pending);
     assert(s->charge == 0);
-#if WW_HAVE_SPLICE
-    if (s->discard_fd >= 0)
-        close(s->discard_fd);
-#endif
+    splicestreamCloseDiscard(&s->discard_fd);
     memoryFree(s);
 }

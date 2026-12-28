@@ -176,7 +176,7 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     if (atomicLoadRelaxed(&ts->stopping) || worker->quiescing)
         return false;
     address_context_t *application_destination = lineGetDestinationAddressContext(application);
-    if (addresscontextSelectTransport(application_destination, kAddressContextTransportTcp) == 0)
+    if (lineSelectInputTransport(t, application, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, application_destination, kAddressContextTransportTcp);
         return false;

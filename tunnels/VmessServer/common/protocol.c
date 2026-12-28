@@ -113,15 +113,19 @@ static bool startTcpService(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
     return true;
 }
 
-bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls)
+bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls, stream_input_t *stream)
 {
     vmessserver_tstate_t *ts = tunnelGetState(t);
-    if (! vmessserverGatherHeader(ls, 16))
+    const size_t          available = streamAvailable(stream);
+    if (available < 16)
         return true;
+    const uint8_t *header = streamPeek(stream, 16);
+    if (! header)
+        return false;
     switch (ls->auth_result)
     {
     case kVmessServerAuthPending:
-        vmessserverAuthSchedule(ls);
+        vmessserverAuthSchedule(ls, header);
         return true;
     case kVmessServerAuthFallbackEligible:
         vmessserverReason(ls, kVmessServerReasonAuthMismatch);
@@ -133,21 +137,27 @@ bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lsta
         goto failed;
     }
 
-    if (! vmessserverGatherHeader(ls, VMESS_REQUEST_PREFIX_SIZE))
+    if (available < VMESS_REQUEST_PREFIX_SIZE)
         return true;
+    header = streamPeek(stream, VMESS_REQUEST_PREFIX_SIZE);
+    if (! header)
+        return false;
     if (ls->request_length == 0 &&
-        vmessRequestLengthOpen(
-            ls->auth_key.cmd_key, ls->header, ls->header + 16, ls->header + 34, &ls->request_length) != kWCryptoOk)
+        vmessRequestLengthOpen(ls->auth_key.cmd_key, header, header + 16, header + 34, &ls->request_length) !=
+            kWCryptoOk)
         goto failed;
     if (ls->request_length == 0 || ls->request_length > VMESS_REQUEST_HEADER_MAX)
         goto failed;
     uint16_t total = VMESS_REQUEST_PREFIX_SIZE + ls->request_length + 16;
-    if (! vmessserverGatherHeader(ls, total))
+    if (available < total)
         return true;
+    header = streamPeek(stream, total);
+    if (! header)
+        return false;
     if (vmessRequestHeaderOpen(ls->auth_key.cmd_key,
-                               ls->header,
-                               ls->header + 34,
-                               ls->header + VMESS_REQUEST_PREFIX_SIZE,
+                               header,
+                               header + 34,
+                               header + VMESS_REQUEST_PREFIX_SIZE,
                                ls->request_length + 16,
                                &ls->request) != kWCryptoOk)
         goto failed;
@@ -176,7 +186,7 @@ bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lsta
         goto failed;
     }
     if (! vmessReplayAdmit(ts->replay,
-                           ls->header,
+                           header,
                            ls->candidate.uuid,
                            ls->request.key,
                            ls->request.iv,
@@ -187,8 +197,7 @@ bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *line, vmessserver_lsta
         vmessserverReason(ls, kVmessServerReasonReplayOrCapacity);
         goto failed;
     }
-    ls->input_bytes -= total;
-    ls->header_filled = 0;
+    streamConsume(stream, total);
     ls->crypto_ready  = true;
     atomicAddU64(&ts->stats.applications, 1);
     vmessserverAuthLineDetach(ls);

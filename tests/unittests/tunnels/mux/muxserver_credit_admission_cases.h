@@ -208,8 +208,9 @@ static void caseCreditReplyAndFinishInInit(void)
     muxClockUs = 0;
 }
 
-static void finishBehindCreditResume(tunnel_t *next, line_t *child, sbuf_t *marker)
+static input_result_t finishBehindCreditResume(tunnel_t *next, line_t *child, input_t *input)
 {
+    sbuf_t *marker = inputTake(input);
     lineReuseBuffer(child, marker);
     muxserver_admission_fixture_t *f = g_server_fixture;
     // Release the carrier before the service Finish. The closing
@@ -219,6 +220,7 @@ static void finishBehindCreditResume(tunnel_t *next, line_t *child, sbuf_t *mark
     muxAdvanceToDeadline(child);
     if (! f->close_case)
         muxClockUs -= 1000;
+    return kInputReady;
 }
 
 static void caseCreditWriterDeadline(bool expired)
@@ -276,11 +278,13 @@ enum
     kFirstRequestBytes = 8193
 };
 
-static void checkDetachedFirstRequest(tunnel_t *next, line_t *child, sbuf_t *buf)
+static input_result_t checkDetachedFirstRequest(tunnel_t *next, line_t *child, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (twfTrace(next)->next_payload == 0)
         twfRequire(sbufGetLength(buf) == kFirstRequestBytes, "detachment changed the first DATA boundary");
-    twfNextPayload(next, child, buf);
+    twfRecordNextPayload(next, child, buf);
+    return kInputReady;
 }
 
 static void caseCreditDetachedFirstRequest(void)
@@ -326,18 +330,21 @@ static void caseCreditDetachedFirstRequest(void)
     fixtureTeardown(&f);
 }
 
-static void checkCreditSiblingRequest(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t checkCreditSiblingRequest(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t                   *buf   = inputTake(input);
     const muxserver_lstate_t *child = lineGetState(line, g_server_fixture->mux);
     twfRequire(child->connection_id == 12 && sbufGetLength(buf) == 3 &&
                    memoryCompare(sbufGetRawPtr(buf), "ok!", 3) == 0,
                "discarded first-frame bytes reached a service or corrupted the sibling request");
     ++twfTrace(next)->next_payload;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
-static void expireDuringFirstRequest(tunnel_t *next, line_t *child, sbuf_t *marker)
+static input_result_t expireDuringFirstRequest(tunnel_t *next, line_t *child, input_t *input)
 {
+    sbuf_t *marker = inputTake(input);
     lineReuseBuffer(child, marker);
     muxserver_admission_fixture_t *f = g_server_fixture;
     // The carrier sees one more byte when its child has already expired.
@@ -347,6 +354,7 @@ static void expireDuringFirstRequest(tunnel_t *next, line_t *child, sbuf_t *mark
     tunnelNextUpstreamPayload(f->prev, f->parents[0], part);
     tunnelCloseFrom(next, child);
     muxAdvanceToDeadline(child);
+    return kInputReady;
 }
 
 static void caseCreditFinishDuringFirstRequest(bool expire)
@@ -388,7 +396,7 @@ static void caseCreditFinishDuringFirstRequest(bool expire)
     discard wloopProcessEvents(f.env.loop, 0);
     twfRequire(muxCreditCount(state->parent_state->credit) == 2 && state->children_count == 1,
                "service detachment removed the wire record for the unfinished frame");
-    if (splicestreamBodyBytes(state->parent_state->read_stream))
+    if (tunnelInputBytes(f.mux, parent, true))
     {
         for (size_t i = 0; i + kMuxFrameLength <= f.trace.capture_len; i += kMuxFrameLength)
             twfRequire(f.capture[i + 3] != kMuxFlagRelease, "published credit for bytes still in the decoder");
@@ -410,10 +418,12 @@ static void caseCreditFinishDuringFirstRequest(bool expire)
     muxClockUs = 0;
 }
 
-static void pauseInCreditHandoff(tunnel_t *next, line_t *child, sbuf_t *buf)
+static input_result_t pauseInCreditHandoff(tunnel_t *next, line_t *child, input_t *input)
 {
-    twfNextPayload(next, child, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(next, child, buf);
     tunnelHoldPressure(next, child, true);
+    return kInputReady;
 }
 
 static void caseCreditPeerCloseAfterBlockedHandoff(void)

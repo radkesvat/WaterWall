@@ -1,6 +1,7 @@
 #include "RtmpClient/structure.h"
 
-void rtmpclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t rtmpclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    rtmpSubmitApplication(t, l, buf);
+    rtmpSubmitInput(t, l, input, true);
+    return kInputReady;
 }

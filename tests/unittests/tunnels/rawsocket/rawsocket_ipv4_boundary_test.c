@@ -32,8 +32,9 @@ bool __wrap_rawdeviceWrite(raw_device_t *rdev, sbuf_t *buf)
     return false;
 }
 
-static void captureForward(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t captureForward(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(tunnelchainIsWorkerPacketLine(t->chain, line) && lineIsOnCurrentWorker(line),
                "native capture used another worker or a normal line");
     twfRequire(GET_BE16((const uint8_t *) sbufGetRawPtr(buf) + 4) == g_ingress_id,
@@ -44,9 +45,10 @@ static void captureForward(tunnel_t *t, line_t *line, sbuf_t *buf)
         sbufSetRecalculateChecksum(buf, true);
         tunnelPrevDownstreamPayload(t, line, buf);
         g_echo = 2;
-        return;
+        return kInputReady;
     }
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static sbuf_t *makeRawLength(buffer_pool_t *pool, uint32_t length)

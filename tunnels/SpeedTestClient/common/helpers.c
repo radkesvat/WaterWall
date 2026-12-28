@@ -585,7 +585,7 @@ static void speedtestclientFinalizeReceiver(speedtestclient_lstate_t *ls, const 
 }
 
 static void speedtestclientUpdateJitter(speedtestclient_stats_t *stats, speedtestclient_lstate_t *ls,
-                                        const speedtestclient_frame_t *frame)
+                                        const speedtest_receive_t *frame)
 {
     if (frame->timestamp_us == 0)
     {
@@ -604,22 +604,26 @@ static void speedtestclientUpdateJitter(speedtestclient_stats_t *stats, speedtes
     ls->last_transit_us = transit;
 }
 
-static void speedtestclientHandleData(tunnel_t *t, line_t *l, const speedtestclient_frame_t *frame)
+static speedtest_receive_t speedtestclientBeginData(const speedtestclient_frame_t *frame)
+{
+    return (speedtest_receive_t) {
+        .payload_len  = frame->payload_len,
+        .sequence     = frame->sequence,
+        .timestamp_us = frame->timestamp_us,
+        .warmup       = (frame->flags & kSpeedTestClientFlagWarmup) != 0,
+        .seed = speedtestSeed(frame->stream_id, frame->sequence, (frame->flags & kSpeedTestClientFlagDownload) != 0),
+    };
+}
+
+static void speedtestclientHandleData(tunnel_t *t, line_t *l, const speedtest_receive_t *frame)
 {
     speedtestclient_tstate_t *state = tunnelGetState(t);
     speedtestclient_lstate_t *ls = lineGetState(l, t);
 
-    if (frame->flags & kSpeedTestClientFlagWarmup)
+    if (frame->warmup)
     {
         if (state->mode == kSpeedTestClientModeTcp)
             ++ls->expected_warmup_sequence;
-        if (state->verify_payload)
-        {
-            discard speedtestVerifyPattern(
-                frame->payload,
-                frame->payload_len,
-                speedtestSeed(frame->stream_id, frame->sequence, (frame->flags & kSpeedTestClientFlagDownload) != 0));
-        }
         return;
     }
 
@@ -643,10 +647,7 @@ static void speedtestclientHandleData(tunnel_t *t, line_t *l, const speedtestcli
     ls->receiver.packets += 1U;
     if (state->verify_payload)
     {
-        if (speedtestVerifyPattern(
-                frame->payload,
-                frame->payload_len,
-                speedtestSeed(frame->stream_id, frame->sequence, (frame->flags & kSpeedTestClientFlagDownload) != 0)))
+        if (! frame->mismatch)
         {
             ls->receiver.valid_packets += 1U;
         }
@@ -782,9 +783,13 @@ static bool speedtestclientHandleFrame(tunnel_t *t, line_t *l, const speedtestcl
             }
         }
         return true;
-    case kSpeedTestClientFrameData:
-        speedtestclientHandleData(t, l, frame);
+    case kSpeedTestClientFrameData: {
+        speedtest_receive_t data = speedtestclientBeginData(frame);
+        if (state->verify_payload)
+            data.mismatch = ! speedtestVerifyPattern(frame->payload, data.payload_len, data.seed);
+        speedtestclientHandleData(t, l, &data);
         return true;
+    }
     case kSpeedTestClientFrameEnd:
         if (state->mode == kSpeedTestClientModeUdp && ls->receiver_finished)
         {
@@ -806,16 +811,6 @@ static bool speedtestclientHandleFrame(tunnel_t *t, line_t *l, const speedtestcl
     }
 }
 
-static bool speedtestclientProcessFrame(tunnel_t *t, line_t *l, const speedtestclient_frame_t *frame, sbuf_t *payload)
-{
-    const bool keep_parsing = speedtestclientHandleFrame(t, l, frame);
-    if (payload != NULL)
-    {
-        lineReuseBuffer(l, payload);
-    }
-    return keep_parsing;
-}
-
 static void speedtestclientProcessDatagram(tunnel_t *t, line_t *l, sbuf_t *frame_buf)
 {
     speedtestclient_frame_t frame;
@@ -831,85 +826,68 @@ static void speedtestclientProcessDatagram(tunnel_t *t, line_t *l, sbuf_t *frame
         return;
     }
 
-    discard speedtestclientProcessFrame(t, l, &frame, frame_buf);
+    discard speedtestclientHandleFrame(t, l, &frame);
+    lineReuseBuffer(l, frame_buf);
 }
 
-void speedtestclientProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf)
+void speedtestclientProcessIncoming(tunnel_t *t, line_t *l, input_t *input)
 {
     speedtestclient_tstate_t *state = tunnelGetState(t);
-    speedtestclient_lstate_t *ls    = lineGetState(l, t);
-
     if (state->mode == kSpeedTestClientModeUdp)
     {
-        speedtestclientProcessDatagram(t, l, buf);
+        speedtestclientProcessDatagram(t, l, inputTake(input));
         return;
     }
-
-    if (ls->received_reports == ls->expected_reports && sbufGetLength(buf) != 0)
+    stream_input_t *stream = inputStream(input);
+    streamDiscardEmpty(stream);
+    speedtestclient_lstate_t *ls = lineGetState(l, t);
+    if (ls->received_reports == ls->expected_reports && streamAvailable(stream) != 0)
     {
-        lineReuseBuffer(l, buf);
         speedtestclientFailLine(t, l, "unexpected bytes after final REPORT");
         return;
     }
 
-    if (! splicestreamPush(ls->recv_stream, buf))
+    for (;;)
     {
-        speedtestclientFailLine(t, l, "failed to retain stream input");
-        return;
-    }
+        if (ls->receive.payload_len != 0)
+        {
+            if (! speedtestReadData(&ls->receive, stream, state->verify_payload))
+                return;
+            speedtestclientHandleData(t, l, &ls->receive);
+            ls->receive = (speedtest_receive_t) {0};
+        }
+        if (streamAvailable(stream) < kSpeedTestClientFrameHeaderSize)
+            return;
+        const uint8_t *header = streamPeek(stream, kSpeedTestClientFrameHeaderSize);
+        if (header == NULL)
+            return;
 
-    const uint8_t *header;
-    while ((header = splicestreamPeekHeader(ls->recv_stream)) != NULL)
-    {
         speedtestclient_frame_t frame;
-
         if (! speedtestclientReadHeader(header, kSpeedTestClientFrameHeaderSize, &frame) ||
             ! speedtestclientFramePayloadLengthValid(t, &frame))
         {
             speedtestclientFailLine(t, l, "received an invalid stream frame header");
             return;
         }
-
-        if (! speedtestclientTcpFrameInOrder(t, ls, &frame))
+        if (frame.stream_id != ls->stream_id || ! speedtestclientTcpFrameInOrder(t, ls, &frame))
         {
-            speedtestclientFailLine(t, l, "invalid TCP frame order or END totals");
+            speedtestclientFailLine(t, l, "invalid TCP stream id, frame order or END totals");
             return;
         }
-        if (splicestreamBodyBytes(ls->recv_stream) < frame.payload_len)
+        if (frame.type == kSpeedTestClientFrameData)
         {
-            break;
+            ls->receive = speedtestclientBeginData(&frame);
+            streamConsume(stream, kSpeedTestClientFrameHeaderSize);
+            continue;
         }
 
-        /* Consuming a frame refills the borrowed header cache. Keep decoded
-         * metadata locally and never expose that cache as a payload pointer. */
-        sbuf_t *payload = NULL;
-        frame.payload   = NULL;
-        if (frame.type == kSpeedTestClientFrameData && ! state->verify_payload)
-        {
-            splicestreamDiscardFrame(ls->recv_stream, frame.payload_len);
-        }
-        else
-        {
-            payload       = splicestreamMoveFrame(ls->recv_stream, NULL, frame.payload_len);
-            frame.payload = sbufGetRawPtr(payload);
-        }
-        if (! speedtestclientProcessFrame(t, l, &frame, payload))
-        {
+        uint8_t body[kSpeedTestClientReportSize];
+        assert(frame.payload_len <= sizeof(body));
+        if (! speedtestReadControl(stream, kSpeedTestClientFrameHeaderSize, frame.payload_len, body))
             return;
-        }
-    }
-
-    /* Only an incomplete frame remains. A byte bound alone would allow many
-     * almost-empty private pipes to retain excessive capacity and descriptors. */
-    if (! splicestreamSettleCharge(ls->recv_stream, kSpeedTestClientMaxRetainedCharge))
-    {
-        char reason[192];
-        snprintf(reason,
-                 sizeof(reason),
-                 "receive storage charge limit exceeded (retained_charge_bytes=%zu, limit_charge_bytes=%u)",
-                 splicestreamCharge(ls->recv_stream),
-                 (unsigned) kSpeedTestClientMaxRetainedCharge);
-        speedtestclientFailLine(t, l, reason);
+        frame.payload = body;
+        if (! speedtestclientHandleFrame(t, l, &frame))
+            return;
     }
 }
 
@@ -1060,7 +1038,7 @@ static bool speedtestclientTryComplete(tunnel_t *t, line_t *l)
     const speedtestclient_tstate_t *state = tunnelGetState(t);
     if (state->mode == kSpeedTestClientModeTcp)
     {
-        if (splicestreamLength(ls->recv_stream) != 0)
+        if (tunnelInputBytes(t, l, false) != 0)
         {
             speedtestclientFailLine(t, l, "unexpected bytes after final REPORT");
             return true;

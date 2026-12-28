@@ -5,16 +5,10 @@
 
 enum
 {
-    kStreamFragmenterMaxCuts    = 64,
-    kStreamFragmenterHardCharge = 8 * 1024 * 1024,
-    kStreamFragmenterHighCharge = 6 * 1024 * 1024,
-    kStreamFragmenterLowCharge  = 3 * 1024 * 1024,
-    kStreamFragmenterHardJobs   = 1024,
-    kStreamFragmenterHighJobs   = 768,
-    kStreamFragmenterLowJobs    = 384,
+    kStreamFragmenterMaxCuts       = 64,
     kStreamFragmenterMaxHello   = 65536,
-    kStreamFragmenterMaxWire    = 6 * kStreamFragmenterMaxHello,
-    kStreamFragmenterMaxRewrite = kStreamFragmenterMaxWire + 5 * kStreamFragmenterMaxCuts
+    kStreamFragmenterMaxWireHeader = 6 * 4,
+    kStreamFragmenterMaxWire       = 6 * kStreamFragmenterMaxHello
 };
 
 typedef struct streamfragmenter_cut_s
@@ -43,13 +37,6 @@ typedef enum streamfragmenter_protocol_e
     kStreamFragmenterOpaque
 } streamfragmenter_protocol_t;
 
-typedef enum streamfragmenter_job_kind_e
-{
-    kStreamFragmenterJobOrdinary,
-    kStreamFragmenterJobCandidate,
-    kStreamFragmenterJobHello
-} streamfragmenter_job_kind_t;
-
 typedef enum streamfragmenter_timer_kind_e
 {
     kStreamFragmenterTimerNone,
@@ -57,8 +44,8 @@ typedef enum streamfragmenter_timer_kind_e
     kStreamFragmenterTimerDelay
 } streamfragmenter_timer_kind_t;
 
-/* Parser state is line-local. Original record headers remain in the candidate
- * buffer, so a fallback can replay the exact wire prefix. */
+/* Inspect new bytes once. The original wire prefix remains in WW until
+ * detection succeeds, fails, times out or receives Finish. */
 typedef struct streamfragmenter_tls_parser_s
 {
     uint8_t  record_header[5];
@@ -78,43 +65,36 @@ typedef enum streamfragmenter_tls_result_e
     kStreamFragmenterTlsPassUnchanged
 } streamfragmenter_tls_result_t;
 
-/* Generic jobs retain their payload boundary and arrival-time decisions. A TLS
- * candidate coalesces the initial wire prefix across callbacks in this FIFO.
- * The active head stays here, including throughout timer waits. */
-typedef struct streamfragmenter_job_s
+/* A cut can fall on a record boundary (right = 0), or inside a record.
+ * Store only the offsets and lengths needed to serialize each slice. */
+typedef struct streamfragmenter_boundary_s
 {
-    struct streamfragmenter_job_s *next;
-    sbuf_t                        *buf;
-    buffer_budget_reservation_t    reservation;
-    uint64_t                       cuts;
-    uint64_t                       due_us;
-    uint32_t                       consumed;
-    uint32_t                      *mapped_cuts; /* Only allocated for a rewritten hello. */
-    uint8_t                        next_cut;
-    bool                           delay_started;
-    streamfragmenter_job_kind_t    kind;
-} streamfragmenter_job_t;
+    uint32_t offset;
+    uint16_t left;
+    uint16_t right;
+    uint8_t  version;
+} streamfragmenter_boundary_t;
 
 typedef struct streamfragmenter_lstate_s
 {
     tunnel_t                     *tunnel;
-    line_t                       *line; /* Borrowed normal line; its creator drives Finish during drain. */
-    streamfragmenter_job_t       *head;
-    streamfragmenter_job_t       *tail;
-    streamfragmenter_job_t       *candidate;
-    buffer_budget_t               budget;
+    line_t                       *line; /* Borrowed normal line. */
     wtimer_t                     *timer;
     wloop_deferred_t              wake;
     tunnel_drain_t                timer_op, wake_op;
-    uint64_t                      deadline_us;
-    uint64_t                      assembly_deadline_us;
+    uint64_t                      deadline_us, assembly_deadline_us, due_us;
     streamfragmenter_tls_parser_t tls_parser;
+    streamfragmenter_boundary_t   boundaries[kStreamFragmenterMaxCuts];
+    uint64_t                      cuts;
     uint32_t                      remaining;
-    uint32_t                      job_count; /* Queued jobs, including the active remainder. */
+    uint32_t                      consumed, length;
+    uint8_t                       next_cut;
     streamfragmenter_protocol_t   protocol;
     streamfragmenter_timer_kind_t timer_kind;
     bool                          exhausted : 1;
     bool                          waiting_for_est : 1;
+    bool                          delay_started : 1;
+    bool                          rewriting : 1;
 } streamfragmenter_lstate_t;
 
 bool streamfragmenterLoadSettings(streamfragmenter_tstate_t *ts, const cJSON *settings);
@@ -122,9 +102,7 @@ void streamfragmenterLinestateInitialize(streamfragmenter_lstate_t *ls, tunnel_t
 void streamfragmenterCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void streamfragmenterTryTransparent(tunnel_t *t, line_t *l);
 void streamfragmenterDrain(tunnel_t *t, line_t *l);
-bool streamfragmenterEnqueue(tunnel_t *t, line_t *l, sbuf_t *buf, uint64_t cuts, streamfragmenter_job_kind_t kind);
-void streamfragmenterLogRetentionRefusal(streamfragmenter_lstate_t *ls, const char *operation, size_t incoming_bytes,
-                                         size_t incoming_charge);
+input_result_t streamfragmenterWrite(tunnel_t *t, line_t *l, input_t *input);
 void streamfragmenterCandidateFallback(tunnel_t *t, line_t *l);
 bool streamfragmenterArmAssemblyTimer(tunnel_t *t, line_t *l);
 void streamfragmenterCancelAssemblyTimer(streamfragmenter_lstate_t *ls);
@@ -132,12 +110,12 @@ void streamfragmenterCancelAssemblyTimer(streamfragmenter_lstate_t *ls);
 uint32_t                      streamfragmenterTlsNeed(const streamfragmenter_tls_parser_t *parser);
 streamfragmenter_tls_result_t streamfragmenterTlsFeed(streamfragmenter_tls_parser_t *parser, const uint8_t *bytes,
                                                       uint32_t length);
-bool                          streamfragmenterTlsRewrite(const sbuf_t *original, uint64_t selected_cuts,
-                                                         const streamfragmenter_tstate_t *settings, sbuf_t *output, uint32_t *mapped_cuts);
-uint32_t                      streamfragmenterTlsRewriteLength(const sbuf_t *original, uint64_t selected_cuts,
-                                                               const streamfragmenter_tstate_t *settings);
+void                          streamfragmenterTlsPlan(const uint8_t *wire, size_t length, uint64_t selected_cuts,
+                                                      const streamfragmenter_tstate_t *settings, streamfragmenter_boundary_t *boundaries);
+void                          streamfragmenterTlsSlice(sbuf_t *output, const uint8_t *wire, uint32_t length,
+                                                       const streamfragmenter_boundary_t *previous, const streamfragmenter_boundary_t *next);
 
 void streamfragmenterTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void streamfragmenterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t streamfragmenterTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void streamfragmenterTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void streamfragmenterTunnelDownstreamEst(tunnel_t *t, line_t *l);

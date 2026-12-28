@@ -17,8 +17,9 @@ static struct
     unsigned  established, paused, resumed, finished;
 } bridge;
 
-static void bridgeReceive(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t bridgeReceive(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     easyRequire(t == bridge.target && line == bridge.line && buf == bridge.expected,
                 "Bridge changed the endpoint, line or buffer");
     easyRequire(sbufIsSplice(buf) == bridge.splice && (! bridge.splice || sbufGetResidentPrefixLength(buf) == 3),
@@ -29,6 +30,7 @@ static void bridgeReceive(tunnel_t *t, line_t *line, sbuf_t *buf)
     easyRequire(memoryEqual(bytes, "prebody", sizeof(bytes)), "Bridge changed payload bytes");
     bridge.expected = NULL;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void bridgeStart(tunnel_t *t, line_t *line)

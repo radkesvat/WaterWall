@@ -203,14 +203,15 @@ static void answerQuery(tunnel_t *next, line_t *line, const uint8_t *query, size
         tunnelPrevDownstreamPayload(next, line, makeInput(line, 0, 0));
 }
 
-static void observeWrite(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t observeWrite(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     ++writes;
     if (! answer_queries)
     {
         twfRequire(retained_write == NULL, "fixture retained two writes");
         retained_write = buf;
-        return;
+        return kInputReady;
     }
     const uint8_t *query     = sbufGetRawPtr(buf);
     size_t         remaining = sbufGetLength(buf);
@@ -231,6 +232,7 @@ static void observeWrite(tunnel_t *next, line_t *line, sbuf_t *buf)
     else
         answerQuery(next, line, query, remaining, false);
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void installEgress(tunnel_t *next)
@@ -516,8 +518,9 @@ static bool    queue_peer_finish;
 
 static void closeFromCompanion(tunnel_t *owner, line_t *line);
 
-static void queueBeforeClose(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t queueBeforeClose(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
     resolver->fnEstD = closeFromCompanion;
     tunnelDownstreamEst(resolver, close_companion);
@@ -527,6 +530,7 @@ static void queueBeforeClose(tunnel_t *next, line_t *line, sbuf_t *buf)
     tunnelPrevDownstreamPayload(next, line, makeInput(line, 1, 'Y'));
     if (queue_peer_finish)
         tunnelCloseFrom(next, line);
+    return kInputReady;
 }
 
 /* The handle is closed immediately. Input and possibly a peer Finish
@@ -923,8 +927,9 @@ static void nestedResult(tunnel_t *application, line_t *line, void *userdata, in
     twfRequire(ntohs(address->sin_port) == 5300, "deferred lookup lost its service");
 }
 
-static void nestedLookup(tunnel_t *application, line_t *line, sbuf_t *buf)
+static input_result_t nestedLookup(tunnel_t *application, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
     for (unsigned i = 0; i < nested_backlog; ++i)
         tunnelPrevDownstreamEst(application, line);
@@ -951,6 +956,7 @@ static void nestedLookup(tunnel_t *application, line_t *line, sbuf_t *buf)
                    "lookup exceeded the provider's submission budget");
         memoryFree(oversized);
     }
+    return kInputReady;
 }
 
 static void testNestedLookup(tunnel_t *source, tunnel_t *application)

@@ -198,83 +198,28 @@ done:
     return ok;
 }
 
-/*
- * Hands as much of the pending queue to lwIP as its send window accepts.
- *
- * Nothing is written before the handshake completes, but the queue is still the
- * single ordering authority: a payload that arrives during the connect window is
- * queued exactly like one that arrives while the window is full, and the caller
- * publishes the resulting `write_blocked` state toward prev either way.
- */
+/* Keep pre-connect input and each unsent suffix in WW. Only a protected
+ * writer or Finish can borrow this cursor inside the owner engine. */
 ctp_flush_result_t ctpFlushPendingLocked(ctp_lstate_t *ls)
 {
-    struct tcp_pcb    *pcb       = ls->tcp_pcb;
-    bool               wrote_any = false;
-    ctp_flush_result_t result    = kCtpFlushProgressed;
-
-    /*
-     * Every owner-engineed write to a pcb funnels through here, so this is where
-     * the stopping gate has to be rechecked: drain closes the pcb and clears
-     * ls->tcp_pcb in that owner-engine scope; a task entering the engine first
-     * would otherwise still be holding the pre-quiesce pointer.
-     */
-    if (UNLIKELY(ctpTunnelIsStopping(ls->tunnel)))
-    {
-        pcb = NULL;
-    }
-
+    struct tcp_pcb    *pcb    = ctpTunnelIsStopping(ls->tunnel) ? NULL : ls->tcp_pcb;
+    ctp_flush_result_t result = kCtpFlushProgressed;
+    stream_input_t    *stream = inputStream(tunnelInput(ls->tunnel, ls->line, true));
+    assert(stream);
+    streamDiscardEmpty(stream);
     if (pcb != NULL && ls->connected)
     {
-        while (bufferqueueGetEntryCount(&ls->pending_queue) > 0)
-        {
-            sbuf_t        *buf     = bufferqueuePopFront(&ls->pending_queue);
-            const uint32_t buf_len = sbufGetLength(buf);
-            uint16_t       write_len;
-            const err_t    written = wwLwipBridgeWritePrefix(pcb, sbufGetRawPtr(buf), buf_len, &write_len);
-
-            if (written != ERR_OK)
-            {
-                bufferqueuePushFront(&ls->pending_queue, buf);
-
-                /*
-                 * Only ERR_MEM comes back. Anything else - a pcb that has left a
-                 * writable state, above all - will come back forever, and
-                 * retrying it just keeps the line paused with no way out.
-                 */
-                result = (written == ERR_MEM) ? kCtpFlushRetryable : kCtpFlushTerminal;
-                break;
-            }
-
-            wrote_any = true;
-
-            if (write_len == buf_len)
-            {
-                // TCP_WRITE_FLAG_COPY already handed lwIP its own copy.
-                bufferpoolReuseBuffer(getWorkerBufferPool(lineGetWID(ls->line)), buf);
-                continue;
-            }
-
-            sbufShiftRight(buf, write_len);
-            bufferqueuePushFront(&ls->pending_queue, buf);
-            /* tcp_write takes 16-bit lengths while scaled snd_buf is wider.
-             * Re-read actual capacity and continue with this same FIFO head. */
-        }
-
-        if (wrote_any)
-        {
-            tcp_output(pcb);
-        }
+        const err_t written = wwLwipBridgeWriteInput(pcb, stream);
+        if (written != ERR_OK && written != ERR_MEM)
+            return kCtpFlushTerminal;
+        if (written == ERR_MEM)
+            result = kCtpFlushRetryable;
     }
+    ls->write_blocked = streamAvailable(stream) != 0;
 
-    ls->write_blocked = bufferqueueGetEntryCount(&ls->pending_queue) > 0;
-
-    /*
-     * A queue that could not be emptied has to have something that will come
-     * back to it. tcp_sent() only fires when an acknowledgement arrives, and a
-     * first write that fails on an idle pcb leaves nothing unacknowledged - so
-     * the poll callback is what breaks that tie.
-     */
-    if (ls->write_blocked && result != kCtpFlushTerminal && pcb != NULL)
+    // The connection task owns pre-connect progress. Once connected, a
+    // first refused write has no outstanding ACK. Poll must retry it.
+    if (ls->write_blocked && ls->connected && pcb != NULL)
     {
         tcp_poll(pcb, ctpTcpPollCallback, kCtpWritePollInterval);
         ls->write_poll_armed = true;
@@ -492,37 +437,8 @@ err_t ctpTcpSentCallback(void *arg, struct tcp_pcb *tpcb, u16_t len)
     if (! tunnelDispatchHasTime(ls->line))
         return ERR_OK;
 
-    const ctp_flush_result_t flushed = ctpFlushPendingLocked(ls);
-
-    if (UNLIKELY(flushed == kCtpFlushTerminal))
-    {
-        /*
-         * Nothing will ever take these bytes. Finish with the pcb here, inside
-         * the one owner-engineed section that already owns it, rather than leaving
-         * it registered for the owner task to rediscover: that route would let
-         * the close path adopt a closer for a pcb whose writes are already
-         * failing, only to abort it a moment later.
-         *
-         * tcp_abort() frees the pcb, so lwIP has to be told this callback did
-         * that - hence ERR_ABRT rather than ERR_OK. Only the report toward prev
-         * is left for the owner, and it needs no pcb.
-         */
-        const bool aborted = ctpTcpAbortFlowLocked(ls->tunnel, ls);
-
-        tunnelFailLine(ls->tunnel, ls->line);
-        return aborted ? ERR_ABRT : ERR_OK;
-    }
-
-    if (! ls->write_blocked && tunnelInputHeld(ls->tunnel, ls->line, true))
-    {
-        // Leave the owner engine before releasing queued writes for replay.
-        if (ctpQueueWriteRetryLocked(ls))
-        {
-            return ERR_ABRT;
-        }
-    }
-
-    return ERR_OK;
+    // Acknowledge in the engine, then leave it before borrowing WW input.
+    return ctpQueueWriteRetryLocked(ls) ? ERR_ABRT : ERR_OK;
 }
 
 void ctpTcpErrorCallback(void *arg, err_t err)

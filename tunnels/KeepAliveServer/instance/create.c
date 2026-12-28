@@ -10,6 +10,7 @@ tunnel_t *keepaliveserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->required_input_upstream = kKeepAliveFramePrefixSize;
     t->fnInitU    = &keepaliveserverTunnelUpstreamInit;
     t->onLineCleanup = keepaliveserverCleanup;
     t->fnFinishU  = &keepaliveserverTunnelUpstreamFinish;

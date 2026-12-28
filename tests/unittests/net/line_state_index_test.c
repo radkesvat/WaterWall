@@ -290,13 +290,13 @@ static void testSizeLimits(void)
     require(lineStateOffset(0) == sizeof(line_t), "raw lines reserved slots without a chain");
     for (uint16_t count = 0; count <= kMaxChainLen; ++count)
     {
-        const size_t phases_end = offsetof(line_t, slot_storage) + count;
+        const size_t metadata_end = offsetof(line_t, slot_storage) + 2U * count;
         const size_t extras     = lineSlotExtraOffset(count);
         const size_t end        = extras + count * sizeof(struct line_slot_extra_s *);
         const size_t start      = lineStateOffset(count);
-        require(extras >= phases_end && extras - phases_end < sizeof(struct line_slot_extra_s *) &&
+        require(extras >= metadata_end && extras - metadata_end < sizeof(struct line_slot_extra_s *) &&
                     extras % _Alignof(struct line_slot_extra_s *) == 0,
-                "runtime pointer table overlaps phase bytes or is misaligned");
+                "runtime pointer table overlaps phase or transport bytes or is misaligned");
         require(start >= end && start - end < kCpuLineCacheSize && start % kCpuLineCacheSize == 0,
                 "runtime slots overlap protocol state or have excessive padding");
         require(tunnelchainTryComputeLineItemSize(32, count, &value) && value == start + kCpuLineCacheSize,

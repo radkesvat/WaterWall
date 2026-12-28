@@ -25,7 +25,7 @@ static void selectionTimeout(wtimer_t *timer)
 void connectionfisherclientTunnelUpstreamInit(tunnel_t *t, line_t *main_line)
 {
     address_context_t *destination = lineGetDestinationAddressContext(main_line);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (lineSelectInputTransport(t, main_line, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, main_line);

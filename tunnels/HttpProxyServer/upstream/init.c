@@ -34,7 +34,7 @@ static void timeout(wtimer_t *timer)
     }
     else if (now - s->progress_at >= hpsSettings(s)->idle_timeout)
     {
-        if (s->phase == kHpsRequest && ! up->input)
+        if (s->phase == kHpsRequest && ! tunnelInputHasItem(s->t, s->line, true))
             s->phase = kHpsClosed;
         else
         {
@@ -53,7 +53,7 @@ static void timeout(wtimer_t *timer)
 void httpproxyserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (lineSelectInputTransport(t, l, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, l);

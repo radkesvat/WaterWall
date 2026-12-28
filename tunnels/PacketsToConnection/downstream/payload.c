@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "lwip/bridge_write.h"
 
 enum
 {
@@ -14,126 +13,12 @@ static atomic_log_rate_limiter_t udp_oversize_log;
 static atomic_log_rate_limiter_t udp_send_error_log;
 static atomic_log_rate_limiter_t tcp_over_limit_log;
 
-/* What the caller still owes after a owner-engine write attempt. */
-typedef enum ptc_write_outcome_e
-{
-    /* lwIP or the acknowledgement queue owns the buffer; nothing further. */
-    kPtcWriteOwned = 0,
-    /* The buffer went nowhere and must be recycled. */
-    kPtcWriteReuse,
-    /* lwIP copied the bytes, but outstanding records still consume delivery headroom. */
-    kPtcWriteReuseAndPause,
-    /* The buffer is queued; next must be told to stop producing. */
-    kPtcWritePause,
-    /* The PCB was reset; the owned line must be closed toward the network. */
-    kPtcWriteTerminal,
-    /* Admission refused these bytes; recycle them, then shed the flow. */
-    kPtcWriteOverLimit
-} ptc_write_outcome_t;
-
-static void ptcArmWritePollLocked(ptc_lstate_t *ls, struct tcp_pcb *tpcb)
-{
-    if (! ls->write_poll_armed)
-    {
-        tcp_poll(tpcb, ptcTcpPollCallback, kPtcWritePollInterval);
-        ls->write_poll_armed = true;
-    }
-}
-
-static ptc_write_outcome_t ptcQueueForRetryLocked(ptc_lstate_t *ls, struct tcp_pcb *tpcb, sbuf_t *buf)
-{
-    ls->write_paused = true;
-    ptcPauseQueuePushBack(ls, buf);
-    ptcArmWritePollLocked(ls, tpcb);
-    return kPtcWritePause;
-}
-
-/*
- * Requires the current owner engine. Admission runs before the acknowledgement record
- * exists, so a refusal leaves every queue exactly as it found them and the
- * caller still owns `buf`.
- */
-static ptc_write_outcome_t ptcTcpWriteLocked(ptc_tstate_t *ts, ptc_lstate_t *ls, sbuf_t *buf, uint32_t buf_len)
-{
-    struct tcp_pcb *tpcb = ls->tcp_pcb;
-
-    assert(tpcb != NULL);
-
-    if (UNLIKELY(ptcPendingBytesWouldOverflow(ts, ls, buf_len) || ptcPendingEntriesExhausted(ts, ls)))
-    {
-        return kPtcWriteOverLimit;
-    }
-
-    /*
-     * Both the acknowledgement slot and the pause slot this payload may need are
-     * reserved before anything is handed over, so from here on no insertion can
-     * fail and there is no point at which the queues disagree about ownership.
-     */
-    ptcReserveWriteSlots(ls);
-    ptcAckQueuePushBack(ls, buf, buf_len);
-
-    if (ls->write_paused)
-    {
-        return ptcQueueForRetryLocked(ls, tpcb, buf);
-    }
-
-    /* tcp_write() and tcp_sndbuf() expose at most UINT16_MAX bytes per
-     * call, even when the scaled send buffer has more room. Consume that room
-     * before asking the source to pause. */
-    uint32_t written = 0;
-    err_t    err     = ERR_OK;
-    while (written < buf_len)
-    {
-        uint16_t write_len;
-        err = wwLwipBridgeWritePrefix(tpcb, sbufGetRawPtr(buf) + written, buf_len - written, &write_len);
-        if (err != ERR_OK)
-            break;
-        written += write_len;
-    }
-
-    if (err != ERR_OK && err != ERR_MEM)
-    {
-        LOGW("PacketsToConnection: resetting TCP flow: lwIP write refused "
-             "(error=%d, payload_bytes=%u, written_bytes=%u)",
-             (int) err,
-             buf_len,
-             written);
-        /* The record already owns `buf`; line destruction releases it. */
-        ptcDetachTcpPcbLocked(ls);
-        tcp_abort(tpcb);
-        return kPtcWriteTerminal;
-    }
-
-    if (written != 0)
-        tcp_output(tpcb);
-
-    if (written != buf_len)
-    {
-        sbufShiftRight(buf, written);
-        return ptcQueueForRetryLocked(ls, tpcb, buf);
-    }
-
-    /*
-     * lwIP copied every byte, so the allocation is no longer needed - only the
-     * record, which still owes the peer's acknowledgement. Releasing here is what
-     * keeps a fast flow from holding one pooled buffer per unacknowledged write.
-     */
-    sbuf_ack_queue_t_back_mut(&ls->ack_queue)->buf = NULL;
-    if (ls->pending_bytes > ts->max_pending_bytes || ptcPendingEntriesExhausted(ts, ls))
-    {
-        ls->write_paused = true;
-        ptcArmWritePollLocked(ls, tpcb);
-        return kPtcWriteReuseAndPause;
-    }
-    return kPtcWriteReuse;
-}
-
 /* Requires the current owner engine. A UDP send retains no pending writes. */
-static ptc_write_outcome_t ptcUdpSendLocked(ptc_lstate_t *ls, sbuf_t *buf, uint32_t buf_len)
+static void ptcUdpSendLocked(ptc_lstate_t *ls, sbuf_t *buf, uint32_t buf_len)
 {
     if (ls->udp_pcb == NULL)
     {
-        return kPtcWriteReuse;
+        return;
     }
 
     /* The size guard in the caller makes this narrowing explicit and lossless. */
@@ -146,7 +31,7 @@ static ptc_write_outcome_t ptcUdpSendLocked(ptc_lstate_t *ls, sbuf_t *buf, uint3
         {
             pbuf_free(p);
         }
-        return kPtcWriteReuse;
+        return;
     }
 
     const err_t err = udp_sendfrom(ls->udp_pcb, p, &ls->udp_local_addr, ls->udp_local_port);
@@ -157,74 +42,59 @@ static ptc_write_outcome_t ptcUdpSendLocked(ptc_lstate_t *ls, sbuf_t *buf, uint3
              buf_len);
     }
     pbuf_free(p);
-    return kPtcWriteReuse;
 }
 
-/* True when the caller has already disposed of `buf` and must return. */
-static bool ptcRejectDownstreamPayload(tunnel_t *t, line_t *l, ptc_lstate_t *ls, sbuf_t *buf, uint32_t buf_len)
+static void ptcWriteDatagram(tunnel_t *t, line_t *l, ptc_lstate_t *ls, input_t *input, uint32_t length)
 {
-    if (ls->kind == kPtcLineKindTcp)
-    {
-        if (UNLIKELY(buf_len == 0 || ls->tcp_pcb == NULL))
-        {
-            lineReuseBuffer(l, buf);
-            if (buf_len != 0)
-                tunnelFailLine(t, l);
-            return true;
-        }
-        return false;
-    }
-
-    if (UNLIKELY(buf_len > kPtcUdpMaxPayloadLen))
+    if (UNLIKELY(length > kPtcUdpMaxPayloadLen))
     {
         if (atomicLogRateLimiterShouldLog(&udp_oversize_log, kPtcUdpDropLogIntervalMs))
         {
             LOGW("PacketsToConnection: dropping an oversized UDP payload (%u bytes, maximum %u)",
-                 (unsigned int) buf_len,
+                 (unsigned int) length,
                  (unsigned int) kPtcUdpMaxPayloadLen);
         }
-        lineReuseBuffer(l, buf);
-        return true;
+        inputDrop(input);
+        return;
     }
-
     if (! ptcArmUdpIdleOnOwnerThread(ls))
     {
-        lineReuseBuffer(l, buf);
+        inputDrop(input);
         tunnelCloseFrom(t, l);
-        return true;
-    }
-
-    return false;
-}
-
-void ptcTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    ptc_tstate_t *ts = tunnelGetState(t);
-    ptc_lstate_t *ls = lineGetState(l, t);
-
-    assert(lineIsAlive(l));
-
-    const uint32_t buf_len = sbufGetLength(buf);
-
-    if (ptcRejectDownstreamPayload(t, l, ls, buf, buf_len))
-    {
         return;
     }
 
+    sbuf_t           *buf = inputTake(input);
     ww_lwip_engine_t *previous;
     const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
     assert(entered);
-    discard                   entered;
-    const ptc_write_outcome_t outcome =
-        (ls->kind == kPtcLineKindTcp) ? ptcTcpWriteLocked(ts, ls, buf, buf_len) : ptcUdpSendLocked(ls, buf, buf_len);
+    discard entered;
+    ptcUdpSendLocked(ls, buf, length);
     wwLwipEngineLeave(ls->engine, previous);
+    lineReuseBuffer(l, buf);
+}
 
-    if (outcome == kPtcWriteReuse || outcome == kPtcWriteReuseAndPause || outcome == kPtcWriteOverLimit)
+input_result_t ptcTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
+{
+    ptc_tstate_t *ts = tunnelGetState(t);
+    ptc_lstate_t *ls = lineGetState(l, t);
+    const uint32_t buf_len = (uint32_t) inputLength(input);
+
+    if (ls->kind == kPtcLineKindUdp)
     {
-        lineReuseBuffer(l, buf);
+        ptcWriteDatagram(t, l, ls, input, buf_len);
+        return kInputReady;
     }
 
-    if (outcome == kPtcWriteOverLimit)
+    if (UNLIKELY(! buf_len || ls->tcp_pcb == NULL))
+    {
+        inputDrop(input);
+        if (buf_len)
+            tunnelFailLine(t, l);
+        return kInputReady;
+    }
+
+    if (UNLIKELY(ptcPendingBytesWouldOverflow(ts, ls, buf_len) || ptcPendingEntriesExhausted(ts, ls)))
     {
         if (atomicLogRateLimiterShouldLog(&tcp_over_limit_log, kPtcOverLimitLogIntervalMs))
         {
@@ -239,23 +109,39 @@ void ptcTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                  (unsigned) ts->max_pending_entries);
         }
         tunnelFailLine(t, l);
-        return;
+        return kInputReady;
     }
 
-    if (outcome == kPtcWriteTerminal)
+    ww_lwip_engine_t *previous;
+    const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
+    assert(entered);
+    discard entered;
+    ptcAckQueuePushBack(ls, buf_len);
+    const ptc_flush_result_t outcome = ptcFlushWriteInput(ls);
+    if (outcome == kPtcFlushTerminal)
+    {
+        struct tcp_pcb *pcb = ls->tcp_pcb;
+        ptcDetachTcpPcbLocked(ls);
+        tcp_abort(pcb);
+    }
+    wwLwipEngineLeave(ls->engine, previous);
+
+    if (outcome == kPtcFlushTerminal)
     {
         tunnelFailLine(t, l);
-        return;
+        return kInputReady;
     }
 
-    if (outcome == kPtcWritePause || outcome == kPtcWriteReuseAndPause)
+    if (outcome == kPtcFlushRetryable)
     {
         if (! ptcNextGateEnter(t))
         {
             ptcCloseLineForStop(t, l);
-            return;
+            return kInputReady;
         }
+        tunnelSetInputDrainable(t, l, false, true);
         tunnelHoldDownstreamInput(t, l);
         ptcNextGateLeave(t);
     }
+    return kInputReady;
 }

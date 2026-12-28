@@ -56,9 +56,9 @@ void trojanserverDetachBackend(tunnel_t *t, trojanserver_lstate_t *remote)
     }
     assert(client->pending_udp >= remote->pending_udp);
     client->pending_udp -= remote->pending_udp;
-    if (lineCanStartWork(client_l, t) && ! wloopIsQuiescing(getCurrentWorkerLoop()) &&
-        ((client->waiting_for_creator && remote->pending_udp) || (remote->next_paused && ! client->paused_remotes)))
-        discard trojanserverScheduleInput(client);
+    if ((client->waiting_for_creator && remote->pending_udp) ||
+        (remote->next_paused && ! client->paused_remotes && lineCanStartWork(client_l, t)))
+        trojanserverScheduleInput(client);
     lineUnref(client_l);
 }
 
@@ -89,12 +89,9 @@ void trojanserverCloseUdpRemoteLines(tunnel_t *t, trojanserver_lstate_t *client,
 }
 
 line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, trojanserver_lstate_t *client,
-                                             const socks_address_t *target)
+                                             const socks_address_t *target, hash_t hash)
 {
-    /* The validated SOCKS prefix still contains the original destination.
-     * Exclude the datagram length and CRLF from backend identity. */
-    assert(target->consumed + kTrojanUdpTrailerLen == bufferreaderHeaderLength(&client->reader));
-    trojanserver_remote_key_t lookup  = {.address = *target, .hash = calcHashBytes(client->header, target->consumed)};
+    trojanserver_remote_key_t      lookup = {.address = *target, .hash = hash};
     trojanserver_remote_map_t_iter it = trojanserver_remote_map_t_find(&client->udp_remote_lines, &lookup);
     if (it.ref != NULL)
         return lineCanStartWork(it.ref->second, t) && tunnelCanSend(t, it.ref->second, true) ? it.ref->second : NULL;
@@ -105,7 +102,6 @@ line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, troj
     trojanserverLinestateInitialize(remote, t, line, kTrojanServerLineKindUdpRemote);
     remote->client_line = client_l;
     remote->remote_key  = key;
-    remote->branch      = kTrojanServerBranchTrojan;
     remote->phase       = kTrojanServerPhaseUdpConnecting;
     lineRef(client_l);
     /* The client already carries this account after earlier authentication layers. */
@@ -147,8 +143,8 @@ void trojanserverDeliverDatagram(tunnel_t *t, line_t *l, trojanserver_lstate_t *
         trojanserver_lstate_t *client = lineGetState(client_l, t);
         assert(client->pending_udp != 0);
         --client->pending_udp;
-        if (client->waiting_for_creator && lineCanStartWork(client_l, t))
-            discard trojanserverScheduleInput(client);
+        if (client->waiting_for_creator)
+            trojanserverScheduleInput(client);
     }
 
     /* The backend still owes this datagram after an orderly carrier close.
@@ -169,11 +165,17 @@ void trojanserverProgress(tunnel_t *t, line_t *line)
     // Taking one record on any creator frees a slot for the next destination.
     if (tunnelNotified(t, line, true, kNotifyTurn))
     {
-        trojanserverReconcileSource(t, ls);
-        if (ls->pending_udp < kTrojanUdpBurst)
+        if (tunnelFinishIsDeferred(t, line))
         {
             ls->waiting_for_creator = false;
-            discard trojanserverPump(t, line);
+            trojanserverFinishUdp(t, line, ls);
+            return;
+        }
+        trojanserverReconcileSource(t, ls);
+        if (ls->waiting_for_creator && ls->pending_udp < kTrojanUdpBurst)
+        {
+            ls->waiting_for_creator = false;
+            tunnelResumeInput(t, line, true);
         }
     }
 }

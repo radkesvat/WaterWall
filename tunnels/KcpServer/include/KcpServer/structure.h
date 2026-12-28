@@ -79,10 +79,10 @@ void                   kcpserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, co
 void                   kcpserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void                   kcpserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void                   kcpserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void                   kcpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t         kcpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void                   kcpserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void                   kcpserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void                   kcpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t         kcpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 bool                   kcpserverLinestateInitialize(kcpserver_lstate_t *ls, line_t *l, tunnel_t *t);
 void                   kcpserverProtocolProgress(tunnel_t *t, line_t *line);
 void                   kcpserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);

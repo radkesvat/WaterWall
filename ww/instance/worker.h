@@ -23,7 +23,6 @@ typedef struct worker_message_queue_s worker_message_queue_t;
 typedef struct tunnel_dispatch_s
 {
     struct tunnel_dispatch_frame_s *active;
-    struct tunnel_dispatch_entry_s *delivering;
     struct list_head                runnable; // Ready lines, one turn each.
     struct list_head                parked;   // Only blocked work or empty gates. No wake needed.
     struct list_head                aborts;   // Forced cleanup takes priority over ordinary work.

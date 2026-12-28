@@ -11,70 +11,29 @@ static bool trojanserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_r
 void trojanserverFallbackTask(tunnel_t *t, line_t *l)
 {
     trojanserver_lstate_t *ls = lineGetState(l, t);
-    const bool owns_pump = ! ls->pumping;
-    if (owns_pump)
-        ls->pumping = true;
-    const bool ready =
-        trojanserverFallbackResult(t, l, fallbackReplayOnTask(&ls->fallback, t, l, trojanserverFallbackTask));
-    if (ready && owns_pump)
-    {
-        ls->pumping = false;
-        discard trojanserverPump(t, l);
-    }
+    discard                trojanserverFallbackResult(t, l, fallbackReplayOnTask(&ls->fallback, t, l));
 }
 
-fallback_replay_result_e trojanserverDrainFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls,
-                                                          bool *dispatched)
+void trojanserverSendFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
 {
-    return fallbackReplayDrainOne(&ls->fallback, t, l, trojanserverFallbackTask, dispatched);
+    discard trojanserverFallbackResult(t, l, fallbackReplaySubmit(&ls->fallback, t, l, trojanserverFallbackTask));
 }
 
-bool trojanserverSendFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, sbuf_t *buf)
-{
-    /* A direct helper call may run during the independent replay pump.
-     * Let its owner drain any queued zero-delay input. */
-    const bool owns_pump = ! ls->pumping;
-    if (owns_pump)
-        ls->pumping = true;
-    const bool ready =
-        trojanserverFallbackResult(t, l, fallbackReplaySubmit(&ls->fallback, t, l, buf, trojanserverFallbackTask));
-    if (ready && owns_pump)
-    {
-        ls->pumping = false;
-        return trojanserverPump(t, l);
-    }
-    return ready;
-}
-
-bool trojanserverStartFallback(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
+bool trojanserverStartFallback(tunnel_t *t, line_t *l)
 {
     trojanserver_tstate_t *ts = tunnelGetState(t);
-    if (ts->fallback_tunnel == NULL || bufferreaderLength(&ls->reader) > kTrojanServerMaxPendingBytes)
-        goto failed;
-    if (! bufferreaderMoveToQueue(&ls->reader, &ls->pending_up, true))
-        goto failed;
-    if (ts->fallback_replay_config.delay_ms != 0)
+    trojanserver_lstate_t *ls = lineGetState(l, t);
+    if (ts->fallback_tunnel == NULL)
     {
-        /* The parser has not attached the authenticated TCP output budget.
-         * Reuse its empty storage for the selected delayed-fallback policy. */
-        bufferbudgetAssertEmpty(&ls->output_budget);
-        bufferbudgetInit(&ls->output_budget,
-                         (buffer_budget_cost_t) {kTrojanServerMaxPendingBytes, kTrojanServerMaxFallbackCharge});
+        tunnelCloseFrom(t, l);
+        return false;
     }
-    if (fallbackReplayBegin(
-            &ls->fallback, l, ts->fallback_tunnel, &ts->fallback_replay_config, &ls->output_budget, &ls->pending_up) !=
-        kFallbackReplayOk)
-        goto failed;
-    trojanserverResetHeader(ls);
-    ls->phase            = kTrojanServerPhaseFallback;
-    ls->branch           = kTrojanServerBranchFallback;
+    fallbackReplayBegin(&ls->fallback, l, ts->fallback_tunnel, &ts->fallback_replay_config);
+    ls->phase = kTrojanServerPhaseFallback;
     lineMarkFallback(l);
     tunnelSelectUpstreamInit(t, l, ts->fallback_tunnel);
     if (! lineCanStartWork(l, t))
         return false;
     fallbackReplayMarkInitialized(&ls->fallback);
     return trojanserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, trojanserverFallbackTask));
-failed:
-    tunnelCloseFrom(t, l);
-    return false;
 }

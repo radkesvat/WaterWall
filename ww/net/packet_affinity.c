@@ -402,8 +402,9 @@ typedef struct flow_affinity_tunnel_state_s
     packet_affinity_t *affinity;
 } flow_affinity_tunnel_state_t;
 
-static void flowAffinityTunnelPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t flowAffinityTunnelPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t                       *buf   = inputTake(input);
     flow_affinity_tunnel_state_t *state = tunnelGetState(t);
     if (tunnelchainIsWorkerPacketLine(tunnelGetChain(t), line))
     {
@@ -413,10 +414,11 @@ static void flowAffinityTunnelPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
         if (closed)
         {
             lineReuseBuffer(line, buf);
-            return;
+            return kInputReady;
         }
     }
     packetAffinityForward(state->affinity, line, buf);
+    return kInputReady;
 }
 
 static void flowAffinityTunnelClose(tunnel_t *t, line_t *line)
@@ -488,8 +490,8 @@ tunnel_t *flowAffinityTunnelCreate(flow_affinity_direction_t direction)
         tunnelDestroy(t);
         return NULL;
     }
-    t->fnPayloadU = direction == kFlowAffinityUpstream ? flowAffinityTunnelPayload : tunnelNextUpstreamPayload;
-    t->fnPayloadD = direction == kFlowAffinityDownstream ? flowAffinityTunnelPayload : tunnelPrevDownstreamPayload;
+    t->fnPayloadU = direction == kFlowAffinityUpstream ? flowAffinityTunnelPayload : tunnelDefaultUpstreamPayload;
+    t->fnPayloadD = direction == kFlowAffinityDownstream ? flowAffinityTunnelPayload : tunnelDefaultDownstreamPayload;
     t->fnFinishU  = flowAffinityTunnelFinishUp;
     t->fnFinishD  = flowAffinityTunnelFinishDown;
     t->onDestroy  = flowAffinityTunnelDestroy;

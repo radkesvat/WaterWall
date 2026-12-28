@@ -2,11 +2,6 @@
 
 #include "wchecksum.h"
 
-enum
-{
-    kResyncScanWindow = 256
-};
-
 _Static_assert(kMaxAllowedPacketLength >= IP_HLEN && kMaxAllowedPacketLength <= UINT16_MAX,
                "IPv4 stream packet bound must fit the wire length");
 
@@ -250,34 +245,18 @@ static inline bool ipv4streamIpv4HeaderLooksValid(const uint8_t *header, uint16_
            total_len <= (uint16_t) kMaxAllowedPacketLength;
 }
 
-// Drops leading bytes that cannot begin a valid IPv4 packet so the parser re-synchronizes on a
-// garbage stream. It scans a bounded window for the next structurally-plausible IPv4 start and
-// discards everything before it in one shot; if none is found it drops the inspected region while
-// keeping the trailing bytes that might still be an incomplete header. Forward progress (>= 1
-// byte) is always guaranteed, so no data pattern can stall the parser.
-static void ipv4streamDropResyncBytes(buffer_stream_t *stream)
+size_t ipv4streamScan(const uint8_t *header, size_t length, uint16_t *packet_length)
 {
-    const size_t buffered = bufferstreamGetLength(stream);
-    const size_t window   = buffered < (size_t) kResyncScanWindow ? buffered : (size_t) kResyncScanWindow;
+    assert(length >= IP_HLEN && length <= kIpv4StreamScanWindow);
+    if (ipv4streamIpv4HeaderLooksValid(header, packet_length))
+        return 0;
 
-    uint8_t scan[kResyncScanWindow];
-    bufferstreamCopyBytesAt(stream, 0, scan, window);
-
-    size_t found = 0; // offset 0 is the head we already rejected
-    for (size_t i = 1; i + (size_t) IP_HLEN <= window; ++i)
-    {
-        uint16_t total_len;
-        if (ipv4streamIpv4HeaderLooksValid(scan + i, &total_len))
-        {
-            found = i;
-            break;
-        }
-    }
-
-    const size_t drop = (found > 0) ? found : (window - ((size_t) IP_HLEN - 1));
-
-    sbuf_t *dropped = bufferstreamReadExact(stream, drop);
-    bufferpoolReuseBuffer(stream->pool, dropped);
+    // Drop a bounded prefix. Leave enough bytes for a split header even
+    // when the first plausible start is just beyond this window.
+    for (size_t i = 1; i + IP_HLEN <= length; ++i)
+        if (ipv4streamIpv4HeaderLooksValid(header + i, packet_length))
+            return i;
+    return length - (IP_HLEN - 1);
 }
 
 // Validates an outgoing packet on the framing path. These adapters are IPv4-only, so non-IPv4
@@ -297,42 +276,29 @@ bool ipv4streamIsForwardablePacket(const sbuf_t *packet)
     return LIKELY(ipv4streamIpv4HeaderLooksValid(sbufGetRawPtr(packet), &total_len) && total_len == len);
 }
 
-// Extracts exactly one IPv4 packet from the stream using the IPv4 total-length field as the frame
-// size. Garbage is tolerated: a structurally-invalid head triggers re-synchronization, and a head
-// that merely looks valid is trusted (worst case forwards a garbage-sized packet until the stream
-// happens to realign). The stream is never trusted enough to read out of bounds or stall.
-bool ipv4streamTryReadPacket(buffer_stream_t *stream, sbuf_t **packet_out)
+uint16_t ipv4streamNextLength(stream_input_t *stream)
 {
-    assert(stream != NULL && packet_out != NULL);
-    *packet_out = NULL;
-
-    while (true)
+    while (streamAvailable(stream) >= IP_HLEN)
     {
-        const size_t buffered = bufferstreamGetLength(stream);
+        const size_t   available = streamAvailable(stream);
+        const uint8_t *header    = streamPeek(stream, IP_HLEN);
+        if (! header)
+            return 0;
+        uint16_t length;
+        if (ipv4streamIpv4HeaderLooksValid(header, &length))
+            return available >= length ? length : 0;
 
-        // Need a full minimum IPv4 header before any size field can be trusted.
-        if (buffered < (size_t) IP_HLEN)
-        {
-            return false;
-        }
-
-        uint8_t header[IP_HLEN];
-        bufferstreamCopyBytesAt(stream, 0, header, IP_HLEN);
-
-        uint16_t total_len;
-        if (LIKELY(ipv4streamIpv4HeaderLooksValid(header, &total_len)))
-        {
-            if (buffered < (size_t) total_len)
-            {
-                // Valid head, but the rest of the packet has not arrived yet.
-                return false;
-            }
-
-            *packet_out = bufferstreamReadExact(stream, total_len);
-            return true;
-        }
-
-        // IPv6 / garbage / inconsistent head: re-synchronize and retry.
-        ipv4streamDropResyncBytes(stream);
+        const size_t   window = min(available, (size_t) kIpv4StreamScanWindow);
+        const uint8_t *bytes  = streamPeek(stream, window);
+        if (! bytes)
+            return 0;
+        streamConsume(stream, ipv4streamScan(bytes, window, &length));
     }
+    return 0;
+}
+
+sbuf_t *ipv4streamReadPacket(stream_input_t *stream)
+{
+    const uint16_t length = ipv4streamNextLength(stream);
+    return length ? streamTakeBytes(stream, length) : NULL;
 }

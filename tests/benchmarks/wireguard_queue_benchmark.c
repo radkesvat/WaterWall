@@ -125,10 +125,12 @@ static void pumpWorker(bench_env_t *env, wid_t wid)
     testWorkerBindWID(previous);
 }
 
-static void prevSinkPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t prevSinkPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void carrierSinkInit(tunnel_t *t, line_t *line)
@@ -143,11 +145,13 @@ static void carrierSinkFinish(tunnel_t *t, line_t *line)
     discard line;
 }
 
-static void carrierSinkPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t carrierSinkPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     discard t;
     discard line;
     wireguardCommonReceive(&g_bench->remote, packet, &g_bench->carrier_src, 51820);
+    return kInputReady;
 }
 
 static bool remoteOutput(void *context, sbuf_t *packet, wireguard_peer_t *peer, const ip_addr_t *ip, uint16_t port)

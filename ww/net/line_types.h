@@ -32,7 +32,9 @@ typedef struct line_direction_s
     tunnel_t                              *owner;
     const struct tunnel_budget_observer_s *observer;
     size_t                                 ceiling;
-    buffer_budget_cost_t                   queued;
+    buffer_budget_cost_t                   queued;    // Undelivered Payloads, including delivery records.
+    buffer_budget_cost_t                   data;      // All queued, delivered and temporary storage.
+    buffer_budget_cost_t                   drainable; // Retained work with an independent wake.
     size_t                                 payloads;
     size_t                                 parked;
     uint64_t                               attempts;
@@ -122,17 +124,18 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     line_mark_t       mark;                      // Optional 16-byte routing label, valid when has_mark is set.
     line_user_auth_t  user_auths[kLineMaxUsers]; // User identities and credentials recorded by authentication layers.
 
-    // WW owns the phase bytes and optional dispatch pointers. Protocol reservations start at lineStateOffset().
+    // WW owns slot phases, incoming transports and optional dispatch pointers. Protocol reservations start at
+    // lineStateOffset().
     uint8_t slot_storage[];
 } GNU_ATTR_ALIGNED_LINE_CACHE line_t;
 
 struct line_slot_extra_s;
 
-/* Pack the two arrays separately so a phase byte never costs a whole
+/* Pack the arrays separately so a phase byte never costs a whole
  * pointer's worth of padding. The first protocol slot starts on a cache line. */
 static inline size_t lineSlotExtraOffset(uint16_t slot_count)
 {
-    return ALIGN2(offsetof(line_t, slot_storage) + slot_count, sizeof(struct line_slot_extra_s *));
+    return ALIGN2(offsetof(line_t, slot_storage) + 2U * slot_count, sizeof(struct line_slot_extra_s *));
 }
 
 static inline size_t lineStateOffset(uint16_t slot_count)

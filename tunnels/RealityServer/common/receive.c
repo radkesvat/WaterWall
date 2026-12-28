@@ -1,12 +1,14 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_progress.h"
 
 typedef enum realityserver_read_result_e
 {
     kRealityFrameNeedMore = 0,
     kRealityFrameOk       = 1,
     kRealityFrameInvalid  = -1,
+    kRealityFrameFailed   = -2,
 } realityserver_read_result_t;
 
 static bool realityserverDeriveSessionKeys(realityserver_tstate_t *ts, realityserver_lstate_t *ls)
@@ -48,15 +50,15 @@ static bool realityserverDeriveSessionKeys(realityserver_tstate_t *ts, realityse
     return true;
 }
 
-static realityserver_read_result_t realityserverTryReadTlsRecord(buffer_stream_t *stream, sbuf_t **record)
+static realityserver_read_result_t realityserverTryReadTlsRecord(stream_input_t *stream, sbuf_t **record)
 {
-    size_t  available_length                    = bufferstreamGetLength(stream);
-    uint8_t header[kRealityServerTlsHeaderSize] = {0};
-    size_t  prefix_length                       = min(available_length, sizeof(header));
-    if (prefix_length > 0)
-    {
-        bufferstreamCopyBytesAt(stream, 0, header, prefix_length);
-    }
+    const size_t available_length = streamAvailable(stream);
+    if (! available_length)
+        return kRealityFrameNeedMore;
+    const size_t   prefix_length = min(available_length, kRealityServerTlsHeaderSize);
+    const uint8_t *header        = streamPeek(stream, prefix_length);
+    if (! header)
+        return kRealityFrameFailed;
 
     enum realityserver_tls_record_prefix_e prefix_result = realityserverClassifyTlsRecordPrefix(header, prefix_length);
     if (prefix_result == kRealityServerTlsRecordPrefixInvalid)
@@ -75,8 +77,8 @@ static realityserver_read_result_t realityserverTryReadTlsRecord(buffer_stream_t
         return kRealityFrameNeedMore;
     }
 
-    *record = bufferstreamReadExact(stream, frame_len);
-    return kRealityFrameOk;
+    *record = streamTakeBytes(stream, frame_len);
+    return *record ? kRealityFrameOk : kRealityFrameFailed;
 }
 
 bool realityserverForwardToDestination(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -92,21 +94,35 @@ bool realityserverForwardToDestination(tunnel_t *t, line_t *l, sbuf_t *buf)
     return true;
 }
 
-static bool realityserverFlushBufferedToDestination(tunnel_t *t, line_t *l, realityserver_lstate_t *ls)
+bool realityserverFlushBufferedToDestination(tunnel_t *t, line_t *l)
 {
-    sbuf_t *pending = bufferstreamFullRead(&ls->read_stream);
-    if (pending == NULL)
+    input_t        *input  = tunnelInput(t, l, true);
+    stream_input_t *stream = inputStream(input);
+    while (inputHasItem(input))
     {
-        return true;
+        const size_t count   = min(streamAvailable(stream), kTunnelPayloadHandoffBytes);
+        sbuf_t      *pending = count ? streamTakeBytes(stream, count) : inputTake(input);
+        if (! pending || ! realityserverForwardToDestination(t, l, pending))
+            return false;
     }
-
-    return realityserverForwardToDestination(t, l, pending);
+    return true;
 }
 
 static bool realityserverSwitchToVisitor(tunnel_t *t, line_t *l, realityserver_lstate_t *ls)
 {
     ls->mode = kRealityServerModeVisitor;
-    return realityserverFlushBufferedToDestination(t, l, ls);
+    return realityserverFlushBufferedToDestination(t, l);
+}
+
+/* A visitor callback cannot borrow the frontend cursor. Publish the choice
+ * now. Its next turn, arrival or Finish can flush the prefix in order. */
+static bool switchFromVisitorReply(tunnel_t *t, line_t *l, realityserver_lstate_t *ls)
+{
+    ls->mode = kRealityServerModeVisitor;
+    if (! tunnelInputHasItem(t, l, true) || tunnelRequestTurn(t, l, true, false))
+        return true;
+    tunnelFailLine(t, l);
+    return false;
 }
 
 bool realityserverObserveDownstreamHandshake(tunnel_t *t, line_t *l, const uint8_t *data, size_t len)
@@ -123,14 +139,14 @@ bool realityserverObserveDownstreamHandshake(tunnel_t *t, line_t *l, const uint8
      * the tracker sees any protected records later in this same callback. */
     if (! ls->session_keys_ready && ! realityserverTlsParserFeed(&ls->server_hello_parser, data, len, &ls->tls_capture))
     {
-        return realityserverSwitchToVisitor(t, l, ls);
+        return switchFromVisitorReply(t, l, ls);
     }
 
     if (! ls->session_keys_ready && ls->tls_capture.client_ready && ls->tls_capture.server_ready)
     {
         if (! realityserverDeriveSessionKeys(ts, ls))
         {
-            return realityserverSwitchToVisitor(t, l, ls);
+            return switchFromVisitorReply(t, l, ls);
         }
     }
 
@@ -139,7 +155,7 @@ bool realityserverObserveDownstreamHandshake(tunnel_t *t, line_t *l, const uint8
     bool tracked = realityserverTls12RecordTrackerFeed(&ls->server_record_tracker, data, len);
     if (ls->session_keys_ready && ls->tls_capture.binding.tls_version == kRealityV2Tls12 && ! tracked)
     {
-        return realityserverSwitchToVisitor(t, l, ls);
+        return switchFromVisitorReply(t, l, ls);
     }
     return true;
 }
@@ -163,11 +179,9 @@ bool realityserverForwardFailedCandidate(tunnel_t *t, line_t *l, sbuf_t *record)
 
 static bool realityserverDeliverPlaintext(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t alert)
 {
-    realityserver_lstate_t *ls = lineGetState(l, t);
     if (alert != kRealityV2AlertInvalid)
     {
         lineReuseBuffer(l, buf);
-        bufferstreamEmpty(&ls->read_stream);
         realityserverHandlePeerAlert(t, l, alert);
         return false;
     }
@@ -188,7 +202,6 @@ static bool realityserverHandleAuthorizedRecord(tunnel_t *t, line_t *l, sbuf_t *
     {
         LOGW("RealityServer: invalid protected Reality record");
         lineReuseBuffer(l, record);
-        bufferstreamEmpty(&ls->read_stream);
         realityserverFailAuthenticated(t, l);
         return false;
     }
@@ -199,7 +212,7 @@ static bool realityserverCommitVisitor(tunnel_t *t, line_t *l, sbuf_t *record)
 {
     realityserver_lstate_t *ls = lineGetState(l, t);
     ls->mode                   = kRealityServerModeVisitor;
-    return realityserverForwardToDestination(t, l, record) && realityserverFlushBufferedToDestination(t, l, ls);
+    return realityserverForwardToDestination(t, l, record) && realityserverFlushBufferedToDestination(t, l);
 }
 
 static bool realityserverHandleTls12PendingRecord(tunnel_t *t, line_t *l, sbuf_t *record)
@@ -264,31 +277,21 @@ static bool realityserverHandleRecord(tunnel_t *t, line_t *l, sbuf_t *record)
     }
 }
 
-bool realityserverProcessUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool realityserverProcessUpstream(tunnel_t *t, line_t *l, stream_input_t *stream)
 {
     realityserver_tstate_t *ts = tunnelGetState(t);
     realityserver_lstate_t *ls = lineGetState(l, t);
 
-    if (sbufGetLength(buf) == 0)
-    {
-        lineReuseBuffer(l, buf);
-        return true;
-    }
-
-    if (UNLIKELY(sbufGetLength(buf) > UINT32_MAX - bufferstreamGetLength(&ls->read_stream)))
-    {
-        lineReuseBuffer(l, buf);
-        realityserverCloseLineBidirectional(t, l);
-        return false;
-    }
-
-    if (ls->mode == kRealityServerModePending && ! ls->client_hello_parser.complete &&
+    /* The handshake parser spans records already sent to the visitor.
+     * Feed only this arrival, independently of any incomplete record. */
+    const sbuf_t *buf = streamArrival(stream);
+    if (sbufGetLength(buf) && ls->mode == kRealityServerModePending && ! ls->client_hello_parser.complete &&
         ! realityserverTlsParserFeed(
             &ls->client_hello_parser, sbufGetRawPtr(buf), sbufGetLength(buf), &ls->tls_capture))
     {
         ls->mode = kRealityServerModeVisitor;
     }
-    bufferstreamPush(&ls->read_stream, buf);
+    streamDiscardEmpty(stream);
 
     /* ServerHello can arrive before ClientHello is complete. */
     if (ls->mode == kRealityServerModePending && ! ls->session_keys_ready && ls->tls_capture.client_ready &&
@@ -298,15 +301,16 @@ bool realityserverProcessUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
     while (ls->mode != kRealityServerModeVisitor)
     {
         sbuf_t                           *record = NULL;
-        const realityserver_read_result_t result = realityserverTryReadTlsRecord(&ls->read_stream, &record);
+        const realityserver_read_result_t result = realityserverTryReadTlsRecord(stream, &record);
         if (result == kRealityFrameNeedMore)
             return true;
+        if (result == kRealityFrameFailed)
+            return false;
         if (result == kRealityFrameInvalid)
         {
             if (ls->mode == kRealityServerModePending)
                 return realityserverSwitchToVisitor(t, l, ls);
 
-            bufferstreamEmpty(&ls->read_stream);
             if (ls->mode == kRealityServerModeAuthorized)
                 realityserverFailAuthenticated(t, l);
             else
@@ -316,5 +320,5 @@ bool realityserverProcessUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (! realityserverHandleRecord(t, l, record))
             return false;
     }
-    return realityserverFlushBufferedToDestination(t, l, ls);
+    return realityserverFlushBufferedToDestination(t, l);
 }

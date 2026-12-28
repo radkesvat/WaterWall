@@ -86,8 +86,9 @@ static void halfWorkerInit(tunnel_t *t, line_t *line)
     require(atomicLoadRelaxed(&hw.payloads) == 0, "HalfDuplex upload nested in service Init");
     hw.in_init = false;
 }
-static void halfWorkerPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t halfWorkerPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     require(t == (line == hw.main ? hw.next : hw.transport_prev[lineGetWID(line)]),
             "HalfDuplex payload used wrong ingress or application path");
     require(lineIsOnCurrentWorker(line), "HalfDuplex payload on wrong worker");
@@ -109,6 +110,7 @@ static void halfWorkerPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
             "HalfDuplex worker replay changed bytes");
     sbufDestroy(ordinary);
     atomicAddExplicit(&hw.payloads, 1, memory_order_release);
+    return kInputReady;
 }
 static void halfWorkerResume(tunnel_t *t, line_t *line)
 {
@@ -174,11 +176,13 @@ enum
     kHalfWorkerBacklog = 3 * kTunnelDispatchQuantum + 1
 };
 
-static void halfFillDuringSetup(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t halfFillDuringSetup(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     sbufDestroy(buf);
     for (unsigned i = 0; i < kHalfWorkerBacklog + kTunnelDispatchQuantum; ++i)
         tunnelDownstreamEst(t, line);
+    return kInputReady;
 }
 
 static void halfTeardown(void)

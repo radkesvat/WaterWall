@@ -15,6 +15,9 @@ tunnel_t *httpproxyclientTunnelCreate(node_t *node)
     t->fnFinishD       = httpproxyclientTunnelDownstreamFinish;
     t->onDestroy       = httpproxyclientTunnelDestroy;
     t->onLineCleanup   = hpcDestroyState;
+    t->onRetryUpstream    = hpcRetryUpload;
+    t->onRetryDownstream  = hpcRetryResponse;
+    t->onProtocolProgress = hpcDrainTurn;
     t->onWorkerQuiesce = httpproxyclientTunnelOnWorkerQuiesce;
     if (! hpcParseSettings(ts, node))
     {
@@ -22,6 +25,7 @@ tunnel_t *httpproxyclientTunnelCreate(node_t *node)
         httpproxyclientTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }
+    t->required_input_downstream = ts->connect ? ts->max_header : max(ts->max_header, kHpsTrailerLimit);
     ts->worker_count = getWorkersCount();
     ts->workers      = memoryAllocateZero(sizeof(*ts->workers) * ts->worker_count);
     if (ts->resolve_domains)

@@ -157,8 +157,9 @@ static void serverControl(tunnel_t *owner, line_t *line)
     discard line;
 }
 
-static void serverPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t serverPrevPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                 *buf     = inputTake(input);
     server_delay_context_t *context = serverContext(t);
     requireServer(context->prev_finish == 0, "server sent ciphertext after frontend Finish");
     ++context->prev_payload;
@@ -168,14 +169,14 @@ static void serverPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         context->finish_on_prev_payload = false;
         tunnelCloseFrom(t, l);
-        return;
+        return kInputReady;
     }
     if (context->cleartext_finish_on_prev_payload)
     {
         context->cleartext_finish_on_prev_payload = false;
         context->finish_on_next_pause             = true;
         tunnelHoldPressure(t, l, false);
-        return;
+        return kInputReady;
     }
     if (context->queue_pause)
     {
@@ -200,6 +201,7 @@ static void serverPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         context->resume_on_prev_payload = false;
         tunnelReleaseInput(t, l, false);
     }
+    return kInputReady;
 }
 
 static void serverPrevFinish(tunnel_t *t, line_t *l)
@@ -215,11 +217,13 @@ static void serverPrevFinish(tunnel_t *t, line_t *l)
     requireServer(lineIsAlive(l), "TlsServer finished an already destroyed line");
 }
 
-static void serverNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t serverNextPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     requireServer(serverContext(t)->next_finish == 0, "server sent plaintext after backend Finish");
     ++serverContext(t)->next_payload;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void serverNextEst(tunnel_t *t, line_t *l)
@@ -734,14 +738,16 @@ static void testServerLargeWrite(bool finish_on_resume)
     serverFixtureTeardown(&fixture);
 }
 
-static void serverCaptureBackend(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t serverCaptureBackend(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                 *buf     = inputTake(input);
     server_delay_context_t *context = serverContext(t);
     requireServer(sbufGetLength(buf) <= sizeof(context->captured_plaintext) - context->captured_length,
                   "unexpected backend data");
     memoryCopy(context->captured_plaintext + context->captured_length, sbufGetRawPtr(buf), sbufGetLength(buf));
     context->captured_length += sbufGetLength(buf);
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void testServerReentrantReadOrder(void)

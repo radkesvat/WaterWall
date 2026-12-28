@@ -67,7 +67,9 @@ typedef struct tunnel_chain_s
 {
     tunnel_array_t                       tunnels;
     uint16_t                             sum_padding_left;
+    uint16_t                             input_padding; // Worker headroom used for the last construction check.
     uint32_t                             sum_line_state_size;
+    size_t                               input_data_limit; // Shared by both directions, excludes the control reserve.
     wid_t                                workers_count;
     bool                                 contains_packet_node : 1;
     bool                                 mux_client_tunnel_present : 1;
@@ -122,6 +124,11 @@ bool tunnelchainTryComputeLineItemSize(uint32_t aggregate_lstate_size, uint16_t 
  * @return tunnel_chain_t* Allocated chain instance.
  */
 tunnel_chain_t *tunnelchainCreate(wid_t workers_count);
+
+/* Startup only. Size possible paths before publication. A later configuration
+ * can increase worker padding, so check the final geometry before any hook
+ * can create a normal line. Existing lines never change their limits. */
+WW_MUST_USE bool tunnelchainPrepareInputBudget(tunnel_chain_t *tc);
 
 /**
  * @brief Finalize chain memory layout, create worker line pools, and determine splice support.

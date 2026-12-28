@@ -59,7 +59,6 @@ static bool realityserverForwardHandoffTail(tunnel_t *t, line_t *l, sbuf_t *reco
              len,
              (unsigned) kRealityServerMaxHandoffTailBytes);
         bufferpoolReuseBuffer(pool, record);
-        bufferstreamEmpty(&ls->read_stream);
         realityserverCloseLineBidirectional(t, l);
         return false;
     }

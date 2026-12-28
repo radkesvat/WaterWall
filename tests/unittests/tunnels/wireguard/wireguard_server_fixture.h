@@ -188,13 +188,15 @@ static void wgClientInner(void *context, sbuf_t *packet, wireguard_peer_t *peer)
     ++((wg_server_fixture_t *) context)->delivered;
     reuseBuffer(packet);
 }
-static void wgAdapterPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t wgAdapterPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t              *packet = inputTake(input);
     discard              t;
     discard              line;
     wg_server_fixture_t *f = wg_fixture;
     twfRequire(f->client_count < kWgFixtureQueue, "server output queue overflow");
     f->to_client[f->client_count++] = packet;
+    return kInputReady;
 }
 static void wgAdapterCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
@@ -217,10 +219,12 @@ static void wgSinkInit(tunnel_t *t, line_t *line)
     twfRequire(lineGetCurrentUser(line) != NULL, "anonymous PTC flow reached the sink");
     ++wg_fixture->opened;
 }
-static void wgSinkPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t wgSinkPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     discard t;
     lineReuseBuffer(line, packet);
+    return kInputReady;
 }
 static void wgSinkFinish(tunnel_t *t, line_t *line)
 {

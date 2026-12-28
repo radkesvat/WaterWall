@@ -34,8 +34,7 @@ static inline sbuf_t *httpTestChargedBuffer(size_t charge)
  * default shared binding. Include its WW entry and any older data. */
 static inline size_t httpTestAvailableCharge(line_t *line)
 {
-    const size_t used =
-        lineQueuedCost(line, true).charge + lineQueuedCost(line, false).charge + tunnelQueuedEventSize();
+    const size_t used = lineInputCost(line, true).charge + lineInputCost(line, false).charge + tunnelQueuedEventSize();
     twfRequire(used < kLinePayloadLimit, "HTTP fixture has no room for another Payload");
     return (kLinePayloadLimit - used) & ~(size_t) (kSbufAllocationAlignment - 1);
 }

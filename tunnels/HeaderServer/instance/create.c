@@ -28,6 +28,24 @@ tunnel_t *headerserverTunnelCreate(node_t *node)
     }
     else
     {
+        t->fnFinishU = headerserverTunnelUpstreamFinish;
+        switch (ts->override_mode)
+        {
+        case kHeaderServerOverrideModeHeaderPort:
+            t->required_input_upstream = kHeaderServerHeaderSize;
+            break;
+        case kHeaderServerOverrideModeHeaderProtocol:
+            t->required_input_upstream = kHeaderServerProtocolHeaderSize;
+            break;
+        case kHeaderServerOverrideModeLineMark:
+            t->required_input_upstream = kLineMarkSize;
+            break;
+        case kHeaderServerOverrideModeProxyProtocolSourceFields:
+            t->required_input_upstream = kHeaderServerProxyProtocolV1MaxHeaderSize;
+            break;
+        default:
+            assert(false);
+        }
         node->layer_group_prev_node = kNodeLayer4Stream;
         node->layer_group_next_node =
             ts->override_mode == kHeaderServerOverrideModeHeaderProtocol ? kNodeLayer4 : kNodeLayer4Stream;

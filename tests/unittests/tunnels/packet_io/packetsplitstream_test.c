@@ -47,10 +47,12 @@ static void recordInit(tunnel_t *t, line_t *packet)
     tunnelNextUpstreamInit(t, packet);
 }
 
-static void recordPayload(tunnel_t *t, line_t *packet, sbuf_t *buf)
+static input_result_t recordPayload(tunnel_t *t, line_t *packet, input_t *input)
 {
+    discard packet;
     twfRecord(twfTrace(t), 'U');
-    tunnelNextUpstreamPayload(t, packet, buf);
+    inputForward(input);
+    return kInputReady;
 }
 
 static void finishPacket(void *target)

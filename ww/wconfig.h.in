@@ -98,6 +98,10 @@
 #define WW_HAVE_SPLICE @WW_HAVE_SPLICE@
 #endif
 
+#ifndef WW_HAVE_TEE
+#define WW_HAVE_TEE @WW_HAVE_TEE@
+#endif
+
 #ifndef HAVE_SOCKETPAIR
 #define HAVE_SOCKETPAIR @HAVE_SOCKETPAIR@
 #endif

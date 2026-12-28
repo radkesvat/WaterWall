@@ -9,18 +9,24 @@ enum
     kReceiveCharge     = 4 * kMuxMaxDataFrameLength
 };
 
-static bool receive(mux_line_t *parent);
-
 static void runParser(void *userdata)
 {
     mux_line_t *parent = userdata;
-    if (receive(parent))
+    tunnel_t   *t         = parent->t;
+    line_t     *carrier   = parent->l;
+    const bool  up        = ! muxToCarrierUpstream(parent);
+    const bool  finishing = parent->parent_state->receive_finishing;
+    if (! finishing && tunnelInputHeld(t, carrier, up))
     {
-        if (parent->parent_state->receive_finishing)
-            tunnelCompleteFinish(parent->t, parent->l);
-        else
-            tunnelReleaseInput(parent->t, parent->l, ! muxToCarrierUpstream(parent));
+        // WW applies the result to the original blocked operation.
+        tunnelResumeInput(t, carrier, up);
+        return;
     }
+    // A gate opening can make an incomplete body streamable before the
+    // next read. An authorized drain can also finish a yielded batch.
+    stream_input_t *stream = inputStream(tunnelInput(t, carrier, up));
+    if (muxReactiveReceive(parent, stream) == kInputReady && finishing && tunnelFinishIsDeferred(t, carrier))
+        tunnelCompleteFinish(t, carrier);
 }
 
 static void wakeParser(void *userdata)
@@ -43,8 +49,6 @@ static void scheduleParser(mux_line_t *parent)
         tunnelFailLine(parent->t, parent->l);
         return;
     }
-    if (! state->receive_finishing)
-        tunnelHoldInput(parent->t, parent->l, ! muxToCarrierUpstream(parent));
 }
 
 static void releaseAssembly(mux_parent_state_t *state)
@@ -83,8 +87,7 @@ bool muxReactiveHasPendingData(const mux_line_t *child)
 void muxReactiveRevisit(mux_line_t *child, bool upstream)
 {
     mux_line_t               *parent = child->parent;
-    const mux_parent_state_t *state  = parent->parent_state;
-    if (! state->receive_depth && muxReactiveHasPendingData(child) && splicestreamBodyBytes(state->read_stream) &&
+    if (muxReactiveHasPendingData(child) && tunnelInputBytes(parent->t, parent->l, upstream) &&
         (tunnelStreamReaderGone(child->t, child->l, upstream) || canStreamPartial(child, upstream)))
         scheduleParser(parent);
 }
@@ -151,82 +154,82 @@ static void control(mux_line_t *parent, mux_line_t *child, mux_frame_t frame)
     }
 }
 
-static void loseIncompleteFrame(mux_line_t *parent)
+static void loseIncompleteFrame(mux_line_t *parent, stream_input_t *stream)
 {
     mux_parent_state_t *state = parent->parent_state;
     mux_line_t         *child = muxFindChildByConnectionId(parent, state->read_frame.cid);
     state->discard_frame      = true;
-    const size_t held         = splicestreamBodyBytes(state->read_stream);
+    const size_t held         = streamAvailable(stream);
     assert(held < state->read_remaining);
-    splicestreamDiscardFrameChunk(state->read_stream, held, false);
+    if (held)
+        streamConsume(stream, held);
     state->read_remaining -= held;
     if (child)
         tunnelFailLine(parent->t, child->l);
 }
 
-/* Assembly is uncharged only during the parser's active turn. Each
- * extracted chunk transfers to WW once. At yield, all remaining capacity
- * competes with the bound child directions under the same hard limit. */
-static bool settleAssembly(mux_line_t *parent, bool yielded)
+/* WW pays for carrier input on its own line. The same retained storage
+ * must fit the configured group capacity alongside decoded child input.
+ * Transfer this reservation on every turn, even when only a header remains. */
+static bool settleAssembly(mux_line_t *parent, stream_input_t *stream, bool yielded)
 {
     mux_parent_state_t *state           = parent->parent_state;
-    splice_stream_t    *stream          = state->read_stream;
     const bool          incomplete_data = state->reading_frame && state->read_frame.flags == kMuxFlagData &&
-                                 splicestreamBodyBytes(stream) < state->read_remaining;
-    if (! yielded)
+                                 streamAvailable(stream) < state->read_remaining;
+    if (! yielded && state->receive_finishing)
     {
-        if (splicestreamLength(stream) > kMuxMaxBufferedFrameLength)
+        if (incomplete_data && ! state->discard_frame)
+            loseIncompleteFrame(parent, stream);
+        else if (streamAvailable(stream) || (state->reading_frame && ! state->discard_frame))
             return false;
-        if (state->receive_finishing && incomplete_data && ! state->discard_frame)
-            loseIncompleteFrame(parent);
     }
     buffer_budget_t *budget = &state->receive->budget;
     const size_t     room   = bufferbudgetGetLimits(budget).charge - bufferbudgetGetUsage(budget).charge;
-    if (! splicestreamSettleCharge(stream, room))
+    if (! streamSettle(stream, room))
     {
-        if (! incomplete_data)
+        if (! incomplete_data || parent->l->aborting)
             return false;
-        loseIncompleteFrame(parent);
+        loseIncompleteFrame(parent, stream);
+        return true;
     }
-    const size_t charge = splicestreamCharge(stream);
+    const size_t charge = streamRetainedCost(stream).charge;
     if (! bufferbudgetTryAcquire(budget, (buffer_budget_cost_t) {.charge = charge}))
         return false;
     state->assembly_charge = charge;
     return true;
 }
 
-static bool receive(mux_line_t *parent)
+input_result_t muxReactiveReceive(mux_line_t *parent, stream_input_t *stream)
 {
-    tunnel_t           *t        = parent->t;
-    line_t             *carrier  = parent->l;
-    const bool          upstream = ! muxToCarrierUpstream(parent);
-    const mux_role_t   *role     = parent->role;
-    mux_parent_state_t *state    = parent->parent_state;
-    splice_stream_t    *stream   = state->read_stream;
+    tunnel_t           *t          = parent->t;
+    line_t             *carrier    = parent->l;
+    const bool          upstream   = ! muxToCarrierUpstream(parent);
+    const mux_role_t   *role       = parent->role;
+    mux_parent_state_t *state      = parent->parent_state;
     unsigned            operations = 0;
     size_t              charge     = 0;
     bool                yielded    = false;
 
-    assert(! state->receive_depth);
-    ++state->receive_depth;
     releaseAssembly(state);
     while (! carrier->aborting && (! parent->parent_finishing || state->receive_finishing))
     {
         if (! state->reading_frame)
         {
-            const mux_peek_result_t result = muxPeekFrameHeader(stream, &state->read_frame);
-            if (UNLIKELY(result == kMuxPeekInvalidLength))
+            if (streamAvailable(stream) < kMuxFrameLength)
+                break;
+            const uint8_t *header = streamPeek(stream, kMuxFrameLength);
+            if (! header)
+                return kInputReady;
+            if (UNLIKELY(muxInspectHeader(header, &state->read_frame) == kMuxPeekInvalidLength))
             {
                 muxLogRejectedReactiveHeader(upstream ? "MuxServer" : "MuxClient",
                                              muxNodeLabel(tunnelGetNode(t)),
-                                             stream,
+                                             header,
                                              state->read_frame.length);
-                --state->receive_depth;
                 tunnelFailLine(t, carrier);
-                return false;
+                return kInputReady;
             }
-            if (result == kMuxPeekNeedMore)
-                break;
+            streamConsume(stream, kMuxFrameLength);
             state->reading_frame  = true;
             state->read_remaining = state->read_frame.length;
             state->discard_frame  = false;
@@ -238,7 +241,7 @@ static bool receive(mux_line_t *parent)
             (! child || child->close_state != kMuxChildCloseOpen || ! tunnelDispatchAdmitCallback(child->l, t) ||
              tunnelStreamReaderGone(t, child->l, upstream)))
             state->discard_frame = true;
-        const uint32_t count = (uint32_t) min(splicestreamBodyBytes(stream), (size_t) state->read_remaining);
+        const uint32_t count = (uint32_t) min(streamAvailable(stream), (size_t) state->read_remaining);
         if (! count && state->read_remaining)
             break;
         const bool finished = count == state->read_remaining;
@@ -268,22 +271,27 @@ static bool receive(mux_line_t *parent)
         state->reading_frame = ! finished;
         if (! deliver)
         {
-            splicestreamDiscardFrameChunk(stream, count, finished);
+            if (count)
+                streamConsume(stream, count);
             if (finished && frame.flags != kMuxFlagData)
             {
                 control(parent, child, frame);
                 // Open refusal and last-child retirement can explicitly
                 // close this very parser, even inside its Payload frame.
                 if (! lineTunnelIsAttached(carrier, t))
-                    return false;
+                    return kInputReady;
             }
             continue;
         }
         if (finished && role->activity && ! state->receive_finishing)
             role->activity(t, child->l);
         child->first_data_delivered = true;
-        sbuf_t *body =
-            splicestreamMoveFrameChunk(stream, bufferpoolGetSpliceBuffer(lineGetBufferPool(carrier)), count, finished);
+        sbuf_t *body                = streamTakeBytes(stream, count);
+        if (! body)
+        {
+            tunnelFailLine(t, child->l);
+            return kInputReady;
+        }
         body = muxPrepareQueuedPayload(lineGetBufferPool(carrier), body);
         charge += sbufGetQueueCharge(body);
         if (child->pressure)
@@ -294,33 +302,20 @@ static bool receive(mux_line_t *parent)
             tunnelPrevDownstreamPayload(t, child->l, body);
     }
 
-    --state->receive_depth;
     if (carrier->aborting || (parent->parent_finishing && ! state->receive_finishing))
-        return false;
-    if (! settleAssembly(parent, yielded))
+        return kInputReady;
+    if (! settleAssembly(parent, stream, yielded))
     {
-        LOGW("Mux: carrier input cannot fit the receive budget (charge=%zu limit=%u)",
-             splicestreamCharge(stream),
+        LOGW("Mux: truncated carrier input or receive budget exceeded (bytes=%zu limit=%u)",
+             streamAvailable(stream),
              state->limits->parent_buffer_limit);
         tunnelFailLine(t, carrier);
-        return false;
+        return kInputReady;
     }
-    if (yielded)
-        scheduleParser(parent);
-    return ! yielded;
-}
-
-void muxReactiveReceive(mux_line_t *parent, sbuf_t *buf)
-{
-    mux_parent_state_t *state = parent->parent_state;
-    assert(! state->deferred->quiesced && ! parent->parent_finishing);
-    if (UNLIKELY(! splicestreamPush(state->read_stream, buf)))
-    {
-        tunnelFailLine(parent->t, parent->l);
-        return;
-    }
-    if (! state->receive_depth)
-        discard receive(parent);
+    if (! yielded)
+        return kInputReady;
+    scheduleParser(parent);
+    return kInputBlocked;
 }
 
 void muxReactiveFinishInput(mux_line_t *parent)
@@ -329,6 +324,10 @@ void muxReactiveFinishInput(mux_line_t *parent)
     state->receive_finishing  = true;
     if (state->deferred->quiesced)
         return;
-    if (wloopDeferPending(&state->continuation) || ! receive(parent))
-        tunnelDeferFinish(parent->t, parent->l);
+    tunnel_t  *t       = parent->t;
+    line_t    *carrier = parent->l;
+    const bool up      = ! muxToCarrierUpstream(parent);
+    if (wloopDeferPending(&state->continuation) ||
+        muxReactiveReceive(parent, inputStream(tunnelInput(t, carrier, up))) == kInputBlocked)
+        tunnelDeferFinish(t, carrier);
 }

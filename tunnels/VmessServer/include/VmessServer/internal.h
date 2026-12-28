@@ -16,10 +16,8 @@ void vmessserverUdpWritable(tunnel_t *t, line_t *line);
 void vmessserverFinishResponse(tunnel_t *t, line_t *l);
 void vmessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls);
 void vmessserverFallbackTask(tunnel_t *t, line_t *l);
-bool vmessserverSendFallbackPayload(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls, sbuf_t *buf);
+void vmessserverSendFallbackPayload(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls);
 
-bool vmessserverGatherHeader(vmessserver_lstate_t *ls, uint16_t needed);
-void vmessserverRetainActiveHead(vmessserver_lstate_t *ls);
 bool vmessserverStartFallback(tunnel_t *t, line_t *l);
 
 void vmessserverHoldPacketWriter(vmessserver_lstate_t *backend);
@@ -33,10 +31,10 @@ void vmessserverBackendChanged(vmessserver_lstate_t *remote);
 void vmessserverResumeInput(vmessserver_lstate_t *ls);
 void vmessserverUpdateUdpSourcePause(tunnel_t *t, line_t *client_l);
 bool vmessserverStartUdpBranch(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls, const address_context_t *target);
-bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls);
+bool vmessserverHandleInitialRequest(tunnel_t *t, line_t *l, vmessserver_lstate_t *ls, stream_input_t *stream);
 
 /* The wire carrier is borrowed normal; TCP service and UDP backend lines are owned normal. */
-void        vmessserverProcessInput(tunnel_t *t, line_t *line);
+input_result_t vmessserverProcessInput(tunnel_t *t, line_t *line, input_t *input);
 void        vmessserverFinishInput(vmessserver_lstate_t *ls);
 bool vmessserverDeliverUdp(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls, sbuf_t *payload, line_t **selected);
 bool        vmessserverRegisterApi(tunnel_t *t);

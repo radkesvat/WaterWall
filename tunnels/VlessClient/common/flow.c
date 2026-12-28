@@ -6,8 +6,8 @@ void vlessclientTryCompleteTcp(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
 {
     if (ls->kind != kVlessClientLineKindDirect || ! ls->request_sent || ! ls->response_complete)
         return;
-    assert(bufferreaderLength(&ls->reader) == 0 && bufferreaderHeaderLength(&ls->reader) == 0 &&
-           bufferreaderEntryCount(&ls->reader) == 0);
+    if (tunnelInputHasItem(t, l, true) || tunnelInputHasItem(t, l, false))
+        return;
     tunnelMakeTransparent(t, l);
 }
 

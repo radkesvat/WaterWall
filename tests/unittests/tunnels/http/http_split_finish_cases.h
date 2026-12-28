@@ -60,8 +60,9 @@ static void splitParkFinal(tunnel_t *wire, line_t *line, const tunnel_payload_pl
 
 static const tunnel_payload_admission_t split_admission = {.check = splitCheckFinal, .park = splitParkFinal};
 
-static void splitCaptureOutput(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static input_result_t splitCaptureOutput(tunnel_t *wire, line_t *line, input_t *input)
 {
+    sbuf_t        *buf   = inputTake(input);
     const size_t   n     = sbufGetLength(buf);
     const uint8_t *bytes = sbufGetRawPtr(buf);
     twfRequire(wire == split_wait.wire && (line == split_wait.first || line == split_wait.other_first),
@@ -81,6 +82,7 @@ static void splitCaptureOutput(tunnel_t *wire, line_t *line, sbuf_t *buf)
         *written += n;
     }
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void splitCaptureFinish(tunnel_t *wire, line_t *line)

@@ -9,8 +9,9 @@ void halfduplexclientTunnelDownstreamFinish(tunnel_t *t, line_t *child)
 
     // Check before detaching the child. After an earlier upload Finish,
     // main can still have obsolete input waiting for its discard action.
-    const bool upload_pending =
-        bufferqueueGetEntryCount(&pair->pending) != 0 || (pair->upload && tunnelPayloadPending(pair->upload, true));
+    const bool upload_pending = pair->detached_upload != NULL ||
+                                (pair->main && tunnelInputHasItem(t, pair->main, true)) ||
+                                (pair->upload && tunnelPayloadPending(pair->upload, true));
     const bool main_pending = pair->upload && pair->main && tunnelReceiverPayloadPending(t, pair->main, true);
 
     if (upload)

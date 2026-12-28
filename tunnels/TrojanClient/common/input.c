@@ -1,21 +1,36 @@
+#include "TrojanCommon/input.h"
+#include "ProxyClientCommon/udp_progress.h"
 #include "internal.h"
 
-#include "TrojanCommon/input.h"
-
-socks_address_result_t trojanclientReadUdpHeader(trojanclient_lstate_t *ls)
+input_result_t trojanclientDrainUdp(tunnel_t *t, line_t *l, line_t *application, stream_input_t *stream, bool finishing)
 {
-    if (ls->header_ready)
-        return kSocksAddressComplete;
-
-    const socks_address_result_t result = trojanReadUdpHeader(&ls->reader, &ls->body_length);
-    ls->header_ready                    = result == kSocksAddressComplete;
-    return result;
-}
-
-sbuf_t *trojanclientExtractUdpBody(trojanclient_lstate_t *ls)
-{
-    sbuf_t *result   = bufferreaderTakeBody(&ls->reader, ls->body_length);
-    ls->header_ready = false;
-    ls->body_length  = 0;
-    return result;
+    const size_t initial   = streamAvailable(stream);
+    unsigned     remaining = kTrojanUdpBurst;
+    while (streamAvailable(stream))
+    {
+        socks_address_t              target;
+        uint16_t                     length;
+        const socks_address_result_t result = trojanPeekUdp(stream, &target, &length, NULL);
+        if (result == kSocksAddressNeedMore)
+            break;
+        if (result == kSocksAddressInvalid)
+        {
+            if (finishing)
+                tunnelFailLine(t, l);
+            else
+                tunnelCloseFrom(t, l);
+            return kInputReady;
+        }
+        const bool spent = initial - streamAvailable(stream) >= kTunnelPayloadHandoffBytes || ! remaining;
+        if (proxyClientYieldUdp(t, l, application, kTrojanUdpBurst, spent, finishing))
+            return kInputBlocked;
+        sbuf_t *body = trojanTakeUdp(l, stream, &target, length);
+        if (! body)
+            break;
+        --remaining;
+        tunnelPrevDownstreamPayload(t, application, body);
+        if (application->aborting)
+            break;
+    }
+    return kInputReady;
 }

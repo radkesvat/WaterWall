@@ -2,8 +2,10 @@
 
 #include "loggers/network_logger.h"
 
-void blackholeTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t blackholeTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     discard t;
-    lineReuseBuffer(l, buf);
+    discard l;
+    inputDrop(input);
+    return kInputReady;
 }

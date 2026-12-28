@@ -9,7 +9,7 @@ void headerclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     // Destination-protocol mode records the incoming choice before switching to its TCP carrier.
     const uint8_t allowed  = ts->data_mode == kHeaderClientDataModeDestinationProtocol ? kAddressContextTransportBoth
                                                                                        : kAddressContextTransportTcp;
-    const uint8_t incoming = addresscontextSelectTransport(dest, allowed);
+    const uint8_t incoming = lineSelectInputTransport(t, l, allowed);
     if (incoming == 0)
     {
         tunnelLogTransportRefusal(t, dest, allowed);

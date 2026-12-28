@@ -6,7 +6,6 @@
 enum
 {
     kHpcRequiredPaddingLeft = 10,
-    kHpcDeliveryLimit       = 2 * 1024 * 1024,
 };
 typedef enum
 {
@@ -45,13 +44,12 @@ struct hpc_lstate_s
     hpc_lstate_t               *timer_prev, *timer_next;
     wtimer_t                   *timer;
     sbuf_t                     *request;
-    char                       *carry, *saved_header;
-    size_t                      carry_length;
+    char                       *saved_header;
+    size_t                      header_scanned;
     hps_header_t                response;
     hps_body_t                  body;
     uint64_t                    upload_remaining, progress_at, header_at, connect_at;
     unsigned                    informational;
     bool                        header_started : 1;
-    bool                        status_line_done : 1;
     bool                        accepted : 1;
 };

@@ -35,8 +35,9 @@ static void pqCheckQueueCharges(void)
                "shared receive or independent output charge changed at settlement");
 }
 
-static void pqRetentionChildSink(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pqRetentionChildSink(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     pqCheckQueueCharges();
     buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
@@ -44,16 +45,19 @@ static void pqRetentionChildSink(tunnel_t *t, line_t *l, sbuf_t *buf)
                "retained child delivery lost its frame bytes");
     ++pqRetentionChildDeliveries;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
-static void pqRetentionParentSink(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pqRetentionParentSink(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t *buf = inputTake(incoming);
     pqCheckQueueCharges();
     twfRequire(pqDeliveries < ARRAY_SIZE(pqRetentionPipes) && sbufIsSplice(buf) &&
                    sbufSpliceMetadata(buf).pipefd[0] == pqRetentionPipes[pqDeliveries],
                "a retained writer changed or reordered its private pipe");
     buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-    pqSink(t, l, buf);
+    pqObserveCarrier(t, l, buf);
+    return kInputReady;
 }
 
 static void caseIndependentSpliceRetention(void)
@@ -119,15 +123,17 @@ static void caseIndependentSpliceRetention(void)
     fixtureTeardown(&f);
 }
 
-static void pqSettledParentSink(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pqSettledParentSink(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t *buf = inputTake(incoming);
     pqCheckOutputCharge(pqFixture);
     const mux_parent_output_t *output = pqOutput(pqFixture);
     // Only the producer's trailing Close can still be queued on the first pop.
     twfRequire((! muxOutputCount(output) && ! muxOutputCharge(output)) ||
                    (! pqDeliveries && muxOutputCount(output) == 1 && muxOutputBytes(output) == kMuxFrameLength),
                "pop did not settle output charge before callback");
-    pqSpliceParentSink(t, l, buf);
+    pqObserveSplice(t, l, buf);
+    return kInputReady;
 }
 
 static void caseQueuedSpliceOutlivesChild(void)
@@ -191,10 +197,11 @@ static void caseQueuedSpliceNestedOutput(void)
     fixtureTeardown(&f);
 }
 
-static void pqFinishOnPipeDelivery(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pqFinishOnPipeDelivery(tunnel_t *t, line_t *l, input_t *input)
 {
-    pqAccountingChildSink(t, l, buf);
+    discard pqAccountingChildSink(t, l, input);
     pqFinish(pqFixture->mux, l);
+    return kInputReady;
 }
 
 static void caseQueuedSpliceChildDiesOnDelivery(void)

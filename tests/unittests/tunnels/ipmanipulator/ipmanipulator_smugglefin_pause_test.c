@@ -190,13 +190,15 @@ void ipmanipulatorUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *b
     lineReuseBuffer(l, buf);
 }
 
-void ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     downstream_entry_packets++;
     normal_downstream_packets++;
     sbufSetRecalculateChecksum(buf, false);
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 void ipmanipulatorDownstreamPayloadAfterSmuggleFin(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -259,11 +261,13 @@ void ipmanipulatorEmitUpstreamPreservingTuple(tunnel_t *t, line_t *l, sbuf_t *bu
     forward(t, l, buf);
 }
 
-static void receiveMirroredFin(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receiveMirroredFin(tunnel_t *t, line_t *l, input_t *input)
 {
     discard t;
+    discard l;
     mirrored_fin_packets++;
-    lineReuseBuffer(l, buf);
+    inputDrop(input);
+    return kInputReady;
 }
 
 static void envSetup(test_env_t *env)
@@ -377,6 +381,7 @@ static tunnel_t *createTestTunnel(tunnel_t *normal_upstream, tunnel_t *normal_do
     tunnelBindDown(t, fin_branch);
     tunnel_t *path[] = {normal_downstream, t, normal_upstream, fin_branch};
     discard   twfChainCreateForWorkers(path, ARRAY_SIZE(path), true, 2);
+    t->fnPayloadD                             = ipmanipulatorDownstreamPayload;
     fin_branch->fnPayloadU                    = receiveMirroredFin;
     ipmanipulator_tstate_t *state             = tunnelGetState(t);
     state->trick_smuggle_fin                  = true;
@@ -602,7 +607,7 @@ static void testUnrelatedFlowPasses(void)
     sbuf_t *unrelated_reverse = makeTcpPacket(0, 0xC0000202, 443, 0x0A000002, 23456, 400, 312, TCP_ACK | TCP_PSH, 12);
     require(! smugglefintrickDownstreamPayload(t, line, unrelated_reverse),
             "unrelated reverse flow was consumed by smuggle-fin");
-    ipmanipulatorDownstreamPayload(t, line, unrelated_reverse);
+    tunnelDownstreamPayload(t, line, unrelated_reverse);
     require(normal_downstream_packets == 1, "unrelated reverse flow was held behind the paused flow");
 
     runTimedMessage(0);

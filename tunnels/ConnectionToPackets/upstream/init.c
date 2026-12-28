@@ -34,6 +34,8 @@ void ctpTunnelUpstreamInit(tunnel_t *t, line_t *l)
     }
 
     const ctp_line_kind_t kind = rls->protocol == IP_PROTO_UDP ? kCtpLineKindUdp : kCtpLineKindTcp;
+    lineResolveInputTransport(
+        t, l, kind == kCtpLineKindTcp ? kAddressContextTransportTcp : kAddressContextTransportUdp);
 
     // Line state exists before any resolver, lwIP or scheduling work can observe it.
     ctpLinestateInitialize(ls, t, l, kind);

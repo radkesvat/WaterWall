@@ -1,6 +1,5 @@
 #include "internal.h"
 #include "tunnel_flow_advanced.h"
-#include "tunnel_stream.h"
 
 /* Every turn belongs to the proxy slot. It can submit more work without
  * another proxy callback reentering its parser or changing its route. */
@@ -12,7 +11,7 @@ void hpsSchedulePump(hps_session_t *s)
 
 enum
 {
-    kHpsWriteWait = kNotifyGateOpen | kNotifyWritable | kNotifyPressure
+    kHpsWriteWait = kNotifyGateOpen | kNotifyPressure
 };
 
 bool hpsCanWrite(hps_session_t *s, hps_direction_t d)
@@ -22,18 +21,21 @@ bool hpsCanWrite(hps_session_t *s, hps_direction_t d)
     const bool             final_upload = up && s->finishing_upload;
     if (tunnelNotifyPending(s->t, s->line, up, kHpsWriteWait))
         return false;
-    /* A chunked body can generate many writes from one input. Stop at
-     * the first blocked consumer, even when it opens silently. A wait on
-     * the entire line would include the proxy's own parked input. */
-    const bool body    = s->phase == kHpsExchange && ! dir->output;
-    const bool blocked = body && tunnelNeighborPayloadBlocked(s->t, s->line, up);
-    const bool paused  = ! final_upload && tunnelConsumerPaused(s->t, s->line, up);
-    if (! blocked && ! paused)
+    /* A body or a raw suffix can require many handoffs. Wait for the
+     * actual receiver. A generated control can enter behind a parked
+     * payload, and a final upload crosses advisory pressure. */
+    const bool data  = ! dir->output && (s->phase == kHpsExchange || s->phase == kHpsRelay || s->phase == kHpsFallback);
+    const bool drain = tunnelFinishIsDeferred(s->t, s->line);
+    if (data && ! final_upload)
+    {
+        const tunnel_progress_t progress = drain ? tunnelWriteDrain(s->t, s->line, up) : tunnelWrite(s->t, s->line, up);
+        return progress == kTunnelFlowProceed;
+    }
+    const bool blocked = data && tunnelNeighborPayloadBlocked(s->t, s->line, up);
+    if (! blocked && (final_upload || ! tunnelConsumerPaused(s->t, s->line, up)))
         return true;
-    const bool drain   = tunnelFinishIsDeferred(s->t, s->line);
-    const bool waiting = final_upload ? tunnelNotifyGateOpen(s->t, s->line, up, drain)
-                         : blocked    ? tunnelNotifyWritable(s->t, s->line, up, drain)
-                                      : tunnelNotifyPressure(s->t, s->line, up, drain);
+    const bool waiting =
+        final_upload ? tunnelNotifyGateOpen(s->t, s->line, up, drain) : tunnelNotifyPressure(s->t, s->line, up, drain);
     if (! waiting)
         tunnelFailLine(s->t, s->line);
     return false;
@@ -43,10 +45,9 @@ void hpsClearDirection(hps_session_t *s, hps_direction_t d)
 {
     hps_direction_state_t *dir = &s->directions[d];
     tunnelCancelNotify(s->t, s->line, d == kHpsUpstream, kHpsWriteWait);
-    hpsDiscardBuffer(s, &dir->input);
+    tunnelCancelRetry(s->t, s->line, d == kHpsUpstream);
+    dir->scanned = 0;
     hpsDiscardBuffer(s, &dir->output);
-    hpsDiscardBuffer(s, &dir->deferred);
-    hpsDiscardBuffer(s, &dir->incoming);
     hpsClearHeader(s, d);
     dir->header_at = 0;
 }
@@ -56,6 +57,7 @@ void hpsClearDirection(hps_session_t *s, hps_direction_t d)
 void hpsStopUpload(hps_session_t *s)
 {
     s->upload_stopped = true;
+    tunnelDiscardInput(s->t, s->line, true);
     hpsClearDirection(s, kHpsUpstream);
 }
 
@@ -63,7 +65,7 @@ static bool relayOwesBytes(hps_session_t *s, hps_direction_t d)
 {
     const hps_direction_state_t *dir = &s->directions[d];
     const bool                   up  = d == kHpsUpstream;
-    return (dir->input || dir->output || dir->deferred || tunnelReceiverPayloadPending(s->t, s->line, up)) &&
+    return (tunnelInputHasItem(s->t, s->line, up) || dir->output || tunnelReceiverPayloadPending(s->t, s->line, up)) &&
            ! tunnelStreamReaderGone(s->t, s->line, up);
 }
 
@@ -93,6 +95,7 @@ void hpsFail(hps_session_t *s, unsigned status)
     s->connect_at = 0;
     hpsStopUpload(s);
     hpsClearDirection(s, kHpsDownstream);
+    tunnelDiscardInput(s->t, s->line, false);
     const char *reason = "Bad Request";
     switch (status)
     {
@@ -144,43 +147,38 @@ void hpsFail(hps_session_t *s, unsigned status)
         s->phase = kHpsClosed;
 }
 
-static size_t retained(const hps_direction_state_t *dir)
+static size_t retained(hps_session_t *s, hps_direction_t d)
 {
-    return (dir->input ? sbufGetLength(dir->input) : 0) + (dir->output ? sbufGetLength(dir->output) : 0) +
-           (dir->deferred ? sbufGetLength(dir->deferred) : 0);
+    const hps_direction_state_t *dir = &s->directions[d];
+    return tunnelInputBytes(s->t, s->line, d == kHpsUpstream) + (dir->output ? sbufGetLength(dir->output) : 0);
 }
 
-static size_t backlog(const hps_direction_state_t *dir)
+static size_t backlog(hps_session_t *s, hps_direction_t d)
 {
-    /* A partial header needs the producer's next byte to make progress.
-     * Its size limit and charge still apply. */
-    return retained(dir) - (dir->header_at && dir->input ? sbufGetLength(dir->input) : 0);
+    if ((d == kHpsUpstream && s->upload_stopped) || (d == kHpsDownstream && s->finishing_upload))
+        return 0;
+    return retained(s, d) - s->directions[d].scanned;
 }
 
-static void updatePressure(hps_session_t *s, hps_direction_t d)
+/* Response storage can also pause uploads. Keep the session threshold
+ * separate from a callback blocked on that direction's own handoff. */
+static bool updatePressure(hps_session_t *s, hps_direction_t d, hps_direction_t incoming)
 {
-    const bool             up  = d == kHpsUpstream;
-    hps_direction_state_t *dir = &s->directions[d];
+    const bool up = d == kHpsUpstream;
     if (! up && (s->phase == kHpsRequest || s->phase == kHpsError))
-        return; // There is no backend to hold before route selection.
-    size_t pending = backlog(dir);
-    if (up)
-        pending += backlog(&s->directions[kHpsDownstream]);
+        return false;
+    const size_t   own     = backlog(s, d);
+    const uint64_t pending = own + (up ? (uint64_t) backlog(s, kHpsDownstream) : 0);
     const size_t limit = hpsSettings(s)->max_pending;
-    /* During a drain only the opposite producer remains. It can need
-     * reads for credit, even when the last write is still blocked. */
-    const bool draining = tunnelFinishIsDeferred(s->t, s->line);
-    if (draining)
-    {
-        tunnelRequireControlInput(s->t, s->line, up, true);
-        tunnelReleaseInput(s->t, s->line, up);
-    }
-    else if (dir->deferred)
-        tunnelHoldInput(s->t, s->line, up);
-    else if (pending >= limit * 3 / 4 || (pending > limit / 2 && tunnelInputHeld(s->t, s->line, up)))
+    if (pending >= limit * 3 / 4)
         tunnelHoldPressure(s->t, s->line, up);
     else if (pending <= limit / 2)
         tunnelReleaseInput(s->t, s->line, up);
+    /* A protocol turn or the other direction can finish this operation.
+     * Ask WW to reopen only the callback hold, through its normal retry. */
+    if (! own && d != incoming && tunnelInputHeld(s->t, s->line, up))
+        tunnelResumeInput(s->t, s->line, up);
+    return own && d == incoming;
 }
 
 void hpsDeliverPayload(hps_session_t *s, hps_direction_t d, sbuf_t *b)
@@ -205,36 +203,26 @@ static bool flush(hps_session_t *s, hps_direction_t d)
     return true;
 }
 
-static bool admitDeferred(hps_session_t *s, hps_direction_t d)
-{
-    hps_direction_state_t *dir = &s->directions[d];
-    if (! dir->deferred)
-        return false;
-    size_t room = hpsSettings(s)->max_pending - hpsPendingBytes(s);
-    if ((d == kHpsUpstream ? s->phase == kHpsRequest : s->response_header) && room > 1024)
-        room -= 1024;
-    const size_t n = min(min((size_t) 16384, sbufGetLength(dir->deferred)), room);
-    if (! n)
-        return false;
-    if (! hpsAppendInput(s, d, sbufGetRawPtr(dir->deferred), n))
-        hpsFail(s, 503);
-    else if (n == sbufGetLength(dir->deferred))
-        hpsDiscardBuffer(s, &dir->deferred);
-    else
-        sbufShiftRight(dir->deferred, n);
-    s->progress_at = hpsNowMs(s);
-    return true;
-}
-
 static bool relay(hps_session_t *s, hps_direction_t d)
 {
-    hps_direction_state_t *dir = &s->directions[d];
-    if (dir->output)
-        return flush(s, d);
-    sbuf_t **slot = dir->input ? &dir->input : &dir->deferred;
-    if (! *slot || ! hpsCanWrite(s, d))
+    const bool up = d == kHpsUpstream;
+    if ((up && s->upload_stopped) || (! up && s->finishing_upload))
         return false;
-    hpsDeliverPayload(s, d, tunnelTakeStreamPiece(s->line, slot));
+    if (s->directions[d].output)
+        return flush(s, d);
+    if (! tunnelInputHasItem(s->t, s->line, up) || ! hpsCanWrite(s, d))
+        return false;
+    input_t *input = tunnelInput(s->t, s->line, up);
+    /* A delimiter peek can leave a resident prefix in a private pipe.
+     * Restore onward padding if the relay now starts inside that prefix. */
+    const size_t n     = min(inputLength(input), (size_t) kTunnelPayloadHandoffBytes);
+    sbuf_t      *piece = streamTakeBytes(inputStream(input), n);
+    if (! piece)
+    {
+        s->phase = kHpsAbort;
+        return false;
+    }
+    hpsDeliverPayload(s, d, piece);
     return true;
 }
 
@@ -244,7 +232,7 @@ static bool exchange(hps_session_t *s, hps_direction_t d)
     if (dir->output)
         return flush(s, d);
     if (d == kHpsDownstream && s->response_header)
-        return hpsProcessResponse(s) || admitDeferred(s, d);
+        return hpsProcessResponse(s);
     if (d == kHpsUpstream && s->upload_stopped)
         return false;
     switch (hpsProcessBody(s, d))
@@ -255,10 +243,9 @@ static bool exchange(hps_session_t *s, hps_direction_t d)
         else
             s->phase = kHpsClosed;
         return true;
-    case kHpsStepNeedInput:
-        return admitDeferred(s, d);
     case kHpsStepProgress:
         return true;
+    case kHpsStepNeedInput:
     case kHpsStepBlocked:
         return false;
     }
@@ -294,7 +281,7 @@ static bool step(hps_session_t *s)
     switch (s->phase)
     {
     case kHpsRequest:
-        return hpsProcessRequest(s) || admitDeferred(s, kHpsUpstream);
+        return hpsProcessRequest(s);
     case kHpsConnect:
         return connectReply(s);
     case kHpsFallback:
@@ -314,11 +301,18 @@ static bool step(hps_session_t *s)
     return false;
 }
 
-void hpsPump(hps_session_t *s)
+static void hpsPump(hps_session_t *s)
 {
+    const uint64_t initial = (uint64_t) tunnelInputBytes(s->t, s->line, true) + tunnelInputBytes(s->t, s->line, false);
     for (unsigned i = 0; i < 64; ++i)
-        if (! step(s))
+    {
+        if (! step(s) || s->line->aborting)
             return;
+        const uint64_t remaining =
+            (uint64_t) tunnelInputBytes(s->t, s->line, true) + tunnelInputBytes(s->t, s->line, false);
+        if (initial - remaining >= kTunnelPayloadHandoffBytes && remaining)
+            break;
+    }
     hpsSchedulePump(s);
 }
 
@@ -327,9 +321,10 @@ static void finishPending(hps_session_t *s)
     hps_direction_t        d   = s->finishing_upload ? kHpsUpstream : kHpsDownstream;
     hps_direction_state_t *dir = &s->directions[d];
     if (tunnelNotifyPending(s->t, s->line, true, kNotifyTurn) ||
-        tunnelNotifyPending(s->t, s->line, s->finishing_upload, kHpsWriteWait))
+        tunnelNotifyPending(s->t, s->line, s->finishing_upload, kHpsWriteWait) ||
+        tunnelRetryPending(s->t, s->line, s->finishing_upload))
         return;
-    if (! s->finishing_upload && retained(dir) && ! hpsCanWrite(s, d))
+    if (! s->finishing_upload && retained(s, d) && ! hpsCanWrite(s, d))
         return;
     if (s->phase == kHpsExchange)
     {
@@ -351,14 +346,16 @@ static void finishPending(hps_session_t *s)
 
 void hpsProgress(tunnel_t *t, line_t *l)
 {
-    hpsRun(lineGetState(l, t));
+    discard hpsRun(lineGetState(l, t), kHpsNoDelivery);
 }
 
-void hpsRun(hps_session_t *s)
+input_result_t hpsRun(hps_session_t *s, hps_direction_t incoming)
 {
     if (hpsSettings(s)->workers[lineGetWID(s->line)].quiescing)
-        return;
+        return kInputReady;
     hpsPump(s);
+    if (s->line->aborting)
+        return kInputReady;
     const bool finishing = tunnelFinishIsDeferred(s->t, s->line);
     if (finishing && s->phase != kHpsClosed && s->phase != kHpsAbort)
         finishPending(s);
@@ -372,26 +369,44 @@ void hpsRun(hps_session_t *s)
             tunnelCloseFrom(s->t, s->line);
     }
     else if (finishing)
-        updatePressure(s, s->finishing_upload ? kHpsDownstream : kHpsUpstream);
+    {
+        /* The surviving peer may need to supply credit to finish a write. */
+        const bool up = ! s->finishing_upload;
+        tunnelRequireControlInput(s->t, s->line, up, true);
+        tunnelReleaseInput(s->t, s->line, up);
+    }
     else
     {
-        updatePressure(s, kHpsUpstream);
-        updatePressure(s, kHpsDownstream);
+        const bool upload   = updatePressure(s, kHpsUpstream, incoming);
+        const bool download = updatePressure(s, kHpsDownstream, incoming);
+        if (upload || download)
+            return kInputBlocked;
     }
+    return kInputReady;
 }
 
 void hpsFinish(hps_session_t *s, hps_direction_t d)
 {
     const bool up = d == kHpsUpstream;
-    if (s->phase == kHpsRequest || (up && (s->phase == kHpsConnect || s->phase == kHpsError || s->upload_stopped)) ||
-        ! tunnelCanSend(s->t, s->line, up))
+    if (s->phase == kHpsRequest)
+    {
+        if (tunnelInputHasItem(s->t, s->line, true))
+            tunnelFailLine(s->t, s->line);
         return;
-    if ((s->phase == kHpsRelay || s->phase == kHpsFallback) && ! retained(&s->directions[d]))
+    }
+    if ((up && (s->phase == kHpsError || s->upload_stopped)) || ! tunnelCanSend(s->t, s->line, up))
+        return;
+    if (up && s->phase == kHpsConnect)
+        s->phase = kHpsRelay; /* The departed client no longer needs the 200. */
+    if ((s->phase == kHpsRelay || s->phase == kHpsFallback) && ! retained(s, d))
         return;
     hpsDetachTimer(s);
     s->finishing_upload = up;
     if (up)
+    {
+        tunnelDiscardInput(s->t, s->line, false);
         hpsClearDirection(s, kHpsDownstream);
+    }
     else
     {
         hpsStopUpload(s);
@@ -399,7 +414,7 @@ void hpsFinish(hps_session_t *s, hps_direction_t d)
             hpsFail(s, 502);
     }
     /* Finish already follows older inputs at this slot. Its remaining
-     * work is only the private prefix or suffix for the surviving side. */
+     * work belongs to the delivered cursor and any generated header. */
     tunnelDeferFinish(s->t, s->line);
-    hpsRun(s);
+    discard hpsRun(s, kHpsNoDelivery);
 }

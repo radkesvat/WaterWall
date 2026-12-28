@@ -338,8 +338,8 @@ Downstream payload is treated as the response side of the integrity test.
 
 In stream mode:
 
-- buffers are staged in a `buffer_stream_t`
-- each complete expected chunk is read and verified in order
+- each response byte is checked as it arrives, using the current chunk number and byte offset
+- a mismatch fails the test immediately, even in a partial chunk
 - with `allow-early-response=false`, any response payload before request completion is treated as failure
 - trailing bytes after the expected sequence are treated as failure
 - the worker records verification immediately and counts success when its stream closes normally

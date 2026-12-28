@@ -12,8 +12,9 @@ bool socks5serverOpenTcp(tunnel_t *t, line_t *l, socks5server_lstate_t *ls)
     ls->phase              = kSocks5ServerPhaseTcpEstablished;
     ls->connect_reply_sent = true;
     tunnelPrevDownstreamPayload(t, l, socks5serverCreateCommandReply(l, kSocks5ReplySucceeded, NULL));
-    while (! bufferstreamIsEmpty(&ls->in_stream))
-        tunnelNextUpstreamPayload(t, l, bufferstreamTakeChunk(&ls->in_stream));
+    input_t *input = tunnelInput(t, l, true);
+    while (inputHasItem(input))
+        inputForward(input);
     tunnelMakeTransparent(t, l);
     return true;
 }

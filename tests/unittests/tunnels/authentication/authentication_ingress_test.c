@@ -1,8 +1,8 @@
 /* CTest: waterwall.authentication_ingress_unit
  * Real paired authentication handlers: maximum frames, fragmentation, coalescing,
  * callback reentry and terminal cleanup, with both supported medium pool tiers. */
+#include "../../../../tunnels/AuthenticationClient/common/internal.h"
 #include "../../../../tunnels/Internals/AuthenticationCommon/codec.h"
-#include "../../../../tunnels/Internals/AuthenticationCommon/stream.h"
 #include "AuthenticationClient/structure.h"
 #include "authentication_sync_peer.h"
 #include "fixtures/managed_lines.h"
@@ -124,8 +124,9 @@ static void established(tunnel_t *t, line_t *l)
         tunnelPrevDownstreamEst(t, l);
 }
 
-static void output(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t output(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     discard t;
     if (response_remaining == 0)
     {
@@ -173,7 +174,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
         memoryCopy(captured + captured_length, sbufGetRawPtr(b), sbufGetLength(b));
         captured_length += sbufGetLength(b);
         lineReuseBuffer(l, b);
-        return;
+        return kInputReady;
     }
     if (raw)
     {
@@ -223,7 +224,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
             finish_output = false;
             tunnelCloseFrom(t, l);
         }
-        return;
+        return kInputReady;
     }
     if (client_nested)
     {
@@ -236,7 +237,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
     if (! fragment)
     {
         tunnelPrevDownstreamPayload(t, l, b);
-        return;
+        return kInputReady;
     }
     /* Split the first header bytes and each normal output chunk. The copies
      * still use real pool tiers, so tiny payloads do not imply tiny capacity. */
@@ -250,10 +251,12 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
         tunnelPrevDownstreamPayload(t, l, part);
     }
     bufferpoolReuseBuffer(pools[0], b);
+    return kInputReady;
 }
 
-static void input(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t input(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t *b = inputTake(incoming);
     require(! dispatching_init, "control request escaped before the next Init returned");
     if (! raw && sbufGetLength(b) >= 77 &&
         sbufGetRawPtr(b)[68] == (kAuthenticationRequestTypePushUserStats | kAuthenticationBrotliFlag))
@@ -284,7 +287,7 @@ static void input(tunnel_t *t, line_t *l, sbuf_t *b)
             tunnelPrevDownstreamPayload(t, l, extra);
         }
         lineReuseBuffer(l, b);
-        return;
+        return kInputReady;
     }
     if (finish_input && sbufGetLength(b) >= 77 &&
         ((const uint8_t *) sbufGetRawPtr(b))[68] == kAuthenticationClientRequestTypeGetAllUsers)
@@ -292,12 +295,12 @@ static void input(tunnel_t *t, line_t *l, sbuf_t *b)
         finish_input = false;
         lineReuseBuffer(l, b);
         tunnelCloseFrom(t, l);
-        return;
+        return kInputReady;
     }
     if (! fragment)
     {
         tunnelNextUpstreamPayload(t, l, b);
-        return;
+        return kInputReady;
     }
     const uint32_t length = sbufGetLength(b);
     uint32_t       offset = 0;
@@ -309,6 +312,7 @@ static void input(tunnel_t *t, line_t *l, sbuf_t *b)
         tunnelNextUpstreamPayload(t, l, part);
     }
     bufferpoolReuseBuffer(pools[0], b);
+    return kInputReady;
 }
 
 static void setup(uint32_t medium)
@@ -364,6 +368,8 @@ static void setup(uint32_t medium)
     transport->fnPayloadU = input;
     transport->fnPayloadD = output;
     transport->fnEstD     = established;
+    client->required_input_downstream =
+        kAuthenticationClientMaxResponsePayload + kAuthenticationClientResponseEnvelopeHeaderSize;
     client->onLineCleanup = authenticationclientReleaseControlLine;
     client->onRetryUpstream = authenticationclientRetryControl;
     client->onProtocolProgress = authenticationclientControlReady;
@@ -713,23 +719,88 @@ static void testRequestsAndReentry(bool fragmented, bool nested)
     teardown();
 }
 
+static input_result_t recordControlPiece(tunnel_t *t, line_t *l, input_t *incoming)
+{
+    sbuf_t      *piece = inputTake(incoming);
+    const size_t n     = sbufGetLength(piece);
+    require(n && n <= kTunnelPayloadHandoffBytes, "request crossed the stream handoff limit");
+    if (! captured_length)
+        tunnelHoldUpstreamInput(t, l);
+    captured = memoryReAllocate(captured, captured_length + n);
+    memoryCopy(captured + captured_length, sbufGetRawPtr(piece), n);
+    captured_length += n;
+    lineReuseBuffer(l, piece);
+    return kInputReady;
+}
+
+static void testLargeControlWrite(bool cancel)
+{
+    setup(64 * 1024);
+    start();
+    transport->fnPayloadU = recordControlPiece;
+    const size_t length   = 2 * kTunnelPayloadHandoffBytes + 1U;
+    sbuf_t      *data     = bytesBuffer(NULL, length);
+    for (size_t i = 0; i < length; ++i)
+        sbufGetMutablePtr(data)[i] = (uint8_t) i;
+    require(authenticationclientSendRequest(client, kAuthenticationClientRequestTypePing, sbufGetRawPtr(data), length),
+            "large control request did not start");
+    require(captured_length == kTunnelPayloadHandoffBytes && state()->write_paused &&
+                tunnelRetryPending(client, observed_line, true) && ! authenticationclientSendPing(client),
+            "new control work overtook the retained request");
+    if (! cancel)
+    {
+        tunnelReleaseUpstreamInput(transport, observed_line);
+        require(captured_length == length + 77 && ! state()->write_paused &&
+                    ! tunnelRetryPending(client, observed_line, true) && GET_BE32(captured) == length + 73 &&
+                    ! memcmp(captured + 77, sbufGetRawPtr(data), length),
+                "control request was truncated, repeated or left the writer stopped");
+    }
+    lineReuseBuffer(observed_line, data);
+    teardown();
+}
+
 static void testIncompleteCompaction(void)
 {
     setup(64 * 1024);
     start();
-    buffer_stream_t stream = bufferstreamCreate(pools[0], 0);
-    sbuf_t         *first  = bytesBuffer("A", 1);
-    size_t          charge = sbufGetAllocationCharge(first);
-    bufferstreamPush(&stream, first);
-    bufferstreamPush(&stream, bytesBuffer("B", 1));
-    authenticationStreamCompactIncompleteBounded(&stream, 3, charge);
-    require(bufferstreamGetLength(&stream) == 2 && bufferstreamGetCharge(&stream) <= charge,
+    capture = true;
+    authenticationclientRequestPull(client);
+    capture = false; /* Subsequent Users pages travel through the normal peer. */
+    require(captured_length > 29 && state()->pull_in_flight, "missing held Users response");
+    sbuf_t *first = sbufCreateWithPadding(32U << 20, 64);
+    sbufAppendBytesInPlace(first, captured, 1);
+    tunnelDownstreamPayload(client, observed_line, first);
+    tunnelDownstreamPayload(client, observed_line, bytesBuffer(captured + 1, 1));
+    require(tunnelInputBytes(client, observed_line, false) == 2 &&
+                lineInputCost(observed_line, false).charge <= 128U * 1024U,
             "incomplete response fragments did not compact into the allowance");
-    sbuf_t *both = authenticationStreamReadExact(&stream, 2);
-    require(memcmp(sbufGetRawPtr(both), "AB", 2) == 0, "compaction changed byte order");
-    bufferpoolReuseBuffer(pools[0], both);
-    bufferstreamDestroy(&stream);
+    tunnelDownstreamPayload(client, observed_line, bytesBuffer(captured + 2, (uint32_t) (captured_length - 2)));
+    require(! state()->pull_in_flight && authenticationclientIsReady(client) &&
+                ! lineInputCost(observed_line, false).charge,
+            "compaction changed byte order or retained the completed response");
     teardown();
+}
+
+static void testTruncatedEnvelope(void)
+{
+    for (unsigned side = 0; side < 2; ++side)
+    {
+        setup(64 * 1024);
+        start();
+        const bool upstream = side != 0;
+        uint8_t    header[4];
+        put32(header, 77);
+        if (upstream)
+            tunnelUpstreamPayload(server, observed_line, bytesBuffer(header, sizeof(header)));
+        else
+            tunnelDownstreamPayload(client, observed_line, bytesBuffer(header, sizeof(header)));
+        require(lineInputCost(observed_line, upstream).bytes == sizeof(header), "partial input was lost");
+        tunnelCloseFrom(transport, observed_line);
+        require(! lineIsAlive(observed_line) && observed_line->aborting &&
+                    ! lineInputCost(observed_line, upstream).charge,
+                "truncated control envelope completed normally or retained input");
+        teardown();
+    }
 }
 
 static void testClientReentry(bool burst)
@@ -898,9 +969,9 @@ static void testPreauthRetention(void)
     tunnelUpstreamPayload(server, observed_line, carrier);
     for (unsigned i = 0; i < 100; ++i)
     {
-        size_t bytes, charge, entries;
-        authTestPeerInputRetention(server, observed_line, &bytes, &charge, &entries);
-        require(bytes == 68 + i && charge <= 128 * 1024, "pre-auth incomplete input retained oversized backing charge");
+        require(tunnelInputBytes(server, observed_line, true) == 68 + i &&
+                    lineInputCost(observed_line, true).charge <= 128 * 1024,
+                "pre-auth incomplete input retained oversized backing charge");
         tunnelUpstreamPayload(server, observed_line, bytesBuffer((const uint8_t *) sbufGetRawPtr(message) + 68 + i, 1));
     }
     tunnelUpstreamPayload(server,
@@ -967,7 +1038,10 @@ int main(void)
     testRequestsAndReentry(false, false);
     testRequestsAndReentry(true, false);
     testRequestsAndReentry(false, true);
+    testLargeControlWrite(false);
+    testLargeControlWrite(true);
     testIncompleteCompaction();
+    testTruncatedEnvelope();
     testClientReentry(false);
     testClientReentry(true);
     testEmptyDeliveries();

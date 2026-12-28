@@ -15,6 +15,7 @@ static void headerSetup(est_fixture_t *f)
     estFixtureSetup(f, sizeof(headerserver_tstate_t), sizeof(headerserver_lstate_t));
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->line), IP_PROTO_TCP);
     f->node->fnInitU    = headerserverTunnelUpstreamInit;
+    f->node->fnFinishU     = headerserverTunnelUpstreamFinish;
     f->node->fnPayloadU = headerserverTunnelUpstreamPayload;
     f->node->onLineCleanup = headerserverCleanup;
 }
@@ -40,6 +41,7 @@ static void headerSignals(est_fixture_t *f, line_t *l)
 static void headerRequireTransparent(est_fixture_t *f)
 {
     twfRequire(tunnelIsTransparentForLine(f->node, f->line), "HeaderServer stayed active after routing settled");
+    twfRequire(! tunnelInputHasItem(f->node, f->line, true), "HeaderServer retained input across transparency");
     twfRequireLineStateZeroed(f->line, f->node, "HeaderServer retained state after handoff");
 }
 
@@ -300,8 +302,9 @@ static sbuf_t *headerPipe(line_t *l, const void *data, uint32_t length, uint32_t
 }
 
 static sbuf_t *expected_header_identity;
-static void    headerCapture(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t headerCapture(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t        *buf      = inputTake(input);
     est_fixture_t *f        = estContext(t);
     bool           upstream = t == f->next;
     size_t        *length   = upstream ? &f->up_len : &f->down_len;
@@ -315,6 +318,7 @@ static void    headerCapture(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
     if (upstream && f->on_up != NULL)
         f->on_up(f, l);
+    return kInputReady;
 }
 
 static void headerNestedInit(est_fixture_t *f, line_t *l)
@@ -367,6 +371,7 @@ static void testHeaderSplice(void)
         headerSetup(&f);
         ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode =
             kHeaderServerOverrideModeProxyProtocolSourceFields;
+        f.next->fnPayloadU = headerCapture;
         tunnelUpstreamInit(f.node, f.line);
         uint8_t  proxy[400] = {0};
         uint32_t length;
@@ -745,14 +750,55 @@ static void testTruncatedHeader(void)
         kHeaderServerOverrideModeProxyProtocolSourceFields;
     tunnelNextUpstreamInit(f.prev, f.line);
     tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, "PROXY ", 6));
+    const size_t charge = lineInputCost(f.line, true).charge;
     for (unsigned i = 0; i < 10; ++i)
         tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, "", 0));
-    headerserver_lstate_t *ls = lineGetState(f.line, f.node);
-    twfRequire(bufferstreamGetEntryCount(&ls->read_stream) == 1, "empty input accumulated in the parser");
+    twfRequire(tunnelInputBytes(f.node, f.line, true) == 6 && lineInputCost(f.line, true).charge == charge,
+               "empty input accumulated in the parser");
     tunnelCloseFrom(f.prev, f.line);
-    twfRequire(! lineIsAlive(f.line) && f.init_count == 0 && f.up_finish_count == 0 && f.down_finish_count == 0,
+    twfRequire(! lineIsAlive(f.line) && f.line->aborting && ! lineInputCost(f.line, true).charge && f.init_count == 0 &&
+                   f.up_finish_count == 0 && f.down_finish_count == 0,
                "truncated input initialized or finished an unused branch");
     estFixtureDestroy(&f);
+}
+
+static void testProxyOptions(void)
+{
+    const uint8_t header[]      = {13,   10,   13,  10, 0, 13, 10,  'Q', 'U', 'I', 'T', 10,   0x21, 0x11,
+                                   0xff, 0xff, 192, 0,  2, 1,  198, 51,  100, 1,   4,   0xd2, 1,    0xbb};
+    const uint8_t options[1024] = {0};
+    for (unsigned complete = 0; complete < 2; ++complete)
+    {
+        est_fixture_t f;
+        headerSetup(&f);
+        ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode =
+            kHeaderServerOverrideModeProxyProtocolSourceFields;
+        tunnelNextUpstreamInit(f.prev, f.line);
+        const uint16_t source_port = lineGetSourceAddressContext(f.line)->port;
+        tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, header, sizeof(header)));
+        size_t remaining = UINT16_MAX - kHeaderServerProxyProtocolV2Ipv4AddressSize;
+        while (remaining > 1)
+        {
+            const size_t count = min(sizeof(options), remaining - 1);
+            tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, options, count));
+            twfRequire(f.init_count == 0 && ! lineInputCost(f.line, true).charge &&
+                           lineGetSourceAddressContext(f.line)->port == source_port,
+                       "v2 ignored fields accumulated or published the route before the last byte");
+            remaining -= count;
+        }
+        if (complete)
+        {
+            tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, "xA", 2));
+            twfRequire(f.init_count == 1 && f.up_len == 1 && f.up[0] == 'A' &&
+                           lineGetSourceAddressContext(f.line)->port == 1234,
+                       "v2 options leaked into the application or hid the selected source");
+            headerRequireTransparent(&f);
+        }
+        tunnelCloseFrom(f.prev, f.line);
+        twfRequire(! lineIsAlive(f.line) && f.line->aborting == ! complete && f.up_finish_count == complete,
+                   "v2 options reached the wrong terminal state");
+        estFixtureDestroy(&f);
+    }
 }
 
 int main(void)
@@ -761,6 +807,7 @@ int main(void)
     TEST_RUN_CASE(testQueuedStartup);
     TEST_RUN_CASE(testConstantDatagramPort);
     TEST_RUN_CASE(testTruncatedHeader);
+    TEST_RUN_CASE(testProxyOptions);
     TEST_RUN_CASE(testHeaderProtocol);
     TEST_RUN_CASE(testHeaderMark);
     TEST_RUN_CASE(testLargeQueuedInput);

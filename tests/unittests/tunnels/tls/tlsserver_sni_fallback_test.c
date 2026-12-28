@@ -90,11 +90,6 @@ static void setup(fixture_t *f, const char *sni, int version, bool fallback)
     tlsserver_tstate_t *ts       = tunnelGetState(f->tls);
     ts->expected_sni             = expected_sni;
     ts->fallback_tunnel          = fallback ? f->cover : NULL;
-    ts->fallback_replay_config   = (fallback_replay_config_t) {
-          .max_batch_bytes  = kTlsServerMaxFallbackPendingBytes,
-          .zero_delay_mode  = kFallbackReplayImmediate,
-          .compact_ordinary = true,
-    };
     SSL_CTX_set_tlsext_servername_callback(f->ctx, tlsserverOnServername);
     SSL_CTX_set_tlsext_servername_arg(f->ctx, ts);
     if (fallback)
@@ -349,10 +344,8 @@ static void reentrantInitCase(uint32_t delay_ms, int action, bool plaintext)
     }
     else
     {
-        const buffer_budget_cost_t limits =
-            bufferbudgetGetLimits(&((tlsserver_lstate_t *) lineGetState(f.line, f.tls))->fallback_budget);
-        twfRequire(limits.charge == (delay_ms != 0 ? kTlsServerMaxFallbackCharge : SIZE_MAX),
-                   "TLS fallback retention policy changed outside delayed replay");
+        twfRequire(tunnelInputBytes(f.tls, f.line, true) == (delay_ms ? n + 5 : 0),
+                   "fallback transcript did not follow the line's upload cursor");
         if (g_fallback_finish_task.pending)
         {
             fallbackFinishDriveDelayedTask();
@@ -370,6 +363,22 @@ static void reentrantInitCase(uint32_t delay_ms, int action, bool plaintext)
     teardown(&f);
 }
 
+typedef struct transcript_check_s
+{
+    fixture_t     *fixture;
+    const uint8_t *expected;
+    size_t         length;
+} transcript_check_t;
+
+static void checkTranscript(void *userdata)
+{
+    transcript_check_t *check  = userdata;
+    stream_input_t     *stream = inputStream(tunnelInput(check->fixture->tls, check->fixture->line, true));
+    twfRequire(streamAvailable(stream) == check->length, "retained transcript length changed");
+    const uint8_t *actual = streamPeek(stream, check->length);
+    twfRequire(actual && memcmp(actual, check->expected, check->length) == 0, "compaction changed the original bytes");
+}
+
 static void compactTranscriptCase(void)
 {
     twfSetCase("tiny fragments retain compact transcript allocations");
@@ -383,28 +392,14 @@ static void compactTranscriptCase(void)
     for (size_t i = 0; i < sizeof(expected); ++i)
     {
         sendBytes(&f, expected + i, 1);
-        tlsserver_lstate_t *state    = lineGetState(f.line, f.tls);
-        size_t              retained = 0;
-        c_foreach(chunk, bs_doublequeue_t, state->fallback_probe.q)
-        {
-            retained += sizeof(sbuf_t) + sbufGetTotalCapacity(*chunk.ref);
-        }
-        twfRequire(retained <= 32768, "tiny fragments retained more than 32 KiB of transcript buffers");
+        twfRequire(lineInputCost(f.line, true).charge <= 32768,
+                   "tiny fragments retained more than 32 KiB of transcript buffers");
     }
     tlsserver_lstate_t *ls = lineGetState(f.line, f.tls);
     twfRequire(lineIsAlive(f.line) && ! ls->tls_committed && f.fallback.next_init == 0,
                "incomplete transcript must remain unassigned");
-    size_t allocation_bytes = 0;
-    c_foreach(i, bs_doublequeue_t, ls->fallback_probe.q)
-    {
-        allocation_bytes += sizeof(sbuf_t) + sbufGetTotalCapacity(*i.ref);
-    }
-    twfRequire(allocation_bytes <= 32768, "8201 tiny input bytes retained more than 32 KiB of transcript buffers");
-    uint8_t actual[sizeof(expected)];
-    bufferstreamCopyBytesAt(&ls->fallback_probe, 0, actual, sizeof(actual));
-    twfRequire(bufferstreamGetLength(&ls->fallback_probe) == sizeof(expected) &&
-                   memcmp(actual, expected, sizeof(actual)) == 0,
-               "compaction changed the original bytes");
+    transcript_check_t check = {&f, expected, sizeof(expected)};
+    fallbackFixtureTurn(f.tls, f.line, checkTranscript, &check);
     teardown(&f);
 }
 
@@ -422,7 +417,7 @@ static void tlsCase(const char *sni, bool fallback, bool match)
     {
         tlsserver_lstate_t *ls = lineGetState(f.line, f.tls);
         twfRequire(lineIsAlive(f.line) && ls->tls_committed && f.protected.next_init == 0 && f.wire.prev_payload > 0 &&
-                       bufferstreamIsEmpty(&ls->fallback_probe),
+                       ! tunnelInputHasItem(f.tls, f.line, true),
                    "matching TLS commitment");
         completeProtected(&f);
         f.prev->fnEstD = twfPrevEst;
@@ -499,7 +494,8 @@ static void transcriptLimitCase(bool overflow)
     discard hello(&f, bytes, n, false);
     f.fallback.capture          = capture;
     f.fallback.capture_capacity = (uint32_t) n;
-    sendBytes(&f, bytes, n);
+    sendBytes(&f, bytes, 1);
+    sendBytes(&f, bytes + 1, n - 1);
     if (overflow)
     {
         twfRequire(! lineIsAlive(f.line) && f.fallback.next_init == 0 && f.protected.next_init == 0,

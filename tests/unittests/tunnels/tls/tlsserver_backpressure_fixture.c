@@ -15,12 +15,12 @@
 
 /* Observe the actual TLS entry. An intermediate tunnel could accept and
  * forward plaintext while this receiver remained blocked. */
-void __real_tlsserverTunnelDownstreamPayload(tunnel_t *tls, line_t *child, sbuf_t *buf);
-void __wrap_tlsserverTunnelDownstreamPayload(tunnel_t *tls, line_t *child, sbuf_t *buf);
-void __wrap_tlsserverTunnelDownstreamPayload(tunnel_t *tls, line_t *child, sbuf_t *buf)
+input_result_t __real_tlsserverTunnelDownstreamPayload(tunnel_t *tls, line_t *child, input_t *input);
+input_result_t __wrap_tlsserverTunnelDownstreamPayload(tunnel_t *tls, line_t *child, input_t *input);
+input_result_t __wrap_tlsserverTunnelDownstreamPayload(tunnel_t *tls, line_t *child, input_t *input)
 {
-    mxbObservePlaintext(tls, child, buf);
-    __real_tlsserverTunnelDownstreamPayload(tls, child, buf);
+    mxbObservePlaintext(tls, child, streamArrival(inputStream(input)));
+    return __real_tlsserverTunnelDownstreamPayload(tls, child, input);
 }
 
 void mxbTlsServerCreate(mxb_fixture_t *fixture)

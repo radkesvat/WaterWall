@@ -9,13 +9,13 @@
  * SpeedLimit drain-timer failure injection.
  *
  * A drain timer that cannot be created means the queued bytes of that one line can never leave. That is a
- * per-line resource failure. SpeedLimit must recycle everything it owned, abort that line and run each
+ * per-line resource failure. SpeedLimit must fail that line so WW settles its input and runs each
  * cleanup exactly once without an orderly Finish. Every other line must stay usable.
  *
  * Initial and partial schedules, final handoff and retry rearm are covered.
  *   1. the first upstream schedule, with every byte still in the queue;
  *   2. the first downstream schedule, same ownership state;
- *   3. a reschedule after a partial slice, with a detached send buffer in flight;
+ *   3. a pacing wake refused before taking a partial slice;
  *   4. a final stream handoff when a new timer would be refused.
  */
 #include "SpeedLimit/interface.h"
@@ -290,19 +290,15 @@ static void caseRescheduleAfterPartialSliceFails(void)
 
     wtimer_t *armed_timer = ls->up.timer;
 
-    // Enough tokens for a slice but not for the whole queued buffer, so the drain detaches a send buffer and then
-    // has to arm a follow-up timer, which is the call that fails.
+    // A partial grant must reserve the next wake before spending credit or advancing the WW cursor.
     grantLineTokens(&fixture, l, kTestPayloadLength / 4U);
     timerInjectionReset(1);
     trafficshaperTimerCallback(armed_timer);
 
     twfRequireEqualText(fixture.trace.seq, "I", "an orderly Finish escaped after required bytes were lost");
     twfRequire(l->aborting, "missing Abort on drain refusal");
-    twfRequireEqualU32(fixture.trace.next_payload, 0, "the detached slice was forwarded after the close decision");
-    // one detached slice plus the remainder still sitting in the queue
-    twfRequireEqualU32(twfRecycleCount() - recycled_start,
-                       2,
-                       "the detached slice and the queued remainder were not each recycled once");
+    twfRequireEqualU32(fixture.trace.next_payload, 0, "the refused slice reached its receiver");
+    twfRequireEqualU32(twfRecycleCount() - recycled_start, 1, "the unsplit WW item was not recycled exactly once");
     twfRequireLineStateZeroed(l, fixture.speedlimit, "the failing line state was not zeroed");
     twfRequire(! lineIsAlive(l) && twfLineRefCount(l) == 1, "failed line retained a participant or reference");
 
@@ -407,12 +403,14 @@ static void checkFailedLineCleanup(tunnel_t *t, line_t *line, line_cleanup_reaso
         twfRequire(fixture->borrower_cleanups == 1 && ++fixture->owner_cleanups == 1, "wrong owner cleanup order");
 }
 
-static void checkSurvivingOutput(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t checkSurvivingOutput(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t               *buf     = inputTake(input);
     speedlimit_fixture_t *fixture = container_of(twfTrace(t), speedlimit_fixture_t, trace);
     twfRequire(line == fixture->survivor && ! lineIsAlive(fixture->failed_line),
                "shared credit delivered payload on the wrong line or during the failed line's close");
-    twfNextPayload(t, line, buf);
+    twfRecordNextPayload(t, line, buf);
+    return kInputReady;
 }
 
 static void caseFailureWithSharedCredit(void)
@@ -465,15 +463,17 @@ static void runPacketDrain(traffic_shaper_t *shaper)
     wtimerDelete(timer);
 }
 
-static void checkPacedPacket(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t checkPacedPacket(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(sbufGetLength(buf) == 8 && sbufGetRawPtr(buf)[0] == 0xA1 && sbufGetRawPtr(buf)[7] == 0xB2 &&
                    sbufGetRecalculateChecksum(buf),
                "paced packet lost data or checksum intent");
     if (t->prev != NULL)
-        twfNextPayload(t, line, buf);
+        twfRecordNextPayload(t, line, buf);
     else
-        twfPrevPayload(t, line, buf);
+        twfRecordPrevPayload(t, line, buf);
+    return kInputReady;
 }
 
 static void casePacketPacingAndFailure(bool upstream)
@@ -537,7 +537,7 @@ static void casePacketPacingAndFailure(bool upstream)
 
     drainLineTokens(&fixture, line);
     /* Force ordinary queue admission refusal while one packet waits. */
-    bufferbudgetInit(shaper->budget, (buffer_budget_cost_t) {8, kSpeedLimitMaxQueueCharge});
+    bufferbudgetInit(shaper->budget, (buffer_budget_cost_t) {8, kSpeedLimitPacketQueueCharge});
     send(t, line, makePayload(&fixture, 8));
     send(t, line, makePayload(&fixture, 1));
     twfRequire(trafficshaperPending(shaper) == 1 && shaper->packet_hold, "refusal discarded admitted packets");
@@ -552,7 +552,7 @@ static void casePacketPacingAndFailure(bool upstream)
     twfRequire(*sent == 12, "the packet direction did not recover after timer refusal");
 
     // The packet role still needs an independent release turn, even
-    // with an exact grant. Refuse it after the whole packet is detached.
+    // with an exact grant. Refuse it before the whole packet is taken.
     drainLineTokens(&fixture, line);
     timerInjectionReset(0);
     send(t, line, makePayload(&fixture, 4));
@@ -561,7 +561,7 @@ static void casePacketPacingAndFailure(bool upstream)
     runPacketDrain(shaper);
     twfRequire(*sent == 12 && g_timer_calls == 1 && trafficshaperPending(shaper) == 0 && ! shaper->packet_hold &&
                    trafficshaperPending(opposite) == 1 && lineIsAlive(line),
-               "a refused final packet timer leaked its candidate or damaged the other direction");
+               "a refused final packet timer leaked its packet or damaged the other direction");
 
     speedlimitTunnelWorkerQuiesce(t, 0, wwLifecycleStartupRollback());
     speedlimitTunnelWorkerStop(t, 0, wwLifecycleStartupRollback());

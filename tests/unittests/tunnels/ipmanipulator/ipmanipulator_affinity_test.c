@@ -121,8 +121,9 @@ static line_t *packetLine(wid_t wid)
     return tunnelchainGetWorkerPacketLine(fixture.chain, wid);
 }
 
-static void capturePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t capturePacket(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     require(t == fixture.next || t == fixture.prev, "continuation forwarded to the wrong neighbour");
     require(lineIsOnCurrentWorker(l) && l == packetLine(lineGetWID(l)), "handoff reused a foreign packet line");
     require(fixture.capture_count < kCaptures && sbufGetLength(buf) <= sizeof(fixture.captures[0].bytes),
@@ -134,6 +135,7 @@ static void capturePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
                                       .length             = sbufGetLength(buf)};
     memoryCopy(capture->bytes, sbufGetRawPtr(buf), capture->length);
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void invokeMessage(void *context)

@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 192
+EXPECTED_TOTAL_ABORTS = 195
 
 
 # ---------------------------------------------------------------------------
@@ -382,8 +382,10 @@ MANIFEST = [
      "queued work on a live loop must have a continuation"),
     ("ww/net/tunnel_flow.c", "flowWorker", 1, "LOGF",
      "managed input and producer state require a registered normal line"),
-    ("ww/net/tunnel_queue.c", "dispatchUnlinkEvent", 1, "LOGF",
-     "a queue budget observer must accept a release"),
+    ("ww/net/tunnel_queue.c", "dispatchInputRelease", 2, "LOGF",
+     "input storage cannot underflow and a budget observer must accept every release"),
+    ("ww/net/tunnel_dispatch.c", "invokePayload", 2, "LOGF",
+     "a record must be settled once and a shared packet line cannot hold a blocked operation"),
     ("ww/net/tunnel_dispatch.c", "enterLine", 1, "LOGF",
      "a temporary lifetime hold must never wrap the counter"),
     ("ww/net/tunnel_dispatch.c", "leaveLine", 1, "LOGF",
@@ -489,9 +491,9 @@ EXCLUSIONS = [
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
      ("return false;",),
      "Category-C: shared shaping timer/continuation refusal returns to the line adapter"),
-    ("tunnels/SpeedLimit/common/helpers.c", "speedlimitCloseLineOnDrainFailure",
+    ("tunnels/SpeedLimit/common/helpers.c", "speedlimitClose",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},
-     ("tunnelFailLine(tunnel, line);",),
+     ("tunnelFailLine(state->tunnel, state->line);", "trafficshaperDestroy(shaper);"),
      "Category-C: SpeedLimit shaping failure closes and settles only the affected line"),
     ("tunnels/HalfDuplexServer/upstream/payload.c", "checkWaitingLimit",
      {"terminateProgram": 0, "abortProgramNow": 0, "requestProgramShutdown": 0},

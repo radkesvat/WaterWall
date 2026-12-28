@@ -592,10 +592,10 @@ void ipmanipulatorOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_contex
 void ipmanipulatorOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 
 void ipmanipulatorUpstreamInit(tunnel_t *t, line_t *l);
-void ipmanipulatorUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t ipmanipulatorUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void ipmanipulatorUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void ipmanipulatorDownstreamPayloadAfterDecode(tunnel_t *t, line_t *l, sbuf_t *buf);
 void ipmanipulatorDownstreamPayloadAfterSmuggleFin(tunnel_t *t, line_t *l, sbuf_t *buf);
 

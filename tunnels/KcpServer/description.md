@@ -311,6 +311,10 @@ session preserves a carrier still needed by another.
 
 #### Backpressure behavior
 
+KCP takes each accepted write before applying its send threshold. These
+bytes can keep draining over the carrier after the application detaches.
+Writes still waiting for delivery use the application line's own budget.
+
 Local KCP pressure stops new service writes at this node. WaterWall
 queues in-flight writes until the backlog falls below the threshold.
 Acknowledgements can reopen that input even while the carrier still

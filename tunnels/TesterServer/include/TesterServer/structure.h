@@ -53,10 +53,10 @@ typedef struct testerserver_tstate_s
 
 typedef struct testerserver_lstate_s
 {
-    buffer_stream_t        read_stream;
     buffer_queue_t         response_queue;
 
     uint8_t  request_rx_index;
+    uint32_t request_rx_offset;
     uint8_t  response_tx_index;
     uint8_t  flow_id;
     uint32_t response_tx_offset;
@@ -85,7 +85,7 @@ void testerserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_c
 
 void testerserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void testerserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void testerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t testerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void testerserverTunnelUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
 void testerserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void testerserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
@@ -93,12 +93,12 @@ void testerserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 void testerserverTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void testerserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void testerserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void testerserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t testerserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void testerserverTunnelDownstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
 void testerserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void testerserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
-void     testerserverLinestateInitialize(testerserver_lstate_t *ls, buffer_pool_t *pool);
+void     testerserverPreparePacketLine(testerserver_lstate_t *ls);
 void     testerserverLinestateDestroy(testerserver_lstate_t *ls);
 void     testerserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void     testerserverFail(tunnel_t *t, line_t *l, const char *reason);
@@ -107,6 +107,7 @@ uint32_t testerserverGetChunkSize(tunnel_t *t, uint8_t index);
 uint64_t testerserverGetRemainingBytes(tunnel_t *t, uint8_t index);
 sbuf_t  *testerserverCreatePayload(tunnel_t *t, line_t *l, uint8_t chunk_index, uint32_t chunk_offset,
                                    uint32_t payload_len, testerserver_direction_e direction);
+bool     testerserverVerifyStreamInput(tunnel_t *t, line_t *l, const sbuf_t *buf);
 bool     testerserverVerifyChunk(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t chunk_index,
                                  testerserver_direction_e direction, uint32_t *bad_offset, uint8_t *expected,
                                  uint8_t *actual);

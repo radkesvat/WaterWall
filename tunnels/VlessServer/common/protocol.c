@@ -3,53 +3,62 @@
 #include "loggers/network_logger.h"
 #include "tunnel_flow_advanced.h"
 
-/* Gather exactly one destination. Partial fields stay in the reader until the next callback. */
-static vless_header_result_t readDestination(vlessserver_lstate_t *ls, address_context_t *out)
+/* Inspect exactly the fields through the destination, leaving any body
+ * in its original representation. Consume only a complete valid header. */
+static vless_header_result_t readDestination(stream_input_t *stream, address_context_t *out)
 {
-    buffer_reader_t *reader = &ls->reader;
-    const uint8_t   *header = ls->header;
-    if (! bufferreaderGather(reader, kVlessAddressOffset))
+    const size_t available = streamAvailable(stream);
+    if (available < kVlessAddressOffset)
         return kVlessHeaderIncomplete;
-
+    const uint8_t *header = streamPeek(stream, kVlessAddressOffset);
+    if (! header)
+        return kVlessHeaderInvalid;
     const uint16_t port = ((uint16_t) header[kVlessPortOffset] << 8U) | header[kVlessPortOffset + 1];
     const uint8_t  type = header[kVlessTypeOffset];
+    size_t         end;
+    switch (type)
+    {
+    case kVlessAtypDomain:
+        if (available < kVlessDomainOffset)
+            return kVlessHeaderIncomplete;
+        header = streamPeek(stream, kVlessDomainOffset);
+        if (! header || ! header[kVlessAddressOffset])
+            return kVlessHeaderInvalid;
+        end = kVlessDomainOffset + header[kVlessAddressOffset];
+        break;
+    case kVlessAtypIpv4:
+        end = kVlessIpv4RequestLen;
+        break;
+    case kVlessAtypIpv6:
+        end = kVlessIpv6RequestLen;
+        break;
+    default:
+        return kVlessHeaderInvalid;
+    }
+    if (available < end)
+        return kVlessHeaderIncomplete;
+    header = streamPeek(stream, end);
+    if (! header || ! port)
+        return kVlessHeaderInvalid;
     if (type == kVlessAtypDomain)
     {
-        if (! bufferreaderGather(reader, kVlessDomainOffset))
-            return kVlessHeaderIncomplete;
         const uint8_t length = header[kVlessAddressOffset];
-        if (length == 0)
-            return kVlessHeaderInvalid;
-        if (! bufferreaderGather(reader, kVlessDomainOffset + length))
-            return kVlessHeaderIncomplete;
-        if (port == 0 || memchr(header + kVlessDomainOffset, 0, length) != NULL)
+        if (memchr(header + kVlessDomainOffset, 0, length))
             return kVlessHeaderInvalid;
         addresscontextDomainSet(out, (const char *) header + kVlessDomainOffset, length);
         addresscontextSetPort(out, port);
-        return kVlessHeaderReady;
-    }
-
-    ip_addr_t ip = {0};
-    if (type == kVlessAtypIpv4)
-    {
-        if (! bufferreaderGather(reader, kVlessIpv4RequestLen))
-            return kVlessHeaderIncomplete;
-        ip.type = IPADDR_TYPE_V4;
-        memoryCopy(&ip.u_addr.ip4.addr, header + kVlessAddressOffset, 4);
-    }
-    else if (type == kVlessAtypIpv6)
-    {
-        if (! bufferreaderGather(reader, kVlessIpv6RequestLen))
-            return kVlessHeaderIncomplete;
-        ip.type = IPADDR_TYPE_V6;
-        memoryCopy(&ip.u_addr.ip6, header + kVlessAddressOffset, 16);
     }
     else
-        return kVlessHeaderInvalid;
-
-    if (port == 0)
-        return kVlessHeaderInvalid;
-    addresscontextSetIpPort(out, &ip, port);
+    {
+        ip_addr_t ip = {0};
+        ip.type      = type == kVlessAtypIpv4 ? IPADDR_TYPE_V4 : IPADDR_TYPE_V6;
+        if (type == kVlessAtypIpv4)
+            memoryCopy(&ip.u_addr.ip4.addr, header + kVlessAddressOffset, 4);
+        else
+            memoryCopy(&ip.u_addr.ip6, header + kVlessAddressOffset, 16);
+        addresscontextSetIpPort(out, &ip, port);
+    }
+    streamConsume(stream, end);
     return kVlessHeaderReady;
 }
 
@@ -61,75 +70,71 @@ void vlessserverApplyDestinationContext(line_t *l, const address_context_t *targ
     addresscontextSetOnlyProtocol(dest, udp ? IP_PROTO_UDP : IP_PROTO_TCP);
 }
 
-static bool vlessserverStartTcpBranch(tunnel_t *t, line_t *l, const address_context_t *target)
+bool vlessserverHandleInitialRequest(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls, input_t *input)
 {
-    vlessserverApplyDestinationContext(l, target, false);
-    vlessserver_lstate_t *ls = lineGetState(l, t);
-    if (! bufferreaderMoveToQueue(&ls->reader, &ls->pending_up, false) ||
-        ! bufferqueueTryAttachBudget(&ls->pending_up, &ls->upstream_budget))
-    {
-        tunnelCloseFrom(t, l);
-        return false;
-    }
-    /* TCP selection and its retained tail belong to the same input frame. */
-    ls->phase = kVlessServerPhaseTcp;
-    tunnelNextUpstreamInit(t, l);
-    sbuf_t *out;
-    while ((out = bufferqueuePopFront(&ls->pending_up)) != NULL)
-        tunnelNextUpstreamPayload(t, l, out);
-    return true;
-}
-
-bool vlessserverHandleInitialRequest(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
-{
-    buffer_reader_t      *reader = &ls->reader;
+    stream_input_t       *stream = inputStream(input);
     vlessserver_tstate_t *ts     = tunnelGetState(t);
-    /* A complete cached credential prefix has already passed admission. */
-    if (bufferreaderHeaderLength(reader) < kVlessCredentialLen)
+    if (! ls->credential_accepted)
     {
-        /* Only the first callback reaches this point. It must contain the entire credential. */
-        if (bufferreaderLength(reader) < kVlessCredentialLen)
+        /* Only the first delivery reaches this point, even when it is empty. */
+        if (inputLength(input) < kVlessCredentialLen)
         {
             if (atomicLogRateLimiterShouldLog(&ts->segmented_credential_log, 1000))
                 LOGW("VlessServer: rejected segmented UUID authentication on worker %u", (unsigned int) lineGetWID(l));
             return vlessserverStartFallback(t, l);
         }
-        if (! bufferreaderGather(reader, 1) || ls->header[0] != kVlessVersion ||
-            ! bufferreaderGather(reader, kVlessCredentialLen) ||
-            (! ts->no_auth && vlessserverAuthenticateUuid(t, l, ls, ls->header + 1) == kVlessServerAuthRejected))
+        const uint8_t *credential = streamPeek(stream, kVlessCredentialLen);
+        if (! credential)
+            return false;
+        if (credential[0] != kVlessVersion ||
+            (! ts->no_auth && vlessserverAuthenticateUuid(t, l, ls, credential + 1) == kVlessServerAuthRejected))
             return vlessserverStartFallback(t, l);
+        ls->credential_accepted = true;
     }
 
-    /* After credential admission, malformed requests close. Incomplete fields wait for more bytes. */
-    if (! bufferreaderGather(reader, kVlessCommandOffset))
+    /* After credential admission malformed requests never enter fallback. */
+    streamDiscardEmpty(stream);
+    const size_t available = streamAvailable(stream);
+    if (available < kVlessCommandOffset)
         return true;
-    const uint8_t addons = ls->header[kVlessCredentialLen];
+    const uint8_t *header = streamPeek(stream, min(available, (size_t) kVlessPortOffset));
+    if (! header)
+        return false;
+    const uint8_t addons = header[kVlessCredentialLen];
     if (addons != 0)
     {
-        if (! bufferreaderGather(reader, kVlessCommandOffset + addons))
+        if (available < (size_t) kVlessCommandOffset + addons)
             return true;
         goto malformed;
     }
-    if (! bufferreaderGather(reader, kVlessPortOffset))
+    if (available < kVlessPortOffset)
         return true;
-    const uint8_t cmd = ls->header[kVlessCommandOffset];
+    const uint8_t cmd = header[kVlessCommandOffset];
     if (! ((cmd == kVlessCmdTcp && ts->allow_connect) || (cmd == kVlessCmdUdp && ts->allow_udp)))
         goto malformed;
 
     address_context_t           target = {0};
-    const vless_header_result_t result = readDestination(ls, &target);
+    const vless_header_result_t result = readDestination(stream, &target);
     if (result == kVlessHeaderIncomplete)
         return true;
     if (result == kVlessHeaderInvalid)
         goto malformed;
 
-    bufferreaderConsumeHeader(reader);
     if (! ts->no_auth)
         vlessserverRecordLineUser(l, ls);
-    bool ok =
-        cmd == kVlessCmdTcp ? vlessserverStartTcpBranch(t, l, &target) : vlessserverStartUdpBranch(t, l, ls, &target);
+    if (cmd == kVlessCmdUdp)
+    {
+        const bool ok = vlessserverStartUdpBranch(t, l, ls, &target);
+        addresscontextReset(&target);
+        return ok;
+    }
+    vlessserverApplyDestinationContext(l, &target, false);
     addresscontextReset(&target);
-    return ok;
+    ls->phase = kVlessServerPhaseTcp;
+    tunnelNextUpstreamInit(t, l);
+    while (inputHasItem(input))
+        inputForward(input);
+    return true;
 
 malformed:
     tunnelCloseFrom(t, l);

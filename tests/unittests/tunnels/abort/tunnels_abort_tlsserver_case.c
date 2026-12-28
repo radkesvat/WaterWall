@@ -26,7 +26,8 @@ int tunnelsAbortTlsServerDrainingInitCase(void)
         return kAbortCaseAllocationFailed;
     tlsserver_lstate_t *ls      = lineGetState(l, t);
     ls->fallback_mode           = true;
-    ls->fallback.closing        = true;
+    ls->fallback.initialized    = true;
+    ls->upstream_finished       = true;
     tunnelDownstreamInit(t, l);
 
     return 0;

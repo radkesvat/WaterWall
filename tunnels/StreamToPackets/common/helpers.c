@@ -58,11 +58,6 @@ bool streamtopacketsIsForwardableIpv4Packet(const sbuf_t *packet)
     return ipv4streamIsForwardablePacket(packet);
 }
 
-bool streamtopacketsTryReadIPv4Packet(buffer_stream_t *stream, sbuf_t **packet_out)
-{
-    return ipv4streamTryReadPacket(stream, packet_out);
-}
-
 /* Publish decoded bytes on the stream owner's packet line. A concurrent source
  * takeover can invalidate authorization before this boundary; recheck its token
  * immediately before the callback, without moving the borrowed normal line. */

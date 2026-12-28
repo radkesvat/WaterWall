@@ -3,66 +3,64 @@
 
 #include "loggers/network_logger.h"
 
-void reverseserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+input_result_t reverseserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, input_t *input)
 {
     reverseserver_lstate_t *state = lineGetState(line, t);
     if (state->phase == kReverseHalfDraining || state->phase == kReverseHalfClosed || state->phase == kReverseHalfMoved)
     {
-        lineReuseBuffer(line, buf);
-        return;
+        inputDrop(input);
+        return kInputReady;
     }
     if (state->phase == kReverseHalfPaired)
     {
-        reverseserverForwardPairedPayload(t, line, buf);
-        return;
+        reverseserverForwardPairedPayload(t, line, inputTake(input));
+        return kInputReady;
     }
 
     if (state->user_line == line)
     {
-        if (reverseserverRetainPayload(t, line, buf))
+        if (reverseserverRetainPayload(t, line, inputTake(input)))
             reverseserverMatchUser(t, line);
-        return;
+        return kInputReady;
     }
     reverseserver_tstate_t       *ts           = tunnelGetState(t);
     reverseserver_worker_state_t *worker_state = &ts->workers[lineGetWID(line)];
-    sbuf_t                       *ordinary     = sbufTryEnsureOrdinary(lineGetBufferPool(line), buf);
-    if (ordinary == NULL)
-    {
-        lineReuseBuffer(line, buf);
-        reverseserverCloseLine(t, line);
-        return;
-    }
-    buf = ordinary;
     const bool opening = state->phase == kReverseHalfOpening;
     if (opening)
     {
-        const uint32_t count = min(sbufGetLength(buf), ts->handshake_length - state->handshake_read);
-        /* Compare every fragment, but reveal no match result before the complete handshake arrives. */
-        state->handshake_mismatch |=
-            ! wCryptoEqual(sbufGetRawPtr(buf), ts->handshake_bytes + state->handshake_read, count);
-        state->handshake_read += count;
-        sbufShiftRight(buf, count);
+        stream_input_t *stream = inputStream(input);
+        streamDiscardEmpty(stream);
+        const size_t count = min(streamAvailable(stream), ts->handshake_length - state->handshake_read);
+        if (! count)
+            return kInputReady;
+        const uint8_t *fragment = streamPeek(stream, count);
+        if (! fragment)
+            return kInputReady;
+        /* Compare every fragment with the same work, even after an earlier
+         * mismatch. Reveal the result only at the full configured length. */
+        state->handshake_mismatch |= ! wCryptoEqual(fragment, ts->handshake_bytes + state->handshake_read, count);
+        state->handshake_read += (uint32_t) count;
+        streamConsume(stream, count);
         if (state->handshake_read != ts->handshake_length)
-        {
-            lineReuseBuffer(line, buf);
-            return;
-        }
+            return kInputReady;
         if (state->handshake_mismatch)
         {
             LOGD("ReverseServer: invalid reverse handshake");
-            lineReuseBuffer(line, buf);
             reverseserverCloseLine(t, line);
-            return;
+            return kInputReady;
         }
     }
-    if (! reverseserverRetainPayload(t, line, buf))
-        return;
+    // A validated spare can migrate before matching. Its application output
+    // must travel with the handshake, independently of this slot's lifetime.
+    while (inputHasItem(input))
+        if (! reverseserverRetainPayload(t, line, inputTake(input)))
+            return kInputReady;
     if (opening)
     {
         if (! pipeCanReply(t, line))
         {
             reverseserverCloseLine(t, line);
-            return;
+            return kInputReady;
         }
         reverseserverEnterWaiting(&worker_state->reverse_links, state);
         tunnelHoldPressure(t, line, true);
@@ -77,4 +75,5 @@ void reverseserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
         else
             reverseserverCompleteTransfer(t, lineGetWID(line));
     }
+    return kInputReady;
 }

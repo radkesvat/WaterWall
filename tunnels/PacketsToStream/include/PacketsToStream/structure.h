@@ -25,8 +25,8 @@ typedef struct packetstostream_tstate_s
 typedef struct packetstostream_lstate_s
 {
     line_t                *line;             // Pointer to the line associated with this state
-    buffer_stream_t        read_stream;      // Stream for reading data packets
-    ipv4stream_input_t     read_input;       // Serializes and bounds nested deliveries
+    sbuf_t                *record;           // One admitted UDP record while forwarding its packets.
+    wloop_deferred_t       read_wake;        // Wait for feedback from the packet line.
     uint64_t               ping_sent_at_us;  // On packet lines: monotonic timestamp of the last ping in flight
     uint64_t               pong_deadline_us; // On packet lines: monotonic pong deadline
     bool                   paused;           // Indicates if the line is paused, dropping packets
@@ -61,19 +61,18 @@ void packetstostreamTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycl
 void packetstostreamTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void packetstostreamTunnelUpstreamEst(tunnel_t *t, line_t *l);
 void packetstostreamTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void packetstostreamTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t packetstostreamTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void packetstostreamTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void packetstostreamTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void packetstostreamTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void packetstostreamTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void packetstostreamTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void packetstostreamTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t packetstostreamTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
-void packetstostreamLinestateInitialize(packetstostream_lstate_t *ls, buffer_pool_t *pool);
 void packetstostreamLinestateDestroy(packetstostream_lstate_t *ls);
 
-bool packetstostreamTryReadIPv4Packet(buffer_stream_t *stream, sbuf_t **packet_out);
+void packetstostreamFinishRead(tunnel_t *t, line_t *carrier);
 bool packetstostreamIsForwardableIpv4Packet(const sbuf_t *packet);
 bool packetstostreamFrameMatchesFillByte(const sbuf_t *packet, uint8_t fill_byte);
 bool packetstostreamValidatePacket(packetstostream_packet_validation_level_t level, sbuf_t *packet,

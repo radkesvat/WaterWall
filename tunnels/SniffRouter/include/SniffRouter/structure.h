@@ -72,7 +72,6 @@ typedef struct sniffrouter_lstate_s
         tunnel_t *selected_target;
     };
     enum sniffrouter_route_e route_kind;
-    bool                     datagram_input; // latched before branch Init can rewrite the transport
 } sniffrouter_lstate_t;
 
 enum
@@ -90,7 +89,7 @@ sniffrouter_match_t sniffrouterClassify(const sniffrouter_tstate_t *ts, const ui
 bool sniffrouterRouteMatchesHost(const sniffrouter_route_t *route, const uint8_t *host, uint32_t host_len);
 void sniffrouterLinestateInitialize(sniffrouter_lstate_t *ls);
 void                sniffrouterCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
-void sniffrouterLinestateDestroy(line_t *l, sniffrouter_lstate_t *ls);
+void                sniffrouterLinestateDestroy(sniffrouter_lstate_t *ls);
 void sniffrouterRouteTableDestroy(sniffrouter_tstate_t *ts);
 
 bool sniffrouterTunnelDescribe(tunnel_t *t, topology_t *graph);
@@ -99,4 +98,4 @@ bool sniffrouterTunnelDescribe(tunnel_t *t, topology_t *graph);
 void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target);
 
 void sniffrouterTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);

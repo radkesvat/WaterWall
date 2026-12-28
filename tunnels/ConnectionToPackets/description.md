@@ -463,12 +463,11 @@ The total pending-byte bound is `P + L`, where `P = max-pending-bytes` and `L`
 is delivery headroom selected by the [RAM profile](../../core/readme.md#ram-profile).
 It covers the payload that triggers the input hold. With the default
 256 KiB budget, the combined limit is 2.25 MiB in S1 and 16.25 MiB in L2.
-Admission checks this bound before queue insertion. Excess input closes only
-that flow without a graceful drain.
-
-In addition to the byte limit, one TCP flow may retain at most 1,024 queued payload entries. This internal
-allocation-safety limit is not JSON-configurable: it bounds per-buffer/deque overhead even when callbacks contain only
-one byte. Crossing it resets and closes only the offending TCP flow.
+The bridge checks this bound before copying any part of the current
+write to lwIP. Excess input aborts only that flow. WaterWall keeps the
+uncopied part and parks later writes behind it. The line's shared input
+budget applies independently, including storage for tiny deliveries.
+Raising `max-pending-bytes` or the RAM profile cannot enlarge that budget.
 
 The bridge checks UDP pressure when a datagram arrives for delivery and
 again before draining its local queue. If the consumer is paused at either

@@ -15,6 +15,7 @@
 
 #include "wwapi.h"
 
+#include "fixtures/managed_lines.h"
 #include "fixtures/worker_registry_fixture.h"
 #include "node_builder/input_hints.h"
 #include "test_assert.h"
@@ -1830,25 +1831,322 @@ static void fakePacketMiddleInitU(tunnel_t *t, line_t *l)
     tunnelNextUpstreamInit(t, l);
 }
 
-static void fakePacketMiddlePayloadU(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t fakePacketMiddlePayloadU(tunnel_t *t, line_t *l, input_t *input)
 {
     test_packet_lstate_t *ls = lineGetState(l, t);
     require(ls->magic == 0xCAFEBABE, "Payload observed zero/uninitialized line state!");
     ls->payload_count++;
-    tunnelNextUpstreamPayload(t, l, buf);
+    inputForward(input);
+    return kInputReady;
 }
 
-static void absorbPacketInit(tunnel_t *t, line_t *l)
+static void ignoreTargetInit(tunnel_t *t, line_t *l)
 {
     (void) t;
     (void) l;
 }
 
-static void fakePacketTailPayloadU(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t fakePacketTailPayloadU(tunnel_t *t, line_t *l, input_t *input)
 {
     (void) t;
     (void) l;
-    (void) buf;
+    require(inputStream(input) == NULL && inputHasItem(input), "packet lost its whole-item input");
+    sbufDestroy(inputTake(input));
+    return kInputReady;
+}
+
+/* One input is chosen at the converter, and the other is its carrier.
+ * The creator feeds a merge with no static prev. Its transparent relay
+ * has to see any eventual decision in both directions. */
+static struct
+{
+    uint8_t  chosen, carrier;
+    bool     fixed, delayed;
+    unsigned arrivals, uploads, replies;
+} transport_probe;
+
+static void prepareCarrier(tunnel_t *t, line_t *line)
+{
+    address_context_t *destination = lineGetDestinationAddressContext(line);
+    if (transport_probe.fixed)
+    {
+        require(addresscontextGetTransportOffer(destination) == kAddressContextTransportBoth,
+                "capturing a fixed input changed the destination offer");
+        require(lineSelectInputTransport(t, line, kAddressContextTransportBoth) == transport_probe.chosen,
+                "a broad selector overrode the receiver's fixed input kind");
+        require(lineSelectInputTransport(t, line, transport_probe.carrier) == 0,
+                "an incompatible mask overrode a fixed input kind");
+    }
+    else if (transport_probe.delayed)
+    {
+        /* Protocol inspection narrowed the live offer after Init. */
+        addresscontextSetTransportOffer(destination, transport_probe.chosen);
+        require(lineSelectInputTransport(t, line, transport_probe.carrier) == 0,
+                "a selector ignored the live offer while the edge was undecided");
+        require(lineSelectInputTransport(t, line, kAddressContextTransportBoth) == transport_probe.chosen,
+                "a refused choice prevented later resolution of the pending input");
+    }
+    else
+        require(lineSelectInputTransport(t, line, transport_probe.chosen) == transport_probe.chosen,
+                "failed to resolve the incoming offer");
+    addresscontextSetTransportOffer(destination, transport_probe.carrier);
+    tunnelNextUpstreamInit(t, line);
+}
+
+static void initConverter(tunnel_t *t, line_t *line)
+{
+    if (! transport_probe.delayed)
+        prepareCarrier(t, line);
+}
+
+static void initRelay(tunnel_t *t, line_t *line)
+{
+    tunnelNextUpstreamInit(t, line);
+    tunnelMakeTransparent(t, line);
+}
+
+static void initCarrier(tunnel_t *t, line_t *line)
+{
+    discard t;
+    /* A later node can repurpose the live destination for its own next hop. */
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), transport_probe.chosen);
+}
+
+static input_result_t convertUpload(tunnel_t *t, line_t *line, input_t *input)
+{
+    ++transport_probe.arrivals;
+    if (transport_probe.delayed)
+    {
+        require(inputStream(input) == NULL && inputHasItem(input) && inputLength(input) == 0,
+                "an unresolved offer lost its leading empty item or became a stream");
+        if (transport_probe.arrivals == 1)
+            return kInputReady;
+        prepareCarrier(t, line);
+    }
+    stream_input_t *stream = inputStream(input);
+    require((stream != NULL) == (transport_probe.chosen == kAddressContextTransportTcp),
+            "upstream view used the carrier transport");
+    if (stream && transport_probe.delayed)
+        require(streamAvailable(stream) == 3, "pending segments lost bytes when resolved as a stream");
+    while (inputHasItem(input))
+        inputForward(input);
+    return kInputReady;
+}
+
+static input_result_t convertReply(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard t;
+    discard line;
+    require((inputStream(input) != NULL) == (transport_probe.carrier == kAddressContextTransportTcp),
+            "return view missed the outgoing edge's transport");
+    inputForward(input);
+    return kInputReady;
+}
+
+static input_result_t captureTransport(tunnel_t *t, line_t *line, input_t *input)
+{
+    const bool    reply    = t == line->creator;
+    const uint8_t expected = reply ? transport_probe.chosen : transport_probe.carrier;
+    unsigned     *count    = reply ? &transport_probe.replies : &transport_probe.uploads;
+    require((inputStream(input) != NULL) == (expected == kAddressContextTransportTcp),
+            "endpoint saw a different transport through a transparent merge");
+    require(inputHasItem(input) && inputLength(input) == (*count == 0 ? 0U : 3U),
+            "resolved transport changed the item order or boundaries");
+    ++*count;
+    inputDrop(input);
+    return kInputReady;
+}
+
+static void exerciseInputKinds(uint8_t offer, uint8_t choice, bool fixed, bool delayed)
+{
+    memoryZero(&transport_probe, sizeof(transport_probe));
+    transport_probe.chosen = choice;
+    transport_probe.carrier =
+        choice == kAddressContextTransportTcp ? kAddressContextTransportUdp : kAddressContextTransportTcp;
+    transport_probe.fixed   = fixed;
+    transport_probe.delayed = delayed;
+    node_t    descriptor    = {.type        = (char *) "Converter",
+                               .layer_group = kNodeLayer4,
+                               .layer_group_prev_node =
+                             fixed ? (choice == kAddressContextTransportTcp ? kNodeLayer4Stream : kNodeLayer4Datagram)
+                                         : kNodeLayer4};
+    tunnel_t *owner         = tunnelCreate(NULL, 0, 0);
+    tunnel_t *relay         = tunnelCreate(NULL, 0, 0);
+    tunnel_t *converter     = tunnelCreate(&descriptor, 0, 0);
+    tunnel_t *carrier       = tunnelCreate(NULL, 0, 0);
+    require(owner && relay && converter && carrier, "transport fixture construction failed");
+    owner->fnPayloadD     = captureTransport;
+    relay->fnInitU        = initRelay;
+    converter->fnInitU    = initConverter;
+    converter->fnPayloadU = convertUpload;
+    converter->fnPayloadD = convertReply;
+    carrier->fnInitU      = initCarrier;
+    carrier->fnPayloadU   = captureTransport;
+    tunnelBindUp(owner, relay);
+    tunnelBind(relay, converter);
+    tunnelBind(converter, carrier);
+    tunnel_t       *nodes[] = {carrier, relay, owner, converter};
+    tunnel_chain_t *chain   = twfChainCreate(nodes, ARRAY_SIZE(nodes), false);
+    line_t         *line    = twfObservedLine(owner);
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), offer);
+    tunnelNextUpstreamInit(owner, line);
+    require(tunnelIsTransparentForLine(relay, line), "relay failed to retire its protocol");
+    tunnelNextUpstreamPayload(owner, line, sbufCreate(0));
+    if (delayed)
+        require(! transport_probe.uploads && lineInputCost(line, true).charge > 0,
+                "pending input failed to retain and charge an empty delivery");
+    sbuf_t *body = sbufCreate(3);
+    sbufAppendBytesInPlace(body, "abc", 3);
+    tunnelNextUpstreamPayload(owner, line, body);
+    tunnelPrevDownstreamPayload(carrier, line, sbufCreate(0));
+    require(transport_probe.arrivals == 2 && transport_probe.uploads == 2 && transport_probe.replies == 1,
+            "transport selection lost or repeated a delivery");
+    tunnelCloseFrom(owner, line);
+    require(! line->aborting && ! line->default_budget.used.charge, "transport teardown leaked retained input");
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
+    for (size_t i = 0; i < ARRAY_SIZE(nodes); ++i)
+        tunnelDestroy(nodes[i]);
+}
+
+enum
+{
+    kGatherChunk = 32769, // Two deliveries cannot share one 64 KiB tier.
+    kGatherBytes = (12U << 20) + 1U
+};
+
+static unsigned gathered[2];
+
+static input_result_t gatherDirection(line_t *line, input_t *input, size_t expected, bool up)
+{
+    stream_input_t *stream = inputStream(input);
+    require(stream != NULL, "declared gather lost its stream");
+    streamDiscardEmpty(stream);
+    if (streamAvailable(stream) < expected)
+        return kInputReady;
+    if (up)
+    {
+        /* This prefix spans hundreds of retained allocations. The first
+         * peek needs contiguous scratch. A repeat can reuse it, and the
+         * following take can reuse its allowance after the peek expires. */
+        const size_t   held   = lineInputCost(line, true).charge;
+        const uint8_t *prefix = streamPeek(stream, expected);
+        require(prefix && prefix[0] == 0 && prefix[expected - 1] == (uint8_t) ((expected - 1) / kGatherChunk),
+                "declared gather could not inspect the complete fragmented prefix");
+        const size_t working = lineInputCost(line, true).charge;
+        require(working >= held + expected && line->default_budget.used.charge <= line->default_budget.limits.charge,
+                "the declared allowance did not cover charged gather scratch and retained inputs together");
+        require(streamPeek(stream, expected) && streamAvailable(stream) == expected &&
+                    lineInputCost(line, true).charge == working,
+                "repeat inspection allocated another full prefix or changed the cursor");
+    }
+    sbuf_t *body = streamTakeBytes(stream, expected);
+    require(body && sbufGetLength(body) == expected && sbufGetHeadroom(body) >= 64 && ! inputHasItem(input),
+            "declared gather could not extract its complete padded result");
+    const uint8_t *bytes = sbufGetRawPtr(body);
+    for (size_t i = 0; i < expected; ++i)
+        require(bytes[i] == (uint8_t) (i / kGatherChunk), "fragmented gather changed byte order");
+    lineReuseBuffer(line, body);
+    ++gathered[up];
+    return kInputReady;
+}
+
+static input_result_t gatherUpload(tunnel_t *t, line_t *line, input_t *input)
+{
+    return gatherDirection(line, input, t->required_input_upstream, true);
+}
+
+static input_result_t gatherDownload(tunnel_t *t, line_t *line, input_t *input)
+{
+    return gatherDirection(line, input, t->required_input_downstream, false);
+}
+
+static sbuf_t *gatherFragment(line_t *line, size_t offset, size_t total)
+{
+    sbuf_t      *buf    = bufferpoolGetLargeBuffer(lineGetBufferPool(line));
+    const size_t amount = min(total - offset, (size_t) kGatherChunk);
+    require(sbufGetTotalCapacityNoPadding(buf) == 65536, "fixture lost the spare tier capacity");
+    memorySet(sbufAppendSpaceInPlace(buf, amount), (uint8_t) (offset / kGatherChunk), amount);
+    return buf;
+}
+
+static void exerciseDeclaredGather(void)
+{
+    testCaseSet("coexisting readers retain partial input across 64 KiB pool boundaries");
+    node_t    descriptor = {.type = (char *) "Gather", .required_padding_left = 33};
+    tunnel_t *owner      = tunnelCreate(NULL, 0, 0);
+    tunnel_t *reader     = tunnelCreate(&descriptor, 0, 0);
+    tunnel_t *sink       = tunnelCreate(NULL, 0, 0);
+    require(owner && reader && sink, "gather fixture construction failed");
+    reader->fnPayloadU                = gatherUpload;
+    reader->fnPayloadD                = gatherDownload;
+    reader->required_input_upstream   = kGatherBytes;
+    reader->required_input_downstream = kGatherChunk + 1U;
+    sink->fnInitU                     = ignoreTargetInit;
+    tunnelBind(owner, reader);
+    tunnelBind(reader, sink);
+    tunnel_t       *nodes[] = {reader, sink, owner};
+    tunnel_chain_t *chain   = twfChainCreate(nodes, ARRAY_SIZE(nodes), false);
+    line_t         *line    = twfObservedLine(owner);
+    const size_t    limit   = line->default_budget.limits.charge;
+    require(limit > kGatherBytes && chain->input_padding == 64, "missing gather or rounded headroom allowance");
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
+    tunnelNextUpstreamInit(owner, line);
+    tunnelPrevDownstreamPayload(sink, line, gatherFragment(line, 0, reader->required_input_downstream));
+    require(lineInputCost(line, false).bytes == kGatherChunk, "initial reply prefix was lost");
+    for (size_t offset = 0; offset < kGatherBytes; offset += kGatherChunk)
+    {
+        tunnelNextUpstreamPayload(owner, line, gatherFragment(line, offset, kGatherBytes));
+        require(! line->aborting && lineInputCost(line, false).bytes == kGatherChunk &&
+                    ! tunnelProducerShouldYield(line, true) && line->default_budget.limits.charge == limit,
+                "partial gather blocked progress, changed the reply or enlarged its live budget");
+    }
+    require(gathered[1] == 1 && ! gathered[0] && ! lineInputCost(line, true).charge,
+            "upload completion repeated or leaked its prefix");
+    tunnelPrevDownstreamPayload(sink, line, gatherFragment(line, kGatherChunk, reader->required_input_downstream));
+    require(gathered[0] == 1 && ! line->default_budget.used.charge, "reply gather failed to settle its charges");
+    tunnelCloseFrom(owner, line);
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
+    for (size_t i = 0; i < ARRAY_SIZE(nodes); ++i)
+        tunnelDestroy(nodes[i]);
+}
+
+static void testInputKinds(void)
+{
+    testCaseSet("capture incoming transport across pending choices and conversions");
+    const wid_t     saved_workers = GSTATE.workers_count;
+    buffer_pool_t **saved_pools   = GSTATE.shortcut_buffer_pools;
+    master_pool_t  *masters[3];
+    for (size_t i = 0; i < ARRAY_SIZE(masters); ++i)
+        masters[i] = masterpoolCreateWithCapacity(4);
+    buffer_pool_t *pool = bufferpoolCreate(masters[0], masters[1], masters[2], 4, 65536, 32768, 4096, 4096, 4096);
+    require(pool != NULL, "transport probe buffer pool construction failed");
+    GSTATE.workers_count            = 1;
+    GSTATE.shortcut_buffer_pools    = &pool;
+    test_worker_registry_t registry = {0};
+    testWorkerRegistryInstallForDispatch(&registry);
+    registry.slots[0].buffer_pool = pool;
+    testWorkerBindWID(0);
+    exerciseDeclaredGather();
+    testCaseSet("capture incoming transport across pending choices and conversions");
+    for (uint8_t choice = kAddressContextTransportTcp; choice <= kAddressContextTransportUdp; ++choice)
+    {
+        exerciseInputKinds(choice, choice, false, false);
+        exerciseInputKinds(kAddressContextTransportBoth, choice, false, false);
+        exerciseInputKinds(kAddressContextTransportBoth, choice, true, false);
+        exerciseInputKinds(kAddressContextTransportBoth, choice, false, true);
+    }
+    testWorkerUnbindWID();
+    testWorkerRegistryRestore(&registry);
+    GSTATE.workers_count         = saved_workers;
+    GSTATE.shortcut_buffer_pools = saved_pools;
+    bufferpoolDestroy(pool);
+    for (size_t i = 0; i < ARRAY_SIZE(masters); ++i)
+    {
+        masterpoolMakeEmpty(masters[i]);
+        masterpoolDestroy(masters[i]);
+    }
 }
 
 static void testPacketLineInitAndPayloadExecution(void)
@@ -1885,14 +2183,14 @@ static void testPacketLineInitAndPayloadExecution(void)
     };
 
     // The manager starts at the next node for an ordinary packet head.
-    tunnel_t t_head = {.node = &n_head, .fnInitU = absorbPacketInit, .fnPayloadU = tunnelNextUpstreamPayload};
+    tunnel_t t_head = {.node = &n_head, .fnInitU = ignoreTargetInit, .fnPayloadU = tunnelDefaultUpstreamPayload};
     tunnel_t t_mid  = {
          .node        = &n_mid,
          .lstate_size = tunnelGetCorrectAlignedLineStateSize(sizeof(test_packet_lstate_t)),
          .fnInitU     = fakePacketMiddleInitU,
          .fnPayloadU  = fakePacketMiddlePayloadU,
     };
-    tunnel_t t_tail = {.node = &n_tail, .fnInitU = absorbPacketInit, .fnPayloadU = fakePacketTailPayloadU};
+    tunnel_t t_tail = {.node = &n_tail, .fnInitU = ignoreTargetInit, .fnPayloadU = fakePacketTailPayloadU};
 
     bindTunnels(&t_head, &t_mid);
     bindTunnels(&t_mid, &t_tail);
@@ -1928,8 +2226,7 @@ static void testPacketLineInitAndPayloadExecution(void)
     require(ls->magic == 0xCAFEBABE, "Init callback did not initialize line state magic");
 
     // 3. Execute Payload callback on worker packet line
-    sbuf_t dummy_buf = {0};
-    tunnelUpstreamPayload(&t_head, pkt_line, &dummy_buf);
+    tunnelUpstreamPayload(&t_head, pkt_line, sbufCreate(0));
     require(ls->payload_count == 1, "Payload callback did not run");
     testWorkerUnbindWID();
     testWorkerRegistryRestore(&registry);
@@ -2555,6 +2852,7 @@ int main(void)
     testRejectOppositeMissingSide();
     testMalformedMetadataMatrix();
     testPacketLineInitAndPayloadExecution();
+    testInputKinds();
     const bool saved_splice_disabled = GSTATE.splice_disabled;
     for (unsigned int disabled = 0; disabled < 2; ++disabled)
     {

@@ -36,15 +36,18 @@ static void noop(tunnel_t *t, line_t *l)
 }
 static sbuf_t *queued_reply;
 static bool    reply_delivered;
-static void    receiveReply(tunnel_t *prev, line_t *l, sbuf_t *b)
+static input_result_t receiveReply(tunnel_t *prev, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     twfRequire(lineTunnelIsAttached(l, prev->next) && b == queued_reply, "queued reply changed during handoff");
     queued_reply    = NULL;
     reply_delivered = true;
     lineReuseBuffer(l, b);
+    return kInputReady;
 }
-static void queueDuringTail(tunnel_t *prev, line_t *l, sbuf_t *tail)
+static input_result_t queueDuringTail(tunnel_t *prev, line_t *l, input_t *input)
 {
+    sbuf_t *tail = inputTake(input);
     lineReuseBuffer(l, tail);
     prev->fnPayloadD      = receiveReply;
     const uint32_t length = 2U * 1024U * 1024U;
@@ -52,6 +55,7 @@ static void queueDuringTail(tunnel_t *prev, line_t *l, sbuf_t *tail)
     sbufSetLength(queued_reply, length);
     tunnelDownstreamPayload(prev->next, l, queued_reply);
     twfRequire(lineCanStartWork(l, prev->next) && queued_reply, "large reply interrupted the tail callback");
+    return kInputReady;
 }
 static void waitingForCommand(tunnel_t *t, line_t *l)
 {

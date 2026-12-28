@@ -53,10 +53,12 @@ static void initNext(tunnel_t *t, line_t *l)
     discard l;
     ++inits;
 }
-static void payload(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t payload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     discard t;
     lineReuseBuffer(l, b);
+    return kInputReady;
 }
 static bool lineInfo(tunnel_t *t, const line_t *l, udplistener_dynamic_line_info_t *out)
 {
@@ -142,6 +144,8 @@ static void optionalSettings(void)
     twfRequire(instance != NULL, "omitted server options rejected");
     const socks5server_tstate_t *ts = tunnelGetState(instance);
     twfRequire(ts->allow_connect && ! ts->allow_udp && ! ts->verbose, "server defaults changed");
+    twfRequire(instance->required_input_upstream == 3 + kSocksAddressMaxEncoded,
+               "no-auth server reserved a username/password prefix");
     twfRequire(node.required_padding_left == 0 && ts->worker_associations == NULL,
                "TCP-only server reserved UDP resources");
     socks5serverTunnelDestroy(instance, wwLifecycleStartupRollback());
@@ -178,20 +182,21 @@ static void roles(bool measure_only)
         measuring = false;
         printf("role %u: %u optional allocations (base line allocated before measurement)\n", kind, allocations);
         if (! measure_only)
-            twfRequire(allocations == (kind == kSocks5ServerLineKindControlTcp ? 1U : 0U),
-                       "unused role reserved backing storage");
+            twfRequire(! allocations, "unused role reserved backing storage");
         /* Bare role fixtures have no neighbouring ownership to Finish. */
         socks5serverLinestateDestroy(ls);
         teardown();
     }
 }
 static sbuf_t *queued_body;
-static void    receiveBody(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t receiveBody(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     discard t;
     twfRequire(tunnelIsTransparentForLine(server, l) && b == queued_body, "queued body changed during handoff");
     queued_body = NULL;
     lineReuseBuffer(l, b);
+    return kInputReady;
 }
 static void queueDuringInit(tunnel_t *t, line_t *l)
 {

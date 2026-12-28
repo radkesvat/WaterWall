@@ -155,7 +155,7 @@ static void fixtureSetup(testerclient_fixture_t *fixture, bool packet_mode)
     ts->workers[lineGetWID(fixture->line)].line = fixture->line;
 
     testerclient_lstate_t *ls = lineGetState(fixture->line, fixture->tester);
-    testerclientLinestateInitialize(ls, lineGetBufferPool(fixture->line));
+    testerclientLinestateInitialize(ls);
     ls->request_complete = true;
     if (packet_mode)
         ls->request_tx_index = ts->chunk_count;
@@ -340,12 +340,10 @@ static void caseStreamResponseMismatch(void)
     const uint32_t recycles_before = twfRecycleCount();
     sbuf_t        *response        = makeCorruptResponse(&fixture, 0);
 
-    // The chunk is pushed into the read stream, then read back out as a chunk
-    // buffer this callback owns. That extracted chunk is what must be recycled.
     tunnelPrevDownstreamPayload(fixture.next, fixture.line, response);
 
     tosRequireAcceptedRequest(1);
-    twfRequireEqualU32(twfRecycleCount() - recycles_before, 1, "the extracted chunk must be recycled exactly once");
+    twfRequireEqualU32(twfRecycleCount() - recycles_before, 1, "the rejected input must be recycled exactly once");
     twfRequireNoLeakedBuffers();
     twfRequireEqualU32(fixture.trace.next_payload, 0, "a failed verdict must not forward a payload");
 
@@ -353,6 +351,36 @@ static void caseStreamResponseMismatch(void)
     twfRequireEqualU32(ls->response_rx_index, 0, "a failed verdict must not advance the response index");
     twfRequire(! ls->response_complete, "a failed verdict must not mark the response complete");
 
+    fixtureTeardown(&fixture);
+}
+
+static void casePartialResponseMismatch(void)
+{
+    twfSetCase("TesterClient checks the next byte before receiving the entire chunk");
+    tosResetProcessApi(true);
+    testerclient_fixture_t fixture;
+    fixtureSetup(&fixture, false);
+    testerclient_tstate_t *ts = tunnelGetState(fixture.tester);
+    testerclient_lstate_t *ls = lineGetState(fixture.line, fixture.tester);
+    ts->chunk_count           = kTesterClientChunkCount;
+    const uint8_t last        = ts->chunk_count - 1;
+    ls->response_rx_index     = last;
+    const uint32_t first      = 65533;
+    sbuf_t        *prefix =
+        testerclientCreatePayload(fixture.tester, fixture.line, last, 0, first, kTesterClientDirectionResponse);
+    tunnelPrevDownstreamPayload(fixture.next, fixture.line, prefix);
+    twfRequire(lineIsAlive(fixture.line) && ls->response_rx_index == last && ls->response_rx_offset == first,
+               "partial chunk did not preserve its byte offset");
+    tosRequireNoProcessApiCall();
+    twfRequireNoLeakedBuffers();
+
+    sbuf_t *piece =
+        testerclientCreatePayload(fixture.tester, fixture.line, last, first, 3, kTesterClientDirectionResponse);
+    sbufGetMutablePtr(piece)[2] ^= 0x80;
+    tunnelPrevDownstreamPayload(fixture.next, fixture.line, piece);
+    tosRequireAcceptedRequest(1);
+    twfRequire(! lineIsAlive(fixture.line), "partial mismatch waited for the rest of the 2 MiB chunk");
+    twfRequireNoLeakedBuffers();
     fixtureTeardown(&fixture);
 }
 
@@ -836,12 +864,14 @@ static void caseEarlyResponseDuringPause(early_response_end_t outcome)
     tosWorkerEnvTeardown(&env);
 }
 
-static void estAndResumeDuringRequestPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t estAndResumeDuringRequestPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    twfNextPayload(t, l, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(t, l, buf);
     tunnelPrevDownstreamEst(t, l);
     tunnelHoldPressure(t, l, true);
     tunnelReleaseInput(t, l, true);
+    return kInputReady;
 }
 
 static void openRequestQueue(testerclient_fixture_t *fixture)
@@ -859,11 +889,13 @@ static void closeRequestQueue(testerclient_fixture_t *fixture)
     workerMessagesCleanupPending(&fixture->env.worker);
 }
 
-static void pauseFirstPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pauseFirstPacket(tunnel_t *t, line_t *l, input_t *input)
 {
-    twfNextPayload(t, l, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(t, l, buf);
     t->fnPayloadU = twfNextPayload;
     tunnelPacketPrevDownstreamPause(t, l);
+    return kInputReady;
 }
 
 static void caseDefaultStreamRequestTurns(bool blocked, bool abort_line)
@@ -1098,7 +1130,7 @@ static void caseSuccessfulDownstreamFinishClosesBeforeSweep(void)
         const wid_t previous_wid = tosSetCurrentWorker(wi);
         lines[wi]                 = twfObservedLine(tester);
         testerclient_lstate_t *ls = lineGetState(lines[wi], tester);
-        testerclientLinestateInitialize(ls, lineGetBufferPool(lines[wi]));
+        testerclientLinestateInitialize(ls);
         ls->request_complete  = true;
         ls->response_complete = true;
         tunnelNextUpstreamInit(tester, lines[wi]);
@@ -1216,35 +1248,29 @@ static void casePacketWorkerStopSettlesOwnerState(void)
 
         const wid_t            previous_wid = tosSetCurrentWorker(wid);
         testerclient_lstate_t *ls           = lineGetState(line, tester);
-        testerclientLinestateInitialize(ls, lineGetBufferPool(line));
+        testerclientLinestateInitialize(ls);
 
-        sbuf_t *retained = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
-        sbufSetLength(retained, 1);
-        bufferstreamPush(&ls->read_stream, retained);
+        ls->request_send_scheduled = true;
+        ls->packet_paused          = true;
 
         testerclientTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
 
         twfRequireLineStateZeroed(line, tester, "packet worker Stop left TesterClient state behind");
         twfRequirePacketHold(line);
 
-        /* A terminal packet flow can retain scalar progress after its stream
-         * has already been settled. Stop must still invoke the full
-         * destructor, not use the null pool as a proxy for zero state. */
-        twfRequire(ls->read_stream.pool == NULL, "the first packet drain did not clear the stream pool");
+        /* Terminal scalar progress must be cleared even after pending work has settled. */
         ls->request_tx_index               = 11;
         ls->response_rx_index              = 11;
         ls->packet_stateless_response_mask = UINT32_C(2047);
         ls->request_complete               = true;
         ls->response_complete              = true;
         testerclientTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
-        twfRequireLineStateZeroed(
-            line, tester, "packet worker Stop left terminal TesterClient scalars behind after its pool was cleared");
+        twfRequireLineStateZeroed(line, tester, "packet worker Stop left terminal TesterClient scalars behind");
 
         discard tosSetCurrentWorker(previous_wid);
     }
 
-    twfRequireEqualU32(
-        twfRecycleCount() - recycles_before, kWorkerCount, "packet worker Stop did not recycle every retained buffer");
+    twfRequireEqualU32(twfRecycleCount() - recycles_before, 0, "packet sender retained a synthetic receive buffer");
     twfRequireNoLeakedBuffers();
     tosRequireNoProcessApiCall();
 
@@ -1278,7 +1304,6 @@ static void residualPacketStateDestroyBody(void *argument)
     testerclient_lstate_t *ls = lineGetState(packet_lines[0], tester);
     if (terminal_scalars_only)
     {
-        twfRequire(ls->read_stream.pool == NULL, "the terminal-scalar fixture unexpectedly has a stream pool");
         ls->request_tx_index               = 11;
         ls->response_rx_index              = 11;
         ls->packet_stateless_response_mask = UINT32_C(2047);
@@ -1287,8 +1312,8 @@ static void residualPacketStateDestroyBody(void *argument)
     }
     else
     {
-        testerclientLinestateInitialize(ls, lineGetBufferPool(packet_lines[0]));
-        bufferstreamPush(&ls->read_stream, bufferpoolGetSmallBuffer(lineGetBufferPool(packet_lines[0])));
+        testerclientLinestateInitialize(ls);
+        ls->request_send_scheduled = true;
     }
 
     testerclientTunnelDestroy(tester, wwLifecycleProcessShutdown());
@@ -1298,9 +1323,8 @@ static void caseDestroyRejectsUndrainedFinalizedPacketState(void)
 {
     twfSetCase("testerclient Destroy rejects undrained finalized packet state");
     tosResetProcessApi(true);
-    tosRequireChildExit(
-        "the undrained packet buffer state", residualPacketStateDestroyBody, NULL, kTosChildDirectAbort);
-    tosRequireChildExit("terminal packet scalars with no stream pool",
+    tosRequireChildExit("the undrained packet sender", residualPacketStateDestroyBody, NULL, kTosChildDirectAbort);
+    tosRequireChildExit("terminal packet scalars after work settled",
                         residualPacketStateDestroyBody,
                         (void *) (uintptr_t) 1,
                         kTosChildDirectAbort);
@@ -1528,7 +1552,7 @@ static void casePacketConsumerAffinity(bool enabled)
     {
         testWorkerBindWID(wid);
         testerclient_lstate_t *ls = lineGetState(packet_lines[wid], tester);
-        testerclientLinestateInitialize(ls, lineGetBufferPool(packet_lines[wid]));
+        testerclientLinestateInitialize(ls);
         ls->request_complete = true;
         ls->request_tx_index = ts->chunk_count;
     }
@@ -1587,6 +1611,7 @@ int main(void)
     caseRepeatedEstPreservesSplitRequestDelay();
     casePacketResponseMismatch();
     caseStreamResponseMismatch();
+    casePartialResponseMismatch();
     caseRefusedHandoffAborts();
     caseTerminalDownstreamFinishClosesOwnedLine();
     casePacketModeFinishAborts();

@@ -776,11 +776,13 @@ static void unexpectedRelaySignal(tunnel_t *t, line_t *line)
     require(false, "transparent relay ran a protocol handler");
 }
 
-static void unexpectedPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t unexpectedPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     lineReuseBuffer(line, buf);
     require(false, "a transparent relay originated a new payload");
+    return kInputReady;
 }
 
 static line_t *createManagedLine(tunnel_t *owner, tunnel_t *relay, tunnel_t *peer, TunnelFlowRoutineInit init)
@@ -926,10 +928,12 @@ static void testParticipantRetirement(line_task_test_env_t *env, bool buffered)
     requirePoolBaseline(env, "closing task retained a scheduling record");
 }
 
-static void retireTaskPeer(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t retireTaskPeer(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
     tunnelCloseFrom(t, line);
+    return kInputReady;
 }
 
 static void triggerTaskRetirement(tunnel_t *owner, line_t *line)

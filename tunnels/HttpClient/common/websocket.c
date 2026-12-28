@@ -1,4 +1,5 @@
 #include "transport.h"
+#include "tunnel_stream.h"
 
 #include "loggers/network_logger.h"
 
@@ -97,7 +98,20 @@ static bool httpclientSendWebSocketFrame(tunnel_t *t, line_t *l, httpclient_lsta
         ls->fin_sent = true;
         return httpclientTransportSendHttp2DataFrame(t, l, ls, payload, true);
     }
-    return httpclientSendRawUp(t, l, ls, payload);
+    if (ls->runtime_proto == kHttpClientRuntimeHttp2)
+        return httpclientSendRawUp(t, l, ls, payload);
+    /* Preserve the frame and mask across bounded stream handoffs.
+     * Submit its whole body before a reply can enter this slot. */
+    do
+    {
+        if (! httpclientSendRawUp(t, l, ls, tunnelTakeStreamPiece(l, &payload)))
+        {
+            if (payload)
+                lineReuseBuffer(l, payload);
+            return false;
+        }
+    } while (payload);
+    return true;
 }
 
 bool httpclientTransportSendWebSocketData(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *payload)
@@ -125,12 +139,13 @@ bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_ls
     while (! ls->websocket_close_received)
     {
         sbuf_t                       *payload = NULL;
-        const http_websocket_result_t result  = httpReceiveWebSocketStep(&ls->receive,
-                                                                        &ls->websocket_decoder,
-                                                                        &ls->in_stream,
-                                                                        httpclientDownstreamTargetLine(ls, l),
-                                                                        false,
-                                                                        &payload);
+        const http_websocket_result_t result  = httpReceiveWebSocketStep(
+            &ls->receive,
+            &ls->websocket_decoder,
+            ls->runtime_proto == kHttpClientRuntimeHttp2 ? NULL : inputStream(tunnelInput(t, l, false)),
+            httpclientDownstreamTargetLine(ls, l),
+            false,
+            &payload);
         if (result == kHttpWebSocketNeedMore || result == kHttpWebSocketYield)
             return true;
         if (result == kHttpWebSocketError)
@@ -156,7 +171,7 @@ bool httpclientTransportDrainWebSocketDown(tunnel_t *t, line_t *l, httpclient_ls
             if (ls->runtime_proto == kHttpClientRuntimeHttp2)
             {
                 bufferqueueDestroy(&ls->pending_up);
-                bufferstreamEmpty(&ls->in_stream);
+                httpReceiveWebSocketClear(&ls->receive, lineGetBufferPool(l));
                 httpclientPeerClose(ls);
             }
         }

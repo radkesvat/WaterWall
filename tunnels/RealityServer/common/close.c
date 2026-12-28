@@ -49,12 +49,12 @@ void realityserverHandleUpstreamFinish(tunnel_t *t, line_t *l)
 {
     realityserver_lstate_t *ls = lineGetState(l, t);
     ls->terminal_closing       = true;
-    if (ls->mode == kRealityServerModePending && ls->peer != NULL)
-    {
-        sbuf_t *pending = bufferstreamFullRead(&ls->read_stream);
-        if (pending != NULL)
-            discard realityserverForwardToDestination(t, l, pending);
-    }
+    if (! tunnelInputHasItem(t, l, true))
+        return;
+    if ((ls->mode == kRealityServerModePending || ls->mode == kRealityServerModeVisitor) && ls->peer != NULL)
+        discard realityserverFlushBufferedToDestination(t, l);
+    else
+        tunnelFailLine(t, l);
 }
 
 void realityserverHandleDownstreamFinish(tunnel_t *t, line_t *l)

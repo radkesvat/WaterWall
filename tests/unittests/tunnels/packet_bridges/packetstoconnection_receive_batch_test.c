@@ -249,8 +249,9 @@ static void onInit(tunnel_t *t, line_t *l)
         tunnelCloseFrom(t, l);
 }
 
-static void onPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t onPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t      *buf = inputTake(input);
     discard      t;
     const size_t length = sbufGetLength(buf);
     twfRequire(length <= kTunnelPayloadHandoffBytes, "PTC sent a whole receive window as one handoff");
@@ -277,6 +278,7 @@ static void onPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelHoldPressure(t, l, true);
     if (fixture->close_on_payload)
         tunnelCloseFrom(t, l);
+    return kInputReady;
 }
 
 static void onFinish(tunnel_t *t, line_t *l)
@@ -324,6 +326,7 @@ static void setup(fixture_t *f)
     quiescenceGateInit(&ts->next_gate);
     twfRequire(quiescenceGateOpen(&ts->output_gate) && quiescenceGateOpen(&ts->next_gate), "receive gates failed");
     f->line = lineCreateForTunnel(f->ptc, 0);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->line), IP_PROTO_TCP);
     ww_lwip_engine_t *previous;
     twfRequire(wwLwipEngineEnter(f->engine, &previous), "receive fixture engine entry failed");
     struct tcp_pcb *pcb = tcp_new_ip_type(IPADDR_TYPE_V4);

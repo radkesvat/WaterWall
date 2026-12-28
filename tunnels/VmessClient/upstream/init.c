@@ -19,6 +19,7 @@ void vmessclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
         return;
     }
     assert(target->proto_tcp != target->proto_udp);
+    lineResolveInputTransport(t, l, addresscontextGetTransportOffer(target));
 
     ls->kind = target->proto_udp ? kVmessClientLineKindUdpApplication : kVmessClientLineKindDirect;
     proxyClientCopyTarget(&ls->target_addr, target, ts->resolve_domains);

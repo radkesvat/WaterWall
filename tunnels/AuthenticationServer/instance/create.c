@@ -135,6 +135,9 @@ static bool authenticationserverParseNormalBackups(authenticationserver_tstate_t
 
 static void authenticationserverInitializeCallbacks(tunnel_t *t)
 {
+    t->required_input_upstream =
+        kAuthenticationServerMaxMessagePayload + kAuthenticationServerRequestEnvelopeHeaderSize;
+    t->fnFinishU          = authenticationserverTunnelUpstreamFinish;
     t->fnInitU    = &authenticationserverTunnelUpstreamInit;
     t->onLineCleanup = authenticationserverReleaseLine;
     t->fnPayloadU = &authenticationserverTunnelUpstreamPayload;

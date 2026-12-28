@@ -5,7 +5,7 @@
 void encryptionserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
-    const uint8_t      transport   = addresscontextSelectTransport(destination, kAddressContextTransportBoth);
+    const uint8_t      transport   = lineSelectInputTransport(t, l, kAddressContextTransportBoth);
     if (transport == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportBoth);
@@ -14,7 +14,5 @@ void encryptionserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     }
 
     addresscontextSetTransportOffer(destination, transport);
-    encryptionserver_lstate_t *ls = lineGetState(l, t);
-    encryptionserverLinestateInitialize(ls, lineGetBufferPool(l), transport == kAddressContextTransportUdp);
     tunnelNextUpstreamInit(t, l);
 }

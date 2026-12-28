@@ -28,10 +28,12 @@ static void queueGroup(tunnel_t *sender, line_t *line, bool up, size_t charge, s
     twfRequire(lineQueuedCost(line, up).charge == before + charge, "record group missed its target");
 }
 
-static void receiveGroup(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t receiveGroup(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 enum
@@ -133,8 +135,9 @@ static void controlReleased(void *context)
     ++controls.releases;
 }
 
-static void fillControls(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t fillControls(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
     const size_t count = kLineControlReserve / tunnelQueuedEventSize();
     for (size_t i = 0; i < count; ++i)
@@ -159,6 +162,7 @@ static void fillControls(tunnel_t *t, line_t *line, sbuf_t *buf)
         twfRequire(line->aborting && line->backlog_count == count && ! filler_count,
                    "rebind bought control space or the first excess record displaced an older control");
     }
+    return kInputReady;
 }
 
 static void caseControlLimit(twf_worker_env_t *env)

@@ -175,11 +175,6 @@ bool packetstostreamIsForwardableIpv4Packet(const sbuf_t *packet)
     return ipv4streamIsForwardablePacket(packet);
 }
 
-bool packetstostreamTryReadIPv4Packet(buffer_stream_t *stream, sbuf_t **packet_out)
-{
-    return ipv4streamTryReadPacket(stream, packet_out);
-}
-
 void packetstostreamOpenOutputLine(tunnel_t *t, line_t *packet_line)
 {
     packetstostream_lstate_t *ls = lineGetState(packet_line, t);
@@ -236,10 +231,11 @@ void packetstostreamResetOutputLineState(tunnel_t *t, line_t *packet_line, packe
 
     packetstostreamDisarmTimeoutTimer(t, lineGetWID(packet_line));
 
-    if (ls->read_stream.pool != NULL)
+    discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->read_wake);
+    if (ls->record)
     {
-        bufferstreamEmpty(&ls->read_stream);
-        ipv4streamInputReset(&ls->read_input);
+        lineReuseBuffer(packet_line, ls->record);
+        ls->record = NULL;
     }
 }
 
@@ -305,14 +301,7 @@ line_t *packetstostreamEnsureOutputLine(tunnel_t *t, line_t *packet_line, packet
 
     // A packet or heartbeat can replace the carrier before the fallback retry.
     discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->recreate_retry);
-    if (ls->read_stream.pool == NULL)
-    {
-        packetstostreamLinestateInitialize(ls, lineGetBufferPool(packet_line));
-    }
-
     ls->paused = false;
-    bufferstreamEmpty(&ls->read_stream);
-    ipv4streamInputReset(&ls->read_input);
 
     line_t                         *new_line = lineCreateForTunnel(t, lineGetWID(packet_line));
     const packetstostream_tstate_t *ts       = tunnelGetState(t);
@@ -347,6 +336,11 @@ void packetstostreamResumePacketSource(tunnel_t *t, line_t *packet_line, packets
 
 void packetstostreamProgress(tunnel_t *t, line_t *line)
 {
+    if (tunnelNotified(t, line, false, kNotifyTurn))
+    {
+        packetstostreamFinishRead(t, line);
+        return;
+    }
     line_t                   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(line));
     packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
     line_t                   *carrier     = ls->line;
@@ -386,12 +380,8 @@ void packetstostreamHeartbeatTimerCallback(wtimer_t *timer)
     assert(packet_line != NULL && lineIsAlive(packet_line));
 
     packetstostream_lstate_t *ls = lineGetState(packet_line, t);
-    if (ls->read_stream.pool == NULL)
-    {
-        return;
-    }
-
-    if (ls->awaiting_pong)
+    // A replacement may be waiting on its owner-local fallback wake.
+    if ((! ls->line && ! wloopDeferPending(&ls->recreate_retry)) || ls->awaiting_pong)
     {
         return;
     }

@@ -179,8 +179,9 @@ static void append(sbuf_t *buf, char *out, size_t *used)
     *used += size;
 }
 
-static void nextPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t nextPayload(tunnel_t *t, line_t *line, input_t *incoming)
 {
+    sbuf_t        *buf = inputTake(incoming);
     const unsigned i = candidateIndex(line);
     if (! f.probed[i])
     {
@@ -191,7 +192,7 @@ static void nextPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
         lineReuseBuffer(line, buf);
         if (f.answer)
             reply(line, candidateIndex(line) == kWinner ? "FISH!X" : "FISH!Z");
-        return;
+        return kInputReady;
     }
     twfRequire(i == f.writer && f.child_finish[i] == 0, "application input reached a loser or retired carrier");
     if (f.proxy && ! f.connects)
@@ -200,7 +201,7 @@ static void nextPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
                    "first application message was not CONNECT");
         ++f.connects;
         lineReuseBuffer(line, buf);
-        return;
+        return kInputReady;
     }
     if (f.proxy)
     {
@@ -223,7 +224,7 @@ static void nextPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     if (f.close_on_write)
     {
         tunnelCloseFrom(t, line);
-        return;
+        return kInputReady;
     }
     if (f.echo_response)
         reply(line, "Y");
@@ -239,6 +240,7 @@ static void nextPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
             tunnelPrevDownstreamEst(t, line);
         tunnelHoldPressure(t, line, true);
     }
+    return kInputReady;
 }
 
 static bool sourceHeld(void)
@@ -260,12 +262,14 @@ static void ownerEst(tunnel_t *t, line_t *line)
         sendInput("A");
 }
 
-static void ownerPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t ownerPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     twfRequire(line == f.main && ! f.main_finish, "reply reached wrong line or retired owner");
     append(buf, f.received, &f.received_count);
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void ownerFinish(tunnel_t *t, line_t *line)
@@ -436,14 +440,16 @@ static void testStartup(void)
     }
 }
 
-static void queueWinnerThenLoserEst(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t queueWinnerThenLoserEst(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
     discard t;
     discard line;
     // Both events wait for this frame. Selection detaches the loser before its Est arrives.
     reply(f.child[kWinner], "FISH!X");
     tunnelPrevDownstreamEst(f.next, f.child[kLoser]);
+    return kInputReady;
 }
 
 static void testSelectionBeforeEst(void)
@@ -520,8 +526,9 @@ static size_t startupFeedback(void)
     return kLineControlReserve / tunnelQueuedEventSize() - 1;
 }
 
-static void startBehindFeedback(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t startBehindFeedback(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
     const size_t count = startupFeedback();
     for (size_t i = 0; i < count; ++i)
@@ -534,6 +541,7 @@ static void startBehindFeedback(tunnel_t *t, line_t *line, sbuf_t *buf)
                        tunnelDispatchHasRunnableEntries(child) && tunnelPayloadPending(child, true),
                    "backlogged candidate lost its queued Init or probe");
     }
+    return kInputReady;
 }
 
 static void consumeFiller(tunnel_t *t, line_t *line)
@@ -572,10 +580,12 @@ static void queueWinnerAndClose(tunnel_t *t, line_t *line)
     tunnelCloseFrom(t, line);
 }
 
-static void closeDuringInput(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t closeDuringInput(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
     queueWinnerAndClose(t, line);
+    return kInputReady;
 }
 
 static void testOwnerLossAgainstReply(void)
@@ -645,7 +655,7 @@ static void testPressureReentry(void)
         start();
         f.send_on_est = true;
         tunnelPrevDownstreamEst(f.next, f.child[kWinner]);
-        twfRequire(! f.sent_count && sourceHeld() && bufferqueueGetEntryCount(&state(f.main)->pending_up) == 1,
+        twfRequire(! f.sent_count && sourceHeld() && tunnelInputHasItem(f.client, f.main, true),
                    "the retained upload did not hold the application");
         if (close == 1)
         {
@@ -684,7 +694,7 @@ static void testPressureReentry(void)
 
 static void testBlockedWinner(void)
 {
-    twfSetCase("Fisher keeps the private upload behind a silent transport gate");
+    twfSetCase("Fisher keeps the delivered upload behind a silent transport gate");
     for (unsigned count = 1; count <= 2; ++count)
     {
         setup();
@@ -700,7 +710,7 @@ static void testBlockedWinner(void)
         twfRequire(! tunnelPayloadPending(winner, true) && ! tunnelDispatchHasRunnableEntries(winner) &&
                        tunnelNotifyPending(f.client, winner, true, kNotifyWritable) &&
                        ! wloopDeferPending(&state(winner)->wake) && sourceHeld() && f.sent_count == 0 &&
-                       bufferqueueGetEntryCount(&state(f.main)->pending_up) == 1 &&
+                       tunnelInputHasItem(f.client, f.main, true) &&
                        tunnelReceiverPayloadPending(f.client, f.main, true) == (count == 2),
                    "blocked handoff resumed the source, popped a suffix or polled");
         tunnelReleaseUpstreamInput(f.next, winner);
@@ -763,30 +773,30 @@ static void testFinalWriteFeedback(void)
 
 static void testPendingBudget(void)
 {
-    twfSetCase("Fisher early input uses an inclusive 2 MiB bound");
+    twfSetCase("Fisher early input shares the WW budget with the following queued delivery");
     setup();
     start();
-    sbuf_t *buf = bufferpoolGetBestFit(f.env.pool, kConnectionFisherMaxPendingUpBytes, 0);
-    sbufSetLength(buf, kConnectionFisherMaxPendingUpBytes);
-    memoryZero(sbufGetMutablePtr(buf), kConnectionFisherMaxPendingUpBytes);
+    const size_t count = 2 * kTunnelPayloadHandoffBytes + 1U;
+    sbuf_t      *buf   = bufferpoolGetBestFit(f.env.pool, count, 0);
+    sbufSetLength(buf, count);
+    memoryZero(sbufGetMutablePtr(buf), count);
     tunnelNextUpstreamPayload(f.owner, f.main, buf);
     sendInput("");
-    twfRequire(lineIsAlive(f.main) && bufferqueueGetEntryCount(&state(f.main)->pending_up) == 1,
-               "inclusive backlog was rejected or empty input retained");
+    twfRequire(lineIsAlive(f.main) && tunnelInputBytes(f.client, f.main, true) == count &&
+                   lineQueuedPayloadCount(f.main, true) == 1 && lineInputCost(f.main, true).charge > count,
+               "an empty delivery was lost or entered the blocked receiver");
     sendInput("X");
-    twfRequire(tunnelReceiverPayloadPending(f.client, f.main, true) &&
-                   bufferqueueGetLength(&state(f.main)->pending_up) == kConnectionFisherMaxPendingUpBytes,
+    twfRequire(lineQueuedPayloadCount(f.main, true) == 2 && tunnelInputBytes(f.client, f.main, true) == count,
                "in-flight input entered a blocked receiver");
     tunnelFailLine(f.owner, f.main);
     teardown();
 
     setup();
     start();
-    buf = bufferpoolGetBestFit(f.env.pool, kConnectionFisherMaxPendingUpBytes + 1U, 0);
-    sbufSetLength(buf, kConnectionFisherMaxPendingUpBytes + 1U);
-    tunnelNextUpstreamPayload(f.owner, f.main, buf);
+    twfRequire(lineTryRebindBudget(f.owner, f.main, true, NULL, 0), "failed to install the test ceiling");
+    sendInput("Q");
     twfRequire(! lineIsAlive(f.main) && ! f.main_finish && f.main_aborted && f.sent_count == 0,
-               "first delivery exceeding the limit completed gracefully");
+               "required retention exceeding the data budget completed gracefully");
     teardown();
 }
 
@@ -811,11 +821,12 @@ static void preload(size_t length)
     tunnelNextUpstreamPayload(f.owner, f.main, buf);
 }
 
-static void pauseFirstUpload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t pauseFirstUpload(tunnel_t *t, line_t *line, input_t *input)
 {
-    nextPayload(t, line, buf);
+    discard nextPayload(t, line, input);
     if (f.sent_count == 1)
         tunnelHoldUpstreamInput(t, line);
+    return kInputReady;
 }
 
 static void testWinnerReadEOF(bool application_first)
@@ -869,7 +880,7 @@ static void testSealedWinnerWithPrivateSuffix(void)
     sendInput("B");
     wloopLeaveOperation(f.env.loop);
     turn();
-    twfRequire(tunnelPayloadPending(winner, true) && bufferqueueGetLength(&state(f.main)->pending_up) == 1,
+    twfRequire(tunnelPayloadPending(winner, true) && tunnelInputBytes(f.client, f.main, true) == 1,
                "expected one private byte behind a parked handoff");
     tunnelCloseAfterInput(f.next, winner, true);
     tunnelCloseFrom(f.owner, f.main);
@@ -1105,7 +1116,7 @@ static void testLastCandidateLoss(void)
         reply(f.child[0], "FISH?");
         twfRequire(f.aborts[0] && f.est == 1 && state(f.main)->selection_deadline_ms == deadline &&
                        tunnelInputHeld(f.client, f.main, true) && tunnelConsumerPaused(f.client, f.main, false) &&
-                       bufferqueueGetLength(&state(f.main)->pending_up) == 1 && sourceHeld() && ! repliesHeld(),
+                       tunnelInputBytes(f.client, f.main, true) == 1 && sourceHeld() && ! repliesHeld(),
                    "a failed child cleared the live application association");
         tunnelPrevDownstreamEst(f.next, f.child[1]);
         reply(f.child[1], live ? "FISH!y" : "FISH?");
@@ -1205,9 +1216,8 @@ static void testFinishDuringSelection(void)
             tunnelReleaseInput(f.next, x, true);
         else
         {
-            twfRequire(! tunnelPayloadPending(x, true) &&
-                           bufferqueueGetLength(&state(x)->pending_up) == f.expected_body,
-                       "blocked upload left the winner's private queue");
+            twfRequire(! tunnelPayloadPending(x, true) && sbufGetLength(state(x)->detached_upload) == f.expected_body,
+                       "blocked upload left the detached winner");
             tunnelReleaseUpstreamInput(f.next, x);
         }
         for (unsigned i = 0; i < 4; ++i)

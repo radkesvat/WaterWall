@@ -13,7 +13,7 @@ void reverseserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
         state->migrated = true;
     }
     address_context_t *destination = lineGetDestinationAddressContext(line);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (lineSelectInputTransport(t, line, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, line);

@@ -10,6 +10,7 @@ tunnel_t *bgp4serverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->required_input_upstream = kBgpFramePrefix + kBgpOpenFields;
     t->fnInitU    = &bgp4serverTunnelUpstreamInit;
     t->onLineCleanup = bgpCleanup;
     t->fnFinishU  = &bgp4serverTunnelUpstreamFinish;

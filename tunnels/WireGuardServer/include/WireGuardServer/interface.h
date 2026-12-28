@@ -14,7 +14,7 @@ void      wireguardserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_
 void      wireguardserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
 void wireguardserverTunnelUpstreamInit(tunnel_t *t, line_t *line);
-void wireguardserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *packet);
+input_result_t wireguardserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, input_t *input);
 void wireguardserverTunnelUpstreamFinish(tunnel_t *t, line_t *line);
-void wireguardserverTunnelDownstreamPayload(tunnel_t *t, line_t *line, sbuf_t *packet);
+input_result_t wireguardserverTunnelDownstreamPayload(tunnel_t *t, line_t *line, input_t *input);
 void wireguardserverTunnelDownstreamFinish(tunnel_t *t, line_t *line);

@@ -1,25 +1,11 @@
 #include "structure.h"
 
-void softiplimiterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t softiplimiterTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     softiplimiter_lstate_t *ls = lineGetState(l, t);
-
     if (! ls->gate.opened)
-    {
-        softiplimiterHandleInitialPayload(t, l, buf);
-        return;
-    }
-
-    if (ls->admitted)
-    {
-        softiplimiter_table_result_t result = {0};
-        if (UNLIKELY(! softiplimiterTouchLine(t, ls, softiplimiterNowMs(), &result)))
-        {
-            lineReuseBuffer(l, buf);
-            softiplimiterLogActiveClose(t, l, ls, NULL, &result);
-            tunnelFailLine(t, l);
-            return;
-        }
-    }
-    tunnelNextUpstreamPayload(t, l, buf);
+        softiplimiterHandleInitialPayload(t, l, input);
+    else
+        softiplimiterRelay(t, l, input);
+    return kInputReady;
 }

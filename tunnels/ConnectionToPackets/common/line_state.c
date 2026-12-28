@@ -12,12 +12,6 @@ void ctpLinestateInitialize(ctp_lstate_t *ls, tunnel_t *t, line_t *l, ctp_line_k
     ls->tunnel = t;
     ls->line   = l;
     ls->kind   = (uint8_t) kind;
-    bufferqueueInitEmpty(&ls->pending_queue);
-
-    if (kind == kCtpLineKindTcp)
-    {
-        ls->pending_queue = bufferqueueCreate(kCtpPendingQueueCapacity);
-    }
 
     assert(currentThreadOwnsWorker(lineGetWID(l)));
     ctp_tstate_t *ts = tunnelGetState(t);
@@ -53,8 +47,6 @@ void ctpLinestateDestroy(ctp_lstate_t *ls)
      * neither the timer nor its line reference can outlive the state it reads.
      */
     ctpCancelConnectDeadline(ls);
-
-    bufferqueueDestroy(&ls->pending_queue);
 
 #ifdef DEBUG
     /*

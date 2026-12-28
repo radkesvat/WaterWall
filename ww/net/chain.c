@@ -7,6 +7,7 @@
 #include "global_state.h"
 #include "line.h"
 #include "objects/node.h"
+#include "tunnel_input_internal.h"
 
 #include "loggers/internal_logger.h"
 
@@ -100,6 +101,126 @@ tunnel_chain_t *tunnelchainCreate(wid_t workers_count)
     return tc;
 }
 
+static bool addInputRequirement(size_t bytes, uint16_t padding, size_t *charge)
+{
+    if (bytes == 0)
+        return true;
+    size_t       storage;
+    const size_t event = tunnelQueuedEventSize();
+    if (! tunnelInputRequiredCharge(bytes, padding, &storage) || storage > SIZE_MAX - event ||
+        *charge > SIZE_MAX - storage - event)
+        return false;
+    *charge += storage + event;
+    return true;
+}
+
+/* Either half of a configured edge suffices. A branch has only a prev,
+ * a merge only a next. Storage-only relationships carry no input. */
+static bool inputPathEdge(const tunnel_t *from, const tunnel_t *to)
+{
+    return from->next == to || to->prev == from;
+}
+
+/* A companion starts a fresh line with this slot's reply reader. An
+ * ordinary handoff keeps the entire upstream path on the same line. */
+static bool includeReplyReader(const tunnel_t *reader, uint16_t padding, size_t incoming, bool branch, size_t *largest)
+{
+    const bool separate = branch ? reader->separate_branch_lines : reader->separate_input_lines;
+    size_t     path     = separate ? 0 : incoming;
+    if (! addInputRequirement(reader->required_input_downstream, padding, &path))
+        return false;
+    *largest = max(*largest, path);
+    return true;
+}
+
+static bool chainInputLimit(const tunnel_array_t *nodes, uint16_t padding, size_t *limit)
+{
+    bool gathers = false;
+    for (uint16_t i = 0; i < nodes->len; ++i)
+        if (nodes->tuns[i]->required_input_upstream || nodes->tuns[i]->required_input_downstream)
+        {
+            gathers = true;
+            break;
+        }
+    if (! gathers)
+    {
+        *limit = kLinePayloadLimit;
+        return true;
+    }
+
+    /* A line selects just one arm at a fork and has just one predecessor
+     * at a merge. Propagate the largest predecessor total in path order,
+     * independent of the order in which the builder assigned slots. */
+    size_t   costs[kMaxChainLen]        = {0};
+    uint16_t predecessors[kMaxChainLen] = {0}, ready[kMaxChainLen];
+    uint16_t count                      = 0;
+    for (uint16_t i = 0; i < nodes->len; ++i)
+    {
+        for (uint16_t j = 0; j < nodes->len; ++j)
+            if (inputPathEdge(nodes->tuns[j], nodes->tuns[i]))
+                ++predecessors[i];
+        if (predecessors[i] == 0)
+            ready[count++] = i;
+    }
+
+    size_t largest = 0;
+    for (uint16_t cursor = 0; cursor < count; ++cursor)
+    {
+        const uint16_t  i      = ready[cursor];
+        const tunnel_t *reader = nodes->tuns[i];
+        if (! addInputRequirement(reader->required_input_upstream, padding, &costs[i]))
+            return false;
+        largest       = max(largest, costs[i]);
+        bool terminal = true;
+        for (uint16_t j = 0; j < nodes->len; ++j)
+        {
+            if (! inputPathEdge(reader, nodes->tuns[j]))
+                continue;
+            terminal          = false;
+            const bool branch = reader->next != nodes->tuns[j];
+            if (! includeReplyReader(reader, padding, costs[i], branch, &costs[j]))
+                return false;
+            if (--predecessors[j] == 0)
+                ready[count++] = j;
+        }
+        if (terminal && ! includeReplyReader(reader, padding, costs[i], false, &largest))
+            return false;
+    }
+    if (count != nodes->len)
+        return false;
+
+    /* One last ordinary handoff can straddle the end of a gathered
+     * frame. Include its padded allocation while the reader extracts
+     * that frame. Bounded prepends occupy the reserved headroom. */
+    size_t capacity, incoming;
+    if (! sbufTryComputeCapacity(kTunnelPayloadHandoffBytes, padding, &capacity) ||
+        ! sbufTryComputeQueueCharge(capacity, &incoming) || largest > SIZE_MAX - incoming ||
+        largest + incoming > SIZE_MAX - kLineControlReserve)
+        return false;
+    *limit = max((size_t) kLinePayloadLimit, largest + incoming);
+    return true;
+}
+
+bool tunnelchainPrepareInputBudget(tunnel_chain_t *tc)
+{
+    assert(! tc->started);
+    uint16_t padding = sbufAlignLeftPadding(tc->sum_padding_left);
+    for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
+        padding = max(padding, bufferpoolGetLargeBufferPadding(getWorkerBufferPool(wid)));
+    if (tc->input_data_limit && padding == tc->input_padding)
+        return true;
+    size_t limit;
+    if (! chainInputLimit(&tc->tunnels, padding, &limit))
+    {
+        LOGF("TunnelChain: stream input requirements exceed supported storage geometry");
+        startupFailureRecord(1);
+        return false;
+    }
+    tc->input_padding    = padding;
+    tc->input_data_limit = limit;
+    return true;
+}
+
 bool tunnelchainFinalize(tunnel_chain_t *tc)
 {
     uint32_t line_item_size;
@@ -109,6 +230,9 @@ bool tunnelchainFinalize(tunnel_chain_t *tc)
         startupFailureRecord(1);
         return false;
     }
+
+    if (! tunnelchainPrepareInputBudget(tc))
+        return false;
 
     master_pool_t *master_pool = masterpoolCreateWithCapacity(2 * ((8) + GSTATE.ram_profile));
     if (UNLIKELY(master_pool == NULL))

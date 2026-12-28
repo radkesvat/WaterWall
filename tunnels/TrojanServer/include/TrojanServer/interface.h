@@ -13,7 +13,7 @@ void trojanserverTunnelOnPrepair(tunnel_t *t);
 
 void trojanserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void trojanserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void trojanserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t trojanserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void trojanserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void trojanserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t trojanserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);

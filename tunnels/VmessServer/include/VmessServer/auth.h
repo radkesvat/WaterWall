@@ -5,7 +5,7 @@
 vmessserver_auth_runtime_t *vmessserverAuthCreate(tunnel_t *t);
 void                        vmessserverAuthDestroy(vmessserver_auth_runtime_t *runtime);
 bool                        vmessserverAuthLineInit(vmessserver_lstate_t *ls);
-void                        vmessserverAuthSchedule(vmessserver_lstate_t *ls);
+void                        vmessserverAuthSchedule(vmessserver_lstate_t *ls, const uint8_t auth_id[16]);
 void                        vmessserverAuthLineDetach(vmessserver_lstate_t *ls);
 bool                        vmessserverAuthAdmitInput(vmessserver_lstate_t *ls, size_t bytes);
 bool                        vmessserverAuthResolve(vmessserver_lstate_t *ls);

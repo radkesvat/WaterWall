@@ -118,10 +118,11 @@ static void caseCreditSmallerPeer(void)
     fixtureTeardown(&f);
 }
 
-static void creditClientPauseDuringSelection(tunnel_t *next, line_t *carrier, sbuf_t *buf)
+static input_result_t creditClientPauseDuringSelection(tunnel_t *next, line_t *carrier, input_t *input)
 {
+    sbuf_t                       *buf = inputTake(input);
     muxclient_capacity_fixture_t *f = g_client_fixture;
-    twfNextPayload(next, carrier, buf);
+    twfRecordNextPayload(next, carrier, buf);
     if (f->trace.next_payload == 1)
     {
         tunnelHoldPressure(f->prev, f->children[0], false);
@@ -132,6 +133,7 @@ static void creditClientPauseDuringSelection(tunnel_t *next, line_t *carrier, sb
         muxclient_lstate_t *child = lineGetState(f->children[0], f->mux);
         sendParentFrame(f, carrier, child->connection_id, kMuxFlagData, 0x86);
     }
+    return kInputReady;
 }
 
 static void creditClientSendInEst(tunnel_t *prev, line_t *child)

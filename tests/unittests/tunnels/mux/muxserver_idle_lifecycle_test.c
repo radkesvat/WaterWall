@@ -242,8 +242,9 @@ static void caseOpenLoopAdmission(mux_idle_timer_stop_t stop, bool two_opens)
     idleFixtureTeardown(&fixture);
 }
 
-static void reenterOpenOnClose(tunnel_t *prev, line_t *parent_l, sbuf_t *buf)
+static input_result_t reenterOpenOnClose(tunnel_t *prev, line_t *parent_l, input_t *input)
 {
+    sbuf_t                   *buf     = inputTake(input);
     muxserver_idle_fixture_t *fixture = g_idle_fixture;
     twfRequire(fixture != NULL && fixture->prev == prev && fixture->parent_l == parent_l,
                "idle Close re-entry reached the wrong parent");
@@ -260,6 +261,7 @@ static void reenterOpenOnClose(tunnel_t *prev, line_t *parent_l, sbuf_t *buf)
     fixture->reenter_on_close = false;
     submitFrame(fixture, fixture->reentrant_cid, kMuxFlagOpen, 0, 0);
     twfRequire(findChild(fixture, fixture->reentrant_cid) == NULL, "replacement Open nested across a direction change");
+    return kInputReady;
 }
 
 static void caseNaturalExpiryDetachesBeforeAddressReuse(void)
@@ -525,7 +527,7 @@ static void casePayloadAfterWorkerStopCannotReopenInventory(void)
     twfRequire(ts->worker_states[0].child_idle_table == NULL, "post-stop Open recreated the idle table");
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->live_children_count), 0, "post-stop Open reserved another child");
-    twfRequire(parent->children_count == 0 && splicestreamLength(parent->parent_state->read_stream) == 0,
+    twfRequire(parent->children_count == 0 && tunnelInputBytes(parent->t, parent->l, true) == 0,
                "post-stop payload retained a child or input bytes");
     twfRequire(lineIsAlive(fixture.parent_l), "MUX destroyed the borrowed parent");
     twfRequireNoLeakedBuffers();
@@ -568,7 +570,7 @@ static void caseQuiescenceDropsPayload(bool parent_input, bool paused)
                    muxChildQueueUsage(child->parent->parent_state).charge == 0 &&
                    lineQueuedPayloadCount(child->l, true) == 0,
                "quiesced payload retained child buffers or charge");
-    twfRequire(child->parent->children_count == 1 && splicestreamLength(child->parent->parent_state->read_stream) == 0,
+    twfRequire(child->parent->children_count == 1 && tunnelInputBytes(child->parent->t, child->parent->l, true) == 0,
                "quiesced payload admitted another child or retained input bytes");
     twfRequire(lineQueuedPayloadCount(child->l, false) == ! parent_input,
                "final writer did not stay in WW until owner cleanup");

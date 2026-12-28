@@ -22,29 +22,6 @@ static wcrypto_status_t decryptAead(uint32_t algorithm, unsigned char *dst, size
     return kWCryptoUnavailable;
 }
 
-static sbuf_t *encryptionAllocFrameBuffer(buffer_pool_t *pool, uint32_t frame_length)
-{
-    if (frame_length <= bufferpoolGetSmallBufferSize(pool))
-        return bufferpoolGetSmallBuffer(pool);
-    if (frame_length <= bufferpoolGetLargeBufferSize(pool))
-        return bufferpoolGetLargeBuffer(pool);
-    return sbufCreateWithPadding(frame_length, bufferpoolGetLargeBufferPadding(pool));
-}
-
-sbuf_t *encryptionStreamTakeChunk(sbuf_t **input, buffer_pool_t *pool, uint32_t max_payload)
-{
-    const uint32_t length = min(sbufGetLength(*input), max_payload);
-    assert(length != 0 && length <= kEncryptionHardMaxFramePayload);
-    sbuf_t *chunk = encryptionAllocFrameBuffer(pool, kEncryptionFrameOverhead + length);
-    sbufMoveTo(chunk, *input, length);
-    if (sbufGetLength(*input) == 0)
-    {
-        bufferpoolReuseBuffer(pool, *input);
-        *input = NULL;
-    }
-    return chunk;
-}
-
 wcrypto_status_t encryptionEncodeFrame(uint32_t algorithm, const uint8_t key[32], sbuf_t **buffer)
 {
     assert(buffer != NULL && *buffer != NULL && ! sbufIsSplice(*buffer));
@@ -90,22 +67,25 @@ static uint32_t encryptionFrameLength(const uint8_t header[kEncryptionTlsHeaderS
     return kEncryptionTlsHeaderSize + body_length;
 }
 
-encryption_frame_result_t encryptionReadFrame(buffer_stream_t *stream, uint32_t max_payload, sbuf_t **frame)
+encryption_frame_result_t encryptionReadFrame(stream_input_t *stream, uint32_t max_payload, sbuf_t **frame)
 {
     assert(max_payload > 0 && max_payload <= kEncryptionHardMaxFramePayload);
     assert(frame != NULL);
-    if (bufferstreamGetLength(stream) < kEncryptionTlsHeaderSize)
+    if (streamAvailable(stream) < kEncryptionTlsHeaderSize)
         return kEncryptionFrameNeedMore;
 
-    uint8_t header[kEncryptionTlsHeaderSize];
-    bufferstreamCopyBytesAt(stream, 0, header, sizeof(header));
+    const uint8_t *header = streamPeek(stream, kEncryptionTlsHeaderSize);
+    if (header == NULL)
+        return kEncryptionFrameFailed;
     const uint32_t frame_length = encryptionFrameLength(header, max_payload);
     if (frame_length == 0)
         return kEncryptionFrameInvalid;
-    if (bufferstreamGetLength(stream) < frame_length)
+    if (streamAvailable(stream) < frame_length)
         return kEncryptionFrameNeedMore;
 
-    *frame = bufferstreamReadExact(stream, frame_length);
+    *frame = streamTakeBytes(stream, frame_length);
+    if (*frame == NULL)
+        return kEncryptionFrameFailed;
     return kEncryptionFrameReady;
 }
 

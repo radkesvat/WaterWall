@@ -22,8 +22,9 @@ static void backendInit(tunnel_t *t, line_t *line)
                "outbound transport initialized before inbound TLS success or more than once");
 }
 
-static void frontendCiphertext(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static input_result_t frontendCiphertext(tunnel_t *wire, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     ++frontend_flights;
     tlsPeerAccept(&front, sbufGetRawPtr(buf), sbufGetLength(buf));
     lineReuseBuffer(line, buf);
@@ -36,15 +37,18 @@ static void frontendCiphertext(tunnel_t *wire, line_t *line, sbuf_t *buf)
         tlsPeerSubmit(&front, wire, line);
         final_queued = true;
     }
+    return kInputReady;
 }
 
-static void backendCiphertext(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static input_result_t backendCiphertext(tunnel_t *wire, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard wire;
     twfRequire(outbound_inits == 1, "outbound bytes preceded backend Init");
     ++outbound_writes;
     tlsPeerAccept(&back, sbufGetRawPtr(buf), sbufGetLength(buf));
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void stackedHandshake(bool coalesced, bool queued)

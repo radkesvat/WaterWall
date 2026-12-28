@@ -54,14 +54,14 @@ void packetcounterTunnelOnStart(tunnel_t *t);
 void packetcounterTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void packetcounterTunnelUpstreamEst(tunnel_t *t, line_t *l);
 void packetcounterTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void packetcounterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t packetcounterTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void packetcounterTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void packetcounterTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void packetcounterTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void packetcounterTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void packetcounterTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void packetcounterTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t packetcounterTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void packetcounterTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void packetcounterTunnelDownstreamResume(tunnel_t *t, line_t *l);
 

@@ -98,14 +98,16 @@ static void previousFinish(tunnel_t *tunnel, line_t *line)
     require(false, "Reliable API stream closed before fixture owner cleanup");
 }
 
-static void previousPayload(tunnel_t *tunnel, line_t *line, sbuf_t *buffer)
+static input_result_t previousPayload(tunnel_t *tunnel, line_t *line, input_t *input)
 {
+    sbuf_t *buffer = inputTake(input);
     require(tunnel == source && line == connection, "Reply reached an unexpected source line");
     size_t length = sbufGetLength(buffer);
     require(length <= sizeof(received) - received_size, "API emitted more than the bounded expected reply");
     memcpy(received + received_size, sbufGetRawPtr(buffer), length);
     received_size += length;
     lineReuseBuffer(line, buffer);
+    return kInputReady;
 }
 
 static void queuePacket(size_t direction, line_t *line, sbuf_t *packet)
@@ -129,16 +131,20 @@ static void queuePacket(size_t direction, line_t *line, sbuf_t *packet)
     queue->packets[queue->count++] = packet;
 }
 
-static void wireUp(tunnel_t *tunnel, line_t *line, sbuf_t *packet)
+static input_result_t wireUp(tunnel_t *tunnel, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     require(tunnel == wire, "Unexpected upstream wire");
     queuePacket(0, line, packet);
+    return kInputReady;
 }
 
-static void wireDown(tunnel_t *tunnel, line_t *line, sbuf_t *packet)
+static input_result_t wireDown(tunnel_t *tunnel, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     require(tunnel == wire, "Unexpected downstream wire");
     queuePacket(1, line, packet);
+    return kInputReady;
 }
 
 static void flushWire(void)

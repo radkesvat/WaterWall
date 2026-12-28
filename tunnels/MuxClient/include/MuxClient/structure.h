@@ -82,11 +82,11 @@ void     muxclientRetireUnresponsiveParent(tunnel_t *t, muxclient_tstate_t *ts, 
 void muxclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void muxclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void muxclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void muxclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t muxclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void muxclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void muxclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void muxclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t muxclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l, bool is_child,
                                   mux_cid_t connection_id);

@@ -141,8 +141,9 @@ static void sendPacket(line_t *line, const packet_t *packet, bool upstream)
     require(fixture.incoming == NULL, "original packet was not forwarded");
 }
 
-static void recordPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t recordPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (fixture.incoming != NULL)
     {
         const packet_t *expected = fixture.incoming;
@@ -171,7 +172,7 @@ static void recordPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
             fixture.finish_during_payload = false;
             tunnelPrevDownstreamFinish(t, line);
         }
-        return;
+        return kInputReady;
     }
 
     recordEvent(t, line, kReply);
@@ -185,6 +186,7 @@ static void recordPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     require(! sbufGetRecalculateChecksum(buf), "reply requested checksum repair");
     memoryCopy(fixture.reply.bytes, sbufGetRawPtr(buf), kReplyLength);
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void setupWorkers(void)

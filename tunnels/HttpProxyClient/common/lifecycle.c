@@ -29,14 +29,13 @@ void hpcDetachTimer(hpc_lstate_t *ls)
 }
 void hpcReleaseResponseStorage(hpc_lstate_t *ls)
 {
-    char *carry = ls->carry, *header = ls->saved_header;
-    ls->carry = ls->saved_header = NULL;
+    char *header                              = ls->saved_header;
+    ls->saved_header                          = NULL;
     ls->response                 = (hps_header_t) {0};
-    ls->carry_length             = 0;
-    ls->header_started = ls->status_line_done = false;
+    ls->header_scanned                        = 0;
+    ls->header_started                        = false;
     ls->header_at                             = 0;
     ls->informational                         = 0;
-    memoryFree(carry);
     memoryFree(header);
 }
 
@@ -106,4 +105,39 @@ bool hpcStartTimer(tunnel_t *t, line_t *l)
     w->timers = ls;
     weventSetUserData(ls->timer, ls);
     return true;
+}
+
+/* Only a deferred Finish keeps a parser turn after ordinary retries are
+ * revoked. The closing direction owns that turn until completion. */
+input_result_t hpcYield(tunnel_t *t, line_t *l, bool up, bool draining)
+{
+    if (! draining)
+        tunnelYieldInput(t, l, up);
+    else if (! tunnelRequestTurn(t, l, up, true))
+        tunnelFailLine(t, l);
+    return kInputBlocked;
+}
+
+void hpcDrainTurn(tunnel_t *t, line_t *l)
+{
+    if (tunnelNotified(t, l, true, kNotifyTurn))
+        hpcDrainUpload(t, l);
+    else
+        hpcDrainResponse(t, l);
+}
+
+void hpcRetryUpload(tunnel_t *t, line_t *l)
+{
+    if (tunnelFinishIsDeferred(t, l))
+        hpcDrainUpload(t, l);
+    else
+        tunnelResumeInput(t, l, true);
+}
+
+void hpcRetryResponse(tunnel_t *t, line_t *l)
+{
+    if (tunnelFinishIsDeferred(t, l))
+        hpcDrainResponse(t, l);
+    else
+        tunnelResumeInput(t, l, false);
 }

@@ -81,8 +81,9 @@ static bool     g_finish_during_pong;
 static uint32_t g_prev_finish_count;
 static line_t  *g_last_prev_finish_line;
 
-static void recordNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t recordNextPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     g_last_next_line = l;
     g_last_next_wid  = getCurrentWorkerWID();
@@ -90,10 +91,12 @@ static void recordNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     g_last_next_source = sbufGetLength(buf) >= 16U ? GET_BE32((const uint8_t *) sbufGetRawPtr(buf) + 12) : 0;
     ++g_next_payload_count;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
-static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t recordPrevPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t    *buf = inputTake(input);
     discard    t;
     const bool is_pong             = streamtopacketsFrameMatchesFillByte(buf, kSensitivePongByte);
     g_last_prev_line               = l;
@@ -111,6 +114,7 @@ static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelCloseFrom(t, l);
         twfRequire(! lineCanStartWork(l, t), "the owner remained open after a local close");
     }
+    return kInputReady;
 }
 
 static void recordPrevFinish(tunnel_t *t, line_t *l)
@@ -231,6 +235,7 @@ static line_t *lineCreateOnWorker(wid_t wid)
 {
     const wid_t previous = tosSetCurrentWorker(wid);
     line_t     *line     = lineCreateForTunnel(g_fixture.prev, wid);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
     discard     tosSetCurrentWorker(previous);
     return line;
 }
@@ -253,6 +258,9 @@ static void fixtureSetup(void)
     g_fixture.node = nodeStreamToPacketsGet();
     g_fixture.s2p  = g_fixture.node.createHandle(&g_fixture.node);
     twfRequire(g_fixture.s2p != NULL, "failed to create the StreamToPackets tunnel");
+    twfRequire(g_fixture.s2p->separate_input_lines && ! g_fixture.s2p->required_input_downstream &&
+                   g_fixture.s2p->required_input_upstream == kMaxAllowedPacketLength,
+               "StreamToPackets must gather one IPv4 frame only on the carrier input");
 
     g_fixture.prev = twfCreatePrevTunnel(&g_fixture.trace);
     g_fixture.next = twfCreateNextTunnel(&g_fixture.trace);
@@ -585,9 +593,9 @@ static uint16_t sourcePortForFlowWorker(uint32_t src, uint32_t dst, wid_t wanted
 // candidates, promotion and multi-line join
 // ---------------------------------------------------------------------------
 
-static void caseOversizedPacketConsumesChecksumRequest(void)
+static void caseDroppedPacketConsumesChecksumRequest(void)
 {
-    twfSetCase("streamtopackets oversized drop consumes checksum request");
+    twfSetCase("streamtopackets drops oversized packets and failed checksum repairs");
     tosResetProcessApi(true);
     fixtureSetup();
     const uint16_t port        = sourcePortForFlowWorker(0x0A000001U, 0xC0000201U, 0);
@@ -602,6 +610,16 @@ static void caseOversizedPacketConsumesChecksumRequest(void)
     sbufSetRecalculateChecksum(oversized, true);
     tunnelPrevDownstreamPayload(g_fixture.next, packet_line, oversized);
     twfRequireEqualU32(g_prev_payload_count, 0, "the oversized packet was forwarded");
+
+    // The TCP data offset is zero. The packet can be framed and hashed
+    // but cannot carry the requested transport checksum repair.
+    sbuf_t *unrepairable = bufferpoolGetSmallBuffer(lineGetBufferPool(packet_line));
+    sbufSetLength(unrepairable, kTestPacketLength);
+    buildIpv4(sbufGetMutablePtr(unrepairable), 0xC0000201U, 443, 0x0A000001U, port);
+    sbufSetRecalculateChecksum(unrepairable, true);
+    tunnelPrevDownstreamPayload(g_fixture.next, packet_line, unrepairable);
+    pumpAllWorkers();
+    twfRequireEqualU32(g_prev_payload_count, 0, "a failed checksum repair reached the return carrier");
 
     sbuf_t *next = bufferpoolGetSmallBuffer(lineGetBufferPool(packet_line));
     sbufSetLength(next, kTestPacketLength);
@@ -730,7 +748,7 @@ static void casePingBehindReturn(return_action_t action)
     lineRef(carrier);
 
     // The Pong must follow the selected return while its destination is live.
-    // One read queues behind the Ping in the parser, the next in WW.
+    // Both later reads wait in WW while the Ping is outstanding.
     const bool blocked = action != kEofBeforeReturn;
     feedReturnPacket(0xC0000201U, 443, 0x0A000001U, port);
     if (blocked)
@@ -762,11 +780,11 @@ static void casePingBehindReturn(return_action_t action)
     }
     else
     {
-        // The parser releases the packet behind the Ping. WW then delivers
-        // the parked read, but Finish cancels its deferred packet handoff.
-        twfRequire(! lineIsAlive(carrier) && ! carrier->aborting && g_next_payload_count == 1 &&
-                       g_last_next_source == 0x0A000001U,
-                   "the parser lost the packet behind the Ping or ran after carrier Finish");
+        // Both admitted packets need their final generation check even
+        // after the Ping's return path has sealed.
+        twfRequire(! lineIsAlive(carrier) && ! carrier->aborting && g_next_payload_count == 2 &&
+                       g_last_next_source == 0x0A000002U,
+                   "the reader did not drain both parked packets before carrier Finish");
         twfRequire(! g_prev_payload_count, "a late reply reached the closed source");
         // Local EOF runs the adapter's own Finish once after its accepted writes.
         twfRequireEqualU32(g_prev_finish_count, action == kEofBeforeReturn ? 1 : 0, "unexpected source Finish");
@@ -827,13 +845,14 @@ static void caseTakeoverCancelsUnpublishedTraffic(bool blocked)
     tosResetProcessApi(true);
 }
 
-static void pauseFirstSelectedWrite(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t pauseFirstSelectedWrite(tunnel_t *t, line_t *line, input_t *input)
 {
-    recordPrevPayload(t, line, buf);
+    discard recordPrevPayload(t, line, input);
     tunnelHoldPressure(t, line, false);
     const streamtopackets_lstate_t *ls = lineGetState(line, g_fixture.s2p);
     twfRequire(tunnelConsumerPaused(g_fixture.s2p, line, false) && bufferqueueGetEntryCount(&ls->writer.pending) == 2,
                "carrier pressure was not visible during the first selected write");
+    return kInputReady;
 }
 
 static void casePauseDuringSelectedDrain(bool blocked)
@@ -892,6 +911,57 @@ static void caseSelectedWriteChargeLimit(void)
     pumpAllWorkers();
     twfRequire(g_prev_payload_count == 1, "the next admitted write was lost");
     closeStreamLine(carrier);
+    twfRequireNoLeakedBuffers();
+    fixtureTeardown();
+}
+
+static void caseCarrierTransportChoice(void)
+{
+    twfSetCase("carrier Init rejects missing transport and narrows a flexible offer before parsing");
+    tosResetProcessApi(true);
+    fixtureSetup();
+    const uint8_t offers[] = {kAddressContextTransportNone,
+                              kAddressContextTransportBoth,
+                              kAddressContextTransportTcp,
+                              kAddressContextTransportUdp};
+    uint8_t       packet[kTestPacketLength];
+    buildIpv4(packet, 0x0A000001U, 40000, 0xC0000201U, 443);
+    for (size_t i = 0; i < ARRAY_SIZE(offers); ++i)
+    {
+        resetObservations();
+        line_t *carrier = twfObservedLine(g_fixture.prev);
+        lineSetSourceIpv4(carrier, "10.0.0.1");
+        address_context_t *destination = lineGetDestinationAddressContext(carrier);
+        if (offers[i])
+            addresscontextSetTransportOffer(destination, offers[i]);
+        tunnelNextUpstreamInit(g_fixture.prev, carrier);
+        if (! offers[i])
+        {
+            twfRequire(! lineIsAlive(carrier) && g_prev_finish_count == 1 && g_last_prev_finish_line == carrier,
+                       "an unsupported carrier was registered or refused without Finish");
+            twfRequireLineStateZeroed(carrier, g_fixture.s2p, "rejected carrier retained parser state");
+        }
+        else
+        {
+            const bool tcp = offers[i] != kAddressContextTransportUdp;
+            twfRequire(lineIsAlive(carrier) && lineIsTracked(carrier) &&
+                           addresscontextGetTransportOffer(destination) ==
+                               (tcp ? kAddressContextTransportTcp : kAddressContextTransportUdp),
+                       "carrier did not publish an exact transport choice");
+            // Only a TCP reader may join the two halves into a valid packet.
+            for (size_t offset = 0; offset < sizeof(packet); offset += sizeof(packet) / 2)
+            {
+                sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(carrier));
+                sbufAppendBytesInPlace(buf, packet + offset, sizeof(packet) / 2);
+                tunnelNextUpstreamPayload(g_fixture.prev, carrier, buf);
+            }
+            pumpAllWorkers();
+            twfRequire(lineIsActive(carrier) == tcp && g_next_payload_count == (unsigned) tcp,
+                       "carrier framing disagreed with the transport selected at Init");
+            closeStreamLine(carrier);
+        }
+        twfReleaseObservedLine(carrier);
+    }
     twfRequireNoLeakedBuffers();
     fixtureTeardown();
 }
@@ -1731,6 +1801,10 @@ static void caseEvictionCloseFailureOnAnotherWorkerFailsClosed(void)
 
     closeStreamLine(a_remote);
     closeStreamLine(b1);
+    // The local carrier still owes its first authorized packet. Natural
+    // Finish waits for publication even after the shutdown request.
+    pumpAllWorkers();
+    twfRequireEqualU32(g_next_payload_count, 1, "Finish lost the new source's authorized packet");
     twfRequireNoLeakedBuffers();
     fixtureTeardown();
 }
@@ -1931,7 +2005,7 @@ static void caseHeartbeatsEstablishAndTakeOverOwnership(void)
 
 static void caseHeartbeatOwnerCloseDuringPongClearsParser(void)
 {
-    twfSetCase("owner close during Pong clears the parser and drops the trailing packet");
+    twfSetCase("owner close during Pong drains the trailing packet before retirement");
     tosResetProcessApi(true);
     fixtureSetup();
 
@@ -1960,14 +2034,14 @@ static void caseHeartbeatOwnerCloseDuringPongClearsParser(void)
     twfRequire(! g_finish_during_pong, "Pong receiver did not trigger upstream Finish");
     twfRequireEqualU32(g_prev_payload_count, 1, "expected exactly one Pong on prev");
     twfRequire(g_last_prev_was_pong && g_last_prev_line == a1, "prev did not receive the expected Pong");
-    twfRequireEqualU32(g_next_payload_count, 0, "trailing packet was delivered after upstream Finish during Pong");
+    twfRequireEqualU32(g_next_payload_count, 1, "Finish failed to drain the packet after the Ping");
     twfRequireEqualU32(g_prev_finish_count, 0, "upstream Finish reflected toward prev");
     twfRequire(! lineIsAlive(a1), "the carrier survived its owner close");
     twfRequireLineStateZeroed(a1, g_fixture.s2p, "parser state was not kept cleared after Pong Finish");
     twfRequireEqualU32(twfLineRefCount(a1), 1, "StreamToPackets leaked a line reference across Pong Finish");
 
     pumpAllWorkers();
-    twfRequireEqualU32(g_next_payload_count, 0, "trailing packet was delivered asynchronously after Pong Finish");
+    twfRequireEqualU32(g_next_payload_count, 1, "trailing packet was repeated after Pong Finish");
     twfRequireLineStateZeroed(a1, g_fixture.s2p, "parser state revived after Pong Finish");
     twfRequireNoLeakedBuffers();
 
@@ -2017,7 +2091,7 @@ static void caseAnonymousLinesShareOneIdentity(void)
 
 int main(void)
 {
-    caseOversizedPacketConsumesChecksumRequest();
+    caseDroppedPacketConsumesChecksumRequest();
     caseStartupAdmissionIsCheckedForEveryWorker();
     casePacketFinishAborts();
     caseDestroyAcceptsAnEmptyRegistry();
@@ -2031,6 +2105,7 @@ int main(void)
     caseSelectedWriteChargeLimit();
     casePauseDuringSelectedDrain(false);
     casePauseDuringSelectedDrain(true);
+    caseCarrierTransportChoice();
     caseCandidateIsNotSelectable();
     caseFirstValidLineEstablishesTheSource();
     caseSameSourceLinesJoinOneGeneration();

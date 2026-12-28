@@ -81,6 +81,16 @@ static size_t decodedCost(buffer_pool_t *pool, uint32_t length)
     return cost;
 }
 
+/* A body split from a longer delivery uses WW's exact padded allocation.
+ * A whole unread suffix can still transfer the pool allocation above. */
+static inline size_t splitCost(buffer_pool_t *pool, uint32_t length)
+{
+    sbuf_t      *buf  = sbufCreateWithPadding(length, bufferpoolGetLargeBufferPadding(pool));
+    const size_t cost = sbufGetQueueCharge(buf) + tunnelQueuedEventSize();
+    bufferpoolReuseBuffer(pool, buf);
+    return cost;
+}
+
 static sbuf_t *decodedInput(buffer_pool_t *pool, uint32_t length)
 {
     sbuf_t *buf = bufferpoolGetLargeBuffer(pool);

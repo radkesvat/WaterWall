@@ -204,6 +204,9 @@ tunnel_t *vlessclientTunnelCreate(node_t *node)
     vlessclient_tstate_t *ts       = tunnelGetState(t);
     const cJSON          *settings = node->node_settings_json;
 
+    t->required_input_downstream = kVlessMaxUdpFrame;
+    t->fnFinishU                 = vlessclientTunnelUpstreamFinish;
+    t->fnFinishD                 = vlessclientTunnelDownstreamFinish;
     t->onProtocolProgress = vlessclientProgress;
     t->onLineCleanup = vlessclientCleanup;
     t->fnInitU       = &vlessclientTunnelUpstreamInit;

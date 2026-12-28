@@ -271,8 +271,7 @@ static void caseWorkerStopClosesPublishedControlLineExactlyOnce(void)
 
     tunnel_chain_t                *chain = twfChainCreate((tunnel_t *[]) {fixture.client, fixture.next}, 2, false);
     line_t                        *line  = twfObservedLine(fixture.client);
-    authenticationclient_lstate_t *ls = lineGetState(line, fixture.client);
-    authenticationclientLinestateInitialize(ls, lineGetBufferPool(line));
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
 
     authenticationclient_tstate_t *ts = tunnelGetState(fixture.client);
     ts->control_line                  = line;

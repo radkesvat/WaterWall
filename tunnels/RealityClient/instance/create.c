@@ -9,6 +9,8 @@ static void configureTunnelCallbacks(tunnel_t *t)
 
     t->fnEstD     = &realityclientTunnelDownstreamEst;
     t->fnPayloadD = &realityclientTunnelDownstreamPayload;
+    t->fnFinishD                 = &realityclientTunnelDownstreamFinish;
+    t->required_input_downstream = kRealityV2TlsRecordHeaderSize + kRealityV2MaxTlsRecordBody;
 
     t->onDescribe    = &realityclientTunnelDescribe;
     t->onLineCleanup = realityclientCleanup;

@@ -37,10 +37,12 @@ static void acceptUnexpectedForward(tunnel_t *t, line_t *line)
     discard line;
 }
 
-static void acceptUnexpectedPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t acceptUnexpectedPayload(tunnel_t *t, line_t *line, input_t *input)
 {
     discard t;
-    lineReuseBuffer(line, buf);
+    discard line;
+    inputDrop(input);
+    return kInputReady;
 }
 
 line_t *tunnelsAbortPacketLine(tunnel_t *target, tunnel_t *branch)

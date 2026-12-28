@@ -20,10 +20,12 @@ static mxb_fixture_t *mxbClientFixtureFromEndpoint(tunnel_t *endpoint)
     return *(mxb_fixture_t **) tunnelGetState(endpoint);
 }
 
-static void mxbClientParentPayload(tunnel_t *endpoint, line_t *parent, sbuf_t *buf)
+static input_result_t mxbClientParentPayload(tunnel_t *endpoint, line_t *parent, input_t *input)
 {
+    sbuf_t        *buf     = inputTake(input);
     mxb_fixture_t *fixture = mxbClientFixtureFromEndpoint(endpoint);
     mxbObserveParent(fixture, parent, buf);
+    return kInputReady;
 }
 
 static void mxbClientParentFinish(tunnel_t *endpoint, line_t *parent)

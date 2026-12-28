@@ -90,10 +90,10 @@ This preserves the connector's fallback close policy.
   (`TcpListener` `initial-idle-timeout-ms`, `PreConnectServer`
   `initial-idle-timeout-ms`, a backend's handshake timeout).
 - **Server-first data.** The client holds early data from `next` and delivers
-  it in order after `Est`. The queue allows up to 64 KiB of payload and
-  256 KiB of queue charge per spare. A small payload in a large buffer can
-  exceed the charge limit. Exceeding either limit closes the spare. For an
-  untaken spare, this counts as a failed open and delays its replacement.
+  it in order after `Est`. Each spare uses the line's data budget for
+  these greetings, queued input and the associated metadata. An oversized
+  allocation can be compacted. If retention fails, the spare closes.
+  Failure before assignment delays replacement through the usual backoff.
 - **No retry after data.** A taken spare that fails closes the line, as an
   ordinary line would. Bytes are never re-sent on another spare.
 
@@ -108,7 +108,7 @@ During application `Init` the client reports `Est` and checks whether the
 carrier is ready for uploads.
 If the spare has server-first data, the client pauses carrier reads while
 delivering that data to the application. New input waits behind the held
-bytes. Each piece stays in the queue until the application can accept it. Carrier reads
+bytes. Each piece of up to 1 MiB waits for the application to accept it. Carrier reads
 resume only after delivery and pressure feedback settle. If the carrier
 finishes first, the application can still resume to collect the held suffix
 before closing. Application close can discard bytes addressed to it without

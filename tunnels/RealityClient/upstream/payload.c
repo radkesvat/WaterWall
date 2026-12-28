@@ -2,13 +2,14 @@
 
 #include "loggers/network_logger.h"
 
-void realityclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t realityclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t                 *buf = inputTake(incoming);
     realityclient_lstate_t *ls = lineGetState(l, t);
     if (ls->phase == kRealityClientPhaseTerminal)
     {
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
     assert(ls->phase == kRealityClientPhaseRealityActive);
     assert(ls->tls_version != kRealityV2Tls13 || ls->handoff_confirm_sent);
@@ -24,10 +25,11 @@ void realityclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             lineReuseBuffer(l, buf);
             LOGW("RealityClient: failed to encrypt application payload");
             tunnelFailLine(t, l);
-            return;
+            return kInputReady;
         }
         sbufShiftRight(buf, chunk);
         tunnelNextUpstreamPayload(t, l, frame);
     }
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }

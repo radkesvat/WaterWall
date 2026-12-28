@@ -36,10 +36,12 @@ typedef struct deadline_fixture_s
 
 static deadline_fixture_t *fixture;
 
-static void ownerAbort(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t ownerAbort(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(l, buf);
     tunnelCloseFrom(t, l);
+    return kInputReady;
 }
 
 static void nextInit(tunnel_t *t, line_t *l)
@@ -69,8 +71,9 @@ static void nextInit(tunnel_t *t, line_t *l)
     }
 }
 
-static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t nextPayload(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t *buf = inputTake(incoming);
     discard t;
     require(fixture->next_init == 1 && l == fixture->line, "payload before backend Init");
     if (fixture->reenter_during_init)
@@ -81,6 +84,7 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     fixture->next_payload += sbufGetLength(buf);
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void nextFinish(tunnel_t *t, line_t *l)

@@ -52,18 +52,22 @@ static sbuf_t *makePayload(line_t *l)
     return buf;
 }
 
-static void echo(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t echo(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     ++upstream;
     tunnelPrevDownstreamPayload(t, l, buf);
+    return kInputReady;
 }
 
-static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receive(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(t == owner && sbufGetLength(buf) == 3 && memoryCompare(sbufGetRawPtr(buf), "abc", 3) == 0,
                "relay changed payload or recipient");
     ++downstream;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void setUpOwner(void)

@@ -8,25 +8,6 @@
 #include "fixtures/protocols/protocol_est_ordering_fixture.h"
 #include "net/tunnel_flow_advanced.h"
 
-sbuf_t *__real_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
-
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second)
-{
-    sbuf_t *merged = __real_sbufAppendMerge(pool, first, second);
-    /* BufferPool's internal recycle bypasses the external reuse wrapper. */
-    twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, second);
-    if (! twfLedgerContains(g_twf_buffers.recycled, g_twf_buffers.recycled_count, second))
-        twfLedgerRemember(g_twf_buffers.recycled, &g_twf_buffers.recycled_count, second, "too many merged buffers");
-    if (merged != first)
-    {
-        twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, first);
-        if (! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, merged))
-            twfTrackAcquired(merged);
-    }
-    return merged;
-}
-
 static void initEst(est_fixture_t *f, line_t *l)
 {
     tunnelPrevDownstreamEst(f->next, l);

@@ -1,48 +1,91 @@
 #include "HttpCommon/receive.h"
+#include "HttpCommon/buffers.h"
+#include "loggers/network_logger.h"
 #include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
 
 enum
 {
-    kHttpReceiveQuantum      = kTunnelPayloadHandoffBytes / kHttpReceiveSliceBytes,
-    kHttpReceiveCursorCharge = 8U << 20
+    kHttpReceiveQuantum = kTunnelPayloadHandoffBytes / kHttpReceiveSliceBytes,
+    /* The only carry across nghttp2 feeds is an incomplete header or
+     * control frame. A partial data body is always consumed or yielded. */
+    kHttpWebSocketBatch = kHttpReceiveSliceBytes + 125
 };
 
-sbuf_t *httpReceiveTakeSlice(sbuf_t **active, buffer_pool_t *pool)
+void httpReceiveWebSocketClear(http_receive_t *receive, buffer_pool_t *pool)
 {
-    sbuf_t *buf = *active;
-    if (sbufGetLength(buf) <= kHttpReceiveSliceBytes)
+    if (receive->decoded != NULL)
     {
-        *active = NULL;
-        return buf;
+        bufferpoolReuseBuffer(pool, receive->decoded);
+        receive->decoded = NULL;
     }
-
-    /* Split and HTTP/2 decoders can transfer every slice to a different
-     * line in one receive. Allocate each 16 KiB slice separately to avoid
-     * retaining a whole 32 or 64 KiB medium buffer for it. */
-    sbuf_t *slice = sbufCreateWithPadding(kHttpReceiveSliceBytes, bufferpoolGetLargeBufferPadding(pool));
-    sbufSetRecalculateChecksum(slice, sbufGetRecalculateChecksum(buf));
-    sbufWriteLarge(slice, sbufGetRawPtr(buf), kHttpReceiveSliceBytes);
-    sbufSetLength(slice, kHttpReceiveSliceBytes);
-    sbufShiftRight(buf, kHttpReceiveSliceBytes);
-    return slice;
-}
-
-bool httpReceiveSettle(buffer_stream_t *stream, size_t max_bytes)
-{
-    if (bufferstreamGetLength(stream) > max_bytes)
-        return false;
-    return bufferstreamSettleRetained(stream, kHttpReceiveStreamCharge);
+    receive->websocket_blocked = false;
 }
 
 void httpReceiveDestroy(http_receive_t *receive, buffer_pool_t *pool)
 {
     httpReceiveUnlink(receive);
-    if (receive->active != NULL)
-        bufferpoolReuseBuffer(pool, receive->active);
-    if (receive->websocket_body != NULL)
-        bufferpoolReuseBuffer(pool, receive->websocket_body);
+    httpReceiveWebSocketClear(receive, pool);
+}
+
+bool httpReceiveWebSocketPush(http_receive_t *receive, buffer_pool_t *pool, const uint8_t *data, size_t length)
+{
+    sbuf_t      *buf  = receive->decoded;
+    const size_t used = buf ? sbufGetLength(buf) : 0;
+    if (length > kHttpWebSocketBatch - used)
+        return false;
+    if (! buf)
+        receive->decoded = httpDataBuffer(pool, length);
+    else if (sbufGetTailroom(buf) < length)
+    {
+        receive->decoded = sbufCreateWithPadding(kHttpWebSocketBatch, bufferpoolGetLargeBufferPadding(pool));
+        sbufAppendBytesInPlace(receive->decoded, sbufGetRawPtr(buf), used);
+        bufferpoolReuseBuffer(pool, buf);
+    }
+    sbufAppendBytesInPlace(receive->decoded, data, length);
+    return true;
+}
+
+/* nghttp2 owns frame validation. Track only the wire boundary for EOF,
+ * including a short three-byte length or the rest of the nine-byte
+ * frame header. The server begins with the fixed client preface. */
+static void trackHttp2Boundary(http_receive_t *receive, const uint8_t *bytes, size_t length)
+{
+    while (length)
+    {
+        if (receive->h2_length_bytes != 3)
+        {
+            receive->h2_remaining = (receive->h2_remaining << 8) | *bytes++;
+            --length;
+            if (++receive->h2_length_bytes == 3)
+                receive->h2_remaining += 6;
+            continue;
+        }
+        const size_t take = min(length, (size_t) receive->h2_remaining);
+        bytes += take;
+        length -= take;
+        receive->h2_remaining -= (uint32_t) take;
+        if (! receive->h2_remaining)
+            receive->h2_length_bytes = 0;
+    }
+}
+
+bool httpReceiveHttp2(http_receive_t *receive, stream_input_t *wire, nghttp2_session *session)
+{
+    const size_t   length = min(streamAvailable(wire), (size_t) kHttpReceiveSliceBytes);
+    const uint8_t *bytes  = streamPeek(wire, length);
+    if (! bytes)
+        return false;
+    const nghttp2_ssize used = nghttp2_session_mem_recv2(session, bytes, length);
+    if (used <= 0 || (size_t) used > length)
+    {
+        LOGE("HTTP: nghttp2_session_mem_recv2 consumed %zd of %zu bytes", used, length);
+        return false;
+    }
+    trackHttp2Boundary(receive, bytes, (size_t) used);
+    streamConsume(wire, (size_t) used);
+    return true;
 }
 
 /* The initial batch can queue several bodies. Once held, even one
@@ -55,28 +98,17 @@ static bool receiveTargetBusy(const http_receive_t *receive, const line_t *targe
 }
 
 http_websocket_result_t httpReceiveWebSocketStep(http_receive_t *receive, http_websocket_decoder_t *decoder,
-                                                 buffer_stream_t *stream, line_t *target, bool upstream, sbuf_t **out)
+                                                 stream_input_t *wire, line_t *target, bool upstream, sbuf_t **out)
 {
-    if (receive->websocket_body != NULL)
-    {
-        *out                    = receive->websocket_body;
-        receive->websocket_body = NULL;
-    }
-    else
-    {
-        const http_websocket_result_t result = httpWebSocketDecoderStep(decoder, stream, upstream, out);
-        if (result != kHttpWebSocketData)
-            return result;
-    }
-    if (receive->bodies >= kHttpReceiveQuantum || (target != NULL && receive->separate && ! receive->control_input &&
-                                                   receiveTargetBusy(receive, target, upstream)))
-    {
-        receive->websocket_body = *out;
-        *out                    = NULL;
-        return kHttpWebSocketYield;
-    }
-    ++receive->bodies;
-    return kHttpWebSocketData;
+    const bool ready =
+        ! target || ! receive->separate || receive->control_input || ! receiveTargetBusy(receive, target, upstream);
+    const http_websocket_input_t input =
+        wire ? (http_websocket_input_t) {.wire = wire}
+             : (http_websocket_input_t) {.decoded = &receive->decoded, .pool = lineGetBufferPool(receive->wire)};
+    const http_websocket_result_t result =
+        httpWebSocketDecoderStep(decoder, input, upstream, ready, &receive->websocket_steps_left, out);
+    receive->websocket_blocked = result == kHttpWebSocketYield;
+    return result;
 }
 
 void httpReceiveUnlink(http_receive_t *receive)
@@ -94,6 +126,7 @@ void httpReceiveRetireSplit(http_receive_t *receive, tunnel_t *t, line_t *wire, 
     tunnelCancelNotify(t, wire, upstream, kNotifyTurn | kNotifyIdle | kNotifyGateOpen | kNotifyPressure);
     httpReceiveDestroy(receive, lineGetBufferPool(wire));
     *receive = (http_receive_t) {0};
+    tunnelDiscardInput(t, wire, upstream);
     tunnelReleaseInput(t, wire, upstream);
 }
 
@@ -166,27 +199,15 @@ void httpReceiveControl(http_receive_t *receive, tunnel_t *t, line_t *wire, bool
     }
 }
 
-static bool receiveCursorFits(const http_receive_t *receive)
-{
-    /* The unread wire suffix and one unsubmitted body share the cursor
-     * limit. An exact body read can retain the original wire allocation.
-     * A previously unmatched split prefix has its own waiting allowance. */
-    const size_t wire_charge =
-        ! receive->paired_prefix && receive->active != NULL ? sbufGetQueueCharge(receive->active) : 0;
-    return wire_charge <= kHttpReceiveCursorCharge &&
-           (receive->websocket_body == NULL ||
-            sbufGetQueueCharge(receive->websocket_body) <= kHttpReceiveCursorCharge - wire_charge);
-}
-
 http_receive_result_t httpReceiveCheck(http_receive_t *receive, tunnel_t *t, line_t *wire, line_t *target,
                                        bool upstream, unsigned slices)
 {
     if (slices == 0)
-        receive->bodies = 0;
+        receive->websocket_steps_left = kHttpReceiveQuantum;
     receive->separate = target != NULL && target != wire;
 
     const bool more = httpReceiveHasInput(receive);
-    const bool limit      = more && (slices >= kHttpReceiveQuantum || (slices != 0 && receive->websocket_body != NULL));
+    const bool limit      = more && (slices >= kHttpReceiveQuantum || (slices != 0 && receive->websocket_blocked));
     const bool needs_body = target != NULL && ! receive->control_input;
     const bool paused     = needs_body && more && (receive->held || limit) && tunnelConsumerPaused(t, target, upstream);
     /* A shared-line direction includes this reader's later input. Only
@@ -195,9 +216,10 @@ http_receive_result_t httpReceiveCheck(http_receive_t *receive, tunnel_t *t, lin
                                                        : tunnelNeighborPayloadBlocked(t, wire, upstream));
     if (! limit && ! paused && ! busy)
         return kHttpReceiveReady;
-    if (! receiveCursorFits(receive))
-        return kHttpReceiveRejected;
 
+    /* The protocol gate can also wait for a handoff after the last
+     * byte. Only a runnable suffix belongs in producer watermarks. */
+    tunnelSetInputDrainable(t, wire, upstream, more);
     if (! receive->held)
     {
         if (receive->target)
@@ -220,10 +242,10 @@ http_receive_result_t httpReceiveCheck(http_receive_t *receive, tunnel_t *t, lin
 void httpReceiveDone(http_receive_t *receive, tunnel_t *t, line_t *wire, bool upstream)
 {
     receive->draining      = false;
-    receive->paired_prefix = false;
     if (receive->held)
     {
         receive->held = false;
+        tunnelSetInputDrainable(t, wire, upstream, false);
         updateReader(receive, t, wire, upstream);
     }
 }

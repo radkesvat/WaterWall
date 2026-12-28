@@ -135,12 +135,14 @@ static void controlResponse(tunnel_t *auth, bool reject)
 }
 static node_t   authentication_node;
 static unsigned opened_count, payload_count;
-static void     fixturePayload(tunnel_t *sink, line_t *line, sbuf_t *packet)
+static input_result_t fixturePayload(tunnel_t *sink, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     discard sink;
     twfRequire(lineGetCurrentUser(line)->user_id == 42, "existing payload lost its identity");
     ++payload_count;
     lineReuseBuffer(line, packet);
+    return kInputReady;
 }
 static void existingTraffic(server_t *state, line_t *line)
 {

@@ -2,14 +2,12 @@
 
 #include "TrojanCommon/protocol.h"
 
-/* Gather a SOCKS address and the requested trailer after a resident prefix.
- * The reader's header storage must fit base + the largest address + trailer.
- * Complete input optionally decodes target; zero ports remain caller policy.
- * Only required header bytes leave their ordinary/splice representation. */
-socks_address_result_t trojanGatherAddress(buffer_reader_t *reader, uint16_t base, uint16_t trailer,
+/* Validate an address and the trailing CRLF without consuming any input.
+ * A UDP frame also includes a two-byte length before the CRLF. */
+socks_address_result_t trojanGatherAddress(stream_input_t *stream, size_t base, size_t trailer,
                                            socks_address_t *target);
 
-/* Gather and validate a UDP header, including nonzero port and trailing CRLF.
- * The reader retains the header until its body is extracted. body_length is
- * written only on complete valid input; zero-length datagrams are valid. */
-socks_address_result_t trojanReadUdpHeader(buffer_reader_t *reader, uint16_t *body_length);
+/* Keep the entire wire frame on the cursor until the body is complete.
+ * Hash just the validated address, before destination rewrites. */
+socks_address_result_t trojanPeekUdp(stream_input_t *stream, socks_address_t *target, uint16_t *length, hash_t *hash);
+sbuf_t *trojanTakeUdp(line_t *line, stream_input_t *stream, const socks_address_t *target, uint16_t length);

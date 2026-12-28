@@ -7,13 +7,14 @@
 /* Part of waterwall.tunnel_dispatch_unit. The managed fixture supplies
  * A through E, the source retries and a worker that remains live until
  * caseManagedStop. The branch and packet cases use their own chains. */
-static void receiveSequentialUpload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t receiveSequentialUpload(tunnel_t *t, line_t *line, input_t *input)
 {
     const managed_slot_t *slot = lineGetState(line, t);
     twfRequire(line == outer_line && slot->phase == kManagedIdle && ! tunnelRetryPending(t, line, true),
                "ordinary delivery inherited a progress retry");
     twfRequireEqualText(events.seq, t == path[kD] ? "p" : "pxr", "upload reached the wrong phase");
-    receiveManagedReply(t, line, buf);
+    discard receiveManagedReply(t, line, input);
+    return kInputReady;
 }
 
 static void finishSequentialRelease(tunnel_t *t, line_t *line)
@@ -241,13 +242,14 @@ static void pressureAtManagedInit(tunnel_t *t, line_t *line)
         tunnelHoldPressure(t, line, true);
 }
 
-static void openManagedSuccessor(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t openManagedSuccessor(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (line == outer_line)
     {
         twfRequire(tunnelNeighborIsAttached(t, line, true), "release bypassed a queued successor Init");
         tunnelNextUpstreamPayload(t, line, buf);
-        return;
+        return kInputReady;
     }
     lineReuseBuffer(line, buf);
     twfRequire(line == other_line && tunnelDispatchAdmitCallback(outer_line, t), "stale companion result");
@@ -255,6 +257,7 @@ static void openManagedSuccessor(tunnel_t *t, line_t *line, sbuf_t *buf)
     twfRequire(outer_line->pending_init == path[kD], "queued setup lost its receiver");
     tunnelReleaseInputThen(
         t, outer_line, true, tunnelOutputSealed(t, outer_line, false) ? rejectStaleRelease : makeTransparent);
+    return kInputReady;
 }
 
 static void caseManagedInit(void)
@@ -507,13 +510,15 @@ static void closeOnPressure(tunnel_t *owner, line_t *line)
     tunnelCloseFrom(owner, line);
 }
 
-static void holdAndClose(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t holdAndClose(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
     tunnelHoldPressure(t, line, true);
     twfRequire(! lineRunnableEventCount(line) && tunnelConsumerPaused(path[kA], line, true),
                "an inline hold queued an event or missed the active producer");
     tunnelCloseFrom(t, line);
+    return kInputReady;
 }
 
 static void requireTerminalRetry(tunnel_t *t, line_t *line, bool writer)
@@ -611,10 +616,12 @@ static void submitFinalAck(tunnel_t *t, line_t *line)
     tunnelPrevDownstreamPayload(t, line, payload(line, 'g'));
 }
 
-static void receiveFinalAck(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t receiveFinalAck(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(tunnelFinishIsDeferred(t, line) && consume(line, buf) == 'g', "ACK arrived outside deferred Finish");
     tunnelCompleteFinish(t, line);
+    return kInputReady;
 }
 
 static void caseDeferredRelease(void)

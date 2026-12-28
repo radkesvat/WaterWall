@@ -7,28 +7,33 @@ void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match
     const uint8_t transport = addresscontextChooseTransport(ls->network_offer & kAddressContextTransportBoth,
                                                             match.eligible_networks & kAddressContextTransportBoth);
     if (transport != 0)
+    {
+        lineResolveInputTransport(t, l, transport);
         addresscontextSetTransportOffer(lineGetDestinationAddressContext(l), transport);
+    }
 
     ls->selected = match.target != NULL ? match.target : t->next;
-    routerinputReplay(&ls->input, t, l, ls->selected);
+    if (! routerinputReplay(&ls->input, t, l, ls->selected))
+        return;
     if (ls->selected == t->next)
         tunnelMakeTransparent(t, l);
 }
 
-void routerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t routerTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *incoming)
 {
     router_lstate_t *ls = lineGetState(l, t);
     if (ls->selected != NULL)
     {
-        tunnelUpstreamPayload(ls->selected, l, buf);
-        return;
+        inputForward(incoming);
+        return kInputReady;
     }
 
-    const sbuf_t *view = routerinputSubmit(&ls->input, l, buf, ls->preserve_deliveries, "Router");
-    if (view == NULL)
+    const sbuf_read_view_t view = routerinputInspect(&ls->input, l, incoming, "Router");
+    if (! view.data)
     {
-        tunnelCloseFrom(t, l);
-        return;
+        if (! l->aborting)
+            tunnelCloseFrom(t, l);
+        return kInputReady;
     }
 
     router_tstate_t   *ts   = tunnelGetState(t);
@@ -36,19 +41,20 @@ void routerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         .router_state = ts,
         .line         = l,
         .line_state   = ls,
-        .payload      = sbufGetRawPtr(view),
-        .payload_len  = (uint32_t) sbufGetLength(view),
+        .payload      = view.data,
+        .payload_len  = (uint32_t) view.length,
     };
     const router_match_t match = routerClassify(ts, &mctx);
     if (match.result == kRouterClassifyNeedMore)
-        return;
+        return kInputReady;
 
     if (match.result == kRouterClassifyError)
     {
         LOGE("Router: rule evaluation failed at runtime, closing this line");
         tunnelCloseFrom(t, l);
-        return;
+        return kInputReady;
     }
 
     routerCommitRoute(t, l, ls, match);
+    return kInputReady;
 }

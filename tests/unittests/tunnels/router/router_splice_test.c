@@ -273,8 +273,9 @@ static void init(tunnel_t *t, line_t *l)
         closeBranch(t, l);
 }
 
-static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receive(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t *buf = inputTake(incoming);
     require(t == fixture->expected_receiver, "payload reached the wrong route/direction");
     require(! fixture->init_running, "startup payload escaped before the selected Init returned");
     recordCallback('P');
@@ -321,7 +322,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
             tunnelHoldUpstreamInput(t, l);
         if (fixture->close_on_payload)
             closeBranch(t, l);
-        return;
+        return kInputReady;
     }
     if (fixture->record_startup)
     {
@@ -345,7 +346,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
         }
         if (fixture->close_on_payload)
             closeBranch(t, l);
-        return;
+        return kInputReady;
     }
     require(sbufIsSplice(buf) == fixture->expect_splice, "incorrect payload representation");
     require(! fixture->expected_buffer || buf == fixture->expected_buffer, "opaque forwarding replaced the buffer");
@@ -360,6 +361,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     ++fixture->payloads;
     if (fixture->close_on_payload)
         closeBranch(t, l);
+    return kInputReady;
 }
 
 static void setupRoute(router_fixture_t *f, bool sniffrouter, bool target, bool sniffing, bool resolve_domains,
@@ -553,11 +555,11 @@ static void testRouting(bool sniffrouter, bool target, bool splice, bool tls)
     const uint32_t split = tls ? 7 : 12;
     tunnelUpstreamPayload(f.router, f.line, payload(request, split, splice, splice ? 3 : 0));
     require(f.inits == 0 && f.payloads == 0, "incomplete request committed a route");
-    sbuf_t *pending = sniffrouter ? ((sniffrouter_lstate_t *) lineGetState(f.line, f.router))->input.pending
-                                  : ((router_lstate_t *) lineGetState(f.line, f.router))->input.pending;
-    require(pending && ! sbufIsSplice(pending), "pending sniff input must be ordinary");
-    require(sbufGetLength(pending) == split && memcmp(sbufGetRawPtr(pending), request, split) == 0,
-            "pending input differs from actual private-pipe bytes");
+    require(tunnelInputBytes(f.router, f.line, true) == split && lineInputCost(f.line, true).bytes == split &&
+                ! lineQueuedPayloadCount(f.line, true),
+            "undecided input did not remain visible and charged to WW");
+    tunnelUpstreamPayload(f.router, f.line, payload("", 0, false, 0));
+    require(tunnelInputBytes(f.router, f.line, true) == split, "empty delivery consumed the partial prefix");
     expect(&f, request, length, false, NULL);
     tunnelUpstreamPayload(f.router, f.line, payload(request + split, length - split, ! splice && WW_HAVE_SPLICE, 0));
     require(f.inits == 1 && f.payloads == 1, "request was not replayed exactly once");
@@ -921,12 +923,12 @@ static void testDatagramAdmission(void)
         }
         const size_t charge = sbufGetQueueCharge(buf);
         require(charge == (empty ? charge_limit : byte_limit + overhead), "unexpected datagram geometry");
-        require(routerinputSubmit(&input, f.line, buf, true, "Router") != NULL,
+        require(routerinputDatagram(&input, f.line, buf, "Router") != NULL,
                 "named destination reduced the datagram budget");
-        require(routerinputSubmit(&input, f.line, payload("x", 1, false, 0), true, "Router") == NULL &&
+        require(routerinputDatagram(&input, f.line, payload("x", 1, false, 0), "Router") == NULL &&
                     bufferqueueGetEntryCount(&input.datagrams) == 1 && bufferqueueGetCharge(&input.datagrams) == charge,
                 "datagram limit admitted excess input or disturbed the retained entry");
-        routerinputDestroy(&input, f.line);
+        routerinputDestroy(&input);
         require(bufferqueueGetCharge(&input.datagrams) == 0 && bufferqueueGetLength(&input.datagrams) == 0,
                 "datagram cleanup retained a charge");
         teardown(&f);
@@ -1221,7 +1223,7 @@ static void testSniffRouterUdpReplay(bool target, bool empty_first, unsigned clo
     tunnelUpstreamPayload(f.router, f.line, payload(request, split, false, 0));
     require(f.inits == 0 && f.payloads == 0, "incomplete UDP sniff input committed early");
     const sniffrouter_lstate_t *ls = lineGetState(f.line, f.router);
-    require(ls->input.pending == NULL && bufferqueueGetEntryCount(&ls->input.datagrams) == 1,
+    require(ls->input.inspection == NULL && bufferqueueGetEntryCount(&ls->input.datagrams) == 1,
             "first UDP delivery should use the queue entry directly");
     tunnelUpstreamPayload(f.router, f.line, payload(request + split, sizeof(request) - 1U - split, false, 0));
     if (close_mode != 0)
@@ -1475,7 +1477,7 @@ static void testUdpReplay(bool target, bool metadata, unsigned close_mode)
         tunnelUpstreamPayload(f.router, f.line, payload(first, first_length, false, 0));
         require(f.inits == 0 && f.payloads == 0, "partial QUIC handshake committed early");
         const router_lstate_t *ls = lineGetState(f.line, f.router);
-        require(ls->input.pending == NULL && bufferqueueGetEntryCount(&ls->input.datagrams) == 1,
+        require(ls->input.inspection == NULL && bufferqueueGetEntryCount(&ls->input.datagrams) == 1,
                 "Router copied the first datagram for inspection");
         tunnelUpstreamPayload(f.router, f.line, payload(second, second_length, false, 0));
     }

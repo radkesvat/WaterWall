@@ -191,8 +191,9 @@ static void envTeardown(test_env_t *env)
     masterpoolDestroy(env->splice_master);
 }
 
-static void receiveFromDevice(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t receiveFromDevice(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     require(tunnelchainIsWorkerPacketLine(t->chain, line) && lineIsOnCurrentWorker(line),
             "TUN publication missed its chain packet line");
     require(sbufGetLength(buf) == sizeof(written_packet) &&
@@ -200,6 +201,7 @@ static void receiveFromDevice(tunnel_t *t, line_t *line, sbuf_t *buf)
             "TUN read lost its UDP source port or changed order");
     ++reads;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 int main(void)

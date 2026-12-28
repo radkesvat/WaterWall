@@ -54,7 +54,7 @@ static void ownerFinish(tunnel_t *t, line_t *line)
         ++trace->next_finish;
 }
 
-static void receive(tunnel_t *t, line_t *line, sbuf_t *buf)
+static void checkReceived(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     reverse_fixture_t *f = fixture;
     const bool         activation = t == f->prev && f->activation_count == 0;
@@ -89,6 +89,12 @@ static void receive(tunnel_t *t, line_t *line, sbuf_t *buf)
     {
         tunnelCloseFrom(line->creator, line);
     }
+}
+
+static input_result_t receive(tunnel_t *t, line_t *line, input_t *input)
+{
+    checkReceived(t, line, inputTake(input));
+    return kInputReady;
 }
 
 static void setupUserPath(reverse_fixture_t *f, bool relayed)
@@ -283,6 +289,13 @@ static void testUnpairedClose(bool splice, unsigned mode)
         const uint8_t invalid[] = {1, 2, 9};
         tunnelNextUpstreamPayload(f.d->creator, f.d, payload(invalid, mode ? 1 : 3, splice, 0));
         twfRequire(lineIsAlive(f.d) == (mode == 1), "invalid/incomplete handshake closure changed");
+        if (mode == 1)
+        {
+            twfRequire(! tunnelInputHasItem(f.reverse, f.d, true), "compared handshake byte was retained");
+            tunnelCloseFrom(f.prev, f.d);
+            twfRequire(! lineIsAlive(f.d) && f.d->aborting && ! f.activation_count,
+                       "truncated handshake accepted EOF or published a spare");
+        }
     }
     else
     {
@@ -409,11 +422,13 @@ static void fixtureFinishHalf(reverse_fixture_t *f, line_t *line)
     tunnelCloseFrom(line->creator, line);
 }
 
-static void ownerLoss(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t ownerLoss(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
     twfRequire(t == line->creator, "wrong owner delivered transport loss");
     tunnelCloseFrom(t, line);
+    return kInputReady;
 }
 
 static void postOwnerLoss(line_t *line)
@@ -422,10 +437,11 @@ static void postOwnerLoss(line_t *line)
     tunnelUpstreamPayload(line->creator, line, payload("close", 5, false, 0));
 }
 
-static void closeDestinationOnPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t closeDestinationOnPayload(tunnel_t *t, line_t *line, input_t *input)
 {
-    receive(t, line, buf);
+    checkReceived(t, line, inputTake(input));
     fixtureFinishHalf(fixture, line);
+    return kInputReady;
 }
 
 static void requireCloseAfterPayload(tunnel_t *t, line_t *line)
@@ -681,16 +697,18 @@ static void testWithdrawnSpare(bool published)
 
 /* A relay can still owe an upload when both WW and ReverseServer see
  * empty queues. Release the first user's byte in its Finish callback. */
-static void retainRelayByte(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t retainRelayByte(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (line != fixture->u)
     {
         tunnelNextUpstreamPayload(t, line, buf);
-        return;
+        return kInputReady;
     }
     twfRequire(sbufGetLength(buf) == 1 && ! fixture->relay_byte, "expected one final upload at the relay");
     sbufReadRangeToMemory(buf, &fixture->relay_byte, 1);
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void flushRelayByte(tunnel_t *t, line_t *line)

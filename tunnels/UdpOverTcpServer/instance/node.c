@@ -20,7 +20,7 @@ node_t nodeUdpOverTcpServerGet(void)
              .node_manager_config   = NULL,
              .instance              = NULL,
              .flags                 = kNodeFlagSupportsSplice,
-             .required_padding_left = kHeaderSize,
+             .required_padding_left = kUotHeaderSize,
              .layer_group           = kNodeLayer4,
              .layer_group_next_node = kNodeLayer4Datagram,
              .layer_group_prev_node = kNodeLayer4Stream,

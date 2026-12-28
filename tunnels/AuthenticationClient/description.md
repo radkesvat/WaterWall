@@ -822,9 +822,8 @@ Source-backed metadata:
 | `layer_group_next_node` | `kNodeLayer4Stream` |
 | `required_padding_left` | `0` bytes |
 
-Complete response messages drain before incomplete-input limits are checked, so a delivery may contain several
-messages. Incomplete input stays below one maximum wire message (16 MiB plus the 20-byte envelope), with at most
-32 MiB allocation charge after compaction. The current callback drains complete messages
-before the next delivery enters the parser.
-Empty deliveries are recycled. One extracted message and a compaction destination are bounded parsing scratch;
-the current synchronous delivery, account tables and pool caches are outside the retained-input allowance.
+WaterWall gathers each response in the control line's shared input budget. A response
+can contain up to 16 MiB plus the 20-byte envelope. A single delivery may contain
+several messages. An incomplete message at end of stream fails that control line.
+Outgoing requests larger than 1 MiB travel in successive pieces. A replacement
+connection starts with a new request and never resumes partway through a message.

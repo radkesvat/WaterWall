@@ -69,10 +69,9 @@ typedef struct testerclient_tstate_s
 
 typedef struct testerclient_lstate_s
 {
-    buffer_stream_t read_stream;
-
     uint8_t  request_tx_index;
     uint8_t  response_rx_index;
+    uint32_t response_rx_offset;
     uint8_t  flow_id;
     uint32_t request_tx_offset;
     uint32_t split_payloads_sent;
@@ -105,19 +104,19 @@ void testerclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_c
 
 void testerclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void testerclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void testerclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t testerclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void testerclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void testerclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void testerclientTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void testerclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void testerclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void testerclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t testerclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void testerclientTunnelDownstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
 void testerclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void testerclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
-void     testerclientLinestateInitialize(testerclient_lstate_t *ls, buffer_pool_t *pool);
+void     testerclientLinestateInitialize(testerclient_lstate_t *ls);
 void     testerclientLinestateDestroy(testerclient_lstate_t *ls);
 void     testerclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void     testerclientFail(tunnel_t *t, line_t *l, const char *reason);
@@ -126,6 +125,7 @@ uint32_t testerclientGetChunkSize(tunnel_t *t, uint8_t index);
 uint64_t testerclientGetRemainingBytes(tunnel_t *t, uint8_t index);
 sbuf_t  *testerclientCreatePayload(tunnel_t *t, line_t *l, uint8_t chunk_index, uint32_t chunk_offset,
                                    uint32_t payload_len, testerclient_direction_e direction);
+bool     testerclientVerifyStreamInput(tunnel_t *t, line_t *l, const sbuf_t *buf);
 bool     testerclientVerifyChunk(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t chunk_index,
                                  testerclient_direction_e direction, uint32_t *bad_offset, uint8_t *expected,
                                  uint8_t *actual);

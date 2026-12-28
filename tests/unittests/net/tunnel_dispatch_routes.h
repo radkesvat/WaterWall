@@ -32,9 +32,11 @@ static void branchInit(tunnel_t *t, line_t *l)
     tunnelSelectUpstreamInit(t, l, *selected);
 }
 
-static void branchPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t branchPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     tunnelUpstreamPayload(*(tunnel_t **) lineGetState(l, t), l, buf);
+    return kInputReady;
 }
 
 static void branchSetup(bool with_prefix, bool merge)
@@ -95,15 +97,18 @@ static line_t *branchOpen(tunnel_t *owner, bool alternate)
     return l;
 }
 
-static void queueBranchBacklog(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t queueBranchBacklog(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(l, buf);
     for (unsigned i = 0; i < kBurstCount; ++i)
         tunnelPrevDownstreamPayload(t, l, sbufCreate(0));
+    return kInputReady;
 }
 
-static void branchQueueInit(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t branchQueueInit(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(l, buf);
     discard t;
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
@@ -111,14 +116,16 @@ static void branchQueueInit(tunnel_t *t, line_t *l, sbuf_t *buf)
     tunnelSelectUpstreamInit(branch.b, other_line, branch.prefix);
     tunnelNextUpstreamInit(branch.b, other_line); // Cannot supersede the pending selection.
     twfRequire(! lineTunnelIsAttached(other_line, branch.prefix), "companion Init ran inside a flow handler");
+    return kInputReady;
 }
 
 /* The selected first hop may have no state or be a private predecessor.
  * The second traversal cannot enter until this sink has returned. */
 static tunnel_t *route_sender;
 
-static void revisitSelectedHop(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t revisitSelectedHop(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     twfRecord(&events, '(');
     if (consume(l, buf) == 'x')
@@ -129,6 +136,7 @@ static void revisitSelectedHop(tunnel_t *t, line_t *l, sbuf_t *buf)
                    "selected busy receiver was missed");
     }
     twfRecord(&events, ')');
+    return kInputReady;
 }
 
 static void checkSelectedRevisit(tunnel_t *sender, tunnel_t *sink, line_t *l)
@@ -352,7 +360,7 @@ static void caseBranchRoutes(twf_worker_env_t *env)
 static line_t *branchBeforeDrain(line_t **active)
 {
     branchSetup(true, true);
-    branch.e->fnPayloadU = tunnelPrevDownstreamPayload;
+    branch.e->fnPayloadU = reflectDown;
     *active              = branchOpen(branch.x, true);
     tunnelMakeTransparent(branch.prefix, *active);
     checkTransparent(branch.prefix, *active);
@@ -398,13 +406,15 @@ static void flushSelectedInput(tunnel_t *t, line_t *l)
     finishUp(t, l);
 }
 
-static void handOffFinalInput(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t handOffFinalInput(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t *buf = inputTake(incoming);
     tunnelNextUpstreamInit(t, l);
     twfRequire(! lineTunnelIsAttached(l, path[kE]), "terminal input admitted a new receiver during Stop");
     tunnelNextUpstreamPayload(t, l, buf);
     markCleanup(t, l);
     tunnelMakeTransparent(t, l);
+    return kInputReady;
 }
 
 static line_t *prepareSelectedGate(void)

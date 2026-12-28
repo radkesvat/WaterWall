@@ -4,8 +4,8 @@
 
 static void applicationChanged(preconnectclient_spare_t *spare);
 
-/* One spare holds at most 64 KiB / 256 KiB. Any entry fits an empty
- * application direction. Fresh carrier input waits at our own slot. */
+/* Only this carrier turn advances the server-first cursor. The application's
+ * own delivery and pressure decide when to send the next piece. */
 static void deliver(preconnectclient_spare_t *spare)
 {
     tunnel_t                 *t           = spare->t;
@@ -30,12 +30,22 @@ static void deliver(preconnectclient_spare_t *spare)
         discard    waiting; // Quiescence or a pending close owns a refused wake.
         return;
     }
-    if (bufferqueueGetEntryCount(&spare->pending_payloads))
+    input_t *input = tunnelInput(t, carrier, false);
+    if (inputHasItem(input))
     {
+        if (! inputLength(input))
+        {
+            inputDrop(input);
+            preconnectclientAwaitDelivery(spare);
+            return;
+        }
         if (pairedWaitWritable(t, application, false))
             return;
-        if (tunnelSubmitPayload(t, application, false, bufferqueuePopFront(&spare->pending_payloads), NULL, NULL) ==
-            kTunnelPayloadRefused)
+        sbuf_t *piece =
+            streamTakeBytes(inputStream(input), min(inputLength(input), (size_t) kTunnelPayloadHandoffBytes));
+        if (! piece)
+            return;
+        if (tunnelSubmitPayload(t, application, false, piece, NULL, NULL) == kTunnelPayloadRefused)
         {
             tunnelFailLine(t, carrier);
             return;
@@ -55,8 +65,6 @@ static void deliver(preconnectclient_spare_t *spare)
         tunnelCompleteFinish(t, carrier);
         return;
     }
-    bufferqueueDestroy(&spare->pending_payloads);
-    bufferbudgetAssertEmpty(&spare->pending_budget);
     spare->handing_off = false;
     applicationChanged(spare);
 }
@@ -118,7 +126,7 @@ void preconnectclientHandoff(preconnectclient_spare_t *spare, line_t *applicatio
 
     tunnelPrevDownstreamEst(t, application);
     carrierChanged(spare);
-    if (bufferqueueGetEntryCount(&spare->pending_payloads))
+    if (tunnelInputHasItem(t, spare->carrier, false))
     {
         spare->handing_off = true;
         tunnelHoldInput(t, spare->carrier, false);

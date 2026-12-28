@@ -43,25 +43,30 @@ static bool validHeaderBlock(const uint8_t *line, size_t length)
     return false;
 }
 
-bool http1PeekHeader(const buffer_stream_t *stream, char **text, size_t *length)
+bool http1PeekHeader(stream_input_t *stream, char **text, size_t *length)
 {
-    *text   = NULL;
+    *text                  = NULL;
     *length = 0;
-    if (! bufferstreamFindDoubleCRLF(stream, length))
-        return bufferstreamGetLength(stream) <= kHttp1MaxHeaderBytes;
-    if (*length > kHttp1MaxHeaderBytes)
+    const size_t available = streamAvailable(stream);
+    const size_t limit     = min(available, (size_t) kHttp1MaxHeaderBytes);
+    if (limit < 4)
+        return true;
+    const uint8_t *bytes = streamPeek(stream, limit);
+    if (bytes == NULL)
         return false;
-
-    char *block = memoryAllocate(*length + 1);
-    bufferstreamCopyBytesAt(stream, 0, (uint8_t *) block, *length);
-    if (! validHeaderBlock((const uint8_t *) block, *length))
+    for (size_t i = 3; i < limit; ++i)
     {
-        memoryFree(block);
-        return false;
+        if (bytes[i] != '\n' || bytes[i - 1] != '\r' || bytes[i - 2] != '\n' || bytes[i - 3] != '\r')
+            continue;
+        *length = i + 1;
+        if (! validHeaderBlock(bytes, *length))
+            return false;
+        *text = memoryAllocate(*length + 1);
+        memoryCopy(*text, bytes, *length);
+        (*text)[*length] = '\0';
+        return true;
     }
-    block[*length] = '\0';
-    *text          = block;
-    return true;
+    return available <= kHttp1MaxHeaderBytes;
 }
 
 http1_header_t http1HeaderCreate(void)

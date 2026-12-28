@@ -7,6 +7,7 @@
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
 #include "tunnel_flow_advanced.h"
+#include "wloop_internal.h"
 
 #ifdef TEST_UOT_SERVER
 #include "UdpOverTcpServer/interface.h"
@@ -15,7 +16,7 @@
 #define nodeCreate      udpovertcpserverTunnelCreate
 #define encode(t, l, b) tunnelDownstreamPayload(t, l, b)
 #define decode(t, l, b) tunnelUpstreamPayload(t, l, b)
-typedef udpovertcpserver_lstate_t node_state_t;
+static const bool decode_upstream = true;
 #else
 #include "UdpOverTcpClient/interface.h"
 #include "UdpOverTcpClient/structure.h"
@@ -23,7 +24,7 @@ typedef udpovertcpserver_lstate_t node_state_t;
 #define nodeCreate      udpovertcpclientTunnelCreate
 #define encode(t, l, b) tunnelUpstreamPayload(t, l, b)
 #define decode(t, l, b) tunnelDownstreamPayload(t, l, b)
-typedef udpovertcpclient_lstate_t node_state_t;
+static const bool decode_upstream = false;
 #endif
 
 #include <unistd.h>
@@ -33,12 +34,12 @@ static node_t           metadata;
 static tunnel_t        *node, *prev, *next;
 static tunnel_chain_t  *chain;
 static line_t          *line;
-static uint8_t          wire[256 * 1024], plain[256 * 1024];
+static uint8_t          wire[256 * 1024], plain[kTunnelPayloadHandoffBytes];
 static size_t           wire_length, plain_length, measured_reads;
 static uint32_t         datagrams[256];
 static unsigned         wire_calls, plain_calls, inits, finishes;
 static bool             measuring, require_splice, close_output, inject_encode, inject_decode;
-static bool             pause_output, startup_payload, startup_pause, close_init, fail_queue;
+static bool             pause_output, startup_payload, startup_pause, close_init;
 static bool             inject_large_decode, withhold_est;
 static bool             queue_ranges, pipe_ranges;
 static uint8_t          expected_source_protocol;
@@ -52,13 +53,6 @@ ssize_t __wrap_read(int fd, void *destination, size_t bytes)
     if (measuring && result > 0)
         measured_reads += (size_t) result;
     return result;
-}
-
-bool __real_bufferqueueReserveExtra(buffer_queue_t *queue, size_t extra);
-bool __wrap_bufferqueueReserveExtra(buffer_queue_t *queue, size_t extra);
-bool __wrap_bufferqueueReserveExtra(buffer_queue_t *queue, size_t extra)
-{
-    return ! fail_queue && __real_bufferqueueReserveExtra(queue, extra);
 }
 
 static sbuf_t *ordinary(const void *data, uint32_t length)
@@ -151,8 +145,10 @@ static void init(tunnel_t *t, line_t *l)
                "Est reentered Init or pressure was delayed");
 }
 
-static void captureWire(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t captureWire(tunnel_t *t, line_t *l, input_t *input)
 {
+    twfRequire(inputStream(input) != NULL, "the encoded carrier lost its TCP input kind");
+    sbuf_t        *buf    = inputTake(input);
     const uint32_t length = sbufGetLength(buf);
     ++wire_calls;
     if (expected_identity != NULL)
@@ -181,10 +177,13 @@ static void captureWire(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     if (close_output)
         tunnelCloseFrom(t, l);
+    return kInputReady;
 }
 
-static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t capturePlain(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    twfRequire(inputStream(incoming) == NULL, "a decoded datagram acquired a stream cursor");
+    sbuf_t *buf = inputTake(incoming);
     if (require_splice)
         twfRequire(sbufIsSplice(buf), "decoder materialized a feasible body");
     const uint32_t length = sbufGetLength(buf);
@@ -237,18 +236,18 @@ static void capturePlain(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         inject_large_decode     = false;
         const uint8_t nested[]  = {0, 1, 'N'};
-        sbuf_t       *oversized = bufferpoolGetBestFit(env.pool, kReadChargeLimit + 1, 128);
+        sbuf_t       *oversized = bufferpoolGetBestFit(env.pool, (4U << 20) + 1, 128);
         memoryCopy(sbufGetMutablePtr(oversized), nested, sizeof(nested));
         sbufSetLength(oversized, sizeof(nested));
-        node_state_t *ls       = lineGetState(l, node);
-        const size_t  retained = spliceframereaderLength(&ls->input);
+        const size_t retained = tunnelInputBytes(node, l, decode_upstream);
         decode(node, l, oversized);
-        twfRequire(plain_calls == 1 && spliceframereaderLength(&ls->input) == retained &&
+        twfRequire(plain_calls == 1 && tunnelInputBytes(node, l, decode_upstream) == retained &&
                        lineRunnableEventCount(l) == 1,
                    "queued input entered the active reader");
     }
     if (close_output)
         tunnelCloseFrom(t, l);
+    return kInputReady;
 }
 
 static void setup(uint8_t source_protocol)
@@ -299,7 +298,6 @@ static void checkInitialized(void)
 
 static void teardown(void)
 {
-    fail_queue      = false;
     startup_payload = startup_pause = close_init = withhold_est = false;
     if (lineIsAlive(line))
         tunnelCloseFrom(prev, line);
@@ -470,7 +468,10 @@ static void testAdmission(void)
     memoryCopy(sbufGetMutablePtr(oversized), partial, sizeof(partial));
     sbufSetLength(oversized, sizeof(partial));
     decode(node, line, oversized);
-    twfRequire(lineIsAlive(line) && plain_calls == 0, "beneficial compaction rejected partial frame");
+    const buffer_budget_cost_t cost = lineInputCost(line, decode_upstream);
+    twfRequire(lineIsAlive(line) && plain_calls == 0 && cost.bytes == sizeof(partial) && cost.charge < (4U << 20) &&
+                   ! tunnelInputGated(node, line, decode_upstream),
+               "partial frame blocked more input or kept oversized storage");
     uint8_t suffix[65534];
     memset(suffix, 'B', sizeof(suffix));
     decode(node, line, ordinary(suffix, sizeof(suffix)));
@@ -479,16 +480,84 @@ static void testAdmission(void)
     teardown();
 }
 
+/* Keep the callback boundary open until EOF so a complete batch still
+ * waits in the decoder when Finish revokes its scheduled continuation. */
+static void submitBatch(void *context)
+{
+    const bool  *truncated                             = context;
+    uint8_t      wire_bytes[kUotFramesPerTurn * 6 + 1] = {0};
+    const size_t length                                = sizeof(wire_bytes) - 1 + (truncated && *truncated);
+    decode(node, line, ordinary(wire_bytes, length));
+    twfRequire(plain_calls == kUotFramesPerTurn && tunnelInputGated(node, line, decode_upstream) &&
+                   tunnelInputBytes(node, line, decode_upstream) == length - 2 * plain_calls,
+               "decoder failed to yield a complete batch at its frame limit");
+    if (truncated)
+        tunnelCloseFrom(decode_upstream ? prev : next, line);
+}
+
+static void testYield(bool eof, bool truncated)
+{
+    twfSetCase("yielded empty datagrams drain exactly once before clean or truncated EOF");
+    setup(IP_PROTO_TCP);
+    wloopInvokeNormalCallback(env.loop, submitBatch, eof ? &truncated : NULL);
+    twfRequire(plain_calls == 3 * kUotFramesPerTurn && ! plain_length && ! lineInputCost(line, decode_upstream).charge,
+               "a continuation lost or duplicated a complete empty datagram");
+    if (eof)
+        twfRequire(! lineIsAlive(line) && line->aborting == truncated && finishes == ! truncated,
+                   "EOF bypassed remaining frames or accepted a truncated header");
+    else
+        twfRequire(lineIsAlive(line) && ! tunnelInputGated(node, line, decode_upstream) && ! finishes,
+                   "continuation stopped a live decoder or leaked its gate");
+    teardown();
+}
+
+// Sixteen 64 KiB wire frames exhaust the byte turn before the frame
+// turn. The initial length arrives separately so each handoff fits.
+static void submitByteBatch(void *context)
+{
+    discard       context;
+    const uint8_t header[] = {0xff, 0xfe};
+    decode(node, line, ordinary(header, sizeof(header)));
+    sbuf_t *buf = bufferpoolGetBestFit(env.pool, kTunnelPayloadHandoffBytes, 128);
+    for (unsigned i = 0; i < 16; ++i)
+    {
+        if (i)
+            sbufAppendBytesInPlace(buf, header, sizeof(header));
+        memorySet(sbufAppendSpaceInPlace(buf, 65534), (int) ('A' + i), 65534);
+    }
+    sbufAppendBytesInPlace(buf, "\0\0", 2);
+    twfRequire(sbufGetLength(buf) == kTunnelPayloadHandoffBytes, "incorrect wire batch length");
+    decode(node, line, buf);
+    twfRequire(plain_calls == 16 && tunnelInputGated(node, line, decode_upstream) &&
+                   tunnelInputBytes(node, line, decode_upstream) == 2,
+               "the byte turn overran the next complete datagram");
+}
+
+static void testByteYield(void)
+{
+    twfSetCase("a decoder byte turn can end before the frame count limit");
+    setup(IP_PROTO_TCP);
+    wloopInvokeNormalCallback(env.loop, submitByteBatch, NULL);
+    twfRequire(plain_calls == 17 && plain_length == 16U * 65534 && ! datagrams[16] &&
+                   ! lineInputCost(line, decode_upstream).charge && ! tunnelInputGated(node, line, decode_upstream),
+               "decoder failed to resume for a waiting empty datagram");
+    for (unsigned i = 0; i < 16; ++i)
+        twfRequire(datagrams[i] == 65534 && plain[i * 65534] == 'A' + i && plain[(i + 1) * 65534 - 1] == 'A' + i,
+                   "byte turn changed a datagram boundary");
+    teardown();
+}
+
 static void testFailures(void)
 {
-    twfSetCase("receive queue refusal settles transferred input and both initialized sides");
+    twfSetCase("WW retention refusal settles transferred input and both initialized sides");
     setup(IP_PROTO_UDP);
     checkInitialized();
-    fail_queue           = true;
     const uint8_t data[] = {0, 1, 'A'};
-    decode(node, line, ordinary(data, sizeof(data)));
-    twfRequire(line->aborting && ! lineIsAlive(line) && finishes == 0,
-               "stream admission refusal did not abort carrier");
+    twfRequire(lineTryRebindBudget(prev, line, decode_upstream, NULL, 0), "set empty data allowance");
+    decode(node, line, ordinary(data, 1));
+    twfRequire(line->aborting && ! lineIsAlive(line) && ! finishes && ! plain_calls &&
+                   ! lineInputCost(line, decode_upstream).charge,
+               "retention refusal did not abort carrier or release all storage");
     teardown();
     for (unsigned cut = 1; cut < sizeof(data); ++cut)
     {
@@ -618,8 +687,11 @@ static void testDecodeFallback(void)
 }
 #endif
 
+#include "input_cursor_cases.h"
+
 int main(void)
 {
+    testInputCursor();
     const uint8_t source_protocols[] = {IP_PROTO_UDP, IP_PROTO_TCP, 0};
     for (unsigned i = 0; i < sizeof(source_protocols); ++i)
     {
@@ -642,6 +714,10 @@ int main(void)
 #endif
     testAdmission();
     testDeferredRanges();
+    testYield(false, false);
+    testYield(true, false);
+    testYield(true, true);
+    testByteYield();
     testFailures();
     testStartup();
 #if WW_HAVE_SPLICE

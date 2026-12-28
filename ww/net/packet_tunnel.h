@@ -42,7 +42,7 @@ typedef struct packet_lifecycle_anchor_s
 {
     const char                         *name;
     tunnel_t                           *publication_tunnel;
-    TunnelFlowRoutinePayload            publication_callback;
+    TunnelPayloadSender                 publication_callback;
     packet_lifecycle_anchor_direction_t direction;
 } packet_lifecycle_anchor_t;
 

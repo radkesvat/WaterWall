@@ -92,10 +92,13 @@ tunnel_t *httpserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->required_input_upstream =
+        ts->version_mode == kHttpVersionModeHttp2 ? kHttpReceiveSliceBytes : kHttp1MaxHeaderBytes;
     httpserverSplitInitWorkers(ts);
     t->onWorkerStop = httpserverSplitWorkerStop;
     if (ts->h1_transport_mode == kHttpH1TransportSplit)
     {
+        t->separate_input_lines = true;
         tunnel_t *pipe_tunnel = pipetunnelCreate(t);
         if (! pipe_tunnel)
         {

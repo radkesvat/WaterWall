@@ -80,7 +80,6 @@ static void tlsclientLinestateReleasePartial(tlsclient_lstate_t *ls)
     SSL_free(ls->ssl);
     BIO_free(ls->rbio);
     BIO_free(ls->wbio);
-    bufferstreamDestroy(&(ls->takeover_stream));
     lineZeroState(ls, sizeof(*ls));
 }
 
@@ -93,7 +92,6 @@ bool tlsclientLinestateInitializeWithShaping(tlsclient_lstate_t *ls, SSL_CTX *sc
     assert(ls != NULL && sctx != NULL && pool != NULL);
 
     *ls = (tlsclient_lstate_t) {
-        .takeover_stream = bufferstreamCreate(pool, 0),
         .takeover_phase  = kTlsClientTakeoverHandshake,
         .shaping_retired = false,
         .verbose         = verbose,
@@ -177,7 +175,6 @@ void tlsclientLinestateRelease(tlsclient_lstate_t *ls)
     ls->ssl  = NULL;
     ls->rbio = NULL;
     ls->wbio = NULL;
-    bufferstreamDestroy(&(ls->takeover_stream));
 }
 
 void tlsclientLinestateDestroy(tlsclient_lstate_t *ls)

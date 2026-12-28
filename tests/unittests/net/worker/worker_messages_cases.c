@@ -37,11 +37,13 @@ static void batchForward(tunnel_t *peer, line_t *line)
     tunnelPrevDownstreamEst(peer, line);
 }
 
-static void batchPayload(tunnel_t *peer, line_t *line, sbuf_t *buf)
+static input_result_t batchPayload(tunnel_t *peer, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     require(sbufGetLength(buf) == 1 && sbufGetRawPtr(buf)[0] == 1, "incorrect batch marker");
     lineReuseBuffer(line, buf);
     batchForward(peer, line);
+    return kInputReady;
 }
 
 static void batchFinish(tunnel_t *peer, line_t *line)

@@ -2,7 +2,9 @@
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET VmessCommon)
   waterwall_add_native_executable(vmess_record_reader_test SUPPORT SOURCES
     "${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/vmess/vmess_record_reader_test.c"
+    ${WATERWALL_LINE_FAILURE_WW_SOURCES}
     LIBRARIES ww VmessCommon)
+  target_link_options(vmess_record_reader_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
   add_waterwall_unit_test(waterwall.vmess_record_reader_unit vmess_record_reader_test
     "unit;tunnels;vmess;framing;ownership;admission")
   waterwall_add_native_executable(vmess_crypto_test SUPPORT SOURCES

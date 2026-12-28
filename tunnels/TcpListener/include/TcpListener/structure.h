@@ -43,6 +43,6 @@ void tcplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_co
 
 void tcplistenerTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void tcplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void tcplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t tcplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void tcplistenerOnInboundConnected(wevent_t *ev);

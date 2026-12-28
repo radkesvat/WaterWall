@@ -84,7 +84,7 @@ No other settings are currently parsed.
 
 ### Stream framing and lifecycle
 
-The first upstream frame must be a synthetic BGP OPEN message. The server validates the marker, reads the frame length through the shared `splice_frame_reader_t` over a `splice_stream_t`, checks that the first BGP type is OPEN, strips the OPEN fields and optional parameters, then forwards the remaining application payload upstream. Later upstream frames only strip the marker, length, and type.
+The first upstream frame must be a synthetic BGP OPEN message. The server validates the marker, reads the frame length through the WaterWall stream input, checks that the first BGP type is OPEN, strips the OPEN fields and optional parameters, then forwards the remaining application payload upstream. Later upstream frames only strip the marker, length, and type.
 
 Downstream payloads are wrapped as:
 
@@ -120,7 +120,7 @@ frame buffers before any callback; pipe creation or transfer pressure selects co
 ordinary best-fit fallback for the affected frame. There is no whole-delivery
 ordinary aggregate.
 
-The decoder caches the 19-byte marker/length/type header and forwards available
+The decoder reads the 19-byte marker, length and type and forwards available
 application body bytes incrementally. The server first gathers and validates the
 ten fixed OPEN bytes, then consumes at most 255 optional bytes before releasing
 application bytes. The remaining application's representation is preserved. The
@@ -128,13 +128,11 @@ client generates 3–10 optional bytes and subtracts the actual OPEN overhead fr
 its first frame's payload room. Empty deliveries emit nothing and do not consume
 OPEN state. Exactly one OPEN is admitted per client line.
 
-The reader drains available body bytes before checking the incomplete
-remainder against a buffer charge limit of **4,325,410 bytes**. Coalescing
-or one beneficial compaction may release oversized backing storage before
-refusal. Compaction may copy pipe-backed bytes into ordinary memory; the charge
-limit bounds retained storage accounting, not process memory or transient peaks.
-Incoming fragments have no entry-count cap. After available body bytes drain, the
-incomplete remainder is smaller than 65,553 logical bytes.
+WaterWall holds incomplete headers in the line's shared input budget.
+The receiver tracks how many optional and application bytes are still due.
+A partial header stays eligible for the next read. An incomplete frame
+at the end of the stream aborts the connection, even if its entire
+available prefix has already been consumed.
 
 Each multi-frame batch has a separate **2,162,705-byte limit**, including generated
 headers, and **8 MiB retained-buffer charge limit**. These limits are independent of RAM profile,
@@ -152,6 +150,6 @@ bytes. The encoder counts the actual OPEN length, every 19-byte frame
 prefix and the stored frames before handing off a multi-frame batch.
 A direct single frame needs no queue space.
 
-Malformed data or a local buffer limit violation aborts the affected
-connection. Registered cleanup releases queued buffers and pipes once.
+Malformed data or insufficient storage for required bytes aborts the
+connection. WaterWall releases any unread input and canceled deliveries.
 Splice support alone cannot guarantee zero-copy delivery or a throughput improvement.

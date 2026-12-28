@@ -63,13 +63,15 @@ static void healthStartPing(muxclient_capacity_fixture_t *f, muxclient_lstate_t 
     twfRequire(parent->parent_state->awaiting_pong, "probe was not sent");
 }
 
-static void healthTickDuringWrite(tunnel_t *next, line_t *parent_l, sbuf_t *buf)
+static input_result_t healthTickDuringWrite(tunnel_t *next, line_t *parent_l, input_t *input)
 {
-    twfNextPayload(next, parent_l, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(next, parent_l, buf);
     healthTick(g_client_fixture->mux);
     muxclient_lstate_t *parent = lineGetState(parent_l, g_client_fixture->mux);
     twfRequire(! parent->parent_state->awaiting_pong,
                "reentrant timer started a deadline for a probe behind an active output callback");
+    return kInputReady;
 }
 
 static void caseParentFirstProbeWaitsForInterval(void)
@@ -325,11 +327,13 @@ static void caseParentHealthDisabled(void)
     fixtureTeardown(&f);
 }
 
-static void healthImmediateReply(tunnel_t *next, line_t *parent_l, sbuf_t *buf)
+static input_result_t healthImmediateReply(tunnel_t *next, line_t *parent_l, input_t *input)
 {
-    twfNextPayload(next, parent_l, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(next, parent_l, buf);
     muxclient_lstate_t *parent = lineGetState(parent_l, g_client_fixture->mux);
     sendParentFrame(g_client_fixture, parent_l, parent->parent_state->ping_token, kMuxFlagPong, 0);
+    return kInputReady;
 }
 
 static void caseParentHealthReentrantReply(void)
@@ -460,9 +464,10 @@ static void caseParentProbeDiscoveryAndPause(void)
     fixtureTeardown(&f);
 }
 
-static void healthCloseSnapshot(tunnel_t *next, line_t *parent_l, sbuf_t *buf)
+static input_result_t healthCloseSnapshot(tunnel_t *next, line_t *parent_l, input_t *input)
 {
-    twfNextPayload(next, parent_l, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(next, parent_l, buf);
     muxclient_capacity_fixture_t *f = g_client_fixture;
     if (health_other_parent != NULL)
     {
@@ -472,6 +477,7 @@ static void healthCloseSnapshot(tunnel_t *next, line_t *parent_l, sbuf_t *buf)
     }
     muxclientTunnelOnWorkerQuiesce(f->mux, 0, wwLifecycleProcessShutdown());
     tunnelCloseFrom(next, parent_l);
+    return kInputReady;
 }
 
 static void caseParentProbeSnapshotReentrancy(void)

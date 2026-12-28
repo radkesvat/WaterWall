@@ -95,10 +95,12 @@ static sbuf_t *clientMakeBytes(line_t *l, const uint8_t *bytes, uint32_t length)
     return buf;
 }
 
-static void clientPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t clientPrevPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     ++clientContext(t)->prev_payload;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void clientPrevEst(tunnel_t *t, line_t *l)
@@ -135,8 +137,9 @@ static void clientPrevFinish(tunnel_t *t, line_t *l)
     ++clientContext(t)->prev_finish;
 }
 
-static void clientNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t clientNextPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                 *buf        = inputTake(input);
     static const uint8_t    incoming[] = {0xde, 0xad, 0xbe, 0xef};
     client_delay_context_t *context    = clientContext(t);
     if (context->next_payload < ARRAY_SIZE(context->next_payload_markers))
@@ -175,6 +178,7 @@ static void clientNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         context->destroy_during_drain = false;
         tunnelCloseFrom(t, l);
     }
+    return kInputReady;
 }
 
 static void clientNextFinish(tunnel_t *t, line_t *l)

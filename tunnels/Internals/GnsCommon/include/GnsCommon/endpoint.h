@@ -25,9 +25,9 @@ typedef enum gns_endpoint_role_e
 typedef struct gns_output_s
 {
     TunnelFlowRoutineEst     application_est;
-    TunnelFlowRoutinePayload application_payload;
+    TunnelPayloadSender      application_payload;
     TunnelFlowRoutineEst     carrier_est;
-    TunnelFlowRoutinePayload carrier_payload;
+    TunnelPayloadSender      carrier_payload;
 } gns_output_t;
 
 /* Creates the tunnel with the shared state, the parsed settings and the lifecycle hooks. The node registers its

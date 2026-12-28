@@ -13,13 +13,12 @@
  *
  * @param t Adapter tunnel.
  * @param line Line instance.
- * @param payload Payload argument.
+ * @param input Borrowed input.
  */
-static void disabledPayloadRoutine(tunnel_t *t, line_t *line, sbuf_t *payload)
+static input_result_t disabledPayloadRoutine(tunnel_t *t, line_t *line, input_t *input)
 {
-    discard t;
     discard line;
-    discard payload;
+    discard input;
     LOGF("Illegal call to payload routine on Adapter %s", t->node->name);
     assert(false); // print stack trace in debug mode, and terminate in release mode
     abortProgramNow(1);

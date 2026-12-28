@@ -35,5 +35,6 @@ tunnel_t *kcpserverTunnelCreate(node_t *node)
 
     ikcp_allocator(&memoryAllocate, &memoryFree);
 
+    t->separate_input_lines = true;
     return t;
 }

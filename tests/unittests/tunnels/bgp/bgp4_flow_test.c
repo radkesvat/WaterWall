@@ -87,8 +87,9 @@ static void destroyPrepared(tunnel_t *resolver, tunnel_t *owner, line_t *line, v
     ++trace.released;
 }
 
-static void reply(tunnel_t *source, line_t *line, sbuf_t *b)
+static input_result_t reply(tunnel_t *source, line_t *line, input_t *input)
 {
+    sbuf_t                *b     = inputTake(input);
     const sbuf_read_view_t view  = sbufGetResidentView(b);
     const size_t           count = trace.replies ? 1 : 2;
     twfRequire(source == trace.source && trace.replies < 2 && view.length == kPrefix + count && view.data[16] == 0 &&
@@ -97,10 +98,12 @@ static void reply(tunnel_t *source, line_t *line, sbuf_t *b)
                "reply framing or order changed");
     ++trace.replies;
     lineReuseBuffer(line, b);
+    return kInputReady;
 }
 
-static void upload(tunnel_t *sink, line_t *line, sbuf_t *b)
+static input_result_t upload(tunnel_t *sink, line_t *line, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     twfRequire(sink == trace.sink && sbufGetResidentPrefixLength(b) == 1 && trace.uploaded < 3 &&
                    sbufGetRawPtr(b)[0] == "ABC"[trace.uploaded] && ! trace.finishes,
                "frame lost, duplicated or out of order");
@@ -108,6 +111,7 @@ static void upload(tunnel_t *sink, line_t *line, sbuf_t *b)
     lineReuseBuffer(line, b);
     if (trace.uploaded == 1)
         tunnelHoldUpstreamInput(sink, line);
+    return kInputReady;
 }
 
 static void finishSink(tunnel_t *sink, line_t *line)
@@ -219,8 +223,10 @@ static void run(const char *name, bool serial, trace_end_t end)
     twfRequire(tunnelProduceUpstream(trace.source, line) == kTunnelFlowWaiting, "source did not register a retry");
     twfRequire(trace.replies == 1 && tunnelConsumerPaused(trace.source, line, true) && ! trace.resumes &&
                    ! trace.uploaded && tunnelReceiverPayloadPending(first, line, true) &&
-                   lineQueuedPayloadCount(line, true) == 1,
-               "A did not stay private with B parked at the first limiter");
+                   lineQueuedPayloadCount(line, true) == 1 && tunnelInputBytes(first, line, true) == 1 &&
+                   tunnelInputBytes(decoder, line, true) == kPartial &&
+                   lineInputCost(line, true).bytes == 2 + kPartial && lineQueuedCost(line, true).bytes == 1,
+               "A and the partial header must be visible only to their owners with B still parked");
 
     // At the first refill a reply can use one byte even with the upload blocked.
     // Deliver it before the event loop dispatches the due timer.
@@ -253,8 +259,8 @@ static void run(const char *name, bool serial, trace_end_t end)
                    trace.finishes == (unsigned) ! truncated && trace.cleanups == 1 &&
                    trace.reason == (truncated ? kLineCleanupAbort : kLineCleanupNormal),
                "terminal delivery disagrees with framing completeness");
-    twfRequire(! twfComponentTimers(env.loop) && ! line->blocked_inputs && ! lineQueuedCost(line, true).charge &&
-                   ! lineQueuedCost(line, false).charge,
+    twfRequire(! twfComponentTimers(env.loop) && ! line->blocked_inputs && ! lineInputCost(line, true).charge &&
+                   ! lineInputCost(line, false).charge,
                "work outlived close");
 
     twfReleaseObservedLine(line);

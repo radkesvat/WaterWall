@@ -138,17 +138,11 @@ static void httpclientSplitDestroyCreatedLine(tunnel_t *t, line_t *l, bool send_
         tunnelCloseFrom(t, l);
 }
 
-static bool hasUploadBody(const httpclient_lstate_t *ls)
-{
-    return ls->upload_body != NULL || bufferqueueGetEntryCount(&ls->pending_up) != 0;
-}
-
-/* The transport owns its active cursor through the last handoff, even
- * when the application finishes. Later bodies stay in the startup FIFO. */
+/* The upload transport owns one accepted body through the last
+ * handoff, even after the application finishes. */
 static bool sendUploadChunk(httpclient_lstate_t *ls)
 {
-    if (! ls->upload_body)
-        ls->upload_body = bufferqueuePopFront(&ls->pending_up);
+    assert(ls->upload_body);
     if (sbufGetLength(ls->upload_body) == 0)
     {
         lineReuseBuffer(ls->line, ls->upload_body);
@@ -184,7 +178,7 @@ static void drainUpload(httpclient_lstate_t *ls)
                 return;
             break;
         }
-        if (! hasUploadBody(ls))
+        if (! ls->upload_body)
         {
             if (httpclientTransportSendHttp1FinalChunk(t, wire))
             {
@@ -335,9 +329,8 @@ static void scheduleStartup(httpclient_lstate_t *ls)
         tunnelFailLine(ls->tunnel, ls->line);
 }
 
-/* A split upload can keep one active encoder cursor and its startup
- * FIFO. Block the application itself while this output needs relief.
- * A later in-flight body then remains in WW on the application line. */
+/* The upload can outlive the source. Keep one encoder cursor on
+ * that wire and let WW hold all later input on the application line. */
 static void holdUploadSource(httpclient_lstate_t *main)
 {
     tunnel_t *t = main->tunnel;
@@ -443,7 +436,7 @@ static void splitStartReady(httpclient_lstate_t *ls)
             }
             start->stage = kSplitUploadBody;
         }
-        if (start->stage == kSplitUploadBody && ! hasUploadBody(uls))
+        if (start->stage == kSplitUploadBody && ! uls->upload_body)
         {
             httpclientSplitCancelStartup(ls);
             retryUploadSource(ls);
@@ -656,25 +649,22 @@ void httpclientSplitUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
     httpclient_lstate_t *uls = lineGetState(upload_line, t);
-    if (ls->split_start || tunnelConsumerPaused(t, upload_line, true) ||
-        tunnelNeighborPayloadBlocked(t, upload_line, true) || tunnelDeliveryPending(upload_line, true))
+    assert(! uls->upload_body);
+    const bool waiting = ls->split_start || tunnelConsumerPaused(t, upload_line, true) ||
+                         tunnelNeighborPayloadBlocked(t, upload_line, true) || tunnelDeliveryPending(upload_line, true);
+    /* A delayed body belongs to this independent wire. An immediate
+     * chunk can transfer entirely without retaining an allocation. */
+    const size_t length = sbufGetLength(buf);
+    if ((waiting && length > kHttpClientPendingMaxBytes) ||
+        ((waiting || length > kHttp1ChunkBody) && sbufGetQueueCharge(buf) > kHttpClientPendingMaxCharge))
     {
-        if (! httpclientQueuePendingUp(upload_line, uls, buf))
-        {
-            tunnelFailLine(t, l);
-            return;
-        }
+        lineReuseBuffer(l, buf);
+        tunnelFailLine(t, l);
+        return;
     }
-    else
+    uls->upload_body = buf;
+    if (! waiting)
     {
-        assert(! hasUploadBody(uls));
-        if (sbufGetLength(buf) > kHttp1ChunkBody && sbufGetQueueCharge(buf) > kHttpClientPendingMaxCharge)
-        {
-            lineReuseBuffer(l, buf);
-            tunnelFailLine(t, l);
-            return;
-        }
-        uls->upload_body = buf;
         if (! sendUploadChunk(uls))
         {
             tunnelFailLine(t, l);
@@ -697,7 +687,7 @@ void httpclientSplitUpstreamFinish(tunnel_t *t, line_t *l)
     httpclient_lstate_t *ls = lineGetState(l, t);
     if (ls->split_retiring)
         return;
-    if (splitOpening(ls) && hasUploadBody(lineGetState(ls->split_upload_line, t)))
+    if (splitOpening(ls) && ((httpclient_lstate_t *) lineGetState(ls->split_upload_line, t))->upload_body)
     {
         /* A body already in the pair can precede both request headers.
          * Finish the opening under the main's deadline. Transfer the
@@ -713,42 +703,6 @@ void httpclientSplitUpstreamFinish(tunnel_t *t, line_t *l)
         return;
     }
     splitRetireMain(t, ls, NULL, true);
-}
-
-bool httpclientSplitProcessDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    httpclient_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->split_role == kHttpClientSplitRoleUpload)
-    {
-        lineReuseBuffer(l, buf);
-        return true;
-    }
-
-    assert(ls->split_role == kHttpClientSplitRoleDownload && ls->split_main_line != NULL);
-
-    if (ls->response_complete)
-    {
-        httpclient_tstate_t *ts = tunnelGetState(t);
-        if (ts->verbose && ! ls->h1_trailing_bytes_logged)
-        {
-            LOGD("HttpClient: ignoring bytes after the split HTTP/1.1 response body");
-            ls->h1_trailing_bytes_logged = true;
-        }
-        lineReuseBuffer(l, buf);
-        return true;
-    }
-
-    bufferstreamPush(&ls->in_stream, buf);
-
-    bool ok = httpclientTransportHandleHttp1ResponseHeaderPhase(t, l, ls);
-    if (ok && ls->h1_headers_parsed)
-    {
-        ok = httpclientTransportDrainHttp1Body(t, l, ls);
-    }
-
-    /* Transport Finish closes the split trio after a complete response. */
-    return ok;
 }
 
 void httpclientSplitDownstreamFinish(tunnel_t *t, line_t *l)

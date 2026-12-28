@@ -31,8 +31,6 @@ typedef enum vmessclient_close_origin_e
 } vmessclient_close_origin_t;
 enum
 {
-    kVmessClientMaxOrderBytes   = 2 * 1024 * 1024,
-    kVmessClientMaxOrderCharge  = 8 * 1024 * 1024,
     kVmessClientUdpBurst        = 64,
     kVmessClientUuidLen         = 16
 };
@@ -89,18 +87,11 @@ typedef struct vmessclient_lstate_s
     first_payload_window_t      first_payload;
     bool                        request_sent;
     bool                        response_complete;
-    wloop_deferred_t            input_wake;
     bool                        stats_counted, reason_recorded;
     vmess_packet_addr_t         packet_target;
     vmess_body_ctx_t            output_crypto, input_crypto;
     uint8_t                     response_key[16], response_iv[16], response_marker;
-    buffer_queue_t              pending_down;
-    buffer_budget_t             upstream_budget, downstream_budget;
-    buffer_budget_reservation_t input_reservation;
-    sbuf_t                     *receive_head;
-    vmess_record_reader_t       record_reader;
-    uint8_t                     header[VMESS_RESPONSE_WIRE_MAX];
-    uint16_t                    header_filled, response_length;
+    uint16_t                    response_length;
 } vmessclient_lstate_t;
 enum
 {

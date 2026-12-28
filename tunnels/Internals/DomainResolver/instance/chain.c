@@ -29,9 +29,10 @@ static void domainresolverDnsHeadCleanup(tunnel_t *head, line_t *line, line_clea
     domainresolverTransportCleanup(domainresolverDnsHeadOwner(head), line, reason);
 }
 
-static void domainresolverDnsHeadPayload(tunnel_t *head, line_t *line, sbuf_t *buffer)
+static input_result_t domainresolverDnsHeadPayload(tunnel_t *head, line_t *line, input_t *input)
 {
-    domainresolverTransportPayload(domainresolverDnsHeadOwner(head), line, buffer);
+    domainresolverTransportPayload(domainresolverDnsHeadOwner(head), line, inputTake(input));
+    return kInputReady;
 }
 
 tunnel_t *domainresolverCreateDnsHead(tunnel_t *owner)

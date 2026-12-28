@@ -146,5 +146,6 @@ tunnel_t *ptcTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->separate_input_lines = true;
     return t;
 }

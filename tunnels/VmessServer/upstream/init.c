@@ -4,7 +4,7 @@
 void vmessserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
 {
     address_context_t *destination = lineGetDestinationAddressContext(line);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (lineSelectInputTransport(t, line, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, line);

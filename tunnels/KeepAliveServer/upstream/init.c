@@ -5,7 +5,7 @@
 void keepaliveserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (lineSelectInputTransport(t, l, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, l);
@@ -14,7 +14,7 @@ void keepaliveserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     keepaliveserver_lstate_t *ls = lineGetState(l, t);
-    keepaliveserverLinestateInitialize(ls, l, tunnelGetChain(t)->supports_splice);
+    *ls                          = (keepaliveserver_lstate_t) {0};
 
     tunnelNextUpstreamInit(t, l);
 }

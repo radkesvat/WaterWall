@@ -106,8 +106,9 @@ typedef struct test_env_s
 
 static unsigned udp_reply_reentry;
 
-static void clientPeerPayloadD(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t clientPeerPayloadD(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t     *buf  = inputTake(input);
     test_env_t *test = *(test_env_t **) tunnelGetState(t);
     (void) l;
     ++test->client_payload_calls;
@@ -150,6 +151,7 @@ static void clientPeerPayloadD(tunnel_t *t, line_t *l, sbuf_t *buf)
             tunnelCloseFrom(t, l);
         }
     }
+    return kInputReady;
 }
 
 static void clientPeerFinishD(tunnel_t *t, line_t *l)
@@ -751,8 +753,7 @@ static void testUdpReplyReentry(void)
                    "UDP reentry repeated reply or association");
         if (lineIsAlive(line))
         {
-            socks5server_lstate_t *ls = lineGetState(line, test.server);
-            twfRequire(bufferstreamIsEmpty(&ls->in_stream) && lineRunnableEventCount(line) == 0,
+            twfRequire(! tunnelInputHasItem(test.server, line, true) && lineRunnableEventCount(line) == 0,
                        "UDP control retained unused TCP tail");
             tunnelCloseFrom(test.client_peer, line);
         }

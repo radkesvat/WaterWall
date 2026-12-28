@@ -295,8 +295,8 @@ Upstream payload is treated as the request side of the integrity test.
 
 In stream mode:
 
-- incoming buffers are staged in a `buffer_stream_t`
-- the tunnel reads complete expected request chunks in order
+- each request byte is checked as it arrives, using the current chunk number and byte offset
+- a mismatch fails the test immediately, even in a partial chunk
 - trailing bytes after the full expected request sequence are treated as failure
 - once the full request is verified, the response side becomes ready to send
 

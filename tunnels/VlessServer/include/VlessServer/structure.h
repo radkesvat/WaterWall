@@ -61,14 +61,7 @@ typedef struct vlessserver_lstate_s
     line_t           *line;
     line_t           *client_line; // Remote holds this reference until either side detaches.
     line_t           *udp_remote_line;
-    address_context_t udp_target;
-    /* Parser input remains unbound; selected TCP/fallback output transfers
-     * into pending_up before its separate budget is attached. */
-    buffer_reader_t         reader;
-    wloop_deferred_t        input_wake; // Resume the wire suffix after the queued datagrams.
-    buffer_queue_t          pending_up;
-    uint8_t                 header[kVlessMaxRequestLen];
-    buffer_budget_t         upstream_budget;
+    address_context_t       udp_target;
     fallback_replay_t       fallback;
     user_handle_t           user_handle;
     char                   *auth_username; // resolved account name, owned (NULL if none)
@@ -76,6 +69,7 @@ typedef struct vlessserver_lstate_s
     vlessserver_phase_t     phase;
     vlessserver_line_kind_t line_kind;
 
+    bool                   credential_accepted : 1;
     bool response_sent : 1;
     bool                   transport_est_sent : 1;
     bool                   waiting_for_remote : 1;
@@ -85,11 +79,5 @@ typedef struct vlessserver_lstate_s
 enum
 {
     kTunnelStateSize = sizeof(vlessserver_tstate_t),
-    kLineStateSize   = sizeof(vlessserver_lstate_t),
-
-    kVlessServerMaxPendingBytes   = 2 * 1024 * 1024,
-    kVlessServerMaxBufferedBytes  = kVlessServerMaxPendingBytes + kVlessMaxUdpFrame,
-    kVlessServerMaxPendingCharge  = 8 * 1024 * 1024,
-    kVlessServerMaxInputCharge    = 8 * 1024 * 1024,
-    kVlessServerMaxFallbackCharge = 8 * 1024 * 1024
+    kLineStateSize   = sizeof(vlessserver_lstate_t)
 };

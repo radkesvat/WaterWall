@@ -215,8 +215,9 @@ static void requireCloseFrame(const muxserver_admission_fixture_t *fixture, mux_
                "rejection emitted a malformed Close frame");
 }
 
-static void destroyParentOnRejection(tunnel_t *prev, line_t *parent_l, sbuf_t *buf)
+static input_result_t destroyParentOnRejection(tunnel_t *prev, line_t *parent_l, input_t *input)
 {
+    sbuf_t                        *buf     = inputTake(input);
     muxserver_admission_fixture_t *fixture = g_server_fixture;
     twfRequire(fixture != NULL && prev == fixture->prev, "re-entrant rejection reached the wrong previous tunnel");
     ++fixture->trace.prev_payload;
@@ -224,6 +225,7 @@ static void destroyParentOnRejection(tunnel_t *prev, line_t *parent_l, sbuf_t *b
     lineReuseBuffer(parent_l, buf);
 
     tunnelCloseFrom(prev, parent_l);
+    return kInputReady;
 }
 
 static void destroyChildDuringInit(tunnel_t *next, line_t *child_l)
@@ -960,15 +962,17 @@ static void pauseServiceDuringInit(tunnel_t *next, line_t *child)
     tunnelHoldPressure(next, child, true);
 }
 
-static void pauseAfterLastFrame(tunnel_t *next, line_t *child, sbuf_t *buf)
+static input_result_t pauseAfterLastFrame(tunnel_t *next, line_t *child, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(child == g_server_fixture->service && sbufGetLength(buf) == 5 &&
                    memoryCompare(sbufGetRawPtr(buf), "start", 5) == 0,
                "queued first frame changed");
-    twfNextPayload(next, child, buf);
+    twfRecordNextPayload(next, child, buf);
     if (g_server_fixture->close_case == kServiceEmptyBlock || g_server_fixture->close_case == kServiceDeferred)
         twfParkPayload(&g_server_fixture->gate, next, child, true);
     tunnelHoldPressure(next, child, true);
+    return kInputReady;
 }
 
 static void caseOpenDataClose(bool credit, unsigned feedback, unsigned close_case)

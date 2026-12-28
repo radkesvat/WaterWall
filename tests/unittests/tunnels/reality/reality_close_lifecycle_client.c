@@ -110,14 +110,16 @@ static void clientPrevFinish(tunnel_t *t, line_t *l)
     discard l;
 }
 
-static void clientPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t clientPrevPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                     *buf     = inputTake(input);
     client_lifecycle_context_t *context = clientContext(t);
     const uint8_t              *payload = sbufGetRawPtr(buf);
     requireClient(sbufGetLength(buf) == 1 && payload[0] == 0x5a, "client delivered the wrong application payload");
     clientEvent(context, 'A');
     bufferpoolReuseBuffer(context->pool, buf);
     discard l;
+    return kInputReady;
 }
 
 static void clientRetryRead(tunnel_t *t, line_t *l)
@@ -164,10 +166,12 @@ static void clientTlsPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
 }
 
-static void clientCloseOwner(tunnel_t *t, line_t *l, sbuf_t *trigger)
+static input_result_t clientCloseOwner(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(l, trigger);
     tunnelCloseFrom(t, l);
+    return kInputReady;
 }
 
 static void clientTlsInit(tunnel_t *t, line_t *l)
@@ -193,6 +197,15 @@ static void clientTlsReady(tunnel_t *t, line_t *l)
     realityclientHandshakeReady(t->prev, l);
 }
 
+/* Simulate handshake completion with a complete raw record in the same
+ * callback. The owner must submit this tail before any nested reply. */
+static input_result_t clientTlsReadyWithTail(tunnel_t *t, line_t *l, input_t *input)
+{
+    requireClient(inputHasItem(input), "TLS fixture needs a takeover tail");
+    realityclientHandshakeReady(t->prev, l);
+    return kInputReady;
+}
+
 static wcrypto_status_t clientLifecycleDecrypt(void *context, unsigned char *dst, size_t dst_capacity,
                                                const unsigned char *src, size_t src_len, const unsigned char *ad,
                                                size_t ad_len, const unsigned char *nonce, const unsigned char *key)
@@ -201,8 +214,9 @@ static wcrypto_status_t clientLifecycleDecrypt(void *context, unsigned char *dst
     return wCryptoChaCha20Poly1305Decrypt(dst, dst_capacity, src, src_len, ad, ad_len, nonce, key);
 }
 
-static void clientNextHandoffPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t clientNextHandoffPayload(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t                     *buf     = inputTake(incoming);
     client_lifecycle_context_t *context = clientContext(t);
     realityclient_lstate_t     *ls = context->peer_session ? context->peer_session : lineGetState(l, context->reality);
     if (context->record_tls_output_event && context->tls_output_count == 0)
@@ -217,7 +231,7 @@ static void clientNextHandoffPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                               lineRunnableEventCount(l) != 0,
                           "ACK overtook the KeyUpdate reply");
         }
-        return;
+        return kInputReady;
     }
     uint8_t                     expected_kind =
         context->expected_control_kind != 0 ? context->expected_control_kind : kRealityV2RecordKindApplicationData;
@@ -302,7 +316,7 @@ static void clientNextHandoffPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             tunnelUpstreamPayload(context->reality, l, nested);
             requireClient(! lineCanStartWork(l, context->reality) && ls->phase == kRealityClientPhaseRealityActive,
                           "refusal did not close admission or destroyed the active frame");
-            return;
+            return kInputReady;
         }
         context->pause_and_reenter_application = false;
         sbuf_t *nested = bufferpoolGetSmallBuffer(context->pool);
@@ -315,10 +329,12 @@ static void clientNextHandoffPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         tunnelCloseFrom(t, l);
     }
+    return kInputReady;
 }
 
-static void clientNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t clientNextPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                     *buf     = inputTake(input);
     client_lifecycle_context_t *context = clientContext(t);
     realityclient_lstate_t     *ls      = lineGetState(l, context->reality);
     const uint8_t              *record  = sbufGetRawPtr(buf);
@@ -395,6 +411,7 @@ static void clientNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelUpstreamPayload(context->reality->prev, l, bufferpoolGetSmallBuffer(context->pool));
         requireClient(lineIsAlive(l) && strcmp(context->events, "P") == 0, "owner Finish cut through an active alert");
     }
+    return kInputReady;
 }
 
 static void clientNextFinish(tunnel_t *t, line_t *l)
@@ -463,6 +480,7 @@ static void clientFixtureInitializeWithPoolSizes(client_lifecycle_fixture_t *fix
     fixture->reality->fnInitU       = realityclientTunnelUpstreamInit;
     fixture->reality->fnPayloadU = realityclientTunnelUpstreamPayload;
     fixture->reality->fnPayloadD = realityclientTunnelDownstreamPayload;
+    fixture->reality->fnFinishD     = realityclientTunnelDownstreamFinish;
     fixture->reality->onLineCleanup = realityclientCleanup;
     fixture->reality->fnEstD     = realityclientTunnelDownstreamEst;
     fixture->tls->fnInitU           = clientTlsInit;
@@ -1200,7 +1218,7 @@ static void testClientFailedAckDelegatesOriginalCoverRecord(void)
     tlsclient_lstate_t       *tls_ls = lineGetState(fixture.line, fixture.tls);
     requireClient(ls->phase == kRealityClientPhaseTls13AwaitAck && ! ls->handoff_ack_authenticated &&
                       ! ls->handoff_confirm_sent && ls->s2c_recv_seq == 0 && ls->c2s_send_seq == 1 &&
-                      bufferstreamIsEmpty(&ls->handoff_stream),
+                      ! tunnelInputHasItem(fixture.reality, fixture.line, false),
                   "failed ACK trial advanced Reality state or retained the cover record");
     requireClient(tls_ls->takeover_phase == 1U && ! tls_ls->resources_released &&
                       fixture.context.tls_output_count == 0 && lineCanStartWork(fixture.line, fixture.tls) &&
@@ -1281,7 +1299,7 @@ static void testClientFragmentedTicketsThenCoalescedAck(void)
     realityclient_lstate_t *ls = lineGetState(fixture.line, fixture.reality);
     requireClient(ls->phase == kRealityClientPhaseTls13AwaitAck && ! ls->handoff_ack_authenticated &&
                       ls->s2c_recv_seq == 0 && ls->c2s_send_seq == 1 && fixture.context.events_len == 0 &&
-                      bufferstreamIsEmpty(&ls->handoff_stream),
+                      ! tunnelInputHasItem(fixture.reality, fixture.line, false),
                   "fragmented ticket record advanced Reality authentication state");
 
     sbuf_t *second_ticket_record = clientCopyTlsRecord(&fixture, ticket_flight, 1);
@@ -1295,7 +1313,8 @@ static void testClientFragmentedTicketsThenCoalescedAck(void)
     requireClient(strcmp(fixture.context.events, "C") == 0 && fixture.context.tls_output_count == 0 &&
                       ls->phase == kRealityClientPhaseRealityActive && ls->handoff_ack_authenticated &&
                       ls->handoff_confirm_sent && ls->c2s_send_seq == 2 && ls->s2c_recv_seq == 1 &&
-                      bufferstreamIsEmpty(&ls->handoff_stream) && tls_ls->resources_released && tls_ls->ssl == NULL,
+                      ! tunnelInputHasItem(fixture.reality, fixture.line, false) && tls_ls->resources_released &&
+                      tls_ls->ssl == NULL,
                   "multiple fragmented tickets plus coalesced ACK did not complete handoff once");
 
     tunnelCloseFrom(fixture.prev, fixture.line);
@@ -1334,7 +1353,7 @@ static void testClientAckCoalescedApplicationCompletesHandoff(void)
     requireClient(strcmp(fixture.context.events, "ACQ") == 0 && ls->phase == kRealityClientPhaseRealityActive &&
                       ls->handoff_ack_authenticated && ls->handoff_confirm_sent && ls->c2s_send_seq == 3 &&
                       ls->s2c_recv_seq == 2 && ! tunnelPayloadPending(fixture.line, true) &&
-                      bufferstreamIsEmpty(&ls->handoff_stream) && bufferstreamIsEmpty(&ls->read_stream),
+                      ! tunnelInputHasItem(fixture.reality, fixture.line, false),
                   "ACK must deliver its coalesced tail before queued CONFIRM and application bytes");
     requireClient(tls_ls->resources_released && tls_ls->takeover_phase == 2U && tls_ls->ssl == NULL &&
                       lineCanStartWork(fixture.line, fixture.tls),
@@ -1587,10 +1606,10 @@ static void testClientCompletionWaitsForResume(unsigned mode)
     clientFixtureDestroy(&fixture);
 }
 
-static void clientReenterDirectSend(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t clientReenterDirectSend(tunnel_t *t, line_t *l, input_t *input)
 {
     client_lifecycle_context_t *context = clientContext(t);
-    clientNextHandoffPayload(t, l, buf);
+    clientNextHandoffPayload(t, l, input);
     if (context->received_application_length == kRealityV2MaxPlaintextFragment)
     {
         sbuf_t *nested = bufferpoolGetSmallBuffer(context->pool);
@@ -1598,6 +1617,7 @@ static void clientReenterDirectSend(tunnel_t *t, line_t *l, sbuf_t *buf)
         sbufWriteUI8(nested, 'B');
         tunnelUpstreamPayload(context->reality, l, nested);
     }
+    return kInputReady;
 }
 
 static void testClientDirectSendReentry(void)
@@ -1700,8 +1720,9 @@ static void testClientIndependentStartupClose(void)
     clientFixtureDestroy(&fixture);
 }
 
-static void clientNextNestedWire(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t clientNextNestedWire(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                     *buf     = inputTake(input);
     client_lifecycle_context_t *context = clientContext(t);
     clientEvent(context, 'Q');
     lineReuseBuffer(l, buf);
@@ -1709,6 +1730,7 @@ static void clientNextNestedWire(tunnel_t *t, line_t *l, sbuf_t *buf)
     context->nested_wire = NULL;
     if (nested != NULL)
         tunnelDownstreamPayload(context->reality, l, nested);
+    return kInputReady;
 }
 
 static void testClientTls12CoalescedWireBeforeReentrantReply(void)
@@ -1745,20 +1767,36 @@ static void testClientTls12CoalescedWireBeforeReentrantReply(void)
         &fixture, kRealityV2Tls12, &ls->record_profile, kRealityV2RecordKindApplicationData, &application, 1, 0);
     fixture.context.nested_wire = buildClientInboundRecord(
         &fixture, kRealityV2Tls12, &ls->record_profile, kRealityV2RecordKindApplicationData, &application, 1, 1);
-    tlsclient_lstate_t *tls_ls = lineGetState(fixture.line, fixture.tls);
-    bufferstreamPush(&tls_ls->takeover_stream, older);
+    fixture.tls->fnPayloadD  = clientTlsReadyWithTail;
     fixture.next->fnPayloadU = clientNextNestedWire;
-    tunnelDownstreamEst(fixture.tls, fixture.line);
+    tunnelDownstreamPayload(fixture.tls, fixture.line, older);
     requireClient(lineIsAlive(fixture.line) && ls->phase == kRealityClientPhaseRealityActive && ls->s2c_recv_seq == 2 &&
-                      strcmp(fixture.context.events, "EAQA") == 0 && bufferstreamIsEmpty(&ls->read_stream) &&
-                      fixture.context.nested_wire == NULL,
+                      strcmp(fixture.context.events, "EAQA") == 0 &&
+                      ! tunnelInputHasItem(fixture.reality, fixture.line, false) && fixture.context.nested_wire == NULL,
                   "TLS 1.2 handoff let a reentrant reply overtake coalesced wire input");
     tunnelCloseFrom(fixture.prev, fixture.line);
     clientFixtureDestroy(&fixture);
 }
 
+static void testClientTruncatedRecord(void)
+{
+    const uint8_t              prefix[] = {0x17, 0x03};
+    client_lifecycle_fixture_t fixture;
+    clientFixtureInitialize(&fixture);
+    requireClient(
+        clientSubmitInbound(fixture.reality, fixture.line, clientBufferFromBytes(&fixture, prefix, sizeof(prefix))) &&
+            tunnelInputBytes(fixture.reality, fixture.line, false) == sizeof(prefix),
+        "client did not retain a partial record");
+    tunnelCloseFrom(fixture.next, fixture.line);
+    requireClient(fixture.line->aborting && ! fixture.context.events_len &&
+                      ! tunnelInputHasItem(fixture.reality, fixture.line, false),
+                  "client accepted or leaked a partial record at EOF");
+    clientFixtureDestroy(&fixture);
+}
+
 void realityTestClientCloseLifecycle(void)
 {
+    testClientTruncatedRecord();
     testClientTls12CoalescedWireBeforeReentrantReply();
     client_lifecycle_fixture_t fixture;
     clientFixtureInitialize(&fixture);
@@ -1819,8 +1857,9 @@ void realityTestClientCloseLifecycle(void)
     testClientRequestLineDeath();
 }
 
-static void clientSizingCapture(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t clientSizingCapture(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                     *buf        = inputTake(input);
     client_lifecycle_context_t *context    = clientContext(t);
     realityclient_lstate_t  *ls         = lineGetState(l, context->reality);
     const uint8_t           *record     = sbufGetRawPtr(buf);
@@ -1889,6 +1928,7 @@ static void clientSizingCapture(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         tunnelCloseFrom(t, l);
     }
+    return kInputReady;
 }
 
 static void runClientSizingCase(uint16_t tls_version, const reality_v2_record_profile_t *profile, uint32_t input_len,

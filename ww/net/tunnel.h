@@ -14,6 +14,7 @@
 #include "topology.h"
 #include "tunnel_admission.h"
 #include "tunnel_flow.h"
+#include "tunnel_input.h"
 #include "wlibc.h"
 #include "wloop.h"
 #include "worker.h"
@@ -75,7 +76,8 @@ typedef enum tunnel_flow_kind_e
 } tunnel_flow_kind_t;
 
 typedef void (*TunnelFlowRoutineInit)(tunnel_t *, line_t *line);
-typedef void (*TunnelFlowRoutinePayload)(tunnel_t *, line_t *line, sbuf_t *payload);
+typedef input_result_t (*TunnelFlowRoutinePayload)(tunnel_t *, line_t *line, input_t *input);
+typedef void (*TunnelPayloadSender)(tunnel_t *, line_t *line, sbuf_t *payload);
 /* Report transport readiness through Est, including for a reused connection.
  * Est can repeat. Each tunnel keeps any one-time guard in its own line state. */
 typedef void (*TunnelFlowRoutineEst)(tunnel_t *, line_t *line);
@@ -113,10 +115,14 @@ struct tunnel_s
     uint32_t        lstate_offset;
     uint16_t        chain_index;
     bool            is_pipe_wrapper;
+    bool            separate_input_lines;  // Ordinary next always starts on a separate line.
+    bool            separate_branch_lines; // Alternate entries always start on separate lines.
+    // Largest indivisible input prefix per direction. Fixed before chain finalization.
+    size_t required_input_upstream, required_input_downstream;
 
-    // Take ownership of an upstream payload buffer; onward delivery goes toward next.
+    // Borrow this slot's upstream input. Onward delivery goes toward next.
     TunnelFlowRoutinePayload fnPayloadU;
-    // Take ownership of a downstream payload buffer; onward delivery goes toward prev.
+    // Borrow this slot's downstream input. Onward delivery goes toward prev.
     TunnelFlowRoutinePayload fnPayloadD;
     // Handle upstream line initialization toward next; initialize this tunnel's per-line state.
     TunnelFlowRoutineInit fnInitU;
@@ -255,9 +261,9 @@ void tunnelDefaultUpstreamFinish(tunnel_t *self, line_t *line);
  *
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
- * @param payload Pointer to the payload.
+ * @param input Borrowed receiving view.
  */
-void tunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload);
+input_result_t tunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, input_t *input);
 
 /**
  * @brief Default upstream pause function.
@@ -304,9 +310,9 @@ void tunnelDefaultDownstreamFinish(tunnel_t *self, line_t *line);
  *
  * @param self Pointer to the tunnel.
  * @param line Pointer to the line.
- * @param payload Pointer to the payload.
+ * @param input Borrowed receiving view.
  */
-void tunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload);
+input_result_t tunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, input_t *input);
 
 /**
  * @brief Default downstream pause function.
@@ -559,6 +565,24 @@ void tunnelMakeTransparent(tunnel_t *self, line_t *line);
 
 /* Stop work immediately. Forced cleanup waits for active callbacks. */
 void tunnelFailLine(tunnel_t *self, line_t *line);
+
+/* Borrow this slot's delivered input for the current protected callback,
+ * including Finish and authorized drains. Neither view survives return.
+ * The snapshots are also available on the owning worker between calls. */
+input_t *tunnelInput(tunnel_t *self, line_t *line, bool upstream);
+bool     tunnelInputHasItem(tunnel_t *self, line_t *line, bool upstream);
+size_t   tunnelInputBytes(tunnel_t *self, line_t *line, bool upstream);
+
+/* Resume a blocked handler once on the next protected turn. Repeated
+ * wakes coalesce. Yield requests such a turn from the handler itself,
+ * before it returns kInputBlocked with runnable work still in the view. */
+void tunnelResumeInput(tunnel_t *self, line_t *line, bool upstream);
+void tunnelYieldInput(tunnel_t *self, line_t *line, bool upstream);
+
+/* Include retained input that can drain without new bytes (e.g. on a
+ * timer) in producer watermarks. Incomplete prefixes remain charged but
+ * must stay out of those watermarks. */
+void tunnelSetInputDrainable(tunnel_t *self, line_t *line, bool upstream, bool drainable);
 
 /* Defer from a normal Finish handler. Keep the exact drain wakes live.
  * Complete on the owner worker as the last action on this slot. This

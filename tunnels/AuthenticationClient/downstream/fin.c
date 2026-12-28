@@ -4,6 +4,12 @@
 
 void authenticationclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
+    if (tunnelInputBytes(t, l, false))
+    {
+        // Abort cleanup records transport loss and retries only this generation.
+        tunnelFailLine(t, l);
+        return;
+    }
     authenticationclient_tstate_t *ts = tunnelGetState(t);
 
     mutexLock(&ts->control_mutex);
@@ -18,5 +24,4 @@ void authenticationclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 
     if (should_reconnect)
         authenticationclientRecordFailure(t, kAuthenticationClientFailureTransportClosed, 0);
-    discard l;
 }

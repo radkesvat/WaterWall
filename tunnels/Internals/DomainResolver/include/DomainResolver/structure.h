@@ -120,13 +120,13 @@ WW_EXPORT api_result_t domainresolverTunnelApi(tunnel_t *instance, sbuf_t *messa
 
 void domainresolverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void domainresolverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void domainresolverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t domainresolverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void domainresolverTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void domainresolverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void domainresolverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void domainresolverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void domainresolverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t domainresolverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void domainresolverTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void domainresolverTunnelDownstreamResume(tunnel_t *t, line_t *l);
 

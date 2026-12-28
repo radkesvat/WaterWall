@@ -6,7 +6,6 @@ add_library(EncryptionClient STATIC
                     instance/api.c
                     instance/node.c
                     common/helpers.c
-                    common/line_state.c
                     upstream/init.c
                     upstream/payload.c
                     downstream/fin.c

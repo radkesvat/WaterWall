@@ -236,7 +236,9 @@ static void drainSegmentedWrites(bridge_close_mode_t mode, bridge_ack_time_t tim
     wloop_t          *loop = getCurrentWorkerLoop();
     lineRef(line);
     twfRequire(tunnelInputHeld(bridge, line, upstream) && lineQueuedPayloadCount(line, upstream) == 2 &&
-                   lineQueuedCost(line, upstream).bytes == 2 * kWriteSize,
+                   lineQueuedCost(line, upstream).bytes == 2 * kWriteSize &&
+                   tunnelInputBytes(bridge, line, upstream) == kWriteSize - peer->received &&
+                   lineInputCost(line, upstream).bytes == kWriteTotal - peer->received,
                "the bridge took the entire WW backlog under TCP pressure");
 
     const bool incoming = mode == kApplicationFinish;
@@ -312,10 +314,13 @@ static void drainSegmentedWrites(bridge_close_mode_t mode, bridge_ack_time_t tim
         acknowledgeWrite(peer, netif);
         wwLwipEngineLeave(engine, previous);
         if (i == 0)
-            twfRequire(tcp_write_calls > calls && peer->received == kWriteSize,
-                       "an ACK before expiry failed to flush the unwritten suffix");
+            twfRequire(tcp_write_calls == calls && peer->received == before,
+                       "an attached ACK borrowed WW input inside the stack");
         for (unsigned j = 0; j < 3; ++j)
             discard wloopProcessEvents(loop, 0);
+        if (i == 0)
+            twfRequire(tcp_write_calls > calls && peer->received >= kWriteSize,
+                       "the first ACK failed to wake the protected writer before expiry");
         twfRequire(peer->received > before || peer->finished || peer->resets, "ACK failed to wake the replay");
         if (lineIsAlive(line))
         {

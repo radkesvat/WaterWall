@@ -1,11 +1,7 @@
 #include "structure.h"
 
-#include "tunnel_frame_reader.h"
-
-void keepaliveserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t keepaliveserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    keepaliveserver_lstate_t *ls = lineGetState(l, t);
-    if (! tunnelBeginFrameInput(t, l, &ls->input, buf, "KeepAliveServer"))
-        return;
-    keepaliveserverConsumeUpstreamFrames(t, l);
+    keepaliveserverConsumeUpstreamFrames(t, l, input);
+    return kInputReady;
 }

@@ -84,11 +84,11 @@ On the first upstream payload, the client prepends a synthetic BGP OPEN body bef
 16-byte marker | 2-byte body length | 1-byte BGP type | body
 ```
 
-Later upstream payloads are wrapped with a random non-OPEN BGP type. Downstream payloads are parsed by the shared `splice_frame_reader_t` over a `splice_stream_t`, validated for marker and length, stripped of marker, length, and type, then forwarded toward the previous tunnel.
+Later upstream payloads are wrapped with a random non-OPEN BGP type. Downstream payloads are parsed by the WaterWall stream input, validated for marker and length, stripped of marker, length, and type, then forwarded toward the previous tunnel.
 
 The body length is encoded in network byte order and covers the BGP type byte plus body bytes. `settings.password` is accepted but ignored; it provides neither encryption nor authentication.
 
-`Bgp4Client` initializes the frame reader before forwarding upstream `Init`.
+`Bgp4Client` initializes its OPEN state before forwarding upstream `Init`.
 It advertises enough left padding for the largest first OPEN prefix and
 borrows a normal stream line. A downstream `Finish` with a partial header or body aborts the line.
 WaterWall propagates a clean `Finish` in the incoming direction and runs
@@ -116,7 +116,7 @@ frame buffers before any callback; pipe creation or transfer pressure selects co
 ordinary best-fit fallback for the affected frame. There is no whole-delivery
 ordinary aggregate.
 
-The decoder caches the 19-byte marker/length/type header and forwards available
+The decoder reads the 19-byte marker, length and type and forwards available
 application body bytes incrementally. The server first gathers and validates the
 ten fixed OPEN bytes, then consumes at most 255 optional bytes before releasing
 application bytes. The remaining application's representation is preserved. The
@@ -124,13 +124,11 @@ client generates 3–10 optional bytes and subtracts the actual OPEN overhead fr
 its first frame's payload room. Empty deliveries emit nothing and do not consume
 OPEN state. Exactly one OPEN is admitted per client line.
 
-The reader drains available body bytes before checking the incomplete
-remainder against a buffer charge limit of **4,325,410 bytes**. Coalescing
-or one beneficial compaction may release oversized backing storage before
-refusal. Compaction may copy pipe-backed bytes into ordinary memory; the charge
-limit bounds retained storage accounting, not process memory or transient peaks.
-Incoming fragments have no entry-count cap. After available body bytes drain, the
-incomplete remainder is smaller than 65,553 logical bytes.
+WaterWall holds incomplete headers in the line's shared input budget.
+The receiver tracks how many optional and application bytes are still due.
+A partial header stays eligible for the next read. An incomplete frame
+at the end of the stream aborts the connection, even if its entire
+available prefix has already been consumed.
 
 Each multi-frame batch has a separate **2,162,705-byte limit**, including generated
 headers, and **8 MiB retained-buffer charge limit**. These limits are independent of RAM profile,
@@ -148,6 +146,6 @@ bytes. The encoder counts the actual OPEN length, every 19-byte frame
 prefix and the stored frames before handing off a multi-frame batch.
 A direct single frame needs no queue space.
 
-Malformed data or a local buffer limit violation aborts the affected
-connection. Registered cleanup releases queued buffers and pipes once.
+Malformed data or insufficient storage for required bytes aborts the
+connection. WaterWall releases any unread input and canceled deliveries.
 Splice support alone cannot guarantee zero-copy delivery or a throughput improvement.

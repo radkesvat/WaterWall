@@ -156,8 +156,9 @@ sbuf_t *tlsclientTunnelGenerateClientHello(tunnel_t *instance, line_t *caller_li
     return buf;
 }
 
-static void captureUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t captureUpstream(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
 
     require(captured_packet_count < kMaxCaptured, "upstream packet capture overflow");
@@ -176,6 +177,7 @@ static void captureUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
                 "writer changed intentionally unrequested generated checksums");
     }
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void resetCaptures(void)

@@ -13,7 +13,11 @@ void halfduplexclientEndPair(halfduplexclient_pair_t *pair, const char *reason)
         discard wloopDeferCancel(getCurrentWorkerLoop(), &pair->wake);
     closeDrainEnd(&pair->deadline);
     if (reason != NULL)
-        LOGW("HalfDuplexClient: %s with %zu undelivered upload bytes", reason, bufferqueueGetLength(&pair->pending));
+        LOGW("HalfDuplexClient: %s with %zu undelivered upload bytes",
+             reason,
+             pair->main              ? tunnelInputBytes(pair->tunnel, pair->main, true)
+             : pair->detached_upload ? (size_t) sbufGetLength(pair->detached_upload)
+                                     : 0);
     halfduplexclientDiscardUpload(pair);
 
     // Revoke the whole association before the first sibling notification.

@@ -76,5 +76,7 @@ tunnel_t *halfduplexclientTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->separate_input_lines  = true;
+    t->separate_branch_lines = true;
     return t;
 }

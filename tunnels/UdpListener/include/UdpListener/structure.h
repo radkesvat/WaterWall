@@ -99,7 +99,7 @@ void udplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_co
 void udplistenerTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void udplistenerTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void udplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void udplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t udplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void udplistenerLinestateInitialize(udplistener_lstate_t *ls, line_t *l, tunnel_t *t, udpsock_t *uio,
                                     const sockaddr_u *peer_addr, const sockaddr_u *local_addr,

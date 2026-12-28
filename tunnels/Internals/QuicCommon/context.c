@@ -216,7 +216,7 @@ static quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
         return NULL;
     address_context_t *destination = lineGetDestinationAddressContext(l);
     const uint8_t      transport   = state->client ? kAddressContextTransportTcp : kAddressContextTransportUdp;
-    if (addresscontextSelectTransport(destination, transport) == 0)
+    if (lineSelectInputTransport(t, l, transport) == 0)
     {
         tunnelLogTransportRefusal(t, destination, transport);
         return NULL;

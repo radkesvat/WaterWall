@@ -1,7 +1,9 @@
 #include "structure.h"
 
-void tcpudplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t tcpudplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    discard t;
     tcpudplistenerValidateSource(l);
-    tunnelPrevDownstreamPayload(t, l, buf);
+    inputForward(input);
+    return kInputReady;
 }

@@ -982,8 +982,17 @@ ww_startup_result_t nodemanagerStartConfigs(void)
         startupFailureRecord(1);
         return wwStartupContextEnd(&startup);
     }
-    /* All configurations have finalized padding before any prepare/start hook.
-     * Admit packet-line bootstrap before starting any external reader. */
+    /* A later configuration can raise the padding of every worker pool.
+     * Complete all geometry checks before any prepare hook starts a line. */
+    c_foreach(conf, vec_configs_t, nodemanager_gstate->configs)
+    {
+        c_foreach(chain, vec_chains_t, (*conf.ref)->chains)
+        {
+            if (! tunnelchainPrepareInputBudget(*chain.ref))
+                return wwStartupContextEnd(&startup);
+        }
+    }
+    /* Admit packet-line bootstrap before starting any external reader. */
     c_foreach(conf, vec_configs_t, nodemanager_gstate->configs)
     {
         if (startupWasStopped())

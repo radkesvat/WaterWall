@@ -753,19 +753,23 @@ static unsigned forwarded_up, forwarded_down, unexpected_callbacks;
 static line_t  *forwarded_line;
 static sbuf_t  *forwarded_buffer;
 
-static void recordUp(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t recordUp(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     ++forwarded_up;
     forwarded_line   = line;
     forwarded_buffer = buf;
+    return kInputReady;
 }
-static void recordDown(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t recordDown(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     ++forwarded_down;
     forwarded_line   = line;
     forwarded_buffer = buf;
+    return kInputReady;
 }
 static void recordUnexpected(tunnel_t *t, line_t *line)
 {

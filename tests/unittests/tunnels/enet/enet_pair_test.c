@@ -131,10 +131,12 @@ static void appEst(tunnel_t *t, line_t *line)
     active->app_ests += 1;
 }
 
-static void appPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
+static input_result_t appPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *payload = inputTake(input);
     enetRequire(t == active->source && line == active->app, "payload reached a foreign application line");
     checkPayload(1, line, payload);
+    return kInputReady;
 }
 
 static void appReads(tunnel_t *t, line_t *line, bool stopped)
@@ -275,14 +277,18 @@ static void wirePayload(tunnel_t *t, line_t *line, sbuf_t *packet, unsigned dire
     enetRequire(! lineCanStartWork(line, t), "wire still accepts work after local closure");
 }
 
-static void wireUp(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t wireUp(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     wirePayload(t, line, packet, 0);
+    return kInputReady;
 }
 
-static void wireDown(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t wireDown(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     wirePayload(t, line, packet, 1);
+    return kInputReady;
 }
 
 static void transportFinish(tunnel_t *t, line_t *line)
@@ -357,10 +363,12 @@ static void serviceInit(tunnel_t *t, line_t *line)
         tunnelPrevDownstreamEst(t, line);
 }
 
-static void servicePayload(tunnel_t *t, line_t *line, sbuf_t *payload)
+static input_result_t servicePayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *payload = inputTake(input);
     enetRequire(t == active->service && line == active->service_line, "payload reached a foreign service line");
     checkPayload(0, line, payload);
+    return kInputReady;
 }
 
 static void serviceFinish(tunnel_t *t, line_t *line)
@@ -999,12 +1007,16 @@ static void casePressure(void)
     tunnelHoldPressure(fixture.wire, fixture.transport, true);
     enetRequire(fixture.app_pauses == 2, "a second reason paused the application again");
     sendBytes(0, 37);
-    enetRequire(tunnelReceiverPayloadPending(fixture.client, fixture.app, true),
+    enetRequire(tunnelReceiverPayloadPending(fixture.client, fixture.app, true) &&
+                    lineQueuedCost(fixture.app, true).bytes == 37 &&
+                    lineInputCost(fixture.app, true).charge == lineQueuedCost(fixture.app, true).charge,
                 "a later write entered the session during native pressure");
     /* Acknowledgements clear the local hold, but the carrier is still paused. */
     fixture.hold_wire = false;
     enetRequire(pumpUntil(3000, transferDone), "held bytes were not delivered");
     enetRequire(fixture.app_resumes == 1, "clearing the local hold released the carrier's pause");
+    enetRequire(lineInputCost(fixture.app, true).charge == 0,
+                "acknowledged writes retained application input during carrier pressure");
     tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
     enetRequire(pumpUntil(100, appResumed) && fixture.app_resumes == 2,
                 "the application was not resumed once both reasons cleared");
@@ -1097,10 +1109,11 @@ static void caseStartupPressure(void)
     teardown();
 }
 
-static void serviceReplyWithBurst(tunnel_t *t, line_t *line, sbuf_t *payload)
+static input_result_t serviceReplyWithBurst(tunnel_t *t, line_t *line, input_t *input)
 {
-    servicePayload(t, line, payload);
+    servicePayload(t, line, input);
     submitBurst(1);
+    return kInputReady;
 }
 
 static void casePressureDuringPayload(void)

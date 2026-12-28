@@ -28,8 +28,9 @@ static void established(tunnel_t *t, line_t *line)
     require(lineIsOnCurrentWorker(line) && lineTunnelIsAttached(line, t), "Est missed the owning endpoint");
 }
 
-static void receiveActivation(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t receiveActivation(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     require(lineIsOnCurrentWorker(line), "activation reached a foreign worker");
     const wid_t wid = lineGetWID(line);
@@ -40,6 +41,7 @@ static void receiveActivation(tunnel_t *t, line_t *line, sbuf_t *buf)
     waiting_spares[wid] = NULL;
     lineReuseBuffer(line, buf);
     atomicIncU32(&activations);
+    return kInputReady;
 }
 
 static void finishSpare(tunnel_t *t, line_t *line)

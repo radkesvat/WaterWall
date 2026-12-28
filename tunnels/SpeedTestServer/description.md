@@ -199,15 +199,17 @@ reports are still processed. `valid_packets` and payload `validation_errors` sta
 zero when verification is disabled; JSON summaries include `verification_enabled`.
 
 Both nodes support splice on eligible TCP chains when `misc.splice=true`.
-The receiver caches the 48-byte header, returns immediately for incomplete frames,
-and discards unchecked DATA bodies from their private pipes through `/dev/null`
-on Linux without copying the body into userspace. Unavailable sink/splice support
-falls back to bounded ordinary reads. Control bodies and verified DATA bodies are
-materialized when needed. UDP retains per-datagram handling. Generated output is
-ordinary memory; enabling splice does not make payload generation zero-copy.
+Each TCP receiver reads a 48-byte header from WaterWall input. It consumes
+`DATA` as bytes arrive, even for a 16 MiB frame. With verification enabled
+it checks the pattern at the current byte offset in pieces of at most
+64 KiB. Otherwise it can discard available bytes from a private pipe
+through `/dev/null` on Linux, with bounded ordinary reads as a fallback.
 
-Each line bounds retained incomplete-frame storage to `2 * (16 MiB + 48)` charged
-bytes, compacting before refusing excess storage. This bound applies only to the queue.
+A measured frame contributes bytes, one packet, a jitter update when
+applicable and at most one verification result on completion. Closing
+mid-frame fails the stream and earns no completion. WaterWall retains
+partial headers and controls in the shared line budget. UDP processes
+whole datagrams. Senders generate output in ordinary memory.
 
 Each send task checks current output pressure. Per stream it sends up to 1 MiB of one
 TCP `DATA` body or up to 32 complete UDP `DATA` frames. A larger TCP frame
@@ -236,7 +238,7 @@ it further.
 On upstream `Init`, `SpeedTestServer`:
 
 - initializes its per-line state
-- creates a splice-aware stream buffer for TCP-mode framing
+- selects TCP or UDP from the incoming transport offer, preferring TCP if both are offered
 - sends downstream `Est` to the previous tunnel
 
 The speed-test exchange begins when the server receives the client's `HELLO`.
@@ -288,11 +290,11 @@ In UDP mode the server sends three copies of each final `END` and `REPORT` while
 
 #### Stream and datagram framing
 
-In TCP mode, incoming bytes are accumulated in a `splice_stream_t` and decoded as speed-test frames. Oversized or
-malformed frame lengths fail the line instead of allowing unbounded buffering.
+The mode in `HELLO` must match the transport selected at `Init`.
+TCP accepts split and coalesced frames. Each UDP delivery must contain
+one complete speed-test frame.
 
-In UDP mode, each WaterWall payload buffer must contain exactly one speed-test frame. The server does not treat UDP
-payloads as a byte stream.
+Oversized or malformed frame lengths fail the line.
 
 In TCP mode, warmup and measured `DATA` each start at sequence zero.
 Gaps, duplicates and warmup after measured data fail the stream, even

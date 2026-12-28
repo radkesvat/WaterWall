@@ -3,7 +3,7 @@
  * define this suite.
  * Cases: caseDecodedPacketUsesStreamWorker, caseSameWorkerDecodeIsDirect,
  * caseEveryFlowRemainsOnStreamWorker, caseUnrelatedWorkerAdmissionCannotBlockDecode,
- * caseReceiverCloseStopsDeferredExtraction
+ * caseReceiverAbortStopsDeferredExtraction
  * CTest: waterwall.packetstostream_bridge_affinity_unit
  */
 /*
@@ -45,14 +45,16 @@ static uint32_t g_prev_payload_count;
 
 static bool g_close_stream_line_on_payload;
 
-static void closeOnPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t abortOnPacket(tunnel_t *t, line_t *l, input_t *input)
 {
-    lineReuseBuffer(l, buf);
-    tunnelCloseFrom(t, l);
+    inputDrop(input);
+    tunnelFailLine(t, l);
+    return kInputReady;
 }
 
-static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t recordPrevPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     g_last_prev_line = l;
     // The right packet line on the wrong thread is still a defect: everything
@@ -73,6 +75,7 @@ static void recordPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelNextUpstreamPayload(g_fixture.p2s, g_fixture.stream_line, trigger);
         twfRequire(lineCanStartWork(g_fixture.stream_line, g_fixture.next), "a different line nested");
     }
+    return kInputReady;
 }
 
 static void fixtureSetup(void)
@@ -94,7 +97,7 @@ static void fixtureSetup(void)
     tunnelBind(g_fixture.p2s, g_fixture.next);
 
     g_fixture.prev->fnPayloadD   = recordPrevPayload;
-    g_fixture.next->fnPayloadU   = closeOnPacket;
+    g_fixture.next->fnPayloadU        = abortOnPacket;
     g_fixture.p2s->fnInitU       = packetstostreamTunnelUpstreamInit;
     g_fixture.p2s->fnPayloadD    = packetstostreamTunnelDownstreamPayload;
     g_fixture.p2s->onLineCleanup = packetstostreamRetireOutputLine;
@@ -317,9 +320,9 @@ static void caseUnrelatedWorkerAdmissionCannotBlockDecode(void)
     fixtureTeardown();
 }
 
-static void caseReceiverCloseStopsDeferredExtraction(void)
+static void caseReceiverAbortStopsDeferredExtraction(void)
 {
-    twfSetCase("carrier close from a packet receiver cancels deferred extraction");
+    twfSetCase("carrier Abort from a packet receiver cancels deferred extraction");
     tosResetProcessApi(true);
     fixtureSetup();
     const uint16_t port = portForAffinityWid(2);
@@ -330,7 +333,8 @@ static void caseReceiverCloseStopsDeferredExtraction(void)
     g_prev_payload_count           = 0;
     g_close_stream_line_on_payload = true;
     feedTwoDownstreamPackets(port, port);
-    twfRequire(! lineIsAlive(g_fixture.stream_line), "the owner did not settle the receiver close");
+    twfRequire(! lineIsAlive(g_fixture.stream_line) && g_fixture.stream_line->aborting,
+               "the owner did not settle Abort");
     twfRequireEqualU32(g_prev_payload_count, 1, "extraction continued after closure");
     pumpAllWorkers();
     twfRequireEqualU32(g_prev_payload_count, 1, "the old stream delivered into a replacement");
@@ -345,7 +349,7 @@ int main(void)
     caseSameWorkerDecodeIsDirect();
     caseEveryFlowRemainsOnStreamWorker();
     caseUnrelatedWorkerAdmissionCannotBlockDecode();
-    caseReceiverCloseStopsDeferredExtraction();
+    caseReceiverAbortStopsDeferredExtraction();
 
     printf("packetstostream_bridge_affinity_test: all cases passed\n");
     return 0;

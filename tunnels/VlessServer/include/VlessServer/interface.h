@@ -13,7 +13,8 @@ bool vlessserverTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void vlessserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void vlessserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void vlessserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t vlessserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
+void           vlessserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void vlessserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void vlessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t vlessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);

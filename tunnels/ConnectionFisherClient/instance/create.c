@@ -32,6 +32,7 @@ tunnel_t *connectionfisherclientTunnelCreate(node_t *node)
 
     connectionfisherclient_tstate_t *ts = tunnelGetState(t);
 
+    t->required_input_downstream = kConnectionFisherHandshakeLength;
     t->onLineCleanup   = connectionfisherclientCleanup;
     t->onProtocolProgress = connectionfisherclientProgress;
     t->fnInitU         = &connectionfisherclientTunnelUpstreamInit;
@@ -49,5 +50,6 @@ tunnel_t *connectionfisherclientTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->separate_input_lines = true;
     return t;
 }

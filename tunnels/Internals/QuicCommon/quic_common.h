@@ -9,8 +9,8 @@ typedef struct quic_context quic_context_t;
  * payload ownership. A queued reversal can outlive the submitting pump. */
 typedef struct quic_output
 {
-    TunnelFlowRoutinePayload wire_payload;
-    TunnelFlowRoutinePayload application_payload;
+    TunnelPayloadSender wire_payload;
+    TunnelPayloadSender application_payload;
 } quic_output_t;
 
 typedef struct quic_worker

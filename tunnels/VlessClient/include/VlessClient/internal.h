@@ -19,4 +19,4 @@ void vlessclientTryCompleteTcp(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
 
 /* Shared implementation helpers; callbacks retain their directional admission. */
 bool    vlessclientSendInitialRequest(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls, sbuf_t *body);
-vless_header_result_t vlessclientReadResponse(vlessclient_lstate_t *ls);
+vless_header_result_t vlessclientReadResponse(vlessclient_lstate_t *ls, stream_input_t *stream);

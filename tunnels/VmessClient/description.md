@@ -235,7 +235,7 @@ metadata scratch plus the actual result-pool allocation charge.
 
 In `reasons`, `admission_refused` counts failures to start or rearm the
 first-payload timer. Wire data arriving before the request counts as
-`malformed_header`. The client reports a queue or record storage refusal as
+`malformed_header`. The client reports a record storage refusal as
 `retained_input`. On framed TCP, a transport close partway through a record
 aborts the stream and counts as `length_failure` for a partial length or
 `body_failure` once the length is complete. Each connection records its
@@ -357,15 +357,12 @@ if the target remains a hostname with local resolution disabled, the association
 Fixed TCP with packetaddr fails construction; dynamic TCP keeps ordinary encoding.
 This envelope is independent of Mux.Cool and XUDP and adds no carrier pooling.
 
-Each direction has inclusive retained-input bounds of 2 MiB logical bytes
-and 8 MiB charged allocation, including active popped buffers and
-incomplete fragments. These protect admission/storage; they are not a rate limiter
-or a total-process RSS limit. On delivery, the client compacts short
-fragments when useful before counting them against the local limit. Complete
-admitted records drain incrementally and in FIFO order even if delivery causes
-an advisory hold. A large UDP response can span several worker turns. The
-unread wire bytes stay within the same input budget and later reads follow
-them in order.
+The wire line holds incomplete headers and record bodies in order.
+A validated record length does not allocate storage for missing bytes.
+Large uploads and responses can span several worker turns. Queued and
+retained input share the line's data allowance in both directions.
+At transport EOF, complete records drain before the client checks for
+a truncated length or body.
 
 VmessServer retains its 64 KiB unauthenticated-input limit. A sufficiently large
 early plaintext burst can exceed that wire limit after framing while identification

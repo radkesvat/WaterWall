@@ -16,11 +16,11 @@ void vlessserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void vlessserverLinestateDestroy(vlessserver_lstate_t *ls);
 void vlessserverTunnelstateDestroy(vlessserver_tstate_t *ts);
 
-bool vlessserverDrainInput(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls);
+void vlessserverFinishInput(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls);
 void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf);
 void vlessserverOnSelectedEstablished(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls);
 void vlessserverFallbackTask(tunnel_t *t, line_t *l);
-bool vlessserverSendFallbackPayload(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls, sbuf_t *buf);
+void vlessserverSendFallbackPayload(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls);
 
 bool vlessserverStartFallback(tunnel_t *t, line_t *l);
 
@@ -29,5 +29,7 @@ vlessserver_auth_result_t vlessserverAuthenticateUuid(tunnel_t *t, line_t *l, vl
 void                      vlessserverRecordLineUser(line_t *l, vlessserver_lstate_t *ls);
 void                      vlessserverApplyDestinationContext(line_t *l, const address_context_t *target, bool udp);
 bool vlessserverStartUdpBranch(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls, const address_context_t *target);
-bool vlessserverHandleInitialRequest(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls);
-bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls);
+bool           vlessserverHandleInitialRequest(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls, input_t *input);
+input_result_t vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls, stream_input_t *stream,
+                                          bool finishing);
+void           vlessserverResumeInput(tunnel_t *t, line_t *client);

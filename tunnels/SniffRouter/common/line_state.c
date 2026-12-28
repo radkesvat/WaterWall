@@ -6,15 +6,15 @@ void sniffrouterLinestateInitialize(sniffrouter_lstate_t *ls)
     routerinputInit(&ls->input);
 }
 
-void sniffrouterLinestateDestroy(line_t *l, sniffrouter_lstate_t *ls)
+void sniffrouterLinestateDestroy(sniffrouter_lstate_t *ls)
 {
     wtimerDeleteAndClear(&ls->sniff_timer);
-    routerinputDestroy(&ls->input, l);
+    routerinputDestroy(&ls->input);
     lineZeroState(ls, sizeof(*ls));
 }
 
 void sniffrouterCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     discard reason;
-    sniffrouterLinestateDestroy(l, lineGetState(l, t));
+    sniffrouterLinestateDestroy(lineGetState(l, t));
 }

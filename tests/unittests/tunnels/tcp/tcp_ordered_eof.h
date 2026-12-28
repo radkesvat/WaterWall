@@ -109,14 +109,16 @@ static void queueReadEOF(tcp_progress_fixture_t *fixture)
         twfRequire(shutdown(fixture->peer, SHUT_WR) == 0, "peer shutdown failed");
 }
 
-static void pacedRead(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t pacedRead(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t                 *buf = inputTake(input);
     tcp_progress_fixture_t *f = progress_fixture;
     twfRequire(t == neighbor && line == f->line && sbufGetLength(buf) == 1 && f->greeting_bytes < 2 &&
                    sbufReadUI8(buf) == (uint8_t) ("AB"[f->greeting_bytes]),
                "paced receive lost or reordered a byte");
     ++f->greeting_bytes;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void runOptimisticRead(bool eof)
@@ -163,15 +165,16 @@ static void runOptimisticRead(bool eof)
 }
 
 #ifdef TCP_PAUSE_TEST_LISTENER
-static void acceptWaitingHandshake(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t acceptWaitingHandshake(tunnel_t *t, line_t *line, input_t *incoming)
 {
-    pacedRead(t, line, buf);
+    discard pacedRead(t, line, incoming);
     if (progress_fixture->greeting_bytes != 1)
-        return;
+        return kInputReady;
     // Completing a reverse handshake during replay replaces the input
     // hold with the wait for a peer. Reads stay paused throughout.
     lineSetWatchEOFWhilePaused(line, true);
     tunnelHoldPressure(t, line, true);
+    return kInputReady;
 }
 
 static void runLateEOFWatch(bool unread)
@@ -313,14 +316,16 @@ static void stagePressureSuffix(line_t *line)
         pressure.charge += queueWrite(line, "", &pressure.empty);
 }
 
-static void queueBeforePause(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t queueBeforePause(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(t == neighbor && line == progress_fixture->line, "wrong pressure batch");
     lineReuseBuffer(line, buf);
     sendBytes(line, "A");
     stagePressureSuffix(line);
     twfRequire(wioCheckWriteComplete(progress_fixture->io) && ! tunnelInputHeld(adapter, line, kWriteUpstream),
                "the first record entered before its reversal batch returned");
+    return kInputReady;
 }
 
 static void finishAfterRelease(tunnel_t *t, line_t *line)
@@ -657,11 +662,13 @@ static void runWriteWakeDeadline(void)
     progressTeardown(&f);
 }
 
-static void activityRead(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t activityRead(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(t == neighbor && sbufGetLength(buf) == 1 && sbufReadUI8(buf) == 'R',
                "read activity changed the inbound byte");
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void advanceActivityClock(tcp_progress_fixture_t *fixture)

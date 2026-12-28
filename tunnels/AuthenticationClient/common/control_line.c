@@ -66,6 +66,18 @@ void authenticationclientRetryControl(tunnel_t *t, line_t *line)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
     assert(line == ts->control_line);
+    authenticationclient_lstate_t *ls = lineGetState(line, t);
+    if (ls->request != NULL)
+    {
+        const tunnel_progress_t writer = tunnelWriteUpstream(t, line);
+        if (writer == kTunnelFlowStopped)
+        {
+            tunnelFailLine(t, line);
+            return;
+        }
+        if (writer == kTunnelFlowWaiting || ! authenticationclientWriteRequest(t, line, ls))
+            return;
+    }
     mutexLock(&ts->control_mutex);
     ts->write_paused = false;
     mutexUnlock(&ts->control_mutex);
@@ -130,8 +142,6 @@ void authenticationclientOpenControlLine(tunnel_t *t)
 
     line_t *line = lineCreateForTunnel(t, 0);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
-    authenticationclient_lstate_t *ls = lineGetState(line, t);
-    authenticationclientLinestateInitialize(ls, lineGetBufferPool(line));
 
     if (ts->verbose)
     {
@@ -181,7 +191,9 @@ void authenticationclientReleaseControlLine(tunnel_t *t, line_t *l, line_cleanup
     }
 
     authenticationclient_lstate_t *ls = lineGetState(l, t);
-    authenticationclientLinestateDestroy(ls);
+    if (ls->request != NULL)
+        lineReuseBuffer(l, ls->request);
+    lineZeroState(ls, sizeof(*ls));
     /* Stop and continuity errors disable retries. A new generation can
      * start only after every resource of the previous one has detached. */
     authenticationclientScheduleReconnect(t);

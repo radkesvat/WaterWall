@@ -19,26 +19,43 @@ void halfduplexserverRegisterService(tunnel_t *t, line_t *main)
 
 static void serviceChanged(halfduplexserver_lstate_t *ls);
 
-static sbuf_t *takeStartupTail(halfduplexserver_lstate_t *ls)
+/* Upload and service can have different owners. The service grants a
+ * turn only after Init, each write and consumer feedback have settled.
+ * Only the upload's protected turn may advance the live WW cursor. */
+static void submitUpload(tunnel_t *ingress, line_t *upload, halfduplexserver_lstate_t *ls)
 {
-    if (bufferqueueGetEntryCount(&ls->startup_pending) == 1)
-        return bufferqueuePopFront(&ls->startup_pending);
-    const size_t length = bufferqueueGetLength(&ls->startup_pending);
-    assert(length <= kTunnelPayloadHandoffBytes);
-    sbuf_t *tail = bufferpoolGetBestFit(ls->startup_pool, length, bufferpoolGetLargeBufferPadding(ls->startup_pool));
-    sbuf_t *entry;
-    while ((entry = bufferqueuePopFront(&ls->startup_pending)) != NULL)
+    if (ls->state != kCsUploadDirect)
+        return;
+    line_t   *main  = ls->main_line;
+    tunnel_t *owner = halfduplexserverOwner(ingress);
+    if (! tunnelDispatchAdmitCallback(main, owner))
+        return;
+    halfduplexserver_lstate_t *service = lineGetState(main, owner);
+    if (tunnelDeliveryPending(main, true))
     {
-        assert(! sbufIsSplice(entry));
-        sbufConcatNoCheck(tail, entry);
-        bufferpoolReuseBuffer(ls->startup_pool, entry);
+        const bool waiting = tunnelNotifyDelivery(owner, main, true, false);
+        discard    waiting; // Worker Stop owns this service if admission has closed.
+        return;
     }
-    return tail;
+    if (pairedWaitWritable(owner, main, true))
+        return;
+    stream_input_t *stream  = inputStream(tunnelInput(ingress, upload, true));
+    const size_t    initial = service->initial_bytes;
+    size_t          count   = MIN_SIZE(initial ? initial : streamAvailable(stream), kTunnelPayloadHandoffBytes);
+    sbuf_t         *piece   = streamTakeBytes(stream, count);
+    if (! piece)
+        return;
+    if (initial)
+        service->initial_bytes -= count;
+    if (tunnelSubmitPayload(owner, main, true, piece, NULL, NULL) == kTunnelPayloadRefused)
+    {
+        halfduplexserverCloseGroup(ingress, main, NULL, "service upload refused");
+        return;
+    }
+    const bool waiting = tunnelNotifyDelivery(owner, main, true, false);
+    discard    waiting;
 }
 
-/* The service owns preparation through Init, permission feedback and
- * the last startup write. A subsequent upload Finish can transfer this
- * same work to the service's independently timed drain. */
 static void replayStartup(void *userdata)
 {
     halfduplexserver_lstate_t *ls   = userdata;
@@ -72,7 +89,8 @@ static void replayStartup(void *userdata)
             discard    waiting;
             return;
         }
-        if (ls->startup_initial == NULL && bufferqueueGetEntryCount(&ls->startup_pending) == 0)
+        if (draining ? ! bufferqueueGetEntryCount(&ls->detached)
+                     : ! tunnelInputBytes(ls->upload_tunnel, ls->upload_line, true))
         {
             // Init may have submitted an upload still waiting at the
             // ingress. Its first retained delivery will wake this service.
@@ -80,7 +98,6 @@ static void replayStartup(void *userdata)
                 tunnelReceiverPayloadPending(ls->upload_tunnel, ls->upload_line, true))
                 return;
             ls->startup_active = false;
-            bufferbudgetAssertEmpty(&ls->startup_budget);
             if (draining)
                 halfduplexserverCloseGroup(t, main, NULL, NULL);
             else if (tunnelConsumerPaused(t, main, true))
@@ -101,18 +118,13 @@ static void replayStartup(void *userdata)
             return;
         }
 
-        sbuf_t *buf;
-        if (ls->startup_initial != NULL)
-            buf = tunnelTakeStreamPiece(main, &ls->startup_initial);
-        else if (draining || bufferqueueGetLength(&ls->startup_pending) > kTunnelPayloadHandoffBytes)
-            buf = tunnelPopStreamPiece(main, &ls->startup_pending);
-        else
+        if (! draining)
         {
-            buf = takeStartupTail(ls);
-            // Ready input can follow this tail directly. Keep the
-            // source hold until pressure from the tail settles.
-            ls->startup_active = false;
+            const bool waiting = tunnelRequestTurn(ls->upload_tunnel, ls->upload_line, true, false);
+            discard    waiting;
+            return;
         }
+        sbuf_t *buf = tunnelPopStreamPiece(main, &ls->detached);
         bytes += sbufGetLength(buf);
         if (tunnelSubmitPayload(t, main, true, buf, NULL, NULL) == kTunnelPayloadRefused)
         {
@@ -129,7 +141,7 @@ void halfduplexserverScheduleStartup(tunnel_t *t, line_t *main)
         wloopDeferPending(&ls->close_deferred))
         return;
     /* Quiescence can refuse or cancel this wake. The worker's service
-     * inventory still owns the line, both buffered inputs and its deadline. */
+     * inventory still owns the line, any detached pieces and its deadline. */
     discard wloopDefer(getCurrentWorkerLoop(), &ls->close_deferred, replayStartup, ls);
 }
 
@@ -154,6 +166,11 @@ static void serviceChanged(halfduplexserver_lstate_t *ls)
 void halfduplexserverProgress(tunnel_t *t, line_t *line)
 {
     halfduplexserver_lstate_t *ls = lineGetState(line, t);
+    if (tunnelNotified(t, line, true, kNotifyTurn))
+    {
+        submitUpload(t, line, ls);
+        return;
+    }
     if (tunnelNotified(t, line, false, kNotifyPressure))
     {
         // A secondary transport can belong to a different tunnel from

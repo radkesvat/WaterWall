@@ -129,8 +129,9 @@ static void settle(worker_t *worker, bool cancel)
         item.callback(worker, item.args[0], item.args[1], item.args[2]);
 }
 
-static void packetOutput(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t packetOutput(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     twfRequire(sbufGetLength(buf) == expected_output_length, "packet output changed length");
     twfRequire(buf == expected_output_buffer, "queued packet storage was replaced at delivery");
@@ -141,6 +142,7 @@ static void packetOutput(tunnel_t *t, line_t *line, sbuf_t *buf)
     expected_output_buffer = NULL;
     ++output_deliveries;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void requireEmpty(ctp_handoff_budget_t *budget)

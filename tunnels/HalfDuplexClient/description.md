@@ -206,16 +206,14 @@ It sends the download introduction first. After local delivery it checks
 both connections for rejection or pressure before sending the upload
 introduction with the same pair ID. No remote reply is required.
 
-The temporary upload FIFO holds input during child pressure or replay. It
-allows up to 2 MiB of logical bytes and 8 MiB of queue charge. While the
-download intro is blocked, the entire first queued upload still counts
-toward both limits. Later input waits behind the first upload.
+The main line retains the entire first upload until the download intro
+reaches its receiver. The line's data budget covers that upload, later
+queued deliveries and the associated metadata.
 The client keeps each queued upload until its transport is writable.
 Replay waits for delivery and pressure feedback between writes.
 The application resumes only after both children release pressure and older
 input has drained. The application’s current read hold controls the download
-source. Closing an edge removes its hold. Ready data skips the upload
-FIFO and queues on the receiving line. The client maps data, pressure and closure
+source. Closing an edge removes its hold. Ready data goes to the receiving line. The client maps data, pressure and closure
 between the borrowed main line and its owned children.
 
 Once both intros have been submitted, upload `Finish` retires only that
@@ -238,14 +236,13 @@ buffers. Received Finish is never reflected toward its sender.
 
 The first upstream delivery, including an empty delivery, triggers both 17-byte
 intros with the same 128-bit pair ID. The upload intro and the first body piece
-share an ordinary buffer. A large first input leaves the bounded FIFO
-in order, targeting 1 MiB per piece plus framing. The client
+share an ordinary buffer. A large first input travels in order
+in pieces of up to 1 MiB plus framing. The client
 reuses ordinary input with sufficient headroom. It copies a splice prefix
 and private-pipe body in order when framing an introduction. The download
 intro is ordinary. Later ready payloads retain their original representation.
-The temporary upload FIFO can retain splice wrappers without materializing
-them; its inclusive 2 MiB logical-byte and 8 MiB queue-charge limits do not cap
-every ready delivery. Allocated outputs retain onward padding.
+The input can retain a private pipe while the client waits for the
+download introduction. Allocated outputs retain onward padding.
 
 Both nodes advertise `kNodeFlagSupportsSplice`. The client requires 17 bytes of
 left padding for its upload intro; the server requires zero.

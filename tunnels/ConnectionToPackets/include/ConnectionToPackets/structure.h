@@ -193,20 +193,6 @@ enum
     kCtpDefaultMaxPendingBytes  = 256U * 1024U,
     kCtpMinMaxPendingBytes      = 1024U,
     kCtpMaxMaxPendingBytes      = 64U * 1024U * 1024U,
-    kCtpPendingQueueCapacity    = 8,
-
-    /*
-     * The byte limit alone does not bound memory. Every retained payload owns a
-     * whole sbuf from its pool class, so 262,144 one-byte callbacks satisfy a
-     * 256 KiB byte limit while retaining on the order of a gigabyte of pool
-     * storage plus deque entries. This caps the allocation count as well.
-     *
-     * Not a JSON setting: it exists to bound allocator overhead, not to express
-     * a deployment policy, and `max-pending-bytes` remains the tunable data
-     * limit. 1,024 entries is far above what a working flow queues and far below
-     * what an amplification attempt needs.
-     */
-    kCtpMaxPendingEntries = 1024U,
     kCtpDropLogIntervalMs = 5U * 1000U,
 
     /*
@@ -409,10 +395,6 @@ struct ctp_lstate_s
         struct udp_pcb *udp_pcb; /* protected by the owner engine */
     };
 
-    // Application bytes that could not be handed to lwIP yet: either the flow is
-    // still connecting or the send window is full.
-    buffer_queue_t pending_queue;
-
     ctp_flow_key_t flow_key;   /* published once at open, read under flows_lock */
     uint64_t       generation; /* published once at open, read under flows_lock */
 
@@ -473,13 +455,13 @@ bool ctpLoadSettings(ctp_tstate_t *ts, const cJSON *settings);
 
 void ctpTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void ctpTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void ctpTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t ctpTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void ctpTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void ctpTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void ctpTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void ctpTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void ctpTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void ctpTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
@@ -549,7 +531,7 @@ void ctpEstablishedTask(tunnel_t *t, line_t *l);
 void ctpResumeWriteTask(tunnel_t *t, line_t *l);
 
 /*
- * What one attempt at handing the pending queue to lwIP achieved.
+ * Result of an attempt to copy WW input into lwIP.
  *
  * `ERR_MEM` is transient - lwIP is out of segments or pool memory and will have
  * room again - while anything else means this pcb can never accept these bytes.
@@ -632,10 +614,10 @@ void  ctpTcpErrorCallback(void *arg, err_t err);
 // ---------------------------------------------------------------------------
 
 /*
- * Takes over `ls`'s pcb and whatever is left in its pending queue so the bytes
+ * Takes over the PCB and any unread WW input so the bytes
  * this node already accepted still reach the peer after the line is gone.
  *
- * Called under the owner engine from the graceful-close path, with the queue
+ * Called under the owner engine from Finish, with WW input
  * already flushed as far as the send window allowed. The tri-state result says
  * whether no drain was needed, ownership transferred, or resource refusal
  * requires the caller to reset the flow.

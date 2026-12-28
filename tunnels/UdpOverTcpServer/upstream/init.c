@@ -5,7 +5,7 @@
 void udpovertcpserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (lineSelectInputTransport(t, l, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, l);
@@ -13,7 +13,7 @@ void udpovertcpserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     }
 
     udpovertcpserver_lstate_t *ls = lineGetState(l, t);
-    udpovertcpserverLinestateInitialize(ls, lineGetBufferPool(l), tunnelGetChain(t)->supports_splice);
+    *ls                           = (udpovertcpserver_lstate_t) {0};
 
     addresscontextSetOnlyProtocol(destination, IP_PROTO_UDP);
     tunnelNextUpstreamInit(t, l);

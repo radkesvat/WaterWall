@@ -299,7 +299,14 @@ tunnel_t *speedtestclientTunnelCreate(node_t *node)
     state->completed_streams = 0;
     state->failed_streams    = 0;
 
-    const bool udp              = state->mode == kSpeedTestClientModeUdp;
+    const bool udp = state->mode == kSpeedTestClientModeUdp;
+    if (! udp)
+    {
+        const size_t report = kSpeedTestClientFrameHeaderSize + kSpeedTestClientReportSize;
+        const size_t verify =
+            state->download && state->verify_payload ? min(state->payload_size, (uint32_t) kSpeedTestVerifyChunk) : 0;
+        t->required_input_downstream = max(report, verify);
+    }
     node->layer_group_next_node = udp ? kNodeLayer4Datagram : kNodeLayer4Stream;
     return t;
 }

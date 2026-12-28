@@ -193,8 +193,9 @@ static atomic_uint *nextSequence(flow_fixture_t *fixture)
 static void    sendInbound(flow_fixture_t *fixture, wid_t wid, sbuf_t *buf);
 static sbuf_t *bufferFromCapture(line_t *line, const captured_packet_t *packet);
 
-static void sinkPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t sinkPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t      *buf  = inputTake(input);
     flow_sink_t *sink = tunnelGetState(t);
     twfRequire(sink->count < kFlowPacketCapacity, "Ping6 flow sink capacity exceeded");
     twfRequire(sbufGetLength(buf) <= kFlowPacketBytes, "Ping6 flow sink packet is too large");
@@ -223,6 +224,7 @@ static void sinkPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         lineReleaseUnregistered(l);
     }
+    return kInputReady;
 }
 
 static tunnel_t *createSink(flow_fixture_t *fixture, char event)

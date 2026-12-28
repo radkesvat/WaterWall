@@ -36,10 +36,8 @@ void testerclientStartLine(tunnel_t *t, line_t *l)
     assert(lineIsOnCurrentWorker(l));
     assert(ts->packet_mode == tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l));
     // A peer head can initialize this packet line first through a Bridge.
-    if (! ts->packet_mode || ls->read_stream.pool == NULL)
-    {
-        testerclientLinestateInitialize(ls, lineGetBufferPool(l));
-    }
+    if (! ts->packet_mode)
+        testerclientLinestateInitialize(ls);
     ls->flow_id           = (uint8_t) wid;
     slot->line            = l;
     slot->completed       = false;

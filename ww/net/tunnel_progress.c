@@ -18,15 +18,28 @@ bool tunnelDispatchCanStartBatch(const line_t *line)
            lineRunnableEventCount(line) == 0;
 }
 
+static buffer_budget_cost_t drainableCost(const line_direction_t *dir)
+{
+    return (buffer_budget_cost_t) {.bytes  = dir->queued.bytes + dir->drainable.bytes,
+                                   .charge = dir->queued.charge + dir->drainable.charge};
+}
+
+buffer_budget_cost_t lineDrainableCost(const line_t *line, bool upstream)
+{
+    discard dispatchWorker(line);
+    return drainableCost(&line->directions[upstream]);
+}
+
 /* Only count what this direction can release. Neither traffic in the other
  * direction nor another line sharing the budget can wake this producer. */
 bool dispatchProducerHeld(const line_direction_t *dir, bool resuming)
 {
-    if (! dir->payloads)
+    if (! dir->payloads && ! dir->drainable.charge)
         return false;
     buffer_budget_cost_t limits = dir->budget->limits;
     limits.charge               = min(dir->ceiling, limits.charge);
-    return resuming ? ! bufferbudgetAtLowWater(dir->queued, limits) : bufferbudgetAtHighWater(dir->queued, limits);
+    const buffer_budget_cost_t backlog = drainableCost(dir);
+    return resuming ? ! bufferbudgetAtLowWater(backlog, limits) : bufferbudgetAtHighWater(backlog, limits);
 }
 
 bool tunnelProducerShouldYield(const line_t *line, bool upstream)
@@ -164,13 +177,21 @@ static bool releaseReady(line_t *line, line_slot_extra_t *extra, bool up)
 {
     const tunnel_input_t *input = &extra->input[up];
     // The startup replay gate alone cannot delay release of an empty input.
-    return input->release_pending && ! input->payloads && ! input->capacity && ! (input->gates & kInputHold) &&
-           ! (up && extra->hold_uploads) && dispatchMayRun(line, extra->target, true);
+    return input->release_pending && ! input->payloads && ! input->capacity &&
+           ! (input->gates & (kInputHold | kInputCallback)) && ! (up && extra->hold_uploads) &&
+           dispatchMayRun(line, extra->target, true);
+}
+
+static bool resumeReady(line_t *line, line_slot_extra_t *extra, bool up)
+{
+    const tunnel_input_t *input = &extra->input[up];
+    return input->resume_input && ! input->discard_payloads && (input->gates & kInputCallback) &&
+           lineCanStartWork(line, extra->target);
 }
 
 static bool interested(const tunnel_input_t *input)
 {
-    return input->notify_resume || input->release_pending || input->notify;
+    return input->notify_resume || input->resume_input || input->release_pending || input->notify;
 }
 
 static line_slot_extra_t *firstReady(line_t *line)
@@ -180,7 +201,8 @@ static line_slot_extra_t *firstReady(line_t *line)
     {
         line_slot_extra_t *extra = list_entry(node, line_slot_extra_t, progress);
         for (unsigned up = 0; up < 2; ++up)
-            if (releaseReady(line, extra, up) || retryReady(line, extra, up) || readyNotifications(line, extra, up))
+            if (releaseReady(line, extra, up) || retryReady(line, extra, up) || resumeReady(line, extra, up) ||
+                readyNotifications(line, extra, up))
                 return extra;
     }
     return NULL;
@@ -351,7 +373,18 @@ static void runProgress(void *userdata)
             dispatchReleaseInput(t, line, up);
             return;
         }
-        if (retryReady(line, extra, up))
+        // A pending writer still owns the handoff. Let its ready hook
+        // join an input wake from this batch before reopening the cursor.
+        // Otherwise the first resume can only see Waiting and block again.
+        const bool retry = retryReady(line, extra, up);
+        if (resumeReady(line, extra, up) && ! (retry && input->writer))
+        {
+            input->resume_input = false;
+            dispatchRefreshProgress(line, extra);
+            dispatchResumeInput(frame, up);
+            return;
+        }
+        if (retry)
         {
             input->notify_resume = false;
             dispatchRefreshProgress(line, extra);
@@ -392,6 +425,8 @@ void dispatchRevokeSlot(line_t *line, line_slot_extra_t *extra, progress_revocat
     for (unsigned up = 0; up < 2; ++up)
     {
         tunnel_input_t *input = &extra->input[up];
+        if (mode != kRevokeDrains)
+            input->resume_input = false;
         if (mode == kRevokeOrdinary)
         {
             input->notify_resume &= input->retry_drain;

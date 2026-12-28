@@ -19,19 +19,21 @@ static void holdOnFeedback(tunnel_t *t, line_t *line)
     tunnelHoldUpstreamInput(t, line);
 }
 
-static void watchReplay(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t watchReplay(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (sbufGetRawPtr(buf)[0] == '!')
     {
         lineReuseBuffer(line, buf);
         parkDuringCall(t, line);
-        return;
+        return kInputReady;
     }
     if (consume(line, buf) == 'a' && reblock_in_replay)
     {
         tunnelUpstreamPayload(t, line, payload(line, 'd'));
         tunnelDownstreamEst(t, line);
     }
+    return kInputReady;
 }
 
 static void observeReplay(tunnel_t *t, line_t *line)
@@ -444,8 +446,9 @@ static void caseBlockedGrant(void)
     path[kC]->fnPayloadD = payloadDown;
 }
 
-static void receiveBlockedDatagram(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t receiveBlockedDatagram(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t                  *buf = inputTake(input);
     discard                  t;
     const routing_context_t *flow  = lineGetRoutingContext(line);
     const unsigned           index = events.len < 2 ? 1 : 0;
@@ -455,6 +458,7 @@ static void receiveBlockedDatagram(tunnel_t *t, line_t *line, sbuf_t *buf)
                "a parked datagram changed line, name, ports, empty body or FIFO position");
     twfRecord(&events, (char) ('a' + index * 2 + sbufGetLength(buf)));
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void caseBlockedDatagrams(void)

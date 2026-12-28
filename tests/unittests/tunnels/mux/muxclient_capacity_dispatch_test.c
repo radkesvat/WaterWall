@@ -492,8 +492,9 @@ static uint8_t dispatchByte(mux_cid_t cid)
     return (uint8_t) ((cid * 33U + 7U) & 0xFFU);
 }
 
-static void quietChildPayload(tunnel_t *prev, line_t *child_l, sbuf_t *buf)
+static input_result_t quietChildPayload(tunnel_t *prev, line_t *child_l, input_t *input)
 {
+    sbuf_t                       *buf = inputTake(input);
     discard                       prev;
     muxclient_capacity_fixture_t *fixture  = g_client_fixture;
     muxclient_lstate_t           *child_ls = lineGetState(child_l, fixture->mux);
@@ -502,6 +503,7 @@ static void quietChildPayload(tunnel_t *prev, line_t *child_l, sbuf_t *buf)
                "production hash dispatch delivered Data to the wrong CID");
     ++fixture->quiet_data;
     lineReuseBuffer(child_l, buf);
+    return kInputReady;
 }
 
 static void quietChildFinish(tunnel_t *prev, line_t *child_l)
@@ -512,11 +514,13 @@ static void quietChildFinish(tunnel_t *prev, line_t *child_l)
     ++g_client_fixture->quiet_finishes;
 }
 
-static void quietParentPayload(tunnel_t *next, line_t *parent_l, sbuf_t *buf)
+static input_result_t quietParentPayload(tunnel_t *next, line_t *parent_l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard next;
     ++g_client_fixture->quiet_parent_payloads;
     lineReuseBuffer(parent_l, buf);
+    return kInputReady;
 }
 
 static void quietParentFinish(tunnel_t *next, line_t *parent_l)
@@ -606,10 +610,12 @@ static void caseProductionHashDispatchAtScale(void)
 static line_t *g_shutdown_other_parent;
 static bool    g_shutdown_other_finished;
 
-static void closeFromEndpoint(tunnel_t *t, line_t *line, sbuf_t *marker)
+static input_result_t closeFromEndpoint(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *marker = inputTake(input);
     lineReuseBuffer(line, marker);
     tunnelCloseFrom(t, line);
+    return kInputReady;
 }
 
 static void shutdownSourceFinish(tunnel_t *t, line_t *child_l)
@@ -815,7 +821,8 @@ static void caseWorkerDrainIsLocal(uint8_t flow_control)
         {
             tunnel_t           *mux = muxes[instance];
             muxclient_tstate_t *ts  = states[instance];
-            parents[instance][wid]     = twfObservedLine(mux);
+            parents[instance][wid]  = twfObservedLine(mux);
+            addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(parents[instance][wid]), IP_PROTO_TCP);
             muxclient_lstate_t *parent = lineGetState(parents[instance][wid], mux);
             muxclientLinestateInitialize(mux, parent, parents[instance][wid], false, 0);
             muxclientRegisterParent(ts, parent);

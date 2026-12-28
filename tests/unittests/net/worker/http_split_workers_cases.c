@@ -62,8 +62,9 @@ static void serviceResume(tunnel_t *t, line_t *line)
     if (tunnelProduceDownstream(t, line) == kTunnelFlowProceed)
         atomicAddExplicit(&hw.resumes, 1, memory_order_release);
 }
-static void serviceBody(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t serviceBody(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (atomicLoadRelaxed(&hw.bytes) == 0)
     {
         require(tunnelConsumerPaused(t, line, false) && tunnelProduceDownstream(t, line) == kTunnelFlowWaiting,
@@ -77,6 +78,7 @@ static void serviceBody(tunnel_t *t, line_t *line, sbuf_t *buf)
         require(sbufGetRawPtr(buf)[i] == 'X', "HTTP worker transfer changed a body byte");
     lineReuseBuffer(line, buf);
     atomicAddExplicit(&hw.bytes, (unsigned) length, memory_order_release);
+    return kInputReady;
 }
 static void serviceFinish(tunnel_t *t, line_t *line)
 {
@@ -92,8 +94,9 @@ static void ownerEst(tunnel_t *t, line_t *line)
             "split Est did not reach the download owner");
     atomicAddExplicit(&hw.ready, 1, memory_order_release);
 }
-static void ownerPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t ownerPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t      *buf    = inputTake(input);
     const size_t length = sbufGetLength(buf);
     require(t == hw.owner && currentThreadOwnsWorker(hw.download) && line == hw.halves[hw.download] &&
                 length < sizeof(hw.response) - hw.response_length,
@@ -101,6 +104,7 @@ static void ownerPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     memoryCopy(hw.response + hw.response_length, sbufGetRawPtr(buf), length);
     hw.response_length += length;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 static void ownerFinish(tunnel_t *t, line_t *line)
 {

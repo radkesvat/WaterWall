@@ -1,6 +1,5 @@
 /* CTest: waterwall.authenticationserver_responses_unit
  * Real request parsing and response FIFO; bounded charge, reentry and terminal ownership. */
-#include "../../../../tunnels/Internals/AuthenticationCommon/stream.h"
 #include "AuthenticationServer/api.h"
 #include "AuthenticationServer/structure.h"
 #include "fixtures/controlled_clock.h"
@@ -187,8 +186,9 @@ static void finished(tunnel_t *t, line_t *l)
     discard l;
 }
 
-static void output(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t output(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     discard t;
     ++depth;
     maximum_depth = max(maximum_depth, depth);
@@ -225,6 +225,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
         tunnelCloseFrom(t, l);
     }
     --depth;
+    return kInputReady;
 }
 
 static authenticationserver_lstate_t *setupPath(tunnel_t *middle)
@@ -240,6 +241,9 @@ static authenticationserver_lstate_t *setupPath(tunnel_t *middle)
     twfRequire(server != NULL && owner != NULL, "tunnel construction failed");
     owner->fnPayloadD  = output;
     owner->fnFinishD   = finished;
+    server->required_input_upstream =
+        kAuthenticationServerMaxMessagePayload + kAuthenticationServerRequestEnvelopeHeaderSize;
+    server->fnFinishU          = authenticationserverTunnelUpstreamFinish;
     server->fnPayloadU = authenticationserverTunnelUpstreamPayload;
     server->onRetryDownstream = authenticationserverResponseWritable;
     server->onProtocolProgress = authenticationserverProgress;
@@ -328,7 +332,7 @@ static void testPreauthBounds(void)
 {
     for (unsigned split = 0; split <= 68; ++split)
     {
-        authenticationserver_lstate_t *ls         = setup();
+        setup();
         uint8_t                        header[68] = {0};
         uint32_t                       size       = htonl(64U + 16385U);
         memoryCopy(header, &size, 4);
@@ -342,14 +346,14 @@ static void testPreauthBounds(void)
             memoryCopy(sbufGetMutablePtr(b), header + (part == 0 ? 0 : split), n);
             submitInput(b);
             if (part == 0 && split < 68)
-                twfRequire(lineIsAlive(line) && bufferstreamGetCharge(&ls->read_stream) <= 128U * 1024U,
+                twfRequire(lineIsAlive(line) && lineInputCost(line, true).charge <= 128U * 1024U,
                            "unvalidated prefix retained oversized carrier allocation");
         }
         twfRequire(! lineIsAlive(line) && closes == 1 && callbacks == 0,
                    "oversized preauth declaration was not rejected at the token boundary");
         teardown();
     }
-    authenticationserver_lstate_t *ls         = setup();
+    setup();
     uint8_t                        header[68] = {0};
     uint32_t                       size       = htonl(64U + 16384U);
     memoryCopy(header, &size, 4);
@@ -359,8 +363,8 @@ static void testPreauthBounds(void)
         sbufSetLength(b, 1);
         *sbufGetMutablePtr(b) = header[i];
         submitInput(b);
-        twfRequire(lineIsAlive(line) && bufferstreamGetCharge(&ls->read_stream) <= 128U * 1024U &&
-                       bufferstreamGetEntryCount(&ls->read_stream) <= 64,
+        twfRequire(lineIsAlive(line) && lineInputCost(line, true).charge <= 128U * 1024U &&
+                       tunnelInputBytes(server, line, true) == i + 1U,
                    "tiny unauthenticated fragments exceeded retained bounds");
     }
     teardown();
@@ -658,11 +662,12 @@ static void testBlockedOutput(void)
     teardown();
 }
 
-static void blockAfterFirstChunk(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t blockAfterFirstChunk(tunnel_t *t, line_t *l, input_t *input)
 {
-    output(t, l, buf);
+    discard output(t, l, input);
     if (callbacks == 1)
         tunnelHoldDownstreamInput(t, l);
+    return kInputReady;
 }
 
 static void testBlockedResponseSuffix(bool pause)
@@ -734,20 +739,24 @@ static void testMaximumAndReentry(bool paused, bool finish)
     teardown();
 }
 
-static void closeBehindEst(tunnel_t *t, line_t *l, sbuf_t *trigger)
+static input_result_t closeBehindEst(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(l, trigger);
     /* Pending pressure is withdrawn on seal. Est remains ordered. */
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
         tunnelPrevDownstreamEst(t, l);
     tunnelCloseFrom(t, l);
+    return kInputReady;
 }
 
-static void closeEndpointDuringResponse(tunnel_t *transport, line_t *l, sbuf_t *buf)
+static input_result_t closeEndpointDuringResponse(tunnel_t *transport, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(l == line && ++callbacks == 1, "transport received output after closing the endpoint");
     lineReuseBuffer(l, buf);
     tunnelUpstreamPayload(transport, l, bufferpoolGetSmallBuffer(lineGetBufferPool(l)));
+    return kInputReady;
 }
 
 static void testEndpointRetiresBeforeOwnerFinish(void)

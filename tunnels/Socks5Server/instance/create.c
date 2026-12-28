@@ -221,6 +221,7 @@ tunnel_t *socks5serverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->required_input_upstream = ts->no_auth ? 3 + kSocksAddressMaxEncoded : kSocks5MaxControlPrefix;
     if (ts->allow_udp)
     {
         ts->workers_count       = getWorkersCount();

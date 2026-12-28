@@ -32,8 +32,9 @@ static void settleInput(void *context, bool delivered)
     trace->delivered = delivered;
 }
 
-static void acceptInput(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t acceptInput(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(admission.marker && admission.commits == 1 && admission.settlements == 0,
                "receiver ran before admission or after cancellation");
     ++admission.entries;
@@ -47,6 +48,7 @@ static void acceptInput(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
     if (admission.close)
         closeHere(t, l);
+    return kInputReady;
 }
 
 static tunnel_payload_result_t checkedInput(tunnel_t *sender, line_t *l, bool up, sbuf_t *buf)

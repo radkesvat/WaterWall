@@ -61,11 +61,13 @@ static void unrelatedInit(tunnel_t *t, line_t *l)
     discard l;
 }
 
-static void unrelatedUpload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t unrelatedUpload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     ++other_uploads;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void fullQueue(void)

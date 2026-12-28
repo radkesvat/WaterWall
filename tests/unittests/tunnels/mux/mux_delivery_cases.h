@@ -32,8 +32,9 @@ static tunnel_payload_delivery_t pqGrant(pq_grant_t *grant)
 }
 
 static size_t pqSiblingBytes, pqAdmittedBytes;
-static void   pqAdmissionSink(tunnel_t *receiver, line_t *line, sbuf_t *buf)
+static input_result_t pqAdmissionSink(tunnel_t *receiver, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard receiver;
     if (line == pqFixture->child_l)
     {
@@ -51,6 +52,7 @@ static void   pqAdmissionSink(tunnel_t *receiver, line_t *line, sbuf_t *buf)
         ++pqSiblingBytes;
     }
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 /* Use repeatable transport notifications for the shared control reserve.
@@ -100,7 +102,8 @@ static void caseArrivalBudget(bool node_budget, bool child_limit, bool parent_li
     line_t      *sibling           = pqSibling(&f, parent, 101);
     const size_t cost              = decodedCost(f.env.pool, 1);
     const size_t medium            = decodedCost(f.env.pool, 4097);
-    const size_t target            = cost + medium;
+    const size_t target            = cost + splitCost(f.env.pool, 4097);
+    const size_t sibling_cost      = splitCost(f.env.pool, 1);
     const size_t aggregate         = target + 2 * medium;
     setReceiveLimits(parent, &ts->limits, ts->limits.child_buffer_limit, (uint32_t) (aggregate - parent_limit));
     if (node_budget)
@@ -142,8 +145,8 @@ static void caseArrivalBudget(bool node_budget, bool child_limit, bool parent_li
     pqReceiveBytes(&f, input, (uint32_t) count);
     twfRequire(f.child_l->aborting == fail && ! grant.commits && ! grant.settlements &&
                    frameCost(f.child_l).charge == (fail ? cost : target) && frameCost(older).charge == 2 * medium &&
-                   frameCost(sibling).charge == (fail ? cost : 0) &&
-                   bufferbudgetGetUsage(budget).charge == (fail ? 2 * medium + 2 * cost : aggregate),
+                   frameCost(sibling).charge == (fail ? sibling_cost : 0) &&
+                   bufferbudgetGetUsage(budget).charge == (fail ? 2 * medium + cost + sibling_cost : aggregate),
                "refusal charged a prefix, dropped existing grants early or displaced a sibling");
     wloopLeaveOperation(f.env.loop);
     muxTestSettle();
@@ -264,7 +267,7 @@ static void caseUnlimitedAndTiny(bool tiny)
     pq_state_t  *parent         = child->parent;
     child->open_frame_submitted = true;
     const uint32_t length       = tiny ? 1 : 256U * 1024U;
-    const size_t   cost         = decodedCost(f.env.pool, length);
+    const size_t   cost         = splitCost(f.env.pool, length);
     setReceiveLimits(parent, &ts->limits, (uint32_t) (2 * cost - 1), 0);
     frameBlock(&f, f.child_l);
     line_t *sibling = pqSibling(&f, parent, 100);
@@ -307,7 +310,7 @@ static void casePeerCloseBatch(bool lose_parent)
     off         = appendInputFrame(input, off, 100, kMuxFlagData, 17, 0x52);
     pqReceiveBytes(&f, input, (uint32_t) off);
     muxTestSettle();
-    const size_t   cost     = decodedCost(f.env.pool, 11);
+    const size_t   cost     = splitCost(f.env.pool, 11);
     const uint64_t deadline = f.child_l->close_deadline_ms;
     twfRequire(deadline && ! lineTunnelIsAttached(f.child_l, f.mux) &&
                    ! muxFindChildByConnectionId(parent, kTestChildCid) && lineIsAlive(sibling) &&
@@ -336,14 +339,16 @@ static void casePeerCloseBatch(bool lose_parent)
 }
 
 static unsigned pqLargeRecords;
-static void     pqObserveLargeRecord(tunnel_t *receiver, line_t *line, sbuf_t *buf)
+static input_result_t pqObserveLargeRecord(tunnel_t *receiver, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard receiver;
     twfRequire(sbufGetLength(buf) == kMuxMaxDataFrameLength && sbufGetRawPtr(buf)[0] == pqLargeRecords &&
                    sbufGetRawPtr(buf)[kMuxMaxDataFrameLength - 1] == pqLargeRecords,
                "detachment changed a retained 1 MiB record");
     ++pqLargeRecords;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void caseDetachedFinishOnly(void)
@@ -555,8 +560,9 @@ static void releaseAfterWirePause(tunnel_t *receiver, line_t *line)
     tunnelReleaseInput(pqSource(f), f->child_l, kReceiveUp);
 }
 
-static void holdDuringWireDecision(tunnel_t *receiver, line_t *line, sbuf_t *buf)
+static input_result_t holdDuringWireDecision(tunnel_t *receiver, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(sbufGetLength(buf) == 1 && *sbufGetRawPtr(buf) == 0x31, "wrong threshold handoff");
     lineReuseBuffer(line, buf);
     // The threshold decision precedes this release. The advisory hold
@@ -564,6 +570,7 @@ static void holdDuringWireDecision(tunnel_t *receiver, line_t *line, sbuf_t *buf
     receiver->onProtocolProgress = releaseAfterWirePause;
     twfRequire(tunnelRequestTurn(receiver, line, kReceiveUp, false), "could not schedule receiver release");
     tunnelHoldPressure(receiver, line, kReceiveUp);
+    return kInputReady;
 }
 
 static void caseReleaseAfterWirePause(void)
@@ -647,8 +654,89 @@ static void casePauseDuringCarrierHandoff(void)
     fixtureTeardown(&f);
 }
 
+static unsigned       pqHeaderCompletions;
+static input_result_t pqReadSplitHeader(tunnel_t *receiver, line_t *line, input_t *input)
+{
+    discard receiver;
+    twfRequire(line == pqFixture->child_l, "misdirected child header");
+    stream_input_t *stream = inputStream(input);
+    twfRequire(stream && ! inputIsRetry(input), "queued child was not a fresh stream delivery");
+    const size_t count = streamAvailable(stream);
+    twfRequire(count == 1 || count == 2, "wrong decoded stream length");
+    const uint8_t *header = streamPeek(stream, count);
+    twfRequire(header && header[0] == 0x41, "lost the first header byte");
+    if (count == 2)
+    {
+        twfRequire(header[1] == 0x42, "wrong second header byte");
+        streamConsume(stream, 2);
+        ++pqHeaderCompletions;
+    }
+    return kInputReady;
+}
+
+static void caseRetainedChildHeader(uint32_t threshold, bool detach)
+{
+    twfSetCase("a split header costs receive capacity without stopping the remaining child bytes");
+    pq_fixture_t f;
+    pqSetup(&f);
+    pqBudgetFixtureParent(&f, 1);
+    pq_tstate_t *settings                          = tunnelGetState(f.mux);
+    settings->limits.child_buffer_resume_threshold = threshold;
+    pq_state_t *child                              = lineGetState(f.child_l, f.mux);
+    child->open_frame_submitted                    = true;
+    pq_state_t *parent                             = child->parent;
+    if (kReceiveUp)
+        f.next->fnPayloadU = pqReadSplitHeader;
+    else
+        f.prev->fnPayloadD = pqReadSplitHeader;
+    pqHeaderCompletions = 0;
+    uint8_t frame[kMuxFrameLength + 1];
+    appendInputFrame(frame, 0, kTestChildCid, kMuxFlagData, 1, 0x41);
+    pqReceiveBytes(&f, frame, sizeof(frame));
+    muxTestSettle();
+    const buffer_budget_cost_t retained = lineInputCost(f.child_l, kReceiveUp);
+    twfRequire(retained.bytes == 1 && retained.charge > tunnelInputSegmentSize() &&
+                   muxChildQueueUsage(parent->parent_state).charge == retained.charge && ! frameQueued(f.child_l) &&
+                   ! frameCost(f.child_l).bytes && ! child->flow_paused_sent && ! pqDeliveries && ! pqHeaderCompletions,
+               "a delivered prefix stopped its peer or escaped the hard receive charge");
+
+    if (detach)
+        frameBlock(&f, f.child_l);
+    frame[kMuxFrameLength] = 0x42;
+    pqReceiveBytes(&f, frame, sizeof(frame));
+    muxTestSettle();
+    if (detach)
+    {
+        const size_t combined = retained.charge + frameCost(f.child_l).charge;
+        twfRequire(frameQueued(f.child_l) == 1 && lineInputCost(f.child_l, kReceiveUp).charge == combined,
+                   "queued and retained input were not both charged");
+        pqLoseFixtureParent(&f, f.parent_l);
+        muxTestSettle();
+        const mux_reactive_worker_t *worker = &settings->worker_states[0].reactive;
+        twfRequire(! lineIsAlive(f.parent_l) && lineIsAlive(f.child_l) && worker->blocked_count == 1 &&
+                       worker->blocked_charge == combined &&
+                       atomicLoadU64Relaxed(&settings->memory_budget.used) == combined,
+                   "detachment dropped the prefix charge or lost its pending suffix");
+        frameUnblock(&f, f.child_l);
+        muxTestSettle();
+        twfRequire(! lineIsAlive(f.child_l) && ! f.child_l->aborting && ! worker->blocked_count &&
+                       ! worker->blocked_charge && ! atomicLoadU64Relaxed(&settings->memory_budget.used),
+                   "detached delivery leaked the retained prefix or failed ordered Finish");
+    }
+    else
+        twfRequire(! pqDeliveries && ! child->flow_paused_sent && ! muxChildQueueUsage(parent->parent_state).charge,
+                   "wire flow or accounting changed after completing a split header");
+    twfRequire(pqHeaderCompletions == 1 && ! lineInputCost(f.child_l, kReceiveUp).charge,
+               "replay repeated the header or retained its allocation");
+    fixtureTeardown(&f);
+}
+
 static void runDeliveryCases(void)
 {
+    caseRetainedChildHeader(1, false);
+    caseRetainedChildHeader(0, false);
+    caseRetainedChildHeader(1, true);
+    caseRetainedChildHeader(0, true);
     caseChildControlLimit(false);
     caseChildControlLimit(true);
     caseDetachedFinishOnly();

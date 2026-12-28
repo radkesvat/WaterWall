@@ -51,9 +51,7 @@ static struct
 } erased_spans[4];
 static unsigned erased_count;
 
-void __real_memoryFree(void *pointer);
-void __wrap_memoryFree(void *pointer);
-void __wrap_memoryFree(void *pointer)
+static void observeErasure(void *pointer)
 {
     for (size_t i = 0; i < ARRAY_SIZE(erased_spans); ++i)
         if (pointer != NULL && pointer == erased_spans[i].pointer)
@@ -64,7 +62,22 @@ void __wrap_memoryFree(void *pointer)
             erased_spans[i].pointer = NULL;
             ++erased_count;
         }
+}
+
+void __real_memoryFree(void *pointer);
+void __wrap_memoryFree(void *pointer);
+void __wrap_memoryFree(void *pointer)
+{
+    observeErasure(pointer);
     __real_memoryFree(pointer);
+}
+
+void __real_bufferpoolReuseBuffer(buffer_pool_t *pool, sbuf_t *buffer);
+void __wrap_bufferpoolReuseBuffer(buffer_pool_t *pool, sbuf_t *buffer);
+void __wrap_bufferpoolReuseBuffer(buffer_pool_t *pool, sbuf_t *buffer)
+{
+    observeErasure(buffer);
+    __real_bufferpoolReuseBuffer(pool, buffer);
 }
 
 static void watchErasure(void *pointer, size_t offset, size_t size)
@@ -267,8 +280,9 @@ static void closeOnRetry(tunnel_t *t, line_t *l)
     require(tunnelProduceUpstream(t, l) == kTunnelFlowProceed, "retry before pressure cleared");
     sourceCloseLine(l);
 }
-static void onOutput(tunnel_t *t, line_t *l, sbuf_t *buffer)
+static input_result_t onOutput(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buffer = inputTake(input);
     discard t;
     size_t  n = sbufGetLength(buffer);
     require(n <= sizeof(captured) - captured_size, "output capture limit");
@@ -288,6 +302,7 @@ static void onOutput(tunnel_t *t, line_t *l, sbuf_t *buffer)
         for (unsigned i = 0; i < fragments && lineIsAlive(l); ++i)
             sendBytes(&byte, 1);
     }
+    return kInputReady;
 }
 
 static void pump(void)
@@ -415,7 +430,7 @@ static void sendRequest(const char *json)
 
 static void settle(unsigned expected)
 {
-    for (unsigned i = 0; i < 100 && lineIsAlive(line) && (state()->requests || state()->input_head); ++i)
+    for (unsigned i = 0; i < 100 && lineIsAlive(line) && (state()->requests || state()->input_fragments); ++i)
         pump();
     require(calls == expected, "dispatch count");
 }
@@ -522,8 +537,8 @@ static void receivedAllocation(void)
             secondLine();
         lines[i] = line;
         sendBytes(maximum_header, sizeof(maximum_header));
-        require(lineIsAlive(line) && state()->frame_size == 1024 * 1024 && state()->frame_capacity == 0 &&
-                    state()->frame == NULL,
+        require(lineIsAlive(line) && state()->frame_size == 1024 * 1024 && ! state()->frame_used &&
+                    ! tunnelInputHasItem(api, line, true) && ! state()->input_charge,
                 "declared frame size allocated unread bytes");
     }
     size_t              bytes, jobs;
@@ -594,7 +609,8 @@ static void incompletePressure(void)
         cJSON_Delete(json);
         sendAsProducer(bytes, size);
         settle(1);
-        require(lineIsAlive(line) && state()->input_bytes == 0 && state()->frame_capacity == 0,
+        require(lineIsAlive(line) && state()->input_bytes == 0 && ! state()->input_charge &&
+                    ! lineInputCost(line, true).charge,
                 "permitted maximum request failed through flow control");
         closeLine();
     }
@@ -610,7 +626,7 @@ static void incompletePressure(void)
     sendBytes(bytes, 1000000);
     require(producerPaused(), "older complete requests did not exert pressure");
     tunnelReleaseInput(source, line, false);
-    for (unsigned i = 0; i < 100 && lineIsAlive(line) && (producerPaused() || state()->input_head); ++i)
+    for (unsigned i = 0; i < 100 && lineIsAlive(line) && (producerPaused() || state()->input_fragments); ++i)
         pump();
     require(lineIsAlive(line) && ! producerPaused() && state()->frame_used == 1000000 - 4,
             "draining older requests did not autonomously resume incomplete input");
@@ -782,6 +798,8 @@ static void predictiveGateChange(void)
     tunnelHoldPressure(source, line, false);
     sendBytes(bytes, size);
     sendBytes(bytes, size);
+    const apiserver_tstate_t *ts             = tunnelGetState(api);
+    const uint64_t            frame_deadline = now_us / 1000 + ts->limits.frame_timeout_ms;
     sendBytes(bytes, 3);
     for (unsigned i = 0; i < 4; ++i)
         pump();
@@ -796,6 +814,10 @@ static void predictiveGateChange(void)
     require(writes == 1 && producerPaused() && ! tunnelInputGated(api, line, true) &&
                 ! lineQueuedPayloadCount(line, true) && state()->header_size == 3,
             "predictive pressure stranded a fragmented length behind the old gate");
+    sendBytes(NULL, 0);
+    require(state()->frame_deadline == frame_deadline && state()->header_size == 3 && ! state()->input_charge &&
+                ! lineInputCost(line, true).charge && ! tunnelInputGated(api, line, true) && producerPaused(),
+            "replay or an empty arrival changed the header deadline, charge or pressure");
     sendBytes(bytes + 3, 1);
     require(state()->frame_size == size - 4 && tunnelInputHeld(api, line, true) && producerPaused(),
             "known frame lost request-count hysteresis or duplicated pressure");
@@ -816,15 +838,19 @@ static void growthRefusalAndTimeout(void)
     openLine();
     size_t   size;
     uint8_t *bytes = largeInput(10000, &size);
-    sendBytes(bytes, 5);
-    require(state()->frame_capacity == 1024 && state()->frame_used == 1,
+    // A deliberately small delivery forces WW to grow the sensitive prefix.
+    sbuf_t *prefix = sbufCreateWithPadding(5, 0);
+    sbufAppendBytesInPlace(prefix, bytes, 5);
+    tunnelUpstreamPayload(api, line, prefix);
+    require(state()->frame_used == 1 && tunnelInputBytes(api, line, true) == 1 &&
+                state()->input_charge == lineInputCost(line, true).charge && state()->input_charge < 2048,
             "first received byte did not use small bounded capacity");
     apiserver_tstate_t *ts = tunnelGetState(api);
     size_t              used, jobs;
     nodeApiDomainGetUsage(ts->domain, &used, &jobs);
     buffer_pool_fit_t fit;
     require(bufferpoolQueryBestFit(lineGetBufferPool(line), 2048, 0, &fit), "growth carrier geometry");
-    size_t retained = ts->limits.max_memory - used - fit.allocation_charge - sizeof(api_input_t);
+    size_t retained = ts->limits.max_memory - used - fit.allocation_charge - tunnelInputSegmentSize();
     require(nodeApiDomainTryReserve(ts->domain, retained), "growth refusal fixture reservation");
     sendBytes(bytes + 5, 2048);
     require(! lineIsAlive(line), "growth exceeded aggregate allowance");
@@ -834,7 +860,8 @@ static void growthRefusalAndTimeout(void)
     closeLine();
     openLine();
     sendBytes(bytes, 1029);
-    require(state()->frame_capacity >= 1026, "growth boundary fixture did not grow");
+    require(tunnelInputBytes(api, line, true) == 1025 && state()->input_charge == lineInputCost(line, true).charge,
+            "growth boundary lost bytes or charged the allocation twice");
     now_us += UINT64_C(16000000);
     pump();
     require(! lineIsAlive(line), "partially grown frame outlived first-byte deadline");
@@ -1021,7 +1048,7 @@ static void expectQueuedResponsesDrained(unsigned count, bool large_first)
     require(calls == (large_first ? 1U : 0U), "queued response dispatch count");
     require(lineIsAlive(line) && finishes == 0, "queued responses unexpectedly closed the connection");
     require(state()->requests == NULL && state()->requests_tail == NULL && state()->request_count == 0 &&
-                state()->job == NULL && state()->output == NULL && state()->input_head == NULL &&
+                state()->job == NULL && state()->output == NULL && ! tunnelInputHasItem(api, line, true) &&
                 state()->input_fragments == 0 && state()->input_bytes == 0,
             "complete queued requests stalled without another input event");
     require(! producerPaused(), "queued-response continuation did not release input pressure");
@@ -1134,7 +1161,7 @@ static void queuedErrorsContinueAfterResume(void)
         tunnelHoldPressure(source, line, false);
         for (unsigned i = 0; i < 9; ++i)
             sendNumberedOperation(i, "unlisted");
-        require(calls == 0 && captured_size == 0 && state()->request_count == 9 && state()->input_head == NULL &&
+        require(calls == 0 && captured_size == 0 && state()->request_count == 9 && ! state()->input_fragments &&
                     producerPaused(),
                 "paused immediate-error queue fixture did not reach input pressure");
         tunnelReleaseInput(source, line, false);
@@ -1173,8 +1200,9 @@ static void rawBacklogContinuation(void)
     {
         openLine();
         sendBytes(batch, count * size);
-        require(writes == 1 && state()->input_head && state()->request_count == kApiTurnFrames - 1 && state()->timer &&
-                    state()->timer->next_timeout > now_us + 1000 && wloopDeferPending(&state()->continuation),
+        require(writes == 1 && state()->input_fragments && state()->request_count == kApiTurnFrames - 1 &&
+                    state()->timer && state()->timer->next_timeout > now_us + 1000 &&
+                    wloopDeferPending(&state()->continuation),
                 "raw input suffix lost its wake or pending request deadline");
         if (mode == 0)
         {
@@ -1182,7 +1210,7 @@ static void rawBacklogContinuation(void)
                         wloopDeferPending(&state()->continuation),
                     "raw input suffix exceeded or missed its next-turn budget");
             require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && writes == count &&
-                        ! wloopDeferPending(&state()->continuation) && state()->timer && ! state()->input_head,
+                        ! wloopDeferPending(&state()->continuation) && state()->timer && ! state()->input_fragments,
                     "fixed-clock parser did not restore its idle deadline after the final frame");
         }
         else
@@ -1192,13 +1220,28 @@ static void rawBacklogContinuation(void)
             else
             {
                 api->onWorkerQuiesce(api, 0, wwLifecycleStartupRollback());
-                require(lineIsAlive(line) && state()->quiesced && state()->input_head,
+                require(lineIsAlive(line) && state()->quiesced && state()->input_fragments,
                         "quiescence released borrowed session input before its owner closed");
             }
             require(list_empty(&getWorkerLoop(0)->deferred) && wloopProcessEvents(getWorkerLoop(0), 0) >= 0 &&
                         writes == 1,
                     "a cancelled parser continuation delivered output");
         }
+        closeLine();
+    }
+    // Disconnect before the next parser turn. No later operation may
+    // execute, but Finish must identify a truncated final request.
+    for (unsigned truncate = 0; truncate < 2; ++truncate)
+    {
+        openLine();
+        sendBytes(batch, count * size - truncate);
+        require(state()->input_fragments &&
+                    lineInputCost(line, true).bytes == (count - kApiTurnFrames) * size - truncate,
+                "parser did not retain the coalesced suffix in WW");
+        sourceClose();
+        require(! lineIsAlive(line) && line->aborting == (truncate != 0) && ! calls && writes == 1 &&
+                    ! lineInputCost(line, true).charge,
+                "EOF missed a truncated request or executed a late operation");
         closeLine();
     }
     memoryFree(batch);
@@ -1214,7 +1257,7 @@ static void queuedErrorsContinueAfterAsyncReply(void)
     for (unsigned i = 0; i < 8 && held.callback == NULL; ++i)
         pump();
     require(held.callback != NULL && calls == 1 && captured_size == 0 && state()->request_count == 9 &&
-                state()->input_head == NULL && producerPaused(),
+                ! state()->input_fragments && producerPaused(),
             "asynchronous reply fixture did not retain its complete request queue");
     require(__real_sendWorkerMessageForceQueueWithCleanup(
                 0, held.callback, held.cleanup, held.args[0], held.args[1], held.args[2]) ==
@@ -1692,9 +1735,12 @@ static void secretRelease(void)
     openLine();
     size_t   size;
     uint8_t *bytes = frame(request, &size);
-    sendBytes(bytes, size - 1);
-    require(state()->frame != NULL && state()->frame_used > 0, "partial secret frame fixture");
-    watchErasure(state()->frame, 0, state()->frame_used);
+    sbuf_t  *secret = sbufCreateWithPadding(size, 0);
+    sbufAppendBytesInPlace(secret, bytes, size - 1);
+    watchErasure(secret, offsetof(sbuf_t, head), size - 1);
+    tunnelUpstreamPayload(api, line, secret);
+    require(tunnelInputBytes(api, line, true) == size - 5 && state()->frame_used == size - 5,
+            "partial secret frame fixture");
     before = erased_count;
     closeLine();
     require(erased_count == before + 1, "incomplete frame missed secure release");

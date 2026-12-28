@@ -1,3 +1,4 @@
+#include "TrojanCommon/input.h"
 #include "internal.h"
 #include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
@@ -9,83 +10,86 @@ bool trojanserverIsUdp(const trojanserver_lstate_t *ls)
            (ls->phase == kTrojanServerPhaseUdpWaitPacket || ls->phase == kTrojanServerPhaseUdpEstablished);
 }
 
-bool trojanserverScheduleInput(trojanserver_lstate_t *client)
+void trojanserverScheduleInput(trojanserver_lstate_t *client)
 {
-    if (tunnelRequestTurn(client->tunnel, client->line, true, false))
-        return true;
-    tunnelFailLine(client->tunnel, client->line);
-    return false;
+    tunnel_t *t     = client->tunnel;
+    line_t   *l     = client->line;
+    bool      drain = tunnelFinishIsDeferred(t, l);
+    if (drain ? ! tunnelDispatchHasTime(l) : ! tunnelDispatchAdmitCallback(l, t))
+        return;
+    if (! tunnelRequestTurn(t, l, true, drain))
+        tunnelFailLine(t, l);
 }
 
-static bool drainDatagrams(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
+input_result_t trojanserverDrainUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, stream_input_t *stream,
+                                    bool finishing)
 {
-    const size_t initial   = bufferreaderLength(&ls->reader);
+    streamDiscardEmpty(stream);
+    const size_t initial   = streamAvailable(stream);
     unsigned remaining = kTrojanUdpBurst;
-    while (bufferreaderLength(&ls->reader) != 0)
+    while (streamAvailable(stream))
     {
-        bool at_capacity = ls->pending_udp == kTrojanUdpBurst;
-        if (at_capacity || initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoffBytes || ! remaining)
-        {
-            if (! bufferreaderSettle(&ls->reader, kTrojanServerMaxInputCharge))
-            {
-                tunnelCloseFrom(t, l);
-                return false;
-            }
-            ls->waiting_for_creator = at_capacity;
-            return at_capacity || trojanserverScheduleInput(ls);
-        }
-        bool consumed;
-        if (! trojanserverDecodeUdp(t, l, ls, &consumed))
-            return false;
-        if (! consumed)
+        socks_address_t              target;
+        hash_t                       hash;
+        uint16_t                     length;
+        const socks_address_result_t result = trojanPeekUdp(stream, &target, &length, &hash);
+        if (result == kSocksAddressNeedMore)
             break;
-        --remaining; // A frame for a retiring key still counts against this turn.
+        if (result == kSocksAddressInvalid)
+        {
+            if (finishing)
+                tunnelFailLine(t, l);
+            else
+                tunnelCloseFrom(t, l);
+            return kInputReady;
+        }
+        if (ls->pending_udp == kTrojanUdpBurst)
+        {
+            ls->waiting_for_creator = true;
+            return kInputBlocked;
+        }
+        if (! remaining || initial - streamAvailable(stream) >= kTunnelPayloadHandoffBytes)
+        {
+            if (finishing)
+                trojanserverScheduleInput(ls);
+            else
+                tunnelYieldInput(t, l, true);
+            return kInputBlocked;
+        }
+        sbuf_t *body = trojanTakeUdp(l, stream, &target, length);
+        if (! body)
+            return kInputReady;
+        --remaining;
+        line_t *remote = trojanserverGetOrCreateUdpRemoteLine(t, l, ls, &target, hash);
+        if (! remote)
+        {
+            /* Never assign a sealed key's datagram to a future replacement. */
+            lineReuseBuffer(l, body);
+            continue;
+        }
+        ls->phase = kTrojanServerPhaseUdpEstablished;
+        ++ls->pending_udp;
+        trojanserver_lstate_t *destination = lineGetState(remote, t);
+        ++destination->pending_udp;
+        /* The backend creator observes admission on its own line. Init and
+         * any remembered pressure precede this handoff. */
+        tunnelUpstreamPayload(t, remote, body);
     }
-    return true;
+    return kInputReady;
 }
 
-bool trojanserverPump(tunnel_t *t, line_t *l)
+void trojanserverFinishUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
 {
-    trojanserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->pumping || ls->waiting_for_creator || tunnelNotifyPending(t, l, true, kNotifyTurn))
-        return true;
-    ls->pumping = true;
-    if (ls->phase == kTrojanServerPhaseWaitInitial)
+    stream_input_t *stream = inputStream(tunnelInput(t, l, true));
+    if (trojanserverDrainUdp(t, l, ls, stream, true) == kInputBlocked || l->aborting)
+        return;
+    if (streamAvailable(stream))
     {
-        assert(ls->first_payload_seen);
-        if (! trojanserverParseInitial(t, l, ls))
-            return false;
+        tunnelFailLine(t, l);
+        return;
     }
-    if (trojanserverIsUdp(ls))
-    {
-        if (! drainDatagrams(t, l, ls))
-            return false;
-    }
-    else if (ls->branch == kTrojanServerBranchFallback)
-    {
-        bool dispatched;
-        do
-        {
-            fallback_replay_result_e result = trojanserverDrainFallbackPayload(t, l, ls, &dispatched);
-            if (result == kFallbackReplayRefused)
-                tunnelFailLine(t, l);
-            if (result != kFallbackReplayOk)
-                return false;
-        } while (dispatched);
-    }
-    else if (ls->branch == kTrojanServerBranchTrojan)
-    {
-        /* CONNECT runs only in the initial input frame. Forward its
-         * retained tail before later FIFO input. */
-        sbuf_t *out;
-        while ((out = bufferqueuePopFront(&ls->pending_up)) != NULL)
-            tunnelNextUpstreamPayload(t, l, out);
-        assert(bufferreaderLength(&ls->reader) == 0 && bufferreaderEntryCount(&ls->reader) == 0);
-        tunnelMakeTransparent(t, l);
-        return false;
-    }
-    ls->pumping = false;
-    return true;
+    ls->orderly_finish = true;
+    tunnelCompleteFinish(t, l);
 }
 
 void trojanserverOnNextEstablished(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)

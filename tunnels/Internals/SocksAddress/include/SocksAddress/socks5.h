@@ -21,16 +21,22 @@ static inline sbuf_t *socks5AllocHandshakeBuffer(line_t *l, size_t length)
     return bufferpoolGetBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool));
 }
 
-/* Keep a coalesced application body in the stream, even for a split prefix. */
-static inline sbuf_t *socks5ReadPrefix(line_t *l, buffer_stream_t *stream, size_t length)
+/* The caller peeks up to five bytes to learn the complete command size.
+ * The fifth byte itself may still be missing. Zero means an unknown kind. */
+static inline size_t socks5CommandLength(const uint8_t *header, size_t available)
 {
-    assert(length > 0 && length <= kSocks5MaxControlPrefix);
-    if (bufferstreamGetHeadLength(stream) == length)
-        return bufferstreamTakeChunk(stream);
-
-    sbuf_t *prefix = bufferpoolGetBestFit(lineGetBufferPool(l), length, 0);
-    bufferstreamMoveExactBytesTo(stream, prefix, length);
-    return prefix;
+    assert(available >= 4);
+    switch (header[3])
+    {
+    case kSocksAddressIpv4:
+        return 4 + 4 + 2;
+    case kSocksAddressIpv6:
+        return 4 + 16 + 2;
+    case kSocksAddressDomain:
+        return available < 5 ? 5 : 5 + header[4] + 2;
+    default:
+        return 0;
+    }
 }
 
 /* WaterWall adapters for the independent wire codec. The caller chooses

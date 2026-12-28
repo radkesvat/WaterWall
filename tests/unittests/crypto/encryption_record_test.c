@@ -1,6 +1,6 @@
 /*
  * Covers: shared Encryption record wire format, authentication and stream extraction.
- * Setup: real AEAD backends and worker buffer pool; no tunnels or socket I/O.
+ * Setup: real AEAD backends and worker pool, with a normal line and in-memory endpoints.
  * Cases: both algorithms, every split point, coalescing, empty plaintext, configured
  * and hard limits, tail growth, malformed headers and authenticated-data tampering.
  * Checks: exact plaintext/header bytes, consume-nothing incomplete/invalid results,
@@ -11,28 +11,70 @@
 #include "EncryptionCommon/record.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "fixtures/managed_lines.h"
 
 static twf_worker_env_t env;
 static const uint8_t    key[32] = {1, 2, 3, 4, 5};
 
-sbuf_t *__real_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second)
+static tunnel_t                 *owner, *reader;
+static uint32_t                  limit;
+static sbuf_t                   *frames[3];
+static size_t                    count;
+static encryption_frame_result_t result;
+
+static void startReader(tunnel_t *t, line_t *line)
 {
-    sbuf_t *merged = __real_sbufAppendMerge(pool, first, second);
-    /* The real merge disposes second inside buffer_pool.c and can replace first
-     * inside shiftbuffer.c. Those same-object calls bypass the ordinary GNU
-     * wrappers. Observe the public merge ownership boundary, as the existing
-     * ConnectionFisher and HalfDuplex fixtures do; keep the real merge behavior. */
-    twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, second);
-    twfLedgerRemember(
-        g_twf_buffers.recycled, &g_twf_buffers.recycled_count, second, "too many merged buffers to track");
-    if (merged != first)
+    discard t;
+    discard line;
+    count  = 0;
+    result = kEncryptionFrameNeedMore;
+}
+
+static input_result_t readRecords(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard         t;
+    discard         line;
+    stream_input_t *stream = inputStream(input);
+    twfRequire(stream != NULL, "record fixture did not establish a stream");
+    streamDiscardEmpty(stream);
+    while (streamAvailable(stream) != 0)
     {
-        twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, first);
-        twfTrackAcquired(merged);
+        const size_t before = streamAvailable(stream);
+        sbuf_t      *frame  = NULL;
+        result              = encryptionReadFrame(stream, limit, &frame);
+        if (result != kEncryptionFrameReady)
+        {
+            twfRequire(frame == NULL && streamAvailable(stream) == before,
+                       "unfinished or invalid header consumed bytes or published a frame");
+            break;
+        }
+        twfRequire(count < ARRAY_SIZE(frames) && sbufGetLength(frame) == before - streamAvailable(stream),
+                   "record extraction consumed the wrong number of bytes");
+        frames[count++] = frame;
     }
-    return merged;
+    return kInputReady;
+}
+
+static line_t *openStream(uint32_t maximum)
+{
+    limit        = maximum;
+    line_t *line = twfObservedLine(owner);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
+    tunnelNextUpstreamInit(owner, line);
+    return line;
+}
+
+static void closeStream(line_t *line)
+{
+    if (result == kEncryptionFrameInvalid)
+        tunnelFailLine(reader, line);
+    else
+    {
+        twfRequire(! tunnelInputHasItem(reader, line, true), "record reader retained a complete frame");
+        tunnelCloseFrom(owner, line);
+    }
+    twfRequire(! lineInputCost(line, true).charge, "record reader retained input after close");
+    twfReleaseObservedLine(line);
 }
 
 static sbuf_t *bytes(const void *data, uint32_t length)
@@ -75,18 +117,16 @@ static void testFragmented(uint32_t algorithm)
     const uint32_t length    = sbufGetLength(wire);
     for (uint32_t split = 1; split < length; ++split)
     {
-        buffer_stream_t stream = bufferstreamCreate(env.pool, kEncryptionFramePrefixSize);
-        bufferstreamPush(&stream, bytes(sbufGetRawPtr(wire), split));
-        sbuf_t *frame = NULL;
-        twfRequire(encryptionReadFrame(&stream, kEncryptionHardMaxFramePayload, &frame) == kEncryptionFrameNeedMore &&
-                       frame == NULL && bufferstreamGetLength(&stream) == split,
+        line_t *line = openStream(kEncryptionHardMaxFramePayload);
+        tunnelNextUpstreamPayload(owner, line, bytes(sbufGetRawPtr(wire), split));
+        twfRequire(result == kEncryptionFrameNeedMore && count == 0 && tunnelInputBytes(reader, line, true) == split,
                    "incomplete record consumed bytes or published a frame");
-        bufferstreamPush(&stream, bytes((const uint8_t *) sbufGetRawPtr(wire) + split, length - split));
-        twfRequire(encryptionReadFrame(&stream, kEncryptionHardMaxFramePayload, &frame) == kEncryptionFrameReady &&
-                       bufferstreamGetLength(&stream) == 0,
+        tunnelNextUpstreamPayload(owner, line, bytes("", 0));
+        tunnelNextUpstreamPayload(owner, line, bytes(sbufGetRawPtr(wire) + split, length - split));
+        twfRequire(result == kEncryptionFrameReady && count == 1,
                    "completed fragmented record was not extracted exactly");
-        expectPlaintext(algorithm, frame, payload, sizeof(payload));
-        bufferstreamDestroy(&stream);
+        expectPlaintext(algorithm, frames[0], payload, sizeof(payload));
+        closeStream(line);
     }
     bufferpoolReuseBuffer(env.pool, wire);
 }
@@ -102,17 +142,12 @@ static void testCoalesced(uint32_t algorithm)
         sbufConcatNoCheck(combined, frame);
         bufferpoolReuseBuffer(env.pool, frame);
     }
-    buffer_stream_t stream = bufferstreamCreate(env.pool, kEncryptionFramePrefixSize);
-    bufferstreamPush(&stream, combined);
-    for (size_t i = 0; i < 3; ++i)
-    {
-        sbuf_t *frame = NULL;
-        twfRequire(encryptionReadFrame(&stream, kEncryptionHardMaxFramePayload, &frame) == kEncryptionFrameReady,
-                   "coalesced record boundary was lost");
-        expectPlaintext(algorithm, frame, payloads[i], (uint32_t) strlen(payloads[i]));
-    }
-    twfRequire(bufferstreamGetLength(&stream) == 0, "coalesced input retained trailing bytes");
-    bufferstreamDestroy(&stream);
+    line_t *line = openStream(kEncryptionHardMaxFramePayload);
+    tunnelNextUpstreamPayload(owner, line, combined);
+    twfRequire(result == kEncryptionFrameReady && count == ARRAY_SIZE(payloads), "coalesced record boundary was lost");
+    for (size_t i = 0; i < count; ++i)
+        expectPlaintext(algorithm, frames[i], payloads[i], (uint32_t) strlen(payloads[i]));
+    closeStream(line);
 }
 
 static void testLimitsAndGrowth(uint32_t algorithm)
@@ -124,13 +159,11 @@ static void testLimitsAndGrowth(uint32_t algorithm)
     const uint32_t limits[] = {1, 32, kEncryptionHardMaxFramePayload};
     for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i)
     {
-        buffer_stream_t stream = bufferstreamCreate(env.pool, kEncryptionFramePrefixSize);
-        bufferstreamPush(&stream, record(algorithm, payload, limits[i]));
-        sbuf_t *frame = NULL;
-        twfRequire(encryptionReadFrame(&stream, limits[i], &frame) == kEncryptionFrameReady,
-                   "exact configured limit was rejected");
-        expectPlaintext(algorithm, frame, payload, limits[i]);
-        bufferstreamDestroy(&stream);
+        line_t *line = openStream(limits[i]);
+        tunnelNextUpstreamPayload(owner, line, record(algorithm, payload, limits[i]));
+        twfRequire(result == kEncryptionFrameReady && count == 1, "exact configured limit was rejected");
+        expectPlaintext(algorithm, frames[0], payload, limits[i]);
+        closeStream(line);
     }
 
     for (unsigned shifted = 0; shifted < 2; ++shifted)
@@ -168,16 +201,12 @@ static void testInvalidHeaders(void)
     };
     for (size_t i = 0; i < sizeof(headers) / sizeof(headers[0]); ++i)
     {
-        buffer_stream_t stream = bufferstreamCreate(env.pool, kEncryptionFramePrefixSize);
-        bufferstreamPush(&stream, bytes(headers[i], sizeof(headers[i])));
-        sbuf_t  *sentinel = bytes(NULL, 0);
-        sbuf_t  *frame    = sentinel;
-        uint32_t limit    = i == 5 ? kEncryptionHardMaxFramePayload : 32;
-        twfRequire(encryptionReadFrame(&stream, limit, &frame) == kEncryptionFrameInvalid && frame == sentinel &&
-                       bufferstreamGetLength(&stream) == sizeof(headers[i]),
+        line_t *line = openStream(i == 5 ? kEncryptionHardMaxFramePayload : 32);
+        tunnelNextUpstreamPayload(owner, line, bytes(headers[i], sizeof(headers[i])));
+        twfRequire(result == kEncryptionFrameInvalid && count == 0 &&
+                       tunnelInputBytes(reader, line, true) == sizeof(headers[i]),
                    "invalid header consumed bytes, changed output, or waited for its body");
-        bufferpoolReuseBuffer(env.pool, sentinel);
-        bufferstreamDestroy(&stream);
+        closeStream(line);
     }
 }
 
@@ -204,15 +233,13 @@ static void testAuthentication(uint32_t algorithm)
     sbufSetLength(frame, length + 1);
     sbufGetMutablePtr(frame)[4] += 1;
     sbufGetMutablePtr(frame)[length] = 0;
-    buffer_stream_t stream           = bufferstreamCreate(env.pool, kEncryptionFramePrefixSize);
-    bufferstreamPush(&stream, frame);
-    frame = NULL;
-    twfRequire(encryptionReadFrame(&stream, kEncryptionHardMaxFramePayload, &frame) == kEncryptionFrameReady,
-               "authenticated-header fixture is not structurally valid");
-    twfRequire(encryptionDecodeFrame(algorithm, key, frame) != kWCryptoOk,
+    line_t *line                     = openStream(kEncryptionHardMaxFramePayload);
+    tunnelNextUpstreamPayload(owner, line, frame);
+    twfRequire(result == kEncryptionFrameReady && count == 1, "authenticated-header fixture is not structurally valid");
+    twfRequire(encryptionDecodeFrame(algorithm, key, frames[0]) != kWCryptoOk,
                "changed authenticated record length was accepted");
-    bufferpoolReuseBuffer(env.pool, frame);
-    bufferstreamDestroy(&stream);
+    bufferpoolReuseBuffer(env.pool, frames[0]);
+    closeStream(line);
 }
 
 int main(void)
@@ -221,6 +248,13 @@ int main(void)
     twfRequire(frandGlobalInit(), "random initialization failed");
     twfRequire(wCryptoGlobalInit() == kWCryptoOk, "crypto initialization failed");
     twfWorkerEnvSetup(&env, 65536, kEncryptionFramePrefixSize);
+    owner  = tunnelCreate(NULL, 0, 0);
+    reader = tunnelCreate(NULL, 0, 0);
+    twfRequire(owner != NULL && reader != NULL, "failed to create record fixture");
+    tunnelBind(owner, reader);
+    reader->fnInitU       = startReader;
+    reader->fnPayloadU    = readRecords;
+    tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {owner, reader}, 2, false);
     testInvalidHeaders();
     const uint32_t algorithms[] = {kEncryptionAlgorithmChaCha20Poly1305, kEncryptionAlgorithmAes256Gcm};
     for (size_t i = 0; i < sizeof(algorithms) / sizeof(algorithms[0]); ++i)
@@ -232,6 +266,10 @@ int main(void)
         testLimitsAndGrowth(algorithms[i]);
         testAuthentication(algorithms[i]);
     }
+    twfChainDestroy(chain);
+    tunnelDestroy(owner);
+    tunnelDestroy(reader);
+    twfRequireNoLeakedBuffers();
     twfWorkerEnvTeardown(&env);
     wCryptoGlobalCleanup();
     frandThreadCleanup();

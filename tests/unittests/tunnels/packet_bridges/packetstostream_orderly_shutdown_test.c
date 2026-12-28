@@ -295,15 +295,17 @@ static void flowNextInit(tunnel_t *t, line_t *l)
     }
 }
 
-static void flowNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t flowNextPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(! sbufGetRecalculateChecksum(buf), "packet repair request entered the serialized stream");
-    twfNextPayload(t, l, buf);
+    twfRecordNextPayload(t, l, buf);
     if (g_finish_during_payload)
     {
         g_finish_during_payload = false;
         closeFlowOutput();
     }
+    return kInputReady;
 }
 
 static void flowPrevPause(tunnel_t *t, line_t *l)
@@ -351,11 +353,12 @@ static void flowFixtureSetup(packetstostream_fixture_t *fixture, bool sensitive_
 
 static void caseDroppedPacketConsumesChecksumRequest(void)
 {
-    for (unsigned mode = 0; mode < 3; ++mode)
+    for (unsigned mode = 0; mode < 4; ++mode)
     {
         twfSetCase(mode == 0   ? "packetstostream oversized drop consumes checksum request"
                    : mode == 1 ? "packetstostream paused drop consumes checksum request"
-                               : "packetstostream failed Init consumes checksum request");
+                   : mode == 2 ? "packetstostream failed Init consumes checksum request"
+                               : "packetstostream drops a packet whose checksum cannot be repaired");
         tosResetProcessApi(true);
         packetstostream_fixture_t fixture;
         flowFixtureSetup(&fixture, true);
@@ -375,11 +378,14 @@ static void caseDroppedPacketConsumesChecksumRequest(void)
             dropped = flowPacket('A');
             if (mode == 1)
                 tunnelHoldPressure(fixture.next, fixture.stream_line, true);
-            else
+            else if (mode == 2)
             {
                 closeFlowOutput();
                 g_finish_during_init = true;
             }
+            else
+                // The IPv4 length is correct but one byte cannot hold a UDP header.
+                sbufGetMutablePtr(dropped)[9] = IP_PROTO_UDP;
         }
         sbufSetRecalculateChecksum(dropped, true);
         tunnelNextUpstreamPayload(fixture.prev, fixture.packet_line, dropped);
@@ -527,10 +533,12 @@ static void releaseInputOnEst(tunnel_t *t, line_t *packet_line)
         tunnelNextUpstreamPayload(t, packet_line, flowPacket('A'));
 }
 
-static void pauseOnInitialInput(tunnel_t *t, line_t *stream_line, sbuf_t *buf)
+static input_result_t pauseOnInitialInput(tunnel_t *t, line_t *stream_line, input_t *input)
 {
-    twfNextPayload(t, stream_line, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(t, stream_line, buf);
     tunnelHoldPressure(t, stream_line, true);
+    return kInputReady;
 }
 
 static void caseEstOnPacketLineBlocksReplacement(void)
@@ -974,14 +982,16 @@ static void caseSecondPingSupersedesPendingWake(void)
     fixtureTeardown(&fixture);
 }
 
-static void replyDuringPing(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t replyDuringPing(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(packetstostreamFrameMatchesFillByte(buf, kSensitivePingByte), "expected a PING before the reply");
-    twfNextPayload(t, l, buf);
+    twfRecordNextPayload(t, l, buf);
     packetstostream_lstate_t *ls = lineGetState(g_flow_fixture->packet_line, g_flow_fixture->p2s);
     twfRequire(ls->awaiting_pong, "the wait must be published before the PING handoff");
     deliverPong(g_flow_fixture, l);
     twfRequire(ls->awaiting_pong && lineRunnableEventCount(l) != 0, "the PONG interrupted its triggering handoff");
+    return kInputReady;
 }
 
 static void caseHeartbeatFeedback(void)
@@ -1378,11 +1388,11 @@ static void casePacketWorkerStopSettlesOwnerState(void)
 
         const wid_t               previous_wid = tosSetCurrentWorker(wid);
         packetstostream_lstate_t *ls           = lineGetState(line, p2s);
-        packetstostreamLinestateInitialize(ls, lineGetBufferPool(line));
-
+        /* A partially published datagram is the only input storage
+         * private to this packet owner. TCP tails belong to normal lines. */
         sbuf_t *retained = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
         sbufSetLength(retained, 1);
-        bufferstreamPush(&ls->read_stream, retained);
+        ls->record = retained;
 
         packetstostreamTunnelOnWorkerStop(p2s, wid, wwLifecycleProcessShutdown());
 
@@ -1422,8 +1432,7 @@ static void residualPacketStateDestroyBody(void *argument)
     p2s->chain                  = chain;
 
     packetstostream_lstate_t *ls = lineGetState(packet_lines[0], p2s);
-    packetstostreamLinestateInitialize(ls, lineGetBufferPool(packet_lines[0]));
-    bufferstreamPush(&ls->read_stream, bufferpoolGetSmallBuffer(lineGetBufferPool(packet_lines[0])));
+    ls->record                   = bufferpoolGetSmallBuffer(lineGetBufferPool(packet_lines[0]));
 
     packetstostreamTunnelDestroy(p2s, wwLifecycleProcessShutdown());
 }

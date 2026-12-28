@@ -182,15 +182,15 @@ CALLER_STOPS = [
 RECYCLE_BEFORE_VERDICT = [
     ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownstreamPayloadStateless", ("buf",)),
     ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownstreamPayloadAfterAffinity",
-     ("buf", "chunk_buffer")),
+     ("buf", "buf")),
     ("tunnels/TesterServer/common/helpers.c", "testerserverHandlePacketRequestPayload", ("buf",)),
     ("tunnels/TesterServer/common/helpers.c", "testerserverHandlePacketStatelessRequestPayload", ("buf",)),
-    ("tunnels/TesterServer/upstream/payload.c", "testerserverTunnelUpstreamPayloadAfterAffinity", ("chunk_buffer",)),
+    ("tunnels/TesterServer/upstream/payload.c", "testerserverTunnelUpstreamPayloadAfterAffinity", ("buf",)),
 ]
 
 _CHUNK_FAILURE = re.compile(
-    r"\bif\s*\(\s*!\s*(testerclient|testerserver)Verify(?:StatelessPacket)?Chunk\s*\("
-    r"\s*t\s*,\s*l\s*,\s*(\w+)\s*,[^;{}]*\)\s*\)\s*\{([^{}]*)\}"
+    r"\bif\s*\(\s*!\s*(testerclient|testerserver)Verify(?:(?:StatelessPacket)?Chunk|StreamInput)\s*\("
+    r"\s*t\s*,\s*l\s*,\s*(\w+)\s*(?:,[^;{}]*)?\)\s*\)\s*\{([^{}]*)\}"
 )
 
 

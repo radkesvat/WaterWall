@@ -1,73 +1,15 @@
 #pragma once
 
-#include "buffer_budget.h"
-#include "buffer_stream.h"
+#include "Ipv4StreamCodec/codec.h"
 #include "line.h"
-#include "wloop.h"
 
 enum
 {
-    kIpv4StreamNestedBytes      = 128U * 1024U,
-    kIpv4StreamNestedCharge     = 2U * 1024U * 1024U,
-    kIpv4StreamIncompleteCharge = 128U * 1024U,
-    kIpv4StreamDeferredBytes    = 16U * 1024U * 1024U,
-    kIpv4StreamDeferredCharge   = 16U * 1024U * 1024U,
-    kIpv4StreamTurnPackets      = 64
+    kIpv4StreamTurnPackets = 64
 };
 
-typedef struct ipv4stream_batch_s
-{
-    sbuf_t              *buf;
-    buffer_budget_cost_t cost;
-} ipv4stream_batch_t;
-
-#define i_type ipv4stream_batch_queue_t
-#define i_key  ipv4stream_batch_t
-#define i_opt  c_no_clone
-#include "stc/queue.h"
-
-/* The node owns execution and pressure. A deferred callback lives in the
- * parser slot and is canceled before its carrier detaches. The popped nested
- * batch keeps its charge until its last complete packet has been handed off. */
-typedef struct ipv4stream_input_s
-{
-    ipv4stream_batch_queue_t pending;
-    buffer_budget_cost_t     active_cost;
-    buffer_budget_t          budget;
-    wloop_deferred_t         wake;
-    tunnel_t                *owner;
-    line_t                  *carrier;
-    sbuf_t                  *ready;
-    bool                     draining;
-    bool                     paused;
-} ipv4stream_input_t;
-
-static inline bool ipv4streamInputHasPending(const ipv4stream_input_t *input)
-{
-    return ! ipv4stream_batch_queue_t_is_empty(&input->pending);
-}
-
-typedef enum ipv4stream_input_result_e
-{
-    kIpv4StreamInputDrain,
-    kIpv4StreamInputQueued,
-    kIpv4StreamInputEmpty,
-    kIpv4StreamInputRejected
-} ipv4stream_input_result_t;
-
-void ipv4streamInputInit(ipv4stream_input_t *input);
-void ipv4streamInputDestroy(ipv4stream_input_t *input);
-void ipv4streamInputReset(ipv4stream_input_t *input);
-
-/* Takes buf except on Rejected. A queued delivery follows every earlier
- * byte including the current batch's incomplete suffix. */
-ipv4stream_input_result_t ipv4streamInputAdmit(ipv4stream_input_t *input, buffer_stream_t *stream, sbuf_t *buf);
-void                      ipv4streamInputAdvance(ipv4stream_input_t *input, buffer_stream_t *stream);
-
-/* Retain a large batch in place instead of expanding it into thousands of
- * worker dispatch records. A false result leaves all storage in the parser
- * for the node's carrier-close path. After the last packet the same wake
- * can wait to release a reader hold. The next read becomes a new active
- * batch and assumes responsibility for that release. */
-bool ipv4streamInputDefer(ipv4stream_input_t *input, buffer_stream_t *stream, tunnel_t *owner, line_t *carrier,
-                          WLoopDeferredFn run);
+/* A TCP carrier borrows the WW cursor. UDP and an undecided carrier
+ * transfer one whole record at entry. Several complete IP packets can
+ * share a record, but a truncated one never borrows bytes from the next. */
+stream_input_t *ipv4streamBeginRead(input_t *input, sbuf_t **record, buffer_pool_t *pool);
+sbuf_t         *ipv4streamReadRecord(sbuf_t **record, buffer_pool_t *pool);

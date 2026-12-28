@@ -16,6 +16,7 @@ void socks5clientTunnelUpstreamInit(tunnel_t *t, line_t *l)
         return;
     }
     assert(target->proto_tcp != target->proto_udp);
+    lineResolveInputTransport(t, l, addresscontextGetTransportOffer(target));
 
     socks5clientLinestateInitialize(
         ls, t, l, target->proto_udp ? kSocks5ClientLineKindUdpApplication : kSocks5ClientLineKindDirect);

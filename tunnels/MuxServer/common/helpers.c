@@ -328,7 +328,8 @@ static void muxserverParentStatsLogTask(tunnel_t *t, line_t *parent_l)
          stats.child_read_paused,
          stats.child_write_paused,
          muxChildQueueUsage(parent_ls->parent_state).charge,
-         splicestreamCharge(parent_ls->parent_state->read_stream),
+         parent_ls->parent_state->credit ? muxCreditAssemblyCharge(parent_ls->parent_state->credit)
+                                         : parent_ls->parent_state->assembly_charge,
          (size_t) muxOutputBytes(output),
          muxOutputCharge(output),
          (size_t) muxOutputCount(output),

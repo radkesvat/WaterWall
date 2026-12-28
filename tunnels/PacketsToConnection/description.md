@@ -123,8 +123,11 @@ With the default 2 MiB budget, the combined limit is 4 MiB in S1 and
 length until fully acknowledged. One TCP flow can retain at most 1,024
 records. The bridge holds input and pauses the service while the charge
 exceeds `P`, all records are in use or a write has an unsent suffix.
-Later deliveries wait at the bridge input. An individual write that
-cannot fit the admission bound aborts that TCP flow. UDP is unaffected.
+WaterWall keeps the uncopied suffix and later deliveries under the
+line's shared input budget. The ACK records hold only byte counts.
+Raising `max-pending-bytes` or the RAM profile cannot enlarge the
+line's input budget. An individual write that cannot fit the admission
+bound aborts that TCP flow. UDP is unaffected.
 
 `fake-dns` object fields:
 

@@ -28,7 +28,7 @@ bool packetsplitstreamTunnelDescribe(tunnel_t *t, topology_t *graph);
 void packetsplitstreamTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void packetsplitstreamTunnelUpstreamEst(tunnel_t *t, line_t *l);
 void packetsplitstreamTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void packetsplitstreamTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t packetsplitstreamTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void packetsplitstreamTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void packetsplitstreamTunnelUpstreamResume(tunnel_t *t, line_t *l);
 

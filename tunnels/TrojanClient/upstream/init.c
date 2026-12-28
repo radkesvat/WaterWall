@@ -18,6 +18,7 @@ void trojanclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
         return;
     }
     assert(target->proto_tcp != target->proto_udp);
+    lineResolveInputTransport(t, l, addresscontextGetTransportOffer(target));
 
     ls->kind = target->proto_udp ? kTrojanClientLineKindUdpApplication : kTrojanClientLineKindDirect;
 

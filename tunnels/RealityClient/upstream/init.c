@@ -12,7 +12,7 @@ void realityclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     realityclient_lstate_t *ls = lineGetState(l, t);
-    realityclientLinestateInitialize(ls, lineGetBufferPool(l));
+    realityclientLinestateInitialize(ls);
     tunnelRequireControlInput(t, l, false, true);
     tunnelStartupHold(t, l);
 

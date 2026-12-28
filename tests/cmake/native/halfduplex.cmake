@@ -49,7 +49,6 @@ if(TARGET HalfDuplexServer)
   )
   set(WATERWALL_HALFDUPLEXSERVER_REENTRANT_WRAPS
     "-Wl,--wrap=wloopDefer"
-    "-Wl,--wrap=sbufAppendMerge"
     "-Wl,--wrap=bufferqueueTryPushBack"
     "-Wl,--wrap=getHRTimeUs"
     "-Wl,--wrap=wtimerAddDeadline"

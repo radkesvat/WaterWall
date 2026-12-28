@@ -2,24 +2,23 @@
 
 #include "loggers/network_logger.h"
 
-void testerserverLinestateInitialize(testerserver_lstate_t *ls, buffer_pool_t *pool)
+/* A Bridge can deliver packet Init before the worker preparation turn.
+ * Never overwrite replies that are already waiting for packet Resume. */
+void testerserverPreparePacketLine(testerserver_lstate_t *ls)
 {
-    *ls = (testerserver_lstate_t) {.read_stream             = bufferstreamCreate(pool, 0),
-                                   .response_queue          = bufferqueueCreate(8),
-                                   .request_rx_index        = 0,
-                                   .response_tx_index       = 0,
-                                   .flow_id                 = 0,
-                                   .response_ready          = false,
-                                   .packet_paused           = false,
-                                   .response_send_scheduled = false,
-                                   .response_sent           = false,
-                                   .response_to_next        = false,
-                                   .terminal_failure        = false};
+    const size_t queued = bufferqueueGetEntryCount(&ls->response_queue);
+    if (queued < kTesterServerChunkCount)
+    {
+        /* Reserve the fixed chunk table once, including any earlier replies.
+         * This small, constant total always has representable geometry. */
+        const bool reserved = bufferqueueReserveExtra(&ls->response_queue, kTesterServerChunkCount - queued);
+        assert(reserved);
+        discard reserved;
+    }
 }
 
 void testerserverLinestateDestroy(testerserver_lstate_t *ls)
 {
-    bufferstreamDestroy(&ls->read_stream);
     bufferqueueDestroy(&ls->response_queue);
 
     lineZeroState(ls, sizeof(*ls));

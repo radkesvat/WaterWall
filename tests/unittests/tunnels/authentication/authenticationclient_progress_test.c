@@ -143,8 +143,9 @@ static void finish(tunnel_t *t, line_t *l)
     discard l;
     ++finishes;
 }
-static void payload(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t payload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     ++sends;
     last_type = ((const uint8_t *) sbufGetRawPtr(b))[68];
     memoryCopy(&last_id, (const uint8_t *) sbufGetRawPtr(b) + 69, 4);
@@ -171,6 +172,7 @@ static void payload(tunnel_t *t, line_t *l, sbuf_t *b)
     lineReuseBuffer(l, b);
     if (finish_payload)
         tunnelCloseFrom(t, l);
+    return kInputReady;
 }
 static void other(void *worker, void *a, void *b, void *c)
 {

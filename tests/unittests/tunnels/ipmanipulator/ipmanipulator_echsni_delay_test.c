@@ -156,8 +156,9 @@ bool ipmanipulatorEchSniTestScheduleTimed(wid_t wid, WorkerMessageCallback callb
     return true;
 }
 
-static void recordForwardedPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t recordForwardedPacket(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
 
     if (forward_hook != NULL)
@@ -188,6 +189,7 @@ static void recordForwardedPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
 
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void envSetup(test_env_t *env)
@@ -610,7 +612,7 @@ static bool feedUpstream(test_fixture_t *fixture, sbuf_t *buf)
     bool consumed = echsnitrickUpstreamPayload(fixture->t, fixture->line, buf);
     if (! consumed)
     {
-        recordForwardedPacket(fixture->t, fixture->line, buf);
+        tunnelNextUpstreamPayload(fixture->t, fixture->line, buf);
     }
     return consumed;
 }

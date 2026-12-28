@@ -41,7 +41,8 @@ if(TARGET TrojanClient AND UNIX AND NOT APPLE)
     target_link_options(${trojan_test} PRIVATE "-Wl,--wrap=memoryAllocate")
     target_link_libraries(${trojan_test} PRIVATE ww)
     target_link_options(${trojan_test} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-      "-Wl,--wrap=bufferqueueTryPushBack" "-Wl,--wrap=wtimerReset" "-Wl,--wrap=getHRTimeUs")
+      "-Wl,--wrap=sbufCreateWithPadding"
+      "-Wl,--wrap=wtimerReset" "-Wl,--wrap=getHRTimeUs")
     if(mode STREQUAL "no_splice")
       target_compile_definitions(${trojan_test} PRIVATE WW_HAVE_SPLICE=0)
     else()
@@ -61,7 +62,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET TrojanServer)
     target_compile_definitions(${trojan_server_test} PRIVATE TROJANSERVER_TEST_CONSTANT_HASH=1)
     target_link_libraries(${trojan_server_test} PRIVATE ww)
     target_link_options(${trojan_server_test} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-      "-Wl,--wrap=bufferqueueTryPushBack" "-Wl,--wrap=memoryAllocate" "-Wl,--wrap=lineScheduleDelayedTask"
+      "-Wl,--wrap=sbufCreateWithPadding"
+      "-Wl,--wrap=memoryAllocate" "-Wl,--wrap=lineScheduleDelayedTask"
       "-Wl,--wrap=authenticationclientCanAuthenticate" "-Wl,--wrap=authenticationclientGetUserBySHA224WithProfile")
     if(mode STREQUAL "no_splice")
       target_compile_definitions(${trojan_server_test} PRIVATE WW_HAVE_SPLICE=0)
@@ -81,8 +83,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET VlessServer)
     waterwall_line_failure_test_use_tunnel(${vless_server_test} VlessServer)
     target_link_libraries(${vless_server_test} PRIVATE ww)
     target_link_options(${vless_server_test} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
+      "-Wl,--wrap=sbufCreateWithPadding"
       "-Wl,--wrap=atomicLogRateLimiterShouldLog"
-      "-Wl,--wrap=bufferqueueTryPushBack" "-Wl,--wrap=lineScheduleDelayedTask"
+      "-Wl,--wrap=lineScheduleDelayedTask"
       "-Wl,--wrap=authenticationclientGetUserByUUIDWithProfile")
     if(mode STREQUAL "no_splice")
       target_compile_definitions(${vless_server_test} PRIVATE WW_HAVE_SPLICE=0)
@@ -102,7 +105,8 @@ if(TARGET VlessClient AND UNIX AND NOT APPLE)
     waterwall_line_failure_test_use_tunnel(${vless_test} VlessClient)
     target_link_libraries(${vless_test} PRIVATE ww)
     target_link_options(${vless_test} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-      "-Wl,--wrap=bufferqueueTryPushBack" "-Wl,--wrap=wtimerReset" "-Wl,--wrap=getHRTimeUs")
+      "-Wl,--wrap=sbufCreateWithPadding"
+      "-Wl,--wrap=wtimerReset" "-Wl,--wrap=getHRTimeUs")
     if(mode STREQUAL "no_splice")
       target_compile_definitions(${vless_test} PRIVATE WW_HAVE_SPLICE=0)
     else()

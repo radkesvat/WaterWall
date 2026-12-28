@@ -92,8 +92,9 @@ static void sendBytes(stream_t *s, bool up, size_t n)
         tunnelPrevDownstreamPayload(pair->sink, s->service, buf);
 }
 
-static void consume(tunnel_t *endpoint, line_t *line, sbuf_t *buf)
+static input_result_t consume(tunnel_t *endpoint, line_t *line, input_t *incoming)
 {
+    sbuf_t    *buf      = inputTake(incoming);
     stream_t  *s        = lookup(line);
     const bool up       = endpoint == pair->sink;
     size_t    *received = up ? &s->received_up : &s->received_down;
@@ -125,6 +126,7 @@ static void consume(tunnel_t *endpoint, line_t *line, sbuf_t *buf)
         twfRequire(lineRunnableEventCount(line) && lineRunnableEventCount(pair->parent),
                    "crossed reply and carrier suffix did not queue");
     }
+    return kInputReady;
 }
 
 static void applicationEst(tunnel_t *source, line_t *line)
@@ -214,20 +216,24 @@ static void wireInit(tunnel_t *wire, line_t *line)
         tunnelHoldPressure(wire, line, true);
 }
 
-static void wireUp(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static input_result_t wireUp(tunnel_t *wire, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     ++pair->up_writes;
     pair->splice_writes += sbufIsSplice(buf);
     if (pair->pause_write && --pair->pause_write == 0)
         tunnelHoldPressure(wire, line, true);
     tunnelNextUpstreamPayload(wire, line, buf);
+    return kInputReady;
 }
 
-static void wireDown(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static input_result_t wireDown(tunnel_t *wire, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     ++pair->down_writes;
     pair->splice_writes += sbufIsSplice(buf);
     tunnelPrevDownstreamPayload(wire, line, buf);
+    return kInputReady;
 }
 
 typedef enum
@@ -639,11 +645,13 @@ static void creditStagingPressure(void)
     }
 }
 
-static void holdWire(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static input_result_t holdWire(tunnel_t *wire, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(wire == pair->wire && line == pair->parent && ! pair->held_wire && ! sbufIsSplice(buf),
                "expected a single ordinary carrier write");
     pair->held_wire = buf;
+    return kInputReady;
 }
 
 static void countReaderFinish(tunnel_t *endpoint, line_t *line)
@@ -765,11 +773,13 @@ static void orderedReaderClose(void)
     }
 }
 
-static void holdFinalData(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static input_result_t holdFinalData(tunnel_t *wire, line_t *line, input_t *input)
 {
-    holdWire(wire, line, buf);
+    discard       holdWire(wire, line, input);
+    const sbuf_t *buf = pair->held_wire;
     twfRequire(sbufGetLength(buf) > kMuxFrameLength && sbufGetRawPtr(buf)[3] == kMuxFlagData,
                "expected one final encoded DATA frame");
+    return kInputReady;
 }
 
 static void closeAfterFinalData(tunnel_t *wire, line_t *line)
@@ -1060,13 +1070,15 @@ static void carrierLossDuringData(void)
             }
 }
 
-static void returnDataDuringWrite(tunnel_t *wire, line_t *parent, sbuf_t *buf)
+static input_result_t returnDataDuringWrite(tunnel_t *wire, line_t *parent, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(parent, buf);
     sbuf_t *final   = pair->held_wire;
     pair->held_wire = NULL;
     tunnelPrevDownstreamPayload(wire, parent, final);
     tunnelCloseFrom(wire, parent);
+    return kInputReady;
 }
 
 static void finalReplyInsidePump(void)
@@ -1278,8 +1290,9 @@ static void parentLossAndReplacement(void)
     replaceParent(true);
 }
 
-static void loseCarrierDuringWrite(tunnel_t *wire, line_t *parent, sbuf_t *buf)
+static input_result_t loseCarrierDuringWrite(tunnel_t *wire, line_t *parent, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(parent, buf);
     tunnelCloseFrom(wire, parent);
     twfRequire(! lineCanStartWork(parent, wire), "retired carrier admitted another write");
@@ -1288,6 +1301,7 @@ static void loseCarrierDuringWrite(tunnel_t *wire, line_t *parent, sbuf_t *buf)
     openApplication(early);
     twfRequire(! lineTunnelIsAttached(early->app, pair->client) && pair->parents == 1,
                "a second application entered an active carrier callback");
+    return kInputReady;
 }
 
 static void reentrantBudgetRelease(void)

@@ -397,11 +397,10 @@ multiple disconnected clients; they are not global reservations.
 
 ### Splice Support
 
-Socks5Server supports splice-backed TCP CONNECT payloads. Complete client
-deliveries are materialized with `sbufEnsureOrdinary()` until the TCP setup phase
-is established, before parsing or admission during CONNECT Init. Later TCP payloads and
-necessary opaque ordering queues can retain their original buffers. Success
-replies still precede backend response bodies, and existing limits remain intact.
+Socks5Server gathers the negotiation headers from WaterWall's TCP input.
+A CONNECT body can stay in a pipe even when it arrives with the request.
+The server submits success before the original tail and any backend response.
+Closing during a partial message fails the line without starting a backend.
 
 UDP client and remote lines request ordinary reads in both directions. A UDP-only
 service also requests ordinary reads on its TCP control line during Init. In a

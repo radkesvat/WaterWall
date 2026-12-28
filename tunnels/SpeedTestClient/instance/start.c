@@ -40,9 +40,6 @@ static void speedtestclientStartStream(void *worker, void *arg1, void *arg2, voi
 
     line_t                   *l  = lineCreateForTunnel(t, real_worker->wid);
     speedtestclient_lstate_t *ls = lineGetState(l, t);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l),
-                                  state->mode == kSpeedTestClientModeUdp ? IP_PROTO_UDP : IP_PROTO_TCP);
-
     speedtestclientLinestateInitialize(ls, t, l, stream_id);
     assert(state->owned_lines[stream_id] == NULL);
     state->owned_lines[stream_id] = l;

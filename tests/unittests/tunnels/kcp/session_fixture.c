@@ -346,16 +346,20 @@ static void checkPayload(endpoint_t *ep, unsigned direction, line_t *line, sbuf_
     ep->received[direction] += sbufGetLength(payload);
     lineReuseBuffer(line, payload);
 }
-static void appPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
+static input_result_t appPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *payload = inputTake(input);
     require(t == active->source, "unexpected reply target");
     checkPayload(byApp(line), 1, line, payload);
+    return kInputReady;
 }
-static void servicePayload(tunnel_t *t, line_t *line, sbuf_t *payload)
+static input_result_t servicePayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *payload = inputTake(input);
     require(t == active->service, "unexpected service target");
     signalServiceEst(t, line, kEstOnServicePayload);
     checkPayload(byService(line), 0, line, payload);
+    return kInputReady;
 }
 static void sendBytes(endpoint_t *ep, unsigned direction, size_t size);
 static void serviceFinish(tunnel_t *t, line_t *line)
@@ -759,17 +763,21 @@ static void queueWire(unsigned direction, endpoint_t *ep, sbuf_t *packet)
         }
     }
 }
-static void wireUp(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t wireUp(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     require(t == active->wire, "unexpected wire target");
     queueWire(0, byTransport(line), packet);
+    return kInputReady;
 }
-static void wireDown(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t wireDown(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     require(t == active->wire && line == active->carrier, "server sent on a foreign carrier");
     kcp_wire_t wire;
     require(kcpWireDecode(sbufGetRawPtr(packet), sbufGetLength(packet), &wire), "server envelope invalid");
     queueWire(1, byNonce(wire.client_nonce), packet);
+    return kInputReady;
 }
 static void carrierFinish(tunnel_t *t, line_t *line)
 {
@@ -1359,12 +1367,14 @@ static void caseAsymmetricMtu(bool fec, unsigned direction, bool larger_client)
     teardown();
 }
 
-static void retainPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
+static input_result_t retainPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *payload = inputTake(input);
     require((t == active->source && byApp(line)) || (t == active->service && byService(line)),
             "retained payload reached an unexpected fixture endpoint");
     require(bufferqueueTryPushBack(active->retained_payload, &payload),
             "small KCP records exhausted the TCP adapter's retained allocation budget");
+    return kInputReady;
 }
 
 static void caseRetainedReceive(bool fec, unsigned direction)
@@ -1437,7 +1447,8 @@ static void caseZeroWindowReopen(bool fec)
      * behind the local send gate until ACK progress clears pressure. */
     require(lineIsAlive(ep->app) && ep->received[0] == 0 && ep->pauses[0] == 1 &&
                 ikcp_waitsnd(kcpSessionControlBlock(ep->client_session)) >= 40 &&
-                lineQueuedPayloadCount(ep->app, true) == 63 && lineQueuedCost(ep->app, true).bytes == 63U * 65536,
+                lineQueuedPayloadCount(ep->app, true) == 63 && lineQueuedCost(ep->app, true).bytes == 63U * 65536 &&
+                lineInputCost(ep->app, true).charge == lineQueuedCost(ep->app, true).charge,
             "zero-window input was dropped or admitted out of order");
     clock_us += 10000;
     wloopUpdateTime(getWorkerLoop(0));
@@ -1447,7 +1458,8 @@ static void caseZeroWindowReopen(bool fec)
     // Each pending write can require another ACK turn before the next.
     for (unsigned i = 0; i < 200 && ep->resumes[0] == 0; ++i)
         pump(10);
-    require(lineIsAlive(ep->app) && ep->received[0] == 4 * 1024 * 1024 && ep->pauses[0] == 1 && ep->resumes[0] == 1,
+    require(lineIsAlive(ep->app) && ep->received[0] == 4 * 1024 * 1024 && ep->pauses[0] == 1 && ep->resumes[0] == 1 &&
+                lineInputCost(ep->app, true).charge == 0,
             "reopened window did not drain every accepted callback and release pressure");
     closeApp(ep);
     pump(100);

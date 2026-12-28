@@ -21,6 +21,13 @@ typedef struct mux_parent_output_s
  * Credit owns separate packed queues but uses the same carrier observations. */
 static inline size_t muxOutputCharge(const mux_parent_output_t *output)
 {
+    return lineInputCost(output->carrier, output->upstream).charge;
+}
+
+/* Only undelivered output is a drainable backlog. A downstream decoder
+ * may have to receive another frame to consume its charged prefix. */
+static inline size_t muxOutputBacklog(const mux_parent_output_t *output)
+{
     return lineQueuedCost(output->carrier, output->upstream).charge;
 }
 

@@ -37,8 +37,9 @@ typedef struct halfduplexclient_pair_s
     line_t                          *main;
     line_t                          *upload;
     line_t                          *download;
-    buffer_queue_t                   pending;
-    buffer_budget_t                  budget;
+    // A departed application leaves at most its current WW item.
+    sbuf_t                          *detached_upload;
+    buffer_pool_t                   *detached_pool;
     uint8_t                          pair_id[kHLFDPairIdSize];
     close_drain_t                    deadline;
     unsigned                         refs;
@@ -57,8 +58,6 @@ typedef struct halfduplexclient_lstate_s
 
 enum
 {
-    kHalfDuplexClientMaxPendingBytes  = 2 * 1024 * 1024,
-    kHalfDuplexClientMaxPendingCharge = 8U * 1024U * 1024U,
     kTunnelStateSize                  = sizeof(halfduplexclient_tstate_t),
     kLineStateSize                    = sizeof(halfduplexclient_lstate_t)
 };
@@ -70,11 +69,11 @@ bool halfduplexclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void halfduplexclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void halfduplexclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void halfduplexclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t halfduplexclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void halfduplexclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void halfduplexclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void halfduplexclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t halfduplexclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 static inline bool halfduplexclientTransportPaused(const halfduplexclient_pair_t *pair)
 {

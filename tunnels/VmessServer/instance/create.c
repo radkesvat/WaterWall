@@ -414,7 +414,6 @@ static bool vmessserverParseProtocolOptions(vmessserver_tstate_t *ts, const cJSO
                     &replay->jitter_ms))
         return false;
 
-    replay->max_batch_bytes = kVmessServerMaxPendingBytes;
     if (replay->delay_ms == 0 && replay->jitter_ms > 0)
         LOGD("VmessServer: fallback-intentional-delay-jitter-ms is ignored because fallback-intentional-delay-ms is 0");
 
@@ -580,6 +579,10 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
         vmessserverTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }
+    const uint8_t encrypted              = (1U << kVmessServerModeAes) | (1U << kVmessServerModeChaCha);
+    t->required_input_upstream           = ts->allowed_security & encrypted ? VMESS_MAX_BODY_WIRE_SIZE
+                                           : ts->allowed_security & (1U << kVmessServerModeNone) ? UINT16_MAX
+                                                                                                 : VMESS_REQUEST_WIRE_MAX;
     const bool                  stream   = ts->allow_connect;
     const bool                  datagram = ts->allow_udp && (ts->allowed_security & kVmessServerSecurityUdp) != 0;
     const enum node_layer_group logical_side =
@@ -590,5 +593,6 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
         ts->user_controller_node.layer_group_prev_node = logical_side;
         ts->user_controller_node.layer_group_next_node = logical_side;
     }
+    t->separate_input_lines = true;
     return t;
 }

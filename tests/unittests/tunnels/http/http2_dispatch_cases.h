@@ -265,8 +265,9 @@ ssize_t __wrap_send(int fd, const void *buf, size_t length, int flags)
     return (ssize_t) length;
 }
 
-static void tlsCapture(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static input_result_t tlsCapture(tunnel_t *wire, line_t *line, input_t *input)
 {
+    sbuf_t    *buf   = inputTake(input);
     const bool delay = secure.armed;
     twfRequire(wire == tlsWire() && line == f.line && ! secure.pending, "unexpected TLS wire entry");
     if (delay)
@@ -288,6 +289,7 @@ static void tlsCapture(tunnel_t *wire, line_t *line, sbuf_t *buf)
         for (unsigned i = 0; i < 2 * kTunnelDispatchQuantum; ++i)
             httpReceive(f.http, line, bufferpoolGetSmallBuffer(f.env.pool));
     }
+    return kInputReady;
 }
 
 static void checkTcpPressure(void)
@@ -299,7 +301,7 @@ static void checkTcpPressure(void)
 
 #endif
 
-static void inspectWire(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static void inspectWirePiece(tunnel_t *wire, line_t *line, sbuf_t *buf)
 {
     twfRequire(wire == writer.wire && line == f.line && ! writer.gate, "encoded output crossed the wrong gate");
     const bool first = ! writer.data_frames;
@@ -327,6 +329,12 @@ static void inspectWire(tunnel_t *wire, line_t *line, sbuf_t *buf)
     if (writer.mode >= kTerminalPiece && writer.mode <= kStopTerminal && writer.partial &&
         (writer.header[4] & NGHTTP2_FLAG_END_STREAM) && writer.remaining <= bufferpoolGetLargeBufferSize(f.env.pool))
         wireGate(true);
+}
+
+static input_result_t inspectWire(tunnel_t *wire, line_t *line, input_t *input)
+{
+    inspectWirePiece(wire, line, inputTake(input));
+    return kInputReady;
 }
 
 static tunnel_readiness_t checkWirePiece(tunnel_t *t, line_t *line, const sbuf_t *buf, tunnel_payload_plan_t *plan)
@@ -720,10 +728,12 @@ static void directOutputTurns(writer_mode_t mode)
     closeWriter();
 }
 
-static void closeOnControl(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static input_result_t closeOnControl(tunnel_t *wire, line_t *line, input_t *input)
 {
-    inspectWire(wire, line, buf);
+    sbuf_t *buf = inputTake(input);
+    inspectWirePiece(wire, line, buf);
     tunnelCloseFrom(wire, line);
+    return kInputReady;
 }
 
 static void blockedWireLeaves(bool queued, bool close_on_write)

@@ -170,11 +170,11 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, vmessserver_lsta
     ts->owned_backends[wid] = remote;
     /* A fresh creator cannot receive reverse Finish before the flow,
      * authentication continuation or parser wake returns. */
-    if (client->replies_throttled)
+    if (client->replies_throttled && ! tunnelFinishIsDeferred(t, client_l))
         tunnelHoldDownstreamInput(t, remote_l);
     tunnelNextUpstreamInit(t, remote_l);
     vmessserverBackendChanged(remote);
-    if (! client->packetaddr)
+    if (! client->packetaddr && ! tunnelFinishIsDeferred(t, client_l))
         vmessserverWatchUdpPermission(client);
     return remote_l;
 }
@@ -203,7 +203,10 @@ bool vmessserverDeliverUdp(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls, 
         {
             vmessserverReason(ls, kVmessServerReasonPacketAddr);
             lineReuseBuffer(line, payload);
-            tunnelCloseFrom(t, line);
+            if (tunnelFinishIsDeferred(t, line))
+                tunnelFailLine(t, line);
+            else
+                tunnelCloseFrom(t, line);
             return false;
         }
         ip_addr_t ip = {0};
@@ -225,7 +228,10 @@ bool vmessserverDeliverUdp(tunnel_t *t, line_t *line, vmessserver_lstate_t *ls, 
          * the carrier available for further datagrams. */
         if (ls->packetaddr)
             return true;
-        tunnelCloseFrom(t, line);
+        if (tunnelFinishIsDeferred(t, line))
+            tunnelFailLine(t, line);
+        else
+            tunnelCloseFrom(t, line);
         return false;
     }
     vmessserver_tstate_t *ts = tunnelGetState(t);

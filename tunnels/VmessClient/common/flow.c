@@ -6,7 +6,7 @@ static void sendDueRequest(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
     if (ls->phase != kVmessClientPhaseClosed && ! ls->request_sent && firstPayloadWindowIsDue(&ls->first_payload))
-        vmessclientTransmit(t, l, NULL);
+        discard vmessclientTransmit(t, l, NULL);
 }
 
 void vmessclientSendIdleHeader(vmessclient_lstate_t *ls)
@@ -73,15 +73,11 @@ void vmessclientOnNextEstablished(tunnel_t *t, line_t *l, vmessclient_lstate_t *
 /* Only application Payload supplies a body. A first-write deadline can
  * send a header alone and immediately lose its slot. A UDP application
  * owns a separate carrier, with exactly one body per handoff. */
-void vmessclientTransmit(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool vmessclientTransmit(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
     vmessclient_tstate_t       *ts          = tunnelGetState(t);
     const bool                  header_only = buf == NULL;
-    buffer_budget_reservation_t active      = {0};
-    if (! header_only && ! vmessclientAdmitInput(ls, &buf, &active))
-        return;
-
     do
     {
         size_t available = header_only ? 0 : sbufGetLength(buf);
@@ -128,12 +124,10 @@ void vmessclientTransmit(tunnel_t *t, line_t *l, sbuf_t *buf)
                 atomicIncU64Relaxed(&ts->stats.tx_wraps);
 
             sbufShiftRight(buf, take);
-            bufferbudgetReservationSetBytes(&active, sbufGetLength(buf));
             if (sbufGetLength(buf) == 0)
             {
                 lineReuseBuffer(l, buf);
                 buf = NULL;
-                bufferbudgetReservationRelease(&active);
             }
         }
         sbufSetLength(frame, prefix + written);
@@ -141,11 +135,14 @@ void vmessclientTransmit(tunnel_t *t, line_t *l, sbuf_t *buf)
         assert(buf == NULL || (! header_only && ls->kind == kVmessClientLineKindDirect));
         tunnelNextUpstreamPayload(t, l, frame);
     } while (buf != NULL);
-    return;
+    return true;
 
 failed:
     if (buf != NULL)
         lineReuseBuffer(l, buf);
-    bufferbudgetReservationRelease(&active);
-    vmessclientCloseLine(t, l, kVmessClientCloseInternal);
+    if (tunnelFinishIsDeferred(t, l))
+        tunnelFailLine(t, l);
+    else
+        vmessclientCloseLine(t, l, kVmessClientCloseInternal);
+    return false;
 }

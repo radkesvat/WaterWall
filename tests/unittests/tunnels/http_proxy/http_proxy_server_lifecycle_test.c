@@ -59,10 +59,8 @@ static void requireOrdinarySlots(void)
         return;
     for (unsigned d = 0; d < 2; ++d)
     {
-        const hps_direction_state_t *dir     = &session()->directions[d];
-        const sbuf_t                *slots[] = {dir->input, dir->output, dir->deferred, dir->incoming};
-        for (unsigned i = 0; i < ARRAY_SIZE(slots); ++i)
-            require(! slots[i] || ! sbufIsSplice(slots[i]), "splice wrapper retained in HTTP session");
+        const sbuf_t *header = session()->directions[d].output;
+        require(! header || ! sbufIsSplice(header), "generated HTTP header is pipe-backed");
     }
 }
 
@@ -200,8 +198,8 @@ static void recordPayload(bool downstream, line_t *l, sbuf_t *b)
     size_t  capacity = downstream ? sizeof(received) : sizeof(sent);
     size_t  n        = sbufGetLength(b);
     require(n < capacity - *used, "test output capacity");
-    if (! downstream)
-        require(sbufGetHeadroom(b) >= 64, "rewritten buffer lost chain padding");
+    require(sbufGetHeadroom(b) >= bufferpoolGetLargeBufferPadding(lineGetBufferPool(l)),
+            "proxy header or replayed input lost onward padding");
     last_wrapper[downstream] = (uintptr_t) b;
     splice_writes[downstream] += sbufIsSplice(b);
     sbufReadRangeToMemory(b, output + *used, (uint32_t) n);
@@ -229,8 +227,9 @@ static void previousEst(tunnel_t *t, line_t *l)
         clientClose();
 }
 
-static void previousPayload(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t previousPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     require(t == prev, "response reached the wrong source");
     recordPayload(true, l, b);
     if (close_on == 3)
@@ -240,6 +239,7 @@ static void previousPayload(tunnel_t *t, line_t *l, sbuf_t *b)
         pause_response = false;
         submitClientPressure(true);
     }
+    return kInputReady;
 }
 
 static twf_payload_gate_t relay_gates[2];
@@ -296,14 +296,15 @@ static void backendInit(tunnel_t *t, line_t *l)
     in_backend_init = false;
 }
 
-static void backendPayload(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t backendPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     require(t == backend, "request reached the wrong backend");
     recordPayload(false, l, b);
     if (finish_request)
     {
         backendEof();
-        return;
+        return kInputReady;
     }
     if (request_writes == 1 && establish_on_request)
         tunnelPrevDownstreamEst(t, l);
@@ -314,6 +315,7 @@ static void backendPayload(tunnel_t *t, line_t *l, sbuf_t *b)
     }
     if (request_writes == 1 && answer_on_request)
         tunnelPrevDownstreamPayload(t, l, makeInput(l, ok_response, representation));
+    return kInputReady;
 }
 
 static void resetClient(tunnel_chain_t *chain)
@@ -557,7 +559,7 @@ static void httpBodyCases(tunnel_chain_t *chain)
                   "Transfer-Encoding: chunked\r\nTrailer: X-End\r\n\r\n"
                   "3\r\nxyz\r\n0\r\nX-End: yes\r\n\r\n");
         requireExchangeClosed();
-        require(! splice_writes[0] && ! splice_writes[1], "HTTP body escaped as splice");
+        requireOrdinarySlots();
         if (http10)
             require(! strstr(received, "103") && ! strstr(received, "Transfer-Encoding") &&
                         strstr(received, "\r\n\r\nxyz") && ! strstr(received, "X-End"),
@@ -703,8 +705,8 @@ static void blockedRelay(tunnel_chain_t *chain)
         wloopLeaveOperation(getWorkerLoop(0));
         settleServer();
         require(! sent_len && tunnelReceiverPayloadPending(next, client, true) &&
-                    session()->directions[kHpsUpstream].deferred && tunnelReceiverPayloadPending(proxy, client, true),
-                "expected a parked upload on each side of the private suffix");
+                    tunnelInputBytes(proxy, client, true) == 2 && tunnelReceiverPayloadPending(proxy, client, true),
+                "expected a parked upload on each side of the delivered suffix");
         if (first)
         {
             finish_request = true;
@@ -1155,6 +1157,7 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     }
     tunnel_t       *path[] = {prev, proxy, next, fallback, entry, local_proxy};
     tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
+    chain->supports_splice = WW_HAVE_SPLICE;
     singleExchange(chain);
     httpStartupCases(chain);
     connectAdmissionCases(chain);

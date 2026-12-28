@@ -23,7 +23,6 @@ typedef struct mux_credit_config_s
     mux_credit_worker_t *worker;
     mux_memory_budget_t *memory_budget; // Optional. Owns write_limit until the last pump unwinds.
     mux_parent_output_t *output;
-    splice_stream_t     *stream;
     mux_pressure_t      *pressure;
     mux_orientation_t    orientation;
     uint32_t             slots, child_limit, resume_threshold, parent_limit, write_limit;
@@ -66,12 +65,13 @@ void muxCreditAttach(mux_credit_parent_t *credit, mux_cid_t cid, line_t *child, 
                      buffer_queue_t *queue);
 void muxCreditDetach(mux_credit_parent_t *credit, mux_cid_t cid, bool reset);
 
-/* Each operation below can close either exact line. Input transfers on all
- * paths. Start after carrier Init (client) or before Est (server). Output waits
+/* Each operation below can close either exact line. Only the carrier frame
+ * can borrow and advance input. Start after carrier Init (client) or before Est (server). Output waits
  * resume the pump when the carrier can write again. */
 void muxCreditStart(mux_credit_parent_t *credit);
 void muxCreditPump(mux_credit_parent_t *credit);
-void muxCreditReceive(mux_credit_parent_t *credit, sbuf_t *buf);
+input_result_t muxCreditReceive(mux_credit_parent_t *credit, stream_input_t *stream);
+size_t         muxCreditAssemblyCharge(const mux_credit_parent_t *credit);
 /* On received carrier Finish, after closing admission but before
  * detaching any child. Transfer complete residual input to live CIDs. */
 void muxCreditFinishInput(mux_credit_parent_t *credit);

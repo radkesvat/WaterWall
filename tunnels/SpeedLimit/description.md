@@ -122,9 +122,8 @@ If the limit is `1 MB/s` and Waterwall is running with `4` workers, the practica
 
 Use this for stream traffic where data should wait.
 
-When a stream payload needs more credit, `SpeedLimit` retains it and
-holds further input in that direction. WaterWall pauses the source and
-queues in-flight input. A worker timer handles credit refill. WaterWall
+When a stream payload needs more credit, WaterWall keeps the unpaid
+suffix ahead of later input and pauses the source in that direction. A worker timer handles credit refill. WaterWall
 wakes the writer when a blocked receiver becomes ready, even without
 a new packet or a timer tick.
 
@@ -268,8 +267,8 @@ Packet Finish discards both queues, forwards in its
 received direction and preserves the worker packet line.
 
 In stream `pause` mode, orderly `Finish` submits accepted bytes to
-the open receiver in FIFO order. This can release up to 16 MiB without
-waiting for rate credit or for a consumer hold to clear. Blocked output stays ahead
+the open receiver in order, in pieces of at most 1 MiB. This drain
+can proceed without rate credit or a release of consumer pressure. Blocked output stays ahead
 of onward `Finish` in WaterWall even after this node releases its local
 state. Loss of required stream output or expiry of the closing deadline
 aborts the line.
@@ -279,29 +278,31 @@ After `UdpOverTcpClient` this rule applies to the framed TCP stream. After
 
 ### Splice support and bounded retention
 
-Each direction has a separate FIFO bounded by 16 MiB of logical payload, 32 MiB of
-retained buffer capacity charge. Empty buffers still consume charge. Admission refusal closes the affected TCP connection
-and releases both queues. Loss of required bytes for a live receiver aborts the line.
+WaterWall charges unread stream bytes, later queued deliveries and
+temporary split storage to the line's data budget. Empty deliveries
+still use storage and pass once without consuming rate credit. If the
+line cannot retain required bytes, it aborts the connection.
+
+On a worker packet line, each direction has a separate queue for
+whole packets. Its limits are 16 MiB of payload and 32 MiB of retained
+buffer charge.
 
 When a stream reader leaves permanently, SpeedLimit discards its pending
 replies without waiting for more credit. It releases any hold caused by
 those replies so earlier writes in the other direction can finish.
 
-A normal stream can retain one accepted input per direction, including
-any prepared slice and its suffix. Further arrivals wait in WaterWall's
-separate line queue. The writer waits without polling while the consumer
-is paused or the next receiver lacks capacity. The source resumes after
-the final handoff, replay and release of consumer pressure. A capacity
-stall during replay keeps the same source hold. Timer creation or reset failure aborts the stream and
-releases both queues.
+The writer waits without polling while a consumer is paused or lacks
+capacity. The source resumes after the last handoff, replay and release
+of consumer pressure. A capacity stall during replay keeps the same
+source hold. Timer creation or reset failure aborts the stream.
 
 Rate credit uses elapsed monotonic time. Normal-line output reserves
 credit before submission. Canceled delivery returns the reservation
 to its bucket up to capacity, including a shared bucket whose sender
-has already retired. Stream handoffs from the FIFO use at most 1 MiB.
+has already retired. Each paced stream handoff carries at most 1 MiB.
 
 The node advertises `kNodeFlagSupportsSplice`. Whole-buffer forwarding and queued
-payloads preserve private pipes. In `pause` mode, partial grants use `sbufMoveRangeTo()`
+payloads preserve private pipes. In `pause` mode, partial grants use `streamTakeBytes()`
 to move exactly the granted bytes into an independent pipe, with ordinary fallback
 if pipe allocation or transfer cannot complete. The older remainder stays ahead of
 nested input. Token accounting includes resident prefixes and pipe bodies. `drop`

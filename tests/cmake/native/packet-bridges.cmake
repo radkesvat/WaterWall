@@ -259,7 +259,7 @@ if(LINUX AND TARGET Ipv4StreamCodec)
       if(bridge STREQUAL "PacketsToStream")
         target_compile_definitions(${input_test} PRIVATE TEST_PACKETS_TO_STREAM=1)
       endif()
-      target_link_options(${input_test} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=sbufAppendMerge")
+      target_link_options(${input_test} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
       target_link_libraries(${input_test} PRIVATE Ipv4StreamCodec ww)
       add_waterwall_unit_test(waterwall.${bridge_lower}_input_unit ${input_test}
         "unit;tunnels;ipv4;framing;reentrant;lifetime;ownership")

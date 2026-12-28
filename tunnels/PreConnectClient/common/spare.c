@@ -139,17 +139,14 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
     }
 
     /* Withdrawal can be observed before the peer Finish reaches us. */
-    if (! taken && (origin == kPreConnectClientCloseFromNext || origin == kPreConnectClientCloseWithdrawn ||
-                    origin == kPreConnectClientCloseHeldOverflow))
+    if (! taken && (origin == kPreConnectClientCloseFromNext || origin == kPreConnectClientCloseWithdrawn))
     {
         preconnectclientRecordFailure(pool);
     }
 
     preconnectclientCancelProgress(spare);
-    const bool failed = carrier->aborting || (taken && application->aborting) ||
-                        origin == kPreConnectClientCloseHeldOverflow || wloopIsQuiescing(getCurrentWorkerLoop());
-    bufferqueueDestroy(&spare->pending_payloads);
-    bufferbudgetAssertEmpty(&spare->pending_budget);
+    const bool failed =
+        carrier->aborting || (taken && application->aborting) || wloopIsQuiescing(getCurrentWorkerLoop());
     /* Unlink the pair before any notification. A queued Finish can win
      * the peer slot before its local close reaches the worker FIFO. */
     preconnectclient_lstate_t *carrier_state = lineGetState(carrier, t);
@@ -298,11 +295,6 @@ void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(carrier), IP_PROTO_TCP);
 
     *spare = (preconnectclient_spare_t) {.t = t, .carrier = carrier, .phase = kPreConnectClientSpareConnecting};
-    bufferbudgetInit(
-        &spare->pending_budget,
-        (buffer_budget_cost_t) {.bytes = kPreConnectClientHeldBytes, .charge = kPreConnectClientHeldCharge});
-    bufferqueueInitEmpty(&spare->pending_payloads);
-    bufferqueueAttachBudget(&spare->pending_payloads, &spare->pending_budget);
     preconnectclientLinestateInitialize(lineGetState(carrier, t), spare);
     preconnectclientRegisterSpare(pool, spare);
 

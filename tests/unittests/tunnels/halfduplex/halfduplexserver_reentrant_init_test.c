@@ -139,33 +139,12 @@ void halfduplexserverPendingMissTestSeam(bool is_upload)
 static WTHREAD_ROUTINE(pendingClaimThreadMain)
 {
     pending_claim_thread_t *claim = userdata;
-    claim->decision = halfduplexserverTestPendingClaim(claim->ts, claim->ls, claim->pair_id, claim->is_upload, NULL);
+    claim->decision = halfduplexserverTestPendingClaim(claim->ts, claim->ls, claim->pair_id, claim->is_upload);
     return 0;
 }
 
 bool    __wrap_wloopDefer(wloop_t *loop, wloop_deferred_t *item, WLoopDeferredFn run, void *userdata);
 bool    __real_wloopDefer(wloop_t *loop, wloop_deferred_t *item, WLoopDeferredFn run, void *userdata);
-sbuf_t *__real_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict b1, sbuf_t *restrict b2);
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict b1, sbuf_t *restrict b2);
-
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict b1, sbuf_t *restrict b2)
-{
-    sbuf_t *merged = __real_sbufAppendMerge(pool, b1, b2);
-
-    /* The merge recycles b2 inside ww's LTO unit, beyond the ordinary
-     * bufferpoolReuseBuffer linker wrapper. Mirror that ownership settlement
-     * in this test-only ledger. */
-    twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, b2);
-    twfLedgerRemember(g_twf_buffers.recycled, &g_twf_buffers.recycled_count, b2, "too many merged buffers to track");
-    if (merged != b1)
-    {
-        twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, b1);
-        twfLedgerRemember(
-            g_twf_buffers.live, &g_twf_buffers.live_count, merged, "too many grown merged buffers to track");
-    }
-    return merged;
-}
-
 static bool refuse_next_defer;
 
 bool __wrap_wloopDefer(wloop_t *loop, wloop_deferred_t *item, WLoopDeferredFn run, void *userdata)
@@ -260,6 +239,7 @@ static tunnel_t *makeServer(tunnel_t *owner)
         ts->upload_line_map                     = hmap_cons_t_with_capacity(kHmapCap);
         ts->download_line_map                   = hmap_cons_t_with_capacity(kHmapCap);
     }
+    t->required_input_upstream = kHLFDIntroSize;
     t->onLineCleanup = halfduplexserverCleanup;
     t->onProtocolProgress = halfduplexserverProgress;
     t->fnInitU            = halfduplexserverTunnelUpstreamInit;
@@ -404,9 +384,7 @@ static void runRejectedPairingCase(bool upload_first, transport_close_case_t clo
                        (unsigned) direct_download + fallback,
                        "secondary notification ran inside another tunnel's callback");
     twfRequireEqualU32(fixture.scheduled_closes, 1, "the upload transport close was not scheduled exactly once");
-    twfRequireEqualU32(twfRecycleCount(),
-                       splice_inputs && WW_HAVE_SPLICE ? 4 : 2,
-                       "intro buffers and materialized outputs were not recycled exactly once");
+    twfRequireEqualU32(twfRecycleCount(), 2, "intro buffers were not recycled exactly once");
     twfRequire(lineIsAlive(fixture.upload_line) != fallback, "upload close admission order changed");
     if (! refused)
     {
@@ -561,8 +539,9 @@ static void protocolMainInit(tunnel_t *next, line_t *line)
     ++fixture->main_init_count;
 }
 
-static void protocolMainPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t protocolMainPayload(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t                              *buf     = inputTake(input);
     halfduplexserver_protocol_fixture_t *fixture = g_protocol_fixture;
     twfRequire(fixture != NULL && next == fixture->next && line == fixture->main_line,
                "protocol fixture forwarded payload on the wrong main line");
@@ -574,6 +553,7 @@ static void protocolMainPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
     fixture->forwarded_length = sbufGetLength(buf);
     memoryCopy(fixture->forwarded_payload, sbufGetRawPtr(buf), fixture->forwarded_length);
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void protocolFixtureSetupOwner(halfduplexserver_protocol_fixture_t *fixture, bool paired)
@@ -1039,8 +1019,9 @@ static void caseSimultaneousOppositeRolesCannotBothMiss(void)
 }
 
 static uint32_t waiting_expected;
-static void     waitingPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t waitingPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     twfRequire(! sbufIsSplice(buf) && sbufGetHeadroom(buf) >= 64, "waiting replay representation/padding changed");
     const uint32_t length = sbufGetLength(buf);
@@ -1051,6 +1032,7 @@ static void     waitingPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         twfRequire(sbufGetMutablePtr(buf)[i] == 0x71, "waiting HalfDuplex body bytes changed");
     g_protocol_fixture->forwarded_length += length;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 static void caseWaitingBoundary(uint32_t large, uint32_t total, bool append, bool available)
 {
@@ -1101,8 +1083,9 @@ static void caseWaitingBoundary(uint32_t large, uint32_t total, bool append, boo
 }
 
 static sbuf_t *expected_direct;
-static void    protocolDirect(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t protocolDirect(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t                              *buf     = inputTake(input);
     halfduplexserver_protocol_fixture_t *fixture = g_protocol_fixture;
     twfRequire(t == (line == fixture->main_line ? fixture->next : protocolIngress(fixture, line)->prev),
                "direct payload targeted wrong branch");
@@ -1110,6 +1093,7 @@ static void    protocolDirect(tunnel_t *t, line_t *line, sbuf_t *buf)
     buf = halfduplexTestMaterialize(lineGetBufferPool(line), buf);
     twfRequire(sbufGetLength(buf) == 5 && memoryEqual(sbufGetRawPtr(buf), "later", 5), "direct body changed");
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void caseSpliceFragments(void)
@@ -1130,12 +1114,13 @@ static void caseSpliceFragments(void)
             tunnelUpstreamPayload(protocolIngress(&fixture, up),
                                   up,
                                   halfduplexTestBytes(fixture.env.pool, upload, split, split % 2 == 0, split / 2));
-            halfduplexserver_lstate_t *ls = lineGetState(up, protocolIngress(&fixture, up));
-            twfRequire(ls->buffering == NULL || ! sbufIsSplice(ls->buffering), "partial intro retained splice");
+            tunnel_t *ingress = protocolIngress(&fixture, up);
+            twfRequire(tunnelInputBytes(ingress, up, true) == (split == kHLFDIntroSize ? 0 : split),
+                       "partial intro did not stay in WW until complete");
             protocolSendBytes(&fixture, up, upload + split, sizeof(upload) - split);
             if (! download_first)
             {
-                twfRequire(ls->buffering && ! sbufIsSplice(ls->buffering), "waiting upload retained splice");
+                twfRequire(tunnelInputBytes(ingress, up, true) == 4, "waiting upload lost its body");
                 protocolSendBytes(&fixture, up, (const uint8_t *) "tail", 4);
                 protocolSendBytes(&fixture, down, download, 17);
             }
@@ -1176,12 +1161,11 @@ static void caseSetupClosureAndRefusal(void)
             protocolSendBytes(&fixture, up, data, waiting ? 17 : 3);
             if (failure != 0)
             {
-                sbuf_t *buf = halfduplexTestBytes(fixture.env.pool, data, sizeof(data), true, 63000);
-                // The combined setup length must fail geometry validation
-                // before any access to this synthetic body length.
-                buf      = halfduplexTestMaterialize(fixture.env.pool, buf);
-                buf->len = UINT32_MAX;
-                tunnelUpstreamPayload(protocolIngress(&fixture, up), up, buf);
+                // Refuse the next valid prefix or body under the actual line envelope.
+                twfRequire(lineTryRebindBudget(up->creator, up, true, NULL, lineInputCost(up, true).charge),
+                           "failed to install the test ceiling");
+                const size_t prefix = waiting ? kHLFDIntroSize : 3;
+                protocolSendBytes(&fixture, up, data + prefix, sizeof(data) - prefix);
                 twfRequire(fixture.transport_finish_count == 1, "setup refusal did not close borrowed input");
                 halfduplexserver_tstate_t *ts = tunnelGetState(fixture.halfduplex);
                 twfRequire(hmap_cons_t_size(&ts->upload_line_map) == 0, "setup refusal left waiting entry");
@@ -1275,7 +1259,7 @@ static void orderRetry(tunnel_t *t, line_t *line)
         twfRequire(tunnelYieldWriter(t, line, true) == kTunnelFlowWaiting, "failed to yield the final upload");
     }
 }
-static void orderPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static void captureOrder(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     discard t;
     twfRequire(! order.in_init, "upload Payload entered next before Init returned");
@@ -1315,6 +1299,12 @@ static void orderPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
         order.direct    = halfduplexTestBytes(f->env.pool, "E", 1, true, 0);
         tunnelUpstreamPayload(protocolIngress(f, order.upload), order.upload, order.direct);
     }
+}
+
+static input_result_t orderPayload(tunnel_t *t, line_t *line, input_t *input)
+{
+    captureOrder(t, line, inputTake(input));
+    return kInputReady;
 }
 static void orderInit(tunnel_t *t, line_t *line)
 {
@@ -1450,14 +1440,16 @@ static void casePairingOrder(void)
         }
 }
 
-static void holdAfterTail(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t holdAfterTail(tunnel_t *t, line_t *line, input_t *input)
 {
-    orderPayload(t, line, buf);
+    sbuf_t *buf = inputTake(input);
+    captureOrder(t, line, buf);
     if (order.callbacks != 2)
-        return;
+        return kInputReady;
     for (unsigned i = 0; i <= kTunnelDispatchQuantum; ++i)
         tunnelPrevDownstreamEst(t, line);
     tunnelHoldPressure(t, line, true);
+    return kInputReady;
 }
 
 static void caseTailPressure(void)
@@ -1489,10 +1481,11 @@ static void caseParkedService(void)
     twfParkPayload(&gate, f.next, f.main_line, true);
     protocolDispatchServiceAndTransport(&f);
     halfduplexserver_lstate_t *service = lineGetState(f.main_line, f.halfduplex);
-    twfRequire(tunnelPayloadPending(f.main_line, true) && ! service->startup_initial &&
+    twfRequire(tunnelPayloadPending(f.main_line, true) && ! service->initial_bytes &&
                    tunnelNotifyPending(f.halfduplex, f.main_line, true, kNotifyDelivery) &&
                    ! tunnelDispatchHasRunnableEntries(f.main_line) && ! wloopDeferPending(&service->close_deferred) &&
-                   orderHeld() && ! f.forwarded_length && bufferqueueGetEntryCount(&service->startup_pending) == 1,
+                   orderHeld() && ! f.forwarded_length &&
+                   tunnelInputBytes(protocolIngress(&f, order.upload), order.upload, true) == 3,
                "parked service handoff advanced replay or released the upload");
     tunnelHoldPressure(f.next, f.main_line, true);
     tunnelReleaseInput(f.next, f.main_line, true);
@@ -1538,19 +1531,23 @@ static void caseUploadFinishDrainsPausedService(bool service_closes, bool expire
     twfSetTimeMS(0);
 }
 
-static void orderDrainPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t orderDrainPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t                              *buf = inputTake(input);
     halfduplexserver_protocol_fixture_t *f = g_protocol_fixture;
     twfRequire(f->closing_transport == NULL, "service output ran inside the originating upload close");
-    orderPayload(t, line, buf);
+    captureOrder(t, line, buf);
     tunnelDownstreamPayload(f->halfduplex, line, halfduplexTestBytes(f->env.pool, "R", 1, false, 0));
+    return kInputReady;
 }
 
-static void orderDrainResponse(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t orderDrainResponse(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(line == order.download && g_protocol_fixture->closing_transport == NULL,
                "response did not reach the download after the upload close unwound");
-    twfPrevPayload(t, line, buf);
+    twfRecordPrevPayload(t, line, buf);
+    return kInputReady;
 }
 
 static void initWithUploadBurst(tunnel_t *t, line_t *main)
@@ -1564,13 +1561,15 @@ static void initWithUploadBurst(tunnel_t *t, line_t *main)
     tunnelHoldUpstreamInput(t, main);
 }
 
-static void reblockService(tunnel_t *t, line_t *main, sbuf_t *buf)
+static input_result_t reblockService(tunnel_t *t, line_t *main, input_t *input)
 {
-    orderPayload(t, main, buf);
+    sbuf_t *buf = inputTake(input);
+    captureOrder(t, main, buf);
     if (order.callbacks == 3)
     {
         tunnelHoldUpstreamInput(t, main);
     }
+    return kInputReady;
 }
 
 static void caseReblockedUpload(bool finish, bool reply)
@@ -1902,114 +1901,97 @@ static void caseUploadEofBeforeDownload(unsigned mode)
     protocolFixtureTeardown(&f);
 }
 
-static unsigned budget_dimension;
-static bool     budget_overflow;
-static size_t   budget_delivered;
-static void     budgetPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static bool   budget_overflow;
+static size_t budget_length;
+static size_t budget_delivered;
+
+static input_result_t budgetPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
-    twfRequire(! order.in_init && ! sbufIsSplice(buf), "budget replay bypassed Init or materialization");
-    budget_delivered += sbufGetLength(buf);
+    twfRequire(! order.in_init && ! sbufIsSplice(buf) && sbufGetLength(buf) <= kTunnelPayloadHandoffBytes,
+               "budget replay bypassed Init, representation or piece size");
+    for (size_t i = 0; i < sbufGetLength(buf); ++i)
+    {
+        const size_t  index    = budget_delivered++;
+        const uint8_t expected = index < 3 ? (uint8_t) "OLD"[index] : 0x71;
+        twfRequire(sbufGetRawPtr(buf)[i] == expected, "retained upload bytes were displaced");
+    }
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
+
 static void budgetInit(tunnel_t *t, line_t *line)
 {
     protocolMainInit(t, line);
-    order.in_init                               = true;
-    halfduplexserver_protocol_fixture_t *f      = g_protocol_fixture;
-    halfduplexserver_lstate_t           *ls     = lineGetState(line, f->halfduplex);
-    buffer_budget_cost_t                 limits = bufferbudgetGetLimits(&ls->startup_budget);
-    twfRequire(limits.bytes == 2 * 1024 * 1024 && limits.charge == 2 * 1024 * 1024, "startup policy limits changed");
-    if (budget_dimension == 0)
-    {
-        // Isolate the configured byte limit before any admission. In production
-        // an ordinary 2 MiB body necessarily hits charge first (case 3).
-        limits.charge = SIZE_MAX;
-        bufferbudgetInit(&ls->startup_budget, limits);
-    }
-    unsigned count = 1;
-    for (unsigned i = 0; i < count; ++i)
-    {
-        uint32_t size = budget_dimension == 0 || budget_dimension == 3 ? 2 * 1024 * 1024
-                        : budget_dimension == 1                        ? 2 * 1024 * 1024 - 128
-                                                                       : 0;
-        if (budget_overflow && budget_dimension == 0)
-            ++size;
-        const size_t capacity = budget_dimension == 2 ? 2 * 1024 * 1024 - 128 : size;
-        sbuf_t      *buf      = twfTrackAcquired(sbufCreateWithPadding(capacity + (budget_overflow ? 64 : 0), 64));
-        sbufSetLength(buf, size);
-        memorySet(sbufGetMutablePtr(buf), 0x71, size);
-        if (budget_dimension == 1 && ! budget_overflow)
-            twfRequire(sbufGetQueueCharge(buf) == 2 * 1024 * 1024, "charge equality fixture geometry changed");
-        tunnelUpstreamPayload(protocolIngress(f, order.upload), order.upload, buf);
-    }
-    twfRequire(bufferbudgetGetUsage(&ls->startup_budget).charge == 0 && budget_delivered == 0,
-               "cross-line upload was admitted inside service Init");
+    order.in_init                                = true;
+    halfduplexserver_protocol_fixture_t *f       = g_protocol_fixture;
+    tunnel_t                            *ingress = protocolIngress(f, order.upload);
+    const size_t                         initial = lineInputCost(order.upload, true).charge;
+    const size_t                         size    = budget_length ? budget_length : 2U * kTunnelPayloadHandoffBytes;
+    sbuf_t                              *buf     = twfTrackAcquired(sbufCreateWithPadding(size, 64));
+    sbufSetLength(buf, budget_length);
+    memorySet(sbufGetMutablePtr(buf), 0x71, budget_length);
+    const size_t cost = sbufGetQueueCharge(buf) + tunnelQueuedEventSize();
+    twfRequire(
+        tunnelInputBytes(ingress, order.upload, true) == 3 && initial &&
+            lineTryRebindBudget(order.upload->creator, order.upload, true, NULL, initial + cost - budget_overflow),
+        "failed to bind a ceiling around the retained body and queued delivery");
+    tunnelUpstreamPayload(ingress, order.upload, buf);
+    twfRequire(! budget_delivered && (budget_overflow || (lineInputCost(order.upload, true).charge == initial + cost &&
+                                                          lineQueuedPayloadCount(order.upload, true) == 1)),
+               "cross-line upload was delivered during service Init or charged incorrectly");
     order.in_init = false;
-}
-
-static void checkBudgetBeforeReplay(halfduplexserver_protocol_fixture_t *f)
-{
-    halfduplexserver_lstate_t *ls     = lineGetState(f->main_line, f->halfduplex);
-    const buffer_budget_cost_t used   = bufferbudgetGetUsage(&ls->startup_budget);
-    const buffer_budget_cost_t limits = bufferbudgetGetLimits(&ls->startup_budget);
-    twfRequire((budget_dimension == 0 ? used.bytes == limits.bytes : used.charge == limits.charge) &&
-                   budget_delivered == 0,
-               "queued upload did not retain the exact admission bound");
 }
 
 static void caseStartupBudget(void)
 {
-    twfSetCase("HalfDuplexServer independent startup byte/charge admission and refusal");
-    for (budget_dimension = 0; budget_dimension < 4; ++budget_dimension)
+    twfSetCase("HalfDuplexServer retains startup input and queued writes under one WW ceiling");
+    static const size_t lengths[] = {0, 1, 2U * kTunnelPayloadHandoffBytes, 2U * kTunnelPayloadHandoffBytes + 1U};
+    for (unsigned i = 0; i < ARRAY_SIZE(lengths); ++i)
         for (unsigned overflow = 0; overflow < 2; ++overflow)
         {
             halfduplexserver_protocol_fixture_t f;
             orderSetup(&f, 0, 0, 0);
             f.next->fnInitU    = budgetInit;
             f.next->fnPayloadU = budgetPayload;
+            budget_length      = lengths[i];
             budget_overflow    = overflow != 0;
             budget_delivered   = 0;
             submitPair(&f, overflow != 0, false, false);
-            if (budget_dimension != 3 && ! budget_overflow)
-                checkBudgetBeforeReplay(&f);
-            // The exact byte limit can yield both dispatch and service replay.
-            protocolDispatchServiceAndTransport(&f);
-            protocolDispatchServiceAndTransport(&f);
-            bool refused = overflow || budget_dimension == 3;
-            twfRequire((f.main_line == NULL) == refused, "startup budget acceptance/overflow changed");
-            if (refused)
+            if (! budget_overflow)
             {
-                protocolDispatchPendingTransport(&f);
-                twfRequire(f.transport_finish_count == 2 && ! order.next_finishes && f.service_aborts == 1 &&
-                               budget_delivered == 0,
-                           "budget refusal failed to settle initialized association");
+                twfRequire(! budget_delivered &&
+                               tunnelInputBytes(protocolIngress(&f, order.upload), order.upload, true) ==
+                                   3 + budget_length &&
+                               lineTryRebindBudget(order.upload->creator, order.upload, true, NULL, SIZE_MAX),
+                           "retained upload did not preserve the exact admission bound");
             }
+            protocolDispatchServiceAndTransport(&f);
+            protocolDispatchServiceAndTransport(&f);
+            if (budget_overflow)
+                twfRequire(! f.main_line && f.transport_finish_count == 2 && ! order.next_finishes &&
+                               f.service_aborts == 1 && ! budget_delivered,
+                           "startup refusal left an initialized pair");
             else
-                twfRequire(budget_delivered == 3 + (budget_dimension == 0   ? 2 * 1024 * 1024
-                                                    : budget_dimension == 1 ? 2 * 1024 * 1024 - 128
-                                                                            : 0),
-                           "budget replay truncated bytes");
+                twfRequire(f.main_line && budget_delivered == 3 + budget_length &&
+                               ! lineInputCost(order.upload, true).charge,
+                           "startup replay truncated bytes or leaked accounting");
             protocolFixtureTeardown(&f);
         }
-    for (budget_dimension = WW_HAVE_SPLICE ? 0 : 1; budget_dimension < 2; ++budget_dimension)
-    {
-        halfduplexserver_protocol_fixture_t f;
-        orderSetup(&f, 0, 0, 0);
-        f.next->fnInitU = protocolMainInit;
-        submitPair(&f, false, false, false);
-        sbuf_t *buf = halfduplexTestBytes(f.env.pool, "failure", 7, true, 3);
-        if (budget_dimension == 0 && WW_HAVE_SPLICE)
-            buf->len = UINT32_MAX; // Geometry refusal before materialization, after real Init.
-        else
-            fail_queue = true;
-        tunnelUpstreamPayload(protocolIngress(&f, order.upload), order.upload, buf);
-        protocolDispatchServiceAndTransport(&f);
-        twfRequire(f.main_line == NULL && f.transport_finish_count == 2 && ! order.next_finishes &&
-                       f.service_aborts == 1,
-                   "startup storage refusal leaked association");
-        protocolFixtureTeardown(&f);
-    }
+
+    twfSetCase("HalfDuplexServer aborts a failed transfer from upload EOF into the detached service");
+    halfduplexserver_protocol_fixture_t f;
+    orderSetup(&f, 0, 0, 0);
+    f.next->fnInitU = protocolMainInit;
+    submitPair(&f, false, false, false);
+    fail_queue = true;
+    orderClose(1);
+    protocolDispatchServiceAndTransport(&f);
+    twfRequire(! fail_queue && ! f.main_line && f.transport_finish_count == 2 && ! order.next_finishes &&
+                   f.service_aborts == 1,
+               "failed detached upload transfer leaked an association");
+    protocolFixtureTeardown(&f);
 }
 
 typedef struct transport_pressure_s
@@ -2166,7 +2148,7 @@ static void runSuite(void)
     caseWaitingBoundary(4096, 64000, true, false);
     caseWaitingBoundary(65536, 262141, false, false);
     caseWaitingBoundary(65536, 262141, false, true);
-    caseWaitingBoundary(SPLICE_PAYLOAD_LIMIT, kHalfDuplexServerStartupBytes + 18, false, true);
+    caseWaitingBoundary(SPLICE_PAYLOAD_LIMIT, 2 * kTunnelPayloadHandoffBytes + 18, false, true);
     caseFragmentedIntroPairsAndStripsCompletePrefix();
     caseSecondHalfOfPairIdParticipatesInMatching();
     caseInvalidAndDuplicateRolesCloseLocally();

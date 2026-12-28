@@ -75,7 +75,7 @@ tunnel_t *connectionstripeCreate(node_t *node, stripe_endpoint_role_t role, cons
 void connectionstripeClientInit(tunnel_t *t, line_t *application);
 void connectionstripeServerInit(tunnel_t *t, line_t *transport);
 void connectionstripeApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
-void connectionstripeTransportPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
+void connectionstripeTransportPayload(tunnel_t *t, line_t *line, input_t *input);
 void connectionstripeApplicationFinish(tunnel_t *t, line_t *line);
 void connectionstripeTransportFinish(tunnel_t *t, line_t *line);
 void connectionstripeClientTransportEstablished(tunnel_t *t, line_t *line);

@@ -62,6 +62,8 @@ tunnel_t *reverseclientTunnelCreate(node_t *node)
         goto fail;
     }
 
+    t->required_input_downstream = kReverseActivationHeaderSize;
+    t->separate_input_lines      = true;
     return t;
 
 fail:

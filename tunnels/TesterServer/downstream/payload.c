@@ -2,15 +2,17 @@
 
 #include "loggers/network_logger.h"
 
-void testerserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t testerserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                *buf = inputTake(input);
     testerserver_tstate_t *ts = tunnelGetState(t);
     if (ts->downstream_affinity != NULL)
     {
         packetAffinityForward(ts->downstream_affinity, l, buf);
-        return;
+        return kInputReady;
     }
     testerserverTunnelDownstreamPayloadAfterAffinity(t, l, buf);
+    return kInputReady;
 }
 
 void testerserverTunnelDownstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)

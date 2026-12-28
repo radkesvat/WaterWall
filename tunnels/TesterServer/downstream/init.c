@@ -13,10 +13,7 @@ void testerserverTunnelDownstreamInit(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    if (ls->read_stream.pool == NULL)
-    {
-        testerserverLinestateInitialize(ls, lineGetBufferPool(l));
-    }
+    testerserverPreparePacketLine(ls);
 
     ls->response_to_next = true;
     tunnelNextUpstreamEst(t, l);

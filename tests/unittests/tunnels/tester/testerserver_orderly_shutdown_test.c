@@ -477,14 +477,16 @@ static void submitRequestChunk(tunnel_t *source, tunnel_t *tester, line_t *line,
     tunnelNextUpstreamPayload(source, line, chunk);
 }
 
-static void extraRequestOnFirstReply(tunnel_t *source, line_t *line, sbuf_t *buf)
+static input_result_t extraRequestOnFirstReply(tunnel_t *source, line_t *line, input_t *input)
 {
-    twfPrevPayload(source, line, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordPrevPayload(source, line, buf);
     if (twfTrace(source)->prev_payload == 1)
     {
         submitRequestChunk(source, source->next, line, 0);
         tosRequireNoProcessApiCall();
     }
+    return kInputReady;
 }
 
 static void casePacketFailureDuringResponse(void)
@@ -570,10 +572,12 @@ static void caseBorrowedDelayedSplitRefusalFinishesOwner(void)
     borrowedFixtureTeardown(&fixture);
 }
 
-static void finishOnResponse(tunnel_t *owner, line_t *line, sbuf_t *buf)
+static input_result_t finishOnResponse(tunnel_t *owner, line_t *line, input_t *input)
 {
-    twfPrevPayload(owner, line, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordPrevPayload(owner, line, buf);
     tunnelCloseFrom(owner, line);
+    return kInputReady;
 }
 
 static void caseDefaultStreamResponseTurns(bool blocked, bool abort_line)
@@ -634,9 +638,10 @@ static void caseBorrowedFinishOnFinalResponse(void)
     borrowedFixtureTeardown(&fixture);
 }
 
-static void resumeAndSubmitNextRequest(tunnel_t *owner, line_t *line, sbuf_t *buf)
+static input_result_t resumeAndSubmitNextRequest(tunnel_t *owner, line_t *line, input_t *input)
 {
-    twfPrevPayload(owner, line, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordPrevPayload(owner, line, buf);
     if (twfTrace(owner)->prev_payload == 1)
     {
         const testerserver_borrowed_fixture_t *fixture =
@@ -645,6 +650,7 @@ static void resumeAndSubmitNextRequest(tunnel_t *owner, line_t *line, sbuf_t *bu
         tunnelHoldPressure(owner, line, false);
         tunnelReleaseInput(owner, line, false);
     }
+    return kInputReady;
 }
 
 static void expireSplitTimer(tos_worker_env_t *env)
@@ -702,14 +708,16 @@ static void caseBorrowedSplitResumePreservesDelay(bool through_relay)
         tunnelDestroy(relay);
 }
 
-static void yieldBeforeNextRequest(tunnel_t *owner, line_t *line, sbuf_t *buf)
+static input_result_t yieldBeforeNextRequest(tunnel_t *owner, line_t *line, input_t *input)
 {
-    twfPrevPayload(owner, line, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordPrevPayload(owner, line, buf);
     if (twfTrace(owner)->prev_payload != 1)
-        return;
+        return kInputReady;
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
         tunnelDownstreamEst(owner, line);
     submitRequestChunk(owner, owner->next, line, 1);
+    return kInputReady;
 }
 
 static void caseBorrowedSplitBurstAcrossYield(void)
@@ -750,8 +758,9 @@ typedef struct response_drain_s
 
 /* Queue output ahead of the owner's Finish across a real worker turn.
  * The upstream receiver must retire before that output reaches the owner. */
-static void closeAfterSplitResponse(tunnel_t *middle, line_t *line, sbuf_t *trigger)
+static input_result_t closeAfterSplitResponse(tunnel_t *middle, line_t *line, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(line, trigger);
     response_drain_t *drain = container_of(twfTrace(middle), response_drain_t, trace);
     twfRequire(drain->pending != NULL, "missing response at close");
@@ -761,16 +770,18 @@ static void closeAfterSplitResponse(tunnel_t *middle, line_t *line, sbuf_t *trig
     drain->pending = NULL;
     tunnelPrevDownstreamPayload(middle, line, buf);
     tunnelCloseFrom(middle, line);
+    return kInputReady;
 }
 
-static void holdSplitResponse(tunnel_t *middle, line_t *line, sbuf_t *buf)
+static input_result_t holdSplitResponse(tunnel_t *middle, line_t *line, input_t *input)
 {
+    sbuf_t           *buf   = inputTake(input);
     response_drain_t *drain = container_of(twfTrace(middle), response_drain_t, trace);
     ++drain->trace.prev_payload;
     if (drain->close_during_send && drain->trace.prev_payload == 1)
     {
         tunnelPrevDownstreamPayload(middle, line, buf);
-        return;
+        return kInputReady;
     }
     twfRequire(drain->pending == NULL, "TesterServer sent Payload after local Finish");
     drain->pending = buf;
@@ -780,6 +791,7 @@ static void holdSplitResponse(tunnel_t *middle, line_t *line, sbuf_t *buf)
         middle->fnPayloadU = closeAfterSplitResponse;
         tunnelUpstreamPayload(middle, line, bufferpoolGetSmallBuffer(lineGetBufferPool(line)));
     }
+    return kInputReady;
 }
 
 static void caseBorrowedDelayedSplitStopsAfterLocalFinish(bool close_during_send)
@@ -846,15 +858,43 @@ static void caseStreamRequestMismatch(void)
     const uint32_t recycles_before = twfRecycleCount();
     sbuf_t        *request         = makeCorruptRequest(&fixture, kTestStreamChunkIndex);
 
-    // Pushed into the read stream, then read back out as a chunk this callback
-    // owns; that extracted chunk is what must be recycled before the verdict.
     tunnelNextUpstreamPayload(fixture.prev, fixture.line, request);
 
-    twfRequireEqualU32(twfRecycleCount() - recycles_before, 1, "the extracted chunk must be recycled exactly once");
+    twfRequireEqualU32(twfRecycleCount() - recycles_before, 1, "the rejected input must be recycled exactly once");
     requireVerdictLeftNothingBehind(&fixture);
     requireTesterStateDestroyed(&fixture);
     twfRequireEqualU32(fixture.trace.prev_finish, 1, "failed stream verifier left the owner active");
 
+    fixtureTeardown(&fixture);
+}
+
+static void casePartialRequestMismatch(void)
+{
+    twfSetCase("TesterServer checks the next byte before receiving the entire chunk");
+    tosResetProcessApi(true);
+    testerserver_fixture_t fixture;
+    fixtureSetup(&fixture, false, false);
+    testerserver_tstate_t *ts = tunnelGetState(fixture.tester);
+    testerserver_lstate_t *ls = lineGetState(fixture.line, fixture.tester);
+    ts->chunk_count           = kTesterServerChunkCount;
+    const uint8_t last        = ts->chunk_count - 1;
+    ls->request_rx_index      = last;
+    const uint32_t first      = 65533;
+    sbuf_t        *prefix =
+        testerserverCreatePayload(fixture.tester, fixture.line, last, 0, first, kTesterServerDirectionRequest);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, prefix);
+    twfRequire(lineIsAlive(fixture.line) && ls->request_rx_index == last && ls->request_rx_offset == first,
+               "partial chunk did not preserve its byte offset");
+    tosRequireNoProcessApiCall();
+    twfRequireNoLeakedBuffers();
+
+    sbuf_t *piece =
+        testerserverCreatePayload(fixture.tester, fixture.line, last, first, 3, kTesterServerDirectionRequest);
+    sbufGetMutablePtr(piece)[2] ^= 0x80;
+    tunnelNextUpstreamPayload(fixture.prev, fixture.line, piece);
+    tosRequireAcceptedRequest(1);
+    twfRequire(! lineIsAlive(fixture.line), "partial mismatch waited for the rest of the 2 MiB chunk");
+    twfRequireNoLeakedBuffers();
     fixtureTeardown(&fixture);
 }
 
@@ -919,18 +959,20 @@ static void casePayloadGeneratorInvariantAborts(void)
 
 /* Simulate losing the chain hold during response delivery. The temporary
  * callback hold still makes lineIsAlive() true until the dispatch exit. */
-static void killLineOnPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t killLineOnPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     lineReuseBuffer(l, buf);
     twfRequire(l->is_packet_line && l->lifetime_holds == 2, "expected chain and delivery holds");
     --l->lifetime_holds;
+    return kInputReady;
 }
 
-static void destroyLineOnPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t destroyLineOnPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     discard t;
-    lineReuseBuffer(l, buf);
+    inputDrop(input);
     lineReleaseUnregistered(l);
     _Exit(kTosChildReturned); // A later failure in leaveLine() would hide a missing destruction guard.
 }
@@ -1098,29 +1140,28 @@ static void casePacketWorkerStopSettlesOwnerState(void)
 
         const wid_t            previous_wid = tosSetCurrentWorker(wid);
         testerserver_lstate_t *ls           = lineGetState(line, tester);
-        testerserverLinestateInitialize(ls, lineGetBufferPool(line));
+        testerserverPreparePacketLine(ls);
 
         sbuf_t *retained = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
         sbufSetLength(retained, 1);
-        bufferstreamPush(&ls->read_stream, retained);
+        bufferqueuePushBack(&ls->response_queue, retained);
+        testerserverPreparePacketLine(ls);
+        twfRequire(bufferqueueGetEntryCount(&ls->response_queue) == 1,
+                   "late worker preparation overwrote a reply already queued by Init");
 
         testerserverTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
 
         twfRequireLineStateZeroed(line, tester, "packet worker Stop left TesterServer state behind");
         twfRequirePacketHold(line);
 
-        /* A terminal packet flow can retain scalar progress after its stream
-         * has already been settled. Stop must still invoke the full
-         * destructor, not use the null pool as a proxy for zero state. */
-        twfRequire(ls->read_stream.pool == NULL, "the first packet drain did not clear the stream pool");
+        /* Terminal scalar progress must be cleared even after pending work has settled. */
         ls->request_rx_index  = 11;
         ls->response_tx_index = 11;
         ls->response_ready    = true;
         ls->response_sent     = true;
         ls->response_to_next  = true;
         testerserverTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
-        twfRequireLineStateZeroed(
-            line, tester, "packet worker Stop left terminal TesterServer scalars behind after its pool was cleared");
+        twfRequireLineStateZeroed(line, tester, "packet worker Stop left terminal TesterServer scalars behind");
 
         discard tosSetCurrentWorker(previous_wid);
     }
@@ -1160,7 +1201,6 @@ static void residualPacketStateDestroyBody(void *argument)
     testerserver_lstate_t *ls = lineGetState(packet_lines[0], tester);
     if (terminal_scalars_only)
     {
-        twfRequire(ls->read_stream.pool == NULL, "the terminal-scalar fixture unexpectedly has a stream pool");
         ls->request_rx_index  = 11;
         ls->response_tx_index = 11;
         ls->response_ready    = true;
@@ -1169,8 +1209,8 @@ static void residualPacketStateDestroyBody(void *argument)
     }
     else
     {
-        testerserverLinestateInitialize(ls, lineGetBufferPool(packet_lines[0]));
-        bufferstreamPush(&ls->read_stream, bufferpoolGetSmallBuffer(lineGetBufferPool(packet_lines[0])));
+        testerserverPreparePacketLine(ls);
+        bufferqueuePushBack(&ls->response_queue, bufferpoolGetSmallBuffer(lineGetBufferPool(packet_lines[0])));
     }
 
     testerserverTunnelDestroy(tester, wwLifecycleProcessShutdown());
@@ -1182,7 +1222,7 @@ static void caseDestroyRejectsUndrainedFinalizedPacketState(void)
     tosResetProcessApi(true);
     tosRequireChildExit(
         "the undrained packet buffer state", residualPacketStateDestroyBody, NULL, kTosChildDirectAbort);
-    tosRequireChildExit("terminal packet scalars with no stream pool",
+    tosRequireChildExit("terminal packet scalars after work settled",
                         residualPacketStateDestroyBody,
                         (void *) (uintptr_t) 1,
                         kTosChildDirectAbort);
@@ -1350,7 +1390,7 @@ static void casePacketConsumerAffinity(bool enabled, bool downstream)
     {
         testWorkerBindWID(wid);
         testerserver_lstate_t *ls = lineGetState(packet_lines[wid], tester);
-        testerserverLinestateInitialize(ls, lineGetBufferPool(packet_lines[wid]));
+        testerserverPreparePacketLine(ls);
         ls->packet_paused = true;
     }
     testWorkerBindWID(1);
@@ -1412,6 +1452,7 @@ int main(void)
     caseBorrowedDelayedSplitStopsAfterLocalFinish(false);
     caseBorrowedDelayedSplitStopsAfterLocalFinish(true);
     caseStreamRequestMismatch();
+    casePartialRequestMismatch();
     caseRefusedHandoffAborts();
     casePayloadGeneratorInvariantAborts();
     casePacketLineDeathAborts();

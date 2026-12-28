@@ -1,6 +1,6 @@
 #pragma once
 
-#include "wwapi.h"
+#include "../../../Internals/KeepAliveCommon/stream.h"
 
 typedef struct keepaliveclient_lstate_s keepaliveclient_lstate_t;
 
@@ -22,7 +22,7 @@ typedef struct keepaliveclient_tstate_s
 
 struct keepaliveclient_lstate_s
 {
-    splice_frame_reader_t input;
+    keepalive_reader_t    reader;
     bool                  established;
     bool                  awaiting_pong;
     uint64_t              next_ping_at_ms;
@@ -35,15 +35,6 @@ struct keepaliveclient_lstate_s
 
 enum
 {
-    kKeepAliveFrameLengthSize     = sizeof(uint32_t),
-    kKeepAliveFrameTypeSize       = sizeof(uint8_t),
-    kKeepAliveFramePrefixSize     = kKeepAliveFrameLengthSize + kKeepAliveFrameTypeSize,
-    kKeepAliveMaxPayloadChunkSize = 1024U * 1024U,
-    kKeepAliveMaxFrameBodyLength  = kKeepAliveMaxPayloadChunkSize + kKeepAliveFrameTypeSize,
-    kKeepAliveReadChargeLimit     = 16U * 1024U * 1024U,
-    kKeepAliveFrameKindNormal     = 1,
-    kKeepAliveFrameKindPing       = 2,
-    kKeepAliveFrameKindPong       = 3,
     kKeepAliveDefaultPingMs       = 30000,
     kKeepAliveDefaultToleranceMs  = 90000,
     kKeepAlivePingRetryMs         = 1000,
@@ -58,17 +49,16 @@ WW_EXPORT api_result_t keepaliveclientTunnelApi(tunnel_t *instance, sbuf_t *mess
 void keepaliveclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
 void keepaliveclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void keepaliveclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t keepaliveclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void keepaliveclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void keepaliveclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t keepaliveclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void keepaliveclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 
-void keepaliveclientLinestateInitialize(keepaliveclient_lstate_t *ls, line_t *l, bool splice_output);
 void keepaliveclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
 void keepaliveclientTrackLine(tunnel_t *t, line_t *l);
 void keepaliveclientUntrackLine(tunnel_t *t, line_t *l);
 
 void keepaliveclientSendNormalFrameUpstream(tunnel_t *t, line_t *l, sbuf_t *buf);
-void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l);
+void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l, input_t *input);

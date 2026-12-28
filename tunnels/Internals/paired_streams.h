@@ -21,19 +21,19 @@ static inline bool pairedConsumerPaused(tunnel_t *t, line_t *destination, bool u
     return tunnelConsumerPaused(t, destination, upstream);
 }
 
-/* A private piece stays charged to its queue until the actual destination
- * accepts writes. A sealed output goes through the caller's refusal path. */
+/* Keep the source cursor in place until the destination accepts writes.
+ * A sealed output goes through the caller's refusal path. */
 static inline bool pairedWaitWritable(tunnel_t *t, line_t *destination, bool upstream)
 {
     if (! tunnelCanSend(t, destination, upstream) ||
         (! tunnelConsumerPaused(t, destination, upstream) && ! tunnelNeighborPayloadBlocked(t, destination, upstream)))
         return false;
     const bool armed = tunnelNotifyWritable(t, destination, upstream, false);
-    discard    armed; // Quiescence or a pending close cancels the private cursor.
+    discard    armed; // Quiescence or a pending close owns any remaining input.
     return true;
 }
 
-/* The paired protocol accepts in-flight bytes into its own bounded storage. */
+/* Advisory pressure leaves the receiving slot open to in-flight bytes. */
 static inline void pairedSourcePressure(tunnel_t *t, line_t *source, bool upstream, bool paused)
 {
     if (! tunnelDispatchAdmitCallback(source, t))

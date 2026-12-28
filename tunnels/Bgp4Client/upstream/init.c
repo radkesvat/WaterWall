@@ -3,7 +3,7 @@
 void bgp4clientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     address_context_t *destination = lineGetDestinationAddressContext(l);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (lineSelectInputTransport(t, l, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, l);
@@ -12,6 +12,6 @@ void bgp4clientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     bgp4client_lstate_t *ls = lineGetState(l, t);
-    bgp4clientLinestateInitialize(ls, l, tunnelGetChain(t)->supports_splice);
+    *ls                     = (bgp_stream_t) {.client = true};
     tunnelNextUpstreamInit(t, l);
 }

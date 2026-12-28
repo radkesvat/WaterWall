@@ -37,10 +37,11 @@ DISPATCH_NAME = (
     r"lineSlotPhase|lineSlotExtraOffset|lineStateOffset|kLineSlot(?:Fresh|Active|Retiring|Deferred|Transparent|Retired)|"
     r"line_slot_extra_[st]|slotExtra(?:Address)?|ensureSlotExtra|releaseSlotExtra|"
     r"tunnel_dispatch(?:_frame|_entry)?_[st]|currentFrame|activeFrame|wakeProgress|checkProgress|"
-    r"tunnel_flow_state_[st]|tunnel_input_[st]|slotInput|inputHeld|slotFlow|flowWorker|ensureFlow|"
+    r"input_(?:storage|segment)_[st]|tunnel_flow_state_[st]|tunnel_input_[st]|slotInput|inputHeld|slotFlow|flowWorker|ensureFlow|"
     r"tunnelDefaultPressurePair|adapterDisabledPressurePair|tunnelValidateFlow|"
     r"flow_override_t|kFlow(?:Inherit|Manage|ExplicitRepeats|StartupReplay|Passive)|"
-    r"kInput(?:Block|Hold|Replay|AllGates)|lineNeighbor|"
+    r"kInput(?:Block|Hold|Replay|Callback|AllGates)|lineNeighbor|lineInput(?:Transport|IsStream|IsDatagram)|"
+    r"dispatch(?:Input\w+|ResumeInput|ApplyInputResult)|"
     r"dispatchFlow\w*|dispatchMayRun|dispatchProducerHeld|dispatchSetInputGate|"
     r"dispatch(?:Worker|Schedule(?:Action)?|Abort|RequestBoundary|IsPressure|Notify)|"
     r"dispatch(?:FirstEvent|Enqueue|Unlink(?:Event)?|ReleaseBindings)|"
@@ -58,7 +59,9 @@ OWNER_HELPER = (
     r"tunnel(?:WakePayload|DiscardInput)|"
     r"tunnel(?:RequireControlInput|HoldPressure|Release(?:Startup)?InputThen)|"
     r"tunnel(?:WriteDrain|CheckListenerRead|YieldWriter|ConsumerPaused|RetryPending|Startup(?:Hold|Open))|"
-    r"tunnelInput(?:Held|Gated|Releasing)|tunnel(?:Hold|Release)(?:Upstream|Downstream)?Input|"
+    r"tunnelInput(?:Held|Gated|Releasing|HasItem|Bytes|AwaitingResume)?|"
+    r"tunnel(?:ResumeInput|YieldInput|SetInputDrainable)|line(?:Resolve|Select)InputTransport|"
+    r"tunnel(?:Hold|Release)(?:Upstream|Downstream)?Input|"
     r"tunnel(?:Produce|Write)(?:Upstream|Downstream)?|tunnelYield(?:Upstream|Downstream)?Producer|"
     r"tunnelCancel(?:Upstream|Downstream)?Retry|"
     r"tunnel(?:CloseFrom|CloseSide|CloseAfterInput|FailLine|MakeTransparent|DeferFinish|CompleteFinish)|"
@@ -77,7 +80,7 @@ OBSOLETE_REFERENCE = re.compile(
     rf"(?m:^[ \t]*#[ \t]*define[ \t]+({OBSOLETE_HOOK})[ \t]+(?:{PROGRESS_HOOK})\b)"
 )
 PRIVATE_HEADER = re.compile(
-    r'(?m)^[ \t]*(#)[ \t]*include[ \t]*[<"](?:[^"<>\n]*/)?(tunnel_(?:flow|dispatch|route)_internal\.h)[>"]'
+    r'(?m)^[ \t]*(#)[ \t]*include[ \t]*[<"](?:[^"<>\n]*/)?(tunnel_(?:flow|dispatch|route|input)_internal\.h)[>"]'
 )
 INDEX = r"\s*\[(?:[^;\[\]{}]|\[[^;\[\]{}]*\])*\]"
 CALLBACK_FIELD = re.compile(rf"(?:->|\.)\s*({CALLBACK_NAME})\b")
@@ -152,6 +155,12 @@ def check_examples():
         ("tunnel_dispatch_entry_t *entry = dispatchFirstEvent(l);",
          [(1, "tunnel_dispatch_entry_t"), (1, "dispatchFirstEvent")]),
         ("dispatchAbort(l);", [(1, "dispatchAbort")]),
+        ('#include "net/tunnel_input_internal.h"', [(1, "tunnel_input_internal.h")]),
+        ("dispatchInputAcquire(l, up, cost);", [(1, "dispatchInputAcquire")]),
+        ("tunnelInput(t->next, l, up);", [(1, "tunnelInput")]),
+        ("tunnelResumeInput(ls->owner->prev, l, true);", [(1, "tunnelResumeInput")]),
+        ("tunnelYieldInput(t, l, up); return kInputBlocked;", []),
+        ("tunnelInputHasItem(t, l, up); inputForward(input);", []),
         ("tunnelFailLine(self, l);", []),
         ("tunnel_flow_state_t *x = slotFlow(l, t, d);", [(1, "tunnel_flow_state_t"), (1, "slotFlow")]),
         ("dispatchSetInputGate(l, t, d, kInputHold, true);", [(1, "dispatchSetInputGate"), (1, "kInputHold")]),

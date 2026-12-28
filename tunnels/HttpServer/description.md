@@ -150,7 +150,9 @@ If omitted, the current implementation defaults to:
   HTTP/2 includes all eligible string headers. It skips pseudo-headers such as `:status` and connection-specific fields such as `Upgrade`.
 
 - `no-split-upload-buffering-limit` `(boolean)`
-  When enabled, SplitHttp will not close connections if the upload side sends too much data before the corresponding download connection has joined.
+  Disables the logical waiting limit before the matching download joins.
+  Waiting bytes still use the line's data budget and can pause the upload
+  until pairing.
 
   This option is currently considered mainly useful for multi-worker test scenarios, such as http1_bidirectional_tcp_loopback, where the TestClient sends all chunks immediately after the connection is established.
   Default: `false`
@@ -510,9 +512,9 @@ If `upgrade-protocol` is set to a non-`h2c` value instead:
 
 After submitting the complete `101`, the server starts the backend and
 forwards any raw tail from the opening request. It relays later traffic
-on the same line. A subsequent raw receive slice or a raw service
-response may use up to 2 MiB of allocation charge. An overlarge delivery
-closes the connection.
+on the same line. Both directions share the line's input budget for
+queued and retained bytes. The default is 8,128 KiB including buffer
+storage and metadata.
 
 ## Implementation details
 

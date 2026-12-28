@@ -20,7 +20,7 @@ node_t nodeKeepAliveServerGet(void)
               .node_manager_config   = NULL,
               .instance              = NULL,
               .flags                 = kNodeFlagSupportsSplice,
-              .required_padding_left = kKeepAliveServerFramePrefixSize,
+              .required_padding_left = kKeepAliveFramePrefixSize,
               .layer_group           = kNodeLayer4,
               .layer_group_next_node = kNodeLayer4Stream,
               .layer_group_prev_node = kNodeLayer4Stream,

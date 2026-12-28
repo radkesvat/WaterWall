@@ -48,7 +48,6 @@ typedef struct tlsclient_lstate_s
     SSL                            *ssl;
     BIO                            *rbio;
     BIO                            *wbio;
-    buffer_stream_t                 takeover_stream;
     tlsrecordshaping_output_queue_t shaping_output;
     tlsrecordshaping_state_t        shaping_state;
     wtimer_t                       *shaping_output_timer;
@@ -128,9 +127,10 @@ WW_EXPORT bool                              tlsclientTunnelCompleteTakeover(tunn
 
 void tlsclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void tlsclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void tlsclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t tlsclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
-void                                    tlsclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t                          tlsclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
+void                                    tlsclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 extern const tunnel_payload_admission_t tlsclientPlaintextAdmission;
 void                                    tlsclientWireReady(tunnel_t *t, line_t *l);
 
@@ -142,8 +142,8 @@ typedef enum tlsclient_handshake_result_e
     kTlsClientHandshakeFailed,
 } tlsclient_handshake_result_t;
 
-/* The caller holds a line reference. All results consume the wire buffer. */
-tlsclient_handshake_result_t tlsclientConsumeHandshake(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, sbuf_t *buf);
+/* Takeover leaves incomplete records and the exact handoff suffix in WW. */
+tlsclient_handshake_result_t tlsclientConsumeHandshake(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, input_t *input);
 
 bool tlsclientParseAlpnSetting(tlsclient_tstate_t *ts, const cJSON *settings);
 bool tlsclientLinestateInitialize(tlsclient_lstate_t *ls, SSL_CTX *sctx, buffer_pool_t *pool, const uint8_t *alpn_wire,
@@ -156,7 +156,7 @@ void tlsclientLinestateRelease(tlsclient_lstate_t *ls);
 bool tlsclientConfigureClientHelloExtensions(SSL *ssl, const uint8_t *alpn_wire, size_t alpn_wire_len);
 void tlsclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void tlsclientCloseLineBidirectional(tunnel_t *t, line_t *l);
-bool tlsclientTakeoverTryReadRecord(tlsclient_lstate_t *ls, sbuf_t **record, bool *invalid);
+bool tlsclientTakeoverTryReadRecord(stream_input_t *stream, sbuf_t **record, bool *invalid);
 /* Transfers the entire input to the read BIO, including on refusal. */
 bool tlsclientFeedCiphertext(tlsclient_lstate_t *ls, sbuf_t *buf);
 /*

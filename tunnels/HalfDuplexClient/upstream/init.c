@@ -3,7 +3,7 @@
 void halfduplexclientTunnelUpstreamInit(tunnel_t *t, line_t *main)
 {
     address_context_t *destination = lineGetDestinationAddressContext(main);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (lineSelectInputTransport(t, main, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, main);

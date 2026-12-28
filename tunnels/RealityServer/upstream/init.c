@@ -22,7 +22,7 @@ void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
         tunnelCloseFrom(t, l);
         return;
     }
-    realityserverLinestateInitialize(ls, lineGetBufferPool(l));
+    realityserverLinestateInitialize(ls);
     ls->owner                 = t;
     ls->line                  = l;
     ls->destination_init_sent = true;

@@ -10,11 +10,15 @@ tunnel_t *udpovertcpserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU    = &udpovertcpserverTunnelUpstreamInit;
+    t->fnInitU       = &udpovertcpserverTunnelUpstreamInit;
     t->onLineCleanup = udpovertcpserverCleanup;
-    t->fnFinishU  = &udpovertcpserverTunnelUpstreamFinish;
+    t->fnFinishU     = &udpovertcpserverTunnelUpstreamFinish;
     t->fnPayloadU    = &udpovertcpserverTunnelUpstreamPayload;
-    t->fnPayloadD = &udpovertcpserverTunnelDownstreamPayload;
+    t->fnPayloadD    = &udpovertcpserverTunnelDownstreamPayload;
+
+    t->required_input_upstream = kUotFrameLimit;
+    // A yielded batch can still have complete datagrams when Finish arrives.
+    t->onProtocolProgress = udpovertcpserverTunnelUpstreamFinish;
 
     return t;
 }

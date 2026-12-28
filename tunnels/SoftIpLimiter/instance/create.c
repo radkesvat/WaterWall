@@ -116,6 +116,7 @@ tunnel_t *softiplimiterTunnelCreate(node_t *node)
 
     t->fnInitU    = &softiplimiterTunnelUpstreamInit;
     t->onLineCleanup = softiplimiterCleanup;
+    t->fnFinishU     = softiplimiterTunnelUpstreamFinish;
     t->fnPayloadU    = &softiplimiterTunnelUpstreamPayload;
     t->fnPayloadD = &softiplimiterTunnelDownstreamPayload;
 
@@ -144,5 +145,6 @@ tunnel_t *softiplimiterTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->required_input_upstream = softiplimiterPrefixLimit(ts->identifier_mode);
     return t;
 }

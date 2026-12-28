@@ -213,8 +213,8 @@ Use decimal digits only for the size in `builtin:SIZE`, within the same integer 
   timing-based active-probe fingerprints where a detector compares how quickly a plaintext probe is handed to fallback.
   Set to `0` to disable the intentional delay. At delay zero, an initialized fallback with no older queued bytes or
   scheduled drain receives payload inline, even during an advisory hold.
-  Later input cannot overtake an older FIFO batch. Delayed fallback payloads are delivered in
-  FIFO order and are bounded to 1 MiB of logical bytes and 8 MiB of buffer allocation charge per line.
+  Delayed input remains ordered in the line's shared data budget.
+  A due batch can span several handoffs of up to 1 MiB each.
   See [Fallback behavior](#fallback-behavior).
 
   This value must be calibrated against the public behavior the fallback should resemble. The important question is
@@ -390,10 +390,8 @@ payloads in both directions are passed through the fallback branch without TLS e
 
 If the first bytes look like a TLS handshake record (`16 03`), OpenSSL parses the ClientHello. With `sni` configured, mismatched or absent SNI suspends the handshake and selects fallback before TLS output. Malformed ClientHello/SNI input rejected before routing stays on the TLS error path. After an SNI fallback selection, the fallback server owns TLS negotiation and its errors.
 
-The fallback delay is applied only to upstream payloads during normal live operation, and delayed bytes stay in a FIFO
-bounded to 1 MiB of logical bytes and 8 MiB of buffer allocation charge per line. On charge pressure,
-the delayed batch first coalesces into best-fit storage if that fits the limits, keeping byte order and its
-scheduled delay.
+Fallback delay applies to live upstream payloads. Delayed bytes stay in the line's shared
+input budget. A due batch can span several 1 MiB handoffs without a second delay.
 
 Fallback delay applies to live upstream payloads. Responses have no intentional delay.
 On upstream `Finish`, an initialized fallback receives queued bytes in FIFO order before
@@ -526,10 +524,10 @@ On the protected branch, TlsServer delivers decrypted application bytes to `next
 including when a wire callback supplies another TLS record during delivery.
 
 The dispatcher holds backend plaintext during wire or shaping pressure.
-By default both directions share 8,128 KiB for queued Payloads,
-including allocation and record charges, and 64 KiB separately for
-WaterWall controls. Queued TLS records count as Payload. Inline delivery
-uses no queue space. Overflow aborts the line.
+Both directions share a default 8,128 KiB for queued and unread input,
+including allocation, record and segment charges. WaterWall reserves
+64 KiB separately for controls. A required operation that exceeds
+the line budget aborts the line.
 The server encrypts in bounded chunks and drains the write BIO
 between chunks, so the complete encrypted payload need not fit in the BIO.
 

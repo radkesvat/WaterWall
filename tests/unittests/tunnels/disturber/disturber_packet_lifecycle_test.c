@@ -823,13 +823,15 @@ static void caseConstructorPreservesUpstreamEst(void)
     fixtureTeardown(&fixture);
 }
 
-static void requireRetainedPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t requireRetainedPayload(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t        *buf = inputTake(input);
     const unsigned id = twfTrace(next)->next_payload < 2 ? 1 : 2;
     twfRequire(sbufGetLength(buf) == 1 && sbufReadUI8(buf) == id, "held payload or duplicate lost its bytes or order");
     twfRequire(sbufGetRecalculateChecksum(buf) == (line->is_packet_line && id == 1),
                "retained packet lost its own checksum intent");
-    twfNextPayload(next, line, buf);
+    twfRecordNextPayload(next, line, buf);
+    return kInputReady;
 }
 
 static void caseRetainedPayload(bool packet)

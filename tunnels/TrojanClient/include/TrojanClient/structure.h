@@ -24,9 +24,7 @@ typedef enum trojanclient_line_kind_e
 enum
 {
     /* IPv4 UDP association request plus the largest first datagram header. */
-    kTrojanClientInitialPadding      = kTrojanUdpRequestLen + kTrojanMaxUdpHeaderLen,
-    kTrojanClientMaxUdpBufferedBytes = 2 * 1024 * 1024 + kTrojanMaxUdpFrame,
-    kTrojanClientMaxInputCharge      = 8 * 1024 * 1024,
+    kTrojanClientInitialPadding = kTrojanUdpRequestLen + kTrojanMaxUdpHeaderLen,
 };
 
 typedef struct trojanclient_tstate_s
@@ -59,7 +57,6 @@ typedef struct trojanclient_lstate_s
 
     /* Worker-owned transport, dispatch and parser flags share storage. */
     bool request_sent : 1;
-    bool header_ready : 1;
 
     /* Only the line sending the request owns the prepared target. */
     address_context_t target_addr;
@@ -67,17 +64,6 @@ typedef struct trojanclient_lstate_s
     /* Transport context and the independent first-payload deadline. */
     tunnel_t              *tunnel;
     first_payload_window_t first_payload;
-    wloop_deferred_t       input_wake; // Resume a coalesced wire batch after queued datagrams.
-
-    /* Keep an incomplete frame or a coalesced wire suffix in order.
-     * Enforce retained charge before returning to an outer parser, yielding
-     * to queued deliveries or waiting for more bytes. */
-    buffer_reader_t reader;
-
-    /* UDP metadata on the carrier. The reader counts this cached header along
-     * with all unread bytes until the complete datagram is extracted. */
-    uint8_t  header[kTrojanMaxUdpHeaderLen];
-    uint16_t body_length;
 } trojanclient_lstate_t;
 
 enum

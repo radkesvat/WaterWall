@@ -2,12 +2,6 @@
 #include "parser.h"
 #include "tunnel_progress.h"
 
-/* Fixed per-direction allowance for already-delivered input, independent of pool sizing. */
-enum
-{
-    kHpsDeliveryHeadroomBytes = 2U * 1024U * 1024U
-};
-
 typedef struct hps_session_s hps_session_t;
 
 typedef enum hps_auth_mode_e
@@ -53,7 +47,8 @@ typedef struct hps_tstate_s
 typedef enum hps_direction_e
 {
     kHpsUpstream,
-    kHpsDownstream
+    kHpsDownstream,
+    kHpsNoDelivery
 } hps_direction_t;
 
 typedef enum hps_step_e
@@ -87,11 +82,8 @@ typedef struct hps_trailer_owner_s
 /* Directional data bookkeeping, embedded in the worker-affine session. No independent lifetime. */
 typedef struct hps_direction_state_s
 {
-    /* All retained/active buffer slots are ordinary; splice is settled at admission. */
-    sbuf_t *input;
-    sbuf_t *output;
-    sbuf_t *deferred; /* One bounded already-delivered remainder. */
-    sbuf_t *incoming; /* Active Payload remainder, also visible to the session pump. */
+    sbuf_t *output;  /* One generated local or rewritten HTTP header. */
+    size_t  scanned; /* Incomplete metadata remaining at the WW cursor. */
 
     hps_body_t             body;
     hps_trailer_owner_t   *trailer; /* Present only while an actual chunked body needs context. */

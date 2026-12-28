@@ -291,7 +291,7 @@ static void pump(tunnel_t *t, line_t *l)
     // batch must restart a pump that observed a transient hold.
     if (! authenticationserverWatchSubscription(t, l, ls))
     {
-        authenticationserverCloseLine(t, l, ls, "could not follow subscription progress");
+        authenticationserverCloseLine(t, l, "could not follow subscription progress");
         return;
     }
     rwlockWriteLock(&ts->state_lock);
@@ -299,7 +299,7 @@ static void pump(tunnel_t *t, line_t *l)
     if (! s || s->subscriber != l)
     {
         rwlockWriteUnlock(&ts->state_lock);
-        authenticationserverCloseLine(t, l, ls, "retired subscription");
+        authenticationserverCloseLine(t, l, "retired subscription");
         return;
     }
     s->pump_pending    = false;
@@ -339,7 +339,7 @@ static void pump(tunnel_t *t, line_t *l)
     rwlockWriteUnlock(&ts->state_lock);
     if (! frame)
     {
-        authenticationserverCloseLine(t, l, ls, "stalled stream or policy gap");
+        authenticationserverCloseLine(t, l, "stalled stream or policy gap");
         return;
     }
     discard authenticationserverDeliverFrame(t, l, frame, config, stats, brotli);

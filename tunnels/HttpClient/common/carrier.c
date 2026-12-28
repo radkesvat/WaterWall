@@ -1,5 +1,7 @@
 #include "structure.h"
 
+#include "loggers/network_logger.h"
+
 bool httpclientUsesOwnedCarrier(const httpclient_tstate_t *ts)
 {
     return ts->stay_alive && httpclientUsesHttp2(ts);
@@ -75,6 +77,33 @@ void httpclientCarrierFinish(tunnel_t *t, line_t *carrier)
     closeCarrier(t, carrier, true);
 }
 
+/* The application can retire while h2c or extended CONNECT is
+ * pending. These accepted uploads survive that source on the carrier. */
+bool httpclientQueueCarrierUpload(line_t *l, httpclient_lstate_t *ls, sbuf_t *buf)
+{
+    assert(ls->line_role == kHttpClientLineCarrier);
+    if (bufferqueueTryPushBack(&ls->pending_up, &buf))
+        return true;
+    const buffer_budget_cost_t usage           = bufferbudgetGetUsage(&ls->pending_up_budget);
+    const buffer_budget_cost_t limits          = bufferbudgetGetLimits(&ls->pending_up_budget);
+    const size_t               incoming_bytes  = sbufGetLength(buf);
+    const size_t               incoming_charge = sbufGetQueueCharge(buf);
+    LOGW("HttpClient: refusing pending payload: %s "
+         "(retained_bytes=%zu, incoming_bytes=%zu, limit_bytes=%zu, retained_charge_bytes=%zu, "
+         "incoming_charge_bytes=%zu, limit_charge_bytes=%zu)",
+         incoming_bytes > limits.bytes - usage.bytes      ? "byte budget exceeded"
+         : incoming_charge > limits.charge - usage.charge ? "storage charge budget exceeded"
+                                                          : "queue admission failed",
+         usage.bytes,
+         incoming_bytes,
+         limits.bytes,
+         usage.charge,
+         incoming_charge,
+         limits.charge);
+    lineReuseBuffer(l, buf);
+    return false;
+}
+
 void httpclientCarrierStart(tunnel_t *t, line_t *application)
 {
     httpclient_lstate_t *app_ls = lineGetState(application, t);
@@ -94,6 +123,10 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
         .tunnel = t, .line = application, .line_role = kHttpClientLineApplication, .carrier_line = carrier};
     ls->line_role           = kHttpClientLineCarrier;
     ls->application_line    = application;
+
+    bufferbudgetInit(&ls->pending_up_budget,
+                     (buffer_budget_cost_t) {kHttpClientPendingMaxBytes, kHttpClientPendingMaxCharge});
+    bufferqueueAttachBudget(&ls->pending_up, &ls->pending_up_budget);
 
     lineCopyIngressContext(carrier, application);
     *lineGetDestinationAddressContext(carrier) = addresscontextSnapshot(lineGetDestinationAddressContext(application));

@@ -66,7 +66,7 @@ congestion controller locally.
 | `idle-timeout-ms` | `60000` | Integer 1–86,400,000. Both peers advertise a network idle limit. The server adds three seconds of grace to the smaller value. Keepalive traffic can keep an idle application connected, and the carrier can close sooner. |
 | `close-drain-timeout-ms` | `30000` | Integer 1–86,400,000. Local delivery timeout from application `Finish` submission or peer FIN, whichever comes first. A receive-only drain also counts from carrier `Finish` submission. The earliest deadline applies. |
 | `max-packet-size` | `1350` | Integer 1200–1452. Maximum emitted QUIC datagram. Input independently accepts up to 1,472 bytes. |
-| `max-buffered-bytes` | `8388608` | Integer 65,536–67,108,864. Per-line bound for each independent retained application/output backlog, including accepted unacknowledged plaintext. |
+| `max-buffered-bytes` | `8388608` | Integer 65,536–67,108,864. Per-connection bound for each independent retained application/output backlog, including accepted unacknowledged plaintext. |
 | `max-buffered-buffers` | `1024` | Integer 1–65,536. Per-backlog entry bound. Very small limits can close the connection during a handshake or a burst of packets. |
 | `receive-window-bytes` | `4194304` | Integer 16,384–16,777,216 up to `max-buffered-bytes`. Fixed receive window for both stream and connection. |
 | `verbose` | `false` | Boolean extra diagnostics; does not log plaintext, private keys or session secrets. |
@@ -146,8 +146,9 @@ impersonation or classifier claim and does not change `HttpClient`/`HttpServer`.
 The client relays each carrier `Est` downstream to its application. The
 server relays each service `Est` downstream to its carrier. The handshake
 and stream opening proceed independently of these notifications.
-Before readiness, client application data waits in FIFO order under hard
-budgets. Carrier pressure and the local send queue can each pause the
+Before readiness, QUIC retains accepted writes in its connection budget.
+They can outlive the application line. Later writes waiting at the
+WaterWall input gate use the line's own budget. Carrier pressure and the local send queue can each pause the
 application producer. It can resume once both conditions clear. QUIC
 loss alarms, ACK processing and ordered output already ready to send
 continue while the producer is paused.

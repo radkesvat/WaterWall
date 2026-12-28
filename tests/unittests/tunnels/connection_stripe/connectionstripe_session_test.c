@@ -217,7 +217,7 @@ static void enqueue(wire_queue_t *queue, sbuf_t *buf, bool finish, bool upload)
         bufferpoolReuseBuffer(f.env.pool, buf);
 }
 
-static void clientTransportPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static void captureClientTransportPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     twfRequire(t == f.client_transport, "upload used the wrong transport target");
     lane_t *lane = findLane(line, true);
@@ -235,7 +235,13 @@ static void clientTransportPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
         tunnelCloseFrom(t, line);
 }
 
-static void serverTransportPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t clientTransportPayload(tunnel_t *t, line_t *line, input_t *input)
+{
+    captureClientTransportPayload(t, line, inputTake(input));
+    return kInputReady;
+}
+
+static void captureServerTransportPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     twfRequire(t == f.server_transport, "download used the wrong transport target");
     lane_t *lane = findLane(line, false);
@@ -246,6 +252,12 @@ static void serverTransportPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     {
         tunnelCloseFrom(t, line);
     }
+}
+
+static input_result_t serverTransportPayload(tunnel_t *t, line_t *line, input_t *input)
+{
+    captureServerTransportPayload(t, line, inputTake(input));
+    return kInputReady;
 }
 
 static void clientTransportFinish(tunnel_t *t, line_t *line)
@@ -388,8 +400,9 @@ static void checkApplicationStorage(sbuf_t *buf, bool upload)
         ++f.application_splice[upload];
 }
 
-static void backendPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t backendPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(t == f.backend && line == f.server_main, "upload reached wrong application line");
     const size_t length = sbufGetLength(buf);
     twfRequire(f.upload_length + length <= sizeof(f.upload), "upload capture overflow");
@@ -399,10 +412,12 @@ static void backendPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     lineReuseBuffer(line, buf);
     if (f.reject_backend_payload)
         tunnelCloseFrom(t, line);
+    return kInputReady;
 }
 
-static void applicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t applicationPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(t == f.application && line == f.client_main, "download reached wrong application line");
     const size_t length = sbufGetLength(buf);
     twfRequire(f.download_length + length <= sizeof(f.download), "download capture overflow");
@@ -414,6 +429,7 @@ static void applicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     {
         tunnelCloseFrom(t, line);
     }
+    return kInputReady;
 }
 
 static void applicationReads(tunnel_t *t, line_t *line, bool stopped)
@@ -773,13 +789,15 @@ static void pauseClientTransportDuringInit(tunnel_t *t, line_t *line)
     twfRequire(findLane(line, true)->upload_bytes == 0, "client dispatched JOIN before transport Init returned");
 }
 
-static void resumeDuringFinalJoin(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t resumeDuringFinalJoin(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf   = inputTake(input);
     t->fnPayloadU = clientTransportPayload;
-    clientTransportPayload(t, line, buf);
+    captureClientTransportPayload(t, line, buf);
     tunnelReleaseUpstreamInput(t, line);
     twfRequire(deliver(0, true, SIZE_MAX) && ! deliver(0, false, SIZE_MAX),
                "cross-line JOIN response ran inside the transport callback");
+    return kInputReady;
 }
 
 static void casePausedClientJoin(void)
@@ -1161,6 +1179,32 @@ static void caseTransportFailure(bool upload, unsigned index)
     teardown();
 }
 
+static void caseTruncatedMember(bool upload, bool joining, size_t bytes)
+{
+    twfSetCase("ConnectionStripe EOF fails a member with a retained JOIN or DATA prefix");
+    setup(1);
+    if (joining)
+        startApplication();
+    else
+    {
+        start(SIZE_MAX);
+        sendPattern(upload, 9, 23);
+    }
+    ownerTurn();
+    line_t *member = upload ? f.lanes[0].server : f.lanes[0].client;
+    twfRequire(deliver(0, upload, bytes) && lineInputCost(member, upload).bytes == bytes &&
+                   ! lineDrainableCost(member, upload).charge,
+               "retained member prefix escaped its direction or became drainable before the next fragment");
+    tunnelCloseFrom(upload ? f.server_transport : f.client_transport, member);
+    ownerTurn();
+    twfRequire(! lineIsAlive(member) && member->aborting && ! lineInputCost(member, upload).charge &&
+                   ! f.upload_length && ! f.download_length,
+               "truncated member input survived EOF or reached the application");
+    twfRequire(joining ? ! f.backend_inits : (upload ? f.backend_aborts : f.app_aborts) == 1,
+               "truncated input initialized a service or failed to abort an existing session");
+    teardown();
+}
+
 static void caseSiblingFinishReentry(bool client)
 {
     twfSetCase("ConnectionStripe siblings cannot resume the application after group failure");
@@ -1205,8 +1249,8 @@ static void installServerMiddle(void)
     f.server_middle = tunnelCreate(&f.endpoint, 0, 0);
     twfRequire(f.server_middle != NULL, "failed to create the test transport middle");
     f.server_middle->fnInitU    = tunnelNextUpstreamInit;
-    f.server_middle->fnPayloadU = tunnelNextUpstreamPayload;
-    f.server_middle->fnPayloadD = tunnelPrevDownstreamPayload;
+    f.server_middle->fnPayloadU = tunnelDefaultUpstreamPayload;
+    f.server_middle->fnPayloadD = tunnelDefaultDownstreamPayload;
     f.server_middle->fnEstD     = tunnelPrevDownstreamEst;
     f.server_middle->fnFinishU  = serverMiddleUpstreamFinish;
     tunnelBind(f.server_transport, f.server_middle);
@@ -1904,12 +1948,14 @@ static void continueJoinFrameDuringInit(tunnel_t *t, line_t *line)
     tunnelNextUpstreamPayload(f.server_transport, f.lanes[0].server, payload("llo", 3));
 }
 
-static void continueJoinFrameDuringReady(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t continueJoinFrameDuringReady(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t    *buf   = inputTake(input);
     const bool ready = sbufGetResidentView(buf).data[0] == kStripeReady;
-    serverTransportPayload(t, line, buf);
+    captureServerTransportPayload(t, line, buf);
     if (ready)
         tunnelNextUpstreamPayload(f.server_transport, line, payload("llo", 3));
+    return kInputReady;
 }
 
 static void caseCompletingJoinWithFramePrefix(bool during_init)
@@ -2013,6 +2059,10 @@ static void runCases(void)
     caseTransportFailure(false, 0);
     caseTransportFailure(true, 3);
     caseTransportFailure(false, 3);
+    caseTruncatedMember(true, true, kStripeJoinSize - 1);
+    caseTruncatedMember(true, false, kStripeHeaderSize - 1);
+    caseTruncatedMember(false, false, kStripeHeaderSize);
+    caseTruncatedMember(true, false, kStripeHeaderSize + 1);
     caseSiblingFinishReentry(true);
     caseSiblingFinishReentry(false);
     caseServerSiblingFinish(kSiblingNormal);
@@ -2062,7 +2112,9 @@ static void caseSplicePreservation(bool exhausted)
     const size_t length = 2 * 16384 + 179;
     sendPattern(true, length, 19);
     sendPattern(false, length, 27);
-    pump(SIZE_MAX);
+    // The test transport supplies its own private pipes. Split every
+    // DATA body to require an extraction when the pool has none left.
+    pump(exhausted ? 100 : SIZE_MAX);
     requirePattern(true, length, 19);
     requirePattern(false, length, 27);
     for (unsigned dir = 0; dir < 2; ++dir)

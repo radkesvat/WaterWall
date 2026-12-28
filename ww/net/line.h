@@ -58,7 +58,10 @@ static inline line_t *lineCheckout(wid_t current, generic_pool_t **pools, wid_t 
  * startup also uses this while it has exclusive access to all pools. */
 static inline line_t *lineCreateForWorker(wid_t current, tunnel_chain_t *chain, wid_t wid)
 {
-    return lineCheckout(current, chain->line_pools, wid, chain->tunnels.len);
+    line_t *line = lineCheckout(current, chain->line_pools, wid, chain->tunnels.len);
+    assert(chain->input_data_limit >= kLinePayloadLimit);
+    line->default_budget.limits.charge = chain->input_data_limit;
+    return line;
 }
 
 static inline line_t *lineCreate(tunnel_chain_t *chain, wid_t wid)
@@ -486,6 +489,17 @@ static inline address_context_t *lineGetDestinationAddressContext(line_t *const 
 {
     return &line->routing_context.dest_ctx;
 }
+
+/* Commit the exact TCP or UDP choice for this receiver's pending input.
+ * Use before publishing a different outgoing transport. An Init with an
+ * exact offer, or a single compatible input kind, already has its choice.
+ * Transparent relays leave flexible offers open for the next selector. */
+void lineResolveInputTransport(tunnel_t *self, line_t *line, uint8_t transport);
+
+/* Select an allowed kind common to the incoming edge and the current
+ * destination offer. Zero leaves the edge unchanged. The caller still
+ * publishes the outgoing offer after a successful choice. */
+WW_MUST_USE uint8_t lineSelectInputTransport(tunnel_t *self, line_t *line, uint8_t allowed);
 
 typedef void (*LineTaskFnWithBuf)(tunnel_t *t, line_t *l, sbuf_t *buf);
 typedef void (*LineTaskFnNoBuf)(tunnel_t *t, line_t *l);

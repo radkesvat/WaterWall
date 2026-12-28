@@ -72,6 +72,18 @@ static inline void wwLwipBridgeRunRetry(void *userdata)
     task->run(task->tunnel, task->line);
 }
 
+/* A posted owner task holds the allocation, but only a protected turn
+ * may borrow the attached writer's WW cursor. A FIN already waiting for
+ * earlier writes may have sealed the slot to new work. */
+static inline void wwLwipBridgeRunWriter(tunnel_t *t, line_t *line, LineTaskFnNoBuf run)
+{
+    tunnel_drain_t token = {0};
+    if (! tunnelRetainDrain(t, line, &token))
+        return;
+    ww_lwip_bridge_retry_t task = {t, line, run};
+    discard                tunnelRunDrain(&token, wwLwipBridgeRunRetry, &task);
+}
+
 static inline void wwLwipBridgeLeaveStack(void *userdata)
 {
     ww_lwip_bridge_credit_t *credit = userdata;

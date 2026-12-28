@@ -91,6 +91,8 @@ tunnel_t *routerTunnelCreate(node_t *node)
         LOGW("Router: no routing rules configured; all connections use the default \"next\" route");
     }
 
+    if (ts->sniffing_modes || ts->needed_protocols || ts->needs_http_upgrade_attribute)
+        t->required_input_upstream = kRouterInputMaxPrefix;
     return t;
 
 fail:

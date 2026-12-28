@@ -27,14 +27,13 @@ static bool tlsserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_resu
 void tlsserverDelayedFallbackPayloadTask(tunnel_t *t, line_t *l)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
-    discard             tlsserverFallbackResult(
-        t, l, fallbackReplayOnTask(&ls->fallback, t, l, tlsserverDelayedFallbackPayloadTask));
+    discard             tlsserverFallbackResult(t, l, fallbackReplayOnTask(&ls->fallback, t, l));
 }
 
-bool tlsserverSendFallbackPayload(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, sbuf_t *buf)
+void tlsserverSendFallbackPayload(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
-    return tlsserverFallbackResult(
-        t, l, fallbackReplaySubmit(&ls->fallback, t, l, buf, tlsserverDelayedFallbackPayloadTask));
+    discard tlsserverFallbackResult(
+        t, l, fallbackReplaySubmit(&ls->fallback, t, l, tlsserverDelayedFallbackPayloadTask));
 }
 
 bool tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
@@ -42,28 +41,7 @@ bool tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
     tlsserver_tstate_t *ts = tunnelGetState(t);
     assert(ts->fallback_tunnel != NULL && ! ls->fallback_mode);
 
-    if (ts->fallback_replay_config.delay_ms != 0)
-    {
-        bufferbudgetAssertEmpty(&ls->fallback_budget);
-        bufferbudgetInit(&ls->fallback_budget,
-                         (buffer_budget_cost_t) {kTlsServerMaxFallbackPendingBytes, kTlsServerMaxFallbackCharge});
-    }
-
-    buffer_queue_t transcript = {0};
-    sbuf_t        *first      = bufferstreamFullRead(&ls->fallback_probe);
-    if (first != NULL)
-    {
-        bufferqueuePushBack(&transcript, first);
-    }
-    if (! tlsserverFallbackResult(
-            t,
-            l,
-            fallbackReplayBegin(
-                &ls->fallback, l, ts->fallback_tunnel, &ts->fallback_replay_config, &ls->fallback_budget, &transcript)))
-    {
-        return false;
-    }
-
+    fallbackReplayBegin(&ls->fallback, l, ts->fallback_tunnel, &ts->fallback_replay_config);
     lineMarkFallback(l);
     tlsserverDisarmHandshakeDeadline(ls);
     tlsserverLinestateRelease(ls);

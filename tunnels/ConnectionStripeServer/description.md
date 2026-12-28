@@ -67,7 +67,7 @@ booleans, fractions or null. If `settings` is supplied, it must be an object.
 | --- | --- | --- |
 | `max-connections` | `32` | Largest accepted member count per application group, from `1` to `32`. This is not a total session limit. |
 | `receive-window-bytes` | `1048576` | Maximum unconsumed bytes advertised to the peer, from `16384` to `16777216`. |
-| `max-buffered-bytes` | `4194304` | Independent byte and allocation-charge limits for the pending application FIFO and each member's frame parser, from `65536` to `67108864`. |
+| `max-buffered-bytes` | `4194304` | Independent byte and allocation-charge limits for the session's unsent application data and each member's incomplete frames, including retained input metadata, from `65536` to `67108864`. |
 | `setup-timeout-ms` | `10000` | Deadline for completing an incoming transport group, from `1` to `600000` milliseconds. |
 | `drain-timeout-ms` | `10000` | Deadline for completing an orderly protocol close, from `1` to `600000` milliseconds. |
 | `max-sessions` | `1024` | Maximum simultaneously retained sessions on each worker, from `1` to `65536`. |

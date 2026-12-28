@@ -70,21 +70,21 @@ static void packettunnelDefaultDownstreamInit(tunnel_t *self, line_t *line)
 }
 
 // Default upstream payload function
-static void packettunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+static input_result_t packettunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, input_t *input)
 {
     discard self;
     discard line;
-    discard payload;
+    discard input;
     LOGF("Unexpected call to default up stream payload for a packet tunnel, this function must be overridden");
     abortProgramNow(1);
 }
 
 // Default downstream payload function
-static void packettunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+static input_result_t packettunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, input_t *input)
 {
     discard self;
     discard line;
-    discard payload;
+    discard input;
     LOGF("Unexpected call to default down stream payload for a packet tunnel, this function must be overridden");
     abortProgramNow(1);
 }

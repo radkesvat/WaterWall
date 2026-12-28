@@ -40,6 +40,66 @@ static void spliceReadPipe(int fd, uint8_t *dest, size_t bytes, const char *call
 }
 #endif
 
+void sbufSpliceGatherPrefix(sbuf_t *buf, size_t bytes)
+{
+#if WW_HAVE_SPLICE
+    const size_t resident = sbufGetResidentPrefixLength(buf);
+    assert(sbufIsSplice(buf) && resident < bytes && bytes <= sbufGetInitialHeadroom(buf) &&
+           bytes <= sbufGetLength(buf));
+    const size_t missing = bytes - resident;
+    uint8_t     *prefix  = sbufGetMutablePtr(buf) - missing;
+    memoryMove(prefix, sbufGetRawPtr(buf), resident);
+    spliceReadPipe(sbufSpliceMetadata(buf).pipefd[0], prefix + resident, missing, __func__);
+    sbufSpliceConsumeBody(buf, missing);
+    sbufShiftLeft(buf, missing);
+#else
+    discard buf;
+    discard bytes;
+    LOGF("sbufSpliceGatherPrefix: splice is unsupported on this build");
+    abortProgramNow(1);
+#endif
+}
+
+bool sbufSpliceTryPeek(buffer_pool_t *pool, const sbuf_t *source, void *target, size_t bytes)
+{
+#if WW_HAVE_SPLICE && WW_HAVE_TEE
+    const sbuf_read_view_t resident = sbufGetResidentView(source);
+    assert(sbufIsSplice(source) && resident.length < bytes && bytes <= sbufGetLength(source));
+    const size_t body = bytes - resident.length;
+    sbuf_t      *copy = bufferpoolGetSpliceBuffer(pool);
+    if (! copy)
+        return false;
+    const int from = sbufSpliceMetadata(source).pipefd[0];
+    const int to   = sbufSpliceMetadata(copy).pipefd[1];
+    ssize_t   result;
+    do
+    {
+        result = tee(from, to, body, SPLICE_F_NONBLOCK);
+    } while (result < 0 && errno == EINTR);
+    if (result > 0)
+    {
+        copy->capacity = sbufGetInitialHeadroom(copy) + (size_t) result;
+        sbufSetLength(copy, (size_t) result);
+    }
+    /* A second tee would repeat the beginning of a short copy. Recycle
+     * that temporary range and let the caller use the intact source. */
+    const bool complete = result > 0 && (size_t) result == body;
+    if (complete)
+    {
+        sbufByteCopy(target, resident.data, resident.length);
+        sbufReadRangeToMemory(copy, (uint8_t *) target + resident.length, body);
+    }
+    bufferpoolReuseBuffer(pool, copy);
+    return complete;
+#else
+    discard pool;
+    discard source;
+    discard target;
+    discard bytes;
+    return false;
+#endif
+}
+
 sbuf_t *sbufEnsureOrdinary(buffer_pool_t *pool, sbuf_t *buf)
 {
     sbuf_t *ordinary = sbufTryEnsureOrdinary(pool, buf);

@@ -244,6 +244,9 @@ tunnel_t *trojanclientTunnelCreate(node_t *node)
     trojanclient_tstate_t *ts       = tunnelGetState(t);
     const cJSON           *settings = node->node_settings_json;
 
+    t->required_input_downstream = kTrojanMaxUdpFrame;
+    t->fnFinishU                 = trojanclientTunnelUpstreamFinish;
+    t->fnFinishD                 = trojanclientTunnelDownstreamFinish;
     t->onProtocolProgress = trojanclientProgress;
     t->onLineCleanup = trojanclientCleanup;
     t->fnInitU       = &trojanclientTunnelUpstreamInit;

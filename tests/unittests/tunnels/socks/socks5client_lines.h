@@ -12,6 +12,8 @@ static inline tunnel_t *twfSocks5Client(void)
     twfRequire(t != NULL, "failed to create Socks5Client fixture");
     t->onLineCleanup = socks5clientCleanup;
     t->onProtocolProgress = socks5clientProgress;
+    t->required_input_downstream = 3 + kSocksAddressMaxEncoded;
+    t->fnFinishD                 = socks5clientTunnelDownstreamFinish;
     t->fnInitU       = socks5clientTunnelUpstreamInit;
     t->fnPayloadU    = socks5clientTunnelUpstreamPayload;
     t->fnEstD        = socks5clientTunnelDownstreamEst;

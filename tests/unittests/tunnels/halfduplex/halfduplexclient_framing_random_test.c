@@ -71,8 +71,9 @@ static client_pair_t *findPair(line_t *line, bool *is_upload)
     return NULL;
 }
 
-static void captureFramedPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t captureFramedPayload(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(g_fixture != NULL, "missing framing fixture");
 
     bool           is_upload = false;
@@ -87,11 +88,8 @@ static void captureFramedPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
     if (is_upload)
     {
         twfRequire(pair->download_length == kHLFDIntroSize, "upload overtook its download introduction");
-#ifndef DEBUG
-        // Debug replaces every ordinary buffer inserted into the startup FIFO.
         if (pair->expected_upload != NULL)
             twfRequire(buf == pair->expected_upload, "ordinary first payload was unnecessarily copied");
-#endif
         twfRequire(length <= sizeof(pair->upload_frame), "upload frame exceeded the capture buffer");
         memoryCopy(pair->upload_frame, sbufGetRawPtr(buf), length);
         pair->upload_length = length;
@@ -103,6 +101,7 @@ static void captureFramedPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
         pair->download_length = length;
     }
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void initializePair(client_framing_fixture_t *fixture, client_pair_t *pair)
@@ -307,14 +306,16 @@ static void caseSeparatePairsUseIndependentCSPRNGIds(void)
 }
 
 static sbuf_t *expected_direct;
-static void    captureDirect(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t captureDirect(tunnel_t *t, line_t *line, input_t *incoming)
 {
+    sbuf_t *buf = inputTake(incoming);
     discard t;
     twfRequire(buf == expected_direct, "direct path replaced wrapper");
     twfRequire(sbufIsSplice(buf), "direct path materialized input");
     buf = halfduplexTestMaterialize(lineGetBufferPool(line), buf);
     twfRequire(sbufGetLength(buf) == 5 && memoryEqual(sbufGetRawPtr(buf), "later", 5), "direct bytes changed");
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void caseRepresentations(void)

@@ -170,10 +170,12 @@ up native compatibility.
 - When the previous node pauses the downstream direction, `EnetClient` pauses
   the next node, which stops datagram intake. That also stops acknowledgements:
   a pause longer than the liveness timeout can end the connection.
-- An immediately processed stream write can exceed 2 MiB and follows the
-  ordinary send limits. Input waiting for startup, a running callback or
-  an earlier receive batch shares a queue capped at 2 MiB of payload and
-  8 MiB of buffer allocation charge. Exceeding either queue limit closes the connection.
+- An immediately processed write follows the native send limits. The
+  session shares one queue for accepted writes and carrier datagrams
+  waiting for startup, a callback or an earlier receive batch. Exceeding
+  2 MiB of payload or 8 MiB of buffer allocation charge in that queue
+  closes the connection. Later writes waiting for WaterWall to deliver
+  them stay in the application line's own budget.
 - At `receive-buffer-limit` ENet stops admitting new queued messages. Refused
   reliable data is not acknowledged, so the peer can send it again later.
   To make room for loss recovery, the driver doubles the threshold for a datagram

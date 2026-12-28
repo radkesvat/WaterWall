@@ -30,48 +30,43 @@ static void waitForMoreInput(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, u
     weventSetUserData(ls->sniff_timer, ls);
 }
 
-static void forwardSelectedPayload(tunnel_t *t, line_t *l, const sniffrouter_lstate_t *ls, sbuf_t *buf)
-{
-    if (ls->route_kind == kSniffRouteTarget)
-        tunnelUpstreamPayload(ls->selected_target, l, buf);
-    else
-        tunnelNextUpstreamPayload(t, l, buf);
-}
-
 void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target)
 {
     wtimerDeleteAndClear(&ls->sniff_timer);
     ls->selected_target = target;
     ls->route_kind      = target != NULL ? kSniffRouteTarget : kSniffRouteDefault;
-    routerinputReplay(&ls->input, t, l, target != NULL ? target : t->next);
+    if (! routerinputReplay(&ls->input, t, l, target != NULL ? target : t->next))
+        return;
     // A configured target remains a routing decision even when it names next.
     if (target == NULL)
         tunnelMakeTransparent(t, l);
 }
 
-void sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *incoming)
 {
     sniffrouter_lstate_t *ls = lineGetState(l, t);
     if (ls->route_kind != kSniffRouteUndecided)
     {
-        forwardSelectedPayload(t, l, ls, buf);
-        return;
+        inputForward(incoming);
+        return kInputReady;
     }
 
-    const sbuf_t *view = routerinputSubmit(&ls->input, l, buf, ls->datagram_input, "SniffRouter");
-    if (view == NULL)
+    const sbuf_read_view_t view = routerinputInspect(&ls->input, l, incoming, "SniffRouter");
+    if (! view.data)
     {
-        tunnelCloseFrom(t, l);
-        return;
+        if (! l->aborting)
+            tunnelCloseFrom(t, l);
+        return kInputReady;
     }
 
     const sniffrouter_tstate_t *ts    = tunnelGetState(t);
-    const sniffrouter_match_t   match = sniffrouterClassify(ts, sbufGetRawPtr(view), sbufGetLength(view));
+    const sniffrouter_match_t   match = sniffrouterClassify(ts, view.data, view.length);
     if (match.result == kSniffClassifyNeedMore)
     {
         waitForMoreInput(t, l, ls, ts->sniff_timeout_ms);
-        return;
+        return kInputReady;
     }
 
     sniffrouterCommitRoute(t, l, ls, match.target);
+    return kInputReady;
 }

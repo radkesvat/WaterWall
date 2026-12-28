@@ -354,7 +354,7 @@ static bool clientAdmit(tunnel_t *t, line_t *application)
     address_context_t *application_destination = lineGetDestinationAddressContext(application);
     if (! endpointAdmissionOpen(ts, wid))
         return false;
-    if (addresscontextSelectTransport(application_destination, kAddressContextTransportTcp) == 0)
+    if (lineSelectInputTransport(t, application, kAddressContextTransportTcp) == 0)
     {
         tunnelLogTransportRefusal(t, application_destination, kAddressContextTransportTcp);
         return false;
@@ -401,7 +401,7 @@ void gnsEndpointServerInit(tunnel_t *t, line_t *carrier)
         tunnelCloseFrom(t, carrier);
         return;
     }
-    if (addresscontextSelectTransport(destination, kAddressContextTransportUdp) == 0)
+    if (lineSelectInputTransport(t, carrier, kAddressContextTransportUdp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportUdp);
         tunnelCloseFrom(t, carrier);
@@ -666,5 +666,6 @@ tunnel_t *gnsEndpointCreate(node_t *node, gns_endpoint_role_t role, const gns_ou
     t->onQuiesceWait    = endpointOnQuiesceWait;
     t->onWorkerStop     = endpointOnWorkerStop;
     t->onDestroy        = endpointOnDestroy;
+    t->separate_input_lines = true;
     return t;
 }

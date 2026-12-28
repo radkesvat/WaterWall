@@ -31,15 +31,12 @@ typedef enum encryption_frame_result_e
     kEncryptionFrameNeedMore,
     kEncryptionFrameReady,
     kEncryptionFrameInvalid,
+    kEncryptionFrameFailed, // WW failed the line while gathering or extracting.
 } encryption_frame_result_t;
 
 /* All operations are synchronous, ordinary-buffer-only and have no tunnel or
  * line callbacks. The caller owns direction, line lifetime and failure cleanup.
  * Pool access requires the owning worker. */
-
-/* Copy one nonempty chunk and release a consumed input, leaving any suffix
- * with the caller. The pool must advertise the frame's prepend allowance. */
-sbuf_t *encryptionStreamTakeChunk(sbuf_t **input, buffer_pool_t *pool, uint32_t max_payload);
 
 /* Encode the entire owned plaintext in place, growing tail storage if needed.
  * Requires plaintext length <= kEncryptionHardMaxFramePayload and the advertised
@@ -52,7 +49,7 @@ WCRYPTO_MUST_USE wcrypto_status_t encryptionEncodeFrame(uint32_t algorithm, cons
  * frame. NeedMore/Invalid consume nothing and leave *frame unchanged. A complete
  * header whose body exceeds the configured limit is Invalid immediately.
  * max_payload must be in [1, kEncryptionHardMaxFramePayload]. */
-encryption_frame_result_t encryptionReadFrame(buffer_stream_t *stream, uint32_t max_payload, sbuf_t **frame);
+encryption_frame_result_t encryptionReadFrame(stream_input_t *stream, uint32_t max_payload, sbuf_t **frame);
 
 /* A datagram must contain exactly one complete record. A limit of zero permits
  * only a record with empty plaintext. Consumes no buffer. */

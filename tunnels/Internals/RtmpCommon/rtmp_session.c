@@ -10,13 +10,10 @@
 
 enum
 {
-    kInputSlice       = 4096,
     kPendingBytes     = 1024 * 1024,
     kPendingCharge    = 2 * kPendingBytes,
     kPendingEntries   = 1024,
-    kSetupAllowance   = 8192,
     kControlAllowance = 8192,
-    kMaxDataChunks    = (RTMP_WIRE_BODY_MAX + kRtmpOutChunkSize - 1) / kRtmpOutChunkSize,
 };
 
 static_assert((int) RTMP_WIRE_BODY_MAX == kRtmpMaxMessageSize, "RTMP message cap must match codec");
@@ -72,27 +69,25 @@ struct rtmp_session
     rtmp_retention_t  tx;
     rtmp_retention_t  rx;
     rtmp_retention_t  control;
-    rtmp_queue_t      plain;
-    rtmp_queue_t      carrier;
     rtmp_queue_t      decoded;
     rtmp_queue_t      startup;
     rtmp_queue_t      wire_data;
     rtmp_queue_t      wire_control;
 };
 
-/* Only plaintext reserves space before its cursor for the AMF prefix. The
- * allocation stays charged in full as the logical payload is consumed. */
-static rtmp_entry_t *queueAppend(rtmp_queue_t *queue, size_t length, size_t headroom)
+/* Encoded output, decoded application bytes and controls have independent
+ * owners. The session never retains an input span after the codec returns. */
+static rtmp_entry_t *queueAppend(rtmp_queue_t *queue, size_t length)
 {
-    assert(length > 0 && length <= kPendingBytes && headroom <= RTMP_WIRE_PREFIX_MAX);
+    assert(length > 0 && length <= kPendingBytes);
     rtmp_retention_t *retention = queue->retention;
-    const size_t      charge    = sizeof(rtmp_entry_t) + headroom + length;
+    const size_t      charge    = sizeof(rtmp_entry_t) + length;
     if (retention->entries == kPendingEntries ||
         ! bufferbudgetTryAcquire(&retention->budget, (buffer_budget_cost_t) {length, charge}))
         return NULL;
 
     rtmp_entry_t *entry = memoryAllocate(charge);
-    *entry              = (rtmp_entry_t) {.length = headroom + length, .offset = headroom};
+    *entry              = (rtmp_entry_t) {.length = length};
     if (queue->tail != NULL)
         queue->tail->next = entry;
     else
@@ -102,14 +97,14 @@ static rtmp_entry_t *queueAppend(rtmp_queue_t *queue, size_t length, size_t head
     return entry;
 }
 
-static bool queueCopy(rtmp_queue_t *queue, const uint8_t *bytes, size_t length, size_t headroom)
+static bool queueCopy(rtmp_queue_t *queue, const uint8_t *bytes, size_t length)
 {
     if (length == 0)
         return true;
-    rtmp_entry_t *entry = queueAppend(queue, length, headroom);
+    rtmp_entry_t *entry = queueAppend(queue, length);
     if (entry == NULL)
         return false;
-    memcpy(entry->bytes + entry->offset, bytes, length);
+    memcpy(entry->bytes, bytes, length);
     return true;
 }
 
@@ -118,44 +113,26 @@ static size_t queuePeek(const rtmp_queue_t *queue)
     return queue->head == NULL ? 0 : queue->head->length - queue->head->offset;
 }
 
-/* Engine callbacks can charge output to the same budget as the input. Release
- * consumed bytes and the last entry's slot before decoding its replacement.
- * The backing allocation stays charged until the synchronous call returns. */
-static uint8_t *queueBeginRead(rtmp_queue_t *queue, size_t count)
-{
-    assert(count > 0 && count <= queuePeek(queue));
-    rtmp_entry_t *entry = queue->head;
-    uint8_t      *bytes = entry->bytes + entry->offset;
-    entry->offset += count;
-    if (entry->offset == entry->length)
-        --queue->retention->entries;
-    bufferbudgetReleaseBytes(&queue->retention->budget, count);
-    return bytes;
-}
-
-static void queueEndRead(rtmp_queue_t *queue)
-{
-    rtmp_entry_t *entry = queue->head;
-    if (entry->offset != entry->length)
-        return;
-
-    queue->head = entry->next;
-    if (queue->head == NULL)
-        queue->tail = NULL;
-    bufferbudgetReleaseCharge(&queue->retention->budget, sizeof(*entry) + entry->length);
-    memoryFree(entry);
-}
-
 static size_t queueTake(rtmp_queue_t *queue, uint8_t *dst, size_t capacity)
 {
     const size_t remaining = queuePeek(queue);
     const size_t count     = capacity < remaining ? capacity : remaining;
-    if (count == 0)
+    if (! count)
         return 0;
-    const uint8_t *bytes = queueBeginRead(queue, count);
-    if (dst != NULL)
-        memcpy(dst, bytes, count);
-    queueEndRead(queue);
+    rtmp_entry_t *entry = queue->head;
+    if (dst)
+        memcpy(dst, entry->bytes + entry->offset, count);
+    entry->offset += count;
+    bufferbudgetReleaseBytes(&queue->retention->budget, count);
+    if (entry->offset == entry->length)
+    {
+        --queue->retention->entries;
+        queue->head = entry->next;
+        if (! queue->head)
+            queue->tail = NULL;
+        bufferbudgetReleaseCharge(&queue->retention->budget, sizeof(*entry) + entry->length);
+        memoryFree(entry);
+    }
     return count;
 }
 
@@ -187,7 +164,7 @@ static int captureWire(void *context, const void *header, size_t header_size, co
     {
         queue = &session->wire_control;
     }
-    rtmp_entry_t *entry = queueAppend(queue, header_size + payload_size, 0);
+    rtmp_entry_t *entry = queueAppend(queue, header_size + payload_size);
     if (entry == NULL)
         return -1;
     entry->handshake = kind == kRtmpOutputHandshake;
@@ -207,7 +184,7 @@ static int captureData(void *context, const void *body, size_t length, uint32_t 
     if (session->phase != kActive || chunk_stream_id != kRtmpDataChunkStream ||
         message_stream_id != session->stream_id || ! rtmpWireDecode(body, length, &data, &size))
         return -1;
-    return queueCopy(&session->decoded, data, size, 0) ? 0 : -1;
+    return queueCopy(&session->decoded, data, size) ? 0 : -1;
 }
 
 static int captureEvent(void *context, ww_rtmp_event_e event, uint32_t value, uint8_t detail)
@@ -263,11 +240,9 @@ rtmp_session_t *rtmpSessionCreate(bool server, const char *app, const char *stre
     bufferbudgetInit(&session->tx.budget, (buffer_budget_cost_t) {kPendingBytes, kPendingCharge});
     bufferbudgetInit(&session->rx.budget, (buffer_budget_cost_t) {rx_limit, 2 * rx_limit});
     bufferbudgetInit(&session->control.budget, (buffer_budget_cost_t) {kControlAllowance, 2 * kControlAllowance});
-    session->plain.retention        = &session->tx;
     session->startup.retention      = &session->tx;
     session->wire_data.retention    = &session->tx;
     session->wire_control.retention = &session->control;
-    session->carrier.retention      = &session->rx;
     session->decoded.retention      = &session->rx;
     session->engine = wwRtmpEngineCreate(server, app, stream, tc_url, peer_bandwidth_window, &callbacks, session);
     if (session->engine == NULL)
@@ -281,8 +256,6 @@ rtmp_session_t *rtmpSessionCreate(bool server, const char *app, const char *stre
 void rtmpSessionDestroy(rtmp_session_t *session)
 {
     wwRtmpEngineDestroy(session->engine);
-    queueDestroy(&session->plain);
-    queueDestroy(&session->carrier);
     queueDestroy(&session->decoded);
     queueDestroy(&session->startup);
     queueDestroy(&session->wire_data);
@@ -306,110 +279,56 @@ bool rtmpSessionAccept(rtmp_session_t *session)
     return sessionCheck(session, wwRtmpEngineAccept(session->engine) == 0 && session->phase == kActive);
 }
 
-bool rtmpSessionQueuePlain(rtmp_session_t *session, const uint8_t *bytes, size_t size)
+size_t rtmpSessionWritableBlock(const rtmp_session_t *session)
 {
-    if (session->phase == kFailed || session->phase == kPeerClosed)
-        return false;
-    if (size == 0)
-        return true;
-
-    // Leave space inside the shared TX budget for framing and startup output.
-    const size_t used = bufferbudgetGetUsage(&session->tx.budget).bytes;
-    return sessionCheck(session,
-                        used <= kPendingBytes - kSetupAllowance && size <= kPendingBytes - kSetupAllowance - used &&
-                            session->tx.entries < kPendingEntries - kMaxDataChunks &&
-                            queueCopy(&session->plain, bytes, size, RTMP_WIRE_PREFIX_MAX));
+    return session->phase == kActive && ! session->receive_only && ! session->wire_data.head ? session->block_size : 0;
 }
 
-bool rtmpSessionQueueCarrier(rtmp_session_t *session, const uint8_t *bytes, size_t size)
+bool rtmpSessionEncode(rtmp_session_t *session, const uint8_t *bytes, size_t length, uint32_t elapsed_ms)
 {
-    if (session->phase == kFailed || session->phase == kPeerClosed)
-        return false;
-    return sessionCheck(session, size <= kPendingBytes && queueCopy(&session->carrier, bytes, size, 0));
-}
-
-static bool encodePlain(rtmp_session_t *session, uint32_t timestamp)
-{
-    size_t length = queuePeek(&session->plain);
-    if (length > session->block_size)
-        length = session->block_size;
-
+    assert(length && length <= rtmpSessionWritableBlock(session));
     const size_t body_max    = RTMP_WIRE_PREFIX_MAX + length;
     const size_t chunk_count = (body_max + kRtmpOutChunkSize - 1) / kRtmpOutChunkSize;
     const size_t wire_max    = body_max + chunk_count * kRtmpMaxChunkHeaderSize;
     const size_t charge_max  = wire_max + chunk_count * sizeof(rtmp_entry_t);
 
-    // Reserve the complete emission before entering the writer. Its callbacks
-    // only append captured chunks, so no competing admission can use this room.
+    /* A synchronous write captures a complete message. Check its maximum
+     * encoded cost before allowing any callback to append a chunk. */
     const buffer_budget_cost_t usage = bufferbudgetGetUsage(&session->tx.budget);
-    if (wire_max > kPendingBytes - (usage.bytes - length) || charge_max > kPendingCharge - usage.charge ||
+    if (wire_max > kPendingBytes - usage.bytes || charge_max > kPendingCharge - usage.charge ||
         chunk_count > kPendingEntries - session->tx.entries)
-        return false;
+        return sessionCheck(session, false);
 
-    /* The first block uses the reserved prefix. Later blocks reuse already
-     * consumed bytes. The synchronous writer captures each chunk before return. */
-    uint8_t      prefix[RTMP_WIRE_PREFIX_MAX];
-    const size_t prefix_size = rtmpWireEncodePrefix(length, prefix);
-    assert(prefix_size > 0 && session->plain.head->offset >= prefix_size);
-    uint8_t *body = queueBeginRead(&session->plain, length) - prefix_size;
-    memcpy(body, prefix, prefix_size);
-    const int result = wwRtmpEngineSendData(session->engine, body, prefix_size + length, timestamp);
-    queueEndRead(&session->plain);
-    return result == 0;
+    /* The codec needs one contiguous AMF envelope. Its bounded scratch is
+     * released before the pump consumes this block from the WW cursor. */
+    uint8_t     *body    = memoryAllocate(body_max);
+    const size_t size    = rtmpWireEncode(bytes, length, body, body_max);
+    const bool   encoded = size && wwRtmpEngineSendData(session->engine, body, size, elapsed_ms) == 0;
+    memoryFree(body);
+    return sessionCheck(session, encoded);
 }
 
-static bool receiveCarrier(rtmp_session_t *session, bool *progress)
+bool rtmpSessionReceive(rtmp_session_t *session, const uint8_t *bytes, size_t length, bool final)
 {
-    *progress = false;
+    assert(length <= RTMP_SESSION_INPUT_SLICE && (length || final));
+    assert(! session->receive_only || final);
+    session->receive_only = final;
     if (session->phase == kFailed)
         return false;
-    if (session->phase == kPeerClosed)
-        return true;
+    if (! length || session->phase == kPeerClosed)
+        return sessionCheck(session, ! wwRtmpEngineHasIncompleteData(session->engine));
 
-    if (session->phase != kClientUnstarted && session->carrier.head != NULL)
+    assert(session->phase != kClientUnstarted);
+    const int result = wwRtmpEngineInput(session->engine, bytes, length);
+    if (result == kRtmpInputClosed)
     {
-        const size_t   remaining = queuePeek(&session->carrier);
-        const size_t   size      = remaining < kInputSlice ? remaining : kInputSlice;
-        const uint8_t *input     = queueBeginRead(&session->carrier, size);
-        const int      result    = wwRtmpEngineInput(session->engine, input, size);
-        queueEndRead(&session->carrier);
-        *progress = true;
-        if (result == kRtmpInputClosed)
-        {
-            session->phase = kPeerClosed;
-            return true;
-        }
-        if (result != 0)
-            return sessionCheck(session, false);
-        const uint32_t window = session->credit.window;
-        if (! session->receive_only && window != 0 && wwRtmpEngineAdvertiseWindow(session->engine, window) != 0)
-            return sessionCheck(session, false);
+        session->phase = kPeerClosed;
+        return true;
     }
-    return true;
-}
-
-bool rtmpSessionStepReceive(rtmp_session_t *session, bool *progress)
-{
-    session->receive_only = true;
-    if (! receiveCarrier(session, progress))
-        return false;
-    return sessionCheck(session, *progress || ! wwRtmpEngineHasIncompleteData(session->engine));
-}
-
-bool rtmpSessionEncodeNext(rtmp_session_t *session, uint32_t elapsed_ms)
-{
-    assert(! session->receive_only);
-    return session->phase == kActive && session->plain.head != NULL && session->wire_data.head == NULL &&
-           sessionCheck(session, encodePlain(session, elapsed_ms));
-}
-
-bool rtmpSessionStep(rtmp_session_t *session, uint32_t elapsed_ms, bool *progress)
-{
-    if (! receiveCarrier(session, progress))
-        return false;
-    if (rtmpSessionEncodeNext(session, elapsed_ms))
-        *progress = true;
-    return session->phase != kFailed;
+    if (result != 0)
+        return sessionCheck(session, false);
+    const uint32_t window = session->credit.window;
+    return sessionCheck(session, final || ! window || wwRtmpEngineAdvertiseWindow(session->engine, window) == 0);
 }
 
 bool rtmpSessionPublishPending(const rtmp_session_t *session)
@@ -432,12 +351,12 @@ void rtmpSessionDiscardDecoded(rtmp_session_t *session)
     queueDestroy(&session->decoded);
 }
 
-bool rtmpSessionHasTxTail(const rtmp_session_t *session)
+bool rtmpSessionHasWireData(const rtmp_session_t *session)
 {
-    return session->plain.head != NULL || session->wire_data.head != NULL;
+    return session->wire_data.head != NULL;
 }
 
-size_t rtmpSessionPendingRx(const rtmp_session_t *session)
+size_t rtmpSessionDecodedBytes(const rtmp_session_t *session)
 {
     return bufferbudgetGetUsage(&session->rx.budget).bytes;
 }

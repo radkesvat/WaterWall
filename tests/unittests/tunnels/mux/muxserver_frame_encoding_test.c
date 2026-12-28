@@ -255,14 +255,14 @@ static void caseLargeCompleteBatchIsDrained(void)
     }
 
     muxserver_lstate_t *parent = lineGetState(fixture.parent_l, fixture.mux);
-    twfRequire(splicestreamBodyBytes(parent->parent_state->read_stream) == 0,
+    twfRequire(tunnelInputBytes(parent->t, parent->l, kReceiveUp) == 0,
                "partial DATA body was retained instead of delivered immediately");
     sbuf_t *tail = bufferpoolGetSmallBuffer(fixture.env.pool);
     memset(sbufGetMutablePtr(tail), 0x5a, 14);
     sbufSetLength(tail, 14);
     tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, tail);
     twfRequire(fixture.trace.next_payload == kBatchFrames + 2U &&
-                   splicestreamLength(parent->parent_state->read_stream) == 0,
+                   tunnelInputBytes(parent->t, parent->l, kReceiveUp) == 0,
                "partial frame after a large complete batch lost its remaining bytes");
     for (uint32_t i = produced; i < produced + 17U; ++i)
         twfRequire(fixture.capture[i] == 0x5a, "partial-frame body after batch changed");
@@ -324,7 +324,7 @@ static void caseCoalescedDataStream(bool paused, bool empty_only)
         if (i < 2)
             twfRequire(fixture.trace.next_payload == 0, "incomplete header reached a child");
     }
-    twfRequire(splicestreamLength(parent_ls->parent_state->read_stream) == 0, "complete input remained retained");
+    twfRequire(tunnelInputBytes(parent_ls->t, parent_ls->l, kReceiveUp) == 0, "complete input remained retained");
     if (paused)
     {
         twfRequire(fixture.trace.next_payload == 0, "DATA crossed a child gate");
@@ -607,8 +607,9 @@ static void caseDetachedConfiguration(void)
 }
 
 static uint32_t pooled_frame_count;
-static void     pooledFrameSink(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pooledFrameSink(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     twfRequire(sbufGetLength(buf) == 4097, "pooled queue lost frame boundary");
     const uint8_t *p = sbufGetRawPtr(buf);
@@ -616,6 +617,7 @@ static void     pooledFrameSink(tunnel_t *t, line_t *l, sbuf_t *buf)
         twfRequire(p[i] == (uint8_t) (pooled_frame_count + i), "pooled queue changed FIFO bytes");
     ++pooled_frame_count;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void casePooledRetainedFrames(bool separate)
@@ -663,8 +665,9 @@ static void casePooledRetainedFrames(bool separate)
 }
 
 static sbuf_t *expected_forwarded_buffer;
-static void    directFrameSink(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t directFrameSink(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     twfRequire(buf == expected_forwarded_buffer, "unpaused delivery replaced the original receive allocation");
     twfRequire(sbufGetLength(buf) == 4097, "unpaused delivery changed frame length");
@@ -673,6 +676,7 @@ static void    directFrameSink(tunnel_t *t, line_t *l, sbuf_t *buf)
                    "unpaused delivery changed payload bytes");
     expected_forwarded_buffer = NULL;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void caseUnpausedFrameKeepsReceiveAllocation(void)
@@ -722,17 +726,17 @@ static void caseFragmentedPausedFrameKeepsCarrierRemainder(void)
     sbufSetLength(second, frame_bytes - first_bytes + trailing);
     tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, first);
     twfRequire(frameQueued(child->l) == 0 &&
-                   splicestreamBodyBytes(parent->parent_state->read_stream) == first_bytes - kMuxFrameLength,
+                   tunnelInputBytes(parent->t, parent->l, kReceiveUp) == first_bytes - kMuxFrameLength,
                "incomplete DATA body left the parser for the blocked child queue");
     tunnelNextUpstreamPayload(fixture.prev, fixture.parent_l, second);
     twfRequire(fixture.trace.next_payload == 0 && frameQueued(child->l) == 1 && frameCost(child->l).bytes == 4097,
                "completed frame crossed Block or was not retained as one entry");
-    twfRequire(splicestreamBodyBytes(parent->parent_state->read_stream) == 10000,
+    twfRequire(tunnelInputBytes(parent->t, parent->l, kReceiveUp) == 10000,
                "incomplete DATA for the blocked child left the parser");
     tunnelReleaseInput(fixture.next, fixture.child_l, true);
     muxTestSettle();
     twfRequire(fixture.trace.next_payload_bytes == 14097 && frameCost(child->l).charge == 0 &&
-                   splicestreamBodyBytes(parent->parent_state->read_stream) == 0,
+                   tunnelInputBytes(parent->t, parent->l, kReceiveUp) == 0,
                "Unblock did not drain retained and kept bytes before frame completion");
     for (uint32_t i = 0; i < 14097; ++i)
         twfRequire(fixture.capture[i] == (i < 4097 ? (uint8_t) i : 'x'), "fragment drain changed FIFO bytes");
@@ -783,11 +787,12 @@ static void caseKeepaliveReply(bool enabled, bool paused)
     fixtureTeardown(&f);
 }
 
-
-static void keepaliveReplyFinishesParent(tunnel_t *prev, line_t *parent, sbuf_t *buf)
+static input_result_t keepaliveReplyFinishesParent(tunnel_t *prev, line_t *parent, input_t *input)
 {
-    twfPrevPayload(prev, parent, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordPrevPayload(prev, parent, buf);
     tunnelCloseFrom(prev, parent);
+    return kInputReady;
 }
 
 static void caseKeepaliveTerminalReply(bool malformed)

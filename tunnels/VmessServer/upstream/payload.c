@@ -1,49 +1,43 @@
 #include "auth.h"
 #include "internal.h"
 
-void vmessserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+input_result_t vmessserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, input_t *input)
 {
     vmessserver_lstate_t *ls = lineGetState(line, t);
     assert(ls->line_kind == kVmessServerLineKindClient);
-    if (ls->phase == kVmessServerPhaseClosing || ls->closing_output || ls->next_finished)
-    {
-        lineReuseBuffer(line, buf);
-        return;
-    }
     if (ls->phase == kVmessServerPhaseFallback)
     {
-        discard vmessserverSendFallbackPayload(t, line, ls, buf);
-        return;
+        vmessserverSendFallbackPayload(t, line, ls);
+        return kInputReady;
     }
     /* A relay can flush its last same-line bytes before forwarding Finish.
-     * Once the loop quiesces a separate service cannot accept that data,
-     * even if its owner has yet to publish the worker's Quiesced stage. */
-    if (UNLIKELY(wloopIsQuiescing(getCurrentWorkerLoop()) ||
+     * Once the loop quiesces a separate service cannot accept that data. */
+    if (ls->phase == kVmessServerPhaseClosing || ls->closing_output || ls->next_finished ||
+        UNLIKELY(wloopIsQuiescing(getCurrentWorkerLoop()) ||
                  workerGetLifecycle(getCurrentWorker()) >= kWorkerLifecycleQuiesced))
     {
-        lineReuseBuffer(line, buf);
-        return;
+        while (inputHasItem(input))
+            inputDrop(input);
+        return kInputReady;
     }
-    size_t size = sbufGetLength(buf);
-    atomicAddU64(&((vmessserver_tstate_t *) tunnelGetState(t))->stats.rx_wire_bytes, size);
-    if (size == 0)
+    stream_input_t *stream  = inputStream(input);
+    const sbuf_t   *arrival = streamArrival(stream);
+    if (arrival && sbufGetLength(arrival))
     {
-        lineReuseBuffer(line, buf);
-        return;
+        const size_t size = sbufGetLength(arrival);
+        atomicAddU64(&((vmessserver_tstate_t *) tunnelGetState(t))->stats.rx_wire_bytes, size);
+        if (ls->phase == kVmessServerPhaseWaitInitial &&
+            (size > kVmessServerMaxUnauthBytes - ls->unauth_bytes || ! vmessserverAuthAdmitInput(ls, size)))
+        {
+            vmessserverReason(ls, kVmessServerReasonAdmission);
+            tunnelCloseFrom(t, line);
+            return kInputReady;
+        }
     }
-    if (ls->phase == kVmessServerPhaseWaitInitial &&
-        (size > kVmessServerMaxUnauthBytes - ls->unauth_bytes || ! vmessserverAuthAdmitInput(ls, size)))
-        goto refused;
-    if (size > kVmessServerMaxPendingBytes - ls->input_bytes || ! bufferqueueTryPushBack(&ls->pending_up, &buf))
-        goto refused;
-    ls->input_bytes += size;
-    vmessserverProcessInput(t, line);
-    return;
-refused:
-    vmessserverReason(ls, kVmessServerReasonAdmission);
-    lineReuseBuffer(line, buf);
-    if (ls->tcp_service_line)
-        tunnelFailLine(t, line);
-    else
-        tunnelCloseFrom(t, line);
+    streamDiscardEmpty(stream);
+    /* An authentication turn can already be waiting on an earlier handoff.
+     * Later input remains behind that suffix until its one-shot wake. */
+    if (ls->waiting_for_remote || tunnelNotifyPending(t, line, true, kNotifyTurn | kNotifyIdle))
+        return kInputBlocked;
+    return vmessserverProcessInput(t, line, input);
 }

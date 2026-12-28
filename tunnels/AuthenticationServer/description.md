@@ -757,13 +757,11 @@ acknowledge uncertain reports from the old lineage.
   envelope), one bounded serialized JSON text (16 MiB plus five spare printer bytes), and one output chunk. Allocation
   replacement may briefly overlap old/new storage. Message construction grows capacity geometrically within the cap. JSON trees, account tables, pools and transport queues are separate;
   this budget is not a total-RSS bound.
-- Complete request messages drain before checking incomplete-input limits; combined messages are not oversized frames.
-  Incomplete input with a validated token stays below 16 MiB plus the 68-byte envelope, with at most
-  32 MiB allocation charge after compaction. Unvalidated input retains at most 16 KiB plus 68 bytes and
-  the greater of 128 KiB or one pool best-fit allocation for that maximum envelope. Apply the limit to each
-  message separately. The current callback drains complete messages before the next delivery enters the parser. Empty deliveries are recycled.
-  One extracted request and a compaction destination are bounded parsing scratch; the current synchronous delivery is
-  outside the retained bound.
+- WaterWall gathers each request in the line's shared input budget. A valid token permits
+  up to 16 MiB plus the 68-byte envelope. Before validation each message may retain up
+  to 16 KiB plus 68 bytes. Its storage is bounded by the larger of 128 KiB and one
+  best-fit allocation for that envelope with its segment record. A truncated envelope
+  at end of stream fails the connection.
 - Synchronization is paged: ordinary pages target 256 KiB/128 users and one exceptional record may use the hard
   response limit. The client defaults to 100,000 users and 256 MiB encoded user-record bytes per complete traversal;
   active/baseline/staged tables, indexes, parsing and runtime queues consume additional RAM. Account count is not a
@@ -1978,12 +1976,12 @@ On upstream `Init`, `AuthenticationServer` initializes its per-line buffer state
 previous tunnel.
 
 Producer envelopes execute store mutations before reads under their selected state lock. Correlate replies by ID;
-response order need not match input order. On upstream payload, it buffers bytes, extracts every complete outer message, processes each contained request frame,
+response order need not match input order. On upstream Payload, it extracts complete outer messages from the stream and processes each contained request frame
 and sends one combined response message downstream with `tunnelPrevDownstreamPayload()`.
 
 The server borrows the stream. Registered cleanup detaches the
 subscription, invalidates the session, cancels deferred output and
-releases parser and reply storage. A local error such as an oversized
+releases reply storage. WaterWall releases remaining input. A local error such as an oversized
 message requests close with `tunnelCloseFrom(t, line)`. Only the
 initialized path toward the owner receives orderly Finish. Abort skips
 ordinary Finish and runs the same cleanup.

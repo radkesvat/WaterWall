@@ -60,6 +60,12 @@ bool splicestreamCompact(splice_stream_t *stream);
  * its cached header and complete byte order. Zero is a literal zero bound. */
 bool splicestreamSettleCharge(splice_stream_t *stream, size_t max_charge);
 
+/* Discard exactly this range from the logical front of one owned ordinary
+ * or splice buffer. The reader owns its lazy sink. Initialize it to -1,
+ * reuse it across ranges, then close it once when the reader is done. */
+void splicestreamDiscardRange(sbuf_t *source, size_t bytes, int *discard_fd);
+void splicestreamCloseDiscard(int *discard_fd);
+
 /* Consume the cached header AND exactly bytes body bytes (bytes excludes header).
  * Caller guarantees a complete header/body and an empty destination (Debug asserts).
  * The destination transfers ownership;

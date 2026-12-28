@@ -315,21 +315,25 @@ static void observePrestartRemainder(void)
     }
 }
 
-static void receiveNormal(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receiveNormal(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     require(lineIsOnCurrentWorker(l), "normal packet was emitted on a non-owner worker");
     recordReceivedPacket(normal_packets, &normal_packets_count, l, buf);
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
-static void receiveReal(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receiveReal(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     require(lineIsOnCurrentWorker(l), "real packet was emitted on a non-owner worker");
     recordReceivedPacket(real_packets, &real_packets_count, l, buf);
     observePrestartRemainder();
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static sbuf_t *makeTcpPacketForSourcePort(uint16_t src_port, uint32_t seq, uint8_t flags, const uint8_t *payload,
@@ -471,6 +475,7 @@ static tunnel_t *createTestTunnel(tunnel_t *normal, tunnel_t *real)
     tunnelBindDown(t, real);
     tunnel_t *path[] = {t, normal, real};
     discard   twfChainCreateForWorkers(path, ARRAY_SIZE(path), true, 2);
+    t->fnPayloadU                 = ipmanipulatorUpstreamPayload;
     normal->fnPayloadU            = receiveNormal;
     real->fnPayloadU              = receiveReal;
     ipmanipulator_tstate_t *state = tunnelGetState(t);
@@ -1265,7 +1270,7 @@ static void testPendingPrestartTimeoutEntersPassthrough(void)
     require(flow.delay_window_until_ms == 0, "prestart timeout retained a delay window");
     requireNoActiveTlsSlots(state);
 
-    ipmanipulatorUpstreamPayload(
+    tunnelUpstreamPayload(
         t, line, makeTcpPacketWithSeq(payload_seq + sizeof(payload), TCP_ACK, payload, sizeof(payload)));
     require(normal_packets_count == 2, "post-timeout packet was not forwarded immediately");
     requireNoActiveTlsSlots(state);
@@ -1330,11 +1335,10 @@ static void testPendingPrestartEvictionEntersPassthrough(void)
     }
     require(active_prestart_slots == 2, "prestart eviction did not preserve full slot occupancy");
 
-    ipmanipulatorUpstreamPayload(
-        t,
-        line,
-        makeTcpPacketForSourcePort(
-            src_ports[0], start_seqs[0] + 1 + sizeof(payload), TCP_ACK, payload, sizeof(payload)));
+    tunnelUpstreamPayload(t,
+                          line,
+                          makeTcpPacketForSourcePort(
+                              src_ports[0], start_seqs[0] + 1 + sizeof(payload), TCP_ACK, payload, sizeof(payload)));
     require(normal_packets_count == 2, "post-eviction packet was not forwarded immediately");
     require(generator_calls == 0, "generator was invoked after prestart eviction");
 
@@ -1387,10 +1391,10 @@ static void testPendingCaptureTimeout(void)
     require(flow.delay_window_until_ms == 0, "capture timeout retained a delay window");
     requireNoActiveTlsSlots(state);
 
-    ipmanipulatorUpstreamPayload(t, line, makeTcpPacketWithSeq(seg1_seq, TCP_ACK, hello_buf + seg0_len, seg1_len));
+    tunnelUpstreamPayload(t, line, makeTcpPacketWithSeq(seg1_seq, TCP_ACK, hello_buf + seg0_len, seg1_len));
     require(normal_packets_count == 2, "continuation after timeout did not pass through to normal branch");
 
-    ipmanipulatorUpstreamPayload(t, line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len));
+    tunnelUpstreamPayload(t, line, makeTcpPacketWithSeq(seg0_seq, TCP_ACK, hello_buf, seg0_len));
     require(normal_packets_count == 3, "retransmission after timeout did not pass through to normal branch");
     requireNoActiveTlsSlots(state);
     require(generator_calls == 0, "generator was invoked after capture timeout");

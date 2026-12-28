@@ -2,13 +2,14 @@
 
 #include "loggers/network_logger.h"
 
-void junkdatagramsenderTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t junkdatagramsenderTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     junkdatagramsender_lstate_t *ls = lineGetState(l, t);
     if (! ls->publication_open)
     {
-        lineReuseBuffer(l, buf);
-        return;
+        inputDrop(input);
+        return kInputReady;
     }
-    tunnelPrevDownstreamPayload(t, l, buf);
+    inputForward(input);
+    return kInputReady;
 }

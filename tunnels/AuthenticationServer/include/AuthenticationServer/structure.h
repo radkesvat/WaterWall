@@ -129,7 +129,6 @@ typedef struct authenticationserver_lstate_s
     uint8_t                        session_token[64];
     size_t                         reserved_charge;
     authenticationserver_tstate_t *response_owner;
-    buffer_stream_t                read_stream;
     buffer_queue_t                 response_queue;
     buffer_budget_t                response_budget;
     buffer_budget_reservation_t    active_response_cost;
@@ -208,12 +207,13 @@ void authenticationserverTunnelOnStart(tunnel_t *t);
 void authenticationserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
 void authenticationserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void           authenticationserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void authenticationserverReleaseLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
-void authenticationserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t authenticationserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void authenticationserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void authenticationserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void authenticationserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t authenticationserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void authenticationserverLinestateInitialize(authenticationserver_lstate_t *ls, buffer_pool_t *pool);
 void authenticationserverLinestateDestroy(authenticationserver_lstate_t *ls);
@@ -262,12 +262,14 @@ void authenticationserverSessionsExpireIdle(tunnel_t *t);
 void authenticationserverSessionsDestroy(authenticationserver_tstate_t *ts);
 void authenticationserverAuthClientsDestroy(authenticationserver_tstate_t *ts);
 
-void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls);
-bool authenticationserverInputTokenValid(tunnel_t *t, const line_t *l, buffer_stream_t *stream);
+void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls,
+                                         stream_input_t *stream);
+bool authenticationserverInputTokenValid(tunnel_t *t, const line_t *l,
+                                         const uint8_t token[kAuthenticationServerSessionTokenSize]);
 /* A flow frame, a line task or the wake's observation reference holds l. */
 void authenticationserverResponseWritable(tunnel_t *t, line_t *l);
 void authenticationserverProgress(tunnel_t *t, line_t *l);
-void authenticationserverCloseLine(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls, const char *reason);
+void authenticationserverCloseLine(tunnel_t *t, line_t *l, const char *reason);
 
 sbuf_t *authenticationserverCreateResponseFrame(line_t *l, uint8_t response_type,
                                                 const uint8_t  correlation_id[kAuthenticationServerCorrelationIdSize],

@@ -22,6 +22,6 @@ enum
     kTrojanMaxUdpBody      = UINT16_MAX,
     kTrojanMaxUdpFrame     = kTrojanMaxUdpHeaderLen + kTrojanMaxUdpBody,
 
-    /* Keep a large wire batch in its reader across worker turns. */
+    /* Bound the number of datagrams submitted per carrier turn. */
     kTrojanUdpBurst = 64
 };

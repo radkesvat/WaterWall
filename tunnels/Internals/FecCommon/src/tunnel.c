@@ -344,14 +344,18 @@ static void fecPayload(tunnel_t *t, line_t *line, sbuf_t *buf, bool upstream)
     deliverDatagrams(ls, false);
 }
 
-static void fecUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t fecUpstreamPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     fecPayload(t, line, buf, true);
+    return kInputReady;
 }
 
-static void fecDownstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t fecDownstreamPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     fecPayload(t, line, buf, false);
+    return kInputReady;
 }
 
 static bool openLine(tunnel_t *t, line_t *line)

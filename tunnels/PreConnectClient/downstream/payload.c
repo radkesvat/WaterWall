@@ -1,46 +1,37 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
-void preconnectclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t preconnectclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     preconnectclient_lstate_t *ls    = lineGetState(l, t);
     preconnectclient_spare_t  *spare = ls->spare;
-    if (spare == NULL)
+    if (! spare)
     {
-        lineReuseBuffer(l, buf);
-        return;
+        inputDrop(input);
+        return kInputReady;
     }
 
-    if (spare->phase == kPreConnectClientSpareActive)
+    // Before assignment the server may speak first. Leave arrivals on
+    // this carrier, with their original boundaries, until application Est.
+    if (spare->phase != kPreConnectClientSpareActive)
     {
-        if (spare->handing_off)
-        {
-            tunnelHoldInput(t, l, false);
-            preconnectclientAwaitDelivery(spare);
-        }
-        tunnelPrevDownstreamPayload(t, spare->application, buf);
-        return;
+        if (! inputLength(input))
+            inputDrop(input);
+        else
+            tunnelSetInputDrainable(t, l, false, true);
+        return kInputReady;
     }
 
-    /* A server can speak before any application takes this spare. */
-    if (sbufGetLength(buf) == 0)
+    const bool oversized =
+        inputLength(input) > kTunnelPayloadHandoffBytes || inputCharge(input) > 2U * kTunnelPayloadHandoffBytes;
+    if (spare->handing_off || oversized)
     {
-        lineReuseBuffer(l, buf);
-        return;
+        spare->handing_off = true;
+        tunnelSetInputDrainable(t, l, false, true);
+        tunnelHoldInput(t, l, false);
+        preconnectclientAwaitDelivery(spare);
+        if (oversized)
+            return kInputReady;
     }
-    if (! bufferqueueTryPushBack(&spare->pending_payloads, &buf))
-    {
-        LOGW("PreConnectClient: closing a spare line: downstream backlog admission refused "
-             "(queued_bytes=%zu, incoming_bytes=%zu, byte_limit=%zu, queued_charge_bytes=%zu, "
-             "incoming_charge_bytes=%zu, charge_limit_bytes=%zu)",
-             bufferqueueGetLength(&spare->pending_payloads),
-             sbufGetLength(buf),
-             spare->pending_budget.limits.bytes,
-             bufferqueueGetCharge(&spare->pending_payloads),
-             sbufGetQueueCharge(buf),
-             spare->pending_budget.limits.charge);
-        lineReuseBuffer(l, buf);
-        preconnectclientCloseSpare(spare, kPreConnectClientCloseHeldOverflow);
-    }
+    tunnelPrevDownstreamPayload(t, spare->application, inputTake(input));
+    return kInputReady;
 }

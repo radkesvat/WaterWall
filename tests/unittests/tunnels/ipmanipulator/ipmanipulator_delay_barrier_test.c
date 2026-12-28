@@ -42,8 +42,9 @@ void smugglesnitrickSetFlowPassthrough(tunnel_t *t, uint32_t src_addr, uint32_t 
     discard dst_port;
 }
 
-static void capturePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t capturePacket(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
 
     require(captured_count < kCapturedCapacity, "delay-barrier capture overflow");
@@ -51,6 +52,7 @@ static void capturePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
     require(lineIsOnCurrentWorker(l), "delayed packet replayed on another worker");
     captured_ids[captured_count++] = *(const uint8_t *) sbufGetRawPtr(buf);
     sbufDestroy(buf);
+    return kInputReady;
 }
 
 static sbuf_t *makePacket(uint8_t id)

@@ -10,7 +10,7 @@ void headerserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (ts->override_mode != kHeaderServerOverrideModeConstant)
     {
         address_context_t *dest      = lineGetDestinationAddressContext(l);
-        const uint8_t      transport = addresscontextSelectTransport(dest, kAddressContextTransportTcp);
+        const uint8_t      transport = lineSelectInputTransport(t, l, kAddressContextTransportTcp);
         if (transport == 0)
         {
             tunnelLogTransportRefusal(t, dest, kAddressContextTransportTcp);
@@ -20,7 +20,7 @@ void headerserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
         addresscontextSetTransportOffer(dest, transport);
     }
 
-    headerserverLinestateInitialize(ls, l);
+    *ls = (headerserver_lstate_t) {0};
 
     if (ts->override_mode == kHeaderServerOverrideModeConstant)
     {

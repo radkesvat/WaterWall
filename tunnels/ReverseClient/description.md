@@ -165,9 +165,10 @@ secret. `ReverseServer` uses the same settings to recognize spare links.
 
 The client waits for the complete one-time activation prefix from
 `ReverseServer`. Its four-byte big-endian length includes the header and
-must be in `4..65536`. Only the server configures the size range. The
-client caches the header and skips padding in chunks of at most 256 bytes.
-A malformed length closes the pair. Fragments share the original spare deadline.
+must be in `4..65536`. Only the server configures the size range.
+WaterWall holds a split header until all four bytes arrive. The client
+skips padding as it arrives. An invalid length or a connection ending
+mid-prefix fails activation. Fragments share the original spare deadline.
 
 Once the prefix is complete, the client removes the spare deadline, moves
 the link from connecting or unused to active, requests a replacement and

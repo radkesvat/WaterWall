@@ -212,9 +212,8 @@ static void checkPayload(line_t *line, sbuf_t *buf)
     lineReuseBuffer(line, buf);
 }
 
-static void nextPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
+static void checkCarrierPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
 {
-    discard next;
     if (line == g_fixture->replacement)
     {
         require(sbufGetLength(buf) == 1 && sbufReadUI8(buf) == 0x5A, "replacement sent application bytes");
@@ -225,6 +224,12 @@ static void nextPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
     checkPayload(line, buf);
     if (g_fixture->behavior == kEndpointRefuseAfterHandshake)
         tunnelCloseFrom(next, line);
+}
+
+static input_result_t nextPayload(tunnel_t *next, line_t *line, input_t *input)
+{
+    checkCarrierPayload(next, line, inputTake(input));
+    return kInputReady;
 }
 
 static void endpointCleanup(tunnel_t *self, line_t *line, line_cleanup_reason_t reason)
@@ -297,8 +302,9 @@ static void prevInit(tunnel_t *prev, line_t *line)
     g_fixture->downstream_init_returned = true;
 }
 
-static void prevPayload(tunnel_t *prev, line_t *line, sbuf_t *buf)
+static input_result_t prevPayload(tunnel_t *prev, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard prev;
     require(line == g_fixture->downstream_line, "downstream payload used the wrong paired line");
     ++g_fixture->delivered_buffers;
@@ -323,6 +329,7 @@ static void prevPayload(tunnel_t *prev, line_t *line, sbuf_t *buf)
         checkPayload(line, buf);
     else
         lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void prevFinish(tunnel_t *prev, line_t *line)
@@ -377,6 +384,8 @@ static void fixtureSetup(reverseclient_fixture_t *fixture, endpoint_behavior_e b
     fixture->prev->fnEstD                = duringHold;
     fixture->prev->fnPayloadU            = prevPayload;
     fixture->prev->fnFinishU             = prevFinish;
+    fixture->reverse->separate_input_lines      = true;
+    fixture->reverse->required_input_downstream = kReverseActivationHeaderSize;
     fixture->reverse->onLineCleanup      = reverseclientCleanup;
     fixture->reverse->onProtocolProgress = reverseclientProgress;
     fixture->reverse->fnFinishD          = reverseclientTunnelDownstreamFinish;
@@ -545,6 +554,9 @@ static void testSettings(void)
     node.node_settings_json = NULL;
     tunnel_t *t             = reverseclientTunnelCreate(&node);
     require(t != NULL, "missing settings did not select ReverseClient defaults");
+    require(t->separate_input_lines && ! t->required_input_upstream &&
+                t->required_input_downstream == kReverseActivationHeaderSize,
+            "ReverseClient must gather only the activation length on its transport");
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
     t->onPrepare(t);
@@ -571,12 +583,14 @@ static void finishWindowPair(tunnel_t *next, line_t *line)
     ++g_fixture->upstream_finish_count;
 }
 
-static void windowHandshake(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t windowHandshake(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t                       *buf = inputTake(input);
     const reverseclient_lstate_t *ls = lineGetState(line, g_fixture->reverse);
     require(next == g_fixture->next && ls->pair && ls->pair->transport_line == line && ls->pair->handshake_submitted,
             "opening window sent a handshake on the wrong leg");
     checkPayload(line, buf);
+    return kInputReady;
 }
 
 static void testOpeningWindow(bool report_est)
@@ -771,13 +785,14 @@ static sbuf_t *activationPart(const uint8_t *bytes, uint32_t count)
     return buf;
 }
 
-static void activateDuringHandshake(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t activateDuringHandshake(tunnel_t *next, line_t *line, input_t *input)
 {
-    nextPayload(next, line, buf);
+    checkCarrierPayload(next, line, inputTake(input));
     require(g_fixture->handshake_count == 1, "nested release sent a duplicate handshake");
     tunnelReleaseInput(g_fixture->next, line, true);
     const uint8_t prefix[] = {0, 0, 0, 4};
     tunnelPrevDownstreamPayload(g_fixture->next, line, activationPart(prefix, sizeof(prefix)));
+    return kInputReady;
 }
 
 static void testDeferredHandshake(void)
@@ -833,15 +848,16 @@ static void testHandshakeGate(bool unsolicited)
     fixtureTeardown(&fixture);
 }
 
-static void receiveHandshakeOrProbe(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t receiveHandshakeOrProbe(tunnel_t *t, line_t *line, input_t *input)
 {
-    if (sbufGetLength(buf))
+    if (inputLength(input))
     {
-        nextPayload(t, line, buf);
-        return;
+        checkCarrierPayload(t, line, inputTake(input));
+        return kInputReady;
     }
     require(! g_fixture->handshake_count, "handshake overtook the transport's earlier work");
-    lineReuseBuffer(line, buf);
+    inputDrop(input);
+    return kInputReady;
 }
 
 static void testHandshakePressureAndGate(bool resume_first)
@@ -1211,6 +1227,11 @@ static void testFragmentedActivation(uint32_t size)
         offset += count;
         require(fixture.downstream_init_count == (offset == size ? 1U : 0U),
                 "destination opened before activation completed");
+        if (offset < kReverseActivationHeaderSize)
+            tunnelPrevDownstreamPayload(fixture.next, fixture.upstream_line, activationPart(bytes, 0));
+        require(tunnelInputBytes(fixture.reverse, fixture.upstream_line, false) ==
+                    (offset < kReverseActivationHeaderSize ? offset : 0U),
+                "WW did not own exactly the incomplete header, or retained consumed padding");
     }
     memoryFree(bytes);
     settleActivation(&fixture);
@@ -1234,6 +1255,24 @@ static void testInvalidActivation(uint32_t size, bool truncated)
     tunnelPrevDownstreamPayload(fixture.next, fixture.upstream_line, activationPart(header, truncated ? 3 : 4));
     require(fixture.downstream_init_count == 0, "invalid/incomplete activation opened destination");
     require(activeFixtureCount(&fixture) == (truncated ? 1U : 0U), "invalid activation did not close pair");
+    quiesceAndDrain(&fixture);
+    fixtureTeardown(&fixture);
+}
+
+static void testActivationEOF(uint32_t delivered)
+{
+    reverseclient_fixture_t fixture;
+    fixtureSetup(&fixture, kEndpointEstablish);
+    createFirstPair(&fixture);
+    line_t *transport = fixture.upstream_line;
+    lineRef(transport);
+    const uint8_t bytes[] = {0, 0, 0, 7, 'a', 'b'};
+    tunnelPrevDownstreamPayload(fixture.next, transport, activationPart(bytes, delivered));
+    tunnelCloseFrom(fixture.next, transport);
+    require(! lineIsAlive(transport) && transport->aborting && ! fixture.downstream_init_count &&
+                ! activeFixtureCount(&fixture),
+            "truncated activation accepted EOF or started its destination");
+    lineUnref(transport);
     quiesceAndDrain(&fixture);
     fixtureTeardown(&fixture);
 }
@@ -1650,8 +1689,9 @@ static void startupInit(tunnel_t *next, line_t *line)
     fixture->startup_lines[wid] = line;
 }
 
-static void startupPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t startupPayload(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t                  *buf     = inputTake(input);
     reverseclient_fixture_t *fixture = g_fixture;
     const wid_t              wid     = lineGetWID(line);
     require(next == fixture->next && fixture->startup_lines[wid] == line && sbufGetLength(buf) == 1 &&
@@ -1659,6 +1699,7 @@ static void startupPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
             "startup did not send the reverse handshake on its owner's line");
     lineReuseBuffer(line, buf);
     atomicStoreExplicit(&fixture->startup_ready[wid], true, memory_order_release);
+    return kInputReady;
 }
 
 static void startupFinish(tunnel_t *next, line_t *line)
@@ -1813,6 +1854,8 @@ int main(void)
     testInvalidActivation(kReverseActivationMaxSize + 1, false);
     testInvalidActivation(UINT32_MAX, false);
     testInvalidActivation(64, true);
+    for (uint32_t delivered = 1; delivered <= 6; ++delivered)
+        testActivationEOF(delivered);
     testActivationInitOrdering(false);
     testActivationInitOrdering(true);
     testActivationBufferLimit(false, false);

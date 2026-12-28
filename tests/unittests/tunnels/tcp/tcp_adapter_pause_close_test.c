@@ -731,12 +731,14 @@ static size_t progressReadPeer(tcp_progress_fixture_t *fixture, size_t offset, s
     }
 }
 
-static void unexpectedLingerPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t unexpectedLingerPayload(tunnel_t *t, line_t *line, input_t *incoming)
 {
+    sbuf_t *buf = inputTake(incoming);
     discard t;
     discard line;
     discard buf;
     twfRequire(false, "detached adapter forwarded discarded input");
+    return kInputReady;
 }
 
 static void configureCloseFixture(tcp_progress_fixture_t *fixture, bool linger_enabled)
@@ -1549,10 +1551,12 @@ static void runSmallPartialWriteCase(bool fail_retry)
     progressTeardown(&fixture);
 }
 
-static void replyBeforeCompletion(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t replyBeforeCompletion(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(t == neighbor && line == progress_fixture->line, "queued reply used the wrong line");
     submit(line, buf);
+    return kInputReady;
 }
 
 static void queueReply(tcp_progress_fixture_t *fixture)
@@ -2164,8 +2168,9 @@ static bool prepareLoopback(tunnel_t *resolver, tunnel_t *owner, line_t *line, v
 
 static const char greeting[] = "HELLO";
 
-static void connectorGreeting(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t connectorGreeting(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t                 *buf     = inputTake(input);
     tcp_progress_fixture_t *fixture = progress_fixture;
     twfRequire(t == neighbor && line == fixture->line && fixture->est_calls == 1,
                "connector greeting arrived on the wrong line or before Est");
@@ -2175,6 +2180,7 @@ static void connectorGreeting(tunnel_t *t, line_t *line, sbuf_t *buf)
                "connector changed or duplicated the greeting");
     fixture->greeting_bytes += length;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void startAndResumeConnector(tunnel_t *t, line_t *line)
@@ -3246,8 +3252,9 @@ static void preferSourceReads(line_t *line)
 #endif
 }
 
-static void preferencePayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t preferencePayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(t == neighbor && line == progress_fixture->line, "preference read reached the wrong line");
     twfRequire(sbufIsSplice(buf) == (preference_reads < 2), "receive boundary changed the wrong representation");
     sbuf_t *ordinary = buf;
@@ -3261,6 +3268,7 @@ static void preferencePayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     // No write follows this request: the next receive must observe it itself.
     preferSourceReads(line);
     preferSourceReads(line);
+    return kInputReady;
 }
 
 static void runReadPreferenceCase(void)

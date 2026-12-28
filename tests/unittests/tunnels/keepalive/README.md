@@ -10,7 +10,13 @@ checking exact bidirectional bytes, positive endpoint pipe-to-TCP transfers,
 disabled splice and orderly shutdown. External KeepAlive peers send 6 MiB across
 complete 1 MiB frames in each decoding direction. Native cases cover the 1 MiB boundary,
 32-bit length rejection, five-byte header fragments and a maximum frame
-assembled from many real pipes with complete ordinary fallback.
+delivered through many real pipes with complete ordinary fallback.
+`testTruncatedFrame` checks both a retained partial header and an owed
+body with no unread input. A partial Ping must never produce a Pong.
+`testPingBurst` queues 4,097 replies and reopens a second line's reader
+after the first yield. The reader must receive its message on the next
+worker turn while the Pong burst still has replies queued. Both lines
+must release their buffer charges.
 
 The optional KeepAliveClient watchdog has native coverage for exact reply
 deadlines, one outstanding ping, fragmented ordinary/pipe pongs, reentrant replies,

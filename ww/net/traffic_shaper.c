@@ -1,7 +1,6 @@
 #include "traffic_shaper.h"
 
 #include "loggers/internal_logger.h"
-#include "splice_buffer.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
 #include "wloop_internal.h"
@@ -60,19 +59,16 @@ static void trafficshaperRefused(traffic_shaper_t *shaper, buffer_budget_cost_t 
     trafficshaperLogRefusal(shaper, report, sample);
 }
 
-static bool trafficshaperReserve(traffic_shaper_t *shaper, buffer_budget_cost_t cost, bool required)
+static bool trafficshaperReserveRecord(traffic_shaper_t *shaper, buffer_budget_cost_t cost)
 {
     if (! bufferbudgetTryAcquire(shaper->budget, cost))
     {
-        if (required)
-        {
-            const buffer_budget_cost_t used   = bufferbudgetGetUsage(shaper->budget);
-            const buffer_budget_cost_t limits = bufferbudgetGetLimits(shaper->budget);
-            trafficshaperRefused(shaper,
-                                 cost,
-                                 cost.bytes > limits.bytes - used.bytes ? "local byte budget exceeded"
-                                                                        : "local charge budget exceeded");
-        }
+        const buffer_budget_cost_t used   = bufferbudgetGetUsage(shaper->budget);
+        const buffer_budget_cost_t limits = bufferbudgetGetLimits(shaper->budget);
+        trafficshaperRefused(shaper,
+                             cost,
+                             cost.bytes > limits.bytes - used.bytes ? "local byte budget exceeded"
+                                                                    : "local charge budget exceeded");
         return false;
     }
     if (shaper->ops->reserve != NULL && ! shaper->ops->reserve(shaper->context, cost))
@@ -90,14 +86,17 @@ static void trafficshaperRelease(traffic_shaper_t *shaper, buffer_budget_cost_t 
     assert(shaper->retained_cost.bytes >= cost.bytes && shaper->retained_cost.charge >= cost.charge);
     shaper->retained_cost.bytes -= cost.bytes;
     shaper->retained_cost.charge -= cost.charge;
-    bufferbudgetRelease(shaper->budget, cost);
+    if (shaper->budget)
+        bufferbudgetRelease(shaper->budget, cost);
     if (shaper->ops->release != NULL && ! trafficshaperCostEmpty(cost))
         shaper->ops->release(shaper->context, cost);
 }
 
 size_t trafficshaperPending(const traffic_shaper_t *shaper)
 {
-    return (size_t) ww_sbuffer_queue_t_size(&shaper->queue.q) + (shaper->candidate != NULL);
+    if (shaper->budget)
+        return bufferqueueGetEntryCount(&shaper->queue);
+    return tunnelInputHasItem(shaper->owner, shaper->line, shaper->upstream);
 }
 
 static bool trafficshaperPaused(const traffic_shaper_t *shaper)
@@ -123,7 +122,7 @@ static void trafficshaperNotify(traffic_shaper_t *shaper)
 {
     if (shaper->ops->state_changed != NULL)
         shaper->ops->state_changed(shaper->context,
-                                   trafficshaperPending(shaper) != 0,
+                                   shaper->retained_cost.charge != 0,
                                    shaper->stopped || trafficshaperPaused(shaper) || trafficshaperWaiting(shaper) ||
                                        trafficshaperOutputGone(shaper));
 }
@@ -243,8 +242,9 @@ void trafficshaperInit(traffic_shaper_t *shaper, line_t *line, tunnel_t *owner, 
                        const traffic_shaper_ops_t *ops, void *context, traffic_shaper_mode_t mode, uint32_t yield_ms,
                        bool allocation_charge)
 {
-    assert(owner != NULL && line != NULL && budget != NULL && ops != NULL && ops->preview != NULL &&
-           ops->commit != NULL && ops->forward != NULL && ops->close != NULL);
+    assert(owner != NULL && line != NULL && ops != NULL && ops->preview != NULL && ops->commit != NULL &&
+           ops->forward != NULL && ops->close != NULL);
+    assert((budget == NULL) == (mode == kTrafficShaperStream && ! line->is_packet_line));
     *shaper = (traffic_shaper_t) {.budget            = budget,
                                   .ops               = ops,
                                   .context           = context,
@@ -254,7 +254,8 @@ void trafficshaperInit(traffic_shaper_t *shaper, line_t *line, tunnel_t *owner, 
                                   .yield_ms          = yield_ms,
                                   .mode              = mode,
                                   .allocation_charge = allocation_charge};
-    bufferqueueInitEmpty(&shaper->queue);
+    if (budget)
+        bufferqueueInitEmpty(&shaper->queue);
 }
 
 static void trafficshaperCancelOutput(traffic_shaper_t *shaper)
@@ -274,15 +275,11 @@ void trafficshaperQuiesce(traffic_shaper_t *shaper)
     trafficshaperNotify(shaper);
 }
 
-void trafficshaperDiscardPending(traffic_shaper_t *shaper)
+static void trafficshaperDiscardPending(traffic_shaper_t *shaper)
 {
     assert(shaper->stopped || trafficshaperOutputGone(shaper));
-    if (shaper->candidate != NULL)
-    {
-        lineReuseBuffer(shaper->line, shaper->candidate);
-        shaper->candidate = NULL;
-    }
-    bufferqueueDestroy(&shaper->queue);
+    if (shaper->budget)
+        bufferqueueDestroy(&shaper->queue);
     trafficshaperRelease(shaper, shaper->retained_cost);
     trafficshaperNotify(shaper);
 }
@@ -340,30 +337,6 @@ static void trafficshaperAdvertise(traffic_shaper_t *shaper, bool paused)
         (paused ? tunnelPacketNextUpstreamPause : tunnelPacketNextUpstreamResume)(shaper->owner, shaper->line);
 }
 
-/* A reader can leave while Finish is parked behind a write in the other
- * direction, well before a refill. Streams can still hold the producer
- * at the last handoff gate. Datagrams can tie up the account's fair turn. */
-static traffic_shaper_submit_t trafficshaperWatchOutput(traffic_shaper_t *shaper)
-{
-    const bool stream = shaper->mode == kTrafficShaperStream;
-    const bool watching = stream ? tunnelNotifyReaderGone(shaper->owner, shaper->line, shaper->upstream, false)
-                                 : tunnelNotifyOutputSealed(shaper->owner, shaper->line, shaper->upstream, false);
-    if (! watching)
-    {
-        trafficshaperClose(shaper);
-        return kTrafficShaperConsumed;
-    }
-    if (stream)
-        tunnelHoldInput(shaper->owner, shaper->line, shaper->upstream);
-    return kTrafficShaperRetained;
-}
-
-static void trafficshaperReleaseStream(traffic_shaper_t *shaper)
-{
-    tunnelCancelNotify(shaper->owner, shaper->line, shaper->upstream, kNotifyReaderGone);
-    tunnelReleaseInput(shaper->owner, shaper->line, shaper->upstream);
-}
-
 /* Check the private handoff only. A receiver can block a final release
  * too, even if the transfer consumed the last retained byte. */
 static tunnel_progress_t trafficshaperCheckWriter(traffic_shaper_t *shaper)
@@ -380,29 +353,185 @@ static tunnel_progress_t trafficshaperCheckWriter(traffic_shaper_t *shaper)
     return progress;
 }
 
-static void trafficshaperFinishHandoff(traffic_shaper_t *shaper)
+/* A paced stream has one visible delivery. WW owns and charges its
+ * cursor. A managed user also reserves the retained allocation against
+ * synchronized user and client limits and gets a fair-turn ticket. */
+static bool trafficshaperReserveUser(traffic_shaper_t *shaper, input_t *input)
 {
+    if (! shaper->ops->reserve || ! inputHasItem(input))
+        return true;
+    if (! streamSettle(inputStream(input), SIZE_MAX))
+        return false;
+    const buffer_budget_cost_t cost = {inputLength(input), inputAllocationCharge(input)};
+    if (! shaper->retained_cost.charge)
+    {
+        if (! shaper->ops->reserve(shaper->context, cost))
+            return false;
+        shaper->retained_cost = cost;
+    }
+    else
+    {
+        // Compaction can return a smaller allocation without moving the cursor.
+        assert(cost.bytes == shaper->retained_cost.bytes && cost.charge <= shaper->retained_cost.charge);
+        if (cost.charge < shaper->retained_cost.charge)
+            trafficshaperRelease(shaper, (buffer_budget_cost_t) {0, shaper->retained_cost.charge - cost.charge});
+    }
+    trafficshaperNotify(shaper);
+    return true;
+}
+
+/* A reader can leave while Finish is parked behind an opposite write,
+ * well before the next refill. Watch even with only the final handoff left. */
+static input_result_t trafficshaperBlockStream(traffic_shaper_t *shaper, input_t *input, bool wait_for_credit)
+{
+    if (! trafficshaperReserveUser(shaper, input))
+        goto fail;
+    if (wait_for_credit)
+    {
+        // Joining a fair-turn queue or losing shared credit changes the delay.
+        traffic_shaper_preview_t next = shaper->ops->preview(shaper->context, inputLength(input), true);
+        if (next.reject || ! trafficshaperSchedulePreview(shaper, next))
+            goto fail;
+    }
+    if (tunnelNotifyReaderGone(shaper->owner, shaper->line, shaper->upstream, false))
+        return kInputBlocked;
+fail:
+    trafficshaperClose(shaper);
+    return kInputReady;
+}
+
+/* The final piece can be a short suffix of an oversized inline batch.
+ * Require WW to compact it before passing it on to another receiver. */
+static bool trafficshaperNeedsRange(const input_t *input, size_t bytes)
+{
+    return bytes && (bytes < inputLength(input) || inputCharge(input) > 2U * kTunnelPayloadHandoffBytes);
+}
+
+static sbuf_t *trafficshaperTake(traffic_shaper_t *shaper, input_t *input, size_t bytes)
+{
+    const bool whole = bytes == inputLength(input);
+    sbuf_t    *buffer =
+        trafficshaperNeedsRange(input, bytes) ? streamTakeBytes(inputStream(input), bytes) : inputTake(input);
+    if (buffer && shaper->retained_cost.charge)
+    {
+        trafficshaperRelease(shaper, (buffer_budget_cost_t) {bytes, whole ? shaper->retained_cost.charge : 0});
+        trafficshaperNotify(shaper);
+    }
+    return buffer;
+}
+
+static void discardStreamInput(traffic_shaper_t *shaper, input_t *input)
+{
+    if (inputHasItem(input))
+        inputDrop(input);
+    trafficshaperDiscardPending(shaper);
+}
+
+input_result_t trafficshaperWriteStream(traffic_shaper_t *shaper, input_t *input)
+{
+    assert(trafficshaperNormalStream(shaper) && inputStream(input));
     tunnel_t *owner = shaper->owner;
     line_t   *line  = shaper->line;
     bool      up    = shaper->upstream;
-    if (line->aborting)
-        return;
-    // A replayed immediate grant can reblock the consumer while the
-    // preceding release is still pending. Renew the same hold in that case.
+    if (trafficshaperOutputGone(shaper))
+    {
+        trafficshaperCancelOutput(shaper);
+        discardStreamInput(shaper, input);
+        return kInputReady;
+    }
+    if (shaper->stopped)
+    {
+        trafficshaperClose(shaper);
+        return kInputReady;
+    }
+
+    if (inputHasItem(input))
+    {
+        const tunnel_progress_t permission = trafficshaperCheckWriter(shaper);
+        if (permission == kTunnelFlowWaiting)
+            return trafficshaperBlockStream(shaper, input, false);
+        if (permission == kTunnelFlowStopped)
+            return kInputReady;
+
+        const bool               queued  = inputIsRetry(input);
+        const size_t             length  = inputLength(input);
+        traffic_shaper_preview_t preview = shaper->ops->preview(shaper->context, length, queued);
+        if (preview.reject)
+        {
+            trafficshaperClose(shaper);
+            return kInputReady;
+        }
+        const size_t bytes = min(min(preview.bytes, length), (size_t) kTunnelPayloadHandoffBytes);
+        // A managed partial write must first join the user's fair-turn queue.
+        if (preview.retry_ms || (! bytes && length) || (! queued && shaper->ops->reserve && bytes < length))
+            return trafficshaperBlockStream(shaper, input, true);
+
+        const bool remaining = bytes < length;
+        // Reserve any extraction and pacing wake before spending shared credit.
+        if (trafficshaperNeedsRange(input, bytes) && ! streamReserveTake(inputStream(input), bytes))
+            return kInputReady;
+        if (remaining && ! trafficshaperSchedule(shaper, shaper->yield_ms))
+        {
+            trafficshaperClose(shaper);
+            return kInputReady;
+        }
+        traffic_shaper_commit_t result = shaper->ops->commit(shaper->context, bytes, queued, remaining);
+        if (result == kTrafficShaperWait)
+        {
+            streamCancelTake(inputStream(input));
+            return trafficshaperBlockStream(shaper, input, true);
+        }
+        if (result == kTrafficShaperReject)
+        {
+            trafficshaperClose(shaper);
+            return kInputReady;
+        }
+        // A matching reserved take cannot fail. An empty delivery still
+        // transfers one real item, with a zero-byte grant.
+        sbuf_t *output = trafficshaperTake(shaper, input, bytes);
+        assert(output);
+        trafficshaperForward(shaper, output, result == kTrafficShaperForwardClose);
+        if (result == kTrafficShaperForwardClose || line->aborting)
+            return kInputReady;
+        if (remaining)
+            return trafficshaperBlockStream(shaper, input, false);
+    }
+
+    // Capacity can park the final piece without propagating pressure.
+    // Retry this check with an empty view, never the submitted grant.
     if (tunnelNeighborPayloadBlocked(owner, line, up))
     {
-        if (trafficshaperCheckWriter(shaper) == kTunnelFlowWaiting && ! tunnelInputHeld(owner, line, up))
-            discard trafficshaperWatchOutput(shaper);
-        return;
+        const tunnel_progress_t permission = trafficshaperCheckWriter(shaper);
+        if (permission == kTunnelFlowWaiting)
+            return trafficshaperBlockStream(shaper, input, false);
+        if (permission == kTunnelFlowStopped)
+            return kInputReady;
     }
-    // Open the input for replay. Consumer pressure can still hold the
-    // producer independently of this receiver's local queue.
-    if (tunnelInputHeld(owner, line, up))
-        trafficshaperReleaseStream(shaper);
+    tunnelCancelNotify(owner, line, up, kNotifyReaderGone);
+    return kInputReady;
 }
 
-traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *buffer)
+void trafficshaperStartFinish(traffic_shaper_t *output, traffic_shaper_t *replies)
 {
+    assert(trafficshaperNormalStream(output) && trafficshaperNormalStream(replies));
+    trafficshaperQuiesce(output);
+    trafficshaperQuiesce(replies);
+    discardStreamInput(replies, tunnelInput(replies->owner, replies->line, replies->upstream));
+    // Finish can overtake the reader-loss wake while a relay is still
+    // attached. Discard its obsolete suffix before creating a final grant.
+    if (trafficshaperOutputGone(output))
+        discardStreamInput(output, tunnelInput(output->owner, output->line, output->upstream));
+}
+
+sbuf_t *trafficshaperTakeForFinish(traffic_shaper_t *shaper, input_t *input, size_t max_bytes)
+{
+    assert(shaper->stopped && trafficshaperNormalStream(shaper) && max_bytes);
+    return trafficshaperTake(shaper, input, min(max_bytes, inputLength(input)));
+}
+
+traffic_shaper_submit_t trafficshaperSubmitRecord(traffic_shaper_t *shaper, sbuf_t *buffer)
+{
+    assert(! trafficshaperNormalStream(shaper));
     if (shaper->stopped)
         return kTrafficShaperRefused;
     if (trafficshaperOutputGone(shaper))
@@ -410,12 +539,6 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
         lineReuseBuffer(shaper->line, buffer);
         return kTrafficShaperConsumed;
     }
-    /* Every retained normal-stream delivery holds this input until its
-     * last handoff. A failed grant can split that single logical input into
-     * several physical pieces. Packets and datagrams can queue many inputs. */
-    const bool stream = trafficshaperNormalStream(shaper);
-    assert(! stream ||
-           (trafficshaperPending(shaper) == 0 && ! tunnelInputHeld(shaper->owner, shaper->line, shaper->upstream)));
     const size_t length = sbufGetLength(buffer);
     if (! trafficshaperPaused(shaper) && ! trafficshaperWaiting(shaper) && ! shaper->packet_hold &&
         trafficshaperPending(shaper) == 0)
@@ -429,13 +552,10 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
         }
         if (preview.bytes >= length && preview.retry_ms == 0)
         {
-            const bool replay = stream && tunnelInputReleasing(shaper->owner, shaper->line, shaper->upstream);
             traffic_shaper_commit_t result = shaper->ops->commit(shaper->context, length, false, false);
             if (result == kTrafficShaperForward || result == kTrafficShaperForwardClose)
             {
                 trafficshaperForward(shaper, buffer, result == kTrafficShaperForwardClose);
-                if (replay && result == kTrafficShaperForward)
-                    trafficshaperFinishHandoff(shaper);
                 return kTrafficShaperConsumed;
             }
             if (result == kTrafficShaperReject)
@@ -451,7 +571,7 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
     // Refusal leaves an existing FIFO under its current timer or writer.
     // Acting on a transient hold here could withdraw its fair turn without
     // arranging a retry. The reservation itself is transactional.
-    if (! trafficshaperReserve(shaper, cost, true))
+    if (! trafficshaperReserveRecord(shaper, cost))
         return kTrafficShaperRefused;
     if (! bufferqueueTryPushBack(&shaper->queue, &buffer))
     {
@@ -469,10 +589,8 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
         trafficshaperNotify(shaper);
     if (! waiting && ! trafficshaperPaused(shaper))
     {
-        traffic_shaper_preview_t preview = shaper->ops->preview(
-            shaper->context,
-            sbufGetLength(shaper->candidate != NULL ? shaper->candidate : bufferqueueFront(&shaper->queue)),
-            true);
+        traffic_shaper_preview_t preview =
+            shaper->ops->preview(shaper->context, sbufGetLength(bufferqueueFront(&shaper->queue)), true);
         if (preview.reject || ! trafficshaperSchedulePreview(shaper, preview))
         {
             trafficshaperClose(shaper);
@@ -482,8 +600,12 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
     /* UDP adapters drop incoming packets while paused. A datagram backlog
      * therefore relies on bounded admission, not a producer hold that would
      * discard packets before this queue fills. External pressure still applies. */
-    if (! shaper->line->is_packet_line)
-        return trafficshaperWatchOutput(shaper);
+    if (! shaper->line->is_packet_line &&
+        ! tunnelNotifyOutputSealed(shaper->owner, shaper->line, shaper->upstream, false))
+    {
+        trafficshaperClose(shaper);
+        return kTrafficShaperConsumed;
+    }
     if (shaper->mode == kTrafficShaperStream && ! shaper->packet_hold)
     {
         shaper->packet_hold = true;
@@ -493,117 +615,22 @@ traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *bu
     return kTrafficShaperRetained;
 }
 
-/* Move a FIFO prefix to a retained candidate. Reserve its worst-case ordinary
- * fallback plus splice wrapper before consuming any source bytes. Logical bytes
- * transfer between owners and are never counted twice. */
-static bool trafficshaperPrepare(traffic_shaper_t *shaper, size_t bytes)
-{
-    assert(shaper->candidate == NULL);
-    const sbuf_t *source = bufferqueueFront(&shaper->queue);
-    assert(source != NULL && bytes <= sbufGetLength(source));
-    if (bytes == sbufGetLength(source))
-    {
-        shaper->candidate = bufferqueuePopFront(&shaper->queue);
-        return true;
-    }
-    assert(shaper->mode == kTrafficShaperStream && bytes != 0);
-    if (! bufferqueueReserveExtra(&shaper->queue, 1))
-        return false;
-    buffer_pool_t    *pool    = lineGetBufferPool(shaper->line);
-    uint16_t          padding = bufferpoolGetLargeBufferPadding(pool);
-    buffer_pool_fit_t fit;
-    if (! bufferpoolQueryBestFit(pool, bytes, padding, &fit))
-        return false;
-    sbuf_t              *destination = NULL;
-    buffer_budget_cost_t extra       = {0, fit.allocation_charge};
-    if (! trafficshaperReserve(shaper, extra, true))
-        return false;
-    if (sbufIsSplice(source))
-    {
-        // A checked-out empty wrapper already belongs to this retained turn.
-        // Reserve its fixed geometry before checkout, alongside the ordinary
-        // fallback allowance. Refused wrapper credit can use that fallback.
-        const buffer_budget_cost_t wrapper = {0,
-                                              sizeof(sbuf_t) + (size_t) bufferpoolGetSpliceBufferPadding(pool) +
-                                                  bufferpoolGetSpliceBufferStorageSize(pool) +
-                                                  kSbufAllocationAlignment};
-        if (trafficshaperReserve(shaper, wrapper, false))
-        {
-            destination = bufferpoolGetSpliceBuffer(pool);
-            if (destination == NULL)
-                trafficshaperRelease(shaper, wrapper);
-            else
-            {
-                assert(trafficshaperCost(shaper, destination).charge == wrapper.charge);
-                extra.charge += wrapper.charge;
-            }
-        }
-    }
-    if (destination == NULL)
-        destination = bufferpoolGetBestFit(pool, bytes, padding);
-    buffer_budget_cost_t before       = trafficshaperCost(shaper, source);
-    sbuf_t              *owned_source = bufferqueuePopFront(&shaper->queue);
-    shaper->candidate                 = sbufMoveRangeTo(pool, owned_source, destination, bytes, bytes, padding);
-    buffer_budget_cost_t after        = trafficshaperCost(shaper, owned_source);
-    buffer_budget_cost_t output       = trafficshaperCost(shaper, shaper->candidate);
-    assert(after.bytes + output.bytes == before.bytes && after.charge <= before.charge);
-    assert(output.charge <= extra.charge);
-    bufferqueuePushFront(&shaper->queue, owned_source);
-    trafficshaperRelease(shaper,
-                         (buffer_budget_cost_t) {0, extra.charge - output.charge + before.charge - after.charge});
-    return true;
-}
-
-/* A prepared head may outlive its original grant if the commit had to wait. */
-static bool trafficshaperPrepareCandidate(traffic_shaper_t *shaper, size_t bytes)
-{
-    if (shaper->candidate != NULL)
-    {
-        if (bytes == sbufGetLength(shaper->candidate))
-            return true;
-        assert(shaper->mode == kTrafficShaperStream && bytes != 0 && bytes < sbufGetLength(shaper->candidate));
-        if (! bufferqueueReserveExtra(&shaper->queue, 1))
-            return false;
-        bufferqueuePushFront(&shaper->queue, shaper->candidate);
-        shaper->candidate = NULL;
-    }
-    return trafficshaperPrepare(shaper, bytes);
-}
-
-sbuf_t *trafficshaperPopForFinish(traffic_shaper_t *shaper, size_t max_bytes)
-{
-    assert(shaper->stopped && shaper->mode == kTrafficShaperStream && max_bytes != 0);
-    if (trafficshaperPending(shaper) == 0)
-        return NULL;
-
-    const sbuf_t *head = shaper->candidate != NULL ? shaper->candidate : bufferqueueFront(&shaper->queue);
-    if (! trafficshaperPrepareCandidate(shaper, min(max_bytes, (size_t) sbufGetLength(head))))
-    {
-        LOGW("TrafficShaper: could not prepare final stream slice (worker=%u, pending_bytes=%zu)",
-             (unsigned) lineGetWID(shaper->line),
-             shaper->retained_cost.bytes);
-        return NULL;
-    }
-    sbuf_t *buffer    = shaper->candidate;
-    shaper->candidate = NULL;
-    trafficshaperRelease(shaper, trafficshaperCost(shaper, buffer));
-    trafficshaperNotify(shaper);
-    return buffer;
-}
-
 static void trafficshaperDrainAdmitted(void *userdata)
 {
     traffic_shaper_t *shaper = userdata;
     if (shaper->stopped)
         return;
+    if (trafficshaperNormalStream(shaper))
+    {
+        tunnelResumeInput(shaper->owner, shaper->line, shaper->upstream);
+        return;
+    }
     if (trafficshaperOutputGone(shaper))
     {
         // A timer or a writable turn can beat the close notification.
         // Discard only private output. Submitted grants still settle in WW.
         trafficshaperCancelOutput(shaper);
         trafficshaperDiscardPending(shaper);
-        if (shaper->mode == kTrafficShaperStream)
-            trafficshaperReleaseStream(shaper);
         return;
     }
     // Packet delivery still uses the explicit packet Resume handler.
@@ -628,11 +655,9 @@ static void trafficshaperDrainAdmitted(void *userdata)
             if (! shaper->explicit_pause)
                 trafficshaperAdvertise(shaper, false);
         }
-        else if (trafficshaperNormalStream(shaper))
-            trafficshaperReleaseStream(shaper);
         return;
     }
-    const sbuf_t            *head    = shaper->candidate != NULL ? shaper->candidate : bufferqueueFront(&shaper->queue);
+    const sbuf_t            *head    = bufferqueueFront(&shaper->queue);
     size_t                   length  = sbufGetLength(head);
     traffic_shaper_preview_t preview = shaper->ops->preview(shaper->context, length, true);
     if (preview.reject)
@@ -640,22 +665,13 @@ static void trafficshaperDrainAdmitted(void *userdata)
         trafficshaperClose(shaper);
         return;
     }
-    size_t bytes = min(preview.bytes, length);
-    if (! shaper->line->is_packet_line && shaper->mode == kTrafficShaperStream)
-        bytes = MIN_SIZE(bytes, kTunnelPayloadHandoffBytes);
-    if ((bytes == 0 && length != 0) || preview.retry_ms != 0 ||
-        (shaper->mode == kTrafficShaperDatagram && bytes != length))
+    if (preview.bytes < length || preview.retry_ms != 0)
     {
         if (! trafficshaperSchedule(shaper, preview.retry_ms != 0 ? preview.retry_ms : 1))
             trafficshaperClose(shaper);
         return;
     }
-    if (! trafficshaperPrepareCandidate(shaper, bytes))
-    {
-        trafficshaperClose(shaper);
-        return;
-    }
-    bool remaining = bufferqueueGetEntryCount(&shaper->queue) != 0;
+    bool remaining = bufferqueueGetEntryCount(&shaper->queue) > 1;
     /* Reserve the next asynchronous obligation before claiming a fair turn.
      * Its callback cannot execute within this owner-worker callback. */
     if ((remaining || shaper->packet_hold) && ! trafficshaperSchedule(shaper, shaper->yield_ms))
@@ -663,10 +679,10 @@ static void trafficshaperDrainAdmitted(void *userdata)
         trafficshaperClose(shaper);
         return;
     }
-    traffic_shaper_commit_t result = shaper->ops->commit(shaper->context, bytes, true, remaining);
+    traffic_shaper_commit_t result = shaper->ops->commit(shaper->context, length, true, remaining);
     if (result == kTrafficShaperWait)
     {
-        preview = shaper->ops->preview(shaper->context, bytes, true);
+        preview = shaper->ops->preview(shaper->context, length, true);
         if (preview.reject || ! trafficshaperSchedule(shaper, preview.retry_ms != 0 ? preview.retry_ms : 1))
             trafficshaperClose(shaper);
         return;
@@ -676,8 +692,7 @@ static void trafficshaperDrainAdmitted(void *userdata)
         trafficshaperClose(shaper);
         return;
     }
-    sbuf_t *output    = shaper->candidate;
-    shaper->candidate = NULL;
+    sbuf_t *output = bufferqueuePopFront(&shaper->queue);
     trafficshaperRelease(shaper, trafficshaperCost(shaper, output));
     if (! remaining && shaper->mode == kTrafficShaperDatagram && ! shaper->line->is_packet_line)
         tunnelCancelNotify(shaper->owner, shaper->line, shaper->upstream, kNotifyOutputSealed);
@@ -685,10 +700,7 @@ static void trafficshaperDrainAdmitted(void *userdata)
     trafficshaperNotify(shaper);
     /* The provider has already rotated or removed any fair-turn ticket.
      * Its grant moves into forward, which owns any later settlement. */
-    const bool final_stream = ! remaining && trafficshaperNormalStream(shaper) && result == kTrafficShaperForward;
     trafficshaperForward(shaper, output, result == kTrafficShaperForwardClose);
-    if (final_stream)
-        trafficshaperFinishHandoff(shaper);
 }
 
 void trafficshaperSetExternalPause(traffic_shaper_t *shaper, bool paused)

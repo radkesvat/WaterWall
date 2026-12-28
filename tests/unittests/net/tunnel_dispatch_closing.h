@@ -134,13 +134,14 @@ static delivery_result_t commitAcrossDeadline(void *context)
     return result;
 }
 
-static void acceptAcrossDeadline(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t acceptAcrossDeadline(tunnel_t *t, line_t *line, input_t *input)
 {
     twfRequire(clock_ms == line->close_deadline_ms && ! line->aborting, "expiry revoked an accepted handoff");
-    acceptInput(t, line, buf);
+    discard acceptInput(t, line, input);
     twfRequire(tunnelSubmitPayload(t, line, true, payload(line, 'y'), NULL, NULL) == kTunnelPayloadRefused &&
                    line->aborting,
                "a nested send reused its caller's admission after expiry");
+    return kInputReady;
 }
 
 static void caseClosingClock(twf_worker_env_t *env)
@@ -850,14 +851,16 @@ static void closeBoth(void *ctx)
     }
 }
 
-static void competingInput(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t competingInput(tunnel_t *t, line_t *line, input_t *incoming)
 {
+    sbuf_t    *buf  = inputTake(incoming);
     const char byte = consume(line, buf);
     twfRequire(t == path[kC] && (byte == 'x' || byte == 'y'), "undeliverable input reached a closed edge");
     if (byte == 'x')
         tunnelHoldUpstreamInput(t, line);
     else
         tunnelHoldDownstreamInput(t, line);
+    return kInputReady;
 }
 
 static void caseCompetingCloses(twf_worker_env_t *env)

@@ -20,10 +20,11 @@ void releaseSlotExtra(line_t *line, tunnel_t *t)
     line_slot_extra_t  *extra = *slot;
     if (extra == NULL)
         return;
-    assert(! extra->input[0].pending && ! extra->input[1].pending && ! queueHasEntries(&extra->pending) &&
-           ! queueHasEntries(&extra->controls) && ! extra->candidate && ! extra->ready.next &&
-           ! queueHasEntries(&extra->drains) && ! extra->progress.next && ! extra->transition && ! extra->action.next &&
-           ! inputHeld(&extra->input[0]) && ! inputHeld(&extra->input[1]));
+    assert(! extra->input[0].delivered.first && ! extra->input[1].delivered.first && ! extra->input[0].pending &&
+           ! extra->input[1].pending && ! queueHasEntries(&extra->pending) && ! queueHasEntries(&extra->controls) &&
+           ! extra->candidate && ! extra->ready.next && ! queueHasEntries(&extra->drains) && ! extra->progress.next &&
+           ! extra->transition && ! extra->action.next && ! inputHeld(&extra->input[0]) &&
+           ! inputHeld(&extra->input[1]));
     *slot = NULL;
     memoryFree(extra);
 }
@@ -39,13 +40,13 @@ bool lineTryRebindBudget(tunnel_t *self, line_t *line, bool upstream, buffer_bud
     const bool restore = destination == NULL;
     if (restore)
         destination = &line->default_budget;
-    if (dir->queued.charge > ceiling)
+    if (dir->data.charge > ceiling)
         return false;
     if (destination != dir->budget)
     {
-        if (! bufferbudgetTryAcquire(destination, dir->queued))
+        if (! bufferbudgetTryAcquire(destination, dir->data))
             return false;
-        bufferbudgetRelease(dir->budget, dir->queued);
+        bufferbudgetRelease(dir->budget, dir->data);
         dir->budget = destination;
     }
     dir->ceiling = ceiling;
@@ -73,6 +74,7 @@ void dispatchReleaseBindings(line_t *line)
     for (unsigned up = 0; up < 2; ++up)
     {
         line_direction_t *dir = &line->directions[up];
+        assert(! dir->data.charge && ! dir->data.bytes && ! dir->drainable.charge && ! dir->drainable.bytes);
         assert(! dir->queued.charge && ! dir->queued.bytes && ! dir->payloads && ! dir->parked);
         const tunnel_budget_observer_t *observer = dir->observer;
         dir->budget                              = &line->default_budget;
@@ -83,6 +85,12 @@ void dispatchReleaseBindings(line_t *line)
             observer->release(observer->context);
     }
     bufferbudgetAssertEmpty(&line->default_budget);
+}
+
+buffer_budget_cost_t lineInputCost(const line_t *line, bool upstream)
+{
+    discard dispatchWorker(line);
+    return line->directions[upstream].data;
 }
 
 buffer_budget_cost_t lineQueuedCost(const line_t *line, bool upstream)
@@ -146,6 +154,45 @@ void dispatchNotify(line_t *line, bool upstream)
         observer->changed(observer->context);
 }
 
+static bool acquireData(line_direction_t *dir, buffer_budget_cost_t cost, bool parked)
+{
+    assert(dir->data.charge <= dir->ceiling);
+    if (cost.charge > dir->ceiling - dir->data.charge || ! bufferbudgetTryAcquire(dir->budget, cost))
+        return false;
+    if (! observeCost(dir, dir->data.charge + cost.charge, parked))
+    {
+        bufferbudgetRelease(dir->budget, cost);
+        return false;
+    }
+    dir->data.charge += cost.charge;
+    dir->data.bytes += cost.bytes;
+    return true;
+}
+
+bool dispatchInputAcquire(line_t *line, bool up, buffer_budget_cost_t cost)
+{
+    line_direction_t *dir = &line->directions[up];
+    return acquireData(dir, cost, dir->parked != 0);
+}
+
+void dispatchInputRelease(line_t *line, bool up, buffer_budget_cost_t cost)
+{
+    line_direction_t *dir = &line->directions[up];
+    if (UNLIKELY(cost.charge > dir->data.charge || cost.bytes > dir->data.bytes))
+    {
+        LOGF("Input accounting underflow");
+        abortProgramNow(1);
+    }
+    bufferbudgetRelease(dir->budget, cost);
+    dir->data.charge -= cost.charge;
+    dir->data.bytes -= cost.bytes;
+    if (UNLIKELY(! observeCost(dir, dir->data.charge, dir->parked != 0)))
+    {
+        LOGF("A queue observer refused a release");
+        abortProgramNow(1);
+    }
+}
+
 /* Only at a stable queue boundary. A control owns exactly one record and
  * counts against the shared reserve regardless of Payload bindings. */
 static size_t queuedControls(const line_t *line)
@@ -167,15 +214,9 @@ static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, buf
     if (cost->charge > SIZE_MAX - sizeof(*event))
         return false;
     cost->charge += sizeof(*event);
-    if (dir->queued.charge > dir->ceiling || cost->charge > dir->ceiling - dir->queued.charge ||
-        ! bufferbudgetTryAcquire(dir->budget, *cost))
-        return false;
     const bool parked = dir->parked || event->capacity_wait || inputHeld(slotInput(line, event->start, upstream));
-    if (! observeCost(dir, dir->queued.charge + cost->charge, parked))
-    {
-        bufferbudgetRelease(dir->budget, *cost);
+    if (! acquireData(dir, *cost, parked))
         return false;
-    }
     dir->queued.charge += cost->charge;
     dir->queued.bytes += cost->bytes;
     return true;
@@ -270,7 +311,7 @@ void dispatchUpdateInput(line_t *line, tunnel_t *t, bool upstream)
     const bool         parked = dir->parked != 0;
     refreshInput(line, extra, upstream);
     refreshReceiver(line, extra);
-    if (parked != (dir->parked != 0) && ! observeCost(dir, dir->queued.charge, dir->parked != 0))
+    if (parked != (dir->parked != 0) && ! observeCost(dir, dir->data.charge, dir->parked != 0))
         dispatchAbort(line);
     dispatchSchedule(getCurrentWorker(), line);
     dispatchNotify(line, upstream);
@@ -426,10 +467,10 @@ tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event)
     return entry;
 }
 
-/* Called with a logical hold. An unlinked entry still owns its buffer
- * and grant through callback return or cancellation, but forwarding
- * can immediately use the released allowance, including on a new binding. */
-void dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry)
+/* Transfer the buffer charge into the delivered view without reacquiring
+ * it. Cancellation releases the whole event. The caller owns a logical
+ * hold and settles the delivery grant separately. */
+void dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry, bool transfer)
 {
     line_t            *line  = entry->line;
     const bool         up    = entry->upstream;
@@ -451,14 +492,9 @@ void dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry)
         if (entry->payload)
         {
             line_direction_t *dir = &line->directions[up];
-            bufferbudgetRelease(dir->budget, entry->cost);
             dir->queued.charge -= entry->cost.charge;
             dir->queued.bytes -= entry->cost.bytes;
-            if (UNLIKELY(! observeCost(dir, dir->queued.charge, dir->parked != 0)))
-            {
-                LOGF("A queue observer refused a release");
-                abortProgramNow(1);
-            }
+            dispatchInputRelease(line, up, transfer ? (buffer_budget_cost_t) {.charge = sizeof(*entry)} : entry->cost);
         }
     }
     entry->release_line = --line->backlog_count == 0;

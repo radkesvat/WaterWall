@@ -55,74 +55,82 @@ bool apiserverFramingError(apiserver_lstate_t *ls, const char *error)
     return true;
 }
 
-static void consumeInput(apiserver_lstate_t *ls, size_t amount)
+/* Always consume within the first item. The independent gateway charge
+ * includes a segment record until the whole allocation has gone away. */
+static void consumeInput(apiserver_lstate_t *ls, input_t *input, size_t amount)
 {
-    api_input_t *input = ls->input_head;
-    memorySecureZero(sbufGetMutablePtr(input->buffer), amount);
-    sbufShiftRight(input->buffer, amount);
-    if (sbufGetLength(input->buffer) == 0)
+    const size_t charge = amount == inputLength(input) ? inputAllocationCharge(input) + tunnelInputSegmentSize() : 0;
+    streamConsume(inputStream(input), amount);
+    if (charge)
     {
-        ls->input_head = input->next;
-        if (! ls->input_head)
-            ls->input_tail = NULL;
-        --ls->input_fragments;
-        lineReuseBuffer(ls->line, input->buffer);
-        apiserverRelease(ls, input->charge);
-        memoryFree(input);
+        assert(ls->input_charge >= charge);
+        ls->input_charge -= charge;
+        apiserverRelease(ls, charge);
+        if (! ls->frame_used)
+        {
+            assert(ls->input_fragments != 0);
+            --ls->input_fragments;
+        }
     }
 }
 
-/* Charge both allocations until copying has retired the older storage. */
-static bool growFrame(apiserver_lstate_t *ls, size_t needed)
+/* Grow only as bytes arrive. A compacted prefix remains in WW. It leaves
+ * the raw fragment count as it enters the current frame. Charge both
+ * allocations to the gateway domains until WW has retired the old items. */
+static bool gatherBody(apiserver_lstate_t *ls, stream_input_t *stream, size_t needed)
 {
-    if (needed <= ls->frame_capacity)
-        return true;
-    size_t       capacity = ls->frame_capacity ? ls->frame_capacity : 1024;
-    const size_t maximum  = ls->frame_size + 1;
-    if (capacity > maximum)
-        capacity = maximum;
+    size_t capacity = min((size_t) 1024, ls->frame_size);
     while (capacity < needed)
-        capacity = capacity > maximum / 2 ? maximum : capacity * 2;
-    if (! apiserverReserve(ls, capacity))
+        capacity = capacity > ls->frame_size / 2 ? ls->frame_size : capacity * 2;
+    const size_t extra = streamPrefixExtraCharge(stream, needed, capacity);
+    if (extra == SIZE_MAX || (extra && ! apiserverReserve(ls, extra)))
         return false;
-    char *frame = memoryAllocate(capacity);
+    ls->input_charge += extra;
+    size_t folded;
+    if (! streamCompactPrefix(stream, needed, capacity, &folded) || ! streamSettle(stream, SIZE_MAX))
+        return false;
+    const size_t charge = streamRetainedCost(stream).charge;
+    assert(charge <= ls->input_charge);
+    if (charge < ls->input_charge)
+        apiserverRelease(ls, ls->input_charge - charge);
+    ls->input_charge = charge;
+    // A preceding gathered segment already left the raw fragment count.
     if (ls->frame_used)
     {
-        memcpy(frame, ls->frame, ls->frame_used);
-        memorySecureZero(ls->frame, ls->frame_used);
+        assert(folded > 0);
+        --folded;
     }
-    memoryFree(ls->frame);
-    apiserverRelease(ls, ls->frame_capacity);
-    ls->frame          = frame;
-    ls->frame_capacity = capacity;
+    assert(ls->input_fragments >= folded);
+    ls->input_fragments -= folded;
+    ls->frame_used = needed;
     return true;
 }
 
-bool apiserverParseInput(apiserver_lstate_t *ls)
+bool apiserverParseInput(apiserver_lstate_t *ls, input_t *input)
 {
     apiserver_tstate_t *ts     = tunnelGetState(ls->tunnel);
+    stream_input_t     *stream = inputStream(input);
     size_t              bytes  = 0;
     unsigned            frames = 0;
-    while (ls->input_head && bytes < kApiTurnBytes && frames < kApiTurnFrames &&
+    while (ls->input_fragments && bytes < kApiTurnBytes && frames < kApiTurnFrames &&
            ls->request_count < ts->limits.max_queued_requests + 1 && ! (ls->requests_tail && ls->requests_tail->close))
     {
-        api_input_t *input = ls->input_head;
-        if (ls->header_size == 0 && ! ls->frame)
-            ls->frame_deadline = input->received_ms + ts->limits.frame_timeout_ms;
+        if (ls->header_size == 0)
+            ls->frame_deadline = inputTimeMS(input) + ts->limits.frame_timeout_ms;
         if (nodeApiNowMs() >= ls->frame_deadline)
             return apiserverFramingError(ls, "timeout");
-        size_t n = sbufGetLength(input->buffer);
-        if (n > kApiTurnBytes - bytes)
-            n = kApiTurnBytes - bytes;
-        if (ls->header_size < 4)
+        size_t n = kApiTurnBytes - bytes;
+        if (ls->header_size < sizeof(ls->header))
         {
-            if (n > 4 - ls->header_size)
-                n = 4 - ls->header_size;
-            memcpy(ls->header + ls->header_size, sbufGetRawPtr(input->buffer), n);
+            n                     = min(n, min(inputLength(input), sizeof(ls->header) - ls->header_size));
+            const uint8_t *header = streamPeek(stream, n);
+            if (! header)
+                return false;
+            memcpy(ls->header + ls->header_size, header, n);
             ls->header_size += n;
-            consumeInput(ls, n);
+            consumeInput(ls, input, n);
             bytes += n;
-            if (ls->header_size != 4)
+            if (ls->header_size != sizeof(ls->header))
                 continue;
             ls->frame_size = ((uint32_t) ls->header[0] << 24) | ((uint32_t) ls->header[1] << 16) |
                              ((uint32_t) ls->header[2] << 8) | ls->header[3];
@@ -130,34 +138,35 @@ bool apiserverParseInput(apiserver_lstate_t *ls)
                 return apiserverFramingError(ls, "invalid_request");
             continue;
         }
-        if (n > ls->frame_size - ls->frame_used)
-            n = ls->frame_size - ls->frame_used;
-        if (! growFrame(ls, ls->frame_used + n + 1))
-            return false;
-        memcpy(ls->frame + ls->frame_used, sbufGetRawPtr(input->buffer), n);
-        ls->frame_used += n;
-        consumeInput(ls, n);
+
+        // A complete contiguous body can be parsed in place, even when
+        // followed by another envelope in the same delivery.
+        assert(streamAvailable(stream) > ls->frame_used);
+        n = min(n, min(streamAvailable(stream), ls->frame_size) - ls->frame_used);
         bytes += n;
-        if (ls->frame_used != ls->frame_size)
-            continue;
-        ls->frame[ls->frame_size] = '\0';
-        size_t owned_charge       = sizeof(api_request_t) + ls->frame_size + 1;
-        size_t temporary_charge   = ls->frame_size + 8192;
+        if (n != ls->frame_size || n > inputLength(input))
+        {
+            if (! gatherBody(ls, stream, ls->frame_used + n))
+                return false;
+            if (ls->frame_used < ls->frame_size)
+                continue;
+        }
+        const uint8_t *body = streamPeek(stream, ls->frame_size);
+        if (! body)
+            return false;
+        const size_t owned_charge     = sizeof(api_request_t) + ls->frame_size + 1;
+        const size_t temporary_charge = ls->frame_size + 8192;
         if (! apiserverReserve(ls, owned_charge + temporary_charge))
             return false;
         api_request_t *r = memoryAllocateZero(sizeof(*r));
         r->charge        = owned_charge;
-        r->wire_size     = ls->frame_size + 4;
+        r->wire_size     = ls->frame_size + sizeof(ls->header);
         r->deadline_ms   = nodeApiNowMs() + ts->limits.request_timeout_ms;
-        apiserverRequestParse(r, ls->frame, ls->frame_size);
+        apiserverRequestParse(r, (const char *) body, ls->frame_size);
         apiserverRelease(ls, temporary_charge);
         appendRequest(ls, r);
-        memorySecureZero(ls->frame, ls->frame_used);
-        memoryFree(ls->frame);
-        apiserverRelease(ls, ls->frame_capacity);
-        ls->frame          = NULL;
+        consumeInput(ls, input, ls->frame_size);
         ls->frame_size     = 0;
-        ls->frame_capacity = 0;
         ls->frame_used     = 0;
         ls->header_size    = 0;
         ls->frame_deadline = 0;

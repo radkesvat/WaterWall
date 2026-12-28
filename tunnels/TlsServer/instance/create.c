@@ -355,11 +355,8 @@ static bool parseSettings(tlsserver_tstate_t *ts, node_t *node, const cJSON *set
 
     ts->handshake_timeout_ms   = (uint32_t) handshake_ms;
     ts->fallback_replay_config = (fallback_replay_config_t) {
-        .delay_ms         = (uint32_t) delay_ms,
-        .jitter_ms        = (uint32_t) jitter_ms,
-        .max_batch_bytes  = kTlsServerMaxFallbackPendingBytes,
-        .compact_ordinary = true,
-        .zero_delay_mode  = kFallbackReplayImmediate,
+        .delay_ms  = (uint32_t) delay_ms,
+        .jitter_ms = (uint32_t) jitter_ms,
     };
     if (delay_ms == 0 && jitter_ms > 0)
         LOGD("TlsServer: fallback-intentional-delay-jitter-ms is ignored because fallback-intentional-delay-ms is 0");
@@ -576,6 +573,7 @@ tunnel_t *tlsserverTunnelCreate(node_t *node)
 
     if (ts->fallback_node != NULL)
     {
+        t->required_input_upstream = ts->expected_sni ? kTlsServerMaxFallbackPendingBytes : 2;
         t->onDescribe = &tlsserverTunnelDescribe;
     }
 

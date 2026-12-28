@@ -43,6 +43,81 @@ static void pqFillWriters(pq_fixture_t *f, size_t first, size_t second)
                "independent writers failed to seed exact storage charges");
 }
 
+static bool     pqTimedPrefix;
+static unsigned pqPrefixFrames;
+
+static input_result_t pqCarrierPrefix(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard         t;
+    discard         line;
+    stream_input_t *stream = inputStream(input);
+    if (inputIsRetry(input))
+    {
+        twfRequire(pqTimedPrefix && streamAvailable(stream) == 1, "unexpected retry of a partial decoder header");
+        streamConsume(stream, 1);
+    }
+    else if (! pqPrefixFrames++)
+    {
+        streamConsume(stream, streamAvailable(stream) - 1);
+        return pqTimedPrefix ? kInputBlocked : kInputReady;
+    }
+    else
+    {
+        twfRequire(streamAvailable(stream) == kMuxFrameLength + 1U + ! pqTimedPrefix,
+                   "the next frame lost a retained prefix or repeated a drained byte");
+        streamConsume(stream, streamAvailable(stream));
+    }
+    return kInputReady;
+}
+
+static void caseCarrierPrefix(bool timed, bool shortage, bool parked)
+{
+    twfSetCase("Mux carrier admission distinguishes a partial decoder header from an independently draining byte");
+    pq_fixture_t f;
+    pqSetup(&f);
+    const bool up                   = ! kReceiveUp;
+    pqParentSink(&f)->pqPayloadSlot = pqCarrierPrefix;
+    pqTimedPrefix                   = timed;
+    pqPrefixFrames                  = 0;
+    pq_state_t *child               = lineGetState(f.child_l, f.mux);
+    child->open_frame_submitted     = true;
+    sbuf_t        *first            = pqChargedBuffer(2048);
+    const size_t   prefix           = sbufGetQueueCharge(first) + tunnelInputSegmentSize();
+    const uint32_t limit            = (uint32_t) (prefix + pqFrameCharge(2048) - shortage);
+    pqWriterLimits(&f, limit, limit - 1, 0);
+    if (parked)
+        pqParentPause(&f);
+    pqSend(f.mux, f.child_l, first);
+    muxTestSettle();
+    if (! parked)
+        twfRequire(tunnelInputBytes(pqParentSink(&f), f.parent_l, up) == 1 && muxOutputCharge(pqOutput(&f)) == prefix &&
+                       ! muxOutputCount(pqOutput(&f)) &&
+                       lineDrainableCost(f.parent_l, up).charge == (timed ? prefix : 0),
+                   "retention escaped the hard ceiling or a partial header counted as drainable");
+    pqSend(f.mux, f.child_l, pqChargedBuffer(2048));
+    muxTestSettle();
+    if (parked)
+    {
+        twfRequire(pqHeld(f.child_l) && ! pqPrefixFrames, "queued output failed to park the next writer");
+        pqReleaseParent(&f);
+    }
+    if (timed)
+    {
+        twfRequire(lineIsAlive(f.parent_l) && pqHeld(f.child_l) && pqPrefixFrames == 1,
+                   "the writer failed before a scheduled drain could free space");
+        tunnelResumeInput(pqParentSink(&f), f.parent_l, up);
+        muxTestSettle();
+    }
+    if (! timed && shortage)
+        twfRequire(! lineIsAlive(f.parent_l) && f.parent_l->aborting && ! lineIsAlive(f.child_l) && pqPrefixFrames == 1,
+                   "an impossible writer waited on its own next frame");
+    else
+        twfRequire(lineIsAlive(f.parent_l) && ! pqHeld(f.child_l) && pqPrefixFrames == 2 &&
+                       ! muxOutputCharge(pqOutput(&f)),
+                   "carrier prefix delayed an admissible next frame");
+    fixtureTeardown(&f);
+}
+
 static void caseWriterShortage(bool below_resume, bool established, bool close_source)
 {
     twfSetCase("a blocked writer retries at exact fit even below the aggregate release threshold");
@@ -147,7 +222,7 @@ static void caseDepartedReader(bool backlog)
     appendInputFrame(input, 0, kTestChildCid, kMuxFlagData, 2, 0x42);
     pqReceiveBytes(&f, input, kMuxFrameLength + 1);
     muxTestSettle();
-    twfRequire(state->reading_frame && splicestreamBodyBytes(state->read_stream) == 1,
+    twfRequire(state->reading_frame && tunnelInputBytes(f.mux, f.parent_l, kReceiveUp) == 1,
                "a live blocked reader lost the reply prefix");
 
     pqFinish(f.mux, f.child_l);
@@ -157,7 +232,7 @@ static void caseDepartedReader(bool backlog)
                    parseFrames(f.capture, f.trace.capture_len, frames, 4) == 2 &&
                    frames[0].flags == kMuxFlagFlowPause && frames[1].flags == kMuxFlagFlowResume,
                "the retired reader left its peer paused behind the parked writer");
-    twfRequire(state->reading_frame && ! splicestreamBodyBytes(state->read_stream) && ! frameQueued(f.child_l),
+    twfRequire(state->reading_frame && ! tunnelInputBytes(f.mux, f.parent_l, kReceiveUp) && ! frameQueued(f.child_l),
                "the retired reader retained obsolete reply bytes");
 
     // The peer can now finish its reply and release our writer.
@@ -543,9 +618,11 @@ static void caseCarrierQueueRefusal(void)
     fixtureTeardown(&f);
 }
 
-static void pqBatchDestination(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t pqBatchDestination(tunnel_t *t, line_t *line, input_t *incoming)
 {
-    pqSink(t, line, sbufEnsureOrdinary(lineGetBufferPool(line), buf));
+    sbuf_t *buf = inputTake(incoming);
+    pqObserveCarrier(t, line, sbufEnsureOrdinary(lineGetBufferPool(line), buf));
+    return kInputReady;
 }
 
 static void caseDelayedBatch(bool missing_record, bool splice)
@@ -686,14 +763,16 @@ static void pqRefillControl(tunnel_t *t, line_t *line)
                "an essential control could not use the selected writer's available space");
 }
 
-static void pqPopForRefill(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t pqPopForRefill(tunnel_t *t, line_t *line, input_t *incoming)
 {
-    pqSink(t, line, buf);
+    sbuf_t *buf = inputTake(incoming);
+    pqObserveCarrier(t, line, buf);
     if (pqDeliveries == 1)
     {
         tunnelHoldPressure(pqSource(pqFixture), pqRefillChild, kReceiveUp);
         tunnelDownstreamEst(pqFixture->mux, pqRefillChild);
     }
+    return kInputReady;
 }
 
 static void caseWriterRecheck(bool throttle)
@@ -823,6 +902,12 @@ static void caseCarrierExpiryDuringAdmission(void)
 
 static void runWriterCases(void)
 {
+    for (unsigned parked = 0; parked < 2; ++parked)
+    {
+        caseCarrierPrefix(false, false, parked);
+        caseCarrierPrefix(false, true, parked);
+        caseCarrierPrefix(true, true, parked);
+    }
     caseDepartedReader(false);
     caseDepartedReader(true);
     caseCarrierExpiryDuringAdmission();

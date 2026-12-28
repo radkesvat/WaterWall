@@ -19,9 +19,9 @@
 #include "HttpServer/structure.h"
 #include "wloop_internal.h"
 
+#include "fixtures/buffer_allocation_ledger.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "http_managed_fixture.h"
-#include "http_receive_ledger.h"
 #include "httpserver_request_framing_cases.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
@@ -393,8 +393,9 @@ static uint32_t  waiting_nested_length;
 static bool      waiting_inject;
 static tunnel_t *waiting_http;
 static line_t   *waiting_upload;
-static void      waitingBody(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t waitingBody(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     ++waiting_depth;
     waiting_max_depth = max(waiting_max_depth, waiting_depth);
@@ -415,6 +416,7 @@ static void      waitingBody(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelUpstreamPayload(waiting_http, waiting_upload, nested);
     }
     --waiting_depth;
+    return kInputReady;
 }
 static void caseWaitingBoundary(uint32_t large, uint32_t length, bool append, bool bypass, bool complete_tail)
 {
@@ -487,8 +489,8 @@ static void caseWaitingBoundary(uint32_t large, uint32_t length, bool append, bo
             twfRequire(! lineIsAlive(main_line), "request completion retained the owned service line");
             twfReleaseObservedLine(main_line);
             twfRequire(upload_ls->h1_request_finished, "pairing did not complete the short waiting body");
-            twfRequire(upload_ls->receive.active == NULL && bufferstreamGetLength(&upload_ls->in_stream) == 0 &&
-                           bufferstreamGetCharge(&upload_ls->in_stream) == 0,
+            twfRequire(! httpReceiveHasInput(&upload_ls->receive) && ! tunnelInputHasItem(fixture.http, upload, true) &&
+                           ! lineInputCost(upload, true).charge,
                        "pairing retained a large suffix beyond the completed request");
             finishOwnedTransport(fixture.prev, upload);
             twfRequire(! lineIsAlive(upload) && lineIsAlive(download), "completed upload did not retire independently");
@@ -570,10 +572,12 @@ static void signalDuringSplitInit(tunnel_t *t, line_t *main)
     }
 }
 
-static void captureSplitBody(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t captureSplitBody(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     callbackCaptureRecord(t, l, 'B');
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void finishHeldService(tunnel_t *t, line_t *main)
@@ -583,11 +587,13 @@ static void finishHeldService(tunnel_t *t, line_t *main)
     finishServiceFromNext(t, main);
 }
 
-static void finishAfterNestedReply(tunnel_t *t, line_t *main, sbuf_t *buf)
+static input_result_t finishAfterNestedReply(tunnel_t *t, line_t *main, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(sbufGetLength(buf) == 1 && sbufGetRawPtr(buf)[0] == '!', "unexpected service close marker");
     lineReuseBuffer(main, buf);
     finishServiceFromNext(t, main);
+    return kInputReady;
 }
 
 static void submitSplitBytes(tunnel_t *t, line_t *l, const char *request, size_t length)
@@ -603,11 +609,14 @@ static void submitSplitRequest(tunnel_t *t, line_t *l, const char *request)
     submitSplitBytes(t, l, request, strlen(request));
 }
 
-static void checkBinaryBody(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t checkBinaryBody(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(sbufGetLength(buf) == 2 && memcmp(sbufGetRawPtr(buf), "\0\xff", 2) == 0,
                "split upload changed the binary body");
-    captureSplitBody(t, l, buf);
+    callbackCaptureRecord(t, l, 'B');
+    lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void caseSplitFraming(const char *wire, size_t length, size_t split, request_result_t result)
@@ -739,6 +748,13 @@ static void caseSplitHeaderBytes(void)
     static const char up[] = "POST /upload HTTP/1.1\r\nHost: example.test\r\nid: pair\r\nContent-Length: 2\r\n\r\n\0";
     submitSplitBytes(fixture.http, upload, up, sizeof(up) - 1);
     twfRequire(lineIsAlive(upload), "split header validation included the binary body");
+
+    line_t *interrupted = fixtureCreateInitializedLine(&fixture);
+    submitSplitRequest(fixture.http, interrupted, "GET /download HTTP/1.1\r\nid: pair\r\n");
+    finishOwnedTransport(fixture.prev, interrupted);
+    twfRequire(interrupted->aborting && ! lineInputCost(interrupted, true).charge && lineIsAlive(upload),
+               "truncated split header completed normally or displaced a waiting upload");
+    releaseClosedTransport(interrupted);
 
     line_t *invalid = createObservedTransport(&fixture);
     tunnelUpstreamInit(fixture.http, invalid);
@@ -875,16 +891,18 @@ static void captureTransportFinish(tunnel_t *t, line_t *l)
     recordOwnedTransportFinish(t, l);
 }
 
-static void captureFinalOutput(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t captureFinalOutput(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                *buf     = inputTake(input);
     split_close_capture_t *capture = split_close_capture;
     twfRequire(l == capture->download, "final response used the wrong transport");
     twfRequire(! capture->originating_close, "final response nested in the original close");
     twfRequire(sbufGetLength(buf) == 5 && memcmp(sbufGetRawPtr(buf), "0\r\n\r\n", 5) == 0,
                "download did not end with one HTTP/1 terminator");
-    twfPrevPayload(t, l, buf);
+    twfRecordPrevPayload(t, l, buf);
     if (capture->close_on_output)
         finishOwnedTransport(t, l);
+    return kInputReady;
 }
 
 static const char kIncompleteUploadRequest[] =
@@ -924,13 +942,15 @@ static void teardownSplitClose(httpserver_split_callback_fixture_t *fixture, lin
     fixtureTeardownSplitPairing(fixture);
 }
 
-static void pauseDuringFinalHeaders(tunnel_t *prev, line_t *download, sbuf_t *buf)
+static input_result_t pauseDuringFinalHeaders(tunnel_t *prev, line_t *download, input_t *input)
 {
-    twfPrevPayload(prev, download, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordPrevPayload(prev, download, buf);
     prev->fnPayloadD = captureFinalOutput;
     for (unsigned i = 0; i < 2 * kTunnelDispatchQuantum; ++i)
         tunnelNextUpstreamPayload(prev, download, bufferpoolGetSmallBuffer(lineGetBufferPool(download)));
     tunnelHoldPressure(prev, download, false);
+    return kInputReady;
 }
 
 static void caseFinalHeadersYield(void)
@@ -1072,11 +1092,12 @@ static void caseSplitUploadEof(bool service_closed, bool truncated)
     teardownSplitClose(&fixture, main);
 }
 
-static void nestedSplitResponse(tunnel_t *prev, line_t *download, sbuf_t *buf)
+static input_result_t nestedSplitResponse(tunnel_t *prev, line_t *download, input_t *input)
 {
-    twfPrevPayload(prev, download, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordPrevPayload(prev, download, buf);
     if (twfTrace(prev)->prev_payload != 1)
-        return;
+        return kInputReady;
 
     httpserver_lstate_t *ls     = lineGetState(download, prev->next);
     line_t              *main   = ls->split_main_line;
@@ -1091,6 +1112,7 @@ static void nestedSplitResponse(tunnel_t *prev, line_t *download, sbuf_t *buf)
     sbufWrite(marker, "!", 1);
     tunnelUpstreamPayload(prev->next->next, main, marker);
     twfRequire(lineIsAlive(main), "nested callback ran the service inline");
+    return kInputReady;
 }
 
 static void caseNestedSplitResponse(void)
@@ -1575,8 +1597,7 @@ static void casePairedLargeChunk(bool coalesced, bool nested_pair)
         offset += length;
         httpTestSettle(fixture.env.loop);
         twfRequireEqualU32(waiting_bytes, initial + offset, "paired split waited for the whole declared chunk");
-        twfRequire(bufferstreamGetLength(&ls->in_stream) <= kHttpReceiveStreamBytes &&
-                       bufferstreamGetCharge(&ls->in_stream) <= kHttpReceiveStreamCharge,
+        twfRequire(! tunnelInputHasItem(fixture.http, upload, true) && ! lineInputCost(upload, true).charge,
                    "paired split retained unbounded chunk input");
     }
     twfRequireEqualU32(waiting_max_depth, 1, "pair-triggered upload recursively entered body delivery");
@@ -1609,7 +1630,6 @@ typedef struct migration_capture_s
     size_t             received;
     migration_result_t result;
     unsigned           deliveries, expected_deliveries;
-    size_t             piece_lengths[4];
     bool               piped;
     bool               attached;
 } migration_capture_t;
@@ -1623,9 +1643,9 @@ bool __wrap_pipeTo(tunnel_t *t, line_t *l, wid_t target_wid)
                    target_wid == 1,
                "unexpected split migration boundary");
     httpserver_lstate_t *ls = lineGetState(l, t);
-    twfRequire(lineTunnelIsAttached(l, t) && ls->line == l && ls->receive.active == NULL &&
-                   ! tunnelNotifyPending(t, l, true, kHttpReceiveProgress) && bufferstreamIsEmpty(&ls->in_stream),
-               "migration failed to detach parser input while retaining the participating child");
+    twfRequire(lineTunnelIsAttached(l, t) && ls->line == l && ! tunnelNotifyPending(t, l, true, kHttpReceiveProgress) &&
+                   tunnelInputBytes(t, l, true) == migration_capture->expected_length,
+               "migration lost the WW suffix or detached the participating child");
     migration_capture->piped    = true;
     migration_capture->attached = migration_capture->result != kMigrationRefused;
     return migration_capture->attached;
@@ -1642,8 +1662,7 @@ bool __wrap_pipeReplayUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         const size_t length = sbufGetLength(buf);
         twfRequire(capture->deliveries < capture->expected_deliveries &&
-                       length == capture->piece_lengths[capture->deliveries] &&
-                       length <= capture->expected_length - capture->received,
+                       length == min(capture->expected_length - capture->received, (size_t) kTunnelPayloadHandoffBytes),
                    "migration replay changed the prefix, suffix or FIFO delivery boundaries");
         twfRequire(memcmp(sbufGetRawPtr(buf), capture->expected + capture->received, length) == 0,
                    "migration replay changed byte contents or order");
@@ -1701,17 +1720,12 @@ static void caseMigrationReplay(bool large, bool paused, migration_result_t resu
     sbufWriteLarge(input, expected, input_length);
     sbufSetLength(input, input_length);
 
-    migration_capture_t capture = {
-        .http                = fixture.http,
-        .upload              = upload,
-        .expected            = expected,
-        .expected_length     = input_length,
-        .result              = result,
-        .expected_deliveries = expected_deliveries,
-        .piece_lengths       = {kHttpReceiveSliceBytes,
-                          large ? kTunnelPayloadHandoffBytes : input_length - kHttpReceiveSliceBytes,
-                                kTunnelPayloadHandoffBytes,
-                                input_length - kHttpReceiveSliceBytes - (large ? 2 * kTunnelPayloadHandoffBytes : 0)}};
+    migration_capture_t capture = {.http                = fixture.http,
+                                   .upload              = upload,
+                                   .expected            = expected,
+                                   .expected_length     = input_length,
+                                   .result              = result,
+                                   .expected_deliveries = expected_deliveries};
     migration_capture = &capture;
     if (paused)
         tunnelHoldPressure(fixture.prev, upload, false);
@@ -1818,13 +1832,14 @@ int main(void)
     caseSplitCloseDuringShutdown(true, false);
     casePausedDownloadLeaves();
     caseTransportFinishThenServiceFinish();
-    caseMigrationReplay(false, true, kMigrationComplete, 2);
-    caseMigrationReplay(true, true, kMigrationComplete, 4);
-    caseMigrationReplay(true, false, kMigrationComplete, 4);
+    caseMigrationReplay(false, true, kMigrationComplete, 1);
+    caseMigrationReplay(true, true, kMigrationComplete, 3);
+    caseMigrationReplay(true, false, kMigrationComplete, 3);
     caseMigrationReplay(true, true, kMigrationRefused, 0);
     caseMigrationReplay(true, true, kMigrationDestroyed, 0);
     caseMigrationReplay(true, true, kMigrationDestroyed, 1);
     caseMigrationReplay(true, true, kMigrationDetached, 1);
+    caseMigrationReplay(true, false, kMigrationDetached, 2);
     caseMigrationReplay(true, false, kMigrationDetached, 3);
     caseSplitIngressContext(false);
     caseSplitIngressContext(true);

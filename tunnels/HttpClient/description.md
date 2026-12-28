@@ -442,7 +442,7 @@ With `http-version: "both"` and `upgrade: true`, an accepted upgrade determines 
 
 - if the server accepts `h2c`, Waterwall cancels the original upgraded stream `1`, opens one fresh HTTP/2 tunnel stream, and flushes any payload buffered while waiting for `101` on that tunnel stream
 - if a custom `upgrade-protocol` is accepted with `101`, the tunnel switches to raw bidirectional byte forwarding after the HTTP headers
-- after the custom-upgrade opening request and retained bytes in both directions are submitted, the tunnel clears HTTP state and stays attached as a transparent forwarder. The worker delivers queued input in order after the last receive slice. Each raw slice following the opening slice of that receive can retain up to 2 MiB of storage
+- after the custom-upgrade opening request and retained bytes in both directions are submitted, the tunnel clears HTTP state and stays attached as a transparent forwarder. The worker delivers queued input in order after the last receive slice. The line budget covers queued and retained raw bytes
 
 The implementation uses `required_padding_left = 16` so HTTP/1.1 chunks and small tunnel frames can prepend protocol bytes efficiently with `sbufShiftLeft()` when possible. HTTP/2 DATA is emitted through nghttp2, not hand-packed into caller buffers.
 
@@ -526,8 +526,12 @@ more credit, the client keeps reading the transport for window updates even
 if the application has paused downloads. `http2-data-limit` caps
 pending bytes and retained buffer charge independently. A partial write reduces
 pending bytes, but the buffer remains charged until release. Exceeding either
-limit closes the connection. The separate handshake queue allows **2 MiB** of
-payload and **8 MiB** of buffer charge.
+limit closes the connection.
+
+While h2c or WebSocket negotiation is pending, a direct HTTP/2
+connection keeps early uploads in the line's input budget. A separate
+`stay-alive` carrier can outlive the application. Its handshake queue
+allows **2 MiB** of payload and **8 MiB** of buffer charge.
 
 By default, handing the final HTTP/2 frames to the next node finishes the carrier. A TCP adapter then follows its
 own close policy, which defaults to bounded linger for eligible ordinary sockets on Linux.
@@ -570,7 +574,7 @@ Unexpected `101` replies are treated as errors.
 
 During an HTTP/1.1 WebSocket or custom upgrade, uploads wait for the
 opening reply. By default both directions share 8,128 KiB for queued
-Payload buffers and their records. WaterWall reserves another 64 KiB
+and retained input buffers and their records. WaterWall reserves another 64 KiB
 on that line for its control records. After acceptance, uploads and a
 waiting `Finish` proceed in order as transport pressure permits.
 A failed opening cancels waiting data. Split connections retain separate

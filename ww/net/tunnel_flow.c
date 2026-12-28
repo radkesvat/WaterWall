@@ -37,7 +37,14 @@ bool tunnelInputHeld(tunnel_t *self, line_t *line, bool upstream)
 {
     discard               flowWorker(line);
     const tunnel_input_t *input = slotInput(line, self, upstream);
-    return input != NULL && (input->gates & kInputHold);
+    return input != NULL && (input->gates & (kInputHold | kInputCallback));
+}
+
+bool tunnelInputAwaitingResume(tunnel_t *self, line_t *line, bool upstream)
+{
+    discard               flowWorker(line);
+    const tunnel_input_t *input = slotInput(line, self, upstream);
+    return input && (input->gates & kInputCallback);
 }
 
 bool tunnelInputGated(tunnel_t *self, line_t *line, bool upstream)
@@ -77,7 +84,8 @@ void lineSetWatchEOFWhilePaused(line_t *line, bool watch)
  * direction. A local hold never prevents a writer draining its own output. */
 static bool effectivePause(const tunnel_input_t *input)
 {
-    return input && (input->local_paused || (input->consumer_paused && ! input->require_control));
+    return input && (input->local_paused || (input->gates & kInputCallback) ||
+                     (input->consumer_paused && ! input->require_control));
 }
 
 /* Walk the selected route back toward the producer. Stop at an unchanged
@@ -101,7 +109,7 @@ static void propagate(line_t *line, tunnel_t *receiver, bool up)
         next->consumer_paused = paused;
         if (next->startup_replay)
             dispatchSetInputGate(line, source, up, kInputReplay, paused);
-        if (next->local_paused || next->require_control)
+        if (next->local_paused || (next->gates & kInputCallback) || next->require_control)
             break;
         receiver = source;
         input    = next;
@@ -270,6 +278,59 @@ void tunnelReleaseInputThen(tunnel_t *self, line_t *line, bool up, TunnelProgres
 void tunnelReleaseInput(tunnel_t *self, line_t *line, bool upstream)
 {
     tunnelReleaseInputThen(self, line, upstream, NULL);
+}
+
+/* Handler readiness and explicit pressure are separate. On Ready transfer
+ * the last automatic hold to the ordinary replay path, so a reblock on
+ * the next queued item cannot briefly restart an upstream producer. */
+void dispatchApplyInputResult(tunnel_t *self, line_t *line, bool up, input_result_t result)
+{
+    tunnel_input_t *input   = slotInput(line, self, up);
+    const bool      blocked = input && (input->gates & kInputCallback);
+    if (result == kInputBlocked)
+    {
+        if (! blocked)
+        {
+            dispatchSetInputGate(line, self, up, kInputCallback, true);
+            propagate(line, self, up);
+        }
+        return;
+    }
+    if (! blocked)
+        return;
+
+    input->resume_input = false;
+    const bool release  = ! input->local_paused;
+    if (release)
+        input->local_paused = true;
+    dispatchSetInputGate(line, self, up, kInputCallback, false);
+    if (release)
+        releaseInput(self, line, up, NULL, false);
+    dispatchRefreshProgress(line, slotExtra(line, self));
+}
+
+void tunnelResumeInput(tunnel_t *self, line_t *line, bool up)
+{
+    worker_t *worker = flowWorker(line);
+    if (! tunnelDispatchAdmitCallback(line, self))
+        return;
+    tunnel_input_t *input = slotInput(line, self, up);
+    if (! input || ! (input->gates & kInputCallback) || input->resume_input || input->discard_payloads)
+        return;
+    input->resume_input = true;
+    dispatchRefreshProgress(line, slotExtra(line, self));
+    if (! worker->dispatch.active && ! worker->dispatch.driving)
+        wloopRequestBoundary(worker->loop);
+}
+
+void tunnelYieldInput(tunnel_t *self, line_t *line, bool up)
+{
+    tunnel_dispatch_frame_t *frame = flowWorker(line)->dispatch.active;
+    assert(frame && frame->line == line && frame->target == self && frame->kind == kTunnelFlowPayload &&
+           frame->upstream == up && frame->opened[up]);
+    discard self;
+    discard up;
+    frame->yield_input = true;
 }
 
 /* Ready producers still own their hysteresis while waiting for a worker

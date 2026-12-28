@@ -39,8 +39,9 @@ void rawsocketOnIPPacketReceived(struct capture_device_s *cdev, void *userdata, 
     packettunnelLifecycleAnchorPublish(t, l, buf);
 }
 
-void rawsocketWriteStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t rawsocketWriteStreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t             *buf   = inputTake(input);
     rawsocket_tstate_t *state = tunnelGetState(t);
 
     /*
@@ -59,11 +60,12 @@ void rawsocketWriteStreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                  sbufGetLength(buf));
         }
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
 
     if (! rawdeviceWrite(state->raw_device, buf))
     {
         lineReuseBuffer(l, buf);
     }
+    return kInputReady;
 }

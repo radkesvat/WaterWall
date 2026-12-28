@@ -221,6 +221,8 @@ tunnel_t *socks5clientTunnelCreate(node_t *node)
     socks5client_tstate_t *ts       = tunnelGetState(t);
     const cJSON           *settings = node->node_settings_json;
 
+    t->required_input_downstream = 3 + kSocksAddressMaxEncoded;
+    t->fnFinishD                 = socks5clientTunnelDownstreamFinish;
     t->fnInitU    = &socks5clientTunnelUpstreamInit;
     t->fnPayloadU = &socks5clientTunnelUpstreamPayload;
     t->fnEstD     = &socks5clientTunnelDownstreamEst;

@@ -53,8 +53,7 @@ foreach(encryption_role Client Server)
     # Keep the wrapped crypto call and the pool releases outside Release IPO.
     waterwall_add_native_executable(${encryption_test} SUPPORT
       SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/crypto/encryption_crypto_failure_test.c
-        ${CMAKE_SOURCE_DIR}/tunnels/Internals/EncryptionCommon/src/record.c
-        ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_stream.c)
+        ${CMAKE_SOURCE_DIR}/tunnels/Internals/EncryptionCommon/src/record.c)
     waterwall_line_failure_test_use_tunnel(${encryption_test} Encryption${encryption_role})
     target_compile_definitions(${encryption_test} PRIVATE TEST_ENCRYPTION_${encryption_role_upper}=1)
     target_link_libraries(${encryption_test} PRIVATE EncryptionCommon ww)
@@ -87,10 +86,9 @@ if(LINUX AND TARGET EncryptionCommon)
   endif()
 
   # Compile the wrapped callers outside ww/EncryptionCommon's Release IPO units,
-  # so the pool ledger sees record, BufferStream and nested BufferQueue ownership.
+  # so the pool ledger sees record allocations and disposals.
   set(encryption_test_sources
-    ${CMAKE_SOURCE_DIR}/tunnels/Internals/EncryptionCommon/src/record.c
-    ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_stream.c)
+    ${CMAKE_SOURCE_DIR}/tunnels/Internals/EncryptionCommon/src/record.c)
   set(encryption_test_wraps
     "-Wl,--wrap=abortProgramNow" "-Wl,--wrap=requestProgramShutdown"
     "-Wl,--wrap=bufferpoolGetLargeBuffer" "-Wl,--wrap=bufferpoolGetSmallBuffer"
@@ -100,7 +98,7 @@ if(LINUX AND TARGET EncryptionCommon)
   waterwall_add_native_executable(encryption_record_test SUPPORT
     SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/crypto/encryption_record_test.c ${encryption_test_sources}
     LIBRARIES EncryptionCommon ww)
-  target_link_options(encryption_record_test PRIVATE ${encryption_test_wraps} "-Wl,--wrap=sbufAppendMerge")
+  target_link_options(encryption_record_test PRIVATE ${encryption_test_wraps})
   add_waterwall_unit_test(waterwall.encryption_record_unit encryption_record_test
     "unit;tunnels;encryption;crypto;framing")
 
@@ -112,7 +110,6 @@ if(LINUX AND TARGET EncryptionCommon)
       waterwall_add_native_executable(${encryption_test} SUPPORT
         SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/crypto/encryption_reentrant_output_test.c
           ${encryption_test_sources}
-          ${CMAKE_SOURCE_DIR}/ww/bufio/buffer_queue.c
         LIBRARIES EncryptionCommon ww)
       waterwall_line_failure_test_use_tunnel(${encryption_test} Encryption${encryption_role})
       target_compile_definitions(${encryption_test} PRIVATE TEST_ENCRYPTION_${encryption_role_upper}=1)

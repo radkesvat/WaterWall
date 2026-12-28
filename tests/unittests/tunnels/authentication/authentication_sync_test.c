@@ -202,8 +202,9 @@ static sbuf_t *faultUsageAck(sbuf_t *b)
     return b;
 }
 
-static void output(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t output(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t    *b = inputTake(input);
     discard    t;
     const bool previous_clock = in_server;
     in_server                 = false;
@@ -220,7 +221,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
         raw_body[lineGetWID(l)][length] = 0;
         lineReuseBuffer(l, b);
         in_server = previous_clock;
-        return;
+        return kInputReady;
     }
     if (sbufGetLength(b) > 29 && bytes[20] == kAuthenticationClientResponseTypeError && bytes[29] == '{')
     {
@@ -261,7 +262,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
         lineReuseBuffer(l, b);
         disconnect((unsigned) i);
         in_server = previous_clock;
-        return;
+        return kInputReady;
     }
     if (sbufGetLength(b) >= 29 && bytes[20] == kAuthenticationClientResponseTypeOk)
     {
@@ -274,7 +275,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
             lineReuseBuffer(l, b);
             disconnect((unsigned) i);
             in_server = previous_clock;
-            return;
+            return kInputReady;
         }
         if (corrupt_ack > 0)
         {
@@ -292,6 +293,7 @@ static void output(tunnel_t *t, line_t *l, sbuf_t *b)
     }
     tunnelPrevDownstreamPayload(t, l, b);
     in_server = previous_clock;
+    return kInputReady;
 }
 static void serverPayload(line_t *l, sbuf_t *b)
 {
@@ -301,8 +303,9 @@ static void serverPayload(line_t *l, sbuf_t *b)
     in_server = previous;
 }
 
-static void input(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t input(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t        *b     = inputTake(incoming);
     const uint8_t *bytes = sbufGetRawPtr(b);
     require(sbufGetLength(b) >= 77, "client request was truncated");
     if (bytes[68] == kAuthenticationClientRequestTypePushUserStats)
@@ -338,7 +341,7 @@ static void input(tunnel_t *t, line_t *l, sbuf_t *b)
             hold_push = false;
             require(held_request == NULL, "more than one held request");
             held_request = b;
-            return;
+            return kInputReady;
         }
         if (drop_before > 0)
         {
@@ -347,7 +350,7 @@ static void input(tunnel_t *t, line_t *l, sbuf_t *b)
             lineReuseBuffer(l, b);
             require(i >= 0, "lost request has no owner");
             disconnect((unsigned) i);
-            return;
+            return kInputReady;
         }
     }
     if (bytes[68] == kAuthenticationClientRequestTypeGetAllUsers)
@@ -367,18 +370,19 @@ static void input(tunnel_t *t, line_t *l, sbuf_t *b)
             hold_final_page    = false;
             require(held_request == NULL, "more than one held pagination request");
             held_request = b;
-            return;
+            return kInputReady;
         }
         if (hold_pull && initial)
         {
             hold_pull = false;
             require(held_request == NULL, "more than one held pull");
             held_request = b;
-            return;
+            return kInputReady;
         }
     }
     discard t;
     serverPayload(l, b);
+    return kInputReady;
 }
 /* Most paired scenarios inspect a settled traversal or an explicitly held
  * request. Drive only its page continuations; leave retries, usage progress and

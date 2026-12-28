@@ -167,6 +167,7 @@ add_library(ww STATIC
     net/tunnel.c
     net/tunnel_dispatch.c
     net/tunnel_queue.c
+    net/tunnel_input.c
     net/tunnel_progress.c
     net/tunnel_flow.c
     net/tunnel_diagnostics.c
@@ -311,6 +312,7 @@ check_function("setproctitle" "unistd.h")
 
 # Linux splice availability is independent of the selected event watcher.
 set(WW_HAVE_SPLICE 0)
+set(WW_HAVE_TEE 0)
 if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID) AND HAVE_PIPE)
     check_c_source_compiles([=[
         #define _GNU_SOURCE
@@ -323,6 +325,19 @@ if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID) AND HAVE_PIPE)
     ]=] WW_SPLICE_AVAILABLE)
     if(WW_SPLICE_AVAILABLE)
         set(WW_HAVE_SPLICE 1)
+        # A non-consuming pipe peek is optional on splice-capable targets.
+        check_c_source_compiles([=[
+            #define _GNU_SOURCE
+            #include <fcntl.h>
+            #include <unistd.h>
+            int main(void)
+            {
+                return tee(-1, -1, 0, SPLICE_F_NONBLOCK) == -1;
+            }
+        ]=] WW_TEE_AVAILABLE)
+        if(WW_TEE_AVAILABLE)
+            set(WW_HAVE_TEE 1)
+        endif()
     endif()
 endif()
 
@@ -1752,6 +1767,7 @@ if(BUILD_TESTING)
         net/topology.c
         net/tunnel_dispatch.c
         net/tunnel_queue.c
+        net/tunnel_input.c
         net/tunnel_progress.c
         net/tunnel_flow.c
         net/pipe_tunnel.c

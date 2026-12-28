@@ -7,9 +7,8 @@ tunnel_t *obfuscatorclientTunnelCreate(node_t *node)
     bool stream_records = false;
     getBoolFromJsonObjectOrDefault(&stream_records, node->node_settings_json, "tls_record_header", false);
     const bool legacy_header = getBoolFromJsonObject(&stream_records, node->node_settings_json, "tls_header");
-    tunnel_t *t = stream_records
-                      ? tunnelCreate(node, sizeof(obfuscatorclient_tstate_t), sizeof(obfuscatorclient_lstate_t))
-                      : packettunnelCreate(node, sizeof(obfuscatorclient_tstate_t), 0);
+    tunnel_t  *t             = stream_records ? tunnelCreate(node, sizeof(obfuscatorclient_tstate_t), 0)
+                                              : packettunnelCreate(node, sizeof(obfuscatorclient_tstate_t), 0);
     if (! t)
     {
         return NULL;
@@ -24,7 +23,7 @@ tunnel_t *obfuscatorclientTunnelCreate(node_t *node)
         t->fnInitU   = obfuscatorclientTunnelUpstreamInit;
         t->fnInitD   = tunnelPrevDownstreamInit;
         t->fnEstU    = tunnelNextUpstreamEst;
-        t->onLineCleanup = obfuscatorclientCleanup;
+        t->required_input_downstream = kObfuscatorMaxRecordBytes;
         t->fnFinishD = obfuscatorclientTunnelDownstreamFinish;
     }
 

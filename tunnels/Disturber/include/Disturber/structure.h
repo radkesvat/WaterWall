@@ -62,11 +62,11 @@ void disturberTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
 
 void disturberTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void disturberTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void disturberTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t disturberTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void disturberTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void disturberTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void disturberTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t disturberTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void disturberLinestateInitialize(disturber_lstate_t *ls, const disturber_tstate_t *ts);
 void disturberLinestateDestroy(tunnel_t *t, line_t *l);

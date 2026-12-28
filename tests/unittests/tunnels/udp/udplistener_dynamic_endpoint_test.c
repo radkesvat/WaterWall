@@ -124,13 +124,15 @@ static void recordEndpointInit(tunnel_t *t, line_t *l)
     fixture->accepted_line     = l;
 }
 
-static void recordEndpointPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t recordEndpointPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                     *buf     = inputTake(input);
     udplistener_test_fixture_t *fixture = *(udplistener_test_fixture_t **) tunnelGetState(t);
     twfRequire(l == fixture->accepted_line, "UdpListener delivered payload on an unexpected dynamic endpoint line");
     ++fixture->accepted_payload_calls;
     fixture->accepted_payload_wid = getCurrentWorkerWID();
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void illegalEndpointFinishDestroysProviderLine(tunnel_t *t, line_t *l)
@@ -365,13 +367,15 @@ static void recordNonzeroWorkerEndpointInit(tunnel_t *t, line_t *l)
                "nonzero-worker endpoint line metadata lost its exact handle, WID, generation, or port");
 }
 
-static void recordNonzeroWorkerEndpointPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t recordNonzeroWorkerEndpointPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                               *buf     = inputTake(input);
     udplistener_nonzero_worker_fixture_t *fixture = *(udplistener_nonzero_worker_fixture_t **) tunnelGetState(t);
     twfRequire(l == fixture->line, "nonzero-worker payload arrived on the wrong endpoint line");
     ++fixture->payload_calls;
     fixture->payload_wid = getCurrentWorkerWID();
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void recordNonzeroWorkerEndpointFinish(tunnel_t *t, line_t *l)
@@ -987,10 +991,10 @@ static void wrongWorkerDownstreamEntryBody(void *argument)
 
     if (entry == kUdpListenerWrongWorkerPayload)
     {
-        sbuf_t *payload = bufferpoolGetSmallBuffer(fixture.env.pool);
-        sbufSetLength(payload, 1);
+        /* Intentionally violate the callback precondition. The worker
+         * guard must reject before touching either the view or the slot. */
         testWorkerUnbindWID();
-        udplistenerTunnelDownstreamPayload(listener, line, payload);
+        discard udplistenerTunnelDownstreamPayload(listener, line, NULL);
         return;
     }
 

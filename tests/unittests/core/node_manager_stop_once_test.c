@@ -109,11 +109,12 @@ static void tunnelFlow(tunnel_t *t, line_t *line)
     discard line;
 }
 
-static void tunnelPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
+static input_result_t tunnelPayload(tunnel_t *t, line_t *line, input_t *input)
 {
     discard t;
     discard line;
-    discard payload;
+    inputDrop(input);
+    return kInputReady;
 }
 
 static void tunnelStatus(tunnel_t *t)

@@ -68,10 +68,13 @@ void tunnelDefaultUpstreamFinish(tunnel_t *self, line_t *line)
 
 /* A selector can have no static next. Its Init fixes the route even
  * while the chosen entry is waiting to attach. */
-void tunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+input_result_t tunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, input_t *input)
 {
     assert(self->next != NULL || (! line->is_packet_line && lineNeighbor(line, self, true) != NULL));
-    tunnelNextUpstreamPayload(self, line, payload);
+    discard self;
+    discard line;
+    inputForward(input);
+    return kInputReady;
 }
 
 // Default upstream pause function
@@ -112,10 +115,13 @@ void tunnelDefaultDownstreamFinish(tunnel_t *self, line_t *line)
 }
 
 // Default downstream payload function
-void tunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+input_result_t tunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, input_t *input)
 {
     assert(self->prev != NULL || line->selected_route != NULL);
-    tunnelPrevDownstreamPayload(self, line, payload);
+    discard self;
+    discard line;
+    inputForward(input);
+    return kInputReady;
 }
 
 // Default downstream pause function

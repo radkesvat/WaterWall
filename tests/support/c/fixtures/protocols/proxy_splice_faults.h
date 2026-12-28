@@ -1,8 +1,8 @@
 #pragma once
 
-/* Include once in each Trojan/VLESS splice executable. Link with --wrap=bufferqueueTryPushBack
- * and, for pipe-enabled builds, --wrap=splice and --wrap=read. Each case resets the controls
- * before setup. The caller owns any inventory it holds to force ordinary-buffer fallback. */
+/* Include once in each Trojan/VLESS splice executable. Pipe-enabled
+ * targets wrap splice and read to observe prefix and body transfers. */
+#include "fixtures/buffer_allocation_ledger.h"
 #include "wwapi.h"
 
 #if WW_HAVE_SPLICE
@@ -12,25 +12,13 @@
 
 static struct
 {
-    bool     fail_queue;
     bool     pressure;
     bool     immediate_pressure;
     unsigned moves;
     unsigned pressure_refusals;
     size_t   reads;
+    size_t   discarded;
 } splice_faults;
-
-bool __real_bufferqueueTryPushBack(buffer_queue_t *, sbuf_t **);
-bool __wrap_bufferqueueTryPushBack(buffer_queue_t *, sbuf_t **);
-bool __wrap_bufferqueueTryPushBack(buffer_queue_t *q, sbuf_t **n)
-{
-    if (splice_faults.fail_queue)
-    {
-        splice_faults.fail_queue = false;
-        return false;
-    }
-    return __real_bufferqueueTryPushBack(q, n);
-}
 
 #if WW_HAVE_SPLICE
 ssize_t __real_splice(int, off_t *, int, off_t *, size_t, unsigned);
@@ -38,8 +26,13 @@ ssize_t __wrap_splice(int, off_t *, int, off_t *, size_t, unsigned);
 ssize_t __wrap_splice(int in, off_t *oi, int out, off_t *oo, size_t count, unsigned flags)
 {
     /* Only block a destination pipe. Discard must still drain the source. */
-    if ((splice_faults.pressure || splice_faults.immediate_pressure) && fcntl(out, F_GETPIPE_SZ) < 0)
-        return __real_splice(in, oi, out, oo, count, flags);
+    if (fcntl(out, F_GETPIPE_SZ) < 0)
+    {
+        const ssize_t moved = __real_splice(in, oi, out, oo, count, flags);
+        if (moved > 0)
+            splice_faults.discarded += (size_t) moved;
+        return moved;
+    }
     if (splice_faults.immediate_pressure)
     {
         ++splice_faults.pressure_refusals;

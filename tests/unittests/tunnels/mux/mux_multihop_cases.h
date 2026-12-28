@@ -31,8 +31,9 @@ static void pqForwardDecoded(tunnel_t *hop, line_t *line, sbuf_t *buf)
         tunnelPrevDownstreamPayload(hop, line, buf);
 }
 
-static void pqSerialPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t pqSerialPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t        *buf = inputTake(input);
     const unsigned i = pqHop(t);
     if (line == pqFixture->child_l)
     {
@@ -51,6 +52,7 @@ static void pqSerialPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
         pqForwardDecoded(t, line, buf);
     else
         lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void pqSerialFinish(tunnel_t *t, line_t *line)
@@ -165,7 +167,7 @@ static void caseSerialGates(bool sink_first, bool close, bool lose_parent)
     off = appendInputFrame(input, off, 100, kMuxFlagData, 1, 's');
     pqReceiveBytes(&f, input, (uint32_t) off);
     muxTestSettle();
-    const size_t   cost     = decodedCost(f.env.pool, 1);
+    const size_t   cost     = splitCost(f.env.pool, 1);
     const uint64_t deadline = f.child_l->close_deadline_ms;
     twfRequire(pqSerial.sibling == 1 && pqSerial.visits[0] == 3 && pqSerial.finishes[0] == (unsigned) close &&
                    ! pqSerial.visits[1] && ! pqSerial.visits[2] && ! pqSerial.visits[3] && ! ! deadline == close &&
@@ -231,24 +233,28 @@ enum
 /* Merge the two decoded bytes at A, then expand the resulting run into
  * two deliveries. B and C only forward. The endpoint gate must charge
  * those new records and their current lengths, including an empty tail. */
-static void pqTransformAtA(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t pqTransformAtA(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(sbufGetLength(buf) == 1 && *sbufGetRawPtr(buf) == 'x' + pqSerial.generated,
                "the transform lost a byte or was invoked out of order");
     lineReuseBuffer(line, buf);
     if (++pqSerial.generated == 1)
-        return;
+        return kInputReady;
     pqForwardDecoded(t, line, decodedInput(lineGetBufferPool(line), kMuxDefaultChildBufferResumeThreshold));
     pqForwardDecoded(t, line, decodedInput(lineGetBufferPool(line), pqSerial.empty ? 0 : kSerialSuffix));
+    return kInputReady;
 }
 
-static void pqTransformedSink(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t pqTransformedSink(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t        *buf = inputTake(input);
     discard        t;
     unsigned      *count  = &pqSerial.visits[3];
     const uint32_t length = ! (*count) ? kMuxDefaultChildBufferResumeThreshold : pqSerial.empty ? 0 : kSerialSuffix;
     twfRequire((*count)++ < 2 && sbufGetLength(buf) == length, "unexpected expanded delivery length or order");
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void pqDestinationSignal(pq_fixture_t *f, bool paused)
@@ -394,8 +400,9 @@ enum
     kExpansionBytes = 4097
 };
 
-static void pqGrowDetached(tunnel_t *t, line_t *line, sbuf_t *input)
+static input_result_t pqGrowDetached(tunnel_t *t, line_t *line, input_t *incoming)
 {
+    sbuf_t *input = inputTake(incoming);
     twfRequire(! lineTunnelIsAttached(line, pqFixture->mux) && ! lineIsAlive(pqFixture->parent_l) &&
                    sbufGetLength(input) == 1 && *sbufGetRawPtr(input) == 'x',
                "the transform did not outlive the Mux slot and its carrier");
@@ -404,6 +411,7 @@ static void pqGrowDetached(tunnel_t *t, line_t *line, sbuf_t *input)
     sbufSetLength(output, kExpansionBytes);
     memorySet(sbufGetMutablePtr(output), 'x', kExpansionBytes);
     pqForwardDecoded(t, line, output);
+    return kInputReady;
 }
 
 static void caseDetachedGrowth(bool quota, bool node)
@@ -419,7 +427,7 @@ static void caseDetachedGrowth(bool quota, bool node)
     twfRequire(bufferpoolQueryBestFit(f.env.pool, kExpansionBytes, 16, &fit), "failed to size the transformed record");
     const size_t total               = fit.allocation_charge + tunnelQueuedEventSize();
     ts->limits.detached_buffer_limit = (uint32_t) total + ! quota;
-    const size_t initial             = decodedCost(f.env.pool, 1);
+    const size_t initial             = splitCost(f.env.pool, 1);
     twfRequire(initial < total, "the test needs growth while forwarding");
     // A real endpoint, further along the path, is also blocked.
     frameBlock(&f, f.child_l);

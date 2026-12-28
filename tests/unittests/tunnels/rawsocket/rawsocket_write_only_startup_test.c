@@ -35,12 +35,13 @@ void              __wrap_rawdeviceRequestStop(raw_device_t *rdev);
 bool              __wrap_rawdeviceBringDown(raw_device_t *rdev);
 void              __wrap_rawdeviceDestroy(raw_device_t *rdev);
 
-
-static void noopPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t noopPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     discard l;
     discard buf;
+    return kInputReady;
 }
 
 void rawsocketOnIPPacketReceived(struct capture_device_s *cdev, void *userdata, sbuf_t *buf, wid_t wid)

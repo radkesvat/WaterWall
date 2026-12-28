@@ -56,14 +56,16 @@ static tunnel_t *frameCreateTcpEndpoint(twf_trace_t *trace);
 #endif
 
 /* Keep wire controls separate from the decoded application capture. */
-static void frameConsumeControl(tunnel_t *receiver, line_t *carrier, sbuf_t *buf)
+static input_result_t frameConsumeControl(tunnel_t *receiver, line_t *carrier, input_t *input)
 {
+    sbuf_t     *buf = inputTake(input);
     discard     receiver;
     mux_frame_t frame;
     twfRequire(sbufGetLength(buf) == kMuxFrameLength, "unexpected wire frame");
     muxDecodeFrameHeader(sbufGetRawPtr(buf), &frame);
     twfRequire(frame.flags == kMuxFlagFlowPause || frame.flags == kMuxFlagFlowResume, "unexpected control");
     lineReuseBuffer(carrier, buf);
+    return kInputReady;
 }
 
 static void frameBlock(mux_frame_fixture_t *f, line_t *line)
@@ -90,6 +92,7 @@ static line_t *frameLine(mux_frame_fixture_t *f, tunnel_t *creator)
 {
     mux_frame_observer_t *item = memoryAllocateZero(sizeof(*item));
     item->line                 = twfObservedLine(creator);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(item->line), IP_PROTO_TCP);
     for (unsigned up = 0; up < 2; ++up)
         twfRequire(item->line->directions[up].budget == &item->line->default_budget &&
                        ! item->line->directions[up].observer && ! item->line->directions[up].owner &&

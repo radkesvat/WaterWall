@@ -27,43 +27,10 @@ enum
 
 typedef enum headerserver_header_parse_result_e
 {
-    kHeaderServerHeaderParseNeedMore = 0,
+    kHeaderServerHeaderParseStop = 0,
     kHeaderServerHeaderParseDone,
     kHeaderServerHeaderParseError
 } headerserver_header_parse_result_t;
-
-static bool headerserverReadHeaderPort(headerserver_lstate_t *ls, line_t *l, uint16_t *port_out)
-{
-    if (bufferstreamGetLength(&ls->read_stream) < kHeaderServerHeaderSize)
-    {
-        return false;
-    }
-
-    sbuf_t  *header = bufferstreamReadExact(&ls->read_stream, kHeaderServerHeaderSize);
-    uint16_t port_network;
-
-    sbufReadUnAlignedUI16(header, &port_network);
-    lineReuseBuffer(l, header);
-
-    *port_out = ntohs(port_network);
-    return true;
-}
-
-static bool headerserverStreamPrefixCanMatch(buffer_stream_t *stream, const uint8_t *expected, size_t expected_len)
-{
-    size_t available   = bufferstreamGetLength(stream);
-    size_t compare_len = available < expected_len ? available : expected_len;
-
-    for (size_t i = 0; i < compare_len; ++i)
-    {
-        if (bufferstreamViewByteAt(stream, i) != expected[i])
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
 
 static bool headerserverParseUint16Token(const char *value, uint16_t *out)
 {
@@ -134,37 +101,28 @@ static size_t headerserverSplitProxyProtocolV1Line(char *line, char **tokens, si
     return count;
 }
 
-static headerserver_header_parse_result_t headerserverReadProxyProtocolV1(headerserver_lstate_t *ls, line_t *l)
+static headerserver_header_parse_result_t headerserverReadProxyProtocolV1(stream_input_t *stream, line_t *l)
 {
-    buffer_stream_t *stream = &ls->read_stream;
-    size_t           line_end;
-
-    if (! bufferstreamFindCRLF(stream, &line_end))
+    const size_t   count  = min(streamAvailable(stream), (size_t) kHeaderServerProxyProtocolV1MaxHeaderSize);
+    const uint8_t *header = streamPeek(stream, count);
+    if (header == NULL)
+        return kHeaderServerHeaderParseStop;
+    size_t line_end = 0;
+    while (line_end + 1 < count && (header[line_end] != '\r' || header[line_end + 1] != '\n'))
+        ++line_end;
+    if (line_end + 1 >= count)
     {
-        if (bufferstreamGetLength(stream) > kHeaderServerProxyProtocolV1MaxHeaderSize)
-        {
-            LOGE("HeaderServer: rejecting incomplete PROXY protocol v1 header: protocol size limit exceeded "
-                 "(retained_bytes=%zu, protocol_limit_bytes=%u)",
-                 bufferstreamGetLength(stream),
-                 (unsigned) kHeaderServerProxyProtocolV1MaxHeaderSize);
-            return kHeaderServerHeaderParseError;
-        }
-
-        return kHeaderServerHeaderParseNeedMore;
-    }
-
-    size_t full_len = line_end + 2U;
-    if (full_len > kHeaderServerProxyProtocolV1MaxHeaderSize)
-    {
-        LOGE("HeaderServer: rejecting PROXY protocol v1 header: protocol size limit exceeded "
-             "(header_bytes=%zu, protocol_limit_bytes=%u)",
-             full_len,
+        if (count < kHeaderServerProxyProtocolV1MaxHeaderSize)
+            return kHeaderServerHeaderParseStop;
+        LOGE("HeaderServer: rejecting incomplete PROXY protocol v1 header: protocol size limit exceeded "
+             "(retained_bytes=%zu, protocol_limit_bytes=%u)",
+             streamAvailable(stream),
              (unsigned) kHeaderServerProxyProtocolV1MaxHeaderSize);
         return kHeaderServerHeaderParseError;
     }
 
     char line[kHeaderServerProxyProtocolV1MaxHeaderSize + 1U];
-    bufferstreamCopyBytesAt(stream, 0, (uint8_t *) line, line_end);
+    memoryCopy(line, header, line_end);
     line[line_end] = '\0';
 
     char  *tokens[6];
@@ -207,22 +165,35 @@ static headerserver_header_parse_result_t headerserverReadProxyProtocolV1(header
     }
 
     addresscontextSetIpPortProtocol(lineGetSourceAddressContext(l), &src_ip, src_port, IP_PROTO_TCP);
-    lineReuseBuffer(l, bufferstreamReadExact(stream, full_len));
+    streamConsume(stream, line_end + 2U);
     return kHeaderServerHeaderParseDone;
 }
 
-static headerserver_header_parse_result_t headerserverReadProxyProtocolV2(headerserver_lstate_t *ls, line_t *l)
+/* Keep the parsed source private until the complete declared v2 header
+ * has arrived. Optional TLVs can span deliveries and need no storage. */
+static headerserver_header_parse_result_t headerserverConsumeProxyTail(headerserver_lstate_t *ls,
+                                                                       stream_input_t *stream, line_t *l)
 {
-    buffer_stream_t *stream    = &ls->read_stream;
-    size_t           available = bufferstreamGetLength(stream);
-
-    if (available < kHeaderServerProxyProtocolV2BaseHeaderSize)
+    const size_t skip = min(streamAvailable(stream), (size_t) ls->proxy_remaining);
+    if (skip != 0)
     {
-        return kHeaderServerHeaderParseNeedMore;
+        streamConsume(stream, skip);
+        ls->proxy_remaining -= (uint16_t) skip;
     }
+    if (ls->proxy_remaining != 0)
+        return kHeaderServerHeaderParseStop;
+    addresscontextSetIpPortProtocol(lineGetSourceAddressContext(l), &ls->proxy_ip, ls->proxy_port, IP_PROTO_TCP);
+    return kHeaderServerHeaderParseDone;
+}
 
-    uint8_t header[kHeaderServerProxyProtocolV2BaseHeaderSize];
-    bufferstreamCopyBytesAt(stream, 0, header, sizeof(header));
+static headerserver_header_parse_result_t headerserverReadProxyProtocolV2(headerserver_lstate_t *ls,
+                                                                          stream_input_t *stream, line_t *l)
+{
+    if (streamAvailable(stream) < kHeaderServerProxyProtocolV2BaseHeaderSize)
+        return kHeaderServerHeaderParseStop;
+    const uint8_t *header = streamPeek(stream, kHeaderServerProxyProtocolV2BaseHeaderSize);
+    if (header == NULL)
+        return kHeaderServerHeaderParseStop;
 
     // The dispatcher already matched the complete signature before selecting v2.
     assert(memoryCompare(header, kHeaderServerProxyProtocolV2Signature, kHeaderServerProxyProtocolV2SignatureSize) ==
@@ -257,101 +228,101 @@ static headerserver_header_parse_result_t headerserverReadProxyProtocolV2(header
         return kHeaderServerHeaderParseError;
     }
 
-    size_t full_len = kHeaderServerProxyProtocolV2BaseHeaderSize + (size_t) address_len;
-    if (available < full_len)
-    {
-        return kHeaderServerHeaderParseNeedMore;
-    }
+    const size_t fixed = kHeaderServerProxyProtocolV2BaseHeaderSize + kHeaderServerProxyProtocolV2Ipv4AddressSize;
+    if (streamAvailable(stream) < fixed)
+        return kHeaderServerHeaderParseStop;
+    header = streamPeek(stream, fixed);
+    if (header == NULL)
+        return kHeaderServerHeaderParseStop;
 
-    uint8_t address_block[kHeaderServerProxyProtocolV2Ipv4AddressSize];
-    bufferstreamCopyBytesAt(stream, kHeaderServerProxyProtocolV2BaseHeaderSize, address_block, sizeof(address_block));
-
-    ip_addr_t src_ip = {0};
-    src_ip.type      = IPADDR_TYPE_V4;
-    memoryCopy(&src_ip.u_addr.ip4.addr, address_block, sizeof(src_ip.u_addr.ip4.addr));
-
+    const uint8_t *address_block = header + kHeaderServerProxyProtocolV2BaseHeaderSize;
+    ls->proxy_ip.type            = IPADDR_TYPE_V4;
+    memoryCopy(&ls->proxy_ip.u_addr.ip4.addr, address_block, sizeof(ls->proxy_ip.u_addr.ip4.addr));
     uint16_t src_port_network;
     memoryCopy(&src_port_network, address_block + 8, sizeof(src_port_network));
-
-    addresscontextSetIpPortProtocol(lineGetSourceAddressContext(l), &src_ip, ntohs(src_port_network), IP_PROTO_TCP);
-    lineReuseBuffer(l, bufferstreamReadExact(stream, full_len));
-    return kHeaderServerHeaderParseDone;
+    ls->proxy_port      = ntohs(src_port_network);
+    ls->proxy_remaining = address_len - kHeaderServerProxyProtocolV2Ipv4AddressSize;
+    streamConsume(stream, fixed);
+    return headerserverConsumeProxyTail(ls, stream, l);
 }
 
-static headerserver_header_parse_result_t headerserverReadProxyProtocol(headerserver_lstate_t *ls, line_t *l)
+static headerserver_header_parse_result_t headerserverReadProxyProtocol(headerserver_lstate_t *ls,
+                                                                        stream_input_t *stream, line_t *l)
 {
-    buffer_stream_t *stream = &ls->read_stream;
-
-    if (headerserverStreamPrefixCanMatch(
-            stream, kHeaderServerProxyProtocolV2Signature, kHeaderServerProxyProtocolV2SignatureSize))
-    {
-        return headerserverReadProxyProtocolV2(ls, l);
-    }
+    if (ls->proxy_remaining != 0)
+        return headerserverConsumeProxyTail(ls, stream, l);
 
     static const uint8_t v1_prefix[] = "PROXY ";
-    if (headerserverStreamPrefixCanMatch(stream, v1_prefix, sizeof(v1_prefix) - 1U))
-    {
-        return headerserverReadProxyProtocolV1(ls, l);
-    }
+    const size_t         count       = min(streamAvailable(stream), sizeof(kHeaderServerProxyProtocolV2Signature));
+    const uint8_t       *prefix      = streamPeek(stream, count);
+    if (prefix == NULL)
+        return kHeaderServerHeaderParseStop;
+
+    if (memoryEqual(prefix, kHeaderServerProxyProtocolV2Signature, count))
+        return headerserverReadProxyProtocolV2(ls, stream, l);
+    if (memoryEqual(prefix, v1_prefix, min(count, sizeof(v1_prefix) - 1U)))
+        return headerserverReadProxyProtocolV1(stream, l);
 
     LOGE("HeaderServer: expected PROXY protocol v1 or v2 header");
     return kHeaderServerHeaderParseError;
 }
 
-static headerserver_header_parse_result_t headerserverReadConfiguredHeader(tunnel_t *t, line_t *l)
+static headerserver_header_parse_result_t headerserverReadConfiguredHeader(tunnel_t *t, line_t *l,
+                                                                           stream_input_t *stream)
 {
-    headerserver_tstate_t *ts = tunnelGetState(t);
-    headerserver_lstate_t *ls = lineGetState(l, t);
+    const headerserver_tstate_t *ts = tunnelGetState(t);
+    if (ts->override_mode == kHeaderServerOverrideModeProxyProtocolSourceFields)
+        return headerserverReadProxyProtocol(lineGetState(l, t), stream, l);
 
     switch (ts->override_mode)
     {
     case kHeaderServerOverrideModeLineMark: {
-        if (bufferstreamGetLength(&ls->read_stream) < kLineMarkSize)
-            return kHeaderServerHeaderParseNeedMore;
+        if (streamAvailable(stream) < kLineMarkSize)
+            return kHeaderServerHeaderParseStop;
+        const uint8_t *header = streamPeek(stream, kLineMarkSize);
+        if (header == NULL)
+            return kHeaderServerHeaderParseStop;
         line_mark_t mark;
-        sbuf_t     *header = bufferstreamReadExact(&ls->read_stream, kLineMarkSize);
-        sbufRead(header, mark.bytes, kLineMarkSize);
-        lineReuseBuffer(l, header);
+        memoryCopy(mark.bytes, header, kLineMarkSize);
+        streamConsume(stream, kLineMarkSize);
         lineSetMark(l, &mark);
         return kHeaderServerHeaderParseDone;
     }
     case kHeaderServerOverrideModeHeaderPort: {
-        uint16_t port = 0;
-        if (! headerserverReadHeaderPort(ls, l, &port))
-        {
-            return kHeaderServerHeaderParseNeedMore;
-        }
-
+        if (streamAvailable(stream) < kHeaderServerHeaderSize)
+            return kHeaderServerHeaderParseStop;
+        const uint8_t *header = streamPeek(stream, kHeaderServerHeaderSize);
+        if (header == NULL)
+            return kHeaderServerHeaderParseStop;
+        uint16_t port_network;
+        memoryCopy(&port_network, header, sizeof(port_network));
+        const uint16_t port = ntohs(port_network);
         if (port < kHeaderServerMinAllowedPort)
         {
             LOGW("HeaderServer: received invalid header port %u, closing line", (unsigned int) port);
             return kHeaderServerHeaderParseError;
         }
 
+        streamConsume(stream, kHeaderServerHeaderSize);
         addresscontextSetPort(lineGetDestinationAddressContext(l), port);
         return kHeaderServerHeaderParseDone;
     }
 
     case kHeaderServerOverrideModeHeaderProtocol: {
-        if (bufferstreamGetLength(&ls->read_stream) < kHeaderServerProtocolHeaderSize)
-        {
-            return kHeaderServerHeaderParseNeedMore;
-        }
-
-        uint8_t protocol = bufferstreamViewByteAt(&ls->read_stream, 0);
+        const uint8_t *header = streamPeek(stream, kHeaderServerProtocolHeaderSize);
+        if (header == NULL)
+            return kHeaderServerHeaderParseStop;
+        const uint8_t protocol = *header;
         if (protocol != IP_PROTO_TCP && protocol != IP_PROTO_UDP)
         {
             LOGW("HeaderServer: received invalid header protocol %u, closing line", (unsigned int) protocol);
             return kHeaderServerHeaderParseError;
         }
 
-        lineReuseBuffer(l, bufferstreamReadExact(&ls->read_stream, kHeaderServerProtocolHeaderSize));
+        streamConsume(stream, kHeaderServerProtocolHeaderSize);
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), protocol);
         return kHeaderServerHeaderParseDone;
     }
-
-    case kHeaderServerOverrideModeProxyProtocolSourceFields:
-        return headerserverReadProxyProtocol(ls, l);
 
     default:
         assert(false);
@@ -359,29 +330,37 @@ static headerserver_header_parse_result_t headerserverReadConfiguredHeader(tunne
     }
 }
 
-void headerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t headerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    headerserver_lstate_t *ls = lineGetState(l, t);
+    stream_input_t *stream = inputStream(input);
+    streamDiscardEmpty(stream);
+    if (streamAvailable(stream) == 0)
+        return kInputReady;
 
-    if (sbufGetLength(buf) == 0)
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
-    buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-    bufferstreamPush(&ls->read_stream, buf);
-
-    headerserver_header_parse_result_t result = headerserverReadConfiguredHeader(t, l);
-    if (result == kHeaderServerHeaderParseNeedMore)
-    {
-        return;
-    }
-
+    const headerserver_header_parse_result_t result = headerserverReadConfiguredHeader(t, l, stream);
+    if (result == kHeaderServerHeaderParseStop)
+        return kInputReady;
     if (result == kHeaderServerHeaderParseError)
     {
         tunnelCloseFrom(t, l);
-        return;
+        return kInputReady;
     }
 
-    headerserverOpen(t, l, bufferstreamFullRead(&ls->read_stream));
+    sbuf_t *tail = NULL;
+    if (streamAvailable(stream) != 0)
+    {
+        tail = streamTakeBytes(stream, streamAvailable(stream));
+        if (tail == NULL)
+            return kInputReady;
+    }
+    headerserverOpen(t, l, tail);
+    return kInputReady;
+}
+
+/* Once the header is complete a transparent relay handles Finish. Until
+ * then the required opening is missing, even with no TLV bytes in WW. */
+void headerserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
+{
+    LOGW("HeaderServer: connection closed before the required header was complete");
+    tunnelFailLine(t, l);
 }

@@ -68,6 +68,7 @@ foreach(header IN ITEMS wwapi.h net/tunnel.h net/tunnel_flow.h)
   _waterwall_probe_header("${header}" TunnelProgressFn
     tunnelWriteDrain tunnel_drain_t traffic_shaper_t)
 endforeach()
+_waterwall_probe_header(net/tunnel_input.h &inputStream tunnelWriteDrain tunnel_drain_t traffic_shaper_t)
 _waterwall_probe_header(net/tunnel_flow_advanced.h &tunnelWriteDrain tunnel_drain_t traffic_shaper_t)
 _waterwall_probe_header(net/tunnel_progress.h tunnel_drain_t)
 _waterwall_probe_header(net/traffic_shaper.h traffic_shaper_t)

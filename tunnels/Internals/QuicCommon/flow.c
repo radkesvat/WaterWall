@@ -143,7 +143,7 @@ static bool quicDeliverEvent(quic_context_t *context)
     sbuf_t *buffer = takePayload(context, event);
     if (buffer)
     {
-        LineTaskFnWithBuf deliver = wire ? state->output->wire_payload : state->output->application_payload;
+        TunnelPayloadSender deliver = wire ? state->output->wire_payload : state->output->application_payload;
         deliver(context->tunnel, line, buffer);
     }
     return true;

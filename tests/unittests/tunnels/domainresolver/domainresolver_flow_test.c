@@ -229,9 +229,14 @@ static void finishConsumer(tunnel_t *t, line_t *l)
 }
 static void onEst(tunnel_t *t, line_t *l)
 {
-    discard t;
     if (! init_count)
         return;
+    if (! l->is_packet_line && finish_framing != NULL)
+    {
+        const bool stream = finish_framing->prepared_protocol == IP_PROTO_TCP;
+        twfRequire((inputStream(tunnelInput(t, l, false)) != NULL) == stream,
+                   "resolver lost the prepare hook's incoming transport when the carrier changed");
+    }
     ++established_count;
     if (pressure_only)
         return;
@@ -267,8 +272,9 @@ static void onInit(tunnel_t *t, line_t *l)
     if (use_prepare_state && lineIsAlive(l))
         twfRequire(prepare_destroy_count == 0, "resolver retired prepare state during next Init reentry");
 }
-static void onPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t onPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(sbufGetLength(buf) == 1 && wire_length < sizeof(wire), "resolver changed payload boundary");
     wire[wire_length++] = *(const char *) sbufGetRawPtr(buf);
     lineReuseBuffer(l, buf);
@@ -276,13 +282,13 @@ static void onPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         close_during_final_handoff = false;
         tunnelCloseFrom(t, l);
-        return;
+        return kInputReady;
     }
     if (pressure_only && pressure_action == 7)
     {
         pressure_action = 0;
         tunnelCloseFrom(t, l);
-        return;
+        return kInputReady;
     }
     if (pressure_only && pressure_action >= kDelayedPause && wire_length == 1)
     {
@@ -302,6 +308,7 @@ static void onPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelUpstreamPayload(resolver, l, payload(l, 'C'));
         pauseConsumer(l);
     }
+    return kInputReady;
 }
 
 enum resolver_finish_case
@@ -362,7 +369,8 @@ static void run(bool close_now, bool literal, enum resolver_finish_case mode, co
     else
     {
         addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), framing->source_protocol);
-        if (framing->flexible_offer)
+        if (framing->flexible_offer || framing->prepared_protocol == IP_PROTO_TCP ||
+            framing->prepared_protocol == IP_PROTO_UDP)
             addresscontextSetTransportOffer(dest, kAddressContextTransportBoth);
     }
     pressure_only        = delayed;
@@ -813,13 +821,15 @@ static void runGreeting(uint8_t protocol, enum greeting_case mode)
 static size_t   budget_wire_bytes;
 static unsigned budget_next_finishes, budget_replies;
 
-static void onBudgetReply(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t onBudgetReply(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     twfRequire(sbufGetLength(buf) == 1 && ((const char *) sbufGetRawPtr(buf))[0] == 'R',
                "DNS Init changed downstream reply");
     ++budget_replies;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void onBudgetInit(tunnel_t *t, line_t *l)
@@ -829,14 +839,16 @@ static void onBudgetInit(tunnel_t *t, line_t *l)
     twfRequire(budget_replies == 0, "DNS reply reentered the source during next Init");
 }
 
-static void onBudgetPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t onBudgetPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t        *buf = inputTake(input);
     discard        t;
     const uint8_t *bytes = sbufGetRawPtr(buf);
     for (uint32_t i = 0; i < sbufGetLength(buf); ++i)
         twfRequire(bytes[i] == 0xA5, "DNS backlog changed large payload bytes");
     budget_wire_bytes += sbufGetLength(buf);
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void onBudgetFinish(tunnel_t *t, line_t *l)

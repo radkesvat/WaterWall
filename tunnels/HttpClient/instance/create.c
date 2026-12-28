@@ -108,5 +108,8 @@ tunnel_t *httpclientTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->required_input_downstream =
+        ts->start_mode == kHttpClientStartHttp2 ? kHttpReceiveSliceBytes : kHttp1MaxHeaderBytes;
+    t->separate_input_lines = httpclientSplitIsEnabled(t) || httpclientUsesOwnedCarrier(ts);
     return t;
 }

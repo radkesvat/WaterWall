@@ -129,6 +129,7 @@ tunnel_t *wireguardclientTunnelCreate(node_t *node)
         goto fail;
 
     configureTunnelCallbacks(t);
+    t->separate_input_lines = true;
     return t;
 fail:
     wireguardclientTunnelDestroy(t, wwLifecycleStartupRollback());

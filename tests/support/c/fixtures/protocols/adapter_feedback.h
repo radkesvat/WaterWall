@@ -21,8 +21,9 @@ static void twfYieldIgnore(tunnel_t *t, line_t *line)
     discard line;
 }
 
-static void twfQueueYield(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t twfQueueYield(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
     twf_adapter_yield_t *test = *(twf_adapter_yield_t **) tunnelGetState(t);
     twfRequire(line == test->lines[0], "wrong yield trigger");
@@ -30,6 +31,7 @@ static void twfQueueYield(tunnel_t *t, line_t *line, sbuf_t *buf)
     // cannot withdraw a queued signal before the captured worker pass.
     for (unsigned i = 0; i < kTunnelDispatchQuantum + test->suffix; ++i)
         tunnelPrevDownstreamEst(t, test->lines[i % kTunnelDispatchQuantum]);
+    return kInputReady;
 }
 
 static inline void twfAdapterYieldStart(twf_adapter_yield_t *test, unsigned suffix)

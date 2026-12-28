@@ -78,14 +78,18 @@ static void recordPayload(tunnel_t *t, line_t *line, sbuf_t *buf, bool upstream)
     sbufDestroy(buf);
 }
 
-static void recordPayloadU(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t recordPayloadU(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     recordPayload(t, line, buf, true);
+    return kInputReady;
 }
 
-static void recordPayloadD(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t recordPayloadD(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     recordPayload(t, line, buf, false);
+    return kInputReady;
 }
 
 static void installRecorders(tunnel_t *t)
@@ -199,7 +203,12 @@ static void testDispatch(line_t *line, tunnel_t **path, unsigned disabled)
                     else if (mode == 1)
                         (up ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload)(sender, line, buf);
                     else if (mode == 2)
-                        (up ? tunnelDefaultUpstreamPayload : tunnelDefaultDownstreamPayload)(sender, line, buf);
+                    {
+                        sender->fnPayloadU = tunnelDefaultUpstreamPayload;
+                        sender->fnPayloadD = tunnelDefaultDownstreamPayload;
+                        (up ? tunnelUpstreamPayload : tunnelDownstreamPayload)(sender, line, buf);
+                        installRecorders(sender);
+                    }
                     else
                     {
                         context_t context = {.line = line, .payload = buf};
@@ -307,14 +316,18 @@ static void forwardPayload(tunnel_t *t, line_t *line, sbuf_t *buf, bool upstream
     (upstream ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload)(t, line, buf);
 }
 
-static void forwardPayloadU(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t forwardPayloadU(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     forwardPayload(t, line, buf, true);
+    return kInputReady;
 }
 
-static void forwardPayloadD(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t forwardPayloadD(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     forwardPayload(t, line, buf, false);
+    return kInputReady;
 }
 
 static void testFullActivePath(tunnel_chain_t *chain, tunnel_t **path)
@@ -1062,12 +1075,32 @@ static void testNormalDirections(tunnel_t **path, line_t *line)
     }
 }
 
+static input_result_t attemptPacketBlock(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard t;
+    // Only the dispatch guard may terminate the child with status 1.
+    if (! line->is_packet_line || ! inputHasItem(input) || inputStream(input))
+        _Exit(25);
+    inputDrop(input);
+    return kInputBlocked;
+}
+
+static input_result_t leavePacketUnread(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard t;
+    if (! line->is_packet_line || ! inputHasItem(input) || inputStream(input))
+        _Exit(25);
+    return kInputReady;
+}
+
 static void testPacketDispatchGuards(tunnel_t *t, line_t *packet)
 {
     const char *failures[] = {"an unregistered thread dispatched a packet",
                               "foreign dispatch accessed the wrong worker",
                               "packet line accepted a payload block",
-                              "packet line accepted a managed progress check"};
+                              "packet line accepted a managed progress check",
+                              "packet receiver installed a shared automatic hold",
+                              "packet receiver left a whole packet pending"};
     for (unsigned mode = 0; mode < ARRAY_SIZE(failures); ++mode)
     {
         pid_t child = fork();
@@ -1076,6 +1109,12 @@ static void testPacketDispatchGuards(tunnel_t *t, line_t *packet)
         {
             const struct rlimit no_core = {0, 0};
             discard             setrlimit(RLIMIT_CORE, &no_core);
+            if (mode == 4 || mode == 5)
+            {
+                t->fnPayloadU = mode == 4 ? attemptPacketBlock : leavePacketUnread;
+                tunnelUpstreamPayload(t, packet, makePayload());
+                _Exit(24);
+            }
             if (mode == 3)
             {
                 const tunnel_progress_t result = tunnelProduceUpstream(t, packet);

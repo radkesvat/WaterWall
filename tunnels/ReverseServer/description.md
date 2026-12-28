@@ -232,7 +232,8 @@ A pending activation holds both sources. After activation each leg can
 replay independently in pieces of up to 1 MiB. Ready payloads skip the
 waiting FIFO. WaterWall queues cross-line deliveries on the receiving
 line. By default both directions on that line share up to 8,128 KiB for
-queued Payloads and a separate 64 KiB for queued WaterWall controls such
+queued and retained input, including metadata. WaterWall reserves
+a separate 64 KiB for queued controls such
 as Init, Est and Finish. These limits are independent of the per-half application FIFO.
 
 #### Establishment semantics
@@ -248,13 +249,12 @@ Instead:
 
 ### Splice Support
 
-ReverseServer materializes each complete splice payload into ordinary memory in
-both directions while the half is unpaired. This covers handshake validation,
-handshake removal, waiting FIFOs and replay when pairing moves to another
-worker. Handshake completion alone does not end materialization: waiting storage
-remains ordinary until pairing completes. Initial replay and application input queued behind older bytes or a paused receiver
-also use ordinary storage. Ready paired payloads pass through
-unchanged in both directions.
+ReverseServer reads and consumes the handshake bytes as they arrive.
+A connection ending during the handshake fails before pairing. The
+server keeps waiting application bytes in ordinary memory so they can
+move to the worker that finds a match. Initial replay and input waiting
+behind older bytes or a paused receiver also use ordinary storage.
+Ready paired payloads pass through unchanged in both directions.
 
 The internal PipeTunnel shares ReverseServer's splice capability and transfers
 opaque payload buffers across workers. Existing waiting limits, callback mapping

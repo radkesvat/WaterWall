@@ -73,8 +73,9 @@ typedef struct httpclient_split_fixture_s
     uint8_t                   final_chunk[kHttp1FinalChunkSize + 1];
 } httpclient_split_fixture_t;
 
-static void finishClientFromNextOnFirstPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t finishClientFromNextOnFirstPayload(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t      *buf   = inputTake(input);
     twf_trace_t *trace = twfTrace(next);
     ++trace->next_payload;
     trace->next_payload_bytes += sbufGetLength(buf);
@@ -83,10 +84,12 @@ static void finishClientFromNextOnFirstPayload(tunnel_t *next, line_t *line, sbu
 
     twfRequireEqualU32(trace->next_payload, 1, "HttpClient sent payload after the next direction finished");
     tunnelCloseFrom(next, line);
+    return kInputReady;
 }
 
-static void pauseAndResumeClientFromNextOnFirstSplitPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t pauseAndResumeClientFromNextOnFirstSplitPayload(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t                      *buf      = inputTake(input);
     httpclient_split_observer_t *observer = tunnelGetState(next);
     twf_trace_t                 *trace    = observer->trace;
     twfRequire(! observer->origin_active, "split final output entered the originating close");
@@ -104,11 +107,12 @@ static void pauseAndResumeClientFromNextOnFirstSplitPayload(tunnel_t *next, line
             tunnelCloseFrom(next, observer->download_line);
             twfRequire(lineIsAlive(observer->download_line) && ! lineCanStartWork(observer->download_line, next),
                        "sibling close did not defer cleanup and stop independent admission");
-            return;
+            return kInputReady;
         }
         tunnelHoldPressure(next, line, true);
         tunnelReleaseUpstreamInput(next, line);
     }
+    return kInputReady;
 }
 
 static void recordSplitTransportFinish(tunnel_t *next, line_t *line)
@@ -364,8 +368,9 @@ static sbuf_t *bodyInput(size_t length, size_t charge, char value)
     return buf;
 }
 
-static void observeUpload(tunnel_t *next, line_t *l, sbuf_t *buf)
+static input_result_t observeUpload(tunnel_t *next, line_t *l, input_t *input)
 {
+    sbuf_t        *buf    = inputTake(input);
     const size_t   length = sbufGetLength(buf);
     const uint8_t *data   = sbufGetRawPtr(buf);
     if (completing)
@@ -375,7 +380,7 @@ static void observeUpload(tunnel_t *next, line_t *l, sbuf_t *buf)
                    "incorrect terminal chunk");
         terminal_bytes += length;
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
     const size_t outer     = kHttp1ChunkBody + 1;
     const size_t second    = (1024U * 1024U) + 1U;
@@ -395,13 +400,14 @@ static void observeUpload(tunnel_t *next, line_t *l, sbuf_t *buf)
     if (++chunks == 1)
     {
         tunnel_t    *http   = next->prev;
-        const size_t charge = kHttpClientHttp1NestedMaxCharge + kSbufAllocationAlignment;
+        const size_t charge = (2U << 20) + kSbufAllocationAlignment;
         tunnelUpstreamPayload(http, l, bodyInput(second, charge, 'b'));
         tunnelUpstreamPayload(http, l, bodyInput(0, 512, 0));
         tunnelUpstreamPayload(http, l, bodyInput(1, 512, 'c'));
         twfRequire(lineCanStartWork(l, http) && chunks == 1 && lineRunnableEventCount(l) == 3,
                    "direct HTTP writer ran or refused a waiting body during the first chunk");
     }
+    return kInputReady;
 }
 
 static void caseQueuedUpload(void)
@@ -572,10 +578,12 @@ static sbuf_t *splitBytes(httpclient_split_fixture_t *fixture, const char *text)
     return buf;
 }
 
-static void finishSplitMainDuringResponse(tunnel_t *prev, line_t *line, sbuf_t *buf)
+static input_result_t finishSplitMainDuringResponse(tunnel_t *prev, line_t *line, input_t *input)
 {
-    twfPrevPayload(prev, line, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordPrevPayload(prev, line, buf);
     finishSplitMainFromOwner(prev, line);
+    return kInputReady;
 }
 
 static void caseSplitResponseClosePreservesUploadTerminator(void)
@@ -731,13 +739,15 @@ static void caseSplitShutdownSettlesDeferredClose(bool accepted)
     splitFixtureTeardown(&fixture);
 }
 
-static void closeAdmissionOnFirstSplitPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t closeAdmissionOnFirstSplitPayload(tunnel_t *next, line_t *line, input_t *input)
 {
-    twfNextPayload(next, line, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(next, line, buf);
     if (twfTrace(next)->next_payload == 1)
     {
         twfRequire(wloopCloseNormalAdmission(getCurrentWorkerLoop()), "failed to close admission during final output");
     }
+    return kInputReady;
 }
 
 static void caseSplitClosesFinishTheirAdmittedSnapshot(void)
@@ -846,10 +856,12 @@ static void caseSplitUploadFinishDuringDownloadInit(void)
 
 static line_t *g_split_prev_payload_line;
 
-static void recordSplitPrevPayloadLine(tunnel_t *prev, line_t *line, sbuf_t *buf)
+static input_result_t recordSplitPrevPayloadLine(tunnel_t *prev, line_t *line, input_t *input)
 {
+    sbuf_t *buf               = inputTake(input);
     g_split_prev_payload_line = line;
-    twfPrevPayload(prev, line, buf);
+    twfRecordPrevPayload(prev, line, buf);
+    return kInputReady;
 }
 
 static void caseSplitPayloadDistinguishesUploadAndDownloadRoles(void)
@@ -877,7 +889,7 @@ static void caseSplitPayloadDistinguishesUploadAndDownloadRoles(void)
                "upload-line response was not recycled");
     twfRequireEqualU32(twfRecycleCount() - recycles_before, 1, "upload-line response was not recycled once");
     httpclient_lstate_t *upload_ls = lineGetState(fixture.upload_line, fixture.http);
-    twfRequire(! upload_ls->h1_headers_parsed && bufferstreamIsEmpty(&upload_ls->in_stream),
+    twfRequire(! upload_ls->h1_headers_parsed && ! tunnelInputHasItem(fixture.http, fixture.upload_line, false),
                "upload-line response entered HTTP parser");
     twfRequire(lineIsAlive(fixture.main_line) && lineIsAlive(fixture.upload_line) && lineIsAlive(fixture.download_line),
                "upload-line response closed a split line");
@@ -1088,8 +1100,9 @@ static void startupSourceResume(tunnel_t *prev, line_t *line)
         twfRequire(false, "unexpected startup owner wake");
 }
 
-static void startupCapture(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t startupCapture(tunnel_t *next, line_t *line, input_t *incoming)
 {
+    sbuf_t                       *buf = inputTake(incoming);
     httpclient_startup_fixture_t *f = startup_fixture;
     twfRequire(! f->transport_finished || f->finish_at >= 3,
                "HttpClient sent startup output after the exact transport finished");
@@ -1108,7 +1121,7 @@ static void startupCapture(tunnel_t *next, line_t *line, sbuf_t *buf)
             f->base.prev->fnEstD  = startupSourceResume;
             tunnelDownstreamEst(f->base.prev, f->base.main_line);
         }
-        return;
+        return kInputReady;
     }
     twfRequire(line == f->base.upload_line, "startup output used an unexpected line");
     const bool body   = strstr(f->wire, "\r\n\r\n") != NULL;
@@ -1154,12 +1167,14 @@ static void startupCapture(tunnel_t *next, line_t *line, sbuf_t *buf)
         f->base.prev->fnEstD = startupSourceResume;
         tunnelDownstreamEst(f->base.prev, f->base.main_line);
     }
+    return kInputReady;
 }
 
 static size_t large_upload;
 
-static void captureLargeUpload(tunnel_t *next, line_t *upload, sbuf_t *buf)
+static input_result_t captureLargeUpload(tunnel_t *next, line_t *upload, input_t *input)
 {
+    sbuf_t        *buf  = inputTake(input);
     const unsigned size = (unsigned) min(large_upload, (size_t) kHttp1ChunkBody);
     char           prefix[16];
     const int      n     = snprintf(prefix, sizeof(prefix), "%x\r\n", size);
@@ -1171,6 +1186,7 @@ static void captureLargeUpload(tunnel_t *next, line_t *upload, sbuf_t *buf)
     lineReuseBuffer(upload, buf);
     if (! large_upload)
         tunnelHoldPressure(next, upload, true);
+    return kInputReady;
 }
 
 static void caseStartupOrdering(bool split, unsigned finish_at, split_startup_pressure_t pressure)

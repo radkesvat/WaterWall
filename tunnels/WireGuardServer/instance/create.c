@@ -169,6 +169,7 @@ tunnel_t *wireguardserverTunnelCreate(node_t *node)
     if (state->connection)
         t->onDescribe = wireguardserverTunnelDescribe;
     configureTunnelCallbacks(t);
+    t->separate_input_lines = true;
     return t;
 fail:
     wireguardserverTunnelDestroy(t, wwLifecycleStartupRollback());

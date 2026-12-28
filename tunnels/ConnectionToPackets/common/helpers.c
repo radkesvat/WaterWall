@@ -315,13 +315,8 @@ bool ctpDetachFlowLocked(tunnel_t *t, ctp_lstate_t *ls, bool graceful)
     if (ctpFlushPendingLocked(ls) == kCtpFlushTerminal)
         return ctpTcpAbortFlowLocked(t, ls);
 
-    /*
-     * What the send window would not take stays in the queue, and the line is
-     * about to be destroyed. tcp_close() preserves only what lwIP already copied,
-     * so anything still queued moves to an instance-owned drain. Refusing that
-     * transfer must reset the flow: a clean FIN after dropping an accepted suffix
-     * would falsely report a successful shorter stream.
-     */
+    // tcp_close() preserves only copied bytes. Transfer the remaining
+    // suffix to the bounded closer or reset this flow on refusal.
     bool                               drain_aborted = false;
     const ctp_tcp_drain_adopt_result_t adopted       = ctpTcpDrainAdoptLocked(t, ls, &drain_aborted);
 
@@ -402,7 +397,7 @@ void ctpFinishCarrier(tunnel_t *t, line_t *l)
     ctp_lstate_t *ls = lineGetState(l, t);
     if (ls->kind != kCtpLineKindTcp || l->aborting)
         return;
-    if ((ls->tcp_pcb == NULL && bufferqueueGetEntryCount(&ls->pending_queue)) || ctpDetachCarrier(t, ls, true))
+    if ((ls->tcp_pcb == NULL && tunnelInputHasItem(t, l, true)) || ctpDetachCarrier(t, ls, true))
         tunnelFailLine(t, l);
 }
 
@@ -420,7 +415,7 @@ void ctpCloseLineTowardPrevWithoutDrain(tunnel_t *t, line_t *l)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
     // The resolver can still hold an upload behind this dial's Init.
-    if (ls->kind == kCtpLineKindTcp && (tunnelPayloadPending(l, true) || bufferqueueGetEntryCount(&ls->pending_queue)))
+    if (ls->kind == kCtpLineKindTcp && (tunnelPayloadPending(l, true) || tunnelInputHasItem(t, l, true)))
     {
         tunnelFailLine(t, l);
         return;
@@ -438,6 +433,8 @@ void ctpCloseLineTowardPrevWithoutDrain(tunnel_t *t, line_t *l)
     }
 }
 
+static void ctpRetryWriter(tunnel_t *t, line_t *l);
+
 void ctpCloseLineTask(tunnel_t *t, line_t *l)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
@@ -446,7 +443,7 @@ void ctpCloseLineTask(tunnel_t *t, line_t *l)
         tunnelFailLine(t, l);
         return;
     }
-    wwLwipBridgePeerFinished(&ls->receive_credit, t, l, false, ctpResumeWriteTask);
+    wwLwipBridgePeerFinished(&ls->receive_credit, t, l, false, ctpRetryWriter);
     ctpPrevGateLeave(t);
 }
 
@@ -611,46 +608,39 @@ void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
     ctpPrevGateLeave(t);
 }
 
-void ctpEstablishedTask(tunnel_t *t, line_t *l)
+static void ctpFlushWriter(tunnel_t *t, line_t *l)
 {
-    ctp_lstate_t *ls = lineGetState(l, t);
-    assert(ls->tunnel == t && ls->line == l);
-
-    if (ls->est_sent || ! ls->connected || ctpTunnelIsStopping(t))
-    {
-        return;
-    }
-
-    ls->est_sent = true;
-
+    ctp_lstate_t     *ls = lineGetState(l, t);
     ww_lwip_engine_t *previous;
     const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
     assert(entered);
     discard                  entered;
     const ctp_flush_result_t flushed = ctpFlushPendingLocked(ls);
     if (UNLIKELY(flushed == kCtpFlushTerminal))
-    {
-        /*
-         * Released here rather than left for the close path below. That path
-         * would move the unwritable queue into a closer, which would attempt the
-         * same write, fail the same way and abort - the same reset, reached
-         * through an allocation and a detour.
-         */
         discard ctpTcpAbortFlowLocked(t, ls);
-    }
     wwLwipEngineLeave(ls->engine, previous);
-
     if (UNLIKELY(flushed == kCtpFlushTerminal))
-    {
         tunnelFailLine(t, l);
+}
+
+void ctpEstablishedTask(tunnel_t *t, line_t *l)
+{
+    ctp_lstate_t *ls = lineGetState(l, t);
+    assert(ls->tunnel == t && ls->line == l);
+    if (ls->est_sent || ! ls->connected || ctpTunnelIsStopping(t))
         return;
+
+    ls->est_sent = true;
+    if (ls->kind == kCtpLineKindTcp && ls->write_blocked)
+    {
+        wwLwipBridgeRunWriter(t, l, ctpFlushWriter);
+        if (! lineCanStartWork(l, t))
+            return;
     }
 
     /* Main quiescence may close admission during this owner's stack work. */
     if (! ctpPrevGateEnter(t))
-    {
         return;
-    }
     tunnelPrevDownstreamEst(t, l);
     ctpPrevGateLeave(t);
     // The task keeps the allocation. A direct Finish clears the association.
@@ -658,51 +648,22 @@ void ctpEstablishedTask(tunnel_t *t, line_t *l)
         ctpApplyWriteBackpressure(t, l);
 }
 
+static void ctpRetryWriter(tunnel_t *t, line_t *l)
+{
+    if (ctpTunnelIsStopping(t))
+        return;
+    ctpFlushWriter(t, l);
+    if (! l->aborting)
+        ctpApplyWriteBackpressure(t, l);
+}
+
 void ctpResumeWriteTask(tunnel_t *t, line_t *l)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
     assert(ls->tunnel == t && ls->line == l);
-
-    /*
-     * This task *is* the queued retry, so the slot it was holding is free again
-     * the moment it starts. Clearing it before the flush - rather than after -
-     * means a poll that fires while this is running can queue the next one, which
-     * is the behaviour a single blocked write needs; clearing it afterwards would
-     * drop that wakeup and stall the flow for another half-second at best.
-     *
-     * Cleared even on the stopping path below: nothing else would.
-     */
+    // The next poll can request a new retry as soon as this one begins.
     ls->write_retry_queued = false;
-
-    if (ctpTunnelIsStopping(t))
-    {
-        return;
-    }
-
-    ww_lwip_engine_t *previous;
-    const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
-    assert(entered);
-    discard                  entered;
-    const ctp_flush_result_t flushed = ctpFlushPendingLocked(ls);
-    if (UNLIKELY(flushed == kCtpFlushTerminal))
-    {
-        /*
-         * Released here rather than left for the close path below. That path
-         * would move the unwritable queue into a closer, which would attempt the
-         * same write, fail the same way and abort - the same reset, reached
-         * through an allocation and a detour.
-         */
-        discard ctpTcpAbortFlowLocked(t, ls);
-    }
-    wwLwipEngineLeave(ls->engine, previous);
-
-    if (UNLIKELY(flushed == kCtpFlushTerminal))
-    {
-        tunnelFailLine(t, l);
-        return;
-    }
-
-    ctpApplyWriteBackpressure(t, l);
+    wwLwipBridgeRunWriter(t, l, ctpRetryWriter);
 }
 
 /* Give uploads already queued here the recovered send capacity first.
@@ -718,6 +679,7 @@ void ctpApplyWriteBackpressure(tunnel_t *t, line_t *l)
 
     if (! ctpPrevGateEnter(t))
         return;
+    tunnelSetInputDrainable(t, l, true, ls->write_blocked);
     if (ls->write_blocked)
         tunnelHoldUpstreamInput(t, l);
     else

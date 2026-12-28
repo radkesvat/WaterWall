@@ -11,6 +11,7 @@ void authenticationclientRequiredWorkFailed(tunnel_t *t, const char *operation);
 
 bool authenticationclientAdmitControlWork(tunnel_t *t);
 bool authenticationclientCanProduce(tunnel_t *t);
+bool authenticationclientWriteRequest(tunnel_t *t, line_t *line, authenticationclient_lstate_t *ls);
 
 bool authenticationclientPendingAppend(authenticationclient_tstate_t *ts, uint32_t correlation_id, uint8_t request_type,
                                        uint64_t created_at_ms);

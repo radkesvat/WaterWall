@@ -106,71 +106,30 @@ void keepaliveclientSendNormalFrameUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
     keepaliveclientSendFrame(t, l, buf, kKeepAliveFrameKindNormal);
 }
 
-void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l)
+void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l, input_t *input)
 {
     keepaliveclient_tstate_t *ts = tunnelGetState(t);
     keepaliveclient_lstate_t *ls = lineGetState(l, t);
-    for (;;)
+    stream_input_t           *stream = inputStream(input);
+    streamDiscardEmpty(stream);
+    sbuf_t *body;
+    uint8_t kind;
+    while ((kind = keepaliveRead(t, l, &ls->reader, stream, &body)) != 0)
     {
-        const uint8_t *header = spliceframereaderPeekHeader(&ls->input);
-        if (header == NULL)
-            break;
-        uint32_t network_length;
-        sbufByteCopy(&network_length, header, sizeof(network_length));
-        const uint32_t body_length = ntohl(network_length);
-        const uint8_t  kind        = header[kKeepAliveFrameLengthSize];
-        if (! spliceframereaderFrameActive(&ls->input))
-        {
-            if (body_length < kKeepAliveFrameTypeSize || body_length > kKeepAliveMaxFrameBodyLength)
-            {
-                LOGW("KeepAliveClient: closing connection: invalid frame body length "
-                     "(body_bytes=%u, minimum_bytes=%u, protocol_limit_bytes=%u)",
-                     body_length,
-                     (unsigned) kKeepAliveFrameTypeSize,
-                     (unsigned) kKeepAliveMaxFrameBodyLength);
-                tunnelFailLine(t, l);
-                return;
-            }
-            spliceframereaderBeginFrame(&ls->input, body_length - kKeepAliveFrameTypeSize);
-        }
-        const uint32_t bytes    = spliceframereaderFrameAvailable(&ls->input);
-        const bool     finished = bytes == spliceframereaderFrameRemaining(&ls->input);
-        if (bytes == 0 && ! finished)
-            break;
-        if (kind == kKeepAliveFrameKindNormal && bytes != 0)
-        {
-            sbuf_t *body = spliceframereaderTakeChunk(&ls->input, bytes);
+        if (kind == kKeepAliveFrameKindNormal)
             tunnelPrevDownstreamPayload(t, l, body);
-        }
-        else
+        else if (kind == kKeepAliveFrameKindPing)
+            keepaliveclientSendControlFrame(t, l, kKeepAliveFrameKindPong);
+        else if (ts->sensitive_mode && ls->awaiting_pong && ! keepaliveclientStopIfClosing(ls))
         {
-            spliceframereaderDiscardChunk(&ls->input, bytes);
-            if (! finished)
-                continue;
-            if (kind == kKeepAliveFrameKindPing)
-                keepaliveclientSendControlFrame(t, l, kKeepAliveFrameKindPong);
-            else if (kind == kKeepAliveFrameKindPong && body_length == kKeepAliveFrameTypeSize && ts->sensitive_mode &&
-                     ls->awaiting_pong && ! keepaliveclientStopIfClosing(ls))
-            {
-                /* The final Pong bytes can wait in the worker FIFO while
-                 * another due line refreshes the loop's monotonic clock. */
-                if (! keepaliveclientCheckPongDeadline(t, l, tunnelPayloadTimeMS(t, l)))
-                    return;
-                keepaliveclientRemoveIdleItem(&ls->pong_deadline_item);
-                ls->awaiting_pong    = false;
-                ls->pong_deadline_ms = 0;
-            }
+            /* The final Pong bytes can wait in the worker FIFO while
+             * another due line refreshes the loop's monotonic clock. */
+            if (! keepaliveclientCheckPongDeadline(t, l, tunnelPayloadTimeMS(t, l)))
+                return;
+            keepaliveclientRemoveIdleItem(&ls->pong_deadline_item);
+            ls->awaiting_pong    = false;
+            ls->pong_deadline_ms = 0;
         }
-    }
-    /* Draining leaves an incomplete validated frame; retained capacity still needs a bound. */
-    assert(spliceframereaderLength(&ls->input) < kKeepAliveMaxPayloadChunkSize + kKeepAliveFramePrefixSize);
-    if (! spliceframereaderEndDrain(&ls->input))
-    {
-        LOGW("KeepAliveClient: closing connection: incomplete frame storage charge exceeded "
-             "(retained_charge_bytes=%zu, limit_charge_bytes=%u)",
-             spliceframereaderCharge(&ls->input),
-             (unsigned) kKeepAliveReadChargeLimit);
-        tunnelFailLine(t, l);
     }
 }
 

@@ -104,8 +104,18 @@ bool httpserverForwardUpstreamPayload(tunnel_t *t, line_t *l, httpserver_lstate_
            (ls->next_finished || httpserverUpstreamTargetLine(ls, l) == target);
 }
 
-bool httpserverTransportQueuePendingDown(line_t *l, httpserver_lstate_t *ls, sbuf_t *payload)
+/* A second service reply can enter while the download waits for
+ * header feedback. The service can then retire before either reply is
+ * encoded. Reserve both the later reply and its ordering on this wire. */
+static bool queueDownloadReply(line_t *l, httpserver_lstate_t *ls, sbuf_t *payload)
 {
+    assert(ls->split_role == kHttpServerSplitRoleDownload);
+    if (! ls->pending_down.budget)
+    {
+        bufferbudgetInit(&ls->pending_down_budget,
+                         (buffer_budget_cost_t) {kHttpServerPendingBytes, kHttpServerPendingCharge});
+        bufferqueueAttachBudget(&ls->pending_down, &ls->pending_down_budget);
+    }
     if (bufferqueueTryPushBack(&ls->pending_down, &payload))
         return true;
     const buffer_budget_cost_t usage           = bufferbudgetGetUsage(&ls->pending_down_budget);
@@ -309,9 +319,7 @@ bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_
             lineReuseBuffer(l, payload);
             return true;
         }
-        if ((ls->runtime_proto == kHttpServerRuntimeUpgradedRaw &&
-             sbufGetQueueCharge(payload) > kHttpServerUpgradeQueueChargeLimit) ||
-            ! sendResponseHeaders(t, l, ls))
+        if (! sendResponseHeaders(t, l, ls))
         {
             lineReuseBuffer(l, payload);
             return false;
@@ -321,7 +329,7 @@ bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_
     assert(ls->split_role == kHttpServerSplitRoleDownload);
     if (ls->response_body != NULL || bufferqueueGetEntryCount(&ls->pending_down) != 0)
     {
-        if (payload != NULL && ! httpserverTransportQueuePendingDown(l, ls, payload))
+        if (payload != NULL && ! queueDownloadReply(l, ls, payload))
             return false;
         payload = NULL;
     }
@@ -341,7 +349,7 @@ void httpserverTransportCloseBothDirections(tunnel_t *t, line_t *l, httpserver_l
 {
     if (ls->split_role != kHttpServerSplitRoleNone)
         httpserverSplitRejectInput(t, l);
-    else if (tunnelFinishIsDeferred(t, l) || (ls->service_started && ! ls->websocket_close_received))
+    else if (tunnelFinishIsDeferred(t, l) || ls->service_started)
         tunnelFailLine(t, l);
     else
         tunnelCloseFrom(t, l);

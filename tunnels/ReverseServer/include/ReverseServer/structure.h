@@ -86,7 +86,7 @@ WW_EXPORT api_result_t reverseserverTunnelApi(tunnel_t *instance, sbuf_t *messag
 
 void reverseserverTunnelUpstreamInit(tunnel_t *t, line_t *line);
 void reverseserverTunnelUpstreamFinish(tunnel_t *t, line_t *line);
-void reverseserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
+input_result_t reverseserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, input_t *input);
 
 void reverseserverTunnelDownstreamEst(tunnel_t *t, line_t *user_line);
 

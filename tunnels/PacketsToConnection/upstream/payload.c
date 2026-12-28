@@ -326,8 +326,9 @@ static void processV4(tunnel_t *t, line_t *l, sbuf_t *buf)
     ptcSubmitPacketToStack(buf, &route_ctx->netif);
 }
 
-void ptcTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t ptcTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     assert(currentThreadOwnsWorker(lineGetWID(l)));
     assert(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l));
     ptc_tstate_t *state                = tunnelGetState(t);
@@ -336,13 +337,13 @@ void ptcTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (UNLIKELY(atomicLoadRelaxed(&state->stopping)))
     {
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
 
     if (UNLIKELY(sbufGetLength(buf) < 1))
     {
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
 
     const uint8_t version = (sbufGetRawPtr(buf))[0] >> 4U;
@@ -357,7 +358,7 @@ void ptcTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             lineReuseBuffer(l, buf);
             if (UNLIKELY(aligned == NULL))
             {
-                return;
+                return kInputReady;
             }
             buf = aligned;
         }
@@ -366,7 +367,7 @@ void ptcTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                 recalculate_checksum, sbufGetMutablePtr(buf), sbufGetLength(buf))))
         {
             lineReuseBuffer(l, buf);
-            return;
+            return kInputReady;
         }
 
         if (UNLIKELY((GET_BE16(sbufGetRawPtr(buf) + 6) & (IP_MF | IP_OFFMASK)) != 0))
@@ -375,7 +376,7 @@ void ptcTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                 LOGW("PacketsToConnection: dropping unsupported IPv4 fragments; enable reassembly at packet "
                      "ingress or reassemble before this node (further drops counted silently)");
             lineReuseBuffer(l, buf);
-            return;
+            return kInputReady;
         }
 
         /* Packet sources only choose receive placement. Establish the current
@@ -387,16 +388,17 @@ void ptcTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             if (UNLIKELY(epoch == 0))
             {
                 lineReuseBuffer(l, buf);
-                return;
+                return kInputReady;
             }
             packetAffinityForwardTagged(state->input_affinity, l, buf, epoch);
         }
         else
             packetAffinityForward(state->input_affinity, l, buf);
-        return;
+        return kInputReady;
     }
 
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 void ptcTunnelUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)

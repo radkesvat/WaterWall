@@ -107,7 +107,7 @@ void packetgeneratorTunnelOnStart(tunnel_t *t);
 void packetgeneratorTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void packetgeneratorTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void packetgeneratorTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void packetgeneratorTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t packetgeneratorTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void packetgeneratorTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void packetgeneratorTunnelDownstreamResume(tunnel_t *t, line_t *l);
 

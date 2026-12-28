@@ -1,16 +1,17 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
 
-void obfuscatorserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t obfuscatorserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     obfuscatorserver_tstate_t *ts     = tunnelGetState(t);
     const bool                 packet = tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l);
     if (ts->tls_record_header && ! packet)
     {
-        obfuscatorserverEncodeStream(t, l, buf);
-        return;
+        obfuscatorserverEncodeStream(t, l, input);
+        return kInputReady;
     }
 
+    sbuf_t *buf = inputTake(input);
     obfuscatorApplyXor(buf, ts->skip, ts->xor_key);
     if (ts->tls_record_header)
     {
@@ -22,11 +23,12 @@ void obfuscatorserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
                  "(packet_bytes=%u, protocol_body_limit_bytes=%u)",
                  packet_bytes,
                  (unsigned) UINT16_MAX);
-            return;
+            return kInputReady;
         }
     }
 
     if (packet)
         sbufSetRecalculateChecksum(buf, true);
     tunnelPrevDownstreamPayload(t, l, buf);
+    return kInputReady;
 }

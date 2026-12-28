@@ -65,26 +65,40 @@ static void settleIntro(void *context, bool delivered)
     halfduplexclientReleasePair(pair);
 }
 
-static void pump(void *userdata);
+static input_result_t pump(halfduplexclient_pair_t *pair, input_t *input);
+
+static bool fitsUpload(const input_t *input)
+{
+    return inputLength(input) <= kTunnelPayloadHandoffBytes && inputCharge(input) <= 2U * kTunnelPayloadHandoffBytes;
+}
 
 // Inline application input and its scoped decisions already have admission.
 // A transport or loop wake can arrive with Finish parked on the application.
 static void resumePump(void *userdata)
 {
     halfduplexclient_pair_t *pair = userdata;
-    if (! pair->main || tunnelDispatchAdmitCallback(pair->main, pair->tunnel))
-        pump(pair);
+    if (! pair->main)
+    {
+        discard pump(pair, NULL);
+        return;
+    }
+    if (! tunnelDispatchAdmitCallback(pair->main, pair->tunnel))
+        return;
+    if (tunnelInputAwaitingResume(pair->tunnel, pair->main, true))
+        tunnelResumeInput(pair->tunnel, pair->main, true);
+    else if (! halfduplexclientTransportPaused(pair))
+        tunnelReleaseUpstreamInput(pair->tunnel, pair->main);
 }
 
 // A retained upload must observe feedback from each earlier handoff,
 // including the final one before source release or transport close.
-static void pump(void *userdata)
+static input_result_t pump(halfduplexclient_pair_t *pair, input_t *input)
 {
-    halfduplexclient_pair_t *pair = userdata;
     tunnel_t                *t    = pair->tunnel;
     // The pair is registered until EndPair, which cancels this wake.
     // Replies on each member and all sibling events wait for our return.
     const bool closing   = pair->main == NULL;
+    assert(closing == (input == NULL));
     size_t     bytes     = 0;
     unsigned   remaining = 64;
     for (;;)
@@ -97,7 +111,7 @@ static void pump(void *userdata)
         if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes)
         {
             halfduplexclientSchedulePump(pair);
-            return;
+            return kInputBlocked;
         }
         // Both children can report pressure or immediate rejection.
         // Leave the application's blocked input out of this dependency.
@@ -108,15 +122,15 @@ static void pump(void *userdata)
         {
             const bool waiting = tunnelNotifyDelivery(t, pending, true, false);
             discard    waiting; // The pair is inventoried through worker Stop.
-            return;
+            return kInputBlocked;
         }
         // A live pair also depends on the other child's pressure.
         if (! closing && halfduplexclientTransportPaused(pair))
         {
             halfduplexclientBindPair(pair);
-            return;
+            return kInputBlocked;
         }
-        if (bufferqueueGetEntryCount(&pair->pending) == 0)
+        if (closing ? ! pair->detached_upload : ! inputHasItem(input))
         {
             if (closing && pair->upload != NULL)
             {
@@ -134,7 +148,7 @@ static void pump(void *userdata)
         // The live download intro is a single control handoff with a
         // delivery grant. A detached drain waits on its exact output.
         if ((! download || closing) && pairedWaitWritable(t, download ? pair->download : pair->upload, true))
-            return;
+            return kInputBlocked;
 
         // After the download intro is delivered, a detached upload can
         // continue even while the download endpoint is finishing that write.
@@ -142,7 +156,7 @@ static void pump(void *userdata)
         if (! tunnelCanSend(t, pair->upload, true) || (need_download && ! tunnelCanSend(t, pair->download, true)))
         {
             halfduplexclientEndPair(pair, "transport withdrew before upload submission");
-            return;
+            return kInputReady;
         }
         if (download)
         {
@@ -152,22 +166,33 @@ static void pump(void *userdata)
             bytes += kHLFDIntroSize;
             if (tunnelSubmitPayload(t, pair->download, true, makeDownloadIntro(pair), NULL, &grant) ==
                 kTunnelPayloadRefused)
-                return;
+                return kInputBlocked;
         }
         else
         {
             assert(pair->intro_phase >= kHalfDuplexDownloadIntroDelivered);
-            sbuf_t *buf = tunnelPopStreamPiece(pair->upload, &pair->pending);
+            sbuf_t *buf;
+            if (closing)
+                buf = tunnelTakeStreamPiece(pair->upload, &pair->detached_upload);
+            // A whole item needs only the intro's actual headroom. Range
+            // extraction would first restore the entire pool reservation.
+            else if (! inputLength(input) || fitsUpload(input))
+                buf = inputTake(input);
+            else
+                buf = streamTakeBytes(inputStream(input), MIN_SIZE(inputLength(input), kTunnelPayloadHandoffBytes));
+            if (! buf)
+                return kInputReady;
             if (pair->intro_phase == kHalfDuplexDownloadIntroDelivered)
                 buf = frameUploadIntro(pair, buf);
             bytes += sbufGetLength(buf);
             if (tunnelSubmitPayload(t, pair->upload, true, buf, NULL, NULL) == kTunnelPayloadRefused)
             {
                 halfduplexclientEndPair(pair, "upload delivery refused");
-                return;
+                return kInputReady;
             }
         }
     }
+    return kInputReady;
 }
 
 static bool waitingForTransport(halfduplexclient_pair_t *pair)
@@ -193,39 +218,25 @@ void halfduplexclientSchedulePump(halfduplexclient_pair_t *pair)
         discard wloopDefer(getCurrentWorkerLoop(), &pair->wake, resumePump, pair);
 }
 
-void halfduplexclientTunnelUpstreamPayload(tunnel_t *t, line_t *main, sbuf_t *buf)
+input_result_t halfduplexclientTunnelUpstreamPayload(tunnel_t *t, line_t *main, input_t *input)
 {
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, main);
-    if (pair->ending || pair->upload == NULL)
+    if (pair->ending || ! pair->upload)
     {
-        lineReuseBuffer(main, buf);
-        return;
+        if (inputHasItem(input))
+            inputDrop(input);
+        return kInputReady;
     }
-    if (pair->intro_phase != kHalfDuplexBothIntrosPrepared || tunnelInputReleasing(t, main, true) ||
-        halfduplexclientTransportPaused(pair))
+    if (inputIsRetry(input) || pair->intro_phase != kHalfDuplexBothIntrosPrepared ||
+        tunnelInputReleasing(t, main, true) || halfduplexclientTransportPaused(pair) || ! fitsUpload(input))
     {
-        if (UNLIKELY(! bufferqueueTryPushBack(&pair->pending, &buf)))
-        {
-            LOGW("HalfDuplexClient: closing pair: pending upstream refused "
-                 "(pending_bytes=%zu, incoming_bytes=%zu, byte_limit=%u, pending_charge_bytes=%zu, "
-                 "incoming_charge_bytes=%zu, charge_limit_bytes=%u)",
-                 bufferqueueGetLength(&pair->pending),
-                 sbufGetLength(buf),
-                 (unsigned) kHalfDuplexClientMaxPendingBytes,
-                 bufferqueueGetCharge(&pair->pending),
-                 sbufGetQueueCharge(buf),
-                 (unsigned) kHalfDuplexClientMaxPendingCharge);
-            lineReuseBuffer(main, buf);
-            halfduplexclientEndPair(pair, "pending upload rejected");
-            return;
-        }
-        tunnelHoldUpstreamInput(t, main);
-        // Never pop even a small first body until the download side has
-        // accepted the introduction and reported any immediate rejection.
-        if (! waitingForTransport(pair) && ! wloopDeferPending(&pair->wake))
-            pump(pair);
-        return;
+        // The entire first body, even an empty one, stays in WW until
+        // actual download delivery and both transports' feedback.
+        if (waitingForTransport(pair) || wloopDeferPending(&pair->wake))
+            return kInputBlocked;
+        return pump(pair, input);
     }
-    if (tunnelSubmitPayload(t, pair->upload, true, buf, NULL, NULL) == kTunnelPayloadRefused)
+    if (tunnelSubmitPayload(t, pair->upload, true, inputTake(input), NULL, NULL) == kTunnelPayloadRefused)
         halfduplexclientEndPair(pair, "upload delivery refused");
+    return kInputReady;
 }

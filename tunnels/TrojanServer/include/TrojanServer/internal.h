@@ -16,14 +16,13 @@ void trojanserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void trojanserverLinestateDestroy(trojanserver_lstate_t *ls);
 void trojanserverTunnelstateDestroy(trojanserver_tstate_t *ts);
 
-/* False ends the current operation, including a completed TCP handoff. */
-bool trojanserverPump(tunnel_t *t, line_t *l);
+input_result_t trojanserverDrainUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, stream_input_t *stream,
+                                    bool finishing);
+void           trojanserverFinishUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls);
 
 void trojanserverOnNextEstablished(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls);
 void                     trojanserverFallbackTask(tunnel_t *t, line_t *l);
-bool trojanserverSendFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, sbuf_t *buf);
-fallback_replay_result_e trojanserverDrainFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls,
-                                                          bool *dispatched);
+void                     trojanserverSendFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls);
 
 bool trojanserverIsUdp(const trojanserver_lstate_t *ls);
 
@@ -34,14 +33,12 @@ trojanserver_auth_result_t trojanserverAuthenticateHash(tunnel_t *t, line_t *l,
                                                         user_handle_t *user_handle_out);
 
 void    trojanserverRecordLineUser(line_t *l, trojanserver_lstate_t *ls, const user_handle_t *user_handle);
-void    trojanserverResetHeader(trojanserver_lstate_t *ls);
-bool    trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls);
-bool    trojanserverDecodeUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, bool *consumed);
-bool    trojanserverScheduleInput(trojanserver_lstate_t *client);
-bool    trojanserverStartFallback(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls);
+bool    trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, input_t *input);
+void    trojanserverScheduleInput(trojanserver_lstate_t *client);
+bool    trojanserverStartFallback(tunnel_t *t, line_t *l);
 void    trojanserverDetachBackend(tunnel_t *t, trojanserver_lstate_t *remote);
 void    trojanserverCloseUdpRemoteLines(tunnel_t *t, trojanserver_lstate_t *client, bool orderly);
 line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, trojanserver_lstate_t *client,
-                                             const socks_address_t *target);
+                                             const socks_address_t *target, hash_t hash);
 void    trojanserverDeliverDatagram(tunnel_t *t, line_t *l, trojanserver_lstate_t *remote, sbuf_t *buf);
 void    trojanserverReconcileSource(tunnel_t *t, trojanserver_lstate_t *client);

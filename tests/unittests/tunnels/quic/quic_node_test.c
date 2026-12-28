@@ -75,10 +75,11 @@ static void fixtureEst(tunnel_t *t, line_t *l)
     estEst(t, l);
 }
 
-static void fixturePayload(tunnel_t *t, line_t *l, sbuf_t *buffer)
+static input_result_t fixturePayload(tunnel_t *t, line_t *l, input_t *input)
 {
     requireCallbackSide(t, l);
-    estPayload(t, l, buffer);
+    estPayload(t, l, input);
+    return kInputReady;
 }
 
 static bool applicationHeld(est_fixture_t *f)
@@ -109,8 +110,9 @@ static void fixtureFatal(void)
     abortProgramNow(1);
 }
 
-static void discardWire(tunnel_t *t, line_t *l, sbuf_t *buffer)
+static input_result_t discardWire(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buffer = inputTake(input);
     requireCallbackSide(t, l);
     est_fixture_t *f        = estContext(t);
     bool           upstream = t == f->next;
@@ -126,6 +128,7 @@ static void discardWire(tunnel_t *t, line_t *l, sbuf_t *buffer)
             f->on_down = NULL;
         inject(f, l);
     }
+    return kInputReady;
 }
 
 enum
@@ -1069,8 +1072,9 @@ static bool applicationFinished(est_fixture_t *f)
     return fixtureIsClient(f) ? previous_finished : next_finished;
 }
 
-static void peerWire(tunnel_t *t, line_t *l, sbuf_t *buffer)
+static input_result_t peerWire(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buffer = inputTake(input);
     requireCallbackSide(t, l);
     est_fixture_t *f = estContext(t);
     bufferqueuePushBack(&peer.wire, buffer);
@@ -1094,6 +1098,7 @@ static void peerWire(tunnel_t *t, line_t *l, sbuf_t *buffer)
             requestCarrierClose(f);
         }
     }
+    return kInputReady;
 }
 
 static void initializePeer(est_fixture_t *f, bool client)
@@ -2289,8 +2294,9 @@ static void testPausedCarrierResumeAbortReentry(void)
     }
 }
 
-static void replyThenFinish(tunnel_t *t, line_t *l, sbuf_t *buffer)
+static input_result_t replyThenFinish(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buffer = inputTake(input);
     requireCallbackSide(t, l);
     est_fixture_t *f = estContext(t);
     twfRequire(sbufGetLength(buffer) == 1 && *(const uint8_t *) sbufGetRawPtr(buffer) == 'R',
@@ -2298,6 +2304,7 @@ static void replyThenFinish(tunnel_t *t, line_t *l, sbuf_t *buffer)
     lineReuseBuffer(l, buffer);
     sendApplication(f, "final");
     finishApplication(f);
+    return kInputReady;
 }
 
 static void testNestedFinalReply(void)
@@ -2333,9 +2340,16 @@ static void testFinishBeforeReadiness(void)
     setupPeer(&f, true);
     twfRequire(! ww_quic_engine_ready(peer.engine), "pre-readiness fixture already completed handshake");
     sendApplication(&f, "queued");
+    quic_context_t *context = quicGetContext(f.node, carrierLine(&f));
+    twfRequire(lineInputCost(applicationLine(&f), true).charge == 0 && quicApplicationEntries(context) == 1 &&
+                   bufferbudgetGetUsage(&context->application_budget).bytes == 6,
+               "pre-readiness write did not transfer from WW to the QUIC send budget");
     finishApplication(&f);
     twfRequire(! lineIsAlive(applicationLine(&f)) && lineIsAlive(carrierLine(&f)),
                "pre-readiness Finish did not separate application retirement from carrier drain");
+    context = quicGetContext(f.node, carrierLine(&f));
+    twfRequire(context->application_line == NULL && bufferbudgetGetUsage(&context->application_budget).bytes == 6,
+               "retiring the application released an accepted send before QUIC was ready");
     waitForRetirement(&f);
     twfRequire(peer.length == 6 && memoryCompare(peer.bytes, "queued", 6) == 0 && peer.peer_fin,
                "pre-readiness Finish discarded previously accepted application bytes");

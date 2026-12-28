@@ -1,10 +1,61 @@
 #include "line.h"
 #include "line_task_internal.h"
+#include "node_layer_solver.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_route_internal.h"
 
 #include "loggers/internal_logger.h"
 #include "wloop_internal.h"
 #include "worker_messages_internal.h"
+
+/* Only consecutive undecided edges belong to this choice. Stop at the
+ * previous exact selection, particularly at a framing conversion. */
+static void resolveFlexibleEdges(line_t *line, tunnel_t *receiver, uint8_t choice)
+{
+    while (receiver != line->creator)
+    {
+        uint8_t *edge = &line->slot_storage[line->slot_count + receiver->chain_index];
+        if (*edge != kAddressContextTransportBoth)
+            break;
+        *edge    = choice;
+        receiver = lineNeighbor(line, receiver, false);
+    }
+}
+
+void lineCaptureInputTransport(line_t *line, tunnel_t *receiver)
+{
+    const uint8_t offer = addresscontextGetTransportOffer(lineGetDestinationAddressContext(line));
+    line->slot_storage[line->slot_count + receiver->chain_index] = offer;
+    if (offer != kAddressContextTransportBoth)
+        return;
+
+    /* A fixed input side is already unambiguous. For example, an
+     * UdpOverTcpServer can publish UDP inside its own TCP Init. */
+    const unsigned kinds = nodeLayerDeclaredL4Kinds(receiver->node, kTunnelLayerSidePrev);
+    if (kinds == (kNodeLayer4Stream & kNodeLayer4QualifierMask))
+        resolveFlexibleEdges(line, receiver, kAddressContextTransportTcp);
+    else if (kinds == (kNodeLayer4Datagram & kNodeLayer4QualifierMask))
+        resolveFlexibleEdges(line, receiver, kAddressContextTransportUdp);
+}
+
+void lineResolveInputTransport(tunnel_t *self, line_t *line, uint8_t transport)
+{
+    assert(! line->is_packet_line && lineIsOnCurrentWorker(line) && lineTunnelIsAttached(line, self));
+    assert(transport == kAddressContextTransportTcp || transport == kAddressContextTransportUdp);
+    assert(lineInputTransport(line, self, true) == transport ||
+           lineInputTransport(line, self, true) == kAddressContextTransportBoth);
+    resolveFlexibleEdges(line, self, transport);
+}
+
+uint8_t lineSelectInputTransport(tunnel_t *self, line_t *line, uint8_t allowed)
+{
+    assert(! line->is_packet_line && lineIsOnCurrentWorker(line) && lineTunnelIsAttached(line, self));
+    const uint8_t offer  = addresscontextGetTransportOffer(lineGetDestinationAddressContext(line));
+    const uint8_t choice = addresscontextChooseTransport(lineInputTransport(line, self, true) & offer, allowed);
+    if (choice != 0)
+        resolveFlexibleEdges(line, self, choice);
+    return choice;
+}
 
 static void lineFreeCredentialString(char **value, bool secret)
 {
@@ -243,7 +294,7 @@ void lineUnref(line_t *l)
      * Pool zero is therefore stable allocator metadata even when the line's
      * routing owner differs. It also avoids indexing by pseudo/invalid TLS. */
     generic_pool_t *const provenance_pool = l->pools[0];
-    // Phase bytes survive retirement. Every optional dispatch pointer and protocol byte must be clear.
+    // Phase bytes survive retirement. Transport, dispatch pointers and protocol storage must be clear.
     debugAssertZeroBuf(l->slot_storage + l->slot_count,
                        genericpoolGetItemSize(provenance_pool) - offsetof(line_t, slot_storage) - l->slot_count);
 

@@ -154,7 +154,7 @@ All fields below are positive finite integers. Startup rejects inconsistent geom
 | `max_response_envelope` | 1048576 | Encoded response JSON envelope bytes. |
 | `max_input_bytes` | 2097152 | Hard input-byte limit per line, including queued requests and incomplete input. |
 | `max_line_memory` | 8388608 | Retained allocation charge per line. |
-| `max_input_fragments` | 256 | Input fragment/FIFO entries per line. |
+| `max_input_fragments` | 256 | Delivered fragments awaiting parsing on one line. |
 | `max_queued_requests` | 8 | Waiting complete requests, in addition to one active request. |
 | `max_sessions` | 256 | Live sessions per instance. |
 | `max_jobs` | 64 | Admitted unfinished jobs per instance. |
@@ -183,14 +183,16 @@ These maxima cannot be selected independently. With `R = max_request_envelope`, 
 - `max_memory >= max_line_memory + J`.
 - `max_line_memory <= max_unauthenticated_memory <= max_memory - J`.
 
-A length header records the declared envelope size without allocating its body.
-Frame storage grows geometrically for received bytes; reservations cover both old
-and new capacities during copying. Parsing separately accounts for the assembled
-frame, JSON tree and decoded body, alongside input carriers, output and detached
-jobs. Teardown releases actual allocated capacity.
+A length header records the declared size without allocating the body.
+WaterWall holds received bytes in the line's input stream. The gateway
+also counts that storage against its session and shared memory limits.
+When gathering a fragmented request, it reserves room for any overlapping
+allocations before copying. The JSON tree, decoded body, output and detached
+jobs have their own reservations.
 
-Byte-pressure watermarks exclude only the header and body bytes already copied
-into the current incomplete frame: `input_bytes - (header_size + frame_used)`.
+Byte-pressure watermarks exclude the header and body prefix already gathered
+for the current incomplete frame. A fragment leaves the raw count when the
+parser has processed the whole fragment, even if the body needs more bytes.
 Those bytes still count toward the hard input limit. Queued complete requests,
 raw backlog and fragment/entry limits continue to exert pressure. Bounded parser
 continuations release the input hold when only incomplete input remains, so a permitted

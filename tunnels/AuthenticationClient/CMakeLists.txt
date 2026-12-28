@@ -5,7 +5,6 @@ add_library(AuthenticationClient STATIC
                     instance/node.c
                     instance/start.c
                     instance/stop.c
-                    common/line_state.c
                     common/wire.c
                     common/pending.c
                     common/control_line.c

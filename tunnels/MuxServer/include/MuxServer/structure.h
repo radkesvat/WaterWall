@@ -105,11 +105,11 @@ void muxserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
 void muxserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void muxserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void muxserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void muxserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t muxserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void muxserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void muxserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void muxserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t muxserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void muxserverLinestateInitialize(tunnel_t *t, muxserver_lstate_t *ls, line_t *l, bool is_child,
                                   mux_cid_t connection_id);

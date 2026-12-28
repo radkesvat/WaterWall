@@ -16,7 +16,7 @@ bool socks5clientApplyTargetContext(tunnel_t *t, line_t *l);
 void socks5clientSendGreeting(tunnel_t *t, line_t *l, socks5client_lstate_t *ls);
 void socks5clientSendAuthRequest(tunnel_t *t, line_t *l, socks5client_lstate_t *ls);
 bool socks5clientSendCommand(tunnel_t *t, line_t *l, socks5client_lstate_t *ls);
-void socks5clientDrainHandshakeInput(tunnel_t *t, line_t *l, socks5client_lstate_t *ls);
+void socks5clientDrainHandshakeInput(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, input_t *input);
 void socks5clientStartUdpAssociation(tunnel_t *t, line_t *l, socks5client_lstate_t *ls);
 void socks5clientForwardUdpApplicationPayload(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, sbuf_t *buf);
 bool socks5clientHandleUdpRelayPayload(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, sbuf_t *buf);

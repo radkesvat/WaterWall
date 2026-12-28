@@ -94,13 +94,13 @@ void usercontrollerTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void usercontrollerTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void usercontrollerTunnelUpstreamEst(tunnel_t *t, line_t *l);
 void usercontrollerTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void usercontrollerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t usercontrollerTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void usercontrollerTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void usercontrollerTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void usercontrollerTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void usercontrollerTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void usercontrollerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t usercontrollerTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void usercontrollerTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void usercontrollerTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
@@ -116,7 +116,8 @@ void        usercontrollerBindBandwidth(tunnel_t *t);
 void usercontrollerBandwidthInitialize(tunnel_t *t, line_t *l);
 void usercontrollerBandwidthDestroy(usercontroller_lstate_t *ls);
 void usercontrollerBandwidthQuiesce(usercontroller_lstate_t *ls);
-void usercontrollerBandwidthSubmit(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream);
+input_result_t usercontrollerReceive(tunnel_t *t, line_t *l, input_t *input, bool upstream);
+void           usercontrollerSubmitRecord(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream);
 void usercontrollerBandwidthSetExternalPause(tunnel_t *t, line_t *l, bool upstream, bool paused);
 void usercontrollerSweepTimerCallback(wtimer_t *timer);
 void        usercontrollerPostRecheck(tunnel_t *t, uint64_t id);

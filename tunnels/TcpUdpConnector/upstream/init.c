@@ -10,5 +10,6 @@ void tcpudpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
         return;
     }
 
+    lineResolveInputTransport(t, l, addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)));
     tunnelSelectUpstreamInit(t, l, entry);
 }

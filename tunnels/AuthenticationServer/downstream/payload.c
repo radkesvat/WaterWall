@@ -2,10 +2,12 @@
 
 #include "loggers/network_logger.h"
 
-void authenticationserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t authenticationserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     discard t;
-    lineReuseBuffer(l, buf);
+    discard l;
+    inputDrop(input);
     LOGF("AuthenticationServer: DownstreamPayload is disabled");
     abortProgramNow(1);
+    return kInputReady;
 }

@@ -56,13 +56,14 @@ static void gateInit(tunnel_t *t, line_t *l)
 
 static bool handoff_after_open;
 
-static void gatePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t gatePayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t       *buf   = inputTake(input);
     gate_state_t *state = lineGetState(l, t);
     if (state->gate.opened)
     {
         tunnelNextUpstreamPayload(t, l, buf);
-        return;
+        return kInputReady;
     }
     if (sbufGetLength(buf) == 0)
     {
@@ -72,6 +73,7 @@ static void gatePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     nextinitgateOpen(&state->gate, t, l, buf);
     if (handoff_after_open)
         tunnelMakeTransparent(t, l);
+    return kInputReady;
 }
 
 static void signalGate(est_fixture_t *f, bool paused)
@@ -253,8 +255,9 @@ static void enqueueLarge(est_fixture_t *f, line_t *l)
                "large or empty input failed to queue behind the gate");
 }
 
-static void largeSink(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t largeSink(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t      *buf       = inputTake(input);
     const size_t lengths[] = {1, kLargePayload, 0, kLargePayload, 0};
     twfRequire(received < ARRAY_SIZE(lengths) && sbufGetLength(buf) == lengths[received],
                "nested startup delivery changed order");
@@ -262,6 +265,7 @@ static void largeSink(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
     if (received == 3)
         enqueueLarge(estContext(t), l);
+    return kInputReady;
 }
 
 static void testAdmissionOwnership(void)

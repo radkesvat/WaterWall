@@ -146,7 +146,7 @@ void ptcCloseLineTask(tunnel_t *t, line_t *l)
         return;
     }
     if (ptcEnsureNextInit(t, l, ls))
-        wwLwipBridgePeerFinished(&ls->receive_credit, t, l, true, ptcWriteRetryTask);
+        wwLwipBridgePeerFinished(&ls->receive_credit, t, l, true, ptcRetryWriter);
     ptcNextGateLeave(t);
 }
 
@@ -160,6 +160,7 @@ void ptcResumeUpstreamTask(tunnel_t *t, line_t *l)
         ptcCloseLineForStop(t, l);
         return;
     }
+    tunnelSetInputDrainable(t, l, false, false);
     tunnelReleaseDownstreamInput(t, l);
     ptcNextGateLeave(t);
 }

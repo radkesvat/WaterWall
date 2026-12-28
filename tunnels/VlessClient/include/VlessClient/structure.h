@@ -23,11 +23,7 @@ typedef enum vlessclient_line_kind_e
 
 enum
 {
-    kVlessClientInitialPadding      = kVlessMaxRequestLen + kVlessUdpHeaderLen,
-    kVlessClientMaxOrderBytes       = 2 * 1024 * 1024,
-    kVlessClientMaxInputCharge      = 8 * 1024 * 1024,
-    kVlessClientMaxTcpWireBytes     = kVlessClientMaxOrderBytes + kVlessMaxResponseLen,
-    kVlessClientMaxUdpBufferedBytes = kVlessClientMaxOrderBytes + kVlessMaxUdpFrame
+    kVlessClientInitialPadding = kVlessMaxRequestLen + kVlessUdpHeaderLen,
 };
 
 typedef struct vlessclient_tstate_s
@@ -68,16 +64,6 @@ typedef struct vlessclient_lstate_s
     /* Transport context and the independent first-payload deadline. */
     tunnel_t              *tunnel;
     first_payload_window_t first_payload;
-    wloop_deferred_t       input_wake; // Resume a coalesced wire batch after queued datagrams.
-
-    /* Keep an incomplete frame or a coalesced wire suffix in order.
-     * Enforce retained charge before returning to an outer parser, yielding
-     * to queued deliveries or waiting for more bytes. */
-    buffer_reader_t reader;
-
-    /* Response metadata on direct/carrier lines, then UDP metadata on carriers.
-     * The reader includes this cache in its retained logical-byte accounting. */
-    uint8_t header[kVlessMaxResponseLen];
 } vlessclient_lstate_t;
 
 enum

@@ -111,24 +111,25 @@ static tlsclient_handshake_result_t advanceHandshake(tunnel_t *t, line_t *l, tls
     }
 }
 
-tlsclient_handshake_result_t tlsclientConsumeHandshake(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, sbuf_t *buf)
+tlsclient_handshake_result_t tlsclientConsumeHandshake(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, input_t *input)
 {
     const tlsclient_tstate_t *ts = tunnelGetState(t);
     if (! ts->handshake_takeover_enabled)
     {
-        if (! tlsclientFeedCiphertext(ls, buf))
+        if (! tlsclientFeedCiphertext(ls, inputTake(input)))
             return kTlsClientHandshakeFailed;
         return advanceHandshake(t, l, ls);
     }
 
     /* Give BoringSSL one complete record at a time so that any coalesced
      * post-handshake bytes stay in the stream until the owner takes them. */
-    bufferstreamPush(&ls->takeover_stream, buf);
+    stream_input_t *stream = inputStream(input);
+    streamDiscardEmpty(stream);
     while (true)
     {
         sbuf_t *record  = NULL;
         bool    invalid = false;
-        if (! tlsclientTakeoverTryReadRecord(ls, &record, &invalid))
+        if (! tlsclientTakeoverTryReadRecord(stream, &record, &invalid))
         {
             if (! invalid)
                 return kTlsClientHandshakeNeedInput;

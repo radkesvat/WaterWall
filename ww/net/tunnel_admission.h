@@ -75,17 +75,24 @@ void tunnelWakePayload(tunnel_t *self, line_t *line, bool upstream);
 /* Pure readiness check for a shared writer's output on its owner worker.
  * The owner checks tunnelCanSend again before acting to enforce expiry. */
 bool tunnelOutputOpen(tunnel_t *self, line_t *line, bool upstream);
-/* Cancel queued input only where the protocol permits discarding whole
- * items or that return path is obsolete. Required stream loss uses Abort. */
+/* Cancel queued and delivered input when the protocol permits discarding
+ * whole items or that return path is obsolete. A borrowed view stays valid
+ * until return. Cancel separate writer retries when their work ends.
+ * Required stream loss uses Abort. */
 void tunnelDiscardInput(tunnel_t *self, line_t *line, bool upstream);
 
-/* Owner-worker accounting. Transfer only queued Payload in this direction,
- * including its event record. WW controls always use
+/* Owner-worker accounting. Transfer all data in this direction, including
+ * delivered input, reservations and queued event records. WW controls always use
  * the shared line reserve. NULL restores the default Payload binding.
  * The ceiling is inclusive,
  * zero means zero, and external budgets must outlive the binding. */
 WW_MUST_USE bool     lineTryRebindBudget(tunnel_t *self, line_t *line, bool upstream, buffer_budget_t *destination,
                                          size_t ceiling);
+buffer_budget_cost_t lineInputCost(const line_t *line, bool upstream);
+/* Undelivered work plus retained writers with an independent wake. Use this
+ * for pressure thresholds. A hard limit always applies to lineInputCost(). */
+buffer_budget_cost_t lineDrainableCost(const line_t *line, bool upstream);
+/* Undelivered work only. A partial input prefix cannot hold up its producer. */
 buffer_budget_cost_t lineQueuedCost(const line_t *line, bool upstream);
 size_t               lineQueuedPayloadCount(const line_t *line, bool upstream);
 bool                 linePayloadParked(const line_t *line, bool upstream);
@@ -125,6 +132,6 @@ static inline bool tunnelPayloadBatchShouldYield(const line_t *line, bool upstre
     return tunnelPayloadShouldYield(line, upstream) || lineQueuedPayloadCount(line, upstream) >= max_pending;
 }
 
-/* Cached monotonic arrival time of queued input, including same-direction
- * inline relays. Direct input uses the current owner loop's cached time. */
+/* Cached monotonic loop time at submission of the current delivery,
+ * including same-direction inline relays. Use inputTimeUS for per-item timing. */
 uint64_t tunnelPayloadTimeMS(tunnel_t *self, line_t *line);

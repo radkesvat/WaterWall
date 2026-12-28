@@ -13,12 +13,9 @@ void vmessclientSendIdleHeader(vmessclient_lstate_t *ls);
 void vmessclientProgress(tunnel_t *t, line_t *line);
 void vmessclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 bool vmessclientCommitRequest(vmessclient_lstate_t *ls, uint8_t *out, size_t capacity, size_t *written);
-void vmessclientTransmit(tunnel_t *t, line_t *l, sbuf_t *buf);
-void vmessclientReceive(tunnel_t *t, line_t *l);
-
-/* Consumes buf on every path. On refusal the association is already closed. */
-bool vmessclientAdmitInput(vmessclient_lstate_t *ls, sbuf_t **buf, buffer_budget_reservation_t *transmit);
-
+bool           vmessclientTransmit(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t vmessclientReceive(tunnel_t *t, line_t *l, input_t *input);
+void           vmessclientFinishInput(tunnel_t *t, line_t *l);
 bool        vmessclientRegisterApi(tunnel_t *t);
 const char *vmessclientReasonName(vmessclient_reason_t reason);
 void        vmessclientRecordReason(tunnel_t *t, vmessclient_reason_t reason, bool udp);

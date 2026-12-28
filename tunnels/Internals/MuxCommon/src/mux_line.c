@@ -31,7 +31,6 @@ void muxInitLine(mux_line_t *ls, const mux_limits_t *limits, mux_memory_budget_t
     }
     state->memory_charge = muxMemoryInitParent(
         budget, credit ? &state->packed_budget : &state->receive->budget, limits->parent_buffer_limit, credit);
-    state->read_stream   = splicestreamCreate(lineGetBufferPool(ls->l), kMuxFrameLength);
     state->output.owner    = ls->t;
     state->output.carrier  = ls->l;
     state->output.upstream = muxToCarrierUpstream(ls);
@@ -57,7 +56,6 @@ void muxInitCredit(mux_line_t *parent, mux_credit_worker_t *worker, mux_memory_b
         .worker           = worker,
         .output           = &state->output,
         .memory_budget    = budget->limit ? budget : NULL,
-        .stream           = state->read_stream,
         .pressure         = &state->pressure,
         .orientation      = role->orientation,
         .slots            = limits->max_children,
@@ -116,7 +114,6 @@ void muxDestroyLine(mux_line_t *ls, mux_memory_budget_t *budget)
         muxReactiveUnlinkOutput(&state->output);
         muxParentOutputDestroy(&state->output);
         mux_child_map_t_drop(&state->child_map);
-        splicestreamDestroy(state->read_stream);
         muxMemoryRelease(budget, state->memory_charge);
         memoryFree(state);
     }

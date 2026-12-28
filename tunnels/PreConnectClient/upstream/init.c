@@ -38,6 +38,7 @@ void preconnectclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
         else if (lineCanStartWork(spare->carrier, t) && ! tunnelDispatchHasRunnableEntries(spare->carrier) &&
                  ! tunnelPayloadPending(spare->carrier, false) && ! tunnelPayloadPending(spare->carrier, true))
         {
+            lineResolveInputTransport(t, l, kAddressContextTransportTcp);
             addresscontextSetTransportOffer(dest, kAddressContextTransportTcp);
             preconnectclientTake(spare, l);
             return;

@@ -10,10 +10,6 @@ halfduplexclient_pair_t *halfduplexclientCreatePair(tunnel_t *t, line_t *main)
     if (pair->next != NULL)
         pair->next->link = &pair->next;
     *pair->link = pair;
-    bufferqueueInitEmpty(&pair->pending);
-    bufferbudgetInit(&pair->budget,
-                     (buffer_budget_cost_t) {kHalfDuplexClientMaxPendingBytes, kHalfDuplexClientMaxPendingCharge});
-    bufferqueueAttachBudget(&pair->pending, &pair->budget);
     halfduplexclientSetPair(t, main, pair);
     return pair;
 }
@@ -52,6 +48,9 @@ void halfduplexclientReleasePair(halfduplexclient_pair_t *pair)
 
 void halfduplexclientDiscardUpload(halfduplexclient_pair_t *pair)
 {
-    bufferqueueDestroy(&pair->pending);
-    bufferbudgetAssertEmpty(&pair->budget);
+    if (pair->detached_upload)
+    {
+        bufferpoolReuseBuffer(pair->detached_pool, pair->detached_upload);
+        pair->detached_upload = NULL;
+    }
 }

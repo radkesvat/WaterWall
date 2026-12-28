@@ -190,7 +190,9 @@ uses `destination-domain` and `target`.
   (default 600 seconds). The initial timeout (default 60 seconds) covers the
   wait for the first bytes.
 - Input submitted during branch `Init` or replay waits in this line's queue
-  until SniffRouter finishes submitting the initial batch.
+  until SniffRouter finishes submitting the initial batch. The line's shared
+  input budget covers the incomplete stream prefix and any gathering.
+  Replay sends up to 1 MiB at a time.
 
 - SniffRouter selects a transport during `Init`, preferring TCP when the line
   offers both. The selected branch sees the exact protocol in `Init`. For UDP,

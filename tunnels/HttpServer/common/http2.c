@@ -4,11 +4,6 @@
 #include "http_base64.h"
 #include "loggers/network_logger.h"
 
-enum
-{
-    kHttpServerNghttp2RecvChunkBytes = 16U * 1024U
-};
-
 static int httpserverOnHeaderCallback(nghttp2_session *session, const nghttp2_frame *frame, const uint8_t *name,
                                       size_t namelen, const uint8_t *value, size_t valuelen, uint8_t flags,
                                       void *userdata);
@@ -345,33 +340,14 @@ static int httpserverOnDataChunkRecvCallback(nghttp2_session *session, uint8_t f
         LOGD("HttpServer: received HTTP/2 DATA stream_id=%d payload_len=%zu flags=0x%02x", stream_id, len, flags);
     }
 
-    buffer_pool_t *pool      = lineGetBufferPool(ls->line);
-    uint32_t       max_chunk = bufferpoolGetLargeBufferSize(pool);
-    if (max_chunk == 0)
-    {
-        return NGHTTP2_ERR_CALLBACK_FAILURE;
-    }
-
-    uint32_t       rem = (uint32_t) len;
-    const uint8_t *ptr = data;
-    while (rem > 0)
-    {
-        uint32_t chunk = min(rem, max_chunk);
-        sbuf_t  *buf   = httpDataBuffer(pool, chunk);
-        sbufSetLength(buf, chunk);
-        sbufWriteLarge(buf, ptr, chunk);
-        if (ts->websocket_enabled)
-        {
-            bufferstreamPush(&ls->in_stream, buf);
-        }
-        else
-        {
-            contextqueuePush(&ls->events_up, contextCreatePayload(ls->line, buf));
-        }
-        ptr += chunk;
-        rem -= chunk;
-    }
-
+    /* The library lends DATA only inside this callback. Drain the decoded
+     * batch outside nghttp2 before feeding any more wire bytes. */
+    buffer_pool_t *pool = lineGetBufferPool(ls->line);
+    if (ts->websocket_enabled)
+        return httpReceiveWebSocketPush(&ls->receive, pool, data, len) ? 0 : NGHTTP2_ERR_CALLBACK_FAILURE;
+    sbuf_t *buf = httpDataBuffer(pool, len);
+    sbufAppendBytesInPlace(buf, data, len);
+    contextqueuePush(&ls->events_up, contextCreatePayload(ls->line, buf));
     return 0;
 }
 
@@ -719,48 +695,7 @@ static bool httpserverTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpse
     return true;
 }
 
-bool httpserverTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *buf)
+bool httpserverTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, stream_input_t *wire)
 {
-    buffer_pool_t *pool = lineGetBufferPool(l);
-    uint32_t       len  = sbufGetLength(buf);
-    const uint8_t *ptr  = sbufGetRawPtr(buf);
-
-    while (len > 0)
-    {
-        size_t        feed_len = min((size_t) len, (size_t) kHttpServerNghttp2RecvChunkBytes);
-        nghttp2_ssize ret      = nghttp2_session_mem_recv2(ls->session, ptr, feed_len);
-        if (ret < 0)
-        {
-            LOGE("HttpServer: nghttp2_session_mem_recv2 failed (%zd)", ret);
-            bufferpoolReuseBuffer(pool, buf);
-            return false;
-        }
-
-        if (ret == 0)
-        {
-            LOGE("HttpServer: nghttp2_session_mem_recv2 consumed 0 bytes");
-            bufferpoolReuseBuffer(pool, buf);
-            return false;
-        }
-
-        if ((size_t) ret > feed_len)
-        {
-            LOGE("HttpServer: nghttp2_session_mem_recv2 consumed beyond feed size (%zd > %zu)", ret, feed_len);
-            bufferpoolReuseBuffer(pool, buf);
-            return false;
-        }
-
-        ptr += (size_t) ret;
-        len -= (uint32_t) ret;
-        /* Drain only after nghttp2 returns. Success preserves the carrier and
-         * its session across the drain's neighbor callbacks. */
-        if (! httpserverTransportDrainHttp2Received(t, l, ls))
-        {
-            bufferpoolReuseBuffer(pool, buf);
-            return false;
-        }
-    }
-
-    bufferpoolReuseBuffer(pool, buf);
-    return true;
+    return httpReceiveHttp2(&ls->receive, wire, ls->session) && httpserverTransportDrainHttp2Received(t, l, ls);
 }

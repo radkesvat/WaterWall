@@ -76,6 +76,16 @@ static void releaseBackend(tunnel_t *t, line_t *line, line_cleanup_reason_t reas
         // The retiring service can no longer accept the wire's final input.
         tunnelFailLine(t, wire);
     }
+    else if (! tcp && tunnelFinishIsDeferred(t, wire))
+    {
+        vmessserver_lstate_t *client = lineGetState(wire, t);
+        if (client->waiting_for_remote == line)
+        {
+            client->waiting_for_remote = NULL;
+            if (tunnelDispatchHasTime(wire) && ! tunnelRequestTurn(t, wire, true, true))
+                tunnelFailLine(t, wire);
+        }
+    }
     else if (lineCanStartWork(wire, t))
     {
         vmessserver_lstate_t *client = lineGetState(wire, t);
@@ -87,7 +97,10 @@ static void releaseBackend(tunnel_t *t, line_t *line, line_cleanup_reason_t reas
         else if (tcp || wake_reader || (backend_was_paused && ! client->paused_backends))
         {
             if (tcp)
+            {
+                tunnelDiscardInput(t, wire, true);
                 tunnelCloseSide(t, wire, true);
+            }
             if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(wire))) && ! tunnelRequestTurn(t, wire, false, tcp))
                 tunnelFailLine(t, wire);
         }

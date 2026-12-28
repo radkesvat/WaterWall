@@ -1,6 +1,7 @@
 #include "ConnectionStripeServer/structure.h"
 
-void connectionstripeserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+input_result_t connectionstripeserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, input_t *input)
 {
-    connectionstripeTransportPayload(t, line, buf);
+    connectionstripeTransportPayload(t, line, input);
+    return kInputReady;
 }

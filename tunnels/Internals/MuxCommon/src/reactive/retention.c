@@ -54,14 +54,16 @@ static bool updateBinding(void *userdata, size_t charge, bool parked)
               muxQueueChargeWouldReachLimit(used, charge, limits->detached_buffer_limit)) ||
              charge > SIZE_MAX - used))
         {
-            binding->refused = true;
+            // WW can probe additional space for an optional replacement.
+            // On refusal the old storage and any blocked quota remain live.
+            // A refused parking transition still needs cancellation to
+            // release storage without trying to acquire the quota again.
+            if (charge == old)
+                binding->refused = true;
             return false;
         }
         if (charge > old && ! muxMemoryAcquire(group->memory, charge - old))
-        {
-            binding->refused = true;
             return false;
-        }
         if (charge < old)
             muxMemoryRelease(group->memory, old - charge);
         binding->blocked       = parked;
@@ -198,7 +200,7 @@ bool muxReactiveBind(mux_line_t *parent, mux_line_t *child)
     binding->line                  = child->l;
     binding->child                 = child;
     binding->upstream              = upstream;
-    binding->charge                = lineQueuedCost(child->l, upstream).charge;
+    binding->charge                = lineInputCost(child->l, upstream).charge;
     binding->next                  = group->head;
     if (group->head)
         group->head->prev = binding;
@@ -300,8 +302,6 @@ void muxReactiveDetachParent(mux_line_t *parent)
         muxLeaveConnection(child);
     }
     state->receive = NULL;
-    splicestreamDestroy(state->read_stream);
-    state->read_stream = NULL;
     const size_t held  = muxMemoryDetachQueues(group->memory, &state->memory_charge, &group->budget);
     if (group->memory->limit)
     {
@@ -323,7 +323,7 @@ void muxReactiveDetachParent(mux_line_t *parent)
     group->detached = true;
     for (mux_receive_binding_t *binding = group->head; binding; binding = binding->next)
     {
-        assert(binding->charge == lineQueuedCost(binding->line, binding->upstream).charge);
+        assert(binding->charge == lineInputCost(binding->line, binding->upstream).charge);
         ++worker->detached_count;
         // A refusal leaves this direction charged to the old budget.
         // Its independent record survives until WW cancels the last byte.

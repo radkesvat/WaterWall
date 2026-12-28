@@ -44,6 +44,8 @@ foreach(mux_side Client Server)
       "-Wl,--wrap=getHRTimeUs"
       "-Wl,--wrap=sbufConcat"
       "-Wl,--wrap=sbufSpliceReadToBuffer"
+      "-Wl,--wrap=sbufSpliceGatherPrefix"
+      "-Wl,--wrap=sbufMoveRangeTo"
       "-Wl,--wrap=sbufReadRangeToMemory"
       "-Wl,--wrap=sbufSpliceMaterializeToBuffer"
     )

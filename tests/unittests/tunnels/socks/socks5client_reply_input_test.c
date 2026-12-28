@@ -114,8 +114,9 @@ static void readResume(tunnel_t *t, line_t *l)
     discard l;
     ++read_resumes;
 }
-static void down(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t down(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     discard t;
     ++body_depth;
     if (body_depth > max_body_depth)
@@ -128,7 +129,7 @@ static void down(tunnel_t *t, line_t *l, sbuf_t *b)
         expected_down = NULL;
     }
     if (ordinary_down)
-        twfRequire(! sbufIsSplice(b), "parsed payload was not materialized");
+        twfRequire(! sbufIsSplice(b), "UDP reply was not materialized");
     sbufReadRangeToMemory(b, downstream + down_length, (uint32_t) n);
     down_length += n;
     lineReuseBuffer(l, b);
@@ -163,9 +164,11 @@ static void down(tunnel_t *t, line_t *l, sbuf_t *b)
         }
     }
     --body_depth;
+    return kInputReady;
 }
-static void up(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t up(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     discard t;
     ++request_depth;
     if (request_depth > max_request_depth)
@@ -215,6 +218,7 @@ static void up(tunnel_t *t, line_t *l, sbuf_t *b)
             deliver("R", 1);
     }
     --request_depth;
+    return kInputReady;
 }
 static void nextInit(tunnel_t *t, line_t *l)
 {
@@ -416,7 +420,7 @@ static void largeBody(unsigned mode)
     deliver(wire + split, sizeof(wire) - split);
     twfRequire(lineIsAlive(application) && down_length == 8192 &&
                    memoryEqual(downstream, wire + sizeof(command_reply), 8192),
-               "complete reply body hit incomplete-handshake limit");
+               "coalesced reply body did not follow its header");
     requireTcpTransparent();
     teardown();
 }
@@ -441,8 +445,9 @@ static void nestedBodies(void)
 }
 static unsigned nested_entries;
 static size_t   nested_bytes;
-static void     fillBacklog(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t fillBacklog(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t *b = inputTake(incoming);
     discard t;
     twfRequire(sbufGetLength(b) == 1 && *sbufGetRawPtr(b) == 'A', "reply tail did not arrive first");
     lineReuseBuffer(l, b);
@@ -465,6 +470,7 @@ static void     fillBacklog(tunnel_t *t, line_t *l, sbuf_t *b)
     twfRequire(lineCanStartWork(application, client) && down_length == 0 &&
                    lineRunnableEventCount(control) == nested_entries + empty_entries + 1,
                "reply input was refused or ran before the tail callback returned");
+    return kInputReady;
 }
 static void queuedReplies(void)
 {
@@ -755,7 +761,6 @@ static void spliceHandshake(void)
             memoryCopy(wire + offset, command_reply, sizeof(command_reply));
             offset += sizeof(command_reply);
             memset(wire + offset, 'A', 4097);
-            ordinary_down = true;
             if (fragmented)
             {
                 deliver(wire, 5);
@@ -769,7 +774,6 @@ static void spliceHandshake(void)
                        "splice handshake changed reply tail or retained application body");
             requireTcpTransparent();
 
-            ordinary_down = false;
             expected_up   = spliceBytes("direct-up", 9, 2);
             tunnelUpstreamPayload(client, application, expected_up);
             expected_down = spliceBytes("answer", 6, 3);
@@ -851,7 +855,7 @@ static void spliceUdp(void)
     tail[sizeof(command_reply)] = 'A';
     deliverSplice(tail, sizeof(tail), 3);
     twfRequire(lineIsAlive(application) && relay != NULL && down_length == 0 &&
-                   bufferstreamIsEmpty(&((socks5client_lstate_t *) lineGetState(control, client))->in_stream),
+                   ! tunnelInputHasItem(client, control, false),
                "UDP control splice tail was not discarded");
     twfRequire(tunnelIsEnabledForLine(client, application) && tunnelIsEnabledForLine(client, control) &&
                    tunnelIsEnabledForLine(client, relay),
@@ -938,6 +942,17 @@ int main(int argc, char **argv)
         requireTcpTransparent();
         teardown();
     }
+    twfSetCase("incomplete command reply survives empty TCP input and fails at EOF");
+    setup(false, false);
+    negotiate();
+    deliver(command_reply, 4);
+    deliver(command_reply, 0);
+    twfRequire(tunnelInputBytes(client, control, false) == 4 && lineInputCost(control, false).bytes == 4,
+               "reply prefix escaped the line budget");
+    tunnelCloseFrom(next, control);
+    twfRequire(! lineIsAlive(application) && application->aborting && lineInputCost(application, false).charge == 0,
+               "partial reply survived Finish or leaked input");
+    teardown();
     twfSetCase("nested response backlog drains through advisory Pause in FIFO order");
     setup(false, false);
     negotiate();
@@ -970,8 +985,7 @@ int main(int argc, char **argv)
     negotiate();
     deliver(tail, sizeof(tail));
     twfRequire(lineIsAlive(application) && relay != NULL && down_length == 0, "UDP association failed");
-    socks5client_lstate_t *ls = lineGetState(control, client);
-    twfRequire(bufferstreamIsEmpty(&ls->in_stream), "UDP control retained unused TCP tail");
+    twfRequire(! tunnelInputHasItem(client, control, false), "UDP control retained unused TCP tail");
     teardown();
     puts("SOCKS5 client reply-input tests passed");
     return 0;

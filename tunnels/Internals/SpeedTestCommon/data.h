@@ -39,6 +39,67 @@ static inline bool speedtestVerifyPattern(const uint8_t *ptr, uint32_t len, uint
     return true;
 }
 
+/* A validated TCP DATA header commits a body even when none of it has
+ * arrived yet. Keep only the measurement and verification state. The
+ * sender and receiver use independent cursors on a bidirectional test. */
+typedef struct speedtest_receive_s
+{
+    uint64_t sequence;
+    uint64_t timestamp_us;
+    uint32_t payload_len;
+    uint32_t seed;
+    uint32_t offset;
+    bool     warmup;
+    bool     mismatch;
+} speedtest_receive_t;
+
+enum
+{
+    kSpeedTestVerifyChunk = 64U * 1024U
+};
+
+/* False means wait for another delivery or stop after a failed peek.
+ * The caller counts a frame only on true, then clears the receive state. */
+static inline bool speedtestReadData(speedtest_receive_t *data, stream_input_t *stream, bool verify)
+{
+    while (data->offset < data->payload_len)
+    {
+        size_t length = min(streamAvailable(stream), (size_t) (data->payload_len - data->offset));
+        if (length == 0)
+            return false;
+        if (verify)
+        {
+            length               = min(length, (size_t) kSpeedTestVerifyChunk);
+            const uint8_t *bytes = streamPeek(stream, length);
+            if (bytes == NULL)
+                return false;
+            if (! speedtestVerifyPattern(bytes, (uint32_t) length, data->seed + data->offset))
+                data->mismatch = true;
+        }
+        streamConsume(stream, length);
+        data->offset += (uint32_t) length;
+    }
+    return true;
+}
+
+/* The validated HELLO or REPORT body fits the caller's fixed buffer.
+ * Publish consumption before handling a control that can send or close. */
+static inline bool speedtestReadControl(stream_input_t *stream, size_t header, size_t length, uint8_t *body)
+{
+    const size_t total = header + length;
+    if (streamAvailable(stream) < total)
+        return false;
+    if (length != 0)
+    {
+        const uint8_t *bytes = streamPeek(stream, total);
+        if (bytes == NULL)
+            return false;
+        memoryCopy(body, bytes + header, length);
+    }
+    streamConsume(stream, total);
+    return true;
+}
+
 /* The task, its pacing timer and protocol feedback share one reservation.
  * While WW owns the retry, a competing ACK can revisit the producer but
  * cannot replace its wake. Check again on entry before allocating a piece. */

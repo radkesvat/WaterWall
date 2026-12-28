@@ -1,7 +1,5 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
-#include "tunnel_stream.h"
 
 /* Shared bounded storage and HTTP framing for both Payload callbacks. */
 
@@ -35,91 +33,24 @@ void hpsRetainTrailer(hps_session_t *s, hps_direction_t d, const hps_header_t *h
     s->directions[d].trailer   = owner;
 }
 
+/* The configured working window spans both parsers and both generated
+ * headers. WW owns the rest of each delivery until the window advances. */
 size_t hpsPendingBytes(hps_session_t *s)
 {
     size_t n = 0;
     for (unsigned i = 0; i < 2; ++i)
     {
         const hps_direction_state_t *dir = &s->directions[i];
-        if (dir->input)
-            n += sbufGetLength(dir->input);
+        n += dir->scanned;
         if (dir->output)
             n += sbufGetLength(dir->output);
     }
     return n;
 }
 
-static uint64_t bufferCharge(const sbuf_t *buffer)
+static size_t window(hps_session_t *s, hps_direction_t d)
 {
-    return buffer ? (uint64_t) sbufGetTotalCapacity(buffer) + sizeof(sbuf_t) + kSbufAllocationAlignment : 0;
-}
-
-static bool remainderAllocationFits(hps_session_t *s, const sbuf_t *buffer)
-{
-    buffer_pool_t *pool          = lineGetBufferPool(s->line);
-    const uint64_t payload_bound = max((uint64_t) bufferpoolGetSmallBufferSize(pool), 2 * kHpsDeliveryHeadroomBytes);
-    const uint16_t padding       = max(bufferpoolGetMediumBufferPadding(pool),
-                                 max(bufferpoolGetSmallBufferPadding(pool), bufferpoolGetLargeBufferPadding(pool)));
-    size_t         capacity;
-    return sbufTryComputeCapacity(payload_bound, padding, &capacity) &&
-           bufferCharge(buffer) <= (uint64_t) capacity + sizeof(sbuf_t) + kSbufAllocationAlignment;
-}
-
-/* Four coalesced working buffers bound entries independently of TCP fragmentation. */
-static bool allocationFits(hps_session_t *s, const sbuf_t *replace, const sbuf_t *candidate)
-{
-    uint64_t charge = bufferCharge(candidate);
-    for (unsigned i = 0; i < 2; ++i)
-    {
-        const hps_direction_state_t *dir       = &s->directions[i];
-        const sbuf_t                *buffers[] = {dir->input, dir->output};
-        for (unsigned j = 0; j < 2; ++j)
-            if (buffers[j] && buffers[j] != replace)
-                charge += bufferCharge(buffers[j]);
-    }
-    return charge <= (uint64_t) hpsSettings(s)->max_pending * 4;
-}
-
-static sbuf_t *hpsMakeBuffer(hps_session_t *s, size_t n)
-{
-    /* Callers admit at most 1 MiB of working data plus 2 MiB of delivery headroom. */
-    assert(n <= (size_t) hpsSettings(s)->max_pending + kHpsDeliveryHeadroomBytes);
-    buffer_pool_t *pool = lineGetBufferPool(s->line);
-    return bufferpoolGetBestFit(pool, n, bufferpoolGetLargeBufferPadding(pool));
-}
-
-bool hpsAppendInput(hps_session_t *s, hps_direction_t direction, const unsigned char *data, size_t n)
-{
-    hps_direction_state_t *dir = &s->directions[direction];
-    if (n > hpsSettings(s)->max_pending - hpsPendingBytes(s))
-        return false;
-    sbuf_t *old    = dir->input;
-    size_t  length = old ? sbufGetLength(old) : 0;
-    if (! old || sbufGetWritableCapacity(old) < length + n)
-    {
-        sbuf_t *b = hpsMakeBuffer(s, MIN_SIZE(hpsSettings(s)->max_pending, MAX_SIZE(4096, (length + n) * 2)));
-        if (! allocationFits(s, old, b))
-        {
-            lineReuseBuffer(s->line, b);
-            return false;
-        }
-        if (length)
-            sbufAppendBytesInPlace(b, sbufGetRawPtr(old), length);
-        hpsDiscardBuffer(s, &dir->input);
-        dir->input = old = b;
-    }
-    sbufAppendBytesInPlace(old, data, n);
-    return true;
-}
-
-static void hpsConsumeInput(hps_session_t *s, hps_direction_t d, size_t n)
-{
-    hps_direction_state_t *dir = &s->directions[d];
-    sbuf_t                *b   = dir->input;
-    if (n == sbufGetLength(b))
-        hpsDiscardBuffer(s, &dir->input);
-    else
-        sbufShiftRight(b, n);
+    return hpsSettings(s)->max_pending - hpsPendingBytes(s) + s->directions[d].scanned;
 }
 
 bool hpsQueueOutput(hps_session_t *s, hps_direction_t d, const char *data, size_t n)
@@ -128,65 +59,40 @@ bool hpsQueueOutput(hps_session_t *s, hps_direction_t d, const char *data, size_
     assert(! dir->output);
     if (n > hpsSettings(s)->max_pending - hpsPendingBytes(s))
         return false;
-    sbuf_t *b = hpsMakeBuffer(s, n);
-    if (! allocationFits(s, NULL, b))
-    {
-        lineReuseBuffer(s->line, b);
-        return false;
-    }
-    memoryCopy(sbufGetMutablePtr(b), data, n);
-    sbufSetLength(b, n);
-    dir->output = b;
+    buffer_pool_t *pool = lineGetBufferPool(s->line);
+    dir->output         = bufferpoolGetBestFit(pool, n, bufferpoolGetLargeBufferPadding(pool));
+    sbufAppendBytesInPlace(dir->output, data, n);
     return true;
 }
 
-/* The body or raw tunnel tail stays in the input buffer. */
+/* Return a mutable parser copy, preserving the original in WW through
+ * route selection. A short header must not hold its own producer. */
 int hpsReadHeader(hps_session_t *s, hps_direction_t d, char **block)
 {
     hps_direction_state_t *dir = &s->directions[d];
-    sbuf_t                *b   = dir->input;
-    if (! b)
+    if (! tunnelInputHasItem(s->t, s->line, d == kHpsUpstream))
         return 0;
     if (! dir->header_at)
         dir->header_at = hpsNowMs(s);
-    size_t               len = sbufGetLength(b), n = 0;
-    const unsigned char *p = sbufGetRawPtr(b);
-    for (size_t i = 0; i + 3 < len; ++i)
-        if (! memoryCompare(p + i, "\r\n\r\n", 4))
-        {
-            n = i + 4;
-            break;
-        }
-    if ((! n && len >= hpsSettings(s)->max_header) || n > hpsSettings(s)->max_header)
+    const size_t    max_header = hpsSettings(s)->max_header;
+    const size_t    limit      = min(window(s, d), max_header);
+    stream_input_t *stream     = inputStream(tunnelInput(s->t, s->line, d == kHpsUpstream));
+    int             n          = hpStreamHeader(stream, &dir->scanned, limit, block);
+    if (n == kHpStreamFailed)
     {
-        LOGW("HttpProxyServer: refusing %s header: max-header-bytes exceeded "
-             "(observed_header_bytes=%zu, max_header_bytes=%u, header_complete=%s)",
-             d == kHpsUpstream ? "request" : "response",
-             n ? n : len,
-             hpsSettings(s)->max_header,
-             boolToTrueFalse(n != 0));
-        return -431;
-    }
-    size_t line = 0;
-    while (line < len && p[line] != '\r' && p[line] != '\n')
-        ++line;
-    if (line > kHpsRequestLineLimit)
-    {
-        LOGW("HttpProxyServer: refusing %s header: first-line protocol size limit exceeded "
-             "(first_line_bytes=%zu, protocol_limit_bytes=%u)",
-             d == kHpsUpstream ? "request" : "response",
-             line,
-             (unsigned) kHpsRequestLineLimit);
-        return -414;
-    }
-    if (! n)
+        s->phase = kHpsAbort;
         return 0;
-    *block = memoryAllocate(n + 1);
-    memoryCopy(*block, p, n);
-    (*block)[n] = 0;
-    hpsConsumeInput(s, d, n);
-    dir->header_at = 0;
-    return (int) n;
+    }
+    if (n == -431 && limit < max_header)
+        return -503;
+    if (n < 0)
+        LOGW("HttpProxyServer: refusing %s header (status=%d, max_header_bytes=%zu)",
+             d == kHpsUpstream ? "request" : "response",
+             -n,
+             max_header);
+    if (n)
+        dir->header_at = 0;
+    return n;
 }
 
 bool hpsRewriteHeaderOutput(hps_session_t *s, const hps_header_t *h, hps_direction_t d)
@@ -201,144 +107,75 @@ bool hpsRewriteHeaderOutput(hps_session_t *s, const hps_header_t *h, hps_directi
 
 hps_step_t hpsProcessBody(hps_session_t *s, hps_direction_t d)
 {
+    const bool             up  = d == kHpsUpstream;
     hps_direction_state_t *dir = &s->directions[d];
-    hps_body_t            *b   = &dir->body;
-    if (b->kind == kHpsBodyDone)
+    if (dir->body.kind == kHpsBodyDone)
         return kHpsStepDone;
-    if (dir->output)
-        return kHpsStepBlocked;
-    if (! dir->input)
+    if (! tunnelInputHasItem(s->t, s->line, up))
         return kHpsStepNeedInput;
-    if (! hpsCanWrite(s, d))
-        return kHpsStepBlocked;
+
+    /* Stage the parser state separately until the write can proceed. In
+     * particular, a split chunk line needs another read even under pressure. */
+    stream_input_t *stream = inputStream(tunnelInput(s->t, s->line, up));
+    hps_body_t      body   = dir->body;
+    const size_t    room   = min(window(s, d), (size_t) kTunnelPayloadHandoffBytes);
+    assert(body.kind != kHpsBodyChunked || dir->trailer != NULL);
     size_t used;
-    bool   emit;
-    assert(b->kind != kHpsBodyChunked || dir->trailer != NULL);
-    int result = hpsBodyStep(b,
-                             sbufGetRawPtr(dir->input),
-                             sbufGetLength(dir->input),
-                             d == kHpsDownstream && s->http10,
-                             dir->trailer ? &dir->trailer->context : NULL,
-                             &used,
-                             &emit);
-    if (result < 0)
+    bool      emit;
+    const int result = hpStreamBodyStep(
+        stream, room, &body, ! up && s->http10, dir->trailer ? &dir->trailer->context : NULL, &used, &emit);
+    if (result == kHpStreamFailed)
     {
-        hpsFail(s, d == kHpsUpstream ? 400 : 502);
+        s->phase = kHpsAbort;
+        return kHpsStepBlocked;
+    }
+    if (result == kHpBodyInvalid || (! result && streamAvailable(stream) >= room))
+    {
+        hpsFail(s, result == kHpBodyInvalid ? (up ? 400 : 502) : 503);
         return kHpsStepProgress;
     }
     if (! result)
+    {
+        dir->scanned = streamAvailable(stream);
         return kHpsStepNeedInput;
-    if (b->kind == kHpsBodyDone)
-        hpsClearHeader(s, d);
+    }
+
+    dir->scanned = 0;
+    if (emit && ! hpsCanWrite(s, d))
+        return kHpsStepBlocked;
     sbuf_t *out = NULL;
     if (emit)
     {
-        out = hpsMakeBuffer(s, used);
-        memoryCopy(sbufGetMutablePtr(out), sbufGetRawPtr(dir->input), used);
-        sbufSetLength(out, used);
+        out = streamTakeBytes(stream, used);
+        if (! out)
+        {
+            s->phase = kHpsAbort;
+            return kHpsStepBlocked;
+        }
     }
-    hpsConsumeInput(s, d, used);
+    else
+        streamConsume(stream, used);
+    dir->body = body;
+    if (body.kind == kHpsBodyDone)
+        hpsClearHeader(s, d);
     s->progress_at = hpsNowMs(s);
     if (out)
         hpsDeliverPayload(s, d, out);
     return kHpsStepProgress;
 }
 
-/* Each input owns at most one remainder. A gate leaves later callbacks
- * in the dispatcher until this slot is free. */
-static void acceptPayload(hps_session_t *s, hps_direction_t d, sbuf_t *buf)
+input_result_t hpsReceive(hps_session_t *s, hps_direction_t d, input_t *input)
 {
-    line_t                *l         = s->line;
-    hps_direction_state_t *dir = &s->directions[d];
-    const uint64_t         allowance = kHpsDeliveryHeadroomBytes;
-    const uint64_t         length    = sbufGetLength(buf);
-    if (! length || (d == kHpsUpstream && s->upload_stopped) || s->phase == kHpsError || s->phase == kHpsClosed ||
-        s->phase == kHpsAbort || tunnelFinishIsDeferred(s->t, l))
+    if (hpsSettings(s)->workers[lineGetWID(s->line)].quiescing || (d == kHpsUpstream && s->upload_stopped) ||
+        s->phase == kHpsError || s->phase == kHpsClosed || s->phase == kHpsAbort ||
+        tunnelFinishIsDeferred(s->t, s->line))
     {
-        lineReuseBuffer(l, buf);
-        return;
+        while (inputHasItem(input))
+            inputDrop(input);
+        return kInputReady;
     }
-    if (length > allowance + hpsSettings(s)->max_pending)
-    {
-        LOGW("HttpProxyServer: refusing %s delivery: pending data plus delivery headroom exceeded "
-             "(incoming_bytes=%" PRIu64 ", max_pending_bytes=%u, delivery_headroom_bytes=%" PRIu64 ")",
-             d == kHpsUpstream ? "request" : "response",
-             length,
-             hpsSettings(s)->max_pending,
-             allowance);
-        lineReuseBuffer(l, buf);
-        hpsFail(s, 503);
-        return;
-    }
-
-    assert(! dir->deferred && ! dir->incoming);
-    /* A ready relay transfers the original buffer, including a splice
-     * wrapper. WW orders this handoff behind earlier output at the peer. */
-    if ((s->phase == kHpsRelay || s->phase == kHpsFallback) && ! dir->input && ! dir->output &&
-        ! tunnelStreamNeedsSplit(buf) && hpsCanWrite(s, d))
-    {
-        hpsDeliverPayload(s, d, buf);
-        return;
-    }
-    if (sbufIsSplice(buf))
-    {
-        sbuf_t *ordinary = hpsMakeBuffer(s, (size_t) length);
-        if (! remainderAllocationFits(s, ordinary))
-        {
-            lineReuseBuffer(l, ordinary);
-            lineReuseBuffer(l, buf);
-            hpsFail(s, 503);
-            return;
-        }
-        sbufSpliceReadToBuffer(buf, ordinary, length);
-        lineReuseBuffer(l, buf);
-        buf = ordinary;
-    }
-
-    /* A delivery can exceed the remainder allowance by the available
-     * working space. Fill that space even if a newly selected branch is
-     * paused. The pump checks pressure before writing to the branch. */
-    dir->incoming = buf;
-    while (dir->incoming && sbufGetLength(dir->incoming) > allowance && s->phase != kHpsError &&
-           s->phase != kHpsClosed && s->phase != kHpsAbort)
-    {
-        size_t room = hpsSettings(s)->max_pending - hpsPendingBytes(s);
-        if ((d == kHpsUpstream ? s->phase == kHpsRequest : s->response_header) && room > 1024)
-            room -= 1024;
-        size_t n = min((size_t) sbufGetLength(dir->incoming), room);
-        if (! n || ! hpsAppendInput(s, d, sbufGetRawPtr(dir->incoming), n))
-            break;
-        sbufShiftRight(dir->incoming, n);
-        hpsPump(s);
-    }
-    buf           = dir->incoming;
-    dir->incoming = NULL;
-    if (! buf)
-        return;
-    size_t remaining = sbufGetLength(buf);
-    if (remaining > allowance)
-    {
-        lineReuseBuffer(l, buf);
-        hpsFail(s, 503);
-        return;
-    }
-    if (! remainderAllocationFits(s, buf))
-    {
-        sbuf_t *replacement = hpsMakeBuffer(s, remaining);
-        sbufMoveTo(replacement, buf, remaining);
-        lineReuseBuffer(l, buf);
-        buf = replacement;
-    }
-    dir->deferred = buf;
-}
-
-void hpsReceive(hps_session_t *s, hps_direction_t d, sbuf_t *buf)
-{
-    if (hpsSettings(s)->workers[lineGetWID(s->line)].quiescing)
-    {
-        lineReuseBuffer(s->line, buf);
-        return;
-    }
-    acceptPayload(s, d, buf);
-    hpsRun(s);
+    streamDiscardEmpty(inputStream(input));
+    if (! inputIsRetry(input) && inputHasItem(input))
+        s->progress_at = hpsNowMs(s);
+    return hpsRun(s, d);
 }

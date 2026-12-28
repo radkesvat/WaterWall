@@ -196,8 +196,9 @@ static void udpLengthMatrix(line_t *line)
     }
 }
 
-static void sourcePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t sourcePayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     CHECK(t == source && wwLwipEngineCurrent() == NULL && currentThreadOwnsWorker(lineGetWID(l)));
     unsigned    proto = protocolOf(l);
     const wid_t wid   = lineGetWID(l);
@@ -216,7 +217,7 @@ static void sourcePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         ctp_lstate_t *ls = lineGetState(l, ctp);
         CHECK(ls->flow_registered && ls->generation == udp_length_generation[wid]);
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
     CHECK(sbufGetLength(buf) == 8);
     CHECK(memcmp(sbufGetRawPtr(buf), proto == 0 ? "tcp-echo" : "udp-echo", 8) == 0);
@@ -226,6 +227,7 @@ static void sourcePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         closeClient(lineGetWID(l), proto);
     else
         udpLengthMatrix(l);
+    return kInputReady;
 }
 static void sourceFinish(tunnel_t *t, line_t *l)
 {
@@ -237,10 +239,12 @@ static void echoInit(tunnel_t *t, line_t *l)
     CHECK(wwLwipEngineCurrent() == NULL);
     tunnelPrevDownstreamEst(t, l);
 }
-static void echoPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t echoPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     CHECK(wwLwipEngineCurrent() == NULL);
     tunnelPrevDownstreamPayload(t, l, buf);
+    return kInputReady;
 }
 static void absorb(tunnel_t *t, line_t *l)
 {
@@ -254,8 +258,9 @@ static void wireInit(tunnel_t *t, line_t *l)
     CHECK(! packet_initialized[wid]);
     packet_initialized[wid] = true;
 }
-static void wireUp(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t wireUp(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     CHECK(wwLwipEngineCurrent() == NULL);
     const uint8_t *p   = sbufGetRawPtr(buf);
     ctp_flow_key_t key = {0};
@@ -274,9 +279,11 @@ static void wireUp(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (owner == 0 && hashed != owner)
         ++routed_other[key.protocol == 6 ? 0 : 1];
     tunnelNextUpstreamPayload(t, l, buf);
+    return kInputReady;
 }
-static void wireDown(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t wireDown(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     CHECK(wwLwipEngineCurrent() == NULL);
     const wid_t    wid    = lineGetWID(l);
     uint8_t       *packet = sbufGetMutablePtr(buf);
@@ -292,6 +299,7 @@ static void wireDown(tunnel_t *t, line_t *l, sbuf_t *buf)
         ++requested_returns[wid][proto];
     }
     tunnelPrevDownstreamPayload(t, l, buf);
+    return kInputReady;
 }
 static uint16_t chooseRemotePort(unsigned proto, uint16_t local)
 {

@@ -2,15 +2,16 @@
 
 #include "loggers/network_logger.h"
 
-void tlsclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t tlsclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *incoming)
 {
     tlsclient_lstate_t *ls = lineGetState(l, t);
     if (ls->takeover_phase == kTlsClientTakeoverDrain || ls->takeover_phase == kTlsClientTakeoverPassthrough)
     {
-        tunnelNextUpstreamPayload(t, l, buf);
-        return;
+        inputForward(incoming);
+        return kInputReady;
     }
 
+    sbuf_t *buf = inputTake(incoming);
     /* Dispatch starts an ordinary write only after the handshake. Finish
      * and later writes cannot interrupt this slot's synchronous BIO pump. */
     assert(ls->handshake_completed);
@@ -23,7 +24,7 @@ void tlsclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             LOGW("TlsClient: failed to encrypt application payload");
             lineReuseBuffer(l, buf);
             tunnelFailLine(t, l);
-            return;
+            return kInputReady;
         }
         sbufShiftRight(buf, n);
     }
@@ -32,4 +33,5 @@ void tlsclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (tunnelWriteUpstream(t, l) == kTunnelFlowWaiting)
         tunnelHoldUpstreamInput(t, l);
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }

@@ -51,13 +51,6 @@ typedef enum trojanserver_phase_e
     kTrojanServerPhaseUdpEstablished
 } trojanserver_phase_t;
 
-typedef enum trojanserver_branch_e
-{
-    kTrojanServerBranchNone = 0,
-    kTrojanServerBranchTrojan,
-    kTrojanServerBranchFallback
-} trojanserver_branch_t;
-
 typedef enum trojanserver_auth_result_e
 {
     kTrojanServerAuthRejected = 0,
@@ -100,30 +93,14 @@ typedef struct trojanserver_lstate_s
     line_t                  *line;
     trojanserver_line_kind_t line_kind;
     trojanserver_phase_t     phase;
-    trojanserver_branch_t    branch;
 
-    /* Independent UDP and fallback continuations can still receive input. */
-    bool pumping : 1;
     bool prev_est_sent : 1; // Est has been sent toward prev on the client line.
 
     /* WW records the received level. These bits track the receiver
      * obligations on independently closing backend lines. */
     bool next_paused : 1; // This UDP backend contributes to paused_remotes.
 
-    /* Parser and authentication flags use the same group. */
-    bool first_payload_seen : 1;
-    bool short_password : 1;
     bool credential_accepted : 1;
-    bool frame_ready : 1;
-
-    /* The reader owns initial/UDP input and accounts for the cached header.
-     * CONNECT/fallback transfer unread input to pending_up before binding the
-     * output budget or handing the queue to fallback replay. */
-    buffer_budget_t   output_budget;
-    buffer_queue_t    pending_up;
-    buffer_reader_t   reader;
-    uint8_t           header[kTrojanMaxRequestLen];
-    uint16_t          body_length;
 
     /* The client counts handoffs to all backend creators. Each backend
      * counts its own share until delivery or forced settlement. */
@@ -142,18 +119,11 @@ typedef struct trojanserver_lstate_s
     char         *auth_username;
     char         *auth_password;
 
-    /* Holds the branch startup transcript, delayed batches and any input
-     * submitted directly while the caller drives a zero-delay replay. */
     fallback_replay_t fallback;
 } trojanserver_lstate_t;
 
 enum
 {
     kTunnelStateSize = sizeof(trojanserver_tstate_t),
-    kLineStateSize   = sizeof(trojanserver_lstate_t),
-
-    kTrojanServerMaxPendingBytes   = 2 * 1024 * 1024,
-    kTrojanServerMaxFallbackCharge = 8 * 1024 * 1024,
-    kTrojanServerMaxInputCharge    = 8 * 1024 * 1024,
-    kTrojanServerMaxWireBytes      = kTrojanServerMaxPendingBytes + kTrojanMaxUdpFrame
+    kLineStateSize   = sizeof(trojanserver_lstate_t)
 };

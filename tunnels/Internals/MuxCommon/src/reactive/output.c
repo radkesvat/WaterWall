@@ -24,7 +24,7 @@ static void outputChanged(void *userdata)
     mux_parent_output_t *output = &state->output;
     // A transform after Mux can also cross high water. Stop every
     // further writer before it can commit another child grant.
-    if (! output->sources_throttled && muxOutputCharge(output) >= state->limits->parent_write_pause_threshold)
+    if (! output->sources_throttled && muxOutputBacklog(output) >= state->limits->parent_write_pause_threshold)
         muxParentOutputSetThrottled(output, true, wloopNowLoopRunTime(getWorkerLoop(lineGetWID(parent->l))));
     if (state->pressure.output)
         muxPressureOutput(&state->pressure);
@@ -104,7 +104,7 @@ void muxReactiveDrain(tunnel_t *t, line_t *carrier)
     const bool           up     = output->upstream;
     if (tunnelWrite(t, carrier, up) == kTunnelFlowProceed)
     {
-        if (muxOutputCharge(output) <= state->limits->parent_write_resume_threshold)
+        if (muxOutputBacklog(output) <= state->limits->parent_write_resume_threshold)
         {
             if (output->sources_throttled)
                 muxParentOutputSetThrottled(output, false, wloopNowLoopRunTime(getWorkerLoop(lineGetWID(carrier))));

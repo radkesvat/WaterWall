@@ -4,11 +4,6 @@
 
 #include "loggers/network_logger.h"
 
-enum
-{
-    kHttpClientNghttp2RecvChunkBytes = 16U * 1024U
-};
-
 static h2_data_result_t httpclientSubmitNextHttp2Data(httpclient_lstate_t *ls);
 
 size_t httpclientBuildHttp2Settings(const httpclient_tstate_t *ts,
@@ -260,34 +255,14 @@ static int httpclientOnDataChunkRecvCallback(nghttp2_session *session, uint8_t f
     if (ls->websocket_close_received || (ls->prev_finished && ! ts->websocket_enabled))
         return 0;
 
-    buffer_pool_t *pool      = lineGetBufferPool(ls->line);
-    uint32_t       max_chunk = bufferpoolGetLargeBufferSize(pool);
-    if (max_chunk == 0)
-    {
-        return NGHTTP2_ERR_CALLBACK_FAILURE;
-    }
-
-    uint32_t       rem = (uint32_t) len;
-    const uint8_t *ptr = data;
-    while (rem > 0)
-    {
-        uint32_t chunk = min(rem, max_chunk);
-        sbuf_t  *buf   = httpDataBuffer(pool, chunk);
-        sbufSetLength(buf, chunk);
-        sbufWriteLarge(buf, ptr, chunk);
-
-        if (ts->websocket_enabled)
-        {
-            bufferstreamPush(&ls->in_stream, buf);
-        }
-        else
-        {
-            contextqueuePush(&ls->events_down, contextCreatePayload(ls->line, buf));
-        }
-        ptr += chunk;
-        rem -= chunk;
-    }
-
+    /* The library lends DATA only inside this callback. Drain the decoded
+     * batch outside nghttp2 before feeding any more wire bytes. */
+    buffer_pool_t *pool = lineGetBufferPool(ls->line);
+    if (ts->websocket_enabled)
+        return httpReceiveWebSocketPush(&ls->receive, pool, data, len) ? 0 : NGHTTP2_ERR_CALLBACK_FAILURE;
+    sbuf_t *buf = httpDataBuffer(pool, len);
+    sbufAppendBytesInPlace(buf, data, len);
+    contextqueuePush(&ls->events_down, contextCreatePayload(ls->line, buf));
     return 0;
 }
 
@@ -609,15 +584,7 @@ bool httpclientTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpclient_ls
         return false;
     }
 
-    if (ls->h2_stream_id <= 0)
-    {
-        if (payload != NULL)
-        {
-            return httpclientQueuePendingUp(l, ls, payload);
-        }
-        return true;
-    }
-
+    assert(ls->h2_stream_id > 0);
     const size_t payload_len = (payload == NULL) ? 0 : sbufGetLength(payload);
 
     if (payload_len == 0 && payload != NULL && ! end_stream)
@@ -732,48 +699,7 @@ static bool httpclientTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpcl
     return true;
 }
 
-bool httpclientTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *buf)
+bool httpclientTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, stream_input_t *wire)
 {
-    buffer_pool_t *pool = lineGetBufferPool(l);
-    uint32_t       len  = sbufGetLength(buf);
-    const uint8_t *ptr  = sbufGetRawPtr(buf);
-
-    while (len > 0)
-    {
-        size_t        feed_len = min((size_t) len, (size_t) kHttpClientNghttp2RecvChunkBytes);
-        nghttp2_ssize ret      = nghttp2_session_mem_recv2(ls->session, ptr, feed_len);
-        if (ret < 0)
-        {
-            LOGE("HttpClient: nghttp2_session_mem_recv2 failed (%zd)", ret);
-            bufferpoolReuseBuffer(pool, buf);
-            return false;
-        }
-
-        if (ret == 0)
-        {
-            LOGE("HttpClient: nghttp2_session_mem_recv2 consumed 0 bytes");
-            bufferpoolReuseBuffer(pool, buf);
-            return false;
-        }
-
-        if ((size_t) ret > feed_len)
-        {
-            LOGE("HttpClient: nghttp2_session_mem_recv2 consumed beyond feed size (%zd > %zu)", ret, feed_len);
-            bufferpoolReuseBuffer(pool, buf);
-            return false;
-        }
-
-        ptr += (size_t) ret;
-        len -= (uint32_t) ret;
-        /* Drain decoded events outside nghttp2. Even after WebSocket Close,
-         * a later slice may contain WINDOW_UPDATE for the pending reply. */
-        if (! httpclientTransportDrainHttp2Received(t, l, ls))
-        {
-            bufferpoolReuseBuffer(pool, buf);
-            return false;
-        }
-    }
-
-    bufferpoolReuseBuffer(pool, buf);
-    return true;
+    return httpReceiveHttp2(&ls->receive, wire, ls->session) && httpclientTransportDrainHttp2Received(t, l, ls);
 }

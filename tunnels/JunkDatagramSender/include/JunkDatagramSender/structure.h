@@ -43,11 +43,11 @@ void junkdatagramsenderTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifec
 
 void junkdatagramsenderTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void junkdatagramsenderTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void junkdatagramsenderTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t junkdatagramsenderTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void junkdatagramsenderTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void junkdatagramsenderTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void junkdatagramsenderTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t junkdatagramsenderTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 bool junkdatagramsenderLoadSettings(junkdatagramsender_tstate_t *ts, const cJSON *settings);
 

@@ -148,11 +148,12 @@ static void caseTerminatorSplitAcrossPayloadsResumesAndDropsTrailingBytes(void)
     twfRequire(ls->h1_request_finished, "HttpServer did not complete the chunked request");
     twfRequire(lineIsAlive(fixture.line), "HttpServer closed a single-mode line at request body end");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "HttpServer reflected request body end into Finish");
-    twfRequire(bufferstreamGetLength(&ls->in_stream) == 0, "HttpServer retained chunk trailer bytes");
+    twfRequire(! tunnelInputHasItem(fixture.http, fixture.line, true), "HttpServer retained chunk trailer bytes");
 
     fixtureFeed(&fixture, "x");
 
-    twfRequire(bufferstreamGetLength(&ls->in_stream) == 0, "HttpServer buffered bytes after request completion");
+    twfRequire(! tunnelInputHasItem(fixture.http, fixture.line, true),
+               "HttpServer buffered bytes after request completion");
     twfRequireEqualU32(fixture.trace.next_payload, 1, "HttpServer forwarded trailing request bytes");
 
     fixtureTeardown(&fixture);
@@ -202,6 +203,25 @@ static void caseBodylessRequestStaysOpenForResponse(void)
     fixtureTeardown(&fixture);
 }
 
+/* Stop at the header boundary to inspect the untouched body in the
+ * same protected slot as the production parser. */
+static bool           header_accepted;
+static size_t         header_body_bytes;
+static input_result_t inspectHeader(tunnel_t *t, line_t *l, input_t *input)
+{
+    stream_input_t *wire = inputStream(input);
+    header_accepted      = httpserverTransportHandleHttp1RequestHeaderPhase(t, l, lineGetState(l, t));
+    header_body_bytes    = streamAvailable(wire);
+    if (header_accepted && header_body_bytes)
+    {
+        if (header_body_bytes > 1)
+            streamConsume(wire, header_body_bytes - 1);
+        const uint8_t *tail = streamPeek(wire, 1);
+        twfRequire(tail && *tail == 'b', "header parsing changed the trailing body");
+    }
+    return kInputReady;
+}
+
 static void caseHeaderLimitExcludesDeliveredBody(unsigned mode)
 {
     twfSetCase("HttpServer checks header size separately from a large delivered body");
@@ -219,16 +239,15 @@ static void caseHeaderLimitExcludesDeliveredBody(unsigned mode)
         memoryCopy(sbufGetMutablePtr(input), header, header_length);
     else if (mode == 1)
         memoryCopy((uint8_t *) sbufGetMutablePtr(input) + kHttp1MaxHeaderBytes, "\r\n\r\n", 4);
-    bufferstreamPush(&ls->in_stream, input);
-    bool accepted = httpserverTransportHandleHttp1RequestHeaderPhase(fixture.http, fixture.line, ls);
-    twfRequire(accepted == (mode == 0), "HTTP header admission used the complete delivery length");
-    if (accepted)
+    fixture.http->fnPayloadU = inspectHeader;
+    tunnelUpstreamPayload(fixture.http, fixture.line, input);
+    twfRequire(header_accepted == (mode == 0), "HTTP header admission used the complete delivery length");
+    if (header_accepted)
     {
         twfRequire(ls->h1_headers_parsed, "valid coalesced HTTP headers were not parsed");
-        twfRequire(bufferstreamGetLength(&ls->in_stream) == length - header_length,
+        twfRequire(header_body_bytes == length - header_length &&
+                       tunnelInputBytes(fixture.http, fixture.line, true) == 1,
                    "header parsing lost or consumed the following body");
-        twfRequire(bufferstreamViewByteAt(&ls->in_stream, length - header_length - 1) == 'b',
-                   "header parsing changed the trailing body");
     }
     fixtureTeardown(&fixture);
 }
@@ -290,8 +309,9 @@ static bool fixtureAcceptsRequest(httpserver_chunked_fixture_t *fixture, bool ht
     sbuf_t *input         = bufferpoolGetLargeBuffer(fixture->env.pool);
     sbufSetLength(input, (size_t) length);
     sbufWrite(input, request, (size_t) length);
-    bufferstreamPush(&ls->in_stream, input);
-    return httpserverTransportHandleHttp1RequestHeaderPhase(fixture->http, fixture->line, ls);
+    fixture->http->fnPayloadU = inspectHeader;
+    tunnelUpstreamPayload(fixture->http, fixture->line, input);
+    return header_accepted;
 }
 
 static void casePathMatching(bool http2, bool websocket, size_t length, bool match)
@@ -355,8 +375,9 @@ static sbuf_t *upgradeBuffer(line_t *line, const char *text)
     return buf;
 }
 
-static void upgradeRequestSink(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t upgradeRequestSink(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(line == upgrade_fixture->line && upgrade_fixture->trace.next_init == 1,
                "raw tail arrived before service Init or on a different line");
     twfRequire(upgrade_up_len + sbufGetLength(buf) < sizeof(upgrade_up), "raw request capture overflow");
@@ -365,10 +386,12 @@ static void upgradeRequestSink(tunnel_t *next, line_t *line, sbuf_t *buf)
     lineReuseBuffer(line, buf);
     if (upgrade_up_len == 1 && upgrade_stop == 1)
         tunnelCloseFrom(next, line);
+    return kInputReady;
 }
 
-static void upgradeResponseSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
+static input_result_t upgradeResponseSink(tunnel_t *prev, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(upgrade_down_len + sbufGetLength(buf) < sizeof(upgrade_down), "raw response capture overflow");
     memoryCopy(upgrade_down + upgrade_down_len, sbufGetRawPtr(buf), sbufGetLength(buf));
     upgrade_down_len += sbufGetLength(buf);
@@ -383,6 +406,7 @@ static void upgradeResponseSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
             tunnelHoldPressure(prev, line, false);
         }
     }
+    return kInputReady;
 }
 
 static void upgradeDuringNextInit(tunnel_t *next, line_t *line)
@@ -430,7 +454,7 @@ static void caseCustomUpgrade(unsigned stop)
         fixtureFeed(&fixture, "C");
         for (int step = -1; step <= 0; ++step)
         {
-            const size_t charge = kHttpServerUpgradeQueueChargeLimit + step * kSbufAllocationAlignment;
+            const size_t charge = (2U << 20) + step * kSbufAllocationAlignment;
             sbuf_t      *up     = httpTestChargedBuffer(charge);
             sbuf_t      *down   = httpTestChargedBuffer(charge);
             sbufSetLength(up, 1);
@@ -450,16 +474,17 @@ static void caseCustomUpgrade(unsigned stop)
                    "raw backend Finish was reflected");
     else
     {
-        sbuf_t *oversize = httpTestChargedBuffer(kHttpServerUpgradeQueueChargeLimit + kSbufAllocationAlignment);
+        sbuf_t *oversize = httpTestChargedBuffer(32U << 20);
         sbufSetLength(oversize, 1);
         sbufWrite(oversize, "x", 1);
         if (stop == 2)
             tunnelNextUpstreamPayload(fixture.prev, fixture.line, oversize);
         else
             tunnelPrevDownstreamPayload(fixture.next, fixture.line, oversize);
-        twfRequire(! lineIsAlive(fixture.line) && fixture.line->aborting && ! fixture.trace.prev_finish &&
-                       ! fixture.trace.next_finish,
-                   "lost raw bytes ended as an orderly stream");
+        twfRequire(lineIsAlive(fixture.line) &&
+                       (stop == 2 ? upgrade_up[1] == 'x' : upgrade_down[upgrade_down_len - 1] == 'x'),
+                   "raw upgrade rejected a byte on large backing storage");
+        tunnelCloseFrom(fixture.prev, fixture.line);
     }
     fixtureTeardown(&fixture);
 }
@@ -507,8 +532,9 @@ static sbuf_t *chunked_payload;
 static size_t  chunked_payload_capacity, chunked_payload_headroom;
 static bool    chunked_payload_seen, chunked_close_after_payload;
 
-static void chunkedPayloadSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
+static input_result_t chunkedPayloadSink(tunnel_t *prev, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(! chunked_payload_seen, "HTTP chunk required more than one callback");
     chunked_payload_seen = true;
     if (chunked_payload != NULL)
@@ -521,9 +547,10 @@ static void chunkedPayloadSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
                    "HTTP chunk suffix changed the expected payload cursor");
     }
     twfRequire(sbufGetRecalculateChecksum(buf), "HTTP chunk suffix lost the payload checksum request");
-    twfPrevPayload(prev, line, buf);
+    twfRecordPrevPayload(prev, line, buf);
     if (chunked_close_after_payload)
         tunnelCloseFrom(prev, line);
+    return kInputReady;
 }
 
 static void caseChunkedSuffixTailroom(size_t tailroom, bool shifted, bool separate_prefix, bool close_after_payload)
@@ -631,15 +658,17 @@ static void caseWaitingResponseLimit(bool websocket, bool overflow)
     fixtureTeardown(&fixture);
 }
 
-static void nestedResponseDuringDirectWrite(tunnel_t *prev, line_t *line, sbuf_t *buf)
+static input_result_t nestedResponseDuringDirectWrite(tunnel_t *prev, line_t *line, input_t *input)
 {
-    twfPrevPayload(prev, line, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordPrevPayload(prev, line, buf);
     const unsigned callback = twfTrace(prev)->prev_payload;
     if (callback <= 2)
     {
         /* First the response headers, then the complete chunk A. */
         tunnelDownstreamPayload(prev->next, line, pendingBuffer(line, 1, 1, callback == 1 ? 'B' : 'C'));
     }
+    return kInputReady;
 }
 
 static void caseDirectResponseReentry(void)
@@ -672,7 +701,7 @@ static struct
     uint32_t length;
 } response_order;
 
-static void checkResponseOrder(tunnel_t *prev, line_t *line, sbuf_t *buf)
+static void recordResponse(tunnel_t *prev, line_t *line, sbuf_t *buf)
 {
     const unsigned write = ++response_order.writes;
     if (write >= 2 && write <= 4)
@@ -703,6 +732,12 @@ static void checkResponseOrder(tunnel_t *prev, line_t *line, sbuf_t *buf)
                "ready response ran or was refused during an earlier handoff");
 }
 
+static input_result_t checkResponseOrder(tunnel_t *prev, line_t *line, input_t *input)
+{
+    recordResponse(prev, line, inputTake(input));
+    return kInputReady;
+}
+
 static void caseQueuedResponse(void)
 {
     for (unsigned write = 1; write <= 2; ++write)
@@ -731,18 +766,20 @@ static void caseQueuedResponse(void)
     }
 }
 
-static void checkWireResponse(tunnel_t *prev, line_t *wire, sbuf_t *buf)
+static input_result_t checkWireResponse(tunnel_t *prev, line_t *wire, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (! response_order.length)
     {
         twfRequire(sbufGetLength(buf) == 5 && memoryEqual(sbufGetRawPtr(buf), "0\r\n\r\n", 5),
                    "unexpected HTTP/1 terminal bytes");
         lineReuseBuffer(wire, buf);
-        return;
+        return kInputReady;
     }
-    checkResponseOrder(prev, wire, buf);
+    recordResponse(prev, wire, buf);
     if (response_order.length == 0)
         tunnelHoldPressure(prev, wire, false);
+    return kInputReady;
 }
 
 static void fixtureOpenWire(httpserver_chunked_fixture_t *fixture, bool websocket)
@@ -854,7 +891,8 @@ static void caseBlockedWebSocketResponse(void)
     tunnelReleaseDownstreamInput(fixture.prev, fixture.line);
     httpTestSettle(fixture.env.loop);
     twfRequire(! tunnelConsumerPaused(fixture.next, fixture.line, false), "wire release did not unblock service");
-    twfRequireEqualText(fixture.trace.seq, "p", "the wire did not deliver one frame before Resume");
+    twfRequire(fixture.trace.prev_payload == size / kTunnelPayloadHandoffBytes + 1,
+               "wire did not deliver the complete frame in bounded pieces before Resume");
     twfRequire(fixture.trace.capture_len == size + sizeof(header) &&
                    memcmp(fixture.trace.capture, header, sizeof(header)) == 0 &&
                    fixture.trace.capture[sizeof(header)] == 'W' &&
@@ -867,13 +905,15 @@ static void caseBlockedWebSocketResponse(void)
 
 static unsigned finish_on_write;
 
-static void pauseDuringResponse(tunnel_t *prev, line_t *line, sbuf_t *buf)
+static input_result_t pauseDuringResponse(tunnel_t *prev, line_t *line, input_t *input)
 {
-    twfPrevPayload(prev, line, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordPrevPayload(prev, line, buf);
     if (twfTrace(prev)->prev_payload == 1)
         tunnelDownstreamPayload(prev->next, line, pendingBuffer(line, 1, 1, 'B'));
     if (twfTrace(prev)->prev_payload == finish_on_write)
         tunnelHoldPressure(prev, line, false);
+    return kInputReady;
 }
 
 static void caseFinishDuringResponse(bool queued, bool during_body)
@@ -929,10 +969,12 @@ static void caseFinishDuringResponse(bool queued, bool during_body)
     cJSON_Delete(headers);
 }
 
-static void closeDuringUpgrade(tunnel_t *prev, line_t *line, sbuf_t *buf)
+static input_result_t closeDuringUpgrade(tunnel_t *prev, line_t *line, input_t *input)
 {
-    twfPrevPayload(prev, line, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordPrevPayload(prev, line, buf);
     tunnelCloseFrom(prev, line);
+    return kInputReady;
 }
 
 static void caseFinishDuringWebSocketUpgrade(bool wire_closes)
@@ -975,12 +1017,13 @@ static void caseFinishDuringWebSocketUpgrade(bool wire_closes)
 static unsigned pending_drain_mode;
 static bool     pending_header_seen, pending_body_seen;
 
-static void pendingDrainSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
+static input_result_t pendingDrainSink(tunnel_t *prev, line_t *line, input_t *input)
 {
+    sbuf_t              *buf    = inputTake(input);
     tunnel_t            *http   = prev->next;
     httpserver_lstate_t *ls     = lineGetState(line, http);
     bool                 body_a = sbufGetLength(buf) == 6 && memcmp(sbufGetRawPtr(buf), "1\r\nA\r\n", 6) == 0;
-    twfPrevPayload(prev, line, buf);
+    twfRecordPrevPayload(prev, line, buf);
     if (! pending_header_seen)
     {
         pending_header_seen = true;
@@ -992,12 +1035,12 @@ static void pendingDrainSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
             sbufSetLength(excess, 1);
             sbufWrite(excess, "X", 1);
             tunnelDownstreamPayload(http, line, excess);
-            return;
+            return kInputReady;
         }
         if (pending_drain_mode == 2)
         {
             tunnelCloseFrom(prev, line);
-            return;
+            return kInputReady;
         }
         tunnelDownstreamPayload(http, line, pendingBuffer(line, 1, 1, 'C'));
     }
@@ -1008,10 +1051,11 @@ static void pendingDrainSink(tunnel_t *prev, line_t *line, sbuf_t *buf)
         if (pending_drain_mode == 3)
         {
             tunnelCloseFrom(prev, line);
-            return;
+            return kInputReady;
         }
         tunnelDownstreamPayload(http, line, pendingBuffer(line, 1, 1, 'D'));
     }
+    return kInputReady;
 }
 
 static void casePendingDrainReentry(unsigned mode)

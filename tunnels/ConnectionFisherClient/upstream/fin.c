@@ -10,7 +10,7 @@ void connectionfisherclientTunnelUpstreamFinish(tunnel_t *t, line_t *line)
         return;
     }
 
-    if (bufferqueueGetEntryCount(&ls->pending_up) == 0)
+    if (! tunnelInputHasItem(t, line, true))
         return;
     if (ls->open_child_count == 0 || getHRTimeUs() / 1000U >= ls->selection_deadline_ms)
     {

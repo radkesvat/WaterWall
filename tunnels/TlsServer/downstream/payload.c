@@ -2,16 +2,17 @@
 
 #include "loggers/network_logger.h"
 
-void tlsserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t tlsserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *incoming)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
     assert(! ls->upstream_finished);
     if (ls->fallback_mode)
     {
-        tunnelPrevDownstreamPayload(t, l, buf);
-        return;
+        inputForward(incoming);
+        return kInputReady;
     }
 
+    sbuf_t *buf = inputTake(incoming);
     assert(ls->handshake_completed);
     if (ls->verbose)
     {
@@ -44,10 +45,11 @@ void tlsserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (tunnelWriteDownstream(t, l) == kTunnelFlowWaiting)
         tunnelHoldDownstreamInput(t, l);
     lineReuseBuffer(l, buf);
-    return;
+    return kInputReady;
 
 failed:
     lineReuseBuffer(l, buf);
     tlsserverPrintSSLState(ls->ssl);
     tlsserverCloseLineFatal(t, l);
+    return kInputReady;
 }

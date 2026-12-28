@@ -1,6 +1,7 @@
 /*
  * Covers: the 256-instance limit per assembled chain, including named
- * branches and private helpers. Test large reservations without allocating pools.
+ * branches, private helpers and directional input requirements. Test
+ * unrepresentable reservations before pool creation.
  * CTest: waterwall.chain_node_limit_unit
  */
 #include "loggers/internal_logger.h"
@@ -70,6 +71,17 @@ static void testInsertionLimit(void)
 static bool describeBranch(tunnel_t *owner, topology_t *graph)
 {
     return topologyBranch(graph, owner, kTunnelLayerSideNext, *(tunnel_t **) tunnelGetState(owner), NULL);
+}
+
+static bool describeMerge(tunnel_t *owner, topology_t *graph)
+{
+    return topologyInput(graph, *(tunnel_t **) tunnelGetState(owner), owner);
+}
+
+static bool describeSharedBranch(tunnel_t *owner, topology_t *graph)
+{
+    return describeBranch(owner, graph) &&
+           topologyBranch(graph, owner, kTunnelLayerSidePrev, topologyNext(graph, owner), NULL);
 }
 
 static bool describeInlet(tunnel_t *owner, topology_t *graph)
@@ -240,6 +252,140 @@ static void testAggregateOverflow(bool padding)
     tunnelDestroy(unrelated.instance);
 }
 
+/* A -> selector -> primary. The alternative can be an outlet at a
+ * fork or an inlet at a merge. Both reader directions at the selector
+ * can wait for a fragment at the same time on a shared line. */
+typedef struct
+{
+    size_t   primary, alternative, upload, download;
+    uint16_t extra_padding;
+    bool     merge, separate_lines, separate_branches, shared_branch, reject;
+} input_requirements_t;
+
+static size_t inputLimitFor(input_requirements_t needs)
+{
+    node_t nodes[] = {
+        testNode("head", kNodeFlagChainHead),
+        testNode("selector", kNodeFlagNone),
+        testNode("primary", kNodeFlagChainEnd),
+        testNode("alternative", needs.merge ? kNodeFlagChainHead : kNodeFlagChainEnd),
+    };
+    nodes[0].required_padding_left += needs.extra_padding;
+    for (size_t i = 0; i < ARRAY_SIZE(nodes); ++i)
+    {
+        if (i < 2)
+        {
+            nodes[i].next      = nodes[i + 1].name;
+            nodes[i].hash_next = nodes[i + 1].hash_name;
+        }
+        nodes[i].instance = tunnelCreate(&nodes[i], sizeof(tunnel_t *), 0);
+        require(nodes[i].instance != NULL, "failed to create input budget fixture");
+    }
+    tunnel_t *selector   = nodes[1].instance;
+    selector->onDescribe = needs.merge ? describeMerge : needs.shared_branch ? describeSharedBranch : describeBranch;
+    *(tunnel_t **) tunnelGetState(selector)    = nodes[3].instance;
+    selector->required_input_upstream          = needs.upload;
+    selector->required_input_downstream        = needs.download;
+    selector->separate_input_lines             = needs.separate_lines;
+    selector->separate_branch_lines            = needs.separate_branches;
+    nodes[2].instance->required_input_upstream = needs.primary;
+    if (needs.merge)
+    {
+        nodes[0].instance->required_input_downstream = 19;
+        nodes[3].instance->required_input_downstream = needs.alternative;
+    }
+    else
+        nodes[3].instance->required_input_upstream = needs.alternative;
+
+    tunnel_t            *roots[] = {nodes[3].instance, nodes[2].instance, nodes[0].instance, selector};
+    tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    size_t count = 0;
+    require(topologyBuild(roots, ARRAY_SIZE(roots), 1, chains, &count) && count == 1,
+            "failed to assemble input budget branches");
+    tunnel_chain_t *chain = chains[0];
+    bool            ok    = tunnelchainFinalize(chain);
+    require(ok == ! needs.reject && wwStartupSucceeded(wwStartupContextEnd(&startup)) == ok,
+            "input budget construction returned the wrong startup result");
+    const size_t limit = chain->input_data_limit;
+    if (ok)
+    {
+        line_t *line = lineCreateForWorker(0, chain, 0);
+        require(line->default_budget.limits.charge == limit && line->directions[0].budget == &line->default_budget &&
+                    line->directions[1].budget == &line->default_budget && ! line->default_budget.used.charge,
+                "line failed to inherit an empty, shared data allowance");
+        require(chain->input_padding == sbufAlignLeftPadding(chain->sum_padding_left),
+                "input budget did not account for aligned pool padding");
+        lineReleaseUnregistered(line);
+    }
+    else
+        require(! chain->finalized && ! chain->masterpool_line_pool && ! limit,
+                "invalid gather allocated a pool or published a partial limit");
+    tunnelchainDestroy(chain);
+    for (size_t i = 0; i < ARRAY_SIZE(nodes); ++i)
+        tunnelDestroy(nodes[i].instance);
+    return limit;
+}
+
+static void testInputRequirements(void)
+{
+    testCaseSet("coexisting gathers, exclusive branches and allocation geometry");
+    const size_t         large = (12U << 20) + 1;
+    input_requirements_t needs = {.primary = 19, .alternative = 5, .upload = 2, .download = 48};
+    require(inputLimitFor(needs) == kLinePayloadLimit, "small headers raised the ordinary line budget");
+
+    needs                 = (input_requirements_t) {.primary = large};
+    const size_t baseline = inputLimitFor(needs);
+    sbuf_t      *body     = sbufCreateWithPadding(large, 32);
+    const size_t storage  = sbufGetQueueCharge(body);
+    sbufDestroy(body);
+    require(baseline >= 2 * storage + tunnelInputSegmentSize() + tunnelQueuedEventSize() + kTunnelPayloadHandoffBytes,
+            "large gather omitted metadata, final handoff or overlapping extraction");
+
+    needs.alternative = 8U << 20;
+    require(inputLimitFor(needs) == baseline, "alternative branches added unrelated storage");
+    needs.primary     = needs.alternative;
+    needs.alternative = large;
+    require(inputLimitFor(needs) == baseline, "sizing ignored the larger alternate entry");
+    needs.upload                   = 32769;
+    const size_t uploads           = inputLimitFor(needs);
+    needs.upload                   = 0;
+    needs.download                 = 65537;
+    const size_t         downloads = inputLimitFor(needs);
+    input_requirements_t merge     = {.primary = needs.download, .alternative = large, .merge = true};
+    require(inputLimitFor(merge) == downloads, "the merge lost its common reader or summed both incoming paths");
+    needs.upload            = 32769;
+    const size_t concurrent = inputLimitFor(needs);
+    require(uploads > baseline && downloads > baseline && concurrent == uploads + (downloads - baseline),
+            "the two directions lost a simultaneous gather or duplicated the shared arrival");
+    needs.separate_lines = needs.separate_branches = true;
+    require(inputLimitFor(needs) == downloads, "the application gather was charged to an independent carrier");
+    input_requirements_t large_application = {
+        .primary = 19, .upload = large, .download = 48, .separate_lines = true, .separate_branches = true};
+    require(inputLimitFor(large_application) == baseline, "the larger independent application gather was lost");
+    needs.separate_lines = false;
+    require(inputLimitFor(needs) == downloads, "a separate visitor shared the frontend allowance");
+    needs.primary     = large;
+    needs.alternative = 8U << 20;
+    require(inputLimitFor(needs) == concurrent, "a separate visitor hid an ordinary output gather");
+    needs.separate_lines    = true;
+    needs.separate_branches = false;
+    require(inputLimitFor(needs) == downloads, "a same-line fallback joined an independent service to the frontend");
+    needs.shared_branch = true;
+    require(inputLimitFor(needs) == concurrent, "a fallback reusing the primary entry lost its incoming path");
+    needs.shared_branch  = false;
+    needs.separate_lines = false;
+    needs.extra_padding  = 32;
+    require(inputLimitFor(needs) > concurrent, "an additional alignment unit was uncharged");
+    needs.reject  = true;
+    needs.primary = SIZE_MAX;
+    inputLimitFor(needs);
+    needs.primary  = 0;
+    needs.download = UINT32_MAX;
+    inputLimitFor(needs);
+}
+
 int main(void)
 {
     testCaseSet("chain_node_limit_test");
@@ -255,6 +401,7 @@ int main(void)
     testPaths(257, false, false);
     testAggregateOverflow(false);
     testAggregateOverflow(true);
+    testInputRequirements();
     internaloggerDestroy();
     return 0;
 }

@@ -10,6 +10,7 @@ static tunnel_chain_t *serverFixtureChain(tunnel_t *peers, tunnel_t *users, tunn
 {
     tunnelBind(peers, server);
     tunnelBindUp(users, server);
+    server->separate_input_lines = true;
     server->fnInitU            = reverseserverTunnelUpstreamInit;
     server->fnPayloadU         = reverseserverTunnelUpstreamPayload;
     server->onLineCleanup      = reverseserverCleanup;

@@ -104,10 +104,11 @@ nor Reality activation emits another `Est`.
 
 RealityClient pauses the source during `Init`. In-flight plaintext can
 arrive before transport `Est`. WaterWall holds it in the line's queue.
-By default both directions share **8,128 KiB** for queued Payloads,
-including buffer capacity and record overhead, and **64 KiB** separately
-for WaterWall controls. Handoff messages count as Payload when queued.
-Inline delivery uses no queue space. Overflow aborts the line.
+By default both directions share **8,128 KiB** for queued and unread input,
+including buffer capacity, records and temporary storage. WaterWall reserves
+**64 KiB** separately for its controls. Handoff messages count as Payload.
+WaterWall retains incomplete wire records through handoff. A truncated
+record at wire EOF or a budget overflow aborts the line.
 
 Keep reading the TLS handshake and handoff ACK even when the application
 has paused downloads. On takeover, apply the latest read hold if the

@@ -265,7 +265,7 @@ through `abortProgramNow(1)`. Downstream `Est` and payload callbacks remain supp
   notifications and the UDP control line maps readiness once to its application.
 - `DownstreamPayload` consumes method, auth, and command replies from the proxy.
 - Direct TCP pauses the source at Init. WaterWall holds uploads until the command succeeds
-  and the transport permits replay. The two directions share 8,128 KiB by default for queued
+  and the transport permits replay. The two directions share 8,128 KiB by default for queued and retained
   payloads, including buffer capacity and record storage. The line reserves another 64 KiB
   for WaterWall controls. A queued SOCKS reply uses payload space.
 - An active transport hold stops further uploads. The source resumes once the client's backlog
@@ -313,11 +313,9 @@ flow while paused. These settings leave TCP and established UDP forwarding uncha
 
 ### Splice Support
 
-Socks5Client supports splice-backed TCP payloads. During method, authentication
-and command negotiation, complete proxy-reply deliveries are materialized with
-`sbufEnsureOrdinary()` before parsing the handshake. After negotiation,
-TCP payloads and necessary opaque FIFO entries can retain their original buffers.
-The incomplete-handshake and application-backlog limits remain separate.
+Socks5Client gathers only SOCKS reply metadata from the TCP stream.
+A CONNECT body arriving with the reply can keep its pipe-backed storage.
+WaterWall retains incomplete metadata on the same line as queued uploads.
 
 UDP application, TCP control and UDP relay lines request ordinary reads in both
 directions for their lifetimes. UDP target preparation sets the application
@@ -330,8 +328,9 @@ The internal DomainResolver remains splice-capable. Actual activation requires
 an eligible finalized chain and `misc.splice`; a TLS or other blocking node still
 disables splice for the entire payload chain.
 
-The 4,096-byte bound applies only to incomplete reply metadata. A complete
-reply can include a larger application body. Later input follows that tail.
+The largest command reply uses 262 bytes of metadata. A complete reply can
+include a larger application body. Later input follows that tail.
+Closing during a partial reply fails the line.
 Empty proxy TCP input and an established UDP control line's extra TCP bytes
 are discarded. Handshake storage is allocated on first use.
 

@@ -33,8 +33,7 @@ bool rtmpInitLine(tunnel_t *t, line_t *l);
 void rtmpStartCarrier(tunnel_t *t, line_t *l);
 void rtmpNextEstablished(tunnel_t *t, line_t *l);
 
-/* Submission transfers the buffer. */
-void rtmpSubmitApplication(tunnel_t *t, line_t *l, sbuf_t *buf);
-void rtmpSubmitCarrier(tunnel_t *t, line_t *l, sbuf_t *buf);
+/* The pump reads the slot's WW cursor on every fresh turn. */
+void rtmpSubmitInput(tunnel_t *t, line_t *l, input_t *input, bool application);
 void rtmpApplicationFinish(tunnel_t *t, line_t *l);
 void rtmpCarrierFinish(tunnel_t *t, line_t *l);

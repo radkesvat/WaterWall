@@ -20,8 +20,12 @@ targets and platform guards.
   unchanged.
 
   The same client fixture feeds split, invalid and incomplete prefixes,
-  including pipe-backed padding with an untouched application tail. The initial
-  body and later input share 2 MiB of logical bytes and 8 MiB of queue charge.
+  including pipe-backed padding with an untouched application tail.
+  `testFragmentedActivation` checks that WW retains only a partial length
+  across empty inputs. `testActivationEOF` closes the transport at each byte
+  before the end of a seven-byte activation. Each truncation must fail the
+  line before the local destination opens. The initial body and later input
+  share 2 MiB of logical bytes and 8 MiB of queue charge.
   During activation, ReverseClient also counts all later nonempty buffers it
   receives, up to 2 MiB and 1,024 deliveries across replay turns. Check FIFO
   and cleanup on nested Payload or Finish, repeated holds and releases, and
@@ -40,7 +44,8 @@ targets and platform guards.
   observed lines are checked out. An acquire load of each reference count
   must show only the observer before worker 0 checks logical death.
 - [`waterwall.reverseserver_splice_unit`](reverseserver_splice_test.c)
-  covers handshake fragmentation and rejection, selection of the oldest user
+  covers handshake fragmentation, rejection and EOF after a compared
+  fragment has left the cursor, selection of the oldest user
   and newest spare, silent users, strict validation of activation sizes and
   reentrant callbacks. The activation prefix alone crosses an advisory hold. Retained
   application bytes wait for a writable consumer and keep FIFO order through close. Waiting

@@ -1,161 +1,118 @@
 #pragma once
 
 #include "loggers/network_logger.h"
-#include "tunnel_frame_reader.h"
 #include "wwapi.h"
 
-/* The BGP-like wire and retention limits do not depend on pool geometry. */
+/* Wire limits and the independent all-or-nothing encoder batch. */
 enum
 {
     kBgpFramePrefix       = 19,
     kBgpMaxApplication    = 65534,
     kBgpMaxWireFrame      = 65553,
     kBgpPendingBytes      = 2 * 1024 * 1024 + kBgpMaxWireFrame,
-    kBgpReadChargeLimit   = 2 * kBgpPendingBytes,
+    kBgpOpenFields        = 10,
     kBgpOutputChargeLimit = 8U * 1024U * 1024U
 };
 
 typedef struct bgp_stream_s
 {
-    splice_frame_reader_t input;
-    buffer_queue_t        output;
-    uint8_t               open_optional_remaining;
-    bool                  client : 1;
-    bool                  open : 1; // Client OPEN admitted, or server OPEN validated.
+    uint32_t remaining; // Application bytes due after any remaining OPEN options.
+    uint8_t  open_optional_remaining;
+    bool     client;
+    bool     open; // Client OPEN admitted, or server OPEN validated.
 } bgp_stream_t;
-
-static inline void bgpStreamInitialize(bgp_stream_t *s, line_t *l, bool client, bool splice_output)
-{
-    *s = (bgp_stream_t) {.client = client};
-    bufferqueueInitEmpty(&s->output);
-    spliceframereaderInit(&s->input, lineGetBufferPool(l), kBgpFramePrefix, 0, kBgpReadChargeLimit, splice_output);
-}
-
-static inline void bgpStreamDestroy(bgp_stream_t *s)
-{
-    spliceframereaderDestroy(&s->input);
-    bufferqueueDestroy(&s->output);
-    lineZeroState(s, sizeof(*s));
-}
 
 static inline void bgpCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     discard reason;
-    bgpStreamDestroy(lineGetState(l, t));
+    lineZeroState(lineGetState(l, t), sizeof(bgp_stream_t));
 }
 
-static inline void bgpReportFailure(bgp_stream_t *s, const char *reason)
+static inline void bgpReportFailure(const bgp_stream_t *s, const buffer_queue_t *output, const char *reason)
 {
     LOGE("Bgp4%s: closing line: %s "
-         "(retained_input_bytes=%zu, input_charge_bytes=%zu, input_charge_limit_bytes=%u, "
-         "queued_output_bytes=%zu, output_charge_bytes=%zu, output_byte_limit=%u, output_charge_limit_bytes=%u)",
+         "(queued_output_bytes=%zu, output_charge_bytes=%zu, output_byte_limit=%u, output_charge_limit_bytes=%u)",
          s->client ? "Client" : "Server",
          reason,
-         spliceframereaderLength(&s->input),
-         spliceframereaderCharge(&s->input),
-         (unsigned) kBgpReadChargeLimit,
-         bufferqueueGetLength(&s->output),
-         bufferqueueGetCharge(&s->output),
+         bufferqueueGetLength(output),
+         bufferqueueGetCharge(output),
          (unsigned) kBgpPendingBytes,
          (unsigned) kBgpOutputChargeLimit);
 }
 
-static inline void bgpClose(tunnel_t *t, line_t *l, bgp_stream_t *s, const char *reason)
+static inline bool bgpHeaderValid(const uint8_t *h, bool first_open)
 {
-    bgpReportFailure(s, reason);
-    tunnelFailLine(t, l);
-}
-
-/* The header cache is borrowed only until extraction mutates the stream. */
-static inline bool bgpHeaderValid(const bgp_stream_t *s, const uint8_t *h)
-{
-    /* The active header was validated before BeginFrame. In particular, the
-     * initial OPEN stays cached while its application bytes stream onward. */
-    if (spliceframereaderFrameActive(&s->input))
-        return true;
-    if (h == NULL)
-        return true;
     for (unsigned i = 0; i < 16; ++i)
         if (h[i] != 0xff)
             return false;
     const uint32_t length = ((uint32_t) h[16] << 8) | h[17];
-    if (length <= 1)
-        return false;
-    if (! s->client && ! s->open)
-        return h[18] == 1 && length > 11;
-    return h[18] >= 2 && h[18] <= 5;
+    if (first_open)
+        return h[18] == 1 && length > 1 + kBgpOpenFields;
+    return h[18] >= 2 && h[18] <= 5 && length > 1;
 }
 
-/* A valid incomplete frame is necessarily smaller than kBgpMaxWireFrame. */
-static inline sbuf_t *bgpReadChunk(line_t *l, bgp_stream_t *s, bool *valid)
+static inline void bgpDecode(tunnel_t *t, line_t *l, bgp_stream_t *s, input_t *input)
 {
-    const uint8_t *h = spliceframereaderPeekHeader(&s->input);
-    *valid           = bgpHeaderValid(s, h);
-    if (! *valid)
-        return NULL;
-    if (! spliceframereaderFrameActive(&s->input))
+    stream_input_t *stream = inputStream(input);
+    streamDiscardEmpty(stream);
+    while (streamAvailable(stream) != 0)
     {
-        if (h == NULL)
-            return NULL;
-        const uint32_t bytes      = (((uint32_t) h[16] << 8) | h[17]) - 1;
-        const bool     first_open = ! s->client && ! s->open;
-        if (first_open && ! spliceframereaderBodyReady(&s->input, 10))
-            return NULL;
-        spliceframereaderBeginFrame(&s->input, bytes);
-        if (first_open)
+        if (s->remaining == 0)
         {
-            uint8_t open[10];
-            sbuf_t *prefix = spliceframereaderTakeChunk(&s->input, sizeof(open));
-            sbufReadRangeToMemory(prefix, open, sizeof(open));
-            lineReuseBuffer(l, prefix);
-            if (open[0] != 4 || spliceframereaderFrameRemaining(&s->input) <= open[9])
+            if (streamAvailable(stream) < kBgpFramePrefix)
+                return;
+            const uint8_t *header = streamPeek(stream, kBgpFramePrefix);
+            if (header == NULL)
+                return;
+            const bool first_open = ! s->client && ! s->open;
+            if (! bgpHeaderValid(header, first_open))
+                goto malformed;
+
+            uint32_t bytes = (((uint32_t) header[16] << 8) | header[17]) - 1;
+            if (first_open)
             {
-                *valid = false;
-                return NULL;
+                if (streamAvailable(stream) < kBgpFramePrefix + kBgpOpenFields)
+                    return;
+                header = streamPeek(stream, kBgpFramePrefix + kBgpOpenFields);
+                if (header == NULL)
+                    return;
+                const uint8_t *open = header + kBgpFramePrefix;
+                if (open[0] != 4 || bytes <= (uint32_t) kBgpOpenFields + open[9])
+                    goto malformed;
+                s->open_optional_remaining = open[9];
+                bytes -= kBgpOpenFields + open[9];
+                s->open = true;
             }
-            s->open_optional_remaining = open[9];
+            s->remaining = bytes;
+            streamConsume(stream, kBgpFramePrefix + (first_open ? kBgpOpenFields : 0));
         }
-    }
-    if (! s->client && ! s->open)
-    {
-        const uint32_t skip = min((uint32_t) s->open_optional_remaining, spliceframereaderFrameAvailable(&s->input));
-        if (skip != 0)
-        {
-            spliceframereaderDiscardChunk(&s->input, skip);
-            s->open_optional_remaining -= skip;
-        }
+
         if (s->open_optional_remaining != 0)
-            return NULL;
-        s->open = true;
-    }
-    const uint32_t bytes = spliceframereaderFrameAvailable(&s->input);
-    return bytes == 0 ? NULL : spliceframereaderTakeChunk(&s->input, bytes);
-}
-
-static inline void bgpDecode(tunnel_t *t, line_t *l, bgp_stream_t *s, sbuf_t *buf)
-{
-    if (! tunnelBeginFrameInput(t, l, &s->input, buf, s->client ? "Bgp4Client" : "Bgp4Server"))
-        return;
-    for (;;)
-    {
-        bool    valid;
-        sbuf_t *body = bgpReadChunk(l, s, &valid);
-        if (! valid)
         {
-            bgpClose(t, l, s, "invalid marker, length, type or OPEN fields");
-            return;
+            const size_t skip = min((size_t) s->open_optional_remaining, streamAvailable(stream));
+            if (skip != 0)
+            {
+                streamConsume(stream, skip);
+                s->open_optional_remaining -= (uint8_t) skip;
+            }
         }
+        const size_t length = min((size_t) s->remaining, streamAvailable(stream));
+        if (length == 0)
+            return;
+        sbuf_t *body = streamTakeBytes(stream, length);
         if (body == NULL)
-            break;
-
+            return;
+        s->remaining -= (uint32_t) length;
         if (s->client)
             tunnelPrevDownstreamPayload(t, l, body);
         else
             tunnelNextUpstreamPayload(t, l, body);
     }
-    assert(spliceframereaderLength(&s->input) < kBgpMaxWireFrame);
-    if (! spliceframereaderEndDrain(&s->input))
-        bgpClose(t, l, s, "incomplete frame storage limit exceeded");
+    return;
+
+malformed:
+    LOGE("Bgp4%s: invalid marker, length, type or OPEN fields", s->client ? "Client" : "Server");
+    tunnelFailLine(t, l);
 }
 
 static inline void bgpPrepend(sbuf_t *buf, const uint8_t *open, uint32_t open_length)
@@ -176,12 +133,12 @@ static inline void bgpPrepend(sbuf_t *buf, const uint8_t *open, uint32_t open_le
 
 /* Prepare this multi-frame delivery before any handoff. The next
  * delivery waits in the dispatcher until this whole batch has drained. */
-static inline bool bgpPrepareOutput(bgp_stream_t *s, sbuf_t *input, const uint8_t *open, uint32_t open_length)
+static inline bool bgpPrepareOutput(const bgp_stream_t *s, buffer_pool_t *pool, buffer_queue_t *output, sbuf_t *input,
+                                    const uint8_t *open, uint32_t open_length)
 {
-    buffer_pool_t *pool   = splicestreamGetPool(s->input.stream);
     const uint32_t length = sbufGetLength(input);
     const uint32_t first  = kBgpMaxApplication - open_length;
-    assert(length > first && bufferqueueGetEntryCount(&s->output) == 0);
+    assert(length > first && bufferqueueGetEntryCount(output) == 0);
     const uint64_t remainder  = length - first;
     const uint64_t frames     = 1 + (remainder + kBgpMaxApplication - 1) / kBgpMaxApplication;
     const uint64_t wire_bytes = (uint64_t) length + frames * kBgpFramePrefix + open_length;
@@ -190,13 +147,13 @@ static inline bool bgpPrepareOutput(bgp_stream_t *s, sbuf_t *input, const uint8_
         char reason[128];
         snprintf(reason, sizeof(reason), "encoded byte limit exceeded (incoming_wire_bytes=%" PRIu64 ")", wire_bytes);
         bufferpoolReuseBuffer(pool, input);
-        bgpReportFailure(s, reason);
+        bgpReportFailure(s, output, reason);
         return false;
     }
-    if (! bufferqueueReserveExtra(&s->output, (size_t) frames))
+    if (! bufferqueueReserveExtra(output, (size_t) frames))
     {
         bufferpoolReuseBuffer(pool, input);
-        bgpReportFailure(s, "encoded frame queue admission refused");
+        bgpReportFailure(s, output, "encoded frame queue admission refused");
         return false;
     }
     /* Reservation and logical-byte admission precede consumption. No callbacks
@@ -216,9 +173,9 @@ static inline bool bgpPrepareOutput(bgp_stream_t *s, sbuf_t *input, const uint8_
             frame = sbufMoveRangeTo(pool, input, frame, count, count, bufferpoolGetLargeBufferPadding(pool));
         }
         bgpPrepend(frame, open, open_length);
-        const size_t charge = bufferqueueGetCharge(&s->output);
+        const size_t charge = bufferqueueGetCharge(output);
         if (charge > kBgpOutputChargeLimit || sbufGetQueueCharge(frame) > kBgpOutputChargeLimit - charge ||
-            ! bufferqueueTryPushBack(&s->output, &frame))
+            ! bufferqueueTryPushBack(output, &frame))
         {
             char reason[128];
             snprintf(reason,
@@ -228,7 +185,7 @@ static inline bool bgpPrepareOutput(bgp_stream_t *s, sbuf_t *input, const uint8_
             bufferpoolReuseBuffer(pool, frame);
             if (input != NULL)
                 bufferpoolReuseBuffer(pool, input);
-            bgpReportFailure(s, reason);
+            bgpReportFailure(s, output, reason);
             return false;
         }
         open_length = 0;
@@ -282,8 +239,11 @@ static inline void bgpEncode(tunnel_t *t, line_t *l, bgp_stream_t *s, sbuf_t *in
         bgpSendOutput(t, l, s, input);
         return;
     }
-    if (! bgpPrepareOutput(s, input, open, open_length))
+    buffer_queue_t output;
+    bufferqueueInitEmpty(&output);
+    if (! bgpPrepareOutput(s, lineGetBufferPool(l), &output, input, open, open_length))
     {
+        bufferqueueDestroy(&output);
         tunnelFailLine(t, l);
         return;
     }
@@ -291,6 +251,7 @@ static inline void bgpEncode(tunnel_t *t, line_t *l, bgp_stream_t *s, sbuf_t *in
         s->open = true;
 
     sbuf_t *frame;
-    while ((frame = bufferqueuePopFront(&s->output)) != NULL)
+    while ((frame = bufferqueuePopFront(&output)) != NULL)
         bgpSendOutput(t, l, s, frame);
+    bufferqueueDestroy(&output);
 }

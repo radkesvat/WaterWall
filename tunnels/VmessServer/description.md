@@ -155,10 +155,11 @@ second use 180,000 session entries over that interval. Leave extra capacity
 for bursts and check both `authid_marks` and `session_marks` in `stats`.
 
 Before authentication completes, one connection retains at most 65,536 logical
-input bytes. Input and response queues each have limits of
-2 MiB logical bytes and 8 MiB retained-buffer allocation charge.
-Active popped buffers remain charged. These fixed limits complement the shared
-authentication budgets. They are not an RSS or total-process memory limit.
+input bytes. The wire line charges retained and queued input together.
+The separate response queue can outlive a service or UDP destination.
+It permits up to 2 MiB of logical data and 8 MiB of allocation charge,
+including the current response suffix. These limits complement the
+shared authentication budgets.
 
 ## Usage and troubleshooting
 
@@ -354,7 +355,7 @@ credentials or unavailable authentication. The original inspected prefix and
 remaining bytes are replayed exactly and in order. No rejected identity is
 published to the fallback branch, and the internal UserController is bypassed.
 
-At zero delay, the server submits the saved bytes in one batch after branch
+At zero delay, the server submits the saved bytes in order after branch
 Init. Input queued during that handoff follows in order. The server forwards
 it on delivery unless an earlier send or local batch is still pending.
 Scheduled batches wait for branch permission and send at most 1 MiB per handoff.

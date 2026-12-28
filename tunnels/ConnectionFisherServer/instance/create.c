@@ -10,6 +10,8 @@ tunnel_t *connectionfisherserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->required_input_upstream = kConnectionFisherServerHandshakeLength;
+    t->fnFinishU               = connectionfisherserverTunnelUpstreamFinish;
     t->onLineCleanup = connectionfisherserverLinestateDestroy;
     t->fnInitU       = &connectionfisherserverTunnelUpstreamInit;
     t->fnPayloadU    = &connectionfisherserverTunnelUpstreamPayload;

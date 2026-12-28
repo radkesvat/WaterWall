@@ -89,3 +89,22 @@ typedef enum hp_response_context_e
     kHpResponseToConnect
 } hp_response_context_t;
 unsigned hpParseResponse(char *block, size_t len, hp_response_context_t context, hps_header_t *out);
+
+/* Find the next complete header in the delivered bytes. Keep only the
+ * scan offset across calls. A positive result transfers a mutable,
+ * NUL-terminated parser copy. The original stays at the cursor until
+ * the caller chooses between rewriting, consuming and raw fallback.
+ * Zero needs another fragment, a negative HTTP status is a size refusal,
+ * and kHpStreamFailed means WW has already failed the line. */
+enum
+{
+    kHpStreamFailed = -2,
+    kHpBodyInvalid  = -1
+};
+int hpStreamHeader(stream_input_t *stream, size_t *scanned, size_t limit, char **block);
+
+/* As hpsBodyStep, with the same unadvanced cursor and a bounded prefix.
+ * A failed peek returns kHpStreamFailed. A successful body step can leave
+ * pipe-backed data opaque until the caller consumes or transfers it. */
+int hpStreamBodyStep(stream_input_t *stream, size_t limit, hps_body_t *body, bool decode, const hps_header_t *header,
+                     size_t *used, bool *emit);

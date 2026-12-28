@@ -143,8 +143,8 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
         (activation->initial_payload != NULL || bufferqueueGetEntryCount(&activation->pending) != 0 ||
          (activation->dispatching && tunnelPayloadPending(destination, true))))
     {
-        // The destination may still be waiting for Init. Its original
-        // reservation and FIFO survive an orderly EOF on the transport.
+        // The destination may still be waiting for Init. Its output
+        // survives an orderly EOF on the transport.
         pair->transport_line = NULL;
         tunnelReleaseDownstreamInput(t, destination);
         closeDrainBeginAt(
@@ -168,7 +168,8 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
     else
     {
         const bool healthy_expiry = origin == kReverseClientCloseExpired && pair->phase == kReverseClientPairUnused &&
-                                    pair->handshake_submitted && ! queued_handshake && activation->header_length == 0;
+                                    pair->handshake_submitted && ! queued_handshake && activation->remaining == 0 &&
+                                    ! tunnelInputHasItem(t, transport, false);
         reverseclientRemoveSpare(worker, pair, healthy_expiry);
     }
     if (wloopDeferPending(&pair->wake))

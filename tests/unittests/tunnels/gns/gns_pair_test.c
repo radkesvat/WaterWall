@@ -193,11 +193,13 @@ static void appEst(tunnel_t *t, line_t *line)
     active->app_ests += 1;
 }
 
-static void appPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
+static input_result_t appPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *payload = inputTake(input);
     requireApplicationOpen(0);
     gnsRequire(t == active->source && line == active->app, "payload reached a foreign application line");
     checkPayload(1, line, payload);
+    return kInputReady;
 }
 
 static void appReads(tunnel_t *t, line_t *line, bool stopped)
@@ -336,16 +338,20 @@ static void finishCarrier(tunnel_t *t, line_t *line, unsigned direction)
     gnsRequire(! lineCanStartWork(line, t), "wire still accepts work after carrier loss");
 }
 
-static void wireUp(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t wireUp(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     gnsRequire(t == active->wire && line == active->transport, "the client sent on a foreign line");
     queuePacket(0, packet);
+    return kInputReady;
 }
 
-static void wireDown(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t wireDown(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     gnsRequire(t == active->wire && line == active->carrier, "the server sent on a foreign line");
     queuePacket(1, packet);
+    return kInputReady;
 }
 
 static void transportFinish(tunnel_t *t, line_t *line)
@@ -453,11 +459,13 @@ static void serviceInit(tunnel_t *t, line_t *line)
     }
 }
 
-static void servicePayload(tunnel_t *t, line_t *line, sbuf_t *payload)
+static input_result_t servicePayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *payload = inputTake(input);
     requireApplicationOpen(1);
     gnsRequire(t == active->service && line == active->service_line, "payload reached a foreign service line");
     checkPayload(0, line, payload);
+    return kInputReady;
 }
 
 static void serviceFinish(tunnel_t *t, line_t *line)
@@ -879,7 +887,12 @@ static void caseClientStartupPressure(void)
     gnsRequire(fixture.app_pauses == 1 && fixture.app_resumes == 0, "carrier Init failed to pause the producer");
     /* A batch already in flight can arrive after Pause. Its owner finishes before the carrier is ready. */
     sendBytes(0, 37);
+    gnsRequire(lineInputCost(fixture.app, true).charge == 0,
+               "pre-start write remained charged to the application after session admission");
     sendBytes(0, kChunk);
+    gnsRequire(lineQueuedCost(fixture.app, true).bytes == kChunk &&
+                   lineInputCost(fixture.app, true).charge == lineQueuedCost(fixture.app, true).charge,
+               "the second pre-start write did not wait at the WW gate");
     finishApplication(0);
     gnsRequire(! wireHasPacket() && lineIsAlive(fixture.transport), "the paused carrier started or lost its drain");
     tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
@@ -1301,8 +1314,13 @@ static void casePressure(void)
     gnsRequire(pumpUntil(appPaused) && fixture.app_pauses == 2, "the local send hold did not pause the application");
     tunnelHoldPressure(fixture.wire, fixture.transport, true);
     gnsRequire(fixture.app_pauses == 2, "a second reason paused the application again");
+    /* GNS counts message framing toward the threshold. The fifth
+     * chunk can already be waiting in WW when the next write arrives. */
+    const size_t queued = lineQueuedCost(fixture.app, true).bytes;
     sendBytes(0, 37);
-    gnsRequire(tunnelReceiverPayloadPending(fixture.client, fixture.app, true),
+    gnsRequire(tunnelReceiverPayloadPending(fixture.client, fixture.app, true) &&
+                   lineQueuedCost(fixture.app, true).bytes == queued + 37 &&
+                   lineInputCost(fixture.app, true).charge == lineQueuedCost(fixture.app, true).charge,
                "a later write entered the session during native pressure");
     /* Acknowledgements clear the local hold a moment after the last byte has arrived. The carrier is still paused,
      * so the application hears no resume however long the test waits; the wait only gives a wrong resume time to
@@ -1311,6 +1329,8 @@ static void casePressure(void)
     gnsRequire(pumpUntil(transferDone), "held bytes were not delivered");
     pumpFor(300);
     gnsRequire(fixture.app_resumes == 1, "clearing the local hold released the carrier's pause");
+    gnsRequire(lineInputCost(fixture.app, true).charge == 0,
+               "acknowledged writes retained application input during carrier pressure");
     tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
     gnsRequire(pumpUntil(appResumed) && fixture.app_resumes == 2,
                "the application was not resumed once both reasons cleared");

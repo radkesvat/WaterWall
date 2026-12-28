@@ -8,6 +8,9 @@ void halfduplexserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
     switch (ls->state)
     {
     case kCsUnkown:
+        if (tunnelInputBytes(t, l, true))
+            tunnelFailLine(t, l);
+        return;
     case kCsDownloadInTable:
     case kCsTransportMigrated:
     case kCsTransportFinishPending:
@@ -30,7 +33,7 @@ void halfduplexserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
         }
         else
         {
-            const bool lost = service->startup_initial || bufferqueueGetEntryCount(&service->startup_pending) != 0 ||
+            const bool lost = tunnelInputHasItem(service->upload_tunnel, service->upload_line, true) ||
                               tunnelPayloadPending(main, true) ||
                               tunnelReceiverPayloadPending(service->upload_tunnel, service->upload_line, true);
             halfduplexserverCloseGroup(t, main, l, lost ? "download ended before upload" : NULL);
@@ -43,6 +46,8 @@ void halfduplexserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
         tunnel_t                  *owner    = halfduplexserverOwner(t);
         halfduplexserver_lstate_t *service  = lineGetState(main, owner);
         halfduplexserver_lstate_t *download = lineGetState(service->download_line, service->download_tunnel);
+        if (! halfduplexserverTakeDetachedUpload(t, l, &service->detached))
+            return;
         download->upload_line               = NULL;
         download->upload_tunnel             = NULL;
         service->upload_line                = NULL;
@@ -53,8 +58,7 @@ void halfduplexserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
         halfduplexserverBeginServiceClose(owner, main, tunnelFinishTimeMS(t, l) + kCloseDrainTimeoutMs);
         /* A service on a secondary branch has a different owning tunnel.
          * Its next owner turn also orders any outstanding Init and bytes. */
-        if (owner == t && service->startup_initial == NULL &&
-            bufferqueueGetEntryCount(&service->startup_pending) == 0 && ! tunnelDeliveryPending(main, true))
+        if (owner == t && ! bufferqueueGetEntryCount(&service->detached) && ! tunnelDeliveryPending(main, true))
             halfduplexserverCloseGroup(t, main, NULL, NULL);
         else
             halfduplexserverScheduleStartup(owner, main);

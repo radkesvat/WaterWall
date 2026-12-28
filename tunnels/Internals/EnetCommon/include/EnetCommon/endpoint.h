@@ -28,9 +28,9 @@ typedef struct enet_output_s
      * common code publishes the association before sending Init. Creation uses the runtime's fatal OOM policy. */
     line_t *(*create_application)(tunnel_t *t, line_t *carrier);
     TunnelFlowRoutineEst     application_est;
-    TunnelFlowRoutinePayload application_payload;
+    TunnelPayloadSender      application_payload;
     TunnelFlowRoutineEst     carrier_est;
-    TunnelFlowRoutinePayload carrier_payload;
+    TunnelPayloadSender      carrier_payload;
 } enet_output_t;
 
 /* Creates the tunnel with the shared state, the parsed settings and the lifecycle hooks. The node registers its

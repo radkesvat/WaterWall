@@ -280,7 +280,7 @@ bool enetEndpointPrepareInit(tunnel_t *t, line_t *line)
         ts->role == kEnetClientEndpoint ? kAddressContextTransportTcp : kAddressContextTransportUdp;
     if (! endpointAdmissionOpen(ts, wid))
         return false;
-    if (addresscontextSelectTransport(destination, transport) == 0)
+    if (lineSelectInputTransport(t, line, transport) == 0)
     {
         tunnelLogTransportRefusal(t, destination, transport);
         return false;
@@ -550,5 +550,6 @@ tunnel_t *enetEndpointCreate(node_t *node, enet_endpoint_role_t role, const enet
     t->onWorkerQuiesce  = endpointOnWorkerQuiesce;
     t->onWorkerStop     = endpointOnWorkerStop;
     t->onDestroy        = endpointOnDestroy;
+    t->separate_input_lines = true;
     return t;
 }

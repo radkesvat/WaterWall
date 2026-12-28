@@ -150,9 +150,10 @@ This tunnel is useful when transport is stream-oriented but packet boundaries mu
 
 Ownership is global to the tunnel instance, not per worker.
 
-When a data line is initialized from the previous side, `StreamToPackets` creates a read stream parser for it and
-registers it as a **candidate**. A candidate is tracked but not selectable: it carries no return traffic until it
-produces its first valid IPv4 packet, or a valid sensitive-mode heartbeat.
+At Init, `StreamToPackets` accepts a TCP or UDP offer. It chooses TCP
+when both are available and refuses a line with no usable transport.
+It registers the line as a **candidate**. The first valid IPv4 packet
+or sensitive-mode heartbeat activates the candidate for return traffic.
 
 The source identity is the concrete source IP from the line's source address context. The port is deliberately not
 part of it: `TcpListener` stores the local listener port there, and reconnects use fresh ephemeral ports. Lines with
@@ -205,9 +206,7 @@ From the next side, it behaves like a packet-producing/consuming boundary adapte
 
 #### Packet extraction
 
-Incoming upstream data is buffered until a complete IPv4 packet is available.
-
-The tunnel then:
+The decoder reads upstream data from WaterWall's carrier input. For each packet it
 
 - checks for at least a full minimum IPv4 header
 - reads the IPv4 total-length field
@@ -229,8 +228,8 @@ guaranteed on every step.
 
 When packet payload arrives back from the next side:
 
-- the checksum request is taken and cleared at callback entry, before any drop;
-  any saved request is applied only to this packet before sending
+- the bridge takes and clears the checksum request at callback entry, before any drop
+- if a requested checksum repair fails, the bridge drops only that packet
 - the packet must meet the decoder's basic IPv4 framing geometry: version 4, a
   header of at least 20 bytes fitting within the declared total length, and a
   total length matching the buffer within `kMaxAllowedPacketLength`
@@ -262,7 +261,7 @@ The bridge stays in the path to parse packets and track the active source.
 
 A return packet waiting behind a blocked receiver stays on the selected
 carrier. It must still match the active source generation when the receiver
-opens. Finish or Abort cancels the writer and parser for that carrier.
+opens. After the receiver closes, outstanding returns have no destination.
 Sensitive-mode Pong replies may cross an advisory hold without making the line
 eligible for ordinary return traffic.
 
@@ -289,31 +288,23 @@ When `sensitive-mode` is enabled:
   protocol number and an all-`0xFF` payload), it treats it as a heartbeat ping instead of a real packet
 - while the stream accepts replies, it sends a matching packet downstream with an all-`0xDD` payload
 - if the reader closes, it skips obsolete Pongs so packet processing can continue until Finish
-- Finish cancels any packet still awaiting a deferred source check
+- a clean Finish waits for complete admitted packets to pass the source check
+- a truncated TCP packet at EOF fails that carrier, and Abort cancels remaining work immediately
 - neither the ping nor the pong is forwarded to the packet side
 
 #### Buffering limits
 
-Complete packets in the current delivery are extracted before incomplete-input
-retention is checked, including deliveries larger than 128 KiB. The parser leaves
-fewer than 1,500 logical bytes when it needs more input. Oversized backing storage
-for that suffix is compacted; its allocation allowance is the larger of 128 KiB
-and one best-fit allocation for the suffix with the required padding.
+On TCP, WaterWall keeps unread bytes on the carrier. A partial IPv4
+packet needs fewer than 1,500 bytes of retained input. A large delivery
+can contain many complete packets. The bridge processes them in order
+and lets other work run between batches. WaterWall charges the unread
+part and later queued reads to the same line budget. It compacts oversized
+storage as the remaining data shrinks. Exceeding a hard limit aborts only
+that carrier.
 
-A deferred batch may hold up to 16 MiB of data and 16 MiB of storage,
-including one extracted packet. Empty input retains nothing.
-While waiting to recheck a packet's source, the busy parser can admit
-more reads. Its private queue allows 128 KiB of data and 2 MiB of storage,
-including a queued read that has become active. Exceeding a parser limit
-closes only this carrier.
-
-A paused UDP listener drops arriving datagrams. To allow short bursts,
-the bridge pauses an exact UDP source when the private queue reaches
-64 KiB of data or 1 MiB of storage. Other sources pause on the first
-queued read. A large active batch can pause any source immediately.
-While the reader gate is closed, later reads wait in WaterWall under
-the carrier's normal queue budget. After the batch drains, queued reads
-can complete a partial packet before the reader resumes.
+On UDP, each datagram stands alone. It can contain several complete IPv4
+packets. The bridge discards a truncated tail and starts the next datagram
+at a fresh packet boundary. An empty datagram produces no packet.
 
 Each selected carrier can queue up to 2 MiB of return packet data and 8 MiB
 of buffer storage. The worker drops excess packets and rechecks ownership

@@ -84,8 +84,9 @@ void tundeviceOnIPPacketReceived(tun_device_t *tdev, void *userdata, sbuf_t *buf
     packettunnelLifecycleAnchorPublish(t, l, buf);
 }
 
-void tundeviceTunnelWritePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t tundeviceTunnelWritePayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
 
     tundevice_tstate_t *state = tunnelGetState(t);
     tun_device_t       *tdev  = state->tdev;
@@ -99,7 +100,7 @@ void tundeviceTunnelWritePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                  sbufGetLength(buf));
         }
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
 
 #if LOG_PACKET_INFO
@@ -109,11 +110,12 @@ void tundeviceTunnelWritePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (UNLIKELY(! tundeviceIsUp(tdev)))
     {
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
 
     if (! tundeviceWrite(tdev, buf))
     {
         lineReuseBuffer(l, buf);
     }
+    return kInputReady;
 }

@@ -137,8 +137,9 @@ typedef struct httpserver_fixture_s
     bool             carrier_closes_on_resume;
 } httpserver_fixture_t;
 
-static void finishServerFromPrevOnFirstPayload(tunnel_t *prev, line_t *line, sbuf_t *buf)
+static input_result_t finishServerFromPrevOnFirstPayload(tunnel_t *prev, line_t *line, input_t *input)
 {
+    sbuf_t      *buf   = inputTake(input);
     twf_trace_t *trace = twfTrace(prev);
     ++trace->prev_payload;
     trace->prev_payload_bytes += sbufGetLength(buf);
@@ -159,6 +160,7 @@ static void finishServerFromPrevOnFirstPayload(tunnel_t *prev, line_t *line, sbu
 
     twfRequireEqualU32(trace->prev_payload, 1, "HttpServer sent payload after the previous direction finished");
     tunnelCloseFrom(prev, line);
+    return kInputReady;
 }
 
 static void initializeService(tunnel_t *next, line_t *line)
@@ -180,7 +182,7 @@ static const uint8_t kOpeningRequest[] = HTTP2_MAGIC "\x00\x00\x00\x04\x00\x00\x
                                                      "unit.test";
 
 static void    fixtureFeedWire(httpserver_fixture_t *fixture, const uint8_t *bytes, uint32_t length);
-static void    discardSetupWire(tunnel_t *prev, line_t *line, sbuf_t *buf);
+static input_result_t discardSetupWire(tunnel_t *prev, line_t *line, input_t *input);
 static sbuf_t *fixturePayload(httpserver_fixture_t *fixture, uint32_t length);
 
 static void relayInit(tunnel_t *relay, line_t *wire)
@@ -507,10 +509,12 @@ static void caseUnacceptedWireStop(http_version_mode_t mode)
     fixtureTeardown(&fixture);
 }
 
-static void discardSetupWire(tunnel_t *prev, line_t *line, sbuf_t *buf)
+static input_result_t discardSetupWire(tunnel_t *prev, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard prev;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static nghttp2_ssize deferRequestBody(nghttp2_session *session, int32_t stream_id, uint8_t *buf, size_t length,
@@ -638,15 +642,17 @@ static void caseWebSocketPongClosesWire(void)
     fixtureTeardown(&fixture);
 }
 
-static void nestedWebSocketControl(tunnel_t *prev, line_t *wire, sbuf_t *buf)
+static input_result_t nestedWebSocketControl(tunnel_t *prev, line_t *wire, input_t *input)
 {
+    sbuf_t               *buf     = inputTake(input);
     httpserver_fixture_t *fixture = container_of(twfTrace(prev), httpserver_fixture_t, trace);
-    twfPrevPayload(prev, wire, buf);
+    twfRecordPrevPayload(prev, wire, buf);
     if (fixture->trace.prev_payload == 1)
     {
         const uint8_t ping[] = {0x89, 0x81, 1, 2, 3, 4, 'x' ^ 1};
         fixtureFeedWire(fixture, ping, sizeof(ping));
     }
+    return kInputReady;
 }
 
 static void caseWebSocketDataWithoutHeadroom(void)
@@ -682,7 +688,7 @@ static void fixtureDetectHttp2(httpserver_fixture_t *fixture, uint32_t split)
     {
         fixtureFeedWire(fixture, kOpeningRequest, split);
         twfRequire(lineIsAlive(fixture->line) && ls->runtime_proto == kHttpServerRuntimeUnknown &&
-                       bufferstreamGetLength(&ls->in_stream) == split,
+                       tunnelInputBytes(fixture->http, fixture->line, true) == split,
                    "server consumed a partial HTTP/2 preface as an HTTP/1 request");
     }
     fixtureFeedWire(fixture, kOpeningRequest + split, sizeof(kOpeningRequest) - 1 - split);
@@ -703,12 +709,13 @@ static void caseFragmentedHttp2Preface(void)
     }
 }
 
-static void nestedHttp2Response(tunnel_t *prev, line_t *wire, sbuf_t *buf)
+static input_result_t nestedHttp2Response(tunnel_t *prev, line_t *wire, input_t *input)
 {
+    sbuf_t               *buf     = inputTake(input);
     httpserver_fixture_t *fixture = container_of(twfTrace(prev), httpserver_fixture_t, trace);
-    twfPrevPayload(prev, wire, buf);
+    twfRecordPrevPayload(prev, wire, buf);
     if (fixture->trace.prev_payload != 1)
-        return;
+        return kInputReady;
 
     /* The outer HEADERS frame is only partly handed off. Both a new DATA
      * provider and control output must wait until its remaining bytes pass. */
@@ -717,6 +724,7 @@ static void nestedHttp2Response(tunnel_t *prev, line_t *wire, sbuf_t *buf)
     sbuf_t *second = fixturePayload(fixture, 1);
     sbufWrite(second, "B", 1);
     tunnelDownstreamPayload(fixture->http, fixture->service, second);
+    return kInputReady;
 }
 
 static void caseNestedHttp2Response(void)
@@ -872,8 +880,9 @@ static void caseHttp2ResetWhileResponseBlocked(void)
     fixtureTeardown(&fixture);
 }
 
-static void finishServiceFromNextPayload(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t finishServiceFromNextPayload(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t      *buf   = inputTake(input);
     twf_trace_t *trace = twfTrace(next);
     ++trace->next_payload;
     trace->next_payload_bytes += sbufGetLength(buf);
@@ -882,6 +891,7 @@ static void finishServiceFromNextPayload(tunnel_t *next, line_t *line, sbuf_t *b
     twfRequireEqualU32(trace->next_payload, 1, "queued request DATA reached the finished service");
     tunnelCloseFrom(next, line);
     twfRequire(! lineCanStartWork(line, next), "retired service started new work");
+    return kInputReady;
 }
 
 static void fixtureFeedData(httpserver_fixture_t *fixture, uint32_t frame_count)
@@ -912,14 +922,16 @@ static void fixtureIncreaseResponseWindow(httpserver_fixture_t *fixture, uint32_
     tunnelUpstreamPayload(fixture->http, fixture->line, input);
 }
 
-static void pauseDuringResponseCredit(tunnel_t *prev, line_t *wire, sbuf_t *buf)
+static input_result_t pauseDuringResponseCredit(tunnel_t *prev, line_t *wire, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(wire, buf);
     prev->fnPayloadD = discardSetupWire;
     /* Force a worker yield while the first write holds the wire. */
     for (unsigned i = 0; i < 2 * kTunnelDispatchQuantum; ++i)
         tunnelNextUpstreamPayload(prev, wire, bufferpoolGetSmallBuffer(lineGetBufferPool(wire)));
     tunnelHoldPressure(prev, wire, false);
+    return kInputReady;
 }
 
 static void caseHttp2ResponsePressure(void)
@@ -1133,16 +1145,18 @@ static void caseWebSocketPeerClose(uint32_t window, bool expire)
     fixtureTeardown(&fixture);
 }
 
-static void peerCloseDuringData(tunnel_t *prev, line_t *wire, sbuf_t *buf)
+static input_result_t peerCloseDuringData(tunnel_t *prev, line_t *wire, input_t *input)
 {
+    sbuf_t               *buf     = inputTake(input);
     httpserver_fixture_t *fixture = container_of(twfTrace(prev), httpserver_fixture_t, trace);
-    twfPrevPayload(prev, wire, buf);
+    twfRecordPrevPayload(prev, wire, buf);
     if (fixture->trace.capture_len != 2)
-        return;
+        return kInputReady;
     /* A peer Close arrives during the first piece of an outbound DATA frame. */
     const uint8_t close[] = {0, 0, 6, NGHTTP2_DATA, 0, 0, 0, 0, 1, 0x88, 0x80, 1, 2, 3, 4};
     fixtureFeedWire(fixture, close, sizeof(close));
     twfRequire(lineIsAlive(wire) && fixture->trace.prev_finish == 0, "nested Close interrupted a DATA frame");
+    return kInputReady;
 }
 
 static void caseWebSocketPeerCloseDuringData(void)
@@ -1459,12 +1473,14 @@ static void caseHttp2DrainDeadline(uint32_t timeout_ms, bool complete, bool befo
     fixtureTeardown(&fixture);
 }
 
-static void expireDrainDuringResponseOutput(tunnel_t *prev, line_t *line, sbuf_t *buf)
+static input_result_t expireDrainDuringResponseOutput(tunnel_t *prev, line_t *line, input_t *input)
 {
-    twfPrevPayload(prev, line, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordPrevPayload(prev, line, buf);
     twfRequire(line->close_deadline_ms != 0, "final output began before publishing the drain deadline");
     /* The loop cache stays unchanged while this synchronous downstream callback runs. */
     now_us = line->close_deadline_ms * 1000;
+    return kInputReady;
 }
 
 static void caseHttp2DrainExpiresDuringFinalOutput(void)

@@ -36,7 +36,7 @@ static void finishDrain(connectionfisherclient_lstate_t *ls, const char *reason)
     if (reason != NULL)
         LOGW("ConnectionFisherClient: %s with %zu undelivered upstream bytes",
              reason,
-             bufferqueueGetLength(&ls->pending_up));
+             ls->detached_upload ? sbufGetLength(ls->detached_upload) : (size_t) 0);
     closeDrainEnd(&ls->close_drain);
     if (reason != NULL)
         tunnelFailLine(ls->owner, ls->line);
@@ -63,56 +63,60 @@ static void drainPendingUploads(void *userdata)
         (main_line != NULL ? ! tunnelDispatchAdmitCallback(main_line, t) : ! closeDrainIsActive(&ls->close_drain)))
         return;
 
-    connectionfisherclient_lstate_t *queue_owner     = main_line == NULL ? ls : lineGetState(main_line, t);
-    size_t                           bytes_submitted = 0;
-    unsigned                         pieces_left     = 64;
-    for (;;)
+    if (main_line && tunnelDispatchHasRunnableEntries(main_line))
     {
-        if (main_line == NULL && closeDrainTimeRemaining(&ls->close_drain) == 0)
-        {
-            finishDrain(ls, "close drain deadline ended");
-            return;
-        }
-        // Wait on the endpoint with unfinished work. Parked main input
-        // depends on this drain and must not prevent the next write.
-        if (main_line && tunnelDispatchHasRunnableEntries(main_line))
-        {
-            const bool waiting = tunnelNotifyIdle(t, main_line, true, false);
-            discard    waiting;
-            return;
-        }
-        if (tunnelDeliveryPending(child, true))
-        {
-            const bool waiting = tunnelNotifyDelivery(t, child, true, false);
-            discard    waiting;
-            return;
-        }
-        if (bufferqueueGetEntryCount(&queue_owner->pending_up) == 0)
-        {
-            if (main_line == NULL)
-                finishDrain(ls, NULL);
-            else if (! pairedConsumerPaused(t, child, true))
-            {
-                bufferqueueDestroy(&queue_owner->pending_up);
-                tunnelReleaseUpstreamInput(t, main_line);
-            }
-            return;
-        }
-        if (pairedWaitWritable(t, child, true))
-            return;
-        if (pieces_left-- == 0 || bytes_submitted >= kTunnelPayloadHandoffBytes)
-        {
-            connectionfisherclientScheduleUploadDrain(ls);
-            return;
-        }
-        sbuf_t *buf = tunnelPopStreamPiece(child, &queue_owner->pending_up);
-        bytes_submitted += sbufGetLength(buf);
-        if (tunnelSubmitPayload(t, child, true, buf, NULL, NULL) == kTunnelPayloadRefused)
-        {
-            tunnelFailLine(t, child);
-            return;
-        }
+        if (! tunnelNotifyIdle(t, main_line, true, false))
+            tunnelFailLine(t, main_line);
+        return;
     }
+    if (! main_line && ! closeDrainTimeRemaining(&ls->close_drain))
+    {
+        finishDrain(ls, "close drain deadline ended");
+        return;
+    }
+    if (tunnelDeliveryPending(child, true))
+    {
+        if (! tunnelNotifyDelivery(t, child, true, false))
+            tunnelFailLine(t, child);
+        return;
+    }
+
+    if (main_line)
+    {
+        if (tunnelInputHasItem(t, main_line, true) && pairedWaitWritable(t, child, true))
+            return;
+        if (! pairedConsumerPaused(t, child, true))
+        {
+            // Release the independently mapped transport hold. WW keeps
+            // the callback hold through the last handoff and ordered replay.
+            tunnelReleaseUpstreamInput(t, main_line);
+            tunnelResumeInput(t, main_line, true);
+        }
+        return;
+    }
+
+    if (! ls->detached_upload)
+    {
+        finishDrain(ls, NULL);
+        return;
+    }
+    if (pairedWaitWritable(t, child, true))
+        return;
+    sbuf_t *buf = tunnelTakeStreamPiece(child, &ls->detached_upload);
+    if (tunnelSubmitPayload(t, child, true, buf, NULL, NULL) == kTunnelPayloadRefused)
+    {
+        tunnelFailLine(t, child);
+        return;
+    }
+    if (ls->detached_upload)
+        connectionfisherclientScheduleUploadDrain(ls);
+    else if (tunnelDeliveryPending(child, true))
+    {
+        if (! tunnelNotifyDelivery(t, child, true, false))
+            tunnelFailLine(t, child);
+    }
+    else
+        finishDrain(ls, NULL);
 }
 
 void connectionfisherclientScheduleUploadDrain(connectionfisherclient_lstate_t *ls)
@@ -121,8 +125,9 @@ void connectionfisherclientScheduleUploadDrain(connectionfisherclient_lstate_t *
         tunnelNotifyPending(ls->owner, ls->line, true, kNotifyDelivery | kNotifyWritable) ||
         (ls->main_line && tunnelNotifyPending(ls->owner, ls->main_line, true, kNotifyIdle)))
         return;
-    if (ls->main_line == NULL ? ! closeDrainIsActive(&ls->close_drain)
-                              : ! tunnelInputHeld(ls->owner, ls->main_line, true))
+    if (ls->main_line == NULL
+            ? ! closeDrainIsActive(&ls->close_drain)
+            : ! tunnelInputHeld(ls->owner, ls->main_line, true) && ! tunnelInputHasItem(ls->owner, ls->main_line, true))
         return;
     /* Child cleanup cancels the wake. The upload drain checks its slot before work.
      * Quiescence can refuse a wake. Stop owns every group and detached drain. */
@@ -141,12 +146,13 @@ bool connectionfisherclientTransferWinner(tunnel_t *t, line_t *main)
     connectionfisherclient_lstate_t *child = lineGetState(winner, t);
     assert(child->main_line == main && child->child_handshake_complete && ls->open_child_count == 1);
 
-    if (bufferqueueGetEntryCount(&ls->pending_up) == 0)
+    input_t *input = tunnelInput(t, main, true);
+    if (! inputHasItem(input))
     {
         if (! tunnelPayloadPending(winner, true))
             return true; // Main cleanup closes the winner with the rest of the group.
         /* Read EOF can seal the transport while WW still owes an earlier
-         * upload. Only bytes in our private FIFO need a new submission. */
+         * upload. Only an unread suffix would need a new submission. */
         if (! tunnelDispatchAdmitCallback(winner, t))
             return false;
     }
@@ -163,8 +169,11 @@ bool connectionfisherclientTransferWinner(tunnel_t *t, line_t *main)
         return false;
     }
 
-    child->pending_up = ls->pending_up;
-    bufferqueueInitEmpty(&ls->pending_up);
+    if (inputHasItem(input))
+    {
+        child->detached_upload = inputTake(input);
+        assert(! inputHasItem(input));
+    }
     ls->child_lines[child->child_slot] = NULL;
     ls->selected_child                 = NULL;
     ls->open_child_count               = 0;
@@ -245,7 +254,7 @@ void connectionfisherclientStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle
 
 /* This runs in the winning child's downstream frame. Every other line
  * queues, so detach all losing associations before any callback can run. */
-static void selectChild(tunnel_t *t, line_t *child)
+static void selectChild(tunnel_t *t, line_t *child, stream_input_t *stream)
 {
     connectionfisherclient_lstate_t *ls        = lineGetState(child, t);
     line_t                          *main_line = ls->main_line;
@@ -291,8 +300,8 @@ static void selectChild(tunnel_t *t, line_t *child)
 
     if (tunnelFinishIsDeferred(t, main_line))
     {
-        bufferstreamDestroy(&ls->read_stream);
-        ls->read_stream = (buffer_stream_t) {0};
+        if (streamAvailable(stream))
+            streamConsume(stream, streamAvailable(stream));
         if (! tunnelRequestTurn(t, main_line, true, true))
             tunnelFailLine(t, main_line);
         return;
@@ -302,55 +311,30 @@ static void selectChild(tunnel_t *t, line_t *child)
 
     /* A coalesced body is the first reply. Its submission precedes any
      * request induced by the owner or the independent backlog producer. */
-    if (! bufferstreamIsEmpty(&ls->read_stream))
-        tunnelPrevDownstreamPayload(t, main_line, bufferstreamFullRead(&ls->read_stream));
-    bufferstreamDestroy(&ls->read_stream);
-    ls->read_stream = (buffer_stream_t) {0};
+    while (streamAvailable(stream))
+    {
+        sbuf_t *body = streamTakeBytes(stream, min(streamAvailable(stream), (size_t) kTunnelPayloadHandoffBytes));
+        if (! body)
+            return;
+        tunnelPrevDownstreamPayload(t, main_line, body);
+    }
     connectionfisherclientScheduleUploadDrain(ls);
 }
 
-void connectionfisherclientHandleChildHandshakePayload(tunnel_t *t, line_t *child_l, sbuf_t *buf)
+void connectionfisherclientReadReply(tunnel_t *t, line_t *child, stream_input_t *stream)
 {
-    connectionfisherclient_lstate_t *child_ls = lineGetState(child_l, t);
-
-    if (sbufGetLength(buf) == 0)
-    {
-        lineReuseBuffer(child_l, buf);
+    streamDiscardEmpty(stream);
+    if (streamAvailable(stream) < kConnectionFisherHandshakeLength)
         return;
-    }
-    const size_t limit = kConnectionFisherHandshakeLength + kConnectionFisherMaxPendingUpBytes;
-    if (sbufGetLength(buf) > limit - bufferstreamGetLength(&child_ls->read_stream))
-    {
-        LOGW("ConnectionFisherClient: closing child connection: reply and coalesced application data exceeded "
-             "the pending limit (retained_bytes=%zu, incoming_bytes=%zu, limit_bytes=%zu)",
-             bufferstreamGetLength(&child_ls->read_stream),
-             sbufGetLength(buf),
-             limit);
-        lineReuseBuffer(child_l, buf);
-        tunnelFailLine(t, child_l);
+    const uint8_t *reply = streamPeek(stream, kConnectionFisherHandshakeLength);
+    if (! reply)
         return;
-    }
-
-    buf = sbufEnsureOrdinary(lineGetBufferPool(child_l), buf);
-    bufferstreamPush(&child_ls->read_stream, buf);
-
-    if (bufferstreamGetLength(&child_ls->read_stream) < kConnectionFisherHandshakeLength)
-    {
-        return;
-    }
-
-    sbuf_t *reply = bufferstreamReadExact(&child_ls->read_stream, kConnectionFisherHandshakeLength);
-    bool    valid =
-        memoryCompare(sbufGetRawPtr(reply), kConnectionFisherClientReply, kConnectionFisherHandshakeLength) == 0;
-
-    lineReuseBuffer(child_l, reply);
-
-    if (! valid)
+    if (! memoryEqual(reply, kConnectionFisherClientReply, kConnectionFisherHandshakeLength))
     {
         LOGW("ConnectionFisherClient: child line received bytes that do not match the ConnectionFisher reply");
-        tunnelFailLine(t, child_l);
+        tunnelFailLine(t, child);
         return;
     }
-
-    selectChild(t, child_l);
+    streamConsume(stream, kConnectionFisherHandshakeLength);
+    selectChild(t, child, stream);
 }

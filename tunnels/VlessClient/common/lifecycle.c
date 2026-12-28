@@ -1,4 +1,4 @@
-#include "../../Internals/paired_pressure.h"
+#include "ProxyClientCommon/udp_progress.h"
 #include "internal.h"
 
 static void setLineProtocol(line_t *l, uint8_t protocol)
@@ -46,10 +46,7 @@ void vlessclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
         other->application_line = other->carrier_line = NULL;
         other->phase                                  = kVlessClientPhaseClosed;
         ls->application_line = ls->carrier_line = NULL;
-        if (reason == kLineCleanupAbort)
-            tunnelFailLine(t, peer);
-        else
-            tunnelCloseFrom(t, peer);
+        proxyClientClosePeer(t, peer, app, reason);
     }
     vlessclientLinestateDestroy(ls);
 }

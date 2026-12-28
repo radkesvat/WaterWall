@@ -6,6 +6,8 @@
 
 static void authenticationclientInitializeCallbacks(tunnel_t *t)
 {
+    t->required_input_downstream =
+        kAuthenticationClientMaxResponsePayload + kAuthenticationClientResponseEnvelopeHeaderSize;
     t->fnInitU    = &authenticationclientTunnelUpstreamInit;
     t->fnFinishU  = &authenticationclientTunnelUpstreamFinish;
     t->fnPayloadU      = &authenticationclientTunnelUpstreamPayload;

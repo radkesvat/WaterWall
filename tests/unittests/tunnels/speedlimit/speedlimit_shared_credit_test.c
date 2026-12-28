@@ -1,7 +1,7 @@
 /*
  * CTest: waterwall.speedlimit_shared_credit_unit.
  * Two bound worker threads start with one complete bucket each, or one
- * between them. The losing writer must retain exactly its own FIFO and
+ * between them. The losing writer must leave its own WW input intact and
  * final Finish must release it on that worker. No timing or throughput oracle.
  */
 #include "SpeedLimit/interface.h"
@@ -45,13 +45,15 @@ static void receiverInit(tunnel_t *t, line_t *line)
     discard probeFor(line);
 }
 
-static void receiverPayload(tunnel_t *t, line_t *line, sbuf_t *buffer)
+static input_result_t receiverPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t         *buffer = inputTake(input);
     discard         t;
     credit_probe_t *probe = probeFor(line);
     twfRequire(probe->output == NULL && probe->finishes == 0, "duplicate or post-Finish output");
     /* Leave buffer ledger operations on the coordinator after the join. */
     probe->output = buffer;
+    return kInputReady;
 }
 
 static void receiverFinish(tunnel_t *t, line_t *line)
@@ -163,10 +165,12 @@ static void openReceiver(tunnel_t *t, line_t *line)
     discard line;
 }
 
-static void countDelivered(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t countDelivered(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     received[t->next == NULL] += sbufGetLength(buf);
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static sbuf_t *payload(line_t *line, size_t length)

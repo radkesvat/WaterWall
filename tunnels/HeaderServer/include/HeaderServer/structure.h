@@ -21,8 +21,10 @@ typedef struct headerserver_tstate_s
 
 typedef struct headerserver_lstate_s
 {
-    buffer_stream_t      read_stream;
-    next_init_gate_t     gate;
+    next_init_gate_t gate;
+    uint16_t         proxy_remaining;
+    uint16_t         proxy_port;
+    ip_addr_t        proxy_ip;
 } headerserver_lstate_t;
 
 enum
@@ -42,9 +44,9 @@ WW_EXPORT tunnel_t    *headerserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t headerserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void headerserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void headerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t headerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 bool headerserverLoadSettings(headerserver_tstate_t *ts, const cJSON *settings);
-void headerserverLinestateInitialize(headerserver_lstate_t *ls, line_t *l);
+void headerserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void headerserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void headerserverOpen(tunnel_t *t, line_t *l, sbuf_t *first);

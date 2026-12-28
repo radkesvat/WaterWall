@@ -257,8 +257,9 @@ static void drainPeer(mxb_fixture_t *fixture)
     }
 }
 
-static void wirePayload(tunnel_t *wire, line_t *child, sbuf_t *buf)
+static input_result_t wirePayload(tunnel_t *wire, line_t *child, input_t *input)
 {
+    sbuf_t        *buf     = inputTake(input);
     mxb_fixture_t *fixture = *(mxb_fixture_t **) tunnelGetState(wire);
     mxbRequire(child == fixture->child && ! fixture->wire_finish_calls, "unexpected TLS wire delivery");
     tlsPeerAccept(fixture->peer, sbufGetRawPtr(buf), sbufGetLength(buf));
@@ -269,6 +270,7 @@ static void wirePayload(tunnel_t *wire, line_t *child, sbuf_t *buf)
         drainPeer(fixture);
     }
     lineReuseBuffer(child, buf);
+    return kInputReady;
 }
 
 static void wireFinish(tunnel_t *wire, line_t *child)

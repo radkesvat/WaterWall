@@ -3,15 +3,16 @@
 #include "RealityCommon/record.h"
 #include "loggers/network_logger.h"
 
-static realityclient_read_result_t realityclientTryReadCompleteTlsRecord(buffer_stream_t *stream, sbuf_t **record)
+static realityclient_read_result_t realityclientTryReadCompleteTlsRecord(stream_input_t *stream, sbuf_t **record)
 {
-    if (bufferstreamGetLength(stream) < kRealityV2TlsRecordHeaderSize)
+    if (streamAvailable(stream) < kRealityV2TlsRecordHeaderSize)
     {
         return kRealityFrameNeedMore;
     }
 
-    uint8_t header[kRealityV2TlsRecordHeaderSize];
-    bufferstreamCopyBytesAt(stream, 0, header, sizeof(header));
+    const uint8_t *header = streamPeek(stream, kRealityV2TlsRecordHeaderSize);
+    if (! header)
+        return kRealityFrameFailed;
     bool plausible_type = header[0] == 0x14 || header[0] == 0x15 || header[0] == 0x16 || header[0] == 0x17;
     if (! plausible_type || header[1] != 0x03 || header[2] != 0x03)
     {
@@ -25,12 +26,12 @@ static realityclient_read_result_t realityclientTryReadCompleteTlsRecord(buffer_
     }
 
     uint32_t record_len = kRealityV2TlsRecordHeaderSize + body_len;
-    if (bufferstreamGetLength(stream) < record_len)
+    if (streamAvailable(stream) < record_len)
     {
         return kRealityFrameNeedMore;
     }
-    *record = bufferstreamReadExact(stream, record_len);
-    return kRealityFrameOk;
+    *record = streamTakeBytes(stream, record_len);
+    return *record ? kRealityFrameOk : kRealityFrameFailed;
 }
 
 bool realityclientSendHandoffControl(tunnel_t *t, line_t *l, uint8_t record_kind)
@@ -78,7 +79,7 @@ bool realityclientSendHandoffControl(tunnel_t *t, line_t *l, uint8_t record_kind
     return true;
 }
 
-static bool realityclientCompleteTls13Handoff(tunnel_t *t, line_t *l)
+static bool realityclientCompleteTls13Handoff(tunnel_t *t, line_t *l, stream_input_t *stream)
 {
     realityclient_tstate_t *ts = tunnelGetState(t);
     realityclient_lstate_t *ls = lineGetState(l, t);
@@ -87,12 +88,6 @@ static bool realityclientCompleteTls13Handoff(tunnel_t *t, line_t *l)
     {
         realityclientCloseLineBidirectional(t, l);
         return false;
-    }
-
-    sbuf_t *buffered_after_ack = bufferstreamFullRead(&ls->handoff_stream);
-    if (buffered_after_ack != NULL)
-    {
-        bufferstreamPush(&ls->read_stream, buffered_after_ack);
     }
 
     if (! tlsclientTunnelCompleteTakeover(ts->tls_tunnel, l))
@@ -106,36 +101,34 @@ static bool realityclientCompleteTls13Handoff(tunnel_t *t, line_t *l)
     if (! realityclientSendHandoffControl(t, l, kRealityV2RecordKindHandoffConfirm))
         return false;
     realityclientReleaseApplication(t, l);
-    return realityclientProcessDownstream(t, l, NULL);
+    return realityclientProcessDownstream(t, l, stream);
 }
 
-bool realityclientProcessHandoffDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool realityclientProcessHandoffDownstream(tunnel_t *t, line_t *l, stream_input_t *stream)
 {
     realityclient_tstate_t *ts = tunnelGetState(t);
     realityclient_lstate_t *ls = lineGetState(l, t);
     if (ls->phase != kRealityClientPhaseTls13AwaitAck || ! ls->session_keys_ready || ! ls->handoff_request_sent)
     {
-        lineReuseBuffer(l, buf);
         realityclientCloseLineBidirectional(t, l);
         return false;
     }
 
     /* A KeyUpdate response and CONFIRM both reverse through private TLS.
      * Later input cannot enter this slot before Consume has returned. */
-    bufferstreamPush(&ls->handoff_stream, buf);
     while (true)
     {
         sbuf_t                           *record = NULL;
-        const realityclient_read_result_t read_result =
-            realityclientTryReadCompleteTlsRecord(&ls->handoff_stream, &record);
+        const realityclient_read_result_t read_result = realityclientTryReadCompleteTlsRecord(stream, &record);
         if (read_result == kRealityFrameNeedMore)
         {
             return true;
         }
+        if (read_result == kRealityFrameFailed)
+            return false;
         if (read_result == kRealityFrameInvalid)
         {
             LOGW("RealityClient: invalid TLS record during authenticated handoff");
-            bufferstreamEmpty(&ls->handoff_stream);
             realityclientCloseLineBidirectional(t, l);
             return false;
         }
@@ -156,13 +149,12 @@ bool realityclientProcessHandoffDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
             if (ack != kRealityV2ControlAccepted || ls->s2c_recv_seq != 0)
             {
                 LOGW("RealityClient: invalid authenticated handoff ACK");
-                bufferstreamEmpty(&ls->handoff_stream);
                 realityclientCloseLineBidirectional(t, l);
                 return false;
             }
             ls->s2c_recv_seq              = 1;
             ls->handoff_ack_authenticated = true;
-            return realityclientCompleteTls13Handoff(t, l);
+            return realityclientCompleteTls13Handoff(t, l, stream);
         }
 
         tlsclient_post_handshake_result_t consume_result =

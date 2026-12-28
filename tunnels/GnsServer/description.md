@@ -213,6 +213,10 @@ when efficient batching matters more than isolated write latency.
   bytes, including one to three framing bytes per message. That gives
   1,600,000 bytes at `send-mtu=228` and 19,200,000 at `send-mtu=1328` or
   higher. The budget limits memory independently of the packet count.
+- The session shares one budget for accepted stream writes and carrier
+  datagrams waiting for startup or a running callback. Exceeding 2 MiB of
+  payload or 8 MiB of buffer charge there closes the connection. Writes
+  waiting at the WaterWall input gate use the line's own budget.
 - Local send pressure stops new stream input at this node. WaterWall queues
   in-flight writes until the local hold clears. Datagram processing can
   continue to receive acknowledgements. If the application closes while a

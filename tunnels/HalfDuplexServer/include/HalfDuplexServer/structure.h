@@ -13,8 +13,6 @@ enum
     kHLFDIntroSize                   = kHLFDPairIdOffset + kHLFDPairIdSize,
     kHmapCap                         = 16 * 4,
     kMaxBuffering                    = (65535 * 2),
-    kHalfDuplexServerStartupBytes    = 2 * 1024 * 1024,
-    kHalfDuplexServerStartupCharge   = 2 * 1024 * 1024,
     kHalfDuplexServerDetachedUploads = 64,
     kHalfDuplexServerDetachedCharge  = 8 * 1024 * 1024,
 };
@@ -82,7 +80,6 @@ typedef struct halfduplexserver_tstate_s
 
 typedef struct halfduplexserver_lstate_s
 {
-    sbuf_t                *buffering;
     line_t                *upload_line;
     line_t                *download_line;
     line_t                *main_line;
@@ -92,11 +89,10 @@ typedef struct halfduplexserver_lstate_s
     enum connection_status state;
 
     halfduplex_pair_id_t pair_id;
-    // Only the owned main line attaches/owns startup resources.
-    sbuf_t                            *startup_initial;
-    buffer_pool_t                     *startup_pool;
-    buffer_budget_t                    startup_budget;
-    buffer_queue_t                     startup_pending;
+    // A validated upload can outlive its transport. A service or the
+    // detached rendezvous entry owns these pieces only after upload EOF.
+    buffer_queue_t                     detached;
+    size_t                             initial_bytes;
     bool                               startup_active;
     struct halfduplexserver_lstate_s  *next_service;
     struct halfduplexserver_lstate_s **service_link;
@@ -140,11 +136,11 @@ WW_EXPORT api_result_t halfduplexserverTunnelApi(tunnel_t *instance, sbuf_t *mes
 bool halfduplexserverTunnelDescribe(tunnel_t *t, topology_t *graph);
 void halfduplexserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void halfduplexserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void halfduplexserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void halfduplexserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void halfduplexserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t halfduplexserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void halfduplexserverLinestateInitialize(halfduplexserver_lstate_t *ls);
 void halfduplexserverLinestateDestroy(halfduplexserver_lstate_t *ls);
@@ -159,8 +155,7 @@ static inline tunnel_t *halfduplexserverOwner(tunnel_t *t)
 #ifdef WW_HALFDUPLEXSERVER_RENDEZVOUS_TEST_SEAM
 halfduplexserver_pending_decision_t halfduplexserverTestPendingClaim(halfduplexserver_tstate_t *ts,
                                                                      halfduplexserver_lstate_t *ls,
-                                                                     halfduplex_pair_id_t pair_id, bool is_upload,
-                                                                     sbuf_t *buf);
+                                                                     halfduplex_pair_id_t pair_id, bool is_upload);
 void                                halfduplexserverPendingBeforeLockTestSeam(bool is_upload);
 void                                halfduplexserverPendingMissTestSeam(bool is_upload);
 #endif
@@ -178,6 +173,7 @@ void halfduplexserverRegisterService(tunnel_t *t, line_t *main);
 void halfduplexserverBindService(halfduplexserver_lstate_t *service);
 void halfduplexserverScheduleStartup(tunnel_t *t, line_t *main);
 void halfduplexserverCloseGroup(tunnel_t *actor, line_t *main, line_t *finished, const char *reason);
+bool halfduplexserverTakeDetachedUpload(tunnel_t *t, line_t *line, buffer_queue_t *queue);
 void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line);
 void halfduplexserverBeginServiceClose(tunnel_t *t, line_t *main, uint64_t deadline_ms);
 void halfduplexserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);

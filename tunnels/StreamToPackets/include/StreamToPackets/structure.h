@@ -95,10 +95,19 @@ static inline bool streamtopacketsWaitForWrite(tunnel_t *t, line_t *l)
     return true;
 }
 
+typedef struct streamtopackets_publication_s
+{
+    // One whole packet awaiting its final source-generation check. WW
+    // retains the TCP suffix. A UDP record never joins another record.
+    sbuf_t          *ready;
+    sbuf_t          *record;
+    wloop_deferred_t wake;
+    tunnel_drain_t   drain;
+} streamtopackets_publication_t;
+
 typedef struct streamtopackets_lstate_s
 {
-    buffer_stream_t          read_stream; // On stream lines: per-line framed-packet parser state
-    ipv4stream_input_t       read_input;  // Serializes and bounds nested deliveries
+    streamtopackets_publication_t read_input;
     streamtopackets_writer_t writer;
     uint64_t                 line_id;           // Registry identity of this line, unique per tunnel instance
     uint64_t                 source_generation; // Source epoch this line was activated in; zero while a candidate
@@ -145,20 +154,21 @@ void streamtopacketsDrainSelectedWrites(void *userdata);
 void streamtopacketsTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void streamtopacketsTunnelUpstreamEst(tunnel_t *t, line_t *l);
 void streamtopacketsTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void streamtopacketsTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t streamtopacketsTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void streamtopacketsTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void streamtopacketsTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void streamtopacketsTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void streamtopacketsTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t streamtopacketsTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void streamtopacketsTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void streamtopacketsTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
-void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls, buffer_pool_t *pool);
+void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls);
 void streamtopacketsLinestateDestroy(streamtopackets_lstate_t *ls);
 void streamtopacketsRetireLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
-bool streamtopacketsTryReadIPv4Packet(buffer_stream_t *stream, sbuf_t **packet_out);
+extern const tunnel_payload_admission_t streamtopacketsAdmission;
+void                                    streamtopacketsFinishRead(tunnel_t *t, line_t *l);
 bool streamtopacketsIsForwardableIpv4Packet(const sbuf_t *packet);
 bool streamtopacketsFrameMatchesFillByte(const sbuf_t *packet, uint8_t fill_byte);
 bool streamtopacketsValidatePacket(streamtopackets_packet_validation_level_t level, sbuf_t *packet,

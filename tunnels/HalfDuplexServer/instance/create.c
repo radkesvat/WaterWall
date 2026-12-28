@@ -59,6 +59,7 @@ tunnel_t *halfduplexserverTunnelCreate(node_t *node)
 
     halfduplexserver_tstate_t *ts = tunnelGetState(t);
 
+    t->required_input_upstream = kHLFDIntroSize;
     t->onLineCleanup = halfduplexserverCleanup;
     t->onProtocolProgress = halfduplexserverProgress;
     t->fnInitU       = &halfduplexserverTunnelUpstreamInit;
@@ -99,6 +100,7 @@ tunnel_t *halfduplexserverTunnelCreate(node_t *node)
         discard upload_reserved;
     }
 
+    t->separate_input_lines = true;
     tunnel_t *pipe_tunnel = pipetunnelCreate(t);
     if (! pipe_tunnel)
     {

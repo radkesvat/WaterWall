@@ -296,11 +296,11 @@ static void backendProgress(tunnel_t *t, line_t *line, vmessserver_lstate_t *bac
         return;
     client->waiting_for_remote = NULL;
     const bool closing         = tunnelFinishIsDeferred(t, wire);
-    if (! closing && ! tunnelDispatchAdmitCallback(wire, t))
+    if (closing ? ! tunnelDispatchHasTime(wire) : ! tunnelDispatchAdmitCallback(wire, t))
         return;
     // A final TCP drain and UDP reassignment wait for runnable reactions.
     const bool armed = tunnelNotified(t, line, true, kNotifyDelivery) ? tunnelNotifyIdle(t, wire, true, closing)
-                                                                      : tunnelRequestTurn(t, wire, true, false);
+                                                                      : tunnelRequestTurn(t, wire, true, closing);
     if (! armed)
         tunnelFailLine(t, wire);
 }
@@ -339,6 +339,6 @@ void vmessserverProgress(tunnel_t *t, line_t *line)
         vmessserverUpdateUdpSourcePause(t, line);
     if (tunnelNotified(t, line, true, kNotifyTurn | kNotifyIdle))
         vmessserverResumeInput(ls);
-    else if (retired && ls->input_bytes)
-        vmessserverProcessInput(t, line);
+    else if (retired && (tunnelInputHasItem(t, line, true) || ls->input_crypto.pending))
+        vmessserverResumeInput(ls);
 }

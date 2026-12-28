@@ -71,12 +71,10 @@ typedef struct mux_parent_state_s
     bool                   keepalive;
     bool                   receive_finishing;
     uint64_t               memory_charge;
-    splice_stream_t       *read_stream;
     mux_child_map_t        child_map;
-    mux_frame_t            read_frame; // Header stays cached across incremental body deliveries.
+    mux_frame_t            read_frame; // Parsed once, before incremental body deliveries.
     mux_length_t           read_remaining;
     mux_length_t           read_observed; // Retained body bytes already counted as service idle activity.
-    unsigned               receive_depth;
     bool                   reading_frame : 1;
     bool                   discard_frame : 1;
 
@@ -195,7 +193,7 @@ bool muxReactiveBind(mux_line_t *parent, mux_line_t *child);
 void muxReactiveUnlink(mux_line_t *child);
 void muxReactiveDetachParent(mux_line_t *parent);
 void muxReactiveCloseChild(mux_line_t *child);
-void muxReactiveReceive(mux_line_t *parent, sbuf_t *buf);
+input_result_t muxReactiveReceive(mux_line_t *parent, stream_input_t *stream);
 void muxReactiveFinishInput(mux_line_t *parent);
 void muxReactiveReleaseInput(mux_parent_state_t *state);
 bool muxReactiveHasPendingData(const mux_line_t *child);

@@ -24,12 +24,31 @@ The buffer ledger and line pool must balance after settlement.
 while a write waits for its owner turn or receiver admission. Releasing the
 old gate must leave the new owner's packets and routes untouched.
 
+## IPv4 carrier input
+
+The [codec fixture](ipv4_stream_codec_test.c) feeds a managed reader
+through directional dispatch. Its capture queue holds decoded results.
+The [carrier fixture](ipv4_stream_input_test.c) runs the actual reader in
+each bridge. Check a tiny retained prefix after a large batch and combine
+it with a parked delivery under an exact byte or allocation limit. These
+checks catch a retained allocation omitted from admission or pinned after
+the cursor advances. A UDP test sends fragments in separate datagrams to
+ensure they cannot complete one another. A TCP test closes during a yield
+and checks every earlier packet before the truncated tail fails the carrier.
+`testPartialBodyAtTurnLimit()` ends a turn with only the next IPv4
+header buffered. The owner has submitted its first packet and the
+borrower has rejected a full batch on checksum validation. In both
+cases the reader must admit the missing bytes immediately and fail
+only the carrier if EOF arrives first.
+
 ## lwIP normal flows
 
 The [TCP peer](tcp_write_peer.h) injects acknowledgements against a short
-send window. Both scheduling fixtures start three 16 KiB writes, check
-that two remain in WW during the first partial send and close from either
-side. A wrapped monotonic clock lets the ACK arrive at the deadline before
+send window. Both scheduling fixtures start three 16 KiB writes. The
+uncopied part of the first write and both later deliveries must count
+toward WW input. Close from either side. An ACK may wake the writer but
+cannot consume input inside the stack. A wrapped monotonic clock lets
+the ACK arrive at the deadline before
 the timer sweep. For the Abort case, hold the worker operation open until
 the ACK returns. Both cases must account for the acknowledged prefix without
 a new `tcp_write`, clean up once and leave the packet line usable. A fresh

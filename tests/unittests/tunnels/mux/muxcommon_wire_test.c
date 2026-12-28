@@ -327,6 +327,15 @@ static void pushBytes(buffer_pool_t *pool, splice_stream_t *stream, const uint8_
     splicestreamPush(stream, chunk);
 }
 
+static sbuf_t *capturedBody(splice_stream_t *stream, const mux_frame_t *frame, bool prefer_splice)
+{
+    if (prefer_splice)
+        return splicestreamMoveFrame(stream, bufferpoolGetSpliceBuffer(stream->pool), frame->length);
+    sbuf_t *dest = bufferpoolGetBestFit(stream->pool, frame->length, bufferpoolGetLargeBufferPadding(stream->pool));
+    splicestreamMoveFrameToOrdinary(stream, dest, frame->length);
+    return dest;
+}
+
 static void testCompleteFrameParsing(buffer_pool_t *pool)
 {
     const uint8_t payload[] = {0x10, 0x20, 0x30, 0x40};
@@ -340,16 +349,19 @@ static void testCompleteFrameParsing(buffer_pool_t *pool)
     mux_frame_t      decoded;
 
     pushBytes(pool, stream, wire, kMuxFrameLength - 1U);
-    require(muxPeekFrameHeader(stream, &decoded) == kMuxPeekNeedMore, "an incomplete header was consumed");
+    require(muxInspectHeader(splicestreamPeekHeader(stream), &decoded) == kMuxPeekNeedMore,
+            "an incomplete header was consumed");
     require(splicestreamLength(stream) == kMuxFrameLength - 1U, "incomplete header changed stream length");
 
     pushBytes(pool, stream, wire + kMuxFrameLength - 1U, 3U);
-    require(muxPeekFrameHeader(stream, &decoded) == kMuxPeekReady, "complete header waited for its body");
+    require(muxInspectHeader(splicestreamPeekHeader(stream), &decoded) == kMuxPeekReady,
+            "complete header waited for its body");
     require(splicestreamLength(stream) == kMuxFrameLength + 2U, "incomplete payload changed stream length");
 
     pushBytes(pool, stream, wire + kMuxFrameLength + 2U, 2U);
-    sbuf_t *complete =
-        (muxPeekFrameHeader(stream, &decoded) == kMuxPeekReady ? muxReadFrameBody(stream, &decoded, false) : NULL);
+    sbuf_t *complete = (muxInspectHeader(splicestreamPeekHeader(stream), &decoded) == kMuxPeekReady
+                            ? capturedBody(stream, &decoded, false)
+                            : NULL);
     require(complete != NULL, "a complete fragmented frame was not returned");
     require(splicestreamLength(stream) == 0, "complete frame was not consumed exactly");
     require(decoded.length == ARRAY_SIZE(payload), "decoded frame length is wrong");
@@ -362,8 +374,9 @@ static void testCompleteFrameParsing(buffer_pool_t *pool)
     stream = splicestreamCreate(pool, kMuxFrameLength);
     muxSetMuxFrameHeader(&wire_header, 0, kTestCid, kMuxFlagFlowPause);
     pushBytes(pool, stream, (const uint8_t *) &wire_header, kMuxFrameLength);
-    complete =
-        (muxPeekFrameHeader(stream, &decoded) == kMuxPeekReady ? muxReadFrameBody(stream, &decoded, false) : NULL);
+    complete = (muxInspectHeader(splicestreamPeekHeader(stream), &decoded) == kMuxPeekReady
+                    ? capturedBody(stream, &decoded, false)
+                    : NULL);
     require(complete != NULL, "an exact zero-length frame was not returned");
     require(decoded.length == 0 && decoded.flags == kMuxFlagFlowPause, "zero-length frame decoded incorrectly");
     bufferpoolReuseBuffer(pool, complete);
@@ -468,9 +481,10 @@ static void testSpliceMuxPaths(buffer_pool_t *pool)
         splicestreamPush(stream, wire);
 
         mux_frame_t frame;
-        require(muxPeekFrameHeader(stream, &frame) == kMuxPeekReady && frame.length == 41 && frame.cid == kTestCid,
+        require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady && frame.length == 41 &&
+                    frame.cid == kTestCid,
                 "could not peek splice-backed Mux frame");
-        sbuf_t *forward = muxReadFrameBody(stream, &frame, true);
+        sbuf_t *forward = capturedBody(stream, &frame, true);
         require(forward == wire && (forward->flags & kSbufFlagSplice) != 0,
                 "immediate Mux extraction did not preserve a representable pipe body");
         requireSpliceBody(pool, forward, 41, "immediate splice-backed Mux extraction changed payload bytes");
@@ -485,8 +499,9 @@ static void testSpliceMuxPaths(buffer_pool_t *pool)
         splicestreamPush(stream, wire);
 
         mux_frame_t frame;
-        require(muxPeekFrameHeader(stream, &frame) == kMuxPeekReady, "could not peek queued splice-backed Mux frame");
-        sbuf_t *queued = muxReadFrameBody(stream, &frame, false);
+        require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady,
+                "could not peek queued splice-backed Mux frame");
+        sbuf_t *queued = capturedBody(stream, &frame, false);
         require((queued->flags & kSbufFlagSplice) == 0, "queued Mux frame extraction retained a private pipe");
         require(sbufGetLength(queued) == 53, "queued splice-backed Mux frame has the wrong payload length");
         for (uint32_t i = 0; i < 53; ++i)
@@ -805,10 +820,11 @@ static void testQueuedFrameExtraction(buffer_pool_t *pool)
             }
             splicestreamPush(stream, input);
             mux_frame_t frame;
-            require(muxPeekFrameHeader(stream, &frame) == kMuxPeekReady && frame.length == length &&
-                        frame.cid == kTestCid && splicestreamLength(stream) == length + kMuxFrameLength,
+            require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady &&
+                        frame.length == length && frame.cid == kTestCid &&
+                        splicestreamLength(stream) == length + kMuxFrameLength,
                     "frame peek consumed bytes or decoded the wrong header");
-            sbuf_t *read = muxReadFrameBody(stream, &frame, false);
+            sbuf_t *read = capturedBody(stream, &frame, false);
             require(sbufGetLength(read) == length && (splicestreamLength(stream) == 0),
                     "queued frame extraction changed wire length");
             require(sbufGetHeadroom(read) >= bufferpoolGetLargeBufferPadding(pool),
@@ -834,8 +850,9 @@ static void testQueuedFrameExtraction(buffer_pool_t *pool)
     sbufSetLength(input, 4097 + kMuxFrameLength);
     memoryCopy(sbufGetMutablePtr(input), &wire, kMuxFrameLength);
     splicestreamPush(stream, input);
-    require(muxPeekFrameHeader(stream, &frame) == kMuxPeekReady, "could not peek an already suitable whole frame");
-    sbuf_t *read = muxReadFrameBody(stream, &frame, false);
+    require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady,
+            "could not peek an already suitable whole frame");
+    sbuf_t *read = capturedBody(stream, &frame, false);
     require(sbufGetLength(read) == 4097, "queued whole medium frame has wrong length");
     bufferpoolReuseBuffer(pool, read);
     splicestreamDestroy(stream);
@@ -942,12 +959,14 @@ static void testHeaderPeekBoundaries(buffer_pool_t *pool)
             splice_stream_t *stream = splicestreamCreate(pool, kMuxFrameLength);
             pushBytes(pool, stream, wire, split);
             mux_frame_t frame;
-            require(muxPeekFrameHeader(stream, &frame) == kMuxPeekNeedMore, "partial header was decoded");
+            require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekNeedMore,
+                    "partial header was decoded");
             pushBytes(pool, stream, wire + split, kMuxFrameLength - split);
             const mux_peek_result_t expected = length > kMuxMaxDataFrameLength ? kMuxPeekInvalidLength : kMuxPeekReady;
             for (unsigned peek = 0; peek < 4; ++peek)
-                require(muxPeekFrameHeader(stream, &frame) == expected && frame.length == length &&
-                            frame.cid == kTestCid && splicestreamLength(stream) == kMuxFrameLength,
+                require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == expected &&
+                            frame.length == length && frame.cid == kTestCid &&
+                            splicestreamLength(stream) == kMuxFrameLength,
                         "repeated peek truncated length, consumed bytes, or waited for forbidden body");
             splicestreamDestroy(stream);
         }
@@ -1075,15 +1094,16 @@ static void testMaximumMixedFrame(buffer_pool_t *pool, bool mixed)
         offset += count;
     }
     mux_frame_t frame;
-    require(muxPeekFrameHeader(stream, &frame) == kMuxPeekReady && frame.length == length,
+    require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady && frame.length == length,
             "maximum mixed frame not ready");
-    sbuf_t *body = muxReadFrameBody(stream, &frame, true);
+    sbuf_t *body = capturedBody(stream, &frame, true);
     require((body->flags & kSbufFlagSplice) == 0 && sbufGetLength(body) == length &&
                 sbufGetHeadroom(body) >= bufferpoolGetLargeBufferPadding(pool),
             "maximum slot-pressure fallback lost ordinary storage, length or padding");
     for (uint32_t i = 0; i < length; ++i)
         require(sbufGetMutablePtr(body)[i] == patternByte(i), "maximum mixed-frame fallback corrupted bytes");
-    require(splicestreamLength(stream) == 3 && muxPeekFrameHeader(stream, &frame) == kMuxPeekNeedMore,
+    require(splicestreamLength(stream) == 3 &&
+                muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekNeedMore,
             "maximum mixed extraction consumed the next partial header");
     bufferpoolReuseBuffer(pool, body);
     splicestreamDestroy(stream);

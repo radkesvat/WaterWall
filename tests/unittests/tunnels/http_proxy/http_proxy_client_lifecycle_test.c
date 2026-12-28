@@ -35,6 +35,7 @@ static char            sent[4 * 1024 * 1024], received[4 * 1024 * 1024];
 static size_t          sent_length, received_length;
 static unsigned        writes, finishes, established, previous_finishes, representation;
 static uintptr_t       last_up, last_down, second_up;
+static size_t          second_up_headroom, last_down_headroom;
 static bool            in_init, init_est, init_pause, init_resume, init_finish, source_in_est, rewrite_target;
 static unsigned        on_write, write_action, on_receive, receive_action, close_signal;
 static bool            late_init, quiesce_in_init;
@@ -61,7 +62,7 @@ static void requireParsingRetired(void)
     hpc_lstate_t *ls = lineGetState(line, proxy);
     if (! ls->accepted)
         return;
-    require(ls->carry == NULL && ls->saved_header == NULL && ls->carry_length == 0,
+    require(ls->saved_header == NULL && ls->header_scanned == 0,
             "accepted CONNECT retained response allocations at callback boundary");
     require(! ls->response.count && ! ls->response.method && ! ls->response.target && ! ls->response.reason &&
                 ! ls->response.credentials,
@@ -242,15 +243,16 @@ static void action(tunnel_t *owner, unsigned which)
         tunnelCloseFrom(next, line);
     }
 }
-static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t nextPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     requireParsingRetired();
     if (close_next && ! sbufIsSplice(b) && sbufGetLength(b) == 1 && *sbufGetRawPtr(b) == '!')
     {
         close_next = false;
         lineReuseBuffer(l, b);
         tunnelCloseFrom(t, l);
-        return;
+        return kInputReady;
     }
     discard t;
     require(! in_init, "header/body entered unfinished Init");
@@ -258,27 +260,33 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *b)
     size_t n = sbufGetLength(b);
     require(n < sizeof(sent) - sent_length, "capture capacity");
     last_up = (uintptr_t) b;
+    if (writes == 1)
+    {
+        second_up          = last_up;
+        second_up_headroom = sbufGetHeadroom(b);
+    }
     sbufReadRangeToMemory(b, sent + sent_length, (uint32_t) n);
     sent_length += n;
     sent[sent_length] = 0;
     lineReuseBuffer(l, b);
     ++writes;
-    if (writes == 2)
-        second_up = last_up;
     if (writes == on_write)
     {
         unsigned selected = write_action;
         on_write          = 0;
         action(t, selected);
     }
+    return kInputReady;
 }
-static void previousPayload(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t previousPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     requireParsingRetired();
     discard t;
     size_t  n = sbufGetLength(b);
     require(n < sizeof(received) - received_length, "receive capacity");
-    last_down = (uintptr_t) b;
+    last_down          = (uintptr_t) b;
+    last_down_headroom = sbufGetHeadroom(b);
     sbufReadRangeToMemory(b, received + received_length, (uint32_t) n);
     received_length += n;
     received[received_length] = 0;
@@ -289,6 +297,7 @@ static void previousPayload(tunnel_t *t, line_t *l, sbuf_t *b)
         on_receive        = 0;
         action(t, selected);
     }
+    return kInputReady;
 }
 static void nextInit(tunnel_t *t, line_t *l)
 {
@@ -367,6 +376,7 @@ static void openLine(const char *settings)
     tunnel_t *resolved[]        = {prev, entry, proxy, next};
     chain                       = entry == proxy ? twfChainCreate(direct, ARRAY_SIZE(direct), false)
                                                  : twfChainCreate(resolved, ARRAY_SIZE(resolved), false);
+    chain->supports_splice      = WW_HAVE_SPLICE;
     line                        = twfObservedLine(prev);
     close_next = close_source = false;
     require(addresscontextSetIpAddress(lineGetDestinationAddressContext(line), "::1"), "dynamic origin");
@@ -807,7 +817,7 @@ static void connectParserRetirement(void)
         openLine(connect_settings);
         hpc_lstate_t *ls = lineGetState(line, proxy);
         hpc_tstate_t *ts = tunnelGetState(proxy);
-        require(ls->carry && ! ls->saved_header && ts->max_header == 32768,
+        require(! ls->header_scanned && ! ls->saved_header && ts->max_header == 32768,
                 "default CONNECT parsing allocation fixture changed");
         sendText(false, "upload");
         check_connect_retirement = true;
@@ -1028,7 +1038,10 @@ static void reentry(void)
 static void directBuffers(void)
 {
     openLine(connect_settings);
-    sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
+    sendText(true, "HTTP/1.1 200 OK\r\n\r\nbanner");
+    require(! stringCompare(received, "banner") &&
+                last_down_headroom >= bufferpoolGetLargeBufferPadding(lineGetBufferPool(line)),
+            "CONNECT delimiter inspection consumed the banner's onward padding");
     sbuf_t   *b        = input("opaque", 6);
     uintptr_t identity = (uintptr_t) b;
     tunnelUpstreamPayload(entry, line, b);
@@ -1052,6 +1065,34 @@ static void directBuffers(void)
     tunnelUpstreamPayload(entry, line, b);
     require(second_up == identity && strstr(sent, "6\r\nabcdef\r\n") && writes == 3, "chunk body/tail bytes");
     closeLine();
+
+    /* A preceding transformation can leave exactly enough space for the
+     * actual chunk prefix or one byte too little, including on a pipe. */
+    for (size_t room = 3; room <= 4; ++room)
+    {
+        openLine(chunk_settings);
+        b                = input("end", 3);
+        identity         = (uintptr_t) b;
+        const size_t pad = sbufGetHeadroom(b) - room;
+        memorySet(sbufShiftLeft(b, pad), 'x', pad);
+        char expected[96];
+        require(pad <= sizeof(expected) - 10 &&
+                    stringNPrintf(expected, sizeof(expected), "%x\r\n", (unsigned) sbufGetLength(b)) == 4,
+                "expected a four-byte chunk prefix");
+        memorySet(expected + 4, 'x', pad);
+        memoryCopy(expected + 4 + pad, "end\r\n", 6);
+        tunnelUpstreamPayload(entry, line, b);
+        const char *body = strstr(sent, "\r\n\r\n");
+        require(lineIsAlive(line) && writes == 3 && body && ! stringCompare(body + 4, expected) &&
+                    ! lineInputCost(line, true).charge,
+                "short upload headroom truncated the chunk or leaked a charge");
+        if (room == 4)
+            require(second_up == identity && ! second_up_headroom, "exact-fit chunk prefix replaced the body");
+        else
+            require(second_up_headroom >= bufferpoolGetLargeBufferPadding(lineGetBufferPool(line)) - 4U,
+                    "chunk replacement lost onward padding");
+        closeLine();
+    }
     const char *headers[] = {"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n",
                              "HTTP/1.1 200 OK\r\n\r\n",
                              "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n"};
@@ -1179,11 +1220,12 @@ static void additionalBoundaries(void)
     require(! lineIsAlive(line) && ! received_length, "HEAD delivered body");
     closeLine();
     openLine(connect_settings);
-    sbuf_t *b = hpcBuffer(line, kHpcDeliveryLimit);
-    memorySet(sbufGetMutablePtr(b), 0, kHpcDeliveryLimit);
-    sbufSetLength(b, kHpcDeliveryLimit);
+    const size_t large_upload = 2U * 1024 * 1024;
+    sbuf_t      *b            = hpcBuffer(line, large_upload);
+    memorySet(sbufGetMutablePtr(b), 0, large_upload);
+    sbufSetLength(b, large_upload);
     tunnelUpstreamPayload(entry, line, b);
-    hpc_lstate_t *ls = lineGetState(line, proxy);
+    hpc_lstate_t *ls;
     require(lineIsAlive(line) && tunnelReceiverPayloadPending(proxy, line, true) && writes == 1,
             "exact upload payload budget admission");
     /* A full upload budget cannot block a response in the other direction. */
@@ -1192,17 +1234,18 @@ static void additionalBoundaries(void)
     require(! stringCompare(received, "reply") && writes == 1, "full upload blocked response or bypassed Pause");
     tunnelReleaseUpstreamInput(next, line);
     settleClient();
-    require(lineIsAlive(line) && writes == 2 && ! tunnelPayloadPending(line, true) && ! sourcePaused(),
+    require(lineIsAlive(line) && writes == 3 && ! tunnelPayloadPending(line, true) && ! sourcePaused(),
             "full upload did not drain on Resume");
     closeLine();
     openLine(connect_settings);
-    b = hpcBuffer(line, kHpcDeliveryLimit);
-    sbufSetLength(b, kHpcDeliveryLimit);
+    b = hpcBuffer(line, large_upload);
+    memorySet(sbufGetMutablePtr(b), 0, large_upload);
+    sbufSetLength(b, large_upload);
     tunnelUpstreamPayload(entry, line, b);
     sendText(false, "x");
     require(lineIsAlive(line) && writes == 1, "two valid blocked uploads rejected");
     sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
-    require(writes == 3 && sent[sent_length - 1] == 'x' && sent_length > kHpcDeliveryLimit,
+    require(writes == 4 && sent[sent_length - 1] == 'x' && sent_length > large_upload,
             "valid consecutive uploads lost order or bytes");
     closeLine();
     openLine(get_settings);
@@ -1279,11 +1322,20 @@ static void additionalBoundaries(void)
 
 #include "http_proxy_client_queue.h"
 
+static void submitChunkAndFinish(void *userdata)
+{
+    tunnelNextUpstreamPayload(prev, line, userdata);
+    require(writes == 2 && tunnelInputBytes(proxy, line, true) == kTunnelPayloadHandoffBytes + 1U,
+            "first piece did not leave the rest of the chunk for a later turn");
+    tunnelCloseFrom(prev, line);
+}
+
 static void limitsAndTimers(void)
 {
     testCaseSet("proxy upload limits and deadlines");
-    /* A blocked upload tests dispatcher admission. After CONNECT the
-     * same input reaches the proxy's independent per-delivery limit. */
+    /* A large delivery must cross an open or a parked CONNECT in bounded
+     * pieces without an independent whole-delivery allocation ceiling. */
+    const size_t large_upload = 2U * 1024 * 1024 + 1;
     for (unsigned accepted = 0; accepted < 2; ++accepted)
     {
         openLine(connect_settings);
@@ -1293,8 +1345,9 @@ static void limitsAndTimers(void)
                     ! tunnelDeliveryPending(line, true),
                 "CONNECT did not settle before testing the upload limit");
         buffer_pool_t *pool = lineGetBufferPool(line);
-        sbuf_t        *b    = bufferpoolGetBestFit(pool, kHpcDeliveryLimit + 1, bufferpoolGetLargeBufferPadding(pool));
-        sbufSetLength(b, kHpcDeliveryLimit + 1);
+        sbuf_t        *b    = bufferpoolGetBestFit(pool, large_upload, bufferpoolGetLargeBufferPadding(pool));
+        memorySet(sbufGetMutablePtr(b), 'X', large_upload);
+        sbufSetLength(b, large_upload);
         const tunnel_payload_result_t result = tunnelSubmitPayload(prev, line, true, b, NULL, NULL);
         require(result == (accepted ? kTunnelPayloadInline : kTunnelPayloadQueued),
                 "oversized upload reached the wrong admission boundary");
@@ -1303,10 +1356,31 @@ static void limitsAndTimers(void)
             require(lineIsAlive(line) && writes == 1, "queued upload failed before proxy delivery");
             sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
         }
-        require(! lineIsAlive(line) && line->aborting && writes == 1 && ! finishes && ! previous_finishes,
-                "oversized upload reached the transport or ended gracefully");
+        settleClient();
+        const char *body = strstr(sent, "\r\n\r\n");
+        require(lineIsAlive(line) && body && writes == 4 && strspn(body + 4, "X") == large_upload &&
+                    ! tunnelInputHasItem(proxy, line, true) && ! lineInputCost(line, true).charge,
+                "oversized upload lost bytes, exceeded the handoff limit or retained a suffix");
         closeLine();
     }
+    /* Finish can reach the proxy before the next writer turn. Only the
+     * first piece carries a size, and the final CRLF precedes the zero chunk. */
+    openLine(chunk_settings);
+    sbuf_t *chunk = hpcBuffer(line, large_upload);
+    sbufSetLength(chunk, large_upload);
+    memorySet(sbufGetMutablePtr(chunk), 'X', large_upload);
+    wloopInvokeNormalCallback(getWorkerLoop(0), submitChunkAndFinish, chunk);
+    settleClient();
+    static const char start[] = "\r\n\r\n200001\r\n";
+    const char       *body    = strstr(sent, start);
+    require(body, "missing size of the complete chunk");
+    body += sizeof(start) - 1;
+    require(! lineIsAlive(line) && ! line->aborting && finishes == 1 && writes == 6 &&
+                strspn(body, "X") == large_upload && ! stringCompare(body + large_upload, "\r\n0\r\n\r\n") &&
+                ! lineInputCost(line, true).charge,
+            "Finish repeated a prefix, lost chunk bytes or left a retained upload");
+    closeLine();
+
     openLine(get_settings);
     sendText(true, "HTTP/1.1 200 OK\r\n");
     hpc_lstate_t *ls = lineGetState(line, proxy);

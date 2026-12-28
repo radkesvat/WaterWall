@@ -365,39 +365,6 @@ static void ptcDrainErrorCallback(void *arg, err_t err)
     ptcDrainFreeLocked(drain);
 }
 
-static uint8_t *ptcDrainTakeBytes(ptc_lstate_t *ls, uint32_t total)
-{
-    uint8_t *bytes  = memoryAllocate(total);
-    uint32_t offset = 0;
-    size_t   index  = ptcFrontPauseAckIndexOf(ls);
-
-    while (bufferqueueGetEntryCount(&ls->pause_queue) > 0)
-    {
-        sbuf_t        *buf = bufferqueuePopFront(&ls->pause_queue);
-        const uint32_t len = sbufGetLength(buf);
-
-        assert(offset + len <= total);
-        memoryCopy(bytes + offset, sbufGetRawPtr(buf), len);
-        offset += len;
-
-        /*
-         * The record stays, holding its `total` against `pending_bytes`; only
-         * the buffer ownership moves. Adoption is always immediately followed by
-         * ptcLinestateDestroy(), which drops every record and reconciles the
-         * counter to zero in one place. Records and paused buffers are in the
-         * same order, so this stays single-pass.
-         */
-        sbuf_ack_t *ack = ptcPauseAckRecordAt(ls, index);
-        assert(ack->buf == buf);
-        ack->buf = NULL;
-        ++index;
-
-        lineReuseBuffer(ls->line, buf);
-    }
-    assert(offset == total);
-    return bytes;
-}
-
 ptc_tcp_drain_adopt_result_t ptcTcpDrainAdoptLocked(tunnel_t *t, ptc_lstate_t *ls)
 {
     ptc_tstate_t *ts = tunnelGetState(t);
@@ -407,7 +374,7 @@ ptc_tcp_drain_adopt_result_t ptcTcpDrainAdoptLocked(tunnel_t *t, ptc_lstate_t *l
         return kPtcTcpDrainNotNeeded;
     }
 
-    const size_t queued = bufferqueueGetLength(&ls->pause_queue);
+    const size_t queued = tunnelInputBytes(t, ls->line, false);
     /* Unwritten bytes are a suffix of the bounded pending acknowledgement records. */
     assert(queued <= ls->pending_bytes && queued <= UINT32_MAX);
 
@@ -426,7 +393,7 @@ ptc_tcp_drain_adopt_result_t ptcTcpDrainAdoptLocked(tunnel_t *t, ptc_lstate_t *l
     const uint32_t total = (uint32_t) queued;
     if (total > 0)
     {
-        drain->bytes = ptcDrainTakeBytes(ls, total);
+        drain->bytes = wwLwipBridgeDetachInput(tunnelInput(t, ls->line, false), ls->line, total);
     }
     if (! tunnelDispatchHasTime(ls->line))
     {

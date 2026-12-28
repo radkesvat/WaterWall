@@ -12,25 +12,14 @@ typedef struct obfuscatorserver_tstate_s
     bool    tls_record_header;
 } obfuscatorserver_tstate_t;
 
-typedef obfuscator_stream_t obfuscatorserver_lstate_t;
-
-enum
-{
-    kTunnelStateSize = sizeof(obfuscatorserver_tstate_t),
-    kLineStateSize   = sizeof(obfuscatorserver_lstate_t)
-};
-
 WW_EXPORT tunnel_t    *obfuscatorserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t obfuscatorserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void obfuscatorserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t obfuscatorserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
-void obfuscatorserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-
-void obfuscatorserverLinestateInitialize(obfuscatorserver_lstate_t *ls, line_t *l);
-void obfuscatorserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
+input_result_t obfuscatorserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void obfuscatorserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void obfuscatorserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void obfuscatorserverEncodeStream(tunnel_t *t, line_t *l, sbuf_t *buf);
-void obfuscatorserverDecodeStream(tunnel_t *t, line_t *l, sbuf_t *buf);
+void obfuscatorserverEncodeStream(tunnel_t *t, line_t *l, input_t *input);
+void obfuscatorserverDecodeStream(tunnel_t *t, line_t *l, stream_input_t *stream);

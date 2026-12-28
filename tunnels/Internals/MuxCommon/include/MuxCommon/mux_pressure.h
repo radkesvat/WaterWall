@@ -50,7 +50,7 @@ static inline mux_pressure_queue_t muxPressureQueue(const buffer_queue_t *queue)
 
 static inline mux_pressure_queue_t muxPressureDirection(const line_t *line, bool upstream)
 {
-    const buffer_budget_cost_t usage = lineQueuedCost(line, upstream);
+    const buffer_budget_cost_t usage = lineInputCost(line, upstream);
     return (mux_pressure_queue_t) {usage.bytes, usage.charge, lineQueuedPayloadCount(line, upstream)};
 }
 

@@ -42,10 +42,12 @@ static sbuf_t *spliceBytes(const void *data, size_t len, size_t prefix, bool hea
     return b;
 }
 
-static void retireOwner(tunnel_t *t, line_t *l, sbuf_t *trigger)
+static input_result_t retireOwner(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(l, trigger);
     tunnelCloseFrom(t, l);
+    return kInputReady;
 }
 
 static void closeClient(void)
@@ -106,23 +108,27 @@ static void initNext(tunnel_t *t, line_t *l)
     else if (close_client_in_init)
         closeClient();
 }
-static void payload(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t payload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     discard t;
     twfRequire(l == (expected ? expected : remotes[created - 1]), "datagram selected wrong colliding destination");
     twfRequire(! sbufIsSplice(b), "UDP request body was not fully materialized");
     twfRequire(sbufGetLength(b) == 1 && *(const uint8_t *) sbufGetRawPtr(b) == 'X', "datagram body changed");
     ++delivered;
     lineReuseBuffer(l, b);
+    return kInputReady;
 }
-static void reply(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t reply(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     discard t;
     twfRequire(l == client && ! sbufIsSplice(b), "UDP response did not use ordinary provider-client storage");
     twfRequire(sbufGetLength(b) == reply_length && memoryEqual(sbufGetRawPtr(b), reply_bytes, reply_length),
                "UDP response bytes changed");
     ++replies;
     lineReuseBuffer(l, b);
+    return kInputReady;
 }
 static void ownerFinish(tunnel_t *t, line_t *l)
 {
@@ -362,14 +368,15 @@ static void sourceIdentity(void)
 /* The fake connector alternates A and B on one backend line. Replies leave
  * the connector as ordinary buffers and return in reverse order. */
 static buffer_queue_t delayed;
-static void           alternateBackends(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t alternateBackends(tunnel_t *t, line_t *line, input_t *input)
 {
-    payload(t, line, buf);
+    discard payload(t, line, input);
     sbuf_t *response = bufferpoolGetSmallBuffer(env.pool);
     if (delivered % 2 == 1)
         sbufAppendBytesInPlace(response, "A", 1);
     /* B returns an empty datagram. */
     twfRequire(bufferqueueTryPushFront(&delayed, &response), "cannot queue UDP response");
+    return kInputReady;
 }
 
 static void queuedReplyIdentity(void)
@@ -403,13 +410,15 @@ static void queuedReplyIdentity(void)
     teardown();
 }
 
-static void fixedReply(tunnel_t *owner, line_t *l, sbuf_t *trigger)
+static input_result_t fixedReply(tunnel_t *owner, line_t *l, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(l, trigger);
     discard owner;
     twfRequire(l == client, "wrong trigger for fixed reply");
     tunnelPrevDownstreamPayload(next, remotes[0], bufferpoolGetSmallBuffer(env.pool));
     twfRequire(replies == 0, "fixed reply interrupted the client line");
+    return kInputReady;
 }
 
 static void fixedReplyIdentity(void)
@@ -452,8 +461,9 @@ static void fixedReplyIdentity(void)
 
 static const uint8_t retiringTarget[] = {1, 127, 0, 0, 1, 0, 80};
 
-static void retireWithInput(tunnel_t *owner, line_t *remote, sbuf_t *trigger)
+static input_result_t retireWithInput(tunnel_t *owner, line_t *remote, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(remote, trigger);
     next->fnPayloadU = payload;
     tunnelPrevDownstreamPayload(owner, remote, bufferpoolGetSmallBuffer(env.pool));
@@ -461,6 +471,7 @@ static void retireWithInput(tunnel_t *owner, line_t *remote, sbuf_t *trigger)
         tunnelPrevDownstreamEst(owner, remote);
     tunnelCloseFrom(owner, remote);
     sendDatagram(retiringTarget, sizeof(retiringTarget), NULL);
+    return kInputReady;
 }
 
 static void replacementAfterYield(void)

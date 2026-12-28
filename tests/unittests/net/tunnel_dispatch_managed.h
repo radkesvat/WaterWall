@@ -166,18 +166,22 @@ static void writeOneUpload(tunnel_t *t, line_t *line)
     tunnelNextUpstreamPayload(t, line, buf);
 }
 
-static void acceptOneUpload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t acceptOneUpload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t         *buf  = inputTake(input);
     managed_slot_t *slot = lineGetState(line, t);
     twfRequire(! slot->suffix, "a second upload replaced the pending byte");
     slot->suffix = buf;
     writeOneUpload(t, line);
+    return kInputReady;
 }
 
-static void receiveManagedReply(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t receiveManagedReply(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     checkProtectedState(t, line);
     discard consume(line, buf);
+    return kInputReady;
 }
 
 static void caseSingleManagedJobs(twf_worker_env_t *env)
@@ -458,12 +462,14 @@ static void caseEmptyManagedGate(twf_worker_env_t *env)
     path[kE]->fnPayloadU = receiveGroup;
 }
 
-static void renewAdvisoryHold(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t renewAdvisoryHold(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (consume(line, buf) == 'a')
         tunnelHoldPressure(t, line, true);
     else
         tunnelReleaseUpstreamInput(t, line);
+    return kInputReady;
 }
 
 static void rejectStaleRelease(tunnel_t *t, line_t *line)
@@ -567,14 +573,16 @@ static void caseManagedRecheck(twf_worker_env_t *env)
 /* B finishes an admitted three-piece batch. The first handoff parks at C
  * behind E's closed gate. C must drain its own suffix before B's next piece
  * can enter, even if the worker has spent its event allowance elsewhere. */
-static void managedBatch(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t managedBatch(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     tunnelNextUpstreamPayload(t, line, buf);
     twfRequire(tunnelConsumerPaused(t, line, true) && tunnelConsumerPaused(path[kA], line, true) &&
                    ! line->backlog_count && ! managed.produced[true],
                "a nested hold must be immediately visible without queuing a reverse event");
     tunnelNextUpstreamPayload(t, line, payload(line, 'b'));
     tunnelNextUpstreamPayload(t, line, payload(line, 'c'));
+    return kInputReady;
 }
 
 static void drainManagedInput(tunnel_t *t, line_t *line)
@@ -590,28 +598,32 @@ static void drainManagedInput(tunnel_t *t, line_t *line)
     tunnelReleaseUpstreamInput(t, line);
 }
 
-static void takeManagedInput(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t takeManagedInput(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t         *buf  = inputTake(input);
     managed_slot_t *slot = lineGetState(line, t);
     twfRequire(! slot->suffix && ! tunnelInputHeld(t, line, true), "later delivery overtook accepted work");
     slot->suffix = buf;
     twfRequire(tunnelWriteUpstream(t, line) == kTunnelFlowWaiting, "writer skipped the downstream hold");
     tunnelHoldUpstreamInput(t, line);
+    return kInputReady;
 }
 
-static void consumeManagedInput(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t consumeManagedInput(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (sbufReadUI8(buf) == '!')
     {
         lineReuseBuffer(line, buf);
         for (unsigned i = 0; i <= kTunnelDispatchQuantum; ++i)
             tunnelPrevDownstreamEst(t, line);
-        return;
+        return kInputReady;
     }
     if (consume(line, buf) == 'c')
         tunnelHoldPressure(t, line, true); // The last write leaves the consumer held.
     else
         tunnelHoldUpstreamInput(t, line);
+    return kInputReady;
 }
 
 static void caseManagedReplay(twf_worker_env_t *env)

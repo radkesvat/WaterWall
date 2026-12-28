@@ -2,6 +2,7 @@
 
 #include "../../../paired_pressure.h"
 #include "tunnel.h"
+#include "tunnel_admission.h"
 
 /* This timer and the live association share the carrier pressure signal.
  * If a timer sees a new hold before the carrier turn, refresh the source
@@ -16,18 +17,57 @@ static inline bool proxyClientIdleCarrierReady(tunnel_t *t, line_t *carrier, lin
     return false;
 }
 
-/* The application can accept another decoded batch. Its parser and
- * the remaining wire bytes belong to the carrier. */
+/* Only the wire slot consumes its cursor. Capacity is observed on the
+ * destination application, even if the carrier is finishing a yielded batch. */
+static inline void proxyClientResumeUdp(tunnel_t *t, line_t *carrier)
+{
+    if (tunnelFinishIsDeferred(t, carrier))
+    {
+        if (tunnelDispatchHasTime(carrier) && ! tunnelRequestTurn(t, carrier, false, true))
+            tunnelFailLine(t, carrier);
+    }
+    else
+        tunnelResumeInput(t, carrier, false);
+}
+
 static inline void proxyClientApplicationProgress(tunnel_t *t, line_t *application, line_t *carrier)
 {
     pairedPressureProgress(t, application, carrier, false);
-    if (tunnelNotified(t, application, false, kNotifyCapacity) && tunnelDispatchAdmitCallback(carrier, t) &&
-        ! tunnelRequestTurn(t, carrier, false, false))
-        tunnelFailLine(t, carrier);
+    if (tunnelNotified(t, application, false, kNotifyCapacity))
+        proxyClientResumeUdp(t, carrier);
 }
 
-static inline bool proxyClientInputPending(tunnel_t *t, line_t *carrier, line_t *application)
+static inline bool proxyClientYieldUdp(tunnel_t *t, line_t *carrier, line_t *application, unsigned burst, bool spent,
+                                       bool finishing)
 {
-    return application && (tunnelNotifyPending(t, application, false, kNotifyCapacity) ||
-                           tunnelNotifyPending(t, carrier, false, kNotifyTurn));
+    if (tunnelPayloadBatchShouldYield(application, false, burst))
+    {
+        if (! tunnelNotifyCapacity(t, application, false, false, burst))
+            tunnelFailLine(t, carrier);
+        return true;
+    }
+    if (! spent)
+        return false;
+    if (finishing)
+        proxyClientResumeUdp(t, carrier);
+    else
+        tunnelYieldInput(t, carrier, false);
+    return true;
+}
+
+/* Once the application is gone, no wire datagram can still reach it.
+ * Retire the paired carrier even if it had parked behind that application. */
+static inline void proxyClientClosePeer(tunnel_t *t, line_t *peer, bool carrier, line_cleanup_reason_t reason)
+{
+    if (reason == kLineCleanupAbort)
+    {
+        tunnelFailLine(t, peer);
+        return;
+    }
+    if (carrier)
+        tunnelDiscardInput(t, peer, false);
+    if (tunnelFinishIsDeferred(t, peer))
+        tunnelCompleteFinish(t, peer);
+    else
+        tunnelCloseFrom(t, peer);
 }

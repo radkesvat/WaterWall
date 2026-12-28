@@ -199,12 +199,14 @@ static void caseDownstreamFinishCancelsPendingTimer(void)
 
 static unsigned g_feedback_count;
 
-static void finishSenderDuringPayload(tunnel_t *next, line_t *l, sbuf_t *buf)
+static input_result_t finishSenderDuringPayload(tunnel_t *next, line_t *l, input_t *input)
 {
-    twfNextPayload(next, l, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(next, l, buf);
     for (unsigned i = 0; i < g_feedback_count; ++i)
         tunnelPrevDownstreamEst(next, l);
     tunnelPrevDownstreamFinish(next, l);
+    return kInputReady;
 }
 
 static void caseReentrantFinishStopsReadyBatch(unsigned feedback, bool final_packet)
@@ -257,8 +259,9 @@ static void caseReentrantFinishStopsReadyBatch(unsigned feedback, bool final_pac
     fixtureTeardown(&fixture);
 }
 
-static void pauseFromFirstPacket(tunnel_t *next, line_t *packet, sbuf_t *buf)
+static input_result_t pauseFromFirstPacket(tunnel_t *next, line_t *packet, input_t *input)
 {
+    sbuf_t        *buf   = inputTake(input);
     const uint8_t *bytes = sbufGetRawPtr(buf);
     twfRequire(sbufGetLength(buf) == kPacketGeneratorUdpPacketLength && bytes[9] == IP_PROTO_UDP &&
                    GET_BE32(bytes + 12) == UINT32_C(0xC6336401) + twfTrace(next)->next_payload &&
@@ -267,7 +270,7 @@ static void pauseFromFirstPacket(tunnel_t *next, line_t *packet, sbuf_t *buf)
                "generated datagram lost its endpoints or arrived out of order");
     twfRequire(lineGetSourceAddressContext(packet)->port == 0 && lineGetDestinationAddressContext(packet)->port == 0,
                "generator copied packet ports onto the shared worker line");
-    twfNextPayload(next, packet, buf);
+    twfRecordNextPayload(next, packet, buf);
     if (twfTrace(next)->next_payload == 1)
     {
         for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
@@ -275,6 +278,7 @@ static void pauseFromFirstPacket(tunnel_t *next, line_t *packet, sbuf_t *buf)
         tunnelPacketPrevDownstreamPause(next, packet);
         tunnelPacketPrevDownstreamPause(next, packet);
     }
+    return kInputReady;
 }
 
 static void casePauseAndResume(bool stop)

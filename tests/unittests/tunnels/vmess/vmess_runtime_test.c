@@ -131,10 +131,12 @@ static void settle(est_fixture_t *f)
     }
 }
 
-static void closeEndpoint(tunnel_t *self, line_t *line, sbuf_t *trigger)
+static input_result_t closeEndpoint(tunnel_t *self, line_t *line, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(line, trigger);
     tunnelCloseFrom(self, line);
+    return kInputReady;
 }
 
 /* Use the wire endpoint's tagged payload to inject source loss. A
@@ -417,8 +419,9 @@ static bool readResponseAtCounter(est_fixture_t *f, const uint8_t *expected, siz
 static unsigned pending_controls;
 static line_t  *queued_service;
 
-static void completeRequestFromOwner(tunnel_t *owner, line_t *line, sbuf_t *buf)
+static input_result_t completeRequestFromOwner(tunnel_t *owner, line_t *line, input_t *input)
 {
+    sbuf_t        *buf = inputTake(input);
     est_fixture_t *f = estContext(owner);
     for (unsigned i = 0; i < pending_controls; ++i)
         tunnelDownstreamEst(owner, line);
@@ -435,6 +438,7 @@ static void completeRequestFromOwner(tunnel_t *owner, line_t *line, sbuf_t *buf)
                    lineGetAuthenticatedPassword(queued_service) != NULL &&
                    lineGetDestinationAddressContext(queued_service)->port == wire->request.port,
                "pending service lacked its reservation, target or identity");
+    return kInputReady;
 }
 
 static void rejectQueuedService(est_fixture_t *f, line_t *service)
@@ -760,8 +764,9 @@ enum
     kLargeResponseBytes = 32769
 };
 
-static void inspectLargeResponse(tunnel_t *t, line_t *wire, sbuf_t *buf)
+static input_result_t inspectLargeResponse(tunnel_t *t, line_t *wire, input_t *input)
 {
+    sbuf_t        *buf = inputTake(input);
     est_fixture_t *f = estContext(t);
     twfRequire(wire == f->line && lineIsAlive(wire), "encoded output used a dead or service line");
     size_t cursor = large_response_frames == 0 ? VMESS_RESPONSE_HEADER_SIZE : 0;
@@ -808,6 +813,7 @@ static void inspectLargeResponse(tunnel_t *t, line_t *wire, sbuf_t *buf)
                        lineRunnableEventCount(service) >= 2,
                    "wire did not retain its suffix ahead of the submitted reply and service close");
     }
+    return kInputReady;
 }
 
 static void serviceFinishDuringPartialResponse(void)
@@ -853,13 +859,15 @@ static void serviceFinishDuringPartialResponse(void)
     closeFixture(&f);
 }
 
-static void acceptFirstResponse(tunnel_t *prev, line_t *line, sbuf_t *frame)
+static input_result_t acceptFirstResponse(tunnel_t *prev, line_t *line, input_t *input)
 {
+    sbuf_t        *frame = inputTake(input);
     est_fixture_t *f = estContext(prev);
     twfRequire(! f->down_len, "a canceled response suffix was delivered");
     f->down_len = sbufGetLength(frame);
     lineReuseBuffer(line, frame);
     tunnelHoldDownstreamInput(prev, line);
+    return kInputReady;
 }
 
 static void runUploadDuringResponseRetry(bool strict)
@@ -885,7 +893,7 @@ static void runUploadDuringResponseRetry(bool strict)
     wloopEnterOperation();
     twfRequire(tunnelRequestTurn(f.node, f.line, true, false), "service could not request its upload turn");
     sendBytes(&f, vector_frame_3_13_0, sizeof(vector_frame_3_13_0));
-    twfRequire(wire->input_bytes && ! f.up_len, "upload skipped the queued parser turn");
+    twfRequire(tunnelInputBytes(f.node, f.line, true) && ! f.up_len, "upload skipped the queued parser turn");
     tunnelReleaseDownstreamInput(f.prev, f.line);
     wloopLeaveOperation(f.env.loop);
     settle(&f);
@@ -901,8 +909,8 @@ static void runUploadDuringResponseRetry(bool strict)
         return;
     }
     twfRequire(f.down_len > VMESS_TCP_RECORD_SIZE && bufferbudgetGetUsage(&wire->response_budget).bytes == 1 &&
-                   tunnelNotifyPending(f.node, f.line, false, kNotifyGateOpen) && ! wire->input_bytes &&
-                   f.up_len == 11 && memoryEqual(f.up, "Hello VMess", 11),
+                   tunnelNotifyPending(f.node, f.line, false, kNotifyGateOpen) &&
+                   ! tunnelInputBytes(f.node, f.line, true) && f.up_len == 11 && memoryEqual(f.up, "Hello VMess", 11),
                "a second response hold stranded a simultaneous upload");
 
     f.down_len         = 0;
@@ -1090,8 +1098,7 @@ static void fallbackSourceFinish(void)
     setup(&f, 1000);
     vmessserver_tstate_t *ts = tunnelGetState(f.node);
     ts->fallback_tunnel      = f.next;
-    ts->fallback_replay_config =
-        (fallback_replay_config_t) {.delay_ms = 50, .max_batch_bytes = kVmessServerMaxPendingBytes};
+    ts->fallback_replay_config = (fallback_replay_config_t) {.delay_ms = 50};
     const uint8_t probe[] = "invalid-vmess-authentication-prefix-and-body";
     sendBytes(&f, probe, sizeof(probe) - 1);
     waitInitialized(&f);
@@ -1268,8 +1275,9 @@ static void sealSend(est_fixture_t *f, vmess_body_ctx_t *sender, const void *byt
 static size_t decoded_batch_bytes;
 static size_t decoded_batch_records;
 
-static void verifyDecodedBatch(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t verifyDecodedBatch(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t        *buf = inputTake(input);
     discard        t;
     const uint8_t *bytes = sbufGetRawPtr(buf);
     for (size_t i = 0; i < sbufGetLength(buf); ++i)
@@ -1277,6 +1285,7 @@ static void verifyDecodedBatch(tunnel_t *t, line_t *line, sbuf_t *buf)
     decoded_batch_bytes += sbufGetLength(buf);
     ++decoded_batch_records;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void coalescedInputAtByteLimit(void)
@@ -1327,10 +1336,9 @@ static void coalescedInputAtByteLimit(void)
             settle(&f);
             twfRequire(lineIsAlive(f.line) && decoded_batch_bytes == plain_bytes && decoded_batch_records == records,
                        "valid full-budget batch was refused or not drained incrementally");
-            vmessserver_lstate_t *ls   = lineGetState(f.line, f.node);
             vmessserver_tstate_t *ts   = tunnelGetState(f.node);
-            buffer_budget_cost_t  used = bufferbudgetGetUsage(&ls->upstream_budget);
-            twfRequire(used.bytes == 0 && used.charge == 0 && ls->input_bytes == 0 &&
+            buffer_budget_cost_t  used = lineInputCost(f.line, true);
+            twfRequire(used.bytes == 0 && used.charge == 0 && tunnelInputBytes(f.node, f.line, true) == 0 &&
                            atomic_load(&ts->stats.rx_records) == records &&
                            atomic_load(&ts->stats.rx_application_bytes) == plain_bytes &&
                            atomic_load(&ts->stats.reasons[kVmessServerReasonAdmission]) == 0,
@@ -1367,29 +1375,93 @@ static void partialInputAccounting(void)
     size_t length = 0;
     twfRequire(vmessBodySeal(&tx, plain, sizeof(plain), false, wire, sizeof(wire), &length) == kWCryptoOk,
                "partial-input sealing failed");
-    const size_t      prefix = vmessBodyLengthSize(&tx);
-    buffer_pool_t    *pool   = lineGetBufferPool(f.line);
-    buffer_pool_fit_t fit;
-    twfRequire(bufferpoolQueryBestFit(pool, length - prefix, bufferpoolGetLargeBufferPadding(pool), &fit),
-               "partial-input body geometry unavailable");
+    const size_t prefix = vmessBodyLengthSize(&tx);
     sendBytes(&f, wire, prefix);
     twfRequire(lineIsAlive(f.line) && f.up_len == 0, "length-only input was delivered or refused");
     vmessserver_lstate_t *ls   = lineGetState(f.line, f.node);
-    buffer_budget_cost_t  used = bufferbudgetGetUsage(&ls->upstream_budget);
-    twfRequire(used.bytes == 0 && used.charge == fit.allocation_charge,
-               "announced body charged absent bytes or failed to charge its allocation immediately");
+    buffer_budget_cost_t  used = lineInputCost(f.line, true);
+    twfRequire(used.bytes == 0 && ! used.charge && ls->input_crypto.pending &&
+                   ls->input_crypto.pending_wire_length == length - prefix,
+               "announced body charged missing bytes or lost the validated length");
     sendBytes(&f, wire + prefix, 7);
     twfRequire(lineIsAlive(f.line) && f.up_len == 0, "partial body was delivered or refused");
-    used = bufferbudgetGetUsage(&ls->upstream_budget);
-    twfRequire(used.bytes == 7 && used.charge == fit.allocation_charge,
+    used = lineInputCost(f.line, true);
+    twfRequire(used.bytes == 7 && used.charge > 7 && ls->input_crypto.pending,
                "partial body did not charge exactly its received bytes");
     sendBytes(&f, wire + prefix + 7, length - prefix - 7);
     twfRequire(lineIsAlive(f.line) && f.up_len == sizeof(plain) && memoryCompare(f.up, plain, sizeof(plain)) == 0,
                "fragmented body plaintext was lost");
-    used = bufferbudgetGetUsage(&ls->upstream_budget);
+    used = lineInputCost(f.line, true);
     twfRequire(used.bytes == 0 && used.charge == 0, "completed body retained its reservation");
     vmessBodyDestroy(&tx);
     closeFixture(&f);
+}
+
+static void recordTailAtCapacity(void)
+{
+    enum
+    {
+        kBodyAtFinish,
+        kEofAtFinish,
+        kEofOnRetry
+    };
+    for (unsigned mode = kBodyAtFinish; mode <= kEofOnRetry; ++mode)
+    {
+        const bool    eof      = mode != kBodyAtFinish;
+        const uint8_t security = eof ? VMESS_SECURITY_NONE : VMESS_SECURITY_AES128_GCM;
+        const uint8_t options  = VMESS_OPTION_CHUNK | VMESS_OPTION_MASK;
+        est_fixture_t f;
+        setup(&f, 1000);
+        customRequest(&f, security, options, false, false);
+        line_t *service = tcpService(&f);
+        tunnelHoldUpstreamInput(f.next, service);
+        vmess_body_ctx_t tx = {0};
+        twfRequire(
+            vmessBodyInit(&tx, vector_key, vector_iv, security, options, kVmessCmdTcp, true, kVmessCounterWrap) ==
+                kWCryptoOk,
+            "record tail sender setup failed");
+        uint8_t wire[(kVmessServerBurst + 1) * 32];
+        size_t  used = 0;
+        for (unsigned i = 0; i <= kVmessServerBurst; ++i)
+        {
+            const uint8_t value = i;
+            const bool    final = eof && i == kVmessServerBurst;
+            size_t        written;
+            twfRequire(
+                vmessBodySeal(&tx, final ? NULL : &value, ! final, final, wire + used, sizeof(wire) - used, &written) ==
+                    kWCryptoOk,
+                "record tail seal failed");
+            used += written;
+        }
+        sendBytes(&f, wire, used - 1);
+        const vmessserver_lstate_t *ls = lineGetState(f.line, f.node);
+        twfRequire(lineQueuedPayloadCount(service, true) == kVmessServerBurst &&
+                       ! tunnelInputAwaitingResume(f.node, f.line, true) && ! ls->waiting_for_remote &&
+                       ls->input_crypto.pending == ! eof && tunnelInputBytes(f.node, f.line, true) == (eof ? 1U : 16U),
+                   "partial record waited for service capacity at a spent turn");
+        sendBytes(&f, wire + used - 1, 1);
+        settle(&f);
+        twfRequire(tunnelInputAwaitingResume(f.node, f.line, true) && ls->waiting_for_remote == service &&
+                       ls->input_crypto.pending && tunnelInputBytes(f.node, f.line, true) == (eof ? 0U : 17U) &&
+                       ! f.up_len,
+                   "complete record did not wait for service capacity");
+        if (mode != kEofOnRetry)
+        {
+            tunnelCloseFrom(f.prev, f.line);
+            twfRequire(tunnelFinishIsDeferred(f.node, f.line), "wire Finish skipped prepared record");
+        }
+        tunnelReleaseUpstreamInput(f.next, service);
+        settle(&f);
+        const vmessserver_tstate_t *ts = tunnelGetState(f.node);
+        twfRequire(! lineIsAlive(f.line) && ! f.line->aborting && f.up_len == kVmessServerBurst + (eof ? 0U : 1U) &&
+                       f.up_finish_count == 1 && ! lineInputCost(f.line, true).charge &&
+                       atomicLoadU64Relaxed(&ts->stats.rx_records) == kVmessServerBurst + 1,
+                   "wire drain lost the prepared record or misread a zero-body EOF");
+        for (size_t i = 0; i < f.up_len; ++i)
+            twfRequire(f.up[i] == i, "wire Finish changed the decoded order");
+        vmessBodyDestroy(&tx);
+        closeFixture(&f);
+    }
 }
 
 static void inputAdmissionLimits(void)
@@ -1419,11 +1491,23 @@ static void inputAdmissionLimits(void)
     sbufSetLength(oversized, 1);
     sbufWrite(oversized, "X", 1);
     tunnelNextUpstreamPayload(f.prev, f.line, oversized);
-    vmessserver_tstate_t *ts = tunnelGetState(f.node);
-    twfRequire(! lineIsAlive(f.line) && f.line->aborting &&
-                   atomic_load(&ts->stats.reasons[kVmessServerReasonAdmission]) == 1 && ! f.up_len &&
-                   ! f.up_finish_count,
-               "refusal of required TCP input signaled a successful end");
+    twfRequire(lineIsAlive(f.line) && tunnelInputBytes(f.node, f.line, true) == 1 &&
+                   lineInputCost(f.line, true).charge < kLinePayloadLimit && ! f.up_len,
+               "a tiny partial record retained oversized backing");
+    tunnelCloseFrom(f.prev, f.line);
+    twfRequire(! lineIsAlive(f.line) && f.line->aborting && ! f.up_finish_count,
+               "partial length signaled a successful end");
+    closeFixture(&f);
+
+    setup(&f, 1000);
+    sendRequest(&f, false);
+    vmessserver_lstate_t *wire = lineGetState(f.line, f.node);
+    sendBytes(&f, vector_frame_3_13_0, vmessBodyLengthSize(&wire->input_crypto));
+    twfRequire(wire->input_crypto.pending && ! tunnelInputHasItem(f.node, f.line, true),
+               "length-only record lost its pending body");
+    tunnelCloseFrom(f.prev, f.line);
+    twfRequire(! lineIsAlive(f.line) && f.line->aborting && ! f.up_len && ! f.up_finish_count,
+               "missing final TCP body became an orderly Finish");
     closeFixture(&f);
 
     setup(&f, 1000);
@@ -1540,8 +1624,9 @@ static void sendPacket(est_fixture_t *f, vmess_body_ctx_t *tx, unsigned destinat
 
 static size_t burst_count, burst_seen[2];
 static bool   replace_burst_backend;
-static void   checkBurstRecord(tunnel_t *sink, line_t *service, sbuf_t *buf)
+static input_result_t checkBurstRecord(tunnel_t *sink, line_t *service, input_t *input)
 {
+    sbuf_t        *buf   = inputTake(input);
     est_fixture_t *f = estContext(sink);
     unsigned       index = lineGetDestinationAddressContext(service)->port - 4242U;
     twfRequire(index < ARRAY_SIZE(burst_seen) && sbufGetLength(buf) == 1 &&
@@ -1553,6 +1638,7 @@ static void   checkBurstRecord(tunnel_t *sink, line_t *service, sbuf_t *buf)
     lineReuseBuffer(service, buf);
     if (replace_burst_backend && burst_count == kVmessServerBurst + 1U)
         tunnelCloseFrom(sink, service);
+    return kInputReady;
 }
 
 enum
@@ -1563,8 +1649,9 @@ enum
 /* Several upstream calls share an outer frame. Ending a carrier
  * buffer exactly at the record quantum still leaves earlier work on
  * the destination. */
-static void submitSplitBatch(tunnel_t *owner, line_t *line, sbuf_t *input)
+static input_result_t submitSplitBatch(tunnel_t *owner, line_t *line, input_t *incoming)
 {
+    sbuf_t      *input = inputTake(incoming);
     const size_t count = sbufGetLength(input) / kBurstRecords;
     const size_t chunk = count * kVmessServerBurst;
     while (sbufGetLength(input) > chunk)
@@ -1574,6 +1661,7 @@ static void submitSplitBatch(tunnel_t *owner, line_t *line, sbuf_t *input)
         tunnelNextUpstreamPayload(owner, line, part);
     }
     tunnelNextUpstreamPayload(owner, line, input);
+    return kInputReady;
 }
 
 static void recordBurstAcrossTurns(void)
@@ -1582,10 +1670,10 @@ static void recordBurstAcrossTurns(void)
     {
         kCapacity = kBurstRecords * 32
     };
-    for (unsigned role = 0; role < 9; ++role)
+    for (unsigned role = 0; role < 10; ++role)
     {
         const bool abort_service = role == 8;
-        const bool finish        = role == 7 || abort_service;
+        const bool finish        = role >= 7;
         const bool udp           = role != 0 && ! finish;
         const bool mixed         = role == 6;
         const bool packetaddr    = role == 2 || role == 3 || role == 5 || mixed;
@@ -1639,21 +1727,26 @@ static void recordBurstAcrossTurns(void)
         else
             sendBytes(&f, input, size);
         memoryFree(input);
-        vmessserver_lstate_t *wire = lineGetState(f.line, f.node);
-        twfRequire(lineCanStartWork(f.line, f.node) && wloopDeferPending(&wire->input_wake) &&
-                       burst_count <= kVmessServerBurst && wire->input_bytes > 0 &&
-                       bufferbudgetGetUsage(&wire->upstream_budget).charge > 0,
+        twfRequire(lineCanStartWork(f.line, f.node) && tunnelInputAwaitingResume(f.node, f.line, true) &&
+                       burst_count <= kVmessServerBurst && tunnelInputBytes(f.node, f.line, true) > 0 &&
+                       lineInputCost(f.line, true).charge > 0,
                    "first burst missed its yield or lost the reserved wire suffix");
-        /* Further input joins the suffix. No receiver Resume is necessary. */
-        plain[prefix] = (uint8_t) expected[0]++;
-        sealSend(&f, &tx, plain, prefix + 1);
+        /* Finish can reach the delivered suffix immediately, but it
+         * cannot overtake a later submission already parked behind it. */
+        const bool extra = ! finish || role == 9;
+        if (extra)
+        {
+            plain[prefix] = (uint8_t) expected[0]++;
+            sealSend(&f, &tx, plain, prefix + 1);
+        }
         if (finish)
         {
             line_t *service = tcpService(&f);
             lineRef(service);
             tunnelCloseFrom(f.prev, f.line);
             settle(&f);
-            twfRequire(tunnelFinishIsDeferred(f.node, f.line) && f.line->close_item &&
+            twfRequire(tunnelFinishIsDeferred(f.node, f.line) == ! extra && f.line->close_item &&
+                           lineQueuedPayloadCount(f.line, true) == extra &&
                            tunnelReceiverPayloadPending(f.next, service, true) && ! burst_count &&
                            ! f.up_finish_count && ! lineRunnableEventCount(f.line),
                        "wire Finish abandoned the charged input suffix or spun through a blocked handoff");
@@ -1668,7 +1761,7 @@ static void recordBurstAcrossTurns(void)
             if (abort_service)
                 twfRequire(! burst_count && ! f.up_finish_count, "service Abort delivered input or a graceful Finish");
             else
-                twfRequire(burst_count == kBurstRecords + 1 && f.up_finish_count == 1,
+                twfRequire(burst_count == (size_t) kBurstRecords + extra && f.up_finish_count == 1,
                            "service Finish overtook retained TCP input or marker count changed");
             twfReleaseObservedLine(service);
             vmessBodyDestroy(&tx);
@@ -1677,9 +1770,9 @@ static void recordBurstAcrossTurns(void)
         }
         settle(&f);
         twfRequire(burst_count == kBurstRecords + 1 && lineCanStartWork(f.line, f.node) &&
-                       f.init_count == (replace_burst_backend || mixed ? 2U : 1U) && wire->input_bytes == 0 &&
-                       burst_seen[0] == expected[0] && burst_seen[1] == expected[1] &&
-                       ! bufferbudgetGetUsage(&wire->upstream_budget).charge,
+                       f.init_count == (replace_burst_backend || mixed ? 2U : 1U) &&
+                       tunnelInputBytes(f.node, f.line, true) == 0 && burst_seen[0] == expected[0] &&
+                       burst_seen[1] == expected[1] && ! lineInputCost(f.line, true).charge,
                    "delayed records lost their turn, retained bytes or selected the wrong backend");
         vmessBodyDestroy(&tx);
         closeFixture(&f);
@@ -1920,8 +2013,9 @@ static void packetaddrFailedInit(void)
 }
 
 static vmess_body_ctx_t *delayed_packet;
-static void              retireWithInput(tunnel_t *owner, line_t *backend, sbuf_t *trigger)
+static input_result_t    retireWithInput(tunnel_t *owner, line_t *backend, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(backend, trigger);
     owner->fnPayloadU = estPayload;
     est_fixture_t *f = estContext(owner);
@@ -1930,6 +2024,7 @@ static void              retireWithInput(tunnel_t *owner, line_t *backend, sbuf_
         tunnelPrevDownstreamEst(owner, backend);
     tunnelCloseFrom(owner, backend);
     sealSend(f, delayed_packet, (const uint8_t *) "new", 3);
+    return kInputReady;
 }
 
 /* An older, already accepted wire handoff is waiting on the receiver.
@@ -2000,13 +2095,13 @@ static void nativeReplacement(void)
     delayed_packet    = &tx;
     tunnelUpstreamPayload(f.next, old, estBytes(old, "", 0));
     delayed_packet = NULL;
-    twfRequire(ls->waiting_for_remote && ls->udp_remote_line == old && ls->input_bytes && ! f.up_len &&
-                   f.init_count == 1 && lineRunnableEventCount(old),
+    twfRequire(ls->waiting_for_remote && ls->udp_remote_line == old && tunnelInputBytes(f.node, f.line, true) &&
+                   ! f.up_len && f.init_count == 1 && lineRunnableEventCount(old),
                "native replacement assigned input before retirement");
     settle(&f);
     twfRequire(! lineIsAlive(old) && ! ls->waiting_for_remote && ls->udp_remote_line && ls->udp_remote_line != old &&
-                   f.init_count == 2 && ! ls->input_bytes && ! bufferbudgetGetUsage(&ls->upstream_budget).charge &&
-                   f.up_len == 3 && memoryEqual(f.up, "new", 3),
+                   f.init_count == 2 && ! tunnelInputBytes(f.node, f.line, true) &&
+                   ! lineInputCost(f.line, true).charge && f.up_len == 3 && memoryEqual(f.up, "new", 3),
                "old reply or old Finish crossed into replacement");
     verifyResponse(&f, (const uint8_t *) "old", 3, false);
     twfReleaseObservedLine(old);
@@ -2033,10 +2128,12 @@ static void pauseWireFromEst(est_fixture_t *f, line_t *wire)
                "Est did not publish the wire hold");
 }
 
-static void consumeFiller(tunnel_t *owner, line_t *line, sbuf_t *buf)
+static input_result_t consumeFiller(tunnel_t *owner, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard owner;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void establishAfterYield(est_fixture_t *f, line_t *service)
@@ -2163,14 +2260,15 @@ static void parkedUploadDuringWireClose(void)
 
 static unsigned records_until_wire_close;
 
-static void closeWireDuringResponse(tunnel_t *owner, line_t *wire, sbuf_t *frame)
+static input_result_t closeWireDuringResponse(tunnel_t *owner, line_t *wire, input_t *input)
 {
+    sbuf_t        *frame = inputTake(input);
     est_fixture_t *f = estContext(owner);
     twfRequire(records_until_wire_close && sbufGetLength(frame) > VMESS_TCP_RECORD_SIZE,
                "unexpected response record at wire close");
     lineReuseBuffer(wire, frame);
     if (--records_until_wire_close)
-        return;
+        return kInputReady;
     /* A burst of small reads keeps Finish behind two complete uploads. */
     for (size_t i = 0; i < sizeof(vector_frame_3_13_0); ++i)
         sendBytes(f, vector_frame_3_13_0 + i, 1);
@@ -2178,6 +2276,7 @@ static void closeWireDuringResponse(tunnel_t *owner, line_t *wire, sbuf_t *frame
         sendBytes(f, vector_frame_3_13_1 + i, 1);
     twfRequire(lineRunnableEventCount(wire) > kTunnelDispatchQuantum, "uploads did not span a dispatch turn");
     tunnelCloseFrom(owner, wire);
+    return kInputReady;
 }
 
 static void closeWireAfterRecords(unsigned records)
@@ -2232,7 +2331,6 @@ static void branchStartupPause(void)
         {
             vmessserver_tstate_t *ts                   = tunnelGetState(f.node);
             ts->fallback_tunnel                        = f.next;
-            ts->fallback_replay_config.max_batch_bytes = kVmessServerMaxPendingBytes;
             const uint8_t input[]                      = "unknown-vmess-prefix";
             sendBytes(&f, input, sizeof(input) - 1);
             waitInitialized(&f);
@@ -2669,16 +2767,19 @@ static void packetaddrStoppedSourceSettlesFinalPayload(void)
     closeFixture(&f);
 }
 
-static void submitLastPacket(tunnel_t *source, line_t *line, sbuf_t *trigger)
+static input_result_t submitLastPacket(tunnel_t *source, line_t *line, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(line, trigger);
     est_fixture_t *f = estContext(source);
     twfRequire(line == f->line, "last packet used wrong source");
     sendPacket(f, delayed_packet, 0, false, false);
+    return kInputReady;
 }
 
-static void queuePacketBackend(tunnel_t *source, line_t *line, sbuf_t *trigger)
+static input_result_t queuePacketBackend(tunnel_t *source, line_t *line, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(line, trigger);
     /* Create the backend at the very last delivery of this turn.
      * Earlier source backlog alone cannot keep another line from running. */
@@ -2686,6 +2787,7 @@ static void queuePacketBackend(tunnel_t *source, line_t *line, sbuf_t *trigger)
     for (unsigned i = 1; i < kTunnelDispatchQuantum; ++i)
         tunnelDownstreamEst(source, line);
     tunnelUpstreamPayload(source, line, estBytes(line, "", 0));
+    return kInputReady;
 }
 
 static void packetaddrPendingInitAtWorkerDrain(void)
@@ -3035,6 +3137,8 @@ static void serverConfiguration(void)
         twfRequire((t != NULL) == (i < 2), cases[i]);
         if (t != NULL)
         {
+            twfRequire(t->required_input_upstream == (i == 0 ? VMESS_MAX_BODY_WIRE_SIZE : UINT16_MAX),
+                       "wire gather requirement mismatched allowed body modes");
             vmessserver_tstate_t *ts = tunnelGetState(t);
             twfRequire(ts->counter_policy == (i == 0 ? kVmessCounterWrap : kVmessCounterStrict) &&
                            ts->send_termination == (i == 0) && ts->packetaddr == (i == 0),
@@ -3254,6 +3358,7 @@ int main(void)
     TEST_RUN_CASE(serverConcurrentStats);
     TEST_RUN_CASE(coalescedInputAtByteLimit);
     TEST_RUN_CASE(partialInputAccounting);
+    TEST_RUN_CASE(recordTailAtCapacity);
     TEST_RUN_CASE(inputAdmissionLimits);
     TEST_RUN_CASE(serverCounterWrap);
     TEST_RUN_CASE(deniedSecurityAndTermination);

@@ -528,7 +528,10 @@ static void authLookupFinished(vmessserver_auth_job_t *job, vmessserver_auth_res
     job->snapshot = NULL;
     vmessAuthIdDestroy(&job->trial);
     lineRef(line);
-    vmessserverProcessInput(t, line);
+    /* A timer owns the lookup, while only a protected wire turn can
+     * borrow the original transcript and commit the selected route. */
+    if (! tunnelRequestTurn(t, line, true, false))
+        tunnelFailLine(t, line);
     lineUnref(line);
     /* The callback may detach/free this job or close any sibling job. */
 }
@@ -748,13 +751,13 @@ bool vmessserverAuthAdmitInput(vmessserver_lstate_t *ls, size_t bytes)
     return admitted;
 }
 
-void vmessserverAuthSchedule(vmessserver_lstate_t *ls)
+void vmessserverAuthSchedule(vmessserver_lstate_t *ls, const uint8_t auth_id[16])
 {
-    assert(lineIsOnCurrentWorker(ls->line) && ls->header_filled >= 16 && ls->auth_job != NULL);
+    assert(lineIsOnCurrentWorker(ls->line) && auth_id != NULL && ls->auth_job != NULL);
     vmessserver_auth_job_t *job = ls->auth_job;
     if (job->ready)
         return;
-    memoryCopy(job->auth_id, ls->header, sizeof(job->auth_id));
+    memoryCopy(job->auth_id, auth_id, sizeof(job->auth_id));
     job->ready = true;
     authQueueWorker(job->worker);
 }

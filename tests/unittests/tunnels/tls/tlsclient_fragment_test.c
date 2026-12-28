@@ -196,8 +196,9 @@ static void nextFinish(tunnel_t *t, line_t *l)
     discard l;
     ++next_finishes;
 }
-static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t nextPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t        *buf = inputTake(input);
     discard        t;
     const uint32_t n = sbufGetLength(buf);
     twfRequire(l == line && writes < ARRAY_SIZE(lengths) && n <= sizeof(wire) - wire_size, "wire capture bound");
@@ -213,6 +214,7 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelHoldPressure(backend, l, true);
         tunnelPrevDownstreamEst(backend, l);
     }
+    return kInputReady;
 }
 static bool describeTransport(tunnel_t *t, topology_t *graph)
 {
@@ -298,6 +300,22 @@ static void closeLine(void)
     twfRequireNoLeakedBuffers();
 }
 
+typedef struct flight_check_s
+{
+    tunnel_t *fragment;
+    uint8_t  *bytes;
+    size_t    size;
+} flight_check_t;
+
+static void inspectFlight(void *userdata)
+{
+    flight_check_t *check  = userdata;
+    stream_input_t *stream = inputStream(tunnelInput(check->fragment, line, true));
+    const uint8_t  *bytes  = streamPeek(stream, check->size);
+    twfRequire(bytes != NULL, "ClientHello inspection");
+    memoryCopy(check->bytes, bytes, check->size);
+}
+
 int main(void)
 {
     twfWorkerEnvSetup(&env, 32768, 64);
@@ -345,17 +363,23 @@ int main(void)
     openLine(json);
     tunnel_t                  *fragment = tls->next;
     streamfragmenter_lstate_t *fs       = lineGetState(line, fragment);
-    twfRequire(! writes && fs->head != NULL && ! fs->timer, "ClientHello escaped before Est");
+    twfRequire(! writes && tunnelInputHasItem(fragment, line, true) && ! fs->timer, "ClientHello escaped before Est");
     uint8_t        expected[65536];
-    const uint32_t expected_size = sbufGetLength(fs->head->buf);
+    const uint32_t expected_size = tunnelInputBytes(fragment, line, true);
     twfRequire(expected_size > 300 && expected_size <= sizeof(expected), "ClientHello capture size");
-    memoryCopy(expected, sbufGetRawPtr(fs->head->buf), expected_size);
+    flight_check_t check   = {fragment, expected, expected_size};
+    tunnel_drain_t inspect = {0};
+    twfRequire(tunnelRetainDrain(fragment, line, &inspect) && tunnelRunDrain(&inspect, inspectFlight, &check),
+               "inspect the original ClientHello on its receiving slot");
     // A held upload at TLS already occupies the direction. The initial
     // flight must still reach a ready transport to allow that upload.
-    sbuf_t *upload = bufferpoolGetBestFit(env.pool, 2 * kTunnelPayloadHandoffBytes, 64);
-    sbufSetLength(upload, 2 * kTunnelPayloadHandoffBytes);
-    memoryZero(sbufGetMutablePtr(upload), sbufGetLength(upload));
-    tunnelNextUpstreamPayload(previous, line, upload);
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        sbuf_t *upload = bufferpoolGetBestFit(env.pool, kTunnelPayloadHandoffBytes, 64);
+        sbufSetLength(upload, kTunnelPayloadHandoffBytes);
+        memoryZero(sbufGetMutablePtr(upload), sbufGetLength(upload));
+        tunnelNextUpstreamPayload(previous, line, upload);
+    }
     twfRequire(tunnelReceiverPayloadPending(tls, line, true), "missing held application input");
     tunnelHoldPressure(backend, line, true);
     tunnelPrevDownstreamEst(backend, line);
@@ -363,7 +387,8 @@ int main(void)
                "wire Pause stopped Est or leaked fragments");
     tunnelHoldUpstreamInput(transport_helper, line);
     tunnelReleaseInput(backend, line, true);
-    twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && ! writes && fs->head && ! wloopDeferPending(&fs->wake),
+    twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && ! writes && tunnelInputHasItem(fragment, line, true) &&
+                   ! wloopDeferPending(&fs->wake),
                "fragmenter polled or wrote through the blocked transport helper");
     tunnelReleaseUpstreamInput(transport_helper, line);
     for (unsigned i = 0; i < 4 && writes < 3; ++i)
@@ -390,7 +415,7 @@ int main(void)
     fs                                           = lineGetState(line, fragment);
     streamfragmenter_tstate_t *fragment_settings = tunnelGetState(fragment);
     twfRequire(fragment_settings->tls_hello_fragment && fragment_settings->tls_hello_timeout_ms == 1000 &&
-                   fs->head != NULL && fs->head->kind == kStreamFragmenterJobHello && ! fs->timer,
+                   tunnelInputHasItem(fragment, line, true) && fs->rewriting && ! fs->timer,
                "TlsClient nested TLS hello settings or collection");
     tunnelPrevDownstreamEst(backend, line);
     twfRequire(wloopProcessEvents(env.loop, 0) >= 0, "queued suffix wake");

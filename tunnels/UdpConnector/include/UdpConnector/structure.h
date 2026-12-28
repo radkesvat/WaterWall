@@ -139,7 +139,7 @@ bool udpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, 
 void udpconnectorDomainResolverUserStateDestroy(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate);
 
 void udpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void udpconnectorTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t udpconnectorTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void udpconnectorProgress(tunnel_t *t, line_t *line);
 bool udpconnectorLinestateInitialize(udpconnector_lstate_t *ls, tunnel_t *t, line_t *line);
 void udpconnectorLinestateDestroy(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);

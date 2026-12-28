@@ -52,6 +52,7 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
     }
 
     t->onRetryUpstream    = muxReactiveDrain;
+    t->required_input_downstream = kMuxMaxDataFrameLength;
     t->onProtocolProgress = muxProtocolProgress;
     t->onLineCleanup = muxclientCleanup;
     t->fnInitU    = &muxclientTunnelUpstreamInit;
@@ -227,5 +228,6 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
          boolToYesNo(ts->keepalive),
          boolToYesNo(ts->log_main_line_stats),
          (unsigned long long) ts->memory_budget.limit);
+    t->separate_input_lines = true;
     return t;
 }

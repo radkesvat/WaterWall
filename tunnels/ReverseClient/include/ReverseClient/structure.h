@@ -38,15 +38,15 @@ typedef enum reverseclient_pair_phase_e
 
 typedef struct reverseclient_activation_s
 {
+    /* Once assigned, pending output belongs to the destination and can
+     * outlive the transport. WW holds only the partial activation header. */
     sbuf_t                     *initial_payload;
+    buffer_budget_reservation_t initial_reservation;
     buffer_queue_t              pending;
     buffer_budget_t             budget;
-    buffer_budget_reservation_t initial_reservation;
     uint32_t                    remaining;
     uint32_t                    reentry_bytes;
     uint32_t                    reentry_deliveries;
-    uint8_t                     header[kReverseActivationHeaderSize];
-    uint8_t                     header_length;
     bool                        dispatching;
 } reverseclient_activation_t;
 
@@ -120,7 +120,7 @@ void reverseclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 
 void reverseclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void reverseclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void reverseclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t reverseclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void reverseclientLinestateInitialize(reverseclient_lstate_t *ls, reverseclient_pair_t *pair);
 void reverseclientProgress(tunnel_t *t, line_t *line);
@@ -132,7 +132,7 @@ void   reverseclientRefill(tunnel_t *t, wid_t wid);
 void   reverseclientOpenPair(tunnel_t *t, wid_t wid);
 void   reverseclientScheduleWake(reverseclient_pair_t *pair);
 void   reverseclientWriteHandshake(tunnel_t *t, line_t *transport);
-void   reverseclientReceiveActivation(reverseclient_pair_t *pair, sbuf_t *buf);
+void   reverseclientReceiveActivation(reverseclient_pair_t *pair, input_t *input);
 void   reverseclientMarkActive(reverseclient_pair_t *pair);
 void   reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_origin_e origin);
 size_t reverseclientOwnedPairCount(tunnel_t *t, wid_t wid);

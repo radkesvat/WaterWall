@@ -1,147 +1,116 @@
 #include "net/tunnel_dispatch.h"
 #include "structure.h"
-#include "tunnel_flow_advanced.h"
 
 #include "loggers/network_logger.h"
 
-static void packetstostreamContinueInput(void *userdata);
-
-static void packetstostreamDrainInput(tunnel_t *t, line_t *l, line_t *packet_line, packetstostream_lstate_t *ls,
-                                      bool independent)
+/* A packet handoff can queue a new carrier read or close it. Observe that
+ * feedback before asking WW for the next turn on the normal line. */
+static void packetstostreamContinueInput(void *userdata)
 {
-    packetstostream_tstate_t *ts    = tunnelGetState(t);
-    ipv4stream_input_t       *input = &ls->read_input;
-    for (unsigned sent = 0; input->draining;)
+    tunnel_t                 *t           = userdata;
+    line_t                   *packet_line = tunnelchainGetWorkerPacketLine(t->chain, getCurrentWorkerWID());
+    packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
+    line_t                   *carrier     = ls->line;
+    if (! carrier || ! tunnelDispatchAdmitCallback(carrier, t))
+        return;
+
+    if (tunnelDispatchCanStartBatch(packet_line) && tunnelDispatchCanStartBatch(carrier))
+        tunnelResumeInput(t, carrier, false);
+    else if (! wloopDefer(getCurrentWorkerLoop(), &ls->read_wake, packetstostreamContinueInput, t))
+        tunnelFailLine(t, carrier);
+}
+
+static input_result_t packetstostreamRead(tunnel_t *t, line_t *l, input_t *input, bool finishing)
+{
+    line_t                   *packet_line = tunnelchainGetWorkerPacketLine(t->chain, lineGetWID(l));
+    packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
+    packetstostream_tstate_t *ts          = tunnelGetState(t);
+    assert(ls->line == l);
+
+    buffer_pool_t  *pool   = lineGetBufferPool(l);
+    stream_input_t *stream = ipv4streamBeginRead(input, &ls->record, pool);
+    const bool      retry  = inputIsRetry(input);
+    // Let reactions to the first cross-line handoff settle before expanding
+    // a large read into a bounded batch of independent packet deliveries.
+    const unsigned limit = finishing || retry ? kIpv4StreamTurnPackets : 1;
+    unsigned       sent  = 0;
+    for (unsigned i = 0; i < limit; ++i)
     {
-        sbuf_t    *packet_buffer = input->ready;
-        const bool resumed       = packet_buffer != NULL;
-        input->ready             = NULL;
-        if (packet_buffer == NULL && ! packetstostreamTryReadIPv4Packet(&ls->read_stream, &packet_buffer))
+        sbuf_t *packet = stream ? ipv4streamReadPacket(stream) : ipv4streamReadRecord(&ls->record, pool);
+        if (! packet)
         {
-            ipv4streamInputAdvance(input, &ls->read_stream);
-            continue;
+            if (l->aborting)
+                return kInputReady;
+            if (finishing && stream && streamAvailable(stream))
+                tunnelFailLine(t, l);
+            if (! finishing && retry && sent)
+                break;
+            return kInputReady;
         }
 
-        if (ts->sensitive_mode && packetstostreamFrameMatchesFillByte(packet_buffer, kSensitivePongByte))
+        if (ts->sensitive_mode && packetstostreamFrameMatchesFillByte(packet, kSensitivePongByte))
         {
             const uint64_t now_us     = getHRTimeUs();
             const uint64_t elapsed_ms = ls->awaiting_pong ? (now_us - ls->ping_sent_at_us) / 1000U : 0;
-
             LOGD("PacketsToStream: received sensitive-mode pong after %llums (limit=%u ms)",
                  (unsigned long long) elapsed_ms,
                  (unsigned int) ts->tolerance_ms);
-            lineReuseBuffer(l, packet_buffer);
-
-            if (ls->awaiting_pong && now_us >= ls->pong_deadline_us)
+            lineReuseBuffer(l, packet);
+            if (! finishing && ls->awaiting_pong && now_us >= ls->pong_deadline_us)
             {
                 LOGW("PacketsToStream: resetting connection: sensitive-mode pong exceeded tolerance "
                      "(elapsed_ms=%llu, tolerance_ms=%u)",
                      (unsigned long long) elapsed_ms,
                      (unsigned) ts->tolerance_ms);
                 packetstostreamCloseOutputLineAndScheduleRecreate(t, packet_line, ls);
-                return;
+                return kInputReady;
             }
-
             ls->awaiting_pong    = false;
             ls->ping_sent_at_us  = 0;
             ls->pong_deadline_us = 0;
-            continue;
         }
-
-        if (! resumed && ! packetstostreamValidatePacket(ts->packet_validation_level, packet_buffer, "downstream"))
+        else if (packetstostreamValidatePacket(ts->packet_validation_level, packet, "downstream"))
         {
-            lineReuseBuffer(l, packet_buffer);
-            continue;
+            ++sent;
+            tunnelPrevDownstreamPayload(t, packet_line, packet);
         }
-
-        // A send from this stream frame queues on another line. Keep the
-        // suffix in compact form until both carriers can take independent work.
-        if (sent == kIpv4StreamTurnPackets || (! independent && sent != 0) ||
-            (independent && (! tunnelDispatchCanStartBatch(packet_line) || ! tunnelDispatchCanStartBatch(l))))
-        {
-            input->ready = packet_buffer;
-            break;
-        }
-        ++sent;
-        if (independent)
-            lineDeliverPayload(packet_line, tunnelPrevDownstreamPayload, t, packet_buffer);
         else
-            tunnelPrevDownstreamPayload(t, packet_line, packet_buffer);
+            lineReuseBuffer(l, packet);
     }
 
-    if (! input->draining)
+    // A retry can still owe feedback from the last packet. Otherwise
+    // only a complete next packet justifies another TCP reader turn.
+    const bool awaiting_feedback = ! finishing && retry && sent;
+    if (! awaiting_feedback && ! ls->record && (! stream || ! ipv4streamNextLength(stream)))
     {
-        if (! input->paused)
-            return;
-        // Keep pressure while waiting for feedback, but allow a queued
-        // read to complete any partial frame that remains after the drain.
-        if (tunnelInputGated(t, l, false))
-            tunnelHoldPressure(t, l, false);
-        // A final packet can queue another read on this carrier.
-        if (tunnelDispatchCanStartBatch(l) && tunnelDispatchCanStartBatch(packet_line))
-        {
-            input->paused = false;
-            tunnelReleaseDownstreamInput(t, l);
-            return;
-        }
+        if (finishing && ! l->aborting && stream && streamAvailable(stream))
+            tunnelFailLine(t, l);
+        return kInputReady;
     }
 
-    if (! ipv4streamInputDefer(input, &ls->read_stream, t, l, packetstostreamContinueInput))
+    if (! finishing && ! wloopDefer(getCurrentWorkerLoop(), &ls->read_wake, packetstostreamContinueInput, t))
     {
-        packetstostreamCloseOutputLineAndScheduleRecreate(t, packet_line, ls);
-        return;
+        tunnelFailLine(t, l);
+        return kInputReady;
     }
-    if (input->draining)
-    {
-        tunnelHoldDownstreamInput(t, l);
-        input->paused = true;
-    }
+    return kInputBlocked;
 }
 
-static void packetstostreamContinueInput(void *userdata)
+input_result_t packetstostreamTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    const ipv4stream_input_t *input       = userdata;
-    tunnel_t                 *t           = input->owner;
-    line_t                   *l           = input->carrier;
-    line_t                   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
-    packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
-    if (! tunnelDispatchAdmitCallback(l, t) || ls->line != l)
-        return;
-
-    // The deferred callback owns this turn. A packet-side reversal waits
-    // for its return, and every local close exits the parser immediately.
-    packetstostreamDrainInput(t, l, packet_line, ls, true);
+    return packetstostreamRead(t, l, input, false);
 }
 
-void packetstostreamTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void packetstostreamFinishRead(tunnel_t *t, line_t *l)
 {
-    line_t                   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(l));
-    packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
-    assert(ls->line == l && ls->read_stream.pool != NULL);
-
-    const ipv4stream_input_result_t admission = ipv4streamInputAdmit(&ls->read_input, &ls->read_stream, buf);
-    if (admission == kIpv4StreamInputRejected)
+    const bool deferred = tunnelFinishIsDeferred(t, l);
+    if (packetstostreamRead(t, l, tunnelInput(t, l, false), true) == kInputBlocked)
     {
-        const buffer_budget_cost_t usage           = bufferbudgetGetUsage(&ls->read_input.budget);
-        const buffer_budget_cost_t limits          = bufferbudgetGetLimits(&ls->read_input.budget);
-        const size_t               incoming_bytes  = sbufGetLength(buf);
-        const size_t               incoming_charge = sbufGetQueueCharge(buf);
-        LOGW("PacketsToStream: resetting carrier: nested input refused: %s "
-             "(retained_bytes=%zu, incoming_bytes=%zu, limit_bytes=%zu, retained_charge_bytes=%zu, "
-             "incoming_charge_bytes=%zu, limit_charge_bytes=%zu)",
-             incoming_bytes > limits.bytes - usage.bytes      ? "byte budget exceeded"
-             : incoming_charge > limits.charge - usage.charge ? "storage charge budget exceeded"
-                                                              : "queue admission failed",
-             usage.bytes,
-             incoming_bytes,
-             limits.bytes,
-             usage.charge,
-             incoming_charge,
-             limits.charge);
-        lineReuseBuffer(l, buf);
-        packetstostreamCloseOutputLineAndScheduleRecreate(t, packet_line, ls);
-        return;
+        if (! deferred)
+            tunnelDeferFinish(t, l);
+        if (! tunnelRequestTurn(t, l, false, true))
+            tunnelFailLine(t, l);
     }
-    if (admission == kIpv4StreamInputDrain)
-        packetstostreamDrainInput(t, l, packet_line, ls, false);
+    else if (deferred && ! l->aborting)
+        tunnelCompleteFinish(t, l);
 }

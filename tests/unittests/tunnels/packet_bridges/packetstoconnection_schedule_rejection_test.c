@@ -235,6 +235,7 @@ static struct tcp_pcb *ptcAttachTestPcb(ptc_fixture_t *fixture, uint32_t pcb_bas
     tcp_poll(pcb, ptcTcpPollCallback, kPtcWritePollInterval);
     tcp_err(pcb, lwipThreadPtcTcpConnectionErrorCallback);
     leaveEngine();
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->line), IP_PROTO_TCP);
     twfRequire(ptcEnsureNextInit(fixture->ptc, fixture->line, ls), "the service rejected Init");
     fixture->trace = (twf_trace_t) {0};
     return pcb;
@@ -321,8 +322,7 @@ static void corruptAckAccounting(void *argument)
     const corrupt_ack_t *test = argument;
     ptc_lstate_t        *ls   = lineGetState(test->fixture->line, test->fixture->ptc);
     enterEngine();
-    ptcReserveWriteSlots(ls);
-    ptcAckQueuePushBack(ls, NULL, 19);
+    ptcAckQueuePushBack(ls, 19);
     sbuf_ack_t *ack = sbuf_ack_queue_t_front_mut(&ls->ack_queue);
     if (test->mode == 3)
     {
@@ -336,7 +336,7 @@ static void corruptAckAccounting(void *argument)
         else if (test->mode == 1)
             ack->written = 19;
         else
-            ack->buf = bufferpoolGetSmallBuffer(lineGetBufferPool(ls->line));
+            ack->submitted = 18;
         discard ptcTcpSendCompleteCallback(ls, ls->tcp_pcb, 19);
     }
     leaveEngine();
@@ -455,10 +455,18 @@ static void casePendingBudgetAllowsOneReadOfHeadroom(uint32_t pool_size, enum ra
         ptc_tstate_t  *ts             = tunnelGetState(fixture.ptc);
         ptc_lstate_t  *ls             = lineGetState(fixture.line, fixture.ptc);
         ts->max_pending_bytes         = 256 * 1024;
-        ls->write_paused              = true;
+        enterEngine();
+        ls->tcp_pcb->snd_buf = 0;
+        leaveEngine();
         ts->pending_delivery_headroom = wwLwipBridgePendingDeliveryHeadroom(profile);
         const uint32_t limit          = ts->max_pending_bytes + headroom;
-        sbuf_t        *buf            = bufferpoolGetBestFit(fixture.env.pool, limit + excess, 0);
+        // Isolate this profile's protocol limit, including the 16 MiB
+        // delivery allowance, from the smaller default WW line budget.
+        buffer_budget_t budget;
+        bufferbudgetInit(&budget, (buffer_budget_cost_t) {limit + 1U, 2U * (size_t) limit + pool_size});
+        twfRequire(lineTryRebindBudget(fixture.ptc, fixture.line, false, &budget, SIZE_MAX),
+                   "could not bind the delivery headroom budget");
+        sbuf_t *buf = bufferpoolGetBestFit(fixture.env.pool, limit + excess, 0);
         sbufSetLength(buf, limit + excess);
         lineRef(fixture.line);
         tunnelPrevDownstreamPayload(fixture.next, fixture.line, buf);
@@ -478,6 +486,7 @@ static void casePendingBudgetAllowsOneReadOfHeadroom(uint32_t pool_size, enum ra
                    "PTC lost a required write but reported an ordinary Finish");
         twfReleaseObservedLine(fixture.line);
         fixture.line = NULL;
+        bufferbudgetAssertEmpty(&budget);
         twfRequireEqualU32(ptcTcpPcbUsed(), baseline, "PTC overflow leaked its PCB");
         ptcFixtureTeardown(&fixture);
     }
@@ -552,12 +561,14 @@ static uint64_t serviceEpoch(void *context, const ip_addr_t *source)
     return f->trace.next_payload < 2 ? 1 : 2;
 }
 
-static void receiveHeldDatagram(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t receiveHeldDatagram(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t        *buf   = inputTake(input);
     const unsigned index = twfTrace(t)->next_payload;
     twfRequire(index < 2 && sbufGetLength(buf) == index && (index == 0 || sbufGetRawPtr(buf)[0] == 1),
                "PTC reordered UDP datagrams or dispatched a retired source");
-    twfNextPayload(t, line, buf);
+    twfRecordNextPayload(t, line, buf);
+    return kInputReady;
 }
 
 static void queueHeldDatagrams(wevent_t *event)
@@ -616,15 +627,16 @@ static void caseResumeWaitsForDeliveryHeadroom(bool entry_limit)
     ptc_tstate_t  *ts = tunnelGetState(fixture.ptc);
     ptc_lstate_t  *ls = lineGetState(fixture.line, fixture.ptc);
     enterEngine();
-    ptcReserveWriteSlots(ls);
     if (entry_limit)
         ts->max_pending_entries = 1;
-    ptcAckQueuePushBack(ls, NULL, entry_limit ? 1 : ts->max_pending_bytes + 1);
+    ptcAckQueuePushBack(ls, entry_limit ? 1 : ts->max_pending_bytes + 1);
+    sbuf_ack_t *ack  = sbuf_ack_queue_t_front_mut(&ls->ack_queue);
+    ack->submitted   = ack->total;
     ls->write_paused = true;
-    twfRequire(ptcFlushWriteQueue(ls) == kPtcFlushRetryable && ls->write_paused,
-               "PTC resumed while ACK records exhausted the budget");
     leaveEngine();
     tunnelHoldDownstreamInput(fixture.ptc, fixture.line);
+    ptcWriteRetryTask(fixture.ptc, fixture.line);
+    twfRequire(ls->write_paused, "PTC resumed while ACK records exhausted the budget");
     if (entry_limit)
         tunnelHoldPressure(fixture.next, fixture.line, true);
     ptcResumeUpstreamTask(fixture.ptc, fixture.line);
@@ -632,13 +644,11 @@ static void caseResumeWaitsForDeliveryHeadroom(bool entry_limit)
                    tunnelInputHeld(fixture.ptc, fixture.line, false),
                "a stale PTC Resume bypassed renewed pressure");
     enterEngine();
-    sbuf_ack_t *ack = sbuf_ack_queue_t_front_mut(&ls->ack_queue);
-    ack->written    = ack->total;
+    ack->written = ack->total;
     ptcAckQueuePopFront(ls);
-    twfRequire(ptcFlushWriteQueue(ls) == kPtcFlushComplete && ! ls->write_paused,
-               "PTC failed to resume after ACK records released the budget");
     leaveEngine();
-    ptcResumeUpstreamTask(fixture.ptc, fixture.line);
+    ptcWriteRetryTask(fixture.ptc, fixture.line);
+    twfRequire(! ls->write_paused, "PTC failed to resume after ACK records released the budget");
     if (entry_limit)
     {
         twfRequire(tunnelConsumerPaused(fixture.ptc, fixture.line, true), "PTC write Resume cleared receive pressure");
@@ -674,12 +684,11 @@ static void observeWriteCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t
 static void checkStoppedWrite(tunnel_t *bridge, line_t *line, uint32_t acknowledged)
 {
     ptc_lstate_t *ls = lineGetState(line, bridge);
-    twfRequire(sbuf_ack_queue_t_size(&ls->ack_queue) == 1 && bufferqueueGetEntryCount(&ls->pause_queue) == 1,
+    twfRequire(sbuf_ack_queue_t_size(&ls->ack_queue) == 1 && tunnelInputHasItem(bridge, line, false),
                "PTC lost the partially acknowledged record");
     const sbuf_ack_t *ack = sbuf_ack_queue_t_front(&ls->ack_queue);
     twfRequire(ack->written == acknowledged && ack->total == kWriteSize && ls->pending_bytes == kWriteSize &&
-                   ack->buf == bufferqueueFront(&ls->pause_queue) &&
-                   sbufGetLength(ack->buf) == kWriteSize - acknowledged,
+                   ack->submitted == acknowledged && tunnelInputBytes(bridge, line, false) == kWriteSize - acknowledged,
                "PTC lost ACK accounting or changed the unwritten suffix");
 }
 
@@ -786,10 +795,11 @@ static void caseScaledSendCapacity(unsigned mode)
     IP_ADDR4(&pcb->remote_ip, 192, 0, 2, 1);
     TCP_REG_ACTIVE(pcb);
     tcp_nagle_disable(pcb);
+    if (mode == 1)
+        pcb->snd_buf = 0;
     if (mode == 2)
         pcb->snd_buf = 96U * 1024U;
     leaveEngine();
-    ls->write_paused    = mode == 1;
     tcp_write_calls     = 0;
     tcp_write_fail_from = mode == 3 ? 2 : 0;
     tunnelPrevDownstreamPayload(fixture.next, fixture.line, sendBuffer(&fixture, 0, length));
@@ -808,34 +818,32 @@ static void caseScaledSendCapacity(unsigned mode)
         twfRequire(! ls->write_paused && ! ls->write_poll_armed &&
                        ! tunnelConsumerPaused(fixture.next, fixture.line, false),
                    "PTC paused despite available scaled TCP capacity");
-        twfRequire(sbuf_ack_queue_t_front(&ls->ack_queue)->buf == NULL, "fully copied payload retained its sbuf");
+        twfRequire(sbuf_ack_queue_t_front(&ls->ack_queue)->submitted == length &&
+                       ! tunnelInputHasItem(fixture.ptc, fixture.line, false),
+                   "fully copied payload retained its sbuf");
     }
     else
     {
-        twfRequire(ls->write_paused && bufferqueueGetEntryCount(&ls->pause_queue) == 1, "PTC lost the refused suffix");
-        const sbuf_t *suffix = sbuf_ack_queue_t_front(&ls->ack_queue)->buf;
-        twfRequire(suffix != NULL && sbufGetLength(suffix) == length - admitted,
+        twfRequire(ls->write_paused && sbuf_ack_queue_t_front(&ls->ack_queue)->submitted == admitted &&
+                       tunnelInputBytes(fixture.ptc, fixture.line, false) == length - admitted,
                    "PTC retained already copied bytes or lost its suffix");
-        const uint8_t *bytes = sbufGetRawPtr(suffix);
-        for (uint32_t i = 0; i < length - admitted; ++i)
-            twfRequire(bytes[i] == sendByte(admitted + i), "PTC shifted the refused suffix incorrectly");
         /* A delivery already in flight must remain behind the older suffix. */
         const uint32_t later = 3333;
         tunnelPrevDownstreamPayload(fixture.next, fixture.line, sendBuffer(&fixture, length, later));
         twfRequire(tunnelConsumerPaused(fixture.next, fixture.line, false), "queued suffix published a second Pause");
         enterEngine();
-        if (mode == 2)
-            pcb->snd_buf += length;
-        twfRequire(ptcFlushWriteQueue(ls) == kPtcFlushComplete, "PTC stopped draining at the 16-bit API boundary");
-        requireQueuedBytes(pcb, length);
+        if (mode == 1 || mode == 2)
+            pcb->snd_buf += length + later;
         leaveEngine();
-        twfRequire(ls->pending_bytes == length && lineQueuedPayloadCount(fixture.line, false) == 1,
+        twfRequire(ls->pending_bytes == length && lineQueuedPayloadCount(fixture.line, false) == 1 &&
+                       lineInputCost(fixture.line, false).bytes == length - admitted + later,
                    "PTC counted a gated write as accepted TCP output");
-        ptcResumeUpstreamTask(fixture.ptc, fixture.line);
+        ptcWriteRetryTask(fixture.ptc, fixture.line);
         enterEngine();
         requireQueuedBytes(pcb, length + later);
         leaveEngine();
-        twfRequire(! ls->write_paused && ! ls->write_poll_armed && bufferqueueGetEntryCount(&ls->pause_queue) == 0,
+        twfRequire(! ls->write_paused && ! ls->write_poll_armed &&
+                       ! tunnelInputHasItem(fixture.ptc, fixture.line, false),
                    "PTC retained pause state after admitting the complete FIFO");
         twfRequireEqualU32(ls->pending_bytes, length + later, "draining changed pending acknowledgement totals");
         // A poll retry and an ACK can both observe that the queue has drained.
@@ -990,8 +998,9 @@ static void caseScopeRetirement(bool cancel)
     ptcFixtureTeardown(&f);
 }
 
-static void outputSink(tunnel_t *t, line_t *line, sbuf_t *buffer)
+static input_result_t outputSink(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buffer = inputTake(input);
     discard t;
     twfRequire(output_inline || wwLwipEngineCurrent() == NULL, "arbitrary neighbour entered active engine");
     twfRequire(line == g_fixture->packet_line && g_twf_buffers.live_count == 1 && buffer == g_twf_buffers.live[0],
@@ -1004,6 +1013,7 @@ static void outputSink(tunnel_t *t, line_t *line, sbuf_t *buffer)
     twfRequire(sbufGetHeadroom(buffer) >= 96, "packet output lost chain padding");
     ++output_deliveries;
     lineReuseBuffer(line, buffer);
+    return kInputReady;
 }
 
 static void *cancelPacketOnForeignThread(void *argument)

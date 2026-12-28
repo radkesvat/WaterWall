@@ -148,14 +148,10 @@ struct vmessserver_lstate_s
     bool                                  crypto_ready;
     bool                                  closing_output;
     bool                                  next_finished;
-    /* The independent wire drain may outlive its detached TCP service. */
-    wloop_deferred_t            input_wake;
     line_t *waiting_for_remote; // Exact member whose delivery, capacity or retirement unblocks the parser.
 
     size_t                      unauth_bytes;
     uint16_t                    request_length;
-    vmess_record_reader_t       record_reader;
-    buffer_budget_reservation_t input_reservation;
     buffer_budget_reservation_t response_reservation;
     tunnel_t                   *tunnel;
     line_t                     *line;
@@ -170,15 +166,9 @@ struct vmessserver_lstate_s
     vmessserver_lstate_t *owned_prev, *owned_next;
     vmessserver_reason_t  terminal_reason;
     bool                  packetaddr, backend_paused;
-    buffer_queue_t        pending_up;
-    sbuf_t               *input_head;
-    /* Source wire bytes, including handshake metadata but excluding reader-owned records. */
-    size_t          input_bytes;
-    uint8_t         header[VMESS_REQUEST_WIRE_MAX];
-    uint16_t        header_filled;
-    buffer_budget_t upstream_budget;
-    buffer_budget_t response_budget;
-    /* Packetaddr replies include the sender envelope and outlive their backend. */
+    /* The response can outlive its TCP service or any UDP destination.
+     * Its independent queue includes packetaddr sender envelopes. */
+    buffer_budget_t         response_budget;
     buffer_queue_t          pending_down;
     fallback_replay_t       fallback;
     user_handle_t           user_handle;

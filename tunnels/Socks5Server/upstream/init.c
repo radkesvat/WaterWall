@@ -18,7 +18,7 @@ void socks5serverTunnelUpstreamInit(tunnel_t *t, line_t *l)
         }
 
         address_context_t *destination = lineGetDestinationAddressContext(l);
-        if (addresscontextSelectTransport(destination, transport) == 0)
+        if (lineSelectInputTransport(t, l, transport) == 0)
         {
             tunnelLogTransportRefusal(t, destination, transport);
             tunnelCloseFrom(t, l);

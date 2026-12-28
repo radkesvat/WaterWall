@@ -207,6 +207,10 @@ when efficient batching matters more than isolated write latency.
 - If the application writes before native startup, the client accepts the
   first write and pauses its producer. New reads wait for startup input to
   drain and for both carrier and native send limits to permit more data.
+- The session shares one budget for accepted stream writes and carrier
+  datagrams waiting for startup or a running callback. Exceeding 2 MiB of
+  payload or 8 MiB of buffer charge there closes the connection. Writes
+  waiting at the WaterWall input gate use the line's own budget.
 - Local send pressure stops new stream input at this node. WaterWall queues
   in-flight writes until the local hold clears. Datagram processing can
   continue to receive acknowledgements. If the application closes while a

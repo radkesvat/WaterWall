@@ -15,18 +15,20 @@ typedef enum
     kEarlyRelease
 } mux_startup_t;
 
-static void acceptFromCarrier(tunnel_t *t, line_t *line, sbuf_t *trigger)
+static input_result_t acceptFromCarrier(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     if (! queued_accept)
     {
-        twfNextPayload(t, line, trigger);
-        return;
+        twfRecordNextPayload(t, line, trigger);
+        return kInputReady;
     }
     lineReuseBuffer(line, trigger);
     twfRequire(t == mux_transport && line == pressured_parent && queued_accept != NULL,
                "wrong carrier for queued accept");
     tcplistenerOnInboundConnected(queued_accept);
     queued_accept = NULL;
+    return kInputReady;
 }
 
 static void queueChildInit(wevent_t *event)

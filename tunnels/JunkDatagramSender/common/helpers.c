@@ -11,7 +11,7 @@ bool junkdatagramsenderSelectTransport(tunnel_t *t, line_t *l)
     }
 
     address_context_t *destination = lineGetDestinationAddressContext(l);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportUdp) == 0)
+    if (lineSelectInputTransport(t, l, kAddressContextTransportUdp) == 0)
     {
         tunnelLogTransportRefusal(t, destination, kAddressContextTransportUdp);
         return false;

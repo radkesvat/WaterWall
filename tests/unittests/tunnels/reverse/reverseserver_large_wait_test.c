@@ -14,8 +14,9 @@
 
 static bool                     activation_received;
 
-static void stripActivation(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t stripActivation(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(sbufGetLength(buf) <= kTunnelPayloadHandoffBytes, "reverse replay sent an oversized handoff");
     if (! activation_received)
     {
@@ -26,6 +27,7 @@ static void stripActivation(tunnel_t *t, line_t *line, sbuf_t *buf)
     }
     twfCapture(twfTrace(t), buf);
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void runCase(uint32_t large, uint32_t length, bool local_first, bool available)

@@ -72,6 +72,8 @@ static void setupVless(est_fixture_t *f, vlessserver_user_t *user)
     f->node->fnInitU         = vlessserverTunnelUpstreamInit;
     f->node->fnPayloadU      = vlessserverTunnelUpstreamPayload;
     f->node->fnFinishU       = vlessserverTunnelUpstreamFinish;
+    f->node->fnFinishD               = vlessserverTunnelDownstreamFinish;
+    f->node->required_input_upstream = kVlessMaxUdpFrame;
     f->node->fnEstD          = vlessserverTunnelDownstreamEst;
     f->node->fnPayloadD      = vlessserverTunnelDownstreamPayload;
     f->node->onLineCleanup   = vlessserverCleanup;
@@ -315,8 +317,9 @@ static void finishBackendFromEst(est_fixture_t *f, line_t *l)
     tunnelDownstreamEst(f->next, backendLine(f));
 }
 
-static void retireWithInput(tunnel_t *t, line_t *line, sbuf_t *trigger)
+static input_result_t retireWithInput(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *trigger = inputTake(input);
     lineReuseBuffer(line, trigger);
     t->fnPayloadU    = estPayload;
     est_fixture_t *f = estContext(t);
@@ -325,6 +328,7 @@ static void retireWithInput(tunnel_t *t, line_t *line, sbuf_t *trigger)
         tunnelPrevDownstreamEst(t, line);
     tunnelCloseFrom(t, line);
     applicationInput(f, 'B');
+    return kInputReady;
 }
 
 static void testRetiringBackend(void)
@@ -341,7 +345,7 @@ static void testRetiringBackend(void)
     tunnelUpstreamPayload(f.next, old, estBytes(old, "", 0));
     vlessserver_lstate_t *ls = lineGetState(f.line, f.node);
     twfRequire(ls->waiting_for_remote && ls->udp_remote_line == old && f.init_count == 1 && f.up_len == 1 &&
-                   bufferreaderLength(&ls->reader) == 3,
+                   tunnelInputBytes(f.node, f.line, true) == 3,
                "new datagram was assigned to a sealed backend");
     for (unsigned turn = 0; turn < 5 && lineRunnableEventCount(old); ++turn)
         discard wloopProcessEvents(f.env.loop, 0);
@@ -391,41 +395,65 @@ static void submitOversizedResponse(est_fixture_t *f, line_t *l, sbuf_t *buf)
         twfRequire(result == kTunnelPayloadInline, "direct reply missed the protocol limit check");
 }
 
+static input_result_t captureLargeReply(tunnel_t *t, line_t *l, input_t *input)
+{
+    discard        l;
+    est_fixture_t *f      = estContext(t);
+    const size_t   header = f->down_len ? 0 : kVlessResponseLen;
+    const size_t   length = inputLength(input);
+    twfRequire(length > header && length <= kTunnelPayloadHandoffBytes + header,
+               "VLESS first reply exceeded a bounded body handoff");
+    const uint8_t *prefix = streamPeek(inputStream(input), header + 1);
+    twfRequire(prefix && (! header || (prefix[0] == kVlessVersion && prefix[1] == 0)) && prefix[header] == 'X',
+               "VLESS first reply repeated the response header or reordered the suffix");
+    f->down_len += length;
+    inputDrop(input);
+    return kInputReady;
+}
+
 static void overflowResponseBytes(est_fixture_t *f, line_t *l)
 {
     tunnelHoldPressure(f->prev, l, false);
-    sbuf_t *large = bufferpoolGetBestFit(lineGetBufferPool(l), kVlessServerMaxPendingBytes + 1, 16);
-    sbufSetLength(large, kVlessServerMaxPendingBytes + 1);
+    sbuf_t *large = bufferpoolGetBestFit(lineGetBufferPool(l), (2 * kTunnelPayloadHandoffBytes) + 1, 16);
+    sbufSetLength(large, (2 * kTunnelPayloadHandoffBytes) + 1);
+    memorySet(sbufGetMutablePtr(large), 'X', sbufGetLength(large));
     submitOversizedResponse(f, l, large);
 }
 
 static void overflowResponseCharge(est_fixture_t *f, line_t *l)
 {
-    sbuf_t *retained = twfTrackAcquired(sbufCreateWithPadding(kVlessServerMaxPendingCharge, 64));
+    sbuf_t *retained = twfTrackAcquired(sbufCreateWithPadding(kLinePayloadLimit, 64));
     sbufSetLength(retained, 0);
-    twfRequire(sbufGetQueueCharge(retained) > kVlessServerMaxPendingCharge, "charge fixture geometry changed");
+    twfRequire(sbufGetQueueCharge(retained) > kLinePayloadLimit, "charge fixture geometry changed");
     submitOversizedResponse(f, l, retained);
 }
 
 static void testResponseLimit(est_inject_fn inject, bool queued)
 {
-    twfSetCase(queued ? "oversized reply during Est reaches the applicable limit"
-                      : "oversized direct reply exceeds the first response limit");
+    twfSetCase(queued ? "queued first reply uses line admission and bounded handoffs"
+                      : "direct first reply releases empty backing and splits a large body");
     est_fixture_t      f;
     vlessserver_user_t user;
     setupVless(&f, &user);
     f.on_init = initEst;
     f.on_est  = queued ? inject : NULL;
+    f.prev->fnPayloadD = captureLargeReply;
     sendRequest(&f, &user, false);
     if (! queued)
         inject(&f, f.line);
-    if (lineRunnableEventCount(f.line))
-        twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "could not settle the oversized response turn");
-    /* A direct empty allocation has no stream bytes to lose. */
-    const bool abort = queued || inject == overflowResponseBytes;
-    twfRequire(! lineIsAlive(f.line) && f.line->aborting == abort && f.est_count == 1 && f.up_finish_count == ! abort &&
-                   f.down_finish_count == ! abort && f.up_len == 1 && f.up[0] == 'A' && f.down_len == 0,
-               "VlessServer response overflow lost earlier input or failed to close");
+    for (unsigned turn = 0; turn < 4 && wloopDeferPending(&f.env.worker.dispatch.wake); ++turn)
+        discard wloopProcessEvents(f.env.loop, 0);
+    const bool   abort = queued && inject == overflowResponseCharge;
+    const size_t expected =
+        inject == overflowResponseBytes ? 2 * kTunnelPayloadHandoffBytes + 1 + kVlessResponseLen : 0;
+    twfRequire(lineIsAlive(f.line) == ! abort && f.line->aborting == abort && f.est_count == 1 && f.up_len == 1 &&
+                   f.up[0] == 'A' && f.down_len == expected,
+               "VlessServer first response admission or framing lost input");
+    if (! abort)
+    {
+        closeFixture(&f);
+        return;
+    }
     twfRequireLineStateZeroed(f.line, f.node, "VlessServer response overflow retained state");
     estFixtureDestroy(&f);
 }
@@ -542,9 +570,8 @@ static void testUdpSplitLengthPrefix(bool empty_frame)
     f.on_up                 = countSplitUdpPayload;
     const uint8_t prefix[]  = {0};
     tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, prefix, sizeof(prefix)));
-    vlessserver_lstate_t *ls = lineGetState(f.line, f.node);
     twfRequire(lineIsAlive(f.line) && f.up_len == 1 && split_udp_payload_count == 0 &&
-                   bufferreaderLength(&ls->reader) == 1,
+                   tunnelInputBytes(f.node, f.line, true) == 1,
                "VlessServer did not retain an incomplete UDP length prefix");
     if (empty_frame)
     {
@@ -552,29 +579,28 @@ static void testUdpSplitLengthPrefix(bool empty_frame)
         twfRequire(lineIsAlive(f.line) && f.down_finish_count == 0 && f.up_finish_count == 0 && f.up_len == 1 &&
                        split_udp_payload_count == 1,
                    "VlessServer did not deliver exactly one split empty UDP datagram");
-        twfRequire(bufferreaderLength(&ls->reader) == 0 && bufferreaderHeaderLength(&ls->reader) == 0 &&
-                       bufferreaderEntryCount(&ls->reader) == 0 && bufferqueueGetEntryCount(&ls->pending_up) == 0,
+        twfRequire(! tunnelInputHasItem(f.node, f.line, true) && ! lineInputCost(f.line, true).charge,
                    "VlessServer split empty UDP datagram retained parser input");
         applicationInput(&f, 'B');
         twfRequire(lineIsAlive(f.line) && split_udp_payload_count == 2 && f.up_len == 2 &&
-                       memoryCompare(f.up, "AB", 2) == 0 && bufferreaderLength(&ls->reader) == 0 &&
-                       bufferreaderHeaderLength(&ls->reader) == 0,
+                       memoryCompare(f.up, "AB", 2) == 0 && tunnelInputBytes(f.node, f.line, true) == 0 &&
+                       ! lineInputCost(f.line, true).charge,
                    "VlessServer split empty UDP datagram disrupted later input");
         closeFixture(&f);
         return;
     }
     const uint8_t partial_body[] = {2, 'B'};
     tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, partial_body, sizeof(partial_body)));
-    twfRequire(f.up_len == 1 && bufferreaderLength(&ls->reader) == 3,
+    twfRequire(f.up_len == 1 && tunnelInputBytes(f.node, f.line, true) == 3,
                "VlessServer released a split UDP frame before its body completed");
     const uint8_t completed_batch[] = {'C', 0, 1, 'D', 0};
     tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, completed_batch, sizeof(completed_batch)));
     twfRequire(lineIsAlive(f.line) && f.up_len == 4 && memoryCompare(f.up, "ABCD", 4) == 0 &&
-                   bufferreaderLength(&ls->reader) == 1,
+                   tunnelInputBytes(f.node, f.line, true) == 1,
                "VlessServer lost complete UDP records or their incomplete suffix");
     const uint8_t final_frame[] = {1, 'E'};
     tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, final_frame, sizeof(final_frame)));
-    twfRequire(f.up_len == 5 && memoryCompare(f.up, "ABCDE", 5) == 0 && bufferreaderLength(&ls->reader) == 0,
+    twfRequire(f.up_len == 5 && memoryCompare(f.up, "ABCDE", 5) == 0 && tunnelInputBytes(f.node, f.line, true) == 0,
                "VlessServer failed to resume the retained UDP prefix");
     closeFixture(&f);
 }

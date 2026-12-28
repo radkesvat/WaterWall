@@ -152,6 +152,8 @@ tunnel_t *packetstostreamTunnelCreate(node_t *node)
         tunnelDestroy(t);
         return NULL;
     }
+    if (ts->transport_offer & kAddressContextTransportTcp)
+        t->required_input_downstream = kMaxAllowedPacketLength;
 
     if (ts->sensitive_mode)
     {
@@ -169,5 +171,6 @@ tunnel_t *packetstostreamTunnelCreate(node_t *node)
         ts->worker_timeout_timers      = memoryAllocateZero(timer_array_bytes);
     }
 
+    t->separate_input_lines = true;
     return t;
 }

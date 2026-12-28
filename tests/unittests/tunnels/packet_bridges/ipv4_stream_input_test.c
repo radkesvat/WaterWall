@@ -1,6 +1,6 @@
 /*
  * Actual packet/stream bridge callbacks with real worker pools and pooled lines.
- * Covers large admitted batches, incomplete storage, FIFO reentry, nested limits
+ * Covers large admitted batches, incomplete storage, ordered reentry, line budgets
  * and callback-driven carrier close. Packet lines are released only by the chain.
  * CTest: waterwall.packetstostream_input_unit, waterwall.streamtopackets_input_unit
  */
@@ -8,10 +8,12 @@
 #include "PacketsToStream/structure.h"
 typedef packetstostream_tstate_t bridge_tstate_t;
 typedef packetstostream_lstate_t bridge_lstate_t;
+static const bool                kReadUpstream = false;
 #else
 #include "StreamToPackets/structure.h"
 typedef streamtopackets_tstate_t bridge_tstate_t;
 typedef streamtopackets_lstate_t bridge_lstate_t;
+static const bool                kReadUpstream = true;
 #endif
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
@@ -59,27 +61,6 @@ static bool readerBlocked(void)
 #else
     return tunnelInputGated(f.bridge, f.stream_line, true);
 #endif
-}
-
-sbuf_t *__real_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
-
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second)
-{
-    sbuf_t *merged = __real_sbufAppendMerge(pool, first, second);
-    /* buffer_pool.c recycles the second input inside its own translation unit,
-     * bypassing GNU's reuse wrapper. Mirror that consumed ownership, as the
-     * existing HalfDuplex and ConnectionFisher fixtures do. */
-    twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, second);
-    if (! twfLedgerContains(g_twf_buffers.recycled, g_twf_buffers.recycled_count, second))
-        twfLedgerRemember(g_twf_buffers.recycled, &g_twf_buffers.recycled_count, second, "too many merged buffers");
-    if (merged != first)
-    {
-        twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, first);
-        if (! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, merged))
-            twfTrackAcquired(merged);
-    }
-    return merged;
 }
 
 static bridge_lstate_t *parserState(void)
@@ -180,10 +161,11 @@ static void expectRelease(void)
 }
 
 #ifdef TEST_PACKETS_TO_STREAM
-static void closeAfterPacket(tunnel_t *t, line_t *line, sbuf_t *trigger)
+static input_result_t closeAfterPacket(tunnel_t *t, line_t *line, input_t *input)
 {
-    lineReuseBuffer(line, trigger);
+    inputDrop(input);
     tunnelCloseFrom(t, line);
+    return kInputReady;
 }
 #endif
 
@@ -193,20 +175,39 @@ static void ignoreReady(tunnel_t *t, line_t *line)
     discard line;
 }
 
+static bool readerPending(void)
+{
+    if (! lineIsAlive(f.stream_line))
+        return false;
+#ifdef TEST_PACKETS_TO_STREAM
+    return wloopDeferPending(&parserState()->read_wake) || tunnelFinishIsDeferred(f.bridge, f.stream_line);
+#else
+    return wloopDeferPending(&parserState()->read_input.wake) || tunnelFinishIsDeferred(f.bridge, f.stream_line);
+#endif
+}
+
+static size_t unreadBytes(void)
+{
+    return tunnelInputBytes(f.bridge, f.stream_line, kReadUpstream);
+}
+
 static void drainInput(void)
 {
     unsigned turns = 0;
-    while (lineRunnableEventCount(f.stream_line) != 0 || lineRunnableEventCount(f.packet_line) != 0 ||
-           (lineIsAlive(f.stream_line) &&
-            (parserState()->read_input.draining || wloopDeferPending(&parserState()->read_input.wake))))
+    while (lineRunnableEventCount(f.stream_line) != 0 || lineRunnableEventCount(f.packet_line) != 0 || readerPending())
     {
-        twfRequire(++turns < 1024, "carrier extraction stopped making progress");
+        // StreamToPackets rechecks each decoded frame on the packet worker
+        // before publication. A maximum read can contain 16,384 test frames.
+        twfRequire(++turns < 2 * kTunnelPayloadHandoffBytes / kPacketBytes,
+                   "carrier extraction stopped making progress");
         discard wloopProcessEvents(f.env.loop, 0);
     }
 }
 
-static void recordPacket(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t recordPacket(tunnel_t *t, line_t *line, input_t *incoming)
 {
+    twfRequire(inputHasItem(incoming) && ! inputStream(incoming), "packet received a stream cursor");
+    sbuf_t *buf = inputTake(incoming);
     discard t;
     ++f.depth;
     f.max_depth = max(f.max_depth, f.depth);
@@ -248,6 +249,7 @@ static void recordPacket(tunnel_t *t, line_t *line, sbuf_t *buf)
         twfRequire(lineIsAlive(f.stream_line), "a different line nested inside a packet delivery");
     }
     --f.depth;
+    return kInputReady;
 }
 
 static void fixtureSetupWithProtocol(uint8_t protocol)
@@ -264,7 +266,6 @@ static void fixtureSetupWithProtocol(uint8_t protocol)
     f.chain          = twfChainCreate(path, 3, true);
     f.packet_line    = tunnelchainGetWorkerPacketLine(f.chain, 0);
 #ifdef TEST_PACKETS_TO_STREAM
-    discard protocol;
     f.prev->fnPayloadD      = recordPacket;
     f.prev->fnPacketResumeD = ignoreReady;
     f.next->fnPayloadU      = closeAfterPacket;
@@ -276,7 +277,7 @@ static void fixtureSetupWithProtocol(uint8_t protocol)
     f.bridge->onProtocolProgress = packetstostreamProgress;
     f.bridge->fnFinishD     = packetstostreamTunnelDownstreamFinish;
     bridge_tstate_t *ts     = tunnelGetState(f.bridge);
-    ts->transport_offer     = kAddressContextTransportBoth;
+    ts->transport_offer          = protocol == IP_PROTO_TCP ? kAddressContextTransportTcp : kAddressContextTransportUdp;
     tunnelNextUpstreamInit(f.prev, f.packet_line);
     discard wloopProcessEvents(f.env.loop, 0);
     f.stream_line = parserState()->line;
@@ -289,6 +290,7 @@ static void fixtureSetupWithProtocol(uint8_t protocol)
     f.prev->fnEstD          = ignoreReady;
     f.bridge->fnInitU       = streamtopacketsTunnelUpstreamInit;
     f.bridge->fnPayloadU    = streamtopacketsTunnelUpstreamPayload;
+    f.bridge->payloadAdmissionU  = &streamtopacketsAdmission;
     f.bridge->onLineCleanup = streamtopacketsRetireLine;
     f.bridge->onProtocolProgress = streamtopacketsProgress;
     f.bridge->fnFinishU     = streamtopacketsTunnelUpstreamFinish;
@@ -309,6 +311,7 @@ static void fixtureTeardown(void)
 {
     if (lineIsAlive(f.stream_line))
         closeCarrier();
+    drainInput();
     twfRequireLineStateZeroed(f.stream_line, f.bridge, "normal carrier retained node state after close");
     twfReleaseObservedLine(f.stream_line);
 #ifdef TEST_PACKETS_TO_STREAM
@@ -334,8 +337,8 @@ static void testLargeBatch(uint32_t bytes)
     drainInput();
     twfRequire(! readerPaused(), "the parser did not release its own hold once");
     twfRequireEqualU32(f.delivered, bytes / kPacketBytes, "large valid delivery was discarded or truncated");
-    twfRequire(bufferstreamGetLength(&parserState()->read_stream) == 0, "complete delivery retained bytes");
-    twfRequire(! parserState()->read_input.draining && lineIsAlive(f.stream_line), "complete batch left a drain/close");
+    twfRequire(unreadBytes() == 0, "complete delivery retained bytes");
+    twfRequire(! readerPending() && lineIsAlive(f.stream_line), "complete batch left a drain/close");
     twfRequireNoLeakedBuffers();
     fixtureTeardown();
 }
@@ -348,7 +351,7 @@ static void testThresholdWithPartial(void)
     twfRequire(f.delivered == 0, "partial packet was delivered");
     receive(makeInput(0, IP_HLEN, 128U * 1024U));
     drainInput();
-    twfRequire(f.delivered == 2048 && bufferstreamGetLength(&parserState()->read_stream) == IP_HLEN,
+    twfRequire(f.delivered == 2048 && unreadBytes() == IP_HLEN,
                "combined threshold delivery lost complete packets or its tail");
     receive(makeInput(2048, IP_HLEN, kPacketBytes - IP_HLEN));
     drainInput();
@@ -362,13 +365,12 @@ static void testLargeTail(void)
     fixtureSetup();
     receive(makeInput(0, 0, 1024U * 1024U + 3));
     drainInput();
-    twfRequire(f.delivered == 16384 && bufferstreamGetLength(&parserState()->read_stream) == 3,
-               "large delivery lost packets or incomplete suffix");
+    twfRequire(f.delivered == 16384 && unreadBytes() == 3, "large delivery lost packets or incomplete suffix");
     buffer_pool_fit_t fit;
     twfRequire(bufferpoolQueryBestFit(f.env.pool, 3, bufferpoolGetLargeBufferPadding(f.env.pool), &fit),
                "tiny incomplete allocation was unrepresentable");
-    twfRequire(bufferstreamGetCharge(&parserState()->read_stream) <=
-                   max((size_t) kIpv4StreamIncompleteCharge, fit.allocation_charge),
+    twfRequire(lineInputCost(f.stream_line, kReadUpstream).charge <=
+                   max((size_t) (128U << 10), fit.allocation_charge + tunnelInputSegmentSize()),
                "tiny suffix pinned the large input allocation");
     receive(makeInput(16384, 3, kPacketBytes - 3));
     drainInput();
@@ -397,8 +399,8 @@ static void testReaderGate(uint32_t partial)
     expectRelease();
     twfRequire(readerBlocked(), "carrier Pause left the reader input open");
     receive(makeInput(2, partial, 2 * kPacketBytes - partial));
-    twfRequire(! ipv4streamInputHasPending(&parserState()->read_input) &&
-                   linePayloadParked(f.stream_line, false) + linePayloadParked(f.stream_line, true) == 1,
+    twfRequire(linePayloadParked(f.stream_line, kReadUpstream) &&
+                   lineQueuedPayloadCount(f.stream_line, kReadUpstream) == 1,
                "an in-flight read left WW for the busy parser");
     drainInput();
     twfRequire(f.delivered == 4 && f.delivered_at_resume == 4 && ! readerPaused() && ! readerBlocked(),
@@ -406,77 +408,85 @@ static void testReaderGate(uint32_t partial)
     fixtureTeardown();
 }
 
-// A closed carrier gate normally parks these reads in WW. Exercise the
-// shared parser directly to check its private FIFO limits independently.
-static void testNestedBudget(bool charge)
+static void testPartialBodyAtTurnLimit(void)
 {
-    twfSetCase(charge ? "nested FIFO refuses excess storage" : "active nested read retains its byte charge");
+    twfSetCase("a complete IPv4 header alone does not justify another parser turn");
     fixtureSetup();
-    ipv4stream_input_t input;
-    ipv4streamInputInit(&input);
-    buffer_stream_t stream = bufferstreamCreate(f.env.pool, 0);
-    twfRequire(ipv4streamInputAdmit(&input, &stream, makeInput(0, 0, 1)) == kIpv4StreamInputDrain,
-               "first partial read not admitted");
-    const size_t bytes  = charge ? 1 : kIpv4StreamNestedBytes;
-    sbuf_t      *queued = twfTrackAcquired(sbufCreate(charge ? kIpv4StreamNestedCharge / 2 : bytes));
-    sbufSetLength(queued, bytes);
-    sbufWriteZeros(queued, bytes);
-    const size_t expected = sbufGetQueueCharge(queued) + sizeof(ipv4stream_batch_t) + sizeof(void *);
-    twfRequire(ipv4streamInputAdmit(&input, &stream, queued) == kIpv4StreamInputQueued,
-               "admissible nested read was refused");
-    // Reject the same suffix both before and after the first queued read
-    // becomes active. Its reservation lasts until the whole batch settles.
-    for (unsigned i = 0; i < 2; ++i)
-    {
-        if (i == 1)
-            ipv4streamInputAdvance(&input, &stream);
-        sbuf_t *extra = twfTrackAcquired(sbufCreate(charge ? kIpv4StreamNestedCharge / 2 : 1));
-        sbufSetLength(extra, 1);
-        *sbufGetMutablePtr(extra) = 0;
-        twfRequire(ipv4streamInputAdmit(&input, &stream, extra) == kIpv4StreamInputRejected,
-                   "oversized aggregate nested batch admitted");
-        bufferpoolReuseBuffer(f.env.pool, extra);
-        const buffer_budget_cost_t usage = bufferbudgetGetUsage(&input.budget);
-        twfRequire(usage.bytes == bytes && usage.charge == expected, "nested read lost its exact charge");
-    }
-    ipv4streamInputDestroy(&input);
-    bufferstreamDestroy(&stream);
+#ifdef TEST_PACKETS_TO_STREAM
+    // The first complete packet spends the initial publication turn.
+    receive(makeInput(0, 0, kPacketBytes + IP_HLEN));
+    twfRequire(f.delivered == 1, "the packet preceding the partial body was lost");
+#else
+    // These headers lack checksums. Rejection spends the inspection turn
+    // without leaving a packet awaiting a generation check.
+    bridge_tstate_t *ts         = tunnelGetState(f.bridge);
+    ts->packet_validation_level = kStreamToPacketsPacketValidationHard;
+    receive(makeInput(0, 0, kIpv4StreamTurnPackets * kPacketBytes + IP_HLEN));
+    twfRequire(! f.delivered, "an invalid packet passed hard validation");
+#endif
+    twfRequire(unreadBytes() == IP_HLEN && ! readerPaused() && ! readerBlocked() && ! readerPending(),
+               "an incomplete body blocked the only source of its next bytes");
+    closeCarrier();
+    drainInput();
+    twfRequire(! lineIsAlive(f.stream_line) && f.stream_line->aborting && lineIsAlive(f.packet_line),
+               "EOF with a missing packet body did not fail only the carrier");
     fixtureTeardown();
 }
 
-#ifndef TEST_PACKETS_TO_STREAM
-static void testNestedRefusal(bool charge)
+static void testCombinedBudget(bool charge)
 {
-    twfSetCase(charge ? "excess nested allocation closes the carrier" : "excess nested bytes close the carrier");
+    twfSetCase(charge ? "queued and delivered frames share one storage budget"
+                      : "queued and delivered frames share one logical byte ceiling");
     fixtureSetup();
-    receive(makeInput(0, 0, kPacketBytes));
-    twfRequire(f.delivered == 0 && ! readerBlocked(), "first ownership check should leave room for in-flight input");
-    if (charge)
-    {
-        sbuf_t *large = twfTrackAcquired(sbufCreate(kIpv4StreamNestedCharge));
-        sbufSetLength(large, kPacketBytes);
-        buildPacket(sbufGetMutablePtr(large), 1);
-        receive(large);
-    }
-    else
-        receive(makeInput(1, 0, kIpv4StreamNestedBytes + 1));
-    drainInput();
-    twfRequire(! f.delivered && ! lineIsAlive(f.stream_line) && f.finishes == 1,
-               "nested refusal did not cancel the pending read and finish the carrier exactly once");
-    twfRequire(lineIsAlive(f.packet_line), "nested refusal destroyed the persistent packet line");
-    twfRequireNoLeakedBuffers();
+    receive(makeInput(0, 0, 2 * kPacketBytes + 1));
+    twfRequire(readerBlocked() && unreadBytes() == kPacketBytes + 1, "the parser did not retain the unread tail in WW");
+    const buffer_budget_cost_t retained = lineInputCost(f.stream_line, kReadUpstream);
+    sbuf_t                    *queued   = makeInput(2, 1, kPacketBytes - 1);
+    const buffer_budget_cost_t cost     = bufferbudgetGetCost(queued);
+    const size_t               total    = retained.charge + cost.charge + tunnelQueuedEventSize();
+    const size_t               bytes    = retained.bytes + cost.bytes;
+    buffer_budget_t            budget;
+    bufferbudgetInit(&budget, (buffer_budget_cost_t) {charge ? SIZE_MAX : bytes, charge ? total : SIZE_MAX});
+    twfRequire(lineTryRebindBudget(f.bridge, f.stream_line, kReadUpstream, &budget, SIZE_MAX),
+               "failed to transfer retained storage");
+    receive(queued);
+    buffer_budget_cost_t usage = bufferbudgetGetUsage(&budget);
+    twfRequire(usage.bytes == bytes && usage.charge == total && linePayloadParked(f.stream_line, kReadUpstream),
+               "exact-fit queued read did not preserve the retained charge");
+    receive(makeInput(3, 0, 1));
+    twfRequire(! lineIsAlive(f.stream_line) && f.stream_line->aborting && ! f.finishes,
+               "an over-budget read did not abort only its carrier");
+    twfRequire(lineIsAlive(f.packet_line), "carrier refusal destroyed the persistent packet line");
+    bufferbudgetAssertEmpty(&budget);
     fixtureTeardown();
 }
-#endif
+
+static void testFinishDuringYield(bool truncated)
+{
+    twfSetCase(truncated ? "Finish publishes complete IPv4 frames before aborting a truncated tail"
+                         : "Finish drains a yielded read across worker turns");
+    fixtureSetup();
+    const unsigned frames = 2 * kIpv4StreamTurnPackets + 3;
+    receive(makeInput(0, 0, frames * kPacketBytes + (truncated ? IP_HLEN : 0)));
+    twfRequire(readerBlocked() && f.delivered < frames, "EOF missed the active reader hold");
+    closeCarrier();
+    drainInput();
+    twfRequire(f.delivered == frames && ! lineIsAlive(f.stream_line) && f.stream_line->aborting == truncated,
+               "EOF lost or duplicated a complete packet or mishandled truncation");
+    twfRequire(! lineInputCost(f.stream_line, kReadUpstream).charge && lineIsAlive(f.packet_line),
+               "carrier termination leaked WW ownership or closed the worker packet line");
+    fixtureTeardown();
+}
 
 static void testCloseDuringDelivery(void)
 {
-    twfSetCase("closing the carrier in the first packet callback stops the admitted batch");
+    twfSetCase("a close from the first packet callback drains already admitted IPv4 frames");
     fixtureSetup();
     f.action = kActionClose;
     receive(makeInput(0, 0, 300U * 1024U));
     drainInput();
-    twfRequire(f.delivered == 1 && ! lineIsAlive(f.stream_line), "decode continued after carrier close");
+    twfRequire(f.delivered == 4800 && ! lineIsAlive(f.stream_line) && ! f.stream_line->aborting,
+               "carrier close lost or repeated complete frames");
     twfRequireNoLeakedBuffers();
     fixtureTeardown();
 }
@@ -517,17 +527,21 @@ static void testDeferredPackets(bool reentry)
     fixtureTeardown();
 }
 
-static void testDeferredChargeRefusal(void)
+static void testDeferredCompaction(void)
 {
     twfSetCase("an oversized backing allocation cannot survive the delivery frame");
     fixtureSetup();
-    sbuf_t *buf = twfTrackAcquired(sbufCreate(kIpv4StreamDeferredCharge));
+    sbuf_t *buf = twfTrackAcquired(sbufCreate(32U << 20));
     sbufSetLength(buf, 2 * kPacketBytes);
     uint8_t *raw = sbufGetMutablePtr(buf);
     buildPacket(raw, 0);
     buildPacket(raw + kPacketBytes, 1);
     receive(buf);
-    twfRequire(! lineIsAlive(f.stream_line) && f.finishes == 1, "an overcharged outer batch remained deferred");
+    twfRequire(lineIsAlive(f.stream_line) && readerBlocked() &&
+                   lineInputCost(f.stream_line, kReadUpstream).charge < (1U << 20),
+               "WW did not compact the oversized outer batch");
+    drainInput();
+    twfRequire(f.delivered == 2 && ! readerPaused(), "compaction lost a complete frame");
     twfRequireNoLeakedBuffers();
     fixtureTeardown();
 }
@@ -542,20 +556,33 @@ static void testEmptyInput(void)
         sbufSetLength(empty, 0);
         receive(empty);
     }
-    twfRequire(f.delivered == 0 && bufferstreamGetEntryCount(&parserState()->read_stream) == 0 &&
-                   bufferstreamGetCharge(&parserState()->read_stream) == 0 && ! parserState()->read_input.draining,
+    twfRequire(f.delivered == 0 && ! tunnelInputHasItem(f.bridge, f.stream_line, kReadUpstream) &&
+                   lineInputCost(f.stream_line, kReadUpstream).charge == 0 && ! readerPending(),
                "empty input retained state or emitted a packet");
     twfRequireNoLeakedBuffers();
+    fixtureTeardown();
+}
+
+static void testRecordBoundaries(void)
+{
+    twfSetCase("a partial IPv4 packet cannot consume bytes from the next UDP datagram");
+    fixtureSetupWithProtocol(IP_PROTO_UDP);
+    receive(makeInput(0, 0, kPacketBytes - 1));
+    receive(makeInput(0, kPacketBytes - 1, 1));
+    receive(makeInput(0, 0, 0));
+    drainInput();
+    twfRequire(! f.delivered && ! unreadBytes() && ! readerBlocked(), "a truncated record leaked into the next item");
+    receive(makeInput(0, 0, 2 * kPacketBytes));
+    drainInput();
+    twfRequire(f.delivered == 2 && ! readerBlocked(), "the next datagram lost complete IP packets");
     fixtureTeardown();
 }
 
 #ifndef TEST_PACKETS_TO_STREAM
 static void testDatagramReadBurst(void)
 {
-    twfSetCase("a UDP receive burst fits before the first packet ownership recheck");
+    twfSetCase("WW parks whole UDP records before a deferred ownership recheck without pausing the listener");
     fixtureSetupWithProtocol(IP_PROTO_UDP);
-    /* A paused UdpListener drops the next datagram. Fill the small ring,
-     * then wrap and grow it on the next burst before the deferred drain. */
     for (unsigned count = 16; count <= 17; ++count)
     {
         const uint32_t first = f.delivered;
@@ -564,50 +591,17 @@ static void testDatagramReadBurst(void)
             twfRequire(! readerPaused(), "reader pressure discarded a short UDP burst");
             receive(makeInput(first + i, 0, kPacketBytes));
         }
-        twfRequire(f.delivered == first && ! readerPaused(), "UDP burst bypassed ownership or filled the parser");
+        twfRequire(f.delivered == first && ! readerPaused() && lineQueuedPayloadCount(f.stream_line, true) == count - 1,
+                   "UDP burst bypassed ownership or left the WW queue");
         drainInput();
         twfRequire(f.delivered == first + count && ! readerPaused(), "UDP burst was reordered or spuriously resumed");
     }
-    twfRequire(ipv4stream_batch_queue_t_capacity(&parserState()->read_input.pending) == 0,
-               "a drained UDP burst retained an oversized ring");
-    fixtureTeardown();
-
-    twfSetCase("UDP reader pauses at either high watermark and resumes after ordered drain");
-    for (unsigned charge = 0; charge < 2; ++charge)
-    {
-        fixtureSetupWithProtocol(IP_PROTO_UDP);
-        receive(makeInput(0, 0, kPacketBytes));
-        uint32_t expected = 1;
-        if (charge != 0)
-        {
-            sbuf_t *large = twfTrackAcquired(sbufCreate(kIpv4StreamNestedCharge / 2));
-            sbufSetLength(large, kPacketBytes);
-            buildPacket(sbufGetMutablePtr(large), expected++);
-            receive(large);
-        }
-        else
-        {
-            const uint32_t bytes = kIpv4StreamNestedBytes / 4;
-            receive(makeInput(expected, 0, bytes));
-            expected += bytes / kPacketBytes;
-            twfRequire(! readerPaused(), "UDP reads paused below both high watermarks");
-            receive(makeInput(expected, 0, bytes));
-            expected += bytes / kPacketBytes;
-        }
-        twfRequire(readerPaused(), "a loaded UDP input queue failed to pause");
-        drainInput();
-        twfRequire(f.delivered == expected && ! readerPaused(),
-                   "UDP backlog lost bytes or released the reader hold incorrectly");
-        fixtureTeardown();
-    }
-
-    twfSetCase("TCP still pauses immediately behind deferred input");
-    fixtureSetup();
-    receive(makeInput(0, 0, kPacketBytes));
-    receive(makeInput(1, 0, kPacketBytes));
-    twfRequire(readerPaused(), "TCP queued input did not pause reads");
+    const unsigned first = f.delivered;
+    for (unsigned i = 0; i < 2; ++i)
+        receive(makeInput(first + i * 512, 0, 512 * kPacketBytes));
+    twfRequire(! readerPaused() && linePayloadParked(f.stream_line, true), "coalesced UDP input bypassed capacity");
     drainInput();
-    twfRequire(f.delivered == 2 && ! readerPaused(), "TCP did not release its queued read hold");
+    twfRequire(f.delivered == first + 1024 && ! readerPaused(), "coalesced datagrams lost a packet");
     fixtureTeardown();
 }
 #endif
@@ -616,8 +610,6 @@ int main(void)
 {
 #ifndef TEST_PACKETS_TO_STREAM
     testDatagramReadBurst();
-    testNestedRefusal(false);
-    testNestedRefusal(true);
 #endif
     testLargeBatch(300U * 1024U);
     testLargeBatch(1024U * 1024U);
@@ -627,14 +619,18 @@ int main(void)
     testNestedFifo();
     testReaderGate(0);
     testReaderGate(IP_HLEN);
-    testNestedBudget(false);
-    testNestedBudget(true);
+    testPartialBodyAtTurnLimit();
+    testCombinedBudget(false);
+    testCombinedBudget(true);
+    testFinishDuringYield(false);
+    testFinishDuringYield(true);
+    testRecordBoundaries();
     testCloseDuringDelivery();
     testLastPacketFeedback(kPacketBytes);
     testLastPacketFeedback(300U * 1024U);
     testDeferredPackets(false);
     testDeferredPackets(true);
-    testDeferredChargeRefusal();
+    testDeferredCompaction();
     testEmptyInput();
     puts("ipv4_stream_input_test: all checks passed");
     return 0;
