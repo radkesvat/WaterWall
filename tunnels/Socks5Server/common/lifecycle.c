@@ -23,29 +23,23 @@ static void socks5serverDestroyInternalUserController(socks5server_tstate_t *ts)
     ts->user_controller_node.instance = NULL;
 }
 
-void socks5serverDetachRemoteFromClient(socks5server_lstate_t *remote_ls)
+static void socks5serverDetachRemoteFromClient(socks5server_lstate_t *remote_ls)
 {
     line_t *client_line = remote_ls->client_line;
+    if (client_line == NULL)
+        return;
 
-    if (client_line != NULL && remote_ls->client_line_ref_held)
+    if (lineIsAlive(client_line))
     {
-        if (lineIsAlive(client_line))
-        {
-            socks5server_lstate_t         *client_ls = lineGetState(client_line, remote_ls->tunnel);
-            socks5server_remote_map_t_iter it =
-                socks5server_remote_map_t_find(&client_ls->udp_remote_lines, remote_ls->remote_key);
-            if (it.ref != socks5server_remote_map_t_end(&client_ls->udp_remote_lines).ref &&
-                it.ref->second == remote_ls->line)
-            {
-                socks5server_remote_map_t_erase_at(&client_ls->udp_remote_lines, it);
-            }
-        }
-
-        lineUnref(client_line);
+        socks5server_lstate_t         *client_ls = lineGetState(client_line, remote_ls->tunnel);
+        socks5server_remote_map_t_iter it =
+            socks5server_remote_map_t_find(&client_ls->udp_remote_lines, remote_ls->remote_key);
+        if (it.ref != socks5server_remote_map_t_end(&client_ls->udp_remote_lines).ref &&
+            it.ref->second == remote_ls->line)
+            socks5server_remote_map_t_erase_at(&client_ls->udp_remote_lines, it);
     }
-
-    remote_ls->client_line          = NULL;
-    remote_ls->client_line_ref_held = false;
+    remote_ls->client_line = NULL;
+    lineUnref(client_line);
 }
 
 void socks5serverTunnelstateDestroy(socks5server_tstate_t *ts)
@@ -91,18 +85,17 @@ static line_t **socks5serverDetachUdpRemotes(tunnel_t *t, socks5server_lstate_t 
         }
 
         socks5server_lstate_t *remote_ls = lineGetState(remote, t);
-        if (UNLIKELY(remote_ls->client_line != client_ls->line || ! remote_ls->client_line_ref_held))
+        if (UNLIKELY(remote_ls->client_line != client_ls->line))
         {
             LOGF("Socks5Server: UDP remote registry contains a line without its client ownership link");
             abortProgramNow(1);
         }
 
         lineRef(remote);
-        remotes[i++] = remote;
+        remotes[i++]           = remote;
+        remote_ls->client_line = NULL;
+        remote_ls->phase       = kSocks5ServerPhaseClosing;
         lineUnref(client_ls->line);
-        remote_ls->client_line          = NULL;
-        remote_ls->client_line_ref_held = false;
-        remote_ls->phase                = kSocks5ServerPhaseClosing;
     }
     socks5server_remote_map_t_drop(&client_ls->udp_remote_lines);
     client_ls->udp_remote_lines = socks5server_remote_map_t_init();

@@ -15,11 +15,10 @@ static line_t *getOrCreateRemote(tunnel_t *t, line_t *client_l, socks5server_lst
     socks5server_lstate_t *remote_ls = lineGetState(remote_l, t);
 
     socks5serverLinestateInitialize(remote_ls, t, remote_l, kSocks5ServerLineKindUdpRemote);
+    lineRef(client_l);
     remote_ls->client_line          = client_l;
-    remote_ls->client_line_ref_held = true;
     remote_ls->remote_key           = remote_key;
     remote_ls->dynamic_handle       = client_ls->dynamic_handle;
-    lineRef(client_l);
 
     lineCopyIngressContext(remote_l, client_l);
     socks5AddressToContext(&remote_key->address, lineGetDestinationAddressContext(remote_l));

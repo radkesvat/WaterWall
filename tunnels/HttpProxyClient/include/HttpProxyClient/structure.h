@@ -24,18 +24,13 @@ typedef struct
     hpc_upload_t         upload;
     bool                 connect, dynamic_address, dynamic_port, verbose;
     dns_policy_t         dns_policy;
-    bool                 resolve_domains;
-    enum domain_strategy domain_strategy;
-    tunnel_t            *domain_resolver_tunnel;
-    node_t               domain_resolver_node;
-    cJSON               *domain_resolver_settings;
+    node_t               domain_resolver;
 } hpc_tstate_t;
 struct hpc_lstate_s
 {
     tunnel_t                   *t;
     line_t                     *line;
     tunnel_wake_t               timer;
-    sbuf_t                     *request;
     char                       *saved_header;
     size_t                      header_scanned;
     hps_header_t                response;

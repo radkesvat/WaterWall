@@ -18,7 +18,7 @@ static tunnel_t *localConfig(const char *json, bool valid)
         hps_tstate_t *ts = tunnelGetState(t);
         require(ts->auth_mode == kHpsAuthLocal && ! ts->controller && ! ts->auth_node && ! ts->auth,
                 "local configuration created tracked topology");
-        httpproxyserverTunnelOnPrepair(t);
+        httpproxyserverTunnelOnPrepare(t);
     }
     return t;
 }
@@ -278,7 +278,7 @@ static void fallbackSelection(tunnel_chain_t *chain)
         tunnelPrevDownstreamEst(fallback, client);
         tunnelPrevDownstreamEst(fallback, client);
         settleServer();
-        require(establishments == 1, "paused fallback did not forward Est exactly once");
+        require(establishments == 2, "paused fallback suppressed a transport Est");
         clientClose();
         require(! lineIsAlive(client) && closes == 1 && ! client_finishes, "fallback Finish reached the wrong branch");
         finishCase();

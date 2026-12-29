@@ -123,8 +123,9 @@ Local DNS runs before the client core Init and following transport Init. The
 selected numeric origin and port appear in both CONNECT authority and Host;
 IPv6 is bracketed. Configured and dynamic address/port values can be mixed.
 The following connector independently selects and resolves the **proxy** with
-its own policy. Missing dynamic target values or explicitly UDP, ICMP, or packet
-destination protocols close the affected line; an unspecified protocol becomes TCP.
+its own policy. Missing dynamic target values or an incoming transport
+offer that excludes TCP close the affected line. A TCP-and-UDP offer
+selects TCP.
 
 For example, these settings resolve the origin locally:
 

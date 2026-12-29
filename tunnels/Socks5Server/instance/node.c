@@ -7,18 +7,10 @@ node_t nodeSocks5ServerGet(void)
 {
     const char *type_name         = "Socks5Server";
     node_t      node_socks5server = {
-             .name                  = NULL,
              .type                  = stringDuplicate(type_name),
-             .next                  = NULL,
-             .hash_name             = 0,
              .hash_type             = calcHashBytes(type_name, stringLength(type_name)),
-             .hash_next             = 0,
              .version               = 0001,
              .createHandle          = socks5serverTunnelCreate,
-             .node_json             = NULL,
-             .node_settings_json    = NULL,
-             .node_manager_config   = NULL,
-             .instance              = NULL,
              .flags                 = kNodeFlagSupportsSplice,
              .required_padding_left = kSocks5ServerUdpHeaderMaxLen,
              .layer_group           = kNodeLayer4,

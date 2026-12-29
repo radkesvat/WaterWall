@@ -25,7 +25,7 @@ input_result_t socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input
 
         line_t *client_l = ls->client_line;
 
-        if (client_l == NULL || ! ls->client_line_ref_held || ! tunnelDispatchAdmitCallback(client_l, t))
+        if (client_l == NULL || ! tunnelDispatchAdmitCallback(client_l, t))
         {
             lineReuseBuffer(l, buf);
             socks5serverCloseUdpRemoteLine(t, l);

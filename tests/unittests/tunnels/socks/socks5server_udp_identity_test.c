@@ -63,7 +63,7 @@ static void initNext(tunnel_t *t, line_t *l)
     socks5server_lstate_t *ls = lineGetState(l, server);
     socks_address_t        original;
     twfRequire(socksAddressDecode(active_wire, active_length, &original) == kSocksAddressComplete, "fixture vector");
-    twfRequire(ls->client_line == client && ls->client_line_ref_held, "remote parent was not published before Init");
+    twfRequire(ls->client_line == client, "remote parent was not published before Init");
     twfRequire(lineGetUserAuthCount(l) == 2 && lineGetUserAuthAt(l, 0)->has_credentials &&
                    stringCompare(lineGetUserAuthAt(l, 0)->credentials.username, "previous") == 0 &&
                    lineGetUserAuthAt(l, 1)->has_handle && lineGetUserAuthAt(l, 1)->handle.user_id == 42 &&
@@ -99,6 +99,9 @@ static void initNext(tunnel_t *t, line_t *l)
     const socks5server_remote_map_t_value *entry =
         socks5server_remote_map_t_get(&parent->udp_remote_lines, ls->remote_key);
     twfRequire(entry && entry->second == l, "remote registry missing before Init");
+    /* The creator and observer keep two references in addition to the remote links. */
+    twfRequire(twfLineRefCount(client) >= 2U + socks5server_remote_map_t_size(&parent->udp_remote_lines),
+               "remote did not retain the client before Init");
     if (rewrite_destination)
         twfRequire(addresscontextSetIpAddressPortProtocol(
                        lineGetDestinationAddressContext(l), "203.0.113.9", 444, IP_PROTO_UDP),

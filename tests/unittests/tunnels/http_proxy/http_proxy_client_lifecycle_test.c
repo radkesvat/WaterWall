@@ -2,7 +2,7 @@
  * Covers: http proxy client lifecycle; the explicit inputs, callbacks and expected results below define
  * this suite.
  * Cases: configuration, startup, combinedPressure, connectParserRetirement, framing, reentry, directBuffers,
- * ordinaryReadPreferences, limitsAndTimers; remaining scenario calls are explicit in main
+ * ordinaryReadPreferences, limitsAndTimers and Linux request timer refusal
  * CTest: waterwall.http_proxy_client_dns_unit; waterwall.http_proxy_client_lifecycle_unit;
  * waterwall.http_proxy_client_no_splice_unit
  */
@@ -366,7 +366,7 @@ static void openLine(const char *settings)
     prev             = tunnelCreate(NULL, 0, 0);
     next             = tunnelCreate(NULL, 0, 0);
     hpc_tstate_t *ts = tunnelGetState(proxy);
-    entry            = ts->domain_resolver_tunnel ? ts->domain_resolver_tunnel : proxy;
+    entry            = ts->domain_resolver.instance ? ts->domain_resolver.instance : proxy;
     tunnelBind(prev, entry);
     if (entry != proxy)
         tunnelBind(entry, proxy);
@@ -477,6 +477,74 @@ static const char *fixed_settings =
     "{\"mode\":\"http\",\"target-address\":\"origin.test\",\"port\":80,\"body-mode\":\"fixed\",\"content-length\":6}";
 static const char *get_settings =
     "{\"mode\":\"http\",\"target-address\":\"origin.test\",\"port\":80,\"method\":\"GET\",\"body-mode\":\"none\"}";
+static const char authenticated_settings[] =
+    "{\"target-address\":\"dest_context->address\",\"port\":\"dest_context->port\","
+    "\"username\":\"u\",\"password\":\"p:p\"}";
+static const char authenticated_request[] =
+    "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\nProxy-Authorization: Basic dTpwOnA=\r\n\r\n";
+
+#ifdef HPC_TIMER_TEST
+/* Observe the request while Init owns it. Refuse only the timer immediately
+ * following construction so WW can still arm its own close deadline. */
+static bool          refuse_request_timer;
+static const sbuf_t *unsent_request;
+
+sbuf_t *__real_hpcBuildRequest(tunnel_t *t, line_t *l);
+sbuf_t *__wrap_hpcBuildRequest(tunnel_t *t, line_t *l);
+sbuf_t *__wrap_hpcBuildRequest(tunnel_t *t, line_t *l)
+{
+    sbuf_t *request = __real_hpcBuildRequest(t, l);
+    if (refuse_request_timer)
+    {
+        require(t == proxy && l == line && request && ! sbufIsSplice(request) &&
+                    sbufGetLength(request) == sizeof(authenticated_request) - 1 &&
+                    memoryEqual(sbufGetRawPtr(request), authenticated_request, sizeof(authenticated_request) - 1),
+                "expected the complete authenticated CONNECT request before timer registration");
+        unsent_request = request;
+    }
+    return request;
+}
+
+wtimer_t *__real_wtimerAdd(wloop_t *, wtimer_cb, uint32_t, uint32_t);
+wtimer_t *__wrap_wtimerAdd(wloop_t *, wtimer_cb, uint32_t, uint32_t);
+wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb callback, uint32_t timeout_ms, uint32_t repeat)
+{
+    if (refuse_request_timer && unsent_request)
+    {
+        refuse_request_timer = false;
+        return NULL;
+    }
+    return __real_wtimerAdd(loop, callback, timeout_ms, repeat);
+}
+
+void __real_bufferpoolReuseBuffer(buffer_pool_t *pool, sbuf_t *buffer);
+void __wrap_bufferpoolReuseBuffer(buffer_pool_t *pool, sbuf_t *buffer);
+void __wrap_bufferpoolReuseBuffer(buffer_pool_t *pool, sbuf_t *buffer)
+{
+    if (unsent_request && buffer == unsent_request)
+    {
+        require(! refuse_request_timer && pool == lineGetBufferPool(line) &&
+                    sbufGetLength(buffer) == sizeof(authenticated_request) - 1,
+                "unexpected request recycle");
+        for (size_t i = 0; i < sizeof(authenticated_request) - 1; ++i)
+            require(sbufGetRawPtr(buffer)[i] == 0, "unsent CONNECT credentials survived timer refusal");
+        unsent_request = NULL;
+    }
+    __real_bufferpoolReuseBuffer(pool, buffer);
+}
+
+static void requestTimerRefusal(void)
+{
+    testCaseSet("HttpProxyClient releases the unsent request when timer registration fails");
+    refuse_request_timer = true;
+    openLine(authenticated_settings);
+    require(! refuse_request_timer && ! unsent_request, "timer refusal did not release the request");
+    require(! lineIsAlive(line) && ! line->aborting && previous_finishes == 1 && ! next_inits && ! writes &&
+                ! twfComponentTimers(getWorkerLoop(0)),
+            "timer refusal opened the transport, retained a timer or failed to finish the source");
+    closeLine();
+}
+#endif
 
 static void configuration(void)
 {
@@ -514,13 +582,34 @@ static void configuration(void)
     require(strstr(sent, "POST http://origin.test:80/ HTTP/1.1\r\n") != NULL, "disabled HTTP policy changed authority");
     closeLine();
     rewrite_target = true;
-    openLine("{\"target-address\":\"dest_context->address\",\"port\":\"dest_context->port\",\"username\":\"u\","
-             "\"password\":\"p:p\"}");
-    require(! stringCompare(
-                sent, "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\nProxy-Authorization: Basic dTpwOnA=\r\n\r\n"),
-            "immutable dynamic target/auth bytes");
+    openLine(authenticated_settings);
+    require(! stringCompare(sent, authenticated_request), "immutable dynamic target/auth bytes");
     require(lineGetUserAuthCount(line) == 0, "proxy credentials became user identity");
     closeLine();
+
+    /* A valid configured field can overflow the complete request only
+     * after the dynamic authority is known. Never send a partial header. */
+    const char wire[] = "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\nX: \r\n\r\n";
+    char       field[1024], settings[1280];
+    memorySet(field, 'x', sizeof(field));
+    for (unsigned extra = 0; extra <= 1; ++extra)
+    {
+        stringNPrintf(settings,
+                      sizeof(settings),
+                      "{\"target-address\":\"dest_context->address\",\"port\":443,\"max-header-bytes\":1024,"
+                      "\"headers\":{\"X\":\"%.*s\"}}",
+                      (int) (1024 - (sizeof(wire) - 1) + extra),
+                      field);
+        openLine(settings);
+        if (extra)
+            require(! lineIsAlive(line) && previous_finishes == 1 && ! next_inits && ! writes &&
+                        ! twfComponentTimers(getWorkerLoop(0)),
+                    "oversized generated request reached the transport or retained a timer");
+        else
+            require(writes == 1 && sent_length == 1024, "exact-fit generated request was rejected or truncated");
+        closeLine();
+    }
+
     openLine("{\"mode\":\"http\",\"target-address\":\"127.0.0.1\",\"port\":80,\"path\":\"/"
              "a%2Fb?q=%23\",\"body-mode\":\"fixed\",\"content-length\":0,\"headers\":{\"Authorization\":\"origin\"}}");
     require(strstr(sent, "POST http://127.0.0.1:80/a%2Fb?q=%23 HTTP/1.1\r\n") &&
@@ -1523,6 +1612,9 @@ int main(void)
     testWorkerBindWID(0);
     wloopUpdateTime(loop);
     configuration();
+#ifdef HPC_TIMER_TEST
+    requestTimerRefusal();
+#endif
 #ifdef HPC_DNS_TEST
     dnsTests();
 #endif

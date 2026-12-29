@@ -238,9 +238,10 @@ tunnel bytes in both directions, including early data received during
 An immediate refusal during `Init` produces `502`, even if the route
 reported `Est` first. The client receives no success or early banner.
 Expiry of the connect or idle deadline before success produces `504`.
-After success, a failure closes the raw stream. The proxy forwards the
-first genuine `Est` toward the client and clears the connect deadline
-independently of the HTTP response.
+After success, a failure closes the raw stream. The proxy forwards every
+transport `Est` toward the client. Only the first clears the connect
+deadline and counts as idle progress. Repeated notifications never
+trigger another HTTP response.
 
 ```text
 TcpListener -> HttpProxyServer -> TrojanServer -> TcpConnector

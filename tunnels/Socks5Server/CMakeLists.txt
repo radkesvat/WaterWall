@@ -1,7 +1,6 @@
 add_library(Socks5Server STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     instance/prepare.c
                     instance/chain.c

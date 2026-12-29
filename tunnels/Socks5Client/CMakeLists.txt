@@ -2,7 +2,6 @@
 add_library(Socks5Client STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     instance/chain.c
                     common/protocol.c

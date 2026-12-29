@@ -68,7 +68,6 @@ typedef enum socks5server_phase_e
     kSocks5ServerPhaseWaitAuth,
     kSocks5ServerPhaseWaitRequest,
     kSocks5ServerPhaseConnectStarting,
-    kSocks5ServerPhaseTcpEstablished,
     kSocks5ServerPhaseUdpControl,
     kSocks5ServerPhaseClosing
 } socks5server_phase_t;
@@ -95,16 +94,14 @@ typedef struct socks5server_lstate_s
     tunnel_t                             *tunnel;
     line_t                               *line;
     socks5server_remote_map_t             udp_remote_lines;
-    line_t                               *client_line;
+    line_t                               *client_line; // Each linked UDP remote owns one client reference.
     user_handle_t                         user_handle;
     socks5server_remote_key_t            *remote_key;
     udplistener_dynamic_endpoint_handle_t dynamic_handle;
     socks5server_phase_t                  phase;
     socks5server_line_kind_t              kind;
 
-    bool connect_reply_sent : 1;
-    bool client_line_ref_held : 1;
-    bool udp_first_payload_validated : 1;
+    bool udp_first_payload_validated;
 } socks5server_lstate_t;
 
 enum
@@ -116,7 +113,6 @@ enum
 
 WW_EXPORT void         socks5serverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *socks5serverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t socks5serverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 bool socks5serverTunnelDescribe(tunnel_t *t, topology_t *graph);
 void socks5serverTunnelOnPrepare(tunnel_t *t);

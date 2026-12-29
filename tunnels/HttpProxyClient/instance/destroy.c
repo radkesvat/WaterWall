@@ -1,13 +1,12 @@
+#include "DomainResolver/interface.h"
 #include "internal.h"
+
 void httpproxyclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard       context;
     hpc_tstate_t *ts = tunnelGetState(t);
-    if (ts->domain_resolver_tunnel)
-        tunnelOwnedChildDestroy(ts->domain_resolver_tunnel);
-    cJSON_Delete(ts->domain_resolver_settings);
+    domainresolverDestroyChild(&ts->domain_resolver);
     dnsPolicyDestroy(&ts->dns_policy);
-    nodeClearChild(&ts->domain_resolver_node);
     memoryFree(ts->target);
     memoryFree(ts->path);
     if (ts->headers)

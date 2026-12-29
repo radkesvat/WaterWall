@@ -22,8 +22,7 @@ void hpsFinish(hps_session_t *s, hps_direction_t d);
 input_result_t hpsReceive(hps_session_t *s, hps_direction_t d, input_t *input);
 void hpsStopUpload(hps_session_t *s);
 void hpsClearDirection(hps_session_t *s, hps_direction_t d);
-bool hpsCanWrite(hps_session_t *s, hps_direction_t d);
-void hpsDiscardBuffer(hps_session_t *s, sbuf_t **slot);
+bool           hpsCanWrite(hps_session_t *s, hps_direction_t d);
 void hpsClearHeader(hps_session_t *s, hps_direction_t d);
 /* Transfers storage to the session. */
 void   hpsRetainTrailer(hps_session_t *s, hps_direction_t d, const hps_header_t *header, char *storage, size_t length);

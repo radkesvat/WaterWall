@@ -122,8 +122,8 @@ static input_result_t clientPeerPayloadD(tunnel_t *t, line_t *l, input_t *input)
         const unsigned action     = udp_reply_reentry;
         udp_reply_reentry         = 0;
         socks5server_lstate_t *ls = lineGetState(l, test->server);
-        twfRequire(ls->phase == kSocks5ServerPhaseUdpControl && ls->connect_reply_sent && ls->dynamic_handle.generation,
-                   "UDP reply preceded phase/handle/latch publication");
+        twfRequire(ls->phase == kSocks5ServerPhaseUdpControl && ls->dynamic_handle.generation,
+                   "UDP reply preceded control phase or handle publication");
         const uint8_t request[] = {5, 1, 0, 1, 127, 0, 0, 1, 0, 80};
         sbuf_t       *nested    = bufferpoolGetSmallBuffer(lineGetBufferPool(l));
         sbufSetLength(nested, sizeof(request));

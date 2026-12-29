@@ -12,13 +12,12 @@ static inline bool hpcResponseBodyIncomplete(const hpc_lstate_t *ls)
 }
 
 bool     hpcParseSettings(hpc_tstate_t *ts, node_t *node);
-bool     hpcBuildRequest(tunnel_t *t, line_t *l);
+sbuf_t  *hpcBuildRequest(tunnel_t *t, line_t *l);
 sbuf_t  *hpcBuffer(line_t *l, size_t n);
 uint64_t hpcNow(line_t *l);
 bool     hpcStartTimer(tunnel_t *t, line_t *l);
 void     hpcReleaseResponseStorage(hpc_lstate_t *ls);
 void     hpcDestroyState(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
-void     hpcClose(tunnel_t *t, line_t *l);
 
 void           hpcRetryUpload(tunnel_t *t, line_t *l);
 void           hpcRetryResponse(tunnel_t *t, line_t *l);

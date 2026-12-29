@@ -1,7 +1,7 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
 
-void httpproxyserverTunnelOnPrepair(tunnel_t *t)
+void httpproxyserverTunnelOnPrepare(tunnel_t *t)
 {
     hps_tstate_t *ts = tunnelGetState(t);
     if (ts->auth_mode == kHpsAuthTracked)

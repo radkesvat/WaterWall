@@ -199,8 +199,7 @@ static void finishSiblingDuringRemoteFinish(tunnel_t *t, line_t *l)
 
     line_t                *sibling    = l == fixture->remote ? fixture->remote_second : fixture->remote;
     socks5server_lstate_t *sibling_ls = lineGetState(sibling, fixture->server);
-    twfRequire(sibling_ls->client_line == NULL && ! sibling_ls->client_line_ref_held,
-               "second UDP remote retained the closing client association");
+    twfRequire(sibling_ls->client_line == NULL, "second UDP remote retained the closing client association");
     tunnelCloseFrom(t, sibling);
     twfRequire(lineIsAlive(sibling) && ! lineCanStartWork(sibling, t), "sibling close reentered remote Finish");
 }
@@ -211,14 +210,13 @@ static line_t *fixtureAddUdpRemote(socks5server_close_fixture_t *fixture, hash_t
     socks5server_lstate_t *remote_ls = lineGetState(remote, fixture->server);
     socks5server_lstate_t *client_ls = lineGetState(fixture->client, fixture->server);
     socks5serverLinestateInitialize(remote_ls, fixture->server, remote, kSocks5ServerLineKindUdpRemote);
+    lineRef(fixture->client);
     remote_ls->client_line          = fixture->client;
-    remote_ls->client_line_ref_held = true;
     remote_ls->remote_key           = fixtureKey(remote_key);
     remote_ls->dynamic_handle       = client_ls->dynamic_handle;
     const ip_addr_t remote_ip       = fixtureIpv4("198.51.100.20");
     addresscontextSetIpPortProtocol(
         lineGetDestinationAddressContext(remote), &remote_ip, kSocks5ServerCloseRemotePort, IP_PROTO_UDP);
-    lineRef(fixture->client);
     twfRequire(socks5server_remote_map_t_insert(&client_ls->udp_remote_lines, remote_ls->remote_key, remote).inserted,
                "failed to register fixture UDP remote");
     tunnelNextUpstreamInit(fixture->server, remote);

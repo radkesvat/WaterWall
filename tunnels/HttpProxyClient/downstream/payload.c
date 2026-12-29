@@ -132,7 +132,7 @@ close:
     /* A complete response makes later uploads obsolete. Keep its writes
      * ahead of Finish even if the application has paused downloads. */
     if (! draining)
-        hpcClose(t, l);
+        tunnelCloseFrom(t, l);
     return kInputReady;
 }
 

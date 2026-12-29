@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_startup.h"
 
 #include "loggers/network_logger.h"
 
@@ -17,14 +18,11 @@ void socks5serverTunnelUpstreamInit(tunnel_t *t, line_t *l)
             return;
         }
 
-        address_context_t *destination = lineGetDestinationAddressContext(l);
-        if (lineSelectInputTransport(t, l, transport) == 0)
+        if (tunnelSelectAndPublishTransport(t, l, transport) == 0)
         {
-            tunnelLogTransportRefusal(t, destination, transport);
             tunnelCloseFrom(t, l);
             return;
         }
-        addresscontextSetTransportOffer(destination, transport);
     }
 
     if (transport == kAddressContextTransportTcp)

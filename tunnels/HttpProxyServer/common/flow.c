@@ -41,15 +41,11 @@ bool hpsCanWrite(hps_session_t *s, hps_direction_t d)
     return false;
 }
 
-void hpsClearDirection(hps_session_t *s, hps_direction_t d)
+static void cancelDirection(hps_session_t *s, hps_direction_t d)
 {
-    hps_direction_state_t *dir = &s->directions[d];
     tunnelCancelNotify(s->t, s->line, d == kHpsUpstream, kHpsWriteWait);
     tunnelCancelRetry(s->t, s->line, d == kHpsUpstream);
-    dir->scanned = 0;
-    hpsDiscardBuffer(s, &dir->output);
-    hpsClearHeader(s, d);
-    dir->header_at = 0;
+    hpsClearDirection(s, d);
 }
 
 /* Once this request ends, any following bytes belong to a second
@@ -58,7 +54,7 @@ void hpsStopUpload(hps_session_t *s)
 {
     s->upload_stopped = true;
     tunnelDiscardInput(s->t, s->line, true);
-    hpsClearDirection(s, kHpsUpstream);
+    cancelDirection(s, kHpsUpstream);
 }
 
 static bool relayOwesBytes(hps_session_t *s, hps_direction_t d)
@@ -94,7 +90,7 @@ void hpsFail(hps_session_t *s, unsigned status)
     s->phase      = kHpsError;
     s->connect_at = 0;
     hpsStopUpload(s);
-    hpsClearDirection(s, kHpsDownstream);
+    cancelDirection(s, kHpsDownstream);
     tunnelDiscardInput(s->t, s->line, false);
     const char *reason = "Bad Request";
     switch (status)
@@ -402,7 +398,7 @@ void hpsFinish(hps_session_t *s, hps_direction_t d)
     if (up)
     {
         tunnelDiscardInput(s->t, s->line, false);
-        hpsClearDirection(s, kHpsDownstream);
+        cancelDirection(s, kHpsDownstream);
     }
     else
     {

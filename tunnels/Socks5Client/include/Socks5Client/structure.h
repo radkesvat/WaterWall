@@ -34,14 +34,11 @@ typedef enum socks5client_line_kind_e
 typedef struct socks5client_tstate_s
 {
     dns_policy_t  dns_policy;
-    node_t        domain_resolver_node;
-    tunnel_t     *domain_resolver_tunnel;
-    struct cJSON *domain_resolver_settings;
+    node_t        domain_resolver;
 
     address_context_t       target_addr;
     char                   *username;
     char                   *password;
-    int                     domain_strategy;
     uint32_t                target_addr_source;
     uint32_t                target_port_source;
     socks5client_protocol_t protocol;
@@ -50,7 +47,6 @@ typedef struct socks5client_tstate_s
     uint8_t                 username_len;
     uint8_t                 password_len;
     bool                    verbose;
-    bool                    resolve_domains;
 } socks5client_tstate_t;
 
 typedef struct socks5client_lstate_s
@@ -82,7 +78,6 @@ enum
 
 WW_EXPORT void         socks5clientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *socks5clientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t socks5clientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 bool socks5clientTunnelDescribe(tunnel_t *t, topology_t *graph);
 

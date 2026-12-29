@@ -3,14 +3,13 @@
 
 /* Shared bounded storage and HTTP framing for both Payload callbacks. */
 
-void hpsDiscardBuffer(hps_session_t *s, sbuf_t **slot)
+void hpsClearDirection(hps_session_t *s, hps_direction_t d)
 {
-    if (*slot)
-    {
-        sbuf_t *b = *slot;
-        *slot     = NULL;
-        lineReuseBuffer(s->line, b);
-    }
+    hps_direction_state_t *dir = &s->directions[d];
+    if (dir->output)
+        lineReuseBuffer(s->line, dir->output);
+    hpsClearHeader(s, d);
+    *dir = (hps_direction_state_t) {0};
 }
 
 void hpsClearHeader(hps_session_t *s, hps_direction_t d)

@@ -25,7 +25,7 @@ tunnel_t *httpproxyserverTunnelCreate(node_t *node)
     t->fnEstD          = httpproxyserverTunnelDownstreamEst;
     t->fnFinishD       = httpproxyserverTunnelDownstreamFinish;
     t->fnPayloadD      = httpproxyserverTunnelDownstreamPayload;
-    t->onPrepare       = httpproxyserverTunnelOnPrepair;
+    t->onPrepare          = httpproxyserverTunnelOnPrepare;
     t->onDestroy       = httpproxyserverTunnelDestroy;
     if (! hpsParseSettings(ts, node))
     {

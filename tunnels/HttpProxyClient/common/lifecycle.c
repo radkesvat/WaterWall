@@ -23,17 +23,8 @@ void hpcDestroyState(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     discard       reason;
     hpc_lstate_t *ls = lineGetState(l, t);
-    if (ls->request)
-    {
-        memoryZero(sbufGetMutablePtr(ls->request), sbufGetLength(ls->request));
-        lineReuseBuffer(l, ls->request);
-    }
     hpcReleaseResponseStorage(ls);
     lineZeroState(ls, sizeof(*ls));
-}
-void hpcClose(tunnel_t *t, line_t *l)
-{
-    tunnelCloseFrom(t, l);
 }
 
 /* A parked writer may have only a delivered suffix. Writes already
@@ -69,7 +60,7 @@ static void timeout(void *context)
         if (hpcResponseBodyIncomplete(ls) || owesInput(t, l, true) || owesInput(t, l, false))
             tunnelFailLine(t, l);
         else
-            hpcClose(t, l);
+            tunnelCloseFrom(t, l);
         return;
     }
 }

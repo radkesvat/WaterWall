@@ -6,15 +6,18 @@ void httpproxyclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     hpc_tstate_t *ts = tunnelGetState(t);
     hpc_lstate_t *ls = lineGetState(l, t);
     *ls = (hpc_lstate_t) {.t = t, .line = l, .upload_remaining = ts->content_length, .progress_at = hpcNow(l)};
-    if (! hpcBuildRequest(t, l))
+    sbuf_t *request  = hpcBuildRequest(t, l);
+    if (! request)
     {
-        hpcClose(t, l);
+        tunnelCloseFrom(t, l);
         return;
     }
     lineResolveInputTransport(t, l, kAddressContextTransportTcp);
     if (! hpcStartTimer(t, l))
     {
-        hpcClose(t, l);
+        memoryZero(sbufGetMutablePtr(request), sbufGetLength(request));
+        lineReuseBuffer(l, request);
+        tunnelCloseFrom(t, l);
         return;
     }
     if (ts->connect)
@@ -25,8 +28,6 @@ void httpproxyclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     }
     tunnelNextUpstreamInit(t, l);
 
-    sbuf_t *request = ls->request;
-    ls->request     = NULL;
     ls->connect_at = ls->progress_at = hpcNow(l);
     tunnelNextUpstreamPayload(t, l, request);
 }

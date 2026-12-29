@@ -318,7 +318,7 @@ static input_result_t backendPayload(tunnel_t *t, line_t *l, input_t *input)
     return kInputReady;
 }
 
-static void resetClient(tunnel_chain_t *chain)
+static void startClient(tunnel_chain_t *chain, uint8_t protocol)
 {
     require(proxy->chain == chain && prev->next == proxy && ! backend, "previous session still active or wrong proxy");
     init_burst = opens = closes = client_finishes = establishments = fallback_opens = 0;
@@ -336,11 +336,26 @@ static void resetClient(tunnel_chain_t *chain)
     lineGetRoutingContext(client)->local_listener_port                         = 8080;
     lineGetRoutingContext(client)->peer_source_port                            = 54321;
     require(addresscontextSetIpAddress(lineGetSourceAddressContext(client), "127.0.0.2"), "source address");
-    addresscontextSetOnlyProtocol(lineGetSourceAddressContext(client), IP_PROTO_TCP);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(client), IP_PROTO_TCP);
+    addresscontextSetOnlyProtocol(lineGetSourceAddressContext(client), protocol);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(client), protocol);
     tunnelNextUpstreamInit(prev, client);
     require(! linePrefersOrdinaryReadUpstream(client) && ! linePrefersOrdinaryReadDownstream(client),
             "server chose read preferences before request selection");
+}
+
+static void resetClient(tunnel_chain_t *chain)
+{
+    startClient(chain, IP_PROTO_TCP);
+}
+
+static void refuseDatagram(tunnel_chain_t *chain)
+{
+    /* A dual listener offers the exact transport of each accepted line. */
+    startClient(chain, IP_PROTO_UDP);
+    require(! lineIsAlive(client) && ! client->aborting && client_finishes == 1 && ! opens && ! client_writes &&
+                ! establishments,
+            "UDP refusal did not close only the initialized source");
+    finishCase();
 }
 
 static void fireServerTimer(void)
@@ -449,8 +464,9 @@ static void httpStartupCases(tunnel_chain_t *chain)
         tunnelPrevDownstreamEst(next, client);
         tunnelPrevDownstreamEst(next, client);
         settleServer();
-        require(session()->established && ! session()->connect_at && establishments == 1 && request_writes == writes,
-                "late or repeated Est replayed the request");
+        require(session()->established && ! session()->connect_at && establishments == 2U + establish_on_request &&
+                    request_writes == writes,
+                "late or repeated Est was suppressed or replayed the request");
         sendBytes(true, ok_response);
         requireExchangeClosed();
         finishCase();
@@ -489,7 +505,7 @@ static void connectAdmissionCases(tunnel_chain_t *chain)
             require(session()->established && ! session()->connect_at && client_writes == 2,
                     "late Est repeated CONNECT success or left the deadline armed");
         }
-        require(establishments == (unsigned) (timing != 0), "wrong number of CONNECT Est notifications");
+        require(establishments == timing, "wrong number of CONNECT Est notifications");
         backendEof();
         require(! lineIsAlive(client) && ! client->aborting && ! closes && client_finishes == 1 && client_writes == 2,
                 "CONNECT EOF emitted another HTTP reply or reflected Finish");
@@ -1018,8 +1034,8 @@ static void cachedTimeoutClock(tunnel_chain_t *chain)
         if (mode == 4)
         {
             tunnelPrevDownstreamEst(next, client);
-            require(s->progress_at == start_ms && establishments == 1 && client_writes == 1,
-                    "repeated Est changed the idle deadline or repeated CONNECT success");
+            require(s->progress_at == start_ms && establishments == 2 && client_writes == 1,
+                    "repeated Est was suppressed, changed the idle deadline or repeated CONNECT success");
         }
         for (unsigned backwards = 0; backwards < 2; ++backwards)
         {
@@ -1182,6 +1198,7 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     tunnel_t       *path[] = {prev, proxy, next, fallback, entry, local_proxy};
     tunnel_chain_t *chain  = twfChainCreate(path, ARRAY_SIZE(path), false);
     chain->supports_splice = WW_HAVE_SPLICE;
+    refuseDatagram(chain);
     singleExchange(chain);
     httpStartupCases(chain);
     connectAdmissionCases(chain);

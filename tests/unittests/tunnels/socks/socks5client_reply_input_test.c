@@ -354,8 +354,8 @@ static void destinationPreparation(void)
             address_context_t     *target = lineGetDestinationAddressContext(application);
             ts->target_port_source        = kDvsFirstOption;
             ts->protocol                  = kSocks5ClientProtocolDestContext;
-            ts->resolve_domains           = local_dns != 0;
-            ts->domain_strategy           = kDsOnlyIpV4;
+            ts->dns_policy.resolve        = local_dns != 0;
+            ts->dns_policy.strategy       = kDsOnlyIpV4;
             twfRequire(addresscontextSetIpAddressPort(target, "192.0.2.7", 5353), "incoming target setup failed");
             addresscontextSetOnlyProtocol(target, udp ? IP_PROTO_UDP : IP_PROTO_TCP);
             ip_addr_t expected_ip;

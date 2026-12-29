@@ -25,26 +25,16 @@ tunnel_t *httpproxyclientTunnelCreate(node_t *node)
         return NULL;
     }
     t->required_input_downstream = ts->connect ? ts->max_header : max(ts->max_header, kHpsTrailerLimit);
-    if (ts->resolve_domains)
+    if (ts->dns_policy.resolve)
     {
-        ts->domain_resolver_settings = dnsPolicyCreateResolverSettings(&ts->dns_policy);
-        if (! nodeConfigureChild(&ts->domain_resolver_node,
-                                 nodeDomainResolverGet(),
-                                 node,
-                                 ".domain-resolver",
-                                 ts->domain_resolver_settings))
-            goto failed;
-        ts->domain_resolver_tunnel = nodemanagerCreateTunnelInstance(&ts->domain_resolver_node);
-        if (! ts->domain_resolver_tunnel)
-            goto failed;
-        ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
-        domainresolverTunnelUseLineStrategy(ts->domain_resolver_tunnel, true);
-        domainresolverTunnelSetPrepareHook(ts->domain_resolver_tunnel, t, 0, hpcDomainResolverPrepare, NULL);
+        if (! domainresolverCreateChild(&ts->domain_resolver, node, &ts->dns_policy))
+        {
+            httpproxyclientTunnelDestroy(t, wwLifecycleStartupRollback());
+            return NULL;
+        }
+        domainresolverTunnelUseLineStrategy(ts->domain_resolver.instance, true);
+        domainresolverTunnelSetPrepareHook(ts->domain_resolver.instance, t, 0, hpcDomainResolverPrepare, NULL);
         t->onDescribe = httpproxyclientTunnelDescribe;
     }
     return t;
-failed:
-    LOGF("HttpProxyClient: failed to construct internal DomainResolver");
-    httpproxyclientTunnelDestroy(t, wwLifecycleStartupRollback());
-    return NULL;
 }

@@ -33,14 +33,15 @@ static bool selectAuthority(tunnel_t *t, line_t *l, bool prepared, hps_authority
     const char *target = ts->target;
     if (prepared || pinned || ts->dynamic_address)
     {
-        if (addresscontextIsDomain(dest) && ! (ts->resolve_domains && addresscontextIsDomainResolved(dest)))
+        const bool use_resolved_ip = ts->dns_policy.resolve && addresscontextIsDomainResolved(dest);
+        if (addresscontextIsDomain(dest) && ! use_resolved_ip)
         {
             if (stringLength(dest->domain) != dest->domain_len)
                 return false;
             memoryCopy(host, dest->domain, dest->domain_len);
             host[dest->domain_len] = 0;
         }
-        else if (addresscontextIsIpType(dest) || (ts->resolve_domains && addresscontextIsDomainResolved(dest)))
+        else if (addresscontextIsIpType(dest) || use_resolved_ip)
         {
             if (! ipaddr_ntoa_r(&dest->ip_address, host, sizeof(host)))
                 return false;
@@ -78,29 +79,25 @@ bool hpcDomainResolverPrepare(tunnel_t *resolver, tunnel_t *owner, line_t *l, vo
         addresscontextDomainSet(dest, authority.host, (uint8_t) stringLength(authority.host));
     addresscontextSetPort(dest, authority.port);
     addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
-    addresscontextSetDomainStrategy(dest, ts->domain_strategy);
+    addresscontextSetDomainStrategy(dest, ts->dns_policy.strategy);
     return true;
 }
 
-bool hpcBuildRequest(tunnel_t *t, line_t *l)
+sbuf_t *hpcBuildRequest(tunnel_t *t, line_t *l)
 {
     hpc_tstate_t      *ts   = tunnelGetState(t);
-    hpc_lstate_t      *ls   = lineGetState(l, t);
     address_context_t *dest = lineGetDestinationAddressContext(l);
     hps_authority_t    authority;
-    if (! selectAuthority(t, l, ts->resolve_domains, &authority))
-        return false;
+    if (! selectAuthority(t, l, ts->dns_policy.resolve, &authority))
+        return NULL;
     char  *text = memoryAllocate((size_t) ts->max_header + 1);
     size_t at   = 0;
-    bool   ok   = true;
+    sbuf_t *request = NULL;
 #define ADD(s)                                                                                                         \
     do                                                                                                                 \
     {                                                                                                                  \
         if (! append(text, ts->max_header, &at, (s)))                                                                  \
-        {                                                                                                              \
-            ok = false;                                                                                                \
             goto done;                                                                                                 \
-        }                                                                                                              \
     } while (0)
     ADD(ts->method);
     ADD(" ");
@@ -111,10 +108,7 @@ bool hpcBuildRequest(tunnel_t *t, line_t *l)
         ADD(ts->path);
     ADD(" HTTP/1.1");
     if (at > kHpsRequestLineLimit)
-    {
-        ok = false;
         goto done;
-    }
     ADD("\r\nHost: ");
     ADD(authority.wire);
     ADD("\r\n");
@@ -138,14 +132,13 @@ bool hpcBuildRequest(tunnel_t *t, line_t *l)
     }
     ADD(ts->headers);
     ADD("\r\n");
-    ls->request = hpcBuffer(l, at);
-    memoryCopy(sbufGetMutablePtr(ls->request), text, at);
-    sbufSetLength(ls->request, at);
+    request = hpcBuffer(l, at);
+    sbufAppendBytesInPlace(request, text, at);
     addresscontextSetDestinationPinned(dest, false);
     addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
 done:
     memoryZero(text, (size_t) ts->max_header + 1);
     memoryFree(text);
-    return ok;
+    return request;
 #undef ADD
 }

@@ -18,7 +18,7 @@ void socks5serverLinestateDestroy(socks5server_lstate_t *ls);
 void socks5serverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 
 void socks5serverTunnelstateDestroy(socks5server_tstate_t *ts);
-bool                        socks5serverOpenTcp(tunnel_t *t, line_t *l, socks5server_lstate_t *ls);
+void                        socks5serverOpenTcp(tunnel_t *t, line_t *l, socks5server_lstate_t *ls);
 void socks5serverControlDrainInput(tunnel_t *t, line_t *l, socks5server_lstate_t *ls, input_t *input);
 void socks5serverCloseUdpRemoteLine(tunnel_t *t, line_t *remote_l);
 void socks5serverHandleUdpClientPayload(tunnel_t *t, line_t *l, socks5server_lstate_t *ls, sbuf_t *buf);
@@ -28,7 +28,6 @@ bool socks5serverAssociationIsActive(tunnel_t *t, wid_t wid, udplistener_dynamic
 bool socks5serverValidateUdpClientAssociation(tunnel_t *t, line_t *l, socks5server_lstate_t *ls,
                                               bool validate_provider_metadata);
 void socks5serverRejectUdpClientLine(tunnel_t *t, line_t *client_l);
-void socks5serverDetachRemoteFromClient(socks5server_lstate_t *remote_ls);
 udplistener_dynamic_endpoint_handle_t socks5serverDetachUdpAssociation(tunnel_t *t, socks5server_lstate_t *ls);
 /* ctx must be encodable when provided; NULL selects the IPv4 wildcard reply. */
 sbuf_t *socks5serverCreateCommandReply(line_t *l, uint8_t rep, const address_context_t *ctx);
