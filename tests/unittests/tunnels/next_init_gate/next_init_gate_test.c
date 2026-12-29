@@ -8,15 +8,14 @@
  * and Init and Payload closing either local state or the whole line.
  * CTest: waterwall.next_init_gate_unit
  */
-#include "NextInitGate/next_init_gate.h"
 #include "fixtures/protocols/protocol_est_ordering_fixture.h"
 #include "tunnel_admission.h"
 #include "tunnel_flow_advanced.h"
 
 typedef struct gate_state_s
 {
-    tunnel_t        *owner;
-    next_init_gate_t gate;
+    tunnel_t *owner;
+    bool      init_submitted;
 } gate_state_t;
 
 static char   trace[32];
@@ -58,19 +57,21 @@ static bool handoff_after_open;
 
 static input_result_t gatePayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    sbuf_t       *buf   = inputTake(input);
     gate_state_t *state = lineGetState(l, t);
-    if (state->gate.opened)
+    if (state->init_submitted)
     {
-        tunnelNextUpstreamPayload(t, l, buf);
+        inputForward(input);
         return kInputReady;
     }
-    if (sbufGetLength(buf) == 0)
-    {
-        lineReuseBuffer(l, buf);
-        buf = NULL;
-    }
-    nextinitgateOpen(&state->gate, t, l, buf);
+    sbuf_t *first = NULL;
+    if (inputLength(input) != 0)
+        first = inputTake(input);
+    else
+        inputDrop(input);
+    state->init_submitted = true;
+    tunnelNextUpstreamInit(t, l);
+    if (first != NULL)
+        tunnelNextUpstreamPayload(t, l, first);
     if (handoff_after_open)
         tunnelMakeTransparent(t, l);
     return kInputReady;
@@ -91,7 +92,7 @@ static void submit(est_fixture_t *f, const char *bytes)
 
 static void initialized(est_fixture_t *f, line_t *l)
 {
-    twfRequire(gateState(f)->gate.opened, "startup not published before Init");
+    twfRequire(gateState(f)->init_submitted, "startup not published before Init");
     twfRequire(twfLineRefCount(l) == 2, "startup took a redundant line reference");
     event('I');
     if (tunnelConsumerPaused(f->next, l, false))
@@ -116,7 +117,7 @@ static void setup(est_fixture_t *f)
     f->node->fnPayloadU = gatePayload;
     f->node->onLineCleanup = retire;
     tunnelNextUpstreamInit(f->prev, f->line);
-    twfRequire(! gateState(f)->gate.opened, "new gate is not waiting for next Init");
+    twfRequire(! gateState(f)->init_submitted, "new gate is not waiting for next Init");
     handoff_after_open = false;
     f->on_init         = initialized;
     f->on_up           = payload;
@@ -138,7 +139,7 @@ static void openReady(est_fixture_t *f, const char *first)
 {
     const uint32_t refs = twfLineRefCount(f->line);
     submit(f, first == NULL ? "" : first);
-    twfRequire(gateState(f)->gate.opened && f->init_count == 1 && lineRunnableEventCount(f->line) == 0,
+    twfRequire(gateState(f)->init_submitted && f->init_count == 1 && lineRunnableEventCount(f->line) == 0,
                "startup did not initialize next exactly once or left pending input");
     twfRequire(twfLineRefCount(f->line) == refs, "startup leaked a line reference");
 }

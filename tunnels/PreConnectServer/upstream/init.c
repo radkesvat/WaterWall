@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_startup.h"
 
 #include "loggers/network_logger.h"
 
@@ -8,14 +9,11 @@ void preconnectserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     preconnectserver_lstate_t *ls = lineGetState(l, t);
 
     preconnectserverLinestateInitialize(ls, t, l);
-    address_context_t *destination = lineGetDestinationAddressContext(l);
-    if (lineSelectInputTransport(t, l, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, l, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, l);
         return;
     }
-    addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     /* Waiting for the first byte keeps idle spares from opening backend connections. */
     const wid_t          wid   = lineGetWID(l);

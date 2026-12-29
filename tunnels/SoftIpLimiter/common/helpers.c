@@ -626,7 +626,10 @@ void softiplimiterHandleInitialPayload(tunnel_t *t, line_t *l, input_t *input)
     sbuf_t *first = streamTakeBytes(stream, min(available, (size_t) kTunnelPayloadHandoffBytes));
     if (! first)
         return;
-    nextinitgateOpen(&ls->gate, t, l, first);
+    // Both admission and passthrough submit Init, but only admitted lines track a table row.
+    ls->next_init_submitted = true;
+    tunnelNextUpstreamInit(t, l);
+    tunnelNextUpstreamPayload(t, l, first);
     while (inputHasItem(input))
         inputForward(input);
 }
@@ -634,7 +637,7 @@ void softiplimiterHandleInitialPayload(tunnel_t *t, line_t *l, input_t *input)
 void softiplimiterRelay(tunnel_t *t, line_t *l, input_t *input)
 {
     softiplimiter_lstate_t *ls = lineGetState(l, t);
-    assert(ls->gate.opened);
+    assert(ls->next_init_submitted);
     if (ls->admitted)
     {
         softiplimiter_table_result_t result = {0};

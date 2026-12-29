@@ -1,6 +1,5 @@
 #pragma once
 
-#include "NextInitGate/next_init_gate.h"
 #include "wwapi.h"
 
 typedef enum headerserver_override_mode_e
@@ -21,10 +20,9 @@ typedef struct headerserver_tstate_s
 
 typedef struct headerserver_lstate_s
 {
-    next_init_gate_t gate;
-    uint16_t         proxy_remaining;
-    uint16_t         proxy_port;
-    ip_addr_t        proxy_ip;
+    uint16_t  proxy_remaining;
+    uint16_t  proxy_port;
+    ip_addr_t proxy_ip;
 } headerserver_lstate_t;
 
 enum
@@ -35,13 +33,10 @@ enum
     kHeaderServerProxyProtocolV1MaxHeaderSize   = 108,
     kHeaderServerProxyProtocolV2SignatureSize   = 12,
     kHeaderServerProxyProtocolV2BaseHeaderSize  = 16,
-    kHeaderServerProxyProtocolV2Ipv4AddressSize = 12,
-    kTunnelStateSize                            = sizeof(headerserver_tstate_t),
-    kLineStateSize                              = sizeof(headerserver_lstate_t)
+    kHeaderServerProxyProtocolV2Ipv4AddressSize = 12
 };
 
-WW_EXPORT tunnel_t    *headerserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t headerserverTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *headerserverTunnelCreate(node_t *node);
 
 void headerserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 input_result_t headerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
@@ -49,4 +44,3 @@ input_result_t headerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t
 bool headerserverLoadSettings(headerserver_tstate_t *ts, const cJSON *settings);
 void headerserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void headerserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
-void headerserverOpen(tunnel_t *t, line_t *l, sbuf_t *first);

@@ -189,8 +189,8 @@ static void pressureInit(est_fixture_t *f, line_t *l)
     case kPressureNestedPayload:
     case kPressureCloseInPause:
     case kPressureFinishInPause:
-        twfRequire(((softiplimiter_lstate_t *) lineGetState(l, f->node))->gate.opened,
-                   "SoftIpLimiter started its successor before opening");
+        twfRequire(((softiplimiter_lstate_t *) lineGetState(l, f->node))->next_init_submitted,
+                   "SoftIpLimiter missed the transition to relay before Init");
         tunnelUpstreamPayload(f->node, l, estBytes(l, "B", 1));
         if (pressure_action == kPressureCloseInPause)
             tunnelCloseFrom(f->next, l);
@@ -269,7 +269,7 @@ static void testStartupPressure(bool passthrough, startup_pressure_action_t acti
                        (! nested || memoryCompare(f.up + sizeof(input) - 1, "BC", 2) == 0),
                    "SoftIpLimiter pending Pause changed startup FIFO ordering");
         softiplimiter_lstate_t *ls = lineGetState(f.line, f.node);
-        twfRequire(ls->admitted == ! passthrough && ls->gate.opened &&
+        twfRequire(ls->admitted == ! passthrough && ls->next_init_submitted &&
                        tunnelConsumerPaused(f.node, f.line, false) == tunnelConsumerPaused(f.next, f.line, false) &&
                        tunnelConsumerPaused(f.next, f.line, false) ==
                            (action != kPressureCanceledBeforeInit && action != kPressureResumeInInit &&

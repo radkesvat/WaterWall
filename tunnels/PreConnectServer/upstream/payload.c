@@ -19,7 +19,9 @@ input_result_t preconnectserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, inp
     }
 
     preconnectserverDetachIdleItem(ls);
-    nextinitgateOpen(&ls->gate, t, l, inputTake(input));
+    sbuf_t *first = inputTake(input);
+    tunnelNextUpstreamInit(t, l);
+    tunnelNextUpstreamPayload(t, l, first);
     tunnelMakeTransparent(t, l);
     return kInputReady;
 }

@@ -18,7 +18,7 @@ void speedlimitInitShaper(speedlimit_direction_t *direction)
 
 void speedlimitLinestateInitialize(speedlimit_lstate_t *state, tunnel_t *tunnel, line_t *line)
 {
-    speedlimit_tstate_t *settings = tunnelGetState(tunnel);
+    const speedlimit_tstate_t *settings = tunnelGetConstState(tunnel);
 
     *state = (speedlimit_lstate_t) {
         .tunnel      = tunnel,
@@ -36,11 +36,6 @@ void speedlimitLinestateInitialize(speedlimit_lstate_t *state, tunnel_t *tunnel,
     }
     speedlimitInitShaper(&state->up_context);
     speedlimitInitShaper(&state->down_context);
-    speedlimit_lstate_t **head = &settings->worker_buckets[lineGetWID(line)].active_lines;
-    state->active_next         = *head;
-    if (*head != NULL)
-        (*head)->active_prev = state;
-    *head = state;
 }
 
 void speedlimitLinestateDestroy(tunnel_t *tunnel, line_t *line, line_cleanup_reason_t reason)
@@ -48,14 +43,7 @@ void speedlimitLinestateDestroy(tunnel_t *tunnel, line_t *line, line_cleanup_rea
     discard              reason;
     speedlimit_lstate_t *state = lineGetState(line, tunnel);
     if (state->line == NULL)
-        return; // Transport refusal before linking the worker inventory.
-    speedlimit_tstate_t *settings = tunnelGetState(tunnel);
-    if (state->active_prev != NULL)
-        state->active_prev->active_next = state->active_next;
-    else
-        settings->worker_buckets[lineGetWID(state->line)].active_lines = state->active_next;
-    if (state->active_next != NULL)
-        state->active_next->active_prev = state->active_prev;
+        return; // Transport refused or packet slot unused or already finished.
 
     trafficshaperDestroy(&state->up);
     trafficshaperDestroy(&state->down);
@@ -101,29 +89,22 @@ void speedlimitTunnelWorkerQuiesce(tunnel_t *tunnel, wid_t wid, const ww_lifecyc
 {
     discard context;
     assert(currentThreadOwnsWorker(wid));
-    speedlimit_tstate_t *settings = tunnelGetState(tunnel);
-    for (speedlimit_lstate_t *state = settings->worker_buckets[wid].active_lines; state != NULL;
-         state                      = state->active_next)
-    {
-        trafficshaperQuiesce(&state->up);
-        trafficshaperQuiesce(&state->down);
-    }
+    // WW has canceled all normal pacing wakes. Only the packet line owns private timers.
+    line_t *packet = tunnelchainGetWorkerPacketLine(tunnelGetChain(tunnel), wid);
+    if (packet == NULL)
+        return;
+    speedlimit_lstate_t *state = lineGetState(packet, tunnel);
+    if (state->line == NULL)
+        return;
+    trafficshaperQuiesce(&state->up);
+    trafficshaperQuiesce(&state->down);
 }
 
 void speedlimitTunnelWorkerStop(tunnel_t *tunnel, wid_t wid, const ww_lifecycle_context_t *context)
 {
     discard context;
     assert(currentThreadOwnsWorker(wid));
-    speedlimit_tstate_t *settings = tunnelGetState(tunnel);
-    /* Normal lines are drained by their owners. A worker packet line lives
-     * until chain destruction and only its local queues need to be released. */
-    for (speedlimit_lstate_t *state = settings->worker_buckets[wid].active_lines; state != NULL;
-         state                      = state->active_next)
-    {
-        if (tunnelchainIsWorkerPacketLine(tunnel->chain, state->line))
-        {
-            speedlimitLinestateDestroy(tunnel, state->line, kLineCleanupNormal);
-            return;
-        }
-    }
+    line_t *packet = tunnelchainGetWorkerPacketLine(tunnelGetChain(tunnel), wid);
+    if (packet != NULL)
+        speedlimitLinestateDestroy(tunnel, packet, kLineCleanupNormal);
 }

@@ -8,6 +8,9 @@
  */
 #include "SpeedLimit/interface.h"
 #include "SpeedLimit/structure.h"
+#ifdef TEST_PACED_TEMPLATE
+#include "Template/interface.h"
+#endif
 #ifdef TEST_PACED_UDP_OVER_TCP
 #include "UdpOverTcpServer/interface.h"
 #endif
@@ -16,6 +19,7 @@
 #include "fixtures/managed_lines.h"
 #include "fixtures/payload_gate.h"
 #include "fixtures/protocols/splice_source.h"
+#include "fixtures/worker_shutdown.h"
 #include "loggers/internal_logger.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
@@ -243,6 +247,10 @@ static input_result_t receive(tunnel_t *t, line_t *l, input_t *incoming)
 
 static void setupNodes(bool up, const char *work_mode, const char *limit_mode)
 {
+    // Let chain finalization account for real intermediate nodes, including
+    // an ordinary-only Template between two splice-capable limiters.
+    static node_t endpoint = {.type  = (char *) "LimiterEndpoint",
+                              .flags = WW_HAVE_SPLICE ? kNodeFlagSupportsSplice : kNodeFlagNone};
     inside_payload = nested_finish                            = false;
     final_writes                                              = 0;
     feedback_count                                            = 0;
@@ -261,9 +269,9 @@ static void setupNodes(bool up, const char *work_mode, const char *limit_mode)
              limit_mode,
              work_mode);
     metadata.node_settings_json = cJSON_Parse(settings);
-    node                        = speedlimitTunnelCreate(&metadata);
-    prev                        = tunnelCreate(NULL, 0, 0);
-    next                        = tunnelCreate(NULL, 0, 0);
+    node                        = metadata.createHandle(&metadata);
+    prev                        = tunnelCreate(&endpoint, 0, 0);
+    next                        = tunnelCreate(&endpoint, 0, 0);
     twfRequire(node && prev && next, "construct limiter fixture");
     prev->fnPayloadD = next->fnPayloadU = receive;
     next->fnInitU                       = init;
@@ -276,9 +284,8 @@ static void startPath(tunnel_t **path, uint16_t count, uint8_t source, uint8_t d
 {
     for (uint16_t i = 1; i < count; ++i)
         tunnelBind(path[i - 1], path[i]);
-    chain                  = twfChainCreate(path, count, packet);
-    chain->supports_splice = WW_HAVE_SPLICE && ! packet;
-    line                   = twfObservedLine(prev);
+    chain = twfChainCreate(path, count, packet);
+    line  = twfObservedLine(prev);
     if (source != 0)
         addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), source);
     if (destination != 0)
@@ -305,10 +312,7 @@ static void tokens(uint32_t bytes)
     uint64_t             units = (uint64_t) bytes * kSpeedLimitUnitsPerByte;
     uint64_t             now   = wloopNowMonotonicMS(env.loop);
     state()->line_bucket  = (speedlimit_bucket_t) {.tokens_units = units, .last_refill_ms = now, .has_clock = true};
-    ts->worker_buckets[0] = (speedlimit_bucket_t) {.tokens_units   = units,
-                                                   .last_refill_ms = now,
-                                                   .has_clock      = true,
-                                                   .active_lines   = ts->worker_buckets[0].active_lines};
+    ts->worker_buckets[0]      = state()->line_bucket;
     atomicStoreU64Relaxed(&ts->global_bucket.tokens_units, units);
     atomicStoreU64Relaxed(&ts->global_bucket.last_refill_ms, now);
 }
@@ -455,7 +459,7 @@ static void testSealedReplyAtYield(bool up)
     finishSealedUpload(now, "ZAB");
 }
 
-static void testSerialLimiters(bool up, bool late)
+static void testSerialLimiters(bool up, bool late, node_t *relay_node)
 {
     twfSetCase(late ? "a late reply cannot pause a second limiter after the reader leaves"
                     : "a second limiter releases a retained reply when the reader leaves");
@@ -467,8 +471,21 @@ static void testSerialLimiters(bool up, bool late)
         cJSON_Parse("{\"bytes-per-sec\":2,\"limit-mode\":\"per-line\",\"work-mode\":\"pause\"}");
     tunnel_t *slow = speedlimitTunnelCreate(&slow_node);
     twfRequire(slow != NULL, "construct second limiter");
-    tunnel_t *path[] = {prev, up ? node : slow, up ? slow : node, next};
-    startPath(path, ARRAY_SIZE(path), 0, IP_PROTO_TCP, false);
+    tunnel_t *first  = up ? node : slow;
+    tunnel_t *second = up ? slow : node;
+    tunnel_t *relay  = NULL;
+    if (relay_node)
+    {
+        relay = relay_node->createHandle(relay_node);
+        twfRequire(relay != NULL, "construct relay between limiters");
+        tunnel_t *path[] = {prev, first, relay, second, next};
+        startPath(path, ARRAY_SIZE(path), 0, IP_PROTO_TCP, false);
+    }
+    else
+    {
+        tunnel_t *path[] = {prev, first, second, next};
+        startPath(path, ARRAY_SIZE(path), 0, IP_PROTO_TCP, false);
+    }
 
     // Both endpoints are paused. A and B have already entered the line.
     // The consumer needs its read side back before it can accept them.
@@ -504,6 +521,8 @@ static void testSerialLimiters(bool up, bool late)
                    received_length == 2 && memoryEqual(received, "AB", 2),
                "serial limiters did not drain both writes before the next refill");
     releasePath();
+    if (relay)
+        relay->onDestroy(relay, wwLifecycleStartupRollback());
     tunnelDestroy(slow);
     cJSON_Delete(slow_node.node_settings_json);
     memoryFree(slow_node.type);
@@ -1009,15 +1028,28 @@ static void testSharedRateArithmetic(void)
 
 static void testQuiesce(bool up)
 {
-    setup(up, "pause", "per-line");
-    tokens(0);
-    submit(ordinary("retained", 8));
-    speedlimit_tstate_t *settings = tunnelGetState(node);
-    twfRequire(settings->worker_buckets[0].active_lines == state(), "active line absent from owner inventory");
-    speedlimitTunnelWorkerQuiesce(node, 0, NULL);
-    twfRequire(timer() == NULL && pendingBytes() == 8,
-               "quiescence did not detach timer while preserving owner-drain buffers");
-    teardown();
+    for (unsigned blocked = 0; blocked < 2; ++blocked)
+    {
+        twfSetCase(blocked ? "quiesce a waiting writer" : "quiesce a pacing timer");
+        setup(up, "pause", "per-line");
+        if (blocked)
+            pauseConsumer();
+        else
+            tokens(0);
+        submit(ordinary("retained", 8));
+        twfRequire(pendingBytes() == 8 && (blocked ? tunnelRetryPending(node, line, up) : timer() != NULL),
+                   "expected a waiting writer or a pacing wake with retained input");
+        twfBeginWorkerQuiesce(&env.worker);
+        twfRequire(timer() == NULL && ! tunnelRetryPending(node, line, up), "dispatcher left a pacing wake or retry");
+        node->onWorkerQuiesce(node, 0, wwLifecycleProcessShutdown());
+        twfRequire(pendingBytes() == 8, "quiescence lost retained input before drain");
+        twfDrainWorkerDispatch(&env.worker);
+        node->onWorkerStop(node, 0, wwLifecycleProcessShutdown());
+        twfRequire(! lineIsAlive(line) && line->aborting && ! lineInputCost(line, up).charge && ! payloads &&
+                       ! finishes,
+                   "dispatcher drain kept paced input or sent output during shutdown");
+        teardown();
+    }
 }
 
 static void testFinishDrain(bool up, bool receiver_closes)
@@ -1100,11 +1132,16 @@ static void testWorkerPacketStop(void)
     tunnelNextUpstreamPayload(prev, packet, ordinary("queued", 6));
     speedlimit_lstate_t *packet_state = lineGetState(packet, node);
     twfRequire(trafficshaperPending(&packet_state->up) == 1, "packet output was not retained");
-    speedlimitTunnelWorkerQuiesce(node, 0, NULL);
-    speedlimitTunnelWorkerStop(node, 0, NULL);
+    twfBeginWorkerQuiesce(&env.worker);
+    node->onWorkerQuiesce(node, 0, wwLifecycleProcessShutdown());
+    twfDrainWorkerDispatch(&env.worker);
+    node->onWorkerStop(node, 0, wwLifecycleProcessShutdown());
     twfRequireLineStateZeroed(packet, node, "worker stop must release the packet state");
-    twfRequire(lineIsAlive(packet) && finishes == 0 && lineCanStartWork(line, node),
-               "worker stop must preserve the packet and borrowed normal lines");
+    twfRequirePacketHold(packet);
+    twfRequire(lineCanStartWork(line, node) && state()->line == line && ! finishes,
+               "SpeedLimit retired the idle borrowed line before its owner stopped");
+    tunnelCloseFrom(prev, line);
+    twfRequire(! lineIsAlive(line) && line->aborting && ! finishes, "owner stop did not abort the idle line");
     teardown();
 }
 
@@ -1455,8 +1492,14 @@ int main(void)
         testSealedReply(up, true);
         testSealedReply(up, false);
         testSealedReplyAtYield(up);
-        testSerialLimiters(up, false);
-        testSerialLimiters(up, true);
+        testSerialLimiters(up, false, NULL);
+        testSerialLimiters(up, true, NULL);
+#ifdef TEST_PACED_TEMPLATE
+        node_t relay = nodeTemplateGet();
+        testSerialLimiters(up, false, &relay);
+        testSerialLimiters(up, true, &relay);
+        memoryFree(relay.type);
+#endif
         testPausedTimer(up);
         testClose(up, true);
         testClose(up, false);

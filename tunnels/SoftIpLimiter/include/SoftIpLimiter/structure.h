@@ -1,6 +1,5 @@
 #pragma once
 
-#include "NextInitGate/next_init_gate.h"
 #include "wwapi.h"
 
 enum
@@ -104,7 +103,7 @@ typedef struct softiplimiter_lstate_s
     softiplimiter_ip_key_t ip_key;
     bool                   admitted;
     bool                   ip_key_valid;
-    next_init_gate_t       gate;
+    bool                   next_init_submitted;
 } softiplimiter_lstate_t;
 
 enum
@@ -115,7 +114,6 @@ enum
 
 WW_EXPORT void         softiplimiterTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *softiplimiterTunnelCreate(node_t *node);
-WW_EXPORT api_result_t softiplimiterTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void softiplimiterTunnelUpstreamInit(tunnel_t *t, line_t *l);
 input_result_t softiplimiterTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);

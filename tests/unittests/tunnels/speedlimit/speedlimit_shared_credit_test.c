@@ -139,10 +139,9 @@ static void caseConcurrentCredit(bool shared)
         for (size_t i = 0; i < kBytes; ++i)
             twfRequire(sbufGetRawPtr(probe->output)[i] == (uint8_t) ('A' + wid), "wrong worker payload");
         bufferpoolReuseBuffer(env.pools[wid], probe->output);
+        twfRequireLineStateZeroed(probe->line, shaper, "worker retained retired pacing state");
         twfReleaseObservedLine(probe->line);
-        speedlimit_tstate_t *ts = tunnelGetState(shaper);
-        twfRequire(ts->worker_buckets[wid].active_lines == NULL && twfComponentTimers(env.loops[wid]) == 0,
-                   "worker retained a retired line or timer");
+        twfRequire(twfComponentTimers(env.loops[wid]) == 0, "worker retained a pacing timer");
         shaper->onWorkerQuiesce(shaper, wid, wwLifecycleProcessShutdown());
         shaper->onWorkerStop(shaper, wid, wwLifecycleProcessShutdown());
     }

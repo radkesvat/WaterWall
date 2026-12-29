@@ -353,7 +353,10 @@ input_result_t headerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t
         if (tail == NULL)
             return kInputReady;
     }
-    headerserverOpen(t, l, tail);
+    tunnelNextUpstreamInit(t, l);
+    if (tail != NULL)
+        tunnelNextUpstreamPayload(t, l, tail);
+    tunnelMakeTransparent(t, l);
     return kInputReady;
 }
 

@@ -65,10 +65,3 @@ bool headerserverLoadSettings(headerserver_tstate_t *ts, const cJSON *settings)
         return false;
     }
 }
-
-void headerserverOpen(tunnel_t *t, line_t *l, sbuf_t *first)
-{
-    headerserver_lstate_t *ls = lineGetState(l, t);
-    nextinitgateOpen(&ls->gate, t, l, first);
-    tunnelMakeTransparent(t, l);
-}

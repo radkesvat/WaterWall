@@ -337,8 +337,8 @@ arrive after this handoff. Repeated `Est` notifications still pass through.
 
 | Direction | Delayed header modes |
 | --- | --- |
-| upstream `Init` | Initialize local state, but delay `next` init until the configured header is decoded. |
-| upstream payload before header | Buffer until the full configured header is available. |
+| upstream `Init` | Select TCP and defer `Init` to the next node until the header is complete. Only PROXY mode needs private line state. |
+| upstream payload before header | Read the header from the stream as bytes arrive. Forward any remaining payload after `Init`. |
 | upstream payload after header | Forward to `next`. |
 | downstream callbacks before header | No next participant has joined yet. |
 | downstream callbacks after header | Forward to the previous node. |

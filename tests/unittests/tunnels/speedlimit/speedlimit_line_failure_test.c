@@ -21,6 +21,7 @@
 #include "SpeedLimit/interface.h"
 #include "SpeedLimit/structure.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/worker_shutdown.h"
 #include "tunnel_flow_advanced.h"
 #include "wloop_internal.h"
 
@@ -537,8 +538,14 @@ static void casePacketPacingAndFailure(bool upstream)
                    trafficshaperPending(opposite) == 1 && lineIsAlive(line),
                "a refused final packet timer leaked its packet or damaged the other direction");
 
-    speedlimitTunnelWorkerQuiesce(t, 0, wwLifecycleStartupRollback());
-    speedlimitTunnelWorkerStop(t, 0, wwLifecycleStartupRollback());
+    timerInjectionReset(0);
+    twfBeginWorkerQuiesce(&fixture.env.worker);
+    twfRequire(opposite->packet.timer != NULL, "dispatcher canceled the packet pacing timer");
+    t->onWorkerQuiesce(t, 0, wwLifecycleStartupRollback());
+    twfRequire(! opposite->packet.timer && trafficshaperPending(opposite) == 1,
+               "quiescence must cancel the packet timer and preserve the queue for Stop");
+    twfDrainWorkerDispatch(&fixture.env.worker);
+    t->onWorkerStop(t, 0, wwLifecycleStartupRollback());
     twfRequireLineStateZeroed(line, t, "worker stop retained packet pacing state");
     twfRequire(lineIsAlive(line) && twfLineRefCount(line) == 1, "worker stop retired a packet line");
     fixtureTeardown(&fixture);
@@ -563,7 +570,12 @@ static void casePacketFinish(bool upstream)
         tunnelPrevDownstreamFinish(fixture.next, packet);
     twfRequireEqualText(fixture.trace.seq, upstream ? "IeEuUF" : "IeEuUf", "packet callbacks reflected or reordered");
     twfRequireLineStateZeroed(packet, fixture.speedlimit, "packet Finish retained pacing state");
-    twfRequire(lineIsAlive(packet) && twfLineRefCount(packet) == 1, "Finish retired the shared packet line");
+    twfBeginWorkerQuiesce(&fixture.env.worker);
+    fixture.speedlimit->onWorkerQuiesce(fixture.speedlimit, 0, wwLifecycleProcessShutdown());
+    twfDrainWorkerDispatch(&fixture.env.worker);
+    fixture.speedlimit->onWorkerStop(fixture.speedlimit, 0, wwLifecycleProcessShutdown());
+    twfRequireLineStateZeroed(packet, fixture.speedlimit, "shutdown touched a finished packet slot");
+    twfRequire(lineIsAlive(packet) && twfLineRefCount(packet) == 1, "Finish or Stop retired the shared packet line");
     timerInjectionReset(0);
     fixtureTeardown(&fixture);
 }

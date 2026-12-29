@@ -1,6 +1,5 @@
 #pragma once
 
-#include "NextInitGate/next_init_gate.h"
 #include "wwapi.h"
 
 typedef struct preconnectserver_tstate_s
@@ -11,7 +10,6 @@ typedef struct preconnectserver_tstate_s
 
 typedef struct preconnectserver_lstate_s
 {
-    next_init_gate_t         gate;
     tunnel_t                *t;
     line_t                  *l;
     local_idle_item_t       *idle_handle;

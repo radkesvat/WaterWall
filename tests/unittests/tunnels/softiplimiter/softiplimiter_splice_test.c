@@ -180,7 +180,7 @@ static void testIdentity(bool trojan, bool splice, bool fragmented, bool reentry
     const size_t prefix = trojan ? 58 : 17;
     twfRequire(materialized == (splice ? prefix - 4 : 0), "identity inspection read past the bounded prefix");
     softiplimiter_lstate_t *ls = lineGetState(line, node);
-    twfRequire(ls->gate.opened && ls->admitted, "recognized identity was not admitted");
+    twfRequire(ls->next_init_submitted && ls->admitted, "recognized identity was not admitted");
     materialized = 0;
     for (unsigned down = 0; down < 2; ++down)
     {
@@ -204,7 +204,7 @@ static void testPassthrough(bool splice)
     twfRequire(inits == 1 && received_length == 16 && memoryCompare(received, "invalid protocol", 16) == 0,
                "passthrough changed invalid initial wire bytes");
     softiplimiter_lstate_t *ls = lineGetState(line, node);
-    twfRequire(ls->gate.opened && ! ls->admitted, "invalid identity did not select passthrough");
+    twfRequire(ls->next_init_submitted && ! ls->admitted, "invalid identity did not select passthrough");
     for (unsigned down = 0; down < 2; ++down)
     {
         expect_down       = down;

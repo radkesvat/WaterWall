@@ -18,7 +18,7 @@ endif()
 if(TARGET PreConnectServer AND LINUX)
   waterwall_add_native_executable(preconnectserver_deadline_test SUPPORT
     SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/preconnect/preconnectserver_deadline_test.c
-    LIBRARIES PreConnectServer NextInitGate ww)
+    LIBRARIES PreConnectServer ww)
   target_compile_definitions(preconnectserver_deadline_test PRIVATE WW_IDLE_TABLE_TEST_SEAM=1)
   target_link_options(preconnectserver_deadline_test PRIVATE
     "-Wl,--wrap=getHRTimeUs"

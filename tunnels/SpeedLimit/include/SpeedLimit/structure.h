@@ -7,10 +7,9 @@ typedef struct speedlimit_lstate_s speedlimit_lstate_t;
 
 typedef struct speedlimit_bucket_s
 {
-    uint64_t             tokens_units;
-    uint64_t             last_refill_ms;
-    bool                 has_clock;
-    speedlimit_lstate_t *active_lines;
+    uint64_t tokens_units;
+    uint64_t last_refill_ms;
+    bool     has_clock;
 } speedlimit_bucket_t;
 
 typedef struct speedlimit_atomic_bucket_s
@@ -55,8 +54,6 @@ struct speedlimit_lstate_s
     buffer_budget_t        packet_up_budget;
     buffer_budget_t        packet_down_budget;
     speedlimit_bucket_t    line_bucket;
-    speedlimit_lstate_t   *active_prev;
-    speedlimit_lstate_t   *active_next;
 };
 
 enum
@@ -83,8 +80,7 @@ enum speedlimit_work_mode_e
     kSpeedLimitWorkModePause = kDvsSecondOption
 };
 
-WW_EXPORT tunnel_t    *speedlimitTunnelCreate(node_t *node);
-WW_EXPORT api_result_t speedlimitTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *speedlimitTunnelCreate(node_t *node);
 
 void           speedlimitTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void           speedlimitTunnelUpstreamEst(tunnel_t *t, line_t *l);

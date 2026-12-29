@@ -161,7 +161,7 @@ static void setupLine(deadline_fixture_t *f, bool initialize)
     if (! initialize)
         return;
     tunnelNextUpstreamInit(f->prev, f->line);
-    require(lineIsAlive(f->line) && ! lineState()->gate.opened && lineState()->idle_handle != NULL && f->next_init == 0,
+    require(lineIsAlive(f->line) && lineState()->idle_handle != NULL && f->next_init == 0,
             "server did not install its first-payload deadline");
 }
 
@@ -241,8 +241,7 @@ static void testEmptyBeforeFirstByte(void)
     fake_now_us = (deadline - 1U) * 1000U;
     sendEmpty();
     require(lineIsAlive(f.line) && f.next_init == 0 && tunnelConsumerPaused(f.server, f.line, false) &&
-                ! lineState()->gate.opened && lineState()->idle_handle != NULL &&
-                lineState()->idle_handle->expire_at_ms == deadline,
+                lineState()->idle_handle != NULL && lineState()->idle_handle->expire_at_ms == deadline,
             "empty input opened the backend or changed the first-byte deadline");
     sendFirst();
     fake_now_us = 0;
@@ -363,8 +362,8 @@ static void testLateInit(bool have_table)
     }
     require(wloopRequestQuiesce(f.env.loop), "could not request stop before Init");
     tunnelNextUpstreamInit(f.prev, f.line);
-    require(lineIsAlive(f.line) && f.prev_finish == 0 && f.next_init == 0 && ! lineState()->gate.opened &&
-                lineState()->idle_handle != NULL && ! wloopIsQuiescing(f.env.loop),
+    require(lineIsAlive(f.line) && f.prev_finish == 0 && f.next_init == 0 && lineState()->idle_handle != NULL &&
+                ! wloopIsQuiescing(f.env.loop),
             "stop request revoked a waiting Init before the owner quiesced");
     teardown();
 }
