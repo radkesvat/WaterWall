@@ -935,15 +935,21 @@ static void queueWork(kcp_session_t *s, sbuf_t *buffer, bool wire)
         if (wire && s->driving)
             buffer = kcpCompactWireInput(s->config.pool, buffer);
         kcp_work_t event = {.buffer = buffer, .wire = wire};
-        if (! bufferbudgetTryReserve(&s->budget, buffer, &event.reservation))
+        const bool admitted = bufferbudgetTryReserve(&s->budget, buffer, &event.reservation);
+        if (! admitted && wire)
+        {
+            /* Lose this datagram as a full socket buffer would. The peer sends
+             * it again. A paused application must not use up its session. */
+            bufferpoolReuseBuffer(s->config.pool, buffer);
+        }
+        else if (! admitted)
         {
             const buffer_budget_cost_t used   = bufferbudgetGetUsage(&s->budget);
             const buffer_budget_cost_t limits = bufferbudgetGetLimits(&s->budget);
-            LOGW("Kcp%s: closing session: %s input retention admission refused "
+            LOGW("Kcp%s: closing session: nested application input retention admission refused "
                  "(retained_bytes=%zu, incoming_bytes=%zu, byte_limit=%zu, retained_charge_bytes=%zu, "
                  "incoming_charge_bytes=%zu, charge_limit_bytes=%zu)",
                  s->client ? "Client" : "Server",
-                 wire ? "carrier" : "nested application",
                  used.bytes,
                  sbufGetLength(buffer),
                  limits.bytes,
@@ -961,11 +967,18 @@ static void queueWork(kcp_session_t *s, sbuf_t *buffer, bool wire)
     }
 }
 
+static bool applicationQueued(const kcp_session_t *s)
+{
+    c_foreach(item, kcp_work_queue_t, s->work) if (! item.ref->wire) return true;
+    return false;
+}
+
 void kcpSessionSend(kcp_session_t *s, sbuf_t *payload)
 {
     /* An outer call can copy its entire accepted input directly into KCP before
-     * any callback. Only nested work needs the retained-buffer admission budget. */
-    if (! s->driving && ! s->dead && ! s->quiesced && ! s->application_closed && kcp_work_queue_t_is_empty(&s->work))
+     * any callback. Only nested work needs the retained-buffer admission budget.
+     * Datagrams waiting for a paused reader must not hold up its own output. */
+    if (! s->driving && ! s->dead && ! s->quiesced && ! s->application_closed && ! applicationQueued(s))
     {
         kcpSessionRetain(s);
         processApplication(s, payload);

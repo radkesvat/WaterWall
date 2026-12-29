@@ -1467,6 +1467,53 @@ static void caseZeroWindowReopen(bool fec)
             "reopened-window transfer did not complete reliable CLOSE");
     teardown();
 }
+/* The reader takes nothing while the peer keeps sending. A datagram beyond the
+ * retained input allowance is lost like any other. It never ends the session. */
+static void casePausedReaderInputOverflow(bool fec, bool server)
+{
+    testCaseSet("carrier input beyond the allowance of a paused reader is dropped");
+    enum
+    {
+        kDatagramBytes = 1400,
+        kDatagrams     = kKcpInputByteLimit / kDatagramBytes + 64
+    };
+    fixture_t fixture;
+    setup(&fixture, fec, 1000, 1000, 1500);
+    endpoint_t *ep = openApp();
+    established(ep);
+    line_t        *reader = server ? ep->service : ep->app;
+    tunnel_t      *owner  = server ? fixture.service : fixture.source;
+    const unsigned from   = ! server;
+    (server ? tunnelHoldUpstreamInput : tunnelHoldDownstreamInput)(owner, reader);
+    // The first record parks at the gate. The next one waits in KCP.
+    sendBytes(ep, from, 65536);
+    sendBytes(ep, from, 65536);
+    pump(50);
+    kcp_session_t *session = server ? ep->server_session : ep->client_session;
+    buffer_pool_t *pool    = lineGetBufferPool(server ? fixture.carrier : ep->transport);
+    for (unsigned i = 0; i < kDatagrams; ++i)
+    {
+        sbuf_t *datagram = bufferpoolGetBestFit(pool, kDatagramBytes, 0);
+        sbufSetLength(datagram, kDatagramBytes);
+        memoryZero(sbufGetMutablePtr(datagram), kDatagramBytes);
+        kcpSessionInput(session, datagram);
+    }
+    require(ep->received[from] == 0 && lineIsAlive(ep->app) && lineIsAlive(ep->service) &&
+                kcpSessionIsAlive(ep->client_session) && kcpSessionIsAlive(ep->server_session),
+            "carrier input which a paused reader left waiting ended the session");
+    sendBytes(ep, ! from, 4096);
+    require(lineIsAlive(ep->app) && lineIsAlive(ep->service) && kcpSessionIsAlive(ep->client_session) &&
+                kcpSessionIsAlive(ep->server_session),
+            "output of the paused reader ended its session");
+    (server ? tunnelReleaseUpstreamInput : tunnelReleaseDownstreamInput)(owner, reader);
+    pump(2000);
+    require(ep->received[from] == 2U * 65536U && ep->received[! from] == 4096,
+            "a transfer did not complete after the pause");
+    closeApp(ep);
+    pump(200);
+    require(ep->service_finishes == 1, "the transfer did not close after the pause");
+    teardown();
+}
 static void tickSender(void *user)
 {
     kcpSessionTick(user, clock_us / 1000);
@@ -3107,6 +3154,8 @@ int kcpSessionCases(const char *selection)
             caseLargeFlight(fec != 0, false);
             caseLargeFlight(fec != 0, true);
             caseZeroWindowReopen(fec != 0);
+            for (unsigned side = 0; side < 2; ++side)
+                casePausedReaderInputOverflow(fec != 0, side != 0);
             caseKeepaliveTimer(fec != 0);
             caseAckBatchKeepalive(fec != 0, 0);
             caseAckBatchKeepalive(fec != 0, 32);
