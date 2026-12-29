@@ -2527,6 +2527,13 @@ static void casePacketAndStop(twf_worker_env_t *env)
     boundary.packet_owner          = source;
     admission_trace_t      grant   = {0};
     line_t                *parked  = parkBeforeDrain(&grant);
+    startDropCapture(env);
+    line_t *closing = createLine(path[kA]);
+    tunnelNextUpstreamInit(path[kA], closing);
+    tunnelHoldUpstreamInput(path[kC], closing);
+    tunnelNextUpstreamPayload(path[kB], closing, payload(closing, 'x'));
+    closeHere(path[kA], closing);
+    twfRequire(closing->close_item, "a parked close has no deadline to expire");
     wloopInvokeControlCallback(env->loop, registerShutdownDecisions, packet);
     tunnelDispatchQuiesce(&env->worker);
     twfRequire(! tunnelNotifyPending(path[kA], parked, true, kNotifyDelivery) &&
@@ -2549,6 +2556,9 @@ static void casePacketAndStop(twf_worker_env_t *env)
     checkDeath(queued);
     twfRequire(! grant.commits && ! grant.delivered && grant.settlements == 1, "Stop lost a parked delivery");
     checkDeath(parked);
+    twfRequire(! drop_lines, "shutdown reported a close it expired itself");
+    checkDeath(closing);
+    networkloggerDestroy();
     twfRequireEqualText(events.seq, "k", "drain delivered Finish or lost a queued destructor");
     for (unsigned i = 0; i < kCount; ++i)
         checkRetired(path[i], other_line);
@@ -2690,6 +2700,7 @@ int main(void)
     caseDirectDeliveryExit(&env);
     caseDatagramRoute(&env);
     caseLargeBacklog(&env);
+    caseDropReport(&env);
     caseTransparentAndReuse(env.loop);
     caseBranchRoutes(&env);
     casePacketProgressBypass(&env);

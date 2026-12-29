@@ -532,7 +532,7 @@ static void closeExpired(local_idle_item_t *item)
     // Expiry owns the item. During table drain it is already detached.
     line->close_item        = NULL;
     line->close_deadline_ms = 0;
-    dispatchAbort(line);
+    dispatchExpireClose(line);
     lineUnref(line);
 }
 
@@ -545,7 +545,7 @@ bool tunnelDispatchHasTime(line_t *line)
 {
     assert(lineIsOnCurrentWorker(line));
     if (deadlineReached(line))
-        dispatchAbort(line);
+        dispatchExpireClose(line);
     return ! line->aborting;
 }
 
@@ -596,7 +596,7 @@ static bool outputOpen(tunnel_t *self, line_t *line, bool upstream, bool enforce
     if (deadlineReached(line))
     {
         if (enforce_deadline)
-            dispatchAbort(line);
+            dispatchExpireClose(line);
         return false;
     }
     if (! lineTunnelIsAttached(line, self))
