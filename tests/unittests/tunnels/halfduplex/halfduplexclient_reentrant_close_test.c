@@ -937,6 +937,117 @@ static void caseSynchronousSiblingCloseSurvivesReentrantMainFinish(void)
     runtimeTeardown();
 }
 
+static bool   download_was_held;
+static size_t reader_length;
+
+static input_result_t countingReader(tunnel_t *t, line_t *l, input_t *input)
+{
+    discard t;
+    sbuf_t *buf = inputTake(input);
+    reader_length += sbufGetLength(buf);
+    download_was_held |= downloadHeld();
+    lineReuseBuffer(l, buf);
+    return kInputReady;
+}
+
+enum
+{
+    kReplyPiece  = 256 * 1024,
+    kReplyPieces = 8
+};
+
+/* An upload callback bars other lines, so every reply waits for a turn. */
+static input_result_t queueReplies(tunnel_t *t, line_t *l, input_t *input)
+{
+    discard  t;
+    uint8_t *bytes = memoryAllocateZero(kReplyPiece);
+    lineReuseBuffer(l, inputTake(input));
+    // Earlier replies already wait on the application line.
+    for (unsigned i = 0; i < kReplyPieces; ++i)
+        tunnelPrevDownstreamPayload(r.client, r.main, runtimePayload(bytes, kReplyPiece));
+    tunnelPrevDownstreamPayload(r.download_next, r.download, runtimePayload(bytes, kReplyPiece));
+    twfRequire(! downloadHeld() && ! reader_length, "the backlog drained before its worker turn");
+    memoryFree(bytes);
+    return kInputReady;
+}
+
+/* The application's own queue fills while it waits for worker turns. Its gate
+ * stays open, so only the backlog can tell the download line to stop. */
+static void caseReplyBacklogHoldsDownload(void)
+{
+    twfSetCase("HalfDuplexClient holds the download while the application is behind");
+    startEstablishedPair();
+    r.prev->fnPayloadD = countingReader;
+    download_was_held  = false;
+    reader_length      = 0;
+    r.next->fnPayloadU = queueReplies;
+    tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("B", 1));
+    for (unsigned i = 0; i < 4; ++i)
+        runtimeTurn();
+    twfRequire(reader_length == (size_t) (kReplyPieces + 1) * kReplyPiece, "the application lost a reply");
+    twfRequire(download_was_held, "the download never saw the application's backlog");
+    twfRequire(! downloadHeld(), "the drained application left the download held");
+    tunnelCloseFrom(r.download_next, r.download);
+    runtimeTeardown();
+}
+
+static bool             reader_retains;
+static unsigned         progress_calls;
+static TunnelProgressFn client_progress;
+
+static void countProgress(tunnel_t *t, line_t *l)
+{
+    ++progress_calls;
+    client_progress(t, l);
+}
+
+// A record parser or a parked spare keeps drainable bytes in its cursor.
+static input_result_t retainingReader(tunnel_t *t, line_t *l, input_t *input)
+{
+    if (reader_retains)
+        discard inputStream(input);
+    else
+        while (inputHasItem(input))
+            inputDrop(input);
+    tunnelSetInputDrainable(t, l, false, reader_retains);
+    return kInputReady;
+}
+
+/* A cursor counts as backlog although no event is queued. The download has to
+ * wait for room there. Waiting for delivery would run again on every turn. */
+static void caseRetainingReaderHoldsDownload(void)
+{
+    twfSetCase("HalfDuplexClient waits without polling while the application keeps its input");
+    startEstablishedPair();
+    client_progress              = r.client->onProtocolProgress;
+    r.client->onProtocolProgress = countProgress;
+    r.prev->fnPayloadD           = retainingReader;
+    reader_retains               = true;
+    const uint32_t length        = kTunnelPayloadHandoffBytes;
+    uint8_t       *bytes         = memoryAllocateZero(length);
+    for (unsigned i = 0; i < 6 && ! downloadHeld(); ++i)
+    {
+        tunnelPrevDownstreamPayload(r.download_next, r.download, runtimePayload(bytes, length));
+        runtimeTurn();
+    }
+    twfRequire(downloadHeld() && ! lineQueuedPayloadCount(r.main, false),
+               "the download never saw what the application keeps");
+    progress_calls = 0;
+    for (unsigned i = 0; i < 10; ++i)
+        runtimeTurn();
+    twfRequire(! progress_calls, "the client polled an application that keeps its input");
+    // Bytes in flight still cross. The reader takes everything with them.
+    reader_retains = false;
+    tunnelPrevDownstreamPayload(r.download_next, r.download, runtimePayload(bytes, 1));
+    runtimeTurn();
+    runtimeTurn();
+    twfRequire(! downloadHeld() && ! tunnelInputBytes(r.prev, r.main, false),
+               "the drained application left the download held");
+    memoryFree(bytes);
+    tunnelCloseFrom(r.download_next, r.download);
+    runtimeTeardown();
+}
+
 static void caseDelayedPressure(bool stop)
 {
     twfSetCase("HalfDuplexClient last upload waits for feedback across dispatcher yield");
@@ -1173,6 +1284,8 @@ int main(void)
         caseSynchronousSiblingCloseSurvivesReentrantMainFinish();
         caseDelayedPressure(false);
         caseDelayedPressure(true);
+        caseReplyBacklogHoldsDownload();
+        caseRetainingReaderHoldsDownload();
         for (source_close_case_t scenario = kSourceDrain; scenario <= kUploadDrainTimerRefused; ++scenario)
             caseSourceFinishDrainsUpload(scenario);
 #if WW_HAVE_SPLICE
@@ -1184,6 +1297,8 @@ int main(void)
         caseSynchronousSiblingCloseSurvivesReentrantMainFinish();
         caseDelayedPressure(false);
         caseDelayedPressure(true);
+        caseReplyBacklogHoldsDownload();
+        caseRetainingReaderHoldsDownload();
         for (source_close_case_t scenario = kSourceDrain; scenario <= kUploadDrainTimerRefused; ++scenario)
             caseSourceFinishDrainsUpload(scenario);
 #endif

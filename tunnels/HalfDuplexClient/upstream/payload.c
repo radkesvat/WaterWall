@@ -200,7 +200,8 @@ static bool waitingForTransport(halfduplexclient_pair_t *pair)
 void halfduplexclientProgress(tunnel_t *t, line_t *line)
 {
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, line);
-    if (tunnelNotified(t, line, true, kNotifyPressure) || tunnelNotified(t, line, false, kNotifyPressure))
+    if (tunnelNotified(t, line, true, kNotifyPressure) ||
+        tunnelNotified(t, line, false, kNotifyPressure | kNotifyCapacity))
         halfduplexclientBindPair(pair);
     if (tunnelNotified(t, line, true, kNotifyDelivery | kNotifyWritable) && ! tunnelWakePending(&pair->wake))
         resumePump(pair);

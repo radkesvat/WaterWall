@@ -1515,6 +1515,50 @@ static void caseParkedService(void)
     protocolFixtureTeardown(&f);
 }
 
+static size_t service_received;
+
+static input_result_t countServiceBytes(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard t;
+    sbuf_t *buf = inputTake(input);
+    service_received += sbufGetLength(buf);
+    lineReuseBuffer(line, buf);
+    return kInputReady;
+}
+
+/* A service that waits for its worker turn keeps an open gate. Only its
+ * backlog can stop the upload before it fills the service line. */
+static void caseServiceBacklogHoldsUpload(void)
+{
+    twfSetCase("HalfDuplexServer holds the upload while the service is behind");
+    enum
+    {
+        kPiece  = 256 * 1024,
+        kPieces = 2 * kTunnelPayloadHandoffBytes / kPiece
+    };
+    halfduplexserver_protocol_fixture_t f;
+    orderSetup(&f, 0, 0, 0);
+    orderPair(&f, false, false, false);
+    protocolDispatchServiceAndTransport(&f);
+    twfRequire(! orderHeld(), "startup left the upload held");
+    service_received     = 0;
+    f.next->fnPayloadU   = countServiceBytes;
+    uint8_t *const bytes = memoryAllocateZero(kPiece);
+    wloopEnterOperation();
+    for (unsigned i = 0; i < kPieces; ++i)
+        protocolSendBytes(&f, order.upload, bytes, kPiece);
+    twfRequire(orderHeld() && ! service_received &&
+                   lineQueuedCost(f.main_line, true).bytes <= kTunnelPayloadHandoffBytes + kPiece,
+               "the upload filled the line of a service that is behind");
+    wloopLeaveOperation(f.env.loop);
+    for (unsigned i = 0; i < 4; ++i)
+        protocolDispatchPendingTransport(&f);
+    twfRequire(! orderHeld() && service_received == (size_t) kPieces * kPiece,
+               "the drained service lost upload bytes or left the upload held");
+    memoryFree(bytes);
+    protocolFixtureTeardown(&f);
+}
+
 static void caseUploadFinishDrainsPausedService(bool service_closes, bool expired)
 {
     twfSetCase("HalfDuplexServer upload Finish drains its paused service FIFO");
@@ -2081,6 +2125,7 @@ static void runSuite(void)
     caseLastIntroDuringWorkerDrain(true);
     caseEarlyTransportPressure();
     caseParkedService();
+    caseServiceBacklogHoldsUpload();
     caseExpiredPairing(false);
     caseExpiredPairing(true);
     casePairingOrder();

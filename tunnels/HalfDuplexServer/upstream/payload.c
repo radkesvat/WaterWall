@@ -218,7 +218,8 @@ input_result_t halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, inp
     case kHalfDuplexUploadPaired: {
         line_t                    *main    = ls->main_line;
         halfduplexserver_lstate_t *service = lineGetState(main, owner);
-        if (! service->startup_active && ! tunnelConsumerPaused(owner, main, true) && tunnelStreamItemFits(input))
+        if (! service->startup_active && ! tunnelConsumerPaused(owner, main, true) &&
+            ! tunnelPayloadShouldYield(main, true) && tunnelStreamItemFits(input))
         {
             tunnelNextUpstreamPayload(owner, main, inputTake(input));
             break;
