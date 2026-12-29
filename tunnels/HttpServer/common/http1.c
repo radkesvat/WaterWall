@@ -11,10 +11,11 @@ typedef struct httpserver_h1_request_info_s
     char        upgrade_value[256];
     char        http2_settings[512];
     char        sec_websocket_key[128];
-    char        sec_websocket_protocol[256];
     char        origin[512];
+    size_t      websocket_subprotocol_length;
 
     httpserver_h1_framing_t framing;
+
     bool    connection_upgrade;
     bool    connection_http2_settings;
     bool    has_upgrade_header;
@@ -22,7 +23,7 @@ typedef struct httpserver_h1_request_info_s
     bool    upgrade_websocket;
     bool    has_http2_settings;
     bool    has_sec_websocket_key;
-    bool    has_sec_websocket_protocol;
+    bool    websocket_subprotocol_matches;
     bool    has_origin;
     bool    has_sec_websocket_version;
     int     sec_websocket_version;
@@ -273,7 +274,7 @@ bool httpserverAcceptRequestFraming(tunnel_t *t, line_t *l, const char *fields, 
     return false;
 }
 
-static bool parseHttp1RequestHeaders(const char *fields, httpserver_h1_request_info_t *info)
+static bool parseHttp1RequestHeaders(const char *fields, const char *subprotocol, httpserver_h1_request_info_t *info)
 {
     char *tmp  = stringDuplicate(fields + 2);
     char *line = tmp;
@@ -354,8 +355,9 @@ static bool parseHttp1RequestHeaders(const char *fields, httpserver_h1_request_i
             }
             else if (stringAsciiCaseEquals(key, "Sec-WebSocket-Protocol"))
             {
-                info->has_sec_websocket_protocol = true;
-                snprintf(info->sec_websocket_protocol, sizeof(info->sec_websocket_protocol), "%s", value);
+                info->websocket_subprotocol_length += strlen(value);
+                if (! info->websocket_subprotocol_matches)
+                    info->websocket_subprotocol_matches = httpserverOffersWebSocketSubprotocol(value, subprotocol);
             }
             else if (stringAsciiCaseEquals(key, "Origin"))
             {
@@ -461,9 +463,7 @@ static bool validateWebSocketHttp1Request(const httpserver_tstate_t *ts, const h
         return false;
     }
 
-    if (ts->websocket_subprotocol != NULL &&
-        (! info->has_sec_websocket_protocol ||
-         ! stringAsciiCaseContainsToken(info->sec_websocket_protocol, ts->websocket_subprotocol)))
+    if (ts->websocket_subprotocol != NULL && ! info->websocket_subprotocol_matches)
     {
         LOGW("HttpServer: websocket subprotocol mismatch");
         return false;
@@ -549,18 +549,18 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
 
     streamConsume(wire, header_end);
 
+    httpserver_tstate_t         *ts     = tunnelGetState(t);
     httpserver_h1_request_info_t info   = {0};
     const char                  *fields = httpserverParseRequestLine(header_text, &info.method, &info.path);
 
     if (fields == NULL || ! httpserverAcceptRequestFraming(t, l, fields, &info.framing) ||
-        ! parseHttp1RequestHeaders(fields, &info))
+        ! parseHttp1RequestHeaders(fields, ts->websocket_subprotocol, &info))
     {
         memoryFree(header_text);
         LOGE("HttpServer: invalid HTTP/1.1 request headers");
         return false;
     }
 
-    httpserver_tstate_t *ts = tunnelGetState(t);
     if (ts->websocket_enabled)
     {
         if (ts->verbose)
@@ -572,7 +572,7 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
                  httpserverLogTextBytes(info.path),
                  httpserverLogTextBytes(info.host),
                  httpserverLogTextBytes(info.has_origin ? info.origin : NULL),
-                 httpserverLogTextBytes(info.has_sec_websocket_protocol ? info.sec_websocket_protocol : NULL),
+                 info.websocket_subprotocol_length,
                  boolToTrueFalse(info.framing.mode == kHttpServerH1BodyChunked),
                  info.framing.length);
         }

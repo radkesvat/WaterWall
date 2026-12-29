@@ -33,6 +33,17 @@ static void recordHttp2CallbackRegistration(nghttp2_session_callbacks *callbacks
     ++http2_callback_setter_calls;
 }
 
+void __real_nghttp2_session_callbacks_set_on_begin_headers_callback(nghttp2_session_callbacks *,
+                                                                    nghttp2_on_begin_headers_callback);
+void __wrap_nghttp2_session_callbacks_set_on_begin_headers_callback(nghttp2_session_callbacks        *callbacks,
+                                                                    nghttp2_on_begin_headers_callback callback);
+void __wrap_nghttp2_session_callbacks_set_on_begin_headers_callback(nghttp2_session_callbacks        *callbacks,
+                                                                    nghttp2_on_begin_headers_callback callback)
+{
+    recordHttp2CallbackRegistration(callbacks);
+    __real_nghttp2_session_callbacks_set_on_begin_headers_callback(callbacks, callback);
+}
+
 void __real_nghttp2_session_callbacks_set_on_header_callback(nghttp2_session_callbacks *, nghttp2_on_header_callback);
 void __wrap_nghttp2_session_callbacks_set_on_header_callback(nghttp2_session_callbacks *callbacks,
                                                              nghttp2_on_header_callback callback);
@@ -121,8 +132,6 @@ typedef struct httpserver_fixture_s
 {
     twf_worker_env_t env;
     twf_trace_t      trace;
-    master_pool_t   *context_master;
-    generic_pool_t  *contexts;
     tunnel_t        *prev;
     tunnel_t        *http;
     tunnel_t        *next;
@@ -205,9 +214,6 @@ static void fixtureSetupPath(httpserver_fixture_t *fixture, bool delayed)
     timer_add_calls        = 0;
     refuse_timer_add       = false;
     twfWorkerEnvSetup(&fixture->env, kTestLargeBufferSize, 0);
-    fixture->context_master = masterpoolCreateWithCapacity(8);
-    fixture->contexts = genericpoolCreateWithDefaultAllocatorAndCapacity(fixture->context_master, sizeof(context_t), 8);
-    GSTATE.shortcut_context_pools = &fixture->contexts;
 
     fixture->prev = twfCreatePrevTunnel(&fixture->trace);
     fixture->http = tunnelCreate(NULL, sizeof(httpserver_tstate_t), sizeof(httpserver_lstate_t));
@@ -298,10 +304,6 @@ static void fixtureTeardown(httpserver_fixture_t *fixture)
     tunnelDestroy(fixture->prev);
     tunnelDestroy(fixture->http);
     tunnelDestroy(fixture->next);
-    GSTATE.shortcut_context_pools = NULL;
-    genericpoolDestroy(fixture->contexts);
-    masterpoolMakeEmpty(fixture->context_master);
-    masterpoolDestroy(fixture->context_master);
     twfWorkerEnvTeardown(&fixture->env);
 }
 
@@ -1064,12 +1066,13 @@ static void fixtureSendPeerOutput(httpserver_fixture_t *fixture)
     }
 }
 
-static void fixtureStartWebSocketHttp2(httpserver_fixture_t *fixture, uint32_t window)
+static void fixtureStartWebSocketHttp2(httpserver_fixture_t *fixture, uint32_t window, char *subprotocol)
 {
     fixtureSetup(fixture);
     httpserver_tstate_t *ts = tunnelGetState(fixture->http);
     ts->websocket_enabled   = true;
     ts->expected_path       = (char *) "/";
+    ts->websocket_subprotocol = subprotocol;
     forced_send_chunk_size = kTestLargeBufferSize;
     fixtureCreatePeer(fixture, window);
     uint8_t startup[256];
@@ -1087,7 +1090,7 @@ static void fixtureStartWebSocketHttp2(httpserver_fixture_t *fixture, uint32_t w
     fixture->trace.capture_len = 0;
 }
 
-static void fixtureSendConnect(httpserver_fixture_t *fixture)
+static void fixtureSendConnect(httpserver_fixture_t *fixture, int32_t stream_id, const char *offer)
 {
     const nghttp2_nv headers[] = {
         {(uint8_t *) ":method", (uint8_t *) "CONNECT", 7, 7, NGHTTP2_NV_FLAG_NONE},
@@ -1096,19 +1099,57 @@ static void fixtureSendConnect(httpserver_fixture_t *fixture)
         {(uint8_t *) ":authority", (uint8_t *) "unit.test", 10, 9, NGHTTP2_NV_FLAG_NONE},
         {(uint8_t *) ":protocol", (uint8_t *) "websocket", 9, 9, NGHTTP2_NV_FLAG_NONE},
         {(uint8_t *) "sec-websocket-version", (uint8_t *) "13", 21, 2, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *) "sec-websocket-protocol", (uint8_t *) offer, 22, offer ? strlen(offer) : 0, NGHTTP2_NV_FLAG_NONE},
     };
-    twfRequire(nghttp2_submit_headers(
-                   fixture->peer, NGHTTP2_FLAG_END_HEADERS, -1, NULL, headers, ARRAY_SIZE(headers), NULL) == 1,
+    const size_t count = offer ? ARRAY_SIZE(headers) : ARRAY_SIZE(headers) - 1;
+    twfRequire(nghttp2_submit_headers(fixture->peer, NGHTTP2_FLAG_END_HEADERS, -1, NULL, headers, count, NULL) ==
+                   stream_id,
                "peer CONNECT failed");
     fixtureSendPeerOutput(fixture);
+}
+
+static void caseWebSocketOfferAfterReset(const char *offer, bool match)
+{
+    twfSetCase(match ? "HttpServer accepts a matching WebSocket offer after an HTTP/2 reset"
+                     : "HttpServer rejects a mismatched WebSocket offer after an HTTP/2 reset");
+    httpserver_fixture_t fixture;
+    char                 expected[] = "chat";
+    fixtureStartWebSocketHttp2(&fixture, 65535, expected);
+
+    // The peer omits :path. nghttp2 reports the fields before rejecting
+    // the incomplete request, then keeps this connection available.
+    const nghttp2_nv incomplete[] = {
+        {(uint8_t *) ":method", (uint8_t *) "GET", 7, 3, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *) ":scheme", (uint8_t *) "http", 7, 4, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *) ":authority", (uint8_t *) "unit.test", 10, 9, NGHTTP2_NV_FLAG_NONE},
+        {(uint8_t *) "sec-websocket-protocol", (uint8_t *) expected, 22, strlen(expected), NGHTTP2_NV_FLAG_NONE},
+    };
+    uint8_t reset[128];
+    fixture.trace.capture          = reset;
+    fixture.trace.capture_capacity = sizeof(reset);
+    twfRequire(nghttp2_submit_request2(fixture.peer, NULL, incomplete, ARRAY_SIZE(incomplete), NULL, NULL) == 1,
+               "peer request submission failed");
+    fixtureSendPeerOutput(&fixture);
+    twfRequire(lineIsAlive(fixture.line) && ! fixture.trace.next_init && fixture.trace.capture_len &&
+                   nghttp2_session_mem_recv2(fixture.peer, reset, fixture.trace.capture_len) ==
+                       (nghttp2_ssize) fixture.trace.capture_len &&
+                   nghttp2_session_get_stream_remote_close(fixture.peer, 1) == -1,
+               "the incomplete request did not reset its stream");
+    fixture.trace.capture     = NULL;
+    fixture.trace.capture_len = 0;
+    fixtureSendConnect(&fixture, 3, offer);
+    httpTestSettle(fixture.env.loop);
+    twfRequire(fixture.trace.next_init == (unsigned) match && lineIsAlive(fixture.line) == match,
+               "a rejected stream changed WebSocket negotiation on a new stream");
+    fixtureTeardown(&fixture);
 }
 
 static void caseWebSocketPeerClose(uint32_t window, bool expire)
 {
     twfSetCase("HttpServer echoes WebSocket Close under HTTP/2 credit before finishing the wire");
     httpserver_fixture_t fixture;
-    fixtureStartWebSocketHttp2(&fixture, window);
-    fixtureSendConnect(&fixture);
+    fixtureStartWebSocketHttp2(&fixture, window, NULL);
+    fixtureSendConnect(&fixture, 1, NULL);
     httpserver_lstate_t *ls = lineGetState(fixture.line, fixture.http);
     twfRequire(ls->websocket_active && ls->h2_response_headers_sent, "CONNECT did not open a WebSocket");
     uint8_t captured[128];
@@ -1163,8 +1204,8 @@ static void caseWebSocketPeerCloseDuringData(void)
 {
     twfSetCase("HttpServer completes an active HTTP/2 span before a nested WebSocket Close");
     httpserver_fixture_t fixture;
-    fixtureStartWebSocketHttp2(&fixture, 65535);
-    fixtureSendConnect(&fixture);
+    fixtureStartWebSocketHttp2(&fixture, 65535, NULL);
+    fixtureSendConnect(&fixture, 1, NULL);
     uint8_t captured[128];
     fixture.trace.capture          = captured;
     fixture.trace.capture_capacity = sizeof(captured);
@@ -1190,14 +1231,14 @@ static void caseServiceFinishesDuringConnect(bool parked, bool expire)
 {
     twfSetCase("Extended CONNECT opens service once and preserves its greeting through credit and Finish");
     httpserver_fixture_t fixture;
-    fixtureStartWebSocketHttp2(&fixture, 0);
+    fixtureStartWebSocketHttp2(&fixture, 0, NULL);
     uint8_t captured[256];
     fixture.trace.capture          = captured;
     fixture.trace.capture_capacity = sizeof(captured);
     fixture.next->fnInitU          = greetDuringInit;
     if (parked)
         tunnelHoldPressure(fixture.prev, fixture.line, false);
-    fixtureSendConnect(&fixture);
+    fixtureSendConnect(&fixture, 1, NULL);
     httpTestSettle(fixture.env.loop);
     twfRequire(fixture.trace.next_init == 1 && fixture.line->close_item &&
                    ! lineCanStartWork(fixture.line, fixture.next),
@@ -1572,7 +1613,7 @@ static void caseHttp2CallbacksInitializedAtConstruction(const char *version)
                        (custom_limit ? 2U : 16U) * 1024 * 1024,
                        "server construction chose the wrong HTTP/2 DATA limit");
     twfRequireEqualU32(http2_callback_setter_calls - before,
-                       5,
+                       6,
                        "server construction did not register every HTTP/2 callback exactly once");
 
     httpserverTunnelDestroy(http, wwLifecycleStartupRollback());
@@ -1665,6 +1706,9 @@ int main(void)
     caseHttp2CallbacksInitializedAtConstruction("2");
     caseHttp2CallbacksInitializedAtConstruction("both");
     caseHttp2UpgradeKeepsCallbacksImmutable();
+    caseWebSocketOfferAfterReset("chat", true);
+    caseWebSocketOfferAfterReset("other", false);
+    caseWebSocketOfferAfterReset("Chat", false);
     caseWebSocketPeerClose(0, false);
     caseWebSocketPeerClose(1, false);
     caseWebSocketPeerClose(4, false);

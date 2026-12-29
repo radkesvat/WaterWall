@@ -126,15 +126,14 @@ httpclient_upload_result_t httpclientTransportFlushPendingUp(tunnel_t *t, line_t
     assert(httpclientUsesHttp2(ts));
     /* A yielded opening receive can still find a peer Close, even if the
      * upload queue is empty. It retries after the last accepted slice. */
-    if (ls->pending_up_draining || ls->h2_stream_id <= 0 || (ts->websocket_enabled && ! ls->websocket_active))
+    if (ls->opening_receive_pending || ls->h2_stream_id <= 0 || (ts->websocket_enabled && ! ls->websocket_active))
         return kHttpClientUploadWaiting;
     if (ls->websocket_close_received)
         return kHttpClientUploadDrained; // Peer Close already discarded the startup queue.
 
-    /* Only a detached carrier has its own startup queue. A direct
-     * upload retains each original item in WW, including empty frames. */
-    input_t *input          = ls->line_role == kHttpClientLineDirect ? tunnelInput(t, l, true) : NULL;
-    ls->pending_up_draining = true;
+    /* A direct upload retains each item in WW. Only a separate carrier
+     * has a startup queue. Dispatch serializes both through this pass. */
+    input_t *input = ls->line_role == kHttpClientLineDirect ? tunnelInput(t, l, true) : NULL;
     while (input ? inputHasItem(input) : bufferqueueGetEntryCount(&ls->pending_up) != 0)
     {
         sbuf_t *buf = input ? inputTake(input) : bufferqueuePopFront(&ls->pending_up);
@@ -142,7 +141,6 @@ httpclient_upload_result_t httpclientTransportFlushPendingUp(tunnel_t *t, line_t
                                   : ! httpclientTransportSendHttp2DataFrame(t, l, ls, buf, false))
             return kHttpClientUploadFailed;
     }
-    ls->pending_up_draining = false;
     if (input)
         tunnelSetInputDrainable(t, l, true, false);
     return kHttpClientUploadDrained;

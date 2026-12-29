@@ -45,8 +45,6 @@ typedef struct fixture_s
     tunnel_t        *prev, *http, *next;
     line_t          *line, *carrier;
     tunnel_chain_t  *chain;
-    master_pool_t   *context_master;
-    generic_pool_t  *contexts;
     uint8_t          wire[kWireCapacity];
     uint32_t         lengths[kMaxWrites];
     size_t           wire_length, writes, peer_offset;
@@ -119,7 +117,7 @@ static void captureInit(tunnel_t *next, line_t *line)
     if (line != active->line)
     {
         const httpclient_lstate_t *app = lineGetState(active->line, active->http);
-        twfRequire(! app->receive.wire && ! app->pending_up.budget && ! app->events_down.q.cbuf,
+        twfRequire(! app->receive.wire && ! app->pending_up.budget && ! app->receive.h2_chunks.q.cbuf,
                    "stay-alive application allocated a second set of HTTP queues");
         routing_context_t *routing = lineGetRoutingContext(line);
         twfRequire(routing->src_ctx.port == 12345 && routing->dest_ctx.port == 23456 &&
@@ -291,10 +289,7 @@ static void setupFixture(fixture_t *f, const char *json)
     timer_add_calls               = 0;
     request_stop_before_timer_add = refuse_timer_add = false;
     twfWorkerEnvSetup(&f->env, 65536, 96);
-    f->context_master = masterpoolCreateWithCapacity(8);
-    f->contexts       = genericpoolCreateWithDefaultAllocatorAndCapacity(f->context_master, sizeof(context_t), 8);
-    GSTATE.shortcut_context_pools = &f->contexts;
-    f->settings                   = cJSON_Parse(json);
+    f->settings = cJSON_Parse(json);
     twfRequire(f->settings != NULL, "invalid fixture settings");
     f->node = (node_t) {.name = node_name, .type = node_type, .node_settings_json = f->settings};
     f->prev = twfCreatePrevTunnel(&f->trace);
@@ -365,10 +360,6 @@ static void teardown(fixture_t *f)
     tunnelDestroy(f->prev);
     tunnelDestroy(f->next);
     cJSON_Delete(f->settings);
-    GSTATE.shortcut_context_pools = NULL;
-    genericpoolDestroy(f->contexts);
-    masterpoolMakeEmpty(f->context_master);
-    masterpoolDestroy(f->context_master);
     twfWorkerEnvTeardown(&f->env);
     active = NULL;
 }
@@ -737,8 +728,9 @@ static void casePendingWebSocketReplay(bool finish)
                            "nested WebSocket input overtook older readiness data");
             offset += f.lengths[i];
         }
-        twfRequire(! ls->pending_up_draining && bufferqueueGetEntryCount(&ls->pending_up) == 0,
-                   "completed replay kept its draining guard or backlog");
+        twfRequire(! tunnelReceiverPayloadPending(f.http, f.line, true) && ! tunnelInputHasItem(f.http, f.line, true) &&
+                       ! bufferqueueGetEntryCount(&ls->pending_up),
+                   "completed HTTP/1 replay kept a backlog");
         bufferbudgetAssertEmpty(&ls->pending_up_budget);
     }
     teardown(&f);
@@ -2036,6 +2028,49 @@ static void caseHttp1WebSocketOpeningEnd(unsigned messages, bool peer_close, boo
     teardown(&f);
 }
 
+static void caseWebSocketUploadDuringOpening(bool carrier)
+{
+    twfSetCase(carrier ? "A retained carrier holds uploads during a yielded CONNECT response"
+                       : "A direct client holds uploads during a yielded CONNECT response");
+    fixture_t f;
+    setup(&f,
+          carrier ? "{\"host\":\"unit.test\",\"http-version\":2,\"websocket\":true,\"stay-alive\":true}"
+                  : "{\"host\":\"unit.test\",\"http-version\":2,\"websocket\":true}");
+    enableWebSocketConnect(&f);
+    resetWire(&f);
+    /* Empty messages spend the decoder's event allowance without queuing
+     * a delivery on the application. One body remains in the same read. */
+    enum
+    {
+        kEmptyMessages = kTunnelPayloadHandoffBytes / kHttpReceiveSliceBytes
+    };
+    uint8_t response[10 + HTTP2_FRAME_HDLEN + 2 * kEmptyMessages + 3];
+    size_t  off = webSocketOpeningSlice(&f, response, sizeof(response), true, 0);
+    for (unsigned i = 0; i < kEmptyMessages; ++i)
+    {
+        response[off++] = 0x82;
+        response[off++] = 0;
+    }
+    response[off++] = 0x82;
+    response[off++] = 1;
+    response[off++] = 'x';
+
+    wloopEnterOperation();
+    feedWire(&f, response, (uint32_t) off);
+    const httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
+    twfRequire(ls->websocket_active && ls->receive.held && ! f.trace.prev_payload, "CONNECT did not yield");
+    tunnelNextUpstreamPayload(f.prev, f.line, textPayload(&f, "Q"));
+    twfRequire(! f.writes && ! h2DataPendingBytes(&ls->h2_data) &&
+                   (carrier ? bufferqueueGetLength(&ls->pending_up) : tunnelInputBytes(f.http, f.line, true)) == 1,
+               "upload entered the DATA provider before the opening receive completed");
+    wloopLeaveOperation(f.env.loop);
+    httpTestSettle(f.env.loop);
+    twfRequire(f.trace.prev_payload == 1 && f.writes == 1 && f.wire_length == HTTP2_FRAME_HDLEN + 7 &&
+                   f.wire[3] == NGHTTP2_DATA && f.wire[9] == 0x82 && (f.wire[11] ^ f.wire[15]) == 'Q',
+               "resumed CONNECT did not release its upload exactly once");
+    teardown(&f);
+}
+
 static void caseWebSocketFinishDuringOpening(unsigned messages, bool peer_close)
 {
     twfSetCase(peer_close ? "Application Finish during CONNECT preserves the peer Close status"
@@ -2729,6 +2764,8 @@ int main(void)
         caseWebSocketFinishDuringOpening(messages, false);
         caseWebSocketFinishDuringOpening(messages, true);
     }
+    caseWebSocketUploadDuringOpening(false);
+    caseWebSocketUploadDuringOpening(true);
     caseWebSocketUploadReplayRefused();
     caseWebSocketUploadCompaction();
     caseWebSocketExtensionsRejected();

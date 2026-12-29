@@ -172,6 +172,30 @@ static void caseHeaderBoundary(void)
     httpTestClose(&wire);
 }
 
+static void caseHttp2DataRefusal(void)
+{
+    testCaseSet("HTTP/2 DATA refusal recycles the refused chunk and leaves the batch for cleanup");
+    http_test_wire_t wire    = httpTestOpen();
+    http_receive_t   receive = {.wire = wire.line};
+    bufferqueueInitEmpty(&receive.h2_chunks);
+    /* Inject refusal on the second chunk. The production FIFO is bounded
+     * by one nghttp2 feed and has no separate byte budget. */
+    buffer_budget_t budget;
+    bufferbudgetInit(&budget, (buffer_budget_cost_t) {.bytes = 1, .charge = SIZE_MAX});
+    bufferqueueAttachBudget(&receive.h2_chunks, &budget);
+    const uint8_t bytes[] = {7, 9};
+    require(httpReceiveHttp2Data(&receive, false, bytes, 1) == 0, "HTTP/2 rejected the first DATA chunk");
+    const size_t before = recycled;
+    require(httpReceiveHttp2Data(&receive, false, bytes + 1, 1) == NGHTTP2_ERR_CALLBACK_FAILURE &&
+                recycled == before + 1 && bufferqueueGetEntryCount(&receive.h2_chunks) == 1 &&
+                sbufGetRawPtr(bufferqueueFront(&receive.h2_chunks))[0] == bytes[0],
+            "HTTP/2 lost the admitted DATA chunk or leaked the refused one");
+    httpReceiveDestroy(&receive, wire.pool);
+    require(recycled == before + 2, "HTTP/2 retained a pending DATA chunk after cleanup");
+    bufferbudgetAssertEmpty(&budget);
+    httpTestClose(&wire);
+}
+
 static void caseDecodedBatch(buffer_pool_t *pool)
 {
     testCaseSet("HTTP/2 WebSocket decoded storage enforces its exact batch ceiling");
@@ -233,6 +257,7 @@ int main(void)
     caseReceiveCursor(http_test.pool);
     caseSettle(http_test.pool);
     caseHeaderBoundary();
+    caseHttp2DataRefusal();
     caseDecodedBatch(http_test.pool);
     httpTestTeardown();
     puts("http_receive_test: all checks passed");

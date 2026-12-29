@@ -26,6 +26,7 @@ void httpReceiveWebSocketClear(http_receive_t *receive, buffer_pool_t *pool)
 void httpReceiveDestroy(http_receive_t *receive, buffer_pool_t *pool)
 {
     httpReceiveUnlink(receive);
+    bufferqueueDestroy(&receive->h2_chunks);
     httpReceiveWebSocketClear(receive, pool);
 }
 
@@ -45,6 +46,22 @@ bool httpReceiveWebSocketPush(http_receive_t *receive, buffer_pool_t *pool, cons
     }
     sbufAppendBytesInPlace(receive->decoded, data, length);
     return true;
+}
+
+/* nghttp2 lends DATA until callback return. Preserve each ordinary chunk
+ * for handoff after the feed, when the wire cursor has advanced. */
+int httpReceiveHttp2Data(http_receive_t *receive, bool websocket, const uint8_t *data, size_t length)
+{
+    buffer_pool_t *pool = lineGetBufferPool(receive->wire);
+    if (websocket)
+        return httpReceiveWebSocketPush(receive, pool, data, length) ? 0 : NGHTTP2_ERR_CALLBACK_FAILURE;
+
+    sbuf_t *buf = httpDataBuffer(pool, length);
+    sbufAppendBytesInPlace(buf, data, length);
+    if (bufferqueueTryPushBack(&receive->h2_chunks, &buf))
+        return 0;
+    bufferpoolReuseBuffer(pool, buf);
+    return NGHTTP2_ERR_CALLBACK_FAILURE;
 }
 
 /* nghttp2 owns frame validation. Track only the wire boundary for EOF,

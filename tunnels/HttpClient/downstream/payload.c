@@ -85,10 +85,10 @@ input_result_t httpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t
     if (! streamAvailable(wire))
         return kInputReady;
     /* A peer Close can follow the handshake in the same delivery. */
-    assert(! ls->receive.draining && ! ls->pending_up_draining);
+    assert(! ls->receive.draining && ! ls->opening_receive_pending);
     ls->receive.draining          = true;
     const httpclient_tstate_t *ts = tunnelGetState(t);
-    ls->pending_up_draining       = httpclientUsesHttp2(ts) && ts->websocket_enabled && ! ls->websocket_active;
+    ls->opening_receive_pending   = httpclientUsesHttp2(ts) && ts->websocket_enabled && ! ls->websocket_active;
     drainReceive(ls);
     return kInputReady;
 }
@@ -134,9 +134,9 @@ static void drainReceive(httpclient_lstate_t *ls)
     httpReceiveDone(&ls->receive, t, l, false);
     if (ls->split_role == kHttpClientSplitRoleNone)
         httpclientUpdateRead(ls);
-    if (ls->pending_up_draining)
+    if (ls->opening_receive_pending)
     {
-        ls->pending_up_draining = false;
+        ls->opening_receive_pending = false;
         if (httpclientTransportFlushPendingUp(t, l, ls) == kHttpClientUploadFailed)
         {
             httpclientTransportCloseBothDirections(t, l, ls);

@@ -4,6 +4,7 @@
 #include "http_base64.h"
 #include "loggers/network_logger.h"
 
+static int httpserverOnBeginHeadersCallback(nghttp2_session *session, const nghttp2_frame *frame, void *userdata);
 static int httpserverOnHeaderCallback(nghttp2_session *session, const nghttp2_frame *frame, const uint8_t *name,
                                       size_t namelen, const uint8_t *value, size_t valuelen, uint8_t flags,
                                       void *userdata);
@@ -104,6 +105,7 @@ static h2_data_result_t httpserverSubmitNextHttp2Data(httpserver_lstate_t *ls)
 void httpserverTransportInitializeHttp2Callbacks(nghttp2_session_callbacks *callbacks)
 {
     assert(callbacks != NULL);
+    nghttp2_session_callbacks_set_on_begin_headers_callback(callbacks, httpserverOnBeginHeadersCallback);
     nghttp2_session_callbacks_set_on_header_callback(callbacks, httpserverOnHeaderCallback);
     nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, httpserverOnDataChunkRecvCallback);
     nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, httpserverOnFrameRecvCallback);
@@ -181,9 +183,7 @@ static bool validateWebSocketHttp2Request(const httpserver_tstate_t *ts, const h
         return false;
     }
 
-    if (ts->websocket_subprotocol != NULL &&
-        (! ls->websocket_h2_subprotocol_seen ||
-         ! stringAsciiCaseContainsToken(ls->websocket_h2_subprotocol, ts->websocket_subprotocol)))
+    if (ts->websocket_subprotocol != NULL && ! ls->websocket_h2_subprotocol_matches)
     {
         return false;
     }
@@ -223,6 +223,30 @@ static bool validateHttp2Request(const httpserver_tstate_t *ts, const httpserver
     }
 
     return true;
+}
+
+static int httpserverOnBeginHeadersCallback(nghttp2_session *session, const nghttp2_frame *frame, void *userdata)
+{
+    discard              session;
+    httpserver_lstate_t *ls = userdata;
+    if (ls == NULL || ls->h2_stream_id != 0 || frame->hd.type != NGHTTP2_HEADERS ||
+        frame->headers.cat != NGHTTP2_HCAT_REQUEST)
+    {
+        return 0;
+    }
+
+    /* nghttp2 may report fields and then reject the request before
+     * on_frame_recv. Each candidate must start with its own observations. */
+    ls->h2_path_length                   = 0;
+    ls->h2_path_matches                  = false;
+    ls->websocket_h2_method_seen         = false;
+    ls->websocket_h2_protocol_seen       = false;
+    ls->websocket_h2_authority_seen      = false;
+    ls->websocket_h2_version_seen        = false;
+    ls->websocket_h2_origin_seen         = false;
+    ls->websocket_h2_subprotocol_matches = false;
+    ls->websocket_h2_subprotocol_length  = 0;
+    return 0;
 }
 
 static int httpserverOnHeaderCallback(nghttp2_session *session, const nghttp2_frame *frame, const uint8_t *name,
@@ -300,10 +324,12 @@ static int httpserverOnHeaderCallback(nghttp2_session *session, const nghttp2_fr
     }
     else if (namelen == 22 && memoryCompare(name, "sec-websocket-protocol", 22) == 0)
     {
-        size_t copy_len = min(valuelen, sizeof(ls->websocket_h2_subprotocol) - 1U);
-        memoryCopy(ls->websocket_h2_subprotocol, value, copy_len);
-        ls->websocket_h2_subprotocol[copy_len] = '\0';
-        ls->websocket_h2_subprotocol_seen      = true;
+        /* nghttp2 supplies a validated, NUL-terminated value for this callback. */
+        const httpserver_tstate_t *ts = tunnelGetState(ls->tunnel);
+        ls->websocket_h2_subprotocol_length += valuelen;
+        if (! ls->websocket_h2_subprotocol_matches)
+            ls->websocket_h2_subprotocol_matches =
+                httpserverOffersWebSocketSubprotocol((const char *) value, ts->websocket_subprotocol);
     }
     else if (namelen == 6 && memoryCompare(name, "origin", 6) == 0)
     {
@@ -340,15 +366,7 @@ static int httpserverOnDataChunkRecvCallback(nghttp2_session *session, uint8_t f
         LOGD("HttpServer: received HTTP/2 DATA stream_id=%d payload_len=%zu flags=0x%02x", stream_id, len, flags);
     }
 
-    /* The library lends DATA only inside this callback. Drain the decoded
-     * batch outside nghttp2 before feeding any more wire bytes. */
-    buffer_pool_t *pool = lineGetBufferPool(ls->line);
-    if (ts->websocket_enabled)
-        return httpReceiveWebSocketPush(&ls->receive, pool, data, len) ? 0 : NGHTTP2_ERR_CALLBACK_FAILURE;
-    sbuf_t *buf = httpDataBuffer(pool, len);
-    sbufAppendBytesInPlace(buf, data, len);
-    contextqueuePush(&ls->events_up, contextCreatePayload(ls->line, buf));
-    return 0;
+    return httpReceiveHttp2Data(&ls->receive, ts->websocket_enabled, data, len);
 }
 
 static int httpserverOnFrameRecvCallback(nghttp2_session *session, const nghttp2_frame *frame, void *userdata)
@@ -396,11 +414,11 @@ static int httpserverOnFrameRecvCallback(nghttp2_session *session, const nghttp2
             if (ls->websocket_active && ts->verbose)
             {
                 LOGD("HttpServer: websocket HTTP/2 handshake accepted stream_id=%d authority_bytes=%zu path_bytes=%zu "
-                     "protocol_bytes=%zu",
+                     "subprotocol_bytes=%zu",
                      ls->h2_stream_id,
                      httpserverLogTextBytes(ls->websocket_h2_authority),
                      ls->h2_path_length,
-                     httpserverLogTextBytes(ls->websocket_h2_subprotocol_seen ? ls->websocket_h2_subprotocol : NULL));
+                     ls->websocket_h2_subprotocol_length);
             }
         }
         else if (! validateHttp2Request(ts, ls))
@@ -617,25 +635,16 @@ bool httpserverTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpserver_ls
     return httpserverSendNghttp2Outbound(t, l, ls);
 }
 
-static bool drainUpEvents(tunnel_t *t, httpserver_lstate_t *ls)
+static void drainRequestData(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
-    while (contextqueueLen(&ls->events_up) > 0)
+    sbuf_t *payload;
+    while ((payload = bufferqueuePopFront(&ls->receive.h2_chunks)) != NULL)
     {
-        context_t *ctx = contextqueuePop(&ls->events_up);
-
         if (ls->next_finished)
-        {
-            contextDestroy(ctx);
-            continue;
-        }
-
-        contextApplyOnNextTunnelU(ctx, t);
-        contextDestroy(ctx);
-        if (! httpserverLinestateIsActive(ls))
-            return false;
+            lineReuseBuffer(l, payload);
+        else
+            tunnelNextUpstreamPayload(t, l, payload);
     }
-
-    return true;
 }
 
 static bool httpserverTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
@@ -667,7 +676,7 @@ static bool httpserverTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpse
                  httpserverLogTextBytes(ls->websocket_h2_authority_seen ? ls->websocket_h2_authority : NULL),
                  httpserverLogTextBytes(ls->websocket_h2_version_seen ? ls->websocket_h2_version : NULL),
                  httpserverLogTextBytes(ls->websocket_h2_origin_seen ? ls->websocket_h2_origin : NULL),
-                 httpserverLogTextBytes(ls->websocket_h2_subprotocol_seen ? ls->websocket_h2_subprotocol : NULL));
+                 ls->websocket_h2_subprotocol_length);
             return false;
         }
 
@@ -687,9 +696,11 @@ static bool httpserverTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpse
             }
         }
     }
-    else if (ls->h2_stream_id > 0 && (! httpserverServiceStart(t, l) || ! drainUpEvents(t, ls)))
+    else if (ls->h2_stream_id > 0)
     {
-        return false;
+        if (! httpserverServiceStart(t, l))
+            return false;
+        drainRequestData(t, l, ls);
     }
 
     return true;

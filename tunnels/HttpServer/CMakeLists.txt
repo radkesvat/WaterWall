@@ -2,7 +2,6 @@ add_library(HttpServer STATIC
                     instance/create.c
                     instance/settings.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     common/helpers.c
                     common/http_base64.c

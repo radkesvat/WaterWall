@@ -144,7 +144,6 @@ typedef struct httpclient_lstate_s
     http_receive_t  receive;
     buffer_queue_t  pending_up; // Only the independent stay-alive carrier accepts early transfers.
     buffer_budget_t pending_up_budget;
-    context_queue_t events_down;
     h2_data_queue_t h2_data;
     h2_output_t     h2_output;
 
@@ -194,7 +193,7 @@ typedef struct httpclient_lstate_s
     bool websocket_h2_protocol_matches : 1;
     bool websocket_h2_extensions_seen : 1;
     bool h2_request_headers_sent : 1;
-    bool pending_up_draining : 1;
+    bool opening_receive_pending : 1; // Finish the h2c or extended CONNECT delivery before releasing uploads.
 } httpclient_lstate_t;
 
 enum
@@ -220,7 +219,6 @@ bool httpclientParseSettings(httpclient_tstate_t *ts, const cJSON *settings);
 
 WW_EXPORT void         httpclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *httpclientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t httpclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void httpclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void httpclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);

@@ -5,10 +5,10 @@ void httpclientLinestateInitialize(httpclient_lstate_t *ls, tunnel_t *t, line_t 
     *ls = (httpclient_lstate_t) {.tunnel        = t,
                                  .line          = l,
                                  .receive       = {.wire = l, .owner = t},
-                                 .events_down   = contextqueueCreate(),
                                  .runtime_proto = kHttpClientRuntimeUnknown,
                                  .h1_body_mode  = kHttpClientH1BodyNone,
                                  .split_role    = kHttpClientSplitRoleNone};
+    bufferqueueInitEmpty(&ls->receive.h2_chunks);
     bufferqueueInitEmpty(&ls->pending_up);
     const httpclient_tstate_t *ts = tunnelGetState(t);
     h2DataInit(&ls->h2_data, lineGetBufferPool(l), kHttpClientHttp2DataBytes, ts->h2_limits.data_limit);
@@ -40,7 +40,6 @@ void httpclientLinestateDestroy(httpclient_lstate_t *ls)
         lineReuseBuffer(ls->line, ls->upload_body);
     bufferqueueDestroy(&ls->pending_up);
     bufferbudgetAssertEmpty(&ls->pending_up_budget);
-    contextqueueDestroy(&ls->events_down);
 
     lineZeroState(ls, sizeof(*ls));
 }

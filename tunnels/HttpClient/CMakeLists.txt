@@ -3,7 +3,6 @@ add_library(HttpClient STATIC
                     instance/create.c
                     instance/settings.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     common/transport.c
                     common/http1.c

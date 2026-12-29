@@ -660,7 +660,7 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
                 memoryFree(header_text);
 
                 /* Drain any coalesced HTTP/2 input before opening uploads. */
-                ls->pending_up_draining = true;
+                ls->opening_receive_pending = true;
                 return true;
             }
 

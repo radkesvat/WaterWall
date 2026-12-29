@@ -200,7 +200,8 @@ If omitted, the current implementation defaults to:
   Optional expected `Origin` value for the WebSocket opening handshake.
 
 - `websocket-subprotocol` `(string)`
-  Optional subprotocol to require and echo back in the handshake response.
+  Require an exact, case-sensitive match for one complete token in any `Sec-WebSocket-Protocol` request field.
+  The server echoes the matching token.
 
 #### Split requests
 

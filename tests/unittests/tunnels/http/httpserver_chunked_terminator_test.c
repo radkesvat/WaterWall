@@ -4,7 +4,7 @@
  * Cases: caseTerminatorSplitAcrossPayloadsResumesAndDropsTrailingBytes,
  * caseBodylessRequestStaysOpenForResponse, caseHeaderLimitExcludesDeliveredBody,
  * caseCustomUpgradeKeepsIndependentLifetimes, caseChunkedSuffixTailroom,
- * HTTP/1 and HTTP/2 method mismatch diagnostics and complete path matching with and without WebSocket.
+ * HTTP/1 and HTTP/2 method diagnostics, complete paths and WebSocket subprotocol offers.
  * CTest: waterwall.httpserver_chunked_terminator_unit
  */
 /*
@@ -253,10 +253,11 @@ static void caseHeaderLimitExcludesDeliveredBody(unsigned mode)
 }
 
 static bool fixtureAcceptsRequest(httpserver_chunked_fixture_t *fixture, bool http2, const char *method,
-                                  const char *path)
+                                  const char *path, const char *first_offer, const char *second_offer)
 {
     httpserver_tstate_t *ts = tunnelGetState(fixture->http);
     httpserver_lstate_t *ls = lineGetState(fixture->line, fixture->http);
+    const char          *offers[] = {first_offer, second_offer};
     if (http2)
     {
         twfRequire(nghttp2_session_callbacks_new(&ts->cbs) == 0, "server callbacks allocation failed");
@@ -270,7 +271,7 @@ static bool fixtureAcceptsRequest(httpserver_chunked_fixture_t *fixture, bool ht
         twfRequire(nghttp2_session_client_new(&peer, callbacks, NULL) == 0, "peer session allocation failed");
         nghttp2_session_callbacks_del(callbacks);
         twfRequire(nghttp2_submit_settings(peer, NGHTTP2_FLAG_NONE, NULL, 0) == 0, "peer SETTINGS failed");
-        nghttp2_nv headers[] = {
+        nghttp2_nv headers[6 + ARRAY_SIZE(offers)] = {
             {(uint8_t *) ":method", (uint8_t *) method, 7, strlen(method), NGHTTP2_NV_FLAG_NONE},
             {(uint8_t *) ":scheme", (uint8_t *) "http", 7, 4, NGHTTP2_NV_FLAG_NONE},
             {(uint8_t *) ":path", (uint8_t *) path, 5, strlen(path), NGHTTP2_NV_FLAG_NONE},
@@ -278,7 +279,14 @@ static bool fixtureAcceptsRequest(httpserver_chunked_fixture_t *fixture, bool ht
             {(uint8_t *) ":protocol", (uint8_t *) "websocket", 9, 9, NGHTTP2_NV_FLAG_NONE},
             {(uint8_t *) "sec-websocket-version", (uint8_t *) "13", 21, 2, NGHTTP2_NV_FLAG_NONE},
         };
-        const size_t count = ts->websocket_enabled ? ARRAY_SIZE(headers) : 4;
+        size_t count = ts->websocket_enabled ? 6 : 4;
+        for (size_t i = 0; i < ARRAY_SIZE(offers); ++i)
+            if (offers[i])
+                headers[count++] = (nghttp2_nv) {(uint8_t *) "sec-websocket-protocol",
+                                                 (uint8_t *) offers[i],
+                                                 22,
+                                                 strlen(offers[i]),
+                                                 NGHTTP2_NV_FLAG_NONE};
         twfRequire(nghttp2_submit_request2(peer, NULL, headers, count, NULL, NULL) == 1,
                    "peer request submission failed");
         for (;;)
@@ -299,16 +307,24 @@ static bool fixtureAcceptsRequest(httpserver_chunked_fixture_t *fixture, bool ht
     }
 
     char        request[kTestLargeBufferSize];
-    const char *extra = ts->websocket_enabled ? "Connection: Upgrade\r\nUpgrade: websocket\r\n"
-                                                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                                                "Sec-WebSocket-Version: 13\r\n"
-                                              : "";
-    int length = snprintf(request, sizeof(request), "%s %s HTTP/1.1\r\nHost: unit.test\r\n%s\r\n", method, path, extra);
-    twfRequire(length > 0 && (size_t) length < sizeof(request), "HTTP/1 fixture request overflow");
+    const char *extra  = ts->websocket_enabled ? "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                                                 "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                                 "Sec-WebSocket-Version: 13"
+                                               : "";
+    size_t      length = 0;
+    twfRequire(stringAppendFormat(
+                   request, sizeof(request), &length, "%s %s HTTP/1.1\r\nHost: unit.test%s", method, path, extra),
+               "HTTP/1 fixture request overflow");
+    for (size_t i = 0; i < ARRAY_SIZE(offers); ++i)
+        if (offers[i])
+            twfRequire(
+                stringAppendFormat(request, sizeof(request), &length, "\r\nSec-WebSocket-Protocol: %s", offers[i]),
+                "HTTP/1 fixture offer overflow");
+    twfRequire(stringAppendFormat(request, sizeof(request), &length, "\r\n\r\n"), "HTTP/1 fixture terminator overflow");
     ls->h1_headers_parsed = false;
     sbuf_t *input         = bufferpoolGetLargeBuffer(fixture->env.pool);
-    sbufSetLength(input, (size_t) length);
-    sbufWrite(input, request, (size_t) length);
+    sbufSetLength(input, length);
+    sbufWrite(input, request, length);
     fixture->http->fnPayloadU = inspectHeader;
     tunnelUpstreamPayload(fixture->http, fixture->line, input);
     return header_accepted;
@@ -330,9 +346,63 @@ static void casePathMatching(bool http2, bool websocket, size_t length, bool mat
     if (! match)
         path[length - 1] = 'y';
     const char *method = websocket && http2 ? "CONNECT" : "GET";
-    twfRequire(fixtureAcceptsRequest(&fixture, http2, method, path) == match, "long path comparison failed");
+    twfRequire(fixtureAcceptsRequest(&fixture, http2, method, path, NULL, NULL) == match,
+               "long path comparison failed");
     memoryFree(ts->expected_path);
     fixtureTeardown(&fixture);
+}
+
+static void checkWebSocketOffer(bool http2, char *expected, const char *first, const char *second, bool match)
+{
+    httpserver_chunked_fixture_t fixture;
+    fixtureStartWaiting(&fixture);
+    char                 path[] = "/";
+    httpserver_tstate_t *ts     = tunnelGetState(fixture.http);
+    ts->expected_path           = path;
+    ts->websocket_enabled       = true;
+    ts->websocket_subprotocol   = expected;
+    twfRequire(fixtureAcceptsRequest(&fixture, http2, http2 ? "CONNECT" : "GET", path, first, second) == match,
+               "WebSocket negotiation did not compare the complete offered tokens");
+    if (http2)
+    {
+        const httpserver_lstate_t *ls     = lineGetState(fixture.line, fixture.http);
+        const size_t               length = (first ? strlen(first) : 0) + (second ? strlen(second) : 0);
+        twfRequire(ls->websocket_h2_subprotocol_length == length, "HTTP/2 lost offered field lengths");
+    }
+    else
+    {
+        twfRequire(fixture.trace.next_init == (unsigned) match && (fixture.trace.prev_payload != 0) == match,
+                   "HTTP/1 WebSocket response or service Init disagreed with the subprotocol offer");
+    }
+    fixtureTeardown(&fixture);
+}
+
+static void caseWebSocketSubprotocol(bool http2)
+{
+    twfSetCase(http2 ? "HttpServer HTTP/2 WebSocket subprotocol offers"
+                     : "HttpServer HTTP/1 WebSocket subprotocol offers");
+    char expected[257], offered[272];
+    memorySet(expected, 'a', 255);
+    expected[255] = '\0';
+    checkWebSocketOffer(http2, expected, expected, NULL, true);
+    snprintf(offered, sizeof(offered), "%sb", expected);
+    checkWebSocketOffer(http2, expected, offered, NULL, false);
+    expected[255] = 'b';
+    expected[256] = '\0';
+    checkWebSocketOffer(http2, expected, offered, NULL, true);
+    offered[255] = 'c';
+    checkWebSocketOffer(http2, expected, offered, NULL, false);
+    snprintf(offered, sizeof(offered), "%s, \tChat", expected);
+    char chat[] = "chat";
+    checkWebSocketOffer(http2, chat, offered, NULL, false);
+    checkWebSocketOffer(http2, chat, "other", offered, false);
+    checkWebSocketOffer(http2, chat, "Chat", "chat \t, other", true);
+    snprintf(offered, sizeof(offered), "%s, \tchat", expected);
+    checkWebSocketOffer(http2, chat, offered, NULL, true);
+    checkWebSocketOffer(http2, chat, offered, "other", true);
+    checkWebSocketOffer(http2, chat, "other", offered, true);
+    checkWebSocketOffer(http2, chat, "chats", "other", false);
+    checkWebSocketOffer(http2, chat, NULL, NULL, false);
 }
 
 static void caseMethodMismatchDiagnostics(bool http2, const char *method, const char *expected_label)
@@ -346,7 +416,7 @@ static void caseMethodMismatchDiagnostics(bool http2, const char *method, const 
     ts->expected_method                    = expected_method;
     method_log_count                       = 0;
     method_log[0]                          = '\0';
-    twfRequire(! fixtureAcceptsRequest(&fixture, http2, method, "/"), "method mismatch was accepted");
+    twfRequire(! fixtureAcceptsRequest(&fixture, http2, method, "/", NULL, NULL), "method mismatch was accepted");
 
     char expected[96];
     snprintf(expected, sizeof(expected), "expected=GET got=%s", expected_label);
@@ -1112,6 +1182,7 @@ int main(void)
     caseFinishDuringWebSocketUpgrade(true);
     for (unsigned http2 = 0; http2 < 2; ++http2)
     {
+        caseWebSocketSubprotocol(http2 != 0);
         caseMethodMismatchDiagnostics(http2 != 0, "PUT", "PUT");
         /* Fit the HTTP/2 parser's 15-byte method field so this tests redaction, not truncation. */
         caseMethodMismatchDiagnostics(http2 != 0, "PRIVATE-123", "<unknown>");

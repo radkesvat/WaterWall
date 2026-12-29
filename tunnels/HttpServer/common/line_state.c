@@ -11,10 +11,10 @@ void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t 
                                                    .upstream        = true,
                                                    .h2_remaining    = NGHTTP2_CLIENT_MAGIC_LEN,
                                                    .h2_length_bytes = 3},
-                                 .events_up     = contextqueueCreate(),
                                  .runtime_proto = kHttpServerRuntimeUnknown,
                                  .h1_body_mode  = kHttpServerH1BodyNone,
                                  .split_role    = kHttpServerSplitRoleNone};
+    bufferqueueInitEmpty(&ls->receive.h2_chunks);
     bufferqueueInitEmpty(&ls->pending_down);
     const httpserver_tstate_t *ts = tunnelGetState(t);
     h2DataInit(&ls->h2_data, lineGetBufferPool(l), kTunnelPayloadHandoffBytes, ts->h2_limits.data_limit);
@@ -42,7 +42,6 @@ void httpserverLinestateDestroy(httpserver_lstate_t *ls)
         lineReuseBuffer(ls->line, ls->response_body);
     bufferqueueDestroy(&ls->pending_down);
     bufferbudgetAssertEmpty(&ls->pending_down_budget);
-    contextqueueDestroy(&ls->events_up);
 
     lineZeroState(ls, sizeof(*ls));
 }

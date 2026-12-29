@@ -58,13 +58,12 @@ typedef struct receive_fixture_s
     tunnel_t        *next;
     line_t          *line;
     line_t          *owner_line;
-    master_pool_t   *context_master;
-    generic_pool_t  *contexts;
     uint32_t         delivered;
     uint32_t         calls;
     uint32_t         depth;
     uint32_t         max_depth;
     bool             websocket;
+    bool             single_feed;
     bool             inject;
     bool             close;
     bool             reader_cleaned;
@@ -210,6 +209,9 @@ static input_result_t receiveBody(tunnel_t *t, line_t *line, input_t *incoming)
     ++f.depth;
     f.max_depth = max(f.max_depth, f.depth);
     ++f.calls;
+    if (f.single_feed)
+        twfRequire(tunnelInputBytes(f.http, f.line, ! kWireOutputUpstream) == 0,
+                   "HTTP/2 handed off DATA before consuming the wire slice");
     const uint32_t length = sbufGetLength(buf);
     const uint8_t *bytes  = sbufGetRawPtr(buf);
     for (uint32_t i = 0; i < length; ++i)
@@ -363,13 +365,6 @@ static void teardown(void)
     tunnelDestroy(f.prev);
     tunnelDestroy(f.http);
     tunnelDestroy(f.next);
-    if (f.contexts)
-    {
-        GSTATE.shortcut_context_pools = NULL;
-        genericpoolDestroy(f.contexts);
-        masterpoolMakeEmpty(f.context_master);
-        masterpoolDestroy(f.context_master);
-    }
     twfWorkerEnvTeardown(&f.env);
 }
 
@@ -828,10 +823,7 @@ static void caseSmallRetainedTail(bool websocket)
 static void prepareHttp2(bool coalesced, bool websocket, uint32_t small)
 {
     setupBase(coalesced ? LARGE_BUFFER_SIZE_RAM_HIGH : 4096, small);
-    http_tstate_t *ts          = tunnelGetState(f.http);
-    f.context_master           = masterpoolCreateWithCapacity(8);
-    f.contexts = genericpoolCreateWithDefaultAllocatorAndCapacity(f.context_master, sizeof(context_t), 8);
-    GSTATE.shortcut_context_pools = &f.contexts;
+    http_tstate_t *ts = tunnelGetState(f.http);
     twfRequire(nghttp2_session_callbacks_new(&ts->cbs) == 0, "HTTP/2 callbacks allocation failed");
 #ifdef TEST_HTTP_CLIENT
     httpclientTransportInitializeHttp2Callbacks(ts->cbs);
@@ -1048,6 +1040,33 @@ static void caseHttp2CursorCharge(bool overflow)
                    "HTTP/2 failed to drain and release the exact-limit cursor");
         requireBounded();
     }
+    teardown();
+}
+
+static void caseHttp2DataBatch(bool close)
+{
+    twfSetCase(close ? "HTTP/2 Finish during the first DATA handoff discards the queued suffix"
+                     : "HTTP/2 delivers separate DATA chunks in order from one receive slice");
+    prepareHttp2(false, false, kTwfDefaultSmallBufferSize);
+    f.single_feed = true;
+    f.close       = close;
+    enum
+    {
+        kChunks = 16
+    };
+    uint8_t wire[kChunks * (HTTP2_FRAME_HDLEN + 1)];
+    for (unsigned i = 0; i < kChunks; ++i)
+    {
+        uint8_t             *frame  = wire + i * (HTTP2_FRAME_HDLEN + 1);
+        const http2_frame_hd header = {.length = 1, .type = kHttP2Data, .stream_id = 1};
+        http2FrameHdPack(&header, frame);
+        frame[HTTP2_FRAME_HDLEN] = pattern(i);
+    }
+    receiveBytes(wire, sizeof(wire));
+    httpTestSettle(f.env.loop);
+    const uint32_t expected = close ? 1 : kChunks;
+    twfRequire(f.calls == expected && f.delivered == expected && f.max_depth == 1,
+               "HTTP/2 merged, lost or replayed a DATA chunk");
     teardown();
 }
 
@@ -1579,11 +1598,14 @@ int main(void)
     retain_carrier = true;
     caseSmallWebSocketMessages(kOrderlyEof);
     caseSmallWebSocketMessages(kCancelRead);
+    caseHttp2DataBatch(false);
     retain_carrier = false;
 #endif
     caseTruncatedInput();
     caseHttp2CursorCharge(false);
     caseHttp2CursorCharge(true);
+    caseHttp2DataBatch(false);
+    caseHttp2DataBatch(true);
     caseBlockedHttp2Output(false);
     caseBlockedHttp2Output(true);
     http2DispatchCases();

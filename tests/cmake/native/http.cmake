@@ -173,6 +173,7 @@ if(TARGET HttpServer)
     ${WATERWALL_LINE_FAILURE_WRAPS}
     "-Wl,--wrap=bufferpoolGetLargeBufferSize"
     "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=wtimerAdd"
+    "-Wl,--wrap=nghttp2_session_callbacks_set_on_begin_headers_callback"
     "-Wl,--wrap=nghttp2_session_callbacks_set_on_header_callback"
     "-Wl,--wrap=nghttp2_session_callbacks_set_on_data_chunk_recv_callback"
     "-Wl,--wrap=nghttp2_session_callbacks_set_on_frame_recv_callback"

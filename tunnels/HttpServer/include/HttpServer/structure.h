@@ -72,7 +72,6 @@ typedef struct httpserver_lstate_s
     sbuf_t                *response_body;
     buffer_queue_t         pending_down;
     buffer_budget_t        pending_down_budget;
-    context_queue_t        events_up;
     h2_data_queue_t        h2_data;
     h2_output_t            h2_output;
 
@@ -80,6 +79,7 @@ typedef struct httpserver_lstate_s
 
     int32_t h2_stream_id;
     size_t  h2_path_length;
+    size_t  websocket_h2_subprotocol_length;
 
     http_chunk_decoder_t     chunk_decoder;
     http_websocket_decoder_t websocket_decoder;
@@ -92,7 +92,6 @@ typedef struct httpserver_lstate_s
     char websocket_h2_protocol[32];
     char websocket_h2_authority[512];
     char websocket_h2_version[16];
-    char websocket_h2_subprotocol[256];
     char websocket_h2_origin[512];
 
     httpserver_split_role_t  split_role;
@@ -125,7 +124,7 @@ typedef struct httpserver_lstate_s
     bool websocket_h2_protocol_seen : 1;
     bool websocket_h2_authority_seen : 1;
     bool websocket_h2_version_seen : 1;
-    bool websocket_h2_subprotocol_seen : 1;
+    bool websocket_h2_subprotocol_matches : 1;
     bool websocket_h2_origin_seen : 1;
 } httpserver_lstate_t;
 
@@ -200,7 +199,6 @@ bool httpserverParseSettings(httpserver_tstate_t *ts, const cJSON *settings);
 
 WW_EXPORT void         httpserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *httpserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t httpserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void httpserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void httpserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
@@ -215,6 +213,7 @@ void httpserverCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 void httpserverLinestateDestroy(httpserver_lstate_t *ls);
 
 bool httpserverAuthorityMatchesExpectedHost(const char *expected, const char *actual);
+bool httpserverOffersWebSocketSubprotocol(const char *value, const char *expected);
 
 bool httpserverTransportSendHttp1ResponseHeaders(tunnel_t *t, line_t *l);
 bool httpserverTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l);

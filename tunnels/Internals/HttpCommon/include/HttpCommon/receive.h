@@ -1,6 +1,7 @@
 #pragma once
 
 #include "HttpCommon/websocket_decoder.h"
+#include "buffer_queue.h"
 #include "line.h"
 #include "nghttp2/nghttp2.h"
 #include "tunnel_progress.h"
@@ -14,10 +15,12 @@ enum
 /* WW owns all wire input across turns, including unpaired split uploads. */
 typedef struct http_receive_s
 {
-    /* Only decoded HTTP/2 WebSocket DATA can remain outside WW. */
-    sbuf_t  *decoded;
-    uint32_t h2_remaining;
-    uint8_t  h2_length_bytes;
+    /* Ordinary DATA drains after one nghttp2 feed. WebSocket bytes can
+     * span feeds or survive a yielded decoder step. */
+    buffer_queue_t h2_chunks;
+    sbuf_t        *decoded;
+    uint32_t       h2_remaining;
+    uint8_t        h2_length_bytes;
     /* Only a separate application/service needs to map its receiver to
      * the wire. Cancel notifications before either association retires. */
     tunnel_t              *owner;
@@ -51,6 +54,7 @@ static inline void httpReceiveFinishStep(http_receive_t *receive, const stream_i
 
 void httpReceiveDestroy(http_receive_t *receive, buffer_pool_t *pool);
 bool httpReceiveHttp2(http_receive_t *receive, stream_input_t *wire, nghttp2_session *session);
+int  httpReceiveHttp2Data(http_receive_t *receive, bool websocket, const uint8_t *data, size_t length);
 bool httpReceiveWebSocketPush(http_receive_t *receive, buffer_pool_t *pool, const uint8_t *data, size_t length);
 void httpReceiveWebSocketClear(http_receive_t *receive, buffer_pool_t *pool);
 http_websocket_result_t httpReceiveWebSocketStep(http_receive_t *receive, http_websocket_decoder_t *decoder,
