@@ -233,7 +233,7 @@ bool ctpDomainResolverPrepare(tunnel_t *resolver, tunnel_t *owner, line_t *l, vo
     {
         ls->protocol = protocol;
         addresscontextSetDestinationPinned(dest_ctx, false);
-        addresscontextSetDomainStrategy(dest_ctx, (enum domain_strategy) ts->domain_strategy);
+        addresscontextSetDomainStrategy(dest_ctx, ts->dns_policy.strategy);
         return true;
     }
 
@@ -262,7 +262,7 @@ bool ctpDomainResolverPrepare(tunnel_t *resolver, tunnel_t *owner, line_t *l, vo
     // protocol and strategy, and Init only has to consume the result.
     addresscontextSetPort(dest_ctx, port);
     addresscontextSetOnlyProtocol(dest_ctx, protocol);
-    addresscontextSetDomainStrategy(dest_ctx, (enum domain_strategy) ts->domain_strategy);
+    addresscontextSetDomainStrategy(dest_ctx, ts->dns_policy.strategy);
     return true;
 }
 

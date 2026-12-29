@@ -1,18 +1,14 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 /* UDP allocates its ingress queue only while waiting for delivery. */
 void ptcLinestateInitialize(ptc_lstate_t *ls, tunnel_t *t, line_t *l, ptc_line_kind_t kind, void *pcb)
 {
-    lineRef(l);
-
     lineZeroState(ls, sizeof(*ls));
     ls->tunnel = t;
     ls->line   = l;
     ls->engine = wwLwipEngineCurrent();
     assert(ls->engine != NULL && currentThreadOwnsWorker(lineGetWID(l)));
-    ls->kind   = (uint8_t) kind;
+    ls->kind = (uint8_t) kind;
 
     if (kind == kPtcLineKindTcp)
     {
@@ -52,11 +48,7 @@ static void ptcReleaseAckQueue(ptc_lstate_t *ls)
 
 void ptcLinestateDestroy(ptc_lstate_t *ls)
 {
-    wid_t          wid  = lineGetWID(ls->line);
-    line_t        *l    = ls->line;
-    buffer_pool_t *pool = getWorkerBufferPool(wid);
-
-    udpIngressDrop(&ls->udp_ingress, l, ls->tunnel);
+    udpIngressDrop(&ls->udp_ingress, ls->line, ls->tunnel);
     wwLwipBridgeCancelCredit(&ls->receive_credit, ls->line);
     ptcOwnedLineUnregister(ls);
 
@@ -64,7 +56,7 @@ void ptcLinestateDestroy(ptc_lstate_t *ls)
     {
         if (ls->rx_delivery != NULL)
         {
-            bufferpoolReuseBuffer(pool, ls->rx_delivery);
+            lineReuseBuffer(ls->line, ls->rx_delivery);
             ls->rx_delivery = NULL;
         }
         ptcReleaseAckQueue(ls);
@@ -77,5 +69,4 @@ void ptcLinestateDestroy(ptc_lstate_t *ls)
 #endif
 
     lineZeroState(ls, sizeof(*ls));
-    lineUnref(l);
 }

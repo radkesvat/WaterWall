@@ -11,6 +11,7 @@ void wireguardserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
 {
     discard   context;
     server_t *state = tunnelGetState(t);
+    // Cancel our queued replies here. The UDP source drains its own ingress lines.
     if (state->ingress_heads != NULL)
         for (ingress_t *ingress = state->ingress_heads[wid]; ingress != NULL; ingress = ingress->next)
         {
@@ -29,14 +30,4 @@ void wireguardserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
     for (binding_t *binding = state->binding_head; binding != NULL; binding = binding->next)
         wireguardserverDiscardPending(binding);
     mutexUnlock(&state->bindings_lock);
-}
-
-void wireguardserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
-{
-    discard   context;
-    server_t *state = tunnelGetState(t);
-    while (state->ingress_heads != NULL && state->ingress_heads[wid] != NULL)
-    {
-        tunnelCloseFrom(t, state->ingress_heads[wid]->line);
-    }
 }

@@ -2,24 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void ctpDestroyInternalDomainResolver(ctp_tstate_t *ts)
-{
-    if (ts->domain_resolver_tunnel != NULL)
-    {
-        tunnelOwnedChildDestroy(ts->domain_resolver_tunnel);
-        ts->domain_resolver_tunnel = NULL;
-    }
-
-    if (ts->domain_resolver_settings != NULL)
-    {
-        cJSON_Delete(ts->domain_resolver_settings);
-        ts->domain_resolver_settings = NULL;
-    }
-
-    dnsPolicyDestroy(&ts->dns_policy);
-    nodeClearChild(&ts->domain_resolver_node);
-}
-
 void ctpTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard       context;
@@ -29,7 +11,8 @@ void ctpTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
     // Idempotent: Stop already ran this on the normal shutdown path.
     ctpDestroyLwipResources(t);
 
-    ctpDestroyInternalDomainResolver(ts);
+    domainresolverDestroyChild(&ts->domain_resolver);
+    dnsPolicyDestroy(&ts->dns_policy);
     addresscontextReset(&ts->target_addr);
 
     ctpFlowRegistryDestroy(ts);

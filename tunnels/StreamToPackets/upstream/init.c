@@ -1,7 +1,6 @@
 #include "structure.h"
 #include "tunnel_flow_advanced.h"
-
-#include "loggers/network_logger.h"
+#include "tunnel_startup.h"
 
 /* Return packets can be selected on any worker. Only the owner may
  * read the live carrier, so publish availability through the registry. */
@@ -21,15 +20,11 @@ void streamtopacketsTunnelUpstreamInit(tunnel_t *t, line_t *l)
     streamtopackets_lstate_t *line_ls = lineGetState(l, t);
 
     streamtopacketsLinestateInitialize(line_ls);
-    address_context_t *destination = lineGetDestinationAddressContext(l);
-    const uint8_t      transport   = lineSelectInputTransport(t, l, kAddressContextTransportBoth);
-    if (! transport)
+    if (tunnelSelectAndPublishTransport(t, l, kAddressContextTransportBoth) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportBoth);
         tunnelCloseFrom(t, l);
         return;
     }
-    addresscontextSetTransportOffer(destination, transport);
 
     /*
      * Registration alone neither changes the active source nor makes this line

@@ -351,7 +351,7 @@ tunnel_t *packetgeneratorTunnelCreate(node_t *node)
     t->fnPacketPauseD  = &packetgeneratorTunnelDownstreamPause;
     t->fnPacketResumeD = &packetgeneratorTunnelDownstreamResume;
 
-    t->onPrepare = &packetgeneratorTunnelOnPrepair;
+    t->onPrepare = &packetgeneratorTunnelOnPrepare;
     t->onStart   = &packetgeneratorTunnelOnStart;
 
     t->onWorkerQuiesce = &packetgeneratorTunnelOnWorkerQuiesce;

@@ -120,7 +120,6 @@ void wireguardserverIngressRetain(ingress_t *ingress);
 void wireguardserverIngressRelease(void *argument);
 bool wireguardserverReserveFreshIngress(server_t *state);
 bool wireguardserverIngressAvailable(ingress_t *ingress, bool require_writable);
-void wireguardserverCloseOrphanIngress(tunnel_t *t, line_t *line);
 void wireguardserverRetryOrphanCloses(server_t *state);
 void wireguardserverProgress(tunnel_t *t, line_t *line);
 void wireguardserverFlushOutput(void *userdata);

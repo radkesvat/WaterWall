@@ -321,9 +321,7 @@ struct ctp_netif_ctx_s
 typedef struct ctp_tstate_s
 {
     dns_policy_t  dns_policy;
-    node_t        domain_resolver_node;
-    tunnel_t     *domain_resolver_tunnel;
-    struct cJSON *domain_resolver_settings;
+    node_t        domain_resolver;
 
     // [0 .. netifs_count), lazily populated, mutated only under the owner engine
     ctp_netif_ctx_t **netifs;
@@ -360,7 +358,6 @@ typedef struct ctp_tstate_s
     uint32_t          connect_timeout_ms;
     uint32_t          max_pending_bytes;
     uint32_t          pending_delivery_headroom;
-    int               domain_strategy;
 
     quiescence_gate_t prev_gate;
     quiescence_gate_t next_gate;
@@ -436,7 +433,7 @@ WW_EXPORT void      ctpTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *
 WW_EXPORT tunnel_t *ctpTunnelCreate(node_t *node);
 
 bool ctpTunnelDescribe(tunnel_t *t, topology_t *graph);
-void ctpTunnelOnPrepair(tunnel_t *t);
+void ctpTunnelOnPrepare(tunnel_t *t);
 void ctpTunnelOnStart(tunnel_t *t);
 void ctpTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void ctpTunnelOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context);
@@ -460,7 +457,7 @@ void ctpTunnelDownstreamResume(tunnel_t *t, line_t *l);
 // common/line_state.c
 // ---------------------------------------------------------------------------
 
-/* Initializes state and retains one line reference until LinestateDestroy. */
+/* Track the borrowed slot until registered cleanup removes it from the worker inventory. */
 void ctpLinestateInitialize(ctp_lstate_t *ls, tunnel_t *t, line_t *l, ctp_line_kind_t kind);
 void ctpLinestateDestroy(ctp_lstate_t *ls);
 

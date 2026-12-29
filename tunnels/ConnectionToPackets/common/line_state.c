@@ -1,12 +1,8 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void ctpLinestateInitialize(ctp_lstate_t *ls, tunnel_t *t, line_t *l, ctp_line_kind_t kind)
 {
     assert(kind == kCtpLineKindTcp || kind == kCtpLineKindUdp);
-
-    lineRef(l);
 
     lineZeroState(ls, sizeof(*ls));
     ls->tunnel = t;
@@ -24,8 +20,7 @@ void ctpLinestateInitialize(ctp_lstate_t *ls, tunnel_t *t, line_t *l, ctp_line_k
 
 void ctpLinestateDestroy(ctp_lstate_t *ls)
 {
-    line_t *l   = ls->line;
-    wid_t   wid = lineGetWID(l);
+    const wid_t wid = lineGetWID(ls->line);
 
     assert(currentThreadOwnsWorker(wid));
     ctp_tstate_t *ts = tunnelGetState(ls->tunnel);
@@ -39,7 +34,7 @@ void ctpLinestateDestroy(ctp_lstate_t *ls)
     if (ls->active_next != NULL)
         ls->active_next->active_prev = ls->active_prev;
     ctpTerminalCancel(ls);
-    udpIngressDrop(&ls->udp_ingress, l, ls->tunnel);
+    udpIngressDrop(&ls->udp_ingress, ls->line, ls->tunnel);
     wwLwipBridgeCancelCredit(&ls->receive_credit, ls->line);
 
 #ifdef DEBUG
@@ -53,5 +48,4 @@ void ctpLinestateDestroy(ctp_lstate_t *ls)
 #endif
 
     lineZeroState(ls, sizeof(*ls));
-    lineUnref(l);
 }

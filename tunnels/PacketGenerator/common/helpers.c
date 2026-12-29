@@ -277,33 +277,6 @@ static void packetgeneratorResolvePacketView(const packetgenerator_tstate_t *sta
     *packet_len_out = packet_len;
 }
 
-static sbuf_t *packetgeneratorAllocPacketBuffer(line_t *l, uint16_t packet_len)
-{
-    buffer_pool_t *pool = lineGetBufferPool(l);
-    sbuf_t        *buf  = NULL;
-
-    if (packet_len <= bufferpoolGetSmallBufferSize(pool))
-    {
-        buf = bufferpoolGetSmallBuffer(pool);
-    }
-    else if (packet_len <= bufferpoolGetLargeBufferSize(pool))
-    {
-        buf = bufferpoolGetLargeBuffer(pool);
-    }
-    else
-    {
-        buf = sbufCreateWithPadding(packet_len, bufferpoolGetLargeBufferPadding(pool));
-    }
-
-    if (sbufGetWritableCapacity(buf) < packet_len)
-    {
-        buf = sbufReserveSpace(buf, packet_len);
-    }
-
-    sbufSetLength(buf, packet_len);
-    return buf;
-}
-
 static void packetgeneratorMarkWorkerComplete(packetgenerator_worker_state_t *slot)
 {
     packetgenerator_tstate_t *state = tunnelGetState(slot->tunnel);
@@ -461,8 +434,9 @@ static void packetgeneratorSendReadyPackets(void *userdata)
 
         packetgeneratorResolvePacketView(state, current_index, &packet_ptr, &packet_len);
 
-        sbuf_t *buf = packetgeneratorAllocPacketBuffer(slot->line, packet_len);
-        memoryCopy(sbufGetMutablePtr(buf), packet_ptr, packet_len);
+        buffer_pool_t *pool = lineGetBufferPool(slot->line);
+        sbuf_t        *buf  = bufferpoolGetBestFit(pool, packet_len, bufferpoolGetLargeBufferPadding(pool));
+        sbufAppendBytesInPlace(buf, packet_ptr, packet_len);
 
         /* A due one-shot that was not reset is reclaimed by the loop.
          * Publish progress before a receiver can pause or stop this worker. */
@@ -718,10 +692,4 @@ void packetgeneratorWorkerTimerCallback(wtimer_t *timer)
     assert(slot != NULL && slot->timer == timer && ! slot->stopped);
 
     packetgeneratorSendReadyPackets(slot);
-}
-
-void packetgeneratorHandleUnexpectedDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    discard t;
-    lineReuseBuffer(l, buf);
 }

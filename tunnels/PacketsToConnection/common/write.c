@@ -225,6 +225,6 @@ void ptcRetryWriter(void *userdata)
     }
     if (result == kPtcFlushComplete)
     {
-        ptcResumeUpstreamTask(t, l);
+        ptcReleaseDownstreamInput(t, l);
     }
 }

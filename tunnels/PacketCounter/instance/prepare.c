@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void packetcounterTunnelOnPrepair(tunnel_t *t)
+void packetcounterTunnelOnPrepare(tunnel_t *t)
 {
     packetcounterPrepareRuntime(t);
 }

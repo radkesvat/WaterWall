@@ -309,7 +309,7 @@ void ptcTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void ptcTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 input_result_t ptcTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
-/* Initializes state and retains one line reference until LinestateDestroy. */
+/* Register the creator's line for owner drain until its cleanup runs. */
 void ptcLinestateInitialize(ptc_lstate_t *ls, tunnel_t *t, line_t *l, ptc_line_kind_t kind, void *pcb);
 void ptcLinestateDestroy(ptc_lstate_t *ls);
 
@@ -366,7 +366,7 @@ void ptcRetryRead(tunnel_t *t, line_t *l);
 void ptcProtocolProgress(tunnel_t *t, line_t *l);
 void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf);
 void ptcCloseLineTask(tunnel_t *t, line_t *l);
-void ptcResumeUpstreamTask(tunnel_t *t, line_t *l);
+void ptcReleaseDownstreamInput(tunnel_t *t, line_t *l);
 void ptcWriteRetryTask(tunnel_t *t, line_t *l);
 void ptcRetryWriter(void *userdata);
 bool ptcFakeDnsLoadSettings(ptc_tstate_t *ts, const cJSON *settings);

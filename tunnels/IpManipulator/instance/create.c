@@ -319,7 +319,7 @@ tunnel_t *ipmanipulatorCreate(node_t *node)
     t->fnFinishD        = &ipmanipulatorFinishDown;
     t->fnPayloadU       = &ipmanipulatorUpstreamPayload;
     t->fnPayloadD       = &ipmanipulatorDownstreamPayload;
-    t->onPrepare        = &ipmanipulatorOnPrepair;
+    t->onPrepare        = &ipmanipulatorOnPrepare;
     t->onStart          = &ipmanipulatorOnStart;
     t->onQuiesceRequest = &ipmanipulatorOnQuiesceRequest;
     t->onWorkerQuiesce  = &ipmanipulatorOnWorkerQuiesce;

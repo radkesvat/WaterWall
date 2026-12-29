@@ -2,29 +2,33 @@
 
 #include "loggers/network_logger.h"
 
+// Both branches share the worker packet line. Only upstream Init propagates a control event.
+static void absorbControl(tunnel_t *t, line_t *line)
+{
+    discard t;
+    discard line;
+}
+
 tunnel_t *packetsplitstreamTunnelCreate(node_t *node)
 {
-    tunnel_t *t = tunnelCreate(node, sizeof(packetsplitstream_tstate_t), sizeof(packetsplitstream_lstate_t));
+    tunnel_t *t = tunnelCreate(node, sizeof(packetsplitstream_tstate_t), 0);
     if (! t)
     {
         return NULL;
     }
 
-    t->fnInitU         = &packetsplitstreamTunnelUpstreamInit;
-    t->fnEstU          = &packetsplitstreamTunnelUpstreamEst;
-    t->fnFinishU       = &packetsplitstreamTunnelUpstreamFinish;
-    t->fnPayloadU      = &packetsplitstreamTunnelUpstreamPayload;
-    t->fnPacketPauseU  = &packetsplitstreamTunnelUpstreamPause;
-    t->fnPacketResumeU = &packetsplitstreamTunnelUpstreamResume;
-
-    t->fnInitD   = &packetsplitstreamTunnelDownstreamInit;
-    t->fnEstD    = &packetsplitstreamTunnelDownstreamEst;
-    t->fnFinishD = &packetsplitstreamTunnelDownstreamFinish;
-
-    t->fnPacketPauseD  = &packetsplitstreamTunnelDownstreamPause;
-    t->fnPacketResumeD = &packetsplitstreamTunnelDownstreamResume;
-
-    t->onDescribe = &packetsplitstreamTunnelDescribe;
+    t->fnInitU         = packetsplitstreamTunnelUpstreamInit;
+    t->fnPayloadU      = packetsplitstreamTunnelUpstreamPayload;
+    t->fnFinishU       = packetsplitstreamTunnelUpstreamFinish;
+    t->fnFinishD       = packetsplitstreamTunnelDownstreamFinish;
+    t->fnInitD         = absorbControl;
+    t->fnEstU          = absorbControl;
+    t->fnEstD          = absorbControl;
+    t->fnPacketPauseU  = absorbControl;
+    t->fnPacketResumeU = absorbControl;
+    t->fnPacketPauseD  = absorbControl;
+    t->fnPacketResumeD = absorbControl;
+    t->onDescribe      = packetsplitstreamTunnelDescribe;
 
     if (nodeHasNext(node))
     {

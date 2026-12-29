@@ -342,6 +342,7 @@ static void caseOwnerRetryRefusalPublishesAndDrainsTerminalLine(void)
     ls->connected                = true;
     ls->write_blocked            = true;
     ls->write_poll_armed         = true;
+    twfRequireEqualU32(twfLineRefCount(fixture.line), 1, "CTP took an extra reference for its borrowed slot");
 
     g_submit_expectation = kCtpSubmitControl;
     enterEngine();
@@ -359,6 +360,7 @@ static void caseOwnerRetryRefusalPublishesAndDrainsTerminalLine(void)
                "CTP retry refusal did not detach and publish the terminal line");
     twfRequire(state->terminal_lines[0] == fixture.line, "CTP terminal registry did not own the refused line");
     twfRequire(lineIsAlive(fixture.line), "CTP destroyed a borrowed normal line from the lwIP callback");
+    twfRequireEqualU32(twfLineRefCount(fixture.line), 2, "expected the creator and CTP terminal registry references");
     tosRequireAcceptedRequest(1);
     ctpFixtureRequirePacketLineAlive(&fixture);
 

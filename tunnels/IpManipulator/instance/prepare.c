@@ -10,7 +10,7 @@ static void ipmanipulatorPrepareUnchainedHelper(tunnel_t *helper)
     }
 }
 
-void ipmanipulatorOnPrepair(tunnel_t *t)
+void ipmanipulatorOnPrepare(tunnel_t *t)
 {
     ipmanipulator_tstate_t *ts = tunnelGetState(t);
 

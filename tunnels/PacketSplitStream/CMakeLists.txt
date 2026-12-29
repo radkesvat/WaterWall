@@ -1,17 +1,12 @@
 
 add_library(PacketSplitStream STATIC
                     instance/create.c
-                    instance/api.c
                     instance/node.c
                     instance/chain.c
-                    common/helpers.c
-                    common/line_state.c
                     upstream/init.c
                     upstream/payload.c
                     upstream/fin.c
-                    upstream/noop.c
                     downstream/fin.c
-                    downstream/noop.c
 )
 
 target_include_directories(PacketSplitStream PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

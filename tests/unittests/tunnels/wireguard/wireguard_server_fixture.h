@@ -4,6 +4,7 @@
 #pragma once
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
+#include "fixtures/managed_lines.h"
 #include "fixtures/user_runtime.h"
 #define kTunnelStateSize kAuthStateSize
 #define kLineStateSize   kAuthLineSize
@@ -119,9 +120,12 @@ static void wgObserveWait(tunnel_t *t, const ww_lifecycle_context_t *context)
 }
 static void wgObserveDrain(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
-    const unsigned i = wgObservedIndex(t);
+    const unsigned i        = wgObservedIndex(t);
+    const unsigned finished = wg_fixture->ingress_finished;
     ++wg_fixture->stages[i][3];
     wg_fixture->saved_drain[i](t, wid, context);
+    if (t == wg_fixture->server)
+        twfRequire(wg_fixture->ingress_finished == finished, "server Stop aborted a borrowed ingress");
 }
 static void wgObserveStop(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
@@ -200,13 +204,24 @@ static input_result_t wgAdapterPayload(tunnel_t *t, line_t *line, input_t *input
 }
 static void wgAdapterCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
-    discard              reason;
     discard              t;
     wg_server_fixture_t *f   = wg_fixture;
     const wid_t          wid = lineGetWID(line);
     twfRequire(f->ingress[wid] == line, "ingress ownership inventory changed");
+    if (f->quiesced)
+        twfRequire(reason == kLineCleanupAbort, "worker drain delivered an ordinary ingress Finish");
     f->ingress[wid] = NULL;
     ++f->ingress_finished;
+}
+static void wgAdapterDrain(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+{
+    discard context;
+    line_t *line = wg_fixture->ingress[wid];
+    if (! line)
+        return;
+    lineRef(line);
+    tunnelFailLine(t, line);
+    twfReleaseObservedLine(line);
 }
 static void wgAdapterEst(tunnel_t *t, line_t *line)
 {
@@ -305,7 +320,8 @@ static tunnel_t *wgServerFixtureConstruct(wg_server_fixture_t *f, const char *ex
         f->state = tunnelGetState(f->server);
     return f->server;
 }
-static void wgServerFixtureSetup(wg_server_fixture_t *f, wid_t workers, const char *extra_settings)
+static void wgServerFixtureSetupInOrder(wg_server_fixture_t *f, wid_t workers, const char *extra_settings,
+                                        bool owner_first)
 {
     wgServerFixtureBase(f, workers);
     twfRequire(wgServerFixtureConstruct(f, extra_settings) != NULL, "server construction failed");
@@ -331,11 +347,12 @@ static void wgServerFixtureSetup(wg_server_fixture_t *f, wid_t workers, const ch
     f->sink_node.instance        = f->sink;
     f->adapter->fnPayloadD       = wgAdapterPayload;
     f->adapter->onLineCleanup    = wgAdapterCleanup;
+    f->adapter->onWorkerStop     = wgAdapterDrain;
     f->adapter->fnEstD           = wgAdapterEst;
     f->sink->fnInitU             = wgSinkInit;
     f->sink->fnPayloadU          = wgSinkPayload;
     f->sink->fnFinishU           = wgSinkFinish;
-    tunnel_t            *roots[] = {f->sink, f->server, f->adapter};
+    tunnel_t            *roots[] = {owner_first ? f->adapter : f->sink, f->server, owner_first ? f->sink : f->adapter};
     tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
     size_t               count;
     ww_startup_context_t startup = {0};
@@ -366,6 +383,10 @@ static void wgServerFixtureSetup(wg_server_fixture_t *f, wid_t workers, const ch
     twfRequire(wireguardCommonAddConfiguredPeer(&f->client, peer, &index), "client peer creation failed");
     cJSON_Delete(peer);
     f->client_initialized = true;
+}
+static void wgServerFixtureSetup(wg_server_fixture_t *f, wid_t workers, const char *extra_settings)
+{
+    wgServerFixtureSetupInOrder(f, workers, extra_settings, false);
 }
 static ww_startup_result_t wgServerFixtureStart(wg_server_fixture_t *f)
 {

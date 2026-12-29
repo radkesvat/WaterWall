@@ -434,7 +434,7 @@ int main(void)
     ptc_node.name               = ptc_name;
     ptc                         = ptc_node.createHandle(&ptc_node);
     CHECK(ptc);
-    resolver = ((ctp_tstate_t *) tunnelGetState(ctp))->domain_resolver_tunnel;
+    resolver = ((ctp_tstate_t *) tunnelGetState(ctp))->domain_resolver.instance;
     CHECK(resolver);
     source = tunnelCreate(NULL, 0, 0);
     wire   = tunnelCreate(NULL, 0, 0);

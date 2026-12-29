@@ -428,11 +428,12 @@ static void caseCarrierAdmissionAndDetach(void)
     wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
 }
 
-static void caseQueuedShutdown(wid_t workers, bool foreign)
+static void caseQueuedShutdown(wid_t workers, bool foreign, bool owner_first)
 {
     testCaseSet("WireGuardServer queued ingress/output shutdown");
     wg_server_fixture_t f;
-    wgServerFixtureSetup(&f, workers, "");
+    wgServerFixtureSetupInOrder(&f, workers, "", owner_first);
+    twfRequire((f.adapter->chain_index < f.server->chain_index) == owner_first, "unexpected worker drain order");
     twfRequire(wwStartupSucceeded(wgServerFixtureStart(&f)), "normal startup failed");
     wgServerFixturePump(&f);
     wgServerFixtureProof(&f);
@@ -714,8 +715,10 @@ int main(void)
         caseStartupRefusal(workers, false);
         caseStartupRefusal(workers, true);
         casePacketInitPerWorker(workers);
-        caseQueuedShutdown(workers, false);
-        caseQueuedShutdown(workers, true);
+        caseQueuedShutdown(workers, false, false);
+        caseQueuedShutdown(workers, false, true);
+        caseQueuedShutdown(workers, true, false);
+        caseQueuedShutdown(workers, true, true);
         caseRetirementShutdown(workers, false);
         caseRetirementShutdown(workers, true);
     }

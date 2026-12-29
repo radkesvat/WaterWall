@@ -3,7 +3,7 @@ add_library(ConnectionToPackets STATIC
                     instance/create.c
                     instance/destroy.c
                     instance/node.c
-                    instance/prepair.c
+                    instance/prepare.c
                     instance/start.c
                     instance/pre_stop.c
                     instance/stop.c

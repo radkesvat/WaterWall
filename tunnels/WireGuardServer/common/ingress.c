@@ -12,21 +12,12 @@ void wireguardserverIngressRetain(ingress_t *ingress)
     atomicAdd(&ingress->references, 1);
 }
 
-/* Only queued for a previously authenticated ingress with no remaining binding. */
-void wireguardserverCloseOrphanIngress(tunnel_t *t, line_t *line)
-{
-    server_line_t *ls = lineGetState(line, t);
-    if (ls->ingress == NULL)
-        return;
-    tunnelCloseFrom(t, line);
-}
-
 /* bindings_lock pins the borrowed line until scheduling takes its own reference.
- * Worker Stop drains the owner inventory if shutdown cancels an accepted close. */
+ * Retirement cancels the task. The source drains any remaining line at shutdown. */
 static bool scheduleOrphanClose(server_t *state, ingress_t *ingress)
 {
-    const bool queued = lineScheduleTask(ingress->line, wireguardserverCloseOrphanIngress, state->tunnel, NULL) ==
-                        kLineTaskSubmitAcceptedAsync;
+    const bool queued =
+        lineScheduleTask(ingress->line, tunnelCloseFrom, state->tunnel, NULL) == kLineTaskSubmitAcceptedAsync;
     /* A failed replacement leaves a charged orphan available for another proof.
      * A demotion with no slot must close admission even if its worker is stopping. */
     atomicStore(&ingress->closing, queued || ! ingress->awaiting_proof);

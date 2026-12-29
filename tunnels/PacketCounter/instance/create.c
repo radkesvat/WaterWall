@@ -267,6 +267,16 @@ static bool packetcounterLoadReportAfterMs(packetcounter_tstate_t *state, const 
     return true;
 }
 
+static void packetcounterAbsorbControl(tunnel_t *t, line_t *line)
+{
+    // Either end of a packet chain can terminate here. There is no onward
+    // control path or per-line state. The timer or Stop triggers reporting.
+    // In UdpListener -> WireGuardServer -> PacketCounter, the normal UDP
+    // ingress Finish ends at WireGuardServer. Only the worker packet line reaches us.
+    discard t;
+    discard line;
+}
+
 tunnel_t *packetcounterTunnelCreate(node_t *node)
 {
     tunnel_t *t = packettunnelCreate(node, sizeof(packetcounter_tstate_t), 0);
@@ -276,23 +286,22 @@ tunnel_t *packetcounterTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitU         = &packetcounterTunnelUpstreamInit;
-    t->fnEstU          = &packetcounterTunnelUpstreamEst;
-    t->fnFinishU       = &packetcounterTunnelUpstreamFinish;
-    t->fnPayloadU      = &packetcounterTunnelUpstreamPayload;
-    t->fnPacketPauseU  = &packetcounterTunnelUpstreamPause;
-    t->fnPacketResumeU = &packetcounterTunnelUpstreamResume;
+    t->fnInitU         = packetcounterAbsorbControl;
+    t->fnInitD         = packetcounterAbsorbControl;
+    t->fnEstU          = packetcounterAbsorbControl;
+    t->fnEstD          = packetcounterAbsorbControl;
+    t->fnFinishU       = packetcounterAbsorbControl;
+    t->fnFinishD       = packetcounterAbsorbControl;
+    t->fnPacketPauseU  = packetcounterAbsorbControl;
+    t->fnPacketPauseD  = packetcounterAbsorbControl;
+    t->fnPacketResumeU = packetcounterAbsorbControl;
+    t->fnPacketResumeD = packetcounterAbsorbControl;
+    t->fnPayloadU      = packetcounterTunnelUpstreamPayload;
+    t->fnPayloadD      = packetcounterTunnelDownstreamPayload;
 
-    t->fnInitD         = &packetcounterTunnelDownstreamInit;
-    t->fnEstD          = &packetcounterTunnelDownstreamEst;
-    t->fnFinishD       = &packetcounterTunnelDownstreamFinish;
-    t->fnPayloadD      = &packetcounterTunnelDownstreamPayload;
-    t->fnPacketPauseD  = &packetcounterTunnelDownstreamPause;
-    t->fnPacketResumeD = &packetcounterTunnelDownstreamResume;
-
-    t->onPrepare = &packetcounterTunnelOnPrepair;
+    t->onPrepare = &packetcounterTunnelOnPrepare;
     t->onStart   = &packetcounterTunnelOnStart;
-
+    t->onStop    = &packetcounterTunnelOnStop;
     t->onDestroy = &packetcounterTunnelDestroy;
 
     packetcounter_tstate_t *state    = tunnelGetState(t);

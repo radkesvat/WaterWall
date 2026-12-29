@@ -269,6 +269,7 @@ static void caseOwnerRetryRefusalPublishesAndDrainsOwnedLine(void)
                "PTC retry refusal did not detach and publish the terminal owner line");
     twfRequire(state->owned_lines[0] == fixture.line, "PTC owner registry lost the refused line");
     twfRequire(lineIsAlive(fixture.line), "PTC destroyed its owned line inside the protocol callback");
+    twfRequireEqualU32(twfLineRefCount(fixture.line), 1, "PTC retained more than its creator reference");
     tosRequireAcceptedRequest(1);
     ptcFixtureRequirePacketLineAlive(&fixture);
 
@@ -647,7 +648,7 @@ static void caseResumeWaitsForDeliveryHeadroom(bool entry_limit)
     twfRequire(ls->write_paused, "PTC resumed while ACK records exhausted the budget");
     if (entry_limit)
         tunnelHoldPressure(fixture.next, fixture.line, true);
-    runBridgeTask(fixture.ptc, fixture.line, ptcResumeUpstreamTask);
+    runBridgeTask(fixture.ptc, fixture.line, ptcReleaseDownstreamInput);
     twfRequire(tunnelConsumerPaused(fixture.next, fixture.line, false) &&
                    tunnelInputHeld(fixture.ptc, fixture.line, false),
                "a stale PTC Resume bypassed renewed pressure");
@@ -855,8 +856,8 @@ static void caseScaledSendCapacity(unsigned mode)
                    "PTC retained pause state after admitting the complete FIFO");
         twfRequireEqualU32(ls->pending_bytes, length + later, "draining changed pending acknowledgement totals");
         // A poll retry and an ACK can both observe that the queue has drained.
-        runBridgeTask(fixture.ptc, fixture.line, ptcResumeUpstreamTask);
-        runBridgeTask(fixture.ptc, fixture.line, ptcResumeUpstreamTask);
+        runBridgeTask(fixture.ptc, fixture.line, ptcReleaseDownstreamInput);
+        runBridgeTask(fixture.ptc, fixture.line, ptcReleaseDownstreamInput);
         twfRequire(! tunnelConsumerPaused(fixture.next, fixture.line, false),
                    "PTC released one write hold more than once");
     }

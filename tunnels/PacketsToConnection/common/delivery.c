@@ -151,7 +151,7 @@ void ptcCloseLineTask(tunnel_t *t, line_t *l)
     ptcNextGateLeave(t);
 }
 
-void ptcResumeUpstreamTask(tunnel_t *t, line_t *l)
+void ptcReleaseDownstreamInput(tunnel_t *t, line_t *l)
 {
     ptc_lstate_t *ls = lineGetState(l, t);
     if (ls->write_paused || ls->tcp_pcb == NULL)

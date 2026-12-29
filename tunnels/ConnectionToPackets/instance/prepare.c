@@ -29,7 +29,7 @@ static void ctpQueueWorkerPacketInit(void *worker, void *arg1, void *arg2, void 
     ctpNextGateLeave(t);
 }
 
-void ctpTunnelOnPrepair(tunnel_t *t)
+void ctpTunnelOnPrepare(tunnel_t *t)
 {
     // All workers wait for startup to complete. Queue packet-side Init before
     // any reader's onStart, leaving callback gates closed until our own onStart.

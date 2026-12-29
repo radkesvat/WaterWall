@@ -7,7 +7,7 @@ add_library(WireGuardServer STATIC
   instance/node.c
   instance/create.c
   instance/chain.c
-  instance/prepair.c
+  instance/prepare.c
   instance/start.c
   instance/stop.c
   instance/destroy.c

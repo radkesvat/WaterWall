@@ -41,13 +41,13 @@ static void receive(tunnel_t *t, sbuf_t *packet, void *argument)
 input_result_t wireguardserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, input_t *input)
 {
     sbuf_t        *packet = inputTake(input);
-    server_t      *state = tunnelGetState(t);
-    server_line_t *ls    = lineGetState(line, t);
+    server_t      *state  = tunnelGetState(t);
+    server_line_t *ls     = lineGetState(line, t);
     assert(ls->ingress != NULL);
     if (UNLIKELY(atomicLoad(&ls->ingress->closing)))
     {
         lineReuseBuffer(line, packet);
-        wireguardserverCloseOrphanIngress(t, line);
+        tunnelCloseFrom(t, line);
         return kInputReady;
     }
     receive_t *received = memoryAllocate(sizeof(*received));

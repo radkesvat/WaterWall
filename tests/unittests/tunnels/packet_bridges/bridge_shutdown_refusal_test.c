@@ -235,7 +235,7 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
         require(state->active_lines[kOwner] == ls && state->terminal_lines[kOwner] == NULL &&
                     ctp_flow_map_t_size(&state->flows) == (refuse_submission ? 0U : 1U),
                 "UDP admission lost its borrowed inventory or retained an unexpected flow");
-        require(! tunnelIsEnabledForLine(state->domain_resolver_tunnel, normal_line),
+        require(! tunnelIsEnabledForLine(state->domain_resolver.instance, normal_line),
                 "DomainResolver did not settle its preparation state after UDP Init");
         require(wwLwipEngineEnter(engine, &previous), "UDP owner engine reentry failed");
         require(pcbUsed() == pcb_baseline + (refuse_submission ? 0U : 1U),
@@ -354,18 +354,17 @@ static void setupBridge(void)
     if (udp_init_scenario)
     {
         IP4_ADDR(&state->source_ip, 192, 0, 2, 1);
-        state->mtu                    = 1500;
-        state->domain_strategy        = kDsOnlyIpV4;
-        state->domain_resolver_node   = nodeDomainResolverGet();
-        state->domain_resolver_tunnel = state->domain_resolver_node.createHandle(&state->domain_resolver_node);
-        require(state->domain_resolver_tunnel != NULL, "UDP DomainResolver construction failed");
-        domainresolverTunnelUseLineStrategy(state->domain_resolver_tunnel, true);
-        domainresolverTunnelSetPrepareHook(state->domain_resolver_tunnel,
+        state->mtu                      = 1500;
+        state->dns_policy.strategy      = kDsOnlyIpV4;
+        state->domain_resolver          = nodeDomainResolverGet();
+        state->domain_resolver.instance = state->domain_resolver.createHandle(&state->domain_resolver);
+        require(state->domain_resolver.instance != NULL, "UDP DomainResolver construction failed");
+        domainresolverTunnelUseLineStrategy(state->domain_resolver.instance, true);
+        domainresolverTunnelSetPrepareHook(state->domain_resolver.instance,
                                            bridge,
                                            sizeof(ctp_domain_resolver_lstate_t),
                                            ctpDomainResolverPrepare,
                                            NULL);
-        state->domain_resolver_node.instance = state->domain_resolver_tunnel;
     }
     quiescenceGateInit(&state->prev_gate);
     quiescenceGateInit(&state->next_gate);
@@ -386,7 +385,7 @@ static void setupBridge(void)
 #if TEST_CONNECTION_TO_PACKETS
     if (udp_init_scenario)
     {
-        tunnel_t *resolver = state->domain_resolver_tunnel;
+        tunnel_t *resolver = state->domain_resolver.instance;
         tunnelBind(source, resolver);
         tunnelBind(resolver, bridge);
         tunnel_t *path[] = {source, resolver, bridge, next};

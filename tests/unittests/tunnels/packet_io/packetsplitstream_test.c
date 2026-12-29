@@ -136,9 +136,14 @@ static void checkSplit(bool refuse)
         twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "packet branch startup failed");
         line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
         tunnelNextUpstreamInit(head, packet);
+        tunnelPrevDownstreamInit(down_node.instance, packet);
+        tunnelNextUpstreamEst(head, packet);
+        tunnelPrevDownstreamEst(down_node.instance, packet);
         for (unsigned i = 0; i < 2; ++i)
         {
             tunnelPacketNextUpstreamPause(head, packet);
+            tunnelPacketNextUpstreamResume(head, packet);
+            tunnelPacketPrevDownstreamPause(down_node.instance, packet);
             tunnelPacketPrevDownstreamResume(down_node.instance, packet);
             tunnelNextUpstreamPayload(head, packet, bufferpoolGetSmallBuffer(env.pool));
             tunnelPrevDownstreamPayload(down_node.instance, packet, bufferpoolGetSmallBuffer(env.pool));

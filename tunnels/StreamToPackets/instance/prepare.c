@@ -18,7 +18,7 @@ static void streamtopacketsQueueWorkerPacketInit(void *worker, void *arg1, void 
     }
 }
 
-void streamtopacketsTunnelOnPrepair(tunnel_t *t)
+void streamtopacketsTunnelOnPrepare(tunnel_t *t)
 {
     // Admit every Init before any reader's onStart can enqueue packets.
     for (wid_t wi = 0; wi < getWorkersCount(); wi++)

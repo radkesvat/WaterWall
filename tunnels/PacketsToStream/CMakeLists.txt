@@ -2,7 +2,6 @@
 add_library(PacketsToStream STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     instance/start.c
                     instance/stop.c
