@@ -602,6 +602,59 @@ static void caseDiscardBorrowedInput(void)
     path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
 }
 
+static input_result_t keepInput(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard t;
+    discard line;
+    ++cursor.arrivals;
+    return cursor.retries++ && inputHasItem(input) ? kInputBlocked : kInputReady;
+}
+
+static delivery_result_t acceptOld(void *context)
+{
+    discard context;
+    twfRequire(false, "discarded input reached its commit");
+    return kDeliveryAccept;
+}
+
+static void replaceDiscarded(void *context, bool delivered)
+{
+    line_t *line = context;
+    twfRequire(! delivered, "discarded input was delivered");
+    // The path is idle again. The replacement belongs to new work.
+    tunnelNextUpstreamPayload(path[kB], line, segment("new"));
+}
+
+/* Cancellation settles the old grant while the slot can already take new
+ * input. The result of that delivery decides the gate, not the discard. */
+static void caseSettlementReplacesInput(void)
+{
+    twfSetCase("a settlement during discard submits the replacement input");
+    path[kC]->fnPayloadU = keepInput;
+    cursor               = (cursor_trace_t) {.up = true};
+    line_t *line         = inputLine(kAddressContextTransportTcp);
+    tunnelHoldUpstreamInput(path[kC], line);
+    const tunnel_payload_delivery_t grant = {.context = line, .commit = acceptOld, .settle = replaceDiscarded};
+    twfRequire(tunnelSubmitPayload(path[kB], line, true, segment("old"), NULL, &grant) == kTunnelPayloadQueued,
+               "input passed its gate");
+    cursor.retries = 1;
+    wloopEnterOperation();
+    tunnelDiscardInput(path[kC], line, true);
+    tunnelReleaseUpstreamInput(path[kC], line);
+    wloopLeaveOperation(getCurrentWorkerLoop());
+    twfRequire(cursor.arrivals == 1 && tunnelInputAwaitingResume(path[kC], line, true) &&
+                   tunnelInputBytes(path[kC], line, true) == 3,
+               "the discard reopened the gate of input that arrived after it");
+    const line_direction_t *up = &line->directions[true];
+    twfRequire(up->drainable.bytes == 3 && up->drainable.charge == up->data.charge, "retained input lost its share");
+    tunnelDiscardInput(path[kC], line, true);
+    twfRequire(! up->data.charge && ! up->drainable.charge && ! up->drainable.bytes,
+               "a replaced input stayed on the drainable account");
+    closeHere(path[kA], line);
+    checkDeath(line);
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
+}
+
 static input_result_t waitForWriter(tunnel_t *t, line_t *line, input_t *input)
 {
     if (inputIsRetry(input))

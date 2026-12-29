@@ -121,6 +121,11 @@ static void release(input_t *view, size_t bytes, size_t charge)
         dispatchInputRelease(view->line, view->upstream, (buffer_budget_cost_t) {bytes, charge});
 }
 
+static void refuseStorage(const input_t *view, size_t charge)
+{
+    dispatchRefuseInput(view->line, view->self, view->upstream, charge, kLimitRefusal);
+}
+
 static void cancelTake(input_t *view)
 {
     release(view, 0, view->take_charge);
@@ -413,7 +418,7 @@ bool streamReserveTake(stream_input_t *stream, size_t n)
         size_t charge;
         if (! ordinaryCharge(n, padding, &charge))
         {
-            dispatchAbort(view->line);
+            refuseStorage(view, n);
             return false;
         }
         if (view->self->chain->supports_splice && hasPipeBody(view, head, n))
@@ -427,7 +432,7 @@ bool streamReserveTake(stream_input_t *stream, size_t n)
         }
         if (! view->take_pipe && ! acquire(view, 0, charge))
         {
-            dispatchAbort(view->line);
+            refuseStorage(view, charge);
             return false;
         }
         view->take_charge = charge;
@@ -529,7 +534,7 @@ bool streamCompactPrefix(stream_input_t *stream, size_t n, size_t capacity, size
     *folded = 0;
     if (! packPrefix(view, n, capacity, 0, canExtend(view, n, capacity), folded))
     {
-        dispatchAbort(view->line);
+        refuseStorage(view, 0);
         return false;
     }
     return true;
@@ -642,7 +647,7 @@ const uint8_t *streamPeek(stream_input_t *stream, size_t n)
     return view->peek;
 
 fail:
-    dispatchAbort(view->line);
+    refuseStorage(view, 0);
     return NULL;
 }
 
@@ -817,7 +822,7 @@ static bool retainArrival(input_t *view, size_t max_charge)
             return false;
         if (! packPrefix(view, total, total, padding, false, NULL))
         {
-            dispatchAbort(view->line);
+            refuseStorage(view, 0);
             return false;
         }
         return true;
@@ -844,7 +849,7 @@ static bool retainArrival(input_t *view, size_t max_charge)
         charge = old + extra;
         if (! acquire(view, fresh, view->charged ? extra : charge))
         {
-            dispatchAbort(view->line);
+            refuseStorage(view, view->charged ? extra : charge);
             return false;
         }
     }
@@ -889,7 +894,7 @@ void dispatchInputClose(input_t *view, bool keep)
         return;
     }
     if (keep && ! view->line->aborting)
-        dispatchAbort(view->line);
+        refuseStorage(view, 0);
     while (inputHasItem(view))
         inputDrop(view);
 }

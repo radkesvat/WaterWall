@@ -85,9 +85,9 @@ static void publishPong(void *userdata)
     streamtopacketsSendSensitivePong(ls->writer.owner, ls->writer.carrier);
 }
 
-/* A UDP record may contain several packets. Decode the next one on the
- * carrier, then leave that frame before checking the publication epoch. */
-static void prepareRecord(void *userdata)
+/* Decode the next packet of this read on the carrier, then leave that
+ * frame before checking the publication epoch. */
+static void prepareNext(void *userdata)
 {
     streamtopackets_lstate_t *ls = userdata;
     tunnel_t                 *t  = ls->writer.owner;
@@ -98,7 +98,8 @@ static void prepareRecord(void *userdata)
         tunnelFailLine(t, l);
         return;
     }
-    discard preparePacket(ls, NULL);
+    discard preparePacket(ls,
+                          ipv4streamBeginRead(tunnelInput(t, l, true), &ls->read_input.record, lineGetBufferPool(l)));
 }
 
 /* This independent wake can enter the packet line directly. A cross-line
@@ -118,10 +119,8 @@ static void streamtopacketsContinueInput(void *userdata)
     {
         if (! ls->read_input.ready)
         {
-            if (! ls->read_input.record)
-                break;
-            const bool entered = finishing ? tunnelRunDrain(&ls->read_input.drain, prepareRecord, ls)
-                                           : tunnelRunRoot(t, l, prepareRecord, ls);
+            const bool entered = finishing ? tunnelRunDrain(&ls->read_input.drain, prepareNext, ls)
+                                           : tunnelRunRoot(t, l, prepareNext, ls);
             if (! entered || l->aborting)
                 return;
             if (! ls->read_input.ready)

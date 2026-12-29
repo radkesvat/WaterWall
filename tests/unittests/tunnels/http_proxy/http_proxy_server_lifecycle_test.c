@@ -417,7 +417,7 @@ static void singleExchange(tunnel_chain_t *chain)
         require(opens == 1 && strstr(sent, "GET /a HTTP/1.1\r\n"), "fragmented request lost its target");
         sendBytes(true, ok_response);
         requireExchangeClosed();
-        require(strstr(received, "\r\n\r\nok"), "fragmented request lost its response");
+        require(strstr(received, "\r\n\r\nok") != NULL, "fragmented request lost its response");
         finishCase();
     }
 
@@ -425,7 +425,7 @@ static void singleExchange(tunnel_chain_t *chain)
     sendBytes(false, "HEAD http://a/ HTTP/1.1\r\nHost: a\r\n\r\n");
     sendBytes(true, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n");
     requireExchangeClosed();
-    require(strstr(received, "Content-Length: 1000\r\n"), "HEAD dropped the declared representation size");
+    require(strstr(received, "Content-Length: 1000\r\n") != NULL, "HEAD dropped the declared representation size");
     finishCase();
 
     resetClient(chain);
@@ -459,7 +459,7 @@ static void httpStartupCases(tunnel_chain_t *chain)
                     (session()->connect_at == 0) == establish_on_request,
                 "first write changed the connect deadline without transport Est");
         sendBytes(false, "new");
-        require(strstr(sent, "\r\n\r\noldnew"), "the request body was lost or reordered");
+        require(strstr(sent, "\r\n\r\noldnew") != NULL, "the request body was lost or reordered");
         const unsigned writes = request_writes;
         tunnelPrevDownstreamEst(next, client);
         tunnelPrevDownstreamEst(next, client);
@@ -567,7 +567,7 @@ static void httpBodyCases(tunnel_chain_t *chain)
                          : "POST http://a/ HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n"
                            "Trailer: X-End\r\n\r\n3;x=y\r\nabc\r\n0\r\nX-End: yes\r\n\r\n");
         if (! http10)
-            require(strstr(sent, "3;x=y\r\nabc\r\n0\r\nX-End: yes\r\n\r\n"), "chunked upload lost a trailer");
+            require(strstr(sent, "3;x=y\r\nabc\r\n0\r\nX-End: yes\r\n\r\n") != NULL, "chunked upload lost a trailer");
         sendBytes(true,
                   "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n"
                   "Transfer-Encoding: chunked\r\nTrailer: X-End\r\n\r\n"
@@ -885,7 +885,7 @@ static void pressureCases(tunnel_chain_t *chain)
         sendBytes(true, byte);
     }
     requireExchangeClosed();
-    require(strstr(received, "\r\n\r\nok"), "fragmented response lost data");
+    require(strstr(received, "\r\n\r\nok") != NULL, "fragmented response lost data");
     finishCase();
 }
 

@@ -51,6 +51,45 @@ static input_result_t backendCiphertext(tunnel_t *wire, line_t *line, input_t *i
     return kInputReady;
 }
 
+/* One socket read can hold hundreds of short records. Queues charge the
+ * allocation, so a buffer for each record would exceed a blocked line's limit. */
+static void shortRecords(wloop_t *loop, tunnel_t *wire, line_t *line, bool upstream)
+{
+    twfSetCase(upstream ? "TlsServer gathers short records behind a blocked receiver"
+                        : "TlsClient gathers short records behind a blocked receiver");
+    enum
+    {
+        kRecords = 500,
+        kRecord  = 100,
+        kBytes   = kRecords * kRecord
+    };
+    tls_peer_t *sender   = upstream ? &front : &back;
+    tls_peer_t *reader   = upstream ? &back : &front;
+    tunnel_t   *receiver = reader->tls;
+    (upstream ? tunnelHoldUpstreamInput : tunnelHoldDownstreamInput)(receiver, line);
+    for (unsigned i = 0; i < kRecords; ++i)
+    {
+        uint8_t record[kRecord];
+        for (unsigned j = 0; j < kRecord; ++j)
+            record[j] = (uint8_t) ((i * kRecord + j) % 251);
+        twfRequire(SSL_write(sender->ssl, record, kRecord) == kRecord, "short TLS record");
+    }
+    tlsPeerSubmit(sender, wire, line);
+    twfRequire(lineIsAlive(line) && ! line->aborting, "short records used up the blocked line's budget");
+    const buffer_budget_cost_t cost = lineQueuedCost(line, upstream);
+    twfRequire(cost.bytes == kBytes && cost.charge < 8 * kBytes, "queued records keep mostly empty buffers");
+    (upstream ? tunnelReleaseUpstreamInput : tunnelReleaseDownstreamInput)(receiver, line);
+    for (unsigned i = 0; tunnelDispatchHasRunnableEntries(line); ++i)
+        twfRequire(i < 64 && wloopProcessEvents(loop, 0) >= 0, "gathered records stalled");
+    static uint8_t received[kBytes + 1];
+    size_t         total = 0;
+    for (int n; (n = SSL_read(reader->ssl, received + total, (int) (sizeof(received) - total))) > 0;)
+        total += (size_t) n;
+    twfRequire(total == kBytes, "gathered records lost or repeated bytes");
+    for (size_t i = 0; i < kBytes; ++i)
+        twfRequire(received[i] == (uint8_t) (i % 251), "gathered records changed their order");
+}
+
 static void stackedHandshake(bool coalesced, bool queued)
 {
     twfSetCase(coalesced ? "stacked TLS carries plaintext alongside client Finished"
@@ -125,6 +164,11 @@ static void stackedHandshake(bool coalesced, bool queued)
     twfRequire(! tunnelReceiverPayloadPending(back.tls, line, true) &&
                    SSL_read(back.ssl, plaintext, sizeof(plaintext)) == 5 && memoryEqual(plaintext, "first", 5),
                "outbound TLS lost or reordered the original application input");
+    if (! coalesced)
+    {
+        shortRecords(env.loop, source, line, true);
+        shortRecords(env.loop, wire, line, false);
+    }
     tunnelCloseFrom(source, line);
     twfRequire(! lineIsAlive(line) && egress.next_finish == 1 && ! ingress.prev_finish,
                "stacked TLS did not settle once");

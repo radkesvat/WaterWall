@@ -532,7 +532,7 @@ static void closeExpired(local_idle_item_t *item)
     // Expiry owns the item. During table drain it is already detached.
     line->close_item        = NULL;
     line->close_deadline_ms = 0;
-    dispatchAbort(line);
+    dispatchExpireClose(line);
     lineUnref(line);
 }
 
@@ -545,7 +545,7 @@ bool tunnelDispatchHasTime(line_t *line)
 {
     assert(lineIsOnCurrentWorker(line));
     if (deadlineReached(line))
-        dispatchAbort(line);
+        dispatchExpireClose(line);
     return ! line->aborting;
 }
 
@@ -596,7 +596,7 @@ static bool outputOpen(tunnel_t *self, line_t *line, bool upstream, bool enforce
     if (deadlineReached(line))
     {
         if (enforce_deadline)
-            dispatchAbort(line);
+            dispatchExpireClose(line);
         return false;
     }
     if (! lineTunnelIsAttached(line, self))
@@ -1551,11 +1551,13 @@ static void serviceAction(line_t *line)
         {
             slot->input[up].discard_payloads = false;
             clearInput(line, up, &slot->input[up]);
+            // Open the gate first. A settlement can submit new input, and
+            // the result of that delivery must stand.
+            dispatchApplyInputResult(t, line, up, kInputReady);
             cancelMatching(line, t, up);
             // A settlement can complete this slot's ordered close.
             if (line->aborting || ! lineTunnelIsAttached(line, t))
                 return;
-            dispatchApplyInputResult(t, line, up, kInputReady);
         }
     }
     if (line->aborting)
@@ -1635,9 +1637,12 @@ static void driveNormal(void *userdata)
     wloop_t           *loop     = worker->loop;
     assert(! dispatch->active && ! dispatch->driving);
     const bool yielded = wloopDeferPending(&dispatch->wake);
-    unsigned   events  = yielded ? 0 : kTunnelDispatchQuantum;
+    unsigned   events  = 0;
     if (! yielded)
+    {
+        events                  = max(dispatch->granted, (unsigned) kTunnelDispatchQuantum);
         dispatch->progress_left = kTunnelDispatchQuantum;
+    }
     size_t allowance = 2U * kTunnelPayloadHandoffBytes;
     for (;;)
     {
@@ -1658,7 +1663,13 @@ static void driveNormal(void *userdata)
     }
     dispatch->driving = false;
     loop->on_boundary = NULL;
-    if (queueHasEntries(&dispatch->runnable) || queueHasEntries(&dispatch->progress_ready))
+    const bool more   = queueHasEntries(&dispatch->runnable) || queueHasEntries(&dispatch->progress_ready);
+    if (! more)
+        dispatch->granted = 0;
+    else if (! yielded && ! events)
+        dispatch->granted =
+            dispatch->granted ? min(2U * dispatch->granted, (unsigned) kTunnelDispatchCatchUp) : kTunnelDispatchQuantum;
+    if (more)
     {
         if (! wloopDeferPending(&dispatch->wake) && ! wloopDefer(loop, &dispatch->wake, resumeDispatch, worker))
         {

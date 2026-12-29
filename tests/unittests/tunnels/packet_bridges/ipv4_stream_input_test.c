@@ -650,6 +650,26 @@ static void testDatagramReadBurst(void)
     fixtureTeardown();
 }
 
+static void testPublicationTurn(uint8_t protocol)
+{
+    twfSetCase("one worker turn publishes a whole batch of packets from a read");
+    enum
+    {
+        kTurns = 3
+    };
+    fixtureSetupWithProtocol(protocol);
+    receive(makeInput(0, 0, kTurns * kIpv4StreamTurnPackets * kPacketBytes));
+    for (unsigned turn = 1; turn <= kTurns; ++turn)
+    {
+        discard wloopProcessEvents(f.env.loop, 0);
+        twfRequireEqualU32(f.delivered, turn * kIpv4StreamTurnPackets, "a turn published the wrong number of packets");
+    }
+    drainInput();
+    twfRequire(f.delivered == kTurns * kIpv4StreamTurnPackets && ! readerPaused() && ! unreadBytes(),
+               "the last turn kept bytes or the reader hold");
+    fixtureTeardown();
+}
+
 static void testFinishWithQueuedDatagram(void)
 {
     twfSetCase("UDP Finish waits for a queued datagram and drains all its packets");
@@ -689,6 +709,8 @@ int main(void)
 #else
     testDatagramReadBurst();
     testFinishWithQueuedDatagram();
+    testPublicationTurn(IP_PROTO_TCP);
+    testPublicationTurn(IP_PROTO_UDP);
 #endif
     testLargeBatch(300U * 1024U);
     testLargeBatch(1024U * 1024U);

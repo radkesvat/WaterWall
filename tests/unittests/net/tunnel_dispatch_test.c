@@ -2389,6 +2389,46 @@ static void closeBeforeDrain(tunnel_t *t, line_t *l)
 #include "tunnel_dispatch_managed.h"
 #include "tunnel_dispatch_wake.h"
 
+static input_result_t queueArrivals(tunnel_t *sink, line_t *packet, input_t *input)
+{
+    inputDrop(input);
+    for (unsigned i = 0; i < 3 * kTunnelDispatchQuantum; ++i)
+        tunnelPacketPrevDownstreamPause(sink, packet);
+    return kInputReady;
+}
+
+static void submitArrivals(wevent_t *event)
+{
+    tunnel_t *sink = event->userdata;
+    sendPacket(sink, tunnelchainGetWorkerPacketLine(sink->chain, 0));
+}
+
+static void caseSustainedArrivals(twf_worker_env_t *env, tunnel_t *source, tunnel_t *sink, line_t *packet)
+{
+    twfSetCase("a packet line that gets more than one quantum per turn is still emptied");
+    enum
+    {
+        kArrivals = 3 * kTunnelDispatchQuantum,
+        kTurns    = 32
+    };
+    source->fnPacketPauseD = countFiller;
+    sink->fnPayloadU       = queueArrivals;
+    filler_count           = 0;
+    unsigned emptied       = 0;
+    for (unsigned turn = 0; turn < kTurns; ++turn)
+    {
+        wevent_t event = {.cb = submitArrivals, .userdata = sink};
+        twfRequire(wloopPostEvent(env->loop, &event) && wloopProcessEvents(env->loop, 0) >= 0,
+                   "could not run an arrival turn");
+        emptied += ! lineRunnableEventCount(packet);
+    }
+    twfRequire(emptied, "service fell behind for good, so a producer that waits for an empty queue would starve");
+    while (wloopDeferPending(&env->worker.dispatch.wake))
+        twfRequire(wloopProcessEvents(env->loop, 0) >= 0, "could not drain the last arrivals");
+    twfRequire(filler_count == kTurns * kArrivals && twfLineRefCount(packet) == 1,
+               "sustained arrivals lost an event or retained a reference");
+}
+
 static void casePacketAndStop(twf_worker_env_t *env)
 {
     twfSetCase("mixed packet and normal line fixture");
@@ -2408,6 +2448,7 @@ static void casePacketAndStop(twf_worker_env_t *env)
     line_t         *packet  = tunnelchainGetWorkerPacketLine(chain, 0);
     twfRequirePacketHold(packet);
     casePacketOrder(source, first, sink, packet);
+    caseSustainedArrivals(env, source, sink, packet);
     twfSetCase("packet bytes, persistent lifetime and pending work at quiescence");
     sink->fnPayloadU    = queuePacketBurst;
     sink->onLineCleanup = cleanupDuringPacketBurst;
@@ -2486,6 +2527,13 @@ static void casePacketAndStop(twf_worker_env_t *env)
     boundary.packet_owner          = source;
     admission_trace_t      grant   = {0};
     line_t                *parked  = parkBeforeDrain(&grant);
+    startDropCapture(env);
+    line_t *closing = createLine(path[kA]);
+    tunnelNextUpstreamInit(path[kA], closing);
+    tunnelHoldUpstreamInput(path[kC], closing);
+    tunnelNextUpstreamPayload(path[kB], closing, payload(closing, 'x'));
+    closeHere(path[kA], closing);
+    twfRequire(closing->close_item, "a parked close has no deadline to expire");
     wloopInvokeControlCallback(env->loop, registerShutdownDecisions, packet);
     tunnelDispatchQuiesce(&env->worker);
     twfRequire(! tunnelNotifyPending(path[kA], parked, true, kNotifyDelivery) &&
@@ -2508,6 +2556,9 @@ static void casePacketAndStop(twf_worker_env_t *env)
     checkDeath(queued);
     twfRequire(! grant.commits && ! grant.delivered && grant.settlements == 1, "Stop lost a parked delivery");
     checkDeath(parked);
+    twfRequire(! drop_lines, "shutdown reported a close it expired itself");
+    checkDeath(closing);
+    networkloggerDestroy();
     twfRequireEqualText(events.seq, "k", "drain delivered Finish or lost a queued destructor");
     for (unsigned i = 0; i < kCount; ++i)
         checkRetired(path[i], other_line);
@@ -2593,6 +2644,7 @@ int main(void)
     caseSplitCharge();
     caseEmptyFinish(&env);
     caseDiscardBorrowedInput();
+    caseSettlementReplacesInput();
     caseConcurrentWakes(&env);
     caseCopiedGrant();
     caseNestedWatermarks();
@@ -2648,6 +2700,7 @@ int main(void)
     caseDirectDeliveryExit(&env);
     caseDatagramRoute(&env);
     caseLargeBacklog(&env);
+    caseDropReport(&env);
     caseTransparentAndReuse(env.loop);
     caseBranchRoutes(&env);
     casePacketProgressBypass(&env);

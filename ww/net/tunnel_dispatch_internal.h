@@ -171,9 +171,14 @@ static inline bool dispatchAdmitsNormal(const worker_t *worker)
     return worker->dispatch.phase == kDispatchRunning && ! wloopIsQuiescing(worker->loop);
 }
 
+static const char kLimitRefusal[] = "input limit reached";
+static const char kOwnerRefusal[] = "buffer limit of its owner reached";
+
 worker_t *dispatchWorker(const line_t *line);
 void      dispatchSchedule(worker_t *worker, line_t *line);
 void      dispatchAbort(line_t *line);
+void      dispatchRefuseInput(line_t *line, const tunnel_t *at, bool upstream, size_t charge, const char *reason);
+void      dispatchExpireClose(line_t *line);
 void      dispatchRequestBoundary(worker_t *worker);
 
 void                     resetDispatchSlot(line_dispatch_slot_t *slot);

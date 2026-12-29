@@ -5,8 +5,9 @@ static void applicationChanged(halfduplexclient_pair_t *pair)
 {
     if (! pair->main || ! pair->download)
         return;
-    const bool paused = pairedConsumerPaused(pair->tunnel, pair->main, false);
-    pairedSourcePressure(pair->tunnel, pair->download, false, paused);
+    const bool held   = pairedConsumerPaused(pair->tunnel, pair->main, false);
+    const bool behind = pairedBacklogPaused(pair->tunnel, pair->main, false);
+    pairedSourcePressure(pair->tunnel, pair->download, false, held || behind);
 }
 
 static void transportChanged(halfduplexclient_pair_t *pair)

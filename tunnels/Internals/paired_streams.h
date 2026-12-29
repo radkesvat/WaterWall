@@ -21,6 +21,15 @@ static inline bool pairedConsumerPaused(tunnel_t *t, line_t *destination, bool u
     return tunnelConsumerPaused(t, destination, upstream);
 }
 
+/* A destination can also fall behind without closing its gate, for example
+ * while a parser waits for its next worker turn. Its queue belongs to
+ * another line, so the source's own high water never sees it. */
+static inline bool pairedBacklogPaused(tunnel_t *t, line_t *destination, bool upstream)
+{
+    return tunnelCanSend(t, destination, upstream) && tunnelPayloadShouldYield(destination, upstream) &&
+           tunnelNotifyCapacity(t, destination, upstream, false, SIZE_MAX);
+}
+
 /* Keep the source cursor in place until the destination accepts writes.
  * A sealed output goes through the caller's refusal path. */
 static inline bool pairedWaitWritable(tunnel_t *t, line_t *destination, bool upstream)

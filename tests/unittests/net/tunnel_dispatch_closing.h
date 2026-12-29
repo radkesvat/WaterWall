@@ -3,6 +3,7 @@
 // A single controlled monotonic clock drives both the worker table and
 // the independent sample immediately before an operation enters WW.
 #include "local_widle_table.h"
+#include "loggers/network_logger.h"
 
 static uint64_t clock_ms;
 static bool     advance_clock_once;
@@ -915,4 +916,76 @@ static void caseCompetingCloses(twf_worker_env_t *env)
     path[kC]->fnFinishU  = finishUp;
     clock_ms             = 0;
     wloopUpdateTime(env->loop);
+}
+
+static char     drop_log[1024];
+static unsigned drop_lines;
+
+static void captureDrop(int level, const char *bytes, int length)
+{
+    discard level;
+    ++drop_lines;
+    const size_t count = min((size_t) max(length, 0), sizeof(drop_log) - 1);
+    memoryCopy(drop_log, bytes, count);
+    drop_log[count] = '\0';
+}
+
+static void startDropCapture(twf_worker_env_t *env)
+{
+    logger_t *logger = createNetworkLogger(NULL, false);
+    twfRequire(logger != NULL, "could not create the network logger");
+    loggerSetHandler(logger, captureDrop);
+    env->worker.dispatch.drops = (log_rate_limiter_t) {0};
+    drop_lines                 = 0;
+    drop_log[0]                = '\0';
+}
+
+static void refuseUpload(size_t size, const tunnel_budget_observer_t *owner)
+{
+    line_t *line = createLine(path[kA]);
+    tunnelNextUpstreamInit(path[kA], line);
+    if (owner)
+    {
+        buffer_budget_t *budget = line->directions[true].budget;
+        twfRequire(lineTryRebindBudget(path[kA], line, true, budget, SIZE_MAX), "an empty line refused its owner");
+        lineObserveBudget(path[kA], line, true, owner);
+    }
+    tunnelHoldUpstreamInput(path[kC], line);
+    twfRequire(tunnelSubmitPayload(path[kB], line, true, queuedAllocation(size, 1), NULL, NULL) ==
+                   kTunnelPayloadRefused,
+               "an oversized upload was admitted");
+    checkDeath(line);
+}
+
+static void caseDropReport(twf_worker_env_t *env)
+{
+    twfSetCase("WW reports a connection that it drops itself, a flood in one line");
+    startDropCapture(env);
+    refuseUpload(kLineQueueLimit + 1U, NULL);
+    twfRequire(drop_lines == 1 && strstr(drop_log, "input limit reached (node=<internal>") &&
+                   strstr(drop_log, "direction=upstream, new_bytes=8") && strstr(drop_log, "held_bytes=0, ") &&
+                   strstr(drop_log, "dropped=1, "),
+               "the refused input was silent or lost its reason");
+    refuseUpload(kLineQueueLimit + 1U, NULL);
+    twfRequire(drop_lines == 1, "a flood repeated the report");
+    env->worker.dispatch.drops           = (log_rate_limiter_t) {0};
+    const tunnel_budget_observer_t owner = {.update = refuseParkedCharge};
+    refuseUpload(1, &owner);
+    twfRequire(drop_lines == 2 && strstr(drop_log, "buffer limit of its owner reached"),
+               "a group limit was reported as the line's own");
+    networkloggerDestroy();
+
+    twfSetCase("WW reports a close that outlives its deadline");
+    startDropCapture(env);
+    const uint32_t previous      = GSTATE.line_close_timeout_ms;
+    GSTATE.line_close_timeout_ms = 1;
+    clock_ms                     = __real_getHRTimeUs() / 1000U + 1;
+    line_t *line                 = startClosing(kC);
+    ++clock_ms;
+    expireIdle(env);
+    twfRequire(drop_lines == 1 && strstr(drop_log, "line-close-timeout-ms passed"), "the expired close was silent");
+    checkDeath(line);
+    clock_ms                     = 0;
+    GSTATE.line_close_timeout_ms = previous;
+    networkloggerDestroy();
 }

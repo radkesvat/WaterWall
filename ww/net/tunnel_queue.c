@@ -306,7 +306,7 @@ void dispatchUpdateInput(line_t *line, tunnel_t *t, bool upstream)
     refreshInput(line, slot, upstream);
     refreshReceiver(line, slot);
     if (parked != (dir->parked != 0) && ! observeCost(dir, dir->data.charge, dir->parked != 0))
-        dispatchAbort(line);
+        dispatchRefuseInput(line, t, upstream, 0, kOwnerRefusal);
     dispatchSchedule(getCurrentWorker(), line);
     dispatchNotify(line, upstream);
     dispatchWakeProgress(line);
@@ -426,7 +426,8 @@ tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event)
     buffer_budget_cost_t cost = {0};
     if (! line->is_packet_line && ! reserveEvent(line, event, &cost))
     {
-        dispatchAbort(line);
+        dispatchRefuseInput(
+            line, event->start, event->upstream, cost.charge, event->payload ? NULL : "too many waiting events");
         return NULL;
     }
 
