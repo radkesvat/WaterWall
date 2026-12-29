@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 195
+EXPECTED_TOTAL_ABORTS = 183
 
 
 # ---------------------------------------------------------------------------
@@ -98,18 +98,6 @@ MANIFEST = [
      "shared adapter edge guard: impossible non-payload callback"),
     ("ww/net/adapter.c", "adapterCreate", 1, "LOGF",
      "shared adapter edge guard: invalid edge classification"),
-    ("tunnels/AuthenticationClient/upstream/init.c", "authenticationclientTunnelUpstreamInit", 1, "LOGF",
-     "impossible flow-callback stub: AuthenticationClient upstream/init.c"),
-    ("tunnels/AuthenticationClient/upstream/payload.c", "authenticationclientTunnelUpstreamPayload", 1, "LOGF",
-     "impossible flow-callback stub: AuthenticationClient upstream/payload.c"),
-    ("tunnels/AuthenticationClient/upstream/fin.c", "authenticationclientTunnelUpstreamFinish", 1, "LOGF",
-     "impossible flow-callback stub: AuthenticationClient upstream/fin.c"),
-    ("tunnels/AuthenticationServer/downstream/est.c", "authenticationserverTunnelDownstreamEst", 1, "LOGF",
-     "impossible flow-callback stub: AuthenticationServer downstream/est.c"),
-    ("tunnels/AuthenticationServer/downstream/payload.c", "authenticationserverTunnelDownstreamPayload", 1, "LOGF",
-     "impossible flow-callback stub: AuthenticationServer downstream/payload.c"),
-    ("tunnels/AuthenticationServer/downstream/fin.c", "authenticationserverTunnelDownstreamFinish", 1, "LOGF",
-     "impossible flow-callback stub: AuthenticationServer downstream/fin.c"),
     ("tunnels/PacketSplitStream/upstream/fin.c", "packetsplitstreamTunnelUpstreamFinish", 1, "LOGF",
      "impossible flow-callback stub: PacketSplitStream upstream/fin.c"),
     ("tunnels/PacketSplitStream/downstream/fin.c", "packetsplitstreamTunnelDownstreamFinish", 1, "LOGF",
@@ -132,20 +120,8 @@ MANIFEST = [
      "impossible flow-callback stub: ReverseServer downstream/est.c"),
     ("tunnels/Socks5Server/upstream/est.c", "socks5serverTunnelUpstreamEst", 1, "LOGF",
      "impossible flow-callback stub: Socks5Server upstream/est.c"),
-    ("tunnels/SpeedTestClient/upstream/init.c", "speedtestclientTunnelUpstreamInit", 1, "LOGF",
-     "impossible flow-callback stub: SpeedTestClient upstream/init.c"),
-    ("tunnels/SpeedTestClient/upstream/payload.c", "speedtestclientTunnelUpstreamPayload", 1, "LOGF",
-     "impossible flow-callback stub: SpeedTestClient upstream/payload.c"),
-    ("tunnels/SpeedTestClient/upstream/fin.c", "speedtestclientTunnelUpstreamFinish", 1, "LOGF",
-     "impossible flow-callback stub: SpeedTestClient upstream/fin.c"),
     ("tunnels/SpeedTestClient/common/helpers.c", "speedtestclientDetachStream", 1, "LOGF",
      "owner inventory must identify the exact stream before reporting a result"),
-    ("tunnels/SpeedTestServer/downstream/est.c", "speedtestserverTunnelDownstreamEst", 1, "LOGF",
-     "impossible flow-callback stub: SpeedTestServer downstream/est.c"),
-    ("tunnels/SpeedTestServer/downstream/payload.c", "speedtestserverTunnelDownstreamPayload", 1, "LOGF",
-     "impossible flow-callback stub: SpeedTestServer downstream/payload.c"),
-    ("tunnels/SpeedTestServer/downstream/fin.c", "speedtestserverTunnelDownstreamFinish", 1, "LOGF",
-     "impossible flow-callback stub: SpeedTestServer downstream/fin.c"),
     ("tunnels/StreamToPackets/downstream/fin.c", "streamtopacketsTunnelDownstreamFinish", 1, "LOGF",
      "impossible flow-callback stub: StreamToPackets downstream/fin.c"),
     ("tunnels/TesterClient/downstream/init.c", "testerclientTunnelDownstreamInit", 1, "LOGF",

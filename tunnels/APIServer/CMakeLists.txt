@@ -9,7 +9,7 @@ add_library(APIServer STATIC
     instance/create.c
     instance/destroy.c
     instance/node.c
-    instance/prepair.c
+    instance/prepare.c
     instance/stop.c
     upstream/fin.c
     upstream/init.c

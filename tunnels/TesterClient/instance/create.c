@@ -326,7 +326,7 @@ tunnel_t *testerclientTunnelCreate(node_t *node)
     t->fnFinishD       = &testerclientTunnelDownstreamFinish;
     t->fnPayloadD      = &testerclientTunnelDownstreamPayload;
 
-    t->onPrepare    = &testerclientTunnelOnPrepair;
+    t->onPrepare    = &testerclientTunnelOnPrepare;
     t->onWorkerStop = &testerclientTunnelOnWorkerStop;
     t->onDestroy    = &testerclientTunnelDestroy;
 

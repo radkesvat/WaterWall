@@ -8,6 +8,7 @@
  */
 /* A rejected Send admission must stop Hello handling before Report scheduling. */
 
+#include "SpeedTestServer/interface.h"
 #include "SpeedTestServer/structure.h"
 #include "fixtures/payload_gate.h"
 #include "tunnel_progress.h"
@@ -48,6 +49,7 @@ typedef struct speedtestserver_fixture_s
     tunnel_t        *relay;
     twf_trace_t      trace;
     tunnel_t        *prev;
+    node_t           node;
     tunnel_t        *speed;
     line_t          *line;
     download_peer_t  peer;
@@ -127,15 +129,13 @@ static void fixtureSetupPath(speedtestserver_fixture_t *fixture, twf_trace_t *re
     memoryZero(fixture, sizeof(*fixture));
     twfWorkerEnvSetup(&fixture->env, kSpeedServerTestBufferSize, 0);
 
-    fixture->prev  = twfCreatePrevTunnel(&fixture->trace);
-    fixture->speed = tunnelCreate(NULL, sizeof(speedtestserver_tstate_t), sizeof(speedtestserver_lstate_t));
+    fixture->prev                    = twfCreatePrevTunnel(&fixture->trace);
+    fixture->node                    = nodeSpeedTestServerGet();
+    fixture->node.name               = (char *) "speed";
+    fixture->node.node_settings_json = cJSON_Parse("{\"quiet\":true}");
+    twfRequire(fixture->node.node_settings_json != NULL, "invalid SpeedTestServer fixture settings");
+    fixture->speed = speedtestserverTunnelCreate(&fixture->node);
     twfRequire(fixture->speed != NULL, "failed to create SpeedTestServer fixture tunnel");
-    fixture->speed->fnInitU    = speedtestserverTunnelUpstreamInit;
-    fixture->speed->onLineCleanup = speedtestserverCleanup;
-    fixture->speed->onRetryDownstream = speedtestserverOnProduce;
-    fixture->speed->onProtocolProgress = speedtestserverProgress;
-    fixture->speed->fnFinishU     = speedtestserverTunnelUpstreamFinish;
-    fixture->speed->fnPayloadU = speedtestserverTunnelUpstreamPayload;
     if (relay != NULL)
     {
         fixture->relay             = twfCreatePrevTunnel(relay);
@@ -151,11 +151,6 @@ static void fixtureSetupPath(speedtestserver_fixture_t *fixture, twf_trace_t *re
         twfChainCreate((tunnel_t *[]) {fixture->prev, fixture->speed}, 2, false);
     }
     fixture->prev->fnFinishD = ownerFinish;
-
-    speedtestserver_tstate_t *state = tunnelGetState(fixture->speed);
-    state->report_interval_ms       = 1000;
-    state->quiet                    = true;
-    mutexInit(&state->aggregate_mutex);
 
     g_fixture     = fixture;
     fixture->line = twfObservedLine(fixture->prev);
@@ -199,13 +194,13 @@ static sbuf_t *makeHello(speedtestserver_fixture_t *fixture, uint16_t direction)
 
 static void fixtureTeardownAfterClose(speedtestserver_fixture_t *fixture)
 {
-    speedtestserver_tstate_t *state = tunnelGetState(fixture->speed);
-    mutexDestroy(&state->aggregate_mutex);
     twfReleaseObservedLine(fixture->line);
     twfChainDestroy(fixture->prev->chain);
     if (fixture->relay != NULL)
         tunnelDestroy(fixture->relay);
-    tunnelDestroy(fixture->speed);
+    speedtestserverTunnelDestroy(fixture->speed, wwLifecycleProcessShutdown());
+    cJSON_Delete(fixture->node.node_settings_json);
+    memoryFree(fixture->node.type);
     tunnelDestroy(fixture->prev);
     g_fixture = NULL;
     twfWorkerEnvTeardown(&fixture->env);

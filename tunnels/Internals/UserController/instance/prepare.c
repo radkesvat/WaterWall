@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void usercontrollerTunnelOnPrepair(tunnel_t *t)
+void usercontrollerTunnelOnPrepare(tunnel_t *t)
 {
     usercontroller_tstate_t *ts = tunnelGetState(t);
 

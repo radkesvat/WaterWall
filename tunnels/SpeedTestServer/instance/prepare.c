@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void speedtestserverTunnelOnPrepair(tunnel_t *t)
+void speedtestserverTunnelOnPrepare(tunnel_t *t)
 {
     if (t->prev == NULL)
     {

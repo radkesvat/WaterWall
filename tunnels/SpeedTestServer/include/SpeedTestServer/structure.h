@@ -124,19 +124,14 @@ typedef struct speedtestserver_lstate_s
 
 WW_EXPORT void         speedtestserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *speedtestserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t speedtestserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void speedtestserverTunnelOnPrepair(tunnel_t *t);
+void speedtestserverTunnelOnPrepare(tunnel_t *t);
 
 void speedtestserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void speedtestserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 input_result_t speedtestserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void speedtestserverOnProduce(tunnel_t *t, line_t *l);
 void speedtestserverProgress(tunnel_t *t, line_t *l);
-
-void speedtestserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void speedtestserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-input_result_t speedtestserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void speedtestserverLinestateInitialize(speedtestserver_lstate_t *ls, tunnel_t *t);
 void speedtestserverLinestateDestroy(speedtestserver_lstate_t *ls);

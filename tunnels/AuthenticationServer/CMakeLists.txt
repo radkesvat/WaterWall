@@ -57,9 +57,6 @@ add_library(AuthenticationServer STATIC
                     upstream/init.c
                     upstream/fin.c
                     upstream/payload.c
-                    downstream/est.c
-                    downstream/fin.c
-                    downstream/payload.c
 )
 
 target_include_directories(AuthenticationServer PRIVATE

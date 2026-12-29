@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void speedtestclientTunnelOnPrepair(tunnel_t *t)
+void speedtestclientTunnelOnPrepare(tunnel_t *t)
 {
     tunnel_chain_t *chain = tunnelGetChain(t);
 

@@ -41,7 +41,7 @@ typedef struct usercontroller_worker_state_s
 typedef struct usercontroller_tstate_s
 {
     node_t                                *auth_client_node;   // resolved during create
-    tunnel_t                              *auth_client_tunnel; // resolved during prepair
+    tunnel_t                              *auth_client_tunnel; // resolved during onPrepare
     authenticationclient_policy_listener_t policy_listener;
     usercontroller_worker_state_t         *worker_states;
     wid_t                                  worker_count;
@@ -82,9 +82,8 @@ enum
 
 WW_EXPORT void         usercontrollerTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *usercontrollerTunnelCreate(node_t *node);
-WW_EXPORT api_result_t usercontrollerTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void usercontrollerTunnelOnPrepair(tunnel_t *t);
+void usercontrollerTunnelOnPrepare(tunnel_t *t);
 void usercontrollerTunnelOnStart(tunnel_t *t);
 void usercontrollerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void usercontrollerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);

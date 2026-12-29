@@ -322,16 +322,11 @@ enum
 
 WW_EXPORT void         authenticationclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *authenticationclientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t authenticationclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void authenticationclientTunnelOnStart(tunnel_t *t);
 void authenticationclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void authenticationclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void authenticationclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-
-void authenticationclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void authenticationclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-input_result_t authenticationclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void authenticationclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void authenticationclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);

@@ -254,7 +254,7 @@ int main(void)
     for (size_t i = 1; i < ARRAY_SIZE(tunnels); ++i)
         tunnelBind(tunnels[i - 1], tunnels[i]);
     tunnel_chain_t *chain = twfChainCreate(tunnels, ARRAY_SIZE(tunnels), false);
-    apiserverOnPrepair(api);
+    apiserverOnPrepare(api);
     nodeApiFreeze();
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
     connection = twfObservedLine(source);

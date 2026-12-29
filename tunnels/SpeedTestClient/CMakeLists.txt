@@ -1,16 +1,12 @@
 add_library(SpeedTestClient STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
-                    instance/prepair.c
+                    instance/prepare.c
                     instance/start.c
                     instance/stop.c
                     common/helpers.c
                     common/line_state.c
-                    upstream/init.c
-                    upstream/fin.c
-                    upstream/payload.c
                     downstream/est.c
                     downstream/fin.c
                     downstream/payload.c

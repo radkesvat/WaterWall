@@ -216,7 +216,7 @@ MAIN_THREAD_STARTUP = [
      "save, measurement and session expiry timer creation on the main thread"),
     ("tunnels/SpeedTestClient/instance/start.c", "speedtestclientTunnelOnStart", 1,
      "startup message allocation"),
-    ("tunnels/TesterClient/instance/prepair.c", "testerclientTunnelOnPrepair", 2,
+    ("tunnels/TesterClient/instance/prepare.c", "testerclientTunnelOnPrepare", 2,
      "prepare-time validation"),
     ("tunnels/TesterServer/instance/prepair.c", "testerserverTunnelOnPrepair", 2,
      "packet line validation and per-worker setup admission before readers start"),

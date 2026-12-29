@@ -117,7 +117,7 @@ tunnel_t *usercontrollerTunnelCreate(node_t *node)
     t->fnFinishD  = &usercontrollerTunnelDownstreamFinish;
     t->fnPayloadD = &usercontrollerTunnelDownstreamPayload;
 
-    t->onPrepare        = &usercontrollerTunnelOnPrepair;
+    t->onPrepare        = &usercontrollerTunnelOnPrepare;
     t->onStart          = &usercontrollerTunnelOnStart;
     t->onQuiesceRequest = &usercontrollerTunnelOnQuiesceRequest;
     t->onWorkerStop     = &usercontrollerTunnelOnWorkerStop;

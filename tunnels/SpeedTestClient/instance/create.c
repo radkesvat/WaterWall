@@ -162,7 +162,8 @@ static bool speedtestclientLoadBandwidth(speedtestclient_tstate_t *state, const 
 
 tunnel_t *speedtestclientTunnelCreate(node_t *node)
 {
-    tunnel_t *t = tunnelCreate(node, sizeof(speedtestclient_tstate_t), sizeof(speedtestclient_lstate_t));
+    tunnel_t *t =
+        adapterCreate(node, sizeof(speedtestclient_tstate_t), sizeof(speedtestclient_lstate_t), kAdapterChainHead);
 
     if (! t)
     {
@@ -170,17 +171,14 @@ tunnel_t *speedtestclientTunnelCreate(node_t *node)
     }
 
     t->onLineCleanup = speedtestclientCleanup;
-    t->fnInitU       = &speedtestclientTunnelUpstreamInit;
-    t->fnFinishU     = &speedtestclientTunnelUpstreamFinish;
-    t->fnPayloadU    = &speedtestclientTunnelUpstreamPayload;
     t->fnEstD        = &speedtestclientTunnelDownstreamEst;
     t->fnFinishD     = &speedtestclientTunnelDownstreamFinish;
     t->fnPayloadD    = &speedtestclientTunnelDownstreamPayload;
 
-    t->onRetryUpstream = speedtestclientOnProduce;
+    t->onRetryUpstream    = speedtestclientOnProduce;
     t->onProtocolProgress = speedtestclientProgress;
 
-    t->onPrepare        = &speedtestclientTunnelOnPrepair;
+    t->onPrepare        = &speedtestclientTunnelOnPrepare;
     t->onStart          = &speedtestclientTunnelOnStart;
     t->onQuiesceRequest = &speedtestclientTunnelOnQuiesceRequest;
 

@@ -1,17 +1,13 @@
 add_library(SpeedTestServer STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
-                    instance/prepair.c
+                    instance/prepare.c
                     common/helpers.c
                     common/line_state.c
                     upstream/init.c
                     upstream/fin.c
                     upstream/payload.c
-                    downstream/est.c
-                    downstream/fin.c
-                    downstream/payload.c
 )
 
 target_include_directories(SpeedTestServer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

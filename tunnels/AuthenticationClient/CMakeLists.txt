@@ -18,9 +18,6 @@ add_library(AuthenticationClient STATIC
                     common/progress.c
                     common/status.c
                     common/users_api.c
-                    upstream/init.c
-                    upstream/fin.c
-                    upstream/payload.c
                     downstream/est.c
                     downstream/fin.c
                     downstream/payload.c

@@ -664,7 +664,7 @@ The internal Waterwall API is exposed through:
 #include "AuthenticationClient/interface.h"
 ```
 
-This is intentionally separate from `api.c`, which is the external program API pattern used by all tunnels.
+The client registers its external `status` operation separately in `instance/api.c`.
 
 Other tunnels must not receive or cache raw `user_t *` pointers from `AuthenticationClient`. Instead they use
 `user_handle_t` from `ww/objects/user_handle.h`, which contains:

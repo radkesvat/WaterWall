@@ -1,7 +1,7 @@
 #include "APIServer/structure.h"
 #include "loggers/network_logger.h"
 
-void apiserverOnPrepair(tunnel_t *t)
+void apiserverOnPrepare(tunnel_t *t)
 {
     apiserver_tstate_t *ts = tunnelGetState(t);
     /* Final pool padding is known now. Every possible handler worker must be

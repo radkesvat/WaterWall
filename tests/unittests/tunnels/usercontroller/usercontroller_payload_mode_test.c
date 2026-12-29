@@ -117,7 +117,7 @@ static bool prepare(tunnel_t *controller)
 {
     ww_startup_context_t scope = {0};
     wwStartupContextBegin(&scope);
-    usercontrollerTunnelOnPrepair(controller);
+    usercontrollerTunnelOnPrepare(controller);
     return wwStartupSucceeded(wwStartupContextEnd(&scope));
 }
 
