@@ -480,27 +480,37 @@ static void testAdmission(void)
     teardown();
 }
 
+enum
+{
+    kBatchBytes         = 3 * kUotFramesPerTurn * kUotHeaderSize,
+    kFirstDrainDatagram = 2 * kUotFramesPerTurn + 1
+};
+
 /* Keep the callback boundary open until EOF so a complete batch still
  * waits in the decoder when Finish revokes its scheduled continuation. */
 static void submitBatch(void *context)
 {
-    const bool  *truncated                             = context;
-    uint8_t      wire_bytes[kUotFramesPerTurn * 6 + 1] = {0};
-    const size_t length                                = sizeof(wire_bytes) - 1 + (truncated && *truncated);
+    uint8_t       wire_bytes[kBatchBytes + kUotHeaderSize] = {0};
+    const size_t *length_at_eof                            = context;
+    const size_t  length                                   = length_at_eof ? *length_at_eof : kBatchBytes;
+    twfRequire(length <= sizeof(wire_bytes), "oversized batch fixture");
     decode(node, line, ordinary(wire_bytes, length));
     twfRequire(plain_calls == kUotFramesPerTurn && tunnelInputGated(node, line, decode_upstream) &&
-                   tunnelInputBytes(node, line, decode_upstream) == length - 2 * plain_calls,
+                   tunnelInputBytes(node, line, decode_upstream) == length - kUotHeaderSize * plain_calls,
                "decoder failed to yield a complete batch at its frame limit");
-    if (truncated)
+    if (length_at_eof)
         tunnelCloseFrom(decode_upstream ? prev : next, line);
 }
 
-static void testYield(bool eof, bool truncated)
+static void testYield(bool eof, size_t extra_bytes)
 {
     twfSetCase("yielded empty datagrams drain exactly once before clean or truncated EOF");
     setup(IP_PROTO_TCP);
-    wloopInvokeNormalCallback(env.loop, submitBatch, eof ? &truncated : NULL);
-    twfRequire(plain_calls == 3 * kUotFramesPerTurn && ! plain_length && ! lineInputCost(line, decode_upstream).charge,
+    size_t     length    = kBatchBytes + extra_bytes;
+    const bool truncated = length % kUotHeaderSize != 0;
+    wloopInvokeNormalCallback(env.loop, submitBatch, eof ? &length : NULL);
+    twfRequire(plain_calls == length / kUotHeaderSize && ! plain_length &&
+                   ! lineInputCost(line, decode_upstream).charge,
                "a continuation lost or duplicated a complete empty datagram");
     if (eof)
         twfRequire(! lineIsAlive(line) && line->aborting == truncated && finishes == ! truncated,
@@ -508,6 +518,32 @@ static void testYield(bool eof, bool truncated)
     else
         twfRequire(lineIsAlive(line) && ! tunnelInputGated(node, line, decode_upstream) && ! finishes,
                    "continuation stopped a live decoder or leaked its gate");
+    teardown();
+}
+
+static input_result_t abortDuringDrain(tunnel_t *t, line_t *l, input_t *incoming)
+{
+    inputDrop(incoming);
+    if (++plain_calls == kFirstDrainDatagram)
+        tunnelFailLine(t, l);
+    return kInputReady;
+}
+
+static void testAbortDuringDrain(void)
+{
+    twfSetCase("a receiver aborts on the first datagram of the deferred Finish drain");
+    setup(IP_PROTO_TCP);
+    // Payload and the initial Finish each emit one batch. Another complete
+    // batch remains after the receiver aborts, but no turn may process it.
+    if (decode_upstream)
+        next->fnPayloadU = abortDuringDrain;
+    else
+        prev->fnPayloadD = abortDuringDrain;
+    size_t length = kBatchBytes + kUotHeaderSize;
+    wloopInvokeNormalCallback(env.loop, submitBatch, &length);
+    twfRequire(plain_calls == kFirstDrainDatagram && ! finishes && line->aborting && ! lineIsAlive(line) &&
+                   ! lineInputCost(line, decode_upstream).charge,
+               "Abort delivered another datagram, completed Finish or retained input");
     teardown();
 }
 
@@ -714,9 +750,11 @@ int main(void)
 #endif
     testAdmission();
     testDeferredRanges();
-    testYield(false, false);
-    testYield(true, false);
-    testYield(true, true);
+    testYield(false, 0);
+    testYield(true, 0);
+    testYield(true, 1);
+    testYield(true, kUotHeaderSize);
+    testAbortDuringDrain();
     testByteYield();
     testFailures();
     testStartup();

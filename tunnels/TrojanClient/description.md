@@ -319,8 +319,9 @@ Direct TCP and per-datagram upstream forwarding need no Est or separate
 application output queue. Trojan has no success response; downstream TCP is opaque from Init.
 The client records the TCP request as sent and cancels its timer before
 submitting the request. A nested application payload follows that request
-without a second header. After submission, the client releases its setup
-state and stays on the line to forward events transparently until Finish.
+without a second header. Once the client submits the request and any
+remaining pieces of that upload, it releases its setup state and stays
+on the line to forward events transparently until Finish.
 UDP application and carrier lines remain active for framing and signal mapping.
 
 UDP application lines remain borrowed UDP-facing lines. The client creates one dependent,

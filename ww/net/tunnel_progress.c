@@ -18,34 +18,46 @@ bool tunnelDispatchCanStartBatch(const line_t *line)
            lineRunnableEventCount(line) == 0;
 }
 
-static buffer_budget_cost_t drainableCost(const line_direction_t *dir)
-{
-    return (buffer_budget_cost_t) {.bytes  = dir->queued.bytes + dir->drainable.bytes,
-                                   .charge = dir->queued.charge + dir->drainable.charge};
-}
-
 buffer_budget_cost_t lineDrainableCost(const line_t *line, bool upstream)
 {
-    discard dispatchWorker(line);
-    return drainableCost(&line->directions[upstream]);
+    const line_direction_t *dir  = &line->directions[upstream];
+    buffer_budget_cost_t    cost = {.bytes  = dir->queued.bytes + dir->drainable.bytes,
+                                    .charge = dir->queued.charge + dir->drainable.charge};
+    // Opening a cursor moves its retained items from the slot to the frame.
+    // A nested forward must see what remains, even before that frame returns.
+    for (const tunnel_dispatch_frame_t *frame = dispatchWorker(line)->dispatch.active; frame; frame = frame->parent)
+    {
+        if (frame->line != line || ! frame->opened[upstream] ||
+            ! inputDrainable(slotInput(frame->line, frame->target, upstream)))
+            continue;
+        const input_t *view = &frame->views[upstream];
+        cost.bytes += view->delivered.bytes;
+        cost.charge += view->delivered.charge;
+        if (view->charged && view->arrival.buf)
+        {
+            cost.bytes += sbufGetLength(view->arrival.buf);
+            cost.charge += sbufGetQueueCharge(view->arrival.buf);
+        }
+    }
+    return cost;
 }
 
 /* Only count what this direction can release. Neither traffic in the other
  * direction nor another line sharing the budget can wake this producer. */
-bool dispatchProducerHeld(const line_direction_t *dir, bool resuming)
+bool dispatchProducerHeld(const line_t *line, bool upstream, bool resuming)
 {
-    if (! dir->payloads && ! dir->drainable.charge)
+    const buffer_budget_cost_t backlog = lineDrainableCost(line, upstream);
+    if (! backlog.charge)
         return false;
-    buffer_budget_cost_t limits = dir->budget->limits;
+    const line_direction_t *dir    = &line->directions[upstream];
+    buffer_budget_cost_t    limits = dir->budget->limits;
     limits.charge               = min(dir->ceiling, limits.charge);
-    const buffer_budget_cost_t backlog = drainableCost(dir);
     return resuming ? ! bufferbudgetAtLowWater(backlog, limits) : bufferbudgetAtHighWater(backlog, limits);
 }
 
 bool tunnelProducerShouldYield(const line_t *line, bool upstream)
 {
-    discard dispatchWorker(line);
-    return dispatchProducerHeld(&line->directions[upstream], false);
+    return dispatchProducerHeld(line, upstream, false);
 }
 
 bool tunnelPayloadShouldYield(const line_t *line, bool upstream)
@@ -152,7 +164,7 @@ static uint16_t readyNotifications(line_t *line, line_dispatch_slot_t *slot, boo
     {
         const line_direction_t *dir = &line->directions[up];
         if (dir->payloads >= input->max_pending || dir->queued.bytes >= kTunnelPayloadHandoffBytes ||
-            dispatchProducerHeld(dir, true))
+            dispatchProducerHeld(line, up, true))
             flags &= ~kNotifyCapacity;
     }
     return (uint16_t) flags;

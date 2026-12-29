@@ -2026,19 +2026,22 @@ static input_result_t gatherDirection(line_t *line, input_t *input, size_t expec
         return kInputReady;
     if (up)
     {
-        /* This prefix spans hundreds of retained allocations. The first
-         * peek needs contiguous scratch. A repeat can reuse it, and the
-         * following take can reuse its allowance after the peek expires. */
+        /* Grow across hundreds of fragments. A single working copy
+         * fits alongside the original bytes and the reply reader. */
         const size_t   held   = lineInputCost(line, true).charge;
+        const uint8_t *half   = streamPeek(stream, expected / 2);
+        require(half && half[expected / 2 - 1] == (uint8_t) ((expected / 2 - 1) / kGatherChunk),
+                "declared gather could not inspect the initial half");
         const uint8_t *prefix = streamPeek(stream, expected);
         require(prefix && prefix[0] == 0 && prefix[expected - 1] == (uint8_t) ((expected - 1) / kGatherChunk),
                 "declared gather could not inspect the complete fragmented prefix");
         const size_t working = lineInputCost(line, true).charge;
-        require(working >= held + expected && line->default_budget.used.charge <= line->default_budget.limits.charge,
-                "the declared allowance did not cover charged gather scratch and retained inputs together");
+        require(working == held + expected && line->default_budget.used.charge <= line->default_budget.limits.charge,
+                "a growing gather retained more than its current prefix");
         require(streamPeek(stream, expected) && streamAvailable(stream) == expected &&
                     lineInputCost(line, true).charge == working,
                 "repeat inspection allocated another full prefix or changed the cursor");
+        require(streamReserveTake(stream, expected), "take reservation could not reuse the peek allowance");
     }
     sbuf_t *body = streamTakeBytes(stream, expected);
     require(body && sbufGetLength(body) == expected && sbufGetHeadroom(body) >= 64 && ! inputHasItem(input),

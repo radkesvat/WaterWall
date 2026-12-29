@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_stream.h"
 
 input_result_t preconnectclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
@@ -14,15 +15,15 @@ input_result_t preconnectclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, i
     // this carrier, with their original boundaries, until application Est.
     if (spare->phase != kPreConnectClientSpareActive)
     {
-        if (! inputLength(input))
-            inputDrop(input);
+        stream_input_t *stream = inputStream(input);
+        if (! sbufGetLength(streamArrival(stream)))
+            streamDiscardEmpty(stream);
         else
             tunnelSetInputDrainable(t, l, false, true);
         return kInputReady;
     }
 
-    const bool oversized =
-        inputLength(input) > kTunnelPayloadHandoffBytes || inputCharge(input) > 2U * kTunnelPayloadHandoffBytes;
+    const bool oversized = ! tunnelStreamItemFits(input);
     if (spare->handing_off || oversized)
     {
         spare->handing_off = true;

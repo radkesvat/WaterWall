@@ -213,6 +213,10 @@ static input_result_t recordPacket(tunnel_t *t, line_t *line, input_t *incoming)
     ++f.depth;
     f.max_depth = max(f.max_depth, f.depth);
     twfRequire(line == f.packet_line && lineIsOnCurrentWorker(line), "packet left on the wrong worker/line");
+#ifdef TEST_PACKETS_TO_STREAM
+    // This sink is the packet line's only consumer. WW has already dequeued this packet.
+    twfRequire(lineRunnableEventCount(line) < kIpv4StreamTurnPackets, "more than one packet batch was outstanding");
+#endif
     uint8_t expected[kPacketBytes];
     buildPacket(expected, f.delivered);
     twfRequire(sbufGetLength(buf) == kPacketBytes && memoryEqual(sbufGetRawPtr(buf), expected, kPacketBytes),
@@ -491,6 +495,34 @@ static void testCloseDuringDelivery(void)
     fixtureTeardown();
 }
 
+#ifdef TEST_PACKETS_TO_STREAM
+static void testFinishWithPendingPacket(uint8_t protocol, bool aborting)
+{
+    twfSetCase(aborting ? "Abort cancels the carrier drain waiting on a packet"
+                        : "Finish waits for the first packet before decoding another batch");
+    fixtureSetupWithProtocol(protocol);
+    const unsigned frames = 2 * kIpv4StreamTurnPackets + 3;
+    wloopEnterOperation();
+    receive(makeInput(0, 0, frames * kPacketBytes));
+    closeCarrier();
+    twfRequire(! f.delivered && lineRunnableEventCount(f.packet_line) == 1 &&
+                   tunnelFinishIsDeferred(f.bridge, f.stream_line),
+               "Finish ran ahead of the first packet");
+    if (protocol == IP_PROTO_TCP)
+        twfRequire(unreadBytes() == (frames - 1) * kPacketBytes, "Finish removed the unread suffix from the carrier");
+    if (aborting)
+        tunnelFailLine(f.bridge, f.stream_line);
+    wloopLeaveOperation(f.env.loop);
+    drainInput();
+    twfRequire(f.delivered == (aborting ? 1 : frames) && ! lineIsAlive(f.stream_line) &&
+                   f.stream_line->aborting == aborting && lineIsAlive(f.packet_line),
+               "carrier termination lost a submitted packet or published canceled input");
+    twfRequire(! lineInputCost(f.stream_line, false).charge && ! parserState()->record,
+               "carrier termination retained pending input");
+    fixtureTeardown();
+}
+#endif
+
 static void testLastPacketFeedback(uint32_t bytes)
 {
     twfSetCase("a final packet's queued input retains the existing parser hold");
@@ -649,7 +681,12 @@ static void testFinishWithQueuedDatagram(void)
 
 int main(void)
 {
-#ifndef TEST_PACKETS_TO_STREAM
+#ifdef TEST_PACKETS_TO_STREAM
+    testFinishWithPendingPacket(IP_PROTO_TCP, false);
+    testFinishWithPendingPacket(IP_PROTO_TCP, true);
+    testFinishWithPendingPacket(IP_PROTO_UDP, false);
+    testFinishWithPendingPacket(IP_PROTO_UDP, true);
+#else
     testDatagramReadBurst();
     testFinishWithQueuedDatagram();
 #endif

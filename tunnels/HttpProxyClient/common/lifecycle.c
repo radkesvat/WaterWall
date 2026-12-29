@@ -56,6 +56,14 @@ void hpcClose(tunnel_t *t, line_t *l)
 {
     tunnelCloseFrom(t, l);
 }
+
+/* A parked writer may have only a delivered suffix. Writes already
+ * submitted to the next receiver keep their place ahead of Finish. */
+static bool owesInput(tunnel_t *t, line_t *l, bool up)
+{
+    return (tunnelInputBytes(t, l, up) || tunnelReceiverPayloadPending(t, l, up)) && ! tunnelStreamReaderGone(t, l, up);
+}
+
 static void timeout(wtimer_t *timer)
 {
     hpc_lstate_t *ls  = weventGetUserdata(timer);
@@ -81,7 +89,7 @@ static void timeout(wtimer_t *timer)
              header    ? ts->header_timeout
              : connect ? ts->connect_timeout
                        : ts->idle_timeout);
-        if (hpcResponseBodyIncomplete(ls) || tunnelReceiverPayloadPending(t, l, true))
+        if (hpcResponseBodyIncomplete(ls) || owesInput(t, l, true) || owesInput(t, l, false))
             tunnelFailLine(t, l);
         else
             hpcClose(t, l);

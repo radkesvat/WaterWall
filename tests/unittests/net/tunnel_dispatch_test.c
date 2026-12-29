@@ -2593,6 +2593,8 @@ int main(void)
     caseEmptyFinish(&env);
     caseDiscardBorrowedInput();
     caseConcurrentWakes(&env);
+    caseCopiedGrant();
+    caseNestedWatermarks();
     casePartialDirections();
     caseInputRefusal();
     caseBothBudgetsFull(&env);

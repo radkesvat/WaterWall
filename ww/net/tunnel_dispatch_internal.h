@@ -158,6 +158,11 @@ static inline bool inputHeld(const tunnel_input_t *input)
     return input->gates != 0;
 }
 
+static inline bool inputDrainable(const tunnel_input_t *input)
+{
+    return input->drainable || (input->gates & kInputCallback);
+}
+
 /* Owner only. The loop can close admission before dispatcher quiescence.
  * A pending stop request leaves the current turn admitted. */
 static inline bool dispatchAdmitsNormal(const worker_t *worker)
@@ -197,7 +202,7 @@ void dispatchRunCallback(line_t *line, tunnel_t *self, TunnelDrainFn run, void *
 
 void dispatchRefreshProgress(line_t *line, line_dispatch_slot_t *slot);
 bool dispatchMayRun(line_t *line, tunnel_t *owner, bool drain);
-bool dispatchProducerHeld(const line_direction_t *dir, bool resuming);
+bool dispatchProducerHeld(const line_t *line, bool upstream, bool resuming);
 void dispatchReleaseInput(tunnel_t *t, line_t *line, bool up);
 void dispatchFlowAttach(line_t *line, tunnel_t *receiver, tunnel_t *predecessor);
 void dispatchFlowSealed(line_t *line, line_dispatch_slot_t *slot, bool upstream);

@@ -6,10 +6,10 @@
 static void onSniffTimeout(wtimer_t *timer)
 {
     sniffrouter_lstate_t *ls = weventGetUserdata(timer);
-    assert(ls->sniff_timer == timer && ls->route_kind == kSniffRouteUndecided);
+    assert(ls->sniff_timer == timer && ! ls->committed);
     ls->sniff_timer = NULL;
-    if (tunnelDispatchAdmitCallback(ls->waiting.line, ls->waiting.router))
-        tunnelCloseFrom(ls->waiting.router, ls->waiting.line);
+    if (tunnelDispatchAdmitCallback(ls->line, ls->router))
+        tunnelCloseFrom(ls->router, ls->line);
 }
 
 static void waitForMoreInput(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, uint32_t timeout_ms)
@@ -25,16 +25,15 @@ static void waitForMoreInput(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, u
         tunnelCloseFrom(t, l);
         return;
     }
-    ls->waiting.router = t;
-    ls->waiting.line   = l;
+    ls->router = t;
+    ls->line   = l;
     weventSetUserData(ls->sniff_timer, ls);
 }
 
 void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target)
 {
     wtimerDeleteAndClear(&ls->sniff_timer);
-    ls->selected_target = target;
-    ls->route_kind      = target != NULL ? kSniffRouteTarget : kSniffRouteDefault;
+    ls->committed = true;
     if (! routerinputReplay(&ls->input, t, l, target != NULL ? target : t->next))
         return;
     // A configured target remains a routing decision even when it names next.
@@ -45,7 +44,7 @@ void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tu
 input_result_t sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *incoming)
 {
     sniffrouter_lstate_t *ls = lineGetState(l, t);
-    if (ls->route_kind != kSniffRouteUndecided)
+    if (ls->committed)
     {
         inputForward(incoming);
         return kInputReady;

@@ -54,27 +54,6 @@ static bool keepaliveclientStopIfClosing(keepaliveclient_lstate_t *ls)
     return true;
 }
 
-static void keepaliveclientSendFrame(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t kind)
-{
-    const uint32_t length = sbufGetLength(buf);
-    assert(length <= kKeepAliveMaxPayloadChunkSize);
-    assert(t->node->required_padding_left >= kKeepAliveFramePrefixSize);
-    buf = sbufEnsureHeadroom(lineGetBufferPool(l), buf, kKeepAliveFramePrefixSize);
-    /* Only the real left padding is written, including for a private-pipe body. */
-    uint8_t *header         = sbufShiftLeft(buf, kKeepAliveFramePrefixSize);
-    uint32_t network_length = htonl(length + kKeepAliveFrameTypeSize);
-    sbufByteCopy(header, &network_length, sizeof(network_length));
-    header[kKeepAliveFrameLengthSize] = kind;
-    tunnelNextUpstreamPayload(t, l, buf);
-}
-
-static void keepaliveclientSendControlFrame(tunnel_t *t, line_t *l, uint8_t kind)
-{
-    sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(l));
-    sbufSetLength(buf, 0);
-    keepaliveclientSendFrame(t, l, buf, kind);
-}
-
 static bool keepaliveclientCheckPongDeadline(tunnel_t *t, line_t *l, uint64_t now)
 {
     keepaliveclient_lstate_t *ls = lineGetState(l, t);
@@ -86,24 +65,6 @@ static bool keepaliveclientCheckPongDeadline(tunnel_t *t, line_t *l, uint64_t no
         return false;
     }
     return true;
-}
-
-void keepaliveclientSendNormalFrameUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    if (sbufGetLength(buf) == 0)
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
-    buffer_pool_t *pool = lineGetBufferPool(l);
-    while (sbufGetLength(buf) > kKeepAliveMaxPayloadChunkSize)
-    {
-        const uint32_t bytes = kKeepAliveMaxPayloadChunkSize;
-        sbuf_t        *frame = sbufIsSplice(buf) ? bufferpoolGetSpliceBuffer(pool) : NULL;
-        frame                = sbufMoveRangeTo(pool, buf, frame, bytes, bytes, bufferpoolGetLargeBufferPadding(pool));
-        keepaliveclientSendFrame(t, l, frame, kKeepAliveFrameKindNormal);
-    }
-    keepaliveclientSendFrame(t, l, buf, kKeepAliveFrameKindNormal);
 }
 
 void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l, input_t *input)
@@ -119,7 +80,7 @@ void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l, input_t *inp
         if (kind == kKeepAliveFrameKindNormal)
             tunnelPrevDownstreamPayload(t, l, body);
         else if (kind == kKeepAliveFrameKindPing)
-            keepaliveclientSendControlFrame(t, l, kKeepAliveFrameKindPong);
+            keepaliveSendControl(t, l, kKeepAliveFrameKindPong, true);
         else if (ts->sensitive_mode && ls->awaiting_pong && ! keepaliveclientStopIfClosing(ls))
         {
             /* The final Pong bytes can wait in the worker FIFO while
@@ -189,7 +150,7 @@ static bool keepaliveclientSendPingFrame(tunnel_t *t, line_t *l)
         ls->pong_deadline_item = keepaliveclientCreateIdleItem(
             t, l, &ls->pong_deadline_item, keepaliveclientPongDeadlineExpired, ts->tolerance_ms);
     }
-    keepaliveclientSendControlFrame(t, l, kKeepAliveFrameKindPing);
+    keepaliveSendControl(t, l, kKeepAliveFrameKindPing, true);
     return lineCanStartWork(l, t);
 }
 

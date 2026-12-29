@@ -223,6 +223,7 @@ void packetstostreamResetOutputLineState(tunnel_t *t, line_t *packet_line, packe
 {
     // Carrier notifications retire with its slot. The packet line survives.
     tunnelCancelNotify(t, packet_line, true, kNotifyIdle);
+    tunnelCancelNotify(t, packet_line, false, kNotifyIdle);
     ls->line             = NULL;
     ls->paused           = false;
     ls->awaiting_pong    = false;
@@ -344,6 +345,14 @@ void packetstostreamProgress(tunnel_t *t, line_t *line)
     line_t                   *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), lineGetWID(line));
     packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
     line_t                   *carrier     = ls->line;
+    if (tunnelNotified(t, line, false, kNotifyIdle))
+    {
+        // The packet batch settled. Reopen the cursor on the carrier's own drain turn.
+        assert(line == packet_line && carrier);
+        if (! tunnelRequestTurn(t, carrier, false, true))
+            tunnelFailLine(t, carrier);
+        return;
+    }
     if (! carrier || ! lineCanStartWork(carrier, t) || ! tunnelCanSend(t, carrier, true))
         return;
 

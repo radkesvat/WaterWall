@@ -40,8 +40,7 @@ void streamfragmenterTryTransparent(tunnel_t *t, line_t *l)
         ls->protocol == kStreamFragmenterCollecting || tunnelInputHasItem(t, l, true) ||
         tunnelReceiverPayloadPending(t, l, true) || tunnelRetryPending(t, l, true))
         return;
-    if (ts->timed && getHRTimeUs() >= ls->deadline_us)
-        ls->exhausted = true;
+    // An earlier hop can still hold an eligible arrival. Only the arrival timestamp ends timed scope.
     if (! ls->exhausted && ! (ts->tls_hello_fragment && ls->protocol == kStreamFragmenterOpaque))
         return;
 

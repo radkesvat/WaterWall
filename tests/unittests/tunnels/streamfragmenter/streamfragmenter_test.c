@@ -384,6 +384,37 @@ static void limitedEmptyArrival(void)
     cJSON_Delete(limit.node_settings_json);
     memoryFree(limit.type);
 }
+
+static void limitedTimedArrivals(void)
+{
+    node_t limit = nodeSpeedLimitGet();
+    limit.node_settings_json =
+        cJSON_Parse("{\"limit-mode\":\"per-line\",\"work-mode\":\"pause\",\"bytes-per-sec\":12}");
+    tunnel_t *limiter = limit.createHandle(&limit);
+    require(limiter != NULL, "SpeedLimit constructor");
+    openChain("{\"mode\":\"timed\",\"duration-ms\":10,\"cuts\":[[2,20,100]]}", limiter);
+
+    // Both arrive inside the window. Only the first reaches the fragmenter before its delay expires.
+    tunnelNextUpstreamPayload(previous, line, input("abcd", 4));
+    tunnelNextUpstreamPayload(previous, line, input("EFGH", 4));
+    require(! writes && tunnelReceiverPayloadPending(limiter, line, true) &&
+                ! tunnelReceiverPayloadPending(fragmenter, line, true),
+            "second arrival did not wait at the limiter");
+    advance(20000);
+    require(writes == 2 && lengths[0] == 2 && lengths[1] == 2 && ! strcmp(output, "abcd"),
+            "timed eligibility ended with an earlier arrival still at the limiter");
+    advance(20000);
+    require(writes == 4 && lengths[2] == 2 && lengths[3] == 2 && ! strcmp(output, "abcdEFGH"),
+            "the delayed arrival lost its cuts or its place");
+    tunnelNextUpstreamPayload(previous, line, input("IJKL", 4));
+    require(writes == 5 && lengths[4] == 4 && ! strcmp(output, "abcdEFGHIJKL"),
+            "an out-of-window arrival was fragmented");
+    requireTransparent();
+    closeLine();
+    tunnelDestroy(limiter);
+    cJSON_Delete(limit.node_settings_json);
+    memoryFree(limit.type);
+}
 #endif
 
 static void configuration(void)
@@ -1883,6 +1914,7 @@ int main(void)
     configuration();
 #ifdef WW_FRAGMENTER_TEST_SPEED_LIMIT
     limitedEmptyArrival();
+    limitedTimedArrivals();
 #endif
     boundaries();
     timersAndFifo();
@@ -1906,6 +1938,7 @@ int main(void)
     {
 #ifdef WW_FRAGMENTER_TEST_SPEED_LIMIT
         limitedEmptyArrival();
+        limitedTimedArrivals();
 #endif
         boundaries();
         timersAndFifo();

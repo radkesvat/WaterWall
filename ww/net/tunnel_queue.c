@@ -200,10 +200,14 @@ static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, buf
     line_direction_t *dir      = &line->directions[upstream];
     if (! bufferbudgetTryGetCost(event->payload, cost))
         return false;
-    if (cost->charge > SIZE_MAX - sizeof(*event))
+    const size_t context = event->delivery.context_size;
+    if (context > SIZE_MAX - sizeof(*event) || cost->charge > SIZE_MAX - sizeof(*event) - context)
         return false;
-    cost->charge += sizeof(*event);
+    cost->charge += sizeof(*event) + context;
     const bool parked = dir->parked || inputHeld(slotInput(line, event->start, upstream));
+    // A receiver can consume the last held item and refill this direction
+    // before its cursor closes. Observe the actual low point first.
+    dispatchUpdateProducerLimits(line, upstream);
     if (! acquireData(dir, *cost, parked))
         return false;
     dir->queued.charge += cost->charge;
@@ -428,6 +432,11 @@ tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event)
     tunnel_dispatch_entry_t *entry = memoryAllocate(sizeof(*entry));
     *entry                         = *event;
     entry->cost                    = cost;
+    if (entry->delivery.context_size)
+    {
+        entry->delivery.context = memoryAllocate(entry->delivery.context_size);
+        memoryCopy(entry->delivery.context, event->delivery.context, entry->delivery.context_size);
+    }
     if (line->backlog_count++ == 0)
     {
         lineRef(line);
@@ -451,9 +460,8 @@ tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event)
     return entry;
 }
 
-/* Transfer the buffer charge into the delivered view without reacquiring
- * it. Cancellation releases the whole event. The caller owns a logical
- * hold and settles the delivery grant separately. */
+/* A delivered buffer moves into the view. A canceled buffer is released
+ * here. In both paths the grant copy stays charged until settlement. */
 void dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry, bool transfer)
 {
     line_t               *line  = entry->line;
@@ -476,13 +484,16 @@ void dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry, bool transfer)
             line_direction_t *dir = &line->directions[up];
             dir->queued.charge -= entry->cost.charge;
             dir->queued.bytes -= entry->cost.bytes;
-            dispatchInputRelease(line, up, transfer ? (buffer_budget_cost_t) {.charge = sizeof(*entry)} : entry->cost);
+            buffer_budget_cost_t release = transfer ? (buffer_budget_cost_t) {.charge = sizeof(*entry)} : entry->cost;
+            if (! transfer)
+                release.charge -= entry->delivery.context_size;
+            dispatchInputRelease(line, up, release);
         }
     }
     entry->release_line = --line->backlog_count == 0;
     dispatchSchedule(getCurrentWorker(), line);
-    // Observe low water before a receiver can refill this direction.
-    // Ready callbacks still recheck on entry after delivery or settlement.
-    if (! line->is_packet_line && entry->payload)
+    // During transfer the buffer has left the queue but has yet to enter
+    // the receiving frame. Sample after consumption or rejection instead.
+    if (! line->is_packet_line && entry->payload && ! transfer)
         dispatchUpdateProducerLimits(line, up);
 }

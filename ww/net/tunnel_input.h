@@ -34,8 +34,9 @@ uint64_t inputTimeMS(const input_t *input);
 
 /* NULL for records (including packets) and unresolved transport.
  * Byte operations require 0 < n <= streamAvailable(stream).
- * A peek expires on mutation or return. A failed peek or take returns
- * NULL and fails the normal line. Stop processing immediately. */
+ * A peek expires on the next peek, take reservation, cursor mutation or
+ * callback return. A failed peek or take returns NULL and fails the
+ * normal line. Stop processing immediately. */
 stream_input_t     *inputStream(input_t *input);
 size_t              streamAvailable(const stream_input_t *stream);
 const uint8_t      *streamPeek(stream_input_t *stream, size_t n);
@@ -44,15 +45,16 @@ WW_MUST_USE sbuf_t *streamTakeBytes(stream_input_t *stream, size_t n);
 
 /* Byte-only decoders can discard all empty segments and allow coalescing
  * when this turn ends. Omit for protocols that observe individual arrivals.
- * Before mutation, streamArrival borrows the newly delivered segment
+ * Before peeking or mutating, streamArrival borrows the newly delivered segment
  * (NULL on retry or Finish), even behind an unread prefix. */
 void          streamDiscardEmpty(stream_input_t *stream);
 const sbuf_t *streamArrival(const stream_input_t *stream);
 uint64_t      streamArrivalTimeUS(const stream_input_t *stream);
 
-/* Account for a split before acquiring a delivery grant. A matching take
- * uses the reservation. Cancel, any other mutation and callback return
- * release an unused reservation. Failure already stopped the line. */
+/* Finish peeking before reserving a take. A peek can change headroom.
+ * Reserve before acquiring a delivery grant, then take the matching
+ * range or cancel before peeking again. A cursor mutation or callback
+ * return releases an unused reservation. Failure already stopped the line. */
 WW_MUST_USE bool streamReserveTake(stream_input_t *stream, size_t n);
 void             streamCancelTake(stream_input_t *stream);
 

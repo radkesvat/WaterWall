@@ -151,8 +151,8 @@ static delivery_result_t speedlimitCommitDelivery(void *context)
 
 static void speedlimitSettleDelivery(void *context, bool delivered)
 {
-    speedlimit_delivery_t *grant    = context;
-    speedlimit_tstate_t   *settings = tunnelGetState(grant->owner);
+    const speedlimit_delivery_t *grant    = context;
+    speedlimit_tstate_t         *settings = tunnelGetState(grant->owner);
     if (! delivered &&
         (settings->limit_mode != kSpeedLimitLimitModePerLine || lineCanStartWork(grant->line, grant->owner)))
     {
@@ -163,7 +163,6 @@ static void speedlimitSettleDelivery(void *context, bool delivered)
         bucket->tokens_units += min(grant->units, settings->bucket_capacity_units - bucket->tokens_units);
         speedlimitReleaseBucket(settings, bucket);
     }
-    memoryFree(grant);
 }
 
 static void speedlimitForwardGranted(tunnel_t *t, line_t *line, bool upstream, sbuf_t *buffer)
@@ -176,10 +175,11 @@ static void speedlimitForwardGranted(tunnel_t *t, line_t *line, bool upstream, s
             tunnelPrevDownstreamPayload(t, line, buffer);
         return;
     }
-    speedlimit_delivery_t *grant = memoryAllocate(sizeof(*grant));
-    *grant = (speedlimit_delivery_t) {t, line, (uint64_t) sbufGetLength(buffer) * kSpeedLimitUnitsPerByte};
-    const tunnel_payload_delivery_t delivery = {
-        .context = grant, .commit = speedlimitCommitDelivery, .settle = speedlimitSettleDelivery};
+    speedlimit_delivery_t           grant    = {t, line, (uint64_t) sbufGetLength(buffer) * kSpeedLimitUnitsPerByte};
+    const tunnel_payload_delivery_t delivery = {.context      = &grant,
+                                                .context_size = sizeof(grant),
+                                                .commit       = speedlimitCommitDelivery,
+                                                .settle       = speedlimitSettleDelivery};
     discard tunnelSubmitPayload(t, line, upstream, buffer, NULL, &delivery);
 }
 

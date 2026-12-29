@@ -39,6 +39,7 @@ static size_t          second_up_headroom, last_down_headroom;
 static bool            in_init, init_est, init_pause, init_resume, init_finish, source_in_est, rewrite_target;
 static unsigned        on_write, write_action, on_receive, receive_action, close_signal;
 static bool            late_init, quiesce_in_init;
+static const char     *early_response;
 
 static bool close_source, close_next;
 
@@ -270,6 +271,12 @@ static input_result_t nextPayload(tunnel_t *t, line_t *l, input_t *input)
     sent[sent_length] = 0;
     lineReuseBuffer(l, b);
     ++writes;
+    if (writes == 2 && early_response)
+    {
+        /* Queue both events at the busy proxy, response first. */
+        sendText(true, early_response);
+        sendText(false, "late");
+    }
     if (writes == on_write)
     {
         unsigned selected = write_action;
@@ -980,6 +987,32 @@ static void framing(void)
 }
 static void reentry(void)
 {
+    testCaseSet("complete response with another upload waiting");
+    static const char *replies[] = {"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+                                    "HTTP/1.1 204 No Content\r\n\r\n"};
+    for (size_t i = 0; i < ARRAY_SIZE(replies); ++i)
+    {
+        openLine(chunk_settings);
+        tunnelHoldDownstreamInput(prev, line);
+        early_response = replies[i];
+        sendText(false, "old");
+        early_response      = NULL;
+        const bool has_body = i != 2;
+        if (has_body)
+        {
+            require(! received_length && ! previous_finishes && tunnelReceiverPayloadPending(prev, line, false),
+                    "the early response did not wait for the reader");
+            tunnelReleaseDownstreamInput(prev, line);
+            settleClient();
+        }
+        require(! lineIsAlive(line) && ! line->aborting && previous_finishes == 1 && finishes == 1 &&
+                    ! stringCompare(received, has_body ? "ok" : "") && writes == 3 && ! strstr(sent, "late") &&
+                    ! lineInputCost(line, true).charge && ! lineInputCost(line, false).charge,
+                "a later upload displaced the final response or leaked after completion");
+        closeLine();
+    }
+    testCaseSet("proxy reentry");
     for (unsigned event = 1; event <= 7; ++event)
     {
         openLine(chunk_settings);
@@ -1330,6 +1363,70 @@ static void submitChunkAndFinish(void *userdata)
     tunnelCloseFrom(prev, line);
 }
 
+static void connectIdleTimeout(void)
+{
+    testCaseSet("CONNECT idle close with a held receiver or a retained suffix");
+    for (unsigned up = 0; up < 2; ++up)
+        for (size_t suffix = 0; suffix <= 1; ++suffix)
+        {
+            openLine(connect_settings);
+            sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
+            tunnel_t *reader = up ? next : prev;
+            tunnelHoldInput(reader, line, up);
+            const size_t n = kTunnelPayloadHandoffBytes + suffix;
+            sbuf_t      *b = hpcBuffer(line, n);
+            memorySet(sbufGetMutablePtr(b), 'x', n);
+            sbufSetLength(b, n);
+            if (up)
+                tunnelNextUpstreamPayload(prev, line, b);
+            else
+                tunnelPrevDownstreamPayload(next, line, b);
+            settleClient();
+            require(tunnelReceiverPayloadPending(reader, line, up) && ! tunnelReceiverPayloadPending(proxy, line, up) &&
+                        tunnelInputBytes(proxy, line, up) == suffix,
+                    "expected one handoff at the reader and only the suffix at the proxy");
+
+            hpc_lstate_t *ls = lineGetState(line, proxy);
+            ls->progress_at  = hpcNow(line) - 300000;
+            ls->timer->cb((wevent_t *) ls->timer);
+            if (suffix)
+                require(! lineIsAlive(line) && line->aborting && ! previous_finishes && ! finishes,
+                        "idle timeout silently discarded a retained CONNECT suffix");
+            else
+            {
+                require(lineIsAlive(line) && ! line->aborting, "idle timeout canceled the reader's queued write");
+                tunnelReleaseInput(reader, line, up);
+                settleClient();
+                require(! lineIsAlive(line) && ! line->aborting && previous_finishes == 1 && finishes == 1 &&
+                            (up ? writes == 2 : received_length == n),
+                        "idle close overtook a submitted CONNECT write");
+            }
+            closeLine();
+        }
+}
+
+static void emptyResponseProgress(void)
+{
+    testCaseSet("empty arrivals behind a partial chunk size leave the idle deadline intact");
+    openLine(get_settings);
+    sendText(true, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1");
+    hpc_lstate_t  *ls    = lineGetState(line, proxy);
+    wloop_t       *loop  = getWorkerLoop(0);
+    const uint64_t start = ls->progress_at;
+    loop->cur_hrtime     = (start + 500) * 1000;
+    sendText(true, "");
+    sendText(true, "");
+    require(ls->progress_at == start, "empty response input refreshed idle time");
+    sendText(true, "0");
+    require(ls->progress_at == start + 500, "new chunk input did not refresh idle time");
+    loop->cur_hrtime = (ls->progress_at + 300000) * 1000;
+    sendText(true, "");
+    ls->timer->cb((wevent_t *) ls->timer);
+    require(! lineIsAlive(line) && line->aborting, "empty response input prevented idle expiry");
+    closeLine();
+    wloopUpdateTime(loop);
+}
+
 static void limitsAndTimers(void)
 {
     testCaseSet("proxy upload limits and deadlines");
@@ -1460,6 +1557,8 @@ int main(void)
     ordinaryReadPreferences();
     connectReadPressure();
     fullQueue();
+    connectIdleTimeout();
+    emptyResponseProgress();
     limitsAndTimers();
     additionalBoundaries();
 #if WW_HAVE_SPLICE

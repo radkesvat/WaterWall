@@ -2,5 +2,5 @@
 
 void udpovertcpclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
 {
-    discard udpovertcpDecode(t, l, tunnelInput(t, l, false), false, true);
+    udpovertcpFinish(t, l, false);
 }

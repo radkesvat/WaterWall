@@ -1,5 +1,11 @@
 #pragma once
 
+#if WW_HAVE_SPLICE && ! defined(NDEBUG)
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#endif
+
 /* Exercise WW's cursor on a stream-only path, using the same real private
  * pipes, read counters, worker and recycle ledger as the framing fixture.
  * The server build receives upstream. The client build receives downstream. */
@@ -104,8 +110,9 @@ static input_result_t cursorSplit(tunnel_t *self, line_t *l, input_t *view)
     measuring           = true;
     measured_reads      = 0;
     const uint8_t *one  = streamPeek(stream, 1);
+    twfRequire(one && *one == 'a', "wrong first byte");
     const uint8_t *four = streamPeek(stream, 4);
-    twfRequire(one && four && *one == 'a' && ! memcmp(four, "abcd", 4), "gather lost an earlier peek");
+    twfRequire(four && ! memcmp(four, "abcd", 4), "gather lost the first byte");
     for (unsigned repeat = 0; repeat < 2; ++repeat)
     {
         const uint8_t *header = streamPeek(stream, 4);
@@ -115,10 +122,9 @@ static input_result_t cursorSplit(tunnel_t *self, line_t *l, input_t *view)
     twfRequire(measured_reads == (cursor.pipe ? 3U : 0U), "repeated peek read past the requested prefix");
     const size_t   first_scratch = lineInputCost(l, decode_upstream).charge;
     const uint8_t *five          = streamPeek(stream, 5);
-    twfRequire(five && ! memcmp(five, "abcde", 5) && *one == 'a' && ! memcmp(four, "abcd", 4) &&
-                   measured_reads == (cursor.pipe ? 4U : 0U) &&
-                   lineInputCost(l, decode_upstream).charge > first_scratch,
-               "growing a peek invalidated earlier prefixes or released their charge");
+    twfRequire(five && ! memcmp(five, "abcde", 5) && measured_reads == (cursor.pipe ? 4U : 0U) &&
+                   lineInputCost(l, decode_upstream).charge == first_scratch + 1,
+               "growing a peek lost bytes or kept the previous scratch allocation");
     measuring = false;
     streamConsume(stream, 2);
     twfRequire(streamAvailable(stream) == 4 && inputLength(view) == 1 && inputTimeUS(view) == cursor.first_us,
@@ -218,6 +224,65 @@ static input_result_t cursorOverlap(tunnel_t *self, line_t *l, input_t *view)
 }
 
 #if WW_HAVE_SPLICE
+static input_result_t cursorReservedPipe(tunnel_t *self, line_t *l, input_t *view)
+{
+    discard         self;
+    stream_input_t *stream = inputStream(view);
+    const size_t    length = inputLength(view);
+    twfRequire(streamSettle(stream, SIZE_MAX) && inputHeadroom(view) == 128 && streamReserveTake(stream, length) &&
+                   ! l->aborting,
+               "could not reserve a direct transfer with exact padding");
+    if (++cursor.calls == 1)
+    {
+        sbuf_t *body = streamTakeBytes(stream, length);
+        twfRequire(body == cursor.expected && ! inputHasItem(view), "matching take replaced the reserved pipe");
+        lineReuseBuffer(l, body);
+        return kInputReady;
+    }
+
+    /* A one-byte peek would leave only 127 of the required 128 bytes
+     * of padding. Reject this order before touching the pipe. */
+#ifndef NDEBUG
+    pid_t child = fork();
+    twfRequire(child >= 0, "could not isolate invalid peek");
+    if (child == 0)
+    {
+        const struct rlimit no_core = {0, 0};
+        twfRequire(setrlimit(RLIMIT_CORE, &no_core) == 0, "disable expected assertion core dump");
+        discard streamPeek(stream, 1);
+        _Exit(0);
+    }
+    int status;
+    twfRequire(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT,
+               "peek during a reservation did not assert");
+    streamCancelTake(stream);
+    const uint8_t *prefix = streamPeek(stream, 1);
+    twfRequire(prefix && *prefix == wire[0] && inputHeadroom(view) == 127, "cancel did not permit a fresh peek");
+    inputDrop(view);
+#else
+    twfRequire(! streamPeek(stream, 1) && l->aborting && inputHeadroom(view) == 128,
+               "invalid peek consumed reserved padding or failed to abort");
+#endif
+    return kInputReady;
+}
+
+static void testCursorReservedPipe(void)
+{
+    twfSetCase("a direct take owns the pipe padding until transfer or cancellation");
+    cursorSetup(cursorReservedPipe, true);
+    buffer_budget_t budget;
+    cursor.expected   = input(wire, 4096, true, 0);
+    const size_t held = sbufGetQueueCharge(cursor.expected) + tunnelInputSegmentSize();
+    bufferbudgetInit(&budget, (buffer_budget_cost_t) {4096, held + 64});
+    twfRequire(lineTryRebindBudget(prev, line, decode_upstream, &budget, SIZE_MAX), "bind direct take budget");
+    decode(node, line, cursor.expected);
+    twfRequire(! line->aborting && ! budget.used.charge, "reserved take did not settle");
+    decode(node, line, input(wire, 4096, true, 0));
+    twfRequire(cursor.calls == 2, "missed reserved pipe case");
+    cursorTeardown();
+    bufferbudgetAssertEmpty(&budget);
+}
+
 static input_result_t cursorMixed(tunnel_t *self, line_t *l, input_t *view)
 {
     discard         self;
@@ -225,10 +290,13 @@ static input_result_t cursorMixed(tunnel_t *self, line_t *l, input_t *view)
     streamDiscardEmpty(stream);
     if (++cursor.calls == 1)
         return kInputReady;
-    const uint8_t *one    = cursor.borrow ? streamPeek(stream, 1) : NULL;
+    if (cursor.borrow)
+    {
+        const uint8_t *one = streamPeek(stream, 1);
+        twfRequire(one && *one == 'a', "mixed gather lost the first byte");
+    }
     const uint8_t *header = streamPeek(stream, 4);
-    twfRequire(header && ! memcmp(header, "abcd", 4) && (! cursor.borrow || (one && *one == 'a')),
-               "mixed gather lost a borrowed prefix or required retaining live input");
+    twfRequire(header && ! memcmp(header, "abcd", 4), "mixed gather lost the prefix or required retaining live input");
     /* A delimiter was found before the end of the peek. Preserve the
      * residual resident bytes and restore full padding on extraction. */
     streamConsume(stream, 2);
@@ -245,7 +313,7 @@ static void testCursorMixed(void)
 {
     for (unsigned borrow = 0; borrow <= 1; ++borrow)
     {
-        twfSetCase("mixed prefix with a live borrow or no logical retention space");
+        twfSetCase("mixed prefix after an earlier peek or without logical retention space");
         cursorSetup(cursorMixed, true);
         cursor.borrow = borrow;
         buffer_budget_t budget;
@@ -466,6 +534,7 @@ static void testCursorShortHeadroom(void)
 static void testInputCursor(void)
 {
 #if WW_HAVE_SPLICE
+    testCursorReservedPipe();
     testCursorMixed();
     testCursorSparse();
     testCursorPipeTail(false);

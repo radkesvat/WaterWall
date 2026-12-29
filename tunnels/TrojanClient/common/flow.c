@@ -11,9 +11,16 @@ static void sendDueRequest(tunnel_t *t, line_t *l, bool independent)
 
     const bool direct = ls->kind == kTrojanClientLineKindDirect;
     if (UNLIKELY(! trojanclientSendInitialRequest(t, l, ls, NULL)))
+    {
         tunnelCloseFrom(t, l);
-    else if (direct && (! independent || lineCanStartWork(l, t)))
-        tunnelMakeTransparent(t, l);
+        return;
+    }
+    if (! direct)
+        return;
+    // A timer write can admit an upload that yields mid-item. Its last Payload takes over.
+    if (independent && (! lineCanStartWork(l, t) || tunnelInputHasItem(t, l, true)))
+        return;
+    tunnelMakeTransparent(t, l);
 }
 
 void trojanclientSendIdleHeader(trojanclient_lstate_t *ls)

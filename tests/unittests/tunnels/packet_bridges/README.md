@@ -35,6 +35,11 @@ checks catch a retained allocation omitted from admission or pinned after
 the cursor advances. A UDP test sends fragments in separate datagrams to
 ensure they cannot complete one another. A TCP test closes during a yield
 and checks every earlier packet before the truncated tail fails the carrier.
+`testFinishWithPendingPacket()` closes a PacketsToStream carrier while
+its first packet still awaits delivery. Abort must leave that packet intact
+and discard the unread TCP bytes or UDP remainder. The isolated packet sink
+checks the queue at every delivery, including the 4,800-packet read in
+`testCloseDuringDelivery()`. No more than one batch may be outstanding.
 `testDatagramReadBurst()` holds StreamToPackets input during publication.
 A fresh UDP arrival is dropped at ingress. Datagrams from a batch already
 accepted by a decoder must reach the packet sink once each, in order,

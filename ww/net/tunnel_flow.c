@@ -331,7 +331,6 @@ void tunnelYieldInput(tunnel_t *self, line_t *line, bool up)
  * a receiver refills this direction. Never inspect another slot's state. */
 void dispatchUpdateProducerLimits(line_t *line, bool up)
 {
-    line_direction_t *dir = &line->directions[up];
     if (! queueHasEntries(&line->progress_slots))
         return;
     struct list_node *node;
@@ -339,7 +338,7 @@ void dispatchUpdateProducerLimits(line_t *line, bool up)
     {
         tunnel_input_t *input = &list_entry(node, line_dispatch_slot_t, progress)->input[up];
         if (input->notify_resume && ! input->writer)
-            input->capacity_limited = dispatchProducerHeld(dir, input->capacity_limited);
+            input->capacity_limited = dispatchProducerHeld(line, up, input->capacity_limited);
     }
 }
 
@@ -380,8 +379,7 @@ static tunnel_progress_t checkProgress(tunnel_t *self, line_t *line, bool up, pr
     if (! tunnelCanSend(self, line, up))
         return kTunnelFlowStopped;
 
-    line_direction_t *dir      = &line->directions[up];
-    const bool        capacity = role == kProgressProducer && dispatchProducerHeld(dir, false);
+    const bool capacity = role == kProgressProducer && tunnelProducerShouldYield(line, up);
     if (request != kProgressYield && ! capacity && ! waitForConsumer(self, line, up, role))
         return kTunnelFlowProceed;
 

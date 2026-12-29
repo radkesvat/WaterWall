@@ -822,10 +822,25 @@ static void testEmpty(void)
     teardown();
 }
 
-static void queueEmptyHandoff(void *context)
+static void queueHandoff(void *context)
 {
-    discard context;
-    submit(ordinary("", 0));
+    submit(context);
+}
+
+static void testGrantCharge(bool up)
+{
+    twfSetCase("a queued limiter grant needs space alongside its buffer and delivery record");
+    setup(up, "pause", "per-worker");
+    tokens(4);
+    sbuf_t      *buf  = ordinary("abcd", 4);
+    const size_t bare = sbufGetQueueCharge(buf) + tunnelQueuedEventSize();
+    twfRequire(lineTryRebindBudget(prev, line, up, NULL, bare), "set buffer and record ceiling");
+    twfSubmitWhileBusy(NULL, up ? next : prev, line, up, queueHandoff, buf);
+    const speedlimit_tstate_t *settings = tunnelGetState(node);
+    twfRequire(line->aborting && ! lineIsAlive(line) && ! payloads && ! lineInputCost(line, up).charge &&
+                   settings->worker_buckets[0].tokens_units == 4 * kSpeedLimitUnitsPerByte,
+               "an unfunded grant reached the receiver or lost shared credit");
+    teardown();
 }
 
 static void testEmptyHandoff(bool up)
@@ -834,7 +849,7 @@ static void testEmptyHandoff(bool up)
     setup(up, "pause", "per-line");
     twf_payload_gate_t gate = {0};
     tokens(4);
-    twfSubmitWhileBusy(&gate, up ? next : prev, line, up, queueEmptyHandoff, NULL);
+    twfSubmitWhileBusy(&gate, up ? next : prev, line, up, queueHandoff, ordinary("", 0));
     submit(ordinary("abcd", 4));
     twfRequire(! payloads && ! timer() && producerPaused() && ! tunnelInputHasItem(node, line, up) &&
                    tunnelRetryPending(node, line, up) && lineQueuedPayloadCount(line, up) == 2,
@@ -1454,6 +1469,7 @@ int main(void)
         testClose(up, false);
         testRetention(up);
         testLargeProducer(up);
+        testGrantCharge(up);
         testEmptyHandoff(up);
         const char *modes[] = {"per-line", "per-worker", "all-lines"};
         for (unsigned mode = 0; mode < 3; ++mode)

@@ -122,7 +122,7 @@ void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
     if (ls->next_finished && tunnelFinishIsDeferred(t, l))
     {
-        if (! httpReceiveHasInput(&ls->receive))
+        if (! httpReceiveCanResume(&ls->receive))
             httpclientFinishInput(ls);
         return;
     }

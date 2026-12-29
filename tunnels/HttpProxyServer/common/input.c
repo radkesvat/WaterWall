@@ -174,8 +174,10 @@ input_result_t hpsReceive(hps_session_t *s, hps_direction_t d, input_t *input)
             inputDrop(input);
         return kInputReady;
     }
-    streamDiscardEmpty(inputStream(input));
-    if (! inputIsRetry(input) && inputHasItem(input))
+    stream_input_t *stream  = inputStream(input);
+    const sbuf_t   *arrival = streamArrival(stream);
+    if (arrival && sbufGetLength(arrival))
         s->progress_at = hpsNowMs(s);
+    streamDiscardEmpty(stream);
     return hpsRun(s, d);
 }

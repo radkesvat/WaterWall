@@ -1,6 +1,7 @@
 #include "structure.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
+#include "tunnel_stream.h"
 
 #include "loggers/network_logger.h"
 
@@ -303,8 +304,7 @@ input_result_t halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, inp
     case kCsUploadDirect: {
         line_t                    *main    = ls->main_line;
         halfduplexserver_lstate_t *service = lineGetState(main, owner);
-        if (! service->startup_active && ! tunnelConsumerPaused(owner, main, true) &&
-            inputLength(input) <= kTunnelPayloadHandoffBytes && inputCharge(input) <= 2U * kTunnelPayloadHandoffBytes)
+        if (! service->startup_active && ! tunnelConsumerPaused(owner, main, true) && tunnelStreamItemFits(input))
         {
             tunnelNextUpstreamPayload(owner, main, inputTake(input));
             break;

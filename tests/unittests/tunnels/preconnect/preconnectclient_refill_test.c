@@ -446,7 +446,12 @@ static void testLargeGreeting(void)
                 lineInputCost(carrier, false).charge < kLinePayloadLimit &&
                 lineDrainableCost(carrier, false).charge == lineInputCost(carrier, false).charge,
             "oversized allocation remained pinned by an unused spare");
+    const size_t held = lineInputCost(carrier, false).charge;
+    require(lineTryRebindBudget(f.client, carrier, false, NULL, held), "could not limit spare to its greeting");
     sendHeld(0);
+    require(f.upstream == carrier && ! box()->failure_streak && lineInputCost(carrier, false).charge == held,
+            "an empty arrival consumed space or retired a spare holding a greeting");
+    require(lineTryRebindBudget(f.client, carrier, false, NULL, kLinePayloadLimit), "could not restore spare budget");
     sendHeld(2 * kTunnelPayloadHandoffBytes + 1);
     line_t *application = applicationLine();
     tunnelNextUpstreamInit(f.prev, application);

@@ -110,7 +110,7 @@ static void drainReceive(httpclient_lstate_t *ls)
             tunnelFailLine(t, l);
             return;
         }
-        if (! httpReceiveHasInput(receive))
+        if (! httpReceiveCanResume(receive))
             break;
         const size_t before  = streamAvailable(wire);
         const bool   resumed = receive->websocket_blocked;
@@ -129,9 +129,7 @@ static void drainReceive(httpclient_lstate_t *ls)
                 tunnelCloseFrom(t, l);
             return;
         }
-        /* A partial header or control frame needs another delivery. */
-        const size_t after = streamAvailable(wire);
-        receive->draining  = receive->websocket_blocked || (after && (after < before || resumed));
+        httpReceiveFinishStep(receive, wire, before, resumed);
     }
     httpReceiveDone(&ls->receive, t, l, false);
     if (ls->split_role == kHttpClientSplitRoleNone)

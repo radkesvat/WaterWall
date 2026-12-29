@@ -31,11 +31,11 @@ struct input_s
     input_storage_t      delivered;
     input_segment_t      arrival;
     stream_input_t       stream;
-    struct input_peek_s *peek;
+    uint8_t             *peek;
     size_t               peek_size;
     size_t               take_size, take_charge;
     int                  discard_fd;
-    bool                 upstream, charged, retry, coalesce, take_pipe, borrowed_head;
+    bool                 upstream, charged, retry, coalesce, take_pipe;
 };
 
 static inline size_t dispatchInputBytes(const input_t *view)

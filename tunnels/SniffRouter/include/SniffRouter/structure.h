@@ -5,15 +5,6 @@
 #include "domain_pattern.h"
 #include "wwapi.h"
 
-// A layer-4 selector on a borrowed line. Route targets share the chain for
-// per-line storage and downstream dispatch. Only the default path may become transparent.
-enum sniffrouter_route_e
-{
-    kSniffRouteUndecided = 0,
-    kSniffRouteTarget    = 1,
-    kSniffRouteDefault   = 2
-};
-
 enum sniffrouter_classify_result_e
 {
     kSniffClassifyNeedMore = 0,
@@ -61,17 +52,9 @@ typedef struct sniffrouter_lstate_s
 {
     router_input_t input;
     wtimer_t      *sniff_timer;
-    // The timer is disarmed before publishing the branch, so its callback
-    // context and the selected target never need storage at the same time.
-    union {
-        struct
-        {
-            tunnel_t *router;
-            line_t   *line;
-        } waiting;
-        tunnel_t *selected_target;
-    };
-    enum sniffrouter_route_e route_kind;
+    tunnel_t      *router;
+    line_t        *line;
+    bool           committed;
 } sniffrouter_lstate_t;
 
 enum

@@ -1,15 +1,6 @@
 #include "splice_stream.h"
 #include "tunnel_dispatch_internal.h"
 
-/* Larger peeks cannot invalidate a previously borrowed prefix. Keep
- * superseded scratch allocations until the next cursor mutation. */
-typedef struct input_peek_s
-{
-    struct input_peek_s *previous;
-    size_t               capacity;
-    uint8_t              data[];
-} input_peek_t;
-
 /* A delivered suffix moves into the callback by value. The newest
  * segment needs no allocation unless it survives this turn. */
 void dispatchInputOpen(input_t *view, tunnel_t *self, line_t *line, bool upstream, bool is_stream, sbuf_t *incoming,
@@ -144,18 +135,14 @@ void streamCancelTake(stream_input_t *stream)
 
 static void expirePeek(input_t *view)
 {
-    while (view->peek)
-    {
-        input_peek_t *peek   = view->peek;
-        const size_t  charge = sizeof(*peek) + peek->capacity;
-        view->peek           = peek->previous;
-        if (view->delivered.sensitive)
-            memorySecureZero(peek->data, peek->capacity);
-        memoryFree(peek);
-        release(view, 0, charge);
-    }
-    view->peek_size     = 0;
-    view->borrowed_head = false;
+    if (! view->peek)
+        return;
+    if (view->delivered.sensitive)
+        memorySecureZero(view->peek, view->peek_size);
+    memoryFree(view->peek);
+    release(view, 0, view->peek_size);
+    view->peek      = NULL;
+    view->peek_size = 0;
 }
 
 static void beforeMutation(input_t *view)
@@ -414,7 +401,7 @@ bool streamReserveTake(stream_input_t *stream, size_t n)
     input_t *view = stream->owner;
     if (view->take_size == n)
         return true;
-    cancelTake(view);
+    beforeMutation(view);
     const input_segment_t *head = firstItem(view);
     while (! sbufGetLength(head->buf))
         head = nextItem(view, head);
@@ -452,7 +439,6 @@ bool streamReserveTake(stream_input_t *stream, size_t n)
 sbuf_t *streamTakeBytes(stream_input_t *stream, size_t n)
 {
     input_t *view = stream->owner;
-    expirePeek(view);
     if (! streamReserveTake(stream, n))
         return NULL;
     while (! inputLength(view))
@@ -594,78 +580,48 @@ static bool previewPipe(input_t *view, const sbuf_t *buf, size_t bytes, size_t o
     size_t         charge;
     if (! pipeCharge(pool, bytes - sbufGetResidentPrefixLength(buf), false, &charge) || ! acquire(view, 0, charge))
         return false;
-    const bool copied = sbufSpliceTryPeek(pool, buf, view->peek->data + offset, bytes);
+    const bool copied = sbufSpliceTryPeek(pool, buf, view->peek + offset, bytes);
     release(view, 0, charge);
     return copied;
-}
-
-static const uint8_t *borrowHead(input_t *view)
-{
-    assert(sbufGetResidentPrefixLength(firstItem(view)->buf) == inputLength(view));
-    view->borrowed_head = true;
-    return sbufGetRawPtr(firstItem(view)->buf);
-}
-
-/* Grow geometrically for several increasingly long prefixes, but read
- * only the requested bytes. Try the exact request if slack cannot fit. */
-static bool reservePeek(input_t *view, size_t n)
-{
-    input_peek_t *old = view->peek;
-    if (old && old->capacity >= n)
-        return true;
-    const size_t limit = SIZE_MAX - sizeof(*old);
-    if (n > limit)
-        return false;
-    size_t capacity = n;
-    if (old && old->capacity <= limit / 2)
-        capacity = min(dispatchInputBytes(view), max(n, old->capacity * 2));
-    if (! acquire(view, 0, sizeof(*old) + capacity))
-    {
-        if (capacity == n || ! acquire(view, 0, sizeof(*old) + n))
-            return false;
-        capacity = n;
-    }
-    view->peek           = memoryAllocate(sizeof(*old) + capacity);
-    view->peek->capacity = capacity;
-    view->peek->previous = old;
-    return true;
 }
 
 const uint8_t *streamPeek(stream_input_t *stream, size_t n)
 {
     input_t *view = stream->owner;
     assert(n && n <= streamAvailable(stream));
+    /* Gathering a pipe prefix can spend padding promised to a direct take. */
+    assert(! view->take_size);
+    if (view->take_size)
+        goto fail;
     if (view->peek_size >= n)
-        return view->peek->data;
+        return view->peek;
+    expirePeek(view);
+
     input_segment_t *item = view->delivered.first ? view->delivered.first : &view->arrival;
     sbuf_t          *head = item->buf;
-    if (n <= sbufGetLength(head) && sbufGetResidentPrefixLength(head) == sbufGetLength(head))
-        return borrowHead(view);
+    if (n <= sbufGetResidentPrefixLength(head))
+        return sbufGetRawPtr(head);
 
-    cancelTake(view);
-    /* A fully resident item cannot shift again during a longer peek.
-     * The destination already supplies contiguous storage. */
-    if (n == sbufGetLength(head))
+    if (n == sbufGetLength(head) || (n < sbufGetLength(head) && n <= sbufGetInitialHeadroom(head)))
     {
         if (! makeResident(view, item, n))
             goto fail;
-        return borrowHead(view);
+        return sbufGetRawPtr(item->buf);
     }
     if (view->coalesce && canExtend(view, n, n) && packPrefix(view, n, n, 0, true, NULL))
-        return borrowHead(view);
-    if (view->coalesce && ! view->borrowed_head && hasPipeBody(view, firstItem(view), n) &&
-        (n > sbufGetLength(head) || n > sbufGetInitialHeadroom(head)))
+        return sbufGetRawPtr(head);
+    if (view->coalesce && hasPipeBody(view, item, n))
     {
         const uint16_t padding = bufferpoolGetLargeBufferPadding(lineGetBufferPool(view->line));
         if (packPrefix(view, n, n, padding, false, NULL))
-            return borrowHead(view);
+            return sbufGetRawPtr(firstItem(view)->buf);
         /* A scratch peek can still fit when retaining the inline
          * arrival would exceed a separate logical byte allowance. */
     }
-    /* A splice wrapper's prefix can shift when a longer prefix is
-     * gathered in place. Expose a stable copy even for resident bytes. */
-    if (! reservePeek(view, n))
+    /* The construction allowance covers a single contiguous working copy. */
+    if (! acquire(view, 0, n))
         goto fail;
+    view->peek      = memoryAllocate(n);
     view->peek_size = n;
     size_t copied   = 0;
     while (copied < n)
@@ -675,15 +631,15 @@ const uint8_t *streamPeek(stream_input_t *stream, size_t n)
         {
             if (count < sbufGetLength(item->buf) && count > sbufGetInitialHeadroom(item->buf) &&
                 previewPipe(view, item->buf, count, copied))
-                return view->peek->data;
+                return view->peek;
             if (! makeResident(view, item, count))
                 goto fail;
         }
-        sbufByteCopy(view->peek->data + copied, sbufGetRawPtr(item->buf), count);
+        sbufByteCopy(view->peek + copied, sbufGetRawPtr(item->buf), count);
         copied += count;
         item = item->next ? item->next : &view->arrival;
     }
-    return view->peek->data;
+    return view->peek;
 
 fail:
     dispatchAbort(view->line);

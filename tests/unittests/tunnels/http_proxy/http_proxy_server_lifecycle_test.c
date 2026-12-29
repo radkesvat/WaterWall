@@ -1040,6 +1040,23 @@ static void cachedTimeoutClock(tunnel_chain_t *chain)
         wloopUpdateTime(loop);
     }
 
+    resetClient(chain);
+    sendBytes(false, get_request);
+    sendBytes(true, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1");
+    const uint64_t before = session()->progress_at;
+    loop->cur_hrtime      = (before + 500) * 1000;
+    sendBytes(true, "");
+    sendBytes(true, "");
+    require(session()->progress_at == before, "empty input behind a partial chunk size refreshed idle time");
+    sendBytes(true, "0");
+    require(session()->progress_at == before + 500, "new chunk input did not refresh idle time");
+    loop->cur_hrtime = (session()->progress_at + settings->idle_timeout) * 1000;
+    sendBytes(true, "");
+    fireServerTimer();
+    require(! lineIsAlive(client) && client->aborting, "empty response input prevented idle expiry");
+    finishCase();
+    wloopUpdateTime(loop);
+
     for (unsigned down = 0; down < 2; ++down)
     {
         openRelay(chain);

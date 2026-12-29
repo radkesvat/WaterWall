@@ -505,7 +505,7 @@ static void caseHttp1ReaderEof(void)
     tunnel_t          *reader = kWireOutputUpstream ? f.prev : f.next;
     twf_payload_gate_t gate   = {0};
     twfSubmitWhileBusy(&gate, reader, f.line, ! kWireOutputUpstream, receiveBodyBeforeEof, NULL);
-    twfRequire(! f.delivered && state()->receive.held && httpReceiveHasInput(&state()->receive) &&
+    twfRequire(! f.delivered && state()->receive.held && httpReceiveCanResume(&state()->receive) &&
                    tunnelReceiverPayloadPending(reader, f.line, ! kWireOutputUpstream),
                "expected a parked body slice followed by a WW receive suffix");
 
@@ -532,7 +532,7 @@ static void caseHttp1EofAtYield(bool complete)
     wloopEnterOperation();
     receivePattern(0, received);
     twfRequire(f.delivered == kTunnelPayloadHandoffBytes && state()->h1_body_remaining == 6 &&
-                   httpReceiveHasInput(&state()->receive),
+                   httpReceiveCanResume(&state()->receive),
                "HTTP did not yield with six bytes left to decode");
     tunnelCloseFrom(kWireOutputUpstream ? f.next : f.prev, f.line);
     twfRequire(tunnelFinishIsDeferred(f.http, f.line) && ! f.reader_cleaned, "HTTP closed during a receive yield");

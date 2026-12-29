@@ -81,7 +81,7 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
             tunnelFailLine(t, l);
             return false;
         }
-        if (! httpReceiveHasInput(receive))
+        if (! httpReceiveCanResume(receive))
         {
             httpReceiveDone(&ls->receive, t, l, true);
             break;
@@ -118,8 +118,7 @@ static bool drainReceivedInput(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
                 tunnelCloseFrom(t, l);
             return true;
         }
-        const size_t after = streamAvailable(wire);
-        receive->draining  = receive->websocket_blocked || (after && (after < before || resumed));
+        httpReceiveFinishStep(receive, wire, before, resumed);
     }
     if (ls->split_close == kHttpServerSplitCloseNone)
         httpserverProgressClose(ls);

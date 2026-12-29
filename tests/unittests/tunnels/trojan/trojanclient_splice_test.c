@@ -133,7 +133,11 @@ static void performAction(unsigned boundary)
         }
     }
     if (action == 5)
-        tunnelUpstreamPayload(f.t, f.application, bytes("C", 1, false, 320));
+    {
+        sbuf_t *upload = f.nested ? f.nested : bytes("C", 1, false, 320);
+        f.nested       = NULL;
+        tunnelUpstreamPayload(f.t, f.application, upload);
+    }
     if (action == 6)
         tunnelDownstreamPayload(f.t, f.carrier, bytes("Z", 1, false, 320));
     if (action == kActionApplicationFinish)
@@ -246,8 +250,8 @@ static input_result_t receive(tunnel_t *t, line_t *l, input_t *input)
     twfRequire(l == (up ? f.carrier : f.application), "Payload used wrong line");
     if (request)
     {
-        const trojanclient_lstate_t *ls = lineGetState(l, f.t);
-        twfRequire(tunnelIsEnabledForLine(f.t, l) && ls->request_sent && ls->first_payload.timer == NULL,
+        const trojanclient_lstate_t *ls = lineGetState(l, t->prev);
+        twfRequire(tunnelIsEnabledForLine(t->prev, l) && ls->request_sent && ls->first_payload.timer == NULL,
                    "request reached the transport before admission or after setup retirement");
     }
     uint32_t n    = sbufGetLength(b);
@@ -1525,9 +1529,10 @@ static void testTimers(void)
     end();
 }
 
-static void testNestedClients(void)
+static void testNestedClients(bool timer_first)
 {
-    twfSetCase("nested clients frame a 1 MiB body in bounded pieces before Est");
+    twfSetCase(timer_first ? "nested upload starts during the wire-side idle header"
+                           : "nested clients frame a 1 MiB body in bounded pieces before Est");
     char domain[256];
     memset(domain, 'a', 255);
     domain[255] = 0;
@@ -1551,16 +1556,31 @@ static void testNestedClients(void)
     uint8_t *data   = memoryAllocate(length);
     for (uint32_t i = 0; i < length; ++i)
         data[i] = (uint8_t) (i % 251);
-    /* Submit C from inside the first handoff. The inner client's
-     * remaining body must precede that later application write. */
     f.boundary = 2;
     f.action   = 5;
-    tunnelUpstreamPayload(f.t, f.application, bytes(data, length, false, 320));
-    twfRequire(f.requests == 1 && f.deliveries_up == 2 && ! f.last_splice && f.up_len == length + 640 + 1 &&
-                   memcmp(f.up + 640, data, length) == 0 && f.up[f.up_len - 1] == 'C',
-               "nested first requests lost their header or let a later write pass the split body");
-    twfRequire(tunnelIsTransparentForLine(inner, f.application),
-               "inner TCP client failed to retain a transparent route");
+    if (timer_first)
+    {
+        // The first client's header pushes the nested upload over one handoff.
+        // The inner client still owes the tail when the timer regains control.
+        f.nested                      = bytes(data, length, false, 320);
+        trojanclient_lstate_t *ls     = lineGetState(f.application, inner);
+        ls->first_payload.deadline_us = getHRTimeUs() - 1;
+        wtimerTestMakePendingOneShot(ls->first_payload.timer);
+        discard wloopProcessEvents(f.env.loop, 0);
+    }
+    else
+    {
+        // Submit C from inside the first handoff, behind the inner client's remaining body.
+        tunnelUpstreamPayload(f.t, f.application, bytes(data, length, false, 320));
+    }
+    const size_t expected = length + 640 + (timer_first ? 0U : 1U);
+    twfRequire(f.requests == 1 && f.deliveries_up == 2 && ! f.last_splice && f.up_len == expected &&
+                   memcmp(f.up, f.up + 320, 320) == 0 && memcmp(f.up + 640, data, length) == 0 &&
+                   (timer_first || f.up[f.up_len - 1] == 'C'),
+               "nested first requests lost a header or reordered the split body");
+    twfRequire(tunnelIsTransparentForLine(inner, f.application) && tunnelIsTransparentForLine(f.t, f.application) &&
+                   ! twfComponentTimers(f.env.loop),
+               "nested TCP clients retained setup work or lost a transparent route");
     twfRequireLineStateZeroed(f.application, inner, "inner TCP client retained state");
     memoryFree(data);
     sbuf_t *later = bytes("later", 5, true, 320);
@@ -1657,7 +1677,8 @@ int main(void)
     testTimeoutConfiguration();
     testTimers();
     testTimerWorker();
-    testNestedClients();
+    testNestedClients(false);
+    testNestedClients(true);
     testTcp(false);
     testTcp(true);
     testRequestAndPause();

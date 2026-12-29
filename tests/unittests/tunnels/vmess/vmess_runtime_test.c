@@ -1497,6 +1497,63 @@ static void recordTailAtCapacity(void)
     }
 }
 
+/* Model a timed stream writer. Its first delivery is complete, but the
+ * retained bytes still count against the service's producer watermarks. */
+static input_result_t holdServiceUpload(tunnel_t *self, line_t *service, input_t *input)
+{
+    twfRequire(inputLength(input) == 11, "unexpected initial service record");
+    tunnelSetInputDrainable(self, service, true, true);
+    return kInputReady;
+}
+
+static void releaseServiceUpload(void *userdata)
+{
+    est_fixture_t *f       = userdata;
+    line_t        *service = tcpService(f);
+    sbuf_t        *buf     = inputTake(tunnelInput(f->next, service, true));
+    twfRequire(! f->up_len && sbufGetLength(buf) == 11 && memoryEqual(sbufGetRawPtr(buf), "Hello VMess", 11),
+               "retained upload changed or a later record overtook it");
+    lineReuseBuffer(service, buf);
+    tunnelSetInputDrainable(f->next, service, true, false);
+}
+
+static void finishAtRetainedCapacity(void)
+{
+    est_fixture_t f;
+    setup(&f, 1000);
+    sendRequest(&f, false);
+    line_t *service = tcpService(&f);
+    lineRef(service);
+    tunnel_drain_t wake = {0};
+    twfRequire(tunnelRetainDrain(f.next, service, &wake), "service could not arm its writer");
+    f.next->fnPayloadU = holdServiceUpload;
+    sendBytes(&f, vector_frame_3_13_0, sizeof(vector_frame_3_13_0));
+    settle(&f);
+    f.next->fnPayloadU  = estPayload;
+    const size_t charge = lineDrainableCost(service, true).charge;
+    twfRequire(charge && lineTryRebindBudget(f.next, service, true, NULL, charge + charge / 2),
+               "could not place retained input above high water");
+    sendBytes(&f, vector_frame_3_13_1, sizeof(vector_frame_3_13_1));
+    settle(&f);
+    twfRequire(! tunnelDeliveryPending(service, true) && tunnelNotifyPending(f.node, service, true, kNotifyCapacity),
+               "complete record did not wait for retained service input");
+    tunnelCloseFrom(f.prev, f.line);
+    settle(&f);
+    twfRequire(tunnelFinishIsDeferred(f.node, f.line) && tunnelInputBytes(f.node, f.line, true) &&
+                   tunnelNotifyPending(f.node, service, true, kNotifyCapacity) && ! f.up_finish_count,
+               "wire Finish abandoned the capacity wait");
+    twfRequire(tunnelRunDrain(&wake, releaseServiceUpload, &f), "wire Finish canceled the service writer");
+    settle(&f);
+    twfRequire(! lineIsAlive(f.line) && ! f.line->aborting && ! lineIsAlive(service) && ! service->aborting &&
+                   f.up_len == 31 && f.up_finish_count == 1 && ! lineInputCost(f.line, true).charge &&
+                   ! lineInputCost(service, true).charge,
+               "low water failed to deliver the final upload and close both lines");
+    for (size_t i = 0; i < f.up_len; ++i)
+        twfRequire(f.up[i] == i, "wire Finish changed the final record");
+    twfReleaseObservedLine(service);
+    closeFixture(&f);
+}
+
 static void inputAdmissionLimits(void)
 {
     for (unsigned excess = 0; excess <= 1; ++excess)
@@ -3383,6 +3440,7 @@ int main(void)
     TEST_RUN_CASE(coalescedInputAtByteLimit);
     TEST_RUN_CASE(partialInputAccounting);
     TEST_RUN_CASE(recordTailAtCapacity);
+    TEST_RUN_CASE(finishAtRetainedCapacity);
     TEST_RUN_CASE(inputAdmissionLimits);
     TEST_RUN_CASE(serverCounterWrap);
     TEST_RUN_CASE(deniedSecurityAndTermination);

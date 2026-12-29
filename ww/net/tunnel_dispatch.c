@@ -166,12 +166,10 @@ size_t tunnelInputBytes(tunnel_t *self, line_t *line, bool up)
     return slotInput(line, self, up)->delivered.bytes;
 }
 
-/* Partial frames are charged but cannot drain by themselves. Count
- * blocked work and timed writers at rest, never the transient scratch
- * space used while servicing the cursor. */
+/* Cache resting cursors only. lineDrainableCost adds active views. */
 static void accountDrainable(line_t *line, bool up, const tunnel_input_t *input, bool add)
 {
-    if ((! input->drainable && ! (input->gates & kInputCallback)) || ! input->delivered.first)
+    if (! inputDrainable(input) || ! input->delivered.first)
         return;
     buffer_budget_cost_t *cost = &line->directions[up].drainable;
     if (add)
@@ -706,6 +704,11 @@ static void settleEvent(tunnel_dispatch_entry_t *entry, bool delivered)
     }
     if (entry->delivery.settle)
         entry->delivery.settle(entry->delivery.context, delivered);
+    if (entry->delivery.context_size)
+    {
+        memoryFree(entry->delivery.context);
+        dispatchInputRelease(line, entry->upstream, (buffer_budget_cost_t) {.charge = entry->delivery.context_size});
+    }
     if (! line->is_packet_line)
         dispatchNotify(line, entry->upstream);
     if (entry->release_line)
@@ -1237,7 +1240,10 @@ static bool deliverPayload(tunnel_dispatch_frame_t *frame, const tunnel_dispatch
             if (result != kDeliveryDrop)
                 dispatchAbort(frame->line);
             if (charged)
+            {
                 dispatchInputRelease(frame->line, frame->upstream, bufferbudgetGetCost(event->payload));
+                dispatchUpdateProducerLimits(frame->line, frame->upstream);
+            }
             return false;
         }
     }
@@ -1523,6 +1529,7 @@ tunnel_payload_result_t tunnelSubmitPayload(tunnel_t *self, line_t *line, bool u
 {
     assert(self && ! line->is_packet_line && payload);
     assert(! delivery || (delivery->commit && delivery->settle));
+    assert(! delivery || ! delivery->context_size || delivery->context);
     // Both inline entry and a rejected commit can release or reuse the
     // caller's descriptor. Its settlement context has a separate lifetime.
     const tunnel_payload_delivery_t grant = delivery ? *delivery : (tunnel_payload_delivery_t) {0};

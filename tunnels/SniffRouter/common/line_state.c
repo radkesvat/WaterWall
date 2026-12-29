@@ -2,7 +2,7 @@
 
 void sniffrouterLinestateInitialize(sniffrouter_lstate_t *ls)
 {
-    *ls = (sniffrouter_lstate_t) {.route_kind = kSniffRouteUndecided};
+    *ls = (sniffrouter_lstate_t) {0};
     routerinputInit(&ls->input);
 }
 

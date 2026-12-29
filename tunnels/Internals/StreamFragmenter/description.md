@@ -178,7 +178,9 @@ switches to transparent forwarding once the startup wait, retained work,
 timer, feedback and local pressure have settled. It clears shaping state
 but stays in the path for later callbacks, including Finish. An incomplete
 TLS candidate still finishes or times out after selection expiry. Timed
-eligibility is checked on input or drain. Disabled shaping can become
+selection ends when a payload arrives with a timestamp at or after the
+deadline. This keeps earlier payloads eligible while another node delays
+them. Disabled shaping can become
 transparent after submitting Init with `wait-for-est: false`, or after
 the first Est and queued input have settled with the default wait.
 

@@ -61,10 +61,11 @@ static input_result_t readResponse(tunnel_t *t, line_t *l, input_t *input, bool 
     hpc_lstate_t       *ls     = lineGetState(l, t);
     const hpc_tstate_t *ts     = tunnelGetState(t);
     stream_input_t     *stream = inputStream(input);
+    const sbuf_t       *arrival = streamArrival(stream);
+    if (arrival && sbufGetLength(arrival))
+        ls->progress_at = hpcNow(l);
     streamDiscardEmpty(stream);
     const size_t initial = streamAvailable(stream);
-    if (! draining && ! inputIsRetry(input) && initial)
-        ls->progress_at = hpcNow(l);
     for (unsigned step = 0; streamAvailable(stream) != 0; ++step)
     {
         if (step == 64 || initial - streamAvailable(stream) >= kTunnelPayloadHandoffBytes)
@@ -74,7 +75,9 @@ static input_result_t readResponse(tunnel_t *t, line_t *l, input_t *input, bool 
             int length = responseHeader(t, l, stream);
             if (! length || length == kHpStreamFailed)
                 return kInputReady;
-            if (length < 0 || (ls->accepted && ! ts->connect && ls->body.kind == kHpsBodyDone))
+            if (length < 0)
+                goto invalid;
+            if (ls->accepted && ! ts->connect && ls->body.kind == kHpsBodyDone)
                 goto close;
             continue;
         }
@@ -92,7 +95,7 @@ static input_result_t readResponse(tunnel_t *t, line_t *l, input_t *input, bool 
             if (! result || result == kHpStreamFailed)
                 return kInputReady;
             if (result < 0)
-                goto close;
+                goto invalid;
         }
 
         if (emit && (draining || inputIsRetry(input)))
@@ -119,10 +122,16 @@ static input_result_t readResponse(tunnel_t *t, line_t *l, input_t *input, bool 
             goto close;
     }
     return kInputReady;
-close:
+invalid:
     if (hpcResponseBodyIncomplete(ls) || tunnelReceiverPayloadPending(t, l, true))
+    {
         tunnelFailLine(t, l);
-    else if (! draining)
+        return kInputReady;
+    }
+close:
+    /* A complete response makes later uploads obsolete. Keep its writes
+     * ahead of Finish even if the application has paused downloads. */
+    if (! draining)
         hpcClose(t, l);
     return kInputReady;
 }

@@ -9,7 +9,7 @@ void httpclientFinishInput(httpclient_lstate_t *ls)
     tunnel_t                  *t  = ls->tunnel;
     line_t                    *l  = ls->line;
     const httpclient_tstate_t *ts = tunnelGetState(t);
-    assert(! httpReceiveHasInput(&ls->receive));
+    assert(! httpReceiveCanResume(&ls->receive));
 
     if (tunnelInputBytes(t, l, false) || ls->websocket_decoder.active || ls->receive.decoded ||
         (ls->runtime_proto == kHttpClientRuntimeHttp2 && ls->receive.h2_length_bytes) ||
@@ -43,7 +43,7 @@ void httpclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
     }
 
     ls->next_finished = true;
-    if (httpReceiveHasInput(&ls->receive))
+    if (httpReceiveCanResume(&ls->receive))
         tunnelDeferFinish(t, l);
     else
         httpclientFinishInput(ls);

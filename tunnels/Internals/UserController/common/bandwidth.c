@@ -106,14 +106,13 @@ typedef struct usercontroller_delivery_s
 
 typedef struct usercontroller_meter_s
 {
-    tunnel_t                 *owner;
-    line_t                   *line;
-    user_handle_t             user;
-    unsigned                  references;
-    bool                      stream;
-    bool                      finished[2]; // Physical producer direction, independent of the accounting label.
-    bool                      stopped;
-    usercontroller_delivery_t first;
+    tunnel_t     *owner;
+    line_t       *line;
+    user_handle_t user;
+    unsigned      references;
+    bool          stream;
+    bool          finished[2]; // Physical producer direction, independent of the accounting label.
+    bool          stopped;
 } usercontroller_meter_t;
 
 static void usercontrollerReleaseMeter(usercontroller_meter_t *meter)
@@ -151,8 +150,6 @@ static void usercontrollerSettleGrant(void *context, bool delivered)
     /* A permitted crossing slice is charged even if another hop still has
      * bytes. Only this producer's delivered Finish proves the end of input. */
     const bool fail = delivered && meter->stream && meter->stopped && ! meter->finished[delivery->upstream];
-    if (delivery != &meter->first)
-        memoryFree(delivery);
     if (fail)
         tunnelFailLine(meter->owner, meter->line);
     else if (! meter->stream && meter->stopped && lineCanStartWork(meter->line, meter->owner))
@@ -177,15 +174,13 @@ static usercontroller_meter_t *usercontrollerMeter(usercontroller_direction_t *d
 
 static tunnel_payload_result_t usercontrollerSubmitGrant(usercontroller_direction_t *direction, sbuf_t *buf)
 {
-    usercontroller_meter_t *meter = usercontrollerMeter(direction);
-    /* Reuse the first record on ordinary inline writes. Overlapping queued
-     * submissions must own different grants even through a dispatch yield. */
-    usercontroller_delivery_t *delivery = meter->references == 1 ? &meter->first : memoryAllocate(sizeof(*delivery));
+    usercontroller_meter_t   *meter    = usercontrollerMeter(direction);
+    usercontroller_delivery_t delivery = {.meter = meter, .grant = direction->grant, .upstream = direction->upstream};
     ++meter->references;
-    *delivery =
-        (usercontroller_delivery_t) {.meter = meter, .grant = direction->grant, .upstream = direction->upstream};
-    const tunnel_payload_delivery_t guard = {
-        .context = delivery, .commit = usercontrollerCommitGrant, .settle = usercontrollerSettleGrant};
+    const tunnel_payload_delivery_t guard = {.context      = &delivery,
+                                             .context_size = sizeof(delivery),
+                                             .commit       = usercontrollerCommitGrant,
+                                             .settle       = usercontrollerSettleGrant};
     return tunnelSubmitPayload(meter->owner, meter->line, direction->upstream, buf, NULL, &guard);
 }
 

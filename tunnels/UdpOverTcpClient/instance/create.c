@@ -18,7 +18,7 @@ tunnel_t *udpovertcpclientTunnelCreate(node_t *node)
 
     t->required_input_downstream = kUotFrameLimit;
     // A yielded batch can still have complete datagrams when Finish arrives.
-    t->onProtocolProgress = udpovertcpclientTunnelDownstreamFinish;
+    t->onProtocolProgress = udpovertcpContinueFinish;
 
     return t;
 }

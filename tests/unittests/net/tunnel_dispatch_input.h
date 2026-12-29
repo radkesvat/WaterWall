@@ -399,6 +399,169 @@ static input_result_t collectPrefix(tunnel_t *t, line_t *line, input_t *input)
     return kInputReady;
 }
 
+static void retryProducer(tunnel_t *t, line_t *line)
+{
+    twfRequire(tunnelProduce(t, line, cursor.up) == kTunnelFlowProceed, "premature producer wake");
+    ++cursor.retries;
+}
+
+static input_result_t consumeDrainedItem(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard t;
+    inputDrop(input);
+    ++cursor.forwards;
+    const size_t remaining = cursor.forwards == 1 ? 300U << 10 : 0;
+    twfRequire(lineDrainableCost(line, cursor.up).bytes == remaining, "nested receiver lost the writer's suffix");
+    return kInputReady;
+}
+
+static void drainOneItem(void *context)
+{
+    line_t  *line  = context;
+    input_t *input = tunnelInput(path[kC], line, cursor.up);
+    twfRequire(tunnelWrite(path[kC], line, cursor.up) == kTunnelFlowProceed, "writer could not drain");
+    inputForward(input);
+}
+
+static input_result_t keepSecondItem(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard t;
+    if (++cursor.arrivals == 1)
+        inputForward(input);
+    else
+        twfRequire(lineDrainableCost(line, cursor.up).bytes == inputLength(input),
+                   "queued arrival disappeared while moving to the cursor");
+    return kInputReady;
+}
+
+static void caseNestedWatermarks(void)
+{
+    path[kD]->fnPayloadU = path[kB]->fnPayloadD = consumeDrainedItem;
+    path[kB]->onRetryUpstream = path[kD]->onRetryDownstream = retryProducer;
+    for (unsigned up = 0; up < 2; ++up)
+    {
+        for (unsigned queued = 0; queued < 2; ++queued)
+        {
+            twfSetCase(queued ? "a queued arrival remains charged at a drainable receiver"
+                              : "a nested receiver cannot release a producer above low water");
+            path[kC]->fnPayloadU = path[kC]->fnPayloadD = queued ? keepSecondItem : collectPrefix;
+            cursor                                      = (cursor_trace_t) {.up = up};
+            line_t *line                                = inputLine(kAddressContextTransportTcp);
+            twfRequire(lineTryRebindBudget(path[kC], line, up, NULL, 1U << 20), "could not set producer limits");
+            twf_payload_gate_t gate = {0};
+            if (queued)
+                twfParkPayload(&gate, path[kC], line, up);
+            for (unsigned i = 0; i < 2; ++i)
+                sendSegment(line, queuedAllocation(300U << 10, 300U << 10));
+            tunnelSetInputDrainable(path[kC], line, up, true);
+            twfRequire(tunnelProduce(path[up ? kB : kD], line, up) == kTunnelFlowWaiting, "missed high water");
+            if (queued)
+            {
+                twfReleasePayload(&gate);
+                twfRequire(cursor.arrivals == 2 && cursor.forwards == 1 && ! cursor.retries,
+                           "transfer into the cursor released the producer above low water");
+            }
+            for (unsigned i = queued; i < 2; ++i)
+            {
+                tunnel_drain_t turn = {0};
+                twfRequire(tunnelRetainDrain(path[kC], line, &turn) && tunnelRunDrain(&turn, drainOneItem, line),
+                           "writer turn refused");
+                twfRequire(cursor.forwards == i + 1 && cursor.retries == i, "producer did not wait for low water");
+            }
+            closeHere(path[kA], line);
+            checkDeath(line);
+        }
+    }
+    path[kB]->onRetryUpstream = path[kD]->onRetryDownstream = NULL;
+    path[kC]->fnPayloadU = path[kD]->fnPayloadU = tunnelDefaultUpstreamPayload;
+    path[kC]->fnPayloadD = path[kB]->fnPayloadD = payloadDown;
+}
+
+typedef struct
+{
+    line_t *line;
+    bool    up, committed;
+} copied_grant_t;
+
+static delivery_result_t commitCopy(void *context)
+{
+    copied_grant_t *copy = context;
+    twfRequire(copy->line && ! copy->committed, "grant was reused or committed twice");
+    copy->committed = true;
+    return commitInput(&admission);
+}
+
+static void settleCopy(void *context, bool delivered)
+{
+    const copied_grant_t *copy = context;
+    twfRequire(copy->line && copy->committed == delivered, "settlement did not see its own grant");
+    twfRequire(lineInputCost(copy->line, copy->up).charge == (admission.marker ? sizeof(*copy) : 0),
+               "delivery storage must stay charged until settlement");
+    settleInput(&admission, delivered);
+}
+
+static void caseCopiedGrant(void)
+{
+    twfSetCase("a queued grant survives its caller and moves with the direction budget");
+    path[kC]->fnPayloadU = path[kC]->fnPayloadD = acceptInput;
+    enum
+    {
+        kDeliver,
+        kCancel,
+        kShort,
+        kOverflow
+    };
+    for (unsigned up = 0; up < 2; ++up)
+    {
+        for (unsigned mode = kDeliver; mode <= kOverflow; ++mode)
+        {
+            line_t            *line = inputLine(kAddressContextTransportTcp);
+            twf_payload_gate_t gate = {0};
+            twfParkPayload(&gate, path[kC], line, up);
+            admission                             = (admission_trace_t) {0};
+            copied_grant_t                  value = {.line = line, .up = up};
+            const tunnel_payload_delivery_t grant = {.context      = &value,
+                                                     .commit       = commitCopy,
+                                                     .settle       = settleCopy,
+                                                     .context_size = mode == kOverflow ? SIZE_MAX : sizeof(value)};
+            sbuf_t                         *buf   = segment("x");
+            const size_t                    cost  = sbufGetQueueCharge(buf) + tunnelQueuedEventSize() + sizeof(value);
+            twfRequire(lineTryRebindBudget(path[kC], line, up, NULL, cost - (mode == kShort)), "grant ceiling");
+            const tunnel_payload_result_t result =
+                tunnelSubmitPayload(path[up ? kB : kD], line, up, buf, &admission.marker, &grant);
+            value.line = NULL;
+            if (mode == kShort || mode == kOverflow)
+            {
+                twfRequire(result == kTunnelPayloadRefused && ! admission.marker && line->aborting,
+                           "grant exceeding the ceiling was admitted");
+            }
+            else
+            {
+                buffer_budget_t shared;
+                bufferbudgetInit(&shared, (buffer_budget_cost_t) {1, cost});
+                twfRequire(result == kTunnelPayloadQueued && lineQueuedCost(line, up).charge == cost &&
+                               ! lineTryRebindBudget(path[kC], line, up, &shared, cost - 1) &&
+                               lineTryRebindBudget(path[kC], line, up, &shared, cost) && shared.used.charge == cost,
+                           "the queued grant did not follow its buffer");
+                if (mode == kCancel)
+                    tunnelFailLine(path[kC], line);
+                else
+                {
+                    twfReleasePayload(&gate);
+                    closeHere(path[kA], line);
+                }
+                twfRequire(! shared.used.charge && ! shared.used.bytes, "grant leaked after rebind");
+            }
+            twfRequire(admission.settlements == 1 && admission.delivered == (mode == kDeliver) &&
+                           ! lineInputCost(line, up).charge,
+                       "incorrect grant settlement");
+            checkDeath(line);
+        }
+    }
+    path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
+    path[kC]->fnPayloadD = payloadDown;
+}
+
 static input_result_t discardObsolete(tunnel_t *t, line_t *line, input_t *input)
 {
     ++cursor.arrivals;

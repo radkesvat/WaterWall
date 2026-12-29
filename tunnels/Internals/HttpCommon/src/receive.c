@@ -206,7 +206,7 @@ http_receive_result_t httpReceiveCheck(http_receive_t *receive, tunnel_t *t, lin
         receive->websocket_steps_left = kHttpReceiveQuantum;
     receive->separate = target != NULL && target != wire;
 
-    const bool more = httpReceiveHasInput(receive);
+    const bool more       = httpReceiveCanResume(receive);
     const bool limit      = more && (slices >= kHttpReceiveQuantum || (slices != 0 && receive->websocket_blocked));
     const bool needs_body = target != NULL && ! receive->control_input;
     const bool paused     = needs_body && more && (receive->held || limit) && tunnelConsumerPaused(t, target, upstream);

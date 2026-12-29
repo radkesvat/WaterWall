@@ -35,9 +35,18 @@ typedef enum http_receive_result_e
 } http_receive_result_t;
 
 /* A prefix waiting for more bytes cannot run by itself. */
-static inline bool httpReceiveHasInput(const http_receive_t *receive)
+static inline bool httpReceiveCanResume(const http_receive_t *receive)
 {
     return receive->draining;
+}
+
+/* A resumed WebSocket step can finish a decoded batch without advancing
+ * the wire cursor. Otherwise unchanged wire bytes need another arrival. */
+static inline void httpReceiveFinishStep(http_receive_t *receive, const stream_input_t *wire, size_t before,
+                                         bool resumed)
+{
+    const size_t after = streamAvailable(wire);
+    receive->draining  = receive->websocket_blocked || (after && (after < before || resumed));
 }
 
 void httpReceiveDestroy(http_receive_t *receive, buffer_pool_t *pool);

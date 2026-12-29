@@ -489,8 +489,8 @@ static void caseWaitingBoundary(uint32_t large, uint32_t length, bool append, bo
             twfRequire(! lineIsAlive(main_line), "request completion retained the owned service line");
             twfReleaseObservedLine(main_line);
             twfRequire(upload_ls->h1_request_finished, "pairing did not complete the short waiting body");
-            twfRequire(! httpReceiveHasInput(&upload_ls->receive) && ! tunnelInputHasItem(fixture.http, upload, true) &&
-                           ! lineInputCost(upload, true).charge,
+            twfRequire(! httpReceiveCanResume(&upload_ls->receive) &&
+                           ! tunnelInputHasItem(fixture.http, upload, true) && ! lineInputCost(upload, true).charge,
                        "pairing retained a large suffix beyond the completed request");
             finishOwnedTransport(fixture.prev, upload);
             twfRequire(! lineIsAlive(upload) && lineIsAlive(download), "completed upload did not retire independently");
@@ -1063,7 +1063,7 @@ static void caseSplitUploadEof(bool service_closed, bool truncated)
     memorySet(sbufGetMutablePtr(body), 'q', length);
     tunnelNextUpstreamPayload(fixture.prev, capture.upload, body);
     httpserver_lstate_t *wire = lineGetState(capture.upload, fixture.http);
-    twfRequire(httpReceiveHasInput(&wire->receive) && ! waiting_bytes, "upload did not retain the unread suffix");
+    twfRequire(httpReceiveCanResume(&wire->receive) && ! waiting_bytes, "upload did not retain the unread suffix");
     finishOwnedTransport(fixture.prev, capture.upload);
     httpTestSettle(fixture.env.loop);
     twfRequire(tunnelFinishIsDeferred(fixture.http, capture.upload) && ! capture.download_finishes,

@@ -67,11 +67,6 @@ static void settleIntro(void *context, bool delivered)
 
 static input_result_t pump(halfduplexclient_pair_t *pair, input_t *input);
 
-static bool fitsUpload(const input_t *input)
-{
-    return inputLength(input) <= kTunnelPayloadHandoffBytes && inputCharge(input) <= 2U * kTunnelPayloadHandoffBytes;
-}
-
 // Inline application input and its scoped decisions already have admission.
 // A transport or loop wake can arrive with Finish parked on the application.
 static void resumePump(void *userdata)
@@ -176,7 +171,7 @@ static input_result_t pump(halfduplexclient_pair_t *pair, input_t *input)
                 buf = tunnelTakeStreamPiece(pair->upload, &pair->detached_upload);
             // A whole item needs only the intro's actual headroom. Range
             // extraction would first restore the entire pool reservation.
-            else if (! inputLength(input) || fitsUpload(input))
+            else if (! inputLength(input) || tunnelStreamItemFits(input))
                 buf = inputTake(input);
             else
                 buf = streamTakeBytes(inputStream(input), MIN_SIZE(inputLength(input), kTunnelPayloadHandoffBytes));
@@ -228,7 +223,7 @@ input_result_t halfduplexclientTunnelUpstreamPayload(tunnel_t *t, line_t *main, 
         return kInputReady;
     }
     if (inputIsRetry(input) || pair->intro_phase != kHalfDuplexBothIntrosPrepared ||
-        tunnelInputReleasing(t, main, true) || halfduplexclientTransportPaused(pair) || ! fitsUpload(input))
+        tunnelInputReleasing(t, main, true) || halfduplexclientTransportPaused(pair) || ! tunnelStreamItemFits(input))
     {
         // The entire first body, even an empty one, stays in WW until
         // actual download delivery and both transports' feedback.

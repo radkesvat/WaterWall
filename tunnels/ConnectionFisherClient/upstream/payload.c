@@ -1,5 +1,6 @@
 #include "../../Internals/paired_streams.h"
 #include "structure.h"
+#include "tunnel_stream.h"
 
 input_result_t connectionfisherclientTunnelUpstreamPayload(tunnel_t *t, line_t *line, input_t *input)
 {
@@ -14,8 +15,7 @@ input_result_t connectionfisherclientTunnelUpstreamPayload(tunnel_t *t, line_t *
 
     line_t *winner = ls->selected_child;
     if (winner && ! inputIsRetry(input) && ! tunnelInputReleasing(t, line, true) &&
-        ! tunnelConsumerPaused(t, winner, true) && inputLength(input) <= kTunnelPayloadHandoffBytes &&
-        inputCharge(input) <= 2U * kTunnelPayloadHandoffBytes)
+        ! tunnelConsumerPaused(t, winner, true) && tunnelStreamItemFits(input))
     {
         if (tunnelSubmitPayload(t, winner, true, inputTake(input), NULL, NULL) == kTunnelPayloadRefused)
             tunnelFailLine(t, line);

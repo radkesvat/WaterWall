@@ -21,6 +21,49 @@ typedef struct keepalive_reader_s
     uint8_t  kind;
 } keepalive_reader_t;
 
+static inline void keepaliveSendFrame(tunnel_t *t, line_t *line, sbuf_t *buf, uint8_t kind, bool upstream)
+{
+    const uint32_t length = sbufGetLength(buf);
+    assert(length <= kKeepAliveMaxPayloadChunkSize);
+    assert(t->node->required_padding_left >= kKeepAliveFramePrefixSize);
+    /* Only the prefix needs to be resident, even for a private-pipe body. */
+    buf                     = sbufEnsureHeadroom(lineGetBufferPool(line), buf, kKeepAliveFramePrefixSize);
+    uint8_t *header         = sbufShiftLeft(buf, kKeepAliveFramePrefixSize);
+    uint32_t network_length = htonl(length + kKeepAliveFrameTypeSize);
+    sbufByteCopy(header, &network_length, sizeof(network_length));
+    header[kKeepAliveFrameLengthSize] = kind;
+    if (upstream)
+        tunnelNextUpstreamPayload(t, line, buf);
+    else
+        tunnelPrevDownstreamPayload(t, line, buf);
+}
+
+static inline void keepaliveSendControl(tunnel_t *t, line_t *line, uint8_t kind, bool upstream)
+{
+    sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+    sbufSetLength(buf, 0);
+    keepaliveSendFrame(t, line, buf, kind, upstream);
+}
+
+static inline void keepaliveSendPayload(tunnel_t *t, line_t *line, input_t *input, bool upstream)
+{
+    if (! inputLength(input))
+    {
+        inputDrop(input);
+        return;
+    }
+    buffer_pool_t *pool = lineGetBufferPool(line);
+    sbuf_t        *buf  = inputTake(input);
+    while (sbufGetLength(buf) > kKeepAliveMaxPayloadChunkSize)
+    {
+        const uint32_t bytes = kKeepAliveMaxPayloadChunkSize;
+        sbuf_t        *frame = sbufIsSplice(buf) ? bufferpoolGetSpliceBuffer(pool) : NULL;
+        frame                = sbufMoveRangeTo(pool, buf, frame, bytes, bytes, bufferpoolGetLargeBufferPadding(pool));
+        keepaliveSendFrame(t, line, frame, kKeepAliveFrameKindNormal, upstream);
+    }
+    keepaliveSendFrame(t, line, buf, kKeepAliveFrameKindNormal, upstream);
+}
+
 /* Each step yields one available application chunk, one complete Ping or
  * one empty Pong. Skip unknown kinds and nonempty Pongs incrementally.
  * Zero means no more work in this delivery, including on failure. */

@@ -25,8 +25,9 @@ enum
 
 typedef struct rtmp_handoff_s
 {
-    struct rtmp_lstate_s *owner;
-    bool                  wire;
+    tunnel_t *owner;
+    line_t   *line;
+    bool      wire;
 } rtmp_handoff_t;
 
 typedef struct rtmp_lstate_s
@@ -39,9 +40,9 @@ typedef struct rtmp_lstate_s
     wloop_deferred_t       pump_deferred;
     tunnel_drain_t         pump_drain;
     tunnel_drain_t         timer_drain;
-    rtmp_handoff_t        *handoff[2];
     uint64_t               started_us;
     uint64_t               deadline_us;
+    bool                   handoff[2];
     uint8_t                pump_work;
     rtmp_deadline_t        deadline : 8;
     bool                   finishing_application : 1;
@@ -130,9 +131,6 @@ static void rtmpDestroyLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason
     discard        reason;
     rtmp_lstate_t *ls = lineGetState(l, t);
     rtmpCancelWakeups(ls);
-    for (unsigned i = 0; i < 2; ++i)
-        if (ls->handoff[i])
-            ls->handoff[i]->owner = NULL;
     if (ls->session != NULL)
         rtmpSessionDestroy(ls->session);
     lineZeroState(ls, sizeof(*ls));
@@ -298,18 +296,15 @@ static delivery_result_t rtmpCommit(void *userdata)
 
 static void rtmpSettle(void *userdata, bool delivered)
 {
-    rtmp_handoff_t *item = userdata;
-    rtmp_lstate_t  *ls   = item->owner;
-    if (ls)
-    {
-        assert(ls->handoff[item->wire] == item);
-        ls->handoff[item->wire]       = NULL;
-        const rtmp_tstate_t *ts       = tunnelGetState(ls->tunnel);
-        const bool           upstream = item->wire == (ts->role == kRtmpClientRole);
-        if (! delivered && tunnelCanSend(ls->tunnel, ls->line, upstream))
-            tunnelFailLine(ls->tunnel, ls->line);
-    }
-    memoryFree(item);
+    const rtmp_handoff_t *item = userdata;
+    // WW holds the line. RTMP never becomes transparent, so the slot survives until retirement, even during Finish.
+    if (! lineTunnelIsAttached(item->line, item->owner))
+        return;
+    rtmp_lstate_t *ls = lineGetState(item->line, item->owner);
+    assert(ls->handoff[item->wire]);
+    ls->handoff[item->wire] = false;
+    if (! delivered && tunnelCanSend(item->owner, item->line, item->wire == rtmpAppUpstream(ls)))
+        tunnelFailLine(item->owner, item->line);
 }
 
 static bool rtmpSend(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstate_t *ts, bool wire, size_t length)
@@ -357,10 +352,10 @@ static bool rtmpSend(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstat
     // Only this handoff is a prerequisite. Waiting for all Payloads would
     // include requests parked at this writer's own input gate.
     assert(! ls->handoff[wire]);
-    rtmp_handoff_t *item                   = memoryAllocate(sizeof(*item));
-    *item                                  = (rtmp_handoff_t) {.owner = ls, .wire = wire};
-    ls->handoff[wire]                      = item;
-    const tunnel_payload_delivery_t grant  = {.context = item, .commit = rtmpCommit, .settle = rtmpSettle};
+    ls->handoff[wire]                     = true;
+    rtmp_handoff_t                  item  = {.owner = t, .line = l, .wire = wire};
+    const tunnel_payload_delivery_t grant = {
+        .context = &item, .context_size = sizeof(item), .commit = rtmpCommit, .settle = rtmpSettle};
     const tunnel_payload_result_t   result = tunnelSubmitPayload(t, l, upstream, buf, NULL, &grant);
     if (result == kTunnelPayloadRefused)
         return false;

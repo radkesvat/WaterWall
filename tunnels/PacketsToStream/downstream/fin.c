@@ -20,6 +20,7 @@ void packetstostreamTunnelDownstreamFinish(tunnel_t *t, line_t *l)
     }
 
     discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->read_wake);
-    packetstostreamFinishRead(t, l);
+    if (ls->record || tunnelInputHasItem(t, l, false))
+        packetstostreamFinishRead(t, l);
     // The registered cleanup schedules replacement after this Finish or Abort.
 }

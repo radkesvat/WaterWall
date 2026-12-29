@@ -103,12 +103,16 @@ input_result_t packetstostreamTunnelDownstreamPayload(tunnel_t *t, line_t *l, in
 
 void packetstostreamFinishRead(tunnel_t *t, line_t *l)
 {
-    const bool deferred = tunnelFinishIsDeferred(t, l);
-    if (packetstostreamRead(t, l, tunnelInput(t, l, false), true) == kInputBlocked)
+    line_t    *packet_line = tunnelchainGetWorkerPacketLine(t->chain, lineGetWID(l));
+    const bool deferred    = tunnelFinishIsDeferred(t, l);
+    // Finish can arrive before even the first packet is delivered. A carrier
+    // turn alone says nothing about the previous batch on the packet line.
+    if (tunnelDispatchHasRunnableEntries(packet_line) ||
+        packetstostreamRead(t, l, tunnelInput(t, l, false), true) == kInputBlocked)
     {
         if (! deferred)
             tunnelDeferFinish(t, l);
-        if (! tunnelRequestTurn(t, l, false, true))
+        if (! tunnelNotifyIdle(t, packet_line, false, false))
             tunnelFailLine(t, l);
     }
     else if (deferred && ! l->aborting)

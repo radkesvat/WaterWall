@@ -24,5 +24,4 @@ input_result_t keepaliveserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, in
 
 void keepaliveserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
-void keepaliveserverSendNormalFrameDownstream(tunnel_t *t, line_t *l, sbuf_t *buf);
 void keepaliveserverConsumeUpstreamFrames(tunnel_t *t, line_t *l, input_t *input);

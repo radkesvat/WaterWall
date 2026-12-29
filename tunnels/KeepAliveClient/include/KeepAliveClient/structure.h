@@ -60,5 +60,4 @@ void keepaliveclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason
 void keepaliveclientTrackLine(tunnel_t *t, line_t *l);
 void keepaliveclientUntrackLine(tunnel_t *t, line_t *l);
 
-void keepaliveclientSendNormalFrameUpstream(tunnel_t *t, line_t *l, sbuf_t *buf);
 void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l, input_t *input);

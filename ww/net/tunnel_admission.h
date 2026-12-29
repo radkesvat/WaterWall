@@ -25,8 +25,12 @@ typedef enum
     kDeliveryFailLine // Required stream delivery failed. Abort before settlement.
 } delivery_result_t;
 
-/* Optional delivery obligation. The descriptor is copied. Its context
- * transfers on every outcome and must survive until settle on this worker.
+/* The descriptor is copied. For a per-delivery value set context_size to
+ * sizeof the value. Keep it valid through the call. Only a queued handoff
+ * needs a copy, which WW charges and frees after settlement. Pointers inside
+ * the value still need their own lifetime. With zero size the callbacks use
+ * the same shared context on every path. Keep it alive until settlement.
+ *
  * commit runs immediately before handler entry and cannot call out.
  * A blocked result still counts as delivery. Resuming the same input
  * never repeats commit or settlement.
@@ -35,6 +39,7 @@ typedef enum
 typedef struct
 {
     void *context;
+    size_t context_size;
     delivery_result_t (*commit)(void *context);
     void (*settle)(void *context, bool delivered);
 } tunnel_payload_delivery_t;

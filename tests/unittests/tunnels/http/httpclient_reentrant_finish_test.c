@@ -684,7 +684,7 @@ static void caseSplitDownloadEof(bool application_closed, bool truncated)
     const uint32_t length = truncated ? 1050000 - 3 : 1050000;
     tunnelPrevDownstreamPayload(fixture.next, fixture.download_line, bodyInput(length, 0, 'q'));
     httpclient_lstate_t *wire = lineGetState(fixture.download_line, fixture.http);
-    twfRequire(httpReceiveHasInput(&wire->receive) && ! fixture.trace.prev_payload,
+    twfRequire(httpReceiveCanResume(&wire->receive) && ! fixture.trace.prev_payload,
                "response receiver did not hold the unread suffix");
     tunnelCloseFrom(fixture.next, fixture.download_line);
     httpTestSettle(fixture.env.loop);
