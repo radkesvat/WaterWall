@@ -1529,6 +1529,49 @@ static void pipeRunReplayLimit(bool entries, bool full)
     pipeMessageCaseDrainAndDestroy(&fixture);
 }
 
+static input_result_t pipeCountPayload(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard t;
+    lineReuseBuffer(line, inputTake(input));
+    atomicAddExplicit(&g_pipe_pressure_received, 1, memory_order_relaxed);
+    return kInputReady;
+}
+
+static void pipeInFlightResume(tunnel_t *t, line_t *line)
+{
+    if (tunnelProduce(t, line, lineGetWID(line) == 0) == kTunnelFlowProceed)
+        atomicAddExplicit(&g_pipe_pressure_resumes, 1, memory_order_relaxed);
+}
+
+/* The receiver cannot publish a hold before it takes the first post. Its
+ * producer has to stop on its own or the whole burst lands in one queue.
+ * The stream burst ends with the receiver's own hold. One datagram on a
+ * large allocation leaves no backlog, so only its arrival can wake. */
+static void pipeRunBusyReceiver(bool datagram)
+{
+    pipe_message_case_fixture_t fixture;
+    if (datagram)
+        pipeMessageCaseCreate(&fixture);
+    else
+        pipeMessageCaseCreateWithInit(&fixture, pipeTestStreamInit);
+    fixture.previous->fnPayloadD     = pipeCountPayload;
+    fixture.child->onRetryDownstream = pipeInFlightResume;
+    atomicStoreRelaxed(&g_pipe_pressure_resumes, 0);
+    atomicStoreRelaxed(&g_pipe_pressure_received, 0);
+    pipeMessageCasePublish(&fixture);
+    // Worker zero runs no turn until the producer has been checked.
+    pipe_burst_t burst = {.entries = datagram ? 1 : 3, .length = datagram ? 1 : kTunnelPayloadHandoffBytes};
+    pipeOnWorker(1, pipeSendBurst, &fixture, &burst);
+    pipeOnWorker(1, pipeCheckSourceHold, &fixture, &fixture);
+    pipeWaitForQueue(0);
+    pipeWaitForTurn(0);
+    pipeWaitForQueue(1);
+    require(atomicLoadRelaxed(&g_pipe_pressure_received) == burst.entries &&
+                atomicLoadRelaxed(&g_pipe_pressure_resumes) == 1,
+            "pipe lost a post in flight or did not wake its producer once");
+    pipeMessageCaseDrainAndDestroy(&fixture);
+}
+
 static void pipeStreamResumed(tunnel_t *t, line_t *line)
 {
     if (tunnelProduce(t, line, lineGetWID(line) == 0) != kTunnelFlowProceed)
@@ -2245,6 +2288,8 @@ void testPipePausedReceiverReplay(void)
     pipeRunReplayLimit(true, true);
     pipeRunReplayLimit(false, false);
     pipeRunReplayLimit(false, true);
+    pipeRunBusyReceiver(false);
+    pipeRunBusyReceiver(true);
     pipeRunBlockedReceiver(true, false);
     pipeRunBlockedReceiver(false, false);
     pipeRunBlockedReceiver(true, true);
