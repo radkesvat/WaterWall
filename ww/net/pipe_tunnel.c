@@ -27,17 +27,9 @@ void pipeTunnelDrainStartedTestSeam(close_drain_t *finish);
 void pipeTunnelRegisteredTestSeam(tunnel_t *wrapper, line_t *line);
 #endif
 
-typedef enum pipe_line_role_e
-{
-    kPipeLineNone = 0,
-    kPipeLineBorrowed,
-    kPipeLineOwned,
-} pipe_line_role_t;
-
 typedef struct pipetunnel_line_state_s
 {
     pipe_pair_t *pair;
-    uint8_t      role;
 } pipetunnel_line_state_t;
 
 typedef struct pipetunnel_state_s
@@ -46,7 +38,6 @@ typedef struct pipetunnel_state_s
     pipe_pair_t *pairs;
     wmutex_t     pairs_lock;
     atomic_bool  stopping;
-    bool         pairs_lock_initialized;
 } pipetunnel_state_t;
 
 typedef struct pipe_flow_s
@@ -646,7 +637,7 @@ static void pipetunnelDefaultUpstreamInit(tunnel_t *t, line_t *line)
     /* A companion starts at the wrapper, so only a local ingress can
      * deliver Init to the wrapper itself. */
     pipetunnel_line_state_t *ls = lineGetState(line, t);
-    *ls                         = (pipetunnel_line_state_t) {0};
+    ls->pair                    = NULL;
     tunnelNextUpstreamInit(t, line);
 }
 
@@ -954,7 +945,6 @@ tunnel_t *pipetunnelCreate(tunnel_t *child)
         tunnelDestroy(pt);
         return NULL;
     }
-    state->pairs_lock_initialized = true;
 
     pt->fnInitU            = &pipetunnelDefaultUpstreamInit;
     pt->fnPayloadU         = &pipetunnelDefaultUpstreamPayload;
@@ -979,19 +969,13 @@ void pipetunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard             context;
     pipetunnel_state_t *state = pipeTunnelState(t);
-    assert(state->pairs == NULL);
     if (UNLIKELY(state->pairs != NULL))
     {
         LOGF("PipeTunnel: destroyed while active pairs remain in registry");
         abortProgramNow(1);
     }
-    if (state->pairs_lock_initialized)
-    {
-        mutexDestroy(&state->pairs_lock);
-        state->pairs_lock_initialized = false;
-    }
+    mutexDestroy(&state->pairs_lock);
     tunnelOwnedChildDestroy(state->child);
-    state->child = NULL;
     tunnelDestroy(t);
 }
 
@@ -1010,8 +994,8 @@ bool pipeIsCompanion(tunnel_t *child, line_t *line)
     tunnel_t *wrapper = getParentTunnel(child);
     if (wrapper == NULL || ! wrapper->is_pipe_wrapper)
         return false;
-    const pipetunnel_line_state_t *state = lineGetState(line, wrapper);
-    return state->role == kPipeLineOwned;
+    const pipe_pair_t *pair = pipeLinePair(wrapper, line);
+    return pair && line == pair->owned_line;
 }
 
 bool pipeCanReply(tunnel_t *child, line_t *line)
@@ -1138,9 +1122,9 @@ bool pipeToWithReservation(tunnel_t *t, line_t *line, wid_t wid_to, PipeReleaseR
     atomicStoreExplicit(&pair->registered, true, memory_order_relaxed);
     lineRef(line);
     lineRef(owned); // Still exclusively held here, before the first post to wid_to.
-    *source                         = (pipetunnel_line_state_t) {.pair = pair, .role = kPipeLineBorrowed};
     pipetunnel_line_state_t *target = lineGetState(owned, parent);
-    *target                         = (pipetunnel_line_state_t) {.pair = pair, .role = kPipeLineOwned};
+    source->pair                    = pair;
+    target->pair                    = pair;
     /* Keep a failed first post invisible to Stop. The destination can
      * already be executing on success, with both slots and holds ready.
      * Its unregister path takes the publication lock before dropping the

@@ -91,7 +91,6 @@ typedef struct pending_claim_thread_s
 {
     halfduplexserver_tstate_t          *ts;
     halfduplexserver_lstate_t          *ls;
-    halfduplex_pair_id_t                pair_id;
     bool                                is_upload;
     halfduplexserver_pending_decision_t decision;
 } pending_claim_thread_t;
@@ -140,7 +139,7 @@ void halfduplexserverPendingMissTestSeam(bool is_upload)
 static WTHREAD_ROUTINE(pendingClaimThreadMain)
 {
     pending_claim_thread_t *claim = userdata;
-    claim->decision = halfduplexserverTestPendingClaim(claim->ts, claim->ls, claim->pair_id, claim->is_upload);
+    claim->decision               = halfduplexserverTestPendingClaim(claim->ts, claim->ls, claim->is_upload);
     return 0;
 }
 
@@ -159,9 +158,9 @@ bool __wrap_wloopDefer(wloop_t *loop, wloop_deferred_t *item, WLoopDeferredFn ru
     {
         halfduplexserver_fixture_t *fixture = g_fixture;
         halfduplexserver_lstate_t  *ls      = lineGetState(fixture->upload_line, fixture->upload_tunnel);
-        if (item != &ls->close_deferred.deferred)
+        if (item != &ls->wake.deferred)
             return __real_wloopDefer(loop, item, run, userdata);
-        twfRequire(ls->state == kCsTransportFinishPending && ls->ingress_tunnel == fixture->upload_tunnel,
+        twfRequire(ls->state == kHalfDuplexTransportFinishPending && ls->ingress_tunnel == fixture->upload_tunnel,
                    "scheduled the wrong upload ingress");
         twfRequire(twfLineRefCount(fixture->upload_line) >= 3, "upload not held while its close was published");
         ++fixture->scheduled_closes;
@@ -209,8 +208,10 @@ static void rejectMainLineInit(tunnel_t *next, line_t *main_line)
     twfRecord(&fixture->trace, 'I');
 
     halfduplexserver_lstate_t *main_ls = lineGetState(main_line, fixture->halfduplex);
-    twfRequire(main_ls->upload_line == fixture->upload_line, "main Init referenced the wrong upload transport");
-    twfRequire(main_ls->download_line == fixture->download_line, "main Init referenced the wrong download transport");
+    twfRequire(main_ls->upload_line == fixture->upload_line && main_ls->upload_tunnel == fixture->upload_tunnel,
+               "main Init referenced the wrong upload transport or ingress");
+    twfRequire(main_ls->download_line == fixture->download_line && main_ls->download_tunnel == fixture->download_tunnel,
+               "main Init referenced the wrong download transport or ingress");
     twfRequireEqualU32(
         twfLineRefCount(fixture->upload_line), 2, "the upload transport reference was not held before main Init");
     twfRequireEqualU32(
@@ -401,7 +402,7 @@ static void runRejectedPairingCase(bool upload_first, transport_close_case_t clo
     if (! refused)
     {
         halfduplexserver_lstate_t *ls = lineGetState(fixture.upload_line, fixture.upload_tunnel);
-        twfRequire(tunnelWakePending(&ls->close_deferred), "accepted close lost its continuation");
+        twfRequire(tunnelWakePending(&ls->wake), "accepted close lost its continuation");
     }
     if (close_case == kTransportCloseSuperseded)
         tunnelCloseFrom(fixture.upload_tunnel->prev, fixture.upload_line);
@@ -946,14 +947,7 @@ static void caseSimultaneousOppositeRolesCannotBothMiss(void)
     ts.download_line_map                   = hmap_cons_t_with_capacity(kHmapCap);
 
     line_t                    upload_line   = {.wid = 0};
-    line_t                    download_line = {.wid = 1};
-    halfduplexserver_lstate_t upload_ls;
-    halfduplexserver_lstate_t download_ls;
-    memoryZero(&upload_ls, sizeof(upload_ls));
-    memoryZero(&download_ls, sizeof(download_ls));
-    upload_ls.upload_line     = &upload_line;
-    download_ls.download_line = &download_line;
-
+    line_t                     download_line = {.wid = 1};
     const halfduplex_pair_id_t pair_id = {.bytes = {
                                               0x61,
                                               0x62,
@@ -981,8 +975,10 @@ static void caseSimultaneousOppositeRolesCannotBothMiss(void)
     atomic_init(&probe.second_before_lock, false);
     g_pending_rendezvous_probe = &probe;
 
-    pending_claim_thread_t upload_claim   = {.ts = &ts, .ls = &upload_ls, .pair_id = pair_id, .is_upload = true};
-    pending_claim_thread_t download_claim = {.ts = &ts, .ls = &download_ls, .pair_id = pair_id, .is_upload = false};
+    halfduplexserver_lstate_t upload_ls      = {.upload_line = &upload_line, .pair_id = pair_id};
+    halfduplexserver_lstate_t download_ls    = {.download_line = &download_line, .pair_id = pair_id};
+    pending_claim_thread_t    upload_claim   = {.ts = &ts, .ls = &upload_ls, .is_upload = true};
+    pending_claim_thread_t    download_claim = {.ts = &ts, .ls = &download_ls, .is_upload = false};
     wthread_t              upload_thread;
     wthread_t              download_thread;
 
@@ -1503,7 +1499,7 @@ static void caseParkedService(void)
     halfduplexserver_lstate_t *service = lineGetState(f.main_line, f.halfduplex);
     twfRequire(tunnelPayloadPending(f.main_line, true) && ! service->initial_bytes &&
                    tunnelNotifyPending(f.halfduplex, f.main_line, true, kNotifyDelivery) &&
-                   ! tunnelDispatchHasRunnableEntries(f.main_line) && ! tunnelWakePending(&service->close_deferred) &&
+                   ! tunnelDispatchHasRunnableEntries(f.main_line) && ! tunnelWakePending(&service->wake) &&
                    orderHeld() && ! f.forwarded_length &&
                    tunnelInputBytes(protocolIngress(&f, order.upload), order.upload, true) == 3,
                "parked service handoff advanced replay or released the upload");
@@ -1759,7 +1755,7 @@ static void caseUploadCloseReturnsBeforePairedDownloadFinish(transport_close_cas
         halfduplexserver_lstate_t *pending = secondary
                                                  ? lineGetState(service, f.halfduplex)
                                                  : lineGetState(order.download, protocolIngress(&f, order.download));
-        twfRequire(tunnelWakePending(&pending->close_deferred) && masterpoolGetCheckedOut(messages) == 0 &&
+        twfRequire(tunnelWakePending(&pending->wake) && masterpoolGetCheckedOut(messages) == 0 &&
                        twfComponentTimers(f.env.loop) == 0,
                    "sibling work was not deferred locally without a message or timer");
     }

@@ -20,35 +20,8 @@ static void checkWaitingLimit(tunnel_t *t, line_t *l, stream_input_t *stream)
     }
 }
 
-static bool extractPairIdAndSetupConnection(line_t *l, halfduplexserver_lstate_t *ls, const uint8_t *intro,
-                                            bool *is_upload, halfduplex_pair_id_t *pair_id)
-{
-    const uint8_t  command = intro[kHLFDCommandOffset];
-    if (command != kHLFDCmdUpload && command != kHLFDCmdDownload)
-    {
-        return false;
-    }
-
-    *is_upload = command == kHLFDCmdUpload;
-    memoryCopy(pair_id->bytes, intro + kHLFDPairIdOffset, sizeof(pair_id->bytes));
-    ls->pair_id = *pair_id;
-
-    if (*is_upload)
-    {
-        ls->upload_line   = l;
-        ls->upload_tunnel = ls->ingress_tunnel;
-    }
-    else
-    {
-        ls->download_line   = l;
-        ls->download_tunnel = ls->ingress_tunnel;
-    }
-
-    return true;
-}
-
 static halfduplexserver_pending_decision_t pendingClaim(halfduplexserver_tstate_t *ts, halfduplexserver_lstate_t *ls,
-                                                        halfduplex_pair_id_t pair_id, bool is_upload)
+                                                        bool is_upload)
 {
     hmap_cons_t *const opposite_map = is_upload ? &ts->download_line_map : &ts->upload_line_map;
     hmap_cons_t *const own_map      = is_upload ? &ts->upload_line_map : &ts->download_line_map;
@@ -62,11 +35,11 @@ static halfduplexserver_pending_decision_t pendingClaim(halfduplexserver_tstate_
 #endif
     mutexLock(&ts->pending_line_maps_mutex);
 
-    hmap_cons_t_iter opposite = hmap_cons_t_find(opposite_map, pair_id);
+    hmap_cons_t_iter opposite = hmap_cons_t_find(opposite_map, ls->pair_id);
     if (opposite.ref != hmap_cons_t_end(opposite_map).ref)
     {
         halfduplexserver_lstate_t                *peer      = opposite.ref->second;
-        const bool                                detached  = peer->state == kCsUploadDetached;
+        const bool                                detached  = peer->state == kHalfDuplexUploadDetached;
         line_t *const                             peer_line = is_upload ? peer->download_line : peer->upload_line;
         const halfduplexserver_detached_upload_t *upload =
             detached ? container_of(peer, halfduplexserver_detached_upload_t, entry) : NULL;
@@ -94,62 +67,22 @@ static halfduplexserver_pending_decision_t pendingClaim(halfduplexserver_tstate_
     halfduplexserverPendingMissTestSeam(is_upload);
 #endif
 
-    decision.result = hmap_cons_t_insert(own_map, pair_id, ls).inserted ? kHalfDuplexServerPendingInserted
-                                                                        : kHalfDuplexServerPendingDuplicate;
-    if (decision.result == kHalfDuplexServerPendingInserted)
-        ls->state = is_upload ? kCsUploadInTable : kCsDownloadInTable;
+    if (hmap_cons_t_insert(own_map, ls->pair_id, ls).inserted)
+    {
+        decision.result = kHalfDuplexServerPendingInserted;
+        ls->state       = is_upload ? kHalfDuplexUploadWaiting : kHalfDuplexDownloadWaiting;
+    }
     mutexUnlock(&ts->pending_line_maps_mutex);
     return decision;
 }
 
 #ifdef WW_HALFDUPLEXSERVER_RENDEZVOUS_TEST_SEAM
 halfduplexserver_pending_decision_t halfduplexserverTestPendingClaim(halfduplexserver_tstate_t *ts,
-                                                                     halfduplexserver_lstate_t *ls,
-                                                                     halfduplex_pair_id_t pair_id, bool is_upload)
+                                                                     halfduplexserver_lstate_t *ls, bool is_upload)
 {
-    return pendingClaim(ts, ls, pair_id, is_upload);
+    return pendingClaim(ts, ls, is_upload);
 }
 #endif
-
-static line_t *createAndInitializeMainLine(tunnel_t *t, line_t *upload_line, line_t *download_line,
-                                           halfduplexserver_lstate_t *upload_ls, halfduplexserver_lstate_t *download_ls)
-{
-    line_t *main_line = lineCreateForTunnel(t, lineGetWID(upload_line));
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(main_line), IP_PROTO_TCP);
-
-    upload_ls->main_line   = main_line;
-    download_ls->main_line = main_line;
-
-    halfduplexserver_lstate_t *ls_mainline = lineGetState(main_line, t);
-    halfduplexserverLinestateInitialize(ls_mainline);
-
-    ls_mainline->upload_line     = upload_line;
-    ls_mainline->download_line   = download_line;
-    ls_mainline->main_line       = main_line;
-    ls_mainline->upload_tunnel   = upload_ls->ingress_tunnel;
-    ls_mainline->download_tunnel = download_ls->ingress_tunnel;
-    upload_ls->download_tunnel   = download_ls->ingress_tunnel;
-    download_ls->upload_tunnel   = upload_ls->ingress_tunnel;
-
-    return main_line;
-}
-
-static void initializeMainLineConnection(tunnel_t *t, line_t *main)
-{
-    halfduplexserver_lstate_t *ls = lineGetState(main, t);
-    halfduplexserverRegisterService(t, main);
-    // Keep the accepted intro suffix ahead of writes during service Init.
-    // The ingress's WW input owns both until handoff or upload Finish.
-    if (ls->upload_line)
-    {
-        ls->initial_bytes = tunnelInputBytes(ls->upload_tunnel, ls->upload_line, true);
-        tunnelSetInputDrainable(ls->upload_tunnel, ls->upload_line, true, true);
-    }
-    ls->startup_active = true;
-    tunnelNextUpstreamInit(t, main);
-    halfduplexserverBindService(ls);
-    halfduplexserverScheduleStartup(t, main);
-}
 
 static void handlePipeToWorker(tunnel_t *t, line_t *l, stream_input_t *stream, wid_t target_wid,
                                halfduplexserver_lstate_t *ls)
@@ -162,90 +95,71 @@ static void handlePipeToWorker(tunnel_t *t, line_t *l, stream_input_t *stream, w
     /* The wrapper owns later data. Submit this complete intro and its
      * suffix first, before returning from the current input callback. */
     ls->upload_line = ls->download_line = NULL;
-    ls->upload_tunnel = ls->download_tunnel = NULL;
-    ls->state                               = kCsTransportMigrated;
+    ls->state                           = kHalfDuplexTransportMigrated;
     discard pipeReplayUpstreamInput(t, l, stream);
 }
 
-static void handleUploadConnectionFound(tunnel_t *t, line_t *l, halfduplexserver_lstate_t *ls,
-                                        halfduplexserver_lstate_t *download_line_ls)
+static void pairTransports(tunnel_t *owner, halfduplexserver_lstate_t *upload, halfduplexserver_lstate_t *download)
 {
-    line_t *download_line = download_line_ls->download_line;
-    ls->download_line     = download_line;
-
-    ls->state                     = kCsUploadDirect;
-    download_line_ls->state       = kCsDownloadDirect;
-    download_line_ls->upload_line = l;
-
-    line_t *main_line = createAndInitializeMainLine(halfduplexserverOwner(t), l, download_line, ls, download_line_ls);
-
-    initializeMainLineConnection(halfduplexserverOwner(t), main_line);
-}
-
-static void handleDownloadConnectionFound(tunnel_t *t, line_t *l, halfduplexserver_lstate_t *ls,
-                                          halfduplexserver_lstate_t *upload_line_ls)
-{
-    if (upload_line_ls->state == kCsUploadDetached)
+    halfduplexserver_lstate_t *service;
+    if (upload->state == kHalfDuplexUploadDetached)
     {
-        halfduplexserver_detached_upload_t *upload =
-            container_of(upload_line_ls, halfduplexserver_detached_upload_t, entry);
-        const uint64_t deadline  = upload_line_ls->close_drain.deadline_ms;
-        const bool     remaining = closeDrainTimeRemaining(&upload_line_ls->close_drain) != 0;
-        buffer_queue_t detached  = upload_line_ls->detached;
-        closeDrainEnd(&upload_line_ls->close_drain);
-        memoryFree(upload);
+        const uint64_t deadline  = upload->close_drain.deadline_ms;
+        const bool     remaining = closeDrainTimeRemaining(&upload->close_drain) != 0;
+        buffer_queue_t detached  = upload->detached;
+        closeDrainEnd(&upload->close_drain);
+        memoryFree(container_of(upload, halfduplexserver_detached_upload_t, entry));
         if (! remaining)
         {
             LOGW("HalfDuplexServer: detached upload timed out with %zu undelivered upload bytes",
                  bufferqueueGetLength(&detached));
             bufferqueueDestroy(&detached);
-            tunnelCloseFrom(t, l);
+            tunnelCloseFrom(download->ingress_tunnel, download->download_line);
             return;
         }
-        tunnel_t *owner = halfduplexserverOwner(t);
-        line_t   *main  = lineCreateForTunnel(owner, lineGetWID(l));
-        addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(main), IP_PROTO_TCP);
-        halfduplexserver_lstate_t *service = lineGetState(main, owner);
-        halfduplexserverLinestateInitialize(service);
-        service->main_line       = main;
-        service->download_line   = l;
-        service->download_tunnel = t;
-        ls->state                = kCsDownloadDirect;
-        ls->main_line            = main;
-        halfduplexserverBeginServiceClose(owner, main, deadline);
+        service           = halfduplexserverCreateService(owner, download);
         service->detached = detached;
-        initializeMainLineConnection(owner, main);
-        return;
+        halfduplexserverBeginServiceClose(owner, service->main_line, deadline);
     }
+    else
+    {
+        service                = halfduplexserverCreateService(owner, download);
+        service->upload_line   = upload->upload_line;
+        service->upload_tunnel = upload->ingress_tunnel;
+        upload->state          = kHalfDuplexUploadPaired;
+        upload->main_line      = service->main_line;
 
-    ls->state                     = kCsDownloadDirect;
-    line_t *upload_line           = upload_line_ls->upload_line;
-    ls->upload_line               = upload_line;
-    upload_line_ls->state         = kCsUploadDirect;
-    upload_line_ls->download_line = l;
-
-    line_t *main_line = createAndInitializeMainLine(halfduplexserverOwner(t), upload_line, l, upload_line_ls, ls);
-
-    initializeMainLineConnection(halfduplexserverOwner(t), main_line);
+        // Keep the accepted intro suffix ahead of writes during service Init.
+        // The ingress's WW input owns both until handoff or upload Finish.
+        service->initial_bytes = tunnelInputBytes(service->upload_tunnel, service->upload_line, true);
+        tunnelSetInputDrainable(service->upload_tunnel, service->upload_line, true, true);
+    }
+    tunnelNextUpstreamInit(owner, service->main_line);
+    halfduplexserverBindService(service);
+    halfduplexserverScheduleStartup(owner, service->main_line);
 }
 
-static void handleUnknownState(tunnel_t *t, line_t *l, stream_input_t *stream, halfduplexserver_tstate_t *ts,
-                               halfduplexserver_lstate_t *ls)
+static void handleIntro(tunnel_t *t, line_t *l, stream_input_t *stream, tunnel_t *owner, halfduplexserver_lstate_t *ls)
 {
     if (streamAvailable(stream) < kHLFDIntroSize)
         return;
     const uint8_t *intro = streamPeek(stream, kHLFDIntroSize);
     if (! intro)
         return;
-    bool                 is_upload;
-    halfduplex_pair_id_t pair_id;
-    if (! extractPairIdAndSetupConnection(l, ls, intro, &is_upload, &pair_id))
+    const uint8_t command = intro[kHLFDCommandOffset];
+    if (command != kHLFDCmdUpload && command != kHLFDCmdDownload)
     {
         tunnelCloseFrom(t, l);
         return;
     }
+    const bool is_upload = command == kHLFDCmdUpload;
+    memoryCopy(ls->pair_id.bytes, intro + kHLFDPairIdOffset, sizeof(ls->pair_id.bytes));
+    if (is_upload)
+        ls->upload_line = l;
+    else
+        ls->download_line = l;
 
-    const halfduplexserver_pending_decision_t decision = pendingClaim(ts, ls, pair_id, is_upload);
+    const halfduplexserver_pending_decision_t decision = pendingClaim(tunnelGetState(owner), ls, is_upload);
     if (decision.result == kHalfDuplexServerPendingMatchedRemote)
     {
         handlePipeToWorker(t, l, stream, decision.target_wid, ls);
@@ -268,21 +182,21 @@ static void handleUnknownState(tunnel_t *t, line_t *l, stream_input_t *stream, h
         return;
     }
     assert(decision.result == kHalfDuplexServerPendingMatchedLocal);
-    if (decision.peer->state != kCsUploadDetached)
+    if (decision.peer->state != kHalfDuplexUploadDetached)
     {
         line_t *peer = is_upload ? decision.peer->download_line : decision.peer->upload_line;
         if (! tunnelDispatchAdmitCallback(peer, decision.peer->ingress_tunnel))
         {
             // The claim already removed the peer's table entry.
-            decision.peer->state = kCsTransportFinishPending;
+            decision.peer->state = kHalfDuplexTransportFinishPending;
             tunnelFailLine(t, l);
             return;
         }
     }
     if (is_upload)
-        handleUploadConnectionFound(t, l, ls, decision.peer);
+        pairTransports(owner, ls, decision.peer);
     else
-        handleDownloadConnectionFound(t, l, ls, decision.peer);
+        pairTransports(owner, decision.peer, ls);
 }
 
 input_result_t halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
@@ -291,17 +205,17 @@ input_result_t halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, inp
     halfduplexserver_lstate_t *ls    = lineGetState(l, t);
     switch (ls->state)
     {
-    case kCsUnkown:
-    case kCsUploadInTable: {
+    case kHalfDuplexAwaitingIntro:
+    case kHalfDuplexUploadWaiting: {
         stream_input_t *stream = inputStream(input);
         streamDiscardEmpty(stream);
-        if (ls->state == kCsUnkown)
-            handleUnknownState(t, l, stream, tunnelGetState(owner), ls);
+        if (ls->state == kHalfDuplexAwaitingIntro)
+            handleIntro(t, l, stream, owner, ls);
         else
             checkWaitingLimit(t, l, stream);
         break;
     }
-    case kCsUploadDirect: {
+    case kHalfDuplexUploadPaired: {
         line_t                    *main    = ls->main_line;
         halfduplexserver_lstate_t *service = lineGetState(main, owner);
         if (! service->startup_active && ! tunnelConsumerPaused(owner, main, true) && tunnelStreamItemFits(input))
@@ -317,15 +231,15 @@ input_result_t halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, inp
         halfduplexserverScheduleStartup(owner, main);
         break;
     }
-    case kCsDownloadDirect:
-    case kCsDownloadInTable:
-    case kCsTransportMigrated:
-    case kCsTransportFinishPending:
+    case kHalfDuplexDownloadPaired:
+    case kHalfDuplexDownloadWaiting:
+    case kHalfDuplexTransportMigrated:
+    case kHalfDuplexTransportFinishPending:
         inputDrop(input);
         break;
-    case kCsService:
-    case kCsServiceFinishPending:
-    case kCsUploadDetached:
+    case kHalfDuplexService:
+    case kHalfDuplexServiceFinishPending:
+    case kHalfDuplexUploadDetached:
         assert(false); // Services and detached rendezvous entries have no upstream input.
         break;
     }

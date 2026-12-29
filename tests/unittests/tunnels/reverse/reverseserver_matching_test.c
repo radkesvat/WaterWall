@@ -224,7 +224,7 @@ int main(void)
     bridge->fnEstD    = established;
     bridge->fnFinishD = unexpectedUserFinish;
 
-    server = *(tunnel_t **) tunnelGetState(wrapper);
+    server = pipetunnelGetChild(wrapper);
     tunnelBind(peers, wrapper);
     tunnelBind(wrapper, server);
     tunnel_t       *path[] = {peers, wrapper, server, bridge};

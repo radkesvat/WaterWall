@@ -15,7 +15,7 @@ tunnel_t *reverseserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->onPrepare     = reverseserverTunnelOnPrepair;
+    t->onPrepare          = reverseserverTunnelOnPrepare;
     t->fnInitU       = &reverseserverTunnelUpstreamInit;
     t->onLineCleanup = reverseserverCleanup;
     t->onProtocolProgress = reverseserverProgress;

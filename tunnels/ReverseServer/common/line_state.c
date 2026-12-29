@@ -27,7 +27,6 @@ void reverseserverLinestateDestroy(reverseserver_lstate_t *ls)
     *ls->active_link = ls->next_active;
     if (ls->next_active)
         ls->next_active->active_link = ls->active_link;
-    tunnelWakeCancel(&ls->wake);
     closeDrainEnd(&ls->close_drain);
     if (ls->activation != NULL)
         lineReuseBuffer(ls->line, ls->activation);

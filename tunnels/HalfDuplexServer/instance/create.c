@@ -109,6 +109,5 @@ tunnel_t *halfduplexserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    ts->wrapper = pipe_tunnel;
     return pipe_tunnel;
 }

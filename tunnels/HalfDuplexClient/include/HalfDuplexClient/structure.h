@@ -62,8 +62,7 @@ enum
     kLineStateSize                    = sizeof(halfduplexclient_lstate_t)
 };
 
-WW_EXPORT tunnel_t    *halfduplexclientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t halfduplexclientTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *halfduplexclientTunnelCreate(node_t *node);
 
 bool halfduplexclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 

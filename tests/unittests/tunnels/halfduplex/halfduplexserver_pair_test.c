@@ -223,9 +223,6 @@ static void caseTopology(unsigned first, bool with_helper, bool second_secondary
         tunnel_chain_t *chain   = chains[0];
         tunnel_t       *primary = servers[0].instance->next;
         require(primary != NULL && primary->node == &servers[0], "primary wrapper lost its child");
-        halfduplexserver_tstate_t *owner = tunnelGetState(primary);
-        require(owner->owner == primary && owner->wrapper == servers[0].instance,
-                "primary did not retain its owner/wrapper identity");
         require(primary->next == (with_helper ? application_helper : nodes[3].instance),
                 "primary application path skipped an inserted helper");
         for (unsigned i = 0; i < count; ++i)
@@ -234,12 +231,10 @@ static void caseTopology(unsigned first, bool with_helper, bool second_secondary
             tunnel_t *child   = wrapper->next;
             require(wrapper->is_pipe_wrapper && child == pipetunnelGetChild(wrapper) && ! child->is_pipe_wrapper,
                     "pipe wrapper and child roles were not preserved");
-            halfduplexserver_tstate_t *state = tunnelGetState(child);
             require(tunnelGetChain(wrapper) == chain && tunnelGetChain(child) == chain &&
                         tunnelGetChain(nodes[i].instance) == chain,
                     "paired listener/wrapper/child was omitted from the shared chain");
-            require(state->owner == primary && state->wrapper == wrapper,
-                    "secondary resolved to the wrong owner/wrapper");
+            require(halfduplexserverOwner(child) == primary, "paired ingress resolved to the wrong owner");
             require(wrapper->prev == nodes[i].instance && child->prev == wrapper,
                     "paired transport lost its own return path");
             require(i == 0 || child->next == NULL, "secondary acquired an independent application path");

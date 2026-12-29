@@ -419,7 +419,7 @@ static void fixtureSetup(reverseclient_fixture_t *fixture, endpoint_behavior_e b
     path[count++]              = fixture->prev;
     fixture->chain             = twfChainCreateForWorkers(path, count, false, getWorkersCount());
     reverseclient_tstate_t *ts = tunnelGetState(fixture->reverse);
-    reverseclientTunnelOnPrepair(fixture->reverse);
+    reverseclientTunnelOnPrepare(fixture->reverse);
     require(ts->destination_entry == fixture->service_bridge, "client selected the wrong destination branch");
     atomic_init(&ts->active_pairs, 0);
     ts->minimum_unused      = 1;

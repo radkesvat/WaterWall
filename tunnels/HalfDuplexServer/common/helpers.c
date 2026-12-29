@@ -3,20 +3,6 @@
 #include "tunnel_dispatch.h"
 #include "tunnel_stream.h"
 
-void halfduplexserverRegisterService(tunnel_t *t, line_t *main)
-{
-    halfduplexserver_tstate_t *ts     = tunnelGetState(t);
-    halfduplexserver_lstate_t *ls     = lineGetState(main, t);
-    halfduplexserver_worker_t *worker = &ts->workers[lineGetWID(main)];
-    ls->state                         = kCsService;
-    ls->ingress_tunnel                = t;
-    ls->service_link                  = &worker->services;
-    ls->next_service                  = worker->services;
-    if (ls->next_service != NULL)
-        ls->next_service->service_link = &ls->next_service;
-    worker->services = ls;
-}
-
 static void serviceChanged(halfduplexserver_lstate_t *ls);
 
 /* Upload and service can have different owners. The service grants a
@@ -24,7 +10,7 @@ static void serviceChanged(halfduplexserver_lstate_t *ls);
  * Only the upload's protected turn may advance the live WW cursor. */
 static void submitUpload(tunnel_t *ingress, line_t *upload, halfduplexserver_lstate_t *ls)
 {
-    if (ls->state != kCsUploadDirect)
+    if (ls->state != kHalfDuplexUploadPaired)
         return;
     line_t   *main  = ls->main_line;
     tunnel_t *owner = halfduplexserverOwner(ingress);
@@ -61,7 +47,7 @@ static void replayStartup(void *userdata)
     halfduplexserver_lstate_t *ls   = userdata;
     tunnel_t                  *t    = ls->ingress_tunnel;
     line_t                    *main = ls->main_line;
-    if (ls->state != kCsService ||
+    if (ls->state != kHalfDuplexService ||
         (ls->upload_line && ! tunnelDispatchAdmitCallback(ls->upload_line, ls->upload_tunnel)))
         return;
     // Only the service receives feedback from these writes. Its reverse
@@ -137,12 +123,12 @@ static void replayStartup(void *userdata)
 void halfduplexserverScheduleStartup(tunnel_t *t, line_t *main)
 {
     halfduplexserver_lstate_t *ls = lineGetState(main, t);
-    if (ls->state != kCsService || tunnelNotifyPending(t, main, true, kNotifyDelivery | kNotifyWritable) ||
-        tunnelWakePending(&ls->close_deferred))
+    if (ls->state != kHalfDuplexService || tunnelNotifyPending(t, main, true, kNotifyDelivery | kNotifyWritable) ||
+        tunnelWakePending(&ls->wake))
         return;
     /* Quiescence can refuse or cancel this wake. The worker's service
      * inventory still owns the line, any detached pieces and its deadline. */
-    const bool scheduled = tunnelDefer(t, main, &ls->close_deferred, kTunnelWakeOrdinary, replayStartup, ls);
+    const bool scheduled = tunnelDefer(t, main, &ls->wake, kTunnelWakeOrdinary, replayStartup, ls);
     discard    scheduled;
 }
 
@@ -183,7 +169,7 @@ void halfduplexserverProgress(tunnel_t *t, line_t *line)
     }
     if (tunnelNotified(t, line, true, kNotifyPressure))
         serviceChanged(ls);
-    if (tunnelNotified(t, line, true, kNotifyDelivery | kNotifyWritable) && ! tunnelWakePending(&ls->close_deferred))
+    if (tunnelNotified(t, line, true, kNotifyDelivery | kNotifyWritable) && ! tunnelWakePending(&ls->wake))
         replayStartup(ls);
 }
 

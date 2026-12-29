@@ -95,6 +95,7 @@ static void pipeTestClearPrevious(tunnel_t *t, line_t *line, line_cleanup_reason
 static void pipeTestInit(tunnel_t *t, line_t *line, uint8_t offer)
 {
     require(lineCanStartWork(line, t) && lineCanStartWork(line, t->prev), "pipe child joined without its wrapper");
+    require(pipeIsCompanion(t, line) == (line->creator == t->prev), "Init misclassified the local or companion line");
     *(uint8_t *) lineGetState(line, t) = 1;
     if (line->creator != t->prev)
         return; // Local pre-migration child remains attached through Finish.
@@ -506,7 +507,9 @@ void testPipePublicationIsLinearizedWithPreStop(void)
     require(lineCanStartWork(source, pipe_tunnel) && lineCanStartWork(source, child) &&
                 atomicLoadU32Relaxed(&source->allocation_refs) == 2,
             "stop-winning pipeTo changed the borrowed transport or retained a reference");
-    requirePipeLineStateZero(pipe_tunnel, source, "stop-winning pipeTo published source line state");
+    // The local slot is still live. Check the return path instead of inspecting structure padding.
+    require(pipeCanReply(child, source) && ! pipeIsCompanion(child, source),
+            "stop-winning pipeTo changed the local return path");
     require(atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) == 0, "stop-winning pipeTo emitted Init");
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 1,
             "stop-winning pipeTo retained its staged owned line");
@@ -595,6 +598,8 @@ void testPipePublicationIsLinearizedWithPreStop(void)
     source = pipeTestCreateSourceLine(chain);
     testPipeToRejectsBadWorkers(child, source);
     require(pipeTo(child, source, 1), "publication-winning pipeTo rejected a valid pair");
+    require(! pipeIsCompanion(child, source) && ! pipeCanReply(child, source),
+            "published source was confused with its companion or an unpaired local line");
     for (uint32_t attempt = 0; attempt < 5000 && atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) != 1;
          ++attempt)
     {

@@ -1,9 +1,8 @@
 
 add_library(ReverseClient STATIC
                     instance/create.c
-                    instance/prepair.c
+                    instance/prepare.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     instance/start.c
                     instance/stop.c

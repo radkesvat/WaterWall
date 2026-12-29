@@ -7,20 +7,20 @@ void halfduplexserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
     halfduplexserver_lstate_t *ls = lineGetState(l, t);
     switch (ls->state)
     {
-    case kCsUnkown:
+    case kHalfDuplexAwaitingIntro:
         if (tunnelInputBytes(t, l, true))
             tunnelFailLine(t, l);
         return;
-    case kCsDownloadInTable:
-    case kCsTransportMigrated:
-    case kCsTransportFinishPending:
+    case kHalfDuplexDownloadWaiting:
+    case kHalfDuplexTransportMigrated:
+    case kHalfDuplexTransportFinishPending:
         return;
 
-    case kCsUploadInTable:
+    case kHalfDuplexUploadWaiting:
         halfduplexserverDetachWaitingUpload(t, l);
         return;
 
-    case kCsDownloadDirect: {
+    case kHalfDuplexDownloadPaired: {
         tunnel_t                  *owner   = halfduplexserverOwner(t);
         line_t                    *main    = ls->main_line;
         halfduplexserver_lstate_t *service = lineGetState(main, owner);
@@ -41,18 +41,15 @@ void halfduplexserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
         return;
     }
 
-    case kCsUploadDirect: {
-        line_t                    *main     = ls->main_line;
-        tunnel_t                  *owner    = halfduplexserverOwner(t);
-        halfduplexserver_lstate_t *service  = lineGetState(main, owner);
-        halfduplexserver_lstate_t *download = lineGetState(service->download_line, service->download_tunnel);
+    case kHalfDuplexUploadPaired: {
+        line_t                    *main    = ls->main_line;
+        tunnel_t                  *owner   = halfduplexserverOwner(t);
+        halfduplexserver_lstate_t *service = lineGetState(main, owner);
         if (! halfduplexserverTakeDetachedUpload(t, l, &service->detached))
             return;
-        download->upload_line               = NULL;
-        download->upload_tunnel             = NULL;
-        service->upload_line                = NULL;
-        service->upload_tunnel              = NULL;
-        ls->main_line                       = NULL;
+        service->upload_line   = NULL;
+        service->upload_tunnel = NULL;
+        ls->main_line          = NULL;
         // A wake waiting on this upload must move to the surviving service.
         tunnelCancelNotify(owner, main, true, kNotifyDelivery | kNotifyWritable | kNotifyPressure);
         halfduplexserverBeginServiceClose(owner, main, tunnelFinishTimeMS(t, l) + kCloseDrainTimeoutMs);

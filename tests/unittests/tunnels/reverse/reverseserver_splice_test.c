@@ -5,6 +5,8 @@
  */
 #include "ReverseServer/interface.h"
 #include "fixtures/controlled_clock.h"
+#include "fixtures/dispatch_timers.h"
+#include "fixtures/worker_shutdown.h"
 #include "net/tunnel_dispatch.h"
 #include "net/tunnel_progress.h"
 #include "reverseserver_fixture.h"
@@ -136,18 +138,34 @@ static void initUser(reverse_fixture_t *f)
     tunnelNextUpstreamInit(f->u->creator, f->u);
 }
 
+static void stopWorker(reverse_fixture_t *f)
+{
+    const ww_lifecycle_context_t *context          = wwLifecycleProcessShutdown();
+    const uint32_t                reverse_finishes = f->prev_trace.prev_finish;
+    const uint32_t                user_finishes    = f->next_trace.next_finish;
+    twfBeginWorkerQuiesce(&f->env.worker);
+    reverseserverQuiesceDrains(f->reverse, 0, context);
+    twfRequire(twfComponentTimers(f->env.loop) == 0, "ReverseServer left a drain timer armed after worker Quiesce");
+    twfDrainWorkerDispatch(&f->env.worker);
+    reverseserverStopDrains(f->reverse, 0, context);
+    twfRequire(f->prev_trace.prev_finish == reverse_finishes && f->next_trace.next_finish == user_finishes,
+               "worker shutdown emitted an ordinary Finish");
+}
+
 static void teardown(reverse_fixture_t *f)
 {
-    tunnelCloseFrom(f->prev, f->d);
-    tunnelCloseFrom(f->next, f->u);
+    if (! wloopIsQuiescing(f->env.loop))
+    {
+        tunnelCloseFrom(f->prev, f->d);
+        tunnelCloseFrom(f->next, f->u);
+    }
     twfReleaseObservedLine(f->u);
     twfReleaseObservedLine(f->d);
     if (f->second)
         twfReleaseObservedLine(f->second);
     reverseserver_tstate_t *ts = tunnelGetState(f->reverse);
-    twfRequire(ts->workers[0].active == NULL && ts->workers[0].drains == NULL &&
-                   atomicLoad(&ts->workers[0].incoming) == 0,
-               "server retained a half, drain or transfer");
+    twfRequire(ts->workers[0].active == NULL && atomicLoad(&ts->workers[0].incoming) == 0,
+               "server retained a half or transfer");
     twfChainDestroy(f->chain);
     if (f->relay)
         tunnelDestroy(f->relay);
@@ -491,11 +509,14 @@ static void testPairedClose(bool from_user, bool splice, close_case_t scenario)
     f.expected_close_bytes          = scenario == kCloseAfterResume ? sizeof(body) - 1 : 0;
     fixtureFinishHalf(&f, source);
     settleReplay();
+    reverseserver_tstate_t *ts = tunnelGetState(f.reverse);
     if (scenario != kCloseWithoutPayload)
     {
         twfRequire(lineIsAlive(destination) && *received == 0, "source Finish bypassed the surviving destination hold");
-        reverseserver_lstate_t *receiver    = lineGetState(destination, f.reverse);
-        const uint64_t          deadline_ms = receiver->close_drain.deadline_ms;
+        reverseserver_lstate_t *receiver = lineGetState(destination, f.reverse);
+        twfRequire(ts->workers[0].active == receiver && ! receiver->next_active && twfComponentTimers(f.env.loop) == 1,
+                   "worker lost the surviving half or its close timer");
+        const uint64_t deadline_ms = receiver->close_drain.deadline_ms;
         tunnelHoldPressure(destination->creator, destination, false);
         twfRequire(deadline_ms != 0 && receiver->close_drain.deadline_ms == deadline_ms,
                    "duplicate hold restarted the close deadline");
@@ -509,10 +530,7 @@ static void testPairedClose(bool from_user, bool splice, close_case_t scenario)
                 discard wloopProcessEvents(f.env.loop, 10);
         }
         else if (scenario == kCloseOnWorkerStop)
-        {
-            reverseserverQuiesceDrains(f.reverse, 0, wwLifecycleProcessShutdown());
-            reverseserverStopDrains(f.reverse, 0, wwLifecycleProcessShutdown());
-        }
+            stopWorker(&f);
         else
         {
             if (scenario == kClosePeerDuringPayload)
@@ -525,19 +543,20 @@ static void testPairedClose(bool from_user, bool splice, close_case_t scenario)
             tunnelReleaseInput(destination->creator, destination, false);
         }
     }
-    settleReplay();
-    const bool peer_closed =
-        scenario == kClosePeerBeforeResume || scenario == kClosePeerDuringPayload || scenario == kCloseAtDeadline;
-    twfRequire(destination->aborting == (scenario == kCloseAtDeadline), "drain expiry reported orderly close");
-    const uint32_t delivered   = scenario == kClosePeerDuringPayload ? 6 : f.expected_close_bytes;
+    if (scenario != kCloseOnWorkerStop)
+        settleReplay();
+    const bool aborted = scenario == kCloseAtDeadline || scenario == kCloseOnWorkerStop;
+    const bool finish  = scenario == kCloseAfterResume || scenario == kCloseWithoutPayload;
+    twfRequire(destination->aborting == aborted, "paired drain used the wrong close reason");
+    const uint32_t delivered = scenario == kClosePeerDuringPayload ? 6 : f.expected_close_bytes;
     twfRequireEqualU32(*received, delivered, "paired close delivered the wrong number of bytes");
     twfRequire(memoryEqual(from_user ? f.downstream : f.upstream, body, delivered), "paired close changed FIFO bytes");
     twfRequireEqualU32(f.activation_count, 1, "paired close repeated the activation prefix");
-    twfRequireEqualU32(f.prev_trace.prev_finish, from_user && ! peer_closed ? 1 : 0, "reverse Finish count changed");
-    twfRequireEqualU32(f.next_trace.next_finish, ! from_user && ! peer_closed ? 1 : 0, "user Finish count changed");
+    twfRequireEqualU32(f.prev_trace.prev_finish, from_user && finish, "reverse Finish count changed");
+    twfRequireEqualU32(f.next_trace.next_finish, ! from_user && finish, "user Finish count changed");
     twfRequire(! lineIsAlive(destination), "paired close retained its destination line");
-    reverseserver_tstate_t *ts = tunnelGetState(f.reverse);
-    twfRequire(ts->workers[0].drains == NULL, "paired close retained a worker drain");
+    twfRequire(ts->workers[0].active == NULL && twfComponentTimers(f.env.loop) == 0,
+               "paired close retained a half or a close timer");
     twfRequireNoLeakedBuffers();
     teardown(&f);
 }
@@ -819,15 +838,14 @@ static void testTransferDuringUserClose(bool stop)
     twfRequire(! lineIsAlive(f.u) && ! f.activation_count && atomicLoad(&worker->incoming) == 1,
                "pending match released the incoming reservation early");
     if (stop)
-    {
-        reverseserverQuiesceDrains(f.reverse, 0, wwLifecycleProcessShutdown());
-        reverseserverStopDrains(f.reverse, 0, wwLifecycleProcessShutdown());
-    }
-    settleReplay();
+        stopWorker(&f);
+    else
+        settleReplay();
     twfRequire(! atomicLoad(&worker->incoming) && ! atomicLoad(&worker->users.count),
                "retry left a transfer or user outstanding");
     if (stop)
-        twfRequire(! f.activation_count && ! lineIsAlive(local), "late activation after worker Stop");
+        twfRequire(! f.activation_count && local->aborting && f.d->aborting && f.second->aborting,
+                   "worker Stop activated a spare or failed to abort a pending match");
     else
     {
         twfRequire(f.activation_count == 1 && incoming->user_line == f.second &&
@@ -864,7 +882,7 @@ static void testActivationSettings(void)
         twfRequire((t != NULL) == (i < 3), "activation range validation accepted/rejected the wrong configuration");
         if (t)
         {
-            tunnel_t            *server  = *(tunnel_t **) tunnelGetState(t);
+            tunnel_t            *server  = pipetunnelGetChild(t);
             ww_startup_context_t startup = {0};
             wwStartupContextBegin(&startup);
             server->onPrepare(server);
@@ -1286,10 +1304,9 @@ static void testCloseBeforeReplay(bool stop)
     twfRequire(! f.activation_count && ! f.downstream_length, "activation nested in the matching input");
     if (stop)
     {
-        reverseserverQuiesceDrains(f.reverse, 0, wwLifecycleProcessShutdown());
-        reverseserverStopDrains(f.reverse, 0, wwLifecycleProcessShutdown());
-        settleReplay();
-        twfRequire(! f.activation_count && ! f.downstream_length, "late activation after worker Stop");
+        stopWorker(&f);
+        twfRequire(! f.activation_count && ! f.downstream_length && f.u->aborting && f.d->aborting,
+                   "worker Stop replayed pending activation or failed to abort both halves");
     }
     else
     {
@@ -1358,9 +1375,9 @@ static void testCanceledTransfers(void)
     tunnelCloseFrom(f.prev, f.d);
     twfRequire(atomicLoad(&ts->workers[0].incoming) == 1 && lineIsAlive(f.u),
                "an opening companion did not return exactly its own claim");
-    reverseserverQuiesceDrains(f.reverse, 0, wwLifecycleProcessShutdown());
-    reverseserverStopDrains(f.reverse, 0, wwLifecycleProcessShutdown());
-    twfRequire(f.activation_count == 0 && ! lineIsAlive(f.u), "canceled migration paired or stranded its user");
+    stopWorker(&f);
+    twfRequire(! f.activation_count && f.u->aborting && ! lineIsAlive(f.u),
+               "canceled migration paired or failed to abort its user");
     teardown(&f);
 }
 

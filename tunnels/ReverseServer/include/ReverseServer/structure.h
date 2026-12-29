@@ -57,7 +57,6 @@ typedef struct reverseserver_worker_state_s
     atomic_uint              incoming; /* Transfers reserved against waiting users until replay completes. */
     wloop_deferred_t         retry_match;
     unsigned                 deferred_transfers; /* Delivered claims awaiting their local match attempt. */
-    close_drain_t           *drains;
     reverseserver_lstate_t  *active;
 } reverseserver_worker_state_t;
 
@@ -79,10 +78,9 @@ enum
     kReverseServerReplayDeliveries = 1024
 };
 
-void                   reverseserverTunnelOnPrepair(tunnel_t *t);
+void                   reverseserverTunnelOnPrepare(tunnel_t *t);
 WW_EXPORT void         reverseserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *reverseserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t reverseserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void reverseserverTunnelUpstreamInit(tunnel_t *t, line_t *line);
 void reverseserverTunnelUpstreamFinish(tunnel_t *t, line_t *line);

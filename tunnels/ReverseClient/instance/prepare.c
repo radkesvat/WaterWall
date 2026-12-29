@@ -3,7 +3,7 @@
 #include "Bridge/peer.h"
 #include "loggers/network_logger.h"
 
-void reverseclientTunnelOnPrepair(tunnel_t *t)
+void reverseclientTunnelOnPrepare(tunnel_t *t)
 {
     reverseclient_tstate_t *ts = tunnelGetState(t);
     ts->destination_entry      = bridgeDestinationEntry(t);

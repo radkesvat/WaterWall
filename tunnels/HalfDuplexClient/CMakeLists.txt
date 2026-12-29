@@ -2,7 +2,6 @@
 add_library(HalfDuplexClient STATIC
                     instance/create.c
                     instance/chain.c
-                    instance/api.c
                     instance/node.c
                     common/close.c
                     common/helpers.c

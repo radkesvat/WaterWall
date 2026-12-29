@@ -223,7 +223,7 @@ void testHalfDuplexWorkers(void)
             node_t server_node = {.type = (char *) "HalfDuplexServer", .next = (char *) "application"};
             hw.wrapper         = halfduplexserverTunnelCreate(&server_node);
             require(hw.wrapper != NULL, "HalfDuplex wrapper creation failed");
-            hw.server = *(tunnel_t **) tunnelGetState(hw.wrapper);
+            hw.server = pipetunnelGetChild(hw.wrapper);
             hw.prev   = tunnelCreate(NULL, 0, 0);
             hw.next   = tunnelCreate(NULL, 0, 0);
             tunnelBind(hw.prev, hw.wrapper);
@@ -245,7 +245,7 @@ void testHalfDuplexWorkers(void)
             {
                 hw.peer_wrapper = halfduplexserverTunnelCreate(&server_node);
                 require(hw.peer_wrapper != NULL, "HalfDuplex peer wrapper creation failed");
-                hw.peer = *(tunnel_t **) tunnelGetState(hw.peer_wrapper);
+                hw.peer                                                        = pipetunnelGetChild(hw.peer_wrapper);
                 ((halfduplexserver_tstate_t *) tunnelGetState(hw.peer))->owner = hw.server;
                 hw.peer_prev                                                   = tunnelCreate(NULL, 0, 0);
                 hw.peer_prev->onRetryUpstream                                  = halfUploadResume;

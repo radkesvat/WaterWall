@@ -90,7 +90,7 @@ void reverseserverStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_
      * PipeTunnel Init messages and from the canceled matching wake. */
     worker->deferred_transfers = 0;
     atomicStore(&worker->incoming, 0);
-    assert(worker->users.head == NULL && worker->reverse_links.head == NULL && worker->drains == NULL);
+    assert(worker->users.head == NULL && worker->reverse_links.head == NULL);
 }
 
 static void replayClose(void *userdata)
@@ -186,11 +186,9 @@ void reverseserverFinishHalf(tunnel_t *t, line_t *line)
         reverseserverCloseLine(t, survivor);
         return;
     }
-    reverseserver_tstate_t *ts = tunnelGetState(t);
-    closeDrainBeginAt(&receiver->close_drain,
-                      &ts->workers[lineGetWID(survivor)].drains,
-                      closeDrainExpired,
-                      tunnelFinishTimeMS(t, line) + kCloseDrainTimeoutMs);
+    // The survivor stays in the worker's active list through cleanup.
+    closeDrainBeginAt(
+        &receiver->close_drain, NULL, closeDrainExpired, tunnelFinishTimeMS(t, line) + kCloseDrainTimeoutMs);
     if (! closeDrainArm(&receiver->close_drain, getCurrentWorkerLoop()))
     {
         cancelCloseDrain(&receiver->close_drain, "close drain timer refused");
