@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_startup.h"
 
 #include "loggers/network_logger.h"
 
@@ -12,14 +13,11 @@ static void failSelection(void *userdata)
 
 void connectionfisherclientTunnelUpstreamInit(tunnel_t *t, line_t *main_line)
 {
-    address_context_t *destination = lineGetDestinationAddressContext(main_line);
-    if (lineSelectInputTransport(t, main_line, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, main_line, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, main_line);
         return;
     }
-    addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
 
     connectionfisherclient_tstate_t *ts = tunnelGetState(t);
     connectionfisherclient_lstate_t *ls = lineGetState(main_line, t);

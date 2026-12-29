@@ -8,8 +8,7 @@ enum
     kLineStateSize   = 0
 };
 
-WW_EXPORT tunnel_t    *bridgeTunnelCreate(node_t *node);
-WW_EXPORT api_result_t bridgeTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *bridgeTunnelCreate(node_t *node);
 
 bool bridgeTunnelDescribe(tunnel_t *t, topology_t *graph);
 

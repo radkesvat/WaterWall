@@ -4,6 +4,7 @@
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
 #include "tunnel_progress.h"
+#include "tunnel_startup.h"
 
 #include "loggers/network_logger.h"
 
@@ -1107,15 +1108,12 @@ void connectionstripeClientInit(tunnel_t *t, line_t *app)
 {
     stripe_state_t *ts = stripeState(t);
     assert(ts->role == kStripeClientEndpoint);
-    address_context_t *destination = lineGetDestinationAddressContext(app);
-    if (lineSelectInputTransport(t, app, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, app, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, app);
         return;
     }
-    addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
-    wid_t wid = lineGetWID(app);
+    wid_t       wid = lineGetWID(app);
     stripe_id_t id;
     do
     {
@@ -1149,14 +1147,11 @@ void connectionstripeServerInit(tunnel_t *t, line_t *line)
 {
     stripe_state_t *ts = stripeState(t);
     assert(ts->role == kStripeServerEndpoint);
-    address_context_t *destination = lineGetDestinationAddressContext(line);
-    if (lineSelectInputTransport(t, line, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, line, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, line);
         return;
     }
-    addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
     wid_t            wid = lineGetWID(line);
     stripe_worker_t *w   = stripeWorker(t, wid);
     stripeLineInit(t, line, NULL, kStripeTransportLine, 0);

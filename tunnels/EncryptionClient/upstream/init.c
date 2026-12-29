@@ -1,18 +1,12 @@
 #include "structure.h"
-
-#include "loggers/network_logger.h"
+#include "tunnel_startup.h"
 
 void encryptionclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
-    address_context_t *destination = lineGetDestinationAddressContext(l);
-    const uint8_t      transport   = lineSelectInputTransport(t, l, kAddressContextTransportBoth);
-    if (transport == 0)
+    if (tunnelSelectAndPublishTransport(t, l, kAddressContextTransportBoth) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportBoth);
         tunnelCloseFrom(t, l);
         return;
     }
-
-    addresscontextSetTransportOffer(destination, transport);
     tunnelNextUpstreamInit(t, l);
 }

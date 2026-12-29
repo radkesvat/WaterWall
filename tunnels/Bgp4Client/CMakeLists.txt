@@ -1,6 +1,5 @@
 add_library(Bgp4Client STATIC
                     instance/create.c
-                    instance/api.c
                     instance/node.c
                     upstream/init.c
                     upstream/payload.c

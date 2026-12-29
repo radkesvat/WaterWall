@@ -40,8 +40,7 @@ enum
     kLineStateSize                              = sizeof(headerclient_lstate_t)
 };
 
-WW_EXPORT tunnel_t    *headerclientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t headerclientTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *headerclientTunnelCreate(node_t *node);
 
 input_result_t headerclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void headerclientTunnelUpstreamInit(tunnel_t *t, line_t *l);

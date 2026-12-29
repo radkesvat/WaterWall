@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_startup.h"
 
 #include "loggers/network_logger.h"
 
@@ -95,13 +96,8 @@ bool kcpserverLinestateInitialize(kcpserver_lstate_t *ls, line_t *l, tunnel_t *t
     {
         return false;
     }
-    address_context_t *destination = lineGetDestinationAddressContext(l);
-    if (lineSelectInputTransport(t, l, kAddressContextTransportUdp) == 0)
-    {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportUdp);
+    if (tunnelSelectAndPublishTransport(t, l, kAddressContextTransportUdp) == 0)
         return false;
-    }
-    addresscontextSetTransportOffer(destination, kAddressContextTransportUdp);
 
     kcpserver_carrier_t *carrier = memoryAllocateZero(sizeof(*carrier));
     carrier->tunnel              = t;

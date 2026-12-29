@@ -13,11 +13,16 @@ below is a deliberate, reviewed exception - diagnostics that intentionally print
 the sentinel, and the low-level identity implementation itself.
 """
 
+import os
 import re
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ.get("WATERWALL_TEST_SUPPORT_DIR", str(ROOT / "tests/support/python")))
+from wwtest.source_policy import analyze, line_of
+
 SEARCH_DIRS = [ROOT / "core", ROOT / "ww", ROOT / "tunnels", ROOT / "scripts", ROOT / "tests"]
 
 TL_WID_ASSIGNMENT_RE = re.compile(r"\btl_wid\s*=")
@@ -40,10 +45,14 @@ RAW_WID_COMPARISON_RE = re.compile(
     r"\b(?:lineGetWID\s*\([^)]*\)|[A-Za-z_][A-Za-z0-9_.\->]*wid)\s*(?:==|!=)\s*getWID\s*\(\s*\)"
 )
 
-# Tunnel APIs must consume their message through the shared helpers in node.h.
+# Direct two-argument message handlers own their buffer. A registered
+# operation has a third call-context parameter and its own response contract.
+TUNNEL_API_DEFINITION_RE = re.compile(
+    r"\bapi_result_t\s+(\w+)\s*\(\s*tunnel_t\s*\*\s*\w+\s*,\s*sbuf_t\s*\*\s*(\w+)\s*\)\s*(?=\{)"
+)
 TUNNEL_API_RECYCLE_RE = re.compile(r"\bbufferpoolReuseBuffer\s*\(\s*getWorkerBufferPool")
 TUNNEL_API_SHARED_HELPER_RE = re.compile(
-    r"^\s*return\s+tunnelapi(?:RecycleMessage|UnsupportedMessage)\s*\(\s*message\s*\)\s*;\s*$"
+    r"\breturn\s+tunnelapi(?:RecycleMessage|UnsupportedMessage)\s*\(\s*(\w+)\s*\)\s*;"
 )
 
 # A tunnel API owns its input buffer. Discarding it without releasing it leaks
@@ -105,8 +114,40 @@ def allowed_raw_wid_comparison_lines(path: Path, text: str) -> set[int]:
     return allowed
 
 
+def unconsumed_tunnel_api_messages(text: str) -> list[tuple[int, str, str]]:
+    missing = []
+    masked, definitions = analyze(text)
+    for signature in TUNNEL_API_DEFINITION_RE.finditer(masked):
+        name, message = signature.groups()
+        for start, end in definitions.get(name, []):
+            if start != signature.end():
+                continue
+            calls = TUNNEL_API_SHARED_HELPER_RE.finditer(masked, start, end)
+            if not any(call[1] == message for call in calls):
+                missing.append((line_of(text, start), name, message))
+    return missing
+
+
+def check_api_matcher(violations: list[str]) -> None:
+    # Keep both sides of the rule exercised even in builds without placeholder handlers.
+    sample = """
+        api_result_t recycle(tunnel_t *t, sbuf_t *buf) { return tunnelapiRecycleMessage(buf); }
+        api_result_t reject(tunnel_t *t, sbuf_t *buf) { return tunnelapiUnsupportedMessage(buf); }
+        api_result_t missing(tunnel_t *t, sbuf_t *buf) {
+            /* return tunnelapiRecycleMessage(buf); */
+            return result;
+        }
+        api_result_t wrong(tunnel_t *t, sbuf_t *input) { return tunnelapiRecycleMessage(other); }
+        api_result_t registered(tunnel_t *t, sbuf_t *buf, const node_api_call_context_t *ctx) { return result; }
+    """
+    found = [(name, arg) for _, name, arg in unconsumed_tunnel_api_messages(sample)]
+    if found != [("missing", "buf"), ("wrong", "input")]:
+        violations.append(f"tunnel API ownership self-test reported unexpected handlers: {found}")
+
+
 def main() -> int:
     violations: list[str] = []
+    check_api_matcher(violations)
 
     for sdir in SEARCH_DIRS:
         if not sdir.exists():
@@ -183,17 +224,15 @@ def main() -> int:
                             f"consume it with tunnelapiRecycleMessage()/tunnelapiUnsupportedMessage()"
                         )
 
-                # Rule 9: Every ordinary tunnel API must visibly consume its
-                # actual input parameter through a shared ownership helper.
-                if (
-                    is_tunnel_api
-                    and resolved_path not in ALLOWED_TUNNEL_API_FILES
-                    and not any(TUNNEL_API_SHARED_HELPER_RE.match(line) for line in lines if not is_comment(line))
-                ):
-                    violations.append(
-                        f"{path.relative_to(ROOT)}: tunnel API does not consume its message through "
-                        f"tunnelapiRecycleMessage(message)/tunnelapiUnsupportedMessage(message)"
-                    )
+                # Rule 9: A helper in another function cannot discharge this handler's ownership.
+                if is_tunnel_api:
+                    for line_number, name, message in unconsumed_tunnel_api_messages(text):
+                        if resolved_path in ALLOWED_TUNNEL_API_FILES and name == "tlsclientTunnelApi":
+                            continue
+                        violations.append(
+                            f"{path.relative_to(ROOT)}:{line_number}: {name} must consume {message} through "
+                            f"tunnelapiRecycleMessage() or tunnelapiUnsupportedMessage()"
+                        )
 
     if violations:
         print("\n".join(violations), file=sys.stderr)

@@ -13,8 +13,7 @@ enum
     kLineStateSize                      = sizeof(keepaliveserver_lstate_t)
 };
 
-WW_EXPORT tunnel_t    *keepaliveserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t keepaliveserverTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *keepaliveserverTunnelCreate(node_t *node);
 
 void keepaliveserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void keepaliveserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);

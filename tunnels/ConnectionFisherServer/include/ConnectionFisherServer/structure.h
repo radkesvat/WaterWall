@@ -14,8 +14,7 @@ enum
     kLineStateSize                           = sizeof(connectionfisherserver_lstate_t)
 };
 
-WW_EXPORT tunnel_t    *connectionfisherserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t connectionfisherserverTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *connectionfisherserverTunnelCreate(node_t *node);
 
 void connectionfisherserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 input_result_t connectionfisherserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);

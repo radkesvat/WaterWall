@@ -1,6 +1,5 @@
 add_library(ObfuscatorClient STATIC
     instance/create.c
-    instance/api.c
     instance/node.c
     common/stream.c
     upstream/init.c

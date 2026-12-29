@@ -11,8 +11,18 @@ enum
     kBgpMaxWireFrame      = 65553,
     kBgpPendingBytes      = 2 * 1024 * 1024 + kBgpMaxWireFrame,
     kBgpOpenFields        = 10,
+    kBgpOpenOptionalMin   = 3,
+    kBgpOpenOptionalRange = 8,
+    kBgpMaxOpenLength     = kBgpOpenFields + kBgpOpenOptionalMin + kBgpOpenOptionalRange - 1,
     kBgpOutputChargeLimit = 8U * 1024U * 1024U
 };
+
+/* Only the client constructs an OPEN. The server validates the peer's OPEN. */
+typedef struct bgp_open_identity_s
+{
+    uint16_t as_number;
+    uint32_t router_id;
+} bgp_open_identity_t;
 
 typedef struct bgp_stream_s
 {
@@ -203,28 +213,28 @@ static inline void bgpSendOutput(tunnel_t *t, line_t *l, bgp_stream_t *s, sbuf_t
         tunnelPrevDownstreamPayload(t, l, frame);
 }
 
-static inline void bgpEncode(tunnel_t *t, line_t *l, bgp_stream_t *s, sbuf_t *input, uint16_t as_number,
-                             uint32_t router_id)
+static inline void bgpEncode(tunnel_t *t, line_t *l, bgp_stream_t *s, sbuf_t *input)
 {
     if (sbufGetLength(input) == 0)
     {
         lineReuseBuffer(l, input);
         return;
     }
-    uint8_t  open[20]    = {0};
+    uint8_t  open[kBgpMaxOpenLength] = {0};
     uint32_t open_length = 0;
     if (s->client && ! s->open)
     {
-        const uint8_t optional = (uint8_t) (3 + fastRand() % 8);
-        open_length            = 10 + optional;
+        const bgp_open_identity_t *identity = tunnelGetConstState(t);
+        const uint8_t              optional = (uint8_t) (kBgpOpenOptionalMin + fastRand() % kBgpOpenOptionalRange);
+        open_length                         = kBgpOpenFields + optional;
         open[0]                = 4;
-        const uint16_t as_wire = htons(as_number), hold = htons(90);
-        const uint32_t router_wire = htonl(router_id);
+        const uint16_t as_wire = htons(identity->as_number), hold = htons(90);
+        const uint32_t router_wire = htonl(identity->router_id);
         sbufByteCopy(open + 1, &as_wire, 2);
         sbufByteCopy(open + 3, &hold, 2);
         sbufByteCopy(open + 5, &router_wire, 4);
         open[9] = optional;
-        for (uint32_t i = 10; i < open_length; ++i)
+        for (uint32_t i = kBgpOpenFields; i < open_length; ++i)
             open[i] = (uint8_t) (fastRand() % 200);
     }
     const uint16_t overhead = (uint16_t) (kBgpFramePrefix + open_length);

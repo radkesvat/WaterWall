@@ -22,7 +22,6 @@ enum
 
 WW_EXPORT void         encryptionserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *encryptionserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t encryptionserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void encryptionserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void encryptionserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);

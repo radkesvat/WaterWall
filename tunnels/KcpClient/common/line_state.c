@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_startup.h"
 
 #include "loggers/network_logger.h"
 
@@ -175,13 +176,8 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     kcpclient_lstate_t *application_ls = lineGetState(application, t);
     if (atomicLoadRelaxed(&ts->stopping) || worker->quiescing)
         return false;
-    address_context_t *application_destination = lineGetDestinationAddressContext(application);
-    if (lineSelectInputTransport(t, application, kAddressContextTransportTcp) == 0)
-    {
-        tunnelLogTransportRefusal(t, application_destination, kAddressContextTransportTcp);
+    if (tunnelSelectAndPublishTransport(t, application, kAddressContextTransportTcp) == 0)
         return false;
-    }
-    addresscontextSetTransportOffer(application_destination, kAddressContextTransportTcp);
 
     line_t *transport = lineCreateForTunnel(t, wid);
     lineCopyContext(transport, application);

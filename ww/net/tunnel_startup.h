@@ -1,7 +1,22 @@
 #pragma once
 
+#include "line.h"
 #include "tunnel.h"
 #include "tunnel_flow_advanced.h"
+
+/* Normal-line selectors that keep the same transport on this line. A
+ * refusal leaves the offer intact. The caller owns rollback and close.
+ * Converters select input separately before publishing their output. */
+WW_MUST_USE static inline uint8_t tunnelSelectAndPublishTransport(tunnel_t *self, line_t *line, uint8_t allowed)
+{
+    address_context_t *destination = lineGetDestinationAddressContext(line);
+    const uint8_t      transport   = lineSelectInputTransport(self, line, allowed);
+    if (transport == 0)
+        tunnelLogTransportRefusal(self, destination, allowed);
+    else
+        addresscontextSetTransportOffer(destination, transport);
+    return transport;
+}
 
 /* A borrowed stream can require a lookup or a reply before its first
  * upload. Opt in at upstream Init, before any possible response. The

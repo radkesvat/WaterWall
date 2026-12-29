@@ -1,7 +1,6 @@
 
 add_library(UdpOverTcpServer STATIC
                     instance/create.c
-                    instance/api.c
                     instance/node.c
                     common/line_state.c
                     upstream/init.c

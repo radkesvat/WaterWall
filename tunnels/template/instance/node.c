@@ -8,7 +8,7 @@ node_t nodeTemplateGet(void)
         .hash_type             = calcHashBytes(type_name, stringLength(type_name)),
         .version               = 1,
         .createHandle          = templateTunnelCreate,
-        .flags                 = kNodeFlagNone,
+        .flags                 = kNodeFlagStreamRelay,
         .required_padding_left = 0,
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayer4,

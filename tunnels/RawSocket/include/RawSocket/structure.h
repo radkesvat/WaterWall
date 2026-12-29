@@ -52,7 +52,6 @@ enum
 
 WW_EXPORT void         rawsocketDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *rawsocketCreate(node_t *node);
-WW_EXPORT api_result_t rawsocketApi(tunnel_t *instance, sbuf_t *message);
 
 void rawsocketOnStart(tunnel_t *t);
 void rawsocketOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);

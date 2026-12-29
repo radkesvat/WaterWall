@@ -50,8 +50,7 @@ struct kcpclient_session_s
     bool                   application_est_delivered;
 };
 
-WW_EXPORT tunnel_t    *kcpclientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t kcpclientTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *kcpclientTunnelCreate(node_t *node);
 
 void kcpclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void kcpclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);

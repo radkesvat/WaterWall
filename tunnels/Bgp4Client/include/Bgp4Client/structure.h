@@ -5,29 +5,13 @@
 
 enum
 {
-    kBgp4ClientOpenHeaderSize    = 10,
-    kBgp4ClientOpenOptionalMin   = 3,
-    kBgp4ClientOpenOptionalRange = 8,
-    kBgp4ClientOpenOptionalMax   = kBgp4ClientOpenOptionalMin + kBgp4ClientOpenOptionalRange - 1,
-    kBgp4ClientRequiredPaddingLeft = kBgpFramePrefix + kBgp4ClientOpenHeaderSize + kBgp4ClientOpenOptionalMax,
+    kBgp4ClientRequiredPaddingLeft = kBgpFramePrefix + kBgpMaxOpenLength,
 };
 
-typedef struct bgp4client_tstate_s
-{
-    uint16_t as_number;
-    uint32_t router_id;
-} bgp4client_tstate_t;
-
+typedef bgp_open_identity_t bgp4client_tstate_t;
 typedef bgp_stream_t bgp4client_lstate_t;
 
-enum
-{
-    kTunnelStateSize = sizeof(bgp4client_tstate_t),
-    kLineStateSize   = sizeof(bgp4client_lstate_t)
-};
-
-WW_EXPORT tunnel_t    *bgp4clientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t bgp4clientTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *bgp4clientTunnelCreate(node_t *node);
 
 void bgp4clientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 input_result_t bgp4clientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);

@@ -150,7 +150,6 @@ tunnel_t *loggertunnelTunnelCreate(node_t *node)
     t->fnPayloadU = &loggertunnelTunnelUpstreamPayload;
     t->fnPayloadD = &loggertunnelTunnelDownstreamPayload;
 
-    t->onStop    = &loggertunnelTunnelOnStop;
     t->onDestroy = &loggertunnelTunnelDestroy;
 
     const cJSON           *settings = node->node_settings_json;

@@ -1,6 +1,5 @@
 add_library(KcpServer STATIC
     instance/create.c
-    instance/api.c
     instance/node.c
     instance/stop.c
     common/helpers.c

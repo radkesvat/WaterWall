@@ -36,8 +36,7 @@ enum
     kLineStateSize                             = sizeof(junkdatagramsender_lstate_t)
 };
 
-WW_EXPORT tunnel_t    *junkdatagramsenderTunnelCreate(node_t *node);
-WW_EXPORT api_result_t junkdatagramsenderTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *junkdatagramsenderTunnelCreate(node_t *node);
 
 void junkdatagramsenderTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 

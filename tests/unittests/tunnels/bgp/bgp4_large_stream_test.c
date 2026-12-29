@@ -370,6 +370,7 @@ static void fixtureBegin(bgp_fixture_t *f, bool client, bool encode, uint32_t la
                "BGP capability/padding metadata changed");
     f->node.node_settings_json = cJSON_CreateObject();
     f->t                       = f->node.createHandle(&f->node);
+    twfRequire(f->t != NULL && (f->t->tstate_size != 0) == client, "only the BGP client should store an OPEN identity");
     f->prev                    = twfCreatePrevTunnel(&f->trace);
     f->next                    = twfCreateNextTunnel(&f->trace);
     tunnelBind(f->prev, f->t);
@@ -451,7 +452,13 @@ static void checkEncoded(bgp_fixture_t *f, uint32_t application, bool extra)
         if (h[18] == 1)
         {
             ++opens;
-            twfRequire(offset == 0 && h[19] == 4, "OPEN repeated or version changed");
+            twfRequire(f->client && offset == 0 && length > 11 && h[19] == 4, "invalid or repeated client OPEN");
+            const bgp_open_identity_t *identity    = tunnelGetConstState(f->t);
+            const uint16_t             as_wire     = htons(identity->as_number);
+            const uint32_t             router_wire = htonl(identity->router_id);
+            twfRequire(memoryEqual(h + 20, &as_wire, sizeof(as_wire)) &&
+                           memoryEqual(h + 24, &router_wire, sizeof(router_wire)),
+                       "OPEN lost the client's AS number or router ID");
             start += 10 + h[28];
         }
         else

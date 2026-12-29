@@ -1,7 +1,6 @@
 add_library(StreamFragmenter STATIC
     instance/create.c
     instance/node.c
-    instance/api.c
     common/config.c
     common/line_state.c
     common/flow.c

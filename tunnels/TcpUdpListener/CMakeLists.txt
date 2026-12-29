@@ -1,7 +1,6 @@
 add_library(TcpUdpListener STATIC
     instance/create.c
     instance/destroy.c
-    instance/api.c
     instance/node.c
     instance/chain.c
     common/helpers.c

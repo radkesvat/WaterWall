@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_startup.h"
 
 #include "loggers/network_logger.h"
 
@@ -10,14 +11,7 @@ bool junkdatagramsenderSelectTransport(tunnel_t *t, line_t *l)
         return true;
     }
 
-    address_context_t *destination = lineGetDestinationAddressContext(l);
-    if (lineSelectInputTransport(t, l, kAddressContextTransportUdp) == 0)
-    {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportUdp);
-        return false;
-    }
-    addresscontextSetTransportOffer(destination, kAddressContextTransportUdp);
-    return true;
+    return tunnelSelectAndPublishTransport(t, l, kAddressContextTransportUdp) != 0;
 }
 
 void junkdatagramsenderLinestateInitialize(junkdatagramsender_lstate_t *ls, const junkdatagramsender_tstate_t *ts)

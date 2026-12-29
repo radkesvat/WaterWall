@@ -12,8 +12,7 @@ typedef struct obfuscatorserver_tstate_s
     bool    tls_record_header;
 } obfuscatorserver_tstate_t;
 
-WW_EXPORT tunnel_t    *obfuscatorserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t obfuscatorserverTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *obfuscatorserverTunnelCreate(node_t *node);
 
 input_result_t obfuscatorserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 

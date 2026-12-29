@@ -1,7 +1,6 @@
 
 add_library(JunkDatagramSender STATIC
                     instance/create.c
-                    instance/api.c
                     instance/node.c
                     instance/stop.c
                     common/helpers.c

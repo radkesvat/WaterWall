@@ -9,8 +9,7 @@ typedef struct udpovertcpserver_lstate_s
     size_t             last_rejected_bytes;
 } udpovertcpserver_lstate_t;
 
-WW_EXPORT tunnel_t    *udpovertcpserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t udpovertcpserverTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *udpovertcpserverTunnelCreate(node_t *node);
 
 void           udpovertcpserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void           udpovertcpserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);

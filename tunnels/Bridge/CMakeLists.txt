@@ -1,7 +1,6 @@
 
 add_library(Bridge STATIC
                     instance/create.c
-                    instance/api.c
                     instance/node.c
                     instance/chain.c
                     upstream/init.c

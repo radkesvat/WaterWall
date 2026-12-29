@@ -46,7 +46,6 @@ typedef struct ipoverrider_tstate_s
 
 WW_EXPORT void         ipoverriderDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *ipoverriderCreate(node_t *node);
-WW_EXPORT api_result_t ipoverriderApi(tunnel_t *instance, sbuf_t *message);
 
 input_result_t ipoverriderUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 

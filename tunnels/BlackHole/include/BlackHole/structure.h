@@ -19,8 +19,7 @@ enum blackhole_mode_e
     kBlackHoleModeActive  = 1
 };
 
-WW_EXPORT tunnel_t    *blackholeTunnelCreate(node_t *node);
-WW_EXPORT api_result_t blackholeTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *blackholeTunnelCreate(node_t *node);
 
 void blackholeTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void blackholeTunnelUpstreamEst(tunnel_t *t, line_t *l);

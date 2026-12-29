@@ -3,7 +3,6 @@ add_library(EncryptionClient STATIC
                     common/packet.c
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     common/helpers.c
                     upstream/init.c

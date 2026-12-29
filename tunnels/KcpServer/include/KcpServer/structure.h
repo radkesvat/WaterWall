@@ -72,7 +72,6 @@ struct kcpserver_carrier_s
 };
 
 WW_EXPORT tunnel_t    *kcpserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t kcpserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 void                   kcpserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 void                   kcpserverTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void                   kcpserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);

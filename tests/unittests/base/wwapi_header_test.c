@@ -123,6 +123,11 @@ _Static_assert(_Generic(&tunnelInputReleasing, bool (*)(tunnel_t *, line_t *, bo
 _Static_assert(_Generic(&tunnelRetryPending, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
                "tunnel_flow_advanced.h must expose pending retries");
 
+#include "net/tunnel_startup.h"
+
+_Static_assert(_Generic(&tunnelSelectAndPublishTransport, uint8_t (*)(tunnel_t *, line_t *, uint8_t): 1, default: 0),
+               "tunnel_startup.h must expose transport selection and publication");
+
 #include "net/tunnel_progress.h"
 
 _Static_assert(_Generic(((tunnel_t *) 0)->onProtocolProgress, TunnelProgressFn: 1, default: 0),
