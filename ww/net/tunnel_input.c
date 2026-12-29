@@ -825,7 +825,7 @@ static bool retainArrival(input_t *view, size_t max_charge)
     if (! fits)
         return false;
 
-    size_t     charge;
+    size_t     charge  = 0;
     const bool compact = view->stream.owner && ! store->sensitive && ! sbufIsSplice(buf) &&
                          segmentCharge(bytes, padding, &charge) && charge < old &&
                          (oversizedBacking(buf) || (view->coalesce && old + extra - charge > kInputPackSlack));
