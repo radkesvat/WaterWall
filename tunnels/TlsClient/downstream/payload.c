@@ -12,16 +12,24 @@ enum tlsclient_read_result_e
 
 static enum tlsclient_read_result_e readDecryptedData(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls)
 {
-    buffer_pool_t *pool = lineGetBufferPool(l);
+    buffer_pool_t *pool     = lineGetBufferPool(l);
+    sbuf_t        *data_buf = NULL;
     while (true)
     {
-        sbuf_t *data_buf = bufferpoolGetBestFit(pool, SSL3_RT_MAX_PLAIN_LENGTH, bufferpoolGetLargeBufferPadding(pool));
-        const int avail  = (int) sbufGetWritableCapacity(data_buf);
-        const int n      = SSL_read(ls->ssl, sbufGetMutablePtr(data_buf), avail);
+        /* Queues charge the allocation, not the bytes in it. Gather short
+         * records, or one read of them can use up a blocked line's budget. */
+        if (data_buf == NULL)
+            data_buf = bufferpoolGetBestFit(pool, SSL3_RT_MAX_PLAIN_LENGTH, bufferpoolGetLargeBufferPadding(pool));
+        const size_t filled = sbufGetLength(data_buf);
+        const size_t room   = sbufGetTailroom(data_buf);
+        const int    n      = SSL_read(ls->ssl, sbufGetMutablePtr(data_buf) + filled, (int) room);
         if (n <= 0)
         {
             const int error = SSL_get_error(ls->ssl, n);
-            lineReuseBuffer(l, data_buf);
+            if (filled != 0)
+                tunnelPrevDownstreamPayload(t, l, data_buf);
+            else
+                lineReuseBuffer(l, data_buf);
             if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE)
                 return kTlsClientReadIdle;
             if (error == SSL_ERROR_ZERO_RETURN)
@@ -34,8 +42,12 @@ static enum tlsclient_read_result_e readDecryptedData(tunnel_t *t, line_t *l, tl
             return kTlsClientReadFailed;
         }
 
-        sbufSetLength(data_buf, n);
-        tunnelPrevDownstreamPayload(t, l, data_buf);
+        sbufSetLength(data_buf, filled + (size_t) n);
+        if ((size_t) n == room)
+        {
+            tunnelPrevDownstreamPayload(t, l, data_buf);
+            data_buf = NULL;
+        }
     }
 }
 
