@@ -5,7 +5,8 @@
 bool routerTunnelDescribe(tunnel_t *t, topology_t *graph)
 {
     router_tstate_t *ts = tunnelGetState(t);
-    if (ts->domain_resolver_tunnel != NULL && ! domainresolverDescribeEmbedded(graph, ts->domain_resolver_tunnel, t, t))
+    if (ts->domain_resolver.instance != NULL &&
+        ! domainresolverDescribeEmbedded(graph, ts->domain_resolver.instance, t, t))
         return false;
 
     for (uint32_t i = 0; i < ts->rules_count; ++i)

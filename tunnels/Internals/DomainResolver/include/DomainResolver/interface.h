@@ -23,6 +23,13 @@ static inline bool domainresolverEndpointUsable(const address_context_t *endpoin
 }
 
 WW_EXPORT node_t nodeDomainResolverGet(void);
+
+/* The owner embeds a zeroed descriptor for its private preparation hop.
+ * The child owns a copy of the policy settings. On failure it is empty.
+ * Set role-specific options on child->instance before describing topology. */
+WW_MUST_USE WW_EXPORT bool domainresolverCreateChild(node_t *child, const node_t *owner, const dns_policy_t *policy);
+WW_EXPORT void             domainresolverDestroyChild(node_t *child);
+
 WW_EXPORT void   domainresolverTunnelUseLineStrategy(tunnel_t *t, bool enabled);
 WW_EXPORT void   domainresolverTunnelAllowMissingDestination(tunnel_t *t, bool enabled);
 WW_EXPORT void   domainresolverTunnelSetPrepareHook(tunnel_t *t, tunnel_t *owner, uint32_t user_lstate_size,

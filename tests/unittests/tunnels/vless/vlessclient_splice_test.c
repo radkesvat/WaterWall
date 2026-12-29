@@ -1401,7 +1401,7 @@ static address_context_t *beginPreparedDestination(bool udp)
         twfReleaseObservedLine(f.carrier);
     f.application = f.carrier    = twfObservedLine(f.prev);
     vlessclient_tstate_t *ts     = tunnelGetState(f.t);
-    ts->resolve_domains          = true;
+    ts->dns_policy.resolve       = true;
     ts->first_payload_timeout_ms = 0;
     return lineGetDestinationAddressContext(f.application);
 }

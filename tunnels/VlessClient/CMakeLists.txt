@@ -1,7 +1,6 @@
 add_library(VlessClient STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     instance/chain.c
                     common/destination.c

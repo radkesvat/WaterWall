@@ -117,8 +117,7 @@ enum
 
 void domainresolverProgress(tunnel_t *t, line_t *line);
 
-WW_EXPORT tunnel_t    *domainresolverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t domainresolverTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *domainresolverTunnelCreate(node_t *node);
 
 void domainresolverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void domainresolverTunnelUpstreamFinish(tunnel_t *t, line_t *l);

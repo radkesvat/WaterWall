@@ -21,28 +21,14 @@ static bool udpconnectorCreateInternalDomainResolver(tunnel_t *t, node_t *node)
 {
     udpconnector_tstate_t *ts = tunnelGetState(t);
 
-    ts->domain_resolver_settings = dnsPolicyCreateResolverSettings(&ts->dns_policy);
-
-    if (! nodeConfigureChild(
-            &ts->domain_resolver_node, nodeDomainResolverGet(), node, ".domain-resolver", ts->domain_resolver_settings))
-    {
-        LOGF("UdpConnector: failed to configure internal DomainResolver node");
+    if (! domainresolverCreateChild(&ts->domain_resolver, node, &ts->dns_policy))
         return false;
-    }
 
-    ts->domain_resolver_tunnel = nodemanagerCreateTunnelInstance(&ts->domain_resolver_node);
-    if (ts->domain_resolver_tunnel == NULL)
-    {
-        LOGF("UdpConnector: failed to create internal DomainResolver");
-        return false;
-    }
-
-    domainresolverTunnelSetPrepareHook(ts->domain_resolver_tunnel,
+    domainresolverTunnelSetPrepareHook(ts->domain_resolver.instance,
                                        t,
                                        sizeof(udpconnector_domain_resolver_lstate_t),
                                        udpconnectorDomainResolverPrepare,
                                        udpconnectorDomainResolverUserStateDestroy);
-    ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
     return true;
 }
 

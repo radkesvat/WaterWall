@@ -2,23 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void vmessclientDestroyInternalDomainResolverChain(vmessclient_tstate_t *ts)
-{
-    if (ts->domain_resolver_tunnel != NULL)
-    {
-        tunnelOwnedChildDestroy(ts->domain_resolver_tunnel);
-        ts->domain_resolver_tunnel = NULL;
-    }
-
-    if (ts->domain_resolver_settings != NULL)
-    {
-        cJSON_Delete(ts->domain_resolver_settings);
-        ts->domain_resolver_settings = NULL;
-    }
-
-    nodeClearChild(&ts->domain_resolver_node);
-}
-
 void vmessclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard context;
@@ -33,7 +16,7 @@ void vmessclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context
         abortProgramNow(1);
     }
     nodeApiUnregister(t);
-    vmessclientDestroyInternalDomainResolverChain(ts);
+    domainresolverDestroyChild(&ts->domain_resolver);
     vmessclientTunnelstateDestroy(ts);
     tunnelDestroy(t);
 }

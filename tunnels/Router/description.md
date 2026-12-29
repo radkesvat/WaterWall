@@ -994,7 +994,7 @@ Source-backed metadata:
 
 | Property | Value |
 | --- | --- |
-| node flags | `kNodeFlagSupportsSplice` |
+| node flags | `kNodeFlagSupportsSplice` &#124; `kNodeFlagStreamRelay` |
 | `can_have_prev` | `true` |
 | `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer4` |

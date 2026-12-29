@@ -34,9 +34,9 @@ bool vmessclientApplyTargetContext(tunnel_t *t, line_t *l)
         return false;
     }
 
-    if (ts->resolve_domains)
+    if (ts->dns_policy.resolve)
     {
-        addresscontextSetDomainStrategy(dest_ctx, (enum domain_strategy) ts->domain_strategy);
+        addresscontextSetDomainStrategy(dest_ctx, ts->dns_policy.strategy);
     }
     return true;
 }

@@ -32,7 +32,7 @@ static tcpconnector_socket_options_t getRootSocketOptions(const tcpconnector_tst
     return (tcpconnector_socket_options_t) {
         .option_tcp_no_delay  = ts->option_tcp_no_delay,
         .option_tcp_fast_open = ts->option_tcp_fast_open,
-        .domain_strategy      = ts->domain_strategy,
+        .domain_strategy      = ts->dns_policy.strategy,
         .fwmark               = ts->fwmark,
         .send_buffer_size     = ts->send_buffer_size,
         .recv_buffer_size     = ts->recv_buffer_size,
@@ -378,7 +378,7 @@ void tcpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     tcpconnector_tstate_t                    *ts = tunnelGetState(t);
     const tcpconnector_prepared_connection_t *prepared =
-        domainresolverTunnelGetUserLineState(ts->domain_resolver_tunnel, l);
+        domainresolverTunnelGetUserLineState(ts->domain_resolver.instance, l);
     address_context_t *dest_ctx = lineGetDestinationAddressContext(l);
 
     if (UNLIKELY(prepared == NULL))

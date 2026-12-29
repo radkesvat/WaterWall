@@ -83,11 +83,11 @@ array and connect the neighboring nodes shown above.
   - `"example.com"`
   - `"src_context->address"`
 
-- `port` `(number or special string)`
+- `port` `(integer or special string)`
   Destination port selection for the legacy single-destination form.
 
   Supported values in the current implementation:
-  - a constant number such as `443`
+  - a JSON integer from `1` through `65535`, such as `443`
   - `"src_context->port"`
   - `"dest_context->port"`
 
@@ -103,7 +103,8 @@ array and connect the neighboring nodes shown above.
 
   `address` and `port` inside each element support the same forms as the legacy top-level fields.
 
-  `weight` must be a positive integer.
+  `weight` must be a JSON integer from `1` through `4294967295`.
+  Write numeric ports and weights without a decimal point or exponent.
   Each new line chooses exactly one element from the array, with probability proportional to its weight.
 
   Each object may also contain its own:

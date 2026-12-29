@@ -3,12 +3,6 @@
 #include "DomainResolver/interface.h"
 #include "loggers/network_logger.h"
 
-api_result_t domainresolverTunnelApi(tunnel_t *instance, sbuf_t *message)
-{
-    discard instance;
-    return tunnelapiRecycleMessage(message);
-}
-
 void domainresolverTunnelUseLineStrategy(tunnel_t *t, bool enabled)
 {
     domainresolver_tstate_t *ts = tunnelGetState(t);

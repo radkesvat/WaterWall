@@ -5,5 +5,5 @@
 bool vmessclientTunnelDescribe(tunnel_t *t, topology_t *graph)
 {
     vmessclient_tstate_t *ts = tunnelGetState(t);
-    return domainresolverDescribeEmbedded(graph, ts->domain_resolver_tunnel, t, t);
+    return domainresolverDescribeEmbedded(graph, ts->domain_resolver.instance, t, t);
 }

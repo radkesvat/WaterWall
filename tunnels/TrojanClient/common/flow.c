@@ -42,7 +42,7 @@ void trojanclientStartNext(tunnel_t *t, line_t *l, line_t *application)
     const trojanclient_tstate_t *ts = tunnelGetState(t);
     trojanclient_lstate_t       *ls = lineGetState(l, t);
     /* The next transport may replace its destination during Init. */
-    proxyClientCopyTarget(&ls->target_addr, lineGetDestinationAddressContext(application), ts->resolve_domains);
+    proxyClientCopyTarget(&ls->target_addr, lineGetDestinationAddressContext(application), ts->dns_policy.resolve);
 
     /* Direct Init runs in this slot's frame. A fresh UDP carrier queues
      * its Init until the application frame returns. In either case the

@@ -2,23 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void udpconnectorDestroyInternalDomainResolverChain(udpconnector_tstate_t *ts)
-{
-    if (ts->domain_resolver_tunnel != NULL)
-    {
-        tunnelOwnedChildDestroy(ts->domain_resolver_tunnel);
-        ts->domain_resolver_tunnel = NULL;
-    }
-
-    if (ts->domain_resolver_settings != NULL)
-    {
-        cJSON_Delete(ts->domain_resolver_settings);
-        ts->domain_resolver_settings = NULL;
-    }
-
-    nodeClearChild(&ts->domain_resolver_node);
-}
-
 void udpconnectorTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard                context;
@@ -39,7 +22,7 @@ void udpconnectorTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *contex
         ts->workers = NULL;
     }
 
-    udpconnectorDestroyInternalDomainResolverChain(ts);
+    domainresolverDestroyChild(&ts->domain_resolver);
 
     for (uint32_t i = 0; i < ts->destinations_count; ++i)
     {

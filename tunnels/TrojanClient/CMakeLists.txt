@@ -1,7 +1,6 @@
 add_library(TrojanClient STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     instance/chain.c
                     common/destination.c

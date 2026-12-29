@@ -517,7 +517,7 @@ static void begin(cJSON *settings, bool udp)
     if (initial_resolved_ip != NULL)
     {
         vmessclient_tstate_t *ts = tunnelGetState(f.client);
-        ts->resolve_domains      = true;
+        ts->dns_policy.resolve   = true;
         twfRequire(addresscontextIsDomain(context) && ipaddr_aton(initial_resolved_ip, &context->ip_address),
                    "invalid resolved destination fixture");
         context->domain_resolved = true;
@@ -1320,7 +1320,7 @@ static void reservedPacketAddressTarget(void)
     begin(settings, false);
     initial_address          = NULL;
     vmessclient_tstate_t *ts = tunnelGetState(f.client);
-    ts->resolve_domains      = true;
+    ts->dns_policy.resolve   = true;
     addresscontextDomainSet(
         lineGetDestinationAddressContext(f.application), VMESS_PACKETADDR_DOMAIN, sizeof(VMESS_PACKETADDR_DOMAIN) - 1);
     twfRequire(! vmessclientDomainResolverPrepare(NULL, f.client, f.application, NULL),

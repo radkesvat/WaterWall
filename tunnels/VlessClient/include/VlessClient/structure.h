@@ -29,19 +29,15 @@ enum
 typedef struct vlessclient_tstate_s
 {
     dns_policy_t  dns_policy;
-    node_t        domain_resolver_node;
-    tunnel_t     *domain_resolver_tunnel;
-    struct cJSON *domain_resolver_settings;
+    node_t        domain_resolver;
 
     address_context_t       target_addr;
     uint8_t                 uuid[kWwUuidBytesLen];
-    int                     domain_strategy;
     uint32_t                target_addr_source;
     uint32_t                target_port_source;
     proxy_client_protocol_t protocol;
     uint32_t                first_payload_timeout_ms;
     bool                    verbose;
-    bool                    resolve_domains;
 } vlessclient_tstate_t;
 
 typedef struct vlessclient_lstate_s

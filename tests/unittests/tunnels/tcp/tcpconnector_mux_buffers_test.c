@@ -1,7 +1,7 @@
 /*
  * Covers: tcpconnector mux buffers; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Cases: testBuffers, testAddressSettings, testFreeBindBoundaries
+ * Cases: testBuffers, testAddressSettings, testDestinationNumbers, testFreeBindBoundaries
  * CTest: waterwall.tcpconnector_mux_buffers_unit
  */
 #include "TcpConnector/structure.h"
@@ -114,6 +114,115 @@ static void testAddressSettings(void)
     }
 }
 
+static void testDestinationNumbers(void)
+{
+    static const struct
+    {
+        const char *port;
+        const char *weight;
+        uint32_t    expected_status;
+    } cases[] = {
+        {"1", NULL, kDvsConstant},
+        {"65535", "4294967295", kDvsConstant},
+        {"443", "4294967296", kDvsEmpty},
+        {"443", "4294967297", kDvsEmpty},
+        {"443", "0", kDvsEmpty},
+        {"443", "-1", kDvsEmpty},
+        {"443", "1.0", kDvsEmpty},
+        {"443", "1e2", kDvsEmpty},
+        {"0", NULL, kDvsEmpty},
+        {"-1", NULL, kDvsEmpty},
+        {"65536", NULL, kDvsEmpty},
+        {"4294967297", NULL, kDvsEmpty},
+        {"443.5", "1", kDvsEmpty},
+        {"443.0", NULL, kDvsEmpty},
+        {"1e2", "1", kDvsEmpty},
+        {"\"443\"", NULL, kDvsEmpty},
+        {"\"src_context->port\"", NULL, kDvsFirstOption},
+        {"\"dest_context->port\"", "1", kDvsSecondOption},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        const bool  weighted = cases[i].weight != NULL;
+        static char json[128];
+        if (weighted)
+            snprintf(json,
+                     sizeof(json),
+                     "{\"addresses\":[{\"address\":\"127.0.0.1\",\"port\":%s,\"weight\":%s}]}",
+                     cases[i].port,
+                     cases[i].weight);
+        else
+            snprintf(json, sizeof(json), "{\"address\":\"127.0.0.1\",\"port\":%s}", cases[i].port);
+        testCaseSet(json);
+        cJSON *settings = cJSON_Parse(json);
+        require(settings != NULL, "invalid destination number fixture");
+        node_t node = {
+            .name = (char *) "tcp-numbers-test", .type = (char *) "TcpConnector", .node_settings_json = settings};
+        ww_startup_context_t startup = {0};
+        wwStartupContextBegin(&startup);
+        tunnel_t *connector = tcpconnectorTunnelCreate(&node);
+        discard   wwStartupContextEnd(&startup);
+        require((connector != NULL) == (cases[i].expected_status != kDvsEmpty), "destination number acceptance");
+        if (connector != NULL)
+        {
+            tcpconnector_tstate_t            *state       = tunnelGetState(connector);
+            const tcpconnector_destination_t *destination = state->destinations;
+            require((destination != NULL) == weighted, "unexpected destination form");
+            const dynamic_value_t port = destination ? destination->dest_port_selected : state->dest_port_selected;
+            require(port.status == cases[i].expected_status, "port selection changed");
+            if (port.status == kDvsConstant)
+                require((destination ? destination->constant_dest_addr.port : state->constant_dest_addr.port) ==
+                            strtoul(cases[i].port, NULL, 10),
+                        "constant port was narrowed");
+            if (weighted)
+                require(destination->weight == strtoul(cases[i].weight, NULL, 10) &&
+                            state->destinations_weight_total == destination->weight,
+                        "weight or weight total was narrowed");
+            tcpconnectorTunnelDestroy(connector, wwLifecycleStartupRollback());
+        }
+        cJSON_Delete(settings);
+    }
+    testCaseSet("TcpConnector weight total exceeds 32 bits");
+    cJSON *settings = cJSON_Parse("{\"dns-behaviour\":{\"resolve\":true,\"strategy\":\"only-ipv4\"},"
+                                  "\"addresses\":[{\"address\":\"target.test\",\"port\":443,\"weight\":4294967295},"
+                                  "{\"address\":\"target.test\",\"port\":444,\"weight\":1,"
+                                  "\"dns-behaviour\":{\"strategy\":\"only-ipv6\"}}]}");
+    require(settings != NULL, "invalid combined weight fixture");
+    node_t node = {.name = (char *) "wide-total", .type = (char *) "TcpConnector", .node_settings_json = settings};
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    tunnel_t                 *connector = tcpconnectorTunnelCreate(&node);
+    const ww_startup_result_t result    = wwStartupContextEnd(&startup);
+    require(connector != NULL && wwStartupSucceeded(result), "valid combined weights rejected");
+    const tcpconnector_tstate_t *state = tunnelGetConstState(connector);
+    require(state->destinations_weight_total == UINT64_C(4294967296), "weight total wrapped");
+#ifdef TCP_CONNECTOR_TEST_RANDOM_WRAP
+    // The last draw for the first destination and the sole draw for the second.
+    const struct
+    {
+        uint64_t             draw;
+        uint16_t             port;
+        enum domain_strategy strategy;
+    } boundary[] = {{UINT32_MAX - 1, 443, kDsOnlyIpV4}, {UINT32_MAX, 444, kDsOnlyIpV6}};
+    for (size_t i = 0; i < ARRAY_SIZE(boundary); ++i)
+    {
+        line_t                             line     = {0};
+        tcpconnector_prepared_connection_t prepared = {0};
+        address_context_t                 *dest     = lineGetDestinationAddressContext(&line);
+        addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
+        random64_value = boundary[i].draw;
+        require(tcpconnectorDomainResolverPrepare(NULL, connector, &line, &prepared), "weighted preparation failed");
+        require(dest->port == boundary[i].port, "weighted draw selected the wrong destination");
+        require(dest->domain_strategy == boundary[i].strategy &&
+                    prepared.socket_options.domain_strategy == (int) boundary[i].strategy,
+                "selected destination lost its inherited or overridden DNS strategy");
+        addresscontextReset(dest);
+    }
+#endif
+    tcpconnectorTunnelDestroy(connector, wwLifecycleStartupRollback());
+    cJSON_Delete(settings);
+}
+
 #ifdef TCP_CONNECTOR_TEST_RANDOM_WRAP
 static void testFreeBindBoundaries(void)
 {
@@ -206,7 +315,7 @@ static void testPinnedDnsDestination(void)
         tcpconnector_tstate_t *state     = tunnelGetState(connector);
         state->outbound_ip_range         = 256;
         state->send_buffer_size          = 65536;
-        state->domain_strategy           = kDsPreferIpV4;
+        state->dns_policy.strategy       = kDsPreferIpV4;
         state->dest_addr_selected.status = kDvsConstant;
         state->dest_port_selected.status = kDvsConstant;
         require(addresscontextSetIpAddress(&state->constant_dest_addr, "192.0.2.1"), "configured target setup failed");
@@ -234,7 +343,8 @@ static void testPinnedDnsDestination(void)
         require(! addresscontextDestinationIsPinned(peer) && addresscontextIsResolverDns(peer),
                 "TCP pin was not consumed or DNS origin was erased");
         require(prepared.outbound_ip_range == 0, "CIDR randomization still applies to the pinned DNS endpoint");
-        require(prepared.socket_options.send_buffer_size == (weighted ? 131072 : 65536),
+        require(prepared.socket_options.send_buffer_size == (weighted ? 131072 : 65536) &&
+                    prepared.socket_options.domain_strategy == (weighted ? kDsPreferIpV6 : kDsPreferIpV4),
                 "pinned DNS target lost the selected socket options");
         addresscontextSetOnlyProtocol(peer, IP_PROTO_UDP);
         addresscontextSetDestinationPinned(peer, true);
@@ -328,7 +438,7 @@ static void testDnsPolicyDestinations(void)
             require(state->dns_policy.resolve == cases[i].resolve, "resolve flag was lost");
             require(state->destinations_count == 1 && state->destinations[0].domain_strategy == (int) cases[i].strategy,
                     "weighted destination lost its effective DNS strategy");
-            require(domainresolverTunnelResolutionEnabled(state->domain_resolver_tunnel) == cases[i].resolve,
+            require(domainresolverTunnelResolutionEnabled(state->domain_resolver.instance) == cases[i].resolve,
                     "preparation helper did not retain disabled DNS policy");
             tcpconnectorTunnelDestroy(connector, wwLifecycleStartupRollback());
         }
@@ -359,6 +469,7 @@ int main(void)
     GSTATE.workers_count    = 1;
     GSTATE.domain_strategy  = kDsPreferIpV4;
     testAddressSettings();
+    testDestinationNumbers();
     testDnsPolicyDestinations();
     testPinnedDnsDestination();
 #ifdef TCP_CONNECTOR_TEST_RANDOM_WRAP

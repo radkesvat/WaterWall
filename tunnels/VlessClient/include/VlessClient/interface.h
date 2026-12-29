@@ -6,7 +6,6 @@ WW_EXPORT node_t nodeVlessClientGet(void);
 
 WW_EXPORT void         vlessclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *vlessclientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t vlessclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 bool vlessclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 

@@ -2213,7 +2213,7 @@ static void runConnectorGreetingCase(greeting_mode_t mode)
     domainresolverTunnelSetPrepareHook(
         fixture.resolver, adapter, sizeof(tcpconnector_prepared_connection_t), prepareLoopback, NULL);
     adapter_tstate_t *ts       = tunnelGetState(adapter);
-    ts->domain_resolver_tunnel = fixture.resolver;
+    ts->domain_resolver.instance = fixture.resolver;
     adapter->fnInitU           = tcpconnectorTunnelUpstreamInit;
     neighbor->fnEstD           = connectorEst;
     neighbor->fnPayloadD       = connectorGreeting;
@@ -2317,7 +2317,7 @@ static void runLateInitCase(void)
         adapter_tstate_t   *ts        = tunnelGetState(adapter);
         local_idle_table_t *tables[1] = {stage < 2 ? localIdleTableCreate(env.loop) : NULL};
         ts->idle_tables               = tables;
-        ts->domain_resolver_tunnel    = resolver;
+        ts->domain_resolver.instance  = resolver;
         tunnel_chain_t    *chain      = bindAdapter(resolver);
         line_t            *line       = twfObservedLine(neighbor);
         address_context_t *dest       = lineGetDestinationAddressContext(line);

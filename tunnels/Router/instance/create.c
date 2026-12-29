@@ -23,25 +23,10 @@ static bool routerCreateInternalDomainResolver(tunnel_t *t, node_t *node)
         return true;
     }
 
-    ts->domain_resolver_settings = dnsPolicyCreateResolverSettings(&ts->dns_policy);
-    if (! nodeConfigureChild(&ts->domain_resolver_node,
-                             nodeDomainResolverGet(),
-                             node,
-                             ".domain-resolver",
-                             ts->domain_resolver_settings))
-    {
-        LOGF("Router: failed to configure internal DomainResolver node");
+    if (! domainresolverCreateChild(&ts->domain_resolver, node, &ts->dns_policy))
         return false;
-    }
-    ts->domain_resolver_tunnel = nodemanagerCreateTunnelInstance(&ts->domain_resolver_node);
-    if (ts->domain_resolver_tunnel == NULL)
-    {
-        LOGF("Router: failed to create internal DomainResolver");
-        return false;
-    }
 
-    domainresolverTunnelAllowMissingDestination(ts->domain_resolver_tunnel, true);
-    ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
+    domainresolverTunnelAllowMissingDestination(ts->domain_resolver.instance, true);
     return true;
 }
 

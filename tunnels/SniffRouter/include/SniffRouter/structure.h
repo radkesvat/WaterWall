@@ -65,7 +65,6 @@ enum
 
 WW_EXPORT void         sniffrouterTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *sniffrouterTunnelCreate(node_t *node);
-WW_EXPORT api_result_t sniffrouterTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 bool                sniffrouterLoadRouteMatch(sniffrouter_tstate_t *ts, const cJSON *route_json, uint32_t route_index);
 sniffrouter_match_t sniffrouterClassify(const sniffrouter_tstate_t *ts, const uint8_t *p, uint32_t n);

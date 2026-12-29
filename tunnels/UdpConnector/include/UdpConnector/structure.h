@@ -58,9 +58,7 @@ typedef struct udpconnector_tstate_s
     udpconnector_worker_t *workers;
 
     dns_policy_t  dns_policy;
-    node_t        domain_resolver_node;
-    tunnel_t     *domain_resolver_tunnel;
-    struct cJSON *domain_resolver_settings;
+    node_t        domain_resolver;
 
     int   fwmark;
     int   send_buffer_size;
@@ -127,7 +125,6 @@ static inline wio_t *udpconnectorSocket(const udpconnector_lstate_t *ls, int fam
 
 WW_EXPORT void         udpconnectorTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *udpconnectorTunnelCreate(node_t *node);
-WW_EXPORT api_result_t udpconnectorTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 bool udpconnectorTunnelDescribe(tunnel_t *t, topology_t *graph);
 void udpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);

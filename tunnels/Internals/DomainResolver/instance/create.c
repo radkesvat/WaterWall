@@ -2,6 +2,22 @@
 
 #include "loggers/network_logger.h"
 
+bool domainresolverCreateChild(node_t *child, const node_t *owner, const dns_policy_t *policy)
+{
+    assert(child->type == NULL && child->instance == NULL);
+    if (nodeConfigureChild(child, nodeDomainResolverGet(), owner, ".domain-resolver", NULL))
+    {
+        child->node_settings_json = dnsPolicyCreateResolverSettings(policy);
+        child->instance           = nodemanagerCreateTunnelInstance(child);
+        if (child->instance != NULL)
+            return true;
+    }
+
+    LOGF("%s: failed to create internal DomainResolver", configPolicyDiagnostic(owner->type ? owner->type : "Node"));
+    domainresolverDestroyChild(child);
+    return false;
+}
+
 static void domainresolverLineCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
     domainresolver_lstate_t *ls = lineGetState(line, t);

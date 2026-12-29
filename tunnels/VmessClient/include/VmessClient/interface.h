@@ -6,7 +6,6 @@ WW_EXPORT node_t nodeVmessClientGet(void);
 
 WW_EXPORT void         vmessclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *vmessclientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t vmessclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 bool vmessclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 

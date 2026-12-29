@@ -22,7 +22,6 @@ add_library(Router STATIC
     modules/destination_domain/destination_domain.c
     modules/username/username.c
     modules/destination_port/destination_port.c
-    instance/api.c
     instance/chain.c
     instance/create.c
     instance/destroy.c

@@ -1,5 +1,13 @@
 #include "structure.h"
 
+void domainresolverDestroyChild(node_t *child)
+{
+    if (child->instance != NULL)
+        tunnelOwnedChildDestroy(child->instance);
+    cJSON_Delete(child->node_settings_json);
+    nodeClearChild(child);
+}
+
 void domainresolverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard                  context;

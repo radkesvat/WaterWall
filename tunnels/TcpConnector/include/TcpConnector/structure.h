@@ -28,9 +28,7 @@ typedef struct tcpconnector_tstate_s
     local_idle_table_t **idle_tables; // worker-local idle tables for closing dead connections
 
     dns_policy_t  dns_policy;
-    node_t        domain_resolver_node;
-    tunnel_t     *domain_resolver_tunnel;
-    struct cJSON *domain_resolver_settings;
+    node_t        domain_resolver;
 
     // These options are read form the json configuration
     dynamic_value_t dest_addr_selected;   // dynamic value for destination address
@@ -39,7 +37,6 @@ typedef struct tcpconnector_tstate_s
     bool            option_tcp_fast_open; // apply TCP fast open option on sockets
     bool            linger_on_normal_close;
     uint64_t        linger_max_discard_bytes;
-    int             domain_strategy;      // prefer ipv4 or ipv6
     int             fwmark;               // firewall mark on linux (beta)
     int             send_buffer_size;     // optional socket SO_SNDBUF size
     int             recv_buffer_size;     // optional socket SO_RCVBUF size
@@ -117,7 +114,6 @@ enum
 
 WW_EXPORT void         tcpconnectorTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *tcpconnectorTunnelCreate(node_t *node);
-WW_EXPORT api_result_t tcpconnectorTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 bool tcpconnectorTunnelDescribe(tunnel_t *t, topology_t *graph);
 void tcpconnectorTunnelOnStart(tunnel_t *t);

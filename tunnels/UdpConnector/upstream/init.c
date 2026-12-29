@@ -177,7 +177,7 @@ void udpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
 
     const udpconnector_tstate_t                 *ts = tunnelGetState(t);
     const udpconnector_domain_resolver_lstate_t *prepared =
-        domainresolverTunnelGetUserLineState(ts->domain_resolver_tunnel, l);
+        domainresolverTunnelGetUserLineState(ts->domain_resolver.instance, l);
     if (UNLIKELY(prepared == NULL || prepared->count == 0))
     {
         LOGF("UdpConnector: internal DomainResolver prepare state is missing");

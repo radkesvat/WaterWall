@@ -162,9 +162,3 @@ bool vmessclientRegisterApi(tunnel_t *t)
                                                        .execution             = kNodeApiCallingWorker}};
     return nodeApiRegister(t, operations, ARRAY_SIZE(operations));
 }
-
-api_result_t vmessclientTunnelApi(tunnel_t *instance, sbuf_t *message)
-{
-    discard instance;
-    return tunnelapiRecycleMessage(message);
-}

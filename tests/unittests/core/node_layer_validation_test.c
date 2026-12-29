@@ -19,6 +19,7 @@
 #include "fixtures/worker_registry_fixture.h"
 #include "node_builder/input_hints.h"
 #include "test_assert.h"
+#include "tunnel_startup.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 #ifdef WW_TEST_SOCKS_SPLICE_NODES
@@ -1872,10 +1873,13 @@ static void prepareCarrier(tunnel_t *t, line_t *line)
     {
         require(addresscontextGetTransportOffer(destination) == kAddressContextTransportBoth,
                 "capturing a fixed input changed the destination offer");
-        require(lineSelectInputTransport(t, line, kAddressContextTransportBoth) == transport_probe.chosen,
-                "a broad selector overrode the receiver's fixed input kind");
-        require(lineSelectInputTransport(t, line, transport_probe.carrier) == 0,
-                "an incompatible mask overrode a fixed input kind");
+        require(tunnelSelectAndPublishTransport(t, line, transport_probe.carrier) == 0 &&
+                    addresscontextGetTransportOffer(destination) == kAddressContextTransportBoth &&
+                    lineCanStartWork(line, t),
+                "a refused choice changed the destination or closed the caller's slot");
+        require(tunnelSelectAndPublishTransport(t, line, kAddressContextTransportBoth) == transport_probe.chosen &&
+                    addresscontextGetTransportOffer(destination) == transport_probe.chosen,
+                "a broad selector failed to publish the receiver's fixed input kind");
     }
     else if (transport_probe.delayed)
     {
@@ -2449,7 +2453,8 @@ static void testRouterSpliceCapability(void)
     node_t nodes[] = {nodeRouterGet(), nodeSniffRouterGet()};
     for (unsigned i = 0; i < ARRAY_SIZE(nodes); ++i)
     {
-        require(nodes[i].flags == kNodeFlagSupportsSplice, "router lost splice capability");
+        require(nodes[i].flags == (kNodeFlagSupportsSplice | kNodeFlagStreamRelay),
+                "router lost splice or stream relay capability");
         for (unsigned blocked = 0; blocked < 3; ++blocked)
         {
             node_t   default_node = {.type = (char *) "default", .flags = kNodeFlagSupportsSplice};

@@ -6,7 +6,6 @@ WW_EXPORT node_t nodeTrojanClientGet(void);
 
 WW_EXPORT void         trojanclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *trojanclientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t trojanclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 bool trojanclientTunnelDescribe(tunnel_t *t, topology_t *graph);
 

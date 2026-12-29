@@ -8,7 +8,7 @@ static bool vmessclientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
 {
     vmessclient_tstate_t *ts = tunnelGetState(t);
 
-    if (! ts->resolve_domains)
+    if (! ts->dns_policy.resolve)
     {
         return true;
     }
@@ -25,29 +25,12 @@ static bool vmessclientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
         return false;
     }
 
-    ts->domain_resolver_settings = dnsPolicyCreateResolverSettings(&ts->dns_policy);
-
-    if (! nodeConfigureChild(&ts->domain_resolver_node,
-                             nodeDomainResolverGet(),
-                             node,
-                             ".domain-resolver",
-                             ts->domain_resolver_settings))
-    {
-        LOGF("VmessClient: failed to configure internal DomainResolver node");
+    if (! domainresolverCreateChild(&ts->domain_resolver, node, &ts->dns_policy))
         return false;
-    }
 
-    ts->domain_resolver_tunnel = nodemanagerCreateTunnelInstance(&ts->domain_resolver_node);
-    if (ts->domain_resolver_tunnel == NULL)
-    {
-        LOGF("VmessClient: failed to create internal DomainResolver");
-        return false;
-    }
-
-    domainresolverTunnelUseLineStrategy(ts->domain_resolver_tunnel, true);
-    domainresolverTunnelSetPrepareHook(ts->domain_resolver_tunnel, t, 0, vmessclientDomainResolverPrepare, NULL);
-    ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
-    t->onDescribe                     = vmessclientTunnelDescribe;
+    domainresolverTunnelUseLineStrategy(ts->domain_resolver.instance, true);
+    domainresolverTunnelSetPrepareHook(ts->domain_resolver.instance, t, 0, vmessclientDomainResolverPrepare, NULL);
+    t->onDescribe = vmessclientTunnelDescribe;
     return true;
 }
 
@@ -173,11 +156,7 @@ static bool parseDnsBehaviour(vmessclient_tstate_t *ts, const cJSON *settings)
         .strategy      = kDsInvalid,
         .core_strategy = GSTATE.domain_strategy,
     };
-    if (! dnsPolicyParseSettings(&ts->dns_policy, settings, &defaults, "VmessClient->settings->dns-behaviour"))
-        return false;
-    ts->resolve_domains = ts->dns_policy.resolve;
-    ts->domain_strategy = ts->dns_policy.strategy;
-    return true;
+    return dnsPolicyParseSettings(&ts->dns_policy, settings, &defaults, "VmessClient->settings->dns-behaviour");
 }
 
 static bool parseFirstPayloadTimeout(vmessclient_tstate_t *ts, const cJSON *settings)

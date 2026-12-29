@@ -45,9 +45,7 @@ enum router_classify_result_e
 typedef struct router_tstate_s
 {
     dns_policy_t                    dns_policy;
-    cJSON                          *domain_resolver_settings;
-    node_t                          domain_resolver_node;
-    tunnel_t                       *domain_resolver_tunnel;
+    node_t                          domain_resolver;
     router_rule_t                  *rules;
     uint32_t                        rules_count;
     char                           *geoip_db_path;
@@ -65,9 +63,9 @@ typedef struct router_tstate_s
 typedef struct router_lstate_s
 {
     router_input_t input;
-    tunnel_t      *selected; // callable branch entry, including next. NULL until selection.
     uint32_t       sniffed_attributes;
     uint8_t        network_offer;
+    bool           committed;
 } router_lstate_t;
 
 // Each classification gets independent source and destination lookups.
@@ -106,7 +104,6 @@ typedef struct router_match_s
 
 WW_EXPORT void         routerTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *routerTunnelCreate(node_t *node);
-WW_EXPORT api_result_t routerTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 // --- config parsing / evaluation (common) ---
 bool           routerRuleTableLoad(router_tstate_t *ts, node_t *node, const cJSON *settings);

@@ -61,18 +61,15 @@ typedef struct vmessclient_stats_s
 typedef struct vmessclient_tstate_s
 {
     dns_policy_t           dns_policy;
-    node_t                 domain_resolver_node;
-    tunnel_t              *domain_resolver_tunnel;
-    struct cJSON          *domain_resolver_settings;
+    node_t                 domain_resolver;
     address_context_t      target_addr;
     vmess_prepared_key_t   key;
     uint8_t                uuid[kVmessClientUuidLen];
-    int                    domain_strategy;
     uint32_t               target_addr_source, target_port_source;
     vmessclient_protocol_t protocol;
     uint32_t               first_payload_timeout_ms;
     uint8_t                security, options, framing_transports;
-    bool                   verbose, resolve_domains, send_termination, packetaddr, security_auto;
+    bool                   verbose, send_termination, packetaddr, security_auto;
     vmess_counter_policy_t counter_policy;
     vmessclient_stats_t    stats;
 } vmessclient_tstate_t;

@@ -2,7 +2,6 @@ add_library(SniffRouter STATIC
     common/classifier.c
     common/line_state.c
     common/routes.c
-    instance/api.c
     instance/chain.c
     instance/create.c
     instance/destroy.c

@@ -2,7 +2,8 @@
  * Covers: router splice, startup reentry, SniffRouter deadlines and no-route Init.
  * Cases: testOrderedOffers, testIneligibleProtocolCannotDelayUdp, testDeferredOfferReplay, testDatagramSelection,
  * testRouting, testMetadataRouting, testStartupReplay, testPendingPause, testPendingPauseBoundary,
- * testBorrowedFinish, testLargeStartup, testExplicitNextTarget, testClose, testLargeCompleteHeader, testCapabilities
+ * testBorrowedFinish, testLargeStartup, testExplicitNextTarget, testSelectedReaderDeparture, testClose,
+ * testLargeCompleteHeader, testCapabilities
  * CTest: waterwall.router_splice_unit
  */
 #include "Router/interface.h"
@@ -1126,6 +1127,34 @@ static void testExplicitNextTarget(bool sniffrouter)
     teardown(&f);
 }
 
+static void testSelectedReaderDeparture(bool sniffrouter, bool upstream)
+{
+    router_fixture_t f;
+    setup(&f, sniffrouter, true, true, false);
+    static const char request[] = "GET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
+    expect(&f, request, sizeof(request) - 1, false, NULL);
+    tunnelUpstreamPayload(f.router, f.line, payload(request, sizeof(request) - 1, false, 0));
+    requireRouteState(&f, false);
+    require(f.inits == 1 && f.payloads == 1, "the alternate route did not receive startup data");
+
+    // Keep Finish behind an earlier write. The opposite writer still has
+    // an open edge to the selected router, but its final reader has left.
+    tunnel_t *source    = upstream ? f.prev : f.target;
+    f.expected_receiver = upstream ? f.target : f.prev;
+    expect(&f, "X", 1, false, NULL);
+    tunnelHoldInput(f.router, f.line, upstream);
+    discard tunnelSubmitPayload(source, f.line, upstream, payload("X", 1, false, 0), NULL, NULL);
+    require(! tunnelStreamReaderGone(f.expected_receiver, f.line, ! upstream), "live reader was skipped");
+    tunnelCloseFrom(source, f.line);
+    require(lineTunnelIsAttached(f.line, f.router) && ! tunnelOutputSealed(f.expected_receiver, f.line, ! upstream) &&
+                tunnelStreamReaderGone(f.expected_receiver, f.line, ! upstream),
+            "an active selected route hid the departed reader");
+    tunnelReleaseInput(f.router, f.line, upstream);
+    require(! lineIsAlive(f.line) && ! f.line->aborting && f.payloads == 2 && f.finishes == 1,
+            "selected route lost the earlier write or Finish");
+    teardown(&f);
+}
+
 static void testClose(bool sniffrouter, bool splice, unsigned mode)
 {
     router_fixture_t f;
@@ -1183,11 +1212,12 @@ static void testCapabilities(void)
     {
         router_fixture_t f;
         setup(&f, sniffrouter != 0, false, true, sniffrouter == 0);
-        require(f.node.flags == kNodeFlagSupportsSplice, "router did not advertise splice capability");
+        require(f.node.flags == (kNodeFlagSupportsSplice | kNodeFlagStreamRelay),
+                "router did not advertise splice and stream relay capabilities");
         if (! sniffrouter)
         {
             router_tstate_t *ts = tunnelGetState(f.router);
-            require((ts->domain_resolver_node.flags & kNodeFlagSupportsSplice) != 0,
+            require((ts->domain_resolver.flags & kNodeFlagSupportsSplice) != 0,
                     "Router cleared internal resolver splice capability");
         }
         teardown(&f);
@@ -1573,6 +1603,8 @@ int main(void)
         testLargeCompleteHeader(sniffrouter != 0, false);
         testLargeCompleteHeader(sniffrouter != 0, true);
         testExplicitNextTarget(sniffrouter != 0);
+        testSelectedReaderDeparture(sniffrouter != 0, false);
+        testSelectedReaderDeparture(sniffrouter != 0, true);
         testLargeStartup(sniffrouter != 0, false);
         for (unsigned target = 0; target < 2; ++target)
         {

@@ -4,12 +4,7 @@
 
 void routerLinestateInitialize(router_lstate_t *ls, const address_context_t *dest)
 {
-    const uint8_t offer = routerNetworkOffer(dest);
-
-    *ls = (router_lstate_t) {
-        .network_offer = offer,
-
-    };
+    *ls = (router_lstate_t) {.network_offer = routerNetworkOffer(dest)};
     routerinputInit(&ls->input);
 }
 

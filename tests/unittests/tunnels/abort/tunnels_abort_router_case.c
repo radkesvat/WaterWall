@@ -50,7 +50,7 @@ int tunnelsAbortRouterTargetEstCase(void)
     if (line == NULL)
         return kAbortCaseAllocationFailed;
     router_lstate_t *ls = lineGetState(line, t);
-    ls->selected        = branch;
+    ls->committed       = true;
     tunnelUpstreamEst(t, line);
     return 0;
 }
