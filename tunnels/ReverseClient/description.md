@@ -222,9 +222,9 @@ default, the selected lifetime is 25.5 to 34.5 seconds. The idle sweep may
 run later. The same deadline covers connection setup, a paused handshake
 and an incomplete activation prefix. Active links have no spare deadline.
 
-A link that reaches its deadline after Est and handshake handoff, with no
-activation bytes received, expires normally. If setup is still incomplete
-or only part of the prefix arrived, the expiry counts as a failure.
+A spare expires normally when its write path is still open after Est
+and handshake handoff and no activation bytes have arrived. A closed
+write path, incomplete setup or a partial activation counts as a failure.
 
 #### Establishment semantics
 

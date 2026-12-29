@@ -79,9 +79,10 @@ This preserves the connector's fallback close policy.
   together yield one retry after 3–5 s. During recovery, already-connecting spares settle
   normally, queued healthy opens are retired, and each worker has at most
   one delayed trial or one trial waiting for `Est`. Extra refill requests
-  neither duplicate nor restart the deadline. Only a completed take or normal
-  expiry of a ready spare resets the failure streak, cancels any pending retry
-  and resumes healthy filling. Incoming lines still open immediately on a miss.
+  neither duplicate nor restart the deadline. A completed take or expiry
+  of a ready spare whose write path is still open resets the failure streak,
+  cancels any pending retry and resumes healthy filling. Incoming lines
+  still open immediately on a miss.
 - **Expiry.** Each worker maintains its own expiry table. Unused spares
   have a monotonic deadline at `unused-timeout-ms` (minus up to 1/8 random
   jitter), including their opening time. Timer delivery can occur later;

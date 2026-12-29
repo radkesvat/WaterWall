@@ -203,18 +203,11 @@ static void preconnectclientOnUnusedSpareExpire(local_idle_item_t *item)
 void preconnectclientExpireUnusedSpare(preconnectclient_spare_t *spare)
 {
     assert(spare->phase != kPreConnectClientSpareActive);
-    preconnectclient_worker_pool_t *pool = preconnectclientSparePool(spare);
-    /* A spare that never reached Est is a failed open. A normal ready
-     * retirement, rather than Est alone, is evidence of a usable spare. */
-    if (spare->phase == kPreConnectClientSpareConnecting)
-    {
-        preconnectclientRecordFailure(pool);
-    }
-    else
-    {
-        preconnectclientResetRecovery(pool);
-    }
-    preconnectclientCloseSpare(spare, kPreConnectClientCloseInternal);
+    // Finish can wait behind a greeting even after a ready spare lost its write edge.
+    const bool healthy = spare->phase == kPreConnectClientSpareReady && tunnelCanSend(spare->t, spare->carrier, true);
+    if (healthy)
+        preconnectclientResetRecovery(preconnectclientSparePool(spare));
+    preconnectclientCloseSpare(spare, healthy ? kPreConnectClientCloseInternal : kPreConnectClientCloseWithdrawn);
 }
 
 void preconnectclientMarkReady(preconnectclient_spare_t *spare)

@@ -167,9 +167,10 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
         atomicDecU32Relaxed(&ts->active_pairs);
     else
     {
+        // A queued activation fragment can keep Finish parked after transport withdrawal.
         const bool healthy_expiry = origin == kReverseClientCloseExpired && pair->phase == kReverseClientPairUnused &&
                                     pair->handshake_submitted && ! queued_handshake && activation->remaining == 0 &&
-                                    ! tunnelInputHasItem(t, transport, false);
+                                    ! tunnelInputHasItem(t, transport, false) && tunnelCanSend(t, transport, true);
         reverseclientRemoveSpare(worker, pair, healthy_expiry);
     }
     tunnelWakeCancel(&pair->wake);

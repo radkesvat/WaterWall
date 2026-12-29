@@ -943,6 +943,32 @@ static void testIncompleteExpiry(endpoint_behavior_e behavior)
     fixtureTeardown(&fixture);
 }
 
+static void testWithdrawnExpiry(void)
+{
+    reverseclient_fixture_t fixture;
+    fixtureSetup(&fixture, kEndpointEstablish);
+    createFirstPair(&fixture);
+    line_t       *transport  = fixture.upstream_line;
+    const uint8_t fragment[] = {0, 0};
+    lineRef(transport);
+    tunnelHoldDownstreamInput(fixture.reverse, transport);
+    tunnelPrevDownstreamPayload(fixture.next, transport, activationPart(fragment, sizeof(fragment)));
+    tunnelCloseFrom(fixture.next, transport);
+    require(lineIsAlive(transport) && fixture.handshake_count == 1 &&
+                tunnelReceiverPayloadPending(fixture.reverse, transport, false) &&
+                ! tunnelCanSend(fixture.reverse, transport, true),
+            "spare did not retain the queued activation ahead of Finish");
+    expirePair(&fixture);
+    require(! lineIsAlive(transport), "expired spare left a parked activation on the transport");
+    lineUnref(transport);
+    const reverseclient_tstate_t *ts = tunnelGetState(fixture.reverse);
+    require(ts->workers[0].retry_timer && ! ts->workers[0].connecting_count && ! ts->workers[0].owned_pairs &&
+                ! fixture.downstream_init_count && ! fixture.upstream_finish_count,
+            "a withdrawn spare expired as healthy or activated the destination");
+    quiesceAndDrain(&fixture);
+    fixtureTeardown(&fixture);
+}
+
 static void checkRecoveryBatch(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
     discard                             arg3;
@@ -1850,6 +1876,7 @@ int main(void)
     testIncompleteExpiry(kEndpointLeaveConnecting);
     testIncompleteExpiry(kEndpointPauseDuringInit);
     testIncompleteExpiry(kEndpointEstablish);
+    testWithdrawnExpiry();
     testRecovery(false);
     testRecovery(true);
     testConnectingPairDrain();

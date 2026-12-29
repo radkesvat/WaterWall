@@ -805,6 +805,40 @@ static void testWithdrawnSelection(bool have_fresh, bool parked)
     fixtureTeardown();
 }
 
+static void testWithdrawnExpiry(bool selection)
+{
+    refill_fixture_t f;
+    fixtureSetup(&f);
+    runOpen();
+    refuseRetention();
+    requireBackoff(1);
+    runOpen();
+    line_t *carrier = f.upstream;
+    lineRef(carrier);
+    tunnelHoldDownstreamInput(f.client, carrier);
+    sendHeld(7);
+    loseCarrier(f.next, carrier);
+    require(lineIsAlive(carrier) && tunnelReceiverPayloadPending(f.client, carrier, false) &&
+                ! tunnelCanSend(f.client, carrier, true) && box()->ready_head->carrier == carrier,
+            "withdrawn spare did not keep its queued greeting ahead of Finish");
+    const uint64_t deadline = localidletableTestGetDeadline(box()->ready_head->idle_handle);
+    if (selection)
+    {
+        fake_now_us = deadline * 1000U;
+        exerciseMiss();
+        fake_now_us = 0;
+    }
+    else
+    {
+        localidletableTestSetNowMS(box()->unused_spares, deadline);
+        localidletableTestRunExpiry(box()->unused_spares);
+    }
+    twfReleaseObservedLine(carrier);
+    requireRetired();
+    requireBackoff(2);
+    fixtureTeardown();
+}
+
 static void testFreshOpeningDeadline(void)
 {
     refill_fixture_t f;
@@ -1335,6 +1369,8 @@ int main(void)
         testWithdrawnSelection(fresh, false);
         testWithdrawnSelection(fresh, true);
     }
+    testWithdrawnExpiry(true);
+    testWithdrawnExpiry(false);
     testLateEst();
     testHealthyOpeningWindow();
     testFlexibleApplication();
