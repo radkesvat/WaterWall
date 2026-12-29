@@ -822,14 +822,19 @@ static void testEmpty(void)
     teardown();
 }
 
+static void queueEmptyHandoff(void *context)
+{
+    discard context;
+    submit(ordinary("", 0));
+}
+
 static void testEmptyHandoff(bool up)
 {
     twfSetCase("an empty delivery parks once and an empty retry cannot send it again");
     setup(up, "pause", "per-line");
     twf_payload_gate_t gate = {0};
-    twfParkPayload(&gate, up ? next : prev, line, up);
     tokens(4);
-    submit(ordinary("", 0));
+    twfSubmitWhileBusy(&gate, up ? next : prev, line, up, queueEmptyHandoff, NULL);
     submit(ordinary("abcd", 4));
     twfRequire(! payloads && ! timer() && producerPaused() && ! tunnelInputHasItem(node, line, up) &&
                    tunnelRetryPending(node, line, up) && lineQueuedPayloadCount(line, up) == 2,

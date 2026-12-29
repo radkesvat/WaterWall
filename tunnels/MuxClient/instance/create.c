@@ -91,8 +91,6 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
     ts->ping_interval_ms = (uint32_t) ping_interval;
     ts->pong_timeout_ms  = (uint32_t) pong_timeout;
 
-    if (ts->flow_control == kMuxReactive)
-        t->payloadAdmissionU = &muxReactiveAdmission;
     getBoolFromJsonObjectOrDefault(&ts->log_main_line_stats, settings, "log-main-line-stats", false);
     if (ts->flow_control == kMuxCredit)
     {

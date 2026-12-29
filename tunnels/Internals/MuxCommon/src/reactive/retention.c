@@ -257,13 +257,18 @@ void muxReactiveUnlink(mux_line_t *child)
 
 static void endChild(tunnel_t *t, line_t *line, bool writer_upstream)
 {
-    // A departed peer no longer accepts reverse traffic. Its decoded
-    // input remains ordered and charged through the last forward hop.
-    tunnelDiscardInput(t, line, writer_upstream);
     if (tunnelFinishIsDeferred(t, line))
-        tunnelFailLine(t, line);
-    else
-        tunnelCloseFrom(t, line);
+    {
+        // Retirement releases the obsolete Data item at Mux. Aborting the
+        // whole line would also cancel decoded bytes held beyond a relay.
+        if (tunnelInputHasItem(t, line, writer_upstream))
+            tunnelCompleteFinish(t, line);
+        else
+            tunnelFailLine(t, line); // The promised empty Open/Close pair never reached the carrier.
+        return;
+    }
+    tunnelDiscardInput(t, line, writer_upstream);
+    tunnelCloseFrom(t, line);
 }
 
 void muxReactiveCloseChild(mux_line_t *child)

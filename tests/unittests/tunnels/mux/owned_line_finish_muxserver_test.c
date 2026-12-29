@@ -61,7 +61,6 @@ static line_t *createServerParent(muxserver_fixture_t *fixture)
 
 static void fixtureSetup(muxserver_fixture_t *fixture)
 {
-    memoryZero(decodedGates, sizeof(decodedGates));
     memoryZero(&fixture->trace, sizeof(fixture->trace));
     // The Close frame this close path writes is prepended into the buffer's left
     // padding, exactly as the chain's summed required_padding_left would allow.
@@ -273,9 +272,9 @@ static void caseParentBufferLimitCanBeDisabled(void)
     setReceiveLimits(parent, &ts->limits, ts->limits.child_buffer_limit, 0);
     queueService(&f, f.child_l, 32768);
     twfRequire(muxChildQueueUsage(parent->parent_state).charge == decodedCost(f.env.pool, 32768) &&
-                   lineQueuedCost(f.child_l, true).bytes == 32768 && ! f.trace.len,
+                   lineQueuedCost(f.child_l, true).bytes == 32768 && f.trace.prev_payload == 1 && f.trace.len == 1,
                "unlimited parent lost a delivery charge or emitted an unexpected callback");
-    setDecodedGate(f.next, f.child_l, true, false);
+    tunnelReleaseUpstreamInput(f.next, f.child_l);
     fixtureTeardown(&f);
 }
 
@@ -302,10 +301,7 @@ static input_result_t servicePayload(tunnel_t *next, line_t *line, input_t *inpu
     if (first && scenario == kCloseDuringPayload)
         tunnelCloseFrom(next, line);
     else if (first && scenario == kReblock)
-    {
-        setDecodedGate(next, line, true, true);
-        tunnelHoldPressure(next, line, true);
-    }
+        tunnelHoldUpstreamInput(next, line);
     return kInputReady;
 }
 
@@ -324,6 +320,8 @@ static void caseOrderedDrain(bool parent_loss, drain_case_t mode, uint32_t first
     mux_reactive_worker_t *worker = workerState(&f);
     queueService(&f, service, first);
     queueService(&f, service, second);
+    twfRequire(f.trace.prev_payload == 1 && f.trace.len == 1, "the blocked service did not send one Pause");
+    memoryZero(&f.trace, sizeof(f.trace));
     const size_t charge = decodedCost(f.env.pool, first) + decodedCost(f.env.pool, second);
     twfRequire(lineQueuedCost(service, true).charge == charge, "wrong initial service charge");
     if (parent_loss)
@@ -339,7 +337,7 @@ static void caseOrderedDrain(bool parent_loss, drain_case_t mode, uint32_t first
                    bufferbudgetGetUsage(&worker->detached).charge == (parent_loss ? charge : 0),
                "detachment charged the wrong owner or lost a blocked service");
     requireLiveChildResources(&f, 1, "CID retirement prematurely released the service slot or timer");
-    tunnelReleaseInput(f.next, service, true);
+    tunnelResumeInput(f.next, service, true);
     twfRequire(linePayloadParked(service, true) && ! f.trace.len, "late Resume released a hard gate");
     if (mode == kStop)
         muxserverTunnelOnWorkerStop(f.mux, 0, wwLifecycleProcessShutdown());
@@ -348,7 +346,7 @@ static void caseOrderedDrain(bool parent_loss, drain_case_t mode, uint32_t first
     else
     {
         const uint64_t deadline = service->close_deadline_ms;
-        setDecodedGate(f.next, service, true, false);
+        tunnelReleaseUpstreamInput(f.next, service);
         if (mode == kReblock)
         {
             twfRequire(lineIsAlive(service) && service->close_deadline_ms == deadline &&
@@ -356,7 +354,7 @@ static void caseOrderedDrain(bool parent_loss, drain_case_t mode, uint32_t first
                            worker->blocked_charge == decodedCost(f.env.pool, second) && service->backlog_count == 2 &&
                            f.trace.next_payload == 1 && ! f.trace.next_finish,
                        "a reblock lost its remaining suffix, quota or deadline");
-            setDecodedGate(f.next, service, true, false);
+            tunnelReleaseUpstreamInput(f.next, service);
         }
     }
     muxTestSettle();
@@ -412,9 +410,9 @@ static void caseDetachedQuota(bool count, bool unlimited)
                    worker->blocked_count == kept && worker->detached_count == kept &&
                    worker->blocked_charge == kept * cost,
                "a detached quota either evicted the older service or undercounted a new block");
-    setDecodedGate(f.next, older, true, false);
+    tunnelReleaseUpstreamInput(f.next, older);
     if (unlimited)
-        setDecodedGate(f.next, later, true, false);
+        tunnelReleaseUpstreamInput(f.next, later);
     twfRequire(f.trace.next_finish == kept && f.trace.next_payload_bytes == (unlimited ? 54U : 23U),
                "remaining service did not drain from the detached budget");
     twfRequireOwnedLineReclaimed(older, "older detached child");
@@ -451,7 +449,7 @@ static void caseDetachedRemovalOrder(void)
         else if (i == 2)
             tunnelCloseFrom(f.next, line);
         else
-            setDecodedGate(f.next, line, true, false);
+            tunnelReleaseUpstreamInput(f.next, line);
         muxTestSettle();
         twfRequireOwnedLineReclaimed(line, "retired detached service");
         twfRequire(worker->blocked_charge == total && bufferbudgetGetUsage(&worker->detached).charge == total &&

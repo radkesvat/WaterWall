@@ -490,6 +490,12 @@ static void caseHttp1BodyEof(bool deferred)
     }
 }
 
+static void receiveBodyBeforeEof(void *unused)
+{
+    discard unused;
+    receivePattern(0, kOuterBytes);
+}
+
 static void caseHttp1ReaderEof(void)
 {
     twfSetCase("HTTP stops waiting for a reader that is draining its last accepted write");
@@ -498,8 +504,7 @@ static void caseHttp1ReaderEof(void)
     startHttp1Body(framing);
     tunnel_t          *reader = kWireOutputUpstream ? f.prev : f.next;
     twf_payload_gate_t gate   = {0};
-    twfParkPayload(&gate, reader, f.line, ! kWireOutputUpstream);
-    receivePattern(0, kOuterBytes);
+    twfSubmitWhileBusy(&gate, reader, f.line, ! kWireOutputUpstream, receiveBodyBeforeEof, NULL);
     twfRequire(! f.delivered && state()->receive.held && httpReceiveHasInput(&state()->receive) &&
                    tunnelReceiverPayloadPending(reader, f.line, ! kWireOutputUpstream),
                "expected a parked body slice followed by a WW receive suffix");

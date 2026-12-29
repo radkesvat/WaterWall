@@ -1,29 +1,7 @@
 #include "net/tunnel_dispatch.h"
 #include "structure.h"
-#include "tunnel_flow_advanced.h"
 
 static void streamtopacketsContinueInput(void *userdata);
-
-/* A UDP listener drops arrivals under a producer hold. Park another
- * datagram in WW until the preceding packet has passed its ownership check,
- * without stopping that listener. A blocked TCP callback gates itself. */
-static tunnel_readiness_t checkPacketCapacity(tunnel_t *t, line_t *l, const sbuf_t *buf, tunnel_payload_plan_t *plan)
-{
-    discard                         buf;
-    discard                         plan;
-    const streamtopackets_lstate_t *ls = lineGetState(l, t);
-    return ls->read_input.ready || ls->read_input.record ? kPayloadBlocked : kPayloadReady;
-}
-
-static void parkPacket(tunnel_t *t, line_t *l, const tunnel_payload_plan_t *plan)
-{
-    // The pending packet already owns a publication or Pong wake.
-    discard t;
-    discard l;
-    discard plan;
-}
-
-const tunnel_payload_admission_t streamtopacketsAdmission = {.check = checkPacketCapacity, .park = parkPacket};
 
 static void schedulePublication(streamtopackets_lstate_t *ls)
 {
@@ -157,10 +135,7 @@ static void streamtopacketsContinueInput(void *userdata)
         discard tunnelRunDrain(&ls->read_input.drain, continueFinish, ls);
         return;
     }
-    if (tunnelInputAwaitingResume(t, l, true))
-        tunnelResumeInput(t, l, true);
-    else
-        tunnelWakePayload(t, l, true);
+    tunnelResumeInput(t, l, true);
 }
 
 void streamtopacketsProgress(tunnel_t *t, line_t *l)
@@ -186,6 +161,8 @@ input_result_t streamtopacketsTunnelUpstreamPayload(tunnel_t *t, line_t *l, inpu
     if (! preparePacket(ls, stream))
         return kInputReady;
 
+    // UDP has already transferred the whole record. Keep later submissions
+    // in WW until publication finishes, even when the retry has no input.
     schedulePublication(ls);
-    return stream ? kInputBlocked : kInputReady;
+    return kInputBlocked;
 }

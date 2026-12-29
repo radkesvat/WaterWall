@@ -37,7 +37,7 @@ typedef struct writer_case_s
     size_t        body, pieces, partial, remaining;
     unsigned      data_frames, ends, grants, delivered, canceled, finish_entries, finishes;
     uint8_t       header[HTTP2_FRAME_HDLEN];
-    bool          gate, enabled, closing, refuse, capacity_wait;
+    bool          gate, enabled, closing;
 } writer_case_t;
 
 static writer_case_t writer;
@@ -92,6 +92,13 @@ static void wireGate(bool block)
         tunnelHoldInput(writer.wire, f.line, kWireOutputUpstream);
     else
         tunnelReleaseInput(writer.wire, f.line, kWireOutputUpstream);
+}
+
+static void holdReversal(tunnel_t *wire, line_t *line)
+{
+    twfRequire(wire == writer.wire && line == f.line && lineQueuedPayloadCount(line, kWireOutputUpstream) > 1,
+               "HTTP did not queue the wire reversal behind the credit update");
+    wireGate(true);
 }
 
 static void wireSignal(bool pause)
@@ -337,33 +344,6 @@ static input_result_t inspectWire(tunnel_t *wire, line_t *line, input_t *input)
     return kInputReady;
 }
 
-static tunnel_readiness_t checkWirePiece(tunnel_t *t, line_t *line, const sbuf_t *buf, tunnel_payload_plan_t *plan)
-{
-    discard t;
-    discard line;
-    discard buf;
-    discard plan;
-    if (writer.capacity_wait)
-        return kPayloadBlocked;
-    return writer.refuse ? kPayloadImpossible : kPayloadReady;
-}
-
-static void parkWirePiece(tunnel_t *wire, line_t *line, const tunnel_payload_plan_t *plan)
-{
-    discard plan;
-    twfRequire(wire == writer.wire && line == f.line && writer.capacity_wait && ! writer.gate,
-               "wire gate did not keep its original handoff");
-    writer.gate = true;
-}
-
-static const tunnel_payload_admission_t piece_admission = {.check = checkWirePiece, .park = parkWirePiece};
-
-static void releaseWirePiece(void)
-{
-    writer.gate = writer.capacity_wait = false;
-    tunnelWakePayload(writer.wire, f.line, kWireOutputUpstream);
-}
-
 static void writerCredit(uint32_t stream, uint32_t delta)
 {
     uint8_t update[] = {0,
@@ -393,12 +373,10 @@ static void installWriter(writer_mode_t mode, bool closing)
     f.http->fnPayloadU        = httpclientTunnelUpstreamPayload;
     f.next->fnPayloadU        = inspectWire;
     f.next->fnFinishU         = transportFinish;
-    f.next->payloadAdmissionU = &piece_admission;
 #else
     f.http->fnPayloadD        = httpserverTunnelDownstreamPayload;
     f.prev->fnPayloadD        = inspectWire;
     f.prev->fnFinishD         = transportFinish;
-    f.prev->payloadAdmissionD = &piece_admission;
 #endif
 #ifdef WW_TEST_HTTP_TLS
     if (secure.enabled)
@@ -570,16 +548,29 @@ static void creditWithParkedInput(writer_mode_t mode, bool closing, bool rebound
     if (mode == kHeldWire)
         wireGate(true);
     const bool partial = mode == kPartialWindow || terminal;
-    /* Refuse readiness on the first attempt, after the reversal
-     * has placed the piece in WW but before its transport entry. */
-    writer.capacity_wait = mode == kBlockedReversal;
+    bool       hold_reversal = mode == kBlockedReversal;
 #ifdef WW_TEST_HTTP_TLS
-    /* Park the encrypted handoff at admission. A managed input hold
-     * would stop HTTP before the frame even reaches TLS. */
     secure.armed = secure.enabled && ! secure.park_wire;
-    writer.capacity_wait |= secure.park_wire;
+    hold_reversal |= secure.park_wire;
 #endif
+    /* Hold the wire after HTTP queues its reply to the credit update.
+     * The queued reversal cannot enter the transport before this root returns. */
+    if (hold_reversal)
+        wloopEnterOperation();
     writerCredit(1, partial ? kPartialCredit : kSpareCredit);
+    if (hold_reversal)
+    {
+        /* A pending Finish makes the credit update queue at HTTP too.
+         * Its queued control runs after that update and before the reply. */
+        if (closing)
+        {
+            writer.wire->fnEstD = holdReversal;
+            tunnelDownstreamEst(writer.wire, f.line);
+        }
+        else
+            wireGate(true);
+        wloopLeaveOperation(f.env.loop);
+    }
 #ifdef WW_TEST_HTTP_TLS
     if (secure.enabled)
     {
@@ -591,7 +582,14 @@ static void creditWithParkedInput(writer_mode_t mode, bool closing, bool rebound
                        tunnelReceiverPayloadPending(f.http, f.line, kWireOutputUpstream),
                    "TLS or HTTP released input before the encrypted short write completed");
         if (secure.park_wire)
-            releaseWirePiece();
+        {
+            /* A shaped writer retains its encrypted record until the
+             * wire opens. Direct output hands the record to WW. */
+            twfRequire(tunnelRetryPending(secure.peer.tls, f.line, kWireOutputUpstream) &&
+                           tunnelReceiverPayloadPending(writer.wire, f.line, kWireOutputUpstream) == ! secure.shaped,
+                       "TLS lost the pending writer or held the ciphertext at the wrong hop");
+            wireGate(false);
+        }
         else
         {
             tcp_adapter_t *adapter = lineGetState(f.line, writer.wire);
@@ -612,10 +610,7 @@ static void creditWithParkedInput(writer_mode_t mode, bool closing, bool rebound
                        tunnelReceiverPayloadPending(writer.wire, f.line, kWireOutputUpstream) ==
                            (mode == kBlockedReversal),
                    "held or occupied wire gate changed the input order");
-        if (mode == kBlockedReversal)
-            releaseWirePiece();
-        else
-            wireGate(false);
+        wireGate(false);
     }
     if (mode == kYieldedPause)
     {
@@ -714,8 +709,12 @@ static void directOutputTurns(writer_mode_t mode)
         twfRequire(writer.gate && writer.data_frames == 1 && writer.remaining &&
                        tunnelReceiverPayloadPending(writer.wire, f.line, kWireOutputUpstream),
                    "writer moved to the next span on a temporary zero settlement");
-        writer.refuse = mode == kRefusePiece;
-        wireGate(false);
+        /* Retire the receiver with the remainder still queued. The
+         * failed handoff must abort HTTP before it submits another span. */
+        if (mode == kRefusePiece)
+            tunnelCloseFrom(writer.wire, f.line);
+        else
+            wireGate(false);
     }
     settleWriter();
     if (mode == kRefusePiece)

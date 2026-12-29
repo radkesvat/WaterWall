@@ -374,7 +374,7 @@ void muxProtocolProgress(tunnel_t *t, line_t *line)
         if (ls->parent->parent_state->credit)
             muxCreditChildProgress(ls->parent->parent_state->credit, ls->connection_id);
         else if (tunnelNotified(t, line, ! up, kNotifyTurn))
-            muxReactiveEmptyTurn(ls);
+            muxReactiveFinishTurn(ls);
         else
             muxReactiveWireProgress(ls);
         return;

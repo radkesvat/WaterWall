@@ -12,8 +12,6 @@ static inline void muxserverTestBind(tunnel_t *t)
     if (t->node == NULL)
         t->node = &node;
     muxserver_tstate_t *ts = tunnelGetState(t);
-    if (ts->flow_control != kMuxCredit)
-        t->payloadAdmissionD = &muxReactiveAdmission;
     for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
         muxReactiveWorkerInit(&ts->worker_states[wid].reactive);
     t->onRetryDownstream  = muxReactiveDrain;

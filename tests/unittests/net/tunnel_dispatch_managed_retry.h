@@ -1,8 +1,15 @@
 #pragma once
 
-/* C borrows A's normal line and can own one upstream retry. Block D to
- * stall only its writer, or fill E's queue to stall only its producer.
- * D remains an active first consumer even when E cannot accept input. */
+/* A receiver already on the stack queues its own handoff. This stops C's
+ * writer until the outer operation returns without pausing production. */
+static void queueBusyHandoff(void *context)
+{
+    line_t *line = context;
+    tunnelUpstreamPayload(path[kD], line, payload(line, 'x'));
+    twfRequire(tunnelReceiverPayloadPending(path[kD], line, true) && ! tunnelConsumerPaused(path[kC], line, true),
+               "busy receiver did not queue its handoff independently of pressure");
+}
+
 static void caseRetryConflicts(twf_worker_env_t *env)
 {
     static const struct
@@ -19,7 +26,6 @@ static void caseRetryConflicts(twf_worker_env_t *env)
     };
 
     tunnel_t *owner = path[kC];
-    static twf_payload_gate_t gates[kCount];
     for (unsigned ready = 0; ready < 2; ++ready)
         for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
         {
@@ -29,16 +35,18 @@ static void caseRetryConflicts(twf_worker_env_t *env)
             line_t *line           = managedLine();
             line_t *peer           = createLine(path[kA]);
             tunnelNextUpstreamInit(path[kA], peer);
-            if (! ready)
+            wloopEnterOperation();
+            if (! ready && producer)
             {
-                const unsigned receiver = producer ? kE : kD;
-                twfParkPayload(&gates[receiver], path[receiver], line, true);
-                queueGroup(path[receiver - 1], line, true, producer ? kLinePayloadLimit / 2 : kMiB, 0);
+                // Earlier input at B fills the budget without holding C's consumer.
+                tunnelHoldUpstreamInput(path[kB], line);
+                queueGroup(path[kA], line, true, kLinePayloadLimit / 2, 0);
             }
+            else if (! ready)
+                twfSubmitWhileBusy(NULL, path[kD], line, true, queueBusyHandoff, line);
             twfRequire((producer ? tunnelWriteUpstream : tunnelProduceUpstream)(owner, line) == kTunnelFlowProceed,
                        "the second role must be immediately eligible before the first subscribes");
-            const unsigned refs = twfLineRefCount(line);
-            wloopEnterOperation();
+            const unsigned    refs = twfLineRefCount(line);
             tunnel_progress_t first;
             if (ready)
                 first = (producer ? tunnelYieldProducer : tunnelYieldWriter)(owner, line, true);
@@ -58,8 +66,6 @@ static void caseRetryConflicts(twf_worker_env_t *env)
                            ! managed.producer_stops && ! managed.writer_stops,
                        "a conflicting request ran a retry or changed the companion");
             managedDeath(line);
-            path[kD]->payloadAdmissionU = NULL;
-            path[kE]->payloadAdmissionU = NULL;
             twfRequire(lineCanStartWork(peer, owner) && tunnelWriteUpstream(owner, peer) == kTunnelFlowProceed,
                        "a conflict stopped another line on the same slot");
             closeHere(path[kA], peer);
@@ -168,26 +174,23 @@ static void caseRetryReuse(twf_worker_env_t *env)
     twfSetCase("canceling a parked or ready retry frees the same slot for the other role");
     tunnel_t *owner        = path[kC];
     owner->onRetryUpstream = observeRetry;
-    path[kD]->fnPayloadU   = receiveGroup;
-    static twf_payload_gate_t first, last;
+    path[kB]->fnPayloadU   = receiveGroup;
     for (unsigned producer = 0; producer < 2; ++producer)
         for (unsigned ready = 0; ready < 2; ++ready)
         {
             line_t         *line = managedLine();
             managed_slot_t *slot = lineGetState(line, owner);
             slot->phase          = producer ? kManagedGenerate : kManagedWrite;
-            const size_t first_charge = 64U << 10;
-            twfParkPayload(&first, path[kD], line, true);
-            queueGroup(owner, line, true, first_charge, 0);
             if (producer)
             {
-                // Keep exactly 1 MiB queued over two receivers.
-                // Lower the ceiling so the producer starts at high water.
-                twfParkPayload(&last, path[kE], line, true);
-                queueGroup(path[kD], line, true, kMiB - first_charge, 0);
+                // Queue behind C so the first retry depends only on high water.
+                tunnelHoldUpstreamInput(path[kB], line);
+                queueGroup(path[kA], line, true, kMiB, 0);
                 twfRequire(lineTryRebindBudget(owner, line, true, NULL, 2 * kMiB),
                            "could not set the producer high watermark");
             }
+            else
+                tunnelHoldUpstreamInput(path[kD], line);
             const unsigned refs = twfLineRefCount(line);
             twfRequire(attemptRetry(owner, line, false) == kTunnelFlowWaiting, "the original job did not park");
             requireParkedFlow(env);
@@ -198,7 +201,7 @@ static void caseRetryReuse(twf_worker_env_t *env)
                     twfRequire(lineTryRebindBudget(owner, line, true, NULL, 4 * kMiB),
                                "could not release the producer at low water");
                 else
-                    twfReleasePayload(&first);
+                    tunnelReleaseUpstreamInput(path[kD], line);
             }
             twfRequire(tunnelRetryPending(owner, line, true) && twfLineRefCount(line) == refs,
                        "the original retry disappeared before cancellation");
@@ -209,6 +212,8 @@ static void caseRetryReuse(twf_worker_env_t *env)
                            "cancellation retained the retry or released an unrelated reference");
             }
 
+            if (producer)
+                tunnelHoldUpstreamInput(path[kD], line);
             slot->phase = producer ? kManagedWrite : kManagedGenerate;
             twfRequire(attemptRetry(owner, line, true) == kTunnelFlowWaiting && tunnelRetryPending(owner, line, true) &&
                            twfLineRefCount(line) == refs,
@@ -217,8 +222,8 @@ static void caseRetryReuse(twf_worker_env_t *env)
             if (producer)
             {
                 twfRequire(! events.len && tunnelRetryPending(owner, line, true),
-                           "the replacement writer missed the silent gate");
-                twfReleasePayload(&first);
+                           "the replacement writer missed its consumer hold");
+                tunnelReleaseUpstreamInput(path[kD], line);
                 twfRequireEqualText(events.seq, "w", "the replacement writer inherited a producer wait");
 
                 // A fresh job between the watermarks must not wait for
@@ -228,13 +233,17 @@ static void caseRetryReuse(twf_worker_env_t *env)
                 slot->phase = kManagedGenerate;
                 twfRequire(attemptRetry(owner, line, true) == kTunnelFlowWaiting, "could not yield fresh production");
                 twfRequireEqualText(events.seq, "wp", "the replacement producer inherited the old capacity latch");
-                twfReleasePayload(&last);
+                tunnelReleaseUpstreamInput(path[kB], line);
             }
             else
             {
-                twfRequireEqualText(events.seq, "p", "the replacement producer inherited a writer gate");
                 if (! ready)
-                    twfReleasePayload(&first);
+                {
+                    twfRequire(! events.len && tunnelRetryPending(owner, line, true),
+                               "the replacement producer ignored the consumer hold");
+                    tunnelReleaseUpstreamInput(path[kD], line);
+                }
+                twfRequireEqualText(events.seq, "p", "the replacement producer inherited a writer gate");
             }
             twfRequire(twfLineRefCount(line) == 2 && ! tunnelRetryPending(owner, line, true) &&
                            events.len == (producer ? 2U : 1U),
@@ -243,9 +252,7 @@ static void caseRetryReuse(twf_worker_env_t *env)
             managedDeath(line);
         }
     owner->onRetryUpstream = observeUpstreamWriter;
-    path[kD]->fnPayloadU        = tunnelDefaultUpstreamPayload;
-    path[kD]->payloadAdmissionU = NULL;
-    path[kE]->payloadAdmissionU = NULL;
+    path[kB]->fnPayloadU   = tunnelDefaultUpstreamPayload;
 }
 
 static void caseCanceledDrain(twf_worker_env_t *env)

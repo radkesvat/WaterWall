@@ -17,5 +17,8 @@
 
 - `waterwall.udp_listener_packet_bridge_roundtrip`
 
-This case verifies that `PacketsToStream -> UdpConnector -> UdpListener -> StreamToPackets` preserves packet integrity across
-  a real UDP loopback transport while multiple workers create independent UDP peers against one shared listener socket.
+This single-worker case verifies all eleven request and response packets across
+`PacketsToStream -> UdpConnector -> UdpListener -> StreamToPackets`. A 20 ms
+delay between requests gives the listener time to publish each packet before
+the next arrives. The [bridge fixture](../../unittests/tunnels/packet_bridges/README.md#ipv4-carrier-input)
+checks drops during a burst separately.

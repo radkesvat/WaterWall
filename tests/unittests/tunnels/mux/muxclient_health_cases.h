@@ -117,7 +117,7 @@ static void caseParentFirstProbeWaitsForInterval(void)
     healthTick(f.mux);
     twfRequire(f.trace.next_payload == before_ping && ! state->awaiting_pong &&
                    ! tunnelPayloadPending(parent->l, true) && ! muxOutputCount(&state->output),
-               "a silent gate queued a probe or started a reply deadline");
+               "a held transport queued a probe or started a reply deadline");
     tunnelReleaseUpstreamInput(f.next, parent->l);
     f.next->fnPayloadU = healthTickDuringWrite;
     healthSend(&f, child);
@@ -563,8 +563,10 @@ static void checkIdleParentTimeout(bool at_transport)
     {
         // Let Data leave Mux, then park it at the next hop. The final
         // Close remains queued at Mux behind that accepted handoff.
-        twfParkPayload(&gate, f.next, parent_l, true);
+        wloopEnterOperation();
         healthSend(&f, child);
+        twfParkPayload(&gate, f.next, parent_l, true);
+        wloopLeaveOperation(f.env.loop);
     }
     else
         tunnelHoldPressure(f.next, parent_l, true);

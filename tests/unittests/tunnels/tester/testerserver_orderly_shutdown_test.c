@@ -584,13 +584,20 @@ static void caseDefaultStreamResponseTurns(bool blocked, bool abort_line)
 {
     twfSetCase("TesterServer yields between ordinary response buffers even without pressure");
     testerserver_borrowed_fixture_t f;
-    borrowedFixtureSetup(&f, "{\"chunk-count\":2}");
+    tunnel_t                       *relay = tunnelCreate(NULL, 0, 0);
+    twfRequire(relay != NULL, "could not create response relay");
+    borrowedFixtureSetupPath(&f, "{\"chunk-count\":2}", relay);
     tunnelNextUpstreamInit(f.owner, f.line);
     submitRequestChunk(f.owner, f.tester, f.line, 0);
     submitRequestChunk(f.owner, f.tester, f.line, 1);
     twf_payload_gate_t gate = {0};
     if (blocked)
+    {
+        // A protocol waiting for control traffic keeps its producer
+        // running while ordinary output queues at the next receiver.
+        tunnelRequireControlInput(relay, f.line, false, true);
         twfParkPayload(&gate, f.owner, f.line, false);
+    }
     testerserver_lstate_t *ls = lineGetState(f.line, f.tester);
     for (unsigned i = 1; i <= 2; ++i)
     {
@@ -612,6 +619,7 @@ static void caseDefaultStreamResponseTurns(bool blocked, bool abort_line)
             twfRequire(! lineIsAlive(f.line) && ! f.trace.prev_finish, "Abort left the line alive or emitted Finish");
             twfRequireLineStateZeroed(f.line, f.tester, "Abort retained TesterServer sender state");
             borrowedFixtureTeardown(&f);
+            tunnelDestroy(relay);
             return;
         }
         twfReleasePayload(&gate);
@@ -620,6 +628,7 @@ static void caseDefaultStreamResponseTurns(bool blocked, bool abort_line)
     tunnelCloseFrom(f.owner, f.line);
     tosRequireNoProcessApiCall();
     borrowedFixtureTeardown(&f);
+    tunnelDestroy(relay);
 }
 
 static void caseBorrowedFinishOnFinalResponse(void)

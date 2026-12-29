@@ -162,7 +162,7 @@ static void submitInput(sbuf_t *b)
         drainOutput();
 }
 
-static void request(uint32_t id)
+static sbuf_t *pingRequest(uint32_t id)
 {
     sbuf_t *b = bufferpoolGetBestFit(env.pool, 77, 64);
     sbufSetLength(b, 77);
@@ -171,7 +171,12 @@ static void request(uint32_t id)
     memoryCopy(sbufGetMutablePtr(b), &body, 4);
     sbufGetMutablePtr(b)[68] = kAuthenticationServerRequestTypePing;
     memoryCopy(sbufGetMutablePtr(b) + 69, &correlation, 4);
-    submitInput(b);
+    return b;
+}
+
+static void request(uint32_t id)
+{
+    submitInput(pingRequest(id));
 }
 
 static void ready(tunnel_t *t, line_t *l)
@@ -648,10 +653,15 @@ static void testBlockedOutput(void)
 {
     authenticationserver_lstate_t *ls = setup();
     twf_payload_gate_t             gate = {0};
+    // Let the first request queue its reply before the transport pauses.
+    // A hold before submission would keep both replies in the server FIFO.
+    wloopEnterOperation();
+    tunnelNextUpstreamPayload(owner, line, pingRequest(1));
     twfParkPayload(&gate, owner, line, false);
-    request(1);
+    wloopLeaveOperation(env.loop);
     request(2);
-    twfRequire(! callbacks && ls->active_response_cost.budget == &ls->response_budget &&
+    twfRequire(! callbacks && tunnelReceiverPayloadPending(owner, line, false) &&
+                   ls->active_response_cost.budget == &ls->response_budget &&
                    bufferqueueGetEntryCount(&ls->response_queue) == 1 &&
                    tunnelNotifyPending(server, line, false, kNotifyDelivery) && ! wloopDeferPending(&ls->response_wake),
                "blocked reply lost its reservation or polled");

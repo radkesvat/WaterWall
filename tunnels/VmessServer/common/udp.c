@@ -48,55 +48,23 @@ void vmessserverBackendChanged(vmessserver_lstate_t *remote)
     vmessserverUpdateUdpSourcePause(t, client_l);
 }
 
-void vmessserverHoldPacketWriter(vmessserver_lstate_t *backend)
-{
-    tunnel_t *t    = backend->tunnel;
-    line_t   *line = backend->line;
-    tunnelHoldDownstreamInput(t, line);
-}
-
-/* Other destinations learn of high water only when they have a reply.
- * WW retains the original datagram until the shared FIFO can take it. */
-static tunnel_readiness_t checkReply(tunnel_t *t, line_t *line, const sbuf_t *buf, tunnel_payload_plan_t *plan)
-{
-    discard buf;
-    discard plan;
-
-    const vmessserver_lstate_t *backend = lineGetState(line, t);
-    if (backend->line_kind == kVmessServerLineKindUdpRemote && backend->client_line)
-    {
-        const vmessserver_lstate_t *client = lineGetState(backend->client_line, t);
-        if (client->replies_throttled && tunnelOutputOpen(t, backend->client_line, false))
-            return kPayloadBlocked;
-    }
-    return kPayloadReady;
-}
-
-static void parkReply(tunnel_t *t, line_t *line, const tunnel_payload_plan_t *plan)
-{
-    discard plan;
-    vmessserverHoldPacketWriter(lineGetState(line, t));
-}
-
-const tunnel_payload_admission_t vmessserverResponseAdmission = {.check = checkReply, .park = parkReply};
-
-/* The wire's writable turn protects the table. Open the input even for
- * a sealed producer, whose last accepted reply still precedes Finish. */
-void vmessserverReleasePacketWriters(vmessserver_lstate_t *client)
+/* All packetaddr destinations share one reply queue. Hold even idle
+ * destinations before another backend can run. Reopen a sealed producer's
+ * input too, so its last accepted reply still precedes Finish. */
+void vmessserverSetPacketWritersPaused(vmessserver_lstate_t *client, bool paused)
 {
     tunnel_t                   *t  = client->tunnel;
     const vmessserver_tstate_t *ts = tunnelGetState(t);
-    client->replies_throttled      = false;
+    client->replies_throttled      = paused;
     for (size_t i = 0; i < ts->packetaddr_max_destinations; ++i)
     {
         line_t *line = client->udp_destinations[i];
         if (! line || ! lineCanStartWork(line, t))
             continue;
-        if (tunnelInputHeld(t, line, false))
-        {
+        if (paused)
+            tunnelHoldDownstreamInput(t, line);
+        else
             tunnelReleaseDownstreamInput(t, line);
-            tunnelWakePayload(t, line, false);
-        }
     }
 }
 

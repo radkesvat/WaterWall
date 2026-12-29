@@ -28,8 +28,8 @@ WW_MUST_USE tunnel_progress_t tunnelWriteDrain(tunnel_t *self, line_t *line, boo
 WW_MUST_USE tunnel_progress_t tunnelCheckListenerRead(tunnel_t *self, line_t *line);
 
 /* ConsumerPaused excludes this slot's hold. Held tests the explicit or callback
- * gate. AwaitingResume tests only the callback's outstanding operation. Gated also includes startup replay and
- * admission capacity. No snapshot grants permission to produce. */
+ * gate. AwaitingResume tests only the callback's outstanding operation. Gated also includes startup replay.
+ * No snapshot grants permission to produce. */
 bool tunnelConsumerPaused(tunnel_t *self, line_t *line, bool upstream);
 bool tunnelInputHeld(tunnel_t *self, line_t *line, bool upstream);
 bool tunnelInputAwaitingResume(tunnel_t *self, line_t *line, bool upstream);

@@ -1,137 +1,62 @@
 #include "MuxCommon/mux_line.h"
 
-#include "MuxCommon/reactive/encode.h"
 #include "loggers/network_logger.h"
 
-/* There is at most one capacity waiter per child. A selected delivery
- * retains its place until entry, cancellation or failure, even if a
- * required control uses its space while the worker is yielding. */
+/* WW keeps the Data item on the child line. The parent orders writers,
+ * including an unopened child's empty Open/Close pair, without owning bytes. */
 struct mux_writer_wait_s
 {
-    mux_writer_wait_t     *prev, *next;
-    mux_line_t            *child;
-    tunnel_payload_plan_t  plan;
-    bool                   empty;
-    bool                   selected;
+    mux_writer_wait_t *prev, *next;
+    mux_line_t        *child;
+    bool               open_close;
 };
 
-static tunnel_readiness_t capacity(const mux_line_t *parent, const tunnel_payload_plan_t *plan)
+static bool dataPaused(const mux_line_t *child)
 {
-    const mux_parent_state_t *state = parent->parent_state;
-    const size_t              used  = muxOutputCharge(&state->output);
-    if (used <= state->limits->parent_write_limit && plan->charge <= state->limits->parent_write_limit - used)
-        return kPayloadReady;
-    // A receiver waiting for the rest of a header cannot release storage
-    // until another frame arrives. Park only if earlier work can drain.
-    return lineDrainableCost(parent->l, state->output.upstream).charge ? kPayloadBlocked : kPayloadImpossible;
+    return child->parent->parent_state->output.sources_throttled || child->child_flow.peer_flow_paused ||
+           child->child_flow.parent_write_paused;
 }
 
-static bool measure(const mux_line_t *parent, const mux_encoding_t *geometry, tunnel_payload_plan_t *plan)
+static mux_line_t *firstEligible(const mux_line_t *parent)
 {
-    const size_t record = tunnelQueuedEventSize();
-    plan->charge        = geometry->charge;
-    plan->slots         = geometry->slots;
-    if (! muxOutputFits(0, plan->charge, plan->slots, record, parent->parent_state->limits->parent_write_limit))
+    for (mux_writer_wait_t *wait = parent->parent_state->writer_head; wait; wait = wait->next)
     {
-        plan->reason = kMuxEncodeLimit;
-        return false;
-    }
-    plan->charge += plan->slots * record;
-    return true;
-}
-
-static mux_writer_wait_t *firstEligible(const mux_line_t *parent)
-{
-    const mux_parent_state_t *state = parent->parent_state;
-    for (mux_writer_wait_t *wait = state->writer_head; wait; wait = wait->next)
-    {
-        const mux_line_t *child = wait->child;
-        if (wait->empty)
-        {
-            if (tunnelFinishIsDeferred(child->t, child->l))
-                return wait;
-            continue;
-        }
-        if (! state->output.sources_throttled && ! child->child_flow.peer_flow_paused &&
-            ! child->child_flow.parent_write_paused && lineCanStartWork(child->l, child->t))
-            return wait;
+        mux_line_t *child = wait->child;
+        if ((wait->open_close || ! dataPaused(child)) &&
+            (lineCanStartWork(child->l, child->t) || tunnelFinishIsDeferred(child->t, child->l)))
+            return child;
     }
     return NULL;
 }
 
-static tunnel_readiness_t check(tunnel_t *t, line_t *line, const sbuf_t *buf, tunnel_payload_plan_t *plan)
-{
-    const mux_line_t *child  = lineGetState(line, t);
-    if (! child->is_child)
-    {
-        // This is the encoded head on the carrier. Leave it in WW until
-        // the next hop is writable, even if it paused on the previous frame.
-        const bool                up    = muxToCarrierUpstream(child);
-        const mux_parent_state_t *state = child->parent_state;
-        // A writable low-water crossing belongs to the oldest held
-        // producer before the next frame leaves the carrier.
-        if (state->local_holds.head && muxOutputBacklog(&state->output) <= state->limits->parent_write_resume_threshold)
-            return kPayloadBlocked;
-        return tunnelConsumerPaused(t, line, up) || tunnelNeighborPayloadBlocked(t, line, up) ? kPayloadBlocked
-                                                                                              : kPayloadReady;
-    }
-    const mux_line_t *parent = child->parent;
-    if (! parent || child->close_state != kMuxChildCloseOpen)
-        return kPayloadImpossible;
-    // The readiness probe cannot initiate carrier teardown. The park
-    // hook checks again with muxParentActive after WW owns the event.
-    if (! lineCanStartWork(parent->l, t) || parent->parent_finishing || parent->parent_state->deferred->quiesced ||
-        ! tunnelOutputOpen(t, parent->l, muxToCarrierUpstream(parent)))
-        return kPayloadBlocked; // Parent teardown discards obsolete reverse input.
-
-    const mux_parent_state_t *state = parent->parent_state;
-    // A sibling or control can close the shared gate while this
-    // producer is idle. Stop it before committing its next delivery.
-    if (state->output.sources_throttled || child->child_flow.peer_flow_paused || child->child_flow.parent_write_paused)
-        return kPayloadBlocked;
-    mux_encoding_t geometry;
-    plan->reason = muxMeasureEncoding(lineGetBufferPool(line), buf, ! child->open_frame_submitted, &geometry);
-    if (plan->reason != kMuxEncodeSuccess)
-        return kPayloadImpossible;
-    if (! measure(parent, &geometry, plan))
-        return kPayloadImpossible;
-    const mux_writer_wait_t *first = firstEligible(parent);
-    if (first && first->child != child)
-        return kPayloadBlocked;
-    const tunnel_readiness_t ready = capacity(parent, plan);
-    if (ready == kPayloadImpossible)
-        plan->reason = kMuxEncodeLimit;
-    return ready;
-}
-
+/* Wake only on changes to output, pressure or membership. WW coalesces
+ * requests. Keep the FIFO position until the complete batch can enter. */
 void muxReactiveWakeWriter(mux_line_t *parent)
 {
     if (! muxParentActive(parent->t, parent->l))
         return;
-    mux_writer_wait_t *wait = firstEligible(parent);
-    if (! wait || wait->selected || capacity(parent, &wait->plan) == kPayloadBlocked)
+    mux_line_t *child = firstEligible(parent);
+    if (! child)
         return;
-    wait->selected    = true;
-    mux_line_t *child = wait->child;
-    if (wait->empty)
-    {
-        if (! tunnelRequestTurn(child->t, child->l, muxToCarrierUpstream(parent), true))
-            tunnelFailLine(child->t, child->l);
-        return;
-    }
-    tunnelWakePayload(child->t, child->l, muxToCarrierUpstream(parent));
+
+    const bool up = muxToCarrierUpstream(parent);
+    if (! tunnelFinishIsDeferred(child->t, child->l))
+        tunnelResumeInput(child->t, child->l, up);
+    else if (! tunnelRequestTurn(child->t, child->l, up, true))
+        tunnelFailLine(child->t, child->l);
 }
 
-static void queueWriter(mux_line_t *child, const tunnel_payload_plan_t *plan, bool empty)
+static input_result_t waitForSpace(mux_line_t *child, bool open_close)
 {
     mux_parent_state_t *state = child->parent->parent_state;
-    mux_writer_wait_t  *wait  = child->writer;
-    if (! wait)
+    if (! open_close && state->output.sources_throttled)
+        muxHoldAdd(&state->local_holds, &child->child_flow);
+    if (! child->writer)
     {
-        wait        = memoryAllocateZero(sizeof(*wait));
-        wait->child = child;
-        wait->empty = empty;
-        wait->prev  = state->writer_tail;
+        mux_writer_wait_t *wait = memoryAllocateZero(sizeof(*wait));
+        wait->child             = child;
+        wait->open_close        = open_close;
+        wait->prev              = state->writer_tail;
         if (wait->prev)
             wait->prev->next = wait;
         else
@@ -139,9 +64,8 @@ static void queueWriter(mux_line_t *child, const tunnel_payload_plan_t *plan, bo
         state->writer_tail = wait;
         child->writer      = wait;
     }
-    assert(wait->empty == empty);
-    wait->plan     = *plan;
-    wait->selected = false;
+    assert(child->writer->open_close == open_close);
+    return kInputBlocked;
 }
 
 void muxReactiveForgetWriter(mux_line_t *child)
@@ -158,10 +82,8 @@ void muxReactiveForgetWriter(mux_line_t *child)
         wait->next->prev = wait->prev;
     else
         state->writer_tail = wait->prev;
-    if (wait->empty)
-        tunnelCancelNotify(child->t, child->l, muxToCarrierUpstream(child->parent), kNotifyTurn);
-    child->child_flow.capacity_paused = false;
-    child->writer                     = NULL;
+    tunnelCancelNotify(child->t, child->l, muxToCarrierUpstream(child->parent), kNotifyTurn);
+    child->writer = NULL;
     memoryFree(wait);
 }
 
@@ -174,168 +96,128 @@ void muxReactivePeerPressure(mux_line_t *child, bool paused)
 void muxReactiveSyncSource(mux_line_t *child)
 {
     mux_line_t *parent = child->parent;
-    if (! parent || child->close_state != kMuxChildCloseOpen || ! lineCanStartWork(child->l, child->t) ||
-        ! muxParentActive(child->t, parent->l))
+    if (! parent || child->close_state != kMuxChildCloseOpen || ! muxParentActive(child->t, parent->l))
         return;
 
-    const bool        upstream = muxToCarrierUpstream(parent);
-    mux_child_flow_t *flow     = &child->child_flow;
-    // Another writer may already have filled the carrier.
+    // A deferred child still owns a writer, but its source has left.
     if (parent->parent_state->output.sources_throttled)
-        muxHoldAdd(&parent->parent_state->local_holds, flow);
+        muxHoldAdd(&parent->parent_state->local_holds, &child->child_flow);
     muxReactiveWakeWriter(parent);
-    // Capacity already gates its own handoff. Only a peer or high-water
-    // hold should also stop input at this slot.
-    if (flow->peer_flow_paused || flow->parent_write_paused)
+    if (! lineCanStartWork(child->l, child->t))
+        return;
+    // The Payload result independently holds any pending Data item.
+    const bool upstream = muxToCarrierUpstream(parent);
+    if (dataPaused(child))
         tunnelHoldInput(child->t, child->l, upstream);
-    else if (flow->capacity_paused)
-        tunnelHoldPressure(child->t, child->l, upstream);
     else
         tunnelReleaseInput(child->t, child->l, upstream);
 }
 
-static void park(tunnel_t *t, line_t *line, const tunnel_payload_plan_t *plan)
+static input_result_t failWrite(mux_line_t *child, mux_encode_result_t reason, size_t charge)
 {
-    mux_line_t *child  = lineGetState(line, t);
-    if (! child->is_child)
+    // An unrepresentable payload or a failure before Open affects only
+    // the child. An established batch that can never fit loses its carrier.
+    if (child->open_frame_submitted && reason == kMuxEncodeLimit)
     {
-        const bool up = muxToCarrierUpstream(child);
-        if (tunnelWrite(t, line, up) == kTunnelFlowProceed)
-        {
-            const bool waiting = tunnelRequestTurn(t, line, up, false);
-            discard    waiting;
-        }
-        return;
-    }
-    mux_line_t *parent = child->parent;
-    if (! parent || ! muxParentActive(t, parent->l))
-        return;
-    // The local hold FIFO wakes new arrivals at low water. A previously
-    // selected capacity waiter keeps its place and its measured batch.
-    if (parent->parent_state->output.sources_throttled)
-    {
-        if (child->writer)
-            child->writer->selected = false;
-        muxReactiveSyncSource(child);
-        return;
-    }
-    queueWriter(child, plan, false);
-    child->child_flow.capacity_paused = true;
-    muxReactiveSyncSource(child);
-}
-
-static void cancel(tunnel_t *t, line_t *line)
-{
-    mux_line_t *child = lineGetState(line, t);
-    if (! child->writer)
-        return;
-    assert(! child->writer->empty);
-    muxReactiveForgetWriter(child);
-    muxReactiveWakeWriter(child->parent);
-    if (child->binding)
-        muxReactiveSyncSource(child);
-}
-
-static void impossible(tunnel_t *t, line_t *line, const tunnel_payload_plan_t *plan)
-{
-    mux_line_t *child  = lineGetState(line, t);
-    mux_line_t *parent = child->parent;
-    muxReactiveForgetWriter(child);
-    if (! parent)
-        return;
-    if (child->open_frame_submitted && plan->reason == kMuxEncodeLimit)
-    {
-        // The established batch cannot fit and no earlier output can
-        // release space. Close admission before grant settlement can run.
+        mux_line_t *parent       = child->parent;
         parent->parent_finishing = true;
         LOGW("Mux: complete encoded batch exceeds parent write limit (cid=%u charge=%zu limit=%u)",
              child->connection_id,
-             plan->charge,
+             charge,
              parent->parent_state->limits->parent_write_limit);
-        tunnelFailLine(t, parent->l);
-        return;
+        tunnelFailLine(child->t, parent->l);
     }
-    muxReactiveWakeWriter(parent);
+    tunnelFailLine(child->t, child->l);
+    return kInputReady;
 }
 
-const tunnel_payload_admission_t muxReactiveAdmission = {
-    .check      = check,
-    .park       = park,
-    .cancel     = cancel,
-    .impossible = impossible,
-};
-
-static bool sendPair(mux_line_t *child)
+/* Check the current item before taking it. A control can consume room
+ * after a wake, and WW can compact the buffer while holding it. */
+input_result_t muxReactiveWrite(mux_line_t *child, input_t *input)
 {
-    child->close_state = kMuxChildCloseLocalPending;
-    if (! muxReactiveSendClose(child->t, child->parent->l, child->connection_id, false))
-    {
-        tunnelFailLine(child->t, child->l);
-        return false;
-    }
-    return true;
-}
+    mux_line_t *parent = child->parent;
+    // A zero-length item still owes Data. Only a child with no item
+    // at Finish can use the combined Open/Close control.
+    const bool open_close = ! inputHasItem(input);
+    const bool open       = ! child->open_frame_submitted;
+    assert(! open_close || (open && tunnelFinishIsDeferred(child->t, child->l)));
+    if (! open_close && dataPaused(child))
+        return waitForSpace(child, false);
 
-void muxReactiveEmptyTurn(mux_line_t *child)
-{
-    mux_writer_wait_t *wait = child->writer;
-    assert(wait && wait->empty);
-    mux_line_t        *parent = child->parent;
-    if (! muxParentActive(child->t, parent->l))
+    buffer_pool_t            *pool = lineGetBufferPool(child->l);
+    mux_encoding_t            geometry;
+    const mux_encode_result_t result =
+        open_close ? muxMeasureEncoding(pool, NULL, true, &geometry) : muxMeasureInput(pool, input, open, &geometry);
+    if (result != kMuxEncodeSuccess)
+        return failWrite(child, result, 0);
+
+    const mux_parent_state_t *state  = parent->parent_state;
+    const size_t              limit  = state->limits->parent_write_limit;
+    const size_t              record = tunnelQueuedEventSize();
+    if (! muxOutputFits(0, geometry.charge, geometry.slots, record, limit))
+        return failWrite(child, kMuxEncodeLimit, geometry.charge);
+
+    mux_line_t *first = firstEligible(parent);
+    if (first && first != child)
+        return waitForSpace(child, open_close);
+
+    const size_t charge = geometry.charge + geometry.slots * record;
+    if (muxOutputCharge(&state->output) > limit - charge)
     {
-        tunnelFailLine(child->t, child->l);
-        return;
+        // A partial header alone cannot drain until we supply another frame.
+        if (lineDrainableCost(parent->l, state->output.upstream).charge)
+            return waitForSpace(child, open_close);
+        return failWrite(child, kMuxEncodeLimit, charge);
     }
-    const tunnel_readiness_t ready = capacity(parent, &wait->plan);
-    if (firstEligible(parent) != wait || ready == kPayloadBlocked)
-    {
-        wait->selected = false;
-        return;
-    }
+
     muxReactiveForgetWriter(child);
-    if (ready == kPayloadImpossible)
+    if (open_close)
     {
-        muxReactiveWakeWriter(parent);
-        tunnelFailLine(child->t, child->l);
+        child->close_state = kMuxChildCloseLocalPending;
+        if (! muxReactiveSendClose(child->t, parent->l, child->connection_id, false))
+            tunnelFailLine(child->t, child->l);
+    }
+    else
+    {
+        if (child->role->activity && inputLength(input))
+            child->role->activity(child->t, child->l);
+        muxReactiveSend(child, inputTake(input), &geometry);
+    }
+    return kInputReady;
+}
+
+void muxReactiveFinishTurn(mux_line_t *child)
+{
+    tunnel_t *t    = child->t;
+    line_t   *line = child->l;
+    assert(tunnelFinishIsDeferred(t, line));
+    mux_line_t *parent = child->parent;
+    input_t    *input  = tunnelInput(t, line, muxToCarrierUpstream(parent));
+    if (! muxParentActive(t, parent->l))
+    {
+        // EOF can seal the carrier before its last read reaches Mux.
+        // Leave Data to parent cleanup. Shutdown and an unsent empty
+        // Open/Close pair have no remaining delivery to wait for.
+        if (parent->parent_state->deferred->quiesced || ! inputHasItem(input))
+            tunnelFailLine(t, line);
         return;
     }
-    if (sendPair(child))
-        tunnelCompleteFinish(child->t, child->l);
+    if (muxReactiveWrite(child, input) == kInputReady)
+        tunnelCompleteFinish(t, line);
 }
 
 void muxReactiveFinishChild(mux_line_t *child)
 {
-    mux_line_t *parent = child->parent;
-    if (! parent || child->open_frame_submitted || child->close_state != kMuxChildCloseOpen)
+    if (! child->parent || child->close_state != kMuxChildCloseOpen)
         return;
-    mux_encoding_t geometry;
-    if (! muxParentActive(child->t, parent->l) ||
-        muxMeasureEncoding(lineGetBufferPool(child->l), NULL, true, &geometry) != kMuxEncodeSuccess)
-    {
-        tunnelFailLine(child->t, child->l);
-        return;
-    }
-    tunnel_payload_plan_t plan = {0};
-    if (! measure(parent, &geometry, &plan))
-    {
-        tunnelFailLine(child->t, child->l);
-        return;
-    }
-    if (! firstEligible(parent))
-    {
-        const tunnel_readiness_t ready = capacity(parent, &plan);
-        if (ready == kPayloadImpossible)
-        {
-            tunnelFailLine(child->t, child->l);
-            return;
-        }
-        if (ready == kPayloadReady)
-        {
-            discard sendPair(child);
-            return;
-        }
-    }
+    const bool data = tunnelInputHasItem(child->t, child->l, muxToCarrierUpstream(child->parent));
+    if (! data && child->open_frame_submitted)
+        return; // Cleanup submits the established CID's Close.
+
+    // Finish revokes ordinary resumes. Keep the writer's place, release
+    // any Pause for the departed reader, then try the final Data or pair.
     tunnelDeferFinish(child->t, child->l);
-    queueWriter(child, &plan, true);
-    muxReactiveWakeWriter(parent);
+    if (data)
+        muxReactiveWireProgress(child);
+    muxReactiveFinishTurn(child);
 }

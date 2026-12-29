@@ -226,16 +226,21 @@ static void completeServiceWrite(void *userdata)
     tunnelCompleteFinish(active->service, userdata);
 }
 
+static input_result_t parkServiceWrite(tunnel_t *service, line_t *line, input_t *input)
+{
+    service->fnPayloadU = servicePayload;
+    return twfParkCurrentWrite(&active->write_gate, service, line, true, input);
+}
+
 static void caseParkedService(void)
 {
     static fixture_t fixture;
     openPair(&fixture, "{}");
-    twfParkPayload(&fixture.write_gate, fixture.service, fixture.service_line, true);
+    fixture.service->fnPayloadU = parkServiceWrite;
     sendBytes(0, kChunk);
     twfRequire(pumpUntilWithin(serviceParked, 3000), "the service did not park a stream handoff");
     sendBytes(0, kChunk);
-    tunnelHoldPressure(fixture.service, fixture.service_line, true);
-    tunnelReleaseUpstreamInput(fixture.service, fixture.service_line);
+    twfReholdBeforeReplay(&fixture.write_gate);
     twfRequire(fixture.wire_pauses[1] == 1 && fixture.wire_resumes[1] == 0 && fixture.received[0] == 0,
                "service Resume reopened carrier reads before delivery");
     twfReleasePayload(&fixture.write_gate);
@@ -251,15 +256,14 @@ static void caseParkedService(void)
         openPair(&fixture, kDefaultSettings);
         line_t        *line  = fixture.service_line;
         tunnel_drain_t write = {0};
-        twfParkPayload(&fixture.write_gate, fixture.service, line, true);
+        fixture.service->fnPayloadU = parkServiceWrite;
         twfRequire(tunnelRetainDrain(fixture.service, line, &write), "could not retain service write");
         sendBytes(0, 47);
         twfRequire(pumpUntilWithin(serviceParked, 3000), "the service did not park a reply");
         fixture.hold_wire = true;
-        tunnelHoldPressure(fixture.service, line, true);
         if (resumed)
         {
-            tunnelReleaseUpstreamInput(fixture.service, line);
+            twfReholdBeforeReplay(&fixture.write_gate);
             sendBytes(1, 37); // The adapter write alone delays Finish.
         }
         else
@@ -319,14 +323,13 @@ static void caseTerminalHandoff(void)
     {
         const bool cancel = action == kCancel;
         openPair(&fixture, "{}");
-        twfParkPayload(&fixture.write_gate, fixture.service, fixture.service_line, true);
+        fixture.service->fnPayloadU = parkServiceWrite;
         sendBytes(0, action == kAbortCarrier ? 251 : kChunk);
         twfRequire(pumpUntilWithin(serviceParked, 3000), "the service did not park a terminal handoff");
         if (action == kAbortCarrier)
         {
-            /* The entire small message is already in WW. A later Pause
-             * and carrier Abort must preserve this queued delivery. */
-            tunnelHoldPressure(fixture.service, fixture.service_line, true);
+            /* The entire small message is already in WW. Carrier
+             * Abort must preserve this queued delivery. */
             twfRequire(fixture.wire_read_paused[1], "the service did not pause carrier reads");
             tunnelFailLine(fixture.wire, fixture.carrier);
         }
@@ -364,8 +367,7 @@ static void caseParkedCarrier(void)
         twfParkPayload(&fixture.write_gate, fixture.wire, fixture.transport, true);
         sendBytes(0, kChunk);
         twfRequire(pumpUntilWithin(wireParked, 3000), "the carrier did not park a datagram");
-        tunnelHoldPressure(fixture.wire, fixture.transport, true);
-        tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
+        twfReholdBeforeReplay(&fixture.write_gate);
         twfRequire(fixture.app_pauses == 1 && fixture.app_resumes == 0 && fixture.received[0] == 0,
                    "carrier Resume overtook a parked datagram");
         if (finish)

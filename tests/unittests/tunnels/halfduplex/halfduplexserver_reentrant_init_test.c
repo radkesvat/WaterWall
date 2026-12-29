@@ -14,13 +14,13 @@
  * The barrier race case uses bare records only for the isolated map transaction.
  */
 #include "HalfDuplexServer/structure.h"
-#include "fixtures/payload_gate.h"
 #include "tunnel_flow_advanced.h"
 
 #include "fixtures/controlled_clock.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/halfduplex_splice_fixture.h"
 #include "tunnel_dispatch.h"
+#include "wloop_internal.h"
 
 static bool fail_queue;
 bool        __real_bufferqueueTryPushBack(buffer_queue_t *queue, sbuf_t **buf);
@@ -1471,15 +1471,23 @@ static void caseTailPressure(void)
     protocolFixtureTeardown(&f);
 }
 
+static input_result_t holdServiceWrite(tunnel_t *t, line_t *line, input_t *input)
+{
+    // Queue the actual service write behind this receiver's active turn.
+    tunnelUpstreamPayload(t, line, inputTake(input));
+    tunnelHoldUpstreamInput(t, line);
+    return kInputReady;
+}
+
 static void caseParkedService(void)
 {
     twfSetCase("HalfDuplexServer waits for a parked service delivery without polling");
     halfduplexserver_protocol_fixture_t f;
     orderSetup(&f, 0, 0, 0);
     submitPair(&f, false, false, false);
-    twf_payload_gate_t gate = {0};
-    twfParkPayload(&gate, f.next, f.main_line, true);
+    f.next->fnPayloadU = holdServiceWrite;
     protocolDispatchServiceAndTransport(&f);
+    f.next->fnPayloadU                 = orderPayload;
     halfduplexserver_lstate_t *service = lineGetState(f.main_line, f.halfduplex);
     twfRequire(tunnelPayloadPending(f.main_line, true) && ! service->initial_bytes &&
                    tunnelNotifyPending(f.halfduplex, f.main_line, true, kNotifyDelivery) &&
@@ -1487,12 +1495,12 @@ static void caseParkedService(void)
                    orderHeld() && ! f.forwarded_length &&
                    tunnelInputBytes(protocolIngress(&f, order.upload), order.upload, true) == 3,
                "parked service handoff advanced replay or released the upload");
-    tunnelHoldPressure(f.next, f.main_line, true);
+    wloopEnterOperation();
     tunnelReleaseInput(f.next, f.main_line, true);
     twfRequire(tunnelInputHeld(protocolIngress(&f, order.upload), order.upload, true) && orderHeld() &&
                    ! f.forwarded_length,
                "service release reopened the upload before its parked write settled");
-    twfReleasePayload(&gate);
+    wloopLeaveOperation(f.env.loop);
     protocolDispatchPendingTransport(&f);
     twfRequire(! orderHeld() && f.forwarded_length == 6 && memoryEqual(f.forwarded_payload, "OLDNEW", 6),
                "unblocked service did not continue startup");

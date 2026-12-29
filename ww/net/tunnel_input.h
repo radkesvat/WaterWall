@@ -26,6 +26,7 @@ void                inputDrop(input_t *input);
 /* Current item only. Time and boundaries survive a partial consume.
  * Buffer charges exclude WW's segment or delivery record. */
 size_t   inputLength(const input_t *input);
+size_t   inputHeadroom(const input_t *input);
 size_t   inputCharge(const input_t *input);
 size_t   inputAllocationCharge(const input_t *input);
 uint64_t inputTimeUS(const input_t *input);

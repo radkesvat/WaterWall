@@ -932,6 +932,12 @@ static void controllerSealedReply(tunnel_t *auth, void (*advance)(unsigned), boo
     authTestControllerDestroy(t);
 }
 
+static void queueSharedGrant(void *context)
+{
+    const usercontroller_direction_t *direction = context;
+    controllerSend(direction->tunnel, direction->line, 4, 'x', direction->upstream);
+}
+
 static void controllerCancelSharedGrant(tunnel_t *auth, bool upstream)
 {
     controllerTraceReset();
@@ -942,8 +948,9 @@ static void controllerCancelSharedGrant(tunnel_t *auth, bool upstream)
     const user_handle_t              user = {.generation = authenticationclientUsersGeneration(auth), .user_id = 42};
     const user_bandwidth_direction_t flow = upstream ? kUserBandwidthUpload : kUserBandwidthDownload;
     twf_payload_gate_t               gate = {0};
-    twfParkPayload(&gate, upstream ? t->next : t->prev, first, upstream);
-    controllerSend(t, first, 4, 'x', upstream);
+    usercontroller_lstate_t         *ls   = usercontrollerGetLineState(t, first);
+    twfSubmitWhileBusy(
+        &gate, upstream ? t->next : t->prev, first, upstream, queueSharedGrant, &ls->directions[! upstream]);
     controllerSend(t, second, 6, 'y', upstream);
     controllerSend(t, first, 10, 'r', ! upstream);
     user_stat_t stats = controllerStats(auth);
@@ -968,6 +975,42 @@ static void controllerCancelSharedGrant(tunnel_t *auth, bool upstream)
     twfReleaseObservedLine(first);
     controllerClose(t, second);
     authTestControllerCheckReleased(auth);
+    authTestControllerDestroy(t);
+}
+
+static input_result_t holdChargedInput(tunnel_t *receiver, line_t *line, input_t *input)
+{
+    if (! inputIsRetry(input))
+        return kInputBlocked; // The fixture supplies the independent resume or cancels the line.
+    consumeBuffer(receiver, line, inputTake(input));
+    return kInputReady;
+}
+
+static void controllerChargedEntry(tunnel_t *auth, bool cancel)
+{
+    controllerTraceReset();
+    controllerPolicy(auth, 0, 0, 32);
+    tunnel_t *t         = authTestControllerCreate(auth);
+    t->next->fnPayloadU = holdChargedInput;
+    line_t *line        = authTestControllerOpen(t);
+    controllerSend(t, line, 4, 'x', true);
+    require(! frames && controllerStats(auth).traffic.u == 4 && tunnelInputAwaitingResume(t->next, line, true) &&
+                tunnelInputBytes(t->next, line, true) == 4 && ! lineQueuedPayloadCount(line, true),
+            "first entry failed to charge the retained delivery");
+    if (cancel)
+    {
+        tunnelFailLine(t->next, line);
+        require(! lineIsAlive(line) && ! frames, "aborted receiver consumed retained input");
+    }
+    else
+    {
+        tunnelResumeInput(t->next, line, true);
+        require(frames == 1 && delivered[0] == 4 && frame_marks[0] == 'x' && ! producerPaused(t, line, true),
+                "resuming the receiver lost or repeated the retained delivery");
+    }
+    require(controllerStats(auth).traffic.u == 4 && ! lineInputCost(line, true).charge,
+            "receiver retry or abort changed a committed charge or kept the buffer");
+    controllerClose(t, line);
     authTestControllerDestroy(t);
 }
 
@@ -1160,6 +1203,8 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     controllerBlockedOutput(auth, advance, false);
     controllerCancelSharedGrant(auth, true);
     controllerCancelSharedGrant(auth, false);
+    controllerChargedEntry(auth, false);
+    controllerChargedEntry(auth, true);
     controllerQueuedStartup(auth);
     controllerRetiredReceiver(auth, true, true, 0);
     controllerRetiredReceiver(auth, true, false, 0);

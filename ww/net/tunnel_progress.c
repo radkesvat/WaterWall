@@ -176,9 +176,8 @@ static bool releaseReady(line_t *line, line_dispatch_slot_t *slot, bool up)
 {
     const tunnel_input_t *input = &slot->input[up];
     // The startup replay gate alone cannot delay release of an empty input.
-    return input->release_pending && ! input->payloads && ! input->capacity &&
-           ! (input->gates & (kInputHold | kInputCallback)) && ! (up && slot->hold_uploads) &&
-           dispatchMayRun(line, slot->target, true);
+    return input->release_pending && ! input->payloads && ! (input->gates & (kInputHold | kInputCallback)) &&
+           ! (up && slot->hold_uploads) && dispatchMayRun(line, slot->target, true);
 }
 
 static bool resumeReady(line_t *line, line_dispatch_slot_t *slot, bool up)

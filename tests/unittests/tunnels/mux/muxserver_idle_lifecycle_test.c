@@ -572,8 +572,7 @@ static void caseQuiescenceDropsPayload(bool parent_input, bool paused)
                "quiesced payload retained child buffers or charge");
     twfRequire(child->parent->children_count == 1 && tunnelInputBytes(child->parent->t, child->parent->l, true) == 0,
                "quiesced payload admitted another child or retained input bytes");
-    twfRequire(lineQueuedPayloadCount(child->l, false) == ! parent_input,
-               "final writer did not stay in WW until owner cleanup");
+    twfRequire(! lineInputCost(child->l, false).charge, "quiesced writer retained late input");
     idleFixtureTeardown(&fixture);
 }
 
@@ -605,24 +604,11 @@ static void shutdownChildCleanup(tunnel_t *t, line_t *child_l, line_cleanup_reas
     }
 }
 
-/* No service has capacity during shutdown. Releasing pressure alone
- * cannot consume a queued write or authorize a successful Finish. */
-static tunnel_readiness_t shutdownBlocked(tunnel_t *t, line_t *line, const sbuf_t *buf, tunnel_payload_plan_t *plan)
-{
-    discard t;
-    discard line;
-    discard buf;
-    discard plan;
-    return kPayloadBlocked;
-}
-
 static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
 {
     twfSetCase("MuxServer shutdown drains parsed-Open children in either owner order");
     muxserver_idle_fixture_t fixture;
     idleFixtureSetup(&fixture);
-    static const tunnel_payload_admission_t rule = {.check = shutdownBlocked, .park = twfPayloadGateWait};
-    fixture.next->payloadAdmissionU              = &rule;
     line_t             *children[4];
     muxserver_tstate_t *ts = tunnelGetState(fixture.mux);
     for (unsigned i = 0; i < 4; ++i)
@@ -631,6 +617,8 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
         muxserver_lstate_t *child = findChild(&fixture, 700 + i);
         children[i]               = child->l;
         lineRef(children[i]);
+        if (i == 0 || i == 3)
+            tunnelHoldUpstreamInput(fixture.next, children[i]);
         if (i != 1)
         {
             sendFrame(&fixture, 700 + i, kMuxFlagData, i == 2 ? 0 : 1, 0x71);
@@ -646,8 +634,8 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
     fixture.next->onLineCleanup = shutdownChildCleanup;
     fixture.prev->fnEstD        = shutdownParent;
     muxserverTunnelOnWorkerQuiesce(fixture.mux, 0, wwLifecycleProcessShutdown());
-    tunnelReleaseInput(fixture.next, children[0], true);
-    tunnelReleaseInput(fixture.next, children[3], true);
+    twfRequire(linePayloadParked(children[0], true) && linePayloadParked(children[3], true),
+               "service holds did not survive quiescence");
     if (order == 1)
     {
         closeIdleParent(&fixture);

@@ -858,6 +858,16 @@ static void caseRestartBlockedWriter(void)
     teardown();
 }
 
+static void firstRequestDuringWireTurn(void *userdata)
+{
+    line_t   *line = userdata;
+    tunnel_t *wire = fixture.tunnels[kWire];
+    sendDatagram(line, 1, 5);
+    require(tunnelReceiverPayloadPending(wire, line, true) &&
+                ! tunnelConsumerPaused(fixture.tunnels[kClient], line, true),
+            "an active wire did not queue the first datagram");
+}
+
 static void caseSealedWriter(bool withdraw)
 {
     testCaseSet("a sealed wire releases obsolete FEC output before parked Finish");
@@ -880,24 +890,23 @@ static void caseSealedWriter(bool withdraw)
                 twfComponentTimers(getWorkerLoop(0)) == fixture.timers,
             "a blocked reply did not park its late original before Finish");
 
-    // The first request parks at the wire without applying pressure.
+    // The first request queues at a busy wire, which then blocks.
     // FEC retains the second and gates the third. The four-packet block
     // stays incomplete even after the third request replays.
     fixture.reply           = false;
     twf_payload_gate_t gate = {0};
-    twfParkPayload(&gate, wire, line, true);
-    sendDatagram(line, 1, 5);
-    require(tunnelReceiverPayloadPending(wire, line, true) && ! tunnelConsumerPaused(encoder, line, true),
-            "wire capacity did not park the first datagram independently of pressure");
+    twfSubmitWhileBusy(&gate, wire, line, true, firstRequestDuringWireTurn, line);
     sendDatagram(line, 2, 5);
     sendDatagram(line, 3, 5);
-    if (withdraw)
-        tunnelHoldPressure(wire, line, true);
     require(tunnelRetryPending(encoder, line, true) && tunnelReceiverPayloadPending(encoder, line, true) &&
                 tunnelReceiverPayloadPending(encoder, line, false) && sourcePaused() &&
                 twfComponentTimers(getWorkerLoop(0)) == fixture.timers + 1,
             "expected output, replay, a repair timer and reverse input before wire loss");
+    wloopEnterOperation();
+    if (withdraw)
+        twfReleasePayload(&gate);
     tunnelCloseFrom(wire, line);
+    wloopLeaveOperation(getWorkerLoop(0));
     require(lineCanStartWork(line, encoder) && ! tunnelRetryPending(encoder, line, true) &&
                 ! tunnelInputHeld(encoder, line, true) && ! tunnelReceiverPayloadPending(encoder, line, true) &&
                 tunnelRetryPending(encoder, line, false) && tunnelReceiverPayloadPending(encoder, line, false) &&

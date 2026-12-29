@@ -358,8 +358,10 @@ tunnel_t *testerclientTunnelCreate(node_t *node)
     getIntFromJsonObjectOrDefault(&packet_start_delay_ms, settings, "packet-start-delay-ms", 0);
     getIntFromJsonObjectOrDefault(&chunk_count, settings, "chunk-count", kTesterClientChunkCount);
     getIntFromJsonObjectOrDefault(&max_payload_size, settings, "max-payload-size", 0);
-    getIntFromJsonObjectOrDefault(
-        &split_payload_delay_ms, settings, "split-payload-delay-ms", kTesterClientSplitPayloadDelayMs);
+    getIntFromJsonObjectOrDefault(&split_payload_delay_ms,
+                                  settings,
+                                  "split-payload-delay-ms",
+                                  ts->packet_mode ? 0 : kTesterClientSplitPayloadDelayMs);
     getIntFromJsonObjectOrDefault(
         &split_payload_burst, settings, "split-payload-burst", kTesterClientSplitPayloadBurst);
 

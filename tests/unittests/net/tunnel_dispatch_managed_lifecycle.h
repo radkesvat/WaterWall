@@ -309,13 +309,11 @@ static void initStartupGate(tunnel_t *t, line_t *line)
     tunnelNextUpstreamInit(t, line);
 }
 
-/* The startup release can transfer a matching consumer hold on empty
- * input, but it cannot clear an unrelated silent block. When the source
- * leaves, its earlier byte still needs the two independent gate wakes. */
+/* An empty startup release can hand pressure to a transparent relay.
+ * Earlier uploads still wait for all consumer holds if the source leaves. */
 static void caseStartupGates(twf_worker_env_t *env)
 {
     tunnel_t *owner      = path[kB];
-    static twf_payload_gate_t gate;
     owner->fnInitU       = initStartupGate;
     path[kE]->fnPayloadU = receiveManagedReply;
     enum
@@ -327,9 +325,9 @@ static void caseStartupGates(twf_worker_env_t *env)
     };
     for (unsigned mode = kEmpty; mode <= kEofDuringReplay; ++mode)
     {
-        twfSetCase("startup replay respects a simultaneous silent block and an independent consumer hold");
+        twfSetCase("startup replay waits for independent consumer holds");
         const bool eof       = mode >= kEofBeforeOpen;
-        const bool capacity_first = mode != kQueued;
+        const bool nearer_first = mode != kQueued;
         wloopEnterOperation();
         line_t *line = managedLine();
         twfRequire(tunnelConsumerPaused(path[kA], line, true) && ! line->backlog_count,
@@ -337,14 +335,14 @@ static void caseStartupGates(twf_worker_env_t *env)
         if (mode != kEmpty)
             tunnelNextUpstreamPayload(path[kA], line, payload(line, 'x'));
         wloopLeaveOperation(env->loop);
-        twfParkPayload(&gate, owner, line, true);
-        if (capacity_first)
+        tunnelHoldPressure(path[kD], line, true);
+        if (nearer_first)
             setConsumerHold(line, true, true);
         if (mode == kEofBeforeOpen)
             closeHere(path[kA], line);
         twfRequire(tunnelDispatchAdmitCallback(line, owner), "lost startup callback before an earlier upload");
         tunnelStartupOpen(owner, line, true);
-        if (! capacity_first)
+        if (! nearer_first)
             setConsumerHold(line, true, true);
         if (mode == kEofDuringReplay)
         {
@@ -358,8 +356,8 @@ static void caseStartupGates(twf_worker_env_t *env)
                        ! events.len,
                    "replay lost a gate or retained a release toward a sealed source");
         requireParkedFlow(env);
-        if (capacity_first)
-            twfReleasePayload(&gate);
+        if (nearer_first)
+            tunnelReleaseUpstreamInput(path[kD], line);
         else
             setConsumerHold(line, true, false);
         twfRequire(eof ? ! lineCanStartWork(line, path[kA]) : tunnelConsumerPaused(path[kA], line, true),
@@ -374,10 +372,10 @@ static void caseStartupGates(twf_worker_env_t *env)
             twfRequire(tunnelInputGated(owner, line, true) && lineQueuedPayloadCount(line, true) == 1 && ! events.len,
                        "a single release admitted the upload or let Finish pass it");
         requireParkedFlow(env);
-        if (capacity_first)
+        if (nearer_first)
             setConsumerHold(line, true, false);
         else
-            twfReleasePayload(&gate);
+            tunnelReleaseUpstreamInput(path[kD], line);
         twfRequireEqualText(events.seq, mode == kEmpty ? "" : "x", "startup lost or duplicated the earlier upload");
         twfRequire(eof ? ! lineIsAlive(line) : ! tunnelConsumerPaused(path[kA], line, true),
                    "startup resumed the wrong source");
@@ -389,7 +387,6 @@ static void caseStartupGates(twf_worker_env_t *env)
         twfRequire(managed.cleanups == kCount, "startup release lost or repeated protocol cleanup");
         managedDeath(line);
     }
-    owner->payloadAdmissionU = NULL;
     owner->fnInitU       = initUp;
     path[kE]->fnPayloadU = receiveGroup;
 }
@@ -673,8 +670,7 @@ static void caseManagedReader(void)
     path[kE]->fnPayloadU = receiveManagedReply;
     line_t   *line       = managedLine();
     tunnel_t *t          = path[kC];
-    static twf_payload_gate_t gate;
-    twfParkPayload(&gate, path[kE], line, true);
+    tunnelHoldUpstreamInput(path[kE], line);
     tunnelNextUpstreamPayload(path[kD], line, payload(line, 'x'));
     tunnelHoldUpstreamInput(path[kD], line);
     t->onProtocolProgress = releaseDepartedReader;
@@ -687,8 +683,7 @@ static void caseManagedReader(void)
                "the watch did not cancel its obsolete writer while EOF waited");
     tunnelReleaseUpstreamInput(path[kD], line);
     twfRequire(! tunnelConsumerPaused(path[kA], line, true), "reader departure stranded its producer");
-    twfReleasePayload(&gate);
-    path[kE]->payloadAdmissionU = NULL;
+    tunnelReleaseUpstreamInput(path[kE], line);
     t->onProtocolProgress       = NULL;
     twfRequireEqualText(events.seq, "x", "departure canceled a previously accepted write");
     managedDeath(line);

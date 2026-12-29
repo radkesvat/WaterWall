@@ -166,8 +166,6 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (ts->flow_control == kMuxReactive)
-        t->payloadAdmissionD = &muxReactiveAdmission;
     getBoolFromJsonObjectOrDefault(&ts->log_main_line_stats, settings, "log-main-line-stats", false);
     if (ts->flow_control == kMuxCredit)
     {

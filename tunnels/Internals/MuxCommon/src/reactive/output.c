@@ -1,6 +1,5 @@
 #include "MuxCommon/mux_line.h"
 
-#include "MuxCommon/reactive/encode.h"
 #include "loggers/network_logger.h"
 
 /* A later hop can retain a frame beyond Mux cleanup. WW releases the
@@ -23,7 +22,7 @@ static void outputChanged(void *userdata)
     mux_parent_state_t  *state  = parent->parent_state;
     mux_parent_output_t *output = &state->output;
     // A transform after Mux can also cross high water. Stop every
-    // further writer before it can commit another child grant.
+    // further writer before it stages another batch.
     if (! output->sources_throttled && muxOutputBacklog(output) >= state->limits->parent_write_pause_threshold)
         muxParentOutputSetThrottled(output, true, wloopNowLoopRunTime(getWorkerLoop(lineGetWID(parent->l))));
     if (state->pressure.output)
@@ -84,12 +83,34 @@ static void releaseWriter(mux_line_t *parent)
     mux_parent_state_t *state = parent->parent_state;
     mux_child_flow_t   *flow  = state->local_holds.head;
     mux_line_t         *child = (mux_line_t *) ((uint8_t *) flow - offsetof(mux_line_t, child_flow));
-    line_t             *line  = child->l;
     muxHoldRemove(&state->local_holds, flow);
-    // A write parked solely at high water has no separate capacity turn.
-    if (! child->writer)
-        tunnelWakePayload(child->t, line, muxToCarrierUpstream(parent));
     muxReactiveSyncSource(child);
+}
+
+static bool atLowWater(const mux_parent_state_t *state)
+{
+    return muxOutputBacklog(&state->output) <= state->limits->parent_write_resume_threshold;
+}
+
+/* Gate the carrier's own input, leaving encoded frames in WW's queue.
+ * A later hold may race a single handoff. Recheck after every frame,
+ * including the last one, before another frame can leave this slot. */
+static void checkCarrier(mux_line_t *parent)
+{
+    mux_parent_state_t     *state    = parent->parent_state;
+    tunnel_t               *t        = parent->t;
+    line_t                 *carrier  = parent->l;
+    const bool              up       = state->output.upstream;
+    const tunnel_progress_t progress = tunnelWrite(t, carrier, up);
+    if (progress == kTunnelFlowWaiting)
+        tunnelHoldInput(t, carrier, up);
+    else if (progress == kTunnelFlowProceed && state->local_holds.head && atLowWater(state))
+    {
+        // The oldest held child gets this crossing before the next frame.
+        tunnelHoldInput(t, carrier, up);
+        const bool waiting = tunnelRequestTurn(t, carrier, up, false);
+        discard    waiting;
+    }
 }
 
 /* WW drains the encoded queue itself. Mux only has to choose the next
@@ -102,14 +123,20 @@ void muxReactiveDrain(tunnel_t *t, line_t *carrier)
     mux_parent_state_t  *state  = parent->parent_state;
     mux_parent_output_t *output = &state->output;
     const bool           up     = output->upstream;
-    if (tunnelWrite(t, carrier, up) == kTunnelFlowProceed)
+    const tunnel_progress_t progress = tunnelWrite(t, carrier, up);
+    if (progress == kTunnelFlowStopped)
+        return;
+    if (progress == kTunnelFlowWaiting)
+        tunnelHoldInput(t, carrier, up);
+    else
     {
-        if (muxOutputBacklog(output) <= state->limits->parent_write_resume_threshold)
+        if (atLowWater(state))
         {
             if (output->sources_throttled)
                 muxParentOutputSetThrottled(output, false, wloopNowLoopRunTime(getWorkerLoop(lineGetWID(carrier))));
             if (state->local_holds.head)
             {
+                tunnelHoldInput(t, carrier, up);
                 releaseWriter(parent);
                 // Give this child a turn before the next release or
                 // carrier delivery. It may immediately refill the queue.
@@ -118,7 +145,7 @@ void muxReactiveDrain(tunnel_t *t, line_t *carrier)
                 return;
             }
         }
-        tunnelWakePayload(t, carrier, up);
+        tunnelReleaseInput(t, carrier, up);
     }
     // A control can have crossed high water without holding its own
     // child. Recheck capacity-only waiters after the gate has reopened.
@@ -136,6 +163,7 @@ void muxReactiveDeliver(mux_line_t *parent, sbuf_t *buf)
         tunnelNextUpstreamPayload(parent->t, parent->l, buf);
     else
         tunnelPrevDownstreamPayload(parent->t, parent->l, buf);
+    checkCarrier(parent);
 }
 
 /* Child delivery is on another line. WW queues every piece of its
@@ -198,45 +226,33 @@ bool muxSendParentOutput(tunnel_t *t, line_t *carrier, sbuf_t *buf, mux_line_t *
     // A timer probe may enter inline. Publish its state first.
     publish(parent, child, flag, 0);
     lineRef(carrier);
+    checkCarrier(parent);
     stage(output, buf);
     const bool accepted = muxParentActive(t, carrier);
     lineUnref(carrier);
     return accepted;
 }
 
-void muxReactiveSend(mux_line_t *child, sbuf_t *buf)
+void muxReactiveSend(mux_line_t *child, sbuf_t *buf, const mux_encoding_t *geometry)
 {
     mux_line_t    *parent = child->parent;
     tunnel_t      *t      = child->t;
     buffer_pool_t *pool   = lineGetBufferPool(child->l);
     const size_t   bytes  = sbufGetLength(buf);
     const bool     open   = ! child->open_frame_submitted;
-    const bool     waited = child->writer != NULL;
     muxRequirePadding(t, open);
-    muxReactiveForgetWriter(child);
+    checkCarrier(parent);
     mux_parent_output_t *output = &parent->parent_state->output;
     if (LIKELY(bytes <= kMuxMaxDataFrameLength))
         stage(output, muxEncodeSingle(pool, buf, child->connection_id, open));
     else
-    {
-        mux_encoding_t            geometry;
-        const mux_encode_result_t result = muxMeasureEncoding(pool, buf, open, &geometry);
-        if (UNLIKELY(result != kMuxEncodeSuccess))
-        {
-            bufferpoolReuseBuffer(pool, buf);
-            if (! open && result == kMuxEncodeLimit)
-                tunnelFailLine(t, parent->l);
-            tunnelFailLine(t, child->l);
-            return;
-        }
-        muxEncodeBatch(pool, buf, child->connection_id, open, &geometry, stage, output);
-    }
+        muxEncodeBatch(pool, buf, child->connection_id, open, geometry, stage, output);
     if (! muxParentActive(t, parent->l))
         return;
     publish(parent, child, kMuxFlagData, bytes);
     if (open)
         muxReactiveObserve(child);
-    if (waited || output->sources_throttled)
+    if (output->sources_throttled)
         muxReactiveSyncSource(child);
     else
         muxReactiveWakeWriter(parent);

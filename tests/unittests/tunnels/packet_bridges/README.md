@@ -21,8 +21,8 @@ A new stream from the same source must reject the old generation's write.
 The buffer ledger and line pool must balance after settlement.
 
 `caseTakeoverCancelsUnpublishedTraffic()` replaces the selected generation
-while a write waits for its owner turn or receiver admission. Releasing the
-old gate must leave the new owner's packets and routes untouched.
+while a write waits for its owner turn or for the downstream receiver
+to release its input hold. The old write must stay canceled after release.
 
 ## IPv4 carrier input
 
@@ -35,6 +35,13 @@ checks catch a retained allocation omitted from admission or pinned after
 the cursor advances. A UDP test sends fragments in separate datagrams to
 ensure they cannot complete one another. A TCP test closes during a yield
 and checks every earlier packet before the truncated tail fails the carrier.
+`testDatagramReadBurst()` holds StreamToPackets input during publication.
+A fresh UDP arrival is dropped at ingress. Datagrams from a batch already
+accepted by a decoder must reach the packet sink once each, in order,
+before the producer resumes.
+`testFinishWithQueuedDatagram()` closes the carrier before the first
+publication. Finish must wait for the next datagram to enter, then drain
+its remaining packets over multiple turns.
 `testPartialBodyAtTurnLimit()` ends a turn with only the next IPv4
 header buffered. The owner has submitted its first packet and the
 borrower has rejected a full batch on checksum validation. In both

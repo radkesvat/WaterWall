@@ -128,8 +128,7 @@ static void fixtureSetup(tlsserver_fixture_t *fixture)
     tunnel_t *path[]             = {fixture->prev, fixture->tls, fixture->next};
     fixture->chain               = twfChainCreate(path, ARRAY_SIZE(path), false);
     fixture->tls->fnPayloadU     = tlsserverTunnelUpstreamPayload;
-    fixture->tls->fnPayloadD     = tlsserverTunnelDownstreamPayload;
-    fixture->tls->payloadAdmissionD = &tlsserverPlaintextAdmission;
+    fixture->tls->fnPayloadD        = tlsserverTunnelDownstreamPayload;
     fixture->tls->onRetryDownstream = tlsserverWireReady;
     tlsserver_tstate_t *ts       = tunnelGetState(fixture->tls);
     ts->threadlocal_ssl_contexts = fixture->ssl_ctx_slot;

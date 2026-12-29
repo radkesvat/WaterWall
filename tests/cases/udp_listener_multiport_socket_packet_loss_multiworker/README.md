@@ -11,7 +11,12 @@
 
 ## Settings
 
-`packet-generator.duration-ms=200`.
+Schedule 64 packets 100 ms apart (`duration-ms=6300`) and report at
+7400 ms. The generator uses one clock across all workers. Give the
+listener time to start before a second packet comes due. A catch-up
+burst can reach the UDP socket during a StreamToPackets input hold. The
+[bridge fixture](../../unittests/tunnels/packet_bridges/README.md#ipv4-carrier-input)
+checks that drop separately.
 
 ## [Packet analysis](../../README.md#runner-verdicts)
 

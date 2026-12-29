@@ -18,9 +18,11 @@ typedef struct
     uint16_t padding;
 } mux_encoding_t;
 
-/* Borrow the application buffer. The same geometry covers capacity
- * checks, ordinary fallback and the consuming encoder. NULL measures
+/* Use the current item on every attempt. WW may compact a held item.
+ * Both measurements include ordinary fallback for splice. NULL measures
  * the client's lazy Open + Close pair. */
+mux_encode_result_t muxMeasureInput(const buffer_pool_t *pool, const input_t *input, bool prepend_open,
+                                    mux_encoding_t *encoding);
 mux_encode_result_t muxMeasureEncoding(const buffer_pool_t *pool, const sbuf_t *input, bool prepend_open,
                                        mux_encoding_t *encoding);
 

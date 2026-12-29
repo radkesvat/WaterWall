@@ -56,6 +56,11 @@ size_t inputLength(const input_t *input)
     return sbufGetLength(firstItem(input)->buf);
 }
 
+size_t inputHeadroom(const input_t *input)
+{
+    return sbufGetHeadroom(firstItem(input)->buf);
+}
+
 size_t inputCharge(const input_t *input)
 {
     return sbufGetQueueCharge(firstItem(input)->buf);

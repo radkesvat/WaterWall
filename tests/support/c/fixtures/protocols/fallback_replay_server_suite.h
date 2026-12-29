@@ -7,7 +7,6 @@
  * Covers initial and delayed FIFO replay, reentry, Finish direction, task refusal,
  * and state retirement. CTest entries are declared by the two including suites. */
 
-#include "fixtures/payload_gate.h"
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
 #include "net/tunnel_flow_advanced.h"
 #include "net/tunnel_progress.h"
@@ -519,21 +518,35 @@ static void caseBranchFinishDuringInlinePayload(void)
     fixtureDestroyClosedLine(&fixture);
 }
 
+/* A pending socket write and an explicit producer hold can clear in
+ * either order. The fixture completes this write with tunnelResumeInput. */
+static input_result_t startBranchWrite(tunnel_t *branch, line_t *line, input_t *input)
+{
+    discard line;
+    if (inputIsRetry(input))
+    {
+        branch->fnPayloadU = fallbackFinishFallbackPayload;
+        return kInputReady;
+    }
+    inputDrop(input);
+    return kInputBlocked;
+}
+
 static void caseBlockedLargeReplay(bool finish, bool resume_first)
 {
     twfSetCase("a blocked fallback keeps a large due batch charged without polling");
     fallback_server_fixture_t fixture;
     fixtureSetup(&fixture);
 
-    twf_payload_gate_t        gate   = {0};
     tunnel_t                 *branch = fixture.fallback.fallback;
     if (finish)
         tunnelHoldUpstreamInput(branch, fixture.line);
     else
     {
-        // An older empty handoff occupies the receiver independently of
-        // its pressure. Count it separately from the two replay pieces.
-        twfParkPayload(&gate, branch, fixture.line, true);
+        // The socket write keeps an older empty handoff ahead of the
+        // two replay pieces, even when the explicit hold clears first.
+        branch->fnPayloadU = startBranchWrite;
+        tunnelUpstreamPayload(branch, fixture.line, bufferpoolGetSmallBuffer(fixture.env.pool));
         tunnelUpstreamPayload(branch, fixture.line, bufferpoolGetSmallBuffer(fixture.env.pool));
         twfRequire(linePayloadParked(fixture.line, true), "earlier branch handoff was not parked");
     }
@@ -557,7 +570,7 @@ static void caseBlockedLargeReplay(bool finish, bool resume_first)
         if (resume_first)
             tunnelReleaseUpstreamInput(branch, fixture.line);
         else
-            twfReleasePayload(&gate);
+            tunnelResumeInput(branch, fixture.line, true);
         twfRequire(fixture.fallback.payload_calls == ! resume_first && ! fixture.fallback.received_total_len &&
                        tunnelRetryPending(fixture.node, fixture.line, true) &&
                        tunnelInputHeld(fixture.node, fixture.line, true) && ! g_fallback_finish_task.pending,
@@ -565,7 +578,7 @@ static void caseBlockedLargeReplay(bool finish, bool resume_first)
         twfRequire(tunnelConsumerPaused(fixture.prev, fixture.line, true),
                    "overlapping pressure leaked through the replay hold");
         if (resume_first)
-            twfReleasePayload(&gate);
+            tunnelResumeInput(branch, fixture.line, true);
         else
             tunnelReleaseUpstreamInput(branch, fixture.line);
         twfRequire(fixture.fallback.received_total_len == size && fixture.fallback.payload_calls == 3,

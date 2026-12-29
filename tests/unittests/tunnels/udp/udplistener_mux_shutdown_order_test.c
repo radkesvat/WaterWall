@@ -48,10 +48,9 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     tunnel_t *next = twfCreateNextTunnel(&trace);
     twfRequire(udp != NULL && mux != NULL, "failed to create the UdpListener/MuxClient shutdown fixture");
 
-    mux->onLineCleanup     = muxclientCleanup;
-    mux->payloadAdmissionU = &muxReactiveAdmission;
-    mux->fnInitU   = muxclientTunnelUpstreamInit;
-    mux->fnFinishU = muxclientTunnelUpstreamFinish;
+    mux->onLineCleanup = muxclientCleanup;
+    mux->fnInitU       = muxclientTunnelUpstreamInit;
+    mux->fnFinishU     = muxclientTunnelUpstreamFinish;
     tunnelBind(udp, mux);
     tunnelBind(mux, next);
 

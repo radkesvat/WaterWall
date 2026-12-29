@@ -12,6 +12,18 @@ static inline void twfReleaseSessionWrite(void *gate)
     twfReleasePayload(gate);
 }
 
+/* A writable notification can be followed by another hold before
+ * the worker replays its first write. The producer must stay paused. */
+static inline void twfReholdBeforeReplay(const twf_payload_gate_t *gate)
+{
+    wloop_t *loop = getWorkerLoop(lineGetWID(gate->line));
+    wloopEnterOperation();
+    tunnelReleaseInput(gate->receiver, gate->line, gate->upstream);
+    twfRequire(tunnelInputReleasing(gate->receiver, gate->line, gate->upstream), "expected a pending input replay");
+    tunnelHoldInput(gate->receiver, gate->line, gate->upstream);
+    wloopLeaveOperation(loop);
+}
+
 /* Stand in for a live socket reader in paired session tests. A reader
  * samples at protected boundaries and can miss transient holds. The
  * fixture chooses the reader for the exact member in twfReaderProgress. */

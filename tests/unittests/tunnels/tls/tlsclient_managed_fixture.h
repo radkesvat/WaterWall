@@ -42,7 +42,6 @@ static line_t *tlsFixtureOpen(tunnel_t *prev, tunnel_t *tls, tunnel_t *next, SSL
     tls->fnFinishU               = tlsclientTunnelUpstreamFinish;
     tls->fnFinishD               = tlsclientTunnelDownstreamFinish;
     tls->onLineCleanup           = tlsclientCleanup;
-    tls->payloadAdmissionU       = &tlsclientPlaintextAdmission;
     tls->onRetryUpstream         = tlsclientWireReady;
     next->fnInitU                = tlsFixtureWireInit;
     tunnel_t *path[]             = {prev, tls, next};

@@ -718,7 +718,7 @@ bool testerclientScheduleRequestSend(tunnel_t *t, line_t *l, testerclient_lstate
         return true;
 
     // A pressure wake may split the burst. Only its last slice spends the delay.
-    const bool split = ! ts->packet_mode && ts->max_payload_size && ls->split_payloads_sent >= ts->split_payload_burst;
+    const bool split = ls->split_payloads_sent != 0 && ls->split_payloads_sent >= ts->split_payload_burst;
     if (split)
         ls->split_payloads_sent = 0;
     ls->request_send_scheduled = true;
@@ -808,11 +808,17 @@ void testerclientRequestSendTask(tunnel_t *t, line_t *l)
         /* Publish completion before the peer can reply. */
         ls->request_complete = ls->request_tx_index == chunk_count;
         tunnelNextUpstreamPayload(t, l, buf);
-        if (ts->packet_mode && ls->terminal_failure)
-            break;
-        // A transport on another line still needs a turn to update pressure.
-        // Yield after one stream buffer unless split mode specifies a burst.
-        if (! ts->packet_mode && (ts->max_payload_size == 0 || ++ls->split_payloads_sent >= ts->split_payload_burst))
+        if (ts->packet_mode)
+        {
+            if (ls->terminal_failure)
+                break;
+            // UDP integrity fixtures can pace whole packets across a bridge.
+            if (! ts->split_payload_delay_ms)
+                continue;
+        }
+        else if (! ts->max_payload_size)
+            break; // Let a transport on another line update pressure after each stream buffer.
+        if (++ls->split_payloads_sent >= ts->split_payload_burst)
             break;
     }
 

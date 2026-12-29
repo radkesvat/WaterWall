@@ -537,6 +537,30 @@ static void startServer(rtmp_peer_fixture_t *startup, node_t *metadata);
 
 static twf_payload_gate_t wire_gate, reply_gate;
 
+typedef struct
+{
+    est_fixture_t *fixture;
+    bool           server;
+    const char    *byte;
+} pending_write_t;
+
+static void submitApplicationByte(void *userdata)
+{
+    const pending_write_t *write = userdata;
+    est_fixture_t         *f     = write->fixture;
+    sbuf_t                *byte  = estBytes(f->line, write->byte, 1);
+    if (write->server)
+        tunnelPrevDownstreamPayload(f->next, f->line, byte);
+    else
+        tunnelNextUpstreamPayload(f->prev, f->line, byte);
+}
+
+static void parkApplicationByte(est_fixture_t *f, bool server, const char *byte)
+{
+    pending_write_t write = {f, server, byte};
+    twfSubmitWhileBusy(&wire_gate, server ? f->prev : f->next, f->line, ! server, submitApplicationByte, &write);
+}
+
 static void testBlockedWire(void)
 {
     for (unsigned server = 0; server < 2; ++server)
@@ -551,8 +575,7 @@ static void testBlockedWire(void)
             TunnelPayloadSender      send        = server ? tunnelPrevDownstreamPayload : tunnelNextUpstreamPayload;
             TunnelPayloadSender      receive     = server ? tunnelUpstreamPayload : tunnelDownstreamPayload;
             const unsigned before    = fixture.carrier_writes;
-            twfParkPayload(&wire_gate, wire, f->line, ! server);
-            send(application, f->line, estBytes(f->line, "a", 1));
+            parkApplicationByte(f, server, "a");
             discard wloopProcessEvents(f->env.loop, 0);
             twfRequire(producerHeld(f, ! server) && fixture.carrier_writes == before &&
                            tunnelPayloadPending(f->line, ! server) && ! tunnelDispatchHasRunnableEntries(f->line),
@@ -1774,8 +1797,11 @@ static void testSendDeadlineAfterCarrierEOF(void)
             /* The first ACK releases one more 16 KiB write. The remaining
              * private byte keeps the send-stall timer armed. */
             const unsigned before = fixture.carrier_writes;
-            twfParkPayload(&wire_gate, wire, f->line, ! server);
+            wloopEnterOperation();
             deliverPeerAck(&fixture, server ? tunnelUpstreamPayload : tunnelDownstreamPayload);
+            twfRequire(tunnelReceiverPayloadPending(wire, f->line, ! server), "ACK did not queue its wire reversal");
+            twfParkPayload(&wire_gate, wire, f->line, ! server);
+            wloopLeaveOperation(f->env.loop);
             drainAtRtmpDeadline(f, server, UINT64_C(30000000), pump_first);
             twfRequire(fixture.carrier_writes == before + 1, "wire lost or repeated the released write");
             checkCreditUpload(fixture.peer, block, sizeof(block) - 1);
@@ -1879,8 +1905,7 @@ static void testCompetingClose(void)
         {
             tunnel_drain_t write = {0};
             twfRequire(tunnelRetainDrain(wire, f->line, &write), "could not arm the wire's write wake");
-            twfParkPayload(&wire_gate, wire, f->line, ! server);
-            (server ? tunnelPrevDownstreamPayload : tunnelNextUpstreamPayload)(app, f->line, estBytes(f->line, "A", 1));
+            parkApplicationByte(f, server, "A");
             tunnelHoldPressure(app, f->line, server);
             discard wloopProcessEvents(f->env.loop, 0);
             twfRequire(tunnelReceiverPayloadPending(wire, f->line, ! server), "wire did not retain the first write");

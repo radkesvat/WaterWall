@@ -16,7 +16,6 @@
 #include "fixtures/managed_lines.h"
 #include "fixtures/payload_gate.h"
 #include "net/tunnel_flow_advanced.h"
-#include "net/tunnel_progress.h"
 #include "tcp_write_peer.h"
 #include "wloop_internal.h"
 
@@ -508,6 +507,12 @@ static void runUdpOpenAndPayload(wevent_t *event)
     twfRequire(f->trace.next_init == 1, "PTC missed Init");
 }
 
+static void receiveWhileBusy(void *context)
+{
+    ptc_fixture_t *f = context;
+    ptcDeliverPayloadTask(f->ptc, f->line, bufferpoolGetSmallBuffer(f->env.pool));
+}
+
 static void caseUdpInitFeedback(void)
 {
     twfSetCase("PTC samples UDP pressure at arrival and private delivery");
@@ -528,14 +533,15 @@ static void caseUdpInitFeedback(void)
     ptcDeliverPayloadTask(f.ptc, f.line, bufferpoolGetSmallBuffer(f.env.pool));
     twfRequire(f.trace.next_payload == 1, "PTC admitted a datagram under pressure");
     tunnelReleaseUpstreamInput(f.next, f.line);
-    twf_payload_gate_t gate;
-    twfParkPayload(&gate, f.next, f.line, true);
+    wloopEnterOperation();
+    twfSubmitWhileBusy(NULL, f.next, f.line, true, receiveWhileBusy, &f);
     ptcDeliverPayloadTask(f.ptc, f.line, bufferpoolGetSmallBuffer(f.env.pool));
-    ptcDeliverPayloadTask(f.ptc, f.line, bufferpoolGetSmallBuffer(f.env.pool));
+    twfRequire(lineQueuedPayloadCount(f.line, true) == 1 && ls->udp_ingress, "PTC lost its private suffix");
     tunnelHoldPressure(f.next, f.line, true);
     ptcDeliverPayloadTask(f.ptc, f.line, bufferpoolGetSmallBuffer(f.env.pool));
+    twfRequire(! ls->udp_ingress, "PTC retained a private suffix after observing pressure");
+    wloopLeaveOperation(f.env.loop);
     tunnelReleaseUpstreamInput(f.next, f.line);
-    twfReleasePayload(&gate);
     twfRequire(f.trace.next_payload == 2, "PTC dropped the admitted datagram or replayed input held during Pause");
     ptcCloseLineForStop(f.ptc, f.line);
     twfReleaseObservedLine(f.line);

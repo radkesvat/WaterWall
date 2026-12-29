@@ -131,11 +131,10 @@ struct tunnel_s
     // Handle Finish from prev. The edge toward prev is already closed.
     TunnelFlowRoutineFinish fnFinishU;
     // Handle Finish from next. The edge toward next is already closed.
-    TunnelFlowRoutineFinish           fnFinishD;
-    TunnelLineCleanup                 onLineCleanup;
-    const tunnel_payload_admission_t *payloadAdmissionU, *payloadAdmissionD;
-    TunnelPacketSignalFn              fnPacketPauseU, fnPacketPauseD;
-    TunnelPacketSignalFn              fnPacketResumeU, fnPacketResumeD;
+    TunnelFlowRoutineFinish fnFinishD;
+    TunnelLineCleanup       onLineCleanup;
+    TunnelPacketSignalFn    fnPacketPauseU, fnPacketPauseD;
+    TunnelPacketSignalFn    fnPacketResumeU, fnPacketResumeD;
     // One requested job per normal slot and data direction. Recheck on entry.
     TunnelProgressFn onRetryUpstream, onRetryDownstream;
     // Optional, coalesced delivery of this slot's requested protocol notifications.

@@ -761,6 +761,10 @@ static void caseClosedCidCannotAffectReuse(void)
     line_t             *old    = muxFindChildByConnectionId(parent, 79)->l;
     lineRef(old);
     twfParkPayload(&fixture.gate, fixture.next, old, true);
+    twfRequire(fixture.trace.prev_payload == 1 && fixture.trace.capture_len == kMuxFrameLength &&
+                   fixture.capture[3] == kMuxFlagFlowPause,
+               "the old service hold did not pause its CID");
+    fixture.trace.capture_len = 0;
     sendFrame(&fixture, parent_l, 79, kMuxFlagData, 0x11);
     sendFrame(&fixture, parent_l, 79, kMuxFlagClose, 0);
     sendFrame(&fixture, parent_l, 79, kMuxFlagData, 0x22);
@@ -772,7 +776,7 @@ static void caseClosedCidCannotAffectReuse(void)
     twfRequire(fresh && fresh->l != old && atomicLoadRelaxed(&ts->live_children_count) == 2,
                "retired service lost its slot or blocked a new CID generation");
     sendFrame(&fixture, parent_l, 79, kMuxFlagData, 0x33);
-    tunnelReleaseInput(fixture.next, old, true);
+    tunnelResumeInput(fixture.next, old, true);
     twfRequire(fixture.trace.next_payload == 1 && fixture.capture[0] == 0x33 && ! fixture.trace.next_finish,
                "stale Resume changed the new service or released an independent gate");
     twfReleasePayload(&fixture.gate);
@@ -780,7 +784,7 @@ static void caseClosedCidCannotAffectReuse(void)
     twfRequire(! lineIsAlive(old) && fixture.trace.next_payload == 2 && fixture.capture[1] == 0x11 &&
                    fixture.trace.next_finish == 1 && muxFindChildByConnectionId(parent, 79) == fresh &&
                    atomicLoadRelaxed(&ts->live_children_count) == 1 && ! fixture.trace.prev_finish &&
-                   ! fixture.trace.prev_payload,
+                   fixture.trace.prev_payload == 1,
                "old service retirement disturbed the new generation");
     twfRequireOwnedLineReclaimed(old, "MuxServer retired CID");
     fixtureTeardown(&fixture);
@@ -957,9 +961,10 @@ static void pauseServiceDuringInit(tunnel_t *next, line_t *child)
     lineRef(child);
     if (f->close_case == kServiceBlock || f->close_case == kServiceExpired || f->close_case == kServiceLost)
         twfParkPayload(&g_server_fixture->gate, next, child, true);
+    else
+        tunnelHoldPressure(next, child, true);
     for (unsigned i = 0; i < f->init_feedback; ++i)
         tunnelPrevDownstreamEst(next, child);
-    tunnelHoldPressure(next, child, true);
 }
 
 static input_result_t pauseAfterLastFrame(tunnel_t *next, line_t *child, input_t *input)
@@ -971,7 +976,8 @@ static input_result_t pauseAfterLastFrame(tunnel_t *next, line_t *child, input_t
     twfRecordNextPayload(next, child, buf);
     if (g_server_fixture->close_case == kServiceEmptyBlock || g_server_fixture->close_case == kServiceDeferred)
         twfParkPayload(&g_server_fixture->gate, next, child, true);
-    tunnelHoldPressure(next, child, true);
+    else
+        tunnelHoldPressure(next, child, true);
     return kInputReady;
 }
 

@@ -266,7 +266,6 @@ static void caseRecordInput(void)
         tunnelResumeInput(path[kC], line, true);
         twfRequire(cursor.arrivals == 2 && cursor.retries == 1 && ! lineInputCost(line, true).charge,
                    "a stale wake replayed an empty record");
-        path[kC]->payloadAdmissionU = NULL;
         closeHere(path[kA], line);
         checkDeath(line);
     }
@@ -338,6 +337,9 @@ static input_result_t waitWithEmpty(tunnel_t *t, line_t *line, input_t *input)
 {
     twfRequire(inputHasItem(input) && ! inputLength(input) && ! inputIsRetry(input),
                "an empty delivery was lost or replayed");
+    twfRequire(admission.marker && admission.commits == 1 && ! admission.settlements,
+               "the empty delivery entered before its grant or after settlement");
+    ++admission.entries;
     ++cursor.arrivals;
     if (cursor.transparent)
         tunnelMakeTransparent(t, line);
@@ -366,8 +368,11 @@ static void caseEmptyFinish(twf_worker_env_t *env)
         twfSetCase("empty delivered input survives until Finish and prevents premature transparency");
         cursor       = (cursor_trace_t) {.up = true, .transparent = transparent};
         line_t *line = inputLine(kAddressContextTransportTcp);
+        admission    = (admission_trace_t) {0};
         wloopEnterOperation();
-        sendSegment(line, segment(""));
+        twfRequire(checkedInput(path[kB], line, true, segment("")) == kTunnelPayloadInline && admission.delivered &&
+                       admission.settlements == 1,
+                   "an entered callback that blocked did not settle as delivered");
         if (! transparent)
         {
             twfRequire(tunnelInputHasItem(path[kC], line, true) && ! tunnelInputBytes(path[kC], line, true) &&
@@ -377,8 +382,9 @@ static void caseEmptyFinish(twf_worker_env_t *env)
         }
         wloopLeaveOperation(env->loop);
         twfRequire(cursor.arrivals == 1 && cursor.ends == ! transparent && line->aborting == (bool) transparent &&
-                       ! lineInputCost(line, true).charge,
-                   "EOF ran a stale retry or transparency lost unread input");
+                       ! lineInputCost(line, true).charge && admission.commits == 1 && admission.settlements == 1 &&
+                       admission.delivered,
+                   "EOF or abort changed a completed delivery, repeated its grant or left input behind");
         checkDeath(line);
     }
     path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;

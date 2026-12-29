@@ -40,8 +40,8 @@ input_result_t tlsserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t 
             goto failed;
         sbufShiftRight(buf, (size_t) written);
     }
-    /* The current batch is already handed off. An admission stall can still
-     * prevent the transport from accepting the next plaintext input. */
+    /* Finish this batch even if pressure arrived during encryption.
+     * Hold later plaintext until the wire accepts the last record. */
     if (tunnelWriteDownstream(t, l) == kTunnelFlowWaiting)
         tunnelHoldDownstreamInput(t, l);
     lineReuseBuffer(l, buf);

@@ -52,7 +52,7 @@ typedef struct tunnel_dispatch_entry_s
     uint64_t                  sequence, time_us, delivery_ms;
     tunnel_flow_kind_t        kind;
     slot_transition_t         transition;
-    bool                      upstream, packet_reply, capacity_wait, release_line;
+    bool                      upstream, packet_reply, release_line;
 } tunnel_dispatch_entry_t;
 
 /* An input orders Payloads and a possible final Finish. A gate can
@@ -75,7 +75,7 @@ typedef struct tunnel_input_s
     bool             local_paused, consumer_paused;
     bool             resume_input, drainable;
     bool             require_control, startup_replay;
-    bool             capacity, sealed;
+    bool             sealed;
     bool             finish, discard_payloads;
 
     bool             notify_resume, writer, retry_drain, capacity_limited, wake_for_eof_watch;
@@ -155,7 +155,7 @@ static inline tunnel_input_t *slotInput(line_t *line, const tunnel_t *t, bool up
 
 static inline bool inputHeld(const tunnel_input_t *input)
 {
-    return input->gates || input->capacity;
+    return input->gates != 0;
 }
 
 worker_t *dispatchWorker(const line_t *line);

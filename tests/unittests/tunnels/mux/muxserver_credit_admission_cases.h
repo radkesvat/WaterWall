@@ -9,7 +9,6 @@ static line_t *createCreditParent(muxserver_admission_fixture_t *fixture, uint32
 {
     muxserver_tstate_t *ts                = tunnelGetState(fixture->mux);
     ts->flow_control                      = kMuxCredit;
-    fixture->mux->payloadAdmissionD       = NULL;
     ts->limits.max_children               = slots;
     ts->max_live_children                 = slots;
     ts->memory_fallback_max_live_children = slots;

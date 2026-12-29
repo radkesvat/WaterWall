@@ -850,6 +850,8 @@ static void testHandshakeGate(bool unsolicited)
 
 static input_result_t receiveHandshakeOrProbe(tunnel_t *t, line_t *line, input_t *input)
 {
+    if (inputIsRetry(input))
+        return kInputReady;
     if (inputLength(input))
     {
         checkCarrierPayload(t, line, inputTake(input));
@@ -857,7 +859,7 @@ static input_result_t receiveHandshakeOrProbe(tunnel_t *t, line_t *line, input_t
     }
     require(! g_fixture->handshake_count, "handshake overtook the transport's earlier work");
     inputDrop(input);
-    return kInputReady;
+    return kInputBlocked;
 }
 
 static void testHandshakePressureAndGate(bool resume_first)
@@ -867,23 +869,23 @@ static void testHandshakePressureAndGate(bool resume_first)
     fixture.next->fnInitU = blockHandshake;
     createFirstPair(&fixture);
     line_t *line = fixture.upstream_line;
-    // The transport's own empty probe reaches admission before the
-    // pending handshake. Capacity and pressure can now clear separately.
+    // The transport has a probe to finish as well as a producer hold.
+    // Complete the probe explicitly with tunnelResumeInput.
     fixture.next->fnPayloadU = receiveHandshakeOrProbe;
-    twfParkPayload(&fixture.gate, fixture.next, line, true);
-    sbuf_t *probe = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+    sbuf_t *probe            = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
     sbufSetLength(probe, 0);
     tunnelUpstreamPayload(fixture.next, line, probe);
     tunnelHoldPressure(fixture.next, line, true);
+    require(tunnelInputAwaitingResume(fixture.next, line, true), "transport did not accept the probe");
     if (resume_first)
         tunnelReleaseInput(fixture.next, line, true);
     else
-        twfReleasePayload(&fixture.gate);
+        tunnelResumeInput(fixture.next, line, true);
     require(tunnelRetryPending(fixture.reverse, line, true) && ! fixture.handshake_count &&
-                lineQueuedPayloadCount(line, true) == (unsigned) resume_first,
+                tunnelInputAwaitingResume(fixture.next, line, true) == resume_first,
             "clearing one hold admitted the handshake or lost its wake");
     if (resume_first)
-        twfReleasePayload(&fixture.gate);
+        tunnelResumeInput(fixture.next, line, true);
     else
         tunnelReleaseInput(fixture.next, line, true);
     require(! tunnelRetryPending(fixture.reverse, line, true) && fixture.handshake_count == 1,
@@ -1342,6 +1344,14 @@ static void testActivationPressure(void)
     fixtureTeardown(&fixture);
 }
 
+static input_result_t holdFirstBody(tunnel_t *prev, line_t *line, input_t *input)
+{
+    // Let activation submit the initial body before the destination
+    // blocks. Its pending tail still belongs to the transport.
+    prev->fnPayloadU = prevPayload;
+    return twfParkCurrentWrite(&g_fixture->gate, prev, line, true, input);
+}
+
 static void testBlockedActivation(bool expire_transport)
 {
     reverseclient_fixture_t fixture;
@@ -1351,13 +1361,16 @@ static void testBlockedActivation(bool expire_transport)
     const uint8_t bytes[] = {0, 0, 0, 4, 'h', 'e', 'a', 'd'};
     tunnelPrevDownstreamPayload(fixture.next, fixture.upstream_line, activationPart(bytes, sizeof(bytes)));
     line_t *destination = fixture.downstream_line;
-    twfParkPayload(&fixture.gate, fixture.prev, destination, true);
+    fixture.prev->fnPayloadU = holdFirstBody;
     settleActivation(&fixture);
     reverseclient_pair_t *pair = ((reverseclient_lstate_t *) lineGetState(destination, fixture.reverse))->pair;
     require(tunnelPayloadPending(destination, true) && ! tunnelDispatchHasRunnableEntries(destination) &&
                 tunnelConsumerPaused(fixture.next, fixture.upstream_line, false) && ! fixture.delivered_buffers &&
                 bufferqueueGetEntryCount(&pair->activation.pending) == 1,
             "parked initial body advanced activation or released its source");
+    // Both wakes belong to one worker batch. Queue the earlier body
+    // for replay before checking the transport's expired close.
+    wloopEnterOperation();
 #if defined(WW_REVERSECLIENT_QUEUE_LINK_WRAP)
     if (expire_transport)
     {
@@ -1375,6 +1388,7 @@ static void testBlockedActivation(bool expire_transport)
     }
 #endif
     twfReleasePayload(&fixture.gate);
+    wloopLeaveOperation(getWorkerLoop(0));
     if (expire_transport)
     {
 #if defined(WW_REVERSECLIENT_QUEUE_LINK_WRAP)

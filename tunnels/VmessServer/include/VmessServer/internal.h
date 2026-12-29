@@ -7,8 +7,6 @@ void vmessserverLinestateInitialize(vmessserver_lstate_t *ls, tunnel_t *t, line_
 void vmessserverLinestateDestroy(vmessserver_lstate_t *ls);
 void vmessserverTunnelstateDestroy(vmessserver_tstate_t *ts);
 
-extern const tunnel_payload_admission_t vmessserverResponseAdmission;
-
 void vmessserverProgress(tunnel_t *t, line_t *line);
 void vmessserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void vmessserverForwardResponse(vmessserver_lstate_t *backend, sbuf_t *buf, size_t application_bytes);
@@ -20,8 +18,7 @@ void vmessserverSendFallbackPayload(tunnel_t *t, line_t *l, vmessserver_lstate_t
 
 bool vmessserverStartFallback(tunnel_t *t, line_t *l);
 
-void vmessserverHoldPacketWriter(vmessserver_lstate_t *backend);
-void vmessserverReleasePacketWriters(vmessserver_lstate_t *client);
+void vmessserverSetPacketWritersPaused(vmessserver_lstate_t *client, bool paused);
 void vmessserverSchedulePacketReplies(vmessserver_lstate_t *client);
 bool vmessserverLineAuthenticated(const vmessserver_lstate_t *ls);
 void vmessserverRecordLineUser(line_t *l, vmessserver_lstate_t *ls);

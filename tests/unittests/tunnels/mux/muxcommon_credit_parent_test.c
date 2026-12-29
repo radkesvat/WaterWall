@@ -104,7 +104,8 @@ static void receiveFrame(mux_cid_t cid, uint8_t flag, uint32_t value)
 static input_result_t captureCarrier(tunnel_t *t, line_t *parent, input_t *input)
 {
     sbuf_t *buf = inputTake(input);
-    twfRequire(t == f.carrier && parent == f.parent && ! tunnelConsumerPaused(f.mux, f.parent, true),
+    twfRequire(t == f.carrier && parent == f.parent &&
+                   (! tunnelConsumerPaused(f.mux, f.parent, true) || tunnelInputReleasing(t, parent, true)),
                "carrier callback ignored transport pressure or used a different line");
     twfRequire(splicestreamPush(f.capture, buf), "capture refused outgoing wire bytes");
     if (f.hold_after_write)
@@ -850,8 +851,11 @@ static void testBlockedChildHandoff(void)
     expectFrame(1, kMuxFlagOpen, 0);
     expectFrame(1, kMuxFlagData, 1);
 
-    twfParkPayload(&f.gate, f.owner, f.app[1], false);
+    wloopEnterOperation();
     receiveFrame(1, kMuxFlagData, 3);
+    twfParkPayload(&f.gate, f.owner, f.app[1], false);
+    wloopLeaveOperation(f.env.loop);
+    expectFrame(1, kMuxFlagFlowPause, 0);
     receiveFrame(1, kMuxFlagData, 5);
     advanceClock(5);
     twfRequire(! f.delivered && bufferqueueGetLength(&slow->queue) == 5 && tunnelPayloadPending(f.app[1], false) &&
@@ -868,20 +872,17 @@ static void testBlockedChildHandoff(void)
 
     // Pressure and delivery can become ready on the same child turn.
     // Send one Resume and release exactly the delivered prefix and suffix.
-    tunnelHoldPressure(f.owner, f.app[1], false);
-    expectFrame(1, kMuxFlagFlowPause, 0);
-    expectQuiet();
-    wloopEnterOperation();
     twfReleasePayload(&f.gate);
-    tunnelReleaseInput(f.owner, f.app[1], false);
-    wloopLeaveOperation(f.env.loop);
     expectFrame(1, kMuxFlagFlowResume, 0);
     advanceClock(5);
     twfRequire(f.delivered == 8 && ! bufferqueueGetCharge(&slow->queue), "child unblock stranded an earlier suffix");
     expectFrame(1, kMuxFlagRelease, 8);
 
-    twfParkPayload(&f.gate, f.owner, f.app[1], false);
+    wloopEnterOperation();
     receiveFrame(1, kMuxFlagData, 2);
+    twfParkPayload(&f.gate, f.owner, f.app[1], false);
+    wloopLeaveOperation(f.env.loop);
+    expectFrame(1, kMuxFlagFlowPause, 0);
     localFinish(1);
     expectFrame(1, kMuxFlagClose, 0);
     expectFrame(1, kMuxFlagRelease, 10);
@@ -894,6 +895,13 @@ static void testBlockedChildHandoff(void)
     teardown();
 }
 
+static void pauseAfterSubmission(tunnel_t *owner, line_t *child)
+{
+    twfRequire(owner == f.owner && child == f.app[1], "the carrier handoff needs a child turn");
+    produce(1, 2 * kWindow);
+    twfParkPayload(&f.gate, f.carrier, f.parent, true);
+}
+
 static void testBlockedCarrierHandoff(void)
 {
     setup();
@@ -902,8 +910,8 @@ static void testBlockedCarrierHandoff(void)
     produce(1, 1);
     expectFrame(1, kMuxFlagOpen, 0);
     expectFrame(1, kMuxFlagData, 1);
-    twfParkPayload(&f.gate, f.carrier, f.parent, true);
-    produce(1, 2 * kWindow);
+    f.owner->fnEstD = pauseAfterSubmission;
+    tunnelDownstreamEst(f.owner, f.app[1]);
     advanceClock(5);
     twfRequire(tunnelPayloadPending(f.parent, true) && ! tunnelDispatchHasRunnableEntries(f.parent) &&
                    tunnelConsumerPaused(f.owner, f.app[app->cid], true),

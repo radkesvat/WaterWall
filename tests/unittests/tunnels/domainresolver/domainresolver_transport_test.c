@@ -1172,8 +1172,31 @@ static void testDedicatedHead(tunnel_t *application, const asyncdns_options_t *o
     tunnelDestroy(source);
 }
 
-static void testTransportClosingDeadline(domainresolver_transport_t *transport, tunnel_t *next, const sockaddr_u *peer,
-                                         twf_payload_gate_t *gate)
+/* c-ares writes while the egress is active. The egress then blocks
+ * before the worker can consume the pending write. */
+typedef struct
+{
+    domainresolver_transport_t *transport;
+    ares_socket_t               handle;
+    char                        byte;
+} pending_write_t;
+
+static void sendDuringEgress(void *userdata)
+{
+    pending_write_t *write = userdata;
+    twfRequire(dnsTransportSend(write->handle, &write->byte, 1, 0, NULL, 0, write->transport) == 1 &&
+                   ! retained_write && tunnelPayloadPending(observed_line, true),
+               "first write did not queue at the active egress");
+}
+
+static void parkWrite(domainresolver_transport_t *transport, ares_socket_t handle, char byte)
+{
+    pending_write_t    request = {transport, handle, byte};
+    twf_payload_gate_t gate    = {0};
+    twfSubmitWhileBusy(&gate, transport->egress, observed_line, true, sendDuringEgress, &request);
+}
+
+static void testTransportClosingDeadline(domainresolver_transport_t *transport, tunnel_t *next, const sockaddr_u *peer)
 {
     twfSetCase("a blocked virtual socket write observes its own transport deadline");
     ares_socket_t handle = dnsTransportOpen(AF_INET, SOCK_STREAM, 0, transport);
@@ -1183,9 +1206,7 @@ static void testTransportClosingDeadline(domainresolver_transport_t *transport, 
                "deadline fixture could not open a virtual TCP socket");
     tunnelPrevDownstreamEst(next, observed_line);
     const unsigned before = writes;
-    twfParkPayload(gate, next, observed_line, true);
-    twfRequire(dnsTransportSend(handle, "A", 1, 0, NULL, 0, transport) == 1 && ! retained_write,
-               "first write did not park at the egress");
+    parkWrite(transport, handle, 'A');
     tunnelCloseAfterInput(next, observed_line, true);
     const uint64_t deadline = observed_line->close_deadline_ms;
     twfRequire(deadline && linePayloadParked(observed_line, true) &&
@@ -1262,13 +1283,11 @@ int main(int argc, char **argv)
     twfRequire(sbufGetRawPtr(retained_write)[0] == 'A', "adapter retained borrowed c-ares write memory");
     lineReuseBuffer(observed_line, retained_write);
     retained_write = NULL;
-    twf_payload_gate_t gate = {0};
-    twfParkPayload(&gate, next, observed_line, true);
-    twfRequire(dnsTransportSend(handle, data, 1, 0, NULL, 0, transport) == 1 && ! retained_write &&
-                   dnsTransportSend(handle, data + 1, 1, 0, NULL, 0, transport) == -1 && errno == EWOULDBLOCK &&
+    parkWrite(transport, handle, data[0]);
+    twfRequire(dnsTransportSend(handle, data + 1, 1, 0, NULL, 0, transport) == -1 && errno == EWOULDBLOCK &&
                    ! dnsTransportCanWrite(transport->sockets),
                "queued virtual socket write did not retain the later suffix with c-ares");
-    twfReleasePayload(&gate);
+    tunnelReleaseUpstreamInput(next, observed_line);
     twfRequire(dnsTransportCanWrite(transport->sockets) && retained_write && sbufGetRawPtr(retained_write)[0] == 'B',
                "settled virtual socket write did not restore readiness");
     lineReuseBuffer(observed_line, retained_write);
@@ -1345,7 +1364,7 @@ int main(int argc, char **argv)
     releaseObserved();
     dnsTransportClose(bounded, transport);
     twfRequire(finishes == 1, "overflow did not notify next exactly once");
-    testTransportClosingDeadline(transport, next, &peer, &gate);
+    testTransportClosingDeadline(transport, next, &peer);
 
     twfSetCase("synchronous virtual DNS replies wait for transport processing");
     answer_queries   = true;

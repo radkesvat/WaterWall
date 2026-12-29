@@ -303,7 +303,10 @@ static void caseCoalescedDataStream(bool paused, bool empty_only)
     muxserver_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
     muxserver_lstate_t *child_ls  = lineGetState(fixture.child_l, fixture.mux);
     if (paused)
+    {
+        fixture.prev->fnPayloadD = frameConsumeControl;
         frameBlock(&fixture, fixture.child_l);
+    }
     uint8_t  wire[128];
     uint32_t wire_length = 0, payload_bytes = 0;
     for (uint32_t i = 0; i < ARRAY_SIZE(kStreamPayloadLengths); ++i)

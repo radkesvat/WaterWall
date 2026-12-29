@@ -839,6 +839,12 @@ static void runUdpEstAndPayload(wevent_t *event)
     twfRequire(f->trace.prev_est == 1, "CTP missed Est");
 }
 
+static void receiveWhileBusy(void *context)
+{
+    ctp_fixture_t *f = context;
+    ctpDeliverPayloadTask(f->ctp, f->line, bufferpoolGetSmallBuffer(f->env.pool));
+}
+
 static void caseUdpEstFeedback(void)
 {
     twfSetCase("CTP samples UDP pressure at arrival and private delivery");
@@ -856,14 +862,15 @@ static void caseUdpEstFeedback(void)
     ctpDeliverPayloadTask(f.ctp, f.line, bufferpoolGetSmallBuffer(f.env.pool));
     twfRequire(f.trace.prev_payload == 1, "CTP admitted a datagram under pressure");
     tunnelReleaseDownstreamInput(f.prev, f.line);
-    twf_payload_gate_t gate;
-    twfParkPayload(&gate, f.prev, f.line, false);
+    wloopEnterOperation();
+    twfSubmitWhileBusy(NULL, f.prev, f.line, false, receiveWhileBusy, &f);
     ctpDeliverPayloadTask(f.ctp, f.line, bufferpoolGetSmallBuffer(f.env.pool));
-    ctpDeliverPayloadTask(f.ctp, f.line, bufferpoolGetSmallBuffer(f.env.pool));
+    twfRequire(lineQueuedPayloadCount(f.line, false) == 1 && ls->udp_ingress, "CTP lost its private suffix");
     tunnelHoldPressure(f.prev, f.line, false);
     ctpDeliverPayloadTask(f.ctp, f.line, bufferpoolGetSmallBuffer(f.env.pool));
+    twfRequire(! ls->udp_ingress, "CTP retained a private suffix after observing pressure");
+    wloopLeaveOperation(f.env.loop);
     tunnelReleaseDownstreamInput(f.prev, f.line);
-    twfReleasePayload(&gate);
     twfRequire(f.trace.prev_payload == 2, "CTP dropped the admitted datagram or replayed input held during Pause");
     lineUnref(f.line);
     ctpCloseFixtureLine(&f);

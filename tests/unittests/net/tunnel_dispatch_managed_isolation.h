@@ -113,10 +113,30 @@ static void recordIsolatedRelease(tunnel_t *t, line_t *line)
     twfRecord(&events, 'r');
 }
 
+/* Complete an earlier operation independently of the explicit input release.
+ * A later arrival can then follow the default relay path. */
+static input_result_t waitForIsolatedResume(tunnel_t *t, line_t *line, input_t *input)
+{
+    checkProtectedState(t, line);
+    if (inputIsRetry(input))
+    {
+        twfRequire(! inputHasItem(input), "the callback retry replayed an earlier marker");
+        return kInputReady;
+    }
+    if (! inputLength(input))
+    {
+        inputDrop(input);
+        return kInputBlocked;
+    }
+    inputForward(input);
+    return kInputReady;
+}
+
 static void caseWriterAndRelease(twf_worker_env_t *env)
 {
     tunnel_t *c          = path[kC];
     c->onRetryUpstream   = writeOneUpload;
+    c->fnPayloadU        = waitForIsolatedResume;
     path[kE]->fnPayloadU = receiveManagedReply;
     enum
     {
@@ -130,8 +150,8 @@ static void caseWriterAndRelease(twf_worker_env_t *env)
         line_t         *line = managedLine();
         managed_slot_t *slot = lineGetState(line, c);
         tunnelHoldUpstreamInput(path[kD], line);
-        static twf_payload_gate_t gate;
-        twfParkPayload(&gate, c, line, true);
+        tunnelNextUpstreamPayload(path[kB], line, queuedAllocation(64, 0));
+        twfRequire(tunnelInputAwaitingResume(c, line, true), "missing callback hold");
         tunnelHoldUpstreamInput(c, line);
         tunnelNextUpstreamPayload(path[kB], line, payload(line, 'x'));
         // A private probe can be withdrawn before its first handoff.
@@ -166,7 +186,7 @@ static void caseWriterAndRelease(twf_worker_env_t *env)
                                        : tunnelConsumerPaused(path[kA], line, true),
                    "a held input released its source early or revived a departed source");
         requireParkedFlow(env);
-        twfReleasePayload(&gate);
+        tunnelResumeInput(c, line, true);
         if (mode == kSealSource)
         {
             twfRequireEqualText(events.seq, "wx", "source loss canceled private output or ran a stale release");
@@ -181,7 +201,7 @@ static void caseWriterAndRelease(twf_worker_env_t *env)
         }
         managedDeath(line);
     }
-    c->payloadAdmissionU = NULL;
+    c->fnPayloadU        = tunnelDefaultUpstreamPayload;
     c->onRetryUpstream   = observeUpstreamWriter;
     path[kE]->fnPayloadU = receiveGroup;
 }
@@ -197,12 +217,15 @@ static void caseProducerAndRelease(twf_worker_env_t *env)
     d->onRetryUpstream   = observeUpstreamProducer;
     line_t      *line    = managedLine();
     const size_t middle  = 3000U << 10;
-    static twf_payload_gate_t gates[kCount];
+    twf_payload_gate_t gates[kCount];
+    // D must continue reading control input while E is held. Its own
+    // input hold still pauses C until the first release.
+    tunnelRequireControlInput(d, line, true, true);
     twfParkPayload(&gates[kB], path[kB], line, true);
     twfParkPayload(&gates[kD], d, line, true);
     twfParkPayload(&gates[kE], path[kE], line, true);
-    queueGroup(path[kA], line, true, kLinePayloadLimit / 2 + (64U << 10) - middle, 0);
-    queueGroup(c, line, true, middle - kProducerLow, 0);
+    queueGroup(path[kA], line, true, middle - kProducerLow, 0);
+    queueGroup(c, line, true, kLinePayloadLimit / 2 + (64U << 10) - middle, 0);
     queueGroup(d, line, true, kProducerLow, 0);
     tunnelHoldUpstreamInput(c, line);
     twfRequire(tunnelProduceUpstream(c, line) == kTunnelFlowWaiting &&
@@ -210,9 +233,10 @@ static void caseProducerAndRelease(twf_worker_env_t *env)
                "the high-water crossing missed a producer");
     tunnelReleaseInputThen(c, line, true, recordIsolatedRelease);
     twfRequireEqualText(events.seq, "r", "the producer delayed release of empty input");
-    twfRequire(! tunnelConsumerPaused(path[kA], line, true), "the producer retained its source hold");
-    twfReleasePayload(&gates[kB]);
-    path[kB]->payloadAdmissionU = NULL;
+    twfRequire(! tunnelInputHeld(c, line, true), "the producer retained its own input hold");
+    twfReleasePayload(&gates[kD]);
+    twfRequire(! tunnelConsumerPaused(c, line, true) && ! tunnelConsumerPaused(path[kB], line, true),
+               "the control reader or producer retained pressure after release");
     twfRequire(lineQueuedCost(line, true).charge == middle && ! managed.produced[true] &&
                    tunnelRetryPending(c, line, true) && tunnelRetryPending(d, line, true) && twfLineRefCount(line) == 3,
                "release erased the low-water obligation before the first dequeue");
@@ -220,13 +244,12 @@ static void caseProducerAndRelease(twf_worker_env_t *env)
     twfRequire(tunnelRetryPending(c, line, true) && ! tunnelRetryPending(d, line, true) && twfLineRefCount(line) == 3,
                "canceling a second producer removed the first pacing link");
     requireParkedFlow(env);
-    twfReleasePayload(&gates[kD]);
-    d->payloadAdmissionU = NULL;
+    twfReleasePayload(&gates[kB]);
     twfRequire(lineQueuedCost(line, true).charge == kProducerLow && managed.produced[true] == 1 &&
                    ! tunnelRetryPending(c, line, true) && twfLineRefCount(line) == 3,
                "the remaining producer failed to wake at exact low water");
     twfReleasePayload(&gates[kE]);
-    path[kE]->payloadAdmissionU = NULL;
+    tunnelRequireControlInput(d, line, true, false);
     twfRequire(managed.produced[true] == 1 && twfLineRefCount(line) == 2,
                "the canceled producer ran or retained a turn");
     closeHere(path[kA], line);

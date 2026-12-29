@@ -61,8 +61,7 @@ tunnel_t *streamtopacketsTunnelCreate(node_t *node)
     streamtopackets_tstate_t *ts = tunnelGetState(t);
 
     t->required_input_upstream = kMaxAllowedPacketLength;
-    t->payloadAdmissionU       = &streamtopacketsAdmission;
-    t->onLineCleanup = streamtopacketsRetireLine;
+    t->onLineCleanup           = streamtopacketsRetireLine;
     t->onProtocolProgress = streamtopacketsProgress;
     t->fnInitU       = &streamtopacketsTunnelUpstreamInit;
     t->fnEstU        = &streamtopacketsTunnelUpstreamEst;

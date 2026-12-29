@@ -104,9 +104,8 @@ bool tlsserverTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void tlsserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void tlsserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-input_result_t                          tlsserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
-extern const tunnel_payload_admission_t tlsserverPlaintextAdmission;
-void                                    tlsserverWireReady(tunnel_t *t, line_t *l);
+input_result_t tlsserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
+void           tlsserverWireReady(tunnel_t *t, line_t *l);
 
 void tlsserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void tlsserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);

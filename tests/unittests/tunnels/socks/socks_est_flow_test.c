@@ -1011,7 +1011,7 @@ static void udpCombinedCompanionPressure(bool by_bytes)
     {
         // An admitted live datagram still uses the normal direct handoff.
         const size_t before = up_len;
-        twfParkPayload(&gate, next, udp_relay, true);
+        wloopEnterOperation();
         tunnelNextUpstreamPayload(prev, application, bytes(application, "L", 1));
         twfRequire(up_len == before && tunnelPayloadPending(udp_relay, true) &&
                        ! bufferqueueGetEntryCount(&app_ls->pending_up),
@@ -1019,6 +1019,8 @@ static void udpCombinedCompanionPressure(bool by_bytes)
         // A second datagram arriving while L is parked must stay charged
         // to the application until that exact relay handoff completes.
         tunnelNextUpstreamPayload(prev, application, bytes(application, "M", 1));
+        twfParkPayload(&gate, next, udp_relay, true);
+        wloopLeaveOperation(env.loop);
         discard wloopProcessEvents(env.loop, 0);
         twfRequire(up_len == before && lineQueuedPayloadCount(udp_relay, true) == 1 &&
                        bufferqueueGetEntryCount(&app_ls->pending_up) == 1 &&

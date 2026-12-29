@@ -1,5 +1,4 @@
 #pragma once
-#include "fixtures/payload_gate.h"
 #include "udp_activity.h"
 
 static void testPausedConnectorReadAtDeadline(void)
@@ -79,9 +78,11 @@ static void testConnectorActivity(void)
     expectReply(&f, b, lb->v4, lb->targets->addr, "");
     twfRequire(lb->idle_handle->expire_at_ms == initial + kUdpKeepExpireTime,
                "empty accepted reply missed its deadline");
-    twf_payload_gate_t gate = {0};
-    twfParkPayload(&gate, f.prev, b, false);
-    receiveFrom(&f, lb->v4, lb->targets->addr, "park");
+    wloopEnterOperation();
+    queueFirstReply(&f, b);
+    tunnelHoldDownstreamInput(f.prev, b);
+    wloopLeaveOperation(f.env.loop);
+    twfRequire(linePayloadParked(b, false), "no reply parked at expiry");
     localidletableTestSetNowMS(table, lb->idle_handle->expire_at_ms);
     localidletableTestRunExpiry(table);
     twfRequire(! lineIsAlive(b) && f.finish_calls == 1 && ! fixtureWorker(&f)->head,

@@ -305,6 +305,10 @@ that carrier.
 On UDP, each datagram stands alone. It can contain several complete IPv4
 packets. The bridge discards a truncated tail and starts the next datagram
 at a fresh packet boundary. An empty datagram produces no packet.
+While a packet awaits its source check or a heartbeat reply, the bridge
+pauses the carrier. A UDP listener can drop new arrivals during that
+pause, even in a short burst. Datagrams already submitted to WaterWall
+remain queued in order.
 
 Each selected carrier can queue up to 2 MiB of return packet data and 8 MiB
 of buffer storage. The worker drops excess packets and rechecks ownership

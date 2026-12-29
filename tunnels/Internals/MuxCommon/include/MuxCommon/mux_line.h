@@ -3,6 +3,7 @@
 #include "MuxCommon/credit/parent.h"
 #include "MuxCommon/mux_deferred_close.h"
 #include "MuxCommon/mux_settings.h"
+#include "MuxCommon/reactive/encode.h"
 #include "MuxCommon/reactive/pressure.h"
 #include "MuxCommon/reactive/retention.h"
 #include "tunnel_progress.h"
@@ -169,9 +170,11 @@ void muxWatchChild(mux_line_t *child);
 void muxWaitForConsumer(mux_line_t *child, bool upstream);
 void muxReactivePeerPressure(mux_line_t *child, bool paused);
 
-/* Reactive Mux owns encoded output on the carrier before notifying a writer.
- * A local handoff takes ownership on every outcome. */
-void muxReactiveSend(mux_line_t *child, sbuf_t *buf);
+/* A blocked write leaves the child item in WW for a retry or deferred Finish. */
+input_result_t muxReactiveWrite(mux_line_t *child, input_t *input);
+
+/* A local handoff takes ownership on every outcome. */
+void muxReactiveSend(mux_line_t *child, sbuf_t *buf, const mux_encoding_t *geometry);
 bool muxReactiveSendClose(tunnel_t *t, line_t *carrier, mux_cid_t cid, bool open_submitted);
 bool muxSendParentOutput(tunnel_t *t, line_t *carrier, sbuf_t *buf, mux_line_t *child, uint8_t flag);
 bool muxSendControlFrame(tunnel_t *t, line_t *carrier, mux_line_t *parent, line_t *child, mux_cid_t cid, uint8_t flag);
@@ -184,8 +187,7 @@ bool muxReactiveBindOutput(mux_line_t *parent, mux_memory_budget_t *budget);
 void muxReactiveUnlinkOutput(mux_parent_output_t *output);
 void muxReactiveDeliver(mux_line_t *parent, sbuf_t *buf);
 void muxReactiveWireProgress(mux_line_t *child);
-void muxReactiveEmptyTurn(mux_line_t *child);
-extern const tunnel_payload_admission_t muxReactiveAdmission;
+void muxReactiveFinishTurn(mux_line_t *child);
 void muxReactiveDrain(tunnel_t *t, line_t *carrier);
 
 /* Reactive child ownership remains with WW until delivery or cancellation. */

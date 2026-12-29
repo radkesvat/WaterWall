@@ -523,7 +523,11 @@ application data.
 On the protected branch, TlsServer delivers decrypted application bytes to `next` in arrival order,
 including when a wire callback supplies another TLS record during delivery.
 
-The dispatcher holds backend plaintext during wire or shaping pressure.
+A queued final handshake write can pause backend replies. An immediate
+greeting waits behind that write while the server can still pass a request
+upstream. If pressure changes after a write was allowed, one plaintext
+batch can still be encrypted. The dispatcher holds later replies until
+the wire and record shaper are ready.
 Both directions share a default 8,128 KiB for queued and unread input,
 including allocation, record and segment charges. WaterWall reserves
 64 KiB separately for controls. A required operation that exceeds

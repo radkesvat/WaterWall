@@ -100,7 +100,6 @@ typedef enum pipe_send_result_e
 static void               pipeReconcileLine(pipe_pair_t *pair, line_t *line);
 static pipe_send_result_t pipeSend(pipe_flow_t *flow, pipe_message_type_t type, sbuf_t *payload);
 static void               pipeEscalateRefusal(void);
-static void               pipePublishHold(pipe_flow_t *flow, bool paused);
 static void               pipeCheckConsumer(pipe_flow_t *flow);
 
 static line_t *pipeReceiver(pipe_flow_t *flow)
@@ -412,16 +411,35 @@ static bool pipeDeliveryPending(pipe_flow_t *flow)
     return tunnelPayloadPending(pipeReceiver(flow), flow == &flow->pair->up);
 }
 
-/* Enter the receiving wrapper through normal dispatch. WW owns a parked
- * post and charges it to this worker's line until entry or cancellation.
- * The message still holds both allocations through the association check. */
+/* Only the receiving wrapper gates deliveries. A delivery notification
+ * would include our own held input, so wait on the next handoff instead. */
+static void pipeHoldIfBlocked(tunnel_t *t, line_t *line, bool up)
+{
+    if (! tunnelConsumerPaused(t, line, up) && ! tunnelNeighborPayloadBlocked(t, line, up))
+        return;
+    if (! tunnelCanSend(t, line, up))
+        return;
+    tunnelHoldInput(t, line, up);
+    if (! tunnelNotifyWritable(t, line, up, false))
+        tunnelFailLine(t, line);
+}
+
+/* Set the hold and submit the post in one owner operation. */
+static void pipeDeliverPost(tunnel_t *t, line_t *line, sbuf_t *payload)
+{
+    const pipetunnel_line_state_t *ls = lineGetState(line, t);
+    const bool                     up = ls->role == kPipeLineOwned;
+    pipeHoldIfBlocked(t, line, up);
+    if (up)
+        tunnelUpstreamPayload(t, line, payload);
+    else
+        tunnelDownstreamPayload(t, line, payload);
+}
+
 static void pipeReceivePayload(pipe_flow_t *flow, sbuf_t *payload)
 {
-    pipe_pair_t *pair = flow->pair;
-    lineDeliverPayload(pipeReceiver(flow),
-                       flow == &pair->up ? tunnelUpstreamPayload : tunnelDownstreamPayload,
-                       pair->wrapper,
-                       payload);
+    // The message holds both allocations through the association check.
+    lineDeliverPayload(pipeReceiver(flow), pipeDeliverPost, flow->pair->wrapper, payload);
     pipeCheckConsumer(flow);
 }
 
@@ -578,60 +596,6 @@ static void pipePublishHold(pipe_flow_t *flow, bool paused)
     }
 }
 
-/* Only the receiving wrapper waits for its local consumer. The opposite
- * direction posts work already accepted on the producing worker, including
- * data admitted before a hold reached that worker. */
-static tunnel_readiness_t pipeCheckPayload(tunnel_t *t, line_t *line, bool up)
-{
-    pipe_pair_t *pair = pipeLinePair(t, line);
-    if (! pair || up != (line == pair->owned_line))
-        return kPayloadReady;
-    pipe_flow_t *flow = up ? &pair->up : &pair->down;
-    if (atomicLoadExplicit(&pair->terminal, memory_order_acquire) ||
-        (closeDrainIsActive(&flow->finish) && ! closeDrainTimeRemaining(&flow->finish)))
-        return kPayloadImpossible;
-    return tunnelConsumerPaused(t, line, up) || tunnelNeighborPayloadBlocked(t, line, up) ? kPayloadBlocked
-                                                                                          : kPayloadReady;
-}
-
-static tunnel_readiness_t pipeCheckUpstream(tunnel_t *t, line_t *line, const sbuf_t *buf, tunnel_payload_plan_t *plan)
-{
-    discard buf;
-    discard plan;
-    return pipeCheckPayload(t, line, true);
-}
-
-static tunnel_readiness_t pipeCheckDownstream(tunnel_t *t, line_t *line, const sbuf_t *buf, tunnel_payload_plan_t *plan)
-{
-    discard buf;
-    discard plan;
-    return pipeCheckPayload(t, line, false);
-}
-
-static void pipeParkPayload(tunnel_t *t, line_t *line, const tunnel_payload_plan_t *plan)
-{
-    discard      plan;
-    pipe_pair_t *pair = pipeLinePair(t, line);
-    const bool   up   = line == pair->owned_line;
-    // Waiting for all delivery here would include our own parked head.
-    if (! tunnelNotifyWritable(t, line, up, false))
-    {
-        tunnelFailLine(t, line);
-        return;
-    }
-    pipePublishHold(up ? &pair->up : &pair->down, true);
-}
-
-static const tunnel_payload_admission_t pipeAdmissionUpstream = {
-    .check = pipeCheckUpstream,
-    .park  = pipeParkPayload,
-};
-
-static const tunnel_payload_admission_t pipeAdmissionDownstream = {
-    .check = pipeCheckDownstream,
-    .park  = pipeParkPayload,
-};
-
 /* A live pair owes the other worker the current permission even when
  * no data moves. Observe every insertion, including several messages in
  * one worker wake. A short wait behind Init can stay below both thresholds.
@@ -673,8 +637,8 @@ static void pipeProgress(tunnel_t *t, line_t *line)
         pipeFinishExpired(&flow->finish);
         return;
     }
-    if (tunnelNotified(t, line, up, kNotifyWritable))
-        tunnelWakePayload(t, line, up);
+    if (tunnelNotified(t, line, up, kNotifyWritable) && tunnelCanSend(t, line, up))
+        tunnelReleaseInput(t, line, up);
     pipeCheckConsumer(flow);
 }
 
@@ -741,23 +705,25 @@ static input_result_t pipePayload(tunnel_t *t, line_t *line, input_t *input, boo
     pipe_flow_t *flow = up ? &pair->up : &pair->down;
     if (line == pipeReceiver(flow))
     {
+        /* A queued post can outlive its message and the remote source. */
+        if (atomicLoadExplicit(&pair->terminal, memory_order_acquire) ||
+            (closeDrainIsActive(&flow->finish) && ! closeDrainTimeRemaining(&flow->finish)))
+        {
+            tunnelFailLine(t, line);
+            return kInputReady;
+        }
         const size_t length = inputLength(input);
         inputForward(input);
-        // A delayed entry may have parked the first local handoff with
-        // no pressure from the consumer. Its original message has returned.
+        const bool more    = tunnelReceiverPayloadPending(t, line, up);
+        const bool yield   = more && length >= kTunnelPayloadHandoffBytes - flow->replay_bytes;
+        flow->replay_bytes = more && ! yield ? flow->replay_bytes + length : 0;
+        if (more)
+            pipeHoldIfBlocked(t, line, up);
+        if (yield)
+            tunnelYieldInput(t, line, up);
         if (linePayloadParked(line, up))
             pipeCheckConsumer(flow);
-        if (! tunnelReceiverPayloadPending(t, line, up))
-            flow->replay_bytes = 0;
-        else if (length >= kTunnelPayloadHandoffBytes - flow->replay_bytes)
-        {
-            flow->replay_bytes = 0;
-            tunnelYieldInput(t, line, up);
-            return kInputBlocked;
-        }
-        else
-            flow->replay_bytes += length;
-        return kInputReady;
+        return yield ? kInputBlocked : kInputReady;
     }
 
     const pipe_send_result_t result = pipePostPayload(flow, inputTake(input));
@@ -991,24 +957,22 @@ tunnel_t *pipetunnelCreate(tunnel_t *child)
     }
     state->pairs_lock_initialized = true;
 
-    pt->fnInitU          = &pipetunnelDefaultUpstreamInit;
-    pt->fnPayloadU       = &pipetunnelDefaultUpstreamPayload;
-    pt->fnPayloadD       = &pipetunnelDefaultDownstreamPayload;
-    pt->fnEstD           = &pipetunnelDefaultDownstreamEst;
-    pt->fnFinishU        = &pipetunnelDefaultUpstreamFinish;
-    pt->fnFinishD        = &pipetunnelDefaultDownstreamFinish;
-    pt->onLineCleanup    = &pipeCleanup;
+    pt->fnInitU            = &pipetunnelDefaultUpstreamInit;
+    pt->fnPayloadU         = &pipetunnelDefaultUpstreamPayload;
+    pt->fnPayloadD         = &pipetunnelDefaultDownstreamPayload;
+    pt->fnEstD             = &pipetunnelDefaultDownstreamEst;
+    pt->fnFinishU          = &pipetunnelDefaultUpstreamFinish;
+    pt->fnFinishD          = &pipetunnelDefaultDownstreamFinish;
+    pt->onLineCleanup      = &pipeCleanup;
     pt->onProtocolProgress = pipeProgress;
-    pt->payloadAdmissionU  = &pipeAdmissionUpstream;
-    pt->payloadAdmissionD  = &pipeAdmissionDownstream;
-    pt->is_pipe_wrapper  = true;
-    pt->onDescribe       = &pipetunnelDescribe;
-    pt->onStart          = &pipetunnelDefaultOnStart;
-    pt->onQuiesceRequest = &pipetunnelDefaultOnQuiesceRequest;
-    pt->onStop           = &pipetunnelDefaultOnStop;
-    pt->onWorkerQuiesce  = &pipetunnelDefaultOnWorkerQuiesce;
-    pt->onWorkerStop     = &pipetunnelDefaultOnWorkerStop;
-    pt->onDestroy        = &pipetunnelDestroy;
+    pt->is_pipe_wrapper    = true;
+    pt->onDescribe         = &pipetunnelDescribe;
+    pt->onStart            = &pipetunnelDefaultOnStart;
+    pt->onQuiesceRequest   = &pipetunnelDefaultOnQuiesceRequest;
+    pt->onStop             = &pipetunnelDefaultOnStop;
+    pt->onWorkerQuiesce    = &pipetunnelDefaultOnWorkerQuiesce;
+    pt->onWorkerStop       = &pipetunnelDefaultOnWorkerStop;
+    pt->onDestroy          = &pipetunnelDestroy;
     return pt;
 }
 

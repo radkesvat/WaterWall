@@ -50,8 +50,10 @@ static input_result_t pqRetentionChildSink(tunnel_t *t, line_t *l, input_t *inpu
 
 static input_result_t pqRetentionParentSink(tunnel_t *t, line_t *l, input_t *incoming)
 {
-    sbuf_t *buf = inputTake(incoming);
     pqCheckQueueCharges();
+    if (inputLength(incoming) == kMuxFrameLength)
+        return frameConsumeControl(t, l, incoming);
+    sbuf_t *buf = inputTake(incoming);
     twfRequire(pqDeliveries < ARRAY_SIZE(pqRetentionPipes) && sbufIsSplice(buf) &&
                    sbufSpliceMetadata(buf).pipefd[0] == pqRetentionPipes[pqDeliveries],
                "a retained writer changed or reordered its private pipe");

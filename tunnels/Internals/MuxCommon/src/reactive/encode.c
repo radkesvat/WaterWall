@@ -39,16 +39,15 @@ static sbuf_t *batchPipe(buffer_pool_t *pool, uint16_t padding, size_t count, si
     return NULL;
 }
 
-mux_encode_result_t muxMeasureEncoding(const buffer_pool_t *pool, const sbuf_t *input, bool prepend_open,
-                                       mux_encoding_t *encoding)
+static mux_encode_result_t measure(const buffer_pool_t *pool, size_t length, size_t headroom, size_t charge,
+                                   bool prepend_open, mux_encoding_t *encoding)
 {
-    const size_t   length = input ? sbufGetLength(input) : 0;
     const uint16_t header = prepend_open ? 2 * kMuxFrameLength : kMuxFrameLength;
     *encoding = (mux_encoding_t) {.slots = 1, .padding = max(bufferpoolGetLargeBufferPadding(pool), header)};
     if (length <= kMuxMaxDataFrameLength)
     {
-        if (input && sbufGetHeadroom(input) >= header)
-            encoding->charge = sbufGetQueueCharge(input);
+        if (headroom >= header)
+            encoding->charge = charge;
         else
         {
             buffer_pool_fit_t fit;
@@ -80,6 +79,21 @@ mux_encode_result_t muxMeasureEncoding(const buffer_pool_t *pool, const sbuf_t *
     encoding->slots       = full + (tail != 0);
     assert(encoding->charge >= encoded_length);
     return kMuxEncodeSuccess;
+}
+
+mux_encode_result_t muxMeasureInput(const buffer_pool_t *pool, const input_t *input, bool prepend_open,
+                                    mux_encoding_t *encoding)
+{
+    return measure(pool, inputLength(input), inputHeadroom(input), inputCharge(input), prepend_open, encoding);
+}
+
+mux_encode_result_t muxMeasureEncoding(const buffer_pool_t *pool, const sbuf_t *input, bool prepend_open,
+                                       mux_encoding_t *encoding)
+{
+    if (! input)
+        return measure(pool, 0, 0, 0, prepend_open, encoding);
+    return measure(
+        pool, sbufGetLength(input), sbufGetHeadroom(input), sbufGetQueueCharge(input), prepend_open, encoding);
 }
 
 sbuf_t *muxEncodeSingle(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool prepend_open)

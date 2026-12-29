@@ -35,9 +35,10 @@ the hold across a worker yield. Stop can cancel a pending application wake befor
 The [socket fixture](../../../socks5_splice_integration.py) documents its exact CTest variants.
 
 The UDP flow test withholds relay Est through the first drain.
-`blockRelayReplay()` closes the relay input silently before the application
-wake. Check that the retained datagrams and their storage charge stay on
-the application until the gate opens. Closing either side while parked
+`blockRelayReplay()` holds relay input before the application wake.
+Check that the application producer pauses and its queue keeps the
+datagrams and their storage charge until both the relay and control
+holds clear. Closing either side while parked
 must retire the association without delivering the blocked datagram.
 The [Router case](../../../l4_payload_topology_test.py) combines a client route
 that waits for payload with a server selected by a rule. The

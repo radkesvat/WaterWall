@@ -6,11 +6,11 @@
  */
 #include "UdpConnector/interface.h"
 #include "UdpConnector/structure.h"
-#include "fixtures/payload_gate.h"
 #include "net/tunnel_flow_advanced.h"
 #include "net/tunnel_progress.h"
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
+#include "fixtures/payload_gate.h"
 #include "fixtures/protocols/adapter_feedback.h"
 #include "fixtures/protocols/udp_splice_fixture.h"
 #include "wloop_internal.h"
@@ -935,26 +935,44 @@ typedef enum
     kStop
 } burst_case_t;
 
+/* A receive while the destination is busy queues the first handoff.
+ * The caller keeps its operation open to inject the rest of the burst. */
+static void receiveWhileBusy(void *context)
+{
+    udpconnector_lstate_t *ls = context;
+    receiveFrom(NULL, ls->v4, ls->targets->addr, "A");
+}
+
+static void queueFirstReply(test_fixture_t *f, line_t *line)
+{
+    twfSubmitWhileBusy(NULL, f->prev, line, false, receiveWhileBusy, lineGetState(line, f->connector));
+    twfRequire(tunnelPayloadPending(line, false) && ! tunnelConsumerPaused(f->connector, line, false),
+               "the first reply did not queue at the busy receiver");
+}
+
 static void testReceiveBurst(burst_case_t action)
 {
-    twfSetCase("UDP private arrivals wait behind a parked reply in order");
+    twfSetCase("UDP private arrivals wait behind a queued reply in order");
     test_fixture_t f;
     setupFixtureSettings(&f, packet_settings);
     line_t                *line = createAndInitLineIpv4(&f, "127.0.0.1", 22000);
     udpconnector_lstate_t *ls   = lineGetState(line, f.connector);
     expectSend(&f, line, 0, 0, "A");
     expectSend(&f, line, 1, 3, "B");
-    f.check_receive_order   = true;
-    twf_payload_gate_t gate = {0};
-    twfParkPayload(&gate, f.prev, line, false);
-    for (unsigned i = 0; i < kBurstCount; ++i)
+    f.check_receive_order     = true;
+    twf_adapter_yield_t yield = {0};
+    if (action == kReplay)
+        twfAdapterYieldStart(&yield, kTunnelDispatchQuantum);
+    wloopEnterOperation();
+    queueFirstReply(&f, line);
+    for (unsigned i = 1; i < kBurstCount; ++i)
     {
         const char message[] = {(char) ('A' + i), '\0'};
         receiveFrom(&f, ls->v4, ls->targets[i % 2].addr, i == 1 ? "" : message);
     }
-    twfRequire(! f.payload_calls && tunnelPayloadPending(line, false) && ! tunnelDispatchHasRunnableEntries(line) &&
-                   ls->ingress && tunnelNotifyPending(f.connector, line, false, kNotifyDelivery),
-               "burst overtook a parked first delivery");
+    twfRequire(! f.payload_calls && lineQueuedPayloadCount(line, false) == 1 && ls->ingress &&
+                   tunnelNotifyPending(f.connector, line, false, kNotifyDelivery),
+               "burst overtook a queued first delivery");
     const size_t cost = sbufGetQueueCharge(ls->ingress->first.buf) + sizeof(udp_ingress_packet_t) + sizeof(void *);
     const buffer_budget_cost_t used = bufferbudgetGetUsage(&ls->ingress->budget);
     twfRequire(used.charge == cost * (kBurstCount - 1) && used.bytes == kBurstCount - 2,
@@ -962,15 +980,19 @@ static void testReceiveBurst(burst_case_t action)
     udpconnectorOnSocketRecvFrom(ls->v4, twfTrackAcquired(sbufCreate(kUdpIngressMaxCharge)));
     twfRequire(bufferbudgetGetUsage(&ls->ingress->budget).charge == used.charge,
                "over-budget empty datagram displaced retained input");
-    if (action == kStop)
-        drainFixtureWorker(&f);
-    else if (action == kSocketLoss)
-        wioClose(ls->v4);
+    if (action == kStop || action == kSocketLoss)
+    {
+        tunnelHoldDownstreamInput(f.prev, line);
+        wloopLeaveOperation(f.env.loop);
+        twfRequire(linePayloadParked(line, false) && ls->ingress, "shutdown lost its pending UDP burst");
+        if (action == kStop)
+            drainFixtureWorker(&f);
+        else
+            wioClose(ls->v4);
+        twfRequire(! f.payload_calls, "shutdown delivered a canceled datagram");
+    }
     else
     {
-        twf_adapter_yield_t yield = {0};
-        if (action == kReplay)
-            twfAdapterYieldStart(&yield, kTunnelDispatchQuantum);
         f.transient_hold = action == kPauseResume;
         if (action == kPause || action == kPauseArrival)
             tunnelHoldPressure(f.prev, line, false);
@@ -979,7 +1001,7 @@ static void testReceiveBurst(burst_case_t action)
             receiveFrom(&f, ls->v4, ls->targets[0].addr, "dropped");
             twfRequire(! ls->ingress, "observed pressure retained the private backlog");
         }
-        twfReleasePayload(&gate);
+        wloopLeaveOperation(f.env.loop);
         if (action == kReplay)
         {
             discard wloopProcessEvents(f.env.loop, 0);

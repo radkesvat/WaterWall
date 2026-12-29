@@ -138,7 +138,7 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
     Check `tunnelProduce` for fresh work and `tunnelWrite` for private output.
     Waiting preserves the cursor. Stopped promises no retry. Recheck in
     `onRetryUpstream` or `onRetryDownstream`. Finish or cancel the one pending
-    retry per direction before switching roles. Use admission for capacity.
+    retry per direction before switching roles. Check capacity before taking input.
     Request one-shot protocol notifications on the owning slot. Recheck
     associations in `onProtocolProgress`.
 12. Check nullable constructors before assigning callbacks or accessing state.

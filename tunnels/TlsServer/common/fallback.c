@@ -1,16 +1,15 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
 
 void tlsserverStartProtectedBranch(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
     assert(ls->handshake_completed && ! ls->protected_init_sent && ! ls->fallback_mode);
     ls->protected_init_sent = true;
     tunnelNextUpstreamInit(t, l);
-    /* A queued ticket parks the greeting at plaintext admission. Only
-     * actual wire pressure should also hold the service producer. */
-    if (tunnelWriteDownstream(t, l) == kTunnelFlowWaiting && tunnelConsumerPaused(t, l, false))
+    /* A greeting from Init reverses direction and waits for this frame.
+     * Keep it behind the ticket without delaying the upstream request. */
+    if (tunnelWriteDownstream(t, l) == kTunnelFlowWaiting)
         tunnelHoldDownstreamInput(t, l);
 }
 

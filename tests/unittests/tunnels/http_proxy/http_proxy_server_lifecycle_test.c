@@ -658,6 +658,25 @@ static void relayGate(bool down, bool blocked)
     settleServer();
 }
 
+typedef struct
+{
+    bool        down;
+    const char *bytes;
+} relay_input_t;
+
+static void submitRelayInput(void *userdata)
+{
+    const relay_input_t *input = userdata;
+    sendBytes(input->down, input->bytes);
+}
+
+static void parkAtReceiver(bool down, const char *bytes)
+{
+    relay_input_t input = {down, bytes};
+    twfSubmitWhileBusy(&relay_gates[down], down ? prev : next, client, ! down, submitRelayInput, &input);
+    settleServer();
+}
+
 static void blockedRelay(tunnel_chain_t *chain)
 {
     for (unsigned down = 0; down < 2; ++down)
@@ -665,8 +684,7 @@ static void blockedRelay(tunnel_chain_t *chain)
         for (unsigned eof = 0; eof < 2; ++eof)
         {
             openRelay(chain);
-            relayGate(down, true);
-            sendBytes(down, "AA");
+            parkAtReceiver(down, "AA");
             sendBytes(down, "BB");
             sendBytes(down, "CC");
             sendBytes(! down, "X");
@@ -696,10 +714,8 @@ static void blockedRelay(tunnel_chain_t *chain)
     for (unsigned first = 0; first < 2; ++first)
     {
         openRelay(chain);
-        relayGate(false, true);
-        sendBytes(false, "AA");
+        parkAtReceiver(false, "AA");
         wloopEnterOperation();
-        tunnelHoldPressure(next, client, true);
         tunnelNextUpstreamPayload(prev, client, makeInput(client, "BB", representation));
         tunnelNextUpstreamPayload(prev, client, makeInput(client, "CC", representation));
         wloopLeaveOperation(getWorkerLoop(0));
@@ -721,10 +737,8 @@ static void blockedRelay(tunnel_chain_t *chain)
     }
 
     openRelay(chain);
-    relayGate(false, true);
-    relayGate(true, true);
-    sendBytes(false, "obsolete");
-    sendBytes(true, "tail");
+    parkAtReceiver(false, "obsolete");
+    parkAtReceiver(true, "tail");
     backendEof();
     require(lineIsAlive(client) && ! client_finishes && ! received_len, "backend EOF overtook the final reply");
     relayGate(true, false);
@@ -743,8 +757,7 @@ static const char *parkChunkStream(tunnel_chain_t *chain, bool down, const char 
     if (down)
         sendBytes(true, reply);
     const char *start = down ? received + received_len : sent + sent_len;
-    relayGate(down, true);
-    sendBytes(down, body);
+    parkAtReceiver(down, body);
     require(tunnelReceiverPayloadPending(down ? prev : next, client, ! down) && ! *start,
             "expected the first chunk fragment parked at the receiver");
     return start;
@@ -752,7 +765,7 @@ static const char *parkChunkStream(tunnel_chain_t *chain, bool down, const char 
 
 static void blockedChunkStream(tunnel_chain_t *chain)
 {
-    /* A single input can generate many small writes. A silent receiver
+    /* A single input can generate many small writes. A busy receiver
      * must keep the suffix in the parser, including across Finish. */
     char body[1024] = {0};
     for (unsigned i = 0; i < 100; ++i)
@@ -881,7 +894,6 @@ static void finalServerUpload(tunnel_chain_t *chain)
         sendBytes(false, requests[mode == 0 ? 0 : mode == 1 || mode == 3 ? 1 : 2]);
         const size_t start = sent_len;
         relayGate(false, true);
-        submitBackendPressure(true);
         sendBytes(false, bodies[mode]);
         require(sent_len == start, "upload crossed a closed backend gate");
         clientClose();
@@ -891,7 +903,7 @@ static void finalServerUpload(tunnel_chain_t *chain)
             tunnelFailLine(next, client);
         }
         else if (lineIsAlive(client))
-            relayGate(false, false); /* Final handoff can proceed with advisory pressure. */
+            submitBackendPressure(true); /* Reopen the gate but keep advisory pressure for the final handoff. */
         settleServer();
         require(! lineIsAlive(client) && client->aborting == (truncate || cancel) && closes == ! (truncate || cancel) &&
                     ! client_finishes,
@@ -1051,8 +1063,7 @@ static void relayDeadline(tunnel_chain_t *chain)
         {
             twfSetTimeMS(twfRealTimeMS());
             openRelay(chain);
-            relayGate(down, true);
-            sendBytes(down, "final");
+            parkAtReceiver(down, "final");
             if (down)
                 backendEof();
             else
@@ -1077,8 +1088,7 @@ static void workerShutdown(tunnel_chain_t *chain)
 {
     wloop_t *loop = getWorkerLoop(0);
     openRelay(chain);
-    relayGate(false, true);
-    sendBytes(false, "queued");
+    parkAtReceiver(false, "queued");
     require(twfComponentTimers(loop) == 1 && tunnelReceiverPayloadPending(next, client, true),
             "shutdown did not start with live proxy work");
     require(wloopCloseNormalAdmission(loop), "could not close worker admission");

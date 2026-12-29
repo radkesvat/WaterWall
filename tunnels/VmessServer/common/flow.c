@@ -154,7 +154,7 @@ static bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted)
         if (ls->replies_throttled && bufferbudgetAtLowWater(bufferbudgetGetUsage(&ls->response_budget),
                                                             bufferbudgetGetLimits(&ls->response_budget)))
         {
-            vmessserverReleasePacketWriters(ls);
+            vmessserverSetPacketWritersPaused(ls, false);
             if (! bufferqueueGetEntryCount(&ls->pending_down))
                 break;
         }
@@ -247,10 +247,7 @@ void vmessserverForwardResponse(vmessserver_lstate_t *backend, sbuf_t *buf, size
     {
         if (bufferbudgetAtHighWater(bufferbudgetGetUsage(&ls->response_budget),
                                     bufferbudgetGetLimits(&ls->response_budget)))
-        {
-            ls->replies_throttled = true;
-            vmessserverHoldPacketWriter(backend);
-        }
+            vmessserverSetPacketWritersPaused(ls, true);
         vmessserverSchedulePacketReplies(ls);
         return;
     }

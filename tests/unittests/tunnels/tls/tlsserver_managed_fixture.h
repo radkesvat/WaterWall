@@ -16,7 +16,6 @@ static line_t *tlsServerFixtureOpen(tunnel_t *prev, tunnel_t *tls, tunnel_t *nex
     tls->onLineCleanup           = tlsserverCleanup;
     tls->fnFinishD               = tlsserverTunnelDownstreamFinish;
     tls->fnEstD                  = tlsserverTunnelDownstreamEst;
-    tls->payloadAdmissionD       = &tlsserverPlaintextAdmission;
     tls->onRetryDownstream       = tlsserverWireReady;
     tls->onRetryUpstream         = tlsserverDelayedFallbackPayloadTask;
 

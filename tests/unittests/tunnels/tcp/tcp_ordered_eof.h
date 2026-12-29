@@ -231,9 +231,31 @@ typedef enum
     kReadTransparentGate
 } paced_read_t;
 
+/* Keep the first consumer active across one read batch. It cannot
+ * deliver either byte yet and has not applied producer pressure. */
+static void pacedReadBatch(void *userdata)
+{
+    tcp_progress_fixture_t *f = userdata;
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        twfRequire((wioGetEvents(f->io) & WW_READ) && ! tunnelConsumerPaused(adapter, f->line, ! kWriteUpstream),
+                   "premature read hold");
+        sbuf_t *buf = bufferpoolGetSmallBuffer(f->env.pool);
+        sbufAppendBytesInPlace(buf, "AB" + i, 1);
+        wioHandleRead(f->io, buf);
+    }
+    twfRequire(! (wioGetEvents(f->io) & WW_READ) && tunnelRetryPending(adapter, f->line, ! kWriteUpstream),
+               "queued reads did not stop at half capacity");
+}
+
+static void busyReadReceiver(void *userdata)
+{
+    twfSubmitWhileBusy(userdata, neighbor, progress_fixture->line, ! kWriteUpstream, pacedReadBatch, progress_fixture);
+}
+
 static void runPacedRead(paced_read_t mode)
 {
-    twfSetCase("TCP read pacing respects an admission stall, independent pressure and pending EOF");
+    twfSetCase("TCP read pacing respects a busy receiver, producer pressure and pending EOF");
     tcp_progress_fixture_t f;
     const bool             with_resolver = mode == kReadTransparentGate;
     progressSetup(&f, with_resolver);
@@ -259,12 +281,7 @@ static void runPacedRead(paced_read_t mode)
     bufferbudgetInit(&budget, (buffer_budget_cost_t) {.bytes = 4, .charge = kLinePayloadLimit});
     twfRequire(lineTryRebindBudget(neighbor, line, ! kWriteUpstream, &budget, SIZE_MAX), "cannot bind read budget");
     twf_payload_gate_t gate = {0};
-    twfParkPayload(&gate, neighbor, line, ! kWriteUpstream);
-    for (unsigned i = 0; i < 2; ++i)
-    {
-        twfRequire((wioGetEvents(f.io) & WW_READ) && write(f.peer, "AB" + i, 1) == 1, "premature read hold");
-        discard wloopProcessEvents(f.env.loop, 0);
-    }
+    wloopInvokeNormalCallback(f.env.loop, busyReadReceiver, &gate);
     twfRequire(lineQueuedCost(line, ! kWriteUpstream).bytes == 2 && ! f.greeting_bytes &&
                    ! (wioGetEvents(f.io) & WW_READ),
                "TCP failed to pace at half capacity at its first consumer");
@@ -280,20 +297,17 @@ static void runPacedRead(paced_read_t mode)
     sendBytes(line, "R");
     char reply;
     twfRequire(read(f.peer, &reply, 1) == 1 && reply == 'R', "read hold stalled the opposite writer");
-    if (! with_resolver)
-        pauseAdapter(line);
     queueReadEOF(&f);
-    if (mode == kReadResumeFirst)
-    {
-        resumeAdapter(line);
-        twfRequire(! (wioGetEvents(f.io) & WW_READ), "Resume released the capacity stall");
-    }
-    twfReleasePayload(&gate);
     if (mode == kReadGateFirst)
     {
-        twfRequire(! (wioGetEvents(f.io) & WW_READ), "Capacity release cleared consumer pressure");
-        resumeAdapter(line);
+        pauseAdapter(line); // Let the writes enter while retaining pressure.
+        twfRequire(f.greeting_bytes == 2 && ! (wioGetEvents(f.io) & WW_READ), "replay cleared consumer pressure");
     }
+    wloopEnterOperation();
+    twfReleasePayload(&gate);
+    if (mode == kReadResumeFirst)
+        twfRequire(! f.greeting_bytes && ! (wioGetEvents(f.io) & WW_READ), "release overtook queued reads");
+    wloopLeaveOperation(f.env.loop);
     twfRequire((wioGetEvents(f.io) & WW_READ) && ! tunnelRetryPending(adapter, line, ! kWriteUpstream),
                "read did not restart after both holds cleared");
     discard wloopProcessEvents(f.env.loop, 0);

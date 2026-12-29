@@ -13,7 +13,6 @@
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/lwip/lwip_test_runtime.h"
 #include "fixtures/managed_lines.h"
-#include "fixtures/payload_gate.h"
 #include "net/tunnel_flow_advanced.h"
 #include "net/tunnel_progress.h"
 #include "wloop_internal.h"
@@ -592,6 +591,11 @@ static void deliverAndClose(wevent_t *event)
     runTask();
 }
 
+static void queueServiceEst(tunnel_t *t, line_t *line)
+{
+    tunnelPrevDownstreamEst(t, line);
+}
+
 static void caseWindowAndFin(bool blocked)
 {
     twfSetCase("PTC preserves the entire deferred receive window ahead of peer FIN");
@@ -599,22 +603,26 @@ static void caseWindowAndFin(bool blocked)
     setup(&f);
     enableCreditOutput(&f);
     ptc_lstate_t *ls = lineGetState(f.line, f.ptc);
+    if (blocked)
+        f.next->fnInitU = queueServiceEst;
+    wloopEnterOperation();
     twfRequire(ptcEnsureNextInit(f.ptc, f.line, ls), "service Init was rejected");
-    twf_payload_gate_t gate;
     if (blocked)
     {
-        // Three eligible handoffs can precede a full window and FIN.
-        // Silent admission leaves their credit available to TCP.
-        twfParkPayload(&gate, f.next, f.line, true);
+        // The three handoffs queue behind Est within the same worker
+        // operation. A later hold cannot revoke their returned credit.
         for (unsigned n = 0; n < 3; ++n)
         {
             for (unsigned i = 0; i < kTunnelPayloadHandoffBytes / 8192; ++i)
                 submit(8192);
             runTask();
-            twfRequire(! f.delivered && ! ls->rx_uncredited && ls->tcp_pcb->rcv_wnd == TCP_WND,
+            twfRequire(lineQueuedPayloadCount(f.line, true) == n + 1 && ! f.delivered && ! ls->rx_uncredited &&
+                           ls->tcp_pcb->rcv_wnd == TCP_WND,
                        "PTC waited for actual delivery below high water");
         }
+        tunnelHoldUpstreamInput(f.next, f.line);
     }
+    wloopLeaveOperation(f.env.loop);
     for (unsigned i = 0; i < TCP_WND / 8192; ++i)
         submit(8192);
     ww_lwip_engine_t *previous;
@@ -633,7 +641,7 @@ static void caseWindowAndFin(bool blocked)
                        ls->receive_credit.tail && ls->rx_uncredited == TCP_WND &&
                        lineQueuedCost(f.line, true).bytes + sbufGetLength(ls->receive_credit.tail) == f.submitted,
                    "peer FIN overtook a blocked receive or lost the required suffix");
-        twfReleasePayload(&gate);
+        tunnelReleaseUpstreamInput(f.next, f.line);
     }
     for (unsigned i = 0; i < 4 && lineIsAlive(f.line); ++i)
         discard wloopProcessEvents(f.env.loop, 0);

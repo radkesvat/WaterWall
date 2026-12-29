@@ -19,6 +19,7 @@ static const bool                kReadUpstream = true;
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
 #include "net/tunnel_flow_advanced.h"
+#include "net/udp_ingress.h"
 #include "wloop_internal.h"
 
 enum
@@ -289,9 +290,8 @@ static void fixtureSetupWithProtocol(uint8_t protocol)
     f.prev->fnFinishD       = recordFinish;
     f.prev->fnEstD          = ignoreReady;
     f.bridge->fnInitU       = streamtopacketsTunnelUpstreamInit;
-    f.bridge->fnPayloadU    = streamtopacketsTunnelUpstreamPayload;
-    f.bridge->payloadAdmissionU  = &streamtopacketsAdmission;
-    f.bridge->onLineCleanup = streamtopacketsRetireLine;
+    f.bridge->fnPayloadU         = streamtopacketsTunnelUpstreamPayload;
+    f.bridge->onLineCleanup      = streamtopacketsRetireLine;
     f.bridge->onProtocolProgress = streamtopacketsProgress;
     f.bridge->fnFinishU     = streamtopacketsTunnelUpstreamFinish;
     twfRequire(streamtopacketsOwnershipInitialize(tunnelGetState(f.bridge)), "failed to initialize source registry");
@@ -581,27 +581,68 @@ static void testRecordBoundaries(void)
 #ifndef TEST_PACKETS_TO_STREAM
 static void testDatagramReadBurst(void)
 {
-    twfSetCase("WW parks whole UDP records before a deferred ownership recheck without pausing the listener");
+    twfSetCase("a pending packet pauses UDP ingress while already submitted datagrams stay in order");
     fixtureSetupWithProtocol(IP_PROTO_UDP);
     for (unsigned count = 16; count <= 17; ++count)
     {
         const uint32_t first = f.delivered;
-        for (unsigned i = 0; i < count; ++i)
-        {
-            twfRequire(! readerPaused(), "reader pressure discarded a short UDP burst");
+        receive(makeInput(first, 0, kPacketBytes));
+        expectRelease();
+        // A socket observing the hold discards the new arrival. A decoder
+        // already processing an admitted batch can still submit its suffix.
+        udp_ingress_t *ingress = NULL;
+        udpIngressReceive(&ingress,
+                          f.stream_line,
+                          f.prev,
+                          true,
+                          makeInput(UINT16_MAX, 0, kPacketBytes),
+                          NULL,
+                          0,
+                          tunnelNextUpstreamPayload);
+        twfRequire(! ingress && ! tunnelPayloadPending(f.stream_line, true), "held socket retained a fresh datagram");
+        for (unsigned i = 1; i < count; ++i)
             receive(makeInput(first + i, 0, kPacketBytes));
-        }
-        twfRequire(f.delivered == first && ! readerPaused() && lineQueuedPayloadCount(f.stream_line, true) == count - 1,
+        twfRequire(f.delivered == first && readerPaused() && lineQueuedPayloadCount(f.stream_line, true) == count - 1,
                    "UDP burst bypassed ownership or left the WW queue");
         drainInput();
-        twfRequire(f.delivered == first + count && ! readerPaused(), "UDP burst was reordered or spuriously resumed");
+        twfRequire(f.delivered == first + count && f.delivered_at_resume == f.delivered && ! readerPaused() &&
+                       ! lineInputCost(f.stream_line, true).charge,
+                   "UDP burst was reordered or resumed before publication");
     }
     const unsigned first = f.delivered;
     for (unsigned i = 0; i < 2; ++i)
         receive(makeInput(first + i * 512, 0, 512 * kPacketBytes));
-    twfRequire(! readerPaused() && linePayloadParked(f.stream_line, true), "coalesced UDP input bypassed capacity");
+    twfRequire(readerPaused() && linePayloadParked(f.stream_line, true), "coalesced UDP input bypassed the hold");
     drainInput();
     twfRequire(f.delivered == first + 1024 && ! readerPaused(), "coalesced datagrams lost a packet");
+    fixtureTeardown();
+}
+
+static void testFinishWithQueuedDatagram(void)
+{
+    twfSetCase("UDP Finish waits for a queued datagram and drains all its packets");
+    fixtureSetupWithProtocol(IP_PROTO_UDP);
+    const unsigned tail = kIpv4StreamTurnPackets + 1;
+    receive(makeInput(0, 0, kPacketBytes));
+    receive(makeInput(1, 0, tail * kPacketBytes));
+    twfRequire(! f.delivered && tunnelInputAwaitingResume(f.bridge, f.stream_line, true) &&
+                   ! tunnelInputHasItem(f.bridge, f.stream_line, true) &&
+                   lineQueuedPayloadCount(f.stream_line, true) == 1,
+               "the first record did not keep its successor queued during publication");
+
+    closeCarrier();
+    twfRequire(! tunnelFinishIsDeferred(f.bridge, f.stream_line) && linePayloadParked(f.stream_line, true),
+               "Finish passed the queued datagram");
+    // Publishing the first packet lets the empty retry admit the last
+    // datagram. Finish now owns its remaining publication turns.
+    discard wloopProcessEvents(f.env.loop, 0);
+    twfRequire(f.delivered == 1 && tunnelFinishIsDeferred(f.bridge, f.stream_line) &&
+                   ! lineQueuedPayloadCount(f.stream_line, true),
+               "Finish failed to take over the last datagram after replay");
+    drainInput();
+    twfRequire(f.delivered == 1 + tail && ! lineIsAlive(f.stream_line) && ! f.stream_line->aborting && ! f.finishes &&
+                   ! lineInputCost(f.stream_line, true).charge && lineIsAlive(f.packet_line),
+               "UDP close lost a packet, leaked input or reflected Finish");
     fixtureTeardown();
 }
 #endif
@@ -610,6 +651,7 @@ int main(void)
 {
 #ifndef TEST_PACKETS_TO_STREAM
     testDatagramReadBurst();
+    testFinishWithQueuedDatagram();
 #endif
     testLargeBatch(300U * 1024U);
     testLargeBatch(1024U * 1024U);

@@ -8,7 +8,6 @@
  * CTest: waterwall.tls13_record_delay_lifecycle_unit
  */
 #include "fixtures/controlled_clock.h"
-#include "fixtures/payload_gate.h"
 #include "fixtures/protocols/flow_probe.h"
 #include "net/tunnel_dispatch.h"
 #include "net/tunnel_progress.h"
@@ -500,41 +499,30 @@ static void runClientOutput(client_delay_fixture_t *fixture)
                   "TLS client output did not settle");
 }
 
-static void testClientRetirementSurvivesReentrantFinalPause(bool silent)
+static void testClientRetirementSurvivesReentrantFinalPause(bool hold_input)
 {
     client_delay_fixture_t fixture;
     clientFixtureSetup(&fixture);
     tlsclient_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
     clientUseSingleRecordScope(&fixture);
     clientQueueRecordWithDelayAndFill(&fixture, 32, 0, 0x71);
-    tunnelHoldPressure(fixture.next, fixture.line, true);
-    fixture.context.pause_on_next_payload = ! silent;
-    twf_payload_gate_t gate               = {0};
-    if (silent)
-        twfParkPayload(&gate, fixture.next, fixture.line, true);
+    (hold_input ? tunnelHoldInput : tunnelHoldPressure)(fixture.next, fixture.line, true);
+    fixture.context.pause_on_next_payload = true;
     requireClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, false, true) && ! ls->shaping_retired &&
                       fixture.context.next_payload == 0,
                   "paused client released shaping");
     tunnelReleaseInput(fixture.next, fixture.line, true);
     runClientOutput(&fixture);
-    requireClient(ls->shaping_retired && ! ls->shaping_output.initialized &&
-                      fixture.context.next_payload == (unsigned) ! silent && fixture.context.prev_pause == 1,
+    requireClient(ls->shaping_retired && ! ls->shaping_output.initialized && fixture.context.next_payload == 1 &&
+                      fixture.context.prev_pause == 1,
                   "client failed to retire after the final write paused the wire");
     requireClient(! fixture.context.prev_resume && tunnelInputHeld(fixture.tls, fixture.line, true),
                   "retiring the shaper reopened plaintext while the wire was still blocked");
-    if (silent)
-    {
-        requireClient(tunnelRetryPending(fixture.tls, fixture.line, true) &&
-                          tunnelReceiverPayloadPending(fixture.next, fixture.line, true) &&
-                          ! tunnelConsumerPaused(fixture.tls, fixture.line, true),
-                      "silent admission stall lost the final record or its wake");
-        twfReleasePayload(&gate);
-    }
-    else
-    {
-        tunnelReleaseInput(fixture.next, fixture.line, true);
-        tunnelReleaseInput(fixture.next, fixture.line, true);
-    }
+    requireClient(tunnelRetryPending(fixture.tls, fixture.line, true) &&
+                      tunnelConsumerPaused(fixture.tls, fixture.line, true),
+                  "the last record did not keep its wire retry through the renewed hold");
+    tunnelReleaseInput(fixture.next, fixture.line, true);
+    tunnelReleaseInput(fixture.next, fixture.line, true);
     requireClient(fixture.context.prev_resume == 1 && fixture.context.next_payload == 1,
                   "client retirement did not resume the held producer exactly once");
     clientFixtureTeardown(&fixture);

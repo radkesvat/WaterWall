@@ -1410,8 +1410,7 @@ static void testParkedCarrier(void)
         }
         twfRequire(tunnelPayloadPending(carrier, client != 0) && ! tunnelDispatchHasRunnableEntries(carrier),
                    "QUIC did not park a datagram");
-        carrierSignal(&f, client != 0, true);
-        carrierSignal(&f, client != 0, false);
+        twfReholdBeforeReplay(&gate);
         twfRequire(applicationHeld(&f), "QUIC released a producer before its carrier handoff");
         twfReleasePayload(&gate);
         while (peer.length < sizeof(bytes) && ww_quic_now_us() < deadline)
@@ -1689,15 +1688,10 @@ static void pausePeerCarrier(est_fixture_t *f)
     tunnel_t *adapter = client ? f->next : f->prev;
     holding_acks      = false;
     twfOpenReader(&peer_reader, adapter, carrierLine(f), ! client, peerReads);
-    if (client)
+    if (! tunnelInputHeld(client ? f->prev : f->next, applicationLine(f), ! client))
     {
-        tunnelHoldPressure(f->prev, applicationLine(f), false);
-        tunnelHoldPressure(f->prev, applicationLine(f), false);
-    }
-    else
-    {
-        tunnelHoldPressure(f->next, applicationLine(f), true);
-        tunnelHoldPressure(f->next, applicationLine(f), true);
+        tunnelHoldPressure(client ? f->prev : f->next, applicationLine(f), ! client);
+        tunnelHoldPressure(client ? f->prev : f->next, applicationLine(f), ! client);
     }
     twfRequire(peer.carrier_reads_paused, "application Pause did not hold the carrier fixture");
 }
@@ -1851,7 +1845,7 @@ static void parkedReply(bool client, reader_case_t order)
         holdAcks(&f);
         if (order != kPauseAtEOF)
         {
-            (client ? tunnelReleaseDownstreamInput : tunnelReleaseUpstreamInput)(reader, app);
+            twfReholdBeforeReplay(&reply_gate);
             twfRequire(peer.carrier_reads_paused, "Resume overtook the live reader's reply");
         }
     }

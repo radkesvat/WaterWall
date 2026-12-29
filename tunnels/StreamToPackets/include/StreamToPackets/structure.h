@@ -167,8 +167,7 @@ void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls);
 void streamtopacketsLinestateDestroy(streamtopackets_lstate_t *ls);
 void streamtopacketsRetireLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
-extern const tunnel_payload_admission_t streamtopacketsAdmission;
-void                                    streamtopacketsFinishRead(tunnel_t *t, line_t *l);
+void streamtopacketsFinishRead(tunnel_t *t, line_t *l);
 bool streamtopacketsIsForwardableIpv4Packet(const sbuf_t *packet);
 bool streamtopacketsFrameMatchesFillByte(const sbuf_t *packet, uint8_t fill_byte);
 bool streamtopacketsValidatePacket(streamtopackets_packet_validation_level_t level, sbuf_t *packet,

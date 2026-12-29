@@ -202,11 +202,10 @@ and hold lets earlier writes in the other direction finish. For replies
 already submitted, the receiving hop still determines whether delivery
 or cancellation settles the charge.
 
-The controller charges only delivered bytes. When the receiving hop blocks
-delivery, the shaper keeps its queued data and yields its turn to other lines
-using the same account. Reverse traffic remains independently eligible.
-When a consumer pauses, a line waiting for credit yields its turn to
-other lines on the same account. It rechecks credit when output reopens. On streams,
+If the receiver holds its input, the shaper keeps its queued data and
+yields its turn to other lines using the same account. Reverse traffic
+remains independently eligible. A line waiting for credit rechecks it
+when output reopens. On streams,
 both the consumer and the shaper must release their holds before the
 source resumes. Datagrams can still enter the bounded FIFO while
 waiting for rate credit. Datagram backlog alone never pauses the
@@ -219,10 +218,11 @@ other lines, even while a reply keeps the association open.
 
 The first positive arrival starts first-use expiry and reporting, including
 offline and discounted traffic. Each slice reserves its rate credit before
-submission. Just before the receiving node accepts it, the controller
-rechecks eligibility and charges quota once with the configured multiplier.
-Canceled deliveries consume no quota and release their reserved credit.
-This handoff does not confirm delivery to a socket.
+submission. Immediately before the next node's Payload handler runs,
+the controller rechecks eligibility and charges quota once with the
+configured multiplier. Canceling a queued handoff before entry costs no
+quota and releases its reserved credit. After entry, a wait or failure
+at that node still counts. Retrying the same bytes costs nothing extra.
 
 The slice that reaches or crosses quota can enter the receiving node once.
 For a stream, an orderly end requires the controller to have already

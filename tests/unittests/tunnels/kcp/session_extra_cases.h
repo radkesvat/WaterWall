@@ -280,7 +280,6 @@ static void caseParkedReaderEOF(bool server, bool resume)
     setup(&fixture, false, 3000, 3000, 1500);
     endpoint_t *ep = openApp();
     established(ep);
-    fixture.enforce_read_pause = true;
     tunnel_t      *reader      = server ? fixture.service : fixture.source;
     line_t        *line        = server ? ep->service : ep->app;
     tunnel_drain_t write       = {0};
@@ -296,9 +295,11 @@ static void caseParkedReaderEOF(bool server, bool resume)
     pump(10);
     kcp_session_t *sender = server ? ep->server_session : ep->client_session;
     require(ikcp_peeksize(kcpSessionControlBlock(sender)) == 24, "expected a private KCP reply");
-    applicationReadPressure(ep, server, true);
+    // Both replies were in flight. Enforce the hold on the ACKs needed
+    // for the pending upload, which must resume as soon as EOF seals it.
+    fixture.enforce_read_pause = true;
     if (resume)
-        applicationReadPressure(ep, server, false);
+        twfReholdBeforeReplay(&fixture.write_gate);
     require(fixture.wire_pauses[server] == 1 && ! fixture.wire_resumes[server],
             "KCP released a live reader's hold before delivery");
     tunnelCloseAfterInput(reader, line, server);

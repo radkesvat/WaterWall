@@ -134,9 +134,19 @@ static void control(mux_line_t *parent, mux_line_t *child, mux_frame_t frame)
         role->open(t, carrier, frame.cid);
         return;
     }
-    if (! child || child->close_state != kMuxChildCloseOpen || ! tunnelDispatchAdmitCallback(child->l, t))
+    if (! child || child->close_state != kMuxChildCloseOpen)
         return;
-    if (child->pressure && (frame.flags == kMuxFlagFlowPause || frame.flags == kMuxFlagFlowResume))
+    // A final write can still need the peer to resume it. Only feedback
+    // for that drain survives Finish. Incoming Data still requires an active child.
+    const bool feedback = frame.flags == kMuxFlagFlowPause || frame.flags == kMuxFlagFlowResume;
+    if (feedback && tunnelFinishIsDeferred(t, child->l))
+    {
+        if (! tunnelInputHasItem(t, child->l, client) || ! tunnelDispatchHasTime(child->l))
+            return;
+    }
+    else if (! tunnelDispatchAdmitCallback(child->l, t))
+        return;
+    if (child->pressure && feedback)
         muxPressurePeer(&parent->parent_state->pressure,
                         &child->pressure->child,
                         frame.cid,

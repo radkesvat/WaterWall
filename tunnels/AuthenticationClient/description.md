@@ -176,8 +176,10 @@ samples at the next boundary. Charged usage follows its own retry schedule.
 
 UserController enforces each user's `limit.bandwidth.u` and `.d` as actual logical bytes per second, with zero unlimited.
 All lines, controllers and workers referencing this AuthenticationClient share each user's independent directional budget.
-Different clients and users are independent; no distributed allowance is implied. Queued bytes are charged only at onward
-handoff, while first positive arrival starts first-use expiry even before forwarding. Runtime buckets and fair-turn tickets
+Each client enforces its own allowance. The first positive arrival starts first-use expiry.
+Quota counts bytes once when the next tunnel's Payload handler runs. A waiting
+or failed write after that point still counts. Canceling queued data before
+the handler runs costs no quota. Runtime buckets and fair-turn tickets
 migrate across edits of the same membership and remain outside JSON, snapshots and persistence. Multipliers affect quota only. Per user in one AuthenticationClient, queues permit 4 MiB logical bytes,
 8 MiB allocation charge and 1024 direction tickets. Per AuthenticationClient the limits are 64 MiB, 128 MiB and 16384
 tickets, with independently accounted byte/charge and ticket registries. These are not cross-client budgets.

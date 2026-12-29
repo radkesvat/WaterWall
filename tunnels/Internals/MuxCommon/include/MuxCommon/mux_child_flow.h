@@ -11,7 +11,6 @@ typedef struct mux_child_flow_s
     struct mux_child_flow_s *hold_next;
     bool                     peer_flow_paused : 1;      // Peer requested the child's producer pause.
     bool                     parent_write_paused : 1;   // Membership in the parent's local hold FIFO.
-    bool                     capacity_paused : 1;       // WW holds an intact Reactive batch at Mux.
     bool                     wire_paused : 1; // Credit Mux startup, staging, transport, credit or close pressure.
 } mux_child_flow_t;
 

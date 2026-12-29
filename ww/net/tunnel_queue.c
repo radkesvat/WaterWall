@@ -203,7 +203,7 @@ static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, buf
     if (cost->charge > SIZE_MAX - sizeof(*event))
         return false;
     cost->charge += sizeof(*event);
-    const bool parked = dir->parked || event->capacity_wait || inputHeld(slotInput(line, event->start, upstream));
+    const bool parked = dir->parked || inputHeld(slotInput(line, event->start, upstream));
     if (! acquireData(dir, *cost, parked))
         return false;
     dir->queued.charge += cost->charge;
@@ -307,8 +307,7 @@ void dispatchUpdateInput(line_t *line, tunnel_t *t, bool upstream)
     dispatchWakeProgress(line);
 }
 
-/* Keep an empty gate visible to worker drain exactly once. A capacity
- * wait always has a queued record, so it needs no extra inventory entry. */
+/* Keep an empty gate visible to worker drain exactly once. */
 void dispatchSetInputGate(line_t *line, tunnel_t *t, bool upstream, uint8_t mask, bool block)
 {
     line_dispatch_slot_t *slot     = bindDispatchSlot(line, t);
@@ -365,8 +364,6 @@ static void linkReceiverEvent(line_dispatch_slot_t *slot, tunnel_dispatch_entry_
         {
             ++line->directions[up].payloads;
             ++input->payloads;
-            if (entry->capacity_wait)
-                input->capacity = true;
         }
         else
         {
@@ -403,8 +400,6 @@ static void unlinkReceiverEvent(line_dispatch_slot_t *slot, tunnel_dispatch_entr
         {
             --line->directions[up].payloads;
             --input->payloads;
-            if (entry->capacity_wait)
-                input->capacity = false;
         }
         else
             input->finish = false;

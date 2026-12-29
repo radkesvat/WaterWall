@@ -21,6 +21,8 @@ from wwtest.source_policy import line_of, mask_source
 PROGRESS_HOOK = r"onRetry(?:Upstream|Downstream)|onProtocolProgress"
 OBSOLETE_HOOK = r"on(?:Produce|Writable|Resume|Pressure)"
 OBSOLETE_API = (
+    r"payloadAdmission[UD]|tunnelWakePayload|tunnel_(?:payload_(?:plan|admission)|readiness)_t|"
+    r"kPayload(?:Ready|Blocked|Impossible)|"
     r"tunnelCancel(?:Upstream|Downstream)?(?:Producer|Writer|Resume)|tunnel(?:Writer|Resume)Pending|"
     r"tunnelResumeOperation|tunnel_resume_operation_t|kTunnelResume(?:None|Producer|Writer)|"
     r"tunnel(?:Manage(?:Relay)?Input|RelayInput|PressurePending)|kTunnelDecision\w+|"
@@ -56,7 +58,7 @@ OWNER_HELPER = (
     r"tunnel(?:NextUpstream|PrevDownstream)(?:Init|Est|Payload|Finish)|"
     r"tunnelPacket(?:NextUpstream|PrevDownstream)(?:Pause|Resume)|"
     r"tunnelSubmitPayload|tunnelSelectUpstreamInit|"
-    r"tunnel(?:WakePayload|DiscardInput)|"
+    r"tunnelDiscardInput|"
     r"tunnel(?:RequireControlInput|HoldPressure|Release(?:Startup)?InputThen)|"
     r"tunnel(?:WriteDrain|CheckListenerRead|YieldWriter|ConsumerPaused|RetryPending|Startup(?:Hold|Open))|"
     r"tunnelInput(?:Held|Gated|Releasing|HasItem|Bytes|AwaitingResume)?|"
@@ -246,7 +248,9 @@ def check_examples():
         ('log("tunnelResumeOperation"); /* tunnelCancelProducer */ // tunnelWriterPending', []),
         ("my_tunnelWriterPending = true; tunnelCancelWriterJob(t, line);", []),
     ]
-    for name in ("tunnel_feedback_wait_t", "tunnel_decision_kind_t", "tunnelAfterLinkedPayloadFor",
+    for name in ("payloadAdmissionU", "payloadAdmissionD", "tunnelWakePayload", "tunnel_payload_admission_t",
+                 "tunnel_payload_plan_t", "tunnel_readiness_t", "kPayloadReady", "kPayloadBlocked", "kPayloadImpossible",
+                 "tunnel_feedback_wait_t", "tunnel_decision_kind_t", "tunnelAfterLinkedPayloadFor",
                  "tunnelContinueProducer", "tunnelInputBlocked", "tunnelUnblockUpstreamPayload", "tunnelManageInput", "tunnelManageRelayInput", "tunnelRelayInput", "tunnelPressurePending",
                  "kTunnelDecisionPressure", "tunnel_flow_hooks_t", "tunnel_flow_mode_t", "TunnelPressureFn",
                  "fnPauseU", "fnResumeD", "tunnelNextUpstreamPause", "tunnelDownstreamResume", "tunnelResumePending"):

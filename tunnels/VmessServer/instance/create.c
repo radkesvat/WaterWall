@@ -491,8 +491,6 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
     t->fnEstD     = &vmessserverTunnelDownstreamEst;
     t->fnPayloadD        = &vmessserverTunnelDownstreamPayload;
 
-    t->payloadAdmissionD = &vmessserverResponseAdmission;
-
     t->onQuiesceRequest = vmessserverAuthOnQuiesceRequest;
     t->onWorkerQuiesce  = vmessserverAuthOnWorkerQuiesce;
     t->onWorkerStop     = vmessserverAuthOnWorkerStop;

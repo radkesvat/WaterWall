@@ -637,9 +637,10 @@ the line budget aborts the line.
 TLS handshake records can still arrive when the application pauses downloads.
 Once the handshake completes, the application's current hold applies to
 further reads. The dispatcher delivers queued plaintext in order when the
-wire accepts the last handshake flight. Wire or shaping pressure can stop
-replay before the next input. The producer resumes when both holds clear
-and earlier input has drained.
+wire accepts the last handshake flight. If wire pressure arrives after a
+write was allowed, one plaintext batch can still be encrypted. Further
+plaintext waits for the wire and the record shaper. The producer resumes
+when both holds clear and earlier input has drained.
 
 #### Upstream payload behavior
 

@@ -116,12 +116,14 @@ Stream mode:
   Default: `0` (use the large buffer size)
 
 - `split-payload-delay-ms` `(integer)`
-  Non-negative delay between stream-mode split payload buffers when `max-payload-size` is active.
-  Use `0` for immediate queued scheduling only with transports that can tolerate the resulting burst.
-  Default: `1`
+  Non-negative delay between request bursts. In stream mode it applies when
+  `max-payload-size` is active and defaults to `1`. In packet mode it defaults
+  to `0` for unpaced sending. Set a positive delay to space out whole packets
+  when checking integrity across a UDP bridge.
 
 - `split-payload-burst` `(integer)`
-  Number of stream-mode split payload buffers to send before applying `split-payload-delay-ms`.
+  Number of split stream buffers or whole packets to send before applying
+  `split-payload-delay-ms`. A pause preserves the current burst count.
   Default: `1`
 
 - `dest-context` `(object)`

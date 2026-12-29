@@ -30,7 +30,6 @@ static void caseCreditPendingSelection(uint8_t mode, bool retire_health)
     f.prev->fnFinishD               = shutdownSourceFinish;
     muxclient_tstate_t *ts          = tunnelGetState(f.mux);
     ts->flow_control                = kMuxCredit;
-    f.mux->payloadAdmissionU        = NULL;
     ts->concurrency_capacity        = 1;
     ts->keepalive                   = retire_health;
     ts->ping_interval_ms            = 10000;
@@ -97,7 +96,6 @@ static void caseCreditSmallerPeer(void)
     f.prev->fnFinishD           = shutdownSourceFinish;
     muxclient_tstate_t *ts      = tunnelGetState(f.mux);
     ts->flow_control            = kMuxCredit;
-    f.mux->payloadAdmissionU    = NULL;
     line_t             *a       = fixtureOpenChild(&f);
     line_t             *b       = fixtureOpenChild(&f);
     muxclient_lstate_t *parent  = ((muxclient_lstate_t *) lineGetState(a, f.mux))->parent;
@@ -149,7 +147,6 @@ static void caseCreditEarlyPause(void)
     fixtureSetup(&f, kConcurrencyModeFixedConnectionsCount, 1);
     muxclient_tstate_t *ts    = tunnelGetState(f.mux);
     ts->flow_control          = kMuxCredit;
-    f.mux->payloadAdmissionU  = NULL;
     f.next->fnPayloadU        = creditClientPauseDuringSelection;
     f.prev->fnEstD            = creditClientSendInEst;
     line_t             *child = fixtureOpenChild(&f);

@@ -255,9 +255,11 @@ UserController exactly once.
 Packetaddr destinations share a reply queue. If the transport pauses,
 the server stops sending replies and can keep accepting them into that
 queue. At 1 MiB of data including address envelopes or 4 MiB of storage
-charge, it pauses the writer that reached the threshold. Other destinations
-wait when they next write or join. The queue reopens on a writable
-transport at or below both 512 KiB of data and 2 MiB of charge. The hard
+charge, the server pauses replies from all destinations on that carrier,
+including idle and newly joined backends. UDP sockets may drop arrivals
+during the pause. Replies already submitted to WaterWall wait in order.
+All destinations resume on a writable transport at or below both
+512 KiB of data and 2 MiB of charge. The hard
 limits remain 2 MiB of data and 8 MiB of charge per carrier.
 
 The maximum application body is 65,535 bytes plus 16 for authenticated-length

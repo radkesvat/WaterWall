@@ -22,7 +22,6 @@
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/managed_lines.h"
-#include "fixtures/payload_gate.h"
 #include "net/tunnel_dispatch.h"
 #include "wloop_internal.h"
 
@@ -570,15 +569,17 @@ static void caseReleaseAfterParkedPacket(void)
     tosResetProcessApi(true);
     packetstostream_fixture_t fixture;
     flowFixtureSetup(&fixture, false);
-    twf_payload_gate_t gate = {0};
-    twfParkPayload(&gate, fixture.next, fixture.stream_line, true);
+    // The packet handoff crosses lines. Hold the receiver before the
+    // operation returns so its first packet is still waiting in WW.
+    wloopEnterOperation();
     tunnelNextUpstreamPayload(fixture.prev, fixture.packet_line, flowPacket('A'));
-    tunnelHoldPressure(fixture.next, fixture.stream_line, true);
-    tunnelReleaseUpstreamInput(fixture.next, fixture.stream_line);
-    twfRequire(g_packet_source_paused && fixture.trace.next_payload == 0 && ! strchr(fixture.trace.seq, 'r'),
+    tunnelHoldUpstreamInput(fixture.next, fixture.stream_line);
+    wloopLeaveOperation(getCurrentWorkerLoop());
+    twfRequire(linePayloadParked(fixture.stream_line, true) && g_packet_source_paused &&
+                   fixture.trace.next_payload == 0 && ! strchr(fixture.trace.seq, 'r'),
                "Resume overtook the stream handoff");
-    twfReleasePayload(&gate);
-    twfRequire(! g_packet_source_paused && fixture.trace.next_payload == 1 && strchr(fixture.trace.seq, 'r'),
+    tunnelReleaseUpstreamInput(fixture.next, fixture.stream_line);
+    twfRequire(! g_packet_source_paused && fixture.trace.next_payload == 1 && strcmp(fixture.trace.seq, "uPr") == 0,
                "stream delivery stranded the packet producer");
     fixtureTeardown(&fixture);
     tosRequireNoProcessApiCall();
@@ -628,8 +629,8 @@ static void caseCarrierPressure(bool remote_pause)
     tosResetProcessApi(true);
     packetstostream_fixture_t fixture;
     flowFixtureSetup(&fixture, false);
-    twf_payload_gate_t gate = {0};
-    twfParkPayload(&gate, fixture.next, fixture.stream_line, true);
+    // A packet batch can fill the carrier before the worker switches lines.
+    wloopEnterOperation();
     // Choose tiny packets with enough backing storage for the fourth
     // queued handoff to cross Payload high water but stay below 4 MiB.
     const size_t high = kLinePayloadLimit / 2;
@@ -645,12 +646,14 @@ static void caseCarrierPressure(bool remote_pause)
     const buffer_budget_cost_t cost = lineQueuedCost(fixture.stream_line, true);
     twfRequire(cost.charge >= high && cost.charge < kLineQueueLimit / 2 && cost.bytes == 4 * (IP_HLEN + 1),
                "carrier did not reach the intended charge boundary");
-    twfRequire(g_packet_source_paused && fixture.trace.next_payload == 0,
+    packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
+    twfRequire(ls->paused && fixture.trace.next_payload == 0,
                "the packet producer ran through carrier storage pressure");
     if (remote_pause)
         tunnelHoldPressure(fixture.next, fixture.stream_line, true);
-    twfReleasePayload(&gate);
-    twfRequire(g_packet_source_paused == remote_pause && fixture.trace.next_payload == 4,
+    wloopLeaveOperation(getCurrentWorkerLoop());
+    twfRequire(strchr(fixture.trace.seq, 'u') && g_packet_source_paused == remote_pause &&
+                   fixture.trace.next_payload == 4,
                "the carrier lost accepted packets or cleared the remote Pause");
     if (remote_pause)
         tunnelReleaseUpstreamInput(fixture.next, fixture.stream_line);

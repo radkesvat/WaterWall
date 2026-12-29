@@ -1,8 +1,8 @@
 #pragma once
 
 /*
- * MuxClient upstream and MuxServer downstream share the same admission
- * checks. Exercise them through WW with a real delivery grant, a paused
+ * MuxClient upstream and MuxServer downstream share the same writer
+ * queue. Exercise them through WW with a real delivery grant, a paused
  * carrier and independent sibling writers. Every queued frame charge
  * includes its WW record. Fixture ratios scale the byte limits to KiB.
  */
@@ -22,6 +22,11 @@ static tunnel_payload_result_t pqWriteGranted(pq_fixture_t *f, line_t *line, sbu
 {
     tunnel_payload_delivery_t delivery = pqGrant(grant);
     return tunnelSubmitPayload(pqSource(f), line, ! kReceiveUp, buf, admitted, &delivery);
+}
+
+static bool pqGranted(const pq_grant_t *grant)
+{
+    return grant->commits == 1 && grant->settlements == 1 && grant->delivered;
 }
 
 static void pqFillWriters(pq_fixture_t *f, size_t first, size_t second)
@@ -133,24 +138,29 @@ static void caseWriterShortage(bool below_resume, bool established, bool close_s
     bool       marker           = false;
     pq_grant_t grant            = {.result = kDeliveryAccept};
     sbuf_t    *buf              = pqChargedBuffer(required);
-    twfRequire(pqWriteGranted(&f, f.child_l, buf, &grant, &marker) == kTunnelPayloadQueued && marker,
-               "an inline shortage did not transfer to WW");
+    const size_t retained         = sbufGetQueueCharge(buf) + tunnelInputSegmentSize();
+    twfRequire(pqWriteGranted(&f, f.child_l, buf, &grant, &marker) == kTunnelPayloadInline && marker,
+               "an inline shortage failed to enter the writer");
     muxTestSettle();
-    twfRequire(! grant.commits && ! grant.settlements && ! pqDeliveries && child->writer && pqHeld(f.child_l) &&
-                   child->child_flow.capacity_paused && ! child->child_flow.parent_write_paused &&
+    twfRequire(pqGranted(&grant) && ! pqDeliveries && child->writer && pqHeld(f.child_l) &&
+                   pqWriterWaiting(&f, f.child_l) && ! child->child_flow.parent_write_paused &&
                    child->open_frame_submitted == established && ! pqOutput(&f)->sources_throttled &&
                    muxOutputCharge(pqOutput(&f)) == pqFrameCharge(1024) + residual &&
-                   lineQueuedCost(f.child_l, ! kReceiveUp).charge == required &&
-                   linePayloadParked(f.child_l, ! kReceiveUp) && ! tunnelDispatchHasRunnableEntries(f.child_l),
-               "temporary shortage failed to park only the writer whose batch did not fit");
-    twfRequire(wloopProcessEvents(f.env.loop, 0) == 0 && ! grant.commits, "a capacity wait polled instead of sleeping");
+                   lineInputCost(f.child_l, ! kReceiveUp).charge == retained &&
+                   lineDrainableCost(f.child_l, ! kReceiveUp).charge == retained &&
+                   ! lineQueuedPayloadCount(f.child_l, ! kReceiveUp) && ! tunnelDispatchHasRunnableEntries(f.child_l),
+               "temporary shortage failed to retain only the writer whose batch did not fit");
+    twfRequire(wloopProcessEvents(f.env.loop, 0) == 0 && pqGranted(&grant),
+               "a capacity wait polled instead of sleeping");
     pqWaitForProduction(f.child_l, pqReady);
     if (close_source)
     {
         pqFinish(f.mux, f.child_l);
-        twfRequire(f.child_l->close_deadline_ms && ! grant.commits && ! (lineCanStartWork(f.child_l, pqSource(&f))) &&
-                       f.child_l->backlog_count == 2 && lineQueuedCost(f.child_l, ! kReceiveUp).charge == required,
-                   "Finish bypassed the parked Payload or failed to start its deadline");
+        muxTestSettle();
+        twfRequire(f.child_l->close_deadline_ms && pqGranted(&grant) && ! lineCanStartWork(f.child_l, pqSource(&f)) &&
+                       tunnelFinishIsDeferred(f.mux, f.child_l) &&
+                       lineInputCost(f.child_l, ! kReceiveUp).charge == retained,
+                   "Finish bypassed the retained Data or failed to start its deadline");
     }
     else
         pqPauseAt = 1;
@@ -160,7 +170,7 @@ static void caseWriterShortage(bool below_resume, bool established, bool close_s
         twfRequire(pqDeliveries == 1 && grant.commits == 1 && grant.settlements == 1 && grant.delivered && marker &&
                        ! child->writer && child->open_frame_submitted &&
                        muxOutputCharge(pqOutput(&f)) == residual + required && pqOutput(&f)->sources_throttled &&
-                       ! lineQueuedCost(f.child_l, ! kReceiveUp).charge,
+                       ! lineInputCost(f.child_l, ! kReceiveUp).charge,
                    "the first pop failed to admit exactly one whole writer turn");
         pqReleaseParent(&f);
     }
@@ -176,6 +186,129 @@ static void caseWriterShortage(bool below_resume, bool established, bool close_s
                    (! close_source || frames[data + 1].flags == kMuxFlagClose) && ! muxOutputCharge(pqOutput(&f)) &&
                    pqRetries == ! close_source,
                "the accepted writer, requested retry or ordered Close was lost or duplicated");
+    fixtureTeardown(&f);
+}
+
+static void caseDeferredWriterPeerPause(bool empty)
+{
+    twfSetCase(empty ? "a deferred empty Data item still precedes Close after peer Resume"
+                     : "a peer hold can outlast the capacity wait on the final Data");
+    pq_fixture_t f;
+    pqSetup(&f);
+    pqWriterLimits(&f, 8192, 7168, 4096);
+    pqFillWriters(&f, 1024, 5120);
+    pq_state_t *child           = lineGetState(f.child_l, f.mux);
+    child->open_frame_submitted = true;
+    pq_grant_t grant            = {.result = kDeliveryAccept};
+    bool       marker           = false;
+    sbuf_t    *buf              = pqChargedBuffer(3072);
+    if (empty)
+        sbufSetLength(buf, 0);
+    const size_t cost = sbufGetQueueCharge(buf) + tunnelInputSegmentSize();
+    twfRequire(pqWriteGranted(&f, f.child_l, buf, &grant, &marker) == kTunnelPayloadInline && marker &&
+                   pqGranted(&grant) && pqWriterWaiting(&f, f.child_l),
+               "the final writer did not enter its capacity wait");
+    uint8_t signal[kMuxFrameLength];
+    writeFrameHeader(signal, 0, kMuxFlagFlowPause, kTestChildCid);
+    pqReceiveBytes(&f, signal, sizeof(signal));
+    muxTestSettle();
+    pqFinish(f.mux, f.child_l);
+    muxTestSettle();
+    const uint64_t deadline = f.child_l->close_deadline_ms;
+    twfRequire(deadline && tunnelFinishIsDeferred(f.mux, f.child_l) && child->child_flow.peer_flow_paused &&
+                   ! pqDeliveries && child->writer,
+               "the peer hold or the final Data was lost at Finish");
+    pqReleaseParent(&f);
+    twfRequire(pqDeliveries == 2 && ! muxOutputCharge(pqOutput(&f)) && pqGranted(&grant) &&
+                   lineInputCost(f.child_l, ! kReceiveUp).charge == cost && f.child_l->close_deadline_ms == deadline &&
+                   tunnelFinishIsDeferred(f.mux, f.child_l) && ! tunnelDispatchHasRunnableEntries(f.child_l),
+               "freeing carrier space bypassed peer pressure or changed the close deadline");
+    writeFrameHeader(signal, 0, kMuxFlagFlowResume, kTestChildCid);
+    pqReceiveBytes(&f, signal, sizeof(signal));
+    muxTestSettle();
+    frame_view_t frames[4];
+    twfRequire(! lineIsAlive(f.child_l) && ! f.child_l->aborting && lineIsAlive(f.parent_l) && pqGranted(&grant) &&
+                   ! lineInputCost(f.child_l, ! kReceiveUp).charge && ! muxOutputCharge(pqOutput(&f)) &&
+                   parseFrames(f.capture, f.trace.capture_len, frames, 4) == 4 && frames[0].cid == 100 &&
+                   frames[1].cid == 101 && frames[2].cid == kTestChildCid && frames[2].flags == kMuxFlagData &&
+                   frames[2].length == (unsigned) ! empty && (empty || frames[2].data[0] == 17) &&
+                   frames[3].cid == kTestChildCid && frames[3].flags == kMuxFlagClose,
+               "peer Resume lost or duplicated the deferred Data or Close");
+    fixtureTeardown(&f);
+}
+
+typedef enum
+{
+    kPeerCloses,
+    kCarrierCloses,
+    kCarrierSealedBeforeFinish
+} pq_writer_loss_t;
+
+static void caseDeferredWriterWithHeldReply(pq_writer_loss_t loss)
+{
+    twfSetCase("a reply beyond a closing relay survives loss of its deferred writer");
+    pq_fixture_t f;
+    pqSetupThreshold(&f);
+    ((pq_state_t *) lineGetState(f.child_l, f.mux))->open_frame_submitted = true;
+    pqWriterLimits(&f, 32768, 24576, 0);
+    pqParentPause(&f);
+    pqSend(f.mux, f.child_l, pqChargedBuffer(16384));
+    muxTestSettle();
+
+    // The endpoint has accepted a reply through the relay. The relay can
+    // finish its own work while the endpoint still owes that delivery.
+    frameBlock(&f, f.child_l);
+    uint8_t input[kMuxFrameLength + 1];
+    appendInputFrame(input, 0, kTestChildCid, kMuxFlagData, 1, 'x');
+    pqReceiveBytes(&f, input, sizeof(input));
+    muxTestSettle();
+    twfRequire(tunnelReceiverPayloadPending(pqSource(&f), f.child_l, kReceiveUp) && ! pqChildDeliveries(&f),
+               "the reply did not reach the held endpoint");
+
+    pqSend(f.mux, f.child_l, pqChargedBuffer(17024));
+    muxTestSettle();
+    twfRequire(pqWriterWaiting(&f, f.child_l), "the final write did not wait for carrier capacity");
+    if (loss == kCarrierSealedBeforeFinish)
+    {
+        // The carrier stops accepting output before its last read and
+        // Finish run. The relay can close in that interval.
+        tunnelHoldInput(f.mux, f.parent_l, kReceiveUp);
+        writeFrameHeader(input, 0, kMuxFlagFlowResume, kTestChildCid);
+        pqReceiveBytes(&f, input, kMuxFrameLength);
+        pqLoseFixtureParent(&f, f.parent_l);
+        muxTestSettle();
+        twfRequire(tunnelOutputSealed(f.mux, f.parent_l, ! kReceiveUp) &&
+                       tunnelReceiverPayloadPending(f.mux, f.parent_l, kReceiveUp),
+                   "the carrier did not seal behind its earlier input");
+    }
+    tunnelCloseFrom(f.hops[0], f.child_l);
+    muxTestSettle();
+    const uint64_t deadline = f.child_l->close_deadline_ms;
+    twfRequire(deadline && tunnelFinishIsDeferred(f.mux, f.child_l) && frameQueued(f.child_l) == 1,
+               "the relay did not leave independent drains on both sides");
+    if (loss == kCarrierSealedBeforeFinish)
+        tunnelReleaseInput(f.mux, f.parent_l, kReceiveUp);
+    else if (loss == kCarrierCloses)
+        pqLoseFixtureParent(&f, f.parent_l);
+    else
+    {
+        writeFrameHeader(input, 0, kMuxFlagClose, kTestChildCid);
+        pqReceiveBytes(&f, input, kMuxFrameLength);
+    }
+    muxTestSettle();
+    twfRequire(lineIsAlive(f.child_l) && ! f.child_l->aborting && f.child_l->close_deadline_ms == deadline &&
+                   frameQueued(f.child_l) == 1 && ! pqChildDeliveries(&f) &&
+                   ! (kReceiveUp ? f.trace.next_finish : f.trace.prev_finish),
+               "canceling the deferred writer also canceled the endpoint's accepted reply");
+    twfRequire(! lineTunnelIsAttached(f.child_l, f.mux) && ! lineInputCost(f.child_l, ! kReceiveUp).charge &&
+                   lineIsAlive(f.parent_l) == (loss == kPeerCloses),
+               "the canceled writer leaked input or changed the carrier lifetime");
+    frameUnblock(&f, f.child_l);
+    muxTestSettle();
+    twfRequire(! lineIsAlive(f.child_l) && ! f.child_l->aborting && pqChildDeliveries(&f) == 1 &&
+                   f.trace.capture_len == 1 && f.capture[0] == 'x' &&
+                   (kReceiveUp ? f.trace.next_finish : f.trace.prev_finish) == 1,
+               "the endpoint did not receive its reply and one Finish");
     fixtureTeardown(&f);
 }
 
@@ -251,7 +384,7 @@ static void caseDepartedReader(bool backlog)
 
 static void caseGrantPassesTurn(bool reject)
 {
-    twfSetCase("a queued grant denial or a peer-held writer passes its turn without a second pop");
+    twfSetCase("a denied grant or peer-held writer lets the next writer proceed without a pop");
     pq_fixture_t f;
     pqSetup(&f);
     pqWriterLimits(&f, 8192, 7168, 4096);
@@ -260,33 +393,30 @@ static void caseGrantPassesTurn(bool reject)
     line_t     *young  = pqSibling(&f, parent, 102);
     pq_grant_t  older = {.result = reject ? kDeliveryDrop : kDeliveryAccept}, later = {.result = kDeliveryAccept};
     bool        first = false, second = false;
-    twfRequire(pqWriteGranted(&f, f.child_l, pqChargedBuffer(3072), &older, &first) == kTunnelPayloadQueued &&
-                   pqWriteGranted(&f, young, pqChargedBuffer(512), &later, &second) == kTunnelPayloadQueued && first &&
-                   second && ! older.commits && ! later.commits &&
-                   muxOutputCharge(pqOutput(&f)) == pqFrameCharge(1024) + pqFrameCharge(5120),
-               "a younger fitting writer jumped a pending turn");
+    twfRequire(pqWriteGranted(&f, f.child_l, pqChargedBuffer(3072), &older, &first) ==
+                       (reject ? kTunnelPayloadRefused : kTunnelPayloadInline) &&
+                   first == ! reject && older.commits == 1 && older.settlements == 1 && older.delivered == ! reject &&
+                   pqWriteGranted(&f, young, pqChargedBuffer(512), &later, &second) == kTunnelPayloadInline && second &&
+                   pqGranted(&later),
+               "writer entry did not settle both grants exactly once");
     if (! reject)
     {
+        twfRequire(pqWriterWaiting(&f, f.child_l) && pqWriterWaiting(&f, young) &&
+                       muxOutputCharge(pqOutput(&f)) == pqFrameCharge(1024) + pqFrameCharge(5120),
+                   "a younger fitting writer jumped a pending turn");
         uint8_t signal[kMuxFrameLength];
         writeFrameHeader(signal, 0, kMuxFlagFlowPause, kTestChildCid);
         pqReceiveBytes(&f, signal, sizeof(signal));
     }
-    else
-    {
-        pqPauseAt = 1;
-        pqReleaseParent(&f);
-    }
     muxTestSettle();
-    twfRequire(older.commits == (unsigned) reject && older.settlements == (unsigned) reject && ! older.delivered &&
-                   later.commits == 1 && later.settlements == 1 && later.delivered &&
-                   muxOutputCharge(pqOutput(&f)) ==
-                       pqFrameCharge(5120) + pqFrameCharge(512) + (reject ? 0 : pqFrameCharge(1024)),
+    twfRequire(older.commits == 1 && older.settlements == 1 && older.delivered == ! reject && pqGranted(&later) &&
+                   ! pqHeld(young) &&
+                   muxOutputCharge(pqOutput(&f)) == pqFrameCharge(5120) + pqFrameCharge(512) + pqFrameCharge(1024),
                "the eligible successor waited for unrelated capacity");
     pqReleaseParent(&f);
     if (! reject)
     {
-        twfRequire(! older.commits && linePayloadParked(f.child_l, ! kReceiveUp),
-                   "a capacity release cleared a peer hold");
+        twfRequire(pqGranted(&older) && pqWriterWaiting(&f, f.child_l), "a capacity release cleared a peer hold");
         uint8_t signal[kMuxFrameLength];
         writeFrameHeader(signal, 0, kMuxFlagFlowResume, kTestChildCid);
         pqReceiveBytes(&f, signal, sizeof(signal));
@@ -316,8 +446,10 @@ static void caseImpossibleSingle(bool empty, bool earlier_handoff)
     if (earlier_handoff)
     {
         line_t *sibling = pqSibling(&f, parent, 100);
-        twfParkPayload(&gate, pqParentSink(&f), f.parent_l, ! kReceiveUp);
+        wloopEnterOperation();
         pqSend(f.mux, sibling, pqChargedBuffer(512));
+        twfParkPayload(&gate, pqParentSink(&f), f.parent_l, ! kReceiveUp);
+        wloopLeaveOperation(f.env.loop);
         muxTestSettle();
         twfRequire(linePayloadParked(f.parent_l, ! kReceiveUp) && ! pqDeliveries,
                    "older carrier delivery was not parked at its receiver");
@@ -327,11 +459,11 @@ static void caseImpossibleSingle(bool empty, bool earlier_handoff)
     sbuf_t    *input  = pqChargedBuffer(3072);
     if (empty)
         sbufSetLength(input, 0);
-    twfRequire(pqWriteGranted(&f, f.child_l, input, &grant, &marker) == kTunnelPayloadRefused && ! marker,
-               "a single oversized frame bypassed the carrier budget");
+    twfRequire(pqWriteGranted(&f, f.child_l, input, &grant, &marker) == kTunnelPayloadInline && marker,
+               "an oversized frame did not reach the writer");
     muxTestSettle();
-    twfRequire(! grant.commits && grant.settlements == 1 && ! grant.delivered && ! pqDeliveries &&
-                   ! lineIsAlive(f.child_l) && f.child_l->aborting && lineIsAlive(f.parent_l) == ! established,
+    twfRequire(pqGranted(&grant) && ! pqDeliveries && ! lineIsAlive(f.child_l) && f.child_l->aborting &&
+                   lineIsAlive(f.parent_l) == ! established,
                "a refused single frame settled incorrectly or failed the wrong endpoint");
     if (earlier_handoff && ! established)
     {
@@ -409,32 +541,33 @@ static void pqCancelWriter(pq_fixture_t *f, pq_wait_end_t end, bool controls)
     if (controls)
     {
         // Only the two Est events and the action discarding the
-        // uncommitted writer can run. Close waits at this Mux slot.
+        // retained writer can run. Close waits at this Mux slot.
         twfRequire(f->child_l->close_deadline_ms && ! lineCanStartWork(f->child_l, f->mux) &&
-                       linePayloadParked(f->child_l, ! kReceiveUp) && lineRunnableEventCount(f->child_l) == 3,
+                       tunnelInputHasItem(f->mux, f->child_l, ! kReceiveUp) && lineRunnableEventCount(f->child_l) == 3,
                    "companion close bypassed earlier writer input or blocked its Est events");
         if (end == kCancelCarrier)
             muxAdvanceToDeadline(f->child_l);
         wloopLeaveOperation(f->env.loop);
     }
     muxTestSettle();
-    if (controls)
-        twfRequire(f->child_l->aborting == (end == kCancelCarrier),
-                   "the pending retirement lost its deadline or aborted before expiry");
     if (lineIsAlive(f->parent_l))
         pqReleaseParent(f);
     muxClockUs = 0;
 }
 
-static void caseWriterCancellation(pq_wait_end_t end, bool controls)
+static void caseWriterCancellation(pq_wait_end_t end, bool controls, bool deferred)
 {
-    twfSetCase("canceling a parked writer settles its one grant and suppresses uncommitted output");
+    twfSetCase(deferred ? "loss during deferred Finish drops retained Data without repeating its grant"
+                        : "canceling a retained writer preserves one grant and suppresses unstaged output");
     pq_fixture_t f;
     pqSetup(&f);
     pqWriterLimits(&f, 32768, 24576, 0);
     pqFillWriters(&f, 16384, 0);
+    if (end == kCancelPeer)
+        ((pq_state_t *) lineGetState(f.child_l, f.mux))->open_frame_submitted = true;
     buffer_budget_t input;
-    const size_t    cost = pqFrameCharge(17024);
+    sbuf_t         *buf  = pqChargedBuffer(17024);
+    const size_t    cost = sbufGetQueueCharge(buf) + tunnelInputSegmentSize();
     if (end == kCancelInputOverflow)
     {
         bufferbudgetInit(&input, (buffer_budget_cost_t) {SIZE_MAX, cost});
@@ -442,18 +575,23 @@ static void caseWriterCancellation(pq_wait_end_t end, bool controls)
     }
     pq_grant_t grant  = {.result = kDeliveryAccept};
     bool       marker = false;
-    twfRequire(pqWriteGranted(&f, f.child_l, pqChargedBuffer(17024), &grant, &marker) == kTunnelPayloadQueued &&
-                   marker && ! grant.commits && ! grant.settlements &&
-                   lineQueuedCost(f.child_l, ! kReceiveUp).charge == cost && linePayloadParked(f.child_l, ! kReceiveUp),
+    twfRequire(pqWriteGranted(&f, f.child_l, buf, &grant, &marker) == kTunnelPayloadInline && marker &&
+                   pqGranted(&grant) && lineInputCost(f.child_l, ! kReceiveUp).charge == cost &&
+                   pqWriterWaiting(&f, f.child_l),
                "the cancellation target did not retain the original Payload");
-    if (end == kCancelExpiry)
+    if (deferred)
+    {
         pqFinish(f.mux, f.child_l);
+        muxTestSettle();
+        twfRequire(tunnelFinishIsDeferred(f.mux, f.child_l), "capacity wait did not defer Finish before cancellation");
+    }
     pqCancelWriter(&f, end, controls);
     const bool lost = end == kCancelCarrier || end == kCancelShutdown;
-    twfRequire(! lineIsAlive(f.child_l) && lineIsAlive(f.parent_l) == ! lost && ! grant.commits &&
-                   grant.settlements == 1 && ! grant.delivered && marker &&
-                   ! lineQueuedCost(f.child_l, ! kReceiveUp).charge,
-               "a canceled delivery committed its grant, retained charge or killed an unrelated stream");
+    // The carrier case with queued controls explicitly expires the child.
+    const bool orderly = end == kCancelPeer || (end == kCancelCarrier && ! controls);
+    twfRequire(! lineIsAlive(f.child_l) && f.child_l->aborting == ! orderly && lineIsAlive(f.parent_l) == ! lost &&
+                   pqGranted(&grant) && marker && ! lineInputCost(f.child_l, ! kReceiveUp).charge,
+               "a canceled writer changed its grant, retained charge or killed an unrelated stream");
     if (end == kCancelInputOverflow)
         bufferbudgetAssertEmpty(&input);
     if (! lost)
@@ -544,8 +682,8 @@ static void casePairFairness(void)
     pqFinish(f.mux, f.child_l);
     pqSend(f.mux, last, pqChargedBuffer(512));
     muxTestSettle();
-    twfRequire(tunnelFinishIsDeferred(f.mux, f.child_l) && linePayloadParked(first, true) &&
-                   linePayloadParked(last, true) && ! pqDeliveries,
+    twfRequire(tunnelFinishIsDeferred(f.mux, f.child_l) && pqWriterWaiting(&f, first) && pqWriterWaiting(&f, last) &&
+                   ! pqDeliveries,
                "an empty connection overtook Data or a younger writer overtook the pair");
     pqReleaseParent(&f);
     frame_view_t frames[5];
@@ -571,7 +709,7 @@ static void pqImpossibleSettlement(void *context, bool delivered)
 
 static void caseImpossibleGrant(bool established)
 {
-    twfSetCase("a permanently oversized split batch refuses before grant commit and never retries");
+    twfSetCase("an oversized split batch fails after one grant and never publishes a prefix");
     pq_fixture_t f;
     pqSetup(&f);
     pqWriterLimits(&f, 2U * kMuxMaxDataFrameLength, kMuxMaxDataFrameLength, 0);
@@ -587,14 +725,13 @@ static void caseImpossibleGrant(bool established)
                                    ! kReceiveUp,
                                    makePatternPayload(&f, 2U * kMuxMaxDataFrameLength),
                                    &marker,
-                                   &delivery) == kTunnelPayloadRefused &&
-                   ! marker,
-               "impossible split batch claimed admission");
+                                   &delivery) == kTunnelPayloadInline &&
+                   marker,
+               "impossible split batch failed to enter the writer");
     muxTestSettle();
-    twfRequire(! grant.commits && grant.settlements == 1 && ! grant.delivered && ! pqDeliveries &&
-                   ! lineIsAlive(f.child_l) && f.child_l->aborting && lineIsAlive(f.parent_l) == ! established &&
-                   lineIsAlive(sibling) == ! established,
-               "oversized batch committed, emitted a prefix or applied the wrong CID policy");
+    twfRequire(pqGranted(&grant) && ! pqDeliveries && ! lineIsAlive(f.child_l) && f.child_l->aborting &&
+                   lineIsAlive(f.parent_l) == ! established && lineIsAlive(sibling) == ! established,
+               "oversized batch changed its grant, emitted a prefix or applied the wrong CID policy");
     fixtureTeardown(&f);
 }
 
@@ -664,19 +801,19 @@ static void caseDelayedBatch(bool missing_record, bool splice)
     pqWriterLimits(&f, limit, limit - 1, 0);
     pqFillWriters(&f, kPrevious, 0);
     mux_parent_output_t *output = pqOutput(&f);
-    const size_t cost   = sbufGetQueueCharge(input) + tunnelQueuedEventSize();
+    const size_t         cost   = sbufGetQueueCharge(input) + tunnelInputSegmentSize();
     pq_grant_t   grant  = {.result = kDeliveryAccept};
     bool         marker = false;
-    twfRequire(pqWriteGranted(&f, f.child_l, input, &grant, &marker) == kTunnelPayloadQueued && marker &&
-                   ! grant.commits && ! grant.settlements && ! pqDeliveries && muxOutputCount(output) == 1 &&
+    twfRequire(pqWriteGranted(&f, f.child_l, input, &grant, &marker) == kTunnelPayloadInline && marker &&
+                   pqGranted(&grant) && ! pqDeliveries && muxOutputCount(output) == 1 &&
                    muxOutputCharge(output) == pqFrameCharge(kPrevious) &&
-                   lineQueuedCost(f.child_l, ! kReceiveUp).charge == cost && linePayloadParked(f.child_l, ! kReceiveUp),
-               "the blocked batch consumed a grant or published a prefix");
+                   lineInputCost(f.child_l, ! kReceiveUp).charge == cost && pqWriterWaiting(&f, f.child_l),
+               "the blocked batch lost its charge, changed its grant or published a prefix");
     pqPauseAt = 1;
     pqReleaseParent(&f);
     twfRequire(pqDeliveries == 1 && grant.commits == 1 && grant.settlements == 1 && grant.delivered &&
                    muxOutputCount(output) == 2 && muxOutputCharge(output) <= batch &&
-                   (splice || muxOutputCharge(output) == batch) && ! lineQueuedCost(f.child_l, ! kReceiveUp).charge,
+                   (splice || muxOutputCharge(output) == batch) && ! lineInputCost(f.child_l, ! kReceiveUp).charge,
                "the previous pop did not admit the whole batch atomically");
     pqReleaseParent(&f);
     frame_view_t   frames[4];
@@ -705,13 +842,12 @@ static void caseWriterReuse(void)
     pq_state_t *parent = lineGetState(f.parent_l, f.mux);
     pq_grant_t  grant  = {.result = kDeliveryAccept};
     bool        marker = false;
-    twfRequire(pqWriteGranted(&f, f.child_l, pqChargedBuffer(17024), &grant, &marker) == kTunnelPayloadQueued &&
-                   marker && linePayloadParked(f.child_l, ! kReceiveUp),
+    twfRequire(pqWriteGranted(&f, f.child_l, pqChargedBuffer(17024), &grant, &marker) == kTunnelPayloadInline &&
+                   marker && pqGranted(&grant) && pqWriterWaiting(&f, f.child_l),
                "the writer did not wait for a carrier pop");
     tunnelFailLine(f.mux, f.child_l);
     muxTestSettle();
-    twfRequire(! lineIsAlive(f.child_l) && ! parent->parent_state->writer_head && ! grant.commits &&
-                   grant.settlements == 1 && ! grant.delivered,
+    twfRequire(! lineIsAlive(f.child_l) && ! parent->parent_state->writer_head && pqGranted(&grant),
                "the canceled writer held its turn or failed to settle");
 
     mux_frame_observer_t **cursor = &f.observers;
@@ -728,9 +864,8 @@ static void caseWriterReuse(void)
 #endif
     f.child_l = fresh;
     pqReleaseParent(&f);
-    twfRequire(lineCanStartWork(fresh, f.mux) && ! grant.commits && grant.settlements == 1 &&
-                   ! lineQueuedCost(fresh, ! kReceiveUp).charge && ! frameCost(fresh).charge &&
-                   ! linePayloadAttempts(fresh, ! kReceiveUp),
+    twfRequire(lineCanStartWork(fresh, f.mux) && pqGranted(&grant) && ! lineInputCost(fresh, ! kReceiveUp).charge &&
+                   ! frameCost(fresh).charge && ! linePayloadAttempts(fresh, ! kReceiveUp),
                "a late wake delivered to or closed a reused line");
     pqSend(f.mux, fresh, pqChargedBuffer(512));
     muxTestSettle();
@@ -754,8 +889,7 @@ static void pqRefillControl(tunnel_t *t, line_t *line)
     pq_fixture_t *f     = pqFixture;
     pq_state_t   *child = lineGetState(line, t);
     muxReactiveWakeWriter(child->parent);
-    twfRequire(line == pqRefillChild && ! linePayloadParked(f->child_l, ! kReceiveUp) &&
-                   lineQueuedPayloadCount(f->child_l, ! kReceiveUp) == 1,
+    twfRequire(line == pqRefillChild && pqWriterWaiting(f, f->child_l) && f->child_l->progress_ready,
                "the competing control did not run between selection and entry");
     pqRefillChild = NULL;
     twfRequire(tunnelConsumerPaused(t, line, kReceiveUp), "the writer lost its competing Pause");
@@ -790,20 +924,20 @@ static void caseWriterRecheck(bool throttle)
     line_t    *later   = pqSibling(&f, parent, 103);
     pq_grant_t grant   = {.result = kDeliveryAccept};
     bool       marker  = false;
-    twfRequire(pqWriteGranted(&f, f.child_l, pqChargedBuffer(3072), &grant, &marker) == kTunnelPayloadQueued &&
-                   marker && linePayloadParked(f.child_l, ! kReceiveUp),
+    twfRequire(pqWriteGranted(&f, f.child_l, pqChargedBuffer(3072), &grant, &marker) == kTunnelPayloadInline &&
+                   marker && pqGranted(&grant) && pqWriterWaiting(&f, f.child_l),
                "the oldest writer did not wait for space");
     mux_writer_wait_t *first        = parent->parent_state->writer_head;
     pqParentSink(&f)->pqPayloadSlot = pqPopForRefill;
     f.mux->fnEstD                   = pqRefillControl;
     pqPauseAt = 1;
     pqReleaseParent(&f);
-    twfRequire(! pqRefillChild && ! grant.commits && ! grant.settlements &&
-                   first == parent->parent_state->writer_head && linePayloadParked(f.child_l, ! kReceiveUp) &&
-                   muxOutputCharge(pqOutput(&f)) == after && pqOutput(&f)->sources_throttled == throttle,
-               "retry changed the selected turn or committed despite a competing control");
+    twfRequire(! pqRefillChild && pqGranted(&grant) && first == parent->parent_state->writer_head &&
+                   pqWriterWaiting(&f, f.child_l) && muxOutputCharge(pqOutput(&f)) == after &&
+                   pqOutput(&f)->sources_throttled == throttle,
+               "retry changed the selected turn or staged Data despite a competing control");
     pqSend(f.mux, later, pqChargedBuffer(512));
-    twfRequire(linePayloadParked(later, ! kReceiveUp) && muxOutputCharge(pqOutput(&f)) == after,
+    twfRequire(pqWriterWaiting(&f, later) && muxOutputCharge(pqOutput(&f)) == after,
                "the second wait let a younger writer bypass the older one");
     pqReleaseParent(&f);
     frame_view_t   frames[6];
@@ -827,16 +961,15 @@ static void caseCapacityAfterControl(void)
     line_t     *control = pqSibling(&f, parent, 102);
     pq_grant_t  grant   = {.result = kDeliveryAccept};
     bool        marker  = false;
-    twfRequire(pqWriteGranted(&f, f.child_l, pqChargedBuffer(17024), &grant, &marker) == kTunnelPayloadQueued &&
-                   marker && linePayloadParked(f.child_l, ! kReceiveUp) && ! pqOutput(&f)->sources_throttled,
+    twfRequire(pqWriteGranted(&f, f.child_l, pqChargedBuffer(17024), &grant, &marker) == kTunnelPayloadInline &&
+                   marker && pqGranted(&grant) && pqWriterWaiting(&f, f.child_l) && ! pqOutput(&f)->sources_throttled,
                "the writer did not wait solely for carrier capacity");
 
     // A control can throttle the carrier without adding a source hold.
     tunnelHoldPressure(pqSource(&f), control, kReceiveUp);
     muxTestSettle();
     mux_parent_state_t *state = parent->parent_state;
-    twfRequire(pqOutput(&f)->sources_throttled && ! state->local_holds.head && state->writer_head && ! grant.commits &&
-                   ! grant.settlements,
+    twfRequire(pqOutput(&f)->sources_throttled && ! state->local_holds.head && state->writer_head && pqGranted(&grant),
                "the control did not cross high water independently of a Data writer");
     pqReleaseParent(&f);
 
@@ -850,26 +983,19 @@ static void caseCapacityAfterControl(void)
     fixtureTeardown(&f);
 }
 
-static bool pqObserveBeforePark(void *context, size_t charge, bool parked)
+static void caseCarrierExpiryDuringWrite(void)
 {
-    pq_fixture_t *f = context;
-    if (charge)
-        twfRequire(parked && ! f->parent_l->aborting,
-                   "the admission probe initiated carrier cleanup before WW retained the event");
-    return true;
-}
-
-static void caseCarrierExpiryDuringAdmission(void)
-{
-    twfSetCase("a pure writer check sees carrier expiry and parking starts the abort before the sweep");
+    twfSetCase("a writer detects carrier expiry and starts its abort before the sweep");
     pq_fixture_t f;
     pqSetup(&f);
     const bool  up      = ! kReceiveUp;
     pq_state_t *parent  = lineGetState(f.parent_l, f.mux);
     line_t     *sibling = pqSibling(&f, parent, 100);
     twf_payload_gate_t gate    = {0};
-    twfParkPayload(&gate, pqParentSink(&f), f.parent_l, up);
+    wloopEnterOperation();
     pqSend(f.mux, sibling, pqChargedBuffer(512));
+    twfParkPayload(&gate, pqParentSink(&f), f.parent_l, up);
+    wloopLeaveOperation(f.env.loop);
     muxTestSettle();
     tunnelCloseAfterInput(pqParentSink(&f), f.parent_l, up);
     muxTestSettle();
@@ -881,19 +1007,17 @@ static void caseCarrierExpiryDuringAdmission(void)
                "a read-only check started teardown or allowed expired output");
     buffer_budget_t writer;
     bufferbudgetInit(&writer, (buffer_budget_cost_t) {SIZE_MAX, 8192});
-    const tunnel_budget_observer_t observer = {.context = &f, .update = pqObserveBeforePark};
     twfRequire(lineTryRebindBudget(f.mux, f.child_l, up, &writer, 8192), "writer budget override failed");
-    lineObserveBudget(f.mux, f.child_l, up, &observer);
     pq_grant_t grant  = {.result = kDeliveryAccept};
     bool       marker = false;
     wloopEnterOperation();
-    twfRequire(pqWriteGranted(&f, f.child_l, pqChargedBuffer(512), &grant, &marker) == kTunnelPayloadQueued && marker &&
-                   ! grant.commits && ! grant.settlements && f.parent_l->aborting && linePayloadParked(f.child_l, up),
-               "an expired carrier committed a grant or left expiry to a timer sweep");
+    twfRequire(pqWriteGranted(&f, f.child_l, pqChargedBuffer(512), &grant, &marker) == kTunnelPayloadInline && marker &&
+                   pqGranted(&grant) && f.parent_l->aborting && ! pqDeliveries,
+               "writer ignored an expired carrier or left expiry to a timer sweep");
     wloopLeaveOperation(f.env.loop);
     muxTestSettle();
-    twfRequire(! lineIsAlive(f.parent_l) && ! lineIsAlive(f.child_l) && ! lineIsAlive(sibling) && ! grant.commits &&
-                   grant.settlements == 1 && ! grant.delivered && ! pqDeliveries,
+    twfRequire(! lineIsAlive(f.parent_l) && ! lineIsAlive(f.child_l) && ! lineIsAlive(sibling) && pqGranted(&grant) &&
+                   ! pqDeliveries,
                "carrier expiry lost a settlement or published late bytes");
     bufferbudgetAssertEmpty(&writer);
     fixtureTeardown(&f);
@@ -908,9 +1032,14 @@ static void runWriterCases(void)
         caseCarrierPrefix(false, true, parked);
         caseCarrierPrefix(true, true, parked);
     }
+    caseDeferredWriterPeerPause(false);
+    caseDeferredWriterPeerPause(true);
+    caseDeferredWriterWithHeldReply(kPeerCloses);
+    caseDeferredWriterWithHeldReply(kCarrierCloses);
+    caseDeferredWriterWithHeldReply(kCarrierSealedBeforeFinish);
     caseDepartedReader(false);
     caseDepartedReader(true);
-    caseCarrierExpiryDuringAdmission();
+    caseCarrierExpiryDuringWrite();
     caseWriterRecheck(false);
     caseWriterRecheck(true);
     caseCapacityAfterControl();
@@ -933,9 +1062,12 @@ static void runWriterCases(void)
 #endif
     for (pq_wait_end_t end = kCancelAbort; end < kCancelNone; ++end)
     {
-        caseWriterCancellation(end, false);
+        caseWriterCancellation(end, false, end == kCancelExpiry);
         if (end == kCancelPeer || end == kCancelCarrier)
-            caseWriterCancellation(end, true);
+        {
+            caseWriterCancellation(end, true, false);
+            caseWriterCancellation(end, false, true);
+        }
 #ifdef MUX_OUTPUT_CLIENT
         if (end != kCancelInputOverflow && end != kCancelPeer)
             caseDeferredEmptyPair(end);

@@ -375,7 +375,10 @@ static void caseCoalescedDataStream(bool paused, bool empty_only)
     muxclient_lstate_t *child_ls   = lineGetState(fixture.child_l, fixture.mux);
     child_ls->open_frame_submitted = true;
     if (paused)
+    {
+        fixture.next->fnPayloadU = frameConsumeControl;
         frameBlock(&fixture, fixture.child_l);
+    }
     uint8_t  wire[128];
     uint32_t wire_length = 0, payload_bytes = 0;
     for (uint32_t i = 0; i < ARRAY_SIZE(kStreamPayloadLengths); ++i)
@@ -582,8 +585,7 @@ static void caseQuiescenceDropsPayload(bool parent_input, bool paused)
         muxChildQueueUsage(parent_ls->parent_state).charge, 0, "quiesced payload retained parent charge");
     twfRequire(tunnelInputBytes(parent_ls->t, parent_ls->l, kReceiveUp) == 0 && frameQueued(child_ls->l) == 0,
                "quiesced payload retained input buffers");
-    twfRequire(lineQueuedPayloadCount(fixture.child_l, true) == ! parent_input,
-               "a quiesced writer accepted a late payload");
+    twfRequire(! lineInputCost(fixture.child_l, true).charge, "a quiesced writer retained late input");
     fixtureTeardown(&fixture);
 }
 

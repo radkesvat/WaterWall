@@ -96,8 +96,15 @@ static uint8_t patternByte(size_t offset)
     return (uint8_t) (offset * 29U + 17U);
 }
 
-static void checkPayload(unsigned direction, line_t *line, sbuf_t *payload)
+static input_result_t checkPayload(unsigned direction, line_t *line, input_t *input)
 {
+    if (active->reblock_after[direction] && active->payload_calls[direction] == active->reblock_after[direction])
+    {
+        active->reblock_after[direction] = 0;
+        return twfParkCurrentWrite(
+            &active->write_gate, direction ? active->source : active->service, line, ! direction, input);
+    }
+    sbuf_t *payload = inputTake(input);
     ++active->payload_calls[direction];
     enetRequire(sbufGetHeadroom(payload) >= bufferpoolGetLargeBufferPadding(lineGetBufferPool(line)),
                 "a decoded payload lost its left padding");
@@ -108,10 +115,7 @@ static void checkPayload(unsigned direction, line_t *line, sbuf_t *payload)
     }
     active->received[direction] += sbufGetLength(payload);
     lineReuseBuffer(line, payload);
-    if (active->payload_calls[direction] == active->reblock_after[direction])
-    {
-        twfParkPayload(&active->write_gate, direction ? active->source : active->service, line, ! direction);
-    }
+    return kInputReady;
 }
 
 /* Fixture source: the owner of the application line. */
@@ -133,10 +137,8 @@ static void appEst(tunnel_t *t, line_t *line)
 
 static input_result_t appPayload(tunnel_t *t, line_t *line, input_t *input)
 {
-    sbuf_t *payload = inputTake(input);
     enetRequire(t == active->source && line == active->app, "payload reached a foreign application line");
-    checkPayload(1, line, payload);
-    return kInputReady;
+    return checkPayload(1, line, input);
 }
 
 static void appReads(tunnel_t *t, line_t *line, bool stopped)
@@ -365,10 +367,8 @@ static void serviceInit(tunnel_t *t, line_t *line)
 
 static input_result_t servicePayload(tunnel_t *t, line_t *line, input_t *input)
 {
-    sbuf_t *payload = inputTake(input);
     enetRequire(t == active->service && line == active->service_line, "payload reached a foreign service line");
-    checkPayload(0, line, payload);
-    return kInputReady;
+    return checkPayload(0, line, input);
 }
 
 static void serviceFinish(tunnel_t *t, line_t *line)
@@ -776,21 +776,20 @@ static void caseCarrierFinishWithQueuedInput(void)
     static fixture_t fixture;
     enum
     {
-        kSilentBlock,
+        kBlockedWrite,
         kPauseReader,
         kResumeBeforeFinish,
         kTrailingWrite,
         kExpireDrain,
         kCancelReader
     };
-    for (unsigned action = kSilentBlock; action <= kCancelReader; ++action)
+    for (unsigned action = kBlockedWrite; action <= kCancelReader; ++action)
         for (unsigned direction = 0; direction < 2; ++direction)
         {
             openPair(&fixture, kDefaultSettings);
             line_t   *application = direction ? fixture.app : fixture.service_line;
             line_t   *carrier     = direction ? fixture.transport : fixture.carrier;
             tunnel_t *reader      = direction ? fixture.source : fixture.service;
-            twfParkPayload(&fixture.write_gate, reader, application, ! direction);
 
             /* The first message parks in WW, the second is staged by ENet
              * and the third waits in the session as an admitted datagram. */
@@ -799,7 +798,10 @@ static void caseCarrierFinishWithQueuedInput(void)
                 sendBytes(direction, 47);
             enetRequire(fixture.count_packets == 3, "the fixture did not capture three separate messages");
             fixture.hold_wire = false;
+            wloopEnterOperation();
             flushWire();
+            twfParkPayload(&fixture.write_gate, reader, application, ! direction);
+            wloopLeaveOperation(getWorkerLoop(0));
             enetRequire(lineQueuedCost(application, ! direction).bytes == 47 && ! fixture.received[direction],
                         "the first message did not park alone at the reader");
 
@@ -810,12 +812,10 @@ static void caseCarrierFinishWithQueuedInput(void)
                 bufferbudgetInit(&budget, (buffer_budget_cost_t) {.bytes = 47, .charge = SIZE_MAX});
                 enetRequire(lineTryRebindBudget(reader, application, ! direction, &budget, SIZE_MAX),
                             "could not limit the application to one message");
-                tunnelHoldPressure(reader, application, ! (direction));
             }
             if (action == kResumeBeforeFinish)
             {
-                tunnelHoldPressure(reader, application, ! (direction));
-                (direction ? tunnelReleaseDownstreamInput : tunnelReleaseUpstreamInput)(reader, application);
+                twfReholdBeforeReplay(&fixture.write_gate);
                 enetRequire(! fixture.wire_resumes[! direction], "Resume overtook the parked write");
             }
             if (action == kTrailingWrite)
@@ -835,15 +835,16 @@ static void caseCarrierFinishWithQueuedInput(void)
                 clock_us = carrier->close_deadline_ms * 1000;
                 twfReleasePayload(&fixture.write_gate);
             }
-            else
-                twfReleasePayload(&fixture.write_gate);
-            if (action == kPauseReader)
+            else if (action == kPauseReader)
             {
+                tunnelHoldPressure(reader, application, ! direction);
                 enetRequire(fixture.received[direction] == 47 && lineCanStartWork(application, reader),
-                            "releasing the gate did not preserve the independent Pause");
-                (direction ? tunnelReleaseDownstreamInput : tunnelReleaseUpstreamInput)(reader, application);
+                            "replaying the queued write released producer pressure");
+                twfReleasePayload(&fixture.write_gate);
                 bufferbudgetAssertEmpty(&budget);
             }
+            else
+                twfReleasePayload(&fixture.write_gate);
             if (action == kTrailingWrite)
             {
                 enetRequire(fixture.received[direction] == 94 && lineQueuedCost(application, ! direction).bytes == 47,

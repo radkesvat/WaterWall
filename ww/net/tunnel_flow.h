@@ -41,7 +41,7 @@ static inline void tunnelReleaseDownstreamInput(tunnel_t *self, line_t *line)
 
 /* Forward an admitted input directly. Before creating a fresh piece use
  * Produce, which observes queue watermarks. For private output use Write,
- * which checks the first handoff including capacity admission. Both respect pressure.
+ * which checks for a gate or earlier work at the first consumer. Both respect pressure.
  * Each normal slot has one retry per data direction. Repeating the same
  * check while parked or ready returns Waiting. Switching roles while a
  * retry is pending fails the line. Finish or cancel the old job first.

@@ -474,7 +474,7 @@ static void caseServerCloseTargetsOnlyIndexedChild(void)
     twfRequire(! muxFindChildByConnectionId(parent_ls, third_cid) && linePayloadParked(third, false) &&
                    lineQueuedCost(third, false).bytes == 1 && third->close_deadline_ms,
                "server Close kept a CID routable or lost charged data");
-    tunnelReleaseInput(fixture.prev, third, false);
+    tunnelResumeInput(fixture.prev, third, false);
     twfRequire(! fixture.trace.prev_payload && linePayloadParked(third, false),
                "late Resume reopened a closed edge or released the receiver's gate");
     twfReleasePayload(&gate);

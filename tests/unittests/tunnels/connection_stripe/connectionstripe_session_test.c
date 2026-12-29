@@ -905,6 +905,25 @@ typedef enum
     kReadersGoneBeforeReady
 } reader_case_t;
 
+static input_result_t parkApplication(tunnel_t *t, line_t *line, input_t *input)
+{
+    t->fnPayloadD = applicationPayload;
+    return twfParkCurrentWrite(&f.application_gate, t, line, false, input);
+}
+
+static input_result_t parkBackend(tunnel_t *t, line_t *line, input_t *input)
+{
+    t->fnPayloadU = backendPayload;
+    return twfParkCurrentWrite(&f.backend_gate, t, line, true, input);
+}
+
+static input_result_t parkFirstLane(tunnel_t *t, line_t *line, input_t *input)
+{
+    twfRequire(line == f.lanes[0].client, "the first record used an unexpected member");
+    t->fnPayloadU = clientTransportPayload;
+    return twfParkCurrentWrite(&f.transport_gate, t, line, true, input);
+}
+
 static void caseDepartedReader(reader_case_t mode)
 {
     static const char *const names[] = {
@@ -938,8 +957,8 @@ static void caseDepartedReader(reader_case_t mode)
     }
     if (blocked)
     {
-        twfParkPayload(&f.application_gate, f.application, f.client_main, false);
-        twfParkPayload(&f.backend_gate, f.backend, f.server_main, true);
+        f.application->fnPayloadD = parkApplication;
+        f.backend->fnPayloadU     = parkBackend;
     }
 
     // The first write reaches the 64 KiB FIFO's high water. The second
@@ -1023,9 +1042,9 @@ static void caseBlockedApplication(bool upload)
     const unsigned resumes  = upload ? f.app_resumes : f.backend_resumes;
     const size_t   controls = upload ? f.lanes[0].download_bytes : f.lanes[0].upload_bytes;
     if (upload)
-        twfParkPayload(&f.backend_gate, f.backend, f.server_main, true);
+        f.backend->fnPayloadU = parkBackend;
     else
-        twfParkPayload(&f.application_gate, f.application, f.client_main, false);
+        f.application->fnPayloadD = parkApplication;
     sendPattern(upload, kTestWindow + 19, 51);
     pump(SIZE_MAX);
     twfRequire(! (upload ? f.upload_length : f.download_length) &&
@@ -1052,7 +1071,7 @@ static void caseBlockedReceiveWindow(bool byte_limit)
     twfSetCase("a parked record cannot enlarge the advertised receive window");
     setup(1);
     start(SIZE_MAX);
-    twfParkPayload(&f.backend_gate, f.backend, f.server_main, true);
+    f.backend->fnPayloadU = parkBackend;
     sendPattern(true, 1, 21);
     pump(SIZE_MAX);
     twfRequire(! f.upload_length && tunnelPayloadPending(f.server_main, true), "first record was not parked");
@@ -1077,7 +1096,7 @@ static void caseBlockedLane(unsigned count, bool cancel)
     start(SIZE_MAX);
     const unsigned pauses  = f.app_pauses;
     const unsigned resumes = f.app_resumes;
-    twfParkPayload(&f.transport_gate, f.client_transport, f.lanes[0].client, true);
+    f.client_transport->fnPayloadU = parkFirstLane;
     // The fixture sends 32749 and 19 bytes. The last two records must
     // both use the second member even after the cursor wraps.
     sendPattern(true, 2 * kStripeMaxFrame, 44);

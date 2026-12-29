@@ -69,7 +69,7 @@ static bool muxclientProbeParent(tunnel_t *t, line_t *l)
      * starting a reply deadline. */
     if ((state->credit != NULL && ! muxCreditReady(state->credit)) || tunnelConsumerPaused(t, l, true) ||
         muxParentOutputBusy(&state->output) || ! tunnelDispatchCanStartBatch(l) || tunnelPayloadPending(l, true) ||
-        (! state->credit && tunnelNeighborPayloadBlocked(t, l, true)))
+        (! state->credit && (tunnelInputHeld(t, l, true) || tunnelNeighborPayloadBlocked(t, l, true))))
         return true;
 
     sbuf_t *buf = muxControlFrame(t, l, ++state->ping_token, kMuxFlagPing, false);

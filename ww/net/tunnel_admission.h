@@ -27,7 +27,9 @@ typedef enum
 
 /* Optional delivery obligation. The descriptor is copied. Its context
  * transfers on every outcome and must survive until settle on this worker.
- * commit runs immediately before eligible entry and cannot call out.
+ * commit runs immediately before handler entry and cannot call out.
+ * A blocked result still counts as delivery. Resuming the same input
+ * never repeats commit or settlement.
  * settle runs once, after return or on cancellation, with the line
  * allocation still held. A queued delivery can outlive either protocol slot. */
 typedef struct
@@ -45,33 +47,6 @@ typedef struct
 tunnel_payload_result_t tunnelSubmitPayload(tunnel_t *self, line_t *line, bool upstream, sbuf_t *payload,
                                             bool *admitted, const tunnel_payload_delivery_t *delivery);
 
-typedef enum
-{
-    kPayloadReady,
-    kPayloadBlocked,
-    kPayloadImpossible
-} tunnel_readiness_t;
-
-typedef struct
-{
-    size_t   charge, slots;
-    unsigned reason;
-} tunnel_payload_plan_t;
-
-/* Optional per-input admission. check borrows the head without effects.
- * prepare may reserve local space, with no callouts. park registers a
- * retry after WW has retained the original record. cancel gives up a
- * parked or prepared turn without entry. On entry the handler owns it. */
-typedef struct
-{
-    tunnel_readiness_t (*check)(tunnel_t *, line_t *, const sbuf_t *, tunnel_payload_plan_t *);
-    tunnel_readiness_t (*prepare)(tunnel_t *, line_t *, const sbuf_t *, tunnel_payload_plan_t *);
-    void (*park)(tunnel_t *, line_t *, const tunnel_payload_plan_t *);
-    void (*cancel)(tunnel_t *, line_t *);
-    void (*impossible)(tunnel_t *, line_t *, const tunnel_payload_plan_t *);
-} tunnel_payload_admission_t;
-
-void tunnelWakePayload(tunnel_t *self, line_t *line, bool upstream);
 /* Pure readiness check for a shared writer's output on its owner worker.
  * The owner checks tunnelCanSend again before acting to enforce expiry. */
 bool tunnelOutputOpen(tunnel_t *self, line_t *line, bool upstream);
@@ -118,7 +93,7 @@ void lineObserveBudget(tunnel_t *self, line_t *line, bool upstream, const tunnel
 /* Pace new production at half the direction's effective storage allowance.
  * The matching Producer continuation wakes at a quarter. Never stop the
  * forwarding or drain that releases these bytes. Neither check reserves
- * space or supersedes admission of the actual buffer. */
+ * space or replaces the budget check on the actual buffer. */
 bool tunnelProducerShouldYield(const line_t *line, bool upstream);
 
 /* Bound the work a coalesced reader hands to a different normal line.

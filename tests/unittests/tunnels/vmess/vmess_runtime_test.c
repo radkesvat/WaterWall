@@ -15,7 +15,6 @@
 #include "VmessServer/auth.h"
 #include "VmessServer/internal.h"
 #include "application_shutdown.h"
-#include "fixtures/payload_gate.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
 #include "wloop_internal.h"
@@ -192,9 +191,8 @@ static void setupServer(est_fixture_t *f, uint32_t timeout_ms, bool final_relay)
     f->node->fnEstD            = vmessserverTunnelDownstreamEst;
     f->node->onLineCleanup   = vmessserverCleanup;
     f->node->onProtocolProgress = vmessserverProgress;
-    f->node->fnPayloadD      = vmessserverTunnelDownstreamPayload;
-    f->node->payloadAdmissionD = &vmessserverResponseAdmission;
-    f->node->onRetryUpstream   = vmessserverFallbackTask;
+    f->node->fnPayloadD         = vmessserverTunnelDownstreamPayload;
+    f->node->onRetryUpstream    = vmessserverFallbackTask;
     f->node->onRetryDownstream = vmessserverUdpWritable;
     vmessserver_tstate_t *ts = tunnelGetState(f->node);
     ts->users                = memoryAllocateZero(sizeof(*ts->users));
@@ -2027,17 +2025,22 @@ static input_result_t    retireWithInput(tunnel_t *owner, line_t *backend, input
     return kInputReady;
 }
 
-/* An older, already accepted wire handoff is waiting on the receiver.
- * Its empty payload leaves the response bytes unchanged. */
-static void releaseWithParkedHandoff(est_fixture_t *f, twf_payload_gate_t *gate)
+/* Leave one earlier handoff queued across the yield. The writer can see
+ * the pressure release before that last empty handoff reaches the wire. */
+static void releaseBehindWrites(est_fixture_t *f, line_t *wire)
 {
-    twfParkPayload(gate, f->prev, f->line, false);
-    wloopEnterOperation();
-    tunnelReleaseDownstreamInput(f->prev, f->line);
+    f->on_down = NULL;
+    tunnelReleaseDownstreamInput(f->prev, wire);
+    for (unsigned i = 0; i <= kTunnelDispatchQuantum; ++i)
+        tunnelDownstreamPayload(f->prev, wire, estBytes(wire, "", 0));
+}
+
+static void releaseWithQueuedHandoff(est_fixture_t *f)
+{
+    f->on_down = releaseBehindWrites;
     tunnelDownstreamPayload(f->prev, f->line, estBytes(f->line, "", 0));
-    wloopLeaveOperation(getCurrentWorkerLoop());
-    twfRequire(linePayloadParked(f->line, false) && ! tunnelConsumerPaused(f->node, f->line, false),
-               "wire handoff did not park independently of pressure");
+    twfRequire(lineQueuedPayloadCount(f->line, false) == 1 && ! tunnelConsumerPaused(f->node, f->line, false),
+               "wire handoff did not wait independently of pressure");
 }
 
 static void nativeUdpPermission(void)
@@ -2053,24 +2056,21 @@ static void nativeUdpPermission(void)
     // There are no replies to wake the writer. Resume still owes a
     // notification to a paused backend once the wire can accept output.
     tunnelHoldPressure(f.prev, f.line, false);
-    twf_payload_gate_t gate = {0};
-    releaseWithParkedHandoff(&f, &gate);
-    settle(&f);
+    releaseWithQueuedHandoff(&f);
     twfRequire(f.pause_count == 1 && tunnelConsumerPaused(f.next, backend, false) &&
                    tunnelRetryPending(f.node, f.line, false) && ! bufferqueueGetEntryCount(&wire->pending_down),
-               "native UDP Resume bypassed a silent wire gate or lost its wake");
+               "native UDP Resume bypassed a queued handoff or lost its wake");
 
     // A second Pause and backend replacement both precede the wake.
     tunnelHoldPressure(f.prev, f.line, false);
     lineRef(backend);
     tunnelCloseFrom(f.next, backend);
     sendBytes(&f, vector_frame_3_13_0, sizeof(vector_frame_3_13_0));
-    twfReleasePayload(&gate);
     settle(&f);
     twfRequire(! lineIsAlive(backend) && wire->udp_remote_line && wire->udp_remote_line != backend &&
                    f.pause_count == 2 && tunnelConsumerPaused(f.next, wire->udp_remote_line, false) &&
                    tunnelRetryPending(f.node, f.line, false),
-               "reopening the gate released a renewed hold on the replacement");
+               "the earlier handoff released a renewed hold on the replacement");
     twfReleaseObservedLine(backend);
     tunnelReleaseInput(f.prev, f.line, false);
     settle(&f);
@@ -2444,15 +2444,17 @@ static buffer_budget_cost_t fillPacketReplies(est_fixture_t *f, vmess_body_ctx_t
     }
     settle(f);
     const buffer_budget_cost_t used = bufferbudgetGetUsage(&wire->response_budget);
-    twfRequire(f->pause_count == 1 && tunnelInputGated(f->node, writer, false) && ! f->down_len &&
+    twfRequire(f->pause_count == (create ? 1U : 2U) && tunnelInputGated(f->node, writer, false) && ! f->down_len &&
                    used.bytes == 4 * unit.bytes && used.charge == 4 * unit.charge,
-               "crossing writer was not held at the exact packetaddr response threshold");
+               "packetaddr did not hold every writer at the exact response threshold");
     if (create)
         addPacketDestination(f, tx);
     else
     {
         line_t *other = observed_backends[1];
-        twfRequire(! tunnelInputGated(f->node, other, false), "high water gated an idle sibling");
+        twfRequire(tunnelInputGated(f->node, other, false) && tunnelConsumerPaused(f->next, other, false),
+                   "high water left an idle sibling writable");
+        // The sibling can still finish a batch accepted before the hold.
         tunnelPrevDownstreamPayload(f->next, other, estBytes(other, "E", 1));
         twfRequire(tunnelReceiverPayloadPending(f->node, other, false), "reply at high water escaped its WW input");
     }
@@ -2636,15 +2638,12 @@ static void packetaddrPermissionWhileWriting(void)
                    bufferqueueGetEntryCount(&wire->pending_down) == 2,
                "wire Pause stopped reply admission or let a fresh reply bypass the writer");
 
-    /* A renewed Pause wins even after the silent gate reopens. */
-    twf_payload_gate_t gate = {0};
-    releaseWithParkedHandoff(&f, &gate);
-    settle(&f);
+    /* A renewed Pause wins even after the older handoff settles. */
+    releaseWithQueuedHandoff(&f);
     twfRequire(! f.down_len && lineQueuedPayloadCount(f.line, false) == 1 &&
                    bufferqueueGetEntryCount(&wire->pending_down) == 2,
-               "wire Resume pushed a reply into a closed gate");
+               "wire Resume pushed a reply past an earlier handoff");
     tunnelHoldPressure(f.prev, f.line, false);
-    twfReleasePayload(&gate);
     settle(&f);
     twfRequire(! f.down_len && ! f.pause_count, "an earlier Resume escaped a renewed wire Pause");
     f.on_down = blockAfterPacketReply;

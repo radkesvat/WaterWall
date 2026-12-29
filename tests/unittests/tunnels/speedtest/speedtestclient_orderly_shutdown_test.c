@@ -35,6 +35,7 @@ typedef struct speedtestclient_fixture_s
     tos_worker_env_t env;
     twf_trace_t      trace;
     tunnel_t        *speed;
+    tunnel_t        *relay;
     tunnel_t        *next;
     tunnel_chain_t  *chain;
     master_pool_t   *line_master;
@@ -141,7 +142,7 @@ line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, Lin
     return kLineTaskSubmitRejectedSettled;
 }
 
-static void fixtureSetup(speedtestclient_fixture_t *fixture)
+static void fixtureSetupPath(speedtestclient_fixture_t *fixture, bool relay)
 {
     memoryZero(fixture, sizeof(*fixture));
     tosWorkerEnvSetup(&fixture->env, kTestWorkers, kTestBufferSize, kTestBufferSize);
@@ -149,14 +150,23 @@ static void fixtureSetup(speedtestclient_fixture_t *fixture)
     fixture->speed = tunnelCreate(NULL, sizeof(speedtestclient_tstate_t), sizeof(speedtestclient_lstate_t));
     twfRequire(fixture->speed != NULL, "failed to create SpeedTestClient fixture tunnel");
     fixture->next = twfCreateNextTunnel(&fixture->trace);
-    tunnelBind(fixture->speed, fixture->next);
+    if (relay)
+    {
+        fixture->relay = tunnelCreate(NULL, 0, 0);
+        twfRequire(fixture->relay != NULL, "failed to create the control reader");
+        tunnelBind(fixture->speed, fixture->relay);
+        tunnelBind(fixture->relay, fixture->next);
+    }
+    else
+        tunnelBind(fixture->speed, fixture->next);
 
     fixture->speed->onLineCleanup = speedtestclientCleanup;
     fixture->speed->onRetryUpstream = speedtestclientOnProduce;
     fixture->speed->onProtocolProgress = speedtestclientProgress;
     fixture->speed->fnFinishD     = speedtestclientTunnelDownstreamFinish;
     fixture->speed->fnPayloadD = speedtestclientTunnelDownstreamPayload;
-    fixture->chain = twfChainCreateForWorkers((tunnel_t *[]) {fixture->speed, fixture->next}, 2, false, kTestWorkers);
+    tunnel_t *path[]                   = {fixture->speed, fixture->next, fixture->relay};
+    fixture->chain                     = twfChainCreateForWorkers(path, relay ? 3 : 2, false, kTestWorkers);
     fixture->line_master = fixture->chain->masterpool_line_pool;
 
     speedtestclient_tstate_t *state = tunnelGetState(fixture->speed);
@@ -166,6 +176,11 @@ static void fixtureSetup(speedtestclient_fixture_t *fixture)
     twfRequire(state->owned_lines != NULL, "failed to allocate SpeedTestClient owner inventory");
     atomic_init(&state->stopping, false);
     mutexInit(&state->aggregate_mutex);
+}
+
+static void fixtureSetup(speedtestclient_fixture_t *fixture)
+{
+    fixtureSetupPath(fixture, false);
 }
 
 static line_t *publishLine(speedtestclient_fixture_t *fixture, uint32_t stream_id, bool init_sent)
@@ -204,6 +219,8 @@ static void fixtureTeardown(speedtestclient_fixture_t *fixture)
     state->owned_lines = NULL;
     mutexDestroy(&state->aggregate_mutex);
     twfChainDestroy(fixture->chain);
+    if (fixture->relay)
+        tunnelDestroy(fixture->relay);
     tunnelDestroy(fixture->next);
     tunnelDestroy(fixture->speed);
     tosWorkerEnvTeardown(&fixture->env);
@@ -742,7 +759,7 @@ static void caseLargeUpload(upload_release_t release)
     twfSetCase("a blocked maximum TCP DATA frame keeps one header and one sequence across worker turns");
     tosResetProcessApi(true);
     speedtestclient_fixture_t f;
-    fixtureSetup(&f);
+    fixtureSetupPath(&f, true);
     speedtestclient_tstate_t *state = tunnelGetState(f.speed);
     state->mode                     = kSpeedTestClientModeTcp;
     state->upload                   = true;
@@ -755,6 +772,9 @@ static void caseLargeUpload(upload_release_t release)
     f.trace.capture_capacity          = kSpeedTestClientFrameHeaderSize + state->payload_size;
     f.trace.capture                   = memoryAllocate(f.trace.capture_capacity);
     twf_payload_gate_t gate           = {0};
+    // A protocol waiting for control traffic keeps reading while its sink
+    // is held. This lets the producer reach the independent data limit.
+    tunnelRequireControlInput(f.relay, line, true, true);
     twfParkPayload(&gate, f.next, line, true);
     twfRequire(speedtestclientScheduleSend(f.speed, line, ls), "upload scheduling failed");
     // Include the first header, rounded allocations and dispatch records.
@@ -793,9 +813,9 @@ static void caseLargeUpload(upload_release_t release)
         fixtureTeardown(&f);
         return;
     }
-    tunnelHoldPressure(f.next, line, true);
+    tunnelHoldPressure(f.relay, line, true);
     if (release == kResumeBeforeCapacity)
-        tunnelReleaseInput(f.next, line, true);
+        tunnelReleaseInput(f.relay, line, true);
     else
         twfReleasePayload(&gate);
     for (unsigned i = 0; i < staged; ++i)
@@ -807,8 +827,8 @@ static void caseLargeUpload(upload_release_t release)
     if (release == kResumeBeforeCapacity)
         twfReleasePayload(&gate);
     else
-        tunnelReleaseInput(f.next, line, true);
-    tunnelReleaseInput(f.next, line, true);
+        tunnelReleaseInput(f.relay, line, true);
+    tunnelRequireControlInput(f.relay, line, true, false);
     ls->measure_end_ms = speedtestclientNowMs(); // END must wait for the remaining DATA bytes.
     for (unsigned i = 0; i < staged && tunnelPayloadPending(line, true); ++i)
         discard wloopProcessEvents(f.env.loops[0], 0);

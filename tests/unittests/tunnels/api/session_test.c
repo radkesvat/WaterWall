@@ -1114,8 +1114,11 @@ static void parkedReplyBeforeOperation(void)
 {
     openLine();
     twf_payload_gate_t gate = {0};
-    twfParkPayload(&gate, source, line, false);
+    /* The reversed reply queues until the current operation returns. */
+    wloopEnterOperation();
     sendNumberedOperation(0, "unlisted");
+    twfParkPayload(&gate, source, line, false);
+    wloopLeaveOperation(getWorkerLoop(0));
     sendRequest(request);
     pump();
     require(! calls && ! writes && ! state()->job && lineQueuedPayloadCount(line, false) == 1 &&

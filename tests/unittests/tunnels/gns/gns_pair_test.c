@@ -169,8 +169,6 @@ static void checkPayload(unsigned direction, line_t *line, sbuf_t *payload)
         /* Model the consumer pausing its source. Its carrier can fail while applying that hold. */
         active->carrier_finish_trigger = kFinishCarrierOnPause;
         twfParkPayload(&active->write_gate, direction ? active->source : active->service, line, ! direction);
-
-        pauseApplicationReads(1U - direction);
     }
 }
 
@@ -1207,7 +1205,7 @@ static void checkCarrierFinishDuringDelivery(bool forced)
             line_t    *carrier      = direction ? fixture.transport : fixture.carrier;
             const bool parked_write = mode == kPauseWithParkedWrite || mode == kReaderLeaves;
             if (parked_write)
-                twfParkPayload(&fixture.write_gate, reader, application, ! direction);
+                wloopEnterOperation();
             else
                 fixture.carrier_finish_trigger =
                     mode == kPauseOnDelivery ? kFinishCarrierOnDelivery : kFinishCarrierWithOpenConsumer;
@@ -1216,10 +1214,12 @@ static void checkCarrierFinishDuringDelivery(bool forced)
             if (parked_write)
             {
                 /* The first batch belongs to WW. The next one must still be held by GNS. */
+                twfParkPayload(&fixture.write_gate, reader, application, ! direction);
+                wloopLeaveOperation(getWorkerLoop(0));
                 parked = lineQueuedCost(application, ! direction).bytes;
                 gnsRequire(parked && prefix + parked < fixture.sent[direction] && fixture.received[direction] == prefix,
                            "the receive batch did not span the reader gate and the native session");
-                pauseApplicationReads(! direction);
+                gnsRequire(fixture.wire_read_paused[! direction], "the receiver did not hold carrier reads");
                 finishCarrier(fixture.wire, carrier, ! direction);
             }
             if (mode == kReaderLeaves)
@@ -1242,11 +1242,11 @@ static void checkCarrierFinishDuringDelivery(bool forced)
                                ! fixture.service_finishes,
                            "carrier Finish abandoned a paused reader with a retained receive batch");
                 const size_t accepted = fixture.received[direction] + parked;
-                twfReleasePayload(&fixture.write_gate);
+                tunnelHoldPressure(reader, application, ! direction);
                 gnsRequire(fixture.received[direction] == accepted && accepted < fixture.sent[direction] &&
                                ! tunnelReceiverPayloadPending(reader, application, ! direction) && lineIsAlive(carrier),
                            "unblocking did not drain exactly the earlier WW write under Pause");
-                (direction ? tunnelReleaseDownstreamInput : tunnelReleaseUpstreamInput)(reader, application);
+                twfReleasePayload(&fixture.write_gate);
             }
             gnsRequire(pumpUntilWithin(receivingCarrierFinished, kCloseWaitMs) &&
                            fixture.carrier_finish_trigger == kNoCarrierFinishTrigger,

@@ -1220,6 +1220,12 @@ static void receiveStaticBatch(wevent_t *event)
                "a cleared startup hold discarded fresh UDP input");
 }
 
+static void receiveWhileBusy(void *context)
+{
+    wevent_t *event = context;
+    sendFiltered(weventGetUserdata(event), event->privdata);
+}
+
 static void testStaticInitPause(bool yield_first)
 {
     twfSetCase("static UDP uses current pressure at ingress and on private replay");
@@ -1242,22 +1248,21 @@ static void testStaticInitPause(bool yield_first)
 
     // One datagram is already in dispatch. A private suffix must sample
     // the latest pressure on the next arrival or on its own turn.
-    twf_payload_gate_t gate = {0};
     for (unsigned incoming = 0; incoming < 2; ++incoming)
     {
         const unsigned before = fixture.accepted_payload_calls;
-        twfParkPayload(&gate, fixture.next, line, true);
+        wloopEnterOperation();
+        twfSubmitWhileBusy(NULL, fixture.next, line, true, receiveWhileBusy, &event);
         sendFiltered(&fixture, &socket);
-        sendFiltered(&fixture, &socket);
-        twfRequire(tunnelPayloadPending(line, true) && ! tunnelDispatchHasRunnableEntries(line) && ls->ingress != NULL,
-                   "the second datagram crossed a still-parked handoff");
+        twfRequire(lineQueuedPayloadCount(line, true) == 1 && ls->ingress != NULL,
+                   "the second datagram crossed a still-pending handoff");
         tunnelHoldPressure(fixture.next, line, true);
         if (incoming)
         {
             sendFiltered(&fixture, &socket);
             twfRequire(! ls->ingress, "an observed hold retained the private backlog");
         }
-        twfReleasePayload(&gate);
+        wloopLeaveOperation(fixture.env.loop);
         twfRequire(fixture.accepted_payload_calls == before + 1 && ls->ingress == NULL,
                    "an observed hold discarded an admitted datagram or released private input");
         tunnelReleaseUpstreamInput(fixture.next, line);

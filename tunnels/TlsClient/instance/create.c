@@ -16,7 +16,6 @@ static void configureTunnelCallbacks(tunnel_t *t)
     t->fnPayloadU = &tlsclientTunnelUpstreamPayload;
     t->fnPayloadD    = &tlsclientTunnelDownstreamPayload;
     t->fnFinishD         = &tlsclientTunnelDownstreamFinish;
-    t->payloadAdmissionU = &tlsclientPlaintextAdmission;
     t->onRetryUpstream   = tlsclientWireReady;
 
     t->onDestroy = &tlsclientTunnelDestroy;

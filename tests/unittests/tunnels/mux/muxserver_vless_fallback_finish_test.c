@@ -217,9 +217,15 @@ static void caseBlockedFallback(bool lose_parent)
     queueFallbackFifo(&fixture);
     tunnel_t *branch = fixture.fallback.fallback;
     line_t   *child  = fixture.child;
-    // Park the terminal handoff without sending a Mux FlowPause frame.
+    // The branch pauses the peer before the final handoff.
+    uint8_t pause[kMuxFrameLength];
+    fixture.trace.capture          = pause;
+    fixture.trace.capture_capacity = sizeof(pause);
     twf_payload_gate_t gate = {0};
     twfParkPayload(&gate, branch, child, true);
+    twfRequire(fixture.trace.capture_len == sizeof(pause) && pause[3] == kMuxFlagFlowPause,
+               "the fallback hold failed to pause its peer");
+    fixture.trace.capture = NULL;
     if (lose_parent)
         tunnelCloseFrom(fixture.prev, fixture.parent);
     else
@@ -229,7 +235,7 @@ static void caseBlockedFallback(bool lose_parent)
     }
     muxTestSettle();
     const buffer_budget_cost_t usage = lineQueuedCost(child, true);
-    twfRequire(lineIsAlive(fixture.parent) != lose_parent && ! fixture.trace.prev_payload &&
+    twfRequire(lineIsAlive(fixture.parent) != lose_parent && fixture.trace.prev_payload == 1 &&
                    ! fixture.trace.prev_finish && lineIsAlive(child) && child->close_item &&
                    ! lineTunnelIsAttached(child, fixture.mux) && ! lineTunnelIsAttached(child, fixture.vless) &&
                    linePayloadParked(child, true) && tunnelReceiverPayloadPending(branch, child, true) &&
@@ -246,7 +252,7 @@ static void caseBlockedFallback(bool lose_parent)
     muxTestSettle();
     twfRequire(! lineIsAlive(child) && ! child->aborting && ! lineQueuedCost(child, true).charge &&
                    fixture.fallback.payload_calls == 1 && fixture.fallback.finish_calls == 1 &&
-                   ! fixture.trace.prev_payload && ! fixture.trace.prev_finish,
+                   fixture.trace.prev_payload == 1 && ! fixture.trace.prev_finish,
                "fallback did not finish once after unblocking");
     twfRequireEqualText((const char *) fixture.fallback.received, "first-second", "reordered terminal transcript");
     requireChildResourcesReleased(&fixture);

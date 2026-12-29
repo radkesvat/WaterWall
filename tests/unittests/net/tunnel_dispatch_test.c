@@ -2595,7 +2595,7 @@ int main(void)
     casePartialDirections();
     caseInputRefusal();
     caseBothBudgetsFull(&env);
-    caseCapacityHandoff(&env);
+    caseHeldHandoff(&env);
     caseDescriptorCopy();
     caseDirectionalLimits(&env);
     caseFullPayloadControls(&env);

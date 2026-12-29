@@ -530,8 +530,8 @@ static void checkBatchedWrites(uint8_t protocol)
         twfRequire(lineIsAlive(f.parent) && lineIsAlive(f.streams[0].service) && lineIsAlive(f.streams[1].service),
                    "burst retired the carrier or a child");
 
-        // The carrier can hold the writer or block delivery silently. Only
-        // the first two children have outstanding work during this stall.
+        // Exercise an advisory pause in one direction and an explicit
+        // receiver hold in the other, both after the first submission.
         const unsigned writes = up ? f.up_writes : f.down_writes;
         wloopEnterOperation();
         f.pause_write = up;
@@ -544,7 +544,7 @@ static void checkBatchedWrites(uint8_t protocol)
         if (! up)
         {
             twfRequire(servicePaused(&f.streams[0]) == credit && ! servicePaused(&f.streams[1]),
-                       "silent carrier block applied the wrong producer pressure");
+                       "carrier hold applied the wrong producer pressure");
             // A second writer arrives when the gate reopens. The earlier write
             // parks again before delivery, with no transport notification.
             wloopEnterOperation();
@@ -559,7 +559,7 @@ static void checkBatchedWrites(uint8_t protocol)
         if (! credit)
         {
             // Both writers can still add a small burst to the shared FIFO.
-            // An advisory hold allows the first handoff. A silent gate parks it.
+            // An advisory hold allows the first handoff. A receiver hold parks it.
             for (unsigned i = 0; i < 4; ++i)
                 sendBytes(&f.streams[i % 2], up, 11 + i);
             settle();
@@ -654,6 +654,32 @@ static input_result_t holdWire(tunnel_t *wire, line_t *line, input_t *input)
     return kInputReady;
 }
 
+/* Deliver the frame on the carrier before the endpoint pauses. The child
+ * handoff waits for the next line turn, so it remains charged in WW. */
+static void parkChildByte(stream_t *s, bool up)
+{
+    if (up)
+        pair->wire->fnPayloadU = holdWire;
+    else
+        pair->wire->fnPayloadD = holdWire;
+    sendBytes(s, up, 1);
+    settle();
+    pair->wire->fnPayloadU = wireUp;
+    pair->wire->fnPayloadD = wireDown;
+    sbuf_t *buf            = pair->held_wire;
+    pair->held_wire        = NULL;
+    twfRequire(buf && sbufGetLength(buf) == kMuxFrameLength + 1 && sbufGetRawPtr(buf)[3] == kMuxFlagData,
+               "missing committed byte at the carrier");
+    wloopEnterOperation();
+    if (up)
+        tunnelNextUpstreamPayload(pair->wire, pair->parent, buf);
+    else
+        tunnelPrevDownstreamPayload(pair->wire, pair->parent, buf);
+    twfParkPayload(&pair->reader_gate, up ? pair->sink : pair->source, up ? s->service : s->app, up);
+    wloopLeaveOperation(pair->env.loop);
+    settle();
+}
+
 static void countReaderFinish(tunnel_t *endpoint, line_t *line)
 {
     stream_t         *s   = lookup(line);
@@ -667,14 +693,22 @@ static void orderedReaderFinish(tunnel_t *endpoint, line_t *line)
     countReaderFinish(endpoint, line);
 }
 
-static void checkOrderedReaderClose(bool up, bool resume_first, bool relayed)
+typedef enum
 {
+    kDirectReader,
+    kPausedRelay,
+    kReadingRelay
+} reader_pressure_t;
+
+static void checkOrderedReaderClose(bool up, reader_pressure_t pressure)
+{
+    const bool  relayed = pressure != kDirectReader;
     static char name[96];
     snprintf(name,
              sizeof(name),
              "%s %s ordered EOF%s",
              up ? "application" : "service",
-             resume_first ? "Resume before" : "Pause at",
+             pressure == kReadingRelay ? "Resume before" : "Pause at",
              relayed ? " through relay" : "");
     twfSetCase(name);
     pair_t f;
@@ -696,20 +730,16 @@ static void checkOrderedReaderClose(bool up, bool resume_first, bool relayed)
         reader->fnFinishU = orderedReaderFinish;
 
     // The local endpoint has accepted an earlier write behind its gate.
-    twfParkPayload(&f.reader_gate, reader, local, ! up);
-    sendBytes(s, ! up, 1);
-    settle();
+    parkChildByte(s, ! up);
     twfRequire(tunnelReceiverPayloadPending(reader, local, ! up), "expected an earlier reply in dispatch");
     twfParkPayload(&f.peer_gate, peer, remote, up);
-    tunnelHoldPressure(f.source, s->app, false);
-    tunnelHoldPressure(f.sink, s->service, true);
     settle();
     twfRequire(appPaused(s) && servicePaused(s), "both readers must hold their peer");
-    if (resume_first)
+    if (pressure == kReadingRelay)
     {
-        // The silent gate stays closed. No local pressure remains
-        // for the dispatcher to withdraw at EOF.
-        tunnelReleaseInput(reader, local, ! up);
+        // The relay needs protocol input even while the endpoint is
+        // held. EOF must still release the peer over the pending byte.
+        tunnelRequireControlInput(f.relay, local, ! up, true);
         settle();
         twfRequire(up ? servicePaused(s) : appPaused(s), "live reader resumed its peer over a parked write");
     }
@@ -742,10 +772,9 @@ static void checkOrderedReaderClose(bool up, bool resume_first, bool relayed)
         tunnelPrevDownstreamPayload(f.wire, f.parent, control);
     settle();
     twfRequire(! (up ? servicePaused(s) : appPaused(s)), "peer could not resume reads after EOF");
-    if (relayed && ! resume_first)
+    if (pressure == kPausedRelay)
         tunnelReleaseInput(f.relay, local, ! up);
     twfReleasePayload(&f.peer_gate);
-    tunnelReleaseInput(peer, remote, up);
     settle();
     twfRequire((up ? s->received_up == s->sent_up : s->received_down == s->sent_down) &&
                    tunnelReceiverPayloadPending(reader, local, ! up) && ! s->app_close.finishes &&
@@ -766,10 +795,9 @@ static void orderedReaderClose(void)
 {
     for (unsigned up = 0; up < 2; ++up)
     {
-        checkOrderedReaderClose(up, false, false);
-        checkOrderedReaderClose(up, true, false);
-        checkOrderedReaderClose(up, false, true);
-        checkOrderedReaderClose(up, true, true);
+        checkOrderedReaderClose(up, kDirectReader);
+        checkOrderedReaderClose(up, kPausedRelay);
+        checkOrderedReaderClose(up, kReadingRelay);
     }
 }
 
@@ -927,9 +955,7 @@ static void checkCarrierLoss(data_case_t kind, bool abort_parent, bool complete,
         openApplication(other);
         settle();
         sibling = up ? other->service : other->app;
-        twfParkPayload(&f.reader_gate, receiver, sibling, up);
-        sendBytes(other, up, 1);
-        settle();
+        parkChildByte(other, up);
         twfRequire(linePayloadParked(sibling, up), "sibling byte did not reach its own gate");
     }
 
@@ -1027,9 +1053,9 @@ static void checkDepartedReaderLoss(bool up, bool abort_parent, bool relayed)
 
     // The endpoint already owns one write in WW. Only the next frame
     // remains in Mux when the reader leaves and the carrier fails.
-    twfParkPayload(&f.reader_gate, reader, target, up);
-    sendBytes(s, up, 1);
-    settle();
+    // Keep FlowPause in flight until the other side commits the last frame.
+    tunnelHoldPressure(f.wire, f.parent, ! up);
+    parkChildByte(s, up);
     deliverFinalData(s, up ? kLaterUpload : kReply, false, false);
     const mux_line_t *child = lineGetState(target, up ? f.server : f.client);
     twfRequire(tunnelReceiverPayloadPending(reader, target, up) && bufferqueueGetLength(&child->packed) == 3,

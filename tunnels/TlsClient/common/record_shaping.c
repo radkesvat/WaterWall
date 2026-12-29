@@ -62,27 +62,6 @@ static void tlsclientYieldOutput(tlsclient_lstate_t *ls)
     discard wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->output_wake, tlsclientWakeOutput, ls);
 }
 
-/* A wire hold discovered between batches parks the next plaintext
- * grant in WW. Takeover and fallback must still pass their wire input. */
-static tunnel_readiness_t checkPlaintext(tunnel_t *t, line_t *l, const sbuf_t *buf, tunnel_payload_plan_t *plan)
-{
-    discard buf;
-    discard plan;
-    if (((const tlsclient_tstate_t *) tunnelGetState(t))->handshake_takeover_enabled)
-        return kPayloadReady;
-    return tunnelConsumerPaused(t, l, true) ? kPayloadBlocked : kPayloadReady;
-}
-
-static void parkPlaintext(tunnel_t *t, line_t *l, const tunnel_payload_plan_t *plan)
-{
-    discard                 plan;
-    const tunnel_progress_t progress = tunnelWriteUpstream(t, l);
-    if (progress != kTunnelFlowWaiting)
-        tunnelWakePayload(t, l, true);
-}
-
-const tunnel_payload_admission_t tlsclientPlaintextAdmission = {.check = checkPlaintext, .park = parkPlaintext};
-
 static bool tlsclientSetShapingPressure(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, bool pause, bool independent)
 {
     if (pause == ls->shaping_producer_paused || ls->upstream_finished)
@@ -210,13 +189,9 @@ static void tlsclientContinueOutput(tunnel_t *t, line_t *l, tlsclient_lstate_t *
 
 void tlsclientWireReady(tunnel_t *t, line_t *l)
 {
-    tlsclient_lstate_t     *ls       = lineGetState(l, t);
-    const tunnel_progress_t progress = tunnelWriteUpstream(t, l);
-    if (progress == kTunnelFlowWaiting)
+    if (tunnelWriteUpstream(t, l) != kTunnelFlowProceed)
         return;
-    tunnelWakePayload(t, l, true);
-    if (progress == kTunnelFlowStopped)
-        return;
+    tlsclient_lstate_t *ls = lineGetState(l, t);
     /* An inbound callback may have started draining a due prefix
      * before its timer fired. Finish that work on the writer wake. */
     if (ls->shaping_producer_paused)

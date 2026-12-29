@@ -101,16 +101,15 @@ static void testEffectiveState(void)
 
     {
         mux_hold_list_t  list  = {0};
-        mux_child_flow_t child = {.peer_flow_paused = true, .capacity_paused = true};
+        mux_child_flow_t child = {.peer_flow_paused = true, .wire_paused = true};
         muxHoldAdd(&list, &child);
-        require(child.peer_flow_paused && child.capacity_paused,
-                "adding a local hold changed an independent flow field");
-        child.capacity_paused  = false;
+        require(child.peer_flow_paused && child.wire_paused, "adding a local hold changed an independent flow field");
+        child.wire_paused      = false;
         child.peer_flow_paused = false;
         require(muxChildSourcePaused(&child, true), "peer Resume bypassed a local hold");
         child.peer_flow_paused = true;
         muxHoldRemove(&list, &child);
-        require(child.peer_flow_paused && ! child.capacity_paused,
+        require(child.peer_flow_paused && ! child.wire_paused,
                 "removing a local hold changed an independent flow field");
         require(muxChildSourcePaused(&child, true), "local release bypassed peer pressure");
         child.peer_flow_paused = false;

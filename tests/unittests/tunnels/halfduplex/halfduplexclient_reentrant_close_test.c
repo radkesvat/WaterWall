@@ -393,6 +393,22 @@ static sbuf_t *parkedUpload(bool empty)
     return buf;
 }
 
+/* Both transports run on separate lines. Their handoffs queue until the
+ * source operation returns, so a late hold can stop an in-flight write. */
+static void submitAndHoldTransport(sbuf_t *input, bool download)
+{
+    wloopEnterOperation();
+    tunnelNextUpstreamPayload(r.prev, r.main, input);
+    if (lineIsAlive(r.main))
+    {
+        tunnel_t *receiver = download ? r.download_next : r.next;
+        line_t   *child    = download ? r.download : r.upload;
+        twfRequire(tunnelReceiverPayloadPending(receiver, child, true), "missing in-flight transport handoff");
+        twfParkPayload(&r.gate, receiver, child, true);
+    }
+    wloopLeaveOperation(r.env.loop);
+}
+
 static void runRuntimeCase(unsigned mode)
 {
     twfSetCase("HalfDuplex exact pair Init/Est publication, FIFO and terminal ownership");
@@ -401,7 +417,6 @@ static void runRuntimeCase(unsigned mode)
     runtimeSetup();
     if (mode >= 10 && mode <= 13)
     {
-        twfParkPayload(&r.gate, r.download_next, r.download, true);
         if (mode == 11 || mode == 13)
         {
             if (mode == 13)
@@ -409,13 +424,13 @@ static void runRuntimeCase(unsigned mode)
             const size_t length = mode == 11 ? 8U * 1024U * 1024U : 0;
             sbuf_t      *over   = twfTrackAcquired(sbufCreateWithPadding(length, 64));
             sbufSetLength(over, length);
-            tunnelNextUpstreamPayload(r.prev, r.main, over);
+            submitAndHoldTransport(over, true);
             twfRequire(! lineIsAlive(r.main) && r.owner_aborts && ! r.owner_finishes,
                        "oversized first upload failed to abort its application");
         }
         else
         {
-            tunnelNextUpstreamPayload(r.prev, r.main, parkedUpload(mode >= 12));
+            submitAndHoldTransport(parkedUpload(mode >= 12), true);
             twfRequire(lineIsAlive(r.main) && tunnelInputHasItem(r.client, r.main, true),
                        "WW lost the blocked first delivery");
             twfReleasePayload(&r.gate);
@@ -530,8 +545,7 @@ static void caseSourceFinishDrainsUpload(source_close_case_t scenario)
     runtimeSetup();
     tunnelHoldPressure(r.prev, r.main, false);
     twfRequire(downloadHeld(), "application did not hold downloads");
-    twfParkPayload(&r.gate, r.download_next, r.download, true);
-    tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("AB", 2));
+    submitAndHoldTransport(runtimePayload("AB", 2), true);
     tunnelHoldPressure(r.next, r.upload, true);
     twfReleasePayload(&r.gate);
     twfRequire(! r.upload_length && r.download_callbacks == 1, "upload escaped pressure during download setup");
@@ -616,8 +630,7 @@ static void caseDownloadEOFDuringDrain(bool partial)
     r.download_next->fnFinishU = deferDownloadFinish;
 
     // Stop before the upload intro under hold, or after the first piece at the handoff limit.
-    twfParkPayload(&r.gate, r.download_next, r.download, true);
-    tunnelNextUpstreamPayload(r.prev, r.main, partial ? parkedUpload(false) : runtimePayload("AB", 2));
+    submitAndHoldTransport(partial ? parkedUpload(false) : runtimePayload("AB", 2), true);
     if (! partial)
         tunnelHoldPressure(r.next, r.upload, true);
     twfReleasePayload(&r.gate);
@@ -873,8 +886,7 @@ static void caseRequiredUploadLost(bool at_transport)
     startEstablishedPair();
     if (at_transport)
     {
-        twfParkPayload(&r.gate, r.next, r.upload, true);
-        tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("X", 1));
+        submitAndHoldTransport(runtimePayload("X", 1), false);
         twfRequire(tunnelReceiverPayloadPending(r.next, r.upload, true), "upload did not reach the transport queue");
     }
     else
@@ -1015,25 +1027,25 @@ static void caseHoldClearsBeforeRetry(void)
 static void caseParkedDelivery(void)
 {
     twfSetCase("HalfDuplexClient waits for a parked upload before releasing its source");
-    memoryZero(&r, sizeof(r));
-    r.mode = 16;
-    runtimeSetup();
-    tunnelHoldPressure(r.next, r.upload, true);
-    tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("A", 1));
-    tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("B", 1));
-    twfParkPayload(&r.gate, r.next, r.upload, true);
-    tunnelReleaseInput(r.next, r.upload, true);
+    startEstablishedPair();
+    // Oversized backing routes B through the bounded upload pump.
+    sbuf_t *buf = twfTrackAcquired(sbufCreateWithPadding(2U * kTunnelPayloadHandoffBytes, 64));
+    sbufAppendBytesInPlace(buf, "B", 1);
+    submitAndHoldTransport(buf, false);
+    tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("C", 1));
     runtimeTurn();
     runtimeTurn();
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(r.client, r.main);
-    twfRequire(! r.upload_callbacks && uploadHeld() && ! wloopDeferPending(&pair->wake) &&
+    twfRequire(r.upload_callbacks == 1 && uploadHeld() && ! wloopDeferPending(&pair->wake) &&
                    tunnelPayloadPending(r.upload, true) && tunnelReceiverPayloadPending(r.client, r.main, true) &&
                    tunnelNotifyPending(r.client, r.upload, true, kNotifyDelivery) &&
                    ! tunnelInputHasItem(r.client, r.main, true),
                "parked upload advanced the queue, polled or released pressure");
     twfReleasePayload(&r.gate);
-    twfRequire(r.upload_length == kHLFDIntroSize + 2 && ! uploadHeld() &&
-                   memoryEqual(r.upload_bytes + kHLFDIntroSize, "AB", 2),
+    // The transport pressure change schedules a turn to release the source.
+    runtimeTurn();
+    twfRequire(r.upload_length == kHLFDIntroSize + 3 && ! uploadHeld() &&
+                   memoryEqual(r.upload_bytes + kHLFDIntroSize, "ABC", 3),
                "unblock failed to deliver the upload in order");
     tunnelCloseFrom(r.download_next, r.download);
     runtimeTeardown();
@@ -1046,8 +1058,7 @@ static void caseParkedDownloadIntro(bool charge, bool overflow)
     memoryZero(&r, sizeof(r));
     r.mode = 16;
     runtimeSetup();
-    twfParkPayload(&r.gate, r.download_next, r.download, true);
-    tunnelNextUpstreamPayload(r.prev, r.main, parkedUpload(charge));
+    submitAndHoldTransport(parkedUpload(charge), true);
     runtimeTurn();
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(r.client, r.main);
     twfRequire(tunnelPayloadPending(r.download, true) && ! wloopDeferPending(&pair->wake) && ! r.download_callbacks &&
@@ -1085,16 +1096,19 @@ static void caseParkedDownloadIntro(bool charge, bool overflow)
 
 static void caseQueuedInitAndBody(bool cancel)
 {
-    twfSetCase("HalfDuplex first body and Init in one traversal wait for actual download intro delivery");
+    twfSetCase("HalfDuplex first body and Init in one traversal wait for a writable download");
     memoryZero(&r, sizeof(r));
     r.mode = 18;
     runtimeSetup();
+    // The Init hold is visible before the client submits its introduction.
+    // caseParkedDownloadIntro covers cancellation after submission.
     twfRequire(r.init_count == 2 && ! r.download_callbacks && ! r.upload_callbacks &&
-                   tunnelPayloadPending(r.download, true) && tunnelInputBytes(r.client, r.main, true) == 1,
-               "upload passed a parked download introduction");
+                   ! tunnelPayloadPending(r.download, true) && tunnelInputBytes(r.client, r.main, true) == 1 &&
+                   uploadHeld(),
+               "the client sent an introduction through a download hold or lost the first upload");
     if (cancel)
     {
-        tunnelDiscardInput(r.download_next, r.download, true);
+        tunnelCloseFrom(r.download_next, r.download);
         twfRequire(! r.download_callbacks && ! r.upload_callbacks && ! r.owner_finishes && r.owner_aborts,
                    "canceled introduction published the upload");
     }

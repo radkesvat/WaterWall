@@ -1,82 +1,81 @@
 #pragma once
 
 #include "fixtures/assertions.h"
+#include "net/tunnel_progress.h"
 #include "wwapi.h"
 
-/* Fixture receiver with finite capacity. The rule stays installed through
- * cancellation, so keep one gate per receiver and direction until teardown.
- * The selected line parks on actual delivery without pausing its producer.
- * If no payload reached admission, disarm before releasing the line. In
- * that case there is no parked head to cancel on retirement. */
+/* Exercise an attached receiver's explicit hold. This pauses its producer
+ * immediately. Only release while the fixture still owns a live receiver.
+ * Retirement clears the hold and never calls back into fixture storage. */
 typedef struct
 {
-    tunnel_payload_admission_t rule;
-    tunnel_t                  *receiver;
-    line_t                    *line;
-    bool                       upstream;
+    tunnel_t *receiver;
+    line_t   *line;
+    bool      upstream;
 } twf_payload_gate_t;
-
-static inline tunnel_readiness_t twfPayloadGateUp(tunnel_t *t, line_t *line, const sbuf_t *buf,
-                                                  tunnel_payload_plan_t *plan)
-{
-    discard                   buf;
-    discard                   plan;
-    const twf_payload_gate_t *gate = (const twf_payload_gate_t *) t->payloadAdmissionU;
-    return gate->line == line ? kPayloadBlocked : kPayloadReady;
-}
-
-static inline tunnel_readiness_t twfPayloadGateDown(tunnel_t *t, line_t *line, const sbuf_t *buf,
-                                                    tunnel_payload_plan_t *plan)
-{
-    discard                   buf;
-    discard                   plan;
-    const twf_payload_gate_t *gate = (const twf_payload_gate_t *) t->payloadAdmissionD;
-    return gate->line == line ? kPayloadBlocked : kPayloadReady;
-}
-
-static inline void twfPayloadGateWait(tunnel_t *t, line_t *line, const tunnel_payload_plan_t *plan)
-{
-    // The test drives the capacity wake explicitly.
-    discard t;
-    discard line;
-    discard plan;
-}
-
-static inline void twfPayloadGateCancel(const tunnel_payload_admission_t *rule, line_t *line)
-{
-    twf_payload_gate_t *gate = container_of(rule, twf_payload_gate_t, rule);
-    // The next line on this receiver may reuse the retired line's address.
-    if (gate->line == line && ! lineCanStartWork(line, gate->receiver))
-        gate->line = NULL;
-}
-
-static inline void twfPayloadGateCancelUp(tunnel_t *t, line_t *line)
-{
-    twfPayloadGateCancel(t->payloadAdmissionU, line);
-}
-
-static inline void twfPayloadGateCancelDown(tunnel_t *t, line_t *line)
-{
-    twfPayloadGateCancel(t->payloadAdmissionD, line);
-}
 
 static inline void twfParkPayload(twf_payload_gate_t *gate, tunnel_t *receiver, line_t *line, bool upstream)
 {
-    const tunnel_payload_admission_t **slot = upstream ? &receiver->payloadAdmissionU : &receiver->payloadAdmissionD;
-    twfRequire(! *slot || *slot == &gate->rule, "fixture gate would replace another admission rule");
-    *gate = (twf_payload_gate_t) {.rule     = {.check  = upstream ? twfPayloadGateUp : twfPayloadGateDown,
-                                               .park   = twfPayloadGateWait,
-                                               .cancel = upstream ? twfPayloadGateCancelUp : twfPayloadGateCancelDown},
-                                  .receiver = receiver,
-                                  .line     = line,
-                                  .upstream = upstream};
-    *slot = &gate->rule;
+    twfRequire(! line->is_packet_line && lineTunnelIsAttached(line, receiver) && tunnelIsEnabledForLine(receiver, line),
+               "fixture hold requires an attached normal receiver");
+    *gate = (twf_payload_gate_t) {.receiver = receiver, .line = line, .upstream = upstream};
+    tunnelHoldInput(receiver, line, upstream);
 }
 
 static inline void twfReleasePayload(twf_payload_gate_t *gate)
 {
-    line_t *line = gate->line;
-    twfRequire(line != NULL, "fixture gate was not armed");
-    gate->line = NULL;
-    tunnelWakePayload(gate->receiver, line, gate->upstream);
+    const twf_payload_gate_t held = *gate;
+    twfRequire(held.line && lineTunnelIsAttached(held.line, held.receiver), "fixture receiver has no live hold");
+    *gate = (twf_payload_gate_t) {0};
+    tunnelReleaseInput(held.receiver, held.line, held.upstream);
+}
+
+/* A fixture writer becomes busy on the first handoff and returns the
+ * whole write to its own input. Use only with a single outstanding
+ * write, so requeuing it cannot let a later write pass it. */
+static inline input_result_t twfParkCurrentWrite(twf_payload_gate_t *gate, tunnel_t *receiver, line_t *line, bool up,
+                                                 input_t *input)
+{
+    twfRequire(! tunnelReceiverPayloadPending(receiver, line, up), "another write would pass the current handoff");
+    twfParkPayload(gate, receiver, line, up);
+    if (up)
+        tunnelUpstreamPayload(receiver, line, inputTake(input));
+    else
+        tunnelDownstreamPayload(receiver, line, inputTake(input));
+    return kInputReady;
+}
+
+typedef struct
+{
+    twf_payload_gate_t *gate;
+    tunnel_t           *receiver;
+    line_t             *line;
+    bool                upstream;
+    TunnelDrainFn       submit;
+    void               *context;
+} twf_busy_submission_t;
+
+static inline void twfRunBusySubmission(void *userdata)
+{
+    const twf_busy_submission_t *job = userdata;
+    job->submit(job->context);
+    if (job->gate)
+    {
+        twfRequire(lineCanStartWork(job->line, job->receiver) &&
+                       tunnelReceiverPayloadPending(job->receiver, job->line, job->upstream),
+                   "busy receiver expected an in-flight handoff");
+        twfParkPayload(job->gate, job->receiver, job->line, job->upstream);
+    }
+}
+
+/* Run outside any traversal. The real receiver is on the callback stack,
+ * so a handoff to it queues even while the sender has permission to write.
+ * Optionally hold the queued input before the receiver returns. */
+static inline void twfSubmitWhileBusy(twf_payload_gate_t *gate, tunnel_t *receiver, line_t *line, bool upstream,
+                                      TunnelDrainFn run_submission, void *context)
+{
+    twf_busy_submission_t job  = {gate, receiver, line, upstream, run_submission, context};
+    tunnel_drain_t        turn = {0};
+    twfRequire(tunnelRetainDrain(receiver, line, &turn), "could not retain receiver turn");
+    twfRequire(tunnelRunDrain(&turn, twfRunBusySubmission, &job), "busy receiver turn was not admitted");
 }

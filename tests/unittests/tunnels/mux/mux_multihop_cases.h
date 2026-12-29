@@ -173,7 +173,7 @@ static void caseSerialGates(bool sink_first, bool close, bool lose_parent)
                    ! pqSerial.visits[1] && ! pqSerial.visits[2] && ! pqSerial.visits[3] && ! ! deadline == close &&
                    frameQueued(f.child_l) == 3 && frameCost(f.child_l).charge == 3 * cost &&
                    f.child_l->backlog_count == 3U + close && linePayloadParked(f.child_l, kReceiveUp) &&
-                   pqDeliveries == (unsigned) ! close,
+                   pqDeliveries == 1,
                "the first hop lost charged work, impeded a sibling or sent a stale control");
     mux_reactive_worker_t *worker = &ts->worker_states[0].reactive;
     if (lose_parent)
@@ -196,7 +196,7 @@ static void caseSerialGates(bool sink_first, bool close, bool lose_parent)
     twfRequire(pqSerial.visits[1] == 3 && pqSerial.visits[2] == 3 && pqSerial.finishes[1] == (unsigned) close &&
                    pqSerial.finishes[2] == (unsigned) close &&
                    frameCost(f.child_l).charge == (sink_first ? 1 : 3) * cost &&
-                   linePayloadParked(f.child_l, kReceiveUp) && pqDeliveries == (unsigned) ! close,
+                   linePayloadParked(f.child_l, kReceiveUp) && pqDeliveries == 1,
                "forwarding through B and C double charged a record or released pressure at a temporary zero");
     if (! sink_first)
     {
@@ -206,7 +206,7 @@ static void caseSerialGates(bool sink_first, bool close, bool lose_parent)
     }
     twfRequire(pqSerial.visits[3] == 2 && ! pqSerial.finishes[3] && frameQueued(f.child_l) == 1 &&
                    frameCost(f.child_l).charge == cost && f.child_l->backlog_count == 1U + close &&
-                   f.child_l->close_deadline_ms == deadline && pqDeliveries == (unsigned) ! close &&
+                   f.child_l->close_deadline_ms == deadline && pqDeliveries == 1 &&
                    (! lose_parent || (worker->blocked_count == 1 && worker->blocked_charge == cost)),
                "the endpoint's reblock on y allowed z, Finish or FlowResume through");
     frameUnblock(&f, f.child_l);
@@ -289,6 +289,7 @@ static void caseSerialThreshold(bool disabled, bool empty, bool holds)
         f.hops[0]->fnPayloadD = pqTransformAtA;
         f.prev->fnPayloadD    = pqTransformedSink;
     }
+    tunnelRequireControlInput(f.hops[2], f.child_l, kReceiveUp, true);
     frameBlock(&f, f.child_l);
     uint8_t input[2 * (kMuxFrameLength + 1)];
     size_t  off = appendInputFrame(input, 0, kTestChildCid, kMuxFlagData, 1, 'x');
@@ -419,6 +420,7 @@ static void caseDetachedGrowth(bool quota, bool node)
     twfSetCase("a blocked delivery generated after Mux retirement must acquire real detached and node capacity");
     pq_fixture_t f;
     pqSetupSerial(&f);
+    pqParentSink(&f)->pqPayloadSlot = frameConsumeControl;
     pqBudgetFixtureParent(&f, 1);
     pq_tstate_t           *ts     = tunnelGetState(f.mux);
     mux_reactive_worker_t *worker = &ts->worker_states[0].reactive;

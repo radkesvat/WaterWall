@@ -47,15 +47,20 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
     }
 
     mxbRequire(lineIsAlive(fixture.child), "MuxClient completed the child while the TLS wire was paused");
-    mxbRequire(mxbMuxClientChildQueuedBytes(&fixture) == kMxbPlaintextLength,
-               "MuxClient did not retain every paused child byte");
+    // Reactive Mux forwards one frame before TLS holds its input.
+    // Credit Mux sees the wire Pause before offering any plaintext.
+    const size_t entered = credit ? 0 : kMxbMuxDataLength;
+    const size_t queued  = kMxbPlaintextLength - entered;
+    mxbRequire(mxbMuxClientChildQueuedBytes(&fixture) == queued,
+               "MuxClient lost paused input or passed another frame to TLS");
     const size_t retained_charge = mxbMuxClientChildQueueCharge(&fixture);
-    mxbRequire(retained_charge > kMxbPlaintextLength,
-               "MuxClient retained payload without charging its backing allocations");
-    mxbRequire(fixture.tls_plaintext_calls == 0 && fixture.tls_plaintext_bytes == 0,
-               "MuxClient sent retained plaintext into TlsServer before wire Resume");
-    mxbRequire(mxbTlsServerShapedBytes(&fixture) == 0 && fixture.wire_payload_calls == 0,
-               "retained MuxClient bytes grew TlsServer shaped output before Resume");
+    mxbRequire(retained_charge > queued, "MuxClient retained payload without charging its backing allocations");
+    mxbRequire(fixture.tls_plaintext_calls == (unsigned) ! credit && fixture.tls_plaintext_bytes == entered &&
+                   (credit || tunnelInputHeld(fixture.tls, fixture.child, false)),
+               "TlsServer failed to hold the remaining frames during the wire Pause");
+    const size_t shaped = mxbTlsServerShapedBytes(&fixture);
+    mxbRequire((credit ? ! shaped : shaped > entered) && ! fixture.wire_payload_calls,
+               "TlsServer lost the first record batch or wrote through wire pressure");
     mxbRequire(fixture.child_owner_finish_calls == 0 && lineIsAlive(fixture.child),
                "MuxClient/TlsServer sent Finish before the empty-and-unpaused barrier");
 

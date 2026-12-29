@@ -131,7 +131,6 @@ input_result_t tlsclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *i
 
 input_result_t                          tlsclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void                                    tlsclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-extern const tunnel_payload_admission_t tlsclientPlaintextAdmission;
 void                                    tlsclientWireReady(tunnel_t *t, line_t *l);
 
 typedef enum tlsclient_handshake_result_e

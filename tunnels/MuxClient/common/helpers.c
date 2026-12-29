@@ -111,7 +111,8 @@ static void muxclientCollectParentStats(muxclient_lstate_t *parent_ls, muxclient
 
     for (muxclient_lstate_t *child_ls = parent_ls->child_next; child_ls != NULL; child_ls = child_ls->child_next)
     {
-        if (muxChildSourcePaused(&child_ls->child_flow, true))
+        if (muxChildSourcePaused(&child_ls->child_flow, true) ||
+            tunnelInputAwaitingResume(child_ls->t, child_ls->l, true))
         {
             stats->child_read_paused++;
         }

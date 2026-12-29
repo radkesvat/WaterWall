@@ -279,7 +279,7 @@ static const tunnel_t transparentHandlers = {
 };
 
 /* One entry for fresh deliveries and protected continuations. Only the
- * former passes admission and settles a delivery obligation. */
+ * former can carry a delivery obligation. */
 static void invokePayload(tunnel_dispatch_frame_t *frame, sbuf_t *buf, bool charged)
 {
     tunnel_t       *t        = frame->target;
@@ -693,11 +693,6 @@ uint64_t tunnelFinishTimeMS(tunnel_t *self, line_t *line)
     return slot->finish_time_ms;
 }
 
-static const tunnel_payload_admission_t *admissionFor(tunnel_t *t, bool upstream)
-{
-    return upstream ? t->payloadAdmissionU : t->payloadAdmissionD;
-}
-
 static void settleEvent(tunnel_dispatch_entry_t *entry, bool delivered)
 {
     line_t *line = entry->line;
@@ -717,8 +712,7 @@ static void settleEvent(tunnel_dispatch_entry_t *entry, bool delivered)
         lineUnref(line);
 }
 
-/* Once admission succeeds, only the submission and its settlement need
- * to survive the call. Free the delivery record before spending its space. */
+/* Free the delivery record before the receiver can spend its space. */
 static void dequeueEvent(tunnel_dispatch_entry_t *event, tunnel_dispatch_entry_t *queued, bool transfer)
 {
     dispatchUnlinkEvent(queued, transfer);
@@ -761,12 +755,6 @@ static void cancelMatching(line_t *line, tunnel_t *receiver, int direction)
     {
         tunnel_dispatch_entry_t *entry = list_first_entry(&removed, tunnel_dispatch_entry_t, order);
         list_del(&entry->order);
-        if (entry->capacity_wait)
-        {
-            const tunnel_payload_admission_t *admission = admissionFor(entry->start, entry->upstream);
-            if (admission->cancel)
-                admission->cancel(entry->start, line);
-        }
         settleEvent(entry, false);
         memoryFree(entry);
     }
@@ -847,20 +835,6 @@ static bool sealEdge(line_t *line, tunnel_t *self, bool upstream, bool retaining
     return true;
 }
 
-void tunnelWakePayload(tunnel_t *self, line_t *line, bool upstream)
-{
-    worker_t *worker = dispatchWorker(line);
-    assert(! line->is_packet_line);
-    tunnel_input_t *input = slotInput(line, self, upstream);
-    if (! line->aborting && input->capacity)
-    {
-        wloopEnterOperation();
-        input->capacity = false;
-        dispatchUpdateInput(line, self, upstream);
-        wloopLeaveOperation(worker->loop);
-    }
-}
-
 /* Revoke entry before releasing any callbacks' owner storage. A cleared
  * transparent relay still has its selected edges and received pressure. */
 static void retireSlot(tunnel_t *t, line_t *line, bool transparent)
@@ -887,19 +861,6 @@ static void retireSlot(tunnel_t *t, line_t *line, bool transparent)
     {
         tunnel_input_t *input = &slot->input[up];
         clearInput(line, up, input);
-        if (transparent && input->payloads)
-        {
-            tunnel_dispatch_entry_t *head = list_first_entry(&input->queued, tunnel_dispatch_entry_t, channel);
-            // A capacity wake makes the head eligible, but the writer's
-            // selected turn remains owned until entry or cancellation.
-            if (head->capacity_wait)
-            {
-                const tunnel_payload_admission_t *admission = admissionFor(t, up);
-                head->capacity_wait = input->capacity = false;
-                if (admission->cancel)
-                    admission->cancel(t, line);
-            }
-        }
         if (input->gates)
             dispatchSetInputGate(line, t, up, kInputAllGates, false);
         else if (transparent)
@@ -1227,13 +1188,13 @@ void dispatchRunCallback(line_t *line, tunnel_t *self, TunnelDrainFn run, void *
 /* The first accepted Finish owns the slot. Normal handlers never relay
  * Finish themselves. A local EOF runs the adapter's input handler but
  * reserves the Finish toward its peer instead. */
-static tunnel_payload_result_t deliverFinish(tunnel_dispatch_frame_t *frame, const tunnel_dispatch_entry_t *event)
+static bool deliverFinish(tunnel_dispatch_frame_t *frame, const tunnel_dispatch_entry_t *event)
 {
     tunnel_t             *t    = frame->target;
     line_t               *line = frame->line;
     line_dispatch_slot_t *slot = bindDispatchSlot(line, t);
     if (slot->finish != kSlotFinishNone)
-        return kTunnelPayloadRefused;
+        return false;
 
     // Registration identifies a sender. Advance only when its Finish
     // reaches this hop. A local EOF or a competing close cannot stand in.
@@ -1261,81 +1222,12 @@ static tunnel_payload_result_t deliverFinish(tunnel_dispatch_frame_t *frame, con
     invokeFlow(frame, NULL);
     if (tunnelDispatchHasTime(line) && slot->finish == kSlotFinishActive && (! frame->deferred || slot->cancel_drain))
         requestCompletion(line, slot, frame);
-    return kTunnelPayloadInline;
+    return true;
 }
 
-static void checkGrantCancellation(const tunnel_payload_admission_t *admission, tunnel_t *target, line_t *line)
+static bool deliverPayload(tunnel_dispatch_frame_t *frame, const tunnel_dispatch_entry_t *event, bool charged,
+                           bool *admitted)
 {
-    if (admission && admission->cancel)
-        admission->cancel(target, line);
-}
-
-/* Readiness precedes irreversible authorization. The queued head remains
- * linked and charged through all retries. A blocked inline submission
- * takes the ordinary enqueue path exactly once. */
-static tunnel_payload_result_t deliverPayload(tunnel_dispatch_frame_t *frame, tunnel_dispatch_entry_t *event,
-                                              tunnel_dispatch_entry_t *queued, bool *admitted)
-{
-    tunnel_t                         *t         = frame->target;
-    line_t                           *line      = frame->line;
-    const bool                        up        = frame->upstream;
-    const tunnel_payload_admission_t *admission = ! frame->transparent ? admissionFor(t, up) : NULL;
-    if (queued)
-        ++line->directions[up].attempts;
-
-    if (admission)
-    {
-        tunnel_payload_plan_t plan   = {0};
-        tunnel_readiness_t    status = admission->check(t, line, event->payload, &plan);
-        if (status == kPayloadReady && admission->prepare)
-            status = admission->prepare(t, line, event->payload, &plan);
-        if (status == kPayloadBlocked)
-        {
-            event->capacity_wait = true;
-            if (queued)
-            {
-                queued->capacity_wait            = true;
-                slotInput(line, t, up)->capacity = true;
-                dispatchUpdateInput(line, t, up);
-            }
-            else if (! dispatchEnqueue(event))
-            {
-                checkGrantCancellation(admission, t, line);
-                return kTunnelPayloadRefused;
-            }
-            if (admitted)
-                *admitted = true;
-            if (! line->aborting)
-                admission->park(t, line, &plan);
-            return kTunnelPayloadQueued;
-        }
-        if (status == kPayloadImpossible)
-        {
-            dispatchAbort(line);
-            if (queued)
-                dequeueEvent(event, queued, false);
-            if (admission->impossible)
-                admission->impossible(t, line, &plan);
-            else
-                checkGrantCancellation(admission, t, line);
-            return kTunnelPayloadRefused;
-        }
-    }
-
-    // Check the cursor arithmetic before an irreversible grant. Queued
-    // buffers move to the delivered side without a release/reacquire gap.
-    if (sbufGetLength(event->payload) > SIZE_MAX - tunnelInputBytes(t, line, up))
-        dispatchAbort(line);
-    if (! tunnelDispatchHasTime(line))
-    {
-        if (queued)
-            dequeueEvent(event, queued, false);
-        checkGrantCancellation(admission, t, line);
-        return kTunnelPayloadRefused;
-    }
-    const bool charged = queued != NULL;
-    if (charged)
-        dequeueEvent(event, queued, true);
     const tunnel_payload_delivery_t *grant = &event->delivery;
     if (grant->commit)
     {
@@ -1343,17 +1235,16 @@ static tunnel_payload_result_t deliverPayload(tunnel_dispatch_frame_t *frame, tu
         if (result != kDeliveryAccept)
         {
             if (result != kDeliveryDrop)
-                dispatchAbort(line);
+                dispatchAbort(frame->line);
             if (charged)
-                dispatchInputRelease(line, up, bufferbudgetGetCost(event->payload));
-            checkGrantCancellation(admission, t, line);
-            return kTunnelPayloadRefused;
+                dispatchInputRelease(frame->line, frame->upstream, bufferbudgetGetCost(event->payload));
+            return false;
         }
     }
     if (admitted)
         *admitted = true;
     invokePayload(frame, event->payload, charged);
-    return kTunnelPayloadInline;
+    return true;
 }
 
 static void afterInit(line_t *line, tunnel_t *target, tunnel_t *predecessor)
@@ -1378,7 +1269,7 @@ static void afterInit(line_t *line, tunnel_t *target, tunnel_t *predecessor)
     dispatchWakeProgress(line);
 }
 
-static tunnel_payload_result_t deliver(tunnel_dispatch_entry_t *event, tunnel_dispatch_entry_t *queued, bool *admitted)
+static bool deliver(tunnel_dispatch_entry_t *event, tunnel_dispatch_entry_t *queued, bool *admitted)
 {
     line_t            *line     = event->line;
     tunnel_t          *t        = event->start;
@@ -1394,18 +1285,30 @@ static tunnel_payload_result_t deliver(tunnel_dispatch_entry_t *event, tunnel_di
     else
         valid = valid && lineTunnelIsAttached(line, t);
 
-    if (queued && (! valid || packet || event->kind != kTunnelFlowPayload))
-        dequeueEvent(event, queued, false);
+    // A queued event leaves the queue once, even if the handler blocks.
+    // Check cursor arithmetic before transferring its charge and committing.
+    const bool payload = ! packet && event->kind == kTunnelFlowPayload;
+    if (valid && payload)
+    {
+        if (queued)
+            ++line->directions[up].attempts;
+        if (UNLIKELY(sbufGetLength(event->payload) > SIZE_MAX - tunnelInputBytes(t, line, up)))
+        {
+            dispatchAbort(line);
+            valid = false;
+        }
+    }
+    const bool charged = queued && valid && payload;
+    if (queued)
+        dequeueEvent(event, queued, charged);
     if (! valid)
     {
-        if (event->capacity_wait)
-            checkGrantCancellation(admissionFor(t, up), t, line);
         if (init && freshSlot(line, t))
         {
             cancelEvents(line, t);
             resetDispatchSlot(dispatchSlot(line, t));
         }
-        return kTunnelPayloadRefused;
+        return false;
     }
     if (init)
     {
@@ -1415,29 +1318,26 @@ static tunnel_payload_result_t deliver(tunnel_dispatch_entry_t *event, tunnel_di
         dispatchFlowAttach(line, t, event->sender);
     }
     assert(packet || ! activeFrame(dispatch, line, t));
-    tunnel_dispatch_frame_t frame  = {.line     = line,
-                                      .target   = t,
-                                      .parent   = dispatch->active,
-                                      .upstream = up,
-                                      .kind     = event->kind,
-
-                                      .transparent = tunnelIsTransparentForLine(t, line)};
-    frame.time_us[up]              = event->time_us;
-    frame.delivery_ms              = event->delivery_ms;
-    dispatch->active               = &frame;
-    tunnel_payload_result_t result = kTunnelPayloadInline;
-    if (packet)
-        invokeFlow(&frame, event->payload);
-    else if (event->kind == kTunnelFlowFinish)
-        result = deliverFinish(&frame, event);
-    else if (event->kind == kTunnelFlowPayload)
-        result = deliverPayload(&frame, event, queued, admitted);
+    tunnel_dispatch_frame_t frame = {.line        = line,
+                                     .target      = t,
+                                     .parent      = dispatch->active,
+                                     .upstream    = up,
+                                     .kind        = event->kind,
+                                     .delivery_ms = event->delivery_ms,
+                                     .transparent = tunnelIsTransparentForLine(t, line)};
+    frame.time_us[up]             = event->time_us;
+    dispatch->active              = &frame;
+    bool delivered                = true;
+    if (payload)
+        delivered = deliverPayload(&frame, event, charged, admitted);
+    else if (! packet && event->kind == kTunnelFlowFinish)
+        delivered = deliverFinish(&frame, event);
     else
-        invokeFlow(&frame, NULL);
+        invokeFlow(&frame, event->payload);
     leaveFrame(dispatch, &frame);
     if (init)
         afterInit(line, t, event->sender);
-    return result;
+    return delivered;
 }
 
 /* New roots respect all runnable work on their line. A nested forward
@@ -1477,7 +1377,7 @@ static tunnel_payload_result_t submitFlow(tunnel_dispatch_entry_t *event, bool *
         return kTunnelPayloadRefused;
     const bool busy = ! line->is_packet_line && activeFrame(dispatch, line, t) != NULL;
     if (! wait_init && ! busy && canEnter(event))
-        return deliver(event, NULL, admitted);
+        return deliver(event, NULL, admitted) ? kTunnelPayloadInline : kTunnelPayloadRefused;
 
     if (! dispatchEnqueue(event))
         return kTunnelPayloadRefused;
@@ -1675,11 +1575,9 @@ static size_t serviceEvent(line_t *line)
         settleEvent(&event, true);
         return 0;
     }
-    const tunnel_payload_result_t result = deliver(&event, queued, NULL);
-    if (result == kTunnelPayloadQueued)
-        return 0;
-    settleEvent(&event, result == kTunnelPayloadInline);
-    return result == kTunnelPayloadInline ? event.cost.bytes : 0;
+    const bool delivered = deliver(&event, queued, NULL);
+    settleEvent(&event, delivered);
+    return delivered ? event.cost.bytes : 0;
 }
 
 static size_t serviceLine(worker_t *worker)

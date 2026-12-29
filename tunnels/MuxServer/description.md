@@ -317,8 +317,9 @@ hard limit to 4 MiB.
 }
 ```
 
-In Reactive Mux, a paused transport or a stalled write stops further
-transmission, including controls. Children can still add Data to the queue
+In Reactive Mux, if the transport pauses after Mux has scheduled a frame,
+that frame can still reach the next node. Mux checks again before sending
+another frame, including a control. Children can still add Data to the queue
 until its charge reaches the Pause threshold. Incoming traffic can continue.
 
 - With the settings above, a Data batch that raises the charge from
@@ -333,11 +334,16 @@ until its charge reaches the Pause threshold. Incoming traffic can continue.
   or a lack of space for the next batch can still hold that child.
 
 The whole encoded batch must fit, even a single frame on an idle
-connection. If earlier work can free space, WaterWall keeps the original
-Payload on the child line and retries when the batch fits. A partial
-header waiting for another frame cannot make room on its own. If the
-batch cannot fit, the carrier closes. Before the client's first Open
-for that child, only the child fails.
+connection. If earlier work can free space, WaterWall holds the child
+producer and keeps the original Payload on its line. Each waiting writer
+checks the available space again on its turn. Bytes already accepted by
+Mux can count toward user quota even if the carrier later fails.
+
+A partial header waiting for another frame cannot make room on its own.
+If the batch cannot fit, the carrier closes. Before the client's first
+Open for that child, only the child fails. If the source closes while a
+batch waits, Mux keeps the child's place and tries to send Data before
+Close within the original closing deadline.
 
 Queued wire controls share the same space and order. They can still
 enter while Data is paused. Earlier Data reserves no room for Close.
@@ -738,8 +744,8 @@ For replies coming back from a child, `MuxServer` adds the same header and sends
 
 #### Finish and close handling
 
-A service Finish commits its owed Close behind already admitted output.
-The parent keeps those frames even when the child retires.
+On service Finish, Reactive Mux drains any retained Data before sending
+Close. The parent keeps the queued frames even when the child retires.
 
 A peer Close removes the CID from routing immediately. Ignore later
 Data for that closed CID. Earlier bytes and any pending Init stay ahead
@@ -751,8 +757,8 @@ bytes or running out of time aborts that stream.
 When the carrier stops accepting output, Mux stops new associations,
 probes and writes. On carrier loss, detach every sibling before notifying
 any of them. Accepted child data can still drain after the Mux endpoint
-retires. Only a real gate or capacity wait holding undelivered Payload
-uses blocked-child quota. An empty gate, a Pause alone or a pending
+retires. Only a hold that blocks undelivered Payload uses
+blocked-child quota. An empty gate, a Pause alone or a pending
 private flush does not. Writable data still counts against
 [the node budget](#node-memory-budget).
 

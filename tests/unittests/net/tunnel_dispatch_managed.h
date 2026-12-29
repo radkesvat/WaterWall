@@ -186,7 +186,7 @@ static input_result_t receiveManagedReply(tunnel_t *t, line_t *line, input_t *in
 
 static void caseSingleManagedJobs(twf_worker_env_t *env)
 {
-    twfSetCase("a voluntary producer yield and a silent writer wake need no pressure handler");
+    twfSetCase("a control reader permits production while its private writer waits");
     tunnel_t *generator        = path[kB];
     tunnel_t *writer           = path[kD];
     generator->onRetryUpstream = generateOneUpload;
@@ -202,17 +202,17 @@ static void caseSingleManagedJobs(twf_worker_env_t *env)
     twfRequire(! managed.produced[true] && ! managed.writable[true] && ! events.len && ! line->backlog_count,
                "release started an idle job");
 
-    static twf_payload_gate_t first;
-    twfParkPayload(&first, path[kE], line, true);
+    tunnelRequireControlInput(writer, line, true, true);
+    tunnelHoldUpstreamInput(path[kE], line);
     tunnelNextUpstreamPayload(writer, line, payload(line, 'a'));
     twfRequire(tunnelYieldUpstreamProducer(generator, line) == kTunnelFlowWaiting && managed.produced[true] == 1 &&
                    ! managed.writable[true] && ! events.len && line->backlog_count == 1 && twfLineRefCount(line) == 3,
                "the empty-queue yield or the writer's private handoff was lost");
     requireParkedFlow(env);
-    twfReleasePayload(&first);
-    path[kE]->payloadAdmissionU = NULL;
-    twfRequireEqualText(events.seq, "ag", "the silent gate lost or repeated the accepted upload");
-    twfRequire(! tunnelConsumerPaused(path[kA], line, true), "a yield or a silent gate caused pressure");
+    tunnelReleaseUpstreamInput(path[kE], line);
+    tunnelRequireControlInput(writer, line, true, false);
+    twfRequireEqualText(events.seq, "ag", "the held receiver lost or repeated the accepted upload");
+    twfRequire(! tunnelConsumerPaused(path[kA], line, true), "the release retained pressure");
     twfRequire(managed.produced[true] == 1 && managed.writable[true] == 1 && twfLineRefCount(line) == 2,
                "the writer consumed a second turn or left one pending");
     closeHere(path[kA], line);
@@ -436,11 +436,9 @@ static void emptyManagedRelease(tunnel_t *t, line_t *line)
 
 static void caseEmptyManagedGate(twf_worker_env_t *env)
 {
-    twfSetCase("a silent admission rule parks the next delivery after an empty input release");
-    line_t                   *line = managedLine();
-    tunnel_t                 *t    = path[kC];
-    static twf_payload_gate_t gate;
-    twfParkPayload(&gate, t, line, true);
+    twfSetCase("a renewed hold queues the next delivery after an empty input release");
+    line_t   *line       = managedLine();
+    tunnel_t *t          = path[kC];
     path[kE]->fnPayloadU = receiveManagedReply;
     tunnelHoldUpstreamInput(t, line);
     tunnelHoldUpstreamInput(t, line);
@@ -449,16 +447,16 @@ static void caseEmptyManagedGate(twf_worker_env_t *env)
     twfRequire(! tunnelInputGated(t, line, true) && ! tunnelConsumerPaused(path[kA], line, true),
                "an empty release retained its hold");
     twfRequireEqualText(events.seq, "!", "empty release lost its completion");
+    tunnelHoldUpstreamInput(t, line);
     tunnelNextUpstreamPayload(path[kB], line, payload(line, 'x'));
-    twfRequire(tunnelInputGated(t, line, true) && ! tunnelInputHeld(t, line, true) &&
-                   ! tunnelConsumerPaused(path[kA], line, true) && tunnelReceiverPayloadPending(t, line, true),
-               "an empty release bypassed capacity admission or applied producer pressure");
+    twfRequire(tunnelInputGated(t, line, true) && tunnelInputHeld(t, line, true) &&
+                   tunnelConsumerPaused(path[kA], line, true) && tunnelReceiverPayloadPending(t, line, true),
+               "the renewed hold missed the next delivery or its producer");
     requireParkedFlow(env);
-    twfReleasePayload(&gate);
-    twfRequireEqualText(events.seq, "!x", "the capacity wake lost its original delivery");
+    tunnelReleaseUpstreamInput(t, line);
+    twfRequireEqualText(events.seq, "!x", "the release lost its original delivery");
     closeHere(path[kA], line);
     managedDeath(line);
-    t->payloadAdmissionU = NULL;
     path[kE]->fnPayloadU = receiveGroup;
 }
 
@@ -506,7 +504,7 @@ static void caseAdvisoryHold(twf_worker_env_t *env)
 
 static void caseManagedRecheck(twf_worker_env_t *env)
 {
-    twfSetCase("an independent retry cannot steal a ready continuation, and a silent reblock parks it again");
+    twfSetCase("an independent retry cannot steal a ready continuation while a control reader keeps producing");
     path[kD]->onRetryDownstream = observeDownstreamWriter;
     for (unsigned up = 0; up < 2; ++up)
     {
@@ -514,7 +512,6 @@ static void caseManagedRecheck(twf_worker_env_t *env)
         tunnel_t *source = path[up ? kA : kE];
         tunnel_t *writer = path[up ? kB : kD];
         tunnel_t *first  = path[kC];
-        static twf_payload_gate_t gate[2];
         setConsumerHold(line, up, true);
         twfRequire(tunnelProduce(source, line, up) == kTunnelFlowWaiting &&
                        tunnelWrite(writer, line, up) == kTunnelFlowWaiting,
@@ -524,7 +521,8 @@ static void caseManagedRecheck(twf_worker_env_t *env)
         twfRequire(tunnelProduce(source, line, up) == kTunnelFlowWaiting &&
                        tunnelWrite(writer, line, up) == kTunnelFlowWaiting && twfLineRefCount(line) == 2,
                    "independent attempt consumed or duplicated an already scheduled turn");
-        twfParkPayload(&gate[up], first, line, up);
+        tunnelRequireControlInput(writer, line, up, true);
+        tunnelHoldInput(first, line, up);
         twfRequire(tunnelSubmitPayload(writer, line, up, payload(line, 'x'), NULL, NULL) == kTunnelPayloadQueued,
                    "the replacement handoff did not park at its destination");
         wloopLeaveOperation(env->loop);
@@ -532,14 +530,11 @@ static void caseManagedRecheck(twf_worker_env_t *env)
                        tunnelRetryPending(writer, line, up) && twfLineRefCount(line) == 3,
                    "producer and writer did not recheck their own constraints");
         requireParkedFlow(env);
-        twfReleasePayload(&gate[up]);
-        if (up)
-            first->payloadAdmissionU = NULL;
-        else
-            first->payloadAdmissionD = NULL;
+        tunnelReleaseInput(first, line, up);
+        tunnelRequireControlInput(writer, line, up, false);
         twfRequire(managed.writable[up] == 1 && ! tunnelRetryPending(writer, line, up) && twfLineRefCount(line) == 2,
-                   "silent reopening did not wake the writer");
-        twfRequire(! tunnelConsumerPaused(source, line, up), "the silent reblock generated pressure");
+                   "reopening did not wake the writer");
+        twfRequire(! tunnelConsumerPaused(source, line, up), "the control reader retained pressure");
         for (unsigned ready = 0; ready < 2; ++ready)
             for (unsigned cancel_writer = 0; cancel_writer < 2; ++cancel_writer)
             {
@@ -700,10 +695,13 @@ static void caseManagedReplay(twf_worker_env_t *env)
 
 static void caseManagedPacing(twf_worker_env_t *env)
 {
-    static twf_payload_gate_t gate[kCount];
+    // Queue at B and C to vary the line budget independently of the
+    // producers at C and D. Only a hold farther along stops their output.
+    twf_payload_gate_t gate[kCount];
     const size_t high = kLinePayloadLimit / 2, middle = 3000U << 10, low = kLinePayloadLimit / 4;
-    tunnel_t    *source = path[kA];
-    tunnel_t    *writer = path[kD];
+    tunnel_t          *source = path[kC];
+    tunnel_t          *writer = path[kD];
+    source->onRetryUpstream   = observeUpstreamProducer;
     for (unsigned i = kB; i <= kD; ++i)
         path[i]->fnPayloadU = receiveGroup;
     enum
@@ -716,15 +714,16 @@ static void caseManagedPacing(twf_worker_env_t *env)
     {
         twfSetCase("a pressure-only wait and a producer latched at high water differ at 3000 KiB");
         line_t *line = managedLine();
-        for (unsigned i = kB; i <= kD; ++i)
+        for (unsigned i = kB; i <= kC; ++i)
             twfParkPayload(&gate[i], path[i], line, true);
-        queueGroup(path[kC], line, true, low, 0);
+        queueGroup(path[kA], line, true, low, 0);
         queueGroup(path[kB], line, true, middle - low, 0);
         setConsumerHold(line, true, true);
         twfRequire(tunnelProduceUpstream(source, line) == kTunnelFlowWaiting,
                    "producer ignored a consumer hold below high water");
         setConsumerHold(line, true, false);
         twfRequire(managed.produced[true] == 1, "pressure-only wake waited for low water");
+        twfParkPayload(&gate[kD], path[kD], line, true);
         queueGroup(source, line, true, high - middle, 0);
         twfRequire(lineQueuedCost(line, true).charge == high && ! lineQueuedCost(line, true).bytes &&
                        tunnelProduceUpstream(source, line) == kTunnelFlowWaiting &&
@@ -739,7 +738,7 @@ static void caseManagedPacing(twf_worker_env_t *env)
         twfRequire(tunnelConsumerPaused(writer, line, true) && tunnelRetryPending(writer, line, true) &&
                        ! managed.writable[true],
                    "opening the first consumer bypassed a consumer hold");
-        twfReleasePayload(&gate[kB]);
+        twfReleasePayload(&gate[kD]);
         twfRequire(lineQueuedCost(line, true).charge == middle && ! tunnelProducerShouldYield(line, true) &&
                        managed.produced[true] == 1 && ! managed.writable[true],
                    "producer ignored the low-water obligation or the writer ignored pressure");
@@ -776,31 +775,30 @@ static void caseManagedPacing(twf_worker_env_t *env)
         twfRequire(managed.produced[true] == 2, "cancellation, low water or pressure release lost a producer");
         if (mode != kPressureFirst)
             twfReleasePayload(&gate[kC]);
-        twfReleasePayload(&gate[kD]);
-        twfRequire(! tunnelConsumerPaused(path[kA], line, true), "queue pacing generated pressure");
+        twfReleasePayload(&gate[kB]);
+        twfRequire(! tunnelConsumerPaused(path[kA], line, true), "queue pacing left pressure behind");
         twfRequire(managed.produced[true] == 2 && managed.writable[true] == 1 && twfLineRefCount(line) == 2,
                    "one pacing request produced multiple turns");
-        closeHere(source, line);
+        closeHere(path[kA], line);
         managedDeath(line);
     }
 
     twfSetCase("an admitted batch can cross high water while its producer waits for pressure alone");
     line_t *line = managedLine();
+    twfParkPayload(&gate[kB], path[kB], line, true);
     twfParkPayload(&gate[kC], path[kC], line, true);
-    twfParkPayload(&gate[kD], path[kD], line, true);
-    queueGroup(path[kC], line, true, middle, 0);
-    // B asks A to stop but still owes some already accepted output.
-    tunnelHoldPressure(path[kB], line, true);
+    queueGroup(path[kA], line, true, middle, 0);
+    setConsumerHold(line, true, true);
     twfRequire(tunnelProduceUpstream(source, line) == kTunnelFlowWaiting, "producer did not park for pressure");
     queueGroup(path[kB], line, true, high - middle, 0);
     twfReleasePayload(&gate[kC]);
-    tunnelReleaseUpstreamInput(path[kB], line);
+    setConsumerHold(line, true, false);
     twfRequire(! managed.produced[true] && lineQueuedCost(line, true).charge == middle,
                "the in-flight batch crossed high water without latching the waiting producer");
     requireParkedFlow(env);
-    twfReleasePayload(&gate[kD]);
+    twfReleasePayload(&gate[kB]);
     twfRequire(managed.produced[true] == 1, "draining the admitted batch failed to release the source");
-    closeHere(source, line);
+    closeHere(path[kA], line);
     managedDeath(line);
 
     twfSetCase("a finite logical byte limit and a new binding are rechecked before entering a ready producer");
@@ -812,7 +810,7 @@ static void caseManagedPacing(twf_worker_env_t *env)
     twfParkPayload(&gate[kB], path[kB], line, true);
     twfParkPayload(&gate[kC], path[kC], line, true);
     const size_t group = 64U << 10;
-    queueGroup(source, line, true, group, 1);
+    queueGroup(path[kA], line, true, group, 1);
     queueGroup(path[kB], line, true, group, 1);
     twfRequire(tunnelProduceUpstream(source, line) == kTunnelFlowWaiting, "logical high water was ignored");
     // Low water makes the producer ready. A second high-water crossing
@@ -838,14 +836,12 @@ static void caseManagedPacing(twf_worker_env_t *env)
     wloopLeaveOperation(env->loop);
     twfRequire(managed.produced[true] == 1, "an exact low-water rebind without a dequeue lost its wake");
     twfReleasePayload(&gate[kC]);
-    closeHere(source, line);
+    closeHere(path[kA], line);
     bufferbudgetAssertEmpty(&limited);
     managedDeath(line);
+    source->onRetryUpstream = observeUpstreamWriter;
     for (unsigned i = kB; i <= kD; ++i)
-    {
-        path[i]->payloadAdmissionU = NULL;
         path[i]->fnPayloadU = tunnelDefaultUpstreamPayload;
-    }
 }
 
 static void caseManagedTurns(twf_worker_env_t *env)
@@ -877,14 +873,27 @@ static void caseManagedTurns(twf_worker_env_t *env)
     managedDeath(line);
 }
 
-static tunnel_readiness_t checkManagedDatagram(tunnel_t *t, line_t *line, const sbuf_t *buf,
-                                               tunnel_payload_plan_t *plan)
+/* The first datagram is settled immediately. Its operation remains
+ * blocked independently of the explicit input hold on the next datagram. */
+static input_result_t receiveManagedDatagram(tunnel_t *t, line_t *line, input_t *input)
 {
     checkProtectedState(t, line);
-    twfRequire(! sbufGetLength(buf) && ! admission.commits && ! admission.settlements,
-               "a parked datagram was changed or charged to its grant");
-    plan->slots = 1;
-    return capacity_parks ? kPayloadReady : kPayloadBlocked;
+    twfRequire(! inputStream(input), "datagram exposed a stream");
+    if (inputIsRetry(input))
+    {
+        twfRequire(! inputHasItem(input) && ! managed.drains && ! admission.commits,
+                   "an empty retry replayed a record or spent the next grant");
+        ++managed.drains;
+        return kInputReady;
+    }
+    if (! managed.drains)
+    {
+        twfRequire(inputLength(input) == 1, "missing first datagram");
+        inputDrop(input);
+        return kInputBlocked;
+    }
+    twfRequire(! inputLength(input), "the queued empty datagram changed length");
+    return acceptInput(t, line, input);
 }
 
 static void settleManagedDatagram(tunnel_t *t, line_t *line)
@@ -895,47 +904,43 @@ static void settleManagedDatagram(tunnel_t *t, line_t *line)
     twfRecord(&events, '!');
 }
 
-static void caseManagedCapacity(twf_worker_env_t *env)
+static void caseManagedDatagram(twf_worker_env_t *env)
 {
-    const tunnel_payload_admission_t rule = {.check = checkManagedDatagram, .park = registerRoom, .cancel = cancelRoom};
-    tunnel_t                        *t    = path[kC];
-    t->payloadAdmissionU                  = &rule;
-    t->fnPayloadU                         = acceptInput;
-    for (unsigned wake_first = 0; wake_first < 2; ++wake_first)
+    tunnel_t *t   = path[kC];
+    t->fnPayloadU = receiveManagedDatagram;
+    for (unsigned resume_first = 0; resume_first < 2; ++resume_first)
     {
-        twfSetCase("a managed input release and a capacity wake must both precede the same empty datagram");
-        line_t *line   = managedLine();
-        admission      = (admission_trace_t) {0};
-        capacity_parks = capacity_cancels = 0;
-        twfRequire(addresscontextSetIpAddressPortProtocol(
-                       lineGetDestinationAddressContext(line), "127.0.0.1", 53, IP_PROTO_UDP),
-                   "invalid datagram endpoint");
-        twfRequire(checkedInput(path[kB], line, true, queuedAllocation(64, 0)) == kTunnelPayloadQueued &&
-                       capacity_parks == 1 && tunnelInputGated(t, line, true),
-                   "empty datagram did not park at admission");
-        const size_t charge = lineQueuedCost(line, true).charge;
+        twfSetCase("a managed release and a callback resume must both precede the same empty datagram");
+        memoryZero(&managed, sizeof(managed));
+        admission    = (admission_trace_t) {0};
+        line_t *line = inputLine(kAddressContextTransportUdp);
+        tunnelNextUpstreamPayload(path[kB], line, payload(line, 'a'));
+        twfRequire(tunnelInputAwaitingResume(t, line, true), "the first record did not install a callback hold");
         tunnelHoldUpstreamInput(t, line);
-        if (wake_first)
-            tunnelWakePayload(t, line, true);
+        twfRequire(checkedInput(path[kB], line, true, queuedAllocation(64, 0)) == kTunnelPayloadQueued &&
+                       tunnelInputGated(t, line, true),
+                   "empty datagram passed the held input");
+        const size_t charge = lineQueuedCost(line, true).charge;
+        if (resume_first)
+            tunnelResumeInput(t, line, true);
         else
             tunnelReleaseInputThen(t, line, true, settleManagedDatagram);
         twfRequire(tunnelInputGated(t, line, true) && lineQueuedCost(line, true).charge == charge && charge &&
-                       ! admission.commits && ! events.len,
-                   "one release cleared both gates, recharged or entered the parked record");
+                       ! admission.commits && ! events.len && managed.drains == resume_first,
+                   "one release cleared both gates, recharged or entered the held record");
         requireParkedFlow(env);
-        if (wake_first)
+        if (resume_first)
             tunnelReleaseInputThen(t, line, true, settleManagedDatagram);
         else
-            tunnelWakePayload(t, line, true);
+            tunnelResumeInput(t, line, true);
         twfRequireEqualText(events.seq, "x!", "empty datagram was lost or released out of order");
-        twfRequire(! tunnelConsumerPaused(path[kA], line, true), "an admission wake left pressure set");
-        twfRequire(! capacity_cancels && ! lineQueuedCost(line, true).charge && ! line->blocked_inputs,
-                   "the admission turn was canceled after entry or retained its charge");
+        twfRequire(! tunnelConsumerPaused(path[kA], line, true), "the completed input left pressure set");
+        twfRequire(managed.drains == 1 && ! lineQueuedCost(line, true).charge && ! line->blocked_inputs,
+                   "callback resume repeated or retained a charge");
         closeHere(path[kA], line);
         managedDeath(line);
     }
-    t->payloadAdmissionU = NULL;
-    t->fnPayloadU        = tunnelDefaultUpstreamPayload;
+    t->fnPayloadU = tunnelDefaultUpstreamPayload;
 }
 
 #include "tunnel_dispatch_managed_isolation.h"
@@ -979,7 +984,7 @@ static void caseManagedFlow(void)
     caseManagedRecheck(&env);
     caseManagedPacing(&env);
     caseManagedTurns(&env);
-    caseManagedCapacity(&env);
+    caseManagedDatagram(&env);
     caseManagedRetry(&env);
     caseManagedIsolation(&env);
     caseManagedSequential(&env);

@@ -115,27 +115,6 @@ static void tlsserverYieldOutput(tlsserver_lstate_t *ls)
     discard wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->output_wake, tlsserverWakeOutput, ls);
 }
 
-/* Keep the service greeting behind a pending ticket handoff even if
- * the wire has no hold. The writer retry wakes this parked grant. */
-static tunnel_readiness_t checkPlaintext(tunnel_t *t, line_t *l, const sbuf_t *buf, tunnel_payload_plan_t *plan)
-{
-    discard buf;
-    discard plan;
-    if (((const tlsserver_lstate_t *) lineGetState(l, t))->fallback_mode)
-        return kPayloadReady;
-    return tunnelRetryPending(t, l, false) || tunnelConsumerPaused(t, l, false) ? kPayloadBlocked : kPayloadReady;
-}
-
-static void parkPlaintext(tunnel_t *t, line_t *l, const tunnel_payload_plan_t *plan)
-{
-    discard                 plan;
-    const tunnel_progress_t progress = tunnelWriteDownstream(t, l);
-    if (progress != kTunnelFlowWaiting)
-        tunnelWakePayload(t, l, false);
-}
-
-const tunnel_payload_admission_t tlsserverPlaintextAdmission = {.check = checkPlaintext, .park = parkPlaintext};
-
 static bool tlsserverSetShapingPressure(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool pause, bool independent)
 {
     if (pause == ls->shaping_producer_paused || ls->upstream_finished)
@@ -263,13 +242,9 @@ static void tlsserverContinueOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *
 
 void tlsserverWireReady(tunnel_t *t, line_t *l)
 {
-    tlsserver_lstate_t     *ls       = lineGetState(l, t);
-    const tunnel_progress_t progress = tunnelWriteDownstream(t, l);
-    if (progress == kTunnelFlowWaiting)
+    if (tunnelWriteDownstream(t, l) != kTunnelFlowProceed)
         return;
-    tunnelWakePayload(t, l, false);
-    if (progress == kTunnelFlowStopped)
-        return;
+    tlsserver_lstate_t *ls = lineGetState(l, t);
     /* An inbound callback may have started draining a due prefix
      * before its timer fired. Finish that work on the writer wake. */
     if (ls->shaping_producer_paused)

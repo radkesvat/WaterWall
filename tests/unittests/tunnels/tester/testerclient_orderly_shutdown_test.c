@@ -122,7 +122,7 @@ line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, Lin
     return __real_lineScheduleDelayedTask(line, task, delay_ms, t, on_cancel);
 }
 
-static void fixtureSetup(testerclient_fixture_t *fixture, bool packet_mode)
+static void fixtureSetupPath(testerclient_fixture_t *fixture, bool packet_mode, tunnel_t *relay)
 {
     memoryZero(&fixture->trace, sizeof(fixture->trace));
     twfWorkerEnvSetupWithSmallBuffers(&fixture->env, kTestLargeBufferSize, kTestSmallBufferSize, 0);
@@ -133,7 +133,13 @@ static void fixtureSetup(testerclient_fixture_t *fixture, bool packet_mode)
     fixture->next = twfCreateNextTunnel(&fixture->trace);
 
     tunnelBind(fixture->prev, fixture->tester);
-    tunnelBind(fixture->tester, fixture->next);
+    if (relay)
+    {
+        tunnelBind(fixture->tester, relay);
+        tunnelBind(relay, fixture->next);
+    }
+    else
+        tunnelBind(fixture->tester, fixture->next);
 
     testerclient_tstate_t *ts = tunnelGetState(fixture->tester);
     ts->chunk_count           = kTestChunkCount;
@@ -148,7 +154,9 @@ static void fixtureSetup(testerclient_fixture_t *fixture, bool packet_mode)
     fixture->tester->onProtocolProgress = testerclientBurstSettled;
     fixture->tester->fnFinishD     = testerclientTunnelDownstreamFinish;
     fixture->tester->fnPayloadD = testerclientTunnelDownstreamPayload;
-    fixture->chain = twfChainCreate((tunnel_t *[]) {fixture->prev, fixture->tester, fixture->next}, 3, packet_mode);
+    fixture->chain =
+        relay ? twfChainCreate((tunnel_t *[]) {fixture->prev, fixture->tester, relay, fixture->next}, 4, false)
+              : twfChainCreate((tunnel_t *[]) {fixture->prev, fixture->tester, fixture->next}, 3, packet_mode);
     fixture->line  = packet_mode ? fixture->chain->packet_lines[0] : twfObservedLine(fixture->tester);
 
     // Like testerclientStartLine(), publish either kind of line before Init can trigger Est.
@@ -160,6 +168,11 @@ static void fixtureSetup(testerclient_fixture_t *fixture, bool packet_mode)
     if (packet_mode)
         ls->request_tx_index = ts->chunk_count;
     tunnelNextUpstreamInit(fixture->tester, fixture->line);
+}
+
+static void fixtureSetup(testerclient_fixture_t *fixture, bool packet_mode)
+{
+    fixtureSetupPath(fixture, packet_mode, NULL);
 }
 
 static void fixtureTeardown(testerclient_fixture_t *fixture)
@@ -786,6 +799,8 @@ static void caseEarlyResponseDuringPause(early_response_end_t outcome)
     twf_trace_t trace  = {0};
     tunnel_t   *tester = tunnelCreate(NULL, sizeof(testerclient_tstate_t), sizeof(testerclient_lstate_t));
     twfRequire(tester != NULL, "could not create early response client");
+    tunnel_t *relay = tunnelCreate(NULL, 0, 0);
+    twfRequire(relay != NULL, "could not create request relay");
     tunnel_t *next     = twfCreateNextTunnel(&trace);
     next->fnInitU      = pauseDuringOwnedInit;
     tester->fnEstD     = testerclientTunnelDownstreamEst;
@@ -794,8 +809,9 @@ static void caseEarlyResponseDuringPause(early_response_end_t outcome)
     tester->onLineCleanup = testerclientCleanup;
     tester->onProtocolProgress = testerclientBurstSettled;
     tester->fnFinishD     = testerclientTunnelDownstreamFinish;
-    tunnelBind(tester, next);
-    tunnel_chain_t        *chain  = twfChainCreate((tunnel_t *[]) {tester, next}, 2, false);
+    tunnelBind(tester, relay);
+    tunnelBind(relay, next);
+    tunnel_chain_t        *chain  = twfChainCreate((tunnel_t *[]) {tester, relay, next}, 3, false);
     testerclient_tstate_t *ts     = tunnelGetState(tester);
     ts->chunk_count               = 1;
     ts->allow_early_response      = true;
@@ -828,7 +844,7 @@ static void caseEarlyResponseDuringPause(early_response_end_t outcome)
             // The final byte retires the generator but still needs delivery
             // before the verified early response can count as a success.
             twfParkPayload(&gate, next, line, true);
-            tunnelReleaseInput(next, line, true);
+            tunnelRequireControlInput(relay, line, true, true);
             tosPumpWorker(&env, 0);
             tosRequireNoProcessApiCall();
             testerclient_lstate_t *ls = lineGetState(line, tester);
@@ -859,6 +875,7 @@ static void caseEarlyResponseDuringPause(early_response_end_t outcome)
     workerMessagesCleanupPending(&env.workers[0]);
     twfReleaseObservedLine(line);
     twfChainDestroy(chain);
+    tunnelDestroy(relay);
     tunnelDestroy(next);
     tunnelDestroy(tester);
     tosWorkerEnvTeardown(&env);
@@ -903,7 +920,9 @@ static void caseDefaultStreamRequestTurns(bool blocked, bool abort_line)
     twfSetCase("TesterClient yields between ordinary request buffers even without pressure");
     tosResetProcessApi(true);
     testerclient_fixture_t f;
-    fixtureSetup(&f, false);
+    tunnel_t              *relay = tunnelCreate(NULL, 0, 0);
+    twfRequire(relay != NULL, "could not create request relay");
+    fixtureSetupPath(&f, false, relay);
     openRequestQueue(&f);
     f.env.loop->status        = WLOOP_STATUS_RUNNING;
     testerclient_lstate_t *ls = lineGetState(f.line, f.tester);
@@ -911,7 +930,12 @@ static void caseDefaultStreamRequestTurns(bool blocked, bool abort_line)
     ls->request_ready         = true;
     twf_payload_gate_t gate   = {0};
     if (blocked)
+    {
+        // A protocol waiting for control traffic keeps its producer
+        // running while ordinary output queues at the next receiver.
+        tunnelRequireControlInput(relay, f.line, true, true);
         twfParkPayload(&gate, f.next, f.line, true);
+    }
     twfRequire(testerclientScheduleRequestSend(f.tester, f.line, ls), "request scheduling failed");
     for (unsigned i = 1; i <= kTestChunkCount; ++i)
     {
@@ -938,6 +962,7 @@ static void caseDefaultStreamRequestTurns(bool blocked, bool abort_line)
                        "Abort counted a verified worker or retained its inventory");
             closeRequestQueue(&f);
             fixtureTeardown(&f);
+            tunnelDestroy(relay);
             return;
         }
         twfReleasePayload(&gate);
@@ -947,11 +972,13 @@ static void caseDefaultStreamRequestTurns(bool blocked, bool abort_line)
     tosRequireNoProcessApiCall();
     closeRequestQueue(&f);
     fixtureTeardown(&f);
+    tunnelDestroy(relay);
 }
 
-static void caseQueuedPacketPause(void)
+static void caseQueuedPacketPause(bool paced)
 {
-    twfSetCase("testerclient waits for a queued packet Pause before replacing the sender");
+    twfSetCase(paced ? "packet Resume finishes the interrupted burst before applying the delay"
+                     : "testerclient waits for a queued packet Pause before replacing the sender");
     tosResetProcessApi(true);
     testerclient_fixture_t f;
     fixtureSetup(&f, true);
@@ -961,10 +988,17 @@ static void caseQueuedPacketPause(void)
     f.tester->fnPacketPauseD      = testerclientTunnelDownstreamPause;
     f.tester->fnPacketResumeD     = testerclientTunnelDownstreamResume;
     f.next->fnPayloadU            = pauseFirstPacket;
+    testerclient_tstate_t *ts     = tunnelGetState(f.tester);
+    if (paced)
+    {
+        ts->chunk_count            = 3;
+        ts->split_payload_burst    = 2;
+        ts->split_payload_delay_ms = 60000;
+    }
     testerclient_lstate_t *ls     = lineGetState(f.line, f.tester);
     ls->request_tx_index          = 0;
     ls->request_complete          = false;
-    request_line_task_submissions = 0;
+    request_line_task_submissions = delayed_request_submissions = 0;
     tunnelPrevDownstreamEst(f.next, f.line);
     tunnelPrevDownstreamEst(f.next, f.line);
     twfRequireEqualU32(request_line_task_submissions, 1, "repeated packet Est must schedule one request sender");
@@ -974,7 +1008,17 @@ static void caseQueuedPacketPause(void)
                "queued Pause admitted a redundant sender or another packet");
     tunnelPacketPrevDownstreamResume(f.next, f.line);
     discard wloopProcessEvents(f.env.loop, 0);
-    twfRequire(ls->request_complete && f.trace.next_payload == kTestChunkCount && request_line_task_submissions == 2,
+    if (paced)
+    {
+        tunnelPacketPrevDownstreamResume(f.next, f.line);
+        twfRequire(f.trace.next_payload == 2 && ls->request_send_scheduled && delayed_request_submissions == 1 &&
+                       last_request_delay_ms == ts->split_payload_delay_ms && twfComponentTimers(f.env.loop) == 1,
+                   "packet Resume bypassed the delay or restarted the burst");
+        TIMER_ENTRY(f.env.loop->timers.root)->next_timeout = 0;
+        discard wloopProcessEvents(f.env.loop, 0);
+    }
+    twfRequire(ls->request_complete && ! ls->request_send_scheduled && f.trace.next_payload == ts->chunk_count &&
+                   request_line_task_submissions == 2 && ! twfComponentTimers(f.env.loop),
                "packet Resume lost or duplicated pending requests");
     tosRequireNoProcessApiCall();
     closeRequestQueue(&f);
@@ -1592,7 +1636,8 @@ int main(void)
     caseDefaultStreamRequestTurns(false, false);
     caseDefaultStreamRequestTurns(true, false);
     caseDefaultStreamRequestTurns(true, true);
-    caseQueuedPacketPause();
+    caseQueuedPacketPause(false);
+    caseQueuedPacketPause(true);
     casePacketConsumerAffinity(true);
     casePacketConsumerAffinity(false);
     caseSynchronousEstPreservesPacketStartDelay();

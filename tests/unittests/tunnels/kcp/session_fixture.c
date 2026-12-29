@@ -2676,8 +2676,7 @@ static void caseParkedCarrier(void)
         pump(50);
         require(tunnelPayloadPending(carrier, ! server) && ! tunnelDispatchHasRunnableEntries(carrier),
                 "KCP did not park a datagram");
-        carrierPressure(ep, server, true);
-        carrierPressure(ep, server, false);
+        twfReholdBeforeReplay(&fixture.write_gate);
         require(ep->pauses[server] == 1 && ep->resumes[server] == 0, "carrier Resume overtook a parked KCP datagram");
         sendBytes(ep, server, 65535);
         pump(50);
@@ -2691,8 +2690,7 @@ static void caseParkedCarrier(void)
         sendBytes(ep, server, 1);
         pump(50);
         require(tunnelPayloadPending(application, ! server), "KCP did not park a stream record");
-        tunnelHoldPressure(consumer, application, ! (server));
-        (server ? tunnelReleaseDownstreamInput : tunnelReleaseUpstreamInput)(consumer, application);
+        twfReholdBeforeReplay(&fixture.reply_gate);
         require(fixture.wire_pauses[! server] == 1 && fixture.wire_resumes[! server] == 0,
                 "application Resume overtook a parked KCP record");
         twfReleasePayload(&fixture.reply_gate);

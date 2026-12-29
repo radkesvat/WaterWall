@@ -28,8 +28,8 @@ input_result_t tlsclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *i
         }
         sbufShiftRight(buf, n);
     }
-    /* The current batch is already handed off. An admission stall can still
-     * prevent the transport from accepting the next plaintext input. */
+    /* Finish this batch even if pressure arrived during encryption.
+     * Hold later plaintext until the wire accepts the last record. */
     if (tunnelWriteUpstream(t, l) == kTunnelFlowWaiting)
         tunnelHoldUpstreamInput(t, l);
     lineReuseBuffer(l, buf);

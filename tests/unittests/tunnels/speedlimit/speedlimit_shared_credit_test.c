@@ -180,6 +180,12 @@ static sbuf_t *payload(line_t *line, size_t length)
     return buf;
 }
 
+static void queueCredit(void *context)
+{
+    line_t *line = context;
+    tunnelNextUpstreamPayload(line->creator, line, payload(line, 4));
+}
+
 static void caseQueuedCredit(bool shared)
 {
     twfSetCase("canceling a parked delivery restores only its own share of the bucket");
@@ -207,8 +213,7 @@ static void caseQueuedCredit(bool shared)
     tunnelNextUpstreamInit(owner, second);
     received[0] = received[1] = 0;
     twf_payload_gate_t gate   = {0};
-    twfParkPayload(&gate, next, first, true);
-    tunnelNextUpstreamPayload(owner, first, payload(first, 4));
+    twfSubmitWhileBusy(&gate, next, first, true, queueCredit, first);
     tunnelNextUpstreamPayload(owner, second, payload(second, 8));
     tunnelPrevDownstreamPayload(next, first, payload(first, 4));
     twfRequire(received[1] == 8 && received[0] == 4 && ! speedlimitPeekAvailableUnits(shaper, second) &&

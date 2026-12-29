@@ -694,7 +694,7 @@ static void testPressureReentry(void)
 
 static void testBlockedWinner(void)
 {
-    twfSetCase("Fisher keeps the delivered upload behind a silent transport gate");
+    twfSetCase("Fisher keeps the delivered upload while the winning transport holds input");
     for (unsigned count = 1; count <= 2; ++count)
     {
         setup();
@@ -722,20 +722,23 @@ static void testBlockedWinner(void)
     }
 }
 
-static void testDetachedParkedWinner(bool paused)
+static void testDetachedParkedWinner(bool close_first)
 {
     twfSetCase("Fisher retains its parked final upload across an orderly source Finish");
     setup();
     start();
     line_t *winner = f.child[kWinner];
     reply(winner, "FISH!");
-    twfParkPayload(&f.gate, f.next, winner, true);
-    // Ready forwarding transfers an admitted upload to WW even at a full receiver.
+    // The main callback queues A on the winner. Close the source or
+    // block the transport first, before the worker can deliver A.
+    wloopEnterOperation();
     sendInput("A");
-    turn();
-    if (paused)
-        tunnelHoldPressure(f.next, winner, true);
-    tunnelCloseFrom(f.owner, f.main);
+    if (close_first)
+        tunnelCloseFrom(f.owner, f.main);
+    twfParkPayload(&f.gate, f.next, winner, true);
+    wloopLeaveOperation(f.env.loop);
+    if (! close_first)
+        tunnelCloseFrom(f.owner, f.main);
     turn();
     twfRequire(! lineIsAlive(f.main) && lineIsAlive(winner) && inventory()->drains && ! f.sent_count &&
                    tunnelPayloadPending(winner, true),
@@ -873,10 +876,9 @@ static void testSealedWinnerWithPrivateSuffix(void)
     start();
     line_t *winner = f.child[0];
     reply(winner, "FISH!");
-    twfParkPayload(&f.gate, f.next, winner, true);
     wloopEnterOperation();
     sendInput("A");
-    tunnelHoldPressure(f.next, winner, true);
+    twfParkPayload(&f.gate, f.next, winner, true);
     sendInput("B");
     wloopLeaveOperation(f.env.loop);
     turn();

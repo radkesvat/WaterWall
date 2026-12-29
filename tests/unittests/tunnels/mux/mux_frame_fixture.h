@@ -70,12 +70,12 @@ static input_result_t frameConsumeControl(tunnel_t *receiver, line_t *carrier, i
 
 static void frameBlock(mux_frame_fixture_t *f, line_t *line)
 {
-    setDecodedGate(kReceiveUp ? f->next : f->prev, line, kReceiveUp, true);
+    tunnelHoldInput(kReceiveUp ? f->next : f->prev, line, kReceiveUp);
 }
 
 static void frameUnblock(mux_frame_fixture_t *f, line_t *line)
 {
-    setDecodedGate(kReceiveUp ? f->next : f->prev, line, kReceiveUp, false);
+    tunnelReleaseInput(kReceiveUp ? f->next : f->prev, line, kReceiveUp);
 }
 
 static buffer_budget_cost_t frameCost(const line_t *line)
@@ -200,7 +200,6 @@ static line_t *frameChild(mux_frame_fixture_t *f, line_t *parent, mux_cid_t cid,
 
 static void frameStart(mux_frame_fixture_t *f, mux_cid_t cid)
 {
-    memoryZero(decodedGates, sizeof(decodedGates));
     frameFixture = f;
     f->observers = NULL;
     f->prev      = frameEndpoint(&f->trace, false);

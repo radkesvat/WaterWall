@@ -34,6 +34,7 @@ static node_t          node;
 static node_t source_node = {.type = (char *) "Source", .flags = kNodeFlagSupportsSplice, .required_padding_left = 32};
 static node_t sink_node   = {.type = (char *) "Sink", .flags = kNodeFlagSupportsSplice, .required_padding_left = 64};
 static bool   close_on_upstream_pause;
+static bool            block_replayed_write;
 static tunnel_chain_t *chain;
 static line_t         *line;
 static wloop_t        *loop;
@@ -145,6 +146,11 @@ static void sendText(const char *text)
 {
     tunnelUpstreamPayload(fragmenter, line, input(text, (uint32_t) stringLength(text)));
 }
+static void submitFirstWrite(void *unused)
+{
+    discard unused;
+    sendText("A");
+}
 static void sendBytes(const uint8_t *bytes, uint32_t length)
 {
     tunnelUpstreamPayload(fragmenter, line, input((const char *) bytes, length));
@@ -249,6 +255,11 @@ static void nextInit(tunnel_t *t, line_t *l)
 }
 static input_result_t capture(tunnel_t *t, line_t *l, input_t *input)
 {
+    if (block_replayed_write)
+    {
+        block_replayed_write = false;
+        return kInputBlocked;
+    }
     sbuf_t *buf = inputTake(input);
     discard t;
     require(l == line && lineIsAlive(l), "payload exact live line");
@@ -343,6 +354,12 @@ static void closeLine(void)
     defer_est                                  = false;
 }
 #ifdef WW_FRAGMENTER_TEST_SPEED_LIMIT
+static void sendEmpty(void *unused)
+{
+    discard unused;
+    tunnelNextUpstreamPayload(previous, line, input("", 0));
+}
+
 static void limitedEmptyArrival(void)
 {
     node_t limit             = nodeSpeedLimitGet();
@@ -351,12 +368,11 @@ static void limitedEmptyArrival(void)
     require(limiter != NULL, "SpeedLimit constructor");
     openChain("{\"mode\":\"counter\",\"count\":1,\"cuts\":[[2,0,100]]}", limiter);
     twf_payload_gate_t gate = {0};
-    twfParkPayload(&gate, fragmenter, line, true);
-    tunnelNextUpstreamPayload(previous, line, input("", 0));
+    twfSubmitWhileBusy(&gate, fragmenter, line, true, sendEmpty, NULL);
     tunnelNextUpstreamPayload(previous, line, input("abcd", 4));
     require(! writes && tunnelReceiverPayloadPending(fragmenter, line, true) &&
                 ! tunnelInputHasItem(limiter, line, true) && tunnelReceiverPayloadPending(limiter, line, true),
-            "empty handoff did not wait for final admission before the next write");
+            "empty handoff did not wait for delivery before the next write");
     twfReleasePayload(&gate);
     advance(0);
     require(writes == 2 && lengths[0] == 0 && lengths[1] == 4 && ! strcmp(output, "abcd") &&
@@ -582,13 +598,11 @@ static void blockReceiver(void)
     tunnelHoldUpstreamInput(next, line);
 }
 
-static twf_payload_gate_t replay_gate;
 static void blockOnReplay(void)
 {
-    // The next handoff is the replayed R. Park it at delivery without
-    // publishing a second hold to the producer.
+    // Let both initial pieces through, then retain R in the receiver.
     if (writes == 2)
-        twfParkPayload(&replay_gate, next, line, true);
+        block_replayed_write = true;
     else
         on_payload = blockOnReplay;
 }
@@ -606,11 +620,11 @@ static void replayReblocks(void)
     on_payload = blockOnReplay;
     advance(1000);
     require(writes == 2 && ! strcmp(output, "abcd") && source_paused && ! resumes &&
-                tunnelReceiverPayloadPending(next, line, true) && ! tunnelConsumerPaused(fragmenter, line, true) &&
+                tunnelInputHasItem(next, line, true) && tunnelConsumerPaused(fragmenter, line, true) &&
                 tunnelRetryPending(fragmenter, line, true) && ! tunnelInputHasItem(fragmenter, line, true) &&
                 ! state()->timer,
-            "a silent gate on replay lost the source hold before transparency");
-    twfReleasePayload(&replay_gate);
+            "reblocking on replay lost the source hold before transparency");
+    tunnelResumeInput(next, line, true);
     requireTransparent();
     require(writes == 3 && ! strcmp(output, "abcdR") && pauses == 1 && resumes == 1 && ! source_paused,
             "replay repeated work or lost its release");
@@ -674,17 +688,14 @@ static void yieldOnReplies(void)
 
 static void competingClose(void)
 {
-    for (unsigned paused = 0; paused < 2; ++paused)
+    for (unsigned yield = 0; yield < 2; ++yield)
     {
         openLine("{\"mode\":\"counter\",\"count\":2,\"cuts\":[[2,1,100]]}");
         tunnel_drain_t write = {0};
         require(tunnelRetainDrain(next, line, &write), "could not arm the sink's write wake");
         twf_payload_gate_t gate = {0};
-        twfParkPayload(&gate, next, line, true);
-        sendText("A");
+        twfSubmitWhileBusy(&gate, next, line, true, submitFirstWrite, NULL);
         sendText("bcde");
-        if (paused)
-            consumerPause();
         advance(1000);
         require(! writes && tunnelReceiverPayloadPending(next, line, true) &&
                     tunnelReceiverPayloadPending(fragmenter, line, true),
@@ -692,7 +703,7 @@ static void competingClose(void)
 
         /* A yield retires the canceled writable decision before the
          * pending source Finish gets a chance to enter. */
-        if (! paused)
+        if (yield)
             yieldOnReplies();
         wloopEnterOperation();
         tunnelCloseAfterInput(next, line, true);

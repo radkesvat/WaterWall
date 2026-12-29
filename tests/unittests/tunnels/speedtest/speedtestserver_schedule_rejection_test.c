@@ -766,7 +766,8 @@ static void caseDataBurst(bool udp, bool blocked)
 {
     twfSetCase("SpeedTestServer yields after one TCP DATA frame and keeps UDP bursts");
     speedtestserver_fixture_t f;
-    fixtureSetupPath(&f, NULL, udp);
+    twf_trace_t               relay = {0};
+    fixtureSetupPath(&f, blocked ? &relay : NULL, udp);
     master_pool_t *messages = fixtureOpenWorkerMessages(&f);
     uint16_t       flags    = kSpeedTestServerFlagDownload | (udp ? kSpeedTestServerFlagUdp : 0);
     tunnelNextUpstreamPayload(f.prev, f.line, makeHello(&f, flags));
@@ -775,20 +776,25 @@ static void caseDataBurst(bool udp, bool blocked)
     ls->measure_end_ms           = speedtestserverNowMs() + 60000;
     twf_payload_gate_t gate      = {0};
     if (blocked)
+    {
+        // Keep accepting control input in the relay while its sink is held.
+        tunnelRequireControlInput(f.relay, f.line, false, true);
         twfParkPayload(&gate, f.prev, f.line, false);
+    }
     for (unsigned i = 1; i <= 2; ++i)
     {
         discard wloopProcessEvents(f.env.loop, 0);
         const unsigned frames = i * (udp ? 32U : 1U);
         if (blocked)
             twfRequire(f.trace.prev_payload == 1 && lineQueuedPayloadCount(f.line, false) == frames,
-                       "a silent gate stalled or duplicated the next bounded download burst");
+                       "the held sink stalled or duplicated the next bounded download burst");
         else
             twfRequireEqualU32(f.trace.prev_payload, 1 + frames, "unexpected download burst");
     }
     if (blocked)
     {
         twfReleasePayload(&gate);
+        tunnelRequireControlInput(f.relay, f.line, false, false);
         twfRequireEqualU32(f.trace.prev_payload, 1 + 2 * (udp ? 32U : 1U), "download release lost queued DATA");
     }
     workerMessagesCleanupPending(&f.env.worker);
