@@ -6,14 +6,7 @@
 void testerserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
     discard                context;
-    testerserver_tstate_t *ts = tunnelGetState(t);
-
-    if (! ts->packet_mode)
-    {
-        return;
-    }
-
-    tunnel_chain_t *chain = tunnelGetChain(t);
+    tunnel_chain_t        *chain = tunnelGetChain(t);
     if (chain == NULL || ! chain->finalized)
     {
         return;
@@ -48,7 +41,6 @@ void testerserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     }
 
     /* Always settle terminal scalar state as well as pending delivery. */
-    tunnelCancelNotify(t, packet_line, true, kNotifyDelivery);
     tunnelCancelNotify(t, packet_line, false, kNotifyDelivery);
     testerserverLinestateDestroy(lineGetState(packet_line, t));
 }

@@ -31,11 +31,9 @@ typedef enum testerserver_packet_ipv4_transport_e
 typedef struct testerserver_tstate_s
 {
     packet_affinity_t *upstream_affinity;
-    packet_affinity_t *downstream_affinity;
 
     bool                                 packet_mode;
     bool                                 packet_stateless;
-    bool                                 packet_init_on_start;
     bool                                 streaming_response;
     bool                                 packet_ipv4_mode;
     bool                                 packet_ipv4_worker_affine_flow;
@@ -53,7 +51,8 @@ typedef struct testerserver_tstate_s
 
 typedef struct testerserver_lstate_s
 {
-    buffer_queue_t         response_queue;
+    buffer_queue_t response_queue;
+    bool           packet_paused;
 
     uint8_t  request_rx_index;
     uint32_t request_rx_offset;
@@ -63,10 +62,8 @@ typedef struct testerserver_lstate_s
     uint32_t split_payloads_sent;
 
     bool response_ready;
-    bool packet_paused;
     bool response_send_scheduled;
     bool response_sent;
-    bool response_to_next;
     bool terminal_failure;
 } testerserver_lstate_t;
 
@@ -76,29 +73,18 @@ enum
     kLineStateSize   = sizeof(testerserver_lstate_t)
 };
 
-WW_EXPORT void         testerserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
-WW_EXPORT tunnel_t    *testerserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t testerserverTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT void      testerserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
+WW_EXPORT tunnel_t *testerserverTunnelCreate(node_t *node);
 
-void testerserverTunnelOnPrepair(tunnel_t *t);
 void testerserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void testerserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void testerserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+void           testerserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void           testerserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 input_result_t testerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
-void testerserverTunnelUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
-void testerserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void testerserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
+void           testerserverTunnelUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
+void           testerserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void           testerserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void testerserverTunnelDownstreamInit(tunnel_t *t, line_t *l);
-void testerserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void testerserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-input_result_t testerserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
-void testerserverTunnelDownstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
-void testerserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void testerserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
-
-void     testerserverPreparePacketLine(testerserver_lstate_t *ls);
 void     testerserverLinestateDestroy(testerserver_lstate_t *ls);
 void     testerserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void     testerserverFail(tunnel_t *t, line_t *l, const char *reason);
@@ -112,7 +98,6 @@ bool     testerserverVerifyChunk(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t ch
                                  testerserver_direction_e direction, uint32_t *bad_offset, uint8_t *expected,
                                  uint8_t *actual);
 void     testerserverHandlePacketRequestPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void     testerserverHandlePacketStatelessRequestPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void     testerserverResponseSendTask(tunnel_t *t, line_t *l);
 void     testerserverOnProduce(tunnel_t *t, line_t *l);
 void     testerserverPacketSettled(tunnel_t *t, line_t *l);

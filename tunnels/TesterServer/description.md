@@ -7,23 +7,24 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 
 ## Overview
 
-`TesterServer` is the synthetic chain-end peer for `TesterClient`. It verifies the deterministic request sequence that
-arrives from upstream, then sends the deterministic response sequence back downstream on the same Waterwall line.
-
-It is meant for validating tunnel correctness and data integrity, not for serving real application traffic.
+`TesterServer` ends a test chain in both stream and packet mode. It verifies
+requests arriving upstream from the previous node and sends deterministic
+responses downstream to that node.
 
 ## Typical placement
 
-`TesterServer` belongs at the end of a synthetic validation chain, for example:
+These chains verify traffic in both directions.
 
 - `TesterClient -> EncryptionClient -> EncryptionServer -> TesterServer`
+- `TesterClient(packet-mode=true) -> ObfuscatorClient -> ObfuscatorServer -> TesterServer(packet-mode=true)`
 - `TesterClient(packet-mode=true) -> PingClient -> PingServer -> TesterServer(packet-mode=true)`
 
-`TesterServer` is normally the chain end. In the direct Ping chain, it receives
-requests upstream and returns responses downstream after the normal packet-line
-`Init`/`Est` handshake. In `packet-mode`, it can also sit before another packet
-tunnel and receive request packets through downstream callbacks for other
-topologies.
+For these packet chains, set `chunk-count=9` on both testers to leave
+room for framing. Use the same XOR key, `skip=none` and
+`tls_record_header=true` on both obfuscators. For the Ping chain,
+configure matching `packet-ipv4` settings on both testers.
+If a Bridge pair sends requests downstream, a second pair must restore
+the upstream direction before `TesterServer`.
 
 ## Minimal practical example
 
@@ -52,6 +53,9 @@ Stream mode:
 - `type` `(string)`
   Must be exactly `"TesterServer"`.
 
+Omit `next` in both modes. The previous node must deliver upstream `Init`
+before the first request.
+
 ### Optional `settings`
 
 - `packet-mode` `(boolean)`
@@ -61,17 +65,10 @@ Stream mode:
 
   When `true`, `TesterServer` runs on the worker packet line. In this mode:
 
-  - the chain must already contain a packet-layer node so packet lines exist
+  - the previous node must supply a layer 3 packet path
   - each verified request packet produces one deterministic response packet
   - the worker packet line remains alive for the lifetime of the chain
   - receiving normal runtime `Finish` on that packet line is treated as a bug
-
-- `packet-init-on-start` `(boolean)`
-  Only meaningful when `packet-mode=true`.
-  Enable this when a packet-side `Init` may never reach `TesterServer`.
-  During preparation, the server queues setup on each worker before any reader can post a request.
-  An earlier `Init` in either direction keeps its existing state. If any worker refuses setup, startup fails.
-  Default: `false`
 
 - `streaming-response` `(boolean)`
   Only meaningful in normal stream mode.
@@ -86,6 +83,11 @@ Stream mode:
   Only meaningful when `packet-mode=true`.
   When `true`, packet-mode requests may arrive out of order or as a subset of the full sequence. The server identifies
   the request chunk by packet size, verifies the deterministic payload, and sends the matching response packet.
+  `chunk-count` selects the allowed chunk sizes. Each worker can queue up to
+  **254 × `chunk-count` replies** at once. That allows a full sequence from
+  each supported TesterClient flow. Exceeding the limit fails the test.
+  Sending replies frees space for more requests, with no limit on the total
+  number answered over time.
   Default: `false`
 
 - `chunk-count` `(integer)`
@@ -168,11 +170,10 @@ Packet mode with synthetic IPv4 packets:
   "type": "TesterServer",
   "settings": {
     "packet-mode": true,
-    "packet-init-on-start": true,
     "packet-ipv4": {
       "source-ip": "198.51.100.10",
       "dest-ip": "203.0.113.20",
-      "protocol": 253,
+      "transport": "udp",
       "ttl": 64
     }
   }
@@ -181,12 +182,8 @@ Packet mode with synthetic IPv4 packets:
 
 ### Notes And Caveats
 
-- `TesterServer` is a synthetic validation tunnel, not a listener or transport connector
-- downstream callbacks remain disabled in normal stream mode
-- in packet mode, downstream `Init`/`Payload`/`Pause`/`Resume` are supported so a bridged packet path can feed
-  requests into `TesterServer` from the next side and receive responses back upstream
-- in packet mode, `TesterServer` now generates the deterministic response pattern instead of merely reflecting request
-  bytes, so both directions are validated consistently
+- only upstream callbacks can deliver requests to `TesterServer`
+- the response pattern differs from the request pattern so each direction is checked independently
 - in `packet-ipv4` mode the documented chunk sizes include packet headers, so the verified synthetic payload body is
   `chunk-size - IPv4 header length` in raw mode, or `chunk-size - IPv4 header length - transport header length` when
   `transport` is enabled
@@ -198,11 +195,11 @@ Packet mode with synthetic IPv4 packets:
 ### What It Does
 
 - acts as a chain end and receives the synthetic test flow from the previous node
-- initializes per-line state during upstream `Init`
+- initializes its borrowed normal-line state during upstream `Init`
 - immediately reports downstream `Est`
 - verifies the fixed `11`-chunk request sequence coming from upstream by default
 - sends the fixed `11`-chunk response sequence back downstream by default
-- aborts the process on any size, order, byte-pattern, or lifecycle mismatch
+- requests process shutdown with a failure status on a verification error
 - in `packet-mode`, uses the worker packet line and never expects normal runtime `Finish`
 - optionally wraps packet-mode request and response chunks in a synthetic IPv4 packet with configured source,
   destination, protocol, and TTL
@@ -281,10 +278,11 @@ these sizes:
 
 #### Init and establishment flow
 
-On upstream `Init`, `TesterServer`:
-
-- initializes its per-line state immediately
-- sends downstream `Est` toward the previous tunnel
+On upstream `Init`, `TesterServer` sends downstream `Est` to the previous
+tunnel. It borrows each incoming normal line and initializes its state
+before sending `Est`. In packet mode, the chain owns a shared packet line
+for each worker. A repeated `Init` preserves verification progress, queued
+replies and any active pause.
 
 Downstream `Est` reports readiness on normal lines. In packet mode, it starts request sending for
 `TesterClient` when `packet-start-immediately=false`.
@@ -310,8 +308,7 @@ In packet mode:
 
 #### Response send and backpressure
 
-Stream responses travel downstream with `tunnelPrevDownstreamPayload()`.
-Packet responses follow the opposite direction to the incoming request.
+Both modes send responses with `tunnelPrevDownstreamPayload()`.
 
 In stream mode:
 
@@ -328,15 +325,22 @@ queues the next request or releases a hold during response delivery.
 In packet mode:
 
 - one deterministic response packet is created per verified request packet
-- queued response packets are drained while not paused
-- completion is reached only after all expected request packets were verified and all queued responses were sent
+- each worker queues replies in request arrival order
+- upstream `Pause` holds downstream replies until upstream `Resume`
+- ordered mode rejects requests beyond the configured sequence. Stateless mode keeps answering valid requests
 
 #### Finish behavior
 
 A local verification or scheduling failure closes the normal stream.
-An `Abort` during the exchange fails the test and cancels any pending
-response, even if the peer never sends `Finish`.
-On a packet line it stops response production and leaves cleanup to worker Stop.
+An `Abort` during the exchange fails the test and cancels pending responses.
+After the server verifies the request and submits the full response, the
+client can finish the test while the transport is still closing. An `Abort`
+at that point preserves an accepted shutdown result. If it arrives before
+shutdown, the test still fails.
+
+In packet mode, a verification failure, a full reply queue on a new request
+or a scheduling failure stops response production. Worker Stop releases
+pending replies. Only chain teardown releases the packet line.
 
 After a successful stream exchange, an upstream `Finish` releases local
 state. The receiver can close during the final response callback.
@@ -345,14 +349,15 @@ is always a runtime error.
 
 ### Node Metadata
 
-Source-backed metadata:
+The node template accepts either input layer. At construction, the instance
+selects layer 4 for stream mode or layer 3 for packet mode.
 
 | Property | Value |
 | --- | --- |
-| node flags | `kNodeFlagChainHead` &#124; `kNodeFlagChainEnd` |
+| node flags | `kNodeFlagChainEnd` |
 | `can_have_prev` | `true` |
-| `can_have_next` | `true` |
+| `can_have_next` | `false` |
 | `layer_group` | `kNodeLayerAnything` |
 | `layer_group_prev_node` | `kNodeLayerAnything` |
-| `layer_group_next_node` | `kNodeLayerAnything` |
+| `layer_group_next_node` | `kNodeLayerNone` |
 | `required_padding_left` | `0` bytes |

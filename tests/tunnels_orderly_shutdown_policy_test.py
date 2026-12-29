@@ -218,8 +218,6 @@ MAIN_THREAD_STARTUP = [
      "startup message allocation"),
     ("tunnels/TesterClient/instance/prepare.c", "testerclientTunnelOnPrepare", 2,
      "prepare-time validation"),
-    ("tunnels/TesterServer/instance/prepair.c", "testerserverTunnelOnPrepair", 2,
-     "packet line validation and per-worker setup admission before readers start"),
     ("ww/managers/socket_manager.c", "listenTcpSinglePort", 1,
      "main-thread listener publication"),
     ("ww/managers/socket_manager.c", "installPendingIptablesRules", 7,

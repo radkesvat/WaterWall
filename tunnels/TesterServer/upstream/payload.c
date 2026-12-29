@@ -5,7 +5,7 @@
 input_result_t testerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     sbuf_t                *buf = inputTake(input);
-    testerserver_tstate_t *ts = tunnelGetState(t);
+    testerserver_tstate_t *ts  = tunnelGetState(t);
     if (ts->upstream_affinity != NULL)
     {
         packetAffinityForward(ts->upstream_affinity, l, buf);
@@ -28,13 +28,6 @@ void testerserverTunnelUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf
 
     if (ts->packet_mode)
     {
-        ls->response_to_next = false;
-        if (ts->packet_stateless)
-        {
-            testerserverHandlePacketStatelessRequestPayload(t, l, buf);
-            return;
-        }
-
         testerserverHandlePacketRequestPayload(t, l, buf);
         return;
     }

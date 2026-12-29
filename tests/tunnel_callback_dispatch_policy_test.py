@@ -297,8 +297,6 @@ REVIEWED_ROOTS = {
          "streamtopacketsQueueWorkerPacketInit,NULL"),
         ("tunnels/TesterClient/common/helpers.c", "testerclientScheduleCompletedStreamClose",
          "testerclientCloseOnWorker,NULL"),
-        ("tunnels/TesterServer/instance/prepair.c", "testerserverTunnelOnPrepair",
-         "testerserverPreparePacketWorker,NULL"),
         ("tunnels/VmessServer/common/auth.c", "authQueueWorker", "authPumpTask,authPumpCancelled"),
         ("tunnels/VmessServer/common/auth.c", "authRequestBuild", "authBuildTask,authBuildCancelled"),
         ("tunnels/WireGuardServer/instance/prepare.c", "wireguardserverTunnelOnPrepare", "packetInit,NULL"),

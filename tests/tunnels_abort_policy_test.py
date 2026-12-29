@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 183
+EXPECTED_TOTAL_ABORTS = 176
 
 
 # ---------------------------------------------------------------------------
@@ -244,8 +244,6 @@ MANIFEST = [
      "tester invariant: TesterServer impossible payload-generator states"),
     ("tunnels/TesterServer/upstream/fin.c", "testerserverTunnelUpstreamFinish", 1, "LOGF",
      "tester invariant: TesterServer Finish on a persistent packet line"),
-    ("tunnels/TesterServer/downstream/fin.c", "testerserverTunnelDownstreamFinish", 2, "LOGF",
-     "tester invariant: TesterServer packet-line Finish and disabled stream-mode callback"),
     # ------------------------------------------------------------------
     # Worker-dispatch packet-line invariant outside tunnels/. A persistent
     # worker packet line is process-lifetime state, so its death during chain
@@ -274,16 +272,6 @@ MANIFEST = [
      "runtime ownership invariant: PacketsToConnection registration would index or relink invalid storage"),
     ("tunnels/PacketsToConnection/common/line_lifecycle.c", "ptcOwnedLineUnregister", 2, "LOGF",
      "runtime ownership invariant: PacketsToConnection unregister would corrupt the owned-line registry"),
-    ("tunnels/TesterServer/downstream/est.c", "testerserverTunnelDownstreamEst", 1, "LOGF",
-     "impossible flow-callback stub: TesterServer downstream est in stream mode"),
-    ("tunnels/TesterServer/downstream/init.c", "testerserverTunnelDownstreamInit", 1, "LOGF",
-     "impossible flow-callback stub: TesterServer downstream init in stream mode"),
-    ("tunnels/TesterServer/downstream/pause.c", "testerserverTunnelDownstreamPause", 1, "LOGF",
-     "impossible flow-callback stub: TesterServer downstream pause in stream mode"),
-    ("tunnels/TesterServer/downstream/payload.c", "testerserverTunnelDownstreamPayloadAfterAffinity", 1, "LOGF",
-     "impossible flow-callback stub: TesterServer downstream payload in stream mode"),
-    ("tunnels/TesterServer/downstream/resume.c", "testerserverTunnelDownstreamResume", 1, "LOGF",
-     "impossible flow-callback stub: TesterServer downstream resume in stream mode"),
     ("ww/base/quiescence_gate.c", "quiescenceGateAbortUnderflow", 1, "LOGF",
      "runtime reference invariant: quiescence-gate leave underflow"),
     ("ww/base/widle_table.c", "idletableReleaseMessageRef", 1, "LOGF",

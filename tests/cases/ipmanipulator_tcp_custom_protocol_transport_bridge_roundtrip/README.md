@@ -1,21 +1,31 @@
-# Ipmanipulator tcp custom protocol transport bridge roundtrip
+# IpManipulator TCP protocol swap across paired bridges
 
 ## Topology
 
-- `tester-client`: `TesterClient` → `tcp-to-custom`
-- `tcp-to-custom`: `IpManipulator` → `client-bridge`
-- `client-bridge`: `Bridge` paired with `server-bridge`
-- `tester-server`: `TesterServer` → `custom-to-tcp`
-- `custom-to-tcp`: `IpManipulator` → `server-bridge`
-- `server-bridge`: `Bridge` paired with `client-bridge`
+The arrows follow the configured `next` links.
+
+```text
+tester-client → tcp-to-custom → client-bridge
+reverse-in    → custom-to-tcp → server-bridge
+reverse-out   → tester-server
+```
+
+The `client-bridge` and `server-bridge` pair sends the request downstream
+through `custom-to-tcp`. The `reverse-in` and `reverse-out` pair turns it
+upstream again so `TesterServer` receives the restored packet at the end of
+the chain. Replies traverse both pairs in reverse order.
 
 ## Settings
 
-`tester-client.packet-mode=true`, `tester-client.packet-ipv4={"source-ip": "10.86.0.1", "dest-ip": "10.86.0.2", "transport": "tcp", "ttl": 64, "worker-affine-flow": true}`, `tester-server.packet-mode=true`, `tester-server.packet-ipv4={"source-ip": "10.86.0.1", "dest-ip": "10.86.0.2", "transport": "tcp", "ttl": 64, "worker-affine-flow": true}`. Worker-affine source ports keep four distinct transport flows on their expected workers after decoding, while retaining six verified chunks per worker.
+Both `IpManipulator` nodes use `protoswap-tcp=143`. The testers exchange
+six synthetic IPv4 TCP packets per worker in each direction. With
+`worker-affine-flow=true`, distinct source ports keep the four flows on
+their expected workers after decoding.
 
 ## [Tester roundtrip](../../README.md#runner-verdicts)
 
 - `waterwall.ipmanipulator_tcp_custom_protocol_transport_bridge_roundtrip`
 
-This case verifies a TCP packet mapped to a custom protocol crosses a `Bridge`, then is restored downstream to valid TCP before
-  `TesterServer` sees it.
+The two `IpManipulator` nodes each restore TCP in a downstream callback.
+`custom-to-tcp` restores requests and `tcp-to-custom` restores replies.
+Both testers verify the restored TCP headers, checksums and payloads.
