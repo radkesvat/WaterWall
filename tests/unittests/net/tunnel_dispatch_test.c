@@ -2593,6 +2593,7 @@ int main(void)
     caseSplitCharge();
     caseEmptyFinish(&env);
     caseDiscardBorrowedInput();
+    caseSettlementReplacesInput();
     caseConcurrentWakes(&env);
     caseCopiedGrant();
     caseNestedWatermarks();

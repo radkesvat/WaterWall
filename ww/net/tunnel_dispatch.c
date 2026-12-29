@@ -1551,11 +1551,13 @@ static void serviceAction(line_t *line)
         {
             slot->input[up].discard_payloads = false;
             clearInput(line, up, &slot->input[up]);
+            // Open the gate first. A settlement can submit new input, and
+            // the result of that delivery must stand.
+            dispatchApplyInputResult(t, line, up, kInputReady);
             cancelMatching(line, t, up);
             // A settlement can complete this slot's ordered close.
             if (line->aborting || ! lineTunnelIsAttached(line, t))
                 return;
-            dispatchApplyInputResult(t, line, up, kInputReady);
         }
     }
     if (line->aborting)
