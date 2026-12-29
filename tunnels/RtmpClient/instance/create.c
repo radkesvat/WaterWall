@@ -8,7 +8,7 @@ tunnel_t *rtmpclientTunnelCreate(node_t *node)
     {
         return NULL;
     }
-    tunnel_t *t = rtmpTunnelCreate(node, &settings, kRtmpClientRole, &rtmpclientOutput);
+    tunnel_t *t = rtmpTunnelCreate(node, &settings, kRtmpClientRole);
     if (t == NULL)
     {
         return NULL;
@@ -17,12 +17,8 @@ tunnel_t *rtmpclientTunnelCreate(node_t *node)
     t->fnInitU    = rtmpclientTunnelUpstreamInit;
     t->fnPayloadU = rtmpclientTunnelUpstreamPayload;
     t->fnFinishU  = rtmpclientTunnelUpstreamFinish;
-    t->fnPauseU   = rtmpclientTunnelUpstreamPause;
-    t->fnResumeU  = rtmpclientTunnelUpstreamResume;
     t->fnEstD     = rtmpclientTunnelDownstreamEst;
     t->fnPayloadD = rtmpclientTunnelDownstreamPayload;
     t->fnFinishD  = rtmpclientTunnelDownstreamFinish;
-    t->fnPauseD   = rtmpclientTunnelDownstreamPause;
-    t->fnResumeD  = rtmpclientTunnelDownstreamResume;
     return t;
 }

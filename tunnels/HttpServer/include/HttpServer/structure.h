@@ -14,6 +14,7 @@
 
 #include "internal_types/list.h"
 #include "nghttp2/nghttp2.h"
+#include "tunnel_progress.h"
 
 #define i_type hmap_httpserver_split_t      // NOLINT
 #define i_key  hash_t                       // NOLINT
@@ -68,19 +69,17 @@ typedef struct httpserver_lstate_s
 
     nghttp2_session *session;
 
-    buffer_stream_t        in_stream;
     sbuf_t                *response_body;
     buffer_queue_t         pending_down;
     buffer_budget_t        pending_down_budget;
-    context_queue_t        events_up;
     h2_data_queue_t        h2_data;
     h2_output_t            h2_output;
-    tunnel_feedback_wait_t source_resume;
 
     httpserver_runtime_proto_t runtime_proto;
 
     int32_t h2_stream_id;
     size_t  h2_path_length;
+    size_t  websocket_h2_subprotocol_length;
 
     http_chunk_decoder_t     chunk_decoder;
     http_websocket_decoder_t websocket_decoder;
@@ -93,7 +92,6 @@ typedef struct httpserver_lstate_s
     char websocket_h2_protocol[32];
     char websocket_h2_authority[512];
     char websocket_h2_version[16];
-    char websocket_h2_subprotocol[256];
     char websocket_h2_origin[512];
 
     httpserver_split_role_t  split_role;
@@ -115,10 +113,7 @@ typedef struct httpserver_lstate_s
     bool h2_path_matches : 1;
     bool h2_stream_closed : 1;
     bool h2_stream_reset : 1;
-    bool fin_sent : 1;
     bool h2_end_stream_emitted : 1;
-    bool source_paused : 1;       // our output backlog paused next
-    bool prev_paused : 1;         // prev paused next through us
     bool prev_finished : 1;
     bool next_finished : 1;
     bool service_started : 1; // the accepted opening has submitted service Init
@@ -129,7 +124,7 @@ typedef struct httpserver_lstate_s
     bool websocket_h2_protocol_seen : 1;
     bool websocket_h2_authority_seen : 1;
     bool websocket_h2_version_seen : 1;
-    bool websocket_h2_subprotocol_seen : 1;
+    bool websocket_h2_subprotocol_matches : 1;
     bool websocket_h2_origin_seen : 1;
 } httpserver_lstate_t;
 
@@ -197,7 +192,6 @@ enum
     kHttpServerHttp2StreamWindow       = 6 * 1024 * 1024,
     kHttpServerHttp2ConnectionWindow   = 6 * 1024 * 1024,
     kHttpServerHttp2FrameBytes         = 32 * 1024,
-    kHttpServerUpgradeQueueChargeLimit = 2 * 1024 * 1024,
     kHttpServerSplitMaxBuffering       = 65535 * 2,
 };
 
@@ -205,25 +199,21 @@ bool httpserverParseSettings(httpserver_tstate_t *ts, const cJSON *settings);
 
 WW_EXPORT void         httpserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *httpserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t httpserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void httpserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void httpserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void httpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void httpserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void httpserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
+input_result_t httpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void httpserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void httpserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void httpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void httpserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void httpserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
+input_result_t httpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t *l);
 void httpserverCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void httpserverLinestateDestroy(httpserver_lstate_t *ls);
 
 bool httpserverAuthorityMatchesExpectedHost(const char *expected, const char *actual);
+bool httpserverOffersWebSocketSubprotocol(const char *value, const char *expected);
 
 bool httpserverTransportSendHttp1ResponseHeaders(tunnel_t *t, line_t *l);
 bool httpserverTransportSendHttp1FinalChunk(tunnel_t *t, line_t *l);
@@ -242,11 +232,11 @@ bool httpserverTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpserver_ls
                                            bool end_stream);
 
 /* Takes ownership on both success and refusal; the caller closes on refusal. */
-bool httpserverTransportQueuePendingDown(line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
 bool httpserverTransportWriteResponse(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *payload);
 bool httpserverAwaitResponseWire(httpserver_lstate_t *ls);
+bool httpserverWatchDownload(httpserver_lstate_t *ls);
 bool httpserverTransportFlushPendingDown(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
-bool httpserverTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, sbuf_t *buf);
+bool httpserverTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpserver_lstate_t *ls, stream_input_t *wire);
 bool httpserverTransportDetectRuntimeProtocol(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
 bool httpserverTransportDrainHttp1ChunkedRequestBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls);
@@ -256,9 +246,12 @@ bool httpserverServiceStart(tunnel_t *t, line_t *line);
 bool httpserverRefreshSource(httpserver_lstate_t *ls);
 void httpserverFinishInput(httpserver_lstate_t *ls);
 void httpserverProgressClose(httpserver_lstate_t *ls);
+void httpserverLinkReader(httpserver_lstate_t *wire, line_t *target);
 void httpserverUpdateRead(httpserver_lstate_t *ls);
-void httpserverReadPressure(tunnel_t *t, line_t *l, bool paused);
-void httpserverResumeHttp2(void *userdata);
+void httpserverResumeHttp2(httpserver_lstate_t *ls);
+void httpserverProgress(tunnel_t *t, line_t *l);
+void httpserverResumeReceive(httpserver_lstate_t *ls);
+void httpserverWireReady(tunnel_t *t, line_t *l);
 
 /* The caller retains its wire across callbacks and rechecks its exact slot. */
 line_t *httpserverUpstreamTargetLine(httpserver_lstate_t *ls, line_t *fallback);
@@ -280,12 +273,12 @@ static inline uint64_t httpserverSplitWaitingLimit(line_t *line)
 }
 
 /* Internal receive dispatch; public split input uses the serialized Payload entry. */
-bool httpserverSplitProcessUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+bool httpserverSplitProcessUpstreamPayload(tunnel_t *t, line_t *l, stream_input_t *wire);
 
 void httpserverSplitRejectInput(tunnel_t *t, line_t *l);
 void httpserverSplitAbort(tunnel_t *t, line_t *l);
 
-bool httpserverDrainSplitInput(tunnel_t *t, line_t *l);
+bool httpserverSplitStartService(httpserver_lstate_t *upload);
 
 /* Render field lengths only: request paths and peer header values may contain
  * credentials or control bytes that must not enter diagnostic records. */

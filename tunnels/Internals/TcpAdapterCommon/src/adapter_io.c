@@ -3,6 +3,7 @@
 
 #include "loggers/network_logger.h"
 #include "net/tunnel_dispatch.h"
+#include "net/tunnel_flow_advanced.h"
 
 static const char *adapterName(const tcp_adapter_t *ls)
 {
@@ -11,8 +12,6 @@ static const char *adapterName(const tcp_adapter_t *ls)
 
 static void detachSocket(tcp_adapter_t *ls)
 {
-    tunnelCancelFeedback(&ls->read_ready);
-    tunnelCancelFeedback(&ls->resume);
     tunnelCancelDrain(&ls->write);
     if (ls->idle_handle != NULL)
     {
@@ -67,7 +66,7 @@ static void onReadEOF(wio_t *io)
 {
     tcp_adapter_t *ls = weventGetUserdata(io);
     assert(ls->io == io);
-    tunnelCancelFeedback(&ls->read_ready);
+    tunnelCancelRetry(ls->tunnel, ls->line, ! ls->write_upstream);
     LOGD("%s: received close for FD:%x (read EOF)", adapterName(ls), wioGetFD(io));
     if (ls->write_upstream && lineIsFallback(ls->line) && wioHasPeerWriteShutdown(io))
         lineMarkPeerWriteShutdown(ls->line);
@@ -100,73 +99,104 @@ static void recordProgress(tcp_adapter_t *ls)
     localidletableKeepIdleItemForAtleast(ls->idle_handle->table, ls->idle_handle, ls->active_idle_timeout_ms);
 }
 
-static void restartRead(void *userdata)
+static tunnel_progress_t checkReadHandoff(tcp_adapter_t *ls)
 {
-    tcp_adapter_t *ls = userdata;
-    if (ls->read_paused || ls->starting || ls->io == NULL || wioHasReadEOF(ls->io) ||
-        (ls->write_upstream && ! wioIsConnected(ls->io)) || ! tunnelCanSend(ls->tunnel, ls->line, ! ls->write_upstream))
+    return ls->write_upstream ? tunnelWriteDownstream(ls->tunnel, ls->line)
+                              : tunnelCheckListenerRead(ls->tunnel, ls->line);
+}
+
+/* A pause can arrive between reads. Forward the already received buffer
+ * once, then stop the next receive until this handoff can progress. */
+static bool waitForRead(tcp_adapter_t *ls)
+{
+    if (! ls->write_upstream && ls->line->watch_eof_while_paused)
+    {
+        if (wioPauseTcpReadWatchingEOF(ls->io) != 0)
+            return false;
+    }
+    else
+        wioPauseTcpRead(ls->io);
+
+    const tunnel_progress_t progress = checkReadHandoff(ls);
+    assert(progress != kTunnelFlowProceed);
+    return progress == kTunnelFlowWaiting;
+}
+
+bool tcpAdapterStartRead(tcp_adapter_t *ls)
+{
+    tcpAdapterApplyReadPreference(ls);
+    if (tunnelConsumerPaused(ls->tunnel, ls->line, ! ls->write_upstream))
+        return waitForRead(ls);
+    return wioRead(ls->io) == 0;
+}
+
+void tcpAdapterRetryRead(tunnel_t *t, line_t *line)
+{
+    tcp_adapter_t *ls = lineGetState(line, t);
+    // Read EOF cancels this retry. Terminal loss aborts the line.
+    assert(ls->io != NULL && ! wioHasReadEOF(ls->io));
+    const tunnel_progress_t progress = checkReadHandoff(ls);
+    if (progress != kTunnelFlowProceed)
+    {
+        // A reverse handshake can finish during replay while an earlier
+        // hold still stops the listener. Keep data paused and watch for FIN.
+        if (progress == kTunnelFlowWaiting && ! ls->write_upstream && line->watch_eof_while_paused)
+            discard wioPauseTcpReadWatchingEOF(ls->io);
         return;
+    }
     tcpAdapterApplyReadPreference(ls);
     discard wioRead(ls->io);
 }
 
-void tcpAdapterResumeRead(tcp_adapter_t *ls)
+typedef struct
 {
-    if (! ls->read_paused)
-        return;
-    ls->read_paused = false;
-    if (! tunnelFeedbackPending(&ls->read_ready))
-        restartRead(ls);
-}
+    tcp_adapter_t *adapter;
+    sbuf_t        *buf;
+} tcp_read_t;
 
-void tcpAdapterOnRead(wio_t *io, sbuf_t *buf)
+static void forwardRead(void *context)
 {
-    tcp_adapter_t *ls   = weventGetUserdata(io);
+    const tcp_read_t *input    = context;
+    tcp_adapter_t    *ls       = input->adapter;
     tunnel_t      *t    = ls->tunnel;
     line_t        *line = ls->line;
-    assert(ls->io == io && sbufGetLength(buf) != 0);
+    sbuf_t           *buf      = input->buf;
     const bool upstream = ! ls->write_upstream;
     if (! tunnelCanSend(t, line, upstream))
     {
         // An earlier Finish may still be parked behind accepted writes.
         lineReuseBuffer(line, buf);
-        wioPauseTcpRead(io);
+        wioPauseTcpRead(ls->io);
         return;
     }
     tcpAdapterApplyReadPreference(ls);
     recordProgress(ls);
-    if (! lineCallWithRefWithBuf(line, upstream ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload, t, buf) ||
-        ! lineCanStartWork(line, t) || ls->io != io)
+    if (upstream)
+        tunnelNextUpstreamPayload(t, line, buf);
+    else
+        tunnelPrevDownstreamPayload(t, line, buf);
+
+    // Socket loss can still detach the WIO and abort the line inline.
+    if (! lineCanStartWork(line, t))
         return;
 
     // A decoder may need more wire input for credit even with decoded
     // bytes parked farther along this direction. Wait only at our handoff.
-    // A yielded dispatcher cannot deliver the Pause this input may cause.
-    if ((tunnelProducerShouldYield(line, upstream) || tunnelDispatchYielded()) &&
-        tunnelNeighborPayloadBlocked(t, line, upstream) && ! tunnelFeedbackPending(&ls->read_ready))
-    {
-        if (! ls->read_paused)
-            wioPauseTcpRead(io);
-        const bool admitted =
-            tunnelDecide(t, line, upstream, kTunnelDecisionWritable, false, &ls->read_ready, restartRead, ls);
-        discard admitted; // Quiescence or close leaves reads stopped.
-    }
+    if (tunnelConsumerPaused(t, line, upstream) ||
+        (tunnelProducerShouldYield(line, upstream) && tunnelNeighborPayloadBlocked(t, line, upstream)))
+        discard waitForRead(ls);
 }
 
-static void releaseWritePause(void *userdata)
+void tcpAdapterOnRead(wio_t *io, sbuf_t *buf)
 {
-    tcp_adapter_t *ls = userdata;
-    if (ls->io == NULL || ! ls->write_paused || ls->write_blocked || ! wioCheckWriteComplete(ls->io) ||
-        ! tunnelCanSend(ls->tunnel, ls->line, ! ls->write_upstream))
-        return;
-
-    // Replay can include an empty record or renew the write gate.
-    assert(! tunnelReceiverPayloadPending(ls->tunnel, ls->line, ls->write_upstream));
-    ls->write_paused = false;
-    if (ls->write_upstream)
-        tunnelPrevDownstreamResume(ls->tunnel, ls->line);
-    else
-        tunnelNextUpstreamResume(ls->tunnel, ls->line);
+    tcp_adapter_t *ls = weventGetUserdata(io);
+    assert(ls->io == io && sbufGetLength(buf) != 0);
+    tcp_read_t input = {.adapter = ls, .buf = buf};
+    if (! tunnelRunRoot(ls->tunnel, ls->line, forwardRead, &input))
+    {
+        bufferpoolReuseBuffer(wloopGetBufferPool(weventGetLoop(io)), buf);
+        wioPauseTcpRead(io);
+    }
 }
 
 static bool armWrite(tcp_adapter_t *ls)
@@ -200,22 +230,9 @@ static void onWriteProgress(void *userdata)
         return;
     }
 
-    if (ls->write_blocked)
-    {
-        ls->write_blocked = false;
-        if (ls->write_upstream)
-            tunnelUnblockUpstreamPayload(t, line);
-        else
-            tunnelUnblockDownstreamPayload(t, line);
-    }
-    // A replay can reblock under the original Pause. The gate must open
-    // even when the producer has already sealed the edge.
-    if (ls->write_paused && tunnelCanSend(t, line, ! ls->write_upstream))
-    {
-        const bool admitted = tunnelDecide(
-            t, line, ls->write_upstream, kTunnelDecisionInputDrained, false, &ls->resume, releaseWritePause, ls);
-        discard admitted; // Quiescence or expiry leaves release to cleanup.
-    }
+    // Even after the source seals its edge, earlier writes must replay.
+    // Keep the source held through replay and a possible fresh short write.
+    tunnelReleaseInput(t, line, ls->write_upstream);
 }
 
 void tcpAdapterOnWriteComplete(wio_t *io)
@@ -249,26 +266,12 @@ void tcpAdapterWrite(tcp_adapter_t *ls, sbuf_t *buf)
     if (! armWrite(ls) || ! tcpAdapterWriteNeedsBlock(ls->io, direct))
         return;
 
-    ls->write_blocked = true;
-    if (ls->write_upstream)
-        tunnelBlockUpstreamPayload(ls->tunnel, ls->line);
-    else
-        tunnelBlockDownstreamPayload(ls->tunnel, ls->line);
-    if (! ls->write_paused && tunnelCanSend(ls->tunnel, ls->line, ! ls->write_upstream))
-    {
-        ls->write_paused = true;
-        if (ls->write_upstream)
-            tunnelPrevDownstreamPause(ls->tunnel, ls->line);
-        else
-            tunnelNextUpstreamPause(ls->tunnel, ls->line);
-    }
+    tunnelHoldInput(ls->tunnel, ls->line, ls->write_upstream);
 }
 
 void tcpAdapterFinish(tcp_adapter_t *ls, bool linger, uint64_t max_discard_bytes)
 {
     wio_t *io = ls->io;
-    tunnelCancelFeedback(&ls->read_ready);
-    tunnelCancelFeedback(&ls->resume);
     if (UNLIKELY(wioGetError(io) != 0))
     {
         tunnelFailLine(ls->tunnel, ls->line);
@@ -285,7 +288,7 @@ void tcpAdapterFinish(tcp_adapter_t *ls, bool linger, uint64_t max_discard_bytes
     }
 
 #ifdef OS_LINUX
-    if (linger && ! wioHasReadEOF(io) && ! wloopIsQuiescing(weventGetLoop(io)))
+    if (linger && ! wioHasReadEOF(io))
     {
         // Arm reads while still attached. A registration failure is terminal
         // and must fail the line if output could not be preserved.

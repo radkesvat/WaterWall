@@ -2,18 +2,11 @@
 
 #include "loggers/network_logger.h"
 
-void realityserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void realityserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
     discard                 context;
     realityserver_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
-    ts->workers[wid].quiescing = true;
-}
-
-void realityserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
-{
-    realityserverTunnelOnWorkerQuiesce(t, wid, context);
-    realityserver_tstate_t *ts     = tunnelGetState(t);
     realityserver_worker_t *worker = &ts->workers[wid];
     /* The dispatcher already canceled pending handoffs. Abort live
      * pairs and detached visitors without sending terminal records. */

@@ -1,8 +1,8 @@
 #include "internal.h"
 
-void httpproxyserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t httpproxyserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    hpsReceive(lineGetState(l, t), kHpsDownstream, buf);
+    return hpsReceive(lineGetState(l, t), kHpsDownstream, input);
 }
 
 bool hpsProcessResponse(hps_session_t *s)
@@ -18,6 +18,7 @@ bool hpsProcessResponse(hps_session_t *s)
         hpsFail(s, 502);
         return true;
     }
+    streamConsume(inputStream(tunnelInput(s->t, s->line, false)), (size_t) n);
     hps_header_t h;
     unsigned     error = hpsParseHeader(block, (size_t) n, true, s->head, &h);
     if (! error && h.status < 200 && ++s->informationals > kHpsInformationalLimit)

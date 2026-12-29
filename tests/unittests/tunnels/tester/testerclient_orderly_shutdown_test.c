@@ -24,6 +24,10 @@
  */
 #include "TesterClient/interface.h"
 #include "TesterClient/structure.h"
+#include "fixtures/payload_gate.h"
+#include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
 
 #include "ev_memory.h"
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
@@ -94,6 +98,8 @@ line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, Lin
                                                          tunnel_t *t, LineTaskCancelFn on_cancel)
 {
     delayed_line_task_submissions += 1U;
+    if (task == testerclientWatchdogTask && ! line->is_packet_line)
+        twfRequire(! tunnelDispatchCanStartRoot(line), "request startup left the creator frame before the watchdog");
     if (task == testerclientRequestSendTask)
     {
         ++delayed_request_submissions;
@@ -119,7 +125,7 @@ line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, Lin
     return __real_lineScheduleDelayedTask(line, task, delay_ms, t, on_cancel);
 }
 
-static void fixtureSetup(testerclient_fixture_t *fixture, bool packet_mode)
+static void fixtureSetupPath(testerclient_fixture_t *fixture, bool packet_mode, tunnel_t *relay)
 {
     memoryZero(&fixture->trace, sizeof(fixture->trace));
     twfWorkerEnvSetupWithSmallBuffers(&fixture->env, kTestLargeBufferSize, kTestSmallBufferSize, 0);
@@ -130,28 +136,46 @@ static void fixtureSetup(testerclient_fixture_t *fixture, bool packet_mode)
     fixture->next = twfCreateNextTunnel(&fixture->trace);
 
     tunnelBind(fixture->prev, fixture->tester);
-    tunnelBind(fixture->tester, fixture->next);
+    if (relay)
+    {
+        tunnelBind(fixture->tester, relay);
+        tunnelBind(relay, fixture->next);
+    }
+    else
+        tunnelBind(fixture->tester, fixture->next);
 
     testerclient_tstate_t *ts = tunnelGetState(fixture->tester);
     ts->chunk_count           = kTestChunkCount;
     ts->packet_mode           = packet_mode;
     ts->split_payload_burst   = kTesterClientSplitPayloadBurst;
 
+    if (! packet_mode)
+    {
+        fixture->tester->onRetryUpstream = testerclientOnProduce;
+    }
     fixture->tester->onLineCleanup = testerclientCleanup;
+    fixture->tester->onProtocolProgress = testerclientBurstSettled;
     fixture->tester->fnFinishD     = testerclientTunnelDownstreamFinish;
     fixture->tester->fnPayloadD = testerclientTunnelDownstreamPayload;
-    fixture->chain = twfChainCreate((tunnel_t *[]) {fixture->prev, fixture->tester, fixture->next}, 3, packet_mode);
+    fixture->chain =
+        relay ? twfChainCreate((tunnel_t *[]) {fixture->prev, fixture->tester, relay, fixture->next}, 4, false)
+              : twfChainCreate((tunnel_t *[]) {fixture->prev, fixture->tester, fixture->next}, 3, packet_mode);
     fixture->line  = packet_mode ? fixture->chain->packet_lines[0] : twfObservedLine(fixture->tester);
 
     // Like testerclientStartLine(), publish either kind of line before Init can trigger Est.
     ts->workers[lineGetWID(fixture->line)].line = fixture->line;
 
     testerclient_lstate_t *ls = lineGetState(fixture->line, fixture->tester);
-    testerclientLinestateInitialize(ls, lineGetBufferPool(fixture->line));
+    testerclientLinestateInitialize(ls);
     ls->request_complete = true;
     if (packet_mode)
         ls->request_tx_index = ts->chunk_count;
     tunnelNextUpstreamInit(fixture->tester, fixture->line);
+}
+
+static void fixtureSetup(testerclient_fixture_t *fixture, bool packet_mode)
+{
+    fixtureSetupPath(fixture, packet_mode, NULL);
 }
 
 static void fixtureTeardown(testerclient_fixture_t *fixture)
@@ -208,7 +232,7 @@ static void casePacketResponseDuringPause(bool stateless)
     testerclient_lstate_t *ls = lineGetState(fixture.line, fixture.tester);
     ts->packet_stateless      = stateless;
     ls->request_complete      = false;
-    ls->request_paused        = true;
+    ls->packet_paused         = true;
     ls->request_tx_index      = stateless ? 2 : 1;
     const uint8_t accepted    = stateless ? 1 : 0;
     sbuf_t       *buf         = testerclientCreatePayload(fixture.tester,
@@ -218,7 +242,7 @@ static void casePacketResponseDuringPause(bool stateless)
                                             testerclientGetChunkSize(fixture.tester, accepted),
                                             kTesterClientDirectionResponse);
     tunnelPrevDownstreamPayload(fixture.next, fixture.line, buf);
-    twfRequire(ls->response_rx_index == 1 && ! ls->response_complete && ls->request_paused,
+    twfRequire(ls->response_rx_index == 1 && ! ls->response_complete && ls->packet_paused,
                "a valid response to a sent packet failed or cleared pressure");
     tosRequireNoProcessApiCall();
 
@@ -332,12 +356,10 @@ static void caseStreamResponseMismatch(void)
     const uint32_t recycles_before = twfRecycleCount();
     sbuf_t        *response        = makeCorruptResponse(&fixture, 0);
 
-    // The chunk is pushed into the read stream, then read back out as a chunk
-    // buffer this callback owns. That extracted chunk is what must be recycled.
     tunnelPrevDownstreamPayload(fixture.next, fixture.line, response);
 
     tosRequireAcceptedRequest(1);
-    twfRequireEqualU32(twfRecycleCount() - recycles_before, 1, "the extracted chunk must be recycled exactly once");
+    twfRequireEqualU32(twfRecycleCount() - recycles_before, 1, "the rejected input must be recycled exactly once");
     twfRequireNoLeakedBuffers();
     twfRequireEqualU32(fixture.trace.next_payload, 0, "a failed verdict must not forward a payload");
 
@@ -345,6 +367,36 @@ static void caseStreamResponseMismatch(void)
     twfRequireEqualU32(ls->response_rx_index, 0, "a failed verdict must not advance the response index");
     twfRequire(! ls->response_complete, "a failed verdict must not mark the response complete");
 
+    fixtureTeardown(&fixture);
+}
+
+static void casePartialResponseMismatch(void)
+{
+    twfSetCase("TesterClient checks the next byte before receiving the entire chunk");
+    tosResetProcessApi(true);
+    testerclient_fixture_t fixture;
+    fixtureSetup(&fixture, false);
+    testerclient_tstate_t *ts = tunnelGetState(fixture.tester);
+    testerclient_lstate_t *ls = lineGetState(fixture.line, fixture.tester);
+    ts->chunk_count           = kTesterClientChunkCount;
+    const uint8_t last        = ts->chunk_count - 1;
+    ls->response_rx_index     = last;
+    const uint32_t first      = 65533;
+    sbuf_t        *prefix =
+        testerclientCreatePayload(fixture.tester, fixture.line, last, 0, first, kTesterClientDirectionResponse);
+    tunnelPrevDownstreamPayload(fixture.next, fixture.line, prefix);
+    twfRequire(lineIsAlive(fixture.line) && ls->response_rx_index == last && ls->response_rx_offset == first,
+               "partial chunk did not preserve its byte offset");
+    tosRequireNoProcessApiCall();
+    twfRequireNoLeakedBuffers();
+
+    sbuf_t *piece =
+        testerclientCreatePayload(fixture.tester, fixture.line, last, first, 3, kTesterClientDirectionResponse);
+    sbufGetMutablePtr(piece)[2] ^= 0x80;
+    tunnelPrevDownstreamPayload(fixture.next, fixture.line, piece);
+    tosRequireAcceptedRequest(1);
+    twfRequire(! lineIsAlive(fixture.line), "partial mismatch waited for the rest of the 2 MiB chunk");
+    twfRequireNoLeakedBuffers();
     fixtureTeardown(&fixture);
 }
 
@@ -441,7 +493,7 @@ static void runPacketStartScheduleRefusal(uint32_t start_delay_ms)
 
     tunnel_chain_t *chain        = twfChainCreate((tunnel_t *[]) {tester, next}, 2, true);
     line_t        **packet_lines = chain->packet_lines;
-    tester->fnResumeD            = testerclientTunnelDownstreamResume;
+    tester->fnPacketResumeD      = testerclientTunnelDownstreamResume;
 
     testerclient_tstate_t *ts    = tunnelGetState(tester);
     ts->chunk_count              = kTestChunkCount;
@@ -467,7 +519,7 @@ static void runPacketStartScheduleRefusal(uint32_t start_delay_ms)
     twfRequirePacketHold(packet_lines[0]);
     testerclient_lstate_t *ls = lineGetState(packet_lines[0], tester);
     twfRequire(! ls->request_send_scheduled, "rejected packet request remained marked as scheduled");
-    tunnelPrevDownstreamResume(next, packet_lines[0]);
+    tunnelPacketPrevDownstreamResume(next, packet_lines[0]);
     testerclientWatchdogTask(tester, packet_lines[0]);
     tosRequireAcceptedRequest(1);
     twfRequire(! ls->request_send_scheduled && ls->terminal_failure, "a late Resume revived failed packet progress");
@@ -502,10 +554,10 @@ static void establishAndResumeDuringPacketInit(tunnel_t *t, line_t *l)
     const testerclient_tstate_t *ts = tunnelGetState(t->prev);
     const testerclient_lstate_t *ls = lineGetState(l, t->prev);
     twfRequire(ts->workers[lineGetWID(l)].line == l, "packet head published Init before its worker slot");
-    twfRequire(ls->request_paused == (lineGetWID(l) == 0), "packet head lost the Pause from its paired branch");
+    twfRequire(ls->packet_paused == (lineGetWID(l) == 0), "packet head lost the Pause from its paired branch");
     twfNextInit(t, l);
     tunnelPrevDownstreamEst(t, l);
-    tunnelPrevDownstreamResume(t, l);
+    tunnelPacketPrevDownstreamResume(t, l);
 }
 
 static void caseSynchronousEstPreservesPacketStartDelay(void)
@@ -548,7 +600,7 @@ static void caseSynchronousEstPreservesPacketStartDelay(void)
     // Another head in a Bridge pair can initialize the same line from downstream first.
     tunnelDownstreamInit(tester, packet_lines[0]);
     twfRequirePacketHold(packet_lines[0]);
-    tunnelDownstreamPause(tester, packet_lines[0]);
+    tunnelPacketDownstreamPause(tester, packet_lines[0]);
     for (wid_t wid = 0; wid < kWorkers; ++wid)
     {
         tosPumpWorker(&env, wid);
@@ -593,9 +645,9 @@ static void pauseDuringOwnedInit(tunnel_t *t, line_t *l)
 {
     twfNextInit(t, l);
     tunnelPrevDownstreamEst(t, l);
-    tunnelPrevDownstreamResume(t, l);
-    twfRequireEqualU32(request_line_task_submissions, 0, "Est or Resume scheduled a request during Init");
-    tunnelPrevDownstreamPause(t, l);
+    tunnelReleaseInput(t, l, true);
+    twfRequireEqualU32(request_line_task_submissions, 0, "Est or a release scheduled a request during Init");
+    tunnelHoldPressure(t, l, true);
 }
 
 static void finishDuringOwnedInit(tunnel_t *t, line_t *l)
@@ -617,8 +669,9 @@ static void startInCallback(void *userdata)
     testerclientStartWorkerTestInvoke(getWorker(0), tester);
     line_t *line = ts->workers[0].line;
     twfRequire(line != NULL && lineRunnableEventCount(line) != 0, "queued replies interrupted startup");
-    twfRequire(request_line_task_submissions == 0 && delayed_line_task_submissions == 0,
-               "startup admitted a sender or watchdog before feedback");
+    twfRequire(request_line_task_submissions == 0 &&
+                   delayed_line_task_submissions == (unsigned) tunnelConsumerPaused(tester, line, true),
+               "startup scheduled a sender or armed the watchdog for a closed output");
 }
 
 static void runOwnedStartup(testerclient_start_case_e start_case, bool in_callback)
@@ -633,9 +686,9 @@ static void runOwnedStartup(testerclient_start_case_e start_case, bool in_callba
     tunnel_t *next    = twfCreateNextTunnel(&trace);
     tester->fnEstD    = testerclientTunnelDownstreamEst;
     tester->onLineCleanup = testerclientCleanup;
+    tester->onProtocolProgress = testerclientBurstSettled;
     tester->fnFinishD = testerclientTunnelDownstreamFinish;
-    tester->fnPauseD  = testerclientTunnelDownstreamPause;
-    tester->fnResumeD = testerclientTunnelDownstreamResume;
+    tester->onRetryUpstream = testerclientOnProduce;
     tunnelBind(tester, next);
 
     tunnel_chain_t        *chain = twfChainCreate((tunnel_t *[]) {tester, next}, 2, false);
@@ -666,7 +719,7 @@ static void runOwnedStartup(testerclient_start_case_e start_case, bool in_callba
     if (start_case == kOwnedStartFinish || start_case == kOwnedStartRefused)
     {
         tosRequireAcceptedRequest(1);
-        twfRequire(ts->workers[0].line == NULL && ts->workers[0].closed, "startup failure left the owned line alive");
+        twfRequire(ts->workers[0].line == NULL, "startup failure left the owned line attached");
         twfRequireEqualU32(trace.next_finish,
                            start_case == kOwnedStartRefused ? 1 : 0,
                            "startup failure sent Finish in the wrong direction");
@@ -697,7 +750,7 @@ static void runOwnedStartup(testerclient_start_case_e start_case, bool in_callba
                 twfRequireEqualU32(request_line_task_submissions, 0, "paused Init scheduled a request");
                 tosPumpWorker(&env, 0);
                 twfRequireEqualU32(trace.next_payload, 0, "paused Init emitted a request");
-                tunnelPrevDownstreamResume(next, line);
+                tunnelReleaseInput(next, line, true);
             }
 
             tosPumpWorker(&env, 0);
@@ -718,7 +771,7 @@ static void caseOwnedStartup(void)
 {
     twfSetCase("testerclient normal startup sends without Est");
     runOwnedStartup(kOwnedStartWithoutEst, false);
-    twfSetCase("testerclient normal startup honors Pause during Init");
+    twfSetCase("testerclient normal startup honors pressure during Init");
     runOwnedStartup(kOwnedStartPaused, false);
     runOwnedStartup(kOwnedStartPaused, true);
     twfSetCase("testerclient Finish during Init suppresses startup");
@@ -734,28 +787,34 @@ typedef enum early_response_end_e
 {
     kEarlyTimeout,
     kEarlyResume,
-    kEarlyPeerFinish
+    kEarlyPeerFinish,
+    kEarlyDeliveryTimeout,
+    kEarlyDeliveryRelease
 } early_response_end_t;
 
 static void caseEarlyResponseDuringPause(early_response_end_t outcome)
 {
     twfSetCase("testerclient early verification preserves the original deadline for an unsent request");
+    twf_payload_gate_t gate = {0};
     tosResetProcessApi(true);
     tos_worker_env_t env;
     tosWorkerEnvSetup(&env, 1, kTestLargeBufferSize, kTestSmallBufferSize);
     twf_trace_t trace  = {0};
     tunnel_t   *tester = tunnelCreate(NULL, sizeof(testerclient_tstate_t), sizeof(testerclient_lstate_t));
     twfRequire(tester != NULL, "could not create early response client");
+    tunnel_t *relay = tunnelCreate(NULL, 0, 0);
+    twfRequire(relay != NULL, "could not create request relay");
     tunnel_t *next     = twfCreateNextTunnel(&trace);
     next->fnInitU      = pauseDuringOwnedInit;
     tester->fnEstD     = testerclientTunnelDownstreamEst;
-    tester->fnPauseD   = testerclientTunnelDownstreamPause;
-    tester->fnResumeD  = testerclientTunnelDownstreamResume;
+    tester->onRetryUpstream = testerclientOnProduce;
     tester->fnPayloadD = testerclientTunnelDownstreamPayload;
     tester->onLineCleanup = testerclientCleanup;
+    tester->onProtocolProgress = testerclientBurstSettled;
     tester->fnFinishD     = testerclientTunnelDownstreamFinish;
-    tunnelBind(tester, next);
-    tunnel_chain_t        *chain  = twfChainCreate((tunnel_t *[]) {tester, next}, 2, false);
+    tunnelBind(tester, relay);
+    tunnelBind(relay, next);
+    tunnel_chain_t        *chain  = twfChainCreate((tunnel_t *[]) {tester, relay, next}, 3, false);
     testerclient_tstate_t *ts     = tunnelGetState(tester);
     ts->chunk_count               = 1;
     ts->allow_early_response      = true;
@@ -776,33 +835,64 @@ static void caseEarlyResponseDuringPause(early_response_end_t outcome)
     {
         tosPumpWorker(&env, 0);
         tosRequireNoProcessApiCall();
-        twfRequire(lineIsAlive(line) && ts->workers[0].close_scheduled && twfComponentTimers(env.loops[0]) == 1 &&
+        twfRequire(lineIsAlive(line), "the completion sweep closed a paused request");
+        testerclient_lstate_t *ls = lineGetState(line, tester);
+        twfRequire(ls->close_after_request && twfComponentTimers(env.loops[0]) == 1 &&
                        TIMER_ENTRY(env.loops[0]->timers.root)->next_timeout == deadline,
                    "waiting for the last write armed a polling timer or changed the deadline");
         if (outcome == kEarlyResume)
-            tunnelPrevDownstreamResume(next, line);
-        else
+            tunnelReleaseInput(next, line, true);
+        else if (outcome == kEarlyPeerFinish)
             tunnelCloseFrom(next, line);
+        else
+        {
+            // The final byte retires the generator but still needs delivery
+            // before the verified early response can count as a success.
+            twfParkPayload(&gate, next, line, true);
+            tunnelRequireControlInput(relay, line, true, true);
+            tosPumpWorker(&env, 0);
+            tosRequireNoProcessApiCall();
+            twfRequire(ls->request_complete && ls->response_complete && ls->close_after_request &&
+                           tunnelNotifyPending(tester, line, true, kNotifyDelivery) &&
+                           lineQueuedPayloadCount(line, true) == 1 && ! trace.next_payload &&
+                           twfComponentTimers(env.loops[0]) == 1 &&
+                           TIMER_ENTRY(env.loops[0]->timers.root)->next_timeout == deadline,
+                       "the last byte did not retain the original watchdog through delivery");
+            if (outcome == kEarlyDeliveryTimeout)
+            {
+                TIMER_ENTRY(env.loops[0]->timers.root)->next_timeout = 0;
+                tosPumpWorker(&env, 0);
+                tosRequireAcceptedRequest(1);
+                twfRequire(! ts->workers[0].line && ! atomicLoadRelaxed(&ts->closed_workers) && ! trace.next_finish,
+                           "timeout credited the verified worker or passed its queued request");
+            }
+            twfReleasePayload(&gate);
+        }
     }
     tosPumpWorker(&env, 0);
-    tosRequireAcceptedRequest(outcome == kEarlyTimeout ? 1 : 0);
-    twfRequireEqualU32(trace.next_payload, outcome == kEarlyResume, "unexpected final request count");
+    tosRequireAcceptedRequest(outcome == kEarlyTimeout || outcome == kEarlyDeliveryTimeout ? 1 : 0);
+    twfRequireEqualU32(
+        trace.next_payload, outcome != kEarlyTimeout && outcome != kEarlyPeerFinish, "unexpected final request count");
     twfRequireEqualU32(trace.next_finish, outcome != kEarlyPeerFinish, "premature or reflected Finish");
     twfRequire(! lineIsAlive(line) && ts->workers[0].line == NULL, "completed or timed-out stream stayed live");
     twfRequireEqualU32(delayed_line_task_submissions, 1, "waiting for the request scheduled a polling timer");
     workerMessagesCleanupPending(&env.workers[0]);
     twfReleaseObservedLine(line);
     twfChainDestroy(chain);
+    tunnelDestroy(relay);
     tunnelDestroy(next);
     tunnelDestroy(tester);
     tosWorkerEnvTeardown(&env);
 }
 
-static void estAndResumeDuringRequestPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t estAndResumeDuringRequestPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    twfNextPayload(t, l, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(t, l, buf);
     tunnelPrevDownstreamEst(t, l);
-    tunnelPrevDownstreamResume(t, l);
+    tunnelHoldPressure(t, l, true);
+    tunnelReleaseInput(t, l, true);
+    return kInputReady;
 }
 
 static void openRequestQueue(testerclient_fixture_t *fixture)
@@ -820,26 +910,36 @@ static void closeRequestQueue(testerclient_fixture_t *fixture)
     workerMessagesCleanupPending(&fixture->env.worker);
 }
 
-static void pauseFirstPacket(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pauseFirstPacket(tunnel_t *t, line_t *l, input_t *input)
 {
-    twfNextPayload(t, l, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(t, l, buf);
     t->fnPayloadU = twfNextPayload;
-    tunnelPrevDownstreamPause(t, l);
+    tunnelPacketPrevDownstreamPause(t, l);
+    return kInputReady;
 }
 
 static void caseDefaultStreamRequestTurns(bool blocked, bool abort_line)
 {
-    twfSetCase("TesterClient yields between ordinary request buffers even without a Pause");
+    twfSetCase("TesterClient yields between ordinary request buffers even without pressure");
     tosResetProcessApi(true);
     testerclient_fixture_t f;
-    fixtureSetup(&f, false);
+    tunnel_t              *relay = tunnelCreate(NULL, 0, 0);
+    twfRequire(relay != NULL, "could not create request relay");
+    fixtureSetupPath(&f, false, relay);
     openRequestQueue(&f);
     f.env.loop->status        = WLOOP_STATUS_RUNNING;
     testerclient_lstate_t *ls = lineGetState(f.line, f.tester);
     ls->request_complete      = false;
     ls->request_ready         = true;
+    twf_payload_gate_t gate   = {0};
     if (blocked)
-        tunnelBlockUpstreamPayload(f.next, f.line);
+    {
+        // A protocol waiting for control traffic keeps its producer
+        // running while ordinary output queues at the next receiver.
+        tunnelRequireControlInput(relay, f.line, true, true);
+        twfParkPayload(&gate, f.next, f.line, true);
+    }
     twfRequire(testerclientScheduleRequestSend(f.tester, f.line, ls), "request scheduling failed");
     for (unsigned i = 1; i <= kTestChunkCount; ++i)
     {
@@ -852,7 +952,8 @@ static void caseDefaultStreamRequestTurns(bool blocked, bool abort_line)
     }
     if (blocked)
     {
-        twfRequire(ls->request_complete && ls->request_send_scheduled && tunnelFeedbackPending(&ls->feedback),
+        twfRequire(ls->request_complete && ls->request_send_scheduled &&
+                       tunnelNotifyPending(f.tester, f.line, true, kNotifyDelivery),
                    "the final request did not retain the sender through delivery");
         if (abort_line)
         {
@@ -865,43 +966,63 @@ static void caseDefaultStreamRequestTurns(bool blocked, bool abort_line)
                        "Abort counted a verified worker or retained its inventory");
             closeRequestQueue(&f);
             fixtureTeardown(&f);
+            tunnelDestroy(relay);
             return;
         }
-        tunnelUnblockUpstreamPayload(f.next, f.line);
+        twfReleasePayload(&gate);
         twfRequireEqualU32(f.trace.next_payload, kTestChunkCount, "unblocking lost or duplicated a request buffer");
     }
     twfRequire(ls->request_complete && ! ls->request_send_scheduled, "request sender did not settle");
     tosRequireNoProcessApiCall();
     closeRequestQueue(&f);
     fixtureTeardown(&f);
+    tunnelDestroy(relay);
 }
 
-static void caseQueuedPacketPause(void)
+static void caseQueuedPacketPause(bool paced)
 {
-    twfSetCase("testerclient waits for a queued packet Pause before replacing the sender");
+    twfSetCase(paced ? "packet Resume finishes the interrupted burst before applying the delay"
+                     : "testerclient waits for a queued packet Pause before replacing the sender");
     tosResetProcessApi(true);
     testerclient_fixture_t f;
     fixtureSetup(&f, true);
     openRequestQueue(&f);
     f.env.loop->status            = WLOOP_STATUS_RUNNING;
     f.tester->fnEstD              = testerclientTunnelDownstreamEst;
-    f.tester->fnPauseD            = testerclientTunnelDownstreamPause;
-    f.tester->fnResumeD           = testerclientTunnelDownstreamResume;
+    f.tester->fnPacketPauseD      = testerclientTunnelDownstreamPause;
+    f.tester->fnPacketResumeD     = testerclientTunnelDownstreamResume;
     f.next->fnPayloadU            = pauseFirstPacket;
+    testerclient_tstate_t *ts     = tunnelGetState(f.tester);
+    if (paced)
+    {
+        ts->chunk_count            = 3;
+        ts->split_payload_burst    = 2;
+        ts->split_payload_delay_ms = 60000;
+    }
     testerclient_lstate_t *ls     = lineGetState(f.line, f.tester);
     ls->request_tx_index          = 0;
     ls->request_complete          = false;
-    request_line_task_submissions = 0;
+    request_line_task_submissions = delayed_request_submissions = 0;
     tunnelPrevDownstreamEst(f.next, f.line);
     tunnelPrevDownstreamEst(f.next, f.line);
     twfRequireEqualU32(request_line_task_submissions, 1, "repeated packet Est must schedule one request sender");
     discard wloopProcessEvents(f.env.loop, 0);
-    twfRequire(ls->request_paused && ! ls->request_send_scheduled && f.trace.next_payload == 1 &&
+    twfRequire(ls->packet_paused && ! ls->request_send_scheduled && f.trace.next_payload == 1 &&
                    request_line_task_submissions == 1,
                "queued Pause admitted a redundant sender or another packet");
-    tunnelPrevDownstreamResume(f.next, f.line);
+    tunnelPacketPrevDownstreamResume(f.next, f.line);
     discard wloopProcessEvents(f.env.loop, 0);
-    twfRequire(ls->request_complete && f.trace.next_payload == kTestChunkCount && request_line_task_submissions == 2,
+    if (paced)
+    {
+        tunnelPacketPrevDownstreamResume(f.next, f.line);
+        twfRequire(f.trace.next_payload == 2 && ls->request_send_scheduled && delayed_request_submissions == 1 &&
+                       last_request_delay_ms == ts->split_payload_delay_ms && twfComponentTimers(f.env.loop) == 1,
+                   "packet Resume bypassed the delay or restarted the burst");
+        TIMER_ENTRY(f.env.loop->timers.root)->next_timeout = 0;
+        discard wloopProcessEvents(f.env.loop, 0);
+    }
+    twfRequire(ls->request_complete && ! ls->request_send_scheduled && f.trace.next_payload == ts->chunk_count &&
+                   request_line_task_submissions == 2 && ! twfComponentTimers(f.env.loop),
                "packet Resume lost or duplicated pending requests");
     tosRequireNoProcessApiCall();
     closeRequestQueue(&f);
@@ -910,14 +1031,13 @@ static void caseQueuedPacketPause(void)
 
 static void caseRepeatedEstPreservesSplitRequestDelay(void)
 {
-    twfSetCase("testerclient Est and reentrant Resume preserve split request delay");
+    twfSetCase("testerclient Est and a release during delivery preserve split request delay");
     tosResetProcessApi(true);
     testerclient_fixture_t fixture;
     fixtureSetup(&fixture, false);
     openRequestQueue(&fixture);
     fixture.env.loop->status  = WLOOP_STATUS_RUNNING;
     fixture.tester->fnEstD    = testerclientTunnelDownstreamEst;
-    fixture.tester->fnResumeD = testerclientTunnelDownstreamResume;
     fixture.next->fnPayloadU  = estAndResumeDuringRequestPayload;
 
     testerclient_tstate_t *ts     = tunnelGetState(fixture.tester);
@@ -1004,10 +1124,8 @@ static void caseTerminalDownstreamFinishClosesOwnedLine(void)
     tunnelCloseFrom(fixture.next, fixture.line);
     tosRequireAcceptedRequest(1);
 
-    // Detached before the destroy: the completion sweep schedules close tasks
-    // straight off this slot.
     twfRequire(ts->workers[0].line == NULL, "the terminal failure must detach the worker slot");
-    twfRequire(ts->workers[0].closed, "the terminal failure must mark the worker line closed");
+    twfRequire(! lineIsAlive(fixture.line), "the terminal failure must close the worker line");
 
     // next finished us, so nothing may go back that way.
     twfRequireEqualU32(fixture.trace.next_finish, 0, "a received downstream Finish must not be reflected upstream");
@@ -1049,6 +1167,7 @@ static void caseSuccessfulDownstreamFinishClosesBeforeSweep(void)
     next->node      = &kcp_node;
 
     tester->onLineCleanup = testerclientCleanup;
+    tester->onProtocolProgress = testerclientBurstSettled;
     tester->fnFinishD     = testerclientTunnelDownstreamFinish;
     tunnel_chain_t *chain = twfChainCreateForWorkers((tunnel_t *[]) {tester, next}, 2, false, kWorkerCount);
     line_t *lines[kWorkerCount];
@@ -1057,7 +1176,7 @@ static void caseSuccessfulDownstreamFinishClosesBeforeSweep(void)
         const wid_t previous_wid = tosSetCurrentWorker(wi);
         lines[wi]                 = twfObservedLine(tester);
         testerclient_lstate_t *ls = lineGetState(lines[wi], tester);
-        testerclientLinestateInitialize(ls, lineGetBufferPool(lines[wi]));
+        testerclientLinestateInitialize(ls);
         ls->request_complete  = true;
         ls->response_complete = true;
         tunnelNextUpstreamInit(tester, lines[wi]);
@@ -1076,8 +1195,7 @@ static void caseSuccessfulDownstreamFinishClosesBeforeSweep(void)
     wid_t previous_wid = tosSetCurrentWorker(0);
     tunnelCloseFrom(next, lines[0]);
     twfRequire(ts->workers[0].line == NULL, "successful Finish must detach the completed worker slot");
-    twfRequire(ts->workers[0].close_scheduled, "successful Finish must suppress a later close schedule");
-    twfRequire(ts->workers[0].closed, "successful Finish must mark the completed worker closed");
+    twfRequire(! lineIsAlive(lines[0]), "successful Finish must close the completed worker line");
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->closed_workers), 1, "successful Finish must count the closed worker");
     twfRequireEqualU32(trace.next_finish, 0, "a received downstream Finish must not be reflected upstream");
@@ -1094,13 +1212,16 @@ static void caseSuccessfulDownstreamFinishClosesBeforeSweep(void)
     testerclientMarkWorkerComplete(tester, lines[1]);
     discard tosSetCurrentWorker(previous_wid);
 
+    // The sweep already runs on the line owner. A refused extra task must
+    // never turn a verified response into a failure.
+    fail_next_line_task = true;
     tosPumpWorker(&env, 0);
     tosPumpWorker(&env, 1);
-    tosPumpWorker(&env, 1);
+    twfRequire(fail_next_line_task, "the completion sweep depended on a second task");
+    fail_next_line_task = false;
 
     twfRequire(ts->workers[0].line == NULL, "the sweep must leave the externally closed slot detached");
     twfRequire(ts->workers[1].line == NULL, "the sweep must detach the internally closed slot");
-    twfRequire(ts->workers[1].closed, "the sweep must mark the final worker closed");
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->closed_workers), kWorkerCount, "every completed stream must be counted");
     twfRequireEqualU32(trace.next_finish, 1, "only the internally closed worker may send upstream Finish");
@@ -1108,6 +1229,7 @@ static void caseSuccessfulDownstreamFinishClosesBeforeSweep(void)
     twfRequireLineStateZeroed(lines[1], tester, "the final worker line state was not destroyed");
 
     previous_wid = tosSetCurrentWorker(1);
+    twfRequire(! lineIsAlive(lines[1]), "the sweep must close the final worker line");
     twfReleaseObservedLine(lines[1]);
     lines[1] = NULL;
     discard tosSetCurrentWorker(previous_wid);
@@ -1134,7 +1256,6 @@ static void caseWorkerStopClosesUnscheduledOwnedLine(void)
     testerclientTunnelOnWorkerStop(fixture.tester, lineGetWID(fixture.line), wwLifecycleProcessShutdown());
 
     twfRequire(ts->workers[0].line == NULL, "worker Stop must detach the owned line");
-    twfRequire(ts->workers[0].closed, "worker Stop must mark the owned line closed");
     twfRequireEqualU32(fixture.trace.next_finish, 1, "worker Stop must finish away from the owning head");
     tosRequireNoProcessApiCall();
     twfRequire(! lineIsAlive(fixture.line), "worker Stop returned with the owned line still alive");
@@ -1175,35 +1296,29 @@ static void casePacketWorkerStopSettlesOwnerState(void)
 
         const wid_t            previous_wid = tosSetCurrentWorker(wid);
         testerclient_lstate_t *ls           = lineGetState(line, tester);
-        testerclientLinestateInitialize(ls, lineGetBufferPool(line));
+        testerclientLinestateInitialize(ls);
 
-        sbuf_t *retained = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
-        sbufSetLength(retained, 1);
-        bufferstreamPush(&ls->read_stream, retained);
+        ls->request_send_scheduled = true;
+        ls->packet_paused          = true;
 
         testerclientTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
 
         twfRequireLineStateZeroed(line, tester, "packet worker Stop left TesterClient state behind");
         twfRequirePacketHold(line);
 
-        /* A terminal packet flow can retain scalar progress after its stream
-         * has already been settled. Stop must still invoke the full
-         * destructor, not use the null pool as a proxy for zero state. */
-        twfRequire(ls->read_stream.pool == NULL, "the first packet drain did not clear the stream pool");
+        /* Terminal scalar progress must be cleared even after pending work has settled. */
         ls->request_tx_index               = 11;
         ls->response_rx_index              = 11;
         ls->packet_stateless_response_mask = UINT32_C(2047);
         ls->request_complete               = true;
         ls->response_complete              = true;
         testerclientTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
-        twfRequireLineStateZeroed(
-            line, tester, "packet worker Stop left terminal TesterClient scalars behind after its pool was cleared");
+        twfRequireLineStateZeroed(line, tester, "packet worker Stop left terminal TesterClient scalars behind");
 
         discard tosSetCurrentWorker(previous_wid);
     }
 
-    twfRequireEqualU32(
-        twfRecycleCount() - recycles_before, kWorkerCount, "packet worker Stop did not recycle every retained buffer");
+    twfRequireEqualU32(twfRecycleCount() - recycles_before, 0, "packet sender retained a synthetic receive buffer");
     twfRequireNoLeakedBuffers();
     tosRequireNoProcessApiCall();
 
@@ -1237,7 +1352,6 @@ static void residualPacketStateDestroyBody(void *argument)
     testerclient_lstate_t *ls = lineGetState(packet_lines[0], tester);
     if (terminal_scalars_only)
     {
-        twfRequire(ls->read_stream.pool == NULL, "the terminal-scalar fixture unexpectedly has a stream pool");
         ls->request_tx_index               = 11;
         ls->response_rx_index              = 11;
         ls->packet_stateless_response_mask = UINT32_C(2047);
@@ -1246,8 +1360,8 @@ static void residualPacketStateDestroyBody(void *argument)
     }
     else
     {
-        testerclientLinestateInitialize(ls, lineGetBufferPool(packet_lines[0]));
-        bufferstreamPush(&ls->read_stream, bufferpoolGetSmallBuffer(lineGetBufferPool(packet_lines[0])));
+        testerclientLinestateInitialize(ls);
+        ls->request_send_scheduled = true;
     }
 
     testerclientTunnelDestroy(tester, wwLifecycleProcessShutdown());
@@ -1257,9 +1371,8 @@ static void caseDestroyRejectsUndrainedFinalizedPacketState(void)
 {
     twfSetCase("testerclient Destroy rejects undrained finalized packet state");
     tosResetProcessApi(true);
-    tosRequireChildExit(
-        "the undrained packet buffer state", residualPacketStateDestroyBody, NULL, kTosChildDirectAbort);
-    tosRequireChildExit("terminal packet scalars with no stream pool",
+    tosRequireChildExit("the undrained packet sender", residualPacketStateDestroyBody, NULL, kTosChildDirectAbort);
+    tosRequireChildExit("terminal packet scalars after work settled",
                         residualPacketStateDestroyBody,
                         (void *) (uintptr_t) 1,
                         kTosChildDirectAbort);
@@ -1487,7 +1600,7 @@ static void casePacketConsumerAffinity(bool enabled)
     {
         testWorkerBindWID(wid);
         testerclient_lstate_t *ls = lineGetState(packet_lines[wid], tester);
-        testerclientLinestateInitialize(ls, lineGetBufferPool(packet_lines[wid]));
+        testerclientLinestateInitialize(ls);
         ls->request_complete = true;
         ls->request_tx_index = ts->chunk_count;
     }
@@ -1527,7 +1640,8 @@ int main(void)
     caseDefaultStreamRequestTurns(false, false);
     caseDefaultStreamRequestTurns(true, false);
     caseDefaultStreamRequestTurns(true, true);
-    caseQueuedPacketPause();
+    caseQueuedPacketPause(false);
+    caseQueuedPacketPause(true);
     casePacketConsumerAffinity(true);
     casePacketConsumerAffinity(false);
     caseSynchronousEstPreservesPacketStartDelay();
@@ -1540,10 +1654,13 @@ int main(void)
     caseEarlyResponseDuringPause(kEarlyTimeout);
     caseEarlyResponseDuringPause(kEarlyResume);
     caseEarlyResponseDuringPause(kEarlyPeerFinish);
+    caseEarlyResponseDuringPause(kEarlyDeliveryRelease);
+    caseEarlyResponseDuringPause(kEarlyDeliveryTimeout);
     caseDelayedSplitRequestRefusalClosesLine();
     caseRepeatedEstPreservesSplitRequestDelay();
     casePacketResponseMismatch();
     caseStreamResponseMismatch();
+    casePartialResponseMismatch();
     caseRefusedHandoffAborts();
     caseTerminalDownstreamFinishClosesOwnedLine();
     casePacketModeFinishAborts();

@@ -18,6 +18,7 @@ tunnel_t *udplistenerShutdownFixtureCreateTunnel(void)
     if (udp != NULL)
     {
         udp->onLineCleanup = udplistenerLinestateDestroy;
+        udp->onProtocolProgress = udplistenerProgress;
         udp->fnEstD    = udplistenerTunnelDownstreamEst;
         udp->fnFinishD = udplistenerTunnelDownstreamFinish;
     }

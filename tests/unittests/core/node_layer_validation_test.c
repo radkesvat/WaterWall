@@ -15,9 +15,11 @@
 
 #include "wwapi.h"
 
+#include "fixtures/managed_lines.h"
 #include "fixtures/worker_registry_fixture.h"
 #include "node_builder/input_hints.h"
 #include "test_assert.h"
+#include "tunnel_startup.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 #ifdef WW_TEST_SOCKS_SPLICE_NODES
@@ -69,13 +71,51 @@
 #include "UdpListener/interface.h"
 #endif
 
-#include "managers/node_manager.c" // NOLINT: exercises private validateTunnelChains and initializePacketTunnels
-
+#include "managers/node_manager.c" // NOLINT: exercises private chain assembly and packet bootstrap
 
 static void bindTunnels(tunnel_t *from, tunnel_t *to)
 {
     from->next = to;
     to->prev   = from;
+}
+
+static void requireDetached(const tunnel_t *t)
+{
+    require(! t->chain && ! t->prev && ! t->next && t->chain_index == 0 && t->lstate_offset == 0,
+            "rejected topology left a link or slot on a tunnel");
+}
+
+static tunnel_chain_t *assembleOneChain(tunnel_t *const *roots, size_t count, wid_t workers)
+{
+    tunnel_chain_t *chains[kMaxChainLen];
+    size_t          chain_count = 0;
+    require(count <= ARRAY_SIZE(chains), "fixture needs more space for chain results");
+    for (size_t i = 0; i < count; ++i)
+        roots[i]->node->instance = roots[i];
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    require(topologyBuild(roots, count, workers, chains, &chain_count), "topology assembly failed");
+    require(wwStartupSucceeded(wwStartupContextEnd(&startup)), "topology assembly reported a startup failure");
+    require(chain_count == 1, "related paths were assigned separate chains");
+    require(chains[0]->layer_solution_ready && ! chains[0]->finalized && ! chains[0]->masterpool_line_pool,
+            "builder must solve the topology before returning it for finalization");
+    return chains[0];
+}
+
+static void requireTopologyRefused(tunnel_t *const *roots, size_t count)
+{
+    tunnel_chain_t *chains[kMaxChainLen];
+    size_t          chain_count = count;
+    require(count <= ARRAY_SIZE(chains), "fixture needs more space for chain results");
+    for (size_t i = 0; i < count; ++i)
+        roots[i]->node->instance = roots[i];
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    require(! topologyBuild(roots, count, 1, chains, &chain_count), "accepted incompatible topology");
+    require(wwStartupContextEnd(&startup).exit_code == 1 && chain_count == 0,
+            "builder did not record and roll back the topology failure");
+    for (size_t i = 0; i < count; ++i)
+        requireDetached(roots[i]);
 }
 
 /* ========================================================================= */
@@ -140,9 +180,15 @@ static void testValidL4Chain(void)
     require(chain.resolved_prev_layer[2] == kLayerDomainL4, "tail prev layer not L4");
 }
 
+static bool describeInputHelper(tunnel_t *owner, topology_t *graph)
+{
+    return topologyBefore(graph, owner, *(tunnel_t **) tunnelGetState(owner));
+}
+
 static void testConfiguredL4Links(void)
 {
     node_t source = {
+        .type                  = (char *) "TestNode",
         .name                  = (char *) "source",
         .flags                 = kNodeFlagChainHead,
         .layer_group           = kNodeLayer4,
@@ -152,6 +198,7 @@ static void testConfiguredL4Links(void)
         .hash_next             = 1,
     };
     node_t helper = {
+        .type                  = (char *) "TestNode",
         .name                  = (char *) "helper",
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerSameAsPrev,
@@ -160,6 +207,7 @@ static void testConfiguredL4Links(void)
         .can_have_prev         = true,
     };
     node_t sink = {
+        .type                  = (char *) "TestNode",
         .name                  = (char *) "sink",
         .flags                 = kNodeFlagChainEnd,
         .layer_group           = kNodeLayer4,
@@ -168,40 +216,47 @@ static void testConfiguredL4Links(void)
         .can_have_prev         = true,
     };
     tunnel_chain_t chain   = {0};
-    tunnel_t       from    = {.node = &source, .chain = &chain};
-    tunnel_t       between = {.node = &helper, .chain = &chain};
-    tunnel_t       to      = {.node = &sink, .chain = &chain};
+    tunnel_t       from    = {.node = &source};
+    tunnel_t       between = {.node = &helper};
+    tunnel_t       to      = {.node = &sink};
     sink.instance          = &to;
 
     bindTunnels(&from, &between);
     bindTunnels(&between, &to);
-    tunnelarrayInsert(&chain.tunnels, &from);
-    tunnelarrayInsert(&chain.tunnels, &between);
-    tunnelarrayInsert(&chain.tunnels, &to);
+    require(tunnelchainInsert(&chain, &from) && tunnelchainInsert(&chain, &between) && tunnelchainInsert(&chain, &to),
+            "configured endpoints require indexed slots");
 
     node_layer_solver_status_t status = {0};
     require(nodeLayerSolveChain(&chain, &status), "coarse solve refused compatible L4 layers");
-    require(nodeLayerValidateL4Link(&from, &between, &status), "bare L4 helper did not admit stream");
-    require(nodeLayerValidateL4Link(&between, &to, &status), "bare L4 helper did not admit datagram");
-    require(! nodeLayerValidateL4Link(&from, &to, &status), "accepted mismatched configured L4 sides");
+    require(nodeLayerValidateL4Link(&from, kTunnelLayerSideNext, &between, &status),
+            "bare L4 helper did not admit stream");
+    require(nodeLayerValidateL4Link(&between, kTunnelLayerSideNext, &to, &status),
+            "bare L4 helper did not admit datagram");
+    require(! nodeLayerValidateL4Link(&from, kTunnelLayerSideNext, &to, &status),
+            "accepted mismatched configured L4 sides");
     require(status.code == kNodeLayerSolverErrConflict && status.primary_tunnel == &from &&
                 status.secondary_tunnel == &to && strstr(status.message, "source.next supports stream") != NULL &&
                 strstr(status.message, "sink.prev supports datagram") != NULL,
             "configured mismatch diagnostic did not identify both sides and kinds");
 
-    node_manager_config_t config = {0};
-    require(map_node_t_insert(&config.node_map, source.hash_next, &sink).inserted, "could not add config target");
-    tunnel_t            *configured[] = {&from, &to};
-    ww_startup_context_t startup      = {0};
-    wwStartupContextBegin(&startup);
-    validateConfiguredL4Links(&config, configured, ARRAY_SIZE(configured));
-    require(wwStartupContextEnd(&startup).exit_code == 1, "startup accepted mismatch behind a private helper");
-
+    // The target inserts a broad helper. The declared endpoints still have to agree.
+    sink.hash_name   = source.hash_next;
+    source.hash_name = 2;
+    source.next      = sink.name;
+    tunnel_t  head   = {.node = &source};
+    tunnel_t  input  = {.node = &helper};
+    tunnel_t *owner  = tunnelCreate(&sink, sizeof(tunnel_t *), 0);
+    require(owner != NULL, "could not create helper owner");
+    *(tunnel_t **) tunnelGetState(owner) = &input;
+    owner->onDescribe                    = describeInputHelper;
+    tunnel_t *configured[]               = {&head, owner};
+    requireTopologyRefused(configured, ARRAY_SIZE(configured));
+    requireDetached(&input);
     source.layer_group_next_node = kNodeLayer4;
-    wwStartupContextBegin(&startup);
-    validateConfiguredL4Links(&config, configured, ARRAY_SIZE(configured));
-    require(wwStartupContextEnd(&startup).exit_code == 0, "startup refused a broad L4 source");
-    map_node_t_drop(&config.node_map);
+    tunnel_chain_t *solved       = assembleOneChain(configured, ARRAY_SIZE(configured), 1);
+    require(head.next == &input && input.next == owner, "broad L4 source lost its private target entry");
+    tunnelchainDestroy(solved);
+    tunnelDestroy(owner);
 }
 
 static void testInputHintMetadata(void)
@@ -870,7 +925,13 @@ static void testRejectBridgeMixedLayerAcrossTransparent(void)
     require(status.code == kNodeLayerSolverErrConflict, "Wrong error code for transparent Bridge conflict");
 }
 
-static void testBridgeRelationsSurviveChainCombine(void)
+static bool describeBridgePair(tunnel_t *t, topology_t *graph)
+{
+    tunnel_t *peer = *(tunnel_t **) tunnelGetState(t);
+    return topologyRelate(graph, t, kTunnelLayerSidePrev, peer, kTunnelLayerSidePrev, kTunnelLayerRelationSame);
+}
+
+static void testBridgeRelationsAcrossPaths(void)
 {
     node_t n_tun = {
         .name                  = (char *) "tun-in",
@@ -914,40 +975,29 @@ static void testBridgeRelationsSurviveChainCombine(void)
     };
 
     tunnel_t t_tun  = {.node = &n_tun};
-    tunnel_t t_br_a = {.node = &n_br_a};
     tunnel_t t_ping = {.node = &n_ping};
-    tunnel_t t_br_b = {.node = &n_br_b};
-
-    bindTunnels(&t_tun, &t_br_a);
-    bindTunnels(&t_ping, &t_br_b);
-
-    tunnel_chain_t *dest = tunnelchainCreate(0);
-    tunnel_chain_t *src  = tunnelchainCreate(0);
-
-    tunnelchainInsert(dest, &t_tun);
-    tunnelchainInsert(dest, &t_br_a);
-
-    tunnelchainInsert(src, &t_ping);
-    tunnelchainInsert(src, &t_br_b);
-
-    // Register on src chain before combine
-    require(tunnelchainRegisterLayerRelation(
-                src, &t_br_a, kTunnelLayerSidePrev, &t_br_b, kTunnelLayerSidePrev, kTunnelLayerRelationSame),
-            "failed to register relation on source chain");
-
-    ww_startup_context_t startup = {0};
-    wwStartupContextBegin(&startup);
-    tunnelchainCombine(dest, src);
-    const ww_startup_result_t result = wwStartupContextEnd(&startup);
-
-    require(wwStartupSucceeded(result), "valid chain combination unexpectedly failed startup");
-    require(dest->layer_relations_count == 1, "Layer relation was not transferred during combine");
-
-    node_layer_solver_status_t status = {0};
-    require(nodeLayerSolveChain(dest, &status), "Combined chain solve failed");
-    require(dest->resolved_next_layer[0] == kLayerDomainL3, "tun next layer not L3");
-
-    tunnelchainDestroy(dest);
+    n_tun.next      = n_br_a.name;
+    n_ping.next     = n_br_b.name;
+    n_tun.hash_next = n_br_a.hash_name = 1;
+    n_ping.hash_next = n_br_b.hash_name = 2;
+    n_tun.hash_name                     = 3;
+    n_ping.hash_name                    = 4;
+    tunnel_t *t_br_a                    = tunnelCreate(&n_br_a, sizeof(tunnel_t *), 0);
+    tunnel_t *t_br_b                    = tunnelCreate(&n_br_b, sizeof(tunnel_t *), 0);
+    require(t_br_a != NULL && t_br_b != NULL, "failed to create paired relays");
+    *(tunnel_t **) tunnelGetState(t_br_a) = t_br_b;
+    *(tunnel_t **) tunnelGetState(t_br_b) = t_br_a;
+    t_br_a->onDescribe = t_br_b->onDescribe = describeBridgePair;
+    tunnel_t       *roots[]                 = {t_br_b, &t_tun, t_br_a, &t_ping};
+    tunnel_chain_t *chain                   = assembleOneChain(roots, ARRAY_SIZE(roots), 0);
+    require(chain->tunnels.len == 4 && chain->layer_relations_count == 1,
+            "paired paths lost or duplicated their shared relation");
+    require(t_tun.next == t_br_a && t_ping.next == t_br_b && ! t_br_a->next && ! t_br_b->next,
+            "paired relays were wired as ordinary successors");
+    require(chain->resolved_next_layer[t_tun.chain_index] == kLayerDomainL3, "tun next layer not L3");
+    tunnelchainDestroy(chain);
+    tunnelDestroy(t_br_a);
+    tunnelDestroy(t_br_b);
 }
 
 /* ========================================================================= */
@@ -977,31 +1027,150 @@ static node_t makeOptionalTransparentNode(const char *name)
     return node;
 }
 
-static void assignOutOfRangeSlot(tunnel_t *t, uint16_t index, uint32_t *offset)
+static bool describeOppositeEnds(tunnel_t *head, topology_t *graph)
 {
-    tunnelDefaultOnIndex(t, index + 1U, offset);
+    tunnel_t *tail = *(tunnel_t **) tunnelGetState(head);
+    return topologyRelate(graph, head, kTunnelLayerSideNext, tail, kTunnelLayerSidePrev, kTunnelLayerRelationOpposite);
 }
 
-static void testInvalidDispatchIndex(void)
+static void testUnfixedLayerRelations(void)
 {
-    // A stateless node can report the correct protocol size and still
-    // select storage outside the chain's dispatch slots.
-    node_t          node    = makeOptionalTransparentNode("bad-index");
-    tunnel_t        t       = {.node = &node, .onIndex = assignOutOfRangeSlot};
-    tunnel_t       *nodes[] = {&t};
-    tunnel_chain_t *chain   = tunnelchainCreate(1);
-    tunnelchainInsert(chain, &t);
-    node_layer_solver_status_t status = {0};
-    require(nodeLayerSolveChain(chain, &status), "invalid index fixture did not solve");
+    testCaseSet("same and opposite relations on dual-layer edges");
+    // All three edges admit either layer. The two middle nodes require
+    // equality, yet the end-to-end relation demands opposite layers.
+    node_t    nodes[] = {makeOptionalTransparentNode("head"),
+                         makeLoggerTunnelNode("middle"),
+                         makeLoggerTunnelNode("relay"),
+                         makeOptionalTransparentNode("tail")};
+    tunnel_t *roots[ARRAY_SIZE(nodes)];
+    for (size_t i = 0; i < ARRAY_SIZE(nodes); ++i)
+    {
+        nodes[i].hash_name = i + 1U;
+        if (i != 0)
+        {
+            nodes[i - 1].next      = nodes[i].name;
+            nodes[i - 1].hash_next = nodes[i].hash_name;
+        }
+        roots[i] = tunnelCreate(&nodes[i], i == 0 ? sizeof(tunnel_t *) : 0, 0);
+        require(roots[i] != NULL, "could not create dual-layer path");
+    }
+    roots[0]->onDescribe                    = describeOppositeEnds;
+    *(tunnel_t **) tunnelGetState(roots[0]) = roots[3];
+    requireTopologyRefused(roots, ARRAY_SIZE(roots));
 
-    node_manager_config_t config  = {.chains = vec_chains_t_init()};
-    ww_startup_context_t  startup = {0};
-    wwStartupContextBegin(&startup);
-    finalizeTunnelChains(&config, nodes, ARRAY_SIZE(nodes));
-    require(wwStartupContextEnd(&startup).exit_code == 1 && ! chain->finalized && chain->masterpool_line_pool == NULL,
-            "startup published a chain with an out-of-range slot index");
-    vec_chains_t_drop(&config.chains);
+    // A converter makes both orientations valid. Neither should be chosen
+    // until a node on this path requires a particular layer.
+    nodes[1].layer_group_prev_node = kNodeLayerAnything | kNodeLayerOppositeNext;
+    nodes[1].layer_group_next_node = kNodeLayerAnything | kNodeLayerOppositePrev;
+    tunnel_chain_t *chain          = assembleOneChain(roots, ARRAY_SIZE(roots), 1);
+    require(chain->contains_packet_node &&
+                tunnelchainGetResolvedNextLayer(chain, roots[0]->chain_index) == kLayerDomainAny &&
+                tunnelchainGetResolvedPrevLayer(chain, roots[3]->chain_index) == kLayerDomainAny,
+            "a consistent unresolved group was fixed to an arbitrary layer");
     tunnelchainDestroy(chain);
+    for (size_t i = 0; i < ARRAY_SIZE(roots); ++i)
+        tunnelDestroy(roots[i]);
+}
+
+// Use real config ownership so rollback also exercises nodemanagerDestroyConfig().
+static tunnel_t *configuredTunnel(node_manager_config_t *cfg, node_t metadata, size_t state_size, size_t line_size)
+{
+    require(cfg != NULL, "could not allocate fixture configuration");
+    node_t *node              = nodemanagerNewNode();
+    *node                     = metadata;
+    node->name                = stringDuplicate(metadata.name);
+    node->type                = stringDuplicate(metadata.type);
+    node->hash_name           = calcHashBytes(node->name, stringLength(node->name));
+    node->node_manager_config = cfg;
+    registerNodeInMap(node, cfg);
+    require(! startupFailurePending(), "fixture node registration failed");
+    node->instance = tunnelCreate(node, state_size, line_size);
+    require(node->instance != NULL, "fixture tunnel construction failed");
+    return node->instance;
+}
+
+static void configuredNext(tunnel_t *from, tunnel_t *to)
+{
+    from->node->next      = stringDuplicate(to->node->name);
+    from->node->hash_next = to->node->hash_name;
+}
+
+static unsigned validations;
+
+typedef struct
+{
+    tunnel_t *other;
+    tunnel_t *entry;
+} refusal_state_t;
+
+static bool describeRefusedOutput(tunnel_t *t, topology_t *graph)
+{
+    refusal_state_t *state = tunnelGetState(t);
+    return topologyConnect(graph, t, topologyNext(graph, t), &state->entry);
+}
+
+static bool refuseSolvedTopology(const tunnel_t *t)
+{
+    const tunnel_chain_t  *chain = t->chain;
+    const refusal_state_t *state = tunnelGetConstState(t);
+    const tunnel_t        *other = state->other;
+    require(t->next && state->entry == t->next, "validator did not see its resolved entry");
+    require(chain->layer_solution_ready && t->chain_index < chain->tunnels.len &&
+                chain->tunnels.tuns[t->chain_index] == t,
+            "validator ran without the solved, indexed topology");
+    require(other->chain && other->chain != chain && other->chain->layer_solution_ready,
+            "validator ran before the independent topology was solved");
+    require(! other->chain->finalized && ! other->chain->masterpool_line_pool,
+            "manager allocated pools before all chains passed validation");
+    require(! chain->finalized && chain->masterpool_line_pool == NULL, "validation ran after pool allocation");
+    ++validations;
+    return false;
+}
+
+static void testTopologyValidationRefusal(void)
+{
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    node_manager_config_t *cfg   = createNodeManagerConfig(NULL);
+    tunnel_t              *other = configuredTunnel(cfg, makeOptionalTransparentNode("accepted"), 0, 0);
+    tunnel_t *t    = configuredTunnel(cfg, makeOptionalTransparentNode("refused"), sizeof(refusal_state_t), 32);
+    tunnel_t *sink = configuredTunnel(cfg, makeOptionalTransparentNode("sink"), 0, 0);
+    configuredNext(t, sink);
+    refusal_state_t *state = tunnelGetState(t);
+    state->other           = other;
+    state->entry           = other;
+    t->onDescribe          = describeRefusedOutput;
+    t->onValidateTopology  = refuseSolvedTopology;
+    freezeNodeMap(cfg);
+    tunnel_t *roots[] = {t, sink, other};
+    validations       = 0;
+    require(! buildTunnelChains(cfg, roots, ARRAY_SIZE(roots)), "manager accepted refused topology");
+    require(wwStartupContextEnd(&startup).exit_code == 1 && validations == 1, "validator did not refuse startup");
+    require(vec_chains_t_size(&cfg->chains) == 0, "manager published chains after validation refusal");
+    require(state->entry == other, "failed validator did not restore the original entry");
+    for (size_t i = 0; i < ARRAY_SIZE(roots); ++i)
+        requireDetached(roots[i]);
+    nodemanagerDestroyConfig(cfg);
+}
+
+static void testConflictingPredecessors(void)
+{
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    node_manager_config_t *cfg  = createNodeManagerConfig(NULL);
+    tunnel_t              *a    = configuredTunnel(cfg, makeOptionalTransparentNode("a"), 0, 0);
+    tunnel_t              *b    = configuredTunnel(cfg, makeOptionalTransparentNode("b"), 0, 0);
+    tunnel_t              *sink = configuredTunnel(cfg, makeOptionalTransparentNode("sink"), 0, 0);
+    configuredNext(a, sink);
+    configuredNext(b, sink);
+    freezeNodeMap(cfg);
+    tunnel_t *roots[] = {a, sink, b};
+    require(! buildTunnelChains(cfg, roots, ARRAY_SIZE(roots)), "accepted two ordinary predecessors");
+    require(wwStartupContextEnd(&startup).exit_code == 1 && vec_chains_t_size(&cfg->chains) == 0,
+            "conflicting links left partial chains in the config");
+    for (size_t i = 0; i < ARRAY_SIZE(roots); ++i)
+        requireDetached(roots[i]);
+    nodemanagerDestroyConfig(cfg);
 }
 
 static node_t makeDisturberNode(const char *name)
@@ -1034,88 +1203,191 @@ static node_t makeDomainResolverNode(const char *name)
     return node;
 }
 
+static node_t makeStreamHead(const node_t *next)
+{
+    return (node_t) {.type                  = (char *) "TestHead",
+                     .name                  = (char *) "head",
+                     .hash_name             = 1,
+                     .next                  = next->name,
+                     .hash_next             = next->hash_name,
+                     .flags                 = kNodeFlagChainHead | kNodeFlagSupportsSplice,
+                     .layer_group           = kNodeLayer4,
+                     .layer_group_prev_node = kNodeLayerNone,
+                     .layer_group_next_node = kNodeLayer4Stream,
+                     .can_have_next         = true};
+}
+
+static node_t makeTail(enum node_layer_group input, unsigned splice_flags)
+{
+    return (node_t) {.type                  = (char *) "TestTail",
+                     .name                  = (char *) "tail",
+                     .hash_name             = 3,
+                     .flags                 = kNodeFlagChainEnd | splice_flags,
+                     .layer_group           = input & kNodeLayerAnything,
+                     .layer_group_next_node = kNodeLayerNone,
+                     .layer_group_prev_node = input,
+                     .can_have_prev         = true};
+}
+
+static void absorbSignal(tunnel_t *self, line_t *line)
+{
+    discard self;
+    discard line;
+}
+
+static void testRetryRegistrations(void)
+{
+    testCaseSet("normal retries and packet callbacks coexist without a flow mode");
+    node_t sink      = makeTail(kNodeLayer4Stream, kNodeFlagNone);
+    node_t middle    = makeLoggerTunnelNode("relay");
+    middle.hash_name = 2;
+    middle.next      = sink.name;
+    middle.hash_next = sink.hash_name;
+    node_t    source = makeStreamHead(&middle);
+    tunnel_t *head   = adapterCreate(&source, 0, 0, kAdapterChainHead);
+    tunnel_t *relay  = tunnelCreate(&middle, 0, 0);
+    tunnel_t *tail   = adapterCreate(&sink, 0, 0, kAdapterChainEnd);
+    require(head != NULL && relay != NULL && tail != NULL, "could not create flow registration fixtures");
+    tunnel_t *roots[] = {head, relay, tail};
+
+    head->onRetryUpstream    = absorbSignal;
+    tail->onRetryDownstream  = absorbSignal;
+    relay->onRetryUpstream   = absorbSignal;
+    relay->onRetryDownstream = absorbSignal;
+    head->fnPacketPauseD     = absorbSignal;
+    tail->fnPacketResumeU    = absorbSignal;
+    tunnel_chain_t *chain    = assembleOneChain(roots, ARRAY_SIZE(roots), 1);
+    tunnelchainDestroy(chain);
+    tunnelDestroy(head);
+    tunnelDestroy(relay);
+    tunnelDestroy(tail);
+}
+
+typedef struct
+{
+    tunnel_layer_side_t side;
+    tunnel_t           *target;
+    tunnel_t           *entry;
+} alternate_t;
+
+static bool describeAlternate(tunnel_t *selector, topology_t *graph)
+{
+    alternate_t *alternate = tunnelGetState(selector);
+    return topologyBranch(graph, selector, alternate->side, alternate->target, &alternate->entry);
+}
+
+// A selector accepts streams and emits packets or datagrams. An alternate
+// carrying the input cannot reuse a target that only accepts its output.
+static void testAlternateSourceSide(enum node_layer_group output, bool same_target)
+{
+    node_t sink        = makeTail(output, kNodeFlagNone);
+    node_t other       = sink;
+    other.name         = (char *) "alternate";
+    other.hash_name    = 4;
+    node_t    selector = {.name                  = (char *) "selector",
+                          .type                  = (char *) "Converter",
+                          .hash_name             = 2,
+                          .next                  = sink.name,
+                          .hash_next             = sink.hash_name,
+                          .layer_group           = kNodeLayerAnything,
+                          .layer_group_prev_node = kNodeLayer4Stream,
+                          .layer_group_next_node = output,
+                          .can_have_prev         = true,
+                          .can_have_next         = true};
+    node_t    source   = makeStreamHead(&selector);
+    tunnel_t  head     = {.node = &source};
+    tunnel_t  tail     = {.node = &sink};
+    tunnel_t  branch   = {.node = &other};
+    tunnel_t *t        = tunnelCreate(&selector, sizeof(alternate_t), 32);
+    require(t != NULL, "could not create selector");
+    t->onDescribe          = describeAlternate;
+    alternate_t *alternate = tunnelGetState(t);
+    alternate->target      = same_target ? &tail : &branch;
+    tunnel_t    *roots[]   = {t, &head, &tail, &branch};
+    const size_t count     = same_target ? 3 : 4;
+
+    alternate->side = kTunnelLayerSidePrev;
+    requireTopologyRefused(roots, count);
+    require(! alternate->entry, "rejected branch published its resolved target");
+
+    alternate->side       = kTunnelLayerSideNext;
+    tunnel_chain_t *chain = assembleOneChain(roots, count, 1);
+    require(t->next == &tail && alternate->entry == alternate->target && alternate->entry->prev == t,
+            "compatible alternate lost its return path or changed the ordinary output");
+    tunnelchainDestroy(chain);
+    tunnelDestroy(t);
+}
+
+static bool describeFullBranch(tunnel_t *head, topology_t *graph)
+{
+    tunnel_t *alternate = *(tunnel_t **) tunnelGetState(head);
+    return topologyBranch(graph, head, kTunnelLayerSideNext, alternate, NULL);
+}
+
 static void testFullChainSolvingAndIndexing(bool branched)
 {
-    testCaseSet(branched ? "256-node merged branch solving and indexing" : "256-node path solving and indexing");
-    node_t          nodes[256];
-    tunnel_t       *tunnels[256];
-    tunnel_chain_t *chain  = tunnelchainCreate(0);
-    tunnel_chain_t *branch = branched ? tunnelchainCreate(0) : NULL;
-    require(chain != NULL && (! branched || branch != NULL), "failed to create full layer-solving chain");
-
+    testCaseSet(branched ? "256-node branch solving and indexing" : "256-node path solving and indexing");
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
+    node_manager_config_t *cfg = createNodeManagerConfig(NULL);
+    tunnel_t              *tunnels[256];
     for (uint16_t i = 0; i < ARRAY_SIZE(tunnels); ++i)
     {
-        nodes[i]                       = makeLoggerTunnelNode("full-chain-node");
-        nodes[i].flags                 = kNodeFlagSupportsSplice;
-        nodes[i].required_padding_left = 1;
+        char name[32];
+        snprintf(name, sizeof(name), "full-chain-node-%u", (unsigned) i);
+        node_t node                = makeLoggerTunnelNode(name);
+        node.flags                 = kNodeFlagSupportsSplice;
+        node.required_padding_left = 1;
         if (i == 0)
         {
-            nodes[i].flags |= kNodeFlagChainHead;
-            nodes[i].layer_group           = kNodeLayer4;
-            nodes[i].layer_group_prev_node = kNodeLayerNone;
-            nodes[i].layer_group_next_node = kNodeLayer4;
-            nodes[i].can_have_prev         = false;
+            node.flags |= kNodeFlagChainHead;
+            node.layer_group           = kNodeLayer4;
+            node.layer_group_prev_node = kNodeLayerNone;
+            node.layer_group_next_node = kNodeLayer4;
+            node.can_have_prev         = false;
         }
         else if (i == 255 || (branched && i == 127))
         {
-            nodes[i].flags |= kNodeFlagChainEnd;
-            nodes[i].layer_group           = kNodeLayer4;
-            nodes[i].layer_group_prev_node = kNodeLayer4;
-            nodes[i].layer_group_next_node = kNodeLayerNone;
-            nodes[i].can_have_next         = false;
+            node.flags |= kNodeFlagChainEnd;
+            node.layer_group           = kNodeLayer4;
+            node.layer_group_prev_node = kNodeLayer4;
+            node.layer_group_next_node = kNodeLayerNone;
+            node.can_have_next         = false;
         }
-        tunnels[i] = tunnelCreate(&nodes[i], 0, 32);
-        require(tunnels[i] != NULL, "failed to create full layer-solving tunnel");
-        tunnelchainInsert(branched && i >= 128 ? branch : chain, tunnels[i]);
-        if (i != 0)
+        tunnels[i] = configuredTunnel(cfg, node, i == 0 && branched ? sizeof(tunnel_t *) : 0, 32);
+        if (branched && i == 128)
         {
-            if (branched && i == 128)
-            {
-                tunnelBindDown(tunnels[0], tunnels[i]);
-            }
-            else
-            {
-                bindTunnels(tunnels[i - 1], tunnels[i]);
-            }
+            *(tunnel_t **) tunnelGetState(tunnels[0]) = tunnels[i];
+            tunnels[0]->onDescribe                    = describeFullBranch;
+        }
+        else if (i != 0)
+        {
+            configuredNext(tunnels[i - 1], tunnels[i]);
         }
     }
-    if (branched)
-    {
-        require(
-            tunnelchainRegisterLayerRelation(
-                branch, tunnels[1], kTunnelLayerSidePrev, tunnels[128], kTunnelLayerSidePrev, kTunnelLayerRelationSame),
-            "failed to register relation between full-chain branches");
-        tunnelchainCombine(chain, branch);
-        require(chain->layer_relations_count == 1, "full-chain merge lost its branch relation");
-    }
-    require(! startupFailurePending() && chain->tunnels.len == 256, "full layer-solving chain was rejected");
-
-    validateTunnelChains(tunnels, ARRAY_SIZE(tunnels));
-    require(! startupFailurePending() && chain->layer_solution_ready, "full chain layer validation failed");
-    node_manager_config_t cfg = {.chains = vec_chains_t_init()};
-    finalizeTunnelChains(&cfg, tunnels, ARRAY_SIZE(tunnels));
+    freezeNodeMap(cfg);
+    require(buildTunnelChains(cfg, tunnels, ARRAY_SIZE(tunnels)), "full layer-solving chain was rejected");
     require(wwStartupSucceeded(wwStartupContextEnd(&startup)), "full chain finalization failed");
+    require(vec_chains_t_size(&cfg->chains) == 1, "full chain was split");
+    tunnel_chain_t *chain = *vec_chains_t_at(&cfg->chains, 0);
+    require(chain->tunnels.len == 256 && chain->layer_solution_ready, "full chain layer validation failed");
+    require(chain->layer_relations_count == (branched ? 1 : 0), "full-chain branch relation was lost");
     require(chain->finalized && ! chain->contains_packet_node, "full stream chain was not finalized as a stream");
     require(chain->sum_line_state_size == 256 * 32 && chain->sum_padding_left == 256,
             "full chain requirements were truncated");
     for (uint16_t i = 0; i < ARRAY_SIZE(tunnels); ++i)
     {
-        require(tunnels[i]->chain == chain && tunnels[i]->chain_index == i && tunnels[i]->lstate_offset == i * 32,
+        const uint16_t index = tunnels[i]->chain_index;
+        require(tunnels[i]->chain == chain && index < chain->tunnels.len && chain->tunnels.tuns[index] == tunnels[i] &&
+                    tunnels[i]->lstate_offset == index * 32,
                 "full chain indexing lost ownership, index, or state offset");
-        require(chain->resolved_prev_layer[i] == (i == 0 ? kLayerDomainEmpty : kLayerDomainL4),
+        require(chain->resolved_prev_layer[index] == (i == 0 ? kLayerDomainEmpty : kLayerDomainL4),
                 "full chain previous edge resolved to the wrong layer");
         const bool tail = i == 255 || (branched && i == 127);
-        require(chain->resolved_next_layer[i] == (tail ? kLayerDomainEmpty : kLayerDomainL4),
+        require(chain->resolved_next_layer[index] == (tail ? kLayerDomainEmpty : kLayerDomainL4),
                 "full chain next edge resolved to the wrong layer");
     }
-    vec_chains_t_drop(&cfg.chains);
-    tunnelchainDestroy(chain);
-    for (uint16_t i = 0; i < ARRAY_SIZE(tunnels); ++i)
-    {
-        tunnelDestroy(tunnels[i]);
-    }
+    nodemanagerDestroyConfig(cfg);
 }
 
 static void testValidLoggerTunnelL3toL3(void)
@@ -1560,25 +1832,328 @@ static void fakePacketMiddleInitU(tunnel_t *t, line_t *l)
     tunnelNextUpstreamInit(t, l);
 }
 
-static void fakePacketMiddlePayloadU(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t fakePacketMiddlePayloadU(tunnel_t *t, line_t *l, input_t *input)
 {
     test_packet_lstate_t *ls = lineGetState(l, t);
     require(ls->magic == 0xCAFEBABE, "Payload observed zero/uninitialized line state!");
     ls->payload_count++;
-    tunnelNextUpstreamPayload(t, l, buf);
+    inputForward(input);
+    return kInputReady;
 }
 
-static void absorbPacketInit(tunnel_t *t, line_t *l)
+static void ignoreTargetInit(tunnel_t *t, line_t *l)
 {
     (void) t;
     (void) l;
 }
 
-static void fakePacketTailPayloadU(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t fakePacketTailPayloadU(tunnel_t *t, line_t *l, input_t *input)
 {
     (void) t;
     (void) l;
-    (void) buf;
+    require(inputStream(input) == NULL && inputHasItem(input), "packet lost its whole-item input");
+    sbufDestroy(inputTake(input));
+    return kInputReady;
+}
+
+/* One input is chosen at the converter, and the other is its carrier.
+ * The creator feeds a merge with no static prev. Its transparent relay
+ * has to see any eventual decision in both directions. */
+static struct
+{
+    uint8_t  chosen, carrier;
+    bool     fixed, delayed;
+    unsigned arrivals, uploads, replies;
+} transport_probe;
+
+static void prepareCarrier(tunnel_t *t, line_t *line)
+{
+    address_context_t *destination = lineGetDestinationAddressContext(line);
+    if (transport_probe.fixed)
+    {
+        require(addresscontextGetTransportOffer(destination) == kAddressContextTransportBoth,
+                "capturing a fixed input changed the destination offer");
+        require(tunnelSelectAndPublishTransport(t, line, transport_probe.carrier) == 0 &&
+                    addresscontextGetTransportOffer(destination) == kAddressContextTransportBoth &&
+                    lineCanStartWork(line, t),
+                "a refused choice changed the destination or closed the caller's slot");
+        require(tunnelSelectAndPublishTransport(t, line, kAddressContextTransportBoth) == transport_probe.chosen &&
+                    addresscontextGetTransportOffer(destination) == transport_probe.chosen,
+                "a broad selector failed to publish the receiver's fixed input kind");
+    }
+    else if (transport_probe.delayed)
+    {
+        /* Protocol inspection narrowed the live offer after Init. */
+        addresscontextSetTransportOffer(destination, transport_probe.chosen);
+        require(lineSelectInputTransport(t, line, transport_probe.carrier) == 0,
+                "a selector ignored the live offer while the edge was undecided");
+        require(lineSelectInputTransport(t, line, kAddressContextTransportBoth) == transport_probe.chosen,
+                "a refused choice prevented later resolution of the pending input");
+    }
+    else
+        require(lineSelectInputTransport(t, line, transport_probe.chosen) == transport_probe.chosen,
+                "failed to resolve the incoming offer");
+    addresscontextSetTransportOffer(destination, transport_probe.carrier);
+    tunnelNextUpstreamInit(t, line);
+}
+
+static void initConverter(tunnel_t *t, line_t *line)
+{
+    if (! transport_probe.delayed)
+        prepareCarrier(t, line);
+}
+
+static void initRelay(tunnel_t *t, line_t *line)
+{
+    tunnelNextUpstreamInit(t, line);
+    tunnelMakeTransparent(t, line);
+}
+
+static void initCarrier(tunnel_t *t, line_t *line)
+{
+    discard t;
+    /* A later node can repurpose the live destination for its own next hop. */
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), transport_probe.chosen);
+}
+
+static input_result_t convertUpload(tunnel_t *t, line_t *line, input_t *input)
+{
+    ++transport_probe.arrivals;
+    if (transport_probe.delayed)
+    {
+        require(inputStream(input) == NULL && inputHasItem(input) && inputLength(input) == 0,
+                "an unresolved offer lost its leading empty item or became a stream");
+        if (transport_probe.arrivals == 1)
+            return kInputReady;
+        prepareCarrier(t, line);
+    }
+    stream_input_t *stream = inputStream(input);
+    require((stream != NULL) == (transport_probe.chosen == kAddressContextTransportTcp),
+            "upstream view used the carrier transport");
+    if (stream && transport_probe.delayed)
+        require(streamAvailable(stream) == 3, "pending segments lost bytes when resolved as a stream");
+    while (inputHasItem(input))
+        inputForward(input);
+    return kInputReady;
+}
+
+static input_result_t convertReply(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard t;
+    discard line;
+    require((inputStream(input) != NULL) == (transport_probe.carrier == kAddressContextTransportTcp),
+            "return view missed the outgoing edge's transport");
+    inputForward(input);
+    return kInputReady;
+}
+
+static input_result_t captureTransport(tunnel_t *t, line_t *line, input_t *input)
+{
+    const bool    reply    = t == line->creator;
+    const uint8_t expected = reply ? transport_probe.chosen : transport_probe.carrier;
+    unsigned     *count    = reply ? &transport_probe.replies : &transport_probe.uploads;
+    require((inputStream(input) != NULL) == (expected == kAddressContextTransportTcp),
+            "endpoint saw a different transport through a transparent merge");
+    require(inputHasItem(input) && inputLength(input) == (*count == 0 ? 0U : 3U),
+            "resolved transport changed the item order or boundaries");
+    ++*count;
+    inputDrop(input);
+    return kInputReady;
+}
+
+static void exerciseInputKinds(uint8_t offer, uint8_t choice, bool fixed, bool delayed)
+{
+    memoryZero(&transport_probe, sizeof(transport_probe));
+    transport_probe.chosen = choice;
+    transport_probe.carrier =
+        choice == kAddressContextTransportTcp ? kAddressContextTransportUdp : kAddressContextTransportTcp;
+    transport_probe.fixed   = fixed;
+    transport_probe.delayed = delayed;
+    node_t    descriptor    = {.type        = (char *) "Converter",
+                               .layer_group = kNodeLayer4,
+                               .layer_group_prev_node =
+                             fixed ? (choice == kAddressContextTransportTcp ? kNodeLayer4Stream : kNodeLayer4Datagram)
+                                         : kNodeLayer4};
+    tunnel_t *owner         = tunnelCreate(NULL, 0, 0);
+    tunnel_t *relay         = tunnelCreate(NULL, 0, 0);
+    tunnel_t *converter     = tunnelCreate(&descriptor, 0, 0);
+    tunnel_t *carrier       = tunnelCreate(NULL, 0, 0);
+    require(owner && relay && converter && carrier, "transport fixture construction failed");
+    owner->fnPayloadD     = captureTransport;
+    relay->fnInitU        = initRelay;
+    converter->fnInitU    = initConverter;
+    converter->fnPayloadU = convertUpload;
+    converter->fnPayloadD = convertReply;
+    carrier->fnInitU      = initCarrier;
+    carrier->fnPayloadU   = captureTransport;
+    tunnelBindUp(owner, relay);
+    tunnelBind(relay, converter);
+    tunnelBind(converter, carrier);
+    tunnel_t       *nodes[] = {carrier, relay, owner, converter};
+    tunnel_chain_t *chain   = twfChainCreate(nodes, ARRAY_SIZE(nodes), false);
+    line_t         *line    = twfObservedLine(owner);
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), offer);
+    tunnelNextUpstreamInit(owner, line);
+    require(tunnelIsTransparentForLine(relay, line), "relay failed to retire its protocol");
+    tunnelNextUpstreamPayload(owner, line, sbufCreate(0));
+    if (delayed)
+        require(! transport_probe.uploads && lineInputCost(line, true).charge > 0,
+                "pending input failed to retain and charge an empty delivery");
+    sbuf_t *body = sbufCreate(3);
+    sbufAppendBytesInPlace(body, "abc", 3);
+    tunnelNextUpstreamPayload(owner, line, body);
+    tunnelPrevDownstreamPayload(carrier, line, sbufCreate(0));
+    require(transport_probe.arrivals == 2 && transport_probe.uploads == 2 && transport_probe.replies == 1,
+            "transport selection lost or repeated a delivery");
+    tunnelCloseFrom(owner, line);
+    require(! line->aborting && ! line->default_budget.used.charge, "transport teardown leaked retained input");
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
+    for (size_t i = 0; i < ARRAY_SIZE(nodes); ++i)
+        tunnelDestroy(nodes[i]);
+}
+
+enum
+{
+    kGatherChunk = 32769, // Two deliveries cannot share one 64 KiB tier.
+    kGatherBytes = (12U << 20) + 1U
+};
+
+static unsigned gathered[2];
+
+static input_result_t gatherDirection(line_t *line, input_t *input, size_t expected, bool up)
+{
+    stream_input_t *stream = inputStream(input);
+    require(stream != NULL, "declared gather lost its stream");
+    streamDiscardEmpty(stream);
+    if (streamAvailable(stream) < expected)
+        return kInputReady;
+    if (up)
+    {
+        /* Grow across hundreds of fragments. A single working copy
+         * fits alongside the original bytes and the reply reader. */
+        const size_t   held   = lineInputCost(line, true).charge;
+        const uint8_t *half   = streamPeek(stream, expected / 2);
+        require(half && half[expected / 2 - 1] == (uint8_t) ((expected / 2 - 1) / kGatherChunk),
+                "declared gather could not inspect the initial half");
+        const uint8_t *prefix = streamPeek(stream, expected);
+        require(prefix && prefix[0] == 0 && prefix[expected - 1] == (uint8_t) ((expected - 1) / kGatherChunk),
+                "declared gather could not inspect the complete fragmented prefix");
+        const size_t working = lineInputCost(line, true).charge;
+        require(working == held + expected && line->default_budget.used.charge <= line->default_budget.limits.charge,
+                "a growing gather retained more than its current prefix");
+        require(streamPeek(stream, expected) && streamAvailable(stream) == expected &&
+                    lineInputCost(line, true).charge == working,
+                "repeat inspection allocated another full prefix or changed the cursor");
+        require(streamReserveTake(stream, expected), "take reservation could not reuse the peek allowance");
+    }
+    sbuf_t *body = streamTakeBytes(stream, expected);
+    require(body && sbufGetLength(body) == expected && sbufGetHeadroom(body) >= 64 && ! inputHasItem(input),
+            "declared gather could not extract its complete padded result");
+    const uint8_t *bytes = sbufGetRawPtr(body);
+    for (size_t i = 0; i < expected; ++i)
+        require(bytes[i] == (uint8_t) (i / kGatherChunk), "fragmented gather changed byte order");
+    lineReuseBuffer(line, body);
+    ++gathered[up];
+    return kInputReady;
+}
+
+static input_result_t gatherUpload(tunnel_t *t, line_t *line, input_t *input)
+{
+    return gatherDirection(line, input, t->required_input_upstream, true);
+}
+
+static input_result_t gatherDownload(tunnel_t *t, line_t *line, input_t *input)
+{
+    return gatherDirection(line, input, t->required_input_downstream, false);
+}
+
+static sbuf_t *gatherFragment(line_t *line, size_t offset, size_t total)
+{
+    sbuf_t      *buf    = bufferpoolGetLargeBuffer(lineGetBufferPool(line));
+    const size_t amount = min(total - offset, (size_t) kGatherChunk);
+    require(sbufGetTotalCapacityNoPadding(buf) == 65536, "fixture lost the spare tier capacity");
+    memorySet(sbufAppendSpaceInPlace(buf, amount), (uint8_t) (offset / kGatherChunk), amount);
+    return buf;
+}
+
+static void exerciseDeclaredGather(void)
+{
+    testCaseSet("coexisting readers retain partial input across 64 KiB pool boundaries");
+    node_t    descriptor = {.type = (char *) "Gather", .required_padding_left = 33};
+    tunnel_t *owner      = tunnelCreate(NULL, 0, 0);
+    tunnel_t *reader     = tunnelCreate(&descriptor, 0, 0);
+    tunnel_t *sink       = tunnelCreate(NULL, 0, 0);
+    require(owner && reader && sink, "gather fixture construction failed");
+    reader->fnPayloadU                = gatherUpload;
+    reader->fnPayloadD                = gatherDownload;
+    reader->required_input_upstream   = kGatherBytes;
+    reader->required_input_downstream = kGatherChunk + 1U;
+    sink->fnInitU                     = ignoreTargetInit;
+    tunnelBind(owner, reader);
+    tunnelBind(reader, sink);
+    tunnel_t       *nodes[] = {reader, sink, owner};
+    tunnel_chain_t *chain   = twfChainCreate(nodes, ARRAY_SIZE(nodes), false);
+    line_t         *line    = twfObservedLine(owner);
+    const size_t    limit   = line->default_budget.limits.charge;
+    require(limit > kGatherBytes && chain->input_padding == 64, "missing gather or rounded headroom allowance");
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
+    tunnelNextUpstreamInit(owner, line);
+    tunnelPrevDownstreamPayload(sink, line, gatherFragment(line, 0, reader->required_input_downstream));
+    require(lineInputCost(line, false).bytes == kGatherChunk, "initial reply prefix was lost");
+    for (size_t offset = 0; offset < kGatherBytes; offset += kGatherChunk)
+    {
+        tunnelNextUpstreamPayload(owner, line, gatherFragment(line, offset, kGatherBytes));
+        require(! line->aborting && lineInputCost(line, false).bytes == kGatherChunk &&
+                    ! tunnelProducerShouldYield(line, true) && line->default_budget.limits.charge == limit,
+                "partial gather blocked progress, changed the reply or enlarged its live budget");
+    }
+    require(gathered[1] == 1 && ! gathered[0] && ! lineInputCost(line, true).charge,
+            "upload completion repeated or leaked its prefix");
+    tunnelPrevDownstreamPayload(sink, line, gatherFragment(line, kGatherChunk, reader->required_input_downstream));
+    require(gathered[0] == 1 && ! line->default_budget.used.charge, "reply gather failed to settle its charges");
+    tunnelCloseFrom(owner, line);
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
+    for (size_t i = 0; i < ARRAY_SIZE(nodes); ++i)
+        tunnelDestroy(nodes[i]);
+}
+
+static void testInputKinds(void)
+{
+    testCaseSet("capture incoming transport across pending choices and conversions");
+    const wid_t     saved_workers = GSTATE.workers_count;
+    buffer_pool_t **saved_pools   = GSTATE.shortcut_buffer_pools;
+    master_pool_t  *masters[3];
+    for (size_t i = 0; i < ARRAY_SIZE(masters); ++i)
+        masters[i] = masterpoolCreateWithCapacity(4);
+    buffer_pool_t *pool = bufferpoolCreate(masters[0], masters[1], masters[2], 4, 65536, 32768, 4096, 4096, 4096);
+    require(pool != NULL, "transport probe buffer pool construction failed");
+    GSTATE.workers_count            = 1;
+    GSTATE.shortcut_buffer_pools    = &pool;
+    test_worker_registry_t registry = {0};
+    testWorkerRegistryInstallForDispatch(&registry);
+    registry.slots[0].buffer_pool = pool;
+    testWorkerBindWID(0);
+    exerciseDeclaredGather();
+    testCaseSet("capture incoming transport across pending choices and conversions");
+    for (uint8_t choice = kAddressContextTransportTcp; choice <= kAddressContextTransportUdp; ++choice)
+    {
+        exerciseInputKinds(choice, choice, false, false);
+        exerciseInputKinds(kAddressContextTransportBoth, choice, false, false);
+        exerciseInputKinds(kAddressContextTransportBoth, choice, true, false);
+        exerciseInputKinds(kAddressContextTransportBoth, choice, false, true);
+    }
+    testWorkerUnbindWID();
+    testWorkerRegistryRestore(&registry);
+    GSTATE.workers_count         = saved_workers;
+    GSTATE.shortcut_buffer_pools = saved_pools;
+    bufferpoolDestroy(pool);
+    for (size_t i = 0; i < ARRAY_SIZE(masters); ++i)
+    {
+        masterpoolMakeEmpty(masters[i]);
+        masterpoolDestroy(masters[i]);
+    }
 }
 
 static void testPacketLineInitAndPayloadExecution(void)
@@ -1615,32 +2190,30 @@ static void testPacketLineInitAndPayloadExecution(void)
     };
 
     // The manager starts at the next node for an ordinary packet head.
-    tunnel_t t_head = {.node = &n_head, .fnInitU = absorbPacketInit, .fnPayloadU = tunnelNextUpstreamPayload};
+    tunnel_t t_head = {.node = &n_head, .fnInitU = ignoreTargetInit, .fnPayloadU = tunnelDefaultUpstreamPayload};
     tunnel_t t_mid  = {
          .node        = &n_mid,
          .lstate_size = tunnelGetCorrectAlignedLineStateSize(sizeof(test_packet_lstate_t)),
          .fnInitU     = fakePacketMiddleInitU,
          .fnPayloadU  = fakePacketMiddlePayloadU,
     };
-    tunnel_t t_tail = {.node = &n_tail, .fnInitU = absorbPacketInit, .fnPayloadU = fakePacketTailPayloadU};
+    tunnel_t t_tail = {.node = &n_tail, .fnInitU = ignoreTargetInit, .fnPayloadU = fakePacketTailPayloadU};
 
     bindTunnels(&t_head, &t_mid);
     bindTunnels(&t_mid, &t_tail);
 
+    // Reverse the storage order to exercise bootstrap by topology instead of slot number.
     tunnel_chain_t *chain = tunnelchainCreate(1);
-    tunnelchainInsert(chain, &t_head);
-    tunnelchainInsert(chain, &t_mid);
-    tunnelchainInsert(chain, &t_tail);
+    require(tunnelchainInsert(chain, &t_tail) && tunnelchainInsert(chain, &t_mid) && tunnelchainInsert(chain, &t_head),
+            "failed to index packet chain");
 
     node_layer_solver_status_t status = {0};
     require(nodeLayerSolveChain(chain, &status), "Failed to solve test packet chain");
     require(chain->contains_packet_node, "Packet chain not classified as packet chain");
 
-    uint32_t offset = 0;
-    for (uint16_t i = 0; i < chain->tunnels.len; ++i)
-        tunnelDefaultOnIndex(chain->tunnels.tuns[i], i, &offset);
-    tunnelchainFinalize(chain);
-    require(chain->packet_lines != NULL, "Finalize did not allocate packet lines for packet chain");
+    require(tunnelIsManagerPacketInitHead(chain, 2), "topological head missed in reverse array order");
+    require(! tunnelIsManagerPacketInitHead(chain, 0), "tail chosen as packet Init head");
+    require(tunnelchainFinalize(chain) && chain->packet_lines != NULL, "packet chain did not allocate packet lines");
 
     line_t *pkt_line = tunnelchainGetWorkerPacketLine(chain, 0);
     require(pkt_line != NULL, "Worker 0 packet line is NULL");
@@ -1660,25 +2233,11 @@ static void testPacketLineInitAndPayloadExecution(void)
     require(ls->magic == 0xCAFEBABE, "Init callback did not initialize line state magic");
 
     // 3. Execute Payload callback on worker packet line
-    sbuf_t dummy_buf = {0};
-    tunnelUpstreamPayload(&t_head, pkt_line, &dummy_buf);
+    tunnelUpstreamPayload(&t_head, pkt_line, sbufCreate(0));
     require(ls->payload_count == 1, "Payload callback did not run");
     testWorkerUnbindWID();
     testWorkerRegistryRestore(&registry);
     GSTATE.workers_count = saved_workers;
-
-    // 4. Assert topological head is chosen regardless of chain array order
-    tunnel_chain_t rev_chain = {0};
-    tunnelarrayInsert(&rev_chain.tunnels, &t_tail);
-    tunnelarrayInsert(&rev_chain.tunnels, &t_mid);
-    tunnelarrayInsert(&rev_chain.tunnels, &t_head);
-    t_head.chain = &rev_chain;
-    t_mid.chain  = &rev_chain;
-    t_tail.chain = &rev_chain;
-
-    require(nodeLayerSolveChain(&rev_chain, &status), "Failed to solve reverse packet chain");
-    require(tunnelIsManagerPacketInitHead(&rev_chain, 2), "Topological head was not chosen in reverse array order");
-    require(! tunnelIsManagerPacketInitHead(&rev_chain, 0), "Tail was incorrectly chosen as Init head");
 
     // The chain owns the persistent packet line, but each tunnel still owns and
     // must settle its exact line-state slot before chain teardown.
@@ -1690,47 +2249,27 @@ static void testPacketLineInitAndPayloadExecution(void)
 /* 6. Finding 3: NodeManager Seam & Cleanup Tests                            */
 /* ========================================================================= */
 
-static tunnel_t *g_layer_expansion_tunnel;
-static uint32_t  g_solved_topology_calls;
-
-static bool insertTransparentTunnelAfterSolvedLayers(tunnel_t *owner, tunnel_chain_t *chain)
+static bool describeOutputHelper(tunnel_t *owner, topology_t *graph)
 {
-    g_solved_topology_calls++;
-    require(chain->layer_solution_ready, "solved-topology callback ran before the chain was solved");
+    return topologyAfter(graph, owner, *(tunnel_t **) tunnelGetState(owner));
+}
 
-    if (g_layer_expansion_tunnel->chain == chain)
-    {
-        return false;
-    }
-
-    uint16_t owner_index = 0;
-    while (owner_index < chain->tunnels.len && chain->tunnels.tuns[owner_index] != owner)
-    {
-        owner_index++;
-    }
-    require(owner_index < chain->tunnels.len, "layer callback owner was absent from its chain");
-
-    tunnel_t *next = owner->next;
-    require(next != NULL, "layer callback owner had no next tunnel");
-
-    tunnelchainInsertAt(chain, g_layer_expansion_tunnel, (uint16_t) (owner_index + 1U));
-    require(g_layer_expansion_tunnel->chain == chain, "layer-dependent tunnel insertion failed");
-
-    owner->next                    = g_layer_expansion_tunnel;
-    g_layer_expansion_tunnel->prev = owner;
-    g_layer_expansion_tunnel->next = next;
-    next->prev                     = g_layer_expansion_tunnel;
+static bool validateOutputHelper(const tunnel_t *helper)
+{
+    require(helper->chain->layer_solution_ready && ! helper->chain->finalized,
+            "helper validation ran outside the layer validation phase");
+    ++validations;
     return true;
 }
 
-static void testSolvedTopologyExpansionIsRevalidated(unsigned helper_splice_flags, bool packet_chain)
+static void testExpandedTopology(unsigned helper_splice_flags, bool packet_chain)
 {
     node_t n_head = {
         .name                  = (char *) "head",
         .type                  = (char *) "TestHead",
         .flags                 = kNodeFlagChainHead | kNodeFlagSupportsSplice,
         .layer_group           = packet_chain ? kNodeLayer3 : kNodeLayer4,
-        .layer_group_next_node = packet_chain ? kNodeLayer3 : kNodeLayer4Datagram,
+        .layer_group_next_node = packet_chain ? kNodeLayer3 : kNodeLayer4,
         .layer_group_prev_node = kNodeLayerNone,
         .can_have_next         = true,
         .can_have_prev         = false,
@@ -1756,55 +2295,45 @@ static void testSolvedTopologyExpansionIsRevalidated(unsigned helper_splice_flag
         .can_have_prev         = true,
     };
 
-    tunnel_t t_head = {
-        .node = &n_head, .onIndex = tunnelDefaultOnIndex, .onSolvedTopology = insertTransparentTunnelAfterSolvedLayers};
-    tunnel_t t_inserted = {.node = &n_inserted, .onIndex = tunnelDefaultOnIndex};
-    tunnel_t t_tail     = {.node = &n_tail, .onIndex = tunnelDefaultOnIndex};
-    bindTunnels(&t_head, &t_tail);
+    n_head.hash_name = 1;
+    n_head.next      = n_tail.name;
+    n_head.hash_next = n_tail.hash_name = 2;
+    tunnel_t *head                      = tunnelCreate(&n_head, sizeof(tunnel_t *), 0);
+    tunnel_t *helper                    = tunnelCreate(&n_inserted, 0, 0);
+    tunnel_t  tail                      = {.node = &n_tail};
+    require(head != NULL && helper != NULL, "failed to create topology fixture");
+    *(tunnel_t **) tunnelGetState(head) = helper;
+    head->onDescribe                    = describeOutputHelper;
+    helper->onValidateTopology          = validateOutputHelper;
 
-    ww_startup_context_t startup = {0};
-    wwStartupContextBegin(&startup);
-    tunnel_chain_t *chain       = tunnelchainCreate(packet_chain ? 0 : 1);
-    tunnel_chain_t *other_chain = tunnelchainCreate(packet_chain ? 0 : 1);
-    require(chain != NULL && other_chain != NULL, "failed to create topology-expansion chains");
-    tunnelchainInsert(chain, &t_head);
-    tunnelchainInsert(other_chain, &t_tail);
-    tunnelchainCombine(chain, other_chain);
-    require(! chain->supports_splice, "mutable merged chain advertised splice support before finalization");
-
-    g_layer_expansion_tunnel = &t_inserted;
-    g_solved_topology_calls  = 0;
-    tunnel_t *t_array[2]     = {&t_head, &t_tail};
-
-    validateTunnelChains(t_array, 2);
-    const ww_startup_result_t result = wwStartupContextEnd(&startup);
-
-    require(wwStartupSucceeded(result), "valid layer-dependent topology expansion failed");
-    require(g_solved_topology_calls == 2, "solved-topology callback was not rerun against the final solved topology");
-    require(chain->tunnels.len == 3 && chain->tunnels.tuns[1] == &t_inserted,
-            "layer-dependent tunnel was not inserted in topological order");
-    require(chain->layer_solution_ready, "expanded chain did not retain its final layer solution");
+    validations             = 0;
+    tunnel_t       *roots[] = {&tail, head};
+    tunnel_chain_t *chain   = assembleOneChain(roots, ARRAY_SIZE(roots), 1);
+    require(chain->tunnels.len == 3 && head->next == helper && helper->prev == head && helper->next == &tail &&
+                tail.prev == helper,
+            "private helper was omitted from the flow path");
+    const uint16_t index = helper->chain_index;
+    require(index < chain->tunnels.len && chain->tunnels.tuns[index] == helper && index != head->chain_index &&
+                index != tail.chain_index,
+            "stateless helper did not get a distinct slot");
+    require(validations == 1, "helper validation did not run exactly once");
     const uint8_t expected_layer = packet_chain ? kLayerDomainL3 : kLayerDomainL4;
-    require(chain->resolved_prev_layer[1] == expected_layer && chain->resolved_next_layer[1] == expected_layer,
+    require(chain->resolved_prev_layer[index] == expected_layer && chain->resolved_next_layer[index] == expected_layer,
             "expanded tunnel resolved to the wrong layer");
     require(chain->contains_packet_node == packet_chain, "expanded chain has the wrong packet classification");
     require(! chain->supports_splice, "solved but unfinalized chain advertised splice support");
-
-    node_manager_config_t cfg = {.chains = vec_chains_t_init()};
+    ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    finalizeTunnelChains(&cfg, t_array, 2);
-    require(wwStartupSucceeded(wwStartupContextEnd(&startup)), "expanded chain failed to finalize");
+    require(tunnelchainFinalize(chain), "expanded chain failed to finalize");
+    require(wwStartupSucceeded(wwStartupContextEnd(&startup)), "expanded chain failed startup");
     require(
         chain->finalized && chain->supports_splice == (WW_HAVE_SPLICE && ! GSTATE.splice_disabled && ! packet_chain &&
                                                        helper_splice_flags == kNodeFlagSupportsSplice),
         "final splice support ignored runtime policy, platform support, packet classification, or the inserted helper");
-    require(t_inserted.chain_index == 1, "inserted helper was omitted from final indexing");
-    if (! packet_chain)
-    {
-        require(tunnelchainGetWorkerPacketLine(chain, 0) == NULL, "normal datagrams created a worker packet line");
-    }
-    vec_chains_t_drop(&cfg.chains);
+    require((tunnelchainGetWorkerPacketLine(chain, 0) != NULL) == packet_chain, "incorrect packet line allocation");
     tunnelchainDestroy(chain);
+    tunnelDestroy(head);
+    tunnelDestroy(helper);
 }
 
 static void testChainSpliceCapability(void)
@@ -1924,7 +2453,8 @@ static void testRouterSpliceCapability(void)
     node_t nodes[] = {nodeRouterGet(), nodeSniffRouterGet()};
     for (unsigned i = 0; i < ARRAY_SIZE(nodes); ++i)
     {
-        require(nodes[i].flags == kNodeFlagSupportsSplice, "router lost splice capability");
+        require(nodes[i].flags == (kNodeFlagSupportsSplice | kNodeFlagStreamRelay),
+                "router lost splice or stream relay capability");
         for (unsigned blocked = 0; blocked < 3; ++blocked)
         {
             node_t   default_node = {.type = (char *) "default", .flags = kNodeFlagSupportsSplice};
@@ -2039,23 +2569,26 @@ static void testReverseServerSpliceCapability(void)
     for (unsigned blocked = 0; blocked < 2; ++blocked)
     {
         tunnel_t *child = tunnelCreate(&node, 0, 0);
+        require(child != NULL, "construct ReverseServer child");
         tunnel_t *entry = pipetunnelCreate(child);
         require(entry != NULL, "construct ReverseServer pipe wrapper");
-        tunnel_t        bridge  = {.node = &bridge_node};
-        node_t          blocker = {.type = (char *) "blocker", .flags = kNodeFlagBlocksSplice};
-        tunnel_t        tail    = {.node = &blocker};
-        tunnel_chain_t *chain   = tunnelchainCreate(0);
-        require(chain != NULL, "construct ReverseServer capability chain");
-        entry->onChain(entry, chain);
-        bindTunnels(child, &bridge);
-        tunnelchainInsert(chain, &bridge);
-        require(chain->tunnels.len == 3 && entry->node == child->node, "pipe wrapper lost child metadata");
-        if (blocked)
-        {
-            bindTunnels(&bridge, &tail);
-            tunnelchainInsert(chain, &tail);
-        }
-        tunnelchainFinalize(chain);
+        tunnel_t bridge  = {.node = &bridge_node};
+        node_t   blocker = makeTail(kNodeLayer4Stream, kNodeFlagBlocksSplice);
+        tunnel_t tail    = {.node = &blocker};
+        node.name        = (char *) "reverse";
+        node.hash_name   = 2;
+        node.next = bridge_node.name = (char *) "bridge";
+        node.hash_next = bridge_node.hash_name = 4;
+        bridge_node.next                       = blocked ? blocker.name : NULL;
+        bridge_node.hash_next                  = blocked ? blocker.hash_name : 0;
+        node_t          source                 = makeStreamHead(&node);
+        tunnel_t        head                   = {.node = &source};
+        tunnel_t       *roots[]                = {&head, entry, &bridge, &tail};
+        tunnel_chain_t *chain                  = assembleOneChain(roots, blocked ? 4 : 3, 0);
+        require(chain->tunnels.len == 4 + blocked && entry->node == child->node && entry->next == child &&
+                    child->next == &bridge && entry->chain_index != child->chain_index,
+                "pipe wrapper and child did not retain both slots and the configured successor");
+        require(tunnelchainFinalize(chain), "ReverseServer chain failed to finalize");
         require(chain->supports_splice == (WW_HAVE_SPLICE && ! GSTATE.splice_disabled && ! blocked),
                 "ReverseServer expanded-chain splice gating changed");
         tunnelchainDestroy(chain);
@@ -2077,17 +2610,23 @@ static void testHalfDuplexSpliceCapability(void)
                 "HalfDuplex metadata changed");
         for (unsigned blocked = 0; blocked < 2; ++blocked)
         {
-            tunnel_t *child    = tunnelCreate(&nodes[i], 0, 0);
+            tunnel_t *child = tunnelCreate(&nodes[i], 0, 0);
+            require(child != NULL, "construct HalfDuplex child");
             tunnel_t *entry    = i == 1 ? pipetunnelCreate(child) : child;
-            node_t    neighbor = {.type  = (char *) "neighbor",
-                                  .flags = blocked ? kNodeFlagBlocksSplice : kNodeFlagSupportsSplice};
+            node_t    neighbor = makeTail(kNodeLayer4Stream, blocked ? kNodeFlagBlocksSplice : kNodeFlagSupportsSplice);
             tunnel_t *next     = tunnelCreate(&neighbor, 0, 0);
-            tunnelBind(child, next);
-            tunnel_chain_t *chain = tunnelchainCreate(0);
-            entry->onChain(entry, chain);
-            tunnelchainInsert(chain, next);
-            require(chain->tunnels.len == (i == 1 ? 3 : 2), "server wrapper missing from expanded chain");
-            tunnelchainFinalize(chain);
+            require(entry != NULL && next != NULL, "construct HalfDuplex path");
+            nodes[i].name           = (char *) "half";
+            nodes[i].hash_name      = 2;
+            nodes[i].next           = neighbor.name;
+            nodes[i].hash_next      = neighbor.hash_name;
+            node_t          source  = makeStreamHead(&nodes[i]);
+            tunnel_t        head    = {.node = &source};
+            tunnel_t       *roots[] = {next, entry, &head};
+            tunnel_chain_t *chain   = assembleOneChain(roots, ARRAY_SIZE(roots), 0);
+            require(child->next == next, "HalfDuplex successor did not follow the child");
+            require(chain->tunnels.len == (i == 1 ? 4 : 3), "server wrapper missing from expanded chain");
+            require(tunnelchainFinalize(chain), "HalfDuplex chain failed to finalize");
             require(chain->supports_splice == (WW_HAVE_SPLICE && ! GSTATE.splice_disabled && ! blocked),
                     "HalfDuplex expanded chain ignored splice gates");
             tunnelchainDestroy(chain);
@@ -2189,18 +2728,18 @@ static void testUdpSpliceCapabilities(void)
     node_t *combined_connector   = &nodes[3];
     combined_listener->name      = combined_listener->type;
     combined_listener->hash_name = combined_listener->hash_type;
+    combined_listener->next      = combined_connector->type;
+    combined_listener->hash_next = combined_connector->hash_type;
     node_t children[4];
-    require(nodeConfigureChild(
-                &children[0], nodeTcpListenerGet(), combined_listener, ".tcp", kNodeChildLinkOwnerSelf, settings) &&
-                nodeConfigureChild(
-                    &children[1], nodeUdpListenerGet(), combined_listener, ".udp", kNodeChildLinkOwnerSelf, NULL) &&
-                nodeConfigureChild(
-                    &children[2], nodeTcpConnectorGet(), combined_connector, ".tcp", kNodeChildLinkNone, NULL) &&
-                nodeConfigureChild(
-                    &children[3], nodeUdpConnectorGet(), combined_connector, ".udp", kNodeChildLinkNone, NULL),
+    require(nodeConfigureChild(&children[0], nodeTcpListenerGet(), combined_listener, ".tcp", settings) &&
+                nodeConfigureChild(&children[1], nodeUdpListenerGet(), combined_listener, ".udp", NULL) &&
+                nodeConfigureChild(&children[2], nodeTcpConnectorGet(), combined_connector, ".tcp", NULL) &&
+                nodeConfigureChild(&children[3], nodeUdpConnectorGet(), combined_connector, ".udp", NULL),
             "combined wrapper child configuration");
-    require(children[0].next != NULL && children[0].node_settings_json == settings,
-            "child configuration did not set a private link and borrow settings");
+    require(children[0].node_settings_json == settings, "child configuration did not borrow settings");
+    for (size_t i = 0; i < ARRAY_SIZE(children); ++i)
+        require(children[i].next == NULL && children[i].hash_next == 0,
+                "private descriptor inherited a configured link");
     for (unsigned blocked = 0; blocked < 2; ++blocked)
         for (unsigned packet = 0; packet < 2; ++packet)
         {
@@ -2269,26 +2808,20 @@ static void testNodeManagerPreFinalizationChainCleanup(void)
         .can_have_prev         = true,
     };
 
-    tunnel_t t_head = {.node = &n_head};
-    tunnel_t t_tail = {.node = &n_tail};
-    bindTunnels(&t_head, &t_tail);
-
-    tunnel_t *t_array[2] = {&t_head, &t_tail};
-
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-
-    tunnel_chain_t chain = {0};
-    tunnelarrayInsert(&chain.tunnels, &t_head);
-    tunnelarrayInsert(&chain.tunnels, &t_tail);
-    t_head.chain = &chain;
-    t_tail.chain = &chain;
-
-    validateTunnelChains(t_array, 2);
-
-    const ww_startup_result_t result = wwStartupContextEnd(&startup);
-    require(result.exit_code == 1, "Validation failure was not recorded in startup context");
-    require(! chain.layer_solution_ready, "Failed chain has layer_solution_ready = true");
+    node_manager_config_t *cfg  = createNodeManagerConfig(NULL);
+    tunnel_t              *head = configuredTunnel(cfg, n_head, 0, 0);
+    tunnel_t              *tail = configuredTunnel(cfg, n_tail, 0, 0);
+    configuredNext(head, tail);
+    freezeNodeMap(cfg);
+    tunnel_t *roots[] = {tail, head};
+    require(! buildTunnelChains(cfg, roots, ARRAY_SIZE(roots)), "invalid layers passed startup");
+    require(wwStartupContextEnd(&startup).exit_code == 1, "layer failure was not recorded in startup context");
+    require(vec_chains_t_size(&cfg->chains) == 0, "manager published an invalid chain");
+    requireDetached(head);
+    requireDetached(tail);
+    nodemanagerDestroyConfig(cfg);
 }
 
 int main(void)
@@ -2296,20 +2829,27 @@ int main(void)
     testCaseSet("node_layer_validation_test");
     testValidL4Chain();
     testConfiguredL4Links();
+    testAlternateSourceSide(kNodeLayer3, true);
+    testAlternateSourceSide(kNodeLayer3, false);
+    testAlternateSourceSide(kNodeLayer4Datagram, true);
+    testAlternateSourceSide(kNodeLayer4Datagram, false);
     testInputHintMetadata();
     testValidTransparentMiddleChainL4();
     testValidTransparentMiddleChainL3();
     testValidMultiHopTransparent();
     testFullChainSolvingAndIndexing(false);
     testFullChainSolvingAndIndexing(true);
-    testInvalidDispatchIndex();
+    testTopologyValidationRefusal();
+    testRetryRegistrations();
+    testConflictingPredecessors();
+    testUnfixedLayerRelations();
     testValidOppositeLayerChainL3toL4();
     testValidOppositeLayerChainL4toL3();
     testValidBridgeSameLayerL3();
     testValidBridgeSameLayerL4();
     testRejectBridgeMixedLayerL3L4();
     testRejectBridgeMixedLayerAcrossTransparent();
-    testBridgeRelationsSurviveChainCombine();
+    testBridgeRelationsAcrossPaths();
     testValidLoggerTunnelL3toL3();
     testValidLoggerTunnelL4toL4();
     testRejectLoggerTunnelL3toL4();
@@ -2320,16 +2860,17 @@ int main(void)
     testRejectOppositeMissingSide();
     testMalformedMetadataMatrix();
     testPacketLineInitAndPayloadExecution();
+    testInputKinds();
     const bool saved_splice_disabled = GSTATE.splice_disabled;
     for (unsigned int disabled = 0; disabled < 2; ++disabled)
     {
         GSTATE.splice_disabled = disabled != 0;
-        testSolvedTopologyExpansionIsRevalidated(kNodeFlagNone, false);
-        testSolvedTopologyExpansionIsRevalidated(kNodeFlagSupportsSplice, false);
-        testSolvedTopologyExpansionIsRevalidated(kNodeFlagBlocksSplice, false);
-        testSolvedTopologyExpansionIsRevalidated(kNodeFlagSupportsSplice | kNodeFlagBlocksSplice, false);
-        testSolvedTopologyExpansionIsRevalidated(kNodeFlagNone, true);
-        testSolvedTopologyExpansionIsRevalidated(kNodeFlagSupportsSplice, true);
+        testExpandedTopology(kNodeFlagNone, false);
+        testExpandedTopology(kNodeFlagSupportsSplice, false);
+        testExpandedTopology(kNodeFlagBlocksSplice, false);
+        testExpandedTopology(kNodeFlagSupportsSplice | kNodeFlagBlocksSplice, false);
+        testExpandedTopology(kNodeFlagNone, true);
+        testExpandedTopology(kNodeFlagSupportsSplice, true);
         testChainSpliceCapability();
 #ifdef WW_TEST_FRAMED_SPLICE_NODES
         testFramedSpliceCapability();

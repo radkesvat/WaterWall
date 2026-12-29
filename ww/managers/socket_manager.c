@@ -2687,16 +2687,21 @@ static void releaseUdpWrite(udp_write_t *item)
     threadsafegenericpoolReuseItem(socketmanager_gstate->udp_pools[item->wid], item);
 }
 
+static void notifyUdpSender(void *context)
+{
+    const udp_write_t *item = context;
+    item->receipt.sent(item->receipt.owner, item->receipt.line, item->sent_ms);
+}
+
 static void runUdpWriteReceipt(void *worker_ptr, void *arg1, void *arg2, void *arg3)
 {
     discard worker_ptr;
     discard arg2;
     discard arg3;
     udp_write_t              *item    = arg1;
-    const udp_write_receipt_t receipt = item->receipt;
     assert(currentThreadOwnsWorker(item->wid));
-    if (! udpsockIsRetired(item->sock) && tunnelDispatchAdmitCallback(receipt.line, receipt.owner))
-        receipt.sent(receipt.owner, receipt.line, item->sent_ms);
+    if (! udpsockIsRetired(item->sock))
+        discard tunnelRunRoot(item->receipt.owner, item->receipt.line, notifyUdpSender, item);
     releaseUdpWrite(item);
 }
 

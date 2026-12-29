@@ -12,6 +12,7 @@
  */
 
 #include "WireGuardClient/structure.h"
+#include "tunnel_flow_advanced.h"
 
 #include "../support/c/fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
@@ -124,10 +125,12 @@ static void pumpWorker(bench_env_t *env, wid_t wid)
     testWorkerBindWID(previous);
 }
 
-static void prevSinkPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t prevSinkPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void carrierSinkInit(tunnel_t *t, line_t *line)
@@ -142,11 +145,13 @@ static void carrierSinkFinish(tunnel_t *t, line_t *line)
     discard line;
 }
 
-static void carrierSinkPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t carrierSinkPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     discard t;
     discard line;
     wireguardCommonReceive(&g_bench->remote, packet, &g_bench->carrier_src, 51820);
+    return kInputReady;
 }
 
 static bool remoteOutput(void *context, sbuf_t *packet, wireguard_peer_t *peer, const ip_addr_t *ip, uint16_t port)
@@ -490,15 +495,10 @@ static void benchSetup(bench_env_t *env)
     tunnel_t *path[] = {env->prev_sink, env->client, env->carrier_sink};
     env->chain       = tunnelchainCreate(kBenchWorkers);
     for (uint16_t i = 0; i < ARRAY_SIZE(path); ++i)
-        tunnelchainInsert(env->chain, path[i]);
-    benchRequire(! startupFailurePending(), "benchmark chain insertion failed");
+        benchRequire(tunnelchainInsert(env->chain, path[i]), "benchmark chain insertion failed");
     node_layer_solver_status_t status;
     benchRequire(nodeLayerSolveChain(env->chain, &status), status.message);
-    uint32_t offset = 0;
-    for (uint16_t i = 0; i < ARRAY_SIZE(path); ++i)
-        path[i]->onIndex(path[i], i, &offset);
-    tunnelchainFinalize(env->chain);
-    benchRequire(env->chain->finalized, "benchmark chain finalization failed");
+    benchRequire(tunnelchainFinalize(env->chain), "benchmark chain finalization failed");
     env->pad_left = bufferpoolGetLargeBufferPadding(env->pools[0]);
 
     benchRequire(ipaddr_aton("192.0.2.1", &env->carrier_src), "invalid carrier IP");
@@ -753,7 +753,7 @@ static void runPauseBurstWorkload(bench_env_t *env, const char *name, uint32_t c
         resetCapture(&env->capture, 0, batch_packets, packet_len, true);
 
         testWorkerBindWID(0);
-        tunnelPrevDownstreamPause(env->carrier_sink, env->state->carrier);
+        tunnelHoldPressure(env->carrier_sink, env->state->carrier, true);
         const uint64_t pause_ns = benchNowNs();
 
         uint32_t disp_drops_in_cycle = 0;
@@ -793,7 +793,7 @@ static void runPauseBurstWorkload(bench_env_t *env, const char *name, uint32_t c
         }
 
         const uint64_t resume_ns = benchNowNs();
-        tunnelPrevDownstreamResume(env->carrier_sink, env->state->carrier);
+        tunnelReleaseUpstreamInput(env->carrier_sink, env->state->carrier);
         pumpWorker(env, 0);
 
         const uint64_t deadline_ns = resume_ns + (uint64_t) kBenchDrainTimeoutMs * UINT64_C(1000000);

@@ -1,8 +1,8 @@
 /*
  * Covers: udpconnector layer metadata; the explicit inputs, callbacks and expected results below define
  * this suite.
- * Cases: testDirectPacketGeneratorPlacementIsRejected, testPacketsToStreamPlacementIsAccepted
- * CTest: waterwall.udpconnector_layer_metadata_unit
+ * Cases: testDirectPacketGeneratorPlacementIsRejected, testPacketsToStreamPlacementIsAccepted,
+ * testCarrierInputRequirements CTest: waterwall.udpconnector_layer_metadata_unit
  */
 /*
  * Regression coverage for UdpConnector's public layer metadata.
@@ -101,11 +101,30 @@ static void testPacketsToStreamPlacementIsAccepted(void)
     releaseNodeTypes(&sender, &bridge, &connector);
 }
 
+static void testCarrierInputRequirements(void)
+{
+    const char *settings[] = {"{}", "{\"protocol\":\"tcp\"}", "{\"protocol\":\"udp\"}"};
+    for (size_t i = 0; i < ARRAY_SIZE(settings); ++i)
+    {
+        node_t bridge             = nodePacketsToStreamGet();
+        bridge.node_settings_json = cJSON_Parse(settings[i]);
+        require(bridge.node_settings_json, "could not prepare carrier protocol settings");
+        tunnel_t *reader = bridge.createHandle(&bridge);
+        require(reader && reader->separate_input_lines && ! reader->required_input_upstream &&
+                    reader->required_input_downstream == (i == 2 ? 0U : kMaxAllowedPacketLength),
+                "PacketsToStream must declare one IPv4 frame only on a TCP-capable carrier");
+        reader->onDestroy(reader, wwLifecycleStartupRollback());
+        cJSON_Delete(bridge.node_settings_json);
+        memoryFree(bridge.type);
+    }
+}
+
 int main(void)
 {
     testCaseSet("udpconnector_layer_metadata_test");
     testDirectPacketGeneratorPlacementIsRejected();
     testPacketsToStreamPlacementIsAccepted();
+    testCarrierInputRequirements();
 
     printf("UDP CONNECTOR LAYER METADATA TESTS PASSED\n");
     return 0;

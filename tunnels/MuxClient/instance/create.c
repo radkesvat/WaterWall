@@ -51,17 +51,16 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onRetryUpstream    = muxReactiveDrain;
+    t->required_input_downstream = kMuxMaxDataFrameLength;
+    t->onProtocolProgress = muxProtocolProgress;
     t->onLineCleanup = muxclientCleanup;
     t->fnInitU    = &muxclientTunnelUpstreamInit;
     t->fnFinishU  = &muxclientTunnelUpstreamFinish;
-    t->fnPayloadU = &muxclientTunnelUpstreamPayload;
-    t->fnPauseU   = &muxclientTunnelUpstreamPause;
-    t->fnResumeU  = &muxclientTunnelUpstreamResume;
+    t->fnPayloadU    = &muxclientTunnelUpstreamPayload;
     t->fnEstD     = &muxclientTunnelDownstreamEst;
     t->fnFinishD  = &muxclientTunnelDownstreamFinish;
-    t->fnPayloadD = &muxclientTunnelDownstreamPayload;
-    t->fnPauseD   = &muxclientTunnelDownstreamPause;
-    t->fnResumeD  = &muxclientTunnelDownstreamResume;
+    t->fnPayloadD    = &muxclientTunnelDownstreamPayload;
 
     t->onWorkerQuiesce = &muxclientTunnelOnWorkerQuiesce;
     t->onWorkerStop = &muxclientTunnelOnWorkerStop;
@@ -92,8 +91,6 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
     ts->ping_interval_ms = (uint32_t) ping_interval;
     ts->pong_timeout_ms  = (uint32_t) pong_timeout;
 
-    if (ts->flow_control == kMuxReactive)
-        t->payloadAdmissionU = &muxReactiveAdmission;
     getBoolFromJsonObjectOrDefault(&ts->log_main_line_stats, settings, "log-main-line-stats", false);
     if (ts->flow_control == kMuxCredit)
     {
@@ -229,5 +226,6 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
          boolToYesNo(ts->keepalive),
          boolToYesNo(ts->log_main_line_stats),
          (unsigned long long) ts->memory_budget.limit);
+    t->separate_input_lines = true;
     return t;
 }

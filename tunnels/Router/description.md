@@ -708,15 +708,16 @@ first payload -> buffer/sniff -> ordered rules -> branch Init -> replay
 
 Input submitted during branch `Init` or replay waits in this line's queue
 until Router finishes submitting the initial batch.
-The first complete delivery can exceed the sniff window.
+The first complete delivery can exceed the sniff window. The line's shared input budget
+covers an incomplete stream prefix and any gathering. Replay sends
+up to 1 MiB at a time.
 
 When the incoming
 offer allows UDP, Router keeps each delivery, including empty ones, in a FIFO
 and inspects the first entry directly. Only a decision spanning multiple
 deliveries needs a separate inspection copy. The FIFO admits at most 2 MiB of
-payload, 4 MiB of retained charge including route snapshots, and 1,024 deliveries
-during classification. Each queued datagram retains its own source,
-destination, peer port and listener port. Overflow closes the line through
+payload, 4 MiB of buffer charge and 1,024 deliveries during classification.
+Queued and later datagrams follow the same branch. Overflow closes the line through
 its initialized directions. Replay submits the original deliveries in order
 even when the selected branch uses TCP or changes its destination in `Init`.
 A reverse `Finish` waits until Router finishes submitting the batch. The dispatcher
@@ -729,27 +730,21 @@ relay. A different target keeps the routing decision active until close.
 The dispatcher propagates `Finish` only along the selected path.
 Destination metadata published by sniffing remains on the line.
 
-Before selection, Router remembers an upstream `Pause` until `Resume` clears it.
-It delivers any outstanding `Pause` after branch `Init` and before replay.
-A signal submitted during `Init` follows the original payloads. Relay
-every signal in order, including repeats. Replay proceeds
-without waiting for `Resume`. Downstream signals continue toward the previous node.
+Only the selected branch inherits current pressure when its `Init` begins.
+A hold released before selection has no effect. Already admitted input replays in order.
 
 With DNS resolution enabled, an internal `DomainResolver` runs before step 1
 and hands the line to Router only after the destination is usable — see
 [Resolving domains before routing](#resolving-domains-before-routing).
 
-Consequences worth knowing:
-
-- **A `target` is a real branch, not a fire-and-forget address.** Each target
-  node is **folded into the same chain** during `onChain` (exactly like
-  [`SniffRouter`](../SniffRouter/description.md) routes), so it gets a per-line
-  state slot and its **downstream** traffic flows back **through** the `Router`
-  to the previous node. Being in the same chain does not make an arbitrary node
-  inside another configured branch a valid target. Router can reuse its default
-  branch and explicitly bound rule targets, including their private helpers.
-- **`next` is the default route, not "rule 0".** It is a normal upstream
-  continuation used when no rule matches (or when no rules are configured).
+- **Each `target` names a branch.** At startup the topology builder puts
+  every branch in Router's chain and reserves a state slot for each tunnel.
+  If the target has private helpers before it, routing starts at the first
+  one. Replies follow the selected branch back through Router. Several
+  rules may name the same branch or the default. WaterWall rejects targets
+  inside another branch.
+- **`next` is the default route.** Router uses it when no rule matches or
+  when no rules are configured.
 - **The decision is made once per connection.** Later payloads are forwarded to
   the selected branch without being reclassified.
 - **Payload-dependent routing needs client bytes first.** Put a conclusive
@@ -999,7 +994,7 @@ Source-backed metadata:
 
 | Property | Value |
 | --- | --- |
-| node flags | `kNodeFlagSupportsSplice` |
+| node flags | `kNodeFlagSupportsSplice` &#124; `kNodeFlagStreamRelay` |
 | `can_have_prev` | `true` |
 | `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer4` |

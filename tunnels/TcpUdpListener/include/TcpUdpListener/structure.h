@@ -22,15 +22,12 @@ enum
 
 WW_EXPORT void         tcpudplistenerTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *tcpudplistenerTunnelCreate(node_t *node);
-WW_EXPORT api_result_t tcpudplistenerTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void tcpudplistenerTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool tcpudplistenerTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void tcpudplistenerTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void tcpudplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void tcpudplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void tcpudplistenerTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void tcpudplistenerTunnelDownstreamResume(tunnel_t *t, line_t *l);
+input_result_t tcpudplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void      tcpudplistenerValidateSource(line_t *l);
 void      tcpudplistenerTunnelstateDestroy(tcpudplistener_tstate_t *ts);

@@ -9,7 +9,6 @@ static line_t *createCreditParent(muxserver_admission_fixture_t *fixture, uint32
 {
     muxserver_tstate_t *ts                = tunnelGetState(fixture->mux);
     ts->flow_control                      = kMuxCredit;
-    fixture->mux->payloadAdmissionD       = NULL;
     ts->limits.max_children               = slots;
     ts->max_live_children                 = slots;
     ts->memory_fallback_max_live_children = slots;
@@ -139,6 +138,7 @@ static void caseCreditRejectionAndReuse(void)
     twfRequire(f.trace.next_init == 1 && f.trace.next_payload == 0, "rejected Open reached the service");
     twfRequire(state->children_count == 0 && muxCreditCount(state->parent_state->credit) == 1,
                "rejected session lost its terminal record or retained a line");
+    requirePendingCloses(state, 0);
     sendFrame(&f, parent, 1, kMuxFlagClose, 0);
     twfRequire(f.trace.capture_len >= 2U * kMuxFrameLength, "missing DONE after rejection");
     requireCreditFrame(&f, f.trace.capture_len - kMuxFrameLength, 1, kMuxFlagDone, 0);
@@ -184,7 +184,7 @@ static void caseCreditReplyAndFinishInInit(void)
     muxClockUs                   = __real_getHRTimeUs();
     line_t             *parent = createCreditParent(&f, 1);
     muxserver_lstate_t *state  = lineGetState(parent, f.mux);
-    tunnelNextUpstreamPause(f.prev, parent);
+    tunnelHoldPressure(f.prev, parent, false);
     f.next->fnInitU = replyAndFinishInInit;
     sendFrame(&f, parent, 22, kMuxFlagOpen, 0);
     twfRequire(closedDuringCreditInit != NULL && f.trace.capture_len == 0 && f.trace.next_finish == 0 &&
@@ -194,7 +194,7 @@ static void caseCreditReplyAndFinishInInit(void)
     closedDuringCreditInit = NULL;
     // The session has already taken over. Its own deadline still permits Data.
     muxClockUs += GSTATE.line_close_timeout_ms * 1000U;
-    tunnelNextUpstreamResume(f.prev, parent);
+    tunnelReleaseInput(f.prev, parent, false);
     discard wloopProcessEvents(f.env.loop, 2);
     requireCreditFrame(&f, 0, 22, kMuxFlagData, 1);
     twfRequire(f.capture[kMuxFrameLength] == 0x5a, "staged Init reply was corrupted");
@@ -208,17 +208,19 @@ static void caseCreditReplyAndFinishInInit(void)
     muxClockUs = 0;
 }
 
-static void finishBehindCreditResume(tunnel_t *next, line_t *child)
+static input_result_t finishBehindCreditResume(tunnel_t *next, line_t *child, input_t *input)
 {
+    sbuf_t *marker = inputTake(input);
+    lineReuseBuffer(child, marker);
     muxserver_admission_fixture_t *f = g_server_fixture;
-    twfNextPause(next, child);
-    // Queue the carrier's Resume before the service Finish. The closing
+    // Release the carrier before the service Finish. The closing
     // clock starts now, while the reply is still staged on the linked CID.
-    tunnelNextUpstreamResume(f->prev, f->parents[0]);
+    tunnelReleaseInput(f->prev, f->parents[0], false);
     tunnelCloseFrom(next, child);
     muxAdvanceToDeadline(child);
     if (! f->close_case)
         muxClockUs -= 1000;
+    return kInputReady;
 }
 
 static void caseCreditWriterDeadline(bool expired)
@@ -236,13 +238,17 @@ static void caseCreditWriterDeadline(bool expired)
     twfRequire(writer && muxFindChildByConnectionId(state, 2), "missing writer or sibling");
     line_t *service = writer->l;
     lineRef(service);
-    tunnelNextUpstreamPause(f.prev, parent);
+    tunnelHoldPressure(f.prev, parent, false);
     f.close_case     = expired;
-    f.next->fnPauseU = finishBehindCreditResume;
     sbuf_t *reply    = bufferpoolGetSmallBuffer(f.env.pool);
     sbufAppendBytesInPlace(reply, "A", 1);
     tunnelPrevDownstreamPayload(f.next, service, reply);
-    f.next->fnPauseU = twfNextPause;
+    twfRequire(tunnelConsumerPaused(f.next, service, false), "writer did not observe the carrier stall");
+    f.next->fnPayloadU = finishBehindCreditResume;
+    sbuf_t *marker     = bufferpoolGetSmallBuffer(f.env.pool);
+    sbufAppendBytesInPlace(marker, "close", 5);
+    tunnelUpstreamPayload(f.next, service, marker);
+    f.next->fnPayloadU = twfNextPayload;
     muxTestSettle();
     twfRequire(! lineIsAlive(service) && service->aborting == expired && ! f.trace.next_finish,
                "service deadline gave the wrong close outcome");
@@ -272,11 +278,13 @@ enum
     kFirstRequestBytes = 8193
 };
 
-static void checkDetachedFirstRequest(tunnel_t *next, line_t *child, sbuf_t *buf)
+static input_result_t checkDetachedFirstRequest(tunnel_t *next, line_t *child, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (twfTrace(next)->next_payload == 0)
         twfRequire(sbufGetLength(buf) == kFirstRequestBytes, "detachment changed the first DATA boundary");
-    twfNextPayload(next, child, buf);
+    twfRecordNextPayload(next, child, buf);
+    return kInputReady;
 }
 
 static void caseCreditDetachedFirstRequest(void)
@@ -292,7 +300,7 @@ static void caseCreditDetachedFirstRequest(void)
     twfRequire(child != NULL, "server did not open the first request");
     line_t *line = child->l;
     lineRef(line);
-    tunnelPrevDownstreamPause(f.next, line);
+    tunnelHoldPressure(f.next, line, true);
     f.next->fnPayloadU = checkDetachedFirstRequest;
 
     sbuf_t *head = bufferpoolGetLargeBuffer(f.env.pool);
@@ -310,7 +318,7 @@ static void caseCreditDetachedFirstRequest(void)
     twfRequire(lineIsAlive(line) && child->detached_registered && f.trace.next_payload == 0,
                "parent loss discarded or prematurely flushed queued input");
     f.trace.capture_len = 0;
-    tunnelPrevDownstreamResume(f.next, line);
+    tunnelReleaseInput(f.next, line, true);
     muxTestSettle();
     twfRequire(! lineIsAlive(line) && f.trace.next_finish == 1, "detached service survived the drain");
     twfRequireOwnedLineReclaimed(line, "detached Credit Mux service");
@@ -322,20 +330,23 @@ static void caseCreditDetachedFirstRequest(void)
     fixtureTeardown(&f);
 }
 
-static void checkCreditSiblingRequest(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t checkCreditSiblingRequest(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t                   *buf   = inputTake(input);
     const muxserver_lstate_t *child = lineGetState(line, g_server_fixture->mux);
     twfRequire(child->connection_id == 12 && sbufGetLength(buf) == 3 &&
                    memoryCompare(sbufGetRawPtr(buf), "ok!", 3) == 0,
                "discarded first-frame bytes reached a service or corrupted the sibling request");
     ++twfTrace(next)->next_payload;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
-static void expireDuringFirstRequest(tunnel_t *next, line_t *child)
+static input_result_t expireDuringFirstRequest(tunnel_t *next, line_t *child, input_t *input)
 {
+    sbuf_t *marker = inputTake(input);
+    lineReuseBuffer(child, marker);
     muxserver_admission_fixture_t *f = g_server_fixture;
-    twfNextPause(next, child);
     // The carrier sees one more byte when its child has already expired.
     // Removing the held prefix changes how much of this frame remains.
     sbuf_t *part = bufferpoolGetSmallBuffer(f->env.pool);
@@ -343,6 +354,7 @@ static void expireDuringFirstRequest(tunnel_t *next, line_t *child)
     tunnelNextUpstreamPayload(f->prev, f->parents[0], part);
     tunnelCloseFrom(next, child);
     muxAdvanceToDeadline(child);
+    return kInputReady;
 }
 
 static void caseCreditFinishDuringFirstRequest(bool expire)
@@ -371,9 +383,11 @@ static void caseCreditFinishDuringFirstRequest(bool expire)
     if (expire)
     {
         GSTATE.line_close_timeout_ms = 25;
-        f.next->fnPauseU             = expireDuringFirstRequest;
-        tunnelUpstreamPause(f.next, line);
-        f.next->fnPauseU = twfNextPause;
+        f.next->fnPayloadU           = expireDuringFirstRequest;
+        sbuf_t *marker               = bufferpoolGetSmallBuffer(f.env.pool);
+        sbufAppendBytesInPlace(marker, "expire", 6);
+        tunnelUpstreamPayload(f.next, line, marker);
+        f.next->fnPayloadU = checkCreditSiblingRequest;
         twfRequire(line->aborting, "late input did not retire the expired service");
     }
     else
@@ -382,7 +396,7 @@ static void caseCreditFinishDuringFirstRequest(bool expire)
     discard wloopProcessEvents(f.env.loop, 0);
     twfRequire(muxCreditCount(state->parent_state->credit) == 2 && state->children_count == 1,
                "service detachment removed the wire record for the unfinished frame");
-    if (splicestreamBodyBytes(state->parent_state->read_stream))
+    if (tunnelInputBytes(f.mux, parent, true))
     {
         for (size_t i = 0; i + kMuxFrameLength <= f.trace.capture_len; i += kMuxFrameLength)
             twfRequire(f.capture[i + 3] != kMuxFlagRelease, "published credit for bytes still in the decoder");
@@ -404,10 +418,12 @@ static void caseCreditFinishDuringFirstRequest(bool expire)
     muxClockUs = 0;
 }
 
-static void pauseInCreditHandoff(tunnel_t *next, line_t *child, sbuf_t *buf)
+static input_result_t pauseInCreditHandoff(tunnel_t *next, line_t *child, input_t *input)
 {
-    twfNextPayload(next, child, buf);
-    tunnelPrevDownstreamPause(next, child);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(next, child, buf);
+    tunnelHoldPressure(next, child, true);
+    return kInputReady;
 }
 
 static void caseCreditPeerCloseAfterBlockedHandoff(void)
@@ -428,7 +444,7 @@ static void caseCreditPeerCloseAfterBlockedHandoff(void)
     sendFrame(&f, parent, 17, kMuxFlagClose, 0);
     twfRequire(lineIsAlive(line) && f.trace.next_finish == 0 && f.trace.next_payload == 1,
                "peer Close overtook a blocked service write");
-    tunnelPrevDownstreamResume(f.next, line);
+    tunnelReleaseInput(f.next, line, true);
     muxTestSettle();
     twfRequire(! lineIsAlive(line) && f.trace.next_finish == 1, "destination Resume stranded a peer Close");
     twfRequireOwnedLineReclaimed(line, "Credit Mux peer Close after Resume");
@@ -452,8 +468,8 @@ static void caseCreditWorkerStopsBeforeParent(void)
     twfRequire(child != NULL, "server failed to open the worker-stop test child");
     line_t *line = child->l;
     lineRef(line);
-    tunnelNextUpstreamPause(f.prev, parent);
-    tunnelPrevDownstreamPause(f.next, line);
+    tunnelHoldPressure(f.prev, parent, false);
+    tunnelHoldPressure(f.next, line, true);
     sendFrame(&f, parent, 3, kMuxFlagData, 0xee);
     twfRequire(child->child_has_payload_activity && bufferqueueGetLength(&child->packed) == 1,
                "blocked DATA lost idle activity or receive ownership");
@@ -462,8 +478,7 @@ static void caseCreditWorkerStopsBeforeParent(void)
     sbufWriteUI8(reply, 0xff);
     tunnelPrevDownstreamPayload(f.next, line, reply);
 
-    muxserverTunnelOnWorkerQuiesce(f.mux, 0, wwLifecycleProcessShutdown());
-    muxserverTunnelOnWorkerStop(f.mux, 0, wwLifecycleProcessShutdown());
+    muxTestStopWorker(f.mux, &f.env.worker);
     twfRequire(! lineIsAlive(line) && line->aborting && lineIsAlive(parent) && ! f.trace.next_finish &&
                    ! f.trace.prev_finish,
                "worker stop failed to settle only its owned line");
@@ -472,7 +487,7 @@ static void caseCreditWorkerStopsBeforeParent(void)
     twfRequire(state->children_count == 0 && muxCreditCount(state->parent_state->credit) == 0 &&
                    f.trace.capture_len == 0 && ts->worker_states[0].credit.timer == NULL,
                "server resumed traffic or retained a timer after worker stop");
-    tunnelCloseFrom(f.prev, parent);
-    twfRequire(ts->worker_states[0].credit.parents == NULL, "server retained a Credit Mux parent after final Finish");
+    tunnelFailLine(f.prev, parent);
+    twfRequire(ts->worker_states[0].credit.parents == NULL, "server retained a Credit Mux parent after owner drain");
     fixtureTeardown(&f);
 }

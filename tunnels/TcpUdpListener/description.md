@@ -187,8 +187,8 @@ close or message the associated TCP control line.
 - creates one internal `TcpListener`
 - creates one internal `UdpListener`
 - passes the same `settings` object to both child listeners
-- forwards Init, payload and pressure upstream from either listener
-- lets WaterWall order Finish on the selected path
+- forwards Init and payload upstream from either listener
+- lets WaterWall track pressure and order Finish on the selected path
 - returns downstream events through the child that accepted the line
 
 ### Lifecycle And Direction Rules
@@ -219,6 +219,6 @@ UDP receives remain ordinary buffers. On an eligible Linux chain, UDP sends acce
 
 Pressure before assembly retains the existing drop policy, without a UDP retry queue. An incomplete splice or failed commit after priming retires only the affected socket; its associated normal lines close through their owners. Shared-socket peers can therefore close together. No truncated remainder is retried, and unrelated sockets remain active. Ordinary sends retain their existing error policy.
 
-The flag does not bypass platform support, `misc.splice`, packet exclusion, or support from every node in the final expanded/merged chain. No end-to-end zero-copy or measured performance gain is promised.
+The flag does not bypass platform support, `misc.splice`, packet exclusion, or support from every node in the finalized chain, including all branches and private helpers. No end-to-end zero-copy or measured performance gain is promised.
 
 Both internal listener nodes retain their capability flags. The TCP branch can use its existing splice receive/send path only when the entire expanded chain is eligible; UDP receives stay ordinary. Protocol selection is unchanged.

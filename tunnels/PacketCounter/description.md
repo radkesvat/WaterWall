@@ -69,9 +69,15 @@ These are node fragments; define the referenced neighboring nodes in the surroun
 - The receiver multiplies by the selected protocol count for expected totals, reports one total row per IP, and lists each selected protocol beneath it in array order (numeric order for `ALL`).
 - Excess packets remain in received counts; loss is summed by protocol, so excess on one does not hide another's shortfall.
 
-The report is written to the file only. PacketCounter does not use packet-line `Finish` as a completion signal.
-It can be placed at the end of a packet chain, where it consumes upstream payload, or at the start of a packet chain,
-where it consumes downstream payload arriving from its next-side peer.
+Each input must contain exactly one IPv4 packet. Invalid header lengths,
+truncated packets and trailing bytes count as `unexpected-packets`.
+Each valid fragment counts separately. The counter does not verify checksums.
+
+When `report-after-ms` expires, PacketCounter writes the report to
+`output-file` and requests shutdown of the WaterWall process. Packet-line
+`Finish` does not trigger a report. If shutdown starts first, the counter
+writes the report once after the workers drain. A write failure makes
+the process exit with a nonzero status.
 
 ## Implementation details
 

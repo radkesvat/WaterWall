@@ -11,8 +11,9 @@
 #include "tricks/sniblender/trick.h"
 #include "tricks/tcpbitchange/trick.h"
 
-void ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     assert(lineIsOnCurrentWorker(l));
 
     ipmanipulator_tstate_t *state = tunnelGetState(t);
@@ -32,11 +33,11 @@ void ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                     discard portghosttrickRestore(t, l, &buf);
                     if (buf == NULL)
                     {
-                        return;
+                        return kInputReady;
                     }
                 }
                 ipmanipulatorSendDownstreamEncoded(t, l, buf);
-                return;
+                return kInputReady;
             }
         }
         discard protoswapApply(t, l, buf);
@@ -47,7 +48,7 @@ void ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         discard portghosttrickRestore(t, l, &buf);
         if (buf == NULL)
         {
-            return;
+            return kInputReady;
         }
     }
 
@@ -56,10 +57,11 @@ void ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         /* Restore the native tuple before selecting its stateful processing
          * worker. The continuation must not repeat decoding or port restore. */
         packetAffinityForward(state->downstream_affinity, l, buf);
-        return;
+        return kInputReady;
     }
 
     ipmanipulatorDownstreamPayloadAfterDecode(t, l, buf);
+    return kInputReady;
 }
 
 void ipmanipulatorDownstreamPayloadAfterDecode(tunnel_t *t, line_t *l, sbuf_t *buf)

@@ -19,7 +19,10 @@ Additional selection edges: `password-router` also selects `target-connector` th
 
 - `waterwall.trojan_local_password_router_rejects_wrong_password`
 
-The runtime must exit with status `1` and include the diagnostic `stream aborted before verification settled`.
+The runtime must exit with status `1` and include the diagnostic `received finish before full response verification`.
 
-Contract exercised: Negative case: verifies `Router` does not take a Trojan local-user route when the authenticated username matches but
-  the configured password condition is wrong.
+The authenticated Trojan username matches, but the configured password condition fails.
+The default connector dials a closed loopback port. Both testers use one
+chunk so later writes cannot race the rejection and turn the expected Finish
+into a socket error. An incorrect rule match reaches `TesterServer` and
+completes the exchange, which fails this negative test.

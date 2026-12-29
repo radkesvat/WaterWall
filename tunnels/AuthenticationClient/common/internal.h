@@ -10,6 +10,8 @@ uint64_t authenticationclientCounterDelta(uint64_t current, uint64_t baseline);
 void authenticationclientRequiredWorkFailed(tunnel_t *t, const char *operation);
 
 bool authenticationclientAdmitControlWork(tunnel_t *t);
+bool authenticationclientCanProduce(tunnel_t *t);
+bool authenticationclientWriteRequest(tunnel_t *t, line_t *line, authenticationclient_lstate_t *ls);
 
 bool authenticationclientPendingAppend(authenticationclient_tstate_t *ts, uint32_t correlation_id, uint8_t request_type,
                                        uint64_t created_at_ms);
@@ -54,6 +56,7 @@ bool authenticationclientIdDetachedLocked(authenticationclient_tstate_t *ts, uin
 bool authenticationclientSendUsageBatch(tunnel_t *t, bool catchup);
 
 void authenticationclientResumeSync(tunnel_t *t);
+void authenticationclientSyncWake(void *context);
 
 bool authenticationclientAcknowledgeUsageBatch(tunnel_t *t, const uint8_t *data, uint32_t length);
 

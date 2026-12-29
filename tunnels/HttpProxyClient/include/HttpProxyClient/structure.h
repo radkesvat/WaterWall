@@ -6,7 +6,6 @@
 enum
 {
     kHpcRequiredPaddingLeft = 10,
-    kHpcDeliveryLimit       = 2 * 1024 * 1024,
 };
 typedef enum
 {
@@ -17,11 +16,6 @@ typedef enum
 typedef struct hpc_lstate_s hpc_lstate_t;
 typedef struct
 {
-    hpc_lstate_t *timers;
-    bool          quiescing;
-} hpc_worker_t;
-typedef struct
-{
     char                *target, *path, *headers;
     char                 method[8], authorization[685];
     uint64_t             content_length;
@@ -29,31 +23,20 @@ typedef struct
     uint16_t             port;
     hpc_upload_t         upload;
     bool                 connect, dynamic_address, dynamic_port, verbose;
-    wid_t                worker_count;
-    hpc_worker_t        *workers;
     dns_policy_t         dns_policy;
-    bool                 resolve_domains;
-    enum domain_strategy domain_strategy;
-    tunnel_t            *domain_resolver_tunnel;
-    node_t               domain_resolver_node;
-    cJSON               *domain_resolver_settings;
+    node_t               domain_resolver;
 } hpc_tstate_t;
 struct hpc_lstate_s
 {
     tunnel_t                   *t;
     line_t                     *line;
-    hpc_lstate_t               *timer_prev, *timer_next;
-    wtimer_t                   *timer;
-    tunnel_startup_t            startup;
-    sbuf_t                     *request;
-    char                       *carry, *saved_header;
-    size_t                      carry_length;
+    tunnel_wake_t               timer;
+    char                       *saved_header;
+    size_t                      header_scanned;
     hps_header_t                response;
     hps_body_t                  body;
     uint64_t                    upload_remaining, progress_at, header_at, connect_at;
     unsigned                    informational;
     bool                        header_started : 1;
-    bool                        status_line_done : 1;
     bool                        accepted : 1;
-    bool                        read_paused : 1; // Saved consumer pressure while CONNECT needs its reply.
 };

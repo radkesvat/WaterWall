@@ -14,7 +14,8 @@ static inline tunnel_chain_t *twfChainCreateForWorkers(tunnel_t *const *path, ui
     static node_t endpoint = {.type = (char *) "FixtureEndpoint"};
     twfRequire(count != 0 && count <= kMaxChainLen, "invalid fixture chain length");
     twfRequire(workers != 0 && workers <= getWorkersCount(), "missing fixture workers");
-    tunnel_chain_t *chain = tunnelchainCreate(workers);
+    tunnel_chain_t *chain  = tunnelchainCreate(workers);
+    uint32_t        offset = 0;
     for (uint16_t i = 0; i < count; ++i)
     {
         tunnel_t *t = path[i];
@@ -23,16 +24,14 @@ static inline tunnel_chain_t *twfChainCreateForWorkers(tunnel_t *const *path, ui
         if (t->node == NULL)
             t->node = &endpoint;
         twfRequire(t->node->type != NULL, "fixture node needs a type");
-        tunnelchainInsert(chain, t);
-        twfRequire(t->chain == chain, "fixture chain insertion failed");
+        twfRequire(tunnelchainInsert(chain, t) && t->chain == chain && t->chain_index == i &&
+                       t->lstate_offset == offset,
+                   "fixture chain insertion or slot assignment failed");
+        offset += t->lstate_size;
     }
-    uint32_t offset = 0;
-    for (uint16_t i = 0; i < count; ++i)
-        path[i]->onIndex(path[i], i, &offset);
     twfRequire(offset == chain->sum_line_state_size, "fixture line layout does not match reservations");
     chain->contains_packet_node = packet;
-    tunnelchainFinalize(chain);
-    twfRequire(chain->finalized, "fixture chain finalization failed");
+    twfRequire(tunnelchainFinalize(chain) && chain->finalized, "fixture chain finalization failed");
     return chain;
 }
 

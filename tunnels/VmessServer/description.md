@@ -130,7 +130,7 @@ they do not impose an application throughput rate.
 | `auth-pending-max-bytes` | `67108864` | Shared pending-authentication logical input-byte budget. |
 | `auth-cache-max-bytes` | `67108864` | Credential/authentication-cache storage budget in bytes. |
 | `replay-max-entries` | `262144` | Maximum live entries in each of the node's AuthID and session replay tables. |
-| `fallback-node-name` | None | Optional branch for eligible unauthenticated traffic. |
+| `fallback-node-name` | None | Optional stream branch for eligible unauthenticated traffic. |
 | `fallback-intentional-delay-ms` | `7` | Delay before fallback replay; `0` disables the intentional delay. |
 | `fallback-intentional-delay-jitter-ms` | `1` | Additional fallback delay jitter; ignored when delay is zero. |
 | `encrypted-counter-policy` | `wrap` | `wrap` or `strict`, independently applied per encrypted direction. |
@@ -155,10 +155,11 @@ second use 180,000 session entries over that interval. Leave extra capacity
 for bursts and check both `authid_marks` and `session_marks` in `stats`.
 
 Before authentication completes, one connection retains at most 65,536 logical
-input bytes. Input and response queues each have limits of
-2 MiB logical bytes and 8 MiB retained-buffer allocation charge.
-Active popped buffers remain charged. These fixed limits complement the shared
-authentication budgets. They are not an RSS or total-process memory limit.
+input bytes. The wire line charges retained and queued input together.
+The separate response queue can outlive a service or UDP destination.
+It permits up to 2 MiB of logical data and 8 MiB of allocation charge,
+including the current response suffix. These limits complement the
+shared authentication budgets.
 
 ## Usage and troubleshooting
 
@@ -254,9 +255,11 @@ UserController exactly once.
 Packetaddr destinations share a reply queue. If the transport pauses,
 the server stops sending replies and can keep accepting them into that
 queue. At 1 MiB of data including address envelopes or 4 MiB of storage
-charge, it pauses the writer that reached the threshold. Other destinations
-wait when they next write or join. The queue reopens on a writable
-transport at or below both 512 KiB of data and 2 MiB of charge. The hard
+charge, the server pauses replies from all destinations on that carrier,
+including idle and newly joined backends. UDP sockets may drop arrivals
+during the pause. Replies already submitted to WaterWall wait in order.
+All destinations resume on a writable transport at or below both
+512 KiB of data and 2 MiB of charge. The hard
 limits remain 2 MiB of data and 8 MiB of charge per carrier.
 
 The maximum application body is 65,535 bytes plus 16 for authenticated-length
@@ -308,10 +311,9 @@ The extra line represents a lifetime boundary; it adds no socket, dial or user s
 Managed UserController sees decoded application traffic once, on the service leg.
 
 The service can start on a later worker turn. Its target and identity stay
-available while Init waits. If the receiver paused before startup, the
-server submits that Pause after Init and before the first decoded bytes.
-A service that rejects Init receives no plaintext. Later pressure changes
-follow in order. Transmission can begin without waiting for Est.
+available while Init waits. The service and wire lines share current
+pressure in each direction while linked. A service that rejects Init
+receives no plaintext. Transmission can begin without waiting for Est.
 For TCP and UDP each pass allows up to 64 records, including earlier
 pending deliveries across all destinations. The carrier keeps remaining
 input within its limits.
@@ -338,6 +340,14 @@ and `backends` retains its UDP-destination meaning.
 
 ### Fallback and replay protection
 
+Fallback carries the incoming byte stream even when the protected
+`next` handles only UDP. WaterWall checks the named target and the
+branch entry at startup. Both must accept streams, even if a private
+helper is the first hop. A direct `UdpConnector` target fails this check.
+A converter farther along the path can still carry the stream over UDP.
+In managed mode, use a separate branch so fallback traffic bypasses the
+private UserController.
+
 Raw fallback replays on the borrowed input line. It preserves the source
 identity and the established destination choice. A handoff with an unset,
 unpinned destination transport uses TCP before the fallback branch's `Init`.
@@ -347,7 +357,7 @@ credentials or unavailable authentication. The original inspected prefix and
 remaining bytes are replayed exactly and in order. No rejected identity is
 published to the fallback branch, and the internal UserController is bypassed.
 
-At zero delay, the server submits the saved bytes in one batch after branch
+At zero delay, the server submits the saved bytes in order after branch
 Init. Input queued during that handoff follows in order. The server forwards
 it on delivery unless an earlier send or local batch is still pending.
 Scheduled batches wait for branch permission and send at most 1 MiB per handoff.

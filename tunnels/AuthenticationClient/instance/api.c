@@ -299,9 +299,3 @@ bool authenticationclientRegisterApi(tunnel_t *t)
                                                        .wid                   = 0}};
     return nodeApiRegister(t, operations, sizeof(operations) / sizeof(operations[0]));
 }
-
-api_result_t authenticationclientTunnelApi(tunnel_t *instance, sbuf_t *message)
-{
-    discard instance;
-    return tunnelapiUnsupportedMessage(message);
-}

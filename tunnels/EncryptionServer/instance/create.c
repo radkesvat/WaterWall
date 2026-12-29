@@ -232,9 +232,8 @@ tunnel_t *encryptionserverTunnelCreate(node_t *node)
         node->layer_group_next_node = kNodeLayer3;
         node->required_padding_left = kEncryptionPacketNonceSize;
     }
-    tunnel_t *t = packet_mode
-                      ? packettunnelCreate(node, sizeof(encryptionserver_tstate_t), 0)
-                      : tunnelCreate(node, sizeof(encryptionserver_tstate_t), sizeof(encryptionserver_lstate_t));
+    tunnel_t *t = packet_mode ? packettunnelCreate(node, sizeof(encryptionserver_tstate_t), 0)
+                              : tunnelCreate(node, sizeof(encryptionserver_tstate_t), 0);
     if (t == NULL)
         return NULL;
     encryptionserver_tstate_t *ts = tunnelGetState(t);
@@ -251,7 +250,7 @@ tunnel_t *encryptionserverTunnelCreate(node_t *node)
     else
     {
         t->fnInitU    = &encryptionserverTunnelUpstreamInit;
-        t->onLineCleanup = encryptionserverCleanup;
+        t->required_input_upstream = ts->max_frame_payload + kEncryptionFrameOverhead;
         t->fnFinishU  = &encryptionserverTunnelUpstreamFinish;
         t->fnPayloadU    = &encryptionserverTunnelUpstreamPayload;
         t->fnPayloadD = &encryptionserverTunnelDownstreamPayload;

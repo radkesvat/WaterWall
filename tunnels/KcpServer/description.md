@@ -311,6 +311,10 @@ session preserves a carrier still needed by another.
 
 #### Backpressure behavior
 
+KCP takes each accepted write before applying its send threshold. These
+bytes can keep draining over the carrier after the application detaches.
+Writes still waiting for delivery use the application line's own budget.
+
 Local KCP pressure stops new service writes at this node. WaterWall
 queues in-flight writes until the backlog falls below the threshold.
 Acknowledgements can reopen that input even while the carrier still
@@ -320,21 +324,14 @@ KCP keeps pending replies for a paused reader. When the reader closes,
 KCP discards replies still inside the protocol so ACKs can release the last
 write. Earlier bytes queued at the TCP adapter can still drain.
 
-The server combines each session's local KCP backlog pressure with the shared
-carrier's pressure before notifying that session's next-side service stream.
-The service remains paused while either reason is active. During ordinary
-operation, carrier Pause/Resume notifications, including repeats, are relayed to
-a service only when its local KCP hold is absent. Local pressure transitions
-notify that service only while the carrier is not paused; neither reason can
-release the other's hold.
-If either hold is active when the server submits service Init, it submits
-the missing Pause next. Each service receives the shared signals in order.
-A Resume submitted during Init follows any earlier Pause.
+Each service producer stays paused while its own KCP backlog or the
+shared carrier is under pressure. The server checks
+the current state when opening a service and again before releasing it.
+One service can resume while another still has a local backlog.
 
-In the other direction, each service's latest Pause/Resume controls its own
-hold on carrier reads. Repeated Pause leaves a single hold for that service,
-and the carrier receives Resume only when every service hold is clear. On
-service Finish or peer CLOSE, the session enters closing, retires its service
+In the other direction, each paused service reader holds one share of
+the carrier read hold. Carrier reads resume when the last share clears.
+On service Finish or peer CLOSE, the session enters closing, retires its service
 and releases that service's hold so the live carrier can receive ACKs for the
 drain. A session that terminates independently also releases its hold if the
 carrier survives.
@@ -343,8 +340,7 @@ After an admitted stream payload is encoded and KCP output settles, queued and
 unacknowledged KCP segments above `kcp-send-buffer-limit` set that session's local
 hold. Falling below the threshold clears the hold, and equality preserves its
 state. ACK-only input can clear the local hold without producing another packet.
-When the setting is `0`, the threshold comes from the current KCP windows. State
-is recorded before notification, and no notification targets a finished service.
+When the setting is `0`, the threshold comes from the current KCP windows.
 
 The setting remains a soft segment-count threshold, not a hard memory or
 admission limit. Ready KCP data, acknowledgements, retransmissions and due pings

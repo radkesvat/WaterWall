@@ -22,7 +22,7 @@ Source: [vlessclient_splice_test.c](vlessclient_splice_test.c); socket fixture: 
 
 Client flow-control cases cover ordinary combined first requests, timeout
 configuration and cancellation, pre-Est input, UDP batches that finish through
-Pause and exact retention limits. Socket cases check later TCP splice traffic
+an advisory hold and exact retention limits. Socket cases check later TCP splice traffic
 after the deliberately materialized first request, timer fallback and shutdown
 while waiting. The client/server source comments give the native selections.
 

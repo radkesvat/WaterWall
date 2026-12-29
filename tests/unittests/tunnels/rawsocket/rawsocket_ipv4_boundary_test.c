@@ -12,6 +12,7 @@
 static unsigned g_echo;
 static uint32_t g_raw_write_count;
 static uint32_t g_capture_forward_count;
+static uint16_t g_ingress_id;
 static bool     g_written_checksum_requested;
 static uint16_t g_written_header_checksum;
 static uint16_t g_written_header_residual;
@@ -31,21 +32,23 @@ bool __wrap_rawdeviceWrite(raw_device_t *rdev, sbuf_t *buf)
     return false;
 }
 
-static void captureForward(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t captureForward(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(tunnelchainIsWorkerPacketLine(t->chain, line) && lineIsOnCurrentWorker(line),
                "native capture used another worker or a normal line");
-    twfRequire(line->routing_context.peer_source_port == 0, "capture inherited a previous packet route");
+    twfRequire(GET_BE16((const uint8_t *) sbufGetRawPtr(buf) + 4) == g_ingress_id,
+               "raw capture lost the IPv4 identifier");
     ++g_capture_forward_count;
-    line->routing_context.peer_source_port = 4012;
     if (g_echo != 0)
     {
         sbufSetRecalculateChecksum(buf, true);
         tunnelPrevDownstreamPayload(t, line, buf);
         g_echo = 2;
-        return;
+        return kInputReady;
     }
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static sbuf_t *makeRawLength(buffer_pool_t *pool, uint32_t length)
@@ -109,6 +112,8 @@ static void requireIngressForwarded(capture_device_t *capture, tunnel_t *t, sbuf
 {
     twfBufferLedgerReset();
     g_capture_forward_count = 0;
+    ++g_ingress_id;
+    PUT_BE16(sbufGetMutablePtr(buf) + 4, g_ingress_id);
     rawsocketOnIPPacketReceived(capture, t, buf, 0);
     twfRequireEqualU32(g_capture_forward_count, 1, message);
     twfRequireEqualU32(g_twf_buffers.total_recycled, 1, "RawSocket forwarded ingress with wrong ownership");
@@ -139,7 +144,6 @@ int main(void)
 
     capture_device_t capture        = {0};
     atomic_init(&capture.up, true);
-    line->routing_context.peer_source_port = 3107;
 
     buffer_pool_t *pool = lineGetBufferPool(line);
 
@@ -207,8 +211,8 @@ int main(void)
                "raw reply lost checksum intent or order");
     atomicStore(&capture.up, false);
     requireIngressDropped(&capture, t, pool, makeIpv4(pool, IP_HLEN), "late capture crossed stop");
-    twfRequire(lineIsAlive(line) && lineRunnableEventCount(line) == 0 && line->routing_context.peer_source_port == 3107,
-               "device replaced the live packet route");
+    twfRequire(lineIsAlive(line) && lineRunnableEventCount(line) == 0,
+               "device stopped with a dead packet line or pending work");
     twfChainDestroy(chain);
     tunnelDestroy(forwarding);
     tunnelDestroy(t);

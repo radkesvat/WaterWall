@@ -62,15 +62,19 @@ static void parserAndRewrite(void)
             "cross-record handshake header");
 
     streamfragmenter_tstate_t settings = {.cut_count = 3, .cuts = {{2, 0, 100}, {3, 0, 100}, {25, 0, 100}}};
-    sbuf_t                   *original = sbufCreateWithPadding(sizeof(wire), 64);
-    sbuf_t                   *output   = sbufCreateWithPadding(70, 64);
-    require(original != NULL && output != NULL, "buffer allocation");
-    memoryCopy(sbufGetMutablePtr(original), wire, sizeof(wire));
-    sbufSetLength(original, sizeof(wire));
-    require(streamfragmenterTlsRewriteLength(original, 7, &settings) == 70, "rewrite length");
-    uint32_t mapped[3] = {0};
-    require(streamfragmenterTlsRewrite(original, 7, &settings, output, mapped), "rewrite refused");
-    require(mapped[0] == 7 && mapped[1] == 13 && mapped[2] == 40, "mapped scheduling endpoints");
+    streamfragmenter_boundary_t cuts[3]  = {0};
+    streamfragmenterTlsPlan(wire, sizeof(wire), 7, &settings, cuts);
+    require(cuts[0].offset == 7 && cuts[1].offset == 13 && cuts[2].offset == 35,
+            "cuts did not map to original record offsets");
+    sbuf_t  *output = sbufCreateWithPadding(70, 64);
+    uint32_t offset = 0;
+    for (unsigned i = 0; i <= 3; ++i)
+    {
+        const uint32_t end = i < 3 ? cuts[i].offset : sizeof(wire);
+        streamfragmenterTlsSlice(output, wire + offset, end - offset, i ? &cuts[i - 1] : NULL, i < 3 ? &cuts[i] : NULL);
+        offset = end;
+    }
+    require(sbufGetLength(output) == 70, "rewrite length");
     const uint8_t  expected_versions[] = {1, 3, 3, 3};
     const uint16_t expected_lengths[]  = {2, 1, 22, 25};
     uint8_t        recovered[50];
@@ -89,7 +93,6 @@ static void parserAndRewrite(void)
     require(wire_offset == sbufGetLength(output) && handshake_offset == sizeof(handshake) &&
                 memoryCompare(recovered, handshake, sizeof(handshake)) == 0,
             "handshake transcript changed");
-    sbufDestroy(original);
     sbufDestroy(output);
 
     const uint8_t bad_version[] = {22, 3, 4};

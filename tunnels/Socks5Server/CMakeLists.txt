@@ -1,7 +1,6 @@
 add_library(Socks5Server STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     instance/prepare.c
                     instance/chain.c
@@ -17,14 +16,10 @@ add_library(Socks5Server STATIC
                     upstream/est.c
                     upstream/fin.c
                     upstream/payload.c
-                    upstream/pause.c
-                    upstream/resume.c
                     downstream/init.c
                     downstream/est.c
                     downstream/fin.c
                     downstream/payload.c
-                    downstream/pause.c
-                    downstream/resume.c
 )
 
 if(NOT TARGET AuthenticationClient)

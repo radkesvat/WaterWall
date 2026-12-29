@@ -337,7 +337,7 @@ With the default `passthrough` behavior, the node keeps forwarding without IP ch
 - the limiter does not insert an identity row
 - `simultaneous-user-limit` and `tolerance-ms` no longer apply to that line
 - the complete buffered data is replayed unchanged to the next node
-- future payload, `Est`, `Pause`, `Resume`, and `Finish` callbacks pass through normally
+- future payload, `Est` and `Finish` callbacks pass through normally
 
 This is useful when the following `VlessServer` or `TrojanServer` has its own fallback behavior, or when the same chain is
 intentionally shared with non-VLESS/Trojan probes. Use `close` when this node should be a strict gate and malformed early
@@ -420,17 +420,17 @@ Raw VLESS UUIDs and raw Trojan SHA224 values are not logged.
 
 ### Operational Notes
 
-After admission or passthrough the node submits the next `Init`, replays any
-pending upstream `Pause` and sends the original bytes. A `Resume`
-delivered before opening clears the Pause. A `Resume` submitted during
-Init follows the original bytes. The worker holds later input in order.
+After admission or passthrough the next node inherits current pressure at `Init`.
+The original bytes precede any input submitted during `Init`.
 The node stays active, relays every `Est` and releases
 any IP admission when its slot retires.
 
-The node advertises `kNodeFlagSupportsSplice`. While identifying the connection,
-it materializes each complete incoming delivery through `sbufEnsureOrdinary()`
-before its ordinary identity parser reads it. After admission or passthrough is
-selected, both directions forward splice buffers unchanged. Input
+The node advertises `kNodeFlagSupportsSplice`. Identity inspection peeks
+at most 17 VLESS bytes or 58 Trojan bytes from WaterWall's stream input.
+It leaves the application body eligible for splice. A partial identity
+waits for more bytes. If the stream ends with an undecided nonempty
+prefix, WaterWall aborts the line. After admission or passthrough,
+both directions forward splice buffers unchanged. Input
 submitted during startup waits behind the original identity bytes. Temporary identity
 inspection does not request permanent ordinary reads. Splice I/O still requires
 support across the complete finalized chain, so a TLS node in that chain disables it.

@@ -2,7 +2,6 @@
 add_library(UdpListener STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     instance/stop.c
                     common/helpers.c
@@ -12,9 +11,6 @@ add_library(UdpListener STATIC
                     downstream/est.c
                     downstream/fin.c
                     downstream/payload.c
-                    downstream/pause.c
-                    downstream/resume.c
-  
 )
 
 target_include_directories(UdpListener PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

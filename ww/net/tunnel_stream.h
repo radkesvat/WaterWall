@@ -4,6 +4,13 @@
 #include "line.h"
 #include "splice_buffer.h"
 
+/* A whole cursor item must fit both the handoff and its backing storage limit.
+ * The caller decides how to handle empty arrivals and protocol framing. */
+static inline bool tunnelStreamItemFits(const input_t *input)
+{
+    return inputLength(input) <= kTunnelPayloadHandoffBytes && inputCharge(input) <= 2U * kTunnelPayloadHandoffBytes;
+}
+
 static inline bool tunnelStreamNeedsSplit(const sbuf_t *buf)
 {
     const size_t prefix = sbufIsSplice(buf) ? sbufGetResidentPrefixLength(buf) : 0;

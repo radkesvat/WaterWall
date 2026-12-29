@@ -45,6 +45,7 @@ tunnel_t *keepaliveclientTunnelCreate(node_t *node)
 
     keepaliveclient_tstate_t *ts = tunnelGetState(t);
 
+    t->required_input_downstream = kKeepAliveFramePrefixSize;
     t->fnInitU    = &keepaliveclientTunnelUpstreamInit;
     t->onLineCleanup = keepaliveclientCleanup;
     t->fnPayloadU = &keepaliveclientTunnelUpstreamPayload;

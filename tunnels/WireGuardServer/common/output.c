@@ -1,5 +1,4 @@
 #include "WireGuardServer/structure.h"
-#include "routed_payload.h"
 
 typedef struct send_s
 {
@@ -68,15 +67,13 @@ static void publish(server_t *state, ingress_t *ingress, uint64_t epoch, line_t 
     }
     if (ingress == NULL)
     {
-        // Inner IP packets have their own route, independent of the outer UDP peer.
-        lineDeliverPayloadSnapshot(line, tunnelNextUpstreamPayload, state->tunnel, packet, NULL);
+        lineDeliverPayload(line, tunnelNextUpstreamPayload, state->tunnel, packet);
         return;
     }
-    // A Pause after worker admission leaves this accepted datagram in flight.
+    // A hold after worker admission leaves this accepted datagram in flight.
     // The ingress holds the line until Finish. A receiver's close cannot
     // reach that slot until this worker job or output wake has returned.
-    routing_context_t route = routingcontextSnapshot(&ingress->route);
-    lineDeliverPayloadSnapshot(line, tunnelPrevDownstreamPayload, state->tunnel, packet, &route);
+    tunnelPrevDownstreamPayload(state->tunnel, line, packet);
 }
 
 static wireguardserver_delivery_t takeOutput(wireguardserver_queue_t *queue)
@@ -91,17 +88,30 @@ static void releaseOutputStorage(wireguardserver_queue_t *queue)
     wireguardserver_fifo_t_take(&queue->pending, wireguardserver_fifo_t_init());
 }
 
+static bool scheduleOutput(wireguardserver_queue_t *queue)
+{
+    if (! queue->ingress)
+        return wloopDefer(getCurrentWorkerLoop(), &queue->packet_wake, wireguardserverFlushOutput, queue);
+    return tunnelDefer(queue->state->tunnel,
+                       queue->ingress->line,
+                       &queue->ingress_wake,
+                       kTunnelWakeOrdinary,
+                       wireguardserverFlushOutput,
+                       queue);
+}
+
 void wireguardserverDiscardOutput(wireguardserver_queue_t *queue)
 {
-    tunnelCancelFeedback(&queue->writable);
-    if (wloopDeferPending(&queue->wake))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &queue->wake);
+    if (queue->ingress)
+        tunnelWakeCancel(&queue->ingress_wake);
+    else if (wloopDeferPending(&queue->packet_wake))
+        discard wloopDeferCancel(getCurrentWorkerLoop(), &queue->packet_wake);
     while (! wireguardserver_fifo_t_is_empty(&queue->pending))
         sbufDestroy(takeOutput(queue).packet);
     releaseOutputStorage(queue);
 }
 
-static void flushOutput(void *userdata)
+void wireguardserverFlushOutput(void *userdata)
 {
     enum
     {
@@ -125,9 +135,8 @@ static void flushOutput(void *userdata)
             const bool blocked = tunnelNeighborPayloadBlocked(state->tunnel, line, false);
             if (blocked || tunnelDeliveryPending(line, false))
             {
-                const tunnel_decision_kind_t kind = blocked ? kTunnelDecisionWritable : kTunnelDecisionDelivery;
-                const bool                   waiting =
-                    tunnelDecide(state->tunnel, line, false, kind, false, &queue->writable, flushOutput, queue);
+                const bool waiting = blocked ? tunnelNotifyGateOpen(state->tunnel, line, false, false)
+                                             : tunnelNotifyDelivery(state->tunnel, line, false, false);
                 if (! waiting)
                     wireguardserverDiscardOutput(queue);
                 return;
@@ -144,7 +153,7 @@ static void flushOutput(void *userdata)
         if (ingress != NULL)
             releaseOutputStorage(queue);
     }
-    else if (! wloopDefer(getCurrentWorkerLoop(), &queue->wake, flushOutput, queue))
+    else if (! scheduleOutput(queue))
         wireguardserverDiscardOutput(queue);
 }
 
@@ -171,13 +180,13 @@ static void offerOutput(server_t *state, ingress_t *ingress, uint64_t epoch, sbu
         goto refuse;
     if (empty)
     {
-        if (! wloopDefer(getCurrentWorkerLoop(), &queue->wake, flushOutput, queue))
+        queue->state   = state;
+        queue->ingress = ingress;
+        if (! scheduleOutput(queue))
         {
             wireguardDispatchRelease(&state->dispatch, charge);
             goto refuse;
         }
-        queue->state   = state;
-        queue->ingress = ingress;
     }
     wireguardserver_fifo_t_push(&queue->pending,
                                 (wireguardserver_delivery_t) {.epoch = epoch, .packet = packet, .charge = charge});
@@ -186,10 +195,26 @@ refuse:
     sbufDestroy(packet);
 }
 
+typedef struct
+{
+    send_t *send;
+    sbuf_t *packet;
+} ingress_output_t;
+
+static void offerIngressOutput(void *userdata)
+{
+    const ingress_output_t *output = userdata;
+    const send_t           *send   = output->send;
+    offerOutput(tunnelGetState(send->ingress->owner), send->ingress, send->epoch, output->packet);
+}
+
 static void sendOnIngress(tunnel_t *t, sbuf_t *packet, void *argument)
 {
     send_t *send = argument;
-    offerOutput(tunnelGetState(t), send->ingress, send->epoch, packet);
+    line_t          *line   = send->ingress->line;
+    ingress_output_t output = {send, packet};
+    if (! line || ! tunnelRunRoot(t, line, offerIngressOutput, &output))
+        sbufDestroy(packet);
 }
 
 bool wireguardserverOutput(void *context, sbuf_t *packet, wireguard_peer_t *selected_peer, const ip_addr_t *ip,

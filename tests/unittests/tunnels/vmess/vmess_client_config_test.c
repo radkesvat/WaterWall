@@ -16,6 +16,10 @@ static void construct(cJSON *settings, bool expected)
     if (t != NULL)
     {
         const vmessclient_tstate_t *ts = tunnelGetState(t);
+        const size_t                gather = ! ts->options                              ? VMESS_RESPONSE_WIRE_MAX
+                                             : (ts->options & VMESS_OPTION_AUTH_LENGTH) ? UINT16_MAX + 16U
+                                                                                        : UINT16_MAX;
+        twfRequire(t->required_input_downstream == gather, "response gather requirement mismatched framing");
         const bool                  dns_unsupported =
             ! vmessModeValid(ts->security, ts->options, 1) || ! vmessModeValid(ts->security, ts->options, 2);
         twfRequire(((node.flags & kNodeFlagDnsTransportUnsupported) != 0) == dns_unsupported,

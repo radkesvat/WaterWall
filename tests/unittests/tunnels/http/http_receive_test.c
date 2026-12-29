@@ -1,15 +1,15 @@
 /*
  * Covers: HttpCommon receive cursor and stream retention.
- * Setup: Real standalone pools and a registered worker for cursor cleanup.
+ * Setup: Managed TCP wire and a registered worker for cursor cleanup.
  * Checks: bounded slices, byte/charge boundaries,
  *         empty recycling, destruction, charge-driven compaction and many-fragment retention.
  * Limits: HTTP parser and callback-lifetime behavior belong to the node fixtures.
  * CTest: waterwall.http_receive_unit.
  */
 #include "HttpCommon/buffers.h"
+#include "HttpCommon/http1.h"
 #include "HttpCommon/receive.h"
-#include "fixtures/worker_registry_fixture.h"
-#include "test_assert.h"
+#include "http_input_fixture.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
@@ -49,47 +49,50 @@ static void checkBody(sbuf_t *buffer, size_t offset)
 static void caseReceiveCursor(buffer_pool_t *pool)
 {
     testCaseSet("HTTP publishes the unread suffix before handing off each slice");
-    const uint32_t length  = 3 * kHttpReceiveSliceBytes + 3;
-    http_receive_t receive = {.active = makeBuffer(length, length, 0)};
-    sbufSetRecalculateChecksum(receive.active, true);
+    const uint32_t   length = 3 * kHttpReceiveSliceBytes + 3;
+    http_test_wire_t wire   = httpTestOpen();
+    sbuf_t          *source = makeBuffer(length, length, 0);
+    sbufSetRecalculateChecksum(source, true);
+    httpTestPush(&wire, source);
     uint32_t received = 0;
-    while (receive.active != NULL)
+    while (httpTestLength(&wire))
     {
-        sbuf_t *slice = httpReceiveTakeSlice(&receive.active, pool);
+        const size_t count = min(httpTestLength(&wire), (size_t) kHttpReceiveSliceBytes);
+        sbuf_t      *slice = httpTestTake(&wire, count);
         checkBody(slice, received);
         received += sbufGetLength(slice);
-        require(sbufGetRecalculateChecksum(slice), "slice lost checksum marker");
-        if (receive.active != NULL)
+        require(httpTestLength(&wire) == length - received, "stale HTTP slice cursor");
+        require(sbufGetHeadroom(slice) >= bufferpoolGetLargeBufferPadding(pool), "slice lost onward padding");
+        if (received < length)
         {
-            require(sbufGetLength(receive.active) == length - received &&
-                        sbufGetLength(slice) == kHttpReceiveSliceBytes,
-                    "cursor or slice size changed");
-            require(sbufGetHeadroom(slice) >= bufferpoolGetLargeBufferPadding(pool) &&
-                        sbufGetQueueCharge(slice) < 2 * kHttpReceiveSliceBytes,
-                    "slice lost padding or bounded storage");
+            require(count == kHttpReceiveSliceBytes && sbufGetQueueCharge(slice) < 2 * kHttpReceiveSliceBytes,
+                    "slice exceeded its storage bound");
+            require(! sbufGetRecalculateChecksum(slice), "a partial range inherited packet metadata");
         }
+        else
+            require(slice == source && sbufGetRecalculateChecksum(slice), "final whole transfer changed metadata");
         bufferpoolReuseBuffer(pool, slice);
     }
-    require(received == length, "final slice truncated");
-    receive.active      = makeBuffer(length, length, 0);
-    sbuf_t      *slice  = httpReceiveTakeSlice(&receive.active, pool);
+    require(received == length && ! lineInputCost(wire.line, true).charge, "final slice truncated or remained charged");
+
+    httpTestPush(&wire, makeBuffer(length, length, 0));
+    sbuf_t      *slice  = httpTestTake(&wire, kHttpReceiveSliceBytes);
     const size_t before = recycled;
-    httpReceiveDestroy(&receive, pool);
-    require(recycled == before + 1, "abandoned cursor was not recycled exactly once");
+    tunnelFailLine(http_test.owner, wire.line);
+    require(! lineIsAlive(wire.line) && recycled == before + 1, "abandoned cursor was not recycled exactly once");
     checkBody(slice, 0);
     bufferpoolReuseBuffer(pool, slice);
+    httpTestClose(&wire);
 }
 
 static void caseSettle(buffer_pool_t *pool)
 {
-    testCaseSet("HTTP stream settlement compacts retained storage without changing bytes");
-    buffer_stream_t stream = bufferstreamCreate(pool, 0);
-    bufferstreamPush(&stream, makeBuffer(4U << 20, 3, 0));
-    require(bufferstreamGetCharge(&stream) > kHttpReceiveStreamCharge, "oversized allocation fixture is too small");
-    require(httpReceiveSettle(&stream, kHttpReceiveStreamBytes), "small incomplete suffix was rejected");
-    require(bufferstreamGetLength(&stream) == 3 && bufferstreamGetCharge(&stream) <= kHttpReceiveStreamCharge,
+    testCaseSet("HTTP unread storage compacts large allocations and coalesces tiny deliveries");
+    http_test_wire_t wire = httpTestOpen();
+    httpTestPush(&wire, makeBuffer(4U << 20, 3, 0));
+    require(httpTestLength(&wire) == 3 && lineInputCost(wire.line, true).charge < kHttpReceiveSliceBytes,
             "small suffix retained an oversized allocation");
-    sbuf_t *body = bufferstreamReadExact(&stream, 3);
+    sbuf_t *body = httpTestTake(&wire, 3);
     checkBody(body, 0);
     bufferpoolReuseBuffer(pool, body);
 
@@ -102,35 +105,115 @@ static void caseSettle(buffer_pool_t *pool)
         sbufShiftRight(one, skip);
         sbufSetLength(one, 1);
         sbufGetMutablePtr(one)[0] = pattern(i);
-        bufferstreamPush(&stream, one);
+        httpTestPush(&wire, one);
     }
-    require(bufferstreamGetEntryCount(&stream) == fragments, "separate-entry fixture unexpectedly coalesced");
-    const size_t fragment_charge = bufferstreamGetCharge(&stream);
-    require(fragment_charge < kHttpReceiveStreamCharge && httpReceiveSettle(&stream, kHttpReceiveStreamBytes) &&
-                bufferstreamGetEntryCount(&stream) == fragments && bufferstreamGetCharge(&stream) == fragment_charge,
-            "charge-fitting fragments were compacted solely because of their count");
-    body = bufferstreamFullRead(&stream);
+    require(httpTestLength(&wire) == fragments && lineInputCost(wire.line, true).charge < kHttpReceiveSliceBytes,
+            "one allocation per tiny fragment exhausted the reader");
+    body = httpTestTake(&wire, fragments);
     checkBody(body, 0);
-    require(sbufGetLength(body) == fragments, "many-fragment read lost bytes");
     bufferpoolReuseBuffer(pool, body);
 
-    bufferstreamPush(&stream, makeBuffer(kHttpReceiveStreamBytes, kHttpReceiveStreamBytes, 0));
-    require(httpReceiveSettle(&stream, kHttpReceiveStreamBytes), "exact stream byte allowance was rejected");
-    bufferstreamPush(&stream, makeBuffer(1, 1, 0));
-    size_t previous_charge = bufferstreamGetCharge(&stream);
-    require(! httpReceiveSettle(&stream, kHttpReceiveStreamBytes), "stream byte allowance plus one was accepted");
-    require(bufferstreamGetLength(&stream) == kHttpReceiveStreamBytes + 1 &&
-                bufferstreamGetCharge(&stream) == previous_charge,
-            "failed settlement changed retained input");
-    require(httpReceiveSettle(&stream, kHttpReceiveStreamBytes + 1), "caller-specific byte allowance was ignored");
-    bufferstreamEmpty(&stream);
+    const size_t previous_recycled = recycled;
+    httpTestPush(&wire, makeBuffer(4U << 20, 0, 0));
+    require(! tunnelInputHasItem(http_test.reader, wire.line, true) && ! lineInputCost(wire.line, true).charge &&
+                recycled == previous_recycled + 1,
+            "empty stream delivery retained an allocation");
+    httpTestClose(&wire);
+}
 
-    bufferstreamPush(&stream, makeBuffer(4U << 20, 0, 0));
-    size_t previous_recycled = recycled;
-    require(httpReceiveSettle(&stream, 0) && bufferstreamGetEntryCount(&stream) == 0 &&
-                bufferstreamGetCharge(&stream) == 0 && recycled == previous_recycled + 1,
-            "logical-empty stream retained an allocation");
-    bufferstreamDestroy(&stream);
+typedef struct header_probe_s
+{
+    bool   valid;
+    char  *text;
+    size_t length;
+} header_probe_t;
+
+static void inspectHeader(stream_input_t *stream, void *argument)
+{
+    header_probe_t *probe = argument;
+    probe->valid          = http1PeekHeader(stream, &probe->text, &probe->length);
+    if (probe->text)
+        streamConsume(stream, probe->length);
+}
+
+static void caseHeaderBoundary(void)
+{
+    testCaseSet("HTTP header limit counts framing and excludes the coalesced body");
+    static const char start[] = "GET / HTTP/1.1\r\nX-Fill: ";
+    uint8_t           bytes[kHttp1MaxHeaderBytes + 1];
+    memorySet(bytes, 'x', sizeof(bytes));
+    memoryCopy(bytes, start, sizeof(start) - 1);
+    http_test_wire_t wire = httpTestOpen();
+    httpTestBytes(&wire, bytes, kHttp1MaxHeaderBytes);
+    header_probe_t probe = {0};
+    httpTestRun(&wire, inspectHeader, &probe);
+    require(probe.valid && ! probe.text && httpTestLength(&wire) == kHttp1MaxHeaderBytes,
+            "exact-limit unfinished header was consumed or rejected");
+    httpTestBytes(&wire, bytes + kHttp1MaxHeaderBytes, 1);
+    const size_t original = lineInputCost(wire.line, true).charge;
+    httpTestRun(&wire, inspectHeader, &probe);
+    require(! probe.valid && ! probe.text && httpTestLength(&wire) == sizeof(bytes) &&
+                lineInputCost(wire.line, true).charge == original,
+            "over-limit header changed its unread input");
+    httpTestClose(&wire);
+
+    wire = httpTestOpen();
+    memoryCopy(bytes + kHttp1MaxHeaderBytes - 4, "\r\n\r\n!", 5);
+    httpTestBytes(&wire, bytes, kHttp1MaxHeaderBytes - 1);
+    httpTestBytes(&wire, bytes + kHttp1MaxHeaderBytes - 1, 2);
+    httpTestRun(&wire, inspectHeader, &probe);
+    require(probe.valid && probe.text && probe.length == kHttp1MaxHeaderBytes &&
+                ! memcmp(probe.text, bytes, probe.length) && httpTestLength(&wire) == 1,
+            "split delimiter changed the header extent");
+    memoryFree(probe.text);
+    sbuf_t *body = httpTestTake(&wire, 1);
+    require(sbufGetRawPtr(body)[0] == '!', "header inspection consumed body bytes");
+    bufferpoolReuseBuffer(wire.pool, body);
+    httpTestClose(&wire);
+}
+
+static void caseHttp2DataRefusal(void)
+{
+    testCaseSet("HTTP/2 DATA refusal recycles the refused chunk and leaves the batch for cleanup");
+    http_test_wire_t wire    = httpTestOpen();
+    http_receive_t   receive = {.wire = wire.line};
+    bufferqueueInitEmpty(&receive.h2_chunks);
+    /* Inject refusal on the second chunk. The production FIFO is bounded
+     * by one nghttp2 feed and has no separate byte budget. */
+    buffer_budget_t budget;
+    bufferbudgetInit(&budget, (buffer_budget_cost_t) {.bytes = 1, .charge = SIZE_MAX});
+    bufferqueueAttachBudget(&receive.h2_chunks, &budget);
+    const uint8_t bytes[] = {7, 9};
+    require(httpReceiveHttp2Data(&receive, false, bytes, 1) == 0, "HTTP/2 rejected the first DATA chunk");
+    const size_t before = recycled;
+    require(httpReceiveHttp2Data(&receive, false, bytes + 1, 1) == NGHTTP2_ERR_CALLBACK_FAILURE &&
+                recycled == before + 1 && bufferqueueGetEntryCount(&receive.h2_chunks) == 1 &&
+                sbufGetRawPtr(bufferqueueFront(&receive.h2_chunks))[0] == bytes[0],
+            "HTTP/2 lost the admitted DATA chunk or leaked the refused one");
+    httpReceiveDestroy(&receive, wire.pool);
+    require(recycled == before + 2, "HTTP/2 retained a pending DATA chunk after cleanup");
+    bufferbudgetAssertEmpty(&budget);
+    httpTestClose(&wire);
+}
+
+static void caseDecodedBatch(buffer_pool_t *pool)
+{
+    testCaseSet("HTTP/2 WebSocket decoded storage enforces its exact batch ceiling");
+    http_receive_t receive = {0};
+    uint8_t        data[kHttpReceiveSliceBytes];
+    for (size_t i = 0; i < sizeof(data); ++i)
+        data[i] = pattern(i);
+    require(httpReceiveWebSocketPush(&receive, pool, data, 125) &&
+                httpReceiveWebSocketPush(&receive, pool, data, sizeof(data)),
+            "exact decoded batch was rejected");
+    sbuf_t *retained = receive.decoded;
+    require(! httpReceiveWebSocketPush(&receive, pool, data, 1) && receive.decoded == retained &&
+                sbufGetLength(retained) == sizeof(data) + 125 && ! memcmp(sbufGetRawPtr(retained), data, 125) &&
+                ! memcmp(sbufGetRawPtr(retained) + 125, data, sizeof(data)),
+            "decoded batch overflow was admitted or damaged the retained batch");
+    const size_t before = recycled;
+    httpReceiveDestroy(&receive, pool);
+    require(! receive.decoded && recycled == before + 1, "decoded batch did not release its buffer exactly once");
 }
 
 static void caseFrameBuffer(int profile)
@@ -168,32 +251,15 @@ static void caseFrameBuffer(int profile)
 
 int main(void)
 {
-    master_pool_t *large  = masterpoolCreateWithCapacity(8);
-    master_pool_t *medium = masterpoolCreateWithCapacity(8);
-    master_pool_t *small  = masterpoolCreateWithCapacity(8);
-    buffer_pool_t *pool   = bufferpoolCreate(large, medium, small, 4, 16384, 65536, 1024, 16384, 16384);
-    require(pool != NULL, "failed to create receive-test buffer pool");
-    buffer_pool_t *pools[]          = {pool};
-    GSTATE.workers_count            = 1;
-    GSTATE.shortcut_buffer_pools    = pools;
-    test_worker_registry_t registry = {0};
-    testWorkerRegistryInstall(&registry);
-    registry.slots[0].buffer_pool = pool;
-    testWorkerBindWID(0);
+    httpTestSetup();
     caseFrameBuffer(kRamProfileS1Memory);
     caseFrameBuffer(kRamProfileM1Memory);
-    caseReceiveCursor(pool);
-    caseSettle(pool);
-    testWorkerUnbindWID();
-    testWorkerRegistryRestore(&registry);
-    GSTATE.shortcut_buffer_pools = NULL;
-    bufferpoolDestroy(pool);
-    masterpoolMakeEmpty(large);
-    masterpoolMakeEmpty(medium);
-    masterpoolMakeEmpty(small);
-    masterpoolDestroy(large);
-    masterpoolDestroy(medium);
-    masterpoolDestroy(small);
+    caseReceiveCursor(http_test.pool);
+    caseSettle(http_test.pool);
+    caseHeaderBoundary();
+    caseHttp2DataRefusal();
+    caseDecodedBatch(http_test.pool);
+    httpTestTeardown();
     puts("http_receive_test: all checks passed");
     return 0;
 }

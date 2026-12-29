@@ -2,6 +2,7 @@
 
 #include "AuthenticationClient/interface.h"
 #include "interface.h"
+#include "net/traffic_shaper.h"
 #include "wwapi.h"
 
 typedef struct usercontroller_lstate_s usercontroller_lstate_t;
@@ -40,7 +41,7 @@ typedef struct usercontroller_worker_state_s
 typedef struct usercontroller_tstate_s
 {
     node_t                                *auth_client_node;   // resolved during create
-    tunnel_t                              *auth_client_tunnel; // resolved during prepair
+    tunnel_t                              *auth_client_tunnel; // resolved during onPrepare
     authenticationclient_policy_listener_t policy_listener;
     usercontroller_worker_state_t         *worker_states;
     wid_t                                  worker_count;
@@ -81,9 +82,8 @@ enum
 
 WW_EXPORT void         usercontrollerTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *usercontrollerTunnelCreate(node_t *node);
-WW_EXPORT api_result_t usercontrollerTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void usercontrollerTunnelOnPrepair(tunnel_t *t);
+void usercontrollerTunnelOnPrepare(tunnel_t *t);
 void usercontrollerTunnelOnStart(tunnel_t *t);
 void usercontrollerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void usercontrollerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
@@ -93,13 +93,13 @@ void usercontrollerTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void usercontrollerTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void usercontrollerTunnelUpstreamEst(tunnel_t *t, line_t *l);
 void usercontrollerTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void usercontrollerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t usercontrollerTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void usercontrollerTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void usercontrollerTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void usercontrollerTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void usercontrollerTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void usercontrollerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t usercontrollerTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void usercontrollerTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void usercontrollerTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
@@ -111,10 +111,12 @@ void usercontrollerBuildIpKey(line_t *l, user_ip_key_t *out);
 bool usercontrollerRegisterLine(tunnel_t *t, line_t *l, usercontroller_lstate_t *ls);
 void usercontrollerUnregisterLine(tunnel_t *t, line_t *l, usercontroller_lstate_t *ls);
 bool usercontrollerObserveDirectional(tunnel_t *t, usercontroller_lstate_t *ls, uint64_t bytes, bool upstream_payload);
+void        usercontrollerBindBandwidth(tunnel_t *t);
 void usercontrollerBandwidthInitialize(tunnel_t *t, line_t *l);
 void usercontrollerBandwidthDestroy(usercontroller_lstate_t *ls);
 void usercontrollerBandwidthQuiesce(usercontroller_lstate_t *ls);
-void usercontrollerBandwidthSubmit(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream);
+input_result_t usercontrollerReceive(tunnel_t *t, line_t *l, input_t *input, bool upstream);
+void           usercontrollerSubmitRecord(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream);
 void usercontrollerBandwidthSetExternalPause(tunnel_t *t, line_t *l, bool upstream, bool paused);
 void usercontrollerSweepTimerCallback(wtimer_t *timer);
 void        usercontrollerPostRecheck(tunnel_t *t, uint64_t id);

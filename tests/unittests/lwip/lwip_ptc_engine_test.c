@@ -61,7 +61,7 @@ static void              stageUndeliveredChild(wid_t wid);
 static unsigned          ownedLineCount(tunnel_t *t, wid_t wid);
 static unsigned          routeChildCount(interface_route_context_t *route);
 static void              udpLengthMatrix(fixture_t *fixture, line_t *packet_line);
-static void              emit(tunnel_t *t, line_t *line, sbuf_t *buf);
+static input_result_t    emit(tunnel_t *t, line_t *line, input_t *input);
 
 void __real_nodemanagerQuiesceWorker(wid_t, const ww_lifecycle_context_t *);
 void __wrap_nodemanagerQuiesceWorker(wid_t, const ww_lifecycle_context_t *);
@@ -141,12 +141,14 @@ worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid
     return kWorkerMessageSubmitAccepted;
 }
 
-static void scopeOutput(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t scopeOutput(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     CHECK(wwLwipEngineCurrent() == NULL && lineIsOnCurrentWorker(line) && sbufGetLength(buf) == 20);
     ++scope_outputs;
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void checkScopedOutput(void)
@@ -315,8 +317,9 @@ static void injectForeign(void *worker_ptr, void *arg1, void *arg2, void *arg3)
     inject(fixture, tunnelchainGetWorkerPacketLine(fixture->chain, worker->wid), arg2);
 }
 
-static void shiftedRequestedInput(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t shiftedRequestedInput(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t        *buf    = inputTake(input);
     const uint32_t length = sbufGetLength(buf);
     const uint8_t *bytes  = sbufGetRawPtr(buf);
     const unsigned proto  = bytes[9] == IP_PROTO_TCP ? 0 : 1;
@@ -336,9 +339,11 @@ static void shiftedRequestedInput(tunnel_t *t, line_t *line, sbuf_t *buf)
         probe->tcp_input[1] = NULL;
     lineReuseBuffer(line, buf);
     tunnelNextUpstreamPayload(t, line, copy);
+    return kInputReady;
 }
-static void emit(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t emit(tunnel_t *t, line_t *line, input_t *incoming)
 {
+    sbuf_t *buf = inputTake(incoming);
     CHECK(wwLwipEngineCurrent() == NULL);
     fixture_t     *f     = fixtureFor(t);
     probe_t       *probe = &probes[lineGetWID(line)];
@@ -360,7 +365,7 @@ static void emit(tunnel_t *t, line_t *line, sbuf_t *buf)
         CHECK(sendWorkerMessageForceQueueWithCleanup(
                   (wid_t) (1U - lineGetWID(line)), injectForeign, injectForeignCancel, f, input, NULL) ==
               kWorkerMessageSubmitAccepted);
-        return;
+        return kInputReady;
     }
     if (p[9] == 6 && sbufGetLength(buf) > h + (p[h + 12] >> 4) * 4U)
     {
@@ -375,6 +380,7 @@ static void emit(tunnel_t *t, line_t *line, sbuf_t *buf)
         ++probe->udp;
     }
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 static void opened(tunnel_t *t, line_t *line)
 {
@@ -403,8 +409,9 @@ static void queueLengthMatrix(fixture_t *fixture, wid_t wid)
     CHECK(lineScheduleTask(packet_line, startLengthMatrix, fixture->next, NULL) == kLineTaskSubmitAcceptedAsync);
 }
 
-static void payload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t payload(tunnel_t *t, line_t *line, input_t *incoming)
 {
+    sbuf_t *buf = inputTake(incoming);
     CHECK(wwLwipEngineCurrent() == NULL);
     CHECK(! sbufGetRecalculateChecksum(buf));
     const unsigned port = lineGetDestinationAddressContext(line)->port;
@@ -420,7 +427,7 @@ static void payload(tunnel_t *t, line_t *line, sbuf_t *buf)
         lineReuseBuffer(line, buf);
         queueLengthMatrix(fixture, wid);
         tunnelCloseFrom(t, line);
-        return;
+        return kInputReady;
     }
     if (lineGetDestinationAddressContext(line)->proto_tcp)
     {
@@ -439,6 +446,7 @@ static void payload(tunnel_t *t, line_t *line, sbuf_t *buf)
         queueLengthMatrix(&fixtures[0], wid);
     if (close)
         tunnelCloseFrom(t, line);
+    return kInputReady;
 }
 static void finishedLine(tunnel_t *t, line_t *line)
 {

@@ -1,6 +1,6 @@
 /*
  * Covers: restricted config and node-file byte boundaries in both input modes.
- * Cases: testReads, testNodeFileBytes
+ * Cases: testReads, testNodeFileBytes, testVariableNumbers
  * CTest: waterwall.restricted_config_unit
  */
 #include "node_builder/config_policy.h"
@@ -84,6 +84,46 @@ static void testNodeFileBytes(void)
     require(remove(path) == 0, "remove node file");
 }
 
+static void testVariableNumbers(void)
+{
+    const char path[] = "node-variable-numbers.json";
+    const char input[] =
+        "{\"name\":\"fixture\",\"variables\":{"
+        "\"port\" : 443.0, \"weight\" : 1e2, \"settings\" : {\"label\":\"a\\\" } \\u0024p$\", \"addresses\":["
+        "{\"address\":\"example.test\",\"port\":1e2,\"weight\":1.0}, // keep both floating tokens\n"
+        "{\"address\":\"example.test\",\"port\":65535,\"weight\":4294967295}]}},"
+        "\"nodes\":[{\"port\":$port$,\"weight\":$weight$,\"settings\":$settings$}]}";
+    require(writeFile(path, input, sizeof(input) - 1), "write numeric variables");
+    config_file_t *config = configfileParse(path);
+    require(remove(path) == 0, "remove numeric variables file");
+    require(config != NULL, "load numeric variables");
+
+    const cJSON *node      = cJSON_GetArrayItem(config->nodes, 0);
+    const cJSON *settings  = cJSON_GetObjectItemCaseSensitive(node, "settings");
+    const cJSON *addresses = cJSON_GetObjectItemCaseSensitive(settings, "addresses");
+    const cJSON *first     = cJSON_GetArrayItem(addresses, 0);
+    const cJSON *last      = cJSON_GetArrayItem(addresses, 1);
+    const cJSON *label     = cJSON_GetObjectItemCaseSensitive(settings, "label");
+    require(cJSON_IsString(label) && strcmp(label->valuestring, "a\" } $p$") == 0,
+            "substitution changed escapes or expanded a quoted placeholder");
+    require(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(node, "port")) == 443.0 &&
+                cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(first, "weight")) == 1.0,
+            "substitution changed numeric values");
+    int64_t value;
+    require(jsonGetObjectIntegerInRange(node, "port", 1, UINT16_MAX, &value) == kJsonValueInvalid &&
+                jsonGetObjectIntegerInRange(node, "weight", 1, UINT32_MAX, &value) == kJsonValueInvalid,
+            "scalar substitution turned a decimal or exponent into an integer");
+    require(jsonGetObjectIntegerInRange(first, "port", 1, UINT16_MAX, &value) == kJsonValueInvalid &&
+                jsonGetObjectIntegerInRange(first, "weight", 1, UINT32_MAX, &value) == kJsonValueInvalid,
+            "nested substitution turned a decimal or exponent into an integer");
+    require(jsonGetObjectIntegerInRange(last, "port", 1, UINT16_MAX, &value) == kJsonValuePresent &&
+                value == UINT16_MAX &&
+                jsonGetObjectIntegerInRange(last, "weight", 1, UINT32_MAX, &value) == kJsonValuePresent &&
+                value == UINT32_MAX,
+            "nested substitution changed a valid integer");
+    configfileDestroy(config);
+}
+
 int main(int argc, char **argv)
 {
     testCaseSet("restricted_config_test");
@@ -120,9 +160,11 @@ int main(int argc, char **argv)
     loader_calls = 0;
 #endif
     testNodeFileBytes();
+    testVariableNumbers();
     configPolicyRestrict();
     require(configPolicyIsRestricted(), "restricted policy enabled");
     testNodeFileBytes();
+    testVariableNumbers();
     buffer   = memoryAllocate(1);
     length   = WW_HOST_NODE_JSON_LIMIT;
     capacity = 1;
@@ -215,11 +257,19 @@ int main(int argc, char **argv)
     require(appendJsonChunk(&buffer, &length, &capacity, large, WW_HOST_NODE_JSON_LIMIT), "exact expansion limit");
     require(! appendJsonChunk(&buffer, &length, &capacity, "x", 1), "expansion limit plus one");
     memoryFree(buffer);
-    large[3 * 1024 * 1024] = '\0';
-    vars                   = cJSON_CreateObject();
-    require(cJSON_AddStringToObject(vars, "large", large) != NULL, "large replacement");
-    resolved = substituteVariables("[$large$,$large$,$large$]", vars, "fixture");
+    // The original string and one copy fit. The second copy exceeds the resolved limit.
+    const char prefix[] = "{\"variables\":{\"large\":\"";
+    const char suffix[] = "\"},\"items\":[$large$,$large$]}";
+    memoryCopy(large, prefix, sizeof(prefix) - 1);
+    memoryCopy(large + sizeof(prefix) - 1 + 3 * 1024 * 1024, suffix, sizeof(suffix));
+    vars = parseVariablesObject(large, "fixture", &ok);
+    require(ok && vars != NULL, "large replacement");
+    loggerSetHandler(logger, captureDiagnostic);
+    diagnostic[0] = '\0';
+    resolved      = substituteVariables(large, vars, "fixture");
+    loggerSetHandler(logger, original_handler);
     require(resolved == NULL, "repeated replacement quota");
+    require(strstr(diagnostic, "refusing resolved output"), "expansion failed before the quota check");
     cJSON_Delete(vars);
     memoryFree(large);
 

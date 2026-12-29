@@ -23,7 +23,6 @@ enum realityserver_gcm_nonce_policy_e
 typedef struct realityserver_worker_s
 {
     struct realityserver_lstate_s *visitors;
-    bool                           quiescing;
 } realityserver_worker_t;
 
 typedef struct realityserver_tstate_s
@@ -116,8 +115,6 @@ typedef struct realityserver_lstate_s
     /* Only the owned visitor participates in this worker's inventory. */
     struct realityserver_lstate_s              *visitor_next;
     struct realityserver_lstate_s             **visitor_link;
-    tunnel_feedback_wait_t                      cover_resume;
-    buffer_stream_t                             read_stream;
     realityserver_tls_parser_t                  client_hello_parser;
     realityserver_tls_parser_t                  server_hello_parser;
     realityserver_tls_capture_t                 tls_capture;
@@ -144,14 +141,11 @@ typedef struct realityserver_lstate_s
     uint8_t              tls13_pre_request_cover_records_remaining;
     bool                 session_keys_ready : 1;
     bool                 protected_init_sent : 1;
-    bool                 pending_protected_pause : 1;
     bool                 destination_init_sent : 1;
     bool                 destination_up_finished : 1;
     bool                 destination_downstream_cutoff : 1;
     bool                 handoff_request_authenticated : 1;
     bool                 handoff_ack_sent : 1;
-    bool                 frontend_read_paused : 1;
-    bool                 protected_read_paused : 1;
     bool                 terminal_closing : 1;
 } realityserver_lstate_t;
 
@@ -194,27 +188,22 @@ enum
 
 WW_EXPORT void         realityserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *realityserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t realityserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void    realityserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void    realityserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void    realityserverRetireVisitor(tunnel_t *t, line_t *frontend);
+void    realityserverProtocolProgress(tunnel_t *t, line_t *line);
 line_t *realityserverFrontend(tunnel_t *t, line_t *source);
-void realityserverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool    realityserverTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void realityserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void realityserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void realityserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void realityserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
+input_result_t realityserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void realityserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void realityserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void realityserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void realityserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void realityserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
+input_result_t realityserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
-void realityserverLinestateInitialize(realityserver_lstate_t *ls, buffer_pool_t *pool);
+void realityserverLinestateInitialize(realityserver_lstate_t *ls);
 void realityserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void realityserverLinestateDestroy(realityserver_lstate_t *ls);
 void realityserverTunnelstateDestroy(realityserver_tstate_t *ts);
@@ -252,7 +241,8 @@ bool    realityserverStartProtected(tunnel_t *t, line_t *l);
 bool    realityserverHandleTls13PendingRecord(tunnel_t *t, line_t *l, sbuf_t *record);
 bool    realityserverHandleTls13HandoffRecord(tunnel_t *t, line_t *l, sbuf_t *record);
 bool    realityserverForwardFailedCandidate(tunnel_t *t, line_t *l, sbuf_t *record);
-bool    realityserverProcessUpstream(tunnel_t *t, line_t *l, sbuf_t *buf);
+bool    realityserverProcessUpstream(tunnel_t *t, line_t *l, stream_input_t *stream);
+bool    realityserverFlushBufferedToDestination(tunnel_t *t, line_t *l);
 bool    realityserverObserveDownstreamHandshake(tunnel_t *t, line_t *l, const uint8_t *data, size_t len);
 bool    realityserverSendHandoffAckAtBoundary(tunnel_t *t, line_t *l);
 void    realityserverCloseLineBidirectional(tunnel_t *t, line_t *l);

@@ -1,9 +1,8 @@
 
 add_library(ReverseServer STATIC
                     instance/create.c
-                    instance/prepair.c
+                    instance/prepare.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     common/activation.c
                     common/close_drain.c
@@ -15,8 +14,6 @@ add_library(ReverseServer STATIC
                     upstream/init.c
                     upstream/fin.c
                     upstream/payload.c
-                    upstream/pause.c
-                    upstream/resume.c
                     downstream/est.c
   
 )

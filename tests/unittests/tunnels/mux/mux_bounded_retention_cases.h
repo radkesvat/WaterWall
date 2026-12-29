@@ -11,6 +11,14 @@
 #if WW_HAVE_SPLICE
 static line_t  *pqRetentionSibling;
 static uint32_t pqRetentionChildDeliveries;
+static int      pqRetentionPipes[48];
+
+static void pqCheckOutputCharge(pq_fixture_t *f)
+{
+    const buffer_budget_cost_t usage = bufferbudgetGetUsage(f->parent_l->directions[! kReceiveUp].budget);
+    twfRequire(usage.bytes == muxOutputBytes(pqOutput(f)) && usage.charge == muxOutputCharge(pqOutput(f)),
+               "carrier budget diverged from queued output");
+}
 
 static void pqCheckQueueCharges(void)
 {
@@ -18,19 +26,18 @@ static void pqCheckQueueCharges(void)
     pq_state_t     *parent     = lineGetState(f->parent_l, f->mux);
     const buffer_budget_cost_t child         = frameCost(f->child_l);
     const buffer_budget_cost_t sibling       = frameCost(pqRetentionSibling);
-    size_t                     output_charge = 0;
-    c_foreach(entry, ww_sbuffer_queue_t, pqOutput(f)->pending.q) output_charge += sbufGetQueueCharge(*entry.ref);
+    pqCheckOutputCharge(f);
     buffer_budget_t           *budget = &parent->parent_state->receive->budget;
     const buffer_budget_cost_t usage  = bufferbudgetGetUsage(budget);
     twfRequire(f->child_l->directions[kReceiveUp].budget == budget &&
                    pqRetentionSibling->directions[kReceiveUp].budget == budget &&
-                   usage.bytes == child.bytes + sibling.bytes && usage.charge == child.charge + sibling.charge &&
-                   bufferqueueGetCharge(&pqOutput(f)->pending) == output_charge,
+                   usage.bytes == child.bytes + sibling.bytes && usage.charge == child.charge + sibling.charge,
                "shared receive or independent output charge changed at settlement");
 }
 
-static void pqRetentionChildSink(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pqRetentionChildSink(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     pqCheckQueueCharges();
     buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
@@ -38,13 +45,21 @@ static void pqRetentionChildSink(tunnel_t *t, line_t *l, sbuf_t *buf)
                "retained child delivery lost its frame bytes");
     ++pqRetentionChildDeliveries;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
-static void pqRetentionParentSink(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pqRetentionParentSink(tunnel_t *t, line_t *l, input_t *incoming)
 {
     pqCheckQueueCharges();
+    if (inputLength(incoming) == kMuxFrameLength)
+        return frameConsumeControl(t, l, incoming);
+    sbuf_t *buf = inputTake(incoming);
+    twfRequire(pqDeliveries < ARRAY_SIZE(pqRetentionPipes) && sbufIsSplice(buf) &&
+                   sbufSpliceMetadata(buf).pipefd[0] == pqRetentionPipes[pqDeliveries],
+               "a retained writer changed or reordered its private pipe");
     buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-    pqSink(t, l, buf);
+    pqObserveCarrier(t, l, buf);
+    return kInputReady;
 }
 
 static void caseIndependentSpliceRetention(void)
@@ -67,7 +82,7 @@ static void caseIndependentSpliceRetention(void)
     pqParentPause(&f);
     size_t   kernel_capacity = 0;
     unsigned children        = 0;
-    for (unsigned i = 0; i < 144; ++i)
+    for (unsigned i = 0; i < 3 * ARRAY_SIZE(pqRetentionPipes); ++i)
     {
         sbuf_t *input = pqIndependentSpliceByte(&f, patternByte(0), 65536);
         kernel_capacity += sbufSpliceMetadata(input).pipe_capacity;
@@ -75,9 +90,12 @@ static void caseIndependentSpliceRetention(void)
         {
             // Independent writers share the same retained output budget.
             line_t *writer = pqSibling(&f, parent, 200 + i);
+            pqRetentionPipes[i / 3] = sbufSpliceMetadata(input).pipefd[0];
+            const size_t cost       = sbufGetQueueCharge(input) + tunnelQueuedEventSize();
+            const size_t before = muxOutputCharge(pqOutput(&f));
             pqSend(f.mux, writer, input);
-            twfRequire(*ww_sbuffer_queue_t_back(&pqOutput(&f)->pending.q) == input,
-                       "a retained writer changed the pipe wrapper");
+            twfRequire(muxOutputCharge(pqOutput(&f)) == before + cost,
+                       "a retained writer lost its record or pipe charge");
         }
         else
         {
@@ -99,20 +117,25 @@ static void caseIndependentSpliceRetention(void)
     pqUnblockDecodedChild(&f);
     frameUnblock(&f, pqRetentionSibling);
     muxTestSettle();
-    twfRequire(pqRetentionChildDeliveries == children && bufferqueueGetCharge(&pqOutput(&f)->pending) == 0,
+    twfRequire(pqRetentionChildDeliveries == children && pqDeliveries == ARRAY_SIZE(pqRetentionPipes) &&
+                   muxOutputCharge(pqOutput(&f)) == 0,
                "independent retention drain lost data");
     pqCheckQueueCharges();
     pqRetentionSibling = NULL;
     fixtureTeardown(&f);
 }
 
-static void pqSettledParentSink(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pqSettledParentSink(tunnel_t *t, line_t *l, input_t *incoming)
 {
-    size_t charge = 0;
-    c_foreach(entry, ww_sbuffer_queue_t, pqOutput(pqFixture)->pending.q) charge += sbufGetQueueCharge(*entry.ref);
-    twfRequire(charge == bufferqueueGetCharge(&pqOutput(pqFixture)->pending),
+    sbuf_t *buf = inputTake(incoming);
+    pqCheckOutputCharge(pqFixture);
+    const mux_parent_output_t *output = pqOutput(pqFixture);
+    // Only the producer's trailing Close can still be queued on the first pop.
+    twfRequire((! muxOutputCount(output) && ! muxOutputCharge(output)) ||
+                   (! pqDeliveries && muxOutputCount(output) == 1 && muxOutputBytes(output) == kMuxFrameLength),
                "pop did not settle output charge before callback");
-    pqSpliceParentSink(t, l, buf);
+    pqObserveSplice(t, l, buf);
+    return kInputReady;
 }
 
 static void caseQueuedSpliceOutlivesChild(void)
@@ -126,13 +149,13 @@ static void caseQueuedSpliceOutlivesChild(void)
 
     sbuf_t *input     = pqSplicePattern(&f, 32);
     pqExpectedPipe    = sbufSpliceMetadata(input).pipefd[0];
-    const size_t cost = sbufGetQueueCharge(input);
+    const size_t cost = sbufGetQueueCharge(input) + tunnelQueuedEventSize();
     pqSend(f.mux, f.child_l, input);
     lineRef(f.child_l);
     pqFinish(f.mux, f.child_l);
     twfRequireLineStateZeroed(f.child_l, f.mux, "producer Finish retained its child state");
-    twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) >= cost && pqMaterializedBodyBytes == 0 &&
-                   pqDeliveries == 0,
+    twfRequire(muxOutputCount(pqOutput(&f)) == 2 && muxOutputCharge(pqOutput(&f)) > cost &&
+                   pqMaterializedBodyBytes == 0 && pqDeliveries == 0,
                "child close released parent-owned queue charge or consumed queued output");
 #ifndef MUX_OUTPUT_CLIENT
     twfRequire(! lineIsAlive(f.child_l), "server Finish left an owned child alive");
@@ -143,7 +166,7 @@ static void caseQueuedSpliceOutlivesChild(void)
 #endif
     pqParentResume(&f);
     muxTestSettle();
-    twfRequire(pqSpliceParentDeliveries == 1 && bufferqueueGetCharge(&pqOutput(&f)->pending) == 0,
+    twfRequire(pqSpliceParentDeliveries == 1 && muxOutputCharge(pqOutput(&f)) == 0,
                "parent backlog failed to settle after its originating child closed");
     frame_view_t   frames[3];
     const unsigned n = parseFrames(f.capture, f.trace.capture_len, frames, ARRAY_SIZE(frames));
@@ -167,7 +190,7 @@ static void caseQueuedSpliceNestedOutput(void)
     pqNestedAt = pqToggleAt = 1;
     pqParentResume(&f);
     muxTestSettle();
-    twfRequire(pqDeliveries == 2 && pqSpliceParentDeliveries == 1 && bufferqueueGetCharge(&pqOutput(&f)->pending) == 0,
+    twfRequire(pqDeliveries == 2 && pqSpliceParentDeliveries == 1 && muxOutputCharge(pqOutput(&f)) == 0,
                "reentrant queued output stranded a buffer or leaked queue charge");
     frame_view_t   frames[3];
     const unsigned n = parseFrames(f.capture, f.trace.capture_len, frames, ARRAY_SIZE(frames));
@@ -176,10 +199,11 @@ static void caseQueuedSpliceNestedOutput(void)
     fixtureTeardown(&f);
 }
 
-static void pqFinishOnPipeDelivery(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pqFinishOnPipeDelivery(tunnel_t *t, line_t *l, input_t *input)
 {
-    pqAccountingChildSink(t, l, buf);
+    discard pqAccountingChildSink(t, l, input);
     pqFinish(pqFixture->mux, l);
+    return kInputReady;
 }
 
 static void caseQueuedSpliceChildDiesOnDelivery(void)
@@ -229,7 +253,8 @@ static void caseSpliceLocalLimit(bool parent_output, bool refuse_entry)
     pqExpectSpliceChild       = true;
     if (parent_output)
     {
-        ts->limits.parent_write_limit            = (uint32_t) (entry_charge - (refuse_entry ? 1U : 0U));
+        const size_t cost                        = entry_charge + tunnelQueuedEventSize();
+        ts->limits.parent_write_limit = (uint32_t) (cost - (refuse_entry ? 1U : 0U));
         ts->limits.parent_write_pause_threshold  = 1;
         ts->limits.parent_write_resume_threshold = 0;
         pqParentPause(&f);
@@ -248,40 +273,32 @@ static void caseSpliceLocalLimit(bool parent_output, bool refuse_entry)
     else
         discard queueDecoded(child, input);
     twfRequire(pqMaterializedBodyBytes == 0, "local queue limit materialized a valid splice body");
-    if (refuse_entry && ! parent_output)
+    if (refuse_entry)
     {
         twfRequireLineStateZeroed(f.child_l, f.mux, "refusal kept the receiver associated");
-        twfRequire(f.child_l->aborting && lineIsAlive(f.parent_l) && ! pqSpliceChildDeliveries,
-                   "one-byte receive shortage leaked into the parent");
+        twfRequire(f.child_l->aborting && ! lineIsAlive(f.child_l) && lineIsAlive(f.parent_l) == ! parent_output &&
+                       (! parent_output || (f.parent_l->aborting && ! pqDeliveries)) && ! pqSpliceChildDeliveries &&
+                       ! pqSpliceParentDeliveries,
+                   "one-byte shortage failed the wrong endpoint or emitted bytes");
+    }
+    else if (parent_output)
+    {
+        twfRequire(muxOutputCharge(pqOutput(&f)) == ts->limits.parent_write_limit,
+                   "exact-fit parent output refused a pipe");
+        pqParentResume(&f);
+        muxTestSettle();
+        frame_view_t   frames[2];
+        const unsigned count = parseFrames(f.capture, f.trace.capture_len, frames, ARRAY_SIZE(frames));
+        twfRequire(count == 1 && frames[0].flags == kMuxFlagData && frames[0].length == 32,
+                   "splice output changed exact frame boundaries");
+        for (uint32_t i = 0; i < 32; ++i)
+            twfRequire(frames[0].data[i] == patternByte(i), "splice output changed payload bytes");
     }
     else
     {
-        if (parent_output)
-        {
-            if (refuse_entry)
-                twfRequire(! bufferqueueGetCharge(&pqOutput(&f)->pending) &&
-                               linePayloadParked(f.child_l, ! kReceiveUp) &&
-                               lineQueuedCost(f.child_l, ! kReceiveUp).charge == entry_charge + tunnelQueuedEventSize(),
-                           "direct-only output was not retained once at Mux");
-            else
-                twfRequire(bufferqueueGetCharge(&pqOutput(&f)->pending) == ts->limits.parent_write_limit,
-                           "exact-fit parent output refused a pipe");
-            pqParentResume(&f);
-            muxTestSettle();
-            frame_view_t   frames[2];
-            const unsigned count = parseFrames(f.capture, f.trace.capture_len, frames, ARRAY_SIZE(frames));
-            twfRequire(count == 1 && frames[0].flags == kMuxFlagData && frames[0].length == 32,
-                       "splice output changed exact frame boundaries");
-            for (uint32_t i = 0; i < 32; ++i)
-                twfRequire(frames[0].data[i] == patternByte(i), "splice output changed payload bytes");
-        }
-        else
-        {
-            twfRequire(frameCost(child->l).charge == ts->limits.child_buffer_limit,
-                       "splice child refused an exact fit");
-            pqUnblockDecodedChild(&f);
-            twfRequire(pqSpliceChildDeliveries == 1, "splice child did not Resume exactly once");
-        }
+        twfRequire(frameCost(child->l).charge == ts->limits.child_buffer_limit, "splice child refused an exact fit");
+        pqUnblockDecodedChild(&f);
+        twfRequire(pqSpliceChildDeliveries == 1, "splice child did not Resume exactly once");
     }
     const bool parent_dead = ! lineIsAlive(f.parent_l);
     const bool child_dead  = ! lineIsAlive(f.child_l);

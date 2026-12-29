@@ -141,16 +141,13 @@ tunnel_t *preconnectclientTunnelCreate(node_t *node)
     }
 
     t->fnInitU       = &preconnectclientTunnelUpstreamInit;
+    t->onProtocolProgress = preconnectclientProgress;
     t->onLineCleanup = preconnectclientCleanup;
     t->fnPayloadU    = &preconnectclientTunnelUpstreamPayload;
-    t->fnPauseU      = &preconnectclientTunnelUpstreamPause;
-    t->fnResumeU     = &preconnectclientTunnelUpstreamResume;
 
     t->fnEstD     = &preconnectclientTunnelDownstreamEst;
     t->fnFinishD  = &preconnectclientTunnelDownstreamFinish;
     t->fnPayloadD = &preconnectclientTunnelDownstreamPayload;
-    t->fnPauseD   = &preconnectclientTunnelDownstreamPause;
-    t->fnResumeD  = &preconnectclientTunnelDownstreamResume;
 
     t->onPrepare       = &preconnectclientTunnelOnPrepare;
     t->onStart         = &preconnectclientTunnelOnStart;

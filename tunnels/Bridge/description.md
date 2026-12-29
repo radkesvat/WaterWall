@@ -94,7 +94,7 @@ Bridge B:
 - `pair` `(string)`
   The name of the other bridge node.
 
-  The named node must exist in the same loaded configuration and must already be instantiated by the node manager.
+  The name must refer to a different `Bridge` in the same configuration. Each bridge must name the other in `settings.pair`.
 
 ## Usage and troubleshooting
 
@@ -111,7 +111,9 @@ Bridge B:
 
 - Pairs itself with another node by name.
 - Selects a normal stream route or connects two directions on a worker packet line.
-- Relays `init`, `est`, `payload`, `finish`, `pause`, and `resume` without adding its own protocol.
+- Relays `Init`, `Est`, `Payload` and `Finish`. Normal lines carry pressure
+  as state along the selected route. Only worker packet lines relay
+  `Pause` and `Resume` events.
 
 This node is a pure relay. It does not create its own transport and it does not parse payload.
 
@@ -119,9 +121,10 @@ This node is a pure relay. It does not create its own transport and it does not 
 
 #### Pairing model
 
-When the tunnel chain is being wired up, `Bridge` resolves the configured `pair` node name and stores the paired tunnel instance. The first bridge to finish chaining also sets the reverse pointer on the other bridge.
-
-After that, both bridges can relay line events into each other.
+Each `Bridge` checks the other node's `pair` setting during construction.
+Once all instances exist, each bridge stores its own reference to its peer.
+The two branches share line storage and layer constraints. Pairing leaves
+the configured `next` links on both sides intact.
 
 #### Event forwarding behavior
 
@@ -162,8 +165,8 @@ Source-backed metadata:
 
 ### Splice support
 
-Both supported payload directions transfer the original buffer and exact line through the paired Bridge with the existing callback direction mapping. The merged topology must be eligible as a whole. Bridge never acquires ownership of the forwarded line.
+Both supported payload directions transfer the original buffer and exact line through the paired Bridge with the existing callback direction mapping. Both branches must be eligible for splice. Bridge never acquires ownership of the forwarded line.
 
-Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized expanded/merged chain. The capability flag does not bypass these checks. No performance improvement is promised without measurement.
+Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized chain. The capability flag does not bypass these checks. No performance improvement is promised without measurement.
 
 Packet configurations of this dual-layer node still do not enable splice.

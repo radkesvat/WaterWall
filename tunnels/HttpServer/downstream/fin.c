@@ -8,7 +8,7 @@ void httpserverProgressClose(httpserver_lstate_t *ls)
         return;
     if (ls->prev_finished)
     {
-        if (! httpReceiveHasInput(&ls->receive))
+        if (! httpReceiveCanResume(&ls->receive))
             httpserverFinishInput(ls);
     }
     else if (ls->h2_end_stream_emitted && h2OutputDelivered(&ls->h2_output))
@@ -27,7 +27,6 @@ static bool finishResponse(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
     }
     if (ls->runtime_proto == kHttpServerRuntimeHttp2)
     {
-        ls->fin_sent = true;
         if (! ls->h2_response_headers_sent)
             return httpserverTransportSubmitHttp2ResponseHeaders(t, l, ls, true);
         return httpserverTransportSendHttp2DataFrame(t, l, ls, NULL, true);

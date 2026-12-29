@@ -1,3 +1,4 @@
+#include "../../Internals/paired_pressure.h"
 #include "structure.h"
 
 #include "RealityCommon/record.h"
@@ -58,7 +59,6 @@ static bool realityserverForwardHandoffTail(tunnel_t *t, line_t *l, sbuf_t *reco
              len,
              (unsigned) kRealityServerMaxHandoffTailBytes);
         bufferpoolReuseBuffer(pool, record);
-        bufferstreamEmpty(&ls->read_stream);
         realityserverCloseLineBidirectional(t, l);
         return false;
     }
@@ -66,30 +66,6 @@ static bool realityserverForwardHandoffTail(tunnel_t *t, line_t *l, sbuf_t *reco
     ++ls->handoff_tail_records;
     ls->handoff_tail_bytes += len;
     return realityserverForwardToDestination(t, l, record);
-}
-
-/* Keep any Pause already returning from the protected service effective
- * when the visitor's hold ends. */
-static void releaseCoverPause(void *userdata)
-{
-    realityserver_lstate_t *ls = userdata;
-    tunnel_t               *t  = ls->owner;
-    line_t                 *l  = ls->line;
-    if (ls->frontend_read_paused && ! ls->protected_read_paused && tunnelCanSend(t, l, false))
-    {
-        ls->frontend_read_paused = false;
-        tunnelPrevDownstreamResume(t, l);
-    }
-}
-
-static void realityserverReleaseCoverPause(line_t *l, realityserver_lstate_t *ls)
-{
-    if (ls->frontend_read_paused && ! ls->protected_read_paused)
-    {
-        const bool admitted =
-            tunnelDecide(ls->owner, l, true, kTunnelDecisionPressure, false, &ls->cover_resume, releaseCoverPause, ls);
-        discard    admitted; // Quiescence keeps the hold until line cleanup.
-    }
 }
 
 bool realityserverStartProtected(tunnel_t *t, line_t *l)
@@ -107,16 +83,8 @@ bool realityserverStartProtected(tunnel_t *t, line_t *l)
     if (! tunnelCanSend(t, l, true))
         return false;
 
-    /* A frontend that already sent Finish relinquished replies and its
-     * read hold. Earlier authenticated records still belong to the service. */
-    if (ls->pending_protected_pause && tunnelCanSend(t, l, false))
-    {
-        ls->pending_protected_pause = false;
-        tunnelNextUpstreamPause(t, l);
-        if (! tunnelCanSend(t, l, true))
-            return false;
-    }
-    realityserverReleaseCoverPause(l, ls);
+    // The selected service now supplies its own inherited pressure.
+    tunnelReleaseUpstreamInput(t, l);
 
     return true;
 }
@@ -151,7 +119,9 @@ bool realityserverSendHandoffAckAtBoundary(tunnel_t *t, line_t *l)
     ls->handoff_ack_sent        = true;
     ls->mode                    = kRealityServerModeHandoffAwaitConfirm;
     tunnelPrevDownstreamPayload(t, l, frame);
-    realityserverReleaseCoverPause(l, ls);
+    // The cover must not prevent the client from sending CONFIRM.
+    pairedPressureStop(t, l, ls->peer);
+    tunnelReleaseUpstreamInput(t, l);
     return true;
 }
 

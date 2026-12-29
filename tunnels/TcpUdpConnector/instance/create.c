@@ -5,7 +5,7 @@
 static bool tcpudpconnectorConfigureChildNode(node_t *child, node_t template_node, const node_t *owner,
                                               const char *suffix, cJSON *settings)
 {
-    if (! nodeConfigureChild(child, template_node, owner, suffix, kNodeChildLinkNone, settings))
+    if (! nodeConfigureChild(child, template_node, owner, suffix, settings))
     {
         return false;
     }
@@ -68,7 +68,6 @@ static bool tcpudpconnectorCreateDnsProvider(tunnel_t *t, node_t *node)
                              nodeDomainResolverGet(),
                              node,
                              ".dns-provider",
-                             kNodeChildLinkNone,
                              ts->resolver_settings))
         return false;
     ts->resolver_node.flags |= kNodeFlagNoChain;
@@ -106,7 +105,7 @@ tunnel_t *tcpudpconnectorTunnelCreate(node_t *node)
     }
 
     t->fnInitU   = tcpudpconnectorTunnelUpstreamInit;
-    t->onChain   = tcpudpconnectorTunnelOnChain;
+    t->onDescribe = tcpudpconnectorTunnelDescribe;
     t->onDestroy = tcpudpconnectorTunnelDestroy;
 
     if (nodeHasNext(node))

@@ -9,6 +9,7 @@
  * CTest: waterwall.muxclient_tlsserver_close_backpressure_unit
  */
 #include "MuxClient/structure.h"
+#include "net/tunnel_flow_advanced.h"
 
 #include "MuxCommon/mux_settings.h"
 #include "mux_tls_close_backpressure_fixture.h"
@@ -19,10 +20,12 @@ static mxb_fixture_t *mxbClientFixtureFromEndpoint(tunnel_t *endpoint)
     return *(mxb_fixture_t **) tunnelGetState(endpoint);
 }
 
-static void mxbClientParentPayload(tunnel_t *endpoint, line_t *parent, sbuf_t *buf)
+static input_result_t mxbClientParentPayload(tunnel_t *endpoint, line_t *parent, input_t *input)
 {
+    sbuf_t        *buf     = inputTake(input);
     mxb_fixture_t *fixture = mxbClientFixtureFromEndpoint(endpoint);
     mxbObserveParent(fixture, parent, buf);
+    return kInputReady;
 }
 
 static void mxbClientParentFinish(tunnel_t *endpoint, line_t *parent)
@@ -78,14 +81,15 @@ void mxbMuxClientFinishParent(mxb_fixture_t *fixture)
 
 bool mxbMuxClientChildIsPaused(const mxb_fixture_t *fixture)
 {
-    return ((muxclient_lstate_t *) lineGetState(fixture->child, fixture->mux))->paused;
+    return tunnelConsumerPaused(fixture->mux, fixture->child, false);
 }
 
 bool mxbMuxClientChildIsPeerDraining(const mxb_fixture_t *fixture)
 {
     muxclient_lstate_t *child = lineGetState(fixture->child, fixture->mux);
     if (fixture->credit)
-        return child->parent && child->paused && child->child_flow.source_pause_notified;
+        return child->parent && mxbMuxClientChildIsPaused(fixture) &&
+               tunnelConsumerPaused(fixture->tls, fixture->child, fixture->client);
     return ! lineTunnelIsAttached(fixture->child, fixture->mux) && fixture->child->close_deadline_ms;
 }
 
@@ -161,7 +165,7 @@ void mxbMuxClientDestroy(mxb_fixture_t *fixture)
         twfReleaseObservedLine(fixture->parent);
         fixture->parent = NULL;
     }
-    muxclientTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
+    muxTestStopWorker(fixture->mux, &fixture->env.worker);
     muxReactiveWorkerCheck(&ts->worker_states[0].reactive);
     twfChainDestroy(fixture->chain);
     fixture->chain = NULL;

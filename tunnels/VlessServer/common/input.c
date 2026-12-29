@@ -1,17 +1,29 @@
 #include "internal.h"
+#include "tunnel_dispatch.h"
 
-bool vlessserverDrainInput(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
+void vlessserverResumeInput(tunnel_t *t, line_t *client)
 {
-    if (ls->phase == kVlessServerPhaseWaitInitial)
+    vlessserver_lstate_t *ls = lineGetState(client, t);
+    ls->waiting_for_remote   = false;
+    if (tunnelFinishIsDeferred(t, client))
     {
-        if (! vlessserverHandleInitialRequest(t, l, ls))
-            return false;
+        if (tunnelDispatchHasTime(client) && ! tunnelRequestTurn(t, client, true, true))
+            tunnelFailLine(t, client);
+        return;
     }
+    tunnelResumeInput(t, client, true);
+}
 
-    if (ls->phase == kVlessServerPhaseUdp)
+void vlessserverFinishInput(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
+{
+    stream_input_t *stream = inputStream(tunnelInput(t, l, true));
+    if (vlessserverDrainUdpPackets(t, l, ls, stream, true) == kInputBlocked || l->aborting)
+        return;
+    if (streamAvailable(stream))
     {
-        return vlessserverDrainUdpPackets(t, l, ls);
+        tunnelFailLine(t, l);
+        return;
     }
-
-    return true;
+    ls->orderly_finish = true;
+    tunnelCompleteFinish(t, l);
 }

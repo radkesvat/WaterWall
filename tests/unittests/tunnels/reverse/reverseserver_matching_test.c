@@ -8,6 +8,7 @@
 #include "ReverseServer/interface.h"
 #include "application_shutdown.h"
 #include "fixtures/managed_lines.h"
+#include "net/tunnel_progress.h"
 #include "wloop_internal.h"
 #include "worker_messages.h"
 
@@ -27,14 +28,9 @@ static void established(tunnel_t *t, line_t *line)
     require(lineIsOnCurrentWorker(line) && lineTunnelIsAttached(line, t), "Est missed the owning endpoint");
 }
 
-static void pressure(tunnel_t *t, line_t *line)
+static input_result_t receiveActivation(tunnel_t *t, line_t *line, input_t *input)
 {
-    discard t;
-    require(lineIsOnCurrentWorker(line), "pressure reached a foreign worker");
-}
-
-static void receiveActivation(tunnel_t *t, line_t *line, sbuf_t *buf)
-{
+    sbuf_t *buf = inputTake(input);
     discard t;
     require(lineIsOnCurrentWorker(line), "activation reached a foreign worker");
     const wid_t wid = lineGetWID(line);
@@ -45,6 +41,7 @@ static void receiveActivation(tunnel_t *t, line_t *line, sbuf_t *buf)
     waiting_spares[wid] = NULL;
     lineReuseBuffer(line, buf);
     atomicIncU32(&activations);
+    return kInputReady;
 }
 
 static void finishSpare(tunnel_t *t, line_t *line)
@@ -74,13 +71,21 @@ typedef struct
     operation_t            operation;
     unsigned               user;
     atomic_bool            done;
-    tunnel_feedback_wait_t applied;
 } request_t;
 
 static void operationApplied(void *userdata)
 {
     request_t *request = userdata;
     atomicStoreExplicit(&request->done, true, memory_order_release);
+}
+
+static void handshakeSettled(tunnel_t *t, line_t *line)
+{
+    request_t **pending = lineGetState(line, t);
+    require(*pending && tunnelNotified(t, line, true, kNotifyDelivery), "unexpected handshake notification");
+    request_t *request = *pending;
+    *pending           = NULL;
+    operationApplied(request);
 }
 
 static void checkSourceReleased(void *worker, void *arg, void *source, void *unused)
@@ -134,8 +139,8 @@ static void execute(void *worker_ptr, void *arg, void *unused1, void *unused2)
             tunnelNextUpstreamPayload(peers, line, buf);
             // The handshake may wait behind Est. Publish readiness only
             // after this worker has submitted its reservation and transfer.
-            require(tunnelAfterPayload(line, true, &request->applied, operationApplied, request),
-                    "spare handshake publication refused");
+            *(request_t **) lineGetState(line, peers) = request;
+            require(tunnelNotifyDelivery(peers, line, true, false), "spare handshake publication refused");
             return;
         }
         else
@@ -157,6 +162,7 @@ static void runOn(wid_t wid, operation_t operation, unsigned user)
     if (wid == 0)
     {
         execute(getWorker(0), &request, NULL, NULL);
+        require(atomicLoadExplicit(&request.done, memory_order_acquire), "worker 0 retained stack-local work");
         return;
     }
     require(sendWorkerMessageForceQueueWithCleanup(wid, execute, NULL, &request, NULL, NULL) ==
@@ -208,20 +214,17 @@ int main(void)
     atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_release);
     node_t node      = nodeReverseServerGet();
     wrapper          = node.createHandle(&node);
-    peers            = tunnelCreate(NULL, 0, 0);
+    peers            = tunnelCreate(NULL, 0, sizeof(request_t *));
     bridge           = tunnelCreate(NULL, 0, 0);
     require(wrapper && peers && bridge, "endpoint construction failed");
+    peers->onProtocolProgress = handshakeSettled;
     peers->fnEstD     = established;
-    peers->fnPauseD   = pressure;
-    peers->fnResumeD  = pressure;
     peers->fnPayloadD = receiveActivation;
     peers->fnFinishD  = finishSpare;
     bridge->fnEstD    = established;
-    bridge->fnPauseD  = pressure;
-    bridge->fnResumeD = pressure;
     bridge->fnFinishD = unexpectedUserFinish;
 
-    server = *(tunnel_t **) tunnelGetState(wrapper);
+    server = pipetunnelGetChild(wrapper);
     tunnelBind(peers, wrapper);
     tunnelBind(wrapper, server);
     tunnel_t       *path[] = {peers, wrapper, server, bridge};

@@ -1,14 +1,15 @@
 #include "../../Internals/AuthenticationCommon/codec.h"
 #include "../../Internals/AuthenticationCommon/credentials.h"
-#include "../../Internals/AuthenticationCommon/stream.h"
 #include "AuthenticationServer/api.h"
 #include "modules/dispatcher.h"
 #include "policy.h"
 #include "store_internal.h"
 #include "structure.h"
+#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 #include "wendian.h"
 
 sbuf_t *authenticationserverCreateResponseFrame(line_t *l, uint8_t response_type,
@@ -123,14 +124,12 @@ bool authenticationserverUserJsonWireGuardAllowedIpsValid(const cJSON *user_json
     return userWireGuardAllowedIpsStringValid(item->valuestring);
 }
 
-void authenticationserverCloseLine(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls, const char *reason)
+void authenticationserverCloseLine(tunnel_t *t, line_t *l, const char *reason)
 {
     // Reasons contain only local diagnostic text and measured scalars, never peer text or credentials.
-    LOGW("AuthenticationServer: closing logical connection: %s (retained_input_bytes=%zu, "
-         "retained_input_charge_bytes=%zu)",
+    LOGW("AuthenticationServer: closing logical connection: %s (retained_input_bytes=%zu)",
          reason,
-         bufferstreamGetLength(&ls->read_stream),
-         bufferstreamGetCharge(&ls->read_stream));
+         tunnelInputBytes(t, l, true));
 
     tunnelCloseFrom(t, l);
 }
@@ -154,49 +153,59 @@ static void settleResponse(authenticationserver_lstate_t *ls)
 
 static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls, bool fresh);
 
-static void responseWake(void *userdata)
+void authenticationserverResponseWritable(tunnel_t *t, line_t *l)
 {
-    authenticationserver_lstate_t *ls   = userdata;
-    line_t                        *line = ls->response_line;
-    tunnel_t                      *t    = ls->response_tunnel;
-    /* The owner cancels this wake before clearing the slot. Reverse
-     * Finish waits until the whole wake returns. */
-    if (lineCanStartWork(line, t))
-        discard drainResponses(t, line, ls, false);
+    discard drainResponses(t, l, lineGetState(l, t), false);
+}
+
+void authenticationserverProgress(tunnel_t *t, line_t *l)
+{
+    authenticationserver_lstate_t *ls = lineGetState(l, t);
+    if (tunnelNotified(t, l, false, kNotifyPressure) && ! authenticationserverWatchSubscription(t, l, ls))
+    {
+        authenticationserverCloseLine(t, l, "could not follow subscription progress");
+        return;
+    }
+    if (tunnelNotified(t, l, false, kNotifyDelivery))
+        discard drainResponses(t, l, ls, false);
 }
 
 static void responseDeferred(void *userdata)
 {
     authenticationserver_lstate_t *ls = userdata;
-    if (tunnelDispatchAdmitCallback(ls->response_line, ls->response_tunnel))
-        discard drainResponses(ls->response_tunnel, ls->response_line, ls, false);
+    discard                        drainResponses(ls->response_tunnel, ls->response_line, ls, false);
+}
+
+static bool responseScheduled(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
+{
+    return tunnelWakePending(&ls->response_wake) || tunnelNotifyPending(t, l, false, kNotifyDelivery) ||
+           tunnelRetryPending(t, l, false);
 }
 
 static bool waitForResponseTurn(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
 {
-    if (wloopDeferPending(&ls->response_wake) || tunnelFeedbackPending(&ls->response_delivery))
+    if (responseScheduled(t, l, ls))
         return true;
-    ls->response_line   = l;
-    ls->response_tunnel = t;
-    bool admitted;
     if (tunnelPayloadPending(l, false))
-        admitted = tunnelAfterPayload(l, false, &ls->response_delivery, responseWake, ls);
-    else if (tunnelNeighborPayloadBlocked(t, l, false) || tunnelPressurePending(t, l, false))
-        admitted = tunnelDecide(t, l, false, kTunnelDecisionWritable, false, &ls->response_delivery, responseWake, ls);
+    {
+        if (tunnelNotifyDelivery(t, l, false, false))
+            return true;
+    }
     else
-        admitted = wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->response_wake, responseDeferred, ls);
-    if (admitted)
-        return true;
-    authenticationserverCloseLine(t, l, ls, "could not resume response delivery");
+    {
+        ls->response_line   = l;
+        ls->response_tunnel = t;
+        if (tunnelDefer(t, l, &ls->response_wake, kTunnelWakeOrdinary, responseDeferred, ls))
+            return true;
+    }
+    authenticationserverCloseLine(t, l, "could not resume response delivery");
     return false;
 }
 
 static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls, bool fresh)
 {
-    if (ls->response_draining)
-    {
+    if (responseScheduled(t, l, ls))
         return true;
-    }
     /* A new unpaused response can make its first submission in the
      * request frame. A backlog must observe feedback before each chunk. */
     unsigned remaining_chunks = kTunnelPayloadHandoffBytes / kAuthenticationServerOutputChunkSize;
@@ -205,14 +214,24 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
         if (ls->active_response_cost.budget == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0)
             return true;
         /* A new response may submit one chunk in the request's turn.
-         * A silent gate can hold later chunks with no outstanding event. */
+         * A held consumer can stop later chunks without a queued event. */
         if (tunnelPayloadPending(l, false))
             return waitForResponseTurn(t, l, ls);
         settleResponse(ls);
-        if (ls->response_paused || (ls->active_response == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0))
+        if (ls->active_response == NULL && bufferqueueGetEntryCount(&ls->response_queue) == 0)
             return true;
-        if (remaining_chunks == 0 ||
-            (! fresh && (tunnelNeighborPayloadBlocked(t, l, false) || tunnelPressurePending(t, l, false))))
+        if (! fresh || tunnelConsumerPaused(t, l, false))
+        {
+            const tunnel_progress_t writer = tunnelWriteDownstream(t, l);
+            if (writer == kTunnelFlowWaiting)
+                return true;
+            if (writer == kTunnelFlowStopped)
+            {
+                authenticationserverCloseLine(t, l, "response writer stopped");
+                return false;
+            }
+        }
+        if (remaining_chunks == 0)
             return waitForResponseTurn(t, l, ls);
         --remaining_chunks;
         fresh = false;
@@ -252,24 +271,10 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
             bufferpoolReuseBuffer(ls->pool, chunk);
             chunk = compact;
         }
-        /* A direct Flush outside the loop can still deliver a nested
-         * request or retire this session before the helper returns. */
-        ls->response_draining = true;
         tunnelPrevDownstreamPayload(t, l, chunk);
-        if (! lineCanStartWork(l, t))
+        if (l->aborting)
             return false;
-        ls->response_draining = false;
     }
-}
-
-bool authenticationserverFlushResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
-{
-    /* A Resume can be followed by another Pause or close in this batch.
-     * Yield once, then wait on delivery and the exact writer dependencies. */
-    if (! ls->response_draining && ! tunnelDispatchCanStartBatch(l) &&
-        (ls->active_response_cost.budget || bufferqueueGetEntryCount(&ls->response_queue)))
-        return waitForResponseTurn(t, l, ls);
-    return drainResponses(t, l, ls, false);
 }
 
 static bool authenticationserverReserveResponseCharge(authenticationserver_tstate_t *ts,
@@ -292,7 +297,7 @@ static bool authenticationserverSendOrQueueResponse(tunnel_t *t, line_t *l, auth
 {
     /* A policy task can also start a response. Its last chunk stays
      * reserved across reverse feedback and pending dispatch work. */
-    if (! ls->response_draining && ! tunnelDeliveryPending(l, false))
+    if (! tunnelDeliveryPending(l, false))
         settleResponse(ls);
     const bool fresh = ls->active_response == NULL && ls->active_response_cost.budget == NULL &&
                        bufferqueueGetEntryCount(&ls->response_queue) == 0;
@@ -300,24 +305,15 @@ static bool authenticationserverSendOrQueueResponse(tunnel_t *t, line_t *l, auth
         ! bufferqueueTryPushBack(&ls->response_queue, &response))
     {
         lineReuseBuffer(l, response);
-        authenticationserverCloseLine(t, l, ls, "response storage limit");
+        authenticationserverCloseLine(t, l, "response storage limit");
         return false;
     }
-    return ls->response_paused || drainResponses(t, l, ls, fresh);
-}
-
-static bool authenticationserverReadMessageHeader(authenticationserver_lstate_t *ls, uint32_t *message_body_len)
-{
-    uint8_t header[kAuthenticationServerMessageHeaderSize];
-
-    if (bufferstreamGetLength(&ls->read_stream) < kAuthenticationServerMessageHeaderSize)
+    if (! authenticationserverWatchSubscription(t, l, ls))
     {
+        authenticationserverCloseLine(t, l, "could not follow subscription progress");
         return false;
     }
-
-    bufferstreamCopyBytesAt(&ls->read_stream, 0, header, sizeof(header));
-    *message_body_len = GET_BE32(header);
-    return true;
+    return drainResponses(t, l, ls, fresh);
 }
 
 /* A distributed session grants bulk admission and codec capabilities only
@@ -331,10 +327,9 @@ static authenticationserver_session_t *authenticationserverInputSessionLocked(
     return session;
 }
 
-bool authenticationserverInputTokenValid(tunnel_t *t, const line_t *l, buffer_stream_t *stream)
+bool authenticationserverInputTokenValid(tunnel_t *t, const line_t *l,
+                                         const uint8_t token[kAuthenticationServerSessionTokenSize])
 {
-    uint8_t token[kAuthenticationServerSessionTokenSize];
-    bufferstreamCopyBytesAt(stream, kAuthenticationServerMessageHeaderSize, token, sizeof(token));
     authenticationserver_tstate_t *ts = tunnelGetState(t);
     rwlockReadLock(&ts->state_lock);
     const bool valid = authenticationserverInputSessionLocked(t, l, token) != NULL;
@@ -588,7 +583,8 @@ static bool authenticationserverBuildResponseMessage(tunnel_t *t, line_t *l,
     return result;
 }
 
-void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
+void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls,
+                                         stream_input_t *stream)
 {
     authenticationserver_tstate_t *ts = tunnelGetState(t);
     bool                           bulk = false;
@@ -597,18 +593,19 @@ void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authentications
     {
         if (ls->reject_further_input)
         {
-            if (bufferstreamGetLength(&ls->read_stream) != 0)
+            if (streamAvailable(stream) != 0)
             {
-                authenticationserverCloseLine(t, l, ls, "input after rejected authentication");
+                authenticationserverCloseLine(t, l, "input after rejected authentication");
                 return;
             }
             return;
         }
-        uint32_t message_body_len = 0;
-        if (! authenticationserverReadMessageHeader(ls, &message_body_len))
-        {
+        if (streamAvailable(stream) < kAuthenticationServerMessageHeaderSize)
             break;
-        }
+        const uint8_t *header = streamPeek(stream, kAuthenticationServerMessageHeaderSize);
+        if (! header)
+            return;
+        const uint32_t message_body_len = GET_BE32(header);
 
         if (UNLIKELY(message_body_len < kAuthenticationServerSessionTokenSize))
         {
@@ -618,7 +615,7 @@ void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authentications
                      "message body smaller than protocol minimum (body_bytes=%u, minimum_bytes=%u)",
                      message_body_len,
                      (unsigned) kAuthenticationServerSessionTokenSize);
-            authenticationserverCloseLine(t, l, ls, reason);
+            authenticationserverCloseLine(t, l, reason);
             return;
         }
 
@@ -630,23 +627,27 @@ void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authentications
                      "message payload exceeds protocol limit (body_bytes=%u, limit_bytes=%u)",
                      message_body_len,
                      (unsigned) (kAuthenticationServerMaxMessagePayload + kAuthenticationServerSessionTokenSize));
-            authenticationserverCloseLine(t, l, ls, reason);
+            authenticationserverCloseLine(t, l, reason);
             return;
         }
 
         const size_t message_len = (size_t) kAuthenticationServerMessageHeaderSize + (size_t) message_body_len;
-        if (bufferstreamGetLength(&ls->read_stream) < kAuthenticationServerRequestEnvelopeHeaderSize)
+        if (streamAvailable(stream) < kAuthenticationServerRequestEnvelopeHeaderSize)
         {
             break;
         }
-        const bool incomplete = bufferstreamGetLength(&ls->read_stream) < message_len;
+        const bool incomplete = streamAvailable(stream) < message_len;
         const bool large =
             message_body_len > kAuthenticationServerSessionTokenSize + kAuthenticationPreAuthPayloadLimit;
         if (large || incomplete)
         {
             /* Only this envelope can use its token's allowance. A short
              * successor header below always starts with pre-auth bounds. */
-            const bool valid = authenticationserverInputTokenValid(t, l, &ls->read_stream);
+            const uint8_t *prefix = streamPeek(stream, kAuthenticationServerRequestEnvelopeHeaderSize);
+            if (! prefix)
+                return;
+            const bool valid =
+                authenticationserverInputTokenValid(t, l, prefix + kAuthenticationServerMessageHeaderSize);
             if (large && ! valid)
             {
                 char reason[160];
@@ -655,7 +656,7 @@ void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authentications
                          "unauthenticated message exceeds protocol limit (body_bytes=%u, limit_bytes=%u)",
                          message_body_len,
                          (unsigned) (kAuthenticationServerSessionTokenSize + kAuthenticationPreAuthPayloadLimit));
-                authenticationserverCloseLine(t, l, ls, reason);
+                authenticationserverCloseLine(t, l, reason);
                 return;
             }
             if (incomplete)
@@ -665,7 +666,9 @@ void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authentications
             }
         }
 
-        sbuf_t *payload = authenticationStreamReadExact(&ls->read_stream, (uint32_t) message_len);
+        sbuf_t *payload = streamTakeBytes(stream, message_len);
+        if (! payload)
+            return;
         sbufShiftRight(payload, kAuthenticationServerMessageHeaderSize);
 
         uint8_t token[kAuthenticationServerSessionTokenSize];
@@ -691,7 +694,7 @@ void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authentications
             if (! admitted || ! authenticationCodecDecode(ls->pool, &payload, true))
             {
                 lineReuseBuffer(l, payload);
-                authenticationserverCloseLine(t, l, ls, "invalid compressed request");
+                authenticationserverCloseLine(t, l, "invalid compressed request");
                 return;
             }
         }
@@ -699,7 +702,7 @@ void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authentications
         if (UNLIKELY(! authenticationserverBuildResponseMessage(t, l, token, payload, compressed, &response)))
         {
             lineReuseBuffer(l, payload);
-            authenticationserverCloseLine(t, l, ls, "malformed request message");
+            authenticationserverCloseLine(t, l, "malformed request message");
             return;
         }
 
@@ -711,23 +714,20 @@ void authenticationserverProcessRequests(tunnel_t *t, line_t *l, authentications
         }
     }
 
-    /* All complete envelopes have drained. A future delivery cannot enter
-     * this slot until this callback returns. */
-    if (bufferstreamGetLength(&ls->read_stream) == 0)
-        return;
-    if (bulk)
+    // Before credential verification the backing storage is independently bounded.
+    // Once verified, the construction-sized WW input budget covers a full envelope.
+    if (! bulk && streamAvailable(stream) != 0)
     {
-        authenticationStreamCompactIncomplete(
-            &ls->read_stream, kAuthenticationServerMaxMessagePayload + kAuthenticationServerRequestEnvelopeHeaderSize);
-        return;
+        const uint32_t preauth_max =
+            kAuthenticationPreAuthPayloadLimit + kAuthenticationServerRequestEnvelopeHeaderSize;
+        buffer_pool_fit_t fit;
+        const bool        fits =
+            bufferpoolQueryBestFit(ls->pool, preauth_max, bufferpoolGetSmallBufferPadding(ls->pool), &fit);
+        assert(fits);
+        discard fits;
+        if (! streamSettle(stream, max((size_t) (128U * 1024U), fit.allocation_charge + tunnelInputSegmentSize())))
+            tunnelFailLine(t, l);
     }
-    const uint32_t    preauth_max = kAuthenticationPreAuthPayloadLimit + kAuthenticationServerRequestEnvelopeHeaderSize;
-    buffer_pool_fit_t fit;
-    const bool fits = bufferpoolQueryBestFit(ls->pool, preauth_max, bufferpoolGetSmallBufferPadding(ls->pool), &fit);
-    assert(fits);
-    discard fits;
-    authenticationStreamCompactIncompleteBounded(
-        &ls->read_stream, preauth_max, max((size_t) (128U * 1024U), fit.allocation_charge));
 }
 
 bool authenticationserverDeliverFrame(tunnel_t *t, line_t *l, sbuf_t *frame, uint64_t config, uint64_t stats,
@@ -738,7 +738,7 @@ bool authenticationserverDeliverFrame(tunnel_t *t, line_t *l, sbuf_t *frame, uin
     if (! authenticationserverAppendResponseFrame(l, &message, frame))
     {
         lineReuseBuffer(l, message);
-        authenticationserverCloseLine(t, l, ls, "oversized subscription frame");
+        authenticationserverCloseLine(t, l, "oversized subscription frame");
         return false;
     }
     authenticationserverFinalizeResponseMessage(message, config, stats);

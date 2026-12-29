@@ -1,3 +1,4 @@
+#include "../../Internals/paired_streams.h"
 #include "structure.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_stream.h"
@@ -72,8 +73,7 @@ void reverseserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_conte
     discard wloopDeferCancel(getWorkerLoop(wid), &ts->workers[wid].retry_match);
     for (reverseserver_lstate_t *ls = ts->workers[wid].active; ls; ls = ls->next_active)
     {
-        discard wloopDeferCancel(getWorkerLoop(wid), &ls->wake);
-        tunnelCancelFeedback(&ls->delivery);
+        tunnelWakeCancel(&ls->wake);
         closeDrainCancelTimer(&ls->close_drain);
     }
 }
@@ -90,7 +90,7 @@ void reverseserverStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_
      * PipeTunnel Init messages and from the canceled matching wake. */
     worker->deferred_transfers = 0;
     atomicStore(&worker->incoming, 0);
-    assert(worker->users.head == NULL && worker->reverse_links.head == NULL && worker->drains == NULL);
+    assert(worker->users.head == NULL && worker->reverse_links.head == NULL);
 }
 
 static void replayClose(void *userdata)
@@ -98,7 +98,7 @@ static void replayClose(void *userdata)
     reverseserver_lstate_t *ls   = userdata;
     line_t                 *line = ls->line;
     tunnel_t               *t    = ls->tunnel;
-    if (! tunnelDispatchAdmitCallback(line, t) || ls->phase != kReverseHalfDraining)
+    if (ls->phase != kReverseHalfDraining)
         return;
     size_t   bytes     = 0;
     unsigned remaining = 64;
@@ -113,13 +113,6 @@ static void replayClose(void *userdata)
         {
             reverseserverPumpClose(t, line);
             break;
-        }
-        if (ls->source_paused)
-        {
-            // A departed peer no longer holds the survivor's read side.
-            ls->source_paused = false;
-            tunnelPrevDownstreamResume(t, line);
-            continue;
         }
         if (reverseserverOutputPending(ls))
             break;
@@ -140,7 +133,7 @@ static void replayClose(void *userdata)
             reverseserverCloseLine(t, line);
             break;
         }
-        if (ls->output_paused)
+        if (pairedWaitWritable(t, line, false))
             break;
         sbuf_t *buf = tunnelPopStreamPiece(line, &ls->pending);
         bytes += sbufGetLength(buf);
@@ -155,8 +148,12 @@ static void replayClose(void *userdata)
 void reverseserverPumpClose(tunnel_t *t, line_t *line)
 {
     reverseserver_lstate_t *ls = lineGetState(line, t);
-    if (! wloopDeferPending(&ls->wake) && ! tunnelFeedbackPending(&ls->delivery))
-        discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, replayClose, ls);
+    if (! tunnelWakePending(&ls->wake) &&
+        ! tunnelNotifyPending(t, line, false, kNotifyDelivery | kNotifyGateOpen | kNotifyWritable))
+    {
+        const bool scheduled = tunnelDefer(t, line, &ls->wake, kTunnelWakeOrdinary, replayClose, ls);
+        discard    scheduled;
+    }
 }
 
 void reverseserverFinishHalf(tunnel_t *t, line_t *line)
@@ -180,9 +177,8 @@ void reverseserverFinishHalf(tunnel_t *t, line_t *line)
     receiver->phase        = kReverseHalfDraining;
     receiver->user_line    = from_user ? NULL : survivor;
     receiver->reverse_line = from_user ? survivor : NULL;
-    if (wloopDeferPending(&receiver->wake))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &receiver->wake);
-    tunnelCancelFeedback(&receiver->delivery);
+    tunnelWakeCancel(&receiver->wake);
+    tunnelCancelNotify(t, survivor, false, kNotifyPressure | kNotifyWritable | kNotifyDelivery | kNotifyGateOpen);
     source->phase = kReverseHalfClosed;
     if (receiver->activation == NULL && bufferqueueGetEntryCount(&receiver->pending) == 0 &&
         ! tunnelPayloadPending(survivor, false))
@@ -190,15 +186,14 @@ void reverseserverFinishHalf(tunnel_t *t, line_t *line)
         reverseserverCloseLine(t, survivor);
         return;
     }
-    reverseserver_tstate_t *ts = tunnelGetState(t);
-    closeDrainBeginAt(&receiver->close_drain,
-                      &ts->workers[lineGetWID(survivor)].drains,
-                      closeDrainExpired,
-                      tunnelFinishTimeMS(t, line) + kCloseDrainTimeoutMs);
+    // The survivor stays in the worker's active list through cleanup.
+    closeDrainBeginAt(
+        &receiver->close_drain, NULL, closeDrainExpired, tunnelFinishTimeMS(t, line) + kCloseDrainTimeoutMs);
     if (! closeDrainArm(&receiver->close_drain, getCurrentWorkerLoop()))
     {
         cancelCloseDrain(&receiver->close_drain, "close drain timer refused");
         return;
     }
+    tunnelReleaseUpstreamInput(t, survivor);
     reverseserverPumpClose(t, survivor);
 }

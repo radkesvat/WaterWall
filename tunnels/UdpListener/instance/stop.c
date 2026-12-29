@@ -27,7 +27,11 @@ void udplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle
             localidletableQuiesce(reg->idle_table);
         c_foreach(it, udplistener_endpoint_map_t, reg->endpoints)
         {
-            udplistenerQuiesceDynamicEndpoint(it.ref->second);
+            udplistener_dynamic_endpoint_t *ep = it.ref->second;
+            // Stop owns retirement once worker quiescence has taken over.
+            if (ep->line)
+                tunnelCancelNotify(t, ep->line, false, kNotifyTurn);
+            udplistenerQuiesceDynamicEndpoint(ep);
         }
     }
 }

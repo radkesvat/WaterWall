@@ -1,4 +1,4 @@
-#include "rtmp_session.h"
+#include "rtmp_peer.h"
 
 #include "test_assert.h"
 
@@ -31,7 +31,7 @@ typedef enum negotiation_case_e
 
 typedef struct pair_s
 {
-    rtmp_session_t    *peers[kPeers];
+    rtmp_test_peer_t  *peers[kPeers];
     channel_t          channels[kPeers];
     const uint8_t     *expected[kPeers];
     size_t             expected_length[kPeers];
@@ -51,17 +51,16 @@ static uint8_t download[kTransferSize];
 static void openPair(const char *client_app, const char *client_stream, uint32_t window)
 {
     memset(&pair, 0, sizeof(pair));
-    pair.peers[kClient] =
-        rtmpSessionCreate(false, client_app, client_stream, "rtmp://localhost/waterwall", 16384, window);
-    pair.peers[kServer] = rtmpSessionCreate(true, "waterwall", "tunnel", NULL, 65536, window);
+    pair.peers[kClient] = rtmpPeerCreate(false, client_app, client_stream, "rtmp://localhost/waterwall", 16384, window);
+    pair.peers[kServer] = rtmpPeerCreate(true, "waterwall", "tunnel", NULL, 65536, window);
     TEST_REQUIRE(TEST_FAILURE_EXIT, pair.peers[kClient] && pair.peers[kServer], "create RTMP peers");
-    TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionStart(pair.peers[kClient]), "start client handshake");
+    TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionStart(pair.peers[kClient]->session), "start client handshake");
 }
 
 static void closePair(void)
 {
     for (size_t i = 0; i < kPeers; ++i)
-        rtmpSessionDestroy(pair.peers[i]);
+        rtmpPeerDestroy(pair.peers[i]);
 }
 
 static void expectOutput(size_t peer, const uint8_t *expected, size_t length)
@@ -79,7 +78,7 @@ static bool deliver(size_t peer, size_t fragment, bool *progress)
         return true;
     if (n > fragment)
         n = fragment;
-    if (! rtmpSessionQueueCarrier(pair.peers[peer], input->bytes + input->first, n))
+    if (! rtmpPeerQueueCarrier(pair.peers[peer], input->bytes + input->first, n))
         return false;
     input->first += n;
     if (input->first == input->end)
@@ -135,7 +134,7 @@ static bool capture(size_t peer)
     channel_t *output   = &pair.channels[peer];
     bool       progress = false;
     size_t     n;
-    while ((n = rtmpSessionTakeWire(pair.peers[peer], wire, sizeof(wire), NULL)) != 0)
+    while ((n = rtmpSessionTakeWire(pair.peers[peer]->session, wire, sizeof(wire), NULL)) != 0)
     {
         amendWire(peer, wire, n);
         if (n > sizeof(output->bytes) - output->end)
@@ -151,7 +150,7 @@ static bool capture(size_t peer)
     }
     if (peer == kServer && pair.hold_server_output)
         return progress;
-    while ((n = rtmpSessionTakePlain(pair.peers[peer], plain, sizeof(plain))) != 0)
+    while ((n = rtmpSessionTakePlain(pair.peers[peer]->session, plain, sizeof(plain))) != 0)
     {
         TEST_REQUIRE(TEST_FAILURE_EXIT,
                      n <= pair.expected_length[peer] - pair.received[peer],
@@ -170,11 +169,12 @@ static bool tick(size_t fragment, bool *progress)
     for (size_t peer = 0; peer < kPeers; ++peer)
     {
         bool stepped = false;
-        if (! deliver(peer, fragment, progress) || ! rtmpSessionStep(pair.peers[peer], pair.timestamp, &stepped))
+        if (! deliver(peer, fragment, progress) || ! rtmpPeerStep(pair.peers[peer], pair.timestamp, &stepped))
             return false;
-        if (pair.accept_publication && peer == kServer && rtmpSessionPublishPending(pair.peers[kServer]))
+        if (pair.accept_publication && peer == kServer && rtmpSessionPublishPending(pair.peers[kServer]->session))
         {
-            TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionAccept(pair.peers[kServer]), "accept pending publication");
+            TEST_REQUIRE(
+                TEST_FAILURE_EXIT, rtmpSessionAccept(pair.peers[kServer]->session), "accept pending publication");
             stepped = true;
         }
         bool captured = capture(peer);
@@ -199,8 +199,8 @@ static void requireComplete(void)
 {
     for (size_t i = 0; i < kPeers; ++i)
     {
-        TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionIsActive(pair.peers[i]), "RTMP peer is inactive");
-        TEST_REQUIRE(TEST_FAILURE_EXIT, ! rtmpSessionHasTxTail(pair.peers[i]), "RTMP peer retained plaintext");
+        TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionIsActive(pair.peers[i]->session), "RTMP peer is inactive");
+        TEST_REQUIRE(TEST_FAILURE_EXIT, ! rtmpPeerHasTxTail(pair.peers[i]), "RTMP peer retained plaintext");
         TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, pair.received[i], pair.expected_length[i], "incomplete application stream");
         TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, pair.channels[i].first, pair.channels[i].end, "wire data remained pending");
     }
@@ -214,31 +214,32 @@ static void testStartup(void)
     openPair("waterwall", "tunnel", 256 * 1024);
     expectOutput(kClient, banner, sizeof(banner));
     expectOutput(kServer, request, sizeof(request));
-    TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionQueuePlain(pair.peers[kClient], NULL, 0), "empty app buffer");
-    TEST_REQUIRE(
-        TEST_FAILURE_EXIT, rtmpSessionQueuePlain(pair.peers[kClient], request, sizeof(request)), "early request");
+    TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpPeerQueuePlain(pair.peers[kClient], NULL, 0), "empty app buffer");
+    TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpPeerQueuePlain(pair.peers[kClient], request, sizeof(request)), "early request");
     pump(1);
-    TEST_REQUIRE(
-        TEST_FAILURE_EXIT, rtmpSessionPublishPending(pair.peers[kServer]), "validated publication was not pending");
     TEST_REQUIRE(TEST_FAILURE_EXIT,
-                 ! rtmpSessionIsActive(pair.peers[kServer]),
+                 rtmpSessionPublishPending(pair.peers[kServer]->session),
+                 "validated publication was not pending");
+    TEST_REQUIRE(TEST_FAILURE_EXIT,
+                 ! rtmpSessionIsActive(pair.peers[kServer]->session),
                  "server activated before publication acceptance");
-    TEST_REQUIRE(
-        TEST_FAILURE_EXIT, ! rtmpSessionIsActive(pair.peers[kClient]), "client activated before publish success");
+    TEST_REQUIRE(TEST_FAILURE_EXIT,
+                 ! rtmpSessionIsActive(pair.peers[kClient]->session),
+                 "client activated before publish success");
     TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, pair.received[kServer], 0, "application data bypassed publication");
-    TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionHasTxTail(pair.peers[kClient]), "startup data was lost");
-    TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionQueuePlain(pair.peers[kServer], banner, sizeof(banner)), "early banner");
+    TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpPeerHasTxTail(pair.peers[kClient]), "startup data was lost");
+    TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpPeerQueuePlain(pair.peers[kServer], banner, sizeof(banner)), "early banner");
     pair.accept_publication = true;
     pump(1);
     requireComplete();
     closePair();
 }
 
-static void feedSetup(rtmp_session_t *session, const uint8_t *bytes, size_t length)
+static void feedSetup(rtmp_test_peer_t *session, const uint8_t *bytes, size_t length)
 {
     bool progress;
     TEST_REQUIRE(TEST_FAILURE_EXIT,
-                 rtmpSessionQueueCarrier(session, bytes, length) && rtmpSessionStep(session, 0, &progress) && progress,
+                 rtmpPeerQueueCarrier(session, bytes, length) && rtmpPeerStep(session, 0, &progress) && progress,
                  "process setup input");
 }
 
@@ -252,7 +253,7 @@ static void checkWindowBeforeConnect(bool split)
     for (size_t i = 0; i < 3; ++i)
     {
         const size_t from = i % 2 == 0 ? kClient : kServer;
-        const size_t n    = rtmpSessionTakeWire(pair.peers[from], wire, sizeof(wire), NULL);
+        const size_t n    = rtmpSessionTakeWire(pair.peers[from]->session, wire, sizeof(wire), NULL);
         TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, n, handshake_sizes[i], "handshake output size");
         feedSetup(pair.peers[from ^ 1U], wire, n);
     }
@@ -263,7 +264,8 @@ static void checkWindowBeforeConnect(bool split)
     memcpy(batch, bandwidth, sizeof(bandwidth));
     size_t length = sizeof(bandwidth);
     size_t n;
-    while ((n = rtmpSessionTakeWire(pair.peers[kClient], wire, sizeof(wire), NULL)) != 0 && (wire[0] & 63) == 3)
+    while ((n = rtmpSessionTakeWire(pair.peers[kClient]->session, wire, sizeof(wire), NULL)) != 0 &&
+           (wire[0] & 63) == 3)
     {
         TEST_REQUIRE(TEST_FAILURE_EXIT, n <= sizeof(batch) - length, "setup exceeds input fixture");
         memcpy(batch + length, wire, n);
@@ -281,7 +283,7 @@ static void checkWindowBeforeConnect(bool split)
     }
 
     uint8_t last_window[4] = {0};
-    while ((n = rtmpSessionTakeWire(pair.peers[kServer], wire, sizeof(wire), NULL)) != 0)
+    while ((n = rtmpSessionTakeWire(pair.peers[kServer]->session, wire, sizeof(wire), NULL)) != 0)
     {
         if (n == 16 && wire[0] == 2 && wire[7] == 5)
             memcpy(last_window, wire + 12, sizeof(last_window));
@@ -322,15 +324,15 @@ static void testDuplexCredit(void)
     expectOutput(kServer, upload, sizeof(upload));
     pair.timestamp           = UINT32_MAX - 4U; /* Extended timestamps and wrap while data is sending. */
     pair.hold_input[kClient] = true;            /* Withhold returning ACKs through one full send window. */
-    TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionQueuePlain(pair.peers[kClient], upload, sizeof(upload)), "queue upload");
+    TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpPeerQueuePlain(pair.peers[kClient], upload, sizeof(upload)), "queue upload");
     pump(8191);
-    TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionHasTxTail(pair.peers[kClient]), "send credit did not retain the tail");
+    TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpPeerHasTxTail(pair.peers[kClient]), "send credit did not retain the tail");
     TEST_REQUIRE(TEST_FAILURE_EXIT,
                  pair.received[kServer] > 0 && pair.received[kServer] < RTMP_SESSION_PEER_WINDOW_MIN,
                  "expected partial delivery with peer ACKs held");
 
     TEST_REQUIRE(
-        TEST_FAILURE_EXIT, rtmpSessionQueuePlain(pair.peers[kServer], download, sizeof(download)), "queue download");
+        TEST_FAILURE_EXIT, rtmpPeerQueuePlain(pair.peers[kServer], download, sizeof(download)), "queue download");
     pair.hold_input[kClient] = false;
     pump(7919);
     requireComplete();
@@ -340,7 +342,7 @@ static void testDuplexCredit(void)
 static void testLargeWindowBacklog(void)
 {
     /* Hold return ACKs and application delivery. Both bursts fit in the
-     * advertised window, even while decoded bytes share space with raw input. */
+     * advertised window while application output remains paused. */
     enum
     {
         kFirst  = 1024 * 1024 - 8192,
@@ -357,14 +359,13 @@ static void testLargeWindowBacklog(void)
     pair.hold_input[kClient] = true;
     pair.hold_server_output  = true;
     TEST_REQUIRE(
-        TEST_FAILURE_EXIT, rtmpSessionQueuePlain(pair.peers[kClient], bytes, kFirst), "queue full transmit budget");
+        TEST_FAILURE_EXIT, rtmpPeerQueuePlain(pair.peers[kClient], bytes, kFirst), "queue a large first burst");
     pump(65536);
     TEST_REQUIRE(
-        TEST_FAILURE_EXIT, rtmpSessionQueuePlain(pair.peers[kClient], bytes + kFirst, kSecond), "queue second burst");
+        TEST_FAILURE_EXIT, rtmpPeerQueuePlain(pair.peers[kClient], bytes + kFirst, kSecond), "queue second burst");
     pump(65536);
-    TEST_REQUIRE(TEST_FAILURE_EXIT, ! rtmpSessionHasTxTail(pair.peers[kClient]), "large advertised window was ignored");
-    TEST_EQUAL_SIZE(
-        TEST_FAILURE_EXIT, rtmpSessionPendingRx(pair.peers[kServer]), sizeof(bytes), "paused receive backlog");
+    TEST_REQUIRE(TEST_FAILURE_EXIT, ! rtmpPeerHasTxTail(pair.peers[kClient]), "large advertised window was ignored");
+    TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, rtmpPeerPendingRx(pair.peers[kServer]), sizeof(bytes), "paused receive backlog");
     pair.hold_input[kClient] = false;
     pair.hold_server_output  = false;
     pump(65536);
@@ -380,12 +381,12 @@ static void testDecodedEntryLimit(void)
     pair.accept_publication = true;
     pump(65536);
 
-    /* The final raw entry must yield its slot to the decoded record. */
+    /* The decoded queue must accommodate exactly 1024 complete messages. */
     pair.hold_server_output = true;
     expectOutput(kServer, bytes, sizeof(bytes));
     for (size_t i = 0; i < sizeof(bytes); ++i)
     {
-        TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionQueuePlain(pair.peers[kClient], bytes + i, 1), "queue one byte");
+        TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpPeerQueuePlain(pair.peers[kClient], bytes + i, 1), "queue one byte");
         pump(65536);
     }
     pair.hold_server_output = false;
@@ -415,9 +416,10 @@ static void requireNegotiationRejected(const char *app, const char *stream, nego
                  negotiation == kNegotiationNormal || pair.negotiation_edited,
                  "negotiation fixture did not find the expected command value");
     TEST_REQUIRE(TEST_FAILURE_EXIT, rejected, "RTMP mismatch did not fail");
-    TEST_REQUIRE(TEST_FAILURE_EXIT, ! rtmpSessionIsActive(pair.peers[kClient]), "mismatch activated RTMP client");
+    TEST_REQUIRE(
+        TEST_FAILURE_EXIT, ! rtmpSessionIsActive(pair.peers[kClient]->session), "mismatch activated RTMP client");
     TEST_REQUIRE(TEST_FAILURE_EXIT,
-                 ! rtmpSessionPublishPending(pair.peers[kServer]),
+                 ! rtmpSessionPublishPending(pair.peers[kServer]->session),
                  "mismatched publication was available for acceptance");
     closePair();
 }
@@ -439,10 +441,10 @@ static void testQueuedInput(void)
     pair.accept_publication = true;
     pump(4096);
     expectOutput(kServer, bytes, 2);
-    rtmp_session_t *client = pair.peers[kClient];
+    rtmp_test_peer_t *client = pair.peers[kClient];
     for (unsigned i = 0; i < 2; ++i)
     {
-        TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpSessionQueuePlain(client, bytes + i, 1), "queue application byte");
+        TEST_REQUIRE(TEST_FAILURE_EXIT, rtmpPeerQueuePlain(client, bytes + i, 1), "queue application byte");
         pump(4096);
         TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, pair.received[kServer], i + 1, "queued plaintext was not delivered");
     }
@@ -451,56 +453,57 @@ static void testQueuedInput(void)
 
     openPair("waterwall", "tunnel", 256 * 1024);
     const uint8_t   version = 3;
-    rtmp_session_t *server  = pair.peers[kServer];
-    bool            progress;
+    rtmp_session_t *server  = pair.peers[kServer]->session;
     TEST_REQUIRE(TEST_FAILURE_EXIT,
-                 rtmpSessionQueueCarrier(server, &version, 1) && rtmpSessionPendingRx(server) == 1,
-                 "queued carrier byte was not charged");
-    TEST_REQUIRE(TEST_FAILURE_EXIT,
-                 rtmpSessionStep(server, 0, &progress) && progress && rtmpSessionPendingRx(server) == 0,
-                 "queued carrier byte was not decoded");
+                 rtmpSessionReceive(server, &version, 1, false) && ! rtmpSessionDecodedBytes(server) &&
+                     ! rtmpSessionPeekWire(server, false),
+                 "partial carrier handshake emitted output");
     closePair();
 }
 
-static void testSessionAdmission(void)
+static void checkDecodedOverflow(size_t block, unsigned count)
 {
-    const uint8_t byte = 0xff;
-    openPair("waterwall", "tunnel", 256 * 1024);
-    for (unsigned i = 0; i < 1024; ++i)
-        TEST_REQUIRE(TEST_FAILURE_EXIT,
-                     rtmpSessionQueueCarrier(pair.peers[kServer], &byte, 1),
-                     "receive entry budget refused too early");
-    TEST_REQUIRE(TEST_FAILURE_EXIT,
-                 ! rtmpSessionQueueCarrier(pair.peers[kServer], &byte, 1),
-                 "receive accepted more than 1024 retained entries");
-    bool progress;
-    TEST_REQUIRE(TEST_FAILURE_EXIT,
-                 ! rtmpSessionStep(pair.peers[kServer], 0, &progress),
-                 "entry refusal did not fail the stream");
-    closePair();
-
-    /* A 2 MiB receive window adds 2 MiB of headroom above the 512 KiB high watermark. */
     openPair("waterwall", "tunnel", 2 * 1024 * 1024);
-    for (unsigned i = 0; i < 5; ++i)
-        TEST_REQUIRE(TEST_FAILURE_EXIT,
-                     rtmpSessionQueueCarrier(pair.peers[kServer], upload, 512 * 1024),
-                     "receive byte budget refused too early");
+    pair.accept_publication = true;
+    pump(65536);
+    pair.hold_server_output = true;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        TEST_REQUIRE(
+            TEST_FAILURE_EXIT, rtmpPeerQueuePlain(pair.peers[kClient], upload, block), "queue a decoded-budget burst");
+        pump(65536);
+    }
+    TEST_EQUAL_SIZE(TEST_FAILURE_EXIT,
+                    rtmpSessionDecodedBytes(pair.peers[kServer]->session),
+                    count * block,
+                    "decoded receive budget");
+    TEST_REQUIRE(
+        TEST_FAILURE_EXIT, rtmpPeerQueuePlain(pair.peers[kClient], upload, 1), "queue one byte over the decoded limit");
+    bool rejected = false;
+    for (unsigned step = 0; step < 16; ++step)
+    {
+        bool progress;
+        if (! tick(65536, &progress))
+        {
+            rejected = true;
+            break;
+        }
+        if (! progress)
+            break;
+    }
     TEST_REQUIRE(TEST_FAILURE_EXIT,
-                 ! rtmpSessionQueueCarrier(pair.peers[kServer], &byte, 1),
-                 "receive exceeded high watermark plus window");
+                 rejected && ! rtmpSessionIsActive(pair.peers[kServer]->session),
+                 "decoded receive budget overflow did not stop the session");
     closePair();
+}
 
-    openPair("waterwall", "tunnel", 256 * 1024);
-    TEST_REQUIRE(TEST_FAILURE_EXIT,
-                 rtmpSessionQueuePlain(pair.peers[kClient], upload, sizeof(upload)),
-                 "transmit byte budget refused too early");
-    TEST_REQUIRE(TEST_FAILURE_EXIT,
-                 ! rtmpSessionQueuePlain(pair.peers[kClient], upload, 256 * 1024),
-                 "transmit accepted more than 1 MiB of retained input");
-    TEST_REQUIRE(TEST_FAILURE_EXIT,
-                 rtmpSessionPeekWire(pair.peers[kClient], false) == 0,
-                 "failed stream still exposed wire data");
-    closePair();
+static void testDecodedOverflow(void)
+{
+    /* A 2 MiB receive window leaves space for that window of decoded
+     * messages above the 512 KiB high watermark. Tiny messages can reach
+     * the independent entry bound first. */
+    checkDecodedOverflow(512 * 1024, 5);
+    checkDecodedOverflow(1, 1024);
 }
 
 int main(void)
@@ -511,7 +514,7 @@ int main(void)
     TEST_RUN_CASE(testLargeWindowBacklog);
     TEST_RUN_CASE(testDecodedEntryLimit);
     TEST_RUN_CASE(testProfileMismatch);
-    TEST_RUN_CASE(testSessionAdmission);
+    TEST_RUN_CASE(testDecodedOverflow);
     TEST_RUN_CASE(testQueuedInput);
     return 0;
 }

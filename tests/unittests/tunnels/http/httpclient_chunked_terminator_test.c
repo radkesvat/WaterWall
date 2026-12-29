@@ -48,6 +48,7 @@ static void fixtureSetup(httpclient_chunked_fixture_t *fixture)
     tunnelBind(fixture->prev, fixture->http);
     tunnelBind(fixture->http, fixture->next);
 
+    fixture->http->onProtocolProgress = httpclientProgress;
     fixture->http->onLineCleanup = httpclientCleanupLine;
     fixture->http->fnInitU    = responseInit;
     fixture->http->fnPayloadD = httpclientTunnelDownstreamPayload;
@@ -106,14 +107,34 @@ static void caseTerminatorSplitAcrossPayloadsResumesAndDropsTrailingBytes(void)
     twfRequire(lineIsAlive(fixture.line), "HttpClient closed a single-mode line at response body end");
     twfRequireEqualU32(fixture.trace.next_finish, 0, "HttpClient finished the transport at response body end");
     twfRequireEqualU32(fixture.trace.prev_finish, 0, "HttpClient reflected response body end into Finish");
-    twfRequire(bufferstreamGetLength(&ls->in_stream) == 0, "HttpClient retained chunk trailer bytes");
+    twfRequire(! tunnelInputHasItem(fixture.http, fixture.line, false), "HttpClient retained chunk trailer bytes");
 
     fixtureFeed(&fixture, "x");
 
-    twfRequire(bufferstreamGetLength(&ls->in_stream) == 0, "HttpClient buffered bytes after response completion");
+    twfRequire(! tunnelInputHasItem(fixture.http, fixture.line, false),
+               "HttpClient buffered bytes after response completion");
     twfRequireEqualU32(fixture.trace.prev_payload, 1, "HttpClient forwarded trailing response bytes");
 
     fixtureTeardown(&fixture);
+}
+
+/* Stop at the header boundary to inspect the untouched body in the
+ * same protected slot as the production parser. */
+static bool           header_accepted;
+static size_t         header_body_bytes;
+static input_result_t inspectHeader(tunnel_t *t, line_t *l, input_t *input)
+{
+    stream_input_t *wire = inputStream(input);
+    header_accepted      = httpclientTransportHandleHttp1ResponseHeaderPhase(t, l, lineGetState(l, t));
+    header_body_bytes    = streamAvailable(wire);
+    if (header_accepted && header_body_bytes)
+    {
+        if (header_body_bytes > 1)
+            streamConsume(wire, header_body_bytes - 1);
+        const uint8_t *tail = streamPeek(wire, 1);
+        twfRequire(tail && *tail == 'b', "header parsing changed the trailing body");
+    }
+    return kInputReady;
 }
 
 static void caseHeaderLimitExcludesDeliveredBody(unsigned mode)
@@ -133,16 +154,15 @@ static void caseHeaderLimitExcludesDeliveredBody(unsigned mode)
         memoryCopy(sbufGetMutablePtr(input), header, header_length);
     else if (mode == 1)
         memoryCopy((uint8_t *) sbufGetMutablePtr(input) + kHttp1MaxHeaderBytes, "\r\n\r\n", 4);
-    bufferstreamPush(&ls->in_stream, input);
-    bool accepted = httpclientTransportHandleHttp1ResponseHeaderPhase(fixture.http, fixture.line, ls);
-    twfRequire(accepted == (mode == 0), "HTTP header admission used the complete delivery length");
-    if (accepted)
+    fixture.http->fnPayloadD = inspectHeader;
+    tunnelDownstreamPayload(fixture.http, fixture.line, input);
+    twfRequire(header_accepted == (mode == 0), "HTTP header admission used the complete delivery length");
+    if (header_accepted)
     {
         twfRequire(ls->h1_headers_parsed, "valid coalesced HTTP headers were not parsed");
-        twfRequire(bufferstreamGetLength(&ls->in_stream) == length - header_length,
+        twfRequire(header_body_bytes == length - header_length &&
+                       tunnelInputBytes(fixture.http, fixture.line, false) == 1,
                    "header parsing lost or consumed the following body");
-        twfRequire(bufferstreamViewByteAt(&ls->in_stream, length - header_length - 1) == 'b',
-                   "header parsing changed the trailing body");
     }
     fixtureTeardown(&fixture);
 }

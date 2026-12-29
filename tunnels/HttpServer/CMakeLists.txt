@@ -2,7 +2,6 @@ add_library(HttpServer STATIC
                     instance/create.c
                     instance/settings.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     common/helpers.c
                     common/http_base64.c
@@ -16,13 +15,13 @@ add_library(HttpServer STATIC
                     upstream/init.c
                     upstream/fin.c
                     upstream/payload.c
-                    upstream/pause.c
-                    upstream/resume.c
+
+
                     downstream/est.c
                     downstream/fin.c
                     downstream/payload.c
-                    downstream/pause.c
-                    downstream/resume.c
+
+
 )
 
 target_include_directories(HttpServer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

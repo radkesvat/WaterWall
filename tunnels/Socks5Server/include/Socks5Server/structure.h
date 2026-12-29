@@ -68,7 +68,6 @@ typedef enum socks5server_phase_e
     kSocks5ServerPhaseWaitAuth,
     kSocks5ServerPhaseWaitRequest,
     kSocks5ServerPhaseConnectStarting,
-    kSocks5ServerPhaseTcpEstablished,
     kSocks5ServerPhaseUdpControl,
     kSocks5ServerPhaseClosing
 } socks5server_phase_t;
@@ -94,20 +93,15 @@ typedef struct socks5server_lstate_s
 {
     tunnel_t                             *tunnel;
     line_t                               *line;
-    buffer_stream_t                       in_stream;
     socks5server_remote_map_t             udp_remote_lines;
-    line_t                               *client_line;
+    line_t                               *client_line; // Each linked UDP remote owns one client reference.
     user_handle_t                         user_handle;
     socks5server_remote_key_t            *remote_key;
     udplistener_dynamic_endpoint_handle_t dynamic_handle;
     socks5server_phase_t                  phase;
     socks5server_line_kind_t              kind;
 
-    bool next_initialized : 1;
-    bool pending_read_pause : 1; // Replay only a Pause received before the next side was initialized.
-    bool connect_reply_sent : 1;
-    bool client_line_ref_held : 1;
-    bool udp_first_payload_validated : 1;
+    bool udp_first_payload_validated;
 } socks5server_lstate_t;
 
 enum
@@ -119,21 +113,16 @@ enum
 
 WW_EXPORT void         socks5serverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *socks5serverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t socks5serverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void socks5serverTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool socks5serverTunnelDescribe(tunnel_t *t, topology_t *graph);
 void socks5serverTunnelOnPrepare(tunnel_t *t);
 
 void socks5serverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void socks5serverTunnelUpstreamEst(tunnel_t *t, line_t *l);
 void socks5serverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void socks5serverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void socks5serverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void socks5serverTunnelUpstreamResume(tunnel_t *t, line_t *l);
+input_result_t socks5serverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void socks5serverTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void socks5serverTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void socks5serverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void socks5serverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void socks5serverTunnelDownstreamResume(tunnel_t *t, line_t *l);
+input_result_t socks5serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);

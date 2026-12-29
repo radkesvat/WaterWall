@@ -10,7 +10,7 @@ void connectionfisherclientTunnelUpstreamFinish(tunnel_t *t, line_t *line)
         return;
     }
 
-    if (bufferqueueGetEntryCount(&ls->pending_up) == 0)
+    if (! tunnelInputHasItem(t, line, true))
         return;
     if (ls->open_child_count == 0 || getHRTimeUs() / 1000U >= ls->selection_deadline_ms)
     {
@@ -21,6 +21,6 @@ void connectionfisherclientTunnelUpstreamFinish(tunnel_t *t, line_t *line)
     /* A probe can still succeed. Keep this exact race and its original
      * timeout until a child posts the transfer or the last candidate fails. */
     tunnelDeferFinish(t, line);
-    if (! tunnelRetainDrain(t, line, &ls->selection_timeout))
+    if (! tunnelWakeAllowDrain(&ls->wake))
         tunnelFailLine(t, line);
 }

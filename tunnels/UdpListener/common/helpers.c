@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "net/tunnel_dispatch.h"
 
 void udplistenerOnConnectionExpire(local_idle_item_t *idle_udp)
 {
@@ -43,7 +44,7 @@ static bool idleLineMatchesPacket(const udplistener_lstate_t *ls, const udp_payl
 }
 
 // payload that comes here has passed filtering (whitelist, etc that we gave socketmanager) and is ready to be processed
-static udplistener_lstate_t *resolvePeer(udp_payload_t *data)
+static udplistener_lstate_t *resolvePeer(udp_payload_t *data, bool *created)
 {
     udpsock_t          *sock  = data->sock;
     tunnel_t           *t     = data->tunnel;
@@ -103,48 +104,63 @@ static udplistener_lstate_t *resolvePeer(udp_payload_t *data)
     idle->userdata  = ls;
     ls->idle_handle = idle;
 
-    if (! lineCallWithRef(l, tunnelNextUpstreamInit, t) || ! lineCanStartWork(l, t) || ls->idle_handle == NULL ||
-        udpsockIsRetired(sock))
-        return NULL;
+    *created = true;
     return ls;
 }
 
-static void deliverAfterInit(void *userdata)
+static bool peerActive(const udplistener_lstate_t *ls)
 {
-    udplistener_lstate_t *ls = userdata;
     if (ls->source_kind == kUdpListenerSourceStatic)
-    {
-        if (udpsockIsRetired(ls->uio))
-            goto drop;
-    }
-    else
-    {
-        udplistener_dynamic_endpoint_t *ep = udplistenerFindDynamicEndpoint(ls->tunnel, ls->dynamic_handle);
-        if (ep == NULL || ep->state != kDynamicEndpointActive || ep->line != ls->line)
-            goto drop;
-    }
-    udpIngressDeliver(&ls->ingress, ls->line, ls->tunnel, tunnelNextUpstreamPayload, deliverAfterInit, ls);
-    return;
-
-drop:
-    udpIngressDrop(&ls->ingress, ls->line);
+        return ! udpsockIsRetired(ls->uio);
+    const udplistener_dynamic_endpoint_t *ep = udplistenerFindDynamicEndpoint(ls->tunnel, ls->dynamic_handle);
+    return ep && ep->state == kDynamicEndpointActive && ep->line == ls->line;
 }
 
-void udplistenerReceive(udplistener_lstate_t *ls, sbuf_t *buf)
+void udplistenerProgress(tunnel_t *t, line_t *line)
 {
-    if (ls->read_paused || ! lineCanStartWork(ls->line, ls->tunnel) || ! tunnelCanSend(ls->tunnel, ls->line, true))
-        lineReuseBuffer(ls->line, buf);
+    if (tunnelNotified(t, line, false, kNotifyTurn))
+    {
+        tunnelCloseFrom(t, line);
+        return;
+    }
+    udplistener_lstate_t *ls = lineGetState(line, t);
+    if (peerActive(ls))
+        udpIngressDeliver(&ls->ingress, line, t, tunnelNextUpstreamPayload);
     else
-        udpIngressReceive(&ls->ingress,
-                          ls->line,
-                          ls->tunnel,
-                          true,
-                          buf,
-                          ls->idle_handle,
-                          kUdpKeepExpireTime,
-                          tunnelNextUpstreamPayload,
-                          deliverAfterInit,
-                          ls);
+        udpIngressDrop(&ls->ingress, line, t);
+}
+
+typedef struct
+{
+    udplistener_lstate_t *peer;
+    sbuf_t               *buf;
+    bool                  created;
+} listener_input_t;
+
+static void receiveDatagram(void *context)
+{
+    const listener_input_t *input = context;
+    udplistener_lstate_t   *ls    = input->peer;
+    tunnel_t               *t     = ls->tunnel;
+    line_t                 *line  = ls->line;
+    if (input->created)
+        tunnelNextUpstreamInit(t, line);
+    // Init can seal the edge, retire the socket or withdraw the dynamic endpoint.
+    if (! tunnelCanSend(t, line, true) || (input->created && ! peerActive(ls)))
+    {
+        lineReuseBuffer(line, input->buf);
+        return;
+    }
+    udpIngressReceive(
+        &ls->ingress, line, t, true, input->buf, ls->idle_handle, kUdpKeepExpireTime, tunnelNextUpstreamPayload);
+}
+
+void udplistenerReceive(udplistener_lstate_t *ls, sbuf_t *buf, bool created)
+{
+    listener_input_t input = {.peer = ls, .buf = buf, .created = created};
+    buffer_pool_t   *pool  = lineGetBufferPool(ls->line);
+    if (! tunnelRunRoot(ls->tunnel, ls->line, receiveDatagram, &input))
+        bufferpoolReuseBuffer(pool, buf);
 }
 
 void onUdpListenerFilteredPayloadReceived(wevent_t *ev)
@@ -152,12 +168,13 @@ void onUdpListenerFilteredPayloadReceived(wevent_t *ev)
     udp_payload_t *data = weventGetUserdata(ev);
     assert(currentThreadOwnsWorker(data->wid));
     udplistener_lstate_t *ls = NULL;
+    bool                  created = false;
     if (! udpsockIsRetired(data->sock) && ! wloopIsQuiescing(weventGetLoop(ev)))
-        ls = resolvePeer(data);
+        ls = resolvePeer(data, &created);
 
     if (ls == NULL)
         bufferpoolReuseBuffer(getWorkerBufferPool(data->wid), data->buf);
     else
-        udplistenerReceive(ls, data->buf);
+        udplistenerReceive(ls, data->buf, created);
     udppayloadDestroy(data);
 }

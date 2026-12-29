@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
 
@@ -64,6 +65,9 @@ static const uint32_t kTesterServerPacketIpv4TransportChunkSizes[kTesterServerCh
 
 enum
 {
+    // TesterClient sends a sequence for each worker, with flow IDs 0 through 253.
+    kTesterServerFlowCount                   = 254,
+    kTesterServerResponseBatch               = 64,
     kTesterServerPacketIpv4RequestSourcePort = 40123,
     kTesterServerPacketIpv4RequestDestPort   = 40234,
     // Minimal IPv4 header plus the two transport ports: everything the shared
@@ -493,11 +497,26 @@ void testerserverFail(tunnel_t *t, line_t *l, const char *reason)
 
 void testerserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
-    testerserver_lstate_t *ls     = lineGetState(l, t);
-    const bool             failed = reason == kLineCleanupAbort && ! ls->terminal_failure;
+    testerserver_lstate_t *ls        = lineGetState(l, t);
+    const bool             aborted   = reason == kLineCleanupAbort && ! ls->terminal_failure;
+    const bool             submitted = ls->response_ready && ls->response_sent;
     testerserverLinestateDestroy(ls);
-    if (failed && ! wloopIsQuiescing(getCurrentWorkerLoop()))
+    if (! aborted || wloopIsQuiescing(getCurrentWorkerLoop()))
+        return;
+    if (! submitted)
+    {
         testerserverReportFailure(l, "stream aborted before the exchange settled");
+        return;
+    }
+
+    // The verified client can start tearing down a split carrier before this
+    // worker quiesces. An Abort that precedes shutdown must still fail the run.
+    LOGW("TesterServer: worker %u stream aborted after response submission", (unsigned) lineGetWID(l));
+    if (! signalmanagerRequestShutdownPreservingAcceptedStatus(1))
+    {
+        LOGF("TesterServer: worker %u stream aborted, orderly shutdown unavailable", (unsigned) lineGetWID(l));
+        abortProgramNow(1);
+    }
 }
 
 uint8_t testerserverGetChunkCount(tunnel_t *t)
@@ -613,6 +632,49 @@ sbuf_t *testerserverCreatePayload(tunnel_t *t, line_t *l, uint8_t chunk_index, u
     return buf;
 }
 
+/* A normal test sequence can cross TCP deliveries or several UDP
+ * datagrams. Verify the complete item once, retaining only an offset
+ * into the deterministic pattern for the next arrival. */
+bool testerserverVerifyStreamInput(tunnel_t *t, line_t *l, const sbuf_t *buf)
+{
+    testerserver_lstate_t *ls        = lineGetState(l, t);
+    const uint8_t         *bytes     = sbufGetRawPtr(buf);
+    size_t                 available = sbufGetLength(buf);
+    assert(! sbufIsSplice(buf));
+    while (available != 0)
+    {
+        const uint8_t  index = ls->request_rx_index;
+        const uint32_t size  = testerserverGetChunkSize(t, index);
+        const uint32_t count = (uint32_t) min(available, (size_t) (size - ls->request_rx_offset));
+        if (index == 0 && ls->request_rx_offset == 0)
+            ls->flow_id = testerserverDecodeFlowId(bytes[0], kTesterServerDirectionRequest);
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const uint32_t offset  = ls->request_rx_offset + i;
+            const uint8_t expected = testerserverPatternByte(offset, index, ls->flow_id, kTesterServerDirectionRequest);
+            if (bytes[i] != expected)
+            {
+                LOGE("TesterServer: worker %u request chunk %u mismatch at byte %u (expected=0x%02x actual=0x%02x)",
+                     (unsigned) lineGetWID(l),
+                     (unsigned) index,
+                     (unsigned) offset,
+                     (unsigned) expected,
+                     (unsigned) bytes[i]);
+                return false;
+            }
+        }
+        available -= count;
+        bytes += count;
+        ls->request_rx_offset += count;
+        if (ls->request_rx_offset == size)
+        {
+            ++ls->request_rx_index;
+            ls->request_rx_offset = 0;
+        }
+    }
+    return true;
+}
+
 bool testerserverVerifyChunk(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t chunk_index,
                              testerserver_direction_e direction, uint32_t *bad_offset, uint8_t *expected,
                              uint8_t *actual)
@@ -678,8 +740,38 @@ bool testerserverVerifyChunk(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t chunk_
     return true;
 }
 
+static void queuePacketReply(tunnel_t *t, line_t *l, sbuf_t *request, uint8_t index)
+{
+    testerserver_lstate_t *ls = lineGetState(l, t);
+    // All flows can converge on one worker. Allow one complete batch per
+    // supported flow and return capacity as replies leave the queue.
+    const size_t limit = (size_t) kTesterServerFlowCount * testerserverGetChunkCount(t);
+    if (bufferqueueGetEntryCount(&ls->response_queue) >= limit)
+    {
+        lineReuseBuffer(l, request);
+        testerserverFail(t, l, "packet reply queue is full");
+        return;
+    }
+
+    // Construct the reply while this request's verified flow id is current.
+    sbuf_t *reply =
+        testerserverCreatePayload(t, l, index, 0, testerserverGetChunkSize(t, index), kTesterServerDirectionResponse);
+    lineReuseBuffer(l, request);
+    bufferqueuePushBack(&ls->response_queue, reply);
+    testerserverScheduleResponseSend(t, l, ls);
+}
+
+static void testerserverHandlePacketStatelessRequestPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+
 void testerserverHandlePacketRequestPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
+    const testerserver_tstate_t *ts = tunnelGetState(t);
+    if (ts->packet_stateless)
+    {
+        testerserverHandlePacketStatelessRequestPayload(t, l, buf);
+        return;
+    }
+
     testerserver_lstate_t *ls          = lineGetState(l, t);
     uint32_t               bad_offset  = 0;
     uint8_t                expected    = 0;
@@ -710,17 +802,8 @@ void testerserverHandlePacketRequestPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    sbuf_t *response_buf = testerserverCreatePayload(t,
-                                                     l,
-                                                     ls->request_rx_index,
-                                                     0,
-                                                     testerserverGetChunkSize(t, ls->request_rx_index),
-                                                     kTesterServerDirectionResponse);
-
-    lineReuseBuffer(l, buf);
-    ls->request_rx_index += 1;
-    bufferqueuePushBack(&ls->response_queue, response_buf);
-    testerserverScheduleResponseSend(t, l, ls);
+    const uint8_t index = ls->request_rx_index++;
+    queuePacketReply(t, l, buf, index);
 }
 
 static bool testerserverInferPacketChunkIndex(tunnel_t *t, sbuf_t *buf, uint8_t *chunk_index_out)
@@ -752,7 +835,7 @@ static bool testerserverVerifyStatelessPacketChunk(tunnel_t *t, line_t *l, sbuf_
             t, l, buf, chunk_index, kTesterServerDirectionRequest, bad_offset, expected, actual);
     }
 
-    for (uint16_t flow_id = 0; flow_id < 254U; ++flow_id)
+    for (uint16_t flow_id = 0; flow_id < kTesterServerFlowCount; ++flow_id)
     {
         ls->flow_id = (uint8_t) flow_id;
         if (testerserverVerifyChunk(
@@ -766,13 +849,12 @@ static bool testerserverVerifyStatelessPacketChunk(tunnel_t *t, line_t *l, sbuf_
     return false;
 }
 
-void testerserverHandlePacketStatelessRequestPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static void testerserverHandlePacketStatelessRequestPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
-    testerserver_lstate_t *ls          = lineGetState(l, t);
-    uint32_t               bad_offset  = 0;
-    uint8_t                expected    = 0;
-    uint8_t                actual      = 0;
-    uint8_t                chunk_index = 0;
+    uint32_t bad_offset  = 0;
+    uint8_t  expected    = 0;
+    uint8_t  actual      = 0;
+    uint8_t  chunk_index = 0;
 
     if (! testerserverInferPacketChunkIndex(t, buf, &chunk_index))
     {
@@ -797,39 +879,37 @@ void testerserverHandlePacketStatelessRequestPayload(tunnel_t *t, line_t *l, sbu
         return;
     }
 
-    sbuf_t *response_buf = testerserverCreatePayload(
-        t, l, chunk_index, 0, testerserverGetChunkSize(t, chunk_index), kTesterServerDirectionResponse);
+    queuePacketReply(t, l, buf, chunk_index);
+}
 
-    lineReuseBuffer(l, buf);
-    ls->request_rx_index += 1;
-    bufferqueuePushBack(&ls->response_queue, response_buf);
-    testerserverScheduleResponseSend(t, l, ls);
+static bool packetReplyReady(const testerserver_lstate_t *ls)
+{
+    return ! ls->packet_paused && bufferqueueGetEntryCount(&ls->response_queue) != 0;
 }
 
 void testerserverScheduleResponseSend(tunnel_t *t, line_t *l, testerserver_lstate_t *ls)
 {
-    testerserver_tstate_t *ts = tunnelGetState(t);
-
-    if (ls->terminal_failure || ls->response_send_scheduled || ls->response_sent || ls->response_paused)
-    {
+    const testerserver_tstate_t *ts = tunnelGetState(t);
+    if (ls->terminal_failure || ls->response_send_scheduled)
         return;
-    }
 
     if (ts->packet_mode)
     {
-        if (bufferqueueGetEntryCount(&ls->response_queue) == 0)
-        {
+        if (! packetReplyReady(ls))
             return;
-        }
     }
-    else if (! tunnelCanSend(t, l, false) || (! ts->streaming_response && ! ls->response_ready) ||
-             ls->response_tx_index >= ls->request_rx_index)
-    {
+    else if (ls->response_sent || (! ts->streaming_response && ! ls->response_ready) ||
+             ls->response_tx_index >= ls->request_rx_index || tunnelProduceDownstream(t, l) != kTunnelFlowProceed)
         return;
-    }
 
-    ls->response_send_scheduled            = true;
-    const line_task_submit_result_e result = lineScheduleTask(l, testerserverResponseSendTask, t, NULL);
+    // A queued request can extend the prefix, but cannot bypass a split delay.
+    const bool split = ! ts->packet_mode && ts->max_payload_size && ls->split_payloads_sent >= ts->split_payload_burst;
+    if (split)
+        ls->split_payloads_sent = 0;
+    ls->response_send_scheduled = true;
+    const line_task_submit_result_e result =
+        split ? lineScheduleDelayedTask(l, testerserverResponseSendTask, ts->split_payload_delay_ms, t, NULL)
+              : lineScheduleTask(l, testerserverResponseSendTask, t, NULL);
     if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
     {
         ls->response_send_scheduled = false;
@@ -838,110 +918,75 @@ void testerserverScheduleResponseSend(tunnel_t *t, line_t *l, testerserver_lstat
     }
     else
     {
-        assert(result == kLineTaskSubmitAcceptedAsync);
+        assert(result ==
+               (split && ts->split_payload_delay_ms ? kLineTaskSubmitTimerArmed : kLineTaskSubmitAcceptedAsync));
     }
 }
 
-static void testerserverBurstSettled(void *userdata)
+static void continueResponseSend(tunnel_t *t, line_t *l, testerserver_lstate_t *ls)
 {
-    testerserver_lstate_t       *ls = userdata;
-    tunnel_t                    *t  = ls->tunnel;
-    line_t                      *l  = ls->line;
-    const testerserver_tstate_t *ts = tunnelGetState(t);
-    if (ts->packet_mode)
-    {
-        ls->response_send_scheduled = false;
-        if (ls->terminal_failure)
-            return;
-        const uint8_t count = testerserverGetChunkCount(t);
-        if (ls->request_rx_index == count && ls->response_tx_index == count &&
-            bufferqueueGetEntryCount(&ls->response_queue) == 0)
-            ls->response_sent = true;
-        else
-            testerserverScheduleResponseSend(t, l, ls);
-        return;
-    }
-    if (ls->response_paused || ls->response_tx_index == ls->request_rx_index || ! tunnelCanSend(t, l, false))
-    {
-        ls->response_send_scheduled = false;
-        ls->split_payloads_sent     = 0;
-        return;
-    }
+    ls->response_send_scheduled = false;
+    if (ls->response_tx_index == ls->request_rx_index && ! tunnelPayloadPending(l, true))
+        ls->split_payloads_sent = 0;
+    testerserverScheduleResponseSend(t, l, ls);
+}
 
-    // A queued request can extend the writable prefix. Resume must not
-    // start a second sender or bypass the configured inter-burst delay.
-    if (ts->max_payload_size == 0 || ls->split_payloads_sent < ts->split_payload_burst)
-    {
-        ls->response_send_scheduled = false;
-        testerserverScheduleResponseSend(t, l, ls);
-        return;
-    }
+void testerserverOnProduce(tunnel_t *t, line_t *l)
+{
+    continueResponseSend(t, l, lineGetState(l, t));
+}
 
-    ls->split_payloads_sent                = 0;
-    const uint32_t                  delay  = ts->split_payload_delay_ms;
-    const line_task_submit_result_e result = lineScheduleDelayedTask(l, testerserverResponseSendTask, delay, t, NULL);
-    if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
-    {
-        ls->response_send_scheduled = false;
-        LOGE("TesterServer: failed to schedule split response progress");
-        testerserverFail(t, l, "response progress task admission failed");
-    }
-    else
-    {
-        assert(result == (delay == 0 ? kLineTaskSubmitAcceptedAsync : kLineTaskSubmitTimerArmed));
-    }
+void testerserverPacketSettled(tunnel_t *t, line_t *l)
+{
+    testerserver_lstate_t *ls   = lineGetState(l, t);
+    ls->response_send_scheduled = false;
+    testerserverScheduleResponseSend(t, l, ls);
 }
 
 void testerserverResponseSendTask(tunnel_t *t, line_t *l)
 {
     testerserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->terminal_failure || ! ls->response_send_scheduled || (! l->is_packet_line && ! tunnelCanSend(t, l, false)))
+    if (ls->terminal_failure || ! ls->response_send_scheduled)
     {
         return;
     }
 
-    testerserver_tstate_t *ts   = tunnelGetState(t);
-    buffer_pool_t         *pool = lineGetBufferPool(l);
-
-    ls->line   = l;
-    ls->tunnel = t;
+    testerserver_tstate_t *ts = tunnelGetState(t);
     if (ts->packet_mode)
     {
-        while (! ls->response_paused && bufferqueueGetEntryCount(&ls->response_queue) > 0)
+        for (unsigned count = 0; count < kTesterServerResponseBatch && ! ls->terminal_failure && packetReplyReady(ls);
+             ++count)
         {
             if (! tunnelDispatchCanStartBatch(l))
-                break;
-            LineTaskFnWithBuf send_response =
-                ls->response_to_next ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload;
-            sbuf_t *buf = bufferqueuePopFront(&ls->response_queue);
+            {
+                // A queued Pause must take effect before sending another reply.
+                ls->response_send_scheduled = tunnelNotifyDelivery(t, l, false, false);
+                return;
+            }
 
-            ls->response_tx_index += 1;
-            if (! lineCallWithRefWithBuf(l, send_response, t, buf))
+            sbuf_t *buf = bufferqueuePopFront(&ls->response_queue);
+            if (! lineCallWithRefWithBuf(l, tunnelPrevDownstreamPayload, t, buf))
             {
                 LOGF("TesterServer: packet line died during packet-mode response send");
                 abortProgramNow(1);
             }
-            /* The reply can bring back a rejected request before this
-             * handoff returns. Stop owns the rest of the packet queue. */
-            if (ls->terminal_failure)
-            {
-                ls->response_send_scheduled = false;
-                return;
-            }
         }
-
-        if (! tunnelAfterPayload(l, ls->response_to_next, &ls->feedback, testerserverBurstSettled, ls))
-            ls->response_send_scheduled = false;
+        testerserverPacketSettled(t, l);
         return;
     }
 
-    const uint8_t chunk_count = testerserverGetChunkCount(t);
-    size_t        bytes       = 0;
-    for (unsigned count = 0; count < 64 && bytes < kTunnelPayloadHandoffBytes && ! ls->response_paused &&
-                             ls->response_tx_index < ls->request_rx_index && tunnelCanSend(t, l, false) &&
-                             ! tunnelProducerShouldYield(l, false);
+    buffer_pool_t *pool        = lineGetBufferPool(l);
+    const uint8_t  chunk_count = testerserverGetChunkCount(t);
+    size_t         bytes       = 0;
+    for (unsigned count = 0; count < kTesterServerResponseBatch && bytes < kTunnelPayloadHandoffBytes &&
+                             ls->response_tx_index < ls->request_rx_index;
          ++count)
     {
+        if (tunnelProduceDownstream(t, l) != kTunnelFlowProceed)
+        {
+            ls->response_send_scheduled = false;
+            return;
+        }
         uint32_t chunk_size = testerserverGetChunkSize(t, ls->response_tx_index);
         uint32_t remaining  = chunk_size - ls->response_tx_offset;
         uint32_t max_len    = min(bufferpoolGetLargeBufferSize(pool), (uint32_t) kTunnelPayloadHandoffBytes);
@@ -978,10 +1023,18 @@ void testerserverResponseSendTask(tunnel_t *t, line_t *l)
         if (ts->max_payload_size == 0 || ++ls->split_payloads_sent >= ts->split_payload_burst)
             break;
     }
-    // A queued Resume can extend the current split burst. Reconcile
-    // that pressure before deciding whether to spend its pacing delay.
-    const tunnel_decision_kind_t kind =
-        tunnelProducerShouldYield(l, false) ? kTunnelDecisionProducer : kTunnelDecisionPressure;
-    if (ls->response_sent || ! tunnelDecide(t, l, false, kind, false, &ls->feedback, testerserverBurstSettled, ls))
+    if (ls->response_sent)
+    {
         ls->response_send_scheduled = false;
+        return;
+    }
+    // A returning request may still be queued at a relay. Keep the slice
+    // count through the yield without waiting for all uploads to drain.
+    if (ts->max_payload_size && ls->response_tx_index == ls->request_rx_index && tunnelPayloadPending(l, true))
+    {
+        if (tunnelYieldDownstreamProducer(t, l) == kTunnelFlowStopped)
+            ls->response_send_scheduled = false;
+        return;
+    }
+    continueResponseSend(t, l, ls);
 }

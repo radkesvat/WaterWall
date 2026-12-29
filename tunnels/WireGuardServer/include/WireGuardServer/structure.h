@@ -7,6 +7,7 @@
 #include "WireGuardCommon/prefix.h"
 #include "WireGuardServer/interface.h"
 #include "base/internal_types/list.h"
+#include "tunnel_progress.h"
 
 typedef struct ingress_s ingress_t;
 typedef struct server_s  server_t;
@@ -48,12 +49,14 @@ typedef struct wireguardserver_delivery_s
 #define i_opt  c_no_clone
 #include "stc/queue.h"
 
-/* The wake and receiver wait need stable addresses even when the FIFO grows.
+/* The wake needs a stable address even when the FIFO grows.
  * The owner is the ingress worker or worker 0 for the packet edge. */
 typedef struct wireguardserver_queue_s
 {
-    wloop_deferred_t       wake;
-    tunnel_feedback_wait_t writable;
+    union {
+        tunnel_wake_t    ingress_wake;
+        wloop_deferred_t packet_wake;
+    };
     server_t              *state;
     ingress_t             *ingress;
     wireguardserver_fifo_t pending;
@@ -61,21 +64,21 @@ typedef struct wireguardserver_queue_s
 
 struct ingress_s
 {
-    atomic_uint       references;
-    // The line owner alone touches routing metadata and queued output.
-    routing_context_t       route;
+    atomic_uint references;
+    // The line owner alone touches queued output.
     wireguardserver_queue_t output;
-    wmutex_t          lock;
-    line_t           *line;            /* Borrowed normal, created by the UDP ingress adapter. */
-    ingress_t        *next, *previous; /* Owner-worker inventory. */
-    binding_t        *binding_head;    /* Protected by the server's bindings_lock. */
-    struct hlist_node orphan;          /* In the reclaimable or close-retry list, protected by bindings_lock. */
-    ip_addr_t         ip;
-    uint16_t          port;
-    wid_t             worker;
-    bool              paused;
-    bool              awaiting_proof;
-    atomic_bool       closing;
+    tunnel_t               *owner;
+    wmutex_t                lock;
+    line_t                 *line;            /* Borrowed normal, created by the UDP ingress adapter. */
+    ingress_t              *next, *previous; /* Owner-worker inventory. */
+    binding_t              *binding_head;    /* Protected by the server's bindings_lock. */
+    struct hlist_node       orphan;          /* In the reclaimable or close-retry list, protected by bindings_lock. */
+    ip_addr_t               ip;
+    uint16_t                port;
+    wid_t                   worker;
+    bool                    paused;
+    bool                    awaiting_proof;
+    atomic_bool             closing;
 };
 
 typedef struct server_line_s
@@ -117,8 +120,9 @@ void wireguardserverIngressRetain(ingress_t *ingress);
 void wireguardserverIngressRelease(void *argument);
 bool wireguardserverReserveFreshIngress(server_t *state);
 bool wireguardserverIngressAvailable(ingress_t *ingress, bool require_writable);
-void wireguardserverCloseOrphanIngress(tunnel_t *t, line_t *line);
 void wireguardserverRetryOrphanCloses(server_t *state);
+void wireguardserverProgress(tunnel_t *t, line_t *line);
+void wireguardserverFlushOutput(void *userdata);
 void wireguardserverDetachIngress(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void wireguardserverSetBindingIngress(binding_t *binding, ingress_t *ingress);
 

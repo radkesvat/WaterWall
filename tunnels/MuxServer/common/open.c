@@ -19,7 +19,7 @@ static void rejectFreshOpen(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *p
                  (unsigned) kMuxServerRejectedOpenBurst,
                  (unsigned) kMuxServerRejectedOpenRefillPerSecond);
         }
-        muxserverHandleParentLoss(t, parent_l, true);
+        muxserverCloseParent(t, parent_l);
         return;
     }
 
@@ -59,13 +59,11 @@ void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
         {
             LOGW("MuxServer: closing parent on duplicate Open cid %u", (unsigned int) cid);
         }
-        muxserverHandleParentLoss(t, parent_l, true);
+        muxserverCloseParent(t, parent_l);
         return;
     }
 
     const wid_t wid = lineGetWID(parent_l);
-    if (UNLIKELY(muxserverAdmissionClosedOnWorker(&ts->worker_states[wid])))
-        return;
 
     if (parent_ls->children_count >= ts->limits.max_children)
     {
@@ -123,11 +121,13 @@ void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
         return;
     }
 
-    // Any inherited Pause follows Init on this service line. A reply
-    // from Init already sees the writer gate installed by muxJoinConnection.
+    // The writer gate precedes Init. Watch the selected service edge once it exists.
     lineRef(child_l);
     tunnelNextUpstreamInit(t, child_l);
     if (lineCanStartWork(child_l, t) && new_child_ls->parent == parent_ls)
+    {
         muxserverSyncChildSource(t, new_child_ls);
+        muxWatchChild(new_child_ls);
+    }
     lineUnref(child_l);
 }

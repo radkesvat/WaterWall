@@ -34,7 +34,6 @@ enum
 
 WW_EXPORT void         tcplistenerTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *tcplistenerTunnelCreate(node_t *node);
-WW_EXPORT api_result_t tcplistenerTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void tcplistenerTunnelOnStart(tunnel_t *t);
 void tcplistenerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
@@ -43,8 +42,7 @@ void tcplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_co
 
 void tcplistenerTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void tcplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void tcplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void tcplistenerTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void tcplistenerTunnelDownstreamResume(tunnel_t *t, line_t *l);
+input_result_t tcplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
+/* SocketManager delivers the detached socket inside a normal callback on the destination loop. */
 void tcplistenerOnInboundConnected(wevent_t *ev);

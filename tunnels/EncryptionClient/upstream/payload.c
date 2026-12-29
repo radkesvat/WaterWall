@@ -2,50 +2,37 @@
 
 #include "loggers/network_logger.h"
 
-void encryptionclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t encryptionclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    encryptionclient_lstate_t       *ls            = lineGetState(l, t);
-    const encryptionclient_tstate_t *ts            = tunnelGetState(t);
-    const uint32_t                   plaintext_len = sbufGetLength(buf);
-
-    if (ls->datagram ? plaintext_len > ts->max_frame_payload : plaintext_len == 0)
+    const encryptionclient_tstate_t *ts     = tunnelGetState(t);
+    stream_input_t                  *stream = inputStream(input);
+    if (stream == NULL && inputLength(input) > ts->max_frame_payload)
     {
-        lineReuseBuffer(l, buf);
-        return;
+        inputDrop(input);
+        return kInputReady;
     }
+    if (stream != NULL)
+        streamDiscardEmpty(stream);
 
     assert(t->node->required_padding_left >= kEncryptionFramePrefixSize);
-    if (plaintext_len > ts->max_frame_payload)
+    while (inputHasItem(input))
     {
-        buffer_pool_t *pool = lineGetBufferPool(l);
-        while (buf != NULL)
+        sbuf_t *buf = inputLength(input) > ts->max_frame_payload ? streamTakeBytes(stream, ts->max_frame_payload)
+                                                                 : inputTake(input);
+        if (buf == NULL)
+            return kInputReady;
+        buf = sbufEnsureHeadroom(lineGetBufferPool(l), buf, kEncryptionFramePrefixSize);
+        if (encryptionEncodeFrame(ts->algorithm, ts->key, &buf) != kWCryptoOk)
         {
-            sbuf_t *frame = encryptionStreamTakeChunk(&buf, pool, ts->max_frame_payload);
-            if (encryptionEncodeFrame(ts->algorithm, ts->key, &frame) != kWCryptoOk)
-            {
-                LOGW("EncryptionClient: failed to encrypt payload chunk, closing line");
-                bufferpoolReuseBuffer(pool, frame);
-                if (buf != NULL)
-                    bufferpoolReuseBuffer(pool, buf);
+            LOGW("EncryptionClient: failed to encrypt payload, closing line");
+            lineReuseBuffer(l, buf);
+            if (stream == NULL)
+                tunnelCloseFrom(t, l);
+            else
                 tunnelFailLine(t, l);
-                return;
-            }
-            tunnelNextUpstreamPayload(t, l, frame);
+            return kInputReady;
         }
-        return;
+        tunnelNextUpstreamPayload(t, l, buf);
     }
-
-    buf = sbufEnsureHeadroom(lineGetBufferPool(l), buf, kEncryptionFramePrefixSize);
-    if (encryptionEncodeFrame(ts->algorithm, ts->key, &buf) != kWCryptoOk)
-    {
-        LOGW("EncryptionClient: failed to encrypt payload, closing line");
-        lineReuseBuffer(l, buf);
-        if (ls->datagram)
-            tunnelCloseFrom(t, l);
-        else
-            tunnelFailLine(t, l);
-        return;
-    }
-
-    tunnelNextUpstreamPayload(t, l, buf);
+    return kInputReady;
 }

@@ -70,8 +70,8 @@ Payload arrival, including empty, bypassed, too-short, and uncut payloads. Timed
 mode starts at the first downstream Est by default, or at this node's upstream
 Init when `wait-for-est` is `false`, and accepts arrivals strictly before its monotonic
 deadline. Pre-Est arrivals remain eligible in timed mode with the startup wait;
-counter mode still counts those arrivals normally. Eligibility and random
-selections are fixed at arrival, even if a job waits beyond that deadline.
+counter mode still counts those arrivals normally. Eligibility uses the original
+arrival time. Random choices are made once on delivery and survive retries.
 
 In default stream mode, for each eligible payload, bypass is evaluated first. Otherwise every applicable
 cut receives an independent percentage roll. A cut applies only when its offset
@@ -90,8 +90,8 @@ A job's first delay starts when it becomes the active FIFO head and the startup
 gate is open. Later delays
 start after the previous fragment's actual handoff. Time spent behind older jobs
 does not satisfy a later job's delay. Zero-delay fragments and the final suffix
-are ready once the startup gate is open. A consumer Pause keeps due
-output waiting until Resume. Scheduling can make delivery late, but the node checks monotonic
+are ready once the startup gate is open. Due output waits until
+the consumer is ready. Scheduling can make delivery late, but the node checks monotonic
 deadlines so timer rounding cannot shorten the configured delay.
 
 #### Initial TLS ClientHello records
@@ -133,19 +133,20 @@ Unsupported framing, non-TLS input, a hello over 64 KiB, a hello sharing its
 final record with another message, bypass, or deadline expiry ends detection
 and forwards the original wire bytes in order. The assembly deadline starts on
 the first eligible non-empty arrival and includes time waiting for Est. Its timer
-may run before Est or during advisory Pause; expiry makes the original bytes
-ready, subject only to the startup wait and older FIFO work. A completed rewrite
-cannot later time out. Source Finish makes an incomplete prefix ready unchanged.
+may run before Est or while the consumer is paused. Expiry makes the original
+bytes ready. Delivery still requires an open startup gate, a ready consumer
+and completion of older FIFO work. A completed rewrite cannot later time
+out. Source Finish makes an incomplete prefix ready unchanged.
 This option neither locates SNI automatically nor applies independent TLS and
 TCP cut profiles.
 
 #### Waiting for transport establishment
 
-By default (`wait-for-est: true`), all upstream input enters the existing bounded FIFO
-before Est, including empty, bypassed and no-longer-eligible payloads. No fragment
+By default (`wait-for-est: true`), WaterWall retains upstream input before
+Est, including empty, bypassed and no-longer-eligible payloads. No fragment
 delay starts and no upstream output is sent yet. TLS assembly can have its own
-deadline timer during this wait. Downstream data and pressure signals continue
-through their normal paths.
+deadline timer during this wait. Downstream data can still flow. Pressure applies
+independently in each direction.
 
 Set `wait-for-est: false` to allow scheduling and upstream delivery before Est.
 
@@ -154,7 +155,7 @@ forwards it immediately and keeps the startup gate closed during that
 notification. A source close during Est preserves queued output.
 Duplicate Est notifications still forward
 without restarting eligibility or delays. An existing delay can expire
-during a consumer Pause. Resume keeps that deadline.
+while the consumer is paused. The delay does not restart when it is ready.
 
 This can keep configured delays from being consumed while a following TCP
 transport connects. Enable the wait only when the transport can establish
@@ -166,47 +167,31 @@ so this setting does not guarantee packet boundaries or spacing on the wire.
 
 ### FIFO, pressure, and shutdown
 
-The per-line FIFO owns pending jobs and the active remainder. The worker delivers
-later input after the current handler returns. Only jobs retained by the
-fragmenter count against its limits. Bypassed payloads and arrivals after
-eligibility ends still follow older work.
-
-Pause/Resume are advisory. Upstream notifications forward transparently, including
-duplicates. Downstream notifications combine with local backlog pressure before
-notifying the source. A paused or blocked receiver keeps the remaining
-jobs in this FIFO. A scheduled fragment can span several handoffs of up
-to 1 MiB each. The next selected delay starts only after the previous
-fragment has been handed off in full.
+WaterWall holds the active remainder and queues later arrivals in order.
+A wait for Est, a fragment delay or a blocked output pauses the upload
+source. A partial ClientHello stays open for more input. Downloads have
+independent pressure. Each handoff carries at most 1 MiB. The next
+selected delay starts only after the previous fragment has transferred.
 
 After shaping eligibility ends or initial TLS handling finishes, the node
 switches to transparent forwarding once the startup wait, retained work,
 timer, feedback and local pressure have settled. It clears shaping state
 but stays in the path for later callbacks, including Finish. An incomplete
 TLS candidate still finishes or times out after selection expiry. Timed
-eligibility is checked on input or drain. Disabled shaping can become
+selection ends when a payload arrives with a timestamp at or after the
+deadline. This keeps earlier payloads eligible while another node delays
+them. Disabled shaping can become
 transparent after submitting Init with `wait-for-est: false`, or after
 the first Est and queued input have settled with the default wait.
 
-The fixed per-line budget includes waiting jobs and the active remainder:
-
-| Limit | Value |
-| --- | --- |
-| Hard capacity charge and logical bytes | 8 MiB |
-| Hard payload-job count | 1,024 |
-| Pause source | At 6 MiB capacity charge or 768 jobs |
-| Release local pressure | At/below 3 MiB charge and 384 jobs |
-
-Capacity charge uses WaterWall's buffer-budget accounting, including empty
-buffers and retained ordinary allocation capacity. It is not an RSS or physical
-kernel-pipe-memory limit. Job metadata is bounded by the job count. Fragment
-extraction additionally uses one transient output buffer before transferring it
-to the next node. At either high watermark the node blocks its input
-before pausing the source. It opens the input at both low watermarks.
-An ordered release waits for already queued input and checks the receiver's
-pressure. Reaching the high watermark during replay keeps the same Pause.
+Both directions share the line's data budget. The default 8,128 KiB covers
+waiting submissions, unread bytes, buffer capacity, per-item metadata
+and temporary extraction storage. A separate 64 KiB is reserved for
+WaterWall controls. Even an empty arrival occupies storage and consumes
+one counter selection. A retry of the final handoff consumes no selection.
 
 After clean source close, accepted jobs keep their order and any remaining
-delay. A blocked receiver can reopen even without a Resume signal. Once the
+delay. A writer retry rechecks the receiver when a gate opens. Once the
 last bytes have been submitted, WaterWall forwards Finish. A departed
 receiver no longer needs those uploads. Admission overflow, timer refusal
 or expiry of the line's closing deadline aborts the line. Cleanup releases
@@ -224,8 +209,8 @@ the same range helpers; later opaque splice wrappers can pass through unchanged.
 No generic byte accessor reads pipe metadata as payload.
 
 Only one timer is published per line, for either assembly or fragment delay.
-A separate writer wake waits for receiver availability and pressure
-returning along the output path. Quiescence detaches timers
+A separate writer retry waits for the receiver and the output path
+to be ready. Quiescence detaches timers
 and wakes before owner drain releases the retained buffers and timer handles.
 
 ### Acknowledgements

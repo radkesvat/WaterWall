@@ -19,23 +19,15 @@ typedef enum gns_endpoint_role_e
     kGnsServerEndpoint,
 } gns_endpoint_role_t;
 
-/* Payload and pressure follow each role's actual neighbor. Both Init calls go upstream. Only the client
- * maps carrier readiness to its application, and only the server maps service readiness to its carrier.
- * Session termination closes each remaining slot through the dispatcher. */
+/* Payload follows each role's actual neighbor. Both Init calls go upstream. */
 typedef struct gns_output_s
 {
-    TunnelFlowRoutineEst     application_est;
-    TunnelFlowRoutinePayload application_payload;
-    TunnelFlowRoutinePause   application_pause;
-    TunnelFlowRoutineResume  application_resume;
-    TunnelFlowRoutineEst     carrier_est;
-    TunnelFlowRoutinePayload carrier_payload;
-    TunnelFlowRoutinePause   carrier_pause;
-    TunnelFlowRoutineResume  carrier_resume;
+    TunnelPayloadSender application_payload;
+    TunnelPayloadSender carrier_payload;
 } gns_output_t;
 
-/* Creates the tunnel with the shared state, the parsed settings and the lifecycle hooks. The node registers its
- * flow callbacks on the result. Returns NULL after logging when a setting is invalid. */
+/* Creates the tunnel with the shared state, the parsed settings, downstream Est and the lifecycle hooks.
+ * The node registers the remaining flow callbacks. Invalid settings are logged and return NULL. */
 tunnel_t *gnsEndpointCreate(node_t *node, gns_endpoint_role_t role, const gns_output_t *output);
 
 /* Node callbacks name the exact line role. These functions own admission, pressure composition, close order and
@@ -44,9 +36,5 @@ void gnsEndpointClientInit(tunnel_t *t, line_t *application);
 void gnsEndpointServerInit(tunnel_t *t, line_t *carrier);
 void gnsEndpointApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
 void gnsEndpointCarrierPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
-void gnsEndpointApplicationEst(tunnel_t *t, line_t *line); /* server's owned application line */
-void gnsEndpointCarrierEst(tunnel_t *t, line_t *line);
-void gnsEndpointSetApplicationPaused(tunnel_t *t, line_t *line, bool paused);
-void gnsEndpointSetCarrierPaused(tunnel_t *t, line_t *line, bool paused);
 void gnsEndpointApplicationFinish(tunnel_t *t, line_t *line);
 void gnsEndpointCarrierFinish(tunnel_t *t, line_t *line);

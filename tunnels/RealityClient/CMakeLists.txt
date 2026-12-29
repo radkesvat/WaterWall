@@ -1,7 +1,6 @@
 add_library(RealityClient STATIC
     instance/create.c
     instance/destroy.c
-    instance/api.c
     instance/node.c
     instance/chain.c
     common/close.c
@@ -11,12 +10,8 @@ add_library(RealityClient STATIC
     common/line_state.c
     upstream/init.c
     upstream/payload.c
-    upstream/pause.c
-    upstream/resume.c
     downstream/est.c
     downstream/payload.c
-    downstream/pause.c
-    downstream/resume.c
 )
 
 target_include_directories(RealityClient PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

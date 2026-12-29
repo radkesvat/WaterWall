@@ -96,15 +96,17 @@ static void testerclientTunnelDownstreamPayloadStateless(tunnel_t *t, line_t *l,
     }
 }
 
-void testerclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t testerclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                *buf = inputTake(input);
     testerclient_tstate_t *ts = tunnelGetState(t);
     if (ts->downstream_affinity != NULL)
     {
         packetAffinityForward(ts->downstream_affinity, l, buf);
-        return;
+        return kInputReady;
     }
     testerclientTunnelDownstreamPayloadAfterAffinity(t, l, buf);
+    return kInputReady;
 }
 
 void testerclientTunnelDownstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -196,54 +198,22 @@ void testerclientTunnelDownstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sb
         return;
     }
 
-    bufferstreamPush(&ls->read_stream, buf);
-
-    if (bufferstreamGetLength(&ls->read_stream) > testerclientGetRemainingBytes(t, ls->response_rx_index))
+    if (sbufGetLength(buf) > testerclientGetRemainingBytes(t, ls->response_rx_index) - ls->response_rx_offset)
     {
-        testerclientFail(t, l, "buffered response exceeds remaining expected bytes");
+        lineReuseBuffer(l, buf);
+        testerclientFail(t, l, "response exceeds remaining expected bytes");
         return;
     }
-
-    const uint8_t chunk_count = testerclientGetChunkCount(t);
-
-    while (ls->response_rx_index < chunk_count &&
-           bufferstreamGetLength(&ls->read_stream) >= testerclientGetChunkSize(t, ls->response_rx_index))
+    if (! testerclientVerifyStreamInput(t, l, buf))
     {
-        uint32_t bad_offset = 0;
-        uint8_t  expected   = 0;
-        uint8_t  actual     = 0;
-        sbuf_t  *chunk_buffer =
-            bufferstreamReadExact(&ls->read_stream, testerclientGetChunkSize(t, ls->response_rx_index));
-
-        if (! testerclientVerifyChunk(t,
-                                      l,
-                                      chunk_buffer,
-                                      ls->response_rx_index,
-                                      kTesterClientDirectionResponse,
-                                      &bad_offset,
-                                      &expected,
-                                      &actual))
-        {
-            lineReuseBuffer(l, chunk_buffer);
-            LOGE("TesterClient: worker %u response chunk %u mismatch at byte %u (expected=0x%02x actual=0x%02x)",
-                 (unsigned int) lineGetWID(l),
-                 (unsigned int) ls->response_rx_index,
-                 (unsigned int) bad_offset,
-                 (unsigned int) expected,
-                 (unsigned int) actual);
-            testerclientFail(t, l, "response chunk did not match the expected pattern");
-            return;
-        }
-
-        lineReuseBuffer(l, chunk_buffer);
-        ls->response_rx_index += 1;
+        lineReuseBuffer(l, buf);
+        testerclientFail(t, l, "response chunk did not match the expected pattern");
+        return;
     }
+    lineReuseBuffer(l, buf);
 
-    if (ls->response_rx_index == chunk_count)
+    if (ls->response_rx_index == testerclientGetChunkCount(t))
     {
-        // Admission bounded the buffered bytes by exactly the chunks consumed above.
-        assert(bufferstreamIsEmpty(&ls->read_stream));
-
         ls->response_complete = true;
         testerclientMarkWorkerComplete(t, l);
     }

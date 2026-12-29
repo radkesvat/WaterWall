@@ -13,15 +13,15 @@ tunnel_t *reverseclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->onPrepare  = reverseclientTunnelOnPrepair;
+    t->onPrepare  = reverseclientTunnelOnPrepare;
     t->fnInitU    = &reverseclientTunnelUpstreamInit;
 
     t->fnEstD     = &reverseclientTunnelDownstreamEst;
     t->onLineCleanup = reverseclientCleanup;
+    t->onProtocolProgress = reverseclientProgress;
     t->fnFinishD  = &reverseclientTunnelDownstreamFinish;
     t->fnPayloadD = &reverseclientTunnelDownstreamPayload;
-    t->fnPauseD   = &reverseclientTunnelDownstreamPause;
-    t->fnResumeD  = &reverseclientTunnelDownstreamResume;
+    t->onRetryUpstream    = reverseclientWriteHandshake;
 
     t->onStart         = &reverseclientTunnelOnStart;
     t->onWorkerQuiesce = &reverseclientTunnelOnWorkerQuiesce;
@@ -62,6 +62,8 @@ tunnel_t *reverseclientTunnelCreate(node_t *node)
         goto fail;
     }
 
+    t->required_input_downstream = kReverseActivationHeaderSize;
+    t->separate_input_lines      = true;
     return t;
 
 fail:

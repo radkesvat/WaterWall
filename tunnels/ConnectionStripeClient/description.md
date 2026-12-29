@@ -77,7 +77,7 @@ Settings are integers; strings, booleans, fractions and null are rejected.
 | --- | --- | --- |
 | `connections` | Required | Number of transport connections per input stream (one application or Mux parent), from `1` to `32`. |
 | `receive-window-bytes` | `1048576` | Maximum unconsumed bytes advertised to the peer, from `16384` to `16777216`. |
-| `max-buffered-bytes` | `4194304` | Independent byte and allocation-charge limits for the pending application FIFO and each member's frame parser, from `65536` to `67108864`. |
+| `max-buffered-bytes` | `4194304` | Independent byte and allocation-charge limits for the session's unsent application data and each member's incomplete frames, including retained input metadata, from `65536` to `67108864`. |
 | `setup-timeout-ms` | `10000` | Deadline for completing the transport group setup, from `1` to `600000` milliseconds. |
 | `drain-timeout-ms` | `10000` | Deadline for completing an orderly protocol close, from `1` to `600000` milliseconds. |
 | `max-sessions` | `1024` | Maximum simultaneously retained sessions on each worker, from `1` to `65536`. |
@@ -222,7 +222,7 @@ The protocol can retain its transport group while this bounded drain completes;
 it stops calling the application as soon as the reader closes. Stripe
 consumes reverse data in order and returns credit even while a final
 upload is waiting. A temporarily paused reader still receives its data
-after Resume. Losing any transport unexpectedly aborts the entire group. There
+when it is ready again. Losing any transport unexpectedly aborts the entire group. There
 is no reconnection or retransmission between group members.
 
 ### Node Metadata

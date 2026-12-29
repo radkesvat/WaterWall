@@ -77,6 +77,37 @@ explains required jobs, manual selections and test reports.
 
 ## Find or extend a fixture
 
+- [Configured paths](l4_payload_topology_test.py) runs as `waterwall.configured_paths`
+  with one worker in a private loopback namespace. A TcpListener → Template
+  relays → BlackHole chain must reach worker startup at 256 instances. A
+  257th instance, whether declared or inserted by TcpConnector, must trigger
+  the chain limit. A separate cycle must fail even with a valid chain present.
+- [Tunnel dispatch](unittests/net/tunnel_dispatch_test.c) runs as
+  `waterwall.tunnel_dispatch_unit`. Use the [managed cases](unittests/net/tunnel_dispatch_managed.h)
+  for hold, replay, both release orders and wake ordering.
+  [Retry cases](unittests/net/tunnel_dispatch_managed_retry.h) check one
+  reference per parked or ready retry, same-role coalescing, line failure
+  on a conflicting role and reuse after cancellation or entry.
+  [Isolation cases](unittests/net/tunnel_dispatch_managed_isolation.h)
+  vary the line, slot and direction independently and keep input release
+  separate. The [lifecycle cases](unittests/net/tunnel_dispatch_managed_lifecycle.h)
+  check one terminal retry for the selected role and writer drain promotion.
+  In the [budget cases](unittests/net/tunnel_dispatch_budgets.h)
+  derive record capacity from `tunnelQueuedEventSize()`. A custom Payload
+  binding cannot enlarge the WW control allowance. Use real empty Payloads
+  for large normal backlogs. The packet burst exercises separate rules.
+- [Public headers](unittests/base/wwapi_header_test.c) run as
+  `waterwall.wwapi_header_unit`. Compile each header separately without
+  precompilation or unity builds so a neighboring source cannot supply
+  the feedback, advanced flow or traffic shaper declarations.
+- The [external-node fixture](unittests/external_node_abi.cmake) runs as
+  `waterwall.external_node_abi_v3_unit`. Keep the module header-only. The
+  host supplies its input operations explicitly so the library can consume
+  an empty stream item and a packet with checksum intent. The host checks
+  pressure, cancels and rearms a producer retry and verifies that an idle
+  producer stays idle. The loaded node records retries and separate packet
+  events. Run the [callback policy](tunnel_callback_dispatch_policy_test.py)
+  in the production tree as `waterwall.tunnel_callback_dispatch_policy`.
 - [Native sources](unittests/README.md) map component and runtime checks to
   their owners. [Shared support](support/README.md) supplies opt-in C fixtures,
   Python helpers and shell mechanics.

@@ -176,8 +176,10 @@ samples at the next boundary. Charged usage follows its own retry schedule.
 
 UserController enforces each user's `limit.bandwidth.u` and `.d` as actual logical bytes per second, with zero unlimited.
 All lines, controllers and workers referencing this AuthenticationClient share each user's independent directional budget.
-Different clients and users are independent; no distributed allowance is implied. Queued bytes are charged only at onward
-handoff, while first positive arrival starts first-use expiry even before forwarding. Runtime buckets and fair-turn tickets
+Each client enforces its own allowance. The first positive arrival starts first-use expiry.
+Quota counts bytes once when the next tunnel's Payload handler runs. A waiting
+or failed write after that point still counts. Canceling queued data before
+the handler runs costs no quota. Runtime buckets and fair-turn tickets
 migrate across edits of the same membership and remain outside JSON, snapshots and persistence. Multipliers affect quota only. Per user in one AuthenticationClient, queues permit 4 MiB logical bytes,
 8 MiB allocation charge and 1024 direction tickets. Per AuthenticationClient the limits are 64 MiB, 128 MiB and 16384
 tickets, with independently accounted byte/charge and ticket registries. These are not cross-client budgets.
@@ -327,7 +329,9 @@ Basic status includes `traffic_multiplier` as the configured exact decimal JSON 
 It reports `can_authenticate` and `blocking_reason` separately from `connected`, `authenticated` and
 `sync_phase`. The `connected` flag reflects downstream transport `Est`. A validated `Session` can set
 `authenticated` while `connected` is still false. `sync_phase` can report `authenticating` while
-`Authenticate` is in flight before `Est`. A valid cache can admit new traffic during an outage.
+`Authenticate` is in flight before `Est`. `write_paused` means the control worker is waiting for
+permission to send. On an idle connection it can remain false until the next request checks output.
+A valid cache can admit new traffic during an outage.
 Explicit credential rejection can block admission while `users_loaded` remains true.
 Blocking precedence is stopping, not started, continuity error, journal failure, credential rejection,
 unusable cache/clock, then none. Queue/in-flight flags, unresolved batch sequence/count/size, remaining request/retry
@@ -445,7 +449,7 @@ Worker 0 then:
 
 After submitting `Init`, the client can send `Authenticate` with a zero
 session token on the same active line. Queued work preserves that order.
-A write Pause delays the request until `Resume`. It can precede `Est`.
+An active output hold delays the request. The client can send it before `Est`.
 
 Send `name`, `secret`, `"sync":2` and the Boolean `brotli` capability.
 Include `epoch` to resume billing. Validate the
@@ -504,7 +508,7 @@ during replacement. Local accounting continues.
 Repeated failed synchronization uses a monotonic retry streak. Page failures and credential refusals wait at least one
 second. The first ordinary transport retry retains `reconnect-interval-ms`, including a force-queued zero delay. Repeated failures start at `max(reconnect-interval-ms,1000)` and double to
 `max(base,60000)`, with additive jitter from zero through one quarter of that delay. The effective deadline also honors
-the stats-refusal floor of 30 seconds (or a larger configured interval). Requests, Resume, timers and first use cannot
+the stats-refusal floor of 30 seconds (or a larger configured interval). Requests, retries, timers and first use cannot
 bypass it; independent retry wakeups work with optional intervals zero. Session, Pong and intermediate pages do not reset
 the streak; complete installation does. Status exposes `sync_retry_streak`, `sync_retry_remaining_ms`,
 `sync_retry_failure`, `orphan_debt_count`, `traversal_active`, `sync_staged_users`, `sync_staged_bytes` and `sync_total_users` without secrets.
@@ -631,7 +635,7 @@ It retains the exact unresolved batch, first-use evidence and all debt. Other no
 `invalid-usage-batch`, `usage-digest-failed` and unknown errors, also retain the batch without assuming whether it committed.
 The client reconnects and reauthenticates after a monotonic cooldown of at least 30 seconds, or the configured reconnect
 interval when larger. One due retry is scheduled even when every periodic interval and the reconnect interval are zero;
-traffic, explicit requests and Resume cannot bypass it. A Session does not clear reporting refusal; only the retained
+traffic, explicit requests and retries cannot bypass it. A Session does not clear reporting refusal; only the retained
 batch's matching ACK clears it. Status reports bounded `stats_push_denied` or `stats_push_rejected` failure classes and
 the actual retry/debt state. Remote error diagnostics escape at most 128 input bytes and explicitly mark truncation.
 
@@ -660,7 +664,7 @@ The internal Waterwall API is exposed through:
 #include "AuthenticationClient/interface.h"
 ```
 
-This is intentionally separate from `api.c`, which is the external program API pattern used by all tunnels.
+The client registers its external `status` operation separately in `instance/api.c`.
 
 Other tunnels must not receive or cache raw `user_t *` pointers from `AuthenticationClient`. Instead they use
 `user_handle_t` from `ww/objects/user_handle.h`, which contains:
@@ -762,9 +766,10 @@ worker event loop that owns the timer.
 ### Lifecycle And Line Safety
 
 Worker 0 registers the creator and prepares the response parser before
-`tunnelNextUpstreamInit()`. The client checks the outgoing edge and queued
-pressure before sending `Authenticate`. An early `Pause` delays the request
-until `Resume`. The request deadline can start before `Est` arrives.
+`tunnelNextUpstreamInit()`. The client waits for `Init` to settle, then checks the
+outgoing edge before sending `Authenticate`. While a consumer holds output,
+the request waits without a correlation ID or deadline. Once admitted, its
+deadline can start before `Est` arrives.
 Each new control connection starts with its own Init and authentication.
 
 The registered cleanup detaches the exact line under the control mutex
@@ -787,8 +792,8 @@ Once the transport accepts writes, the client sends each protocol
 request with `tunnelNextUpstreamPayload()`. Downstream `Est` reports
 transport readiness and `Payload` carries the responses.
 
-As the chain head, the client uses downstream `Pause` and `Resume` to
-control its own requests. There is no earlier producer to notify.
+The client checks current output pressure before issuing a request.
+If blocked, it requests one retry on that control connection.
 Downstream `Finish` ends this control connection.
 
 ### Packet-Line Semantics
@@ -819,9 +824,8 @@ Source-backed metadata:
 | `layer_group_next_node` | `kNodeLayer4Stream` |
 | `required_padding_left` | `0` bytes |
 
-Complete response messages drain before incomplete-input limits are checked, so a delivery may contain several
-messages. Incomplete input stays below one maximum wire message (16 MiB plus the 20-byte envelope), with at most
-32 MiB allocation charge after compaction. The current callback drains complete messages
-before the next delivery enters the parser.
-Empty deliveries are recycled. One extracted message and a compaction destination are bounded parsing scratch;
-the current synchronous delivery, account tables and pool caches are outside the retained-input allowance.
+WaterWall gathers each response in the control line's shared input budget. A response
+can contain up to 16 MiB plus the 20-byte envelope. A single delivery may contain
+several messages. An incomplete message at end of stream fails that control line.
+Outgoing requests larger than 1 MiB travel in successive pieces. A replacement
+connection starts with a new request and never resumes partway through a message.

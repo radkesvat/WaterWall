@@ -13,8 +13,7 @@ void reverseclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecyc
     wtimerDeleteAndClear(&worker->retry_timer);
     for (reverseclient_pair_t *pair = worker->owned_pairs; pair; pair = pair->next)
     {
-        discard wloopDeferCancel(getWorkerLoop(wid), &pair->wake);
-        tunnelCancelFeedback(&pair->delivery);
+        tunnelWakeCancel(&pair->wake);
         closeDrainCancelTimer(&pair->drain);
     }
     if (worker->spare_deadlines != NULL)

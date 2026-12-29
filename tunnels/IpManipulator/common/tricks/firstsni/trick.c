@@ -164,7 +164,7 @@ static void firstsnitrickSendOrderedNow(tunnel_t *t, ipmanipulator_ordered_outpu
     {
         ipmanipulator_ordered_output_t *output = &outputs[i];
 
-        ipmanipulator_captured_packet_t packet = {.line = output->line, .buf = output->buf, .route = output->route};
+        ipmanipulator_captured_packet_t packet = {.line = output->line, .buf = output->buf};
         discard                         ipmanipulatorReplayPacket(t, &packet, output->send);
         *output = (ipmanipulator_ordered_output_t) {0};
     }

@@ -100,7 +100,7 @@ In passive mode:
 
 - upstream `Init` sends downstream `Est` to the previous side
 - upstream payload is dropped and recycled
-- upstream `Finish`, `Pause` and `Resume` are absorbed. Upstream `Est` is valid only on worker packet lines
+- the node absorbs upstream `Finish`. On worker packet lines it also absorbs upstream `Est`, `Pause` and `Resume`
 - downstream callbacks are disabled by the adapter edge
 
 Passive mode does not close the line by itself. It consumes payload until the previous side closes the line.
@@ -164,7 +164,7 @@ That means:
 
 The upstream sink recycles input, discarding any remaining private-pipe body. Healthy empty pipes may remain cached for reuse. Passive mode still consumes data; active mode closes during Init and does not accept later payload on that closed normal line. There is no downstream payload handler.
 
-Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized expanded/merged chain. The capability flag does not bypass these checks. No performance improvement is promised without measurement.
+Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized chain, including all branches and private helpers. The capability flag does not bypass these checks. No performance improvement is promised without measurement.
 
 Packet configurations of this dual-layer node still do not enable splice.
 

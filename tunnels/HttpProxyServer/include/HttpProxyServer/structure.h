@@ -1,11 +1,6 @@
 #pragma once
 #include "parser.h"
-
-/* Fixed per-direction allowance for already-delivered input, independent of pool sizing. */
-enum
-{
-    kHpsDeliveryHeadroomBytes = 2U * 1024U * 1024U
-};
+#include "tunnel_progress.h"
 
 typedef struct hps_session_s hps_session_t;
 
@@ -22,11 +17,6 @@ typedef struct hps_local_user_s
     char password[256];
 } hps_local_user_t;
 
-typedef struct hps_worker_s
-{
-    hps_session_t *timers;
-    bool           quiescing;
-} hps_worker_t;
 
 typedef struct hps_tstate_s
 {
@@ -36,8 +26,6 @@ typedef struct hps_tstate_s
     tunnel_t         *auth;
     node_t            controller_node;
     tunnel_t         *controller;
-    hps_worker_t     *workers;
-    unsigned          worker_count;
     uint32_t          max_header;
     uint32_t          max_pending;
     uint32_t          header_timeout;
@@ -52,7 +40,8 @@ typedef struct hps_tstate_s
 typedef enum hps_direction_e
 {
     kHpsUpstream,
-    kHpsDownstream
+    kHpsDownstream,
+    kHpsNoDelivery
 } hps_direction_t;
 
 typedef enum hps_step_e
@@ -86,18 +75,12 @@ typedef struct hps_trailer_owner_s
 /* Directional data bookkeeping, embedded in the worker-affine session. No independent lifetime. */
 typedef struct hps_direction_state_s
 {
-    /* All retained/active buffer slots are ordinary; splice is settled at admission. */
-    sbuf_t *input;
-    sbuf_t *output;
-    sbuf_t *deferred; /* One bounded already-delivered remainder. */
-    sbuf_t *incoming; /* Active Payload remainder, also visible to the session pump. */
+    sbuf_t *output;  /* One generated local or rewritten HTTP header. */
+    size_t  scanned; /* Incomplete metadata remaining at the WW cursor. */
 
-    tunnel_feedback_wait_t writable;
     hps_body_t             body;
     hps_trailer_owner_t   *trailer; /* Present only while an actual chunked body needs context. */
     uint64_t               header_at;
-    bool                   paused : 1;
-    bool                   read_paused : 1;
 } hps_direction_state_t;
 
 /* One exchange or one raw stream on the borrowed normal line. */
@@ -105,11 +88,7 @@ struct hps_session_s
 {
     tunnel_t              *t;
     line_t                *line;
-    hps_session_t         *timer_prev;
-    hps_session_t         *timer_next;
-    wtimer_t              *timer;
-    tunnel_feedback_wait_t startup;
-    tunnel_feedback_wait_t continuation;
+    tunnel_wake_t          timer;
     hps_direction_state_t  directions[2];
     hps_phase_t            phase;
     uint64_t               progress_at;

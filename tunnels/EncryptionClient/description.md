@@ -16,6 +16,7 @@ Each normal line selects and records its framing from the destination
 offer at `Init`. TCP selects the stream codec, UDP selects the datagram
 codec, and an offer of both selects TCP. The selected transport is published
 before the next node receives `Init`.
+Backpressure is independent in each direction. Already admitted data continues in order.
 
 ## Typical placement
 
@@ -169,10 +170,12 @@ Encrypted payloads are sent as TLS-like application-data records:
 
 The selected algorithm is configured locally on both peers and is not exposed in the record header.
 
-On a stream, nested wire input follows earlier records. The decoder drains
-all complete records and keeps only an incomplete tail between callbacks. Once its header is complete, the record
-length is checked against `max-frame-size` before waiting for the rest of the body.
-Malformed records or AEAD authentication failure close both directions.
+On a stream, the decoder reads a five-byte header from WaterWall input.
+It checks the length against `max-frame-size` before waiting for the
+body. Each complete record is authenticated and delivered in order.
+WaterWall holds any incomplete tail in the line's shared input budget.
+Invalid framing, an authentication failure or the end of the stream
+during a record aborts the line.
 
 ### Datagram records
 

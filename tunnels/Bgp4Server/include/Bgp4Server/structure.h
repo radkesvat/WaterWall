@@ -3,27 +3,12 @@
 #include "../../../Internals/Bgp4Common/stream.h"
 #include "wwapi.h"
 
-typedef struct bgp4server_tstate_s
-{
-    uint16_t as_number;
-    uint32_t router_id;
-} bgp4server_tstate_t;
-
 typedef bgp_stream_t bgp4server_lstate_t;
 
-enum
-{
-    kTunnelStateSize = sizeof(bgp4server_tstate_t),
-    kLineStateSize   = sizeof(bgp4server_lstate_t)
-};
-
-WW_EXPORT tunnel_t    *bgp4serverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t bgp4serverTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *bgp4serverTunnelCreate(node_t *node);
 
 void bgp4serverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void bgp4serverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void bgp4serverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t bgp4serverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
-void bgp4serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-
-void bgp4serverLinestateInitialize(bgp4server_lstate_t *ls, line_t *l, bool splice_output);
+input_result_t bgp4serverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);

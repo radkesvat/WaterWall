@@ -5,15 +5,6 @@
 #include "domain_pattern.h"
 #include "wwapi.h"
 
-// A layer-4 selector on a borrowed line. Route targets share the chain for
-// per-line storage and downstream dispatch. Only the default path may become transparent.
-enum sniffrouter_route_e
-{
-    kSniffRouteUndecided = 0,
-    kSniffRouteTarget    = 1,
-    kSniffRouteDefault   = 2
-};
-
 enum sniffrouter_classify_result_e
 {
     kSniffClassifyNeedMore = 0,
@@ -60,19 +51,10 @@ typedef struct sniffrouter_tstate_s
 typedef struct sniffrouter_lstate_s
 {
     router_input_t input;
-    wtimer_t      *sniff_timer;
-    // The timer is disarmed before publishing the branch, so its callback
-    // context and the selected target never need storage at the same time.
-    union {
-        struct
-        {
-            tunnel_t *router;
-            line_t   *line;
-        } waiting;
-        tunnel_t *selected_target;
-    };
-    enum sniffrouter_route_e route_kind;
-    bool                     datagram_input; // latched before branch Init can rewrite the transport
+    tunnel_wake_t  sniff_timer;
+    tunnel_t      *router;
+    line_t        *line;
+    bool           committed;
 } sniffrouter_lstate_t;
 
 enum
@@ -83,22 +65,19 @@ enum
 
 WW_EXPORT void         sniffrouterTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *sniffrouterTunnelCreate(node_t *node);
-WW_EXPORT api_result_t sniffrouterTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 bool                sniffrouterLoadRouteMatch(sniffrouter_tstate_t *ts, const cJSON *route_json, uint32_t route_index);
 sniffrouter_match_t sniffrouterClassify(const sniffrouter_tstate_t *ts, const uint8_t *p, uint32_t n);
 bool sniffrouterRouteMatchesHost(const sniffrouter_route_t *route, const uint8_t *host, uint32_t host_len);
 void sniffrouterLinestateInitialize(sniffrouter_lstate_t *ls);
 void                sniffrouterCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
-void sniffrouterLinestateDestroy(line_t *l, sniffrouter_lstate_t *ls);
+void                sniffrouterLinestateDestroy(sniffrouter_lstate_t *ls);
 void sniffrouterRouteTableDestroy(sniffrouter_tstate_t *ts);
 
-void sniffrouterTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool sniffrouterTunnelDescribe(tunnel_t *t, topology_t *graph);
 
-// A NULL target selects next. Detaches pending input before calling the branch.
+// A NULL target selects next. Submit branch Init before replaying the classification batch.
 void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target);
 
 void sniffrouterTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void sniffrouterTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void sniffrouterTunnelUpstreamResume(tunnel_t *t, line_t *l);
+input_result_t sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);

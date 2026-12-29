@@ -68,7 +68,7 @@ item and, in sensitive mode, a separate item while waiting for a pong.
 
 In both modes, the first ping is due one `ping-interval` after downstream transport
 `Est`. The worker timer sends it on the first eligible check at or after that
-deadline, including during advisory Pause. Application traffic can flow during
+deadline, even if the producer is paused. Application traffic can flow during
 the initial wait. In sensitive mode, the reply deadline starts immediately before
 the ping is handed to the next node, including time it may spend queued there.
 
@@ -94,10 +94,10 @@ the ping item. Expiry is handled on the first idle-table check at or after the
 deadline, or when a late pong is decoded. New short deadlines may be checked about
 one second late; this node does not guarantee subsecond wakeup precision.
 
-Pause and Resume in either direction are forwarded transparently, including
-repeated notifications. Due Ping and ready Pong output do not wait for Resume.
+A paused producer can still send a due Ping or a ready Pong. A closed
+input gate at the next receiver defers a new probe until a later check.
 The worker delivers Ping frames in order and queues each Pong reply. The node keeps no separate pending-Pong queue. Any outstanding reply
-deadline continues, and a timely empty Pong can acknowledge it during Pause.
+deadline continues, and a timely empty Pong can acknowledge it during the hold.
 Permanent closure on either side stops new probes and cancels the outstanding
 reply deadline. An adapter can still finish writing bytes it already accepted
 under the original line closing deadline. Finish releases any remaining input
@@ -127,12 +127,12 @@ Top-level fields:
 | --- | --- | --- | --- |
 | `ping-interval` | integer | `30000` | Periodic ping interval in milliseconds. Must be at least `1`; startup fails if the value is lower. |
 | `sensitive-mode` | boolean | `false` | Enables one outstanding ping per line and closes on a missing or late pong. |
-| `tolerance-ms` | integer | `90000` | Reply deadline in milliseconds, including local Pause. Must be in `1..2147483647`. Used when sensitive mode is enabled. |
+| `tolerance-ms` | integer | `90000` | Reply deadline in milliseconds, including time spent under local backpressure. Must be in `1..2147483647`. Used when sensitive mode is enabled. |
 
 Avoid very small intervals unless you intentionally want high keepalive traffic.
 In both modes, the first ping is due one `ping-interval` after downstream transport
 `Est`. The worker timer sends it on the first eligible check at or after that
-deadline, including during advisory Pause. Application traffic can flow during
+deadline, even if the producer is paused. Application traffic can flow during
 the initial wait. In sensitive mode, the reply deadline starts immediately before
 the ping is handed to the next node, including time it may spend queued there.
 
@@ -174,14 +174,14 @@ Frame kinds are:
 A downstream `Finish` with a partial frame aborts the connection.
 WaterWall propagates clean `Finish` in the incoming direction and runs
 registered cleanup once. Cleanup removes the ping and reply-deadline
-items and releases the reader.
+items. WaterWall releases unread input.
 
 ### Splice Support
 
 `KeepAliveClient` advertises `kNodeFlagSupportsSplice`. Framing continues for the
 whole connection. Upstream encoding writes only the five-byte header into real
-left padding. The downstream `splice_frame_reader_t` caches the five-byte
-header. Payload bodies remain eligible for private-pipe forwarding. Payloads
+left padding. The downstream decoder inspects five bytes of WaterWall
+input. Payload bodies remain eligible for private-pipe forwarding. Payloads
 larger than 1 MiB are split using representation-aware range operations.
 Pipe allocation or capacity pressure may select complete ordinary fallback.
 Ping and pong frames use ordinary buffers.
@@ -193,19 +193,15 @@ its already delivered prefix stays delivered. Control bodies are discarded as
 they arrive, but Ping/Pong actions occur only when the declared body ends.
 
 The worker holds later deliveries in order until the current batch finishes.
-The decoder drains available body bytes, then checks the 16 MiB storage
-charge limit on incomplete input. It tries beneficial compaction before
-closing a line for excess charge. Validated frame lengths
-guarantee an incomplete remainder smaller than 1 MiB + 5 bytes, including the header.
-Pause is forwarded promptly and does not interrupt
-that synchronous batch. Repeated Pause/Resume pass through unchanged; due pings
-and ready replies can proceed during advisory Pause. A blocked upstream
+WaterWall keeps an incomplete header in the line's shared input budget.
+Once it consumes the header, the decoder tracks only the kind and number
+of body bytes still due. A partial frame can receive the next read.
+Backpressure does not interrupt that batch. Due pings and ready replies can still proceed. A blocked upstream
 delivery or next receiver defers a new probe without starting its reply deadline. Framing continues
-until Finish, so this node stays on the path. Pause and Resume never postpone an outstanding reply deadline.
+until Finish, so this node stays on the path. Backpressure never postpones an outstanding reply deadline.
 
 A malformed frame length or a failure to retain incomplete input aborts
-the borrowed line. Cleanup releases the reader and the worker recycles
-buffers for canceled deliveries.
+the borrowed line. WaterWall releases unread input and canceled deliveries.
 
 ### Node Metadata
 

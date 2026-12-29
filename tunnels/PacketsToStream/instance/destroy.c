@@ -38,11 +38,10 @@ static void packetstostreamVerifyPacketStateDrained(tunnel_t *t)
             abortProgramNow(1);
         }
 
-        /* Do not destroy this state here: Destroy runs after worker-local
-         * pools are retired. Reading the pool pointer is enough to diagnose an
-         * omitted owner-worker drain without dereferencing that retired pool. */
+        /* Worker-local state must have settled before its pool is retired. */
         packetstostream_lstate_t *ls = lineGetState(packet_line, t);
-        if (UNLIKELY(ls->read_stream.pool != NULL))
+        if (UNLIKELY(ls->line || ls->record || ls->recreation_queued || tunnelWakePending(&ls->read_wake) ||
+                     wloopDeferPending(&ls->recreate_retry)))
         {
             LOGF("PacketsToStream: finalized packet line on worker %u retained undrained line state",
                  (unsigned int) wid);

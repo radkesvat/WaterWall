@@ -2,23 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static void trojanclientDestroyInternalDomainResolverChain(trojanclient_tstate_t *ts)
-{
-    if (ts->domain_resolver_tunnel != NULL)
-    {
-        tunnelOwnedChildDestroy(ts->domain_resolver_tunnel);
-        ts->domain_resolver_tunnel = NULL;
-    }
-
-    if (ts->domain_resolver_settings != NULL)
-    {
-        cJSON_Delete(ts->domain_resolver_settings);
-        ts->domain_resolver_settings = NULL;
-    }
-
-    nodeClearChild(&ts->domain_resolver_node);
-}
-
 void trojanclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard context;
@@ -26,7 +9,7 @@ void trojanclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *contex
 
     trojanclient_tstate_t *ts = tunnelGetState(t);
 
-    trojanclientDestroyInternalDomainResolverChain(ts);
+    domainresolverDestroyChild(&ts->domain_resolver);
     trojanclientTunnelstateDestroy(ts);
     tunnelDestroy(t);
 }

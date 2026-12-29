@@ -39,16 +39,15 @@ static sbuf_t *batchPipe(buffer_pool_t *pool, uint16_t padding, size_t count, si
     return NULL;
 }
 
-mux_encode_result_t muxMeasureEncoding(const buffer_pool_t *pool, const sbuf_t *input, bool prepend_open,
-                                       mux_encoding_t *encoding)
+static mux_encode_result_t measure(const buffer_pool_t *pool, size_t length, size_t headroom, size_t charge,
+                                   bool prepend_open, mux_encoding_t *encoding)
 {
-    const size_t   length = input ? sbufGetLength(input) : 0;
     const uint16_t header = prepend_open ? 2 * kMuxFrameLength : kMuxFrameLength;
     *encoding = (mux_encoding_t) {.slots = 1, .padding = max(bufferpoolGetLargeBufferPadding(pool), header)};
     if (length <= kMuxMaxDataFrameLength)
     {
-        if (input && sbufGetHeadroom(input) >= header)
-            encoding->charge = sbufGetQueueCharge(input);
+        if (headroom >= header)
+            encoding->charge = charge;
         else
         {
             buffer_pool_fit_t fit;
@@ -69,18 +68,38 @@ mux_encode_result_t muxMeasureEncoding(const buffer_pool_t *pool, const sbuf_t *
     const size_t      full = length / kMuxMaxDataFrameLength;
     const size_t      tail = length % kMuxMaxDataFrameLength;
     buffer_pool_fit_t large;
-    buffer_pool_fit_t small = {0}; // Queried only when there is a tail.
-    if (! bufferpoolQueryBestFit(pool, kMuxMaxDataFrameLength, encoding->padding, &large) ||
-        (tail && ! bufferpoolQueryBestFit(pool, tail, encoding->padding, &small)))
+    if (! bufferpoolQueryBestFit(pool, kMuxMaxDataFrameLength, encoding->padding, &large))
         return kMuxEncodeLimit;
-    const size_t last = tail ? small.allocation_charge : 0;
-    if (full > (SIZE_MAX - last) / large.allocation_charge)
+    size_t tail_charge = 0;
+    if (tail)
+    {
+        buffer_pool_fit_t small;
+        if (! bufferpoolQueryBestFit(pool, tail, encoding->padding, &small))
+            return kMuxEncodeLimit;
+        tail_charge = small.allocation_charge;
+    }
+    if (full > (SIZE_MAX - tail_charge) / large.allocation_charge)
         return kMuxEncodeLimit;
     encoding->full_charge = large.allocation_charge;
-    encoding->charge      = full * encoding->full_charge + last;
+    encoding->charge      = full * encoding->full_charge + tail_charge;
     encoding->slots       = full + (tail != 0);
     assert(encoding->charge >= encoded_length);
     return kMuxEncodeSuccess;
+}
+
+mux_encode_result_t muxMeasureInput(const buffer_pool_t *pool, const input_t *input, bool prepend_open,
+                                    mux_encoding_t *encoding)
+{
+    return measure(pool, inputLength(input), inputHeadroom(input), inputCharge(input), prepend_open, encoding);
+}
+
+mux_encode_result_t muxMeasureEncoding(const buffer_pool_t *pool, const sbuf_t *input, bool prepend_open,
+                                       mux_encoding_t *encoding)
+{
+    if (! input)
+        return measure(pool, 0, 0, 0, prepend_open, encoding);
+    return measure(
+        pool, sbufGetLength(input), sbufGetHeadroom(input), sbufGetQueueCharge(input), prepend_open, encoding);
 }
 
 sbuf_t *muxEncodeSingle(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool prepend_open)
@@ -101,36 +120,26 @@ sbuf_t *muxEncodeSingle(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool 
     return muxEncodeDataFrame(pool, input, cid, prepend_open);
 }
 
-mux_encode_result_t muxEncodeBatch(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool prepend_open,
-                                   mux_parent_output_t *output, size_t limit)
+void muxEncodeBatch(buffer_pool_t *pool, sbuf_t *input, mux_cid_t cid, bool prepend_open,
+                    const mux_encoding_t *geometry, void (*emit)(void *context, sbuf_t *frame), void *context)
 {
-    assert(sbufGetLength(input) > kMuxMaxDataFrameLength && output->pending.budget == NULL);
-    mux_encoding_t            geometry;
-    const mux_encode_result_t result = muxMeasureEncoding(pool, input, prepend_open, &geometry);
-    const size_t              used   = bufferqueueGetCharge(&output->pending);
-    if (result != kMuxEncodeSuccess || used > limit || geometry.charge > limit - used ||
-        ! bufferqueueReserveExtra(&output->pending, geometry.slots))
-    {
-        bufferpoolReuseBuffer(pool, input);
-        return result == kMuxEncodeSuccess ? kMuxEncodeLimit : result;
-    }
-
-    // A pipe can use savings on earlier pieces. Never borrow spare
-    // capacity outside this delivery's prepared allocation.
-    const size_t reserved  = used + geometry.charge;
-    size_t       remaining = geometry.charge;
+    assert(sbufGetLength(input) > kMuxMaxDataFrameLength);
+    // Earlier pipe pieces may leave enough room for a later pipe.
+    // Always retain the fallback allowance for all remaining frames.
+    size_t reserved  = geometry->charge;
+    size_t remaining = reserved;
     while (sbufGetLength(input))
     {
         const size_t count = MIN_SIZE(sbufGetLength(input), kMuxMaxDataFrameLength);
-        remaining -= count == kMuxMaxDataFrameLength ? geometry.full_charge : remaining;
-        const size_t allowance = reserved - bufferqueueGetCharge(&output->pending) - remaining;
-        sbuf_t      *piece     = sbufIsSplice(input) ? batchPipe(pool, geometry.padding, count, allowance) : NULL;
-        piece                  = sbufMoveRangeTo(pool, input, piece, count, count, geometry.padding);
+        remaining -= count == kMuxMaxDataFrameLength ? geometry->full_charge : remaining;
+        const size_t allowance = reserved - remaining;
+        sbuf_t      *piece     = sbufIsSplice(input) ? batchPipe(pool, geometry->padding, count, allowance) : NULL;
+        piece                  = sbufMoveRangeTo(pool, input, piece, count, count, geometry->padding);
         piece                  = muxEncodeDataFrame(pool, piece, cid, prepend_open);
         prepend_open           = false;
         assert(sbufGetQueueCharge(piece) <= allowance);
-        discard bufferqueuePushBack(&output->pending, piece);
+        reserved -= sbufGetQueueCharge(piece);
+        emit(context, piece);
     }
     bufferpoolReuseBuffer(pool, input);
-    return kMuxEncodeSuccess;
 }

@@ -271,8 +271,7 @@ static void caseWorkerStopClosesPublishedControlLineExactlyOnce(void)
 
     tunnel_chain_t                *chain = twfChainCreate((tunnel_t *[]) {fixture.client, fixture.next}, 2, false);
     line_t                        *line  = twfObservedLine(fixture.client);
-    authenticationclient_lstate_t *ls = lineGetState(line, fixture.client);
-    authenticationclientLinestateInitialize(ls, lineGetBufferPool(line));
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
 
     authenticationclient_tstate_t *ts = tunnelGetState(fixture.client);
     ts->control_line                  = line;
@@ -293,35 +292,44 @@ static void caseWorkerStopClosesPublishedControlLineExactlyOnce(void)
     fixtureTeardown(&fixture);
 }
 
-static void caseCatchupProgressTimer(void)
+static void caseCatchupProgressTimer(bool refuse)
 {
     twfSetCase("authenticationclient required catch-up progress");
     tosResetProcessApi(true);
     authenticationclient_fixture_t fixture;
     fixtureSetup(&fixture);
+    tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {fixture.client, fixture.next}, 2, false);
+    line_t         *line  = twfObservedLine(fixture.client);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
     authenticationclient_tstate_t *ts = tunnelGetState(fixture.client);
+    ts->control_line                  = line;
+    tunnelNextUpstreamInit(fixture.client, line);
+
     ts->pull_interval_ms = ts->push_interval_ms = ts->ping_interval_ms = 0;
     ts->write_admitted = ts->authenticated = ts->catchup_capture_needed = true;
-    authenticationclientScheduleSyncProgress(fixture.client);
-    twfRequire(ts->progress_timer != NULL, "catch-up has no independent nonzero timer");
-    tosRequireNoProcessApiCall();
-    authenticationclientTunnelOnQuiesceRequest(fixture.client, wwLifecycleProcessShutdown());
-    authenticationclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
-    twfRequire(ts->progress_timer == NULL, "quiescence retained catch-up callback root");
-    authenticationclientScheduleSyncProgress(fixture.client);
-    twfRequire(ts->progress_timer == NULL, "quiescence rearmed catch-up");
-    fixtureTeardown(&fixture);
-
-    tosResetProcessApi(true);
-    fixtureSetup(&fixture);
-    ts            = tunnelGetState(fixture.client);
-    ts->write_admitted = ts->authenticated = ts->catchup_capture_needed = true;
-    g_timer_fails                                                  = true;
+    g_timer_fails                                                       = refuse;
     authenticationclientScheduleSyncProgress(fixture.client);
     g_timer_fails = false;
-    tosRequireAcceptedRequest(1);
-    twfRequire(ts->progress_timer == NULL && ts->catchup_capture_needed,
-               "required scheduling refusal erased work or published a timer");
+    if (refuse)
+    {
+        tosRequireAcceptedRequest(1);
+        twfRequire(! tunnelWakePending(&ts->progress_timer) && ts->catchup_capture_needed,
+                   "required scheduling refusal erased work or published a timer");
+    }
+    else
+    {
+        twfRequire(tunnelWakePending(&ts->progress_timer), "catch-up has no independent nonzero timer");
+        tosRequireNoProcessApiCall();
+    }
+
+    authenticationclientTunnelOnQuiesceRequest(fixture.client, wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
+    twfRequire(! tunnelWakePending(&ts->progress_timer), "quiescence retained catch-up callback root");
+    authenticationclientScheduleSyncProgress(fixture.client);
+    twfRequire(! tunnelWakePending(&ts->progress_timer), "quiescence rearmed catch-up");
+    authenticationclientTunnelOnWorkerStop(fixture.client, 0, wwLifecycleProcessShutdown());
+    twfReleaseObservedLine(line);
+    twfChainDestroy(chain);
     fixtureTeardown(&fixture);
 }
 
@@ -333,7 +341,8 @@ int main(void)
     caseRefusedHandoffAborts();
     casePingTimerFailureStopsStartup();
     caseWorkerStopClosesPublishedControlLineExactlyOnce();
-    caseCatchupProgressTimer();
+    caseCatchupProgressTimer(false);
+    caseCatchupProgressTimer(true);
 
     printf("authenticationclient_orderly_shutdown_test: all cases passed\n");
     return 0;

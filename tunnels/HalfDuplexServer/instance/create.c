@@ -59,19 +59,17 @@ tunnel_t *halfduplexserverTunnelCreate(node_t *node)
 
     halfduplexserver_tstate_t *ts = tunnelGetState(t);
 
+    t->required_input_upstream = kHLFDIntroSize;
     t->onLineCleanup = halfduplexserverCleanup;
+    t->onProtocolProgress = halfduplexserverProgress;
     t->fnInitU       = &halfduplexserverTunnelUpstreamInit;
     t->fnFinishU     = &halfduplexserverTunnelUpstreamFinish;
     t->fnPayloadU    = &halfduplexserverTunnelUpstreamPayload;
-    t->fnPauseU      = &halfduplexserverTunnelUpstreamPause;
-    t->fnResumeU     = &halfduplexserverTunnelUpstreamResume;
     t->fnEstD        = &halfduplexserverTunnelDownstreamEst;
     t->fnFinishD     = &halfduplexserverTunnelDownstreamFinish;
     t->fnPayloadD    = &halfduplexserverTunnelDownstreamPayload;
-    t->fnPauseD      = &halfduplexserverTunnelDownstreamPause;
-    t->fnResumeD     = &halfduplexserverTunnelDownstreamResume;
 
-    t->onChain   = &halfduplexserverTunnelOnChain;
+    t->onDescribe = &halfduplexserverTunnelDescribe;
     t->onDestroy = &halfduplexserverTunnelDestroy;
 
     ts->upload_line_map   = hmap_cons_t_init();
@@ -102,6 +100,7 @@ tunnel_t *halfduplexserverTunnelCreate(node_t *node)
         discard upload_reserved;
     }
 
+    t->separate_input_lines = true;
     tunnel_t *pipe_tunnel = pipetunnelCreate(t);
     if (! pipe_tunnel)
     {
@@ -110,6 +109,5 @@ tunnel_t *halfduplexserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    ts->wrapper = pipe_tunnel;
     return pipe_tunnel;
 }

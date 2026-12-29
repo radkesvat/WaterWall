@@ -1,32 +1,22 @@
 #include "internal.h"
 
-void vlessserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t vlessserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     vlessserver_lstate_t *ls = lineGetState(l, t);
-    assert(ls->line_kind != kVlessServerLineKindUdpRemote);
-    if (ls->phase == kVlessServerPhaseClosing)
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
+    assert(ls->line_kind == kVlessServerLineKindClient);
     if (ls->phase == kVlessServerPhaseFallback)
     {
-        discard vlessserverSendFallbackPayload(t, l, ls, buf);
-        return;
+        vlessserverSendFallbackPayload(t, l, ls);
+        return kInputReady;
     }
     if (ls->phase == kVlessServerPhaseTcp)
     {
-        tunnelNextUpstreamPayload(t, l, buf);
-        return;
+        inputForward(input);
+        return kInputReady;
     }
-    /* An empty first callback still selects fallback. */
-    if (sbufGetLength(buf) == 0)
-        lineReuseBuffer(l, buf);
-    else if (! bufferreaderTryPush(&ls->reader, &buf, kVlessServerMaxBufferedBytes))
-    {
-        lineReuseBuffer(l, buf);
-        tunnelCloseFrom(t, l);
-        return;
-    }
-    discard vlessserverDrainInput(t, l, ls);
+    if (ls->phase == kVlessServerPhaseWaitInitial && ! vlessserverHandleInitialRequest(t, l, ls, input))
+        return kInputReady;
+    if (ls->phase == kVlessServerPhaseUdp)
+        return vlessserverDrainUdpPackets(t, l, ls, inputStream(input), false);
+    return kInputReady;
 }

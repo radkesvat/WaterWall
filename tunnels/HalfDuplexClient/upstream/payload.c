@@ -1,3 +1,4 @@
+#include "../../Internals/paired_streams.h"
 #include "loggers/network_logger.h"
 #include "structure.h"
 #include "tunnel_dispatch.h"
@@ -64,26 +65,35 @@ static void settleIntro(void *context, bool delivered)
     halfduplexclientReleasePair(pair);
 }
 
-static void pump(void *userdata);
+static input_result_t pump(halfduplexclient_pair_t *pair, input_t *input);
 
 // Inline application input and its scoped decisions already have admission.
 // A transport or loop wake can arrive with Finish parked on the application.
 static void resumePump(void *userdata)
 {
     halfduplexclient_pair_t *pair = userdata;
-    if (! pair->main || tunnelDispatchAdmitCallback(pair->main, pair->tunnel))
-        pump(pair);
+    if (! pair->main)
+    {
+        discard pump(pair, NULL);
+        return;
+    }
+    if (! tunnelDispatchAdmitCallback(pair->main, pair->tunnel))
+        return;
+    if (tunnelInputAwaitingResume(pair->tunnel, pair->main, true))
+        tunnelResumeInput(pair->tunnel, pair->main, true);
+    else if (! halfduplexclientTransportPaused(pair))
+        tunnelReleaseUpstreamInput(pair->tunnel, pair->main);
 }
 
 // A retained upload must observe feedback from each earlier handoff,
-// including the final one before source Resume or transport close.
-static void pump(void *userdata)
+// including the final one before source release or transport close.
+static input_result_t pump(halfduplexclient_pair_t *pair, input_t *input)
 {
-    halfduplexclient_pair_t *pair = userdata;
     tunnel_t                *t    = pair->tunnel;
     // The pair is registered until EndPair, which cancels this wake.
     // Replies on each member and all sibling events wait for our return.
     const bool closing   = pair->main == NULL;
+    assert(closing == (input == NULL));
     size_t     bytes     = 0;
     unsigned   remaining = 64;
     for (;;)
@@ -96,13 +106,7 @@ static void pump(void *userdata)
         if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes)
         {
             halfduplexclientSchedulePump(pair);
-            return;
-        }
-        if (closing && pair->download != NULL && pair->download_read_paused)
-        {
-            pair->download_read_paused = false;
-            tunnelNextUpstreamResume(t, pair->download);
-            continue;
+            return kInputBlocked;
         }
         // Both children can report pressure or immediate rejection.
         // Leave the application's blocked input out of this dependency.
@@ -111,11 +115,17 @@ static void pump(void *userdata)
                                                                                                 : NULL;
         if (pending != NULL)
         {
-            const bool waiting = tunnelAfterPayload(pending, true, &pair->delivery, resumePump, pair);
+            const bool waiting = tunnelNotifyDelivery(t, pending, true, false);
             discard    waiting; // The pair is inventoried through worker Stop.
-            return;
+            return kInputBlocked;
         }
-        if (bufferqueueGetEntryCount(&pair->pending) == 0)
+        // A live pair also depends on the other child's pressure.
+        if (! closing && halfduplexclientTransportPaused(pair))
+        {
+            halfduplexclientBindPair(pair);
+            return kInputBlocked;
+        }
+        if (closing ? ! pair->detached_upload : ! inputHasItem(input))
         {
             if (closing && pair->upload != NULL)
             {
@@ -125,30 +135,15 @@ static void pump(void *userdata)
                 if (pair->download == NULL)
                     halfduplexclientEndPair(pair, NULL);
             }
-            else if (! closing && pair->source_pause_sent && ! pair->upload_paused && ! pair->download_paused)
-            {
-                tunnelUnblockUpstreamPayload(t, pair->main);
-                if (tunnelReceiverPayloadPending(t, pair->main, true))
-                {
-                    if (pair->upload == NULL)
-                    {
-                        // Obsolete input drops without another transport
-                        // handoff. Release pressure once it has settled.
-                        const bool waiting = tunnelDecide(
-                            t, pair->main, true, kTunnelDecisionInputDrained, false, &pair->delivery, pump, pair);
-                        discard waiting;
-                    }
-                    return; // Live replay schedules its next write.
-                }
-                pair->source_pause_sent = false;
-                tunnelPrevDownstreamResume(t, pair->main);
-            }
+            else if (! closing)
+                tunnelReleaseUpstreamInput(t, pair->main);
             break;
         }
         const bool download = pair->intro_phase == kHalfDuplexIntroPending;
-        if (closing ? (download ? pair->download_paused : pair->upload_paused)
-                    : (pair->upload_paused || pair->download_paused))
-            break;
+        // The live download intro is a single control handoff with a
+        // delivery grant. A detached drain waits on its exact output.
+        if ((! download || closing) && pairedWaitWritable(t, download ? pair->download : pair->upload, true))
+            return kInputBlocked;
 
         // After the download intro is delivered, a detached upload can
         // continue even while the download endpoint is finishing that write.
@@ -156,7 +151,7 @@ static void pump(void *userdata)
         if (! tunnelCanSend(t, pair->upload, true) || (need_download && ! tunnelCanSend(t, pair->download, true)))
         {
             halfduplexclientEndPair(pair, "transport withdrew before upload submission");
-            return;
+            return kInputReady;
         }
         if (download)
         {
@@ -166,68 +161,82 @@ static void pump(void *userdata)
             bytes += kHLFDIntroSize;
             if (tunnelSubmitPayload(t, pair->download, true, makeDownloadIntro(pair), NULL, &grant) ==
                 kTunnelPayloadRefused)
-                return;
+                return kInputBlocked;
         }
         else
         {
             assert(pair->intro_phase >= kHalfDuplexDownloadIntroDelivered);
-            sbuf_t *buf = tunnelPopStreamPiece(pair->upload, &pair->pending);
+            sbuf_t *buf;
+            if (closing)
+                buf = tunnelTakeStreamPiece(pair->upload, &pair->detached_upload);
+            // A whole item needs only the intro's actual headroom. Range
+            // extraction would first restore the entire pool reservation.
+            else if (! inputLength(input) || tunnelStreamItemFits(input))
+                buf = inputTake(input);
+            else
+                buf = streamTakeBytes(inputStream(input), MIN_SIZE(inputLength(input), kTunnelPayloadHandoffBytes));
+            if (! buf)
+                return kInputReady;
             if (pair->intro_phase == kHalfDuplexDownloadIntroDelivered)
                 buf = frameUploadIntro(pair, buf);
             bytes += sbufGetLength(buf);
             if (tunnelSubmitPayload(t, pair->upload, true, buf, NULL, NULL) == kTunnelPayloadRefused)
             {
                 halfduplexclientEndPair(pair, "upload delivery refused");
-                return;
+                return kInputReady;
             }
         }
     }
+    return kInputReady;
+}
+
+static bool waitingForTransport(halfduplexclient_pair_t *pair)
+{
+    return (pair->upload && tunnelNotifyPending(pair->tunnel, pair->upload, true, kNotifyDelivery | kNotifyWritable)) ||
+           (pair->download &&
+            tunnelNotifyPending(pair->tunnel, pair->download, true, kNotifyDelivery | kNotifyWritable));
+}
+
+void halfduplexclientProgress(tunnel_t *t, line_t *line)
+{
+    halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, line);
+    if (tunnelNotified(t, line, true, kNotifyPressure) ||
+        tunnelNotified(t, line, false, kNotifyPressure | kNotifyCapacity))
+        halfduplexclientBindPair(pair);
+    if (tunnelNotified(t, line, true, kNotifyDelivery | kNotifyWritable) && ! tunnelWakePending(&pair->wake))
+        resumePump(pair);
 }
 
 void halfduplexclientSchedulePump(halfduplexclient_pair_t *pair)
 {
     // Quiescence can cancel/refuse a wake. Stop still owns every pair.
-    if (! wloopDeferPending(&pair->wake) && ! tunnelFeedbackPending(&pair->delivery))
-        discard wloopDefer(getCurrentWorkerLoop(), &pair->wake, resumePump, pair);
+    if (! tunnelWakePending(&pair->wake) && ! waitingForTransport(pair))
+    {
+        line_t    *owner     = pair->main ? pair->main : pair->upload;
+        const bool scheduled = tunnelDefer(pair->tunnel, owner, &pair->wake, kTunnelWakeOrdinary, resumePump, pair);
+        discard    scheduled;
+    }
 }
 
-void halfduplexclientTunnelUpstreamPayload(tunnel_t *t, line_t *main, sbuf_t *buf)
+input_result_t halfduplexclientTunnelUpstreamPayload(tunnel_t *t, line_t *main, input_t *input)
 {
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, main);
-    if (pair->ending || pair->upload == NULL)
+    if (pair->ending || ! pair->upload)
     {
-        lineReuseBuffer(main, buf);
-        return;
+        if (inputHasItem(input))
+            inputDrop(input);
+        return kInputReady;
     }
-    if (pair->source_pause_sent || pair->intro_phase != kHalfDuplexBothIntrosPrepared)
+    if (inputIsRetry(input) || pair->intro_phase != kHalfDuplexBothIntrosPrepared ||
+        tunnelInputReleasing(t, main, true) || halfduplexclientTransportPaused(pair) || ! tunnelStreamItemFits(input))
     {
-        if (UNLIKELY(! bufferqueueTryPushBack(&pair->pending, &buf)))
-        {
-            LOGW("HalfDuplexClient: closing pair: pending upstream refused "
-                 "(pending_bytes=%zu, incoming_bytes=%zu, byte_limit=%u, pending_charge_bytes=%zu, "
-                 "incoming_charge_bytes=%zu, charge_limit_bytes=%u)",
-                 bufferqueueGetLength(&pair->pending),
-                 sbufGetLength(buf),
-                 (unsigned) kHalfDuplexClientMaxPendingBytes,
-                 bufferqueueGetCharge(&pair->pending),
-                 sbufGetQueueCharge(buf),
-                 (unsigned) kHalfDuplexClientMaxPendingCharge);
-            lineReuseBuffer(main, buf);
-            halfduplexclientEndPair(pair, "pending upload rejected");
-            return;
-        }
-        tunnelBlockUpstreamPayload(t, main);
-        if (! pair->source_pause_sent)
-        {
-            pair->source_pause_sent = true;
-            tunnelPrevDownstreamPause(t, main);
-        }
-        // Never pop even a small first body until the download side has
-        // accepted the introduction and reported any immediate rejection.
-        if (! tunnelFeedbackPending(&pair->delivery) && ! wloopDeferPending(&pair->wake))
-            pump(pair);
-        return;
+        // The entire first body, even an empty one, stays in WW until
+        // actual download delivery and both transports' feedback.
+        if (waitingForTransport(pair) || tunnelWakePending(&pair->wake))
+            return kInputBlocked;
+        return pump(pair, input);
     }
-    if (tunnelSubmitPayload(t, pair->upload, true, buf, NULL, NULL) == kTunnelPayloadRefused)
+    if (tunnelSubmitPayload(t, pair->upload, true, inputTake(input), NULL, NULL) == kTunnelPayloadRefused)
         halfduplexclientEndPair(pair, "upload delivery refused");
+    return kInputReady;
 }

@@ -83,11 +83,11 @@ array and connect the neighboring nodes shown above.
   - `"example.com"`
   - `"src_context->address"`
 
-- `port` `(number or special string)`
+- `port` `(integer or special string)`
   Destination port selection for the legacy single-destination form.
 
   Supported values in the current implementation:
-  - a constant number such as `443`
+  - a JSON integer from `1` through `65535`, such as `443`
   - `"src_context->port"`
   - `"dest_context->port"`
 
@@ -103,7 +103,8 @@ array and connect the neighboring nodes shown above.
 
   `address` and `port` inside each element support the same forms as the legacy top-level fields.
 
-  `weight` must be a positive integer.
+  `weight` must be a JSON integer from `1` through `4294967295`.
+  Write numeric ports and weights without a decimal point or exponent.
   Each new line chooses exactly one element from the array, with probability proportional to its weight.
 
   Each object may also contain its own:
@@ -325,7 +326,7 @@ The normal flow is:
 - asynchronous connect begins
 - accepted writes can queue while connecting
 - connection success starts pending writes before downstream `est` on an open edge
-- a pending read Pause can delay reads independently of establishment
+- a hold can delay the first read without delaying establishment
 
 #### Address selection
 
@@ -389,11 +390,16 @@ Once the outbound socket connects, the node calls downstream `est` toward the pr
 
 #### Flow control and buffering
 
-A direct send that leaves bytes unsent blocks upstream input before
-pausing the previous node. Connecting or queued writes reach this level
-at 4 KiB pending or 1 MiB of charge. Socket drain reopens input for
-ordered replay. Resume follows on the open edge after both the socket
-and the connector's input drain and any earlier reactions settle.
+The connector checks for pressure when the connection succeeds
+and after handing off each read from the server. If a hold starts between
+reads, one more buffer can enter WaterWall or the socket can report EOF.
+After a handoff sees pressure, further reads wait until the path is ready.
+
+A direct send that leaves bytes unsent blocks upstream input and
+pauses the producer. Queued writes apply the same hold at 4 KiB pending
+or 1 MiB of storage charge. Once the socket drains, WaterWall reopens
+input for ordered replay. The producer stays paused until replay finishes,
+including any write that blocks again.
 
 WIO owns one write queue per socket. It includes the write in progress
 and accepts an exact fit at 16 MiB of pending bytes and 16 MiB of storage
@@ -412,7 +418,7 @@ finished side. A failed dial or write aborts the line.
 
 On Linux, an eligible established socket flushes the last pending bytes,
 sends FIN and briefly discards late input to reduce the risk of a reset.
-This also applies after a read Pause. A socket that has already observed
+This also applies when reads are paused. A socket that has already observed
 its own EOF skips receive linger and preserves its outstanding writes.
 
 Set `linger-on-normal-close` to `false` for ordinary WIO close on ordinary

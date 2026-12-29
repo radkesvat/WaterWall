@@ -8,7 +8,7 @@ void speedlimitTunnelUpstreamInit(tunnel_t *t, line_t *l)
     if (ts->work_mode == kSpeedLimitWorkModePause && ! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l))
     {
         address_context_t *dest      = lineGetDestinationAddressContext(l);
-        const uint8_t      transport = addresscontextSelectTransport(dest, kAddressContextTransportTcp);
+        const uint8_t      transport = lineSelectInputTransport(t, l, kAddressContextTransportTcp);
         if (transport == 0)
         {
             tunnelLogTransportRequirement(t, dest, "TCP for settings.work-mode=pause");

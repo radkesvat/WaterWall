@@ -14,6 +14,8 @@
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/lwip/lwip_test_runtime.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/payload_gate.h"
+#include "net/tunnel_flow_advanced.h"
 #include "tcp_write_peer.h"
 #include "wloop_internal.h"
 
@@ -154,10 +156,12 @@ static void ptcFixtureSetup(ptc_fixture_t *fixture)
     fixture->ptc  = tunnelCreate(NULL, sizeof(ptc_tstate_t), sizeof(ptc_lstate_t));
     fixture->next = twfCreateNextTunnel(&fixture->trace);
     twfRequire(fixture->ptc != NULL, "failed to create the PacketsToConnection fixture tunnel");
-    fixture->ptc->fnPayloadD = ptcTunnelDownstreamPayload;
+    fixture->ptc->fnPayloadD         = ptcTunnelDownstreamPayload;
+    fixture->ptc->onRetryUpstream    = ptcRetryRead;
+    fixture->ptc->onProtocolProgress = ptcProtocolProgress;
     fixture->ptc->onLineCleanup = ptcCleanupLine;
-    fixture->ptc->fnFinishD  = ptcTunnelDownstreamFinish;
-    tunnel_t *sink           = tunnelCreate(NULL, 0, 0);
+    fixture->ptc->fnFinishD          = ptcTunnelDownstreamFinish;
+    tunnel_t *sink                   = tunnelCreate(NULL, 0, 0);
     twfRequire(sink != NULL, "failed to create the packet sink");
     tunnelBind(sink, fixture->ptc);
     tunnelBind(fixture->ptc, fixture->next);
@@ -230,7 +234,9 @@ static struct tcp_pcb *ptcAttachTestPcb(ptc_fixture_t *fixture, uint32_t pcb_bas
     tcp_poll(pcb, ptcTcpPollCallback, kPtcWritePollInterval);
     tcp_err(pcb, lwipThreadPtcTcpConnectionErrorCallback);
     leaveEngine();
-    twfRequire(ptcEnsureNextInit(fixture->ptc, fixture->line, ls), "the service rejected Init");
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->line), IP_PROTO_TCP);
+    runBridgeTask(fixture->ptc, fixture->line, ptcOpenLineTask);
+    twfRequire(tunnelCanSend(fixture->ptc, fixture->line, true), "the service rejected Init");
     fixture->trace = (twf_trace_t) {0};
     return pcb;
 }
@@ -263,6 +269,7 @@ static void caseOwnerRetryRefusalPublishesAndDrainsOwnedLine(void)
                "PTC retry refusal did not detach and publish the terminal owner line");
     twfRequire(state->owned_lines[0] == fixture.line, "PTC owner registry lost the refused line");
     twfRequire(lineIsAlive(fixture.line), "PTC destroyed its owned line inside the protocol callback");
+    twfRequireEqualU32(twfLineRefCount(fixture.line), 1, "PTC retained more than its creator reference");
     tosRequireAcceptedRequest(1);
     ptcFixtureRequirePacketLineAlive(&fixture);
 
@@ -316,8 +323,7 @@ static void corruptAckAccounting(void *argument)
     const corrupt_ack_t *test = argument;
     ptc_lstate_t        *ls   = lineGetState(test->fixture->line, test->fixture->ptc);
     enterEngine();
-    ptcReserveWriteSlots(ls);
-    ptcAckQueuePushBack(ls, NULL, 19);
+    ptcAckQueuePushBack(ls, 19);
     sbuf_ack_t *ack = sbuf_ack_queue_t_front_mut(&ls->ack_queue);
     if (test->mode == 3)
     {
@@ -331,7 +337,7 @@ static void corruptAckAccounting(void *argument)
         else if (test->mode == 1)
             ack->written = 19;
         else
-            ack->buf = bufferpoolGetSmallBuffer(lineGetBufferPool(ls->line));
+            ack->submitted = 18;
         discard ptcTcpSendCompleteCallback(ls, ls->tcp_pcb, 19);
     }
     leaveEngine();
@@ -450,17 +456,25 @@ static void casePendingBudgetAllowsOneReadOfHeadroom(uint32_t pool_size, enum ra
         ptc_tstate_t  *ts             = tunnelGetState(fixture.ptc);
         ptc_lstate_t  *ls             = lineGetState(fixture.line, fixture.ptc);
         ts->max_pending_bytes         = 256 * 1024;
-        ls->write_paused              = true;
+        enterEngine();
+        ls->tcp_pcb->snd_buf = 0;
+        leaveEngine();
         ts->pending_delivery_headroom = wwLwipBridgePendingDeliveryHeadroom(profile);
         const uint32_t limit          = ts->max_pending_bytes + headroom;
-        sbuf_t        *buf            = bufferpoolGetBestFit(fixture.env.pool, limit + excess, 0);
+        // Isolate this profile's protocol limit, including the 16 MiB
+        // delivery allowance, from the smaller default WW line budget.
+        buffer_budget_t budget;
+        bufferbudgetInit(&budget, (buffer_budget_cost_t) {limit + 1U, 2U * (size_t) limit + pool_size});
+        twfRequire(lineTryRebindBudget(fixture.ptc, fixture.line, false, &budget, SIZE_MAX),
+                   "could not bind the delivery headroom budget");
+        sbuf_t *buf = bufferpoolGetBestFit(fixture.env.pool, limit + excess, 0);
         sbufSetLength(buf, limit + excess);
         lineRef(fixture.line);
         tunnelPrevDownstreamPayload(fixture.next, fixture.line, buf);
         if (excess == 0)
         {
             twfRequire(lineIsAlive(fixture.line) && ls->pending_bytes == limit &&
-                           tunnelInputBlocked(fixture.ptc, fixture.line, false),
+                           tunnelInputHeld(fixture.ptc, fixture.line, false),
                        "PTC missed the exact limit or failed to Block");
             buf = bufferpoolGetSmallBuffer(fixture.env.pool);
             sbufSetLength(buf, 1);
@@ -473,6 +487,7 @@ static void casePendingBudgetAllowsOneReadOfHeadroom(uint32_t pool_size, enum ra
                    "PTC lost a required write but reported an ordinary Finish");
         twfReleaseObservedLine(fixture.line);
         fixture.line = NULL;
+        bufferbudgetAssertEmpty(&budget);
         twfRequireEqualU32(ptcTcpPcbUsed(), baseline, "PTC overflow leaked its PCB");
         ptcFixtureTeardown(&fixture);
     }
@@ -482,27 +497,30 @@ static void casePendingBudgetAllowsOneReadOfHeadroom(uint32_t pool_size, enum ra
 static void pauseOpenedService(tunnel_t *t, line_t *line)
 {
     twfNextInit(t, line);
-    tunnelPrevDownstreamPause(t, line);
-    tunnelPrevDownstreamResume(t, line);
+    tunnelHoldPressure(t, line, true);
+    tunnelReleaseUpstreamInput(t, line);
 }
 
 static void runUdpOpenAndPayload(wevent_t *event)
 {
     ptc_fixture_t *f = weventGetUserdata(event);
-    ptcOpenLineTask(f->ptc, f->line);
-    ptcDeliverPayloadTask(f->ptc, f->line, bufferpoolGetSmallBuffer(f->env.pool));
-    twfRequire(f->trace.next_init == 1 && f->trace.next_payload == 0,
-               "PTC entered the service before queued Init feedback");
+    runBridgeTask(f->ptc, f->line, ptcOpenLineTask);
+    runBridgeDelivery(f->ptc, f->line, ptcDeliverPayloadTask, bufferpoolGetSmallBuffer(f->env.pool));
+    twfRequire(f->trace.next_init == 1, "PTC missed Init");
+}
+
+static void receiveWhileBusy(void *context)
+{
+    ptc_fixture_t *f = context;
+    tunnelNextUpstreamPayload(f->ptc, f->line, bufferpoolGetSmallBuffer(f->env.pool));
 }
 
 static void caseUdpInitFeedback(void)
 {
-    twfSetCase("PTC drops the first datagram when a queued Init Pause precedes Resume");
+    twfSetCase("PTC samples UDP pressure at arrival and private delivery");
     ptc_fixture_t f;
     ptcFixtureSetup(&f);
     f.next->fnInitU                                               = pauseOpenedService;
-    f.ptc->fnPauseD                                               = ptcTunnelDownstreamPause;
-    f.ptc->fnResumeD                                              = ptcTunnelDownstreamResume;
     ((ptc_tstate_t *) tunnelGetState(f.ptc))->udp_idle_timeout_ms = 60000;
     ptc_lstate_t *ls                                              = lineGetState(f.line, f.ptc);
     enterEngine();
@@ -511,16 +529,22 @@ static void caseUdpInitFeedback(void)
     lineRef(f.line);
     wevent_t event = {.cb = runUdpOpenAndPayload, .userdata = &f};
     twfRequire(wloopPostEvent(f.env.loop, &event) && wloopProcessEvents(f.env.loop, 0) >= 0, "UDP service wake failed");
-    twfRequire(! ls->read_paused && ls->udp_idle_timer != NULL && f.trace.next_payload == 0,
-               "PTC Resume revived paused UDP input");
-    ptcDeliverPayloadTask(f.ptc, f.line, bufferpoolGetSmallBuffer(f.env.pool));
-    twfRequire(f.trace.next_payload == 1, "PTC did not admit fresh input after Resume");
-    tunnelBlockUpstreamPayload(f.next, f.line);
-    ptcDeliverPayloadTask(f.ptc, f.line, bufferpoolGetSmallBuffer(f.env.pool));
-    ptcDeliverPayloadTask(f.ptc, f.line, bufferpoolGetSmallBuffer(f.env.pool));
-    tunnelPrevDownstreamPause(f.next, f.line);
-    tunnelPrevDownstreamResume(f.next, f.line);
-    tunnelUnblockUpstreamPayload(f.next, f.line);
+    twfRequire(! tunnelConsumerPaused(f.ptc, f.line, true) && tunnelWakePending(&ls->udp_idle_timer) &&
+                   f.trace.next_payload == 1,
+               "PTC latched transient Init pressure");
+    tunnelHoldPressure(f.next, f.line, true);
+    runBridgeDelivery(f.ptc, f.line, ptcDeliverPayloadTask, bufferpoolGetSmallBuffer(f.env.pool));
+    twfRequire(f.trace.next_payload == 1, "PTC admitted a datagram under pressure");
+    tunnelReleaseUpstreamInput(f.next, f.line);
+    wloopEnterOperation();
+    twfSubmitWhileBusy(NULL, f.next, f.line, true, receiveWhileBusy, &f);
+    runBridgeDelivery(f.ptc, f.line, ptcDeliverPayloadTask, bufferpoolGetSmallBuffer(f.env.pool));
+    twfRequire(lineQueuedPayloadCount(f.line, true) == 1 && ls->udp_ingress, "PTC lost its private suffix");
+    tunnelHoldPressure(f.next, f.line, true);
+    runBridgeDelivery(f.ptc, f.line, ptcDeliverPayloadTask, bufferpoolGetSmallBuffer(f.env.pool));
+    twfRequire(! ls->udp_ingress, "PTC retained a private suffix after observing pressure");
+    wloopLeaveOperation(f.env.loop);
+    tunnelReleaseUpstreamInput(f.next, f.line);
     twfRequire(f.trace.next_payload == 2, "PTC dropped the admitted datagram or replayed input held during Pause");
     ptcCloseLineForStop(f.ptc, f.line);
     twfReleaseObservedLine(f.line);
@@ -531,46 +555,48 @@ static void caseUdpInitFeedback(void)
 static void establishOpenedService(tunnel_t *t, line_t *line)
 {
     twfNextInit(t, line);
+    // A later hop can replace shared line metadata while preparing its next hop.
+    twfRequire(addresscontextSetIpAddress(lineGetSourceAddressContext(line), "10.38.0.2"), "source rewrite failed");
     tunnelPrevDownstreamEst(t, line);
 }
 
 static uint64_t serviceEpoch(void *context, const ip_addr_t *source)
 {
-    discard              source;
     const ptc_fixture_t *f = context;
+    ip_addr_t            peer;
+    twfRequire(ipaddr_aton("10.37.0.1", &peer) && ipAddrCmp(source, &peer),
+               "authorization used a later hop's source instead of the original flow");
     // Two accepted writes retire the original private source scope.
     return f->trace.next_payload < 2 ? 1 : 2;
 }
 
-static void receiveRoutedDatagram(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t receiveHeldDatagram(tunnel_t *t, line_t *line, input_t *input)
 {
-    const unsigned           index  = twfTrace(t)->next_payload;
-    const address_context_t *source = lineGetSourceAddressContext(line);
-    twfRequire(index < 2 && line->routing_context.peer_source_port == 9000 + index && source->domain != NULL &&
-                   ! source->domain_constant && source->domain[0] == (char) ('a' + index),
-               "PTC reused a later UDP route or dispatched a retired source");
-    twfNextPayload(t, line, buf);
+    sbuf_t        *buf   = inputTake(input);
+    const unsigned index = twfTrace(t)->next_payload;
+    twfRequire(index < 2 && sbufGetLength(buf) == index && (index == 0 || sbufGetRawPtr(buf)[0] == 1),
+               "PTC reordered UDP datagrams or dispatched a retired source");
+    twfRecordNextPayload(t, line, buf);
+    return kInputReady;
 }
 
-static void queueRoutedDatagrams(wevent_t *event)
+static void queueHeldDatagrams(wevent_t *event)
 {
     ptc_fixture_t *f = weventGetUserdata(event);
-    ptcOpenLineTask(f->ptc, f->line);
-    char name[] = "a.test";
+    runBridgeTask(f->ptc, f->line, ptcOpenLineTask);
     for (unsigned i = 0; i < 3; ++i)
     {
-        f->line->routing_context.peer_source_port = 9000 + i;
-        addresscontextDomainSetConstMem(lineGetSourceAddressContext(f->line), name, sizeof(name) - 1);
-        ptcDeliverPayloadTask(f->ptc, f->line, bufferpoolGetSmallBuffer(f->env.pool));
-        routingcontextReset(&f->line->routing_context);
-        ++name[0];
+        sbuf_t *buf = bufferpoolGetSmallBuffer(f->env.pool);
+        sbufSetLength(buf, i);
+        memorySet(sbufGetMutablePtr(buf), (int) i, i);
+        runBridgeDelivery(f->ptc, f->line, ptcDeliverPayloadTask, buf);
     }
     twfRequire(f->trace.next_payload == 0, "queued service replies did not hold UDP delivery");
 }
 
-static void caseUdpHeldRoutes(void)
+static void caseUdpHeldEpoch(void)
 {
-    twfSetCase("PTC restores each held UDP route and rechecks the source epoch on release");
+    twfSetCase("PTC checks the original flow's source epoch on each held datagram");
     ptc_fixture_t f;
     ptcFixtureSetup(&f);
     ptc_tstate_t *state         = tunnelGetState(f.ptc);
@@ -578,29 +604,25 @@ static void caseUdpHeldRoutes(void)
     state->source_epoch         = serviceEpoch;
     state->source_epoch_context = &f;
     f.next->fnInitU             = establishOpenedService;
-    f.next->fnPayloadU          = receiveRoutedDatagram;
+    f.next->fnPayloadU          = receiveHeldDatagram;
     f.ptc->fnEstD               = ptcTunnelDownstreamEst;
     ptc_lstate_t *ls            = lineGetState(f.line, f.ptc);
     enterEngine();
     ptcLinestateInitialize(ls, f.ptc, f.line, kPtcLineKindUdp, NULL);
+    twfRequire(ipaddr_aton("10.37.0.1", &ls->peer_addr), "invalid UDP peer");
+    addresscontextSetIpPortProtocol(lineGetSourceAddressContext(f.line), &ls->peer_addr, 9000, IP_PROTO_UDP);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_UDP);
     ls->source_epoch = 1;
     leaveEngine();
     lineRef(f.line);
-    wevent_t event = {.cb = queueRoutedDatagrams, .userdata = &f};
-    twfRequire(wloopPostEvent(f.env.loop, &event) && wloopProcessEvents(f.env.loop, 0) >= 0, "UDP route wake failed");
+    wevent_t event = {.cb = queueHeldDatagrams, .userdata = &f};
+    twfRequire(wloopPostEvent(f.env.loop, &event) && wloopProcessEvents(f.env.loop, 0) >= 0,
+               "UDP delivery wake failed");
     twfRequire(f.trace.next_payload == 2 && ! f.trace.next_finish && ! lineIsAlive(f.line),
                "stale UDP epoch did not abort the service");
     twfReleaseObservedLine(f.line);
     f.line = NULL;
     ptcFixtureTeardown(&f);
-}
-
-static void queueReadPressure(tunnel_t *next, line_t *line)
-{
-    twfNextPause(next, line);
-    for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelPrevDownstreamResume(next, line);
-    tunnelPrevDownstreamPause(next, line);
 }
 
 static void caseResumeWaitsForDeliveryHeadroom(bool entry_limit)
@@ -614,41 +636,34 @@ static void caseResumeWaitsForDeliveryHeadroom(bool entry_limit)
     ptc_tstate_t  *ts = tunnelGetState(fixture.ptc);
     ptc_lstate_t  *ls = lineGetState(fixture.line, fixture.ptc);
     enterEngine();
-    ptcReserveWriteSlots(ls);
     if (entry_limit)
         ts->max_pending_entries = 1;
-    ptcAckQueuePushBack(ls, NULL, entry_limit ? 1 : ts->max_pending_bytes + 1);
-    ls->write_paused = ls->write_pause_sent = true;
-    twfRequire(ptcFlushWriteQueue(ls) == kPtcFlushRetryable && ls->write_paused,
-               "PTC resumed while ACK records exhausted the budget");
+    ptcAckQueuePushBack(ls, entry_limit ? 1 : ts->max_pending_bytes + 1);
+    sbuf_ack_t *ack  = sbuf_ack_queue_t_front_mut(&ls->ack_queue);
+    ack->submitted   = ack->total;
+    ls->write_paused = true;
     leaveEngine();
-    tunnelBlockDownstreamPayload(fixture.ptc, fixture.line);
+    tunnelHoldDownstreamInput(fixture.ptc, fixture.line);
+    runBridgeTask(fixture.ptc, fixture.line, ptcWriteRetryTask);
+    twfRequire(ls->write_paused, "PTC resumed while ACK records exhausted the budget");
     if (entry_limit)
-    {
-        fixture.next->fnPauseU = queueReadPressure;
-        fixture.ptc->fnResumeD = ptcTunnelDownstreamResume;
-        fixture.ptc->fnPauseD  = ptcTunnelDownstreamPause;
-    }
-    tunnelNextUpstreamPause(fixture.ptc, fixture.line);
-    ptcResumeUpstreamTask(fixture.ptc, fixture.line);
-    twfRequire(stringCompare(fixture.trace.seq, "U") == 0 && tunnelInputBlocked(fixture.ptc, fixture.line, false),
+        tunnelHoldPressure(fixture.next, fixture.line, true);
+    runBridgeTask(fixture.ptc, fixture.line, ptcReleaseDownstreamInput);
+    twfRequire(tunnelConsumerPaused(fixture.next, fixture.line, false) &&
+                   tunnelInputHeld(fixture.ptc, fixture.line, false),
                "a stale PTC Resume bypassed renewed pressure");
     enterEngine();
-    sbuf_ack_t *ack = sbuf_ack_queue_t_front_mut(&ls->ack_queue);
-    ack->written    = ack->total;
+    ack->written = ack->total;
     ptcAckQueuePopFront(ls);
-    twfRequire(ptcFlushWriteQueue(ls) == kPtcFlushComplete && ! ls->write_paused,
-               "PTC failed to resume after ACK records released the budget");
     leaveEngine();
-    ptcResumeUpstreamTask(fixture.ptc, fixture.line);
+    runBridgeTask(fixture.ptc, fixture.line, ptcWriteRetryTask);
+    twfRequire(! ls->write_paused, "PTC failed to resume after ACK records released the budget");
     if (entry_limit)
     {
-        twfRequire(! ls->write_pause_sent && tunnelPressurePending(fixture.ptc, fixture.line, true),
-                   "PTC writer waited for unrelated receive pressure");
-        discard wloopProcessEvents(fixture.env.loop, 0);
-        twfRequire(ls->read_paused, "PTC write Resume cleared receive pressure");
+        twfRequire(tunnelConsumerPaused(fixture.ptc, fixture.line, true), "PTC write Resume cleared receive pressure");
     }
-    twfRequire(stringCompare(fixture.trace.seq, "UR") == 0 && ! tunnelInputBlocked(fixture.ptc, fixture.line, false),
+    twfRequire(! tunnelConsumerPaused(fixture.next, fixture.line, false) &&
+                   ! tunnelInputHeld(fixture.ptc, fixture.line, false),
                "PTC did not publish Resume after headroom became available");
     lineRef(fixture.line);
     ptcCloseLineForStop(fixture.ptc, fixture.line);
@@ -678,12 +693,11 @@ static void observeWriteCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t
 static void checkStoppedWrite(tunnel_t *bridge, line_t *line, uint32_t acknowledged)
 {
     ptc_lstate_t *ls = lineGetState(line, bridge);
-    twfRequire(sbuf_ack_queue_t_size(&ls->ack_queue) == 1 && bufferqueueGetEntryCount(&ls->pause_queue) == 1,
+    twfRequire(sbuf_ack_queue_t_size(&ls->ack_queue) == 1 && tunnelInputHasItem(bridge, line, false),
                "PTC lost the partially acknowledged record");
     const sbuf_ack_t *ack = sbuf_ack_queue_t_front(&ls->ack_queue);
     twfRequire(ack->written == acknowledged && ack->total == kWriteSize && ls->pending_bytes == kWriteSize &&
-                   ack->buf == bufferqueueFront(&ls->pause_queue) &&
-                   sbufGetLength(ack->buf) == kWriteSize - acknowledged,
+                   ack->submitted == acknowledged && tunnelInputBytes(bridge, line, false) == kWriteSize - acknowledged,
                "PTC lost ACK accounting or changed the unwritten suffix");
 }
 
@@ -711,10 +725,26 @@ static void runSegmentedWrite(bridge_close_mode_t mode, bridge_ack_time_t timing
         tunnelPrevDownstreamPayload(fixture->next, fixture->line, sendBuffer(fixture, i * kWriteSize, kWriteSize));
     twfRequire(peer.received > 0 && peer.received < kWriteSize && ls->write_paused && ls->write_poll_armed,
                "PTC initial write did not make partial progress");
+    const uint32_t before = fixture->trace.next_payload_bytes;
+    if (mode == kPeerFinWithTail)
+    {
+        enterEngine();
+        pcb->rcv_wnd -= 2;
+        ls->rx_uncredited = 2;
+        leaveEngine();
+        stageReadBeforeFin(fixture->ptc, fixture->next, fixture->line, true, ptcDeliverPayloadTask);
+        twfRequire(fixture->trace.next_payload_bytes == before + 1 && ls->rx_uncredited == 2 &&
+                       ls->receive_credit.tail && sbufGetLength(ls->receive_credit.tail) == 1,
+                   "PTC failed to retain the unsubmitted suffix");
+    }
     drainSegmentedWrites(
         mode, timing, &peer, &route.netif, pcb, fixture->engine, fixture->line, fixture->ptc, fixture->next, false);
+    if (mode == kPeerFinWithTail)
+        twfRequire(fixture->trace.next_payload_bytes == before + 1 + (timing == kAckBeforeDeadline),
+                   "PTC lost or duplicated the receive suffix at peer FIN");
     fixture->line = NULL;
-    twfRequire(fixture->trace.next_finish == (mode == kPeerFin && timing == kAckBeforeDeadline),
+    twfRequire(fixture->trace.next_finish ==
+                   ((mode == kPeerFin || mode == kPeerFinWithTail) && timing == kAckBeforeDeadline),
                "PTC reflected Finish or announced success after output loss");
     if (mode == kFullDrainInventory)
         ptcDrainBudgetRelease(ts, kPtcMaxDrainBytesTotal);
@@ -774,10 +804,11 @@ static void caseScaledSendCapacity(unsigned mode)
     IP_ADDR4(&pcb->remote_ip, 192, 0, 2, 1);
     TCP_REG_ACTIVE(pcb);
     tcp_nagle_disable(pcb);
+    if (mode == 1)
+        pcb->snd_buf = 0;
     if (mode == 2)
         pcb->snd_buf = 96U * 1024U;
     leaveEngine();
-    ls->write_paused    = mode == 1;
     tcp_write_calls     = 0;
     tcp_write_fail_from = mode == 3 ? 2 : 0;
     tunnelPrevDownstreamPayload(fixture.next, fixture.line, sendBuffer(&fixture, 0, length));
@@ -793,42 +824,42 @@ static void caseScaledSendCapacity(unsigned mode)
     twfRequireEqualU32((uint32_t) sbuf_ack_queue_t_size(&ls->ack_queue), 1, "PTC split one payload's ACK record");
     if (mode == 0)
     {
-        twfRequire(! ls->write_paused && ! ls->write_poll_armed && fixture.trace.len == 0,
+        twfRequire(! ls->write_paused && ! ls->write_poll_armed &&
+                       ! tunnelConsumerPaused(fixture.next, fixture.line, false),
                    "PTC paused despite available scaled TCP capacity");
-        twfRequire(sbuf_ack_queue_t_front(&ls->ack_queue)->buf == NULL, "fully copied payload retained its sbuf");
+        twfRequire(sbuf_ack_queue_t_front(&ls->ack_queue)->submitted == length &&
+                       ! tunnelInputHasItem(fixture.ptc, fixture.line, false),
+                   "fully copied payload retained its sbuf");
     }
     else
     {
-        twfRequire(ls->write_paused && bufferqueueGetEntryCount(&ls->pause_queue) == 1, "PTC lost the refused suffix");
-        const sbuf_t *suffix = sbuf_ack_queue_t_front(&ls->ack_queue)->buf;
-        twfRequire(suffix != NULL && sbufGetLength(suffix) == length - admitted,
+        twfRequire(ls->write_paused && sbuf_ack_queue_t_front(&ls->ack_queue)->submitted == admitted &&
+                       tunnelInputBytes(fixture.ptc, fixture.line, false) == length - admitted,
                    "PTC retained already copied bytes or lost its suffix");
-        const uint8_t *bytes = sbufGetRawPtr(suffix);
-        for (uint32_t i = 0; i < length - admitted; ++i)
-            twfRequire(bytes[i] == sendByte(admitted + i), "PTC shifted the refused suffix incorrectly");
         /* A delivery already in flight must remain behind the older suffix. */
         const uint32_t later = 3333;
         tunnelPrevDownstreamPayload(fixture.next, fixture.line, sendBuffer(&fixture, length, later));
-        twfRequire(stringCompare(fixture.trace.seq, "U") == 0, "queued suffix published a second Pause");
+        twfRequire(tunnelConsumerPaused(fixture.next, fixture.line, false), "queued suffix published a second Pause");
         enterEngine();
-        if (mode == 2)
-            pcb->snd_buf += length;
-        twfRequire(ptcFlushWriteQueue(ls) == kPtcFlushComplete, "PTC stopped draining at the 16-bit API boundary");
-        requireQueuedBytes(pcb, length);
+        if (mode == 1 || mode == 2)
+            pcb->snd_buf += length + later;
         leaveEngine();
-        twfRequire(ls->pending_bytes == length && lineQueuedPayloadCount(fixture.line, false) == 1,
+        twfRequire(ls->pending_bytes == length && lineQueuedPayloadCount(fixture.line, false) == 1 &&
+                       lineInputCost(fixture.line, false).bytes == length - admitted + later,
                    "PTC counted a gated write as accepted TCP output");
-        ptcResumeUpstreamTask(fixture.ptc, fixture.line);
+        runBridgeTask(fixture.ptc, fixture.line, ptcWriteRetryTask);
         enterEngine();
         requireQueuedBytes(pcb, length + later);
         leaveEngine();
-        twfRequire(! ls->write_paused && ! ls->write_poll_armed && bufferqueueGetEntryCount(&ls->pause_queue) == 0,
+        twfRequire(! ls->write_paused && ! ls->write_poll_armed &&
+                       ! tunnelInputHasItem(fixture.ptc, fixture.line, false),
                    "PTC retained pause state after admitting the complete FIFO");
         twfRequireEqualU32(ls->pending_bytes, length + later, "draining changed pending acknowledgement totals");
         // A poll retry and an ACK can both observe that the queue has drained.
-        ptcResumeUpstreamTask(fixture.ptc, fixture.line);
-        ptcResumeUpstreamTask(fixture.ptc, fixture.line);
-        twfRequire(stringCompare(fixture.trace.seq, "UR") == 0, "PTC released one write hold more than once");
+        runBridgeTask(fixture.ptc, fixture.line, ptcReleaseDownstreamInput);
+        runBridgeTask(fixture.ptc, fixture.line, ptcReleaseDownstreamInput);
+        twfRequire(! tunnelConsumerPaused(fixture.next, fixture.line, false),
+                   "PTC released one write hold more than once");
     }
     twfRequireNoLeakedBuffers();
     lineRef(fixture.line);
@@ -844,7 +875,6 @@ static bool                         output_probe, output_refuse, output_inline;
 static unsigned                     output_messages, output_deliveries, output_allocations;
 static sbuf_t                      *output_buffer;
 static void                        *output_metadata;
-static bool                         output_routed;
 static WorkerMessageCallback        output_callback;
 static WorkerMessageCleanupCallback output_cleanup;
 static uint8_t                      output_bytes[257];
@@ -935,6 +965,11 @@ static void caseScopeRetirement(bool cancel)
         twfRequire(
             addresscontextSetIpAddress(lineGetSourceAddressContext(lines[i]), i == 3 ? "10.38.0.1" : "10.37.0.1"),
             "invalid service source address");
+        ptc_lstate_t *ls = lineGetState(lines[i], f.ptc);
+        ls->peer_addr    = lineGetSourceAddressContext(lines[i])->ip_address;
+        twfRequire(
+            addresscontextSetIpAddress(lineGetSourceAddressContext(lines[i]), i == 3 ? "10.37.0.2" : "10.38.0.2"),
+            "source rewrite failed");
     }
     // One flow already owes a FIN behind a blocked write. Two others
     // are still in the owner inventory when its source is withdrawn.
@@ -943,7 +978,7 @@ static void caseScopeRetirement(bool cancel)
     leaveEngine();
     tunnelPrevDownstreamPayload(f.next, f.line, sendBuffer(&f, 0, 1));
     tunnelPrevDownstreamPayload(f.next, f.line, sendBuffer(&f, 1, 1));
-    ptcCloseLineTask(f.ptc, f.line);
+    runBridgeTask(f.ptc, f.line, ptcCloseLineTask);
     twfRequire(! lineCanStartWork(f.line, f.ptc) && lineIsAlive(f.line) && lineQueuedPayloadCount(f.line, false) == 1,
                "source retirement did not encounter a blocked close");
     scope_probe     = true;
@@ -972,8 +1007,9 @@ static void caseScopeRetirement(bool cancel)
     ptcFixtureTeardown(&f);
 }
 
-static void outputSink(tunnel_t *t, line_t *line, sbuf_t *buffer)
+static input_result_t outputSink(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buffer = inputTake(input);
     discard t;
     twfRequire(output_inline || wwLwipEngineCurrent() == NULL, "arbitrary neighbour entered active engine");
     twfRequire(line == g_fixture->packet_line && g_twf_buffers.live_count == 1 && buffer == g_twf_buffers.live[0],
@@ -984,13 +1020,9 @@ static void outputSink(tunnel_t *t, line_t *line, sbuf_t *buffer)
                    memoryEqual(sbufGetRawPtr(buffer), output_bytes, sizeof(output_bytes)),
                "pbuf bytes changed");
     twfRequire(sbufGetHeadroom(buffer) >= 96, "packet output lost chain padding");
-    twfRequire(line->routing_context.peer_source_port == (output_routed ? 3021 : 0),
-               "queued PTC packet used a later live route");
-    if (output_routed)
-        twfRequire(stringCompare(lineGetSourceAddressContext(line)->domain, "owner.test") == 0,
-                   "queued PTC route lost its borrowed name");
     ++output_deliveries;
     lineReuseBuffer(line, buffer);
+    return kInputReady;
 }
 
 static void *cancelPacketOnForeignThread(void *argument)
@@ -1008,16 +1040,17 @@ static void absorbControl(tunnel_t *t, line_t *packet_line)
 static void queuePacketFeedback(tunnel_t *t, line_t *packet_line)
 {
     for (unsigned i = 0; i < 65; ++i)
-        tunnelPrevDownstreamPause(t, packet_line);
+        tunnelPacketPrevDownstreamPause(t, packet_line);
 }
 
 static uint64_t testEpoch(void *context, const ip_addr_t *source)
 {
-    discard source;
+    twfRequire(ipAddrIsV4(source) && memoryEqual(&source->u_addr.ip4.addr, output_bytes + 16, 4),
+               "scoped output looked up the wrong packet destination");
     return *(const uint64_t *) context;
 }
 
-static void casePacketOutput(bool certified, unsigned settlement, bool chained, bool routed)
+static void casePacketOutput(bool certified, unsigned settlement, bool chained, bool scoped)
 {
     twfSetCase("PTC final output sbuf and certified inline dispatch");
     ptc_fixture_t fixture;
@@ -1057,16 +1090,31 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
     ptc_tstate_t              *state    = tunnelGetState(fixture.ptc);
     uint64_t                   epoch    = 5;
     interface_route_context_t *routes[] = {&route};
-    const bool                 scoped   = settlement >= 5;
+    const bool                 delayed  = settlement >= 5;
     if (scoped)
     {
         state->source_epoch         = testEpoch;
         state->source_epoch_context = &epoch;
         state->routes_v4            = routes;
         state->route_worker_count   = 1;
-        output_bytes[0]             = 0x45;
-        sink->fnPauseD              = absorbControl;
-        fixture.ptc->fnInitU        = queuePacketFeedback;
+        // The chained pbuf splits the destination across two spans. The
+        // epoch lookup must use this datagram's complete destination.
+        memoryZero(output_bytes, IP_HLEN);
+        output_bytes[0] = 0x45;
+        PUT_BE16(output_bytes + 2, sizeof(output_bytes));
+        output_bytes[8] = 64;
+        output_bytes[9] = IP_PROTO_UDP;
+        PUT_BE32(output_bytes + 12, 0xc0000201U);
+        PUT_BE32(output_bytes + 16, 0x0a250001U + settlement);
+        PUT_BE16(output_bytes + 20, 53);
+        PUT_BE16(output_bytes + 22, 9000);
+        PUT_BE16(output_bytes + 24, sizeof(output_bytes) - IP_HLEN);
+        twfRequire(calcFullPacketChecksum(output_bytes, sizeof(output_bytes)), "invalid scoped UDP output");
+    }
+    if (delayed)
+    {
+        sink->fnPacketPauseD = absorbControl;
+        fixture.ptc->fnInitU = queuePacketFeedback;
         tunnelNextUpstreamInit(sink, fixture.packet_line);
         twfRequire(lineRunnableEventCount(fixture.packet_line) != 0, "missing backlog before scoped dispatch");
     }
@@ -1084,13 +1132,6 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
     output_messages = output_deliveries = output_allocations = 0;
     output_inline                                            = certified;
     output_refuse                                            = settlement == 1;
-    output_routed                                            = routed;
-    char name[]                                              = "owner.test";
-    if (routed)
-    {
-        fixture.packet_line->routing_context.peer_source_port = 3021;
-        addresscontextDomainSetConstMem(lineGetSourceAddressContext(fixture.packet_line), name, sizeof(name) - 1);
-    }
     output_probe                                             = true;
     enterEngine();
     if (chained && ! certified && settlement == 0)
@@ -1110,13 +1151,12 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
     leaveEngine();
     output_probe = false;
     twfRequire(result == (output_refuse && ! certified ? ERR_MEM : ERR_OK), "packet output result");
-    twfRequire((routed || scoped || output_allocations == 0) && g_twf_buffers.total_acquired == 1,
+    twfRequire((scoped || output_allocations == 0) && g_twf_buffers.total_acquired == 1,
                "output retained an intermediate packet allocation");
-    fixture.packet_line->routing_context.peer_source_port = 3999;
-    name[0]                                               = 'X';
     twfRequire(output_messages == (certified ? 0 : 1), "wrong output message count");
     if (! certified && ! output_refuse)
     {
+        twfRequire((output_metadata != NULL) == scoped, "only epoch-checked packets need a delivery record");
         if (settlement == 2 || settlement == 3)
         {
             if (settlement == 3)
@@ -1134,7 +1174,7 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
             if (settlement == 4)
                 quiescenceGateClose(&((ptc_tstate_t *) tunnelGetState(fixture.ptc))->output_gate);
             output_callback(&fixture.env.worker, fixture.ptc, output_buffer, output_metadata);
-            if (scoped)
+            if (delayed)
             {
                 twfRequire(output_deliveries == 0 && route.output_count == 1 && route.output_charge != 0,
                            "a tagged output entered the busy dispatcher unchecked");
@@ -1148,8 +1188,6 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
                                route.output_charge == 0,
                            "tagged output did not settle on its owner worker");
             }
-            twfRequire(fixture.packet_line->routing_context.peer_source_port == 3999,
-                       "PTC output leaked the temporary route");
         }
     }
     twfRequire(output_deliveries == ((certified || settlement == 0 || settlement == 5) ? 1 : 0),
@@ -1176,7 +1214,8 @@ int main(void)
         casePacketOutput(true, 0, chained, false);
         for (unsigned settlement = 0; settlement < 8; ++settlement)
         {
-            casePacketOutput(false, settlement, chained, false);
+            if (settlement < 5)
+                casePacketOutput(false, settlement, chained, false);
             casePacketOutput(false, settlement, chained, true);
         }
     }
@@ -1188,7 +1227,7 @@ int main(void)
     caseResumeWaitsForDeliveryHeadroom(false);
     caseResumeWaitsForDeliveryHeadroom(true);
     caseUdpInitFeedback();
-    caseUdpHeldRoutes();
+    caseUdpHeldEpoch();
     caseScopeRetirement(false);
     caseScopeRetirement(true);
     for (unsigned mode = 0; mode < 4; ++mode)

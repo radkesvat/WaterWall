@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 
 #ifdef WW_STREAMTOPACKETS_SELECTION_TEST_SEAM
 void streamtopacketsBeforeRetainTestSeam(void);
@@ -255,7 +256,6 @@ bool streamtopacketsRegisterCandidateLine(tunnel_t *t, line_t *l)
     ls->source_generation = 0;
     ls->tracked           = true;
     ls->active            = false;
-    ls->write_paused      = false;
 
     rwlockWriteUnlock(&ts->lines_lock);
     return true;
@@ -293,8 +293,8 @@ static void streamtopacketsCloseEvictedLineNow(tunnel_t *t, line_t *l)
 static void streamtopacketsCloseEvictedLineOnWorker(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
     worker_t *worker = worker_arg;
-    tunnel_t *t = arg1;
-    line_t   *l = arg2;
+    tunnel_t *t      = arg1;
+    line_t   *l      = arg2;
     discard   arg3;
 
     assert(worker != NULL);
@@ -557,35 +557,18 @@ void streamtopacketsUnregisterLine(tunnel_t *t, line_t *l)
 
     ls->tracked           = false;
     ls->active            = false;
-    ls->write_paused      = false;
     ls->line_id           = 0;
     ls->source_generation = 0;
 }
 
-/*
- * Pause is per stream line, never global.
- *
- * The restrictive view is always installed first and the permissive one last, so
- * the two views never disagree in the direction that would deliver to a paused
- * line or drop a packet on a resumed one:
- *
- *   - on pause the owner-worker local flag goes up first, so a write that was
- *     already selected against the older registry value still fails its local
- *     check; the registry flag then stops new selections;
- *   - on resume the local flag comes down first, so by the time the registry
- *     makes the line selectable again its own worker already accepts writes.
- *
- * Both flags are only ever written by this line's own worker, so no other worker
- * can observe them in the opposite order.
- */
+/* The registry can outlive a worker's selection. Recheck the live
+ * level and generation again at the actual owner-side handoff. */
 void streamtopacketsSetLinePaused(tunnel_t *t, line_t *l, bool paused)
 {
     streamtopackets_tstate_t *ts = tunnelGetState(t);
     streamtopackets_lstate_t *ls = lineGetState(l, t);
 
     assert(ls->tracked);
-
-    ls->write_paused = paused;
 
     rwlockWriteLock(&ts->lines_lock);
 
@@ -610,6 +593,7 @@ void streamtopacketsSetLinePaused(tunnel_t *t, line_t *l, bool paused)
 bool streamtopacketsSelectReturnLine(tunnel_t *t, uint64_t flow_hash, streamtopackets_selected_line_t *out)
 {
     streamtopackets_tstate_t           *ts         = tunnelGetState(t);
+    const worker_t                     *worker     = tryGetCurrentWorker();
     const streamtopackets_line_entry_t *best       = NULL;
     uint64_t                            best_score = 0;
 
@@ -624,7 +608,17 @@ bool streamtopacketsSelectReturnLine(tunnel_t *t, uint64_t flow_hash, streamtopa
     c_foreach(it, streamtopackets_lines_t, ts->lines)
     {
         const streamtopackets_line_entry_t *entry = it.ref;
-        if (entry->paused || ! streamtopacketsEntryStillOwnsLocked(ts, entry))
+        if (! streamtopacketsEntryStillOwnsLocked(ts, entry))
+            continue;
+
+        // A local hold or release is visible before syncSelection publishes
+        // it. Only use pure queries while holding the registry read lock.
+        if (worker && entry->wid == worker->wid)
+        {
+            if (! tunnelOutputOpen(t, entry->line, false) || tunnelConsumerPaused(t, entry->line, false))
+                continue;
+        }
+        else if (entry->paused)
             continue;
 
         // Only the flow varies per packet. The line's mixed ID is immutable.
@@ -673,10 +667,16 @@ typedef struct streamtopackets_line_write_msg_s
     uint64_t  generation;
 } streamtopackets_line_write_msg_t;
 
+static void streamtopacketsDeliverPostedWrite(void *userdata)
+{
+    streamtopackets_line_write_msg_t *msg = userdata;
+    streamtopacketsDeliverSelectedWrite(msg->tunnel, msg->line, msg->line_id, msg->generation, msg->buf);
+}
+
 static void streamtopacketsWriteSelectedLineOnWorker(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
     worker_t                         *worker = worker_arg;
-    streamtopackets_line_write_msg_t *msg = arg1;
+    streamtopackets_line_write_msg_t *msg    = arg1;
     discard                           arg2;
     discard                           arg3;
 
@@ -685,7 +685,8 @@ static void streamtopacketsWriteSelectedLineOnWorker(void *worker_arg, void *arg
     discard worker;
 
     // The message owns the selected identity until submission or disposal.
-    streamtopacketsDeliverSelectedWrite(msg->tunnel, msg->line, msg->line_id, msg->generation, msg->buf);
+    if (! tunnelRunRoot(msg->tunnel, msg->line, streamtopacketsDeliverPostedWrite, msg))
+        bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), msg->buf);
 
     lineUnref(msg->line);
     memoryFree(msg);
@@ -734,21 +735,20 @@ void streamtopacketsQueueSelectedWrite(tunnel_t *t, streamtopackets_selected_lin
         selected->wid, streamtopacketsWriteSelectedLineOnWorker, streamtopacketsCleanupSelectedWrite, msg, NULL, NULL);
 }
 
-/* A selected return is independent work. Its line ID, source generation
- * and return route remain fixed until that exact slot retires. Preserve the
- * local FIFO across same-worker reversals and foreign worker messages. */
-static bool canWrite(tunnel_t *t, const streamtopackets_lstate_t *ls)
+/* A selected return keeps its line ID and source generation.
+ * Preserve the local FIFO across reversals and worker messages. */
+static bool canWrite(tunnel_t *t, line_t *l, const streamtopackets_lstate_t *ls)
 {
-    return ls->tracked && ls->active && ! ls->write_paused &&
+    return ls->tracked && ls->active && ! tunnelConsumerPaused(t, l, false) &&
            streamtopacketsPublishedGeneration(tunnelGetState(t)) == ls->source_generation;
 }
 
-static void drainSelectedWrites(void *userdata)
+void streamtopacketsDrainSelectedWrites(void *userdata)
 {
     streamtopackets_writer_t *writer = userdata;
     tunnel_t                 *t      = writer->owner;
     line_t                   *l      = writer->carrier;
-    if (! lineCanStartWork(l, t) || ! tunnelCanSend(t, l, false))
+    if (! tunnelCanSend(t, l, false))
         return;
 
     streamtopackets_lstate_t *ls = lineGetState(l, t);
@@ -756,19 +756,19 @@ static void drainSelectedWrites(void *userdata)
     // write while the previous handoff still has queued feedback.
     for (unsigned sent = 0; sent < kIpv4StreamTurnPackets && bufferqueueGetEntryCount(&writer->pending) != 0; ++sent)
     {
-        if (streamtopacketsWaitForWrite(t, l, &writer->writable, drainSelectedWrites, writer))
+        if (streamtopacketsWaitForWrite(t, l))
             return;
         sbuf_t *buf = bufferqueuePopFront(&writer->pending);
-        if (! canWrite(t, ls) || ! tunnelCanSend(t, l, false))
+        if (! canWrite(t, l, ls) || ! tunnelCanSend(t, l, false))
         {
             lineReuseBuffer(l, buf);
             continue;
         }
-        lineDeliverRoutedPayload(l, tunnelPrevDownstreamPayload, t, buf, ipv4streamInputCopyRoute(writer->route));
+        tunnelPrevDownstreamPayload(t, l, buf);
     }
 
     if (bufferqueueGetEntryCount(&writer->pending) != 0)
-        discard wloopDefer(getCurrentWorkerLoop(), &writer->wake, drainSelectedWrites, writer);
+        discard tunnelDefer(t, l, &writer->wake, kTunnelWakeOrdinary, streamtopacketsDrainSelectedWrites, writer);
 }
 
 void streamtopacketsDeliverSelectedWrite(tunnel_t *t, line_t *l, uint64_t line_id, uint64_t generation, sbuf_t *buf)
@@ -780,7 +780,7 @@ void streamtopacketsDeliverSelectedWrite(tunnel_t *t, line_t *l, uint64_t line_i
         return;
     }
     streamtopackets_lstate_t *ls = lineGetState(l, t);
-    if (ls->line_id != line_id || ls->source_generation != generation || ! canWrite(t, ls))
+    if (ls->line_id != line_id || ls->source_generation != generation || ! canWrite(t, l, ls))
     {
         lineReuseBuffer(l, buf);
         return;
@@ -790,15 +790,13 @@ void streamtopacketsDeliverSelectedWrite(tunnel_t *t, line_t *l, uint64_t line_i
     if (bufferqueueGetEntryCount(&writer->pending) == 0 && tunnelDispatchCanStartBatch(l) &&
         ! streamtopacketsWritePending(t, l))
     {
-        lineDeliverRoutedPayload(l, tunnelPrevDownstreamPayload, t, buf, ipv4streamInputCopyRoute(writer->route));
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
 
-    if (! wloopDeferPending(&writer->wake) && ! tunnelFeedbackPending(&writer->writable))
+    if (! tunnelWakePending(&writer->wake) && ! tunnelNotifyPending(t, l, false, kNotifyGateOpen | kNotifyDelivery))
     {
-        writer->owner   = t;
-        writer->carrier = l;
-        if (! wloopDefer(getCurrentWorkerLoop(), &writer->wake, drainSelectedWrites, writer))
+        if (! tunnelDefer(t, l, &writer->wake, kTunnelWakeOrdinary, streamtopacketsDrainSelectedWrites, writer))
         {
             lineReuseBuffer(l, buf);
             return;

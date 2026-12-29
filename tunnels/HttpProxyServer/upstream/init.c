@@ -1,11 +1,10 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
+#include "tunnel_startup.h"
 
-static void timeout(wtimer_t *timer)
+static void timeout(void *context)
 {
-    hps_session_t *s = weventGetUserdata(timer);
-    if (! tunnelDispatchAdmitCallback(s->line, s->t))
-        return;
+    hps_session_t               *s     = context;
     const hps_direction_state_t *up    = &s->directions[kHpsUpstream];
     const hps_direction_state_t *down  = &s->directions[kHpsDownstream];
     uint64_t now   = hpsNowMs(s);
@@ -34,7 +33,7 @@ static void timeout(wtimer_t *timer)
     }
     else if (now - s->progress_at >= hpsSettings(s)->idle_timeout)
     {
-        if (s->phase == kHpsRequest && ! up->input)
+        if (s->phase == kHpsRequest && ! tunnelInputHasItem(s->t, s->line, true))
             s->phase = kHpsClosed;
         else
         {
@@ -52,36 +51,18 @@ static void timeout(wtimer_t *timer)
 
 void httpproxyserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
-    address_context_t *destination = lineGetDestinationAddressContext(l);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, l, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, l);
         return;
     }
-    addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
 
     hps_tstate_t *ts = tunnelGetState(t);
-    if (ts->workers[lineGetWID(l)].quiescing)
-    {
-        tunnelCloseFrom(t, l);
-        return;
-    }
     hps_session_t *s  = lineGetState(l, t);
     s->t              = t;
     s->line           = l;
     s->progress_at = hpsNowMs(s);
     uint32_t interval = min(1000, min(ts->header_timeout, min(ts->connect_timeout, ts->idle_timeout)));
-    s->timer          = wtimerAdd(getWorkerLoop(lineGetWID(l)), timeout, interval, INFINITE);
-    if (! s->timer)
-    {
+    if (! tunnelTimerArm(t, l, &s->timer, interval, true, kTunnelWakeOrdinary, timeout, s))
         tunnelCloseFrom(t, l);
-        return;
-    }
-    hps_worker_t *w = &ts->workers[lineGetWID(l)];
-    s->timer_next   = w->timers;
-    if (s->timer_next)
-        s->timer_next->timer_prev = s;
-    w->timers = s;
-    weventSetUserData(s->timer, s);
 }

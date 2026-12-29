@@ -67,15 +67,14 @@ Both values are fixed ASCII `5`-byte markers.
 - upstream `Init` only initializes local line state
 - upstream `Init` is intentionally delayed toward `next`
 - the continuing path is published before next Init, and every transport `Est` is forwarded in order, including repeated Est from Init
-- a Resume received before next Init clears the pending upstream Pause
-- after next Init starts, `Pause` / `Resume` are forwarded transparently in both directions, including repeats
+- the backend inherits the current hold on replies at Init
+- each consumer’s pressure reaches its producer through the server
 
 Submit the continuing path before replay. A body coalesced with `FISH?`
-stays ahead of bytes arriving during next Init and pending Pause replay.
-The server allows 2 MiB of payload and 8 MiB of buffer charge for the
-first body. Later input waits at the receiving slot and consumes none of
-that allowance. A partial probe retains at most
-four bytes. The five-byte marker is separate from the body allowance.
+stays ahead of bytes arriving during next Init.
+The line's data budget covers both retained input and later queued
+deliveries, including their associated metadata. If a required handoff
+cannot fit, the affected line fails.
 
 The `FISH!` reply confirms the probe. Only downstream `Est` reports transport
 readiness. Both notifications queue behind the current
@@ -83,7 +82,7 @@ upstream traversal. Repeated Est still reaches the owner. Application data
 can proceed without waiting for Est. A closing receiver discards any later
 delivery addressed to its retired slot.
 
-After submitting next Init, outstanding Pause and the first body, the
+After submitting next Init and the first body, the
 server switches to transparent forwarding. The worker delivers input
 and signals submitted during Init after that body. The slot stays attached until Finish.
 
@@ -95,17 +94,16 @@ and signals submitted during Init after that body. The slot stays attached until
 
 ### Splice Support and Setup Retirement
 
-Both nodes accept ordinary buffers and private-pipe payloads. Complete deliveries entering handshake
-or selection parsing are materialized with `sbufEnsureOrdinary()`; application FIFOs retain buffers
-opaquely. A complete five-byte marker can carry up to 2 MiB of following application data. An incomplete
-marker retains at most four bytes, and the marker does not consume the application-data allowance.
+Both nodes read only the five-byte marker needed for selection. A partial
+marker keeps at most four bytes on that line. An incomplete marker at EOF
+fails the attempt. Application bytes following the marker travel in order,
+in pieces of up to 1 MiB. A suitable private pipe can carry the body.
 
-After setup and FIFO drain, the client releases its handshake streams and empty queue storage but
-keeps the main-to-selected-child mapping and endpoint flow control needed for payload, pressure and Finish.
-The server releases its protocol state after backend Init and replay, then forwards transparently
-until Finish. Ready payloads preserve their buffers without inspection, materialization or the startup
-backlog limit. Server backend initialization still waits for the first application payload, so losing
-candidates create no backend connection. Neither node requests ordinary reads for the established TCP stream.
+The client keeps the main line linked to the selected child. The server
+opens the backend only on the first nonempty application input, then
+forwards transparently after handing it off. This keeps losing candidates
+from creating backend connections. Both nodes accept ordinary and
+splice-backed data on the established TCP stream.
 
 ### Node Metadata
 

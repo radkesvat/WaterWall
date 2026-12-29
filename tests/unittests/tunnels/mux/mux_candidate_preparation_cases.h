@@ -12,13 +12,9 @@ static void testRetainedCandidatePreparation(buffer_pool_t *pool)
 {
     sbuf_t *ordinary = makePayload(pool, 1);
     const size_t        original_charge = sbufGetQueueCharge(ordinary);
-    mux_parent_output_t output          = {0};
-    bufferqueueInitEmpty(&output.pending);
-    require(muxParentOutputEnqueue(&output, &ordinary, original_charge) &&
-                bufferqueueGetCharge(&output.pending) == original_charge &&
-                bufferqueuePopFront(&output.pending) == ordinary && *sbufGetRawPtr(ordinary) == patternByte(0),
-            "output queue changed ordinary geometry or payload");
-    muxParentOutputDestroy(&output, pool);
+    require(muxPrepareQueuedPayload(pool, ordinary) == ordinary && sbufGetQueueCharge(ordinary) == original_charge &&
+                *sbufGetRawPtr(ordinary) == patternByte(0),
+            "preparation changed a fitting ordinary buffer");
     bufferpoolReuseBuffer(pool, ordinary);
 #if WW_HAVE_SPLICE
     for (unsigned unknown = 0; unknown < 2; ++unknown)

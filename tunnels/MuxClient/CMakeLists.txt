@@ -2,7 +2,6 @@
 add_library(MuxClient STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     instance/stop.c
                     common/helpers.c
@@ -11,13 +10,9 @@ add_library(MuxClient STATIC
                     upstream/init.c
                     upstream/fin.c
                     upstream/payload.c
-                    upstream/pause.c
-                    upstream/resume.c
                     downstream/est.c
                     downstream/fin.c
                     downstream/payload.c
-                    downstream/pause.c
-                    downstream/resume.c
   
 )
 

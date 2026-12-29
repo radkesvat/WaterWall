@@ -280,37 +280,48 @@ user_admission_result_t usercontrollerTunnelTryManageLine(tunnel_t *t, line_t *l
     return usercontrollerManageOpenLine(t, l);
 }
 
+typedef struct
+{
+    tunnel_t *tunnel;
+    line_t   *line;
+    uint64_t  id;
+} usercontroller_recheck_t;
+
+static void recheckLine(void *userdata)
+{
+    const usercontroller_recheck_t *check = userdata;
+    tunnel_t                       *t     = check->tunnel;
+    line_t                         *line  = check->line;
+    usercontroller_lstate_t        *ls    = usercontrollerGetLineState(t, line);
+    assert(ls->registered && ls->managed);
+    const usercontroller_tstate_t *ts = tunnelGetState(t);
+    if ((check->id == UINT64_MAX || ls->handle.user_id == check->id) &&
+        authenticationclientUserShouldClose(ts->auth_client_tunnel, &ls->handle, usercontrollerLocalTimeMS()))
+    {
+        usercontrollerLogActiveClose(t, line, ls, "disabled, expired, traffic quota reached, or user removed");
+        usercontrollerCloseLine(t, line, kUserControllerCloseInternal);
+    }
+}
+
 static void usercontrollerRecheck(tunnel_t *t, wid_t wid, uint64_t id)
 {
-    usercontroller_tstate_t       *ts = tunnelGetState(t);
     usercontroller_worker_state_t *ws = usercontrollerGetWorkerState(t, wid);
     if (ws == NULL)
-    {
         return;
-    }
 
     size_t i = 0;
     while (i < ws->line_count)
     {
+        const size_t             count = ws->line_count;
         line_t *line = ws->lines[i];
-        /* A pending cleanup still owns its inventory reference. */
-        if (! tunnelDispatchAdmitCallback(line, t))
-        {
+        usercontroller_recheck_t check = {.tunnel = t, .line = line, .id = id};
+        if (line->is_packet_line)
+            recheckLine(&check);
+        else
+            discard tunnelRunRoot(t, line, recheckLine, &check);
+        // Retirement swaps the last entry into the released position.
+        if (ws->line_count == count)
             ++i;
-            continue;
-        }
-        usercontroller_lstate_t *ls = usercontrollerGetLineState(t, line);
-        assert(ls->registered && ls->managed);
-
-        if ((id == UINT64_MAX || ls->handle.user_id == id) &&
-            authenticationclientUserShouldClose(ts->auth_client_tunnel, &ls->handle, usercontrollerLocalTimeMS()))
-        {
-            usercontrollerLogActiveClose(t, line, ls, "disabled, expired, traffic quota reached, or user removed");
-            usercontrollerCloseLine(t, line, kUserControllerCloseInternal);
-            continue;
-        }
-
-        i += 1U;
     }
 }
 

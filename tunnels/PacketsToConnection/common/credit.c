@@ -14,7 +14,6 @@ static bool ptcReceiveCreditFailureLocked(ptc_lstate_t *ls, const char *reason)
     }
 
     ls->rx_uncredited   = 0;
-    ls->read_paused_len = 0;
 
     tunnelFailLine(ls->tunnel, ls->line);
     return false;
@@ -41,23 +40,6 @@ void ptcReceiveCreditRollbackLocked(ptc_lstate_t *ls, uint32_t amount)
     ls->rx_uncredited -= amount;
 }
 
-bool ptcPausedReadAccumulateLocked(ptc_lstate_t *ls, uint32_t amount)
-{
-    if (UNLIKELY(ls->kind != kPtcLineKindTcp || amount > UINT32_MAX - ls->read_paused_len))
-    {
-        return ptcReceiveCreditFailureLocked(ls, "paused-byte overflow");
-    }
-
-    const uint32_t paused = ls->read_paused_len + amount;
-    if (UNLIKELY(paused > ls->rx_uncredited))
-    {
-        return ptcReceiveCreditFailureLocked(ls, "paused bytes exceed uncredited bytes");
-    }
-
-    ls->read_paused_len = paused;
-    return true;
-}
-
 bool ptcReturnReceiveCreditLocked(ptc_lstate_t *ls, uint32_t amount)
 {
     if (UNLIKELY(ls->kind != kPtcLineKindTcp || amount > ls->rx_uncredited))
@@ -65,8 +47,8 @@ bool ptcReturnReceiveCreditLocked(ptc_lstate_t *ls, uint32_t amount)
         return ptcReceiveCreditFailureLocked(ls, "credit return underflow");
     }
 
-    /* A reset may detach the PCB before already accepted receive delivery or
-     * Resume runs. Settle those bytes without returning credit to a dead peer. */
+    /* A reset may detach the PCB before receive credit settles. Do not
+     * return window credit to a dead peer. */
     if (ls->tcp_pcb != NULL && amount > 0)
     {
         tcp_recved32(ls->tcp_pcb, amount);

@@ -7,34 +7,17 @@ static bool socks5clientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
 {
     socks5client_tstate_t *ts = tunnelGetState(t);
 
-    if (! ts->resolve_domains)
+    if (! ts->dns_policy.resolve)
     {
         return true;
     }
 
-    ts->domain_resolver_settings = dnsPolicyCreateResolverSettings(&ts->dns_policy);
-
-    if (! nodeConfigureChild(&ts->domain_resolver_node,
-                             nodeDomainResolverGet(),
-                             node,
-                             ".domain-resolver",
-                             kNodeChildLinkNone,
-                             ts->domain_resolver_settings))
-    {
-        LOGF("Socks5Client: failed to configure internal DomainResolver node");
+    if (! domainresolverCreateChild(&ts->domain_resolver, node, &ts->dns_policy))
         return false;
-    }
 
-    ts->domain_resolver_tunnel = nodemanagerCreateTunnelInstance(&ts->domain_resolver_node);
-    if (ts->domain_resolver_tunnel == NULL)
-    {
-        LOGF("Socks5Client: failed to create internal DomainResolver");
-        return false;
-    }
-
-    domainresolverTunnelUseLineStrategy(ts->domain_resolver_tunnel, true);
-    domainresolverTunnelSetPrepareHook(ts->domain_resolver_tunnel, t, 0, socks5clientDomainResolverPrepare, NULL);
-    ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
+    domainresolverTunnelUseLineStrategy(ts->domain_resolver.instance, true);
+    domainresolverTunnelSetPrepareHook(ts->domain_resolver.instance, t, 0, socks5clientDomainResolverPrepare, NULL);
+    t->onDescribe = socks5clientTunnelDescribe;
     return true;
 }
 
@@ -203,11 +186,7 @@ static bool parseDnsBehaviour(socks5client_tstate_t *ts, const cJSON *settings)
         .strategy      = kDsInvalid,
         .core_strategy = GSTATE.domain_strategy,
     };
-    if (! dnsPolicyParseSettings(&ts->dns_policy, settings, &defaults, "Socks5Client->settings->dns-behaviour"))
-        return false;
-    ts->resolve_domains = ts->dns_policy.resolve;
-    ts->domain_strategy = ts->dns_policy.strategy;
-    return true;
+    return dnsPolicyParseSettings(&ts->dns_policy, settings, &defaults, "Socks5Client->settings->dns-behaviour");
 }
 
 tunnel_t *socks5clientTunnelCreate(node_t *node)
@@ -221,17 +200,14 @@ tunnel_t *socks5clientTunnelCreate(node_t *node)
     socks5client_tstate_t *ts       = tunnelGetState(t);
     const cJSON           *settings = node->node_settings_json;
 
+    t->required_input_downstream = 3 + kSocksAddressMaxEncoded;
+    t->fnFinishD                 = socks5clientTunnelDownstreamFinish;
     t->fnInitU    = &socks5clientTunnelUpstreamInit;
     t->fnPayloadU = &socks5clientTunnelUpstreamPayload;
-    t->fnPauseU   = &socks5clientTunnelUpstreamPause;
-    t->fnResumeU  = &socks5clientTunnelUpstreamResume;
     t->fnEstD     = &socks5clientTunnelDownstreamEst;
     t->fnPayloadD = &socks5clientTunnelDownstreamPayload;
-    t->fnPauseD   = &socks5clientTunnelDownstreamPause;
-    t->fnResumeD  = &socks5clientTunnelDownstreamResume;
 
-    t->onChain = &socks5clientTunnelOnChain;
-
+    t->onProtocolProgress = socks5clientProgress;
     t->onLineCleanup = socks5clientCleanup;
     t->onDestroy = &socks5clientTunnelDestroy;
 

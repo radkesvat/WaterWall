@@ -4,14 +4,12 @@
 
 typedef struct domainresolver_transport_s domainresolver_transport_t;
 
-/* Exactly one callback is supplied. Raw callers retain their own line guards. */
 typedef struct domainresolver_query_s
 {
     const char      *domain, *service;
     int              socktype, family;
     LineDnsResolveFn on_line;
     tunnel_t        *tunnel;
-    dns_resolve_cb   raw;
     void            *userdata;
 } domainresolver_query_t;
 
@@ -23,8 +21,7 @@ void                        domainresolverTransportQuiesce(domainresolver_transp
 void                        domainresolverTransportDestroy(domainresolver_transport_t *transport);
 
 /* These callbacks require the line's published DNS transport slot on its owner worker. */
+void domainresolverTransportWritable(tunnel_t *owner, line_t *line);
 void domainresolverTransportEst(tunnel_t *owner, line_t *line);
 void domainresolverTransportCleanup(tunnel_t *owner, line_t *line, line_cleanup_reason_t reason);
 void domainresolverTransportPayload(tunnel_t *owner, line_t *line, sbuf_t *buf);
-void domainresolverTransportPause(tunnel_t *owner, line_t *line);
-void domainresolverTransportResume(tunnel_t *owner, line_t *line);

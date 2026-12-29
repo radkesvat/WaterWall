@@ -2,7 +2,6 @@
 
 #include "loggers/network_logger.h"
 #include "recovery_packet.h"
-#include "routed_payload.h"
 
 /*
  * One emitted IPv4 packet on its way from lwIP to the chain's packet side.
@@ -13,14 +12,6 @@
  * worker is the caller, so the boundary holds unconditionally. The same buffer
  * transfers onward; no lwIP storage escapes, and cancellation needs no pool.
  */
-typedef struct ctp_output_route_s
-{
-    tunnel_t         *tunnel;
-    routing_context_t route;
-    size_t            charge;
-    bool              recovery;
-} ctp_output_route_t;
-
 static void ctpReleaseOutput(ctp_handoff_budget_t *budget, bool recovery, size_t charge)
 {
     if (recovery)
@@ -47,20 +38,11 @@ static void ctpEmitRecoveryPacketCleanup(void *arg1, void *arg2, void *arg3, wor
     ctpReleaseOutput(arg3, true, charge);
 }
 
-static void ctpEmitRoutedPacketCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
-{
-    discard             reason;
-    ctp_output_route_t *output = arg1;
-    routingcontextReset(&output->route);
-    sbufDestroy(arg2);
-    ctpReleaseOutput(arg3, output->recovery, output->charge);
-    memoryFree(output);
-}
-
 static void ctpEmitPacketOnWorkerClass(worker_t *worker, tunnel_t *t, sbuf_t *buf, ctp_handoff_budget_t *budget,
-                                       bool recovery, size_t charge, routing_context_t *route)
+                                       bool recovery)
 {
-    line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), worker->wid);
+    const size_t charge      = sbufGetAllocationCharge(buf);
+    line_t      *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), worker->wid);
     if (UNLIKELY(packet_line == NULL || ctpTunnelIsStopping(t)))
     {
         sbufDestroy(buf);
@@ -79,7 +61,7 @@ static void ctpEmitPacketOnWorkerClass(worker_t *worker, tunnel_t *t, sbuf_t *bu
     lineRef(packet_line);
 #endif
 
-    lineDeliverPayloadSnapshot(packet_line, tunnelNextUpstreamPayload, t, buf, route);
+    lineDeliverPayload(packet_line, tunnelNextUpstreamPayload, t, buf);
 
 #ifdef DEBUG
     if (! lineIsAlive(packet_line))
@@ -93,24 +75,14 @@ static void ctpEmitPacketOnWorkerClass(worker_t *worker, tunnel_t *t, sbuf_t *bu
     ctpNextGateLeave(t);
 }
 
-/* The default route keeps only the original sbuf and the budget pointer.
- * An explicit route also owns its names and the reservation class. */
 static void ctpEmitPacketOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
 {
-    ctpEmitPacketOnWorkerClass(worker, arg1, arg2, arg3, false, sbufGetAllocationCharge(arg2), NULL);
+    ctpEmitPacketOnWorkerClass(worker, arg1, arg2, arg3, false);
 }
 
 static void ctpEmitRecoveryPacketOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
 {
-    ctpEmitPacketOnWorkerClass(worker, arg1, arg2, arg3, true, sbufGetAllocationCharge(arg2), NULL);
-}
-
-static void ctpEmitRoutedPacketOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
-{
-    ctp_output_route_t *output = arg1;
-    ctpEmitPacketOnWorkerClass(worker, output->tunnel, arg2, arg3, output->recovery, output->charge, &output->route);
-    routingcontextReset(&output->route);
-    memoryFree(output);
+    ctpEmitPacketOnWorkerClass(worker, arg1, arg2, arg3, true);
 }
 
 /*
@@ -213,13 +185,6 @@ err_t ctpNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
         LOGF("ConnectionToPackets: output packet buffer geometry is unrepresentable");
         abortProgramNow(1);
     }
-    const routing_context_t *route = &owner_packet_line->routing_context;
-    const size_t             extra = lineHasPacketRoute(owner_packet_line)
-                                         ? sizeof(ctp_output_route_t) - sizeof(*route) + routingcontextSnapshotCharge(route)
-                                         : 0;
-    if (extra > SIZE_MAX - charge)
-        return ERR_MEM;
-    charge += extra;
     uint8_t    control[kWwLwipRecoveryPacketMax];
     const bool recovery_eligible = p->tot_len <= sizeof(control) && pbufLargeCopyToPtr(p, control) == p->tot_len &&
                                    wwLwipPacketIsRecovery(control, p->tot_len, false);
@@ -230,7 +195,7 @@ err_t ctpNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
      * several KiB even for a queued ACK. This replaces the old message allocation
      * while keeping all onward padding and avoiding a second payload copy. */
     sbuf_t *buf = sbufCreateWithPadding(p->tot_len, padding);
-    assert(sbufGetAllocationCharge(buf) == charge - extra);
+    assert(sbufGetAllocationCharge(buf) == charge);
     sbufSetLength(buf, p->tot_len);
     pbufLargeCopyToPtr(p, sbufGetMutablePtr(buf));
 
@@ -238,17 +203,7 @@ err_t ctpNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
 
     WorkerMessageCallback        callback = recovery_reserved ? ctpEmitRecoveryPacketOnWorker : ctpEmitPacketOnWorker;
     WorkerMessageCleanupCallback cleanup  = recovery_reserved ? ctpEmitRecoveryPacketCleanup : ctpEmitPacketCleanup;
-    void                        *context  = t;
-    if (extra != 0)
-    {
-        ctp_output_route_t *output = memoryAllocate(sizeof(*output));
-        *output                    = (ctp_output_route_t) {
-                               .tunnel = t, .route = routingcontextSnapshot(route), .charge = charge, .recovery = recovery_reserved};
-        context  = output;
-        callback = ctpEmitRoutedPacketOnWorker;
-        cleanup  = ctpEmitRoutedPacketCleanup;
-    }
-    if (sendWorkerMessageForceQueueWithCleanup(packet_wid, callback, cleanup, context, buf, ts->handoff_budget) !=
+    if (sendWorkerMessageForceQueueWithCleanup(packet_wid, callback, cleanup, t, buf, ts->handoff_budget) !=
         kWorkerMessageSubmitAccepted)
         return ERR_MEM;
 

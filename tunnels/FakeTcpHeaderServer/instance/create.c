@@ -8,20 +8,10 @@ static void faketcpheaderserverDestroy(tunnel_t *t, const ww_lifecycle_context_t
     tunnelDestroy(t);
 }
 
-static void faketcpheaderserverChain(tunnel_t *t, tunnel_chain_t *chain)
+static bool faketcpheaderserverDescribe(tunnel_t *t, topology_t *graph)
 {
-    /* Config map iteration may visit this node before its predecessor. */
-    if (t->prev == NULL)
-    {
-        assert(chain->tunnels.len == 0);
-        tunnelchainDestroy(chain);
-        return;
-    }
     faketcpheaderserver_tstate_t *state = tunnelGetState(t);
-    if (tunnelInsertBefore(t, state->encryption.tunnel, chain))
-    {
-        tunnelDefaultOnChain(t, chain);
-    }
+    return topologyBefore(graph, t, state->encryption.tunnel);
 }
 
 tunnel_t *faketcpheaderserverCreate(node_t *node)
@@ -53,7 +43,7 @@ tunnel_t *faketcpheaderserverCreate(node_t *node)
             faketcpheaderserverDestroy(t, wwLifecycleStartupRollback());
             return NULL;
         }
-        t->onChain   = faketcpheaderserverChain;
+        t->onDescribe = faketcpheaderserverDescribe;
         t->onDestroy = faketcpheaderserverDestroy;
     }
     faketcpheaderWireInitState(&state->wire, state_count != 0 ? state->values : NULL);

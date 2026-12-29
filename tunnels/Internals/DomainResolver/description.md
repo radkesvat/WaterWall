@@ -452,9 +452,11 @@ entries. The selected node's configured input must accept both datagrams for
 UDP queries and streams for TCP fallback. Startup checks this after the node
 parses its settings. On failure, the diagnostic identifies which DNS traffic
 the entry cannot carry. For a UserController entry, set `payload-mode` to
-`"dest_context->protocol"` so it can accept both. If the node inserts a private resolver before its input,
-DNS callbacks enter through that helper. This is not arbitrary many-to-one sharing of an existing VPN chain, and
-structural checks cannot detect every runtime bootstrap dependency.
+`"dest_context->protocol"` so it can accept both. When a target declares
+a private resolver before its input, the topology builder routes DNS callbacks
+through that helper. Only the shared entry described above can reuse the
+application path. Structural checks cannot detect every runtime bootstrap
+dependency.
 
 ### DNS Servers and Options for Direct and Chain
 
@@ -698,8 +700,10 @@ because it uses port 53.
 
 Each policy controls lookups owned by its consumer. TcpConnector, UdpConnector,
 TcpUdpConnector, Router, SOCKS5/Trojan/VLESS/VMess clients, HttpProxyClient,
-and ConnectionToPackets share this parser and backend. UdpConnector's
-packet-balanced destinations use their selected provider too. Omitted policies preserve
+and ConnectionToPackets share this parser and backend. In packet mode
+UdpConnector prepares its whole candidate list with the selected provider
+before sending the first datagram. An individual failure excludes just that
+target. The line closes if none survive. Omitted policies preserve
 existing defaults; proxy-local resolution and Router resolution remain disabled.
 There is no automatic transport-policy inheritance between nodes.
 
@@ -716,8 +720,9 @@ independent policy/path.
 
 In `direct` and `chain` modes the resolver starts a lookup on a fresh worker
 turn. c-ares can write once the selected DNS entry has joined the DNS line
-and startup feedback has settled. A downstream `Pause` holds writes until
-`Resume`. Transport `Est` is a separate notification, so the DNS entry can
+and startup feedback has settled. While the selected transport is paused,
+the resolver waits to write. Transport `Est` is a separate notification,
+so the DNS entry can
 use query bytes to choose or initialize its onward route.
 
 On upstream `Init`, the node initializes its application-line state. If DNS is
@@ -727,22 +732,25 @@ The next node can submit replies and `Est` during its Init. The dispatcher
 delivers these downstream after the upstream traversal returns.
 
 If the destination needs no lookup, a greeting or an upload queued during
-Init causes no extra `Pause`. The resolver forwards the queued data and
-relays any `Pause` or `Resume` from the next node.
+Init causes no extra hold. The resolver forwards the queued data as the
+next node allows it.
 
 On a normal TCP stream the resolver blocks uploads and pauses the source
-during lookup. Both directions and all queued controls share 8 MiB by
-default, including record storage and buffer capacity. After clean source
-EOF an accepted upload keeps its position ahead of Finish. DNS can still
+during lookup. By default the line shares 8,128 KiB across both directions
+for queued payloads, including record storage and buffer capacity. A separate
+64 KiB covers control records such as Est and Finish. After clean
+source EOF an accepted upload keeps its position ahead of Finish. DNS can still
 start the connector and deliver that upload. The closed source receives
-no replies or Resume. With no pending input, Finish can retire the resolver
+no replies. With no pending input, Finish can retire the resolver
 before lookup completes. Lookup failure leaves the connector unopened.
 An observed reset, queue overflow or closing deadline cancels pending work.
 
 For datagrams and paths that can still select UDP, the resolver pauses
 the source during lookup only after storing the first datagram. Pausing
 earlier can cause the listener to drop that packet. The private queue allows 2 MiB
-of payload and 2 MiB of charge, including required per-datagram routes.
+of payload and 2 MiB of charge, including empty buffers. The same FIFO
+holds all startup datagrams on a line regardless of how many targets
+the connector prepares.
 It discards pending input on close.
 
 The DNS logger reports private queue and incoming DNS transport limit
@@ -753,18 +761,19 @@ The first failure logs immediately. Repeated failures are limited separately
 per node, worker and reason to one report every five seconds, triggered by the
 next failure after that interval; the report includes the suppressed count.
 There is no timer-driven summary. These diagnostics do not require `verbose`;
-the DNS logger must enable the corresponding level. Normal Pause/Resume and
+the DNS logger must enable the corresponding level. Normal pressure changes and
 cache operations do not produce these warnings or errors.
 
 Resolution fails if the destination is neither a valid IP nor a domain, submission
 fails, or no returned address satisfies the chosen strategy. `direct` and `chain`
 retain their no-native-fallback behavior on transport errors and timeouts.
 
-Once next Init has run, the application FIFO is empty and pressure from
-the last write has settled, the resolver switches to transparent forwarding
+Once the next node has received Init and the application queue has drained,
+the resolver switches to
+[transparent forwarding](../../../WaterWall-Docs/docs/05-devguides/protocols/dns.mdx#application-backlog)
 on that normal line. It releases its protocol state and keeps forwarding
-at the same position until Finish. A connector's Pause stays in effect
-until Resume. Generated DNS lines remain with their transport owner and
+at the same position until Finish. Any active hold from the connector
+stays in effect until the connector releases it. Generated DNS lines remain with their transport owner and
 never deliver DNS callbacks into the application's previous node.
 Persistent worker packet lines remain chain-owned.
 
@@ -779,8 +788,8 @@ transport; final destruction releases configuration and private children.
 The application edge is a transparent middle node; it cannot be the chain's
 head or tail. Its DNS side edge is separately constrained to L4. Upstream Init
 and downstream Est are supported; downstream Init and upstream Est retain the
-constructor's rejection behavior. Payload, Pause/Resume and Finish retain their
-ordinary bidirectional meanings.
+constructor's rejection behavior. Payload and Finish travel in both directions.
+Each direction has its own pressure state.
 
 | Property | Value |
 | --- | --- |

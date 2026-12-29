@@ -17,10 +17,16 @@ tunnel_t *templateTunnelCreate(node_t *node)
 ```
 
 The two sizes reserve zero bytes of private instance and line state. The
-relay still occupies its own dispatch slot. The default handlers pass
-`Init` upstream, `Est` downstream, and `Payload`, `Pause` and `Resume` in
-their original direction. WaterWall orders `Finish` behind earlier input,
-propagates it and retires the relay.
+relay still occupies its own dispatch slot. The defaults pass `Init`
+upstream, `Est` downstream and `Payload` in its original direction.
+On normal lines the dispatcher propagates pressure as state. `Pause` and
+`Resume` callbacks are exclusive to packet lines. WaterWall orders
+`Finish` behind earlier input, propagates it and retires the relay.
+
+`Template` declares [`kNodeFlagStreamRelay`](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/part5-tunnel-anatomy#node-flags).
+On a stream, a producer can discard new bytes in either direction once
+the reader beyond the relay has left. Remove this flag if an extension
+still needs those bytes, for example to decode a credit grant.
 
 ## Extend the relay
 
@@ -45,7 +51,7 @@ For each override, identify the extra work the protocol needs.
    If required stream bytes are lost, call `tunnelFailLine(t, line)` and return.
 
 For a working example, [KeepAliveServer](../KeepAliveServer/instance/create.c)
-adds a frame reader and leaves pressure forwarding at its defaults. Its
+parses frames from dispatcher input and uses the default pressure handling. Its
 [Finish handler](../KeepAliveServer/upstream/fin.c) checks for an incomplete
 frame. A tunnel that starts independent producers also needs the applicable
 [shutdown hooks](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/part7-shutdown-and-signals#6-lifecycle-stages-and-external-node-abi).
@@ -67,6 +73,8 @@ has no node-specific settings.
 
 The [relay fixture](../../tests/unittests/tunnels/easy/simple_relay_lifecycle_test.c)
 checks repeated signals, payloads, and independent TCP and UDP lines closing
-from opposite ends. The two `waterwall.framed_observer_splice_*` loopback
+from opposite ends. [`testSerialLimiters()`](../../tests/unittests/tunnels/speedlimit/speedlimit_splice_test.c)
+checks that replies to a departed reader leave credit for the last writes.
+The two `waterwall.framed_observer_splice_*` loopback
 cases exercise the configured relay with a logger. This chain uses ordinary
 reads even when splice is enabled.

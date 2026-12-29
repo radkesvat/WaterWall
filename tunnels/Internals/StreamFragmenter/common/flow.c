@@ -1,167 +1,12 @@
 #include "loggers/network_logger.h"
 #include "net/tunnel_dispatch.h"
+#include "net/tunnel_flow_advanced.h"
 #include "structure.h"
-
-static void fragmentTimer(wtimer_t *timer);
-
-static void continueDrain(void *userdata);
-
-static void runBurst(void *userdata)
-{
-    streamfragmenter_lstate_t *ls = userdata;
-    tunnelRunDrain(&ls->wake_op, continueDrain, ls);
-}
-
-void streamfragmenterYieldDrain(streamfragmenter_lstate_t *ls)
-{
-    ls->draining = false;
-    /* A withdrawn Pause cannot reopen the consumer's sealed edge. */
-    if (wloopDeferPending(&ls->wake) || tunnelFeedbackPending(&ls->handoff) ||
-        tunnelOutputSealed(ls->tunnel, ls->line, true))
-        return;
-    if (! tunnelRetainDrain(ls->tunnel, ls->line, &ls->wake_op) ||
-        ! wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->wake, runBurst, ls))
-        tunnelFailLine(ls->tunnel, ls->line);
-}
-
-void streamfragmenterLogRetentionRefusal(streamfragmenter_lstate_t *ls, const char *operation, size_t incoming_bytes,
-                                         size_t incoming_charge)
-{
-    const buffer_budget_cost_t used = bufferbudgetGetUsage(&ls->budget);
-    LOGW("StreamFragmenter: closing line: %s retention admission refused "
-         "(retained_bytes=%zu, incoming_bytes=%zu, byte_limit=%u, retained_charge_bytes=%zu, "
-         "incoming_charge_bytes=%zu, charge_limit_bytes=%u, queued_jobs=%u, job_limit=%u)",
-         operation,
-         used.bytes,
-         incoming_bytes,
-         (unsigned) kStreamFragmenterHardCharge,
-         used.charge,
-         incoming_charge,
-         (unsigned) kStreamFragmenterHardCharge,
-         (unsigned) ls->job_count,
-         (unsigned) kStreamFragmenterHardJobs);
-}
-
-static void releaseSource(void *userdata)
-{
-    streamfragmenter_lstate_t *ls   = userdata;
-    tunnel_t                  *t    = ls->tunnel;
-    line_t                    *line = ls->line;
-    if (tunnelInputBlocked(t, line, true) || tunnelFeedbackPending(&ls->handoff))
-        return;
-    ls->source_paused = false;
-    if (! ls->next_paused)
-        tunnelPrevDownstreamResume(t, line);
-    streamfragmenterTryTransparent(t, line);
-}
-
-// The high watermark gates only this receiver. Keep one source hold
-// across a low-watermark replay that reaches the high watermark again.
-static void updatePressure(tunnel_t *t, line_t *l)
-{
-    streamfragmenter_lstate_t *ls    = lineGetState(l, t);
-    const buffer_budget_cost_t usage = bufferbudgetGetUsage(&ls->budget);
-    if (usage.charge >= kStreamFragmenterHighCharge || ls->job_count >= kStreamFragmenterHighJobs)
-    {
-        tunnelBlockUpstreamPayload(t, l);
-        if (! ls->source_paused)
-        {
-            ls->source_paused = true;
-            if (! ls->next_paused)
-                tunnelPrevDownstreamPause(t, l);
-        }
-        return;
-    }
-    if (! ls->source_paused || usage.charge > kStreamFragmenterLowCharge || ls->job_count > kStreamFragmenterLowJobs ||
-        tunnelFeedbackPending(&ls->handoff))
-        return;
-    tunnelUnblockUpstreamPayload(t, l);
-    if (tunnelCanSend(t, l, false) &&
-        ! tunnelDecide(t, l, true, kTunnelDecisionInputDrained, false, &ls->release, releaseSource, ls))
-        tunnelFailLine(t, l);
-}
-
-bool streamfragmenterEnqueue(tunnel_t *t, line_t *l, sbuf_t *buf, uint64_t cuts, streamfragmenter_job_kind_t kind)
-{
-    streamfragmenter_lstate_t *ls = lineGetState(l, t);
-    if (ls->job_count >= kStreamFragmenterHardJobs)
-    {
-        LOGW("StreamFragmenter: closing line: queued job limit reached "
-             "(queued_jobs=%u, incoming_jobs=1, job_limit=%u, incoming_bytes=%zu)",
-             (unsigned) ls->job_count,
-             (unsigned) kStreamFragmenterHardJobs,
-             sbufGetLength(buf));
-        return false;
-    }
-    streamfragmenter_job_t *job = memoryAllocateZero(sizeof(*job));
-    if (! bufferbudgetTryReserve(&ls->budget, buf, &job->reservation))
-    {
-        streamfragmenterLogRetentionRefusal(ls, "queued output", sbufGetLength(buf), sbufGetQueueCharge(buf));
-        memoryFree(job);
-        return false;
-    }
-    job->buf  = buf;
-    job->cuts = cuts;
-    job->kind = kind;
-    if (ls->tail != NULL)
-        ls->tail->next = job;
-    else
-        ls->head = job;
-    ls->tail = job;
-    ++ls->job_count;
-    return true;
-}
-
-void streamfragmenterCancelAssemblyTimer(streamfragmenter_lstate_t *ls)
-{
-    if (ls->timer_kind != kStreamFragmenterTimerAssembly)
-        return;
-    assert(ls->timer != NULL);
-    weventSetUserData(ls->timer, NULL);
-    wtimerDelete(ls->timer);
-    tunnelCancelDrain(&ls->timer_op);
-    ls->timer      = NULL;
-    ls->timer_kind = kStreamFragmenterTimerNone;
-}
-
-void streamfragmenterCandidateFallback(tunnel_t *t, line_t *l)
-{
-    streamfragmenter_lstate_t *ls = lineGetState(l, t);
-    assert(ls->protocol == kStreamFragmenterCollecting && ls->candidate != NULL);
-    streamfragmenterCancelAssemblyTimer(ls);
-    ls->candidate->kind = kStreamFragmenterJobOrdinary;
-    ls->candidate->cuts = 0;
-    ls->candidate       = NULL;
-    ls->protocol        = kStreamFragmenterOpaque;
-}
-
-bool streamfragmenterArmAssemblyTimer(tunnel_t *t, line_t *l)
-{
-    streamfragmenter_lstate_t *ls = lineGetState(l, t);
-    assert(ls->protocol == kStreamFragmenterCollecting && ls->candidate != NULL);
-    if (ls->timer_kind == kStreamFragmenterTimerAssembly || tunnelOutputSealed(t, l, true))
-        return true;
-    assert(ls->timer == NULL && ls->timer_kind == kStreamFragmenterTimerNone);
-    const uint64_t now = getHRTimeUs();
-    if (now >= ls->assembly_deadline_us)
-    {
-        streamfragmenterCandidateFallback(t, l);
-        return true;
-    }
-    const uint64_t remaining = ls->assembly_deadline_us - now;
-    const uint32_t delay     = (uint32_t) ((remaining + 999) / 1000);
-    ls->timer                = wtimerAdd(getWorkerLoop(lineGetWID(l)), fragmentTimer, delay, 1);
-    if (ls->timer == NULL)
-        return false;
-    ls->timer_kind = kStreamFragmenterTimerAssembly;
-    weventSetUserData(ls->timer, ls);
-    return tunnelRetainDrain(t, l, &ls->timer_op);
-}
 
 static void continueDrain(void *userdata)
 {
     streamfragmenter_lstate_t *ls = userdata;
-    if (ls->candidate && ! streamfragmenterArmAssemblyTimer(ls->tunnel, ls->line))
+    if (ls->protocol == kStreamFragmenterCollecting && ! streamfragmenterArmAssemblyTimer(ls->tunnel, ls->line))
     {
         tunnelFailLine(ls->tunnel, ls->line);
         return;
@@ -169,144 +14,222 @@ static void continueDrain(void *userdata)
     streamfragmenterDrain(ls->tunnel, ls->line);
 }
 
-static void fragmentTimer(wtimer_t *timer)
+static bool armTimer(streamfragmenter_lstate_t *ls, uint64_t remaining)
 {
-    streamfragmenter_lstate_t *ls = weventGetUserdata(timer);
-    assert(ls && ls->timer == timer && ls->timer_kind != kStreamFragmenterTimerNone);
-    ls->timer      = NULL;
-    ls->timer_kind = kStreamFragmenterTimerNone;
-    tunnelRunDrain(&ls->timer_op, continueDrain, ls);
+    const uint32_t delay = (uint32_t) ((remaining + 999) / 1000);
+    return tunnelTimerArm(ls->tunnel, ls->line, &ls->wake, delay, false, kTunnelWakeDrain, continueDrain, ls);
 }
 
-static uint64_t remainingDelay(streamfragmenter_job_t *job, const streamfragmenter_tstate_t *ts)
+void streamfragmenterCandidateFallback(tunnel_t *t, line_t *l)
+{
+    streamfragmenter_lstate_t *ls = lineGetState(l, t);
+    assert(ls->protocol == kStreamFragmenterCollecting);
+    tunnelWakeCancel(&ls->wake);
+    ls->cuts     = 0;
+    ls->protocol = kStreamFragmenterOpaque;
+}
+
+bool streamfragmenterArmAssemblyTimer(tunnel_t *t, line_t *l)
+{
+    streamfragmenter_lstate_t *ls = lineGetState(l, t);
+    assert(ls->protocol == kStreamFragmenterCollecting);
+    if (tunnelOutputSealed(t, l, true))
+        return true;
+    const uint64_t now = getHRTimeUs();
+    if (now >= ls->assembly_deadline_us)
+    {
+        streamfragmenterCandidateFallback(t, l);
+        return true;
+    }
+    return tunnelWakePending(&ls->wake) || armTimer(ls, ls->assembly_deadline_us - now);
+}
+
+static uint64_t remainingDelay(streamfragmenter_lstate_t *ls, const streamfragmenter_tstate_t *ts)
 {
     const uint64_t now = getHRTimeUs();
-    if (! job->delay_started)
+    if (! ls->delay_started)
     {
-        while (job->next_cut < ts->cut_count && ! (job->cuts & (UINT64_C(1) << job->next_cut)))
-            ++job->next_cut;
-        const uint64_t delay = job->next_cut < ts->cut_count ? (uint64_t) ts->cuts[job->next_cut].delay_ms * 1000 : 0;
-        job->due_us          = now > UINT64_MAX - delay ? UINT64_MAX : now + delay;
-        job->delay_started   = true;
+        while (ls->next_cut < ts->cut_count && ! (ls->cuts & (UINT64_C(1) << ls->next_cut)))
+            ++ls->next_cut;
+        const uint64_t delay = ls->next_cut < ts->cut_count ? (uint64_t) ts->cuts[ls->next_cut].delay_ms * 1000 : 0;
+        ls->due_us           = now > UINT64_MAX - delay ? UINT64_MAX : now + delay;
+        ls->delay_started    = true;
     }
-    return now < job->due_us ? job->due_us - now : 0;
+    return now < ls->due_us ? ls->due_us - now : 0;
 }
 
-/* Splitting one large interval across handoffs does not add a cut or
- * restart its deadline. The final remainder can transfer directly. */
-static sbuf_t *takeSlice(streamfragmenter_lstate_t *ls, const streamfragmenter_tstate_t *ts)
+static sbuf_t *takeHelloSlice(streamfragmenter_lstate_t *ls, const streamfragmenter_tstate_t *ts,
+                              stream_input_t *stream, uint32_t count)
 {
-    streamfragmenter_job_t *job       = ls->head;
-    const uint32_t          available = sbufGetLength(job->buf);
-    uint32_t                interval  = available;
-    if (job->next_cut < ts->cut_count)
+    const streamfragmenter_boundary_t *previous = NULL;
+    const streamfragmenter_boundary_t *next     = ls->next_cut < ts->cut_count ? &ls->boundaries[ls->next_cut] : NULL;
+    for (uint8_t i = ls->next_cut; i > 0; --i)
     {
-        const uint32_t offset =
-            job->kind == kStreamFragmenterJobHello ? job->mapped_cuts[job->next_cut] : ts->cuts[job->next_cut].offset;
-        interval = offset - job->consumed;
-    }
-    const uint32_t length = min(interval, (uint32_t) kTunnelPayloadHandoffBytes);
-    if (length < available)
-    {
-        buffer_pool_t *pool   = lineGetBufferPool(ls->line);
-        sbuf_t        *output = sbufIsSplice(job->buf) ? bufferpoolGetSpliceBuffer(pool) : NULL;
-        output = sbufMoveRangeTo(pool, job->buf, output, length, length, bufferpoolGetLargeBufferPadding(pool));
-        job->consumed += length;
-        if (length == interval)
+        if (ls->cuts & (UINT64_C(1) << (i - 1)))
         {
-            ++job->next_cut;
-            job->delay_started = false;
+            previous = &ls->boundaries[i - 1];
+            break;
         }
-        bufferbudgetReservationReduce(&job->reservation, bufferbudgetGetCost(job->buf));
-        return output;
     }
-    sbuf_t *output = job->buf;
-    ls->head       = job->next;
-    if (! ls->head)
-        ls->tail = NULL;
-    bufferbudgetReservationRelease(&job->reservation);
-    assert(ls->job_count);
-    --ls->job_count;
-    memoryFree(job->mapped_cuts);
-    memoryFree(job);
+    if ((! previous || ! previous->right) && (! next || ! next->right))
+        return streamTakeBytes(stream, count);
+
+    const uint8_t *wire = streamPeek(stream, count);
+    if (! wire)
+        return NULL;
+    buffer_pool_t *pool   = lineGetBufferPool(ls->line);
+    const uint32_t length = count + (previous && previous->right ? 5 : 0);
+    sbuf_t        *output = bufferpoolGetBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool));
+    streamfragmenterTlsSlice(output, wire, count, previous, next);
+    streamConsume(stream, count);
     return output;
 }
 
-static bool waitForOutput(streamfragmenter_lstate_t *ls)
+/* All queued bytes stay in WW. Only the active arrival has a schedule.
+ * A large interval can span handoffs without advancing its cut twice. */
+static sbuf_t *takeSlice(streamfragmenter_lstate_t *ls, const streamfragmenter_tstate_t *ts, input_t *input)
 {
-    tunnel_t *t = ls->tunnel;
-    line_t   *l = ls->line;
-    if (! tunnelNeighborPayloadBlocked(t, l, true) && ! tunnelPressurePending(t, l, true))
-        return false;
-    ls->draining = false;
-    if (! tunnelDecide(t, l, true, kTunnelDecisionWritable, true, &ls->handoff, continueDrain, ls))
+    const size_t size = inputLength(input);
+    if (! size)
+        return inputTake(input);
+    const bool inspected = ts->tls_hello_fragment && ls->length != 0;
+    if (! ls->length)
+        ls->length = (uint32_t) size; /* Opaque input or an unmodified suffix. */
+
+    uint32_t end = ls->length;
+    if (ls->next_cut < ts->cut_count)
+        end = ls->rewriting ? ls->boundaries[ls->next_cut].offset : ts->cuts[ls->next_cut].offset;
+    assert(ls->consumed < end && end <= ls->length);
+    const uint32_t  count  = min(end - ls->consumed, (uint32_t) kTunnelPayloadHandoffBytes);
+    stream_input_t *stream = inputStream(input);
+    /* A TLS probe can move pipe bytes into prepend space. Even an exact
+     * final segment needs the onward-padding check on unchanged replay. */
+    sbuf_t *output;
+    if (ls->rewriting)
+        output = takeHelloSlice(ls, ts, stream, count);
+    else if (! inspected && count == size)
+        output = inputTake(input);
+    else
+        output = streamTakeBytes(stream, count);
+    if (! output)
+        return NULL;
+    ls->consumed += count;
+    if (ls->consumed == end)
+    {
+        ls->delay_started = false;
+        if (end < ls->length)
+            ++ls->next_cut;
+        else
+        {
+            ls->length = ls->consumed = ls->next_cut = 0;
+            ls->rewriting                            = false;
+            ls->cuts                                 = 0;
+        }
+    }
+    return output;
+}
+
+static input_result_t writerWait(tunnel_t *t, line_t *l, tunnel_progress_t progress)
+{
+    if (progress == kTunnelFlowWaiting)
+        return kInputBlocked;
+    if (! tunnelOutputSealed(t, l, true))
         tunnelFailLine(t, l);
-    return true;
+    return kInputReady;
+}
+
+input_result_t streamfragmenterWrite(tunnel_t *t, line_t *l, input_t *input)
+{
+    streamfragmenter_lstate_t       *ls = lineGetState(l, t);
+    const streamfragmenter_tstate_t *ts = tunnelGetState(t);
+    if (tunnelOutputSealed(t, l, true))
+        return kInputReady;
+    if (ls->waiting_for_est || tunnelWakePending(&ls->wake) || tunnelRetryPending(t, l, true))
+        return kInputBlocked;
+
+    const bool finishing = tunnelFinishIsDeferred(t, l);
+    size_t     bytes     = 0;
+    unsigned   entries   = 0;
+    while (inputHasItem(input))
+    {
+        /* Empty arrivals before a TLS candidate have no cut or delay. */
+        const uint64_t remaining = inputLength(input) ? remainingDelay(ls, ts) : 0;
+        if (remaining)
+        {
+            if (! armTimer(ls, remaining))
+            {
+                LOGW("StreamFragmenter: timer admission refused");
+                tunnelFailLine(t, l);
+                return kInputReady;
+            }
+            return kInputBlocked;
+        }
+        const tunnel_progress_t progress = finishing ? tunnelWriteDrain(t, l, true) : tunnelWriteUpstream(t, l);
+        if (progress != kTunnelFlowProceed)
+            return writerWait(t, l, progress);
+        if (bytes >= kTunnelPayloadHandoffBytes || entries == 64)
+        {
+            if (! tunnelDefer(t, l, &ls->wake, kTunnelWakeDrain, continueDrain, ls))
+            {
+                tunnelFailLine(t, l);
+                return kInputReady;
+            }
+            return kInputBlocked;
+        }
+        sbuf_t *output = takeSlice(ls, ts, input);
+        if (! output)
+            return kInputReady;
+        bytes += sbufGetLength(output);
+        ++entries;
+        tunnelNextUpstreamPayload(t, l, output);
+        if (! tunnelCanSend(t, l, true))
+            return kInputReady;
+    }
+
+    /* A receiver can park the final piece without publishing pressure.
+     * Finish already orders itself after this handoff. */
+    if (! finishing)
+    {
+        const tunnel_progress_t progress = tunnelWriteUpstream(t, l);
+        if (progress != kTunnelFlowProceed)
+            return writerWait(t, l, progress);
+    }
+    return kInputReady;
 }
 
 void streamfragmenterDrain(tunnel_t *t, line_t *l)
 {
     streamfragmenter_lstate_t *ls = lineGetState(l, t);
-    /* The consumer owns earlier handoffs through its own close. Leave
-     * the private suffix for cleanup if no further handoff is possible. */
-    if (ls->draining || tunnelOutputSealed(t, l, true))
+    if (ls->protocol == kStreamFragmenterCollecting || ls->waiting_for_est || tunnelOutputSealed(t, l, true))
         return;
-    if (wloopDeferPending(&ls->wake) || tunnelFeedbackPending(&ls->handoff))
-    {
-        updatePressure(t, l);
-        return;
-    }
-    ls->draining = true;
-    const streamfragmenter_tstate_t *ts = tunnelGetState(t);
-    size_t                           bytes   = 0;
-    unsigned                         entries = 0;
-    for (;;)
-    {
-        if (ls->source_paused && ! ls->next_paused && tunnelCanSend(t, l, false) && waitForOutput(ls))
-            return;
-        updatePressure(t, l);
-        if (l->aborting)
-            return;
-        if (ls->protocol == kStreamFragmenterCollecting && getHRTimeUs() >= ls->assembly_deadline_us)
-            streamfragmenterCandidateFallback(t, l);
-        streamfragmenter_job_t *job = ls->head;
-        if (! job || ls->timer_kind == kStreamFragmenterTimerDelay || ls->waiting_for_est ||
-            job->kind == kStreamFragmenterJobCandidate)
-            break;
-        const uint64_t remaining = remainingDelay(job, ts);
-        if (remaining)
-        {
-            const uint32_t delay = (uint32_t) ((remaining + 999) / 1000);
-            ls->timer            = wtimerAdd(getWorkerLoop(lineGetWID(l)), fragmentTimer, delay, 1);
-            if (! ls->timer || ! tunnelRetainDrain(t, l, &ls->timer_op))
-            {
-                LOGW("StreamFragmenter: timer admission refused; closing line");
-                tunnelFailLine(t, l);
-                return;
-            }
-            ls->timer_kind = kStreamFragmenterTimerDelay;
-            weventSetUserData(ls->timer, ls);
-            break;
-        }
-        if (ls->next_paused)
-            break;
-        if (waitForOutput(ls))
-            return;
-        if (bytes >= kTunnelPayloadHandoffBytes || entries == 64)
-        {
-            streamfragmenterYieldDrain(ls);
-            return;
-        }
 
-        // The flow, timer or writer decision protects this slot.
-        // Publish the remainder before transferring the next slice.
-        sbuf_t *output = takeSlice(ls, ts);
-        bytes += sbufGetLength(output);
-        ++entries;
-        tunnelNextUpstreamPayload(t, l, output);
-        if (! tunnelCanSend(t, l, true))
-            return; // Abort or the consumer's close owns outstanding jobs.
+    const bool finishing = tunnelFinishIsDeferred(t, l);
+    if (! finishing && tunnelInputAwaitingResume(t, l, true))
+    {
+        tunnelResumeInput(t, l, true);
+        return;
     }
-    ls->draining = false;
-    streamfragmenterTryTransparent(t, l);
+
+    /* Assembly expiry or Est can make retained Ready input writable
+     * outside a Payload turn. Keep a separate hold if this drain waits. */
+    input_t *input = tunnelInput(t, l, true);
+    if (! finishing && ! inputHasItem(input) && ! tunnelInputHeld(t, l, true))
+    {
+        streamfragmenterTryTransparent(t, l);
+        return;
+    }
+    if (streamfragmenterWrite(t, l, input) == kInputBlocked)
+    {
+        if (! finishing)
+            tunnelHoldUpstreamInput(t, l);
+        return;
+    }
+    if (l->aborting || tunnelOutputSealed(t, l, true))
+        return;
+    if (finishing)
+        tunnelCompleteFinish(t, l);
+    else if (tunnelInputHeld(t, l, true))
+        tunnelReleaseInputThen(t, l, true, streamfragmenterTryTransparent);
+    else
+        streamfragmenterTryTransparent(t, l);
 }

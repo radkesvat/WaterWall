@@ -2,6 +2,8 @@
 #include "AuthenticationServer/api.h"
 #include "loggers/network_logger.h"
 #include "modules/get_all_users/get_all_users.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
 #include "wendian.h"
 
 enum
@@ -283,28 +285,32 @@ static void pump(tunnel_t *t, line_t *l)
 {
     authenticationserver_tstate_t *ts = tunnelGetState(t);
     authenticationserver_lstate_t *ls = lineGetState(l, t);
-    if (ls->subscription != t)
+    if (ls->subscription != t || ! tunnelCanSend(t, l, false))
         return;
+    // Sample the level we act on. A release later in the same worker
+    // batch must restart a pump that observed a transient hold.
+    if (! authenticationserverWatchSubscription(t, l, ls))
+    {
+        authenticationserverCloseLine(t, l, "could not follow subscription progress");
+        return;
+    }
     rwlockWriteLock(&ts->state_lock);
     authenticationserver_session_t *s = authenticationserverSessionFindByTokenLocked(t, ls->session_token);
     if (! s || s->subscriber != l)
     {
         rwlockWriteUnlock(&ts->state_lock);
-        authenticationserverCloseLine(t, l, ls, "retired subscription");
+        authenticationserverCloseLine(t, l, "retired subscription");
         return;
     }
-    s->pump_pending        = false;
-    const uint64_t now     = getHRTimeUs() / 1000U;
-    const bool     stalled = s->stall_deadline && now >= s->stall_deadline;
-    if (ls->response_paused && ! stalled)
+    s->pump_pending    = false;
+    const uint64_t now = getHRTimeUs() / 1000U;
+    if (s->stall_deadline && now < s->stall_deadline)
     {
-        if (! s->stall_deadline)
-            s->stall_deadline = now + kPolicyMaxStallMs;
         rwlockWriteUnlock(&ts->state_lock);
         return;
     }
     sbuf_t *frame = NULL;
-    if (! stalled && authenticationserverPolicyRetained(ts, s->sent_revision) &&
+    if (! s->stall_deadline && authenticationserverPolicyRetained(ts, s->sent_revision) &&
         (! s->streaming || (s->snapshot && now - s->image_started_ms < kPolicyMaxTraversalMs &&
                             authenticationserverPolicyRetained(ts, s->image_revision))))
     {
@@ -333,22 +339,28 @@ static void pump(tunnel_t *t, line_t *l)
     rwlockWriteUnlock(&ts->state_lock);
     if (! frame)
     {
-        authenticationserverCloseLine(t, l, ls, "stalled stream or policy gap");
+        authenticationserverCloseLine(t, l, "stalled stream or policy gap");
         return;
     }
     discard authenticationserverDeliverFrame(t, l, frame, config, stats, brotli);
 }
 
-void authenticationserverPolicyResume(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
+/* A subscription's stall deadline applies even between responses. This
+ * one decision lasts only as long as that exact live subscription. */
+bool authenticationserverWatchSubscription(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
 {
-    if (! ls->subscription)
-        return;
-    authenticationserver_tstate_t *ts = tunnelGetState(t);
+    if (! ls->subscription ||
+        (tunnelNotifyPending(t, l, false, kNotifyPressure) && ! tunnelPressureChanged(t, l, false)) ||
+        ! tunnelCanSend(t, l, false))
+        return true;
+    authenticationserver_tstate_t *ts     = tunnelGetState(t);
+    const bool                     paused = tunnelConsumerPaused(t, l, false);
     rwlockWriteLock(&ts->state_lock);
-    authenticationserver_session_t *s = authenticationserverSessionFindByTokenLocked(t, ls->session_token);
-    if (s && s->subscriber == l)
+    authenticationserver_session_t *s       = authenticationserverSessionFindByTokenLocked(t, ls->session_token);
+    const bool                      current = s && s->subscriber == l;
+    if (current)
     {
-        if (ls->response_paused)
+        if (paused)
         {
             if (! s->stall_deadline)
                 s->stall_deadline = getHRTimeUs() / 1000U + kPolicyMaxStallMs;
@@ -360,6 +372,7 @@ void authenticationserverPolicyResume(tunnel_t *t, line_t *l, authenticationserv
         }
     }
     rwlockWriteUnlock(&ts->state_lock);
+    return ! current || tunnelNotifyPressure(t, l, false, false);
 }
 
 void authenticationserverPolicyTickLocked(authenticationserver_tstate_t *ts)

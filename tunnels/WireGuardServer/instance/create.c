@@ -113,7 +113,9 @@ static bool configurePacketMode(server_t *state, const cJSON *settings)
 
 static void configureTunnelCallbacks(tunnel_t *t)
 {
-    t->onLineCleanup    = wireguardserverDetachIngress;
+    t->onLineCleanup      = wireguardserverDetachIngress;
+    t->onProtocolProgress = wireguardserverProgress;
+
     t->fnInitU          = wireguardserverTunnelUpstreamInit;
     t->fnInitD          = absorb;
     t->fnEstU           = absorb;
@@ -122,16 +124,12 @@ static void configureTunnelCallbacks(tunnel_t *t)
     t->fnPayloadD       = wireguardserverTunnelDownstreamPayload;
     t->fnFinishU        = wireguardserverTunnelUpstreamFinish;
     t->fnFinishD        = wireguardserverTunnelDownstreamFinish;
-    t->fnPauseU         = wireguardserverTunnelUpstreamPause;
-    t->fnResumeU        = wireguardserverTunnelUpstreamResume;
-    t->fnPauseD         = absorb;
-    t->fnResumeD        = absorb;
-    t->onChain          = wireguardserverTunnelOnChain;
+    t->fnPacketPauseD   = absorb;
+    t->fnPacketResumeD  = absorb;
     t->onPrepare        = wireguardserverTunnelOnPrepare;
     t->onStart          = wireguardserverTunnelOnStart;
     t->onQuiesceRequest = wireguardserverTunnelOnQuiesceRequest;
     t->onWorkerQuiesce  = wireguardserverTunnelOnWorkerQuiesce;
-    t->onWorkerStop     = wireguardserverTunnelOnWorkerStop;
     t->onDestroy        = wireguardserverTunnelDestroy;
 }
 
@@ -168,7 +166,10 @@ tunnel_t *wireguardserverTunnelCreate(node_t *node)
     if (! configured)
         goto fail;
 
+    if (state->connection)
+        t->onDescribe = wireguardserverTunnelDescribe;
     configureTunnelCallbacks(t);
+    t->separate_input_lines = true;
     return t;
 fail:
     wireguardserverTunnelDestroy(t, wwLifecycleStartupRollback());

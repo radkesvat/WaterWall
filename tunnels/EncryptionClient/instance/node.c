@@ -7,18 +7,10 @@ node_t nodeEncryptionClientGet(void)
 {
     const char *type_name             = "EncryptionClient";
     node_t      node_encryptionclient = {
-             .name                  = NULL,
              .type                  = stringDuplicate(type_name),
-             .next                  = NULL,
-             .hash_name             = 0,
              .hash_type             = calcHashBytes(type_name, stringLength(type_name)),
-             .hash_next             = 0,
              .version               = 0001,
              .createHandle          = encryptionclientTunnelCreate,
-             .node_json             = NULL,
-             .node_settings_json    = NULL,
-             .node_manager_config   = NULL,
-             .instance              = NULL,
              .flags                 = kNodeFlagBlocksSplice,
              .required_padding_left = kEncryptionFramePrefixSize,
              .layer_group           = kNodeLayer4,

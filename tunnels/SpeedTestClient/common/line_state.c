@@ -6,10 +6,10 @@ void speedtestclientLinestateInitialize(speedtestclient_lstate_t *ls, tunnel_t *
 {
     speedtestclient_tstate_t *state = tunnelGetState(t);
 
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l),
+                                  state->mode == kSpeedTestClientModeUdp ? IP_PROTO_UDP : IP_PROTO_TCP);
+
     *ls = (speedtestclient_lstate_t) {
-        .tunnel                          = t,
-        .line                            = l,
-        .recv_stream                     = splicestreamCreate(lineGetBufferPool(l), kSpeedTestClientFrameHeaderSize),
         .stream_id                       = stream_id,
         .expected_reports                = (state->upload ? 1U : 0U) + (state->download ? 1U : 0U),
         .received_reports                = 0,
@@ -28,7 +28,6 @@ void speedtestclientLinestateInitialize(speedtestclient_lstate_t *ls, tunnel_t *
         .est_received                    = false,
         .hello_sent                      = false,
         .ack_received                    = false,
-        .send_paused                     = false,
         .send_scheduled                  = false,
         .report_scheduled                = false,
         .sender_finished                 = ! state->upload,
@@ -40,8 +39,5 @@ void speedtestclientLinestateInitialize(speedtestclient_lstate_t *ls, tunnel_t *
 
 void speedtestclientLinestateDestroy(speedtestclient_lstate_t *ls)
 {
-    tunnelCancelFeedback(&ls->feedback);
-    splicestreamDestroy(ls->recv_stream);
-
     lineZeroState(ls, sizeof(*ls));
 }

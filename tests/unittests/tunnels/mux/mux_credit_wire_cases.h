@@ -8,6 +8,7 @@
 #pragma once
 
 #include "MuxCommon/credit/wire.h"
+#include "mux_capture.h"
 
 static void testCreditPreface(buffer_pool_t *pool)
 {
@@ -27,18 +28,18 @@ static void testCreditPreface(buffer_pool_t *pool)
         splice_stream_t    *stream = splicestreamCreate(pool, kMuxFrameLength);
         mux_credit_params_t peer   = {0};
         pushBytes(pool, stream, wire, split);
-        require(muxReadCreditPreface(stream, &peer) == kMuxPeekNeedMore && splicestreamLength(stream) == split &&
+        require(capturedPreface(stream, &peer) == kMuxPeekNeedMore && splicestreamLength(stream) == split &&
                     peer.slots == 0,
                 "incomplete preface consumed bytes or published parameters");
         pushBytes(pool, stream, wire + split, kMuxCreditPrefaceLength + kMuxFrameLength - split);
         mux_frame_t frame;
-        require(muxPeekFrameHeader(stream, &frame) == kMuxPeekInvalidLength,
+        require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekInvalidLength,
                 "Credit Mux magic was accepted by the Reactive Mux length check");
-        require(muxReadCreditPreface(stream, &peer) == kMuxPeekReady && peer.slots == local.slots &&
+        require(capturedPreface(stream, &peer) == kMuxPeekReady && peer.slots == local.slots &&
                     peer.floor == local.floor && peer.child == local.child && peer.parent == local.parent,
                 "fragmented preface changed receive limits");
-        require(muxPeekFrameHeader(stream, &frame) == kMuxPeekReady && frame.flags == kMuxFlagOpen && frame.cid == 9 &&
-                    splicestreamLength(stream) == kMuxFrameLength,
+        require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady &&
+                    frame.flags == kMuxFlagOpen && frame.cid == 9 && splicestreamLength(stream) == kMuxFrameLength,
                 "preface consumed a coalesced frame");
         splicestreamDestroy(stream);
     }
@@ -50,7 +51,7 @@ static void testCreditPreface(buffer_pool_t *pool)
         wire[i] ^= 1;
         pushBytes(pool, stream, wire, kMuxFrameLength);
         wire[i] ^= 1;
-        require(muxReadCreditPreface(stream, &peer) == kMuxPeekInvalidMagic &&
+        require(capturedPreface(stream, &peer) == kMuxPeekInvalidMagic &&
                     splicestreamLength(stream) == kMuxFrameLength && peer.slots == 0,
                 "wrong magic waited for parameters or consumed bytes");
         splicestreamDestroy(stream);
@@ -93,22 +94,23 @@ static void testCreditRelease(buffer_pool_t *pool)
         splice_stream_t *stream = splicestreamCreate(pool, kMuxFrameLength);
         pushBytes(pool, stream, header, sizeof(header));
         mux_frame_t frame;
-        require(muxPeekFrameHeader(stream, &frame) == kMuxPeekReady && muxCreditFrameValid(&frame) &&
-                    frame.flags == kMuxFlagRelease && frame.cid == kTestCid,
+        require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady &&
+                    muxCreditFrameValid(&frame) && frame.flags == kMuxFlagRelease && frame.cid == kTestCid,
                 "invalid RELEASE header");
         uint64_t released = 42;
         for (unsigned n = 0; n < kMuxReleaseLength; ++n)
         {
-            require(! muxReadCreditControl(stream, &frame, &released) && released == 42 &&
+            require(! capturedControl(stream, &frame, &released) && released == 42 &&
                         splicestreamLength(stream) == kMuxFrameLength + n,
                     "incomplete RELEASE was consumed or applied");
             pushBytes(pool, stream, body + n, n == kMuxReleaseLength - 1 ? 1 + kMuxFrameLength : 1);
         }
-        require(muxReadCreditControl(stream, &frame, &released) && released == offsets[i],
+        require(capturedControl(stream, &frame, &released) && released == offsets[i],
                 "fragmented RELEASE lost precision or changed byte order");
-        require(muxPeekFrameHeader(stream, &frame) == kMuxPeekReady && muxCreditFrameValid(&frame) &&
-                    frame.flags == kMuxFlagDone && muxReadCreditControl(stream, &frame, &released) &&
-                    splicestreamLength(stream) == 0 && splicestreamCharge(stream) == 0,
+        require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady &&
+                    muxCreditFrameValid(&frame) && frame.flags == kMuxFlagDone &&
+                    capturedControl(stream, &frame, &released) && splicestreamLength(stream) == 0 &&
+                    splicestreamCharge(stream) == 0,
                 "coalesced DONE was not consumed exactly once");
         splicestreamDestroy(stream);
     }
@@ -125,9 +127,9 @@ static void testCreditRelease(buffer_pool_t *pool)
     uint64_t    expected = 0x414243;
     for (uint32_t byte = 0; byte < 5; ++byte)
         expected = (expected << 8) | patternByte(byte);
-    require(muxPeekFrameHeader(stream, &frame) == kMuxPeekReady && muxCreditFrameValid(&frame) &&
-                muxReadCreditControl(stream, &frame, &released) && released == expected &&
-                splicestreamLength(stream) == 0 && splicestreamCharge(stream) == 0,
+    require(muxInspectHeader(splicestreamPeekHeader(stream), &frame) == kMuxPeekReady && muxCreditFrameValid(&frame) &&
+                capturedControl(stream, &frame, &released) && released == expected && splicestreamLength(stream) == 0 &&
+                splicestreamCharge(stream) == 0,
             "mixed prefix and pipe RELEASE decoding did not consume the whole body");
     splicestreamDestroy(stream);
 #endif

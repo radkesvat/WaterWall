@@ -1,26 +1,17 @@
 #include "internal.h"
 
-void httpproxyserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t httpproxyserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    hpsReceive(lineGetState(l, t), kHpsUpstream, buf);
+    return hpsReceive(lineGetState(l, t), kHpsUpstream, input);
 }
 
 static void startRoute(hps_session_t *s, tunnel_t *entry)
 {
     s->connect_at = hpsNowMs(s);
     tunnelSelectUpstreamInit(s->t, s->line, entry);
-    /* A client Pause can precede the request. Publish it only after
-     * selecting the branch, including the fallback entry. */
-    hps_direction_state_t *down = &s->directions[kHpsDownstream];
-    if (down->paused)
-    {
-        down->read_paused = true;
-        tunnelNextUpstreamPause(s->t, s->line);
-    }
     /* Let a rejection during Init win before committing CONNECT. A
      * parked banner or an upload waiting for 200 cannot prove readiness. */
-    if (s->phase == kHpsConnect &&
-        ! tunnelDecide(s->t, s->line, false, kTunnelDecisionDeliveryOrParked, false, &s->startup, hpsRun, s))
+    if (s->phase == kHpsConnect && ! tunnelNotifyDeliveryOrParked(s->t, s->line, false, false))
         tunnelFailLine(s->t, s->line);
 }
 
@@ -36,13 +27,7 @@ bool hpsProcessRequest(hps_session_t *s)
         return true;
     }
 
-    hps_tstate_t *ts       = hpsSettings(s);
-    char *original = NULL;
-    if (ts->fallback && ts->auth_mode != kHpsAuthNone)
-    {
-        original = memoryAllocate((size_t) n + 1);
-        memoryCopy(original, block, (size_t) n + 1);
-    }
+    hps_tstate_t *ts = hpsSettings(s);
     hps_header_t h;
     unsigned     error          = hpsParseHeader(block, (size_t) n, false, false, &h);
     s->http10                   = h.http10;
@@ -52,7 +37,7 @@ bool hpsProcessRequest(hps_session_t *s)
     if (! error && ts->auth_mode != kHpsAuthNone)
     {
         hps_auth_result_t result = hpsEvaluateAuth(ts, h.credentials, username, password, key, &identity);
-        fallback                 = original && (result == kHpsAuthDenied || result == kHpsAuthUnavailable);
+        fallback                 = ts->fallback && (result == kHpsAuthDenied || result == kHpsAuthUnavailable);
         if (! fallback && result != kHpsAuthAccepted)
             error = result == kHpsAuthUnavailable ? 503 : 407;
         else if (! fallback && lineGetUserAuthCount(s->line) >= kLineMaxUsers)
@@ -60,18 +45,17 @@ bool hpsProcessRequest(hps_session_t *s)
     }
 
     address_context_t *dest = lineGetDestinationAddressContext(s->line);
+    /* The parser mutates its temporary copy. Keep the original cursor
+     * untouched until authentication has selected the branch. */
+    if (! fallback)
+        streamConsume(inputStream(tunnelInput(s->t, s->line, true)), (size_t) n);
     if (fallback)
     {
         s->phase = kHpsFallback;
-        if (hpsQueueOutput(s, kHpsUpstream, original, (size_t) n))
-        {
-            addresscontextReset(dest);
-            addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
-            lineMarkFallback(s->line);
-            startRoute(s, ts->fallback);
-        }
-        else
-            error = 503;
+        addresscontextReset(dest);
+        addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
+        lineMarkFallback(s->line);
+        startRoute(s, ts->fallback);
     }
     else if (! error && h.local_options)
     {
@@ -114,11 +98,6 @@ bool hpsProcessRequest(hps_session_t *s)
             addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
             startRoute(s, s->t->next);
         }
-    }
-    if (original)
-    {
-        memoryZero(original, (size_t) n + 1);
-        memoryFree(original);
     }
     memoryZero(password, sizeof(password));
     memoryZero(key, sizeof(key));

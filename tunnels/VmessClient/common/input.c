@@ -1,153 +1,97 @@
+#include "ProxyClientCommon/udp_progress.h"
 #include "internal.h"
 #include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
 
-static sbuf_t *receiveHead(vmessclient_lstate_t *ls)
+/* Authenticate the length before inspecting the complete bounded envelope.
+ * Keep both in the delivered input until the header has been accepted. */
+static int readResponse(vmessclient_lstate_t *ls, stream_input_t *stream)
 {
-    if (ls->receive_head == NULL)
-        ls->receive_head = bufferqueuePopFrontReserved(&ls->pending_down, &ls->input_reservation);
-    return ls->receive_head;
-}
-
-static void recycleEmptyHead(vmessclient_lstate_t *ls)
-{
-    if (ls->receive_head != NULL && sbufGetLength(ls->receive_head) == 0)
-    {
-        bufferbudgetReservationRelease(&ls->input_reservation);
-        lineReuseBuffer(ls->line, ls->receive_head);
-        ls->receive_head = NULL;
-    }
-}
-
-/* Keep received response-header bytes charged while cached inline. */
-static void transferBytes(vmessclient_lstate_t *ls, uint32_t count)
-{
-    bufferbudgetReservationSetBytes(&ls->input_reservation, sbufGetLength(ls->receive_head));
-    bool acquired = bufferbudgetTryAcquire(&ls->downstream_budget, (buffer_budget_cost_t) {.bytes = count});
-    assert(acquired);
-    discard acquired;
-}
-
-static bool gatherHeader(vmessclient_lstate_t *ls, uint16_t needed)
-{
-    assert(needed <= sizeof(ls->header));
-    while (ls->header_filled < needed)
-    {
-        sbuf_t *head = receiveHead(ls);
-        if (head == NULL)
-            return false;
-        uint32_t count = (uint32_t) MIN_SIZE(needed - ls->header_filled, sbufGetLength(head));
-        sbufReadRangeToMemory(head, ls->header + ls->header_filled, count);
-        transferBytes(ls, count);
-        ls->header_filled += count;
-        recycleEmptyHead(ls);
-    }
-    return true;
-}
-
-static void consumeHeader(vmessclient_lstate_t *ls)
-{
-    bufferbudgetReleaseBytes(&ls->downstream_budget, ls->header_filled);
-    ls->header_filled = 0;
-}
-
-/* Length is authenticated before storage for the bounded variable envelope is admitted. */
-static int readResponse(vmessclient_lstate_t *ls)
-{
-    if (! gatherHeader(ls, 18))
+    const size_t available = streamAvailable(stream);
+    if (available < 18)
         return 0;
-    if (ls->response_length == 0 &&
-        vmessResponseLengthOpen(ls->response_key, ls->response_iv, ls->header, &ls->response_length) != kWCryptoOk)
-        return -1;
-    if (! gatherHeader(ls, (uint16_t) (18 + ls->response_length + 16)))
+    if (! ls->response_length)
+    {
+        const uint8_t *prefix = streamPeek(stream, 18);
+        if (! prefix ||
+            vmessResponseLengthOpen(ls->response_key, ls->response_iv, prefix, &ls->response_length) != kWCryptoOk)
+            return -1;
+    }
+    const size_t total = 18 + ls->response_length + 16;
+    if (available < total)
         return 0;
-    if (vmessResponseHeaderOpen(
-            ls->response_key, ls->response_iv, ls->response_marker, ls->header + 18, ls->response_length + 16) !=
-        kWCryptoOk)
+    const uint8_t *header = streamPeek(stream, total);
+    if (! header ||
+        vmessResponseHeaderOpen(
+            ls->response_key, ls->response_iv, ls->response_marker, header + 18, ls->response_length + 16) !=
+            kWCryptoOk)
         return -1;
-    consumeHeader(ls);
+    streamConsume(stream, total);
     ls->response_complete = true;
     memorySecureZero(ls->response_key, sizeof(ls->response_key));
     memorySecureZero(ls->response_iv, sizeof(ls->response_iv));
     return 1;
 }
 
-/* Keep the unparsed suffix and its original reservation on the
- * carrier. A later turn can use free capacity on the linked application
- * even if unrelated control traffic or replies are still queued. */
-static void resumeInput(void *userdata)
+static input_result_t drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclient_lstate_t *ls,
+                                   input_t *input, bool finishing)
 {
-    vmessclient_lstate_t *ls = userdata;
-    if (ls->application_line && lineCanStartWork(ls->application_line, ls->tunnel))
-        vmessclientReceive(ls->tunnel, ls->line);
-}
-
-static void continueInput(void *userdata)
-{
-    vmessclient_lstate_t *ls          = userdata;
-    line_t               *l           = ls->line;
-    tunnel_t             *t           = ls->tunnel;
-    line_t               *application = ls->application_line;
-    if (! tunnelDispatchAdmitCallback(l, t) || ! application || ! tunnelDispatchAdmitCallback(application, t))
-        return;
-    if (tunnelPayloadBatchShouldYield(application, false, kVmessClientUdpBurst))
+    vmessclient_tstate_t *ts        = tunnelGetState(t);
+    stream_input_t       *stream    = inputStream(input);
+    const size_t          initial   = streamAvailable(stream);
+    unsigned              remaining = kVmessClientUdpBurst;
+    /* A prepared zero-body EOF can resume with no bytes on the cursor. */
+    while (streamAvailable(stream) || ls->input_crypto.pending)
     {
-        if (! tunnelContinueProducer(t, l, application, false, kVmessClientUdpBurst, &ls->input_ready, resumeInput, ls))
-            vmessclientCloseLine(t, l, kVmessClientCloseInternal);
-        return;
-    }
-    vmessclientReceive(t, l);
-}
-
-static bool drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclient_lstate_t *ls)
-{
-    vmessclient_tstate_t      *ts    = tunnelGetState(t);
-    const vmess_record_input_t input = {
-        .pending = &ls->pending_down, .head = &ls->receive_head, .reservation = &ls->input_reservation};
-    unsigned   remaining   = kVmessClientUdpBurst;
-    size_t     submitted   = 0;
-    for (;;)
-    {
-        if (application != l && (ls->receive_head != NULL || bufferqueueGetEntryCount(&ls->pending_down) != 0))
+        if (! ls->input_crypto.raw)
         {
-            if (remaining == 0 || submitted >= kTunnelPayloadHandoffBytes ||
-                tunnelPayloadBatchShouldYield(application, false, kVmessClientUdpBurst))
+            const vmess_record_status_t status = vmessRecordPrepare(&ls->input_crypto, stream);
+            if (status == kVmessRecordNeedMore)
+                return kInputReady;
+            if (status != kVmessRecordReady)
             {
-                if (! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
-                    goto close;
-                return true;
+                vmessclientSetReason(ls,
+                                     status == kVmessRecordLengthError ? kVmessClientReasonLengthFailure
+                                                                       : kVmessClientReasonRetainedInput);
+                goto close;
             }
-            --remaining;
         }
+        const bool spent = ! remaining || initial - streamAvailable(stream) >= kTunnelPayloadHandoffBytes;
+        if (application != l)
+        {
+            if (proxyClientYieldUdp(t, l, application, kVmessClientUdpBurst, spent, finishing))
+                return kInputBlocked;
+        }
+        else if (spent)
+        {
+            if (finishing)
+            {
+                if (! tunnelRequestTurn(t, l, false, true))
+                    tunnelFailLine(t, l);
+            }
+            else
+                tunnelYieldInput(t, l, false);
+            return kInputBlocked;
+        }
+        --remaining;
         if (ls->input_crypto.raw)
         {
-            sbuf_t *out = receiveHead(ls);
-            if (out == NULL)
-                return true;
-            ls->receive_head = NULL;
-            bufferbudgetReservationRelease(&ls->input_reservation);
-            atomicAddU64Explicit(&ts->stats.rx_application_bytes, sbufGetLength(out), memory_order_relaxed);
-            tunnelPrevDownstreamPayload(t, application, out);
+            const size_t amount = min(inputLength(input), (size_t) kTunnelPayloadHandoffBytes);
+            sbuf_t      *out    = streamTakeBytes(stream, amount);
+            if (! out)
+                return kInputReady;
+            atomicAddU64Explicit(&ts->stats.rx_application_bytes, amount, memory_order_relaxed);
+            tunnelPrevDownstreamPayload(t, l, out);
             continue;
         }
         const uint32_t        ordinal = ls->input_crypto.counter;
-        vmess_record_result_t result = vmessRecordReaderRead(&ls->record_reader, &ls->input_crypto, &input);
-        switch (result.status)
+        vmess_record_result_t result  = vmessRecordTake(&ls->input_crypto, stream, lineGetBufferPool(l));
+        if (result.status == kVmessRecordBodyError || result.status == kVmessRecordLimitError)
         {
-        case kVmessRecordNeedMore:
-            return true;
-        case kVmessRecordLengthError:
-            vmessclientSetReason(ls, kVmessClientReasonLengthFailure);
+            vmessclientSetReason(ls,
+                                 result.status == kVmessRecordBodyError ? kVmessClientReasonBodyFailure
+                                                                        : kVmessClientReasonRetainedInput);
             goto close;
-        case kVmessRecordBodyError:
-            vmessclientSetReason(ls, kVmessClientReasonBodyFailure);
-            goto close;
-        case kVmessRecordLimitError:
-            vmessclientSetReason(ls, kVmessClientReasonRetainedInput);
-            goto close;
-        case kVmessRecordPayload:
-        case kVmessRecordEof:
-            break;
         }
         atomicIncU64Relaxed(&ts->stats.rx_records);
         if (ls->input_crypto.security != VMESS_SECURITY_NONE && ordinal == UINT16_MAX &&
@@ -179,9 +123,10 @@ static bool drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
         }
         if (deliver)
         {
-            submitted += sbufGetLength(out);
             atomicAddU64Explicit(&ts->stats.rx_application_bytes, sbufGetLength(out), memory_order_relaxed);
             tunnelPrevDownstreamPayload(t, application, out);
+            if (application->aborting)
+                return kInputReady;
         }
         if (ls->input_crypto.security != VMESS_SECURITY_NONE && ts->counter_policy == kVmessCounterStrict &&
             ls->input_crypto.counter > UINT16_MAX)
@@ -190,26 +135,85 @@ static bool drainRecords(tunnel_t *t, line_t *l, line_t *application, vmessclien
             goto close;
         }
     }
+    return kInputReady;
 close:
-    vmessclientCloseLine(t, l, kVmessClientCloseInternal);
-    return false;
+    if (finishing)
+    {
+        if (ls->input_crypto.ended ||
+            (ls->input_crypto.counter_policy == kVmessCounterStrict && ls->input_crypto.counter > UINT16_MAX))
+        {
+            vmessclientCloseLine(t, l, kVmessClientCloseFromNext);
+            tunnelCompleteFinish(t, l);
+        }
+        else
+            tunnelFailLine(t, l);
+    }
+    else
+        vmessclientCloseLine(t, l, kVmessClientCloseInternal);
+    return kInputReady;
 }
 
-void vmessclientReceive(tunnel_t *t, line_t *l)
+input_result_t vmessclientReceive(tunnel_t *t, line_t *l, input_t *input)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->phase == kVmessClientPhaseClosed || wloopDeferPending(&ls->input_wake) ||
-        tunnelFeedbackPending(&ls->input_ready))
-        return;
+    if (! ls->response_complete)
+    {
+        int result = readResponse(ls, inputStream(input));
+        if (result < 0)
+        {
+            vmessclientSetReason(ls, kVmessClientReasonMalformedHeader);
+            vmessclientCloseLine(t, l, kVmessClientCloseInternal);
+        }
+        if (result <= 0)
+            return kInputReady;
+    }
     line_t *application = ls->kind == kVmessClientLineKindUdpCarrier ? ls->application_line : l;
-    int     result      = ls->response_complete ? 1 : readResponse(ls);
-    if (result < 0)
+    return drainRecords(t, l, application, ls, input, false);
+}
+
+void vmessclientFinishInput(tunnel_t *t, line_t *l)
+{
+    vmessclient_lstate_t *ls = lineGetState(l, t);
+    if (! ls->response_complete)
     {
         vmessclientSetReason(ls, kVmessClientReasonMalformedHeader);
-        vmessclientCloseLine(t, l, kVmessClientCloseInternal);
+        tunnelFailLine(t, l);
+        return;
     }
-    else if (result > 0 && drainRecords(t, l, application, ls) && application != l)
-        /* Later input waits in the queue, where the line's allowance slows
-         * its producer. In the reader it would only fill the private limit. */
-        tunnelInputHoldSet(&ls->input_hold, t, l, false, wloopDeferPending(&ls->input_wake));
+    line_t *application = ls->kind == kVmessClientLineKindUdpCarrier ? ls->application_line : l;
+    if (application == l || tunnelDispatchAdmitCallback(application, t))
+    {
+        input_t *input = tunnelInput(t, l, false);
+        if (drainRecords(t, l, application, ls, input, true) == kInputBlocked || ! tunnelFinishIsDeferred(t, l))
+            return;
+        if (ls->input_crypto.pending || inputHasItem(input))
+        {
+            vmessclientSetReason(
+                ls, ls->input_crypto.pending ? kVmessClientReasonBodyFailure : kVmessClientReasonLengthFailure);
+            tunnelFailLine(t, l);
+            return;
+        }
+    }
+    vmessclientCloseLine(t, l, kVmessClientCloseFromNext);
+    tunnelCompleteFinish(t, l);
+}
+
+void vmessclientProgress(tunnel_t *t, line_t *line)
+{
+    vmessclient_lstate_t *ls = lineGetState(line, t);
+    if (ls->carrier_line)
+    {
+        proxyClientApplicationProgress(t, line, ls->carrier_line);
+        return;
+    }
+    if (tunnelFinishIsDeferred(t, line))
+    {
+        vmessclientFinishInput(t, line);
+        return;
+    }
+    if (! ls->application_line)
+        return;
+    pairedPressureProgress(t, line, ls->application_line, true);
+    if (tunnelNotified(t, line, true, kNotifyPressure) && firstPayloadWindowIsDue(&ls->first_payload))
+        vmessclientSendIdleHeader(ls);
 }

@@ -21,21 +21,24 @@ static unsigned int forwarded_downstream;
 static line_t      *forwarded_line;
 static sbuf_t      *forwarded_buffer;
 
-
-static void recordUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t recordUpstream(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     ++forwarded_upstream;
     forwarded_line   = l;
     forwarded_buffer = buf;
+    return kInputReady;
 }
 
-static void recordDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t recordDownstream(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     ++forwarded_downstream;
     forwarded_line   = l;
     forwarded_buffer = buf;
+    return kInputReady;
 }
 
 static tunnel_t *createConfiguredTunnel(int chance, bool only120, node_t *node)
@@ -185,8 +188,8 @@ static void testPacketLifecycle(void)
     tunnel_t *t = createConfiguredTunnel(100, false, &node);
     tunnel_t *prev, *next;
     bindRecordingNeighbors(t, &prev, &next);
-    prev->fnInitD = prev->fnEstD = prev->fnPauseD = prev->fnResumeD = prev->fnFinishD = recordControl;
-    next->fnInitU = next->fnEstU = next->fnPauseU = next->fnResumeU = next->fnFinishU = recordControl;
+    prev->fnInitD = prev->fnEstD = prev->fnPacketPauseD = prev->fnPacketResumeD = prev->fnFinishD = recordControl;
+    next->fnInitU = next->fnEstU = next->fnPacketPauseU = next->fnPacketResumeU = next->fnFinishU = recordControl;
     for (wid_t wid = 0; wid < 2; ++wid)
     {
         testWorkerBindWID(wid);
@@ -198,10 +201,10 @@ static void testPacketLifecycle(void)
         tunnelPrevDownstreamEst(next, packet);
         for (unsigned repeat = 0; repeat < 2; ++repeat)
         {
-            tunnelNextUpstreamPause(prev, packet);
-            tunnelPrevDownstreamPause(next, packet);
-            tunnelNextUpstreamResume(prev, packet);
-            tunnelPrevDownstreamResume(next, packet);
+            tunnelPacketNextUpstreamPause(prev, packet);
+            tunnelPacketPrevDownstreamPause(next, packet);
+            tunnelPacketNextUpstreamResume(prev, packet);
+            tunnelPacketPrevDownstreamResume(next, packet);
         }
         tunnelNextUpstreamFinish(prev, packet);
         tunnelPrevDownstreamFinish(next, packet);

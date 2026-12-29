@@ -27,7 +27,8 @@ void authenticationclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t
     authenticationclientDestroyUsers(sync_baseline_users);
     memoryFree(ts->rows.clocks);
     authenticationclientDiscardStaging(ts);
-    assert(ts->live.timer == NULL && ts->live.rows == NULL && ! wloopDeferPending(&ts->live.continuation));
+    assert(! tunnelWakePending(&ts->live.timer) && ts->live.rows == NULL &&
+           ! tunnelWakePending(&ts->live.continuation));
     userActivityTrackerDestroy(ts->activity);
     rwlockDestroy(&ts->users_lock);
 

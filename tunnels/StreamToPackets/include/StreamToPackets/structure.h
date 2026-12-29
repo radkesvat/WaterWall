@@ -2,6 +2,7 @@
 
 #include "Ipv4StreamCodec/input.h"
 #include "buffer_queue.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum streamtopackets_packet_validation_level_e
@@ -71,46 +72,47 @@ typedef struct streamtopackets_tstate_s
 
 typedef struct streamtopackets_writer_s
 {
-    buffer_queue_t         pending;
-    buffer_budget_t        budget;
-    wloop_deferred_t       wake;
-    tunnel_feedback_wait_t writable;
-    tunnel_feedback_wait_t pong;
-    tunnel_t              *owner;
-    line_t                *carrier;
-    routing_context_t     *route;
+    buffer_queue_t   pending;
+    buffer_budget_t  budget;
+    tunnel_wake_t    wake;
+    tunnel_t        *owner;
+    line_t          *carrier;
 } streamtopackets_writer_t;
 
-/* Delayed returns and Pongs need a fresh generation check at handoff.
- * Keep the original packet and route in their respective owners. */
+/* Delayed returns and Pongs need a fresh generation check at handoff. */
 static inline bool streamtopacketsWritePending(tunnel_t *t, line_t *l)
 {
     return tunnelPayloadPending(l, false) || tunnelNeighborPayloadBlocked(t, l, false);
 }
 
-static inline bool streamtopacketsWaitForWrite(tunnel_t *t, line_t *l, tunnel_feedback_wait_t *wait,
-                                               WLoopDeferredFn run, void *owner)
+static inline bool streamtopacketsWaitForWrite(tunnel_t *t, line_t *l)
 {
     const bool blocked = tunnelNeighborPayloadBlocked(t, l, false);
     if (! blocked && ! tunnelDeliveryPending(l, false))
         return false;
-    const bool waiting =
-        tunnelDecide(t, l, false, blocked ? kTunnelDecisionWritable : kTunnelDecisionDelivery, false, wait, run, owner);
-    discard    waiting;
+    const bool waiting = blocked ? tunnelNotifyGateOpen(t, l, false, false) : tunnelNotifyDelivery(t, l, false, false);
+    discard waiting;
     return true;
 }
 
+typedef struct streamtopackets_publication_s
+{
+    // One whole packet awaiting its final source-generation check. WW
+    // retains the TCP suffix. A UDP record never joins another record.
+    sbuf_t          *ready;
+    sbuf_t          *record;
+    wloop_deferred_t wake;
+    tunnel_drain_t   drain;
+} streamtopackets_publication_t;
+
 typedef struct streamtopackets_lstate_s
 {
-    buffer_stream_t read_stream;       // On stream lines: per-line framed-packet parser state
-    ipv4stream_input_t read_input;        // Serializes and bounds nested deliveries
+    streamtopackets_publication_t read_input;
     streamtopackets_writer_t writer;
-    uint64_t        line_id;           // Registry identity of this line, unique per tunnel instance
-    uint64_t        source_generation; // Source epoch this line was activated in; zero while a candidate
-    bool            tracked;           // Whether a registry entry was published for this line
-    bool            active;            // Whether this line may carry return packets
-    bool            write_paused;      // Owner-worker view of backpressure toward the previous side
-
+    uint64_t                 line_id;           // Registry identity of this line, unique per tunnel instance
+    uint64_t                 source_generation; // Source epoch this line was activated in; zero while a candidate
+    bool                     tracked;           // Whether a registry entry was published for this line
+    bool                     active;            // Whether this line may carry return packets
 } streamtopackets_lstate_t;
 
 /*
@@ -129,43 +131,42 @@ enum
 {
     kStreamToPacketsWriteBytes  = 2U * 1024U * 1024U,
     kStreamToPacketsWriteCharge = 8U * 1024U * 1024U,
-    kTunnelStateSize      = sizeof(streamtopackets_tstate_t),
-    kLineStateSize        = sizeof(streamtopackets_lstate_t),
-    kSensitivePayloadSize = 5,
-    kHeartbeatPacketSize  = IP_HLEN + kSensitivePayloadSize, // synthetic IPv4 heartbeat packet length
-    kHeartbeatProtocol    = 0xFD, // RFC 3692 experimentation protocol used to tag heartbeat packets
-    kResyncScanWindow     = 256,  // bytes inspected while re-synchronizing after garbage
-    kSensitivePingByte    = 0xFF,
-    kSensitivePongByte    = 0xDD
+    kTunnelStateSize            = sizeof(streamtopackets_tstate_t),
+    kLineStateSize              = sizeof(streamtopackets_lstate_t),
+    kSensitivePayloadSize       = 5,
+    kHeartbeatPacketSize        = IP_HLEN + kSensitivePayloadSize, // synthetic IPv4 heartbeat packet length
+    kHeartbeatProtocol          = 0xFD, // RFC 3692 experimentation protocol used to tag heartbeat packets
+    kResyncScanWindow           = 256,  // bytes inspected while re-synchronizing after garbage
+    kSensitivePingByte          = 0xFF,
+    kSensitivePongByte          = 0xDD
 };
 
 WW_EXPORT void         streamtopacketsTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *streamtopacketsTunnelCreate(node_t *node);
-WW_EXPORT api_result_t streamtopacketsTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void streamtopacketsTunnelOnStart(tunnel_t *t);
-void streamtopacketsQueueWorkerPacketInit(void *worker, void *arg1, void *arg2, void *arg3);
+void streamtopacketsTunnelOnPrepare(tunnel_t *t);
 void streamtopacketsTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 
+void streamtopacketsSyncSelection(tunnel_t *t, line_t *line);
+void streamtopacketsProgress(tunnel_t *t, line_t *line);
+void streamtopacketsDrainSelectedWrites(void *userdata);
 void streamtopacketsTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void streamtopacketsTunnelUpstreamEst(tunnel_t *t, line_t *l);
 void streamtopacketsTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void streamtopacketsTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void streamtopacketsTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void streamtopacketsTunnelUpstreamResume(tunnel_t *t, line_t *l);
+input_result_t streamtopacketsTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void streamtopacketsTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void streamtopacketsTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void streamtopacketsTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void streamtopacketsTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t streamtopacketsTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void streamtopacketsTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void streamtopacketsTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
-void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls, buffer_pool_t *pool);
+void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls);
 void streamtopacketsLinestateDestroy(streamtopackets_lstate_t *ls);
 void streamtopacketsRetireLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
-bool streamtopacketsTryReadIPv4Packet(buffer_stream_t *stream, sbuf_t **packet_out);
+void streamtopacketsFinishRead(tunnel_t *t, line_t *l);
 bool streamtopacketsIsForwardableIpv4Packet(const sbuf_t *packet);
 bool streamtopacketsFrameMatchesFillByte(const sbuf_t *packet, uint8_t fill_byte);
 bool streamtopacketsValidatePacket(streamtopackets_packet_validation_level_t level, sbuf_t *packet,

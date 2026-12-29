@@ -15,6 +15,10 @@ if(TARGET StreamFragmenter AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_
     endif()
     target_link_options(${sf_test} PRIVATE "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=wtimerAdd"
       "-Wl,--wrap=bufferpoolGetSpliceBuffer" "-Wl,--wrap=fastRand")
+    if(TARGET SpeedLimit)
+      target_link_libraries(${sf_test} PRIVATE SpeedLimit)
+      target_compile_definitions(${sf_test} PRIVATE WW_FRAGMENTER_TEST_SPEED_LIMIT=1)
+    endif()
     target_link_libraries(${sf_test} PRIVATE ww)
     add_waterwall_unit_test(waterwall.streamfragmenter_${variant}_unit ${sf_test} "unit;tunnels;fragmenter;timers;ownership")
   endforeach()

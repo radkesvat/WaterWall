@@ -445,30 +445,35 @@ would need a separate metadata protocol and is not part of this node.
 
 ### Flow Control
 
-TCP applies real backpressure in both directions:
+For TCP, the bridge controls each direction independently.
 
-- The bridge blocks its upstream input before sending Pause while an
-  application write waits for connect or TCP send capacity. A poll or ACK
-  can open the input for replay. A second short write keeps the original
-  Pause. Resume waits for queued input and write pressure to clear.
-- Received data normally travels downstream in pieces of up to 1 MiB.
-  Withhold receive credit through parked handoffs and Pause. On clean FIN,
-  submit the bounded remainder in order before closing that edge.
+- While an application write waits for a connection or TCP send capacity,
+  the bridge holds upstream input. Connection progress, a poll or an ACK
+  can let queued writes replay. If another write stops partway through,
+  the source stays paused until the bridge drains the backlog.
+- Received TCP data travels downstream in pieces of up to 1 MiB.
+  After each piece the bridge checks whether the consumer is paused
+  or the next handoff is blocked at high water. If so, it keeps the
+  remaining bytes and withholds window credit until it can continue.
+  Otherwise it can return credit while WaterWall still has queued data.
+  A clean FIN starts the close deadline. The bridge submits the
+  remaining bytes in order before closing that edge.
 
 The total pending-byte bound is `P + L`, where `P = max-pending-bytes` and `L`
 is delivery headroom selected by the [RAM profile](../../core/readme.md#ram-profile).
-It covers input already delivered before Pause can take effect. With the default
+It covers the payload that triggers the input hold. With the default
 256 KiB budget, the combined limit is 2.25 MiB in S1 and 16.25 MiB in L2.
-Admission checks this bound before queue insertion. Excess input closes only
-that flow without a graceful drain.
+The bridge checks this bound before copying any part of the current
+write to lwIP. Excess input aborts only that flow. WaterWall keeps the
+uncopied part and parks later writes behind it. The line's shared input
+budget applies independently, including storage for tiny deliveries.
+Raising `max-pending-bytes` or the RAM profile cannot enlarge that budget.
 
-In addition to the byte limit, one TCP flow may retain at most 1,024 queued payload entries. This internal
-allocation-safety limit is not JSON-configurable: it bounds per-buffer/deque overhead even when callbacks contain only
-one byte. Crossing it resets and closes only the offending TCP flow.
-
-UDP uses a separate per-line queue for datagrams waiting for Init, Est or
-delivery feedback. A Pause discards held and incoming datagrams. Resume
-only admits fresh input.
+The bridge checks UDP pressure when a datagram arrives for delivery and
+again before draining its local queue. If the consumer is paused at either
+check, the bridge drops incoming and locally queued datagrams. A hold
+that clears between checks leaves the queue intact. A datagram already
+handed off to WaterWall can still reach its receiver.
 
 ### Lifecycle Notes
 
@@ -482,8 +487,8 @@ only admits fresh input.
   release from the state each stage published rather than from how far construction got, so a flow-registry sweep is a
   no-op until the registry exists - the registry owns `flows_lock`, and locking one that was never created, or one its
   own rollback already destroyed, is undefined behavior rather than a recoverable error.
-- Because the chain may start with a layer-4 adapter, the packet side is initialized from `onStart()` with one queued
-  task per worker rather than by the node manager's layer-3 head initialization.
+- `onPrepare()` queues one packet-side Init per worker before any reader starts.
+  `onStart()` opens the callback gates. The workers deliver Init when their loops start.
 - A gracefully closed TCP flow leaves a tombstone in the flow registry so late FIN/ACK traffic still reaches the right
   worker and netif. It is a routing grace period of `2 * TCP_MSL`, not a model of the PCB's lifetime. The node-owned
   closer uses TX-only `tcp_shutdown(pcb, 0, 1)` and tracks the PCB through `FIN_WAIT_1`, `FIN_WAIT_2`, `CLOSING`, or
@@ -522,10 +527,8 @@ only admits fresh input.
 - On `ERR_MEM`, the bridge tries smaller prefixes and keeps the remaining bytes in order.
   While a write stays blocked, `tcp_poll` schedules retries even if no bytes are in flight
   to trigger `tcp_sent`. Any other write error closes the flow once.
-- The active-open deadline is a cancellable per-line timer owned by that line's event worker, holding exactly one line
-  reference. A successful connection cancels it immediately: a fire-and-forget delayed task would have kept its message
-  and the line allocation behind it alive for the whole configured timeout, up to the ~49.7 days a `uint32_t`
-  millisecond count can express.
+- The line's worker arms a cancellable timer for the active open. Connection success or slot retirement
+  cancels the timer immediately, even when the configured timeout spans several days.
 - A generation counter stops a *queued* packet of an old flow from being injected into a new flow that reused its tuple
   between lookup and delivery, and it is revalidated on the original owner engine with exact netif identity immediately before injection. It cannot
   identify a packet that arrives from the network after a tuple was retired and reused, because an IP packet carries no

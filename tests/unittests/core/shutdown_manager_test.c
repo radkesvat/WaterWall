@@ -1,7 +1,7 @@
 /*
  * Covers: shutdown manager.
  * Cases: process shutdown scenarios, admission while owners are publishing,
- * wake registration rollback, and durable degraded requests and finalization.
+ * worker exit before join, wake and spawn rollback, and finalization.
  * CTest: waterwall.shutdown_manager_unit
  * Organization: Subprocess scenarios and handoff races share the coordinator event trace and crash-safe
  * status oracle. They stay together so admission, degraded handoff and finalization are checked against
@@ -72,7 +72,10 @@ typedef enum
     kScenarioWorkerZero,
     kScenarioDuplicateRequests,
     kScenarioSpontaneousWorkerFailure,
-    kScenarioAdmittedTimers
+    kScenarioAdmittedTimers,
+    kScenarioExitBarrier,
+    kScenarioSingleWorker,
+    kScenarioPartialSpawn
 } scenario_t;
 
 
@@ -109,6 +112,8 @@ static bool                                 fail_second_wake_registration;
 static int                                  wake_fds[2];
 static int                                  wake_poller_fds[2];
 static unsigned int                         wake_closes[2];
+static atomic_bool                          teardown_paused;
+static atomic_bool                          exit_wait_started;
 
 static bool waitForBool(atomic_bool *flag, unsigned int timeout_ms)
 {
@@ -134,6 +139,66 @@ static bool waitForCount(atomic_int *counter, uint8_t target, unsigned int timeo
         wwSleepMS(5);
     }
     return atomicLoadExplicit(counter, memory_order_acquire) >= (w_atomic_int_value_t) target;
+}
+
+/* Worker 2 has claimed teardown but still owns its saved loop. Hold it
+ * there until the coordinator waits for Exited, even if worker 0 runs first. */
+void __real_wloopDestroy(wloop_t **loop);
+void __wrap_wloopDestroy(wloop_t **loop);
+
+void __wrap_wloopDestroy(wloop_t **loop)
+{
+    if (child_scenario == kScenarioExitBarrier)
+    {
+        if (currentThreadOwnsWorker(2))
+        {
+            atomicStoreExplicit(&teardown_paused, true, memory_order_release);
+            require(waitForBool(&exit_wait_started, kWaitTimeoutMs), "coordinator skipped the worker exit wait");
+        }
+        else if (currentThreadOwnsWorker(0))
+        {
+            require(waitForBool(&teardown_paused, kWaitTimeoutMs), "worker 2 did not reach loop destruction");
+        }
+    }
+    __real_wloopDestroy(loop);
+}
+
+bool __real_workerWaitForPhase(worker_t *worker, worker_lifecycle_e phase, uint32_t timeout_ms);
+bool __wrap_workerWaitForPhase(worker_t *worker, worker_lifecycle_e phase, uint32_t timeout_ms);
+
+bool __wrap_workerWaitForPhase(worker_t *worker, worker_lifecycle_e phase, uint32_t timeout_ms)
+{
+    if (child_scenario == kScenarioExitBarrier && phase == kWorkerLifecycleExited && worker->wid == 2)
+    {
+        require(timeout_ms > 0 && ! __real_workerWaitForPhase(worker, phase, 0),
+                "teardown was acknowledged before loop destruction");
+        atomicStoreExplicit(&exit_wait_started, true, memory_order_release);
+    }
+    return __real_workerWaitForPhase(worker, phase, timeout_ms);
+}
+
+bool __real_workerJoin(worker_t *worker);
+bool __wrap_workerJoin(worker_t *worker);
+
+bool __wrap_workerJoin(worker_t *worker)
+{
+    if (child_scenario == kScenarioExitBarrier)
+    {
+        for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
+            require(workerGetLifecycle(getWorker(wid)) >= kWorkerLifecycleExited,
+                    "coordinator began joining before every worker acknowledged exit");
+    }
+    return __real_workerJoin(worker);
+}
+
+wthread_error_t __real_workerSpawn(worker_t *worker);
+wthread_error_t __wrap_workerSpawn(worker_t *worker);
+
+wthread_error_t __wrap_workerSpawn(worker_t *worker)
+{
+    if (child_scenario == kScenarioPartialSpawn && worker->wid == 2)
+        return EAGAIN;
+    return __real_workerSpawn(worker);
 }
 
 unsigned long long __real_getHRTimeUs(void);
@@ -239,7 +304,9 @@ static void reportingExitCallback(void *userdata, int signum)
     report.workers_stopped          = 1;
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
-        if (workerGetLifecycle(getWorker(wid)) < kWorkerLifecycleExited)
+        const worker_t *worker = getWorker(wid);
+        if (workerGetLifecycle(worker) != (wid == 0 ? kWorkerLifecycleExited : kWorkerLifecycleJoined) ||
+            (wid != 0 && worker->thread_valid))
         {
             report.workers_stopped = 0;
             break;
@@ -572,8 +639,33 @@ _Noreturn static void runChild(scenario_t scenario, int report_fd)
     child_report_fd = report_fd;
     mutexInit(&probe_mutex);
 
-    require(wwStartupSucceeded(createGlobalState(childConstructionData())),
-            "failed to create shutdown-manager fixture");
+    ww_construction_data_t data = childConstructionData();
+    if (scenario == kScenarioSingleWorker)
+        data.workers_count = 1;
+    const ww_startup_result_t startup = createGlobalState(data);
+    if (scenario == kScenarioPartialSpawn)
+    {
+        // Worker 1 must still run owner cleanup. The failed slot and all
+        // later slots have no thread and finish during construction.
+        require(! wwStartupSucceeded(startup) && getWorkersCount() == kTestWorkerCount && getWorker(1)->thread_valid,
+                "expected a partial worker startup");
+        for (wid_t wid = 2; wid < getWorkersCount(); ++wid)
+        {
+            const worker_t *worker = getWorker(wid);
+            require(workerGetLifecycle(worker) == kWorkerLifecycleJoined && ! worker->thread_valid &&
+                        worker->loop == NULL && worker->message_queue == NULL,
+                    "unstarted worker retained resources after spawn failure");
+        }
+        registerAtExitCallBack(reportingExitCallback, NULL);
+        require(signalmanagerArbitrateStartupFailure(startup.exit_code) != kApplicationShutdownRequestUnavailable,
+                "partial startup could not request rollback");
+        ww_lifecycle_context_t context;
+        require(applicationShutdownGetSelectedContext(&context) && context.scope == kWwLifecycleStartupRollback,
+                "spawn failure did not select startup rollback");
+        applicationShutdownCoordinate();
+        _Exit(73);
+    }
+    require(wwStartupSucceeded(startup), "failed to create shutdown-manager fixture");
 
     // Exit observers are late and non-owning; the coordinator runs them after
     // worker/lwIP shutdown and before destroying process-lifetime state.
@@ -593,6 +685,7 @@ _Noreturn static void runChild(scenario_t scenario, int report_fd)
         posts[1].cb   = secondRequestEventCB;
         break;
 
+    case kScenarioSingleWorker:
     case kScenarioWorkerZero:
         unwind_target = 1;
         posts_count   = 1;
@@ -1144,6 +1237,18 @@ int main(void)
     result = runScenario(kScenarioWorkerSuccess);
     checkCommonInvariants(&result, "worker success");
     expectExitStatus(&result, 0, "worker success");
+
+    result = runScenario(kScenarioExitBarrier);
+    checkCommonInvariants(&result, "worker exit before join");
+    expectExitStatus(&result, 0, "worker exit before join");
+
+    result = runScenario(kScenarioSingleWorker);
+    checkCommonInvariants(&result, "single worker");
+    expectExitStatus(&result, 0, "single worker");
+
+    result = runScenario(kScenarioPartialSpawn);
+    checkCommonInvariants(&result, "partial worker startup");
+    expectExitStatus(&result, 1, "partial worker startup");
 
     // 2. A non-zero worker reports an error; cleanup still runs.
     result = runScenario(kScenarioWorkerError);

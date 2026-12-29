@@ -2,8 +2,9 @@
 
 #include "loggers/network_logger.h"
 
-void faketcpheaderclientUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t faketcpheaderclientUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     assert(lineIsOnCurrentWorker(l));
     assert(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l));
     faketcpheaderclient_tstate_t *state = tunnelGetState(t);
@@ -26,8 +27,9 @@ void faketcpheaderclientUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
                  sbufGetHeadroom(buf));
         }
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
 
     tunnelNextUpstreamPayload(t, l, buf);
+    return kInputReady;
 }

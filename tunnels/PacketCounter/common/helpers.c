@@ -114,9 +114,8 @@ static void packetcounterSourceTotals(const packetcounter_tstate_t *state, uint6
     *lost_out     = lost;
 }
 
-static bool packetcounterWriteReport(tunnel_t *t)
+static bool packetcounterWriteReport(const packetcounter_tstate_t *state)
 {
-    packetcounter_tstate_t  *state = tunnelGetState(t);
     char                     file_buffer[kPacketCounterFileBufferSize];
     FILE                    *file = fopen(state->output_file, "wb");
 
@@ -132,25 +131,14 @@ static bool packetcounterWriteReport(tunnel_t *t)
     uint64_t total_received = 0;
     uint64_t total_lost     = 0;
 
-    uint64_t index = 0;
-    for (uint32_t ri = 0; ri < state->source_range_count; ++ri)
+    for (uint64_t source_index = 0; source_index < state->source_count; ++source_index)
     {
-        const packetcounter_source_range_t *range = &state->source_ranges[ri];
-
-        for (uint64_t i = 0; i < range->count; ++i)
-        {
-            const uint64_t source_index = index++;
-            uint64_t       received;
-            uint64_t       lost;
-            packetcounterSourceTotals(state, source_index, &received, &lost);
-
-            total_received += received;
-            total_lost += lost;
-        }
+        uint64_t received;
+        uint64_t lost;
+        packetcounterSourceTotals(state, source_index, &received, &lost);
+        total_received += received;
+        total_lost += lost;
     }
-
-    state->total_received_packets = total_received;
-    state->total_lost_packets     = total_lost;
 
     bool ok = true;
     ok      = ok && packetcounterWriteFormat(file, "PacketCounter report\n");
@@ -161,16 +149,14 @@ static bool packetcounterWriteReport(tunnel_t *t)
     ok = ok && packetcounterWriteFormat(file, "selected-protocol-count: %u\n", (unsigned int) state->protocol_count);
     ok = ok && packetcounterWriteFormat(
                    file, "expected-total-packets: %llu\n", (unsigned long long) state->total_expected_packets);
-    ok = ok && packetcounterWriteFormat(
-                   file, "received-total-packets: %llu\n", (unsigned long long) state->total_received_packets);
-    ok = ok &&
-         packetcounterWriteFormat(file, "lost-total-packets: %llu\n", (unsigned long long) state->total_lost_packets);
+    ok = ok && packetcounterWriteFormat(file, "received-total-packets: %llu\n", (unsigned long long) total_received);
+    ok = ok && packetcounterWriteFormat(file, "lost-total-packets: %llu\n", (unsigned long long) total_lost);
     ok = ok &&
          packetcounterWriteFormat(file, "unexpected-packets: %llu\n", (unsigned long long) state->unexpected_packets);
     ok = ok && packetcounterWriteFormat(
                    file, "\nsource-ip | protocol-number | expected | received | lost | loss-percent | histogram\n");
 
-    index = 0;
+    uint64_t index = 0;
     for (uint32_t ri = 0; ok && ri < state->source_range_count; ++ri)
     {
         const packetcounter_source_range_t *range = &state->source_ranges[ri];
@@ -253,8 +239,6 @@ void packetcounterPrepareRuntime(tunnel_t *t)
         return;
     }
 
-    state->workers_count = chain->workers_count;
-
     const uint64_t expected_per_source = (uint64_t) state->expected_packets_per_ip * state->protocol_count;
     if (state->source_count > (UINT64_MAX / expected_per_source))
     {
@@ -273,8 +257,6 @@ void packetcounterPrepareRuntime(tunnel_t *t)
     state->received_counts =
         memoryAllocateZero((size_t) state->source_count * state->protocol_count * sizeof(uint64_t));
     state->total_expected_packets = state->source_count * expected_per_source;
-    state->report_written         = false;
-    state->report_in_progress     = false;
 }
 
 void packetcounterHandlePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -284,24 +266,19 @@ void packetcounterHandlePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
     uint64_t                 source_index  = 0;
     uint16_t                 protocol_slot = 0;
 
-    if (sbufGetLength(buf) >= sizeof(struct ip_hdr))
+    ipv4_packet_view_t packet;
+    if (ipv4packetviewParseExact(sbufGetRawPtr(buf), sbufGetLength(buf), &packet))
     {
-        const uint8_t *raw = sbufGetRawPtr(buf);
-        if ((raw[0] >> 4U) == 4U)
-        {
-            const struct ip_hdr *ipheader = (const struct ip_hdr *) raw;
-            protocol_slot                 = state->protocol_slots[IPH_PROTO(ipheader)];
-            match = protocol_slot != 0 && packetcounterResolveSourceIndex(state, ipheader->src.addr, &source_index);
-        }
+        protocol_slot = state->protocol_slots[packet.protocol];
+        match = protocol_slot != 0 && packetcounterResolveSourceIndex(state, packet.source_address, &source_index);
     }
 
     mutexLock(&state->state_mutex);
-    if (! state->report_written)
+    if (! state->report_started)
     {
         if (match)
         {
             state->received_counts[source_index * state->protocol_count + (protocol_slot - 1U)] += 1ULL;
-            state->total_received_packets += 1ULL;
         }
         else
         {
@@ -315,39 +292,26 @@ void packetcounterHandlePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 void packetcounterFinalizeReport(tunnel_t *t, bool terminate_after_write)
 {
-    packetcounter_tstate_t  *state        = tunnelGetState(t);
-    bool                     should_write = false;
+    packetcounter_tstate_t *state = tunnelGetState(t);
 
     if (state->received_counts == NULL)
     {
         return;
     }
 
+    // Freeze all workers' counters before writing the report outside the mutex.
     mutexLock(&state->state_mutex);
-    if (! state->report_written)
+    if (state->report_started)
     {
-        state->report_written     = true;
-        state->report_in_progress = true;
-        should_write              = true;
-    }
-    mutexUnlock(&state->state_mutex);
-
-    if (! should_write)
-    {
+        mutexUnlock(&state->state_mutex);
         return;
     }
-
-    const bool write_ok = packetcounterWriteReport(t);
-
-    mutexLock(&state->state_mutex);
-    state->report_in_progress = false;
+    state->report_started = true;
     mutexUnlock(&state->state_mutex);
 
-    if (! write_ok)
+    if (! packetcounterWriteReport(state))
     {
         LOGF("PacketCounter: failed to write report to \"%s\"", state->output_file);
-        // Category B: report_in_progress is cleared and state_mutex is released
-        // above, so this thread owns nothing that shutdown needs.
         if (! requestProgramShutdown(1))
         {
             abortProgramNow(1);
@@ -359,12 +323,7 @@ void packetcounterFinalizeReport(tunnel_t *t, bool terminate_after_write)
 
     if (terminate_after_write)
     {
-        /*
-         * Category A (expected successful completion). The report is fully
-         * written and closed before the request, and this runs on whichever
-         * worker observed the last packet - which is exactly the case that used
-         * to _Exit() off-main and skip route/DNS/iptables cleanup.
-         */
+        // The worker-0 timer requests shutdown only after the file has been closed.
         if (! requestProgramShutdown(0))
         {
             LOGF("PacketCounter: report written, but orderly shutdown unavailable");

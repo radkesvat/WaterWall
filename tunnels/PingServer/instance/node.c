@@ -7,18 +7,10 @@ node_t nodePingServerGet(void)
 {
     const char *type_name       = "PingServer";
     node_t      node_pingserver = {
-             .name                  = NULL,
              .type                  = stringDuplicate(type_name),
-             .next                  = NULL,
-             .hash_name             = 0,
              .hash_type             = calcHashBytes(type_name, stringLength(type_name)),
-             .hash_next             = 0,
              .version               = 0003,
              .createHandle          = pingserverCreate,
-             .node_json             = NULL,
-             .node_settings_json    = NULL,
-             .node_manager_config   = NULL,
-             .instance              = NULL,
              .flags                 = kNodeFlagNone,
              .required_padding_left = kPingIpv4Overhead,
              .layer_group           = kNodeLayer3,

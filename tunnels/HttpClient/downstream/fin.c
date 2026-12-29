@@ -9,12 +9,14 @@ void httpclientFinishInput(httpclient_lstate_t *ls)
     tunnel_t                  *t  = ls->tunnel;
     line_t                    *l  = ls->line;
     const httpclient_tstate_t *ts = tunnelGetState(t);
-    assert(! httpReceiveHasInput(&ls->receive));
+    assert(! httpReceiveCanResume(&ls->receive));
 
-    if ((ls->h1_body_mode == kHttpClientH1BodyContentLen && ls->h1_body_remaining != 0) ||
+    if (tunnelInputBytes(t, l, false) || ls->websocket_decoder.active || ls->receive.decoded ||
+        (ls->runtime_proto == kHttpClientRuntimeHttp2 && ls->receive.h2_length_bytes) ||
+        (ls->h1_body_mode == kHttpClientH1BodyContentLen && ls->h1_body_remaining != 0) ||
         (ls->h1_body_mode == kHttpClientH1BodyChunked && ! ls->response_complete))
     {
-        LOGE("HttpClient: response stream ended before the HTTP body was complete");
+        LOGE("HttpClient: response stream ended before the HTTP message was complete");
         tunnelFailLine(t, l);
         return;
     }
@@ -25,7 +27,7 @@ void httpclientFinishInput(httpclient_lstate_t *ls)
         httpclientSplitDownstreamFinish(t, l);
     else if (! ts->websocket_enabled && ((ls->runtime_proto == kHttpClientRuntimeHttp1 && ! ls->h1_headers_parsed) ||
                                          (ls->runtime_proto == kHttpClientRuntimeHttp2 && ! ls->response_complete)))
-        LOGE("HttpClient: response stream ended before the HTTP body was complete");
+        LOGE("HttpClient: response stream ended before the HTTP message was complete");
 
     if (tunnelFinishIsDeferred(t, l))
         tunnelCompleteFinish(t, l);
@@ -41,7 +43,7 @@ void httpclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
     }
 
     ls->next_finished = true;
-    if (httpReceiveHasInput(&ls->receive))
+    if (httpReceiveCanResume(&ls->receive))
         tunnelDeferFinish(t, l);
     else
         httpclientFinishInput(ls);

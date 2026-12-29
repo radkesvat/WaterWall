@@ -18,6 +18,7 @@
 #include "fixtures/protocols/splice_source.h"
 #include "socks5server_lines.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 static tunnel_t        *server, *prev, *next;
 static line_t          *control;
@@ -40,7 +41,7 @@ enum
 };
 static bool             inject_init_reply, inject_reply_payload;
 static bool             inject_method, inject_auth, inject_init, inject_payload, close_reply, reject_auth, pause_init;
-static bool             splice_input, require_ordinary, independent_sources;
+static bool                splice_input, independent_sources;
 static sbuf_t          *expected_upstream_buffer, *expected_downstream_buffer;
 static unsigned            provider_opens, provider_closes;
 static bool                session_admitted;
@@ -137,15 +138,16 @@ static void ownerFinish(tunnel_t *t, line_t *l)
     twfRequire(lineIsAlive(l), "retired owner received Finish");
     ++finishes;
 }
-static void upstream(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t upstream(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     discard t;
     size_t  len = sbufGetLength(b);
     twfRequire(len <= sizeof(captured) - captured_len, "capture overflow");
     if (queued_input == kSpliceBurst && captured_len != 0)
         twfRequire(sbufIsSplice(b), "CONNECT materialized a queued splice body before handoff");
-    if (require_ordinary)
-        twfRequire(! sbufIsSplice(b), "early parsed payload retained splice representation");
+    if (splice_input && captured_len == 0 && len == 8192)
+        twfRequire(sbufIsSplice(b), "CONNECT materialized a coalesced pipe body");
     if (expected_upstream_buffer)
     {
         twfRequire(b == expected_upstream_buffer && sbufIsSplice(b), "ready upstream splice was replaced");
@@ -159,15 +161,17 @@ static void upstream(tunnel_t *t, line_t *l, sbuf_t *b)
         inject_payload = false;
         sendBytes("P", 1);
     }
+    return kInputReady;
 }
-static void reply(tunnel_t *t, line_t *l, sbuf_t *b)
+static input_result_t reply(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *b = inputTake(input);
     discard t;
     if (sbufGetLength(b) == 0)
     {
         twfRequire(tunnelIsTransparentForLine(server, l), "empty reply reached owner before handoff");
         lineReuseBuffer(l, b);
-        return;
+        return kInputReady;
     }
     if (inject_reply_payload && sbufGetLength(b) == 1)
     {
@@ -179,7 +183,7 @@ static void reply(tunnel_t *t, line_t *l, sbuf_t *b)
         twfRequire(tunnelIsTransparentForLine(server, l), "backend response overtook transparent handoff");
         tunnelDownstreamPayload(server, l, bytes(NULL, 0));
         sendBytes("P", 1);
-        return;
+        return kInputReady;
     }
     if (expected_downstream_buffer)
     {
@@ -190,7 +194,7 @@ static void reply(tunnel_t *t, line_t *l, sbuf_t *b)
         captured_len += len;
         expected_downstream_buffer = NULL;
         lineReuseBuffer(l, b);
-        return;
+        return kInputReady;
     }
     twfRequire(! sbufIsSplice(b), "generated SOCKS reply is pipe backed");
     twfRequire(lineIsAlive(l), "SOCKS reply reached a retired owner");
@@ -231,6 +235,7 @@ static void reply(tunnel_t *t, line_t *l, sbuf_t *b)
         sendBytes(request, sizeof(request));
     }
     --callback_depth;
+    return kInputReady;
 }
 static void initNext(tunnel_t *t, line_t *l)
 {
@@ -258,7 +263,7 @@ static void initNext(tunnel_t *t, line_t *l)
         tunnelDownstreamPayload(server, l, bytes("R", 1));
     }
     if (pause_init)
-        tunnelDownstreamPause(server, l);
+        tunnelHoldPressure(next, l, true);
     if (queued_input != kNoQueuedInput)
     {
         if (queued_input == kLargeBacking)
@@ -307,11 +312,10 @@ static void setupMode(bool auth, bool udp_only)
     chain->supports_splice = WW_HAVE_SPLICE;
     prev->fnPayloadD = reply;
     prev->fnFinishD        = ownerFinish;
-    prev->fnEstD        = established;
-    prev->fnPauseD = prev->fnResumeD                = noop;
+    prev->fnEstD                                    = established;
     next->fnInitU                                   = initNext;
     next->fnPayloadU                                = upstream;
-    next->fnFinishU = next->fnPauseU = next->fnResumeU = noop;
+    next->fnFinishU                                 = noop;
     control                                         = twfObservedLine(prev);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(control), IP_PROTO_TCP);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(control), IP_PROTO_TCP);
@@ -326,7 +330,7 @@ static void setupMode(bool auth, bool udp_only)
     queued_input      = kNoQueuedInput;
     inject_init_reply = inject_reply_payload = false;
     inject_method = inject_auth = inject_init = inject_payload = close_reply = reject_auth = pause_init = false;
-    splice_input = require_ordinary = false;
+    splice_input                                                                                        = false;
     expected_upstream_buffer = expected_downstream_buffer = NULL;
     tunnelUpstreamInit(server, control);
     twfRequire(linePrefersOrdinaryReadUpstream(control) == udp_only &&
@@ -510,7 +514,7 @@ static void advisoryPause(void)
     sendBytes(data, sizeof(data));
     twfRequire(captured_len == 3 && memoryEqual(captured, "AIP", 3), "Init Pause delayed or reordered ready input");
     sendBytes("B", 1);
-    tunnelDownstreamResume(server, control);
+    tunnelReleaseInput(next, control, true);
     twfRequire(captured_len == 4 && memoryEqual(captured, "AIPB", 4), "Resume duplicated or reordered ready input");
     teardown();
 }
@@ -687,7 +691,7 @@ static void spliceNegotiation(void)
     {
         twfSetCase("splice negotiation and nested parser input");
         setup(auth != 0);
-        splice_input = require_ordinary = true;
+        splice_input                    = true;
         inject_method                   = true;
         inject_auth                     = auth != 0;
         const uint8_t greeting[]        = {5, 1, auth ? 2 : 0};
@@ -759,7 +763,7 @@ static void spliceNegotiation(void)
     sendBytes(wire, sizeof(wire));
     twfRequire(captured_len == 3 && memoryEqual(captured, "AIP", 3), "Init Pause delayed or reordered splice input");
     sendBytes("B", 1);
-    tunnelDownstreamResume(server, control);
+    tunnelReleaseInput(next, control, true);
     twfRequire(captured_len == 4 && memoryEqual(captured, "AIPB", 4), "Resume duplicated or reordered splice input");
     teardown();
     for (unsigned auth = 0; auth < 2; ++auth)
@@ -786,7 +790,11 @@ static void spliceNegotiation(void)
     setup(true);
     const uint8_t partial[] = {5, 2, 2};
     tunnelUpstreamPayload(server, control, spliceBytes(partial, sizeof(partial), 1));
-    twfRequire(lineIsAlive(control) && methods == 0, "incomplete splice greeting advanced");
+    twfRequire(lineIsAlive(control) && methods == 0 && tunnelInputBytes(server, control, true) == sizeof(partial),
+               "incomplete splice greeting advanced");
+    tunnelCloseFrom(prev, control);
+    twfRequire(! lineIsAlive(control) && control->aborting && inits == 0 && lineInputCost(control, true).charge == 0,
+               "truncated splice greeting did not fail cleanly");
     teardown();
     twfSetCase("queued splice input crosses CONNECT handoff intact");
     setup(false);

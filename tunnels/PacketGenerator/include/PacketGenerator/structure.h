@@ -61,11 +61,6 @@ typedef struct packetgenerator_tstate_s
     uint64_t                     schedule_start_ms;
 } packetgenerator_tstate_t;
 
-typedef struct packetgenerator_lstate_s
-{
-    int unused;
-} packetgenerator_lstate_t;
-
 enum packetgenerator_protocol_mode_e
 {
     kPacketGeneratorProtocolTcp = 1,
@@ -89,9 +84,7 @@ enum
     kPacketGeneratorDefaultTtl           = 64,
     kPacketGeneratorRandomPortMin        = 49152,
     kPacketGeneratorRandomPortMax        = 65535,
-    kPacketGeneratorRandomPortSpan       = (kPacketGeneratorRandomPortMax - kPacketGeneratorRandomPortMin) + 1,
-    kTunnelStateSize                     = sizeof(packetgenerator_tstate_t),
-    kLineStateSize                    = 0
+    kPacketGeneratorRandomPortSpan       = (kPacketGeneratorRandomPortMax - kPacketGeneratorRandomPortMin) + 1
 };
 
 static const uint64_t kPacketGeneratorMaxMaterializedBytes =
@@ -99,25 +92,20 @@ static const uint64_t kPacketGeneratorMaxMaterializedBytes =
 
 WW_EXPORT void         packetgeneratorTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *packetgeneratorTunnelCreate(node_t *node);
-WW_EXPORT api_result_t packetgeneratorTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void packetgeneratorTunnelOnPrepair(tunnel_t *t);
+void packetgeneratorTunnelOnPrepare(tunnel_t *t);
 void packetgeneratorTunnelOnStart(tunnel_t *t);
 
 void packetgeneratorTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void packetgeneratorTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void packetgeneratorTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void packetgeneratorTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t packetgeneratorTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void packetgeneratorTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void packetgeneratorTunnelDownstreamResume(tunnel_t *t, line_t *l);
-
-void packetgeneratorLinestateInitialize(packetgenerator_lstate_t *ls);
-void packetgeneratorLinestateDestroy(packetgenerator_lstate_t *ls);
 
 void packetgeneratorPrepareRuntime(tunnel_t *t);
 void packetgeneratorStopWorker(packetgenerator_worker_state_t *slot);
 void packetgeneratorWakeWorker(packetgenerator_worker_state_t *slot);
 void packetgeneratorStartWorker(void *worker_ptr, void *arg1, void *arg2, void *arg3);
 void packetgeneratorWorkerTimerCallback(wtimer_t *timer);
-void packetgeneratorHandleUnexpectedDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
 void packetgeneratorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);

@@ -395,7 +395,8 @@ static void liveSettings(const char *database)
         {
             const authenticationclient_tstate_t *ts       = tunnelGetState(t);
             const uint32_t                       expected = cases[i].fields[0] == 0 ? UINT32_MAX : cases[i].interval;
-            require(ts->live_interval_ms == expected && ts->live.timer == NULL, "client grid default or override");
+            require(ts->live_interval_ms == expected && ! tunnelWakePending(&ts->live.timer),
+                    "client grid default or override");
             authenticationclientTunnelDestroy(t, wwLifecycleStartupRollback());
         }
         cJSON_Delete(settings);

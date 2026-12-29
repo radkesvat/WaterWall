@@ -1,8 +1,8 @@
 #pragma once
 
 /*
- * Builds and owns ordered tunnel chains, including per-worker line pools and
- * optional packet-side helper lines.
+ * Owns the dispatch slots, per-worker line pools and optional packet lines
+ * for one group of tunnels. Slot order is independent of route order.
  */
 
 #include "wlibc.h"
@@ -67,7 +67,9 @@ typedef struct tunnel_chain_s
 {
     tunnel_array_t                       tunnels;
     uint16_t                             sum_padding_left;
+    uint16_t                             input_padding; // Worker headroom used for the last construction check.
     uint32_t                             sum_line_state_size;
+    size_t                               input_data_limit; // Shared by both directions, excludes the control reserve.
     wid_t                                workers_count;
     bool                                 contains_packet_node : 1;
     bool                                 mux_client_tunnel_present : 1;
@@ -123,16 +125,20 @@ bool tunnelchainTryComputeLineItemSize(uint32_t aggregate_lstate_size, uint16_t 
  */
 tunnel_chain_t *tunnelchainCreate(wid_t workers_count);
 
+/* Startup only. Size possible paths before publication. A later configuration
+ * can increase worker padding, so check the final geometry before any hook
+ * can create a normal line. Existing lines never change their limits. */
+WW_MUST_USE bool tunnelchainPrepareInputBudget(tunnel_chain_t *tc);
+
 /**
  * @brief Finalize chain memory layout, create worker line pools, and determine splice support.
  *
- * Call after all onChain and onSolvedTopology expansion has finished. Splice
- * support includes every inserted helper and every tunnel from merged chains.
+ * Call after validation. Splice support includes every helper and branch.
  * Packet chains and builds without WW_HAVE_SPLICE always leave it disabled.
  *
  * @param tc Chain instance.
  */
-void tunnelchainFinalize(tunnel_chain_t *tc);
+bool tunnelchainFinalize(tunnel_chain_t *tc);
 
 /**
  * @brief Destroy a chain and release all worker line resources.
@@ -142,14 +148,6 @@ void tunnelchainFinalize(tunnel_chain_t *tc);
 void tunnelchainDestroy(tunnel_chain_t *tc);
 
 /**
- * @brief Merge all tunnels from source into destination and destroy source.
- *
- * @param destination Destination chain that keeps ownership.
- * @param source Source chain to consume.
- */
-void tunnelchainCombine(tunnel_chain_t *destination, tunnel_chain_t *source);
-
-/**
  * @brief Append a tunnel to a tunnel array.
  *
  * @param tc Target tunnel array.
@@ -157,26 +155,9 @@ void tunnelchainCombine(tunnel_chain_t *destination, tunnel_chain_t *source);
  */
 void tunnelarrayInsert(tunnel_array_t *tc, tunnel_t *t);
 
-/**
- * @brief Append a tunnel to a chain and update aggregated chain metadata.
- *
- * @param tci Destination chain.
- * @param t Tunnel instance to append.
- */
-void tunnelchainInsert(tunnel_chain_t *tci, tunnel_t *t);
-
-/**
- * @brief Insert a tunnel at an exact chain-array position.
- *
- * The caller is responsible for updating the tunnel's prev/next links before
- * insertion. Aggregated padding/state sizes are updated and any cached layer
- * solution is invalidated.
- *
- * @param tci Destination chain.
- * @param t Tunnel instance to insert.
- * @param index Position in [0, tci->tunnels.len].
- */
-void tunnelchainInsertAt(tunnel_chain_t *tci, tunnel_t *t, uint16_t index);
+/* Assign the next dispatch index and protocol offset, checking aggregate
+ * capacity before committing the member. Used before solving by the builder and fixtures. */
+bool tunnelchainInsert(tunnel_chain_t *chain, tunnel_t *t);
 
 /**
  * @brief Return per-worker line pools used by this chain.
@@ -243,10 +224,7 @@ static inline bool tunnelchainIsFinalized(tunnel_chain_t *tc)
 /**
  * @brief Return the cached solved previous edge domain for a tunnel.
  *
- * The cache is available as the current snapshot during onSolvedTopology. It is
- * final and stable during onIndex and every later lifecycle callback. A callback
- * that changes topology must return true and must not use the stale snapshot
- * afterward; NodeManager re-solves before invoking another callback.
+ * The cache is final during onValidateTopology and every later lifecycle callback.
  *
  * @param tc Chain instance.
  * @param index Tunnel index in chain->tunnels.
@@ -262,10 +240,7 @@ static inline uint8_t tunnelchainGetResolvedPrevLayer(const tunnel_chain_t *tc, 
 /**
  * @brief Return the cached solved next edge domain for a tunnel.
  *
- * The cache is available as the current snapshot during onSolvedTopology. It is
- * final and stable during onIndex and every later lifecycle callback. A callback
- * that changes topology must return true and must not use the stale snapshot
- * afterward; NodeManager re-solves before invoking another callback.
+ * The cache is final during onValidateTopology and every later lifecycle callback.
  *
  * @param tc Chain instance.
  * @param index Tunnel index in chain->tunnels.
@@ -281,14 +256,14 @@ static inline uint8_t tunnelchainGetResolvedNextLayer(const tunnel_chain_t *tc, 
 /**
  * @brief Register a logical layer relationship between two tunnel sides in a chain.
  *
- * @param chain Target chain (must not be finalized).
+ * @param chain Target chain before solving and finalization.
  * @param left First tunnel in relationship.
  * @param left_side Side of first tunnel (prev or next).
  * @param right Second tunnel in relationship.
  * @param right_side Side of second tunnel (prev or next).
  * @param kind Relationship kind (Same or Opposite).
  * @return true Successfully registered or already registered.
- * @return false Registration failed (finalized, null, capacity overflow).
+ * @return false Registration failed (solved or finalized chain, invalid argument, capacity overflow).
  */
 bool tunnelchainRegisterLayerRelation(
     tunnel_chain_t              *chain,

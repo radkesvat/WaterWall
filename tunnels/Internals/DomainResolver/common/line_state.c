@@ -28,16 +28,13 @@ void domainresolverLinestateDestroy(tunnel_t *t, line_t *l)
     domainresolver_lstate_t *ls = lineGetState(l, t);
     if (ls->replay != NULL)
     {
-        if (ls->replay->action == kDomainResolverAwaitReceiver)
-            tunnelCancelFeedback(&ls->replay->receiver);
+        if (l->is_packet_line)
+            discard wloopDeferCancel(getWorkerLoop(lineGetWID(l)), &ls->replay->packet_wake);
         else
-            discard wloopDeferCancel(getWorkerLoop(lineGetWID(l)), &ls->replay->wake);
+            tunnelWakeCancel(&ls->replay->wake);
         memoryFree(ls->replay);
         ls->replay = NULL;
     }
-
-    if (ls->stream)
-        tunnelCancelFeedback(&ls->startup.release);
 
     if (ts->user_lstate_destroy != NULL && ts->user_lstate_size > 0)
     {
@@ -47,7 +44,6 @@ void domainresolverLinestateDestroy(tunnel_t *t, line_t *l)
     if (! ls->stream)
     {
         bufferqueueDestroy(&ls->pending);
-        domainresolverDestroyPendingRoutes(ls);
         bufferbudgetAssertEmpty(&ls->pending_budget);
     }
     memoryZeroAligned32(ls, t->lstate_size);

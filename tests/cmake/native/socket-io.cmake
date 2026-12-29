@@ -57,11 +57,9 @@ if(TARGET ww AND LINUX)
     "-Wl,--wrap=sendto"
     "-Wl,--wrap=send"
   )
-  add_waterwall_unit_test(
-    waterwall.udp_datagram_write_unit
-    udp_datagram_write_test
-    "unit;event;udp;datagram"
-  )
+  # The splice fixture also binds ::1, which can be disabled on the host.
+  waterwall_register_native_test(waterwall.udp_datagram_write_unit udp_datagram_write_test
+    "unit;event;udp;datagram" AGGREGATE waterwall_unit_tests NETWORK_NAMESPACE)
 
   waterwall_add_native_executable(udp_datagram_write_no_splice_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/udp_datagram_write_test.c
     ${CMAKE_SOURCE_DIR}/ww/event/udp_send.c)

@@ -27,14 +27,15 @@ static bool handleMethodReply(tunnel_t *t, line_t *l, socks5client_lstate_t *ls,
     return false;
 }
 
-static bool parseCommandReply(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
+static bool parseCommandReply(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, stream_input_t *stream)
 {
-    const size_t available = bufferstreamGetLength(&ls->in_stream);
+    const size_t available = streamAvailable(stream);
     if (available < 4)
         return true;
 
-    uint8_t header[5];
-    bufferstreamCopyBytesAt(&ls->in_stream, 0, header, min(available, sizeof(header)));
+    const uint8_t *header = streamPeek(stream, min(available, (size_t) 5));
+    if (header == NULL)
+        return false;
     if (header[0] != kSocks5Version || header[2] != 0)
     {
         LOGE("Socks5Client: invalid command reply version or reserved byte");
@@ -46,40 +47,30 @@ static bool parseCommandReply(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
         goto reject;
     }
 
-    size_t reply_len;
-    switch (header[3])
+    const size_t reply_len = socks5CommandLength(header, available);
+    if (reply_len == 0)
     {
-    case kSocksAddressIpv4:
-        reply_len = 4 + 4 + 2;
-        break;
-    case kSocksAddressIpv6:
-        reply_len = 4 + 16 + 2;
-        break;
-    case kSocksAddressDomain:
-        if (available < 5)
-            return true;
-        reply_len = 5 + header[4] + 2;
-        break;
-    default:
         LOGE("Socks5Client: unsupported command reply address type 0x%02x", header[3]);
         goto reject;
     }
     if (available < reply_len)
         return true;
 
-    sbuf_t *reply = socks5ReadPrefix(l, &ls->in_stream, reply_len);
     if (ls->kind == kSocks5ClientLineKindDirect)
     {
         // CONNECT ignores the bound address, including an empty bound domain.
-        lineReuseBuffer(l, reply);
+        streamConsume(stream, reply_len);
         ls->phase = kSocks5ClientPhaseEstablished;
         return true;
     }
 
     assert(ls->kind == kSocks5ClientLineKindUdpControl);
+    const uint8_t *reply = streamPeek(stream, reply_len);
+    if (reply == NULL)
+        return false;
     socks_address_t              relay;
-    const socks_address_result_t parsed = socksAddressDecode(sbufGetRawPtr(reply) + 3, reply_len - 3, &relay);
-    lineReuseBuffer(l, reply);
+    const socks_address_result_t parsed = socksAddressDecode(reply + 3, reply_len - 3, &relay);
+    streamConsume(stream, reply_len);
     if (parsed != kSocksAddressComplete || relay.port == 0 || ! socks5AddressCanRoute(&relay))
     {
         LOGE("Socks5Client: invalid UDP relay endpoint");
@@ -95,17 +86,19 @@ reject:
     return false;
 }
 
-static bool parseHandshakeInput(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
+static bool parseHandshakeInput(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, stream_input_t *stream)
 {
     while (ls->phase == kSocks5ClientPhaseWaitMethod || ls->phase == kSocks5ClientPhaseWaitAuth)
     {
-        if (bufferstreamGetLength(&ls->in_stream) < 2)
+        if (streamAvailable(stream) < 2)
             return true;
 
-        sbuf_t       *reply   = socks5ReadPrefix(l, &ls->in_stream, 2);
-        const uint8_t version = sbufGetRawPtr(reply)[0];
-        const uint8_t result  = sbufGetRawPtr(reply)[1];
-        lineReuseBuffer(l, reply);
+        const uint8_t *reply = streamPeek(stream, 2);
+        if (reply == NULL)
+            return false;
+        const uint8_t version = reply[0];
+        const uint8_t result  = reply[1];
+        streamConsume(stream, 2);
 
         if (ls->phase == kSocks5ClientPhaseWaitMethod)
         {
@@ -124,33 +117,26 @@ static bool parseHandshakeInput(tunnel_t *t, line_t *l, socks5client_lstate_t *l
     }
 
     if (ls->phase == kSocks5ClientPhaseWaitCommand)
-        return parseCommandReply(t, l, ls);
+        return parseCommandReply(t, l, ls, stream);
     return true;
 }
 
-void socks5clientDrainHandshakeInput(tunnel_t *t, line_t *l, socks5client_lstate_t *ls)
+void socks5clientDrainHandshakeInput(tunnel_t *t, line_t *l, socks5client_lstate_t *ls, input_t *input)
 {
-    if (! parseHandshakeInput(t, l, ls))
+    stream_input_t *stream = inputStream(input);
+    streamDiscardEmpty(stream);
+    if (! parseHandshakeInput(t, l, ls, stream) || ls->phase != kSocks5ClientPhaseEstablished)
         return;
-    if (ls->phase != kSocks5ClientPhaseEstablished)
-    {
-        if (bufferstreamGetLength(&ls->in_stream) <= kSocks5ClientMaxHandshakeBytes)
-            return;
-        tunnelCloseFrom(t, l);
-        return;
-    }
     if (ls->kind == kSocks5ClientLineKindUdpControl)
     {
-        bufferstreamEmpty(&ls->in_stream);
+        while (inputHasItem(input))
+            inputDrop(input);
         return;
     }
 
-    /* The ready response tail owns its original storage. Further bodies
-     * wait behind it and can retain their private pipes. */
-    if (ls->prev_paused && tunnelCanSend(t, l, false))
-        tunnelNextUpstreamPause(t, l);
-    while (! bufferstreamIsEmpty(&ls->in_stream))
-        tunnelPrevDownstreamPayload(t, l, bufferstreamTakeChunk(&ls->in_stream));
-    if (! tunnelStartupOpen(&ls->startup, true))
-        tunnelCloseFrom(t, l);
+    /* A coalesced CONNECT body precedes queued replies and may still be in a pipe. */
+    tunnelRequireControlInput(t, l, false, false);
+    while (inputHasItem(input))
+        inputForward(input);
+    tunnelStartupOpen(t, l, true);
 }

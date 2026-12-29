@@ -307,6 +307,7 @@ int main(void)
     server->fnInitU    = wireguardserverTunnelUpstreamInit;
     server->fnFinishU  = wireguardserverTunnelUpstreamFinish;
     server->onLineCleanup = wireguardserverDetachIngress;
+    server->onProtocolProgress = wireguardserverProgress;
     server->fnPayloadU = wireguardserverTunnelUpstreamPayload;
     tunnelBind(owner, server);
     tunnel_t       *path[]      = {owner, server};

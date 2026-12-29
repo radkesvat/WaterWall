@@ -46,7 +46,34 @@ endif()
 
 waterwall_add_native_executable(wwapi_header_test EXCLUDE_FROM_ALL SOURCES "${WATERWALL_UNIT_SOURCE_ROOT}/base/wwapi_header_test.c")
 target_link_libraries(wwapi_header_test PRIVATE ww)
-set_target_properties(wwapi_header_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+set_target_properties(wwapi_header_test PROPERTIES DISABLE_PRECOMPILE_HEADERS ON UNITY_BUILD OFF)
+
+# Compile each header first in its own translation unit. Enumerators share
+# a namespace with typedefs and function names, so indirect imports of
+# forbidden identifiers fail compilation portably.
+function(_waterwall_probe_header header exposed)
+  get_filename_component(name "${header}" NAME_WE)
+  set(probe "${CMAKE_CURRENT_BINARY_DIR}/wwapi_headers/${name}.c")
+  set(source "#include \"${header}\"\n")
+  string(APPEND source "_Static_assert(sizeof(${exposed}) > 0, \"${header} must stand alone\");\n")
+  if(ARGN)
+    list(JOIN ARGN ", " forbidden)
+    string(APPEND source "enum { ${forbidden} };\n")
+  endif()
+  file(CONFIGURE OUTPUT "${probe}" CONTENT "${source}" @ONLY)
+  target_sources(wwapi_header_test PRIVATE "${probe}")
+endfunction()
+
+foreach(header IN ITEMS wwapi.h net/tunnel.h net/tunnel_flow.h)
+  _waterwall_probe_header("${header}" TunnelProgressFn
+    tunnelWriteDrain tunnel_drain_t traffic_shaper_t)
+endforeach()
+_waterwall_probe_header(net/tunnel_input.h &inputStream tunnelWriteDrain tunnel_drain_t traffic_shaper_t)
+_waterwall_probe_header(net/tunnel_flow_advanced.h &tunnelWriteDrain tunnel_drain_t traffic_shaper_t)
+_waterwall_probe_header(net/tunnel_startup.h &tunnelSelectAndPublishTransport tunnel_drain_t traffic_shaper_t)
+_waterwall_probe_header(net/tunnel_wake.h tunnel_wake_t)
+_waterwall_probe_header(net/tunnel_progress.h tunnel_drain_t)
+_waterwall_probe_header(net/traffic_shaper.h traffic_shaper_t)
 _waterwall_register_portable_contract(waterwall.wwapi_header_unit wwapi_header_test "unit;headers;logger;portable")
 
 waterwall_add_native_executable(wwapi_event_test EXCLUDE_FROM_ALL SOURCES "${WATERWALL_UNIT_SOURCE_ROOT}/net/event/wwapi_event_test.c")

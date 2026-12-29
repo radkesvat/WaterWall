@@ -87,80 +87,58 @@ static uint32_t nextSelectedCut(uint64_t selected, const streamfragmenter_tstate
     return *index < settings->cut_count ? settings->cuts[*index].offset : UINT32_MAX;
 }
 
-uint32_t streamfragmenterTlsRewriteLength(const sbuf_t *original, uint64_t selected_cuts,
-                                          const streamfragmenter_tstate_t *settings)
+/* Plan only after validating the complete initial handshake. The wire
+ * offsets refer to the unmodified WW cursor, excluding inserted headers. */
+void streamfragmenterTlsPlan(const uint8_t *wire, size_t length, uint64_t selected_cuts,
+                             const streamfragmenter_tstate_t *settings, streamfragmenter_boundary_t *boundaries)
 {
-    assert(original != NULL && ! sbufIsSplice(original) && settings != NULL && selected_cuts != 0);
-    const uint8_t *wire     = sbufGetRawPtr(original);
-    const uint32_t length   = sbufGetLength(original);
-    uint32_t       position = 0, handshake = 0, extra = 0;
-    uint8_t        index = 0;
-    uint32_t       cut   = nextSelectedCut(selected_cuts, settings, &index);
-    while (position < length)
+    assert(length <= kStreamFragmenterMaxWire && selected_cuts);
+    uint32_t position = 0, handshake = 0;
+    uint8_t  index = 0;
+    uint32_t cut   = nextSelectedCut(selected_cuts, settings, &index);
+    while (position < length && index < settings->cut_count)
     {
         assert(length - position >= 6);
         const uint32_t body = ((uint32_t) wire[position + 3] << 8) | wire[position + 4];
         assert(body > 0 && body <= 16384 && body <= length - position - 5);
         while (cut <= handshake + body)
         {
-            if (cut > handshake && cut < handshake + body)
-                ++extra;
+            assert(cut > handshake);
+            const uint32_t left = cut - handshake;
+            boundaries[index]   = (streamfragmenter_boundary_t) {
+                  .offset  = position + 5 + left,
+                  .left    = (uint16_t) left,
+                  .right   = (uint16_t) (body - left),
+                  .version = wire[position + 2],
+            };
             ++index;
             cut = nextSelectedCut(selected_cuts, settings, &index);
         }
         position += 5 + body;
         handshake += body;
     }
-    assert(position == length && handshake <= kStreamFragmenterMaxHello && extra <= kStreamFragmenterMaxCuts);
-    assert(length + extra * 5 <= kStreamFragmenterMaxRewrite);
-    return length + extra * 5;
+    assert(index == settings->cut_count);
 }
 
-bool streamfragmenterTlsRewrite(const sbuf_t *original, uint64_t selected_cuts,
-                                const streamfragmenter_tstate_t *settings, sbuf_t *output, uint32_t *mapped_cuts)
+/* Generate one output after the writer grants this slice. Complete records
+ * in the middle retain their original framing. A cut inside a record shortens
+ * its last header and gives the following slice a continuation header. */
+void streamfragmenterTlsSlice(sbuf_t *output, const uint8_t *wire, uint32_t length,
+                              const streamfragmenter_boundary_t *previous, const streamfragmenter_boundary_t *next)
 {
-    assert(original != NULL && output != NULL && ! sbufIsSplice(original) && ! sbufIsSplice(output) &&
-           settings != NULL && mapped_cuts != NULL && selected_cuts != 0);
-    const uint8_t *wire          = sbufGetRawPtr(original);
-    uint8_t       *dest          = sbufGetMutablePtr(output);
-    const uint32_t length        = sbufGetLength(original);
-    const uint32_t target_length = streamfragmenterTlsRewriteLength(original, selected_cuts, settings);
-    if (target_length > sbufGetWritableCapacity(output))
-        return false;
-
-    uint32_t position = 0, written = 0, handshake = 0;
-    uint8_t  index = 0;
-    uint32_t cut   = nextSelectedCut(selected_cuts, settings, &index);
-    while (position < length)
+    if (previous && previous->right)
     {
-        const uint8_t *header  = wire + position;
-        const uint32_t body    = ((uint32_t) header[3] << 8) | header[4];
-        const uint8_t *payload = header + 5;
-        const uint32_t end     = handshake + body;
-        uint32_t       segment = handshake;
-        while (segment < end)
-        {
-            const uint32_t segment_end = min(cut, end);
-            assert(segment_end > segment);
-            const uint32_t segment_length = segment_end - segment;
-            dest[written++]               = header[0];
-            dest[written++]               = header[1];
-            dest[written++]               = header[2];
-            dest[written++]               = (uint8_t) (segment_length >> 8);
-            dest[written++]               = (uint8_t) segment_length;
-            memoryCopy(dest + written, payload + segment - handshake, segment_length);
-            written += segment_length;
-            segment = segment_end;
-            if (segment == cut)
-            {
-                mapped_cuts[index++] = written;
-                cut                  = nextSelectedCut(selected_cuts, settings, &index);
-            }
-        }
-        position += body + 5;
-        handshake = end;
+        const uint32_t body      = min((uint32_t) previous->right, length);
+        const uint8_t  header[5] = {22, 3, previous->version, (uint8_t) (body >> 8), (uint8_t) body};
+        sbufAppendBytesInPlace(output, header, sizeof(header));
     }
-    assert(written == target_length && position == length);
-    sbufSetLength(output, written);
-    return true;
+    uint8_t *payload = sbufAppendSpaceInPlace(output, length);
+    memoryCopy(payload, wire, length);
+    if (next && next->right && next->left < length)
+    {
+        assert(length >= next->left + 5U);
+        uint8_t *encoded = payload + length - next->left - 2;
+        encoded[0]       = (uint8_t) (next->left >> 8);
+        encoded[1]       = (uint8_t) next->left;
+    }
 }

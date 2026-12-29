@@ -12,9 +12,6 @@ void testerclientTunnelDownstreamInit(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    testerclient_lstate_t *ls = lineGetState(l, t);
-    if (ls->read_stream.pool == NULL)
-    {
-        testerclientLinestateInitialize(ls, lineGetBufferPool(l));
-    }
+    // A packet line can already be sending when a peer head reaches it.
+    discard l;
 }

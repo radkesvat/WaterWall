@@ -7,18 +7,12 @@ add_library(PreConnectServer STATIC
                     common/line_state.c
                     upstream/init.c
                     upstream/payload.c
-                    upstream/pause.c
-                    upstream/resume.c
-                    downstream/est.c
-                    downstream/payload.c
-                    downstream/pause.c
-                    downstream/resume.c
 )
 
 target_include_directories(PreConnectServer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(PreConnectServer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/PreConnectServer)
 
-target_link_libraries(PreConnectServer ww NextInitGate)
+target_link_libraries(PreConnectServer ww)
 if(NOT APPLE)
     target_precompile_headers(PreConnectServer REUSE_FROM ww)
 endif()

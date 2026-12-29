@@ -1,6 +1,8 @@
 #include "runtime.h"
+#include "tunnel_startup.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 
 quic_context_t *quicGetContext(tunnel_t *t, line_t *l)
 {
@@ -177,6 +179,14 @@ static line_t *quicCreateCompanion(quic_context_t *context, line_t *source)
     return line;
 }
 
+static void checkApplication(quic_context_t *context);
+
+bool quicCarrierPaused(quic_context_t *context)
+{
+    const quic_tstate_t *state = tunnelGetState(context->tunnel);
+    return sessionOutputLevel(context->tunnel, context->carrier_line, state->client);
+}
+
 void quicPromoteService(quic_context_t *context)
 {
     tunnel_t      *t     = context->tunnel;
@@ -188,9 +198,12 @@ void quicPromoteService(quic_context_t *context)
         return;
     }
     context->application_line = quicCreateCompanion(context, context->carrier_line);
+    // The backend can start producing in Init. Publish the shared carrier
+    // level before the new edge attaches, including for synchronous Init.
+    if (quicCarrierPaused(context))
+        tunnelHoldPressure(t, context->application_line, state->client);
     tunnelNextUpstreamInit(t, context->application_line);
-    if (context->application_line && context->carrier_paused)
-        quicForwardApplicationFlow(context, true);
+    checkApplication(context);
 }
 
 static quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
@@ -202,14 +215,9 @@ static quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     quic_worker_t *worker = &state->workers[lineGetWID(l)];
     if (worker->quiescing || atomicLoadRelaxed(&state->stopping))
         return NULL;
-    address_context_t *destination = lineGetDestinationAddressContext(l);
-    const uint8_t      transport   = state->client ? kAddressContextTransportTcp : kAddressContextTransportUdp;
-    if (addresscontextSelectTransport(destination, transport) == 0)
-    {
-        tunnelLogTransportRefusal(t, destination, transport);
+    const uint8_t transport = state->client ? kAddressContextTransportTcp : kAddressContextTransportUdp;
+    if (tunnelSelectAndPublishTransport(t, l, transport) == 0)
         return NULL;
-    }
-    addresscontextSetTransportOffer(destination, transport);
 
     quic_context_t *context = memoryCalloc(1, sizeof(*context));
     context->tunnel         = t;
@@ -259,20 +267,26 @@ void quicStartLine(tunnel_t *t, line_t *line)
     }
     const quic_tstate_t *state = tunnelGetState(t);
     if (state->client)
+    {
         tunnelNextUpstreamInit(t, context->carrier_line);
+        checkApplication(context);
+        if (quicCarrierPaused(context))
+            tunnelHoldPressure(t, context->application_line, state->client);
+    }
     quicPump(context);
     quicLeave(context);
 }
 
-static void quicForwardCarrierFlow(quic_context_t *context, bool paused)
+static void quicSetCarrierHold(quic_context_t *context, bool paused)
 {
     line_t *carrier = context->carrier_line;
     assert(context->attached && carrier != NULL && lineIsAlive(carrier));
     tunnel_t            *t      = context->tunnel;
     const quic_tstate_t *state  = tunnelGetState(t);
-    LineTaskFnNoBuf      signal = state->client ? (paused ? tunnelNextUpstreamPause : tunnelNextUpstreamResume)
-                                                : (paused ? tunnelPrevDownstreamPause : tunnelPrevDownstreamResume);
-    signal(t, carrier);
+    if (paused)
+        tunnelHoldPressure(t, carrier, ! state->client);
+    else
+        tunnelReleaseInput(t, carrier, ! state->client);
 }
 
 static void releaseCarrierHold(quic_context_t *context)
@@ -281,48 +295,26 @@ static void releaseCarrierHold(quic_context_t *context)
         return;
     context->application_paused_carrier = false;
     if (! ww_quic_engine_closed(context->engine) && ! ww_quic_engine_closing(context->engine))
-        quicForwardCarrierFlow(context, false);
-}
-
-static void readerGone(void *userdata)
-{
-    quic_context_t *context = userdata;
-    if (! tunnelDispatchAdmitCallback(context->carrier_line, context->tunnel))
-        return;
-    // Drop the dependency on the reader, leaving its earlier writes in WW.
-    // A parked carrier datagram still needs its own delivery wake.
-    tunnelCancelFeedback(&context->resume_carrier);
-    releaseCarrierHold(context);
-    if (context->output_ready.line == context->application_line)
-    {
-        tunnelCancelFeedback(&context->output_ready);
-        quicWake(context);
-    }
+        quicSetCarrierHold(context, false);
 }
 
 void quicUpdateReaderWait(quic_context_t *context)
 {
     line_t *application = context->application_line;
-    // Both waits can overlap. Keep one wake until the last dependency clears.
-    const bool needed =
-        application && (context->application_paused_carrier || context->output_ready.line == application);
-    if (needed == tunnelFeedbackPending(&context->reader_gone))
+    if (! application)
         return;
-    if (! needed)
+    tunnel_t            *t     = context->tunnel;
+    const quic_tstate_t *state = tunnelGetState(t);
+    const bool           up    = ! state->client;
+    // A parked handoff and a paused reader can overlap. Keep the wake
+    // until the last dependency clears.
+    if (context->application_paused_carrier || context->waiting_on_line == application)
     {
-        tunnelCancelFeedback(&context->reader_gone);
-        return;
+        const bool armed = tunnelNotifyReaderGone(t, application, up, false);
+        discard    armed;
     }
-    const quic_tstate_t *state   = tunnelGetState(context->tunnel);
-    const bool           waiting = tunnelDecide(context->tunnel,
-                                      application,
-                                      ! state->client,
-                                      kTunnelDecisionStreamReaderGone,
-                                      false,
-                                      &context->reader_gone,
-                                      readerGone,
-                                      context);
-    discard              waiting; // Retirement, Abort or quiescence owns a refused wake.
+    else
+        tunnelCancelNotify(t, application, up, kNotifyReaderGone);
 }
 
 void quicStartDrainDeadline(quic_context_t *context, uint64_t elapsed_ms)
@@ -343,10 +335,7 @@ static bool quicDrainApplication(quic_context_t *context, bool peer_finish)
     line_t *application        = context->application_line;
     if (application)
     {
-        tunnelCancelFeedback(&context->release_pressure);
-        tunnelCancelFeedback(&context->resume_carrier);
-        tunnelCancelFeedback(&context->output_ready);
-        tunnelCancelFeedback(&context->reader_gone);
+        quicCancelProgress(context);
         // A stream FIN still permits ACKs and the remainder of our upload.
         // Release carrier reads now, keeping the application until its gate drains.
         if (! peer_finish)
@@ -433,21 +422,12 @@ void quicFinishCarrier(tunnel_t *t, line_t *l)
         context->draining = true;
         startFinishDeadline(context, l);
         tunnelDiscardInput(t, application, state->client);
-        sessionGateProducer(t, application, state->client, true);
-        if (! context->pressure && ! context->carrier_paused)
-            quicForwardApplicationFlow(context, true);
+        tunnelHoldInput(t, application, state->client);
         // The application may close behind its earlier parked write.
         // Start on a carrier-owned turn with both cancellation paths armed.
-        if (! tunnelDecide(t,
-                           application,
-                           ! state->client,
-                           kTunnelDecisionStreamReaderGone,
-                           false,
-                           &context->reader_gone,
-                           quicWake,
-                           context) ||
-            ! tunnelDecide(
-                t, l, ! state->client, kTunnelDecisionReady, true, &context->output_ready, quicWake, context))
+        context->waiting_on_line = l;
+        if (! tunnelNotifyReaderGone(t, application, ! state->client, false) ||
+            ! tunnelRequestTurn(t, l, ! state->client, true))
             quicRetire(context, true);
     }
     if (entered)
@@ -466,58 +446,103 @@ void quicRelayEst(tunnel_t *t, line_t *l)
         tunnelPrevDownstreamEst(t, target);
 }
 
-static void resumeCarrier(void *userdata)
+/* The two sides are independent lines. Keep their association under
+ * observation only while both can exchange application traffic. */
+static void checkApplication(quic_context_t *context)
 {
-    quic_context_t *context             = userdata;
-    const quic_tstate_t *state               = tunnelGetState(context->tunnel);
-    if (! sessionCanResumeCarrier(context->tunnel, context->carrier_line, context->application_line, state->client))
-        return;
-    context->application_paused_carrier = false;
-    quicUpdateReaderWait(context);
-    quicForwardCarrierFlow(context, false);
-}
-
-void quicSetApplicationPaused(tunnel_t *t, line_t *l, bool paused)
-{
-    quic_context_t *context = quicGetContext(t, l);
-    assert(context != NULL);
-    if (! context->attached || context->draining || context->application_line != l)
-        return;
-    // The reader wake or application Finish releases the hold exactly once,
-    // even if WW withdraws Pause after the wake has already run.
+    tunnel_t            *t     = context->tunnel;
+    line_t              *l     = context->application_line;
     const quic_tstate_t *state = tunnelGetState(t);
     if (tunnelStreamReaderGone(t, l, ! state->client))
-        return;
-    if (paused)
+        return; // Reader departure releases any transport hold.
+    if (sessionOutputLevel(t, l, ! state->client))
     {
-        tunnelCancelFeedback(&context->resume_carrier);
+        context->resume_carrier             = false;
         context->application_paused_carrier = true;
         quicUpdateReaderWait(context);
-        quicForwardCarrierFlow(context, true);
-        return;
+        quicSetCarrierHold(context, true);
     }
-    const bool waiting = tunnelAfterLinkedPayload(
-        context->carrier_line, l, ! state->client, &context->resume_carrier, resumeCarrier, context);
-    discard waiting;
+    else if (context->application_paused_carrier)
+        context->resume_carrier = tunnelRequestTurn(t, l, ! state->client, false);
 }
 
-/* The carrier's flow signals reach the application only while QUIC's own backlog does not hold it. A
- * Resume under that pressure would let the next reads pass the hard budget and close the association. */
-void quicSetCarrierPaused(tunnel_t *t, line_t *l, bool paused)
+static void checkPressure(quic_context_t *context, line_t *line)
 {
-    quic_context_t *context = quicGetContext(t, l);
-    assert(context != NULL);
-    if (! context->attached || context->carrier_line != l)
-        return;
-    context->carrier_paused = paused;
-    if (! context->application_line || context->draining)
-        return;
-    if (! context->pressure)
+    tunnel_t            *t       = context->tunnel;
+    line_t              *carrier = context->carrier_line;
+    line_t              *app     = context->application_line;
+    const quic_tstate_t *state   = tunnelGetState(t);
+    const bool           up      = state->client;
+    if (line == app && tunnelNotified(t, line, ! up, kNotifyPressure))
+        checkApplication(context);
+    if (line == carrier && tunnelNotified(t, line, up, kNotifyPressure))
     {
-        if (paused)
-            quicForwardApplicationFlow(context, true);
-        else
+        if (quicCarrierPaused(context))
+        {
+            if (! tunnelInputHeld(t, app, up))
+                tunnelHoldPressure(t, app, up);
+        }
+        else if (! context->pressure)
             quicResumeApplication(context);
+    }
+    const unsigned settled = kNotifyTurn | kNotifyDelivery | kNotifyIdle;
+    if (context->release_pressure && tunnelNotified(t, line, up, settled) &&
+        sessionDeliverySettled(t, app, carrier, up))
+    {
+        context->release_pressure = false;
+        quicReleaseApplicationPressure(context);
+    }
+    if (context->resume_carrier && tunnelNotified(t, line, ! up, settled) &&
+        sessionDeliverySettled(t, carrier, app, ! up))
+    {
+        context->resume_carrier = false;
+        if (sessionCanResumeCarrier(t, carrier, app, up) && ! sessionOutputLevel(t, app, ! up))
+        {
+            releaseCarrierHold(context);
+            quicUpdateReaderWait(context);
+        }
+    }
+}
+
+void quicProtocolProgress(tunnel_t *t, line_t *line)
+{
+    quic_context_t *context = quicGetContext(t, line);
+    if (! context->attached)
+        return;
+    const quic_tstate_t *state   = tunnelGetState(t);
+    const bool           up      = state->client;
+    line_t              *carrier = context->carrier_line;
+    line_t              *app     = context->application_line;
+    if (tunnelFinishIsDeferred(t, carrier))
+    {
+        // Only a carrier drain turn may advance the receive cursor.
+        if (line == carrier)
+        {
+            context->waiting_on_line = NULL;
+            quicWake(context);
+        }
+        else if (tunnelRequestTurn(t, carrier, ! up, true))
+            context->waiting_on_line = carrier;
+        else
+            tunnelFailLine(t, carrier);
+        return;
+    }
+    if (! sessionAdmitDrive(t, carrier, app))
+        return;
+    const bool gone = line == app && tunnelNotified(t, line, ! up, kNotifyReaderGone);
+    if (gone)
+    {
+        // Keep any pending wire handoff. Only a reply became obsolete.
+        context->resume_carrier = false;
+        releaseCarrierHold(context);
+    }
+    if (app && ! context->draining)
+        checkPressure(context, line);
+    if (context->waiting_on_line == line &&
+        (gone || tunnelNotified(t, line, line == carrier ? up : ! up, kNotifyDelivery)))
+    {
+        context->waiting_on_line = NULL;
+        quicWake(context);
     }
 }
 

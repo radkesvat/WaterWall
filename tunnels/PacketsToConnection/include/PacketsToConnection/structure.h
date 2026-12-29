@@ -25,8 +25,8 @@ typedef struct ptc_fake_dns_entry_s ptc_fake_dns_entry_t;
 
 typedef struct sbuf_ack_s
 {
-    sbuf_t  *buf;
-    uint32_t written;
+    uint32_t submitted; // Copied into lwIP.
+    uint32_t written;   // Acknowledged by the peer.
     uint32_t total;
 } sbuf_ack_t;
 
@@ -108,30 +108,19 @@ enum
 
     /*
      * Upper bound on the TCP bytes one flow may retain while lwIP has not taken
-     * or acknowledged them. `Pause` is advisory between tunnels - a neighbour may
-     * already have a queued callback, may race the pause, or may simply be
-     * defective - so the queue needs a real admission limit rather than a
-     * cooperative one. The default covers lwIP's full send capacity because
+     * or acknowledged them. Input gating starts after the current payload.
+     * Reserve headroom for that payload and check every admission.
+     * The default covers the full send capacity because
      * this budget includes bytes copied into lwIP but not yet acknowledged.
      */
     kPtcDefaultMaxPendingBytes = TCP_SND_BUF,
     kPtcMinMaxPendingBytes     = 1024U,
     kPtcMaxMaxPendingBytes     = 67108864U,
 
-    /*
-     * The byte limit alone does not bound memory. Every retained payload owns a
-     * whole sbuf from its pool class whatever its length, so 262,144 one-byte
-     * callbacks satisfy a 256 KiB byte limit while retaining on the order of a
-     * gigabyte of pool storage plus one acknowledgement record each.
-     *
-     * Deliberately not a JSON setting: it bounds allocator overhead rather than
-     * expressing a deployment policy, and `max-pending-bytes` remains the tunable
-     * data limit. 1,024 entries is far above what a working flow queues.
-     */
+    // Each admitted TCP delivery retains an ACK record, even when lwIP
+    // has copied every byte. Bound record storage for tiny writes.
     kPtcMaxPendingEntries = 1024U,
-
-    /* Initial slots for a TCP line's pause/acknowledgement queues. */
-    kPtcRetainQueueCapacity = 8
+    kPtcAckQueueCapacity  = 8
 };
 
 typedef struct interface_route_context_s interface_route_context_t;
@@ -236,41 +225,33 @@ typedef struct ptc_lstate_s
     };
 
     interface_route_context_t *route_ctx;
-    buffer_queue_t             pause_queue;
     sbuf_ack_queue_t           ack_queue;
     /* Owner-worker receive bytes awaiting one deferred Payload. The line owns
      * this buffer until the task detaches it; the scheduler owns only its line
      * reference. At most TCP_WND bytes may join the pending delivery. */
     sbuf_t *rx_delivery;
 
-    wtimer_t *udp_idle_timer;
-    /*
-     * Exact bytes this line still owns for acknowledgement or retry: the sum of
-     * `total` over every live `ack_queue` record. `pause_queue` alone is not that
-     * number - a fully written buffer waits only in `ack_queue`, and a partially
-     * written one has already been shifted, so its visible length shrank.
-     */
-    uint32_t           pending_bytes;
-    ww_lwip_bridge_credit_t feedback_credit;
+    tunnel_wake_t udp_idle_timer;
+    // Sum of the original totals of all unacknowledged writes. Only
+    // the newest ACK record can still have an uncopied suffix in WW.
+    uint32_t                pending_bytes;
+    ww_lwip_bridge_credit_t receive_credit;
     udp_ingress_t          *udp_ingress;
-    uint32_t           rx_uncredited;
-    uint32_t           read_paused_len;
-    ptc_udp_flow_key_t udp_flow_key;
-    ip_addr_t          udp_local_addr;
-    ip_addr_t          udp_peer_addr;
-    uint16_t           udp_local_port;
-    uint16_t           udp_peer_port;
-    line_t            *owned_prev;
-    line_t            *owned_next;
-    uint64_t           source_epoch;
-    uint8_t            kind;
-    bool                    write_paused;     // Local queue or ACK budget is blocked.
-    bool                    write_pause_sent; // The service still holds our Pause.
-    bool               read_paused;
-    bool               next_init_sent;
-    bool               write_poll_armed;
-    bool               write_retry_queued;
-    bool               owned_registered;
+    uint32_t                rx_uncredited;
+    ptc_udp_flow_key_t      udp_flow_key;
+    ip_addr_t               udp_local_addr;
+    ip_addr_t               peer_addr; // Original flow source for epoch checks, even after a hop rewrites the line.
+    uint16_t                udp_local_port;
+    uint16_t                udp_peer_port;
+    line_t                 *owned_prev;
+    line_t                 *owned_next;
+    uint64_t                source_epoch;
+    uint8_t                 kind;
+    bool                    write_paused; // An unsent suffix or the ACK budget holds the input gate.
+    bool                    next_init_sent;
+    bool                    write_poll_armed;
+    bool                    write_retry_queued;
+    bool                    owned_registered;
     /* Set inside the owner engine after required scheduled control is
      * refused. The existing owned-line registry is the allocation-free final
      * owner; the owner worker clears this flag while closing the line. */
@@ -294,7 +275,7 @@ typedef enum ptc_tcp_drain_adopt_result_e
 typedef struct my_custom_pbuf
 {
     struct pbuf_custom p;
-    sbuf_t            *sbuf; /* NULL after ownership transfers to TCP receive staging. */
+    sbuf_t            *sbuf;              /* NULL after ownership transfers to TCP receive staging. */
     size_t             allocation_charge; /* Retained input storage until custom pbuf release. */
     bool               recovery_allocation;
     buffer_pool_t     *origin_pool;
@@ -319,18 +300,16 @@ void ptcTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t 
 
 void ptcTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void ptcTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void ptcTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t ptcTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void ptcTunnelUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
 void ptcTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void ptcTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void ptcTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void ptcTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void ptcTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void ptcTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void ptcTunnelDownstreamResume(tunnel_t *t, line_t *l);
+input_result_t ptcTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
-/* Initializes state and retains one line reference until LinestateDestroy. */
+/* Register the creator's line for owner drain until its cleanup runs. */
 void ptcLinestateInitialize(ptc_lstate_t *ls, tunnel_t *t, line_t *l, ptc_line_kind_t kind, void *pcb);
 void ptcLinestateDestroy(ptc_lstate_t *ls);
 
@@ -374,7 +353,6 @@ void ptcDetachTcpPcbLocked(ptc_lstate_t *ls);
 /* All receive-credit helpers require the current owner engine. */
 bool ptcReceiveCreditAccumulateLocked(ptc_lstate_t *ls, uint32_t amount);
 void ptcReceiveCreditRollbackLocked(ptc_lstate_t *ls, uint32_t amount);
-bool ptcPausedReadAccumulateLocked(ptc_lstate_t *ls, uint32_t amount);
 bool ptcReturnReceiveCreditLocked(ptc_lstate_t *ls, uint32_t amount);
 void ptcDetachUdpFlowLocked(ptc_lstate_t *ls);
 void ptcOwnedLineRegister(ptc_lstate_t *ls);
@@ -383,14 +361,14 @@ void ptcDrainOwnedLinesOnCurrentWorker(tunnel_t *t, wid_t wid);
 void ptcCloseLineForStop(tunnel_t *t, line_t *l);
 void ptcCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 bool ptcArmUdpIdleOnOwnerThread(ptc_lstate_t *ls);
-void ptcCancelUdpIdleTimer(ptc_lstate_t *ls);
-bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls);
 void ptcOpenLineTask(tunnel_t *t, line_t *l);
-void ptcAwaitFeedback(ptc_lstate_t *ls);
+void ptcRetryRead(tunnel_t *t, line_t *l);
+void ptcProtocolProgress(tunnel_t *t, line_t *l);
 void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf);
 void ptcCloseLineTask(tunnel_t *t, line_t *l);
-void ptcResumeUpstreamTask(tunnel_t *t, line_t *l);
+void ptcReleaseDownstreamInput(tunnel_t *t, line_t *l);
 void ptcWriteRetryTask(tunnel_t *t, line_t *l);
+void ptcRetryWriter(void *userdata);
 bool ptcFakeDnsLoadSettings(ptc_tstate_t *ts, const cJSON *settings);
 void ptcFakeDnsDestroy(ptc_tstate_t *ts);
 /* True when fake DNS is enabled and this is the address it answers on. */
@@ -432,32 +410,12 @@ void ptcUdpAccept(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_addr
 // Receive callback: called when new data is received.
 void ptcUdpReceived(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_addr_t *addr, u16_t port);
 
-ptc_flush_result_t ptcFlushWriteQueue(ptc_lstate_t *lstate);
-void               ptcPauseQueuePushBack(ptc_lstate_t *lstate, sbuf_t *buf);
-void               ptcPauseQueuePushFront(ptc_lstate_t *lstate, sbuf_t *buf);
+ptc_flush_result_t ptcFlushWriteInput(ptc_lstate_t *lstate);
 
-/*
- * The only two places an acknowledgement record may enter or leave a line, so
- * `pending_bytes` stays exact without every caller remembering to adjust it.
- * Both require the current owner engine, like the queues they maintain.
- */
-void ptcAckQueuePushBack(ptc_lstate_t *lstate, sbuf_t *buf, uint32_t total);
+/* Update the ACK budget in the owner engine. Each record lasts until
+ * its entire delivery has been acknowledged or the flow retires. */
+void ptcAckQueuePushBack(ptc_lstate_t *lstate, uint32_t total);
 void ptcAckQueuePopFront(ptc_lstate_t *lstate);
-
-/*
- * Reserves the one acknowledgement slot and the one pause slot a payload can
- * need after the caller enforces the bounded entry count. The caller retains
- * buffer ownership until insertion; heap growth follows the fatal policy.
- */
-void ptcReserveWriteSlots(ptc_lstate_t *lstate);
-
-/*
- * Unwritten payloads occupy a contiguous suffix of `ack_queue` in `pause_queue`
- * order, so the record owning a paused buffer is found by index rather than by
- * searching. Both require the current owner engine.
- */
-size_t      ptcFrontPauseAckIndexOf(const ptc_lstate_t *lstate);
-sbuf_ack_t *ptcPauseAckRecordAt(ptc_lstate_t *lstate, size_t index);
 
 /* True when this line already retains the node's maximum payload count. */
 bool ptcPendingEntriesExhausted(const ptc_tstate_t *tstate, const ptc_lstate_t *lstate);

@@ -12,19 +12,23 @@ targets and platform guards.
   reservations sees one rejected Init still waiting for its Finish.
   Healthy connects can fill all four places before any remote Est.
   Each worker quiesces its local idle
-  table and drains its pairs before destroying the table. Pause during
-  transport Init postpones the handshake until Resume.
-  Nonempty input before the handshake closes the link. A Pause after handshake
-  handoff waits for destination Init, and a newer Resume cancels it. Activation
+  table and drains its pairs before destroying the table. A transport hold
+  during Init postpones the handshake until the consumer is ready.
+  Nonempty input before the handshake closes the link. The destination
+  inherits the transport’s current hold when it opens. Activation
   can precede Est. Late and repeated Est must leave active accounting
   unchanged.
 
   The same client fixture feeds split, invalid and incomplete prefixes,
-  including pipe-backed padding with an untouched application tail. The initial
-  body and later input share 2 MiB of logical bytes and 8 MiB of queue charge.
+  including pipe-backed padding with an untouched application tail.
+  `testFragmentedActivation` checks that WW retains only a partial length
+  across empty inputs. `testActivationEOF` closes the transport at each byte
+  before the end of a seven-byte activation. Each truncation must fail the
+  line before the local destination opens. The initial body and later input
+  share 2 MiB of logical bytes and 8 MiB of queue charge.
   During activation, ReverseClient also counts all later nonempty buffers it
   receives, up to 2 MiB and 1,024 deliveries across replay turns. Check FIFO
-  and cleanup on nested Payload or Finish, repeated Pause and Resume, and
+  and cleanup on nested Payload or Finish, repeated holds and releases, and
   refusal of oversized initial input.
 - [`waterwall.reverseserver_matching_unit`](reverseserver_matching_test.c)
   uses three workers and the real PipeTunnel. Two silent users on worker 2 must
@@ -40,10 +44,11 @@ targets and platform guards.
   observed lines are checked out. An acquire load of each reference count
   must show only the observer before worker 0 checks logical death.
 - [`waterwall.reverseserver_splice_unit`](reverseserver_splice_test.c)
-  covers handshake fragmentation and rejection, selection of the oldest user
+  covers handshake fragmentation, rejection and EOF after a compared
+  fragment has left the cursor, selection of the oldest user
   and newest spare, silent users, strict validation of activation sizes and
-  reentrant callbacks. The activation prefix alone crosses Pause. Retained
-  application bytes wait for Resume and keep FIFO order through close. Waiting
+  reentrant callbacks. The activation prefix alone crosses an advisory hold. Retained
+  application bytes wait for a writable consumer and keep FIFO order through close. Waiting
   and startup input use ordinary storage, while paired forwarding preserves
   buffer identity. Cases exercise both the per-half byte and queue-charge
   limits. Empty application input consumes no queue entries.
@@ -70,7 +75,7 @@ run both socket fixtures with one and two workers, each with splice on and
 off. Use the namespace harness and loopback.
 
 - [`waterwall.reverseserver_workers_{1,2}_splice_{true,false}`](../../../reverseserver_splice_integration.py)
-  checks both arrival orders, waiting peers that disconnect during Pause and a
+  checks both arrival orders, waiting peers that disconnect while paused and a
   FIN behind unread user data. The user bytes must follow activation and
   precede EOF. Consecutive accepts with two workers exercise migration. The
   fixture checks bidirectional bytes, pipe-to-socket transfers when enabled, no

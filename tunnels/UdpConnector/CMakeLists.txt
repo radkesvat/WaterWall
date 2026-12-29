@@ -6,14 +6,10 @@ add_library(UdpConnector STATIC
                     instance/node.c
                     instance/stop.c
                     instance/chain.c
-                    common/helpers.c
                     common/line_state.c
-                    common/socket_pool.c
+                    common/socket.c
                     upstream/init.c
                     upstream/payload.c
-                    upstream/pause.c
-                    upstream/resume.c
-  
 )
 
 target_include_directories(UdpConnector PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

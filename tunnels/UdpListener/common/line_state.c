@@ -35,7 +35,6 @@ void udplistenerLinestateInitialize(udplistener_lstate_t *ls, line_t *l, tunnel_
                                   .bound_local_port = real_localport,
                                   .idle_handle      = NULL,
                                   .listener_fd      = uio->listener_fd,
-                                  .read_paused      = false,
                                   .peer_addr        = *peer_addr,
                                   .local_addr       = *local_addr,
                                   .reply_source     = *reply_source,
@@ -60,7 +59,7 @@ void udplistenerLinestateDestroy(tunnel_t *t, line_t *l, line_cleanup_reason_t r
 {
     discard               reason;
     udplistener_lstate_t *ls = lineGetState(l, t);
-    udpIngressDrop(&ls->ingress, l);
+    udpIngressDrop(&ls->ingress, l, t);
     if (ls->source_kind == kUdpListenerSourceDynamic)
         udplistenerDetachDynamicLine(ls);
     if (ls->idle_handle != NULL)

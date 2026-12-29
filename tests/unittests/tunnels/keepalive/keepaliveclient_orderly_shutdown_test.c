@@ -90,8 +90,9 @@ static void nextFinish(tunnel_t *t, line_t *l)
     ++state->finish_count;
 }
 
-static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t nextPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t       *buf   = inputTake(input);
     next_state_t *state = tunnelGetState(t);
     twfRequire(lineIsOnCurrentWorker(l), "idle callback sent a ping on another worker's line");
     twfRequire(wloopCurrentThreadInNormalCallback(getWorkerLoop(lineGetWID(l))) && lineTunnelIsAttached(l, t->prev),
@@ -112,6 +113,7 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         twfRequire(lineTunnelIsAttached(closing, t->prev) && lineRunnableEventCount(closing) != 0,
                    "peer Finish interrupted the idle sweep");
     }
+    return kInputReady;
 }
 
 static void setupWorkers(void)

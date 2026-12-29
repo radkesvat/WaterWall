@@ -182,15 +182,15 @@ CALLER_STOPS = [
 RECYCLE_BEFORE_VERDICT = [
     ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownstreamPayloadStateless", ("buf",)),
     ("tunnels/TesterClient/downstream/payload.c", "testerclientTunnelDownstreamPayloadAfterAffinity",
-     ("buf", "chunk_buffer")),
+     ("buf", "buf")),
     ("tunnels/TesterServer/common/helpers.c", "testerserverHandlePacketRequestPayload", ("buf",)),
     ("tunnels/TesterServer/common/helpers.c", "testerserverHandlePacketStatelessRequestPayload", ("buf",)),
-    ("tunnels/TesterServer/upstream/payload.c", "testerserverTunnelUpstreamPayloadAfterAffinity", ("chunk_buffer",)),
+    ("tunnels/TesterServer/upstream/payload.c", "testerserverTunnelUpstreamPayloadAfterAffinity", ("buf",)),
 ]
 
 _CHUNK_FAILURE = re.compile(
-    r"\bif\s*\(\s*!\s*(testerclient|testerserver)Verify(?:StatelessPacket)?Chunk\s*\("
-    r"\s*t\s*,\s*l\s*,\s*(\w+)\s*,[^;{}]*\)\s*\)\s*\{([^{}]*)\}"
+    r"\bif\s*\(\s*!\s*(testerclient|testerserver)Verify(?:(?:StatelessPacket)?Chunk|StreamInput)\s*\("
+    r"\s*t\s*,\s*l\s*,\s*(\w+)\s*(?:,[^;{}]*)?\)\s*\)\s*\{([^{}]*)\}"
 )
 
 
@@ -216,9 +216,7 @@ MAIN_THREAD_STARTUP = [
      "save, measurement and session expiry timer creation on the main thread"),
     ("tunnels/SpeedTestClient/instance/start.c", "speedtestclientTunnelOnStart", 1,
      "startup message allocation"),
-    ("tunnels/TesterClient/instance/prepair.c", "testerclientTunnelOnPrepair", 2,
-     "prepare-time validation"),
-    ("tunnels/TesterServer/instance/prepair.c", "testerserverTunnelOnPrepair", 1,
+    ("tunnels/TesterClient/instance/prepare.c", "testerclientTunnelOnPrepare", 2,
      "prepare-time validation"),
     ("ww/managers/socket_manager.c", "listenTcpSinglePort", 1,
      "main-thread listener publication"),

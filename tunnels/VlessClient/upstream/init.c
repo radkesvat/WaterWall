@@ -12,12 +12,13 @@ void vlessclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
     ls->tunnel = t;
 
     /* With local DNS, the prepare hook already applied the target before resolution. */
-    if (! ts->resolve_domains && UNLIKELY(! vlessclientApplyTargetContext(t, l)))
+    if (! ts->dns_policy.resolve && UNLIKELY(! vlessclientApplyTargetContext(t, l)))
     {
         tunnelCloseFrom(t, l);
         return;
     }
     assert(target->proto_tcp != target->proto_udp);
+    lineResolveInputTransport(t, l, addresscontextGetTransportOffer(target));
 
     ls->kind = target->proto_udp ? kVlessClientLineKindUdpApplication : kVlessClientLineKindDirect;
 

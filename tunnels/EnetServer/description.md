@@ -174,10 +174,12 @@ up native compatibility.
 - When the next node pauses the upstream direction, `EnetServer` pauses the
   previous node, which stops datagram intake. That also stops acknowledgements:
   a pause longer than the liveness timeout can end the connection.
-- An immediately processed stream write can exceed 2 MiB and follows the
-  ordinary send limits. Input waiting for startup, a running callback or
-  an earlier receive batch shares a queue capped at 2 MiB of payload and
-  8 MiB of buffer allocation charge. Exceeding either queue limit closes the connection.
+- An immediately processed write follows the native send limits. The
+  session shares one queue for accepted writes and carrier datagrams
+  waiting for startup, a callback or an earlier receive batch. Exceeding
+  2 MiB of payload or 8 MiB of buffer allocation charge in that queue
+  closes the connection. Later writes waiting for WaterWall to deliver
+  them stay in the application line's own budget.
 - At `receive-buffer-limit` ENet stops admitting new queued messages. Refused
   reliable data is not acknowledged, so the peer can send it again later.
   To make room for loss recovery, the driver doubles the threshold for a datagram
@@ -212,8 +214,8 @@ up native compatibility.
   If the service remains open, ENet can defer `Finish` to deliver
   contiguous decoded bytes in order.
   Delivery beyond a gap is not guaranteed.
-- If the receiver pauses or blocks, delivery can continue after Resume or
-  Unblock until WaterWall's line close deadline. Bytes already handed to
+- If the receiver pauses or blocks, delivery can continue when the receiver
+  is ready again, until WaterWall's line close deadline. Bytes already handed to
   WaterWall stay ahead of `Finish`. Forced Abort and shutdown skip this
   final pass. If the session ends while it still holds decoded bytes
   owed to the service, WaterWall aborts the stream.
@@ -230,7 +232,7 @@ up native compatibility.
 | Datagrams arrive, but the next node never sees a stream | The stream is created only after ENet's connect exchange. Check that the answers reach the client, that the peer speaks ENet with the library defaults, and that no hop drops datagrams of `send-mtu` size. |
 | One transfer is slow on a long path, while the link has capacity | This is ENet's window of 64 KiB per round trip. Parallel streams each get their own window, and `ConnectionStripeServer` after this node joins several connections into one stream. |
 | Startup fails and names `send-mtu`, although the node does not set it | Core `misc.mtu` is below `604`. Set `send-mtu` in the node. |
-| Log line `the send limit refused a payload` | The next node kept sending after Pause. Check the nodes after `EnetServer`, or raise `send-buffer-limit`. |
+| Log line `the send limit refused a payload` | The next node kept sending while paused. Check the nodes after `EnetServer`, or raise `send-buffer-limit`. |
 | Log line `close delivery unconfirmed at the fixed deadline` | The peer did not acknowledge the last bytes within `close-drain-timeout-ms`. Check loss on the path, or raise the timeout for slow paths. |
 
 ## Implementation details

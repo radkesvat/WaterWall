@@ -7,7 +7,6 @@ void obfuscatorclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
         tunnelPrevDownstreamFinish(t, l);
         return;
     }
-    obfuscatorclient_lstate_t *ls = lineGetState(l, t);
-    if (bufferstreamGetLength(&ls->read_stream))
+    if (tunnelInputHasItem(t, l, false))
         tunnelFailLine(t, l);
 }

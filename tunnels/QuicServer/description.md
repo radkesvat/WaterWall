@@ -66,7 +66,7 @@ congestion controller locally.
 | `idle-timeout-ms` | `60000` | Integer 1–86,400,000. Both peers advertise a network idle limit. The server adds three seconds of grace to the smaller value. Keepalive traffic can keep an idle application connected, and the carrier can close sooner. |
 | `close-drain-timeout-ms` | `30000` | Integer 1–86,400,000. Local delivery timeout from application `Finish` submission or peer FIN, whichever comes first. A receive-only drain also counts from carrier `Finish` submission. The earliest deadline applies. |
 | `max-packet-size` | `1350` | Integer 1200–1452. Maximum emitted QUIC datagram. Input independently accepts up to 1,472 bytes. |
-| `max-buffered-bytes` | `8388608` | Integer 65,536–67,108,864. Per-line bound for each independent retained application/output backlog, including accepted unacknowledged plaintext. |
+| `max-buffered-bytes` | `8388608` | Integer 65,536–67,108,864. Per-connection bound for each independent retained application/output backlog, including accepted unacknowledged plaintext. |
 | `max-buffered-buffers` | `1024` | Integer 1–65,536. Per-backlog entry bound. Very small limits can close the connection during a handshake or a burst of packets. |
 | `receive-window-bytes` | `4194304` | Integer 16,384–16,777,216 up to `max-buffered-bytes`. Fixed receive window for both stream and connection. |
 | `verbose` | `false` | Boolean extra diagnostics; does not log plaintext, private keys or session secrets. |
@@ -146,18 +146,18 @@ impersonation or classifier claim and does not change `HttpClient`/`HttpServer`.
 The client relays each carrier `Est` downstream to its application. The
 server relays each service `Est` downstream to its carrier. The handshake
 and stream opening proceed independently of these notifications.
-Before readiness, client application data waits in FIFO order under hard
-budgets. Carrier Pause and Resume propagate to the application, including
-repeats, while the local send hold is clear. A carrier Resume cannot
-clear that local hold. QUIC loss alarms, ACK processing and ordered ready
-output continue through advisory Pause.
+Before readiness, QUIC retains accepted writes in its connection budget.
+They can outlive the application line. Later writes waiting at the
+WaterWall input gate use the line's own budget. Carrier pressure and the local send queue can each pause the
+application producer. It can resume once both conditions clear. QUIC
+loss alarms, ACK processing and ordered output already ready to send
+continue while the producer is paused.
 QUIC blocks application input and pauses the producer when any
 retained byte count, entry count or allocation charge exceeds three quarters
 of its limit. It resumes only when all three fall below one half; equality
 preserves the hold. The allocation limit is twice the byte budget. ACK-only
 input can release accepted send storage and clear this pressure.
-WaterWall replays queued writes when the local hold clears. A carrier
-Pause keeps the producer paused independently.
+WaterWall replays queued writes when the local hold clears.
 
 Configured byte and entry limits apply independently to the documented
 backlogs. WaterWall-owned retained allocation charge is also bounded to twice
@@ -165,14 +165,14 @@ the associated byte budget. Accepted send chunks remain charged while
 unacknowledged; a later ACK cannot bypass an earlier outstanding ledger entry.
 These limits do not claim a hard cap on every QUICHE heap allocation.
 
-An adjacent UDP adapter may stop reads during an external Pause, including
+An adjacent UDP adapter may stop reads while the application reader is paused, including
 ACK ingress. A finite pause can recover; a sufficiently long pause may expire
 QUIC deadlines. Both nodes block splice and do not implement connection pooling,
 migration across carrier lines, NAT-rebinding reassociation, resumption or 0-RTT.
 
 While the application path is open, QUIC waits for WaterWall to hand off
-earlier decoded bytes before processing the peer's stream FIN. A temporary
-Pause preserves that order.
+earlier decoded bytes before processing the peer's stream FIN. This order
+also holds when the application pauses temporarily.
 
 If the application's TCP adapter sees EOF on a read, replies that WaterWall
 already queued there can still drain in order. Once the path to the

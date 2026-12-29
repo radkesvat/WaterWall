@@ -322,7 +322,7 @@ void workerPerformTeardown(worker_t *worker)
     assert(currentThreadOwnsWorker(worker->wid));
     assert(workerGetLifecycle(worker) >= kWorkerLifecycleTeardownRequested);
 
-    if (atomicExchangeExplicit(&worker->resources_destroyed, true, memory_order_relaxed))
+    if (atomicExchangeExplicit(&worker->teardown_started, true, memory_order_relaxed))
     {
         return;
     }
@@ -343,7 +343,7 @@ void workerDestroyUnstartedResources(worker_t *worker)
     assert(! worker->thread_valid);
     assert(workerGetLifecycle(worker) == kWorkerLifecycleInitialized);
 
-    if (atomicExchangeExplicit(&worker->resources_destroyed, true, memory_order_relaxed))
+    if (atomicExchangeExplicit(&worker->teardown_started, true, memory_order_relaxed))
     {
         return;
     }
@@ -360,6 +360,7 @@ void workerDestroyUnstartedResources(worker_t *worker)
 
 bool workerJoin(worker_t *worker)
 {
+    assert(workerGetLifecycle(worker) >= kWorkerLifecycleExited);
     if (worker->thread_valid)
     {
         if (! safeThreadJoin(worker->thread))
@@ -376,7 +377,8 @@ bool workerExitJoin(worker_t *worker)
 {
     discard workerRequestQuiesce(worker);
     if (! workerWaitForPhase(worker, kWorkerLifecycleQuiesced, 30000) || ! workerRequestDrain(worker) ||
-        ! workerWaitForPhase(worker, kWorkerLifecycleDrained, 30000) || ! workerRequestTeardown(worker))
+        ! workerWaitForPhase(worker, kWorkerLifecycleDrained, 30000) || ! workerRequestTeardown(worker) ||
+        ! workerWaitForPhase(worker, kWorkerLifecycleExited, 30000))
     {
         return false;
     }
@@ -449,7 +451,7 @@ bool workerInit(worker_t *worker, wid_t wid)
     condmutexInit(&worker->control_condition_mutex);
     condvarInit(&worker->control_condition);
     atomicStoreRelaxed(&worker->lifecycle, (w_atomic_int_value_t) kWorkerLifecycleInitialized);
-    atomicStoreRelaxed(&worker->resources_destroyed, false);
+    atomicStoreRelaxed(&worker->teardown_started, false);
     atomicStoreRelaxed(&worker->message_admission_open, false);
 
     workerMessagesInit(worker);

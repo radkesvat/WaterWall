@@ -71,7 +71,7 @@ foreach(node IN ITEMS HttpClient HttpServer)
     endif()
     waterwall_line_failure_test_use_tunnel(${lower}_receive_streaming_test ${node})
     target_link_options(${lower}_receive_streaming_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-      "-Wl,--wrap=sbufAppendMerge" "-Wl,--wrap=sbufCreateWithPadding" "-Wl,--wrap=getHRTimeUs"
+      "-Wl,--wrap=sbufCreateWithPadding" "-Wl,--wrap=getHRTimeUs"
       "-Wl,--wrap=bufferpoolGetLargeBufferSize" "-Wl,--wrap=${http_finish}")
     target_link_libraries(${lower}_receive_streaming_test PRIVATE ww)
     if(LINUX AND TARGET TlsClient AND TARGET TlsServer AND TARGET TcpAdapterCommon)
@@ -173,6 +173,7 @@ if(TARGET HttpServer)
     ${WATERWALL_LINE_FAILURE_WRAPS}
     "-Wl,--wrap=bufferpoolGetLargeBufferSize"
     "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=wtimerAdd"
+    "-Wl,--wrap=nghttp2_session_callbacks_set_on_begin_headers_callback"
     "-Wl,--wrap=nghttp2_session_callbacks_set_on_header_callback"
     "-Wl,--wrap=nghttp2_session_callbacks_set_on_data_chunk_recv_callback"
     "-Wl,--wrap=nghttp2_session_callbacks_set_on_frame_recv_callback"
@@ -191,7 +192,7 @@ if(TARGET HttpServer)
   waterwall_line_failure_test_use_tunnel(httpserver_split_callback_boundary_test HttpServer)
   target_link_options(httpserver_split_callback_boundary_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
     "-Wl,--wrap=getHRTimeUs"
-    "-Wl,--wrap=pipeTo" "-Wl,--wrap=pipeReplayUpstreamPayload" "-Wl,--wrap=sbufAppendMerge" "-Wl,--wrap=sbufCreateWithPadding")
+    "-Wl,--wrap=pipeTo" "-Wl,--wrap=pipeReplayUpstreamPayload" "-Wl,--wrap=sbufCreateWithPadding")
   target_link_libraries(httpserver_split_callback_boundary_test PRIVATE ww ww_test_support)
   add_waterwall_unit_test(
     waterwall.httpserver_split_callback_boundary_unit

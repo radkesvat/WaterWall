@@ -12,38 +12,21 @@ static local_idle_table_t *tryEnsureWorkerIdleTable(tcplistener_tstate_t *ts, wl
     return table;
 }
 
-void tcplistenerOnInboundConnected(wevent_t *ev)
+typedef struct
 {
-    wloop_t                *loop = weventGetLoop(ev);
-    socket_accept_result_t *data = (socket_accept_result_t *) weventGetUserdata(ev);
+    socket_accept_result_t *accepted;
+    line_t                 *line;
+    local_idle_table_t     *table;
+} accepted_socket_t;
+
+static void startConnection(void *context)
+{
+    const accepted_socket_t *connection = context;
+    socket_accept_result_t  *data       = connection->accepted;
     wio_t                  *io   = data->io;
-    const wid_t             wid  = getLoopWorkerWID(loop);
     tunnel_t               *t    = data->tunnel;
     tcplistener_tstate_t   *ts   = tunnelGetState(t);
-
-    assert(wid == data->wid);
-    if (UNLIKELY(atomicLoadRelaxed(&ts->stopping)))
-    {
-        LOGD("TcpListener: rejecting accepted FD:%x because tunnel is stopping", wioGetFD(io));
-        goto refuse_socket;
-    }
-
-    wioAttach(loop, io);
-
-    if (tunnelGetChain(t)->supports_splice)
-    {
-        if (UNLIKELY(wioEnableSplice(io) != 0))
-        {
-            LOGE("TcpListener: failed to enable splice for FD:%x (errno:%d)", wioGetFD(io), errno);
-            goto refuse_socket;
-        }
-    }
-
-    local_idle_table_t *table = tryEnsureWorkerIdleTable(ts, loop, wid);
-    if (UNLIKELY(table == NULL || wloopIsQuiescing(loop)))
-        goto refuse_socket;
-
-    line_t               *l  = lineCreateForTunnel(t, wid);
+    line_t                  *l          = connection->line;
     tcplistener_lstate_t *ls = lineGetState(l, t);
 
     const sockaddr_u *peer_addr = (const sockaddr_u *) wioGetPeerAddr(io);
@@ -70,7 +53,7 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
              SOCKADDR_STR(wioGetPeerAddr(io), peeraddrstr));
     }
 
-    if (! tcpAdapterAttach(t, l, io, table, false, ts->initial_idle_timeout_ms, ts->active_idle_timeout_ms))
+    if (! tcpAdapterAttach(t, l, io, connection->table, false, ts->initial_idle_timeout_ms, ts->active_idle_timeout_ms))
     {
         LOGE("TcpListener: failed to register idle item for io id:%u FD:%x", wioGetID(io), wioGetFD(io));
         wioClose(io);
@@ -81,20 +64,48 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
     wioSetCallBackRead(io, tcpAdapterOnRead);
     socketacceptresultDestroy(data);
 
-    // Init always precedes the first Payload, including on a fresh companion.
-    // Apply synchronous mode and pressure changes before the first receive.
-    ls->starting = true;
-    if (! lineCallWithRef(l, tunnelNextUpstreamInit, t) || ! lineCanStartWork(l, t) || ls->io != io)
-        return;
-    ls->starting = false;
+    // A rejection can seal the edge now. Reverse Finish and Abort cleanup
+    // wait for the accept callback to return.
+    tunnelNextUpstreamInit(t, l);
     if (! tunnelCanSend(t, l, true))
         return;
-    tcpAdapterApplyReadPreference(ls);
-    if (! ls->read_paused)
-        discard wioRead(io);
-    else if (l->watch_eof_while_paused)
-        discard wioPauseTcpReadWatchingEOF(io);
-    return;
+    assert(ls->io == io);
+    const bool started = tcpAdapterStartRead(ls);
+    discard    started; // Registration failure has already retired the socket.
+}
+
+void tcplistenerOnInboundConnected(wevent_t *ev)
+{
+    wloop_t                *loop = weventGetLoop(ev);
+    socket_accept_result_t *data = weventGetUserdata(ev);
+    wio_t                  *io   = data->io;
+    const wid_t             wid  = getLoopWorkerWID(loop);
+    tunnel_t               *t    = data->tunnel;
+    tcplistener_tstate_t   *ts   = tunnelGetState(t);
+
+    assert(wid == data->wid && wloopCurrentThreadInNormalCallback(loop));
+    if (UNLIKELY(atomicLoadRelaxed(&ts->stopping)))
+    {
+        LOGD("TcpListener: rejecting accepted FD:%x because tunnel is stopping", wioGetFD(io));
+        goto refuse_socket;
+    }
+
+    wioAttach(loop, io);
+    if (tunnelGetChain(t)->supports_splice && UNLIKELY(wioEnableSplice(io) != 0))
+    {
+        LOGE("TcpListener: failed to enable splice for FD:%x (errno:%d)", wioGetFD(io), errno);
+        goto refuse_socket;
+    }
+
+    local_idle_table_t *table = tryEnsureWorkerIdleTable(ts, loop, wid);
+    if (UNLIKELY(table == NULL))
+        goto refuse_socket;
+
+    line_t           *line       = lineCreateForTunnel(t, wid);
+    accepted_socket_t connection = {.accepted = data, .line = line, .table = table};
+    if (tunnelRunRoot(t, line, startConnection, &connection))
+        return;
+    tunnelFailLine(t, line);
 
 refuse_socket:
     wioClose(io);

@@ -511,32 +511,23 @@ static bool parseHttp1ResponseHeaders(const char *headers, const char *expected_
 
 bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
-    while (! ls->h1_headers_parsed)
+    if (! ls->h1_headers_parsed)
     {
-        size_t     header_end = 0;
-        const bool complete   = bufferstreamFindDoubleCRLF(&ls->in_stream, &header_end);
-        if ((complete ? header_end : bufferstreamGetLength(&ls->in_stream)) > kHttp1MaxHeaderBytes)
+        size_t          header_end;
+        char           *header_text;
+        stream_input_t *wire = inputStream(tunnelInput(t, l, false));
+        if (! http1PeekHeader(wire, &header_text, &header_end))
         {
-            LOGE("HttpClient: response header exceeded maximum size");
+            LOGE("HttpClient: invalid or oversized HTTP/1.1 response header");
             return false;
         }
-
-        if (! complete)
-        {
+        if (! header_text)
             return true;
-        }
-
-        sbuf_t *header_buf = bufferstreamReadExact(&ls->in_stream, header_end);
-
-        char *header_text = memoryAllocate(header_end + 1);
-        memoryCopy(header_text, sbufGetRawPtr(header_buf), header_end);
-        header_text[header_end] = '\0';
+        streamConsume(wire, header_end);
 
         const httpclient_tstate_t    *ts = tunnelGetState(t);
         httpclient_h1_response_info_t info;
         bool parsed_ok = parseHttp1ResponseHeaders(header_text, ts->websocket_subprotocol, &info);
-
-        lineReuseBuffer(l, header_buf);
 
         if (! parsed_ok)
         {
@@ -548,7 +539,7 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
         if (info.status_code >= 100 && info.status_code < 200 && info.status_code != 101)
         {
             memoryFree(header_text);
-            continue;
+            return true; // Count each interim response against the receive turn.
         }
 
         if (ts->websocket_enabled)
@@ -650,9 +641,6 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
                 /* The response parser owns the coalesced tail. Uploads
                  * submitted during its delivery wait for the raw handoff. */
                 assert(ls->line_role == kHttpClientLineDirect && ls->split_role == kHttpClientSplitRoleNone);
-                while (! bufferstreamIsEmpty(&ls->in_stream))
-                    if (! httpclientForwardDownstreamPayload(t, l, ls, bufferstreamTakeChunk(&ls->in_stream)))
-                        return false;
                 return true;
             }
 
@@ -671,16 +659,9 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
 
                 memoryFree(header_text);
 
-                while (! bufferstreamIsEmpty(&ls->in_stream))
-                {
-                    sbuf_t *leftover = bufferstreamTakeChunk(&ls->in_stream);
-                    if (! httpclientTransportFeedHttp2Input(t, l, ls, leftover))
-                    {
-                        return false;
-                    }
-                }
-
-                return httpclientTransportFlushPendingUp(t, l, ls) != kHttpClientUploadFailed;
+                /* Drain any coalesced HTTP/2 input before opening uploads. */
+                ls->opening_receive_pending = true;
+                return true;
             }
 
             memoryFree(header_text);
@@ -765,25 +746,22 @@ bool httpclientTransportHandleHttp1ResponseHeaderPhase(tunnel_t *t, line_t *l, h
 
 bool httpclientTransportDrainHttp1ChunkedBody(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
-    while (true)
+    sbuf_t *body = NULL;
+    switch (httpChunkDecoderStep(&ls->chunk_decoder, inputStream(tunnelInput(t, l, false)), &body))
     {
-        sbuf_t *body = NULL;
-        switch (httpChunkDecoderStep(&ls->chunk_decoder, &ls->in_stream, &body))
-        {
-        case kHttpChunkNeedMore:
-            return true;
-        case kHttpChunkError:
-            LOGW("HttpClient: invalid or oversized chunk framing");
-            return false;
-        case kHttpChunkDone:
-            ls->response_complete = true;
-            return true;
-        case kHttpChunkData:
-            if (! httpclientForwardDownstreamPayload(t, l, ls, body))
-                return false;
-            break;
-        }
+    case kHttpChunkNeedMore:
+        return true;
+    case kHttpChunkDone:
+        ls->response_complete = true;
+        return true;
+    case kHttpChunkData:
+        return httpclientForwardDownstreamPayload(t, l, ls, body);
+    case kHttpChunkError:
+        LOGW("HttpClient: invalid or oversized chunk framing");
+        return false;
     }
+    assert(false);
+    return false;
 }
 
 bool httpclientTransportDrainHttp1Body(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
@@ -798,44 +776,19 @@ bool httpclientTransportDrainHttp1Body(tunnel_t *t, line_t *l, httpclient_lstate
         return httpclientTransportDrainHttp1ChunkedBody(t, l, ls);
     }
 
-    if (ls->h1_body_mode == kHttpClientH1BodyUntilClose)
-    {
-        while (! bufferstreamIsEmpty(&ls->in_stream))
-        {
-            sbuf_t *buf = bufferstreamTakeChunk(&ls->in_stream);
-            if (! httpclientForwardDownstreamPayload(t, l, ls, buf))
-            {
-                return false;
-            }
-        }
+    stream_input_t *wire = inputStream(tunnelInput(t, l, false));
+    size_t          n    = min(streamAvailable(wire), (size_t) kHttpReceiveSliceBytes);
+    if (ls->h1_body_mode == kHttpClientH1BodyContentLen)
+        n = (size_t) min((uint64_t) n, (uint64_t) ls->h1_body_remaining);
+    if (! n)
         return true;
-    }
-
-    while (ls->h1_body_remaining > 0)
+    sbuf_t *buf = streamTakeBytes(wire, n);
+    if (! buf)
+        return false;
+    if (ls->h1_body_mode == kHttpClientH1BodyContentLen)
     {
-        size_t available = bufferstreamGetLength(&ls->in_stream);
-        if (available == 0)
-        {
-            return true;
-        }
-
-        uint64_t to_read64 = min((uint64_t) available, (uint64_t) ls->h1_body_remaining);
-        size_t   to_read   = (size_t) to_read64;
-        sbuf_t  *buf       = bufferstreamReadExact(&ls->in_stream, to_read);
-
-        ls->h1_body_remaining -= (int64_t) to_read;
-
-        if (! httpclientForwardDownstreamPayload(t, l, ls, buf))
-        {
-            return false;
-        }
+        ls->h1_body_remaining -= (int64_t) n;
+        ls->response_complete = ls->h1_body_remaining == 0;
     }
-
-    if (ls->h1_body_remaining == 0 && ! ls->prev_finished)
-    {
-        ls->response_complete = true;
-        return true;
-    }
-
-    return true;
+    return httpclientForwardDownstreamPayload(t, l, ls, buf);
 }

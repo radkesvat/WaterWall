@@ -1,12 +1,8 @@
 #include "transport.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
 #include "loggers/network_logger.h"
-
-enum
-{
-    kHttpClientNghttp2RecvChunkBytes = 16U * 1024U
-};
 
 static h2_data_result_t httpclientSubmitNextHttp2Data(httpclient_lstate_t *ls);
 
@@ -41,7 +37,7 @@ static bool sendNghttp2OutboundFrames(httpclient_lstate_t *ls)
     unsigned frames  = 0;
     while (true)
     {
-        if (! httpclientCloseDrainAllowed(ls) || ! h2OutputCheck(&ls->h2_output, ls->next_paused, written, frames))
+        if (! httpclientCloseDrainAllowed(ls) || ! h2OutputCheck(&ls->h2_output, written, frames))
             return false;
         if (ls->h2_output.waiting)
             return true;
@@ -95,7 +91,7 @@ bool httpclientRefreshSource(httpclient_lstate_t *ls)
 {
     httpclientUpdateRead(ls);
     line_t *source = httpclientDownstreamTargetLine(ls, ls->line);
-    return h2OutputUpdateSource(&ls->h2_output, &ls->h2_data, source, ls->next_paused);
+    return h2OutputUpdateSource(&ls->h2_output, &ls->h2_data, source);
 }
 
 static bool sendNghttp2Outbound(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
@@ -105,16 +101,15 @@ static bool sendNghttp2Outbound(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
     return sendNghttp2OutboundFrames(ls) && httpclientRefreshSource(ls);
 }
 
-void httpclientResumeHttp2(void *userdata)
+void httpclientResumeHttp2(httpclient_lstate_t *ls)
 {
-    httpclient_lstate_t *ls = userdata;
     tunnel_t            *t  = ls->tunnel;
     line_t              *l  = ls->line;
-    // The writer decision admits the wire. A linked upload still depends on the application.
+    // The writer turn admits the wire. A linked upload still depends on the application.
     if (ls->application_line && ! tunnelDispatchAdmitCallback(ls->application_line, t))
         return;
     ls->h2_output.waiting = false;
-    if (! sendNghttp2Outbound(t, l, ls))
+    if (! (tunnelOutputSealed(t, l, true) ? httpclientRefreshSource(ls) : sendNghttp2Outbound(t, l, ls)))
         httpclientTransportCloseBothDirections(t, l, ls);
     else
         httpclientProgressClose(t, l, ls);
@@ -260,35 +255,7 @@ static int httpclientOnDataChunkRecvCallback(nghttp2_session *session, uint8_t f
     if (ls->websocket_close_received || (ls->prev_finished && ! ts->websocket_enabled))
         return 0;
 
-    buffer_pool_t *pool      = lineGetBufferPool(ls->line);
-    uint32_t       max_chunk = bufferpoolGetLargeBufferSize(pool);
-    if (max_chunk == 0)
-    {
-        return NGHTTP2_ERR_CALLBACK_FAILURE;
-    }
-
-    uint32_t       rem = (uint32_t) len;
-    const uint8_t *ptr = data;
-    while (rem > 0)
-    {
-        uint32_t chunk = min(rem, max_chunk);
-        sbuf_t  *buf   = httpDataBuffer(pool, chunk);
-        sbufSetLength(buf, chunk);
-        sbufWriteLarge(buf, ptr, chunk);
-
-        if (ts->websocket_enabled)
-        {
-            bufferstreamPush(&ls->in_stream, buf);
-        }
-        else
-        {
-            contextqueuePush(&ls->events_down, contextCreatePayload(ls->line, buf));
-        }
-        ptr += chunk;
-        rem -= chunk;
-    }
-
-    return 0;
+    return httpReceiveHttp2Data(&ls->receive, ts->websocket_enabled, data, len);
 }
 
 static int httpclientOnFrameRecvCallback(nghttp2_session *session, const nghttp2_frame *frame, void *userdata)
@@ -609,15 +576,7 @@ bool httpclientTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpclient_ls
         return false;
     }
 
-    if (ls->h2_stream_id <= 0)
-    {
-        if (payload != NULL)
-        {
-            return httpclientQueuePendingUp(l, ls, payload);
-        }
-        return true;
-    }
-
+    assert(ls->h2_stream_id > 0);
     const size_t payload_len = (payload == NULL) ? 0 : sbufGetLength(payload);
 
     if (payload_len == 0 && payload != NULL && ! end_stream)
@@ -660,14 +619,11 @@ bool httpclientTransportSendHttp2DataFrame(tunnel_t *t, line_t *l, httpclient_ls
     return sendNghttp2Outbound(t, l, ls);
 }
 
-static bool drainDownEvents(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
+static bool drainResponseData(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
-    while (contextqueueLen(&ls->events_down) > 0)
+    sbuf_t *payload;
+    while ((payload = bufferqueuePopFront(&ls->receive.h2_chunks)) != NULL)
     {
-        context_t *ctx     = contextqueuePop(&ls->events_down);
-        sbuf_t    *payload = ctx->payload;
-        contextDropPayload(ctx);
-        contextDestroy(ctx);
         if (! httpclientForwardDownstreamPayload(t, l, ls, payload))
             return false;
     }
@@ -679,7 +635,7 @@ static bool httpclientTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpcl
     if (ls->h2_stream_failed)
     {
         if (ls->h2_completed_response_reset)
-            discard drainDownEvents(t, l, ls);
+            discard drainResponseData(t, l, ls);
         return false;
     }
     if (! httpclientTransportMaybeSubmitWebSocketHttp2Request(t, l, ls))
@@ -694,15 +650,9 @@ static bool httpclientTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpcl
 
     httpclient_tstate_t *ts = tunnelGetState(t);
     if (! ts->websocket_enabled)
-    {
-        if (! drainDownEvents(t, l, ls))
-        {
-            return false;
-        }
-    }
+        return drainResponseData(t, l, ls);
 
-    if (ts->websocket_enabled && ls->websocket_h2_request_submitted && ls->h2_headers_received &&
-        ! ls->websocket_active)
+    if (ls->websocket_h2_request_submitted && ls->h2_headers_received && ! ls->websocket_active)
     {
         LOGE("HttpClient: websocket HTTP/2 handshake failed status_seen=%s status=%d protocol_seen=%s "
              "protocol_bytes=%zu "
@@ -715,7 +665,7 @@ static bool httpclientTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpcl
         return false;
     }
 
-    if (ts->websocket_enabled && ls->websocket_active)
+    if (ls->websocket_active)
     {
         if (ts->verbose)
         {
@@ -732,48 +682,7 @@ static bool httpclientTransportDrainHttp2Received(tunnel_t *t, line_t *l, httpcl
     return true;
 }
 
-bool httpclientTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, sbuf_t *buf)
+bool httpclientTransportFeedHttp2Input(tunnel_t *t, line_t *l, httpclient_lstate_t *ls, stream_input_t *wire)
 {
-    buffer_pool_t *pool = lineGetBufferPool(l);
-    uint32_t       len  = sbufGetLength(buf);
-    const uint8_t *ptr  = sbufGetRawPtr(buf);
-
-    while (len > 0)
-    {
-        size_t        feed_len = min((size_t) len, (size_t) kHttpClientNghttp2RecvChunkBytes);
-        nghttp2_ssize ret      = nghttp2_session_mem_recv2(ls->session, ptr, feed_len);
-        if (ret < 0)
-        {
-            LOGE("HttpClient: nghttp2_session_mem_recv2 failed (%zd)", ret);
-            bufferpoolReuseBuffer(pool, buf);
-            return false;
-        }
-
-        if (ret == 0)
-        {
-            LOGE("HttpClient: nghttp2_session_mem_recv2 consumed 0 bytes");
-            bufferpoolReuseBuffer(pool, buf);
-            return false;
-        }
-
-        if ((size_t) ret > feed_len)
-        {
-            LOGE("HttpClient: nghttp2_session_mem_recv2 consumed beyond feed size (%zd > %zu)", ret, feed_len);
-            bufferpoolReuseBuffer(pool, buf);
-            return false;
-        }
-
-        ptr += (size_t) ret;
-        len -= (uint32_t) ret;
-        /* Drain decoded events outside nghttp2. Even after WebSocket Close,
-         * a later slice may contain WINDOW_UPDATE for the pending reply. */
-        if (! httpclientTransportDrainHttp2Received(t, l, ls))
-        {
-            bufferpoolReuseBuffer(pool, buf);
-            return false;
-        }
-    }
-
-    bufferpoolReuseBuffer(pool, buf);
-    return true;
+    return httpReceiveHttp2(&ls->receive, wire, ls->session) && httpclientTransportDrainHttp2Received(t, l, ls);
 }

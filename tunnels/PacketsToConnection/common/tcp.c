@@ -172,14 +172,14 @@ err_t lwipThreadPtcTcpAccptCallback(void *arg, struct tcp_pcb *newpcb, err_t err
     ptcLinestateInitialize(ls, t, l, kPtcLineKindTcp, newpcb);
 
     ls->route_ctx = route_ctx;
+    ls->peer_addr = newpcb->remote_ip;
 
     addresscontextSetIpPortProtocol(
         lineGetSourceAddressContext(l), &newpcb->remote_ip, newpcb->remote_port, IP_PROTO_TCP);
     ptc_tstate_t *scope_state = tunnelGetState(t);
-    ls->source_epoch =
-        scope_state->source_epoch != NULL
-            ? scope_state->source_epoch(scope_state->source_epoch_context, &lineGetSourceAddressContext(l)->ip_address)
-            : 0;
+    ls->source_epoch          = scope_state->source_epoch != NULL
+                                    ? scope_state->source_epoch(scope_state->source_epoch_context, &ls->peer_addr)
+                                    : 0;
     if (! ptcFakeDnsApplyMappedDestination(
             t, lineGetDestinationAddressContext(l), &newpcb->local_ip, newpcb->local_port, IP_PROTO_TCP))
     {

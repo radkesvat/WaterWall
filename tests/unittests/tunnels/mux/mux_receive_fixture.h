@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MuxCommon/mux_line.h"
+#include "fixtures/payload_gate.h"
 #include "mux_fixture.h"
 
 /* Configure exact synthetic limits on a newly built, still empty parent.
@@ -17,19 +18,19 @@ static void setReceiveLimits(mux_line_t *parent, mux_limits_t *limits, uint32_t 
                    "could not set the fixture's receive ceiling");
 }
 
-/* Directly inject a decoded delivery into the normal WW receive direction.
- * The destination supplies the gate. The parser cases use carrier frames. */
+/* Hold the decoded receiver and submit in one turn, so a failed
+ * enqueue cannot publish a transient Pause before the refusal. */
 static bool queueDecoded(mux_line_t *child, sbuf_t *buf)
 {
     tunnel_t *mux      = child->t;
     line_t   *line     = child->l;
     bool      upstream = ! muxToCarrierUpstream(child->parent);
-    if (upstream)
-        tunnelBlockUpstreamPayload(mux->next, line);
-    else
-        tunnelBlockDownstreamPayload(mux->prev, line);
+    wloopEnterOperation();
+    tunnelHoldInput(upstream ? mux->next : mux->prev, line, upstream);
     buf = muxPrepareQueuedPayload(lineGetBufferPool(line), buf);
-    return tunnelSubmitPayload(mux, line, upstream, buf, NULL, NULL) == kTunnelPayloadQueued;
+    const bool queued = tunnelSubmitPayload(mux, line, upstream, buf, NULL, NULL) == kTunnelPayloadQueued;
+    wloopLeaveOperation(getCurrentWorkerLoop());
+    return queued;
 }
 
 static size_t decodedCost(buffer_pool_t *pool, uint32_t length)
@@ -38,6 +39,16 @@ static size_t decodedCost(buffer_pool_t *pool, uint32_t length)
     buf         = sbufReserveSpace(buf, length);
     sbufSetLength(buf, length);
     buf               = muxPrepareQueuedPayload(pool, buf);
+    const size_t cost = sbufGetQueueCharge(buf) + tunnelQueuedEventSize();
+    bufferpoolReuseBuffer(pool, buf);
+    return cost;
+}
+
+/* A body split from a longer delivery uses WW's exact padded allocation.
+ * A whole unread suffix can still transfer the pool allocation above. */
+static inline size_t splitCost(buffer_pool_t *pool, uint32_t length)
+{
+    sbuf_t      *buf  = sbufCreateWithPadding(length, bufferpoolGetLargeBufferPadding(pool));
     const size_t cost = sbufGetQueueCharge(buf) + tunnelQueuedEventSize();
     bufferpoolReuseBuffer(pool, buf);
     return cost;
@@ -82,6 +93,7 @@ static void exerciseSkewedArrival(tunnel_t *mux, line_t *carrier, line_t *older,
                    muxChildQueueUsage(parent->parent_state).charge == 2 * charge,
                "the older child was not charged for two records");
     uint8_t control[kMuxFrameLength];
+    trace->capture_len      = 0;
     trace->capture          = control;
     trace->capture_capacity = sizeof(control);
     twfRequire(! queueDecoded(trigger, decodedInput(pool, kTrigger)), "one-byte overflow succeeded");
@@ -97,10 +109,7 @@ static void exerciseSkewedArrival(tunnel_t *mux, line_t *carrier, line_t *older,
                    lineQueuedCost(older, up).charge == 2 * charge &&
                    muxChildQueueUsage(parent->parent_state).charge == 2 * charge,
                "arrival overflow displaced a larger sibling or released an unrelated charge");
-    if (up)
-        tunnelUnblockUpstreamPayload(mux->next, older);
-    else
-        tunnelUnblockDownstreamPayload(mux->prev, older);
+    tunnelReleaseInput(up ? mux->next : mux->prev, older, up);
     twfRequire((up ? trace->next_payload_bytes : trace->prev_payload_bytes) == 2 * kEntry &&
                    ! muxChildQueueUsage(parent->parent_state).charge,
                "the surviving child could not drain both earlier records");

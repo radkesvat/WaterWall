@@ -1,20 +1,18 @@
 #include "structure.h"
 
-void realityserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t realityserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     realityserver_lstate_t *ls = lineGetState(l, t);
 
     if (ls->terminal_closing)
     {
-        lineReuseBuffer(l, buf);
-        return;
+        inputDrop(input);
+        return kInputReady;
     }
 
-    if (ls->mode == kRealityServerModeVisitor && bufferstreamGetLength(&ls->read_stream) == 0)
-    {
-        discard realityserverForwardToDestination(t, l, buf);
-        return;
-    }
-
-    realityserverProcessUpstream(t, l, buf);
+    if (ls->mode == kRealityServerModeVisitor)
+        discard realityserverFlushBufferedToDestination(t, l);
+    else
+        discard realityserverProcessUpstream(t, l, inputStream(input));
+    return kInputReady;
 }

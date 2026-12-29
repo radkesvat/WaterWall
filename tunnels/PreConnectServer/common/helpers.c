@@ -24,7 +24,6 @@ void preconnectserverOnWaitExpire(local_idle_item_t *item)
     tunnel_t                  *t  = ls->t;
     line_t                    *l  = ls->l;
     assert(ls->idle_handle == item);
-    assert(! ls->gate.opened);
 
     if (item->expiring)
     {

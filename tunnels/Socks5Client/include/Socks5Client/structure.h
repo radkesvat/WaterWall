@@ -2,6 +2,7 @@
 
 #include "DomainResolver/interface.h"
 #include "SocksAddress/address_codec.h"
+#include "tunnel_progress.h"
 #include "tunnel_startup.h"
 #include "wwapi.h"
 
@@ -33,14 +34,11 @@ typedef enum socks5client_line_kind_e
 typedef struct socks5client_tstate_s
 {
     dns_policy_t  dns_policy;
-    node_t        domain_resolver_node;
-    tunnel_t     *domain_resolver_tunnel;
-    struct cJSON *domain_resolver_settings;
+    node_t        domain_resolver;
 
     address_context_t       target_addr;
     char                   *username;
     char                   *password;
-    int                     domain_strategy;
     uint32_t                target_addr_source;
     uint32_t                target_port_source;
     socks5client_protocol_t protocol;
@@ -49,7 +47,6 @@ typedef struct socks5client_tstate_s
     uint8_t                 username_len;
     uint8_t                 password_len;
     bool                    verbose;
-    bool                    resolve_domains;
 } socks5client_tstate_t;
 
 typedef struct socks5client_lstate_s
@@ -60,24 +57,13 @@ typedef struct socks5client_lstate_s
     line_t           *control_line;
     line_t           *udp_line;
     address_context_t target_addr;
-    buffer_stream_t   in_stream;
-    union {
-        tunnel_startup_t startup; // Direct TCP only.
-        struct
-        {
-            // UDP uses configurable burst thresholds and two independent transports.
-            wloop_deferred_t       wake;
-            tunnel_feedback_wait_t relay_ready;
-            buffer_budget_t        pending_budget;
-            buffer_queue_t         pending_up;
-        };
-    };
+    // UDP uses configurable burst thresholds and two independent transports.
+    tunnel_wake_t            wake;
+    buffer_budget_t          pending_budget;
+    buffer_queue_t           pending_up;
     socks5client_phase_t     phase;
     socks5client_line_kind_t kind;
     bool                     control_est_forwarded : 1;
-    bool                     next_paused : 1; // Next-side consumer pressure; combined on the application line.
-    bool                     prev_paused : 1; // Save read pressure until command acceptance.
-    bool                     source_pause_sent : 1;
 } socks5client_lstate_t;
 
 enum
@@ -87,23 +73,18 @@ enum
     kSocks5ClientMaxPendingUpBytes   = 2U * 1024U * 1024U,
     kSocks5ClientMaxPendingCharge    = 8U * 1024U * 1024U,
     kSocks5ClientUdpStartupCharge    = 1024U * 1024U,
-    kSocks5ClientMaxHandshakeBytes   = 4096,
     kSocks5ClientUdpHeaderMaxLen     = 3 + kSocksAddressMaxEncoded
 };
 
 WW_EXPORT void         socks5clientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *socks5clientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t socks5clientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void socks5clientTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool socks5clientTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 void socks5clientTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void socks5clientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void socks5clientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void socks5clientTunnelUpstreamResume(tunnel_t *t, line_t *l);
+input_result_t socks5clientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
+void           socks5clientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 void socks5clientTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void socks5clientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void socks5clientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void socks5clientTunnelDownstreamResume(tunnel_t *t, line_t *l);
+input_result_t socks5clientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 bool socks5clientDomainResolverPrepare(tunnel_t *resolver, tunnel_t *client, line_t *l, void *user_lstate);

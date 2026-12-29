@@ -7,18 +7,10 @@ node_t nodeLoggerTunnelGet(void)
 {
     const char *type_name     = "LoggerTunnel";
     node_t      node_template = {
-             .name                  = NULL,
              .type                  = stringDuplicate(type_name),
-             .next                  = NULL,
-             .hash_name             = 0,
              .hash_type             = calcHashBytes(type_name, stringLength(type_name)),
-             .hash_next             = 0,
              .version               = 0001,
              .createHandle          = loggertunnelTunnelCreate,
-             .node_json             = NULL,
-             .node_settings_json    = NULL,
-             .node_manager_config   = NULL,
-             .instance              = NULL,
              .flags                 = kNodeFlagNone,
              .required_padding_left = 0,
              .layer_group           = kNodeLayerAnything,

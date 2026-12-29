@@ -64,8 +64,6 @@ typedef struct stripe_output_s
     TunnelFlowRoutineEst    est_borrowed;
     StripeSubmitFn          transport_payload;
     StripeSubmitFn          application_payload;
-    TunnelFlowRoutinePause  application_pause;
-    TunnelFlowRoutineResume application_resume;
 } stripe_output_t;
 
 /* Creates the shared state and lifecycle hooks; the node registers its flow
@@ -77,9 +75,7 @@ tunnel_t *connectionstripeCreate(node_t *node, stripe_endpoint_role_t role, cons
 void connectionstripeClientInit(tunnel_t *t, line_t *application);
 void connectionstripeServerInit(tunnel_t *t, line_t *transport);
 void connectionstripeApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
-void connectionstripeTransportPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
+void connectionstripeTransportPayload(tunnel_t *t, line_t *line, input_t *input);
 void connectionstripeApplicationFinish(tunnel_t *t, line_t *line);
 void connectionstripeTransportFinish(tunnel_t *t, line_t *line);
-void connectionstripeSetApplicationPaused(tunnel_t *t, line_t *line, bool paused);
-void connectionstripeSetTransportPaused(tunnel_t *t, line_t *line, bool paused);
 void connectionstripeClientTransportEstablished(tunnel_t *t, line_t *line);

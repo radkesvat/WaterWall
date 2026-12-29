@@ -128,14 +128,16 @@ static void captureLog(int level, const char *text, int length)
     ++captured_log_count;
 }
 
+static ping6_node_state_t *endpointState(const flow_fixture_t *fixture)
+{
+    return tunnelGetState(fixture->endpoint);
+}
+
 static void resetDropLog(flow_fixture_t *fixture)
 {
     captured_log[0]    = '\0';
     captured_log_count = 0;
-    atomic_log_rate_limiter_t *limiter =
-        fixture->server ? &((ping6server_tstate_t *) tunnelGetState(fixture->endpoint))->drop_log_limiter
-                        : &((ping6client_tstate_t *) tunnelGetState(fixture->endpoint))->drop_log_limiter;
-    atomicLogRateLimiterInitialize(limiter);
+    atomicLogRateLimiterInitialize(&endpointState(fixture)->drop_log_limiter);
 }
 
 static void requireErrorLog(const char *reason)
@@ -152,27 +154,9 @@ static uint32_t ipv4Address(const char *text)
     return ip4AddrGetU32(&address);
 }
 
-static ping6_wire_config_t endpointConfig(const flow_fixture_t *fixture)
-{
-    if (fixture->server)
-    {
-        return ((const ping6server_tstate_t *) tunnelGetState(fixture->endpoint))->wire;
-    }
-    return ((const ping6client_tstate_t *) tunnelGetState(fixture->endpoint))->wire;
-}
-
-static bool endpointSendsReplies(const flow_fixture_t *fixture)
-{
-    if (fixture->server)
-    {
-        return ((const ping6server_tstate_t *) tunnelGetState(fixture->endpoint))->send_replies;
-    }
-    return ((const ping6client_tstate_t *) tunnelGetState(fixture->endpoint))->send_replies;
-}
-
 static ping6_wire_config_t peerConfig(const flow_fixture_t *fixture)
 {
-    const ping6_wire_config_t endpoint = endpointConfig(fixture);
+    const ping6_wire_config_t endpoint = endpointState(fixture)->wire;
     return (ping6_wire_config_t) {
         .local_ipv6 = endpoint.peer_ipv6,
         .peer_ipv6  = endpoint.local_ipv6,
@@ -181,20 +165,12 @@ static ping6_wire_config_t peerConfig(const flow_fixture_t *fixture)
     };
 }
 
-static atomic_uint *nextSequence(flow_fixture_t *fixture)
-{
-    if (fixture->server)
-    {
-        return &((ping6server_tstate_t *) tunnelGetState(fixture->endpoint))->next_sequence;
-    }
-    return &((ping6client_tstate_t *) tunnelGetState(fixture->endpoint))->next_sequence;
-}
-
 static void    sendInbound(flow_fixture_t *fixture, wid_t wid, sbuf_t *buf);
 static sbuf_t *bufferFromCapture(line_t *line, const captured_packet_t *packet);
 
-static void sinkPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t sinkPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t      *buf  = inputTake(input);
     flow_sink_t *sink = tunnelGetState(t);
     twfRequire(sink->count < kFlowPacketCapacity, "Ping6 flow sink capacity exceeded");
     twfRequire(sbufGetLength(buf) <= kFlowPacketBytes, "Ping6 flow sink packet is too large");
@@ -223,6 +199,7 @@ static void sinkPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         lineReleaseUnregistered(l);
     }
+    return kInputReady;
 }
 
 static tunnel_t *createSink(flow_fixture_t *fixture, char event)
@@ -498,7 +475,7 @@ static void caseCrossWorkerCorrelationAndSequence(flow_fixture_t *fixture)
 
     line_t            *line_a          = fixture->packet_lines[0];
     line_t            *line_b          = fixture->packet_lines[3];
-    const unsigned int sequence_before = atomicLoadRelaxed(nextSequence(fixture));
+    const unsigned int sequence_before = atomicLoadRelaxed(&endpointState(fixture)->next_sequence);
     twfRequireEqualU32(sequence_before, kFlowSequenceStart, "configured first Ping sequence was not retained");
 
     sbuf_t *short_padding = sbufCreateWithPadding(72, 0);
@@ -516,7 +493,7 @@ static void caseCrossWorkerCorrelationAndSequence(flow_fixture_t *fixture)
     sbuf_t *oversized = makeInnerPacket(line_a, kMaxAllowedPacketLength - testOverhead() + 1U);
     sbufSetRecalculateChecksum(oversized, true);
     sendLocal(fixture, 0, oversized);
-    twfRequireEqualU32(atomicLoadRelaxed(nextSequence(fixture)),
+    twfRequireEqualU32(atomicLoadRelaxed(&endpointState(fixture)->next_sequence),
                        sequence_before,
                        "rejected local packets consumed Ping request sequences");
     twfRequireEqualU32(localRequestSink(fixture)->count, 0, "rejected local packet escaped onto the wire");
@@ -524,7 +501,7 @@ static void caseCrossWorkerCorrelationAndSequence(flow_fixture_t *fixture)
     sendLocal(fixture, 0, makeInnerPacket(line_a, 84));
     flow_sink_t *wire = localRequestSink(fixture);
     twfRequireEqualU32(wire->count, 1, "first valid local request was not emitted");
-    requireCapturedRequest(&wire->packets[0], endpointConfig(fixture).identifier, UINT16_MAX);
+    requireCapturedRequest(&wire->packets[0], endpointState(fixture)->wire.identifier, UINT16_MAX);
     twfRequire(! wire->packets[0].checksum_requested, "dropped request leaked into the next packet");
 
     sbuf_t *reply                                           = replyFromRequest(fixture, line_b, &wire->packets[0]);
@@ -539,7 +516,7 @@ static void caseCrossWorkerCorrelationAndSequence(flow_fixture_t *fixture)
 
     sendLocal(fixture, 0, makeInnerPacket(line_a, 85));
     twfRequireEqualU32(wire->count, 2, "wrapped request after sequence wrap was not emitted");
-    requireCapturedRequest(&wire->packets[1], endpointConfig(fixture).identifier, 0);
+    requireCapturedRequest(&wire->packets[1], endpointState(fixture)->wire.identifier, 0);
 
     sendLocal(fixture, 0, makeInnerPacket(line_a, 86));
     twfRequireEqualU32(wire->count, 3, "request for mismatch test was not emitted");
@@ -591,10 +568,8 @@ static void casePeerRequestReplay(flow_fixture_t *fixture)
     twfSetCase(fixture->server ? "Ping6Server cross-worker peer replay" : "Ping6Client cross-worker peer replay");
     resetSinks(fixture);
 
-    ping_wire_reply_id_generator_t *reply_ids =
-        fixture->server ? &((ping6server_tstate_t *) tunnelGetState(fixture->endpoint))->reply_ids
-                        : &((ping6client_tstate_t *) tunnelGetState(fixture->endpoint))->reply_ids;
-    const uint64_t cached_ms = UINT64_C(5000000000);
+    ping_wire_reply_id_generator_t *reply_ids = &endpointState(fixture)->reply_ids;
+    const uint64_t                  cached_ms = UINT64_C(5000000000);
     atomicStoreU64Relaxed(&reply_ids->last_reply_ms, cached_ms - 1);
     fixture->env.loops[1]->cur_hrtime = cached_ms * 1000 + 789;
     /* Another worker may have an older cache; reply IDs must still advance. */
@@ -605,7 +580,7 @@ static void casePeerRequestReplay(flow_fixture_t *fixture)
     wire_request.length            = sbufGetLength(request);
     memoryCopy(wire_request.bytes, sbufGetRawPtr(request), wire_request.length);
 
-    const bool send_replies = endpointSendsReplies(fixture);
+    const bool send_replies = endpointState(fixture)->send_replies;
     sendInbound(fixture, 1, request);
     twfRequire(atomicLoadU64Relaxed(&reply_ids->last_reply_ms) == (send_replies ? cached_ms : cached_ms - 1),
                "reply idle timing did not use the packet line's cached owner clock");
@@ -671,9 +646,9 @@ static void caseDecodedTransportArrivalWorker(flow_fixture_t *fixture)
                 first_request = captureBuffer(request);
             sendInbound(fixture, arrivals[i], request);
             twfRequireEqualU32(generatedReplySink(fixture)->count,
-                               endpointSendsReplies(fixture) ? i + 1 : 0,
+                               endpointState(fixture)->send_replies ? i + 1 : 0,
                                "decoded forwarding delayed or duplicated the outer Echo Reply");
-            if (endpointSendsReplies(fixture))
+            if (endpointState(fixture)->send_replies)
                 twfRequire(generatedReplySink(fixture)->packets[i].wid == arrivals[i],
                            "outer Echo Reply left the arrival worker");
             twfRequireEqualU32(decodedInnerSink(fixture)->count,
@@ -698,7 +673,7 @@ static void caseDecodedFragmentArrivalWorker(flow_fixture_t *fixture)
 {
     twfSetCase("fragment rejection before native parsing, repair and sequence admission");
     resetSinks(fixture);
-    const unsigned before      = atomicLoadRelaxed(nextSequence(fixture));
+    const unsigned before      = atomicLoadRelaxed(&endpointState(fixture)->next_sequence);
     const uint16_t fragments[] = {IP_MF, 1, (uint16_t) (IP_MF | 2)};
     for (unsigned repair = 0; repair < 2; ++repair)
         for (size_t i = 0; i < ARRAY_SIZE(fragments); ++i)
@@ -713,7 +688,8 @@ static void caseDecodedFragmentArrivalWorker(flow_fixture_t *fixture)
             sbufSetRecalculateChecksum(carrier, repair != 0);
             sendInbound(fixture, 3, carrier);
         }
-    twfRequireEqualU32(atomicLoadRelaxed(nextSequence(fixture)), before, "fragments reserved sequences");
+    twfRequireEqualU32(
+        atomicLoadRelaxed(&endpointState(fixture)->next_sequence), before, "fragments reserved sequences");
     twfRequireEqualU32(fixture->prev_sink->count + fixture->next_sink->count, 0, "fragment escaped to a neighbor");
     sbuf_t                 *whole    = makeTransportPacket(fixture->packet_lines[0], IP_PROTO_UDP, 2);
     const captured_packet_t expected = captureBuffer(whole);
@@ -849,7 +825,7 @@ static void caseChecksumRequestBoundaries(flow_fixture_t *fixture)
     twfRequire(! decoded->checksum_requested && decoded->length == expected.length - testOverhead() &&
                    decodedOpaqueMatches(decoded, &expected),
                "outer repair request leaked into or changed the decoded inner packet");
-    if (endpointSendsReplies(fixture))
+    if (endpointState(fixture)->send_replies)
     {
         twfRequireEqualU32(generatedReplySink(fixture)->count, 1, "marked request lost its generated reply");
         const captured_packet_t *reply = &generatedReplySink(fixture)->packets[0];
@@ -865,7 +841,7 @@ static void casePacketDiagnostics(flow_fixture_t *fixture)
     twfSetCase(fixture->server ? "Ping6Server packet diagnostics" : "Ping6Client packet diagnostics");
     resetSinks(fixture);
     line_t            *line            = fixture->packet_lines[0];
-    const unsigned int sequence_before = atomicLoadRelaxed(nextSequence(fixture));
+    const unsigned int sequence_before = atomicLoadRelaxed(&endpointState(fixture)->next_sequence);
 
     resetDropLog(fixture);
     sbuf_t *oversized = makeInnerPacket(line, kMaxAllowedPacketLength - testOverhead() + 1U);
@@ -955,7 +931,7 @@ static void casePacketDiagnostics(flow_fixture_t *fixture)
     sendInbound(fixture, 0, bad_inner);
     requireErrorLog("Echo Request has invalid native TCP, UDP, or ICMP geometry");
 
-    twfRequireEqualU32(atomicLoadRelaxed(nextSequence(fixture)),
+    twfRequireEqualU32(atomicLoadRelaxed(&endpointState(fixture)->next_sequence),
                        sequence_before,
                        "rejected diagnostic packets consumed sequence numbers");
     twfRequireEqualU32(
@@ -1034,6 +1010,7 @@ static void caseGeneratedReplyLineSurvivalGuard(flow_fixture_t *fixture)
 
 static tunnel_t *createEndpoint(bool server, node_t *node)
 {
+    node->type = server ? (char *) "Ping6Server" : (char *) "Ping6Client";
     return server ? ping6serverCreate(node) : ping6clientCreate(node);
 }
 
@@ -1071,8 +1048,7 @@ static void caseConfigurationValidation(bool server)
     node_t    node     = {.node_settings_json = settings};
     tunnel_t *endpoint = createEndpoint(server, &node);
     twfRequire(endpoint != NULL, "minimal Ping6 settings were rejected");
-    const ping6_wire_config_t config   = server ? ((ping6server_tstate_t *) tunnelGetState(endpoint))->wire
-                                                : ((ping6client_tstate_t *) tunnelGetState(endpoint))->wire;
+    const ping6_wire_config_t config   = ((const ping6_node_state_t *) tunnelGetState(endpoint))->wire;
     ip6_addr_t                expected = {0};
     twfRequire(memoryEqual(config.local_ipv6.addr, expected.addr, 16) &&
                    memoryEqual(config.peer_ipv6.addr, expected.addr, 16),
@@ -1088,8 +1064,7 @@ static void caseConfigurationValidation(bool server)
     node.node_settings_json = settings;
     endpoint                = createEndpoint(server, &node);
     twfRequire(endpoint != NULL, "explicit Ping6 pseudo-addresses were rejected");
-    const ping6_wire_config_t explicit_config = server ? ((ping6server_tstate_t *) tunnelGetState(endpoint))->wire
-                                                       : ((ping6client_tstate_t *) tunnelGetState(endpoint))->wire;
+    const ping6_wire_config_t explicit_config = ((const ping6_node_state_t *) tunnelGetState(endpoint))->wire;
     twfRequire(ip6addr_aton("2001:db8::10", &expected) &&
                    memoryEqual(explicit_config.local_ipv6.addr, expected.addr, 16),
                "explicit local pseudo-address was not retained");
@@ -1239,7 +1214,7 @@ static void caseInvalidReplySettings(bool server)
     {
         cJSON    *settings = endpointSettings(server, invalid_values[i]);
         node_t    node     = {.node_settings_json = settings};
-        tunnel_t *endpoint = server ? ping6serverCreate(&node) : ping6clientCreate(&node);
+        tunnel_t *endpoint = createEndpoint(server, &node);
         twfRequire(endpoint == NULL, "Ping accepted a nonboolean send-replies setting");
         cJSON_Delete(settings);
     }
@@ -1320,7 +1295,7 @@ static void caseRemovedSettingsAndDefaults(bool server)
     {
         cJSON    *settings = documents[i] != NULL ? cJSON_Parse(documents[i]) : NULL;
         node_t    node     = {.node_settings_json = settings};
-        tunnel_t *endpoint = server ? ping6serverCreate(&node) : ping6clientCreate(&node);
+        tunnel_t *endpoint = createEndpoint(server, &node);
         twfRequire(endpoint != NULL && endpoint->lstate_size == 0, "omitted/empty settings rejected");
         endpoint->onDestroy(endpoint, wwLifecycleStartupRollback());
         cJSON_Delete(settings);
@@ -1331,7 +1306,7 @@ static void caseRemovedSettingsAndDefaults(bool server)
         cJSON *settings = cJSON_CreateObject();
         cJSON_AddItemToObject(settings, removed[i], cJSON_CreateInt64(1));
         node_t    node     = {.node_settings_json = settings};
-        tunnel_t *endpoint = server ? ping6serverCreate(&node) : ping6clientCreate(&node);
+        tunnel_t *endpoint = createEndpoint(server, &node);
         twfRequire(endpoint == NULL, "removed setting accepted");
         cJSON_Delete(settings);
     }
@@ -1343,7 +1318,7 @@ static void caseRemovedSettingsAndDefaults(bool server)
             cJSON *settings = cJSON_CreateObject();
             cJSON_AddItemToObject(settings, keys[k], cJSON_Parse(invalid[v]));
             node_t    node     = {.node_settings_json = settings};
-            tunnel_t *endpoint = server ? ping6serverCreate(&node) : ping6clientCreate(&node);
+            tunnel_t *endpoint = createEndpoint(server, &node);
             twfRequire(endpoint == NULL, "invalid numeric field accepted");
             cJSON_Delete(settings);
         }
@@ -1421,7 +1396,7 @@ static void runEndpointCases(bool server, const char *send_replies_json)
     flow_fixture_t fixture;
     fixtureSetup(&fixture, server, send_replies_json);
     const bool expected_replies = send_replies_json != NULL && stringCompare(send_replies_json, "true") == 0;
-    twfRequire(endpointSendsReplies(&fixture) == expected_replies,
+    twfRequire(endpointState(&fixture)->send_replies == expected_replies,
                "Ping send-replies configuration did not retain its boolean value or default");
     casePacketDiagnostics(&fixture);
     caseCrossWorkerCorrelationAndSequence(&fixture);

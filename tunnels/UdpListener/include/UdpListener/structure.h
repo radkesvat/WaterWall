@@ -1,6 +1,7 @@
 #pragma once
 
 #include "interface.h"
+#include "net/tunnel_progress.h"
 #include "net/udp_ingress.h"
 #include "wwapi.h"
 
@@ -32,7 +33,6 @@ typedef struct udplistener_dynamic_endpoint_s
     tunnel_t                             *tunnel; // Owning UdpListener tunnel instance
     tunnel_t                             *owner;
     udplistener_endpoint_retire_fn        on_retire;
-    tunnel_feedback_wait_t                close_wake;
 } udplistener_dynamic_endpoint_t;
 
 #define i_type udplistener_endpoint_map_t       // NOLINT
@@ -76,7 +76,6 @@ typedef struct udplistener_lstate_s
     sockaddr_u                            local_addr; // Received destination and logical port for static line identity.
     sockaddr_u                            reply_source;
     bool                                  route_reply : 1;
-    bool                                  read_paused : 1;
 } udplistener_lstate_t;
 
 enum
@@ -87,9 +86,10 @@ enum
     kUdpKeepExpireTime = 300 * 1000
 };
 
+void udplistenerProgress(tunnel_t *t, line_t *line);
+
 WW_EXPORT void         udplistenerTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *udplistenerTunnelCreate(node_t *node);
-WW_EXPORT api_result_t udplistenerTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void udplistenerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void udplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
@@ -98,9 +98,7 @@ void udplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_co
 void udplistenerTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void udplistenerTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void udplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void udplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void udplistenerTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void udplistenerTunnelDownstreamResume(tunnel_t *t, line_t *l);
+input_result_t udplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void udplistenerLinestateInitialize(udplistener_lstate_t *ls, line_t *l, tunnel_t *t, udpsock_t *uio,
                                     const sockaddr_u *peer_addr, const sockaddr_u *local_addr,
@@ -123,7 +121,7 @@ bool udplistenerDynamicEndpointTestShouldFail(udplistener_dynamic_endpoint_test_
 #endif
 
 void udplistenerOnConnectionExpire(local_idle_item_t *idle_udp);
-void udplistenerReceive(udplistener_lstate_t *ls, sbuf_t *buf);
+void udplistenerReceive(udplistener_lstate_t *ls, sbuf_t *buf, bool created);
 void onUdpListenerFilteredPayloadReceived(wevent_t *ev);
 
 // Dynamic provider implementation functions

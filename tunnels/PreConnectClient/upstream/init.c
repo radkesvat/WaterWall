@@ -5,8 +5,7 @@
 static void openDirectly(tunnel_t *t, line_t *application)
 {
     /* Input submitted during next Init waits for the transparent relay. */
-    preconnectclient_lstate_t *ls = lineGetState(application, t);
-    *ls                           = (preconnectclient_lstate_t) {.direct = true};
+    preconnectclientLinestateInitialize(lineGetState(application, t), NULL);
     tunnelNextUpstreamInit(t, application);
     tunnelMakeTransparent(t, application);
 }
@@ -39,11 +38,12 @@ void preconnectclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
         else if (lineCanStartWork(spare->carrier, t) && ! tunnelDispatchHasRunnableEntries(spare->carrier) &&
                  ! tunnelPayloadPending(spare->carrier, false) && ! tunnelPayloadPending(spare->carrier, true))
         {
+            lineResolveInputTransport(t, l, kAddressContextTransportTcp);
             addresscontextSetTransportOffer(dest, kAddressContextTransportTcp);
             preconnectclientTake(spare, l);
             return;
         }
-        /* An older Pause, response or Finish must settle before selection. */
+        /* An older response or Finish must settle before selection. */
         spare = next;
     }
 

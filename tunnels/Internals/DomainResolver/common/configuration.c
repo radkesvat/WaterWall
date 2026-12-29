@@ -21,7 +21,6 @@ static bool domainresolverCreateDirectConnector(tunnel_t *t)
                              connector_node,
                              t->node,
                              ".dns-connector",
-                             kNodeChildLinkNone,
                              ts->dns_connector_settings))
         return false;
 
@@ -68,6 +67,15 @@ bool domainresolverConfigureTransport(tunnel_t *t, const cJSON *settings)
     ts->dns_options.servers_csv = ts->dns_servers;
     if (ts->mode == kDomainResolverModeDirect && ! domainresolverCreateDirectConnector(t))
         return false;
+    // A standalone resolver can name its ordinary next explicitly. Embedded
+    // resolvers have no configured next, so a named branch always has its own head.
+    if (ts->mode == kDomainResolverModeDirect ||
+        (ts->dns_next != NULL && (t->node->next == NULL || strcmp(ts->dns_next, t->node->next) != 0)))
+    {
+        ts->dns_head = domainresolverCreateDnsHead(t);
+        if (ts->dns_head == NULL)
+            return false;
+    }
     ts->dns_workers_count = getWorkersCount();
     ts->dns_workers       = memoryCalloc(ts->dns_workers_count, sizeof(*ts->dns_workers));
     ts->dns_worker_closed = memoryCalloc(ts->dns_workers_count, sizeof(*ts->dns_worker_closed));

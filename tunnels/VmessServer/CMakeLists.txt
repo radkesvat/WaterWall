@@ -4,7 +4,7 @@ add_library(VmessServer STATIC
     instance/api.c
     instance/node.c
     instance/chain.c
-    instance/prepair.c
+    instance/prepare.c
     common/input.c
     common/fallback.c
     common/replay.c
@@ -18,12 +18,8 @@ add_library(VmessServer STATIC
     upstream/init.c
     upstream/fin.c
     upstream/payload.c
-    upstream/pause.c
-    upstream/resume.c
     downstream/est.c
     downstream/payload.c
-    downstream/pause.c
-    downstream/resume.c
 )
 
 if(NOT TARGET AuthenticationClient)

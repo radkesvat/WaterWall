@@ -1,7 +1,7 @@
 /*
  * Covers: HalfDuplexServer pair configuration and assembled topology.
- * Setup: real constructors, PipeTunnel wrappers, chaining, and layer solver;
- * only configuration-node lookup is wrapped. All normal lines remain absent.
+ * Setup: real constructors, PipeTunnel wrappers, topology builder and layer solver.
+ * Only configuration-node lookup is wrapped. All normal lines remain absent.
  * Cases: malformed/missing/recursive peers; primary/secondary discovery order;
  * multiple secondary inlets; inserted application helper; state/padding layout.
  * Cross-group application cycles fail from every discovery seed, while finite
@@ -12,7 +12,6 @@
  */
 #include "HalfDuplexServer/interface.h"
 #include "HalfDuplexServer/structure.h"
-#include "node_layer_solver.h"
 #include "test_assert.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
@@ -139,10 +138,14 @@ static void caseSettings(void)
     memoryZero(configured_nodes, sizeof(configured_nodes));
 }
 
-static void insertApplicationHelper(tunnel_t *target, tunnel_chain_t *chain)
+static bool describeApplicationHelper(tunnel_t *target, topology_t *graph)
 {
-    require(tunnelInsertBefore(target, application_helper, chain), "application helper insertion failed");
-    tunnelDefaultOnChain(target, chain);
+    return topologyBefore(graph, target, application_helper);
+}
+
+static void requireUnlinked(const tunnel_t *t)
+{
+    require(! t->chain && ! t->prev && ! t->next, "rejected pair left partial links or chain membership");
 }
 
 static void caseTopology(unsigned first, bool with_helper, bool second_secondary, bool wrong_layer)
@@ -185,63 +188,74 @@ static void caseTopology(unsigned first, bool with_helper, bool second_secondary
     }
     application_helper = nodes[4].instance;
     if (with_helper)
-        nodes[3].instance->onChain = insertApplicationHelper;
+        nodes[3].instance->onDescribe = describeApplicationHelper;
     if (wrong_layer)
         nodes[1].layer_group = nodes[1].layer_group_next_node = kNodeLayer3;
 
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    // Discover an unbound server first, then each independent listener chain.
-    servers[first].instance->onChain(servers[first].instance, tunnelchainCreate(0));
+    tunnel_t *roots[2 * ARRAY_SIZE(servers) + 1];
     for (unsigned i = 0; i < count; ++i)
     {
         const unsigned index = (i + first) % count;
-        tunnel_t      *head  = nodes[index].instance;
-        head->onChain(head, tunnelchainCreate(0));
+        roots[i]             = servers[index].instance;
+        roots[count + i]     = nodes[index].instance;
     }
-    ww_startup_result_t result = wwStartupContextEnd(&startup);
-    require(wwStartupSucceeded(result), "valid pair topology did not assemble");
-    tunnel_chain_t            *chain  = tunnelGetChain(servers[0].instance);
-    node_layer_solver_status_t status = {0};
-    const bool                 solved = nodeLayerSolveChain(chain, &status);
-    if (! solved && ! wrong_layer)
-        fprintf(stderr, "Layer solver: %s\n", status.message);
-    require(solved != wrong_layer, "paired ingress layer constraint was lost");
-    tunnel_t *primary = servers[0].instance->next;
-    require(primary != NULL && primary->node == &servers[0], "primary wrapper lost its child");
-    halfduplexserver_tstate_t *owner = tunnelGetState(primary);
-    require(owner->owner == primary && owner->wrapper == servers[0].instance,
-            "primary did not retain its owner/wrapper identity");
-    require(primary->next == (with_helper ? application_helper : nodes[3].instance),
-            "primary application path skipped an inserted helper");
-    for (unsigned i = 0; i < count; ++i)
+    roots[2 * count] = nodes[3].instance;
+    tunnel_chain_t *chains[ARRAY_SIZE(roots)];
+    size_t          chain_count;
+    const bool      built = topologyBuild(roots, 2 * count + 1, 0, chains, &chain_count);
+    require(wwStartupSucceeded(wwStartupContextEnd(&startup)) == built && built != wrong_layer,
+            "paired ingress layer constraint was lost");
+    if (! built)
     {
-        tunnel_t                  *wrapper = servers[i].instance;
-        tunnel_t                  *child   = wrapper->next;
-        halfduplexserver_tstate_t *state   = tunnelGetState(child);
-        require(tunnelGetChain(wrapper) == chain && tunnelGetChain(child) == chain &&
-                    tunnelGetChain(nodes[i].instance) == chain,
-                "paired listener/wrapper/child was omitted from the shared chain");
-        require(state->owner == primary && state->wrapper == wrapper, "secondary resolved to the wrong owner/wrapper");
-        require(wrapper->prev == nodes[i].instance && child->prev == wrapper,
-                "paired transport lost its own return path");
-        require(i == 0 || child->next == NULL, "secondary acquired an independent application path");
+        require(chain_count == 0, "invalid paired ingress published a chain");
+        for (unsigned i = 0; i < 2 * count + 1; ++i)
+            requireUnlinked(roots[i]);
+        for (unsigned i = 0; i < count; ++i)
+            requireUnlinked(pipetunnelGetChild(servers[i].instance));
+        if (with_helper)
+            requireUnlinked(application_helper);
     }
-    require(chain->tunnels.len == count * 3 + 1 + (with_helper ? 1 : 0),
-            "paired chain omitted or double-registered a tunnel");
-    uint32_t offset  = 0;
-    uint32_t padding = 0;
-    for (uint16_t i = 0; i < chain->tunnels.len; ++i)
+    else
     {
-        tunnel_t *tunnel = chain->tunnels.tuns[i];
-        tunnel->onIndex(tunnel, i, &offset);
-        padding += tunnel->node->required_padding_left;
+        require(chain_count == 1 && chains[0]->layer_solution_ready, "paired topology did not solve as one chain");
+        tunnel_chain_t *chain   = chains[0];
+        tunnel_t       *primary = servers[0].instance->next;
+        require(primary != NULL && primary->node == &servers[0], "primary wrapper lost its child");
+        require(primary->next == (with_helper ? application_helper : nodes[3].instance),
+                "primary application path skipped an inserted helper");
+        for (unsigned i = 0; i < count; ++i)
+        {
+            tunnel_t *wrapper = servers[i].instance;
+            tunnel_t *child   = wrapper->next;
+            require(wrapper->is_pipe_wrapper && child == pipetunnelGetChild(wrapper) && ! child->is_pipe_wrapper,
+                    "pipe wrapper and child roles were not preserved");
+            require(tunnelGetChain(wrapper) == chain && tunnelGetChain(child) == chain &&
+                        tunnelGetChain(nodes[i].instance) == chain,
+                    "paired listener/wrapper/child was omitted from the shared chain");
+            require(halfduplexserverOwner(child) == primary, "paired ingress resolved to the wrong owner");
+            require(wrapper->prev == nodes[i].instance && child->prev == wrapper,
+                    "paired transport lost its own return path");
+            require(i == 0 || child->next == NULL, "secondary acquired an independent application path");
+        }
+        require(chain->tunnels.len == count * 3 + 1 + (with_helper ? 1 : 0),
+                "paired chain omitted or double-registered a tunnel");
+        uint32_t offset  = 0;
+        uint32_t padding = 0;
+        for (uint16_t i = 0; i < chain->tunnels.len; ++i)
+        {
+            tunnel_t *tunnel = chain->tunnels.tuns[i];
+            require(tunnel->chain_index == i && tunnel->lstate_offset == offset, "invalid paired slot assignment");
+            offset += tunnel->lstate_size;
+            padding += tunnel->node->required_padding_left;
+        }
+        require(offset == chain->sum_line_state_size && padding == chain->sum_padding_left,
+                "paired state/padding layout was incomplete");
+        require(servers[0].instance->next->lstate_offset != servers[1].instance->next->lstate_offset,
+                "two HalfDuplexServer ingress states overlap");
+        tunnelchainDestroy(chain);
     }
-    require(offset == chain->sum_line_state_size && padding == chain->sum_padding_left,
-            "paired state/padding layout was incomplete");
-    require(servers[0].instance->next->lstate_offset != servers[1].instance->next->lstate_offset,
-            "two HalfDuplexServer ingress states overlap");
-    tunnelchainDestroy(chain);
     for (unsigned i = 0; i < count; ++i)
         servers[i].instance->onDestroy(servers[i].instance, wwLifecycleStartupRollback());
     for (size_t i = 0; i < ARRAY_SIZE(servers); ++i)
@@ -266,8 +280,11 @@ static void caseCyclicApplicationPath(bool through_inlet)
     configured_nodes[2] = &inlet;
     setConfig(&primary, through_inlet ? "{\"next\":\"inlet\"}" : "{\"next\":\"secondary\"}");
     setConfig(&secondary, "{\"settings\":{\"pair\":\"primary\"}}");
-    inlet.next         = secondary.name;
-    inlet.hash_next    = secondary.hash_name;
+    if (through_inlet)
+    {
+        inlet.next      = secondary.name;
+        inlet.hash_next = secondary.hash_name;
+    }
     primary.instance   = halfduplexserverTunnelCreate(&primary);
     secondary.instance = halfduplexserverTunnelCreate(&secondary);
     inlet.instance     = tunnelCreate(&inlet, 0, 0);
@@ -275,10 +292,12 @@ static void caseCyclicApplicationPath(bool through_inlet)
             "cycle fixture construction failed before topology validation");
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    tunnel_chain_t *chain = tunnelchainCreate(0);
-    secondary.instance->onChain(secondary.instance, chain);
-    require(! wwStartupSucceeded(wwStartupContextEnd(&startup)), "pair cycle escaped startup rejection");
-    tunnelchainDestroy(chain);
+    tunnel_t                 *roots[] = {secondary.instance, primary.instance, inlet.instance};
+    tunnel_chain_t           *chains[ARRAY_SIZE(roots)];
+    size_t                    chain_count;
+    const bool                built  = topologyBuild(roots, through_inlet ? 3 : 2, 0, chains, &chain_count);
+    const ww_startup_result_t result = wwStartupContextEnd(&startup);
+    require(! built && ! wwStartupSucceeded(result) && chain_count == 0, "pair cycle escaped startup rejection");
     primary.instance->onDestroy(primary.instance, wwLifecycleStartupRollback());
     secondary.instance->onDestroy(secondary.instance, wwLifecycleStartupRollback());
     tunnelDestroy(inlet.instance);
@@ -332,49 +351,41 @@ static void caseApplicationPathAcrossGroups(unsigned first, bool cyclic, bool fo
         require(nodes[i].instance != NULL, "cross-group head/application allocation failed");
     }
 
-    // Model NodeManager discovery, including both listener inputs and wrappers.
+    // Rotate the configured instances so every listener or wrapper can be described first.
     node_t *discovery[] = {
         &nodes[0], &nodes[1], &servers[0], &servers[1], &servers[2], &servers[3], &nodes[2], &nodes[3]};
     const unsigned       count   = cyclic ? 6 : ARRAY_SIZE(discovery);
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    for (unsigned i = 0; i < count && ! startupFailurePending(); ++i)
-    {
-        tunnel_t *tunnel = discovery[(first + i) % count]->instance;
-        if (tunnelGetChain(tunnel) == NULL)
-            tunnel->onChain(tunnel, tunnelchainCreate(0));
-    }
-    const ww_startup_result_t result = wwStartupContextEnd(&startup);
-    require(wwStartupSucceeded(result) != cyclic,
+    tunnel_t *roots[ARRAY_SIZE(discovery)];
+    for (unsigned i = 0; i < count; ++i)
+        roots[i] = discovery[(first + i) % count]->instance;
+    tunnel_chain_t *chains[ARRAY_SIZE(roots)];
+    size_t          chain_count;
+    const bool      built = topologyBuild(roots, count, 0, chains, &chain_count);
+    require(built != cyclic,
             cyclic ? "cross-group pair cycle escaped startup rejection" : "finite cross-group path was rejected");
-    if (! cyclic)
+    if (built)
     {
-        tunnel_chain_t            *chain  = tunnelGetChain(servers[0].instance);
-        node_layer_solver_status_t status = {0};
-        require(nodeLayerSolveChain(chain, &status), "finite cross-group path failed layer validation");
+        require(chain_count == 1, "paired application did not share one chain");
+        tunnel_chain_t *chain = chains[0];
+        require(chain->layer_solution_ready, "finite cross-group path lacks a layer solution");
         for (unsigned i = 0; i < count; ++i)
             require(tunnelGetChain(discovery[i]->instance) == chain, "finite path omitted a group or listener");
         require(servers[0].instance->next->next == servers[3].instance &&
                     servers[1].instance->next->next == nodes[3].instance,
                 "finite path lost its intermediate group or terminal application");
+        tunnelchainDestroy(chain);
     }
-
-    // Partial startup may leave several chains; collect before freeing any.
-    tunnel_chain_t *chains[ARRAY_SIZE(discovery)] = {0};
-    unsigned        chain_count                   = 0;
-    for (unsigned i = 0; i < count; ++i)
+    else
     {
-        tunnel_chain_t *chain = tunnelGetChain(discovery[i]->instance);
-        if (chain == NULL)
-            continue;
-        bool found = false;
-        for (unsigned j = 0; j < chain_count; ++j)
-            found |= chains[j] == chain;
-        if (! found)
-            chains[chain_count++] = chain;
+        require(chain_count == 0, "pair cycle published partial chains");
+        for (unsigned i = 0; i < count; ++i)
+            requireUnlinked(roots[i]);
+        for (size_t i = 0; i < ARRAY_SIZE(servers); ++i)
+            requireUnlinked(pipetunnelGetChild(servers[i].instance));
     }
-    for (unsigned i = 0; i < chain_count; ++i)
-        tunnelchainDestroy(chains[i]);
+    require(wwStartupSucceeded(wwStartupContextEnd(&startup)) == built, "incorrect pair startup result");
     for (size_t i = 0; i < ARRAY_SIZE(servers); ++i)
     {
         servers[i].instance->onDestroy(servers[i].instance, wwLifecycleStartupRollback());
@@ -407,6 +418,7 @@ int main(void)
                 caseTopology(first, helper != 0, multiple != 0, false);
     caseTopology(2, true, true, false);
     caseTopology(1, false, false, true);
+    caseTopology(0, true, true, true);
     puts("halfduplexserver_pair_test: all cases passed");
     return 0;
 }

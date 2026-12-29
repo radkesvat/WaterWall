@@ -20,41 +20,25 @@
         "skip": "none",
         "tls_record_header": true
       },
-      "next": "obfuscator-client-bridge"
-    },
-    {
-      "name": "obfuscator-client-bridge",
-      "type": "Bridge",
-      "settings": {
-        "pair": "obfuscator-server-bridge"
-      }
-    },
-    {
-      "name": "tester-server",
-      "type": "TesterServer",
-      "settings": {
-        "packet-mode": true,
-        "packet-init-on-start": true,
-        "chunk-count": 9
-      },
       "next": "obfuscator-server"
     },
     {
       "name": "obfuscator-server",
-      "type": "ObfuscatorClient",
+      "type": "ObfuscatorServer",
       "settings": {
         "method": "xor",
         "xor_key": 60,
         "skip": "none",
         "tls_record_header": true
       },
-      "next": "obfuscator-server-bridge"
+      "next": "tester-server"
     },
     {
-      "name": "obfuscator-server-bridge",
-      "type": "Bridge",
+      "name": "tester-server",
+      "type": "TesterServer",
       "settings": {
-        "pair": "obfuscator-client-bridge"
+        "packet-mode": true,
+        "chunk-count": 9
       }
     }
   ]

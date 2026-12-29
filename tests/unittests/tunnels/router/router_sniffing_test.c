@@ -1308,12 +1308,12 @@ static void testRouterInitEvaluatesOrderedMetadataPrefix(void)
                 "ordered Router initialized a branch at the wrong phase");
         if (cases[ci].selected >= 0)
         {
-            require(ls->selected == ts->rules[cases[ci].selected].target_tunnel,
+            require(lineTunnelIsAttached(line, ts->rules[cases[ci].selected].target_tunnel),
                     "ordered metadata evaluation selected the wrong branch");
         }
         else
         {
-            require(ls->selected == NULL, "ordered Router skipped an earlier payload dependency");
+            require(! ls->committed, "ordered Router skipped an earlier payload dependency");
         }
 
         if (cases[ci].sniff_domain)
@@ -1362,8 +1362,8 @@ static void testRouterInitClearsDetectedProtocolsAndPreservesRouteControl(void)
     require(dest->detected_protocols == 0, "Router Init retained previous protocol observations");
     require(addresscontextDestinationIsPinned(dest), "Router Init erased the destination pin");
     require(addresscontextIsResolverDns(dest), "Router Init erased resolver DNS origin");
-    require(ls->selected == NULL, "Router upstream init did not initialize line state");
-    require(ls->input.pending == NULL, "Router upstream init left pending payload state");
+    require(! ls->committed, "Router upstream init committed a route before sniffing");
+    require(ls->input.inspection == NULL, "Router upstream init left pending payload state");
     require(gRouterFallbackInitCalls == 0, "payload-dependent Router rule selection initialized a branch too early");
 
     destroyRouterLine(router, line);
@@ -1396,10 +1396,9 @@ static void testRouterInitCommitsStaticRoute(void)
 
     tunnelNextUpstreamInit(router->prev, line);
 
-    router_lstate_t *ls = lineGetState(line, router);
     require(gRouterTargetInitCalls == 1, "static Router target was not initialized during Init");
     require(gRouterFallbackInitCalls == 0, "static Router target fell through to the default branch");
-    require(ls->selected == target, "static Router route was not committed before the first payload");
+    require(lineTunnelIsAttached(line, target), "static Router route was not committed before the first payload");
 
     destroyRouterLine(router, line);
     routerRuleTableDestroy(ts);

@@ -1,12 +1,10 @@
 #include "MuxCommon/mux_wire.h"
 #include "loggers/network_logger.h"
 
-void muxLogRejectedReactiveHeader(const char *role, const char *node_label, const splice_stream_t *stream,
-                                  mux_length_t length)
+void muxLogRejectedReactiveHeader(const char *role, const char *node_label, const uint8_t *header, mux_length_t length)
 {
     // Credit magic is already invalid as a Reactive frame length. Identify
     // the mismatch only on that error path, without consuming any input.
-    const uint8_t *header = splicestreamPeekHeader(stream);
     assert(header && length > kMuxMaxDataFrameLength);
     if (memoryEqual(header, MUX_CREDIT_MAGIC, kMuxFrameLength))
         LOGW("%s: Reactive Mux received Credit Mux preface. Both endpoints must select matching flow-control (node=%s)",
@@ -119,23 +117,12 @@ sbuf_t *muxControlFrame(tunnel_t *t, line_t *carrier, mux_cid_t cid, uint8_t fla
     return buf;
 }
 
-mux_peek_result_t muxPeekFrameHeader(const splice_stream_t *stream, mux_frame_t *frame)
+mux_peek_result_t muxInspectHeader(const uint8_t *header, mux_frame_t *frame)
 {
-    const uint8_t *header = splicestreamPeekHeader(stream);
     if (header == NULL)
         return kMuxPeekNeedMore;
     muxDecodeFrameHeader(header, frame);
     if (UNLIKELY(frame->length > kMuxMaxDataFrameLength))
         return kMuxPeekInvalidLength;
     return kMuxPeekReady;
-}
-
-sbuf_t *muxReadFrameBody(splice_stream_t *stream, const mux_frame_t *frame, bool prefer_splice)
-{
-    if (prefer_splice)
-        return splicestreamMoveFrame(
-            stream, frame->length ? bufferpoolGetSpliceBuffer(stream->pool) : NULL, frame->length);
-    sbuf_t *dest = bufferpoolGetBestFit(stream->pool, frame->length, bufferpoolGetLargeBufferPadding(stream->pool));
-    splicestreamMoveFrameToOrdinary(stream, dest, frame->length);
-    return dest;
 }

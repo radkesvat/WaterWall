@@ -15,6 +15,7 @@
 #include "PacketsToConnection/interface.h"
 #include "devices/device_flow_affinity.h"
 #include "fixtures/managed_lines.h"
+#include "net/tunnel_progress.h"
 #include "port_registry.h"
 #include "worker_messages.h"
 
@@ -42,6 +43,7 @@ static unsigned          received[2][2], established[2], routed_other[2];
 static atomic_bool       finished[2];
 static uint16_t          local_ports[2][2];
 static uint16_t          ports[2], expected_local[2];
+static bool              packet_initialized[2];
 static bool              reserve_bytes[2];
 static unsigned          reserved_count[2];
 static unsigned          udp_length_received[2];
@@ -100,10 +102,17 @@ static unsigned protocolOf(line_t *l)
 {
     return lineGetDestinationAddressContext(l)->proto_tcp ? 0 : 1;
 }
-static void queueStaleUdpReply(line_t *line)
+static void sendUdpRequest(tunnel_t *t, line_t *l)
 {
+    tunnelNextUpstreamPayload(t, l, bytes(l, "udp-echo"));
+}
+
+static void queueStaleUdpReply(tunnel_t *t, line_t *packet_line)
+{
+    CHECK(t == wire && tunnelNotified(t, packet_line, false, kNotifyIdle));
+    line_t *line = clients[lineGetWID(packet_line)][1];
+    CHECK(line && lineCanStartWork(line, source));
     ctp_lstate_t *ls          = lineGetState(line, ctp);
-    line_t       *packet_line = tunnelchainGetWorkerPacketLine(chain, lineGetWID(line));
     sbuf_t       *buf         = bufferpoolGetBestFit(lineGetBufferPool(packet_line), 36, 0);
     CHECK(buf != NULL);
     sbufSetLength(buf, 36);
@@ -120,7 +129,10 @@ static void queueStaleUdpReply(line_t *line)
     PUT_BE16(p + 24, 16);
     memcpy(p + 28, "stale001", 8);
     CHECK(calcFullPacketChecksum(p, 36));
-    tunnelPrevDownstreamPayload(wire, packet_line, buf);
+    // Let CTP capture the old generation on the idle packet line. Its
+    // forced owner message must still be waiting when we reuse the tuple.
+    tunnelPrevDownstreamPayload(t, packet_line, buf);
+    CHECK(! tunnelDispatchHasRunnableEntries(packet_line));
     const uint64_t    old_generation = ls->generation;
     ww_lwip_engine_t *previous;
     CHECK(wwLwipEngineEnter(ls->engine, &previous));
@@ -140,14 +152,7 @@ static void queueStaleUdpReply(line_t *line)
     CHECK(ls->generation != old_generation);
     udp_recv(ls->udp_pcb, ctpUdpRecvCallback, ls);
     wwLwipEngineLeave(ls->engine, previous);
-}
-
-static void sendUdpRequest(tunnel_t *t, line_t *l)
-{
-    // Begin outside a normal-line callback. The old generation must reach
-    // the CTP packet reader before the fixture replaces its registration.
-    queueStaleUdpReply(l);
-    tunnelNextUpstreamPayload(t, l, bytes(l, "udp-echo"));
+    CHECK(lineScheduleTask(line, sendUdpRequest, source, NULL) == kLineTaskSubmitAcceptedAsync);
 }
 
 static void sourceEst(tunnel_t *t, line_t *l)
@@ -155,7 +160,7 @@ static void sourceEst(tunnel_t *t, line_t *l)
     CHECK(t == source && wwLwipEngineCurrent() == NULL && currentThreadOwnsWorker(lineGetWID(l)));
     ++established[lineGetWID(l)];
     if (protocolOf(l) == 1)
-        CHECK(lineScheduleTask(l, sendUdpRequest, t, NULL) == kLineTaskSubmitAcceptedAsync);
+        CHECK(tunnelNotifyIdle(wire, tunnelchainGetWorkerPacketLine(chain, lineGetWID(l)), false, false));
     else
         tunnelNextUpstreamPayload(t, l, bytes(l, "tcp-echo"));
 }
@@ -195,8 +200,9 @@ static void udpLengthMatrix(line_t *line)
     }
 }
 
-static void sourcePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t sourcePayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     CHECK(t == source && wwLwipEngineCurrent() == NULL && currentThreadOwnsWorker(lineGetWID(l)));
     unsigned    proto = protocolOf(l);
     const wid_t wid   = lineGetWID(l);
@@ -215,7 +221,7 @@ static void sourcePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         ctp_lstate_t *ls = lineGetState(l, ctp);
         CHECK(ls->flow_registered && ls->generation == udp_length_generation[wid]);
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
     CHECK(sbufGetLength(buf) == 8);
     CHECK(memcmp(sbufGetRawPtr(buf), proto == 0 ? "tcp-echo" : "udp-echo", 8) == 0);
@@ -225,6 +231,7 @@ static void sourcePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         closeClient(lineGetWID(l), proto);
     else
         udpLengthMatrix(l);
+    return kInputReady;
 }
 static void sourceFinish(tunnel_t *t, line_t *l)
 {
@@ -236,18 +243,28 @@ static void echoInit(tunnel_t *t, line_t *l)
     CHECK(wwLwipEngineCurrent() == NULL);
     tunnelPrevDownstreamEst(t, l);
 }
-static void echoPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t echoPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     CHECK(wwLwipEngineCurrent() == NULL);
     tunnelPrevDownstreamPayload(t, l, buf);
+    return kInputReady;
 }
 static void absorb(tunnel_t *t, line_t *l)
 {
     (void) t;
     (void) l;
 }
-static void wireUp(tunnel_t *t, line_t *l, sbuf_t *buf)
+static void wireInit(tunnel_t *t, line_t *l)
 {
+    const wid_t wid = lineGetWID(l);
+    CHECK(t == wire && lineIsOnCurrentWorker(l) && l == tunnelchainGetWorkerPacketLine(chain, wid));
+    CHECK(! packet_initialized[wid]);
+    packet_initialized[wid] = true;
+}
+static input_result_t wireUp(tunnel_t *t, line_t *l, input_t *input)
+{
+    sbuf_t *buf = inputTake(input);
     CHECK(wwLwipEngineCurrent() == NULL);
     const uint8_t *p   = sbufGetRawPtr(buf);
     ctp_flow_key_t key = {0};
@@ -266,9 +283,11 @@ static void wireUp(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (owner == 0 && hashed != owner)
         ++routed_other[key.protocol == 6 ? 0 : 1];
     tunnelNextUpstreamPayload(t, l, buf);
+    return kInputReady;
 }
-static void wireDown(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t wireDown(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     CHECK(wwLwipEngineCurrent() == NULL);
     const wid_t    wid    = lineGetWID(l);
     uint8_t       *packet = sbufGetMutablePtr(buf);
@@ -284,6 +303,7 @@ static void wireDown(tunnel_t *t, line_t *l, sbuf_t *buf)
         ++requested_returns[wid][proto];
     }
     tunnelPrevDownstreamPayload(t, l, buf);
+    return kInputReady;
 }
 static uint16_t chooseRemotePort(unsigned proto, uint16_t local)
 {
@@ -350,8 +370,9 @@ static void setup(void *worker_ptr, void *a, void *b, void *c)
     (void) a;
     (void) b;
     (void) c;
-    wid_t         wid  = ((worker_t *) worker_ptr)->wid;
-    ctp_tstate_t *ts   = tunnelGetState(ctp);
+    wid_t         wid = ((worker_t *) worker_ptr)->wid;
+    ctp_tstate_t *ts  = tunnelGetState(ctp);
+    CHECK(packet_initialized[wid]);
     reserve_bytes[wid] = ctpDrainBudgetReserve(ts, kCtpMaxDrainBytesTotal / 2 + 1);
     rendezvous();
     CHECK(reserve_bytes[0] != reserve_bytes[1]);
@@ -413,7 +434,7 @@ int main(void)
     ptc_node.name               = ptc_name;
     ptc                         = ptc_node.createHandle(&ptc_node);
     CHECK(ptc);
-    resolver = ((ctp_tstate_t *) tunnelGetState(ctp))->domain_resolver_tunnel;
+    resolver = ((ctp_tstate_t *) tunnelGetState(ctp))->domain_resolver.instance;
     CHECK(resolver);
     source = tunnelCreate(NULL, 0, 0);
     wire   = tunnelCreate(NULL, 0, 0);
@@ -422,11 +443,10 @@ int main(void)
     source->fnEstD     = sourceEst;
     source->fnPayloadD = sourcePayload;
     source->fnFinishD  = sourceFinish;
-    source->fnPauseD   = absorb;
-    source->fnResumeD  = absorb;
-    wire->fnInitU      = absorb;
+    wire->fnInitU      = wireInit;
     wire->fnPayloadU   = wireUp;
     wire->fnPayloadD   = wireDown;
+    wire->onProtocolProgress = queueStaleUdpReply;
     echo->fnInitU      = echoInit;
     echo->fnPayloadU   = echoPayload;
     echo->fnFinishU    = absorb;
@@ -437,10 +457,18 @@ int main(void)
     tunnelBind(ptc, echo);
     tunnel_t *nodes[] = {source, resolver, ctp, wire, ptc, echo};
     chain             = twfChainCreateForWorkers(nodes, 6, true, 2);
+    // A producer can be earlier than CTP in the start traversal. Its first
+    // worker message must still follow CTP's packet Init on that worker.
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    ctp->onPrepare(ctp);
+    CHECK(! startupFailurePending());
+    CHECK(quiescenceGateIsClosedAndQuiesced(&((ctp_tstate_t *) tunnelGetState(ctp))->next_gate));
     ptc->onStart(ptc);
-    ctp->onStart(ctp);
     for (wid_t i = 0; i < 2; ++i)
         CHECK(sendWorkerMessageForceQueueWithCleanup(i, setup, NULL, NULL, NULL, NULL) == kWorkerMessageSubmitAccepted);
+    ctp->onStart(ctp);
+    CHECK(wwStartupSucceeded(wwStartupContextEnd(&startup)));
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
     CHECK(wloopRun(getWorkerLoop(0)) == kWLoopRunQuiesced);
     ctp->onQuiesceRequest(ctp, wwLifecycleProcessShutdown());

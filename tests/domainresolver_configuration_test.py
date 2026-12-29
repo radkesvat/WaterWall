@@ -30,9 +30,8 @@ def run(binary, label, nodes, valid=False, dns_options=None, diagnostic_name="Do
         (root / "core.json").write_text(json.dumps(core))
         (root / "config.json").write_text(json.dumps({"name": label, "nodes": nodes}))
         command = [binary, "--restricted-config"] if restricted else [binary]
-        reasons = (diagnostic_name, "Node Map Failure") if label == "conflicting-predecessor" else diagnostic_name
         output = check_startup(command, root, label, timeout=8, shutdown_timeout=8,
-                               error=None if valid else reasons)
+                               error=None if valid else diagnostic_name)
         require(all(text not in output for text in absent), f"{label}: restricted diagnostic disclosed a name")
         require("Segmentation fault" not in output and "Assertion" not in output, f"{label}: abnormal exit")
 
@@ -115,6 +114,14 @@ def embedded_configuration(binary, consumers):
                                                                                     "strategy": "prefer-ipv4"}),
             diagnostic_name="ConnectionToPackets")
 
+        # BlackHole accepts both layers, so only the solved application edge
+        # can expose an invalid shared DNS route before worker startup.
+        nodes = consumer_config("ConnectionToPackets")
+        nodes[1]["next"] = "resolve"
+        settings = {"mode": "chain", "servers": ["127.0.0.1:53"]}
+        nodes.append(node("resolve", "DomainResolver", settings, "app-out"))
+        run(binary, "packet-shared-dns", nodes, diagnostic_name="DNS egress must provide a layer-4 transport edge")
+
     if "Router" in consumers:
         shared = {"resolve": True, "mode": "chain", "servers": ["127.0.0.1:53"]}
         dns_rule = {"resolver-dns": True, "target": "app-out"}
@@ -193,8 +200,8 @@ def main():
     dns_entry_payload_modes(binary)
     for mode in ("omitted", "native", "direct", "direct6", "chain", "chain-default", "shared", "shared-explicit"):
         run(binary, "valid-" + mode, config(mode, "[::1]:53" if mode == "direct6" else "127.0.0.1:53"), True)
-    # TcpUdpConnector inserts private resolver preparation before its public inlet.
-    # The omitted entry must resolve that callable predecessor during chaining.
+    # An omitted DNS entry must reuse the resolved ordinary route. The combined
+    # connector selects a private preparation helper separately on each line.
     nodes = config("omitted", "127.0.0.1:53")
     nodes[2]["settings"] = {"mode": "chain", "servers": ["127.0.0.1"]}
     nodes[3] = connector("app-out")
@@ -231,12 +238,12 @@ def main():
         run(binary, label, nodes)
     nodes = config("chain", "127.0.0.1:53")
     nodes += [node("other-in", "TcpListener", {"address": "127.0.0.1", "port": 26750}, "dns-out")]
-    run(binary, "conflicting-predecessor", nodes)
+    run(binary, "conflicting-predecessor", nodes, diagnostic_name="Topology:")
     nodes = config("chain", "127.0.0.1:53")
     nodes[-1] = node("dns-out", "DomainResolver", {"mode": "chain", "servers": ["127.0.0.1"],
                                                   "dns-next": "resolve"}, "bad-out")
     nodes += [node("bad-out", "BlackHole", {"mode": "passive"})]
-    run(binary, "resolver-cycle", nodes)
+    run(binary, "resolver-cycle", nodes, diagnostic_name="Topology:")
     for field, value in (("socket-send-buffer-size", 65536), ("socket-receive-buffer-size", 65536),
                          ("sortlist", "127.0.0.0/8"), ("resolvconf-path", "/etc/resolv.conf")):
         run(binary, "unsupported-" + field, config("direct", "127.0.0.1:53"),

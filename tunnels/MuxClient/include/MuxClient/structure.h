@@ -12,7 +12,7 @@ typedef struct muxclient_worker_state_s
 {
     mux_reactive_worker_t reactive;
     muxclient_lstate_t   *owned_parents;
-    line_t               *unsatisfied_line;
+    line_t               *selectable_parent; // Timer and counter modes.
     local_idle_table_t   *keepalive_table;
     buffer_budget_t       detached_queue_budget;
     buffer_budget_t       pending_loss_queue_budget; // Child queues waiting for their first detached drain.
@@ -26,11 +26,6 @@ typedef struct muxclient_worker_state_s
     uint64_t              next_child_key;
     uint32_t              stall_retired_parents;
 } muxclient_worker_state_t;
-
-static inline bool muxclientAdmissionClosedOnWorker(const muxclient_worker_state_t *worker)
-{
-    return worker->deferred_closes.quiesced;
-}
 
 typedef struct muxclient_tstate_s
 {
@@ -70,48 +65,36 @@ enum
 
 WW_EXPORT void         muxclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *muxclientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t muxclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void muxclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void     muxclientArmKeepalive(tunnel_t *t, muxclient_lstate_t *parent);
 void     muxclientDisarmKeepalive(muxclient_lstate_t *parent);
 void     muxclientAcknowledgePong(muxclient_parent_state_t *state);
 uint64_t muxclientUnansweredPingMS(const muxclient_tstate_t *ts, const muxclient_parent_state_t *state, uint64_t now);
-void     muxclientRetireUnresponsiveParent(tunnel_t *t, muxclient_tstate_t *ts, wid_t wid, line_t **slot);
+void     muxclientRetireUnresponsiveParent(tunnel_t *t, line_t *carrier);
 
 void muxclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void muxclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void muxclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void muxclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void muxclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void muxclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
+input_result_t muxclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void muxclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void muxclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void muxclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void muxclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void muxclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
+input_result_t muxclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void muxclientLinestateInitialize(tunnel_t *t, muxclient_lstate_t *ls, line_t *l, bool is_child,
                                   mux_cid_t connection_id);
 void    muxclientLinestateDestroy(muxclient_lstate_t *ls);
 bool    muxclientCheckConnectionIsExhausted(muxclient_tstate_t *ts, muxclient_lstate_t *ls);
-void    muxclientForgetParentSelection(muxclient_tstate_t *ts, wid_t wid, line_t *parent_l);
 /* Only from child Init, so a new carrier's Init waits for the child to join. */
 line_t *muxclientGetParentLineForNewChild(tunnel_t *t, line_t *child_l);
 void    muxclientScheduleParentStatsLog(tunnel_t *t, line_t *parent_l);
 
-/**
- * Finish and release a parent line that this node owns and that has no children left.
- */
-void muxclientCloseIdleExhaustedParentLine(tunnel_t *t, muxclient_tstate_t *ts, wid_t wid, line_t *parent_l,
-                                           muxclient_lstate_t *parent_ls);
+/* Stop selection now and close once outstanding sessions and output have drained. */
+void muxclientCloseIdleExhaustedParent(muxclient_lstate_t *parent);
 
 void muxclientSetDetachedPaused(tunnel_t *t, muxclient_lstate_t *child, bool paused);
-void muxclientHandleParentLoss(tunnel_t *t, line_t *parent_l, bool notify_parent_next);
+void muxclientCloseParent(tunnel_t *t, line_t *parent_l);
 
 void muxclientRegisterParent(muxclient_tstate_t *ts, muxclient_lstate_t *ls);
-void muxclientUnregisterParent(muxclient_tstate_t *ts, muxclient_lstate_t *ls);
 void muxclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-
-void muxclientDrainParentOutput(tunnel_t *t, line_t *parent_l);

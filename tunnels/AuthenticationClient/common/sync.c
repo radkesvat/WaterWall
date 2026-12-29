@@ -55,20 +55,6 @@ static bool startRequestedPull(tunnel_t *t)
     return false;
 }
 
-bool authenticationclientSendGetAllUsers(tunnel_t *t)
-{
-    authenticationclient_tstate_t *ts = tunnelGetState(t);
-    mutexLock(&ts->control_mutex);
-    ts->pull_requested = true;
-    mutexUnlock(&ts->control_mutex);
-    if (! authenticationclientAdmitControlWork(t))
-        return false;
-    const bool sent = startRequestedPull(t);
-    if (! sent)
-        authenticationclientScheduleSyncProgress(t);
-    return sent;
-}
-
 /* A replay, a captured debt pass and the unsent suffix of an online pass
  * already own their work. Only a fresh ordinary scan consumes new demand. */
 static bool tryReport(tunnel_t *t)
@@ -95,10 +81,11 @@ static bool tryReport(tunnel_t *t)
     return allowed && authenticationclientSendUsageBatch(t, catchup);
 }
 
-/* Worker 0 chooses one step. Publish demand before dispatch: an adjacent
- * peer can acknowledge and complete the resulting refresh before we return. */
+/* Worker 0 consumes one unit of synchronization demand per turn. */
 static bool driveSync(tunnel_t *t)
 {
+    if (! authenticationclientCanProduce(t))
+        return false;
     authenticationclient_tstate_t *ts = tunnelGetState(t);
     mutexLock(&ts->control_mutex);
     const bool authenticated = ts->authenticated;
@@ -111,7 +98,7 @@ static bool driveSync(tunnel_t *t)
                                                 wloopNowMonotonicMS(getWorkerLoop(0)) >= ts->pull_retry_not_before_ms);
     /* A nonfinal page yields to its already scheduled continuation. */
     const bool continue_page =
-        ts->staging.active && (ts->staging.complete || ts->progress_timer == NULL) &&
+        ts->staging.active && (ts->staging.complete || ! tunnelWakePending(&ts->progress_timer)) &&
         authenticationclientRequestMayBeSentLocked(ts, kAuthenticationClientRequestTypeGetUsersPage);
     mutexUnlock(&ts->control_mutex);
 
@@ -157,35 +144,67 @@ void authenticationclientResumeSync(tunnel_t *t)
     authenticationclientLiveResume(t);
 }
 
-bool authenticationclientSendPushUserStats(tunnel_t *t)
+typedef struct
 {
-    authenticationclient_tstate_t *ts = tunnelGetState(t);
-    mutexLock(&ts->control_mutex);
-    ts->push_requested = true;
-    mutexUnlock(&ts->control_mutex);
-    return authenticationclientAdmitControlWork(t) && driveSync(t);
+    tunnel_t *tunnel;
+    bool      pull;
+    bool      sent;
+} sync_request_t;
+
+static void sendRequestedSync(void *context)
+{
+    sync_request_t *request = context;
+    tunnel_t       *t       = request->tunnel;
+    if (! request->pull)
+        request->sent = driveSync(t);
+    else if (authenticationclientCanProduce(t))
+    {
+        request->sent = startRequestedPull(t);
+        if (! request->sent)
+            authenticationclientScheduleSyncProgress(t);
+    }
 }
 
-void authenticationclientPingTimerCallback(wtimer_t *timer)
+// Worker 0 can receive a public request from inside a different flow.
+// Latch demand first so a busy slot can resume it on the next sync turn.
+static bool requestSync(tunnel_t *t, bool pull)
 {
-    tunnel_t *t = weventGetUserdata(timer);
-    if (UNLIKELY(t == NULL))
-    {
-        return;
-    }
+    assert(currentThreadOwnsWorker(0));
+    authenticationclient_tstate_t *ts = tunnelGetState(t);
+    mutexLock(&ts->control_mutex);
+    if (pull)
+        ts->pull_requested = true;
+    else
+        ts->push_requested = true;
+    mutexUnlock(&ts->control_mutex);
+    if (! ts->control_line)
+        return false;
+    sync_request_t request = {.tunnel = t, .pull = pull};
+    if (tunnelRunCallback(t, ts->control_line, sendRequestedSync, &request) == kTunnelCallbackBusy)
+        authenticationclientScheduleSyncProgress(t);
+    return request.sent;
+}
 
-    authenticationclient_tstate_t *ts            = tunnelGetState(t);
-    bool                           authenticated = false;
-    bool                           write_admitted = false;
+bool authenticationclientSendGetAllUsers(tunnel_t *t)
+{
+    return requestSync(t, true);
+}
 
-    if (UNLIKELY(authenticationclientCloseTimedOutControlLine(t)))
-    {
+bool authenticationclientSendPushUserStats(tunnel_t *t)
+{
+    return requestSync(t, false);
+}
+
+static void pingControl(void *context)
+{
+    tunnel_t                      *t  = context;
+    authenticationclient_tstate_t *ts = tunnelGetState(t);
+    if (authenticationclientCloseTimedOutControlLine(t))
         return;
-    }
 
     mutexLock(&ts->control_mutex);
-    write_admitted = ts->write_admitted;
-    authenticated  = ts->authenticated;
+    const bool write_admitted = ts->write_admitted;
+    const bool authenticated  = ts->authenticated;
     mutexUnlock(&ts->control_mutex);
 
     if (ts->verbose)
@@ -195,11 +214,8 @@ void authenticationclientPingTimerCallback(wtimer_t *timer)
              boolToTrueFalse(authenticated));
     }
 
-    if (UNLIKELY(! write_admitted))
-    {
-        authenticationclientScheduleReconnect(t);
+    if (! write_admitted)
         return;
-    }
     if (authenticated)
     {
         discard authenticationclientSendPing(t);
@@ -208,6 +224,16 @@ void authenticationclientPingTimerCallback(wtimer_t *timer)
     {
         discard authenticationclientSendAuthenticate(t);
     }
+}
+
+void authenticationclientPingTimerCallback(wtimer_t *timer)
+{
+    tunnel_t                      *t  = weventGetUserdata(timer);
+    authenticationclient_tstate_t *ts = tunnelGetState(t);
+    if (ts->control_line)
+        discard tunnelRunRoot(t, ts->control_line, pingControl, t);
+    else
+        authenticationclientScheduleReconnect(t);
 }
 
 /* Deadlines use monotonic milliseconds (microseconds / 1000). A disabled
@@ -241,6 +267,13 @@ bool authenticationclientStartSyncTimer(tunnel_t *t)
     return true;
 }
 
+static void syncControl(void *context)
+{
+    tunnel_t *t = context;
+    if (! authenticationclientCloseTimedOutControlLine(t))
+        authenticationclientResumeSync(t);
+}
+
 void authenticationclientSyncTimerCallback(wtimer_t *timer)
 {
     tunnel_t *t = weventGetUserdata(timer);
@@ -257,7 +290,7 @@ void authenticationclientSyncTimerCallback(wtimer_t *timer)
         authenticationclientRequiredWorkFailed(t, "sync timer reset");
         return;
     }
-    if ((! push_due && ! pull_due) || authenticationclientCloseTimedOutControlLine(t))
+    if (! push_due && ! pull_due)
         return;
 
     mutexLock(&ts->control_mutex);
@@ -275,6 +308,6 @@ void authenticationclientSyncTimerCallback(wtimer_t *timer)
         LOGD("AuthenticationClient: periodic synchronization push=%s pull=%s",
              boolToTrueFalse(push_due),
              boolToTrueFalse(pull));
-    if (push_due || pull)
-        authenticationclientResumeSync(t);
+    if ((push_due || pull) && ts->control_line)
+        discard tunnelRunRoot(t, ts->control_line, syncControl, t);
 }

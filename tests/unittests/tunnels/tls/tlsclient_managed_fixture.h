@@ -2,6 +2,7 @@
 
 #include "TlsClient/structure.h"
 #include "fixtures/managed_lines.h"
+#include "net/tunnel_flow_advanced.h"
 
 /* In-memory SSL peers drive handshake bytes explicitly. Initialize the
  * production slot at its normal dispatch point without emitting ClientHello. */
@@ -19,8 +20,9 @@ static void tlsFixtureInit(tunnel_t *tls, line_t *line)
                "failed to initialize TLS fixture line");
     ls->tunnel = tls;
     ls->line   = line;
+    tunnelRequireControlInput(tls, line, false, true);
     if (! ts->handshake_takeover_enabled)
-        tunnelStartupHold(&ls->startup, tls, line);
+        tunnelHoldUpstreamInput(tls, line);
     tunnelNextUpstreamInit(tls, line);
 }
 
@@ -38,9 +40,9 @@ static line_t *tlsFixtureOpen(tunnel_t *prev, tunnel_t *tls, tunnel_t *next, SSL
     tls->fnPayloadU              = tlsclientTunnelUpstreamPayload;
     tls->fnPayloadD              = tlsclientTunnelDownstreamPayload;
     tls->fnFinishU               = tlsclientTunnelUpstreamFinish;
+    tls->fnFinishD               = tlsclientTunnelDownstreamFinish;
     tls->onLineCleanup           = tlsclientCleanup;
-    tls->fnPauseD                = tlsclientTunnelDownstreamPause;
-    tls->fnResumeD               = tlsclientTunnelDownstreamResume;
+    tls->onRetryUpstream         = tlsclientWireReady;
     next->fnInitU                = tlsFixtureWireInit;
     tunnel_t *path[]             = {prev, tls, next};
     discard   twfChainCreate(path, ARRAY_SIZE(path), false);

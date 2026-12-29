@@ -87,7 +87,6 @@ static uint16_t            replayed_downstream_dst_ports[kExpectedSmuggleFinQueu
 static uint32_t            replayed_downstream_packet_lengths[kExpectedSmuggleFinQueueCapacity];
 static uint8_t             replay_directions[kExpectedSmuggleFinQueueCapacity * 2U];
 static uint32_t            replay_sequences[kExpectedSmuggleFinQueueCapacity * 2U];
-static uint16_t            replay_ports[kExpectedSmuggleFinQueueCapacity * 2U];
 static uint32_t            replay_count;
 static bool                reject_immediate_messages;
 static bool                g_schedule_should_fail;
@@ -186,19 +185,20 @@ void ipmanipulatorUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *b
     require(replay_count < ARRAY_SIZE(replay_directions), "replay-order capture overflow");
     replay_directions[replay_count] = 0;
     replay_sequences[replay_count]  = lwip_ntohl(tcp_header->seqno);
-    replay_ports[replay_count]      = l->routing_context.peer_source_port;
     replay_count++;
     sbufSetRecalculateChecksum(buf, false);
     lineReuseBuffer(l, buf);
 }
 
-void ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     downstream_entry_packets++;
     normal_downstream_packets++;
     sbufSetRecalculateChecksum(buf, false);
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 void ipmanipulatorDownstreamPayloadAfterSmuggleFin(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -229,7 +229,6 @@ void ipmanipulatorDownstreamPayloadAfterSmuggleFin(tunnel_t *t, line_t *l, sbuf_
     require(replay_count < ARRAY_SIZE(replay_directions), "replay-order capture overflow");
     replay_directions[replay_count] = 1;
     replay_sequences[replay_count]  = lwip_ntohl(tcp_header->seqno);
-    replay_ports[replay_count]      = l->routing_context.peer_source_port;
     replay_count++;
     sbufSetRecalculateChecksum(buf, false);
     lineReuseBuffer(l, buf);
@@ -262,11 +261,13 @@ void ipmanipulatorEmitUpstreamPreservingTuple(tunnel_t *t, line_t *l, sbuf_t *bu
     forward(t, l, buf);
 }
 
-static void receiveMirroredFin(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receiveMirroredFin(tunnel_t *t, line_t *l, input_t *input)
 {
     discard t;
+    discard l;
     mirrored_fin_packets++;
-    lineReuseBuffer(l, buf);
+    inputDrop(input);
+    return kInputReady;
 }
 
 static void envSetup(test_env_t *env)
@@ -375,12 +376,12 @@ static tunnel_t *createTestTunnel(tunnel_t *normal_upstream, tunnel_t *normal_do
     require(t != NULL, "failed to allocate test tunnel");
 
     ((ipmanipulator_tstate_t *) tunnelGetState(t))->mtu = 1500;
-    normal_downstream->onIndex = normal_upstream->onIndex = fin_branch->onIndex = tunnelDefaultOnIndex;
     tunnelBind(normal_downstream, t);
     tunnelBind(t, normal_upstream);
     tunnelBindDown(t, fin_branch);
     tunnel_t *path[] = {normal_downstream, t, normal_upstream, fin_branch};
     discard   twfChainCreateForWorkers(path, ARRAY_SIZE(path), true, 2);
+    t->fnPayloadD                             = ipmanipulatorDownstreamPayload;
     fin_branch->fnPayloadU                    = receiveMirroredFin;
     ipmanipulator_tstate_t *state             = tunnelGetState(t);
     state->trick_smuggle_fin                  = true;
@@ -606,7 +607,7 @@ static void testUnrelatedFlowPasses(void)
     sbuf_t *unrelated_reverse = makeTcpPacket(0, 0xC0000202, 443, 0x0A000002, 23456, 400, 312, TCP_ACK | TCP_PSH, 12);
     require(! smugglefintrickDownstreamPayload(t, line, unrelated_reverse),
             "unrelated reverse flow was consumed by smuggle-fin");
-    ipmanipulatorDownstreamPayload(t, line, unrelated_reverse);
+    tunnelDownstreamPayload(t, line, unrelated_reverse);
     require(normal_downstream_packets == 1, "unrelated reverse flow was held behind the paused flow");
 
     runTimedMessage(0);
@@ -752,12 +753,9 @@ static void testCrossWorkerReversePacketQueuesOnOwner(void)
 
     resetCounters();
     testWorkerBindWID(0);
-    owner_line->routing_context.peer_source_port = 321;
     startPausedFlow(t, owner_line);
-    owner_line->routing_context.peer_source_port = 322;
 
     testWorkerBindWID(1);
-    foreign_line->routing_context.peer_source_port = 323;
     sbuf_t *reverse = makeTcpPacket(1, 0xC0000201, 443, 0x0A000001, 12345, 200, 110, TCP_ACK | TCP_PSH, 8);
     sbufSetRecalculateChecksum(reverse, true);
     require(smugglefintrickDownstreamPayload(t, foreign_line, reverse),
@@ -769,7 +767,6 @@ static void testCrossWorkerReversePacketQueuesOnOwner(void)
     require(findPausedFixtureFlow(state)->queued_packets_count == 1,
             "cross-worker reverse packet changed the owner queue before its callback");
 
-    foreign_line->routing_context.peer_source_port = 324;
     runImmediateMessage(0);
     require(findPausedFixtureFlow(state)->queued_packets_count == 2,
             "cross-worker reverse packet was not queued on the owner worker");
@@ -787,8 +784,8 @@ static void testCrossWorkerReversePacketQueuesOnOwner(void)
             "cross-worker flow replayed packets out of queue order");
     require(replay_sequences[0] == 100 && replay_sequences[1] == 200, "cross-worker flow replayed the wrong packets");
     require(replayed_downstream_checksum_intents[0], "cross-worker downstream replay lost its saved checksum request");
-    require(replay_ports[0] == 321 && replay_ports[1] == 323 && owner_line->routing_context.peer_source_port == 322,
-            "cross-worker pause mixed the original routes or changed the owner's live endpoint");
+    require(replayed_downstream_src_ports[0] == 443 && replayed_downstream_dst_ports[0] == 12345,
+            "cross-worker pause changed the reply ports");
 
     destroyTestTunnel(t);
 }

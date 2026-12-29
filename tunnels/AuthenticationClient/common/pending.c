@@ -147,26 +147,13 @@ void authenticationclientRemovePendingById(tunnel_t *t, uint32_t correlation_id)
 bool authenticationclientCloseTimedOutControlLine(tunnel_t *t)
 {
     authenticationclient_tstate_t         *ts      = tunnelGetState(t);
-    /* Request, ping and sync timers all start here. Let the existing
-     * close own an expired generation, including its retry and cleanup. */
-    if (ts->control_line && ! authenticationclientAdmitControlWork(t))
-        return true;
     authenticationclient_pending_request_t pending = {0};
-    line_t                                *line    = NULL;
     const uint64_t                         now_ms  = wloopNowMonotonicMS(getWorkerLoop(0));
-
     mutexLock(&ts->control_mutex);
-    if (UNLIKELY(ts->control_line != NULL && authenticationclientPendingFindTimedOutLocked(ts, now_ms, &pending)))
-    {
-        line = ts->control_line;
-        lineRef(line);
-    }
+    const bool timed_out = authenticationclientPendingFindTimedOutLocked(ts, now_ms, &pending);
     mutexUnlock(&ts->control_mutex);
-
-    if (LIKELY(line == NULL))
-    {
+    if (! timed_out)
         return false;
-    }
 
     LOGW("AuthenticationClient: request type %u with correlation id %u timed out after %" PRIu64 " ms; reconnecting",
          (unsigned int) pending.request_type,
@@ -174,7 +161,6 @@ bool authenticationclientCloseTimedOutControlLine(tunnel_t *t)
          now_ms - pending.created_at_ms);
 
     authenticationclientRecordFailure(t, kAuthenticationClientFailureTimeout, pending.request_type);
-    authenticationclientCloseControlLine(t, line);
-    lineUnref(line);
+    authenticationclientCloseControlLine(t, ts->control_line);
     return true;
 }

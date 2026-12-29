@@ -55,13 +55,15 @@ static void closeIngress(wg_server_fixture_t *f, line_t *line)
     discard tosSetCurrentWorker(previous);
 }
 
-static void echoPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t echoPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t              *packet = inputTake(input);
     const user_handle_t *user = lineGetCurrentUser(line);
     twfRequire(user != NULL && user->user_id == expected_user && sbufGetLength(packet) == 1,
                "UDP payload reached the wrong inner account");
     ++echoed;
     tunnelPrevDownstreamPayload(t, line, packet);
+    return kInputReady;
 }
 
 static void receiveEcho(void *context, sbuf_t *packet, wireguard_peer_t *peer)
@@ -77,10 +79,10 @@ static void receiveEcho(void *context, sbuf_t *packet, wireguard_peer_t *peer)
     reuseBuffer(packet);
 }
 
-static void outputOnIngress(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t outputOnIngress(tunnel_t *t, line_t *line, input_t *input)
 {
     twfRequire(line == wg_fixture->ingress[lineGetWID(line)], "reply selected another peer's ingress");
-    wgAdapterPayload(t, line, packet);
+    return wgAdapterPayload(t, line, input);
 }
 
 static user_t *addAccount(wg_server_fixture_t *f, unsigned index)

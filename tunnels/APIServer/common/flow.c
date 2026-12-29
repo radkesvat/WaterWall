@@ -1,12 +1,19 @@
 #include "APIServer/structure.h"
 #include "loggers/network_logger.h"
+#include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
 
 enum
 {
     kApiOutputChunk = 16 * 1024
 };
 
-static void sessionTimer(wtimer_t *timer);
+static void continueSession(void *userdata)
+{
+    apiserver_lstate_t *ls = userdata;
+    apiserverProgress(ls->tunnel, ls->line);
+}
 
 static const char *dispatchError(node_api_dispatch_status_t status)
 {
@@ -79,75 +86,48 @@ static uint64_t minimum(uint64_t current, uint64_t value)
 
 bool apiserverArmTimer(apiserver_lstate_t *ls)
 {
-    assert(! ls->quiesced);
     uint64_t now = nodeApiNowMs();
     uint64_t due = UINT64_MAX;
     due          = minimum(due, ls->frame_deadline);
     due          = minimum(due, ls->output_deadline);
     for (api_request_t *r = ls->requests; r; r = r->next)
         due = minimum(due, r->deadline_ms);
-    if (! ls->requests && ! ls->input_head && ! ls->frame_deadline && ! ls->output)
+    if (! ls->requests && ! ls->input_fragments && ! ls->frame_deadline && ! ls->output)
         due = minimum(due, ls->idle_deadline);
     if (due == UINT64_MAX)
     {
         /* A bounded turn can leave only raw input for its continuation. */
-        wtimerDeleteAndClear(&ls->timer);
+        tunnelWakeCancel(&ls->deadline);
         return true;
     }
     uint64_t wait = due > now ? due - now : 1;
     if (wait > UINT32_MAX)
         wait = UINT32_MAX;
-    wloop_t *loop = getWorkerLoop(lineGetWID(ls->line));
-    if (ls->timer)
+    if (tunnelWakePending(&ls->deadline))
     {
-        /* Reset uses the owner's cached time, including outside loop dispatch.
-         * It also suppresses an obsolete due-pending delivery. */
-        wloopUpdateTime(loop);
-        return wtimerReset(ls->timer, (uint32_t) wait);
+        // Reset uses cached loop time and suppresses a pending obsolete expiry.
+        wloopUpdateTime(getCurrentWorkerLoop());
+        return tunnelTimerReset(&ls->deadline, (uint32_t) wait);
     }
-    ls->timer = wtimerAdd(loop, sessionTimer, (uint32_t) wait, 1);
-    if (! ls->timer)
-        return false;
-    weventSetUserData(ls->timer, ls);
-    return true;
-}
-
-/* Session cleanup cancels the timer and continuation on the owner.
- * The return hop can still retire before its Finish reaches the gateway. */
-static void continueSession(void *userdata)
-{
-    apiserver_lstate_t *ls = userdata;
-    if (lineCanStartWork(ls->line, ls->tunnel))
-        apiserverProgress(ls->tunnel, ls->line);
-}
-
-static bool waitingToWrite(apiserver_lstate_t *ls)
-{
-    return tunnelNeighborPayloadBlocked(ls->tunnel, ls->line, false) ||
-           tunnelPressurePending(ls->tunnel, ls->line, false);
+    return tunnelTimerArm(
+        ls->tunnel, ls->line, &ls->deadline, (uint32_t) wait, false, kTunnelWakeOrdinary, continueSession, ls);
 }
 
 static bool scheduleRunnableWork(apiserver_lstate_t *ls)
 {
     const apiserver_tstate_t *ts         = tunnelGetState(ls->tunnel);
-    const bool                parse_more = ls->input_head && ls->request_count < ts->limits.max_queued_requests + 1 &&
+    const bool parse_more = ls->input_fragments && ls->request_count < ts->limits.max_queued_requests + 1 &&
                             ! (ls->requests_tail && ls->requests_tail->close);
     const bool request_ready = ls->requests && ! ls->job && ! ls->output;
-    if (! parse_more && ! request_ready && ! (ls->output && ! ls->output_paused))
+    const bool output_ready  = ls->output && ! tunnelRetryPending(ls->tunnel, ls->line, false);
+    if (! parse_more && ! request_ready && ! output_ready)
         return true;
-    if (! parse_more && ! tunnelDispatchHasRunnableEntries(ls->line))
-    {
-        // The gateway still owns the encoded bytes behind an empty gate.
-        // A later operation must also wait for a previous response handed
-        // to WW. It may have a side effect even if no reply can reach us.
-        if (ls->output && waitingToWrite(ls))
-            return tunnelDecide(
-                ls->tunnel, ls->line, false, kTunnelDecisionWritable, false, &ls->delivery, continueSession, ls);
-        if (request_ready && tunnelPayloadPending(ls->line, false))
-            return tunnelDecide(
-                ls->tunnel, ls->line, false, kTunnelDecisionDelivery, false, &ls->delivery, continueSession, ls);
-    }
-    return wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->continuation, continueSession, ls);
+    // A later operation may have a side effect. A writable first hop
+    // alone cannot establish delivery of the previous response.
+    if (! parse_more && request_ready && ! tunnelDispatchHasRunnableEntries(ls->line) &&
+        tunnelPayloadPending(ls->line, false))
+        return tunnelNotifyDelivery(ls->tunnel, ls->line, false, false);
+    return tunnelDefer(ls->tunnel, ls->line, &ls->continuation, kTunnelWakeOrdinary, continueSession, ls);
 }
 
 static bool checkDeadlines(apiserver_lstate_t *ls)
@@ -188,7 +168,7 @@ static bool checkDeadlines(apiserver_lstate_t *ls)
         if (! apiserverPublishResponse(ls, "timeout", NULL, kApiResultError, NULL, 0))
             return false;
     }
-    if (! ls->requests && ! ls->input_head && ! ls->frame_deadline && ! ls->output && now >= ls->idle_deadline)
+    if (! ls->requests && ! ls->input_fragments && ! ls->frame_deadline && ! ls->output && now >= ls->idle_deadline)
     {
         LOGD("APIServer: closing idle session (idle_timeout_ms=%u)",
              ((apiserver_tstate_t *) tunnelGetState(ls->tunnel))->limits.idle_timeout_ms);
@@ -197,18 +177,11 @@ static bool checkDeadlines(apiserver_lstate_t *ls)
     return true;
 }
 
-static void releaseInput(void *userdata)
-{
-    apiserver_lstate_t *ls = userdata;
-    ls->input_paused       = false;
-    tunnelPrevDownstreamResume(ls->tunnel, ls->line);
-}
-
 static bool pressure(apiserver_lstate_t *ls)
 {
     apiserver_tstate_t *ts     = tunnelGetState(ls->tunnel);
-    bool                paused = ls->input_paused && ! tunnelFeedbackPending(&ls->release);
-    /* Copied incomplete bytes remain hard input, but need further producer input
+    bool                paused = ls->input_limited;
+    /* Gathered incomplete bytes remain hard input, but need further producer input
      * to complete. Only queued work and raw backlog exert byte pressure. */
     assert(ls->input_bytes >= ls->header_size + ls->frame_used);
     size_t pressure_bytes = ls->input_bytes - (ls->header_size + ls->frame_used);
@@ -233,32 +206,21 @@ static bool pressure(apiserver_lstate_t *ls)
         paused = false;
     tunnel_t *t      = ls->tunnel;
     line_t   *line   = ls->line;
+    /* A queued parser turn or a completed request can release raw input.
+     * The gathered prefix itself still needs another arrival. */
+    tunnelSetInputDrainable(t, line, true, ls->input_fragments && ! ls->frame_used);
     // Predictive pressure alone must still let a fragmented length
     // arrive. A smaller declared frame can release the hold immediately.
     const bool need_header = needs_room && ls->header_size < sizeof(ls->header) &&
-                             ls->request_count < ts->limits.max_queued_requests + 1 && ! ls->input_head &&
+                             ls->request_count < ts->limits.max_queued_requests + 1 && ! ls->input_fragments &&
                              completed_bytes <= ts->limits.max_input_bytes - sizeof(ls->header);
-    const bool block = paused && ! need_header;
-    if (block != ls->input_blocked)
-    {
-        ls->input_blocked = block;
-        (block ? tunnelBlockUpstreamPayload : tunnelUnblockUpstreamPayload)(t, line);
-    }
-    if (paused)
-    {
-        tunnelCancelFeedback(&ls->release);
-        if (! ls->input_paused)
-        {
-            ls->input_paused = true;
-            tunnelPrevDownstreamPause(t, line);
-        }
-    }
-    else if (ls->input_paused && ! tunnelFeedbackPending(&ls->release))
-    {
-        if (tunnelReceiverPayloadPending(t, line, true))
-            return tunnelDecide(t, line, true, kTunnelDecisionInputDrained, false, &ls->release, releaseInput, ls);
-        releaseInput(ls);
-    }
+    ls->input_limited = paused;
+    if (! paused)
+        tunnelReleaseUpstreamInput(t, line);
+    else if (need_header)
+        tunnelHoldPressure(t, line, true);
+    else
+        tunnelHoldUpstreamInput(t, line);
     return tunnelCanSend(t, line, false);
 }
 
@@ -269,25 +231,20 @@ static bool clientAttached(apiserver_lstate_t *ls)
 {
     if (tunnelCanSend(ls->tunnel, ls->line, false))
         return true;
-    if (ls->input_blocked)
-    {
-        ls->input_blocked = false;
-        tunnelUnblockUpstreamPayload(ls->tunnel, ls->line);
-    }
+    tunnelReleaseUpstreamInput(ls->tunnel, ls->line);
     return false;
 }
 
 void apiserverProgress(tunnel_t *t, line_t *line)
 {
     apiserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->quiesced || ! clientAttached(ls))
+    if (! clientAttached(ls))
         return;
     /* This call services the pending turn. Any remaining work must yield to
      * a new snapshot, even if the old continuation was already captured. */
-    tunnelCancelFeedback(&ls->delivery);
-    if (wloopDeferPending(&ls->continuation))
-        discard wloopDeferCancel(getWorkerLoop(lineGetWID(line)), &ls->continuation);
-    bool     good         = checkDeadlines(ls) && apiserverParseInput(ls);
+    tunnelCancelNotify(t, line, false, kNotifyDelivery);
+    tunnelWakeCancel(&ls->continuation);
+    bool good = checkDeadlines(ls) && (! ls->input_fragments || apiserverParseInput(ls, tunnelInput(t, line, true)));
     size_t   output_bytes = 0;
     unsigned responses    = 0;
     while (good && responses < kApiTurnFrames)
@@ -298,8 +255,14 @@ void apiserverProgress(tunnel_t *t, line_t *line)
                 break;
             good = startRequest(ls);
         }
-        if (! good || ! ls->output || ls->output_paused || output_bytes >= kApiTurnBytes || waitingToWrite(ls))
+        if (! good || ! ls->output || output_bytes >= kApiTurnBytes)
             break;
+        tunnel_progress_t writer = tunnelWriteDownstream(t, line);
+        if (writer != kTunnelFlowProceed)
+        {
+            good = writer == kTunnelFlowWaiting;
+            break;
+        }
         size_t n = ls->output_size - ls->output_offset;
         n        = min(n, min((size_t) kApiOutputChunk, kApiTurnBytes - output_bytes));
         buffer_pool_fit_t fit;
@@ -353,12 +316,29 @@ void apiserverProgress(tunnel_t *t, line_t *line)
     }
 }
 
-static void sessionTimer(wtimer_t *timer)
+typedef struct
 {
-    apiserver_lstate_t *ls = weventGetUserdata(timer);
-    assert(ls && ls->timer == timer);
-    ls->timer = NULL; /* Due one-shot belongs to pending-event reclamation. */
-    continueSession(ls);
+    apiserver_lstate_t     *session;
+    const node_api_reply_t *reply;
+} api_completion_t;
+
+static void completeSession(void *userdata)
+{
+    const api_completion_t *completion = userdata;
+    apiserver_lstate_t     *ls         = completion->session;
+    const node_api_reply_t *reply      = completion->reply;
+    if (! clientAttached(ls))
+        return;
+    node_api_job_t *job = ls->job;
+    ls->job             = NULL;
+    nodeApiJobRelease(job); /* Completion still owns its independent job reference. */
+    if (! apiserverPublishResponse(
+            ls, dispatchError(reply->status), reply->operation, reply->result_code, reply->body, reply->body_size))
+    {
+        tunnelFailLine(ls->tunnel, ls->line);
+        return;
+    }
+    apiserverProgress(ls->tunnel, ls->line);
 }
 
 void apiserverComplete(void *context, uint64_t session, uint64_t request, const node_api_reply_t *reply)
@@ -370,19 +350,9 @@ void apiserverComplete(void *context, uint64_t session, uint64_t request, const 
     for (; ls; ls = ls->next)
         if (ls->session_token == session)
             break;
-    if (! ls || ls->request_token != request || ! ls->job || ls->quiesced || ! lineCanStartWork(ls->line, t) ||
-        ! clientAttached(ls))
+    if (! ls || ls->request_token != request || ! ls->job)
         return;
-    node_api_job_t *job = ls->job;
-    ls->job             = NULL;
-    nodeApiJobRelease(job); /* Completion still owns its independent job reference. */
-    line_t *line = ls->line;
-    if (! apiserverPublishResponse(
-            ls, dispatchError(reply->status), reply->operation, reply->result_code, reply->body, reply->body_size))
-    {
-        tunnelFailLine(t, line);
-        return;
-    }
-    /* Encoding the reply above cannot call out or replace the session. */
-    apiserverProgress(t, line);
+    // Completion always arrives by worker message. The reply is borrowed until this call returns.
+    api_completion_t completion = {.session = ls, .reply = reply};
+    discard          tunnelRunRoot(t, ls->line, completeSession, &completion);
 }

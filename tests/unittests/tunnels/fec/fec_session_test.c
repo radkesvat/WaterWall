@@ -7,8 +7,10 @@
 #include "FecServer/interface.h"
 #include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
-#include "net/datagram_peer.h"
+#include "fixtures/payload_gate.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
 #include "wevent.h"
 #include "wloop_internal.h"
 
@@ -33,12 +35,23 @@ static struct
     tunnel_t       *tunnels[kNodes];
     tunnel_chain_t *chain;
     line_t         *line;
-    bool            reply, finish_on_wire, finish_on_plain, reject_server;
-    sbuf_t         *wire[48];
+    bool            reply, finish_on_wire, finish_on_plain, reject_server, tcp_carrier;
+    sbuf_t         *wire[65];
+    buffer_queue_t *staged;
     unsigned        emitted, delivered, received[256], inits, owner_finishes, service_finishes;
     size_t          lengths[256];
-    unsigned        timers, pauses, resumes, feedback;
+    unsigned        timers, reactions, feedback;
 } fixture;
+
+/* Observe the real output queue so the budget cases can bind a tight
+ * allowance while a held writer owns the first datagram. */
+bool __real_bufferqueueTryPushBack(buffer_queue_t *queue, sbuf_t **buf);
+bool __wrap_bufferqueueTryPushBack(buffer_queue_t *queue, sbuf_t **buf);
+bool __wrap_bufferqueueTryPushBack(buffer_queue_t *queue, sbuf_t **buf)
+{
+    fixture.staged = queue;
+    return __real_bufferqueueTryPushBack(queue, buf);
+}
 
 static uint64_t clock_us = 100000000;
 
@@ -69,6 +82,9 @@ static void serviceInit(tunnel_t *t, line_t *line)
     require(t == fixture.tunnels[kService] && lineIsAlive(line), "wrong service Init");
     require(addresscontextGetTransportOffer(lineGetDestinationAddressContext(line)) == kAddressContextTransportUdp,
             "server did not commit UDP before Init");
+    /* A datagram-to-stream adapter can select TCP for its next hop. */
+    if (fixture.tcp_carrier)
+        addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
     ++fixture.inits;
 }
 
@@ -84,26 +100,36 @@ static void ownerFinish(tunnel_t *t, line_t *line)
     ++fixture.owner_finishes;
 }
 
-static void serviceClose(tunnel_t *t, line_t *line)
+static input_result_t serviceClose(tunnel_t *self, line_t *line, input_t *input)
 {
-    tunnelCloseFrom(t, line);
+    sbuf_t *buf = inputTake(input);
+    require(sbufGetLength(buf) == 1 && *sbufGetRawPtr(buf) == 'X', "unexpected service trigger");
+    lineReuseBuffer(line, buf);
+    tunnelCloseFrom(self, line);
+    return kInputReady;
 }
 
-static void capture(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t capture(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     require(t == fixture.tunnels[kWire] && lineIsAlive(line), "wire output after close");
     require(fixture.emitted < ARRAY_SIZE(fixture.wire), "unexpected extra wire output");
-    require(fixture.resumes == fixture.feedback, "independent parity overtook pending pressure feedback");
+    require(fixture.reactions == (fixture.feedback ? fixture.feedback + 1 : 0),
+            "independent parity overtook pending feedback");
     fixture.wire[fixture.emitted++] = buf;
     if (fixture.finish_on_wire)
     {
-        tunnelNextUpstreamPause(t, line);
+        sbuf_t *trigger = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+        sbufSetLength(trigger, 1);
+        *sbufGetMutablePtr(trigger) = 'X';
+        tunnelUpstreamPayload(fixture.tunnels[kService], line, trigger);
         require(! fixture.owner_finishes && lineRunnableEventCount(line) != 0,
                 "reverse Finish interrupted the timer handoff");
     }
+    return kInputReady;
 }
 
-static void plain(tunnel_t *t, line_t *line, sbuf_t *buf)
+static void checkPlain(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     require(lineIsAlive(line) && t == fixture.tunnels[fixture.reply ? kSource : kService], "wrong delivery target");
     const uint8_t *bytes = sbufGetRawPtr(buf);
@@ -118,11 +144,17 @@ static void plain(tunnel_t *t, line_t *line, sbuf_t *buf)
         tunnelCloseFrom(t, line);
 }
 
+static input_result_t plain(tunnel_t *t, line_t *line, input_t *input)
+{
+    checkPlain(t, line, inputTake(input));
+    return kInputReady;
+}
+
 static line_t *openLine(void)
 {
-    line_t *line              = twfObservedLine(fixture.tunnels[kSource]);
-    line->wants_datagram_peer = fixture.reply;
+    line_t *line = twfObservedLine(fixture.tunnels[kSource]);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), IP_PROTO_UDP);
+    addresscontextDomainSetConstMem(lineGetDestinationAddressContext(line), "logical.example", 15);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
     const unsigned before = fixture.inits;
     tunnelNextUpstreamInit(fixture.tunnels[kSource], line);
@@ -141,14 +173,13 @@ static void closeLine(line_t *line)
     twfReleaseObservedLine(line);
 }
 
-static void setupRoute(bool reply, const char *client, const char *server, bool ingress)
+static void setupRoute(bool reply, const char *client, const char *server, bool ingress, bool tcp_carrier)
 {
     memoryZero(&fixture, sizeof(fixture));
     fixture.reply           = reply;
+    fixture.tcp_carrier     = tcp_carrier;
     fixture.timers          = twfComponentTimers(getWorkerLoop(0));
-    fixture.nodes[kSource]  = (node_t) {.type                  = stringDuplicate("Source"),
-                                        .flags                 = kNodeFlagChainHead,
-                                        .required_padding_left = sizeof(datagram_peer_t)};
+    fixture.nodes[kSource]  = (node_t) {.type = stringDuplicate("Source"), .flags = kNodeFlagChainHead};
     if (ingress)
         fixture.nodes[kIngress] = (node_t) {.type = stringDuplicate("Ingress")};
     fixture.nodes[kClient]  = nodeFecClientGet();
@@ -177,7 +208,6 @@ static void setupRoute(bool reply, const char *client, const char *server, bool 
         route[count++] = t;
     }
     fixture.tunnels[kWire]->fnInitU      = wireInit;
-    fixture.tunnels[kService]->fnPauseU  = serviceClose;
     fixture.tunnels[kSource]->fnPayloadD = plain;
     fixture.tunnels[kSource]->fnFinishD  = ownerFinish;
     fixture.tunnels[kWire]->fnPayloadU = fixture.tunnels[kWire]->fnPayloadD = capture;
@@ -190,14 +220,17 @@ static void setupRoute(bool reply, const char *client, const char *server, bool 
 
 static void setup(bool reply, const char *client, const char *server)
 {
-    setupRoute(reply, client, server, false);
+    setupRoute(reply, client, server, false, false);
 }
 
 static void teardown(void)
 {
     if (fixture.line)
         closeLine(fixture.line);
-    require(fixture.timers == twfComponentTimers(getWorkerLoop(0)), "FEC timer survived line retirement");
+    // Full worker quiescence also stops the system load sampler.
+    wloop_t *loop = getWorkerLoop(0);
+    require((wloopIsQuiescing(loop) ? 0 : fixture.timers) == twfComponentTimers(loop),
+            "FEC timer survived line retirement");
     for (unsigned i = 0; i < fixture.emitted; ++i)
         bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), fixture.wire[i]);
     const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
@@ -207,7 +240,6 @@ static void teardown(void)
         tunnel_t *t = fixture.tunnels[i];
         if (t == NULL)
             continue;
-        t->onWorkerStop(t, 0, context);
         t->onDestroy(t, context);
     }
     for (unsigned i = 0; i < kNodes; ++i)
@@ -291,77 +323,38 @@ static void caseSettings(void)
 static const char four_two[] = "{\"data-shards\":4,\"parity-shards\":2}";
 static const char two_one[]  = "{\"data-shards\":2,\"parity-shards\":1}";
 
-static const char *const peers[] = {"2001:db8::8", "192.0.2.7"};
-
-static sbuf_t *withPeer(sbuf_t *buf, unsigned index)
+static input_result_t captureReply(tunnel_t *owner, line_t *line, input_t *input)
 {
-    sockaddr_u sender = {0};
-    sockaddrSetIpAddressPort(&sender, peers[index], 8010 + index);
-    buf = sbufEnsureHeadroom(getCurrentWorkerBufferPool(), buf, sizeof(datagram_peer_t));
-    datagramPeerStore(buf, &sender);
-    return buf;
+    sbuf_t *buf = inputTake(input);
+    /* The second block's first original immediately recovers its missing peer.
+     * The final singleton repair delivers one more original. */
+    const uint8_t expected[] = {0, 1, 2, 3, 4};
+    const uint8_t tag        = sbufGetLength(buf) ? sbufGetRawPtr(buf)[0] : 0;
+    require(line == fixture.line && fixture.delivered < ARRAY_SIZE(expected) && tag == expected[fixture.delivered],
+            "reordered, duplicated or misdirected FEC reply");
+    checkPlain(owner, line, buf);
+    return kInputReady;
 }
 
-static void checkPeer(sbuf_t *buf, unsigned index)
+static void caseReplyRecovery(void)
 {
-    address_context_t actual = {0}, expected = {0};
-    if (index < ARRAY_SIZE(peers))
-    {
-        require(addresscontextSetIpAddressPort(&expected, peers[index], 8010 + index), "invalid peer");
-        require(datagramPeerTake(buf, &actual) && actual.port == expected.port &&
-                    ipAddrEqualsExact(&actual.ip_address, &expected.ip_address),
-                "FEC original lost its actual UDP sender");
-    }
-    require(! datagramPeerTake(buf, &actual), "generated or consumed datagram still reports a sender");
-}
-
-static void captureReply(tunnel_t *owner, line_t *line, sbuf_t *buf)
-{
-    // The second direct original also completes a repair. Neither recovered
-    // reply, including a singleton, has an observed sender of its own.
-    const unsigned expected[] = {0, 1, 1, 2, 2};
-    require(fixture.delivered < ARRAY_SIZE(expected), "duplicate FEC reply");
-    checkPeer(buf, expected[fixture.delivered]);
-    plain(owner, line, buf);
-}
-
-static void caseReplySender(void)
-{
-    testCaseSet("FEC sender metadata belongs to the individual original");
+    testCaseSet("FEC replaces storage for reversed originals, empty replies and recovered rows");
     setup(true, two_one, two_one);
     fixture.tunnels[kSource]->fnPayloadD = captureReply;
-    address_context_t *destination       = lineGetDestinationAddressContext(fixture.line);
-    require(addresscontextSetIpAddressPortProtocol(destination, "192.0.2.1", 53, IP_PROTO_UDP), "invalid route");
-    for (unsigned i = 0; i < 2; ++i)
-    {
-        sbuf_t *reply = bufferpoolGetSmallBuffer(getCurrentWorkerBufferPool());
-        if (i == 0)
-        {
-            fixture.lengths[1] = 1;
-            sbufSetLength(reply, 1);
-            sbufGetMutablePtr(reply)[0] = 1;
-        }
-        tunnelPrevDownstreamPayload(fixture.tunnels[kService], fixture.line, withPeer(reply, 1 - i));
-    }
+    sendDatagram(fixture.line, 1, 1);
+    sendDatagram(fixture.line, 0, 0);
     require(fixture.emitted == 3, "missing original or parity");
-    checkPeer(fixture.wire[0], 1);
-    checkPeer(fixture.wire[1], 0);
-    checkPeer(fixture.wire[2], 2);
-
-    // Inject replies out of order, as separate binding reads on the same line.
-    inject(fixture.line, withPeer(copyPacket(1), 0));
-    inject(fixture.line, withPeer(copyPacket(0), 1));
+    replay(1);
+    replay(0);
     sendDatagram(fixture.line, 2, 9);
     sendDatagram(fixture.line, 3, 5);
-    inject(fixture.line, withPeer(copyPacket(5), 0));
-    inject(fixture.line, withPeer(copyPacket(3), 1));
+    replay(5);
+    replay(3);
     sendDatagram(fixture.line, 4, 7);
     advance(20);
     require(fixture.emitted == 8, "timed repair lost a reply");
-    checkPeer(fixture.wire[7], 2);
-    inject(fixture.line, withPeer(copyPacket(7), 1));
-    require(fixture.delivered == 5 && fixture.received[3] == 1 && fixture.received[4] == 1 && destination->port == 53,
-            "reply routing, repair or delivery changed");
+    replay(7);
+    require(fixture.delivered == 5, "a direct or recovered reply was lost");
     teardown();
 }
 
@@ -503,6 +496,16 @@ static void caseRestart(void)
     teardown();
 }
 
+static input_result_t restartWireReply(tunnel_t *wire, line_t *line, input_t *input)
+{
+    // Observe every server send on its original line, including a late
+    // repair. Only the replayed copies on the new client line pass through.
+    if (line == fixture.line)
+        return capture(wire, line, input);
+    inputForward(input);
+    return kInputReady;
+}
+
 static void caseRestartReplies(void)
 {
     testCaseSet("restarting a client retires pending reverse parity and rejects stale replies");
@@ -529,10 +532,13 @@ static void caseRestartReplies(void)
     // The old reply and its repair have already left the server. Keep
     // both in WW across the request that changes the server's peer.
     fixture.reply = true;
-    tunnelBlockDownstreamPayload(fixture.tunnels[kClient], fresh);
-    inject(fresh, copyPacket(3));
-    inject(fresh, copyPacket(5));
-    require(lineQueuedPayloadCount(fresh, false) == 2, "stale reply did not wait at the client");
+    twf_payload_gate_t gate = {0};
+    tunnel_t          *wire = fixture.tunnels[kWire];
+    wire->fnPayloadD        = restartWireReply;
+    twfParkPayload(&gate, wire, fresh, false);
+    tunnelDownstreamPayload(wire, fresh, copyPacket(3));
+    tunnelDownstreamPayload(wire, fresh, copyPacket(5));
+    require(lineQueuedPayloadCount(fresh, false) == 2, "stale reply did not wait on the wire");
     fixture.reply = false;
     replay(7);
     replay(8);
@@ -540,7 +546,7 @@ static void caseRestartReplies(void)
     require(fixture.emitted == 10 && fixture.delivered == 4, "server sent old parity after a client restart");
 
     fixture.reply = true;
-    tunnelUnblockDownstreamPayload(fixture.tunnels[kClient], fresh);
+    twfReleasePayload(&gate);
     require(! tunnelPayloadPending(fresh, false) && fixture.delivered == 4,
             "queued parity recovered an old reply after the peer changed");
     inject(fresh, copyPacket(4));
@@ -645,145 +651,119 @@ static void caseRefusal(void)
     teardown();
 }
 
-static void captureRoute(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t captureQueued(tunnel_t *t, line_t *line, input_t *incoming)
 {
-    const unsigned     i      = fixture.emitted;
-    routing_context_t *route  = lineGetRoutingContext(line);
-    const bool         nested = i == 1;
-    require(route->src_ctx.domain != NULL && ! route->src_ctx.domain_constant &&
-                strcmp(route->src_ctx.domain, nested ? "inner" : "first") == 0 && route->dest_ctx.domain != NULL &&
-                strcmp(route->dest_ctx.domain, nested ? "next" : "seen") == 0 &&
-                route->local_listener_port == (nested ? 303 : 101) && route->peer_source_port == (nested ? 404 : 202),
-            "FEC staged payload or timed parity borrowed the wrong route");
-    capture(t, line, buf);
+    const unsigned i = fixture.emitted;
+    require(line == fixture.line, "FEC output changed lines");
+    discard capture(t, line, incoming);
     if (i == 0)
     {
-        char name[] = "inner";
-        addresscontextDomainSetConstMem(&route->src_ctx, name, 5);
-        require(addresscontextSetObservedDomain(&route->dest_ctx, (const uint8_t *) "next", 4), "nested observation");
-        route->local_listener_port = 303;
-        route->peer_source_port    = 404;
         sendDatagram(line, 2, 12);
         require(fixture.emitted == 1, "nested input reentered the active datagram drain");
-        name[0] = 'X';
-        addresscontextReset(&route->src_ctx);
     }
-    addresscontextReset(&route->dest_ctx);
+    return kInputReady;
 }
 
-static void caseRoutedParity(bool reply, bool full, bool tcp_carrier)
+static void caseQueuedParity(bool reply, bool full, bool tcp_carrier)
 {
-    testCaseSet("FEC queued original keeps its route and parity uses the first route of the block");
+    testCaseSet("FEC queues nested input behind the first original and sends parity last");
     const char *settings = full ? two_one : four_two;
-    setup(reply, settings, settings);
-    fixture.tunnels[kWire]->fnPayloadU = fixture.tunnels[kWire]->fnPayloadD = captureRoute;
-    routing_context_t *route                                                = lineGetRoutingContext(fixture.line);
-    char               name[]                                               = "first";
-    addresscontextDomainSetConstMem(&route->src_ctx, name, 5);
-    require(addresscontextSetIpAddressPortProtocol(
-                &route->dest_ctx, "127.0.0.2", 53, tcp_carrier ? IP_PROTO_TCP : IP_PROTO_UDP) &&
-                addresscontextSetObservedDomain(&route->dest_ctx, (const uint8_t *) "seen", 4),
-            "route fixture");
-    route->local_listener_port = 101;
-    route->peer_source_port    = 202;
+    setupRoute(reply, settings, settings, false, tcp_carrier);
+    fixture.tunnels[kWire]->fnPayloadU = fixture.tunnels[kWire]->fnPayloadD = captureQueued;
+    address_context_t *destination = lineGetDestinationAddressContext(fixture.line);
     sendDatagram(fixture.line, 1, 13);
-    require(fixture.emitted == (full ? 3U : 2U) && route->src_ctx.domain == name && route->dest_ctx.domain != NULL &&
-                strcmp(route->dest_ctx.domain, "seen") == 0,
-            "wire output altered the caller's live route");
-    name[0] = 'X';
-    addresscontextReset(&route->src_ctx);
-    addresscontextDomainSetByString(&route->dest_ctx, "later");
-    route->peer_source_port = 505;
+    require(fixture.emitted == (full ? 3U : 2U) && sbufGetRawPtr(fixture.wire[0])[32] == 1 &&
+                sbufGetRawPtr(fixture.wire[1])[32] == 2,
+            "wrong original order or parity timing");
     advance(20);
-    require(fixture.emitted == 3 && route->src_ctx.domain == NULL && strcmp(route->dest_ctx.domain, "later") == 0 &&
-                route->peer_source_port == 505,
-            "timed repair changed the live route or lost a packet");
+    require(fixture.emitted == 3 && sbufGetRawPtr(fixture.wire[2])[18] == 2 &&
+                ! memcmp(sbufGetRawPtr(fixture.wire[0]) + 4, sbufGetRawPtr(fixture.wire[2]) + 4, 12) &&
+                destination->domain_constant && ! strcmp(destination->domain, "logical.example"),
+            "repair lost the encoder's sender or block, or changed the line destination");
     teardown();
 }
 
+/* Queue valid controls behind an occupied receiver to straddle the
+ * worker quantum without changing pressure or the datagram budget. */
 static void queueFeedback(tunnel_t *t, line_t *line)
 {
-    for (unsigned i = 0; i < fixture.feedback; ++i)
-        tunnelPrevDownstreamResume(t, line);
-    require(fixture.resumes == 0, "reverse feedback reentered the sender");
-}
-
-static void recordResume(tunnel_t *t, line_t *line)
-{
-    discard t;
-    discard line;
-    ++fixture.resumes;
-}
-
-static void recordPause(tunnel_t *t, line_t *line)
-{
-    discard t;
-    discard line;
-    ++fixture.pauses;
-}
-
-static void observeProducer(void)
-{
-    if (fixture.reply)
+    if (fixture.reactions == 0)
     {
-        fixture.tunnels[kService]->fnPauseU  = recordPause;
-        fixture.tunnels[kService]->fnResumeU = recordResume;
+        ++fixture.reactions;
+        for (unsigned i = 0; i < fixture.feedback; ++i)
+            tunnelDownstreamEst(t, line);
+        require(fixture.reactions == 1, "feedback reentered the sender");
     }
     else
-    {
-        fixture.tunnels[kSource]->fnPauseD  = recordPause;
-        fixture.tunnels[kSource]->fnResumeD = recordResume;
-    }
+        ++fixture.reactions;
 }
 
-static void captureGatedRoute(tunnel_t *t, line_t *line, sbuf_t *buf)
+static bool sourcePaused(void)
 {
-    const routing_context_t *route  = lineGetRoutingContext(line);
-    const bool               second = fixture.emitted == 1;
-    require(route->src_ctx.domain && ! route->src_ctx.domain_constant &&
-                strcmp(route->src_ctx.domain, second ? "second" : "first") == 0 &&
-                route->peer_source_port == (second ? 202 : 101),
-            "a gated original or repair used the next datagram's route");
-    capture(t, line, buf);
-    if (second)
-        (fixture.reply ? tunnelBlockDownstreamPayload : tunnelBlockUpstreamPayload)(t, line);
+    return tunnelConsumerPaused(fixture.tunnels[fixture.reply ? kService : kSource], fixture.line, ! fixture.reply);
 }
 
-static void caseGatedRoutes(bool reply)
+static input_result_t captureGated(tunnel_t *t, line_t *line, input_t *input)
 {
-    testCaseSet("FEC retains route ownership and one producer hold across silent gates");
-    setup(reply, two_one, two_one);
-    observeProducer();
+    discard capture(t, line, input);
+    if (fixture.emitted == 2)
+        tunnelHoldInput(t, line, ! fixture.reply);
+    return kInputReady;
+}
+
+static void caseGatedParity(bool reply)
+{
+    testCaseSet("FEC keeps originals and parity in order through consecutive receiver holds");
+    setupRoute(reply, two_one, two_one, false, true);
     tunnel_t *receiver   = fixture.tunnels[kWire];
     tunnel_t *encoder    = fixture.tunnels[reply ? kServer : kClient];
     line_t   *line       = fixture.line;
-    receiver->fnPayloadU = receiver->fnPayloadD = captureGatedRoute;
-    (reply ? tunnelBlockDownstreamPayload : tunnelBlockUpstreamPayload)(receiver, line);
-    routing_context_t *route = lineGetRoutingContext(line);
-    // The carrier has already selected TCP. This input remains a UDP datagram.
-    addresscontextSetOnlyProtocol(&route->dest_ctx, IP_PROTO_TCP);
-    char name[] = "second";
-    addresscontextDomainSetConstMem(&route->src_ctx, "first", 5);
-    route->peer_source_port = 101;
+    receiver->fnPayloadU = receiver->fnPayloadD = captureGated;
+    tunnelHoldInput(receiver, line, ! reply);
     sendDatagram(line, 1, 13);
-    addresscontextDomainSetConstMem(&route->src_ctx, name, 6);
-    route->peer_source_port = 202;
     sendDatagram(line, 2, 12);
-    name[0] = 'X';
-    addresscontextReset(&route->src_ctx);
-    route->peer_source_port = 303;
-    require(! fixture.emitted && fixture.pauses == 1 && ! fixture.resumes &&
-                tunnelInputBlocked(encoder, line, ! reply) && tunnelReceiverPayloadPending(encoder, line, ! reply),
+    require(! fixture.emitted && sourcePaused() && tunnelInputHeld(encoder, line, ! reply) &&
+                tunnelReceiverPayloadPending(encoder, line, ! reply),
             "FEC did not keep the second datagram behind the first writer hold");
-    (reply ? tunnelUnblockDownstreamPayload : tunnelUnblockUpstreamPayload)(receiver, line);
-    require(fixture.emitted == 2 && fixture.pauses == 1 && ! fixture.resumes &&
-                tunnelInputBlocked(encoder, line, ! reply),
-            "FEC resumed before the final repair");
-    (reply ? tunnelUnblockDownstreamPayload : tunnelUnblockUpstreamPayload)(receiver, line);
-    require(fixture.emitted == 3 && fixture.resumes == 1 && fixture.pauses == 1 &&
-                ! tunnelInputBlocked(encoder, line, ! reply) && ! route->src_ctx.domain &&
-                route->peer_source_port == 303,
-            "FEC duplicated pressure or changed the live route");
+    tunnelReleaseInput(receiver, line, ! reply);
+    require(fixture.emitted == 2 && sourcePaused() && tunnelInputHeld(encoder, line, ! reply) &&
+                sbufGetRawPtr(fixture.wire[0])[32] == 1 && sbufGetRawPtr(fixture.wire[1])[32] == 2,
+            "FEC reordered originals or resumed before the final repair");
+    tunnelReleaseInput(receiver, line, ! reply);
+    require(fixture.emitted == 3 && ! sourcePaused() && ! tunnelInputHeld(encoder, line, ! reply) &&
+                sbufGetRawPtr(fixture.wire[2])[18] == 2 && ! lineQueuedCost(line, ! reply).charge,
+            "FEC lost a repair, retained a dispatch charge or duplicated pressure");
+    teardown();
+}
+
+static void caseOutputBudget(bool reply, bool overflow)
+{
+    testCaseSet("FEC charges exactly the staged buffers across a rebind and a timed repair");
+    setup(reply, two_one, two_one);
+    tunnel_t *wire = fixture.tunnels[kWire];
+    tunnelHoldInput(wire, fixture.line, ! reply);
+    sendDatagram(fixture.line, 0, 0);
+
+    buffer_queue_t *output = fixture.staged;
+    require(output && bufferqueueGetEntryCount(output) == 1 && ! fixture.emitted, "missing held original");
+    const buffer_budget_cost_t cost    = bufferbudgetGetCost(bufferqueueFront(output));
+    buffer_budget_t           *initial = output->budget;
+    buffer_budget_t            tight;
+    // A singleton repair is the same size as the original.
+    bufferbudgetInit(&tight, (buffer_budget_cost_t) {.bytes = 2 * cost.bytes, .charge = 2 * cost.charge - overflow});
+    require(bufferqueueTryRebindBudget(output, &tight) && ! bufferbudgetGetUsage(initial).bytes &&
+                ! bufferbudgetGetUsage(initial).charge,
+            "FEC retained a separate charge after rebind");
+    advance(20);
+    const unsigned expected = overflow ? 1 : 2;
+    require(bufferqueueGetEntryCount(output) == expected &&
+                bufferbudgetGetUsage(&tight).charge == expected * cost.charge &&
+                bufferbudgetGetUsage(&tight).bytes == expected * cost.bytes,
+            "FEC lost an exact fit or admitted a repair one byte over budget");
+    tunnelReleaseInput(wire, fixture.line, ! reply);
+    require(fixture.emitted == expected && ! sourcePaused() && ! bufferbudgetGetUsage(&tight).charge &&
+                ! bufferbudgetGetUsage(&tight).bytes && bufferqueueTryRebindBudget(output, initial),
+            "FEC lost datagrams or retained pressure or budget after handoff");
     teardown();
 }
 
@@ -791,35 +771,168 @@ static void casePausedParity(bool reply)
 {
     testCaseSet("FEC expires a repair block during Pause and waits for permission to hand it off");
     setup(reply, two_one, two_one);
-    observeProducer();
     sendDatagram(fixture.line, 8, 5);
     tunnel_t *receiver = fixture.tunnels[kWire];
-    if (reply)
-        tunnelNextUpstreamPause(receiver, fixture.line);
-    else
-        tunnelPrevDownstreamPause(receiver, fixture.line);
+    tunnelHoldPressure(receiver, fixture.line, ! reply);
     advance(20);
-    require(fixture.emitted == 1 && fixture.pauses == 1 && ! fixture.resumes &&
-                fixture.timers == twfComponentTimers(getWorkerLoop(0)),
+    require(fixture.emitted == 1 && sourcePaused() && fixture.timers == twfComponentTimers(getWorkerLoop(0)),
             "a timed repair crossed Pause or its deadline moved");
-    if (reply)
-        tunnelNextUpstreamResume(receiver, fixture.line);
-    else
-        tunnelPrevDownstreamResume(receiver, fixture.line);
-    require(fixture.emitted == 2 && fixture.resumes == 1, "repair did not settle before producer release");
+    tunnelReleaseInput(receiver, fixture.line, ! reply);
+    require(fixture.emitted == 2 && ! sourcePaused(), "repair did not settle before producer release");
+    teardown();
+}
+
+static void caseWriterYield(bool reply)
+{
+    testCaseSet("an inline FEC writer yields after 64 datagrams and resumes without another input");
+    const char settings[] = "{\"data-shards\":1,\"parity-shards\":64}";
+    setup(reply, settings, settings);
+    tunnel_t *encoder = fixture.tunnels[reply ? kServer : kClient];
+    wloopEnterOperation();
+    sendDatagram(fixture.line, 8, 0);
+    require(fixture.emitted == 64 && ! lineRunnableEventCount(fixture.line) &&
+                tunnelRetryPending(encoder, fixture.line, ! reply) &&
+                ! tunnelRetryPending(encoder, fixture.line, reply),
+            "the last repair was lost or the writer exceeded its turn");
+    wloopLeaveOperation(getWorkerLoop(0));
+    require(fixture.emitted == 65 && ! tunnelRetryPending(encoder, fixture.line, ! reply) &&
+                sbufGetRawPtr(fixture.wire[64])[19] == 64 && ! sourcePaused(),
+            "the yielded writer lost its final repair or generated pressure");
+    teardown();
+}
+
+static void caseWriterHolds(bool reply)
+{
+    testCaseSet("FEC retains a timed repair when a receiver reopens input but keeps pressure");
+    setup(reply, two_one, two_one);
+    tunnel_t *encoder  = fixture.tunnels[reply ? kServer : kClient];
+    tunnel_t *receiver = fixture.tunnels[kWire];
+    line_t   *line     = fixture.line;
+    tunnelHoldInput(receiver, line, ! reply);
+    sendDatagram(line, 8, 5);
+    // Open admission for in-flight traffic but retain consumer pressure.
+    tunnelHoldPressure(receiver, line, ! reply);
+    require(! tunnelInputGated(receiver, line, ! reply) && tunnelConsumerPaused(encoder, line, ! reply),
+            "wire gate did not reopen under continuing pressure");
+    advance(20);
+    require(! fixture.emitted && sourcePaused() && tunnelRetryPending(encoder, line, ! reply) &&
+                ! wloopDeferPending(&getWorker(0)->dispatch.wake) &&
+                fixture.timers == twfComponentTimers(getWorkerLoop(0)),
+            "reopening admission crossed pressure, polled or forgot the pending writer");
+    tunnelReleaseInput(receiver, line, ! reply);
+    require(fixture.emitted == 2 && ! tunnelRetryPending(encoder, line, ! reply) && ! sourcePaused() &&
+                sbufGetRawPtr(fixture.wire[0])[18] == 0 && sbufGetRawPtr(fixture.wire[1])[18] == 1,
+            "writer lost or reordered the original and its timed repair");
+    teardown();
+}
+
+static void caseRestartBlockedWriter(void)
+{
+    testCaseSet("a fresh request retires blocked replies and their timer without stalling the service");
+    setup(false, two_one, two_one);
+    line_t *line = fixture.line;
+    sendDatagram(line, 1, 5);
+    sendDatagram(line, 2, 5);
+    replay(0);
+    fixture.reply = true;
+    tunnelHoldDownstreamInput(fixture.tunnels[kWire], line);
+    sendDatagram(line, 3, 5);
+    advance(20);
+    require(fixture.emitted == 3 && sourcePaused() && tunnelRetryPending(fixture.tunnels[kServer], line, false),
+            "expected one blocked service reply plus its repair");
+    fixture.reply = false;
+    line_t *fresh = openLine();
+    sendDatagram(fresh, 4, 5);
+    sendDatagram(fresh, 5, 5);
+    replay(3);
+    require(fixture.received[4] == 1, "the blocked reply writer stranded a new client's request");
+    tunnelReleaseDownstreamInput(fixture.tunnels[kWire], line);
+    require(fixture.emitted == 6 && ! tunnelConsumerPaused(fixture.tunnels[kService], line, false) &&
+                ! tunnelRetryPending(fixture.tunnels[kServer], line, false),
+            "a stale service reply or repair escaped after the peer changed");
+    fixture.reply = true;
+
+    sendDatagram(line, 6, 5);
+    require(fixture.emitted == 7 &&
+                ! memcmp(sbufGetRawPtr(fixture.wire[6]) + 22, sbufGetRawPtr(fixture.wire[3]) + 4, 8),
+            "the next reply retained the old peer or stale wake");
+    closeLine(fresh);
+    teardown();
+}
+
+static void firstRequestDuringWireTurn(void *userdata)
+{
+    line_t   *line = userdata;
+    tunnel_t *wire = fixture.tunnels[kWire];
+    sendDatagram(line, 1, 5);
+    require(tunnelReceiverPayloadPending(wire, line, true) &&
+                ! tunnelConsumerPaused(fixture.tunnels[kClient], line, true),
+            "an active wire did not queue the first datagram");
+}
+
+static void caseSealedWriter(bool withdraw)
+{
+    testCaseSet("a sealed wire releases obsolete FEC output before parked Finish");
+    setup(true, four_two, four_two);
+    line_t   *line    = fixture.line;
+    tunnel_t *encoder = fixture.tunnels[kClient];
+    tunnel_t *wire    = fixture.tunnels[kWire];
+    tunnel_t *reader  = fixture.tunnels[kSource];
+
+    // Recover a server-first reply from a singleton repair. The paused
+    // reader makes FEC hold reverse input itself, parking the late original
+    // before Finish without leaving a decoder timer.
+    sendDatagram(line, 4, 5);
+    advance(20);
+    tunnelHoldDownstreamInput(reader, line);
+    replay(1);
+    replay(0);
+    require(! fixture.delivered && tunnelRetryPending(encoder, line, false) &&
+                tunnelReceiverPayloadPending(encoder, line, false) &&
+                twfComponentTimers(getWorkerLoop(0)) == fixture.timers,
+            "a blocked reply did not park its late original before Finish");
+
+    // The first request queues at a busy wire, which then blocks.
+    // FEC retains the second and gates the third. The four-packet block
+    // stays incomplete even after the third request replays.
+    fixture.reply           = false;
+    twf_payload_gate_t gate = {0};
+    twfSubmitWhileBusy(&gate, wire, line, true, firstRequestDuringWireTurn, line);
+    sendDatagram(line, 2, 5);
+    sendDatagram(line, 3, 5);
+    require(tunnelRetryPending(encoder, line, true) && tunnelReceiverPayloadPending(encoder, line, true) &&
+                tunnelReceiverPayloadPending(encoder, line, false) && sourcePaused() &&
+                twfComponentTimers(getWorkerLoop(0)) == fixture.timers + 1,
+            "expected output, replay, a repair timer and reverse input before wire loss");
+    wloopEnterOperation();
+    if (withdraw)
+        twfReleasePayload(&gate);
+    tunnelCloseFrom(wire, line);
+    wloopLeaveOperation(getWorkerLoop(0));
+    require(lineCanStartWork(line, encoder) && ! tunnelRetryPending(encoder, line, true) &&
+                ! tunnelInputHeld(encoder, line, true) && ! tunnelReceiverPayloadPending(encoder, line, true) &&
+                tunnelRetryPending(encoder, line, false) && tunnelReceiverPayloadPending(encoder, line, false) &&
+                ! sourcePaused() && fixture.emitted == 2 && twfComponentTimers(getWorkerLoop(0)) == fixture.timers,
+            "writer retained a sealed handoff, leaked a repair timer or lost reverse input");
+    fixture.reply = true;
+    tunnelReleaseDownstreamInput(reader, line);
+    require(! lineIsAlive(line) && ! line->aborting && fixture.owner_finishes == 1 && fixture.service_finishes == 1 &&
+                fixture.emitted == 2 && fixture.delivered == 1 && fixture.received[4] == 1,
+            "a stale repair escaped or parked Finish lost its order");
     teardown();
 }
 
 static void casePausedTimerAtClose(void)
 {
     testCaseSet("a paused FEC repair wakes at the line deadline before the closing sweep");
-    setup(false, two_one, two_one);
-    observeProducer();
+    setup(false, four_two, four_two);
     line_t *line = fixture.line;
     sendDatagram(line, 1, 5);
-    tunnelPrevDownstreamPause(fixture.tunnels[kWire], line);
-    // A second datagram is in flight. Its gate keeps Finish behind it.
+    tunnelHoldPressure(fixture.tunnels[kWire], line, true);
+    // The optimistic read parks a private writer. Its gate keeps
+    // a third in-flight datagram and Finish behind the due repair.
     sendDatagram(line, 2, 5);
+    sendDatagram(line, 3, 5);
     const uint32_t previous      = GSTATE.line_close_timeout_ms;
     GSTATE.line_close_timeout_ms = 20;
     tunnelCloseFrom(fixture.tunnels[kSource], line);
@@ -837,64 +950,51 @@ static void caseReadyFinish(void)
 {
     testCaseSet("FEC hands off a ready original before Finish even when its wake has yet to run");
     setup(false, two_one, two_one);
-    observeProducer();
     tunnel_t *receiver = fixture.tunnels[kWire];
-    tunnelBlockUpstreamPayload(receiver, fixture.line);
+    tunnelHoldUpstreamInput(receiver, fixture.line);
     sendDatagram(fixture.line, 8, 5);
     wloopEnterOperation();
-    tunnelUnblockUpstreamPayload(receiver, fixture.line);
+    tunnelReleaseUpstreamInput(receiver, fixture.line);
     tunnelCloseFrom(fixture.tunnels[kSource], fixture.line);
     wloopLeaveOperation(getWorkerLoop(0));
-    require(fixture.emitted == 1 && ! fixture.resumes && fixture.service_finishes == 1 && ! lineIsAlive(fixture.line),
+    require(fixture.emitted == 1 && fixture.service_finishes == 1 && ! lineIsAlive(fixture.line),
             "ready original was lost or the finished source was resumed");
     teardown();
 }
 
-static void pauseAfterBurst(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t pauseAfterBurst(tunnel_t *t, line_t *line, input_t *input)
 {
-    capture(t, line, buf);
+    discard capture(t, line, input);
     if (fixture.emitted == 41)
     {
-        if (fixture.reply)
-            tunnelNextUpstreamPause(t, line);
-        else
-            tunnelPrevDownstreamPause(t, line);
+        tunnelHoldPressure(t, line, ! fixture.reply);
     }
+    return kInputReady;
 }
 
 static void caseBlockedParity(bool reply, bool cancel)
 {
-    testCaseSet("FEC retains a blocked parity burst and its routes without filling the dispatcher");
+    testCaseSet("FEC retains a blocked parity burst without filling the dispatcher");
     const char *settings = "{\"data-shards\":1,\"parity-shards\":40,\"send-mtu\":65535}";
     setup(reply, settings, settings);
-    observeProducer();
     tunnel_t *receiver   = fixture.tunnels[kWire];
     receiver->fnPayloadU = receiver->fnPayloadD = pauseAfterBurst;
-    if (reply)
-        tunnelBlockDownstreamPayload(receiver, fixture.line);
-    else
-        tunnelBlockUpstreamPayload(receiver, fixture.line);
+    tunnelHoldInput(receiver, fixture.line, ! reply);
     sendDatagram(fixture.line, 8, 65000);
     advance(0);
-    require(lineIsAlive(fixture.line) && ! fixture.emitted && fixture.pauses == 1 && ! fixture.resumes &&
+    require(lineIsAlive(fixture.line) && ! fixture.emitted && sourcePaused() &&
                 ! wloopDeferPending(&getWorker(0)->dispatch.wake),
             "blocked FEC burst overflowed, lost pressure or kept retrying");
     if (! cancel)
     {
-        if (reply)
-            tunnelUnblockDownstreamPayload(receiver, fixture.line);
-        else
-            tunnelUnblockUpstreamPayload(receiver, fixture.line);
+        tunnelReleaseInput(receiver, fixture.line, ! reply);
         for (unsigned i = 0; i < 6 && fixture.emitted < 41; ++i)
             advance(0);
         require(fixture.emitted == 41 && sbufGetLength(fixture.wire[0]) == 65032,
                 "FEC did not emit the original and all repairs once on release");
-        require(fixture.pauses == 1 && ! fixture.resumes, "final repair Pause escaped the local hold");
-        if (reply)
-            tunnelNextUpstreamResume(receiver, fixture.line);
-        else
-            tunnelPrevDownstreamResume(receiver, fixture.line);
-        require(fixture.resumes == 1, "released FEC output did not resume the producer once");
+        require(sourcePaused(), "final repair Pause escaped the local hold");
+        tunnelReleaseInput(receiver, fixture.line, ! reply);
+        require(! sourcePaused(), "released FEC output did not resume the producer once");
     }
     teardown();
 }
@@ -905,33 +1005,32 @@ static void caseTimerYield(void)
     for (unsigned n = kTunnelDispatchQuantum - 1; n <= kTunnelDispatchQuantum + 1; ++n)
     {
         setup(false, two_one, two_one);
-        fixture.tunnels[kWire]->fnPauseU    = queueFeedback;
-        fixture.tunnels[kWire]->fnResumeU   = recordResume;
-        fixture.tunnels[kSource]->fnResumeD = recordResume;
+        fixture.tunnels[kSource]->fnEstD = queueFeedback;
         sendDatagram(fixture.line, 1, 5);
         fixture.feedback = n;
-        tunnelNextUpstreamPause(fixture.tunnels[kSource], fixture.line);
-        require(fixture.resumes == min(n, kTunnelDispatchQuantum), "missing FEC yield at feedback boundary");
+        tunnelDownstreamEst(fixture.tunnels[kSource], fixture.line);
+        require(fixture.reactions == 1 + min(n, kTunnelDispatchQuantum), "missing FEC yield at feedback boundary");
         advance(20);
         if (n > kTunnelDispatchQuantum)
             advance(1);
-        require(fixture.emitted == 2 && fixture.resumes == n && fixture.timers == twfComponentTimers(getWorkerLoop(0)),
-                "timer lost a repair, retained a wake or failed to relay repeated pressure");
+        require(fixture.emitted == 2 && fixture.reactions == n + 1 &&
+                    fixture.timers == twfComponentTimers(getWorkerLoop(0)),
+                "timer lost a repair, retained a wake or failed to settle queued feedback");
         teardown();
     }
 }
 
-static void captureDuringExpiry(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t captureDuringExpiry(tunnel_t *t, line_t *line, input_t *input)
 {
-    capture(t, line, buf);
+    discard capture(t, line, input);
     if (fixture.emitted == 4)
     {
-        // The FEC timer itself occupies no flow slot. This same-direction
-        // original can enter the encoder while the first repair runs.
+        // The timer owns the encoder slot until the handoff returns.
         sendDatagram(line, 4, 8);
-        require(lineRunnableEventCount(line) == 0 && fixture.emitted == 4,
+        require(lineRunnableEventCount(line) == 1 && fixture.emitted == 4,
                 "nested original bypassed the staged repair batch");
     }
+    return kInputReady;
 }
 
 static void caseTimerNestedInput(bool reply)
@@ -944,36 +1043,41 @@ static void caseTimerNestedInput(bool reply)
     advance(20);
     require(fixture.emitted == 6 && sbufGetRawPtr(fixture.wire[3])[18] == 3 &&
                 sbufGetRawPtr(fixture.wire[4])[18] == 3 && sbufGetRawPtr(fixture.wire[5])[18] == 0,
-            "independent parity was lost or overtaken by a new original");
+            "staged parity was lost or overtaken by a new original");
     teardown();
 }
 
-static void refuseNestedOriginal(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t refuseNestedOriginal(tunnel_t *t, line_t *line, input_t *input)
 {
-    lineReuseBuffer(line, buf);
+    inputDrop(input);
     tunnelCloseFrom(t, line);
+    return kInputReady;
 }
 
-static void retireEncoderDuringExpiry(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t finishDuringExpiry(tunnel_t *t, line_t *line, input_t *input)
 {
-    capture(t, line, buf);
+    discard capture(t, line, input);
+    // Trigger close only on the first repair. Finish can deliver the second.
+    fixture.tunnels[kWire]->fnPayloadU    = capture;
     fixture.tunnels[kIngress]->fnPayloadU = refuseNestedOriginal;
     sendDatagram(line, 4, 8);
-    require(! lineCanStartWork(line, fixture.tunnels[kClient]) && ! fixture.service_finishes,
-            "same-direction Finish did not retire the idle encoder before reaching the active wire");
+    require(lineCanStartWork(line, fixture.tunnels[kClient]) && ! fixture.service_finishes && fixture.emitted == 4,
+            "same-direction Finish interrupted the active timer handoff");
+    return kInputReady;
 }
 
-static void caseTimerInlineFinish(void)
+static void caseTimerQueuedFinish(void)
 {
-    testCaseSet("an earlier relay can finish the encoder during independent parity output");
-    setupRoute(false, four_two, four_two, true);
+    testCaseSet("an earlier relay queues Finish behind the encoder timer and its remaining repair");
+    setupRoute(false, four_two, four_two, true, false);
     for (uint8_t i = 1; i <= 3; ++i)
         sendDatagram(fixture.line, i, 9);
-    fixture.tunnels[kWire]->fnPayloadU = retireEncoderDuringExpiry;
+    fixture.tunnels[kWire]->fnPayloadU = finishDuringExpiry;
     advance(20);
-    require(! lineIsAlive(fixture.line) && fixture.emitted == 4 && fixture.service_finishes == 1 &&
-                fixture.owner_finishes == 1,
-            "independent parity continued after inline Finish or lost a terminal callback");
+    require(! lineIsAlive(fixture.line) && fixture.emitted == 5 && fixture.service_finishes == 1 &&
+                fixture.owner_finishes == 1 && sbufGetRawPtr(fixture.wire[3])[19] == 4 &&
+                sbufGetRawPtr(fixture.wire[4])[19] == 5,
+            "queued Finish lost a staged repair or a terminal callback");
     teardown();
 }
 
@@ -983,6 +1087,7 @@ static void caseReentrantFinish(void)
     setup(false, four_two, four_two);
     for (uint8_t i = 1; i <= 3; ++i)
         sendDatagram(fixture.line, i, 9);
+    fixture.tunnels[kService]->fnPayloadU = serviceClose;
     fixture.finish_on_wire = true;
     advance(20);
     require(! lineIsAlive(fixture.line) && fixture.owner_finishes == 1 && ! fixture.service_finishes &&
@@ -1016,19 +1121,51 @@ static void caseStop(void)
     require(fixture.emitted == 1 && ! fixture.owner_finishes, "Finish reflected or left pending parity");
     teardown();
 
-    testCaseSet("worker quiescence detaches timer roots before owner drain");
-    setup(true, "{}", "{}");
+    testCaseSet("FEC request stops new work and timed parity while the worker is still open");
+    setup(true, two_one, two_one);
     sendDatagram(fixture.line, 1, 12);
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    for (unsigned i = kClient; i <= kServer; i += 2)
-    {
-        tunnel_t *t = fixture.tunnels[i];
-        t->onQuiesceRequest(t, context);
-        t->onWorkerQuiesce(t, 0, context);
-    }
+    tunnel_t *server = fixture.tunnels[kServer];
+    server->onQuiesceRequest(server, wwLifecycleStartupRollback());
+    sendDatagram(fixture.line, 2, 12);
     advance(30);
     require(fixture.emitted == 1 && lineIsAlive(fixture.line) && fixture.timers == twfComponentTimers(getWorkerLoop(0)),
-            "quiescence emitted parity, destroyed a borrowed line or retained a timer");
+            "FEC request admitted a new original, emitted parity or retained its timer after expiry");
+    teardown();
+}
+
+static void caseWorkerStop(const ww_lifecycle_context_t *context)
+{
+    testCaseSet("dispatcher quiescence cancels the FEC timer and writer before borrowed line drain");
+    setup(true, two_one, two_one);
+    worker_t *worker = getWorker(0);
+    tunnel_t *server = fixture.tunnels[kServer];
+    line_t   *line   = fixture.line;
+    tunnelHoldInput(fixture.tunnels[kWire], line, false);
+
+    // A worker request alone does not interrupt an admitted turn.
+    wloopEnterOperation();
+    require(workerInstallApplicationQuiesceRequest(worker, context) != kWorkerQuiesceRequestUnavailable,
+            "worker quiescence failed");
+    sendDatagram(line, 1, 12);
+    sendDatagram(line, 2, 12);
+    wloopLeaveOperation(worker->loop);
+    require(! fixture.emitted && tunnelRetryPending(server, line, false) &&
+                tunnelReceiverPayloadPending(server, line, false) &&
+                twfComponentTimers(worker->loop) == fixture.timers + 1,
+            "expected a pending timer, a blocked writer and a queued input before quiescence");
+
+    // The test chain is outside the node manager. Deliver its request explicitly.
+    for (unsigned i = kClient; i <= kServer; i += 2)
+        fixture.tunnels[i]->onQuiesceRequest(fixture.tunnels[i], context);
+    workerPerformQuiesce(worker, context);
+    require(lineIsAlive(line) && ! fixture.emitted && ! tunnelRetryPending(server, line, false) &&
+                ! twfComponentTimers(worker->loop),
+            "quiescence retained a writer or timer, emitted a datagram or destroyed the borrowed line");
+    require(workerRequestDrain(worker), "worker drain refused");
+    workerPerformDrain(worker, context);
+    for (unsigned i = kClient; i <= kServer; i += 2)
+        fixture.tunnels[i]->onWorkerStop(fixture.tunnels[i], 0, context);
+    require(! lineIsAlive(line) && line->aborting && ! fixture.emitted, "worker drain lost the parked FEC input");
     teardown();
 }
 
@@ -1046,7 +1183,7 @@ int main(void)
     atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_release);
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
     caseSettings();
-    caseReplySender();
+    caseReplyRecovery();
     caseRecovery(false);
     caseRecovery(true);
     casePartialBlock(false);
@@ -1063,12 +1200,23 @@ int main(void)
     for (unsigned tcp = 0; tcp < 2; ++tcp)
         for (unsigned reply = 0; reply < 2; ++reply)
             for (unsigned full = 0; full < 2; ++full)
-                caseRoutedParity(reply, full, tcp);
+                caseQueuedParity(reply, full, tcp);
     caseTimerYield();
-    caseGatedRoutes(false);
-    caseGatedRoutes(true);
+    for (unsigned reply = 0; reply < 2; ++reply)
+    {
+        caseGatedParity(reply);
+        caseOutputBudget(reply, false);
+        caseOutputBudget(reply, true);
+    }
     casePausedParity(false);
     casePausedParity(true);
+    caseWriterYield(false);
+    caseWriterYield(true);
+    caseWriterHolds(false);
+    caseWriterHolds(true);
+    caseRestartBlockedWriter();
+    caseSealedWriter(false);
+    caseSealedWriter(true);
     casePausedTimerAtClose();
     caseReadyFinish();
     caseBlockedParity(false, false);
@@ -1076,15 +1224,11 @@ int main(void)
     caseBlockedParity(false, true);
     caseTimerNestedInput(false);
     caseTimerNestedInput(true);
-    caseTimerInlineFinish();
+    caseTimerQueuedFinish();
     caseReentrantFinish();
     caseStop();
     const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    require(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
-            "worker quiescence failed");
-    workerPerformQuiesce(getWorker(0), context);
-    require(workerRequestDrain(getWorker(0)), "worker drain refused");
-    workerPerformDrain(getWorker(0), context);
+    caseWorkerStop(context);
     require(workerRequestTeardown(getWorker(0)), "worker teardown refused");
     workerPerformTeardown(getWorker(0));
     destroyGlobalState();

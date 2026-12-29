@@ -8,53 +8,44 @@
 #include "HeaderServer/structure.h"
 #include "fixtures/protocols/protocol_est_ordering_fixture.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
 
-static unsigned header_pauses[2], header_resumes[2];
-
-static void headerPause(tunnel_t *t, line_t *l)
+static void headerSetup(est_fixture_t *f, const char *settings)
 {
-    discard l;
-    ++header_pauses[t == estContext(t)->next];
-}
-
-static void headerResume(tunnel_t *t, line_t *l)
-{
-    discard l;
-    ++header_resumes[t == estContext(t)->next];
-}
-
-static void headerSetup(est_fixture_t *f)
-{
-    estFixtureSetup(f, sizeof(headerserver_tstate_t), sizeof(headerserver_lstate_t));
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->line), IP_PROTO_TCP);
-    f->node->fnInitU    = headerserverTunnelUpstreamInit;
-    f->node->fnPayloadU = headerserverTunnelUpstreamPayload;
-    f->node->onLineCleanup = headerserverCleanup;
-    f->node->fnPauseU   = headerserverTunnelUpstreamPause;
-    f->node->fnResumeU  = headerserverTunnelUpstreamResume;
-    f->prev->fnPauseD = f->next->fnPauseU = headerPause;
-    f->prev->fnResumeD = f->next->fnResumeU = headerResume;
-    memoryZero(header_pauses, sizeof(header_pauses));
-    memoryZero(header_resumes, sizeof(header_resumes));
+    static node_t descriptor = {.type = (char *) "HeaderServer", .flags = kNodeFlagSupportsSplice};
+    estFixtureBegin(f);
+    descriptor.node_settings_json = cJSON_Parse(settings);
+    estFixtureBindNode(f, headerserverTunnelCreate(&descriptor));
+    cJSON_Delete(descriptor.node_settings_json);
+    descriptor.node_settings_json      = NULL;
+    const headerserver_tstate_t *ts    = tunnelGetConstState(f->node);
+    const bool                   proxy = ts->override_mode == kHeaderServerOverrideModeProxyProtocolSourceFields;
+    twfRequire(proxy ? f->node->lstate_size >= sizeof(headerserver_lstate_t) : f->node->lstate_size == 0,
+               "only PROXY parsing should reserve HeaderServer line state");
 }
 
 static void headerSignals(est_fixture_t *f, line_t *l)
 {
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelUpstreamPause(f->node, l);
-        tunnelDownstreamPause(f->node, l);
+        tunnelHoldPressure(f->prev, l, false);
+        tunnelHoldPressure(f->next, l, true);
+        twfRequire(tunnelConsumerPaused(f->prev, l, true) && tunnelConsumerPaused(f->next, l, false),
+                   "HeaderServer lost bidirectional pressure");
     }
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelUpstreamResume(f->node, l);
-        tunnelDownstreamResume(f->node, l);
+        tunnelReleaseDownstreamInput(f->prev, l);
+        tunnelReleaseUpstreamInput(f->next, l);
+        twfRequire(! tunnelConsumerPaused(f->prev, l, true) && ! tunnelConsumerPaused(f->next, l, false),
+                   "HeaderServer retained bidirectional pressure");
     }
 }
 
 static void headerRequireTransparent(est_fixture_t *f)
 {
     twfRequire(tunnelIsTransparentForLine(f->node, f->line), "HeaderServer stayed active after routing settled");
+    twfRequire(! tunnelInputHasItem(f->node, f->line, true), "HeaderServer retained input across transparency");
     twfRequireLineStateZeroed(f->line, f->node, "HeaderServer retained state after handoff");
 }
 
@@ -93,11 +84,10 @@ static void closeFromEst(est_fixture_t *f, line_t *l)
 static void testInitialOrder(bool close)
 {
     est_fixture_t f;
-    headerSetup(&f);
-    ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode = kHeaderServerOverrideModeHeaderPort;
-    f.on_init                                                         = initEst;
-    f.on_est                                                          = close ? closeFromEst : nestedInput;
-    f.on_up                                                           = nestedAfterFirst;
+    headerSetup(&f, "{\"override\":\"dest_context->port\"}");
+    f.on_init = initEst;
+    f.on_est  = close ? closeFromEst : nestedInput;
+    f.on_up   = nestedAfterFirst;
     tunnelUpstreamInit(f.node, f.line);
     const uint8_t input[] = {0x01, 0xbb, 'A'};
     tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, input, sizeof(input)));
@@ -111,8 +101,6 @@ static void testInitialOrder(bool close)
                    "HeaderServer nested Est input overtook original payload");
         headerRequireTransparent(&f);
         headerSignals(&f, f.line);
-        twfRequire(header_pauses[0] == 4 && header_pauses[1] == 4 && header_resumes[0] == 4 && header_resumes[1] == 4,
-                   "HeaderServer suppressed repeated advisory signals before or after handoff");
         tunnelDownstreamEst(f.node, f.line);
         twfRequire(f.est_count == 3, "transparent HeaderServer lost Est");
         tunnelCloseFrom(f.prev, f.line);
@@ -166,36 +154,30 @@ static void closeReceiver(est_fixture_t *f, line_t *l)
 static void headerStartupInit(est_fixture_t *f, line_t *l)
 {
     headerStartupEvent('I');
+    const bool held = tunnelConsumerPaused(f->next, l, false);
+    twfRequire(held == (header_startup_case != kHeaderStartupResumeBeforeInit), "wrong inherited level at Init");
     if (header_startup_case == kHeaderStartupResumeInInit)
-        tunnelUpstreamResume(f->node, l);
+        tunnelReleaseDownstreamInput(f->prev, l);
     else if (header_startup_case == kHeaderStartupPauseInInit)
-        tunnelUpstreamPause(f->node, l);
+        tunnelHoldPressure(f->prev, l, false);
     else if (header_startup_case == kHeaderStartupNestedPayload)
+    {
         tunnelUpstreamPayload(f->node, l, estBytes(l, "B", 1));
-    else if (header_startup_case == kHeaderStartupCloseInInit ||
-             header_startup_case == kHeaderStartupDelayedOwnerFinishInInit)
-        closeReceiver(f, l);
-}
-
-static void headerStartupPause(tunnel_t *t, line_t *l)
-{
-    est_fixture_t *f = estContext(t);
-    twfRequire(f->init_count == 1 &&
-                   (f->up_len == 0 ? tunnelIsEnabledForLine(f->node, l) : tunnelIsTransparentForLine(f->node, l)),
-               "HeaderServer Pause arrived in the wrong startup phase");
-    headerPause(t, l);
-    headerStartupEvent('U');
-    if (header_startup_case == kHeaderStartupNestedPayload)
         tunnelUpstreamPayload(f->node, l, estBytes(l, "C", 1));
+    }
     else if (header_startup_case == kHeaderStartupCloseInPause ||
-             header_startup_case == kHeaderStartupDelayedOwnerFinishInPause)
+             header_startup_case == kHeaderStartupDelayedOwnerFinishInPause ||
+             header_startup_case == kHeaderStartupCloseInInit ||
+             header_startup_case == kHeaderStartupDelayedOwnerFinishInInit)
+    {
+        if (header_startup_case == kHeaderStartupCloseInInit ||
+            header_startup_case == kHeaderStartupDelayedOwnerFinishInInit)
+            tunnelReleaseDownstreamInput(f->prev, l);
         closeReceiver(f, l);
-}
-
-static void headerStartupResume(tunnel_t *t, line_t *l)
-{
-    headerResume(t, l);
-    headerStartupEvent('R');
+        return;
+    }
+    twfRequire(tunnelConsumerPaused(f->next, l, false) == (held && header_startup_case != kHeaderStartupResumeInInit),
+               "pressure changed too late during Init");
 }
 
 static void headerStartupPayload(est_fixture_t *f, line_t *l)
@@ -207,29 +189,26 @@ static void headerStartupPayload(est_fixture_t *f, line_t *l)
 
 static void testStartupPause(void)
 {
-    const char *traces[] = {"IUP", "IP", "IUPR", "IUPU", "IUPPPP", "IU", "IU", "I", "I", "IU"};
+    const char *traces[] = {"IP", "IP", "IP", "IP", "IPPPP", "I", "I", "I", "I", "I"};
     for (unsigned scenario = 0; scenario <= kHeaderStartupHeaderOnly; ++scenario)
     {
         est_fixture_t f;
-        headerSetup(&f);
-        header_startup_case                                               = (header_startup_case_t) scenario;
-        header_startup_trace_length                                       = 0;
-        header_startup_trace[0]                                           = '\0';
-        ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode = kHeaderServerOverrideModeHeaderPort;
-        f.on_init                                                         = headerStartupInit;
-        f.on_up                                                           = headerStartupPayload;
-        f.next->fnPauseU                                                  = headerStartupPause;
-        f.next->fnResumeU                                                 = headerStartupResume;
+        headerSetup(&f, "{\"override\":\"dest_context->port\"}");
+        header_startup_case         = (header_startup_case_t) scenario;
+        header_startup_trace_length = 0;
+        header_startup_trace[0]     = '\0';
+        f.on_init                   = headerStartupInit;
+        f.on_up                     = headerStartupPayload;
         const bool delayed_finish =
             scenario == kHeaderStartupDelayedOwnerFinishInPause || scenario == kHeaderStartupDelayedOwnerFinishInInit;
         tunnelNextUpstreamInit(f.prev, f.line);
         const uint8_t input[] = {0x01, 0xbb, 'A'};
         tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, input, 1));
-        tunnelUpstreamPause(f.node, f.line);
-        tunnelUpstreamPause(f.node, f.line);
+        tunnelHoldPressure(f.prev, f.line, false);
+        tunnelHoldPressure(f.prev, f.line, false);
         if (scenario == kHeaderStartupResumeBeforeInit)
-            tunnelUpstreamResume(f.node, f.line);
-        twfRequire(f.init_count == 0 && header_pauses[1] == 0 && header_resumes[1] == 0,
+            tunnelReleaseDownstreamInput(f.prev, f.line);
+        twfRequire(f.init_count == 0 && ! lineTunnelIsAttached(f.line, f.next),
                    "HeaderServer sent pressure to an uninitialized next");
         tunnelUpstreamPayload(
             f.node, f.line, estBytes(f.line, input + 1, scenario == kHeaderStartupHeaderOnly ? 1 : 2));
@@ -285,9 +264,8 @@ static void testLargeQueuedInput(void)
     {
         overflow_during_init = mode != 0;
         est_fixture_t f;
-        headerSetup(&f);
-        ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode = kHeaderServerOverrideModeHeaderPort;
-        f.on_init                                                         = queueDuringHeaderInit;
+        headerSetup(&f, "{\"override\":\"dest_context->port\"}");
+        f.on_init = queueDuringHeaderInit;
         tunnelUpstreamInit(f.node, f.line);
         const uint8_t input[] = {0x01, 0xbb, 'A'};
         tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, input, sizeof(input)));
@@ -325,8 +303,9 @@ static sbuf_t *headerPipe(line_t *l, const void *data, uint32_t length, uint32_t
 }
 
 static sbuf_t *expected_header_identity;
-static void    headerCapture(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t headerCapture(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t        *buf      = inputTake(input);
     est_fixture_t *f        = estContext(t);
     bool           upstream = t == f->next;
     size_t        *length   = upstream ? &f->up_len : &f->down_len;
@@ -340,6 +319,7 @@ static void    headerCapture(tunnel_t *t, line_t *l, sbuf_t *buf)
     lineReuseBuffer(l, buf);
     if (upstream && f->on_up != NULL)
         f->on_up(f, l);
+    return kInputReady;
 }
 
 static void headerNestedInit(est_fixture_t *f, line_t *l)
@@ -364,8 +344,7 @@ static void headerConstantInit(est_fixture_t *f, line_t *l)
 static void testHeaderSplice(void)
 {
     est_fixture_t f;
-    headerSetup(&f);
-    ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode = kHeaderServerOverrideModeHeaderPort;
+    headerSetup(&f, "{\"override\":\"dest_context->port\"}");
     f.next->fnPayloadU = f.prev->fnPayloadD = headerCapture;
     f.on_init                               = headerNestedInit;
     f.on_up                                 = headerNestedPayload;
@@ -389,9 +368,8 @@ static void testHeaderSplice(void)
 
     for (unsigned version = 1; version <= 2; ++version)
     {
-        headerSetup(&f);
-        ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode =
-            kHeaderServerOverrideModeProxyProtocolSourceFields;
+        headerSetup(&f, "{\"override\":\"proxy-protocol->source-fields\"}");
+        f.next->fnPayloadU = headerCapture;
         tunnelUpstreamInit(f.node, f.line);
         uint8_t  proxy[400] = {0};
         uint32_t length;
@@ -418,10 +396,7 @@ static void testHeaderSplice(void)
         estFixtureDestroy(&f);
     }
 
-    headerSetup(&f);
-    headerserver_tstate_t *ts = tunnelGetState(f.node);
-    ts->override_mode         = kHeaderServerOverrideModeConstant;
-    ts->constant_port         = 443;
+    headerSetup(&f, "{\"override\":443}");
     f.next->fnPayloadU = f.prev->fnPayloadD = headerCapture;
     f.on_init                               = headerConstantInit;
     tunnelUpstreamInit(f.node, f.line);
@@ -434,8 +409,7 @@ static void testHeaderSplice(void)
     tunnelCloseFrom(f.prev, f.line);
     estFixtureDestroy(&f);
 
-    headerSetup(&f);
-    ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode = kHeaderServerOverrideModeHeaderPort;
+    headerSetup(&f, "{\"override\":\"dest_context->port\"}");
     tunnelUpstreamInit(f.node, f.line);
     const uint8_t invalid[] = {0, 0, 'X'};
     tunnelUpstreamPayload(f.node, f.line, headerPipe(f.line, invalid, sizeof(invalid), 1));
@@ -518,10 +492,7 @@ static void testHeaderProtocol(void)
             for (unsigned scenario = 0; scenario < 3; ++scenario)
             {
                 est_fixture_t f;
-                headerSetup(&f);
-                cJSON *json = cJSON_Parse(settings[mode]);
-                twfRequire(headerserverLoadSettings(tunnelGetState(f.node), json), "protocol override settings");
-                cJSON_Delete(json);
+                headerSetup(&f, settings[mode]);
                 headerProtocolContexts(f.line, protocols[mode]);
                 f.on_init = headerProtocolNextInit;
                 f.on_est  = scenario == 1 ? nestedInput : scenario == 2 ? closeFromEst : NULL;
@@ -565,8 +536,7 @@ static void testHeaderProtocol(void)
         for (unsigned i = 0; i < sizeof(invalid); ++i)
         {
             est_fixture_t f;
-            headerSetup(&f);
-            ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode = kHeaderServerOverrideModeHeaderProtocol;
+            headerSetup(&f, "{\"override\":\"dest_context->protocol\"}");
             tunnelUpstreamInit(f.node, f.line);
             const uint8_t input[] = {invalid[i], 'X'};
             tunnelUpstreamPayload(f.node, f.line, headerProtocolBytes(f.line, input, sizeof(input), splice));
@@ -581,8 +551,7 @@ static void testHeaderProtocol(void)
     for (unsigned downstream = 0; downstream < 2; ++downstream)
     {
         est_fixture_t f;
-        headerSetup(&f);
-        ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode = kHeaderServerOverrideModeHeaderProtocol;
+        headerSetup(&f, "{\"override\":\"dest_context->protocol\"}");
         tunnelUpstreamInit(f.node, f.line);
         tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, "", 0));
         if (downstream)
@@ -617,10 +586,7 @@ static void testHeaderMark(void)
     for (unsigned splice = 0; splice <= WW_HAVE_SPLICE; ++splice)
     {
         est_fixture_t f;
-        headerSetup(&f);
-        cJSON *settings = cJSON_Parse("{\"override\":\"line-mark\"}");
-        twfRequire(headerserverLoadSettings(tunnelGetState(f.node), settings), "line-mark override settings");
-        cJSON_Delete(settings);
+        headerSetup(&f, "{\"override\":\"line-mark\"}");
         f.on_init = headerMarkNextInit;
 #if WW_HAVE_SPLICE
         if (splice)
@@ -643,15 +609,17 @@ static void testHeaderMark(void)
     }
 }
 
-static unsigned startup_pauses;
+static unsigned startup_controls;
 static void     queueStartup(tunnel_t *owner, line_t *trigger)
 {
     est_fixture_t *f = estContext(owner);
+    owner->fnEstD    = estEst;
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        tunnelDownstreamPause(owner, trigger);
+        tunnelDownstreamEst(owner, trigger);
+    tunnelHoldPressure(owner, f->line, false);
     tunnelNextUpstreamInit(owner, f->line);
-    for (unsigned i = 0; i < startup_pauses; ++i)
-        tunnelNextUpstreamPause(owner, f->line);
+    for (unsigned i = 0; i < startup_controls; ++i)
+        tunnelDownstreamEst(owner, f->line);
     const uint8_t input[] = {0x01, 0xbb, 'A'};
     tunnelNextUpstreamPayload(owner, f->line, estBytes(f->line, input, sizeof(input)));
     tunnelNextUpstreamPayload(owner, f->line, estBytes(f->line, "B", 1));
@@ -666,12 +634,11 @@ static void testQueuedStartup(void)
     for (unsigned i = turns - 3; i <= turns; ++i)
     {
         est_fixture_t f;
-        headerSetup(&f);
-        ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode = kHeaderServerOverrideModeHeaderPort;
-        f.prev->fnPauseU                                                  = queueStartup;
-        startup_pauses                                                    = i;
-        line_t *trigger                                                   = twfObservedLine(f.prev);
-        tunnelUpstreamPause(f.prev, trigger);
+        headerSetup(&f, "{\"override\":\"dest_context->port\"}");
+        f.prev->fnEstD   = queueStartup;
+        startup_controls = i;
+        line_t *trigger  = twfObservedLine(f.prev);
+        tunnelDownstreamEst(f.prev, trigger);
         const unsigned delivered = i + 1 < turns ? turns - i - 1 : 0;
         twfRequire(lineTunnelIsAttached(f.line, f.node) && f.init_count == (delivered != 0) && f.up_len == delivered &&
                        wloopDeferPending(&f.env.worker.dispatch.wake),
@@ -679,8 +646,8 @@ static void testQueuedStartup(void)
         tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, "C", 1));
         twfRequire(f.up_len == (delivered == 2 ? 3 : delivered), "new input overtook queued startup");
         discard wloopProcessEvents(f.env.loop, 0);
-        twfRequire(f.init_count == 1 && header_pauses[1] == 1 && f.up_len == 3 && memoryCompare(f.up, "ABC", 3) == 0 &&
-                       lineGetDestinationAddressContext(f.line)->port == 443,
+        twfRequire(f.init_count == 1 && tunnelConsumerPaused(f.next, f.line, false) && f.up_len == 3 &&
+                       memoryCompare(f.up, "ABC", 3) == 0 && lineGetDestinationAddressContext(f.line)->port == 443,
                    "queued Init, pending Pause or admitted input was lost");
         headerRequireTransparent(&f);
         tunnelCloseFrom(f.prev, f.line);
@@ -692,58 +659,62 @@ static void testQueuedStartup(void)
 }
 
 static bool split_datagrams;
-
-static void sendDatagram(est_fixture_t *f, unsigned index)
-{
-    address_context_t *dest = lineGetDestinationAddressContext(f->line);
-    twfRequire(addresscontextSetIpAddressPortProtocol(
-                   dest, index == 0 ? "127.0.0.1" : "127.0.0.2", (uint16_t) (9000 + index), IP_PROTO_UDP),
-               "invalid test datagram destination");
-    tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, index == 0 ? "A" : "B", 1));
-}
+static unsigned datagram_count;
 
 static void queueDatagrams(tunnel_t *owner, line_t *trigger)
 {
     discard        trigger;
     est_fixture_t *f = estContext(owner);
     tunnelNextUpstreamInit(owner, f->line);
-    sendDatagram(f, 0);
+    tunnelNextUpstreamPayload(owner, f->line, estBytes(f->line, "A", 1));
+    tunnelNextUpstreamPayload(owner, f->line, estBytes(f->line, "", 0));
     if (! split_datagrams)
-        sendDatagram(f, 1);
+        tunnelNextUpstreamPayload(owner, f->line, estBytes(f->line, "B", 1));
     twfRequire(f->init_count == 0 && f->up_len == 0, "UDP backend setup interrupted the current traversal");
+}
+
+static void selectDatagramPort(est_fixture_t *f, line_t *l)
+{
+    address_context_t *dest = lineGetDestinationAddressContext(l);
+    twfRequire(f->init_count == 1 && dest->port == 443, "selector missed the constant port at Init");
+    if (split_datagrams)
+        addresscontextSetPort(dest, 8443);
 }
 
 static void checkDatagramPort(est_fixture_t *f, line_t *l)
 {
     const address_context_t *dest = lineGetDestinationAddressContext(l);
-    twfRequire(dest->port == 443 && dest->proto_udp && addresscontextIsIpv4(dest) &&
-                   dest->ip_address.u_addr.ip4.addr == htonl(0x7f000000U + f->up_len),
-               "UDP receiver saw a stale port or lost the captured address");
+    twfRequire(dest->port == (split_datagrams ? 8443 : 443) && dest->proto_udp && addresscontextIsIpv4(dest) &&
+                   dest->ip_address.u_addr.ip4.addr == htonl(0x7f000001U),
+               "UDP receiver lost the destination selected during Init");
+    ++datagram_count;
+    twfRequire(f->up_len == (datagram_count < 3 ? 1U : 2U), "UDP replay changed datagram boundaries");
 }
 
-static void testConstantDatagramRoute(void)
+static void testConstantDatagramPort(void)
 {
     for (unsigned split = 0; split < 2; ++split)
     {
         est_fixture_t f;
-        headerSetup(&f);
-        headerserver_tstate_t *ts = tunnelGetState(f.node);
-        ts->override_mode         = kHeaderServerOverrideModeConstant;
-        ts->constant_port         = 443;
-        f.prev->fnPauseU          = queueDatagrams;
-        f.on_up                   = checkDatagramPort;
-        split_datagrams           = split != 0;
-        addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_UDP);
+        headerSetup(&f, "{\"override\":443}");
+        f.prev->fnEstD  = queueDatagrams;
+        f.on_init       = selectDatagramPort;
+        f.on_up         = checkDatagramPort;
+        split_datagrams = split != 0;
+        datagram_count  = 0;
+        twfRequire(addresscontextSetIpAddressPortProtocol(
+                       lineGetDestinationAddressContext(f.line), "127.0.0.1", 9000, IP_PROTO_UDP),
+                   "invalid test datagram destination");
         line_t *trigger = twfObservedLine(f.prev);
-        tunnelUpstreamPause(f.prev, trigger);
+        tunnelDownstreamEst(f.prev, trigger);
+        headerRequireTransparent(&f);
         if (split)
         {
-            twfRequire(f.up_len == 1, "first datagram waited for later input");
-            sendDatagram(&f, 1);
+            twfRequire(datagram_count == 2, "queued datagrams waited for later input");
+            tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, "B", 1));
         }
-        twfRequire(f.init_count == 1 && f.up_len == 2 && memoryCompare(f.up, "AB", 2) == 0 &&
-                       lineCanStartWork(f.line, f.node),
-                   "constant UDP override lost its forwarding role");
+        twfRequire(f.init_count == 1 && datagram_count == 3 && f.up_len == 2 && memoryCompare(f.up, "AB", 2) == 0,
+                   "constant UDP override lost a datagram");
         tunnelCloseFrom(f.prev, f.line);
         twfRequire(f.up_finish_count == 1 && f.down_finish_count == 0, "UDP override reflected or lost Finish");
         twfRequireLineStateZeroed(f.line, f.node, "constant UDP override retained state");
@@ -756,27 +727,65 @@ static void testConstantDatagramRoute(void)
 static void testTruncatedHeader(void)
 {
     est_fixture_t f;
-    headerSetup(&f);
-    ((headerserver_tstate_t *) tunnelGetState(f.node))->override_mode =
-        kHeaderServerOverrideModeProxyProtocolSourceFields;
+    headerSetup(&f, "{\"override\":\"proxy-protocol->source-fields\"}");
     tunnelNextUpstreamInit(f.prev, f.line);
     tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, "PROXY ", 6));
+    const size_t charge = lineInputCost(f.line, true).charge;
     for (unsigned i = 0; i < 10; ++i)
         tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, "", 0));
-    headerserver_lstate_t *ls = lineGetState(f.line, f.node);
-    twfRequire(bufferstreamGetEntryCount(&ls->read_stream) == 1, "empty input accumulated in the parser");
+    twfRequire(tunnelInputBytes(f.node, f.line, true) == 6 && lineInputCost(f.line, true).charge == charge,
+               "empty input accumulated in the parser");
     tunnelCloseFrom(f.prev, f.line);
-    twfRequire(! lineIsAlive(f.line) && f.init_count == 0 && f.up_finish_count == 0 && f.down_finish_count == 0,
+    twfRequire(! lineIsAlive(f.line) && f.line->aborting && ! lineInputCost(f.line, true).charge && f.init_count == 0 &&
+                   f.up_finish_count == 0 && f.down_finish_count == 0,
                "truncated input initialized or finished an unused branch");
     estFixtureDestroy(&f);
+}
+
+static void testProxyOptions(void)
+{
+    const uint8_t header[]      = {13,   10,   13,  10, 0, 13, 10,  'Q', 'U', 'I', 'T', 10,   0x21, 0x11,
+                                   0xff, 0xff, 192, 0,  2, 1,  198, 51,  100, 1,   4,   0xd2, 1,    0xbb};
+    const uint8_t options[1024] = {0};
+    for (unsigned complete = 0; complete < 2; ++complete)
+    {
+        est_fixture_t f;
+        headerSetup(&f, "{\"override\":\"proxy-protocol->source-fields\"}");
+        tunnelNextUpstreamInit(f.prev, f.line);
+        const uint16_t source_port = lineGetSourceAddressContext(f.line)->port;
+        tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, header, sizeof(header)));
+        size_t remaining = UINT16_MAX - kHeaderServerProxyProtocolV2Ipv4AddressSize;
+        while (remaining > 1)
+        {
+            const size_t count = min(sizeof(options), remaining - 1);
+            tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, options, count));
+            twfRequire(f.init_count == 0 && ! lineInputCost(f.line, true).charge &&
+                           lineGetSourceAddressContext(f.line)->port == source_port,
+                       "v2 ignored fields accumulated or published the route before the last byte");
+            remaining -= count;
+        }
+        if (complete)
+        {
+            tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, "xA", 2));
+            twfRequire(f.init_count == 1 && f.up_len == 1 && f.up[0] == 'A' &&
+                           lineGetSourceAddressContext(f.line)->port == 1234,
+                       "v2 options leaked into the application or hid the selected source");
+            headerRequireTransparent(&f);
+        }
+        tunnelCloseFrom(f.prev, f.line);
+        twfRequire(! lineIsAlive(f.line) && f.line->aborting == ! complete && f.up_finish_count == complete,
+                   "v2 options reached the wrong terminal state");
+        estFixtureDestroy(&f);
+    }
 }
 
 int main(void)
 {
     TEST_RUN_CASE(testStartupPause);
     TEST_RUN_CASE(testQueuedStartup);
-    TEST_RUN_CASE(testConstantDatagramRoute);
+    TEST_RUN_CASE(testConstantDatagramPort);
     TEST_RUN_CASE(testTruncatedHeader);
+    TEST_RUN_CASE(testProxyOptions);
     TEST_RUN_CASE(testHeaderProtocol);
     TEST_RUN_CASE(testHeaderMark);
     TEST_RUN_CASE(testLargeQueuedInput);

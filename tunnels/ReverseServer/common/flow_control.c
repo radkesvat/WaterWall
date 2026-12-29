@@ -2,46 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-void reverseserverReconcileSource(tunnel_t *t, line_t *line)
-{
-    reverseserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->phase == kReverseHalfDraining)
-        return;
-    const bool user   = ls->user_line == line;
-    bool       paused = ls->phase == kReverseHalfWaiting;
-    if (ls->phase == kReverseHalfPaired)
-    {
-        reverseserver_lstate_t *peer = lineGetState(user ? ls->reverse_line : ls->user_line, t);
-        paused = ls->replaying || bufferqueueGetEntryCount(&ls->pending) != 0 || peer->output_paused;
-    }
-    if (paused == ls->source_paused)
-        return;
-
-    /* Publish the combined waiting/FIFO/consumer hold before notification. */
-    ls->source_paused = paused;
-    if (paused)
-        tunnelPrevDownstreamPause(t, line);
-    else
-        tunnelPrevDownstreamResume(t, line);
-}
-
-void reverseserverSetOutputPaused(tunnel_t *t, line_t *line, bool paused)
-{
-    reverseserver_lstate_t *half = lineGetState(line, t);
-    if (half->phase == kReverseHalfClosed || half->phase == kReverseHalfMoved)
-        return;
-    half->output_paused = paused;
-    if (half->phase == kReverseHalfPaired)
-    {
-        if (paused)
-            reverseserverReconcileSource(t, half->user_line == line ? half->reverse_line : half->user_line);
-        else
-            reverseserverDrainPair(t, half->user_line);
-    }
-    else if (! paused && half->phase == kReverseHalfDraining)
-        reverseserverPumpClose(t, line);
-}
-
 bool reverseserverRetainPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     reverseserver_lstate_t *ls     = lineGetState(line, t);

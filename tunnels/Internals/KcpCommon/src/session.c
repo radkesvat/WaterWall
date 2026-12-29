@@ -1,4 +1,5 @@
 #include "KcpCommon/session.h"
+#include "../../session_output.h"
 #include "buffer_budget.h"
 #include "loggers/network_logger.h"
 
@@ -966,11 +967,18 @@ static void queueWork(kcp_session_t *s, sbuf_t *buffer, bool wire)
     }
 }
 
+static bool applicationQueued(const kcp_session_t *s)
+{
+    c_foreach(item, kcp_work_queue_t, s->work) if (! item.ref->wire) return true;
+    return false;
+}
+
 void kcpSessionSend(kcp_session_t *s, sbuf_t *payload)
 {
     /* An outer call can copy its entire accepted input directly into KCP before
-     * any callback. Only nested work needs the retained-buffer admission budget. */
-    if (! s->driving && ! s->dead && ! s->quiesced && ! s->application_closed && kcp_work_queue_t_is_empty(&s->work))
+     * any callback. Only nested work needs the retained-buffer admission budget.
+     * Datagrams waiting for a paused reader must not hold up its own output. */
+    if (! s->driving && ! s->dead && ! s->quiesced && ! s->application_closed && ! applicationQueued(s))
     {
         kcpSessionRetain(s);
         processApplication(s, payload);
@@ -1043,11 +1051,17 @@ void kcpSessionQuiesce(kcp_session_t *s)
     wtimerDeleteAndClear(&s->timer);
 }
 
+static void runSessionTimer(void *userdata)
+{
+    kcp_session_t *s = userdata;
+    kcpSessionTick(s, sessionNow(s));
+}
+
 static void timerCallback(wtimer_t *timer)
 {
     kcp_session_t *s = weventGetUserdata(timer);
-    assert(s != NULL && s->timer == timer);
-    kcpSessionTick(s, sessionNow(s));
+    assert(s && s->timer == timer);
+    sessionRunWake(s->config.output, runSessionTimer, s);
 }
 
 kcp_session_t *kcpSessionCreate(const kcp_config_t *config, const kcp_callbacks_t *callbacks, void *user, bool client,

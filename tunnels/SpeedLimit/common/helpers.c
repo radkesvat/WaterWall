@@ -107,15 +107,6 @@ uint32_t speedlimitGetRetryDelayMs(tunnel_t *tunnel, line_t *line, size_t wanted
     return delay == 0 ? kSpeedLimitImmediateMs : (uint32_t) delay;
 }
 
-static void speedlimitCloseLineOnDrainFailure(speedlimit_lstate_t *state, sbuf_t *detached)
-{
-    tunnel_t *tunnel = state->tunnel;
-    line_t   *line   = state->line;
-    if (detached != NULL)
-        lineReuseBuffer(line, detached);
-    tunnelFailLine(tunnel, line);
-}
-
 static traffic_shaper_preview_t speedlimitPreview(void *context, size_t requested, bool queued)
 {
     discard                 queued;
@@ -160,8 +151,8 @@ static delivery_result_t speedlimitCommitDelivery(void *context)
 
 static void speedlimitSettleDelivery(void *context, bool delivered)
 {
-    speedlimit_delivery_t *grant    = context;
-    speedlimit_tstate_t   *settings = tunnelGetState(grant->owner);
+    const speedlimit_delivery_t *grant    = context;
+    speedlimit_tstate_t         *settings = tunnelGetState(grant->owner);
     if (! delivered &&
         (settings->limit_mode != kSpeedLimitLimitModePerLine || lineCanStartWork(grant->line, grant->owner)))
     {
@@ -172,10 +163,9 @@ static void speedlimitSettleDelivery(void *context, bool delivered)
         bucket->tokens_units += min(grant->units, settings->bucket_capacity_units - bucket->tokens_units);
         speedlimitReleaseBucket(settings, bucket);
     }
-    memoryFree(grant);
 }
 
-void speedlimitForwardGranted(tunnel_t *t, line_t *line, bool upstream, sbuf_t *buffer)
+static void speedlimitForwardGranted(tunnel_t *t, line_t *line, bool upstream, sbuf_t *buffer)
 {
     if (line->is_packet_line || ! sbufGetLength(buffer))
     {
@@ -185,10 +175,11 @@ void speedlimitForwardGranted(tunnel_t *t, line_t *line, bool upstream, sbuf_t *
             tunnelPrevDownstreamPayload(t, line, buffer);
         return;
     }
-    speedlimit_delivery_t *grant = memoryAllocate(sizeof(*grant));
-    *grant = (speedlimit_delivery_t) {t, line, (uint64_t) sbufGetLength(buffer) * kSpeedLimitUnitsPerByte};
-    const tunnel_payload_delivery_t delivery = {
-        .context = grant, .commit = speedlimitCommitDelivery, .settle = speedlimitSettleDelivery};
+    speedlimit_delivery_t           grant    = {t, line, (uint64_t) sbufGetLength(buffer) * kSpeedLimitUnitsPerByte};
+    const tunnel_payload_delivery_t delivery = {.context      = &grant,
+                                                .context_size = sizeof(grant),
+                                                .commit       = speedlimitCommitDelivery,
+                                                .settle       = speedlimitSettleDelivery};
     discard tunnelSubmitPayload(t, line, upstream, buffer, NULL, &delivery);
 }
 
@@ -199,54 +190,36 @@ static void speedlimitForward(void *context, sbuf_t *buffer)
     speedlimitForwardGranted(state->tunnel, state->line, direction->upstream, buffer);
 }
 
-static void speedlimitPressure(void *context, bool paused)
-{
-    speedlimit_direction_t *direction = context;
-    speedlimit_lstate_t    *state     = direction->state;
-    if (direction->upstream)
-    {
-        if (paused)
-            tunnelPrevDownstreamPause(state->tunnel, state->line);
-        else
-            tunnelPrevDownstreamResume(state->tunnel, state->line);
-    }
-    else
-    {
-        if (paused)
-            tunnelNextUpstreamPause(state->tunnel, state->line);
-        else
-            tunnelNextUpstreamResume(state->tunnel, state->line);
-    }
-}
-
 static void speedlimitClose(void *context)
 {
     speedlimit_direction_t *direction = context;
     speedlimit_lstate_t    *state     = direction->state;
     if (! state->packet_line)
     {
-        speedlimitCloseLineOnDrainFailure(state, NULL);
+        tunnelFailLine(state->tunnel, state->line);
         return;
     }
 
     /* A refused timer cannot drain this FIFO. Keep the shared worker line and the opposite direction live. */
     traffic_shaper_t *shaper         = direction->upstream ? &state->up : &state->down;
-    const bool        external_hold  = shaper->externally_paused;
-    const bool        release_source = shaper->locally_paused && ! external_hold;
+    const bool        external_hold  = shaper->explicit_pause;
+    const bool        release_source = shaper->packet_hold && ! external_hold;
     trafficshaperDestroy(shaper);
     speedlimitInitShaper(direction);
-    shaper->externally_paused = external_hold;
+    shaper->explicit_pause = external_hold;
     if (release_source)
-        speedlimitPressure(direction, false);
+    {
+        if (direction->upstream)
+            tunnelPacketPrevDownstreamResume(state->tunnel, state->line);
+        else
+            tunnelPacketNextUpstreamResume(state->tunnel, state->line);
+    }
 }
 
-const traffic_shaper_ops_t speedlimitShaperOps = {.preview  = speedlimitPreview,
-                                                  .commit   = speedlimitCommit,
-                                                  .forward  = speedlimitForward,
-                                                  .pressure = speedlimitPressure,
-                                                  .close    = speedlimitClose};
+const traffic_shaper_ops_t speedlimitShaperOps = {
+    .preview = speedlimitPreview, .commit = speedlimitCommit, .forward = speedlimitForward, .close = speedlimitClose};
 
-void speedlimitLogDrop(tunnel_t *t, line_t *line, size_t bytes, bool upstream)
+static void speedlimitLogDrop(tunnel_t *t, line_t *line, size_t bytes, bool upstream)
 {
     speedlimit_tstate_t *ts = tunnelGetState(t);
     atomicIncU64Relaxed(&ts->dropped_payloads);
@@ -269,23 +242,40 @@ void speedlimitLogDrop(tunnel_t *t, line_t *line, size_t bytes, bool upstream)
              atomicLoadU64Relaxed(&ts->dropped_payloads));
 }
 
-void speedlimitSubmit(speedlimit_direction_t *direction, sbuf_t *buffer)
+input_result_t speedlimitReceive(tunnel_t *t, line_t *line, input_t *input, bool upstream)
 {
-    speedlimit_lstate_t       *state    = direction->state;
-    traffic_shaper_t          *shaper   = direction->upstream ? &state->up : &state->down;
-    const speedlimit_tstate_t *settings = tunnelGetState(state->tunnel);
-    if (state->packet_line && sbufGetLength(buffer) > settings->bytes_per_sec)
+    const speedlimit_tstate_t *settings = tunnelGetState(t);
+    speedlimit_lstate_t       *state    = lineGetState(line, t);
+    if (line->is_packet_line && ! state->line)
     {
-        /* The bucket holds at most one second of credit. This packet could never leave the FIFO. */
-        speedlimitLogDrop(state->tunnel, state->line, sbufGetLength(buffer), direction->upstream);
-        lineReuseBuffer(state->line, buffer);
-        return;
+        inputDrop(input);
+        return kInputReady;
     }
-    if (trafficshaperSubmit(shaper, buffer) == kTrafficShaperRefused)
+
+    traffic_shaper_t *shaper = upstream ? &state->up : &state->down;
+    if (! state->packet_line && settings->work_mode == kSpeedLimitWorkModePause)
+        return trafficshaperWriteStream(shaper, input);
+
+    const size_t length = inputLength(input);
+    if (settings->work_mode == kSpeedLimitWorkModeDrop)
     {
-        if (state->packet_line)
-            lineReuseBuffer(state->line, buffer);
-        else
-            speedlimitCloseLineOnDrainFailure(state, buffer);
+        if (speedlimitGrantBytes(t, line, length, false) == length)
+        {
+            speedlimitForwardGranted(t, line, upstream, inputTake(input));
+            return kInputReady;
+        }
     }
+    else if (length <= settings->bytes_per_sec)
+    {
+        // Only a shared worker packet line can retain a whole packet here.
+        sbuf_t *packet = inputTake(input);
+        if (trafficshaperSubmitRecord(shaper, packet) == kTrafficShaperRefused)
+            lineReuseBuffer(line, packet);
+        return kInputReady;
+    }
+
+    // Drop mode or a packet that cannot fit a full one-second bucket.
+    speedlimitLogDrop(t, line, length, upstream);
+    inputDrop(input);
+    return kInputReady;
 }

@@ -5,7 +5,9 @@
 #include "TlsClient/interface.h"
 #include "TlsServer/structure.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
+#include "net/tunnel_progress.h"
 #include "tls_peer_fixture.h"
+#include "tunnel_flow_advanced.h"
 #include "wfrand.h"
 
 static tls_peer_t front, back;
@@ -20,33 +22,33 @@ static void backendInit(tunnel_t *t, line_t *line)
                "outbound transport initialized before inbound TLS success or more than once");
 }
 
-static void frontendCiphertext(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static input_result_t frontendCiphertext(tunnel_t *wire, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     ++frontend_flights;
     tlsPeerAccept(&front, sbufGetRawPtr(buf), sbufGetLength(buf));
     lineReuseBuffer(line, buf);
     if (queue_final_flight && ! final_queued && tlsPeerHandshake(&front))
     {
-        /* The client answers from the opposite traversal. Pressure and
-         * its cancellation consume a worker quantum before Finished. */
+        /* Queue independent downstream work before the client Finished. */
         for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
-        {
-            tunnelNextUpstreamPause(wire, line);
-            tunnelNextUpstreamResume(wire, line);
-        }
+            tunnelDownstreamEst(wire, line);
         twfRequire(SSL_write(front.ssl, "first", 5) == 5, "queued client application write");
         tlsPeerSubmit(&front, wire, line);
         final_queued = true;
     }
+    return kInputReady;
 }
 
-static void backendCiphertext(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static input_result_t backendCiphertext(tunnel_t *wire, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard wire;
     twfRequire(outbound_inits == 1, "outbound bytes preceded backend Init");
     ++outbound_writes;
     tlsPeerAccept(&back, sbufGetRawPtr(buf), sbufGetLength(buf));
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 /* One socket read can hold hundreds of short records. Queues charge the
@@ -64,7 +66,7 @@ static void shortRecords(wloop_t *loop, tunnel_t *wire, line_t *line, bool upstr
     tls_peer_t *sender   = upstream ? &front : &back;
     tls_peer_t *reader   = upstream ? &back : &front;
     tunnel_t   *receiver = reader->tls;
-    (upstream ? tunnelBlockUpstreamPayload : tunnelBlockDownstreamPayload)(receiver, line);
+    (upstream ? tunnelHoldUpstreamInput : tunnelHoldDownstreamInput)(receiver, line);
     for (unsigned i = 0; i < kRecords; ++i)
     {
         uint8_t record[kRecord];
@@ -76,7 +78,7 @@ static void shortRecords(wloop_t *loop, tunnel_t *wire, line_t *line, bool upstr
     twfRequire(lineIsAlive(line) && ! line->aborting, "short records used up the blocked line's budget");
     const buffer_budget_cost_t cost = lineQueuedCost(line, upstream);
     twfRequire(cost.bytes == kBytes && cost.charge < 8 * kBytes, "queued records keep mostly empty buffers");
-    (upstream ? tunnelUnblockUpstreamPayload : tunnelUnblockDownstreamPayload)(receiver, line);
+    (upstream ? tunnelReleaseUpstreamInput : tunnelReleaseDownstreamInput)(receiver, line);
     for (unsigned i = 0; tunnelDispatchHasRunnableEntries(line); ++i)
         twfRequire(i < 64 && wloopProcessEvents(loop, 0) >= 0, "gathered records stalled");
     static uint8_t received[kBytes + 1];

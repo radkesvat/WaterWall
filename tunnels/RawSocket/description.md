@@ -560,8 +560,8 @@ When a packet is captured:
 - only IPv4 packets are currently forwarded by this path
 - matching packets are intercepted and dropped from the host kernel stack (using drop-and-dispatch verdicts or packet diversion), preventing normal local transport delivery while WaterWall processes its captured copy
 - the device forwards each new packet to the selected neighbor on the worker's
-  packet line with an empty routing context. The next packet cannot inherit
-  a previous packet's endpoints
+  packet line. Read endpoint fields from validated packet headers
+  when available. The shared line supplies no per-packet addresses
 
 The reader's fragment policy determines publication: `reassemble` holds fragment
 bytes until a complete datagram can be delivered, while `preserve-fragments`

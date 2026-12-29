@@ -12,12 +12,24 @@ the new bytes in order with their original charge intact.
 The [ordered EOF cases](tcp_ordered_eof.h) use nonblocking socketpairs and
 controlled sends for both adapters. The test read wrapper consumes one marker
 as EOF while preserving real read and write readiness. The loopback cases below
-use actual peer shutdown. `runYieldedPressure()` queues the second write either
-before the first delivery or after it blocks, while Pause is still waiting.
-Check the original charge and grant, and look for pending pressure at settlement
-to catch early Resume submission even when delivery would be delayed. Replay
-can end with a short write or an empty buffer. Resume submits one final write
-and closes the sender.
+use actual peer shutdown. In `runOptimisticRead()`, a hold begins after the
+socket starts reading. The next receive can report EOF or hand off one byte.
+A second byte stays on the socket until the first drains and the retry runs.
+`runLateEOFWatch()` requests EOF detection as a handshake replays under
+an existing hold. It uses a real socketpair shutdown because a peek would
+see the controlled marker as data. Check both idle EOF and a byte queued
+ahead of FIN that must wait for the read retry.
+
+`runClosingRead()` makes the first consumer close or abort while the adapter
+forwards a read. Both cases check the socket before returning from the WIO
+callback and verify one cleanup afterward. The Abort case applies pressure
+between arming the read and delivering it.
+
+`runYieldedPressure()` queues the second write either before the first
+delivery or after it blocks. Check the original charge and grant, and look
+for an active producer hold at settlement. Replay can end with a short
+write or an empty buffer. The writer retry submits one final write and
+closes the sender.
 
 The EOF matrix checks both readiness orders, expiry, reset, grant refusal,
 worker drain and successful or refused transfer of the last suffix.
@@ -32,8 +44,18 @@ and cancels pending input before the next ordinary callback.
 
 The [feedback fixture](../../../support/c/fixtures/protocols/adapter_feedback.h)
 fills one worker quantum with unrelated runnable lines and leaves a known
-number of turns pending. Connector Est and listener Init run directly,
-in a real wake and ahead of the outstanding fairness wake.
+number of turns pending. Connector Est and listener Init run inside an
+admitted callback, in a real wake and ahead of the outstanding fairness
+wake. Enter the listener through `wloopInvokeNormalCallback()` or a normal
+event so queued replies wait for the whole accept callback.
+
+`runAcceptedAdmissionCase()` separates three cases. A listener whose stop
+gate is closed refuses a queued accept. A forced timer refusal releases
+the socket. A stop request during timer setup lets the accept finish and
+the next poll checkpoint closes admission. `runLateInitCase()` checks an
+already quiescent connector separately from timer refusal before socket
+attachment and a synchronous connect failure afterward.
+
 The [Mux case](tcp_listener_mux_startup.h) adds a child to an already pressured
 parent. Check an early read across queued Init and decode the parent's
 Open and Data records in order. A resolver/connector composition
@@ -50,7 +72,7 @@ locally. Peer EOF, idle or absolute expiry, and worker stop release the descript
 The tests also cover ordinary disposal with normal linger disabled or the fallback
 marker cleared. During connect, cancel an unused dial and keep a dial
 with outstanding writes through its last completion. Suppress Est, reads
-and Resume toward the sealed source.
+and retries toward the sealed source.
 
 `waterwall.tcplistener_paused_eof` and `waterwall.tcpconnector_paused_eof` run
 the same fixtures with IPv4 loopback sockets in the network namespace harness.
@@ -63,8 +85,8 @@ and confirm complete body and EOF when the receive queue is empty.
 
 `waterwall.tcpconnector_paused_eof` also checks a peer that speaks first.
 The fixture waits for the greeting to become readable before the event loop
-processes connect completion. It checks ordinary startup, Pause and Resume
-during connect both directly and behind a worker yield, and Pause held through
+processes connect completion. It checks ordinary startup, a hold released
+during connect both directly and behind a worker yield, and a hold through
 Est. Each case must deliver one Est followed by the exact five greeting bytes,
 even if they arrive in separate payloads.
 

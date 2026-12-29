@@ -58,11 +58,6 @@ bool streamtopacketsIsForwardableIpv4Packet(const sbuf_t *packet)
     return ipv4streamIsForwardablePacket(packet);
 }
 
-bool streamtopacketsTryReadIPv4Packet(buffer_stream_t *stream, sbuf_t **packet_out)
-{
-    return ipv4streamTryReadPacket(stream, packet_out);
-}
-
 /* Publish decoded bytes on the stream owner's packet line. A concurrent source
  * takeover can invalidate authorization before this boundary; recheck its token
  * immediately before the callback, without moving the borrowed normal line. */
@@ -77,13 +72,8 @@ void streamtopacketsForwardDecodedPacket(tunnel_t *t, line_t *stream_line, sbuf_
         lineReuseBuffer(packet_line, packet);
         return;
     }
-    const streamtopackets_lstate_t *ls = lineGetState(stream_line, t);
     assert(tunnelDispatchCanStartBatch(packet_line));
-    lineDeliverRoutedPayload(packet_line,
-                             tunnelNextUpstreamPayload,
-                             t,
-                             packet,
-                             ipv4streamInputCopyRoute(ls->read_input.active.packet_route));
+    lineDeliverPayload(packet_line, tunnelNextUpstreamPayload, t, packet);
 }
 
 // Builds and sends a heartbeat pong. The on-wire format is a raw concatenation of IPv4 packets, so
@@ -115,6 +105,5 @@ void streamtopacketsSendSensitivePong(tunnel_t *t, line_t *stream_line)
         lineReuseBuffer(stream_line, buf);
         return;
     }
-    lineDeliverRoutedPayload(
-        stream_line, tunnelPrevDownstreamPayload, t, buf, ipv4streamInputCopyRoute(ls->read_input.active.reply_route));
+    tunnelPrevDownstreamPayload(t, stream_line, buf);
 }

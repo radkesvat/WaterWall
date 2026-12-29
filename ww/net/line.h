@@ -25,7 +25,8 @@ void lineClearUsers(line_t *const line);
  * callers always get their pool family and slot count together below. */
 static inline line_t *lineCheckout(wid_t current, generic_pool_t **pools, wid_t wid, uint16_t slot_count)
 {
-    assert(slot_count <= kMaxChainLen && lineStateOffset(slot_count) <= genericpoolGetItemSize(pools[current]));
+    const size_t state_offset = lineStateOffset(slot_count);
+    assert(slot_count <= kMaxChainLen && state_offset <= genericpoolGetItemSize(pools[current]));
     line_t *l = genericpoolGetItem(pools[current]);
 
     *l = (line_t) {
@@ -33,6 +34,7 @@ static inline line_t *lineCheckout(wid_t current, generic_pool_t **pools, wid_t 
         .wid             = wid,
         .lifetime_holds  = 1,
         .slot_count      = slot_count,
+        .slot_bytes      = (uint32_t) (state_offset - sizeof(line_t)),
         .pools           = pools,
 
         // Port setters need a default address family.
@@ -41,7 +43,7 @@ static inline line_t *lineCheckout(wid_t current, generic_pool_t **pools, wid_t 
     };
 
     // Install both self-references only after the allocation has its final address.
-    l->default_budget.limits = (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = kLineQueueLimit};
+    l->default_budget.limits = (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = kLinePayloadLimit};
     for (unsigned up = 0; up < 2; ++up)
     {
         l->directions[up].budget  = &l->default_budget;
@@ -58,7 +60,10 @@ static inline line_t *lineCheckout(wid_t current, generic_pool_t **pools, wid_t 
  * startup also uses this while it has exclusive access to all pools. */
 static inline line_t *lineCreateForWorker(wid_t current, tunnel_chain_t *chain, wid_t wid)
 {
-    return lineCheckout(current, chain->line_pools, wid, chain->tunnels.len);
+    line_t *line = lineCheckout(current, chain->line_pools, wid, chain->tunnels.len);
+    assert(chain->input_data_limit >= kLinePayloadLimit);
+    line->default_budget.limits.charge = chain->input_data_limit;
+    return line;
 }
 
 static inline line_t *lineCreate(tunnel_chain_t *chain, wid_t wid)
@@ -91,15 +96,23 @@ static inline bool lineIsAlive(const line_t *line)
     return line->lifetime_holds != 0 || lineHasParticipants(line);
 }
 
+/* Normal slots are indexed by the creator's finalized chain. Two
+ * unrelated tunnels can have the same index on different chains. */
+static inline bool lineHasNormalSlot(const line_t *line, const tunnel_t *t)
+{
+    return line->creator && t && t->chain_index < line->slot_count &&
+           line->creator->chain->tunnels.tuns[t->chain_index] == t;
+}
+
 /* Pure slot check. An active slot can have a parked Finish and an elapsed
- * deadline. Use tunnelDispatchAdmitCallback for an independent normal-line
- * wake and this query to recheck the slot after a callout. */
+ * deadline. Independent callbacks enter via tunnel_wake.h. This query
+ * rechecks a slot after a callout that can change its state. */
 static inline bool lineCanStartWork(const line_t *line, const tunnel_t *t)
 {
     if (line->aborting)
         return false;
     if (line->creator != NULL)
-        return t != NULL && lineSlotPhase(line, t) == kLineSlotActive;
+        return lineHasNormalSlot(line, t) && lineSlotPhase(line, t) == kLineSlotActive;
     return line->lifetime_holds != 0 && (! line->is_packet_line || t == NULL || tunnelIsEnabledForLine(t, line));
 }
 
@@ -318,7 +331,7 @@ static inline const line_user_auth_t *lineGetUserAuthAt(const line_t *const line
  */
 static inline void *lineGetState(line_t *l, const tunnel_t *t)
 {
-    return (uint8_t *) l + lineStateOffset(l->slot_count) + t->lstate_offset;
+    return (uint8_t *) l + sizeof(line_t) + l->slot_bytes + t->lstate_offset;
 }
 
 /**
@@ -393,6 +406,10 @@ static inline bool lineIsFallback(const line_t *line)
 {
     return line->fallback_mode;
 }
+
+/* Ask the listener on this normal line to notice idle EOF during a
+ * read hold. Use this setter even if reading has already stopped. */
+void lineSetWatchEOFWhilePaused(line_t *line, bool watch);
 
 /* A fallback connector records confirmed peer write shutdown. A tunnel
  * mapping that path may propagate the observation to a companion line
@@ -483,8 +500,24 @@ static inline address_context_t *lineGetDestinationAddressContext(line_t *const 
     return &line->routing_context.dest_ctx;
 }
 
+/* Commit the exact TCP or UDP choice for this receiver's pending input.
+ * Use before publishing a different outgoing transport. An Init with an
+ * exact offer, or a single compatible input kind, already has its choice.
+ * Transparent relays leave flexible offers open for the next selector. */
+void lineResolveInputTransport(tunnel_t *self, line_t *line, uint8_t transport);
+
+/* Select an allowed kind common to the incoming edge and the current
+ * destination offer. Zero leaves the edge unchanged. The caller still
+ * publishes the outgoing offer after a successful choice. */
+WW_MUST_USE uint8_t lineSelectInputTransport(tunnel_t *self, line_t *line, uint8_t allowed);
+
 typedef void (*LineTaskFnWithBuf)(tunnel_t *t, line_t *l, sbuf_t *buf);
 typedef void (*LineTaskFnNoBuf)(tunnel_t *t, line_t *l);
+
+/* Bracket a buffered handoff on the owner worker. Queued work waits for
+ * the outer operation to return. This only supplies the loop boundary.
+ * The caller protects any normal-line slot and transfers the buffer. */
+void lineDeliverPayload(line_t *line, LineTaskFnWithBuf fn, tunnel_t *t, sbuf_t *buf);
 
 /** Terminal reason delivered when an admitted or rejected line task will not execute. */
 typedef enum line_task_cancel_reason_e
@@ -539,14 +572,16 @@ typedef void (*LineDnsResolveFn)(tunnel_t *t, line_t *l, void *userdata, int sta
                                  const dns_resolved_addr_t *addrs, size_t naddrs);
 
 /**
- * @brief Schedule a no-buffer task on the line's next event-loop iteration.
+ * @brief Queue a no-buffer task on the line's owner worker.
  *
  * Submission is allowed from any thread only while the caller holds an
  * independently synchronized live handle which prevents logical destruction
  * and final reclamation until this function acquires its own reference. A raw
  * pointer or a physical reference alone cannot prevent close.
- * The task always executes on the immutable owner WID
- * and is force-queued. Death, forced cleanup or retirement of the task's
+ * The task is force-queued on the immutable owner WID. It never runs inline,
+ * but can join a pending wake before the worker takes its queue snapshot.
+ * Each registered normal-line task enters a protected
+ * callback for its participant. Death, forced cleanup or retirement of the task's
  * participant cancels delivery. A later sibling/independent-leg
  * notification needs its own still-valid association after the original close.
  *
@@ -597,8 +632,8 @@ WW_MUST_USE line_task_submit_result_e lineScheduleTaskWithBuf(line_t *const line
  * @brief Schedule a delayed no-buffer task on the line's worker thread.
  *
  * The stable-handle and exactly-one task-or-cancellation rules from
- * lineScheduleTask() apply. delay_ms == 0 is force-queued for a later loop
- * iteration and returns kLineTaskSubmitAcceptedAsync. A positive delay called
+ * lineScheduleTask() apply. A zero delay uses the same queue and returns
+ * kLineTaskSubmitAcceptedAsync on success. A positive delay called
  * on the owner worker returns kLineTaskSubmitTimerArmed only after timer
  * installation succeeds. A foreign positive-delay submission returns
  * kLineTaskSubmitAcceptedAsync once owner-side setup is queued. Timer allocation
@@ -652,13 +687,21 @@ WW_MUST_USE line_task_submit_result_e lineScheduleDelayedTaskWithBuf(line_t *con
                                                                      uint32_t delay_ms, tunnel_t *t, sbuf_t *buf,
                                                                      LineTaskCancelFn on_cancel);
 
+/* Complete a line-bound provider query on its owner worker. The caller
+ * holds the allocation and lends the addresses for this call. A result
+ * arriving during a traversal is copied for a later protected callback. */
+void lineDeliverDnsResult(line_t *line, tunnel_t *owner, LineDnsResolveFn callback, void *userdata, int status,
+                          const dns_resolved_addr_t *addrs, size_t count);
+
 /**
  * @brief Resolve a domain on the line's worker while retaining its allocation.
  *
  * Must be called from line->wid. Submission returns ARES_ECANCELLED if
  * tunnelDispatchAdmitCallback(line, t) fails. Completion rechecks admission and
  * releases the reference even when skipping the user's callback due to
- * retirement, ARES_ECANCELLED or ARES_EDESTRUCTION.
+ * retirement, ARES_ECANCELLED or ARES_EDESTRUCTION. A cache hit during
+ * normal-line dispatch waits for a new owner turn. Keep userdata valid through
+ * completion or participant retirement.
  *
  * @param line Target line.
  * @param domain Domain name to resolve.
@@ -702,7 +745,7 @@ int lineResolveDomainOnResolverFamilyAsync(line_t *const line, dns_resolver_t *r
  * The helper releases its temporary reference before returning. If it returns
  * false, the callback destroyed the line and callers must touch neither the
  * line nor its destroyed line state. A true result proves only logical life.
- * Queued feedback waits for the enclosing event callback and its batch.
+ * Queued replies waits for the enclosing event callback and its batch.
  * Participation, protocol phase, membership and pending sibling associations may still
  * have changed. Remove a local validity check only if every reachable retirement
  * of that exact state also kills this exact line before the callback returns.
@@ -729,7 +772,7 @@ static inline bool lineCallWithRef(line_t *const line, LineTaskFnNoBuf task, tun
  * The helper releases its temporary reference before returning. If it returns
  * false, the callback destroyed the line and callers must touch neither the
  * line nor its destroyed line state. A true result proves only logical life.
- * Queued feedback waits for the enclosing event callback and its batch.
+ * Queued replies waits for the enclosing event callback and its batch.
  * Participation, protocol phase, membership and pending sibling associations may still
  * have changed. Remove a local validity check only if every reachable retirement
  * of that exact state also kills this exact line before the callback returns.

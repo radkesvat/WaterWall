@@ -1,5 +1,5 @@
 /*
- * SoftIpLimiter full-delivery identity materialization followed by opaque
+ * SoftIpLimiter bounded identity inspection followed by opaque
  * bidirectional forwarding. Covers split VLESS/Trojan identity, passthrough,
  * malformed/rejected lines, nested input ordering and callback-driven teardown.
  * Real private pipes and worker-local pools; read counts exclude the receiving
@@ -79,12 +79,11 @@ static void init(tunnel_t *t, line_t *l)
         tunnelUpstreamPayload(node, l, input("B", 1, WW_HAVE_SPLICE, 0));
 }
 
-static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receive(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t *buf = inputTake(incoming);
     twfRequire(t == (expect_down ? prev : next), "identity limiter changed callback direction");
     twfRequire(sbufGetHeadroom(buf) >= 128, "identity materialization lost onward padding");
-    if (payloads == 0)
-        twfRequire(! sbufIsSplice(buf), "initial identity replay was not ordinary");
     if (expected_identity)
         twfRequire(buf == expected_identity, "ready forwarding replaced a splice wrapper");
     uint32_t length = sbufGetLength(buf);
@@ -100,6 +99,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
         tunnelUpstreamPayload(node, l, input("C", 1, WW_HAVE_SPLICE, 0));
     if (close_payload)
         tunnelCloseFrom(t, l);
+    return kInputReady;
 }
 
 static void setup(const char *identifier, bool reject)
@@ -129,6 +129,7 @@ static void setup(const char *identifier, bool reject)
     tunnelBind(node, next);
     tunnel_t *path[] = {prev, node, next};
     chain            = twfChainCreate(path, ARRAY_SIZE(path), false);
+    chain->supports_splice = WW_HAVE_SPLICE;
     line             = twfObservedLine(prev);
     addresscontextSetIpAddress(lineGetSourceAddressContext(line), "192.0.2.1");
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
@@ -139,7 +140,7 @@ static void teardown(void)
 {
     if (lineIsAlive(line))
         tunnelCloseFrom(prev, line);
-    twfRequire(finishes == 1, "identity limiter missed or reflected Finish");
+    twfRequire(finishes == ! line->aborting, "identity limiter missed or reflected Finish");
     twfRequireLineStateZeroed(line, node, "identity limiter retained parser/reentry state after close");
     twfRequire(twfLineRefCount(line) == 1, "identity limiter leaked a line reference");
     twfReleaseObservedLine(line);
@@ -176,9 +177,10 @@ static void testIdentity(bool trojan, bool splice, bool fragmented, bool reentry
     twfRequire(memoryCompare(received, bytes, length) == 0, "identity replay changed wire bytes");
     if (reentry)
         twfRequire(memoryCompare(received + length, "BC", 2) == 0, "nested pipe input overtook initial replay");
-    twfRequire(materialized == (splice ? length - 4 : 0), "early materialization did not consume full deliveries");
+    const size_t prefix = trojan ? 58 : 17;
+    twfRequire(materialized == (splice ? prefix - 4 : 0), "identity inspection read past the bounded prefix");
     softiplimiter_lstate_t *ls = lineGetState(line, node);
-    twfRequire(ls->gate.opened && ls->admitted, "recognized identity was not admitted");
+    twfRequire(ls->next_init_submitted && ls->admitted, "recognized identity was not admitted");
     materialized = 0;
     for (unsigned down = 0; down < 2; ++down)
     {
@@ -202,7 +204,7 @@ static void testPassthrough(bool splice)
     twfRequire(inits == 1 && received_length == 16 && memoryCompare(received, "invalid protocol", 16) == 0,
                "passthrough changed invalid initial wire bytes");
     softiplimiter_lstate_t *ls = lineGetState(line, node);
-    twfRequire(ls->gate.opened && ! ls->admitted, "invalid identity did not select passthrough");
+    twfRequire(ls->next_init_submitted && ! ls->admitted, "invalid identity did not select passthrough");
     for (unsigned down = 0; down < 2; ++down)
     {
         expect_down       = down;
@@ -220,10 +222,10 @@ static void testPassthrough(bool splice)
 static void testEmptyInitialInput(bool trojan, bool splice)
 {
     setup(trojan ? "trojan" : "vless", false);
-    softiplimiter_lstate_t *ls = lineGetState(line, node);
     for (unsigned i = 0; i < 8; ++i)
         tunnelUpstreamPayload(node, line, input("", 0, splice, 0));
-    twfRequire(bs_doublequeue_t_is_empty(&ls->in_stream.q), "empty initial input retained buffers");
+    twfRequire(! tunnelInputHasItem(node, line, true) && ! lineInputCost(line, true).charge,
+               "empty initial input retained buffers");
     twfRequire(inits == 0 && payloads == 0, "empty input changed initial identity state");
 
     uint8_t vless[17] = {0};
@@ -232,14 +234,22 @@ static void testEmptyInitialInput(bool trojan, bool splice)
     const void *bytes          = trojan ? (const void *) trojan_bytes : vless;
     uint32_t    length         = trojan ? sizeof(trojan_bytes) - 1 : sizeof(vless);
     tunnelUpstreamPayload(node, line, input(bytes, 1, splice, 0));
+    const size_t charge = lineInputCost(line, true).charge;
     for (unsigned i = 0; i < 8; ++i)
         tunnelUpstreamPayload(node, line, input("", 0, splice, 0));
-    twfRequire(bs_doublequeue_t_size(&ls->in_stream.q) == 1 && bufferstreamGetLength(&ls->in_stream) == 1,
+    twfRequire(charge && lineInputCost(line, true).charge == charge && tunnelInputBytes(node, line, true) == 1,
                "empty fragmented input retained buffers");
     twfRequire(inits == 0 && payloads == 0, "empty fragmented input completed identity");
     tunnelUpstreamPayload(node, line, input((const uint8_t *) bytes + 1, length - 1, splice, 0));
     twfRequire(inits == 1 && received_length == length && memoryCompare(received, bytes, length) == 0,
                "empty input changed subsequent identity replay");
+    teardown();
+
+    setup(trojan ? "trojan" : "vless", false);
+    tunnelUpstreamPayload(node, line, input(bytes, 1, splice, 0));
+    tunnelCloseFrom(prev, line);
+    twfRequire(! lineIsAlive(line) && line->aborting && ! inits && ! payloads && ! lineInputCost(line, true).charge,
+               "EOF inside an undecided identity left a prefix or opened the successor");
     teardown();
 }
 
@@ -281,6 +291,6 @@ int main(void)
     metadata = nodeSoftIpLimiterGet();
     twfRequire(metadata.flags & kNodeFlagSupportsSplice, "SoftIpLimiter lacks splice capability");
     memoryFree(metadata.type);
-    puts("SoftIpLimiter early materialization and opaque splice forwarding passed");
+    puts("SoftIpLimiter bounded inspection and opaque splice forwarding passed");
     return 0;
 }

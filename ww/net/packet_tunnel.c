@@ -9,7 +9,6 @@
 #include "loggers/internal_logger.h"
 #include "net/node_layer_solver.h"
 #include "objects/node.h"
-#include "routed_payload.h"
 #include "utils/json_helpers.h"
 #include "wchecksum.h"
 
@@ -71,21 +70,21 @@ static void packettunnelDefaultDownstreamInit(tunnel_t *self, line_t *line)
 }
 
 // Default upstream payload function
-static void packettunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+static input_result_t packettunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, input_t *input)
 {
     discard self;
     discard line;
-    discard payload;
+    discard input;
     LOGF("Unexpected call to default up stream payload for a packet tunnel, this function must be overridden");
     abortProgramNow(1);
 }
 
 // Default downstream payload function
-static void packettunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, sbuf_t *payload)
+static input_result_t packettunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, input_t *input)
 {
     discard self;
     discard line;
-    discard payload;
+    discard input;
     LOGF("Unexpected call to default down stream payload for a packet tunnel, this function must be overridden");
     abortProgramNow(1);
 }
@@ -160,10 +159,10 @@ bool packettunnelConfigureLifecycleAnchor(tunnel_t *t, const char *name, TunnelF
     t->fnEstD    = packettunnelLifecycleAnchorAbsorb;
     t->fnFinishU = packettunnelLifecycleAnchorUpstreamFinish;
     t->fnFinishD = packettunnelLifecycleAnchorDownstreamFinish;
-    t->fnPauseU  = packettunnelLifecycleAnchorAbsorb;
-    t->fnPauseD  = packettunnelLifecycleAnchorAbsorb;
-    t->fnResumeU = packettunnelLifecycleAnchorAbsorb;
-    t->fnResumeD = packettunnelLifecycleAnchorAbsorb;
+    t->fnPacketPauseU  = packettunnelLifecycleAnchorAbsorb;
+    t->fnPacketPauseD  = packettunnelLifecycleAnchorAbsorb;
+    t->fnPacketResumeU = packettunnelLifecycleAnchorAbsorb;
+    t->fnPacketResumeD = packettunnelLifecycleAnchorAbsorb;
 
     t->fnPayloadU = write_payload;
     t->fnPayloadD = write_payload;
@@ -204,9 +203,7 @@ void packettunnelLifecycleAnchorPublish(tunnel_t *t, line_t *packet_line, sbuf_t
 
     lineRef(packet_line);
 
-    // A native read starts a new packet. Do not inherit endpoints from
-    // earlier work on the persistent worker line, even across a FIFO yield.
-    lineDeliverPayloadSnapshot(packet_line, anchor->publication_callback, anchor->publication_tunnel, buf, NULL);
+    lineDeliverPayload(packet_line, anchor->publication_callback, anchor->publication_tunnel, buf);
 
     if (! lineIsAlive(packet_line))
     {

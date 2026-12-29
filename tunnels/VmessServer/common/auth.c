@@ -1,7 +1,6 @@
 #include "auth.h"
 #include "internal.h"
 #include "loggers/network_logger.h"
-#include "tunnel_dispatch.h"
 
 enum
 {
@@ -33,7 +32,6 @@ typedef struct vmessserver_auth_worker_s
     uint64_t                    timer_due_ms;
     size_t                      count;
     wid_t                       wid;
-    bool                        stopping;
     bool                        pump_queued; /* runtime mutex; cancellation may be foreign */
 } vmessserver_auth_worker_t;
 
@@ -164,7 +162,7 @@ static bool authDropObsoleteCurrent(vmessserver_auth_runtime_t *runtime, uint64_
 static bool authArmWorker(vmessserver_auth_worker_t *worker, uint64_t due_ms)
 {
     assert(currentThreadOwnsWorker(worker->wid));
-    if (worker->stopping || authStopping(worker->runtime))
+    if (authStopping(worker->runtime))
         return false;
     if (worker->timer != NULL && worker->timer_due_ms <= due_ms)
         return true;
@@ -276,8 +274,7 @@ static void authDiscardBuild(vmessserver_auth_runtime_t *runtime)
 static void authBuildRetryTimer(wtimer_t *timer)
 {
     vmessserver_auth_runtime_t *runtime = weventGetUserdata(timer);
-    if (runtime == NULL)
-        return;
+    assert(runtime && runtime->retry_timer == timer);
     runtime->retry_timer = NULL;
     authRequestBuild(runtime);
 }
@@ -527,10 +524,9 @@ static void authLookupFinished(vmessserver_auth_job_t *job, vmessserver_auth_res
     authSnapshotRelease(job->worker->runtime, job->snapshot);
     job->snapshot = NULL;
     vmessAuthIdDestroy(&job->trial);
-    lineRef(line);
-    vmessserverProcessInput(t, line);
-    lineUnref(line);
-    /* The callback may detach/free this job or close any sibling job. */
+    // Keep transcript processing outside the shared worker's bounded lookup pass.
+    if (! tunnelRequestTurn(t, line, true, false))
+        tunnelFailLine(t, line);
 }
 
 static void authLookupMiss(vmessserver_auth_job_t *job)
@@ -552,93 +548,105 @@ static void authLookupMiss(vmessserver_auth_job_t *job)
 static void authWorkerTimer(wtimer_t *timer)
 {
     vmessserver_auth_worker_t *worker = weventGetUserdata(timer);
-    if (worker == NULL)
-        return;
+    assert(worker && worker->timer == timer);
     worker->timer = NULL;
     authRunWorker(worker);
+}
+
+typedef struct auth_turn_s
+{
+    vmessserver_auth_job_t *job;
+    uint64_t                start, cache_event;
+    size_t                  trials;
+} auth_turn_t;
+
+static void authRunJob(void *userdata)
+{
+    auth_turn_t            *turn = userdata;
+    vmessserver_auth_job_t *job  = turn->job;
+    if (job->waiting_cache && job->cache_event != turn->cache_event)
+        job->waiting_cache = false;
+    if (getHRTimeUs() / 1000U >= job->deadline_ms)
+    {
+        tunnel_t                   *t    = job->state->tunnel;
+        line_t                     *line = job->state->line;
+        const vmessserver_tstate_t *ts   = tunnelGetState(t);
+        LOGW("VmessServer: closing connection: authentication handshake deadline expired "
+             "(handshake_timeout_ms=%u, waiting_for_credential_cache=%s)",
+             ts->handshake_timeout_ms,
+             boolToTrueFalse(job->waiting_cache));
+        vmessserverReason(job->state,
+                          job->waiting_cache ? kVmessServerReasonAuthUnavailable : kVmessServerReasonTimeout);
+        tunnelCloseFrom(t, line);
+        return;
+    }
+    if (! job->ready || job->waiting_cache)
+        return;
+    if (job->snapshot == NULL)
+    {
+        const int pinned = authPinSnapshot(job);
+        if (pinned < 0)
+        {
+            vmessserverReason(job->state, kVmessServerReasonAuthUnavailable);
+            authLookupFinished(job, kVmessServerAuthFallbackEligible);
+        }
+        if (pinned <= 0)
+            return;
+    }
+    if (job->trial.cipher == NULL && vmessAuthIdInit(&job->trial) != kWCryptoOk)
+    {
+        authLookupFinished(job, kVmessServerAuthFailed);
+        return;
+    }
+    for (size_t quantum = 0;
+         quantum < kVmessAuthLineTrials && job->position < job->snapshot->count &&
+         turn->trials < kVmessAuthWorkerTrials && getHRTimeUs() - turn->start < kVmessAuthWorkerQuantumUs;
+         ++quantum)
+    {
+        ++turn->trials;
+        const vmessserver_auth_entry_t *entry     = &job->snapshot->entries[job->position++];
+        uint64_t                        timestamp = 0;
+        const wcrypto_status_t          checked =
+            vmessAuthIdCheck(&job->trial, &entry->key, job->auth_id, getTimeOfDayMS() / 1000U, &timestamp);
+        if (checked == kWCryptoAuthenticationFailed)
+            continue;
+        vmessserver_lstate_t *ls = job->state;
+        if (checked == kWCryptoOk || checked == kWCryptoRejectedKey)
+            ls->auth_recognized = true;
+        if (checked == kWCryptoRejectedKey)
+            vmessserverReason(ls, kVmessServerReasonExpiredAuthId);
+        if (checked == kWCryptoOk)
+        {
+            ls->candidate            = entry->candidate;
+            ls->candidate_generation = job->snapshot->generation;
+            ls->auth_key             = entry->key;
+            ls->auth_timestamp       = timestamp;
+        }
+        authLookupFinished(job, checked == kWCryptoOk ? kVmessServerAuthMatched : kVmessServerAuthFailed);
+        return;
+    }
+    if (job->position == job->snapshot->count)
+        authLookupMiss(job);
 }
 
 static void authRunWorker(vmessserver_auth_worker_t *worker)
 {
     assert(currentThreadOwnsWorker(worker->wid));
-    if (worker->stopping || authStopping(worker->runtime))
-        return;
     mutexLock(&worker->runtime->mutex);
+    const bool     stopping    = worker->runtime->stopping;
     const uint64_t cache_event = worker->runtime->cache_event;
     mutexUnlock(&worker->runtime->mutex);
-    const uint64_t start = getHRTimeUs();
-    size_t         turns = max(worker->count, (size_t) (kVmessAuthWorkerTrials / kVmessAuthLineTrials)), trials = 0;
-    while (worker->head != NULL && turns-- != 0 && trials < kVmessAuthWorkerTrials &&
-           getHRTimeUs() - start < kVmessAuthWorkerQuantumUs)
+    if (stopping)
+        return;
+    auth_turn_t turn  = {.start = getHRTimeUs(), .cache_event = cache_event};
+    size_t      turns = max(worker->count, (size_t) (kVmessAuthWorkerTrials / kVmessAuthLineTrials));
+    while (worker->head != NULL && turns-- != 0 && turn.trials < kVmessAuthWorkerTrials &&
+           getHRTimeUs() - turn.start < kVmessAuthWorkerQuantumUs)
     {
         vmessserver_auth_job_t *job = worker->head;
         authRotateJob(worker, job);
-        if (! tunnelDispatchAdmitCallback(job->state->line, job->state->tunnel))
-            continue;
-        if (job->waiting_cache && job->cache_event != cache_event)
-            job->waiting_cache = false;
-        if (getHRTimeUs() / 1000U >= job->deadline_ms)
-        {
-            tunnel_t *t    = job->state->tunnel;
-            line_t   *line = job->state->line;
-            const vmessserver_tstate_t *ts = tunnelGetState(t);
-            LOGW("VmessServer: closing connection: authentication handshake deadline expired "
-                 "(handshake_timeout_ms=%u, waiting_for_credential_cache=%s)",
-                 ts->handshake_timeout_ms,
-                 boolToTrueFalse(job->waiting_cache));
-            vmessserverReason(job->state,
-                              job->waiting_cache ? kVmessServerReasonAuthUnavailable : kVmessServerReasonTimeout);
-            tunnelCloseFrom(t, line);
-            continue;
-        }
-        if (! job->ready || job->waiting_cache)
-            continue;
-        if (job->snapshot == NULL)
-        {
-            const int pinned = authPinSnapshot(job);
-            if (pinned < 0)
-            {
-                vmessserverReason(job->state, kVmessServerReasonAuthUnavailable);
-                authLookupFinished(job, kVmessServerAuthFallbackEligible);
-            }
-            if (pinned <= 0)
-                continue;
-        }
-        if (job->trial.cipher == NULL && vmessAuthIdInit(&job->trial) != kWCryptoOk)
-        {
-            authLookupFinished(job, kVmessServerAuthFailed);
-            continue;
-        }
-        bool complete = false;
-        for (size_t quantum = 0; quantum < kVmessAuthLineTrials && job->position < job->snapshot->count &&
-                                 trials < kVmessAuthWorkerTrials && getHRTimeUs() - start < kVmessAuthWorkerQuantumUs;
-             ++quantum)
-        {
-            ++trials;
-            const vmessserver_auth_entry_t *entry     = &job->snapshot->entries[job->position++];
-            uint64_t                        timestamp = 0;
-            const wcrypto_status_t          checked =
-                vmessAuthIdCheck(&job->trial, &entry->key, job->auth_id, getTimeOfDayMS() / 1000U, &timestamp);
-            if (checked == kWCryptoAuthenticationFailed)
-                continue;
-            vmessserver_lstate_t *ls = job->state;
-            if (checked == kWCryptoOk || checked == kWCryptoRejectedKey)
-                ls->auth_recognized = true;
-            if (checked == kWCryptoRejectedKey)
-                vmessserverReason(ls, kVmessServerReasonExpiredAuthId);
-            if (checked == kWCryptoOk)
-            {
-                ls->candidate            = entry->candidate;
-                ls->candidate_generation = job->snapshot->generation;
-                ls->auth_key             = entry->key;
-                ls->auth_timestamp       = timestamp;
-            }
-            authLookupFinished(job, checked == kWCryptoOk ? kVmessServerAuthMatched : kVmessServerAuthFailed);
-            complete = true;
-            break;
-        }
-        if (! complete && job->position == job->snapshot->count)
-            authLookupMiss(job);
+        turn.job = job;
+        discard tunnelRunRoot(job->state->tunnel, job->state->line, authRunJob, &turn);
     }
     uint64_t       due      = UINT64_MAX;
     const uint64_t now      = getHRTimeUs() / 1000U;
@@ -703,7 +711,6 @@ bool vmessserverAuthLineInit(vmessserver_lstate_t *ls)
         return false;
     }
     vmessserver_auth_job_t *job = memoryAllocateZero(sizeof(*job));
-    lineRef(ls->line);
     job->worker      = worker;
     job->state       = ls;
     job->deadline_ms = getHRTimeUs() / 1000U + ts->handshake_timeout_ms;
@@ -748,13 +755,13 @@ bool vmessserverAuthAdmitInput(vmessserver_lstate_t *ls, size_t bytes)
     return admitted;
 }
 
-void vmessserverAuthSchedule(vmessserver_lstate_t *ls)
+void vmessserverAuthSchedule(vmessserver_lstate_t *ls, const uint8_t auth_id[16])
 {
-    assert(lineIsOnCurrentWorker(ls->line) && ls->header_filled >= 16 && ls->auth_job != NULL);
+    assert(lineIsOnCurrentWorker(ls->line) && auth_id != NULL && ls->auth_job != NULL);
     vmessserver_auth_job_t *job = ls->auth_job;
     if (job->ready)
         return;
-    memoryCopy(job->auth_id, ls->header, sizeof(job->auth_id));
+    memoryCopy(job->auth_id, auth_id, sizeof(job->auth_id));
     job->ready = true;
     authQueueWorker(job->worker);
 }
@@ -765,7 +772,6 @@ void vmessserverAuthLineDetach(vmessserver_lstate_t *ls)
     if (job == NULL)
         return;
     assert(lineIsOnCurrentWorker(ls->line));
-    line_t *line                        = ls->line;
     ls->auth_job                        = NULL;
     vmessserver_auth_worker_t  *worker  = job->worker;
     vmessserver_auth_runtime_t *runtime = worker->runtime;
@@ -789,7 +795,6 @@ void vmessserverAuthLineDetach(vmessserver_lstate_t *ls)
     vmessAuthIdDestroy(&job->trial);
     memorySecureZero(job, sizeof(*job));
     memoryFree(job);
-    lineUnref(line);
 }
 
 bool vmessserverAuthResolve(vmessserver_lstate_t *ls)
@@ -845,10 +850,8 @@ void vmessserverAuthOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
 {
     discard context;
     assert(currentThreadOwnsWorker(wid));
-    vmessserver_tstate_t      *ts     = tunnelGetState(t);
-    vmessserver_auth_worker_t *worker = &ts->auth->workers[wid];
-    worker->stopping                  = true;
-    wtimerDeleteAndClear(&worker->timer);
+    vmessserver_tstate_t *ts = tunnelGetState(t);
+    wtimerDeleteAndClear(&ts->auth->workers[wid].timer);
     if (wid == 0)
         wtimerDeleteAndClear(&ts->auth->retry_timer);
 }
@@ -859,7 +862,7 @@ void vmessserverAuthOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
     assert(currentThreadOwnsWorker(wid));
     vmessserver_tstate_t      *ts     = tunnelGetState(t);
     vmessserver_auth_worker_t *worker = &ts->auth->workers[wid];
-    while (ts->owned_backends != NULL && ts->owned_backends[wid] != NULL)
+    while (ts->owned_backends[wid] != NULL)
         tunnelFailLine(t, ts->owned_backends[wid]->line);
     while (worker->head != NULL)
         tunnelFailLine(t, worker->head->state->line);

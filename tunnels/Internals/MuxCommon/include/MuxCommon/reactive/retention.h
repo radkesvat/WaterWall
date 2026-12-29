@@ -34,6 +34,7 @@ static inline void muxReactiveWorkerInit(mux_reactive_worker_t *worker)
 }
 
 void muxReactiveWorkerCheck(const mux_reactive_worker_t *worker);
+size_t muxReactiveClosingCount(const mux_receive_group_t *group);
 
 /* A whole extracted ordinary range can retain a much larger read
  * allocation. Compact beneficial tiers before handing it to WW. */

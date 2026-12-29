@@ -14,6 +14,7 @@
 #include "KcpClient/interface.h"
 #include "KcpServer/interface.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/worker_shutdown.h"
 #include "test_assert.h"
 #include "wevent.h"
 #include "wwapi.h"
@@ -98,14 +99,16 @@ static void previousFinish(tunnel_t *tunnel, line_t *line)
     require(false, "Reliable API stream closed before fixture owner cleanup");
 }
 
-static void previousPayload(tunnel_t *tunnel, line_t *line, sbuf_t *buffer)
+static input_result_t previousPayload(tunnel_t *tunnel, line_t *line, input_t *input)
 {
+    sbuf_t *buffer = inputTake(input);
     require(tunnel == source && line == connection, "Reply reached an unexpected source line");
     size_t length = sbufGetLength(buffer);
     require(length <= sizeof(received) - received_size, "API emitted more than the bounded expected reply");
     memcpy(received + received_size, sbufGetRawPtr(buffer), length);
     received_size += length;
     lineReuseBuffer(line, buffer);
+    return kInputReady;
 }
 
 static void queuePacket(size_t direction, line_t *line, sbuf_t *packet)
@@ -129,16 +132,20 @@ static void queuePacket(size_t direction, line_t *line, sbuf_t *packet)
     queue->packets[queue->count++] = packet;
 }
 
-static void wireUp(tunnel_t *tunnel, line_t *line, sbuf_t *packet)
+static input_result_t wireUp(tunnel_t *tunnel, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     require(tunnel == wire, "Unexpected upstream wire");
     queuePacket(0, line, packet);
+    return kInputReady;
 }
 
-static void wireDown(tunnel_t *tunnel, line_t *line, sbuf_t *packet)
+static input_result_t wireDown(tunnel_t *tunnel, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     require(tunnel == wire, "Unexpected downstream wire");
     queuePacket(1, line, packet);
+    return kInputReady;
 }
 
 static void flushWire(void)
@@ -243,18 +250,11 @@ int main(void)
     source->fnPayloadD        = previousPayload;
     wire->fnPayloadU          = wireUp;
     wire->fnPayloadD          = wireDown;
-    tunnel_t       *tunnels[] = {source, client, wire, server, api};
-    tunnel_chain_t *chain     = tunnelchainCreate(1);
-    uint32_t        offset    = 0;
-    for (size_t i = 0; i < ARRAY_SIZE(tunnels); ++i)
-    {
-        if (i > 0)
-            tunnelBind(tunnels[i - 1], tunnels[i]);
-        tunnelchainInsert(chain, tunnels[i]);
-        tunnels[i]->onIndex(tunnels[i], (uint16_t) i, &offset);
-    }
-    tunnelchainFinalize(chain);
-    apiserverOnPrepair(api);
+    tunnel_t *tunnels[]       = {source, client, wire, server, api};
+    for (size_t i = 1; i < ARRAY_SIZE(tunnels); ++i)
+        tunnelBind(tunnels[i - 1], tunnels[i]);
+    tunnel_chain_t *chain = twfChainCreate(tunnels, ARRAY_SIZE(tunnels), false);
+    apiserverOnPrepare(api);
     nodeApiFreeze();
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
     connection = twfObservedLine(source);
@@ -294,11 +294,17 @@ int main(void)
     nodeApiCloseAdmission();
     const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
     apiserverOnQuiesceRequest(api, context);
-    apiserverOnWorkerQuiesce(api, 0, context);
     client->onQuiesceRequest(client, context);
     server->onQuiesceRequest(server, context);
+    require(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
+            "Worker zero quiescence request failed");
+    twfBeginWorkerQuiesce(getWorker(0));
+    apiserverOnWorkerQuiesce(api, 0, context);
     client->onWorkerQuiesce(client, 0, context);
     server->onWorkerQuiesce(server, 0, context);
+    workerPerformQuiesce(getWorker(0), context);
+    require(workerRequestDrain(getWorker(0)), "Worker zero drain request failed");
+    workerPerformDrain(getWorker(0), context);
     tunnelCloseFrom(source, connection);
     twfReleaseObservedLine(connection);
     connection = NULL;
@@ -315,20 +321,15 @@ int main(void)
     nodeApiDomainGetUsage(state->domain, &bytes_used, &jobs);
     require(bytes_used == 0 && jobs == 0 && atomic_load(&state->session_count) == 0,
             "Reliable API stream leaked sessions/jobs/reservations");
+    twfChainDestroy(chain);
     for (size_t i = 0; i < ARRAY_SIZE(tunnels); ++i)
         tunnels[i]->onDestroy(tunnels[i], context);
-    tunnelchainDestroy(chain);
     for (size_t i = 0; i < ARRAY_SIZE(nodes); ++i)
     {
         cJSON_Delete(nodes[i].node_settings_json);
         memoryFree(nodes[i].type);
     }
     nodeApiUnregister(&target);
-    require(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
-            "Worker zero quiescence request failed");
-    workerPerformQuiesce(getWorker(0), context);
-    require(workerRequestDrain(getWorker(0)), "Worker zero drain request failed");
-    workerPerformDrain(getWorker(0), context);
     require(workerRequestTeardown(getWorker(0)), "Worker zero teardown request failed");
     workerPerformTeardown(getWorker(0));
     destroyGlobalState();

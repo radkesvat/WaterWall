@@ -9,7 +9,7 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 
 `ObfuscatorClient` applies a reversible payload transform to traffic passing through it. In the current implementation, the only supported method is XOR obfuscation.
 
-The option-off path is stateless. TLS-like stream framing keeps normal-line receive state; exact packet lines remain stateless.
+Raw XOR needs no line state. For TLS-like streams WaterWall holds any incomplete record. Packet lines stay stateless.
 
 In practice, this node is used together with `ObfuscatorServer` configured with the same method and key.
 
@@ -118,7 +118,7 @@ There are no additional tunnel-specific optional settings in the current impleme
 - Reads payload from the previous node.
 - Applies the configured obfuscation method before sending payload to the next node.
 - Applies the same operation again on downstream payload returning from the next node.
-- Forwards all init, est, finish, pause, and resume events without changing their meaning.
+- Forwards all Init, Est and Finish events without changing their meaning.
 
 Because XOR is symmetrical, the same transform is used in both directions.
 
@@ -152,14 +152,14 @@ This only imitates the post-handshake TLS record shape. It is not a real TLS han
 It simply forwards:
 
 - Upstream Init and downstream Est.
-- Pause, Resume and Finish in either direction.
+- Finish in either direction.
 - Downstream Init and upstream Est only on worker packet lines.
 
-Framed normal streams initialize their receive state during upstream Init.
+Framed normal lines select TCP during upstream Init.
 WaterWall propagates clean Finish in the incoming direction. A partial
-record at the end of the framed input aborts that normal line. Registered
-cleanup releases the reader once.
-Pause/Resume always relay transparently and do not gate encoding or decoding.
+record at the end of the framed input aborts that normal line. WaterWall
+releases unread input once.
+WaterWall tracks backpressure independently in each direction. A hold stops new production while already admitted data continues in order.
 
 #### Implementation details
 
@@ -188,17 +188,12 @@ This node explicitly disables splice for the entire chain through
 | `layer_group_next_node` | `kNodeLayerSameAsPrev` |
 | `required_padding_left` | `5` bytes |
 
-With TLS-like framing enabled on ordinary streams, large deliveries split into
-records of at most 65,535 body bytes, applying XOR and skip per record. One encoded
-aggregate is sent per delivery. Receivers reassemble fragmented headers/bodies,
-coalesce complete records into one onward callback, and retain partial tails.
-Pause/Resume relay transparently, including repeats; complete records decode without waiting for Resume.
-Incoming bytes plus any retained partial record are bounded by
-a fixed **2,162,692 bytes** (`2 MiB + 65,540`), independent of pool sizes, RAM
-profile and splice settings. The 65,535-byte record-body limit is separate. Malformed records
-and overflow abort the affected normal line. Cleanup releases pending input.
-After complete records drain, the decoder compacts a partial record if its
-storage exceeds both 512 KiB and the best-fit allocation with chain padding.
-This frees excess storage without rejecting the input.
+On a framed TCP stream each record carries at most 65,535 body bytes.
+XOR and skip apply per record. The encoder groups up to 1 MiB of data
+plus headers per delivery and splits larger inputs at record boundaries.
+The decoder forwards complete records in order, grouped into at most
+1 MiB of plaintext per delivery. WaterWall keeps any incomplete record
+in the shared line budget. Invalid framing, a required storage refusal or
+the end of the stream during a record aborts that line.
 
 The nodes stay active to apply XOR and record processing to every payload. Packet behavior stays unchanged.

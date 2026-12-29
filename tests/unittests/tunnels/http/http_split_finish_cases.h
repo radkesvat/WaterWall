@@ -1,5 +1,7 @@
 #pragma once
 
+#include "net/tunnel_progress.h"
+
 /* Both HTTP roles must retain exactly their own companion leg while
  * the last body, terminal chunk or transport Finish is not runnable. */
 typedef enum split_result_e
@@ -20,8 +22,7 @@ static struct
 {
     tunnel_t      *owner, *wire;
     line_t        *first, *second, *other_first, *other_second;
-    bool           upstream, body, parked, allow, refuse;
-    bool           reader_paused, reader_resumed;
+    bool           upstream, body, refuse;
     unsigned       first_finishes, second_finishes, other_finishes;
     size_t         ending, other_ending;
     uint64_t       deadline, now_us;
@@ -36,31 +37,19 @@ uint64_t __wrap_getHRTimeUs(void)
     return split_wait.now_us ? split_wait.now_us : __real_getHRTimeUs();
 }
 
-static tunnel_readiness_t splitCheckFinal(tunnel_t *wire, line_t *line, const sbuf_t *buf, tunnel_payload_plan_t *plan)
+/* A control submitted by the busy receiver queues first. The writer
+ * submits the terminator behind it before this turn can hold delivery. */
+static void splitHoldFinal(tunnel_t *wire, line_t *line)
 {
-    discard wire;
-    discard buf;
-    discard plan;
-    if (line != split_wait.first || ! split_wait.body)
-        return kPayloadReady;
-    if (split_wait.refuse)
-        return kPayloadImpossible;
-    return split_wait.allow ? kPayloadReady : kPayloadBlocked;
+    twfRequire(wire == split_wait.wire && line == split_wait.first && split_wait.body && ! split_wait.ending &&
+                   tunnelReceiverPayloadPending(wire, line, split_wait.upstream),
+               "the split terminator did not queue behind the control");
+    tunnelHoldInput(wire, line, split_wait.upstream);
 }
 
-static void splitParkFinal(tunnel_t *wire, line_t *line, const tunnel_payload_plan_t *plan)
+static input_result_t splitCaptureOutput(tunnel_t *wire, line_t *line, input_t *input)
 {
-    discard plan;
-    twfRequire(wire == split_wait.wire && line == split_wait.first && ! split_wait.parked && split_wait.body &&
-                   ! split_wait.ending,
-               "unexpected terminal transport waiter");
-    split_wait.parked = true;
-}
-
-static const tunnel_payload_admission_t split_admission = {.check = splitCheckFinal, .park = splitParkFinal};
-
-static void splitCaptureOutput(tunnel_t *wire, line_t *line, sbuf_t *buf)
-{
+    sbuf_t        *buf   = inputTake(input);
     const size_t   n     = sbufGetLength(buf);
     const uint8_t *bytes = sbufGetRawPtr(buf);
     twfRequire(wire == split_wait.wire && (line == split_wait.first || line == split_wait.other_first),
@@ -71,6 +60,14 @@ static void splitCaptureOutput(tunnel_t *wire, line_t *line, sbuf_t *buf)
     {
         twfRequire(n == 6 && memoryEqual(bytes, "1\r\nx\r\n", n), "split closing lost the last body byte");
         split_wait.body = true;
+        wire->fnEstD    = splitHoldFinal;
+        tunnelDownstreamEst(wire, line);
+    }
+    else if (line == split_wait.first && split_wait.refuse)
+    {
+        lineReuseBuffer(line, buf);
+        tunnelFailLine(wire, line);
+        return kInputReady;
     }
     else
     {
@@ -80,6 +77,7 @@ static void splitCaptureOutput(tunnel_t *wire, line_t *line, sbuf_t *buf)
         *written += n;
     }
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void splitCaptureFinish(tunnel_t *wire, line_t *line)
@@ -124,31 +122,13 @@ static void splitObserveClose(tunnel_t *owner, tunnel_t *wire, line_t *first, li
     {
         wire->fnPayloadU        = splitCaptureOutput;
         wire->fnFinishU         = splitCaptureFinish;
-        wire->payloadAdmissionU = &split_admission;
-        tunnelBlockUpstreamPayload(wire, first);
+        tunnelHoldUpstreamInput(wire, first);
     }
     else
     {
         wire->fnPayloadD        = splitCaptureOutput;
         wire->fnFinishD         = splitCaptureFinish;
-        wire->payloadAdmissionD = &split_admission;
-        tunnelBlockDownstreamPayload(wire, first);
     }
-}
-
-static void splitReaderPause(tunnel_t *wire, line_t *line)
-{
-    twfRequire(wire == split_wait.wire && line == split_wait.second && ! split_wait.reader_paused,
-               "unexpected or repeated split reader Pause");
-    split_wait.reader_paused = true;
-}
-
-static void splitReaderResume(tunnel_t *wire, line_t *line)
-{
-    twfRequire(wire == split_wait.wire && line == split_wait.second && split_wait.reader_paused &&
-                   ! split_wait.reader_resumed && ! tunnelInputBlocked(split_wait.owner, line, ! split_wait.upstream),
-               "split reader sent an extra Resume or kept its input blocked");
-    split_wait.reader_resumed = true;
 }
 
 /* Hold the last receive slice on the companion while the first transport
@@ -162,27 +142,23 @@ static void splitHoldReader(tunnel_t *consumer, line_t *main)
     memorySet(sbufGetMutablePtr(body), 'q', sbufGetLength(body));
     if (split_wait.upstream)
     {
-        wire->fnPauseU  = splitReaderPause;
-        wire->fnResumeU = splitReaderResume;
-        tunnelBlockDownstreamPayload(consumer, main);
+        tunnelHoldDownstreamInput(consumer, main);
         tunnelPrevDownstreamPayload(wire, line, body);
     }
     else
     {
-        wire->fnPauseD  = splitReaderPause;
-        wire->fnResumeD = splitReaderResume;
-        tunnelBlockUpstreamPayload(consumer, main);
+        tunnelHoldUpstreamInput(consumer, main);
         tunnelNextUpstreamPayload(wire, line, body);
     }
-    twfRequire(split_wait.reader_paused && ! split_wait.reader_resumed &&
-                   tunnelInputBlocked(split_wait.owner, line, ! split_wait.upstream),
+    twfRequire(tunnelConsumerPaused(wire, line, ! split_wait.upstream) &&
+                   tunnelInputGated(split_wait.owner, line, ! split_wait.upstream),
                "live split reader failed to retain the body under pressure");
 }
 
 static void splitRequireWaiting(wloop_t *loop, line_t *main)
 {
     httpTestSettle(loop);
-    twfRequire(! split_wait.reader_paused || split_wait.reader_resumed,
+    twfRequire(! tunnelConsumerPaused(split_wait.wire, split_wait.second, ! split_wait.upstream),
                "retired split reader kept the opposite writer paused");
     split_wait.deadline = split_wait.first->close_deadline_ms;
     twfRequire(! lineIsAlive(main) && split_wait.deadline && split_wait.first->close_item &&
@@ -222,12 +198,13 @@ static void splitResolveClose(wloop_t *loop, split_result_t result)
     {
         split_wait.now_us += 2000000;
         if (split_wait.upstream)
-            tunnelUnblockUpstreamPayload(split_wait.wire, split_wait.first);
+            tunnelReleaseUpstreamInput(split_wait.wire, split_wait.first);
         else
-            tunnelUnblockDownstreamPayload(split_wait.wire, split_wait.first);
+            tunnelReleaseDownstreamInput(split_wait.wire, split_wait.first);
         httpTestSettle(loop);
-        twfRequire(split_wait.parked && ! split_wait.ending && ! split_wait.first_finishes &&
-                       ! split_wait.second_finishes && lineCanStartWork(split_wait.second, split_wait.owner) &&
+        twfRequire(split_wait.body && tunnelInputGated(split_wait.wire, split_wait.first, split_wait.upstream) &&
+                       ! split_wait.ending && ! split_wait.first_finishes && ! split_wait.second_finishes &&
+                       lineCanStartWork(split_wait.second, split_wait.owner) &&
                        split_wait.first->close_deadline_ms == split_wait.deadline &&
                        tunnelReceiverPayloadPending(split_wait.wire, split_wait.first, split_wait.upstream) &&
                        ! tunnelDispatchHasRunnableEntries(split_wait.first) &&
@@ -243,10 +220,9 @@ static void splitResolveClose(wloop_t *loop, split_result_t result)
         {
             if (result == kCloseCompanion)
                 tunnelCloseFrom(split_wait.wire, split_wait.second);
-            split_wait.allow           = true;
             split_wait.refuse          = result == kFailTerminator;
             split_wait.defer_transport = result == kDeferTransport || result == kExpireTransport;
-            tunnelWakePayload(split_wait.wire, split_wait.first, split_wait.upstream);
+            tunnelReleaseInput(split_wait.wire, split_wait.first, split_wait.upstream);
             if (split_wait.defer_transport)
             {
                 httpTestSettle(loop);

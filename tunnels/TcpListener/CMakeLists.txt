@@ -2,7 +2,6 @@
 add_library(TcpListener STATIC
                         instance/create.c
                         instance/destroy.c
-                        instance/api.c
                         instance/node.c
                         instance/start.c
                         instance/stop.c
@@ -10,8 +9,6 @@ add_library(TcpListener STATIC
                         downstream/est.c
                         downstream/fin.c
                         downstream/payload.c
-                        downstream/pause.c
-                        downstream/resume.c
   
 )
 

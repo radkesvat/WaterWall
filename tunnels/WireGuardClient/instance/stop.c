@@ -15,7 +15,6 @@ void wireguardclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
     wireguardclient_tstate_t *state = tunnelGetState(t);
     if (wid != 0)
         return;
-    tunnelCancelFeedback(&state->feedback);
     wtimerDeleteAndClear(&state->timer);
 }
 

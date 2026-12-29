@@ -193,7 +193,7 @@ Use decimal digits only for the size in `builtin:SIZE`, within the same integer 
   Default: `true`
 
 - `fallback-node-name` `(string)`
-  Optional node name that receives the connection when the first upstream bytes are clearly not TLS before `TlsServer`
+  Optional stream branch that receives the connection when the first upstream bytes are clearly not TLS before `TlsServer`
   has committed to TLS. With `sni` configured, mismatched or absent SNI also selects this branch.
 
   Aliases: `fallback-node`, `fallback`
@@ -212,9 +212,9 @@ Use decimal digits only for the size in `builtin:SIZE`, within the same integer 
   The fallback branch still receives `Init` immediately. Only payload is delayed. This small delay exists to reduce
   timing-based active-probe fingerprints where a detector compares how quickly a plaintext probe is handed to fallback.
   Set to `0` to disable the intentional delay. At delay zero, an initialized fallback with no older queued bytes or
-  scheduled drain receives payload inline, including during Pause. Retained bytes drain without waiting for Resume;
-  later input cannot overtake an older FIFO batch. Delayed fallback payloads are delivered in
-  FIFO order and are bounded to 1 MiB of logical bytes and 8 MiB of buffer allocation charge per line.
+  scheduled drain receives payload inline, even during an advisory hold.
+  Delayed input remains ordered in the line's shared data budget.
+  A due batch can span several handoffs of up to 1 MiB each.
   See [Fallback behavior](#fallback-behavior).
 
   This value must be calibrated against the public behavior the fallback should resemble. The important question is
@@ -284,9 +284,10 @@ Reaching a limit never releases delayed records early.
 
 The sender pauses the producer when queued ciphertext reaches 6 MiB **or** allocation charge reaches
 24 MiB. It clears that hold only when ciphertext falls to 3 MiB or less **and** charge falls to 12 MiB or
-less. A received Pause remains in effect independently. Repeated notifications pass through when no local
-hold blocks them. An armed timer can expire during Pause. The sender waits for Resume before
-releasing more records. If the event loop refuses a timer, records already queued become due
+less. Wire pressure applies independently. The plaintext producer stays paused until
+both holds clear and queued input drains. A timer can expire while the wire is blocked.
+Due records wait for the output path to become writable.
+If the event loop refuses a timer, records already queued become due
 immediately. Delivery still respects wire pressure and ordering.
 
 After the configured scope ends, the sender keeps the producer paused until all delayed records have drained,
@@ -363,6 +364,11 @@ So if your goal is wire-level similarity to default nginx, keep the defaults unl
 
 ### Fallback behavior
 
+Fallback carries the incoming byte stream. WaterWall checks the named target and the
+branch entry at startup. Both must accept streams, even if a private
+helper is the first hop. A direct `UdpConnector` target fails this check.
+A converter farther along the path can still carry the stream over UDP.
+
 Raw fallback replays on the borrowed input line. It preserves the source
 identity and the established destination choice. A handoff with an unset,
 unpinned destination transport uses TCP before the fallback branch's `Init`.
@@ -377,29 +383,26 @@ starts only after successful TLS negotiation.
 
 If the first bytes are clearly not TLS, `TlsServer` releases its TLS state and initializes the fallback node. With a
 nonzero configured delay, it sends the saved bytes and later live upstream batches after that delay and jitter.
-If the branch is paused, a due batch waits for Resume. At delay
-zero, the server submits the saved bytes in one batch after branch Init, even during Pause. The worker delivers
-input submitted during Init or Pause separately afterward, in order and without waiting for Resume. From that point onward,
+A due batch waits for branch readiness. At delay
+zero, the server submits the saved bytes in one batch after branch Init, even during an advisory hold.
+Input received during startup follows the saved bytes in order. From that point onward,
 payloads in both directions are passed through the fallback branch without TLS encryption or decryption.
 
 If the first bytes look like a TLS handshake record (`16 03`), OpenSSL parses the ClientHello. With `sni` configured, mismatched or absent SNI suspends the handshake and selects fallback before TLS output. Malformed ClientHello/SNI input rejected before routing stays on the TLS error path. After an SNI fallback selection, the fallback server owns TLS negotiation and its errors.
 
-The fallback delay is applied only to upstream payloads during normal live operation, and delayed bytes stay in a FIFO
-bounded to 1 MiB of logical bytes and 8 MiB of buffer allocation charge per line. On charge pressure,
-the delayed batch first coalesces into best-fit storage if that fits the limits, keeping byte order and its
-scheduled delay.
+Fallback delay applies to live upstream payloads. Delayed bytes stay in the line's shared
+input budget. A due batch can span several 1 MiB handoffs without a second delay.
 
 Fallback delay applies to live upstream payloads. Responses have no intentional delay.
 On upstream `Finish`, an initialized fallback receives queued bytes in FIFO order before
-its own `Finish`, even during advisory Pause. A refusal during fallback `Init` discards
+its own `Finish`, even during an advisory hold. A refusal during fallback `Init` discards
 the retained batch. A source closing in response to a queued `Est` can follow a
 successful `Init` and an already submitted batch. Fallback routing stays active on
 the selected branch.
 
-Before selecting a branch,
-the latest receiver Pause is retained only for replay after that branch's Init; Resume cancels it. Once initialized,
-the fallback branch receives every Pause and Resume. The protected branch combines received pressure with local
-record-shaping pressure. The server delivers waiting backend plaintext in order as both permit.
+The selected branch inherits the client's current receive hold at Init.
+The protected branch combines wire pressure with local record-shaping
+pressure. The server delivers waiting backend plaintext in order as both permit.
 Delay and jitter are only mitigations; they do not prove
 timing indistinguishability. Measure the deployment path and choose values that match the service being impersonated.
 
@@ -520,10 +523,16 @@ application data.
 On the protected branch, TlsServer delivers decrypted application bytes to `next` in arrival order,
 including when a wire callback supplies another TLS record during delivery.
 
-The dispatcher holds backend plaintext during wire or shaping pressure.
-Waiting input shares the line's default 8 MiB of allocation and event
-charges across both directions. Overflow aborts the line. Inline writes
-use no queue space. The server encrypts in bounded chunks and drains the write BIO
+A queued final handshake write can pause backend replies. An immediate
+greeting waits behind that write while the server can still pass a request
+upstream. If pressure changes after a write was allowed, one plaintext
+batch can still be encrypted. The dispatcher holds later replies until
+the wire and record shaper are ready.
+Both directions share a default 8,128 KiB for queued and unread input,
+including allocation, record and segment charges. WaterWall reserves
+64 KiB separately for controls. A required operation that exceeds
+the line budget aborts the line.
+The server encrypts in bounded chunks and drains the write BIO
 between chunks, so the complete encrypted payload need not fit in the BIO.
 
 #### `Est` behavior
@@ -536,7 +545,7 @@ A repeated `Est` neither restarts the handshake nor resets its deadline.
 
 `TlsServer` borrows the same normal line throughout protected TLS and raw fallback operation.
 On the TLS branch, a backend `Finish` and a peer `close_notify` both cancel the shaping timer and send
-accepted ciphertext in order without waiting for any remaining delay or Resume.
+accepted ciphertext in order without waiting for any remaining delay or wire readiness.
 
 - **Backend `Finish`.** Earlier accepted plaintext drains first, including any
   input still waiting on pressure. The line's closing deadline bounds

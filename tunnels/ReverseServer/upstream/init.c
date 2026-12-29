@@ -1,4 +1,6 @@
 #include "structure.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_startup.h"
 
 void reverseserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
 {
@@ -11,14 +13,11 @@ void reverseserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
         pipeClaimReservation(t, line);
         state->migrated = true;
     }
-    address_context_t *destination = lineGetDestinationAddressContext(line);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, line, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, line);
         return;
     }
-    addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     if (! user)
     {
@@ -29,6 +28,6 @@ void reverseserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
     reverseserver_tstate_t *ts = tunnelGetState(t);
     reverseserverEnterWaiting(&ts->workers[lineGetWID(line)].users, state);
     tunnelPrevDownstreamEst(t, line);
-    reverseserverReconcileSource(t, line);
+    tunnelHoldPressure(t, line, true);
     reverseserverMatchUser(t, line);
 }

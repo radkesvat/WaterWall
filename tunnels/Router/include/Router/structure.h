@@ -21,8 +21,8 @@
  *   - if no rule matches, the connection continues to the node's top-level
  *     "next" (the default route).
  *
- * Rule targets are folded into the same chain during onChain so they get per-line
- * state slots and so their downstream traffic returns through us. Without root
+ * The topology builder resolves each rule to its branch entry and includes
+ * all targets in this chain. Replies follow the selected branch. Without root
  * domain sniffing, Init evaluates the ordered metadata-only rule prefix and can
  * commit before later payload-dependent rules. An eligible protocol/attribute
  * rule or configured domain sniffing defers classification to payload, whose
@@ -45,9 +45,7 @@ enum router_classify_result_e
 typedef struct router_tstate_s
 {
     dns_policy_t                    dns_policy;
-    cJSON                          *domain_resolver_settings;
-    node_t                          domain_resolver_node;
-    tunnel_t                       *domain_resolver_tunnel;
+    node_t                          domain_resolver;
     router_rule_t                  *rules;
     uint32_t                        rules_count;
     char                           *geoip_db_path;
@@ -65,10 +63,9 @@ typedef struct router_tstate_s
 typedef struct router_lstate_s
 {
     router_input_t input;
-    tunnel_t      *selected; // callable branch entry, including next. NULL until selection.
     uint32_t       sniffed_attributes;
     uint8_t        network_offer;
-    bool           preserve_deliveries; // selects the replay storage, even after a branch rewrites the destination
+    bool           committed;
 } router_lstate_t;
 
 // Each classification gets independent source and destination lookups.
@@ -107,7 +104,6 @@ typedef struct router_match_s
 
 WW_EXPORT void         routerTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *routerTunnelCreate(node_t *node);
-WW_EXPORT api_result_t routerTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 // --- config parsing / evaluation (common) ---
 bool           routerRuleTableLoad(router_tstate_t *ts, node_t *node, const cJSON *settings);
@@ -138,16 +134,14 @@ bool routerIsKnownConditionKey(const char *key);
 // --- line state ---
 void routerLinestateInitialize(router_lstate_t *ls, const address_context_t *dest);
 void routerCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
-void routerLinestateDestroy(line_t *l, router_lstate_t *ls);
+void routerLinestateDestroy(router_lstate_t *ls);
 void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match_t match);
 
 // --- instance lifecycle ---
-void routerTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool routerTunnelDescribe(tunnel_t *t, topology_t *graph);
 
 // --- upstream callbacks ---
 void routerTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void routerTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void routerTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void routerTunnelUpstreamResume(tunnel_t *t, line_t *l);
+input_result_t routerTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 // --- downstream callbacks ---

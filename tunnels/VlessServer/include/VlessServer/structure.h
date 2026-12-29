@@ -2,7 +2,7 @@
 
 #include "FallbackReplay/fallback_replay.h"
 #include "VlessCommon/protocol.h"
-#include "tunnel_input_hold.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum vlessserver_line_kind_e
@@ -61,16 +61,7 @@ typedef struct vlessserver_lstate_s
     line_t           *line;
     line_t           *client_line; // Remote holds this reference until either side detaches.
     line_t           *udp_remote_line;
-    address_context_t udp_target;
-    /* Parser input remains unbound; selected TCP/fallback output transfers
-     * into pending_up before its separate budget is attached. */
-    buffer_reader_t         reader;
-    tunnel_feedback_wait_t  input_ready;
-    tunnel_input_hold_t     input_hold;
-    wloop_deferred_t        input_wake; // Resume the wire suffix after the queued datagrams.
-    buffer_queue_t          pending_up;
-    uint8_t                 header[kVlessMaxRequestLen];
-    buffer_budget_t         upstream_budget;
+    address_context_t       udp_target;
     fallback_replay_t       fallback;
     user_handle_t           user_handle;
     char                   *auth_username; // resolved account name, owned (NULL if none)
@@ -78,26 +69,15 @@ typedef struct vlessserver_lstate_s
     vlessserver_phase_t     phase;
     vlessserver_line_kind_t line_kind;
 
+    bool                   credential_accepted : 1;
     bool response_sent : 1;
-    bool transport_est_sent : 1;
-    bool response_paused : 1;        // Current receiver pressure survives UDP backend replacement.
-    bool pending_receiver_pause : 1; // Pause owed to this branch when Init returns.
-    /* Client-side upstream permission: current backend contribution and emitted hold. */
-    bool udp_backend_paused : 1;
+    bool                   transport_est_sent : 1;
     bool                   waiting_for_remote : 1;
     bool                   orderly_finish : 1;
-    tunnel_feedback_wait_t remote_ready;
-    bool udp_source_pause_sent : 1;
 } vlessserver_lstate_t;
 
 enum
 {
     kTunnelStateSize = sizeof(vlessserver_tstate_t),
-    kLineStateSize   = sizeof(vlessserver_lstate_t),
-
-    kVlessServerMaxPendingBytes   = 2 * 1024 * 1024,
-    kVlessServerMaxBufferedBytes  = kVlessServerMaxPendingBytes + kVlessMaxUdpFrame,
-    kVlessServerMaxPendingCharge  = 8 * 1024 * 1024,
-    kVlessServerMaxInputCharge    = 8 * 1024 * 1024,
-    kVlessServerMaxFallbackCharge = 8 * 1024 * 1024
+    kLineStateSize   = sizeof(vlessserver_lstate_t)
 };

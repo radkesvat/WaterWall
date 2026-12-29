@@ -29,9 +29,8 @@ static line_t *detachApplication(httpclient_lstate_t *ls)
         app->carrier_line        = NULL;
         ls->application_line     = NULL;
     }
+    httpReceiveUnlink(&ls->receive);
     httpclientUpdateRead(ls);
-    if (ls->receive.paused)
-        httpclientReadPressure(ls->tunnel, ls->line, false);
     return application;
 }
 
@@ -123,7 +122,7 @@ void httpclientProgressClose(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
     if (ls->next_finished && tunnelFinishIsDeferred(t, l))
     {
-        if (! httpReceiveHasInput(&ls->receive))
+        if (! httpReceiveCanResume(&ls->receive))
             httpclientFinishInput(ls);
         return;
     }

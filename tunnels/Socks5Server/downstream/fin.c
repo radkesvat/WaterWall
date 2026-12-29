@@ -8,11 +8,10 @@ void socks5serverTunnelDownstreamFinish(tunnel_t *t, line_t *l)
     socks5server_lstate_t *ls = lineGetState(l, t);
 
     if (ls->kind == kSocks5ServerLineKindControlTcp && ls->phase == kSocks5ServerPhaseConnectStarting &&
-        ! ls->connect_reply_sent && tunnelCanSend(t, l, false))
+        tunnelCanSend(t, l, false))
     {
         // A rejected CONNECT still owes one reply before onward Finish.
-        ls->phase              = kSocks5ServerPhaseClosing;
-        ls->connect_reply_sent = true;
+        ls->phase = kSocks5ServerPhaseClosing;
         tunnelPrevDownstreamPayload(t, l, socks5serverCreateCommandReply(l, kSocks5ReplyGeneralFailure, NULL));
         return;
     }

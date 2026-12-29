@@ -194,7 +194,7 @@ Select a feature by its packet effect and deployment constraints. No one trick i
 Upstream `Init` reaches the ordinary next node and each distinct helper branch.
 `Est`, `Pause` and `Resume` pass through in their received direction. Either
 `Finish` retires the transform on that worker before forwarding. Delayed packets
-keep their original route and checksum request. Pending output for a retired
+keep their bytes and checksum request. Pending output for a retired
 worker is discarded. Other workers continue on their own packet lines.
 
 A synchronous batch below means the sender submits the packets in order

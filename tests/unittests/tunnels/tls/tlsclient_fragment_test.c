@@ -7,6 +7,8 @@
 #include "TlsClient/structure.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
+#include "net/tunnel_progress.h"
+#include "tunnel_flow_advanced.h"
 #include "wloop_internal.h"
 
 static twf_worker_env_t env;
@@ -86,14 +88,6 @@ int __wrap_WW_BSSL_SSL_CTX_add_cert_compression_alg(SSL_CTX *ctx, uint16_t id, s
     return __real_WW_BSSL_SSL_CTX_add_cert_compression_alg(ctx, id, compress, decompress);
 }
 
-node_t *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash);
-node_t *__wrap_nodemanagerGetConfigNodeByHash(node_manager_config_t *config, hash_t hash)
-{
-    discard config;
-    twfRequire(hash == backend_node.hash_name, "helper lost the configured next link");
-    return &backend_node;
-}
-
 static void childDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     twfRequire(child_count == 1, "child destroyed twice");
@@ -125,6 +119,7 @@ static tunnel_t *create(const char *settings)
 {
     tls_node                    = nodeTlsClientGet();
     tls_node.name               = (char *) "tls";
+    tls_node.hash_name          = 16;
     tls_node.next               = (char *) "out";
     tls_node.hash_next          = 17;
     tls_node.node_settings_json = cJSON_Parse(settings);
@@ -201,8 +196,9 @@ static void nextFinish(tunnel_t *t, line_t *l)
     discard l;
     ++next_finishes;
 }
-static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t nextPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t        *buf = inputTake(input);
     discard        t;
     const uint32_t n = sbufGetLength(buf);
     twfRequire(l == line && writes < ARRAY_SIZE(lengths) && n <= sizeof(wire) - wire_size, "wire capture bound");
@@ -215,16 +211,14 @@ static void nextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         /* The TLS startup hold absorbs the duplicate Pause. Transport
          * Est still reaches the owner and can close during this write. */
-        tunnelPrevDownstreamPause(backend, l);
+        tunnelHoldPressure(backend, l, true);
         tunnelPrevDownstreamEst(backend, l);
     }
+    return kInputReady;
 }
-static void insertTransportHelper(tunnel_t *t, tunnel_chain_t *tc)
+static bool describeTransport(tunnel_t *t, topology_t *graph)
 {
-    tunnelBind(t->prev, transport_helper);
-    tunnelBind(transport_helper, t);
-    tunnelchainInsert(tc, transport_helper);
-    tunnelchainInsert(tc, t);
+    return topologyBefore(graph, t, transport_helper);
 }
 static void openLine(const char *settings)
 {
@@ -234,41 +228,56 @@ static void openLine(const char *settings)
     twfRequire(tls != NULL, "valid fragment settings rejected");
     tlsclient_tstate_t *ts = tunnelGetState(tls);
     twfRequire(ts->fragment_tunnel != NULL, "fragment helper missing");
-    backend_node = (node_t) {
-        .name = (char *) "out", .type = (char *) "backend", .hash_name = 17, .flags = kNodeFlagSupportsSplice};
-    helper_node =
-        (node_t) {.type = (char *) "transport-helper", .flags = kNodeFlagSupportsSplice, .required_padding_left = 64};
-    static node_t source = {.type = (char *) "Source", .flags = kNodeFlagSupportsSplice};
+    backend_node         = (node_t) {.name                  = (char *) "out",
+                                     .type                  = (char *) "backend",
+                                     .hash_name             = tls_node.hash_next,
+                                     .flags                 = kNodeFlagChainEnd | kNodeFlagSupportsSplice,
+                                     .layer_group           = kNodeLayer4,
+                                     .layer_group_prev_node = kNodeLayer4Stream,
+                                     .layer_group_next_node = kNodeLayerNone,
+                                     .can_have_prev         = true};
+    helper_node          = (node_t) {.type                  = (char *) "transport-helper",
+                                     .flags                 = kNodeFlagSupportsSplice,
+                                     .required_padding_left = 64,
+                                     .layer_group           = kNodeLayer4,
+                                     .layer_group_prev_node = kNodeLayer4Stream,
+                                     .layer_group_next_node = kNodeLayer4Stream,
+                                     .can_have_prev         = true,
+                                     .can_have_next         = true};
+    static node_t source = {.type                  = (char *) "Source",
+                            .flags                 = kNodeFlagChainHead | kNodeFlagSupportsSplice,
+                            .layer_group           = kNodeLayer4,
+                            .layer_group_prev_node = kNodeLayerNone,
+                            .layer_group_next_node = kNodeLayer4Stream,
+                            .can_have_next         = true};
+    source.hash_next     = tls_node.hash_name;
     previous             = tunnelCreate(&source, 0, 0);
     twfRequire(previous != NULL, "source constructor failed");
     previous->fnFinishD   = previousFinish;
     previous->fnEstD      = previousEst;
-    previous->fnPauseD    = previousSignal;
-    previous->fnResumeD   = previousSignal;
     backend               = tunnelCreate(&backend_node, 0, 0);
     twfRequire(backend != NULL, "backend constructor failed");
     backend_node.instance = backend;
-    backend->onChain      = insertTransportHelper;
+    backend->onDescribe   = describeTransport;
     backend->fnInitU      = nextInit;
     backend->fnPayloadU   = nextPayload;
     backend->fnFinishU    = nextFinish;
     transport_helper      = tunnelCreate(&helper_node, 0, 0);
     twfRequire(transport_helper != NULL, "transport helper constructor failed");
-    tunnelBind(previous, tls);
-    chain                        = tunnelchainCreate(1);
+    tls_node.instance            = tls;
+    source.instance              = previous;
+    tunnel_t            *roots[] = {backend, tls, previous};
+    tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
+    size_t               count;
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    tls->onChain(tls, chain);
-    twfRequire(! startupFailurePending() && chain->tunnels.len == 4, "expanded chain construction");
-    twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "chain startup failed");
-    twfRequire(tls->next == ts->fragment_tunnel && tls->next->next == transport_helper &&
-                   transport_helper->next == backend && tunnelGetBranchEntry(previous, tls) == tls,
+    twfRequire(topologyBuild(roots, ARRAY_SIZE(roots), 1, chains, &count) && count == 1, "expanded chain construction");
+    chain = chains[0];
+    twfRequire(chain->tunnels.len == 5 && previous->next == tls && tls->next == ts->fragment_tunnel &&
+                   tls->next->next == transport_helper && transport_helper->next == backend,
                "fragment or branch entry order");
-    tunnelchainInsert(chain, previous);
-    uint32_t offset = 0;
-    for (uint16_t i = 0; i < chain->tunnels.len; ++i)
-        chain->tunnels.tuns[i]->onIndex(chain->tunnels.tuns[i], i, &offset);
-    tunnelchainFinalize(chain);
+    twfRequire(tunnelchainFinalize(chain), "chain finalization failed");
+    twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "chain startup failed");
     twfRequire(! chain->supports_splice && chain->sum_padding_left == 64, "TLS splice block/padding changed");
     line = twfObservedLine(previous);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportBoth);
@@ -289,6 +298,22 @@ static void closeLine(void)
     tunnelDestroy(backend);
     close_at_est = close_at_payload = false;
     twfRequireNoLeakedBuffers();
+}
+
+typedef struct flight_check_s
+{
+    tunnel_t *fragment;
+    uint8_t  *bytes;
+    size_t    size;
+} flight_check_t;
+
+static void inspectFlight(void *userdata)
+{
+    flight_check_t *check  = userdata;
+    stream_input_t *stream = inputStream(tunnelInput(check->fragment, line, true));
+    const uint8_t  *bytes  = streamPeek(stream, check->size);
+    twfRequire(bytes != NULL, "ClientHello inspection");
+    memoryCopy(check->bytes, bytes, check->size);
 }
 
 int main(void)
@@ -317,7 +342,7 @@ int main(void)
     }
     stringNPrintf(json, sizeof(json), "%s}", prefix);
     tls = create(json);
-    twfRequire(tls != NULL && tls->onChain == tunnelDefaultOnChain &&
+    twfRequire(tls != NULL && tls->onDescribe == NULL &&
                    ((tlsclient_tstate_t *) tunnelGetState(tls))->fragment_tunnel == NULL,
                "omission changed topology");
     destroy(tls);
@@ -338,34 +363,42 @@ int main(void)
     openLine(json);
     tunnel_t                  *fragment = tls->next;
     streamfragmenter_lstate_t *fs       = lineGetState(line, fragment);
-    twfRequire(! writes && fs->head != NULL && ! fs->timer, "ClientHello escaped before Est");
+    twfRequire(! writes && tunnelInputHasItem(fragment, line, true) && ! tunnelWakeIsTimer(&fs->wake),
+               "ClientHello escaped before Est");
     uint8_t        expected[65536];
-    const uint32_t expected_size = sbufGetLength(fs->head->buf);
+    const uint32_t expected_size = tunnelInputBytes(fragment, line, true);
     twfRequire(expected_size > 300 && expected_size <= sizeof(expected), "ClientHello capture size");
-    memoryCopy(expected, sbufGetRawPtr(fs->head->buf), expected_size);
+    flight_check_t check   = {fragment, expected, expected_size};
+    tunnel_drain_t inspect = {0};
+    twfRequire(tunnelRetainDrain(fragment, line, &inspect) && tunnelRunDrain(&inspect, inspectFlight, &check),
+               "inspect the original ClientHello on its receiving slot");
     // A held upload at TLS already occupies the direction. The initial
     // flight must still reach a ready transport to allow that upload.
-    sbuf_t *upload = bufferpoolGetBestFit(env.pool, 2 * kTunnelPayloadHandoffBytes, 64);
-    sbufSetLength(upload, 2 * kTunnelPayloadHandoffBytes);
-    memoryZero(sbufGetMutablePtr(upload), sbufGetLength(upload));
-    tunnelNextUpstreamPayload(previous, line, upload);
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        sbuf_t *upload = bufferpoolGetBestFit(env.pool, kTunnelPayloadHandoffBytes, 64);
+        sbufSetLength(upload, kTunnelPayloadHandoffBytes);
+        memoryZero(sbufGetMutablePtr(upload), sbufGetLength(upload));
+        tunnelNextUpstreamPayload(previous, line, upload);
+    }
     twfRequire(tunnelReceiverPayloadPending(tls, line, true), "missing held application input");
-    tunnelPrevDownstreamPause(backend, line);
+    tunnelHoldPressure(backend, line, true);
     tunnelPrevDownstreamEst(backend, line);
     twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && prev_est == 1 && ! writes,
                "wire Pause stopped Est or leaked fragments");
-    tunnelBlockUpstreamPayload(transport_helper, line);
-    tunnelPrevDownstreamResume(backend, line);
-    twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && ! writes && fs->head && ! wloopDeferPending(&fs->wake),
+    tunnelHoldUpstreamInput(transport_helper, line);
+    tunnelReleaseInput(backend, line, true);
+    twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && ! writes && tunnelInputHasItem(fragment, line, true) &&
+                   ! tunnelWakePending(&fs->wake),
                "fragmenter polled or wrote through the blocked transport helper");
-    tunnelUnblockUpstreamPayload(transport_helper, line);
+    tunnelReleaseUpstreamInput(transport_helper, line);
     for (unsigned i = 0; i < 4 && writes < 3; ++i)
         twfRequire(wloopProcessEvents(env.loop, 0) >= 0, "queued suffix wake");
     twfRequire(prev_est == 1 && writes == 3 && lengths[0] == 250 && lengths[1] == 50 && wire_size == expected_size &&
                    memoryCompare(wire, expected, expected_size) == 0 && tunnelReceiverPayloadPending(tls, line, true),
                "fragmented ClientHello stalled behind the held upload or changed bytes");
     twfRequire(tunnelIsTransparentForLine(fragment, line), "completed private fragment helper still active");
-    tunnelPrevDownstreamResume(backend, line);
+    tunnelReleaseInput(backend, line, true);
     twfRequire(writes == 3, "Resume repeated completed output");
     sourceFinish();
     twfRequire(line->close_item && tunnelReceiverPayloadPending(tls, line, true) && ! next_finishes,
@@ -383,7 +416,7 @@ int main(void)
     fs                                           = lineGetState(line, fragment);
     streamfragmenter_tstate_t *fragment_settings = tunnelGetState(fragment);
     twfRequire(fragment_settings->tls_hello_fragment && fragment_settings->tls_hello_timeout_ms == 1000 &&
-                   fs->head != NULL && fs->head->kind == kStreamFragmenterJobHello && ! fs->timer,
+                   tunnelInputHasItem(fragment, line, true) && fs->rewriting && ! tunnelWakeIsTimer(&fs->wake),
                "TlsClient nested TLS hello settings or collection");
     tunnelPrevDownstreamEst(backend, line);
     twfRequire(wloopProcessEvents(env.loop, 0) >= 0, "queued suffix wake");
@@ -422,7 +455,7 @@ int main(void)
         {
             twfRequire(line->close_item && writes == 1 && ! next_finishes,
                        "paused ClientHello suffix lost its ordered Finish");
-            tunnelPrevDownstreamResume(backend, line);
+            tunnelReleaseInput(backend, line, true);
         }
         for (unsigned i = 0; i < 8 && lineIsAlive(line); ++i)
             twfRequire(wloopProcessEvents(env.loop, 0) >= 0, "fragment close continuation");
@@ -444,8 +477,8 @@ int main(void)
     openLine(json);
     tunnelPrevDownstreamEst(backend, line);
     fs = lineGetState(line, tls->next);
-    twfRequire(fs->timer != NULL && ! writes, "delayed fragment missing");
-    wtimerTestMakePendingOneShot(fs->timer);
+    twfRequire(tunnelWakeIsTimer(&fs->wake) && ! writes, "delayed fragment missing");
+    wtimerTestMakePendingOneShot(fs->wake.timer);
     sourceFinish();
     twfRequire(line->close_item && tunnelFinishIsDeferred(tls->next, line) && ! writes,
                "fragment delay did not retain the ordered Finish");

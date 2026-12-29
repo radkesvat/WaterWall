@@ -37,9 +37,10 @@ static void discardExpiredPending(wireguardclient_tstate_t *state, uint32_t now)
 void wireguardclientStartPendingHandshake(wireguardclient_tstate_t *state)
 {
     wireguard_peer_t *peer = state->engine.first_peer;
-    /* A queued packet can start the first attempt. Only the protocol timer owns retries. */
-    if (state->pending_count != 0 && ! peer->curr_keypair.valid && ! peer->retry_handshake &&
-        wireguardclientReadyForData(state))
+    /* Request carrier readiness even with a valid key. A blocked fresh
+     * packet just became the first FIFO entry. Only the timer owns retries. */
+    if (state->pending_count != 0 && wireguardclientReadyForData(state) && ! peer->curr_keypair.valid &&
+        ! peer->retry_handshake)
         discard wireguardifStartHandshake(&state->engine, peer, false);
 }
 
@@ -73,15 +74,39 @@ void wireguardclientDiscardPending(wireguardclient_tstate_t *state)
     }
 }
 
-void wireguardclientSendInner(tunnel_t *t, sbuf_t *packet, void *argument)
+static bool retainPacket(wireguardclient_tstate_t *state, sbuf_t *packet, bool routed)
 {
-    discard argument;
+    const uint32_t now = getTickMS();
+    discardExpiredPending(state, now);
+    const size_t charge = sbufGetAllocationCharge(packet);
+    if (state->pending_count == ARRAY_SIZE(state->pending) || charge > kClientPendingMaxBytes - state->pending_charge ||
+        (! routed && wireguardCommonRouteInner(&state->engine, packet) == NULL))
+    {
+        reuseBuffer(packet);
+        return false;
+    }
+    wireguardQueueBenchOnFifoAdmit(packet);
+    state->pending[(state->pending_head + state->pending_count) % ARRAY_SIZE(state->pending)] = packet;
+    ++state->pending_count;
+    state->pending_charge += charge;
+    state->pending_demand_millis = now;
+    return true;
+}
 
-    wireguardclient_tstate_t *state = tunnelGetState(t);
+typedef struct
+{
+    wireguardclient_tstate_t *state;
+    sbuf_t                   *packet;
+    bool                      reopened;
+} client_send_t;
 
-    const bool carrier_reopened = state->carrier == NULL && wireguardclientEnsureCarrier(state) != NULL;
+static void sendOnCarrier(void *userdata)
+{
+    client_send_t            *send   = userdata;
+    wireguardclient_tstate_t *state  = send->state;
+    sbuf_t                   *packet = send->packet;
     wireguardclientFlushPending(state);
-    if (carrier_reopened)
+    if (send->reopened)
         wireguardclientStartPendingHandshake(state);
     bool routed = false;
     if (LIKELY(state->pending_count == 0 && wireguardclientReadyForData(state) &&
@@ -93,20 +118,17 @@ void wireguardclientSendInner(tunnel_t *t, sbuf_t *packet, void *argument)
         routed = true;
     }
 
-    const uint32_t now = getTickMS();
-    discardExpiredPending(state, now);
-    const size_t charge = sbufGetAllocationCharge(packet);
-    if (state->pending_count == ARRAY_SIZE(state->pending) || charge > kClientPendingMaxBytes - state->pending_charge ||
-        (! routed && wireguardCommonRouteInner(&state->engine, packet) == NULL))
-    {
-        reuseBuffer(packet);
-        return;
-    }
-    wireguardQueueBenchOnFifoAdmit(packet);
-    state->pending[(state->pending_head + state->pending_count) % ARRAY_SIZE(state->pending)] = packet;
-    ++state->pending_count;
-    state->pending_charge += charge;
-    state->pending_demand_millis = now;
-    if (state->pending_count == 1)
+    if (retainPacket(state, packet, routed) && state->pending_count == 1)
         wireguardclientStartPendingHandshake(state);
+}
+
+void wireguardclientSendInner(tunnel_t *t, sbuf_t *packet, void *argument)
+{
+    discard                   argument;
+    wireguardclient_tstate_t *state    = tunnelGetState(t);
+    const bool                reopened = state->carrier == NULL && wireguardclientEnsureCarrier(state) != NULL;
+    client_send_t             send     = {state, packet, reopened};
+    // The pending plaintext queue belongs to the client across carriers.
+    if (! state->carrier || ! tunnelRunRoot(t, state->carrier, sendOnCarrier, &send))
+        discard retainPacket(state, packet, false);
 }

@@ -22,12 +22,7 @@ bool faketcpheaderEncryptionCreate(faketcpheader_encryption_t *child, node_t *ow
     cJSON_AddBoolToObject(child->settings, "packet-mode", true);
     cJSON_AddStringToObject(child->settings, "algorithm", "xchacha20-poly1305");
     cJSON_AddStringToObject(child->settings, "password", password->valuestring);
-    if (! nodeConfigureChild(&child->node,
-                             descriptor,
-                             owner,
-                             ".encryption",
-                             side == kFakeTcpHeaderWireClient ? kNodeChildLinkOwnerNext : kNodeChildLinkNone,
-                             child->settings))
+    if (! nodeConfigureChild(&child->node, descriptor, owner, ".encryption", child->settings))
     {
         return false;
     }

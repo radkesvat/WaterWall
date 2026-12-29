@@ -3,19 +3,19 @@
 #include "loggers/network_logger.h"
 #include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_progress.h"
 
-static void keepaliveclientPingExpired(local_idle_item_t *item);
-static void keepaliveclientPongDeadlineExpired(local_idle_item_t *item);
+static void keepaliveclientProbeExpired(local_idle_item_t *item);
 
 static local_idle_item_t *keepaliveclientCreateIdleItem(tunnel_t *t, line_t *l, local_idle_item_t **slot,
-                                                        LocalIdleExpireCallBack callback, uint64_t age_ms)
+                                                        uint64_t age_ms)
 {
     assert(lineIsOnCurrentWorker(l));
     assert(*slot == NULL);
     keepaliveclient_tstate_t *ts    = tunnelGetState(t);
     local_idle_table_t       *table = ts->worker_states[lineGetWID(l)].idle_table;
-    local_idle_item_t        *item =
-        localidletableCreateItem(table, (hash_t) (uintptr_t) slot, lineGetState(l, t), callback, age_ms);
+    local_idle_item_t        *item  = localidletableCreateItem(
+        table, (hash_t) (uintptr_t) slot, lineGetState(l, t), keepaliveclientProbeExpired, age_ms);
     if (UNLIKELY(item == NULL))
     {
         LOGF("KeepAliveClient: duplicate idle item for a line");
@@ -53,27 +53,6 @@ static bool keepaliveclientStopIfClosing(keepaliveclient_lstate_t *ls)
     return true;
 }
 
-static void keepaliveclientSendFrame(tunnel_t *t, line_t *l, sbuf_t *buf, uint8_t kind)
-{
-    const uint32_t length = sbufGetLength(buf);
-    assert(length <= kKeepAliveMaxPayloadChunkSize);
-    assert(t->node->required_padding_left >= kKeepAliveFramePrefixSize);
-    buf = sbufEnsureHeadroom(lineGetBufferPool(l), buf, kKeepAliveFramePrefixSize);
-    /* Only the real left padding is written, including for a private-pipe body. */
-    uint8_t *header         = sbufShiftLeft(buf, kKeepAliveFramePrefixSize);
-    uint32_t network_length = htonl(length + kKeepAliveFrameTypeSize);
-    sbufByteCopy(header, &network_length, sizeof(network_length));
-    header[kKeepAliveFrameLengthSize] = kind;
-    tunnelNextUpstreamPayload(t, l, buf);
-}
-
-static void keepaliveclientSendControlFrame(tunnel_t *t, line_t *l, uint8_t kind)
-{
-    sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(l));
-    sbufSetLength(buf, 0);
-    keepaliveclientSendFrame(t, l, buf, kind);
-}
-
 static bool keepaliveclientCheckPongDeadline(tunnel_t *t, line_t *l, uint64_t now)
 {
     keepaliveclient_lstate_t *ls = lineGetState(l, t);
@@ -87,89 +66,30 @@ static bool keepaliveclientCheckPongDeadline(tunnel_t *t, line_t *l, uint64_t no
     return true;
 }
 
-void keepaliveclientSendNormalFrameUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
-    if (sbufGetLength(buf) == 0)
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
-    buffer_pool_t *pool = lineGetBufferPool(l);
-    while (sbufGetLength(buf) > kKeepAliveMaxPayloadChunkSize)
-    {
-        const uint32_t bytes = kKeepAliveMaxPayloadChunkSize;
-        sbuf_t        *frame = sbufIsSplice(buf) ? bufferpoolGetSpliceBuffer(pool) : NULL;
-        frame                = sbufMoveRangeTo(pool, buf, frame, bytes, bytes, bufferpoolGetLargeBufferPadding(pool));
-        keepaliveclientSendFrame(t, l, frame, kKeepAliveFrameKindNormal);
-    }
-    keepaliveclientSendFrame(t, l, buf, kKeepAliveFrameKindNormal);
-}
-
-void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l)
+void keepaliveclientConsumeDownstreamFrames(tunnel_t *t, line_t *l, input_t *input)
 {
     keepaliveclient_tstate_t *ts = tunnelGetState(t);
     keepaliveclient_lstate_t *ls = lineGetState(l, t);
-    for (;;)
+    stream_input_t           *stream = inputStream(input);
+    streamDiscardEmpty(stream);
+    sbuf_t *body;
+    uint8_t kind;
+    while ((kind = keepaliveRead(t, l, &ls->reader, stream, &body)) != 0)
     {
-        const uint8_t *header = spliceframereaderPeekHeader(&ls->input);
-        if (header == NULL)
-            break;
-        uint32_t network_length;
-        sbufByteCopy(&network_length, header, sizeof(network_length));
-        const uint32_t body_length = ntohl(network_length);
-        const uint8_t  kind        = header[kKeepAliveFrameLengthSize];
-        if (! spliceframereaderFrameActive(&ls->input))
-        {
-            if (body_length < kKeepAliveFrameTypeSize || body_length > kKeepAliveMaxFrameBodyLength)
-            {
-                LOGW("KeepAliveClient: closing connection: invalid frame body length "
-                     "(body_bytes=%u, minimum_bytes=%u, protocol_limit_bytes=%u)",
-                     body_length,
-                     (unsigned) kKeepAliveFrameTypeSize,
-                     (unsigned) kKeepAliveMaxFrameBodyLength);
-                tunnelFailLine(t, l);
-                return;
-            }
-            spliceframereaderBeginFrame(&ls->input, body_length - kKeepAliveFrameTypeSize);
-        }
-        const uint32_t bytes    = spliceframereaderFrameAvailable(&ls->input);
-        const bool     finished = bytes == spliceframereaderFrameRemaining(&ls->input);
-        if (bytes == 0 && ! finished)
-            break;
-        if (kind == kKeepAliveFrameKindNormal && bytes != 0)
-        {
-            sbuf_t *body = spliceframereaderTakeChunk(&ls->input, bytes);
+        if (kind == kKeepAliveFrameKindNormal)
             tunnelPrevDownstreamPayload(t, l, body);
-        }
-        else
+        else if (kind == kKeepAliveFrameKindPing)
+            keepaliveSendControl(t, l, kKeepAliveFrameKindPong, true);
+        else if (ts->sensitive_mode && ls->awaiting_pong && ! keepaliveclientStopIfClosing(ls))
         {
-            spliceframereaderDiscardChunk(&ls->input, bytes);
-            if (! finished)
-                continue;
-            if (kind == kKeepAliveFrameKindPing)
-                keepaliveclientSendControlFrame(t, l, kKeepAliveFrameKindPong);
-            else if (kind == kKeepAliveFrameKindPong && body_length == kKeepAliveFrameTypeSize && ts->sensitive_mode &&
-                     ls->awaiting_pong && ! keepaliveclientStopIfClosing(ls))
-            {
-                /* The final Pong bytes can wait in the worker FIFO while
-                 * another due line refreshes the loop's monotonic clock. */
-                if (! keepaliveclientCheckPongDeadline(t, l, tunnelPayloadTimeMS(t, l)))
-                    return;
-                keepaliveclientRemoveIdleItem(&ls->pong_deadline_item);
-                ls->awaiting_pong    = false;
-                ls->pong_deadline_ms = 0;
-            }
+            /* The final Pong bytes can wait in the worker FIFO while
+             * another due line refreshes the loop's monotonic clock. */
+            if (! keepaliveclientCheckPongDeadline(t, l, tunnelPayloadTimeMS(t, l)))
+                return;
+            keepaliveclientRemoveIdleItem(&ls->pong_deadline_item);
+            ls->awaiting_pong    = false;
+            ls->pong_deadline_ms = 0;
         }
-    }
-    /* Draining leaves an incomplete validated frame; retained capacity still needs a bound. */
-    assert(spliceframereaderLength(&ls->input) < kKeepAliveMaxPayloadChunkSize + kKeepAliveFramePrefixSize);
-    if (! spliceframereaderEndDrain(&ls->input))
-    {
-        LOGW("KeepAliveClient: closing connection: incomplete frame storage charge exceeded "
-             "(retained_charge_bytes=%zu, limit_charge_bytes=%u)",
-             spliceframereaderCharge(&ls->input),
-             (unsigned) kKeepAliveReadChargeLimit);
-        tunnelFailLine(t, l);
     }
 }
 
@@ -226,47 +146,47 @@ static bool keepaliveclientSendPingFrame(tunnel_t *t, line_t *l)
         /* Publish the deadline before handing off the ping. */
         ls->awaiting_pong      = true;
         ls->pong_deadline_ms   = now + ts->tolerance_ms;
-        ls->pong_deadline_item = keepaliveclientCreateIdleItem(
-            t, l, &ls->pong_deadline_item, keepaliveclientPongDeadlineExpired, ts->tolerance_ms);
+        ls->pong_deadline_item = keepaliveclientCreateIdleItem(t, l, &ls->pong_deadline_item, ts->tolerance_ms);
     }
-    keepaliveclientSendControlFrame(t, l, kKeepAliveFrameKindPing);
-    return lineCanStartWork(l, t);
+    keepaliveSendControl(t, l, kKeepAliveFrameKindPing, true);
+    return ! l->aborting;
 }
 
-static void keepaliveclientPingExpired(local_idle_item_t *item)
+static void keepaliveclientPingExpired(void *userdata)
 {
+    local_idle_item_t        *item = userdata;
     keepaliveclient_lstate_t *ls = item->userdata;
-    line_t                   *l  = ls->line;
-    tunnel_t                 *t  = ls->tunnel;
-    assert(lineIsOnCurrentWorker(l));
-    assert(ls->ping_item == item);
-    /* A local timeout retires this slot. A peer Finish waits for the
-     * whole idle sweep and removes the recurring item during cleanup. */
-    if (! tunnelDispatchAdmitCallback(l, t) || keepaliveclientStopIfClosing(ls) || ! keepaliveclientSendPingFrame(t, l))
-    {
-        // Abort runs after the sweep. The table owns this expiring item.
-        ls->ping_item = NULL;
+    if (keepaliveclientStopIfClosing(ls) || ! keepaliveclientSendPingFrame(ls->tunnel, ls->line))
         return;
-    }
-    const uint64_t now = wloopNowMonotonicMS(getWorkerLoop(lineGetWID(l)));
+    const uint64_t now = wloopNowMonotonicMS(getCurrentWorkerLoop());
     const uint64_t age = ls->next_ping_at_ms > now ? ls->next_ping_at_ms - now : kKeepAlivePingRetryMs;
     /* Retry without moving the due time or an outstanding reply deadline. */
     localidletableKeepIdleItemForAtleast(item->table, item, age);
+    ls->ping_item = item;
 }
 
-static void keepaliveclientPongDeadlineExpired(local_idle_item_t *item)
+static void keepaliveclientPongDeadlineExpired(void *userdata)
 {
+    local_idle_item_t        *item = userdata;
     keepaliveclient_lstate_t *ls = item->userdata;
-    tunnel_t                 *t  = ls->tunnel;
-    line_t                   *l  = ls->line;
-    assert(lineIsOnCurrentWorker(l));
-    assert(ls->awaiting_pong && ls->pong_deadline_item == item);
-    keepaliveclientRemoveIdleItem(&ls->pong_deadline_item);
-    if (! tunnelDispatchAdmitCallback(l, t) || keepaliveclientStopIfClosing(ls))
+    assert(ls->awaiting_pong);
+    if (keepaliveclientStopIfClosing(ls))
         return;
-    keepaliveclient_tstate_t *ts = tunnelGetState(t);
+    keepaliveclient_tstate_t *ts = tunnelGetState(ls->tunnel);
     LOGW("KeepAliveClient: pong timed out (tolerance=%u ms), closing connection", ts->tolerance_ms);
-    tunnelFailLine(t, l);
+    tunnelFailLine(ls->tunnel, ls->line);
+}
+
+static void keepaliveclientProbeExpired(local_idle_item_t *item)
+{
+    keepaliveclient_lstate_t *ls   = item->userdata;
+    const bool                ping = item == ls->ping_item;
+    local_idle_item_t       **slot = ping ? &ls->ping_item : &ls->pong_deadline_item;
+    assert(*slot == item);
+    // Expiry owns the item even if admission is denied. Only a renewed ping is published again.
+    *slot = NULL;
+    discard tunnelRunRoot(
+        ls->tunnel, ls->line, ping ? keepaliveclientPingExpired : keepaliveclientPongDeadlineExpired, item);
 }
 
 void keepaliveclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
@@ -291,8 +211,7 @@ void keepaliveclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
         ls->established     = true;
         ls->next_ping_at_ms = wloopNowMonotonicMS(loop) + ts->ping_interval_ms;
         if (! state->quiesced && state->idle_table != NULL)
-            ls->ping_item =
-                keepaliveclientCreateIdleItem(t, l, &ls->ping_item, keepaliveclientPingExpired, ts->ping_interval_ms);
+            ls->ping_item = keepaliveclientCreateIdleItem(t, l, &ls->ping_item, ts->ping_interval_ms);
     }
     tunnelPrevDownstreamEst(t, l);
 }

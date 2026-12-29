@@ -54,7 +54,11 @@ the surrounding listener, peer, and application branches described above.
 
 ### Settings
 
-- `destination` (string, required): node name for normal visitor traffic
+- `destination` (string, required): node name for normal visitor traffic.
+  Choose a visitor target distinct from the authorized `next`. At startup
+  WaterWall checks that the named node and any private helper at its input
+  accept the incoming byte stream. A converter farther along the path can
+  still use UDP.
 - `password` (string, required): shared Reality secret, `1..32` UTF-8 bytes
 - `algorithm` (non-empty string, optional): `chacha20-poly1305` (default) or `aes-gcm`
 - `method` (non-empty string, optional): alias consulted only when `algorithm` is absent
@@ -105,22 +109,23 @@ the visitor before starting protected `next` on the incoming line. Late
 visitor replies cannot enter the protected stream.
 
 The server forwards every transport `Est` from the active branch, including repeats.
-It relays `Pause` and `Resume` independently in each direction.
+While the visitor is active, each side's current read hold applies to the
+other line. The protected service inherits the frontend's current hold
+when it joins the line. A hold that cleared before then has no effect.
 
-- A frontend `Pause` applies to the visitor and stays pending for protected `next`.
-  If still current after protected `Init`, the server forwards it once before the first
-  application payload. An earlier `Resume` cancels it. Ready data can still flow during `Pause`.
-- A visitor `Pause` stops frontend reads. The server releases that hold after protected
-  `Init` for TLS 1.2 or after sending the ACK for TLS 1.3. The server first checks
-  queued pressure on the protected path. If that path also paused reads, they
-  remain stopped until its `Resume`.
-
-During protected startup the worker orders later input behind earlier wire bytes.
-A Resume submitted during Init follows the outstanding Pause and original tail.
-The worker delivers later input after the current protected write completes.
+Visitor pressure stops affecting frontend reads after protected `Init`
+for TLS 1.2 or after the ACK for TLS 1.3, so the client can send its
+confirmation. Any hold from the protected service remains independent.
+Earlier wire bytes stay ahead of input arriving during protected startup.
 The node stays active in both modes.
 Authorized traffic needs record cryptography and sequencing, while visitor traffic needs destination routing
 and branch cleanup, so neither mode can use permanent bypass.
+
+WaterWall keeps an incomplete client record on the frontend. Selecting
+Visitor mode forwards the saved bytes in order, even when a destination
+reply made the choice. While still pending, client EOF also forwards
+the prefix to a live visitor. Once authenticated handoff starts, wire EOF
+in the middle of a required record aborts the line.
 
 Destination handshake envelopes are tracked incrementally in bounded parser/tracker state; the complete pre-key destination flight is never retained or replayed. Unprotected TLS 1.2 records can be tracked before the cipher profile is known. The selected profile is installed when both hellos are ready, including when ClientHello arrives after an already captured ServerHello. Invalid pre-profile TLS 1.2 tracking falls back to Visitor if TLS 1.2 is selected; it does not reject a TLS 1.3 negotiation.
 

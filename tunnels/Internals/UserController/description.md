@@ -178,44 +178,51 @@ that head became eligible supplies only ordinary burst credit. Canceling or paus
 clamps transferable credit to ordinary capacity. Payloads over 65,535 bytes are refused in datagram mode; smaller
 protocol-specific limits still apply.
 
-Both directions share the following limits. Allocation charge includes
-prepared fragments and the source, destination, names and ports kept for
-each queued datagram. Each direction with queued work needs one ticket.
+Both directions share the following limits. Account and client costs
+include the actual backing storage of unpaid stream data and queued
+datagrams, including empty ones. Each waiting direction uses one ticket.
 
 | Scope | Logical bytes | Allocation charge | Queued direction tickets |
 | --- | ---: | ---: | ---: |
-| One managed line | 1 MiB | 2 MiB | 2 |
+| Datagram queues on one managed line | 1 MiB | 2 MiB | 2 |
 | One user in one AuthenticationClient | 4 MiB | 8 MiB | 1024 |
 | One AuthenticationClient | 64 MiB | 128 MiB | 16384 |
 
-These are resource ceilings, not configurable bandwidth rates. Stream admission refusal aborts
-the affected line and discards retained bytes. Datagram overflow drops
-only the newly refused datagram. Accepted FIFO entries survive.
-Required timer or continuation refusal closes the affected line in either mode.
-When the stream shaper retains a suffix it blocks input from that
-producer and asks it to pause. Further in-flight input waits in WaterWall.
-After the private suffix drains, the controller reopens that input and
-checks the last write's feedback before releasing the producer.
+WaterWall retains unpaid stream bytes in order. Their storage, later
+input waiting for delivery and any temporary split buffer count against
+the line's data budget. Admission refusal for required stream bytes
+aborts the affected line. Datagram overflow drops only the refused
+arrival and preserves the existing queue. WaterWall resumes the stream
+producer after the last handoff, replay and release of consumer pressure.
 
-When a stream reader leaves permanently, the controller discards its queued
-replies without charging quota. It releases their queue reservation and
-the associated Pause so earlier writes in the other direction can finish.
+When a stream reader leaves permanently, the controller discards unsent
+and newly arriving replies without charging quota. This also applies
+through a `SpeedLimit` node in `pause` mode. Releasing the reservation
+and hold lets earlier writes in the other direction finish. For replies
+already submitted, the receiving hop still determines whether delivery
+or cancellation settles the charge.
 
-The controller charges only delivered bytes. When the receiving hop blocks
-delivery, the shaper keeps its queued data and yields its turn to other lines
-using the same account. Reverse traffic remains independently eligible.
-Consumer Pause stops that direction's drain and fair-turn eligibility. Resume arranges progress before notifying the
-producer. For streams, local shaping pressure and external consumer pressure are independent holds. Datagram backlog
-alone never sends producer Pause/Resume: UDP producers may drop arrivals while paused, before this node's queue is full.
-Datagrams continue entering the bounded queue while waiting for rate credit; explicit external consumer Pause/Resume
-still applies and is propagated to the producer.
+If the receiver holds its input, the shaper keeps its queued data and
+yields its turn to other lines using the same account. Reverse traffic
+remains independently eligible. A line waiting for credit rechecks it
+when output reopens. On streams,
+both the consumer and the shaper must release their holds before the
+source resumes. Datagrams can still enter the bounded FIFO while
+waiting for rate credit. Datagram backlog alone never pauses the
+producer, since UDP adapters can drop arrivals while paused. The producer still sees
+consumer pressure. Once the hold clears, the controller retries the
+queued datagrams in order.
+If that destination has closed, the controller discards its queued
+datagrams without charging quota and frees the account's turn for
+other lines, even while a reply keeps the association open.
 
 The first positive arrival starts first-use expiry and reporting, including
 offline and discounted traffic. Each slice reserves its rate credit before
-submission. Just before the receiving node accepts it, the controller
-rechecks eligibility and charges quota once with the configured multiplier.
-Canceled deliveries consume no quota and release their reserved credit.
-This handoff does not confirm delivery to a socket.
+submission. Immediately before the next node's Payload handler runs,
+the controller rechecks eligibility and charges quota once with the
+configured multiplier. Canceling a queued handoff before entry costs no
+quota and releases its reserved credit. After entry, a wait or failure
+at that node still counts. Retrying the same bytes costs nothing extra.
 
 The slice that reaches or crosses quota can enter the receiving node once.
 For a stream, an orderly end requires the controller to have already
@@ -294,7 +301,7 @@ wall/accounting clock metadata; unchanged pulls never extend an existing countdo
 
 - On orderly stream `Finish`, submit accepted bytes to the open receiver
   on the original line in order. Final slices of up to 16 KiB bypass
-  pacing, fair-turn waits and advisory Pause. Eligibility and quota
+  pacing, fair-turn waits and advisory holds. Eligibility and quota
   checks still apply. Blocked writes stay ahead of onward `Finish` until
   delivery, failure or the closing deadline. Cleanup releases connection
   and IP reservations. Datagram `Finish` discards queued datagrams.
@@ -363,6 +370,10 @@ Source-backed metadata:
 
 ### Splice support
 
-Unmanaged and unlimited immediate payloads pass through opaquely in both directions. Shaped queues preserve whole datagrams and split streams through `sbufMoveRangeTo()`, including private pipes with ordinary fallback. Prepared output remains budgeted until handoff or discard. Traffic accounting uses logical payload bytes, including resident prefixes. Rejection recycles the still-owned buffer and discards its private-pipe bytes before closing through the existing lifecycle.
+Unmanaged and unlimited immediate payloads pass through opaquely in both
+directions. The controller takes exact stream grants with `streamTakeBytes()`
+and preserves whole datagrams. Bodies can remain in private pipes with
+ordinary fallback. Traffic accounting uses logical bytes including resident
+prefixes. WaterWall releases unread input when the line closes.
 
-Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized expanded/merged chain. The capability flag does not bypass these checks. No performance improvement is promised without measurement.
+Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized chain, including all branches and private helpers. The capability flag does not bypass these checks. No performance improvement is promised without measurement.

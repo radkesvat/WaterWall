@@ -344,21 +344,21 @@ tunnel_t *packetgeneratorTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->fnInitD    = &packetgeneratorTunnelDownstreamInit;
-    t->fnEstD     = &packetgeneratorTunnelDownstreamEst;
-    t->fnFinishD  = &packetgeneratorTunnelDownstreamFinish;
-    t->fnPayloadD = &packetgeneratorTunnelDownstreamPayload;
-    t->fnPauseD   = &packetgeneratorTunnelDownstreamPause;
-    t->fnResumeD  = &packetgeneratorTunnelDownstreamResume;
+    t->fnInitD         = &packetgeneratorTunnelDownstreamInit;
+    t->fnEstD          = &packetgeneratorTunnelDownstreamEst;
+    t->fnFinishD       = &packetgeneratorTunnelDownstreamFinish;
+    t->fnPayloadD      = &packetgeneratorTunnelDownstreamPayload;
+    t->fnPacketPauseD  = &packetgeneratorTunnelDownstreamPause;
+    t->fnPacketResumeD = &packetgeneratorTunnelDownstreamResume;
 
-    t->onPrepare = &packetgeneratorTunnelOnPrepair;
+    t->onPrepare = &packetgeneratorTunnelOnPrepare;
     t->onStart   = &packetgeneratorTunnelOnStart;
 
     t->onWorkerQuiesce = &packetgeneratorTunnelOnWorkerQuiesce;
     t->onDestroy       = &packetgeneratorTunnelDestroy;
 
     packetgenerator_tstate_t *state    = tunnelGetState(t);
-    const cJSON           *settings = node->node_settings_json;
+    const cJSON              *settings = node->node_settings_json;
 
     if (! checkJsonIsObjectAndHasChild(settings))
     {

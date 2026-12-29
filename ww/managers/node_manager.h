@@ -83,7 +83,7 @@ void nodemanagerCreateNodeInstance(node_manager_config_t *cfg, cJSON *node_json)
  *
  * A constructor may return NULL for an ordinary allocation/configuration
  * failure. A non-NULL tunnel with a missing flow or lifecycle callback violates
- * the tunnel contract and terminates startup before onChain can run.
+ * the tunnel contract and terminates startup before topology description.
  *
  * @param node Node whose createHandle is invoked.
  * @return tunnel_t* Constructed, callback-complete tunnel, or NULL on normal

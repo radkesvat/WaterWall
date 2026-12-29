@@ -4,26 +4,24 @@
 
 tunnel_t *speedtestserverTunnelCreate(node_t *node)
 {
-    tunnel_t *t = tunnelCreate(node, sizeof(speedtestserver_tstate_t), sizeof(speedtestserver_lstate_t));
+    tunnel_t *t =
+        adapterCreate(node, sizeof(speedtestserver_tstate_t), sizeof(speedtestserver_lstate_t), kAdapterChainEnd);
 
     if (! t)
     {
         return NULL;
     }
 
-    t->onLineCleanup = speedtestserverCleanup;
-    t->fnInitU    = &speedtestserverTunnelUpstreamInit;
-    t->fnFinishU  = &speedtestserverTunnelUpstreamFinish;
-    t->fnPayloadU = &speedtestserverTunnelUpstreamPayload;
-    t->fnPauseU   = &speedtestserverTunnelUpstreamPause;
-    t->fnResumeU  = &speedtestserverTunnelUpstreamResume;
-    t->fnEstD     = &speedtestserverTunnelDownstreamEst;
-    t->fnFinishD  = &speedtestserverTunnelDownstreamFinish;
-    t->fnPayloadD = &speedtestserverTunnelDownstreamPayload;
-    t->fnPauseD   = &speedtestserverTunnelDownstreamPause;
-    t->fnResumeD  = &speedtestserverTunnelDownstreamResume;
+    t->required_input_upstream = kSpeedTestVerifyChunk;
+    t->onLineCleanup           = speedtestserverCleanup;
+    t->fnInitU                 = &speedtestserverTunnelUpstreamInit;
+    t->fnFinishU               = &speedtestserverTunnelUpstreamFinish;
+    t->fnPayloadU              = &speedtestserverTunnelUpstreamPayload;
 
-    t->onPrepare = &speedtestserverTunnelOnPrepair;
+    t->onRetryDownstream  = speedtestserverOnProduce;
+    t->onProtocolProgress = speedtestserverProgress;
+
+    t->onPrepare = &speedtestserverTunnelOnPrepare;
 
     t->onDestroy = &speedtestserverTunnelDestroy;
 

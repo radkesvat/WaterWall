@@ -2,15 +2,12 @@ add_library(SniffRouter STATIC
     common/classifier.c
     common/line_state.c
     common/routes.c
-    instance/api.c
     instance/chain.c
     instance/create.c
     instance/destroy.c
     instance/node.c
     upstream/init.c
-    upstream/pause.c
     upstream/payload.c
-    upstream/resume.c
 )
 
 target_include_directories(SniffRouter PRIVATE

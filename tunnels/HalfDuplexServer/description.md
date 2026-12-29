@@ -193,12 +193,9 @@ The download line is where service replies are written back.
 
 #### Handling of the first payload
 
-The first upload-side payload includes both:
-
-- the 17-byte intro
-- the user's first real payload after that intro
-
-When pairing succeeds, `HalfDuplexServer` strips the intro bytes and forwards any remaining upload payload to the newly created main line.
+The 17-byte intro can span deliveries and can share a delivery with the
+first body. The server consumes the intro once and forwards application
+bytes to the newly created main line after matching.
 The pair ID is internal routing metadata. It does not authenticate either half
 or protect the transport; configure security nodes when those properties are
 required.
@@ -237,7 +234,8 @@ Download halves are not buffered the same way. They are mainly stored as waiting
 
 #### Pause and resume behavior
 
-If the download transport line is paused or resumed by the previous side, `HalfDuplexServer` forwards that pause or resume to the main line toward the next node.
+A read hold on the download transport pauses the reply producer on the main line.
+The server checks the current hold when it pairs the lines and when it changes.
 
 A pause from the next side blocks upload input and pauses the upload producer. Once the service resumes, `HalfDuplexServer` replays earlier input before resuming the producer.
 
@@ -247,22 +245,21 @@ This matches the direction of traffic pressure:
 - backpressure from the service side affects the upload path
 
 A half that was moved to another worker receives its payload through PipeTunnel.
-When its consumer sends Pause, the receiving worker holds later buffers for
+While its consumer is paused, the receiving worker holds later buffers for
 that direction in arrival order, including buffers already in its worker inbox.
-The sending worker can see the pause on its next send. On Resume, the receiver
+The sending worker can see the pause on its next send. When the hold clears, the receiver
 forwards held buffers until its consumer pauses again or the queue empties.
 Once the queue is empty and the consumer is ready, the pipe resumes the producer.
 For a download through Reality, this defers record allocation for held payload
 until the download transport can accept more records.
 
-PipeTunnel applies no configured size limit to these per-direction queues.
-Memory use depends on how much data was already in flight and how much more the
-producer sends during Pause. The waiting-upload limit above applies separately
-to halves that are still waiting for a match.
+The receiving worker accounts for queued and retained data on its
+own line. The waiting-upload limit applies separately to halves that
+are still waiting for a match.
 
 The server remains an endpoint for each exact line: it borrows the two transports
 and owns the reconstructed main line. It stays active to map payload and
-pressure and coordinate closure across all three lines. Service `Pause`
+pressure and coordinate closure across all three lines. Service pressure
 blocks the upload input. When the service becomes writable, the server
 replays earlier input before resuming the producer.
 
@@ -272,13 +269,12 @@ If an upload with a complete validated intro finishes before download arrives,
 the server retains its pair ID and accepted body for up to 30 seconds from
 upload Finish. The pairing group holds at most 64 such uploads and 8 MiB of
 retained allocation charge. A matching download on another worker moves to the
-record's owner through PipeTunnel. Entries with incomplete intros are discarded.
+record's owner through PipeTunnel. An incomplete intro at EOF fails that half.
 
 After pairing, upload Finish detaches that transport. When retained startup
 bytes remain, their service drain starts on a later owner-worker loop turn.
-Resume before that turn records permission without starting delivery. The
-service receives the initial body and admitted startup FIFO in order as its
-Pause permits, then receives one Finish. A download that closes independently
+On that turn the server checks whether the service is writable. It sends
+the initial body and queued startup bytes in order, then one Finish. A download that closes independently
 cancels its pending notification. The original 30-second deadline includes
 any time spent waiting for a match.
 Service closure or worker shutdown settles the remaining drain. An early
@@ -297,18 +293,15 @@ upstream after matching. Neither role uses upstream `Est` or downstream `Init`.
 
 ### Splice and setup storage
 
-Any delivery used to parse an intro or extend a waiting upload is materialized
-completely, including body bytes accompanying the intro. Retained setup buffers
-are ordinary. Pairing strips exactly 17 bytes and replays the retained body before
-later direct traffic. After startup replay completes, upload and return traffic preserve ordinary
-or splice wrappers, including across workers. Download-side input after its intro
-is discarded without materializing its body.
+The server reads the 17-byte intro and keeps the remaining upload
+on that line. It can forward suitable private pipes without copying
+the entire body. It discards extra download-side input. Upload and
+return traffic can preserve ordinary or splice wrappers across workers.
 
-The waiting-upload limit remains `131070 * max(1, ceil(basis / 32768))`, including
-the retained intro: close at or above 262,140 bytes in S1/S2 or 4,194,240 bytes in
-higher profiles. An available peer pairs before this waiting-limit check. These
-are logical waiting limits, not a cap on ready deliveries or total physical memory.
-Fresh materialization and grown waiting buffers retain onward padding.
+When the upload has no matching download, its logical waiting limit
+includes the 17-byte intro. The server closes the upload at 262,140
+bytes on S1/S2 or 4,194,240 bytes on higher profiles. A matching
+download takes priority over this waiting limit.
 
 Both nodes advertise `kNodeFlagSupportsSplice`. The client requires 17 bytes of
 left padding for its upload intro; the server requires zero.
@@ -319,34 +312,19 @@ wrapper and all neighbors. Ordinary buffers remain valid in every state.
 
 #### Ordering during main-line startup
 
-Before submitting service `Init`, the server reserves the initial ordinary
-body separately from later upload input. A startup barrier keeps even an
-empty initial body ordered after `Init`. The first queued delivery pauses the
-upload source until replay finishes and the service is writable.
+The service remembers the size of the upload body that arrived with
+or before the match. The upload line retains those bytes ahead of
+any input received during service `Init`. The first additional arrival
+pauses the source. Replay starts on the owner worker after `Init` and
+checks the service's readiness and delivery between pieces of up to
+1 MiB. The source resumes after the last write settles.
 
-Later input retained by this barrier has independent inclusive limits of 2 MiB
-logical bytes and 2 MiB canonical allocation charge. Empty entries consume charge;
-allocation capacity may exhaust the charge limit before the byte limit. Refusal closes the association rather than dropping TCP
-bytes. The initial body is outside this new budget: its existing admission and
-waiting-upload limits remain unchanged, including immediately pairable large
-inputs.
-
-All startup retention is ordinary. Splice deliveries joining the FIFO are
-fully materialized with onward padding. The initial body precedes the FIFO.
-Large bodies travel in ordered pieces of up to 1 MiB, with delivery and
-pressure checked between writes. For a live upload, the server can combine
-the final tail into one piece. During an upload close, it keeps entries
-separate. A blocked service write stays subject to the same close deadline.
-
-Replay begins on the owner loop after service `Init`. A `Resume` during startup
-records permission. Source `Resume` follows earlier startup output and the
-service’s response to it. The barrier ends immediately before the final tail handoff, allowing
-later arrivals to follow all older bytes. Ready forwarding preserves ordinary
-and splice buffers. WaterWall queues cross-line deliveries on the receiving
-line. By default the two directions on that line share an 8 MiB storage
-budget, separate from the startup FIFO. Orderly upload `Finish` keeps
-startup buffers on the owned service line until handoff or cancellation. Budget
-cost is released as each entry is handed off or recycled.
+The upload's data budget covers its retained body, queued input and
+associated metadata. Each receiving line has its own budget. By default
+the two directions share 8,128 KiB for data, plus a separate 64 KiB for
+WaterWall control events. A refusal fails the affected association.
+At upload `Finish`, the service takes only the remaining accepted bytes
+and drains them under the original deadline.
 
 ### Node Metadata
 

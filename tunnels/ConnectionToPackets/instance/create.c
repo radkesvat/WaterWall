@@ -7,19 +7,22 @@
 
 static void initializeTunnelCallbacks(tunnel_t *t)
 {
-    t->onLineCleanup = ctpCleanupLine;
-    t->fnInitU    = &ctpTunnelUpstreamInit;
-    t->fnFinishU  = &ctpTunnelUpstreamFinish;
-    t->fnPayloadU = &ctpTunnelUpstreamPayload;
-    t->fnPauseU   = &ctpTunnelUpstreamPause;
-    t->fnResumeU  = &ctpTunnelUpstreamResume;
-    t->fnEstD     = &ctpTunnelDownstreamEst;
-    t->fnFinishD  = &ctpTunnelDownstreamFinish;
-    t->fnPayloadD = &ctpTunnelDownstreamPayload;
-    t->fnPauseD   = &ctpTunnelDownstreamPause;
-    t->fnResumeD  = &ctpTunnelDownstreamResume;
+    t->onRetryDownstream  = ctpRetryRead;
+    t->onProtocolProgress = ctpProtocolProgress;
+    t->onLineCleanup      = ctpCleanupLine;
+    t->fnInitU            = &ctpTunnelUpstreamInit;
+    t->fnFinishU          = &ctpTunnelUpstreamFinish;
+    t->fnPayloadU         = &ctpTunnelUpstreamPayload;
+    t->fnPacketPauseU     = &ctpTunnelUpstreamPause;
+    t->fnPacketResumeU    = &ctpTunnelUpstreamResume;
+    t->fnEstD             = &ctpTunnelDownstreamEst;
+    t->fnFinishD          = &ctpTunnelDownstreamFinish;
+    t->fnPayloadD         = &ctpTunnelDownstreamPayload;
+    t->fnPacketPauseD     = &ctpTunnelDownstreamPause;
+    t->fnPacketResumeD    = &ctpTunnelDownstreamResume;
 
-    t->onChain          = &ctpTunnelOnChain;
+    t->onDescribe       = &ctpTunnelDescribe;
+    t->onPrepare        = &ctpTunnelOnPrepare;
     t->onStart          = &ctpTunnelOnStart;
     t->onQuiesceRequest = &ctpTunnelOnQuiesceRequest;
     t->onQuiesceWait    = &ctpTunnelOnQuiesceWait;
@@ -30,7 +33,7 @@ static void initializeTunnelCallbacks(tunnel_t *t)
 
 /*
  * The same internal-resolver pattern the connectors use: a DomainResolver is
- * inserted directly in front of this node during chaining. Preparation remains
+ * the first hop into this node. Preparation remains
  * active with lookup disabled; Init rejects unresolved input in that case. With
  * lookup enabled, DNS settles before Init without retaining payload in this node.
  */
@@ -38,29 +41,12 @@ static bool ctpCreateInternalDomainResolver(tunnel_t *t, node_t *node)
 {
     ctp_tstate_t *ts = tunnelGetState(t);
 
-    ts->domain_resolver_settings = dnsPolicyCreateResolverSettings(&ts->dns_policy);
-    if (! nodeConfigureChild(&ts->domain_resolver_node,
-                             nodeDomainResolverGet(),
-                             node,
-                             ".domain-resolver",
-                             kNodeChildLinkNone,
-                             ts->domain_resolver_settings))
-    {
-        LOGF("ConnectionToPackets: failed to configure internal DomainResolver node");
+    if (! domainresolverCreateChild(&ts->domain_resolver, node, &ts->dns_policy))
         return false;
-    }
 
-    ts->domain_resolver_tunnel = nodemanagerCreateTunnelInstance(&ts->domain_resolver_node);
-    if (ts->domain_resolver_tunnel == NULL)
-    {
-        LOGF("ConnectionToPackets: failed to create internal DomainResolver");
-        return false;
-    }
-
-    domainresolverTunnelUseLineStrategy(ts->domain_resolver_tunnel, true);
+    domainresolverTunnelUseLineStrategy(ts->domain_resolver.instance, true);
     domainresolverTunnelSetPrepareHook(
-        ts->domain_resolver_tunnel, t, sizeof(ctp_domain_resolver_lstate_t), ctpDomainResolverPrepare, NULL);
-    ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
+        ts->domain_resolver.instance, t, sizeof(ctp_domain_resolver_lstate_t), ctpDomainResolverPrepare, NULL);
     return true;
 }
 
@@ -221,7 +207,6 @@ bool ctpLoadSettings(ctp_tstate_t *ts, const cJSON *settings)
     };
     if (! dnsPolicyParseSettings(&ts->dns_policy, settings, &defaults, "ConnectionToPackets->settings->dns-behaviour"))
         return false;
-    ts->domain_strategy = (int) ts->dns_policy.strategy;
 
     int64_t connect_timeout_ms = (int64_t) kCtpDefaultConnectTimeoutMs;
     if (! ctpLoadOptionalInteger(settings, "tcp-connect-timeout-ms", 1, (int64_t) UINT32_MAX, &connect_timeout_ms))
@@ -261,7 +246,6 @@ tunnel_t *ctpTunnelCreate(node_t *node)
         .connect_timeout_ms        = kCtpDefaultConnectTimeoutMs,
         .max_pending_bytes         = kCtpDefaultMaxPendingBytes,
         .pending_delivery_headroom = wwLwipBridgePendingDeliveryHeadroom(RAM_PROFILE),
-        .domain_strategy           = (int) kDsOnlyIpV4,
         .next_generation           = 0,
     };
     atomic_init(&ts->stopping, false);
@@ -297,5 +281,6 @@ tunnel_t *ctpTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->separate_input_lines = true;
     return t;
 }

@@ -6,6 +6,7 @@
 #include "loggers/network_logger.h"
 
 static uint64_t clock_ms;
+static bool     advance_clock_once;
 static unsigned registrations;
 static bool     refuse_entry;
 
@@ -13,6 +14,11 @@ unsigned long long __real_getHRTimeUs(void);
 unsigned long long __wrap_getHRTimeUs(void);
 unsigned long long __wrap_getHRTimeUs(void)
 {
+    if (advance_clock_once)
+    {
+        advance_clock_once = false;
+        return clock_ms++ * 1000U;
+    }
     return clock_ms ? clock_ms * 1000U : __real_getHRTimeUs();
 }
 
@@ -35,59 +41,69 @@ static void expireIdle(twf_worker_env_t *env)
     localidletableTestRunExpiry(env->worker.dispatch.closing);
 }
 
+static void recordReaderLoss(tunnel_t *t, line_t *line)
+{
+    twfRequire(tunnelNotified(t, line, false, kNotifyReaderGone | kNotifyOutputSealed) &&
+                   ! tunnelNotified(t, line, true, kNotifyOutputSealed),
+               "wrong reader departure");
+    twfRecord(&events, 's');
+}
+
 static void caseOutputSealed(void)
 {
     twfSetCase("a parked Finish wakes only the writer whose reader has left");
     events       = (twf_trace_t) {0};
     line_t *line = createLine(path[kA]);
     tunnelNextUpstreamInit(path[kA], line);
-    tunnel_feedback_wait_t reply = {0}, upload = {0};
-    char                   sealed = 's';
-    twfRequire(
-        tunnelDecide(path[kC], line, false, kTunnelDecisionOutputSealed, false, &reply, recordDecision, &sealed) &&
-            tunnelDecide(path[kC], line, true, kTunnelDecisionOutputSealed, false, &upload, rejectDecision, NULL),
-        "could not watch the two output edges");
-    tunnelBlockUpstreamPayload(path[kC], line);
+    path[kC]->onProtocolProgress = recordReaderLoss;
+    twfRequire(tunnelNotifyOutputSealed(path[kC], line, false, false) &&
+                   tunnelNotifyOutputSealed(path[kC], line, true, false),
+               "could not watch the two output edges");
+    tunnelHoldUpstreamInput(path[kC], line);
     tunnelNextUpstreamPayload(path[kB], line, payload(line, 'x'));
-    twfRequire(! events.len && tunnelFeedbackPending(&reply), "a temporary block woke the reader close decision");
+    twfRequire(! events.len && tunnelNotifyPending(path[kC], line, false, kNotifyOutputSealed | kNotifyReaderGone),
+               "a temporary block woke the reader close decision");
     closeHere(path[kA], line);
     twfRequireEqualText(events.seq, "Bs", "writer did not wake before the parked Finish");
-    twfRequire(! tunnelFeedbackPending(&reply) && tunnelFeedbackPending(&upload), "wrong output edge woke");
-    tunnelUnblockUpstreamPayload(path[kC], line);
+    twfRequire(! tunnelNotifyPending(path[kC], line, false, kNotifyOutputSealed | kNotifyReaderGone) &&
+                   tunnelNotifyPending(path[kC], line, true, kNotifyOutputSealed),
+               "wrong output edge woke");
+    tunnelReleaseUpstreamInput(path[kC], line);
     twfRequireEqualText(events.seq, "BsxCDE", "close wake repeated or overtook admitted input");
-    twfRequire(! tunnelFeedbackPending(&upload), "retirement left the opposite decision armed");
+    twfRequire(! tunnelNotifyPending(path[kC], line, true, kNotifyOutputSealed),
+               "retirement left the opposite decision armed");
     checkDeath(line);
 
     twfSetCase("a live protocol can consume a reply until it becomes transparent");
     events = (twf_trace_t) {0};
     line   = createLine(path[kA]);
     tunnelNextUpstreamInit(path[kA], line);
-    tunnelBlockDownstreamPayload(path[kA], line);
+    tunnelHoldDownstreamInput(path[kA], line);
     tunnelPrevDownstreamPayload(path[kC], line, payload(line, 'x'));
+    twfRequire(tunnelNeighborPayloadBlocked(path[kB], line, false), "a live reader's gate did not block the writer");
     tunnelCloseAfterInput(path[kA], line, false);
-    twfRequire(
-        tunnelOutputSealed(path[kB], line, false) && ! tunnelStreamReaderGone(path[kC], line, false) &&
-            tunnelDecide(
-                path[kC], line, false, kTunnelDecisionStreamReaderGone, false, &reply, recordDecision, &sealed) &&
-            ! events.len,
-        "a remote close skipped an active protocol");
+    twfRequire(! tunnelNeighborPayloadBlocked(path[kB], line, false) && tunnelInputGated(path[kA], line, false) &&
+                   tunnelReceiverPayloadPending(path[kA], line, false),
+               "a sealed edge still blocked new work or discarded the earlier write");
+    twfRequire(tunnelOutputSealed(path[kB], line, false) && ! tunnelStreamReaderGone(path[kC], line, false) &&
+                   tunnelNotifyReaderGone(path[kC], line, false, false) && ! events.len,
+               "a remote close skipped an active protocol");
     // B is still active and A is still attached to drain x. Only the edge has closed.
     const size_t   pending  = line->backlog_count;
     const unsigned recycled = twfRecycleCount();
     wloopEnterOperation();
     tunnelPrevDownstreamPayload(path[kB], line, payload(line, 'y'));
-    tunnelPrevDownstreamPause(path[kB], line);
-    tunnelPrevDownstreamResume(path[kB], line);
     tunnelPrevDownstreamEst(path[kB], line);
     twfRequire(! events.len && line->backlog_count == pending && twfRecycleCount() == recycled + 1,
                "fresh traffic entered or queued at a sealed edge or retained its payload");
     wloopLeaveOperation(getCurrentWorkerLoop());
     makeTransparent(path[kB], line);
     twfRequire(tunnelStreamReaderGone(path[kC], line, false) && ! tunnelOutputSealed(path[kC], line, false) &&
-                   ! tunnelFeedbackPending(&reply),
+                   ! tunnelNeighborPayloadBlocked(path[kC], line, false) &&
+                   ! tunnelNotifyPending(path[kC], line, false, kNotifyOutputSealed | kNotifyReaderGone),
                "a transparent relay hid the departed reader or sealed an open edge");
     twfRequireEqualText(events.seq, "s", "reader departure did not wake the writer exactly once");
-    tunnelUnblockDownstreamPayload(path[kA], line);
+    tunnelReleaseDownstreamInput(path[kA], line);
     twfRequireEqualText(events.seq, "sxACDE", "reader departure canceled earlier accepted input");
     checkDeath(line);
 }
@@ -97,7 +113,7 @@ static line_t *startClosing(unsigned gate)
     line_t *l = createLine(path[kA]);
     tunnelNextUpstreamInit(path[kA], l);
     twfRequire(! l->close_item && ! l->close_deadline_ms, "active line had a closing deadline");
-    tunnelBlockUpstreamPayload(path[gate], l);
+    tunnelHoldUpstreamInput(path[gate], l);
     tunnelNextUpstreamPayload(path[gate - 1], l, payload(l, 'x'));
     twfRequire(! tunnelOutputSealed(path[gate], l, false), "a blocked input sealed the reply edge");
     closeHere(path[kA], l);
@@ -119,13 +135,14 @@ static delivery_result_t commitAcrossDeadline(void *context)
     return result;
 }
 
-static void acceptAcrossDeadline(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t acceptAcrossDeadline(tunnel_t *t, line_t *line, input_t *input)
 {
     twfRequire(clock_ms == line->close_deadline_ms && ! line->aborting, "expiry revoked an accepted handoff");
-    acceptInput(t, line, buf);
+    discard acceptInput(t, line, input);
     twfRequire(tunnelSubmitPayload(t, line, true, payload(line, 'y'), NULL, NULL) == kTunnelPayloadRefused &&
                    line->aborting,
                "a nested send reused its caller's admission after expiry");
+    return kInputReady;
 }
 
 static void caseClosingClock(twf_worker_env_t *env)
@@ -146,12 +163,12 @@ static void caseClosingClock(twf_worker_env_t *env)
                    second->close_deadline_ms == deadline + 10,
                "two lines shared their closing clock");
     clock_ms = deadline - 1;
-    tunnelBlockUpstreamPayload(path[kD], first);
-    tunnelUnblockUpstreamPayload(path[kC], first);
-    tunnelPrevDownstreamResume(path[kE], first);
+    tunnelHoldUpstreamInput(path[kD], first);
+    tunnelReleaseUpstreamInput(path[kC], first);
+    tunnelPrevDownstreamEst(path[kE], first);
     twfRequire(first->close_item == item && first->close_deadline_ms == deadline && registrations == 2 &&
                    first->backlog_count == 2 && ! lineRunnableEventCount(first),
-               "later Finish or Resume renewed the deadline");
+               "later Finish or Est renewed the deadline");
     twfRequireEqualText(events.seq, "BBCC", "Finish passed a gate or missed a released slot");
     expireIdle(env);
     twfRequire(! first->aborting && first->close_item == item, "expiry cut off the last millisecond");
@@ -172,7 +189,7 @@ static void caseClosingClock(twf_worker_env_t *env)
     twfRequire(reuse == first, "deadline case did not exercise pool reuse");
 #endif
     twfRequire(! reuse->close_item && ! reuse->close_deadline_ms && ! reuse->aborting, "stale deadline after checkout");
-    tunnelUnblockUpstreamPayload(path[kD], second);
+    tunnelReleaseUpstreamInput(path[kD], second);
     twfRequireEqualText(events.seq, "BBCCxDE", "second line lost its upload before the later deadline");
     twfRequire(! second->close_item && ! localidletableGetItemCount(table), "early completion left a table entry");
     checkDeath(second);
@@ -239,7 +256,6 @@ static struct
     tunnel_t              *owner;
     line_t                *line;
     tunnel_drain_t         wake;
-    tunnel_feedback_wait_t timer;
     unsigned               finishes, wakes, settlements;
     bool                   success;
     uint64_t               submitted;
@@ -275,13 +291,19 @@ static void finishDrain(void *ctx)
     tunnelCompleteFinish(drain.owner, drain.line);
 }
 
+static void progressDrain(tunnel_t *t, line_t *line)
+{
+    twfRequire(t == drain.owner && line == drain.line && tunnelNotified(t, line, true, kNotifyTurn),
+               "unexpected close notification");
+    finishDrain(&drain);
+}
+
 static void driveDeferred(void *ctx)
 {
     line_t *line = ctx;
-    twfRequire(tunnelDecide(drain.owner, line, true, kTunnelDecisionReady, false, &drain.timer, rejectDecision, NULL),
-               "failed to arm a stale decision");
+    twfRequire(tunnelRequestTurn(drain.owner, line, true, false), "failed to arm a stale decision");
     closeHere(path[kA], line);
-    twfRequire(! tunnelFeedbackPending(&drain.timer), "deferred slot admitted an unrelated wake");
+    twfRequire(! tunnelNotifyPending(drain.owner, line, true, kNotifyTurn), "deferred slot admitted an unrelated wake");
 }
 
 static line_t *beginDeferred(unsigned index)
@@ -292,6 +314,7 @@ static line_t *beginDeferred(unsigned index)
     memoryZero(&drain, sizeof(drain));
     drain.line      = line;
     drain.owner     = path[index];
+    drain.owner->onProtocolProgress = rejectProgress;
     drain.submitted = clock_ms;
     twfRequire(tunnelRetainDrain(drain.owner, line, &drain.wake) && tunnelRetainDrain(drain.owner, line, &drain.wake) &&
                    tunnelFinishDelivery(path[kA], line, true, drainSettled, &drain),
@@ -299,12 +322,10 @@ static line_t *beginDeferred(unsigned index)
     drain.owner->fnFinishU = deferInput;
     wloopInvokeNormalCallback(getWorkerLoop(0), driveDeferred, line);
     drain.owner->fnFinishU = finishUp;
-    twfRequire(
-        drain.finishes == 1 && ! drain.settlements && lineIsAlive(line) && line->close_item && ! line->backlog_count &&
-            ! lineRunnableEventCount(line) && ! lineCanStartWork(line, drain.owner) &&
-            tunnelFinishIsDeferred(drain.owner, line) &&
-            ! tunnelDecide(drain.owner, line, true, kTunnelDecisionReady, false, &drain.timer, rejectDecision, NULL),
-        "deferral completed early, spun or revived independent admission");
+    twfRequire(drain.finishes == 1 && ! drain.settlements && lineIsAlive(line) && line->close_item &&
+                   ! line->backlog_count && ! lineRunnableEventCount(line) && ! lineCanStartWork(line, drain.owner) &&
+                   tunnelFinishIsDeferred(drain.owner, line) && ! tunnelRequestTurn(drain.owner, line, true, false),
+               "deferral completed early, spun or revived independent admission");
     return line;
 }
 
@@ -317,7 +338,7 @@ static void caseDeferredFinish(twf_worker_env_t *env)
     // The vanished consumer cannot reopen this input. Completion must
     // still deliver z and cancel the reverse grant without waiting for it.
     admission = (admission_trace_t) {0};
-    tunnelBlockDownstreamPayload(path[kC], line);
+    tunnelHoldDownstreamInput(path[kC], line);
     twfRequire(checkedInput(path[kD], line, false, payload(line, 'x')) == kTunnelPayloadQueued,
                "reverse reply did not park at the deferred receiver");
     twfRequire(tunnelRunDrain(&drain.wake, finishDrain, &drain) &&
@@ -374,10 +395,9 @@ static void checkCanceledDrain(line_t *line)
     twfRequire(! tunnelRunDrain(&drain.wake, rejectDecision, NULL) && ! drain.wake.line,
                "a saved drain token survived peer loss");
     tunnel_drain_t         fresh = {0};
-    tunnel_feedback_wait_t late  = {0};
     twfRequire(! tunnelRetainDrain(owner, line, &fresh) && ! tunnelRunDrain(&fresh, rejectDecision, NULL) &&
-                   ! tunnelDecide(owner, line, true, kTunnelDecisionReady, true, &late, rejectDecision, NULL) &&
-                   ! tunnelFeedbackPending(&late),
+                   ! tunnelRequestTurn(owner, line, true, true) &&
+                   ! tunnelNotifyPending(owner, line, true, kNotifyTurn),
                "a canceled drain accepted a new callback");
 }
 
@@ -386,8 +406,9 @@ static void caseDrainPeerLoss(twf_worker_env_t *env)
     clock_ms = __real_getHRTimeUs() / 1000U + 1;
     twfSetCase("a drain decision can deliver final output to a connected peer");
     line_t *line = beginDeferred(kC);
-    twfRequire(tunnelDecide(path[kC], line, true, kTunnelDecisionReady, true, &drain.timer, finishDrain, &drain) &&
-                   drain.wakes == 1 && drain.success && drain.settlements == 1 && ! drain.wake.line,
+    path[kC]->onProtocolProgress = progressDrain;
+    twfRequire(tunnelRequestTurn(path[kC], line, true, true) && drain.wakes == 1 && drain.success &&
+                   drain.settlements == 1 && ! drain.wake.line,
                "the open C-D edge lost its drain");
     twfRequireEqualText(events.seq, "BCzDE", "drain decision lost the final byte or repeated Finish");
     checkDeath(line);
@@ -397,20 +418,26 @@ static void caseDrainPeerLoss(twf_worker_env_t *env)
     markCleanup(path[kC], line);
     // Spend the worker's event allowance at E, leaving one eligible byte.
     // Ready decisions can now run before the close action that retires C.
-    tunnelBlockUpstreamPayload(path[kE], line);
+    tunnelHoldUpstreamInput(path[kE], line);
     for (unsigned i = 0; i <= kTunnelDispatchQuantum; ++i)
         tunnelNextUpstreamPayload(path[kD], line, payload(line, 'x'));
-    tunnelUnblockUpstreamPayload(path[kE], line);
+    tunnelReleaseUpstreamInput(path[kE], line);
     twfRequire(lineQueuedPayloadCount(line, true) == 1 && wloopDeferPending(&env->worker.dispatch.wake),
                "the last byte did not span a worker turn");
     events = (twf_trace_t) {0};
     wloopEnterOperation();
-    twfRequire(tunnelDecide(path[kC], line, true, kTunnelDecisionReady, true, &drain.timer, rejectDecision, NULL),
-               "the open C-D edge lost its drain decision");
+    tunnel_wake_t wake = {0};
+    twfRequire(tunnelDefer(path[kC], line, &wake, kTunnelWakeDrain, rejectDecision, NULL),
+               "the open C-D edge lost its deferred drain");
+    twfRequire(tunnelRequestTurn(path[kC], line, true, true), "the open C-D edge lost its drain decision");
     closeHere(path[kD], line);
     checkCanceledDrain(line);
+    twfRequire(! tunnelWakePending(&wake) &&
+                   ! tunnelDefer(path[kC], line, &wake, kTunnelWakeDrain, rejectDecision, NULL),
+               "peer loss kept or readmitted a deferred drain before cleanup");
     wloopLeaveOperation(env->loop);
-    twfRequire(! tunnelFeedbackPending(&drain.timer) && lineTunnelIsAttached(line, path[kC]) && ! events.len,
+    twfRequire(! tunnelNotifyPending(drain.owner, line, true, kNotifyTurn) && lineTunnelIsAttached(line, path[kC]) &&
+                   ! events.len,
                "the canceled decision waited for cleanup or the worker resumed early");
     discard wloopProcessEvents(env->loop, 0);
     twfRequireEqualText(events.seq, "kxE", "peer loss repeated cleanup or skipped the older delivery");
@@ -456,18 +483,18 @@ static void casePendingInitCompletion(twf_worker_env_t *env)
                            checkedInput(b, line, true, payload(line, 'x')) == kTunnelPayloadQueued &&
                            tunnelFinishDelivery(b, line, true, drainSettled, &drain),
                        "missing queued Init, checked payload or terminal observer");
-            // Before C.Init releases its charge there is no space upstream
-            // for a separate event to request completion toward C.
+            // x fills the rebound Payload budget. Init and Finish use the
+            // control allowance. Completion itself needs no new record.
             buffer_budget_t budget;
             bufferbudgetInit(&budget, (buffer_budget_cost_t) {SIZE_MAX, lineQueuedCost(line, true).charge});
             if (! up)
                 twfRequire(lineTryRebindBudget(b, line, true, &budget, SIZE_MAX), "exact-fit transfer failed");
+            b->onProtocolProgress = rejectProgress;
             tunnelCloseSide(b, line, up);
             tunnel_drain_t completion = {0};
-            twfRequire(
-                tunnelFinishIsDeferred(b, line) && tunnelRetainDrain(b, line, &drain.wake) &&
-                    tunnelDecide(b, line, true, kTunnelDecisionDelivery, true, &drain.timer, rejectDecision, NULL),
-                "one-sided close lost the drain");
+            twfRequire(tunnelFinishIsDeferred(b, line) && tunnelRetainDrain(b, line, &drain.wake) &&
+                           tunnelNotifyDelivery(b, line, true, true),
+                       "one-sided close lost the drain");
             const size_t ready = lineRunnableEventCount(line);
             if (callback)
                 twfRequire(tunnelRetainDrain(b, line, &completion) &&
@@ -478,17 +505,17 @@ static void casePendingInitCompletion(twf_worker_env_t *env)
 
             checkProtectedState(b, line);
             checkFresh(path[kC], line);
-            twfRequire(
-                ! tunnelFinishIsDeferred(b, line) && ! drain.settlements && ! admission.settlements &&
-                    lineRunnableEventCount(line) == ready && ! tunnelFeedbackPending(&drain.timer) &&
-                    ! tunnelRunDrain(&drain.wake, rejectDecision, NULL) && ! tunnelRetainDrain(b, line, &drain.wake) &&
-                    ! tunnelDecide(b, line, true, kTunnelDecisionReady, true, &drain.timer, rejectDecision, NULL),
-                "completion ran ahead of Init, polled or left drain admission open");
+            twfRequire(! tunnelFinishIsDeferred(b, line) && ! drain.settlements && ! admission.settlements &&
+                           lineRunnableEventCount(line) == ready &&
+                           ! tunnelNotifyPending(b, line, true, kNotifyDelivery) &&
+                           ! tunnelRunDrain(&drain.wake, rejectDecision, NULL) &&
+                           ! tunnelRetainDrain(b, line, &drain.wake) && ! tunnelRequestTurn(b, line, true, true),
+                       "completion ran ahead of Init, polled or left drain admission open");
             if (cancel)
                 tunnelFailLine(path[kA], line);
             discard wloopProcessEvents(env->loop, 0);
-            // A gets its Resume or pressure withdrawal first. The side B sealed first gets Finish first.
-            twfRequireEqualText(events.seq, cancel ? "" : up ? "rixCA" : "rixAC", "Init, x or Finish lost its order");
+            // A gets its last queued Est first. The side B sealed first gets Finish first.
+            twfRequireEqualText(events.seq, cancel ? "" : up ? "eixCA" : "eixAC", "Init, x or Finish lost its order");
             twfRequireEqualText(abort_order.seq, cancel ? "BA" : "", "Abort entered C or missed a participant");
             twfRequire(admission.commits == (unsigned) ! cancel && admission.delivered == ! cancel &&
                            admission.settlements == 1 && drain.settlements == 1 && drain.success == ! cancel &&
@@ -522,7 +549,7 @@ static void caseFinishObservation(twf_worker_env_t *env)
         admission = (admission_trace_t) {0};
         memoryZero(&drain, sizeof(drain));
         line_t *line = createBackloggedLine(env);
-        tunnelDownstreamEst(path[kB], line); // Keep B's Finish queued after the Resume is withdrawn.
+        tunnelDownstreamEst(path[kB], line); // Keep earlier work at B ahead of its Finish.
         if (source == kA)
             twfRequire(tunnelFinishDelivery(path[kA], line, true, drainSettled, &drain), "missing A-B observer");
         closeHere(path[kA], line);
@@ -553,7 +580,7 @@ static void caseFinishObservation(twf_worker_env_t *env)
     tunnelCloseSide(path[kB], line, false);
     tunnelCompleteFinish(path[kB], line);
     discard wloopProcessEvents(env->loop, 0);
-    twfRequireEqualText(events.seq, "riA", "declined Init did not close the selected path");
+    twfRequireEqualText(events.seq, "eiA", "declined Init did not close the selected path");
     twfRequire(! admission.commits && admission.settlements == 1 && ! admission.delivered && drain.settlements == 1 &&
                    ! drain.success,
                "independent close satisfied a canceled handoff");
@@ -588,7 +615,7 @@ static void caseFinishObservation(twf_worker_env_t *env)
         memoryZero(&drain, sizeof(drain));
         line = createLine(path[kA]);
         tunnelNextUpstreamInit(path[kA], line);
-        tunnelBlockUpstreamPayload(path[kC], line);
+        tunnelHoldUpstreamInput(path[kC], line);
         twfRequire(checkedInput(path[kB], line, true, payload(line, 'x')) == kTunnelPayloadQueued &&
                        tunnelFinishDelivery(path[kB], line, true, drainSettled, &drain),
                    "missing pending write or terminal observer");
@@ -599,7 +626,7 @@ static void caseFinishObservation(twf_worker_env_t *env)
         else
         {
             tunnelCloseSide(path[kC], line, false);
-            tunnelUnblockUpstreamPayload(path[kC], line);
+            tunnelReleaseUpstreamInput(path[kC], line);
         }
         twfRequire(tunnelFinishIsDeferred(path[kB], line) && drain.settlements == 1 && ! drain.success &&
                        admission.settlements == 1 && admission.delivered == ! retire,
@@ -620,8 +647,9 @@ static void caseFinishObservation(twf_worker_env_t *env)
                "C's canceled Finish waited for D or reported success");
 
     drain.owner = path[kD];
-    twfRequire(tunnelDecide(path[kD], line, true, kTunnelDecisionReady, true, &drain.timer, finishDrain, &drain) &&
-                   drain.wakes == 1 && drain.settlements == 1 && ! line->aborting,
+    path[kD]->onProtocolProgress = progressDrain;
+    twfRequire(tunnelRequestTurn(path[kD], line, true, true) && drain.wakes == 1 && drain.settlements == 1 &&
+                   ! line->aborting,
                "C's cancellation interrupted D's drain or settled the observer twice");
     twfRequireEqualText(events.seq, "BCzE", "D's final byte did not reach E before Finish");
     checkDeath(line);
@@ -640,7 +668,7 @@ static void releaseBeforeRetirement(void *ctx)
     line_t *line = ctx;
     twfRequire(line == outer_line && ! lineCanStartWork(line, path[kB]), "a retained wake admitted new work");
     checkProtectedState(path[kB], line);
-    tunnelUnblockUpstreamPayload(path[kB], line);
+    tunnelReleaseUpstreamInput(path[kB], line);
 }
 
 static void caseParkedTransition(twf_worker_env_t *env)
@@ -658,7 +686,7 @@ static void caseParkedTransition(twf_worker_env_t *env)
         tunnelNextUpstreamInit(path[kA], outer_line);
         tunnel_drain_t wake = {0};
         twfRequire(tunnelRetainDrain(path[kB], outer_line, &wake), "could not retain a gate wake");
-        tunnelBlockUpstreamPayload(path[kB], outer_line);
+        tunnelHoldUpstreamInput(path[kB], outer_line);
         tunnelNextUpstreamPayload(path[kA], outer_line, payload(outer_line, 'x'));
         if (mode == 3)
         {
@@ -734,7 +762,7 @@ static void submitLast(void *ctx)
 {
     line_t                         *line   = ctx;
     const tunnel_payload_delivery_t grant  = {.context = line, .commit = refuseRequired, .settle = settleRequired};
-    bool                            parked = tunnelInputBlocked(path[kD], line, true);
+    bool                            parked = tunnelInputHeld(path[kD], line, true);
     twfRequire(tunnelSubmitPayload(path[kC], line, true, payload(line, 'z'), NULL, &grant) ==
                    (parked ? kTunnelPayloadQueued : kTunnelPayloadRefused),
                "wrong result for the final required output");
@@ -775,7 +803,7 @@ static void caseFailedFinish(twf_worker_env_t *env)
         {
             line = beginDeferred(kC);
             if (mode == 2)
-                tunnelBlockUpstreamPayload(path[kD], line);
+                tunnelHoldUpstreamInput(path[kD], line);
             twfRequire(tunnelRunDrain(&drain.wake, submitLast, line), "missing final writer wake");
             if (mode == 2)
             {
@@ -783,7 +811,7 @@ static void caseFailedFinish(twf_worker_env_t *env)
                 twfRequire(! admission.commits && ! drain.settlements && line->backlog_count == 2 &&
                                ! lineRunnableEventCount(line),
                            "parked grant committed or Finish passed the required output");
-                tunnelUnblockUpstreamPayload(path[kD], line);
+                tunnelReleaseUpstreamInput(path[kD], line);
             }
         }
         twfRequireEqualText(events.seq, "BC", "a failed final output propagated a successful Finish");
@@ -807,32 +835,46 @@ static unsigned competing_closes;
 static void closeBoth(void *ctx)
 {
     line_t *line = ctx;
+    // Both Finish records will park at C. The slot stays active until
+    // older input runs, but it no longer has a peer for its drain.
+    tunnelHoldPressure(path[kD], line, true);
+    twfRequire(tunnelWriteDrain(path[kC], line, true) == kTunnelFlowWaiting &&
+                   tunnelRequestTurn(path[kC], line, true, true) &&
+                   tunnelNotifyOutputSealed(path[kC], line, false, false),
+               "could not arm a drain and an independent close watch");
     closeHere(path[kB], line);
     closeHere(path[kD], line);
+    twfRequire(lineCanStartWork(line, path[kC]) && ! tunnelRetryPending(path[kC], line, true) &&
+                   ! tunnelNotifyPending(path[kC], line, true, kNotifyTurn) &&
+                   tunnelNotifyPending(path[kC], line, false, kNotifyOutputSealed),
+               "second seal kept a drain or canceled an active protocol's independent watch");
     if (competing_closes)
     {
         // Check before releasing older input. The fully blocked case
         // leaves its unused token for cleanup to revoke.
         checkCanceledDrain(line);
-        tunnelUnblockUpstreamPayload(path[kC], line);
-        tunnelUnblockDownstreamPayload(path[kC], line);
+        tunnelReleaseUpstreamInput(path[kC], line);
+        tunnelReleaseDownstreamInput(path[kC], line);
     }
 }
 
-static void competingInput(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t competingInput(tunnel_t *t, line_t *line, input_t *incoming)
 {
+    sbuf_t    *buf  = inputTake(incoming);
     const char byte = consume(line, buf);
     twfRequire(t == path[kC] && (byte == 'x' || byte == 'y'), "undeliverable input reached a closed edge");
     if (byte == 'x')
-        tunnelBlockUpstreamPayload(t, line);
+        tunnelHoldUpstreamInput(t, line);
     else
-        tunnelBlockDownstreamPayload(t, line);
+        tunnelHoldDownstreamInput(t, line);
+    return kInputReady;
 }
 
 static void caseCompetingCloses(twf_worker_env_t *env)
 {
     twfSetCase("both neighbors close before a drain, during a deferred Finish or before a second block");
     clock_ms             = __real_getHRTimeUs() / 1000U + 1;
+    path[kC]->onProtocolProgress = path[kC]->onRetryUpstream = rejectProgress;
     path[kC]->fnPayloadU = path[kC]->fnPayloadD = competingInput;
     path[kC]->fnFinishU                         = deferInput;
     for (competing_closes = 0; competing_closes < 3; ++competing_closes)
@@ -848,8 +890,8 @@ static void caseCompetingCloses(twf_worker_env_t *env)
         twfRequire(tunnelRetainDrain(path[kC], line, &drain.wake) &&
                        tunnelFinishDelivery(path[kB], line, true, drainSettled, &drain),
                    "failed to arm a competing close");
-        tunnelBlockUpstreamPayload(path[kC], line);
-        tunnelBlockDownstreamPayload(path[kC], line);
+        tunnelHoldUpstreamInput(path[kC], line);
+        tunnelHoldDownstreamInput(path[kC], line);
         tunnelNextUpstreamPayload(path[kB], line, payload(line, 'x'));
         tunnelPrevDownstreamPayload(path[kD], line, payload(line, 'y'));
         if (competing_closes == 2)
@@ -908,7 +950,7 @@ static void refuseUpload(size_t size, const tunnel_budget_observer_t *owner)
         twfRequire(lineTryRebindBudget(path[kA], line, true, budget, SIZE_MAX), "an empty line refused its owner");
         lineObserveBudget(path[kA], line, true, owner);
     }
-    tunnelBlockUpstreamPayload(path[kC], line);
+    tunnelHoldUpstreamInput(path[kC], line);
     twfRequire(tunnelSubmitPayload(path[kB], line, true, queuedAllocation(size, 1), NULL, NULL) ==
                    kTunnelPayloadRefused,
                "an oversized upload was admitted");
@@ -920,9 +962,9 @@ static void caseDropReport(twf_worker_env_t *env)
     twfSetCase("WW reports a connection that it drops itself, a flood in one line");
     startDropCapture(env);
     refuseUpload(kLineQueueLimit + 1U, NULL);
-    twfRequire(drop_lines == 1 && strstr(drop_log, "waiting input limit reached (node=<internal>") &&
-                   strstr(drop_log, "direction=upstream, incoming_charge_bytes=8") &&
-                   strstr(drop_log, "queued_charge_bytes=0, ") && strstr(drop_log, "dropped=1, "),
+    twfRequire(drop_lines == 1 && strstr(drop_log, "input limit reached (node=<internal>") &&
+                   strstr(drop_log, "direction=upstream, new_bytes=8") && strstr(drop_log, "held_bytes=0, ") &&
+                   strstr(drop_log, "dropped=1, "),
                "the refused input was silent or lost its reason");
     refuseUpload(kLineQueueLimit + 1U, NULL);
     twfRequire(drop_lines == 1, "a flood repeated the report");

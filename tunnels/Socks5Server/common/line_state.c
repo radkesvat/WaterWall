@@ -14,15 +14,10 @@ void socks5serverLinestateInitialize(socks5server_lstate_t *ls, tunnel_t *t, lin
         .phase = kind == kSocks5ServerLineKindControlTcp ? kSocks5ServerPhaseWaitMethod : kSocks5ServerPhaseIdle,
         .kind  = kind,
     };
-    if (kind == kSocks5ServerLineKindControlTcp)
-        ls->in_stream = bufferstreamCreate(lineGetBufferPool(l), 0);
-    else
-        bufferstreamInitEmpty(&ls->in_stream, lineGetBufferPool(l), 0);
 }
 
 void socks5serverLinestateDestroy(socks5server_lstate_t *ls)
 {
-    bufferstreamDestroy(&ls->in_stream);
     socks5server_remote_map_t_drop(&ls->udp_remote_lines);
     memoryFree(ls->remote_key);
     lineZeroState(ls, sizeof(*ls));

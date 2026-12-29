@@ -2,6 +2,7 @@
 
 #include "ReverseClient/reverseclient_activation.h"
 #include "ReverseClient/reverseclient_handshake.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef struct reverseclient_pair_s reverseclient_pair_t;
@@ -37,18 +38,16 @@ typedef enum reverseclient_pair_phase_e
 
 typedef struct reverseclient_activation_s
 {
+    /* Once assigned, pending output belongs to the destination and can
+     * outlive the transport. WW holds only the partial activation header. */
     sbuf_t                     *initial_payload;
+    buffer_budget_reservation_t initial_reservation;
     buffer_queue_t              pending;
     buffer_budget_t             budget;
-    buffer_budget_reservation_t initial_reservation;
     uint32_t                    remaining;
     uint32_t                    reentry_bytes;
     uint32_t                    reentry_deliveries;
-    uint8_t                     header[kReverseActivationHeaderSize];
-    uint8_t                     header_length;
     bool                        dispatching;
-    bool                        source_held;
-    bool                        destination_paused;
 } reverseclient_activation_t;
 
 struct reverseclient_pair_s
@@ -56,8 +55,7 @@ struct reverseclient_pair_s
     reverseclient_pair_t  *next;
     reverseclient_pair_t  *prev;
     local_idle_item_t     *idle_handle;
-    wloop_deferred_t       wake;
-    tunnel_feedback_wait_t delivery;
+    tunnel_wake_t          wake;
     close_drain_t          drain;
     unsigned               refs;
     bool                   closing;
@@ -68,9 +66,6 @@ struct reverseclient_pair_s
     reverseclient_activation_t      activation;
     reverseclient_pair_phase_e      phase;
     bool                            handshake_submitted : 1;
-    bool                            destination_init_sent : 1;
-    bool                            pending_destination_pause : 1;
-    bool                            destination_read_paused : 1;
 };
 
 // Until activation, this pair submits exactly one upstream payload to
@@ -110,10 +105,9 @@ enum
     kReverseClientActivationDeliveries   = 1024
 };
 
-void                   reverseclientTunnelOnPrepair(tunnel_t *t);
+void                   reverseclientTunnelOnPrepare(tunnel_t *t);
 WW_EXPORT void         reverseclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *reverseclientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t reverseclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void reverseclientTunnelOnStart(tunnel_t *t);
 void reverseclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
@@ -125,11 +119,10 @@ void reverseclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 
 void reverseclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void reverseclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void reverseclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void reverseclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void reverseclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
+input_result_t reverseclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void reverseclientLinestateInitialize(reverseclient_lstate_t *ls, reverseclient_pair_t *pair);
+void reverseclientProgress(tunnel_t *t, line_t *line);
 void reverseclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void reverseclientLinestateDestroy(reverseclient_lstate_t *ls);
 
@@ -137,8 +130,8 @@ void   reverseclientQueueInitialRefill(tunnel_t *t, wid_t wid);
 void   reverseclientRefill(tunnel_t *t, wid_t wid);
 void   reverseclientOpenPair(tunnel_t *t, wid_t wid);
 void   reverseclientScheduleWake(reverseclient_pair_t *pair);
-void   reverseclientTrySendHandshake(reverseclient_pair_t *pair);
-void   reverseclientReceiveActivation(reverseclient_pair_t *pair, sbuf_t *buf);
+void   reverseclientWriteHandshake(tunnel_t *t, line_t *transport);
+void   reverseclientReceiveActivation(reverseclient_pair_t *pair, input_t *input);
 void   reverseclientMarkActive(reverseclient_pair_t *pair);
 void   reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_origin_e origin);
 size_t reverseclientOwnedPairCount(tunnel_t *t, wid_t wid);

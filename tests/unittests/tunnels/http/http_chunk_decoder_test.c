@@ -1,55 +1,54 @@
 /*
  * Covers incremental HTTP/1 chunk bodies, split framing, bounded metadata,
  * length-aware size validation, terminal errors and state publication.
- * Pure component coverage; node lifetime/input admission has separate fixtures.
+ * A managed TCP line provides the borrowed stream for each decoder step.
  * CTest: waterwall.http_chunk_decoder_unit
  */
 #include "HttpCommon/chunk_decoder.h"
-#include "test_assert.h"
+#include "http_input_fixture.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
 typedef struct chunk_fixture_s
 {
-    master_pool_t       *large;
-    master_pool_t       *medium;
-    master_pool_t       *small;
-    buffer_pool_t       *pool;
-    buffer_stream_t      stream;
+    http_test_wire_t     wire;
     http_chunk_decoder_t decoder;
 } chunk_fixture_t;
 
+typedef struct chunk_step_s
+{
+    http_chunk_decoder_t *decoder;
+    sbuf_t              **body;
+    http_chunk_result_t   result;
+} chunk_step_t;
+
 static void chunkSetup(chunk_fixture_t *fixture)
 {
-    *fixture        = (chunk_fixture_t) {0};
-    fixture->large  = masterpoolCreateWithCapacity(16);
-    fixture->medium = masterpoolCreateWithCapacity(16);
-    fixture->small  = masterpoolCreateWithCapacity(16);
-    fixture->pool =
-        bufferpoolCreate(fixture->large, fixture->medium, fixture->small, 16, 32768, 8192, 1024, 32768, 32768);
-    require(fixture->pool != NULL, "fixture buffer pool was rejected");
-    bufferstreamInitEmpty(&fixture->stream, fixture->pool, 0);
+    *fixture = (chunk_fixture_t) {.wire = httpTestOpen()};
 }
 
 static void chunkTeardown(chunk_fixture_t *fixture)
 {
-    bufferstreamDestroy(&fixture->stream);
-    bufferpoolDestroy(fixture->pool);
-    masterpoolMakeEmpty(fixture->large);
-    masterpoolMakeEmpty(fixture->medium);
-    masterpoolMakeEmpty(fixture->small);
-    masterpoolDestroy(fixture->large);
-    masterpoolDestroy(fixture->medium);
-    masterpoolDestroy(fixture->small);
+    httpTestClose(&fixture->wire);
 }
 
 static void chunkPush(chunk_fixture_t *fixture, const void *bytes, size_t length)
 {
     require(length > 0 && length <= UINT32_MAX, "invalid fixture delivery length");
-    sbuf_t *input = bufferpoolGetBestFit(fixture->pool, (uint32_t) length, 0);
-    memoryCopy(sbufGetMutablePtr(input), bytes, length);
-    sbufSetLength(input, (uint32_t) length);
-    bufferstreamPush(&fixture->stream, input);
+    httpTestBytes(&fixture->wire, bytes, length);
+}
+
+static void decodeChunk(stream_input_t *stream, void *argument)
+{
+    chunk_step_t *step = argument;
+    step->result       = httpChunkDecoderStep(step->decoder, stream, step->body);
+}
+
+static http_chunk_result_t chunkStep(chunk_fixture_t *fixture, sbuf_t **body)
+{
+    chunk_step_t step = {.decoder = &fixture->decoder, .body = body};
+    httpTestRun(&fixture->wire, decodeChunk, &step);
+    return step.result;
 }
 
 static http_chunk_result_t chunkCollect(chunk_fixture_t *fixture, char *output, size_t capacity, size_t *used)
@@ -57,7 +56,7 @@ static http_chunk_result_t chunkCollect(chunk_fixture_t *fixture, char *output, 
     while (true)
     {
         sbuf_t                   *body   = NULL;
-        const http_chunk_result_t result = httpChunkDecoderStep(&fixture->decoder, &fixture->stream, &body);
+        const http_chunk_result_t result = chunkStep(fixture, &body);
         if (result != kHttpChunkData)
         {
             require(body == NULL, "non-data result transferred a body buffer");
@@ -70,7 +69,7 @@ static http_chunk_result_t chunkCollect(chunk_fixture_t *fixture, char *output, 
         *used += length;
         require(fixture->decoder.phase == kHttpChunkBody || fixture->decoder.phase == kHttpChunkTail,
                 "body result did not publish its next parser phase");
-        bufferpoolReuseBuffer(fixture->pool, body);
+        bufferpoolReuseBuffer(fixture->wire.pool, body);
     }
 }
 
@@ -88,15 +87,15 @@ static void caseEverySplit(void)
         chunkPush(&fixture, wire, split);
         require(chunkCollect(&fixture, output, sizeof(output), &used) == kHttpChunkNeedMore,
                 "partial message was completed or rejected");
-        require(bufferstreamGetLength(&fixture.stream) == 0, "partial framing retained peer bytes");
+        require(httpTestLength(&fixture.wire) == 0, "partial framing retained peer bytes");
         chunkPush(&fixture, wire + split, sizeof(wire) - 1 - split);
         require(chunkCollect(&fixture, output, sizeof(output), &used) == kHttpChunkDone,
                 "split message did not complete");
         require(used == 5 && memcmp(output, "abcde", 5) == 0, "split changed decoded body bytes");
-        require(bufferstreamGetLength(&fixture.stream) == 4, "decoder consumed bytes after the message");
-        uint8_t following[4];
-        bufferstreamCopyBytesAt(&fixture.stream, 0, following, sizeof(following));
-        require(memcmp(following, "NEXT", 4) == 0, "decoder changed bytes after the message");
+        require(httpTestLength(&fixture.wire) == 4, "decoder consumed bytes after the message");
+        sbuf_t *following = httpTestTake(&fixture.wire, 4);
+        require(memcmp(sbufGetRawPtr(following), "NEXT", 4) == 0, "decoder changed bytes after the message");
+        bufferpoolReuseBuffer(fixture.wire.pool, following);
         chunkTeardown(&fixture);
     }
 }
@@ -115,7 +114,7 @@ static void caseByteAtATime(void)
         const http_chunk_result_t result = chunkCollect(&fixture, output, sizeof(output), &used);
         require(result == (i == sizeof(wire) - 2 ? kHttpChunkDone : kHttpChunkNeedMore),
                 "one-byte delivery changed decoder completion");
-        require(bufferstreamGetLength(&fixture.stream) == 0, "one-byte framing stayed buffered");
+        require(httpTestLength(&fixture.wire) == 0, "one-byte framing stayed buffered");
     }
     require(used == 4 && memcmp(output, "body", 4) == 0, "one-byte delivery changed the body");
     chunkTeardown(&fixture);
@@ -123,14 +122,13 @@ static void caseByteAtATime(void)
 
 static void caseHugeDeclaration(bool coalesced)
 {
-    testCaseSet(coalesced ? "1 GiB chunk drains a coalesced 4 MiB body delivery"
+    testCaseSet(coalesced ? "1 GiB chunk drains a coalesced 4 MiB body"
                           : "1 GiB chunk drains each progressive body delivery");
     chunk_fixture_t fixture;
     chunkSetup(&fixture);
     chunkPush(&fixture, "40000000\r\n", 10);
     sbuf_t *body = NULL;
-    require(httpChunkDecoderStep(&fixture.decoder, &fixture.stream, &body) == kHttpChunkNeedMore,
-            "huge declaration was rejected before body bytes");
+    require(chunkStep(&fixture, &body) == kHttpChunkNeedMore, "huge declaration was rejected before body bytes");
     require(fixture.decoder.remaining == UINT64_C(1073741824), "huge declaration lost its length");
 
     const uint32_t total    = 4 * 1024 * 1024;
@@ -143,7 +141,7 @@ static void caseHugeDeclaration(bool coalesced)
             bytes[i] = (uint8_t) ((offset + i) % 251);
         chunkPush(&fixture, bytes, delivery);
         http_chunk_result_t result;
-        while ((result = httpChunkDecoderStep(&fixture.decoder, &fixture.stream, &body)) == kHttpChunkData)
+        while ((result = chunkStep(&fixture, &body)) == kHttpChunkData)
         {
             const uint32_t length = sbufGetLength(body);
             require(length > 0 && length <= kHttpChunkMaxOutputBytes, "large body output exceeded 16 KiB");
@@ -153,11 +151,12 @@ static void caseHugeDeclaration(bool coalesced)
             decoded += length;
             require(fixture.decoder.remaining == UINT64_C(1073741824) - decoded,
                     "remaining body length was stale at output");
-            bufferpoolReuseBuffer(fixture.pool, body);
+            bufferpoolReuseBuffer(fixture.wire.pool, body);
         }
         require(result == kHttpChunkNeedMore && body == NULL, "incomplete large body did not await input");
         require(decoded == offset + delivery, "large chunk body was held for the full declaration");
-        require(bufferstreamGetCharge(&fixture.stream) == 0 && bufferstreamGetEntryCount(&fixture.stream) == 0,
+        require(lineInputCost(fixture.wire.line, true).charge == 0 &&
+                    ! tunnelInputHasItem(http_test.reader, fixture.wire.line, true),
                 "drained large body retained allocation charge");
     }
     memoryFree(bytes);
@@ -170,11 +169,9 @@ static void caseInvalidSize(const void *bytes, size_t length)
     chunkSetup(&fixture);
     chunkPush(&fixture, bytes, length);
     sbuf_t *body = NULL;
-    require(httpChunkDecoderStep(&fixture.decoder, &fixture.stream, &body) == kHttpChunkError,
-            "invalid chunk size was accepted");
+    require(chunkStep(&fixture, &body) == kHttpChunkError, "invalid chunk size was accepted");
     require(body == NULL, "invalid size emitted body bytes");
-    require(httpChunkDecoderStep(&fixture.decoder, &fixture.stream, &body) == kHttpChunkError,
-            "decoder error was not terminal");
+    require(chunkStep(&fixture, &body) == kHttpChunkError, "decoder error was not terminal");
     chunkTeardown(&fixture);
 }
 
@@ -204,8 +201,7 @@ static void caseSizeValidation(void)
     chunkSetup(&fixture);
     chunkPush(&fixture, "7FFFFFFFFFFFFFFF\r\n", 18);
     sbuf_t *body = NULL;
-    require(httpChunkDecoderStep(&fixture.decoder, &fixture.stream, &body) == kHttpChunkNeedMore &&
-                fixture.decoder.remaining == INT64_MAX,
+    require(chunkStep(&fixture, &body) == kHttpChunkNeedMore && fixture.decoder.remaining == INT64_MAX,
             "maximum supported chunk size was rejected");
     chunkTeardown(&fixture);
 }
@@ -223,8 +219,8 @@ static void caseSizeLineLimit(void)
     chunkSetup(&fixture);
     chunkPush(&fixture, line, kHttpChunkMaxSizeLineBytes);
     sbuf_t *body = NULL;
-    require(httpChunkDecoderStep(&fixture.decoder, &fixture.stream, &body) == kHttpChunkNeedMore &&
-                fixture.decoder.phase == kHttpChunkBody && fixture.decoder.remaining == 1,
+    require(chunkStep(&fixture, &body) == kHttpChunkNeedMore && fixture.decoder.phase == kHttpChunkBody &&
+                fixture.decoder.remaining == 1,
             "exact-limit size line was rejected");
     chunkTeardown(&fixture);
 
@@ -257,8 +253,7 @@ static void caseTrailerLimit(bool many_lines, bool overflow)
     memoryCopy(trailer + length - 4, "\r\n\r\n", 4);
     chunkPush(&fixture, trailer, length);
     sbuf_t *body = NULL;
-    require(httpChunkDecoderStep(&fixture.decoder, &fixture.stream, &body) ==
-                (overflow ? kHttpChunkError : kHttpChunkDone),
+    require(chunkStep(&fixture, &body) == (overflow ? kHttpChunkError : kHttpChunkDone),
             "trailer aggregate limit accepted overflow or rejected its boundary");
     require(body == NULL, "trailers emitted body output");
     chunkTeardown(&fixture);
@@ -269,8 +264,7 @@ static void caseTrailerLimit(bool many_lines, bool overflow)
         chunkPush(&fixture, "0\r\n", 3);
         memorySet(trailer, 't', sizeof(trailer));
         chunkPush(&fixture, trailer, kHttpChunkMaxTrailerBytes);
-        require(httpChunkDecoderStep(&fixture.decoder, &fixture.stream, &body) == kHttpChunkError,
-                "CRLF-less trailers stayed open at their limit");
+        require(chunkStep(&fixture, &body) == kHttpChunkError, "CRLF-less trailers stayed open at their limit");
         chunkTeardown(&fixture);
     }
 }
@@ -282,24 +276,22 @@ static void caseTailAfterDelivery(void)
     chunkSetup(&fixture);
     chunkPush(&fixture, "3\r\nabc", 6);
     sbuf_t *body = NULL;
-    require(httpChunkDecoderStep(&fixture.decoder, &fixture.stream, &body) == kHttpChunkData,
-            "body waited for the terminator");
+    require(chunkStep(&fixture, &body) == kHttpChunkData, "body waited for the terminator");
     require(fixture.decoder.phase == kHttpChunkTail && fixture.decoder.remaining == 0,
             "last body slice left stale parser state");
     require(sbufGetLength(body) == 3 && memcmp(sbufGetRawPtr(body), "abc", 3) == 0,
             "body output changed before the terminator");
-    bufferpoolReuseBuffer(fixture.pool, body);
+    bufferpoolReuseBuffer(fixture.wire.pool, body);
     chunkPush(&fixture, "\r", 1);
-    require(httpChunkDecoderStep(&fixture.decoder, &fixture.stream, &body) == kHttpChunkNeedMore,
-            "partial tail was rejected");
+    require(chunkStep(&fixture, &body) == kHttpChunkNeedMore, "partial tail was rejected");
     chunkPush(&fixture, "x", 1);
-    require(httpChunkDecoderStep(&fixture.decoder, &fixture.stream, &body) == kHttpChunkError && body == NULL,
-            "malformed later terminator was accepted");
+    require(chunkStep(&fixture, &body) == kHttpChunkError && body == NULL, "malformed later terminator was accepted");
     chunkTeardown(&fixture);
 }
 
 int main(void)
 {
+    httpTestSetup();
     caseEverySplit();
     caseByteAtATime();
     caseHugeDeclaration(false);
@@ -310,5 +302,6 @@ int main(void)
         for (unsigned overflow = 0; overflow < 2; ++overflow)
             caseTrailerLimit(layout != 0, overflow != 0);
     caseTailAfterDelivery();
+    httpTestTeardown();
     return 0;
 }

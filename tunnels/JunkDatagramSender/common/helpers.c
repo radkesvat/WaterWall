@@ -1,5 +1,5 @@
-#include "routed_payload.h"
 #include "structure.h"
+#include "tunnel_startup.h"
 
 #include "loggers/network_logger.h"
 
@@ -11,14 +11,7 @@ bool junkdatagramsenderSelectTransport(tunnel_t *t, line_t *l)
         return true;
     }
 
-    address_context_t *destination = lineGetDestinationAddressContext(l);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportUdp) == 0)
-    {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportUdp);
-        return false;
-    }
-    addresscontextSetTransportOffer(destination, kAddressContextTransportUdp);
-    return true;
+    return tunnelSelectAndPublishTransport(t, l, kAddressContextTransportUdp) != 0;
 }
 
 void junkdatagramsenderLinestateInitialize(junkdatagramsender_lstate_t *ls, const junkdatagramsender_tstate_t *ts)
@@ -147,7 +140,7 @@ static bool junkdatagramsenderSendOne(tunnel_t *t, line_t *l, junkdatagramsender
         /* Synthetic junk traffic is intentionally lossy on refusal or later
          * cancellation. The task checks local publication permission, which
          * also closes when normal-line teardown zeroes this node's state. */
-        const line_task_submit_result_e result = lineScheduleRoutedTaskWithBuf(
+        const line_task_submit_result_e result = lineScheduleDelayedTaskWithBuf(
             l, junkdatagramsenderDelayedPayloadFn(direction), delay_ms, t, scheduled, NULL);
         discard result;
     }

@@ -1,6 +1,5 @@
 add_library(BlackHole STATIC
                     instance/create.c
-                    instance/api.c
                     instance/node.c
                     upstream/init.c
                     upstream/est.c

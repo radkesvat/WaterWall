@@ -29,7 +29,8 @@ bool usercontrollerResolvePayloadMode(tunnel_t *t, line_t *l, usercontroller_pay
             return true;
         allowed = *mode == kUserControllerPayloadStream ? kAddressContextTransportTcp : kAddressContextTransportUdp;
     }
-    const uint8_t transport = addresscontextSelectTransport(dest, allowed);
+    const uint8_t transport =
+        l->is_packet_line ? addresscontextSelectTransport(dest, allowed) : lineSelectInputTransport(t, l, allowed);
     if (transport == 0)
     {
         tunnelLogTransportRefusal(t, dest, allowed);

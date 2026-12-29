@@ -133,16 +133,20 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
     const bool                    active     = pair->phase == kReverseClientPairActive;
     reverseclient_activation_t   *activation = &pair->activation;
 
-    tunnelCancelFeedback(&pair->delivery);
-    if (origin == kReverseClientCloseTransport && ! transport->aborting && ! worker->stopping &&
-        pair->destination_init_sent && lineCanStartWork(destination, t) &&
+    if (transport && ! pair->handshake_submitted)
+        tunnelCancelUpstreamRetry(t, transport);
+    if (transport)
+        tunnelCancelNotify(t, transport, true, kNotifyPressure);
+    tunnelCancelNotify(t, destination, true, kNotifyPressure | kNotifyDelivery | kNotifyWritable);
+    if (origin == kReverseClientCloseTransport && ! transport->aborting && ! worker->stopping && active &&
+        lineCanStartWork(destination, t) &&
         (activation->initial_payload != NULL || bufferqueueGetEntryCount(&activation->pending) != 0 ||
          (activation->dispatching && tunnelPayloadPending(destination, true))))
     {
-        // The destination may still be waiting for Init. Its original
-        // reservation and FIFO survive an orderly EOF on the transport.
-        pair->transport_line            = NULL;
-        pair->pending_destination_pause = false;
+        // The destination may still be waiting for Init. Its output
+        // survives an orderly EOF on the transport.
+        pair->transport_line = NULL;
+        tunnelReleaseDownstreamInput(t, destination);
         closeDrainBeginAt(
             &pair->drain, NULL, activationExpired, tunnelFinishTimeMS(t, transport) + kCloseDrainTimeoutMs);
         if (! closeDrainArm(&pair->drain, getCurrentWorkerLoop()))
@@ -163,12 +167,13 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
         atomicDecU32Relaxed(&ts->active_pairs);
     else
     {
+        // A queued activation fragment can keep Finish parked after transport withdrawal.
         const bool healthy_expiry = origin == kReverseClientCloseExpired && pair->phase == kReverseClientPairUnused &&
-                                    pair->handshake_submitted && ! queued_handshake && activation->header_length == 0;
+                                    pair->handshake_submitted && ! queued_handshake && activation->remaining == 0 &&
+                                    ! tunnelInputHasItem(t, transport, false) && tunnelCanSend(t, transport, true);
         reverseclientRemoveSpare(worker, pair, healthy_expiry);
     }
-    if (wloopDeferPending(&pair->wake))
-        discard wloopDeferCancel(getWorkerLoop(wid), &pair->wake);
+    tunnelWakeCancel(&pair->wake);
     closeDrainEnd(&pair->drain);
     if (activation->initial_payload)
     {
@@ -217,35 +222,30 @@ static void reverseclientExpireSpare(local_idle_item_t *item)
     reverseclientClosePair(pair, kReverseClientCloseExpired);
 }
 
-static void retryHandshake(void *userdata)
+void reverseclientWriteHandshake(tunnel_t *t, line_t *transport)
 {
-    reverseclientTrySendHandshake(userdata);
-}
-
-void reverseclientTrySendHandshake(reverseclient_pair_t *pair)
-{
-    tunnel_t *t         = pair->t;
-    line_t   *transport = pair->transport_line;
-    if (pair->handshake_submitted || pair->pending_destination_pause || tunnelFeedbackPending(&pair->delivery) ||
-        ! tunnelCanSend(t, transport, true))
+    // WW owns the only retry. A withdrawn spare is settled by its close or deadline.
+    if (tunnelWriteUpstream(t, transport) != kTunnelFlowProceed)
         return;
 
-    if (tunnelPressurePending(t, transport, true) || tunnelNeighborPayloadBlocked(t, transport, true))
-    {
-        const bool waiting =
-            tunnelDecide(t, transport, true, kTunnelDecisionWritable, false, &pair->delivery, retryHandshake, pair);
-        discard waiting; // Pair retirement and worker Stop own cancellation.
-        return;
-    }
+    reverseclient_pair_t *pair = ((reverseclient_lstate_t *) lineGetState(transport, t))->pair;
+    assert(pair->transport_line == transport && ! pair->handshake_submitted);
     reverseclient_tstate_t *ts   = tunnelGetState(t);
     buffer_pool_t          *pool = lineGetBufferPool(transport);
     sbuf_t *buf = bufferpoolGetBestFit(pool, ts->handshake_length, bufferpoolGetLargeBufferPadding(pool));
     memoryCopy(sbufGetMutablePtr(buf), ts->handshake_bytes, ts->handshake_length);
     sbufSetLength(buf, ts->handshake_length);
-    // Activation and repeated Resume must see that this handoff has been submitted.
+    // Publish the handshake before activation can arrive.
     pair->handshake_submitted = true;
     if (tunnelSubmitPayload(t, transport, true, buf, NULL, NULL) == kTunnelPayloadRefused)
         tunnelFailLine(t, transport);
+}
+
+static void openTransport(void *userdata)
+{
+    reverseclient_pair_t *pair = userdata;
+    tunnelNextUpstreamInit(pair->t, pair->transport_line);
+    reverseclientWriteHandshake(pair->t, pair->transport_line);
 }
 
 void reverseclientOpenPair(tunnel_t *t, wid_t wid)
@@ -300,8 +300,7 @@ void reverseclientOpenPair(tunnel_t *t, wid_t wid)
     reverseclientLinestateInitialize(lineGetState(destination, t), pair);
     reverseclientRegisterPair(state, pair);
 
-    // A worker message or retry timer owns this root. Reverse callbacks
-    // wait for its return, and immediate withdrawal closes the send edge.
-    tunnelNextUpstreamInit(t, transport);
-    reverseclientTrySendHandshake(pair);
+    // The message or retry timer publishes the pair before its first turn.
+    if (! tunnelRunRoot(t, transport, openTransport, pair))
+        tunnelFailLine(t, transport);
 }

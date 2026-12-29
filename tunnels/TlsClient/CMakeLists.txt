@@ -59,8 +59,6 @@ add_library(TlsClient STATIC
     upstream/fin.c
     upstream/payload.c
     downstream/payload.c
-    downstream/pause.c
-    downstream/resume.c
 )
 
 # Keep the public API entry point in its own archive object. Some unit tests

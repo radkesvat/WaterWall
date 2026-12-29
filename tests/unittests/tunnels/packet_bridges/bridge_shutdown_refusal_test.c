@@ -14,6 +14,7 @@
 #else
 #include "PacketsToConnection/structure.h"
 #endif
+#include "bridge_task.h"
 #include "engine_runtime.h"
 #include "fixtures/managed_lines.h"
 #include "lwip/priv/tcp_priv.h"
@@ -160,14 +161,18 @@ void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context
         ctp_lstate_t *ls    = lineGetState(normal_line, bridge);
         require(state->terminal_lines[wid] == NULL && ctp_flow_map_t_size(&state->flows) == 0,
                 "CTP owner drain retained terminal or flow registration");
-        if (refuse_submission && ! udp_init_scenario)
-            require(! lineIsAlive(normal_line), "refusal discarded required bytes without aborting the stream");
+        if (! udp_init_scenario)
+        {
+            // Worker drain cancels WW-retained TCP input before node
+            // cleanup, even if the final control submission succeeded.
+            require(! lineIsAlive(normal_line) && normal_line->aborting && lineInputCost(normal_line, true).charge == 0,
+                    "worker drain left required TCP input or reported an ordinary Finish");
+        }
         else
         {
             require(lineIsAlive(normal_line) && ls->tunnel == bridge && ls->tcp_pcb == NULL,
                     "CTP owner drain did not preserve source-owned normal line state");
-            require(bufferqueueGetLength(&ls->pending_queue) == (udp_init_scenario ? 0 : 19),
-                    "CTP released source-owned pending lifetime early");
+            require(! tunnelInputHasItem(bridge, normal_line, true), "UDP Init unexpectedly retained input");
             tunnelFailLine(source, normal_line);
         }
         require(neighbor_finishes == 0, "CTP reflected a Finish during source settlement");
@@ -224,13 +229,13 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
         ctp_lstate_t *ls    = lineGetState(normal_line, bridge);
         ctp_tstate_t *state = tunnelGetState(bridge);
         require(ls->tunnel == bridge && ls->kind == kCtpLineKindUdp && ! ls->terminal_pending &&
-                    ls->connect_timer == NULL && (ls->udp_pcb != NULL) == ! refuse_submission &&
+                    ! tunnelWakePending(&ls->connect_timer) && (ls->udp_pcb != NULL) == ! refuse_submission &&
                     ls->flow_registered == ! refuse_submission,
                 "UDP admission did not retain or settle its PCB and registration");
         require(state->active_lines[kOwner] == ls && state->terminal_lines[kOwner] == NULL &&
                     ctp_flow_map_t_size(&state->flows) == (refuse_submission ? 0U : 1U),
                 "UDP admission lost its borrowed inventory or retained an unexpected flow");
-        require(! tunnelIsEnabledForLine(state->domain_resolver_tunnel, normal_line),
+        require(! tunnelIsEnabledForLine(state->domain_resolver.instance, normal_line),
                 "DomainResolver did not settle its preparation state after UDP Init");
         require(wwLwipEngineEnter(engine, &previous), "UDP owner engine reentry failed");
         require(pcbUsed() == pcb_baseline + (refuse_submission ? 0U : 1U),
@@ -249,6 +254,7 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
 #if TEST_CONNECTION_TO_PACKETS
     normal_line = lineCreateForTunnel(source, kOwner);
     wwLwipEngineLeave(engine, previous);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(normal_line), IP_PROTO_TCP);
     tunnelNextUpstreamInit(source, normal_line);
     require(wwLwipEngineEnter(engine, &previous), "owner engine unavailable after carrier Init");
 #else
@@ -264,11 +270,13 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
     ls->tcp_pcb  = pcb;
     ls->flow_key = (ctp_flow_key_t) {.local_port = 40001, .remote_port = 80, .protocol = IP_PROTO_TCP};
     require(ctpFlowRegister(bridge, ls, pcb, IP_PROTO_TCP), "CTP flow registration failed");
-    require(bufferqueueTryPushBack(&ls->pending_queue, &retained_buffer), "CTP retained-buffer setup failed");
+    wwLwipEngineLeave(engine, previous);
+    tunnelNextUpstreamPayload(source, normal_line, retained_buffer);
+    require(tunnelInputBytes(bridge, normal_line, true) == 19, "CTP retained-buffer setup failed");
+    require(wwLwipEngineEnter(engine, &previous), "owner engine unavailable after carrier Payload");
     tcp_arg(pcb, ls);
     tcp_recv(pcb, ctpTcpRecvCallback);
     tcp_sent(pcb, ctpTcpSentCallback);
-    tcp_poll(pcb, ctpTcpPollCallback, kCtpWritePollInterval);
     tcp_err(pcb, ctpTcpErrorCallback);
     pcb->connected     = ctpTcpConnectedCallback;
     const err_t result = pcb->connected(pcb->callback_arg, pcb, ERR_OK);
@@ -283,18 +291,18 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
 #else
     ptc_lstate_t *ls = lineGetState(normal_line, bridge);
     ptcLinestateInitialize(ls, bridge, normal_line, kPtcLineKindTcp, pcb);
+    pcb->snd_buf = 0;
     wwLwipEngineLeave(engine, previous);
-    require(ptcEnsureNextInit(bridge, normal_line, ls), "service Init refused");
-    require(wwLwipEngineEnter(engine, &previous), "owner engine unavailable after service Init");
-    ptcReserveWriteSlots(ls);
-    ptcAckQueuePushBack(ls, retained_buffer, 19);
-    ptcPauseQueuePushBack(ls, retained_buffer);
-    retained_buffer = sbuf_ack_queue_t_front(&ls->ack_queue)->buf;
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(normal_line), IP_PROTO_TCP);
+    runBridgeTask(bridge, normal_line, ptcOpenLineTask);
+    require(tunnelCanSend(bridge, normal_line, true), "service Init refused");
+    tunnelPrevDownstreamPayload(next, normal_line, retained_buffer);
+    require(tunnelInputBytes(bridge, normal_line, false) == 19 && ls->pending_bytes == 19 && ls->write_poll_armed,
+            "PTC retained-buffer setup failed");
+    require(wwLwipEngineEnter(engine, &previous), "owner engine unavailable after service Payload");
     tcp_arg(pcb, ls);
     tcp_recv(pcb, lwipThreadPtcTcpRecvCallback);
     tcp_sent(pcb, ptcTcpSendCompleteCallback);
-    tcp_poll(pcb, ptcTcpPollCallback, kPtcWritePollInterval);
-    ls->write_poll_armed = true;
     tcp_err(pcb, lwipThreadPtcTcpConnectionErrorCallback);
     const err_t result = pcb->recv(pcb->callback_arg, pcb, NULL, ERR_OK);
     require((ls->tcp_pcb != NULL) == ! refuse_submission && ls->terminal_required == refuse_submission &&
@@ -333,7 +341,9 @@ static void setupBridge(void)
     bridge->onLineCleanup = ctpCleanupLine;
     bridge->fnFinishU   = ctpTunnelUpstreamFinish;
     bridge->fnInitU     = udp_init_scenario ? ctpTunnelUpstreamInit : initFixtureTcp;
+    bridge->fnPayloadU       = ctpTunnelUpstreamPayload;
     ctp_tstate_t *state = tunnelGetState(bridge);
+    state->max_pending_bytes = kCtpDefaultMaxPendingBytes;
     require(ctpFlowRegistryInitialize(state), "CTP registry initialization failed");
     state->netifs_count   = 2;
     state->netifs         = memoryAllocateZero(2 * sizeof(*state->netifs));
@@ -344,18 +354,17 @@ static void setupBridge(void)
     if (udp_init_scenario)
     {
         IP4_ADDR(&state->source_ip, 192, 0, 2, 1);
-        state->mtu                    = 1500;
-        state->domain_strategy        = kDsOnlyIpV4;
-        state->domain_resolver_node   = nodeDomainResolverGet();
-        state->domain_resolver_tunnel = state->domain_resolver_node.createHandle(&state->domain_resolver_node);
-        require(state->domain_resolver_tunnel != NULL, "UDP DomainResolver construction failed");
-        domainresolverTunnelUseLineStrategy(state->domain_resolver_tunnel, true);
-        domainresolverTunnelSetPrepareHook(state->domain_resolver_tunnel,
+        state->mtu                      = 1500;
+        state->dns_policy.strategy      = kDsOnlyIpV4;
+        state->domain_resolver          = nodeDomainResolverGet();
+        state->domain_resolver.instance = state->domain_resolver.createHandle(&state->domain_resolver);
+        require(state->domain_resolver.instance != NULL, "UDP DomainResolver construction failed");
+        domainresolverTunnelUseLineStrategy(state->domain_resolver.instance, true);
+        domainresolverTunnelSetPrepareHook(state->domain_resolver.instance,
                                            bridge,
                                            sizeof(ctp_domain_resolver_lstate_t),
                                            ctpDomainResolverPrepare,
                                            NULL);
-        state->domain_resolver_node.instance = state->domain_resolver_tunnel;
     }
     quiescenceGateInit(&state->prev_gate);
     quiescenceGateInit(&state->next_gate);
@@ -376,7 +385,7 @@ static void setupBridge(void)
 #if TEST_CONNECTION_TO_PACKETS
     if (udp_init_scenario)
     {
-        tunnel_t *resolver = state->domain_resolver_tunnel;
+        tunnel_t *resolver = state->domain_resolver.instance;
         tunnelBind(source, resolver);
         tunnelBind(resolver, bridge);
         tunnel_t *path[] = {source, resolver, bridge, next};

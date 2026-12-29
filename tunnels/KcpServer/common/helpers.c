@@ -19,7 +19,7 @@ static void releaseServiceReadHold(kcpserver_session_t *session, bool resume)
     kcpserverSetCarrierReadHold(session, false);
     if (resume && carrier->carrier_read_holds == 0 && carrierCanDrain(carrier))
     {
-        kcpserverRelayToCarrier(carrier, tunnelPrevDownstreamResume);
+        tunnelReleaseUpstreamInput(carrier->tunnel, carrier->line);
     }
 }
 
@@ -43,8 +43,7 @@ void kcpserverFinishService(tunnel_t *t, line_t *l)
         return;
     }
     kcp_session_t *engine = session->engine;
-    tunnelCancelFeedback(&session->resume_feedback);
-    sessionOutputCancel(&session->output);
+    sessionOutputCancel(&session->output, session->carrier->line, session->service);
     session->service = NULL;
     // WW releases the slot's engine reference after this callback.
     if (carrierCanDrain(session->carrier))
@@ -64,8 +63,7 @@ static void sessionDestroyed(void *user)
 static void sessionTerminal(void *user, kcp_result_t result)
 {
     kcpserver_session_t *session = user;
-    tunnelCancelFeedback(&session->resume_feedback);
-    sessionOutputCancel(&session->output);
+    sessionOutputCancel(&session->output, session->carrier->line, session->service);
     kcpserver_carrier_t *carrier = session->carrier;
     if (session->prev != NULL)
     {
@@ -118,7 +116,15 @@ static session_output_result_t serverCheckOutput(void *user, bool wire, unsigned
     line_t              *target  = wire ? carrier->line : session->service;
     if (! carrier->active)
         return kSessionOutputWait;
-    return sessionOutputCheck(&session->output, target, wire, backlog && session->carrier_read_held, sent, false);
+    return sessionOutputCheck(&session->output,
+                              target,
+                              wire,
+                              backlog && session->carrier_read_held,
+                              sent,
+                              false,
+                              backlog,
+                              kcpSessionContinue,
+                              session->engine);
 }
 
 static void sessionEmit(void *user, sbuf_t *packet)
@@ -145,8 +151,7 @@ static bool sessionPeerClose(void *user)
     {
         if (tunnelOutputSealed(session->carrier->tunnel, service, true))
             return false;
-        tunnelCancelFeedback(&session->resume_feedback);
-        sessionOutputCancel(&session->output);
+        sessionOutputCancel(&session->output, session->carrier->line, session->service);
         session->service = NULL;
         sessionCloseDetachedApplication(session->carrier->tunnel, service, false);
     }
@@ -188,6 +193,7 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
     const kcp_config_t config = {
         .options = ts->options,
         .pool    = carrier->pool,
+        .output  = &session->output,
         .loop    = getWorkerLoop(carrier->wid),
     };
     const kcp_callbacks_t callbacks = {
@@ -200,6 +206,8 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
         .terminal     = sessionTerminal,
         .destroy_user = sessionDestroyed,
     };
+    session->output = (session_output_t) {
+        .owner = carrier->tunnel, .carrier = carrier->line, .client = false, .shared_carrier = true};
     session->engine = kcpSessionCreate(
         &config, &callbacks, session, false, carrier->client_nonce, carrier->server_nonce, &carrier->pending_settings);
     if (session->engine == NULL)
@@ -208,8 +216,6 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
         memoryFree(session);
         return;
     }
-    session->output = (session_output_t) {
-        .owner = carrier->tunnel, .client = false, .run = kcpSessionContinue, .session = session->engine};
     line_t *service  = lineCreateForTunnel(carrier->tunnel, carrier->wid);
     session->service = service;
     copyServiceContext(service, carrier->line);
@@ -226,7 +232,7 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
     carrier->sessions = session;
     ++carrier->session_count;
     carrier->pending = false;
-    wtimerDeleteAndClear(&carrier->pending_timer);
+    tunnelWakeCancel(&carrier->pending_timer);
     // READY must enter the carrier before the independent service Init.
     // An admitted packet can still wait behind older carrier feedback.
     kcp_session_t *engine = session->engine;

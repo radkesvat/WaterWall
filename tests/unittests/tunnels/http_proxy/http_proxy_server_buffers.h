@@ -2,180 +2,56 @@
  * observed client line, capture endpoints and real splice sources. */
 #pragma once
 
-static void inputAccumulatorCases(tunnel_chain_t *chain)
-{
-    hps_tstate_t  *settings    = tunnelGetState(proxy);
-    const uint32_t saved_limit = settings->max_pending;
-    settings->max_pending      = 65536;
-    for (unsigned direction = 0; direction < 2; ++direction)
-    {
-        resetClient(chain);
-        hps_session_t         *s    = session();
-        hps_direction_state_t *dir  = &s->directions[direction];
-        buffer_pool_t         *pool = lineGetBufferPool(client);
-        require(hpsAppendInput(s, direction, NULL, 0), "empty initial accumulator append refused");
-        sbuf_t *initial = dir->input;
-        require(initial && ! sbufIsSplice(initial) && sbufGetLength(initial) == 0 &&
-                    sbufGetHeadroom(initial) >= bufferpoolGetLargeBufferPadding(pool),
-                "empty initial append skipped ordinary allocation or lost onward padding");
-
-        dir->incoming    = makeInput(client, "prefix!", 0);
-        sbuf_t *incoming = dir->incoming;
-        require(hpsAppendInput(s, direction, sbufGetRawPtr(incoming), sbufGetLength(incoming)) &&
-                    dir->input == initial && sbufGetLength(initial) == 7 &&
-                    memoryEqual(sbufGetRawPtr(initial), "prefix!", 7),
-                "initial accumulator copy replaced available storage or changed incoming bytes");
-        require(dir->incoming == incoming && sbufGetLength(incoming) == 7 &&
-                    memoryEqual(sbufGetRawPtr(incoming), "prefix!", 7),
-                "accumulator copy consumed or changed its distinct active source");
-        hpsDiscardBuffer(s, &dir->incoming);
-        require(hpsAppendInput(s, direction, (const unsigned char *) "tail", 4) && dir->input == initial &&
-                    sbufGetLength(initial) == 11,
-                "accumulator tail reuse replaced storage or published the wrong length");
-        sbufShiftRight(initial, 3);
-        const size_t shifted_headroom = sbufGetHeadroom(initial);
-        require(hpsAppendInput(s, direction, NULL, 0) && dir->input == initial &&
-                    sbufGetHeadroom(initial) == shifted_headroom && sbufGetLength(initial) == 8 &&
-                    memoryEqual(sbufGetRawPtr(initial), "fix!tail", 8),
-                "empty existing append changed shifted cursor, storage or pending bytes");
-
-        /* Force replacement by one actual tail byte, independently of tier
-         * rounding. Deferred source storage remains separately owned. */
-        const size_t append_length = sbufGetTailroom(initial) + 1;
-        dir->deferred              = bufferpoolGetBestFit(pool, append_length, bufferpoolGetLargeBufferPadding(pool));
-        sbuf_t *deferred           = dir->deferred;
-        sbufSetLength(deferred, append_length);
-        for (size_t i = 0; i < append_length; ++i)
-            sbufGetMutablePtr(deferred)[i] = (uint8_t) (0x20U + i);
-        const uint8_t  *source_data     = sbufGetRawPtr(deferred);
-        const uintptr_t initial_address = (uintptr_t) initial;
-        require(hpsAppendInput(s, direction, source_data, append_length),
-                "accumulator replacement refused bounded deferred input");
-        sbuf_t *replacement = dir->input;
-        require((uintptr_t) replacement != initial_address && ! sbufIsSplice(replacement) &&
-                    sbufGetLength(replacement) == 8 + append_length &&
-                    sbufGetHeadroom(replacement) == sbufGetInitialHeadroom(replacement) &&
-                    sbufGetHeadroom(replacement) >= bufferpoolGetLargeBufferPadding(pool) &&
-                    memoryEqual(sbufGetRawPtr(replacement), "fix!tail", 8),
-                "replacement append overwrote the preserved prefix length or lost onward padding");
-        require(dir->deferred == deferred && sbufGetRawPtr(deferred) == source_data &&
-                    sbufGetLength(deferred) == append_length,
-                "replacement retired or consumed its distinct deferred source");
-        for (size_t i = 0; i < append_length; ++i)
-            require(sbufGetRawPtr(replacement)[8 + i] == (uint8_t) (0x20U + i) &&
-                        source_data[i] == (uint8_t) (0x20U + i),
-                    "replacement append changed preserved/new byte order or deferred source contents");
-
-        const sbuf_read_view_t before          = sbufGetResidentView(replacement);
-        const size_t           before_capacity = sbufGetTotalCapacity(replacement);
-        const uint16_t         before_headroom = sbufGetInitialHeadroom(replacement);
-        const uint16_t         before_flags    = replacement->flags;
-        const size_t           refused_length  = settings->max_pending - hpsPendingBytes(s) + 1;
-        dir->incoming = bufferpoolGetBestFit(pool, refused_length, bufferpoolGetLargeBufferPadding(pool));
-        incoming      = dir->incoming;
-        sbufSetLength(incoming, refused_length);
-        memorySet(sbufGetMutablePtr(incoming), 0x6e, refused_length);
-        require(! hpsAppendInput(s, direction, sbufGetRawPtr(incoming), refused_length),
-                "accumulator accepted input beyond its logical pending budget");
-        require(dir->input == replacement && sbufGetRawPtr(replacement) == before.data &&
-                    sbufGetLength(replacement) == before.length &&
-                    sbufGetTotalCapacity(replacement) == before_capacity &&
-                    sbufGetInitialHeadroom(replacement) == before_headroom && replacement->flags == before_flags &&
-                    memoryEqual(sbufGetRawPtr(replacement), "fix!tail", 8) && dir->incoming == incoming &&
-                    sbufGetLength(incoming) == refused_length,
-                "pending-budget refusal replaced or consumed existing input/source storage");
-        for (size_t i = 0; i < append_length; ++i)
-            require(sbufGetRawPtr(replacement)[8 + i] == (uint8_t) (0x20U + i),
-                    "pending-budget refusal changed previously accumulated bytes");
-        for (size_t i = 0; i < refused_length; ++i)
-            require(sbufGetRawPtr(incoming)[i] == 0x6e, "pending-budget refusal changed incoming source bytes");
-        require(! opens && lineIsAlive(client), "local accumulator operation dispatched or closed a line");
-        finishCase();
-    }
-
-    resetClient(chain);
-    hps_session_t         *s    = session();
-    hps_direction_state_t *up   = &s->directions[kHpsUpstream];
-    hps_direction_state_t *down = &s->directions[kHpsDownstream];
-    buffer_pool_t         *pool = lineGetBufferPool(client);
-    up->input                   = makeInput(client, "old", 0);
-    sbuf_t **other_slots[]      = {&up->output, &down->input, &down->output};
-    uint64_t other_charge       = 0;
-    for (size_t i = 0; i < ARRAY_SIZE(other_slots); ++i)
-    {
-        *other_slots[i] = sbufCreateWithPadding(settings->max_pending, bufferpoolGetLargeBufferPadding(pool));
-        sbufSetLength(*other_slots[i], 1);
-        sbufWriteUI8(*other_slots[i], 'x');
-        other_charge += sbufGetAllocationCharge(*other_slots[i]);
-    }
-    /* Existing four-buffer charge is legal. Replacing the small input with a
-     * P-sized candidate would cross 4P after allocation overhead is included. */
-    buffer_pool_fit_t fit;
-    require(bufferpoolQueryBestFit(pool, settings->max_pending, bufferpoolGetLargeBufferPadding(pool), &fit) &&
-                other_charge + sbufGetAllocationCharge(up->input) <= (uint64_t) settings->max_pending * 4 &&
-                other_charge + fit.allocation_charge > (uint64_t) settings->max_pending * 4,
-            "accumulator allocation-refusal setup did not straddle the charge budget");
-    const size_t append_length = settings->max_pending / 2;
-    up->deferred               = bufferpoolGetBestFit(pool, append_length, bufferpoolGetLargeBufferPadding(pool));
-    sbuf_t *source             = up->deferred;
-    sbufSetLength(source, append_length);
-    memorySet(sbufGetMutablePtr(source), 0x3c, append_length);
-    sbuf_t                *original        = up->input;
-    const sbuf_read_view_t before          = sbufGetResidentView(original);
-    const size_t           before_capacity = sbufGetTotalCapacity(original);
-    const uint16_t         before_headroom = sbufGetInitialHeadroom(original);
-    const uint16_t         before_flags    = original->flags;
-    require(append_length <= settings->max_pending - hpsPendingBytes(s) && append_length > sbufGetTailroom(original),
-            "allocation-refusal setup did not require replacement within its logical budget");
-    require(! hpsAppendInput(s, kHpsUpstream, sbufGetRawPtr(source), append_length),
-            "accumulator accepted replacement beyond the allocation-charge budget");
-    require(up->input == original && sbufGetRawPtr(original) == before.data &&
-                sbufGetLength(original) == before.length && sbufGetTotalCapacity(original) == before_capacity &&
-                sbufGetInitialHeadroom(original) == before_headroom && original->flags == before_flags &&
-                memoryEqual(sbufGetRawPtr(original), "old", 3) && up->deferred == source &&
-                sbufGetLength(source) == append_length && hpsPendingBytes(s) == 6,
-            "allocation-charge refusal changed accumulated input or distinct source ownership");
-    for (size_t i = 0; i < append_length; ++i)
-        require(sbufGetRawPtr(source)[i] == 0x3c, "allocation-charge refusal changed deferred source bytes");
-    for (size_t i = 0; i < ARRAY_SIZE(other_slots); ++i)
-        require(sbufGetLength(*other_slots[i]) == 1 && sbufReadUI8(*other_slots[i]) == 'x',
-                "allocation-charge refusal changed another working buffer");
-    finishCase();
-    settings->max_pending = saved_limit;
-}
-
 static void requireRetainedBounds(hps_session_t *s)
 {
-    buffer_pool_t *pool    = lineGetBufferPool(s->line);
-    const uint64_t p       = ((hps_tstate_t *) tunnelGetState(proxy))->max_pending;
-    const uint64_t d       = UINT64_C(2) * 1024 * 1024;
-    uint64_t       working = 0, charge = 0, total = 0;
-    size_t         remainder_capacity;
-    require(
-        sbufTryComputeCapacity(max((uint64_t) bufferpoolGetSmallBufferSize(pool), 2 * d),
-                               max(bufferpoolGetMediumBufferPadding(pool),
-                                   max(bufferpoolGetSmallBufferPadding(pool), bufferpoolGetLargeBufferPadding(pool))),
-                               &remainder_capacity),
-        "test remainder bound geometry");
-    for (unsigned direction = 0; direction < 2; ++direction)
-    {
-        const hps_direction_state_t *dir       = &s->directions[direction];
-        sbuf_t                      *buffers[] = {dir->input, dir->output};
-        for (unsigned i = 0; i < 2; ++i)
-            if (buffers[i])
-            {
-                working += sbufGetLength(buffers[i]);
-                charge += sbufGetAllocationCharge(buffers[i]);
-            }
-        if (dir->deferred)
-        {
-            require(sbufGetLength(dir->deferred) <= d, "remainder exceeded logical allowance");
-            require(sbufGetTotalCapacity(dir->deferred) <= remainder_capacity,
-                    "remainder exceeded allocation allowance");
-            total += sbufGetLength(dir->deferred);
-        }
-    }
-    require(working <= p && charge <= 4 * p && total + working <= p + 2 * d, "retained budgets exceeded");
+    const buffer_budget_cost_t up   = lineInputCost(s->line, true);
+    const buffer_budget_cost_t down = lineInputCost(s->line, false);
+    require(hpsPendingBytes(s) <= hpsSettings(s)->max_pending && up.bytes >= tunnelInputBytes(proxy, s->line, true) &&
+                down.bytes >= tunnelInputBytes(proxy, s->line, false) &&
+                up.charge + down.charge <= bufferbudgetGetLimits(&s->line->default_budget).charge,
+            "a parser or delivered suffix escaped the applicable budget");
+}
+
+static void inputCursorCases(tunnel_chain_t *chain)
+{
+    /* A partial chunk line and the opposite partial response header
+     * coexist on one line. An empty arrival cannot release either one. */
+    resetClient(chain);
+    sendBytes(false, "POST http://a/ HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r");
+    sendBytes(true, "HTTP/1.1 100 Continue\r\n");
+    sendBytes(false, "");
+    sendBytes(true, "");
+    requireRetainedBounds(session());
+    require(tunnelInputBytes(proxy, client, true) == 2 && tunnelInputBytes(proxy, client, false) == 23 &&
+                hpsPendingBytes(session()) == 25 && ! producerPaused(0) && ! producerPaused(1),
+            "partial metadata was released or blocked its only producer");
+    sendBytes(true, "\r\n");
+    sendBytes(false, "\nabc\r\n0\r\n\r\n");
+    require(strstr(sent, "3\r\nabc\r\n0\r\n\r\n") && strstr(received, "100 Continue") &&
+                ! tunnelInputHasItem(proxy, client, true) && ! tunnelInputHasItem(proxy, client, false),
+            "the two stream cursors lost order or retained complete metadata");
+    sendBytes(true, ok_response);
+    finishCase();
+
+    /* The configured working window still applies to a rewritten
+     * request. Header expansion can exceed it before backend Init. */
+    hps_tstate_t  *settings    = tunnelGetState(proxy);
+    const uint32_t saved_limit = settings->max_pending, saved_header = settings->max_header;
+    const size_t   limit = 65536;
+    settings->max_header = settings->max_pending = (uint32_t) limit;
+    char      *request                           = memoryAllocate(limit + 1);
+    const char prefix[]                          = "GET http://a/ HTTP/1.1\r\nHost: a\r\nX-Fill: ";
+    memoryCopy(request, prefix, sizeof(prefix) - 1);
+    memorySet(request + sizeof(prefix) - 1, 'x', limit - (sizeof(prefix) - 1) - 4);
+    memoryCopy(request + limit - 4, "\r\n\r\n", 5);
+    resetClient(chain);
+    sendBytes(false, request);
+    require(! lineIsAlive(client) && ! opens && strstr(received, "503 Service Unavailable"),
+            "rewritten metadata exceeded the configured pending limit");
+    finishCase();
+    memoryFree(request);
+    settings->max_pending = saved_limit;
+    settings->max_header  = saved_header;
 }
 
 #ifdef HPS_TRAILER_ALLOC_TEST
@@ -400,7 +276,7 @@ static void splitHeaderAtHighWater(tunnel_chain_t *chain)
         memorySet(prefix + start, 'x', fill);
         memoryCopy(prefix + start + fill, "\r\n\r", 4);
         submitBody(d, makeInput(client, prefix, 0));
-        require(lineIsAlive(client) && ! producer_paused[d] && ! tunnelInputBlocked(proxy, client, ! d) &&
+        require(lineIsAlive(client) && ! producerPaused(d) && ! tunnelInputHeld(proxy, client, ! d) &&
                     ! (d ? received_len : opens),
                 "incomplete header paused its producer or escaped before the final LF");
         sendBytes(d, "\n");
@@ -436,7 +312,7 @@ static void largeDeliveries(tunnel_chain_t *chain, bool delayed, bool close_reta
         text[prefix + i] = (char) ('a' + i % 23);
     text[prefix + n] = 0;
     sendBytes(false, text);
-    require(lineIsAlive(client) && producer_paused[0] && request_writes && sent_len < n && ! strstr(received, "503"),
+    require(lineIsAlive(client) && producerPaused(0) && request_writes && sent_len < n && ! strstr(received, "503"),
             "large request did not retain its suffix under Pause");
     requireRetainedBounds(session());
     if (close_retained)
@@ -467,7 +343,7 @@ static void largeDeliveries(tunnel_chain_t *chain, bool delayed, bool close_reta
     text[prefix + n] = 0;
     pause_response   = true;
     sendBytes(true, text);
-    require(lineIsAlive(client) && producer_paused[1] && client_writes && received_len < n,
+    require(lineIsAlive(client) && producerPaused(1) && client_writes && received_len < n,
             "large response did not retain its suffix under Pause");
     requireRetainedBounds(session());
     submitClientPressure(false);
@@ -491,11 +367,13 @@ static void readPreferenceCases(tunnel_chain_t *chain)
             "HTTP did not request ordinary reads in both directions on the client line");
     for (unsigned mode = 0; mode < 3; ++mode)
         submitBody(false, makeInput(client, "abc", mode));
-    require(! splice_writes[0] && strstr(sent, "\r\n\r\nabcabcabc"), "HTTP lost or forwarded an unparsed upload");
+    require(splice_writes[0] == (WW_HAVE_SPLICE ? 2 : 0) && strstr(sent, "\r\n\r\nabcabcabc"),
+            "HTTP lost or forwarded an unparsed upload");
     sendBytes(true, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n");
     for (unsigned mode = 0; mode < 3; ++mode)
         submitBody(true, makeInput(client, "xyz", mode));
-    require(! splice_writes[1] && strstr(received, "\r\n\r\nxyzxyzxyz") && ! lineIsAlive(client) && ! client->aborting,
+    require(splice_writes[1] == (WW_HAVE_SPLICE ? 2 : 0) && strstr(received, "\r\n\r\nxyzxyzxyz") &&
+                ! lineIsAlive(client) && ! client->aborting,
             "HTTP lost or forwarded an unparsed response");
     finishCase();
 
@@ -523,8 +401,9 @@ static void readPreferenceCases(tunnel_chain_t *chain)
 #if WW_HAVE_SPLICE
 static bool finish_after_reply;
 
-static void spliceReply(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t spliceReply(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t    *buf        = inputTake(input);
     const bool downstream = t == prev;
     require(l == client && (downstream || t == backend), "splice reached the wrong endpoint");
     recordPayload(downstream, l, buf);
@@ -539,6 +418,7 @@ static void spliceReply(tunnel_t *t, line_t *l, sbuf_t *buf)
         (downstream ? submitClientPressure : submitBackendPressure)(false);
     }
     require(! (downstream ? sent_len : received_len), "a reply reentered the active relay");
+    return kInputReady;
 }
 
 static void spliceRelayCases(tunnel_chain_t *chain, unsigned mode)
@@ -615,8 +495,7 @@ static void spliceRelayCases(tunnel_chain_t *chain, unsigned mode)
                             "ready relay replaced a splice wrapper or changed its payload");
                 if (event == kPaused || event == kPauseOnWrite)
                 {
-                    /* A wrapper waiting in WW may stay intact. Only the proxy's
-                     * own parser slots must always contain ordinary bytes. */
+                    /* WW preserves a held wrapper. Generated headers remain ordinary. */
                     sendBytes(d, "held");
                     require(! stringCompare(output, event == kPaused ? "" : "prefix-body"),
                             "paused relay released data before Resume");
@@ -638,7 +517,7 @@ static void spliceRelayCases(tunnel_chain_t *chain, unsigned mode)
 
 static void runServerBufferCases(tunnel_chain_t *chain)
 {
-    inputAccumulatorCases(chain);
+    inputCursorCases(chain);
     splitHeaderAtHighWater(chain);
     largeDeliveries(chain, false, false);
     largeDeliveries(chain, true, false);

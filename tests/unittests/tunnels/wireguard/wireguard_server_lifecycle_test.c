@@ -1,6 +1,7 @@
 /* Real server startup rollback and central shutdown with pending dispatch and
  * all-worker retirement. Cancellation runs on both owner and foreign threads.
  * CTest: waterwall.wireguard_server_lifecycle_unit */
+#include "tunnel_flow_advanced.h"
 #include "wireguard_server_fixture.h"
 
 typedef struct held_retirement_s
@@ -100,21 +101,31 @@ static void casePartialConstruction(wid_t workers, const char *settings)
                "partial construction did not destroy every constructed helper exactly once");
     wgServerFixtureClose(&f, wwLifecycleStartupRollback());
 }
-static void caseStartRefusal(wid_t workers, bool refuse_timer)
+static void refuseServerTimer(tunnel_t *t)
 {
-    testCaseSet("WireGuardServer partial start rollback");
+    // Closing the loop earlier also rejects packet Init or a sibling's timer post.
+    wloopBeginQuiesce(wg_fixture->env.loops[0]);
+    wireguardserverTunnelOnStart(t);
+}
+
+static void caseStartupRefusal(wid_t workers, bool refuse_timer)
+{
+    testCaseSet(refuse_timer ? "WireGuardServer timer start rollback" : "WireGuardServer packet Init prepare rollback");
     wg_server_fixture_t f;
     wgServerFixtureSetup(&f, workers, "");
     if (refuse_timer)
-        wloopBeginQuiesce(f.env.loops[0]);
+        f.saved_start[wgObservedIndex(f.server)] = refuseServerTimer;
     else
         workerMessagesCloseAdmission(&f.env.workers[workers - 1]);
     twfRequire(! wwStartupSucceeded(wgServerFixtureStart(&f)), "closed worker admission did not refuse startup");
+    twfRequire(f.chain->started == refuse_timer, "startup failed in the wrong phase");
     twfRequire(f.state->timer == NULL, "failed server startup retained its timer");
     wgServerFixtureClose(&f, wwLifecycleStartupRollback());
 }
 
-static unsigned packet_init_count[kTosMaxWorkers];
+static unsigned       packet_init_count[kTosMaxWorkers];
+static bool           producer_ran[kTosMaxWorkers];
+static TunnelStatusCb first_start;
 
 static void countPacketInit(tunnel_t *t, line_t *line)
 {
@@ -124,19 +135,46 @@ static void countPacketInit(tunnel_t *t, line_t *line)
     ++packet_init_count[wid];
 }
 
+static void observeProducer(void *worker, void *arg1, void *arg2, void *arg3)
+{
+    discard     arg1;
+    discard     arg2;
+    discard     arg3;
+    const wid_t wid = ((worker_t *) worker)->wid;
+    twfRequire(packet_init_count[wid] == 1, "producer ran before packet Init");
+    producer_ran[wid] = true;
+}
+
+static void startProducer(tunnel_t *t)
+{
+    twfRequire(wg_fixture->state->timer == NULL, "server armed its timer during prepare");
+    for (wid_t wid = 0; wid < t->chain->workers_count; ++wid)
+        twfRequire(sendWorkerMessageForceQueueWithCleanup(wid, observeProducer, NULL, NULL, NULL, NULL) ==
+                       kWorkerMessageSubmitAccepted,
+                   "producer submission failed");
+    first_start(t);
+}
+
 static void casePacketInitPerWorker(wid_t workers)
 {
-    testCaseSet("WireGuardServer initializes its packet edge once on each worker");
+    testCaseSet("WireGuardServer queues each packet Init before the earliest producer");
     wg_server_fixture_t f;
     wgServerFixtureSetup(&f, workers, "");
     f.state->ptc->fnInitU = countPacketInit;
+    // Model a reader posting immediately from the first onStart in storage order.
+    const unsigned first = wgObservedIndex(f.chain->tunnels.tuns[0]);
+    first_start          = f.saved_start[first];
+    f.saved_start[first] = startProducer;
     memoryZero(packet_init_count, sizeof(packet_init_count));
+    memoryZero(producer_ran, sizeof(producer_ran));
     twfRequire(wwStartupSucceeded(wgServerFixtureStart(&f)), "server startup failed");
+    twfRequire(f.state->timer != NULL, "server startup did not arm its timer");
     for (wid_t wid = 0; wid < workers; ++wid)
     {
         twfRequire(packet_init_count[wid] == 0, "packet-side Init ran before its worker queue was pumped");
         tosPumpWorker(&f.env, wid);
         twfRequire(packet_init_count[wid] == 1, "worker did not receive exactly one packet-side Init");
+        twfRequire(producer_ran[wid], "worker did not run the producer");
     }
     wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
 }
@@ -294,6 +332,39 @@ static void caseLastDispatchSlot(void)
     wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
 }
 
+static void holdIngressReplies(tunnel_t *adapter, line_t *carrier)
+{
+    tunnelHoldPressure(adapter, carrier, false);
+}
+
+static void caseLocalCarrierAdmission(void)
+{
+    testCaseSet("WireGuardServer checks local pressure before the worker batch publishes it");
+    wg_server_fixture_t f;
+    wgServerFixtureSetup(&f, 1, "");
+    twfRequire(wwStartupSucceeded(wgServerFixtureStart(&f)), "server startup failed");
+    wgServerFixtureProof(&f);
+    wgServerFixtureOpenUdp(&f);
+    line_t *inner = tunnelchainGetWorkerPacketLine(f.chain, 0);
+
+    // Both jobs run in one worker wake. The ingress decision publishes
+    // the new level to foreign workers only after this batch returns.
+    twfRequire(lineScheduleTask(f.ingress[0], holdIngressReplies, f.adapter, NULL) == kLineTaskSubmitAcceptedAsync,
+               "could not queue carrier hold");
+    tunnelPrevDownstreamPayload(f.state->ptc, inner, replyToClient(&f));
+    tosPumpWorker(&f.env, 0);
+    twfRequire(f.client_count == 0 && atomicLoad(&f.state->dispatch.count) == 0,
+               "a held local carrier admitted fresh output in the same worker batch");
+
+    twfRequire(lineScheduleTask(f.ingress[0], tunnelReleaseDownstreamInput, f.adapter, NULL) ==
+                   kLineTaskSubmitAcceptedAsync,
+               "could not queue carrier release");
+    tunnelPrevDownstreamPayload(f.state->ptc, inner, replyToClient(&f));
+    wgServerFixtureExchange(&f);
+    twfRequire(f.delivered == 1, "an old carrier hold suppressed fresh output after release");
+    wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
+}
+
 static void caseCarrierAdmissionAndDetach(void)
 {
     testCaseSet("WireGuardServer keepalive admission and remote-worker detach");
@@ -308,13 +379,13 @@ static void caseCarrierAdmissionAndDetach(void)
 
     discard tosSetCurrentWorker(1);
     line_t *carrier = f.ingress[1];
-    tunnelNextUpstreamPause(f.adapter, carrier);
+    tunnelHoldPressure(f.adapter, carrier, false);
     discard tosSetCurrentWorker(0);
     wireguardserverTick(f.state->timer);
     twfRequire(peer->passive_keepalive && atomicLoad(&f.state->dispatch.count) == 0,
                "paused carrier consumed the due reply");
     discard tosSetCurrentWorker(1);
-    tunnelNextUpstreamResume(f.adapter, carrier);
+    tunnelReleaseDownstreamInput(f.adapter, carrier);
     discard tosSetCurrentWorker(0);
 
     const uint64_t before = peer->curr_keypair.sending_counter;
@@ -333,7 +404,7 @@ static void caseCarrierAdmissionAndDetach(void)
     twfRequire(! peer->passive_keepalive && atomicLoad(&f.state->dispatch.count) == 1,
                "writable carrier failed to admit the pending reply");
     discard tosSetCurrentWorker(1);
-    tunnelNextUpstreamPause(f.adapter, carrier);
+    tunnelHoldPressure(f.adapter, carrier, false);
     tosPumpWorker(&f.env, 1);
     twfRequire(f.client_count == 1 &&
                    sbufGetLength(f.to_client[0]) == sizeof(message_transport_data_t) + WIREGUARD_AUTHTAG_LEN &&
@@ -357,11 +428,12 @@ static void caseCarrierAdmissionAndDetach(void)
     wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
 }
 
-static void caseQueuedShutdown(wid_t workers, bool foreign)
+static void caseQueuedShutdown(wid_t workers, bool foreign, bool owner_first)
 {
     testCaseSet("WireGuardServer queued ingress/output shutdown");
     wg_server_fixture_t f;
-    wgServerFixtureSetup(&f, workers, "");
+    wgServerFixtureSetupInOrder(&f, workers, "", owner_first);
+    twfRequire((f.adapter->chain_index < f.server->chain_index) == owner_first, "unexpected worker drain order");
     twfRequire(wwStartupSucceeded(wgServerFixtureStart(&f)), "normal startup failed");
     wgServerFixturePump(&f);
     wgServerFixtureProof(&f);
@@ -477,31 +549,36 @@ typedef enum output_settlement
 
 static void queueFeedback(tunnel_t *receiver, line_t *line)
 {
+    const bool packet = tunnelchainIsWorkerPacketLine(receiver->chain, line);
+    // Repeated Est deliveries wait for the current receiver to return.
+    if (! packet)
+        receiver->fnEstD = wgAdapterEst;
     for (unsigned i = 0; i < 65; ++i)
-    {
-        if (tunnelchainIsWorkerPacketLine(receiver->chain, line))
-            tunnelPrevDownstreamEst(receiver, line);
-        else
-            tunnelNextUpstreamResume(receiver, line);
-    }
+        tunnelPrevDownstreamEst(packet ? receiver : receiver->next, line);
 }
 
-static void recordHandoff(tunnel_t *receiver, line_t *line, sbuf_t *packet)
+static input_result_t recordHandoff(tunnel_t *receiver, line_t *line, input_t *input)
 {
+    sbuf_t    *packet = inputTake(input);
     const bool inner = tunnelchainIsWorkerPacketLine(receiver->chain, line);
-    twfRequire(line->routing_context.peer_source_port == (inner ? 0 : 42000),
-               "delayed output borrowed unrelated routing metadata");
-    twfRequire(sbufGetRawPtr(packet)[28] == ++published, "busy delivery reordered packets");
+    if (! inner)
+        twfRequire(line->routing_context.peer_source_port == 42000, "reply lost the ingress peer");
+    ++published;
+    const uint8_t *bytes = sbufGetRawPtr(packet);
+    twfRequire(sbufGetLength(packet) == 29 && GET_BE16(bytes + 20) == 40000 + published && bytes[28] == published,
+               "busy delivery reordered packets or lost their endpoints");
     lineReuseBuffer(line, packet);
+    return kInputReady;
 }
 
-static void closeOnHandoff(tunnel_t *receiver, line_t *line, sbuf_t *packet)
+static input_result_t closeOnHandoff(tunnel_t *receiver, line_t *line, input_t *input)
 {
-    recordHandoff(receiver, line, packet);
+    discard recordHandoff(receiver, line, input);
     tunnelCloseFrom(receiver, line);
     server_line_t *slot = lineGetState(line, receiver->next);
     twfRequire(slot->ingress != NULL && line->routing_context.peer_source_port == 42000,
-               "receiver close detached ingress during route restoration");
+               "receiver close detached ingress before handoff returned");
+    return kInputReady;
 }
 
 static void caseBusyOutput(bool inner, output_settlement_t settlement, bool blocked)
@@ -532,22 +609,14 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
         tunnelPrevDownstreamEst(f.server, line);
     }
     twfRequire(lineRunnableEventCount(line) != 0, "test requires a pending feedback turn");
+    held_retirement_t jobs[kBurst];
     size_t charge = 0;
     for (unsigned i = 1; i <= kBurst; ++i)
     {
-        if (blocked && i == 3)
-        {
-            // Install the receiver wait before growing the pending FIFO.
-            tunnelBlockDownstreamPayload(f.adapter, line);
-            for (unsigned turn = 0; turn < 3; ++turn)
-                wgServerFixturePump(&f);
-            twfRequire(published == 0 && atomicLoad(&f.state->dispatch.count) == 2 &&
-                           tunnelFeedbackPending(&binding->ingress->output.writable) &&
-                           ! wloopDeferPending(&binding->ingress->output.wake),
-                       "blocked carrier output lost its binding check or polled the receiver");
-        }
-        sbuf_t *packet                = wgServerFixtureUdpPacket(&f, 40001);
+        sbuf_t *packet                = wgServerFixtureUdpPacket(&f, (uint16_t) (40000 + i));
         sbufGetMutablePtr(packet)[28] = (uint8_t) i;
+        twfRequire(calcFullPacketChecksum(sbufGetMutablePtr(packet), sbufGetLength(packet)),
+                   "failed to update packet checksum");
         charge += sbufGetAllocationCharge(packet) + sizeof(wireguardserver_delivery_t);
         if (inner)
             wireguardserverInner(f.state, packet, binding->peer);
@@ -561,18 +630,36 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
                 "busy carrier output was refused");
             wg_submit_hook = NULL;
             twfRequire(held_retirement.callback != NULL, "missing held output");
-            held_retirement.callback(
-                &f.env.workers[0], held_retirement.arg1, held_retirement.arg2, held_retirement.arg3);
+            jobs[i - 1] = held_retirement;
         }
     }
-    line->routing_context.peer_source_port = 1111;
+
+    // The engine cannot admit new work through a hold. Let the whole
+    // burst reach the worker inbox before stopping this receiver.
+    for (unsigned i = 0; ! inner && i < kBurst; ++i)
+    {
+        if (blocked && i == 2)
+        {
+            // Install the receiver wait before growing the pending FIFO.
+            tunnelHoldDownstreamInput(f.adapter, line);
+            for (unsigned turn = 0; turn < 3; ++turn)
+                wgServerFixturePump(&f);
+            twfRequire(published == 0 && atomicLoad(&f.state->dispatch.count) == kBurst &&
+                           wireguardserver_fifo_t_size(&binding->ingress->output.pending) == 2 &&
+                           tunnelNotifyPending(f.server, line, false, kNotifyGateOpen) &&
+                           ! tunnelWakePending(&binding->ingress->output.ingress_wake),
+                       "blocked carrier output lost its binding check or polled the receiver");
+        }
+        const held_retirement_t *job = &jobs[i];
+        job->callback(&f.env.workers[0], job->arg1, job->arg2, job->arg3);
+    }
     twfRequire(published == 0 && atomicLoad(&f.state->dispatch.count) == kBurst &&
                    (size_t) atomicLoad(&f.state->dispatch.bytes) == charge,
                "unsettled authenticated output lost its validation boundary or queue charge");
     if (settlement == kRetireBeforePublish)
         wireguardserverRetireBinding(f.state, binding);
     if (blocked && settlement != kStopBeforePublish && settlement != kCloseBeforePublish)
-        tunnelUnblockDownstreamPayload(f.adapter, line);
+        tunnelReleaseDownstreamInput(f.adapter, line);
     if (settlement == kStopBeforePublish)
     {
         wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
@@ -592,9 +679,8 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
         twfRequire(published == 1 && f.ingress[0] == NULL && f.ingress_finished == 1,
                    "first handoff did not cancel its sibling and release the exact ingress");
     else
-        twfRequire(published == (settlement == kPublishAll ? kBurst : 0) &&
-                       line->routing_context.peer_source_port == 1111,
-                   "stale output escaped or publication changed the receiving worker's live route");
+        twfRequire(published == (settlement == kPublishAll ? kBurst : 0),
+                   "stale output escaped or live packets were lost");
     if (! inner && settlement == kPublishAll)
         twfRequire(wireguardserver_fifo_t_capacity(&binding->ingress->output.pending) == 0,
                    "empty ingress retained the burst's packet storage");
@@ -620,16 +706,19 @@ int main(void)
     caseConnectionMtu(1280, "", 1280);
     caseConnectionMtu(1280, ",\"mtu\":1440", 1440);
     caseLastDispatchSlot();
+    caseLocalCarrierAdmission();
     caseCarrierAdmissionAndDetach();
     for (wid_t workers = 1; workers <= 4; workers += 3)
     {
         casePartialConstruction(workers, ",\"max-pending-bytes\":0");
         casePartialConstruction(workers, ",\"sweep-interval-ms\":0");
-        caseStartRefusal(workers, false);
-        caseStartRefusal(workers, true);
+        caseStartupRefusal(workers, false);
+        caseStartupRefusal(workers, true);
         casePacketInitPerWorker(workers);
-        caseQueuedShutdown(workers, false);
-        caseQueuedShutdown(workers, true);
+        caseQueuedShutdown(workers, false, false);
+        caseQueuedShutdown(workers, false, true);
+        caseQueuedShutdown(workers, true, false);
+        caseQueuedShutdown(workers, true, true);
         caseRetirementShutdown(workers, false);
         caseRetirementShutdown(workers, true);
     }

@@ -21,14 +21,17 @@ static void twfYieldIgnore(tunnel_t *t, line_t *line)
     discard line;
 }
 
-static void twfQueueYield(tunnel_t *t, line_t *line)
+static input_result_t twfQueueYield(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
+    lineReuseBuffer(line, buf);
     twf_adapter_yield_t *test = *(twf_adapter_yield_t **) tunnelGetState(t);
     twfRequire(line == test->lines[0], "wrong yield trigger");
     // Rotation spends one turn on each line. Keep the edges open so close
     // cannot withdraw a queued signal before the captured worker pass.
     for (unsigned i = 0; i < kTunnelDispatchQuantum + test->suffix; ++i)
         tunnelPrevDownstreamEst(t, test->lines[i % kTunnelDispatchQuantum]);
+    return kInputReady;
 }
 
 static inline void twfAdapterYieldStart(twf_adapter_yield_t *test, unsigned suffix)
@@ -41,16 +44,16 @@ static inline void twfAdapterYieldStart(twf_adapter_yield_t *test, unsigned suff
     test->suffix                                         = suffix;
     *(twf_adapter_yield_t **) tunnelGetState(test->peer) = test;
     test->peer->fnInitU                                  = twfYieldIgnore;
-    test->peer->fnPauseU                                 = twfQueueYield;
+    test->peer->fnPayloadU                               = twfQueueYield;
     test->owner->fnEstD                                  = twfYieldIgnore;
-    test->chain                                 = twfChainCreate((tunnel_t *[]) {test->owner, test->peer}, 2, false);
+    test->chain = twfChainCreate((tunnel_t *[]) {test->owner, test->peer}, 2, false);
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
     {
         test->lines[i] = twfObservedLine(test->owner);
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(test->lines[i]), IP_PROTO_TCP);
         tunnelNextUpstreamInit(test->owner, test->lines[i]);
     }
-    tunnelNextUpstreamPause(test->owner, test->lines[0]);
+    tunnelNextUpstreamPayload(test->owner, test->lines[0], bufferpoolGetSmallBuffer(lineGetBufferPool(test->lines[0])));
     for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
         twfRequire(lineRunnableEventCount(test->lines[i]) == (unsigned) (i < suffix),
                    "failed to leave a worker yield pending");

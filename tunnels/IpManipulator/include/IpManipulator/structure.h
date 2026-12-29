@@ -3,7 +3,6 @@
 #include "wwapi.h"
 
 #include "flow_table.h"
-#include "net/routed_payload.h"
 
 /*
  * True when a packet line may join a retained group owned by @p owner_wid.
@@ -139,25 +138,23 @@ typedef enum ipmanipulator_config_validation_e
     kIpManipulatorConfigRejectSniBlenderWithPortGhost
 } ipmanipulator_config_validation_e;
 
-/* The chain keeps the worker line. Each retained packet owns its own
- * endpoints until handoff, even across a flow-table or worker transfer. */
+/* The chain owns the worker line. The buffer carries the packet's bytes and
+ * checksum request across flow-table and worker handoffs. */
 typedef struct ipmanipulator_captured_packet_s
 {
     line_t *line;
     sbuf_t *buf;
-    routing_context_t *route;
 } ipmanipulator_captured_packet_t;
 
 static inline ipmanipulator_captured_packet_t ipmanipulatorKeepPacket(line_t *line, sbuf_t *buf)
 {
-    return (ipmanipulator_captured_packet_t) {.line = line, .buf = buf, .route = lineCapturePayloadRoute(line)};
+    return (ipmanipulator_captured_packet_t) {.line = line, .buf = buf};
 }
 
 static inline void ipmanipulatorDiscardPacket(ipmanipulator_captured_packet_t *packet)
 {
     if (packet->buf != NULL)
         sbufDestroy(packet->buf);
-    lineDiscardPayloadRoute(packet->route);
     *packet = (ipmanipulator_captured_packet_t) {0};
 }
 
@@ -165,11 +162,10 @@ static inline void ipmanipulatorRecyclePacket(ipmanipulator_captured_packet_t *p
 {
     if (packet->buf != NULL)
         lineReuseBuffer(packet->line, packet->buf);
-    lineDiscardPayloadRoute(packet->route);
     *packet = (ipmanipulator_captured_packet_t) {0};
 }
 
-/* Consumes both payload and route. A foreign replay always returns to
+/* Consumes the payload. A foreign replay always returns to
  * normal egress on the packet owner. Any extra line hold stays with the caller. */
 bool ipmanipulatorReplayPacket(tunnel_t *t, ipmanipulator_captured_packet_t *packet, LineTaskFnWithBuf send);
 
@@ -189,7 +185,6 @@ typedef struct ipmanipulator_ordered_output_s
 {
     line_t           *line;
     sbuf_t           *buf;
-    routing_context_t *route;
     LineTaskFnWithBuf send;
     uint64_t          due_ms;
 } ipmanipulator_ordered_output_t;
@@ -407,7 +402,6 @@ typedef enum ipmanipulator_smuggle_fin_queue_direction_e
 
 typedef struct ipmanipulator_smuggle_fin_queued_packet_s
 {
-    routing_context_t                          *route;
     sbuf_t                                     *buf;
     ipmanipulator_smuggle_fin_queue_direction_e direction;
 } ipmanipulator_smuggle_fin_queued_packet_t;
@@ -586,10 +580,9 @@ enum
 
 WW_EXPORT void         ipmanipulatorDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *ipmanipulatorCreate(node_t *node);
-WW_EXPORT api_result_t ipmanipulatorApi(tunnel_t *instance, sbuf_t *message);
 
-void ipmanipulatorOnChain(tunnel_t *t, tunnel_chain_t *chain);
-void ipmanipulatorOnPrepair(tunnel_t *t);
+bool ipmanipulatorDescribe(tunnel_t *t, topology_t *graph);
+void ipmanipulatorOnPrepare(tunnel_t *t);
 void ipmanipulatorOnStart(tunnel_t *t);
 void ipmanipulatorOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void ipmanipulatorOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
@@ -598,10 +591,10 @@ void ipmanipulatorOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_contex
 void ipmanipulatorOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 
 void ipmanipulatorUpstreamInit(tunnel_t *t, line_t *l);
-void ipmanipulatorUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t ipmanipulatorUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void ipmanipulatorUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf);
 
-void ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t ipmanipulatorDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void ipmanipulatorDownstreamPayloadAfterDecode(tunnel_t *t, line_t *l, sbuf_t *buf);
 void ipmanipulatorDownstreamPayloadAfterSmuggleFin(tunnel_t *t, line_t *l, sbuf_t *buf);
 

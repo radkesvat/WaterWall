@@ -437,7 +437,7 @@ jobs:
       - name: Support tests
         if: matrix.preset == 'linux-gcc-x64'
         run: >
-          python3 tests/ci_ctest.py support --require linux_runtime_dependencies
+          python3 tests/ci_ctest.py support --require linux_runtime_dependencies tunnel_callback_dispatch_policy
           -- bash tests/run_test_lane.sh support build/${{ matrix.preset }} Release
       - name: Build test-only load fixture and provision reference peers
         if: matrix.preset == 'linux-gcc-x64'

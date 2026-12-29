@@ -3,6 +3,6 @@
 void keepaliveserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
 {
     keepaliveserver_lstate_t *ls = lineGetState(l, t);
-    if (spliceframereaderFrameActive(&ls->input) || spliceframereaderLength(&ls->input))
+    if (ls->reader.remaining != 0 || tunnelInputHasItem(t, l, true))
         tunnelFailLine(t, l);
 }

@@ -69,18 +69,16 @@ tunnel_t *httpserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->onLineCleanup = httpserverCleanupLine;
-    t->fnInitU    = &httpserverTunnelUpstreamInit;
-    t->fnFinishU  = &httpserverTunnelUpstreamFinish;
-    t->fnPayloadU = &httpserverTunnelUpstreamPayload;
-    t->fnPauseU   = &httpserverTunnelUpstreamPause;
-    t->fnResumeU  = &httpserverTunnelUpstreamResume;
+    t->onProtocolProgress = httpserverProgress;
+    t->onLineCleanup     = httpserverCleanupLine;
+    t->fnInitU           = &httpserverTunnelUpstreamInit;
+    t->fnFinishU         = &httpserverTunnelUpstreamFinish;
+    t->fnPayloadU        = &httpserverTunnelUpstreamPayload;
+    t->onRetryDownstream = httpserverWireReady;
 
     t->fnEstD     = &httpserverTunnelDownstreamEst;
     t->fnFinishD  = &httpserverTunnelDownstreamFinish;
     t->fnPayloadD = &httpserverTunnelDownstreamPayload;
-    t->fnPauseD   = &httpserverTunnelDownstreamPause;
-    t->fnResumeD  = &httpserverTunnelDownstreamResume;
 
     t->onDestroy = &httpserverTunnelDestroy;
 
@@ -94,10 +92,13 @@ tunnel_t *httpserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->required_input_upstream =
+        ts->version_mode == kHttpVersionModeHttp2 ? kHttpReceiveSliceBytes : kHttp1MaxHeaderBytes;
     httpserverSplitInitWorkers(ts);
     t->onWorkerStop = httpserverSplitWorkerStop;
     if (ts->h1_transport_mode == kHttpH1TransportSplit)
     {
+        t->separate_input_lines = true;
         tunnel_t *pipe_tunnel = pipetunnelCreate(t);
         if (! pipe_tunnel)
         {

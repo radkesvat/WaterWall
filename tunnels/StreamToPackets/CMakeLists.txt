@@ -2,9 +2,8 @@
 add_library(StreamToPackets STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
-                    instance/start.c
+                    instance/prepare.c
                     instance/stop.c
                     common/helpers.c
                     common/line_state.c
@@ -13,8 +12,6 @@ add_library(StreamToPackets STATIC
                     upstream/est.c
                     upstream/fin.c
                     upstream/payload.c
-                    upstream/pause.c
-                    upstream/resume.c
                     downstream/init.c
                     downstream/est.c
                     downstream/fin.c

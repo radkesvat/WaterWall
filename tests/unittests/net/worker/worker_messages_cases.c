@@ -14,7 +14,7 @@ enum
 typedef struct
 {
     line_t  *line;
-    unsigned controls, messages, customs, reversals, withdrawals;
+    unsigned controls, messages, customs, reversals;
     bool     in_message, next_root;
 } batch_boundary_t;
 
@@ -34,14 +34,16 @@ static void batchForward(tunnel_t *peer, line_t *line)
 {
     batch_boundary_t *probe = tunnelGetState(peer->prev);
     require(probe->in_message, "idle same-direction forward was delayed");
-    tunnelPrevDownstreamPause(peer, line);
+    tunnelPrevDownstreamEst(peer, line);
 }
 
-static void batchWithdraw(tunnel_t *peer, line_t *line)
+static input_result_t batchPayload(tunnel_t *peer, line_t *line, input_t *input)
 {
-    batch_boundary_t *probe = tunnelGetState(peer->prev);
-    require(! tunnelCanSend(peer, line, false) && ++probe->withdrawals == 1,
-            "closing source pressure was released twice or while open");
+    sbuf_t *buf = inputTake(input);
+    require(sbufGetLength(buf) == 1 && sbufGetRawPtr(buf)[0] == 1, "incorrect batch marker");
+    lineReuseBuffer(line, buf);
+    batchForward(peer, line);
+    return kInputReady;
 }
 
 static void batchFinish(tunnel_t *peer, line_t *line)
@@ -80,7 +82,11 @@ static void batchMessage(worker_t *worker, void *arg1, void *arg2, void *arg3)
     if (index == 0)
         tunnelNextUpstreamInit(owner, probe->line);
     else if (index == kWorkerMessageDrainBatchSize)
-        tunnelNextUpstreamPause(owner, probe->line);
+    {
+        sbuf_t *marker                     = bufferpoolGetSmallBuffer(lineGetBufferPool(probe->line));
+        *sbufAppendSpaceInPlace(marker, 1) = 1;
+        tunnelNextUpstreamPayload(owner, probe->line, marker);
+    }
     require(probe->reversals == index / kWorkerMessageDrainBatchSize && lineRunnableEventCount(probe->line) == 1,
             "queued callback ran between worker messages");
     probe->in_message = false;
@@ -100,10 +106,9 @@ void testWorkerMessageTunnelBoundary(void)
     tunnel_t *peer  = tunnelCreate(NULL, 0, 0);
     require(owner != NULL && peer != NULL, "batch tunnels");
     tunnelBind(owner, peer);
-    owner->fnPauseD              = batchReverse;
+    owner->fnEstD                = batchReverse;
     peer->fnInitU                = batchForward;
-    peer->fnPauseU               = batchForward;
-    peer->fnResumeU              = batchWithdraw;
+    peer->fnPayloadU             = batchPayload;
     peer->fnFinishU              = batchFinish;
     tunnel_t         *slots[]    = {owner, peer};
     tunnel_chain_t   *chain      = twfChainCreate(slots, 2, false);
@@ -134,7 +139,7 @@ void testWorkerMessageTunnelBoundary(void)
     require(wloopProcessEvents(loop, 0) >= 0 && probe->reversals == 2 && ! lineRunnableEventCount(probe->line),
             "retry did not settle the second reversal once");
     tunnelCloseFrom(owner, probe->line);
-    require(probe->withdrawals == 1, "closing edge retained delivered pressure");
+    require(! lineIsAlive(probe->line), "closing edge retained the batch line");
     twfReleaseObservedLine(probe->line);
     twfChainDestroy(chain);
     tunnelDestroy(peer);
@@ -1340,7 +1345,7 @@ void testAdmissionOpenIsOneWayAndChecked(void)
     incomplete.wid = 0;
     mutexInit(&incomplete.control_mutex);
     atomic_init(&incomplete.lifecycle, (w_atomic_int_value_t) kWorkerLifecycleInitialized);
-    atomic_init(&incomplete.resources_destroyed, false);
+    atomic_init(&incomplete.teardown_started, false);
     atomic_init(&incomplete.message_admission_open, false);
 
     require(! workerMessagesOpenAdmission(&incomplete), "message admission opened before loop/queue readiness");

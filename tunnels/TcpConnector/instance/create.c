@@ -6,14 +6,13 @@
 
 static void initializeTunnelCallbacks(tunnel_t *t)
 {
-    t->fnInitU    = &tcpconnectorTunnelUpstreamInit;
-    t->fnFinishU  = &tcpconnectorTunnelUpstreamFinish;
-    t->onLineCleanup = tcpAdapterCleanup;
-    t->fnPayloadU = &tcpconnectorTunnelUpstreamPayload;
-    t->fnPauseU   = &tcpconnectorTunnelUpstreamPause;
-    t->fnResumeU  = &tcpconnectorTunnelUpstreamResume;
+    t->fnInitU           = &tcpconnectorTunnelUpstreamInit;
+    t->fnFinishU         = &tcpconnectorTunnelUpstreamFinish;
+    t->onLineCleanup     = tcpAdapterCleanup;
+    t->fnPayloadU        = &tcpconnectorTunnelUpstreamPayload;
+    t->onRetryDownstream = tcpAdapterRetryRead;
 
-    t->onChain         = &tcpconnectorTunnelOnChain;
+    t->onDescribe      = &tcpconnectorTunnelDescribe;
     t->onStart         = &tcpconnectorTunnelOnStart;
     t->onWorkerQuiesce = &tcpconnectorTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &tcpconnectorTunnelOnWorkerStop;
@@ -24,33 +23,15 @@ static bool tcpconnectorCreateInternalDomainResolver(tunnel_t *t, node_t *node)
 {
     tcpconnector_tstate_t *ts = tunnelGetState(t);
 
-    ts->domain_resolver_settings = dnsPolicyCreateResolverSettings(&ts->dns_policy);
-
-    if (! nodeConfigureChild(&ts->domain_resolver_node,
-                             nodeDomainResolverGet(),
-                             node,
-                             ".domain-resolver",
-                             kNodeChildLinkNone,
-                             ts->domain_resolver_settings))
-    {
-        LOGF("TcpConnector: failed to configure internal DomainResolver node");
+    if (! domainresolverCreateChild(&ts->domain_resolver, node, &ts->dns_policy))
         return false;
-    }
 
-    ts->domain_resolver_tunnel = nodemanagerCreateTunnelInstance(&ts->domain_resolver_node);
-    if (ts->domain_resolver_tunnel == NULL)
-    {
-        LOGF("TcpConnector: failed to create internal DomainResolver");
-        return false;
-    }
-
-    domainresolverTunnelUseLineStrategy(ts->domain_resolver_tunnel, true);
-    domainresolverTunnelSetPrepareHook(ts->domain_resolver_tunnel,
+    domainresolverTunnelUseLineStrategy(ts->domain_resolver.instance, true);
+    domainresolverTunnelSetPrepareHook(ts->domain_resolver.instance,
                                        t,
                                        sizeof(tcpconnector_prepared_connection_t),
                                        tcpconnectorDomainResolverPrepare,
                                        NULL);
-    ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
     return true;
 }
 
@@ -88,7 +69,6 @@ static bool parseBasicSettings(tcpconnector_tstate_t *state, const cJSON *settin
     };
     if (! dnsPolicyParseSettings(&state->dns_policy, settings, &dns_defaults, "TcpConnector->settings"))
         return false;
-    state->domain_strategy = state->dns_policy.strategy;
     getIntFromJsonObjectOrDefault(&(state->fwmark), settings, "fwmark", kFwMarkInvalid);
     state->send_buffer_size_set = cJSON_GetObjectItemCaseSensitive(settings, "large-send-buffer") != NULL;
     state->recv_buffer_size_set = cJSON_GetObjectItemCaseSensitive(settings, "large-recv-buffer") != NULL;
@@ -153,7 +133,7 @@ static bool parseDestinationSocketOptions(tcpconnector_destination_t *destinatio
     getBoolFromJsonObjectOrDefault(
         &destination->option_tcp_fast_open, settings, "fastopen", state->option_tcp_fast_open);
     getIntFromJsonObjectOrDefault(&destination->fwmark, settings, "fwmark", state->fwmark);
-    enum domain_strategy domain_strategy = (enum domain_strategy) state->domain_strategy;
+    enum domain_strategy domain_strategy = state->dns_policy.strategy;
     if (! dnsPolicyParseStrategyOverride(&domain_strategy, settings, state->dns_policy.resolve, error_path))
         return false;
     destination->domain_strategy      = domain_strategy;
@@ -196,18 +176,16 @@ static bool parseDestinationSocketOptions(tcpconnector_destination_t *destinatio
     return true;
 }
 
-static bool parseDestinationWeight(const cJSON *settings, int index, uint32_t *weight)
+static bool parseDestinationWeight(const cJSON *settings, const char *error_path, uint32_t *weight)
 {
-    const cJSON *jweight = cJSON_GetObjectItemCaseSensitive(settings, "weight");
-    if (! cJSON_IsNumber(jweight) || jweight->valueint <= 0 || jweight->valuedouble != (double) jweight->valueint)
+    int64_t value;
+    if (jsonGetObjectIntegerInRange(settings, "weight", 1, UINT32_MAX, &value) != kJsonValuePresent)
     {
-        LOGF("JSON Error: TcpConnector->settings->addresses[%d]->weight (positive integer field) : The value was empty "
-             "or invalid",
-             index);
+        LOGF("JSON Error: %s->weight must be an integer between 1 and 4294967295", error_path);
         return false;
     }
 
-    *weight = (uint32_t) jweight->valueint;
+    *weight = (uint32_t) value;
     return true;
 }
 
@@ -299,26 +277,25 @@ static bool parseDestinationAddress(dynamic_value_t *dest_addr_selected, address
 static bool parseDestinationPort(dynamic_value_t *dest_port_selected, address_context_t *constant_dest_addr,
                                  const cJSON *settings, const char *error_path)
 {
-    *dest_port_selected =
-        parseDynamicNumericValueFromJsonObject(settings, "port", 2, "src_context->port", "dest_context->port");
-
-    if (dest_port_selected->status == kDvsEmpty)
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(settings, "port");
+    int64_t      port;
+    if (jsonGetIntegerInRange(item, 1, UINT16_MAX, &port))
     {
-        LOGF("JSON Error: %s->port (number field) : The vaule was empty or invalid", error_path);
-        return false;
+        *dest_port_selected = (dynamic_value_t) {.status = kDvsConstant, .integer = (uint32_t) port};
+        addresscontextSetPort(constant_dest_addr, (uint16_t) port);
+        return true;
+    }
+    if (cJSON_IsString(item))
+    {
+        *dest_port_selected =
+            parseDynamicNumericValueFromJsonObject(settings, "port", 2, "src_context->port", "dest_context->port");
+        if (dest_port_selected->status != kDvsEmpty)
+            return true;
     }
 
-    if (dest_port_selected->status == kDvsConstant)
-    {
-        if (dest_port_selected->integer == 0 || dest_port_selected->integer > UINT16_MAX)
-        {
-            LOGF("JSON Error: %s->port (number field) : expected a valid port number", error_path);
-            return false;
-        }
-        addresscontextSetPort(constant_dest_addr, (uint16_t) dest_port_selected->integer);
-    }
-
-    return true;
+    LOGF("JSON Error: %s->port must be an integer between 1 and 65535, src_context->port or dest_context->port",
+         error_path);
+    return false;
 }
 
 static void cleanupDestinationArray(tcpconnector_tstate_t *state)
@@ -393,7 +370,7 @@ static bool parseDestinationArray(tcpconnector_tstate_t *state, const cJSON *set
                                       error_path) ||
             ! parseDestinationPort(
                 &destination->dest_port_selected, &destination->constant_dest_addr, entry, error_path) ||
-            ! parseDestinationWeight(entry, index, &destination->weight) ||
+            ! parseDestinationWeight(entry, error_path, &destination->weight) ||
             ! parseDestinationSocketOptions(destination, state, entry, error_path))
         {
             cleanupDestinationArray(state);

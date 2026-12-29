@@ -88,9 +88,8 @@ WW_MUST_USE worker_message_submit_result_e sendWorkerMessageForceQueueWithCleanu
 WW_MUST_USE worker_message_submit_result_e sendWorkerMessageForceQueueRetainOnRefusal(
     wid_t wid, WorkerMessageCallback cb, WorkerMessageCleanupCallback cleanup, void *arg1, void *arg2, void *arg3);
 
-// Same as above but with a delay in ms. delay=0 means next event-loop iteration.
-// Note, order of execution is not guaranteed for messages with the same delay, so if you need to guarantee order,
-// use your own FIFO queue (like buffer_queue_t forexample).
+// Zero delay force-queues the message. Positive delays arm independent
+// timers with no ordering guarantee for equal deadlines. Use a FIFO for ordered work.
 void sendWorkerMessageTimed(wid_t wid, WorkerMessageCallback cb, uint32_t delay_ms, void *arg1, void *arg2, void *arg3);
 /* Accepted work runs its callback or receives one typed cancellation cleanup. */
 WW_MUST_USE worker_message_submit_result_e sendWorkerMessageTimedWithCleanup(wid_t wid, WorkerMessageCallback cb,

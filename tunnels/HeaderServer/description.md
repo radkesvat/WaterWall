@@ -14,7 +14,7 @@ It supports five modes.
 - consume the WaterWall 1-byte TCP/UDP header and set the destination transport to the decoded TCP or UDP
 - consume a 16-byte line mark and leave the carrier on TCP
 - consume HAProxy PROXY protocol v1 or v2 and write the advertised client IPv4 and port into `src_context`
-- set a constant destination port at startup and on each upstream datagram
+- set a constant destination port once during `Init`
 
 Header-parsing modes read a byte stream. A protocol override publishes TCP or UDP
 on its output. Line-mark, port-header and PROXY modes continue on a stream. Constant-port mode preserves streams and
@@ -114,7 +114,7 @@ Accepted values:
 | `"line->dest_ctx->protocol"` | Alias for `"dest_context->protocol"`. |
 | `"line-mark"` | Read exactly 16 raw bytes and assign them to the line before the next Init. |
 | `"proxy-protocol->source-fields"` | Read PROXY protocol v1 or v2, then set `src_ctx.ip` and `src_ctx.port`. |
-| `1` through `65535` | Set this port at startup and on each upstream datagram. |
+| `1` through `65535` | Set this port once during `Init`. |
 
 Startup fails if `override` is missing, is not one of the accepted strings, or
 is a number outside `1` through `65535`.
@@ -246,9 +246,8 @@ a big-endian port and written to:
 lineGetDestinationAddressContext(line)->port
 ```
 
-Upstream `Init` is intentionally delayed until the header is decoded. Payload
-bytes are staged in a `buffer_stream_t`, so the 2-byte header may arrive split
-across payload callbacks.
+Upstream `Init` waits until the two-byte header is complete. If the bytes
+arrive separately, WaterWall retains the first byte for the next read.
 
 Decoded ports below `10` are rejected to preserve the tunnel's existing
 conservative close behavior.
@@ -318,10 +317,9 @@ During upstream `Init`, it sets:
 lineGetDestinationAddressContext(line)->port = configured port
 ```
 
-Then it immediately forwards upstream `Init` to `next`. All upstream payload is
-forwarded unchanged. If the incoming line allows UDP, the server stays active
-and applies this port to every datagram, including the first queued one.
-The address can still change with each datagram.
+Then it forwards upstream `Init` and becomes transparent for TCP and UDP.
+A later node can refine the destination again. That decision applies to
+queued datagrams and all subsequent input on this line.
 
 ## Implementation details
 
@@ -329,23 +327,19 @@ The address can still change with each datagram.
 
 The server publishes the chosen context before submitting the next `Init`.
 Constant-port mode does this immediately. Parsing modes wait for the full header.
-The server submits any outstanding upstream `Pause` and the original
-tail. A `Resume` received before opening clears that Pause. A `Resume`
-or new input submitted during Init follows the tail.
+The next node sees current backpressure when its `Init` begins. The server sends the original tail before input submitted during `Init`.
 
-Except for the UDP port override, the server releases its parser after submitting the tail and remains attached as a
+The server releases its parser after submitting any tail and remains attached as a
 transparent relay. A response or `Finish` submitted during the next `Init` can
-arrive after this handoff. Repeated `Est`, `Pause` and `Resume` still pass through.
+arrive after this handoff. Repeated `Est` notifications still pass through.
 
 ### Direction Behavior
 
 | Direction | Delayed header modes |
 | --- | --- |
-| upstream `Init` | Initialize local state, but delay `next` init until the configured header is decoded. |
-| upstream payload before header | Buffer until the full configured header is available. |
+| upstream `Init` | Select TCP and defer `Init` to the next node until the header is complete. Only PROXY mode needs private line state. |
+| upstream payload before header | Read the header from the stream as bytes arrive. Forward any remaining payload after `Init`. |
 | upstream payload after header | Forward to `next`. |
-| upstream pause/resume before header | Keep the latest outstanding pause. A resume clears it. |
-| upstream pause/resume after header | Forward to `next`. |
 | downstream callbacks before header | No next participant has joined yet. |
 | downstream callbacks after header | Forward to the previous node. |
 
@@ -358,18 +352,20 @@ readiness.
 ### Finish Behavior
 
 `HeaderServer` borrows the line. A malformed header causes local close.
-A received `Finish` releases any incomplete header and travels only in its
-incoming direction. A branch that never received `Init` receives no `Finish`.
+An upstream `Finish` before the required header is complete aborts
+the line. A branch that never received `Init` receives no `Finish`.
 After handoff, the dispatcher forwards `Finish` through this hop once.
 
 ### Splice Support
 
-`HeaderServer` advertises `kNodeFlagSupportsSplice`. While waiting for a WaterWall
-port, protocol, line-mark or PROXY header, it materializes each nonempty
-payload with `sbufEnsureOrdinary()` before passing it to BufferStream. This also
-preserves any application bytes coalesced with the header. Once header routing
-is complete, both directions and the worker FIFO preserve
-opaque splice buffers. Constant-port mode needs no payload inspection.
+`HeaderServer` advertises `kNodeFlagSupportsSplice`. It reads port,
+protocol and line-mark fields from WaterWall stream input. The PROXY v1
+line is limited to 108 bytes. For PROXY v2, the server reads the 28 fixed
+bytes and skips the declared options as they arrive. It updates the source
+only after receiving the entire header.
+
+A coalesced application tail can stay in its pipe. WaterWall submits it
+before subsequent input. Constant-port mode needs no payload inspection.
 
 It does not request ordinary reads during temporary header parsing: read
 preferences last for the whole line and would also disable later splice reads.

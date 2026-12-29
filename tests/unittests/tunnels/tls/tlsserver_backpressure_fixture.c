@@ -9,17 +9,18 @@
  * CTest: waterwall.muxclient_tlsserver_close_backpressure_unit
  */
 #include "TlsServer/structure.h"
+#include "tunnel_flow_advanced.h"
 
 #include "../mux/mux_tls_close_backpressure_fixture.h"
 
 /* Observe the actual TLS entry. An intermediate tunnel could accept and
  * forward plaintext while this receiver remained blocked. */
-void __real_tlsserverTunnelDownstreamPayload(tunnel_t *tls, line_t *child, sbuf_t *buf);
-void __wrap_tlsserverTunnelDownstreamPayload(tunnel_t *tls, line_t *child, sbuf_t *buf);
-void __wrap_tlsserverTunnelDownstreamPayload(tunnel_t *tls, line_t *child, sbuf_t *buf)
+input_result_t __real_tlsserverTunnelDownstreamPayload(tunnel_t *tls, line_t *child, input_t *input);
+input_result_t __wrap_tlsserverTunnelDownstreamPayload(tunnel_t *tls, line_t *child, input_t *input);
+input_result_t __wrap_tlsserverTunnelDownstreamPayload(tunnel_t *tls, line_t *child, input_t *input)
 {
-    mxbObservePlaintext(tls, child, buf);
-    __real_tlsserverTunnelDownstreamPayload(tls, child, buf);
+    mxbObservePlaintext(tls, child, streamArrival(inputStream(input)));
+    return __real_tlsserverTunnelDownstreamPayload(tls, child, input);
 }
 
 void mxbTlsServerCreate(mxb_fixture_t *fixture)
@@ -29,12 +30,12 @@ void mxbTlsServerCreate(mxb_fixture_t *fixture)
 
 void mxbTlsServerPauseWire(mxb_fixture_t *fixture)
 {
-    tunnelNextUpstreamPause(fixture->wire, fixture->child);
+    tunnelHoldPressure(fixture->wire, fixture->child, false);
 }
 
 void mxbTlsServerResumeWire(mxb_fixture_t *fixture)
 {
-    tunnelNextUpstreamResume(fixture->wire, fixture->child);
+    tunnelReleaseInput(fixture->wire, fixture->child, false);
 }
 
 size_t mxbTlsServerShapedBytes(const mxb_fixture_t *fixture)
@@ -45,5 +46,6 @@ size_t mxbTlsServerShapedBytes(const mxb_fixture_t *fixture)
 
 bool mxbTlsServerProducerPaused(const mxb_fixture_t *fixture)
 {
-    return ((tlsserver_lstate_t *) lineGetState(fixture->child, fixture->tls))->shaping_producer_paused;
+    return tunnelInputHeld(fixture->tls, fixture->child, false) ||
+           tunnelConsumerPaused(fixture->tls, fixture->child, false);
 }

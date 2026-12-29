@@ -1,8 +1,9 @@
+#include "tunnel_flow_advanced.h"
 /*
  * waterwall.simple_relay_lifecycle_unit
  * The same mixed-role chain carries independent normal lines and the actual
  * worker packet line. Check terminal behavior and retirement on both. A
- * separate Template path exercises the normal callbacks in each direction.
+ * separate path exercises both normal relay constructors in each direction.
  */
 #include "BlackHole/interface.h"
 #include "LoggerTunnel/interface.h"
@@ -51,18 +52,22 @@ static sbuf_t *makePayload(line_t *l)
     return buf;
 }
 
-static void echo(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t echo(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     ++upstream;
     tunnelPrevDownstreamPayload(t, l, buf);
+    return kInputReady;
 }
 
-static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receive(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(t == owner && sbufGetLength(buf) == 3 && memoryCompare(sbufGetRawPtr(buf), "abc", 3) == 0,
                "relay changed payload or recipient");
     ++downstream;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void setUpOwner(void)
@@ -72,8 +77,8 @@ static void setUpOwner(void)
     owner->fnEstD     = recordEst;
     owner->fnFinishD  = recordFinish;
     owner->fnPayloadD = receive;
-    owner->fnPauseD   = recordPause;
-    owner->fnResumeD  = recordResume;
+    owner->fnPacketPauseD  = recordPause;
+    owner->fnPacketResumeD = recordResume;
     established = finishes = upstream = downstream = pauses = resumes = 0;
 }
 
@@ -97,9 +102,11 @@ static void testSink(bool active)
     if (! active)
     {
         tunnelNextUpstreamPayload(owner, packet, makePayload(packet));
+        tunnelPacketNextUpstreamPause(owner, packet);
+        tunnelPacketNextUpstreamResume(owner, packet);
         tunnelNextUpstreamEst(owner, packet);
         tunnelNextUpstreamFinish(owner, packet);
-        twfRequire(finishes == 0, "passive sink reflected packet Finish");
+        twfRequire(! pauses && ! resumes && ! finishes, "passive sink reflected packet control");
     }
     twfRequire(lineIsAlive(packet) && twfLineRefCount(packet) == 1, "sink retired a chain-owned line");
 
@@ -111,8 +118,10 @@ static void testSink(bool active)
     {
         twfRequire(lineTunnelIsAttached(l, terminal), "passive sink never attached");
         tunnelNextUpstreamPayload(owner, l, makePayload(l));
+        tunnelHoldDownstreamInput(owner, l);
+        tunnelReleaseDownstreamInput(owner, l);
         tunnelCloseFrom(owner, l);
-        twfRequire(finishes == 0, "sink reflected normal Finish");
+        twfRequire(! pauses && ! resumes && ! finishes, "passive sink reflected normal control");
     }
     twfReleaseObservedLine(l);
     twfRequire(lineIsAlive(packet) && twfLineRefCount(packet) == 1, "normal retirement changed the packet line");
@@ -165,14 +174,19 @@ static void testMergedSink(bool active)
     memoryFree(descriptor.type);
 }
 
-static void testRelay(void)
+static void testRelay(bool logging)
 {
+    twfSetCase(logging ? "LoggerTunnel relay" : "Template relay");
     setUpOwner();
-    node_t    descriptor = nodeTemplateGet();
-    tunnel_t *relay      = descriptor.createHandle(&descriptor);
-    twfRequire(relay != NULL, "create Template relay");
-    twfRequire(tunnelGetStateSize(relay) == 0 && tunnelGetLineStateSize(relay) == 0 && relay->onLineCleanup == NULL,
-               "Template reserved protocol state or registered cleanup");
+    node_t descriptor = logging ? nodeLoggerTunnelGet() : nodeTemplateGet();
+    // Opaque three-byte samples are below the IPv4 minimum, so no file is created.
+    if (logging)
+        descriptor.node_settings_json = cJSON_Parse("{\"mode\":\"tcp-payload-file\"}");
+    tunnel_t *relay = descriptor.createHandle(&descriptor);
+    twfRequire(relay != NULL, "create relay");
+    twfRequire((logging || tunnelGetStateSize(relay) == 0) && tunnelGetLineStateSize(relay) == 0 &&
+                   relay->onLineCleanup == NULL,
+               "relay reserved unnecessary protocol state or registered cleanup");
     twf_trace_t trace = {0};
     tunnel_t   *next  = twfCreateNextTunnel(&trace);
     next->fnInitU     = ready;
@@ -184,19 +198,37 @@ static void testRelay(void)
     line_t         *l      = twfObservedLine(owner);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l), IP_PROTO_TCP);
     tunnelNextUpstreamInit(owner, l);
-    twfRequire(lineCanStartWork(l, relay) && lineTunnelIsAttached(l, next), "Template missed Init");
+    twfRequire(lineCanStartWork(l, relay) && lineTunnelIsAttached(l, next), "relay missed Init");
     for (unsigned i = 0; i < 2; ++i)
     {
         tunnelPrevDownstreamEst(next, l);
-        tunnelNextUpstreamPause(owner, l);
-        tunnelPrevDownstreamPause(next, l);
-        tunnelNextUpstreamResume(owner, l);
-        tunnelPrevDownstreamResume(next, l);
+        tunnelHoldDownstreamInput(owner, l);
+        tunnelHoldUpstreamInput(next, l);
+        twfRequire(tunnelConsumerPaused(owner, l, true) && tunnelConsumerPaused(next, l, false),
+                   "relay lost bidirectional holds");
+        tunnelReleaseDownstreamInput(owner, l);
+        tunnelReleaseUpstreamInput(next, l);
+        twfRequire(! tunnelConsumerPaused(owner, l, true) && ! tunnelConsumerPaused(next, l, false),
+                   "relay retained a released hold");
         tunnelNextUpstreamPayload(owner, l, makePayload(l));
     }
-    twfRequireEqualText(trace.seq, "URUR", "Template lost upstream pressure");
-    twfRequire(established == 2 && upstream == 2 && downstream == 2 && pauses == 2 && resumes == 2,
-               "Template lost a repeated signal or payload");
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        tunnelHoldDownstreamInput(owner, l);
+        tunnelHoldUpstreamInput(next, l);
+        twfRequire(tunnelConsumerPaused(owner, l, true) && tunnelConsumerPaused(next, l, false),
+                   "relay lost bidirectional holds");
+    }
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        tunnelReleaseDownstreamInput(owner, l);
+        tunnelReleaseUpstreamInput(next, l);
+        twfRequire(! tunnelConsumerPaused(owner, l, true) && ! tunnelConsumerPaused(next, l, false),
+                   "relay retained a released hold");
+    }
+    twfRequireEqualText(trace.seq, "", "normal pressure generated packet events");
+    twfRequire(established == 2 && upstream == 2 && downstream == 2 && ! pauses && ! resumes,
+               "relay lost a repeated signal or payload");
 
     line_t *udp = twfObservedLine(owner);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(udp), IP_PROTO_UDP);
@@ -214,6 +246,7 @@ static void testRelay(void)
     relay->onDestroy(relay, wwLifecycleStartupRollback());
     tunnelDestroy(next);
     tunnelDestroy(owner);
+    cJSON_Delete(descriptor.node_settings_json);
     memoryFree(descriptor.type);
 }
 
@@ -228,7 +261,8 @@ int main(void)
     twfSetCase("BlackHole accepts two distinct normal predecessors");
     testMergedSink(false);
     testMergedSink(true);
-    TEST_RUN_CASE(testRelay);
+    testRelay(false);
+    testRelay(true);
     twfWorkerEnvTeardown(&env);
     return 0;
 }

@@ -2,6 +2,22 @@
 
 #include "loggers/network_logger.h"
 
+bool domainresolverCreateChild(node_t *child, const node_t *owner, const dns_policy_t *policy)
+{
+    assert(child->type == NULL && child->instance == NULL);
+    if (nodeConfigureChild(child, nodeDomainResolverGet(), owner, ".domain-resolver", NULL))
+    {
+        child->node_settings_json = dnsPolicyCreateResolverSettings(policy);
+        child->instance           = nodemanagerCreateTunnelInstance(child);
+        if (child->instance != NULL)
+            return true;
+    }
+
+    LOGF("%s: failed to create internal DomainResolver", configPolicyDiagnostic(owner->type ? owner->type : "Node"));
+    domainresolverDestroyChild(child);
+    return false;
+}
+
 static void domainresolverLineCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
     domainresolver_lstate_t *ls = lineGetState(line, t);
@@ -19,24 +35,26 @@ tunnel_t *domainresolverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->onLineCleanup = domainresolverLineCleanup;
-    t->fnInitU    = &domainresolverTunnelUpstreamInit;
-    t->fnFinishU  = &domainresolverTunnelUpstreamFinish;
-    t->fnPayloadU = &domainresolverTunnelUpstreamPayload;
-    t->fnPauseU   = &domainresolverTunnelUpstreamPause;
-    t->fnResumeU  = &domainresolverTunnelUpstreamResume;
+    t->onProtocolProgress = domainresolverProgress;
+    t->onLineCleanup   = domainresolverLineCleanup;
+    t->onRetryUpstream = domainresolverDrainPending;
+    t->fnInitU         = &domainresolverTunnelUpstreamInit;
+    t->fnFinishU       = &domainresolverTunnelUpstreamFinish;
+    t->fnPayloadU      = &domainresolverTunnelUpstreamPayload;
+    t->fnPacketPauseU  = &domainresolverTunnelUpstreamPause;
+    t->fnPacketResumeU = &domainresolverTunnelUpstreamResume;
 
-    t->fnEstD     = &domainresolverTunnelDownstreamEst;
-    t->fnFinishD  = &domainresolverTunnelDownstreamFinish;
-    t->fnPayloadD = &domainresolverTunnelDownstreamPayload;
-    t->fnPauseD   = &domainresolverTunnelDownstreamPause;
-    t->fnResumeD  = &domainresolverTunnelDownstreamResume;
+    t->fnEstD          = &domainresolverTunnelDownstreamEst;
+    t->fnFinishD       = &domainresolverTunnelDownstreamFinish;
+    t->fnPayloadD      = &domainresolverTunnelDownstreamPayload;
+    t->fnPacketPauseD  = &domainresolverTunnelDownstreamPause;
+    t->fnPacketResumeD = &domainresolverTunnelDownstreamResume;
 
-    t->onChain         = &domainresolverTunnelOnChain;
-    t->onIndex         = &domainresolverTunnelOnIndex;
-    t->onWorkerQuiesce = &domainresolverTunnelOnWorkerQuiesce;
-    t->onWorkerStop    = &domainresolverTunnelOnWorkerStop;
-    t->onDestroy       = &domainresolverTunnelDestroy;
+    t->onDescribe         = domainresolverTunnelDescribe;
+    t->onValidateTopology = domainresolverTunnelValidateTopology;
+    t->onWorkerQuiesce    = &domainresolverTunnelOnWorkerQuiesce;
+    t->onWorkerStop       = &domainresolverTunnelOnWorkerStop;
+    t->onDestroy          = &domainresolverTunnelDestroy;
 
     domainresolver_tstate_t *ts       = tunnelGetState(t);
     const cJSON             *settings = node->node_settings_json;

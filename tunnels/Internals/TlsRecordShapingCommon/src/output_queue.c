@@ -50,7 +50,6 @@ void tlsrecordshapingOutputQueueDestroy(tlsrecordshaping_output_queue_t *queue)
         return;
     }
 
-    tunnelCancelFeedback(&queue->wire_ready);
     tls_delay_queue_t_drop(&queue->storage->pending_delays);
     tls_delay_queue_t_drop(&queue->storage->committed_delays);
     sbuf_t *record;

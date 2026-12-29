@@ -195,6 +195,10 @@ still cause final dispatch admission to drop the reply under persistent
 overload. The server also discards any still-held packet if the line closes or
 the binding retires.
 
+Each ingress worker shares its line's current availability with the worker
+that handles outgoing packets. A later hold can stop new admissions.
+A datagram already accepted for output may still reach the same live peer.
+
 A new UDP endpoint uses one unauthenticated ingress slot until it proves a peer.
 Several peers can share an authenticated endpoint. After its last peer retires
 or moves, that endpoint may wait for a new proof. When slots run out, the

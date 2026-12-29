@@ -1,14 +1,15 @@
 #include "internal.h"
 #include "tunnel_dispatch.h"
 
-void vmessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t vmessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t               *buf = inputTake(input);
     vmessserver_lstate_t *ls = lineGetState(l, t);
 
     if (UNLIKELY(ls->phase == kVmessServerPhaseClosing))
     {
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
 
     if (ls->line_kind == kVmessServerLineKindUdpRemote || ls->line_kind == kVmessServerLineKindTcpService)
@@ -18,7 +19,7 @@ void vmessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (UNLIKELY(client_l == NULL || ! tunnelDispatchAdmitCallback(client_l, t)))
         {
             lineReuseBuffer(l, buf);
-            return;
+            return kInputReady;
         }
 
         vmessserver_lstate_t *client = lineGetState(client_l, t);
@@ -31,7 +32,7 @@ void vmessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
              tunnelOutputSealed(t, client_l, false)))
         {
             lineReuseBuffer(l, buf);
-            return;
+            return kInputReady;
         }
 
         const size_t length = sbufGetLength(buf);
@@ -49,7 +50,7 @@ void vmessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             {
                 vmessserverDrop(client, kVmessServerReasonUdpOversize);
                 lineReuseBuffer(l, buf);
-                return;
+                return kInputReady;
             }
             buffer_pool_t *pool = lineGetBufferPool(l);
             sbuf_t *wrapped     = bufferpoolGetBestFit(pool, (prefix + length), bufferpoolGetLargeBufferPadding(pool));
@@ -65,9 +66,10 @@ void vmessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             buf = wrapped;
         }
         vmessserverForwardResponse(ls, buf, length);
-        return;
+        return kInputReady;
     }
 
     assert(ls->phase == kVmessServerPhaseFallback);
     tunnelPrevDownstreamPayload(t, l, buf);
+    return kInputReady;
 }

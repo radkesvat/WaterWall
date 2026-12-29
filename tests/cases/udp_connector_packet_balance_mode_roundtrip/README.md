@@ -28,4 +28,6 @@
 
 This case verifies that `UdpConnector` accepts `balance-mode: "packet"` with multiple weighted `localhost` domain targets,
   resolves those targets through the local domain-resolution path, and preserves packet integrity while balancing packets across several UDP loopback
-  listener ports.
+  listener ports. The client sends all eleven requests with a 20 ms delay
+  between packets. Two consecutive selections of the same listener can
+  otherwise reach it while the previous packet is still being published.

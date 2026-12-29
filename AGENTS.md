@@ -73,70 +73,74 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
    Owning a socket or device does not imply owning its line.
 2. Respect [tunnel state isolation](WaterWall-Docs/docs/05-devguides/doc1.mdx#tunnel-state-isolation).
    Never access another tunnel's private `tstate`, `lstate` or resources.
-   Send flow events through directional helpers. For other interactions use
-   explicitly shared metadata or documented interfaces. Rely on this contract
-   when simplifying code. Fix violations at their source. Avoid checks that
-   exist solely to accommodate a violation.
+   Use directional helpers for flow, shared metadata or documented interfaces
+   otherwise. Fix violations at their source. Avoid checks solely to mask them.
 3. Upstream goes toward `next`, downstream toward `prev`. Use
    `tunnelNextUpstream*` / `tunnelPrevDownstream*` for neighbors and
    `tunnelUpstream*` / `tunnelDownstream*` for resolved targets. Never invoke
    or capture flow callback fields directly. Transform role never reverses flow.
-4. On normal lines send `Init` only upstream and `Est` only downstream. Only
-   worker packet lines allow the reverse directions. Initialize per-line
-   state in `Init`. Never hide unsafe ordering behind an `initialized` flag.
+4. Normal lines carry upstream Init, downstream Est, Payload and Finish.
+   Reverse Init/Est and Pause/Resume events are packet-only. Initialize each
+   slot in Init. Never mask unsafe ordering with an `initialized` flag.
 5. [Dispatch](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#directional-dispatch)
-   runs one line at a time per worker. On a normal line each exact slot runs
-   one callback at a time. Same-direction forwards to idle slots can nest.
-   Calls to self or any active ancestor, older work at the receiver, reversals
-   and other lines (even Init) wait until the outer callback returns.
-   Workers rotate runnable lines, serving each line's earliest eligible
-   event. Never infer cross-line ordering from turns. Never drain inside a
-   handler. The current frame protects its slot across ordinary forwards.
+   runs one line per worker and one callback per normal slot at a time.
+   Same-direction forwards to idle slots can nest. Self, active ancestors
+   and receivers with earlier work wait for outer return, as do reversals
+   and other lines (even Init). Ready lines rotate. Each serves its earliest
+   eligible event. Never infer cross-line order or drain in a handler.
    [Rely on dispatcher guarantees](WaterWall-Docs/docs/05-devguides/part5-tunnel-anatomy.mdx#avoiding-redundant-checks-and-state).
-   Add tunnel state or callbacks only for distinct obligations.
-   Keep one route per stream. Use the helpers without per-send references,
-   life checks or manual scheduling. Apply protocol limits at delivery.
-   Checked Payload admission transfers ownership even on refusal. A queued
-   grant can be canceled before delivery. Protect shared resources independently.
-   Outside a protected operation or on another line, retain it if continuing and
-   verify survival. Use `lineCanStartWork(line, t)` for slot checks. On an
-   [independent wake](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#deadline-admission)
-   check admission on each line that still owns work. Validate any resource
-   that can detach. [Wait for feedback](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#waiting-for-feedback)
-   before decisions that depend on queued replies. After a false `lineCallWithRef*`
-   result, touch neither the line nor its destroyed state.
-6. On a [normal line](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#managed-close)
-   forward ordinary events directly. WW rejects new sends across sealed edges.
-   Never start or wait for work toward a finished side. On each tunnel
-   register `onLineCleanup` once for owned resources. Use `tunnelCloseFrom(self, line)`
-   for local close. Never close a neighbor on its behalf. A finished middle
-   protocol may call `tunnelMakeTransparent(self, line)` after its last send
-   and return only if the defaults suffice for all queued and future events,
-   including datagram routes. The forwarding slot stays attached. Requests on
-   another line close independent admission immediately and defer cleanup
-   behind earlier submissions. A received Finish can win. It waits for earlier
-   input. Submit final output and return, or call `tunnelDeferFinish` and
-   keep only required drain work until `tunnelCompleteFinish`. WW propagates
-   normal Finish and runs cleanup once. The first close fixes the deadline.
-   Call `tunnelFailLine` on loss of required stream bytes. Abort cancels work
-   and forces cleanup after the active traversal. The last participant and
-   lifetime hold release the creator reference.
+   Add state or hooks only for distinct duties. One logical flow per normal
+   line. Decide each hop before forwarding Init. Never retarget between
+   Payloads or copy routes per buffer.
+   The frame protects its slot across ordinary forwards without per-send
+   references, life checks or scheduling. Apply protocol limits at delivery.
+   Queued grants can be canceled. Protect shared resources separately.
+   If continuing outside a protected call or on another line, retain it
+   and check survival.
+   Use [protected entry](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#protected-entry)
+   for independent wakes. Check linked owners and detachable resources.
+   Query slots with `lineCanStartWork(line, t)`.
+   [Request protocol progress](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#waiting-for-feedback)
+   before relying on queued replies. If `lineCallWithRef*` returns false,
+   touch neither line nor state.
+6. On [normal lines](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#managed-close)
+   forward directly. WW rejects new sends across sealed edges. Never start or wait
+   for work toward a finished side. Register `onLineCleanup` once per tunnel
+   with resources. Close only your slot with `tunnelCloseFrom(self, line)`.
+   After final send and drain, a middle hop may call
+   `tunnelMakeTransparent(self, line)` and return only if defaults cover
+   queued and future events. It stays attached.
+   Cross-line requests bar independent work immediately and queue cleanup
+   behind earlier submissions. Received Finish can win. It waits for earlier
+   input. Submit final output and return, or `tunnelDeferFinish` and keep only
+   required drains until `tunnelCompleteFinish`. Deferred writers use
+   `tunnelWriteDrain`. WW forwards Finish and cleans up once. First close
+   fixes the deadline. On required stream loss call `tunnelFailLine`.
+   Abort cancels work and forces cleanup after traversal. The last participant
+   and lifetime hold release the creator reference.
 7. Only worker packet lines allow `tunnelBypassLine()`. Only
-   `tunnelchainDestroy()` releases them. Classify packet Finish as
-   fatal, forwarded or intentionally absorbed for the exact role and direction.
-8. Forwarding transfers `sbuf_t` ownership. Recycle only locally owned buffers
-   through the correct pool. Check actual headroom and advertised
-   `required_padding_left` before prepending.
+   `tunnelchainDestroy()` releases them. Read addresses from validated packet
+   headers. Classify Finish by role and direction as fatal, forwarded or
+   intentionally absorbed.
+8. Payload transfers `sbuf_t` even on refusal. WW owns queued input until
+   entry or cancellation. Recycle local buffers only, via their pool.
+   Check actual headroom and advertised `required_padding_left` before
+   prepending. Keep datagrams whole, even empty ones.
 9. Never compare or index worker-owned state with raw `getWID()`. Use line,
    supplied worker, loop or checked current-worker context. Unregistered threads
    post to an explicit event worker and never borrow its pool.
 10. Inventory and drain each autonomous owner's normal lines while loops, chains,
     state and pools live. One coordinator handles termination. A shutdown request
     never substitutes for local cleanup.
-11. Combine local and received pressure per line and producer direction.
-    Neither release clears the other hold. For ordinary backpressure Block
-    before Pause. Unblock promptly and prefer draining that input before
-    Resume. A private writer must have a wake even for a silent gate.
+11. [Pressure](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#flow-control-roles-and-admission)
+    is current state per normal slot and data direction. WW combines holds
+    through replay. Arrange an independent release. Map lines explicitly.
+    Check `tunnelProduce` for fresh work and `tunnelWrite` for private output.
+    Waiting preserves the cursor. Stopped promises no retry. Recheck in
+    `onRetryUpstream` or `onRetryDownstream`. Finish or cancel the one pending
+    retry per direction before switching roles. Check capacity before taking input.
+    Request one-shot protocol notifications on the owning slot. Recheck
+    associations in `onProtocolProgress`.
 12. Check nullable constructors before assigning callbacks or accessing state.
     Close external callback admission and quiesce before reclaiming reachable state.
     A terminal WIO stops I/O immediately. Its [terminal callback](WaterWall-Docs/docs/05-devguides/runtime/event-dispatch.mdx#wio-lifetime)
@@ -153,21 +157,21 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
     `LIKELY`/`UNLIKELY` for meaningful expectations.
 15. Memory-manager OOM is fatal. Never attempt recovery or orderly shutdown.
     Preserve geometry, budget, fixed-resource and I/O refusals.
-16. Submit valid startup bytes after Init in order as flow control permits.
-    A queued Init still needs its prepared state until delivery or cancellation.
-    Justify every Est gate and prove Est can arrive without those bytes.
+16. Submit valid startup bytes in order after Init as flow control permits.
+    New hops inherit pressure at attachment. Keep negotiation reads open
+    for progress. Retain prepared Init state until delivery or cancellation.
+    Justify Est gates and prove Est can arrive without those bytes.
 17. [Test fixtures](WaterWall-Docs/docs/05-devguides/part6-build-test-review.mdx#fixture-contracts)
     must respect production preconditions, ownership, scheduling and teardown.
     Fix invalid setup or expectations. Never weaken an invariant or add a runtime
     guard or fallback solely to make a test pass. Preserve deliberate fault
     injection and tests that verify a violated precondition is rejected.
-18. **ABI revisions are routine and need no approval.** ABI stability is
-    required only on explicit maintainer request. Choose the simplest
-    correct layout. Add, remove, reorder or resize fields as needed. Never
-    reuse unrelated fields, add indirection or preserve `sizeof` solely to
-    avoid a revision. For incompatible changes, bump the relevant revision
-    and update affected tests and documentation. See the
-    [external-node ABI](WaterWall-Docs/docs/05-devguides/part5-tunnel-anatomy.mdx#external-node-abi).
+18. **ABI revisions need no approval.** Preserve compatibility only on
+    explicit maintainer request. Choose the simplest correct layout.
+    Never repurpose unrelated fields, add indirection or preserve `sizeof`
+    solely to avoid a bump. For incompatible changes update the
+    [ABI](WaterWall-Docs/docs/05-devguides/part5-tunnel-anatomy.mdx#external-node-abi)
+    revision, tests and docs.
 
 ## 4. Implementation
 

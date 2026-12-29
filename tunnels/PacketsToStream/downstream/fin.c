@@ -19,6 +19,7 @@ void packetstostreamTunnelDownstreamFinish(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    LOGD("PacketsToStream: got fin, recreating line");
+    if (ls->record || tunnelInputHasItem(t, l, false))
+        packetstostreamFinishRead(t, l);
     // The registered cleanup schedules replacement after this Finish or Abort.
 }

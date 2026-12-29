@@ -33,6 +33,8 @@ FIXTURE_EXPORT unsigned int rejectedNodeGetGetterCalls(void);
 #endif
 
 #ifdef FIXTURE_PREVIOUS_REVISION
+_Static_assert(FIXTURE_PREVIOUS_REVISION + 1u == WW_EXTERNAL_NODE_ABI_REVISION,
+               "exercise the immediately preceding external-node ABI");
 #ifdef OS_WIN
 #define FIXTURE_ABI_VERSION (FIXTURE_PREVIOUS_REVISION | (WW_HAVE_C11_ATOMICS ? 0x10000u : 0x20000u))
 #else

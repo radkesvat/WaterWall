@@ -5,8 +5,9 @@
  * topology is implied.
  * Cases: libraryDirectory, verifyRejectedLibrary, verifyExternalNodeAbiV3
  * Checks: Missing and previous external-node ABI versions are rejected before calling nodeGet;
- * the current external node agrees on state layout and admission. The host delivers normal
- * Finish, normal and abort cleanup, packet events and ordered lifecycle stages.
+ * the current external node agrees on state layout, stream and packet input and admission. The
+ * host checks normal pressure, cancels and rearms a producer retry and checks Finish, cleanup,
+ * packet events and ordered lifecycle stages.
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
  * or application-throughput behavior.
  * CTest: waterwall.external_node_abi_v3_unit
@@ -20,6 +21,8 @@
 #include "fixtures/worker_registry_fixture.h"
 #include "lifecycle_node_abi_fixture.h"
 #include "managers/node_manager.h"
+#include "net/tunnel_flow_advanced.h"
+#include "net/tunnel_progress.h"
 #include "node_builder/node_library.h"
 
 #ifdef OS_WIN
@@ -43,7 +46,7 @@
 typedef void (*RejectedResetCounters)(void);
 typedef unsigned int (*RejectedGetGetterCalls)(void);
 typedef void (*LifecycleReset)(void);
-typedef void (*LifecycleSetAllocator)(void *(*) (size_t) );
+typedef void (*LifecycleSetHost)(lifecycle_node_fixture_host_t);
 typedef void (*LifecycleGetSnapshot)(lifecycle_node_fixture_snapshot_t *);
 typedef bool (*LifecycleLineIsAlive)(const line_t *);
 
@@ -248,14 +251,15 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     require(handle != NULL, "failed to open current external-node ABI fixture");
 
     LifecycleReset        reset         = NULL;
-    LifecycleSetAllocator set_allocator = NULL;
+    LifecycleSetHost      set_host      = NULL;
     LifecycleGetSnapshot  get_snapshot  = NULL;
     LifecycleLineIsAlive  is_alive      = NULL;
     loadSymbol(handle, "lifecycleNodeFixtureReset", &reset, sizeof(reset));
-    loadSymbol(handle, "lifecycleNodeFixtureSetAllocator", &set_allocator, sizeof(set_allocator));
+    loadSymbol(handle, "lifecycleNodeFixtureSetHost", &set_host, sizeof(set_host));
     loadSymbol(handle, "lifecycleNodeFixtureGetSnapshot", &get_snapshot, sizeof(get_snapshot));
     loadSymbol(handle, "lifecycleNodeFixtureLineIsAlive", &is_alive, sizeof(is_alive));
-    set_allocator(memoryAllocate);
+    set_host((lifecycle_node_fixture_host_t) {
+        .allocate = memoryAllocate, .stream = inputStream, .take = inputTake, .destroy = sbufDestroy});
     reset();
 
     node_t node = nodelibraryLoadByTypeName(type);
@@ -264,34 +268,23 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     require(tunnel != NULL, "current external-node ABI tunnel construction failed");
     lifecycle_node_fixture_snapshot_t snapshot;
     get_snapshot(&snapshot);
-    require(snapshot.tunnel_state_offset == offsetof(tunnel_t, state),
-            "external node and host disagree on tunnel state offset");
+    require(tunnel->required_input_upstream == 19 && tunnel->required_input_downstream == 0 &&
+                snapshot.tunnel_state_offset == offsetof(tunnel_t, state) &&
+                (uintptr_t) tunnelGetState(tunnel) % kCpuLineCacheSize == 0,
+            "external node and host disagree on tunnel state offset or alignment");
     tunnel_t        owner = {.node = &node, .lstate_size = kCpuLineCacheSize};
     tunnel_chain_t *chain = tunnelchainCreate(1);
-    tunnelchainInsert(chain, &owner);
-    // Owner -> stateless host relays -> external terminal. Enough slots
-    // put the protocol area beyond sizeof(line_t) even with tail padding.
-    tunnel_t *relays[kCpuLineCacheSize / sizeof(void *)];
-    tunnel_t *prev = &owner;
-    for (size_t i = 0; i < ARRAY_SIZE(relays); ++i)
-    {
-        relays[i] = tunnelCreate(&node, 0, 0);
-        require(relays[i] != NULL, "failed to create a host relay");
-        tunnelBind(prev, relays[i]);
-        tunnelchainInsert(chain, relays[i]);
-        prev = relays[i];
-    }
-    tunnelBind(prev, tunnel);
-    tunnelchainInsert(chain, tunnel);
-    uint32_t offset = 0;
-    tunnelDefaultOnIndex(&owner, 0, &offset);
-    for (uint16_t i = 1; i < chain->tunnels.len; ++i)
-    {
-        tunnel_t *slot = chain->tunnels.tuns[i];
-        slot->onIndex(slot, i, &offset);
-    }
+    // The host relay adds one dispatch slot without moving the terminal's relative protocol offset.
+    tunnel_t *relay = tunnelCreate(&node, 0, 0);
+    require(relay != NULL, "failed to create a host relay");
+    tunnelBind(&owner, relay);
+    tunnelBind(relay, tunnel);
+    require(tunnelchainInsert(chain, &owner) && tunnelchainInsert(chain, relay) && tunnelchainInsert(chain, tunnel),
+            "failed to assemble the external fixture chain");
+    require(tunnel->chain_index == 2 && tunnel->lstate_offset == owner.lstate_size,
+            "host did not assign the external terminal its own slot after the stateless relay");
     chain->contains_packet_node = true;
-    tunnelchainFinalize(chain);
+    require(tunnelchainFinalize(chain), "failed to finalize external fixture chain");
     const wid_t saved_workers       = GSTATE.workers_count;
     GSTATE.workers_count            = 1;
     test_worker_registry_t registry = {0};
@@ -299,10 +292,13 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     testWorkerBindWID(0);
     line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
     require(is_alive(packet), "external node missed the worker packet line's chain hold");
+    const size_t state_at = lineStateOffset(chain->tunnels.len);
+    require(state_at > sizeof(line_t) && sizeof(line_t) + packet->slot_bytes == state_at,
+            "worker packet line omitted the inline dispatch slots");
     tunnelNextUpstreamInit(&owner, packet);
-    tunnelNextUpstreamPause(&owner, packet);
-    get_snapshot(&snapshot);
-    require(snapshot.packet_pauses == 1, "external terminal missed packet Pause");
+    sbuf_t *packet_item = sbufCreate(0);
+    sbufSetRecalculateChecksum(packet_item, true);
+    tunnelNextUpstreamPayload(&owner, packet, packet_item);
     for (unsigned fail = 0; fail < 2; ++fail)
     {
         line_t *line = lineCreateForTunnel(&owner, 0);
@@ -310,18 +306,69 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
         lineRef(line);
         require(atomicLoadU32Relaxed(&line->allocation_refs) == 2 && lineGetWID(line) == 0,
                 "taking the observer reference changed the owner or lost the creator reference");
+        addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
         tunnelNextUpstreamInit(&owner, line);
+        tunnelNextUpstreamPayload(&owner, line, sbufCreate(0));
         get_snapshot(&snapshot);
-        require(line->slot_count == chain->tunnels.len && lineStateOffset(line->slot_count) > sizeof(line_t) &&
-                    snapshot.line_state_offset == lineStateOffset(chain->tunnels.len) + owner.lstate_size,
+        require(snapshot.stream_payloads == fail + 1 && snapshot.packet_payloads == 1 && ! snapshot.invalid_progress,
+                "external terminal received the wrong input kind, count or packet metadata");
+        require(line->slot_count == chain->tunnels.len && line->slot_bytes == packet->slot_bytes &&
+                    snapshot.line_state_offset == state_at + owner.lstate_size,
                 "external node and host disagree on line state offset");
         require(snapshot.normal_inits == fail + 1 && snapshot.init_admitted && lineCanStartWork(line, tunnel),
                 "external terminal missed Init or started with admission closed");
+
+        // Releasing pressure must never manufacture a progress callback.
+        if (! fail)
+        {
+            tunnelHoldDownstreamInput(&owner, line);
+            tunnelReleaseDownstreamInput(&owner, line);
+            get_snapshot(&snapshot);
+            require(! tunnelConsumerPaused(tunnel, line, false) && ! snapshot.producer_wakes &&
+                        ! snapshot.invalid_progress,
+                    "an idle pressure cycle ran the external producer");
+        }
+
+        // Only the host needs runtime symbols. Cancel the retry while the
+        // consumer is still paused, keeping the creator and observer holds.
+        tunnelHoldDownstreamInput(&owner, line);
+        require(tunnelProduceDownstream(tunnel, line) == kTunnelFlowWaiting && tunnelRetryPending(tunnel, line, false),
+                "downstream producer did not park a retry");
+        tunnelCancelDownstreamRetry(tunnel, line);
+        tunnelCancelDownstreamRetry(tunnel, line);
+        require(! tunnelRetryPending(tunnel, line, false) && atomicLoadU32Relaxed(&line->allocation_refs) == 2,
+                "canceling the external producer left a retry or changed the baseline references");
+
+        // Rearm once even while this module handles an independent packet Resume.
+        require(tunnelProduceDownstream(tunnel, line) == kTunnelFlowWaiting &&
+                    tunnelProduceDownstream(tunnel, line) == kTunnelFlowWaiting &&
+                    tunnelRetryPending(tunnel, line, false) && tunnelNotifyPressure(tunnel, line, false, false) &&
+                    tunnelNotifyPending(tunnel, line, false, kNotifyPressure) &&
+                    atomicLoadU32Relaxed(&line->allocation_refs) == 2,
+                "downstream producer did not wait for one release");
+        tunnelPacketNextUpstreamPause(&owner, packet);
+        tunnelPacketNextUpstreamResume(&owner, packet);
+        get_snapshot(&snapshot);
+        require(snapshot.packet_pauses == fail + 1 && snapshot.packet_resumes == fail + 1 &&
+                    tunnelConsumerPaused(tunnel, line, false) && snapshot.producer_wakes == fail &&
+                    ! snapshot.invalid_progress,
+                "packet pressure missed its handlers or affected the waiting normal producer");
         if (fail)
             tunnelFailLine(&owner, line);
         else
+        {
+            tunnelReleaseDownstreamInput(&owner, line);
+            get_snapshot(&snapshot);
+            require(snapshot.producer_wakes == 1 && snapshot.protocol_wakes == 1 && ! snapshot.invalid_progress &&
+                        ! tunnelRetryPending(tunnel, line, false) &&
+                        tunnelProduceDownstream(tunnel, line) == kTunnelFlowProceed,
+                    "the host did not wake the external producer once after release");
             tunnelCloseFrom(&owner, line);
+        }
         get_snapshot(&snapshot);
+        require(snapshot.producer_wakes == 1 && snapshot.protocol_wakes == 1 && ! snapshot.invalid_progress &&
+                    snapshot.packet_pauses == fail + 1 && snapshot.packet_resumes == fail + 1,
+                "retirement restarted the external producer or used the packet handler");
         require(snapshot.normal_finishes == 1 && snapshot.finish_retiring,
                 "external terminal expected one graceful Finish with admission closed and none on Abort");
         require(snapshot.normal_cleanups == 1 && snapshot.abort_cleanups == fail && snapshot.cleanup_retiring,
@@ -337,8 +384,7 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
                 snapshot.normal_cleanups == 1 && snapshot.abort_cleanups == 1,
             "packet Finish missed the external terminal or retired its worker packet line");
     tunnelchainDestroy(chain);
-    for (size_t i = 0; i < ARRAY_SIZE(relays); ++i)
-        tunnelDestroy(relays[i]);
+    tunnelDestroy(relay);
     tunnel->prev  = NULL;
     tunnel->next  = NULL;
     tunnel->chain = NULL;

@@ -2,7 +2,6 @@
 
 /* waterwall.tunnel_dispatch_unit. The wake and an independent deferred
  * root run on the same worker in one poll. The second loop shares its WID. */
-#include "routed_payload.h"
 #include "wloop_internal.h"
 #include <fcntl.h>
 #include <unistd.h>
@@ -18,7 +17,7 @@ typedef struct
 {
     twf_worker_env_t      *env;
     line_t                *carrier, *child, *quiet;
-    tunnel_feedback_wait_t inherited, reads, canceled, independent;
+    tunnel_t              *packet_owner;
     unsigned               submitted, delivered, requested_decisions, decisions;
     bool                   returned, observed, interleaved;
     wio_t                 *first, *second;
@@ -36,7 +35,7 @@ static void observeOwner(void)
                "queued work interrupted the root or ran outside the worker's normal authority");
 }
 
-static void observeBoundaryPause(tunnel_t *t, line_t *line)
+static void observeBoundaryEst(tunnel_t *t, line_t *line)
 {
     observeOwner();
     twfRequire(t == path[kA], "wrong queued receiver");
@@ -44,7 +43,7 @@ static void observeBoundaryPause(tunnel_t *t, line_t *line)
     if (line == boundary.carrier && boundary.delivered == boundary.submitted)
     {
         // This response is appended after both owner decisions were registered.
-        tunnelNextUpstreamResume(t, line);
+        tunnelNextUpstreamPayload(t, line, payload(line, 'c'));
         twfRequire(boundary.delivered == boundary.submitted, "reverse feedback nested during settlement");
     }
 }
@@ -54,39 +53,56 @@ static void cascadeToChild(tunnel_t *t, line_t *line)
     observeOwner();
     twfRequire(line == boundary.carrier && t == path[kB], "wrong carrier response");
     ++boundary.delivered;
-    tunnelPrevDownstreamPause(t, boundary.child);
+    tunnelPrevDownstreamEst(t, boundary.child);
 }
 
-static void prepareBoundaryBurst(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t prepareBoundaryBurst(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
+    if (sbufGetRawPtr(buf)[0] == 'c')
+    {
+        lineReuseBuffer(line, buf);
+        cascadeToChild(t, line);
+        return kInputReady;
+    }
     twfRequire(! boundary.returned && line == boundary.carrier, "fresh root did not enter inline");
     lineReuseBuffer(line, buf);
     for (unsigned i = 0; i < boundary.submitted; ++i)
-        tunnelPrevDownstreamPause(t, line);
+        tunnelPrevDownstreamEst(t, line);
+    return kInputReady;
 }
 
-static void afterCarrierFeedback(void *userdata)
+static void observeBurst(tunnel_t *t, line_t *line)
 {
     observeOwner();
-    twfRequire(userdata == boundary.child && boundary.delivered == boundary.submitted + 2 &&
-                   tunnelDispatchCanStartBatch(boundary.child) && tunnelDispatchCanStartBatch(boundary.carrier) &&
-                   ! tunnelFeedbackPending(&boundary.inherited) && boundary.decisions++ == 1,
-               "a dependent decision skipped the carrier or a cascading child response");
+    twfRequire(! tunnelNotified(t, line, false, kNotifyTurn | kNotifyDelivery), "canceled progress ran");
+    if (line == boundary.quiet)
+    {
+        twfRequire(! boundary.observed && tunnelDispatchCanStartBatch(line), "unrelated backlog blocked a producer");
+        boundary.observed = true;
+        return;
+    }
+    if (line == boundary.carrier)
+    {
+        twfRequire(! tunnelDeliveryPending(line, true) && tunnelNotifyIdle(t, boundary.child, true, false),
+                   "carrier failed to request child settlement");
+        return;
+    }
+    twfRequire(line == boundary.child, "wrong associated line");
+    if (tunnelNotified(t, line, true, kNotifyTurn))
+        twfRequire(! boundary.decisions++ && tunnelNotifyPending(t, boundary.carrier, true, kNotifyDelivery),
+                   "destination wait held an independent child turn");
+    if (tunnelNotified(t, line, true, kNotifyIdle))
+        twfRequire(boundary.delivered == boundary.submitted + 2 && tunnelDispatchCanStartBatch(line) &&
+                       ! tunnelLinkedDeliveryPending(line, boundary.carrier, true) && boundary.decisions++ == 1,
+                   "dependent turn skipped the carrier or a cascading child response");
 }
 
-static void continueChild(void *userdata)
+static void rejectProgress(tunnel_t *t, line_t *line)
 {
-    observeOwner();
-    twfRequire(userdata == boundary.child && ! boundary.decisions++ && tunnelFeedbackPending(&boundary.inherited),
-               "an earlier wait on the carrier held an independent child continuation");
-}
-
-static void observeQuietLine(void *userdata)
-{
-    observeOwner();
-    twfRequire(userdata == boundary.quiet && ! boundary.observed && tunnelDispatchCanStartBatch(boundary.quiet),
-               "unrelated backlog blocked an independent producer");
-    boundary.observed = true;
+    discard t;
+    discard line;
+    twfRequire(false, "canceled progress callback ran");
 }
 
 static void rejectDecision(void *userdata)
@@ -116,29 +132,25 @@ static void submitBurst(wevent_t *ev)
     wloopInvokeControlCallback(loop, burstInControl, loop);
     twfRequire(wloopCurrentThreadInNormalCallback(loop) && ! boundary.delivered,
                "nested control return lost authority or drained a partial wake");
-    twfRequire(tunnelAfterLinkedPayload(
-                   boundary.child, boundary.carrier, true, &boundary.inherited, afterCarrierFeedback, boundary.child) &&
-                   tunnelContinue(boundary.child, &boundary.canceled, rejectDecision, NULL) &&
-                   tunnelContinue(boundary.child, &boundary.reads, continueChild, boundary.child),
-               "independent registration failed");
-    twfRequire(tunnelContinue(boundary.child, &boundary.reads, continueChild, boundary.child) &&
-                   ! tunnelContinue(boundary.child, &boundary.reads, rejectDecision, NULL),
-               "feedback coalescing or conflict handling failed");
-    tunnelCancelFeedback(&boundary.canceled);
-    tunnelCancelFeedback(&boundary.canceled);
-
-    // Reuse the canceled record on another line while its carrier is still busy.
-    twfRequire(
-        tunnelAfterLinkedPayload(boundary.quiet, boundary.carrier, true, &boundary.canceled, rejectDecision, NULL) &&
-            tunnelContinue(boundary.quiet, &boundary.independent, observeQuietLine, boundary.quiet),
-        "failed to queue an independent decision alongside a linked wait");
+    tunnel_t *owner           = path[kA];
+    owner->onProtocolProgress = observeBurst;
+    twfRequire(tunnelNotifyDelivery(owner, boundary.carrier, true, false) &&
+                   tunnelRequestTurn(owner, boundary.child, false, false) &&
+                   tunnelRequestTurn(owner, boundary.child, true, false) &&
+                   tunnelRequestTurn(owner, boundary.child, true, false),
+               "independent or coalesced request failed");
+    tunnelCancelNotify(owner, boundary.child, false, kNotifyTurn);
+    tunnelCancelNotify(owner, boundary.child, false, kNotifyTurn);
+    twfRequire(tunnelNotifyDelivery(owner, boundary.carrier, false, false) &&
+                   tunnelRequestTurn(owner, boundary.quiet, true, false),
+               "quiet registration failed");
 }
 
 static void submitBurstSuffix(wevent_t *ev)
 {
     discard ev;
     // The independent continuation must run at this exit even when the carrier yields.
-    tunnelCancelFeedback(&boundary.canceled);
+    tunnelCancelNotify(path[kA], boundary.carrier, false, kNotifyDelivery);
     twfRequire(boundary.delivered == 0 && ! boundary.observed && boundary.decisions == 0,
                "work escaped between events of one wake");
     boundary.returned = true;
@@ -154,7 +166,7 @@ static void observeNewRoot(void *userdata)
         twfRequire(boundary.decisions == 1 && wloopDeferPending(&boundary.env->worker.dispatch.wake),
                    "a linked delivery ran early or held an independent turn");
         boundary.observed = false;
-        twfRequire(tunnelContinue(boundary.quiet, &boundary.independent, observeQuietLine, boundary.quiet),
+        twfRequire(tunnelRequestTurn(path[kA], boundary.quiet, true, false),
                    "new unrelated decision refused during a yield");
     }
 }
@@ -174,13 +186,14 @@ static void releaseQuietInput(tunnel_t *t, line_t *line, line_cleanup_reason_t r
     if (line == boundary.child)
     {
         twfRequire(reason == kLineCleanupAbort && boundary.returned, "Abort interrupted its requesting callback");
-        tunnelUnblockUpstreamPayload(t, boundary.quiet);
+        tunnelReleaseUpstreamInput(t, boundary.quiet);
     }
     cleanup(t, line, reason);
 }
 
-static void abortDuringTurn(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t abortDuringTurn(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t    *buf  = inputTake(input);
     const char byte = consume(line, buf);
     if (byte == 'a')
     {
@@ -189,6 +202,7 @@ static void abortDuringTurn(tunnel_t *t, line_t *line, sbuf_t *buf)
     }
     else if (byte == 'b' || byte == 'c')
         twfRequire(! lineIsAlive(boundary.child), "a new turn began before Abort settled");
+    return kInputReady;
 }
 
 /* Processing a on X aborts Y. Cleanup of Y wakes Z with b while X
@@ -211,15 +225,15 @@ static void caseAbortBeforeRotation(twf_worker_env_t *env)
         line_t *busy   = lines[0];
         boundary.child = lines[1];
         boundary.quiet = lines[2];
-        tunnelBlockUpstreamPayload(path[kB], boundary.quiet);
+        tunnelHoldUpstreamInput(path[kB], boundary.quiet);
         tunnelNextUpstreamPayload(path[kA], boundary.quiet, payload(boundary.quiet, 'b'));
-        tunnelBlockUpstreamPayload(path[kB], busy);
+        tunnelHoldUpstreamInput(path[kB], busy);
         const unsigned prefix = yield ? kTunnelDispatchQuantum - 1 : 0;
         for (unsigned i = 0; i < prefix; ++i)
             tunnelNextUpstreamPayload(path[kA], busy, payload(busy, 'p'));
         tunnelNextUpstreamPayload(path[kA], busy, payload(busy, 'a'));
         tunnelNextUpstreamPayload(path[kA], busy, payload(busy, 'c'));
-        tunnelUnblockUpstreamPayload(path[kB], busy);
+        tunnelReleaseUpstreamInput(path[kB], busy);
         twfRequireEqualText(abort_order.seq, "BCDEA", "Abort did not finish in the issuing turn");
         if (yield)
         {
@@ -238,14 +252,14 @@ static void caseAbortBeforeRotation(twf_worker_env_t *env)
 
 /* X.a, Y.b, X.c and X.a, X.c, Y.b produce the same two ready queues.
  * If X is parked until Y is ready, reopening X puts it behind Y. */
-static void queueRotation(tunnel_t *t, line_t *x, sbuf_t *buf)
+static input_result_t queueRotation(tunnel_t *t, line_t *x, input_t *input)
 {
     line_t *y = boundary.quiet;
     if (boundary.submitted)
-        prepareBoundaryBurst(t, x, buf);
+        discard prepareBoundaryBurst(t, x, input);
     else
     {
-        lineReuseBuffer(x, buf);
+        inputDrop(input);
         tunnelPrevDownstreamPayload(t, x, payload(x, 'a'));
         if (boundary.interleaved)
             tunnelPrevDownstreamPayload(t, y, payload(y, 'b'));
@@ -253,33 +267,35 @@ static void queueRotation(tunnel_t *t, line_t *x, sbuf_t *buf)
     }
     if (! boundary.interleaved)
         tunnelPrevDownstreamPayload(t, y, payload(y, 'b'));
+    return kInputReady;
 }
 
 static void startRotation(void *userdata)
 {
     line_t *x = userdata;
     tunnelNextUpstreamPayload(path[kA], x, payload(x, 'x'));
-    if (tunnelInputBlocked(path[kA], x, false))
+    if (tunnelInputHeld(path[kA], x, false))
     {
         twfRequire(! lineRunnableEventCount(x) && twfWorkerRunnableCount(boundary.env) == 1,
                    "the parked line competed with the ready line");
-        tunnelUnblockDownstreamPayload(path[kA], x);
+        tunnelReleaseDownstreamInput(path[kA], x);
     }
     twfRequire(twfWorkerRunnableCount(boundary.env) == 2, "a ready line was missing or queued twice");
     if (boundary.submitted)
-        twfRequire(tunnelContinue(boundary.quiet, &boundary.independent, observeQuietLine, boundary.quiet),
-                   "quiet decision refused during rotation");
+        twfRequire(tunnelRequestTurn(path[kA], boundary.quiet, true, false), "quiet decision refused during rotation");
     boundary.returned = true;
 }
 
-static void recordRotation(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t recordRotation(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     observeOwner();
     const char byte = consume(line, buf);
     twfRequire(t == path[kA] && line == (byte == 'b' ? boundary.quiet : boundary.carrier),
                "a rotated payload entered the wrong slot");
     if (boundary.submitted)
-        twfRequire(pause_count == 1, "the quiet line did not get turn two");
+        twfRequire(filler_count == 1, "the quiet line did not get turn two");
+    return kInputReady;
 }
 
 static void caseReadyLineOrder(twf_worker_env_t *env)
@@ -291,36 +307,36 @@ static void caseReadyLineOrder(twf_worker_env_t *env)
         kReopened,
         kBusy
     };
-    path[kA]->fnPauseD   = countPause;
+    path[kA]->fnEstD     = countFiller;
     path[kA]->fnPayloadD = recordRotation;
     path[kB]->fnPayloadU = queueRotation;
     for (unsigned mode = kInterleaved; mode <= kBusy; ++mode)
     {
         twfSetCase("two ready lines rotate once per turn, including after a gate reopens");
-        events      = (twf_trace_t) {0};
-        pause_count = 0;
-        boundary    = (boundary_trace_t) {.env = env, .interleaved = mode == kInterleaved};
+        events       = (twf_trace_t) {0};
+        filler_count = 0;
+        boundary     = (boundary_trace_t) {.env = env, .interleaved = mode == kInterleaved};
         line_t *x = boundary.carrier = createLine(path[kA]);
         line_t *y = boundary.quiet = createLine(path[kA]);
         tunnelNextUpstreamInit(path[kA], x);
         tunnelNextUpstreamInit(path[kA], y);
         if (mode == kReopened)
-            tunnelBlockDownstreamPayload(path[kA], x);
+            tunnelHoldDownstreamInput(path[kA], x);
         if (mode == kBusy)
             boundary.submitted = 3 * kTunnelDispatchQuantum + 1;
         wloopInvokeNormalCallback(env->loop, startRotation, x);
         if (mode == kBusy)
         {
-            twfRequire(boundary.observed && pause_count == kTunnelDispatchQuantum - 1,
+            twfRequire(boundary.observed && filler_count == kTunnelDispatchQuantum - 1,
                        "quiet decision did not run within its independent allowance");
             // Every pass over the same backlog serves as much as all earlier ones.
             for (unsigned used = kTunnelDispatchQuantum - 1; used < boundary.submitted; used = 2 * used + 1)
             {
-                twfRequire(pause_count == used && wloopDeferPending(&env->worker.dispatch.wake),
+                twfRequire(filler_count == used && wloopDeferPending(&env->worker.dispatch.wake),
                            "the busy suffix lost its turn or its continuation");
                 twfRequire(wloopProcessEvents(env->loop, 0) >= 0, "could not resume the busy line");
             }
-            twfRequire(pause_count == boundary.submitted, "rotation lost or repeated a busy event");
+            twfRequire(filler_count == boundary.submitted, "rotation lost or repeated a busy event");
         }
         twfRequireEqualText(events.seq,
                             mode == kBusy       ? "b"
@@ -336,63 +352,15 @@ static void caseReadyLineOrder(twf_worker_env_t *env)
     path[kA]->fnPayloadD = payloadDown;
 }
 
-static void queueArrivals(tunnel_t *t, line_t *line, sbuf_t *buf)
-{
-    lineReuseBuffer(line, buf);
-    for (unsigned i = 0; i < boundary.submitted; ++i)
-        tunnelPrevDownstreamPause(t, line);
-}
-
-static void submitArrivals(wevent_t *event)
-{
-    discard event;
-    tunnelNextUpstreamPayload(path[kA], boundary.carrier, payload(boundary.carrier, 'b'));
-}
-
-static void caseSustainedArrivals(twf_worker_env_t *env)
-{
-    twfSetCase("arrivals above one quantum per turn leave no growing backlog");
-    enum
-    {
-        kArrivals = 3 * kTunnelDispatchQuantum,
-        kTurns    = 32
-    };
-    boundary             = (boundary_trace_t) {.env = env, .submitted = kArrivals};
-    pause_count          = 0;
-    path[kA]->fnPauseD   = countPause;
-    path[kB]->fnPayloadU = queueArrivals;
-    line_t *line = boundary.carrier = createLine(path[kA]);
-    tunnelNextUpstreamInit(path[kA], line);
-    unsigned emptied = 0;
-    for (unsigned turn = 0; turn < kTurns; ++turn)
-    {
-        wevent_t event = {.cb = submitArrivals};
-        twfRequire(wloopPostEvent(env->loop, &event) && wloopProcessEvents(env->loop, 0) >= 0,
-                   "could not run an arrival turn");
-        twfRequire(lineRunnableEventCount(line) <= 8 * (kArrivals + 1),
-                   "service fell permanently behind a steady arrival rate");
-        emptied += lineRunnableEventCount(line) == 0;
-    }
-    twfRequire(emptied, "a producer that waits for an empty queue never got its turn");
-    for (unsigned i = 0; i < kTurns && lineRunnableEventCount(line); ++i)
-        twfRequire(wloopProcessEvents(env->loop, 0) >= 0, "could not drain the last arrivals");
-    twfRequire(pause_count == kTurns * kArrivals && ! wloopDeferPending(&env->worker.dispatch.wake),
-               "sustained arrivals lost an event or kept a continuation");
-    closeHere(path[kA], line);
-    checkDeath(line);
-    path[kA]->fnPauseD   = recordPause;
-    path[kB]->fnPayloadU = observeUp;
-}
-
 static void caseCallbackQuanta(twf_worker_env_t *env)
 {
     caseAbortBeforeRotation(env);
+    path[kA]->onProtocolProgress = observeBurst;
     caseReadyLineOrder(env);
     const unsigned totals[] = {
         kTunnelDispatchQuantum - 1, kTunnelDispatchQuantum, kTunnelDispatchQuantum + 1, 2 * kTunnelDispatchQuantum + 1};
-    path[kA]->fnPauseD   = observeBoundaryPause;
+    path[kA]->fnEstD     = observeBoundaryEst;
     path[kB]->fnPayloadU = prepareBoundaryBurst;
-    path[kB]->fnResumeU  = cascadeToChild;
     for (unsigned i = 0; i < ARRAY_SIZE(totals); ++i)
     {
         twfSetCase("wake exit, linked decisions, cascading feedback and one quantum per turn");
@@ -451,9 +419,8 @@ static void caseCallbackQuanta(twf_worker_env_t *env)
         checkDeath(boundary.carrier);
         checkDeath(boundary.child);
     }
-    path[kA]->fnPauseD   = recordPause;
+    path[kA]->fnEstD     = estDown;
     path[kB]->fnPayloadU = observeUp;
-    path[kB]->fnResumeU  = tunnelDefaultUpstreamResume;
     wloopDestroy(&outer);
 }
 
@@ -505,7 +472,7 @@ static void retireFeedbackSocket(void)
                "socket closure missed inline notification or blocked unrelated feedback");
 }
 
-static void deliverBusyPause(tunnel_t *t, line_t *line)
+static void deliverBusyEst(tunnel_t *t, line_t *line)
 {
     observeOwner();
     twfRequire(t == path[kA] && line == boundary.carrier, "wrong busy receiver");
@@ -514,7 +481,7 @@ static void deliverBusyPause(tunnel_t *t, line_t *line)
         retireFeedbackSocket();
 }
 
-static void countQuietDecision(void *userdata)
+static void countQuietDecision(tunnel_t *t, line_t *userdata)
 {
     observeOwner();
     twfRequire(userdata == boundary.quiet && tunnelDispatchCanStartBatch(boundary.quiet),
@@ -527,16 +494,22 @@ static void countQuietDecision(void *userdata)
     ++boundary.decisions;
     if (boundary.feedback_case == kCloseDuringFeedback && boundary.decisions == 1)
         retireFeedbackSocket();
+    if (boundary.decisions < boundary.requested_decisions)
+        twfRequire(tunnelRequestTurn(t, userdata, true, false), "lost progress rearm");
 }
 
 static void submitFeedbackBurst(wevent_t *ev)
 {
-    tunnel_feedback_wait_t *items = weventGetUserdata(ev);
+    discard ev;
     if (boundary.submitted != 0)
         tunnelNextUpstreamPayload(path[kA], boundary.carrier, payload(boundary.carrier, 'b'));
-    for (unsigned i = 0; i < boundary.requested_decisions; ++i)
-        twfRequire(tunnelContinue(boundary.quiet, &items[i], countQuietDecision, boundary.quiet),
-                   "quiet decision refused");
+    if (! boundary.requested_decisions)
+    {
+        boundary.returned = true;
+        return;
+    }
+    path[kA]->onProtocolProgress = countQuietDecision;
+    twfRequire(tunnelRequestTurn(path[kA], boundary.quiet, true, false), "quiet decision refused");
     boundary.returned = true;
 }
 
@@ -550,21 +523,20 @@ static void caseFeedbackAcrossClose(twf_worker_env_t *env, feedback_case_t mode)
     twfSetCase(cases[mode]);
 
     // With two full budgets of decisions, the last extra one must wait for the third turn.
-    tunnel_feedback_wait_t items[2 * kTunnelDispatchQuantum + 1] = {0};
 
     const unsigned quantum = kTunnelDispatchQuantum;
     const unsigned busy    = mode == kFeedbackOnly ? 0 : 3 * quantum + 1;
-    const unsigned quiet   = mode == kCloseDuringFifo ? 1 : ARRAY_SIZE(items);
+    const unsigned quiet   = mode == kCloseDuringFifo ? 1 : 2 * quantum + 1;
     events                 = (twf_trace_t) {0};
     boundary = (boundary_trace_t) {.env = env, .submitted = busy, .requested_decisions = quiet, .feedback_case = mode};
-    path[kA]->fnPauseD   = deliverBusyPause;
+    path[kA]->fnEstD       = deliverBusyEst;
     path[kB]->fnPayloadU = prepareBoundaryBurst;
     boundary.carrier     = createLine(path[kA]);
     boundary.quiet       = createLine(path[kA]);
     tunnelNextUpstreamInit(path[kA], boundary.carrier);
     tunnelNextUpstreamInit(path[kA], boundary.quiet);
 
-    wevent_t event = {.cb = submitFeedbackBurst, .userdata = items};
+    wevent_t event = {.cb = submitFeedbackBurst};
     twfRequire(wloopPostEvent(env->loop, &event), "could not post feedback burst");
     // A busy suffix gets more events per pass. Decisions keep their budget.
     for (unsigned n = 0, total = quantum; n < quiet || total / 2 < busy; n += quantum, total *= 2)
@@ -585,7 +557,7 @@ static void caseFeedbackAcrossClose(twf_worker_env_t *env, feedback_case_t mode)
     closeHere(path[kA], boundary.quiet);
     checkDeath(boundary.carrier);
     checkDeath(boundary.quiet);
-    path[kA]->fnPauseD   = recordPause;
+    path[kA]->fnEstD     = estDown;
     path[kB]->fnPayloadU = observeUp;
 }
 
@@ -618,18 +590,20 @@ static void observeSocketCleanup(wio_t *io)
     twfRecord(&events, 's');
 }
 
-static void finalInput(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t finalInput(tunnel_t *t, line_t *line, input_t *input)
 {
     observeOwner();
     twfRequire(boundary.notifications == 1 && fcntl(boundary.descriptors[0], F_GETFD) == -1 && errno == EBADF,
                "FIFO delivery preceded socket retirement");
-    acceptInput(t, line, buf);
+    discard acceptInput(t, line, input);
     wioClose(boundary.second);
     twfRequire(boundary.notifications == 2 && ! admission.settlements, "a queued payload delayed close notification");
+    return kInputReady;
 }
 
-static void requestTerminal(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t requestTerminal(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(checkedInput(t, line, false, buf) == kTunnelPayloadQueued && admission.marker,
                "final payload was not admitted in order");
     twfRecord(&events, 't');
@@ -641,6 +615,7 @@ static void requestTerminal(tunnel_t *t, line_t *line, sbuf_t *buf)
                    tunnelDispatchHasRunnableEntries(line) && ! wioExists(boundary.env->loop, boundary.descriptors[0]),
                "terminal owner did not retire inline or drained the reverse queue early");
     boundary.returned = true;
+    return kInputReady;
 }
 
 static void requestTerminalInWake(wevent_t *ev)
@@ -703,36 +678,40 @@ static void caseSocketAndFifo(twf_worker_env_t *env)
     path[kB]->fnPayloadU = observeUp;
 }
 
-static void checkRestoredRoute(void *userdata)
+static void checkDeliveryExit(tunnel_t *t, line_t *line)
 {
-    line_t *line = userdata;
     observeOwner();
-    twfRequire(lineGetRoutingContext(line)->peer_source_port == 101, "decision inherited a temporary datagram route");
+    twfRequire(t == path[kB] && line == boundary.carrier, "decision changed participant");
     ++boundary.decisions;
 }
 
-static void observeTemporaryRoute(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t requestDuringDelivery(tunnel_t *t, line_t *line, input_t *input)
 {
-    twfRequire(t == path[kB] && lineGetRoutingContext(line)->peer_source_port == 202,
-               "direct handoff lost its detached datagram route");
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
-    twfRequire(tunnelContinue(line, &boundary.reads, checkRestoredRoute, line), "route decision was refused");
+    t->onProtocolProgress = checkDeliveryExit;
+    twfRequire(tunnelRequestTurn(t, line, true, false), "delivery decision was refused");
+    return kInputReady;
+}
+
+static void independentHandoff(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    tunnelNextUpstreamPayload(t, line, buf);
+    twfRequire(! boundary.decisions, "progress interrupted the independent handoff");
     boundary.returned = true;
 }
 
-static void caseDirectRouteExit(twf_worker_env_t *env)
+static void caseDirectDeliveryExit(twf_worker_env_t *env)
 {
-    twfSetCase("a direct routed handoff restores the line before running a feedback decision");
+    twfSetCase("a direct buffered handoff returns before its feedback decision");
     events       = (twf_trace_t) {0};
-    boundary     = (boundary_trace_t) {.env = env};
-    line_t *line = createLine(path[kA]);
+    boundary     = (boundary_trace_t) {.env = env, .carrier = createLine(path[kA])};
+    line_t *line = boundary.carrier;
     tunnelNextUpstreamInit(path[kA], line);
-    lineGetRoutingContext(line)->peer_source_port = 101;
-    routing_context_t snapshot                    = {.peer_source_port = 202};
-    path[kB]->fnPayloadU                          = observeTemporaryRoute;
-    lineDeliverPayloadSnapshot(line, tunnelNextUpstreamPayload, path[kA], payload(line, 'r'), &snapshot);
-    twfRequire(boundary.decisions == 1 && snapshot.peer_source_port == 0 && twfLineRefCount(line) == 2,
-               "direct handoff retained the decision or the detached route");
+    path[kB]->fnPayloadU = requestDuringDelivery;
+    lineDeliverPayload(line, independentHandoff, path[kA], payload(line, 'r'));
+    twfRequire(boundary.decisions == 1 && twfLineRefCount(line) == 2,
+               "direct handoff retained the decision or a reference");
     path[kB]->fnPayloadU = observeUp;
     closeHere(path[kA], line);
     checkDeath(line);
@@ -741,38 +720,43 @@ static void caseDirectRouteExit(twf_worker_env_t *env)
 static void registerShutdownDecisions(void *userdata)
 {
     line_t *packet = userdata;
-    twfRequire(tunnelAfterLinkedPayload(outer_line, packet, true, &boundary.inherited, rejectDecision, NULL) &&
-                   tunnelContinue(outer_line, &boundary.reads, rejectDecision, NULL) &&
-                   tunnelContinue(other_line, &boundary.independent, rejectDecision, NULL),
+    path[kA]->onProtocolProgress = boundary.packet_owner->onProtocolProgress = rejectProgress;
+    twfRequire(tunnelNotifyDelivery(boundary.packet_owner, packet, true, false) &&
+                   tunnelRequestTurn(path[kA], outer_line, true, false) &&
+                   tunnelRequestTurn(path[kA], other_line, true, false),
                "failed to park decisions for quiescence");
 }
 
-static void largeReturn(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t largeReturn(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     observeOwner();
     twfRequire(t == path[kA] && line == boundary.carrier && sbufGetLength(buf) == kTunnelPayloadHandoffBytes,
                "byte-limit case delivered the wrong handoff");
     lineReuseBuffer(line, buf);
     if (++boundary.delivered == 2)
         retireFeedbackSocket();
+    return kInputReady;
 }
 
-static void submitAfterByteLimit(void *userdata)
+static void submitAfterByteLimit(tunnel_t *t, line_t *userdata)
 {
+    discard t;
     observeOwner();
     twfRequire(userdata == boundary.carrier && boundary.delivered == 2 && boundary.notifications == 1 &&
                    ! boundary.decisions++ && ! events.len,
                "the byte limit or an inline terminal close delayed a decision");
     retireFeedbackSocket();
     // An independent writer on this busy line is still a new root. Its
-    // target C is idle, but the older queued B.Pause must run first.
+    // target C is idle, but the older queued B.Est must run first.
     tunnelNextUpstreamPayload(path[kB], boundary.carrier, payload(boundary.carrier, 'x'));
     twfRequire(! events.len && lineRunnableEventCount(boundary.carrier) == 2,
                "decision overtook a runnable control or renewed the byte allowance");
 }
 
-static void queueLargeReturns(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t queueLargeReturns(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     lineReuseBuffer(line, buf);
     for (unsigned i = 0; i < 2; ++i)
     {
@@ -780,9 +764,10 @@ static void queueLargeReturns(tunnel_t *t, line_t *line, sbuf_t *buf)
         sbufSetLength(out, kTunnelPayloadHandoffBytes);
         tunnelPrevDownstreamPayload(t, line, out);
     }
-    tunnelUpstreamPause(t, line);
-    twfRequire(tunnelDecide(t, line, true, kTunnelDecisionReady, false, &boundary.reads, submitAfterByteLimit, line),
-               "failed to arm a decision on a busy line");
+    tunnelDownstreamEst(t, line);
+    t->onProtocolProgress = submitAfterByteLimit;
+    twfRequire(tunnelRequestTurn(t, line, true, false), "failed to arm a decision on a busy line");
+    return kInputReady;
 }
 
 static void caseDecisionAfterByteLimit(twf_worker_env_t *env)
@@ -796,19 +781,68 @@ static void caseDecisionAfterByteLimit(twf_worker_env_t *env)
     path[kA]->fnPayloadD = largeReturn;
     path[kB]->fnPayloadU = queueLargeReturns;
     path[kC]->fnPayloadU = respond;
-    path[kB]->fnPauseU   = recordPause;
+    path[kB]->fnEstD     = estDown;
     wevent_t ev          = {.cb = submitFeedbackBurst};
     twfRequire(wloopPostEvent(env->loop, &ev) && wloopProcessEvents(env->loop, 0) >= 0 && boundary.decisions == 1 &&
                    boundary.notifications == 2 && ! events.len && wloopDeferPending(&env->worker.dispatch.wake),
                "a close or decision replenished the event budget");
     discard wloopProcessEvents(env->loop, 0);
-    twfRequireEqualText(events.seq, "px", "the decision's write passed the notification");
+    twfRequireEqualText(events.seq, "ex", "the decision's write passed the notification");
     path[kA]->fnPayloadD = payloadDown;
     path[kB]->fnPayloadU = observeUp;
     path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
-    path[kB]->fnPauseU   = tunnelDefaultUpstreamPause;
+    path[kB]->fnEstD     = tunnelDefaultDownstreamEst;
     closeHere(path[kA], boundary.carrier);
     closeHere(path[kA], boundary.quiet);
     checkDeath(boundary.carrier);
     checkDeath(boundary.quiet);
+}
+
+/* A yielding job can be runnable again immediately. It must not keep
+ * another job at the same slot from ever getting its protected turn. */
+static unsigned progress_turns;
+
+static void yieldAgain(tunnel_t *t, line_t *line)
+{
+    twfRecord(&events, 'u');
+    if (++progress_turns < 4)
+        twfRequire(tunnelYieldUpstreamProducer(t, line) == kTunnelFlowWaiting, "producer could not rearm");
+}
+
+static void recordOtherDirection(tunnel_t *t, line_t *line)
+{
+    twfRequire(tunnelWriteDownstream(t, line) == kTunnelFlowProceed, "opposite retry was still pending");
+    twfRecord(&events, 'd');
+}
+
+static void observeWhileYielding(tunnel_t *t, line_t *line)
+{
+    twfRequire(tunnelNotified(t, line, true, kNotifyTurn) && progress_turns < 4, "producer starved protocol work");
+    twfRecord(&events, 'p');
+}
+
+static void caseSharedProgress(twf_worker_env_t *env)
+{
+    twfSetCase("a yielding producer shares turns with its writer and protocol");
+    events         = (twf_trace_t) {0};
+    progress_turns = 0;
+    line_t *line   = createLine(path[kA]);
+    tunnelNextUpstreamInit(path[kA], line);
+    tunnel_t *owner           = path[kB];
+    owner->onRetryUpstream    = yieldAgain;
+    owner->onRetryDownstream  = recordOtherDirection;
+    owner->onProtocolProgress = observeWhileYielding;
+    wloopEnterOperation();
+    twfRequire(tunnelYieldUpstreamProducer(owner, line) == kTunnelFlowWaiting &&
+                   tunnelYieldWriter(owner, line, false) == kTunnelFlowWaiting &&
+                   tunnelRequestTurn(owner, line, true, false) && ! events.len && twfLineRefCount(line) == 2 &&
+                   ! lineRunnableEventCount(line),
+               "arming progress retained a job reference or created a flow event");
+    wloopLeaveOperation(env->loop);
+    twfRequire(events.len == 6 && progress_turns == 4 && strchr(events.seq, 'd') && strchr(events.seq, 'p') &&
+                   ! wloopDeferPending(&env->worker.dispatch.wake),
+               "lost or repeated a coalesced turn");
+    closeHere(path[kA], line);
+    checkDeath(line);
+    owner->onRetryUpstream = owner->onRetryDownstream = owner->onProtocolProgress = NULL;
 }

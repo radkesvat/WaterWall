@@ -28,7 +28,7 @@ enum
     kVlessMaxUdpBody     = UINT16_MAX,
     kVlessMaxUdpFrame    = kVlessUdpHeaderLen + kVlessMaxUdpBody,
 
-    /* Keep a large wire batch in its reader across worker turns. */
+    /* Bound decoded datagrams per carrier turn. */
     kVlessUdpBurst = 64
 };
 
@@ -39,8 +39,10 @@ typedef enum vless_header_result_e
     kVlessHeaderReady
 } vless_header_result_t;
 
-/* NULL means incomplete. An empty datagram returns a real empty buffer. */
-WW_MUST_USE sbuf_t *vlessTakeUdpPacket(buffer_reader_t *reader);
+/* Inspect the complete frame before checking output capacity. A partial
+ * length or body stays on the cursor so the next fragment can arrive. */
+bool                vlessPeekUdpPacket(stream_input_t *stream, uint16_t *length);
+WW_MUST_USE sbuf_t *vlessTakeUdpPacket(line_t *line, stream_input_t *stream, uint16_t length);
 
 /* Consumes a size-checked datagram and returns the sole owned framed buffer. */
 WW_MUST_USE sbuf_t *vlessPrependUdpHeader(buffer_pool_t *pool, sbuf_t *body);

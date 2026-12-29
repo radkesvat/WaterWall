@@ -47,16 +47,17 @@ sbuf_t *realityclientEncryptFrame(tunnel_t *t, line_t *l, uint8_t record_kind, c
 }
 
 static realityclient_read_result_t realityclientReadFrame(const realityclient_tstate_t *ts, realityclient_lstate_t *ls,
-                                                          sbuf_t **frame, uint8_t *alert)
+                                                          line_t *l, stream_input_t *stream, sbuf_t **frame,
+                                                          uint8_t *alert)
 {
-    buffer_stream_t *stream = &ls->read_stream;
-    if (bufferstreamGetLength(stream) < kRealityV2TlsRecordHeaderSize)
+    if (streamAvailable(stream) < kRealityV2TlsRecordHeaderSize)
     {
         return kRealityFrameNeedMore;
     }
 
-    uint8_t header[kRealityV2TlsRecordHeaderSize];
-    bufferstreamCopyBytesAt(stream, 0, header, sizeof(header));
+    const uint8_t *header = streamPeek(stream, kRealityV2TlsRecordHeaderSize);
+    if (! header)
+        return kRealityFrameFailed;
     reality_v2_record_descriptor_t descriptor;
     if (! realityV2ClassifyRecord(ls->tls_version, &ls->record_profile, header, &descriptor))
     {
@@ -66,7 +67,7 @@ static realityclient_read_result_t realityclientReadFrame(const realityclient_ts
 
     const uint32_t body_len  = ((uint32_t) header[3] << 8) | header[4];
     const uint32_t frame_len = kRealityV2TlsRecordHeaderSize + body_len;
-    if (bufferstreamGetLength(stream) < frame_len)
+    if (streamAvailable(stream) < frame_len)
     {
         return kRealityFrameNeedMore;
     }
@@ -84,11 +85,13 @@ static realityclient_read_result_t realityclientReadFrame(const realityclient_ts
         .key        = ls->s2c_key,
         .iv         = ls->s2c_iv,
     };
-    sbuf_t *record = bufferstreamReadExact(stream, frame_len);
+    sbuf_t *record = streamTakeBytes(stream, frame_len);
+    if (! record)
+        return kRealityFrameFailed;
     if (! realityV2OpenRecord(&context, descriptor, record, alert))
     {
         LOGW("RealityClient: invalid protected Reality record");
-        bufferpoolReuseBuffer(stream->pool, record);
+        lineReuseBuffer(l, record);
         return kRealityFrameInvalid;
     }
     ++ls->s2c_recv_seq;
@@ -96,7 +99,7 @@ static realityclient_read_result_t realityclientReadFrame(const realityclient_ts
     return kRealityFrameOk;
 }
 
-bool realityclientProcessDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool realityclientProcessDownstream(tunnel_t *t, line_t *l, stream_input_t *stream)
 {
     const realityclient_tstate_t *ts = tunnelGetState(t);
     realityclient_lstate_t       *ls = lineGetState(l, t);
@@ -104,38 +107,29 @@ bool realityclientProcessDownstream(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (ls->phase != kRealityClientPhaseRealityActive ||
         (ls->tls_version == kRealityV2Tls13 && ! ls->handoff_confirm_sent))
     {
-        if (buf != NULL)
-        {
-            lineReuseBuffer(l, buf);
-        }
         realityclientCloseLineBidirectional(t, l);
         return false;
-    }
-
-    if (buf != NULL)
-    {
-        bufferstreamPush(&ls->read_stream, buf);
     }
 
     while (true)
     {
         sbuf_t                           *frame = NULL;
         uint8_t                           alert;
-        const realityclient_read_result_t result = realityclientReadFrame(ts, ls, &frame, &alert);
+        const realityclient_read_result_t result = realityclientReadFrame(ts, ls, l, stream, &frame, &alert);
         if (result == kRealityFrameNeedMore)
         {
             return true;
         }
+        if (result == kRealityFrameFailed)
+            return false;
         if (result == kRealityFrameInvalid)
         {
-            bufferstreamEmpty(&ls->read_stream);
             realityclientFailAuthenticated(t, l);
             return false;
         }
         if (alert != kRealityV2AlertInvalid)
         {
             lineReuseBuffer(l, frame);
-            bufferstreamEmpty(&ls->read_stream);
             realityclientHandlePeerAlert(t, l, alert);
             return false;
         }

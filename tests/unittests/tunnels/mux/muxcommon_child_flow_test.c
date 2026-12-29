@@ -1,16 +1,15 @@
 /*
- * Covers: shared Mux child-source reasons, local-hold membership and notifications.
+ * Covers: shared Mux child-source reasons, local-hold membership and directional pressure.
  * Setup: Stack-owned flow entries, parent lists and a live line whose creator
- * reference remains held. Stack tunnels register both directions of Pause/Resume.
+ * reference remains held.
  * Cases: all list positions, repeated add/remove, FIFO reinsertion, fatal count
- * underflow, every peer/local/open combination, orientation, suppression, queued
- * transitions and flow retirement. Node-specific attachment and Finish behavior
- * remain in the frame-encoding fixtures.
- * CTest: waterwall.muxcommon_child_flow_unit
+ * underflow, every peer/local/open combination, orientation, suppression and release. Node-specific attachment and
+ * Finish behavior remain in the frame-encoding fixtures. CTest: waterwall.muxcommon_child_flow_unit
  */
 #include "MuxCommon/mux_child_flow.h"
 #include "fixtures/single_worker.h"
 #include "loggers/network_logger.h"
+#include "net/tunnel_flow_advanced.h"
 #include "wwapi.h"
 
 #include "test_assert.h"
@@ -100,20 +99,17 @@ static void testEffectiveState(void)
                         "effective source state omitted a pressure or close reason");
             }
 
-    for (unsigned notified = 0; notified < 2; ++notified)
     {
         mux_hold_list_t  list  = {0};
-        mux_child_flow_t child = {
-            .peer_flow_paused = true, .source_pause_notified = notified != 0, .capacity_paused = true};
+        mux_child_flow_t child = {.peer_flow_paused = true, .wire_paused = true};
         muxHoldAdd(&list, &child);
-        require(child.peer_flow_paused && child.source_pause_notified == (notified != 0) && child.capacity_paused,
-                "adding a local hold changed an independent flow field");
-        child.capacity_paused  = false;
+        require(child.peer_flow_paused && child.wire_paused, "adding a local hold changed an independent flow field");
+        child.wire_paused      = false;
         child.peer_flow_paused = false;
         require(muxChildSourcePaused(&child, true), "peer Resume bypassed a local hold");
         child.peer_flow_paused = true;
         muxHoldRemove(&list, &child);
-        require(child.peer_flow_paused && child.source_pause_notified == (notified != 0) && ! child.capacity_paused,
+        require(child.peer_flow_paused && ! child.wire_paused,
                 "removing a local hold changed an independent flow field");
         require(muxChildSourcePaused(&child, true), "local release bypassed peer pressure");
         child.peer_flow_paused = false;
@@ -142,87 +138,13 @@ static void testCountUnderflow(void)
 #endif
 }
 
-typedef struct notification_probe_s
-{
-    tunnel_t         *sender;
-    tunnel_t         *prev;
-    tunnel_t         *next;
-    line_t           *child;
-    mux_child_flow_t  flow;
-    mux_orientation_t orientation;
-    unsigned          pauses;
-    unsigned          resumes;
-    bool              reverse_transition;
-    bool              retire;
-} notification_probe_t;
-
-static notification_probe_t *probe;
-
-static void syncProbe(bool child_open, bool quiescing)
-{
-    muxChildFlowSync(probe->sender, probe->child, &probe->flow, child_open, quiescing, probe->orientation);
-    const uint32_t expected = lineRunnableEventCount(probe->child) != 0 ? 3U : 2U;
-    require(atomicLoadU32Relaxed(&probe->child->allocation_refs) == expected,
-            "expected only creator, observation and shared FIFO references");
-}
-
-static void recordNotification(tunnel_t *t, line_t *child, bool pause, bool upstream)
-{
-    require(t == (probe->orientation == kMuxChildrenTowardPrev ? probe->prev : probe->next) &&
-                upstream == (probe->orientation == kMuxChildrenTowardNext),
-            "source notification used the wrong neighbor or direction");
-    require(child == probe->child && lineIsAlive(child), "source notification changed or destroyed the child");
-    if (child->close_item)
-    {
-        require(! pause && probe->retire && probe->pauses == probe->resumes + 1,
-                "retirement did not withdraw a pending Pause");
-        ++probe->resumes;
-        return;
-    }
-    require(atomicLoadU32Relaxed(&child->allocation_refs) == (child->servicing ? 3U : 2U),
-            "unexpected child reference count during notification");
-    require(probe->flow.source_pause_notified == pause, "notification latch was not published before dispatch");
-    if (pause)
-        ++probe->pauses;
-    else
-        ++probe->resumes;
-    if (probe->reverse_transition)
-    {
-        probe->reverse_transition    = false;
-        probe->flow.peer_flow_paused = ! pause;
-        const unsigned notifications = probe->pauses + probe->resumes;
-        syncProbe(true, false);
-        require(probe->pauses + probe->resumes == notifications && lineRunnableEventCount(child) == 1,
-                "second notification entered the busy source");
-    }
-    if (probe->retire)
-        probe->flow = (mux_child_flow_t) {0}; // A borrowed line can outlive this tunnel's retired state.
-}
-
-static void recordPauseU(tunnel_t *t, line_t *child)
-{
-    recordNotification(t, child, true, true);
-}
-static void recordPauseD(tunnel_t *t, line_t *child)
-{
-    recordNotification(t, child, true, false);
-}
-static void recordResumeU(tunnel_t *t, line_t *child)
-{
-    recordNotification(t, child, false, true);
-}
-static void recordResumeD(tunnel_t *t, line_t *child)
-{
-    recordNotification(t, child, false, false);
-}
-
 static void acceptInit(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
 }
 
-static void testNotifications(void)
+static void testSourcePressure(void)
 {
     const mux_orientation_t orientations[] = {kMuxChildrenTowardPrev, kMuxChildrenTowardNext};
     for (size_t i = 0; i < ARRAY_SIZE(orientations); ++i)
@@ -235,70 +157,31 @@ static void testNotifications(void)
         tunnelBind(sender, next);
         tunnel_chain_t      *chain = twfChainCreate((tunnel_t *[]) {prev, sender, next}, 3, false);
         line_t              *child = twfObservedLine(prev);
-        notification_probe_t p     = {
-                .orientation = orientations[i], .sender = sender, .prev = prev, .next = next, .child = child};
-        probe          = &p;
-        prev->fnPauseU = next->fnPauseU = recordPauseU;
-        prev->fnPauseD = next->fnPauseD = recordPauseD;
-        prev->fnResumeU = next->fnResumeU = recordResumeU;
-        prev->fnResumeD = next->fnResumeD = recordResumeD;
-        next->fnInitU                     = acceptInit;
-        next->fnFinishU                   = acceptInit;
+        const bool           up     = orientations[i] == kMuxChildrenTowardPrev;
+        tunnel_t            *source = up ? prev : next;
+        tunnel_t            *other  = up ? next : prev;
+        mux_child_flow_t     flow   = {0};
+        next->fnInitU               = acceptInit;
+        next->fnFinishU             = acceptInit;
         tunnelNextUpstreamInit(prev, child);
-
-        syncProbe(true, false);
-        p.flow.peer_flow_paused = true;
-        syncProbe(true, false);
-        syncProbe(true, false);
-        p.flow.parent_write_paused = true;
-        p.flow.peer_flow_paused    = false;
-        syncProbe(true, false);
-        require(p.pauses == 1 && p.resumes == 0, "unchanged effective pressure emitted another notification");
-        p.flow.parent_write_paused = false;
-        syncProbe(true, false);
-        syncProbe(true, false);
-        syncProbe(false, false);
-        syncProbe(false, false);
-        syncProbe(true, false);
-        require(p.pauses == 2 && p.resumes == 2, "open/close transitions lost or duplicated a notification");
-
-        p.flow.capacity_paused = true;
-        syncProbe(true, false);
-        p.flow.peer_flow_paused = true;
-        p.flow.capacity_paused  = false;
-        syncProbe(true, false);
-        require(p.pauses == 3 && p.resumes == 2, "ending a capacity wait bypassed peer pressure");
-        p.flow.peer_flow_paused = false;
-        syncProbe(true, false);
-        p.flow.peer_flow_paused = true;
-        syncProbe(true, true);
-        require(! p.flow.source_pause_notified, "quiescence changed the notification latch");
-        syncProbe(true, false);
-        p.flow.peer_flow_paused = false;
-        syncProbe(true, true);
-        require(p.flow.source_pause_notified && p.pauses == 4 && p.resumes == 3, "quiescence resumed a producer");
-        syncProbe(true, false);
-        require(p.resumes == 4, "suppression completion did not reconcile current pressure");
-
-        p.flow.peer_flow_paused = true;
-        p.reverse_transition    = true;
-        syncProbe(true, false);
-        require(! p.flow.source_pause_notified && p.pauses == 5 && p.resumes == 5,
-                "Pause overwrote the deferred Resume");
-        p.flow.peer_flow_paused = true;
-        syncProbe(true, false);
-        p.flow.peer_flow_paused = false;
-        p.reverse_transition    = true;
-        syncProbe(true, false);
-        require(p.flow.source_pause_notified && p.pauses == 7 && p.resumes == 6, "Resume overwrote the deferred Pause");
-
-        p.flow.peer_flow_paused = false;
-        syncProbe(true, false);
-        p.flow.peer_flow_paused = true;
-        p.retire                = true;
-        syncProbe(true, false);
-        require(! p.flow.peer_flow_paused && ! p.flow.source_pause_notified,
-                "notification wrote flow state after callback retirement");
+        flow.peer_flow_paused = true;
+        muxChildFlowSync(sender, child, &flow, true, orientations[i]);
+        require(tunnelConsumerPaused(source, child, up) && ! tunnelConsumerPaused(other, child, ! up),
+                "child hold reached the wrong direction");
+        flow.parent_write_paused = true;
+        flow.peer_flow_paused    = false;
+        muxChildFlowSync(sender, child, &flow, true, orientations[i]);
+        require(tunnelConsumerPaused(source, child, up), "peer release bypassed a local hold");
+        flow.wire_paused         = true;
+        flow.parent_write_paused = false;
+        muxChildFlowSync(sender, child, &flow, true, orientations[i]);
+        require(tunnelConsumerPaused(source, child, up), "local release bypassed a wire hold");
+        flow.wire_paused = false;
+        muxChildFlowSync(sender, child, &flow, true, orientations[i]);
+        require(! tunnelConsumerPaused(source, child, up), "producer stayed paused after all holds cleared");
+        muxChildFlowSync(sender, child, &flow, false, orientations[i]);
+        require(tunnelConsumerPaused(source, child, up) && ! lineRunnableEventCount(child),
+                "close failed to stop production without queued work");
         tunnelCloseFrom(prev, child);
         twfReleaseObservedLine(child);
         twfChainDestroy(chain);
@@ -306,7 +189,6 @@ static void testNotifications(void)
         tunnelDestroy(sender);
         tunnelDestroy(prev);
     }
-    probe = NULL;
 }
 
 int main(void)
@@ -315,7 +197,7 @@ int main(void)
     TEST_RUN_CASE(testHoldMembership);
     TEST_RUN_CASE(testEffectiveState);
     twfRuntimeSetup();
-    TEST_RUN_CASE(testNotifications);
+    TEST_RUN_CASE(testSourcePressure);
     twfRuntimeTeardown();
     puts("muxcommon_child_flow_test: all cases passed");
     return 0;

@@ -1482,7 +1482,7 @@ int wloopWakeup(wloop_t *loop)
     return wloopPostEvent(loop, &ev) ? 0 : -1;
 }
 
-bool wloopCloseNormalAdmission(wloop_t *loop)
+bool wloopRequestQuiesce(wloop_t *loop)
 {
     if (loop == NULL)
     {
@@ -1501,11 +1501,6 @@ bool wloopCloseNormalAdmission(wloop_t *loop)
     mutexUnlock(&loop->custom_events_mutex);
 
     return woken;
-}
-
-bool wloopRequestQuiesce(wloop_t *loop)
-{
-    return wloopCloseNormalAdmission(loop);
 }
 
 #ifdef WATERWALL_WLOOP_TEST_HOOKS
@@ -1798,6 +1793,14 @@ void wtimerTestMakePendingOneShot(wtimer_t *timer)
     assert(timer->repeat == 1);
     __wtimer_del(timer);
     EVENT_PENDING(timer);
+}
+
+void wtimerTestDispatchOneShot(wtimer_t *timer)
+{
+    wloop_t *loop = timer->loop;
+    assert(loop->npendings == 0);
+    wtimerTestMakePendingOneShot(timer);
+    discard wloopProcessPendings(loop);
 }
 #endif
 

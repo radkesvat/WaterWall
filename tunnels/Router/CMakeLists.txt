@@ -22,15 +22,12 @@ add_library(Router STATIC
     modules/destination_domain/destination_domain.c
     modules/username/username.c
     modules/destination_port/destination_port.c
-    instance/api.c
     instance/chain.c
     instance/create.c
     instance/destroy.c
     instance/node.c
     upstream/init.c
-    upstream/pause.c
     upstream/payload.c
-    upstream/resume.c
 )
 
 target_include_directories(Router PRIVATE

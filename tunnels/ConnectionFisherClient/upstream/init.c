@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_startup.h"
 
 #include "loggers/network_logger.h"
 
@@ -10,28 +11,13 @@ static void failSelection(void *userdata)
     tunnelFailLine(ls->owner, ls->line);
 }
 
-static void selectionTimeout(wtimer_t *timer)
-{
-    connectionfisherclient_lstate_t *ls = weventGetUserdata(timer);
-    assert(ls->selection_timer == timer);
-    ls->selection_timer = NULL;
-    weventSetUserData(timer, NULL);
-    if (tunnelFinishIsDeferred(ls->owner, ls->line))
-        discard tunnelRunDrain(&ls->selection_timeout, failSelection, ls);
-    else if (lineCanStartWork(ls->line, ls->owner))
-        failSelection(ls);
-}
-
 void connectionfisherclientTunnelUpstreamInit(tunnel_t *t, line_t *main_line)
 {
-    address_context_t *destination = lineGetDestinationAddressContext(main_line);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, main_line, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, main_line);
         return;
     }
-    addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
 
     connectionfisherclient_tstate_t *ts = tunnelGetState(t);
     connectionfisherclient_lstate_t *ls = lineGetState(main_line, t);
@@ -59,12 +45,7 @@ void connectionfisherclientTunnelUpstreamInit(tunnel_t *t, line_t *main_line)
         connectionfisherclientSendPing(t, child);
     }
 
-    wloop_t *loop       = getCurrentWorkerLoop();
-    ls->selection_timer = wtimerAddDeadline(loop, selectionTimeout, kConnectionFisherTimeoutMs);
-    if (ls->selection_timer == NULL)
-    {
+    if (! tunnelTimerArmDeadline(
+            t, main_line, &ls->wake, kConnectionFisherTimeoutMs, kTunnelWakeOrdinary, failSelection, ls))
         tunnelFailLine(t, main_line);
-        return;
-    }
-    weventSetUserData(ls->selection_timer, ls);
 }

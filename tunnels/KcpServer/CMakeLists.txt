@@ -1,6 +1,5 @@
 add_library(KcpServer STATIC
     instance/create.c
-    instance/api.c
     instance/node.c
     instance/stop.c
     common/helpers.c
@@ -10,13 +9,9 @@ add_library(KcpServer STATIC
     upstream/init.c
     upstream/fin.c
     upstream/payload.c
-    upstream/pause.c
-    upstream/resume.c
     downstream/est.c
     downstream/fin.c
     downstream/payload.c
-    downstream/pause.c
-    downstream/resume.c
 )
 
 target_include_directories(KcpServer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -28,6 +28,7 @@ tunnel_t *quicclientTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onProtocolProgress = quicProtocolProgress;
     t->onLineCleanup    = quicSlotDestroy;
     t->fnInitU          = quicclientTunnelUpstreamInit;
     t->fnPayloadU       = quicclientTunnelUpstreamPayload;
@@ -35,13 +36,10 @@ tunnel_t *quicclientTunnelCreate(node_t *node)
     t->fnFinishU        = quicclientTunnelUpstreamFinish;
     t->fnFinishD        = quicclientTunnelDownstreamFinish;
     t->fnEstD           = quicclientTunnelDownstreamEst;
-    t->fnPauseU         = quicclientTunnelUpstreamPause;
-    t->fnPauseD         = quicclientTunnelDownstreamPause;
-    t->fnResumeU        = quicclientTunnelUpstreamResume;
-    t->fnResumeD        = quicclientTunnelDownstreamResume;
     t->onQuiesceRequest = quicclientTunnelOnQuiesceRequest;
     t->onWorkerQuiesce  = quicclientTunnelOnWorkerQuiesce;
     t->onWorkerStop     = quicclientTunnelOnWorkerStop;
     t->onDestroy        = quicclientTunnelDestroy;
+    t->separate_input_lines = true;
     return t;
 }

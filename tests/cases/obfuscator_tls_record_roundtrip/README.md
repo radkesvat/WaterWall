@@ -1,22 +1,19 @@
-# Obfuscator tls record roundtrip
+# Obfuscator TLS-like packet record roundtrip
 
 ## Topology
 
-- `tester-client`: `TesterClient` → `obfuscator-client`
-- `obfuscator-client`: `ObfuscatorClient` → `obfuscator-client-bridge`
-- `obfuscator-client-bridge`: `Bridge` paired with `obfuscator-server-bridge`
-- `tester-server`: `TesterServer` → `obfuscator-server`
-- `obfuscator-server`: `ObfuscatorClient` → `obfuscator-server-bridge`
-- `obfuscator-server-bridge`: `Bridge` paired with `obfuscator-client-bridge`
+`TesterClient` → `ObfuscatorClient` → `ObfuscatorServer` → `TesterServer`
 
 ## Settings
 
-`tester-client.packet-mode=true`, `tester-server.packet-mode=true`.
+Both testers use packet mode with nine chunks per worker. Both obfuscators
+use XOR key 60, `skip=none` and `tls_record_header=true`.
 
 ## [Tester roundtrip](../../README.md#runner-verdicts)
 
 - `waterwall.obfuscator_tls_record_roundtrip`
 
-This case verifies the same obfuscation pair while also exercising TLS-like record wrapping and stripping.
-
-The paired Bridge reverses callback direction. Both Obfuscator nodes therefore use the Client role, with their encoded side facing their respective Bridge. The TCP loopback case separately covers the ordinary Client/Server deployment.
+On the request path, `ObfuscatorClient` wraps each packet in one TLS-like
+record and `ObfuscatorServer` strips the header and restores the packet.
+The roles reverse for replies. Each tester checks the packet sizes, order
+and contents it receives.

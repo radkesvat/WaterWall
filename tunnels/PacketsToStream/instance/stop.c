@@ -61,7 +61,10 @@ void packetstostreamTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
     {
         packetstostream_lstate_t *ls = lineGetState(packet_line, t);
         discard                   wloopDeferCancel(getWorkerLoop(wid), &ls->recreate_retry);
-        tunnelCancelFeedback(&ls->resume_feedback);
+        tunnelCancelNotify(t, packet_line, true, kNotifyIdle);
+        tunnelCancelNotify(t, packet_line, false, kNotifyIdle);
+        if (ls->line != NULL)
+            tunnelCancelNotify(t, ls->line, true, kNotifyDelivery | kNotifyPressure);
     }
 
     if (ts->worker_timers != NULL)
@@ -89,10 +92,5 @@ void packetstostreamTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycl
     packetstostream_lstate_t *ls = lineGetState(packet_line, t);
     packetstostreamCloseWorkerOutputLine(t, packet_line, ls);
 
-    /* The buffer stream is owned by this packet line's worker pool. It must be
-     * released here, before node-manager teardown retires that pool. */
-    if (ls->read_stream.pool != NULL)
-    {
-        packetstostreamLinestateDestroy(ls);
-    }
+    packetstostreamLinestateDestroy(ls);
 }

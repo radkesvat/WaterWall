@@ -150,7 +150,9 @@ If omitted, the current implementation defaults to:
   HTTP/2 includes all eligible string headers. It skips pseudo-headers such as `:status` and connection-specific fields such as `Upgrade`.
 
 - `no-split-upload-buffering-limit` `(boolean)`
-  When enabled, SplitHttp will not close connections if the upload side sends too much data before the corresponding download connection has joined.
+  Disables the logical waiting limit before the matching download joins.
+  Waiting bytes still use the line's data budget and can pause the upload
+  until pairing.
 
   This option is currently considered mainly useful for multi-worker test scenarios, such as http1_bidirectional_tcp_loopback, where the TestClient sends all chunks immediately after the connection is established.
   Default: `false`
@@ -198,7 +200,8 @@ If omitted, the current implementation defaults to:
   Optional expected `Origin` value for the WebSocket opening handshake.
 
 - `websocket-subprotocol` `(string)`
-  Optional subprotocol to require and echo back in the handshake response.
+  Require an exact, case-sensitive match for one complete token in any `Sec-WebSocket-Protocol` request field.
+  The server echoes the matching token.
 
 #### Split requests
 
@@ -448,7 +451,9 @@ Request `END_STREAM` is recorded internally and does not become upstream `Finish
 
 Incoming HTTP/2 bytes are fed to nghttp2 in 16 KiB slices to prevent receive stalls on large buffers.
 The server sends the response on the same stream. It asks the backend to pause above **1 MiB** of pending response data and resume below
-**256 KiB** when the transport is ready. `http2-data-limit` caps pending bytes
+**256 KiB** when the transport is ready. While the response needs more credit,
+the server keeps reading for window updates even if the backend has paused
+request data. `http2-data-limit` caps pending bytes
 and retained buffer charge independently. A partial write reduces pending bytes,
 but the buffer remains charged until release. Exceeding either limit closes
 the connection.
@@ -508,9 +513,9 @@ If `upgrade-protocol` is set to a non-`h2c` value instead:
 
 After submitting the complete `101`, the server starts the backend and
 forwards any raw tail from the opening request. It relays later traffic
-on the same line. A subsequent raw receive slice or a raw service
-response may use up to 2 MiB of allocation charge. An overlarge delivery
-closes the connection.
+on the same line. Both directions share the line's input budget for
+queued and retained bytes. The default is 8,128 KiB including buffer
+storage and metadata.
 
 ## Implementation details
 

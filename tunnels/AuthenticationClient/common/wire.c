@@ -1,8 +1,8 @@
 #include "internal.h"
 
 #include "../../Internals/AuthenticationCommon/codec.h"
-#include "../../Internals/AuthenticationCommon/stream.h"
 #include "loggers/network_logger.h"
+#include "tunnel_stream.h"
 #include "wendian.h"
 
 static const char *authenticationclientRequestTypeName(uint8_t request_type)
@@ -85,12 +85,31 @@ static sbuf_t *authenticationclientCreateRequestMessage(line_t *l, uint8_t reque
     return message;
 }
 
+/* One generated control envelope can be larger than a stream handoff.
+ * Its correlation is already pending. Publish the suffix before sending and
+ * keep other producers stopped until the last piece has moved. */
+bool authenticationclientWriteRequest(tunnel_t *t, line_t *line, authenticationclient_lstate_t *ls)
+{
+    sbuf_t    *piece = tunnelTakeStreamPiece(line, &ls->request);
+    const bool more  = ls->request != NULL;
+    tunnelNextUpstreamPayload(t, line, piece);
+    if (! more || line->aborting)
+        return ! more;
+
+    if (tunnelYieldWriter(t, line, true) == kTunnelFlowStopped)
+        tunnelFailLine(t, line);
+    return false;
+}
+
 bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const uint8_t *request_data,
                                      uint32_t request_data_len)
 {
     authenticationclient_tstate_t *ts                                           = tunnelGetState(t);
     uint8_t                        token[kAuthenticationClientSessionTokenSize] = {0};
     uint32_t                       correlation_id                               = 0;
+    // A previously admitted batch can encounter pressure after its first request.
+    if (! authenticationclientCanProduce(t))
+        return false;
     uint64_t                       now_ms                                       = wloopNowMonotonicMS(getWorkerLoop(0));
 
     mutexLock(&ts->control_mutex);
@@ -142,7 +161,6 @@ bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const ui
     const bool brotli = ts->brotli_negotiated;
     line_t    *line   = ts->control_line;
     assert(line != NULL && lineIsAlive(line));
-    lineRef(line);
     mutexUnlock(&ts->control_mutex);
 
     authenticationclientUpdateRequestTimer(t);
@@ -153,7 +171,6 @@ bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const ui
     {
         authenticationclientRemovePendingById(t, correlation_id);
 
-        lineUnref(line);
         return false;
     }
 
@@ -167,15 +184,25 @@ bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const ui
 
     if (brotli)
         authenticationCodecEncode(message, kAuthenticationClientRequestEnvelopeHeaderSize, ts->compression_min_bytes);
-    tunnelNextUpstreamPayload(t, line, message);
-    bool alive = lineCanStartWork(line, t);
+    if (tunnelStreamNeedsSplit(message))
+    {
+        authenticationclient_lstate_t *ls = lineGetState(line, t);
+        assert(ls->request == NULL);
+        ls->request = message;
+        mutexLock(&ts->control_mutex);
+        ts->write_paused = true;
+        mutexUnlock(&ts->control_mutex);
+        discard authenticationclientWriteRequest(t, line, ls);
+    }
+    else
+        tunnelNextUpstreamPayload(t, line, message);
+    const bool alive = ! line->aborting;
     if (UNLIKELY(! alive) && ts->verbose)
     {
         LOGD("AuthenticationClient: control line closed while sending %s request correlation-id=%u",
              authenticationclientRequestTypeName(request_type),
              (unsigned int) correlation_id);
     }
-    lineUnref(line);
     return alive;
 }
 
@@ -231,20 +258,6 @@ bool authenticationclientSendPing(tunnel_t *t)
                                            (uint32_t) (sizeof(ping_request) - 1U));
 }
 
-static bool authenticationclientReadMessageHeader(authenticationclient_lstate_t *ls, uint32_t *message_body_len)
-{
-    uint8_t header[kAuthenticationClientMessageHeaderSize];
-
-    if (bufferstreamGetLength(&ls->read_stream) < kAuthenticationClientMessageHeaderSize)
-    {
-        return false;
-    }
-
-    bufferstreamCopyBytesAt(&ls->read_stream, 0, header, sizeof(header));
-    *message_body_len = GET_BE32(header);
-    return true;
-}
-
 static bool authenticationclientValidateResponsePayload(sbuf_t *payload)
 {
     const uint8_t *ptr       = sbufGetRawPtr(payload);
@@ -295,18 +308,16 @@ static bool authenticationclientValidateResponsePayload(sbuf_t *payload)
     return count != 0;
 }
 
-bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authenticationclient_lstate_t *ls)
+void authenticationclientProcessResponses(tunnel_t *t, line_t *l, stream_input_t *stream)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
 
-    while (true)
+    while (streamAvailable(stream) >= kAuthenticationClientMessageHeaderSize)
     {
-        uint32_t message_body_len = 0;
-        if (! authenticationclientReadMessageHeader(ls, &message_body_len))
-        {
-            return true;
-        }
-
+        const uint8_t *header = streamPeek(stream, kAuthenticationClientMessageHeaderSize);
+        if (! header)
+            return;
+        const uint32_t message_body_len = GET_BE32(header);
         if (UNLIKELY(message_body_len < kAuthenticationClientRevisionHeaderSize))
         {
             LOGW("AuthenticationClient: reconnecting: response body smaller than protocol minimum "
@@ -315,7 +326,7 @@ bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authentication
                  (unsigned) kAuthenticationClientRevisionHeaderSize);
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, 0);
             authenticationclientCloseControlLine(t, l);
-            return false;
+            return;
         }
         if (UNLIKELY(message_body_len >
                      kAuthenticationClientMaxResponsePayload + kAuthenticationClientRevisionHeaderSize))
@@ -326,19 +337,21 @@ bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authentication
                  (unsigned) (kAuthenticationClientMaxResponsePayload + kAuthenticationClientRevisionHeaderSize));
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, 0);
             authenticationclientCloseControlLine(t, l);
-            return false;
+            return;
         }
 
         const size_t message_len = (size_t) kAuthenticationClientMessageHeaderSize + (size_t) message_body_len;
-        if (bufferstreamGetLength(&ls->read_stream) < message_len)
+        if (streamAvailable(stream) < message_len)
         {
-            return true;
+            return;
         }
 
         /* Include framing/JSON construction and subsequent lock waits in the
          * receipt-to-install elapsed time, including a maximum-sized pull. */
         const uint64_t received_at_ms = authenticationclientLocalTimeMS();
-        sbuf_t        *payload        = authenticationStreamReadExact(&ls->read_stream, (uint32_t) message_len);
+        sbuf_t        *payload        = streamTakeBytes(stream, message_len);
+        if (! payload)
+            return;
         sbufShiftRight(payload, kAuthenticationClientMessageHeaderSize);
 
         const uint8_t *revision_ptr    = sbufGetRawPtr(payload);
@@ -354,7 +367,7 @@ bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authentication
             lineReuseBuffer(l, payload);
             authenticationclientRecordFailure(t, kAuthenticationClientFailureInvalidResponse, 0);
             authenticationclientCloseControlLine(t, l);
-            return false;
+            return;
         }
 
         if (ts->verbose)
@@ -391,7 +404,7 @@ bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authentication
                 if (compressed)
                     memorySecureZero(sbufGetMutablePtr(payload), sbufGetLength(payload));
                 bufferpoolReuseBuffer(pool, payload);
-                return false;
+                return;
             }
             const uint32_t consumed = kAuthenticationClientResponseHeaderSize + response_data_len;
             offset += consumed;

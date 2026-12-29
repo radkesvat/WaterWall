@@ -1,12 +1,15 @@
 /*
  * Covers: router splice, startup reentry, SniffRouter deadlines and no-route Init.
- * Cases: testOrderedOffers, testIneligibleProtocolCannotDelayUdp, testDeferredOfferReplay,
+ * Cases: testOrderedOffers, testIneligibleProtocolCannotDelayUdp, testDeferredOfferReplay, testDatagramSelection,
  * testRouting, testMetadataRouting, testStartupReplay, testPendingPause, testPendingPauseBoundary,
- * testBorrowedFinish, testLargeStartup, testExplicitNextTarget, testClose, testLargeCompleteHeader, testCapabilities
+ * testBorrowedFinish, testLargeStartup, testExplicitNextTarget, testSelectedReaderDeparture, testClose,
+ * testLargeCompleteHeader, testCapabilities
  * CTest: waterwall.router_splice_unit
  */
 #include "Router/interface.h"
 #include "fixtures/splice_inventory.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
 
 #include "test_assert.h"
 
@@ -85,23 +88,22 @@ typedef struct router_fixture_s
     uint32_t        expected_length;
     uint8_t         expected_transport;
     uint8_t         rewrite_transport;
-    bool            check_routes;
+    bool            check_selection;
     unsigned        inits;
     unsigned        payloads;
     unsigned        finishes;
     bool            expect_splice;
     bool            close_on_init;
     bool            close_on_payload;
-    bool            close_on_pause;
+    bool            close_after_extra_input;
     unsigned        owner_finishes;
     bool            reenter_init;
     bool            reenter_empty;
     bool            reenter_payload;
     bool            reenter_splice;
-    bool            reenter_pause;
+    bool            extra_input_in_init;
     sbuf_t         *queued_input;
     bool            init_running;
-    bool            pause_running;
     bool            record_startup;
     bool            record_callbacks;
     const char     *init_signals;
@@ -109,10 +111,6 @@ typedef struct router_fixture_s
     unsigned        callback_count;
     char            startup_bytes[256];
     uint32_t        startup_length;
-    unsigned        upstream_pauses;
-    unsigned        upstream_resumes;
-    unsigned        downstream_pauses;
-    unsigned        downstream_resumes;
     unsigned        downstream_ests;
     const uint8_t  *datagram_bytes[8];
     uint32_t        datagram_lengths[8];
@@ -137,52 +135,12 @@ static void sendUpstreamSignals(tunnel_t *t, line_t *l, const char *signals)
     for (; signals != NULL && *signals != '\0'; ++signals)
     {
         if (*signals == 'U')
-            tunnelUpstreamPause(t, l);
+            tunnelHoldPressure(t, l, false);
         else
         {
             require(*signals == 'R', "invalid fixture pressure signal");
-            tunnelUpstreamResume(t, l);
+            tunnelReleaseDownstreamInput(t, l);
         }
-    }
-}
-
-static void closeBranch(tunnel_t *t, line_t *l);
-
-static void pauseSignal(tunnel_t *t, line_t *l)
-{
-    if (t == fixture->prev)
-        ++fixture->downstream_pauses;
-    else
-    {
-        require(t == fixture->expected_receiver, "Pause reached the wrong route");
-        ++fixture->upstream_pauses;
-        recordCallback('U');
-        if (fixture->reenter_pause)
-        {
-            fixture->reenter_pause = false;
-            fixture->pause_running = true;
-            tunnelUpstreamPayload(fixture->router, l, payload("Q", 1, false, 0));
-            fixture->pause_running = false;
-        }
-        if (fixture->close_on_pause)
-        {
-            closeBranch(t, l);
-            return;
-        }
-        recordCallback('u');
-    }
-}
-
-static void resumeSignal(tunnel_t *t, line_t *l)
-{
-    discard l;
-    if (t == fixture->prev)
-        ++fixture->downstream_resumes;
-    else
-    {
-        require(t == fixture->expected_receiver, "Resume reached the wrong route");
-        ++fixture->upstream_resumes;
-        recordCallback('R');
     }
 }
 
@@ -207,26 +165,24 @@ static void requireRouteState(router_fixture_t *f, bool transparent)
 
 static void repeatSignals(router_fixture_t *f)
 {
-    const unsigned up_pauses    = f->upstream_pauses;
-    const unsigned down_pauses  = f->downstream_pauses;
-    const unsigned up_resumes   = f->upstream_resumes;
-    const unsigned down_resumes = f->downstream_resumes;
     const unsigned down_ests    = f->downstream_ests;
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelUpstreamPause(f->router, f->line);
-        tunnelDownstreamPause(f->router, f->line);
+        tunnelHoldPressure(f->prev, f->line, false);
+        tunnelHoldPressure(f->expected_receiver, f->line, true);
+        require(tunnelConsumerPaused(f->prev, f->line, true) &&
+                    tunnelConsumerPaused(f->expected_receiver, f->line, false),
+                "selected path lost a hold");
         tunnelDownstreamEst(f->router, f->line);
     }
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelUpstreamResume(f->router, f->line);
-        tunnelDownstreamResume(f->router, f->line);
+        tunnelReleaseDownstreamInput(f->prev, f->line);
+        tunnelReleaseUpstreamInput(f->expected_receiver, f->line);
+        require(! tunnelConsumerPaused(f->prev, f->line, true) &&
+                    ! tunnelConsumerPaused(f->expected_receiver, f->line, false),
+                "selected path retained a hold");
     }
-    require(f->upstream_pauses == up_pauses + 2 && f->downstream_pauses == down_pauses + 2,
-            "repeat Pause did not reach the selected path");
-    require(f->upstream_resumes == up_resumes + 2 && f->downstream_resumes == down_resumes + 2,
-            "repeat Resume did not reach the selected path");
     require(f->downstream_ests == down_ests + 2, "repeat Est did not reach the previous side");
 }
 
@@ -260,7 +216,7 @@ static void closeBranch(tunnel_t *t, line_t *l)
 
 static void completeDelayedFinish(router_fixture_t *f, unsigned earlier_inputs)
 {
-    // The branch closed before input submitted during Init, Pause or the
+    // The branch closed before input submitted during Init or the
     // first write could return to the selector. Each still takes a dispatch turn.
     require(lineIsAlive(f->line) && lineTunnelIsAttached(f->line, f->router) &&
                 ! lineTunnelIsAttached(f->line, f->expected_receiver) && f->finishes == 0 &&
@@ -287,7 +243,9 @@ static void init(tunnel_t *t, line_t *l)
     recordCallback('I');
     ++fixture->inits;
     fixture->init_running = true;
-    sendUpstreamSignals(fixture->router, l, fixture->init_signals);
+    require(tunnelConsumerPaused(t, l, false) == tunnelConsumerPaused(fixture->router, l, false),
+            "new branch did not inherit the current level before Init");
+    sendUpstreamSignals(fixture->prev, l, fixture->init_signals);
     if (fixture->queued_input != NULL)
         tunnelUpstreamPayload(fixture->router, l, fixture->queued_input);
     else if (fixture->reenter_init)
@@ -296,34 +254,46 @@ static void init(tunnel_t *t, line_t *l)
         if (fixture->reenter_empty)
             tunnelUpstreamPayload(fixture->router, l, payload("", 0, false, 0));
     }
+    if (fixture->extra_input_in_init && ! fixture->close_on_init)
+    {
+        require(tunnelConsumerPaused(t, l, false), "nested input lost the inherited hold");
+        tunnelUpstreamPayload(fixture->router, l, payload("Q", 1, false, 0));
+    }
+    if (fixture->check_selection)
+    {
+        // Even input already waiting at the busy router must use the branch's decision.
+        require(addresscontextDestinationIsPinned(dest) && dest->port == 345 && dest->domain == NULL,
+                "branch did not receive the pinned endpoint");
+        addresscontextSetDestinationPinned(dest, false);
+        require(addresscontextSetObservedDomain(dest, (const uint8_t *) "selected.test", 13),
+                "could not record the branch's observed name");
+    }
     fixture->init_running = false;
     recordCallback('i');
-    if (fixture->close_on_init)
+    if (fixture->close_on_init || fixture->close_after_extra_input)
         closeBranch(t, l);
 }
 
-static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receive(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t *buf = inputTake(incoming);
     require(t == fixture->expected_receiver, "payload reached the wrong route/direction");
     require(! fixture->init_running, "startup payload escaped before the selected Init returned");
-    require(! fixture->pause_running, "startup payload escaped before pending Pause returned");
     recordCallback('P');
     if (fixture->datagram_count != 0)
     {
         require(fixture->payloads < fixture->datagram_count, "unexpected UDP replay delivery");
         const unsigned index  = fixture->payloads;
         const uint32_t length = fixture->datagram_lengths[index];
-        if (fixture->check_routes)
+        if (fixture->check_selection)
         {
             const routing_context_t *route = lineGetRoutingContext(l);
-            const char              *name  = index == 0 ? "first.test" : "second.test";
-            require(route->src_ctx.port == 123U + index && route->dest_ctx.port == 345U + index &&
-                        route->local_listener_port == 567U + index && route->peer_source_port == 789U + index &&
-                        route->dest_ctx.domain != NULL && ! route->dest_ctx.domain_constant &&
-                        strcmp(route->dest_ctx.domain, name) == 0 && route->src_ctx.domain != NULL &&
-                        strcmp(route->src_ctx.domain, name) == 0,
-                    "queued Router datagram used a later route");
-            addresscontextReset(lineGetSourceAddressContext(l));
+            require(route->src_ctx.port == 123 && route->dest_ctx.port == 345 && route->local_listener_port == 567 &&
+                        route->peer_source_port == 789 && route->dest_ctx.domain_resolved &&
+                        ! addresscontextDestinationIsPinned(&route->dest_ctx) && route->dest_ctx.domain != NULL &&
+                        strcmp(route->dest_ctx.domain, "selected.test") == 0 && route->src_ctx.domain != NULL &&
+                        strcmp(route->src_ctx.domain, "source.test") == 0,
+                    "datagram replay lost ingress metadata or restored the pre-selection endpoint");
         }
         if (fixture->rewrite_transport != 0)
             require(addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)) == fixture->rewrite_transport,
@@ -349,9 +319,11 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
             fixture->reenter_payload = false;
             tunnelUpstreamPayload(fixture->router, l, payload("P", 1, fixture->reenter_splice, 0));
         }
+        if (fixture->check_selection && fixture->payloads == 1)
+            tunnelHoldUpstreamInput(t, l);
         if (fixture->close_on_payload)
             closeBranch(t, l);
-        return;
+        return kInputReady;
     }
     if (fixture->record_startup)
     {
@@ -369,13 +341,13 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
         if (fixture->reenter_payload)
         {
             fixture->reenter_payload = false;
-            tunnelDownstreamPause(fixture->router, l);
-            tunnelDownstreamPause(fixture->router, l);
+            tunnelHoldPressure(t, l, true);
+            tunnelHoldPressure(t, l, true);
             tunnelUpstreamPayload(fixture->router, l, payload("P", 1, false, 0));
         }
         if (fixture->close_on_payload)
             closeBranch(t, l);
-        return;
+        return kInputReady;
     }
     require(sbufIsSplice(buf) == fixture->expect_splice, "incorrect payload representation");
     require(! fixture->expected_buffer || buf == fixture->expected_buffer, "opaque forwarding replaced the buffer");
@@ -390,6 +362,7 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     ++fixture->payloads;
     if (fixture->close_on_payload)
         closeBranch(t, l);
+    return kInputReady;
 }
 
 static void setupRoute(router_fixture_t *f, bool sniffrouter, bool target, bool sniffing, bool resolve_domains,
@@ -412,9 +385,7 @@ static void setupRoute(router_fixture_t *f, bool sniffrouter, bool target, bool 
     require(f->prev && f->next && f->target, "construct fixture endpoints");
     f->prev->fnPayloadD = f->next->fnPayloadU = f->target->fnPayloadU = receive;
     f->prev->fnFinishD = f->next->fnFinishU = f->target->fnFinishU = finish;
-    f->next->fnInitU = f->target->fnInitU = init;
-    f->prev->fnPauseD = f->next->fnPauseU = f->target->fnPauseU = pauseSignal;
-    f->prev->fnResumeD = f->next->fnResumeU = f->target->fnResumeU = resumeSignal;
+    f->next->fnInitU = f->target->fnInitU                          = init;
     f->prev->fnEstD                                                = established;
     if (borrowed)
     {
@@ -585,11 +556,11 @@ static void testRouting(bool sniffrouter, bool target, bool splice, bool tls)
     const uint32_t split = tls ? 7 : 12;
     tunnelUpstreamPayload(f.router, f.line, payload(request, split, splice, splice ? 3 : 0));
     require(f.inits == 0 && f.payloads == 0, "incomplete request committed a route");
-    sbuf_t *pending = sniffrouter ? ((sniffrouter_lstate_t *) lineGetState(f.line, f.router))->input.pending
-                                  : ((router_lstate_t *) lineGetState(f.line, f.router))->input.pending;
-    require(pending && ! sbufIsSplice(pending), "pending sniff input must be ordinary");
-    require(sbufGetLength(pending) == split && memcmp(sbufGetRawPtr(pending), request, split) == 0,
-            "pending input differs from actual private-pipe bytes");
+    require(tunnelInputBytes(f.router, f.line, true) == split && lineInputCost(f.line, true).bytes == split &&
+                ! lineQueuedPayloadCount(f.line, true),
+            "undecided input did not remain visible and charged to WW");
+    tunnelUpstreamPayload(f.router, f.line, payload("", 0, false, 0));
+    require(tunnelInputBytes(f.router, f.line, true) == split, "empty delivery consumed the partial prefix");
     expect(&f, request, length, false, NULL);
     tunnelUpstreamPayload(f.router, f.line, payload(request + split, length - split, ! splice && WW_HAVE_SPLICE, 0));
     require(f.inits == 1 && f.payloads == 1, "request was not replayed exactly once");
@@ -858,61 +829,109 @@ static void testDeferredOfferReplay(bool sniffrouter, uint8_t selected_transport
     teardown(&f);
 }
 
-static void testDatagramRoutes(bool sniffrouter)
+static void testDatagramSelection(bool sniffrouter)
 {
-    testCaseSet("startup datagrams retain names, addresses and routing ports");
+    testCaseSet("startup and reentrant datagrams keep one branch decision through a hold and rebind");
     router_fixture_t f;
     setupBeforeInit(&f, sniffrouter, true, false, false);
     if (! sniffrouter)
         setTransportRules(&f, "[{\"network\":\"udp\",\"protocol\":\"http1\"}]", true);
     routing_context_t *route = lineGetRoutingContext(f.line);
-    addresscontextSetTransportOffer(&route->dest_ctx, kAddressContextTransportUdp);
-    f.check_routes      = true;
-    f.datagram_count    = 2;
-    f.datagram_bytes[0] = (const uint8_t *) "G";
-    f.datagram_bytes[1] = (const uint8_t *) "ET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
+    require(addresscontextSetIpAddressPortProtocol(&route->src_ctx, "127.0.0.1", 123, IP_PROTO_UDP) &&
+                addresscontextSetObservedDomain(&route->src_ctx, (const uint8_t *) "source.test", 11) &&
+                addresscontextSetIpAddressPortProtocol(&route->dest_ctx, "192.0.2.1", 345, IP_PROTO_UDP),
+            "invalid datagram endpoints");
+    addresscontextSetDestinationPinned(&route->dest_ctx, true);
+    route->local_listener_port = 567;
+    route->peer_source_port    = 789;
+    f.check_selection          = true;
+    f.reenter_init             = true;
+    f.reenter_empty            = true;
+    f.reenter_payload          = true;
+    f.datagram_count           = 5;
+    f.datagram_bytes[0]        = (const uint8_t *) "G";
+    f.datagram_bytes[1]        = (const uint8_t *) "ET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
+    f.datagram_bytes[2]        = (const uint8_t *) "I";
+    f.datagram_bytes[3]        = (const uint8_t *) "";
+    f.datagram_bytes[4]        = (const uint8_t *) "P";
+    for (unsigned i = 0; i < f.datagram_count; ++i)
+        f.datagram_lengths[i] = (uint32_t) strlen((const char *) f.datagram_bytes[i]);
+    // A MuxServer child can carry UdpOverTcpServer -> Router -> FEC.
+    // The creator binds uploads before Init and can move a parked suffix
+    // to the detached budget when its parent closes.
+    buffer_budget_t attached, detached;
+    bufferbudgetInit(&attached, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
+    require(lineTryRebindBudget(f.prev, f.line, true, &attached, SIZE_MAX), "cannot bind initial upload budget");
     tunnelNextUpstreamInit(f.prev, f.line);
-    char borrowed[16];
     for (unsigned i = 0; i < 2; ++i)
     {
-        const char *name = i == 0 ? "first.test" : "second.test";
-        memoryCopy(borrowed, name, strlen(name) + 1);
-        require(
-            addresscontextSetIpAddressPortProtocol(&route->src_ctx, "127.0.0.1", (uint16_t) (123 + i), IP_PROTO_UDP) &&
-                addresscontextSetObservedDomain(&route->src_ctx, (const uint8_t *) name, (uint32_t) strlen(name)),
-            "invalid observed source");
-        addresscontextDomainSetConstMem(&route->dest_ctx, borrowed, (uint8_t) strlen(name));
-        addresscontextSetOnlyProtocol(&route->dest_ctx, IP_PROTO_UDP);
-        route->dest_ctx.port       = (uint16_t) (345 + i);
-        route->local_listener_port = (uint16_t) (567 + i);
-        route->peer_source_port    = (uint16_t) (789 + i);
-        f.datagram_lengths[i]      = (uint32_t) strlen((const char *) f.datagram_bytes[i]);
         tunnelNextUpstreamPayload(f.prev, f.line, payload(f.datagram_bytes[i], f.datagram_lengths[i], false, 0));
         if (i == 0)
             require(f.inits == 0 && f.payloads == 0, "partial request did not wait for classification");
     }
-    require(f.inits == 1 && f.payloads == 2 && route->src_ctx.port == 124 && route->dest_ctx.domain == borrowed,
-            "datagram replay overwrote the live route");
+    // The receiver held input after the first original. All subsequent
+    // ordinary buffers, including the empty one, now belong to dispatch.
+    buffer_budget_cost_t cost = {0};
+    for (unsigned i = 1; i < f.datagram_count; ++i)
+    {
+        buffer_pool_fit_t fit;
+        require(bufferpoolQueryBestFit(lineGetBufferPool(f.line), f.datagram_lengths[i], kOnwardPadding, &fit),
+                "cannot measure retained datagram");
+        cost.bytes += f.datagram_lengths[i];
+        cost.charge += fit.allocation_charge + tunnelQueuedEventSize();
+    }
+    require(f.payloads == 1 && tunnelConsumerPaused(f.prev, f.line, true) &&
+                tunnelReceiverPayloadCount(f.expected_receiver, f.line, true) == f.datagram_count - 1 &&
+                lineQueuedCost(f.line, true).charge == cost.charge && lineQueuedCost(f.line, true).bytes == cost.bytes,
+            "held branch lost or mischarged the replay suffix");
+    bufferbudgetInit(&detached, cost);
+    require(! lineTryRebindBudget(f.prev, f.line, true, &detached, cost.charge - 1) &&
+                ! bufferbudgetGetUsage(&detached).charge && bufferbudgetGetUsage(&attached).charge == cost.charge,
+            "one-byte-short rebind disturbed the original charge");
+    require(lineTryRebindBudget(f.prev, f.line, true, &detached, cost.charge) &&
+                ! bufferbudgetGetUsage(&attached).charge && bufferbudgetGetUsage(&detached).charge == cost.charge,
+            "exact-fit rebind lost the queued datagrams");
+    tunnelReleaseUpstreamInput(f.expected_receiver, f.line);
+    require(f.inits == 1 && f.payloads == f.datagram_count && ! tunnelConsumerPaused(f.prev, f.line, true) &&
+                ! lineQueuedCost(f.line, true).charge && ! bufferbudgetGetUsage(&detached).charge &&
+                ! bufferbudgetGetUsage(&detached).bytes,
+            "datagram replay lost input, repeated branch Init or retained pressure or charge");
+    requireRouteState(&f, false);
     teardown(&f);
 }
 
-static void testDatagramRouteCharge(void)
+static void testDatagramAdmission(void)
 {
-    testCaseSet("a retained name counts against the startup route budget");
-    for (unsigned named = 0; named < 2; ++named)
+    testCaseSet("classification retains whole buffers up to both byte limits");
+    const size_t byte_limit   = 2U * 1024U * 1024U;
+    const size_t charge_limit = 4U * 1024U * 1024U;
+    const size_t overhead     = sizeof(sbuf_t) + kSbufAllocationAlignment + kOnwardPadding;
+    for (unsigned empty = 0; empty < 2; ++empty)
     {
         router_fixture_t f;
         setupBeforeInit(&f, true, false, true, false);
         address_context_t *dest = lineGetDestinationAddressContext(f.line);
-        if (named)
-            addresscontextDomainSetByString(dest, "a-long-borrowed-domain-example.test");
+        addresscontextDomainSetByString(dest, "classification-budget.test");
         addresscontextSetOnlyProtocol(dest, IP_PROTO_UDP);
-        tunnelNextUpstreamInit(f.prev, f.line);
-        sbuf_t *buf = sbufCreateWithPadding(4U * 1024U * 1024U - 384, kOnwardPadding);
-        require(sbufGetQueueCharge(buf) == 4U * 1024U * 1024U - 128, "unexpected empty datagram geometry");
-        tunnelNextUpstreamPayload(f.prev, f.line, buf);
-        require(lineIsAlive(f.line) == ! named && f.finishes == named && f.inits == 0,
-                "empty datagram route not charged on refusal");
+        // Exercise RouterInput directly so the classifier cannot settle the batch early.
+        router_input_t input;
+        routerinputInit(&input);
+        sbuf_t *buf = sbufCreateWithPadding(empty ? charge_limit - overhead : byte_limit, kOnwardPadding);
+        if (! empty)
+        {
+            memoryZero(sbufGetMutablePtr(buf), byte_limit);
+            sbufSetLength(buf, byte_limit);
+        }
+        const size_t charge = sbufGetQueueCharge(buf);
+        require(charge == (empty ? charge_limit : byte_limit + overhead), "unexpected datagram geometry");
+        require(routerinputDatagram(&input, f.line, buf, "Router") != NULL,
+                "named destination reduced the datagram budget");
+        require(routerinputDatagram(&input, f.line, payload("x", 1, false, 0), "Router") == NULL &&
+                    bufferqueueGetEntryCount(&input.datagrams) == 1 && bufferqueueGetCharge(&input.datagrams) == charge,
+                "datagram limit admitted excess input or disturbed the retained entry");
+        routerinputDestroy(&input);
+        require(bufferqueueGetCharge(&input.datagrams) == 0 && bufferqueueGetLength(&input.datagrams) == 0,
+                "datagram cleanup retained a charge");
         teardown(&f);
     }
 }
@@ -956,7 +975,7 @@ static void testStartupReplay(bool sniffrouter, bool target, bool metadata)
     require(f.startup_length == prefix + 2, "startup replay lost nested payload");
     require(metadata || memcmp(f.startup_bytes, request, prefix) == 0, "nested input overtook sniffed input");
     require(memcmp(f.startup_bytes + prefix, "IP", 2) == 0, "nested startup payload reordered");
-    require(f.downstream_pauses == 2 && f.upstream_resumes == 0, "startup replay incorrectly required Resume");
+    require(tunnelConsumerPaused(f.prev, f.line, true), "startup replay incorrectly required Resume");
     requireRouteState(&f, ! target);
     teardown(&f);
 }
@@ -967,22 +986,20 @@ static void testPendingPause(bool sniffrouter, bool target)
     {
         const char *early_signals;
         const char *init_signals;
-        const char *trace;
-        unsigned    pauses;
-        unsigned    resumes;
+        bool        paused;
         bool        nested_payload;
     } cases[] = {
-        {"U", "", "IiUuP", 1, 0, false},
-        {"UU", "", "IiUuP", 1, 0, false},
-        {"UR", "", "IiP", 0, 0, false},
-        {"URU", "", "IiUuP", 1, 0, false},
-        {"R", "", "IiP", 0, 0, false},
-        {"U", "R", "IiUuPR", 1, 1, false},
-        {"U", "U", "IiUuPUu", 2, 0, false},
-        {"U", "UU", "IiUuPUuUu", 3, 0, false},
-        {"U", "UR", "IiUuPUuR", 2, 1, false},
-        {"U", "RU", "IiUuPRUu", 2, 1, false},
-        {"U", "", "IiUuPPP", 1, 0, true},
+        {"U", "", true, false},
+        {"UU", "", true, false},
+        {"UR", "", false, false},
+        {"URU", "", true, false},
+        {"R", "", false, false},
+        {"U", "R", false, false},
+        {"U", "U", true, false},
+        {"U", "UU", true, false},
+        {"U", "UR", false, false},
+        {"U", "RU", true, false},
+        {"U", "", true, true},
     };
     static const char request[] = "GET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
     const uint32_t    length    = sizeof(request) - 1;
@@ -996,15 +1013,16 @@ static void testPendingPause(bool sniffrouter, bool target)
         f.record_callbacks = true;
         f.init_signals     = cases[i].init_signals;
         f.reenter_init     = cases[i].nested_payload;
-        f.reenter_pause    = cases[i].nested_payload;
+        f.extra_input_in_init = cases[i].nested_payload;
         tunnelUpstreamPayload(f.router, f.line, payload(request, split, false, 0));
-        sendUpstreamSignals(f.router, f.line, cases[i].early_signals);
+        sendUpstreamSignals(f.prev, f.line, cases[i].early_signals);
         require(f.inits == 0 && f.callback_count == 0, "pressure reached a branch before Init");
         tunnelUpstreamPayload(f.router, f.line, payload(request + split, length - split, false, 0));
 
-        require(strcmp(f.callback_trace, cases[i].trace) == 0, "pending Pause callback order changed");
-        require(f.upstream_pauses == cases[i].pauses && f.upstream_resumes == cases[i].resumes,
-                "pending Pause was lost, duplicated or replayed after Resume");
+        require(strcmp(f.callback_trace, cases[i].nested_payload ? "IiPPP" : "IiP") == 0,
+                "startup callback order changed");
+        require(tunnelConsumerPaused(f.expected_receiver, f.line, false) == cases[i].paused,
+                "branch lost latest pressure");
         require(f.startup_length == length + (cases[i].nested_payload ? 2U : 0U), "pending Pause lost startup payload");
         require(memcmp(f.startup_bytes, request, length) == 0, "pending Pause reordered the classified input");
         if (cases[i].nested_payload)
@@ -1024,10 +1042,10 @@ static void testPendingPauseBoundary(bool sniffrouter, bool target, bool during_
     f.record_startup   = true;
     f.record_callbacks = true;
     f.reenter_init     = true;
-    f.reenter_pause    = true;
+    f.extra_input_in_init     = true;
     f.close_on_init    = during_init;
-    f.close_on_pause   = ! during_init;
-    tunnelUpstreamPause(f.router, f.line);
+    f.close_after_extra_input = ! during_init;
+    tunnelHoldPressure(f.prev, f.line, false);
     static const char request[] = "GET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
     sbuf_t           *buf       = payload(request, sizeof(request) - 1, false, 0);
     atomic_uint       disposed  = 0;
@@ -1037,8 +1055,7 @@ static void testPendingPauseBoundary(bool sniffrouter, bool target, bool during_
 
     if (delayed_finish)
         completeDelayedFinish(&f, during_init ? 1 : 2);
-    require(strcmp(f.callback_trace, during_init ? "IiF" : "IiUF") == 0,
-            "pending Pause continued after a terminal callback");
+    require(strcmp(f.callback_trace, "IiF") == 0, "pending Pause continued after a terminal callback");
     require(f.inits == 1 && f.finishes == 1 && f.payloads == 0, "pending Pause leaked payload after Finish");
     require(atomic_load(&disposed) == 1, "pending Pause did not settle the classified input exactly once");
     require(atomicLoadU32Relaxed(&line->allocation_refs) == 1, "pending Pause leaked a line reference");
@@ -1099,14 +1116,42 @@ static void testExplicitNextTarget(bool sniffrouter)
     else
         ((router_tstate_t *) tunnelGetState(f.router))->rules[0].target_tunnel = f.next;
     tunnelUpstreamInit(f.router, f.line);
-    tunnelUpstreamPause(f.router, f.line);
+    tunnelHoldPressure(f.prev, f.line, false);
     static const char request[] = "GET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
     expect(&f, request, sizeof(request) - 1, false, NULL);
     tunnelUpstreamPayload(f.router, f.line, payload(request, sizeof(request) - 1, false, 0));
-    require(f.upstream_pauses == 1, "explicit next target lost pending Pause");
+    require(tunnelConsumerPaused(f.expected_receiver, f.line, false), "explicit next target lost pending Pause");
     requireRouteState(&f, ! sniffrouter);
     repeatSignals(&f);
     require(f.downstream_ests == 2, "explicit route lost repeated downstream Est");
+    teardown(&f);
+}
+
+static void testSelectedReaderDeparture(bool sniffrouter, bool upstream)
+{
+    router_fixture_t f;
+    setup(&f, sniffrouter, true, true, false);
+    static const char request[] = "GET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
+    expect(&f, request, sizeof(request) - 1, false, NULL);
+    tunnelUpstreamPayload(f.router, f.line, payload(request, sizeof(request) - 1, false, 0));
+    requireRouteState(&f, false);
+    require(f.inits == 1 && f.payloads == 1, "the alternate route did not receive startup data");
+
+    // Keep Finish behind an earlier write. The opposite writer still has
+    // an open edge to the selected router, but its final reader has left.
+    tunnel_t *source    = upstream ? f.prev : f.target;
+    f.expected_receiver = upstream ? f.target : f.prev;
+    expect(&f, "X", 1, false, NULL);
+    tunnelHoldInput(f.router, f.line, upstream);
+    discard tunnelSubmitPayload(source, f.line, upstream, payload("X", 1, false, 0), NULL, NULL);
+    require(! tunnelStreamReaderGone(f.expected_receiver, f.line, ! upstream), "live reader was skipped");
+    tunnelCloseFrom(source, f.line);
+    require(lineTunnelIsAttached(f.line, f.router) && ! tunnelOutputSealed(f.expected_receiver, f.line, ! upstream) &&
+                tunnelStreamReaderGone(f.expected_receiver, f.line, ! upstream),
+            "an active selected route hid the departed reader");
+    tunnelReleaseInput(f.router, f.line, upstream);
+    require(! lineIsAlive(f.line) && ! f.line->aborting && f.payloads == 2 && f.finishes == 1,
+            "selected route lost the earlier write or Finish");
     teardown(&f);
 }
 
@@ -1167,11 +1212,12 @@ static void testCapabilities(void)
     {
         router_fixture_t f;
         setup(&f, sniffrouter != 0, false, true, sniffrouter == 0);
-        require(f.node.flags == kNodeFlagSupportsSplice, "router did not advertise splice capability");
+        require(f.node.flags == (kNodeFlagSupportsSplice | kNodeFlagStreamRelay),
+                "router did not advertise splice and stream relay capabilities");
         if (! sniffrouter)
         {
             router_tstate_t *ts = tunnelGetState(f.router);
-            require((ts->domain_resolver_node.flags & kNodeFlagSupportsSplice) != 0,
+            require((ts->domain_resolver.flags & kNodeFlagSupportsSplice) != 0,
                     "Router cleared internal resolver splice capability");
         }
         teardown(&f);
@@ -1207,7 +1253,7 @@ static void testSniffRouterUdpReplay(bool target, bool empty_first, unsigned clo
     tunnelUpstreamPayload(f.router, f.line, payload(request, split, false, 0));
     require(f.inits == 0 && f.payloads == 0, "incomplete UDP sniff input committed early");
     const sniffrouter_lstate_t *ls = lineGetState(f.line, f.router);
-    require(ls->input.pending == NULL && bufferqueueGetEntryCount(&ls->input.datagrams) == 1,
+    require(ls->input.inspection == NULL && bufferqueueGetEntryCount(&ls->input.datagrams) == 1,
             "first UDP delivery should use the queue entry directly");
     tunnelUpstreamPayload(f.router, f.line, payload(request + split, sizeof(request) - 1U - split, false, 0));
     if (close_mode != 0)
@@ -1321,12 +1367,13 @@ static void testSniffDeadline(bool udp)
     line_t *line = f.line;
     const sniffrouter_lstate_t *ls = lineGetState(line, f.router);
     tunnelUpstreamInit(f.router, line);
-    require(ls->sniff_timer == NULL, "deadline armed before any incomplete input");
+    require(! tunnelWakePending(&ls->sniff_timer), "deadline armed before any incomplete input");
     tunnelUpstreamPayload(f.router, line, payload("G", 1, false, 0));
-    require(ls->sniff_timer != NULL && loop->ntimers == timers + 1, "deadline was not armed");
-    const uint64_t deadline = ls->sniff_timer->next_timeout;
+    require(tunnelWakePending(&ls->sniff_timer) && loop->ntimers == timers + 1, "deadline was not armed");
+    const uint64_t deadline = ls->sniff_timer.timer->next_timeout;
     tunnelUpstreamPayload(f.router, line, payload("ET ", 3, false, 0));
-    require(ls->sniff_timer != NULL && ls->sniff_timer->next_timeout == deadline && loop->ntimers == timers + 1,
+    require(tunnelWakePending(&ls->sniff_timer) && ls->sniff_timer.timer->next_timeout == deadline &&
+                loop->ntimers == timers + 1,
             "second fragment moved or duplicated the deadline");
 
     atomicStoreRelaxed(&loop->status, WLOOP_STATUS_RUNNING);
@@ -1461,7 +1508,7 @@ static void testUdpReplay(bool target, bool metadata, unsigned close_mode)
         tunnelUpstreamPayload(f.router, f.line, payload(first, first_length, false, 0));
         require(f.inits == 0 && f.payloads == 0, "partial QUIC handshake committed early");
         const router_lstate_t *ls = lineGetState(f.line, f.router);
-        require(ls->input.pending == NULL && bufferqueueGetEntryCount(&ls->input.datagrams) == 1,
+        require(ls->input.inspection == NULL && bufferqueueGetEntryCount(&ls->input.datagrams) == 1,
                 "Router copied the first datagram for inspection");
         tunnelUpstreamPayload(f.router, f.line, payload(second, second_length, false, 0));
     }
@@ -1556,6 +1603,8 @@ int main(void)
         testLargeCompleteHeader(sniffrouter != 0, false);
         testLargeCompleteHeader(sniffrouter != 0, true);
         testExplicitNextTarget(sniffrouter != 0);
+        testSelectedReaderDeparture(sniffrouter != 0, false);
+        testSelectedReaderDeparture(sniffrouter != 0, true);
         testLargeStartup(sniffrouter != 0, false);
         for (unsigned target = 0; target < 2; ++target)
         {
@@ -1572,9 +1621,9 @@ int main(void)
             testBorrowedFinish(sniffrouter != 0, target != 0, false);
         }
     }
-    testDatagramRoutes(false);
-    testDatagramRoutes(true);
-    testDatagramRouteCharge();
+    testDatagramSelection(false);
+    testDatagramSelection(true);
+    testDatagramAdmission();
     testOrderedOffers();
     testIneligibleProtocolCannotDelayUdp();
     testDeferredOfferReplay(false, kAddressContextTransportUdp);

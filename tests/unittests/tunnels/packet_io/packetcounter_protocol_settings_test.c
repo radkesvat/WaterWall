@@ -1,15 +1,16 @@
 /*
- * Covers: packetcounter protocol settings; the explicit inputs, callbacks and expected results below
- * define this suite.
+ * Covers: PacketCounter protocol settings, IPv4 geometry, reports in both directions and Stop write failure.
  * Cases: checkValid, checkInvalid, checkReport
  * CTest: waterwall.packetcounter_protocol_settings_unit
  */
 #include "PacketCounter/interface.h"
+#include "PacketCounter/structure.h"
 
+#include "fixtures/packet_workers.h"
+#include "fixtures/worker_shutdown.h"
 #include "test_assert.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
-#include "PacketCounter/structure.h"
 
 static void checkValid(const char *selection, const uint8_t *protocols, uint16_t count)
 {
@@ -65,8 +66,36 @@ static void checkInvalid(const char *selection)
     memoryFree(node.type);
 }
 
-static void checkReport(void)
+static void submitPacket(tunnel_t *source, line_t *line, uint8_t ihl, uint16_t total, uint16_t fragments)
 {
+    sbuf_t  *buf    = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+    uint8_t *packet = sbufAppendSpaceInPlace(buf, 28);
+    memoryZero(packet, 28);
+    struct ip_hdr *ip = (struct ip_hdr *) packet;
+    IPH_VHL_SET(ip, 4, ihl);
+    IPH_LEN_SET(ip, lwip_htons(total));
+    IPH_PROTO_SET(ip, 253);
+    IPH_OFFSET_SET(ip, lwip_htons(fragments));
+    ip->src.addr = PP_HTONL(LWIP_MAKEU32(198, 51, 100, 10));
+    if (source->next != NULL)
+        tunnelNextUpstreamPayload(source, line, buf);
+    else
+        tunnelPrevDownstreamPayload(source, line, buf);
+}
+
+typedef enum
+{
+    kReportBeforeStop,
+    kReportAtStop,
+    kReportFailureAtStop
+} report_case_t;
+
+static void checkReportContents(const char *path);
+
+static void checkReport(report_case_t scenario)
+{
+    const bool  downstream  = scenario != kReportBeforeStop;
+    const bool  fail_open   = scenario == kReportFailureAtStop;
     const char *path        = "packetcounter_protocol_settings_test_report.txt";
     node_t      node        = nodePacketCounterGet();
     node.node_settings_json = cJSON_Parse("{\"source-ipv4-range\":\"198.51.100.10/32\","
@@ -76,18 +105,116 @@ static void checkReport(void)
     require(node.node_settings_json != NULL, "report fixture did not parse");
     discard remove(path);
 
+    twf_packet_workers_t workers;
+    twfPacketWorkersSetup(&workers);
     tunnel_t *tunnel = packetcounterTunnelCreate(&node);
     require(tunnel != NULL, "report fixture creation failed");
-    packetcounter_tstate_t *state  = tunnelGetState(tunnel);
-    state->received_counts         = memoryAllocateZero(3U * sizeof(uint64_t));
-    require(state->received_counts != NULL, "report counters allocation failed");
-    state->received_counts[2]     = 22;
-    state->total_expected_packets = 30;
-    state->unexpected_packets     = 4;
-    packetcounterFinalizeReport(tunnel, false);
+    tunnel_t *source = tunnelCreate(NULL, 0, 0);
+    require(source != NULL, "source creation failed");
+    tunnel_t *nodes[] = {downstream ? tunnel : source, downstream ? source : tunnel};
+    tunnelBind(nodes[0], nodes[1]);
+    tunnel_chain_t *chain = twfChainCreateForWorkers(nodes, ARRAY_SIZE(nodes), true, getWorkersCount());
+    tunnel->onPrepare(tunnel);
+    line_t *line = tunnelchainGetWorkerPacketLine(chain, 0);
+    if (downstream)
+    {
+        tunnelPrevDownstreamInit(source, line);
+        tunnelPrevDownstreamEst(source, line);
+        tunnelPacketPrevDownstreamPause(source, line);
+        tunnelPacketPrevDownstreamResume(source, line);
+    }
+    else
+    {
+        tunnelNextUpstreamInit(source, line);
+        tunnelNextUpstreamEst(source, line);
+        tunnelPacketNextUpstreamPause(source, line);
+        tunnelPacketNextUpstreamResume(source, line);
+    }
 
+    // All four malformed records carry a matching source and protocol at their usual offsets.
+    submitPacket(source, line, 4, 28, 0);
+    submitPacket(source, line, 8, 28, 0);
+    submitPacket(source, line, 5, 27, 0);
+    submitPacket(source, line, 5, 29, 0);
+    const packetcounter_tstate_t *state = tunnelGetState(tunnel);
+    require(state->unexpected_packets == 4 && state->received_counts[2] == 0,
+            "malformed IPv4 records credited to a source");
+    for (unsigned i = 0; i < 20; ++i)
+        submitPacket(source, line, 5, 28, 0);
+    submitPacket(source, line, 6, 28, 0); // IPv4 options
+    submitPacket(source, line, 5, 28, IP_MF);
+    if (downstream)
+    {
+        // Shutdown before the reporting timer runs must still produce a report.
+        tunnelPrevDownstreamFinish(source, line);
+        require(! state->report_started, "packet Finish triggered a report");
+    }
+    else
+    {
+        packetcounterFinalizeReport(tunnel, false);
+        submitPacket(source, line, 5, 28, 0);
+        submitPacket(source, line, 4, 28, 0);
+        require(state->received_counts[2] == 22 && state->unexpected_packets == 4,
+                "late arrivals changed the reported counters");
+        tunnelNextUpstreamFinish(source, line);
+    }
+    twfRequirePacketHold(line);
+
+    // A directory at the report path prevents writes even when running as root.
+    if (fail_open)
+        require(createDirIfNotExists(path) == 0, "could not block the report path");
+    worker_t *owner = getWorker(0);
+    mutexInit(&owner->control_mutex);
+    condmutexInit(&owner->control_condition_mutex);
+    condvarInit(&owner->control_condition);
+    GSTATE.application_shutdown = applicationShutdownCreate();
+    require(GSTATE.application_shutdown && applicationShutdownCommitRuntime(), "shutdown controller setup failed");
+    require(requestProgramShutdown(0) && applicationShutdownGetExitCode() == 0, "successful shutdown not accepted");
+    for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
+    {
+        testWorkerBindWID(wid);
+        twfBeginWorkerQuiesce(getWorker(wid));
+    }
+    for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
+    {
+        testWorkerBindWID(wid);
+        twfDrainWorkerDispatch(getWorker(wid));
+    }
+    testWorkerBindWID(0);
+    applicationShutdownAdvancePhase(kApplicationShutdownStoppingComponents);
+    tunnel->onStop(tunnel, wwLifecycleProcessShutdown());
+
+    if (fail_open)
+    {
+        // Make a retry visible as a new file.
+        discard wwRmDir(path);
+        require(! dirExists(path), "could not unblock the report path");
+    }
+    else
+        checkReportContents(path);
+
+    applicationShutdownAdvancePhase(kApplicationShutdownDestroyingWorkers);
+    contvarDestroy(&owner->control_condition);
+    condmutexDestroy(&owner->control_condition_mutex);
+    mutexDestroy(&owner->control_mutex);
+    twfChainDestroy(chain);
+    tunnelDestroy(source);
+    twfPacketWorkersTeardown(&workers);
+    application_shutdown_snapshot_t snapshot;
+    require(applicationShutdownBeginFinalizing(&snapshot) && snapshot.exit_code == (fail_open ? 1 : 0),
+            "Stop selected the wrong final status for the report");
+    packetcounterTunnelDestroy(tunnel, wwLifecycleProcessShutdown());
+    require(! isFile(path), "Destroy repeated the report after Stop");
+    applicationShutdownDestroy();
+    GSTATE.application_shutdown = NULL;
+    cJSON_Delete(node.node_settings_json);
+    memoryFree(node.type);
+}
+
+static void checkReportContents(const char *path)
+{
     FILE *file = fopen(path, "rb");
-    require(file != NULL, "report file was not written");
+    require(file != NULL, "report file was not written by Stop");
     char         report[4096];
     const size_t length = fread(report, 1, sizeof(report) - 1U, file);
     require(! ferror(file) && feof(file), "report could not be read completely");
@@ -106,9 +233,6 @@ static void checkReport(void)
     require(total != NULL && tcp != NULL && udp != NULL && custom != NULL, "report rows are wrong");
     require(total < tcp && tcp < udp && udp < custom, "report protocol rows are out of order");
 
-    packetcounterTunnelDestroy(tunnel, wwLifecycleStartupRollback());
-    cJSON_Delete(node.node_settings_json);
-    memoryFree(node.type);
     require(remove(path) == 0, "report file removal failed");
 }
 
@@ -145,7 +269,9 @@ int main(void)
     checkInvalid("\"253\"");
     checkInvalid("\"SCTP\"");
     checkInvalid("true");
-    checkReport();
+    checkReport(kReportBeforeStop);
+    checkReport(kReportAtStop);
+    checkReport(kReportFailureAtStop);
 
     return 0;
 }

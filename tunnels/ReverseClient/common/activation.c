@@ -1,46 +1,43 @@
+#include "../../Internals/paired_streams.h"
 #include "structure.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_stream.h"
 
 #include "loggers/network_logger.h"
 
-typedef enum reverseclient_activation_result_e
+/* Only the fixed header needs a gather. Skip padding in place so an
+ * ordinary or pipe-backed application tail keeps its original owner. */
+static bool consumeActivation(reverseclient_pair_t *pair, stream_input_t *stream)
 {
-    kReverseActivationIncomplete,
-    kReverseActivationInvalid,
-    kReverseActivationComplete
-} reverseclient_activation_result_t;
-
-/* Consume only the wire prefix. The caller retains the buffer and any application tail. */
-static reverseclient_activation_result_t consumeActivation(reverseclient_activation_t *activation, sbuf_t *buf)
-{
-    if (activation->header_length < kReverseActivationHeaderSize)
+    reverseclient_activation_t *activation = &pair->activation;
+    if (activation->remaining == 0)
     {
-        const size_t needed = kReverseActivationHeaderSize - activation->header_length;
-        const size_t count  = min(sbufGetLength(buf), needed);
-        sbufReadRangeToMemory(buf, activation->header + activation->header_length, count);
-        activation->header_length += (uint8_t) count;
-        if (activation->header_length < kReverseActivationHeaderSize)
-        {
-            return kReverseActivationIncomplete;
-        }
-
-        const uint32_t length = reverseActivationReadSize(activation->header);
+        if (streamAvailable(stream) < kReverseActivationHeaderSize)
+            return false;
+        const uint8_t *header = streamPeek(stream, kReverseActivationHeaderSize);
+        if (! header)
+            return false;
+        const uint32_t length = reverseActivationReadSize(header);
         if (length < kReverseActivationHeaderSize || length > kReverseActivationMaxSize)
         {
-            return kReverseActivationInvalid;
+            LOGW("ReverseClient: closing reverse connection: invalid activation size "
+                 "(activation_bytes=%u, minimum_bytes=%u, protocol_limit_bytes=%u)",
+                 length,
+                 (unsigned) kReverseActivationHeaderSize,
+                 (unsigned) kReverseActivationMaxSize);
+            reverseclientClosePair(pair, kReverseClientCloseInternal);
+            return false;
         }
+        streamConsume(stream, kReverseActivationHeaderSize);
         activation->remaining = length - kReverseActivationHeaderSize;
     }
-
-    uint8_t scratch[256];
-    while (activation->remaining != 0 && sbufGetLength(buf) != 0)
+    const size_t count = min(streamAvailable(stream), activation->remaining);
+    if (count)
     {
-        const size_t count = min(sizeof(scratch), min(sbufGetLength(buf), activation->remaining));
-        sbufReadRangeToMemory(buf, scratch, count);
+        streamConsume(stream, count);
         activation->remaining -= (uint32_t) count;
     }
-    return activation->remaining == 0 ? kReverseActivationComplete : kReverseActivationIncomplete;
+    return activation->remaining == 0;
 }
 
 static void queueNestedPayload(reverseclient_pair_t *pair, sbuf_t *buf)
@@ -74,12 +71,24 @@ static void queueNestedPayload(reverseclient_pair_t *pair, sbuf_t *buf)
     }
     activation->reentry_bytes += (uint32_t) length;
     ++activation->reentry_deliveries;
-    if (! activation->source_held)
+    tunnelHoldPressure(pair->t, pair->transport_line, false);
+}
+
+static void refreshPair(reverseclient_pair_t *pair)
+{
+    tunnel_t  *t           = pair->t;
+    line_t    *destination = pair->destination_line;
+    line_t    *transport   = pair->transport_line;
+    const bool paused      = pairedConsumerPaused(t, destination, true);
+    if (transport)
     {
-        activation->source_held = true;
-        if (! activation->destination_paused)
-            tunnelNextUpstreamPause(pair->t, pair->transport_line);
+        const bool returning = pairedConsumerPaused(t, transport, true);
+        pairedSourcePressure(t, destination, false, returning);
+        if (! pair->activation.dispatching || paused)
+            pairedSourcePressure(t, transport, false, paused);
     }
+    if (! paused && pair->activation.dispatching)
+        reverseclientScheduleWake(pair);
 }
 
 static void replay(void *userdata)
@@ -88,7 +97,7 @@ static void replay(void *userdata)
     tunnel_t             *t           = pair->t;
     line_t               *destination = pair->destination_line;
     line_t               *transport   = pair->transport_line;
-    if (! tunnelDispatchAdmitCallback(destination, t) || (transport && ! tunnelDispatchAdmitCallback(transport, t)))
+    if (transport && ! tunnelDispatchAdmitCallback(transport, t))
         return;
     reverseclient_activation_t *activation = &pair->activation;
     // Pair retirement cancels this wake. A downstream Finish cannot
@@ -103,29 +112,14 @@ static void replay(void *userdata)
             break;
         }
         if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes || ! tunnelDispatchCanStartBatch(destination) ||
-            (transport && ! tunnelDispatchCanStartBatch(transport)))
+            (transport && tunnelDispatchHasRunnableEntries(transport)))
         {
             reverseclientScheduleWake(pair);
             break;
         }
-        if (! transport && pair->destination_read_paused)
-        {
-            pair->destination_read_paused = false;
-            tunnelNextUpstreamResume(t, destination);
-            continue;
-        }
-        if (pair->pending_destination_pause)
-        {
-            pair->pending_destination_pause = false;
-            if (! transport || ! tunnelCanSend(t, transport, true))
-                continue;
-            pair->destination_read_paused   = true;
-            tunnelNextUpstreamPause(t, destination);
-            continue;
-        }
         if (tunnelPayloadPending(destination, true))
         {
-            const bool waiting = tunnelAfterPayload(destination, true, &pair->delivery, replay, pair);
+            const bool waiting = tunnelNotifyDelivery(t, destination, true, false);
             discard    waiting; // Pair retirement and worker Stop own cancellation.
             break;
         }
@@ -134,14 +128,11 @@ static void replay(void *userdata)
             activation->dispatching = false;
             if (! transport)
                 reverseclientClosePair(pair, kReverseClientCloseInternal);
-            else if (activation->source_held && ! activation->destination_paused)
-            {
-                activation->source_held = false;
-                tunnelNextUpstreamResume(t, transport);
-            }
+            else
+                refreshPair(pair);
             break;
         }
-        if (activation->destination_paused)
+        if (pairedWaitWritable(t, destination, true))
             break;
 
         sbuf_t *buf;
@@ -165,71 +156,64 @@ static void replay(void *userdata)
     }
 }
 
+void reverseclientProgress(tunnel_t *t, line_t *line)
+{
+    reverseclient_pair_t *pair = ((reverseclient_lstate_t *) lineGetState(line, t))->pair;
+    if (tunnelNotified(t, line, true, kNotifyPressure))
+        refreshPair(pair);
+    if (tunnelNotified(t, line, true, kNotifyDelivery | kNotifyWritable))
+        replay(pair);
+}
+
 void reverseclientScheduleWake(reverseclient_pair_t *pair)
 {
     // The pair is registered through cancellation or delivery. Stop
     // handles any refusal after the loop has closed normal admission.
-    if (! wloopDeferPending(&pair->wake) && ! tunnelFeedbackPending(&pair->delivery))
-        discard wloopDefer(getCurrentWorkerLoop(), &pair->wake, replay, pair);
+    if (! tunnelWakePending(&pair->wake) &&
+        ! tunnelNotifyPending(pair->t, pair->destination_line, true, kNotifyDelivery | kNotifyWritable))
+    {
+        const bool scheduled =
+            tunnelDefer(pair->t, pair->destination_line, &pair->wake, kTunnelWakeOrdinary, replay, pair);
+        discard scheduled;
+    }
 }
 
-static void startDestination(reverseclient_pair_t *pair, sbuf_t *buf)
-{
-    reverseclient_activation_t *activation  = &pair->activation;
-    line_t                     *destination = pair->destination_line;
-    tunnel_t                   *t           = pair->t;
-
-    /* Keep the coalesced body ahead of input arriving during Init, Pause or replay. */
-    if (sbufGetLength(buf) == 0)
-    {
-        lineReuseBuffer(pair->transport_line, buf);
-    }
-    else if (! bufferbudgetTryReserve(&activation->budget, buf, &activation->initial_reservation))
-    {
-        lineReuseBuffer(pair->transport_line, buf);
-        reverseclientClosePair(pair, kReverseClientCloseFailed);
-        return;
-    }
-    else
-    {
-        activation->initial_payload = buf;
-    }
-
-    activation->dispatching     = true;
-    pair->destination_init_sent = true;
-    const reverseclient_tstate_t *ts = tunnelGetState(t);
-    tunnelSelectUpstreamInit(t, destination, ts->destination_entry);
-    reverseclientScheduleWake(pair);
-}
-
-void reverseclientReceiveActivation(reverseclient_pair_t *pair, sbuf_t *buf)
+void reverseclientReceiveActivation(reverseclient_pair_t *pair, input_t *input)
 {
     if (pair->activation.dispatching)
     {
-        queueNestedPayload(pair, buf);
+        queueNestedPayload(pair, inputTake(input));
         return;
     }
 
     assert(pair->phase == kReverseClientPairConnecting || pair->phase == kReverseClientPairUnused);
     assert(pair->idle_handle != NULL);
+    stream_input_t *stream = inputStream(input);
+    streamDiscardEmpty(stream);
+    if (! consumeActivation(pair, stream))
+        return;
 
-    switch (consumeActivation(&pair->activation, buf))
+    /* Only the final arrival can contain bytes past the prefix. Reserve
+     * that application tail directly so a fitting first handoff keeps the
+     * same allocation, including in Debug. The destination can still owe
+     * the bytes after the transport retires. */
+    reverseclient_activation_t *activation = &pair->activation;
+    if (inputHasItem(input))
     {
-    case kReverseActivationIncomplete:
-        lineReuseBuffer(pair->transport_line, buf);
-        return;
-    case kReverseActivationInvalid:
-        LOGW("ReverseClient: closing reverse connection: invalid activation size "
-             "(activation_bytes=%u, minimum_bytes=%u, protocol_limit_bytes=%u)",
-             reverseActivationReadSize(pair->activation.header),
-             (unsigned) kReverseActivationHeaderSize,
-             (unsigned) kReverseActivationMaxSize);
-        lineReuseBuffer(pair->transport_line, buf);
-        reverseclientClosePair(pair, kReverseClientCloseInternal);
-        return;
-    case kReverseActivationComplete:
-        reverseclientMarkActive(pair);
-        startDestination(pair, buf);
-        return;
+        sbuf_t *buf = inputTake(input);
+        assert(! inputHasItem(input));
+        if (! bufferbudgetTryReserve(&activation->budget, buf, &activation->initial_reservation))
+        {
+            lineReuseBuffer(pair->transport_line, buf);
+            reverseclientClosePair(pair, kReverseClientCloseFailed);
+            return;
+        }
+        activation->initial_payload = buf;
     }
+
+    reverseclientMarkActive(pair);
+    activation->dispatching          = true;
+    const reverseclient_tstate_t *ts = tunnelGetState(pair->t);
+    tunnelSelectUpstreamInit(pair->t, pair->destination_line, ts->destination_entry);
+    refreshPair(pair);
 }

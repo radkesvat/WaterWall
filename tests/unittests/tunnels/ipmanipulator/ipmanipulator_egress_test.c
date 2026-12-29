@@ -8,6 +8,7 @@
  * Organization: Translation, segmentation and restoration use the same packet builder and endpoint
  * capture oracle. Separate sources cover delayed ECH/SNI and SmuggleFin state machines.
  */
+#include "IpManipulator/interface.h"
 #include "IpManipulator/structure.h"
 
 #include "test_assert.h"
@@ -175,19 +176,25 @@ static void envTeardown(test_env_t *env)
     masterpoolDestroy(env->splice_master);
 }
 
-static void capturePacket(tunnel_t *t, line_t *l, sbuf_t *buf)
+static void captureBuffer(sbuf_t *buf)
 {
-    discard t;
-    discard l;
-
     require(captured_count < kCapturedPackets, "captured packet array overflow");
     captured[captured_count++] = buf;
 }
 
-static void captureFirstThenBypass(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t capturePacket(tunnel_t *t, line_t *l, input_t *input)
 {
-    capturePacket(t, l, buf);
+    discard t;
+    discard l;
+    captureBuffer(inputTake(input));
+    return kInputReady;
+}
+
+static input_result_t captureFirstThenBypass(tunnel_t *t, line_t *l, input_t *input)
+{
+    captureBuffer(inputTake(input));
     tunnelBypassLine(t->prev != NULL ? t->prev : t->next, l);
+    return kInputReady;
 }
 
 static sbuf_t *makeTcpPacket(test_env_t *env, uint16_t packet_len)
@@ -312,10 +319,14 @@ static void requireTcpChecksumMatchesRealProtocol(const sbuf_t *buf)
     sbufDestroy(copy);
 }
 
-static void finalizeAndCapture(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t finalizeAndCapture(tunnel_t *t, line_t *l, input_t *input)
 {
+    discard t;
+    discard l;
+    sbuf_t *buf = inputTake(input);
     require(packettunnelConsumeChecksumRequest(buf), "packet writer rejected fixture");
-    capturePacket(t, l, buf);
+    captureBuffer(buf);
+    return kInputReady;
 }
 
 #ifdef TEST_PROTOSWAP_IPOVERRIDER
@@ -324,8 +335,8 @@ node_t nodeIpOverriderGet(void);
 
 static void testAddressTranslationAcrossEndpoints(test_env_t *env)
 {
-    tunnel_t                output1 = {.fnPayloadU = finalizeAndCapture, .onIndex = tunnelDefaultOnIndex};
-    tunnel_t                output2 = {.fnPayloadU = finalizeAndCapture, .onIndex = tunnelDefaultOnIndex};
+    tunnel_t                output1 = {.fnPayloadU = finalizeAndCapture};
+    tunnel_t                output2 = {.fnPayloadU = finalizeAndCapture};
     tunnel_t               *encoder = createPacketTransform();
     tunnel_t               *decoder = createPacketTransform();
     ipmanipulator_tstate_t *enc     = tunnelGetState(encoder);
@@ -388,12 +399,13 @@ static sbuf_t     *duplicate_source_probe;
 static bool        duplicate_reentry_done;
 static bool        duplicate_request_snapshots[4];
 
-static void captureWithDuplicateReentry(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t captureWithDuplicateReentry(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     require(captured_count < ARRAY_SIZE(duplicate_request_snapshots), "duplicate reentry capture overflow");
     duplicate_request_snapshots[captured_count] = sbufGetRecalculateChecksum(buf);
     require(packettunnelConsumeChecksumRequest(buf), "duplicate checksum repair failed");
-    capturePacket(t, l, buf);
+    captureBuffer(buf);
     if (! duplicate_reentry_done)
     {
         duplicate_reentry_done = true;
@@ -406,6 +418,7 @@ static void captureWithDuplicateReentry(tunnel_t *t, line_t *l, sbuf_t *buf)
         require(sbufGetRecalculateChecksum(duplicate_source_probe),
                 "nested delivery changed the retained original request");
     }
+    return kInputReady;
 }
 
 static void testDuplicateRequestsSurviveReentry(test_env_t *env)
@@ -1159,41 +1172,84 @@ static void resetInitCounters(tunnel_t *normal, tunnel_t *helper1, tunnel_t *hel
     memoryZero(init_counts, sizeof(init_counts));
 }
 
+static node_t packetSink(const char *name)
+{
+    return (node_t) {
+        .type                  = (char *) "PacketSink",
+        .name                  = (char *) name,
+        .hash_name             = calcHashBytes(name, stringLength(name)),
+        .flags                 = kNodeFlagChainEnd,
+        .layer_group           = kNodeLayer3,
+        .layer_group_prev_node = kNodeLayer3,
+        .layer_group_next_node = kNodeLayerNone,
+        .can_have_prev         = true,
+    };
+}
+
 static void testHelperInitDeduplication(test_env_t *env)
 {
-    tunnel_t  normal  = {.fnInitU = countInit, .onIndex = tunnelDefaultOnIndex};
-    tunnel_t  helper1 = {.fnInitU = countInit, .onIndex = tunnelDefaultOnIndex};
-    tunnel_t  helper2 = {.fnInitU = countInit, .onIndex = tunnelDefaultOnIndex};
-    tunnel_t *t       = createPacketTransform();
-    tunnelBind(t, &normal);
-    tunnelBindDown(t, &helper1);
-    tunnelBindDown(t, &helper2);
-    tunnel_t *path[]              = {t, &normal, &helper1, &helper2};
-    env->line                     = tunnelchainGetWorkerPacketLine(twfChainCreate(path, ARRAY_SIZE(path), true), 0);
-    ipmanipulator_tstate_t *state = tunnelGetState(t);
-
-    resetInitCounters(&normal, &helper1, &helper2);
-    state->trick_real_sni_upstream_tunnel = &helper1;
-    state->trick_real_fin_upstream_tunnel = &helper2;
-    tunnelUpstreamInit(t, env->line);
-    require(init_counts[0] == 1 && init_counts[1] == 1 && init_counts[2] == 1,
-            "distinct helper branches were not initialized once each");
-
-    resetInitCounters(&normal, &helper1, &helper2);
-    state->trick_real_sni_upstream_tunnel = &helper1;
-    state->trick_real_fin_upstream_tunnel = &helper1;
-    tunnelUpstreamInit(t, env->line);
-    require(init_counts[0] == 1 && init_counts[1] == 1, "aliased helper branch received duplicate Init");
-
-    resetInitCounters(&normal, &helper1, &helper2);
-    state->trick_real_sni_upstream_tunnel = NULL;
-    state->trick_real_fin_upstream_tunnel = NULL;
-    tunnelUpstreamInit(t, env->line);
-    require(init_counts[0] == 1 && init_counts[1] == 0 && init_counts[2] == 0,
-            "empty helper configuration initialized a helper");
-
-    twfChainDestroy(t->chain);
-    tunnelDestroy(t);
+    // Resolve the two optional outputs independently even if they name one entry.
+    for (size_t branches = 0; branches <= 2; ++branches)
+    {
+        node_t outputs[]              = {packetSink("default"), packetSink("first"), packetSink("second")};
+        node_t owner                  = nodeIpManipulatorGet();
+        owner.name                    = (char *) "transform";
+        owner.hash_name               = calcHashBytes(owner.name, stringLength(owner.name));
+        owner.next                    = outputs[0].name;
+        owner.hash_next               = outputs[0].hash_name;
+        node_t   source               = {.type                  = (char *) "PacketSource",
+                                         .name                  = (char *) "source",
+                                         .hash_name             = calcHashBytes("source", 6),
+                                         .flags                 = kNodeFlagChainHead,
+                                         .layer_group           = kNodeLayer3,
+                                         .layer_group_prev_node = kNodeLayerNone,
+                                         .layer_group_next_node = kNodeLayer3,
+                                         .can_have_next         = true,
+                                         .next                  = owner.name,
+                                         .hash_next             = owner.hash_name};
+        tunnel_t head                 = {.node = &source};
+        source.instance               = &head;
+        tunnel_t normal               = {.node = &outputs[0], .fnInitU = countInit};
+        tunnel_t helper1              = {.node = &outputs[1], .fnInitU = countInit};
+        tunnel_t helper2              = {.node = &outputs[2], .fnInitU = countInit};
+        outputs[0].instance           = &normal;
+        outputs[1].instance           = &helper1;
+        outputs[2].instance           = &helper2;
+        tunnel_t *t                   = createPacketTransform();
+        owner.instance                = t;
+        t->node                       = &owner;
+        ipmanipulator_tstate_t *state = tunnelGetState(t);
+        if (branches)
+        {
+            t->onDescribe                       = ipmanipulatorDescribe;
+            state->trick_real_sni_upstream_node = &outputs[1];
+            state->trick_real_fin_upstream_node = &outputs[branches];
+        }
+        tunnel_t            *roots[] = {&head, t, &normal, &helper1, &helper2};
+        tunnel_chain_t      *chains[ARRAY_SIZE(roots)];
+        size_t               count;
+        ww_startup_context_t startup = {0};
+        wwStartupContextBegin(&startup);
+        require(topologyBuild(roots, 3 + branches, 1, chains, &count) && count == 1, "packet branch assembly");
+        tunnel_chain_t *chain = chains[0];
+        require(chain->tunnels.len == 3 + branches && head.next == t && t->next == &normal,
+                "wrong branch membership or default");
+        require(state->trick_real_sni_upstream_tunnel == (branches ? &helper1 : NULL) &&
+                    state->trick_real_fin_upstream_tunnel == (branches ? outputs[branches].instance : NULL),
+                "missing or incorrect branch entry");
+        require(chain->layer_solution_ready && chain->contains_packet_node && ! chain->finalized,
+                "solver did not recognize the packet path before finalization");
+        require(tunnelchainFinalize(chain), "packet branch finalization");
+        require(wwStartupSucceeded(wwStartupContextEnd(&startup)), "packet branch startup");
+        env->line = tunnelchainGetWorkerPacketLine(chain, 0);
+        resetInitCounters(&normal, &helper1, &helper2);
+        tunnelNextUpstreamInit(&head, env->line);
+        require(init_counts[0] == 1 && init_counts[1] == (branches >= 1) && init_counts[2] == (branches == 2),
+                "each distinct output must receive Init once");
+        twfChainDestroy(chain);
+        tunnelDestroy(t);
+        memoryFree(owner.type);
+    }
 }
 
 static tunnel_t *createFromSettings(const char *settings_text)

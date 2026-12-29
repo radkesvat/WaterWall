@@ -106,8 +106,9 @@ bool httpclientForwardDownstreamPayload(tunnel_t *t, line_t *l, httpclient_lstat
 void httpclientTransportCloseBothDirections(tunnel_t *t, line_t *l, httpclient_lstate_t *ls)
 {
     if (tunnelFinishIsDeferred(t, l) || ! httpclientCloseDrainAllowed(ls) ||
-        (! ls->h2_completed_response_reset && (ls->h2_stream_failed || h2DataPendingBytes(&ls->h2_data) != 0 ||
-                                               bufferqueueGetEntryCount(&ls->pending_up) != 0)))
+        (! ls->h2_completed_response_reset &&
+         (ls->h2_stream_failed || h2DataPendingBytes(&ls->h2_data) != 0 ||
+          bufferqueueGetEntryCount(&ls->pending_up) != 0 || tunnelInputHasItem(t, l, true))))
         tunnelFailLine(t, l);
     else if (ls->line_role == kHttpClientLineCarrier)
         httpclientCarrierClose(t, l);
@@ -125,21 +126,22 @@ httpclient_upload_result_t httpclientTransportFlushPendingUp(tunnel_t *t, line_t
     assert(httpclientUsesHttp2(ts));
     /* A yielded opening receive can still find a peer Close, even if the
      * upload queue is empty. It retries after the last accepted slice. */
-    if (ls->pending_up_draining || ls->h2_stream_id <= 0 || (ts->websocket_enabled && ! ls->websocket_active))
+    if (ls->opening_receive_pending || ls->h2_stream_id <= 0 || (ts->websocket_enabled && ! ls->websocket_active))
         return kHttpClientUploadWaiting;
     if (ls->websocket_close_received)
         return kHttpClientUploadDrained; // Peer Close already discarded the startup queue.
 
-    /* The opening queue can outlive the source. Its HTTP/2 provider
-     * owns subsequent pacing, including the final credit wait. */
-    ls->pending_up_draining = true;
-    sbuf_t *buf;
-    while ((buf = bufferqueuePopFront(&ls->pending_up)) != NULL)
+    /* A direct upload retains each item in WW. Only a separate carrier
+     * has a startup queue. Dispatch serializes both through this pass. */
+    input_t *input = ls->line_role == kHttpClientLineDirect ? tunnelInput(t, l, true) : NULL;
+    while (input ? inputHasItem(input) : bufferqueueGetEntryCount(&ls->pending_up) != 0)
     {
+        sbuf_t *buf = input ? inputTake(input) : bufferqueuePopFront(&ls->pending_up);
         if (ts->websocket_enabled ? ! httpclientTransportSendWebSocketData(t, l, ls, buf)
                                   : ! httpclientTransportSendHttp2DataFrame(t, l, ls, buf, false))
             return kHttpClientUploadFailed;
     }
-    ls->pending_up_draining = false;
+    if (input)
+        tunnelSetInputDrainable(t, l, true, false);
     return kHttpClientUploadDrained;
 }

@@ -38,20 +38,22 @@ static void receive(tunnel_t *t, sbuf_t *packet, void *argument)
         wireguardserverClearBinding(state, state->provisional);
 }
 
-void wireguardserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *packet)
+input_result_t wireguardserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, input_t *input)
 {
-    server_t      *state = tunnelGetState(t);
-    server_line_t *ls    = lineGetState(line, t);
+    sbuf_t        *packet = inputTake(input);
+    server_t      *state  = tunnelGetState(t);
+    server_line_t *ls     = lineGetState(line, t);
     assert(ls->ingress != NULL);
     if (UNLIKELY(atomicLoad(&ls->ingress->closing)))
     {
         lineReuseBuffer(line, packet);
-        wireguardserverCloseOrphanIngress(t, line);
-        return;
+        tunnelCloseFrom(t, line);
+        return kInputReady;
     }
     receive_t *received = memoryAllocate(sizeof(*received));
     *received           = (receive_t) {.ingress    = ls->ingress,
                                        .generation = state->connection ? authenticationclientUsersGeneration(state->auth) : 0};
     wireguardserverIngressRetain(ls->ingress);
     wireguardDispatch(&state->dispatch, 0, t, packet, received, receive, releaseReceive);
+    return kInputReady;
 }

@@ -95,7 +95,8 @@ static void testWorkerJoinClearsValidThread(void)
     mutexInit(&worker.control_mutex);
     condmutexInit(&worker.control_condition_mutex);
     condvarInit(&worker.control_condition);
-    atomic_init(&worker.lifecycle, kWorkerLifecycleInitialized);
+    // Simulate the tail of a worker thread after it has released its resources.
+    atomic_init(&worker.lifecycle, kWorkerLifecycleExited);
 
     atomic_bool ran;
     atomic_init(&ran, false);
@@ -104,6 +105,7 @@ static void testWorkerJoinClearsValidThread(void)
     worker.thread_valid = true;
 
     require(workerJoin(&worker), "workerJoin rejected a joinable thread");
+    require(workerGetLifecycle(&worker) == kWorkerLifecycleJoined, "workerJoin did not publish Joined");
     require(! worker.thread_valid, "workerJoin did not clear thread validity");
     require(atomic_load(&ran), "workerJoin returned before the joined routine completed");
 

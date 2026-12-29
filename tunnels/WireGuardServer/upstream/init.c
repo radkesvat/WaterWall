@@ -1,4 +1,32 @@
 #include "WireGuardServer/structure.h"
+#include "tunnel_flow_advanced.h"
+
+/* Worker 0 chooses an ingress using the synchronized snapshot. The
+ * normal line itself can only be sampled by its ingress worker. */
+static void syncIngressPressure(ingress_t *ingress)
+{
+    tunnel_t  *t       = ingress->owner;
+    line_t    *line    = ingress->line;
+    const bool open    = tunnelCanSend(t, line, false);
+    const bool paused  = ! open || tunnelConsumerPaused(t, line, false);
+    mutexLock(&ingress->lock);
+    ingress->paused = paused;
+    mutexUnlock(&ingress->lock);
+    if (open)
+    {
+        const bool waiting = tunnelNotifyPressure(t, line, false, false);
+        discard waiting;
+    }
+}
+
+void wireguardserverProgress(tunnel_t *t, line_t *line)
+{
+    server_line_t *slot = lineGetState(line, t);
+    if (tunnelNotified(t, line, false, kNotifyPressure))
+        syncIngressPressure(slot->ingress);
+    if (tunnelNotified(t, line, false, kNotifyGateOpen | kNotifyDelivery))
+        wireguardserverFlushOutput(&slot->ingress->output);
+}
 
 void wireguardserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
 {
@@ -42,7 +70,6 @@ void wireguardserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
     atomicAdd(&state->ingress_count, 1);
     ingress->awaiting_proof = true;
     ingress->line           = line;
-    ingress->route          = routingcontextSnapshot(lineGetRoutingContext(line));
     ingress->worker         = lineGetWID(line);
     ingress->ip             = source->ip_address;
     ingress->port           = peer_port;
@@ -52,5 +79,7 @@ void wireguardserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
     if (ingress->next != NULL)
         ingress->next->previous = ingress;
     state->ingress_heads[ingress->worker] = ingress;
+    ingress->owner                        = t;
+    syncIngressPressure(ingress);
     tunnelPrevDownstreamEst(t, line);
 }

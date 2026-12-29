@@ -12,7 +12,6 @@ enum
     kSpeedTestServerDefaultIntervalMs = 1000,
     kSpeedTestServerMaxPayloadSize    = 16U * 1024U * 1024U,
     kSpeedTestServerMaxUdpPayloadSize = 65000U - kSpeedTestServerFrameHeaderSize,
-    kSpeedTestServerMaxRecvCharge     = 2U * (kSpeedTestServerMaxPayloadSize + kSpeedTestServerFrameHeaderSize),
     kSpeedTestServerMaxBurstFrames    = 32,
     kSpeedTestServerUdpFinalRepeats   = 3
 };
@@ -85,11 +84,7 @@ typedef struct speedtestserver_tstate_s
 
 typedef struct speedtestserver_lstate_s
 {
-    tunnel_feedback_wait_t  feedback;
-    tunnel_feedback_wait_t  upload_feedback;
-    tunnel_t               *tunnel;
-    line_t                 *line;
-    splice_stream_t        *recv_stream;
+    speedtest_receive_t     receive;
     speedtest_data_t        data;
     uint32_t                stream_id;
     uint32_t                duration_ms;
@@ -118,7 +113,6 @@ typedef struct speedtestserver_lstate_s
     speedtestserver_stats_t sender;
     speedtestserver_stats_t receiver;
     bool                    hello_received;
-    bool                    send_paused;
     bool                    send_scheduled;
     bool                    report_scheduled;
     bool                    sender_finished;
@@ -130,23 +124,16 @@ typedef struct speedtestserver_lstate_s
 
 WW_EXPORT void         speedtestserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *speedtestserverTunnelCreate(node_t *node);
-WW_EXPORT api_result_t speedtestserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void speedtestserverTunnelOnPrepair(tunnel_t *t);
+void speedtestserverTunnelOnPrepare(tunnel_t *t);
 
 void speedtestserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void speedtestserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void speedtestserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void speedtestserverTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void speedtestserverTunnelUpstreamResume(tunnel_t *t, line_t *l);
+input_result_t speedtestserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
+void speedtestserverOnProduce(tunnel_t *t, line_t *l);
+void speedtestserverProgress(tunnel_t *t, line_t *l);
 
-void speedtestserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void speedtestserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void speedtestserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void speedtestserverTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void speedtestserverTunnelDownstreamResume(tunnel_t *t, line_t *l);
-
-void speedtestserverLinestateInitialize(speedtestserver_lstate_t *ls, tunnel_t *t, line_t *l);
+void speedtestserverLinestateInitialize(speedtestserver_lstate_t *ls, tunnel_t *t);
 void speedtestserverLinestateDestroy(speedtestserver_lstate_t *ls);
 
 uint64_t speedtestserverNowMs(void);
@@ -162,6 +149,6 @@ void    speedtestserverSendTask(tunnel_t *t, line_t *l);
 void    speedtestserverReportTask(tunnel_t *t, line_t *l);
 bool     speedtestserverScheduleSend(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls);
 bool     speedtestserverScheduleReport(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls);
-void    speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf);
+void     speedtestserverProcessIncoming(tunnel_t *t, line_t *l, input_t *input);
 void     speedtestserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void    speedtestserverFailLine(tunnel_t *t, line_t *l, const char *reason);

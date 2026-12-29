@@ -589,3 +589,65 @@ int hpsBodyStep(hps_body_t *b, const unsigned char *data, size_t len, bool decod
     *used = n + 2;
     return 1;
 }
+
+int hpStreamHeader(stream_input_t *stream, size_t *scanned, size_t limit, char **block)
+{
+    size_t bound = min(streamAvailable(stream), limit);
+    /* Probe only a prefix on the first pass, even with a large coalesced
+     * body. Revisit at most three bytes across the old delimiter boundary. */
+    while (*scanned < bound)
+    {
+        const size_t   n = min(bound, max(*scanned * 2, *scanned + 128));
+        const uint8_t *p = streamPeek(stream, n);
+        if (! p)
+            return kHpStreamFailed;
+        if (*scanned <= kHpsRequestLineLimit && n > kHpsRequestLineLimit &&
+            ! memchr(p, '\r', kHpsRequestLineLimit + 1) && ! memchr(p, '\n', kHpsRequestLineLimit + 1))
+            return -414;
+        for (size_t i = max(*scanned, (size_t) 3); i < n; ++i)
+        {
+            if (p[i] != '\n' || memoryCompare(p + i - 3, "\r\n\r\n", 4))
+                continue;
+            *block = memoryAllocate(i + 2);
+            memoryCopy(*block, p, i + 1);
+            (*block)[i + 1] = 0;
+            *scanned        = 0;
+            return (int) (i + 1);
+        }
+        *scanned = n;
+    }
+    return bound == limit ? -431 : 0;
+}
+
+int hpStreamBodyStep(stream_input_t *stream, size_t limit, hps_body_t *body, bool decode, const hps_header_t *header,
+                     size_t *used, bool *emit)
+{
+    size_t         available = min(streamAvailable(stream), limit);
+    const uint8_t *prefix    = NULL;
+    if (available && body->kind == kHpsBodyChunked && body->chunk_phase != 1)
+    {
+        const size_t metadata = body->chunk_phase == 2   ? 2
+                                : body->chunk_phase == 3 ? kHpsTrailerLimit
+                                                         : kHpsChunkLineLimit;
+        available             = min(available, metadata);
+        /* Body data and fixed lengths never need to be read from a pipe.
+         * Restrict inspection of a potentially large trailer to one line. */
+        size_t n = min(available, (size_t) 64);
+        for (;;)
+        {
+            prefix = streamPeek(stream, n);
+            if (! prefix)
+                return kHpStreamFailed;
+            const uint8_t *lf = memchr(prefix, '\n', n);
+            if (lf && (lf == prefix || lf[-1] != '\r'))
+                return kHpBodyInvalid;
+            if (n == available || lf)
+            {
+                available = n;
+                break;
+            }
+            n = min(n * 2, available);
+        }
+    }
+    return hpsBodyStep(body, prefix, available, decode, header, used, emit);
+}

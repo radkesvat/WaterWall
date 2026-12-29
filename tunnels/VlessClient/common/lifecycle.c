@@ -1,3 +1,4 @@
+#include "ProxyClientCommon/udp_progress.h"
 #include "internal.h"
 
 static void setLineProtocol(line_t *l, uint8_t protocol)
@@ -26,6 +27,8 @@ void vlessclientStartUdpCarrier(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls
     setLineProtocol(carrier, IP_PROTO_TCP);
     ls->carrier_line = carrier;
     vlessclientStartNext(t, carrier, l);
+    if (lineCanStartWork(carrier, t))
+        pairedPressureStart(t, l, carrier);
 }
 
 /* Every member detaches its peer before handing it to the dispatcher.
@@ -38,13 +41,12 @@ void vlessclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
     if (peer != NULL)
     {
         vlessclient_lstate_t *other = lineGetState(peer, t);
+        const bool            app   = ls->kind == kVlessClientLineKindUdpApplication;
+        pairedPressureStop(t, app ? l : peer, app ? peer : l);
         other->application_line = other->carrier_line = NULL;
         other->phase                                  = kVlessClientPhaseClosed;
         ls->application_line = ls->carrier_line = NULL;
-        if (reason == kLineCleanupAbort)
-            tunnelFailLine(t, peer);
-        else
-            tunnelInputHoldClose(&other->input_hold, t, peer, false);
+        proxyClientClosePeer(t, peer, app, reason);
     }
     vlessclientLinestateDestroy(ls);
 }

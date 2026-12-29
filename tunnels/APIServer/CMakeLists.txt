@@ -9,13 +9,11 @@ add_library(APIServer STATIC
     instance/create.c
     instance/destroy.c
     instance/node.c
-    instance/prepair.c
+    instance/prepare.c
     instance/stop.c
     upstream/fin.c
     upstream/init.c
-    upstream/pause.c
     upstream/payload.c
-    upstream/resume.c
 )
 target_include_directories(APIServer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(APIServer ww)

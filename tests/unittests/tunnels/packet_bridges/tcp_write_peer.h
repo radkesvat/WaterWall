@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bridge_task.h"
 #include "capacity.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "lwip/priv/tcp_priv.h"
@@ -19,6 +20,7 @@ typedef enum bridge_close_mode_e
 {
     kApplicationFinish,
     kPeerFin,
+    kPeerFinWithTail,
     kResetAfterFin,
     kFullDrainInventory
 } bridge_close_mode_t;
@@ -167,6 +169,25 @@ static unsigned write_cleanups;
 static void     checkStoppedWrite(tunnel_t *bridge, line_t *line, uint32_t acknowledged);
 static void     runSegmentedWrite(bridge_close_mode_t mode, bridge_ack_time_t timing);
 
+/* Model two admitted TCP callbacks while the reverse writer also owes
+ * work. The first handoff may cross a hold. The second must wait in the
+ * bridge until it can precede FIN on the application side. */
+static void stageReadBeforeFin(tunnel_t *bridge, tunnel_t *application, line_t *line, bool upstream,
+                               LineTaskFnWithBuf deliver)
+{
+    tunnelHoldPressure(application, line, upstream);
+    lineRef(line);
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+        sbufSetLength(buf, 1);
+        *sbufGetMutablePtr(buf) = (uint8_t) i;
+        runBridgeDelivery(bridge, line, deliver, buf);
+    }
+    lineUnref(line);
+    twfRequire(tunnelRetryPending(bridge, line, upstream), "bridge lost its receive retry before peer FIN");
+}
+
 static void runWriteCases(bridge_close_mode_t mode)
 {
     // The rejection cases wrap submissions. This path drives the real
@@ -182,7 +203,7 @@ static void runWriteCases(bridge_close_mode_t mode)
     const uint32_t previous_timeout = GSTATE.line_close_timeout_ms;
     write_clock_ms                  = __real_getHRTimeUs() / 1000U + 1;
     GSTATE.line_close_timeout_ms    = 80;
-    if (mode == kApplicationFinish || mode == kPeerFin)
+    if (mode == kApplicationFinish || mode == kPeerFin || mode == kPeerFinWithTail)
     {
         // Reuse this worker, packet line and engine for a healthy connection after both failures.
         const bool app = mode == kApplicationFinish;
@@ -215,8 +236,10 @@ static void drainSegmentedWrites(bridge_close_mode_t mode, bridge_ack_time_t tim
     ww_lwip_engine_t *previous;
     wloop_t          *loop = getCurrentWorkerLoop();
     lineRef(line);
-    twfRequire(tunnelInputBlocked(bridge, line, upstream) && lineQueuedPayloadCount(line, upstream) == 2 &&
-                   lineQueuedCost(line, upstream).bytes == 2 * kWriteSize,
+    twfRequire(tunnelInputHeld(bridge, line, upstream) && lineQueuedPayloadCount(line, upstream) == 2 &&
+                   lineQueuedCost(line, upstream).bytes == 2 * kWriteSize &&
+                   tunnelInputBytes(bridge, line, upstream) == kWriteSize - peer->received &&
+                   lineInputCost(line, upstream).bytes == kWriteTotal - peer->received,
                "the bridge took the entire WW backlog under TCP pressure");
 
     const bool incoming = mode == kApplicationFinish;
@@ -232,11 +255,24 @@ static void drainSegmentedWrites(bridge_close_mode_t mode, bridge_ack_time_t tim
         wwLwipEngineLeave(engine, previous);
         discard wloopProcessEvents(loop, 0);
     }
-    twfRequire(lineIsAlive(line) && line->close_item && tunnelInputBlocked(bridge, line, upstream) &&
+    twfRequire(lineIsAlive(line) && line->close_item && tunnelInputHeld(bridge, line, upstream) &&
                    lineQueuedPayloadCount(line, upstream) == 2 && ! peer->finished,
                "Finish released the PCB ahead of accepted writes");
     const uint64_t deadline = line->close_deadline_ms;
     twfRequire(deadline == write_clock_ms + GSTATE.line_close_timeout_ms, "unexpected TCP close deadline");
+    if (mode == kPeerFinWithTail)
+    {
+        twfRequire(tunnelRetryPending(bridge, line, ! upstream) && tunnelConsumerPaused(bridge, line, ! upstream),
+                   "FIN bypassed an unfinished receive");
+        if (! stopped)
+        {
+            ++write_clock_ms;
+            tunnelReleaseInput(application, line, ! upstream);
+            twfRequire(line->close_deadline_ms == deadline && ! tunnelRetryPending(bridge, line, ! upstream) &&
+                           tunnelInputHeld(bridge, line, upstream),
+                       "receiver release extended the deadline or unblocked the opposite writer");
+        }
+    }
     if (stopped)
     {
         const uint32_t before = peer->received;
@@ -279,17 +315,20 @@ static void drainSegmentedWrites(bridge_close_mode_t mode, bridge_ack_time_t tim
         acknowledgeWrite(peer, netif);
         wwLwipEngineLeave(engine, previous);
         if (i == 0)
-            twfRequire(tcp_write_calls > calls && peer->received == kWriteSize,
-                       "an ACK before expiry failed to flush the unwritten suffix");
+            twfRequire(tcp_write_calls == calls && peer->received == before,
+                       "an attached ACK borrowed WW input inside the stack");
         for (unsigned j = 0; j < 3; ++j)
             discard wloopProcessEvents(loop, 0);
+        if (i == 0)
+            twfRequire(tcp_write_calls > calls && peer->received >= kWriteSize,
+                       "the first ACK failed to wake the protected writer before expiry");
         twfRequire(peer->received > before || peer->finished || peer->resets, "ACK failed to wake the replay");
         if (lineIsAlive(line))
         {
             twfRequire(deadline == line->close_deadline_ms, "ACK extended the closing deadline");
             if (lineQueuedPayloadCount(line, upstream) == 1)
             {
-                twfRequire(tunnelInputBlocked(bridge, line, upstream) && peer->received > kWriteSize &&
+                twfRequire(tunnelInputHeld(bridge, line, upstream) && peer->received > kWriteSize &&
                                peer->received < 2 * kWriteSize,
                            "second packet lost pressure or order");
                 reblocked = true;

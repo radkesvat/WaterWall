@@ -42,7 +42,7 @@ typedef struct packet_lifecycle_anchor_s
 {
     const char                         *name;
     tunnel_t                           *publication_tunnel;
-    TunnelFlowRoutinePayload            publication_callback;
+    TunnelPayloadSender                 publication_callback;
     packet_lifecycle_anchor_direction_t direction;
 } packet_lifecycle_anchor_t;
 
@@ -57,8 +57,7 @@ bool packettunnelConfigureLifecycleAnchor(tunnel_t *t, const char *name, TunnelF
 /** Resolve the configured publication neighbour after chaining. */
 bool packettunnelLifecycleAnchorBind(tunnel_t *t);
 
-/** Publish one device packet with an empty route, restore the worker's
- * live context and enforce packet-line survival. */
+/** Publish one device packet and enforce packet-line survival. */
 void packettunnelLifecycleAnchorPublish(tunnel_t *t, line_t *packet_line, sbuf_t *buf);
 
 /**

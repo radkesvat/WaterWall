@@ -59,17 +59,14 @@ tunnel_t *halfduplexclientTunnelCreate(node_t *node)
     }
 
     t->onLineCleanup   = halfduplexclientCleanup;
+    t->onProtocolProgress = halfduplexclientProgress;
     t->fnInitU         = &halfduplexclientTunnelUpstreamInit;
     t->fnFinishU       = &halfduplexclientTunnelUpstreamFinish;
     t->fnPayloadU      = &halfduplexclientTunnelUpstreamPayload;
-    t->fnPauseU        = &halfduplexclientTunnelUpstreamPause;
-    t->fnResumeU       = &halfduplexclientTunnelUpstreamResume;
     t->fnEstD          = &halfduplexclientTunnelDownstreamEst;
     t->fnFinishD       = &halfduplexclientTunnelDownstreamFinish;
     t->fnPayloadD      = &halfduplexclientTunnelDownstreamPayload;
-    t->fnPauseD        = &halfduplexclientTunnelDownstreamPause;
-    t->fnResumeD       = &halfduplexclientTunnelDownstreamResume;
-    t->onChain         = &halfduplexclientTunnelOnChain;
+    t->onDescribe      = &halfduplexclientTunnelDescribe;
     t->onWorkerQuiesce = &halfduplexclientQuiesceDrains;
     t->onWorkerStop    = &halfduplexclientStopDrains;
 
@@ -79,5 +76,7 @@ tunnel_t *halfduplexclientTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->separate_input_lines  = true;
+    t->separate_branch_lines = true;
     return t;
 }

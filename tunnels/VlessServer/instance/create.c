@@ -90,7 +90,6 @@ static bool vlessserverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
                              nodeUserControllerGet(),
                              node,
                              ".user-controller",
-                             kNodeChildLinkOwnerNext,
                              node->node_settings_json))
     {
         LOGF("VlessServer: failed to configure internal UserController node");
@@ -371,8 +370,6 @@ static bool vlessserverParseOptions(vlessserver_tstate_t *ts, const cJSON *setti
         LOGF("JSON Error: VlessServer must enable at least one of connect/udp");
         return false;
     }
-    replay->max_batch_bytes  = kVlessServerMaxPendingBytes;
-    replay->compact_ordinary = true;
     if (replay->delay_ms == 0 && replay->jitter_ms > 0)
     {
         LOGD("VlessServer: fallback-intentional-delay-jitter-ms is ignored because fallback-intentional-delay-ms is 0");
@@ -392,18 +389,17 @@ tunnel_t *vlessserverTunnelCreate(node_t *node)
     const cJSON          *settings = node->node_settings_json;
     atomicLogRateLimiterInitialize(&ts->segmented_credential_log);
 
+    t->onProtocolProgress = vlessserverProgress;
     t->onLineCleanup = vlessserverCleanup;
     t->fnInitU    = &vlessserverTunnelUpstreamInit;
     t->fnFinishU  = &vlessserverTunnelUpstreamFinish;
     t->fnPayloadU = &vlessserverTunnelUpstreamPayload;
-    t->fnPauseU   = &vlessserverTunnelUpstreamPause;
-    t->fnResumeU  = &vlessserverTunnelUpstreamResume;
+    t->onRetryUpstream = vlessserverFallbackTask;
+    t->fnFinishD          = vlessserverTunnelDownstreamFinish;
     t->fnEstD        = &vlessserverTunnelDownstreamEst;
-    t->fnPayloadD = &vlessserverTunnelDownstreamPayload;
-    t->fnPauseD   = &vlessserverTunnelDownstreamPause;
-    t->fnResumeD  = &vlessserverTunnelDownstreamResume;
+    t->fnPayloadD      = &vlessserverTunnelDownstreamPayload;
 
-    t->onPrepare = &vlessserverTunnelOnPrepair;
+    t->onPrepare = &vlessserverTunnelOnPrepare;
     t->onDestroy = &vlessserverTunnelDestroy;
 
     if (! nodeHasNext(node))
@@ -427,11 +423,12 @@ tunnel_t *vlessserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (ts->auth_client_node != NULL || ts->fallback_node != NULL)
+    if (ts->user_controller_tunnel != NULL || ts->fallback_node != NULL)
     {
-        t->onChain = &vlessserverTunnelOnChain;
+        t->onDescribe = &vlessserverTunnelDescribe;
     }
 
+    t->required_input_upstream           = ts->allow_udp ? kVlessMaxUdpFrame : kVlessMaxRequestLen;
     const bool                  stream   = ts->allow_connect;
     const bool                  datagram = ts->allow_udp;
     const enum node_layer_group logical_side =
@@ -442,5 +439,6 @@ tunnel_t *vlessserverTunnelCreate(node_t *node)
         ts->user_controller_node.layer_group_prev_node = logical_side;
         ts->user_controller_node.layer_group_next_node = logical_side;
     }
+    t->separate_input_lines = ! ts->allow_connect;
     return t;
 }

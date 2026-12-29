@@ -1,9 +1,8 @@
 
 add_library(ReverseClient STATIC
                     instance/create.c
-                    instance/prepair.c
+                    instance/prepare.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     instance/start.c
                     instance/stop.c
@@ -16,8 +15,6 @@ add_library(ReverseClient STATIC
                     downstream/est.c
                     downstream/fin.c
                     downstream/payload.c
-                    downstream/pause.c
-                    downstream/resume.c
   
 )
 

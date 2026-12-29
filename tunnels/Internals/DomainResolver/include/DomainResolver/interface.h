@@ -9,21 +9,27 @@ typedef bool (*domainresolver_prepare_fn)(tunnel_t *resolver, tunnel_t *owner, l
 typedef void (*domainresolver_user_lstate_destroy_fn)(tunnel_t *resolver, tunnel_t *owner, line_t *line,
                                                       void *user_lstate);
 
-/* A packet-balanced consumer can inherit either address when selecting a peer.
- * During replay these are the inputs captured with that queued datagram. */
-typedef struct domainresolver_datagram_route_s
-{
-    address_context_t source;
-    address_context_t destination;
-} domainresolver_datagram_route_t;
+/* A UDP prepare hook may register its entire destination list instead of
+ * resolving the logical line destination. The hook owns the array and names
+ * through Init or cancellation. Each entry supplies its own strategy and
+ * port. Entries still unresolved on handoff are unusable on this line. */
+WW_EXPORT void domainresolverPrepareEndpoints(tunnel_t *resolver, line_t *line, address_context_t *endpoints,
+                                              uint32_t count);
 
-/* Prepare owns the selected endpoint through connector Init or cancellation.
- * A mutable packet selector also needs an independent route for each queued input. */
-WW_EXPORT void domainresolverPrepareDatagrams(tunnel_t *resolver, line_t *line, address_context_t *initial_destination,
-                                              bool capture_routes);
-WW_EXPORT const domainresolver_datagram_route_t *domainresolverCurrentDatagramRoute(tunnel_t *resolver, line_t *line);
+static inline bool domainresolverEndpointUsable(const address_context_t *endpoint)
+{
+    return addresscontextHasPort(endpoint) && addresscontextGetSockAddrFamily(endpoint) != AF_UNSPEC &&
+           ! ipAddrIsAny(&endpoint->ip_address);
+}
 
 WW_EXPORT node_t nodeDomainResolverGet(void);
+
+/* The owner embeds a zeroed descriptor for its private preparation hop.
+ * The child owns a copy of the policy settings. On failure it is empty.
+ * Set role-specific options on child->instance before describing topology. */
+WW_MUST_USE WW_EXPORT bool domainresolverCreateChild(node_t *child, const node_t *owner, const dns_policy_t *policy);
+WW_EXPORT void             domainresolverDestroyChild(node_t *child);
+
 WW_EXPORT void   domainresolverTunnelUseLineStrategy(tunnel_t *t, bool enabled);
 WW_EXPORT void   domainresolverTunnelAllowMissingDestination(tunnel_t *t, bool enabled);
 WW_EXPORT void   domainresolverTunnelSetPrepareHook(tunnel_t *t, tunnel_t *owner, uint32_t user_lstate_size,
@@ -31,15 +37,10 @@ WW_EXPORT void   domainresolverTunnelSetPrepareHook(tunnel_t *t, tunnel_t *owner
                                                     domainresolver_user_lstate_destroy_fn destroy);
 WW_EXPORT void  *domainresolverTunnelGetUserLineState(tunnel_t *t, line_t *l);
 
-/* Call after the embedding owner's topology is assembled, before indexing.
- * A NULL shared entry requires a separately bound dns-next for chain mode. */
-WW_EXPORT bool domainresolverTunnelAttachEmbedded(tunnel_t *resolver, tunnel_t *owner, tunnel_t *shared_entry);
-
-/* Assemble a proxy owner's path to its configured next, inserting an optional
- * resolver before the owner. Pass NULL for shared_entry when chain DNS needs a
- * separate branch. The chain pointer may be consumed during assembly. */
-WW_EXPORT void domainresolverTunnelChainOwner(tunnel_t *owner, tunnel_chain_t *chain, tunnel_t *resolver,
-                                              tunnel_t *shared_entry);
+/* Describe the resolver as the owner's ordinary inlet or as an independent
+ * DNS provider. A NULL shared entry requires explicit dns-next in chain mode. */
+WW_MUST_USE WW_EXPORT bool domainresolverDescribeEmbedded(topology_t *graph, tunnel_t *resolver, tunnel_t *owner,
+                                                          tunnel_t *shared_entry);
 
 /* A private helper keeps destination preparation but borrows this provider.
  * Configure before chaining; only the provider owns channels and DNS branches. */
@@ -48,17 +49,8 @@ WW_EXPORT bool                 domainresolverTunnelResolutionEnabled(tunnel_t *r
 WW_EXPORT enum domain_strategy domainresolverTunnelStrategy(tunnel_t *resolver);
 /* Custom channels may submit on a later owner turn. Domain and service are copied.
  * A non-success return leaves settlement with the caller and never calls cb.
+ * Normal-line results enter the callback tunnel's protected slot. Keep
+ * userdata valid until delivery or retirement, even for cache hits.
  * Line-bound delivery is suppressed on retirement or shutdown. */
 WW_EXPORT int domainresolverTunnelResolve(tunnel_t *provider, line_t *line, const char *domain, const char *service,
                                           int socktype, LineDnsResolveFn cb, tunnel_t *callback_tunnel, void *userdata);
-/* A successful raw submission always calls cb once, including cancellation
- * before the deferred lookup starts, line death or resolver cleanup.
- * The caller retains its existing request/line reference and settlement rules. */
-WW_EXPORT int domainresolverTunnelResolveRaw(tunnel_t *provider, line_t *line, const char *domain, const char *service,
-                                             int socktype, dns_resolve_cb cb, void *userdata);
-/* Use the request's snapshotted strategy when its destination is independent
- * of the line's mutable destination context. Completion has the raw contract. */
-WW_EXPORT int domainresolverTunnelResolveRawWithStrategy(tunnel_t *provider, line_t *line, const char *domain,
-                                                         const char *service, int socktype,
-                                                         enum domain_strategy strategy, dns_resolve_cb cb,
-                                                         void *userdata);

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "NextInitGate/next_init_gate.h"
 #include "wwapi.h"
 
 enum
@@ -18,6 +17,13 @@ typedef enum softiplimiter_identifier_mode_e
     kSoftIpLimiterIdentifierVless,
     kSoftIpLimiterIdentifierTrojan
 } softiplimiter_identifier_mode_t;
+
+// Include the trailing Trojan CRLF only when it is already present.
+static inline size_t softiplimiterPrefixLimit(softiplimiter_identifier_mode_t mode)
+{
+    return mode == kSoftIpLimiterIdentifierVless ? 1U + kSoftIpLimiterVlessUuidLen
+                                                 : kSoftIpLimiterTrojanPasswordLen + 2U;
+}
 
 typedef enum softiplimiter_identification_failure_action_e
 {
@@ -92,13 +98,12 @@ typedef struct softiplimiter_tstate_s
 
 typedef struct softiplimiter_lstate_s
 {
-    buffer_stream_t        in_stream;
     hash_t                 identifier;
     uint64_t               generation;
     softiplimiter_ip_key_t ip_key;
     bool                   admitted;
     bool                   ip_key_valid;
-    next_init_gate_t       gate;
+    bool                   next_init_submitted;
 } softiplimiter_lstate_t;
 
 enum
@@ -109,16 +114,13 @@ enum
 
 WW_EXPORT void         softiplimiterTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *softiplimiterTunnelCreate(node_t *node);
-WW_EXPORT api_result_t softiplimiterTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void softiplimiterTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void softiplimiterTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void softiplimiterTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void softiplimiterTunnelUpstreamResume(tunnel_t *t, line_t *l);
+input_result_t softiplimiterTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
-void softiplimiterTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t softiplimiterTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
-void softiplimiterLinestateInitialize(softiplimiter_lstate_t *ls, line_t *l);
+void softiplimiterTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 void softiplimiterCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
 bool     softiplimiterTunnelstateInitialize(softiplimiter_tstate_t *ts);
@@ -133,9 +135,6 @@ void softiplimiterFormatIpKey(const softiplimiter_ip_key_t *ip_key, char *out, s
 softiplimiter_extract_result_t softiplimiterTryExtractIdentifierFromBytes(softiplimiter_identifier_mode_t mode,
                                                                           const uint8_t *bytes, size_t len,
                                                                           hash_t *identifier_out);
-softiplimiter_extract_result_t softiplimiterTryExtractIdentifierFromStream(softiplimiter_identifier_mode_t mode,
-                                                                           buffer_stream_t                *stream,
-                                                                           hash_t *identifier_out);
 
 // Mutating table helpers and the generation cursor require the tunnel's write lock.
 // Touch and Release must use the generation returned by the line's admission.
@@ -159,4 +158,5 @@ void softiplimiterLogRejected(tunnel_t *t, line_t *l, const softiplimiter_lstate
                               const softiplimiter_table_result_t *result);
 void softiplimiterLogActiveClose(tunnel_t *t, line_t *l, const softiplimiter_lstate_t *ls, const char *reason,
                                  const softiplimiter_table_result_t *result);
-void softiplimiterHandleInitialPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+void softiplimiterHandleInitialPayload(tunnel_t *t, line_t *l, input_t *input);
+void softiplimiterRelay(tunnel_t *t, line_t *l, input_t *input);

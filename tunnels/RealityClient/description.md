@@ -104,16 +104,18 @@ nor Reality activation emits another `Est`.
 
 RealityClient pauses the source during `Init`. In-flight plaintext can
 arrive before transport `Est`. WaterWall holds it in the line's queue.
-By default both directions and control records share **8 MiB of
-storage charge** including capacity and overhead. Inline writes use no
-queue space. Overflow aborts the line.
+By default both directions share **8,128 KiB** for queued and unread input,
+including buffer capacity, records and temporary storage. WaterWall reserves
+**64 KiB** separately for its controls. Handoff messages count as Payload.
+WaterWall retains incomplete wire records through handoff. A truncated
+record at wire EOF or a budget overflow aborts the line.
 
 Keep reading the TLS handshake and handoff ACK even when the application
 has paused downloads. On takeover, apply the latest read hold if the
 application is still connected. Release queued plaintext in order as
-wire pressure permits. Resume the live source after the backlog drains
-and final write feedback and wire pressure clear. Source Finish waits
-behind earlier plaintext during takeover or a wire Pause, subject to the
+wire pressure permits. The live source can continue when the queue drains
+and the transport accepts more data. Source Finish waits behind earlier
+plaintext during takeover or a transport hold, subject to the
 line's closing deadline. Abort cancels pending data without sending a
 terminal record.
 
@@ -141,8 +143,7 @@ That alert stays ahead of wire `Finish` even when delivery is queued.
 A competing close cannot interrupt the active callback or cause a second
 alert. A received `Finish` never returns toward its sender.
 
-The last plaintext write can leave a queued Pause. The client waits for that
-feedback before releasing its source.
+The last plaintext write can keep the source paused if it leaves the transport blocked.
 
 Reality automatically limits each application plaintext fragment to `16384` bytes and immediately splits larger WaterWall payload callbacks without buffering across callbacks. The visible takeover layout follows the negotiated cover TLS profile:
 

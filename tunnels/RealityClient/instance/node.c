@@ -5,18 +5,10 @@ node_t nodeRealityClientGet(void)
 {
     const char *type_name = "RealityClient";
     node_t      node      = {
-                  .name                  = NULL,
                   .type                  = stringDuplicate(type_name),
-                  .next                  = NULL,
-                  .hash_name             = 0,
                   .hash_type             = calcHashBytes(type_name, stringLength(type_name)),
-                  .hash_next             = 0,
                   .version               = 0002,
                   .createHandle          = realityclientTunnelCreate,
-                  .node_json             = NULL,
-                  .node_settings_json    = NULL,
-                  .node_manager_config   = NULL,
-                  .instance              = NULL,
                   .flags                 = kNodeFlagBlocksSplice,
                   .required_padding_left = kRealityClientMaxFramePrefixSize,
                   .layer_group           = kNodeLayer4,

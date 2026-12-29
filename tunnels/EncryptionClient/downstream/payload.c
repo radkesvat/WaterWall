@@ -19,59 +19,34 @@ static bool decodeAndForward(tunnel_t *t, line_t *l, const encryptionclient_tsta
     return true;
 }
 
-void encryptionclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t encryptionclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    encryptionclient_tstate_t *ts = tunnelGetState(t);
-    encryptionclient_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->datagram)
+    const encryptionclient_tstate_t *ts     = tunnelGetState(t);
+    stream_input_t                  *stream = inputStream(input);
+    if (stream == NULL)
     {
+        sbuf_t *buf = inputTake(input);
         if (! encryptionDatagramHasFrame(buf, ts->max_frame_payload))
         {
             LOGW("EncryptionClient: closing line: invalid encrypted datagram record");
             lineReuseBuffer(l, buf);
             tunnelCloseFrom(t, l);
-            return;
+            return kInputReady;
         }
         discard decodeAndForward(t, l, ts, buf, true);
-        return;
+        return kInputReady;
     }
 
-    if (sbufGetLength(buf) == 0)
+    streamDiscardEmpty(stream);
+    while (streamAvailable(stream) >= kEncryptionTlsHeaderSize)
     {
-        lineReuseBuffer(l, buf);
-        return;
-    }
-    if (sbufGetLength(buf) > UINT32_MAX - bufferstreamGetLength(&ls->read_stream))
-    {
-        LOGW("EncryptionClient: receive stream geometry refused, closing line");
-        lineReuseBuffer(l, buf);
-        tunnelFailLine(t, l);
-        return;
-    }
-    bufferstreamPush(&ls->read_stream, buf);
-
-    while (true)
-    {
-        sbuf_t                   *frame_buffer = NULL;
-        encryption_frame_result_t read_result =
-            encryptionReadFrame(&ls->read_stream, ts->max_frame_payload, &frame_buffer);
-
-        if (read_result == kEncryptionFrameNeedMore)
-        {
-            /* A split record must not pin the full coalesced delivery. */
-            if (! bufferstreamSettleRetained(&ls->read_stream, kEncryptionMaxTlsRecordBody + kEncryptionTlsHeaderSize))
-            {
-                LOGW("EncryptionClient: incomplete record geometry refused, closing line");
-                tunnelFailLine(t, l);
-            }
-            return;
-        }
-
+        sbuf_t                   *frame_buffer;
+        encryption_frame_result_t read_result = encryptionReadFrame(stream, ts->max_frame_payload, &frame_buffer);
         if (read_result == kEncryptionFrameInvalid)
         {
-            uint8_t header[kEncryptionTlsHeaderSize];
-            bufferstreamCopyBytesAt(&ls->read_stream, 0, header, sizeof(header));
+            const uint8_t *header = streamPeek(stream, kEncryptionTlsHeaderSize);
+            if (header == NULL)
+                return kInputReady;
             const unsigned body_bytes     = ((unsigned) header[3] << 8) | header[4];
             const bool     header_invalid = header[0] != kEncryptionTlsApplicationData ||
                                         header[1] != kEncryptionTlsVersionMajor ||
@@ -84,10 +59,11 @@ void encryptionclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf
                  ts->max_frame_payload + kEncryptionNonceSize + kEncryptionTagSize,
                  ts->max_frame_payload);
             tunnelFailLine(t, l);
-            return;
+            return kInputReady;
         }
 
-        if (! decodeAndForward(t, l, ts, frame_buffer, false))
-            return;
+        if (read_result != kEncryptionFrameReady || ! decodeAndForward(t, l, ts, frame_buffer, false))
+            return kInputReady;
     }
+    return kInputReady;
 }

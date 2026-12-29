@@ -5,8 +5,7 @@
  * cleanup; this header has no independent CTest entry.
  * CTest: Shared header; see the including suite for execution.
  */
-/* Included by both Mux fixtures. Direct stream seeds model input retained during a child callback;
- * enforcement and subsequent parsing use the real helpers. */
+/* Included by both Mux fixtures. Carrier bytes enter the normal WW receive path. */
 #pragma once
 
 static void pqReleaseClosedFixtureRefs(pq_fixture_t *f)
@@ -27,14 +26,14 @@ static void caseIncomingReceiveLimit(bool unlimited, bool partial_header)
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t *ts         = tunnelGetState(f.mux);
-    sbuf_t      *input      = bufferpoolGetSmallBuffer(f.env.pool);
-    const size_t charge     = sbufGetQueueCharge(input);
+    sbuf_t      *input      = sbufCreateWithPadding(kMuxFrameLength + 1, bufferpoolGetLargeBufferPadding(f.env.pool));
+    const size_t charge     = sbufGetQueueCharge(input) + tunnelInputSegmentSize();
     pq_state_t  *parent     = lineGetState(f.parent_l, f.mux);
     setReceiveLimits(parent, &ts->limits, ts->limits.child_buffer_limit, unlimited ? 0 : (uint32_t) charge);
-    frameBlock(&f, f.child_l);
+    tunnelHoldInput(pqSource(&f), f.child_l, kReceiveUp);
     if (partial_header)
     {
-        /* A short header is cached, so it owns no sbuf charge after consumption. */
+        /* An unread partial header owns its allocation and segment as well. */
         sbufSetLength(input, 7);
         writeFrameHeader(sbufGetMutablePtr(input), 100, kMuxFlagData, kTestChildCid);
     }
@@ -45,45 +44,35 @@ static void caseIncomingReceiveLimit(bool unlimited, bool partial_header)
         sbufGetMutablePtr(input)[kMuxFrameLength] = 17;
     }
     pqReceive(f.mux, f.parent_l, input);
-    const size_t expected = partial_header ? 0 : charge;
+    const size_t expected = charge;
     twfRequire(! muxChildQueueUsage(parent->parent_state).charge &&
                    bufferbudgetGetUsage(&parent->parent_state->receive->budget).charge == expected &&
                    parent->parent_state->assembly_charge == expected &&
-                   splicestreamCharge(parent->parent_state->read_stream) == expected,
-               "cached header charged an exhausted sbuf or an exact-fit body was rejected");
+                   lineInputCost(f.parent_l, kReceiveUp).charge == expected &&
+                   tunnelInputBytes(f.mux, f.parent_l, kReceiveUp) == (partial_header ? 7 : 1),
+               "the partial header or body did not fit exactly with its metadata");
     fixtureTeardown(&f);
 }
 
 #if WW_HAVE_SPLICE
-static void pqCaptureDecoded(tunnel_t *receiver, line_t *line, sbuf_t *buf)
-{
-    buf = sbufEnsureOrdinary(lineGetBufferPool(line), buf);
-#ifdef MUX_OUTPUT_CLIENT
-    twfPrevPayload(receiver, line, buf);
-#else
-    twfNextPayload(receiver, line, buf);
-#endif
-}
-
 static void caseReceiveCompaction(bool beneficial)
 {
-    twfSetCase("receive pressure compacts only for a strict saving and preserves cached header/body");
+    twfSetCase("receive pressure compacts only for a strict saving and preserves frame fields and body");
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t *ts     = tunnelGetState(f.mux);
     pq_state_t  *parent = lineGetState(f.parent_l, f.mux);
-#ifdef MUX_OUTPUT_CLIENT
-    f.prev->fnPayloadD = pqCaptureDecoded;
-#else
-    f.next->fnPayloadU = pqCaptureDecoded;
-#endif
+    // The carrier observes pressure controls separately from the child data.
+    pqSetSpliceSinks(&f);
+    pqExpectSpliceChild   = -1;
+    pqExpectedPipe        = -1;
+    pqExpectedChildLength = 100;
     uint8_t      header[kMuxFrameLength];
     writeFrameHeader(header, beneficial ? 100 : 10, kMuxFlagData, kTestChildCid);
     sbuf_t *header_buffer = bufferpoolGetSmallBuffer(f.env.pool);
     sbufSetLength(header_buffer, sizeof(header));
     sbufWrite(header_buffer, header, sizeof(header));
-    frameBlock(&f, f.child_l);
-    ((pq_state_t *) lineGetState(f.child_l, f.mux))->open_frame_submitted = true;
+    tunnelHoldInput(pqSource(&f), f.child_l, kReceiveUp);
     const size_t one = sizeof(sbuf_t) + bufferpoolGetSpliceBufferPadding(f.env.pool) + 1 + kSbufAllocationAlignment;
     buffer_pool_fit_t fit;
     twfRequire(bufferpoolQueryBestFit(f.env.pool, 100, bufferpoolGetLargeBufferPadding(f.env.pool), &fit),
@@ -103,16 +92,16 @@ static void caseReceiveCompaction(bool beneficial)
     if (beneficial)
     {
         twfRequire(parent->parent_state != NULL && pqMaterializedBodyBytes > 0 &&
-                       splicestreamLength(parent->parent_state->read_stream) == 107 &&
-                       splicestreamCharge(parent->parent_state->read_stream) < ts->limits.parent_buffer_limit &&
-                       memcmp(splicestreamPeekHeader(parent->parent_state->read_stream), header, 8) == 0,
+                       tunnelInputBytes(f.mux, f.parent_l, kReceiveUp) == 99 &&
+                       parent->parent_state->assembly_charge < ts->limits.parent_buffer_limit &&
+                       parent->parent_state->reading_frame && parent->parent_state->read_frame.length == 100 &&
+                       parent->parent_state->read_frame.cid == kTestChildCid,
                    "beneficial pressure compaction lost bytes, header, or charge bound");
         const uint8_t last = patternByte(99);
         pqReceiveBytes(&f, &last, 1);
-        frameUnblock(&f, f.child_l);
-        twfRequire(pqChildDeliveries(&f) > 0 && f.trace.capture_len == 100, "compacted frame lost available bytes");
-        for (unsigned i = 0; i < 100; ++i)
-            twfRequire(f.capture[i] == patternByte(i), "compacted frame changed byte order");
+        tunnelReleaseInput(pqSource(&f), f.child_l, kReceiveUp);
+        muxTestSettle();
+        twfRequire(pqSpliceChildDeliveries && pqDeliveredChildBytes == 100, "compacted frame lost available bytes");
     }
     else
     {
@@ -142,7 +131,9 @@ static void caseCombinedReceivePressure(bool kill_parent, bool exact)
     pq_state_t  *parent      = lineGetState(f.parent_l, f.mux);
     line_t      *children[3] = {f.child_l, pqSibling(&f, parent, 20), pqSibling(&f, parent, 21)};
     const size_t cost        = decodedCost(f.env.pool, 1);
-    const size_t incoming    = cost - tunnelQueuedEventSize();
+    sbuf_t      *minimum     = sbufCreateWithPadding(1, bufferpoolGetLargeBufferPadding(f.env.pool));
+    const size_t incoming    = sbufGetQueueCharge(minimum) + tunnelInputSegmentSize();
+    bufferpoolReuseBuffer(f.env.pool, minimum);
     setReceiveLimits(
         parent, &ts->limits, ts->limits.child_buffer_limit, (uint32_t) (incoming + 3 * cost - (exact ? 0 : 1)));
     for (unsigned i = 0; i < 3; ++i)
@@ -187,6 +178,7 @@ static void caseCombinedReceivePressure(bool kill_parent, bool exact)
 
 #if WW_HAVE_SPLICE
 #include <dirent.h>
+#include <fcntl.h>
 
 static size_t pqOpenDescriptorCount(void)
 {
@@ -199,12 +191,6 @@ static size_t pqOpenDescriptorCount(void)
             ++count;
     closedir(directory);
     return count;
-}
-
-static void pqQuietBorrowedFinish(tunnel_t *t, line_t *l)
-{
-    discard t;
-    discard l;
 }
 
 static void caseThousandsOfChildren(void)
@@ -231,8 +217,8 @@ static void caseThousandsOfChildren(void)
             ((pq_state_t *) lineGetState(child, f.mux))->open_frame_submitted = true;
         }
         twfRequire(parent->children_count == 2500 && muxChildQueueUsage(parent->parent_state).charge == 0 &&
-                       bufferqueueGetCharge(&parent->parent_state->output.pending) == 0 &&
-                       splicestreamCharge(parent->parent_state->read_stream) == 0,
+                       muxOutputCharge(&parent->parent_state->output) == 0 &&
+                       parent->parent_state->assembly_charge == 0,
                    "idle children acquired queue charges");
     }
     twfRequire(pqOpenDescriptorCount() == descriptors, "open-child count reserved pipe descriptors");
@@ -241,7 +227,7 @@ static void caseThousandsOfChildren(void)
     {
         pq_state_t *parent = lineGetState(parents[p], f.mux);
         pq_state_t *child  = lineGetState(children[p * 2500], f.mux);
-        pqPause(f.mux, parents[p]);
+        tunnelHoldPressure(pqParentSink(&f), parents[p], ! kReceiveUp);
         for (unsigned i = 0; i < 40; ++i)
         {
             sbuf_t *input = pqIndependentSpliceByte(&f, patternByte(0), 1);
@@ -250,27 +236,19 @@ static void caseThousandsOfChildren(void)
                            "a receive queue lost a retained pipe");
             else
             {
+                const int    fd = sbufSpliceMetadata(input).pipefd[0];
+                const size_t cost = sbufGetQueueCharge(input) + tunnelQueuedEventSize();
                 pqSend(f.mux, children[p * 2500 + i], input);
-                twfRequire(*ww_sbuffer_queue_t_back(&parent->parent_state->output.pending.q) == input,
-                           "another parent's retention forced materialization");
+                twfRequire(fcntl(fd, F_GETFD) != -1 &&
+                               muxOutputCharge(&parent->parent_state->output) == (i + 1U) * cost,
+                           "another parent's retention lost a pipe or its charge");
             }
         }
     }
     twfRequire(pqMaterializedBodyBytes == 0, "independent parent retention read body bytes");
-    f.prev->fnFinishD                      = pqQuietBorrowedFinish;
-    f.next->fnFinishU                      = pqQuietBorrowedFinish;
-    const ww_lifecycle_context_t *shutdown = wwLifecycleProcessShutdown();
-    discard                       wloopRequestQuiesce(f.env.loop);
-    pqQuiesce(f.mux, 0, shutdown);
-    wloopQuiesceNormalWork(f.env.loop);
-#ifndef MUX_OUTPUT_CLIENT
-    /* The source owns the server parents. Client parents belong to worker Stop. */
-    for (unsigned p = 0; p < 4; ++p)
-    {
-        closeFrameEndpoint(f.prev, parents[p]);
-    }
-#endif
-    pqStop(f.mux, 0, shutdown);
+    frameQuiesce(&f);
+    frameDrain(&f);
+    twfRequire(! f.trace.next_finish && ! f.trace.prev_finish, "worker drain delivered a successful Finish");
     for (unsigned c = 0; c < 10000; ++c)
     {
         twfRequire(! lineIsAlive(children[c]), "high-child shutdown retained an owned/source line");

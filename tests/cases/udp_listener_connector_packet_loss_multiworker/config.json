@@ -10,7 +10,7 @@
         "protocol-number": "UDP",
         "src-port": 26050,
         "dest-port": 26060,
-        "duration-ms": 200,
+        "duration-ms": 6300,
         "packets-per-ip": 8
       },
       "next": "packets-to-stream"
@@ -66,7 +66,7 @@
         "source-ipv4-range": "198.51.111.0/29",
         "protocol-number": "UDP",
         "expected-packets-per-ip": 8,
-        "report-after-ms": 1200,
+        "report-after-ms": 7400,
         "output-file": "packet-counter-report.txt"
       }
     }

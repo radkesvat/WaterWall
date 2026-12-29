@@ -209,7 +209,7 @@ configuration error. The scheduled delay including jitter is capped at
   Default: `false`
 
 - `fallback-node-name` `(string)`
-  Name of an existing node used as fallback for unauthenticated invalid probes or failed authentication.
+  Name of a stream branch for unauthenticated invalid probes or failed authentication.
 
   Accepted aliases:
 
@@ -382,11 +382,11 @@ Response format:
 ```
 
 Every same-line TCP and fallback Est is forwarded, including repeats, independently of the response header and output
-Pause. Owned UDP backend Est maps to its client association once. The `00 00` header is sent exactly once, together with
-the complete first nonempty TCP reply or first framed UDP reply in one ordinary buffer, including a valid reply received
+pressure. Owned UDP backend Est maps to its client association once. The `00 00` header is sent exactly once, together with
+the first nonempty TCP piece or first framed UDP reply in one ordinary buffer, including a valid reply received
 before Est. An empty UDP reply is valid: its first combined response is `00 00 00 00`, containing the response header
 and the datagram's zero length.
-Est, Resume and empty TCP replies never send a standalone header; there is no header-only timer. A connection that closes
+Est, pressure changes and empty TCP replies never send a standalone header. There is no header-only timer. A connection that closes
 without a backend reply sends no VLESS response bytes. Later replies keep the normal splice-capable forwarding path.
 This avoids a deliberate header-only write, but does not guarantee TCP packet or TLS record boundaries.
 
@@ -395,11 +395,11 @@ settles initialization and earlier input, then releases its protocol state.
 The node stays in the line to forward events transparently until Finish.
 UDP and fallback remain active for framing, backend cleanup and branch routing.
 
-TCP relays every Pause and Resume. Scheduled fallback batches wait for
-branch permission. Large batches keep their place between 1 MiB handoffs. UDP replies cross from the backend
-to the client line in order. Replies submitted before Pause can still arrive.
-Resume does not repeat those replies.
-A Pause received before backend Init reaches the selected branch once unless a newer signal supersedes it.
+The selected TCP branch inherits current receive pressure at Init.
+Scheduled fallback batches wait for branch permission and keep their
+place between 1 MiB handoffs. UDP replies cross from the backend to the
+client line in order. A reply already submitted can still arrive during
+a hold and is delivered only once.
 Each new or recreated UDP backend inherits the observed peer and listener ports separately, along with
 current receiver pressure. Input submitted during Init or replay follows the original bytes.
 
@@ -423,6 +423,14 @@ Empty datagrams are valid at the [UDP layer (RFC 8085 §5)](https://datatracker.
 
 ### Fallback Behavior
 
+Fallback carries the incoming byte stream even when the protected
+`next` handles only UDP. WaterWall checks the named target and the
+branch entry at startup. Both must accept streams, even if a private
+helper is the first hop. A direct `UdpConnector` target fails this check.
+A converter farther along the path can still carry the stream over UDP.
+In database mode, use a separate branch so fallback traffic bypasses the
+private UserController.
+
 Raw fallback replays on the borrowed input line. It preserves the source
 identity and the established destination choice. A handoff with an unset,
 unpinned destination transport uses TCP before the fallback branch's `Init`.
@@ -434,17 +442,14 @@ fallback branch with the original buffered bytes preserved. `VlessServer` does n
 doing this.
 
 The server submits `Init` to the fallback branch before replay. During normal live operation, nonzero delay uses the configured delay
-and jitter. At delay zero, the server submits the saved bytes in one batch after branch Init. Input queued during that handoff
+and jitter. At delay zero, the server submits the saved bytes in order after branch Init. Input queued during that handoff
 follows in order. The server forwards it on delivery unless an earlier send or local batch is still pending.
-The delayed FIFO permits 2 MiB of logical bytes and 8 MiB of buffer allocation charge.
-Before refusing ordinary input on charge pressure, it coalesces the batch into best-fit
-storage when that fits the limits, preserving byte order and the scheduled delay. Downstream responses from fallback
-are not intentionally delayed.
 
-An upstream `Finish` does not keep the remaining intentional delay alive. Outside branch Init, accepted queued bytes
-are submitted in one FIFO batch before fallback `Finish`, including during advisory Pause. During branch
-Init, the still-local delayed batch is discarded and fallback is closed. The finished source receives no reflected
-callbacks. Delay and jitter are only mitigations; they do not prove timing indistinguishability. Measure the deployment
+The wire line holds the original transcript until replay. Scheduled batches
+wait for permission and send at most 1 MiB per handoff. Downstream replies
+have no intentional delay. On upstream `Finish`, the server flushes the
+remaining bytes in order before fallback `Finish`, including during an
+advisory hold. Delay and jitter are only mitigations; they do not prove timing indistinguishability. Measure the deployment
 path and choose values that match the service being impersonated.
 
 Fallback may be selected for:
@@ -497,42 +502,34 @@ multiple disconnected clients; they are not global reservations.
 
 VlessServer supports ordinary and splice payloads in both directions. Splice runs only on supported Linux builds with
 `misc.splice` enabled and every node in the expanded chain capable, including UserController, connector/DomainResolver
-helpers and merged fallback branches. TLS and ordinary-only fallback nodes still block the whole chain.
+helpers and fallback branches. TLS and ordinary-only fallback nodes still block the whole chain.
 
-Request parsing reads only the required metadata into a cache of at most 278 bytes. The first Payload callback must
+Request parsing inspects at most 278 bytes of metadata. The first Payload callback must
 contain the version and all 16 UUID bytes in its **logical** length, including bytes in a private pipe; fewer than 17
 bytes, including an empty callback, takes fallback/rejection. Credential admission is cached. Unsupported addons
-and other malformed requests close the flow after that point. Accepted metadata is removed before body budgeting.
-The first nonempty TCP reply or first framed UDP reply, including an empty datagram, shares one ordinary buffer with
+and other malformed requests close the flow after that point. The original body follows the accepted header in order.
+The first nonempty TCP piece or first framed UDP reply, including an empty datagram, shares one ordinary buffer with
 the `00 00` response header. Ordinary input with
 enough headroom is reused in place; splice-backed input or insufficient headroom uses a best-fit ordinary buffer.
 Later opaque TCP replies retain their representation where possible. UDP uses one fixed request destination and exact two-byte
 length framing, with bodies of 0..65,535 bytes. Pipe allocation or transfer pressure uses complete ordinary fallback;
 not every frame is guaranteed zero-copy.
 
-| Retained obligation | Inclusive limit |
-| --- | --- |
-| TCP request body retained while opening the branch | 2,097,152 logical bytes and 8 MiB queue charge |
-| Delayed fallback backlog | 2,097,152 logical bytes and 8 MiB buffer charge |
-| First reply before adding the response header | 2,097,152 logical bytes and 8 MiB queue charge |
-| Request/UDP parser, including cached metadata and active input | 2,162,689 logical bytes (2 MiB + 65,537) |
-
-Empty retained output buffers consume charge. Equality is
-accepted; overflow or queue refusal closes the affected association and releases locally owned data. These are retention
-limits, not RSS/kernel-pipe-memory limits or size limits on an already-ready synchronous TCP handoff.
+The wire line holds partial frames, early body bytes and fallback input
+under its shared storage allowance. A large TCP reply is delivered in
+pieces of up to 1 MiB, with the response header on the first piece only.
+The maximum UDP frame is 65,537 bytes.
 
 The UDP decoder submits up to 64 datagrams per pass. It preserves any
-unread wire suffix in the bounded reader. Later input follows that suffix.
+unread suffix on the wire line. Later input follows that suffix.
 The same worker continues an admitted batch after earlier deliveries
-settle, even under Pause. While an old backend's final reply and Finish
-are pending, keep the next frame in the reader. After removal, that
+settle, even during a hold. While an old backend's final reply and Finish
+are pending, the next frame stays on the wire line. After removal, that
 unassigned frame can create a replacement for the fixed target.
 Assigned datagrams stay with their original backend.
 
-Before yielding, waiting for more bytes or storing input while a wakeup is pending,
-the decoder compacts retained UDP input if its charge exceeds 8 MiB,
-including the active head. Compaction preserves byte order and the body
-limit. A valid datagram may span any number of fragments.
+One datagram can span many reads. At carrier EOF the server drains
+complete frames first. A truncated length or body aborts the association.
 
 ### Finish Behavior
 

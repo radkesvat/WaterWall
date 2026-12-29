@@ -366,7 +366,7 @@ static void caseClassificationStopsAtEvaluationError(router_injection_t injectio
     g_injection         = kInjectNothing;
     twfRequire(match.result == kRouterClassifyError && match.target == NULL, "an evaluation error selected default");
 
-    routerLinestateDestroy(l, lineGetState(l, fixture.router));
+    routerLinestateDestroy(lineGetState(l, fixture.router));
     releaseTestLine(&fixture, l);
     fixtureTeardown(&fixture);
 }
@@ -450,7 +450,7 @@ static void caseHealthyGeoipStillRoutes(void)
                        "a healthy geoip lookup did not select the rule target");
     twfRequire(match.target == fixture.rule_target, "a healthy geoip lookup selected the wrong target");
 
-    routerLinestateDestroy(l, lineGetState(l, fixture.router));
+    routerLinestateDestroy(lineGetState(l, fixture.router));
     releaseTestLine(&fixture, l);
     fixtureTeardown(&fixture);
 }
@@ -510,7 +510,7 @@ static void caseGeoipLookupOutcome(router_injection_t injection, bool negated, b
                "Init and deferred classification disagree about an ordinary GeoIP outcome");
     twfRequireEqualU32(g_lookup_calls, 2, "a field performed more than one country lookup per evaluation");
     twfRequireEqualU32(g_value_calls, value_reads * 2, "country lookup did not preserve fallback order");
-    routerLinestateDestroy(line, lineGetState(line, fixture.router));
+    routerLinestateDestroy(lineGetState(line, fixture.router));
     releaseTestLine(&fixture, line);
     fixtureTeardown(&fixture);
 }
@@ -589,7 +589,7 @@ static void caseGeoipLookupCache(void)
     twfRequireEqualU32(g_lookup_calls, 4, "no-country lookups were repeated or shared across classifications");
     twfRequireEqualU32(g_value_calls, 2, "missing country record triggered an ISO code lookup");
 
-    routerLinestateDestroy(line, lineGetState(line, fixture.router));
+    routerLinestateDestroy(lineGetState(line, fixture.router));
     releaseTestLine(&fixture, line);
     fixtureTeardown(&fixture);
 }
@@ -619,7 +619,7 @@ static void caseNumericShortCircuit(void)
     twfRequire(match.result == kRouterClassifyError && match.target == NULL,
                "numeric miss did not propagate the negative GeoIP evaluation error");
     twfRequireEqualU32(g_lookup_calls, 1, "numeric miss did not perform exactly one GeoIP lookup");
-    routerLinestateDestroy(line, lineGetState(line, fixture.router));
+    routerLinestateDestroy(lineGetState(line, fixture.router));
     releaseTestLine(&fixture, line);
     fixtureTeardown(&fixture);
 }
@@ -666,7 +666,7 @@ static void caseTokenOrAndRuleOrdering(void)
     line->routing_context.dest_ctx.port = 443;
     match                               = classify(&fixture, line);
     twfRequire(match.target == fixture.rule_target, "matching GeoIP and port fields failed conjunction");
-    routerLinestateDestroy(line, lineGetState(line, fixture.router));
+    routerLinestateDestroy(lineGetState(line, fixture.router));
     releaseTestLine(&fixture, line);
     fixtureTeardown(&fixture);
 }
@@ -761,7 +761,7 @@ static void caseGeoipRecordStructure(void)
                 }
                 g_record      = NULL;
                 g_record_size = 0;
-                routerLinestateDestroy(line, lineGetState(line, fixture.router));
+                routerLinestateDestroy(lineGetState(line, fixture.router));
                 releaseTestLine(&fixture, line);
                 fixtureTeardown(&fixture);
             }

@@ -250,14 +250,14 @@ notifications and can forward the first datagram before any `Est` arrives.
 
 #### Pause behavior
 
-`UdpListener` does not queue inbound datagrams while paused.
+While an earlier datagram awaits delivery or feedback, later datagrams
+for that line wait in a bounded local receive queue.
 
-If the line is paused:
-
-- incoming packets from that peer are dropped
-- once resumed, new packets are forwarded again
-
-This is important for users expecting TCP-like backpressure. In this tunnel, pause means drop, not buffer.
+The listener checks the current hold on each arrival and before
+forwarding a queued datagram. An active hold drops the new arrival and any
+datagrams still in this line's local receive queue. A hold that clears
+between checks leaves that queue intact. Other lines on the socket keep
+receiving.
 
 #### Idle timeout behavior
 
@@ -341,7 +341,7 @@ UDP receives remain ordinary buffers. On an eligible Linux chain, UDP sends acce
 
 Pressure before assembly retains the existing drop policy, without a UDP retry queue. An incomplete splice or failed commit after priming retires only the affected socket; its associated normal lines close through their owners. Shared-socket peers can therefore close together. No truncated remainder is retried, and unrelated sockets remain active. Ordinary sends retain their existing error policy.
 
-The flag does not bypass platform support, `misc.splice`, packet exclusion, or support from every node in the final expanded/merged chain. No end-to-end zero-copy or measured performance gain is promised.
+The flag does not bypass platform support, `misc.splice`, packet exclusion, or support from every node in the finalized chain, including all branches and private helpers. No end-to-end zero-copy or measured performance gain is promised.
 
 Static listener retirement stops admission before notifying each worker.
 Canceled notifications leave existing peers to expire or drain during

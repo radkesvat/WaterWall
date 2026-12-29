@@ -7,16 +7,24 @@ void domainresolverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     domainresolverLinestateInitialize(t, ls);
 
     domainresolver_tstate_t *ts = tunnelGetState(t);
+    const address_context_t *destination = lineGetDestinationAddressContext(l);
+    const bool               flexible    = addresscontextGetTransportOffer(destination) == kAddressContextTransportBoth;
     if (ts->prepare != NULL && UNLIKELY(! ts->prepare(t, ts->prepare_owner, l, domainresolverGetUserLineState(ts, ls))))
     {
         domainresolverCloseLine(t, l);
         return;
     }
 
-    /* A UDP source drops fresh arrivals after Pause. Keep the first
-     * datagram and its route before pausing even on a flexible offer. */
-    ls->stream = addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)) == kAddressContextTransportTcp &&
-                 ! l->is_packet_line;
+    /* A client prepare hook can select the logical protocol before DNS.
+     * The next Init is still free to publish a different carrier. */
+    const uint8_t offer = addresscontextGetTransportOffer(destination);
+    if (! l->is_packet_line && flexible &&
+        (offer == kAddressContextTransportTcp || offer == kAddressContextTransportUdp))
+        lineResolveInputTransport(t, l, offer);
+
+    /* A paused UDP source drops fresh arrivals. Keep the first
+     * datagram before pausing even on a flexible offer. */
+    ls->stream = offer == kAddressContextTransportTcp && ! l->is_packet_line;
     if (! ls->stream)
     {
         bufferqueueInitEmpty(&ls->pending);
@@ -25,17 +33,5 @@ void domainresolverTunnelUpstreamInit(tunnel_t *t, line_t *l)
         bufferqueueAttachBudget(&ls->pending, &ls->pending_budget);
     }
 
-    bool resolving = false;
-    if (UNLIKELY(! domainresolverStartResolveIfNeeded(t, l, ls, &resolving)))
-    {
-        domainresolverCloseLine(t, l);
-        return;
-    }
-
-    if (resolving)
-    {
-        return;
-    }
-
-    domainresolverOpenPath(t, l, false);
+    domainresolverStart(t, l, ls);
 }

@@ -171,11 +171,11 @@ uses `destination-domain` and `target`.
 ### How it works
 
 - The top-level `next` is the fallback upstream continuation.
-- Each route target is folded into the **same chain** during `onChain`, so it
-  gets a per-line state slot and its downstream traffic returns through the
-  router to the previous node. Sharing a chain does not make a node inside
-  another configured branch a valid target. The default branch and repeated
-  explicit targets remain valid, including their private inserted helpers.
+- At startup the topology builder puts every branch in SniffRouter's chain
+  and reserves a state slot for each tunnel. If the target has private
+  helpers before it, routing starts at the first one. Replies follow the
+  selected branch back through SniffRouter. Several routes may name the
+  same branch or the default. WaterWall rejects targets inside another branch.
 - With routes configured, SniffRouter waits for client bytes, initializes the
   selected branch and replays the buffered bytes in order.
 - SniffRouter checks for complete HTTP headers or a complete single-record
@@ -190,22 +190,21 @@ uses `destination-domain` and `target`.
   (default 600 seconds). The initial timeout (default 60 seconds) covers the
   wait for the first bytes.
 - Input submitted during branch `Init` or replay waits in this line's queue
-  until SniffRouter finishes submitting the initial batch.
+  until SniffRouter finishes submitting the initial batch. The line's shared
+  input budget covers the incomplete stream prefix and any gathering.
+  Replay sends up to 1 MiB at a time.
 
 - SniffRouter selects a transport during `Init`, preferring TCP when the line
   offers both. The selected branch sees the exact protocol in `Init`. For UDP,
   a FIFO keeps each delivery, including empty datagrams. SniffRouter inspects
   the first datagram directly and combines bytes only if it needs more input.
-  Each queued datagram retains its own source, destination, peer port and
-  listener port. The FIFO admits at most 2 MiB of payload, 4 MiB of retained
-  charge including route snapshots, and 1,024 deliveries during
-  classification. Overflow
+  Queued and later datagrams follow the same branch. The FIFO admits
+  at most 2 MiB of payload, 4 MiB of buffer charge and 1,024 deliveries
+  during classification. Overflow
   closes only initialized sides. Replay preserves UDP contents, boundaries and
   order even if the branch changes the destination.
-- Before selection, an upstream `Pause` stays pending until `Resume` clears it.
-  SniffRouter delivers any outstanding `Pause` after branch `Init`, before
-  replay. Signals submitted during `Init` follow the original payloads,
-  including repeated notifications. Replay proceeds without waiting for `Resume`.
+- Only the selected branch inherits current pressure when its `Init` begins.
+A hold released before selection has no effect. Already admitted input replays in order.
 - When no route matches, SniffRouter submits Init and the initial replay,
   then clears its protocol state and forwards transparently at the same
   position. An explicitly matched route remains active, including one that
@@ -320,7 +319,7 @@ classified before the incomplete-input cutoff.
 
 Splice activation still requires an eligible finalized chain and `misc.splice`.
 Every configured route and internal helper participates in that check. A route
-containing TlsServer therefore disables splice for the entire merged chain,
+containing TlsServer therefore disables splice for the entire chain,
 including lines taking another route.
 
 ### Node Metadata
@@ -329,7 +328,7 @@ Source-backed metadata:
 
 | Property | Value |
 | --- | --- |
-| node flags | `kNodeFlagSupportsSplice` |
+| node flags | `kNodeFlagSupportsSplice` &#124; `kNodeFlagStreamRelay` |
 | `can_have_prev` | `true` |
 | `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer4` |

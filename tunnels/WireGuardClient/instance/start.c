@@ -1,14 +1,23 @@
 #include "structure.h"
 
+static void maintainClient(void *userdata)
+{
+    wireguardclient_tstate_t *state = userdata;
+    wireguardCommonLoop(&state->engine);
+    wireguardclientFlushPending(state);
+}
+
 static void tick(wtimer_t *timer)
 {
     wireguardclient_tstate_t *state = weventGetUserdata(timer);
-    if (atomicLoad(&state->dispatch.open))
-    {
-        discard wireguardclientEnsureCarrier(state);
-        wireguardCommonLoop(&state->engine);
-        wireguardclientFlushPending(state);
-    }
+    if (! atomicLoad(&state->dispatch.open))
+        return;
+    discard wireguardclientEnsureCarrier(state);
+    // Session and pending-packet expiry continue while the carrier is down.
+    if (state->carrier)
+        discard tunnelRunRoot(state->tunnel, state->carrier, maintainClient, state);
+    else
+        maintainClient(state);
 }
 
 void wireguardclientTunnelOnStart(tunnel_t *t)

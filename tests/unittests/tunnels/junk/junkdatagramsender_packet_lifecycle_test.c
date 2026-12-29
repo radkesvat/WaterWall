@@ -118,11 +118,12 @@ static sbuf_t *fixturePayload(line_t *line)
     return buf;
 }
 
-static void finishFromFirstJunk(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t finishFromFirstJunk(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t         *buf     = inputTake(input);
     junk_fixture_t *fixture = g_fixture;
     twfRequire(fixture != NULL && next == fixture->next, "re-entrant JunkDatagramSender callback lost its fixture");
-    twfNextPayload(next, line, buf);
+    twfRecordNextPayload(next, line, buf);
     if (fixture->trace.next_payload == 1)
     {
         /* A packet source may forward another upstream event in this
@@ -138,6 +139,7 @@ static void finishFromFirstJunk(tunnel_t *next, line_t *line, sbuf_t *buf)
                        "nested normal close retired the outer callback");
         }
     }
+    return kInputReady;
 }
 
 static void caseReentrantPacketFinishStopsImmediateProgress(void)
@@ -231,8 +233,8 @@ static void submitDownstreamBatch(tunnel_t *self, line_t *line)
 static void fixtureQueueBothDirections(junk_fixture_t *fixture)
 {
     tunnelNextUpstreamPayload(fixture->prev, fixture->line, fixturePayload(fixture->line));
-    fixture->junk->fnResumeD = submitDownstreamBatch;
-    tunnelPrevDownstreamResume(fixture->next, fixture->line);
+    fixture->junk->fnEstD = submitDownstreamBatch;
+    tunnelPrevDownstreamEst(fixture->next, fixture->line);
 
     twfRequireEqualU32(fixture->trace.next_payload, 2, "upstream junk and application payload did not publish");
     twfRequireEqualU32(fixture->trace.prev_payload, 1, "downstream immediate junk did not publish");

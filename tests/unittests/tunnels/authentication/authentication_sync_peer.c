@@ -11,11 +11,14 @@ tunnel_t *authTestPeerCreate(void)
 {
     tunnel_t *t = tunnelCreate(NULL, sizeof(authenticationserver_tstate_t), sizeof(authenticationserver_lstate_t));
     require(t != NULL, "peer allocation failed");
+    t->required_input_upstream =
+        kAuthenticationServerMaxMessagePayload + kAuthenticationServerRequestEnvelopeHeaderSize;
+    t->fnFinishU                      = authenticationserverTunnelUpstreamFinish;
     t->fnInitU                        = authenticationserverTunnelUpstreamInit;
     t->fnPayloadU                     = authenticationserverTunnelUpstreamPayload;
     t->onLineCleanup                  = authenticationserverReleaseLine;
-    t->fnPauseU                       = authenticationserverTunnelUpstreamPause;
-    t->fnResumeU                      = authenticationserverTunnelUpstreamResume;
+    t->onRetryDownstream              = authenticationserverResponseWritable;
+    t->onProtocolProgress             = authenticationserverProgress;
     authenticationserver_tstate_t *ts = tunnelGetState(t);
     authenticationserverInitializeAccountingClock(ts);
     authenticationserverInitializeExportLimit(ts);
@@ -43,11 +46,8 @@ void authTestPeerEnableCompression(tunnel_t *server)
 bool authTestPeerBulkAllowed(tunnel_t *server, line_t *line, const sbuf_t *message)
 {
     require(sbufGetLength(message) >= kAuthenticationServerRequestEnvelopeHeaderSize, "bulk token header");
-    buffer_stream_t stream = bufferstreamCreate(lineGetBufferPool(line), 0);
-    bufferstreamPush(&stream, sbufDuplicate(message));
-    const bool allowed = authenticationserverInputTokenValid(server, line, &stream);
-    bufferstreamDestroy(&stream);
-    return allowed;
+    return authenticationserverInputTokenValid(
+        server, line, sbufGetRawPtr(message) + kAuthenticationServerMessageHeaderSize);
 }
 bool authTestPeerOutputPending(tunnel_t *server, line_t *line)
 {
@@ -58,15 +58,8 @@ bool authTestPeerOutputPending(tunnel_t *server, line_t *line)
     authenticationserver_lstate_t *ls = lineGetState(line, server);
     /* Waiting only for the final charge release would also run unrelated
      * account reporting work before the caller's explicit worker turn. */
-    return wloopDeferPending(&ls->response_wake) &&
+    return tunnelWakePending(&ls->response_wake) &&
            (ls->active_response != NULL || bufferqueueGetEntryCount(&ls->response_queue) != 0);
-}
-void authTestPeerInputRetention(tunnel_t *server, line_t *line, size_t *bytes, size_t *charge, size_t *entries)
-{
-    authenticationserver_lstate_t *ls = lineGetState(line, server);
-    *bytes                            = bufferstreamGetLength(&ls->read_stream);
-    *charge                           = bufferstreamGetCharge(&ls->read_stream);
-    *entries                          = bufferstreamGetEntryCount(&ls->read_stream);
 }
 void authTestPeerEnableSync(tunnel_t *t)
 {

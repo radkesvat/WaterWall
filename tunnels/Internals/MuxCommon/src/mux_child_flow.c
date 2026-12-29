@@ -2,6 +2,7 @@
 
 #include "line.h"
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 
 void muxHoldAdd(mux_hold_list_t *list, mux_child_flow_t *child)
 {
@@ -51,33 +52,17 @@ void muxHoldRemove(mux_hold_list_t *list, mux_child_flow_t *child)
 bool muxChildSourcePaused(const mux_child_flow_t *child, bool child_open)
 {
     assert(child != NULL);
-    return child->peer_flow_paused || child->parent_write_paused || child->capacity_paused || child->wire_paused ||
-           ! child_open;
+    return child->peer_flow_paused || child->parent_write_paused || child->wire_paused || ! child_open;
 }
 
-void muxChildFlowSync(tunnel_t *t, line_t *child_l, mux_child_flow_t *flow, bool child_open, bool quiescing,
+void muxChildFlowSync(tunnel_t *t, line_t *child_l, mux_child_flow_t *flow, bool child_open,
                       mux_orientation_t orientation)
 {
     assert(t != NULL && child_l != NULL && flow != NULL && lineIsAlive(child_l));
     assert(orientation == kMuxChildrenTowardPrev || orientation == kMuxChildrenTowardNext);
-    if (quiescing)
-        return;
-    const bool paused = muxChildSourcePaused(flow, child_open);
-    if (flow->source_pause_notified == paused)
-        return;
-    flow->source_pause_notified = paused;
-    if (orientation == kMuxChildrenTowardPrev)
-    {
-        if (paused)
-            tunnelPrevDownstreamPause(t, child_l);
-        else
-            tunnelPrevDownstreamResume(t, child_l);
-    }
+    const bool upstream = orientation == kMuxChildrenTowardPrev;
+    if (muxChildSourcePaused(flow, child_open))
+        tunnelHoldPressure(t, child_l, upstream);
     else
-    {
-        if (paused)
-            tunnelNextUpstreamPause(t, child_l);
-        else
-            tunnelNextUpstreamResume(t, child_l);
-    }
+        tunnelReleaseInput(t, child_l, upstream);
 }

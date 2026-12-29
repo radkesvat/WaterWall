@@ -1,18 +1,9 @@
 #include "structure.h"
 
-#include "../../Internals/AuthenticationCommon/stream.h"
-
-void authenticationclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t authenticationclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    authenticationclient_lstate_t *ls = lineGetState(l, t);
-    const uint32_t                 max_message =
-        kAuthenticationClientMaxResponsePayload + kAuthenticationClientResponseEnvelopeHeaderSize;
-    if (sbufGetLength(buf) == 0)
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
-    bufferstreamPush(&ls->read_stream, buf);
-    if (authenticationclientProcessResponses(t, l, ls))
-        authenticationStreamCompactIncomplete(&ls->read_stream, max_message);
+    stream_input_t *stream = inputStream(input);
+    streamDiscardEmpty(stream);
+    authenticationclientProcessResponses(t, l, stream);
+    return kInputReady;
 }

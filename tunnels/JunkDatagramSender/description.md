@@ -9,7 +9,7 @@ Sync note: Any change to this file must also be applied to WaterWall/WaterWall-D
 
 `JunkDatagramSender` is a composable middle tunnel that injects generated junk datagram payloads before the first upstream payloads of a line. It is intended for camouflage and protocol-noise experiments around UDP-like paths, while still preserving Waterwall's normal line lifecycle and callback directions.
 
-The node forwards `Init` normally, then sends generated junk payloads when upstream payload callbacks arrive. The real upstream payload is forwarded after that junk batch has been sent. Regular payloads after the configured trigger count, downstream payloads, `Est`, `Pause` and `Resume` otherwise pass through unchanged.
+The node forwards `Init` normally, then sends generated junk payloads when upstream payload callbacks arrive. The real upstream payload is forwarded after that junk batch has been sent. Regular payloads after the configured trigger count, downstream payloads and `Est` otherwise pass through unchanged. Only worker packet lines forward `Pause` and `Resume`.
 
 When datagram generation is enabled, a normal line selects UDP from the
 destination offer before `Init` continues. A line without a UDP offer is
@@ -134,7 +134,7 @@ receiver. On a worker packet line, a same-direction `Finish` can interrupt
 the batch. The publication gate then stops generation and the node recycles
 its remaining application buffer.
 
-Delayed duplicates keep the triggering packet or datagram's original route.
+Delayed duplicates use the same line. Packet addresses travel in the packet itself.
 The scheduler owns each copy on every submission result. On a normal line,
 the dispatcher propagates `Finish` and runs registered cleanup. Cleanup
 clears the trigger count and stops sends in both directions, including on abort.
@@ -148,7 +148,7 @@ so delayed tasks check the publication flag before forwarding.
 
 Generated junk and its delayed duplicates remain ordinary buffers. Incoming application payloads pass through opaquely, preserving their private-pipe bodies and existing ordering relative to immediate junk. Closed publication discards input, including a retained private pipe.
 
-Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized expanded/merged chain. The capability flag does not bypass these checks. No performance improvement is promised without measurement.
+Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized chain, including all branches and private helpers. The capability flag does not bypass these checks. No performance improvement is promised without measurement.
 
 Packet configurations of this dual-layer node still do not enable splice.
 

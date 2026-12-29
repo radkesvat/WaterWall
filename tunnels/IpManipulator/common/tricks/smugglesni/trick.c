@@ -237,7 +237,6 @@ static void smugglesnitrickStartOrderedFakeBatch(tunnel_t *t, const ipmanipulato
         outputs[i] = (ipmanipulator_ordered_output_t) {
             .line   = batch->entries[i].line,
             .buf    = batch->entries[i].buf,
-            .route  = batch->entries[i].route,
             .send   = smugglesnitrickSendNormalNow,
             .due_ms = due_ms,
         };
@@ -470,10 +469,7 @@ static bool smugglesnitrickBuildFakeBatch(tunnel_t *t, line_t *l, ipmanipulator_
             goto fail;
         }
 
-        routing_context_t *route = memoryAllocate(sizeof(*route));
-        *route                   = routingcontextSnapshot(orig_entry->route);
-        batch->entries[i] =
-            (ipmanipulator_captured_packet_t) {.line = orig_entry->line, .buf = fake_buf, .route = route};
+        batch->entries[i] = ipmanipulatorKeepPacket(orig_entry->line, fake_buf);
         batch->count++;
     }
 
@@ -491,7 +487,6 @@ fail:
         if (batch->entries[i].buf != NULL)
         {
             smugglesnitrickCleanupDelayedBuffer(batch->entries[i].line, batch->entries[i].buf);
-            lineDiscardPayloadRoute(batch->entries[i].route);
             batch->entries[i] = (ipmanipulator_captured_packet_t) {0};
         }
     }

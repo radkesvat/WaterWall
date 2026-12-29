@@ -17,20 +17,15 @@ typedef struct node_layer_edge_s
     tunnel_t           *to;
     bool                from_participates;
     bool                to_participates;
+    bool                visited;
+    bool                opposite_to_seed;
     node_layer_domain_t domain;
 
 } node_layer_edge_t;
 
-typedef enum relation_kind_e
-{
-    kRelationSameAs   = 1,
-    kRelationOpposite = 2
-
-} relation_kind_t;
-
 typedef struct node_layer_relation_s
 {
-    relation_kind_t      kind;
+    tunnel_layer_relation_kind_t kind;
     node_layer_edge_t   *e_left;
     node_layer_edge_t   *e_right;
     const tunnel_t      *tunnel;
@@ -76,20 +71,13 @@ static node_layer_edge_t *findOrAddEdge(node_layer_edge_t *edges, int *edge_coun
         return existing;
     }
     node_layer_edge_t *e = &edges[(*edge_count)++];
-    e->from              = from;
-    e->to                = to;
-    e->from_participates = false;
-    e->to_participates   = false;
-    e->domain            = kLayerDomainAny;
+    *e                   = (node_layer_edge_t) {.from = from, .to = to, .domain = kLayerDomainAny};
     return e;
 }
 
-static void addRelation(node_layer_relation_t *relations, int *relation_count,
-                        relation_kind_t kind, node_layer_edge_t *e_left,
-                        node_layer_edge_t *e_right, const tunnel_t *tunnel,
-                        const tunnel_t *secondary_tunnel,
-                        tunnel_layer_side_t left_side,
-                        tunnel_layer_side_t right_side)
+static void addRelation(node_layer_relation_t *relations, int *relation_count, tunnel_layer_relation_kind_t kind,
+                        node_layer_edge_t *e_left, node_layer_edge_t *e_right, const tunnel_t *tunnel,
+                        const tunnel_t *secondary_tunnel, tunnel_layer_side_t left_side, tunnel_layer_side_t right_side)
 {
     for (int i = 0; i < *relation_count; i++)
     {
@@ -113,6 +101,113 @@ static void addRelation(node_layer_relation_t *relations, int *relation_count,
     r->secondary_tunnel      = secondary_tunnel;
     r->left_side             = left_side;
     r->right_side            = right_side;
+}
+
+static node_layer_edge_t *edgeForSide(node_layer_edge_t *edges, int count, const tunnel_t *t, tunnel_layer_side_t side)
+{
+    if (side == kTunnelLayerSidePrev)
+        return t->prev ? findEdge(edges, count, t->prev, t) : NULL;
+    return t->next ? findEdge(edges, count, t, t->next) : NULL;
+}
+
+static void reportRelationConflict(node_layer_solver_status_t *status, const node_layer_relation_t *rel,
+                                   node_layer_domain_t left, node_layer_domain_t right, bool cycle)
+{
+    if (status == NULL)
+        return;
+
+    status->code             = kNodeLayerSolverErrConflict;
+    status->primary_tunnel   = rel->tunnel;
+    status->secondary_tunnel = rel->secondary_tunnel;
+    const node_t *first      = rel->tunnel->node;
+    const node_t *second     = rel->secondary_tunnel ? rel->secondary_tunnel->node : first;
+    const char   *a          = first->name ? first->name : first->type;
+    const char   *b          = second->name ? second->name : second->type;
+    const char   *side_a     = rel->left_side == kTunnelLayerSidePrev ? "previous" : "next";
+    const char   *side_b     = rel->right_side == kTunnelLayerSidePrev ? "previous" : "next";
+    const char   *required   = rel->kind == kTunnelLayerRelationSame ? "same layer" : "opposite layers";
+    if (cycle)
+        snprintf(status->message,
+                 sizeof(status->message),
+                 "conflicting paths require both equal and opposite layers for %s.%s and %s.%s",
+                 a,
+                 side_a,
+                 b,
+                 side_b);
+    else if (rel->secondary_tunnel)
+        snprintf(status->message,
+                 sizeof(status->message),
+                 "registered layer relation between node (\"%s\") %s side and node (\"%s\") %s side requires %s, "
+                 "but resolved to incompatible domains (%s and %s)",
+                 a,
+                 side_a,
+                 b,
+                 side_b,
+                 required,
+                 nodeLayerDomainToString(left),
+                 nodeLayerDomainToString(right));
+    else
+        snprintf(status->message,
+                 sizeof(status->message),
+                 "node (\"%s\") (layer %s) requires %s on both sides, but sides resolved to incompatible domains (%s "
+                 "and %s)",
+                 a,
+                 nodeLayerGroupToString(first->layer_group),
+                 required,
+                 nodeLayerDomainToString(left),
+                 nodeLayerDomainToString(right));
+}
+
+// Within a connected set of relations, every edge must either match the
+// first edge or be its opposite. Track that fact even if both layers are
+// possible. Intersecting {L3,L4} alone cannot detect contradictory paths.
+static bool solveLayerGroup(node_layer_edge_t *seed, const node_layer_relation_t *relations, int count,
+                            node_layer_solver_status_t *status)
+{
+    node_layer_edge_t *group[kMaxChainLen * 2] = {seed};
+    int                size                    = 1;
+    seed->visited                              = true;
+    node_layer_domain_t allowed                = seed->domain;
+
+    for (int i = 0; i < size; ++i)
+    {
+        const node_layer_edge_t *edge = group[i];
+        for (int j = 0; j < count; ++j)
+        {
+            const node_layer_relation_t *rel = &relations[j];
+            if (edge != rel->e_left && edge != rel->e_right)
+                continue;
+            const bool         left     = edge == rel->e_left;
+            node_layer_edge_t *other    = left ? rel->e_right : rel->e_left;
+            const bool         opposite = edge->opposite_to_seed != (rel->kind == kTunnelLayerRelationOpposite);
+            if (other->visited)
+            {
+                if (other->opposite_to_seed != opposite)
+                {
+                    reportRelationConflict(status, rel, edge->domain, other->domain, true);
+                    return false;
+                }
+                continue;
+            }
+
+            // Express every requirement in the seed's orientation.
+            const node_layer_domain_t requirement = opposite ? nodeLayerDomainFlip(other->domain) : other->domain;
+            if ((allowed & requirement) == kLayerDomainEmpty)
+            {
+                const node_layer_domain_t here = edge->opposite_to_seed ? nodeLayerDomainFlip(allowed) : allowed;
+                reportRelationConflict(status, rel, left ? here : other->domain, left ? other->domain : here, false);
+                return false;
+            }
+            allowed &= requirement;
+            other->visited          = true;
+            other->opposite_to_seed = opposite;
+            group[size++]           = other;
+        }
+    }
+
+    for (int i = 0; i < size; ++i)
+        group[i]->domain = group[i]->opposite_to_seed ? nodeLayerDomainFlip(allowed) : allowed;
+    return true;
 }
 
 static bool validLayerBase(enum node_layer_group group)
@@ -629,32 +724,33 @@ bool nodeLayerSolveChain(tunnel_chain_t *chain, node_layer_solver_status_t *stat
 
     for (uint16_t i = 0; i < n; i++)
     {
-        tunnel_t *t = chain->tunnels.tuns[i];
-        if (t->prev != NULL && t->next != NULL)
-        {
-            node_layer_edge_t *e_prev = findEdge(edges, edge_count, t->prev, t);
-            node_layer_edge_t *e_next = findEdge(edges, edge_count, t, t->next);
-
-            if (e_prev != NULL && e_prev->to_participates && e_next != NULL && e_next->from_participates)
-            {
-                if ((t->node->layer_group_next_node & kNodeLayerSameAsPrev) != 0)
-                {
-                    addRelation(relations, &relation_count, kRelationSameAs, e_prev, e_next, t, NULL, kTunnelLayerSidePrev, kTunnelLayerSideNext);
-                }
-                if ((t->node->layer_group_next_node & kNodeLayerOppositePrev) != 0)
-                {
-                    addRelation(relations, &relation_count, kRelationOpposite, e_prev, e_next, t, NULL, kTunnelLayerSidePrev, kTunnelLayerSideNext);
-                }
-                if ((t->node->layer_group_prev_node & kNodeLayerSameAsNext) != 0)
-                {
-                    addRelation(relations, &relation_count, kRelationSameAs, e_prev, e_next, t, NULL, kTunnelLayerSidePrev, kTunnelLayerSideNext);
-                }
-                if ((t->node->layer_group_prev_node & kNodeLayerOppositeNext) != 0)
-                {
-                    addRelation(relations, &relation_count, kRelationOpposite, e_prev, e_next, t, NULL, kTunnelLayerSidePrev, kTunnelLayerSideNext);
-                }
-            }
-        }
+        const tunnel_t *t = chain->tunnels.tuns[i];
+        if (! t->prev || ! t->next)
+            continue;
+        node_layer_edge_t          *prev   = edgeForSide(edges, edge_count, t, kTunnelLayerSidePrev);
+        node_layer_edge_t          *next   = edgeForSide(edges, edge_count, t, kTunnelLayerSideNext);
+        const enum node_layer_group input  = t->node->layer_group_prev_node;
+        const enum node_layer_group output = t->node->layer_group_next_node;
+        if ((input & kNodeLayerSameAsNext) || (output & kNodeLayerSameAsPrev))
+            addRelation(relations,
+                        &relation_count,
+                        kTunnelLayerRelationSame,
+                        prev,
+                        next,
+                        t,
+                        NULL,
+                        kTunnelLayerSidePrev,
+                        kTunnelLayerSideNext);
+        if ((input & kNodeLayerOppositeNext) || (output & kNodeLayerOppositePrev))
+            addRelation(relations,
+                        &relation_count,
+                        kTunnelLayerRelationOpposite,
+                        prev,
+                        next,
+                        t,
+                        NULL,
+                        kTunnelLayerSidePrev,
+                        kTunnelLayerSideNext);
     }
 
     // Step 4b: Add registered layer relations
@@ -688,53 +784,8 @@ bool nodeLayerSolveChain(tunnel_chain_t *chain, node_layer_solver_status_t *stat
             return false;
         }
 
-        node_layer_edge_t *e_left = NULL;
-        if (reg->left_side == kTunnelLayerSidePrev)
-        {
-            if (reg->left_tunnel->prev != NULL)
-            {
-                e_left = findEdge(edges, edge_count, reg->left_tunnel->prev, reg->left_tunnel);
-                if (e_left != NULL && ! e_left->to_participates)
-                {
-                    e_left = NULL;
-                }
-            }
-        }
-        else
-        {
-            if (reg->left_tunnel->next != NULL)
-            {
-                e_left = findEdge(edges, edge_count, reg->left_tunnel, reg->left_tunnel->next);
-                if (e_left != NULL && ! e_left->from_participates)
-                {
-                    e_left = NULL;
-                }
-            }
-        }
-
-        node_layer_edge_t *e_right = NULL;
-        if (reg->right_side == kTunnelLayerSidePrev)
-        {
-            if (reg->right_tunnel->prev != NULL)
-            {
-                e_right = findEdge(edges, edge_count, reg->right_tunnel->prev, reg->right_tunnel);
-                if (e_right != NULL && ! e_right->to_participates)
-                {
-                    e_right = NULL;
-                }
-            }
-        }
-        else
-        {
-            if (reg->right_tunnel->next != NULL)
-            {
-                e_right = findEdge(edges, edge_count, reg->right_tunnel, reg->right_tunnel->next);
-                if (e_right != NULL && ! e_right->from_participates)
-                {
-                    e_right = NULL;
-                }
-            }
-        }
+        node_layer_edge_t *e_left  = edgeForSide(edges, edge_count, reg->left_tunnel, reg->left_side);
+        node_layer_edge_t *e_right = edgeForSide(edges, edge_count, reg->right_tunnel, reg->right_side);
 
         if (e_left == NULL && e_right == NULL)
         {
@@ -769,152 +820,30 @@ bool nodeLayerSolveChain(tunnel_chain_t *chain, node_layer_solver_status_t *stat
             return false;
         }
 
-        relation_kind_t rkind = (reg->kind == kTunnelLayerRelationSame) ? kRelationSameAs : kRelationOpposite;
-        addRelation(relations, &relation_count, rkind, e_left, e_right, reg->left_tunnel, reg->right_tunnel, reg->left_side, reg->right_side);
+        addRelation(relations,
+                    &relation_count,
+                    reg->kind,
+                    e_left,
+                    e_right,
+                    reg->left_tunnel,
+                    reg->right_tunnel,
+                    reg->left_side,
+                    reg->right_side);
     }
 
-    // Step 5: Propagate relations monotonically to fixed point
-    bool changed        = true;
-    int  iterations     = 0;
-    int  max_iterations = 2 * edge_count + 2;
-
-    while (changed)
-    {
-        changed = false;
-        iterations++;
-        if (iterations > max_iterations)
-        {
-            if (status != NULL)
-            {
-                status->code = kNodeLayerSolverErrConvergence;
-                snprintf(status->message, sizeof(status->message),
-                         "layer solver did not converge within %d iterations", max_iterations);
-            }
+    // Step 5: Resolve each connected set of layer restrictions once.
+    for (int i = 0; i < edge_count; ++i)
+        if (! edges[i].visited && ! solveLayerGroup(&edges[i], relations, relation_count, status))
             return false;
-        }
-
-        for (int r = 0; r < relation_count; r++)
-        {
-            node_layer_relation_t *rel     = &relations[r];
-            node_layer_edge_t     *e_left  = rel->e_left;
-            node_layer_edge_t     *e_right = rel->e_right;
-
-            if (rel->kind == kRelationSameAs)
-            {
-                node_layer_domain_t inter = e_left->domain & e_right->domain;
-                if (inter == kLayerDomainEmpty)
-                {
-                    if (status != NULL)
-                    {
-                        status->code             = kNodeLayerSolverErrConflict;
-                        status->primary_tunnel   = rel->tunnel;
-                        status->secondary_tunnel = rel->secondary_tunnel;
-                        if (rel->secondary_tunnel != NULL)
-                        {
-                            snprintf(status->message, sizeof(status->message),
-                                     "registered layer relation between node (\"%s\") %s side and node (\"%s\") %s side requires same layer, but resolved to incompatible domains (%s and %s)",
-                                     rel->tunnel->node != NULL ? rel->tunnel->node->name : "unnamed",
-                                     rel->left_side == kTunnelLayerSidePrev ? "previous" : "next",
-                                     rel->secondary_tunnel->node != NULL ? rel->secondary_tunnel->node->name : "unnamed",
-                                     rel->right_side == kTunnelLayerSidePrev ? "previous" : "next",
-                                     nodeLayerDomainToString(e_left->domain),
-                                     nodeLayerDomainToString(e_right->domain));
-                        }
-                        else
-                        {
-                            snprintf(status->message, sizeof(status->message),
-                                     "node (\"%s\") (layer %s) requires same layer on both sides, but sides resolved to incompatible domains (%s and %s)",
-                                     rel->tunnel->node->name,
-                                     nodeLayerGroupToString(rel->tunnel->node->layer_group),
-                                     nodeLayerDomainToString(e_left->domain),
-                                     nodeLayerDomainToString(e_right->domain));
-                        }
-                    }
-                    return false;
-                }
-                if (e_left->domain != inter)
-                {
-                    e_left->domain = inter;
-                    changed        = true;
-                }
-                if (e_right->domain != inter)
-                {
-                    e_right->domain = inter;
-                    changed         = true;
-                }
-            }
-            else if (rel->kind == kRelationOpposite)
-            {
-                node_layer_domain_t new_left  = e_left->domain & nodeLayerDomainFlip(e_right->domain);
-                node_layer_domain_t new_right = e_right->domain & nodeLayerDomainFlip(e_left->domain);
-
-                if (new_left == kLayerDomainEmpty || new_right == kLayerDomainEmpty)
-                {
-                    if (status != NULL)
-                    {
-                        status->code             = kNodeLayerSolverErrConflict;
-                        status->primary_tunnel   = rel->tunnel;
-                        status->secondary_tunnel = rel->secondary_tunnel;
-                        if (rel->secondary_tunnel != NULL)
-                        {
-                            snprintf(status->message, sizeof(status->message),
-                                     "registered layer relation between node (\"%s\") %s side and node (\"%s\") %s side requires opposite layers, but resolved to incompatible domains (%s and %s)",
-                                     rel->tunnel->node != NULL ? rel->tunnel->node->name : "unnamed",
-                                     rel->left_side == kTunnelLayerSidePrev ? "previous" : "next",
-                                     rel->secondary_tunnel->node != NULL ? rel->secondary_tunnel->node->name : "unnamed",
-                                     rel->right_side == kTunnelLayerSidePrev ? "previous" : "next",
-                                     nodeLayerDomainToString(e_left->domain),
-                                     nodeLayerDomainToString(e_right->domain));
-                        }
-                        else
-                        {
-                            snprintf(status->message, sizeof(status->message),
-                                     "node (\"%s\") (layer %s) requires opposite layers on both sides, but sides resolved to incompatible domains (%s and %s)",
-                                     rel->tunnel->node->name,
-                                     nodeLayerGroupToString(rel->tunnel->node->layer_group),
-                                     nodeLayerDomainToString(e_left->domain),
-                                     nodeLayerDomainToString(e_right->domain));
-                        }
-                    }
-                    return false;
-                }
-                if (e_left->domain != new_left)
-                {
-                    e_left->domain = new_left;
-                    changed        = true;
-                }
-                if (e_right->domain != new_right)
-                {
-                    e_right->domain = new_right;
-                    changed         = true;
-                }
-            }
-        }
-    }
 
     // Step 6: Cache resolved layers and classification into chain
     for (uint16_t i = 0; i < n; i++)
     {
-        tunnel_t *t = chain->tunnels.tuns[i];
-        if (t->prev != NULL)
-        {
-            node_layer_edge_t *e = findEdge(edges, edge_count, t->prev, t);
-            chain->resolved_prev_layer[i] = (e != NULL && e->to_participates) ? (uint8_t) e->domain : (uint8_t) kLayerDomainEmpty;
-        }
-        else
-        {
-            chain->resolved_prev_layer[i] = (uint8_t) kLayerDomainEmpty;
-        }
-
-        if (t->next != NULL)
-        {
-            node_layer_edge_t *e = findEdge(edges, edge_count, t, t->next);
-            chain->resolved_next_layer[i] = (e != NULL && e->from_participates) ? (uint8_t) e->domain : (uint8_t) kLayerDomainEmpty;
-        }
-        else
-        {
-            chain->resolved_next_layer[i] = (uint8_t) kLayerDomainEmpty;
-        }
+        const tunnel_t          *t    = chain->tunnels.tuns[i];
+        const node_layer_edge_t *prev = edgeForSide(edges, edge_count, t, kTunnelLayerSidePrev);
+        const node_layer_edge_t *next = edgeForSide(edges, edge_count, t, kTunnelLayerSideNext);
+        chain->resolved_prev_layer[i] = prev ? (uint8_t) prev->domain : kLayerDomainEmpty;
+        chain->resolved_next_layer[i] = next ? (uint8_t) next->domain : kLayerDomainEmpty;
     }
 
     // Determine contains_packet_node based on the 3 conditions:
@@ -951,7 +880,7 @@ bool nodeLayerSolveChain(tunnel_chain_t *chain, node_layer_solver_status_t *stat
     {
         for (int r = 0; r < relation_count; r++)
         {
-            if (relations[r].kind == kRelationOpposite)
+            if (relations[r].kind == kTunnelLayerRelationOpposite)
             {
                 is_packet_chain = true;
                 break;
@@ -969,16 +898,14 @@ static uint8_t resolvedSideLayer(const tunnel_t *t, tunnel_layer_side_t side)
 {
     const tunnel_chain_t *chain = t->chain;
     assert(chain != NULL && chain->layer_solution_ready);
-    for (uint16_t i = 0; i < chain->tunnels.len; ++i)
+    const uint16_t index = t->chain_index;
+    if (UNLIKELY(index >= chain->tunnels.len || chain->tunnels.tuns[index] != t))
     {
-        if (chain->tunnels.tuns[i] == t)
-        {
-            return side == kTunnelLayerSideNext ? tunnelchainGetResolvedNextLayer(chain, i)
-                                                : tunnelchainGetResolvedPrevLayer(chain, i);
-        }
+        LOGF("Layer solver: configured node '%s' is absent from its chain", configPolicyDiagnostic(t->node->name));
+        abortProgramNow(1);
     }
-    LOGF("Layer solver: configured node '%s' is absent from its chain", t->node->name);
-    abortProgramNow(1);
+    return side == kTunnelLayerSideNext ? tunnelchainGetResolvedNextLayer(chain, index)
+                                        : tunnelchainGetResolvedPrevLayer(chain, index);
 }
 
 static unsigned l4Kinds(enum node_layer_group group)
@@ -1011,9 +938,10 @@ static const char *l4KindsName(unsigned kinds)
     }
 }
 
-bool nodeLayerValidateL4Link(const tunnel_t *from, const tunnel_t *to, node_layer_solver_status_t *status)
+bool nodeLayerValidateL4Link(const tunnel_t *from, tunnel_layer_side_t side, const tunnel_t *to,
+                             node_layer_solver_status_t *status)
 {
-    const uint8_t domain = resolvedSideLayer(from, kTunnelLayerSideNext) & resolvedSideLayer(to, kTunnelLayerSidePrev);
+    const uint8_t domain = resolvedSideLayer(from, side) & resolvedSideLayer(to, kTunnelLayerSidePrev);
     if (domain != kLayerDomainL4)
     {
         return true;
@@ -1021,7 +949,7 @@ bool nodeLayerValidateL4Link(const tunnel_t *from, const tunnel_t *to, node_laye
 
     const node_t  *source     = from->node;
     const node_t  *target     = to->node;
-    const unsigned from_kinds = nodeLayerDeclaredL4Kinds(source, kTunnelLayerSideNext);
+    const unsigned from_kinds = nodeLayerDeclaredL4Kinds(source, side);
     const unsigned to_kinds   = nodeLayerDeclaredL4Kinds(target, kTunnelLayerSidePrev);
     if ((from_kinds & to_kinds) != 0)
     {
@@ -1034,8 +962,9 @@ bool nodeLayerValidateL4Link(const tunnel_t *from, const tunnel_t *to, node_laye
         status->secondary_tunnel = to;
         snprintf(status->message,
                  sizeof(status->message),
-                 "L4 payload conflict: %s.next supports %s, but %s.prev supports %s",
+                 "L4 payload conflict: %s.%s supports %s, but %s.prev supports %s",
                  configPolicyDiagnostic(source->name != NULL ? source->name : source->type),
+                 side == kTunnelLayerSideNext ? "next" : "prev",
                  l4KindsName(from_kinds),
                  configPolicyDiagnostic(target->name != NULL ? target->name : target->type),
                  l4KindsName(to_kinds));

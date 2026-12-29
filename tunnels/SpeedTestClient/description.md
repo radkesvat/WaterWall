@@ -261,17 +261,19 @@ reports are still processed. `valid_packets` and payload `validation_errors` sta
 zero when verification is disabled; JSON summaries include `verification_enabled`.
 
 Both nodes support splice on eligible TCP chains when `misc.splice=true`.
-The receiver caches the 48-byte header, returns immediately for incomplete frames,
-and discards unchecked DATA bodies from their private pipes through `/dev/null`
-on Linux without copying the body into userspace. Unavailable sink/splice support
-falls back to bounded ordinary reads. Control bodies and verified DATA bodies are
-materialized when needed. UDP retains per-datagram handling. Generated output is
-ordinary memory; enabling splice does not make payload generation zero-copy.
+Each TCP receiver reads a 48-byte header from WaterWall input. It consumes
+`DATA` as bytes arrive, even for a 16 MiB frame. With verification enabled
+it checks the pattern at the current byte offset in pieces of at most
+64 KiB. Otherwise it can discard available bytes from a private pipe
+through `/dev/null` on Linux, with bounded ordinary reads as a fallback.
 
-Each line bounds retained incomplete-frame storage to `2 * (16 MiB + 48)` charged
-bytes, compacting before refusing excess storage. This bound applies only to the queue.
+A measured frame contributes bytes, one packet, a jitter update when
+applicable and at most one verification result on completion. Closing
+mid-frame fails the stream and earns no completion. WaterWall retains
+partial headers and controls in the shared line budget. UDP processes
+whole datagrams. Senders generate output in ordinary memory.
 
-Each send task respects `Pause`. Per stream it sends up to 1 MiB of one
+Each send task checks current output pressure. Per stream it sends up to 1 MiB of one
 TCP `DATA` body or up to 32 complete UDP `DATA` frames. A larger TCP frame
 keeps one header and the configured `payload-size` across tasks. If a
 failure prevents the sender from completing that body, it aborts the
@@ -303,7 +305,7 @@ On start, `SpeedTestClient` schedules one startup task per requested stream. Eac
 - arms a watchdog for the configured timeout
 
 The client registers each normal line before `Init`. A stream that survives
-startup gets its watchdog even if a `Pause` delays `HELLO`. Cleanup detaches
+startup gets its watchdog even if output pressure delays `HELLO`. Cleanup detaches
 the line and records its result once. An `Abort` during the exchange counts
 as a failed stream. Worker shutdown releases any remaining streams without
 adding results.

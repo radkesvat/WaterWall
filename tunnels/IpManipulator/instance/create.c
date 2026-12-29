@@ -204,7 +204,6 @@ static bool createInternalTlsClient(tunnel_t *t, node_t *owner, const char *sni,
                              nodeTlsClientGet(),
                              owner,
                              name_suffix,
-                             kNodeChildLinkNone,
                              state->internal_tls_client_settings))
     {
         LOGF("IpManipulator: failed to configure internal TlsClient child node");
@@ -320,8 +319,7 @@ tunnel_t *ipmanipulatorCreate(node_t *node)
     t->fnFinishD        = &ipmanipulatorFinishDown;
     t->fnPayloadU       = &ipmanipulatorUpstreamPayload;
     t->fnPayloadD       = &ipmanipulatorDownstreamPayload;
-    t->onChain          = &ipmanipulatorOnChain;
-    t->onPrepare        = &ipmanipulatorOnPrepair;
+    t->onPrepare        = &ipmanipulatorOnPrepare;
     t->onStart          = &ipmanipulatorOnStart;
     t->onQuiesceRequest = &ipmanipulatorOnQuiesceRequest;
     t->onWorkerQuiesce  = &ipmanipulatorOnWorkerQuiesce;
@@ -990,6 +988,9 @@ tunnel_t *ipmanipulatorCreate(node_t *node)
         tunnelDestroy(t);
         return NULL;
     }
+
+    if (state->trick_real_sni_upstream_node != NULL || state->trick_real_fin_upstream_node != NULL)
+        t->onDescribe = ipmanipulatorDescribe;
 
     if (! createConfiguredTlsClient(t, node))
     {

@@ -1,6 +1,5 @@
 add_library(SpeedLimit STATIC
                     instance/create.c
-                    instance/api.c
                     instance/node.c
                     common/helpers.c
                     common/line_state.c

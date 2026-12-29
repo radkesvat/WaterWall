@@ -1,11 +1,7 @@
 #include "structure.h"
 
-#include "tunnel_frame_reader.h"
-
-void keepaliveclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t keepaliveclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    keepaliveclient_lstate_t *ls = lineGetState(l, t);
-    if (! tunnelBeginFrameInput(t, l, &ls->input, buf, "KeepAliveClient"))
-        return;
-    keepaliveclientConsumeDownstreamFrames(t, l);
+    keepaliveclientConsumeDownstreamFrames(t, l, input);
+    return kInputReady;
 }

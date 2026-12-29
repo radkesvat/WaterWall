@@ -24,9 +24,11 @@ int tunnelsAbortTlsServerDrainingInitCase(void)
     line_t *l = tunnelsAbortPacketLine(t, NULL);
     if (l == NULL)
         return kAbortCaseAllocationFailed;
-    tlsserver_lstate_t *ls      = lineGetState(l, t);
-    ls->fallback_mode           = true;
-    ls->fallback.closing        = true;
+    tlsserver_tstate_t *ts = tunnelGetState(t);
+    tlsserver_lstate_t *ls = lineGetState(l, t);
+    ls->fallback_mode      = true;
+    ls->fallback.config    = &ts->fallback_replay_config;
+    ls->upstream_finished  = true;
     tunnelDownstreamInit(t, l);
 
     return 0;

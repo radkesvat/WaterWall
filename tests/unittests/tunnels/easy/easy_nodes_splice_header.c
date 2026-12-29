@@ -332,8 +332,9 @@ static void nestedHeaderInput(tunnel_t *t, line_t *l)
                 "header processing ran inside the original Init");
 }
 
-static void nestedHeaderReceive(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t nestedHeaderReceive(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t         *buf       = inputTake(incoming);
     easy_fixture_t *f         = protocol_fixture;
     const bool      secondary = l == second_line;
     const unsigned  index     = secondary ? second_writes++ : f->upstream++;
@@ -360,6 +361,7 @@ static void nestedHeaderReceive(tunnel_t *t, line_t *l, sbuf_t *buf)
         else
             tunnelNextUpstreamInit(f->prev, second_line);
     }
+    return kInputReady;
 }
 
 static void testNestedHeader(bool splice)

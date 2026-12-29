@@ -31,19 +31,20 @@ static bool tlsclientRawRecordIsComplete(const sbuf_t *record)
     return tlsclientRecordHeader(sbufGetRawPtr(record), &record_len) && record_len == sbufGetLength(record);
 }
 
-bool tlsclientTakeoverTryReadRecord(tlsclient_lstate_t *ls, sbuf_t **record, bool *invalid)
+bool tlsclientTakeoverTryReadRecord(stream_input_t *stream, sbuf_t **record, bool *invalid)
 {
-    assert(ls != NULL && record != NULL && invalid != NULL);
+    assert(stream != NULL && record != NULL && invalid != NULL);
     *record  = NULL;
     *invalid = false;
 
-    if (bufferstreamGetLength(&ls->takeover_stream) < kTlsClientRecordHeaderSize)
+    if (streamAvailable(stream) < kTlsClientRecordHeaderSize)
     {
         return false;
     }
 
-    uint8_t header[kTlsClientRecordHeaderSize];
-    bufferstreamCopyBytesAt(&ls->takeover_stream, 0, header, sizeof(header));
+    const uint8_t *header = streamPeek(stream, kTlsClientRecordHeaderSize);
+    if (! header)
+        return false;
 
     size_t record_len = 0;
     if (! tlsclientRecordHeader(header, &record_len))
@@ -52,13 +53,13 @@ bool tlsclientTakeoverTryReadRecord(tlsclient_lstate_t *ls, sbuf_t **record, boo
         return false;
     }
 
-    if (bufferstreamGetLength(&ls->takeover_stream) < record_len)
+    if (streamAvailable(stream) < record_len)
     {
         return false;
     }
 
-    *record = bufferstreamReadExact(&ls->takeover_stream, record_len);
-    return true;
+    *record = streamTakeBytes(stream, record_len);
+    return *record != NULL;
 }
 
 /*
@@ -107,6 +108,7 @@ bool tlsclientTunnelEnableHandshakeTakeover(tunnel_t *t, tunnel_t *owner, tlscli
     ts->handshake_owner            = owner;
     ts->handshake_ready            = handshake_ready;
     ts->handshake_takeover_enabled = true;
+    t->required_input_downstream   = kTlsClientRecordHeaderSize + kTlsClientMaxRecordBody;
     return true;
 }
 
@@ -160,6 +162,23 @@ bool tlsclientTunnelGetHandshakeBinding(tunnel_t *t, line_t *l, tlsclient_handsh
     return true;
 }
 
+/* Only the handshake-ready callback can have an unread tail. It runs
+ * inside this TLS slot, before a later wire arrival can enter. */
+static bool takeHandshakeTail(tunnel_t *t, line_t *l, sbuf_t **pending_raw)
+{
+    const size_t bytes = tunnelInputBytes(t, l, false);
+    if (! bytes)
+        return true;
+    stream_input_t *stream = inputStream(tunnelInput(t, l, false));
+    if (! pending_raw)
+    {
+        streamConsume(stream, bytes);
+        return true;
+    }
+    *pending_raw = streamTakeBytes(stream, bytes);
+    return *pending_raw != NULL;
+}
+
 bool tlsclientTunnelDeinitAfterHandshake(tunnel_t *t, line_t *l, sbuf_t **pending_raw)
 {
     tlsclient_tstate_t *ts = tunnelGetState(t);
@@ -188,10 +207,8 @@ bool tlsclientTunnelDeinitAfterHandshake(tunnel_t *t, line_t *l, sbuf_t **pendin
         return false;
     }
 
-    if (! bufferstreamIsEmpty(&ls->takeover_stream) && pending_raw != NULL)
-    {
-        *pending_raw = bufferstreamFullRead(&ls->takeover_stream);
-    }
+    if (! takeHandshakeTail(t, l, pending_raw))
+        return false;
     tlsclientLinestateRelease(ls);
     ls->takeover_phase = kTlsClientTakeoverPassthrough;
 
@@ -216,11 +233,7 @@ bool tlsclientTunnelBeginTakeoverDrain(tunnel_t *t, line_t *l, sbuf_t **pending_
 
     /* Mark the raw-output phase before returning bytes to a re-entrant owner. */
     ls->takeover_phase = kTlsClientTakeoverDrain;
-    if (! bufferstreamIsEmpty(&ls->takeover_stream))
-    {
-        *pending_raw = bufferstreamFullRead(&ls->takeover_stream);
-    }
-    return true;
+    return takeHandshakeTail(t, l, pending_raw);
 }
 
 void tlsclientTunnelRejectTakeover(tunnel_t *t, line_t *l)
@@ -308,7 +321,7 @@ bool tlsclientTunnelCompleteTakeover(tunnel_t *t, line_t *l)
     tlsclient_lstate_t *ls = lineGetState(l, t);
     if (! ts->handshake_takeover_enabled || ! ls->handshake_completed || ls->resources_released ||
         ls->post_handshake_consume_in_progress || ls->takeover_phase != kTlsClientTakeoverDrain ||
-        ! bufferstreamIsEmpty(&ls->takeover_stream) || ls->ssl == NULL || SSL_version(ls->ssl) != TLS1_3_VERSION ||
+        tunnelInputHasItem(t, l, false) || ls->ssl == NULL || SSL_version(ls->ssl) != TLS1_3_VERSION ||
         ! tlsclientSslReadBoundaryIsClean(ls) || BIO_ctrl_pending(ls->wbio) != 0 ||
         ! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output))
     {

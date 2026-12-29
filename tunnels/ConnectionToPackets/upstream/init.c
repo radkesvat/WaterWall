@@ -24,7 +24,7 @@ void ctpTunnelUpstreamInit(tunnel_t *t, line_t *l)
     ctp_tstate_t                 *ts       = tunnelGetState(t);
     ctp_lstate_t                 *ls       = lineGetState(l, t);
     address_context_t            *dest_ctx = lineGetDestinationAddressContext(l);
-    ctp_domain_resolver_lstate_t *rls      = domainresolverTunnelGetUserLineState(ts->domain_resolver_tunnel, l);
+    ctp_domain_resolver_lstate_t *rls      = domainresolverTunnelGetUserLineState(ts->domain_resolver.instance, l);
 
     if (UNLIKELY(rls == NULL))
     {
@@ -34,6 +34,8 @@ void ctpTunnelUpstreamInit(tunnel_t *t, line_t *l)
     }
 
     const ctp_line_kind_t kind = rls->protocol == IP_PROTO_UDP ? kCtpLineKindUdp : kCtpLineKindTcp;
+    lineResolveInputTransport(
+        t, l, kind == kCtpLineKindTcp ? kAddressContextTransportTcp : kAddressContextTransportUdp);
 
     // Line state exists before any resolver, lwIP or scheduling work can observe it.
     ctpLinestateInitialize(ls, t, l, kind);

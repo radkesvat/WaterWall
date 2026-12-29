@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-bool tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool independent)
+bool tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
     assert(ls->ssl != NULL && ! ls->resources_released);
     tlsserver_tstate_t *ts   = tunnelGetState(t);
@@ -34,8 +34,6 @@ bool tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, boo
         }
 
         tunnelPrevDownstreamPayload(t, l, ssl_buf);
-        if (independent && (! lineCanStartWork(l, t) || ls->resources_released || SSL_get_wbio(ls->ssl) != wbio))
-            return false;
     }
 
     if (! shape_output)
@@ -58,7 +56,7 @@ bool tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, boo
     ls->shaping_state.maximum_queued_ciphertext_bytes =
         max(ls->shaping_state.maximum_queued_ciphertext_bytes, tlsrecordshapingOutputQueueBytes(&ls->shaping_output));
     /* Only a terminal handoff may bypass the ordinary release deadlines. */
-    if (! tlsserverDrainShapedOutput(t, l, ls, ls->upstream_finished, independent))
+    if (! tlsserverDrainShapedOutput(t, l, ls, ls->upstream_finished))
         return false;
-    return tlsserverScheduleShapedOutput(t, l, ls, independent);
+    return tlsserverScheduleShapedOutput(t, l, ls);
 }

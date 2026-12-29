@@ -58,7 +58,10 @@ void tunnelLogTransportRefusal(tunnel_t *t, const address_context_t *destination
 /* One line per second and worker. A flood ends many connections. */
 static bool dropIsReported(const line_t *line, log_rate_limiter_report_t *report)
 {
-    *report = logRateLimiterRecordImmediate(&dispatchWorker(line)->dispatch.drops, 1000);
+    worker_t *worker = dispatchWorker(line);
+    if (line->aborting || ! lineIsAlive(line) || ! dispatchAdmitsNormal(worker))
+        return false;
+    *report = logRateLimiterRecordImmediate(&worker->dispatch.drops, 1000);
     return report->should_log;
 }
 
@@ -68,38 +71,48 @@ static const char *nodeName(const tunnel_t *t)
     return configPolicyDiagnostic(node != NULL && node->name != NULL ? node->name : "<internal>");
 }
 
-void dispatchLogRefusedInput(const line_t *line, const tunnel_t *at, bool upstream, size_t charge, const char *reason)
+/* No tunnel sees why WW ends its line, so WW reports it. Without a reason,
+ * the charge tells whether a limit or the owner of the budget refused it. */
+void dispatchRefuseInput(line_t *line, const tunnel_t *at, bool upstream, size_t charge, const char *reason)
 {
     log_rate_limiter_report_t report;
-    if (! dropIsReported(line, &report))
-        return;
-    const line_direction_t *dir    = &line->directions[upstream];
-    const size_t            shared = bufferbudgetGetLimits(dir->budget).charge;
-    LOGW("Dispatch: dropping a connection: %s (node=%s, direction=%s, incoming_charge_bytes=%zu, "
-         "queued_charge_bytes=%zu, line_limit_bytes=%zu, budget_used_bytes=%zu, budget_limit_bytes=%zu, dropped=%llu, "
-         "total_dropped=%llu, worker=%u)",
-         reason,
-         nodeName(at),
-         upstream ? "upstream" : "downstream",
-         charge,
-         dir->queued.charge,
-         min(dir->ceiling, shared),
-         bufferbudgetGetUsage(dir->budget).charge,
-         shared,
-         (unsigned long long) report.events,
-         (unsigned long long) report.total,
-         (unsigned) lineGetWID(line));
+    if (dropIsReported(line, &report))
+    {
+        const line_direction_t *dir    = &line->directions[upstream];
+        const size_t            held   = dir->data.charge;
+        const size_t            used   = bufferbudgetGetUsage(dir->budget).charge;
+        const size_t            shared = bufferbudgetGetLimits(dir->budget).charge;
+        const size_t            limit  = min(dir->ceiling, shared);
+        if (! reason)
+            reason = charge <= limit - held && charge <= shared - used ? kOwnerRefusal : kLimitRefusal;
+        LOGW("Dispatch: dropping a connection: %s (node=%s, direction=%s, new_bytes=%zu, held_bytes=%zu, "
+             "line_limit_bytes=%zu, budget_used_bytes=%zu, budget_limit_bytes=%zu, waiting_events=%u, dropped=%llu, "
+             "total_dropped=%llu, worker=%u)",
+             reason,
+             nodeName(at),
+             upstream ? "upstream" : "downstream",
+             charge,
+             held,
+             limit,
+             used,
+             shared,
+             (unsigned) line->backlog_count,
+             (unsigned long long) report.events,
+             (unsigned long long) report.total,
+             (unsigned) lineGetWID(line));
+    }
+    dispatchAbort(line);
 }
 
-void dispatchLogCloseTimeout(const line_t *line)
+void dispatchExpireClose(line_t *line)
 {
     log_rate_limiter_report_t report;
-    if (! dropIsReported(line, &report))
-        return;
-    LOGW("Dispatch: dropping a connection: line-close-timeout-ms passed before it could finish (created_by=%s, "
-         "dropped=%llu, total_dropped=%llu, worker=%u)",
-         nodeName(line->creator),
-         (unsigned long long) report.events,
-         (unsigned long long) report.total,
-         (unsigned) lineGetWID(line));
+    if (dropIsReported(line, &report))
+        LOGW("Dispatch: dropping a connection: line-close-timeout-ms passed before it could finish (created_by=%s, "
+             "dropped=%llu, total_dropped=%llu, worker=%u)",
+             nodeName(line->creator),
+             (unsigned long long) report.events,
+             (unsigned long long) report.total,
+             (unsigned) lineGetWID(line));
+    dispatchAbort(line);
 }

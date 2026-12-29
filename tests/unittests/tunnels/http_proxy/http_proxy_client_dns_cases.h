@@ -57,10 +57,7 @@ static void dnsComplete(int status, const dns_resolved_addr_t *answers, size_t c
     require(dns_callback != NULL, "pending DNS");
     LineDnsResolveFn callback = dns_callback;
     dns_callback              = NULL;
-    /* Mirror the framework gate: completion on a dead line only releases its
-     * reference. Shared line DNS cancellation tests cover the actual service. */
-    if (lineCanStartWork(line, dns_tunnel))
-        callback(dns_tunnel, line, dns_userdata, status, "fixture", answers, count);
+    lineDeliverDnsResult(line, dns_tunnel, callback, dns_userdata, status, answers, count);
     lineUnref(line);
     settleClient();
 }
@@ -104,7 +101,7 @@ static void        dnsOpen(unsigned strategy, bool dynamic_address, bool dynamic
 }
 static void dnsStart(void)
 {
-    require(entry == tunnelGetBranchEntry(prev, proxy), "exported entry");
+    require(entry == prev->next && (entry == proxy || entry->next == proxy), "exported entry");
     tunnelUpstreamInit(entry, line);
 }
 static void dnsStartWithUpload(void *userdata)
@@ -118,10 +115,12 @@ static void numericWire(const char *authority)
     stringNPrintf(expected, sizeof(expected), "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", authority, authority);
     require(next_inits == 1 && writes == 1 && ! stringCompare(sent, expected), "numeric CONNECT and Host snapshot");
 }
-static void uploadsDrained(void *userdata)
+static unsigned drained;
+static void     uploadsDrained(tunnel_t *owner, line_t *l)
 {
+    require(tunnelNotified(owner, l, true, kNotifyDelivery), "unexpected upload notification");
     require(! tunnelReceiverPayloadPending(entry, line, true), "resolver release bypassed a blocked upload");
-    ++*(unsigned *) userdata;
+    ++drained;
 }
 static void dnsTests(void)
 {
@@ -206,7 +205,7 @@ static void dnsTests(void)
                                                                          : AF_UNSPEC),
                         "origin DNS did not query the selected family");
                 require(lookups == 1 && ! stringCompare(lookup_name, "origin.test") && ! next_inits && ! writes &&
-                            ! ((hpc_tstate_t *) tunnelGetState(proxy))->workers[0].timers,
+                            ! lineTunnelIsAttached(line, proxy) && ! twfComponentTimers(getWorkerLoop(0)),
                         "DNS must precede core Init, timer and transport");
                 getWorkerLoop(0)->cur_hrtime += UINT64_C(1000000);
                 dnsComplete(ARES_SUCCESS, both + (set == 2), set ? 1 : 2);
@@ -225,7 +224,8 @@ static void dnsTests(void)
                                   mixed & 2 ? 8443 : 443);
                     numericWire(expected);
                     hpc_lstate_t *ls = lineGetState(line, proxy);
-                    require(ls->timer && ls->progress_at == hpcNow(line), "DNS consumed idle deadline");
+                    require(tunnelWakePending(&ls->timer) && ls->progress_at == hpcNow(line),
+                            "DNS consumed idle deadline");
                 }
                 closeLine();
             }
@@ -294,9 +294,11 @@ static void dnsTests(void)
                 sourceClose();
             if (failure == 6)
                 tunnelFailLine(prev, line);
-            if (failure == 4)
-                httpproxyclientTunnelOnWorkerQuiesce(proxy, 0, NULL);
-            dnsComplete(failure == 1 ? ARES_ENOTFOUND : ARES_SUCCESS, both, failure >= 3 ? 2 : 0);
+            dnsComplete(failure == 1   ? ARES_ENOTFOUND
+                        : failure == 4 ? ARES_ETIMEOUT
+                                       : ARES_SUCCESS,
+                        both,
+                        failure >= 3 ? 2 : 0);
         }
         if (failure == 3)
         {
@@ -304,7 +306,7 @@ static void dnsTests(void)
                     "source close discarded a retained upload or bypassed CONNECT");
             sendText(true, "HTTP/1.1 200 OK\r\n\r\nbanner");
             require(! lineIsAlive(line) && writes == 2 && strstr(sent, "\r\n\r\nretained") && finishes == 1 &&
-                        ! previous_finishes && ! received_length && ! resumes[0],
+                        ! previous_finishes && ! received_length,
                     "DNS did not finish its accepted upload after source close");
         }
         else
@@ -315,36 +317,52 @@ static void dnsTests(void)
         }
         closeLine();
     }
-    for (unsigned rep = 0; rep < 3; ++rep)
-    {
-        representation = rep;
-        dnsOpen(2, false, false, "origin.test");
-        sbuf_t   *b        = input("older", 5);
-        uintptr_t identity = (uintptr_t) b;
-        inject_pause_input = inject_resume_input = true;
-        wloopInvokeNormalCallback(getWorkerLoop(0), dnsStartWithUpload, b);
-        tunnel_feedback_wait_t wait    = {0};
-        unsigned               drained = 0;
-        require(tunnelDecide(entry, line, true, kTunnelDecisionInputDrained, false, &wait, uploadsDrained, &drained),
-                "older resolver drain could not register");
-        source_in_est = init_est = init_pause = true;
-        dnsComplete(ARES_SUCCESS, both, 2);
-        require(source_paused && writes == 1 && established == 2, "startup pressure/Est");
-        tunnelDownstreamResume(proxy, line);
-        require(! drained && source_paused && writes == 1,
-                "transport Resume released the pending CONNECT protocol hold");
-        sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
-        require(drained == 1 && strstr(sent, "\r\n\r\nolderpauseearlyearlyresume") && ! source_paused &&
-                    ! tunnelPayloadPending(line, true) && tunnelIsTransparentForLine(entry, line) &&
-                    (! rep || second_up == identity),
-                "stacked startup blocks lost FIFO, wrapper identity or source release");
-        closeLine();
-    }
+    for (unsigned transport_first = 0; transport_first < 2; ++transport_first)
+        for (unsigned rep = 0; rep < 3; ++rep)
+        {
+            representation = rep;
+            dnsOpen(2, false, false, "origin.test");
+            sbuf_t   *b        = input("older", 5);
+            uintptr_t identity = (uintptr_t) b;
+            wloopInvokeNormalCallback(getWorkerLoop(0), dnsStartWithUpload, b);
+            require(sourcePaused(), "DNS did not publish its hold");
+            sendText(false, "pause");
+            drained                  = 0;
+            prev->onProtocolProgress = uploadsDrained;
+            require(tunnelNotifyDelivery(prev, line, true, false), "older upload drain could not register");
+            source_in_est = init_est = init_pause = true;
+            dnsComplete(ARES_SUCCESS, both, 2);
+            require(sourcePaused() && writes == 1 && established == 2, "startup pressure/Est");
+            // Both Est callbacks inject uploads while the resolver is
+            // waiting on CONNECT and the transport.
+            if (transport_first)
+            {
+                tunnelReleaseUpstreamInput(next, line);
+                require(! drained && sourcePaused() && writes == 1 && tunnelReceiverPayloadPending(entry, line, true),
+                        "transport Resume released the pending CONNECT protocol hold");
+                sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
+            }
+            else
+            {
+                sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
+                require(! drained && sourcePaused() && writes == 1 && tunnelReceiverPayloadPending(entry, line, true),
+                        "CONNECT acceptance released the pending transport hold");
+                tunnelReleaseUpstreamInput(next, line);
+            }
+            require(! sourcePaused(), "stacked startup left source paused");
+            sendText(false, "resume");
+            require(! tunnelNotifyPending(prev, line, true, kNotifyDelivery) && drained == 1 && writes == 6 &&
+                        strstr(sent, "\r\n\r\nolderpauseearlyearlyresume") && ! sourcePaused() &&
+                        ! tunnelPayloadPending(line, true) && tunnelIsTransparentForLine(entry, line) &&
+                        (! rep || second_up == identity),
+                    "stacked startup blocks lost FIFO, wrapper identity or source release");
+            closeLine();
+        }
     representation = 0;
     dnsOpen(2, false, false, "origin.test");
     dnsStart();
     buffer_pool_t *pool = lineGetBufferPool(line);
-    sbuf_t        *big  = bufferpoolGetBestFit(pool, kLineQueueLimit, bufferpoolGetLargeBufferPadding(pool));
+    sbuf_t        *big  = bufferpoolGetBestFit(pool, kLinePayloadLimit, bufferpoolGetLargeBufferPadding(pool));
     sbufSetLength(big, 1);
     tunnelUpstreamPayload(entry, line, big);
     require(! lineIsAlive(line) && ! next_inits, "resolver overflow");
@@ -357,10 +375,31 @@ static void dnsTests(void)
         init_pause   = event == 2;
         close_signal = event;
         dnsStart();
+        if (event == 2 && sourcePaused())
+            sourceClose();
         dnsComplete(ARES_SUCCESS, both, 2);
         require(! lineIsAlive(line) && finishes == (event == 1) && writes == (event == 1),
                 "source close during DNS Pause or transport Est reached the wrong initialized side");
         closeLine();
     }
     puts("http_proxy_client_dns: passed");
+}
+
+static void dnsShutdown(void)
+{
+    testCaseSet("worker quiescence before origin DNS completion");
+    dnsOpen(2, false, false, "origin.test");
+    dnsStart();
+    sendText(false, "retained");
+    wloop_t *loop = getWorkerLoop(0);
+    wloopBeginQuiesce(loop);
+    tunnelDispatchQuiesce(getCurrentWorker());
+    const dns_resolved_addr_t origin = answer("192.0.2.20");
+    dnsComplete(ARES_SUCCESS, &origin, 1);
+    require(! lineTunnelIsAttached(line, proxy) && ! next_inits && ! writes && ! twfComponentTimers(loop),
+            "late DNS completion started proxy negotiation");
+    wloopQuiesceNormalWork(loop);
+    tunnelDispatchDrain(getCurrentWorker());
+    require(! lineIsAlive(line) && line->aborting, "worker drain left a resolver with held input");
+    closeLine();
 }

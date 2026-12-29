@@ -30,8 +30,6 @@ add_library(PacketsToConnection STATIC
                     downstream/est.c
                     downstream/fin.c
                     downstream/payload.c
-                    downstream/pause.c
-                    downstream/resume.c
 )
 
 target_include_directories(PacketsToConnection PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

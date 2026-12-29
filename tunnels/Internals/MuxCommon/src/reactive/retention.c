@@ -3,15 +3,14 @@
 #include "loggers/network_logger.h"
 #include "tunnel_dispatch.h"
 
-/* This record belongs to a direction, independently of the Mux slot or
- * its CID. Forwarding to a later hop can grow the charge after both the
- * Mux endpoint and its parent have retired. */
+/* WW reports Payload charges only. A control can change pressure without
+ * changing this charge. The binding outlives its CID and Mux slot so a
+ * later forward can still grow the charge after the parent has retired. */
 struct mux_receive_binding_s
 {
     mux_receive_binding_t   *prev, *next;
     mux_receive_group_t     *group;
     tunnel_budget_observer_t observer;
-    tunnel_feedback_wait_t   wire;
     mux_line_t              *child; // Only while the CID is live.
     line_t                  *line;
     void (*release_slot)(tunnel_t *);
@@ -24,6 +23,17 @@ struct mux_receive_binding_s
     bool               notify;
     bool               refused;
 };
+
+size_t muxReactiveClosingCount(const mux_receive_group_t *group)
+{
+    // Close can retire the CID while WW still owes delivery or Finish.
+    // A writer draining its final input keeps the CID until cleanup.
+    size_t count = 0;
+    for (const mux_receive_binding_t *binding = group->head; binding; binding = binding->next)
+        if (! binding->child || tunnelFinishIsDeferred(group->owner, binding->line))
+            ++count;
+    return count;
+}
 
 void muxReactiveWorkerCheck(const mux_reactive_worker_t *worker)
 {
@@ -55,14 +65,16 @@ static bool updateBinding(void *userdata, size_t charge, bool parked)
               muxQueueChargeWouldReachLimit(used, charge, limits->detached_buffer_limit)) ||
              charge > SIZE_MAX - used))
         {
-            binding->refused = true;
+            // WW can probe additional space for an optional replacement.
+            // On refusal the old storage and any blocked quota remain live.
+            // A refused parking transition still needs cancellation to
+            // release storage without trying to acquire the quota again.
+            if (charge == old)
+                binding->refused = true;
             return false;
         }
         if (charge > old && ! muxMemoryAcquire(group->memory, charge - old))
-        {
-            binding->refused = true;
             return false;
-        }
         if (charge < old)
             muxMemoryRelease(group->memory, old - charge);
         binding->blocked       = parked;
@@ -77,7 +89,7 @@ static void releaseBinding(void *userdata)
 {
     mux_receive_binding_t *binding = userdata;
     mux_receive_group_t   *group   = binding->group;
-    assert(! binding->child && ! binding->charge && ! binding->blocked && ! tunnelFeedbackPending(&binding->wire));
+    assert(! binding->child && ! binding->charge && ! binding->blocked);
     if (binding->prev)
         binding->prev->next = binding->next;
     else
@@ -104,10 +116,9 @@ static void releaseBinding(void *userdata)
     memoryFree(binding);
 }
 
-static void decideWirePressure(void *userdata)
+void muxReactiveWireProgress(mux_line_t *child)
 {
-    mux_receive_binding_t *binding  = userdata;
-    mux_line_t            *child    = binding->child;
+    mux_receive_binding_t *binding  = child->binding;
     mux_line_t            *parent   = child->parent;
     tunnel_t              *t        = child->t;
     const bool             upstream = binding->upstream;
@@ -118,14 +129,19 @@ static void decideWirePressure(void *userdata)
     muxReactiveRevisit(child, upstream);
     // Finish can wait behind a writer held by the peer. Once the local
     // reader leaves, its wire Pause must no longer hold the peer's reply.
-    const bool departed = tunnelOutputSealed(t, child->l, upstream);
-    if (! child->open_frame_submitted || (! departed && ! tunnelCanSend(t, child->l, upstream)))
+    const bool departed = tunnelStreamReaderGone(t, child->l, upstream);
+    if (! departed && ! tunnelCanSend(t, child->l, upstream))
+        return;
+    if (! departed)
+        muxWaitForConsumer(child, upstream);
+    if (! child->open_frame_submitted)
         return;
 
     const size_t threshold = binding->group->limits->child_buffer_resume_threshold;
     const size_t bytes     = lineQueuedCost(child->l, upstream).bytes;
     const bool   high      = threshold && bytes >= threshold;
-    const bool   pause     = ! departed && (child->paused || high);
+    const bool   consumer  = tunnelConsumerPaused(t, child->l, upstream);
+    const bool   pause     = ! departed && (consumer || high);
     if (! high || parked || linePayloadAttempts(child->l, upstream) != binding->first_attempt)
         binding->awaiting_attempt = false;
 
@@ -135,17 +151,17 @@ static void decideWirePressure(void *userdata)
     {
         // A fresh cross-line handoff can go straight through. Give it
         // one turn. Further arrivals must not restart this observation.
-        if (! child->paused && binding->awaiting_attempt)
+        if (! consumer && binding->awaiting_attempt)
             return;
         if (child->pressure)
             muxPressureRequest(
                 &parent->parent_state->pressure, &child->pressure->child, child->pressure->decoded, true);
     }
-    else if (! departed && (parked || (! threshold && lineQueuedPayloadCount(child->l, upstream)) ||
-                            tunnelPressurePending(t, child->l, upstream)))
+    else if (! departed && (parked || (! threshold && lineQueuedPayloadCount(child->l, upstream))))
         return;
-    discard muxSendControlFrame(
-        t, parent->l, parent, child->l, child->connection_id, pause ? kMuxFlagFlowPause : kMuxFlagFlowResume);
+    const uint8_t flag    = pause ? kMuxFlagFlowPause : kMuxFlagFlowResume;
+    sbuf_t       *control = muxControlFrame(t, parent->l, child->connection_id, flag, false);
+    discard       muxSendParentOutput(t, parent->l, control, child, flag);
 }
 
 void muxReactiveObserve(mux_line_t *child)
@@ -169,26 +185,19 @@ void muxReactiveObserve(mux_line_t *child)
         binding->first_attempt    = linePayloadAttempts(child->l, upstream);
         binding->awaiting_attempt = ! linePayloadParked(child->l, upstream);
     }
-    if (! high && ! child->flow_paused_sent && ! child->paused &&
+    if (! high && ! child->flow_paused_sent && ! tunnelConsumerPaused(child->t, child->l, upstream) &&
         (! state->reading_frame || state->read_frame.cid != child->connection_id))
         return;
-    if (! tunnelFeedbackPending(&binding->wire) &&
-        ! tunnelDecide(
-            child->t, child->l, upstream, kTunnelDecisionReady, false, &binding->wire, decideWirePressure, binding))
-        return; // Closing or quiescing. No wire feedback is needed.
+    const bool waiting = tunnelRequestTurn(child->t, child->l, upstream, false);
+    discard    waiting; // Closing or quiescing needs no wire feedback.
 }
 
+/* Queue and gate changes can independently alter the wire decision. */
 static void bindingChanged(void *userdata)
 {
     mux_receive_binding_t *binding = userdata;
     if (binding->child)
         muxReactiveObserve(binding->child);
-}
-
-void muxReactiveSignal(mux_line_t *child, bool paused)
-{
-    child->paused = paused;
-    muxReactiveObserve(child);
 }
 
 bool muxReactiveBind(mux_line_t *parent, mux_line_t *child)
@@ -203,7 +212,7 @@ bool muxReactiveBind(mux_line_t *parent, mux_line_t *child)
     binding->line                  = child->l;
     binding->child                 = child;
     binding->upstream              = upstream;
-    binding->charge                = lineQueuedCost(child->l, upstream).charge;
+    binding->charge                = lineInputCost(child->l, upstream).charge;
     binding->next                  = group->head;
     if (group->head)
         group->head->prev = binding;
@@ -254,20 +263,24 @@ void muxReactiveUnlink(mux_line_t *child)
     }
     binding->child = NULL;
     child->binding = NULL;
-    tunnelCancelFeedback(&binding->wire);
-    muxCancelWait(&child->release);
+    tunnelCancelNotify(child->t, child->l, binding->upstream, kNotifyTurn | kNotifyPressure);
     muxReactiveForgetWriter(child);
 }
 
 static void endChild(tunnel_t *t, line_t *line, bool writer_upstream)
 {
-    // A departed peer no longer accepts reverse traffic. Its decoded
-    // input remains ordered and charged through the last forward hop.
-    tunnelDiscardInput(t, line, writer_upstream);
     if (tunnelFinishIsDeferred(t, line))
-        tunnelFailLine(t, line);
-    else
-        tunnelCloseFrom(t, line);
+    {
+        // Retirement releases the obsolete Data item at Mux. Aborting the
+        // whole line would also cancel decoded bytes held beyond a relay.
+        if (tunnelInputHasItem(t, line, writer_upstream))
+            tunnelCompleteFinish(t, line);
+        else
+            tunnelFailLine(t, line); // The promised empty Open/Close pair never reached the carrier.
+        return;
+    }
+    tunnelDiscardInput(t, line, writer_upstream);
+    tunnelCloseFrom(t, line);
 }
 
 void muxReactiveCloseChild(mux_line_t *child)
@@ -275,7 +288,7 @@ void muxReactiveCloseChild(mux_line_t *child)
     mux_line_t *parent  = child->parent;
     line_t     *carrier = parent->l;
     tunnel_t   *t       = child->t;
-    child->close_state  = kMuxChildClosePeerDraining;
+    child->close_state  = kMuxChildCloseLocalPending;
     muxLeaveConnection(child);
     endChild(t, child->l, muxToCarrierUpstream(parent));
     muxReactiveWakeWriter(parent);
@@ -299,21 +312,19 @@ void muxReactiveDetachParent(mux_line_t *parent)
     while (parent->child_next)
     {
         mux_line_t *child = parent->child_next;
-        if (muxReactiveHasPendingData(child))
+        if (muxReactiveHasPendingData(child) && ! tunnelStreamReaderGone(parent->t, child->l, child->binding->upstream))
             truncated = child->binding;
         child->binding->notify = true;
         child->close_state     = kMuxChildCloseLocalPending;
         muxLeaveConnection(child);
     }
     state->receive = NULL;
-    splicestreamDestroy(state->read_stream);
-    state->read_stream = NULL;
     const size_t held  = muxMemoryDetachQueues(group->memory, &state->memory_charge, &group->budget);
     if (group->memory->limit)
     {
-        // Close requests can themselves add a charged receive record.
-        // Return only unused receive capacity now. The writer remains
-        // covered until its FIFO has been destroyed.
+        // A pending WW Finish keeps its binding but spends no Mux capacity.
+        // Return the unused receive reservation now. The writer remains
+        // covered until WW releases its carrier binding.
         assert(held <= group->limits->parent_buffer_limit);
         const uint64_t unused = group->limits->parent_buffer_limit - held;
         state->memory_charge -= unused;
@@ -329,6 +340,7 @@ void muxReactiveDetachParent(mux_line_t *parent)
     group->detached = true;
     for (mux_receive_binding_t *binding = group->head; binding; binding = binding->next)
     {
+        assert(binding->charge == lineInputCost(binding->line, binding->upstream).charge);
         ++worker->detached_count;
         // A refusal leaves this direction charged to the old budget.
         // Its independent record survives until WW cancels the last byte.
@@ -337,10 +349,11 @@ void muxReactiveDetachParent(mux_line_t *parent)
             ! updateBinding(binding, binding->charge, linePayloadParked(binding->line, binding->upstream)))
             binding->refused = true;
     }
+    const bool stopping = wloopIsQuiescing(getCurrentWorkerLoop());
     for (mux_receive_binding_t *binding = group->head, *next; binding; binding = next)
     {
         next = binding->next;
-        if (binding == truncated || binding->refused || state->deferred->quiesced)
+        if (binding == truncated || binding->refused || stopping)
             tunnelFailLine(parent->t, binding->line);
         else if (binding->notify)
             endChild(parent->t, binding->line, ! binding->upstream);

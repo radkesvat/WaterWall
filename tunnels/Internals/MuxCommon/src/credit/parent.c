@@ -106,7 +106,6 @@ static mux_session_t *lookup(mux_credit_parent_t *p, mux_cid_t cid)
 static mux_session_t *newSession(mux_credit_parent_t *p, mux_cid_t cid)
 {
     mux_session_t *s = memoryAllocateZero(sizeof(*s));
-    s->owner         = p;
     s->cid           = cid;
     s->opened        = ! p->client;
     s->window.size   = p->initial_window;
@@ -187,8 +186,6 @@ static void discardSessions(mux_credit_parent_t *p)
     c_foreach(it, mux_session_map_t, p->sessions)
     {
         mux_session_t *s = it.ref->second;
-        tunnelCancelFeedback(&s->handoff);
-        tunnelCancelFeedback(&s->reader_sealed);
         discardStaged(p, s);
         memoryFree(s);
     }
@@ -198,7 +195,7 @@ static void discardSessions(mux_credit_parent_t *p)
 
 void muxCreditDrainSessions(mux_credit_worker_t *worker)
 {
-    assert(worker->quiesced);
+    assert(! worker->timer && ! worker->due_head && ! worker->due_tail);
     for (mux_credit_parent_t *p = worker->parents; p; p = p->next)
     {
         assert(! p->running && ! p->client);
@@ -220,7 +217,6 @@ static void freeParent(mux_credit_parent_t *p)
 
 void muxCreditDestroy(mux_credit_parent_t *p)
 {
-    tunnelCancelFeedback(&p->config.output->wake);
     muxCreditUnlink(p);
     p->destroyed = true;
     // The active pump holds only this independent record and the allocation
@@ -239,10 +235,23 @@ uint32_t muxCreditCount(const mux_credit_parent_t *p)
     return (uint32_t) mux_session_map_t_size(&p->sessions);
 }
 
+size_t muxCreditClosingCount(const mux_credit_parent_t *p)
+{
+    // A rejected Open can also wait for DONE without ever having a child.
+    size_t count = 0;
+    c_foreach(it, mux_session_map_t, p->sessions)
+    {
+        const mux_session_t *s = it.ref->second;
+        if (s->closing && s->attached_once)
+            ++count;
+    }
+    return count;
+}
+
 bool muxCreditCanAttach(const mux_credit_parent_t *p)
 {
     const uint32_t slots = p->received ? p->tx.limits.slots : p->local.slots;
-    return ! p->grace_at && ! p->config.worker->quiesced && muxCreditCount(p) < slots;
+    return ! p->grace_at && muxCreditCount(p) < slots;
 }
 
 void muxCreditAttach(mux_credit_parent_t *p, mux_cid_t cid, line_t *child, mux_child_flow_t *flow,
@@ -260,7 +269,7 @@ void muxCreditAttach(mux_credit_parent_t *p, mux_cid_t cid, line_t *child, mux_c
     {
         enqueue(p, s, kStartup);
         // UdpListener creates the association while dispatching its first
-        // datagram. Pause during Init drops that exact datagram. Let its
+        // datagram. A hold still active after Init drops it. Let its
         // framed callback enter bounded staging before applying the hold.
         // This is an ingress observation only. Mux always carries a stream.
         flow->wire_paused =
@@ -285,7 +294,6 @@ static void cancelStaged(mux_credit_parent_t *p, mux_session_t *s)
 
 static void beginClose(mux_credit_parent_t *p, mux_session_t *s, bool reset)
 {
-    tunnelCancelFeedback(&s->reader_sealed);
     if (! s->closing)
     {
         s->closing  = true;
@@ -303,23 +311,17 @@ void muxCreditDetach(mux_credit_parent_t *p, mux_cid_t cid, bool reset)
 {
     mux_session_t *s = lookup(p, cid);
     assert(s && s->child);
-    tunnelCancelFeedback(&s->handoff);
+    tunnelCancelNotify(p->t, s->child, ! p->client, kNotifyDelivery | kNotifyPressure | kNotifyReaderGone);
     s->child  = NULL;
     s->flow   = NULL;
     s->queue  = NULL;
     s->paused = false;
-    // First-frame assembly still owns this prefix. Dispose only those bytes
-    // already observed before detachment and leave the header cached.
-    if (! p->client && ! s->first_received && p->remaining && p->frame.cid == cid)
-    {
-        const uint32_t held = (uint32_t) (s->arrived - (s->rx.committed - p->remaining));
-        if (held)
-        {
-            assert(held < p->remaining);
-            splicestreamDiscardFrameChunk(p->config.stream, held, false);
-            p->remaining -= held;
-        }
-    }
+    // A child's slot cannot advance the carrier cursor. Retire a held first
+    // prefix on that line before reporting it as released. More carrier input
+    // can consume the same prefix before this turn runs.
+    if (p->observed && p->frame.cid == cid && ! p->finishing &&
+        ! tunnelRequestTurn(p->t, p->parent, ! p->client, false))
+        tunnelFailLine(p->t, p->parent);
     // The wrapper now disposes its retained queue. If a delivery is in
     // flight, its callback owns the gap in the contiguous retired prefix.
     if (! s->pending_delivery)
@@ -337,18 +339,19 @@ static void failParent(mux_credit_parent_t *p, mux_cid_t cid, const char *reason
     if (p->finishing)
         p->input_failed = true;
     else
-        p->config.loss(p->t, p->parent, true);
+        p->config.loss(p->t, p->parent);
 }
 
 static bool carrierWritable(const mux_credit_parent_t *p)
 {
-    return tunnelCanSend(p->t, p->parent, p->client) && ! p->config.output->transport_paused &&
-           ! muxOutputPending(p->t, p->parent, p->client);
+    return tunnelCanSend(p->t, p->parent, p->client) && ! tunnelConsumerPaused(p->t, p->parent, p->client) &&
+           ! tunnelPayloadPending(p->parent, p->client);
 }
 
 static void sendWire(mux_credit_parent_t *p, sbuf_t *buf)
 {
-    assert(p->running && ! p->config.output->transport_paused && ! muxOutputPending(p->t, p->parent, p->client));
+    assert(p->running && ! tunnelConsumerPaused(p->t, p->parent, p->client) &&
+           ! tunnelPayloadPending(p->parent, p->client));
     p->turn_bytes += sbufGetLength(buf);
     muxHandoff(p->t, p->parent, p->client, buf);
 }
@@ -364,10 +367,14 @@ static void sendPreface(mux_credit_parent_t *p)
     sendWire(p, buf);
 }
 
-static void readPreface(mux_credit_parent_t *p)
+static void readPreface(mux_credit_parent_t *p, stream_input_t *stream)
 {
-    mux_credit_params_t     peer;
-    const mux_peek_result_t result = muxReadCreditPreface(p->config.stream, &peer);
+    mux_credit_params_t peer;
+    const size_t        count = MIN_SIZE(streamAvailable(stream), kMuxCreditPrefaceLength);
+    const uint8_t      *bytes = count >= kMuxFrameLength ? streamPeek(stream, count) : NULL;
+    if (count >= kMuxFrameLength && ! bytes)
+        return;
+    const mux_peek_result_t result = muxInspectCreditPreface(bytes, count, &peer);
     if (result == kMuxPeekNeedMore)
     {
         p->input_ready = false;
@@ -378,6 +385,7 @@ static void readPreface(mux_credit_parent_t *p)
         failParent(p, 0, "expected Credit Mux preface. Check that both endpoints select flow-control=credit");
         return;
     }
+    streamConsume(stream, kMuxCreditPrefaceLength);
     const uint32_t slots = min(p->local.slots, peer.slots);
     if (! muxCreditInit(&p->tx, &peer, slots) || ! muxCreditInit(&p->rx, &p->local, slots))
     {
@@ -435,22 +443,70 @@ static sbuf_t *controlBuffer(mux_credit_parent_t *p, mux_cid_t cid, uint8_t flag
     return buf;
 }
 
+/* A carrier turn can run before a scheduled pressure decision. Sample
+ * before acting, and wait from that same level so a subsequent release
+ * cannot be lost when a handoff pauses and resumes within one turn. */
+static void observeConsumer(mux_credit_parent_t *p, mux_session_t *s)
+{
+    const bool up      = ! p->client;
+    const bool paused  = tunnelConsumerPaused(p->t, s->child, up) && ! tunnelStreamReaderGone(p->t, s->child, up);
+    const bool changed = paused != s->paused;
+    if (changed)
+    {
+        muxPressureRequest(p->config.pressure, &s->pressure, s->arrived, paused);
+        s->paused = paused;
+        if (! paused)
+        {
+            enqueue(p, s, kReady);
+            progress(p, s, true);
+        }
+        if (s->opened)
+            enqueue(p, s, kFeedback);
+    }
+    if ((changed || ! tunnelNotifyPending(p->t, s->child, up, kNotifyPressure)) && tunnelCanSend(p->t, s->child, up))
+    {
+        const bool waiting = tunnelNotifyPressure(p->t, s->child, up, false);
+        discard    waiting; // Refusal leaves this session to detach or worker drain.
+    }
+}
+
+void muxCreditChildProgress(mux_credit_parent_t *p, mux_cid_t cid)
+{
+    mux_session_t *s = lookup(p, cid);
+    assert(s && s->child);
+    const bool up = ! p->client;
+    if (tunnelNotified(p->t, s->child, up, kNotifyDelivery))
+        enqueue(p, s, kReady);
+    if (tunnelNotified(p->t, s->child, up, kNotifyPressure | kNotifyReaderGone))
+        observeConsumer(p, s);
+    if (tunnelNotified(p->t, s->child, up, kNotifyReaderGone))
+        enqueue(p, s, kFeedback);
+    muxCreditPump(p);
+}
+
+void muxCreditObserve(mux_credit_parent_t *p, mux_cid_t cid)
+{
+    mux_session_t *s = lookup(p, cid);
+    assert(s && s->child);
+    observeConsumer(p, s);
+    if (s->paused && s->opened)
+        muxCreditPump(p);
+}
+
 /* A carrier turn can reach a child whose Finish has yet to run. Retire
  * the association through the normal Reset path before another visit.
  * A detached session already owns its staged bytes independently. */
 static bool admitSession(mux_credit_parent_t *p, mux_session_t *s)
 {
-    if (! s->child || tunnelDispatchAdmitCallback(s->child, p->t))
+    if (! s->child)
         return true;
+    if (tunnelDispatchAdmitCallback(s->child, p->t))
+    {
+        observeConsumer(p, s);
+        return true;
+    }
     p->config.close(p->t, s->child, true);
     return false;
-}
-
-static void readerSealed(void *userdata)
-{
-    mux_session_t *s = userdata;
-    enqueue(s->owner, s, kFeedback);
-    muxCreditPump(s->owner);
 }
 
 /* Ordered EOF can leave an earlier delivery parked at the reader. Lift
@@ -458,15 +514,8 @@ static void readerSealed(void *userdata)
  * handoff can earn Release for the parked bytes. */
 static bool canResume(mux_credit_parent_t *p, mux_session_t *s)
 {
-    if (! s->child || (! s->pending_delivery && bufferqueueGetLength(s->queue) < p->config.resume_threshold) ||
-        tunnelOutputSealed(p->t, s->child, ! p->client))
-        return true;
-
-    // A local Resume already ran. A later seal won't withdraw that Pause again.
-    const bool waiting = tunnelDecide(
-        p->t, s->child, ! p->client, kTunnelDecisionOutputSealed, false, &s->reader_sealed, readerSealed, s);
-    discard waiting; // Refusal leaves this session to detach or worker drain.
-    return false;
+    return ! s->child || (! s->pending_delivery && bufferqueueGetLength(s->queue) < p->config.resume_threshold) ||
+           tunnelStreamReaderGone(p->t, s->child, ! p->client);
 }
 
 static void sendFeedback(mux_credit_parent_t *p, mux_session_t *s)
@@ -490,9 +539,17 @@ static void sendFeedback(mux_credit_parent_t *p, mux_session_t *s)
     }
     else if (flow)
     {
-        tunnelCancelFeedback(&s->reader_sealed);
         flag          = s->paused ? kMuxFlagFlowPause : kMuxFlagFlowResume;
         s->pause_sent = s->paused;
+        // A relay can keep our edge open after the reader leaves. A
+        // parked handoff may have outlasted the last pressure change.
+        if (s->pause_sent)
+        {
+            const bool waiting = tunnelNotifyReaderGone(p->t, s->child, ! p->client, false);
+            discard    waiting; // Retirement and worker drain own remaining work.
+        }
+        else if (s->child)
+            tunnelCancelNotify(p->t, s->child, ! p->client, kNotifyReaderGone);
         muxPressureLocal(
             p->config.pressure, &s->pressure, s->cid, flag, s->arrived, muxPressureQueue(s->queue), p->config.output);
     }
@@ -529,8 +586,7 @@ static void sendFeedback(mux_credit_parent_t *p, mux_session_t *s)
     sendWire(p, buf);
 }
 
-/* Keep the handed-off prefix separate from buffered input. Even an
- * initially idle child can yield before its reverse Pause reaches us. */
+/* The handed-off prefix earns credit only after delivery. */
 static void settleDelivery(mux_credit_parent_t *p, mux_session_t *s)
 {
     assert(s->pending_delivery);
@@ -541,13 +597,6 @@ static void settleDelivery(mux_credit_parent_t *p, mux_session_t *s)
         enqueue(p, s, kFeedback);
 }
 
-static void deliveryReady(void *userdata)
-{
-    mux_session_t *s = userdata;
-    enqueue(s->owner, s, kReady);
-    muxCreditPump(s->owner);
-}
-
 /* Delay only this CID's receive side. The same application can still
  * send a reply and sibling sessions remain runnable. An empty worker
  * queue alone cannot retire bytes parked by a downstream receiver. */
@@ -555,14 +604,14 @@ static bool waitForDelivery(mux_credit_parent_t *p, mux_session_t *s)
 {
     if (! s->child || s->reset)
         return false;
-    if (tunnelFeedbackPending(&s->handoff))
+    if (tunnelNotifyPending(p->t, s->child, ! p->client, kNotifyDelivery))
         return true;
     const bool retained = ! s->paused && bufferqueueGetEntryCount(s->queue);
     if (! s->pending_delivery && ! retained && (s->paused || ! s->peer_terminal))
         return false;
     if (! tunnelDeliveryPending(s->child, ! p->client) && (! retained || tunnelDispatchCanStartBatch(s->child)))
         return false;
-    const bool waiting = tunnelAfterPayload(s->child, ! p->client, &s->handoff, deliveryReady, s);
+    const bool waiting = tunnelNotifyDelivery(p->t, s->child, ! p->client, false);
     discard    waiting; // Refusal leaves the record with detach or worker drain.
     return true;
 }
@@ -575,28 +624,11 @@ static void deliver(mux_credit_parent_t *p, mux_session_t *s, sbuf_t *buf)
     p->turn_bytes += sbufGetLength(buf);
     lineRef(child);
     muxHandoff(p->t, child, ! p->client, buf);
+    if (! p->destroyed && s->child)
+        observeConsumer(p, s);
     if (! p->destroyed && ! waitForDelivery(p, s))
         settleDelivery(p, s);
     lineUnref(child);
-}
-
-void muxCreditSetPaused(mux_credit_parent_t *p, mux_cid_t cid, bool paused)
-{
-    mux_session_t *s = lookup(p, cid);
-    assert(s && s->child);
-    if (s->paused == paused)
-        return;
-    tunnelCancelFeedback(&s->reader_sealed);
-    muxPressureRequest(p->config.pressure, &s->pressure, s->arrived, paused);
-    s->paused = paused;
-    if (! paused)
-    {
-        enqueue(p, s, kReady);
-        progress(p, s, true);
-    }
-    if (s->opened)
-        enqueue(p, s, kFeedback);
-    muxCreditPump(p);
 }
 
 static void handleControl(mux_credit_parent_t *p, const mux_frame_t *frame, uint64_t value)
@@ -692,38 +724,37 @@ static void handleControl(mux_credit_parent_t *p, const mux_frame_t *frame, uint
     }
 }
 
-static void receiveData(mux_credit_parent_t *p, mux_session_t *s)
+static void receiveData(mux_credit_parent_t *p, mux_session_t *s, stream_input_t *stream, bool can_deliver)
 {
-    // Detaching can consume a held prefix. Revisit the remaining wire
-    // bytes as crossed Data without refreshing or buffering for the child.
     if (! admitSession(p, s))
         return;
-    splice_stream_t *stream = p->config.stream;
-    const uint32_t   count  = (uint32_t) MIN_SIZE(splicestreamBodyBytes(stream), p->remaining);
+    const uint32_t count = (uint32_t) MIN_SIZE(streamAvailable(stream), p->remaining);
     if (! count)
     {
         p->input_ready = false;
         return;
     }
-    const bool first    = ! p->client && ! s->first_received && s->child;
-    const bool complete = count == p->remaining;
-    s->arrived          = s->rx.committed - (p->remaining - count);
-    if (! p->finishing && s->child && p->config.activity)
+    const bool first = ! p->client && ! s->first_received && s->child;
+    if (! can_deliver && (! first || count == p->remaining))
+        return;
+    if (! p->finishing && s->child && p->config.activity && count > p->observed)
         p->config.activity(p->t, s->child);
-    if (first && ! complete)
+    if (first && count < p->remaining)
     {
-        // Only this frame can occupy assembly. Settle its actual retained
-        // capacity at the end of the turn, including fragmented pipe tails.
+        // Keep the entire first service request together. No byte earns
+        // release while it remains in the carrier's borrowed input.
+        p->observed    = count;
         p->input_ready = false;
         return;
     }
-
-    p->remaining -= count;
+    p->observed = 0;
     if (! s->child || s->reset)
     {
-        splicestreamDiscardFrameChunk(stream, count, complete);
-        /* A local reset can cross the tail of a partially delivered
-         * frame. Only the outstanding handoff can retire that prefix. */
+        streamConsume(stream, count);
+        p->remaining -= count;
+        s->arrived += count;
+        // A reset may cross the tail of a partially delivered frame.
+        // Only the outstanding handoff can retire that earlier prefix.
         if (! s->pending_delivery)
         {
             s->retired = s->arrived;
@@ -731,30 +762,45 @@ static void receiveData(mux_credit_parent_t *p, mux_session_t *s)
         }
         return;
     }
+
+    sbuf_t *buf = streamTakeBytes(stream, count);
+    if (! buf)
+        return;
+    p->remaining -= count;
+    s->arrived += count;
     s->first_received = true;
     if (! p->finishing && ! s->paused && ! s->pending_delivery && ! bufferqueueGetLength(s->queue) &&
         ! tunnelDeliveryPending(s->child, ! p->client))
     {
-        sbuf_t *buf = splicestreamMoveFrameChunk(stream, bufferpoolGetSpliceBuffer(p->pool), count, complete);
         deliver(p, s, buf);
         return;
     }
 
-    // A held first frame remains its own entry across parent loss. All
-    // further blocked fragments share fixed-size ordinary storage.
+    // Only the first frame preserves a single entry. Pack later pieces
+    // together, including one-byte reads, under the advertised credit.
     bool accepted;
     if (first)
     {
-        sbuf_t *buf = sbufCreateWithPadding(count, p->padding);
-        splicestreamMoveFrameToOrdinary(stream, buf, count);
-        accepted = sbufGetQueueCharge(buf) < p->config.child_limit && bufferqueueTryPushBack(s->queue, &buf);
+        size_t dedicated;
+        if (! muxPackedCharge(count, p->padding, &dedicated) || dedicated >= p->config.child_limit)
+            accepted = false;
+        else
+        {
+            if (sbufIsSplice(buf) || sbufGetQueueCharge(buf) > dedicated)
+            {
+                sbuf_t *copy = sbufCreateWithPadding(count, p->padding);
+                copy         = sbufMoveRangeTo(p->pool, buf, copy, count, count, p->padding);
+                bufferpoolReuseBuffer(p->pool, buf);
+                buf = copy;
+            }
+            accepted = bufferqueueTryPushBack(s->queue, &buf);
+        }
         if (! accepted)
             bufferpoolReuseBuffer(p->pool, buf);
         s->first_queued = accepted;
     }
     else
     {
-        sbuf_t *buf = splicestreamMoveFrameChunk(stream, NULL, count, complete);
         accepted = s->first_queued ? muxPackedAppendAfterFirst(s->queue, buf, count, p->padding, p->config.child_limit)
                                    : muxPackedAppend(s->queue, buf, count, p->padding, p->config.child_limit);
         bufferpoolReuseBuffer(p->pool, buf);
@@ -770,32 +816,51 @@ static void receiveData(mux_credit_parent_t *p, mux_session_t *s)
         enqueue(p, s, kReady);
 }
 
-static void readFrame(mux_credit_parent_t *p)
+/* At the turn boundary, inspect enough of the next frame to distinguish
+ * runnable input from a missing fragment. A nonempty DATA header commits
+ * credit once. Its remaining length survives until the next body step. */
+static void readFrame(mux_credit_parent_t *p, stream_input_t *stream, bool can_deliver)
 {
-    splice_stream_t *stream = p->config.stream;
-    mux_frame_t     *frame  = &p->frame;
+    mux_frame_t *frame = &p->frame;
     if (! p->remaining)
     {
-        const mux_peek_result_t result = muxPeekFrameHeader(stream, frame);
-        if (result == kMuxPeekNeedMore)
+        if (streamAvailable(stream) < kMuxFrameLength)
         {
             p->input_ready = false;
             return;
         }
-        if (result != kMuxPeekReady || ! muxCreditFrameValid(frame))
+        const uint8_t *header = streamPeek(stream, kMuxFrameLength);
+        if (! header)
+            return;
+        if (muxInspectHeader(header, frame) != kMuxPeekReady || ! muxCreditFrameValid(frame))
         {
             failParent(p, frame->cid, "invalid frame header");
             return;
         }
         if (frame->flags != kMuxFlagData)
         {
-            uint64_t value = 0;
-            if (! muxReadCreditControl(stream, frame, &value))
+            const size_t size = kMuxFrameLength + frame->length;
+            if (streamAvailable(stream) < size)
+            {
                 p->input_ready = false;
-            else
-                handleControl(p, frame, value);
+                return;
+            }
+            if (! can_deliver)
+                return;
+            uint64_t value = 0;
+            if (frame->flags == kMuxFlagRelease)
+            {
+                const uint8_t *control = streamPeek(stream, size);
+                if (! control)
+                    return;
+                value = muxDecodeRelease(control + kMuxFrameLength);
+            }
+            streamConsume(stream, size);
+            handleControl(p, frame, value);
             return;
         }
+        if (! can_deliver && ! frame->length)
+            return;
         mux_session_t *s = lookup(p, frame->cid);
         if (! s || ! s->opened || s->peer_terminal ||
             ! muxCreditCommit(&p->rx, &s->rx, p->rx.limits.child, frame->length))
@@ -803,14 +868,12 @@ static void readFrame(mux_credit_parent_t *p)
             failParent(p, frame->cid, "unexpected DATA or credit exceeded");
             return;
         }
-        if (! frame->length)
-        {
-            splicestreamDiscardFrame(stream, 0);
-            return;
-        }
+        streamConsume(stream, kMuxFrameLength);
         p->remaining = frame->length;
+        if (! p->remaining)
+            return;
     }
-    receiveData(p, lookup(p, frame->cid));
+    receiveData(p, lookup(p, frame->cid), stream, can_deliver);
 }
 
 bool muxCreditHasIncompleteData(const mux_credit_parent_t *p, mux_cid_t cid)
@@ -820,27 +883,61 @@ bool muxCreditHasIncompleteData(const mux_credit_parent_t *p, mux_cid_t cid)
     return p->remaining && p->frame.cid == cid;
 }
 
+size_t muxCreditAssemblyCharge(const mux_credit_parent_t *p)
+{
+    return p->assembly_charge;
+}
+
+static bool settleInput(mux_credit_parent_t *p, stream_input_t *stream);
+
 void muxCreditFinishInput(mux_credit_parent_t *p)
 {
-    if (! muxCreditReady(p) || p->config.worker->quiesced || p->parent->aborting)
+    if (p->parent->aborting)
+        return;
+    stream_input_t *stream = inputStream(tunnelInput(p->t, p->parent, ! p->client));
+    if (! muxCreditReady(p))
+    {
+        if (streamAvailable(stream))
+            tunnelFailLine(p->t, p->parent);
+        return;
+    }
+
+    // Commit complete frames to their existing sessions only. The peer
+    // cannot supply another byte, so this path needs no carrier writes.
+    p->finishing = true;
+    p->input_ready = true;
+    for (unsigned n = 0; p->input_ready && ! p->input_failed && ! p->parent->aborting; ++n)
+    {
+        if (n == kPumpSteps && streamAvailable(stream))
+        {
+            if (! settleInput(p, stream))
+            {
+                tunnelFailLine(p->t, p->parent);
+                return;
+            }
+            if (! tunnelFinishIsDeferred(p->t, p->parent))
+                tunnelDeferFinish(p->t, p->parent);
+            if (! tunnelRequestTurn(p->t, p->parent, ! p->client, true))
+                tunnelFailLine(p->t, p->parent);
+            return;
+        }
+        readFrame(p, stream, true);
+    }
+    if (p->parent->aborting)
         return;
 
-    /* A pump can yield inside an accepted input or still be awaiting
-     * return from its own carrier write. The carrier owns the remaining
-     * bounded stream only until this Finish returns. Decode it without
-     * another pump turn, new services, timers or carrier writes. Each
-     * step consumes bytes or stops at an incomplete or invalid frame.
-     * Child queues retain their normal limits and detached accounting. */
-    p->finishing = true;
-    while (p->input_ready && ! p->input_failed)
-        readFrame(p);
-
-    /* A staging refusal or an over-limit receive can still owe a reset.
-     * Settle that child before detaching the eligible queues. The wrapper
-     * has closed carrier admission and cannot reenter the pump here. */
+    // A staging refusal or an over-limit receive can still owe a reset.
+    // Settle that child before detaching the eligible queues.
     for (mux_session_t *s = p->lists[kClosing].head; s != NULL; s = s->links[kClosing].next)
         if (s->reset && s->child)
             p->config.close(p->t, s->child, true);
+
+    // A known unfinished DATA is settled on its own child at detachment.
+    // A partial header or control cannot be attributed to one session.
+    if (p->input_failed || (! p->remaining && streamAvailable(stream)))
+        tunnelFailLine(p->t, p->parent);
+    else if (tunnelFinishIsDeferred(p->t, p->parent))
+        tunnelCompleteFinish(p->t, p->parent);
 }
 
 static bool writerHeld(mux_credit_parent_t *p, mux_session_t *s)
@@ -852,7 +949,7 @@ static bool writerHeld(mux_credit_parent_t *p, mux_session_t *s)
     // Keep an existing hold through the last handoff. A new small write
     // can wait for an ordinary carrier turn without stopping its producer.
     if ((s->head || p->pending_writer == s->cid) &&
-        (s->flow->source_pause_notified || muxOutputBlocked(p->config.output, p->parent, p->client)))
+        (muxChildSourcePaused(s->flow, true) || muxOutputBlocked(p->t, p->parent, p->client)))
         return true;
     return s->head && (stagedCharge(s) >= kChildStage / 2 ||
                        p->staging.used.charge >= p->staging.limits.charge - p->staging.limits.charge / 2);
@@ -862,12 +959,12 @@ static void syncSource(mux_credit_parent_t *p, mux_session_t *s)
 {
     if (! s->child)
         return;
-    s->flow->peer_flow_paused = s->peer_paused;
     s->flow->wire_paused      = s->closing || writerHeld(p, s);
-    muxChildFlowSync(p->t, s->child, s->flow, ! s->closing, p->config.worker->quiesced, p->config.orientation);
+    s->flow->peer_flow_paused = s->peer_paused;
+    muxChildFlowSync(p->t, s->child, s->flow, ! s->closing, p->config.orientation);
 }
 
-static bool stage(mux_credit_parent_t *p, mux_session_t *s, sbuf_t *buf)
+static bool stageCreditPayload(mux_credit_parent_t *p, mux_session_t *s, sbuf_t *buf)
 {
     if (sbufGetQueueCharge(buf) > kChildStage - stagedCharge(s))
         return false;
@@ -894,7 +991,7 @@ void muxCreditSend(mux_credit_parent_t *p, mux_cid_t cid, sbuf_t *buf)
     const size_t queued = stagedBytes(s);
     if (p->config.adaptive_window && ! queued && s->tx.committed && s->tx.committed == s->tx.released)
         muxWindowRestart(&s->window, p->initial_window, muxNow(p));
-    if (bytes > UINT64_MAX - s->tx.committed - queued || ! stage(p, s, buf))
+    if (bytes > UINT64_MAX - s->tx.committed - queued || ! stageCreditPayload(p, s, buf))
     {
         LOGW("Credit Mux: resetting cid=%u on staging or offset limit, bytes=%zu queued=%zu", cid, bytes, queued);
         bufferpoolReuseBuffer(p->pool, buf);
@@ -908,7 +1005,7 @@ void muxCreditSend(mux_credit_parent_t *p, mux_cid_t cid, sbuf_t *buf)
         muxPressureStage(p->config.pressure, &p->staging, 0);
         enqueue(p, s, kReady);
     }
-    // A producer can pump again from inside Resume. Recheck pressure
+    // A handoff can let a producer add more data. Recheck pressure
     // without recursively dispatching the carrier.
     if (p->running)
         syncSource(p, s);
@@ -984,7 +1081,7 @@ static void sendData(mux_credit_parent_t *p, mux_session_t *s, uint32_t room)
         p->config.close(p->t, s->child, false);
         return;
     }
-    if (s->child && (p->config.output->transport_paused || muxOutputPending(p->t, p->parent, p->client)))
+    if (s->child && (tunnelConsumerPaused(p->t, p->parent, p->client) || tunnelPayloadPending(p->parent, p->client)))
         p->pending_writer = s->cid;
     if (s->closing || s->head || ! available(p, s))
         enqueue(p, s, kReady);
@@ -1066,14 +1163,14 @@ static void visit(mux_credit_parent_t *p, mux_session_t *s, bool writable)
  * suffix, so settle its writer before even a control can use the carrier. */
 static void updateTransport(mux_credit_parent_t *p, bool writable)
 {
-    const bool blocked     = ! writable && muxOutputBlocked(p->config.output, p->parent, p->client);
+    const bool blocked     = ! writable && muxOutputBlocked(p->t, p->parent, p->client);
     const bool first_block = blocked && ! p->transport_blocked;
     if (p->pending_writer && (writable || first_block))
     {
         mux_session_t *writer = lookup(p, p->pending_writer);
         if (writable)
             p->pending_writer = 0;
-        if (writer && writer->child && (blocked || writer->flow->source_pause_notified))
+        if (writer && writer->child && (blocked || muxChildSourcePaused(writer->flow, true)))
             enqueue(p, writer, kReady);
     }
     if (first_block)
@@ -1130,7 +1227,7 @@ static uint64_t nextDeadline(mux_credit_parent_t *p)
     return deadline;
 }
 
-static bool step(mux_credit_parent_t *p)
+static bool step(mux_credit_parent_t *p, stream_input_t *stream)
 {
     const uint64_t now = muxNow(p);
     if (p->handshake_at && now >= p->handshake_at)
@@ -1151,8 +1248,8 @@ static bool step(mux_credit_parent_t *p)
     {
         if (! p->sent && (p->client || p->received) && writable)
             sendPreface(p);
-        else if (! p->received && p->input_ready)
-            readPreface(p);
+        else if (stream && ! p->received && p->input_ready)
+            readPreface(p, stream);
         else if (p->lists[kReady].head)
         {
             mux_session_t *s = p->lists[kReady].head;
@@ -1211,10 +1308,11 @@ static bool step(mux_credit_parent_t *p)
         return true;
     }
     wakeWriters(p, writable);
-    if (p->input_ready && (p->read_turn || ! p->lists[kReady].head || ! tunnelDispatchCanStartBatch(p->parent)))
+    if (stream && p->input_ready &&
+        (p->read_turn || ! p->lists[kReady].head || ! tunnelDispatchCanStartBatch(p->parent)))
     {
         p->read_turn = false;
-        readFrame(p);
+        readFrame(p, stream, true);
         return true;
     }
     if (p->lists[kReady].head)
@@ -1235,7 +1333,7 @@ static bool inputRoom(const mux_credit_parent_t *p, size_t *room)
     return true;
 }
 
-static bool settleInput(mux_credit_parent_t *p)
+static bool settleInput(mux_credit_parent_t *p, stream_input_t *stream)
 {
     // At most one incomplete body can survive an exhausted input loop.
     // A yielded turn can also own complete frames awaiting dispatch.
@@ -1244,59 +1342,126 @@ static bool settleInput(mux_credit_parent_t *p)
         return false;
     if (! p->input_ready)
     {
-        if (splicestreamLength(p->config.stream) > kMuxMaxBufferedFrameLength)
+        if (streamAvailable(stream) > kMuxMaxBufferedFrameLength)
             return false;
         room = MIN_SIZE(room, kMuxMaxDataFrameLength + p->padding + kMuxCreditAssemblyMargin);
     }
-    return splicestreamSettleCharge(p->config.stream, room);
+    if (! streamSettle(stream, room))
+        return false;
+    p->assembly_charge = streamRetainedCost(stream).charge;
+    return true;
 }
 
-static void carrierReady(void *userdata)
+enum
 {
-    muxCreditPump(userdata);
-}
+    kCarrierProgress = kNotifyDelivery | kNotifyDeliveryOrParked | kNotifyWritable
+};
 
-void muxCreditPump(mux_credit_parent_t *p)
+void muxCreditParentProgress(mux_credit_parent_t *p)
 {
-    if (! p->started || p->running || p->finishing || p->config.worker->quiesced ||
-        ! tunnelDispatchAdmitCallback(p->parent, p->t))
-        return;
-    if (p->config.output->pumping)
+    if (p->finishing)
     {
-        muxCreditDefer(p);
+        muxCreditFinishInput(p);
         return;
+    }
+    if (p->observed && ! p->input_ready && tunnelNotified(p->t, p->parent, ! p->client, kNotifyTurn))
+    {
+        mux_session_t *s = lookup(p, p->frame.cid);
+        if (! s->child)
+        {
+            stream_input_t *stream = inputStream(tunnelInput(p->t, p->parent, ! p->client));
+            receiveData(p, s, stream, true);
+            assert(! streamAvailable(stream));
+            p->assembly_charge = 0;
+        }
+    }
+    if (tunnelNotified(p->t, p->parent, p->client, kCarrierProgress) ||
+        tunnelNotified(p->t, p->parent, ! p->client, kNotifyTurn))
+        muxCreditPump(p);
+}
+
+/* An independent pump can supersede an earlier wake before it runs.
+ * A completed final write must leave no waiter behind, even if the
+ * carrier took a new hold during handoff. */
+static void muxWaitForOutput(mux_credit_parent_t *p)
+{
+    tunnel_t  *t    = p->t;
+    line_t    *line = p->parent;
+    const bool up   = p->client;
+    bool       waiting;
+    if (tunnelPayloadPending(line, up))
+    {
+        // Notice a parked payload once, then wait for actual delivery.
+        const bool parked = linePayloadParked(line, up);
+        tunnelCancelNotify(t, line, up, kNotifyWritable | (parked ? kNotifyDeliveryOrParked : kNotifyDelivery));
+        waiting = parked ? tunnelNotifyDelivery(t, line, up, false) : tunnelNotifyDeliveryOrParked(t, line, up, false);
+    }
+    else if (tunnelConsumerPaused(t, line, up) &&
+             (p->pending_writer || p->pong_pending || p->lists[kFeedback].head || p->lists[kTransport].head ||
+              (! p->sent && (p->client || p->received))))
+    {
+        tunnelCancelNotify(t, line, up, kNotifyDelivery | kNotifyDeliveryOrParked);
+        waiting = tunnelNotifyWritable(t, line, up, false);
+    }
+    else
+    {
+        tunnelCancelNotify(t, line, up, kCarrierProgress);
+        return;
+    }
+    discard waiting; // Retirement and worker drain own remaining work.
+}
+
+static input_result_t pump(mux_credit_parent_t *p, stream_input_t *stream)
+{
+    if (! p->started || p->finishing || ! tunnelDispatchAdmitCallback(p->parent, p->t))
+        return kInputReady;
+    if (p->running || p->config.output->pumping)
+    {
+        // A separate carrier writer or independent pump can still be active
+        // when WW delivers a reply. Only the carrier's next turn may read it.
+        if (stream && ! settleInput(p, stream))
+            p->input_failed = true;
+        if (! p->running)
+            muxCreditDefer(p);
+        return p->input_ready ? kInputBlocked : kInputReady;
     }
     line_t *parent = p->parent;
     lineRef(parent);
-    muxRefreshOutputWait(p->config.output, parent, p->client);
     p->running                = true;
     p->turn_bytes             = 0;
     p->config.output->pumping = true;
     unsigned n                = 0;
-    while (! p->destroyed && lineCanStartWork(parent, p->t) && ! p->config.worker->quiesced && ! p->input_failed &&
-           p->turn_bytes < kPumpBytes && n < kPumpSteps)
+    while (! p->destroyed && lineCanStartWork(parent, p->t) && ! p->input_failed)
     {
+        if (n == kPumpSteps || p->turn_bytes >= kPumpBytes)
+        {
+            if (stream && p->input_ready && muxCreditReady(p))
+                readFrame(p, stream, false);
+            break;
+        }
         // carrierWritable gates only output. Keep decoding received
         // frames and serving child delivery while a handoff is pending.
-        if (! step(p))
+        if (! step(p, stream))
             break;
         ++n;
     }
     if (! p->destroyed && lineCanStartWork(parent, p->t))
     {
         p->config.output->pumping = false;
-        if (p->input_failed || ! settleInput(p))
+        if (stream && ! streamAvailable(stream))
+            p->input_ready = false;
+        if (p->input_failed || (stream && ! settleInput(p, stream)))
             failParent(p, 0, "carrier input limit");
-        else if (! p->config.worker->quiesced)
+        else
         {
             if (n == kPumpSteps || p->turn_bytes >= kPumpBytes)
                 muxCreditDefer(p);
-            else if (! tunnelFeedbackPending(&p->config.output->wake) && muxOutputPending(p->t, parent, p->client))
-                muxWaitForOutput(p->t, parent, p->client, &p->config.output->wake, carrierReady, p);
+            else
+                muxWaitForOutput(p);
             if (! muxCreditSchedule(p, nextDeadline(p)))
                 failParent(p, 0, "timer admission refused");
             else if (p->check_idle && ! muxCreditCount(p) && ! muxParentOutputBusy(p->config.output) &&
-                     ! muxOutputPending(p->t, parent, p->client))
+                     ! tunnelPayloadPending(parent, p->client))
             {
                 p->check_idle = false;
                 if (p->config.idle)
@@ -1305,9 +1470,18 @@ void muxCreditPump(mux_credit_parent_t *p)
         }
     }
     p->running = false;
+    const bool waiting = ! p->destroyed && p->input_ready;
     if (p->destroyed)
         freeParent(p);
+    else if (! stream && waiting && (! p->received || p->sent))
+        tunnelResumeInput(p->t, parent, ! p->client);
     lineUnref(parent);
+    return waiting ? kInputBlocked : kInputReady;
+}
+
+void muxCreditPump(mux_credit_parent_t *p)
+{
+    discard pump(p, NULL);
 }
 
 void muxCreditStart(mux_credit_parent_t *p)
@@ -1318,21 +1492,8 @@ void muxCreditStart(mux_credit_parent_t *p)
     muxCreditPump(p);
 }
 
-void muxCreditReceive(mux_credit_parent_t *p, sbuf_t *buf)
+input_result_t muxCreditReceive(mux_credit_parent_t *p, stream_input_t *stream)
 {
-    // A deferred pump cannot settle the stream against attached queues
-    // before returning to the loop. Admit only what can remain queued.
-    size_t     room     = p->config.parent_limit;
-    const bool deferred = p->config.memory_budget && ! p->running && p->config.output->pumping;
-    if (p->input_failed || (deferred && ! inputRoom(p, &room)) ||
-        ! splicestreamCanAdmit(p->config.stream, buf, p->config.parent_limit, room))
-    {
-        bufferpoolReuseBuffer(p->pool, buf);
-        p->input_failed = true;
-    }
-    else if (! splicestreamPush(p->config.stream, buf))
-        p->input_failed = true;
-    else
-        p->input_ready = true;
-    muxCreditPump(p);
+    p->input_ready = streamAvailable(stream) != 0;
+    return pump(p, stream);
 }

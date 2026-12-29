@@ -2,6 +2,28 @@
 
 #include "loggers/network_logger.h"
 
+/* Both parsers lend a NUL-terminated field. The response echoes the
+ * configured token, so the client must have offered that exact spelling. */
+bool httpserverOffersWebSocketSubprotocol(const char *value, const char *expected)
+{
+    if (expected == NULL || *expected == '\0')
+        return false;
+
+    const size_t length = strlen(expected);
+    while (*value)
+    {
+        value += strspn(value, " \t,");
+        const char *next = value + strcspn(value, ",");
+        const char *end  = next;
+        while (end > value && (end[-1] == ' ' || end[-1] == '\t'))
+            --end;
+        if ((size_t) (end - value) == length && memoryEqual(value, expected, length))
+            return true;
+        value = next;
+    }
+    return false;
+}
+
 static bool authorityPortIsValid(const char *port)
 {
     assert(port != NULL);

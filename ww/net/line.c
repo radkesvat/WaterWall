@@ -1,11 +1,61 @@
 #include "line.h"
 #include "line_task_internal.h"
-#include "routed_payload.h"
+#include "node_layer_solver.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_route_internal.h"
 
 #include "loggers/internal_logger.h"
 #include "wloop_internal.h"
 #include "worker_messages_internal.h"
+
+/* Only consecutive undecided edges belong to this choice. Stop at the
+ * previous exact selection, particularly at a framing conversion. */
+static void resolveFlexibleEdges(line_t *line, tunnel_t *receiver, uint8_t choice)
+{
+    while (receiver != line->creator)
+    {
+        uint8_t *edge = &line->slot_storage[line->slot_count + receiver->chain_index];
+        if (*edge != kAddressContextTransportBoth)
+            break;
+        *edge    = choice;
+        receiver = lineNeighbor(line, receiver, false);
+    }
+}
+
+void lineCaptureInputTransport(line_t *line, tunnel_t *receiver)
+{
+    const uint8_t offer = addresscontextGetTransportOffer(lineGetDestinationAddressContext(line));
+    line->slot_storage[line->slot_count + receiver->chain_index] = offer;
+    if (offer != kAddressContextTransportBoth)
+        return;
+
+    /* A fixed input side is already unambiguous. For example, an
+     * UdpOverTcpServer can publish UDP inside its own TCP Init. */
+    const unsigned kinds = nodeLayerDeclaredL4Kinds(receiver->node, kTunnelLayerSidePrev);
+    if (kinds == (kNodeLayer4Stream & kNodeLayer4QualifierMask))
+        resolveFlexibleEdges(line, receiver, kAddressContextTransportTcp);
+    else if (kinds == (kNodeLayer4Datagram & kNodeLayer4QualifierMask))
+        resolveFlexibleEdges(line, receiver, kAddressContextTransportUdp);
+}
+
+void lineResolveInputTransport(tunnel_t *self, line_t *line, uint8_t transport)
+{
+    assert(! line->is_packet_line && lineIsOnCurrentWorker(line) && lineTunnelIsAttached(line, self));
+    assert(transport == kAddressContextTransportTcp || transport == kAddressContextTransportUdp);
+    assert(lineInputTransport(line, self, true) == transport ||
+           lineInputTransport(line, self, true) == kAddressContextTransportBoth);
+    resolveFlexibleEdges(line, self, transport);
+}
+
+uint8_t lineSelectInputTransport(tunnel_t *self, line_t *line, uint8_t allowed)
+{
+    assert(! line->is_packet_line && lineIsOnCurrentWorker(line) && lineTunnelIsAttached(line, self));
+    const uint8_t offer  = addresscontextGetTransportOffer(lineGetDestinationAddressContext(line));
+    const uint8_t choice = addresscontextChooseTransport(lineInputTransport(line, self, true) & offer, allowed);
+    if (choice != 0)
+        resolveFlexibleEdges(line, self, choice);
+    return choice;
+}
 
 static void lineFreeCredentialString(char **value, bool secret)
 {
@@ -238,13 +288,13 @@ void lineUnref(line_t *l)
            l->selected_route == NULL && l->pending_init == NULL && l->default_budget.used.charge == 0 &&
            l->directions[0].queued.charge == 0 && l->directions[1].queued.charge == 0 && ! l->blocked_inputs);
 
-    assert(l->feedback_waiters.next == NULL || list_empty(&l->feedback_waiters));
+    assert(l->progress_slots.next == NULL || list_empty(&l->progress_slots));
 
     /* Every line pool in a chain has one item geometry and one shared master.
      * Pool zero is therefore stable allocator metadata even when the line's
      * routing owner differs. It also avoids indexing by pseudo/invalid TLS. */
     generic_pool_t *const provenance_pool = l->pools[0];
-    // Phase bytes survive retirement. Every optional dispatch pointer and protocol byte must be clear.
+    // Phase bytes survive retirement. Transport, dispatch slots and protocol storage must be clear.
     debugAssertZeroBuf(l->slot_storage + l->slot_count,
                        genericpoolGetItemSize(provenance_pool) - offsetof(line_t, slot_storage) - l->slot_count);
 
@@ -366,11 +416,10 @@ typedef struct line_dns_resolve_msg_s
     void            *userdata;
 } line_dns_resolve_msg_t;
 
-static void lineCheckScheduledTaskWorker(worker_t *worker, const line_t *line)
+static void lineCheckScheduledTaskWorker(const worker_t *worker, const line_t *line)
 {
     if (UNLIKELY(worker->wid != lineGetWID(line)))
     {
-        // This would mean the line moved workers after the task was posted. We have never seen that happen.
         LOGF("Worker thread mismatch when running scheduled line task. Expected WID: %u, actual WID: %u",
              lineGetWID(line),
              worker->wid);
@@ -378,17 +427,13 @@ static void lineCheckScheduledTaskWorker(worker_t *worker, const line_t *line)
     }
 }
 
-static line_task_msg_t *lineTaskMessageCreate(line_t *line, tunnel_t *t, LineTaskCancelFn on_cancel)
+/* Return the pooled record before any user callback can schedule again.
+ * The task still owns its line reference and any transferred buffer. */
+static line_task_msg_t takeScheduledTask(void *record)
 {
-    line_task_msg_t *msg = workerMessagePoolAcquire(sizeof(*msg));
-    *msg                 = (line_task_msg_t) {.on_cancel = on_cancel, .tunnel = t, .line = line, .buf = NULL};
-
-    return msg;
-}
-
-static void lineTaskMessageRelease(line_task_msg_t *msg)
-{
-    workerMessagePoolRelease(msg);
+    line_task_msg_t task = *(line_task_msg_t *) record;
+    workerMessagePoolRelease(record);
+    return task;
 }
 
 static void lineReleaseScheduledTaskBuffer(line_t *line, sbuf_t *buf)
@@ -432,114 +477,140 @@ static line_task_cancel_reason_e lineMapWorkerTaskCancelReason(worker_message_ca
     abortProgramNow(1);
 }
 
-static void lineSettleCancelledTask(line_task_msg_t *msg, line_task_cancel_reason_e reason)
+static void lineSettleCancelledTask(const line_task_msg_t *task, line_task_cancel_reason_e reason)
 {
-    LineTaskCancelFn on_cancel = msg->on_cancel;
-    tunnel_t        *t         = msg->tunnel;
-    line_t          *line      = msg->line;
-    sbuf_t          *buf       = msg->buf;
-
-    /* The worker record no longer needs this scheduling record. Return it
-     * before invoking re-entrant user code, retaining all settlement values in
-     * locals and the scheduler's physical line reference until the end. */
-    lineTaskMessageRelease(msg);
-
-    if (on_cancel != NULL)
-    {
-        on_cancel(t, line, reason);
-    }
-
-    lineReleaseScheduledTaskBuffer(line, buf);
-    lineUnref(line);
+    if (task->on_cancel)
+        task->on_cancel(task->tunnel, task->line, reason);
+    lineReleaseScheduledTaskBuffer(task->line, task->buf);
+    lineUnref(task->line);
 }
 
-routing_context_t *lineCapturePayloadRoute(const line_t *line)
-{
-    if (UNLIKELY(! lineIsOnCurrentWorker(line)))
-    {
-        LOGF("Only the line owner may capture its current route");
-        abortProgramNow(1);
-    }
-    const routing_context_t *live = &line->routing_context;
-    if (! line->is_packet_line && (addresscontextGetTransportOffer(&live->dest_ctx) & kAddressContextTransportUdp) == 0)
-        return NULL;
-    routing_context_t *route = memoryAllocate(sizeof(*route));
-    *route                   = routingcontextSnapshot(live);
-    return route;
-}
-
-void lineDiscardPayloadRoute(routing_context_t *route)
-{
-    if (route != NULL)
-    {
-        routingcontextReset(route);
-        memoryFree(route);
-    }
-}
-
-void lineDeliverRoutedPayload(line_t *line, LineTaskFnWithBuf fn, tunnel_t *t, sbuf_t *buf, routing_context_t *route)
+void lineDeliverPayload(line_t *line, LineTaskFnWithBuf fn, tunnel_t *t, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
-    if (route == NULL)
-    {
-        wloop_t *loop = getCurrentWorker()->loop;
-        wloopEnterOperation();
-        fn(t, line, buf);
-        wloopLeaveOperation(loop);
-        return;
-    }
-
-    lineDeliverPayloadSnapshot(line, fn, t, buf, route);
-    memoryFree(route);
-}
-
-void lineDeliverPayloadSnapshot(line_t *line, LineTaskFnWithBuf fn, tunnel_t *t, sbuf_t *buf,
-                                routing_context_t *snapshot)
-{
-    assert(lineIsOnCurrentWorker(line) && lineIsAlive(line));
-    assert(snapshot != NULL || line->is_packet_line);
-    /* A direct handoff can queue a decision or close as well as a reply.
-     * Restore the live route before any of them observes this line. */
-    wloop_t *loop = getCurrentWorker()->loop;
+    wloop_t *loop = getCurrentWorkerLoop();
     wloopEnterOperation();
-    routing_context_t saved = line->routing_context;
-    line->routing_context   = snapshot == NULL ? (routing_context_t) {0} : *snapshot;
-    if (snapshot != NULL)
-        *snapshot = (routing_context_t) {0};
     fn(t, line, buf);
-    /* The callback may retire the last participant. The task or dispatch
-     * still holds the allocation and owns restoration before final release. */
-    routingcontextReset(&line->routing_context);
-    line->routing_context = saved;
     wloopLeaveOperation(loop);
 }
 
 static void lineCleanupScheduledTask(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
+    discard arg2;
     discard arg3;
 
-    lineDiscardPayloadRoute(arg2);
-    lineSettleCancelledTask((line_task_msg_t *) arg1, lineMapWorkerTaskCancelReason(reason));
+    const line_task_msg_t task = takeScheduledTask(arg1);
+    lineSettleCancelledTask(&task, lineMapWorkerTaskCancelReason(reason));
 }
 
-static void lineDnsResolveMsgDestroy(line_dns_resolve_msg_t *msg)
+/* Only registered normal lines have a protocol slot to protect. Raw
+ * allocations and worker packet lines keep their own admission rules. */
+static bool lineRunOwnerCallback(line_t *line, tunnel_t *owner, TunnelCallbackFn run, void *arg)
 {
-    memoryFree(msg);
+    if (line->creator)
+        return tunnelRunRoot(owner, line, run, arg);
+    if (! tunnelDispatchAdmitCallback(line, owner))
+        return false;
+    run(arg);
+    return true;
+}
+
+typedef struct line_dns_result_s
+{
+    line_dns_resolve_msg_t     request;
+    int                        status;
+    const dns_resolved_addr_t *addrs;
+    size_t                     count;
+    dns_resolved_addr_t        owned[];
+} line_dns_result_t;
+
+static void lineInvokeDnsResult(void *arg)
+{
+    const line_dns_result_t      *result  = arg;
+    const line_dns_resolve_msg_t *request = &result->request;
+    request->callback(request->tunnel,
+                      request->line,
+                      request->userdata,
+                      result->status,
+                      ares_strerror(result->status),
+                      result->addrs,
+                      result->count);
+}
+
+static void lineReleaseDnsResult(line_dns_result_t *result)
+{
+    lineUnref(result->request.line);
+    memoryFree(result);
+}
+
+static void lineCancelDnsResult(void *arg, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
+{
+    discard arg2;
+    discard arg3;
+    discard reason;
+    lineReleaseDnsResult(arg);
+}
+
+static void lineRunDnsResult(void *worker, void *arg, void *arg2, void *arg3)
+{
+    discard            arg2;
+    discard            arg3;
+    line_dns_result_t *result = arg;
+    line_t            *line   = result->request.line;
+    lineCheckScheduledTaskWorker(worker, line);
+    // A force-queued message always starts outside the submitting frame.
+    discard tunnelRunRoot(result->request.tunnel, line, lineInvokeDnsResult, result);
+    lineReleaseDnsResult(result);
+}
+
+void lineDeliverDnsResult(line_t *line, tunnel_t *owner, LineDnsResolveFn callback, void *userdata, int status,
+                          const dns_resolved_addr_t *addrs, size_t count)
+{
+    if (asyncdnsStatusIsShutdown(status))
+        return;
+    line_dns_result_t result = {.request = {.callback = callback, .tunnel = owner, .line = line, .userdata = userdata},
+                                .status  = status,
+                                .addrs   = addrs,
+                                .count   = count};
+    if (! line->creator || tunnelDispatchCanStartRoot(line))
+    {
+        discard lineRunOwnerCallback(line, owner, lineInvokeDnsResult, &result);
+        return;
+    }
+    if (! tunnelDispatchAdmitCallback(line, owner))
+        return;
+
+    // A cache hit can complete during Init. The resolver frees its addresses
+    // when this call returns, so a later owner turn needs an independent copy.
+    if (count > (SIZE_MAX - sizeof(result)) / sizeof(*addrs))
+    {
+        tunnelFailLine(owner, line);
+        return;
+    }
+    const size_t       bytes   = count * sizeof(*addrs);
+    line_dns_result_t *pending = memoryAllocate(sizeof(result) + bytes);
+    *pending                   = result;
+    pending->addrs             = count ? pending->owned : NULL;
+    if (count)
+        memoryCopy(pending->owned, addrs, bytes);
+    lineRef(line);
+    if (sendWorkerMessageForceQueueRetainOnRefusal(
+            lineGetWID(line), lineRunDnsResult, lineCancelDnsResult, pending, NULL, NULL) !=
+        kWorkerMessageSubmitAccepted)
+    {
+        lineReleaseDnsResult(pending);
+        tunnelFailLine(owner, line);
+    }
 }
 
 static void lineDnsResolveResult(void *userdata, int status, const char *error, const dns_resolved_addr_t *addrs,
                                  size_t naddrs)
 {
-    line_dns_resolve_msg_t *msg  = userdata;
-    line_t                 *line = msg->line;
-
-    if (! asyncdnsStatusIsShutdown(status) && tunnelDispatchAdmitCallback(line, msg->tunnel))
-    {
-        msg->callback(msg->tunnel, line, msg->userdata, status, error, addrs, naddrs);
-    }
-
-    lineUnref(line);
-    lineDnsResolveMsgDestroy(msg);
+    discard                 error;
+    line_dns_resolve_msg_t *msg = userdata;
+    lineDeliverDnsResult(msg->line, msg->tunnel, msg->callback, msg->userdata, status, addrs, naddrs);
+    lineUnref(msg->line);
+    memoryFree(msg);
 }
 
 static line_task_cancel_reason_e lineTaskUnavailableReason(const line_t *line)
@@ -549,79 +620,43 @@ static line_task_cancel_reason_e lineTaskUnavailableReason(const line_t *line)
     return line->aborting ? kLineTaskCancelLineAborting : kLineTaskCancelTunnelRetired;
 }
 
-/**
- * @brief Execute a scheduled no-buffer line task on the worker thread.
- *
- * @param worker Worker context.
- * @param arg1 Packed task message.
- * @param arg2 Unused.
- * @param arg3 Unused.
- */
-static void lineRunScheduledTaskNoBuf(void *worker, void *arg1, void *arg2, void *arg3)
+static void invokeScheduledTask(void *arg)
+{
+    const line_task_msg_t *task = arg;
+    if (task->buffered)
+        task->callback.with_buf(task->tunnel, task->line, task->buf);
+    else
+        task->callback.no_buf(task->tunnel, task->line);
+}
+
+static void lineRunScheduledTask(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard arg2;
     discard arg3;
-
-    line_task_msg_t *msg  = (line_task_msg_t *) arg1;
-    LineTaskFnNoBuf  task = msg->callback.no_buf;
-    tunnel_t        *t    = msg->tunnel;
-    line_t          *line = msg->line;
-
-    lineCheckScheduledTaskWorker(worker, line);
-
-    if (! tunnelDispatchAdmitCallback(line, t))
-    {
-        lineSettleCancelledTask(msg, lineTaskUnavailableReason(line));
-        return;
-    }
-
-    lineTaskMessageRelease(msg);
-    task(t, line);
-    lineUnref(line);
+    line_task_msg_t task = takeScheduledTask(arg1);
+    lineCheckScheduledTaskWorker(worker, task.line);
+    // Keep the worker's captured batch intact while protecting each task's own slot.
+    if (lineRunOwnerCallback(task.line, task.tunnel, invokeScheduledTask, &task))
+        lineUnref(task.line);
+    else
+        lineSettleCancelledTask(&task, lineTaskUnavailableReason(task.line));
 }
 
-/**
- * @brief Execute a scheduled buffered line task on the worker thread.
- *
- * @param worker Worker context.
- * @param arg1 Packed task message.
- * @param arg2 Optional captured route owned by the task.
- * @param arg3 Unused.
- */
-static void lineRunScheduledTaskWithBuf(void *worker, void *arg1, void *arg2, void *arg3)
+static line_task_submit_result_e lineSubmitTask(line_task_msg_t task, uint32_t delay_ms)
 {
-    discard arg3;
+    const wid_t target       = lineGetWID(task.line);
+    const bool  direct_timer = delay_ms > 0 && currentThreadOwnsWorker(target);
+    lineRetainAllocation(task.line);
+    line_task_msg_t *record = workerMessagePoolAcquire(sizeof(*record));
+    *record                 = task;
 
-    line_task_msg_t  *msg  = (line_task_msg_t *) arg1;
-    LineTaskFnWithBuf task = msg->callback.with_buf;
-    tunnel_t         *t    = msg->tunnel;
-    line_t           *line = msg->line;
-    sbuf_t           *buf  = msg->buf;
-
-    lineCheckScheduledTaskWorker(worker, line);
-
-    if (! tunnelDispatchAdmitCallback(line, t))
-    {
-        lineDiscardPayloadRoute(arg2);
-        lineSettleCancelledTask(msg, lineTaskUnavailableReason(line));
-        return;
-    }
-
-    lineTaskMessageRelease(msg);
-    lineDeliverRoutedPayload(line, task, t, buf, arg2);
-    lineUnref(line);
-}
-
-static line_task_submit_result_e lineMapQueuedTaskSubmitResult(worker_message_submit_result_e result)
-{
+    // Zero delay always queues. A refusal can release both record and line before returning.
+    const worker_message_submit_result_e result = sendWorkerMessageTimedWithCleanup(
+        target, lineRunScheduledTask, lineCleanupScheduledTask, delay_ms, record, NULL, NULL);
     if (result == kWorkerMessageSubmitAccepted)
-    {
-        return kLineTaskSubmitAcceptedAsync;
-    }
+        return direct_timer ? kLineTaskSubmitTimerArmed : kLineTaskSubmitAcceptedAsync;
     if (result == kWorkerMessageSubmitRejectedCleanupRan)
-    {
         return kLineTaskSubmitRejectedSettled;
-    }
 
     LOGF("Line: cleanup-owned worker submission unexpectedly retained caller ownership");
     abortProgramNow(1);
@@ -630,83 +665,28 @@ static line_task_submit_result_e lineMapQueuedTaskSubmitResult(worker_message_su
 line_task_submit_result_e lineScheduleTask(line_t *const line, LineTaskFnNoBuf task, tunnel_t *t,
                                            LineTaskCancelFn on_cancel)
 {
-    const wid_t target_wid = lineGetWID(line);
-    lineRetainAllocation(line);
-
-    line_task_msg_t *msg = lineTaskMessageCreate(line, t, on_cancel);
-    msg->callback.no_buf = task;
-
-    /* A refusal may synchronously cancel, free msg, and destroy line. Only the
-     * captured target and generic submission result remain valid afterward. */
-    const worker_message_submit_result_e result = sendWorkerMessageForceQueueWithCleanup(
-        target_wid, lineRunScheduledTaskNoBuf, lineCleanupScheduledTask, msg, NULL, NULL);
-    return lineMapQueuedTaskSubmitResult(result);
+    return lineScheduleDelayedTask(line, task, 0, t, on_cancel);
 }
 
 line_task_submit_result_e lineScheduleDelayedTask(line_t *const line, LineTaskFnNoBuf task, uint32_t delay_ms,
                                                   tunnel_t *t, LineTaskCancelFn on_cancel)
 {
-    const wid_t target_wid      = lineGetWID(line);
-    const bool  timer_is_direct = delay_ms > 0 && currentThreadOwnsWorker(target_wid);
-    lineRetainAllocation(line);
-
-    line_task_msg_t *msg = lineTaskMessageCreate(line, t, on_cancel);
-    msg->callback.no_buf = task;
-
-    const worker_message_submit_result_e result = sendWorkerMessageTimedWithCleanup(
-        target_wid, lineRunScheduledTaskNoBuf, lineCleanupScheduledTask, delay_ms, (void *) msg, NULL, NULL);
-    const line_task_submit_result_e mapped = lineMapQueuedTaskSubmitResult(result);
-    if (mapped == kLineTaskSubmitAcceptedAsync && timer_is_direct)
-    {
-        return kLineTaskSubmitTimerArmed;
-    }
-    return mapped;
+    const line_task_msg_t msg = {.line = line, .tunnel = t, .callback.no_buf = task, .on_cancel = on_cancel};
+    return lineSubmitTask(msg, delay_ms);
 }
 
-static line_task_submit_result_e lineScheduleBufferedTask(line_t *line, LineTaskFnWithBuf task, uint32_t delay_ms,
-                                                          tunnel_t *t, sbuf_t *buf, LineTaskCancelFn on_cancel,
-                                                          routing_context_t *route)
+line_task_submit_result_e lineScheduleDelayedTaskWithBuf(line_t *line, LineTaskFnWithBuf task, uint32_t delay_ms,
+                                                         tunnel_t *t, sbuf_t *buf, LineTaskCancelFn on_cancel)
 {
-    const wid_t target_wid      = lineGetWID(line);
-    const bool  timer_is_direct = delay_ms > 0 && currentThreadOwnsWorker(target_wid);
-    lineRetainAllocation(line);
-
-    line_task_msg_t *msg   = lineTaskMessageCreate(line, t, on_cancel);
-    msg->callback.with_buf = task;
-    msg->buf               = buf;
-
-    if (delay_ms == 0)
-    {
-        const worker_message_submit_result_e queued = sendWorkerMessageForceQueueWithCleanup(
-            target_wid, lineRunScheduledTaskWithBuf, lineCleanupScheduledTask, msg, route, NULL);
-        return lineMapQueuedTaskSubmitResult(queued);
-    }
-    const worker_message_submit_result_e result = sendWorkerMessageTimedWithCleanup(
-        target_wid, lineRunScheduledTaskWithBuf, lineCleanupScheduledTask, delay_ms, (void *) msg, route, NULL);
-    const line_task_submit_result_e mapped = lineMapQueuedTaskSubmitResult(result);
-    if (mapped == kLineTaskSubmitAcceptedAsync && timer_is_direct)
-    {
-        return kLineTaskSubmitTimerArmed;
-    }
-    return mapped;
+    const line_task_msg_t msg = {
+        .line = line, .tunnel = t, .callback.with_buf = task, .buffered = true, .buf = buf, .on_cancel = on_cancel};
+    return lineSubmitTask(msg, delay_ms);
 }
 
 line_task_submit_result_e lineScheduleTaskWithBuf(line_t *const line, LineTaskFnWithBuf task, tunnel_t *t, sbuf_t *buf,
                                                   LineTaskCancelFn on_cancel)
 {
-    return lineScheduleBufferedTask(line, task, 0, t, buf, on_cancel, NULL);
-}
-
-line_task_submit_result_e lineScheduleDelayedTaskWithBuf(line_t *const line, LineTaskFnWithBuf task, uint32_t delay_ms,
-                                                         tunnel_t *t, sbuf_t *buf, LineTaskCancelFn on_cancel)
-{
-    return lineScheduleBufferedTask(line, task, delay_ms, t, buf, on_cancel, NULL);
-}
-
-line_task_submit_result_e lineScheduleRoutedTaskWithBuf(line_t *line, LineTaskFnWithBuf task, uint32_t delay_ms,
-                                                        tunnel_t *t, sbuf_t *buf, LineTaskCancelFn on_cancel)
-{
-    return lineScheduleBufferedTask(line, task, delay_ms, t, buf, on_cancel, lineCapturePayloadRoute(line));
+    return lineScheduleDelayedTaskWithBuf(line, task, 0, t, buf, on_cancel);
 }
 
 int lineResolveDomainOnResolverFamilyAsync(line_t *const line, dns_resolver_t *resolver, const char *domain,
@@ -752,7 +732,7 @@ int lineResolveDomainOnResolverFamilyAsync(line_t *const line, dns_resolver_t *r
     if (rc != ARES_SUCCESS)
     {
         lineUnref(line);
-        lineDnsResolveMsgDestroy(msg);
+        memoryFree(msg);
         return rc;
     }
 

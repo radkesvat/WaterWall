@@ -1,7 +1,7 @@
 /*
  * Covers: both directions on one chain-owned packet line. Sample holds and
  * references inside the endpoint so a temporary synchronous retain is visible.
- * Cases: testPacketTunnelLifecycleCallbacksPassThrough, testFragmentPolicySettings
+ * Cases: testPacketTunnelLifecycleCallbacksPassThrough, testAnchorPublication, testFragmentPolicySettings
  * CTest: waterwall.packet_tunnel_unit
  */
 #include "wwapi.h"
@@ -71,10 +71,10 @@ static void installRecorders(tunnel_t *t)
     t->fnEstD    = recordEst;
     t->fnFinishU = recordFinish;
     t->fnFinishD = recordFinish;
-    t->fnPauseU  = recordPause;
-    t->fnPauseD  = recordPause;
-    t->fnResumeU = recordResume;
-    t->fnResumeD = recordResume;
+    t->fnPacketPauseU  = recordPause;
+    t->fnPacketPauseD  = recordPause;
+    t->fnPacketResumeU = recordResume;
+    t->fnPacketResumeD = recordResume;
 }
 
 static void testPacketTunnelLifecycleCallbacksPassThrough(void)
@@ -100,8 +100,8 @@ static void testPacketTunnelLifecycleCallbacksPassThrough(void)
         lifecycle_callback_t upstream, downstream;
     } events[] = {{kCallbackInit, tunnelUpstreamInit, tunnelDownstreamInit},
                   {kCallbackEst, tunnelUpstreamEst, tunnelDownstreamEst},
-                  {kCallbackPause, tunnelUpstreamPause, tunnelDownstreamPause},
-                  {kCallbackResume, tunnelUpstreamResume, tunnelDownstreamResume},
+                  {kCallbackPause, tunnelPacketUpstreamPause, tunnelPacketDownstreamPause},
+                  {kCallbackResume, tunnelPacketUpstreamResume, tunnelPacketDownstreamResume},
                   {kCallbackFinish, tunnelUpstreamFinish, tunnelDownstreamFinish}};
     // Both Init directions and both Finish directions reuse the very same line.
     for (unsigned bypass = 0; bypass < 2; ++bypass)
@@ -313,11 +313,58 @@ static void testOpaqueFlowModeSettings(void)
     }
 }
 
-static void unusedAnchorPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t unusedAnchorPayload(tunnel_t *t, line_t *line, input_t *input)
 {
     discard t;
     discard line;
-    discard buf;
+    inputDrop(input);
+    return kInputReady;
+}
+
+static sbuf_t *published_packet;
+
+static input_result_t receiveAnchorPacket(tunnel_t *t, line_t *line, input_t *input)
+{
+    require(t == observed_tunnel && line == observed_line, "device publication selected the wrong target");
+    require(! inputStream(input) && inputHasItem(input) && ! inputIsRetry(input),
+            "a device packet became a stream fragment or a retry");
+    sbuf_t *packet = inputTake(input);
+    require(packet == published_packet && sbufGetRecalculateChecksum(packet) && ! inputHasItem(input),
+            "packet relay changed the buffer, checksum request or item boundary");
+    published_packet = NULL;
+    lineReuseBuffer(line, packet);
+    return kInputReady;
+}
+
+static void testAnchorPublication(void)
+{
+    tunnel_t *left  = packettunnelCreate(NULL, sizeof(packet_lifecycle_anchor_t), 0);
+    tunnel_t *relay = tunnelCreate(NULL, 0, 0);
+    tunnel_t *right = packettunnelCreate(NULL, sizeof(packet_lifecycle_anchor_t), 0);
+    require(left && relay && right, "could not create device anchors");
+    tunnelBind(left, relay);
+    tunnelBind(relay, right);
+    require(packettunnelConfigureLifecycleAnchor(
+                left, "left", receiveAnchorPacket, kPacketLifecycleAnchorPublishUpstream) &&
+                packettunnelConfigureLifecycleAnchor(
+                    right, "right", receiveAnchorPacket, kPacketLifecycleAnchorPublishDownstream) &&
+                packettunnelLifecycleAnchorBind(left) && packettunnelLifecycleAnchorBind(right),
+            "could not bind device publication");
+    tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {left, relay, right}, 3, true);
+    observed_line         = tunnelchainGetWorkerPacketLine(chain, 0);
+    for (unsigned up = 0; up < 2; ++up)
+    {
+        observed_tunnel  = up ? right : left;
+        published_packet = makeChecksumPacket();
+        sbufSetRecalculateChecksum(published_packet, true);
+        packettunnelLifecycleAnchorPublish(up ? left : right, observed_line, published_packet);
+        require(! published_packet, "device publication failed to settle the packet");
+        twfRequirePacketHold(observed_line);
+    }
+    twfChainDestroy(chain);
+    tunnelDestroy(right);
+    tunnelDestroy(relay);
+    tunnelDestroy(left);
 }
 
 static void testOpaqueFlowModeResolution(void)
@@ -398,6 +445,7 @@ int main(void)
     twf_packet_workers_t workers;
     twfPacketWorkersSetup(&workers);
     testPacketTunnelLifecycleCallbacksPassThrough();
+    testAnchorPublication();
     twfPacketWorkersTeardown(&workers);
     testFragmentPolicySettings();
     testOpaqueFlowModeSettings();

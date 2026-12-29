@@ -1,6 +1,6 @@
 #include "structure.h"
 
-#include "routed_payload.h"
+#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
 
@@ -17,27 +17,17 @@ enum
 
 struct ptc_output_record_s
 {
-    routing_context_t    route;
     uint64_t             epoch;
     ptc_output_record_t *next;
     sbuf_t              *buf;
     size_t               charge;
 };
 
-static void ptcOutputRecordDestroy(ptc_output_record_t *record)
-{
-    if (record != NULL)
-    {
-        routingcontextReset(&record->route);
-        memoryFree(record);
-    }
-}
-
 static void ptcEmitPacketCleanup(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
     discard reason;
     discard arg1;
-    ptcOutputRecordDestroy(arg3);
+    memoryFree(arg3);
     sbufDestroy(arg2);
 }
 
@@ -65,9 +55,8 @@ static void ptcPublishOutput(tunnel_t *t, line_t *packet_line, sbuf_t *buf, ptc_
     if (record != NULL && ! ptcPacketEpochValid(t, buf, true, record->epoch))
         lineReuseBuffer(packet_line, buf);
     else
-        lineDeliverPayloadSnapshot(
-            packet_line, ptcEmitPacketBufferAdmitted, t, buf, record == NULL ? NULL : &record->route);
-    ptcOutputRecordDestroy(record);
+        lineDeliverPayload(packet_line, ptcEmitPacketBufferAdmitted, t, buf);
+    memoryFree(record);
 }
 
 static ptc_output_record_t *ptcPopScopedOutput(interface_route_context_t *route)
@@ -90,7 +79,7 @@ static void ptcCancelScopedOutput(interface_route_context_t *route)
     {
         ptc_output_record_t *record = ptcPopScopedOutput(route);
         sbufDestroy(record->buf);
-        ptcOutputRecordDestroy(record);
+        memoryFree(record);
     }
 }
 
@@ -115,7 +104,7 @@ static void ptcFlushScopedOutput(void *userdata)
         else
         {
             sbufDestroy(record->buf);
-            ptcOutputRecordDestroy(record);
+            memoryFree(record);
         }
         quiescenceGateLeave(&state->output_gate);
     }
@@ -126,7 +115,7 @@ static void ptcFlushScopedOutput(void *userdata)
 
 static bool ptcQueueScopedOutput(interface_route_context_t *route, sbuf_t *buf, ptc_output_record_t *record)
 {
-    const size_t extra  = sizeof(*record) - sizeof(record->route) + routingcontextSnapshotCharge(&record->route);
+    const size_t extra  = sizeof(*record);
     const size_t charge = sbufGetAllocationCharge(buf);
     if (route->output_count == kPtcScopedOutputEntries || charge > kPtcScopedOutputCharge - route->output_charge ||
         extra > kPtcScopedOutputCharge - route->output_charge - charge)
@@ -155,7 +144,7 @@ static void ptcEmitPacketOnWorker(void *worker_arg, void *arg1, void *arg2, void
     ptc_tstate_t *state = tunnelGetState(t);
     if (UNLIKELY(! quiescenceGateEnter(&state->output_gate)))
     {
-        ptcOutputRecordDestroy(record);
+        memoryFree(record);
         bufferpoolReuseBuffer(worker->buffer_pool, buf);
         return;
     }
@@ -182,7 +171,7 @@ static void ptcEmitPacketOnWorker(void *worker_arg, void *arg1, void *arg2, void
         }
     }
     quiescenceGateLeave(&state->output_gate);
-    ptcOutputRecordDestroy(record);
+    memoryFree(record);
     bufferpoolReuseBuffer(worker->buffer_pool, buf);
 }
 
@@ -475,11 +464,10 @@ err_t ptcNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
     /* Arbitrary neighbours can reenter TCP input scratch. Queue the same sbuf;
      * synchronous refusal and foreign cancellation destroy it exactly once. */
     ptc_output_record_t *record = NULL;
-    if (captured_epoch != 0 || lineHasPacketRoute(packet_line))
+    if (captured_epoch != 0)
     {
         record        = memoryAllocateZero(sizeof(*record));
         record->epoch = captured_epoch;
-        record->route = routingcontextSnapshot(&packet_line->routing_context);
     }
     const worker_message_submit_result_e queued =
         sendWorkerMessageForceQueueWithCleanup(packet_wid, ptcEmitPacketOnWorker, ptcEmitPacketCleanup, t, buf, record);

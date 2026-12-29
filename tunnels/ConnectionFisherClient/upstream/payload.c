@@ -1,60 +1,65 @@
+#include "../../Internals/paired_streams.h"
 #include "structure.h"
+#include "tunnel_stream.h"
 
-#include "loggers/network_logger.h"
-
-void connectionfisherclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t connectionfisherclientTunnelUpstreamPayload(tunnel_t *t, line_t *line, input_t *input)
 {
-    connectionfisherclient_lstate_t *ls = lineGetState(l, t);
-
+    connectionfisherclient_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kConnectionFisherClientRoleMain);
-    if (ls->open_child_count == 0)
+    if (! ls->open_child_count)
     {
-        /* A competing loss has withdrawn the last candidate. */
-        lineReuseBuffer(l, buf);
-        return;
-    }
-    if (ls->selected_child != NULL && ! ls->pause_sent_to_prev)
-    {
-        if (tunnelSubmitPayload(t, ls->selected_child, true, buf, NULL, NULL) == kTunnelPayloadRefused)
-            tunnelFailLine(t, l);
-        return;
+        if (inputHasItem(input))
+            inputDrop(input);
+        return kInputReady;
     }
 
-    if (UNLIKELY(sbufGetLength(buf) == 0))
+    line_t *winner = ls->selected_child;
+    if (winner && ! inputIsRetry(input) && ! tunnelInputReleasing(t, line, true) &&
+        ! tunnelConsumerPaused(t, winner, true) && tunnelStreamItemFits(input))
     {
-        lineReuseBuffer(l, buf);
-        if (ls->selected_child != NULL)
-            connectionfisherclientScheduleUploadDrain(lineGetState(ls->selected_child, t));
-        return;
+        if (tunnelSubmitPayload(t, winner, true, inputTake(input), NULL, NULL) == kTunnelPayloadRefused)
+            tunnelFailLine(t, line);
+        return kInputReady;
     }
-    if (UNLIKELY(sbufGetLength(buf) > kConnectionFisherMaxPendingUpBytes - bufferqueueGetLength(&ls->pending_up) ||
-                 bufferqueueGetCharge(&ls->pending_up) > kConnectionFisherMaxPendingCharge ||
-                 sbufGetQueueCharge(buf) > kConnectionFisherMaxPendingCharge - bufferqueueGetCharge(&ls->pending_up) ||
-                 ! bufferqueueTryPushBack(&ls->pending_up, &buf)))
+
+    // Before selection the candidate replies and the original selection
+    // timer own the wake. Keep exactly one unresolved delivery on main.
+    stream_input_t *stream = inputStream(input);
+    streamDiscardEmpty(stream);
+    if (! winner)
+        return inputHasItem(input) ? kInputBlocked : kInputReady;
+    if (! tunnelDispatchAdmitCallback(winner, t))
     {
-        const size_t pending_bytes   = bufferqueueGetLength(&ls->pending_up);
-        const size_t pending_charge  = bufferqueueGetCharge(&ls->pending_up);
-        const size_t incoming_bytes  = sbufGetLength(buf);
-        const size_t incoming_charge = sbufGetQueueCharge(buf);
-        LOGW("ConnectionFisherClient: closing connection: pending upstream payload %s "
-             "(queued_bytes=%zu, incoming_bytes=%zu, limit_bytes=%u, queued_charge_bytes=%zu, "
-             "incoming_charge_bytes=%zu, limit_charge_bytes=%u)",
-             incoming_bytes > kConnectionFisherMaxPendingUpBytes - pending_bytes ? "byte limit exceeded"
-             : pending_charge > kConnectionFisherMaxPendingCharge ||
-                     incoming_charge > kConnectionFisherMaxPendingCharge - pending_charge
-                 ? "storage charge limit exceeded"
-                 : "queue admission failed",
-             pending_bytes,
-             incoming_bytes,
-             (unsigned) kConnectionFisherMaxPendingUpBytes,
-             pending_charge,
-             incoming_charge,
-             (unsigned) kConnectionFisherMaxPendingCharge);
-        lineReuseBuffer(l, buf);
-        tunnelFailLine(t, l);
-        return;
+        tunnelFailLine(t, line);
+        return kInputReady;
     }
-    connectionfisherclientPauseMain(t, l);
-    if (ls->selected_child != NULL)
-        connectionfisherclientScheduleUploadDrain(lineGetState(ls->selected_child, t));
+    if (tunnelDeliveryPending(winner, true))
+    {
+        if (! tunnelNotifyDelivery(t, winner, true, false))
+            tunnelFailLine(t, line);
+        return kInputBlocked;
+    }
+    if (pairedWaitWritable(t, winner, true))
+        return kInputBlocked;
+    if (! inputHasItem(input))
+        return kInputReady;
+
+    // Submit one bounded piece per delivery turn. The final confirmation
+    // also runs through this callback, then WW can replay later uploads.
+    sbuf_t *piece = streamTakeBytes(stream, min(streamAvailable(stream), (size_t) kTunnelPayloadHandoffBytes));
+    if (! piece)
+        return kInputReady;
+    if (tunnelSubmitPayload(t, winner, true, piece, NULL, NULL) == kTunnelPayloadRefused)
+    {
+        tunnelFailLine(t, line);
+        return kInputReady;
+    }
+    if (inputHasItem(input))
+        connectionfisherclientScheduleUploadDrain(lineGetState(winner, t));
+    else if (! tunnelNotifyDelivery(t, winner, true, false))
+    {
+        tunnelFailLine(t, line);
+        return kInputReady;
+    }
+    return kInputBlocked;
 }

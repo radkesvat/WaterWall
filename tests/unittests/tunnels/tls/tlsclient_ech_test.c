@@ -77,8 +77,9 @@ static void nextInit(tunnel_t *t, line_t *line)
     ++active_fixture->init_count;
 }
 
-static void nextPayload(tunnel_t *t, line_t *line, sbuf_t *buffer)
+static input_result_t nextPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t        *buffer = inputTake(input);
     discard        t;
     ech_fixture_t *f   = active_fixture;
     uint32_t       len = sbufGetLength(buffer);
@@ -91,15 +92,18 @@ static void nextPayload(tunnel_t *t, line_t *line, sbuf_t *buffer)
     require(BIO_write(SSL_get_rbio(f->server), sbufGetRawPtr(buffer), (int) len) == (int) len,
             "server BIO rejected client wire output");
     lineReuseBuffer(line, buffer);
+    return kInputReady;
 }
 
-static void prevPayload(tunnel_t *t, line_t *line, sbuf_t *buffer)
+static input_result_t prevPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buffer = inputTake(input);
     discard t;
     active_fixture->plaintext_bytes += sbufGetLength(buffer);
     require(sbufGetLength(buffer) == 4 && memoryCompare(sbufGetRawPtr(buffer), "pong", 4) == 0,
             "ordinary TLS connection delivered incorrect application data");
     lineReuseBuffer(line, buffer);
+    return kInputReady;
 }
 
 static void nextFinish(tunnel_t *t, line_t *line)
@@ -444,8 +448,6 @@ static void fixtureSetup(ech_fixture_t *f, bool correct_keys, bool secret_certif
     f->prev->fnFinishD  = prevFinish;
     tunnel_t *path[]    = {f->prev, f->tls, f->next};
     f->chain            = twfChainCreate(path, ARRAY_SIZE(path), false);
-    f->prev->fnPauseD   = nextFinish;
-    f->prev->fnResumeD  = nextFinish;
 }
 
 static void requireWireHello(const sbuf_t *hello, const char *expected_name)

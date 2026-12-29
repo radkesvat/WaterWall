@@ -2,7 +2,7 @@
 #include "DomainResolver/interface.h"
 #include "ProxyClientCommon/first_payload_window.h"
 #include "VmessCommon/record_reader.h"
-#include "tunnel_input_hold.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum vmessclient_protocol_e
@@ -31,8 +31,6 @@ typedef enum vmessclient_close_origin_e
 } vmessclient_close_origin_t;
 enum
 {
-    kVmessClientMaxOrderBytes   = 2 * 1024 * 1024,
-    kVmessClientMaxOrderCharge  = 8 * 1024 * 1024,
     kVmessClientUdpBurst        = 64,
     kVmessClientUuidLen         = 16
 };
@@ -63,18 +61,15 @@ typedef struct vmessclient_stats_s
 typedef struct vmessclient_tstate_s
 {
     dns_policy_t           dns_policy;
-    node_t                 domain_resolver_node;
-    tunnel_t              *domain_resolver_tunnel;
-    struct cJSON          *domain_resolver_settings;
+    node_t                 domain_resolver;
     address_context_t      target_addr;
     vmess_prepared_key_t   key;
     uint8_t                uuid[kVmessClientUuidLen];
-    int                    domain_strategy;
     uint32_t               target_addr_source, target_port_source;
     vmessclient_protocol_t protocol;
     uint32_t               first_payload_timeout_ms;
     uint8_t                security, options, framing_transports;
-    bool                   verbose, resolve_domains, send_termination, packetaddr, security_auto;
+    bool                   verbose, send_termination, packetaddr, security_auto;
     vmess_counter_policy_t counter_policy;
     vmessclient_stats_t    stats;
 } vmessclient_tstate_t;
@@ -87,23 +82,13 @@ typedef struct vmessclient_lstate_s
     vmessclient_phase_t         phase;
     address_context_t           target_addr;
     first_payload_window_t      first_payload;
-    bool                        request_sent, carrier_paused;
+    bool                        request_sent;
     bool                        response_complete;
-    tunnel_feedback_wait_t      input_ready;
-    tunnel_input_hold_t         input_hold;
-    tunnel_feedback_wait_t      due_wake;
-    wloop_deferred_t            input_wake;
     bool                        stats_counted, reason_recorded;
     vmess_packet_addr_t         packet_target;
     vmess_body_ctx_t            output_crypto, input_crypto;
     uint8_t                     response_key[16], response_iv[16], response_marker;
-    buffer_queue_t              pending_down;
-    buffer_budget_t             upstream_budget, downstream_budget;
-    buffer_budget_reservation_t input_reservation;
-    sbuf_t                     *receive_head;
-    vmess_record_reader_t       record_reader;
-    uint8_t                     header[VMESS_RESPONSE_WIRE_MAX];
-    uint16_t                    header_filled, response_length;
+    uint16_t                    response_length;
 } vmessclient_lstate_t;
 enum
 {

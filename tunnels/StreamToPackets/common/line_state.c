@@ -7,15 +7,9 @@
  * worker packet lines are pure forwarding targets for this tunnel: they get no
  * parser, no registry identity, and no routing role.
  */
-void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls, buffer_pool_t *pool)
+void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls)
 {
-    *ls = (streamtopackets_lstate_t) {.read_stream       = bufferstreamCreate(pool, 0),
-                                      .line_id           = 0,
-                                      .source_generation = 0,
-                                      .tracked           = false,
-                                      .active            = false,
-                                      .write_paused      = false};
-    ipv4streamInputInit(&ls->read_input);
+    *ls = (streamtopackets_lstate_t) {0};
     bufferbudgetInit(&ls->writer.budget,
                      (buffer_budget_cost_t) {kStreamToPacketsWriteBytes, kStreamToPacketsWriteCharge});
     bufferqueueInitEmpty(&ls->writer.pending);
@@ -24,15 +18,14 @@ void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls, buffer_poo
 
 void streamtopacketsLinestateDestroy(streamtopackets_lstate_t *ls)
 {
-    tunnelCancelFeedback(&ls->writer.writable);
-    tunnelCancelFeedback(&ls->writer.pong);
-    if (wloopDeferPending(&ls->writer.wake))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->writer.wake);
     bufferqueueDestroy(&ls->writer.pending);
     bufferbudgetAssertEmpty(&ls->writer.budget);
-    lineDiscardPayloadRoute(ls->writer.route);
-    ipv4streamInputDestroy(&ls->read_input);
-    bufferstreamDestroy(&ls->read_stream);
+    discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->read_input.wake);
+    tunnelCancelDrain(&ls->read_input.drain);
+    if (ls->read_input.ready)
+        bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), ls->read_input.ready);
+    if (ls->read_input.record)
+        bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), ls->read_input.record);
     lineZeroState(ls, sizeof(*ls));
 }
 

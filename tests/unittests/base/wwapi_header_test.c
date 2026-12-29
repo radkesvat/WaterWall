@@ -1,11 +1,8 @@
 /*
- * Covers: wwapi header; the explicit inputs, callbacks and expected results below define this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Checks: Exact return/byte/order and resource-count oracles in the explicit case bodies.
- * Limits: Standalone compile/link/API probe: retain its original library boundary; runtime assertion
- * support is intentionally omitted where it would invalidate the probe.
  * CTest: waterwall.wwapi_header_unit
+ * Check wwapi.h before optional headers can supply missing declarations.
+ * The portable target also compiles each header alone to catch indirect
+ * imports. Leave test support out and choose a logger after both groups.
  */
 #include "wwapi.h"
 
@@ -14,6 +11,71 @@
     defined(LOGW) || defined(LOGE) || defined(LOGF)
 #error "wwapi.h must not include logging headers or select a logger"
 #endif
+
+_Static_assert(_Generic(((tunnel_t *) 0)->fnPayloadU,
+                   input_result_t (*)(tunnel_t *, line_t *, input_t *): 1,
+                   default: 0),
+               "receivers borrow input and return readiness");
+_Static_assert(_Generic(((tunnel_t *) 0)->fnPayloadD, TunnelFlowRoutinePayload: 1, default: 0),
+               "both directions must share one receiving signature");
+_Static_assert(_Generic(&tunnelNextUpstreamPayload, TunnelPayloadSender: 1, default: 0),
+               "upstream sends must still transfer an owned buffer");
+_Static_assert(_Generic(&tunnelPrevDownstreamPayload, void (*)(tunnel_t *, line_t *, sbuf_t *): 1, default: 0),
+               "downstream sends must still transfer an owned buffer");
+_Static_assert(_Generic(((packet_lifecycle_anchor_t *) 0)->publication_callback, TunnelPayloadSender: 1, default: 0),
+               "packet device publication must use the owned sender signature");
+_Static_assert(_Generic(&tunnelInput, input_t *(*) (tunnel_t *, line_t *, bool): 1, default: 0) &&
+                   _Generic(&tunnelResumeInput, void (*)(tunnel_t *, line_t *, bool): 1, default: 0) &&
+                   _Generic(&tunnelYieldInput, void (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "WW must expose input to the owning handler and support directional wakeups");
+_Static_assert(_Generic(&lineResolveInputTransport, void (*)(tunnel_t *, line_t *, uint8_t): 1, default: 0) &&
+                   _Generic(&lineSelectInputTransport, uint8_t (*)(tunnel_t *, line_t *, uint8_t): 1, default: 0),
+               "nodes can resolve a pending transport explicitly or by selecting an allowed protocol");
+_Static_assert(_Generic((stream_input_t *) 0, input_t *: 0, default: 1),
+               "byte operations must require the distinct stream view");
+_Static_assert(_Generic(&inputHasItem, bool (*)(const input_t *): 1, default: 0),
+               "input presence must be independent of length");
+_Static_assert(_Generic(&inputForward, void (*)(input_t *): 1, default: 0) &&
+                   _Generic(&inputDrop, void (*)(input_t *): 1, default: 0) &&
+                   _Generic(&inputTake, sbuf_t *(*) (input_t *): 1, default: 0),
+               "item operations must use the common view");
+_Static_assert(_Generic(&inputStream, stream_input_t *(*) (input_t *): 1, default: 0) &&
+                   _Generic(&streamAvailable, size_t (*)(const stream_input_t *): 1, default: 0) &&
+                   _Generic(&streamPeek, const uint8_t *(*) (stream_input_t *, size_t): 1, default: 0) &&
+                   _Generic(&streamConsume, void (*)(stream_input_t *, size_t): 1, default: 0) &&
+                   _Generic(&streamTakeBytes, sbuf_t *(*) (stream_input_t *, size_t): 1, default: 0),
+               "wwapi.h must expose typed stream operations");
+
+_Static_assert(_Generic(((tunnel_t *) 0)->onRetryUpstream, TunnelProgressFn: 1, default: 0),
+               "wwapi.h must expose the upstream retry");
+_Static_assert(_Generic(((tunnel_t *) 0)->onRetryDownstream, TunnelProgressFn: 1, default: 0),
+               "wwapi.h must expose the downstream retry");
+_Static_assert(_Generic(&tunnelHoldInput, void (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "wwapi.h must expose managed input holds");
+_Static_assert(_Generic(&tunnelReleaseInput, void (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "wwapi.h must expose managed input releases");
+_Static_assert(_Generic(&tunnelRunCallback,
+                   tunnel_callback_result_t (*)(tunnel_t *, line_t *, TunnelCallbackFn, void *): 1,
+                   default: 0),
+               "wwapi.h must expose protected callbacks");
+_Static_assert(_Generic(&tunnelProduce, tunnel_progress_t (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "wwapi.h must expose producer checks");
+_Static_assert(_Generic(&tunnelWrite, tunnel_progress_t (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "wwapi.h must expose writer checks");
+_Static_assert(_Generic(&tunnelHoldUpstreamInput, TunnelProgressFn: 1, default: 0),
+               "wwapi.h must expose directional input holds");
+_Static_assert(_Generic(&tunnelReleaseDownstreamInput, TunnelProgressFn: 1, default: 0),
+               "wwapi.h must expose directional input releases");
+_Static_assert(_Generic(&tunnelProduceDownstream, tunnel_progress_t (*)(tunnel_t *, line_t *): 1, default: 0),
+               "wwapi.h must expose directional producer checks");
+_Static_assert(_Generic(&tunnelWriteUpstream, tunnel_progress_t (*)(tunnel_t *, line_t *): 1, default: 0),
+               "wwapi.h must expose directional writer checks");
+_Static_assert(_Generic(&tunnelCancelRetry, void (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "wwapi.h must expose retry cancellation");
+_Static_assert(_Generic(&tunnelCancelUpstreamRetry, TunnelProgressFn: 1, default: 0),
+               "wwapi.h must expose upstream retry cancellation");
+_Static_assert(_Generic(&tunnelCancelDownstreamRetry, TunnelProgressFn: 1, default: 0),
+               "wwapi.h must expose downstream retry cancellation");
 
 _Static_assert(_Generic(&wwLwipRuntimeGet, ww_lwip_engine_t *(*) (uint8_t): 1, default: 0),
                "wwapi.h must expose the lwIP runtime API");
@@ -25,12 +87,67 @@ _Static_assert(_Generic(&bufferreaderTakeBody, sbuf_t *(*) (buffer_reader_t *, u
                "wwapi.h must expose staged buffer reading");
 _Static_assert(_Generic(&ratebucketInit, void (*)(rate_bucket_t *, uint64_t): 1, default: 0),
                "wwapi.h must expose rate buckets");
-_Static_assert(_Generic(&trafficshaperPending, size_t (*)(const traffic_shaper_t *): 1, default: 0),
-               "wwapi.h must expose traffic shaping");
 _Static_assert(_Generic(&packetAffinityCreate, packet_affinity_t *(*) (tunnel_t *, LineTaskFnWithBuf): 1, default: 0),
                "wwapi.h must expose packet affinity");
 _Static_assert(_Generic(&configLexicalCheckEncoding, bool (*)(const char *, size_t): 1, default: 0),
                "wwapi.h must expose configuration lexical checks");
+
+_Static_assert(_Generic(&lineSetWatchEOFWhilePaused, void (*)(line_t *, bool): 1, default: 0),
+               "wwapi.h must expose the listener EOF watch request");
+
+/* Opt-in services must also leave logger selection to the caller. */
+#include "net/tunnel_flow_advanced.h"
+
+_Static_assert(_Generic(&tunnelRequireControlInput, void (*)(tunnel_t *, line_t *, bool, bool): 1, default: 0),
+               "tunnel_flow_advanced.h must expose protocol control input");
+_Static_assert(_Generic(&tunnelHoldPressure, void (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "tunnel_flow_advanced.h must expose pressure-only holds");
+_Static_assert(_Generic(&tunnelReleaseInputThen, void (*)(tunnel_t *, line_t *, bool, TunnelProgressFn): 1, default: 0),
+               "tunnel_flow_advanced.h must expose release completion");
+_Static_assert(_Generic(&tunnelReleaseStartupInputThen,
+                   void (*)(tunnel_t *, line_t *, TunnelProgressFn): 1,
+                   default: 0),
+               "tunnel_flow_advanced.h must expose startup release completion");
+_Static_assert(_Generic(&tunnelWriteDrain, tunnel_progress_t (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "tunnel_flow_advanced.h must expose the deferred writer check");
+_Static_assert(_Generic(&tunnelCheckListenerRead, tunnel_progress_t (*)(tunnel_t *, line_t *): 1, default: 0),
+               "tunnel_flow_advanced.h must expose the listener handoff check");
+_Static_assert(_Generic(&tunnelConsumerPaused, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "tunnel_flow_advanced.h must expose consumer pressure");
+_Static_assert(_Generic(&tunnelInputHeld, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "tunnel_flow_advanced.h must expose managed input holds");
+_Static_assert(_Generic(&tunnelInputGated, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "tunnel_flow_advanced.h must expose input gates");
+_Static_assert(_Generic(&tunnelInputReleasing, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "tunnel_flow_advanced.h must expose pending input release");
+_Static_assert(_Generic(&tunnelRetryPending, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "tunnel_flow_advanced.h must expose pending retries");
+
+#include "net/tunnel_startup.h"
+
+_Static_assert(_Generic(&tunnelSelectAndPublishTransport, uint8_t (*)(tunnel_t *, line_t *, uint8_t): 1, default: 0),
+               "tunnel_startup.h must expose transport selection and publication");
+
+#include "net/tunnel_progress.h"
+
+_Static_assert(_Generic(((tunnel_t *) 0)->onProtocolProgress, TunnelProgressFn: 1, default: 0),
+               "tunnel.h must expose the protocol progress hook");
+_Static_assert(_Generic(&tunnelNotifyDelivery, bool (*)(tunnel_t *, line_t *, bool, bool): 1, default: 0),
+               "tunnel_progress.h must expose delivery notifications");
+_Static_assert(_Generic(&tunnelPressureChanged, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "tunnel_progress.h must expose the sampled pressure query");
+_Static_assert(_Generic(&tunnelRetainDrain, bool (*)(tunnel_t *, line_t *, tunnel_drain_t *): 1, default: 0),
+               "tunnel_progress.h must expose retained drains");
+
+#include "net/traffic_shaper.h"
+
+_Static_assert(_Generic(&trafficshaperPending, size_t (*)(const traffic_shaper_t *): 1, default: 0),
+               "traffic_shaper.h must expose traffic shaping");
+
+#if defined(WW_LOG_H_) || defined(LOGGER_CHOSEN) || defined(wlog) || defined(LOGD) || defined(LOGI) ||                 \
+    defined(LOGW) || defined(LOGE) || defined(LOGF)
+#error "Optional flow headers must not include logging headers or select a logger"
+#endif
 
 #include "loggers/network_logger.h"
 

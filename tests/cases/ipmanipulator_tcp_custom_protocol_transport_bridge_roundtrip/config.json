@@ -33,19 +33,10 @@
       }
     },
     {
-      "name": "tester-server",
-      "type": "TesterServer",
+      "name": "reverse-in",
+      "type": "Bridge",
       "settings": {
-        "packet-mode": true,
-        "packet-init-on-start": true,
-        "chunk-count": 6,
-        "packet-ipv4": {
-          "source-ip": "10.86.0.1",
-          "dest-ip": "10.86.0.2",
-          "transport": "tcp",
-          "ttl": 64,
-          "worker-affine-flow": true
-        }
+        "pair": "reverse-out"
       },
       "next": "custom-to-tcp"
     },
@@ -62,6 +53,29 @@
       "type": "Bridge",
       "settings": {
         "pair": "client-bridge"
+      }
+    },
+    {
+      "name": "reverse-out",
+      "type": "Bridge",
+      "settings": {
+        "pair": "reverse-in"
+      },
+      "next": "tester-server"
+    },
+    {
+      "name": "tester-server",
+      "type": "TesterServer",
+      "settings": {
+        "packet-mode": true,
+        "chunk-count": 6,
+        "packet-ipv4": {
+          "source-ip": "10.86.0.1",
+          "dest-ip": "10.86.0.2",
+          "transport": "tcp",
+          "ttl": 64,
+          "worker-affine-flow": true
+        }
       }
     }
   ]

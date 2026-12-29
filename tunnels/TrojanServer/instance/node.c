@@ -5,18 +5,10 @@ node_t nodeTrojanServerGet(void)
 {
     const char *type_name         = "TrojanServer";
     node_t      node_trojanserver = {
-             .name                  = NULL,
              .type                  = stringDuplicate(type_name),
-             .next                  = NULL,
-             .hash_name             = 0,
              .hash_type             = calcHashBytes(type_name, stringLength(type_name)),
-             .hash_next             = 0,
              .version               = 0001,
              .createHandle          = trojanserverTunnelCreate,
-             .node_json             = NULL,
-             .node_settings_json    = NULL,
-             .node_manager_config   = NULL,
-             .instance              = NULL,
              .flags                 = kNodeFlagSupportsSplice,
              .required_padding_left = kTrojanMaxUdpHeaderLen,
              .layer_group           = kNodeLayer4,

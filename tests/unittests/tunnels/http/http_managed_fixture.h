@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fixtures/managed_lines.h"
+#include "tunnel_admission.h"
 
 /* Each fixture binds its real neighbors before indexing. Protocol-focused
  * fixtures can install a partial-handshake Init to exercise a parser in
@@ -27,6 +28,15 @@ static inline sbuf_t *httpTestChargedBuffer(size_t charge)
     sbuf_t *buf = twfTrackAcquired(sbufCreateWithPadding(charge - overhead, padding));
     twfRequire(sbufGetQueueCharge(buf) == charge, "HTTP charge fixture geometry changed");
     return buf;
+}
+
+/* Largest representable buffer charge for one more Payload on the
+ * default shared binding. Include its WW entry and any older data. */
+static inline size_t httpTestAvailableCharge(line_t *line)
+{
+    const size_t used = lineInputCost(line, true).charge + lineInputCost(line, false).charge + tunnelQueuedEventSize();
+    twfRequire(used < kLinePayloadLimit, "HTTP fixture has no room for another Payload");
+    return (kLinePayloadLimit - used) & ~(size_t) (kSbufAllocationAlignment - 1);
 }
 
 /* Called by independent fixture roots only. A 4 MiB one-shot receive can

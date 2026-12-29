@@ -6,7 +6,7 @@ void ctpTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard context;
 
-    /* Workers have detached PCBs/netifs and sources have sent Finish.
+    /* Workers have detached PCBs/netifs and line owners have drained their lines.
      * Main cleanup checks those barriers and releases shared routing records. */
     ctpDestroyLwipResources(t);
 }

@@ -172,6 +172,38 @@ static void testSharedPolicy(void)
     cJSON_Delete(settings);
 }
 
+static void testPrivateResolver(void)
+{
+    testCaseSet("private resolver construction, rollback and reuse");
+    const dns_policy_defaults_t defaults = {.resolve = true, .strategy = kDsOnlyIpV4, .core_strategy = kDsPreferIpV6};
+    dns_policy_t                policy;
+    node_t                      child = {0};
+    node_t                      owner = {.name = (char *) "client", .next = (char *) "next", .version = 3};
+    owner.node_settings_json =
+        cJSON_Parse("{\"dns-behaviour\":{\"resolve\":true,\"mode\":\"direct\",\"servers\":[\"127.0.0.1:53\"]}}");
+    require(dnsPolicyParseSettings(&policy, owner.node_settings_json, &defaults, "test"),
+            "direct resolver policy rejected");
+    require(! domainresolverCreateChild(&child, &owner, &policy), "missing direct connector accepted");
+    require(! child.instance && ! child.type && ! child.name && ! child.node_settings_json,
+            "constructor rollback retained private resolver state");
+    dnsPolicyDestroy(&policy);
+    domainresolverDestroyChild(&child);
+
+    // The disabled lookup still needs a private hop for destination preparation.
+    const dns_policy_t disabled = {0};
+    require(domainresolverCreateChild(&child, &owner, &disabled), "preparation child construction failed");
+    require(child.instance && child.instance->node == &child &&
+                ! domainresolverTunnelResolutionEnabled(child.instance) && child.version == owner.version &&
+                strcmp(child.name, "client.domain-resolver") == 0 && ! child.next &&
+                child.node_settings_json != owner.node_settings_json,
+            "private resolver lost its descriptor or borrowed the owner's settings");
+    domainresolverDestroyChild(&child);
+    require(! child.instance && ! child.type && ! child.name && ! child.node_settings_json &&
+                cJSON_HasObjectItem(owner.node_settings_json, "dns-behaviour"),
+            "destroy left a dangling child or freed the owner's settings");
+    cJSON_Delete(owner.node_settings_json);
+}
+
 int main(void)
 {
     testCaseSet("domainresolver_configuration_test");
@@ -182,6 +214,8 @@ int main(void)
     asyncdnsOptionsSetDefaults(&GSTATE.dns_options);
     // No registered TcpUdpConnector, and no dynamic-library discovery.
     configPolicyRestrict();
+    testPrivateResolver();
+    testCaseSet("domainresolver_configuration_test");
 
     for (unsigned explicit_mode = 0; explicit_mode < 2; ++explicit_mode)
     {
@@ -292,6 +326,8 @@ int main(void)
                     (dns_entries[i] == NULL ? ts->dns_next == NULL
                                             : ts->dns_next != NULL && strcmp(ts->dns_next, dns_entries[i]) == 0),
                 "omitted, same-next, or override DNS egress was not preserved");
+        require((ts->dns_head != NULL) == (ts->dns_next != NULL && strcmp(ts->dns_next, "app-out") != 0),
+                "only a distinct DNS branch should allocate a private head");
         require(strcmp(chain->node->next, "app-out") == 0, "DNS configuration changed the application next");
         require(strcmp(ts->dns_options.servers_csv, "127.0.0.1:5353,2001:db8::53,[::1]:5353") == 0,
                 "server endpoint ports or order changed");

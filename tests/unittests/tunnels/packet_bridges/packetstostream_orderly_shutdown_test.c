@@ -18,6 +18,7 @@
  * anything or scheduling an output-line recreation.
  */
 #include "PacketsToStream/structure.h"
+#include "tunnel_flow_advanced.h"
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/managed_lines.h"
@@ -28,8 +29,8 @@
 // Timer and clock injection
 // ---------------------------------------------------------------------------
 
-static bool         g_timer_fails                  = false;
-static bool         g_timer_reset_requests_stop    = false;
+static bool         g_timer_fails               = false;
+static bool         g_timer_reset_requests_stop = false;
 static bool         g_timer_reset_was_pending;
 static unsigned int g_recreate_refusals;
 static unsigned int g_recreate_submissions;
@@ -80,7 +81,7 @@ bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
     if (g_timer_reset_requests_stop)
     {
         g_timer_reset_requests_stop = false;
-        twfRequire(wloopCloseNormalAdmission(weventGetLoop(timer)), "failed to request stop before timer reset");
+        twfRequire(wloopRequestQuiesce(weventGetLoop(timer)), "failed to request stop before timer reset");
     }
     return __real_wtimerReset(timer, timeout_ms);
 }
@@ -138,16 +139,15 @@ static void fixtureSetup(packetstostream_fixture_t *fixture, bool sensitive_mode
 
     fixture->p2s = tunnelCreate(NULL, sizeof(packetstostream_tstate_t), sizeof(packetstostream_lstate_t));
     twfRequire(fixture->p2s != NULL, "failed to create the PacketsToStream tunnel");
-    fixture->p2s->fnInitU    = packetstostreamTunnelUpstreamInit;
-    fixture->p2s->fnResumeD  = packetstostreamTunnelDownstreamResume;
-    fixture->p2s->fnPayloadD = packetstostreamTunnelDownstreamPayload;
-    fixture->p2s->fnEstD     = packetstostreamTunnelDownstreamEst;
+    fixture->p2s->fnInitU       = packetstostreamTunnelUpstreamInit;
+    fixture->p2s->fnPayloadD    = packetstostreamTunnelDownstreamPayload;
+    fixture->p2s->fnEstD        = packetstostreamTunnelDownstreamEst;
     fixture->p2s->onLineCleanup = packetstostreamRetireOutputLine;
-    fixture->p2s->fnFinishD  = packetstostreamTunnelDownstreamFinish;
-    fixture->p2s->fnPauseD   = packetstostreamTunnelDownstreamPause;
-    fixture->p2s->fnPayloadU = packetstostreamTunnelUpstreamPayload;
-    fixture->next            = twfCreateNextTunnel(&fixture->trace);
-    fixture->prev            = twfCreatePrevTunnel(&fixture->trace);
+    fixture->p2s->onProtocolProgress = packetstostreamProgress;
+    fixture->p2s->fnFinishD     = packetstostreamTunnelDownstreamFinish;
+    fixture->p2s->fnPayloadU    = packetstostreamTunnelUpstreamPayload;
+    fixture->next               = twfCreateNextTunnel(&fixture->trace);
+    fixture->prev               = twfCreatePrevTunnel(&fixture->trace);
     tunnelBind(fixture->prev, fixture->p2s);
     tunnelBind(fixture->p2s, fixture->next);
 
@@ -280,10 +280,10 @@ static void flowNextInit(tunnel_t *t, line_t *l)
         tunnelPrevDownstreamEst(t, l);
     if (g_pause_during_init)
     {
-        tunnelPrevDownstreamPause(g_flow_fixture->next, l);
+        tunnelHoldPressure(g_flow_fixture->next, l, true);
         if (g_est_during_init != 0)
-            tunnelPrevDownstreamResume(g_flow_fixture->next, l);
-        tunnelPrevDownstreamPause(g_flow_fixture->next, l);
+            tunnelReleaseUpstreamInput(g_flow_fixture->next, l);
+        tunnelHoldPressure(g_flow_fixture->next, l, true);
     }
     if (g_send_during_init)
     {
@@ -294,15 +294,17 @@ static void flowNextInit(tunnel_t *t, line_t *l)
     }
 }
 
-static void flowNextPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t flowNextPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(! sbufGetRecalculateChecksum(buf), "packet repair request entered the serialized stream");
-    twfNextPayload(t, l, buf);
+    twfRecordNextPayload(t, l, buf);
     if (g_finish_during_payload)
     {
         g_finish_during_payload = false;
         closeFlowOutput();
     }
+    return kInputReady;
 }
 
 static void flowPrevPause(tunnel_t *t, line_t *l)
@@ -324,7 +326,7 @@ static void flowPrevResume(tunnel_t *t, line_t *l)
     }
     if (g_finish_on_resume)
     {
-        g_finish_on_resume = false;
+        g_finish_on_resume      = false;
         g_finish_during_payload = true;
         tunnelNextUpstreamPayload(t, l, flowPacket('Z'));
     }
@@ -333,28 +335,29 @@ static void flowPrevResume(tunnel_t *t, line_t *l)
 static void flowFixtureSetup(packetstostream_fixture_t *fixture, bool sensitive_mode)
 {
     fixtureSetup(fixture, sensitive_mode);
-    g_flow_fixture            = fixture;
-    g_packet_source_paused    = false;
-    g_pause_during_init       = false;
-    g_est_during_init         = 0;
-    g_finish_during_init      = false;
-    g_send_during_init        = false;
-    g_finish_during_payload   = false;
-    g_send_on_resume          = false;
-    g_finish_on_resume        = false;
-    fixture->next->fnInitU    = flowNextInit;
-    fixture->next->fnPayloadU = flowNextPayload;
-    fixture->prev->fnPauseD   = flowPrevPause;
-    fixture->prev->fnResumeD  = flowPrevResume;
+    g_flow_fixture                 = fixture;
+    g_packet_source_paused         = false;
+    g_pause_during_init            = false;
+    g_est_during_init              = 0;
+    g_finish_during_init           = false;
+    g_send_during_init             = false;
+    g_finish_during_payload        = false;
+    g_send_on_resume               = false;
+    g_finish_on_resume             = false;
+    fixture->next->fnInitU         = flowNextInit;
+    fixture->next->fnPayloadU      = flowNextPayload;
+    fixture->prev->fnPacketPauseD  = flowPrevPause;
+    fixture->prev->fnPacketResumeD = flowPrevResume;
 }
 
 static void caseDroppedPacketConsumesChecksumRequest(void)
 {
-    for (unsigned mode = 0; mode < 3; ++mode)
+    for (unsigned mode = 0; mode < 4; ++mode)
     {
         twfSetCase(mode == 0   ? "packetstostream oversized drop consumes checksum request"
                    : mode == 1 ? "packetstostream paused drop consumes checksum request"
-                               : "packetstostream failed Init consumes checksum request");
+                   : mode == 2 ? "packetstostream failed Init consumes checksum request"
+                               : "packetstostream drops a packet whose checksum cannot be repaired");
         tosResetProcessApi(true);
         packetstostream_fixture_t fixture;
         flowFixtureSetup(&fixture, true);
@@ -373,18 +376,21 @@ static void caseDroppedPacketConsumesChecksumRequest(void)
         {
             dropped = flowPacket('A');
             if (mode == 1)
-                tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
-            else
+                tunnelHoldPressure(fixture.next, fixture.stream_line, true);
+            else if (mode == 2)
             {
                 closeFlowOutput();
                 g_finish_during_init = true;
             }
+            else
+                // The IPv4 length is correct but one byte cannot hold a UDP header.
+                sbufGetMutablePtr(dropped)[9] = IP_PROTO_UDP;
         }
         sbufSetRecalculateChecksum(dropped, true);
         tunnelNextUpstreamPayload(fixture.prev, fixture.packet_line, dropped);
         twfRequireEqualU32(fixture.trace.capture_len, 0, "the refused packet was forwarded");
         if (mode == 1)
-            tunnelPrevDownstreamResume(fixture.next, fixture.stream_line);
+            tunnelReleaseUpstreamInput(fixture.next, fixture.stream_line);
 
         sbuf_t *next = flowPacket('B');
         PUT_BE16((uint8_t *) sbufGetMutablePtr(next) + 10, 0x1234);
@@ -436,23 +442,23 @@ static void caseReplacementReleasesPacketSource(void)
         flowFixtureSetup(&fixture, true);
         packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
 
-        tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
-        tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
+        tunnelHoldPressure(fixture.next, fixture.stream_line, true);
+        tunnelHoldPressure(fixture.next, fixture.stream_line, true);
         tunnelPrevDownstreamEst(fixture.next, fixture.stream_line);
         tunnelPrevDownstreamEst(fixture.next, fixture.stream_line);
         twfRequire(g_packet_source_paused, "repeated Est must not release packet-source Pause");
         closeFlowOutput();
         twfRequire(g_packet_source_paused, "reset must not resume a source without a replacement");
 
-        g_pause_during_init    = paused_init != 0;
+        g_pause_during_init = paused_init != 0;
         g_now_us += 1000;
         tosPumpWorker(&fixture.env, 0);
         twfRequire(ls->line == fixture.stream_line && fixture.stream_line != NULL,
                    "recreation must attach the newly initialized stream");
         twfRequire(g_packet_source_paused == (paused_init != 0),
                    "replacement must resume only if its Init left it unpaused");
-        tunnelPrevDownstreamResume(fixture.next, fixture.stream_line);
-        tunnelPrevDownstreamResume(fixture.next, fixture.stream_line);
+        tunnelReleaseUpstreamInput(fixture.next, fixture.stream_line);
+        tunnelReleaseUpstreamInput(fixture.next, fixture.stream_line);
         twfRequire(! g_packet_source_paused, "Resume must release the replacement's own Pause");
         twfRequire(strcmp(fixture.trace.seq, paused_init ? "ueeIur" : "ueeIr") == 0,
                    "repeated endpoint signals must be idempotent and preserve mapped Est");
@@ -476,7 +482,7 @@ static void caseLazyReplacementPreservesOutputOrder(void)
         uint8_t captured[128];
         fixture.trace.capture          = captured;
         fixture.trace.capture_capacity = sizeof(captured);
-        tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
+        tunnelHoldPressure(fixture.next, fixture.stream_line, true);
         closeFlowOutput();
         g_send_on_resume = true;
 
@@ -505,7 +511,7 @@ static void caseLazyReplacementPreservesOutputOrder(void)
         {
             /* A second closure needs its own retry. */
             const unsigned int submissions = g_recreate_submissions;
-            tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
+            tunnelHoldPressure(fixture.next, fixture.stream_line, true);
             closeFlowOutput();
             twfRequire(g_recreate_submissions == submissions + 1, "the second closure needs a new attempt");
         }
@@ -526,10 +532,12 @@ static void releaseInputOnEst(tunnel_t *t, line_t *packet_line)
         tunnelNextUpstreamPayload(t, packet_line, flowPacket('A'));
 }
 
-static void pauseOnInitialInput(tunnel_t *t, line_t *stream_line, sbuf_t *buf)
+static input_result_t pauseOnInitialInput(tunnel_t *t, line_t *stream_line, input_t *input)
 {
-    twfNextPayload(t, stream_line, buf);
-    tunnelPrevDownstreamPause(t, stream_line);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(t, stream_line, buf);
+    tunnelHoldPressure(t, stream_line, true);
+    return kInputReady;
 }
 
 static void caseEstOnPacketLineBlocksReplacement(void)
@@ -540,7 +548,7 @@ static void caseEstOnPacketLineBlocksReplacement(void)
     flowFixtureSetup(&fixture, false);
     fixture.prev->fnEstD     = releaseInputOnEst;
     fixture.next->fnPayloadU = pauseOnInitialInput;
-    tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
+    tunnelHoldPressure(fixture.next, fixture.stream_line, true);
     closeFlowOutput();
     // Init opens the stream, then stream and packet Est alternate. The
     // final packet-side reply lands just beyond the first quantum.
@@ -561,15 +569,56 @@ static void caseReleaseAfterParkedPacket(void)
     tosResetProcessApi(true);
     packetstostream_fixture_t fixture;
     flowFixtureSetup(&fixture, false);
-    tunnelBlockUpstreamPayload(fixture.next, fixture.stream_line);
+    // The packet handoff crosses lines. Hold the receiver before the
+    // operation returns so its first packet is still waiting in WW.
+    wloopEnterOperation();
     tunnelNextUpstreamPayload(fixture.prev, fixture.packet_line, flowPacket('A'));
-    tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
-    tunnelPrevDownstreamResume(fixture.next, fixture.stream_line);
-    twfRequire(g_packet_source_paused && fixture.trace.next_payload == 0 && ! strchr(fixture.trace.seq, 'r'),
+    tunnelHoldUpstreamInput(fixture.next, fixture.stream_line);
+    wloopLeaveOperation(getCurrentWorkerLoop());
+    twfRequire(linePayloadParked(fixture.stream_line, true) && g_packet_source_paused &&
+                   fixture.trace.next_payload == 0 && ! strchr(fixture.trace.seq, 'r'),
                "Resume overtook the stream handoff");
-    tunnelUnblockUpstreamPayload(fixture.next, fixture.stream_line);
-    twfRequire(! g_packet_source_paused && fixture.trace.next_payload == 1 && strchr(fixture.trace.seq, 'r'),
+    tunnelReleaseUpstreamInput(fixture.next, fixture.stream_line);
+    twfRequire(! g_packet_source_paused && fixture.trace.next_payload == 1 && strcmp(fixture.trace.seq, "uPr") == 0,
                "stream delivery stranded the packet producer");
+    fixtureTeardown(&fixture);
+    tosRequireNoProcessApiCall();
+}
+
+static void reholdCarrier(tunnel_t *t, line_t *line)
+{
+    packetstostream_fixture_t *f = g_flow_fixture;
+    twfRequire(t == f->next && line == f->stream_line, "renewed hold on the wrong carrier");
+    if (tunnelConsumerPaused(f->p2s, line, true))
+    {
+        twfRequire(g_packet_source_paused, "packet release ignored the renewed carrier hold");
+        tunnelReleaseUpstreamInput(t, line);
+        return;
+    }
+    // Put the final release behind the packet release but ahead of
+    // the pressure notification woken by the renewed carrier hold.
+    twfRequire(tunnelRequestTurn(t, line, true, false), "could not schedule the last carrier release");
+    tunnelHoldPressure(t, line, true);
+}
+
+static void caseCarrierReholdsBeforePacketRelease(void)
+{
+    twfSetCase("a carrier hold observed during packet release cannot strand the source");
+    tosResetProcessApi(true);
+    packetstostream_fixture_t fixture;
+    flowFixtureSetup(&fixture, false);
+    tunnelHoldPressure(fixture.next, fixture.stream_line, true);
+    twfRequire(g_packet_source_paused, "carrier did not stop the packet source");
+
+    fixture.next->onProtocolProgress = reholdCarrier;
+    wloopEnterOperation();
+    tunnelReleaseUpstreamInput(fixture.next, fixture.stream_line);
+    twfRequire(tunnelRequestTurn(fixture.next, fixture.stream_line, true, false),
+               "could not schedule the renewed carrier hold");
+    wloopLeaveOperation(getCurrentWorkerLoop());
+    twfRequire(! tunnelNotifyPending(fixture.next, fixture.stream_line, true, kNotifyTurn) &&
+                   ! g_packet_source_paused && strcmp(fixture.trace.seq, "ur") == 0,
+               "the final carrier release stranded or prematurely resumed the packet source");
     fixtureTeardown(&fixture);
     tosRequireNoProcessApiCall();
 }
@@ -580,25 +629,65 @@ static void caseCarrierPressure(bool remote_pause)
     tosResetProcessApi(true);
     packetstostream_fixture_t fixture;
     flowFixtureSetup(&fixture, false);
-    tunnelBlockUpstreamPayload(fixture.next, fixture.stream_line);
+    // A packet batch can fill the carrier before the worker switches lines.
+    wloopEnterOperation();
+    // Choose tiny packets with enough backing storage for the fourth
+    // queued handoff to cross Payload high water but stay below 4 MiB.
+    const size_t high = kLinePayloadLimit / 2;
     for (unsigned i = 0; i < 4; ++i)
     {
+        twfRequire(! g_packet_source_paused, "carrier paused before its fourth handoff");
         sbuf_t *packet = flowPacket('A');
-        sbuf_t *large  = bufferpoolGetBestFit(lineGetBufferPool(fixture.packet_line), kTunnelPayloadHandoffBytes, 0);
+        sbuf_t *large  = bufferpoolGetBestFit(lineGetBufferPool(fixture.packet_line), high / 4, 0);
         sbufConcatNoCheck(large, packet);
         lineReuseBuffer(fixture.packet_line, packet);
         tunnelNextUpstreamPayload(fixture.prev, fixture.packet_line, large);
     }
-    twfRequire(g_packet_source_paused && fixture.trace.next_payload == 0,
+    const buffer_budget_cost_t cost = lineQueuedCost(fixture.stream_line, true);
+    twfRequire(cost.charge >= high && cost.charge < kLineQueueLimit / 2 && cost.bytes == 4 * (IP_HLEN + 1),
+               "carrier did not reach the intended charge boundary");
+    packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
+    twfRequire(ls->paused && fixture.trace.next_payload == 0,
                "the packet producer ran through carrier storage pressure");
     if (remote_pause)
-        tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
-    tunnelUnblockUpstreamPayload(fixture.next, fixture.stream_line);
-    twfRequire(g_packet_source_paused == remote_pause && fixture.trace.next_payload == 4,
+        tunnelHoldPressure(fixture.next, fixture.stream_line, true);
+    wloopLeaveOperation(getCurrentWorkerLoop());
+    twfRequire(strchr(fixture.trace.seq, 'u') && g_packet_source_paused == remote_pause &&
+                   fixture.trace.next_payload == 4,
                "the carrier lost accepted packets or cleared the remote Pause");
     if (remote_pause)
-        tunnelPrevDownstreamResume(fixture.next, fixture.stream_line);
+        tunnelReleaseUpstreamInput(fixture.next, fixture.stream_line);
     twfRequire(! g_packet_source_paused, "the carrier stranded the packet producer");
+    fixtureTeardown(&fixture);
+    tosRequireNoProcessApiCall();
+}
+
+static void caseInitialIdleAndBacklog(void)
+{
+    twfSetCase("carrier replacement and packet high water require only one Resume");
+    tosResetProcessApi(true);
+    packetstostream_fixture_t fixture;
+    flowFixtureSetup(&fixture, false);
+    closeFlowOutput();
+
+    // The replacement and a large first allocation share a worker batch.
+    // The normal line and packet line can both settle before the release.
+    wloopEnterOperation();
+    packetstostreamOpenOutputLine(fixture.p2s, fixture.packet_line);
+    twfRequire(fixture.stream_line != NULL && ! strchr(fixture.trace.seq, 'r'),
+               "replacement did not leave its packet release pending");
+    sbuf_t *packet = flowPacket('A');
+    sbuf_t *large  = bufferpoolGetBestFit(lineGetBufferPool(fixture.packet_line), kLinePayloadLimit / 2, 0);
+    sbufConcatNoCheck(large, packet);
+    lineReuseBuffer(fixture.packet_line, packet);
+    tunnelNextUpstreamPayload(fixture.prev, fixture.packet_line, large);
+    wloopLeaveOperation(getCurrentWorkerLoop());
+    tosPumpWorker(&fixture.env, 0);
+
+    const char *resume = strchr(fixture.trace.seq, 'r');
+    twfRequire(! g_packet_source_paused && fixture.trace.next_payload == 1 && strchr(fixture.trace.seq, 'u') &&
+                   resume && ! resume[1],
+               "expected a single Resume after high water and the accepted handoff");
     fixtureTeardown(&fixture);
     tosRequireNoProcessApiCall();
 }
@@ -611,7 +700,7 @@ static void casePauseAfterQueuedInit(void)
         tosResetProcessApi(true);
         packetstostream_fixture_t fixture;
         flowFixtureSetup(&fixture, false);
-        tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
+        tunnelHoldPressure(fixture.next, fixture.stream_line, true);
         closeFlowOutput();
         g_est_during_init   = count;
         g_pause_during_init = true;
@@ -620,7 +709,7 @@ static void casePauseAfterQueuedInit(void)
         tosPumpWorker(&fixture.env, 0);
         twfRequire(fixture.trace.prev_est == count && g_packet_source_paused && strchr(fixture.trace.seq, 'r') == NULL,
                    "an early Resume released the producer before Init feedback");
-        tunnelPrevDownstreamResume(fixture.next, fixture.stream_line);
+        tunnelReleaseUpstreamInput(fixture.next, fixture.stream_line);
         twfRequire(! g_packet_source_paused, "the current carrier could not release its own Pause");
         fixtureTeardown(&fixture);
         tosRequireNoProcessApiCall();
@@ -647,7 +736,7 @@ static void caseQueuedInitAfterBacklog(void)
     tosResetProcessApi(true);
     packetstostream_fixture_t fixture;
     flowFixtureSetup(&fixture, false);
-    tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
+    tunnelHoldPressure(fixture.next, fixture.stream_line, true);
     closeFlowOutput();
     fixture.prev->fnEstD = ignoreEst;
     fixture.p2s->fnInitU = queueCarrierInit;
@@ -675,7 +764,7 @@ static void caseReplacementCallbacksMayClose(void)
     packetstostream_fixture_t fixture;
     flowFixtureSetup(&fixture, true);
     packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
-    tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
+    tunnelHoldPressure(fixture.next, fixture.stream_line, true);
     closeFlowOutput();
 
     g_finish_during_init = true;
@@ -710,8 +799,8 @@ static void caseHealthyPingArmsTheTimer(void)
     packetstostream_fixture_t fixture;
     fixtureSetup(&fixture, true);
 
-    tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
-    tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
+    tunnelHoldPressure(fixture.next, fixture.stream_line, true);
+    tunnelHoldPressure(fixture.next, fixture.stream_line, true);
     packetstostreamHeartbeatTimerCallback(fixture.heartbeat_timer);
 
     tosRequireNoProcessApiCall();
@@ -779,7 +868,7 @@ static void caseDeadlineRetiresStream(bool deliver_at_deadline)
     const uint64_t deadline_us = g_now_us + kTestToleranceMs * 1000ULL;
     twfRequire(ls->awaiting_pong && ls->pong_deadline_us == deadline_us,
                "PING handoff must start a full reply interval");
-    tunnelPrevDownstreamPause(fixture.next, original_stream);
+    tunnelHoldPressure(fixture.next, original_stream, true);
 
     wtimer_t *timer = fixture.timeout_timer_slot[0];
     twfRequire(timer != NULL, "the PING must have a timeout timer");
@@ -836,7 +925,7 @@ static void casePongWakeAtCarrierDeadline(void)
     g_deadline_arm_delay_us = 500;
     packetstostreamHeartbeatTimerCallback(fixture.heartbeat_timer);
     g_deadline_arm_delay_us = 0;
-    tunnelBlockDownstreamPayload(fixture.p2s, stream);
+    tunnelHoldDownstreamInput(fixture.p2s, stream);
     deliverPong(&fixture, stream);
     const uint32_t previous_timeout = GSTATE.line_close_timeout_ms;
     GSTATE.line_close_timeout_ms    = kTestToleranceMs;
@@ -896,14 +985,16 @@ static void caseSecondPingSupersedesPendingWake(void)
     fixtureTeardown(&fixture);
 }
 
-static void replyDuringPing(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t replyDuringPing(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     twfRequire(packetstostreamFrameMatchesFillByte(buf, kSensitivePingByte), "expected a PING before the reply");
-    twfNextPayload(t, l, buf);
+    twfRecordNextPayload(t, l, buf);
     packetstostream_lstate_t *ls = lineGetState(g_flow_fixture->packet_line, g_flow_fixture->p2s);
     twfRequire(ls->awaiting_pong, "the wait must be published before the PING handoff");
     deliverPong(g_flow_fixture, l);
     twfRequire(ls->awaiting_pong && lineRunnableEventCount(l) != 0, "the PONG interrupted its triggering handoff");
+    return kInputReady;
 }
 
 static void caseHeartbeatFeedback(void)
@@ -1021,9 +1112,9 @@ static void caseDueTimeoutTimerRearmAfterStopRequest(void)
     fixture.timeout_timer_slot[0] = timer;
     weventSetUserData(timer, fixture.p2s);
 
-    const uint32_t timers_before   = wloopNTimers(loop);
-    g_now_us                       = timer->next_timeout;
-    g_timer_reset_requests_stop    = true;
+    const uint32_t timers_before = wloopNTimers(loop);
+    g_now_us                     = timer->next_timeout;
+    g_timer_reset_requests_stop  = true;
     discard wloopProcessEvents(loop, 0);
 
     tosRequireNoProcessApiCall();
@@ -1081,7 +1172,7 @@ static void casePausedRecreationAfterRefusedPost(bool stop_before_retry)
     flowFixtureSetup(&fixture, false);
     packetstostream_lstate_t *ls = lineGetState(fixture.packet_line, fixture.p2s);
 
-    tunnelPrevDownstreamPause(fixture.next, fixture.stream_line);
+    tunnelHoldPressure(fixture.next, fixture.stream_line, true);
     const unsigned int submissions = g_recreate_submissions;
     closeFlowOutput();
     twfRequireEqualU32(g_recreate_submissions - submissions, 1, "Finish must submit one recreation attempt");
@@ -1094,7 +1185,7 @@ static void casePausedRecreationAfterRefusedPost(bool stop_before_retry)
     if (stop_before_retry)
     {
         workerMessagesCloseAdmission(getWorker(0));
-        twfRequire(wloopCloseNormalAdmission(getWorkerLoop(0)), "failed to request worker stop");
+        twfRequire(wloopRequestQuiesce(getWorkerLoop(0)), "failed to request worker stop");
         wloopBeginQuiesce(getWorkerLoop(0));
         packetstostreamTunnelOnWorkerQuiesce(fixture.p2s, 0, wwLifecycleProcessShutdown());
         twfRequire(! wloopDeferPending(&ls->recreate_retry), "worker Quiesce retained the retry");
@@ -1158,7 +1249,7 @@ static void caseWorkerStopClosesOwnedOutputLine(void)
 static void stopDuringPacketWake(wevent_t *event)
 {
     packetstostream_fixture_t *fixture = weventGetUserdata(event);
-    twfRequire(wloopCloseNormalAdmission(getWorkerLoop(0)), "failed to request worker stop");
+    twfRequire(wloopRequestQuiesce(getWorkerLoop(0)), "failed to request worker stop");
     tunnelNextUpstreamPayload(fixture->prev, fixture->packet_line, flowPacket('A'));
 }
 
@@ -1197,7 +1288,7 @@ static void caseShutdownRefusesReplacement(void)
     packetstostream_fixture_t fixture;
     flowFixtureSetup(&fixture, true);
     workerMessagesCloseAdmission(getWorker(0));
-    twfRequire(wloopCloseNormalAdmission(getWorkerLoop(0)), "failed to request worker stop");
+    twfRequire(wloopRequestQuiesce(getWorkerLoop(0)), "failed to request worker stop");
     tunnelNextUpstreamPayload(fixture.prev, fixture.packet_line, flowPacket('A'));
     twfRequireEqualU32(fixture.trace.next_payload, 1, "the admitted wake lost its last packet");
     wloopBeginQuiesce(getWorkerLoop(0));
@@ -1235,7 +1326,7 @@ static void caseFailedCarrierReplaced(void)
     flowFixtureSetup(&fixture, false);
     line_t *failed = fixture.stream_line;
     lineRef(failed);
-    tunnelPrevDownstreamPause(fixture.next, failed);
+    tunnelHoldPressure(fixture.next, failed, true);
     tunnelFailLine(fixture.next, failed);
     twfRequire(! lineIsAlive(failed) && ! fixture.trace.next_finish && lineIsAlive(fixture.packet_line),
                "Abort called Finish or retired the shared packet line");
@@ -1293,18 +1384,18 @@ static void casePacketWorkerStopSettlesOwnerState(void)
     twfRequire(p2s != NULL, "failed to create the packet worker-stop PacketsToStream fixture");
 
     tunnel_chain_t *chain           = twfChainCreateForWorkers(&p2s, 1, true, kWorkerCount);
-    const uint32_t recycles_before = twfRecycleCount();
+    const uint32_t  recycles_before = twfRecycleCount();
     for (wid_t wid = 0; wid < kWorkerCount; ++wid)
     {
         line_t *line = tunnelchainGetWorkerPacketLine(chain, wid);
 
         const wid_t               previous_wid = tosSetCurrentWorker(wid);
         packetstostream_lstate_t *ls           = lineGetState(line, p2s);
-        packetstostreamLinestateInitialize(ls, lineGetBufferPool(line));
-
+        /* A partially published datagram is the only input storage
+         * private to this packet owner. TCP tails belong to normal lines. */
         sbuf_t *retained = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
         sbufSetLength(retained, 1);
-        bufferstreamPush(&ls->read_stream, retained);
+        ls->record = retained;
 
         packetstostreamTunnelOnWorkerStop(p2s, wid, wwLifecycleProcessShutdown());
 
@@ -1344,8 +1435,7 @@ static void residualPacketStateDestroyBody(void *argument)
     p2s->chain                  = chain;
 
     packetstostream_lstate_t *ls = lineGetState(packet_lines[0], p2s);
-    packetstostreamLinestateInitialize(ls, lineGetBufferPool(packet_lines[0]));
-    bufferstreamPush(&ls->read_stream, bufferpoolGetSmallBuffer(lineGetBufferPool(packet_lines[0])));
+    ls->record                   = bufferpoolGetSmallBuffer(lineGetBufferPool(packet_lines[0]));
 
     packetstostreamTunnelDestroy(p2s, wwLifecycleProcessShutdown());
 }
@@ -1559,8 +1649,10 @@ int main(void)
     caseEstOnPacketLineBlocksReplacement();
     casePauseAfterQueuedInit();
     caseReleaseAfterParkedPacket();
+    caseCarrierReholdsBeforePacketRelease();
     caseCarrierPressure(false);
     caseCarrierPressure(true);
+    caseInitialIdleAndBacklog();
     caseQueuedInitAfterBacklog();
     caseReplacementCallbacksMayClose();
     caseHealthyPingArmsTheTimer();

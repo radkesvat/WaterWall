@@ -3,12 +3,6 @@
 #include "DomainResolver/interface.h"
 #include "loggers/network_logger.h"
 
-api_result_t domainresolverTunnelApi(tunnel_t *instance, sbuf_t *message)
-{
-    discard instance;
-    return tunnelapiRecycleMessage(message);
-}
-
 void domainresolverTunnelUseLineStrategy(tunnel_t *t, bool enabled)
 {
     domainresolver_tstate_t *ts = tunnelGetState(t);
@@ -125,39 +119,4 @@ int domainresolverResolveWithStrategy(tunnel_t *provider, line_t *line, const ch
                                           .tunnel   = callback_tunnel,
                                           .userdata = userdata};
     return domainresolverTransportResolve(transport, line, &query);
-}
-
-int domainresolverTunnelResolveRawWithStrategy(tunnel_t *provider, line_t *line, const char *domain,
-                                               const char *service, int socktype, enum domain_strategy strategy,
-                                               dns_resolve_cb cb, void *userdata)
-{
-    assert(lineIsOnCurrentWorker(line));
-    if (! domainresolverTunnelResolutionEnabled(provider))
-        return ARES_EBADNAME;
-    provider                    = domainresolverEffectiveProvider(provider);
-    domainresolver_tstate_t *ts = tunnelGetState(provider);
-    if (! ts->resolve)
-        return ARES_EBADNAME;
-    const int family = dnsstrategyQueryFamily(strategy);
-    if (ts->mode == kDomainResolverModeNative)
-        return family == AF_UNSPEC
-                   ? workerResolveDomainServiceAsync(lineGetWID(line), domain, service, socktype, cb, userdata)
-                   : workerResolveDomainServiceFamilyAsync(
-                         lineGetWID(line), domain, service, socktype, family, cb, userdata);
-    domainresolver_transport_t *transport = domainresolverGetTransportForLine(provider, line);
-    if (transport == NULL)
-        return ARES_ENOTINITIALIZED;
-    const domainresolver_query_t query = {
-        .domain = domain, .service = service, .socktype = socktype, .family = family, .raw = cb, .userdata = userdata};
-    return domainresolverTransportResolve(transport, line, &query);
-}
-
-int domainresolverTunnelResolveRaw(tunnel_t *provider, line_t *line, const char *domain, const char *service,
-                                   int socktype, dns_resolve_cb cb, void *userdata)
-{
-    const domainresolver_tstate_t *ts = tunnelGetState(provider);
-    enum domain_strategy           strategy =
-        ts->use_line_strategy ? lineGetDestinationAddressContext(line)->domain_strategy : ts->strategy;
-    return domainresolverTunnelResolveRawWithStrategy(
-        provider, line, domain, service, socktype, strategy, cb, userdata);
 }

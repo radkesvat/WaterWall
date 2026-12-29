@@ -1,6 +1,6 @@
 #pragma once
 
-#include "buffer_stream.h"
+#include "tunnel_input.h"
 
 typedef enum ipv4stream_validation_level_e
 {
@@ -22,10 +22,19 @@ const char *ipv4streamValidatePacket(ipv4stream_validation_level_t level, sbuf_t
  * The complete packet must fit kMaxAllowedPacketLength and its declared length. */
 bool ipv4streamIsForwardablePacket(const sbuf_t *packet);
 
-/* Consume garbage and extract at most one complete packet from ordinary input.
- * Success transfers one owned buffer through packet_out. Otherwise packet_out is
- * NULL and only an incomplete candidate/header remains. A plausible header waits
- * for its declared length; no checksum or source-authorization policy is implied.
- * Uses the stream's owner-worker pool and exact-read padding, with no callbacks.
- * Delivery admission, retained-storage limits and compaction belong to the caller. */
-bool ipv4streamTryReadPacket(buffer_stream_t *stream, sbuf_t **packet_out);
+/* Inspect up to one bounded resynchronization window with at least
+ * IP_HLEN bytes. A zero return gives the candidate's declared length.
+ * A positive result is the number of unframeable bytes to discard. */
+enum
+{
+    kIpv4StreamScanWindow = 256
+};
+size_t ipv4streamScan(const uint8_t *header, size_t length, uint16_t *packet_length);
+
+/* Skip malformed prefixes and report the next complete packet's length
+ * without taking it. Zero means incomplete input or a terminal peek failure. */
+uint16_t ipv4streamNextLength(stream_input_t *stream);
+
+/* Extract at most one complete packet. Incomplete input remains in WW.
+ * NULL also follows a terminal WW peek or extraction failure. */
+sbuf_t *ipv4streamReadPacket(stream_input_t *stream);

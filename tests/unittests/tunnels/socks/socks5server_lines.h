@@ -11,16 +11,13 @@ static inline tunnel_t *twfSocks5Server(void)
     tunnel_t     *t        = tunnelCreate(&metadata, sizeof(socks5server_tstate_t), sizeof(socks5server_lstate_t));
     twfRequire(t != NULL, "failed to create Socks5Server fixture");
     t->onLineCleanup = socks5serverCleanup;
+    t->required_input_upstream = kSocks5MaxControlPrefix;
     t->fnInitU    = socks5serverTunnelUpstreamInit;
     t->fnFinishU  = socks5serverTunnelUpstreamFinish;
     t->fnPayloadU = socks5serverTunnelUpstreamPayload;
-    t->fnPauseU   = socks5serverTunnelUpstreamPause;
-    t->fnResumeU  = socks5serverTunnelUpstreamResume;
-    t->fnEstD     = socks5serverTunnelDownstreamEst;
+    t->fnEstD        = socks5serverTunnelDownstreamEst;
     t->fnFinishD  = socks5serverTunnelDownstreamFinish;
-    t->fnPayloadD = socks5serverTunnelDownstreamPayload;
-    t->fnPauseD   = socks5serverTunnelDownstreamPause;
-    t->fnResumeD  = socks5serverTunnelDownstreamResume;
+    t->fnPayloadD    = socks5serverTunnelDownstreamPayload;
     return t;
 }
 

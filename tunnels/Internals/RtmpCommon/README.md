@@ -39,10 +39,10 @@ For example, set the client’s URL to `rtmps://rtmp.example.com:1935/waterwall`
 | Maximum inbound application block | 64 KiB |
 | Maximum RTMP message body | 65,552 bytes |
 | Read pressure high and low watermarks | 512 KiB and 256 KiB |
-| Queued transmit bytes | 1 MiB |
-| Queued receive bytes | Greater of 1 MiB and the advertised window plus 512 KiB |
+| Startup and encoded bytes | 1 MiB |
+| Decoded application bytes | Greater of 1 MiB and the advertised window plus 512 KiB |
 | Retained allocation charge per direction | Twice that direction's byte limit |
-| Shared queued entries per direction | 1,024 |
+| Entries in each session output budget | 1,024 |
 | Separate active control-output allowance | 8 KiB of wire bytes |
 | Advertised `peer-bandwidth-window` | 1 MiB on S1/S2, 2 MiB on M1 and above, configurable from 64 KiB to 4 MiB |
 | Accepted peer credit limits | 64 KiB to less than 2 GiB |
@@ -50,9 +50,12 @@ For example, set the client’s URL to `rtmps://rtmp.example.com:1935/waterwall`
 
 Set the window on the receiving node. The server controls uploads and the client controls downloads.
 The receive budget leaves space for data ahead of a reverse ACK when the application is paused.
-The limits apply on demand. A single carrier input buffer can contain up to 1 MiB.
+These limits apply on demand. WaterWall retains unread plaintext and carrier
+input under its normal line budget. The pump borrows up to 4,096 carrier
+bytes or one application block at a time. Both unread carrier input and
+decoded output contribute to the receive watermarks.
 
-The transmit budget covers plaintext, startup and encoded data together. The receive budget covers carrier input and decoded output together. The parser separately bounds RTMP reassembly to three chunk streams. A protocol error, a limit refusal, an expired deadline, or loss of the carrier ends the stream. A new transport connection starts a new session.
+The parser separately bounds RTMP reassembly to three chunk streams. A protocol error, a limit refusal, an expired deadline, or loss of the carrier ends the stream. A new transport connection starts a new session.
 
 An orderly RTMP close or carrier `Finish` delivers complete messages to the live application before closing it, including when EOF arrives in the same read as the final data. An incomplete application message at EOF aborts the line.
 

@@ -1,11 +1,11 @@
+#include "../../Internals/paired_pressure.h"
 #include "structure.h"
 
 #include "tunnel_dispatch.h"
 
-void realityserverLinestateInitialize(realityserver_lstate_t *ls, buffer_pool_t *pool)
+void realityserverLinestateInitialize(realityserver_lstate_t *ls)
 {
     *ls = (realityserver_lstate_t) {.mode = kRealityServerModePending};
-    bufferstreamInitEmpty(&ls->read_stream, pool, kRealityServerMaxFramePrefixSize);
     realityserverTlsParserInitialize(&ls->client_hello_parser, kRealityServerTlsParserClientHello);
     realityserverTlsParserInitialize(&ls->server_hello_parser, kRealityServerTlsParserServerHello);
     realityserverTls12RecordTrackerInitialize(&ls->client_record_tracker);
@@ -16,14 +16,27 @@ void realityserverLinestateInitialize(realityserver_lstate_t *ls, buffer_pool_t 
 void realityserverLinestateDestroy(realityserver_lstate_t *ls)
 {
     assert(ls->peer == NULL && ls->visitor_link == NULL);
-    tunnelCancelFeedback(&ls->cover_resume);
-    bufferstreamDestroy(&ls->read_stream);
     realityserverTlsParserDestroy(&ls->client_hello_parser);
     realityserverTlsParserDestroy(&ls->server_hello_parser);
     realityserverTls12RecordTrackerDestroy(&ls->client_record_tracker);
     realityserverTls12RecordTrackerDestroy(&ls->server_record_tracker);
     realityserverTlsRecordBoundaryTrackerDestroy(&ls->destination_record_boundary);
     lineZeroState(ls, sizeof(*ls));
+}
+
+void realityserverProtocolProgress(tunnel_t *t, line_t *line)
+{
+    const realityserver_lstate_t *ls = lineGetState(line, t);
+    // The visitor's upstream consumer holds the frontend. The frontend's
+    // downstream consumer holds the visitor until the handoff cutoff.
+    assert(ls->peer != NULL);
+    pairedPressureProgress(t, line, ls->peer, ls->visitor_link != NULL);
+    if (tunnelNotified(t, line, true, kNotifyTurn))
+    {
+        assert(! ls->visitor_link && ls->mode == kRealityServerModeVisitor);
+        if (tunnelDispatchAdmitCallback(ls->peer, t))
+            discard realityserverFlushBufferedToDestination(t, line);
+    }
 }
 
 /* A protected return always arrives on the frontend. A visitor delivers
@@ -57,6 +70,8 @@ static void detachVisitor(tunnel_t *t, line_t *frontend, line_t *visitor)
     realityserver_lstate_t *front = lineGetState(frontend, t);
     realityserver_lstate_t *cover = lineGetState(visitor, t);
     assert(front->peer == visitor && cover->peer == frontend);
+    tunnelCancelNotify(t, frontend, true, kNotifyTurn);
+    pairedPressureStop(t, frontend, visitor);
     front->peer                    = NULL;
     cover->peer                    = NULL;
     front->destination_up_finished = true;
@@ -88,7 +103,7 @@ void realityserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reaso
 {
     realityserver_lstate_t *ls = lineGetState(line, t);
     if (! ls->line)
-        return; // Refused transport or quiescing worker before branch creation.
+        return; // Refused transport before branch creation.
     if (! ls->visitor_link)
     {
         retireVisitor(t, line, reason);

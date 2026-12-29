@@ -226,48 +226,6 @@ softiplimiter_extract_result_t softiplimiterTryExtractIdentifierFromBytes(softip
     return kSoftIpLimiterExtractInvalid;
 }
 
-softiplimiter_extract_result_t softiplimiterTryExtractIdentifierFromStream(softiplimiter_identifier_mode_t mode,
-                                                                           buffer_stream_t                *stream,
-                                                                           hash_t *identifier_out)
-{
-    size_t available = bufferstreamGetLength(stream);
-
-    if (mode == kSoftIpLimiterIdentifierVless)
-    {
-        if (available < 1)
-        {
-            return kSoftIpLimiterExtractWait;
-        }
-        if (UNLIKELY(bufferstreamViewByteAt(stream, 0) != kSoftIpLimiterVlessVersion))
-        {
-            return kSoftIpLimiterExtractInvalid;
-        }
-        if (available < 1U + kSoftIpLimiterVlessUuidLen)
-        {
-            return kSoftIpLimiterExtractWait;
-        }
-
-        uint8_t uuid[kSoftIpLimiterVlessUuidLen] = {0};
-        bufferstreamCopyBytesAt(stream, 1, uuid, sizeof(uuid));
-        *identifier_out = calcHashBytes(uuid, sizeof(uuid));
-        memoryZero(uuid, sizeof(uuid));
-        return kSoftIpLimiterExtractOk;
-    }
-
-    if (mode == kSoftIpLimiterIdentifierTrojan)
-    {
-        size_t  inspect_len = min(available, (size_t) kSoftIpLimiterTrojanPasswordLen + 2U);
-        uint8_t inspect[kSoftIpLimiterTrojanPasswordLen + 2U] = {0};
-        if (inspect_len > 0)
-        {
-            bufferstreamCopyBytesAt(stream, 0, inspect, inspect_len);
-        }
-        return softiplimiterTryExtractIdentifierFromBytes(mode, inspect, inspect_len, identifier_out);
-    }
-
-    return kSoftIpLimiterExtractInvalid;
-}
-
 static bool softiplimiterRowExpired(const softiplimiter_ip_row_t *row, uint64_t tolerance_ms, uint64_t now_ms)
 {
     uint64_t last_seen = atomicLoadU64Relaxed(&row->last_seen_ms);
@@ -618,22 +576,24 @@ void softiplimiterLogActiveClose(tunnel_t *t, line_t *l, const softiplimiter_lst
     softiplimiterLogLine(t, l, ls, "closing active connection", reason, result);
 }
 
-void softiplimiterHandleInitialPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+void softiplimiterHandleInitialPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     softiplimiter_tstate_t *ts = tunnelGetState(t);
     softiplimiter_lstate_t *ls = lineGetState(l, t);
-
-    if (sbufGetLength(buf) == 0)
-    {
-        lineReuseBuffer(l, buf);
+    stream_input_t         *stream = inputStream(input);
+    streamDiscardEmpty(stream);
+    const size_t available = streamAvailable(stream);
+    if (! available)
         return;
-    }
-    buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-    bufferstreamPush(&ls->in_stream, buf);
 
+    const size_t   limit  = softiplimiterPrefixLimit(ts->identifier_mode);
+    const size_t   prefix = min(available, limit);
+    const uint8_t *bytes  = streamPeek(stream, prefix);
+    if (! bytes)
+        return;
     hash_t                         identifier = 0;
     softiplimiter_extract_result_t extract =
-        softiplimiterTryExtractIdentifierFromStream(ts->identifier_mode, &ls->in_stream, &identifier);
+        softiplimiterTryExtractIdentifierFromBytes(ts->identifier_mode, bytes, prefix, &identifier);
 
     if (extract == kSoftIpLimiterExtractWait)
     {
@@ -662,8 +622,31 @@ void softiplimiterHandleInitialPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         }
     }
 
-    sbuf_t *first = bufferstreamFullRead(&ls->in_stream);
-    bufferstreamDestroy(&ls->in_stream);
-    ls->in_stream = (buffer_stream_t) {0};
-    nextinitgateOpen(&ls->gate, t, l, first);
+    // Send the original prefix and coalesced tail before queued input.
+    sbuf_t *first = streamTakeBytes(stream, min(available, (size_t) kTunnelPayloadHandoffBytes));
+    if (! first)
+        return;
+    // Both admission and passthrough submit Init, but only admitted lines track a table row.
+    ls->next_init_submitted = true;
+    tunnelNextUpstreamInit(t, l);
+    tunnelNextUpstreamPayload(t, l, first);
+    while (inputHasItem(input))
+        inputForward(input);
+}
+
+void softiplimiterRelay(tunnel_t *t, line_t *l, input_t *input)
+{
+    softiplimiter_lstate_t *ls = lineGetState(l, t);
+    assert(ls->next_init_submitted);
+    if (ls->admitted)
+    {
+        softiplimiter_table_result_t result = {0};
+        if (UNLIKELY(! softiplimiterTouchLine(t, ls, softiplimiterNowMs(), &result)))
+        {
+            softiplimiterLogActiveClose(t, l, ls, NULL, &result);
+            tunnelFailLine(t, l);
+            return;
+        }
+    }
+    inputForward(input);
 }

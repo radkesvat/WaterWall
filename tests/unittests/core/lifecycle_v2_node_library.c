@@ -1,7 +1,7 @@
 /*
  * Covers: header-only terminal node loaded by legacy_node_compatibility_test.c.
- * Setup: The host drives flow and lifecycle callbacks. The module uses only
- * inline queries to observe the line and its own slot.
+ * Setup: The host drives flow and lifecycle callbacks. The module uses
+ * inline line queries and test-provided host operations on opaque input.
  * CTest: waterwall.external_node_abi_v3_unit
  */
 #include "lifecycle_node_abi_fixture.h"
@@ -30,13 +30,13 @@ enum lifecycle_fixture_stage_e
 };
 
 static lifecycle_node_fixture_snapshot_t snapshot;
-static void *(*fixture_allocate)(size_t) = malloc;
+static lifecycle_node_fixture_host_t     host;
 static char fixture_node_name[]          = "LifecycleV2Fixture";
 
 FIXTURE_EXPORT uint32_t waterwallNodeLifecycleAbiVersion(void);
 FIXTURE_EXPORT node_t   nodeGet(void);
 FIXTURE_EXPORT void     lifecycleNodeFixtureReset(void);
-FIXTURE_EXPORT void     lifecycleNodeFixtureSetAllocator(void *(*allocate)(size_t) );
+FIXTURE_EXPORT void     lifecycleNodeFixtureSetHost(lifecycle_node_fixture_host_t services);
 FIXTURE_EXPORT void     lifecycleNodeFixtureGetSnapshot(lifecycle_node_fixture_snapshot_t *result);
 FIXTURE_EXPORT bool     lifecycleNodeFixtureLineIsAlive(const line_t *line);
 
@@ -81,10 +81,38 @@ static void fixtureInit(tunnel_t *t, line_t *line)
     snapshot.init_admitted     = lineTunnelIsAttached(line, t) && lineCanStartWork(line, t);
 }
 
-static void fixturePause(tunnel_t *t, line_t *line)
+static void fixturePacketPause(tunnel_t *t, line_t *line)
 {
-    if (line->is_packet_line && lineCanStartWork(line, t))
-        ++snapshot.packet_pauses;
+    if (! line->is_packet_line || ! lineCanStartWork(line, t))
+        snapshot.invalid_progress = true;
+    ++snapshot.packet_pauses;
+}
+
+static void fixturePacketResume(tunnel_t *t, line_t *line)
+{
+    if (! line->is_packet_line || ! lineCanStartWork(line, t))
+        snapshot.invalid_progress = true;
+    ++snapshot.packet_resumes;
+}
+
+static bool fixtureActiveSlot(tunnel_t *t, line_t *line)
+{
+    return ! line->is_packet_line && lineCanStartWork(line, t) &&
+           (uintptr_t) lineGetState(line, t) - (uintptr_t) line == snapshot.line_state_offset;
+}
+
+static void fixtureProduce(tunnel_t *t, line_t *line)
+{
+    if (! fixtureActiveSlot(t, line))
+        snapshot.invalid_progress = true;
+    ++snapshot.producer_wakes;
+}
+
+static void fixtureProtocolProgress(tunnel_t *t, line_t *line)
+{
+    if (! fixtureActiveSlot(t, line))
+        snapshot.invalid_progress = true;
+    ++snapshot.protocol_wakes;
 }
 
 static bool fixtureRetiring(tunnel_t *t, line_t *line)
@@ -114,24 +142,19 @@ static void fixtureCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reas
         ++snapshot.normal_cleanups;
 }
 
-static void fixturePayload(tunnel_t *t, line_t *line, sbuf_t *payload)
+static input_result_t fixturePayload(tunnel_t *t, line_t *line, input_t *input)
 {
-    discard t;
-    discard line;
-    discard payload;
-}
-
-static void fixtureChain(tunnel_t *t, tunnel_chain_t *chain)
-{
-    discard t;
-    discard chain;
-}
-
-static void fixtureIndex(tunnel_t *t, uint16_t index, uint32_t *offset)
-{
-    t->chain_index   = index;
-    t->lstate_offset = *offset;
-    *offset += t->lstate_size;
+    const bool stream  = host.stream(input) != NULL;
+    sbuf_t    *payload = host.take(input);
+    if (! lineCanStartWork(line, t) || stream == line->is_packet_line ||
+        sbufGetRecalculateChecksum(payload) != line->is_packet_line || sbufGetLength(payload) != 0)
+        snapshot.invalid_progress = true;
+    if (stream)
+        ++snapshot.stream_payloads;
+    else
+        ++snapshot.packet_payloads;
+    host.destroy(payload);
+    return kInputReady;
 }
 
 static void fixtureStatus(tunnel_t *t)
@@ -197,6 +220,7 @@ static tunnel_t *fixtureCreate(node_t *node)
     memset(t, 0, allocation_size);
 
     t->lstate_size      = kTunnelLineStateAlignment;
+    t->required_input_upstream = 19;
     t->onLineCleanup    = fixtureCleanup;
     t->fnInitU          = fixtureInit;
     t->fnInitD          = fixtureFlow;
@@ -206,12 +230,10 @@ static tunnel_t *fixtureCreate(node_t *node)
     t->fnEstD           = fixtureFlow;
     t->fnFinishU        = fixtureFinish;
     t->fnFinishD        = fixtureFlow;
-    t->fnPauseU         = fixturePause;
-    t->fnPauseD         = fixtureFlow;
-    t->fnResumeU        = fixtureFlow;
-    t->fnResumeD        = fixtureFlow;
-    t->onChain          = fixtureChain;
-    t->onIndex          = fixtureIndex;
+    t->fnPacketPauseU   = fixturePacketPause;
+    t->fnPacketPauseD   = fixtureFlow;
+    t->fnPacketResumeU  = fixturePacketResume;
+    t->fnPacketResumeD  = fixtureFlow;
     t->onPrepare        = fixtureStatus;
     t->onStart          = fixtureStatus;
     t->onQuiesceRequest = fixtureQuiesceRequest;
@@ -221,6 +243,11 @@ static tunnel_t *fixtureCreate(node_t *node)
     t->onStop           = fixtureStop;
     t->onDestroy        = fixtureDestroy;
     t->node             = node;
+
+    // Upstream pressure controls this terminal's downstream producer.
+    // Worker packet lines retain the explicit upstream handlers.
+    t->onRetryDownstream = fixtureProduce;
+    t->onProtocolProgress = fixtureProtocolProgress;
     return t;
 }
 
@@ -237,7 +264,7 @@ FIXTURE_EXPORT bool lifecycleNodeFixtureLineIsAlive(const line_t *line)
 
 FIXTURE_EXPORT node_t nodeGet(void)
 {
-    char *type = fixture_allocate(sizeof("LifecycleV2Fixture"));
+    char *type = host.allocate(sizeof("LifecycleV2Fixture"));
     if (type != NULL)
     {
         memcpy(type, "LifecycleV2Fixture", sizeof("LifecycleV2Fixture"));
@@ -256,9 +283,9 @@ FIXTURE_EXPORT void lifecycleNodeFixtureReset(void)
     memset(&snapshot, 0, sizeof(snapshot));
 }
 
-FIXTURE_EXPORT void lifecycleNodeFixtureSetAllocator(void *(*allocate)(size_t) )
+FIXTURE_EXPORT void lifecycleNodeFixtureSetHost(lifecycle_node_fixture_host_t services)
 {
-    fixture_allocate = allocate;
+    host = services;
 }
 
 FIXTURE_EXPORT void lifecycleNodeFixtureGetSnapshot(lifecycle_node_fixture_snapshot_t *result)

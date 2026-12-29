@@ -17,15 +17,13 @@ enum
 WW_EXPORT void muxEncodeCreditPreface(void *wire, const mux_credit_params_t *limits);
 WW_EXPORT void muxEncodeRelease(void *body, uint64_t released);
 
-/** Use the ordinary eight-byte header stream. Only kMuxPeekReady consumes
- * input and writes limits. Validate the original offer with muxCreditInit()
- * before using it. A bad magic is reported as soon as eight bytes arrive. */
-WW_EXPORT mux_peek_result_t muxReadCreditPreface(splice_stream_t *stream, mux_credit_params_t *limits);
+/** Decode the contiguous preface. Only Ready writes limits.
+ * Validate the offer with muxCreditInit() before using it. */
+WW_EXPORT mux_peek_result_t muxInspectCreditPreface(const uint8_t *bytes, size_t length, mux_credit_params_t *limits);
 
 /** Validate type, length and CID at header completion. Session state and
  * direction determine whether an otherwise valid frame is allowed. */
 WW_EXPORT bool muxCreditFrameValid(const mux_frame_t *frame);
 
-/** Consume a validated non-DATA control. A partial body returns false without
- * consuming anything. Only a complete RELEASE writes the cumulative offset. */
-WW_EXPORT bool muxReadCreditControl(splice_stream_t *stream, const mux_frame_t *frame, uint64_t *released);
+/** Read a complete RELEASE body. The source may be unaligned. */
+WW_EXPORT uint64_t muxDecodeRelease(const uint8_t *body);

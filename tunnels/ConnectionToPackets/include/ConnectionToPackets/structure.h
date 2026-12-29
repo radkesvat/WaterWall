@@ -193,20 +193,6 @@ enum
     kCtpDefaultMaxPendingBytes  = 256U * 1024U,
     kCtpMinMaxPendingBytes      = 1024U,
     kCtpMaxMaxPendingBytes      = 64U * 1024U * 1024U,
-    kCtpPendingQueueCapacity    = 8,
-
-    /*
-     * The byte limit alone does not bound memory. Every retained payload owns a
-     * whole sbuf from its pool class, so 262,144 one-byte callbacks satisfy a
-     * 256 KiB byte limit while retaining on the order of a gigabyte of pool
-     * storage plus deque entries. This caps the allocation count as well.
-     *
-     * Not a JSON setting: it exists to bound allocator overhead, not to express
-     * a deployment policy, and `max-pending-bytes` remains the tunable data
-     * limit. 1,024 entries is far above what a working flow queues and far below
-     * what an amplification attempt needs.
-     */
-    kCtpMaxPendingEntries = 1024U,
     kCtpDropLogIntervalMs = 5U * 1000U,
 
     /*
@@ -335,9 +321,7 @@ struct ctp_netif_ctx_s
 typedef struct ctp_tstate_s
 {
     dns_policy_t  dns_policy;
-    node_t        domain_resolver_node;
-    tunnel_t     *domain_resolver_tunnel;
-    struct cJSON *domain_resolver_settings;
+    node_t        domain_resolver;
 
     // [0 .. netifs_count), lazily populated, mutated only under the owner engine
     ctp_netif_ctx_t **netifs;
@@ -374,7 +358,6 @@ typedef struct ctp_tstate_s
     uint32_t          connect_timeout_ms;
     uint32_t          max_pending_bytes;
     uint32_t          pending_delivery_headroom;
-    int               domain_strategy;
 
     quiescence_gate_t prev_gate;
     quiescence_gate_t next_gate;
@@ -409,47 +392,31 @@ struct ctp_lstate_s
         struct udp_pcb *udp_pcb; /* protected by the owner engine */
     };
 
-    // Application bytes that could not be handed to lwIP yet: either the flow is
-    // still connecting or the send window is full.
-    buffer_queue_t pending_queue;
-
     ctp_flow_key_t flow_key;   /* published once at open, read under flows_lock */
     uint64_t       generation; /* published once at open, read under flows_lock */
 
-    /*
-     * The active-open deadline, owned by this line's event worker and by nothing
-     * else. It holds exactly one line reference, taken when it is armed and
-     * released either by the callback or by whoever cancels it.
-     *
-     * It is a real timer rather than a delayed line task because a delayed task
-     * cannot be cancelled: a successful connection would keep its message, and
-     * the line allocation behind it, until the configured timeout elapsed - up to
-     * the ~49.7 days a uint32_t millisecond count can express.
-     */
-    wtimer_t *connect_timer;
+    // A successful open cancels its deadline immediately.
+    tunnel_wake_t connect_timer;
 
     uint64_t last_drop_log_ms;
 
     /*
-     * Bytes copied out of lwIP but not yet returned with tcp_recved(). The
-     * paused bytes and delivered bytes awaiting feedback are subsets.
+     * Bytes copied out of lwIP but not yet returned with tcp_recved(). This
+     * includes staged bytes and the submitted prefix waiting for a retry.
      * The independent closer settles the whole amount on carrier retirement.
      */
-    ww_lwip_bridge_credit_t feedback_credit;
+    ww_lwip_bridge_credit_t receive_credit;
     udp_ingress_t          *udp_ingress;
-    uint32_t rx_uncredited;
-    uint32_t read_paused_len;
+    uint32_t                rx_uncredited;
 
     uint8_t kind;
     bool    flow_registered; /* protected by the owner engine */
     bool    connected;       // lwIP will accept payload for this flow
     bool    est_sent;        // Est was already reported toward prev
     bool    write_blocked;   // lwIP cannot take more bytes right now
-    bool    write_paused;    // a Pause was sent toward prev and not yet resumed
     line_t *terminal_prev;
     line_t *terminal_next;
     bool    terminal_pending;
-    bool    read_paused;      // prev cannot accept downstream payload right now
     bool    write_poll_armed; // a tcp_poll retry is installed for a blocked write
 
     /* Owner-local latch bounds queued retry tasks from poll and sent callbacks. */
@@ -465,9 +432,9 @@ enum
 WW_EXPORT void      ctpTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t *ctpTunnelCreate(node_t *node);
 
-void ctpTunnelOnChain(tunnel_t *t, tunnel_chain_t *chain);
+bool ctpTunnelDescribe(tunnel_t *t, topology_t *graph);
+void ctpTunnelOnPrepare(tunnel_t *t);
 void ctpTunnelOnStart(tunnel_t *t);
-void ctpQueueWorkerPacketInit(void *worker, void *arg1, void *arg2, void *arg3);
 void ctpTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void ctpTunnelOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context);
 void ctpTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
@@ -476,13 +443,13 @@ bool ctpLoadSettings(ctp_tstate_t *ts, const cJSON *settings);
 
 void ctpTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void ctpTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void ctpTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t ctpTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void ctpTunnelUpstreamPause(tunnel_t *t, line_t *l);
 void ctpTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
 void ctpTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void ctpTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 void ctpTunnelDownstreamPause(tunnel_t *t, line_t *l);
 void ctpTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
@@ -490,7 +457,7 @@ void ctpTunnelDownstreamResume(tunnel_t *t, line_t *l);
 // common/line_state.c
 // ---------------------------------------------------------------------------
 
-/* Initializes state and retains one line reference until LinestateDestroy. */
+/* Track the borrowed slot until registered cleanup removes it from the worker inventory. */
 void ctpLinestateInitialize(ctp_lstate_t *ls, tunnel_t *t, line_t *l, ctp_line_kind_t kind);
 void ctpLinestateDestroy(ctp_lstate_t *ls);
 
@@ -536,22 +503,15 @@ bool ctpDetachFlowLocked(tunnel_t *t, ctp_lstate_t *ls, bool graceful);
 void ctpCloseLineTowardPrevWithoutDrain(tunnel_t *t, line_t *l);
 void ctpCloseLineTask(tunnel_t *t, line_t *l);
 
-/*
- * Both run on the line's owner event worker and nowhere else - that is what
- * makes the single line reference the timer holds safe to hand between the
- * callback and the canceller without any further synchronization.
- *
- * Cancelling is idempotent, so every teardown path may call it unconditionally.
- */
 bool ctpArmConnectDeadline(tunnel_t *t, line_t *l, ctp_lstate_t *ls);
-void ctpCancelConnectDeadline(ctp_lstate_t *ls);
-void ctpAwaitFeedback(ctp_lstate_t *ls);
+void ctpRetryRead(tunnel_t *t, line_t *l);
+void ctpProtocolProgress(tunnel_t *t, line_t *l);
 void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf);
 void ctpEstablishedTask(tunnel_t *t, line_t *l);
 void ctpResumeWriteTask(tunnel_t *t, line_t *l);
 
 /*
- * What one attempt at handing the pending queue to lwIP achieved.
+ * Result of an attempt to copy WW input into lwIP.
  *
  * `ERR_MEM` is transient - lwIP is out of segments or pool memory and will have
  * room again - while anything else means this pcb can never accept these bytes.
@@ -634,10 +594,10 @@ void  ctpTcpErrorCallback(void *arg, err_t err);
 // ---------------------------------------------------------------------------
 
 /*
- * Takes over `ls`'s pcb and whatever is left in its pending queue so the bytes
+ * Takes over the PCB and any unread WW input so the bytes
  * this node already accepted still reach the peer after the line is gone.
  *
- * Called under the owner engine from the graceful-close path, with the queue
+ * Called under the owner engine from Finish, with WW input
  * already flushed as far as the send window allowed. The tri-state result says
  * whether no drain was needed, ownership transferred, or resource refusal
  * requires the caller to reset the flow.

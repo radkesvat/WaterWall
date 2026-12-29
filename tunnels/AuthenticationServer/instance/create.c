@@ -135,16 +135,14 @@ static bool authenticationserverParseNormalBackups(authenticationserver_tstate_t
 
 static void authenticationserverInitializeCallbacks(tunnel_t *t)
 {
-    t->fnInitU    = &authenticationserverTunnelUpstreamInit;
-    t->onLineCleanup = authenticationserverReleaseLine;
-    t->fnPayloadU = &authenticationserverTunnelUpstreamPayload;
-    t->fnPauseU   = &authenticationserverTunnelUpstreamPause;
-    t->fnResumeU  = &authenticationserverTunnelUpstreamResume;
-    t->fnEstD     = &authenticationserverTunnelDownstreamEst;
-    t->fnFinishD  = &authenticationserverTunnelDownstreamFinish;
-    t->fnPayloadD = &authenticationserverTunnelDownstreamPayload;
-    t->fnPauseD   = &authenticationserverTunnelDownstreamPause;
-    t->fnResumeD  = &authenticationserverTunnelDownstreamResume;
+    t->required_input_upstream =
+        kAuthenticationServerMaxMessagePayload + kAuthenticationServerRequestEnvelopeHeaderSize;
+    t->fnInitU            = &authenticationserverTunnelUpstreamInit;
+    t->fnFinishU          = &authenticationserverTunnelUpstreamFinish;
+    t->fnPayloadU         = &authenticationserverTunnelUpstreamPayload;
+    t->onLineCleanup      = authenticationserverReleaseLine;
+    t->onRetryDownstream  = authenticationserverResponseWritable;
+    t->onProtocolProgress = authenticationserverProgress;
 
     t->onStart         = &authenticationserverTunnelOnStart;
     t->onWorkerQuiesce = &authenticationserverTunnelOnWorkerQuiesce;
@@ -390,7 +388,8 @@ static bool authenticationserverParseSettings(authenticationserver_tstate_t *ts,
 
 tunnel_t *authenticationserverTunnelCreate(node_t *node)
 {
-    tunnel_t *t = tunnelCreate(node, sizeof(authenticationserver_tstate_t), sizeof(authenticationserver_lstate_t));
+    tunnel_t *t = adapterCreate(
+        node, sizeof(authenticationserver_tstate_t), sizeof(authenticationserver_lstate_t), kAdapterChainEnd);
     if (! t)
     {
         return NULL;

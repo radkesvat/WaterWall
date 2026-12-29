@@ -1,6 +1,7 @@
 #pragma once
 
 #include "structure.h"
+#include "tunnel_flow_advanced.h"
 
 static inline bool muxclientParentShouldCloseWhenIdle(muxclient_tstate_t *ts, muxclient_lstate_t *parent_ls)
 {
@@ -11,7 +12,7 @@ static inline bool muxclientParentShouldCloseWhenIdle(muxclient_tstate_t *ts, mu
  * parent across this handoff and drains the selected protocol afterwards. */
 static inline void muxclientWriteDirect(tunnel_t *t, line_t *parent_l, mux_parent_output_t *output, sbuf_t *buf)
 {
-    assert(! output->pumping && ! output->transport_paused && ! bufferqueueGetEntryCount(&output->pending));
+    assert(! output->pumping && ! tunnelConsumerPaused(t, parent_l, true) && ! muxOutputCount(output));
     output->pumping = true;
     muxHandoff(t, parent_l, true, buf);
     muxclient_lstate_t *parent = muxOutputParent(t, parent_l);

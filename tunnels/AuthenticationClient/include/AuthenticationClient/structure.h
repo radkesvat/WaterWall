@@ -128,8 +128,8 @@ typedef struct authenticationclient_bandwidth_ticket_s
 /* Worker 0 owns the measurement clock and at most one outgoing window. */
 typedef struct authenticationclient_live_s
 {
-    wtimer_t           *timer;
-    wloop_deferred_t    continuation;
+    tunnel_wake_t       timer;
+    tunnel_wake_t       continuation;
     user_live_sample_t *rows;
     size_t              count, position;
     uint64_t            sequence, end_ms, next_ms, previous_ms;
@@ -189,7 +189,7 @@ typedef struct authenticationclient_tstate_s
     bool                                     write_admitted;
     bool                                     authenticated;
     bool                                     auth_rejected;
-    bool                                     write_paused;
+    bool write_paused; // Publish to status and foreign first-use callers under control_mutex.
     bool                                     auth_in_flight;
     bool                                     pull_in_flight;
     bool                                     push_in_flight;
@@ -209,12 +209,11 @@ typedef struct authenticationclient_tstate_s
 
     /* Worker 0 clears this slot under control_mutex before destroying the line. */
     line_t                        *control_line;
-    tunnel_feedback_wait_t         control_writes; // Only worker 0 touches the pending decision.
     wtimer_t                      *ping_timer;
     wtimer_t                      *sync_timer;
     wtimer_t                      *reconnect_timer;
-    wtimer_t                      *request_timer;
-    wtimer_t                      *progress_timer;
+    tunnel_wake_t                  request_timer;
+    tunnel_wake_t                  progress_timer;
     uint64_t                       reconnect_due_ms;
     uint64_t                       stats_retry_not_before_ms;
     uint64_t                       sync_retry_not_before_ms;
@@ -264,7 +263,8 @@ typedef struct authenticationclient_tstate_s
 
 typedef struct authenticationclient_lstate_s
 {
-    buffer_stream_t read_stream;
+    // Only the active generated control envelope can span writer turns.
+    sbuf_t *request;
 } authenticationclient_lstate_t;
 
 enum
@@ -322,30 +322,19 @@ enum
 
 WW_EXPORT void         authenticationclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *authenticationclientTunnelCreate(node_t *node);
-WW_EXPORT api_result_t authenticationclientTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void authenticationclientTunnelOnStart(tunnel_t *t);
 void authenticationclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void authenticationclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void authenticationclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
-void authenticationclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void authenticationclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void authenticationclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void authenticationclientTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void authenticationclientTunnelUpstreamResume(tunnel_t *t, line_t *l);
-
 void authenticationclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void authenticationclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void authenticationclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void authenticationclientTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void authenticationclientTunnelDownstreamResume(tunnel_t *t, line_t *l);
-
-void authenticationclientLinestateInitialize(authenticationclient_lstate_t *ls, buffer_pool_t *pool);
-void authenticationclientLinestateDestroy(authenticationclient_lstate_t *ls);
+input_result_t authenticationclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void authenticationclientOpenControlLine(tunnel_t *t);
-void authenticationclientAwaitControlWrites(tunnel_t *t, line_t *line);
+void authenticationclientRetryControl(tunnel_t *t, line_t *line);
+void authenticationclientControlReady(tunnel_t *t, line_t *line);
 void authenticationclientCloseControlLine(tunnel_t *t, line_t *l);
 void authenticationclientReleaseControlLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 void authenticationclientUpdateRequestTimer(tunnel_t *t);
@@ -367,7 +356,7 @@ bool authenticationclientSendPing(tunnel_t *t);
 bool authenticationclientSendGetAllUsers(tunnel_t *t);
 bool authenticationclientSendPushUserStats(tunnel_t *t);
 void authenticationclientResumeSync(tunnel_t *t);
-bool authenticationclientProcessResponses(tunnel_t *t, line_t *l, authenticationclient_lstate_t *ls);
+void authenticationclientProcessResponses(tunnel_t *t, line_t *l, stream_input_t *stream);
 
 static inline uint64_t authenticationclientLocalTimeMS(void)
 {

@@ -56,9 +56,7 @@ enum
     /* A complete shared inventory entry, retained while healthy. */
     kSbufFlagSplicePooled = 1U << 1,
     /* An ordinary packet has an outstanding request for full checksum repair. */
-    kSbufFlagRecalculateChecksum = 1U << 2,
-    /* A received datagram carries its peer in owner-reserved padding (net/datagram_peer.h). */
-    kSbufFlagDatagramPeer = 1U << 3
+    kSbufFlagRecalculateChecksum = 1U << 2
 };
 
 struct sbuf_s
@@ -697,7 +695,9 @@ static inline void sbufWrite(sbuf_t *restrict const b, const void *restrict cons
  */
 static inline void sbufWriteLarge(sbuf_t *restrict const b, const void *restrict const buffer, const size_t len)
 {
-    memoryCopyLarge(sbufGetMutablePtr(b), buffer, len);
+    // Every valid sbuf range fits uint32_t, accepted by both the signed AVX count and size_t in memcpy.
+    assert(len <= sbufGetWritableCapacity(b));
+    memoryCopyLarge(sbufGetMutablePtr(b), buffer, (uint32_t) len);
 }
 
 /**
@@ -717,8 +717,7 @@ static inline void sbufWriteZeros(sbuf_t *restrict const b, const size_t len)
  */
 static inline void sbufWriteBuf(sbuf_t *restrict const to, const sbuf_t *restrict const from, size_t length)
 {
-    assert(sbufGetWritableCapacity(to) >= length);
-    memoryCopyLarge(sbufGetMutablePtr(to), sbufGetRawPtr(from), length);
+    sbufWriteLarge(to, sbufGetRawPtr(from), length);
 }
 
 /**
@@ -886,13 +885,6 @@ static inline void sbufWriteUI16(sbuf_t *const b, const uint16_t data)
 static sbuf_t *debugBufferWontBeReused(sbuf_t *b)
 {
     sbuf_t *nbuf = sbufDuplicate(b);
-    if ((b->flags & kSbufFlagDatagramPeer) != 0)
-    {
-        /* Queue ownership changes preserve the same datagram. The duplicate
-         * has identical headroom, including the owner's sender snapshot. */
-        memoryCopyLarge(nbuf->head, b->head, sbufGetHeadroom(b));
-        nbuf->flags |= kSbufFlagDatagramPeer;
-    }
     sbufDestroy(b);
     return nbuf;
 }

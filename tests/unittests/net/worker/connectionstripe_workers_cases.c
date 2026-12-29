@@ -45,8 +45,9 @@ static void stripeWorkerEst(tunnel_t *t, line_t *line)
     require(t == sw.transport && lineIsOnCurrentWorker(line), "Stripe transport Est used the wrong owner");
 }
 
-static void stripeWorkerTransportPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t stripeWorkerTransportPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     require(t == sw.transport && line == sw.lanes[0] && lineIsOnCurrentWorker(line),
             "Stripe READY used the wrong lane or worker");
     require(! sbufIsSplice(buf) && sbufGetLength(buf) == kStripeHeaderSize,
@@ -56,6 +57,7 @@ static void stripeWorkerTransportPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     lineReuseBuffer(line, buf);
     if (type == kStripeReady)
         atomicAddExplicit(&sw.ready, 1, memory_order_release);
+    return kInputReady;
 }
 
 static void stripeWorkerTransportFinish(tunnel_t *t, line_t *line)
@@ -95,8 +97,9 @@ static void stripeWorkerApplicationCleanup(tunnel_t *t, line_t *line, line_clean
     atomicAddExplicit(&sw.application_aborts, 1, memory_order_release);
 }
 
-static void stripeWorkerApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t stripeWorkerApplicationPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     require(t == sw.backend && line == sw.application && lineIsOnCurrentWorker(line) && lineGetWID(line) == sw.target,
             "Stripe migrated DATA used the wrong application or worker");
     uint8_t bytes[5];
@@ -105,6 +108,7 @@ static void stripeWorkerApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *bu
     require(memoryEqual(bytes, "hello", sizeof(bytes)), "Stripe JOIN replay corrupted its trailing DATA");
     lineReuseBuffer(line, buf);
     atomicAddExplicit(&sw.delivered, 1, memory_order_release);
+    return kInputReady;
 }
 
 static sbuf_t *stripeWorkerInput(worker_t *worker, const uint8_t *bytes, size_t length)

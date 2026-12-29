@@ -8,34 +8,17 @@ static bool vlessclientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
 {
     vlessclient_tstate_t *ts = tunnelGetState(t);
 
-    if (! ts->resolve_domains)
+    if (! ts->dns_policy.resolve)
     {
         return true;
     }
 
-    ts->domain_resolver_settings = dnsPolicyCreateResolverSettings(&ts->dns_policy);
-
-    if (! nodeConfigureChild(&ts->domain_resolver_node,
-                             nodeDomainResolverGet(),
-                             node,
-                             ".domain-resolver",
-                             kNodeChildLinkNone,
-                             ts->domain_resolver_settings))
-    {
-        LOGF("VlessClient: failed to configure internal DomainResolver node");
+    if (! domainresolverCreateChild(&ts->domain_resolver, node, &ts->dns_policy))
         return false;
-    }
 
-    ts->domain_resolver_tunnel = nodemanagerCreateTunnelInstance(&ts->domain_resolver_node);
-    if (ts->domain_resolver_tunnel == NULL)
-    {
-        LOGF("VlessClient: failed to create internal DomainResolver");
-        return false;
-    }
-
-    domainresolverTunnelUseLineStrategy(ts->domain_resolver_tunnel, true);
-    domainresolverTunnelSetPrepareHook(ts->domain_resolver_tunnel, t, 0, vlessclientDomainResolverPrepare, NULL);
-    ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
+    domainresolverTunnelUseLineStrategy(ts->domain_resolver.instance, true);
+    domainresolverTunnelSetPrepareHook(ts->domain_resolver.instance, t, 0, vlessclientDomainResolverPrepare, NULL);
+    t->onDescribe = vlessclientTunnelDescribe;
     return true;
 }
 
@@ -173,11 +156,7 @@ static bool parseDnsBehaviour(vlessclient_tstate_t *ts, const cJSON *settings)
         .strategy      = kDsInvalid,
         .core_strategy = GSTATE.domain_strategy,
     };
-    if (! dnsPolicyParseSettings(&ts->dns_policy, settings, &defaults, "VlessClient->settings->dns-behaviour"))
-        return false;
-    ts->resolve_domains = ts->dns_policy.resolve;
-    ts->domain_strategy = ts->dns_policy.strategy;
-    return true;
+    return dnsPolicyParseSettings(&ts->dns_policy, settings, &defaults, "VlessClient->settings->dns-behaviour");
 }
 
 static bool parseFirstPayloadTimeout(vlessclient_tstate_t *ts, const cJSON *settings)
@@ -204,17 +183,16 @@ tunnel_t *vlessclientTunnelCreate(node_t *node)
     vlessclient_tstate_t *ts       = tunnelGetState(t);
     const cJSON          *settings = node->node_settings_json;
 
+    t->required_input_downstream = kVlessMaxUdpFrame;
+    t->fnFinishU                 = vlessclientTunnelUpstreamFinish;
+    t->fnFinishD                 = vlessclientTunnelDownstreamFinish;
+    t->onProtocolProgress = vlessclientProgress;
     t->onLineCleanup = vlessclientCleanup;
     t->fnInitU       = &vlessclientTunnelUpstreamInit;
-    t->fnPayloadU = &vlessclientTunnelUpstreamPayload;
-    t->fnPauseU   = &vlessclientTunnelUpstreamPause;
-    t->fnResumeU  = &vlessclientTunnelUpstreamResume;
+    t->fnPayloadU    = &vlessclientTunnelUpstreamPayload;
     t->fnEstD        = &vlessclientTunnelDownstreamEst;
-    t->fnPayloadD = &vlessclientTunnelDownstreamPayload;
-    t->fnPauseD   = &vlessclientTunnelDownstreamPause;
-    t->fnResumeD  = &vlessclientTunnelDownstreamResume;
+    t->fnPayloadD    = &vlessclientTunnelDownstreamPayload;
 
-    t->onChain   = &vlessclientTunnelOnChain;
     t->onDestroy = &vlessclientTunnelDestroy;
 
     if (! checkJsonIsObjectAndHasChild(settings))

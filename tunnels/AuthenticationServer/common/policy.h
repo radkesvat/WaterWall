@@ -11,7 +11,7 @@ void     authenticationserverPolicyScheduleLocked(authenticationserver_tstate_t 
                                                   authenticationserver_session_t *session);
 void     authenticationserverPolicyEndSessionLocked(authenticationserver_tstate_t  *ts,
                                                     authenticationserver_session_t *session);
-void     authenticationserverPolicyResume(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls);
+bool     authenticationserverWatchSubscription(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls);
 uint64_t authenticationserverPolicyFloor(const authenticationserver_tstate_t *ts);
 bool     authenticationserverPolicyRetained(const authenticationserver_tstate_t *ts, uint64_t after);
 void     authenticationserverSessionDetach(authenticationserver_lstate_t *ls);

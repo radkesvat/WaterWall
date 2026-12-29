@@ -3,10 +3,8 @@ add_library(EncryptionServer STATIC
                     common/packet.c
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     common/helpers.c
-                    common/line_state.c
                     upstream/init.c
                     upstream/fin.c
                     upstream/payload.c

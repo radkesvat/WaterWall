@@ -1,6 +1,6 @@
 #pragma once
 
-#include "buffer_stream.h"
+#include "tunnel_input.h"
 
 enum
 {
@@ -50,4 +50,4 @@ typedef enum http_chunk_result_e
  * Extensions remain opaque after ';', apart from rejecting control bytes.
  * Done leaves bytes following this message in the stream. Error is terminal.
  * Invalid chunk terminators may be detected after body bytes were returned. */
-http_chunk_result_t httpChunkDecoderStep(http_chunk_decoder_t *decoder, buffer_stream_t *stream, sbuf_t **out);
+http_chunk_result_t httpChunkDecoderStep(http_chunk_decoder_t *decoder, stream_input_t *stream, sbuf_t **out);

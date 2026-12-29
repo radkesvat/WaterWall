@@ -2,8 +2,9 @@
 
 #include "loggers/network_logger.h"
 
-void speedtestserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t speedtestserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    speedtestserverProcessIncoming(t, l, buf);
+    speedtestserverProcessIncoming(t, l, input);
+    return kInputReady;
 }
 

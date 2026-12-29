@@ -46,18 +46,20 @@ static uint8_t payloadByte(uint32_t index)
     return (uint8_t) (index * 17U + 9U);
 }
 
-static void encodedSink(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t encodedSink(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     ++payload_calls;
     const uint8_t *wire = sbufGetRawPtr(buf);
-    twfRequire(sbufGetLength(buf) == expected_length + kHeaderSize, "UOT changed the total payload length");
+    twfRequire(sbufGetLength(buf) == expected_length + kUotHeaderSize, "UOT changed the total payload length");
     uint16_t network_length;
-    memoryCopy(&network_length, wire, kHeaderSize);
+    memoryCopy(&network_length, wire, kUotHeaderSize);
     twfRequire(ntohs(network_length) == expected_length, "UOT changed the datagram length");
     for (uint32_t i = 0; i < expected_length; ++i)
-        twfRequire(wire[kHeaderSize + i] == payloadByte(i), "UOT changed datagram content");
+        twfRequire(wire[kUotHeaderSize + i] == payloadByte(i), "UOT changed datagram content");
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void testPayload(uint8_t source_protocol, uint32_t length)

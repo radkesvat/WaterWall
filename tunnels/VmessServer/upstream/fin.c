@@ -6,8 +6,8 @@ void vmessserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
     if (ls->phase == kVmessServerPhaseFallback)
     {
         ls->phase = kVmessServerPhaseClosing;
-        fallbackReplayCloseFromPrev(&ls->fallback, l);
+        fallbackReplayCloseFromPrev(&ls->fallback, t, l);
     }
-    else if (ls->tcp_service_line)
+    else
         vmessserverFinishInput(ls);
 }

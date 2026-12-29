@@ -106,8 +106,9 @@ typedef struct test_env_s
 
 static unsigned udp_reply_reentry;
 
-static void clientPeerPayloadD(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t clientPeerPayloadD(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t     *buf  = inputTake(input);
     test_env_t *test = *(test_env_t **) tunnelGetState(t);
     (void) l;
     ++test->client_payload_calls;
@@ -121,8 +122,8 @@ static void clientPeerPayloadD(tunnel_t *t, line_t *l, sbuf_t *buf)
         const unsigned action     = udp_reply_reentry;
         udp_reply_reentry         = 0;
         socks5server_lstate_t *ls = lineGetState(l, test->server);
-        twfRequire(ls->phase == kSocks5ServerPhaseUdpControl && ls->connect_reply_sent && ls->dynamic_handle.generation,
-                   "UDP reply preceded phase/handle/latch publication");
+        twfRequire(ls->phase == kSocks5ServerPhaseUdpControl && ls->dynamic_handle.generation,
+                   "UDP reply preceded control phase or handle publication");
         const uint8_t request[] = {5, 1, 0, 1, 127, 0, 0, 1, 0, 80};
         sbuf_t       *nested    = bufferpoolGetSmallBuffer(lineGetBufferPool(l));
         sbufSetLength(nested, sizeof(request));
@@ -150,6 +151,7 @@ static void clientPeerPayloadD(tunnel_t *t, line_t *l, sbuf_t *buf)
             tunnelCloseFrom(t, l);
         }
     }
+    return kInputReady;
 }
 
 static void clientPeerFinishD(tunnel_t *t, line_t *l)
@@ -751,8 +753,7 @@ static void testUdpReplyReentry(void)
                    "UDP reentry repeated reply or association");
         if (lineIsAlive(line))
         {
-            socks5server_lstate_t *ls = lineGetState(line, test.server);
-            twfRequire(bufferstreamIsEmpty(&ls->in_stream) && lineRunnableEventCount(line) == 0,
+            twfRequire(! tunnelInputHasItem(test.server, line, true) && lineRunnableEventCount(line) == 0,
                        "UDP control retained unused TCP tail");
             tunnelCloseFrom(test.client_peer, line);
         }

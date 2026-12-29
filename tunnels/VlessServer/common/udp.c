@@ -1,21 +1,8 @@
+#include "../../Internals/paired_pressure.h"
 #include "internal.h"
 #include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
-
-void vlessserverSetUdpBackendPaused(tunnel_t *t, line_t *remote_l, bool paused)
-{
-    vlessserver_lstate_t *remote   = lineGetState(remote_l, t);
-    line_t               *client_l = remote->client_line;
-    /* WW withdraws a delivered Pause as the edge seals. Keep the
-     * carrier hold until cleanup removes the retired association. */
-    if (client_l == NULL || ! tunnelDispatchAdmitCallback(client_l, t) || ! tunnelCanSend(t, remote_l, true))
-        return;
-    vlessserver_lstate_t *client = lineGetState(client_l, t);
-    if (client->udp_remote_line != remote_l)
-        return;
-    client->udp_backend_paused = paused;
-    vlessserverReconcileUdpSourcePermission(t, client_l);
-}
+#include "tunnel_flow_advanced.h"
 
 static line_t *vlessserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, vlessserver_lstate_t *client_ls)
 {
@@ -38,10 +25,10 @@ static line_t *vlessserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l
     vlessserverApplyDestinationContext(remote_l, &client_ls->udp_target, true);
     client_ls->udp_remote_line = remote_l;
     /* A protected carrier turn publishes the association before Init.
-     * Submit permission and datagrams behind that selected Init. */
+     * Publish permission before the queued Init and datagrams can run. */
     tunnelNextUpstreamInit(t, remote_l);
-    if (client_ls->response_paused && tunnelCanSend(t, client_l, false))
-        tunnelNextUpstreamPause(t, remote_l);
+    if (! tunnelFinishIsDeferred(t, client_l))
+        pairedPressureStart(t, client_l, remote_l);
     return remote_l;
 }
 
@@ -54,84 +41,67 @@ bool vlessserverStartUdpBranch(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls,
     return true;
 }
 
-/* Yield between batches of datagrams. Receiver Pause still applies to every new
- * backend, including one recreated for the suffix on a later turn. */
-static void resumeParser(void *userdata)
+/* A destination slot reports capacity. Only the carrier runs the parser.
+ * Retirement of the same destination can wake it for a replacement. */
+void vlessserverProgress(tunnel_t *t, line_t *line)
 {
-    vlessserver_lstate_t *ls = userdata;
-    discard               vlessserverDrainUdpPackets(ls->tunnel, ls->line, ls);
-}
-
-static void continueInput(void *userdata)
-{
-    vlessserver_lstate_t *ls = userdata;
-    tunnel_t             *t  = ls->tunnel;
-    line_t               *l  = ls->line;
-    if (! lineCanStartWork(l, t))
-        return;
-    line_t *remote = ls->udp_remote_line;
-    if (remote && tunnelPayloadBatchShouldYield(remote, true, kVlessUdpBurst))
+    vlessserver_lstate_t *ls = lineGetState(line, t);
+    if (ls->line_kind == kVlessServerLineKindUdpRemote)
     {
-        if (! tunnelContinueProducer(t, l, remote, true, kVlessUdpBurst, &ls->input_ready, resumeParser, ls))
-            tunnelFailLine(t, l);
+        line_t *client = ls->client_line;
+        if (! client)
+            return;
+        if (tunnelDispatchAdmitCallback(client, t))
+            pairedPressureProgress(t, line, client, true);
+        if (tunnelNotified(t, line, true, kNotifyCapacity))
+            vlessserverResumeInput(t, client);
         return;
     }
-    if (! tunnelDecide(t, l, true, kTunnelDecisionReady, false, &ls->input_ready, resumeParser, ls))
-        tunnelFailLine(t, l);
+    if (tunnelFinishIsDeferred(t, line))
+    {
+        vlessserverFinishInput(t, line, ls);
+        return;
+    }
+    if (ls->udp_remote_line)
+        pairedPressureProgress(t, line, ls->udp_remote_line, false);
 }
 
-static bool drainPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
+input_result_t vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls, stream_input_t *stream,
+                                          bool finishing)
 {
-    /* A legal coalesced read can exceed the other line's entire
-     * allowance. Yield between whole datagrams as well as by count. */
-    const size_t initial   = bufferreaderLength(&ls->reader);
+    streamDiscardEmpty(stream);
+    const size_t initial   = streamAvailable(stream);
     unsigned remaining = kVlessUdpBurst;
-    while (bufferreaderLength(&ls->reader) != 0)
+    uint16_t     length;
+    while (vlessPeekUdpPacket(stream, &length))
     {
         /* A sealed peer can still own the previous reply and its Finish.
          * Leave the next frame unassigned until that exact member detaches. */
-        line_t *old = ls->udp_remote_line;
-        if (old && (! lineCanStartWork(old, t) || ! tunnelCanSend(t, old, true)))
+        line_t *remote = ls->udp_remote_line;
+        if (remote && (! lineCanStartWork(remote, t) || ! tunnelCanSend(t, remote, true)))
         {
             ls->waiting_for_remote = true;
-            if (bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge))
-                return true;
-            tunnelCloseFrom(t, l);
-            return false;
+            return kInputBlocked;
         }
-        if (initial - bufferreaderLength(&ls->reader) >= kTunnelPayloadHandoffBytes || remaining-- == 0 ||
-            (ls->udp_remote_line != NULL && tunnelPayloadBatchShouldYield(ls->udp_remote_line, true, kVlessUdpBurst)))
+        if (remote && tunnelPayloadBatchShouldYield(remote, true, kVlessUdpBurst))
         {
-            if (! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge) ||
-                ! wloopDefer(getCurrentWorkerLoop(), &ls->input_wake, continueInput, ls))
-            {
-                tunnelCloseFrom(t, l);
-                return false;
-            }
-            return true;
+            ls->waiting_for_remote = true;
+            if (! tunnelNotifyCapacity(t, remote, true, false, kVlessUdpBurst))
+                tunnelFailLine(t, l);
+            return kInputBlocked;
         }
-        sbuf_t *packet = vlessTakeUdpPacket(&ls->reader);
-        if (packet == NULL)
+        if (initial - streamAvailable(stream) >= kTunnelPayloadHandoffBytes || remaining-- == 0)
         {
-            if (! bufferreaderSettle(&ls->reader, kVlessServerMaxInputCharge))
-            {
-                tunnelCloseFrom(t, l);
-                return false;
-            }
-            return true;
+            if (finishing)
+                vlessserverResumeInput(t, l);
+            else
+                tunnelYieldInput(t, l, true);
+            return kInputBlocked;
         }
-        line_t *remote_l = vlessserverGetOrCreateUdpRemoteLine(t, l, ls);
-        tunnelNextUpstreamPayload(t, remote_l, packet);
+        sbuf_t *packet = vlessTakeUdpPacket(l, stream, length);
+        if (! packet)
+            break;
+        tunnelNextUpstreamPayload(t, vlessserverGetOrCreateUdpRemoteLine(t, l, ls), packet);
     }
-    return true;
-}
-
-bool vlessserverDrainUdpPackets(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
-{
-    if (! drainPackets(t, l, ls))
-        return false;
-    /* Later input waits in the queue, where the line's allowance slows
-     * its producer. In the reader it would only fill the private limit. */
-    tunnelInputHoldSet(&ls->input_hold, t, l, true, ls->waiting_for_remote || wloopDeferPending(&ls->input_wake));
-    return true;
+    return kInputReady;
 }

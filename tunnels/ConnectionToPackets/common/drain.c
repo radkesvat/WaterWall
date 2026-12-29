@@ -7,11 +7,9 @@
  * Finishing a TCP flow that still owes the peer bytes.
  *
  * A borrowed line can be finished at any moment, including while the send window
- * is full or before the handshake has even completed. The bytes already sitting
- * in the line's pending queue were accepted by this node - the application was
- * told they were taken - so dropping them on Finish would be silent data loss on
- * an otherwise orderly close. tcp_close() preserves what lwIP already copied; it
- * cannot preserve what never reached lwIP.
+ * is full or before the handshake has completed. WW still owns the
+ * uncopied suffix. Dropping it on Finish would silently truncate the
+ * stream because tcp_close() only preserves bytes already copied by lwIP.
  *
  * So the pcb and the remaining bytes move here, to an object the CTP instance
  * owns rather than the line. That ownership boundary is the whole point: the
@@ -615,35 +613,6 @@ static void ctpDrainErrorCallback(void *arg, err_t err)
 // adoption
 // ---------------------------------------------------------------------------
 
-/*
- * Copies whatever the line still has queued into one contiguous block owned by
- * the global allocator.
- *
- * The queue's buffers belong to the line's worker pool and may not be held past
- * this call, let alone touched from the lwIP owner timer dispatch, so this copy is what
- * severs the drain from worker-local memory.
- */
-static uint8_t *ctpDrainTakeBytes(ctp_lstate_t *ls, uint32_t total, wid_t wid)
-{
-    uint8_t *bytes = memoryAllocate(total);
-
-    uint32_t offset = 0;
-
-    while (bufferqueueGetEntryCount(&ls->pending_queue) > 0)
-    {
-        sbuf_t        *buf = bufferqueuePopFront(&ls->pending_queue);
-        const uint32_t len = sbufGetLength(buf);
-
-        assert(offset + len <= total);
-        memoryCopy(bytes + offset, sbufGetRawPtr(buf), len);
-        offset += len;
-
-        bufferpoolReuseBuffer(getWorkerBufferPool(wid), buf);
-    }
-
-    return bytes;
-}
-
 ctp_tcp_drain_adopt_result_t ctpTcpDrainAdoptLocked(tunnel_t *t, ctp_lstate_t *ls, bool *out_aborted)
 {
     ctp_tstate_t *ts = tunnelGetState(t);
@@ -655,7 +624,7 @@ ctp_tcp_drain_adopt_result_t ctpTcpDrainAdoptLocked(tunnel_t *t, ctp_lstate_t *l
         return kCtpTcpDrainNotNeeded;
     }
 
-    const size_t queued = bufferqueueGetLength(&ls->pending_queue);
+    const size_t queued = tunnelInputBytes(t, ls->line, true);
 
     /*
      * A connected flow is adopted even with nothing queued. The FIN still has to
@@ -669,7 +638,7 @@ ctp_tcp_drain_adopt_result_t ctpTcpDrainAdoptLocked(tunnel_t *t, ctp_lstate_t *l
         return kCtpTcpDrainNotNeeded;
     }
 
-    // The pending queue's admission limit fits in uint32_t.
+    // The delivery admission limit fits in uint32_t.
     assert(queued <= UINT32_MAX);
 
     const uint32_t total = (uint32_t) queued;
@@ -693,7 +662,7 @@ ctp_tcp_drain_adopt_result_t ctpTcpDrainAdoptLocked(tunnel_t *t, ctp_lstate_t *l
 
     if (total > 0)
     {
-        drain->bytes = ctpDrainTakeBytes(ls, total, lineGetWID(ls->line));
+        drain->bytes = wwLwipBridgeDetachInput(tunnelInput(t, ls->line, true), ls->line, total);
     }
     if (! tunnelDispatchHasTime(ls->line))
     {
@@ -736,7 +705,6 @@ ctp_tcp_drain_adopt_result_t ctpTcpDrainAdoptLocked(tunnel_t *t, ctp_lstate_t *l
         ctpTcpReturnReceiveCreditLocked(ls, ls->rx_uncredited);
         tcp_output(ls->tcp_pcb);
     }
-    ls->read_paused_len = 0;
 
     ctpFlowMarkDrainingLocked(t, ls);
     ls->tcp_pcb = NULL;

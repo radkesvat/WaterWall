@@ -71,8 +71,9 @@ static void estEst(tunnel_t *t, line_t *l)
         f->on_est(f, l);
 }
 
-static void estPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t estPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t        *buf      = inputTake(input);
     est_fixture_t *f        = estContext(t);
     bool           upstream = t == f->next;
     size_t        *length   = upstream ? &f->up_len : &f->down_len;
@@ -84,6 +85,7 @@ static void estPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     est_inject_fn inject = upstream ? f->on_up : f->on_down;
     if (inject != NULL)
         inject(f, l);
+    return kInputReady;
 }
 
 static void estFinish(tunnel_t *t, line_t *l)
@@ -96,13 +98,13 @@ static void estFinish(tunnel_t *t, line_t *l)
         ++f->down_finish_count;
 }
 
-static void estPause(tunnel_t *t, line_t *l)
+static inline void estPause(tunnel_t *t, line_t *l)
 {
     discard l;
     ++estContext(t)->pause_count;
 }
 
-static void estFlow(tunnel_t *t, line_t *l)
+static inline void estFlow(tunnel_t *t, line_t *l)
 {
     discard t;
     discard l;
@@ -134,9 +136,6 @@ static void estFixtureBindNodeFrom(est_fixture_t *f, tunnel_t *node, tunnel_t *h
     f->prev->fnPayloadD                         = estPayload;
     f->next->fnFinishU                          = estFinish;
     f->prev->fnFinishD                          = estFinish;
-    f->next->fnPauseU                           = estPause;
-    f->next->fnResumeU                          = estFlow;
-    f->prev->fnPauseD = f->prev->fnResumeD = estFlow;
     if (head)
         tunnelBind(head, f->prev);
     tunnel_t      *path[] = {head, f->prev, f->node, f->next};

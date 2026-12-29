@@ -1,14 +1,10 @@
 #include "MuxCommon/reactive/pressure.h"
 
 void muxPressureReactiveAdmit(mux_pressure_t *p, mux_pressure_reactive_t *reactive, mux_cid_t cid, uint8_t flag,
-                              bool direct, mux_pressure_queue_t queue, size_t payload)
+                              mux_pressure_queue_t queue, size_t payload)
 {
-    if (! direct)
-    {
-        muxPressureOutput(p);
-        if (flag != kMuxFlagData)
-            muxPressureFeedback(p, true);
-    }
+    if (flag != kMuxFlagData)
+        muxPressureFeedback(p, true);
     if (flag == kMuxFlagData)
     {
         reactive->committed += payload;
@@ -17,14 +13,12 @@ void muxPressureReactiveAdmit(mux_pressure_t *p, mux_pressure_reactive_t *reacti
     else if (flag == kMuxFlagFlowPause || flag == kMuxFlagFlowResume)
     {
         muxPressureLocal(p, &reactive->child, cid, flag, reactive->decoded, queue, p->output);
-        if (direct && flag == kMuxFlagFlowPause)
-            muxPressureHandoff(p, cid);
     }
 }
 
 void muxPressureReactivePop(mux_pressure_t *p, const sbuf_t *buf)
 {
-    /* A queued Close can include a lazy Open in its own FIFO entry. */
+    /* A queued Close can include a lazy Open in the same record. */
     const sbuf_read_view_t view = sbufGetResidentView(buf);
     if (view.length < kMuxFrameLength)
         return;

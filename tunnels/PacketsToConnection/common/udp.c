@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "routed_payload.h"
-
 #include "loggers/network_logger.h"
 
 void ptcUdpAccept(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_addr_t *addr, u16_t port)
@@ -93,17 +91,16 @@ void ptcUdpReceived(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_ad
         ls->route_ctx      = route_ctx;
         ls->udp_flow_key   = key;
         ls->udp_local_addr = upcb->local_ip;
-        ls->udp_peer_addr  = *addr;
+        ls->peer_addr      = *addr;
         ls->udp_local_port = upcb->local_port;
         ls->udp_peer_port  = port;
 
         addresscontextSetIpPortProtocol(lineGetSourceAddressContext(line), addr, port, IP_PROTO_UDP);
         ptc_tstate_t *scope_state = tunnelGetState(t);
         ls->source_epoch          = scope_state->source_epoch != NULL
-                                        ? scope_state->source_epoch(scope_state->source_epoch_context,
-                                                           &lineGetSourceAddressContext(line)->ip_address)
+                                        ? scope_state->source_epoch(scope_state->source_epoch_context, &ls->peer_addr)
                                         : 0;
-        local_ip = upcb->local_ip;
+        local_ip                  = upcb->local_ip;
         if (! ptcFakeDnsApplyMappedDestination(
                 t, lineGetDestinationAddressContext(line), &local_ip, upcb->local_port, IP_PROTO_UDP))
         {
@@ -156,7 +153,6 @@ void ptcUdpReceived(void *arg, struct udp_pcb *upcb, struct pbuf *p, const ip_ad
 
     /* Init and Payload are queued, so no neighbour can close this line here.
      * UDP is intentionally lossy when the worker queue refuses admission. */
-    const line_task_submit_result_e result =
-        lineScheduleRoutedTaskWithBuf(line, ptcDeliverPayloadTask, 0, t, buf, NULL);
+    const line_task_submit_result_e result = lineScheduleTaskWithBuf(line, ptcDeliverPayloadTask, t, buf, NULL);
     discard                         result;
 }

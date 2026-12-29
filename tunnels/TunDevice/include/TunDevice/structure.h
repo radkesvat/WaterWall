@@ -73,7 +73,6 @@ enum
 
 WW_EXPORT void         tundeviceTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *tundeviceTunnelCreate(node_t *node);
-WW_EXPORT api_result_t tundeviceTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void tundeviceTunnelOnStart(tunnel_t *t);
 void tundeviceTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
@@ -94,7 +93,7 @@ void tundeviceCleanupDnsSettings(tundevice_tstate_t *state);
 void tundeviceFreeDnsSettings(tundevice_tstate_t *state);
 
 void tundeviceOnIPPacketReceived(tun_device_t *tdev, void *userdata, sbuf_t *buf, wid_t wid);
-void tundeviceTunnelWritePayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t tundeviceTunnelWritePayload(tunnel_t *t, line_t *l, input_t *input);
 
 static inline void tundeviceClearEgressPinIfPublished(tundevice_tstate_t *state)
 {

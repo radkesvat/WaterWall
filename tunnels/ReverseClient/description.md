@@ -123,7 +123,7 @@ front of them must use the same `reverse-secret-length` and `reverse-secret`.
 - Once assigned, opens a line at the paired service Bridge and forwards payload in both directions.
 - Replenishes the spare pool on activation and healthy expiry, with backoff after failures.
 
-The client owns both lines. Each starts upstream and returns data and pressure downstream. The client relays those events upstream on the other line.
+The client owns both lines. Each starts upstream. The client sends returning data upstream on the other line and holds the corresponding source while its consumer is paused.
 
 ### Detailed Behavior
 
@@ -152,8 +152,8 @@ For each spare reverse connection, `ReverseClient` creates two internal lines:
 
 After outbound `Init`, the client sends one handshake as soon as the
 transport can accept it, without waiting for `Est`. The client checks
-pending flow control first. An active `Pause` delays the handshake until
-`Resume`. A blocked receiver must reopen its input. Closing the link
+flow control first. A hold delays the handshake until the consumer is
+ready. A blocked receiver must reopen its input. Closing the link
 cancels the pending handshake. The client closes a link if it receives
 nonempty input before handing the handshake to the next node.
 
@@ -165,9 +165,10 @@ secret. `ReverseServer` uses the same settings to recognize spare links.
 
 The client waits for the complete one-time activation prefix from
 `ReverseServer`. Its four-byte big-endian length includes the header and
-must be in `4..65536`. Only the server configures the size range. The
-client caches the header and skips padding in chunks of at most 256 bytes.
-A malformed length closes the pair. Fragments share the original spare deadline.
+must be in `4..65536`. Only the server configures the size range.
+WaterWall holds a split header until all four bytes arrive. The client
+skips padding as it arrives. An invalid length or a connection ending
+mid-prefix fails activation. Fragments share the original spare deadline.
 
 Once the prefix is complete, the client removes the spare deadline, moves
 the link from connecting or unused to active, requests a replacement and
@@ -190,11 +191,10 @@ After pairing:
 - Local side to remote side: service Bridge → `ReverseClient` → peer transport
 - Remote side to local side: peer transport → `ReverseClient` → service Bridge
 
-Before destination Init, the client remembers a transport Pause until Resume.
-It relays any outstanding Pause to the destination before the initial body.
-Replay sends a large body in ordered pieces, targeting 1 MiB plus framing.
-A blocked destination holds the next piece until delivery. A destination
-Pause suspends replay until Resume. Additional queued input holds the
+When the destination opens, the client checks whether the transport can
+accept replies. Replay sends a large body in ordered pieces, targeting
+1 MiB plus framing. Each piece waits for a writable destination and the
+previous delivery to settle. Additional queued input holds the
 transport until the backlog empties and destination pressure clears.
 The client continues to map both directions for the life of the pair.
 
@@ -222,9 +222,9 @@ default, the selected lifetime is 25.5 to 34.5 seconds. The idle sweep may
 run later. The same deadline covers connection setup, a paused handshake
 and an incomplete activation prefix. Active links have no spare deadline.
 
-A link that reaches its deadline after Est and handshake handoff, with no
-activation bytes received, expires normally. If setup is still incomplete
-or only part of the prefix arrived, the expiry counts as a failure.
+A spare expires normally when its write path is still open after Est
+and handshake handoff and no activation bytes have arrived. A closed
+write path, incomplete setup or a partial activation counts as a failure.
 
 #### Establishment semantics
 
@@ -258,4 +258,4 @@ or private-pipe representation in FIFO order. Closing during destination Init se
 retained application bytes exactly once. Both reverse nodes support eligible
 splice chains; keep the direct Bridge -> ReverseClient adjacency.
 
-Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized expanded/merged chain. The capability flag does not bypass these checks. No performance improvement is promised without measurement.
+Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized chain, including all branches and private helpers. The capability flag does not bypass these checks. No performance improvement is promised without measurement.

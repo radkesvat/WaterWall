@@ -97,12 +97,12 @@ Frame kinds are:
 
 An upstream `Finish` with a partial frame aborts the connection.
 WaterWall propagates clean `Finish` in the incoming direction and runs
-registered cleanup once. Cleanup releases the frame reader.
+registered cleanup once. WaterWall releases unread input.
 
 ### Splice Support
 
-`KeepAliveServer` advertises `kNodeFlagSupportsSplice`. Its upstream decoder uses
-a `splice_frame_reader_t` with a five-byte header cache. The encoder prepends the
+`KeepAliveServer` advertises `kNodeFlagSupportsSplice`. Its upstream decoder
+inspects five bytes of WaterWall input. The encoder prepends the
 same five-byte header in real left padding. Framing continues for the whole
 connection, with payload bodies eligible for private-pipe forwarding. Payloads
 larger than 1 MiB are split with representation-aware range operations.
@@ -116,19 +116,15 @@ its already delivered prefix stays delivered. Control bodies are discarded as
 they arrive, but Ping/Pong actions occur only when the declared body ends.
 
 The worker holds later deliveries in order until the current batch finishes.
-The decoder drains available body bytes, then checks the 16 MiB storage
-charge limit on incomplete input. It tries beneficial compaction before
-closing a line for excess charge. Validated frame lengths
-guarantee an incomplete remainder smaller than 1 MiB + 5 bytes, including the header.
-Pause is forwarded promptly and does not interrupt
-that synchronous batch. Pause and Resume relay transparently, including repeats;
-ready Pong output does not wait for Resume. The worker queues Pong replies
-in order. The node keeps no separate pending-Pong queue. Framing continues for the whole connection, so this node
+WaterWall keeps an incomplete header in the line's shared input budget.
+Once it consumes the header, the decoder tracks only the kind and number
+of body bytes still due. A partial frame can receive the next read.
+Backpressure leaves the current batch intact. The worker queues each ready Pong in order,
+even while the producer is paused. The node keeps no separate pending-Pong queue. Framing continues for the whole connection, so this node
 remains active and cannot permanently bypass itself.
 
 A malformed frame length or a failure to retain incomplete input aborts
-the borrowed line. Cleanup releases the reader and the worker recycles
-buffers for canceled deliveries.
+the borrowed line. WaterWall releases unread input and canceled deliveries.
 
 ### Node Metadata
 

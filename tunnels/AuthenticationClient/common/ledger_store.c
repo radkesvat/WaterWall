@@ -330,8 +330,8 @@ static void ledgerFlushTimer(wtimer_t *timer)
     tunnel_t                      *t     = weventGetUserdata(timer);
     authenticationclient_tstate_t *ts    = tunnelGetState(t);
     const bool                     retry = ts->journal_failed;
-    if (ledgerFlush(ts) && retry && authenticationclientAdmitControlWork(t))
-        authenticationclientResumeSync(t);
+    if (ledgerFlush(ts) && retry && ts->control_line)
+        discard tunnelRunRoot(t, ts->control_line, authenticationclientSyncWake, t);
 }
 
 bool authenticationclientLedgerStart(tunnel_t *t)

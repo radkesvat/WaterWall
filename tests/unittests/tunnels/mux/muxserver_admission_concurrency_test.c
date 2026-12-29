@@ -5,7 +5,7 @@
  * CTest: waterwall.muxserver_admission_concurrency_unit
  */
 #include "MuxServer/structure.h"
-#include "tunnel_dispatch.h"
+#include "mux_fixture.h"
 
 #include "fixtures/managed_lines.h"
 #include "test_assert.h"
@@ -147,8 +147,9 @@ static void racePrevFinish(tunnel_t *prev, line_t *parent_l)
     fixture->parents[wid] = NULL;
 }
 
-static void racePrevPayload(tunnel_t *prev, line_t *parent_l, sbuf_t *buf)
+static input_result_t racePrevPayload(tunnel_t *prev, line_t *parent_l, input_t *input)
 {
+    sbuf_t                   *buf     = inputTake(input);
     admission_race_fixture_t *fixture = g_race_fixture;
     require(fixture != NULL && prev == fixture->prev, "race rejection reached the wrong previous tunnel");
     const wid_t wid = lineGetWID(parent_l);
@@ -165,11 +166,12 @@ static void racePrevPayload(tunnel_t *prev, line_t *parent_l, sbuf_t *buf)
                 "explicit child destruction emitted Close for the wrong CID");
         fixture->expected_child_close_cid[wid] = 0;
         lineReuseBuffer(parent_l, buf);
-        return;
+        return kInputReady;
     }
     require(actual_cid == fixture->current_cid[wid], "race rejection did not emit one matching Close");
     atomicIncRelaxed(&fixture->rejected[wid]);
     lineReuseBuffer(parent_l, buf);
+    return kInputReady;
 }
 
 static void raceNextInit(tunnel_t *next, line_t *child_l)
@@ -268,9 +270,7 @@ static WTHREAD_ROUTINE(admissionRaceMain)
         if (command == kAdmissionRaceCommandCleanupAndExit)
         {
             muxserver_tstate_t *ts = tunnelGetState(fixture->mux);
-            muxserverTunnelOnWorkerStop(fixture->mux, wid, wwLifecycleProcessShutdown());
-            tunnelDispatchQuiesce(&fixture->workers[wid]);
-            tunnelDispatchDrain(&fixture->workers[wid]);
+            muxTestStopWorker(fixture->mux, &fixture->workers[wid]);
             require(ts->worker_states[wid].detached_registry.count == 0,
                     "aggregate race retained a detached child during teardown");
             require(ts->worker_states[wid].child_idle_table == NULL,

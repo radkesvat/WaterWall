@@ -24,9 +24,8 @@ static void cancelDetachedUpload(halfduplexserver_detached_upload_t *upload, con
     mutexUnlock(&ts->pending_line_maps_mutex);
 
     closeDrainEnd(&ls->close_drain);
-    LOGW(
-        "HalfDuplexServer: %s with %u undelivered upload bytes", reason, sbufGetLength(ls->buffering) - kHLFDIntroSize);
-    bufferpoolReuseBuffer(ls->startup_pool, ls->buffering);
+    LOGW("HalfDuplexServer: %s with %zu undelivered upload bytes", reason, bufferqueueGetLength(&ls->detached));
+    bufferqueueDestroy(&ls->detached);
     memoryFree(upload);
 }
 
@@ -34,6 +33,27 @@ static void detachedUploadExpired(close_drain_t *drain)
 {
     halfduplexserver_lstate_t *ls = container_of(drain, halfduplexserver_lstate_t, close_drain);
     cancelDetachedUpload(container_of(ls, halfduplexserver_detached_upload_t, entry), "detached upload timed out");
+}
+
+// Finish transfers only the delivered suffix. The queue is sealed at
+// creation and belongs to the surviving owner until replay or cleanup.
+bool halfduplexserverTakeDetachedUpload(tunnel_t *t, line_t *line, buffer_queue_t *queue)
+{
+    assert(bufferqueueGetEntryCount(queue) == 0);
+    stream_input_t *stream = inputStream(tunnelInput(t, line, true));
+    while (streamAvailable(stream))
+    {
+        sbuf_t *piece = streamTakeBytes(stream, MIN_SIZE(streamAvailable(stream), kTunnelPayloadHandoffBytes));
+        if (! piece)
+            return false;
+        if (! bufferqueueTryPushBack(queue, &piece))
+        {
+            lineReuseBuffer(line, piece);
+            tunnelFailLine(t, line);
+            return false;
+        }
+    }
+    return true;
 }
 
 void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line)
@@ -44,31 +64,34 @@ void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line)
     halfduplexserver_lstate_t *ls       = lineGetState(line, t);
     const wid_t                wid      = lineGetWID(line);
     wloop_t                   *loop     = getWorkerLoop(wid);
-    if (wloopIsQuiescing(loop))
+    buffer_queue_t             detached;
+    bufferqueueInitEmpty(&detached);
+    if (! halfduplexserverTakeDetachedUpload(t, line, &detached))
+    {
+        bufferqueueDestroy(&detached);
         return;
-    const size_t               charge   = sbufGetQueueCharge(ls->buffering);
+    }
+    const size_t charge = bufferqueueGetCharge(&detached);
     mutexLock(&ts->pending_line_maps_mutex);
     hmap_cons_t_iter it = waitingUpload(ts, ls);
     if (ts->detached_count >= kHalfDuplexServerDetachedUploads ||
         charge > kHalfDuplexServerDetachedCharge - ts->detached_charge)
     {
         mutexUnlock(&ts->pending_line_maps_mutex);
-        LOGW("HalfDuplexServer: detached upload admission refused with %u undelivered upload bytes",
-             sbufGetLength(ls->buffering) - kHLFDIntroSize);
+        LOGW("HalfDuplexServer: detached upload admission refused with %zu undelivered upload bytes",
+             bufferqueueGetLength(&detached));
+        bufferqueueDestroy(&detached);
         tunnelFailLine(t, line);
         return;
     }
 
     halfduplexserver_detached_upload_t *upload = memoryAllocate(sizeof(*upload));
-    *upload        = (halfduplexserver_detached_upload_t) {.entry  = {.buffering    = ls->buffering,
-                                                                      .state        = kCsUploadDetached,
-                                                                      .pair_id      = ls->pair_id,
-                                                                      .startup_pool = lineGetBufferPool(line)},
-                                                           .owner  = owner,
-                                                           .worker = wid,
-                                                           .charge = charge};
-    ls->buffering  = NULL;
-    ls->state                                  = kCsTransportFinishPending;
+    *upload                                    = (halfduplexserver_detached_upload_t) {
+                                           .entry  = {.detached = detached, .state = kHalfDuplexUploadDetached, .pair_id = ls->pair_id},
+                                           .owner  = owner,
+                                           .worker = wid,
+                                           .charge = charge};
+    ls->state      = kHalfDuplexTransportFinishPending;
     it.ref->second = &upload->entry;
     ++ts->detached_count;
     ts->detached_charge += charge;
@@ -85,10 +108,10 @@ void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line)
 void halfduplexserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
     halfduplexserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->state == kCsUploadInTable || ls->state == kCsDownloadInTable)
+    if (ls->state == kHalfDuplexUploadWaiting || ls->state == kHalfDuplexDownloadWaiting)
     {
-        halfduplexserver_tstate_t *ts  = tunnelGetState(halfduplexserverOwner(t));
-        hmap_cons_t               *map = ls->state == kCsUploadInTable ? &ts->upload_line_map : &ts->download_line_map;
+        halfduplexserver_tstate_t *ts = tunnelGetState(halfduplexserverOwner(t));
+        hmap_cons_t *map = ls->state == kHalfDuplexUploadWaiting ? &ts->upload_line_map : &ts->download_line_map;
         mutexLock(&ts->pending_line_maps_mutex);
         hmap_cons_t_iter it = hmap_cons_t_find(map, ls->pair_id);
         if (UNLIKELY(it.ref == hmap_cons_t_end(map).ref || it.ref->second != ls))
@@ -100,27 +123,22 @@ void halfduplexserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t re
         mutexUnlock(&ts->pending_line_maps_mutex);
     }
     else if (reason == kLineCleanupAbort && ls->main_line != NULL &&
-             (ls->state == kCsService || ls->state == kCsUploadDirect || ls->state == kCsDownloadDirect))
+             (ls->state == kHalfDuplexService || ls->state == kHalfDuplexUploadPaired ||
+              ls->state == kHalfDuplexDownloadPaired))
         halfduplexserverCloseGroup(t, ls->main_line, line, "required member failed");
 
-    if (ls->buffering != NULL)
-    {
-        lineReuseBuffer(line, ls->buffering);
-        ls->buffering = NULL;
-    }
     halfduplexserverLinestateDestroy(ls);
 }
 
 static void detachTransport(tunnel_t *t, line_t *line)
 {
     halfduplexserver_lstate_t *ls = lineGetState(line, t);
-    assert(ls->state == kCsUploadDirect || ls->state == kCsDownloadDirect);
-    assert(ls->main_line != NULL && ls->buffering == NULL && ls->ingress_tunnel == t);
-    ls->upload_line   = ls->state == kCsUploadDirect ? line : NULL;
-    ls->download_line = ls->state == kCsDownloadDirect ? line : NULL;
-    ls->main_line     = NULL;
-    ls->upload_tunnel = ls->download_tunnel = NULL;
-    ls->state                               = kCsTransportFinishPending;
+    assert(ls->state == kHalfDuplexUploadPaired || ls->state == kHalfDuplexDownloadPaired);
+    assert(ls->main_line != NULL && ls->ingress_tunnel == t);
+    if (ls->state == kHalfDuplexUploadPaired)
+        tunnelCancelNotify(t, line, true, kNotifyTurn);
+    ls->main_line = NULL;
+    ls->state     = kHalfDuplexTransportFinishPending;
 }
 
 static void finishPendingTransport(void *userdata)
@@ -140,7 +158,7 @@ static void notifyTransport(tunnel_t *actor, tunnel_t *t, line_t *line, bool def
     if (! lineCanStartWork(line, t))
         return;
     halfduplexserver_lstate_t *ls = lineGetState(line, t);
-    assert(ls->state == kCsTransportFinishPending);
+    assert(ls->state == kHalfDuplexTransportFinishPending);
     if (! defer && t == actor)
     {
         tunnelCloseFrom(t, line);
@@ -150,7 +168,7 @@ static void notifyTransport(tunnel_t *actor, tunnel_t *t, line_t *line, bool def
      * retirement, even when both halves now share the same worker. */
     halfduplexserver_tstate_t *ts = tunnelGetState(halfduplexserverOwner(t));
     closeDrainBegin(&ls->close_drain, &ts->workers[lineGetWID(line)].drains, transportCloseDrain);
-    if (! wloopDefer(getCurrentWorkerLoop(), &ls->close_deferred, finishPendingTransport, ls) && t == actor &&
+    if (! tunnelDefer(t, line, &ls->wake, kTunnelWakeOrdinary, finishPendingTransport, ls) && t == actor &&
         allow_fallback)
         tunnelCloseFrom(t, line);
     /* Otherwise Stop still owns the entry. Independent Finish cancels it. */
@@ -169,16 +187,15 @@ void halfduplexserverCloseGroup(tunnel_t *actor, line_t *main, line_t *finished,
 {
     tunnel_t                  *owner = halfduplexserverOwner(actor);
     halfduplexserver_lstate_t *ls    = lineGetState(main, owner);
-    assert(ls->state == kCsService);
+    assert(ls->state == kHalfDuplexService);
     line_t    *upload = ls->upload_line, *download = ls->download_line;
     tunnel_t  *up = ls->upload_tunnel, *down = ls->download_tunnel;
     const bool service_finished = finished == main;
     if (reason != NULL)
     {
-        const size_t initial = ls->startup_initial != NULL ? sbufGetLength(ls->startup_initial) : 0;
         LOGW("HalfDuplexServer: %s with %zu undelivered upload bytes",
              reason,
-             initial + bufferqueueGetLength(&ls->startup_pending));
+             upload ? tunnelInputBytes(up, upload, true) : bufferqueueGetLength(&ls->detached));
     }
     if (upload)
     {
@@ -188,14 +205,14 @@ void halfduplexserverCloseGroup(tunnel_t *actor, line_t *main, line_t *finished,
     if (download)
     {
         lineRef(download);
+        tunnelCancelNotify(down, download, false, kNotifyPressure);
         detachTransport(down, download);
     }
     ls->upload_line = ls->download_line = NULL;
     ls->upload_tunnel = ls->download_tunnel = NULL;
-    ls->state                               = kCsServiceFinishPending;
-    tunnelCancelFeedback(&ls->startup_feedback);
-    if (wloopDeferPending(&ls->close_deferred))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->close_deferred);
+    ls->state                               = kHalfDuplexServiceFinishPending;
+    tunnelCancelNotify(owner, main, true, kNotifyPressure | kNotifyDelivery | kNotifyWritable);
+    tunnelWakeCancel(&ls->wake);
     closeDrainEnd(&ls->close_drain);
 
     if (! service_finished)
@@ -205,7 +222,10 @@ void halfduplexserverCloseGroup(tunnel_t *actor, line_t *main, line_t *finished,
         else if (owner == actor)
             tunnelCloseFrom(owner, main);
         else
-            discard wloopDefer(getCurrentWorkerLoop(), &ls->close_deferred, finishPendingService, ls);
+        {
+            const bool scheduled = tunnelDefer(owner, main, &ls->wake, kTunnelWakeOrdinary, finishPendingService, ls);
+            discard    scheduled;
+        }
     }
     if (download != NULL)
     {
@@ -252,14 +272,13 @@ void halfduplexserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_co
     halfduplexserver_worker_t *worker = &ts->workers[wid];
     for (halfduplexserver_lstate_t *ls = worker->services; ls != NULL; ls = ls->next_service)
     {
-        tunnelCancelFeedback(&ls->startup_feedback);
-        discard wloopDeferCancel(getWorkerLoop(wid), &ls->close_deferred);
+        tunnelWakeCancel(&ls->wake);
         closeDrainCancelTimer(&ls->close_drain);
     }
     for (close_drain_t *drain = worker->drains; drain != NULL; drain = drain->next)
     {
         halfduplexserver_lstate_t *ls = container_of(drain, halfduplexserver_lstate_t, close_drain);
-        discard                    wloopDeferCancel(getWorkerLoop(wid), &ls->close_deferred);
+        tunnelWakeCancel(&ls->wake);
         closeDrainCancelTimer(drain);
     }
 }
@@ -273,7 +292,7 @@ void halfduplexserverStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_conte
     while (worker->services != NULL)
     {
         halfduplexserver_lstate_t *ls = worker->services;
-        if (ls->state == kCsServiceFinishPending)
+        if (ls->state == kHalfDuplexServiceFinishPending)
             finishPendingService(ls);
         else
             halfduplexserverCloseGroup(t, ls->main_line, NULL, "worker stopped");
@@ -281,12 +300,12 @@ void halfduplexserverStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_conte
     while (worker->drains != NULL)
     {
         halfduplexserver_lstate_t *ls = container_of(worker->drains, halfduplexserver_lstate_t, close_drain);
-        if (ls->state == kCsUploadDetached)
+        if (ls->state == kHalfDuplexUploadDetached)
             cancelDetachedUpload(container_of(ls, halfduplexserver_detached_upload_t, entry),
                                  "worker stopped with a detached upload");
         else
         {
-            assert(ls->state == kCsTransportFinishPending);
+            assert(ls->state == kHalfDuplexTransportFinishPending);
             finishPendingTransport(ls);
         }
     }

@@ -9,6 +9,7 @@
 /* The ingress owns the carrier. MuxServer owns each service. Keep
  * observers while checking logical retirement and the last pool release. */
 #include "MuxServer/structure.h"
+#include "net/tunnel_flow_advanced.h"
 
 #include "test_assert.h"
 
@@ -110,6 +111,7 @@ static void fixtureSetup(muxserver_fixture_t *fixture)
     twfRequire(muxserverArmChildIdle(fixture->mux, child_ls), "failed to register child idle timeout");
     twfRequire(muxJoinConnection(parent_ls, child_ls), "failed to attach the child receive direction");
     tunnelNextUpstreamInit(fixture->mux, fixture->child_l);
+    muxWatchChild(child_ls);
     requireLiveChildResources(fixture, 1, "fixture child was not both reserved and armed");
 }
 
@@ -129,7 +131,8 @@ static void fixtureTeardown(muxserver_fixture_t *fixture)
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->live_children_count), 0, "fixture teardown retained an aggregate child slot");
     requireLiveChildResources(fixture, 0, "fixture teardown retained an idle child");
-    muxserverTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
+    if (fixture->env.worker.dispatch.phase == kDispatchRunning)
+        muxTestStopWorker(fixture->mux, &fixture->env.worker);
     muxReactiveWorkerCheck(&ts->worker_states[0].reactive);
     twfRequireNoLeakedBuffers();
     twfChainDestroy(fixture->chain);
@@ -227,6 +230,7 @@ static line_t *createServerChild(muxserver_fixture_t *fixture, muxserver_lstate_
     twfRequire(muxserverArmChildIdle(fixture->mux, child_ls), "failed to register child idle timeout");
     twfRequire(muxJoinConnection(parent_ls, child_ls), "failed to attach the child receive direction");
     tunnelNextUpstreamInit(fixture->mux, child_l);
+    muxWatchChild(child_ls);
     return child_l;
 }
 
@@ -269,9 +273,9 @@ static void caseParentBufferLimitCanBeDisabled(void)
     setReceiveLimits(parent, &ts->limits, ts->limits.child_buffer_limit, 0);
     queueService(&f, f.child_l, 32768);
     twfRequire(muxChildQueueUsage(parent->parent_state).charge == decodedCost(f.env.pool, 32768) &&
-                   lineQueuedCost(f.child_l, true).bytes == 32768 && ! f.trace.len,
+                   lineQueuedCost(f.child_l, true).bytes == 32768 && f.trace.prev_payload == 1 && f.trace.len == 1,
                "unlimited parent lost a delivery charge or emitted an unexpected callback");
-    tunnelUnblockUpstreamPayload(f.next, f.child_l);
+    tunnelReleaseUpstreamInput(f.next, f.child_l);
     fixtureTeardown(&f);
 }
 
@@ -286,21 +290,20 @@ typedef enum
 
 static drain_case_t scenario;
 static uint32_t     first_size, second_size;
-static void         servicePayload(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t servicePayload(tunnel_t *next, line_t *line, input_t *input)
 {
+    sbuf_t        *buf    = inputTake(input);
     const bool     first  = twfTrace(next)->next_payload == 0;
     const uint32_t length = first ? first_size : second_size;
     twfRequire(sbufGetLength(buf) == length && sbufGetRawPtr(buf)[0] == (uint8_t) length &&
                    lineQueuedPayloadCount(line, true) == (size_t) first,
                "service delivery reordered a retained record or released the wrong count");
-    twfNextPayload(next, line, buf);
+    twfRecordNextPayload(next, line, buf);
     if (first && scenario == kCloseDuringPayload)
         tunnelCloseFrom(next, line);
     else if (first && scenario == kReblock)
-    {
-        tunnelBlockUpstreamPayload(next, line);
-        tunnelPrevDownstreamPause(next, line);
-    }
+        tunnelHoldUpstreamInput(next, line);
+    return kInputReady;
 }
 
 static void caseOrderedDrain(bool parent_loss, drain_case_t mode, uint32_t first, uint32_t second)
@@ -318,7 +321,9 @@ static void caseOrderedDrain(bool parent_loss, drain_case_t mode, uint32_t first
     mux_reactive_worker_t *worker = workerState(&f);
     queueService(&f, service, first);
     queueService(&f, service, second);
-    size_t charge = decodedCost(f.env.pool, first) + decodedCost(f.env.pool, second);
+    twfRequire(f.trace.prev_payload == 1 && f.trace.len == 1, "the blocked service did not send one Pause");
+    memoryZero(&f.trace, sizeof(f.trace));
+    const size_t charge = decodedCost(f.env.pool, first) + decodedCost(f.env.pool, second);
     twfRequire(lineQueuedCost(service, true).charge == charge, "wrong initial service charge");
     if (parent_loss)
         tunnelCloseFrom(f.prev, f.parent_l);
@@ -326,32 +331,31 @@ static void caseOrderedDrain(bool parent_loss, drain_case_t mode, uint32_t first
         tunnelNextUpstreamPayload(
             f.prev, f.parent_l, muxControlFrame(f.mux, f.parent_l, kTestChildCid, kMuxFlagClose, false));
     muxTestSettle();
-    charge += tunnelQueuedEventSize();
     twfRequire(! lineTunnelIsAttached(service, f.mux) && lineIsAlive(service) && service->close_deadline_ms &&
-                   lineQueuedCost(service, true).charge == charge && ! f.trace.len,
+                   service->backlog_count == 3 && lineQueuedCost(service, true).charge == charge && ! f.trace.len,
                "CID retirement did not preserve both payloads and the following Finish");
     twfRequire(worker->detached_count == (size_t) parent_loss && worker->blocked_count == (size_t) parent_loss &&
                    bufferbudgetGetUsage(&worker->detached).charge == (parent_loss ? charge : 0),
                "detachment charged the wrong owner or lost a blocked service");
     requireLiveChildResources(&f, 1, "CID retirement prematurely released the service slot or timer");
-    tunnelPrevDownstreamResume(f.next, service);
+    tunnelResumeInput(f.next, service, true);
     twfRequire(linePayloadParked(service, true) && ! f.trace.len, "late Resume released a hard gate");
     if (mode == kStop)
-        muxserverTunnelOnWorkerStop(f.mux, 0, wwLifecycleProcessShutdown());
+        muxTestStopWorker(f.mux, &f.env.worker);
     else if (mode == kLocalLoss)
         tunnelFailLine(f.next, service);
     else
     {
         const uint64_t deadline = service->close_deadline_ms;
-        tunnelUnblockUpstreamPayload(f.next, service);
+        tunnelReleaseUpstreamInput(f.next, service);
         if (mode == kReblock)
         {
             twfRequire(lineIsAlive(service) && service->close_deadline_ms == deadline &&
                            lineQueuedCost(service, true).bytes == second && worker->blocked_count == 1 &&
-                           worker->blocked_charge == decodedCost(f.env.pool, second) + tunnelQueuedEventSize() &&
+                           worker->blocked_charge == decodedCost(f.env.pool, second) && service->backlog_count == 2 &&
                            f.trace.next_payload == 1 && ! f.trace.next_finish,
                        "a reblock lost its remaining suffix, quota or deadline");
-            tunnelUnblockUpstreamPayload(f.next, service);
+            tunnelReleaseUpstreamInput(f.next, service);
         }
     }
     muxTestSettle();
@@ -372,7 +376,7 @@ static void caseEmptyPausedService(void)
     muxserver_fixture_t f;
     fixtureSetup(&f);
     lineRef(f.child_l);
-    tunnelPrevDownstreamPause(f.next, f.child_l);
+    tunnelHoldPressure(f.next, f.child_l, true);
     twfRequire(f.trace.prev_payload == 1, "service Pause did not reach the wire");
     tunnelCloseFrom(f.prev, f.parent_l);
     twfRequire(! lineIsAlive(f.child_l) && f.trace.next_finish == 1 && ! workerState(&f)->bindings &&
@@ -390,7 +394,7 @@ static void caseDetachedQuota(bool count, bool unlimited)
     muxserver_tstate_t    *ts        = tunnelGetState(f.mux);
     mux_reactive_worker_t *worker    = workerState(&f);
     const size_t           cost      = decodedCost(f.env.pool, 23);
-    ts->limits.detached_buffer_limit = (! count && ! unlimited) ? (uint32_t) (2 * cost + tunnelQueuedEventSize()) : 0;
+    ts->limits.detached_buffer_limit = (! count && ! unlimited) ? (uint32_t) (2 * cost) : 0;
     ts->limits.detached_child_limit  = count ? 2 : 0;
     line_t *older                    = f.child_l;
     lineRef(older);
@@ -405,11 +409,11 @@ static void caseDetachedQuota(bool count, bool unlimited)
     size_t kept = unlimited ? 2 : 1;
     twfRequire(lineIsAlive(older) && lineIsAlive(later) == unlimited && later->aborting == ! unlimited &&
                    worker->blocked_count == kept && worker->detached_count == kept &&
-                   worker->blocked_charge == kept * (cost + tunnelQueuedEventSize()),
+                   worker->blocked_charge == kept * cost,
                "a detached quota either evicted the older service or undercounted a new block");
-    tunnelUnblockUpstreamPayload(f.next, older);
+    tunnelReleaseUpstreamInput(f.next, older);
     if (unlimited)
-        tunnelUnblockUpstreamPayload(f.next, later);
+        tunnelReleaseUpstreamInput(f.next, later);
     twfRequire(f.trace.next_finish == kept && f.trace.next_payload_bytes == (unlimited ? 54U : 23U),
                "remaining service did not drain from the detached budget");
     twfRequireOwnedLineReclaimed(older, "older detached child");
@@ -432,7 +436,7 @@ static void caseDetachedRemovalOrder(void)
         lines[i] = i ? createServerChild(&f, parent, kTestChildCid + i) : f.child_l;
         lineRef(lines[i]);
         queueService(&f, lines[i], lengths[i]);
-        total += decodedCost(f.env.pool, lengths[i]) + tunnelQueuedEventSize();
+        total += decodedCost(f.env.pool, lengths[i]);
     }
     tunnelCloseFrom(f.prev, f.parent_l);
     twfRequire(bufferbudgetGetUsage(&worker->detached).charge == total && worker->blocked_count == ARRAY_SIZE(lines),
@@ -446,7 +450,7 @@ static void caseDetachedRemovalOrder(void)
         else if (i == 2)
             tunnelCloseFrom(f.next, line);
         else
-            tunnelUnblockUpstreamPayload(f.next, line);
+            tunnelReleaseUpstreamInput(f.next, line);
         muxTestSettle();
         twfRequireOwnedLineReclaimed(line, "retired detached service");
         twfRequire(worker->blocked_charge == total && bufferbudgetGetUsage(&worker->detached).charge == total &&
@@ -474,13 +478,8 @@ static void caseWorkerStopBeforeDelivery(bool timer_refused)
         discard wloopRequestQuiesce(f.env.loop);
         wloopBeginQuiesce(f.env.loop);
     }
-    wloopEnterOperation();
     tunnelCloseFrom(f.prev, f.parent_l);
-    muxserverTunnelOnWorkerQuiesce(f.mux, 0, wwLifecycleProcessShutdown());
-    wloopLeaveOperation(f.env.loop);
-    tunnelDispatchQuiesce(&f.env.worker);
-    tunnelDispatchDrain(&f.env.worker);
-    muxserverTunnelOnWorkerStop(f.mux, 0, wwLifecycleProcessShutdown());
+    muxTestStopWorker(f.mux, &f.env.worker);
     twfRequire(! lineIsAlive(f.parent_l) && ! lineIsAlive(f.child_l) && ! lineIsAlive(sibling) &&
                    ! f.trace.next_payload && ! f.trace.prev_finish && ! workerState(&f)->bindings,
                "shutdown left pending services or delivered blocked input");
@@ -489,8 +488,56 @@ static void caseWorkerStopBeforeDelivery(bool timer_refused)
     fixtureTeardown(&f);
 }
 
+/* A tunnel before MuxServer may already own the outgoing direction
+ * or have submitted an earlier response on the borrowed carrier. */
+static void caseBorrowedCarrierBudget(bool conflict)
+{
+    twfSetCase("MuxServer respects an existing carrier budget and inherits earlier output charge");
+    muxserver_fixture_t f;
+    fixtureSetup(&f);
+    muxserver_tstate_t *ts      = tunnelGetState(f.mux);
+    line_t             *carrier = twfObservedLine(f.prev);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(carrier), IP_PROTO_TCP);
+    buffer_budget_t other;
+    bufferbudgetInit(&other, (buffer_budget_cost_t) {SIZE_MAX, SIZE_MAX});
+    if (conflict)
+        twfRequire(lineTryRebindBudget(f.prev, carrier, false, &other, SIZE_MAX), "could not seed prior owner");
+    tunnelHoldDownstreamInput(f.prev, carrier);
+    sbuf_t      *prefix                      = decodedInput(f.env.pool, 1);
+    const size_t charge                      = sbufGetQueueCharge(prefix) + tunnelQueuedEventSize();
+    ts->limits.parent_write_pause_threshold  = (uint32_t) charge;
+    ts->limits.parent_write_resume_threshold = 0;
+    tunnelDownstreamPayload(f.prev, carrier, prefix);
+    tunnelNextUpstreamInit(f.prev, carrier);
+    muxTestSettle();
+    if (conflict)
+    {
+        twfRequire(! lineIsAlive(carrier) && carrier->aborting && ! f.trace.prev_payload,
+                   "MuxServer replaced another carrier owner or delivered its output");
+        twfRequireLineStateZeroed(carrier, f.mux, "failed carrier binding retained MuxServer state");
+    }
+    else
+    {
+        mux_line_t          *parent = lineGetState(carrier, f.mux);
+        mux_parent_output_t *output = &parent->parent_state->output;
+        twfRequire(muxOutputCharge(output) == charge && output->sources_throttled &&
+                       carrier->directions[false].owner == f.mux && ! carrier->directions[true].owner,
+                   "existing output did not transfer to the high-water carrier binding");
+        tunnelReleaseDownstreamInput(f.prev, carrier);
+        muxTestSettle();
+        twfRequire(! muxOutputCharge(output) && ! output->sources_throttled && f.trace.prev_payload == 1,
+                   "the preexisting output failed to release its carrier charge");
+        tunnelCloseFrom(f.prev, carrier);
+    }
+    bufferbudgetAssertEmpty(&other);
+    twfReleaseObservedLine(carrier);
+    fixtureTeardown(&f);
+}
+
 int main(void)
 {
+    caseBorrowedCarrierBudget(true);
+    caseBorrowedCarrierBudget(false);
     caseInternalOwnerFinishKillsChildOnly();
     caseParentFinishKillsOwnedChildren();
     caseParentOverflowFailsArrival();

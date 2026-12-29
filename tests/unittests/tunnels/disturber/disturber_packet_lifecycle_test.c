@@ -823,44 +823,38 @@ static void caseConstructorPreservesUpstreamEst(void)
     fixtureTeardown(&fixture);
 }
 
-static void requireRoute(tunnel_t *next, line_t *line, sbuf_t *buf)
+static input_result_t requireRetainedPayload(tunnel_t *next, line_t *line, input_t *input)
 {
-    const unsigned           id    = sbufReadUI8(buf);
-    const routing_context_t *route = lineGetRoutingContext(line);
-    twfRequire(route->src_ctx.port == id && route->dest_ctx.port == 200 + id &&
-                   route->local_listener_port == 300 + id && route->peer_source_port == 400 + id &&
-                   strcmp(route->src_ctx.domain, id == 1 ? "one" : "two") == 0,
-               "retained datagram arrived with a different endpoint");
-    twfNextPayload(next, line, buf);
+    sbuf_t        *buf = inputTake(input);
+    const unsigned id = twfTrace(next)->next_payload < 2 ? 1 : 2;
+    twfRequire(sbufGetLength(buf) == 1 && sbufReadUI8(buf) == id, "held payload or duplicate lost its bytes or order");
+    twfRequire(sbufGetRecalculateChecksum(buf) == (line->is_packet_line && id == 1),
+               "retained packet lost its own checksum intent");
+    twfRecordNextPayload(next, line, buf);
+    return kInputReady;
 }
 
-static void caseRetainedRoute(bool packet)
+static void caseRetainedPayload(bool packet)
 {
-    twfSetCase(packet ? "Disturber retained packet routes" : "Disturber retained UDP routes");
+    twfSetCase(packet ? "Disturber retained packets" : "Disturber retained UDP datagrams");
     disturber_fixture_t fixture;
     fixtureSetup(&fixture);
     disturber_tstate_t *state          = tunnelGetState(fixture.disturber);
     state->chance_payload_out_of_order = 100;
     state->chance_payload_duplication  = 100;
-    fixture.next->fnPayloadU           = requireRoute;
+    fixture.next->fnPayloadU           = requireRetainedPayload;
     line_t *line                       = packet ? fixture.packet_lines[0] : fixtureNormalLine(&fixture);
     if (packet)
         fixtureReinitializeLineState(&fixture, line);
-    routing_context_t *route = lineGetRoutingContext(line);
     for (unsigned id = 1; id <= 2; ++id)
     {
-        addresscontextDomainSetByString(&route->src_ctx, id == 1 ? "one" : "two");
-        route->src_ctx.port        = id;
-        route->dest_ctx.port       = 200 + id;
-        route->local_listener_port = 300 + id;
-        route->peer_source_port    = 400 + id;
-        tunnelNextUpstreamPayload(fixture.prev, line, fixturePayload(line, id));
+        sbuf_t *payload = fixturePayload(line, id);
+        sbufSetRecalculateChecksum(payload, packet && id == 1);
+        tunnelNextUpstreamPayload(fixture.prev, line, payload);
     }
     twfRequireEqualU32(fixture.trace.next_payload, 1, "held payload did not precede deferred input");
-    addresscontextDomainSetByString(&route->src_ctx, "new");
     tosPumpWorker(&fixture.env, 0);
     twfRequireEqualU32(fixture.trace.next_payload, 4, "deferred data or duplicate was lost");
-    twfRequire(strcmp(route->src_ctx.domain, "new") == 0, "route was not restored");
     if (! packet)
     {
         tunnelCloseFrom(fixture.prev, line);
@@ -923,8 +917,8 @@ int main(void)
         caseLocalClose(true, direction != 0);
         caseLocalClose(false, direction != 0);
     }
-    caseRetainedRoute(false);
-    caseRetainedRoute(true);
+    caseRetainedPayload(false);
+    caseRetainedPayload(true);
     for (disturber_pending_kind_e pending = kDisturberPendingDelay; pending <= kDisturberPendingReorder; ++pending)
     {
         caseNormalPendingOutput(pending, kDisturberNormalUpstreamFinish);

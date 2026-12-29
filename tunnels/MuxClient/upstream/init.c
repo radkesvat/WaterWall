@@ -1,17 +1,13 @@
 #include "structure.h"
-
-#include "loggers/network_logger.h"
+#include "tunnel_startup.h"
 
 void muxclientTunnelUpstreamInit(tunnel_t *t, line_t *child_l)
 {
-    address_context_t *destination = lineGetDestinationAddressContext(child_l);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, child_l, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, child_l);
         return;
     }
-    addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     muxclient_lstate_t *child_ls = lineGetState(child_l, t);
     // The Init frame protects this borrowed child. Publish its state before
@@ -37,8 +33,7 @@ void muxclientTunnelUpstreamInit(tunnel_t *t, line_t *child_l)
     }
     parent_ls->connection_id = new_cid;
 
-    // The writer gate is already in place. WW orders any inherited
-    // Pause behind Est, even if the producer writes from Est.
+    // The writer gate is already in place for a producer that writes from Est.
     tunnelPrevDownstreamEst(t, child_l);
     muxclientSyncChildSource(t, child_ls);
 }

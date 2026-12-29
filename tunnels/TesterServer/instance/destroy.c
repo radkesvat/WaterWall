@@ -77,6 +77,5 @@ void testerserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *contex
 
     testerserver_tstate_t *ts = tunnelGetState(t);
     packetAffinityDestroy(ts->upstream_affinity);
-    packetAffinityDestroy(ts->downstream_affinity);
     tunnelDestroy(t);
 }

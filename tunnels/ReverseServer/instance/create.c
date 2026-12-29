@@ -15,13 +15,12 @@ tunnel_t *reverseserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->onPrepare     = reverseserverTunnelOnPrepair;
+    t->onPrepare          = reverseserverTunnelOnPrepare;
     t->fnInitU       = &reverseserverTunnelUpstreamInit;
     t->onLineCleanup = reverseserverCleanup;
+    t->onProtocolProgress = reverseserverProgress;
     t->fnFinishU     = &reverseserverTunnelUpstreamFinish;
     t->fnPayloadU    = &reverseserverTunnelUpstreamPayload;
-    t->fnPauseU      = &reverseserverTunnelUpstreamPause;
-    t->fnResumeU     = &reverseserverTunnelUpstreamResume;
 
     t->fnEstD = &reverseserverTunnelDownstreamEst;
 
@@ -71,6 +70,7 @@ tunnel_t *reverseserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->separate_input_lines = true;
     tunnel_t *pipe_tunnel = pipetunnelCreate(t);
     if (! pipe_tunnel)
     {

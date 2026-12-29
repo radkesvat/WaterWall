@@ -9,11 +9,11 @@ static bool tlsserverSendCloseNotify(tunnel_t *t, line_t *l, tlsserver_lstate_t 
         return true;
 
     /* Submit every accepted ciphertext record before the alert. */
-    if (! tlsserverFlushSslOutput(t, l, ls, false))
+    if (! tlsserverFlushSslOutput(t, l, ls))
         return false;
 
     int shutdown_result = SSL_shutdown(ls->ssl);
-    if (! tlsserverFlushSslOutput(t, l, ls, false))
+    if (! tlsserverFlushSslOutput(t, l, ls))
     {
         return false;
     }

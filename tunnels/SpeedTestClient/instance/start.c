@@ -4,11 +4,13 @@
 
 static void speedtestclientStartHello(void *userdata)
 {
-    speedtestclient_lstate_t *ls    = userdata;
-    tunnel_t                 *t     = ls->tunnel;
-    line_t                   *l     = ls->line;
+    line_t                   *l     = userdata;
+    tunnel_t                 *t     = l->creator;
     speedtestclient_tstate_t *state = tunnelGetState(t);
-    ls->send_scheduled              = false;
+    speedtestclient_lstate_t *ls    = lineGetState(l, t);
+
+    // Refusal seals the edge even if Finish runs on a later turn.
+    tunnelNextUpstreamInit(t, l);
     if (atomicLoadRelaxed(&state->stopping) || ! tunnelCanSend(t, l, true) || ! speedtestclientScheduleSend(t, l, ls))
         return;
 
@@ -42,22 +44,12 @@ static void speedtestclientStartStream(void *worker, void *arg1, void *arg2, voi
         return;
     }
 
-    line_t                   *l  = lineCreateForTunnel(t, real_worker->wid);
-    speedtestclient_lstate_t *ls = lineGetState(l, t);
-    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(l),
-                                  state->mode == kSpeedTestClientModeUdp ? IP_PROTO_UDP : IP_PROTO_TCP);
-
-    speedtestclientLinestateInitialize(ls, t, l, stream_id);
+    line_t *l = lineCreateForTunnel(t, real_worker->wid);
+    speedtestclientLinestateInitialize(lineGetState(l, t), t, l, stream_id);
     assert(state->owned_lines[stream_id] == NULL);
     state->owned_lines[stream_id] = l;
-    // Keep Resume from scheduling a second sender. A queued rejection
-    // seals the edge immediately, even if Finish runs on a later turn.
-    ls->send_scheduled = true;
-    tunnelNextUpstreamInit(t, l);
-    if (! tunnelPressurePending(t, l, true))
-        speedtestclientStartHello(ls);
-    else if (! tunnelDecide(t, l, true, kTunnelDecisionPressure, false, &ls->feedback, speedtestclientStartHello, ls))
-        ls->send_scheduled = false;
+    if (! tunnelRunRoot(t, l, speedtestclientStartHello, l))
+        tunnelFailLine(t, l);
 }
 
 static void speedtestclientCleanupStartStream(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)

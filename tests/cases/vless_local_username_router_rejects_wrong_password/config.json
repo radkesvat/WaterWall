@@ -4,6 +4,9 @@
     {
       "name": "tester-client",
       "type": "TesterClient",
+      "settings": {
+        "chunk-count": 1
+      },
       "next": "vless-client"
     },
     {
@@ -98,7 +101,10 @@
     },
     {
       "name": "tester-server",
-      "type": "TesterServer"
+      "type": "TesterServer",
+      "settings": {
+        "chunk-count": 1
+      }
     }
   ]
 }

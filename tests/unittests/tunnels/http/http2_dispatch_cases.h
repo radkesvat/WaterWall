@@ -1,5 +1,5 @@
 #pragma once
-#include "tunnel_pressure.h"
+#include "tunnel_flow_advanced.h"
 
 /* Run in both streaming targets, behind production Init, nghttp2 and
  * managed Finish. Observe handoffs at the actual receiving edges. */
@@ -17,7 +17,7 @@ typedef enum writer_mode_e
     kOpenWire,
     kErrorConnection,
     kPartialWindow,
-    kSilentWire,
+    kHeldWire,
     kBlockedReversal,
     kYieldedPause,
     kPauseAfterEnd,
@@ -35,10 +35,9 @@ typedef struct writer_case_s
     writer_mode_t mode;
     tunnel_t     *producer, *wire;
     size_t        body, pieces, partial, remaining;
-    unsigned      data_frames, ends, pauses, resumes, grants, delivered, canceled, finish_entries, finishes;
-    unsigned      read_pauses, read_resumes;
+    unsigned      data_frames, ends, grants, delivered, canceled, finish_entries, finishes;
     uint8_t       header[HTTP2_FRAME_HDLEN];
-    bool          gate, enabled, closing, refuse, capacity_wait;
+    bool          gate, enabled, closing;
 } writer_case_t;
 
 static writer_case_t writer;
@@ -89,64 +88,43 @@ void OBSERVE_HTTP_FINISH(tunnel_t *t, line_t *line)
 static void wireGate(bool block)
 {
     writer.gate = block;
-    if (kWireOutputUpstream)
-    {
-        if (block)
-            tunnelBlockUpstreamPayload(writer.wire, f.line);
-        else
-            tunnelUnblockUpstreamPayload(writer.wire, f.line);
-    }
-    else if (block)
-        tunnelBlockDownstreamPayload(writer.wire, f.line);
+    if (block)
+        tunnelHoldInput(writer.wire, f.line, kWireOutputUpstream);
     else
-        tunnelUnblockDownstreamPayload(writer.wire, f.line);
+        tunnelReleaseInput(writer.wire, f.line, kWireOutputUpstream);
+}
+
+static void holdReversal(tunnel_t *wire, line_t *line)
+{
+    twfRequire(wire == writer.wire && line == f.line && lineQueuedPayloadCount(line, kWireOutputUpstream) > 1,
+               "HTTP did not queue the wire reversal behind the credit update");
+    wireGate(true);
 }
 
 static void wireSignal(bool pause)
 {
-    if (kWireOutputUpstream)
-        tunnelPrevDownstreamPressure(writer.wire, f.line, pause);
+    if (pause)
+        tunnelHoldPressure(writer.wire, f.line, kWireOutputUpstream);
     else
-        tunnelNextUpstreamPressure(writer.wire, f.line, pause);
+        tunnelReleaseInput(writer.wire, f.line, kWireOutputUpstream);
 }
 
-static void producerPause(tunnel_t *producer, line_t *line)
+static bool producerHeld(void)
 {
-    twfRequire(producer == writer.producer && line == f.owner_line &&
-                   tunnelInputBlocked(f.http, line, kWireOutputUpstream),
-               "HTTP producer Pause preceded its gate");
-    ++writer.pauses;
+    return tunnelConsumerPaused(writer.producer, f.owner_line, kWireOutputUpstream);
 }
 
-static void producerResume(tunnel_t *producer, line_t *line)
+static bool wireReaderHeld(void)
 {
-    twfRequire(producer == writer.producer && line == f.owner_line &&
-                   ! tunnelInputBlocked(f.http, line, kWireOutputUpstream) &&
-                   ! tunnelReceiverPayloadPending(f.http, line, kWireOutputUpstream),
-               "HTTP resumed its producer before replay");
-    ++writer.resumes;
-}
-
-static void wireReadPause(tunnel_t *wire, line_t *line)
-{
-    twfRequire(wire == writer.wire && line == f.line && writer.read_pauses == writer.read_resumes,
-               "unexpected or repeated HTTP wire read Pause");
-    ++writer.read_pauses;
-}
-
-static void wireReadResume(tunnel_t *wire, line_t *line)
-{
-    twfRequire(wire == writer.wire && line == f.line && writer.read_pauses == writer.read_resumes + 1,
-               "unmatched HTTP wire read Resume");
-    ++writer.read_resumes;
+    return tunnelConsumerPaused(writer.wire, f.line, ! kWireOutputUpstream);
 }
 
 static void signalReadPressure(bool paused)
 {
-    if (kWireOutputUpstream)
-        tunnelNextUpstreamPressure(writer.producer, f.owner_line, paused);
+    if (paused)
+        tunnelHoldPressure(writer.producer, f.owner_line, ! kWireOutputUpstream);
     else
-        tunnelPrevDownstreamPressure(writer.producer, f.owner_line, paused);
+        tunnelReleaseInput(writer.producer, f.owner_line, ! kWireOutputUpstream);
 }
 
 static void transportFinish(tunnel_t *wire, line_t *line)
@@ -294,13 +272,14 @@ ssize_t __wrap_send(int fd, const void *buf, size_t length, int flags)
     return (ssize_t) length;
 }
 
-static void tlsCapture(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static input_result_t tlsCapture(tunnel_t *wire, line_t *line, input_t *input)
 {
+    sbuf_t    *buf   = inputTake(input);
     const bool delay = secure.armed;
     twfRequire(wire == tlsWire() && line == f.line && ! secure.pending, "unexpected TLS wire entry");
     if (delay)
     {
-        /* Delay the adapter's Pause until the first worker yield. */
+        /* Force a worker yield before the queued transport payloads settle. */
         for (unsigned i = 0; i < 2 * kTunnelDispatchQuantum; ++i)
         {
             sbuf_t *empty = bufferpoolGetSmallBuffer(f.env.pool);
@@ -313,25 +292,23 @@ static void tlsCapture(tunnel_t *wire, line_t *line, sbuf_t *buf)
     tcpAdapterWrite(lineGetState(line, wire), buf);
     if (delay)
     {
-        /* The forwarded signal now has to wait at HTTP. */
+        /* Keep HTTP busy while the transport is held. */
         for (unsigned i = 0; i < 2 * kTunnelDispatchQuantum; ++i)
             httpReceive(f.http, line, bufferpoolGetSmallBuffer(f.env.pool));
     }
+    return kInputReady;
 }
 
 static void checkTcpPressure(void)
 {
-    twfRequire(tunnelPressurePending(secure.peer.tls, f.line, kWireOutputUpstream),
-               "TCP Pause entered TLS before the first yield");
-    for (unsigned i = 0; tunnelPressurePending(secure.peer.tls, f.line, kWireOutputUpstream); ++i)
-        twfRequire(i < 8 && wloopProcessEvents(f.env.loop, 0) >= 0, "TCP Pause could not reach TLS");
-    twfRequire(tunnelPressurePending(f.http, f.line, kWireOutputUpstream) && ! writer.resumes,
-               "TLS Pause did not cross a separate worker yield");
+    twfRequire(tunnelConsumerPaused(secure.peer.tls, f.line, kWireOutputUpstream) &&
+                   tunnelConsumerPaused(f.http, f.line, kWireOutputUpstream) && (writer.closing || producerHeld()),
+               "TCP pressure did not reach HTTP through TLS immediately");
 }
 
 #endif
 
-static void inspectWire(tunnel_t *wire, line_t *line, sbuf_t *buf)
+static void inspectWirePiece(tunnel_t *wire, line_t *line, sbuf_t *buf)
 {
     twfRequire(wire == writer.wire && line == f.line && ! writer.gate, "encoded output crossed the wrong gate");
     const bool first = ! writer.data_frames;
@@ -343,13 +320,12 @@ static void inspectWire(tunnel_t *wire, line_t *line, sbuf_t *buf)
         /* This input has succeeded. A hold on the next write cannot
          * prevent the terminal owner from receiving its Finish. */
         wireGate(true);
-        wireSignal(true);
     }
     if (first && writer.data_frames)
     {
         if (writer.mode == kYieldedPause)
         {
-            /* Force the return Pause across the worker event allowance. */
+            /* Leave input queued across a yield while pressure takes effect. */
             for (unsigned i = 0; i < 2 * kTunnelDispatchQuantum; ++i)
                 httpReceive(f.http, line, bufferpoolGetSmallBuffer(f.env.pool));
             wireSignal(true);
@@ -362,26 +338,11 @@ static void inspectWire(tunnel_t *wire, line_t *line, sbuf_t *buf)
         wireGate(true);
 }
 
-static tunnel_readiness_t checkWirePiece(tunnel_t *t, line_t *line, const sbuf_t *buf, tunnel_payload_plan_t *plan)
+static input_result_t inspectWire(tunnel_t *wire, line_t *line, input_t *input)
 {
-    discard t;
-    discard line;
-    discard buf;
-    discard plan;
-    if (writer.capacity_wait)
-        return kPayloadBlocked;
-    return writer.refuse ? kPayloadImpossible : kPayloadReady;
+    inspectWirePiece(wire, line, inputTake(input));
+    return kInputReady;
 }
-
-static void parkWirePiece(tunnel_t *wire, line_t *line, const tunnel_payload_plan_t *plan)
-{
-    discard plan;
-    twfRequire(wire == writer.wire && line == f.line && writer.capacity_wait && ! writer.gate,
-               "wire gate did not keep its original handoff");
-    writer.gate = true;
-}
-
-static const tunnel_payload_admission_t piece_admission = {.check = checkWirePiece, .park = parkWirePiece};
 
 static void writerCredit(uint32_t stream, uint32_t delta)
 {
@@ -410,26 +371,12 @@ static void installWriter(writer_mode_t mode, bool closing)
                               .wire     = kWireOutputUpstream ? f.next : f.prev};
 #ifdef TEST_HTTP_CLIENT
     f.http->fnPayloadU        = httpclientTunnelUpstreamPayload;
-    f.http->fnPauseD          = httpclientTunnelDownstreamPause;
-    f.http->fnResumeD         = httpclientTunnelDownstreamResume;
-    f.http->fnPauseU          = httpclientTunnelUpstreamPause;
-    f.http->fnResumeU         = httpclientTunnelUpstreamResume;
-    f.prev->fnPauseD          = producerPause;
-    f.prev->fnResumeD         = producerResume;
     f.next->fnPayloadU        = inspectWire;
     f.next->fnFinishU         = transportFinish;
-    f.next->payloadAdmissionU = &piece_admission;
 #else
     f.http->fnPayloadD        = httpserverTunnelDownstreamPayload;
-    f.http->fnPauseU          = httpserverTunnelUpstreamPause;
-    f.http->fnResumeU         = httpserverTunnelUpstreamResume;
-    f.http->fnPauseD          = httpserverTunnelDownstreamPause;
-    f.http->fnResumeD         = httpserverTunnelDownstreamResume;
-    f.next->fnPauseU          = producerPause;
-    f.next->fnResumeU         = producerResume;
     f.prev->fnPayloadD        = inspectWire;
     f.prev->fnFinishD         = transportFinish;
-    f.prev->payloadAdmissionD = &piece_admission;
 #endif
 #ifdef WW_TEST_HTTP_TLS
     if (secure.enabled)
@@ -463,7 +410,8 @@ static void requireWireParked(void)
 {
     settleWriter();
     twfRequire(! tunnelDispatchHasRunnableEntries(f.line) && ! wloopDeferPending(&f.env.worker.dispatch.wake) &&
-                   ! writer.resumes && ! writer.finishes && ! writer.ends && state()->h2_output.waiting,
+                   (writer.closing || producerHeld()) && ! writer.finishes && ! writer.ends &&
+                   state()->h2_output.waiting,
                "blocked HTTP output spun, resumed or closed");
 }
 
@@ -498,7 +446,7 @@ static void checkTerminalPiece(writer_mode_t mode, uint64_t deadline)
     }
     else if (mode == kStopTerminal)
     {
-        wloopCloseNormalAdmission(f.env.loop);
+        wloopRequestQuiesce(f.env.loop);
         tunnelDispatchQuiesce(getCurrentWorker());
         wloopQuiesceNormalWork(f.env.loop);
         tunnelDispatchDrain(getCurrentWorker());
@@ -533,24 +481,13 @@ static void creditWithParkedInput(writer_mode_t mode, bool closing, bool rebound
 
     if (mode == kPartialWindow)
     {
-        if (kWireOutputUpstream)
-        {
-            writer.wire->fnPauseU  = wireReadPause;
-            writer.wire->fnResumeU = wireReadResume;
-        }
-        else
-        {
-            writer.wire->fnPauseD  = wireReadPause;
-            writer.wire->fnResumeD = wireReadResume;
-        }
         signalReadPressure(true);
         settleWriter();
-        twfRequire(writer.read_pauses == 1 && ! writer.read_resumes,
-                   "HTTP failed to relay the consumer's read Pause before credit was needed");
+        twfRequire(wireReaderHeld(), "HTTP lost read pressure before credit was needed");
     }
 
     producerWrite(outputPayload(0, 1U << 20));
-    twfRequire(! writer.pauses && h2DataPendingBytes(&state()->h2_data) == (1U << 20), "DATA paused at equality");
+    twfRequire(! producerHeld() && h2DataPendingBytes(&state()->h2_data) == (1U << 20), "DATA paused at equality");
     producerWrite(outputPayload(1U << 20, 128U << 10));
     const tunnel_payload_delivery_t grant  = {.context = &writer, .commit = grantLast, .settle = settleLast};
     sbuf_t                         *x      = outputPayload(kInitialBytes, kLastInput);
@@ -562,23 +499,21 @@ static void creditWithParkedInput(writer_mode_t mode, bool closing, bool rebound
         tunnelCloseFrom(writer.producer, f.owner_line);
     settleWriter();
     const uint64_t deadline = f.owner_line->close_deadline_ms;
-    twfRequire(writer.pauses == 1 && ! writer.resumes && ! writer.grants && ! writer.finish_entries &&
+    twfRequire((closing || producerHeld()) && tunnelInputGated(f.http, f.owner_line, kWireOutputUpstream) &&
+                   ! writer.grants && ! writer.finish_entries &&
                    h2DataPendingBytes(&state()->h2_data) == kInitialBytes &&
                    tunnelReceiverPayloadPending(f.http, f.owner_line, kWireOutputUpstream) &&
                    ! tunnelReceiverPayloadPending(writer.wire, f.line, kWireOutputUpstream) &&
                    (closing ? deadline != 0 : deadline == 0) && ! writer.body && ! writer.data_frames,
                "HTTP did not retain the 1,152 KiB provider before the parked 16 KiB suffix and Finish");
     twfRequire(lineQueuedCost(f.owner_line, kWireOutputUpstream).bytes == kLastInput &&
-                   lineQueuedCost(f.owner_line, kWireOutputUpstream).charge ==
-                       charge + (closing ? tunnelQueuedEventSize() : 0) &&
-                   (! rebound ||
-                    bufferbudgetGetUsage(&budget).charge == lineQueuedCost(f.owner_line, kWireOutputUpstream).charge),
-               "wrong WW record cost for the parked suffix");
+                   lineQueuedCost(f.owner_line, kWireOutputUpstream).charge == charge &&
+                   (! rebound || bufferbudgetGetUsage(&budget).charge == charge),
+               "parked suffix mischarged or Finish consumed Payload space");
     writerCredit(0, kSpareCredit);
     twfRequire(! writer.body && ! writer.grants, "connection credit bypassed the closed stream window");
     if (mode == kPartialWindow)
-        twfRequire(writer.read_pauses == 1 && writer.read_resumes == 1,
-                   "HTTP stalled its own control reader while waiting for stream credit");
+        twfRequire(! wireReaderHeld(), "HTTP stalled its own control reader while waiting for stream credit");
 
     if (mode == kErrorConnection)
     {
@@ -610,30 +545,51 @@ static void creditWithParkedInput(writer_mode_t mode, bool closing, bool rebound
         return;
     }
 
-#ifdef WW_TEST_HTTP_TLS
-    secure.armed = secure.enabled && ! secure.silent;
-    if (secure.silent)
-        wireGate(true);
-#endif
-    if (mode == kSilentWire)
+    if (mode == kHeldWire)
         wireGate(true);
     const bool partial = mode == kPartialWindow || terminal;
-    /* Refuse readiness on the first attempt, after the reversal
-     * has placed the piece in WW but before its transport entry. */
-    writer.capacity_wait = mode == kBlockedReversal;
+    bool       hold_reversal = mode == kBlockedReversal;
+#ifdef WW_TEST_HTTP_TLS
+    secure.armed = secure.enabled && ! secure.park_wire;
+    hold_reversal |= secure.park_wire;
+#endif
+    /* Hold the wire after HTTP queues its reply to the credit update.
+     * The queued reversal cannot enter the transport before this root returns. */
+    if (hold_reversal)
+        wloopEnterOperation();
     writerCredit(1, partial ? kPartialCredit : kSpareCredit);
+    if (hold_reversal)
+    {
+        /* A pending Finish makes the credit update queue at HTTP too.
+         * Its queued control runs after that update and before the reply. */
+        if (closing)
+        {
+            writer.wire->fnEstD = holdReversal;
+            tunnelDownstreamEst(writer.wire, f.line);
+        }
+        else
+            wireGate(true);
+        wloopLeaveOperation(f.env.loop);
+    }
 #ifdef WW_TEST_HTTP_TLS
     if (secure.enabled)
     {
-        if (! secure.silent)
+        if (! secure.park_wire)
             checkTcpPressure();
         requireWireParked();
-        twfRequire(! writer.grants && ! writer.body && tunnelInputBlocked(writer.wire, f.line, kWireOutputUpstream) &&
-                       tunnelInputBlocked(secure.peer.tls, f.line, kWireOutputUpstream) &&
+        twfRequire(! writer.grants && ! writer.body && tunnelInputGated(writer.wire, f.line, kWireOutputUpstream) &&
+                       tunnelInputGated(secure.peer.tls, f.line, kWireOutputUpstream) &&
                        tunnelReceiverPayloadPending(f.http, f.line, kWireOutputUpstream),
                    "TLS or HTTP released input before the encrypted short write completed");
-        if (secure.silent)
+        if (secure.park_wire)
+        {
+            /* A shaped writer retains its encrypted record until the
+             * wire opens. Direct output hands the record to WW. */
+            twfRequire(tunnelRetryPending(secure.peer.tls, f.line, kWireOutputUpstream) &&
+                           tunnelReceiverPayloadPending(writer.wire, f.line, kWireOutputUpstream) == ! secure.shaped,
+                       "TLS lost the pending writer or held the ciphertext at the wrong hop");
             wireGate(false);
+        }
         else
         {
             tcp_adapter_t *adapter = lineGetState(f.line, writer.wire);
@@ -647,39 +603,33 @@ static void creditWithParkedInput(writer_mode_t mode, bool closing, bool rebound
         }
     }
 #endif
-    if (mode == kSilentWire || mode == kBlockedReversal)
+    if (mode == kHeldWire || mode == kBlockedReversal)
     {
         requireWireParked();
         twfRequire(! writer.grants && ! writer.body &&
                        tunnelReceiverPayloadPending(writer.wire, f.line, kWireOutputUpstream) ==
                            (mode == kBlockedReversal),
-                   "silent or occupied wire gate changed the input order");
-        if (mode == kBlockedReversal)
-        {
-            writer.gate = writer.capacity_wait = false;
-            tunnelWakePayload(writer.wire, f.line, kWireOutputUpstream);
-        }
-        else
-            wireGate(false);
+                   "held or occupied wire gate changed the input order");
+        wireGate(false);
     }
     if (mode == kYieldedPause)
     {
-        twfRequire(tunnelDispatchHasRunnableEntries(f.line), "wire Pause did not cross a worker yield");
+        twfRequire(tunnelDispatchHasRunnableEntries(f.line), "wire pressure test failed to force a yield");
         requireWireParked();
-        twfRequire(writer.data_frames == 1 && ! writer.grants, "another span passed the queued wire Pause");
+        twfRequire(writer.data_frames == 1 && ! writer.grants, "another span passed a held wire");
         wireSignal(false);
     }
     settleWriter();
     if (partial)
     {
         twfRequire(writer.body == kPartialCredit && h2DataPendingBytes(&state()->h2_data) == 256U * 1024 &&
-                       ! writer.grants && ! writer.resumes && ! writer.finish_entries,
+                       ! writer.grants && (writer.closing || producerHeld()) && ! writer.finish_entries,
                    "HTTP reopened at the low-water boundary or could not send with parked input");
         writerCredit(1, 1);
         settleWriter();
         twfRequire(writer.grants == 1 && writer.delivered == 1 && writer.finish_entries == (unsigned) closing &&
                        h2DataPendingBytes(&state()->h2_data) == 256U * 1024 - 1 + kLastInput &&
-                       (lineIsAlive(f.owner_line) ? ! tunnelInputBlocked(f.http, f.owner_line, kWireOutputUpstream)
+                       (lineIsAlive(f.owner_line) ? ! tunnelInputGated(f.http, f.owner_line, kWireOutputUpstream)
                                                   : retain_carrier && closing),
                    "one byte below low water did not replay the suffix before release or Finish");
         if (closing)
@@ -704,19 +654,19 @@ static void creditWithParkedInput(writer_mode_t mode, bool closing, bool rebound
         twfRequire(writer.grants == 1 && writer.delivered == 1 && ! writer.canceled && writer.body == kTotalBytes &&
                        writer.ends == (unsigned) closing &&
                        writer.finishes == (unsigned) (closing && ! retain_carrier) &&
-                       writer.finish_entries == (unsigned) closing && writer.resumes == (unsigned) ! closing &&
+                       writer.finish_entries == (unsigned) closing && (closing || ! producerHeld()) &&
                        lineIsAlive(f.line) == (! closing || retain_carrier) && ! writer.remaining && ! writer.partial,
                    "HTTP lost or repeated application bytes, producer release or terminal delivery");
     }
     if (mode == kPartialWindow)
     {
-        twfRequire(writer.read_pauses == (closing ? 1 : 2) && writer.read_resumes == 1,
-                   "HTTP lost a live read Pause or revived the departed consumer's hold");
+        twfRequire((! lineIsAlive(f.line) && closing) || wireReaderHeld() == ! closing,
+                   "HTTP lost a live read hold or revived a departed consumer's hold");
         if (! closing)
         {
             signalReadPressure(false);
             settleWriter();
-            twfRequire(writer.read_resumes == 2, "HTTP did not release its restored read Pause");
+            twfRequire(! wireReaderHeld(), "HTTP kept the wire paused after a read hold cleared");
         }
     }
 #ifdef TEST_HTTP_CLIENT
@@ -759,8 +709,12 @@ static void directOutputTurns(writer_mode_t mode)
         twfRequire(writer.gate && writer.data_frames == 1 && writer.remaining &&
                        tunnelReceiverPayloadPending(writer.wire, f.line, kWireOutputUpstream),
                    "writer moved to the next span on a temporary zero settlement");
-        writer.refuse = mode == kRefusePiece;
-        wireGate(false);
+        /* Retire the receiver with the remainder still queued. The
+         * failed handoff must abort HTTP before it submits another span. */
+        if (mode == kRefusePiece)
+            tunnelCloseFrom(writer.wire, f.line);
+        else
+            wireGate(false);
     }
     settleWriter();
     if (mode == kRefusePiece)
@@ -773,15 +727,77 @@ static void directOutputTurns(writer_mode_t mode)
     closeWriter();
 }
 
+static input_result_t closeOnControl(tunnel_t *wire, line_t *line, input_t *input)
+{
+    sbuf_t *buf = inputTake(input);
+    inspectWirePiece(wire, line, buf);
+    tunnelCloseFrom(wire, line);
+    return kInputReady;
+}
+
+static void blockedWireLeaves(bool queued, bool close_on_write)
+{
+    twfSetCase("HTTP/2 releases the body consumer on loss of a blocked wire");
+    prepareHttp2(true, false, kTwfDefaultSmallBufferSize);
+    installWriter(kHeldWire, false);
+    /* A PING reply needs a wire writer without creating any DATA debt. */
+    wireGate(true);
+    const uint8_t ping[17] = {0, 0, 8, NGHTTP2_PING};
+    receiveBytes(ping, sizeof(ping));
+    settleWriter();
+    twfRequire(producerHeld() && tunnelRetryPending(f.http, f.line, kWireOutputUpstream),
+               "blocked control output did not hold the producer");
+    const tunnel_payload_delivery_t grant = {.context = &writer, .commit = grantLast, .settle = settleLast};
+    twfRequire(tunnelSubmitPayload(writer.producer, f.line, kWireOutputUpstream, outputPayload(0, 1), NULL, &grant) ==
+                   kTunnelPayloadQueued,
+               "late output did not park at HTTP");
+
+    tunnelHoldInput(writer.producer, f.line, ! kWireOutputUpstream);
+    uint8_t data[] = {0, 0, 1, NGHTTP2_DATA, queued ? 0 : NGHTTP2_FLAG_END_STREAM, 0, 0, 0, 1, pattern(0)};
+    receiveBytes(data, sizeof(data));
+    if (queued)
+    {
+        data[4] = NGHTTP2_FLAG_END_STREAM;
+        data[9] = pattern(1);
+        receiveBytes(data, sizeof(data));
+    }
+    twfRequire(state()->receive.held && tunnelReceiverPayloadPending(f.http, f.line, ! kWireOutputUpstream) == queued,
+               "HTTP/2 receive cursor or queued DATA did not park behind the producer");
+    if (close_on_write)
+    {
+        if (kWireOutputUpstream)
+            writer.wire->fnPayloadU = closeOnControl;
+        else
+            writer.wire->fnPayloadD = closeOnControl;
+        wireGate(false);
+    }
+    else
+        tunnelCloseFrom(writer.wire, f.line);
+    settleWriter();
+    twfRequire(! producerHeld(), "lost wire left the producer paused");
+    /* A last reply can already be waiting in the producer. */
+    producerWrite(outputPayload(0, 1));
+    tunnelReleaseInput(writer.producer, f.line, ! kWireOutputUpstream);
+    settleWriter();
+    twfRequire(f.delivered == 1U + queued && writer.pieces == (unsigned) close_on_write && writer.canceled == 1 &&
+                   ! writer.grants && ! lineIsAlive(f.line) && ! f.line->aborting &&
+                   f.trace.prev_finish + f.trace.next_finish == 1,
+               "lost wire left DATA or Finish waiting on a stale producer hold");
+    closeWriter();
+}
+
 static void http2DispatchCases(void)
 {
+    blockedWireLeaves(true, false);
+    blockedWireLeaves(false, false);
+    blockedWireLeaves(true, true);
     for (unsigned closing = 0; closing < 2; ++closing)
     {
         creditWithParkedInput(kOpenWire, closing, false);
         creditWithParkedInput(kOpenWire, closing, true);
         creditWithParkedInput(kErrorConnection, closing, false);
         creditWithParkedInput(kPartialWindow, closing, false);
-        creditWithParkedInput(kSilentWire, closing, false);
+        creditWithParkedInput(kHeldWire, closing, false);
         creditWithParkedInput(kBlockedReversal, closing, false);
         creditWithParkedInput(kYieldedPause, closing, false);
     }
@@ -790,12 +806,12 @@ static void http2DispatchCases(void)
         creditWithParkedInput(mode, true, false);
 #ifdef WW_TEST_HTTP_TLS
     for (unsigned shaped = 0; shaped < 2; ++shaped)
-        for (unsigned silent = 0; silent < 2; ++silent)
+        for (unsigned park = 0; park < 2; ++park)
             for (unsigned closing = 0; closing < 2; ++closing)
             {
                 secure.enabled = true;
                 secure.shaped  = shaped;
-                secure.silent  = silent;
+                secure.park_wire = park;
                 creditWithParkedInput(kOpenWire, closing, false);
             }
 #endif
@@ -806,7 +822,7 @@ static void http2DispatchCases(void)
     {
         creditWithParkedInput(kOpenWire, closing, false);
         creditWithParkedInput(kPartialWindow, closing, false);
-        creditWithParkedInput(kSilentWire, closing, false);
+        creditWithParkedInput(kHeldWire, closing, false);
     }
     retain_carrier = false;
 #endif

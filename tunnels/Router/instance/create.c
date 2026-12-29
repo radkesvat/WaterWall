@@ -23,26 +23,10 @@ static bool routerCreateInternalDomainResolver(tunnel_t *t, node_t *node)
         return true;
     }
 
-    ts->domain_resolver_settings = dnsPolicyCreateResolverSettings(&ts->dns_policy);
-    if (! nodeConfigureChild(&ts->domain_resolver_node,
-                             nodeDomainResolverGet(),
-                             node,
-                             ".domain-resolver",
-                             kNodeChildLinkNone,
-                             ts->domain_resolver_settings))
-    {
-        LOGF("Router: failed to configure internal DomainResolver node");
+    if (! domainresolverCreateChild(&ts->domain_resolver, node, &ts->dns_policy))
         return false;
-    }
-    ts->domain_resolver_tunnel = nodemanagerCreateTunnelInstance(&ts->domain_resolver_node);
-    if (ts->domain_resolver_tunnel == NULL)
-    {
-        LOGF("Router: failed to create internal DomainResolver");
-        return false;
-    }
 
-    domainresolverTunnelAllowMissingDestination(ts->domain_resolver_tunnel, true);
-    ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
+    domainresolverTunnelAllowMissingDestination(ts->domain_resolver.instance, true);
     return true;
 }
 
@@ -56,10 +40,8 @@ tunnel_t *routerTunnelCreate(node_t *node)
 
     t->fnInitU    = &routerTunnelUpstreamInit;
     t->onLineCleanup = routerCleanup;
-    t->fnPayloadU = &routerTunnelUpstreamPayload;
-    t->fnPauseU   = &routerTunnelUpstreamPause;
-    t->fnResumeU     = &routerTunnelUpstreamResume;
-    t->onChain    = &routerTunnelOnChain;
+    t->fnPayloadU    = &routerTunnelUpstreamPayload;
+    t->onDescribe    = &routerTunnelDescribe;
     t->onDestroy  = &routerTunnelDestroy;
 
     if (! nodeHasNext(node))
@@ -94,6 +76,8 @@ tunnel_t *routerTunnelCreate(node_t *node)
         LOGW("Router: no routing rules configured; all connections use the default \"next\" route");
     }
 
+    if (ts->sniffing_modes || ts->needed_protocols || ts->needs_http_upgrade_attribute)
+        t->required_input_upstream = kRouterInputMaxPrefix;
     return t;
 
 fail:

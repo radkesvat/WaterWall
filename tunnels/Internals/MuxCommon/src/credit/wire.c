@@ -1,8 +1,5 @@
 #include "MuxCommon/credit/wire.h"
 
-/* The preface and RELEASE body are whole multiples of the header cache.
- * Reuse it to gather small fields from ordinary buffers and private pipes
- * without allocating an additional payload buffer or changing stream mode. */
 _Static_assert(sizeof(MUX_CREDIT_MAGIC) - 1 == kMuxFrameLength, "Credit Mux magic must occupy one header");
 _Static_assert(kMuxCreditPrefaceLength == 3 * kMuxFrameLength, "Credit Mux preface must occupy three headers");
 _Static_assert(kMuxReleaseLength == sizeof(mux_wire_header_t), "Mux RELEASE body must occupy one header");
@@ -17,25 +14,18 @@ void muxEncodeCreditPreface(void *wire, const mux_credit_params_t *limits)
     PUT_BE32(bytes + 20, limits->parent);
 }
 
-mux_peek_result_t muxReadCreditPreface(splice_stream_t *stream, mux_credit_params_t *limits)
+mux_peek_result_t muxInspectCreditPreface(const uint8_t *bytes, size_t length, mux_credit_params_t *limits)
 {
-    const uint8_t *bytes = splicestreamPeekHeader(stream);
-    if (bytes == NULL)
+    if (length < kMuxFrameLength)
         return kMuxPeekNeedMore;
     if (! memoryEqual(bytes, MUX_CREDIT_MAGIC, kMuxFrameLength))
         return kMuxPeekInvalidMagic;
-    if (splicestreamLength(stream) < kMuxCreditPrefaceLength)
+    if (length < kMuxCreditPrefaceLength)
         return kMuxPeekNeedMore;
-
-    splicestreamDiscardFrame(stream, 0);
-    bytes         = splicestreamPeekHeader(stream);
-    limits->slots = GET_BE32(bytes);
-    limits->floor = GET_BE32(bytes + 4);
-    splicestreamDiscardFrame(stream, 0);
-    bytes          = splicestreamPeekHeader(stream);
-    limits->child  = GET_BE32(bytes);
-    limits->parent = GET_BE32(bytes + 4);
-    splicestreamDiscardFrame(stream, 0);
+    limits->slots  = GET_BE32(bytes + 8);
+    limits->floor  = GET_BE32(bytes + 12);
+    limits->child  = GET_BE32(bytes + 16);
+    limits->parent = GET_BE32(bytes + 20);
     return kMuxPeekReady;
 }
 
@@ -68,17 +58,7 @@ void muxEncodeRelease(void *body, uint64_t released)
     PUT_BE64(body, released);
 }
 
-bool muxReadCreditControl(splice_stream_t *stream, const mux_frame_t *frame, uint64_t *released)
+uint64_t muxDecodeRelease(const uint8_t *body)
 {
-    assert(muxCreditFrameValid(frame) && frame->flags != kMuxFlagData);
-    assert(splicestreamPeekHeader(stream) != NULL);
-    if (splicestreamBodyBytes(stream) < frame->length)
-        return false;
-    splicestreamDiscardFrame(stream, 0);
-    if (frame->flags == kMuxFlagRelease)
-    {
-        *released = GET_BE64(splicestreamPeekHeader(stream));
-        splicestreamDiscardFrame(stream, 0);
-    }
-    return true;
+    return GET_BE64(body);
 }

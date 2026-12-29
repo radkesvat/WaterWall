@@ -15,35 +15,22 @@ static sbuf_t *connectionfisherserverMakeReply(line_t *l)
     return buf;
 }
 
-sbuf_t *connectionfisherserverHandleHandshakePayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+bool connectionfisherserverReadProbe(tunnel_t *t, line_t *line, stream_input_t *stream)
 {
-    connectionfisherserver_lstate_t *ls = lineGetState(l, t);
-
-    buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-    bufferstreamPush(&ls->in_stream, buf);
-
-    if (bufferstreamGetLength(&ls->in_stream) < kConnectionFisherServerHandshakeLength)
-    {
-        return NULL;
-    }
-
-    sbuf_t    *ping = bufferstreamReadExact(&ls->in_stream, kConnectionFisherServerHandshakeLength);
-    const bool valid =
-        memoryCompare(sbufGetRawPtr(ping), kConnectionFisherServerPing, kConnectionFisherServerHandshakeLength) == 0;
-
-    lineReuseBuffer(l, ping);
-
-    if (! valid)
+    if (streamAvailable(stream) < kConnectionFisherServerHandshakeLength)
+        return false;
+    const uint8_t *probe = streamPeek(stream, kConnectionFisherServerHandshakeLength);
+    if (! probe)
+        return false;
+    if (! memoryEqual(probe, kConnectionFisherServerPing, kConnectionFisherServerHandshakeLength))
     {
         LOGW("ConnectionFisherServer: received bytes that do not match the ConnectionFisher client probe");
-        tunnelCloseFrom(t, l);
-        return NULL;
+        tunnelCloseFrom(t, line);
+        return false;
     }
-
-    sbuf_t *body = bufferstreamFullRead(&ls->in_stream);
-    bufferstreamDestroy(&ls->in_stream);
-    ls->in_stream      = (buffer_stream_t) {0};
+    streamConsume(stream, kConnectionFisherServerHandshakeLength);
+    connectionfisherserver_lstate_t *ls = lineGetState(line, t);
     ls->probe_received = true;
-    tunnelPrevDownstreamPayload(t, l, connectionfisherserverMakeReply(l));
-    return body;
+    tunnelPrevDownstreamPayload(t, line, connectionfisherserverMakeReply(line));
+    return true;
 }

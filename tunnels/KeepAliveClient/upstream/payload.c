@@ -1,8 +1,7 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
-void keepaliveclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t keepaliveclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    keepaliveclientSendNormalFrameUpstream(t, l, buf);
+    keepaliveSendPayload(t, l, input, true);
+    return kInputReady;
 }

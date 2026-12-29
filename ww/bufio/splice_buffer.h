@@ -35,6 +35,17 @@ static inline void sbufSpliceConsumeBody(sbuf_t *buf, size_t bytes)
     buf->capacity -= bytes;
 }
 
+/* Gather through the specified byte in the wrapper's real prefix space.
+ * The logical front and length stay in place. The returned bytes occupy
+ * headroom until consumed. Only the missing pipe bytes are read.
+ * Requires resident_length < bytes <= min(initial_headroom, length). */
+void sbufSpliceGatherPrefix(sbuf_t *buf, size_t bytes);
+
+/* Copy a logical prefix without advancing a borrowed wrapper. A caller
+ * using this path needs a temporary inventory lease for the requested
+ * pipe bytes. Refusal leaves the source available for ordinary fallback. */
+bool sbufSpliceTryPeek(buffer_pool_t *pool, const sbuf_t *source, void *target, size_t bytes);
+
 /** Return ordinary input unchanged, or materialize the complete splice payload
  * (resident prefix followed by private-pipe body) into best-fit ordinary storage
  * with the pool's large-buffer padding. The caller must exclusively own buf and

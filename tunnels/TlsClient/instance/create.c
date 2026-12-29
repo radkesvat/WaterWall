@@ -12,13 +12,11 @@ static void configureTunnelCallbacks(tunnel_t *t)
 {
     t->onLineCleanup = tlsclientCleanup;
     t->fnInitU    = &tlsclientTunnelUpstreamInit;
-    t->fnPauseU      = tlsclientTunnelUpstreamPause;
-    t->fnResumeU     = tlsclientTunnelUpstreamResume;
-    t->fnFinishU  = &tlsclientTunnelUpstreamFinish;
+    t->fnFinishU         = &tlsclientTunnelUpstreamFinish;
     t->fnPayloadU = &tlsclientTunnelUpstreamPayload;
     t->fnPayloadD    = &tlsclientTunnelDownstreamPayload;
-    t->fnPauseD   = &tlsclientTunnelDownstreamPause;
-    t->fnResumeD  = &tlsclientTunnelDownstreamResume;
+    t->fnFinishD         = &tlsclientTunnelDownstreamFinish;
+    t->onRetryUpstream   = tlsclientWireReady;
 
     t->onDestroy = &tlsclientTunnelDestroy;
 }
@@ -504,12 +502,8 @@ static bool createFragmenter(tunnel_t *t, node_t *node)
 
     tlsclient_tstate_t *ts = tunnelGetState(t);
     ts->fragment_settings  = cJSON_Duplicate(fragment, true);
-    if (! nodeConfigureChild(&ts->fragment_node,
-                             nodeStreamFragmenterGet(),
-                             node,
-                             ".stream-fragmenter",
-                             kNodeChildLinkOwnerNext,
-                             ts->fragment_settings))
+    if (! nodeConfigureChild(
+            &ts->fragment_node, nodeStreamFragmenterGet(), node, ".stream-fragmenter", ts->fragment_settings))
         return false;
     ts->fragment_tunnel = nodemanagerCreateTunnelInstance(&ts->fragment_node);
     if (ts->fragment_tunnel == NULL)
@@ -518,7 +512,7 @@ static bool createFragmenter(tunnel_t *t, node_t *node)
         return false;
     }
     ts->fragment_node.instance = ts->fragment_tunnel;
-    t->onChain                 = tlsclientTunnelOnChain;
+    t->onDescribe              = tlsclientTunnelDescribe;
     return true;
 }
 

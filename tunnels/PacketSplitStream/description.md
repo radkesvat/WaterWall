@@ -60,7 +60,7 @@ These are node fragments; define the referenced neighboring nodes in the surroun
 
 Top-level `next` is intentionally unused for this tunnel in configuration.
 
-During chain construction, `PacketSplitStream` binds its configured `down` branch as its chained `next` tunnel (`tunnelBind(t, state->down_tunnel)`), allowing it to receive return packets flowing downstream from the `down` node. Consequently, `can_have_next` is `true` and `layer_group_next_node` is `kNodeLayer3`.
+WaterWall connects the resolved `down` entry as the ordinary `next` neighbor and resolves `up` as a separate branch. Both entries include any private helpers. This is why `can_have_next` is `true` and `layer_group_next_node` is `kNodeLayer3`.
 
 ## Implementation details
 

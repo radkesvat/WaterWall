@@ -2,29 +2,12 @@
 
 #include "loggers/network_logger.h"
 
-static void tcpconnectorDestroyInternalDomainResolverChain(tcpconnector_tstate_t *ts)
-{
-    if (ts->domain_resolver_tunnel != NULL)
-    {
-        tunnelOwnedChildDestroy(ts->domain_resolver_tunnel);
-        ts->domain_resolver_tunnel = NULL;
-    }
-
-    if (ts->domain_resolver_settings != NULL)
-    {
-        cJSON_Delete(ts->domain_resolver_settings);
-        ts->domain_resolver_settings = NULL;
-    }
-
-    nodeClearChild(&ts->domain_resolver_node);
-}
-
 void tcpconnectorTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard                context;
     tcpconnector_tstate_t *ts = tunnelGetState(t);
 
-    tcpconnectorDestroyInternalDomainResolverChain(ts);
+    domainresolverDestroyChild(&ts->domain_resolver);
 
     if (ts->idle_tables != NULL)
     {

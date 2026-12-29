@@ -1,15 +1,15 @@
 #pragma once
 
+#include "net/traffic_shaper.h"
 #include "wwapi.h"
 
 typedef struct speedlimit_lstate_s speedlimit_lstate_t;
 
 typedef struct speedlimit_bucket_s
 {
-    uint64_t             tokens_units;
-    uint64_t             last_refill_ms;
-    bool                 has_clock;
-    speedlimit_lstate_t *active_lines;
+    uint64_t tokens_units;
+    uint64_t last_refill_ms;
+    bool     has_clock;
 } speedlimit_bucket_t;
 
 typedef struct speedlimit_atomic_bucket_s
@@ -44,29 +44,27 @@ typedef struct speedlimit_direction_s
 
 struct speedlimit_lstate_s
 {
-    tunnel_t                *tunnel;
-    line_t                  *line;
-    bool                     packet_line;
-    traffic_shaper_t         up;
-    traffic_shaper_t         down;
-    speedlimit_direction_t   up_context;
-    speedlimit_direction_t   down_context;
-    buffer_budget_t          up_budget;
-    buffer_budget_t          down_budget;
-    speedlimit_bucket_t      line_bucket;
-    speedlimit_lstate_t     *active_prev;
-    speedlimit_lstate_t     *active_next;
+    tunnel_t              *tunnel;
+    line_t                *line;
+    bool                   packet_line;
+    traffic_shaper_t       up;
+    traffic_shaper_t       down;
+    speedlimit_direction_t up_context;
+    speedlimit_direction_t down_context;
+    buffer_budget_t        packet_up_budget;
+    buffer_budget_t        packet_down_budget;
+    speedlimit_bucket_t    line_bucket;
 };
 
 enum
 {
-    kTunnelStateSize          = sizeof(speedlimit_tstate_t),
-    kLineStateSize            = sizeof(speedlimit_lstate_t),
-    kSpeedLimitMaxQueueBytes  = 16U * 1024U * 1024U,
-    kSpeedLimitMaxQueueCharge = 32U * 1024U * 1024U,
-    kSpeedLimitImmediateMs    = 1,
-    kSpeedLimitDefaultTickMs  = 10,
-    kSpeedLimitUnitsPerByte   = 1000
+    kTunnelStateSize             = sizeof(speedlimit_tstate_t),
+    kLineStateSize               = sizeof(speedlimit_lstate_t),
+    kSpeedLimitPacketQueueBytes  = 16U * 1024U * 1024U,
+    kSpeedLimitPacketQueueCharge = 32U * 1024U * 1024U,
+    kSpeedLimitImmediateMs       = 1,
+    kSpeedLimitDefaultTickMs     = 10,
+    kSpeedLimitUnitsPerByte      = 1000
 };
 
 enum speedlimit_limit_mode_e
@@ -82,26 +80,23 @@ enum speedlimit_work_mode_e
     kSpeedLimitWorkModePause = kDvsSecondOption
 };
 
-WW_EXPORT tunnel_t    *speedlimitTunnelCreate(node_t *node);
-WW_EXPORT api_result_t speedlimitTunnelApi(tunnel_t *instance, sbuf_t *message);
+WW_EXPORT tunnel_t *speedlimitTunnelCreate(node_t *node);
 
-void speedlimitTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void speedlimitTunnelUpstreamEst(tunnel_t *t, line_t *l);
-void speedlimitTunnelDownstreamEst(tunnel_t *t, line_t *l);
-void speedlimitTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void speedlimitTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void speedlimitTunnelUpstreamPause(tunnel_t *t, line_t *l);
-void speedlimitTunnelUpstreamResume(tunnel_t *t, line_t *l);
+void           speedlimitTunnelUpstreamInit(tunnel_t *t, line_t *l);
+void           speedlimitTunnelUpstreamEst(tunnel_t *t, line_t *l);
+void           speedlimitTunnelDownstreamEst(tunnel_t *t, line_t *l);
+void           speedlimitTunnelUpstreamFinish(tunnel_t *t, line_t *l);
+input_result_t speedlimitTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
+void           speedlimitTunnelUpstreamPause(tunnel_t *t, line_t *l);
+void           speedlimitTunnelUpstreamResume(tunnel_t *t, line_t *l);
 
-void speedlimitTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void speedlimitTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
-void speedlimitTunnelDownstreamPause(tunnel_t *t, line_t *l);
-void speedlimitTunnelDownstreamResume(tunnel_t *t, line_t *l);
+void           speedlimitTunnelDownstreamFinish(tunnel_t *t, line_t *l);
+input_result_t speedlimitTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
+void           speedlimitTunnelDownstreamPause(tunnel_t *t, line_t *l);
+void           speedlimitTunnelDownstreamResume(tunnel_t *t, line_t *l);
 
-void                              speedlimitLogDrop(tunnel_t *t, line_t *line, size_t bytes, bool upstream);
 void                              speedlimitInitShaper(speedlimit_direction_t *direction);
-void                              speedlimitSubmit(speedlimit_direction_t *direction, sbuf_t *buffer);
-void                              speedlimitForwardGranted(tunnel_t *t, line_t *line, bool upstream, sbuf_t *buffer);
+input_result_t                    speedlimitReceive(tunnel_t *t, line_t *line, input_t *input, bool upstream);
 void                              speedlimitLinestateInitialize(speedlimit_lstate_t *ls, tunnel_t *t, line_t *l);
 void                              speedlimitLinestateDestroy(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 extern const traffic_shaper_ops_t speedlimitShaperOps;

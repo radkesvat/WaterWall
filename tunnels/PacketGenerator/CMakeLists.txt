@@ -1,13 +1,11 @@
 add_library(PacketGenerator STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
-                    instance/prepair.c
+                    instance/prepare.c
                     instance/start.c
                     instance/stop.c
                     common/helpers.c
-                    common/line_state.c
                     downstream/init.c
                     downstream/est.c
                     downstream/fin.c

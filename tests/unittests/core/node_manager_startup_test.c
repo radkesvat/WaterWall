@@ -20,6 +20,7 @@ static bool           fail_prepare;
 static unsigned       stop_phase;
 static bool           stop_requested;
 static buffer_pool_t *pool;
+static size_t         expected_data_limit;
 
 static char   diagnostic[2048];
 static size_t diagnostic_length;
@@ -51,9 +52,14 @@ bool __wrap_applicationShutdownWasRequested(void)
 
 static void probePrepare(tunnel_t *tunnel)
 {
-    discard tunnel;
     require(created == 4 && started == 0, "preparation preceded complete topology or followed a producer");
     require(bufferpoolGetSpliceBufferPadding(pool) == 160, "preparation observed partial chain padding");
+    const tunnel_chain_t *chain = tunnelGetChain(tunnel);
+    if (prepared == 0)
+        expected_data_limit = chain->input_data_limit;
+    require(chain->input_padding == 160 && chain->input_data_limit == expected_data_limit &&
+                chain->input_data_limit > (12U << 20),
+            "a previous configuration kept its stale input allocation geometry");
 #if WW_HAVE_SPLICE
     require(sbufSplicePoolPadding() == 160 && sbufSplicePoolCapacityLimit() == 2ULL * 1024 * 1024,
             "inventory was not configured before preparation");
@@ -86,6 +92,8 @@ static tunnel_t *probeCreate(node_t *node)
     node->required_padding_left = padding != NULL ? (uint16_t) padding->valueint : 0;
     tunnel_t *tunnel            = tunnelCreate(node, 0, 0);
     require(tunnel != NULL, "probe construction failed");
+    if (node->flags & kNodeFlagChainEnd)
+        tunnel->required_input_upstream = 12U << 20;
     tunnel->onPrepare = probePrepare;
     tunnel->onStart   = probeStart;
     ++created;

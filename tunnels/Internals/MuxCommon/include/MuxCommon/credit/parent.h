@@ -15,7 +15,6 @@ typedef struct mux_credit_worker_s
     mux_credit_parent_t *due_head, *due_tail;
     wtimer_t            *timer;
     uint64_t             deadline;
-    bool                 quiesced;
 } mux_credit_worker_t;
 
 typedef struct mux_credit_config_s
@@ -23,7 +22,6 @@ typedef struct mux_credit_config_s
     mux_credit_worker_t *worker;
     mux_memory_budget_t *memory_budget; // Optional. Owns write_limit until the last pump unwinds.
     mux_parent_output_t *output;
-    splice_stream_t     *stream;
     mux_pressure_t      *pressure;
     mux_orientation_t    orientation;
     uint32_t             slots, child_limit, resume_threshold, parent_limit, write_limit;
@@ -36,7 +34,7 @@ typedef struct mux_credit_config_s
      * path (including muxCreditDetach and notification to the child). */
     void (*open)(tunnel_t *, line_t *parent, mux_cid_t);
     void (*close)(tunnel_t *, line_t *child, bool failed);
-    void (*loss)(tunnel_t *, line_t *parent, bool notify);
+    void (*loss)(tunnel_t *, line_t *parent);
     void (*activity)(tunnel_t *, line_t *child);               // Optional server idle refresh.
     void (*pong)(tunnel_t *, line_t *parent, mux_cid_t token); // Optional client acknowledgement.
     void (*idle)(tunnel_t *, line_t *parent);                  // Optional retirement check after last session.
@@ -56,6 +54,7 @@ void     muxCreditDrainSessions(mux_credit_worker_t *worker);
 bool     muxCreditReady(const mux_credit_parent_t *credit);
 bool     muxCreditCanAttach(const mux_credit_parent_t *credit);
 uint32_t muxCreditCount(const mux_credit_parent_t *credit);
+size_t   muxCreditClosingCount(const mux_credit_parent_t *credit);
 /* At parent loss, does this CID still owe part of an incoming DATA body? */
 bool muxCreditHasIncompleteData(const mux_credit_parent_t *credit, mux_cid_t cid);
 
@@ -66,14 +65,19 @@ void muxCreditAttach(mux_credit_parent_t *credit, mux_cid_t cid, line_t *child, 
                      buffer_queue_t *queue);
 void muxCreditDetach(mux_credit_parent_t *credit, mux_cid_t cid, bool reset);
 
-/* Each operation below can close either exact line. Input transfers on all
- * paths. Start after carrier Init (client) or before Est (server). Parent
- * Resume clears output.transport_paused then calls muxCreditPump. */
+/* Each operation below can close either exact line. Only the carrier frame
+ * can borrow and advance input. Start after carrier Init (client) or before Est (server). Output waits
+ * resume the pump when the carrier can write again. */
 void muxCreditStart(mux_credit_parent_t *credit);
 void muxCreditPump(mux_credit_parent_t *credit);
-void muxCreditReceive(mux_credit_parent_t *credit, sbuf_t *buf);
+input_result_t muxCreditReceive(mux_credit_parent_t *credit, stream_input_t *stream);
+size_t         muxCreditAssemblyCharge(const mux_credit_parent_t *credit);
 /* On received carrier Finish, after closing admission but before
  * detaching any child. Transfer complete residual input to live CIDs. */
 void muxCreditFinishInput(mux_credit_parent_t *credit);
 void muxCreditSend(mux_credit_parent_t *credit, mux_cid_t cid, sbuf_t *buf);
-void muxCreditSetPaused(mux_credit_parent_t *credit, mux_cid_t cid, bool paused);
+/* Route progress on the exact carrier or attached child to its pump. */
+void muxCreditParentProgress(mux_credit_parent_t *credit);
+void muxCreditChildProgress(mux_credit_parent_t *credit, mux_cid_t cid);
+/* Observe pressure once the consumer edge exists. */
+void muxCreditObserve(mux_credit_parent_t *credit, mux_cid_t cid);

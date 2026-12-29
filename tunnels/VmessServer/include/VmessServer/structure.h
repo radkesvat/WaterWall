@@ -4,7 +4,7 @@
 #include "FallbackReplay/fallback_replay.h"
 #include "VmessCommon/record_reader.h"
 #include "replay.h"
-#include "tunnel_input_hold.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef struct vmessserver_auth_runtime_s vmessserver_auth_runtime_t;
@@ -148,16 +148,10 @@ struct vmessserver_lstate_s
     bool                                  crypto_ready;
     bool                                  closing_output;
     bool                                  next_finished;
-    /* The independent wire drain may outlive its detached TCP service. */
-    tunnel_feedback_wait_t      input_ready;
-    tunnel_input_hold_t         input_hold;
-    wloop_deferred_t            input_wake;
-    line_t                     *waiting_for_remote; // Exact sealed member blocking an unread record.
-    tunnel_feedback_wait_t      member_ready, response_wake, permission_wake;
+    line_t *waiting_for_remote; // Exact member whose delivery, capacity or retirement unblocks the parser.
+
     size_t                      unauth_bytes;
     uint16_t                    request_length;
-    vmess_record_reader_t       record_reader;
-    buffer_budget_reservation_t input_reservation;
     buffer_budget_reservation_t response_reservation;
     tunnel_t                   *tunnel;
     line_t                     *line;
@@ -171,16 +165,10 @@ struct vmessserver_lstate_s
     uint16_t              udp_destination_count, udp_slot, paused_backends;
     vmessserver_lstate_t *owned_prev, *owned_next;
     vmessserver_reason_t  terminal_reason;
-    bool                  packetaddr, backend_paused, backend_pause_sent;
-    buffer_queue_t        pending_up;
-    sbuf_t               *input_head;
-    /* Source wire bytes, including handshake metadata but excluding reader-owned records. */
-    size_t          input_bytes;
-    uint8_t         header[VMESS_REQUEST_WIRE_MAX];
-    uint16_t        header_filled;
-    buffer_budget_t upstream_budget;
-    buffer_budget_t response_budget;
-    /* Packetaddr replies include the sender envelope and outlive their backend. */
+    bool                  packetaddr, backend_paused;
+    /* The response can outlive its TCP service or any UDP destination.
+     * Its independent queue includes packetaddr sender envelopes. */
+    buffer_budget_t         response_budget;
     buffer_queue_t          pending_down;
     fallback_replay_t       fallback;
     user_handle_t           user_handle;
@@ -192,15 +180,9 @@ struct vmessserver_lstate_s
     bool client_line_ref_held : 1;
     bool response_sent : 1;
     bool transport_est_sent : 1;
-    /* Startup receiver-pressure replay and UDP producer control only. */
-    bool response_paused : 1;
     /* The shared packetaddr FIFO can accept input again while individual
      * destinations still wait for their own parked replies to drain. */
     bool replies_throttled : 1;
-    bool reply_resume_due : 1;
-    /* Client-side upstream permission: current backend contribution and emitted hold. */
-    bool udp_backend_paused : 1;
-    bool udp_source_pause_sent : 1;
 };
 
 enum

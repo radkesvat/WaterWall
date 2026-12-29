@@ -48,40 +48,28 @@ typedef struct api_limits_s
     uint32_t idle_timeout_ms;
 } api_limits_t;
 
-typedef struct api_input_s
-{
-    struct api_input_s *next;
-    sbuf_t             *buffer;
-    size_t              charge;
-    uint64_t            received_ms;
-} api_input_t;
-
 typedef struct apiserver_lstate_s
 {
     struct apiserver_lstate_s  *next;
     struct apiserver_lstate_s **previous;
     tunnel_t                   *tunnel;
     line_t                     *line;
-    wtimer_t                   *timer;
-    wloop_deferred_t            continuation;
-    tunnel_feedback_wait_t      delivery;
-    tunnel_feedback_wait_t      release;
+    tunnel_wake_t               deadline;
+    tunnel_wake_t               continuation;
     buffer_budget_t             budget;
     uint64_t                    session_token;
     uint64_t                    request_token;
     uint64_t                    frame_deadline;
     uint64_t                    output_deadline;
     uint64_t                    idle_deadline;
-    api_input_t                *input_head;
-    api_input_t                *input_tail;
+    // Gateway limits span requests and the WW-owned sensitive stream.
+    size_t                      input_charge;
     size_t                      input_bytes;
-    size_t                      input_fragments;
+    size_t                      input_fragments; // Raw arrivals still awaiting a parser turn.
     uint8_t                     header[4];
     size_t                      header_size;
-    char                       *frame;
     size_t                      frame_size;
-    size_t                      frame_capacity;
-    size_t                      frame_used;
+    size_t                      frame_used; // Bytes gathered at the head of the WW stream.
     api_request_t              *requests;
     api_request_t              *requests_tail;
     size_t                      request_count;
@@ -90,11 +78,8 @@ typedef struct apiserver_lstate_s
     uint8_t                    *output;
     size_t                      output_size;
     size_t                      output_offset;
-    bool                        output_paused : 1;
-    bool                        input_paused : 1;
-    bool                        input_blocked : 1;
+    bool                        input_limited : 1; // Hysteresis covers both closed and predictive pressure.
     bool                        close_after_output : 1;
-    bool                        quiesced : 1;
     bool                        authenticated : 1;
 } apiserver_lstate_t;
 
@@ -121,15 +106,14 @@ const char *apiserverAuthorize(apiserver_tstate_t *ts, api_request_t *request, t
  * registry entry; the Init callback must notify the source owner of rejection. */
 bool     apiserverLinestateInitialize(tunnel_t *t, line_t *line);
 void     apiserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
-void     apiserverCancelWakeups(apiserver_lstate_t *ls);
 bool     apiserverReserve(apiserver_lstate_t *ls, size_t charge);
 void     apiserverRelease(apiserver_lstate_t *ls, size_t charge);
 void     apiserverMarkAuthenticated(apiserver_lstate_t *ls);
 void     apiserverAbandonJob(apiserver_lstate_t *ls);
 uint64_t apiserverNextToken(apiserver_tstate_t *ts);
 
-/* Input owns retained buffers and the complete-request FIFO. */
-bool apiserverParseInput(apiserver_lstate_t *ls);
+/* Only the parsed requests belong to this session. WW holds all unread input. */
+bool apiserverParseInput(apiserver_lstate_t *ls, input_t *input);
 bool apiserverFramingError(apiserver_lstate_t *ls, const char *error);
 void apiserverReleaseRequest(apiserver_lstate_t *ls);
 

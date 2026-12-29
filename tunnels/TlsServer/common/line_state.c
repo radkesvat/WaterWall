@@ -6,11 +6,9 @@ bool tlsserverLinestateInitialize(tlsserver_lstate_t *ls, SSL_CTX *ssl_ctx, buff
                                   const tlsrecordshaping_config_t *record_shaping, bool verbose)
 {
     *ls = (tlsserver_lstate_t) {
-        .fallback_probe  = bufferstreamCreate(pool, 0),
         .shaping_retired = false,
         .verbose         = verbose,
     };
-    bufferbudgetInit(&ls->fallback_budget, (buffer_budget_cost_t) {kTlsServerMaxFallbackPendingBytes, SIZE_MAX});
 
     if (record_shaping->enabled)
     {
@@ -52,10 +50,7 @@ void tlsserverLinestateRelease(tlsserver_lstate_t *ls)
         return;
     }
     ls->resources_released = true;
-    tunnelCancelFeedback(&ls->release);
-    tunnelCancelFeedback(&ls->direct_ready);
-    if (wloopDeferPending(&ls->output_wake))
-        discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->output_wake);
+    tunnelWakeCancel(&ls->output_wake);
 
     tlsserverDisarmHandshakeDeadline(ls);
     tlsserverCancelShapedOutputTimer(ls);
@@ -106,15 +101,12 @@ void tlsserverLinestateRelease(tlsserver_lstate_t *ls)
         ls->wbio = NULL;
     }
 
-    bufferstreamDestroy(&ls->fallback_probe);
-
     ls->handshake_completed = false;
 }
 
 void tlsserverLinestateDestroy(tlsserver_lstate_t *ls)
 {
     tlsserverLinestateRelease(ls);
-    fallbackReplayDestroy(&ls->fallback, ls->line != NULL ? lineGetBufferPool(ls->line) : NULL);
-    bufferbudgetAssertEmpty(&ls->fallback_budget);
+    fallbackReplayDestroy(&ls->fallback);
     lineZeroState(ls, sizeof(*ls));
 }

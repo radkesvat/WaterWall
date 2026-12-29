@@ -208,29 +208,16 @@ static bool testerserverLoadPacketIpv4Settings(testerserver_tstate_t *ts, const 
 
 tunnel_t *testerserverTunnelCreate(node_t *node)
 {
-    tunnel_t *t = tunnelCreate(node, sizeof(testerserver_tstate_t), sizeof(testerserver_lstate_t));
+    tunnel_t *t = adapterCreate(node, sizeof(testerserver_tstate_t), sizeof(testerserver_lstate_t), kAdapterChainEnd);
     if (! t)
     {
         return NULL;
     }
 
-    t->onLineCleanup = testerserverCleanup;
-    t->fnInitU    = &testerserverTunnelUpstreamInit;
-    t->fnFinishU  = &testerserverTunnelUpstreamFinish;
-    t->fnPayloadU = &testerserverTunnelUpstreamPayload;
-    t->fnPauseU   = &testerserverTunnelUpstreamPause;
-    t->fnResumeU  = &testerserverTunnelUpstreamResume;
-    t->fnInitD    = &testerserverTunnelDownstreamInit;
-    t->fnEstD     = &testerserverTunnelDownstreamEst;
-    t->fnFinishD  = &testerserverTunnelDownstreamFinish;
-    t->fnPayloadD = &testerserverTunnelDownstreamPayload;
-    t->fnPauseD   = &testerserverTunnelDownstreamPause;
-    t->fnResumeD  = &testerserverTunnelDownstreamResume;
-
-    t->onPrepare    = &testerserverTunnelOnPrepair;
-    t->onStart      = &testerserverTunnelOnStart;
-    t->onWorkerStop = &testerserverTunnelOnWorkerStop;
-    t->onDestroy    = &testerserverTunnelDestroy;
+    t->fnInitU    = testerserverTunnelUpstreamInit;
+    t->fnFinishU  = testerserverTunnelUpstreamFinish;
+    t->fnPayloadU = testerserverTunnelUpstreamPayload;
+    t->onDestroy  = testerserverTunnelDestroy;
 
     testerserver_tstate_t *ts                     = tunnelGetState(t);
     const cJSON           *settings               = node->node_settings_json;
@@ -241,8 +228,19 @@ tunnel_t *testerserverTunnelCreate(node_t *node)
 
     getBoolFromJsonObjectOrDefault(&ts->packet_mode, settings, "packet-mode", false);
     node->layer_group = ts->packet_mode ? kNodeLayer3 : kNodeLayer4;
+    if (ts->packet_mode)
+    {
+        t->onProtocolProgress = testerserverPacketSettled;
+        t->onWorkerStop       = testerserverTunnelOnWorkerStop;
+        t->fnPacketPauseU     = testerserverTunnelUpstreamPause;
+        t->fnPacketResumeU    = testerserverTunnelUpstreamResume;
+    }
+    else
+    {
+        t->onLineCleanup     = testerserverCleanup;
+        t->onRetryDownstream = testerserverOnProduce;
+    }
     getBoolFromJsonObjectOrDefault(&ts->packet_stateless, settings, "packet-stateless", false);
-    getBoolFromJsonObjectOrDefault(&ts->packet_init_on_start, settings, "packet-init-on-start", false);
     getBoolFromJsonObjectOrDefault(&ts->streaming_response, settings, "streaming-response", false);
     getIntFromJsonObjectOrDefault(&chunk_count, settings, "chunk-count", kTesterServerChunkCount);
     getIntFromJsonObjectOrDefault(&max_payload_size, settings, "max-payload-size", 0);
@@ -250,13 +248,6 @@ tunnel_t *testerserverTunnelCreate(node_t *node)
         &split_payload_delay_ms, settings, "split-payload-delay-ms", kTesterServerSplitPayloadDelayMs);
     getIntFromJsonObjectOrDefault(
         &split_payload_burst, settings, "split-payload-burst", kTesterServerSplitPayloadBurst);
-
-    if (nodeHasNext(node) && ! ts->packet_mode)
-    {
-        LOGF("TesterServer: using a next node is supported only when packet-mode=true");
-        testerserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
 
     if (chunk_count <= 0 || chunk_count > kTesterServerChunkCount)
     {
@@ -295,13 +286,6 @@ tunnel_t *testerserverTunnelCreate(node_t *node)
 
     ts->split_payload_burst = (uint32_t) split_payload_burst;
 
-    if (ts->packet_init_on_start && ! ts->packet_mode)
-    {
-        LOGF("TesterServer: settings->packet-init-on-start requires packet-mode=true");
-        testerserverTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-
     if (ts->packet_stateless && ! ts->packet_mode)
     {
         LOGF("TesterServer: settings->packet-stateless requires packet-mode=true");
@@ -334,13 +318,6 @@ tunnel_t *testerserverTunnelCreate(node_t *node)
     {
         ts->upstream_affinity = packetAffinityCreate(t, testerserverTunnelUpstreamPayloadAfterAffinity);
         if (ts->upstream_affinity == NULL)
-        {
-            LOGE("TesterServer: failed to initialize packet worker affinity");
-            testerserverTunnelDestroy(t, wwLifecycleStartupRollback());
-            return NULL;
-        }
-        ts->downstream_affinity = packetAffinityCreate(t, testerserverTunnelDownstreamPayloadAfterAffinity);
-        if (ts->downstream_affinity == NULL)
         {
             LOGE("TesterServer: failed to initialize packet worker affinity");
             testerserverTunnelDestroy(t, wwLifecycleStartupRollback());

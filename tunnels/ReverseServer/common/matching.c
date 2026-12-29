@@ -173,6 +173,39 @@ static bool transferSpare(tunnel_t *t, reverseserver_lstate_t *reverse_state, wi
     return true;
 }
 
+static bool offerSpare(tunnel_t *t, reverseserver_lstate_t *spare, wid_t wid)
+{
+    for (wid_t target = 0; target < getWorkersCount(); ++target)
+    {
+        if (target != wid && transferSpare(t, spare, target))
+            return true;
+    }
+    return false;
+}
+
+typedef struct
+{
+    reverseserver_lstate_t *spare;
+    wid_t                   target;
+    bool                    transferred;
+} spare_offer_t;
+
+static void runOffer(void *userdata)
+{
+    spare_offer_t          *offer = userdata;
+    reverseserver_lstate_t *spare = offer->spare;
+    offer->transferred = offer->target == kInvalidWID ? offerSpare(spare->tunnel, spare, lineGetWID(spare->line))
+                                                      : transferSpare(spare->tunnel, spare, offer->target);
+}
+
+/* A worker request or matching retry selects from the live list. Migration
+ * and replay of the saved prefix belong to the selected transport. */
+static bool offerFromWorker(reverseserver_lstate_t *spare, wid_t target)
+{
+    spare_offer_t offer = {.spare = spare, .target = target};
+    return tunnelRunRoot(spare->tunnel, spare->line, runOffer, &offer) && offer.transferred;
+}
+
 static void provideSpare(void *worker_ptr, void *arg1, void *arg2, void *arg3)
 {
     discard                   arg3;
@@ -184,7 +217,7 @@ static void provideSpare(void *worker_ptr, void *arg1, void *arg2, void *arg3)
     reverseserver_lstate_t   *spare    = nextUsable(t, list, list->head);
     while (spare != NULL && spare->migrated)
         spare = nextUsable(t, list, spare->next);
-    if (spare != NULL && transferSpare(t, spare, user_wid))
+    if (spare != NULL && offerFromWorker(spare, user_wid))
         return;
 
     // Another user took the advertised spare, or it closed before our turn.
@@ -213,16 +246,6 @@ static void requestSpare(tunnel_t *t, wid_t user_wid, wid_t first)
 void reverseserverMatchUser(tunnel_t *t, line_t *user_line)
 {
     matchWaitingUser(t, lineGetWID(user_line));
-}
-
-static bool offerSpare(tunnel_t *t, reverseserver_lstate_t *spare, wid_t wid)
-{
-    for (wid_t target = 0; target < getWorkersCount(); ++target)
-    {
-        if (target != wid && transferSpare(t, spare, target))
-            return true;
-    }
-    return false;
 }
 
 void reverseserverMatchReverse(tunnel_t *t, line_t *reverse_line)
@@ -272,7 +295,7 @@ static void retryMatching(void *userdata)
         reverseserver_lstate_t *next = spare->next;
         if (! spare->migrated)
         {
-            if (! offerSpare(t, spare, wid))
+            if (! offerFromWorker(spare, kInvalidWID))
                 return;
             --remaining;
         }

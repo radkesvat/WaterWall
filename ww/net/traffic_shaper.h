@@ -4,6 +4,8 @@
 #include "buffer_queue.h"
 #include "line.h"
 #include "loggers/log_rate_limiter.h"
+#include "tunnel_progress.h"
+#include "tunnel_wake.h"
 
 typedef enum traffic_shaper_mode_e
 {
@@ -28,28 +30,25 @@ typedef struct traffic_shaper_preview_s
 
 typedef struct traffic_shaper_ops_s
 {
-    /* Preview never consumes credit. queued distinguishes a retained FIFO head
-     * from immediate input. A zero-length candidate is eligible when bytes==0
+    /* Preview never consumes credit. queued distinguishes a retained item
+     * from immediate input. A zero-length item is eligible when bytes==0
      * and retry_ms==0. Commit can reserve a reversible grant in context.
      * Every forward decision transfers that grant to forward exactly once,
      * without intervening fallible work or flow callbacks. A quota provider
-     * debits only at eligible receiver entry. Only the final forward, pressure
+     * debits only at eligible receiver entry. Only the final forward
      * and close hooks may emit a neighboring callback. */
     traffic_shaper_preview_t (*preview)(void *context, size_t requested, bool queued);
     traffic_shaper_commit_t (*commit)(void *context, size_t bytes, bool queued, bool remaining);
     void (*forward)(void *context, sbuf_t *buffer);
-    void (*pressure)(void *context, bool paused);
     void (*close)(void *context);
-    /* Optional synchronized user/client costs, in addition to the owner-local
-     * budget. Reserve is transactional; release is infallible. */
+    /* Optional synchronized user/client costs. WW accounts for stream
+     * storage, and the shaper bounds its own whole-record queue. */
     bool (*reserve)(void *context, buffer_budget_cost_t cost);
     void (*release)(void *context, buffer_budget_cost_t cost);
-    /* Publish FIFO/eligibility changes, including quiescence. On empty, remove
+    /* Publish changes in eligibility, including quiescence. On empty, remove
      * the ticket only after every cost has been released. */
     void (*state_changed)(void *context, bool has_work, bool externally_paused);
 } traffic_shaper_ops_t;
-
-typedef struct traffic_shaper_route_s        traffic_shaper_route_t;
 
 typedef struct traffic_shaper_refusal_sample_s
 {
@@ -63,18 +62,18 @@ typedef struct traffic_shaper_refusal_sample_s
 
 typedef struct traffic_shaper_s
 {
-    buffer_queue_t                  queue;
+    buffer_queue_t                  queue; // Packets and datagrams only.
     buffer_budget_t                *budget;
     buffer_budget_cost_t            retained_cost;
-    sbuf_t                         *candidate;
-    wtimer_t                       *timer;
-    wloop_deferred_t                continuation;
-    tunnel_feedback_wait_t         *handoff;       // A blocked writer yields its fair turn.
-    tunnel_feedback_wait_t         *input_release; // Replay can run while the producer remains paused.
-    tunnel_feedback_wait_t          reader_gone;   // The reader can leave before the next credit refill.
+    union {
+        tunnel_wake_t pacing; // One timer or owner-local turn on a normal line.
+        struct
+        {
+            wtimer_t        *timer;
+            wloop_deferred_t continuation;
+        } packet;
+    };
     tunnel_t                       *owner;
-    traffic_shaper_route_t         *first_route;
-    traffic_shaper_route_t         *last_route;
     const traffic_shaper_ops_t     *ops;
     void                           *context;
     line_t                         *line;
@@ -82,8 +81,8 @@ typedef struct traffic_shaper_s
     traffic_shaper_mode_t           mode;
     bool                            upstream;
     bool                            allocation_charge;
-    bool                            externally_paused;
-    bool                            locally_paused; /* Stream backlog producer hold; never set for datagrams. */
+    bool                            explicit_pause; // Worker packet lines only.
+    bool                            packet_hold;    // Worker packet lines have no managed input gate.
     bool                            stopped;
     log_rate_limiter_t              admission_refusals;
     traffic_shaper_refusal_sample_t last_refusal;
@@ -96,33 +95,36 @@ typedef enum traffic_shaper_submit_e
     kTrafficShaperRefused   /* Caller still owns its unchanged input. */
 } traffic_shaper_submit_t;
 
-/* owner and upstream identify the sending slot and physical direction. The stable budget
- * may be shared by both directions. Queues allocate lazily. Packet and
- * datagram costs include the route retained for each queued delivery.
+/* owner and upstream identify the sending slot and physical direction.
+ * A whole-record queue requires a stable budget, optionally shared by both
+ * directions. Normal streams use the WW input budget and pass NULL.
  * yield_ms==0 defers one owner-local continuation per turn; a positive value
  * retains a consumer's historical timer cadence. allocation_charge chooses
  * resident allocation cost rather than splice logical queue geometry. Datagram
- * backlog never originates producer Pause/Resume; explicit consumer pressure
- * still gates output and is propagated to its producer. */
+ * backlog does not pause its producer. External pressure still applies. */
 void trafficshaperInit(traffic_shaper_t *shaper, line_t *line, tunnel_t *owner, bool upstream, buffer_budget_t *budget,
                        const traffic_shaper_ops_t *ops, void *context, traffic_shaper_mode_t mode, uint32_t yield_ms,
                        bool allocation_charge);
-traffic_shaper_submit_t trafficshaperSubmit(traffic_shaper_t *shaper, sbuf_t *buffer);
-void                    trafficshaperDrain(traffic_shaper_t *shaper);
-void                    trafficshaperTimerCallback(wtimer_t *timer);
-void                    trafficshaperSetExternalPause(traffic_shaper_t *shaper, bool paused);
+/* Run on every normal-stream Payload turn, including a retry with no item.
+ * WW keeps the unpaid suffix ahead of later submissions. */
+WW_MUST_USE input_result_t trafficshaperWriteStream(traffic_shaper_t *shaper, input_t *input);
+/* Take a whole packet or datagram except on Refused. */
+WW_MUST_USE traffic_shaper_submit_t trafficshaperSubmitRecord(traffic_shaper_t *shaper, sbuf_t *buffer);
+/* The owner's requested writer retry enters here with the selected shaper. */
+void trafficshaperWritable(traffic_shaper_t *shaper);
+/* The owner's onProtocolProgress hook supplies both normal directions. */
+void trafficshaperProgress(traffic_shaper_t *upload, traffic_shaper_t *download);
+void trafficshaperSetExternalPause(traffic_shaper_t *shaper, bool paused);
 /* Reuses or resets an existing timer; scheduling refusal is reported without
  * emitting callbacks. delay_ms==0 selects owner-local deferral. */
 bool trafficshaperSchedule(traffic_shaper_t *shaper, uint32_t delay_ms);
-/* Owner-worker quiescence detaches every asynchronous root, retaining buffers
- * for the normal owner's subsequent Finish. No callback is emitted. */
+/* Detach pacing and handoff wakes on the owning worker. */
 void trafficshaperQuiesce(traffic_shaper_t *shaper);
-/* Release all buffers and their combined reservation on a quiesced direction. */
-void trafficshaperDiscardPending(traffic_shaper_t *shaper);
-/* Pop the next accepted stream buffer during an orderly close, including a
- * previously prepared FIFO prefix. Quiesce first. Each pop releases all local
- * and provider retention costs before transferring ownership to the caller.
- * Returns NULL when empty or when preparing a bounded slice is refused. */
-sbuf_t *trafficshaperPopForFinish(traffic_shaper_t *shaper, size_t max_bytes);
-void    trafficshaperDestroy(traffic_shaper_t *shaper);
-size_t  trafficshaperPending(const traffic_shaper_t *shaper);
+/* Stop both directions and discard obsolete replies before reserving any
+ * storage for final output to the surviving side. */
+void trafficshaperStartFinish(traffic_shaper_t *output, traffic_shaper_t *replies);
+/* Require a current item. The owner submits final slices without pacing.
+ * A failed extraction returns NULL after failing the line. */
+WW_MUST_USE sbuf_t *trafficshaperTakeForFinish(traffic_shaper_t *shaper, input_t *input, size_t max_bytes);
+void                trafficshaperDestroy(traffic_shaper_t *shaper);
+size_t              trafficshaperPending(const traffic_shaper_t *shaper);

@@ -24,8 +24,7 @@ typedef struct disturber_direction_lstate_s
     bool is_deadhang;      // the connection is dead, no packet type will be transmitted, but only close
     bool publication_open; // zeroed state cannot publish pending payload
 
-    sbuf_t            *held_payload;
-    routing_context_t *held_route; // Packet and UDP endpoints can change before the next payload.
+    sbuf_t *held_payload;
 
     noncrypto_percent_gate_t instant_close_gate;
     noncrypto_percent_gate_t middle_close_gate;
@@ -57,17 +56,16 @@ enum
 
 WW_EXPORT void         disturberTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *disturberTunnelCreate(node_t *node);
-WW_EXPORT api_result_t disturberTunnelApi(tunnel_t *instance, sbuf_t *message);
 
 void disturberTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
 void disturberTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void disturberTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-void disturberTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t disturberTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void disturberTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void disturberTunnelDownstreamFinish(tunnel_t *t, line_t *l);
-void disturberTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);
+input_result_t disturberTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
 void disturberLinestateInitialize(disturber_lstate_t *ls, const disturber_tstate_t *ts);
 void disturberLinestateDestroy(tunnel_t *t, line_t *l);

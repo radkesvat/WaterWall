@@ -1,5 +1,4 @@
 #include "HttpCommon/chunk_decoder.h"
-#include "HttpCommon/buffers.h"
 
 static int httpChunkHexDigit(uint8_t byte)
 {
@@ -89,12 +88,15 @@ static bool httpChunkTailByte(http_chunk_decoder_t *decoder, uint8_t byte)
     return true;
 }
 
-static void httpChunkConsumeMetadata(http_chunk_decoder_t *decoder, buffer_stream_t *stream)
+static void httpChunkConsumeMetadata(http_chunk_decoder_t *decoder, stream_input_t *stream)
 {
-    uint8_t      bytes[256];
-    const size_t count = min(bufferstreamGetLength(stream), sizeof(bytes));
-    assert(count != 0);
-    bufferstreamCopyBytesAt(stream, 0, bytes, count);
+    const size_t   count = min(streamAvailable(stream), (size_t) 256);
+    const uint8_t *bytes = streamPeek(stream, count);
+    if (bytes == NULL)
+    {
+        decoder->phase = kHttpChunkInvalid;
+        return;
+    }
 
     const http_chunk_phase_t phase    = decoder->phase;
     size_t                   consumed = 0;
@@ -121,11 +123,10 @@ static void httpChunkConsumeMetadata(http_chunk_decoder_t *decoder, buffer_strea
         if (! valid)
             decoder->phase = kHttpChunkInvalid;
     }
-    sbuf_t *framing = bufferstreamReadExact(stream, consumed);
-    bufferpoolReuseBuffer(stream->pool, framing);
+    streamConsume(stream, consumed);
 }
 
-http_chunk_result_t httpChunkDecoderStep(http_chunk_decoder_t *decoder, buffer_stream_t *stream, sbuf_t **out)
+http_chunk_result_t httpChunkDecoderStep(http_chunk_decoder_t *decoder, stream_input_t *stream, sbuf_t **out)
 {
     assert(decoder != NULL && stream != NULL && out != NULL);
     *out = NULL;
@@ -136,7 +137,7 @@ http_chunk_result_t httpChunkDecoderStep(http_chunk_decoder_t *decoder, buffer_s
         if (decoder->phase == kHttpChunkInvalid)
             return kHttpChunkError;
 
-        const size_t available = bufferstreamGetLength(stream);
+        const size_t available = streamAvailable(stream);
         if (available == 0)
             return kHttpChunkNeedMore;
         if (decoder->phase == kHttpChunkBody)
@@ -144,19 +145,12 @@ http_chunk_result_t httpChunkDecoderStep(http_chunk_decoder_t *decoder, buffer_s
             const size_t count =
                 (size_t) min(decoder->remaining, (uint64_t) min(available, (size_t) kHttpChunkMaxOutputBytes));
             assert(count != 0);
+            *out = streamTakeBytes(stream, count);
+            if (*out == NULL)
+                return kHttpChunkError;
             decoder->remaining -= count;
             if (decoder->remaining == 0)
                 decoder->phase = kHttpChunkTail;
-            /* Keep an already complete head. When stripping framing or
-             * joining fragments requires a copy, size it for the DATA
-             * transfer. A whole batch can wait on a different line. */
-            if (count != bufferstreamGetHeadLength(stream))
-            {
-                *out = httpDataBuffer(stream->pool, count);
-                bufferstreamMoveExactBytesTo(stream, *out, count);
-            }
-            else
-                *out = bufferstreamReadExact(stream, count);
             return kHttpChunkData;
         }
         httpChunkConsumeMetadata(decoder, stream);

@@ -196,12 +196,11 @@ same basic IPv4 framing geometry used by the decoder: version 4, a header of
 at least 20 bytes fitting within the declared total length, and a total length
 matching the buffer within `kMaxAllowedPacketLength`. IPv6 and malformed
 framing are dropped independently of `packet-validation-level`.
+If a requested checksum repair fails, the bridge drops only that packet.
 
 #### Packet decoding on return path
 
-Return traffic from the next side is buffered in a read stream.
-
-The tunnel then:
+The decoder reads replies from WaterWall's carrier input. For each packet it
 
 - waits for at least a full minimum IPv4 header
 - reads the IPv4 total-length field
@@ -224,32 +223,34 @@ point correct packets are read again. No input pattern can crash the node, read 
 - a head that looks like a valid IPv4 header is trusted for its declared size only
 - forward progress of at least one byte is guaranteed on every step
 
-#### Pause and resume behavior
+#### Flow control
 
-This node owns the stream-facing line and maps it to a separate worker packet line. It keeps endpoint flow control
-and cannot permanently bypass itself: IPv4 parsing, line-identity mapping and line recreation remain necessary.
-Repeated Pause or Resume is idempotent; Pause notifications are not counted holds.
+`PacketsToStream` owns the stream line and maps it to a separate worker
+packet line. It stays in the path to parse IPv4 packets and replace a
+closed carrier. The bridge checks the carrier's current upload pressure.
+If the consumer is still paused when the worker handles the change, the
+bridge sends `Pause` to the packet source. It sends `Resume` on the packet
+line only after the carrier is ready and earlier work on both lines settles.
+A short hold that clears before the check leaves the packet source running.
 
-When the downstream side pauses the stream-facing line, `PacketsToStream` marks the packet-facing side paused and
-propagates pause back to the previous packet-side node.
+The bridge also pauses the packet source when queued uploads on the
+normal carrier reach 1 MiB of data or half the effective Payload storage
+limit (4,064 KiB by default). Queued WW controls use a separate allowance.
+The source resumes once the carrier drains and the consumer is ready.
+Packets arriving while paused are dropped.
 
-While paused, if the previous node ignores backpressure:
-
-- incoming packet payload is dropped instead of buffered
-
-A Resume releases packet forwarding once feedback on the stream and packet
-lines settles. An intervening Pause keeps the producer held.
-
-A sealed carrier cannot take new packets or heartbeats. Finish and Abort
-both detach the old carrier, cancel pending parser work and schedule a
-replacement while the worker accepts new work. The packet line stays live.
+A sealed carrier cannot take new packets or heartbeats. A clean Finish
+drains complete packets first. A truncated TCP packet at EOF fails the
+carrier. Abort cancels remaining work immediately. The bridge detaches
+the old carrier and schedules a replacement while the worker accepts new
+work. The packet line stays live.
 After creating a live, unpaused stream line, the node sends Resume to the packet
 source. This releases pressure left by an earlier stream without waiting
-for another packet or Est. A Pause during the new line's Init keeps the source
+for another packet or Est. A hold that persists through Init keeps the source
 paused. Any packet or heartbeat that triggered creation is settled before this Resume can release more input.
 
-Sensitive-mode heartbeat Ping still sends while paused; Pause does not suspend the Pong deadline or reopen ordinary
-packet forwarding.
+Sensitive-mode Ping can still cross an advisory hold. The Pong deadline
+continues to run, and the heartbeat cannot reopen ordinary packet forwarding.
 
 #### Finish and line recreation
 
@@ -280,18 +281,17 @@ This heartbeat lives entirely on the stream side and does not close the shared w
 
 #### Buffering limits
 
-Complete packets in the current delivery are extracted before incomplete-input
-retention is checked, including deliveries larger than 128 KiB. The parser leaves
-fewer than 1,500 logical bytes when it needs more input. Oversized backing storage
-for that suffix is compacted; its allocation allowance is the larger of 128 KiB
-and one best-fit allocation for the suffix with the required padding.
+On TCP, WaterWall keeps unread bytes on the carrier. A partial IPv4
+packet needs fewer than 1,500 bytes of retained input. A large delivery
+can contain many complete packets. The bridge processes them in order
+and lets other work run between batches. WaterWall charges the unread
+part and later queued reads to the same line budget. It compacts oversized
+storage as the remaining data shrinks. Exceeding a hard limit aborts only
+that carrier.
 
-Large batches pause the stream reader while decoding continues on its own
-worker. A deferred batch may hold up to 16 MiB of logical bytes and 16 MiB
-of storage, including one extracted packet and its routing data. Additional
-reads wait in order. Those reads share 128 KiB of logical bytes and 2 MiB
-of storage, including the active nested read. Empty input retains nothing.
-Exceeding either limit closes the current carrier and schedules its replacement.
+On UDP, each datagram stands alone. It can contain several complete IPv4
+packets. The bridge discards a truncated tail and starts the next datagram
+at a fresh packet boundary. An empty datagram produces no packet.
 
 ### Node Metadata
 

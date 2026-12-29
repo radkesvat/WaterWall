@@ -116,9 +116,8 @@ tunnel_t *softiplimiterTunnelCreate(node_t *node)
 
     t->fnInitU    = &softiplimiterTunnelUpstreamInit;
     t->onLineCleanup = softiplimiterCleanup;
-    t->fnPayloadU = &softiplimiterTunnelUpstreamPayload;
-    t->fnPauseU   = &softiplimiterTunnelUpstreamPause;
-    t->fnResumeU     = &softiplimiterTunnelUpstreamResume;
+    t->fnFinishU     = softiplimiterTunnelUpstreamFinish;
+    t->fnPayloadU    = &softiplimiterTunnelUpstreamPayload;
     t->fnPayloadD = &softiplimiterTunnelDownstreamPayload;
 
     t->onDestroy = &softiplimiterTunnelDestroy;
@@ -146,5 +145,6 @@ tunnel_t *softiplimiterTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->required_input_upstream = softiplimiterPrefixLimit(ts->identifier_mode);
     return t;
 }

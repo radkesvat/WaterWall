@@ -7,15 +7,15 @@ static bool vlessserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_re
     return result == kFallbackReplayOk;
 }
 
-static void vlessserverFallbackTask(tunnel_t *t, line_t *l)
+void vlessserverFallbackTask(tunnel_t *t, line_t *l)
 {
     vlessserver_lstate_t *ls = lineGetState(l, t);
-    discard vlessserverFallbackResult(t, l, fallbackReplayOnTask(&ls->fallback, t, l, vlessserverFallbackTask));
+    discard               vlessserverFallbackResult(t, l, fallbackReplayOnTask(&ls->fallback, t, l));
 }
 
-bool vlessserverSendFallbackPayload(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls, sbuf_t *buf)
+void vlessserverSendFallbackPayload(tunnel_t *t, line_t *l, vlessserver_lstate_t *ls)
 {
-    return vlessserverFallbackResult(t, l, fallbackReplaySubmit(&ls->fallback, t, l, buf, vlessserverFallbackTask));
+    discard vlessserverFallbackResult(t, l, fallbackReplaySubmit(&ls->fallback, t, l, vlessserverFallbackTask));
 }
 
 bool vlessserverStartFallback(tunnel_t *t, line_t *l)
@@ -23,40 +23,12 @@ bool vlessserverStartFallback(tunnel_t *t, line_t *l)
     vlessserver_tstate_t *ts = tunnelGetState(t);
     vlessserver_lstate_t *ls = lineGetState(l, t);
     if (ts->fallback_tunnel == NULL)
-        goto failed;
-    if (! bufferreaderMoveToQueue(&ls->reader, &ls->pending_up, true))
-        goto failed;
-    if (ts->fallback_replay_config.delay_ms != 0)
     {
-        /* Fallback selection precedes TCP budget attachment. */
-        bufferbudgetAssertEmpty(&ls->upstream_budget);
-        bufferbudgetInit(&ls->upstream_budget,
-                         (buffer_budget_cost_t) {kVlessServerMaxPendingBytes, kVlessServerMaxFallbackCharge});
-    }
-    if (fallbackReplayBegin(&ls->fallback,
-                            l,
-                            ts->fallback_tunnel,
-                            &ts->fallback_replay_config,
-                            &ls->upstream_budget,
-                            &ls->pending_up) != kFallbackReplayOk)
-        goto failed;
-    ls->phase                  = kVlessServerPhaseFallback;
-    ls->pending_receiver_pause = ls->response_paused;
-    lineMarkFallback(l);
-    tunnelSelectUpstreamInit(t, l, ts->fallback_tunnel);
-    if (! lineCanStartWork(l, t))
+        tunnelCloseFrom(t, l);
         return false;
-    /* Init has returned; a close during Pause replay must flush the transcript. */
-    fallbackReplayMarkInitialized(&ls->fallback);
-    if (ls->pending_receiver_pause && tunnelCanSend(t, l, false))
-    {
-        ls->pending_receiver_pause = false;
-        tunnelNextUpstreamPause(t, l);
-        if (! lineCanStartWork(l, t))
-            return false;
     }
-    return vlessserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, vlessserverFallbackTask));
-failed:
-    tunnelCloseFrom(t, l);
-    return false;
+    ls->phase                             = kVlessServerPhaseFallback;
+    const fallback_replay_result_e result = fallbackReplayStart(
+        &ls->fallback, t, l, ts->fallback_tunnel, &ts->fallback_replay_config, vlessserverFallbackTask);
+    return vlessserverFallbackResult(t, l, result);
 }

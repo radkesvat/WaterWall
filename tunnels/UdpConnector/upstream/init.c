@@ -2,189 +2,117 @@
 
 #include "loggers/network_logger.h"
 
-uint32_t udpconnectorSelectWeightedDestinationIndex(const udpconnector_tstate_t *ts)
+#if defined(UDPCONNECTOR_TEST_HOOKS)
+uint64_t (*g_udpconnector_test_draw)(uint64_t total);
+#endif
+
+static const udpconnector_destination_t *selectConnectionTarget(const udpconnector_tstate_t *ts)
 {
-    if (ts->destinations_count == 0)
+    if (ts->destinations_count == 1)
+        return ts->destinations;
+
+    uint64_t                          pick     = udpconnectorDraw(ts->destinations_weight_total);
+    const udpconnector_destination_t *selector = ts->destinations;
+    while (pick >= selector->weight)
     {
-        return 0;
+        pick -= selector->weight;
+        ++selector;
     }
-
-    assert(ts->destinations_weight_total > 0);
-
-    uint64_t pick       = fastRand64() % ts->destinations_weight_total;
-    uint64_t cumulative = 0;
-
-    for (uint32_t i = 0; i < ts->destinations_count; ++i)
-    {
-        cumulative += ts->destinations[i].weight;
-        if (pick < cumulative)
-        {
-            return i;
-        }
-    }
-
-    return ts->destinations_count - 1;
+    return selector;
 }
 
-void udpconnectorSetupDestinationAddress(const dynamic_value_t   *dest_addr_selected,
-                                         const address_context_t *constant_dest_addr, address_context_t *dest_ctx,
-                                         const address_context_t *original_dest_ctx, const address_context_t *src_ctx)
+static address_context_t prepareEndpoint(const udpconnector_destination_t *selector, const address_context_t *source,
+                                         const address_context_t *destination)
 {
-    switch (dest_addr_selected->status)
+    const address_context_t *address = &selector->constant_dest_addr;
+    if (selector->dest_addr_selected.status == kDvsFromSource)
+        address = source;
+    else if (selector->dest_addr_selected.status == kDvsFromDest)
+        address = destination;
+
+    address_context_t endpoint = addresscontextSnapshot(address);
+    switch (selector->dest_port_selected.status)
     {
     case kDvsFromSource:
-        addresscontextCopy(dest_ctx, src_ctx);
-        break;
-    case kDvsConstant:
-        addresscontextCopy(dest_ctx, constant_dest_addr);
+        endpoint.port = source->port;
         break;
     case kDvsFromDest:
-        addresscontextCopy(dest_ctx, original_dest_ctx);
-        break;
-    default:
-        break;
-    }
-}
-
-void udpconnectorSetupDestinationPort(const dynamic_value_t   *dest_port_selected,
-                                      const address_context_t *constant_dest_addr, uint16_t random_dest_port_x,
-                                      uint16_t random_dest_port_y, address_context_t *dest_ctx,
-                                      const address_context_t *original_dest_ctx, const address_context_t *src_ctx)
-{
-    switch (dest_port_selected->status)
-    {
-    case kDvsFromSource:
-        addresscontextSetPort(dest_ctx, src_ctx->port);
-        break;
-    case kDvsConstant:
-        addresscontextSetPort(dest_ctx, constant_dest_addr->port);
+        endpoint.port = destination->port;
         break;
     case kDvsRandom:
-        addresscontextSetPort(dest_ctx,
-                              (fastRand() % (random_dest_port_y - random_dest_port_x + 1)) + random_dest_port_x);
-        break;
-    case kDvsFromDest:
-        addresscontextSetPort(dest_ctx, original_dest_ctx->port);
+        endpoint.port = (uint16_t) fastRandRange32(selector->random_dest_port_x, selector->random_dest_port_y);
         break;
     default:
+        assert(selector->dest_port_selected.status == kDvsConstant);
+        endpoint.port = selector->constant_dest_addr.port;
         break;
     }
+    return endpoint;
 }
 
-const dns_resolved_addr_t *udpconnectorSelectResolvedAddress(const dns_resolved_addr_t *addrs, size_t naddrs,
-                                                             int strategy)
+bool udpconnectorPrepareTargets(tunnel_t *connector, line_t *line, udpconnector_domain_resolver_lstate_t *prepared)
 {
-    return dnsstrategySelectResolvedAddress(addrs, naddrs, (enum domain_strategy) strategy);
-}
-
-bool udpconnectorApplyResolvedAddress(address_context_t *dest_ctx, const dns_resolved_addr_t *resolved)
-{
-    return dnsstrategyApplyResolvedAddress(dest_ctx, resolved);
-}
-
-static void udpconnectorSeedPacketDestinationCache(udpconnector_tstate_t *ts, udpconnector_lstate_t *ls,
-                                                   const address_context_t *dest_ctx)
-{
-    if (ts->balance_mode != kUdpConnectorBalanceModePacket)
-    {
-        return;
-    }
-
-    assert(ls->packet_destinations != NULL);
-    assert(ls->packet_initial_destination_index < ls->packet_destinations_count);
-    udpconnector_packet_destination_t *cache = &ls->packet_destinations[ls->packet_initial_destination_index];
-    assert(! cache->has_context);
-    cache->dest_ctx    = addresscontextSnapshot(dest_ctx);
-    cache->has_context = true;
-}
-
-static bool udpconnectorSelectInitialDestination(tunnel_t *connector, line_t *l,
-                                                 udpconnector_domain_resolver_lstate_t *ls)
-{
-    udpconnector_tstate_t                 *ts                         = tunnelGetState(connector);
-    address_context_t                     *dest_ctx                   = lineGetDestinationAddressContext(l);
-    address_context_t                     *src_ctx                    = lineGetSourceAddressContext(l);
-    const dynamic_value_t                 *dest_addr_selected         = &ts->dest_addr_selected;
-    const dynamic_value_t                 *dest_port_selected         = &ts->dest_port_selected;
-    const address_context_t               *constant_dest_addr         = &ts->constant_dest_addr;
-    uint16_t                               random_dest_port_x         = ts->random_dest_port_x;
-    uint16_t                               random_dest_port_y         = ts->random_dest_port_y;
-    uint32_t                               selected_destination_index = udpconnectorSelectWeightedDestinationIndex(ts);
-    const udpconnector_destination_t      *selected_destination =
-        ts->destinations_count > 0 ? &ts->destinations[selected_destination_index] : NULL;
-
-    ls->route_destination_pinned = addresscontextDestinationIsPinned(dest_ctx);
-    if (ls->route_destination_pinned && (! addresscontextIsValid(dest_ctx) || ! addresscontextHasPort(dest_ctx)))
+    const udpconnector_tstate_t *ts          = tunnelGetState(connector);
+    const address_context_t     *source      = lineGetSourceAddressContext(line);
+    address_context_t           *destination = lineGetDestinationAddressContext(line);
+    const bool                   pinned      = addresscontextDestinationIsPinned(destination);
+    if (pinned && (! addresscontextIsValid(destination) || ! addresscontextHasPort(destination)))
     {
         LOGE("UdpConnector: pinned destination requires a valid address and port");
         return false;
     }
-    if (addresscontextSelectTransport(dest_ctx, kAddressContextTransportUdp) == 0)
+    if (! addresscontextSelectTransport(destination, kAddressContextTransportUdp))
     {
-        tunnelLogTransportRefusal(connector, dest_ctx, kAddressContextTransportUdp);
+        tunnelLogTransportRefusal(connector, destination, kAddressContextTransportUdp);
         return false;
     }
 
-    if (ls->route_destination_pinned)
+    const bool     packet = ! pinned && ts->balance_mode == kUdpConnectorBalanceModePacket;
+    const uint32_t count  = packet ? ts->destinations_count : 1;
+    size_t         size;
+    if (! memoryTryComputeArraySize(count, sizeof(*prepared->endpoints), &size))
     {
-        addresscontextSetDestinationPinned(dest_ctx, false);
-        return true;
-    }
-
-    if (ts->balance_mode == kUdpConnectorBalanceModePacket)
-    {
-        ls->packet_base_dest_ctx             = addresscontextSnapshot(dest_ctx);
-        ls->packet_initial_destination_index = selected_destination_index;
-    }
-
-    if (selected_destination != NULL)
-    {
-        dest_addr_selected = &selected_destination->dest_addr_selected;
-        dest_port_selected = &selected_destination->dest_port_selected;
-        constant_dest_addr = &selected_destination->constant_dest_addr;
-        random_dest_port_x = selected_destination->random_dest_port_x;
-        random_dest_port_y = selected_destination->random_dest_port_y;
-    }
-
-    address_context_t original_dest_ctx = {0};
-    addresscontextCopy(&original_dest_ctx, dest_ctx);
-
-    udpconnectorSetupDestinationAddress(dest_addr_selected, constant_dest_addr, dest_ctx, &original_dest_ctx, src_ctx);
-    udpconnectorSetupDestinationPort(dest_port_selected,
-                                     constant_dest_addr,
-                                     random_dest_port_x,
-                                     random_dest_port_y,
-                                     dest_ctx,
-                                     &original_dest_ctx,
-                                     src_ctx);
-    addresscontextSetOnlyProtocol(dest_ctx, IP_PROTO_UDP);
-    addresscontextReset(&original_dest_ctx);
-
-    if (! addresscontextHasPort(dest_ctx))
-    {
-        LOGE("UdpConnector: destination port is not initialized");
+        LOGE("UdpConnector: prepared endpoint array size is not representable");
         return false;
     }
 
+    *prepared = (udpconnector_domain_resolver_lstate_t) {
+        .count     = count,
+        .endpoints = memoryAllocate(size),
+    };
+    if (! pinned)
+        prepared->selectors = packet ? ts->destinations : selectConnectionTarget(ts);
+
+    // Every selector sees the same logical flow. Only the transport and
+    // consumed pin are published back to the line, never a physical peer.
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        address_context_t *endpoint = &prepared->endpoints[i];
+        *endpoint                   = pinned ? addresscontextSnapshot(destination)
+                                             : prepareEndpoint(&prepared->selectors[i], source, destination);
+        addresscontextSetOnlyProtocol(endpoint, IP_PROTO_UDP);
+        addresscontextSetDestinationPinned(endpoint, false);
+        addresscontextSetDomainStrategy(endpoint, ts->dns_policy.strategy);
+    }
+    addresscontextSetOnlyProtocol(destination, IP_PROTO_UDP);
+    addresscontextSetDestinationPinned(destination, false);
     return true;
+}
+
+void udpconnectorReleaseTargets(udpconnector_domain_resolver_lstate_t *prepared)
+{
+    for (uint32_t i = 0; i < prepared->count; ++i)
+        addresscontextReset(&prepared->endpoints[i]);
+    memoryFree(prepared->endpoints);
 }
 
 bool udpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate)
 {
-    udpconnector_domain_resolver_lstate_t *ls = user_lstate;
-    if (! udpconnectorSelectInitialDestination(connector, l, ls))
+    udpconnector_domain_resolver_lstate_t *prepared = user_lstate;
+    if (! udpconnectorPrepareTargets(connector, l, prepared))
         return false;
 
-    /* A Router or a queued datagram can restore a different route before
-     * lookup submission, the DNS answer or the next Init. Own this choice
-     * independently of later per-packet destination selection. */
-    const udpconnector_tstate_t *ts   = tunnelGetState(connector);
-    address_context_t           *dest = lineGetDestinationAddressContext(l);
-    addresscontextSetDomainStrategy(dest, (enum domain_strategy) ts->domain_strategy);
-    ls->initial_datagram_destination = addresscontextSnapshot(dest);
-    const bool capture_routes        = ts->mutable_packet_routes && ! ls->route_destination_pinned;
-    if (capture_routes || ! addresscontextCanConvertToSockAddr(dest))
-        domainresolverPrepareDatagrams(resolver, l, &ls->initial_datagram_destination, capture_routes);
+    domainresolverPrepareEndpoints(resolver, l, prepared->endpoints, prepared->count);
     return true;
 }
 
@@ -193,10 +121,50 @@ void udpconnectorDomainResolverUserStateDestroy(tunnel_t *resolver, tunnel_t *co
     discard resolver;
     discard connector;
     discard l;
+    udpconnectorReleaseTargets(user_lstate);
+}
 
-    udpconnector_domain_resolver_lstate_t *ls = user_lstate;
-    addresscontextReset(&ls->initial_datagram_destination);
-    addresscontextReset(&ls->packet_base_dest_ctx);
+static bool openTargets(udpconnector_lstate_t *ls, const udpconnector_domain_resolver_lstate_t *prepared)
+{
+    size_t size;
+    if (! memoryTryComputeArraySize(prepared->count, sizeof(*ls->targets), &size))
+    {
+        LOGE("UdpConnector: target array size is not representable");
+        return false;
+    }
+    ls->targets = memoryAllocate(size);
+
+    // A failed family is excluded for this line, even with multiple
+    // candidates. Preserve the order and weights of all surviving entries.
+    bool tried_v4 = false;
+    bool tried_v6 = false;
+    for (uint32_t i = 0; i < prepared->count; ++i)
+    {
+        const address_context_t *endpoint = &prepared->endpoints[i];
+        if (! domainresolverEndpointUsable(endpoint))
+            continue;
+
+        const int family = addresscontextGetSockAddrFamily(endpoint);
+        if (family == AF_INET && ! tried_v4)
+        {
+            tried_v4 = true;
+            ls->v4   = udpconnectorOpenSocket(ls, AF_INET);
+        }
+        else if (family == AF_INET6 && ! tried_v6)
+        {
+            tried_v6 = true;
+            ls->v6   = udpconnectorOpenSocket(ls, AF_INET6);
+        }
+        if (udpconnectorSocket(ls, family) == NULL)
+            continue;
+
+        ls->total_weight += prepared->selectors ? prepared->selectors[i].weight : 1;
+        ls->targets[ls->target_count++] = (udpconnector_target_t) {
+            .addr              = addresscontextToSockAddr(endpoint),
+            .cumulative_weight = ls->total_weight,
+        };
+    }
+    return ls->target_count != 0;
 }
 
 void udpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
@@ -207,74 +175,20 @@ void udpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
         abortProgramNow(1);
     }
 
-    udpconnector_tstate_t                 *ts = tunnelGetState(t);
-    udpconnector_lstate_t                 *ls = lineGetState(l, t);
-    udpconnector_domain_resolver_lstate_t *resolver_ls =
-        domainresolverTunnelGetUserLineState(ts->domain_resolver_tunnel, l);
-
-    if (UNLIKELY(! udpconnectorLinestateInitialize(ls, t, l)))
-    {
-        LOGE("UdpConnector: failed to initialize per-line packet destination state");
-        goto fail;
-    }
-    if (UNLIKELY(resolver_ls == NULL))
+    const udpconnector_tstate_t                 *ts = tunnelGetState(t);
+    const udpconnector_domain_resolver_lstate_t *prepared =
+        domainresolverTunnelGetUserLineState(ts->domain_resolver.instance, l);
+    if (UNLIKELY(prepared == NULL || prepared->count == 0))
     {
         LOGF("UdpConnector: internal DomainResolver prepare state is missing");
         abortProgramNow(1);
     }
 
-    const address_context_t *dest_ctx = &resolver_ls->initial_datagram_destination;
-    ls->route_destination_pinned      = resolver_ls->route_destination_pinned;
-
-    if (! ls->route_destination_pinned && ts->balance_mode == kUdpConnectorBalanceModePacket)
+    udpconnector_lstate_t *ls = lineGetState(l, t);
+    if (! udpconnectorLinestateInitialize(ls, t, l) || ! openTargets(ls, prepared))
     {
-        addresscontextCopy(&ls->packet_base_dest_ctx, &resolver_ls->packet_base_dest_ctx);
-        ls->packet_initial_destination_index = resolver_ls->packet_initial_destination_index;
+        tunnelCloseFrom(t, l);
+        return;
     }
-
-    if (! addresscontextCanConvertToSockAddr(dest_ctx) || ! addresscontextHasPort(dest_ctx))
-    {
-        LOGE("UdpConnector: destination address or port is not initialized");
-        goto fail;
-    }
-
-    sockaddr_u addr = addresscontextToSockAddr(dest_ctx);
-    ls->peer_addr   = addr;
-
-    udpconnector_worker_pool_t *worker_pool = udpconnectorGetLineWorkerPool(ts, l);
-    if (UNLIKELY(worker_pool->quiescing))
-    {
-        goto fail;
-    }
-
-    local_idle_table_t *table = udpconnectorTryEnsureWorkerIdleTable(worker_pool);
-    if (UNLIKELY(table == NULL))
-        goto fail;
-
-    ls->line_idle_id = ++worker_pool->next_line_idle_id;
-    ls->idle_handle  = localidletableCreateItem(
-        table, (hash_t) ls->line_idle_id, ls, udpconnectorOnIdleConnectionExpire, kUdpInitExpireTime);
-    if (UNLIKELY(ls->idle_handle == NULL))
-    {
-        LOGE("UdpConnector: failed to register idle item for line");
-        goto fail;
-    }
-
-    udpconnector_binding_t *binding = udpconnectorAcquireBinding(t, l, ls, &addr);
-
-    if (UNLIKELY(binding == NULL))
-    {
-        LOGE("UdpConnector: failed to acquire UDP socket binding");
-        goto fail;
-    }
-
-    udpconnectorSeedPacketDestinationCache(ts, ls, dest_ctx);
-
-    /* The embedded resolver holds application input until this Init returns. */
-    ls->established = true;
     tunnelPrevDownstreamEst(t, l);
-    return;
-
-fail:
-    tunnelCloseFrom(t, l);
 }

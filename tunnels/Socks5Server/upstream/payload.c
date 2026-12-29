@@ -1,38 +1,31 @@
 #include "internal.h"
 
-#include "loggers/network_logger.h"
-
-void socks5serverTunnelUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t socks5serverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     socks5serverRequireCurrentLineWorker(l, "upstream Payload");
     socks5server_lstate_t *ls = lineGetState(l, t);
-
     assert(ls->kind != kSocks5ServerLineKindUdpRemote);
     switch (ls->kind)
     {
     case kSocks5ServerLineKindControlTcp:
-        if (sbufGetLength(buf) == 0 || ls->phase == kSocks5ServerPhaseClosing ||
-            ls->phase == kSocks5ServerPhaseUdpControl || ls->phase == kSocks5ServerPhaseConnectStarting)
+        if (ls->phase == kSocks5ServerPhaseClosing || ls->phase == kSocks5ServerPhaseUdpControl ||
+            ls->phase == kSocks5ServerPhaseConnectStarting)
         {
-            lineReuseBuffer(l, buf);
-            return;
+            while (inputHasItem(input))
+                inputDrop(input);
         }
-        buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-        bufferstreamPush(&ls->in_stream, buf);
-        discard socks5serverControlDrainInput(t, l, ls);
-        return;
-
+        else
+            socks5serverControlDrainInput(t, l, ls, input);
+        break;
     case kSocks5ServerLineKindUdpClient:
-        socks5serverHandleUdpClientPayload(t, l, ls, buf);
-        return;
-
+        socks5serverHandleUdpClientPayload(t, l, ls, inputTake(input));
+        break;
     case kSocks5ServerLineKindRejected:
-        lineReuseBuffer(l, buf);
-        return;
-
-    case kSocks5ServerLineKindNone:
+        inputDrop(input);
+        break;
     default:
-        tunnelNextUpstreamPayload(t, l, buf);
-        return;
+        inputForward(input);
+        break;
     }
+    return kInputReady;
 }

@@ -11,6 +11,7 @@
  */
 #include "MuxCommon/mux_settings.h"
 #include "mux_tls_close_backpressure_fixture.h"
+#include "net/tunnel_flow_advanced.h"
 
 static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_control)
 {
@@ -31,7 +32,7 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
     mxbRunContinuations();
     mxbRequire(fixture.wire_pauses == startup_releases + 1 && fixture.wire_resumes == startup_releases,
                "TLS wire Pause did not emit exactly one FlowPause");
-    mxbRequire(mxbMuxClientChildIsPaused(&fixture) && tunnelInputBlocked(fixture.tls, fixture.child, false),
+    mxbRequire(mxbMuxClientChildIsPaused(&fixture) && tunnelConsumerPaused(fixture.tls, fixture.child, false),
                "real TlsServer wire Pause did not synchronously pause the MuxClient child");
 
     mxbMuxClientFeedParent(&fixture, cause == kMxbTerminalPeerClose);
@@ -46,15 +47,20 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
     }
 
     mxbRequire(lineIsAlive(fixture.child), "MuxClient completed the child while the TLS wire was paused");
-    mxbRequire(mxbMuxClientChildQueuedBytes(&fixture) == kMxbPlaintextLength,
-               "MuxClient did not retain every paused child byte");
+    // Reactive Mux forwards one frame before TLS holds its input.
+    // Credit Mux sees the wire Pause before offering any plaintext.
+    const size_t entered = credit ? 0 : kMxbMuxDataLength;
+    const size_t queued  = kMxbPlaintextLength - entered;
+    mxbRequire(mxbMuxClientChildQueuedBytes(&fixture) == queued,
+               "MuxClient lost paused input or passed another frame to TLS");
     const size_t retained_charge = mxbMuxClientChildQueueCharge(&fixture);
-    mxbRequire(retained_charge > kMxbPlaintextLength,
-               "MuxClient retained payload without charging its backing allocations");
-    mxbRequire(fixture.tls_plaintext_calls == 0 && fixture.tls_plaintext_bytes == 0,
-               "MuxClient sent retained plaintext into TlsServer before wire Resume");
-    mxbRequire(mxbTlsServerShapedBytes(&fixture) == 0 && fixture.wire_payload_calls == 0,
-               "retained MuxClient bytes grew TlsServer shaped output before Resume");
+    mxbRequire(retained_charge > queued, "MuxClient retained payload without charging its backing allocations");
+    mxbRequire(fixture.tls_plaintext_calls == (unsigned) ! credit && fixture.tls_plaintext_bytes == entered &&
+                   (credit || tunnelInputHeld(fixture.tls, fixture.child, false)),
+               "TlsServer failed to hold the remaining frames during the wire Pause");
+    const size_t shaped = mxbTlsServerShapedBytes(&fixture);
+    mxbRequire((credit ? ! shaped : shaped > entered) && ! fixture.wire_payload_calls,
+               "TlsServer lost the first record batch or wrote through wire pressure");
     mxbRequire(fixture.child_owner_finish_calls == 0 && lineIsAlive(fixture.child),
                "MuxClient/TlsServer sent Finish before the empty-and-unpaused barrier");
 
@@ -82,7 +88,7 @@ static void runMuxClientTlsServerCase(mxb_terminal_cause_t cause, uint8_t flow_c
                    (credit ? fixture.tls_plaintext_bytes < kMxbPlaintextLength
                            : fixture.tls_plaintext_calls < fixture.expected_mux_data_frames),
                "nested TLS shaping Pause did not stop MuxClient during queued DATA");
-    mxbRequire(mxbTlsServerProducerPaused(&fixture) && tunnelInputBlocked(fixture.tls, fixture.child, false) &&
+    mxbRequire(mxbTlsServerProducerPaused(&fixture) && tunnelInputHeld(fixture.tls, fixture.child, false) &&
                    (credit ? mxbMuxClientChildIsPaused(&fixture) : ! lineTunnelIsAttached(fixture.child, fixture.mux)),
                "TlsServer shaping pressure did not stop the child");
     mxbRequire(mxbMuxClientChildQueuedBytes(&fixture) > 0, "MuxClient popped a second tranche after nested TLS Pause");

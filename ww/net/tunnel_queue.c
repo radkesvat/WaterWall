@@ -1,28 +1,23 @@
 #include "tunnel_dispatch_internal.h"
 
-line_slot_extra_t *ensureSlotExtra(line_t *line, tunnel_t *t)
+static_assert(kLineControlReserve / sizeof(tunnel_dispatch_entry_t) >= kMaxChainLen + kTunnelDispatchQuantum,
+              "WW control reserve must cover the longest chain plus one dispatch quantum");
+
+void resetDispatchSlot(line_dispatch_slot_t *slot)
 {
-    line_slot_extra_t **slot = slotExtraAddress(line, t);
-    if (*slot == NULL)
-    {
-        *slot           = memoryAllocateZero(sizeof(**slot));
-        (*slot)->target = t;
-    }
-    return *slot;
+    assert(! slot->input[0].delivered.first && ! slot->input[1].delivered.first && ! slot->input[0].pending &&
+           ! slot->input[1].pending && ! queueHasEntries(&slot->pending) && ! queueHasEntries(&slot->controls) &&
+           ! slot->candidate && ! slot->ready.next && ! queueHasEntries(&slot->drains) &&
+           ! queueHasEntries(&slot->wakes) && ! slot->progress.next && ! slot->transition && ! slot->action.next &&
+           ! inputHeld(&slot->input[0]) && ! inputHeld(&slot->input[1]));
+    // Empty list heads may still point at themselves. Clear the complete record before reuse.
+    memoryZero(slot, sizeof(*slot));
 }
 
-void releaseSlotExtra(line_t *line, tunnel_t *t)
+void resetIdlePacketSlot(line_t *line, line_dispatch_slot_t *slot)
 {
-    line_slot_extra_t **slot  = slotExtraAddress(line, t);
-    line_slot_extra_t  *extra = *slot;
-    if (extra == NULL)
-        return;
-    assert(! extra->input[0].pending && ! extra->input[1].pending && ! queueHasEntries(&extra->pending) &&
-           ! queueHasEntries(&extra->controls) && ! extra->candidate && ! extra->ready.next &&
-           ! queueHasEntries(&extra->drains) && ! queueHasEntries(&extra->decisions) && ! extra->transition &&
-           ! extra->action.next);
-    *slot = NULL;
-    memoryFree(extra);
+    if (line->is_packet_line && ! slot->progress.next && ! slot->input[0].pending && ! slot->input[1].pending)
+        resetDispatchSlot(slot);
 }
 
 bool lineTryRebindBudget(tunnel_t *self, line_t *line, bool upstream, buffer_budget_t *destination, size_t ceiling)
@@ -36,13 +31,13 @@ bool lineTryRebindBudget(tunnel_t *self, line_t *line, bool upstream, buffer_bud
     const bool restore = destination == NULL;
     if (restore)
         destination = &line->default_budget;
-    if (dir->queued.charge > ceiling)
+    if (dir->data.charge > ceiling)
         return false;
     if (destination != dir->budget)
     {
-        if (! bufferbudgetTryAcquire(destination, dir->queued))
+        if (! bufferbudgetTryAcquire(destination, dir->data))
             return false;
-        bufferbudgetRelease(dir->budget, dir->queued);
+        bufferbudgetRelease(dir->budget, dir->data);
         dir->budget = destination;
     }
     dir->ceiling = ceiling;
@@ -51,7 +46,8 @@ bool lineTryRebindBudget(tunnel_t *self, line_t *line, bool upstream, buffer_bud
         dir->observer = NULL;
     // A larger binding can release a producer without another dequeue.
     // Only schedule it here. The owner is still publishing the binding.
-    dispatchWakeDecisions(line);
+    dispatchUpdateProducerLimits(line, upstream);
+    dispatchWakeProgress(line);
     return true;
 }
 
@@ -65,9 +61,11 @@ void lineObserveBudget(tunnel_t *self, line_t *line, bool upstream, const tunnel
 
 void dispatchReleaseBindings(line_t *line)
 {
+    assert(! line->backlog_count && ! queueHasEntries(&line->events));
     for (unsigned up = 0; up < 2; ++up)
     {
         line_direction_t *dir = &line->directions[up];
+        assert(! dir->data.charge && ! dir->data.bytes && ! dir->drainable.charge && ! dir->drainable.bytes);
         assert(! dir->queued.charge && ! dir->queued.bytes && ! dir->payloads && ! dir->parked);
         const tunnel_budget_observer_t *observer = dir->observer;
         dir->budget                              = &line->default_budget;
@@ -78,6 +76,12 @@ void dispatchReleaseBindings(line_t *line)
             observer->release(observer->context);
     }
     bufferbudgetAssertEmpty(&line->default_budget);
+}
+
+buffer_budget_cost_t lineInputCost(const line_t *line, bool upstream)
+{
+    discard dispatchWorker(line);
+    return line->directions[upstream].data;
 }
 
 buffer_budget_cost_t lineQueuedCost(const line_t *line, bool upstream)
@@ -109,18 +113,15 @@ bool tunnelPayloadPending(const line_t *line, bool upstream)
     return lineQueuedPayloadCount(line, upstream) != 0;
 }
 
-bool tunnelReceiverPayloadPending(tunnel_t *self, line_t *line, bool upstream)
+size_t tunnelReceiverPayloadCount(tunnel_t *self, line_t *line, bool upstream)
 {
-    discard               dispatchWorker(line);
-    const tunnel_input_t *input = slotInput(line, self, upstream);
-    return input != NULL && input->payloads != 0;
+    discard dispatchWorker(line);
+    return slotInput(line, self, upstream)->payloads;
 }
 
-bool tunnelInputBlocked(tunnel_t *self, line_t *line, bool upstream)
+bool tunnelReceiverPayloadPending(tunnel_t *self, line_t *line, bool upstream)
 {
-    discard               dispatchWorker(line);
-    const tunnel_input_t *input = slotInput(line, self, upstream);
-    return input != NULL && input->blocked;
+    return tunnelReceiverPayloadCount(self, line, upstream) != 0;
 }
 
 size_t tunnelQueuedEventSize(void)
@@ -143,30 +144,73 @@ void dispatchNotify(line_t *line, bool upstream)
         observer->changed(observer->context);
 }
 
-static const char kGroupRefusal[] = "buffer limit of its owner reached";
-
-static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, bool snapshot, buffer_budget_cost_t *cost,
-                         const char **refusal)
+static bool acquireData(line_direction_t *dir, buffer_budget_cost_t cost, bool parked)
 {
-    const bool        upstream = event->upstream;
-    line_direction_t *dir      = &line->directions[upstream];
-    if (event->payload != NULL && ! bufferbudgetTryGetCost(event->payload, cost))
+    assert(dir->data.charge <= dir->ceiling);
+    if (cost.charge > dir->ceiling - dir->data.charge || ! bufferbudgetTryAcquire(dir->budget, cost))
         return false;
-    const size_t metadata = sizeof(*event) + (snapshot ? routingcontextSnapshotCharge(&line->routing_context) : 0);
-    if (cost->charge > SIZE_MAX - metadata)
-        return false;
-    cost->charge += metadata;
-    if (dir->queued.charge > dir->ceiling || cost->charge > dir->ceiling - dir->queued.charge ||
-        ! bufferbudgetTryAcquire(dir->budget, *cost))
-        return false;
-    const bool parked = dir->parked || (event->payload != NULL &&
-                                        (event->capacity_wait || inputHeld(slotInput(line, event->start, upstream))));
-    if (! observeCost(dir, dir->queued.charge + cost->charge, parked))
+    if (! observeCost(dir, dir->data.charge + cost.charge, parked))
     {
-        bufferbudgetRelease(dir->budget, *cost);
-        *refusal = kGroupRefusal;
+        bufferbudgetRelease(dir->budget, cost);
         return false;
     }
+    dir->data.charge += cost.charge;
+    dir->data.bytes += cost.bytes;
+    return true;
+}
+
+bool dispatchInputAcquire(line_t *line, bool up, buffer_budget_cost_t cost)
+{
+    line_direction_t *dir = &line->directions[up];
+    return acquireData(dir, cost, dir->parked != 0);
+}
+
+void dispatchInputRelease(line_t *line, bool up, buffer_budget_cost_t cost)
+{
+    line_direction_t *dir = &line->directions[up];
+    if (UNLIKELY(cost.charge > dir->data.charge || cost.bytes > dir->data.bytes))
+    {
+        LOGF("Input accounting underflow");
+        abortProgramNow(1);
+    }
+    bufferbudgetRelease(dir->budget, cost);
+    dir->data.charge -= cost.charge;
+    dir->data.bytes -= cost.bytes;
+    if (UNLIKELY(! observeCost(dir, dir->data.charge, dir->parked != 0)))
+    {
+        LOGF("A queue observer refused a release");
+        abortProgramNow(1);
+    }
+}
+
+/* Only at a stable queue boundary. A control owns exactly one record and
+ * counts against the shared reserve regardless of Payload bindings. */
+static size_t queuedControls(const line_t *line)
+{
+    assert(! line->is_packet_line && line->backlog_count >= line->directions[0].payloads &&
+           line->backlog_count - line->directions[0].payloads >= line->directions[1].payloads);
+    return line->backlog_count - line->directions[0].payloads - line->directions[1].payloads;
+}
+
+static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, buffer_budget_cost_t *cost)
+{
+    if (! event->payload)
+        return queuedControls(line) < kLineControlReserve / sizeof(*event);
+
+    const bool        upstream = event->upstream;
+    line_direction_t *dir      = &line->directions[upstream];
+    if (! bufferbudgetTryGetCost(event->payload, cost))
+        return false;
+    const size_t context = event->delivery.context_size;
+    if (context > SIZE_MAX - sizeof(*event) || cost->charge > SIZE_MAX - sizeof(*event) - context)
+        return false;
+    cost->charge += sizeof(*event) + context;
+    const bool parked = dir->parked || inputHeld(slotInput(line, event->start, upstream));
+    // A receiver can consume the last held item and refill this direction
+    // before its cursor closes. Observe the actual low point first.
+    dispatchUpdateProducerLimits(line, upstream);
+    if (! acquireData(dir, *cost, parked))
+        return false;
     dir->queued.charge += cost->charge;
     dir->queued.bytes += cost->bytes;
     return true;
@@ -175,16 +219,16 @@ static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, boo
 /* A transition waits for both directions. Once first in the mixed
  * queue it precedes every other choice here. Until then a later control
  * or reply can still release an older blocked input. */
-static tunnel_dispatch_entry_t *receiverCandidate(const line_slot_extra_t *extra)
+static tunnel_dispatch_entry_t *receiverCandidate(const line_dispatch_slot_t *slot)
 {
-    if (extra->transition && extra->pending.next == &extra->transition->slot)
-        return extra->transition;
+    if (slot->transition && slot->pending.next == &slot->transition->slot)
+        return slot->transition;
 
     tunnel_dispatch_entry_t *first =
-        queueHasEntries(&extra->controls) ? list_first_entry(&extra->controls, tunnel_dispatch_entry_t, channel) : NULL;
+        queueHasEntries(&slot->controls) ? list_first_entry(&slot->controls, tunnel_dispatch_entry_t, channel) : NULL;
     for (unsigned up = 0; up < 2; ++up)
     {
-        const tunnel_input_t *input = &extra->input[up];
+        const tunnel_input_t *input = &slot->input[up];
         if (! input->runnable)
             continue;
         tunnel_dispatch_entry_t *head = list_first_entry(&input->queued, tunnel_dispatch_entry_t, channel);
@@ -196,21 +240,21 @@ static tunnel_dispatch_entry_t *receiverCandidate(const line_slot_extra_t *extra
 
 /* Only a change of candidate can move this receiver. Restoring its
  * original sequence visits at most the other ready slots on the line. */
-static void refreshReceiver(line_t *line, line_slot_extra_t *extra)
+static void refreshReceiver(line_t *line, line_dispatch_slot_t *slot)
 {
-    tunnel_dispatch_entry_t *first = receiverCandidate(extra);
-    if (extra->candidate == first)
+    tunnel_dispatch_entry_t *first = receiverCandidate(slot);
+    if (slot->candidate == first)
         return;
 
     // Inputs and ordinary controls count every runnable record. A
     // transition is runnable exactly while it is the candidate.
-    if (extra->candidate && extra->candidate->transition)
+    if (slot->candidate && slot->candidate->transition)
         --line->runnable_event_count;
     if (first && first->transition)
         ++line->runnable_event_count;
 
-    dispatchUnlink(&extra->ready);
-    extra->candidate = first;
+    dispatchUnlink(&slot->ready);
+    slot->candidate = first;
     if (! first)
         return;
 
@@ -218,16 +262,16 @@ static void refreshReceiver(line_t *line, line_slot_extra_t *extra)
     struct list_node *node;
     list_for_each_prev(node, &line->ready_receivers)
     {
-        if (list_entry(node, line_slot_extra_t, ready)->candidate->sequence < first->sequence)
+        if (list_entry(node, line_dispatch_slot_t, ready)->candidate->sequence < first->sequence)
             break;
         before = node;
     }
-    list_add_tail(&extra->ready, before);
+    list_add_tail(&slot->ready, before);
 }
 
-static void refreshInput(line_t *line, line_slot_extra_t *extra, bool upstream)
+static void refreshInput(line_t *line, line_dispatch_slot_t *slot, bool upstream)
 {
-    tunnel_input_t   *input  = &extra->input[upstream];
+    tunnel_input_t   *input  = &slot->input[upstream];
     line_direction_t *dir    = &line->directions[upstream];
     const bool        held   = inputHeld(input);
     const size_t      parked = held ? input->payloads : 0;
@@ -237,11 +281,11 @@ static void refreshInput(line_t *line, line_slot_extra_t *extra, bool upstream)
     // A gate alone cannot delay Finish. A successor's Init can, even
     // when the final input has already moved to that successor.
     size_t runnable = 0;
-    if (! freshSlot(line, extra->target))
+    if (! freshSlot(line, slot->target))
     {
         if (input->payloads)
-            runnable = held || (upstream && extra->hold_uploads) ? 0 : input->payloads;
-        else if (input->finish && ! extra->init_held)
+            runnable = held || (upstream && slot->hold_uploads) ? 0 : input->payloads;
+        else if (input->finish && ! slot->init_held)
             runnable = 1;
     }
     line->runnable_event_count = line->runnable_event_count - input->runnable + runnable;
@@ -249,38 +293,48 @@ static void refreshInput(line_t *line, line_slot_extra_t *extra, bool upstream)
 
     // Both neighbors may leave with eligible input still at this slot.
     // If replay blocks again, neither parked Finish can drive cleanup.
-    if (extra->cancel_drain && ! extra->init_held && ! extra->cleaning && ! line->aborting && ! runnable &&
-        ! extra->input[! upstream].runnable)
-        dispatchScheduleAction(line, extra);
+    if (slot->cancel_drain && ! slot->init_held && ! slot->cleaning && ! line->aborting && ! runnable &&
+        ! slot->input[! upstream].runnable)
+        dispatchScheduleAction(line, slot);
 }
 
 void dispatchUpdateInput(line_t *line, tunnel_t *t, bool upstream)
 {
-    line_slot_extra_t *extra  = slotExtra(line, t);
-    line_direction_t  *dir    = &line->directions[upstream];
-    const bool         parked = dir->parked != 0;
-    refreshInput(line, extra, upstream);
-    refreshReceiver(line, extra);
-    if (parked != (dir->parked != 0) && ! observeCost(dir, dir->queued.charge, dir->parked != 0))
-        dispatchRefuseInput(line, t, upstream, 0, kGroupRefusal);
+    line_dispatch_slot_t *slot   = dispatchSlot(line, t);
+    line_direction_t     *dir    = &line->directions[upstream];
+    const bool            parked = dir->parked != 0;
+    refreshInput(line, slot, upstream);
+    refreshReceiver(line, slot);
+    if (parked != (dir->parked != 0) && ! observeCost(dir, dir->data.charge, dir->parked != 0))
+        dispatchRefuseInput(line, t, upstream, 0, kOwnerRefusal);
     dispatchSchedule(getCurrentWorker(), line);
     dispatchNotify(line, upstream);
-    dispatchWakeDecisions(line);
+    dispatchWakeProgress(line);
 }
 
-void dispatchSetBlocked(line_t *line, tunnel_t *t, bool upstream, bool block)
+/* Keep an empty gate visible to worker drain exactly once. */
+void dispatchSetInputGate(line_t *line, tunnel_t *t, bool upstream, uint8_t mask, bool block)
 {
-    line_slot_extra_t *extra = ensureSlotExtra(line, t);
-    tunnel_input_t    *input = &extra->input[upstream];
-    if (input->blocked == block)
+    line_dispatch_slot_t *slot     = bindDispatchSlot(line, t);
+    tunnel_input_t       *input    = &slot->input[upstream];
+    const uint8_t         previous = input->gates;
+    input->gates                   = block ? previous | mask : previous & ~mask;
+    if (previous == input->gates)
         return;
-    if (upstream && block && extra->init_held)
-        extra->hold_uploads = true;
-    input->blocked = block;
-    if (block)
+
+    if (! previous)
+    {
         ++line->blocked_inputs;
-    else
+        if (upstream && slot->init_held)
+            slot->hold_uploads = true;
+    }
+    else if (! input->gates)
+    {
+        assert(line->blocked_inputs);
         --line->blocked_inputs;
+    }
+    // A replay hold alone can allow completion on an empty input, so
+    // update a pending release even if another gate remains closed.
     dispatchUpdateInput(line, t, upstream);
 }
 
@@ -289,7 +343,7 @@ tunnel_dispatch_entry_t *dispatchFirstEvent(line_t *line)
     if (line->is_packet_line)
         return list_first_entry(&line->events, tunnel_dispatch_entry_t, order);
     assert(queueHasEntries(&line->ready_receivers));
-    return list_first_entry(&line->ready_receivers, line_slot_extra_t, ready)->candidate;
+    return list_first_entry(&line->ready_receivers, line_dispatch_slot_t, ready)->candidate;
 }
 
 static bool orderedInput(const tunnel_dispatch_entry_t *entry)
@@ -297,16 +351,16 @@ static bool orderedInput(const tunnel_dispatch_entry_t *entry)
     return entry->kind == kTunnelFlowPayload || entry->kind == kTunnelFlowFinish;
 }
 
-static void linkReceiverEvent(line_slot_extra_t *extra, tunnel_dispatch_entry_t *entry)
+static void linkReceiverEvent(line_dispatch_slot_t *slot, tunnel_dispatch_entry_t *entry)
 {
     line_t         *line  = entry->line;
     const bool      up    = entry->upstream;
-    tunnel_input_t *input = &extra->input[up];
-    list_add_tail(&entry->slot, queueHead(&extra->pending));
+    tunnel_input_t *input = &slot->input[up];
+    list_add_tail(&entry->slot, queueHead(&slot->pending));
     if (entry->transition)
     {
-        assert(! extra->transition);
-        extra->transition = entry;
+        assert(! slot->transition);
+        slot->transition = entry;
     }
     else if (orderedInput(entry))
     {
@@ -315,38 +369,34 @@ static void linkReceiverEvent(line_slot_extra_t *extra, tunnel_dispatch_entry_t 
         {
             ++line->directions[up].payloads;
             ++input->payloads;
-            if (entry->capacity_wait)
-                input->capacity = true;
         }
         else
         {
             assert(! input->finish);
             input->finish = true;
         }
-        refreshInput(line, extra, up);
+        refreshInput(line, slot, up);
     }
     else
     {
-        list_add_tail(&entry->channel, queueHead(&extra->controls));
+        list_add_tail(&entry->channel, queueHead(&slot->controls));
         ++line->runnable_event_count;
         if (entry->kind == kTunnelFlowInit)
             line->pending_init = entry->start;
-        else if (dispatchIsPressure(entry->kind))
-            ++input->pressure;
     }
-    refreshReceiver(line, extra);
+    refreshReceiver(line, slot);
 }
 
-static void unlinkReceiverEvent(line_slot_extra_t *extra, tunnel_dispatch_entry_t *entry)
+static void unlinkReceiverEvent(line_dispatch_slot_t *slot, tunnel_dispatch_entry_t *entry)
 {
     line_t         *line  = entry->line;
     const bool      up    = entry->upstream;
-    tunnel_input_t *input = &extra->input[up];
+    tunnel_input_t *input = &slot->input[up];
     list_del(&entry->slot);
     if (entry->transition)
     {
-        assert(extra->transition == entry);
-        extra->transition = NULL;
+        assert(slot->transition == entry);
+        slot->transition = NULL;
     }
     else if (orderedInput(entry))
     {
@@ -355,12 +405,10 @@ static void unlinkReceiverEvent(line_slot_extra_t *extra, tunnel_dispatch_entry_
         {
             --line->directions[up].payloads;
             --input->payloads;
-            if (entry->capacity_wait)
-                input->capacity = false;
         }
         else
             input->finish = false;
-        refreshInput(line, extra, up);
+        refreshInput(line, slot, up);
     }
     else
     {
@@ -368,29 +416,29 @@ static void unlinkReceiverEvent(line_slot_extra_t *extra, tunnel_dispatch_entry_
         --line->runnable_event_count;
         if (entry->kind == kTunnelFlowInit)
             line->pending_init = NULL;
-        else if (dispatchIsPressure(entry->kind))
-            --input->pressure;
     }
-    refreshReceiver(line, extra);
+    refreshReceiver(line, slot);
 }
 
-tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event, bool snapshot)
+tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event)
 {
     line_t              *line = event->line;
-    buffer_budget_cost_t cost    = {0};
-    const char          *refusal = "waiting input limit reached";
-    if (! line->is_packet_line && ! reserveEvent(line, event, snapshot, &cost, &refusal))
+    buffer_budget_cost_t cost = {0};
+    if (! line->is_packet_line && ! reserveEvent(line, event, &cost))
     {
-        dispatchRefuseInput(line, event->start, event->upstream, cost.charge, refusal);
+        dispatchRefuseInput(
+            line, event->start, event->upstream, cost.charge, event->payload ? NULL : "too many waiting events");
         return NULL;
     }
 
-    tunnel_dispatch_entry_t *entry = memoryAllocate(sizeof(*entry) + (snapshot ? sizeof(routing_context_t) : 0));
+    tunnel_dispatch_entry_t *entry = memoryAllocate(sizeof(*entry));
     *entry                         = *event;
     entry->cost                    = cost;
-    entry->has_route               = snapshot;
-    if (snapshot)
-        *entry->route = routingcontextSnapshot(&line->routing_context);
+    if (entry->delivery.context_size)
+    {
+        entry->delivery.context = memoryAllocate(entry->delivery.context_size);
+        memoryCopy(entry->delivery.context, event->delivery.context, entry->delivery.context_size);
+    }
     if (line->backlog_count++ == 0)
     {
         lineRef(line);
@@ -399,50 +447,55 @@ tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event, b
     entry->sequence = ++line->next_sequence;
     list_add_tail(&entry->order, queueHead(&line->events));
 
-    const bool         up    = entry->upstream;
-    line_slot_extra_t *extra = ensureSlotExtra(line, entry->start);
-    ++extra->input[up].pending;
+    const bool            up   = entry->upstream;
+    line_dispatch_slot_t *slot = bindDispatchSlot(line, entry->start);
+    ++slot->input[up].pending;
     if (line->is_packet_line)
         ++line->runnable_event_count;
     else
-        linkReceiverEvent(extra, entry);
+        linkReceiverEvent(slot, entry);
     dispatchSchedule(getCurrentWorker(), line);
-    dispatchNotify(line, dispatchIsPressure(entry->kind) ? ! up : up);
+    // A producer can reach high water while parked on pressure alone.
+    if (! line->is_packet_line && entry->payload)
+        dispatchUpdateProducerLimits(line, up);
+    dispatchNotify(line, up);
     return entry;
 }
 
-/* Called with a logical hold. An unlinked entry still owns its buffer,
- * route and grant through callback return or cancellation, but forwarding
- * can immediately use the released allowance, including on a new binding. */
-void dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry)
+/* A delivered buffer moves into the view. A canceled buffer is released
+ * here. In both paths the grant copy stays charged until settlement. */
+void dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry, bool transfer)
 {
-    line_t            *line  = entry->line;
-    const bool         up    = entry->upstream;
-    tunnel_t          *t     = entry->start;
-    line_slot_extra_t *extra = slotExtra(line, t);
-    tunnel_input_t    *input = &extra->input[up];
+    line_t               *line  = entry->line;
+    const bool            up    = entry->upstream;
+    line_dispatch_slot_t *slot  = dispatchSlot(line, entry->start);
+    tunnel_input_t       *input = &slot->input[up];
     assert(input->pending && line->backlog_count && lineIsAlive(line));
     --input->pending;
     list_del(&entry->order);
     if (line->is_packet_line)
     {
         --line->runnable_event_count;
-        if (! extra->input[0].pending && ! extra->input[1].pending)
-            releaseSlotExtra(line, t);
+        resetIdlePacketSlot(line, slot);
     }
     else
     {
-        line_direction_t *dir = &line->directions[up];
-        unlinkReceiverEvent(extra, entry);
-        bufferbudgetRelease(dir->budget, entry->cost);
-        dir->queued.charge -= entry->cost.charge;
-        dir->queued.bytes -= entry->cost.bytes;
-        if (UNLIKELY(! observeCost(dir, dir->queued.charge, dir->parked != 0)))
+        unlinkReceiverEvent(slot, entry);
+        if (entry->payload)
         {
-            LOGF("A queue observer refused a release");
-            abortProgramNow(1);
+            line_direction_t *dir = &line->directions[up];
+            dir->queued.charge -= entry->cost.charge;
+            dir->queued.bytes -= entry->cost.bytes;
+            buffer_budget_cost_t release = transfer ? (buffer_budget_cost_t) {.charge = sizeof(*entry)} : entry->cost;
+            if (! transfer)
+                release.charge -= entry->delivery.context_size;
+            dispatchInputRelease(line, up, release);
         }
     }
     entry->release_line = --line->backlog_count == 0;
     dispatchSchedule(getCurrentWorker(), line);
+    // During transfer the buffer has left the queue but has yet to enter
+    // the receiving frame. Sample after consumption or rejection instead.
+    if (! line->is_packet_line && entry->payload && ! transfer)
+        dispatchUpdateProducerLimits(line, up);
 }

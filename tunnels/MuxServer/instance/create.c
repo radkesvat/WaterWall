@@ -51,17 +51,16 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->onRetryDownstream  = muxReactiveDrain;
+    t->required_input_upstream = kMuxMaxDataFrameLength;
+    t->onProtocolProgress = muxProtocolProgress;
     t->onLineCleanup = muxserverCleanup;
     t->fnInitU    = &muxserverTunnelUpstreamInit;
     t->fnFinishU  = &muxserverTunnelUpstreamFinish;
-    t->fnPayloadU = &muxserverTunnelUpstreamPayload;
-    t->fnPauseU   = &muxserverTunnelUpstreamPause;
-    t->fnResumeU  = &muxserverTunnelUpstreamResume;
+    t->fnPayloadU    = &muxserverTunnelUpstreamPayload;
     t->fnEstD     = &muxserverTunnelDownstreamEst;
     t->fnFinishD  = &muxserverTunnelDownstreamFinish;
-    t->fnPayloadD = &muxserverTunnelDownstreamPayload;
-    t->fnPauseD   = &muxserverTunnelDownstreamPause;
-    t->fnResumeD  = &muxserverTunnelDownstreamResume;
+    t->fnPayloadD    = &muxserverTunnelDownstreamPayload;
 
     t->onWorkerQuiesce = &muxserverTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &muxserverTunnelOnWorkerStop;
@@ -167,8 +166,6 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (ts->flow_control == kMuxReactive)
-        t->payloadAdmissionD = &muxReactiveAdmission;
     getBoolFromJsonObjectOrDefault(&ts->log_main_line_stats, settings, "log-main-line-stats", false);
     if (ts->flow_control == kMuxCredit)
     {
@@ -222,5 +219,6 @@ tunnel_t *muxserverTunnelCreate(node_t *node)
          boolToYesNo(ts->keepalive),
          boolToYesNo(ts->log_main_line_stats),
          (unsigned long long) ts->memory_budget.limit);
+    t->separate_input_lines = true;
     return t;
 }

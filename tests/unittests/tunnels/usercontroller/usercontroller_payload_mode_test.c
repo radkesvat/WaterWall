@@ -117,7 +117,7 @@ static bool prepare(tunnel_t *controller)
 {
     ww_startup_context_t scope = {0};
     wwStartupContextBegin(&scope);
-    usercontrollerTunnelOnPrepair(controller);
+    usercontrollerTunnelOnPrepare(controller);
     return wwStartupSucceeded(wwStartupContextEnd(&scope));
 }
 
@@ -205,7 +205,7 @@ static void testSavedMode(bool reverse, mode_source_t source, usercontroller_pay
         {
             sbuf_t *oversized = bufferpoolGetBestFit(lineGetBufferPool(line), bytes, 0);
             sbufSetLength(oversized, bytes);
-            usercontrollerBandwidthSubmit(controller, line, oversized, ! reverse);
+            usercontrollerSubmitRecord(controller, line, oversized, ! reverse);
             require(lineIsAlive(line), "oversized datagram closed the borrowed line");
             if (bytes == 65536)
                 require(strstr(oversize_diagnostics, "dropping datagrams: payload policy limit exceeded") &&
@@ -322,6 +322,7 @@ int main(void)
                               (mode_source_t) source,
                               datagram ? kUserControllerPayloadDatagram : kUserControllerPayloadStream,
                               false);
+        testSavedMode(reverse, kFixedMode, kUserControllerPayloadStream, true);
         testSavedMode(reverse, kFixedMode, kUserControllerPayloadDatagram, true);
         for (unsigned protocols = 0; protocols < 16; ++protocols)
             if (protocols != 1 && protocols != 2 && protocols != 3)

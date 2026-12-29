@@ -16,6 +16,7 @@
 #include "fixtures/dispatch_timers.h"
 
 #include "wevent.h"
+#include "wloop_internal.h"
 
 /*
  * Shared scaffolding for the Category-B orderly-shutdown failure-injection
@@ -244,7 +245,9 @@ static void tosWorkerEnvSetup(tos_worker_env_t *env, wid_t count, uint32_t large
             threadsafegenericpoolCreateWithDefaultAllocatorAndCapacity(env->wios_master, sizeof(wio_t), 8);
         twfRequire(env->wios_pools[wi] != NULL, "failed to create a test wios pool");
 
-        env->loops[wi] = wloopCreate(WLOOP_FLAG_AUTO_FREE, env->pools[wi], wi);
+        // A test can move a simulated worker to its own thread, including
+        // for cleanup of deferred callbacks. Preserve worker ownership.
+        env->loops[wi] = wloopCreateWorker(WLOOP_FLAG_AUTO_FREE, env->pools[wi], wi);
         twfRequire(env->loops[wi] != NULL, "failed to create a test event loop");
 
         // wloopRun() is what normally publishes this, and wloopProcessEvents()

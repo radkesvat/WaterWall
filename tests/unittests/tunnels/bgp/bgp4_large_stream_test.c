@@ -10,6 +10,7 @@
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
+#include "tunnel_flow_advanced.h"
 
 static unsigned interruption;
 static uint32_t pool_size = SPLICE_PAYLOAD_LIMIT;
@@ -22,8 +23,9 @@ static uint8_t  pattern(uint32_t i)
     return (uint8_t) (i * 31 + 7);
 }
 
-static void captureWire(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t captureWire(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     if (wire == NULL)
         wire = buf;
@@ -33,9 +35,11 @@ static void captureWire(tunnel_t *t, line_t *l, sbuf_t *buf)
         sbufMoveTo(wire, buf, sbufGetLength(buf));
         lineReuseBuffer(l, buf);
     }
+    return kInputReady;
 }
-static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receive(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t        *buf = inputTake(input);
     const uint8_t *p = sbufGetRawPtr(buf);
     for (uint32_t i = 0; i < sbufGetLength(buf); ++i)
         twfRequire(p[i] == pattern(received + i), "roundtrip changed stream bytes");
@@ -45,15 +49,13 @@ static void receive(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (interruption == 1)
     {
         tunnelCloseFrom(t, l);
-        return;
+        return kInputReady;
     }
     if (pause_on_delivery)
     {
-        if (t->prev != NULL)
-            tunnelPrevDownstreamPause(t, l);
-        else
-            tunnelNextUpstreamPause(t, l);
+        tunnelHoldPressure(t, l, t->prev != NULL);
     }
+    return kInputReady;
 }
 
 static void runCase(bool reverse, uint32_t length, uint32_t fragment)
@@ -235,7 +237,7 @@ typedef struct bgp_fixture_s
     line_t          *line;
     twf_trace_t      trace;
     bool             client, encode;
-    unsigned         action, admission_mode, deliveries, ordinary_deliveries, pauses, resumes, finishes;
+    unsigned         action, admission_mode, deliveries, ordinary_deliveries, retries, finishes;
     size_t           length, reads_at_delivery;
     uint8_t         *bytes;
     const uint8_t   *reentry_bytes;
@@ -278,33 +280,31 @@ static void fixtureOwnerFinish(tunnel_t *t, line_t *l)
     twfRequire(lineIsAlive(l), "BGP owner received Finish on a dead line");
     ++active->finishes;
 }
-static void fixtureProducerPause(tunnel_t *t, line_t *l)
+static bool producerPaused(bgp_fixture_t *f)
 {
-    discard t;
-    discard l;
-    twfRequire(t == (active->encode == active->client ? active->prev : active->next), "Pause direction reversed");
-    ++active->pauses;
-    if (active->action == 7)
+    const bool up = f->encode == f->client;
+    return tunnelConsumerPaused(up ? f->prev : f->next, f->line, up);
+}
+
+static void fixtureProducerRetry(tunnel_t *t, line_t *l)
+{
+    const bool up = active->encode == active->client;
+    twfRequire(t == (up ? active->prev : active->next) && tunnelProduce(t, l, up) == kTunnelFlowProceed,
+               "retry woke the wrong producer");
+    ++active->retries;
+    if (active->action == 8)
     {
         active->action = 0;
-        tunnelCloseFrom(t, l);
-    }
-}
-static void fixtureProducerResume(tunnel_t *t, line_t *l)
-{
-    discard t;
-    discard l;
-    twfRequire(t == (active->encode == active->client ? active->prev : active->next), "Resume direction reversed");
-    ++active->resumes;
-    unsigned action = active->action;
-    active->action  = 0;
-    if (action == 8)
         fixtureSignal(active, true);
-    if (action == 9)
+        twfRequire(tunnelProduce(t, l, up) == kTunnelFlowWaiting, "reblocked producer lost its retry");
+    }
+    else if (active->action == 9)
         tunnelCloseFrom(t, l);
 }
-static void fixtureReceive(tunnel_t *t, line_t *l, sbuf_t *b)
+
+static input_result_t fixtureReceive(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t        *b = inputTake(input);
     discard        t;
     bgp_fixture_t *f = active;
     twfRequire(t == (f->encode == f->client ? f->next : f->prev), "Payload direction reversed");
@@ -356,6 +356,7 @@ static void fixtureReceive(tunnel_t *t, line_t *l, sbuf_t *b)
         fixtureSubmit(f, fixtureBytes(f, f->reentry_bytes, f->reentry_length, WW_HAVE_SPLICE));
         twfRequire(lineIsAlive(l) && f->deliveries == 1, "partial-frame reentry recursively delivered or closed");
     }
+    return kInputReady;
 }
 static void fixtureBegin(bgp_fixture_t *f, bool client, bool encode, uint32_t large)
 {
@@ -369,6 +370,7 @@ static void fixtureBegin(bgp_fixture_t *f, bool client, bool encode, uint32_t la
                "BGP capability/padding metadata changed");
     f->node.node_settings_json = cJSON_CreateObject();
     f->t                       = f->node.createHandle(&f->node);
+    twfRequire(f->t != NULL && (f->t->tstate_size != 0) == client, "only the BGP client should store an OPEN identity");
     f->prev                    = twfCreatePrevTunnel(&f->trace);
     f->next                    = twfCreateNextTunnel(&f->trace);
     tunnelBind(f->prev, f->t);
@@ -380,8 +382,7 @@ static void fixtureBegin(bgp_fixture_t *f, bool client, bool encode, uint32_t la
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(f->line), kAddressContextTransportTcp);
     f->prev->fnFinishD  = fixtureOwnerFinish;
     f->prev->fnPayloadD = f->next->fnPayloadU = fixtureReceive;
-    f->prev->fnPauseD = f->next->fnPauseU = fixtureProducerPause;
-    f->prev->fnResumeD = f->next->fnResumeU = fixtureProducerResume;
+    f->prev->onRetryUpstream = f->next->onRetryDownstream = fixtureProducerRetry;
     f->bytes                                = memoryAllocate(4U * 1024 * 1024);
     tunnelNextUpstreamInit(f->prev, f->line);
 }
@@ -410,20 +411,12 @@ static void fixtureSubmit(bgp_fixture_t *f, sbuf_t *b)
 }
 static void fixtureSignal(bgp_fixture_t *f, bool pause)
 {
-    if (f->encode == f->client)
-    {
-        if (pause)
-            tunnelDownstreamPause(f->t, f->line);
-        else
-            tunnelDownstreamResume(f->t, f->line);
-    }
+    const bool up       = f->encode == f->client;
+    tunnel_t  *receiver = up ? f->next : f->prev;
+    if (pause)
+        tunnelHoldPressure(receiver, f->line, up);
     else
-    {
-        if (pause)
-            tunnelUpstreamPause(f->t, f->line);
-        else
-            tunnelUpstreamResume(f->t, f->line);
-    }
+        tunnelReleaseInput(receiver, f->line, up);
 }
 static uint32_t makeWire(uint8_t *wire_bytes, uint32_t payload, bool open, unsigned optional)
 {
@@ -459,7 +452,13 @@ static void checkEncoded(bgp_fixture_t *f, uint32_t application, bool extra)
         if (h[18] == 1)
         {
             ++opens;
-            twfRequire(offset == 0 && h[19] == 4, "OPEN repeated or version changed");
+            twfRequire(f->client && offset == 0 && length > 11 && h[19] == 4, "invalid or repeated client OPEN");
+            const bgp_open_identity_t *identity    = tunnelGetConstState(f->t);
+            const uint16_t             as_wire     = htons(identity->as_number);
+            const uint32_t             router_wire = htonl(identity->router_id);
+            twfRequire(memoryEqual(h + 20, &as_wire, sizeof(as_wire)) &&
+                           memoryEqual(h + 24, &router_wire, sizeof(router_wire)),
+                       "OPEN lost the client's AS number or router ID");
             start += 10 + h[28];
         }
         else
@@ -530,12 +529,12 @@ static void testEncodeAdvisory(void)
                 if (action == 1 || action == 5)
                 {
                     const unsigned deliveries = f.deliveries;
-                    twfRequire(f.pauses == 1 && f.resumes == 0, "encoder did not relay advisory Pause");
+                    twfRequire(producerPaused(&f), "encoder did not relay advisory Pause");
                     fixtureSignal(&f, true);
                     fixtureSignal(&f, false);
                     fixtureSignal(&f, false);
-                    twfRequire(f.pauses == 2 && f.resumes == 2 && f.deliveries == deliveries,
-                               "duplicate signals were suppressed or Resume drained retained output");
+                    twfRequire(! producerPaused(&f) && f.deliveries == deliveries,
+                               "release left pressure or duplicated output");
                 }
             }
             fixtureEnd(&f);
@@ -598,6 +597,7 @@ static void testDecodeFragments(void)
                 const uint32_t early    = split > metadata ? split - metadata : 0;
                 twfRequire(f.length == early && f.deliveries == (early != 0),
                            "decoder retained available application bytes or exposed OPEN metadata");
+                fixtureSubmit(&f, fixtureBytes(&f, bytes, 0, false));
                 fixtureSubmit(&f, fixtureBytes(&f, bytes + split, n - split, WW_HAVE_SPLICE && ! (split % 2)));
                 twfRequire(f.length == 100 && f.deliveries == 1 + (early != 0), "split header/OPEN lost bytes");
                 for (unsigned i = 0; i < 100; ++i)
@@ -616,13 +616,14 @@ static void testDecodeFragments(void)
         twfRequire(f.length == application && f.deliveries == application,
                    "byte-at-a-time maximum frame did not deliver each available application byte");
         fixtureEnd(&f);
-        for (unsigned body = 0; body < 2; ++body)
+        for (unsigned body = 0; body < 3; ++body)
         {
             twfSetCase("BGP EOF during header or after incremental body delivery");
             fixtureBegin(&f, client, false, 8192);
             n = makeWire(bytes, 100, ! client, 0);
-            fixtureSubmit(&f, fixtureBytes(&f, bytes, body ? n - 1 : 1, false));
-            twfRequire(f.length == (body ? 99U : 0U), "partial fixture did not establish the expected prefix");
+            const uint32_t length = body == 0 ? 1 : body == 1 ? n - 1 : n - 100;
+            fixtureSubmit(&f, fixtureBytes(&f, bytes, length, false));
+            twfRequire(f.length == (body == 1 ? 99U : 0U), "partial fixture did not establish the expected prefix");
             tunnelCloseFrom(client ? f.next : f.prev, f.line);
             twfRequire(! lineIsAlive(f.line) && f.line->aborting && ! f.finishes && ! f.trace.next_finish,
                        "truncated BGP input reached graceful completion");
@@ -669,13 +670,11 @@ static void testDecodeAdvisoryAndFallback(void)
                         twfRequire(pipe_moves >= 2, "fallback did not follow partial pipe progress");
 #endif
                 }
-                twfRequire(f.length == 60099 && f.deliveries == 16 && f.pauses == 2,
+                twfRequire(f.length == 60099 && f.deliveries == 16 && producerPaused(&f) == (mode != 2),
                            "decoder stranded available chunks or suppressed advisory Pause");
-                const unsigned resumes = f.resumes;
                 fixtureSignal(&f, false);
                 fixtureSignal(&f, false);
-                twfRequire(f.resumes == resumes + 2 && f.deliveries == 16,
-                           "duplicate Resume was suppressed or drained retained output");
+                twfRequire(! producerPaused(&f) && f.deliveries == 16, "duplicate release changed retained output");
                 for (unsigned i = 0; i < 60000; ++i)
                     twfRequire(f.bytes[i] == pattern(i), "mixed fallback changed bytes");
                 for (unsigned i = 0; i < 99; ++i)
@@ -695,7 +694,7 @@ static void testDecoderReentry(void)
         n += makeWire(wire_bytes + n, 99, false, 0);
         f.action = 6;
         fixtureSubmit(&f, fixtureBytes(&f, wire_bytes, n, false));
-        twfRequire(f.length == 200 && f.deliveries == 3 && f.bytes[199] == 0xee && f.pauses == 1 && f.resumes == 0,
+        twfRequire(f.length == 200 && f.deliveries == 3 && f.bytes[199] == 0xee && producerPaused(&f),
                    "reentrant decode overtook older frames");
         for (unsigned i = 0; i < 99; ++i)
             twfRequire(f.bytes[100 + i] == pattern(i), "older frame reordered");
@@ -724,8 +723,8 @@ static void testPartialDecoderReentry(void)
         for (unsigned i = 0; i < 3; ++i)
             twfRequire(f.bytes[100 + i] == pattern(i), "next frame overtook the partial frame");
         const bgp_stream_t *s = lineGetState(f.line, f.t);
-        twfRequire(! spliceframereaderFrameActive(&s->input) && spliceframereaderLength(&s->input) == 0 &&
-                       spliceframereaderCharge(&s->input) == 0,
+        twfRequire(s->remaining == 0 && ! tunnelInputHasItem(f.t, f.line, ! client) &&
+                       lineInputCost(f.line, ! client).charge == 0,
                    "reentrant continuation retained a completed frame");
         fixtureEnd(&f);
     }
@@ -753,14 +752,14 @@ static void testDecodeLargeBatch(void)
         twfRequire(length > kBgpPendingBytes, "large decode batch must exceed the encoded-output limit");
         f.action = 1;
         fixtureSubmit(&f, fixtureBytes(&f, bytes, length, false));
-        twfRequire(lineIsAlive(f.line) && f.deliveries == kFrames && f.length == kFrames * kBody && f.pauses == 1,
+        twfRequire(lineIsAlive(f.line) && f.deliveries == kFrames && f.length == kFrames * kBody && producerPaused(&f),
                    "large complete batch was refused or stopped on advisory Pause");
         for (unsigned frame = 0; frame < kFrames; ++frame)
             for (unsigned i = 0; i < kBody; ++i)
                 twfRequire(f.bytes[frame * kBody + i] == (i == 0 ? (uint8_t) frame : pattern(i)),
                            "large complete batch changed frame bytes or order");
         const bgp_stream_t *s = lineGetState(f.line, f.t);
-        twfRequire(spliceframereaderLength(&s->input) == 0 && spliceframereaderCharge(&s->input) == 0,
+        twfRequire(s->remaining == 0 && lineInputCost(f.line, ! client).charge == 0,
                    "large complete batch retained input after delivery");
         fixtureEnd(&f);
     }
@@ -768,18 +767,17 @@ static void testDecodeLargeBatch(void)
 }
 
 /* Queue two complete frames while an earlier input still has a frame to deliver.
- * The decoder applies the storage limit only to what remains after a drain. */
+ * The active receiver must see its current suffix only. */
 static void fixtureQueuedStorage(bgp_fixture_t *f)
 {
-    sbuf_t  *input  = twfTrackAcquired(sbufCreateWithPadding(kBgpReadChargeLimit + 4096, 128));
+    sbuf_t  *input  = twfTrackAcquired(sbufCreateWithPadding(kLinePayloadLimit / 2 + 4096, 128));
     uint32_t length = makeWire(sbufGetMutablePtr(input), 50000, false, 0);
     length += makeWire(sbufGetMutablePtr(input) + length, 50000, false, 0);
     sbufSetLength(input, length);
-    twfRequire(sbufGetQueueCharge(input) > kBgpReadChargeLimit, "queued buffer must exceed the retention limit");
+    twfRequire(sbufGetQueueCharge(input) > kLinePayloadLimit / 2, "queued buffer must exceed high water");
     fixtureSubmit(f, input);
-    const bgp_stream_t *s = lineGetState(f->line, f->t);
     twfRequire(lineIsAlive(f->line) && f->deliveries == 1 && lineRunnableEventCount(f->line) == 1 &&
-                   spliceframereaderLength(&s->input) == 99 + kBgpFramePrefix,
+                   tunnelInputBytes(f->t, f->line, ! f->client) == 99 + kBgpFramePrefix,
                "queued input entered the active BGP reader");
 }
 
@@ -811,20 +809,20 @@ static void testDecodeStorage(void)
         fixtureBegin(&f, client, false, 8192);
         uint8_t        bytes[256];
         const uint32_t length = makeWire(bytes, 100, ! client, 3);
-        sbuf_t        *input  = twfTrackAcquired(sbufCreateWithPadding(kBgpReadChargeLimit + 4096, 128));
+        sbuf_t        *input  = twfTrackAcquired(sbufCreateWithPadding(kLinePayloadLimit + 4096, 128));
         sbufWrite(input, bytes, 20);
         sbufSetLength(input, 20);
-        twfRequire(sbufGetQueueCharge(input) > kBgpReadChargeLimit,
+        twfRequire(sbufGetQueueCharge(input) > kLinePayloadLimit,
                    "incomplete storage case did not exceed the charge limit");
         fixtureSubmit(&f, input);
         twfRequire(lineIsAlive(f.line) && f.deliveries == client && f.length == client,
                    "incomplete input did not deliver available application bytes or exposed OPEN metadata");
         const bgp_stream_t *s = lineGetState(f.line, f.t);
-        twfRequire(spliceframereaderCharge(&s->input) <= kBgpReadChargeLimit &&
-                       spliceframereaderLength(&s->input) == (client ? 19U : 20U),
+        const buffer_budget_cost_t retained = lineInputCost(f.line, ! client);
+        twfRequire(retained.charge <= kLinePayloadLimit && retained.bytes == (client ? 0U : 20U),
                    "incomplete top-level input returned without settling retained storage");
         if (client)
-            twfRequire(spliceframereaderCharge(&s->input) == 0 && spliceframereaderFrameRemaining(&s->input) == 99,
+            twfRequire(retained.charge == 0 && s->remaining == 99,
                        "delivered partial body still retained its oversized source allocation");
         fixtureSubmit(&f, fixtureBytes(&f, bytes + 20, length - 20, false));
         twfRequire(lineIsAlive(f.line) && f.deliveries == 1 + client && f.length == 100,
@@ -913,20 +911,22 @@ static void testNotificationReentry(void)
             {
                 bgp_fixture_t f;
                 fixtureBegin(&f, client, encode, 8192);
-                if (action == 7)
-                    f.action = action;
+                const bool up     = f.encode == f.client;
+                tunnel_t  *source = up ? f.prev : f.next;
                 fixtureSignal(&f, true);
-                if (action != 7)
-                {
-                    f.action = action;
+                twfRequire(tunnelProduce(source, f.line, up) == kTunnelFlowWaiting && ! f.retries,
+                           "blocked producer did not wait");
+                f.action = action;
+                if (action == 7)
+                    tunnelCloseFrom(source, f.line);
+                else
                     fixtureSignal(&f, false);
-                }
                 if (action == 8)
                 {
-                    twfRequire(lineIsAlive(f.line) && f.pauses == 2 && f.resumes == 1,
-                               "reentrant Pause during producer Resume lost final permission");
+                    twfRequire(lineIsAlive(f.line) && producerPaused(&f) && f.retries == 1,
+                               "new hold during producer retry lost final permission");
                     fixtureSignal(&f, false);
-                    twfRequire(f.resumes == 2, "producer stranded after reentrant Pause");
+                    twfRequire(f.retries == 2 && ! producerPaused(&f), "producer stranded after reentrant Pause");
                 }
                 else
                     twfRequire(! lineIsAlive(f.line) && f.finishes + f.trace.next_finish == 1,
@@ -938,7 +938,7 @@ static void testNotificationReentry(void)
         bgp_fixture_t f;
         fixtureBegin(&f, client, false, 8192);
         sbuf_t *input = fixtureBytes(&f, "x", 1, false);
-        fail_queue    = true;
+        twfRequire(lineTryRebindBudget(f.t, f.line, ! client, NULL, 1), "could not inject a retained input refusal");
         fixtureSubmit(&f, input);
         twfRequire(! lineIsAlive(f.line) && f.line->aborting && f.finishes == 0 && f.trace.next_finish == 0,
                    "receive admission failure did not close locally");
@@ -1028,9 +1028,8 @@ static void fixtureOutputLimit(bgp_fixture_t *f)
     fixtureSubmit(f, fixtureBytes(f, &tail, 1, false));
     if (! charge)
         return;
-    const bgp_stream_t *s = lineGetState(f->line, f->t);
     twfRequire(lineCanStartWork(f->line, f->t) && f->deliveries == 1 && lineRunnableEventCount(f->line) == 2 &&
-                   bufferqueueGetEntryCount(&s->output) == 0,
+                   lineQueuedPayloadCount(f->line, f->client) == 2,
                "BGP encoded or rejected a queued write before delivery");
 }
 
@@ -1042,12 +1041,21 @@ static void testOutputLimits(void)
         {
             bgp_fixture_t f;
             fixtureBegin(&f, client, true, 8192);
+            /* The nearly 8 MiB input allocation and the queued tail must
+             * reach the encoder together. Bind only this direction so the
+             * default WW Payload ceiling cannot reject the fixture first. */
+            buffer_budget_t fifo;
+            if (mode >= 3)
+            {
+                bufferbudgetInit(&fifo, (buffer_budget_cost_t) {.bytes = SIZE_MAX, .charge = kBgpOutputChargeLimit});
+                twfRequire(lineTryRebindBudget(f.t, f.line, f.client, &fifo, kBgpOutputChargeLimit),
+                           "could not bind the encoded batch input budget");
+            }
             f.action            = mode >= 3 ? 15 : 0;
             f.admission_mode    = mode;
             const uint8_t first = pattern(0);
             fixtureSubmit(&f, fixtureBytes(&f, &first, 1, false));
-            /* The BGP byte limit exceeds the dispatcher allowance. Reach
-             * that protocol boundary inline. Charge cases fit the FIFO. */
+            /* Exercise the independent protocol byte limit inline. */
             if (mode < 3)
                 fixtureOutputLimit(&f);
             if (mode % 3 == 2)
@@ -1062,6 +1070,8 @@ static void testOutputLimits(void)
                 checkEncoded(&f, application, false);
             }
             fixtureEnd(&f);
+            if (mode >= 3)
+                twfRequire(! fifo.used.bytes && ! fifo.used.charge, "BGP teardown left charged input");
         }
 }
 
@@ -1091,7 +1101,7 @@ static void testAdmission(void)
     uint32_t n = makeWire(bytes, 1500, false, 0);
     for (uint32_t i = 0; i < n; ++i)
         fixtureSubmit(&f, fixtureBytes(&f, bytes + i, 1, true));
-    twfRequire(lineIsAlive(f.line) && f.length == 1500 && f.resumes == 0,
+    twfRequire(lineIsAlive(f.line) && f.length == 1500 && producerPaused(&f),
                "incoming fragments hit output entry cap or waited for Resume");
     fixtureEnd(&f);
 #endif

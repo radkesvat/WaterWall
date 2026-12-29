@@ -92,6 +92,7 @@ void testUserControllerSplice(bool splice)
         {
             easy_fixture_t f;
             easySetup(&f, tunnelCreate(NULL, sizeof(usercontroller_tstate_t), kLineStateSize));
+            usercontrollerBindBandwidth(f.node);
             f.node->onLineCleanup                  = usercontrollerLinestateDestroy;
             f.node->fnInitU                        = usercontrollerTunnelUpstreamInit;
             f.node->fnFinishU                      = usercontrollerTunnelUpstreamFinish;

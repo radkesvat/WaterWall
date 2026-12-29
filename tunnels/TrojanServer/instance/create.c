@@ -90,7 +90,6 @@ static bool trojanserverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
                              nodeUserControllerGet(),
                              node,
                              ".user-controller",
-                             kNodeChildLinkOwnerNext,
                              node->node_settings_json))
     {
         LOGF("TrojanServer: failed to configure internal UserController node");
@@ -369,9 +368,6 @@ static bool trojanserverParseOptions(trojanserver_tstate_t *ts, const cJSON *set
         LOGF("JSON Error: TrojanServer must enable at least one of connect/udp");
         return false;
     }
-    replay->max_batch_bytes  = kTrojanServerMaxPendingBytes;
-    replay->compact_ordinary = true;
-    replay->zero_delay_mode  = kFallbackReplayCallerDriven;
     if (replay->delay_ms == 0 && replay->jitter_ms > 0)
     {
         LOGD(
@@ -394,14 +390,12 @@ tunnel_t *trojanserverTunnelCreate(node_t *node)
     t->fnInitU    = &trojanserverTunnelUpstreamInit;
     t->fnFinishU  = &trojanserverTunnelUpstreamFinish;
     t->fnPayloadU = &trojanserverTunnelUpstreamPayload;
-    t->fnPauseU   = &trojanserverTunnelUpstreamPause;
-    t->fnResumeU  = &trojanserverTunnelUpstreamResume;
+    t->onRetryUpstream = trojanserverFallbackTask;
     t->fnEstD     = &trojanserverTunnelDownstreamEst;
-    t->fnPayloadD = &trojanserverTunnelDownstreamPayload;
-    t->fnPauseD   = &trojanserverTunnelDownstreamPause;
-    t->fnResumeD  = &trojanserverTunnelDownstreamResume;
+    t->fnPayloadD      = &trojanserverTunnelDownstreamPayload;
 
-    t->onPrepare = &trojanserverTunnelOnPrepair;
+    t->onPrepare          = &trojanserverTunnelOnPrepare;
+    t->onProtocolProgress = trojanserverProgress;
     t->onLineCleanup = trojanserverCleanup;
     t->onDestroy = &trojanserverTunnelDestroy;
 
@@ -426,11 +420,12 @@ tunnel_t *trojanserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (ts->auth_client_node != NULL || ts->fallback_node != NULL)
+    if (ts->user_controller_tunnel != NULL || ts->fallback_node != NULL)
     {
-        t->onChain = &trojanserverTunnelOnChain;
+        t->onDescribe = &trojanserverTunnelDescribe;
     }
 
+    t->required_input_upstream           = ts->allow_udp ? kTrojanMaxUdpFrame : kTrojanMaxRequestLen;
     const bool                  stream   = ts->allow_connect;
     const bool                  datagram = ts->allow_udp;
     const enum node_layer_group logical_side =
@@ -441,5 +436,6 @@ tunnel_t *trojanserverTunnelCreate(node_t *node)
         ts->user_controller_node.layer_group_prev_node = logical_side;
         ts->user_controller_node.layer_group_next_node = logical_side;
     }
+    t->separate_input_lines = ! ts->allow_connect;
     return t;
 }

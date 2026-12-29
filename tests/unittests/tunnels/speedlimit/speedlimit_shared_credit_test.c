@@ -1,13 +1,15 @@
 /*
  * CTest: waterwall.speedlimit_shared_credit_unit.
  * Two bound worker threads start with one complete bucket each, or one
- * between them. The losing writer must retain exactly its own FIFO and
+ * between them. The losing writer must leave its own WW input intact and
  * final Finish must release it on that worker. No timing or throughput oracle.
  */
 #include "SpeedLimit/interface.h"
 #include "SpeedLimit/structure.h"
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/payload_gate.h"
+#include "tunnel_flow_advanced.h"
 
 #include <pthread.h>
 
@@ -24,7 +26,6 @@ typedef struct credit_probe_s
     line_t            *line;
     sbuf_t            *input;
     sbuf_t            *output;
-    unsigned           pauses;
     unsigned           finishes;
 } credit_probe_t;
 
@@ -44,13 +45,15 @@ static void receiverInit(tunnel_t *t, line_t *line)
     discard probeFor(line);
 }
 
-static void receiverPayload(tunnel_t *t, line_t *line, sbuf_t *buffer)
+static input_result_t receiverPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t         *buffer = inputTake(input);
     discard         t;
     credit_probe_t *probe = probeFor(line);
     twfRequire(probe->output == NULL && probe->finishes == 0, "duplicate or post-Finish output");
     /* Leave buffer ledger operations on the coordinator after the join. */
     probe->output = buffer;
+    return kInputReady;
 }
 
 static void receiverFinish(tunnel_t *t, line_t *line)
@@ -59,12 +62,6 @@ static void receiverFinish(tunnel_t *t, line_t *line)
     credit_probe_t *probe = probeFor(line);
     twfRequire(probe->output != NULL, "Finish overtook accepted bytes");
     ++probe->finishes;
-}
-
-static void sourcePause(tunnel_t *t, line_t *line)
-{
-    discard t;
-    ++probeFor(line)->pauses;
 }
 
 static void submit(credit_probe_t *probe)
@@ -98,7 +95,6 @@ static void caseConcurrentCredit(bool shared)
     twfRequire(owner != NULL && shaper != NULL && next != NULL, "credit fixture setup");
     tunnelBind(owner, shaper);
     tunnelBind(shaper, next);
-    owner->fnPauseD          = sourcePause;
     next->fnInitU            = receiverInit;
     next->fnPayloadU         = receiverPayload;
     next->fnFinishU          = receiverFinish;
@@ -134,18 +130,18 @@ static void caseConcurrentCredit(bool shared)
         speedlimit_lstate_t *ls      = lineGetState(probe->line, shaper);
         bool                 waiting = probe->output == NULL;
         direct += ! waiting;
-        twfRequire(probe->pauses == (unsigned) waiting && trafficshaperPending(&ls->up) == (size_t) waiting &&
-                       (ls->up.timer != NULL) == waiting,
+        twfRequire(tunnelConsumerPaused(owner, probe->line, true) == waiting &&
+                       trafficshaperPending(&ls->up) == (size_t) waiting &&
+                       tunnelWakePending(&ls->up.pacing) == waiting,
                    "wrong local pressure or pending timer after grant");
         tunnelCloseFrom(owner, probe->line);
         twfRequire(probe->finishes == 1 && sbufGetLength(probe->output) == kBytes, "final handoff count or size");
         for (size_t i = 0; i < kBytes; ++i)
             twfRequire(sbufGetRawPtr(probe->output)[i] == (uint8_t) ('A' + wid), "wrong worker payload");
         bufferpoolReuseBuffer(env.pools[wid], probe->output);
+        twfRequireLineStateZeroed(probe->line, shaper, "worker retained retired pacing state");
         twfReleaseObservedLine(probe->line);
-        speedlimit_tstate_t *ts = tunnelGetState(shaper);
-        twfRequire(ts->worker_buckets[wid].active_lines == NULL && twfComponentTimers(env.loops[wid]) == 0,
-                   "worker retained a retired line or timer");
+        twfRequire(twfComponentTimers(env.loops[wid]) == 0, "worker retained a pacing timer");
         shaper->onWorkerQuiesce(shaper, wid, wwLifecycleProcessShutdown());
         shaper->onWorkerStop(shaper, wid, wwLifecycleProcessShutdown());
     }
@@ -169,10 +165,12 @@ static void openReceiver(tunnel_t *t, line_t *line)
     discard line;
 }
 
-static void countDelivered(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t countDelivered(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     received[t->next == NULL] += sbufGetLength(buf);
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static sbuf_t *payload(line_t *line, size_t length)
@@ -180,6 +178,12 @@ static sbuf_t *payload(line_t *line, size_t length)
     sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
     memorySet(sbufAppendSpaceInPlace(buf, length), 'a', length);
     return buf;
+}
+
+static void queueCredit(void *context)
+{
+    line_t *line = context;
+    tunnelNextUpstreamPayload(line->creator, line, payload(line, 4));
 }
 
 static void caseQueuedCredit(bool shared)
@@ -208,8 +212,8 @@ static void caseQueuedCredit(bool shared)
     tunnelNextUpstreamInit(owner, first);
     tunnelNextUpstreamInit(owner, second);
     received[0] = received[1] = 0;
-    tunnelBlockUpstreamPayload(next, first);
-    tunnelNextUpstreamPayload(owner, first, payload(first, 4));
+    twf_payload_gate_t gate   = {0};
+    twfSubmitWhileBusy(&gate, next, first, true, queueCredit, first);
     tunnelNextUpstreamPayload(owner, second, payload(second, 8));
     tunnelPrevDownstreamPayload(next, first, payload(first, 4));
     twfRequire(received[1] == 8 && received[0] == 4 && ! speedlimitPeekAvailableUnits(shaper, second) &&

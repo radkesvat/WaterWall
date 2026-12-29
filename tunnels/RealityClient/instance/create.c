@@ -6,15 +6,13 @@ static void configureTunnelCallbacks(tunnel_t *t)
 {
     t->fnInitU    = &realityclientTunnelUpstreamInit;
     t->fnPayloadU = &realityclientTunnelUpstreamPayload;
-    t->fnPauseU   = &realityclientTunnelUpstreamPause;
-    t->fnResumeU  = &realityclientTunnelUpstreamResume;
 
     t->fnEstD     = &realityclientTunnelDownstreamEst;
     t->fnPayloadD = &realityclientTunnelDownstreamPayload;
-    t->fnPauseD   = &realityclientTunnelDownstreamPause;
-    t->fnResumeD  = &realityclientTunnelDownstreamResume;
+    t->fnFinishD                 = &realityclientTunnelDownstreamFinish;
+    t->required_input_downstream = kRealityV2TlsRecordHeaderSize + kRealityV2MaxTlsRecordBody;
 
-    t->onChain   = &realityclientTunnelOnChain;
+    t->onDescribe    = &realityclientTunnelDescribe;
     t->onLineCleanup = realityclientCleanup;
     t->onDestroy = &realityclientTunnelDestroy;
 }
@@ -25,8 +23,7 @@ static bool initializeInternalTlsClient(tunnel_t *t, node_t *node)
 
     ts->tls_settings = cJSON_Duplicate(node->node_settings_json, true);
 
-    if (! nodeConfigureChild(
-            &ts->tls_node, nodeTlsClientGet(), node, ".internal-tls-client", kNodeChildLinkOwnerNext, ts->tls_settings))
+    if (! nodeConfigureChild(&ts->tls_node, nodeTlsClientGet(), node, ".internal-tls-client", ts->tls_settings))
     {
         LOGF("RealityClient: failed to configure internal TlsClient");
         return false;

@@ -50,7 +50,6 @@ typedef struct timed_message_s
 typedef struct captured_packet_s
 {
     uint16_t len;
-    uint16_t route_port;
     wid_t    wid;
     uint8_t  bytes[kMaxPacketLength];
 } captured_packet_t;
@@ -147,19 +146,20 @@ sbuf_t *tlsclientTunnelGenerateClientHello(tunnel_t *instance, line_t *caller_li
     return NULL;
 }
 
-static void captureUpstream(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t captureUpstream(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
 
     require(captured_packet_count < kMaxCaptured, "upstream packet capture overflow");
     captured_packet_t *capture = &captured_packets[captured_packet_count++];
     capture->len               = (uint16_t) sbufGetLength(buf);
     capture->wid               = lineGetWID(l);
-    capture->route_port        = l->routing_context.peer_source_port;
     require(capture->len <= kMaxPacketLength, "captured packet is too large");
     require(lineIsOnCurrentWorker(l), "upstream packet was emitted on a non-owner worker");
     memoryCopy(capture->bytes, sbufGetRawPtr(buf), capture->len);
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void resetCaptures(void)
@@ -537,15 +537,15 @@ static void testHoldTimeoutForwardsSegmentUnchanged(void)
 
     uint8_t first[20];
     makeFragmentedClientHelloPrefix(first);
-    env.line->routing_context.peer_source_port = 2401;
     sendUpstream(&env, kInitialSequence + 1U, TCP_ACK | TCP_PSH, first, sizeof(first));
-    env.line->routing_context.peer_source_port = 2402;
     fireTimedMessage(0);
-    require(captured_packets[2].route_port == 2401 && env.line->routing_context.peer_source_port == 2402,
-            "timeout mixed a retained packet route with the worker's next packet");
-
     flow_snapshot_t flow = snapshotFlow(&env);
     require(captured_packet_count == 3, "hold timeout did not forward the retained segment");
+    const uint8_t *bytes = captured_packets[2].bytes;
+    require(captured_packets[2].len >= sizeof(struct ip_hdr) + sizeof(struct tcp_hdr) &&
+                GET_BE32(bytes + 12) == kClientAddress && GET_BE32(bytes + 16) == kServerAddress &&
+                GET_BE16(bytes + 20) == kClientPort && GET_BE16(bytes + 22) == kServerPort,
+            "timeout changed the retained packet's endpoints");
     require(flow.phase == kIpManipulatorOverlapFlowPhasePassthrough && ! flow.timer_armed && ! flow.has_held_packet,
             "hold timeout did not fail open");
     const captured_packet_t *released = &captured_packets[2];

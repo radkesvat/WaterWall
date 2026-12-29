@@ -2,7 +2,7 @@
 
 #include "fixtures/controlled_clock.h"
 #include "fixtures/managed_lines.h"
-#include "tunnel_feedback.h"
+#include "tunnel_progress.h"
 
 /* A parked byte holds the sender's Finish behind it. The receiver can
  * still be active when the deadline arrives before the first idle sweep. */
@@ -13,12 +13,12 @@ static inline void twfExpireProxyInput(tunnel_t *sender, tunnel_t *receiver, lin
     sbufGetMutablePtr(buf)[0] = 'x';
     if (upstream)
     {
-        tunnelBlockUpstreamPayload(receiver, line);
+        tunnelHoldUpstreamInput(receiver, line);
         tunnelNextUpstreamPayload(sender, line, buf);
     }
     else
     {
-        tunnelBlockDownstreamPayload(receiver, line);
+        tunnelHoldDownstreamInput(receiver, line);
         tunnelPrevDownstreamPayload(sender, line, buf);
     }
 

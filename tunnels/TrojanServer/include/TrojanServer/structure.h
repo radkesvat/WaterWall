@@ -2,7 +2,7 @@
 
 #include "FallbackReplay/fallback_replay.h"
 #include "TrojanCommon/protocol.h"
-#include "tunnel_input_hold.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 /* Each remote owns its immutable key; the client map borrows it until detach.
@@ -44,19 +44,8 @@ typedef enum trojanserver_phase_e
     kTrojanServerPhaseClosing = 0,
     kTrojanServerPhaseWaitInitial,
     kTrojanServerPhaseFallback,
-    kTrojanServerPhaseTcpConnecting,
-    kTrojanServerPhaseTcpEstablished,
-    kTrojanServerPhaseUdpWaitPacket,
-    kTrojanServerPhaseUdpConnecting,
-    kTrojanServerPhaseUdpEstablished
+    kTrojanServerPhaseUdp
 } trojanserver_phase_t;
-
-typedef enum trojanserver_branch_e
-{
-    kTrojanServerBranchNone = 0,
-    kTrojanServerBranchTrojan,
-    kTrojanServerBranchFallback
-} trojanserver_branch_t;
 
 typedef enum trojanserver_auth_result_e
 {
@@ -100,43 +89,20 @@ typedef struct trojanserver_lstate_s
     line_t                  *line;
     trojanserver_line_kind_t line_kind;
     trojanserver_phase_t     phase;
-    trojanserver_branch_t    branch;
 
-    /* Independent UDP and fallback continuations can still receive input. */
-    bool pumping : 1;
-    bool next_initialized : 1;
-    bool prev_est_sent : 1; // Est has been sent toward prev on the client line.
+    bool transport_est_sent : 1; // Map the first backend Est to the UDP carrier.
 
-    /* UDP aggregates backend pressure and maps client permission to each backend.
-     * TCP/fallback use prev_paused/next_pause_sent only to replay pre-Init state;
-     * initialized same-line notifications are always forwarded, including repeats. */
-    bool next_paused : 1;     // This UDP backend asked its association to pause.
-    bool prev_paused : 1;     // Client reply pressure, including before branch selection.
-    bool prev_pause_sent : 1; // Association pressure was sent toward the carrier source.
-    bool next_pause_sent : 1; // Current client pressure was delivered to this producer.
+    /* WW records the received level. These bits track the receiver
+     * obligations on independently closing backend lines. */
+    bool next_paused : 1; // This UDP backend contributes to paused_remotes.
 
-    /* Parser and authentication flags use the same group. */
-    bool first_payload_seen : 1;
-    bool short_password : 1;
     bool credential_accepted : 1;
-    bool frame_ready : 1;
-
-    /* The reader owns initial/UDP input and accounts for the cached header.
-     * CONNECT/fallback transfer unread input to pending_up before binding the
-     * output budget or handing the queue to fallback replay. */
-    buffer_budget_t   output_budget;
-    buffer_queue_t    pending_up;
-    buffer_reader_t   reader;
-    uint8_t           header[kTrojanMaxRequestLen];
-    uint16_t          body_length;
 
     /* The client counts handoffs to all backend creators. Each backend
      * counts its own share until delivery or forced settlement. */
     trojanserver_remote_map_t udp_remote_lines;
     size_t                    paused_remotes;
     uint16_t                  pending_udp;
-    tunnel_feedback_wait_t    input_ready;
-    tunnel_input_hold_t       input_hold;
     bool                      waiting_for_creator;
     bool                      orderly_finish;
 
@@ -149,18 +115,11 @@ typedef struct trojanserver_lstate_s
     char         *auth_username;
     char         *auth_password;
 
-    /* Holds the branch startup transcript, delayed batches and any input
-     * submitted directly while the caller drives a zero-delay replay. */
     fallback_replay_t fallback;
 } trojanserver_lstate_t;
 
 enum
 {
     kTunnelStateSize = sizeof(trojanserver_tstate_t),
-    kLineStateSize   = sizeof(trojanserver_lstate_t),
-
-    kTrojanServerMaxPendingBytes   = 2 * 1024 * 1024,
-    kTrojanServerMaxFallbackCharge = 8 * 1024 * 1024,
-    kTrojanServerMaxInputCharge    = 8 * 1024 * 1024,
-    kTrojanServerMaxWireBytes      = kTrojanServerMaxPendingBytes + kTrojanMaxUdpFrame
+    kLineStateSize   = sizeof(trojanserver_lstate_t)
 };

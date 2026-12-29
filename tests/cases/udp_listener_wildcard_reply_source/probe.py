@@ -42,13 +42,15 @@ def check_ipv4_aliases(backend, listen_port, client_port):
                 break
         if payload != b"second":
             raise RuntimeError(f"unexpected second request {payload!r}")
+        if first_peer == second_peer:
+            raise RuntimeError("two local listener destinations shared one outbound UDP socket")
 
         check_reply(backend, client, second_peer, b"second reply", second)
         check_reply(backend, client, first_peer, b"first reply", first)
         client.sendto(b"", second)
         payload, peer = backend.recvfrom(64)
         if payload != b"" or peer != second_peer:
-            raise RuntimeError(f"empty request reached the wrong binding: {payload!r} from {peer}")
+            raise RuntimeError(f"empty request used the wrong socket: {payload!r} from {peer}")
         check_reply(backend, client, peer, b"", second)
 
 

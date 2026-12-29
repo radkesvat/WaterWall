@@ -20,16 +20,6 @@ static bool connectionstripeclientSendApplication(tunnel_t *t, line_t *line, sbu
     return tunnelSubmitPayload(t, line, false, buf, NULL, NULL) != kTunnelPayloadRefused;
 }
 
-static void connectionstripeclientPauseApplication(tunnel_t *t, line_t *line)
-{
-    tunnelPrevDownstreamPause(t, line);
-}
-
-static void connectionstripeclientResumeApplication(tunnel_t *t, line_t *line)
-{
-    tunnelPrevDownstreamResume(t, line);
-}
-
 /* The application is borrowed; this node creates every transport. */
 const stripe_output_t connectionstripeclientOutput = {
     .owned_line_role     = kStripeTransportLine,
@@ -37,6 +27,4 @@ const stripe_output_t connectionstripeclientOutput = {
     .est_borrowed        = connectionstripeclientEstablishBorrowed,
     .transport_payload   = connectionstripeclientSendTransport,
     .application_payload = connectionstripeclientSendApplication,
-    .application_pause   = connectionstripeclientPauseApplication,
-    .application_resume  = connectionstripeclientResumeApplication,
 };

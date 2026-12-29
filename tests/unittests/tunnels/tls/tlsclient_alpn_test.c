@@ -70,12 +70,14 @@ static void captureOrdinaryControl(tunnel_t *t, line_t *l)
     discard l;
 }
 
-static void captureOrdinaryPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t captureOrdinaryPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     discard l;
     require(ordinary_init_flight == NULL, "ordinary TlsClient Init emitted more than one initial-flight buffer");
     ordinary_init_flight = buf;
+    return kInputReady;
 }
 
 
@@ -807,8 +809,7 @@ static void requireOrdinaryClientHelloProfile(tunnel_t *tls, buffer_pool_t *pool
     next->fnInitU    = captureOrdinaryInit;
     next->fnPayloadU = captureOrdinaryPayload;
 
-    prev->fnPauseD = captureOrdinaryControl;
-    next->fnFinishU = captureOrdinaryControl;
+    next->fnFinishU    = captureOrdinaryControl;
     tls->fnInitU    = tlsclientTunnelUpstreamInit;
     tls->fnFinishU  = tlsclientTunnelUpstreamFinish;
     tls->onLineCleanup = tlsclientCleanup;
@@ -1484,8 +1485,7 @@ static void testOrdinaryLargeClientHelloIsCompletelyDrained(void)
     ts->alpn_wire_len            = kTestLargeAlpnWireSize;
     ts->sni                      = (char *) (uintptr_t) "example.com";
 
-    prev->fnPauseD = captureOrdinaryControl;
-    next->fnFinishU = captureOrdinaryControl;
+    next->fnFinishU    = captureOrdinaryControl;
     tls->fnInitU    = tlsclientTunnelUpstreamInit;
     tls->fnFinishU  = tlsclientTunnelUpstreamFinish;
     tls->onLineCleanup = tlsclientCleanup;

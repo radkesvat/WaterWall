@@ -139,17 +139,14 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
     }
 
     /* Withdrawal can be observed before the peer Finish reaches us. */
-    if (! taken && (origin == kPreConnectClientCloseFromNext || origin == kPreConnectClientCloseWithdrawn ||
-                    origin == kPreConnectClientCloseHeldOverflow))
+    if (! taken && (origin == kPreConnectClientCloseFromNext || origin == kPreConnectClientCloseWithdrawn))
     {
         preconnectclientRecordFailure(pool);
     }
 
-    tunnelCancelFeedback(&spare->delivery);
-    const bool failed = carrier->aborting || (taken && application->aborting) ||
-                        origin == kPreConnectClientCloseHeldOverflow || wloopIsQuiescing(getCurrentWorkerLoop());
-    bufferqueueDestroy(&spare->pending_payloads);
-    bufferbudgetAssertEmpty(&spare->pending_budget);
+    preconnectclientCancelProgress(spare);
+    const bool failed =
+        carrier->aborting || (taken && application->aborting) || wloopIsQuiescing(getCurrentWorkerLoop());
     /* Unlink the pair before any notification. A queued Finish can win
      * the peer slot before its local close reaches the worker FIFO. */
     preconnectclient_lstate_t *carrier_state = lineGetState(carrier, t);
@@ -206,18 +203,11 @@ static void preconnectclientOnUnusedSpareExpire(local_idle_item_t *item)
 void preconnectclientExpireUnusedSpare(preconnectclient_spare_t *spare)
 {
     assert(spare->phase != kPreConnectClientSpareActive);
-    preconnectclient_worker_pool_t *pool = preconnectclientSparePool(spare);
-    /* A spare that never reached Est is a failed open. A normal ready
-     * retirement, rather than Est alone, is evidence of a usable spare. */
-    if (spare->phase == kPreConnectClientSpareConnecting)
-    {
-        preconnectclientRecordFailure(pool);
-    }
-    else
-    {
-        preconnectclientResetRecovery(pool);
-    }
-    preconnectclientCloseSpare(spare, kPreConnectClientCloseInternal);
+    // Finish can wait behind a greeting even after a ready spare lost its write edge.
+    const bool healthy = spare->phase == kPreConnectClientSpareReady && tunnelCanSend(spare->t, spare->carrier, true);
+    if (healthy)
+        preconnectclientResetRecovery(preconnectclientSparePool(spare));
+    preconnectclientCloseSpare(spare, healthy ? kPreConnectClientCloseInternal : kPreConnectClientCloseWithdrawn);
 }
 
 void preconnectclientMarkReady(preconnectclient_spare_t *spare)
@@ -270,6 +260,12 @@ void preconnectclientTake(preconnectclient_spare_t *spare, line_t *application)
     preconnectclientRefill(t, wid);
 }
 
+static void openCarrier(void *userdata)
+{
+    preconnectclient_spare_t *spare = userdata;
+    tunnelNextUpstreamInit(spare->t, spare->carrier);
+}
+
 /* A worker message or retry timer transfers one connecting reservation.
  * The owner publishes it before Init and retains it through any reply. */
 void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
@@ -298,11 +294,6 @@ void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(carrier), IP_PROTO_TCP);
 
     *spare = (preconnectclient_spare_t) {.t = t, .carrier = carrier, .phase = kPreConnectClientSpareConnecting};
-    bufferbudgetInit(
-        &spare->pending_budget,
-        (buffer_budget_cost_t) {.bytes = kPreConnectClientHeldBytes, .charge = kPreConnectClientHeldCharge});
-    bufferqueueInitEmpty(&spare->pending_payloads);
-    bufferqueueAttachBudget(&spare->pending_payloads, &spare->pending_budget);
     preconnectclientLinestateInitialize(lineGetState(carrier, t), spare);
     preconnectclientRegisterSpare(pool, spare);
 
@@ -321,5 +312,6 @@ void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
         abortProgramNow(1);
     }
 
-    tunnelNextUpstreamInit(t, carrier);
+    if (! tunnelRunRoot(t, carrier, openCarrier, spare))
+        tunnelFailLine(t, carrier);
 }

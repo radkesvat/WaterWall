@@ -15,7 +15,6 @@ bool connectionfisherclientLinestateInitializeMain(tunnel_t *t, line_t *line, ui
                                             .next_main = worker->mains,
                                             .link      = &worker->mains,
     };
-    bufferqueueInitEmpty(&ls->pending_up);
     if (ls->next_main != NULL)
         ls->next_main->link = &ls->next_main;
     worker->mains = ls;
@@ -43,7 +42,6 @@ void connectionfisherclientLinestateInitializeChild(tunnel_t *t, line_t *line, l
         .line        = line,
         .child_slot  = slot,
         .main_line   = main_line,
-        .read_stream = bufferstreamCreate(lineGetBufferPool(line), 0),
     };
 }
 
@@ -52,9 +50,6 @@ static void cleanupMain(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_c
     *ls->link = ls->next_main;
     if (ls->next_main != NULL)
         ls->next_main->link = ls->link;
-    tunnelCancelFeedback(&ls->feedback);
-    tunnelCancelDrain(&ls->selection_timeout);
-    wtimerDeleteAndClear(&ls->selection_timer);
 
     /* Each child is held by its participant until the cleanup frame
      * returns. Remove every backlink before requesting any sibling close. */
@@ -66,8 +61,7 @@ static void cleanupMain(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_c
         connectionfisherclient_lstate_t *member = lineGetState(child, t);
         assert(member->main_line == ls->line);
         member->main_line = NULL;
-        tunnelCancelFeedback(&member->feedback);
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &member->wake);
+        tunnelWakeCancel(&member->wake);
         lineUnref(ls->line);
     }
     for (uint32_t i = 0; i < ls->child_count; ++i)
@@ -85,10 +79,9 @@ static void cleanupMain(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_c
 
 static void cleanupChild(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_cleanup_reason_t reason)
 {
-    discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->wake);
-    tunnelCancelFeedback(&ls->feedback);
     closeDrainEnd(&ls->close_drain);
-    bufferstreamDestroy(&ls->read_stream);
+    if (ls->detached_upload)
+        lineReuseBuffer(ls->line, ls->detached_upload);
 
     line_t *main = ls->main_line;
     if (main == NULL)
@@ -99,10 +92,14 @@ static void cleanupChild(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_
     ls->main_line                      = NULL;
     const bool winner                  = group->selected_child == ls->line;
     if (winner)
+    {
+        tunnelCancelNotify(t, main, false, kNotifyPressure);
+        tunnelCancelNotify(t, main, true, kNotifyIdle | kNotifyTurn);
         group->selected_child = NULL;
+    }
     if (--group->open_child_count == 0)
     {
-        if ((reason == kLineCleanupAbort && winner) || bufferqueueGetEntryCount(&group->pending_up) != 0 ||
+        if ((reason == kLineCleanupAbort && winner) || tunnelInputHasItem(t, main, true) ||
             tunnelReceiverPayloadPending(t, main, true) || tunnelFinishIsDeferred(t, main))
             tunnelFailLine(t, main);
         else
@@ -118,6 +115,5 @@ void connectionfisherclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reaso
         cleanupMain(t, ls, reason);
     else if (ls->role == kConnectionFisherClientRoleChild)
         cleanupChild(t, ls, reason);
-    bufferqueueDestroy(&ls->pending_up);
     lineZeroState(ls, sizeof(*ls));
 }

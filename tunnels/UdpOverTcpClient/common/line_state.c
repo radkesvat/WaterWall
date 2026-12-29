@@ -2,13 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-void udpovertcpclientLinestateInitialize(udpovertcpclient_lstate_t *ls, buffer_pool_t *pool, bool splice_output)
-{
-    spliceframereaderInit(&ls->input, pool, kHeaderSize, 0, kReadChargeLimit, splice_output);
-    ls->size_drop_log       = (log_rate_limiter_t) {0};
-    ls->last_rejected_bytes = 0;
-}
-
 void udpovertcpclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     discard                         reason;
@@ -21,7 +14,6 @@ void udpovertcpclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reaso
              report.total,
              ls->last_rejected_bytes,
              (unsigned) kMaxAllowedUDPPacketLength);
-    spliceframereaderDestroy(&ls->input);
     lineZeroState(ls, sizeof(*ls));
 }
 

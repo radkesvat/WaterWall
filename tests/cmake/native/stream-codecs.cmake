@@ -13,7 +13,7 @@ foreach(side IN ITEMS Client Server)
     waterwall_add_native_executable(${target} SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/keepalive/keepalive_splice_test.c ${WATERWALL_LINE_FAILURE_WW_SOURCES})
     target_link_libraries(${target} PRIVATE KeepAlive${side} ww)
     target_link_options(${target} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-      "-Wl,--wrap=read" "-Wl,--wrap=bufferqueueReserveExtra")
+      "-Wl,--wrap=read")
     if(side STREQUAL "Server")
       target_compile_definitions(${target} PRIVATE TEST_KEEPALIVE_SERVER=1)
     else()
@@ -33,11 +33,20 @@ foreach(side IN ITEMS Client Server)
     endif()
     target_link_libraries(${target} PRIVATE ww)
     target_link_options(${target} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
-      "-Wl,--wrap=read" "-Wl,--wrap=bufferqueueReserveExtra")
+      "-Wl,--wrap=read")
     target_link_libraries(${target} PRIVATE ww_test_support)
     add_waterwall_unit_test(waterwall.keepalive${side_lower}_no_splice_unit ${target} "unit;tunnels;keepalive;no-splice;framing;lifetime")
   endif()
 endforeach()
+
+if(LINUX AND TARGET Bgp4Server AND TARGET SpeedLimit AND TARGET DomainResolver)
+  waterwall_add_native_executable(bgp4_flow_test SUPPORT SOURCES
+    ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/bgp/bgp4_flow_test.c
+    ${WATERWALL_LINE_FAILURE_WW_SOURCES})
+  target_link_libraries(bgp4_flow_test PRIVATE Bgp4Server SpeedLimit DomainResolver ww)
+  target_link_options(bgp4_flow_test PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS} "-Wl,--wrap=getHRTimeUs")
+  add_waterwall_unit_test(waterwall.bgp4_flow_unit bgp4_flow_test "unit;tunnels;bgp4;speedlimit;dns;flow;lifetime")
+endif()
 
 if(TARGET Bgp4Client AND TARGET Bgp4Server)
   waterwall_add_native_executable(bgp4_large_stream_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/bgp/bgp4_large_stream_test.c ${WATERWALL_LINE_FAILURE_WW_SOURCES})

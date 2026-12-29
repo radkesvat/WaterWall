@@ -1,6 +1,5 @@
 add_library(PingServer STATIC
                     instance/create.c
-                    instance/api.c
                     instance/node.c
 )
 

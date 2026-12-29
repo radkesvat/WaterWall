@@ -65,7 +65,7 @@ def main():
                 receive_stream(stream, b"stream reply")
             if stream.recv(1):
                 raise RuntimeError("expected EOF after backend close")
-        exchange(client, backend, b"surviving binding", origin)
+        exchange(client, backend, b"surviving socket", origin)
 
 
 if __name__ == "__main__":

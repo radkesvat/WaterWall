@@ -1,6 +1,6 @@
 #include "structure.h"
 
-#include "routed_payload.h"
+#include "tunnel_flow_advanced.h"
 
 #include "loggers/network_logger.h"
 #include "port_registry.h"
@@ -85,13 +85,13 @@ bool ctpUdpOpenFlow(tunnel_t *t, line_t *l, ctp_lstate_t *ls, const ip_addr_t *d
     }
 
     ls->netif_ctx = ctx;
-    ls->udp_pcb  = pcb;
-    ls->flow_key = (ctp_flow_key_t) {
-        .remote_addr_network = ip_2_ip4(dest_ip)->addr,
-        .local_addr_network  = ip4_addr_get_u32(&ts->source_ip),
-        .remote_port         = dest_port,
-        .local_port          = pcb->local_port,
-        .protocol            = IP_PROTO_UDP,
+    ls->udp_pcb   = pcb;
+    ls->flow_key  = (ctp_flow_key_t) {
+         .remote_addr_network = ip_2_ip4(dest_ip)->addr,
+         .local_addr_network  = ip4_addr_get_u32(&ts->source_ip),
+         .remote_port         = dest_port,
+         .local_port          = pcb->local_port,
+         .protocol            = IP_PROTO_UDP,
     };
 
     if (! ctpFlowRegister(t, ls, pcb, IP_PROTO_UDP))
@@ -248,18 +248,9 @@ void ctpUdpRecvCallback(void *arg, struct udp_pcb *upcb, struct pbuf *p, const i
         return;
     }
 
-    // A packet can arrive before the dispatcher withdraws a Pause on a closing line.
+    // Recheck the deadline before allocating and posting the datagram.
     if (! tunnelDispatchAdmitCallback(l, ls->tunnel) || ! tunnelCanSend(ls->tunnel, l, false))
     {
-        pbuf_free(p);
-        return;
-    }
-
-    if (ls->read_paused)
-    {
-        // Version 1 backpressure for UDP is intentionally lossy: queueing here
-        // would grow without bound for a peer that never drains.
-        LOGD("ConnectionToPackets: dropping a datagram while the previous node is paused");
         pbuf_free(p);
         return;
     }
@@ -272,7 +263,6 @@ void ctpUdpRecvCallback(void *arg, struct udp_pcb *upcb, struct pbuf *p, const i
     pbuf_free(p);
 
     /* UDP is intentionally lossy when the worker queue refuses admission. */
-    const line_task_submit_result_e result =
-        lineScheduleRoutedTaskWithBuf(l, ctpDeliverPayloadTask, 0, ls->tunnel, buf, NULL);
+    const line_task_submit_result_e result = lineScheduleTaskWithBuf(l, ctpDeliverPayloadTask, ls->tunnel, buf, NULL);
     discard result;
 }

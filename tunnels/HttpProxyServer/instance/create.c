@@ -17,43 +17,37 @@ tunnel_t *httpproxyserverTunnelCreate(node_t *node)
     hps_tstate_t *ts   = tunnelGetState(t);
     t->fnInitU         = httpproxyserverTunnelUpstreamInit;
     t->fnFinishU       = httpproxyserverTunnelUpstreamFinish;
+    t->onProtocolProgress = hpsProgress;
+    t->onRetryUpstream    = hpsProgress;
+    t->onRetryDownstream  = hpsProgress;
     t->onLineCleanup   = hpsCleanupLine;
     t->fnPayloadU      = httpproxyserverTunnelUpstreamPayload;
-    t->fnPauseU        = httpproxyserverTunnelUpstreamPause;
-    t->fnResumeU       = httpproxyserverTunnelUpstreamResume;
     t->fnEstD          = httpproxyserverTunnelDownstreamEst;
     t->fnFinishD       = httpproxyserverTunnelDownstreamFinish;
     t->fnPayloadD      = httpproxyserverTunnelDownstreamPayload;
-    t->fnPauseD        = httpproxyserverTunnelDownstreamPause;
-    t->fnResumeD       = httpproxyserverTunnelDownstreamResume;
-    t->onChain         = httpproxyserverTunnelOnChain;
-    t->onPrepare       = httpproxyserverTunnelOnPrepair;
-    t->onWorkerQuiesce = httpproxyserverTunnelOnWorkerQuiesce;
+    t->onPrepare          = httpproxyserverTunnelOnPrepare;
     t->onDestroy       = httpproxyserverTunnelDestroy;
     if (! hpsParseSettings(ts, node))
     {
         LOGF("HttpProxyServer: invalid settings, authentication selection, or missing next node");
         goto fail;
     }
-    ts->worker_count = getWorkersCount();
-    ts->workers      = memoryAllocateZero(sizeof(*ts->workers) * ts->worker_count);
+    t->required_input_upstream = t->required_input_downstream = max(ts->max_header, kHpsTrailerLimit);
     if (ts->auth_mode == kHpsAuthTracked)
     {
-        if (! nodeConfigureChild(&ts->controller_node,
-                                 nodeUserControllerGet(),
-                                 node,
-                                 ".user-controller",
-                                 kNodeChildLinkOwnerNext,
-                                 node->node_settings_json))
+        if (! nodeConfigureChild(
+                &ts->controller_node, nodeUserControllerGet(), node, ".user-controller", node->node_settings_json))
             goto fail;
         ts->controller = nodemanagerCreateTunnelInstance(&ts->controller_node);
         if (! ts->controller)
             goto fail;
         usercontrollerSetPayloadModeResolver(ts->controller, t, httpproxyserverResolvePayloadMode);
-        ts->controller_node.instance = ts->controller;
+        ts->controller_node.instance              = ts->controller;
         ts->controller_node.layer_group_prev_node = kNodeLayer4Stream;
         ts->controller_node.layer_group_next_node = kNodeLayer4Stream;
     }
+    if (ts->controller != NULL || ts->fallback_node != NULL)
+        t->onDescribe = httpproxyserverTunnelDescribe;
     return t;
 fail:
     httpproxyserverTunnelDestroy(t, NULL);

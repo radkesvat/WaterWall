@@ -2,7 +2,7 @@
  * Covers: packetgenerator orderly shutdown; the explicit inputs, callbacks and expected results below
  * define this suite.
  * Cases: caseHealthyWorkerArmsTheTimer, caseDownstreamFinishCancelsPendingTimer,
- * caseReentrantFinishStopsReadyBatch, caseDeadlineTimerFailure,
+ * caseReentrantFinishStopsReadyBatch, casePauseAndResume, caseDeadlineTimerFailure,
  * caseDueDeadlineTimerRearmAfterStopRequest, caseRefusedHandoffAborts
  * CTest: waterwall.packetgenerator_orderly_shutdown_test_unit
  */
@@ -26,8 +26,8 @@
 // wtimerAdd injection
 // ---------------------------------------------------------------------------
 
-static bool g_timer_fails                  = false;
-static bool g_timer_reset_requests_stop    = false;
+static bool g_timer_fails               = false;
+static bool g_timer_reset_requests_stop = false;
 
 wtimer_t *__real_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uint32_t repeat);
 wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uint32_t repeat);
@@ -48,7 +48,7 @@ bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
     if (g_timer_reset_requests_stop)
     {
         g_timer_reset_requests_stop = false;
-        twfRequire(wloopCloseNormalAdmission(weventGetLoop(timer)), "failed to request stop before timer reset");
+        twfRequire(wloopRequestQuiesce(weventGetLoop(timer)), "failed to request stop before timer reset");
     }
     return __real_wtimerReset(timer, timeout_ms);
 }
@@ -73,9 +73,7 @@ typedef struct packetgenerator_fixture_s
     tunnel_t                      *next;
     tunnel_chain_t                *chain;
     line_t                        *packet_line;
-    packetgenerator_worker_state_t worker_slots[1];
-    packetgenerator_source_range_t source_ranges[1];
-    uint8_t                        packet_bytes[2];
+    packetgenerator_worker_state_t *worker_slots;
     worker_t                       worker;
 } packetgenerator_fixture_t;
 
@@ -89,48 +87,48 @@ static void fixtureSetup(packetgenerator_fixture_t *fixture)
     fixture->next = twfCreateNextTunnel(&fixture->trace);
     tunnelBind(fixture->sender, fixture->next);
 
-    fixture->sender->fnEstD    = packetgeneratorTunnelDownstreamEst;
-    fixture->sender->fnPauseD  = packetgeneratorTunnelDownstreamPause;
-    fixture->sender->fnResumeD = packetgeneratorTunnelDownstreamResume;
-    fixture->sender->fnFinishD = packetgeneratorTunnelDownstreamFinish;
-    tunnel_t *path[]           = {fixture->sender, fixture->next};
-    fixture->chain             = twfChainCreate(path, ARRAY_SIZE(path), true);
-    fixture->packet_line       = tunnelchainGetWorkerPacketLine(fixture->chain, 0);
+    fixture->sender->fnEstD          = packetgeneratorTunnelDownstreamEst;
+    fixture->sender->fnPacketPauseD  = packetgeneratorTunnelDownstreamPause;
+    fixture->sender->fnPacketResumeD = packetgeneratorTunnelDownstreamResume;
+    fixture->sender->fnFinishD       = packetgeneratorTunnelDownstreamFinish;
+    tunnel_t *path[]                 = {fixture->sender, fixture->next};
+    fixture->chain                   = twfChainCreate(path, ARRAY_SIZE(path), true);
+    fixture->packet_line             = tunnelchainGetWorkerPacketLine(fixture->chain, 0);
     tunnelNextUpstreamInit(fixture->sender, fixture->packet_line);
 
     packetgenerator_tstate_t *state = tunnelGetState(fixture->sender);
     state->duration_ms              = kTestDurationMs;
-    state->total_packets            = 2;
-    state->source_ranges            = fixture->source_ranges;
+    state->source_ranges            = memoryAllocateZero(sizeof(*state->source_ranges));
+    state->source_ranges[0]         = (packetgenerator_source_range_t) {.base_host = UINT32_C(0xC6336401), .count = 2};
     state->source_range_count       = 1;
-    state->source_count             = 1;
-    state->packets_per_ip           = 2;
-    state->protocol_mode            = kPacketGeneratorProtocolIcmp;
-    state->fixed_packet_length      = 1;
-    state->bytes_per_source         = sizeof(fixture->packet_bytes);
-    state->bytes_per_source_repeat  = 1;
-    state->packet_bytes             = fixture->packet_bytes;
-    state->workers_count            = 1;
-    state->active_workers           = 1;
-    state->workers                  = fixture->worker_slots;
-    // Same monotonic base packetgeneratorPrepareRuntime publishes, so no time has
-    // elapsed against the schedule yet.
+    state->source_count             = 2;
+    state->packets_per_ip           = 1;
+    state->protocol_mode            = kPacketGeneratorProtocolUdp;
+    state->src_port                 = 40123;
+    state->dest_port                = 40234;
+    state->dest_addr_host           = UINT32_C(0xC0000201);
+    state->dest_addr_network        = lwip_htonl(state->dest_addr_host);
+    packetgeneratorPrepareRuntime(fixture->sender);
+    twfRequire(state->total_packets == 2 && state->workers != NULL, "failed to prepare two source packets");
+    fixture->worker_slots    = state->workers;
     state->schedule_start_ms = getHRTimeUs() / 1000U;
 
     // This worker owns only packet 1, whose deadline is the full duration away,
     // so the very first loop iteration has to wait rather than send.
     packetgenerator_worker_state_t *slot = &fixture->worker_slots[0];
-    slot->tunnel                         = fixture->sender;
-    slot->wid                            = 0;
     slot->packet_index_begin             = 1;
-    slot->packet_index_end               = 2;
     slot->next_packet_index              = 1;
 
     fixture->worker.wid  = 0;
     fixture->worker.loop = getWorkerLoop(0);
+}
 
-    fixture->source_ranges[0].base_host = UINT32_C(0xC6336401);
-    fixture->source_ranges[0].count     = 1;
+static void setElapsedSchedule(packetgenerator_tstate_t *state)
+{
+    // Both packets must be due before feedback arrives, even on a freshly booted runner.
+    const uint64_t now_ms    = getHRTimeUs() / 1000U;
+    state->duration_ms       = 1;
+    state->schedule_start_ms = (now_ms > 2U) ? (now_ms - 2U) : 0;
 }
 
 static void fixtureTeardown(packetgenerator_fixture_t *fixture)
@@ -140,7 +138,7 @@ static void fixtureTeardown(packetgenerator_fixture_t *fixture)
     twfRequire(lineIsAlive(fixture->packet_line), "worker released its packet line");
     twfChainDestroy(fixture->chain);
     tunnelDestroy(fixture->next);
-    tunnelDestroy(fixture->sender);
+    packetgeneratorTunnelDestroy(fixture->sender, wwLifecycleProcessShutdown());
     twfWorkerEnvTeardown(&fixture->env);
 }
 
@@ -209,12 +207,14 @@ static void caseDownstreamFinishCancelsPendingTimer(void)
 
 static unsigned g_feedback_count;
 
-static void finishSenderDuringPayload(tunnel_t *next, line_t *l, sbuf_t *buf)
+static input_result_t finishSenderDuringPayload(tunnel_t *next, line_t *l, input_t *input)
 {
-    twfNextPayload(next, l, buf);
+    sbuf_t *buf = inputTake(input);
+    twfRecordNextPayload(next, l, buf);
     for (unsigned i = 0; i < g_feedback_count; ++i)
         tunnelPrevDownstreamEst(next, l);
     tunnelPrevDownstreamFinish(next, l);
+    return kInputReady;
 }
 
 static void caseReentrantFinishStopsReadyBatch(unsigned feedback, bool final_packet)
@@ -228,17 +228,15 @@ static void caseReentrantFinishStopsReadyBatch(unsigned feedback, bool final_pac
     packetgenerator_tstate_t       *state = tunnelGetState(fixture.sender);
     packetgenerator_worker_state_t *slot  = &fixture.worker_slots[0];
 
-    const uint64_t now_ms    = getHRTimeUs() / 1000U;
-    state->duration_ms       = 1;
-    state->schedule_start_ms = (now_ms > 2U) ? (now_ms - 2U) : 0;
+    setElapsedSchedule(state);
     slot->packet_index_begin = 0;
     slot->packet_index_end   = 2;
     slot->next_packet_index  = 0;
 
     if (final_packet)
         slot->packet_index_end = 1;
-    g_feedback_count          = feedback;
-    fixture.next->fnPayloadU  = finishSenderDuringPayload;
+    g_feedback_count         = feedback;
+    fixture.next->fnPayloadU = finishSenderDuringPayload;
 
     packetgeneratorStartWorker(&fixture.worker, fixture.sender, NULL, NULL);
 
@@ -267,16 +265,26 @@ static void caseReentrantFinishStopsReadyBatch(unsigned feedback, bool final_pac
     fixtureTeardown(&fixture);
 }
 
-static void pauseFromFirstPacket(tunnel_t *next, line_t *packet, sbuf_t *buf)
+static input_result_t pauseFromFirstPacket(tunnel_t *next, line_t *packet, input_t *input)
 {
-    twfNextPayload(next, packet, buf);
+    sbuf_t        *buf   = inputTake(input);
+    const uint8_t *bytes = sbufGetRawPtr(buf);
+    twfRequire(sbufGetLength(buf) == kPacketGeneratorUdpPacketLength && bytes[9] == IP_PROTO_UDP &&
+                   GET_BE32(bytes + 12) == UINT32_C(0xC6336401) + twfTrace(next)->next_payload &&
+                   GET_BE32(bytes + 16) == UINT32_C(0xC0000201) && GET_BE16(bytes + 20) == 40123 &&
+                   GET_BE16(bytes + 22) == 40234,
+               "generated datagram lost its endpoints or arrived out of order");
+    twfRequire(lineGetSourceAddressContext(packet)->port == 0 && lineGetDestinationAddressContext(packet)->port == 0,
+               "generator copied packet ports onto the shared worker line");
+    twfRecordNextPayload(next, packet, buf);
     if (twfTrace(next)->next_payload == 1)
     {
         for (unsigned i = 0; i < kTunnelDispatchQuantum; ++i)
             tunnelPrevDownstreamEst(next, packet);
-        tunnelPrevDownstreamPause(next, packet);
-        tunnelPrevDownstreamPause(next, packet);
+        tunnelPacketPrevDownstreamPause(next, packet);
+        tunnelPacketPrevDownstreamPause(next, packet);
     }
+    return kInputReady;
 }
 
 static void casePauseAndResume(bool stop)
@@ -287,20 +295,19 @@ static void casePauseAndResume(bool stop)
     packetgenerator_worker_state_t *slot  = &fixture.worker_slots[0];
     packetgenerator_tstate_t       *state = tunnelGetState(fixture.sender);
     slot->packet_index_begin              = 0;
-    state->schedule_start_ms              = 0;
-    state->duration_ms                    = 1; // Both packets are due, also on a host that has just started.
-    fixture.next->fnPayloadU              = pauseFromFirstPacket;
-    tunnelPrevDownstreamPause(fixture.next, fixture.packet_line);
+    setElapsedSchedule(state);
+    fixture.next->fnPayloadU = pauseFromFirstPacket;
+    tunnelPacketPrevDownstreamPause(fixture.next, fixture.packet_line);
     packetgeneratorStartWorker(&fixture.worker, fixture.sender, NULL, NULL);
     twfRequireEqualU32(fixture.trace.next_payload, 0, "startup ignored an early Pause");
-    tunnelPrevDownstreamResume(fixture.next, fixture.packet_line);
-    tunnelPrevDownstreamResume(fixture.next, fixture.packet_line);
+    tunnelPacketPrevDownstreamResume(fixture.next, fixture.packet_line);
+    tunnelPacketPrevDownstreamResume(fixture.next, fixture.packet_line);
     discard wloopProcessEvents(fixture.env.loop, 0);
     twfRequireEqualU32(fixture.trace.next_payload, 1, "producer sent ahead of queued Pause");
     discard wloopProcessEvents(fixture.env.loop, 0);
     twfRequireEqualU32(fixture.trace.next_payload, 1, "producer resumed without permission");
-    tunnelPrevDownstreamResume(fixture.next, fixture.packet_line);
-    tunnelPrevDownstreamResume(fixture.next, fixture.packet_line);
+    tunnelPacketPrevDownstreamResume(fixture.next, fixture.packet_line);
+    tunnelPacketPrevDownstreamResume(fixture.next, fixture.packet_line);
     if (stop)
         packetgeneratorTunnelOnWorkerQuiesce(fixture.sender, 0, wwLifecycleProcessShutdown());
     discard wloopProcessEvents(fixture.env.loop, 0);

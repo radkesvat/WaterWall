@@ -11,10 +11,11 @@ typedef struct httpserver_h1_request_info_s
     char        upgrade_value[256];
     char        http2_settings[512];
     char        sec_websocket_key[128];
-    char        sec_websocket_protocol[256];
     char        origin[512];
+    size_t      websocket_subprotocol_length;
 
     httpserver_h1_framing_t framing;
+
     bool    connection_upgrade;
     bool    connection_http2_settings;
     bool    has_upgrade_header;
@@ -22,7 +23,7 @@ typedef struct httpserver_h1_request_info_s
     bool    upgrade_websocket;
     bool    has_http2_settings;
     bool    has_sec_websocket_key;
-    bool    has_sec_websocket_protocol;
+    bool    websocket_subprotocol_matches;
     bool    has_origin;
     bool    has_sec_websocket_version;
     int     sec_websocket_version;
@@ -273,7 +274,7 @@ bool httpserverAcceptRequestFraming(tunnel_t *t, line_t *l, const char *fields, 
     return false;
 }
 
-static bool parseHttp1RequestHeaders(const char *fields, httpserver_h1_request_info_t *info)
+static bool parseHttp1RequestHeaders(const char *fields, const char *subprotocol, httpserver_h1_request_info_t *info)
 {
     char *tmp  = stringDuplicate(fields + 2);
     char *line = tmp;
@@ -354,8 +355,9 @@ static bool parseHttp1RequestHeaders(const char *fields, httpserver_h1_request_i
             }
             else if (stringAsciiCaseEquals(key, "Sec-WebSocket-Protocol"))
             {
-                info->has_sec_websocket_protocol = true;
-                snprintf(info->sec_websocket_protocol, sizeof(info->sec_websocket_protocol), "%s", value);
+                info->websocket_subprotocol_length += strlen(value);
+                if (! info->websocket_subprotocol_matches)
+                    info->websocket_subprotocol_matches = httpserverOffersWebSocketSubprotocol(value, subprotocol);
             }
             else if (stringAsciiCaseEquals(key, "Origin"))
             {
@@ -461,9 +463,7 @@ static bool validateWebSocketHttp1Request(const httpserver_tstate_t *ts, const h
         return false;
     }
 
-    if (ts->websocket_subprotocol != NULL &&
-        (! info->has_sec_websocket_protocol ||
-         ! stringAsciiCaseContainsToken(info->sec_websocket_protocol, ts->websocket_subprotocol)))
+    if (ts->websocket_subprotocol != NULL && ! info->websocket_subprotocol_matches)
     {
         LOGW("HttpServer: websocket subprotocol mismatch");
         return false;
@@ -492,7 +492,8 @@ bool httpserverTransportDetectRuntimeProtocol(tunnel_t *t, line_t *l, httpserver
         return httpserverTransportEnsureHttp2Session(t, l, ls);
     }
 
-    size_t len = bufferstreamGetLength(&ls->in_stream);
+    stream_input_t *wire = inputStream(tunnelInput(t, l, true));
+    size_t          len  = streamAvailable(wire);
     if (len == 0)
     {
         return true;
@@ -500,8 +501,9 @@ bool httpserverTransportDetectRuntimeProtocol(tunnel_t *t, line_t *l, httpserver
 
     size_t probe_len = min(len, (size_t) HTTP2_MAGIC_LEN);
 
-    uint8_t probe_buf[HTTP2_MAGIC_LEN];
-    bufferstreamCopyBytesAt(&ls->in_stream, 0, probe_buf, probe_len);
+    const uint8_t *probe_buf = streamPeek(wire, probe_len);
+    if (! probe_buf)
+        return false;
 
     bool magic_prefix = (memoryCompare(probe_buf, HTTP2_MAGIC, probe_len) == 0);
 
@@ -536,7 +538,8 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
 
     char  *header_text;
     size_t header_end;
-    if (! http1PeekHeader(&ls->in_stream, &header_text, &header_end))
+    stream_input_t *wire = inputStream(tunnelInput(t, l, true));
+    if (! http1PeekHeader(wire, &header_text, &header_end))
     {
         LOGE("HttpServer: invalid or oversized HTTP/1.1 request header");
         return false;
@@ -544,20 +547,20 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
     if (header_text == NULL)
         return true;
 
-    lineReuseBuffer(l, bufferstreamReadExact(&ls->in_stream, header_end));
+    streamConsume(wire, header_end);
 
+    httpserver_tstate_t         *ts     = tunnelGetState(t);
     httpserver_h1_request_info_t info   = {0};
     const char                  *fields = httpserverParseRequestLine(header_text, &info.method, &info.path);
 
     if (fields == NULL || ! httpserverAcceptRequestFraming(t, l, fields, &info.framing) ||
-        ! parseHttp1RequestHeaders(fields, &info))
+        ! parseHttp1RequestHeaders(fields, ts->websocket_subprotocol, &info))
     {
         memoryFree(header_text);
         LOGE("HttpServer: invalid HTTP/1.1 request headers");
         return false;
     }
 
-    httpserver_tstate_t *ts = tunnelGetState(t);
     if (ts->websocket_enabled)
     {
         if (ts->verbose)
@@ -569,7 +572,7 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
                  httpserverLogTextBytes(info.path),
                  httpserverLogTextBytes(info.host),
                  httpserverLogTextBytes(info.has_origin ? info.origin : NULL),
-                 httpserverLogTextBytes(info.has_sec_websocket_protocol ? info.sec_websocket_protocol : NULL),
+                 info.websocket_subprotocol_length,
                  boolToTrueFalse(info.framing.mode == kHttpServerH1BodyChunked),
                  info.framing.length);
         }
@@ -634,9 +637,6 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
             ls->runtime_proto = kHttpServerRuntimeUpgradedRaw;
             if (! sendSwitchingProtocols(t, l, protocol, NULL) || ! httpserverServiceStart(t, l))
                 return false;
-            while (! bufferstreamIsEmpty(&ls->in_stream))
-                if (! httpserverForwardUpstreamPayload(t, l, ls, bufferstreamTakeChunk(&ls->in_stream)))
-                    return false;
             return true;
         }
         /* Send 101 before initial HTTP/2 output. The caller feeds any
@@ -660,27 +660,24 @@ bool httpserverTransportHandleHttp1RequestHeaderPhase(tunnel_t *t, line_t *l, ht
 
 bool httpserverTransportDrainHttp1ChunkedRequestBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
 {
-    while (true)
+    sbuf_t *body = NULL;
+    switch (httpChunkDecoderStep(&ls->chunk_decoder, inputStream(tunnelInput(t, l, true)), &body))
     {
-        sbuf_t *body = NULL;
-        switch (httpChunkDecoderStep(&ls->chunk_decoder, &ls->in_stream, &body))
-        {
-        case kHttpChunkNeedMore:
-            return true;
-        case kHttpChunkError:
-            LOGW("HttpServer: invalid or oversized chunk framing");
-            return false;
-        case kHttpChunkDone:
-            ls->h1_request_finished = true;
-            if (httpserverRequestEndReflectsFinish(ls))
-                httpserverSplitFinishRequest(t, ls->split_main_line);
-            return true;
-        case kHttpChunkData:
-            if (! httpserverForwardUpstreamPayload(t, l, ls, body))
-                return false;
-            break;
-        }
+    case kHttpChunkNeedMore:
+        return true;
+    case kHttpChunkDone:
+        ls->h1_request_finished = true;
+        if (httpserverRequestEndReflectsFinish(ls))
+            httpserverSplitFinishRequest(t, ls->split_main_line);
+        return true;
+    case kHttpChunkData:
+        return httpserverForwardUpstreamPayload(t, l, ls, body);
+    case kHttpChunkError:
+        LOGW("HttpServer: invalid or oversized chunk framing");
+        return false;
     }
+    assert(false);
+    return false;
 }
 
 bool httpserverTransportDrainHttp1RequestBody(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
@@ -705,24 +702,19 @@ bool httpserverTransportDrainHttp1RequestBody(tunnel_t *t, line_t *l, httpserver
         return httpserverTransportDrainHttp1ChunkedRequestBody(t, l, ls);
     }
 
-    while (ls->h1_body_remaining > 0)
+    if (ls->h1_body_remaining > 0)
     {
-        size_t available = bufferstreamGetLength(&ls->in_stream);
-        if (available == 0)
-        {
+        stream_input_t *wire      = inputStream(tunnelInput(t, l, true));
+        const size_t    available = min(streamAvailable(wire), (size_t) kHttpReceiveSliceBytes);
+        if (! available)
             return true;
-        }
-
-        uint64_t to_read64 = min((uint64_t) available, (uint64_t) ls->h1_body_remaining);
-        size_t   to_read   = (size_t) to_read64;
-
-        sbuf_t *buf = bufferstreamReadExact(&ls->in_stream, to_read);
-        ls->h1_body_remaining -= (int64_t) to_read;
-
-        if (! httpserverForwardUpstreamPayload(t, l, ls, buf))
-        {
+        const size_t n   = (size_t) min((uint64_t) available, (uint64_t) ls->h1_body_remaining);
+        sbuf_t      *buf = streamTakeBytes(wire, n);
+        if (! buf)
             return false;
-        }
+        ls->h1_body_remaining -= (int64_t) n;
+        if (! httpserverForwardUpstreamPayload(t, l, ls, buf))
+            return false;
     }
 
     if (ls->h1_body_remaining == 0 && ! ls->next_finished)

@@ -8,6 +8,7 @@
         "packet-mode": true,
         "packet-start-immediately": true,
         "packet-start-delay-ms": 100,
+        "split-payload-delay-ms": 20,
         "packet-ipv4": {
           "source-ip": "10.91.0.1",
           "dest-ip": "10.91.0.2",

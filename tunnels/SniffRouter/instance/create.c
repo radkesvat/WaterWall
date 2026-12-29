@@ -268,10 +268,8 @@ tunnel_t *sniffrouterTunnelCreate(node_t *node)
 
     t->fnInitU    = &sniffrouterTunnelUpstreamInit;
     t->onLineCleanup = sniffrouterCleanup;
-    t->fnPayloadU = &sniffrouterTunnelUpstreamPayload;
-    t->fnPauseU   = &sniffrouterTunnelUpstreamPause;
-    t->fnResumeU     = &sniffrouterTunnelUpstreamResume;
-    t->onChain    = &sniffrouterTunnelOnChain;
+    t->fnPayloadU    = &sniffrouterTunnelUpstreamPayload;
+    t->onDescribe    = &sniffrouterTunnelDescribe;
     t->onDestroy  = &sniffrouterTunnelDestroy;
 
     if (! nodeHasNext(node))
@@ -307,6 +305,8 @@ tunnel_t *sniffrouterTunnelCreate(node_t *node)
         goto fail;
     }
 
+    if (ts->routes_count)
+        t->required_input_upstream = kRouterInputMaxPrefix;
     return t;
 
 fail:

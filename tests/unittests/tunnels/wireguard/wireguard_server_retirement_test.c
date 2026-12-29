@@ -2,6 +2,7 @@
  * Explicit message holds overlap old ingress, reverse output and inner affinity
  * with the range barrier; all production callbacks and cleanup paths run. */
 #include "devices/device_flow_affinity.h"
+#include "tunnel_flow_advanced.h"
 #include "wireguard_server_fixture.h"
 #include "wloop_internal.h"
 
@@ -40,6 +41,24 @@ static bool holdMessage(wid_t wid, WorkerMessageCallback run, WorkerMessageClean
     held[held_count++] = (held_t) {.wid = wid, .run = run, .cancel = cancel, .args = {a, b, c}};
     return true;
 }
+
+// Line tasks use the timed API even for zero delay. Its internal call to the
+// force-queue function is in the same object file, so the linker cannot wrap it.
+worker_message_submit_result_e __real_sendWorkerMessageTimedWithCleanup(wid_t, WorkerMessageCallback,
+                                                                        WorkerMessageCleanupCallback, uint32_t, void *,
+                                                                        void *, void *);
+worker_message_submit_result_e __wrap_sendWorkerMessageTimedWithCleanup(wid_t, WorkerMessageCallback,
+                                                                        WorkerMessageCleanupCallback, uint32_t, void *,
+                                                                        void *, void *);
+worker_message_submit_result_e __wrap_sendWorkerMessageTimedWithCleanup(wid_t wid, WorkerMessageCallback run,
+                                                                        WorkerMessageCleanupCallback cancel,
+                                                                        uint32_t delay_ms, void *a, void *b, void *c)
+{
+    if (delay_ms == 0 && wg_submit_hook && wg_submit_hook(wid, run, cancel, a, b, c))
+        return kWorkerMessageSubmitAccepted;
+    return __real_sendWorkerMessageTimedWithCleanup(wid, run, cancel, delay_ms, a, b, c);
+}
+
 static void runMessage(void *userdata)
 {
     held_t *job = userdata;
@@ -273,14 +292,14 @@ static void caseServerInitiatedRecoveryVariant(recovery_pressure_case_t kind)
         /* A new key may become usable during Pause. The next fresh datagram or
          * timer tick after Resume must respect the occupied slot and dispatch capacity. */
         discard tosSetCurrentWorker(1);
-        tunnelNextUpstreamPause(f.adapter, f.ingress[1]);
+        tunnelHoldPressure(f.adapter, f.ingress[1], false);
         discard tosSetCurrentWorker(0);
         wgServerFixtureExchange(&f);
         twfRequire(wireguardCommonPeerCanSend(peer) && f.state->binding_head->pending == first &&
                        f.state->pending_rekey_bytes == first_charge && f.delivered == 0,
                    "response during Pause failed to install a key and retain the original packet");
         discard tosSetCurrentWorker(1);
-        tunnelNextUpstreamResume(f.adapter, f.ingress[1]);
+        tunnelReleaseDownstreamInput(f.adapter, f.ingress[1]);
         discard tosSetCurrentWorker(0);
         twfRequire(f.state->binding_head->pending == first && f.state->pending_rekey_bytes == first_charge &&
                        f.state->has_pending && f.delivered == 0 && f.client_count == 0 &&
@@ -644,7 +663,7 @@ static void scenario(wid_t workers)
     f.sink->onLineCleanup = NULL;
     lineUnref(published_retiring_flow);
     published_retiring_flow = NULL;
-    wg_submit_hook = NULL;
+    wg_submit_hook          = NULL;
     wireguardDeviceDestroy(&unaffected);
     wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
 }

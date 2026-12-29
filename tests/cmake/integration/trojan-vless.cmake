@@ -29,7 +29,7 @@ add_waterwall_integration_test(waterwall.trojan_local_password_router_tcp_loopba
 add_waterwall_expected_failure_integration_test(
   waterwall.trojan_local_password_router_rejects_wrong_password
   trojan_local_password_router_rejects_wrong_password
-  "stream aborted before verification settled"
+  "received finish before full response verification"
 )
 add_waterwall_integration_test(waterwall.trojan_fallback_invalid_probe_tcp_loopback trojan_fallback_invalid_probe_tcp_loopback)
 add_waterwall_integration_test(waterwall.trojan_sha224_dest_protocol_tcp_loopback trojan_sha224_dest_protocol_tcp_loopback)
@@ -53,7 +53,7 @@ add_waterwall_integration_test(waterwall.vless_local_username_router_tcp_loopbac
 add_waterwall_expected_failure_integration_test(
   waterwall.vless_local_username_router_rejects_wrong_password
   vless_local_username_router_rejects_wrong_password
-  "stream aborted before verification settled"
+  "received finish before full response verification"
 )
 add_waterwall_integration_test(waterwall.vless_fallback_invalid_probe_tcp_loopback vless_fallback_invalid_probe_tcp_loopback)
 add_waterwall_integration_test(waterwall.vless_uuid_udp_loopback vless_uuid_udp_loopback)

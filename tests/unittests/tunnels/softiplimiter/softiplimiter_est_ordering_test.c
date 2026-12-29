@@ -6,25 +6,7 @@
  */
 #include "SoftIpLimiter/structure.h"
 #include "fixtures/protocols/protocol_est_ordering_fixture.h"
-
-sbuf_t *__real_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second);
-
-sbuf_t *__wrap_sbufAppendMerge(buffer_pool_t *pool, sbuf_t *restrict first, sbuf_t *restrict second)
-{
-    sbuf_t *merged = __real_sbufAppendMerge(pool, first, second);
-    /* BufferPool's internal recycle bypasses the external reuse wrapper. */
-    twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, second);
-    if (! twfLedgerContains(g_twf_buffers.recycled, g_twf_buffers.recycled_count, second))
-        twfLedgerRemember(g_twf_buffers.recycled, &g_twf_buffers.recycled_count, second, "too many merged buffers");
-    if (merged != first)
-    {
-        twfLedgerForget(g_twf_buffers.live, &g_twf_buffers.live_count, first);
-        if (! twfLedgerContains(g_twf_buffers.live, g_twf_buffers.live_count, merged))
-            twfTrackAcquired(merged);
-    }
-    return merged;
-}
+#include "net/tunnel_flow_advanced.h"
 
 static void initEst(est_fixture_t *f, line_t *l)
 {
@@ -38,7 +20,7 @@ static void nestedInput(est_fixture_t *f, line_t *l)
     f->on_est = NULL;
     twfRequire(f->up_len == 18 && f->up[17] == 'A', "Est did not arrive between the original and queued input");
     tunnelUpstreamPayload(f->node, l, estBytes(l, "B", 1));
-    tunnelDownstreamPause(f->node, l);
+    tunnelHoldPressure(f->next, l, true);
 }
 
 static void nestedAfterFirst(est_fixture_t *f, line_t *l)
@@ -52,21 +34,13 @@ static void closeFromEst(est_fixture_t *f, line_t *l)
     tunnelCloseFrom(f->prev, l);
 }
 
-static void ownerLoss(tunnel_t *t, line_t *l)
-{
-    tunnelCloseFrom(t, l);
-}
-
 static void setup(est_fixture_t *f)
 {
     estFixtureSetup(f, sizeof(softiplimiter_tstate_t), sizeof(softiplimiter_lstate_t));
     f->node->fnInitU    = softiplimiterTunnelUpstreamInit;
     f->node->fnPayloadU = softiplimiterTunnelUpstreamPayload;
-    f->node->fnPayloadD = softiplimiterTunnelDownstreamPayload;
-    f->node->fnPauseU   = softiplimiterTunnelUpstreamPause;
-    f->node->fnResumeU  = softiplimiterTunnelUpstreamResume;
+    f->node->fnPayloadD    = softiplimiterTunnelDownstreamPayload;
     f->node->onLineCleanup = softiplimiterCleanup;
-    f->prev->fnPauseU   = ownerLoss;
 }
 
 static void testInitialOrder(bool passthrough, bool close)
@@ -186,64 +160,58 @@ static void pressureTrace(char event)
     pressure_trace[pressure_trace_length]   = '\0';
 }
 
+static void closeSource(tunnel_t *self, line_t *line)
+{
+    tunnelCloseFrom(self, line);
+}
+
 static void pressureInit(est_fixture_t *f, line_t *l)
 {
     pressureTrace('I');
+    twfRequire(tunnelConsumerPaused(f->next, l, false) == (pressure_action != kPressureCanceledBeforeInit),
+               "SoftIpLimiter successor did not inherit the current state");
     switch (pressure_action)
     {
     case kPressureResumeInInit:
-        tunnelUpstreamResume(f->node, l);
+        tunnelReleaseDownstreamInput(f->prev, l);
         break;
     case kPressurePauseInInit:
-        tunnelUpstreamPause(f->node, l);
+        tunnelHoldPressure(f->prev, l, false);
         break;
     case kPressurePauseResumeInInit:
-        tunnelUpstreamPause(f->node, l);
-        tunnelUpstreamResume(f->node, l);
+        tunnelHoldPressure(f->prev, l, false);
+        tunnelReleaseDownstreamInput(f->prev, l);
         break;
     case kPressureResumePauseInInit:
-        tunnelUpstreamResume(f->node, l);
-        tunnelUpstreamPause(f->node, l);
+        tunnelReleaseDownstreamInput(f->prev, l);
+        tunnelHoldPressure(f->prev, l, false);
+        break;
+    case kPressureNestedPayload:
+    case kPressureCloseInPause:
+    case kPressureFinishInPause:
+        twfRequire(((softiplimiter_lstate_t *) lineGetState(l, f->node))->next_init_submitted,
+                   "SoftIpLimiter missed the transition to relay before Init");
+        tunnelUpstreamPayload(f->node, l, estBytes(l, "B", 1));
+        if (pressure_action == kPressureCloseInPause)
+            tunnelCloseFrom(f->next, l);
+        else if (pressure_action == kPressureFinishInPause)
+            tunnelDownstreamEst(f->prev, l);
         break;
     case kPressureCloseInInit:
         tunnelCloseFrom(f->next, l);
         break;
     case kPressureFinishInInit:
-        tunnelUpstreamPause(f->prev, l);
+        tunnelDownstreamEst(f->prev, l);
         break;
     default:
         break;
     }
 }
 
-static void pressurePause(tunnel_t *t, line_t *l)
-{
-    est_fixture_t *f = estContext(t);
-    pressureTrace('U');
-    if (pressure_action == kPressureNestedPayload || pressure_action == kPressureCloseInPause ||
-        pressure_action == kPressureFinishInPause)
-    {
-        twfRequire(((softiplimiter_lstate_t *) lineGetState(l, f->node))->gate.opened,
-                   "SoftIpLimiter sent Pause before opening");
-        tunnelUpstreamPayload(f->node, l, estBytes(l, "B", 1));
-    }
-    if (pressure_action == kPressureCloseInPause)
-        tunnelCloseFrom(f->next, l);
-    else if (pressure_action == kPressureFinishInPause)
-        tunnelUpstreamPause(f->prev, l);
-}
-
-static void pressureResume(tunnel_t *t, line_t *l)
-{
-    discard t;
-    discard l;
-    pressureTrace('R');
-}
-
 static void pressurePayload(est_fixture_t *f, line_t *l)
 {
     pressureTrace('P');
-    if (pressure_action == kPressureNestedPayload && pressure_trace_length == 3)
+    if (pressure_action == kPressureNestedPayload && pressure_trace_length == 2)
         tunnelUpstreamPayload(f->node, l, estBytes(l, "C", 1));
 }
 
@@ -258,8 +226,7 @@ static void testStartupPressure(bool passthrough, startup_pressure_action_t acti
     ts->simultaneous_user_limit       = 1;
     ts->tolerance_ms                  = 60000;
     addresscontextSetIpAddress(lineGetSourceAddressContext(f.line), "192.0.2.1");
-    f.next->fnPauseU      = pressurePause;
-    f.next->fnResumeU     = pressureResume;
+    f.prev->fnEstD        = closeSource;
     f.on_init             = pressureInit;
     f.on_up               = pressurePayload;
     pressure_action       = action;
@@ -272,12 +239,12 @@ static void testStartupPressure(bool passthrough, startup_pressure_action_t acti
     if (passthrough)
         input[8] = 'x';
     tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, input, 8));
-    tunnelUpstreamPause(f.node, f.line);
-    tunnelUpstreamPause(f.node, f.line);
+    tunnelHoldPressure(f.prev, f.line, false);
+    tunnelHoldPressure(f.prev, f.line, false);
     if (action == kPressureCanceledBeforeInit || action == kPressureRenewedBeforeInit)
-        tunnelUpstreamResume(f.node, f.line);
+        tunnelReleaseDownstreamInput(f.prev, f.line);
     if (action == kPressureRenewedBeforeInit)
-        tunnelUpstreamPause(f.node, f.line);
+        tunnelHoldPressure(f.prev, f.line, false);
     twfRequire(f.init_count == 0 && pressure_trace_length == 0 && f.up_len == 0,
                "SoftIpLimiter notified an uninitialized next branch");
     tunnelUpstreamPayload(f.node, f.line, estBytes(f.line, input + 8, sizeof(input) - 9));
@@ -302,16 +269,20 @@ static void testStartupPressure(bool passthrough, startup_pressure_action_t acti
                        (! nested || memoryCompare(f.up + sizeof(input) - 1, "BC", 2) == 0),
                    "SoftIpLimiter pending Pause changed startup FIFO ordering");
         softiplimiter_lstate_t *ls = lineGetState(f.line, f.node);
-        twfRequire(ls->admitted == ! passthrough && ls->gate.opened && ! ls->gate.pause_latched,
-                   "SoftIpLimiter retained startup state after pressure replay");
+        twfRequire(ls->admitted == ! passthrough && ls->next_init_submitted &&
+                       tunnelConsumerPaused(f.node, f.line, false) == tunnelConsumerPaused(f.next, f.line, false) &&
+                       tunnelConsumerPaused(f.next, f.line, false) ==
+                           (action != kPressureCanceledBeforeInit && action != kPressureResumeInInit &&
+                            action != kPressurePauseResumeInInit),
+                   "SoftIpLimiter and its successor disagree after pressure replay");
         pressure_action       = kPressureRetained;
         pressure_trace_length = 0;
-        tunnelUpstreamPause(f.node, f.line);
-        tunnelUpstreamPause(f.node, f.line);
-        tunnelUpstreamResume(f.node, f.line);
-        tunnelUpstreamResume(f.node, f.line);
-        twfRequire(stringCompare(pressure_trace, "UURR") == 0,
-                   "SoftIpLimiter suppressed established repeated pressure notifications");
+        tunnelHoldPressure(f.prev, f.line, false);
+        tunnelHoldPressure(f.prev, f.line, false);
+        tunnelReleaseDownstreamInput(f.prev, f.line);
+        tunnelReleaseDownstreamInput(f.prev, f.line);
+        twfRequire(! tunnelConsumerPaused(f.next, f.line, false) && pressure_trace_length == 0,
+                   "repeated release left pressure or produced a callback");
         tunnelCloseFrom(f.prev, f.line);
     }
     twfRequireLineStateZeroed(f.line, f.node, "SoftIpLimiter retained state after pressure Finish");
@@ -334,19 +305,17 @@ int main(void)
     twfSetCase("startup pressure");
     for (unsigned passthrough = 0; passthrough < 2; ++passthrough)
     {
-        testStartupPressure(passthrough, kPressureRetained, "IUP");
+        testStartupPressure(passthrough, kPressureRetained, "IP");
         testStartupPressure(passthrough, kPressureCanceledBeforeInit, "IP");
-        testStartupPressure(passthrough, kPressureRenewedBeforeInit, "IUP");
-        testStartupPressure(passthrough, kPressureResumeInInit, "IUPR");
-        testStartupPressure(passthrough, kPressurePauseInInit, "IUPU");
-        testStartupPressure(passthrough, kPressurePauseResumeInInit, "IUPUR");
-        testStartupPressure(passthrough, kPressureResumePauseInInit, "IUPRU");
-        testStartupPressure(passthrough, kPressureNestedPayload, "IUPPP");
-        testStartupPressure(passthrough, kPressureCloseInPause, "IU");
-        testStartupPressure(passthrough, kPressureFinishInPause, "IUPRP");
+        testStartupPressure(passthrough, kPressureRenewedBeforeInit, "IP");
+        testStartupPressure(passthrough, kPressureResumeInInit, "IP");
+        testStartupPressure(passthrough, kPressurePauseInInit, "IP");
+        testStartupPressure(passthrough, kPressurePauseResumeInInit, "IP");
+        testStartupPressure(passthrough, kPressureResumePauseInInit, "IP");
+        testStartupPressure(passthrough, kPressureNestedPayload, "IPPP");
+        testStartupPressure(passthrough, kPressureCloseInPause, "I");
+        testStartupPressure(passthrough, kPressureFinishInPause, "IPP");
         testStartupPressure(passthrough, kPressureCloseInInit, "I");
-        // The source closes during Init. The saved Pause never crossed
-        // this edge, so neither pressure nor withdrawal reaches next.
         testStartupPressure(passthrough, kPressureFinishInInit, "IP");
     }
     return 0;

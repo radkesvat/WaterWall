@@ -1,9 +1,8 @@
 add_library(TesterClient STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
-                    instance/prepair.c
+                    instance/prepare.c
                     instance/start.c
                     instance/stop.c
                     common/helpers.c

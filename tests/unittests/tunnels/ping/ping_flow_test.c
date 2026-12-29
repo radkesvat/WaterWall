@@ -59,8 +59,9 @@ typedef struct fixture_s
     endpoint_t       server;
 } fixture_t;
 
-static void sinkPayload(tunnel_t *tunnel, line_t *line, sbuf_t *buffer)
+static input_result_t sinkPayload(tunnel_t *tunnel, line_t *line, input_t *incoming)
 {
+    sbuf_t *buffer = inputTake(incoming);
     sink_t *sink = tunnelGetState(tunnel);
     twfRequire(lineIsAlive(line) && lineIsOnCurrentWorker(line), "wrong worker in Ping output callback");
     twfRequire(! sbufGetRecalculateChecksum(buffer), "checksum repair intent leaked into Ping output");
@@ -71,6 +72,7 @@ static void sinkPayload(tunnel_t *tunnel, line_t *line, sbuf_t *buffer)
     sink->pending = lineRunnableEventCount(line);
     ++sink->count;
     lineReuseBuffer(line, buffer);
+    return kInputReady;
 }
 
 static tunnel_t *createSink(void)

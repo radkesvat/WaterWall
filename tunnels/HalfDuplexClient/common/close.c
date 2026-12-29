@@ -9,12 +9,14 @@ void halfduplexclientEndPair(halfduplexclient_pair_t *pair, const char *reason)
     *pair->link  = pair->next;
     if (pair->next != NULL)
         pair->next->link = pair->link;
-    if (wloopDeferPending(&pair->wake))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &pair->wake);
-    tunnelCancelFeedback(&pair->delivery);
+    tunnelWakeCancel(&pair->wake);
     closeDrainEnd(&pair->deadline);
     if (reason != NULL)
-        LOGW("HalfDuplexClient: %s with %zu undelivered upload bytes", reason, bufferqueueGetLength(&pair->pending));
+        LOGW("HalfDuplexClient: %s with %zu undelivered upload bytes",
+             reason,
+             pair->main              ? tunnelInputBytes(pair->tunnel, pair->main, true)
+             : pair->detached_upload ? (size_t) sbufGetLength(pair->detached_upload)
+                                     : 0);
     halfduplexclientDiscardUpload(pair);
 
     // Revoke the whole association before the first sibling notification.
@@ -45,8 +47,10 @@ static void closeDrainExpired(close_drain_t *drain)
 
 bool halfduplexclientBeginDrain(halfduplexclient_pair_t *pair, uint64_t deadline)
 {
-    // Drop the obsolete application read hold before waiting on a child.
-    tunnelCancelFeedback(&pair->delivery);
+    // A departed application cannot continue holding the download.
+    tunnelCancelNotify(pair->tunnel, pair->upload, true, kNotifyPressure | kNotifyDelivery | kNotifyWritable);
+    tunnelCancelNotify(pair->tunnel, pair->download, true, kNotifyPressure | kNotifyDelivery | kNotifyWritable);
+    tunnelReleaseDownstreamInput(pair->tunnel, pair->download);
     closeDrainBeginAt(&pair->deadline, NULL, closeDrainExpired, deadline);
     if (! closeDrainArm(&pair->deadline, getCurrentWorkerLoop()))
     {
@@ -64,8 +68,7 @@ void halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_co
     assert(currentThreadOwnsWorker(wid));
     for (halfduplexclient_pair_t *pair = ts->pairs[wid]; pair != NULL; pair = pair->next)
     {
-        discard wloopDeferCancel(getWorkerLoop(wid), &pair->wake);
-        tunnelCancelFeedback(&pair->delivery);
+        tunnelWakeCancel(&pair->wake);
         closeDrainCancelTimer(&pair->deadline);
     }
 }

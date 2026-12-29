@@ -2,7 +2,7 @@
  * CTest: waterwall.tcp_write_queue_unit
  * A real socketpair with controlled connect results checks the WIO FIFO
  * before connect, during partial writes, at its limits and on close.
- * The tunnel fixtures exercise dispatch, Est and the actual Pause callbacks.
+ * The tunnel fixtures exercise dispatch, Est and the write hold and retry.
  */
 #include "TcpAdapterCommon/adapter_io.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"

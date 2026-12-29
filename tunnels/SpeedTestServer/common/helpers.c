@@ -1,5 +1,6 @@
 #include "structure.h"
 #include "tunnel_admission.h"
+#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
 
@@ -285,13 +286,14 @@ static void speedtestserverSendAck(tunnel_t *t, line_t *l, speedtestserver_lstat
 
 bool speedtestserverScheduleSend(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
 {
-    if (ls->closing || ls->send_scheduled || ls->sender_finished || ls->send_paused || ! ls->hello_received ||
-        ! tunnelCanSend(t, l, false))
+    if (ls->closing || ls->send_scheduled || ls->sender_finished || ! ls->hello_received)
     {
         return true;
     }
 
-    ls->send_scheduled                     = true;
+    if (! speedtestMayProduce(t, l, false, &ls->send_scheduled))
+        return true;
+
     const line_task_submit_result_e result = lineScheduleTask(l, speedtestserverSendTask, t, NULL);
     if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
     {
@@ -303,9 +305,13 @@ bool speedtestserverScheduleSend(tunnel_t *t, line_t *l, speedtestserver_lstate_
     return true;
 }
 
+void speedtestserverOnProduce(tunnel_t *t, line_t *l)
+{
+    discard speedtestserverScheduleSend(t, l, lineGetState(l, t));
+}
+
 bool speedtestserverScheduleReport(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
 {
-    assert(ls->recv_stream != NULL);
     if (ls->report_scheduled || ls->closing)
     {
         return true;
@@ -325,42 +331,6 @@ bool speedtestserverScheduleReport(tunnel_t *t, line_t *l, speedtestserver_lstat
 }
 
 static void speedtestserverTryComplete(tunnel_t *t, line_t *l);
-
-static void speedtestserverBurstSettled(void *userdata)
-{
-    speedtestserver_lstate_t *ls = userdata;
-    /* The upload may end between pieces of a download. Its REPORT must
-     * follow the last piece, even if the measurement window has elapsed. */
-    if (! ls->data.offset && ls->upload && ls->receiver_finished && ! ls->upload_report_sent &&
-        ! tunnelFeedbackPending(&ls->upload_feedback) && ! speedtestserverSendReport(ls->tunnel, ls->line, ls, false))
-        return;
-    ls->send_scheduled           = false;
-    if (ls->sender_finished)
-        speedtestserverTryComplete(ls->tunnel, ls->line);
-    else
-        discard speedtestserverScheduleSend(ls->tunnel, ls->line, ls);
-}
-
-static void speedtestserverSettleBurst(speedtestserver_lstate_t *ls)
-{
-    if (! tunnelCanSend(ls->tunnel, ls->line, false))
-        return;
-    // Keep the terminal REPORT reserved through delivery. DATA can
-    // continue while earlier frames still occupy part of the direction.
-    const bool waiting =
-        ls->sender_finished ? tunnelDeliveryPending(ls->line, false) : tunnelProducerShouldYield(ls->line, false);
-    if (! waiting)
-        speedtestserverBurstSettled(ls);
-    else if (! tunnelDecide(ls->tunnel,
-                            ls->line,
-                            false,
-                            ls->sender_finished ? kTunnelDecisionDelivery : kTunnelDecisionProducer,
-                            false,
-                            &ls->feedback,
-                            speedtestserverBurstSettled,
-                            ls))
-        ls->send_scheduled = false;
-}
 
 static void speedtestserverSendEnd(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
 {
@@ -392,25 +362,34 @@ static void speedtestserverSendEnd(tunnel_t *t, line_t *l, speedtestserver_lstat
     }
     // The peer can send its own END or Finish while accepting REPORT.
     // Keep this sender reserved until either cleanup or settled completion.
-    speedtestserverSettleBurst(ls);
+    if (! tunnelCanSend(t, l, false))
+        return;
+    if (! tunnelDeliveryPending(l, false))
+    {
+        ls->send_scheduled = false;
+        speedtestserverTryComplete(t, l);
+    }
+    else if (! tunnelNotifyDelivery(t, l, false, false))
+        ls->send_scheduled = false;
 }
 
 void speedtestserverSendTask(tunnel_t *t, line_t *l)
 {
     speedtestserver_lstate_t *ls    = lineGetState(l, t);
-    if (! ls->send_scheduled || ! tunnelCanSend(t, l, false))
+    if (! ls->send_scheduled)
         return;
-    if (ls->closing || ls->send_paused || ls->sender_finished || ! ls->hello_received)
+    if (ls->closing || ls->sender_finished || ! ls->hello_received)
     {
         ls->send_scheduled = false;
         return;
     }
 
-    // Several streams can share one worker wake before a carrier can send Pause.
+    // Give the shared carrier a turn to update pressure between batches.
     const int burst_limit = ls->mode == kSpeedTestServerModeUdp ? kSpeedTestServerMaxBurstFrames : 1;
-    for (int burst = 0; burst < burst_limit && tunnelCanSend(t, l, false) && ! tunnelProducerShouldYield(l, false);
-         ++burst)
+    for (int burst = 0; burst < burst_limit; ++burst)
     {
+        if (! speedtestMayProduce(t, l, false, &ls->send_scheduled))
+            return;
         const uint64_t now_ms = speedtestserverNowMs();
         const uint64_t now_us = speedtestserverNowUs();
         const bool     first  = ls->data.offset == 0;
@@ -471,7 +450,16 @@ void speedtestserverSendTask(tunnel_t *t, line_t *l)
         tunnelPrevDownstreamPayload(t, l, buf);
     }
 
-    speedtestserverSettleBurst(ls);
+    // A pending upload REPORT may follow a completed frame, never
+    // interrupt its body. The next DATA turn has its own pressure check.
+    if (! ls->data.offset && ls->upload && ls->receiver_finished && ! ls->upload_report_sent &&
+        ! tunnelNotifyPending(t, l, true, kNotifyDelivery))
+    {
+        if (! tunnelCanSend(t, l, false) || ! speedtestserverSendReport(t, l, ls, false))
+            return;
+    }
+    ls->send_scheduled = false;
+    discard speedtestserverScheduleSend(t, l, ls);
 }
 
 static void speedtestserverLogInterval(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls, bool final)
@@ -565,7 +553,7 @@ void speedtestserverReportTask(tunnel_t *t, line_t *l)
 }
 
 static void speedtestserverUpdateJitter(speedtestserver_stats_t *stats, speedtestserver_lstate_t *ls,
-                                        const speedtestserver_frame_t *frame)
+                                        const speedtest_receive_t *frame)
 {
     if (frame->timestamp_us == 0)
     {
@@ -583,23 +571,27 @@ static void speedtestserverUpdateJitter(speedtestserver_stats_t *stats, speedtes
     ls->last_transit_us = transit;
 }
 
-static void speedtestserverHandleData(tunnel_t *t, line_t *l, const speedtestserver_frame_t *frame)
+static speedtest_receive_t speedtestserverBeginData(const speedtestserver_frame_t *frame)
+{
+    return (speedtest_receive_t) {
+        .payload_len  = frame->payload_len,
+        .sequence     = frame->sequence,
+        .timestamp_us = frame->timestamp_us,
+        .warmup       = (frame->flags & kSpeedTestServerFlagWarmup) != 0,
+        .seed = speedtestSeed(frame->stream_id, frame->sequence, (frame->flags & kSpeedTestServerFlagDownload) != 0),
+    };
+}
+
+static void speedtestserverHandleData(tunnel_t *t, line_t *l, const speedtest_receive_t *frame)
 {
     speedtestserver_lstate_t *ls = lineGetState(l, t);
 
     assert(ls->hello_received);
 
-    if (frame->flags & kSpeedTestServerFlagWarmup)
+    if (frame->warmup)
     {
         if (ls->mode == kSpeedTestServerModeTcp)
             ++ls->expected_warmup_sequence;
-        if (ls->verify_payload)
-        {
-            discard speedtestVerifyPattern(
-                frame->payload,
-                frame->payload_len,
-                speedtestSeed(frame->stream_id, frame->sequence, (frame->flags & kSpeedTestServerFlagDownload) != 0));
-        }
         return;
     }
 
@@ -623,10 +615,7 @@ static void speedtestserverHandleData(tunnel_t *t, line_t *l, const speedtestser
     ls->receiver.packets += 1U;
     if (ls->verify_payload)
     {
-        if (speedtestVerifyPattern(
-                frame->payload,
-                frame->payload_len,
-                speedtestSeed(frame->stream_id, frame->sequence, (frame->flags & kSpeedTestServerFlagDownload) != 0)))
+        if (! frame->mismatch)
         {
             ls->receiver.valid_packets += 1U;
         }
@@ -638,12 +627,22 @@ static void speedtestserverHandleData(tunnel_t *t, line_t *l, const speedtestser
     speedtestserverUpdateJitter(&ls->receiver, ls, frame);
 }
 
-static void speedtestserverFinishUpload(void *userdata)
+static void speedtestserverFinishUpload(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
 {
-    speedtestserver_lstate_t *ls = userdata;
-    tunnel_t                 *t  = ls->tunnel;
-    line_t                   *l  = ls->line;
     if (ls->data.offset == 0 && speedtestserverSendReport(t, l, ls, false))
+        speedtestserverTryComplete(t, l);
+}
+
+void speedtestserverProgress(tunnel_t *t, line_t *l)
+{
+    speedtestserver_lstate_t *ls = lineGetState(l, t);
+    // Both directions can settle in the same turn. Release the download
+    // sender before the upload REPORT can complete and close the stream.
+    if (tunnelNotified(t, l, false, kNotifyDelivery))
+        ls->send_scheduled = false;
+    if (tunnelNotified(t, l, true, kNotifyDelivery))
+        speedtestserverFinishUpload(t, l, ls);
+    else
         speedtestserverTryComplete(t, l);
 }
 
@@ -664,7 +663,7 @@ static bool speedtestserverHandleEnd(tunnel_t *t, line_t *l, const speedtestserv
             speedtestserverFailLine(t, l, "upload END does not match received DATA");
             return false;
         }
-        if (splicestreamLength(ls->recv_stream) != 0)
+        if (tunnelInputBytes(t, l, true) != 0)
         {
             speedtestserverFailLine(t, l, "unexpected bytes after upload END");
             return false;
@@ -682,18 +681,25 @@ static bool speedtestserverHandleEnd(tunnel_t *t, line_t *l, const speedtestserv
     // The download sender can have its own decision pending on this line.
     if (ls->mode == kSpeedTestServerModeTcp && tunnelDeliveryPending(l, true))
     {
-        if (! tunnelDecide(
-                t, l, true, kTunnelDecisionDelivery, false, &ls->upload_feedback, speedtestserverFinishUpload, ls))
+        if (! tunnelNotifyDelivery(t, l, true, false))
             speedtestserverFailLine(t, l, "failed to settle upload END");
     }
     else
-        speedtestserverFinishUpload(ls);
+        speedtestserverFinishUpload(t, l, ls);
     return false;
 }
 
 static bool speedtestserverHandleHello(tunnel_t *t, line_t *l, const speedtestserver_frame_t *frame)
 {
     speedtestserver_lstate_t *ls = lineGetState(l, t);
+
+    /* The wire flags cannot change the kind of input captured at Init.
+     * In particular, a TCP-sized DATA body must never become one datagram. */
+    if (((frame->flags & kSpeedTestServerFlagUdp) != 0) != (ls->mode == kSpeedTestServerModeUdp))
+    {
+        speedtestserverFailLine(t, l, "HELLO transport does not match the incoming line");
+        return false;
+    }
 
     if (ls->hello_received)
     {
@@ -712,7 +718,6 @@ static bool speedtestserverHandleHello(tunnel_t *t, line_t *l, const speedtestse
         return false;
     }
 
-    ls->mode         = (frame->flags & kSpeedTestServerFlagUdp) ? kSpeedTestServerModeUdp : kSpeedTestServerModeTcp;
     ls->upload       = (frame->flags & kSpeedTestServerFlagUpload) != 0;
     ls->download     = (frame->flags & kSpeedTestServerFlagDownload) != 0;
     ls->json_summary = (frame->flags & kSpeedTestServerFlagJson) != 0;
@@ -779,9 +784,13 @@ static bool speedtestserverHandleFrame(tunnel_t *t, line_t *l, const speedtestse
     {
     case kSpeedTestServerFrameHello:
         return speedtestserverHandleHello(t, l, frame);
-    case kSpeedTestServerFrameData:
-        speedtestserverHandleData(t, l, frame);
+    case kSpeedTestServerFrameData: {
+        speedtest_receive_t data = speedtestserverBeginData(frame);
+        if (ls->verify_payload)
+            data.mismatch = ! speedtestVerifyPattern(frame->payload, data.payload_len, data.seed);
+        speedtestserverHandleData(t, l, &data);
         return true;
+    }
     case kSpeedTestServerFrameEnd:
         return speedtestserverHandleEnd(t, l, frame);
     default:
@@ -814,66 +823,37 @@ static void speedtestserverProcessFrameBuffer(tunnel_t *t, line_t *l, sbuf_t *fr
     lineReuseBuffer(l, frame_buf);
 }
 
-static void speedtestserverBoundReceiveStorage(tunnel_t *t, line_t *l, speedtestserver_lstate_t *ls)
+void speedtestserverProcessIncoming(tunnel_t *t, line_t *l, input_t *input)
 {
-    if (! splicestreamSettleCharge(ls->recv_stream, kSpeedTestServerMaxRecvCharge))
+    stream_input_t *stream = inputStream(input);
+    if (stream == NULL)
     {
-        char reason[192];
-        snprintf(reason,
-                 sizeof(reason),
-                 "receive storage charge limit exceeded (retained_charge_bytes=%zu, limit_charge_bytes=%u)",
-                 splicestreamCharge(ls->recv_stream),
-                 (unsigned) kSpeedTestServerMaxRecvCharge);
-        speedtestserverFailLine(t, l, reason);
+        speedtestserverProcessFrameBuffer(t, l, sbufEnsureOrdinary(lineGetBufferPool(l), inputTake(input)));
+        return;
     }
-}
-
-void speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf)
-{
+    streamDiscardEmpty(stream);
     speedtestserver_lstate_t *ls = lineGetState(l, t);
-
-    if (ls->mode == kSpeedTestServerModeTcp && ls->hello_received && ls->upload && ls->receiver_finished)
+    if (ls->hello_received && ls->upload && ls->receiver_finished)
     {
-        const bool extra = sbufGetLength(buf) != 0;
-        lineReuseBuffer(l, buf);
-        if (extra)
+        if (streamAvailable(stream) != 0)
             speedtestserverFailLine(t, l, "unexpected bytes after upload END");
-        return;
-    }
-
-    if (ls->mode == kSpeedTestServerModeUdp)
-    {
-        buf = sbufEnsureOrdinary(lineGetBufferPool(l), buf);
-        speedtestserverProcessFrameBuffer(t, l, buf);
-        return;
-    }
-
-    if (! ls->hello_received && splicestreamLength(ls->recv_stream) == 0 && ! sbufIsSplice(buf) &&
-        sbufGetLength(buf) >= kSpeedTestServerFrameHeaderSize)
-    {
-        speedtestserver_frame_t probe;
-        if (speedtestserverReadHeader(sbufGetRawPtr(buf), sbufGetLength(buf), &probe) &&
-            ((probe.flags & kSpeedTestServerFlagUdp) != 0))
-        {
-            speedtestserverProcessFrameBuffer(t, l, buf);
-            return;
-        }
-    }
-
-    if (! splicestreamPush(ls->recv_stream, buf))
-    {
-        speedtestserverFailLine(t, l, "failed to queue received frame bytes");
         return;
     }
 
     for (;;)
     {
-        const uint8_t *header = splicestreamPeekHeader(ls->recv_stream);
-        if (header == NULL)
+        if (ls->receive.payload_len != 0)
         {
-            speedtestserverBoundReceiveStorage(t, l, ls);
-            return;
+            if (! speedtestReadData(&ls->receive, stream, ls->verify_payload))
+                return;
+            speedtestserverHandleData(t, l, &ls->receive);
+            ls->receive = (speedtest_receive_t) {0};
         }
+        if (streamAvailable(stream) < kSpeedTestServerFrameHeaderSize)
+            return;
+        const uint8_t *header = streamPeek(stream, kSpeedTestServerFrameHeaderSize);
+        if (header == NULL)
+            return;
 
         speedtestserver_frame_t frame;
         if (! speedtestserverReadHeader(header, kSpeedTestServerFrameHeaderSize, &frame) ||
@@ -882,44 +862,28 @@ void speedtestserverProcessIncoming(tunnel_t *t, line_t *l, sbuf_t *buf)
             speedtestserverFailLine(t, l, "received an invalid stream frame header");
             return;
         }
-
         if (frame.type == kSpeedTestServerFrameData)
         {
             const bool warmup = (frame.flags & kSpeedTestServerFlagWarmup) != 0;
-            if ((warmup && (ls->warmup_ms == 0 || ls->expected_recv_sequence != 0)) ||
+            if (frame.stream_id != ls->stream_id ||
+                (warmup && (ls->warmup_ms == 0 || ls->expected_recv_sequence != 0)) ||
                 frame.sequence != (warmup ? ls->expected_warmup_sequence : ls->expected_recv_sequence))
             {
-                speedtestserverFailLine(t, l, "out-of-order TCP upload DATA");
+                speedtestserverFailLine(t, l, "invalid TCP upload DATA stream id or sequence");
                 return;
             }
-        }
-        if (splicestreamBodyBytes(ls->recv_stream) < frame.payload_len)
-        {
-            speedtestserverBoundReceiveStorage(t, l, ls);
-            return;
+            ls->receive = speedtestserverBeginData(&frame);
+            streamConsume(stream, kSpeedTestServerFrameHeaderSize);
+            continue;
         }
 
-        sbuf_t *body = NULL;
-        if (frame.type == kSpeedTestServerFrameData && ! ls->verify_payload)
-        {
-            splicestreamDiscardFrame(ls->recv_stream, frame.payload_len);
-            frame.payload = NULL;
-        }
-        else
-        {
-            body          = splicestreamMoveFrame(ls->recv_stream, NULL, frame.payload_len);
-            frame.payload = sbufGetRawPtr(body);
-        }
-
-        const bool keep_parsing = speedtestserverHandleFrame(t, l, &frame);
-        if (body != NULL)
-        {
-            lineReuseBuffer(l, body);
-        }
-        if (! keep_parsing)
-        {
+        uint8_t body[kSpeedTestServerHelloSize];
+        assert(frame.payload_len <= sizeof(body));
+        if (! speedtestReadControl(stream, kSpeedTestServerFrameHeaderSize, frame.payload_len, body))
             return;
-        }
+        frame.payload = body;
+        if (! speedtestserverHandleFrame(t, l, &frame))
+            return;
     }
 }
 

@@ -17,7 +17,9 @@
 
 #include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/protocols/session_reader.h"
 #include "gns_runtime.h"
+#include "net/tunnel_progress.h"
 
 #if defined(GNS_PAIR_TEST_WRAP)
 #include "fixtures/controlled_clock.h"
@@ -55,6 +57,9 @@ typedef struct packet_s
 
 typedef struct fixture_s
 {
+    twf_payload_gate_t   write_gate;
+    twf_session_reader_t source_reader, service_reader, transport_reader, carrier_reader;
+    void (*on_ready)(tunnel_t *, line_t *);
     node_t          nodes[5];
     tunnel_t       *source, *client, *wire, *server, *service;
     tunnel_chain_t *chain;
@@ -73,7 +78,6 @@ typedef struct fixture_s
     bool            hold_wire;                       /* datagrams wait in the queue */
     bool            drop_wire;                       /* datagrams are lost */
 
-    tunnel_feedback_wait_t   carrier_loss;
     carrier_finish_trigger_t carrier_finish_trigger;
     unsigned                 receive_direction;
     bool                     abort_receiving_carrier;
@@ -89,6 +93,30 @@ typedef struct fixture_s
 } fixture_t;
 
 static fixture_t *active;
+
+static void firstWriteDuringRelease(void);
+static void finishReceivingCarrier(line_t *line);
+
+static void twfReaderProgress(tunnel_t *owner, line_t *line)
+{
+    if (! twfLinkedTurn(owner, line))
+    {
+        if (owner == active->source && tunnelNotified(owner, line, true, kNotifyTurn))
+            firstWriteDuringRelease();
+        if (owner == active->wire && tunnelNotified(owner, line, line == active->carrier, kNotifyTurn))
+        {
+            finishReceivingCarrier(line);
+            return;
+        }
+    }
+    if (owner == active->source)
+        twfCheckReader(&active->source_reader, owner, line);
+    else if (owner == active->service)
+        twfCheckReader(&active->service_reader, owner, line);
+    else
+        twfCheckReader(line == active->carrier ? &active->carrier_reader : &active->transport_reader, owner, line);
+}
+
 static unsigned   timers_at_start;
 
 static const char kWirePeerAddress[] = "127.0.0.3";
@@ -110,7 +138,7 @@ static uint8_t patternByte(size_t offset)
     return (uint8_t) (offset * 29U + 17U);
 }
 
-static void finishReceivingCarrier(void *userdata)
+static void finishReceivingCarrier(line_t *userdata)
 {
     if (active->abort_receiving_carrier)
         tunnelFailLine(active->wire, userdata);
@@ -132,14 +160,7 @@ static void checkPayload(unsigned direction, line_t *line, sbuf_t *payload)
         gnsRequire(active->received[direction] < active->sent[direction], "the first delivery exhausted the batch");
         active->carrier_finish_trigger = kNoCarrierFinishTrigger;
         line_t *carrier                = direction ? active->transport : active->carrier;
-        gnsRequire(tunnelDecide(active->wire,
-                                carrier,
-                                ! direction,
-                                kTunnelDecisionReady,
-                                false,
-                                &active->carrier_loss,
-                                finishReceivingCarrier,
-                                carrier),
+        gnsRequire(tunnelRequestTurn(active->wire, carrier, ! direction, false),
                    "could not schedule receiving wire loss");
     }
     else if (active->carrier_finish_trigger == kFinishCarrierOnDelivery && direction == active->receive_direction)
@@ -147,9 +168,7 @@ static void checkPayload(unsigned direction, line_t *line, sbuf_t *payload)
         gnsRequire(active->received[direction] < active->sent[direction], "the first delivery exhausted the batch");
         /* Model the consumer pausing its source. Its carrier can fail while applying that hold. */
         active->carrier_finish_trigger = kFinishCarrierOnPause;
-        (direction ? tunnelBlockDownstreamPayload
-                   : tunnelBlockUpstreamPayload)(direction ? active->source : active->service, line);
-        pauseApplicationReads(1U - direction);
+        twfParkPayload(&active->write_gate, direction ? active->source : active->service, line, ! direction);
     }
 }
 
@@ -172,27 +191,33 @@ static void appEst(tunnel_t *t, line_t *line)
     active->app_ests += 1;
 }
 
-static void appPayload(tunnel_t *t, line_t *line, sbuf_t *payload)
+static input_result_t appPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *payload = inputTake(input);
     requireApplicationOpen(0);
     gnsRequire(t == active->source && line == active->app, "payload reached a foreign application line");
     checkPayload(1, line, payload);
+    return kInputReady;
 }
 
-static void appPause(tunnel_t *t, line_t *line)
+static void appReads(tunnel_t *t, line_t *line, bool stopped)
 {
-    requireApplicationOpen(0);
-    discard t;
-    discard line;
-    active->app_pauses += 1;
-}
+    if (stopped)
+    {
 
-static void appResume(tunnel_t *t, line_t *line)
-{
+        requireApplicationOpen(0);
+        discard t;
+        discard line;
+        active->app_pauses += 1;
+        return;
+    }
+
     requireApplicationOpen(0);
     // A pressure withdrawal from a sealed edge cannot resume production.
     if (tunnelCanSend(t, line, true))
         active->app_resumes += 1;
+    if (active->on_ready)
+        active->on_ready(t, line);
 }
 
 /* Fixture wire: stands where UdpConnector and UdpListener would be. */
@@ -243,6 +268,8 @@ static void flushWire(void)
     }
 }
 
+static void wireReads(tunnel_t *t, line_t *line, bool stopped);
+
 static void wireInit(tunnel_t *t, line_t *line)
 {
     gnsRequire(t == active->wire && active->transport == NULL && line != active->app,
@@ -274,6 +301,7 @@ static void wireInit(tunnel_t *t, line_t *line)
     gnsRequire(lineHasAuthenticatedCredentials(line, "pair-user", "pair-password"),
                "the client's carrier lost the routing identity");
     active->transport = line;
+    twfOpenReader(&active->transport_reader, t, line, false, wireReads);
     lineRef(line);
     /* The UDP side: one incoming carrier line, owned here, opened toward the server. */
     active->carrier = twfObservedLine(t);
@@ -283,6 +311,7 @@ static void wireInit(tunnel_t *t, line_t *line)
     tunnelNextUpstreamInit(t, active->carrier);
     gnsRequire(! lineTunnelIsAttached(active->carrier, active->server) && lineRunnableEventCount(active->carrier) == 1,
                "companion Init ran inside the wire callback");
+    twfOpenReader(&active->carrier_reader, t, active->carrier, true, wireReads);
     gnsRequire(active->service_inits == 0, "the server created a service line before the native handshake");
     gnsRequire(addresscontextClassifyTransport(lineGetSourceAddressContext(active->carrier)) ==
                        kAddressContextTransportNone &&
@@ -291,7 +320,7 @@ static void wireInit(tunnel_t *t, line_t *line)
                "the server changed the borrowed carrier's transport metadata");
     if (lineIsAlive(active->carrier) && active->pause_carrier_before_service)
     {
-        tunnelNextUpstreamPause(t, active->carrier);
+        tunnelHoldPressure(t, active->carrier, false);
     }
     if (lineIsAlive(line) && ! active->defer_client_est)
     {
@@ -307,16 +336,20 @@ static void finishCarrier(tunnel_t *t, line_t *line, unsigned direction)
     gnsRequire(! lineCanStartWork(line, t), "wire still accepts work after carrier loss");
 }
 
-static void wireUp(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t wireUp(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     gnsRequire(t == active->wire && line == active->transport, "the client sent on a foreign line");
     queuePacket(0, packet);
+    return kInputReady;
 }
 
-static void wireDown(tunnel_t *t, line_t *line, sbuf_t *packet)
+static input_result_t wireDown(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *packet = inputTake(input);
     gnsRequire(t == active->wire && line == active->carrier, "the server sent on a foreign line");
     queuePacket(1, packet);
+    return kInputReady;
 }
 
 static void transportFinish(tunnel_t *t, line_t *line)
@@ -337,20 +370,22 @@ static void carrierEst(tunnel_t *t, line_t *line)
     active->carrier_ests += 1;
 }
 
-static void wirePause(tunnel_t *t, line_t *line)
+static void wireReads(tunnel_t *t, line_t *line, bool stopped)
 {
-    const unsigned direction            = line == active->carrier ? 1 : 0;
-    active->wire_read_paused[direction] = true;
-    active->wire_pauses[direction] += 1;
-    if (active->carrier_finish_trigger == kFinishCarrierOnPause && direction != active->receive_direction)
+    if (stopped)
     {
-        active->carrier_finish_trigger = kNoCarrierFinishTrigger;
-        finishCarrier(t, line, direction);
-    }
-}
 
-static void wireResume(tunnel_t *t, line_t *line)
-{
+        const unsigned direction            = line == active->carrier ? 1 : 0;
+        active->wire_read_paused[direction] = true;
+        active->wire_pauses[direction] += 1;
+        if (active->carrier_finish_trigger == kFinishCarrierOnPause && direction != active->receive_direction)
+        {
+            active->carrier_finish_trigger = kNoCarrierFinishTrigger;
+            finishCarrier(t, line, direction);
+        }
+        return;
+    }
+
     const unsigned direction            = line == active->carrier ? 1 : 0;
     active->wire_read_paused[direction] = false;
     active->wire_resumes[direction] += 1;
@@ -364,6 +399,25 @@ static void wireResume(tunnel_t *t, line_t *line)
 /* Fixture service: stands where TcpConnector would be. */
 
 static void finishApplication(unsigned direction);
+
+static void serviceReads(tunnel_t *t, line_t *line, bool stopped)
+{
+    if (stopped)
+    {
+
+        requireApplicationOpen(1);
+        gnsRequire(t == active->service && line == active->service_line, "Pause reached a foreign service line");
+        active->service_pauses += 1;
+        if (active->service_est_on_pause)
+            tunnelPrevDownstreamEst(t, line);
+        return;
+    }
+
+    requireApplicationOpen(1);
+    gnsRequire(t == active->service && line == active->service_line, "Resume reached a foreign service line");
+    gnsRequire(active->service_pauses > active->service_resumes, "Resume overtook the service's Pause");
+    active->service_resumes += 1;
+}
 
 static void serviceInit(tunnel_t *t, line_t *line)
 {
@@ -381,6 +435,7 @@ static void serviceInit(tunnel_t *t, line_t *line)
     gnsRequire(lineHasAuthenticatedCredentials(line, "pair-user", "pair-password"),
                "the service line lost the routing identity");
     active->service_line = line;
+    twfOpenReader(&active->service_reader, t, line, false, serviceReads);
     lineRef(line);
     active->service_inits += 1;
     if (active->finish_service_in_init)
@@ -392,21 +447,23 @@ static void serviceInit(tunnel_t *t, line_t *line)
         tunnelPrevDownstreamEst(t, line);
     if (active->carrier_flow_on_service_init == kCarrierPauseOnServiceInit)
     {
-        tunnelNextUpstreamPause(active->wire, active->carrier);
+        tunnelHoldPressure(active->wire, active->carrier, false);
         gnsRequire(active->service_pauses == 0, "carrier Pause interrupted service Init");
     }
     else if (active->carrier_flow_on_service_init == kCarrierResumeOnServiceInit)
     {
-        tunnelNextUpstreamResume(active->wire, active->carrier);
+        tunnelReleaseDownstreamInput(active->wire, active->carrier);
         gnsRequire(active->service_resumes == 0, "carrier Resume interrupted service Init");
     }
 }
 
-static void servicePayload(tunnel_t *t, line_t *line, sbuf_t *payload)
+static input_result_t servicePayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *payload = inputTake(input);
     requireApplicationOpen(1);
     gnsRequire(t == active->service && line == active->service_line, "payload reached a foreign service line");
     checkPayload(0, line, payload);
+    return kInputReady;
 }
 
 static void serviceFinish(tunnel_t *t, line_t *line)
@@ -417,23 +474,6 @@ static void serviceFinish(tunnel_t *t, line_t *line)
     active->application_finished[1] = true;
     active->received_at_finish[0]   = active->received[0];
     active->service_finishes += 1;
-}
-
-static void servicePause(tunnel_t *t, line_t *line)
-{
-    requireApplicationOpen(1);
-    gnsRequire(t == active->service && line == active->service_line, "Pause reached a foreign service line");
-    active->service_pauses += 1;
-    if (active->service_est_on_pause)
-        tunnelPrevDownstreamEst(t, line);
-}
-
-static void serviceResume(tunnel_t *t, line_t *line)
-{
-    requireApplicationOpen(1);
-    gnsRequire(t == active->service && line == active->service_line, "Resume reached a foreign service line");
-    gnsRequire(active->service_pauses > active->service_resumes, "Resume overtook the service's Pause");
-    active->service_resumes += 1;
 }
 
 /* The test runs in real time, so no timeout is short: a short one could end a session on a slow host before the
@@ -464,23 +504,15 @@ static void setup(fixture_t *fixture, const char *settings)
     fixture->source->fnFinishD   = appFinish;
     fixture->source->fnEstD      = appEst;
     fixture->source->fnPayloadD  = appPayload;
-    fixture->source->fnPauseD    = appPause;
-    fixture->source->fnResumeD   = appResume;
     fixture->wire->fnInitU       = wireInit;
     fixture->wire->fnPayloadU    = wireUp;
     fixture->wire->fnPayloadD    = wireDown;
     fixture->wire->fnFinishU     = transportFinish;
     fixture->wire->fnFinishD     = carrierFinish;
     fixture->wire->fnEstD        = carrierEst;
-    fixture->wire->fnPauseU      = wirePause;
-    fixture->wire->fnPauseD      = wirePause;
-    fixture->wire->fnResumeU     = wireResume;
-    fixture->wire->fnResumeD     = wireResume;
     fixture->service->fnInitU    = serviceInit;
     fixture->service->fnPayloadU = servicePayload;
     fixture->service->fnFinishU  = serviceFinish;
-    fixture->service->fnPauseU   = servicePause;
-    fixture->service->fnResumeU  = serviceResume;
     tunnel_t *tunnels[]          = {fixture->source, fixture->client, fixture->wire, fixture->server, fixture->service};
     for (unsigned i = 1; i < ARRAY_SIZE(tunnels); ++i)
         tunnelBind(tunnels[i - 1], tunnels[i]);
@@ -503,6 +535,8 @@ static void openApp(void)
     active->app->routing_context.local_listener_port = 34567;
     active->app->routing_context.peer_source_port    = 45678;
     tunnelNextUpstreamInit(active->source, active->app);
+    if (lineCanStartWork(active->app, active->source))
+        twfOpenReader(&active->source_reader, active->source, active->app, true, appReads);
     flushWire();
 }
 
@@ -574,11 +608,11 @@ static void pauseApplicationReads(unsigned direction)
 {
     if (direction)
     {
-        tunnelPrevDownstreamPause(active->service, active->service_line);
+        tunnelHoldPressure(active->service, active->service_line, true);
     }
     else
     {
-        tunnelNextUpstreamPause(active->source, active->app);
+        tunnelHoldPressure(active->source, active->app, false);
     }
     if (active->carrier_finish_trigger == kNoCarrierFinishTrigger)
         gnsRequire(active->wire_read_paused[direction], "the application did not pause carrier reads");
@@ -758,20 +792,50 @@ static void caseTransferAndOwnership(void)
 static void wireInitPaused(tunnel_t *t, line_t *line)
 {
     wireInit(t, line);
-    tunnelPrevDownstreamPause(t, line);
+    tunnelHoldPressure(t, line, true);
 }
 
 static void wireInitResumed(tunnel_t *t, line_t *line)
 {
     wireInitPaused(t, line);
-    tunnelPrevDownstreamResume(t, line);
+    tunnelReleaseUpstreamInput(t, line);
     gnsRequire(! wireHasPacket(), "Resume started the handshake before carrier Init returned");
 }
 
 static void appResumeAndPauseCarrier(tunnel_t *t, line_t *line)
 {
-    appResume(t, line);
-    tunnelPrevDownstreamPause(active->wire, active->transport);
+    discard t;
+    discard line;
+    tunnelHoldPressure(active->wire, active->transport, true);
+}
+
+static void firstWriteDuringRelease(void)
+{
+    gnsRequire(! appReady() && ! wireHasPacket(), "first write missed the pending producer release");
+    sendBytes(0, 37);
+}
+
+static void caseStartupWriteDuringRelease(void)
+{
+    static fixture_t fixture;
+    setup(&fixture, kDefaultSettings);
+    fixture.wire->fnInitU = wireInitPaused;
+    fixture.hold_wire     = true;
+    openApp();
+    step(); // The startup wake must now wait on the held carrier.
+
+    /* A read already in flight arrives after the carrier becomes writable
+     * but before its linked producer release. The write takes a new hold. */
+    wloopEnterOperation();
+    tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
+    gnsRequire(tunnelRequestTurn(fixture.source, fixture.app, true, false), "failed to queue the admitted first write");
+    wloopLeaveOperation(getWorkerLoop(0));
+    gnsRequire(fixture.sent[0] == 37 && ! appReady(), "first write did not retain the independent startup hold");
+    gnsRequire(pumpUntilWithin(wireHasPacket, kCloseWaitMs), "first write canceled the only client startup wake");
+    fixture.hold_wire = false;
+    gnsRequire(pumpUntil(transferDone) && pumpUntil(appReady) && fixture.app_resumes == 1,
+               "client startup lost the admitted write or its producer release");
+    teardown();
 }
 
 static void caseClientStartupPressure(void)
@@ -785,8 +849,8 @@ static void caseClientStartupPressure(void)
     sendBytes(0, kChunk);
     gnsRequire(fixture.app_pauses == 1 && fixture.app_resumes == 0 && ! wireHasPacket(),
                "a producer can fill the retained-input queue before native startup");
-    tunnelPrevDownstreamPause(fixture.wire, fixture.transport);
-    tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
+    tunnelHoldPressure(fixture.wire, fixture.transport, true);
+    tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
     gnsRequire(fixture.app_pauses == 1 && fixture.app_resumes == 0, "carrier Resume released pending startup input");
     gnsRequire(pumpUntil(appReady) && pumpUntil(transferDone) && fixture.app_resumes == 1,
                "startup did not release its producer once or lost its first write");
@@ -802,13 +866,13 @@ static void caseClientStartupPressure(void)
 
     setup(&fixture, kDefaultSettings);
     fixture.wire->fnInitU     = wireInitPaused;
-    fixture.source->fnResumeD = appResumeAndPauseCarrier;
+    fixture.on_ready          = appResumeAndPauseCarrier;
     fixture.defer_client_est  = true;
     openApp();
-    tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
+    tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
     gnsRequire(! wireHasPacket() && fixture.app_pauses == 2, "startup ignored a nested carrier Pause");
-    fixture.source->fnResumeD = appResume;
-    tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
+    fixture.on_ready = NULL;
+    tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
     gnsRequire(appReady() && pumpUntil(serviceOpened) && fixture.app_ests == 0,
                "the next Resume did not start a writable carrier");
     teardown();
@@ -821,11 +885,16 @@ static void caseClientStartupPressure(void)
     gnsRequire(fixture.app_pauses == 1 && fixture.app_resumes == 0, "carrier Init failed to pause the producer");
     /* A batch already in flight can arrive after Pause. Its owner finishes before the carrier is ready. */
     sendBytes(0, 37);
+    gnsRequire(lineInputCost(fixture.app, true).charge == 0,
+               "pre-start write remained charged to the application after session admission");
     sendBytes(0, kChunk);
+    gnsRequire(lineQueuedCost(fixture.app, true).bytes == kChunk &&
+                   lineInputCost(fixture.app, true).charge == lineQueuedCost(fixture.app, true).charge,
+               "the second pre-start write did not wait at the WW gate");
     finishApplication(0);
     gnsRequire(! wireHasPacket() && lineIsAlive(fixture.transport), "the paused carrier started or lost its drain");
-    tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
-    tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
+    tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
+    tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
     fixture.hold_wire = false;
     gnsRequire(pumpUntilWithin(allFinished, kCloseWaitMs) && transferDone() && fixture.service_inits == 1,
                "Resume did not drain all pre-start writes through one handshake");
@@ -862,10 +931,11 @@ static void caseStartupWakeExpiry(void)
 
 static void appResumeAndFinishCarrier(tunnel_t *t, line_t *line)
 {
-    appResume(t, line);
+    discard t;
+    discard line;
     active->receive_direction      = 1;
     active->carrier_finish_trigger = kFinishCarrierOnPause;
-    tunnelNextUpstreamPause(t, line);
+    tunnelHoldPressure(t, line, false);
 }
 
 static bool transportFinished(void)
@@ -878,9 +948,9 @@ static void caseClientStartupInterrupted(void)
     static fixture_t fixture;
     setup(&fixture, kDefaultSettings);
     fixture.wire->fnInitU     = wireInitPaused;
-    fixture.source->fnResumeD = appResumeAndFinishCarrier;
+    fixture.on_ready          = appResumeAndFinishCarrier;
     openApp();
-    tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
+    tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
     gnsRequire(! lineIsAlive(fixture.transport) && fixture.app_finishes == 1 && fixture.transport_finishes == 0,
                "carrier Finish inside startup Resume did not retire the client");
     gnsRequire(! wireHasPacket(), "the interrupted client emitted a handshake");
@@ -940,15 +1010,12 @@ static void caseServicePauseDuringPromotion(void)
     {
         bool                           pause_before_service;
         carrier_flow_on_service_init_t flow_on_init;
-        unsigned                       pauses;
-        unsigned                       resumes;
+        bool                           held;
     } cases[] = {
-        {false, kCarrierPauseOnServiceInit, 1, 0},
-        {true, kNoCarrierFlowOnServiceInit, 1, 0},
-        /* Service Init and its existing Pause were submitted in order. The new
-         * carrier Resume from Init reaches the service behind both. */
-        {true, kCarrierResumeOnServiceInit, 1, 1},
-        {true, kCarrierPauseOnServiceInit, 1, 0},
+        {false, kCarrierPauseOnServiceInit, true},
+        {true, kNoCarrierFlowOnServiceInit, true},
+        {true, kCarrierResumeOnServiceInit, false},
+        {true, kCarrierPauseOnServiceInit, true},
     };
     for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
     {
@@ -957,14 +1024,8 @@ static void caseServicePauseDuringPromotion(void)
         fixture.carrier_flow_on_service_init = cases[i].flow_on_init;
         openApp();
         gnsRequire(pumpUntil(serviceOpened), "the service did not open");
-        TEST_EQUAL_UINT(TEST_FAILURE_EXIT,
-                        fixture.service_pauses,
-                        cases[i].pauses,
-                        "promotion delivered the wrong number of carrier Pauses");
-        TEST_EQUAL_UINT(TEST_FAILURE_EXIT,
-                        fixture.service_resumes,
-                        cases[i].resumes,
-                        "promotion delivered the wrong number of carrier Resumes");
+        gnsRequire(tunnelConsumerPaused(fixture.service, fixture.service_line, false) == cases[i].held,
+                   "service promotion used stale carrier state");
         teardown();
     }
 }
@@ -1105,13 +1166,6 @@ static bool receivingCarrierClosing(void)
                                                                 direction ? active->transport : active->carrier);
 }
 
-static void releaseReaderWrite(void *userdata)
-{
-    const unsigned direction = active->receive_direction;
-    (direction ? tunnelUnblockDownstreamPayload
-               : tunnelUnblockUpstreamPayload)(direction ? active->source : active->service, userdata);
-}
-
 static void checkCarrierFinishDuringDelivery(bool forced)
 {
     static fixture_t fixture;
@@ -1151,7 +1205,7 @@ static void checkCarrierFinishDuringDelivery(bool forced)
             line_t    *carrier      = direction ? fixture.transport : fixture.carrier;
             const bool parked_write = mode == kPauseWithParkedWrite || mode == kReaderLeaves;
             if (parked_write)
-                (direction ? tunnelBlockDownstreamPayload : tunnelBlockUpstreamPayload)(reader, application);
+                wloopEnterOperation();
             else
                 fixture.carrier_finish_trigger =
                     mode == kPauseOnDelivery ? kFinishCarrierOnDelivery : kFinishCarrierWithOpenConsumer;
@@ -1160,10 +1214,12 @@ static void checkCarrierFinishDuringDelivery(bool forced)
             if (parked_write)
             {
                 /* The first batch belongs to WW. The next one must still be held by GNS. */
+                twfParkPayload(&fixture.write_gate, reader, application, ! direction);
+                wloopLeaveOperation(getWorkerLoop(0));
                 parked = lineQueuedCost(application, ! direction).bytes;
                 gnsRequire(parked && prefix + parked < fixture.sent[direction] && fixture.received[direction] == prefix,
                            "the receive batch did not span the reader gate and the native session");
-                pauseApplicationReads(! direction);
+                gnsRequire(fixture.wire_read_paused[! direction], "the receiver did not hold carrier reads");
                 finishCarrier(fixture.wire, carrier, ! direction);
             }
             if (mode == kReaderLeaves)
@@ -1175,7 +1231,8 @@ static void checkCarrierFinishDuringDelivery(bool forced)
                                tunnelRetainDrain(reader, application, &write),
                            "expected a deferred carrier");
                 tunnelCloseAfterInput(reader, application, ! direction);
-                gnsRequire(! lineIsAlive(carrier) && tunnelRunDrain(&write, releaseReaderWrite, application),
+                gnsRequire(! lineIsAlive(carrier) &&
+                               tunnelRunDrain(&write, twfReleaseSessionWrite, &fixture.write_gate),
                            "reader departure stranded the carrier or canceled its earlier write");
             }
             else if (mode != kOpenReader && ! forced)
@@ -1185,11 +1242,11 @@ static void checkCarrierFinishDuringDelivery(bool forced)
                                ! fixture.service_finishes,
                            "carrier Finish abandoned a paused reader with a retained receive batch");
                 const size_t accepted = fixture.received[direction] + parked;
-                (direction ? tunnelUnblockDownstreamPayload : tunnelUnblockUpstreamPayload)(reader, application);
+                tunnelHoldPressure(reader, application, ! direction);
                 gnsRequire(fixture.received[direction] == accepted && accepted < fixture.sent[direction] &&
                                ! tunnelReceiverPayloadPending(reader, application, ! direction) && lineIsAlive(carrier),
                            "unblocking did not drain exactly the earlier WW write under Pause");
-                (direction ? tunnelNextUpstreamResume : tunnelPrevDownstreamResume)(reader, application);
+                twfReleasePayload(&fixture.write_gate);
             }
             gnsRequire(pumpUntilWithin(receivingCarrierFinished, kCloseWaitMs) &&
                            fixture.carrier_finish_trigger == kNoCarrierFinishTrigger,
@@ -1231,20 +1288,20 @@ static void casePressure(void)
     static fixture_t fixture;
     openPair(&fixture, kDefaultSettings);
     /* A full consumer on either application side stops datagram ingress on that side's carrier. */
-    tunnelNextUpstreamPause(fixture.source, fixture.app);
-    tunnelNextUpstreamResume(fixture.source, fixture.app);
+    tunnelHoldPressure(fixture.source, fixture.app, false);
+    tunnelReleaseDownstreamInput(fixture.source, fixture.app);
     gnsRequire(fixture.wire_pauses[0] == 1 && fixture.wire_resumes[0] == 1,
                "application pressure was not relayed to the client's carrier");
-    tunnelPrevDownstreamPause(fixture.service, fixture.service_line);
-    tunnelPrevDownstreamResume(fixture.service, fixture.service_line);
+    tunnelHoldPressure(fixture.service, fixture.service_line, true);
+    tunnelReleaseUpstreamInput(fixture.service, fixture.service_line);
     gnsRequire(fixture.wire_pauses[1] == 1 && fixture.wire_resumes[1] == 1,
                "service pressure was not relayed to the server's carrier");
     /* A full carrier pauses the producer on the application side. */
-    tunnelPrevDownstreamPause(fixture.wire, fixture.transport);
-    tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
+    tunnelHoldPressure(fixture.wire, fixture.transport, true);
+    tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
     gnsRequire(fixture.app_pauses == 1 && fixture.app_resumes == 1, "carrier pressure did not reach the application");
-    tunnelNextUpstreamPause(fixture.wire, fixture.carrier);
-    tunnelNextUpstreamResume(fixture.wire, fixture.carrier);
+    tunnelHoldPressure(fixture.wire, fixture.carrier, false);
+    tunnelReleaseDownstreamInput(fixture.wire, fixture.carrier);
     gnsRequire(fixture.service_pauses == 1 && fixture.service_resumes == 1,
                "carrier pressure did not reach the service");
 
@@ -1255,10 +1312,15 @@ static void casePressure(void)
         sendBytes(0, kChunk);
     }
     gnsRequire(pumpUntil(appPaused) && fixture.app_pauses == 2, "the local send hold did not pause the application");
-    tunnelPrevDownstreamPause(fixture.wire, fixture.transport);
+    tunnelHoldPressure(fixture.wire, fixture.transport, true);
     gnsRequire(fixture.app_pauses == 2, "a second reason paused the application again");
+    /* GNS counts message framing toward the threshold. The fifth
+     * chunk can already be waiting in WW when the next write arrives. */
+    const size_t queued = lineQueuedCost(fixture.app, true).bytes;
     sendBytes(0, 37);
-    gnsRequire(tunnelReceiverPayloadPending(fixture.client, fixture.app, true),
+    gnsRequire(tunnelReceiverPayloadPending(fixture.client, fixture.app, true) &&
+                   lineQueuedCost(fixture.app, true).bytes == queued + 37 &&
+                   lineInputCost(fixture.app, true).charge == lineQueuedCost(fixture.app, true).charge,
                "a later write entered the session during native pressure");
     /* Acknowledgements clear the local hold a moment after the last byte has arrived. The carrier is still paused,
      * so the application hears no resume however long the test waits; the wait only gives a wrong resume time to
@@ -1267,7 +1329,9 @@ static void casePressure(void)
     gnsRequire(pumpUntil(transferDone), "held bytes were not delivered");
     pumpFor(300);
     gnsRequire(fixture.app_resumes == 1, "clearing the local hold released the carrier's pause");
-    tunnelPrevDownstreamResume(fixture.wire, fixture.transport);
+    gnsRequire(lineInputCost(fixture.app, true).charge == 0,
+               "acknowledged writes retained application input during carrier pressure");
+    tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
     gnsRequire(pumpUntil(appResumed) && fixture.app_resumes == 2,
                "the application was not resumed once both reasons cleared");
     teardown();
@@ -1406,6 +1470,7 @@ int main(void)
         TEST_RUN_CASE(caseParkedService);
         TEST_RUN_CASE(caseTerminalHandoff);
         TEST_RUN_CASE(caseTransferAndOwnership);
+        TEST_RUN_CASE(caseStartupWriteDuringRelease);
         TEST_RUN_CASE(caseClientStartupPressure);
 #if defined(GNS_PAIR_TEST_WRAP)
         TEST_RUN_CASE(caseStartupWakeExpiry);

@@ -3,6 +3,7 @@
 #include "HttpProxyClient/internal.h"
 #include "SpeedLimit/interface.h"
 #include "fixtures/protocols/adapter_feedback.h"
+#include "tunnel_progress.h"
 
 #define kLineStateSize   kLimiterLineSize
 #define kTunnelStateSize kLimiterTunnelSize
@@ -19,34 +20,41 @@ typedef struct
     unsigned          source_cleanups, proxy_cleanups, limiter_cleanups;
     bool              header, second_input, reblock;
     size_t            charged, length;
-    traffic_shaper_t *private_suffix;
+    tunnel_t          *suffix_owner;
+    twf_payload_gate_t gate;
     char              body[kUserBandwidthStreamQuantum + 128];
 } upload_fixture_t;
 
 static upload_fixture_t upload;
 
-void __real_httpproxyclientTunnelUpstreamPayload(tunnel_t *, line_t *, sbuf_t *);
-void __wrap_httpproxyclientTunnelUpstreamPayload(tunnel_t *, line_t *, sbuf_t *);
+input_result_t __real_httpproxyclientTunnelUpstreamPayload(tunnel_t *, line_t *, input_t *);
+input_result_t __wrap_httpproxyclientTunnelUpstreamPayload(tunnel_t *, line_t *, input_t *);
 
-void __wrap_httpproxyclientTunnelUpstreamPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+input_result_t __wrap_httpproxyclientTunnelUpstreamPayload(tunnel_t *t, line_t *line, input_t *input)
 {
-    require(t == upload.proxy && line == upload.line && sbufGetHeadroom(buf) >= upload.proxy_node.required_padding_left,
-            "wrong proxy handoff or missing prefix reservation");
-    ++upload.grants;
-    upload.charged += sbufGetLength(buf);
-    require(controllerStats(upload.auth).traffic.u == upload.charged, "grant was not charged at proxy entry");
-    if (upload.private_suffix)
-        require(upload.private_suffix->retained_cost.bytes == 3, "missing private suffix at quota crossing");
-    if (upload.reblock)
+    if (! inputIsRetry(input))
     {
-        upload.reblock = false;
-        tunnelBlockUpstreamPayload(t, line);
+        const sbuf_t *buf = streamArrival(inputStream(input));
+        require(t == upload.proxy && line == upload.line && buf &&
+                    sbufGetHeadroom(buf) >= upload.proxy_node.required_padding_left,
+                "wrong proxy handoff or missing prefix reservation");
+        ++upload.grants;
+        upload.charged += sbufGetLength(buf);
+        require(controllerStats(upload.auth).traffic.u == upload.charged, "grant was not charged at proxy entry");
+        if (upload.suffix_owner)
+            require(tunnelInputBytes(upload.suffix_owner, line, true) == 3, "missing unpaid suffix at quota crossing");
+        if (upload.reblock)
+        {
+            upload.reblock = false;
+            twfParkPayload(&upload.gate, t, line, true);
+        }
     }
-    __real_httpproxyclientTunnelUpstreamPayload(t, line, buf);
+    return __real_httpproxyclientTunnelUpstreamPayload(t, line, input);
 }
 
-static void uploadOutput(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t uploadOutput(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t                *buf = inputTake(input);
     discard                t;
     const sbuf_read_view_t view = sbufGetResidentView(buf);
     require(view.length == sbufGetLength(buf), "unexpected nonresident wire data");
@@ -67,6 +75,7 @@ static void uploadOutput(tunnel_t *t, line_t *line, sbuf_t *buf)
         upload.length += view.length;
     }
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void uploadCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
@@ -129,8 +138,8 @@ static void openUpload(tunnel_t *auth, bool limit)
     upload.transport  = tunnelCreate(NULL, 0, 0);
     require(upload.proxy != NULL && upload.source != NULL && upload.transport != NULL, "upload setup");
     upload.source->onLineCleanup = upload.controller->onLineCleanup = upload.proxy->onLineCleanup = uploadCleanup;
-    upload.source->fnPauseD = upload.source->fnResumeD = upload.source->fnEstD = initialized;
-    upload.transport->fnInitU = upload.transport->fnPauseU = upload.transport->fnResumeU = initialized;
+    upload.source->fnEstD                                                                         = initialized;
+    upload.transport->fnInitU                                                                     = initialized;
     upload.transport->fnPayloadU                                                         = uploadOutput;
     upload.transport->fnFinishU                                                          = uploadFinish;
     upload.transport->onLineCleanup                                                      = transportCleanup;
@@ -226,9 +235,10 @@ static void holdAtLimiter(void)
     speedlimit_lstate_t *ls = lineGetState(upload.line, upload.limiter);
     ls->line_bucket =
         (speedlimit_bucket_t) {.has_clock = true, .last_refill_ms = wloopNowMonotonicMS(getWorkerLoop(0))};
-    upload.private_suffix = &ls->up;
+    upload.suffix_owner = upload.limiter;
     submitUpload("abcdef", 6);
-    require(ls->up.timer != NULL && ls->up.retained_cost.bytes == 6 && ! upload.grants, "unpaced upload");
+    require(ls->up.pacing.timer != NULL && tunnelInputBytes(upload.limiter, upload.line, true) == 6 && ! upload.grants,
+            "unpaced upload");
 }
 
 void authTestControllerHoldUpload(tunnel_t *auth, bool watch_policy)
@@ -247,7 +257,8 @@ void authTestControllerCheckUploadCutoff(bool sweep)
 {
     if (sweep)
     {
-        require(lineIsAlive(upload.line) && upload.private_suffix->retained_cost.bytes == 6 && ! upload.grants,
+        require(lineIsAlive(upload.line) && tunnelInputBytes(upload.suffix_owner, upload.line, true) == 6 &&
+                    ! upload.grants,
                 "sweep did not encounter the earlier shaper's unpaid suffix");
         authTestControllerSweep(upload.controller);
     }
@@ -271,7 +282,7 @@ static void uploadBlockedGrants(tunnel_t *auth, void (*advance)(unsigned), bool 
 {
     controllerPolicy(auth, 0, 0, at_quota ? 3 : 32);
     openUpload(auth, false);
-    tunnelBlockUpstreamPayload(upload.proxy, upload.line);
+    twfParkPayload(&upload.gate, upload.proxy, upload.line, true);
     submitUpload("abc", 3);
     if (suffix)
         submitUpload("def", 3);
@@ -285,12 +296,12 @@ static void uploadBlockedGrants(tunnel_t *auth, void (*advance)(unsigned), bool 
         if (revoke_after)
         {
             upload.reblock = true;
-            tunnelUnblockUpstreamPayload(upload.proxy, upload.line);
+            twfReleasePayload(&upload.gate);
             require(upload.grants == 1 && lineQueuedPayloadCount(upload.line, true) == 1, "failed to split grants");
         }
         twf_adapter_yield_t pending;
         twfAdapterYieldStart(&pending, 1);
-        tunnelUnblockUpstreamPayload(upload.proxy, upload.line);
+        twfReleasePayload(&upload.gate);
         require(upload.grants == (unsigned) revoke_after && lineRunnableEventCount(upload.line),
                 "a grant bypassed a pending worker yield");
         revokeUpload(auth);
@@ -299,7 +310,7 @@ static void uploadBlockedGrants(tunnel_t *auth, void (*advance)(unsigned), bool 
         closeUpload(true, revoke_after ? 3 : 0, revoke_after, revoke_after ? "3\r\nabc\r\n" : "");
         return;
     }
-    tunnelUnblockUpstreamPayload(upload.proxy, upload.line);
+    twfReleasePayload(&upload.gate);
     if (suffix && at_quota)
         closeUpload(true, 3, 1, "3\r\nabc\r\n");
     else if (suffix)
@@ -308,8 +319,62 @@ static void uploadBlockedGrants(tunnel_t *auth, void (*advance)(unsigned), bool 
         closeUpload(false, 3, 1, "3\r\nabc\r\n0\r\n\r\n");
 }
 
+static void uploadReply(const char *response)
+{
+    sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(upload.line));
+    sbufAppendBytesInPlace(buf, response, stringLength(response));
+    tunnelPrevDownstreamPayload(upload.transport, upload.line, buf);
+}
+
+/* Source -> SpeedLimit -> UserController -> HttpProxyClient -> transport.
+ * The limiter still owes two uploads. Its downstream reader has left,
+ * so a newly decoded or retained reply cannot consume the account's grant. */
+static void uploadAfterReaderDeparture(tunnel_t *auth, uint64_t download_rate, bool retained)
+{
+    controllerPolicy(auth, 0, download_rate, 0);
+    openUpload(auth, true);
+    tunnelHoldPressure(upload.transport, upload.line, true);
+    submitUpload("a", 1);
+    submitUpload("b", 1);
+    if (retained)
+    {
+        tunnelHoldPressure(upload.source, upload.line, false);
+        uploadReply("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nR\r\n");
+        require(tunnelInputBytes(upload.controller, upload.line, false) == 1, "missing held reply");
+    }
+
+    wloopEnterOperation();
+    tunnelCloseFrom(upload.source, upload.line);
+    require(tunnelReceiverPayloadPending(upload.limiter, upload.line, true) &&
+                ! tunnelOutputSealed(upload.controller, upload.line, false) &&
+                tunnelStreamReaderGone(upload.controller, upload.line, false),
+            "expected the upload to keep the relay attached beyond reader departure");
+
+    // Either complete the response before the reader-loss wake or leave it
+    // open while the uploads drain. Neither path can charge a new grant.
+    uploadReply(retained ? "0\r\n\r\n" : "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nR");
+    wloopLeaveOperation(getWorkerLoop(lineGetWID(upload.line)));
+    if (retained)
+    {
+        require(! controllerStats(auth).traffic.d && ! lineInputCost(upload.line, false).charge,
+                "Finish charged an obsolete reply before the departure wake");
+        closeUpload(false, 0, 0, "");
+        return;
+    }
+    require(! controllerStats(auth).traffic.d && ! lineInputCost(upload.line, false).charge &&
+                ! tunnelConsumerPaused(upload.transport, upload.line, false),
+            "the controller charged or retained a reply to a departed reader behind a limiter");
+
+    tunnelReleaseUpstreamInput(upload.transport, upload.line);
+    closeUpload(false, 2, 2, "1\r\na\r\n1\r\nb\r\n0\r\n\r\n");
+}
+
 void authTestControllerUploadCases(tunnel_t *auth, void (*advance)(unsigned))
 {
+    uploadAfterReaderDeparture(auth, 0, false);
+    uploadAfterReaderDeparture(auth, 100, false);
+    uploadAfterReaderDeparture(auth, 100, true);
+
     /* An earlier shaper owns the suffix. UserController sees no queued
      * input, and only the permitted prefix enters the HTTP writer. */
     controllerPolicy(auth, 0, 0, 3);
@@ -317,10 +382,7 @@ void authTestControllerUploadCases(tunnel_t *auth, void (*advance)(unsigned))
     holdAtLimiter();
     speedlimit_lstate_t *limiter      = lineGetState(upload.line, upload.limiter);
     limiter->line_bucket.tokens_units = 3 * kSpeedLimitUnitsPerByte;
-    wtimer_t *timer                   = limiter->up.timer;
-    trafficshaperTimerCallback(timer);
-    weventSetUserData(timer, NULL);
-    wtimerDelete(timer);
+    wtimerTestDispatchOneShot(limiter->up.pacing.timer);
     closeUpload(true, 3, 1, "3\r\nabc\r\n");
 
     controllerPolicy(auth, 0, 0, 3);
@@ -341,7 +403,7 @@ void authTestControllerUploadCases(tunnel_t *auth, void (*advance)(unsigned))
     controllerPolicy(auth, 0, 0, 0);
     controllerPolicy(auth, 30, 0, 3);
     openUpload(auth, false);
-    upload.private_suffix = &usercontrollerGetLineState(upload.controller, upload.line)->directions[0].shaper;
+    upload.suffix_owner = upload.controller;
     submitUpload("abcdef", 6);
     advance(0);
     closeUpload(true, 3, 1, "3\r\nabc\r\n");
@@ -359,30 +421,32 @@ void authTestControllerUploadCases(tunnel_t *auth, void (*advance)(unsigned))
         controllerPolicy(auth, 1, 0, 3);
         openUpload(auth, false);
         if (delayed)
-            tunnelBlockUpstreamPayload(upload.proxy, upload.line);
+            twfParkPayload(&upload.gate, upload.proxy, upload.line, true);
         submitUpload("abc", 3);
         require(! upload.grants, "upload escaped pacing before Finish");
         tunnelCloseFrom(upload.source, upload.line);
         if (delayed)
         {
             require(! upload.grants && upload.cleanup == 1, "grant was not retained across retirement");
-            tunnelUnblockUpstreamPayload(upload.proxy, upload.line);
+            twfReleasePayload(&upload.gate);
         }
         closeUpload(false, 3, 1, "3\r\nabc\r\n0\r\n\r\n");
     }
 
-    for (unsigned prepared = 0; prepared < 2; ++prepared)
+    for (unsigned hold = 0; hold < 2; ++hold)
     {
         controllerPolicy(auth, 1, 0, kUserBandwidthStreamQuantum);
         openUpload(auth, false);
         char bytes[kUserBandwidthStreamQuantum + 3];
         memset(bytes, 'a', kUserBandwidthStreamQuantum);
         memoryCopy(bytes + kUserBandwidthStreamQuantum, "def", 3);
+        if (hold)
+            tunnelHoldPressure(upload.proxy, upload.line, true);
         submitUpload(bytes, sizeof(bytes));
-        traffic_shaper_t *shaper = &usercontrollerGetLineState(upload.controller, upload.line)->directions[0].shaper;
-        if (prepared)
-            shaper->candidate = bufferqueuePopFront(&shaper->queue);
-        upload.private_suffix = shaper;
+        require(tunnelInputBytes(upload.controller, upload.line, true) == sizeof(bytes) &&
+                    tunnelRetryPending(upload.controller, upload.line, true) == (bool) hold,
+                "expected the unpaid suffix to wait on its writer or credit");
+        upload.suffix_owner = upload.controller;
         tunnelCloseFrom(upload.source, upload.line);
         closeUpload(true, kUserBandwidthStreamQuantum, 1, "");
     }

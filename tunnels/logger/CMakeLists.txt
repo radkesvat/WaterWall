@@ -1,20 +1,10 @@
 add_library(LoggerTunnel STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/stop.c
-                    instance/api.c
                     instance/node.c
                     common/helpers.c
-                    upstream/init.c
-                    upstream/est.c
                     upstream/payload.c
-                    upstream/pause.c
-                    upstream/resume.c
-                    downstream/init.c
-                    downstream/est.c
                     downstream/payload.c
-                    downstream/pause.c
-                    downstream/resume.c
 )
 
 target_include_directories(LoggerTunnel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

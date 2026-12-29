@@ -4,6 +4,7 @@
  * CTest: waterwall.encryption_packet_nodes_unit. */
 #include "EncryptionClient/interface.h"
 #include "EncryptionCommon/packet.h"
+#include "EncryptionCommon/record.h"
 #include "EncryptionServer/interface.h"
 #include "fixtures/callback_trace.h"
 #include "fixtures/managed_lines.h"
@@ -49,13 +50,15 @@ static void destroyNode(tunnel_t *t)
     memoryFree(node);
 }
 
-static void recordPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t recordPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     discard t;
     require(lineIsAlive(line), "delivered on a dead packet line");
     require(received == NULL, "delivery overwrote an owned buffer");
     received = buf;
     ++deliveries;
+    return kInputReady;
 }
 
 static sbuf_t *takeReceived(void)
@@ -102,13 +105,17 @@ static void testSettings(void)
     for (unsigned role = 0; role < 2; ++role)
     {
         tunnel_t *stream = createNode(role != 0, "{\"password\":\"secret\",\"kdf-iterations\":2}");
-        require(stream != NULL && stream->lstate_size != 0 && tunnelGetNode(stream)->layer_group == kNodeLayer4 &&
+        const size_t max_record = kEncryptionDefaultMaxFramePayload + kEncryptionFrameOverhead;
+        require(stream != NULL && stream->lstate_size == 0 && tunnelGetNode(stream)->layer_group == kNodeLayer4 &&
+                    stream->required_input_upstream == (role ? max_record : 0U) &&
+                    stream->required_input_downstream == (role ? 0U : max_record) &&
                     tunnelGetNode(stream)->required_padding_left == 17,
                 "stream defaults changed");
         destroyNode(stream);
         tunnel_t *packets =
             createNode(role != 0, "{\"packet-mode\":true,\"password\":\"secret\",\"kdf-iterations\":2}");
         require(packets != NULL && packets->lstate_size == 0 && tunnelGetNode(packets)->layer_group == kNodeLayer3 &&
+                    packets->required_input_upstream == 0 && packets->required_input_downstream == 0 &&
                     tunnelGetNode(packets)->layer_group_prev_node == kNodeLayer3 &&
                     tunnelGetNode(packets)->layer_group_next_node == kNodeLayer3 &&
                     tunnelGetNode(packets)->required_padding_left == 24,

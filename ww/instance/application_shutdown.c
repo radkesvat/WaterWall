@@ -1,6 +1,7 @@
 #include "application_shutdown.h"
 
 #include "global_state.h"
+#include "managers/signal_manager.h"
 #include "worker.h"
 
 struct application_shutdown_s
@@ -111,10 +112,6 @@ application_shutdown_t *applicationShutdownCreate(void)
     assert(application_shutdown_gstate == NULL);
 
     application_shutdown_t *controller = memoryAllocateZero(sizeof(*controller));
-    if (controller == NULL)
-    {
-        return NULL;
-    }
     if (! mutexTryInit(&controller->mutex))
     {
         memoryFree(controller);
@@ -354,11 +351,12 @@ void applicationShutdownCoordinate(void)
     assert(controller->cleanup_context_set);
     mutexUnlock(&controller->mutex);
 
+    signalmanagerRetireWakeup();
     applicationShutdownAdvancePhase(kApplicationShutdownClosingAdmissions);
     globalstateRunShutdownSequence();
 
     application_shutdown_snapshot_t snapshot;
-    if (! applicationShutdownBeginFinalizing(&snapshot))
+    if (! signalmanagerArbitrateFinalization(&snapshot))
     {
         abortProgramNow(1);
     }

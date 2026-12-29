@@ -17,7 +17,6 @@ typedef struct mux_frame_observer_s
 {
     struct mux_frame_observer_s *next;
     line_t                      *line;
-    tunnel_t                    *endpoint;
     line_t                      *carrier;
     mux_cid_t                    cid;
     bool                         opened;
@@ -55,20 +54,27 @@ static void      frameAttachTcp(tunnel_t *t, line_t *line);
 static tunnel_t *frameCreateTcpEndpoint(twf_trace_t *trace);
 #endif
 
+/* Keep wire controls separate from the decoded application capture. */
+static input_result_t frameConsumeControl(tunnel_t *receiver, line_t *carrier, input_t *input)
+{
+    sbuf_t     *buf = inputTake(input);
+    discard     receiver;
+    mux_frame_t frame;
+    twfRequire(sbufGetLength(buf) == kMuxFrameLength, "unexpected wire frame");
+    muxDecodeFrameHeader(sbufGetRawPtr(buf), &frame);
+    twfRequire(frame.flags == kMuxFlagFlowPause || frame.flags == kMuxFlagFlowResume, "unexpected control");
+    lineReuseBuffer(carrier, buf);
+    return kInputReady;
+}
+
 static void frameBlock(mux_frame_fixture_t *f, line_t *line)
 {
-    if (kReceiveUp)
-        tunnelBlockUpstreamPayload(f->next, line);
-    else
-        tunnelBlockDownstreamPayload(f->prev, line);
+    tunnelHoldInput(kReceiveUp ? f->next : f->prev, line, kReceiveUp);
 }
 
 static void frameUnblock(mux_frame_fixture_t *f, line_t *line)
 {
-    if (kReceiveUp)
-        tunnelUnblockUpstreamPayload(f->next, line);
-    else
-        tunnelUnblockDownstreamPayload(f->prev, line);
+    tunnelReleaseInput(kReceiveUp ? f->next : f->prev, line, kReceiveUp);
 }
 
 static buffer_budget_cost_t frameCost(const line_t *line)
@@ -85,12 +91,12 @@ static line_t *frameLine(mux_frame_fixture_t *f, tunnel_t *creator)
 {
     mux_frame_observer_t *item = memoryAllocateZero(sizeof(*item));
     item->line                 = twfObservedLine(creator);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(item->line), IP_PROTO_TCP);
     for (unsigned up = 0; up < 2; ++up)
         twfRequire(item->line->directions[up].budget == &item->line->default_budget &&
                        ! item->line->directions[up].observer && ! item->line->directions[up].owner &&
                        ! lineQueuedCost(item->line, up).charge,
                    "a fresh line inherited a directional binding or charge");
-    item->endpoint             = creator == f->prev ? f->prev : f->next;
     item->next                 = f->observers;
     f->observers               = item;
     return item->line;
@@ -185,6 +191,7 @@ static line_t *frameChild(mux_frame_fixture_t *f, line_t *parent, mux_cid_t cid,
     discard opened;
     twfRequire(muxJoinConnection(lineGetState(parent, f->mux), child), "failed to attach the child receive direction");
     tunnelNextUpstreamInit(f->mux, line);
+    muxWatchChild(child);
     return line;
 }
 #endif
@@ -236,22 +243,25 @@ static void frameStart(mux_frame_fixture_t *f, mux_cid_t cid)
     f->child_l  = frameChild(f, f->parent_l, cid, false);
 }
 
-static void frameStop(mux_frame_fixture_t *f)
+static void frameQuiesce(mux_frame_fixture_t *f)
 {
-    const ww_lifecycle_context_t *shutdown = wwLifecycleProcessShutdown();
-#ifdef MUX_OUTPUT_CLIENT
-    muxclientTunnelOnWorkerQuiesce(f->mux, 0, shutdown);
-#else
-    muxserverTunnelOnWorkerQuiesce(f->mux, 0, shutdown);
-#endif
+    muxTestQuiesceWorker(f->mux, &f->env.worker);
+}
+
+static void frameDrain(mux_frame_fixture_t *f)
+{
+    muxTestDrainWorker(f->mux, &f->env.worker);
+    // The synthetic previous endpoint owns borrowed carriers or applications.
     for (mux_frame_observer_t *item = f->observers; item; item = item->next)
-        if (lineIsAlive(item->line))
-            tunnelFailLine(item->endpoint, item->line);
-#ifdef MUX_OUTPUT_CLIENT
-    muxclientTunnelOnWorkerStop(f->mux, 0, shutdown);
-#else
-    muxserverTunnelOnWorkerStop(f->mux, 0, shutdown);
-#endif
+        if (lineIsAlive(item->line) && item->line->creator == f->prev)
+            tunnelFailLine(f->prev, item->line);
+    f->mux->onWorkerStop(f->mux, 0, wwLifecycleProcessShutdown());
+}
+
+/* A second settings probe can share this worker. Destroy its already
+ * retired lines without ending the worker's other chain. */
+static void frameDestroy(mux_frame_fixture_t *f)
+{
     frameFixture = NULL;
 #ifdef MUX_OUTPUT_CLIENT
     muxclient_tstate_t *ts = tunnelGetState(f->mux);
@@ -279,7 +289,9 @@ static void frameStop(mux_frame_fixture_t *f)
 
 static void fixtureTeardown(mux_frame_fixture_t *f)
 {
-    frameStop(f);
+    if (f->env.worker.dispatch.phase != kDispatchDraining)
+        frameDrain(f);
+    frameDestroy(f);
     memoryFree(f->capture);
     tunnelDestroy(f->mux);
     twfWorkerEnvTeardown(&f->env);

@@ -4,7 +4,7 @@
 #include "ProxyClientCommon/destination.h"
 #include "ProxyClientCommon/first_payload_window.h"
 #include "TrojanCommon/protocol.h"
-#include "tunnel_input_hold.h"
+#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum trojanclient_phase_e
@@ -24,27 +24,21 @@ typedef enum trojanclient_line_kind_e
 enum
 {
     /* IPv4 UDP association request plus the largest first datagram header. */
-    kTrojanClientInitialPadding      = kTrojanUdpRequestLen + kTrojanMaxUdpHeaderLen,
-    kTrojanClientMaxUdpBufferedBytes = 2 * 1024 * 1024 + kTrojanMaxUdpFrame,
-    kTrojanClientMaxInputCharge      = 8 * 1024 * 1024,
+    kTrojanClientInitialPadding = kTrojanUdpRequestLen + kTrojanMaxUdpHeaderLen,
 };
 
 typedef struct trojanclient_tstate_s
 {
     dns_policy_t  dns_policy;
-    node_t        domain_resolver_node;
-    tunnel_t     *domain_resolver_tunnel;
-    struct cJSON *domain_resolver_settings;
+    node_t        domain_resolver;
 
     address_context_t       target_addr;
     uint8_t                 password_hex[kTrojanPasswordHexLen];
-    int                     domain_strategy;
     uint32_t                target_addr_source;
     uint32_t                target_port_source;
     proxy_client_protocol_t protocol;
     uint32_t                first_payload_timeout_ms;
     bool                    verbose;
-    bool                    resolve_domains;
 } trojanclient_tstate_t;
 
 typedef struct trojanclient_lstate_s
@@ -59,8 +53,6 @@ typedef struct trojanclient_lstate_s
 
     /* Worker-owned transport, dispatch and parser flags share storage. */
     bool request_sent : 1;
-    bool carrier_paused : 1; // UDP carrier-head permission for the independent idle-header producer.
-    bool header_ready : 1;
 
     /* Only the line sending the request owns the prepared target. */
     address_context_t target_addr;
@@ -68,20 +60,6 @@ typedef struct trojanclient_lstate_s
     /* Transport context and the independent first-payload deadline. */
     tunnel_t              *tunnel;
     first_payload_window_t first_payload;
-    tunnel_feedback_wait_t input_ready;
-    tunnel_input_hold_t    input_hold;
-    wloop_deferred_t       input_wake; // Resume a coalesced wire batch after queued datagrams.
-    tunnel_feedback_wait_t due_wake;   // Allow queued carrier pressure to arrive before an idle timer write.
-
-    /* Keep an incomplete frame or a coalesced wire suffix in order.
-     * Enforce retained charge before returning to an outer parser, yielding
-     * to queued deliveries or waiting for more bytes. */
-    buffer_reader_t reader;
-
-    /* UDP metadata on the carrier. The reader counts this cached header along
-     * with all unread bytes until the complete datagram is extracted. */
-    uint8_t  header[kTrojanMaxUdpHeaderLen];
-    uint16_t body_length;
 } trojanclient_lstate_t;
 
 enum

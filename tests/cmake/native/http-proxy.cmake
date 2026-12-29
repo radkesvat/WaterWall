@@ -1,6 +1,11 @@
 if(TARGET HttpProxyClient)
   waterwall_add_native_executable(http_proxy_client_lifecycle_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/http_proxy/http_proxy_client_lifecycle_test.c)
   target_link_libraries(http_proxy_client_lifecycle_test PRIVATE HttpProxyClient ww)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(http_proxy_client_lifecycle_test PRIVATE HPC_TIMER_TEST=1)
+    target_link_options(http_proxy_client_lifecycle_test PRIVATE
+      "-Wl,--wrap=hpcBuildRequest" "-Wl,--wrap=wtimerAdd" "-Wl,--wrap=bufferpoolReuseBuffer")
+  endif()
   add_waterwall_unit_test(waterwall.http_proxy_client_lifecycle_unit http_proxy_client_lifecycle_test "unit;http;proxy;portable;lifetime")
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     waterwall_add_native_executable(http_proxy_client_dns_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/tunnels/http_proxy/http_proxy_client_lifecycle_test.c)

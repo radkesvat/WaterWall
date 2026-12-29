@@ -78,8 +78,9 @@ static void countNextFinish(tunnel_t *t, line_t *l)
     }
 }
 
-static void closeClientFromPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t closeClientFromPrevPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                       *buf     = inputTake(input);
     socks5server_close_fixture_t *fixture = *(socks5server_close_fixture_t **) tunnelGetState(t);
 
     twfRequire(l == fixture->client, "Socks5Server delivered the remote response on the wrong client line");
@@ -88,6 +89,7 @@ static void closeClientFromPrevPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
 
     tunnelCloseFrom(t, l);
     twfRequire(lineIsAlive(l) && ! lineCanStartWork(l, t), "owner close interrupted its own payload");
+    return kInputReady;
 }
 
 static void finishClientFromLocalClose(tunnel_t *t, line_t *l)
@@ -147,7 +149,7 @@ static void providerCloseDynamicClient(tunnel_t *t, udplistener_dynamic_endpoint
 
     /* The real provider owns the close. Ask its callback to retire the
      * line after this control frame has returned. */
-    tunnelUpstreamPause(fixture->prev, fixture->client);
+    tunnelDownstreamEst(fixture->prev, fixture->client);
 }
 
 static void ownerClose(tunnel_t *t, line_t *l)
@@ -161,13 +163,15 @@ static void ready(tunnel_t *t, line_t *l)
     discard l;
 }
 
-static void receiveDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t receiveDatagram(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t                       *buf     = inputTake(input);
     socks5server_close_fixture_t *fixture = *(socks5server_close_fixture_t **) tunnelGetState(t);
     twfRequire(l == fixture->remote && ! fixture->upstream_finish_calls && sbufGetLength(buf) == 0,
                "first empty datagram crossed the wrong role or followed Finish");
     ++fixture->remote_payload_calls;
     lineReuseBuffer(l, buf);
+    return kInputReady;
 }
 
 static void closeControlDuringRemoteInit(tunnel_t *t, line_t *l)
@@ -178,7 +182,7 @@ static void closeControlDuringRemoteInit(tunnel_t *t, line_t *l)
     fixture->remote = l;
     ++fixture->remote_init_calls;
     lineRef(l);
-    tunnelUpstreamPause(fixture->prev, fixture->control);
+    tunnelDownstreamEst(fixture->prev, fixture->control);
     twfRequire(lineIsAlive(fixture->control) && ! fixture->provider_closed,
                "control close nested in a different line’s Init");
 }
@@ -195,8 +199,7 @@ static void finishSiblingDuringRemoteFinish(tunnel_t *t, line_t *l)
 
     line_t                *sibling    = l == fixture->remote ? fixture->remote_second : fixture->remote;
     socks5server_lstate_t *sibling_ls = lineGetState(sibling, fixture->server);
-    twfRequire(sibling_ls->client_line == NULL && ! sibling_ls->client_line_ref_held,
-               "second UDP remote retained the closing client association");
+    twfRequire(sibling_ls->client_line == NULL, "second UDP remote retained the closing client association");
     tunnelCloseFrom(t, sibling);
     twfRequire(lineIsAlive(sibling) && ! lineCanStartWork(sibling, t), "sibling close reentered remote Finish");
 }
@@ -207,14 +210,13 @@ static line_t *fixtureAddUdpRemote(socks5server_close_fixture_t *fixture, hash_t
     socks5server_lstate_t *remote_ls = lineGetState(remote, fixture->server);
     socks5server_lstate_t *client_ls = lineGetState(fixture->client, fixture->server);
     socks5serverLinestateInitialize(remote_ls, fixture->server, remote, kSocks5ServerLineKindUdpRemote);
+    lineRef(fixture->client);
     remote_ls->client_line          = fixture->client;
-    remote_ls->client_line_ref_held = true;
     remote_ls->remote_key           = fixtureKey(remote_key);
     remote_ls->dynamic_handle       = client_ls->dynamic_handle;
     const ip_addr_t remote_ip       = fixtureIpv4("198.51.100.20");
     addresscontextSetIpPortProtocol(
         lineGetDestinationAddressContext(remote), &remote_ip, kSocks5ServerCloseRemotePort, IP_PROTO_UDP);
-    lineRef(fixture->client);
     twfRequire(socks5server_remote_map_t_insert(&client_ls->udp_remote_lines, remote_ls->remote_key, remote).inserted,
                "failed to register fixture UDP remote");
     tunnelNextUpstreamInit(fixture->server, remote);
@@ -233,7 +235,7 @@ static void fixtureSetupGroup(socks5server_close_fixture_t *fixture, bool close_
     *(socks5server_close_fixture_t **) tunnelGetState(fixture->provider) = fixture;
     *(socks5server_close_fixture_t **) tunnelGetState(fixture->next)     = fixture;
     *(socks5server_close_fixture_t **) tunnelGetState(fixture->prev)     = fixture;
-    fixture->prev->fnPauseU                                              = ownerClose;
+    fixture->prev->fnEstD                                                = ownerClose;
     fixture->prev->fnPayloadD                                            = closeClientFromPrevPayload;
     fixture->next->fnInitU    = close_on_init ? closeControlDuringRemoteInit : ready;
     fixture->next->fnPayloadU = receiveDatagram;

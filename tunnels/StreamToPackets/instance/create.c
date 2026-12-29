@@ -60,22 +60,22 @@ tunnel_t *streamtopacketsTunnelCreate(node_t *node)
 
     streamtopackets_tstate_t *ts = tunnelGetState(t);
 
-    t->onLineCleanup = streamtopacketsRetireLine;
-    t->fnInitU    = &streamtopacketsTunnelUpstreamInit;
-    t->fnEstU     = &streamtopacketsTunnelUpstreamEst;
-    t->fnFinishU  = &streamtopacketsTunnelUpstreamFinish;
-    t->fnPayloadU = &streamtopacketsTunnelUpstreamPayload;
-    t->fnPauseU   = &streamtopacketsTunnelUpstreamPause;
-    t->fnResumeU  = &streamtopacketsTunnelUpstreamResume;
+    t->required_input_upstream = kMaxAllowedPacketLength;
+    t->onLineCleanup           = streamtopacketsRetireLine;
+    t->onProtocolProgress = streamtopacketsProgress;
+    t->fnInitU       = &streamtopacketsTunnelUpstreamInit;
+    t->fnEstU        = &streamtopacketsTunnelUpstreamEst;
+    t->fnFinishU     = &streamtopacketsTunnelUpstreamFinish;
+    t->fnPayloadU    = &streamtopacketsTunnelUpstreamPayload;
 
-    t->fnInitD    = &streamtopacketsTunnelDownstreamInit;
-    t->fnEstD     = &streamtopacketsTunnelDownstreamEst;
-    t->fnFinishD  = &streamtopacketsTunnelDownstreamFinish;
-    t->fnPayloadD = &streamtopacketsTunnelDownstreamPayload;
-    t->fnPauseD   = &streamtopacketsTunnelDownstreamPause;
-    t->fnResumeD  = &streamtopacketsTunnelDownstreamResume;
+    t->fnInitD         = &streamtopacketsTunnelDownstreamInit;
+    t->fnEstD          = &streamtopacketsTunnelDownstreamEst;
+    t->fnFinishD       = &streamtopacketsTunnelDownstreamFinish;
+    t->fnPayloadD      = &streamtopacketsTunnelDownstreamPayload;
+    t->fnPacketPauseD  = &streamtopacketsTunnelDownstreamPause;
+    t->fnPacketResumeD = &streamtopacketsTunnelDownstreamResume;
 
-    t->onStart          = &streamtopacketsTunnelOnStart;
+    t->onPrepare        = &streamtopacketsTunnelOnPrepare;
     t->onQuiesceRequest = &streamtopacketsTunnelOnQuiesceRequest;
     t->onDestroy        = &streamtopacketsTunnelDestroy;
 
@@ -98,5 +98,6 @@ tunnel_t *streamtopacketsTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->separate_input_lines = true;
     return t;
 }

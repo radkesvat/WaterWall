@@ -1,6 +1,8 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
 
 /* Deadlines are observed by different event workers. Use one monotonic clock,
  * independent of each loop's cached time. */
@@ -135,8 +137,9 @@ bool ctpRequiredControlRefusedLocked(tunnel_t *t, ctp_lstate_t *ls, const char *
     LOGE("ConnectionToPackets: required owner control '%s' was refused; flow detached", operation);
     if (! signalmanagerRequestShutdownPreservingAcceptedStatus(1))
     {
-        LOGF("ConnectionToPackets: required owner control '%s' was refused; flow detached, orderly shutdown unavailable",
-             operation);
+        LOGF(
+            "ConnectionToPackets: required owner control '%s' was refused; flow detached, orderly shutdown unavailable",
+            operation);
         abortProgramNow(1);
     }
     return aborted;
@@ -230,7 +233,7 @@ bool ctpDomainResolverPrepare(tunnel_t *resolver, tunnel_t *owner, line_t *l, vo
     {
         ls->protocol = protocol;
         addresscontextSetDestinationPinned(dest_ctx, false);
-        addresscontextSetDomainStrategy(dest_ctx, (enum domain_strategy) ts->domain_strategy);
+        addresscontextSetDomainStrategy(dest_ctx, ts->dns_policy.strategy);
         return true;
     }
 
@@ -259,7 +262,7 @@ bool ctpDomainResolverPrepare(tunnel_t *resolver, tunnel_t *owner, line_t *l, vo
     // protocol and strategy, and Init only has to consume the result.
     addresscontextSetPort(dest_ctx, port);
     addresscontextSetOnlyProtocol(dest_ctx, protocol);
-    addresscontextSetDomainStrategy(dest_ctx, (enum domain_strategy) ts->domain_strategy);
+    addresscontextSetDomainStrategy(dest_ctx, ts->dns_policy.strategy);
     return true;
 }
 
@@ -312,13 +315,8 @@ bool ctpDetachFlowLocked(tunnel_t *t, ctp_lstate_t *ls, bool graceful)
     if (ctpFlushPendingLocked(ls) == kCtpFlushTerminal)
         return ctpTcpAbortFlowLocked(t, ls);
 
-    /*
-     * What the send window would not take stays in the queue, and the line is
-     * about to be destroyed. tcp_close() preserves only what lwIP already copied,
-     * so anything still queued moves to an instance-owned drain. Refusing that
-     * transfer must reset the flow: a clean FIN after dropping an accepted suffix
-     * would falsely report a successful shorter stream.
-     */
+    // tcp_close() preserves only copied bytes. Transfer the remaining
+    // suffix to the bounded closer or reset this flow on refusal.
     bool                               drain_aborted = false;
     const ctp_tcp_drain_adopt_result_t adopted       = ctpTcpDrainAdoptLocked(t, ls, &drain_aborted);
 
@@ -386,7 +384,7 @@ static bool ctpDetachCarrier(tunnel_t *t, ctp_lstate_t *ls, bool graceful)
         ww_lwip_engine_t *previous;
         const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
         assert(entered);
-        discard entered;
+        discard    entered;
         const bool aborted = ctpDetachFlowLocked(t, ls, graceful);
         wwLwipEngineLeave(ls->engine, previous);
         return aborted;
@@ -399,7 +397,7 @@ void ctpFinishCarrier(tunnel_t *t, line_t *l)
     ctp_lstate_t *ls = lineGetState(l, t);
     if (ls->kind != kCtpLineKindTcp || l->aborting)
         return;
-    if ((ls->tcp_pcb == NULL && bufferqueueGetEntryCount(&ls->pending_queue)) || ctpDetachCarrier(t, ls, true))
+    if ((ls->tcp_pcb == NULL && tunnelInputHasItem(t, l, true)) || ctpDetachCarrier(t, ls, true))
         tunnelFailLine(t, l);
 }
 
@@ -417,7 +415,7 @@ void ctpCloseLineTowardPrevWithoutDrain(tunnel_t *t, line_t *l)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
     // The resolver can still hold an upload behind this dial's Init.
-    if (ls->kind == kCtpLineKindTcp && (tunnelPayloadPending(l, true) || bufferqueueGetEntryCount(&ls->pending_queue)))
+    if (ls->kind == kCtpLineKindTcp && (tunnelPayloadPending(l, true) || tunnelInputHasItem(t, l, true)))
     {
         tunnelFailLine(t, l);
         return;
@@ -431,9 +429,11 @@ void ctpCloseLineTowardPrevWithoutDrain(tunnel_t *t, line_t *l)
     else
     {
         discard ctpDetachCarrier(t, ls, false);
-        ctpCancelConnectDeadline(ls);
+        tunnelWakeCancel(&ls->connect_timer);
     }
 }
+
+static void ctpRetryWriter(void *userdata);
 
 void ctpCloseLineTask(tunnel_t *t, line_t *l)
 {
@@ -443,165 +443,85 @@ void ctpCloseLineTask(tunnel_t *t, line_t *l)
         tunnelFailLine(t, l);
         return;
     }
-    wwLwipBridgePeerFinished(&ls->feedback_credit, t, l, true, ctpResumeWriteTask);
+    wwLwipBridgePeerFinished(&ls->receive_credit, t, l, false, ctpRetryWriter, ls);
     ctpPrevGateLeave(t);
 }
 
-/*
- * The deadline fired.
- *
- * A one-shot wtimer is already removed from the loop by the time its callback
- * runs, so the handle is cleared first and never deleted here. Clearing it is
- * also the single ownership transition the cancel path relies on: once it is NULL,
- * ctpCancelConnectDeadline() knows the reference below is no longer its to
- * release.
- */
-static void ctpConnectDeadlineTimerCallback(wtimer_t *timer)
+static void ctpConnectDeadlineTimerCallback(void *userdata)
 {
-    ctp_lstate_t *ls = weventGetUserdata(timer);
-
-    if (ls == NULL)
-    {
-        // Cancelled; the canceller already released the line reference.
-        return;
-    }
-
-    line_t   *l = ls->line;
+    ctp_lstate_t *ls = userdata;
     tunnel_t *t = ls->tunnel;
+    assert(! ls->connected);
+    LOGD("ConnectionToPackets: active TCP open timed out before the handshake completed");
 
-    ls->connect_timer = NULL;
-
-    if (! ls->connected && tunnelDispatchAdmitCallback(l, t))
-    {
-        LOGD("ConnectionToPackets: active TCP open timed out before the handshake completed");
-
-        /*
-         * The pcb goes first, and it is aborted rather than closed. A handshake
-         * that never completed has no peer to deliver to, so whatever is still
-         * queued must not be handed to a drain: it would sit there writing into
-         * a connection that is not coming up until its own deadline expired.
-         */
-        ww_lwip_engine_t *previous;
-        const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
-        assert(entered);
-        discard entered;
-        if (! ctpTunnelIsStopping(t))
-        {
-            discard ctpTcpAbortFlowLocked(t, ls);
-        }
-        wwLwipEngineLeave(ls->engine, previous);
-
-        tunnelFailLine(t, l);
-    }
-
-    lineUnref(l);
+    // An incomplete handshake cannot deliver queued bytes. Reset its PCB
+    // before retiring the line, so no independent writer inherits them.
+    ww_lwip_engine_t *previous;
+    const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
+    assert(entered);
+    discard entered;
+    if (! ctpTunnelIsStopping(t))
+        discard ctpTcpAbortFlowLocked(t, ls);
+    wwLwipEngineLeave(ls->engine, previous);
+    tunnelFailLine(t, ls->line);
 }
 
 bool ctpArmConnectDeadline(tunnel_t *t, line_t *l, ctp_lstate_t *ls)
 {
-    ctp_tstate_t *ts = tunnelGetState(t);
-
-    assert(ls->connect_timer == NULL);
-
-    ls->connect_timer = wtimerAdd(getCurrentWorkerLoop(), ctpConnectDeadlineTimerCallback, ts->connect_timeout_ms, 1);
-
-    if (UNLIKELY(ls->connect_timer == NULL))
-    {
-        return false;
-    }
-
-    weventSetUserData(ls->connect_timer, ls);
-
-    // The timer's own reference, released exactly once - by its callback, or by
-    // ctpCancelConnectDeadline().
-    lineRef(l);
-    return true;
-}
-
-void ctpCancelConnectDeadline(ctp_lstate_t *ls)
-{
-    if (ls->connect_timer == NULL)
-    {
-        return;
-    }
-
-    // Clearing the userdata is what makes an already-dispatched callback a
-    // no-op; deleting the handle is what stops one that has not been.
-    weventSetUserData(ls->connect_timer, NULL);
-    wtimerDelete(ls->connect_timer);
-    ls->connect_timer = NULL;
-
-    lineUnref(ls->line);
+    const ctp_tstate_t *ts = tunnelGetState(t);
+    return tunnelTimerArm(t,
+                          l,
+                          &ls->connect_timer,
+                          ts->connect_timeout_ms,
+                          false,
+                          kTunnelWakeOrdinary,
+                          ctpConnectDeadlineTimerCallback,
+                          ls);
 }
 
 // ---------------------------------------------------------------------------
 // Owner-worker delivery
 // ---------------------------------------------------------------------------
 
-static void ctpSettleFeedback(void *userdata)
+static void ctpRead(tunnel_t *t, line_t *l, ctp_lstate_t *ls, sbuf_t *buf)
 {
-    ctp_lstate_t  *ls                 = userdata;
-    tunnel_t      *t                  = ls->tunnel;
-    if (wwLwipBridgeContinueReceive(&ls->feedback_credit, ls->tunnel, ls->line, ls->read_paused, ctpDeliverPayloadTask))
-        return;
-    const uint32_t received           = ls->feedback_credit.pending;
-    ls->feedback_credit.pending       = 0;
-    if (ls->tcp_pcb == NULL || ctpTunnelIsStopping(t))
+    const bool     retry    = buf == NULL;
+    const uint32_t received = wwLwipBridgeReceive(&ls->receive_credit, t, l, false, buf);
+    // A refused required control can detach the PCB before owner cleanup.
+    if (! received || ! ls->tcp_pcb || ctpTunnelIsStopping(t))
         return;
 
-    // A Resume can be followed by another Pause in the same wake.
-    // Combine its held subset with newly delivered bytes only after both settle.
-    const bool update_window = ! ls->read_paused && ls->read_paused_len != 0;
-    if (received != 0 || update_window)
-    {
-        ww_lwip_engine_t *previous;
-        const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
-        assert(entered);
-        discard entered;
-        assert(received <= UINT32_MAX - ls->read_paused_len);
-        ls->read_paused_len += received;
-        if (! ls->read_paused)
-        {
-            ctpTcpReturnReceiveCreditLocked(ls, ls->read_paused_len);
-            ls->read_paused_len = 0;
-            if (update_window)
-                tcp_output(ls->tcp_pcb);
-        }
-        wwLwipEngineLeave(ls->engine, previous);
-        if (update_window)
-            ctpDrainTerminalLinesOnCurrentWorker(t, lineGetWID(ls->line));
-    }
+    ww_lwip_engine_t *previous;
+    const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
+    assert(entered);
+    discard entered;
+    ctpTcpReturnReceiveCreditLocked(ls, received);
+    if (retry)
+        tcp_output(ls->tcp_pcb);
+    wwLwipEngineLeave(ls->engine, previous);
+    if (retry)
+        ctpDrainTerminalLinesOnCurrentWorker(t, lineGetWID(l));
 }
 
-static void ctpResumeWriter(void *userdata)
+void ctpRetryRead(tunnel_t *t, line_t *l)
 {
-    ctp_lstate_t *ls = userdata;
-    tunnel_t     *t  = ls->tunnel;
-    if (ls->tcp_pcb != NULL && ! ctpTunnelIsStopping(t) && ! ls->write_blocked && ls->write_paused &&
-        tunnelCanSend(t, ls->line, false) && ctpPrevGateEnter(t))
-    {
-        ls->write_paused = false;
-        tunnelPrevDownstreamResume(t, ls->line);
-        ctpPrevGateLeave(t);
-    }
+    if (ctpTunnelIsStopping(t) || ! ctpPrevGateEnter(t))
+        return;
+    ctpRead(t, l, lineGetState(l, t), NULL);
+    ctpPrevGateLeave(t);
 }
 
-void ctpAwaitFeedback(ctp_lstate_t *ls)
+void ctpProtocolProgress(tunnel_t *t, line_t *l)
 {
-    wwLwipBridgeAwaitFeedback(
-        &ls->feedback_credit, ls->tunnel, ls->line, false, ls->read_paused_len, ctpSettleFeedback, ls);
-}
-
-static void ctpDeliverHeldDatagram(void *userdata)
-{
-    ctp_lstate_t *ls = userdata;
-    tunnel_t     *t  = ls->tunnel;
+    ctp_lstate_t *ls = lineGetState(l, t);
+    if (! tunnelNotified(t, l, false, kNotifyDelivery) || ! ls->udp_ingress)
+        return;
     if (ctpTunnelIsStopping(t) || ! ctpPrevGateEnter(t))
     {
-        udpIngressDrop(&ls->udp_ingress, ls->line);
+        udpIngressDrop(&ls->udp_ingress, ls->line, t);
         return;
     }
-    udpIngressDeliver(&ls->udp_ingress, ls->line, t, tunnelPrevDownstreamPayload, ctpDeliverHeldDatagram, ls);
+    udpIngressDeliver(&ls->udp_ingress, ls->line, t, tunnelPrevDownstreamPayload);
     ctpPrevGateLeave(t);
 }
 
@@ -618,79 +538,69 @@ void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    const bool is_tcp = ls->kind == kCtpLineKindTcp;
-
-    if (ls->read_paused && ! is_tcp)
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
-
     if (! ctpPrevGateEnter(t))
     {
         lineReuseBuffer(l, buf);
         return;
     }
 
-    if (is_tcp)
+    if (ls->kind == kCtpLineKindTcp)
     {
-        sbuf_t *piece =
-            wwLwipBridgeReceive(&ls->feedback_credit, l, false, buf, ls->read_paused && ls->read_paused_len != 0);
-        if (piece != NULL)
-            tunnelPrevDownstreamPayload(t, l, piece);
-        if (lineCanStartWork(l, t))
-            ctpAwaitFeedback(ls);
+        ctpRead(t, l, ls, buf);
     }
     else
-        udpIngressReceive(
-            &ls->udp_ingress, l, t, false, buf, NULL, 0, tunnelPrevDownstreamPayload, ctpDeliverHeldDatagram, ls);
+        udpIngressReceive(&ls->udp_ingress, l, t, false, buf, NULL, 0, tunnelPrevDownstreamPayload);
     ctpPrevGateLeave(t);
 }
 
-void ctpEstablishedTask(tunnel_t *t, line_t *l)
+static void ctpFlushWriter(tunnel_t *t, line_t *l)
 {
-    ctp_lstate_t *ls = lineGetState(l, t);
-    assert(ls->tunnel == t && ls->line == l);
-
-    if (ls->est_sent || ! ls->connected || ctpTunnelIsStopping(t))
-    {
-        return;
-    }
-
-    ls->est_sent = true;
-
+    ctp_lstate_t     *ls = lineGetState(l, t);
     ww_lwip_engine_t *previous;
     const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
     assert(entered);
     discard                  entered;
     const ctp_flush_result_t flushed = ctpFlushPendingLocked(ls);
     if (UNLIKELY(flushed == kCtpFlushTerminal))
-    {
-        /*
-         * Released here rather than left for the close path below. That path
-         * would move the unwritable queue into a closer, which would attempt the
-         * same write, fail the same way and abort - the same reset, reached
-         * through an allocation and a detour.
-         */
         discard ctpTcpAbortFlowLocked(t, ls);
-    }
     wwLwipEngineLeave(ls->engine, previous);
-
     if (UNLIKELY(flushed == kCtpFlushTerminal))
-    {
         tunnelFailLine(t, l);
+}
+
+void ctpEstablishedTask(tunnel_t *t, line_t *l)
+{
+    ctp_lstate_t *ls = lineGetState(l, t);
+    assert(ls->tunnel == t && ls->line == l);
+    if (ls->est_sent || ! ls->connected || ctpTunnelIsStopping(t))
         return;
+
+    ls->est_sent = true;
+    if (ls->kind == kCtpLineKindTcp && ls->write_blocked)
+    {
+        ctpFlushWriter(t, l);
+        if (l->aborting)
+            return;
     }
 
     /* Main quiescence may close admission during this owner's stack work. */
     if (! ctpPrevGateEnter(t))
-    {
         return;
-    }
     tunnelPrevDownstreamEst(t, l);
     ctpPrevGateLeave(t);
-    // The task keeps the allocation. A direct Finish clears the association.
-    if (lineCanStartWork(l, t))
+    if (! l->aborting)
+        ctpApplyWriteBackpressure(t, l);
+}
+
+static void ctpRetryWriter(void *userdata)
+{
+    ctp_lstate_t *ls = userdata;
+    tunnel_t     *t  = ls->tunnel;
+    line_t       *l  = ls->line;
+    if (ctpTunnelIsStopping(t))
+        return;
+    ctpFlushWriter(t, l);
+    if (! l->aborting)
         ctpApplyWriteBackpressure(t, l);
 }
 
@@ -698,47 +608,9 @@ void ctpResumeWriteTask(tunnel_t *t, line_t *l)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
     assert(ls->tunnel == t && ls->line == l);
-
-    /*
-     * This task *is* the queued retry, so the slot it was holding is free again
-     * the moment it starts. Clearing it before the flush - rather than after -
-     * means a poll that fires while this is running can queue the next one, which
-     * is the behaviour a single blocked write needs; clearing it afterwards would
-     * drop that wakeup and stall the flow for another half-second at best.
-     *
-     * Cleared even on the stopping path below: nothing else would.
-     */
+    // The next poll can request a new retry as soon as this one begins.
     ls->write_retry_queued = false;
-
-    if (ctpTunnelIsStopping(t))
-    {
-        return;
-    }
-
-    ww_lwip_engine_t *previous;
-    const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
-    assert(entered);
-    discard                  entered;
-    const ctp_flush_result_t flushed = ctpFlushPendingLocked(ls);
-    if (UNLIKELY(flushed == kCtpFlushTerminal))
-    {
-        /*
-         * Released here rather than left for the close path below. That path
-         * would move the unwritable queue into a closer, which would attempt the
-         * same write, fail the same way and abort - the same reset, reached
-         * through an allocation and a detour.
-         */
-        discard ctpTcpAbortFlowLocked(t, ls);
-    }
-    wwLwipEngineLeave(ls->engine, previous);
-
-    if (UNLIKELY(flushed == kCtpFlushTerminal))
-    {
-        tunnelFailLine(t, l);
-        return;
-    }
-
-    ctpApplyWriteBackpressure(t, l);
+    ctpRetryWriter(ls);
 }
 
 /* Give uploads already queued here the recovered send capacity first.
@@ -752,25 +624,14 @@ void ctpApplyWriteBackpressure(tunnel_t *t, line_t *l)
         return;
     }
 
-    if (ls->write_blocked)
-    {
-        tunnelBlockUpstreamPayload(t, l);
-        if (! ls->write_paused && tunnelCanSend(t, l, false) && ctpPrevGateEnter(t))
-        {
-            ls->write_paused = true;
-            tunnelPrevDownstreamPause(t, l);
-            ctpPrevGateLeave(t);
-        }
+    if (! ctpPrevGateEnter(t))
         return;
-    }
-    if (tunnelInputBlocked(t, l, true))
-        tunnelUnblockUpstreamPayload(t, l);
-    if (lineCanStartWork(l, t) && ls->write_paused && tunnelCanSend(t, l, false))
-    {
-        const bool waiting = tunnelDecide(
-            t, l, true, kTunnelDecisionInputDrained, false, &ls->feedback_credit.writer, ctpResumeWriter, ls);
-        discard waiting;
-    }
+    tunnelSetInputDrainable(t, l, true, ls->write_blocked);
+    if (ls->write_blocked)
+        tunnelHoldUpstreamInput(t, l);
+    else
+        tunnelReleaseUpstreamInput(t, l);
+    ctpPrevGateLeave(t);
 }
 
 void ctpDetachWorkerLines(tunnel_t *t, wid_t wid)
@@ -782,9 +643,10 @@ void ctpDetachWorkerLines(tunnel_t *t, wid_t wid)
     assert(wid < ts->netifs_count);
     for (ctp_lstate_t *ls = ts->active_lines[wid]; ls != NULL; ls = ls->active_next)
     {
-        ctpCancelConnectDeadline(ls);
-        udpIngressDrop(&ls->udp_ingress, ls->line);
-        wwLwipBridgeCancelCredit(&ls->feedback_credit, ls->line);
+        tunnelWakeCancel(&ls->connect_timer);
+        udpIngressDrop(&ls->udp_ingress, ls->line, t);
+        tunnelCancelDownstreamRetry(t, ls->line);
+        wwLwipBridgeCancelCredit(&ls->receive_credit, ls->line);
         if (ls->engine != NULL)
         {
             ww_lwip_engine_t *previous;

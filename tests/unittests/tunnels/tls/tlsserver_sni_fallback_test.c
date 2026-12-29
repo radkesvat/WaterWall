@@ -6,6 +6,7 @@
  */
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
 #include "tlsserver_managed_fixture.h"
+#include "tunnel_flow_advanced.h"
 
 /* Real SSL_accept and original wire replay; the test owns the normal line. */
 typedef struct fixture_s
@@ -37,10 +38,10 @@ static void coverInit(tunnel_t *t, line_t *l)
         twfRequire(! g_fallback_finish_task.pending, "drain scheduled before fallback Init returned");
         if (init_action == 4)
         {
-            tunnelDownstreamPause(t->prev, l);
-            tunnelDownstreamResume(t->prev, l);
+            tunnelHoldPressure(t, l, true);
+            tunnelReleaseInput(t, l, true);
             twfRequire(! g_fallback_finish_task.pending, "re-entrant Resume scheduled an Init-time drain");
-            tunnelDownstreamPause(t->prev, l);
+            tunnelHoldPressure(t, l, true);
         }
         else if (init_action == 5)
         {
@@ -53,7 +54,7 @@ static void coverInit(tunnel_t *t, line_t *l)
     }
     if (init_action == 1)
     {
-        tunnelDownstreamPause(t->prev, l);
+        tunnelHoldPressure(t, l, true);
     }
     else if (init_action == 2)
     {
@@ -89,11 +90,6 @@ static void setup(fixture_t *f, const char *sni, int version, bool fallback)
     tlsserver_tstate_t *ts       = tunnelGetState(f->tls);
     ts->expected_sni             = expected_sni;
     ts->fallback_tunnel          = fallback ? f->cover : NULL;
-    ts->fallback_replay_config   = (fallback_replay_config_t) {
-          .max_batch_bytes  = kTlsServerMaxFallbackPendingBytes,
-          .zero_delay_mode  = kFallbackReplayImmediate,
-          .compact_ordinary = true,
-    };
     SSL_CTX_set_tlsext_servername_callback(f->ctx, tlsserverOnServername);
     SSL_CTX_set_tlsext_servername_arg(f->ctx, ts);
     if (fallback)
@@ -205,23 +201,20 @@ enum receiver_pressure_action
 };
 
 static enum receiver_pressure_action receiver_action;
+static bool                          close_held_branch;
 
 static void receiverPressureInit(tunnel_t *t, line_t *l)
 {
     twfNextInit(t, l);
     if (receiver_action == kReceiverResume || receiver_action == kReceiverResumePause)
-        tunnelUpstreamResume(t->prev, l);
+        tunnelReleaseInput(t->prev->prev, l, false);
     if (receiver_action == kReceiverPause || receiver_action == kReceiverPauseResume ||
         receiver_action == kReceiverResumePause)
-        tunnelUpstreamPause(t->prev, l);
+        tunnelHoldPressure(t->prev->prev, l, false);
     if (receiver_action == kReceiverPauseResume)
-        tunnelUpstreamResume(t->prev, l);
-}
-
-static void receiverPauseClosesOwner(tunnel_t *t, line_t *l)
-{
-    twfNextPause(t, l);
-    tunnelPrevDownstreamEst(t, l);
+        tunnelReleaseInput(t->prev->prev, l, false);
+    if (close_held_branch && tunnelConsumerPaused(t, l, false))
+        tunnelPrevDownstreamEst(t, l);
 }
 
 static void receiverPressureCase(bool fallback, bool paused, enum receiver_pressure_action action, bool close,
@@ -235,10 +228,9 @@ static void receiverPressureCase(bool fallback, bool paused, enum receiver_press
     tunnel_t    *branch                                                             = fallback ? f.cover : f.next;
     twf_trace_t *trace = fallback ? &f.fallback : &f.protected;
     branch->fnInitU    = receiverPressureInit;
-    if (close)
-        branch->fnPauseU = receiverPauseClosesOwner;
+    close_held_branch                                                               = close;
     if (paused)
-        tunnelUpstreamPause(f.tls, f.line);
+        tunnelHoldPressure(f.prev, f.line, false);
     twfRequire(trace->len == 0, "receiver pressure escaped before branch Init");
     uint8_t bytes[8192];
     size_t  n = hello(&f, bytes, sizeof(bytes), false);
@@ -249,11 +241,11 @@ static void receiverPressureCase(bool fallback, bool paused, enum receiver_press
     if (close)
     {
         twfRequire(! lineIsAlive(f.line) && trace->next_finish == 1,
-                   "branch continued after replayed receiver Pause closed its owner");
+                   "branch continued after inherited pressure closed its owner");
         if (fallback)
         {
             twfRequire(trace->next_payload == 1 && trace->capture_len == n && memcmp(f.captured, bytes, n) == 0,
-                       "close during replayed Pause lost the initialized fallback transcript");
+                       "close under inherited pressure lost the initialized fallback transcript");
         }
         else
         {
@@ -264,19 +256,13 @@ static void receiverPressureCase(bool fallback, bool paused, enum receiver_press
     {
         bool expected =
             action == kReceiverPause || action == kReceiverResumePause || (action == kReceiverUnchanged && paused);
-        bool actual = false;
-        for (uint32_t i = 0; i < trace->len; ++i)
-        {
-            if (trace->seq[i] == 'U')
-                actual = true;
-            else if (trace->seq[i] == 'R')
-                actual = false;
-        }
-        twfRequire(actual == expected, "selected branch received stale or missing receiver pressure");
+        twfRequire(tunnelConsumerPaused(branch, f.line, false) == expected,
+                   "selected branch received stale or missing receiver pressure");
         if (expected)
         {
-            tunnelUpstreamResume(f.tls, f.line);
-            twfRequire(trace->seq[trace->len - 1] == 'R', "selected branch did not receive receiver Resume");
+            tunnelReleaseInput(f.prev, f.line, false);
+            twfRequire(! tunnelConsumerPaused(branch, f.line, false),
+                       "selected branch did not receive receiver Resume");
         }
     }
     teardown(&f);
@@ -358,10 +344,8 @@ static void reentrantInitCase(uint32_t delay_ms, int action, bool plaintext)
     }
     else
     {
-        const buffer_budget_cost_t limits =
-            bufferbudgetGetLimits(&((tlsserver_lstate_t *) lineGetState(f.line, f.tls))->fallback_budget);
-        twfRequire(limits.charge == (delay_ms != 0 ? kTlsServerMaxFallbackCharge : SIZE_MAX),
-                   "TLS fallback retention policy changed outside delayed replay");
+        twfRequire(tunnelInputBytes(f.tls, f.line, true) == (delay_ms ? n + 5 : 0),
+                   "fallback transcript did not follow the line's upload cursor");
         if (g_fallback_finish_task.pending)
         {
             fallbackFinishDriveDelayedTask();
@@ -369,7 +353,7 @@ static void reentrantInitCase(uint32_t delay_ms, int action, bool plaintext)
             {
                 twfRequire(! f.fallback.capture_len && ! g_fallback_finish_task.pending,
                            "delayed transcript bypassed the final Init Pause");
-                tunnelDownstreamResume(f.tls, f.line);
+                tunnelReleaseInput(f.cover, f.line, true);
             }
         }
         twfRequire(f.fallback.capture_len == n + 5 && memcmp(f.captured, bytes, n) == 0 &&
@@ -377,6 +361,22 @@ static void reentrantInitCase(uint32_t delay_ms, int action, bool plaintext)
                    "new bytes overtook the saved transcript");
     }
     teardown(&f);
+}
+
+typedef struct transcript_check_s
+{
+    fixture_t     *fixture;
+    const uint8_t *expected;
+    size_t         length;
+} transcript_check_t;
+
+static void checkTranscript(void *userdata)
+{
+    transcript_check_t *check  = userdata;
+    stream_input_t     *stream = inputStream(tunnelInput(check->fixture->tls, check->fixture->line, true));
+    twfRequire(streamAvailable(stream) == check->length, "retained transcript length changed");
+    const uint8_t *actual = streamPeek(stream, check->length);
+    twfRequire(actual && memcmp(actual, check->expected, check->length) == 0, "compaction changed the original bytes");
 }
 
 static void compactTranscriptCase(void)
@@ -392,28 +392,14 @@ static void compactTranscriptCase(void)
     for (size_t i = 0; i < sizeof(expected); ++i)
     {
         sendBytes(&f, expected + i, 1);
-        tlsserver_lstate_t *state    = lineGetState(f.line, f.tls);
-        size_t              retained = 0;
-        c_foreach(chunk, bs_doublequeue_t, state->fallback_probe.q)
-        {
-            retained += sizeof(sbuf_t) + sbufGetTotalCapacity(*chunk.ref);
-        }
-        twfRequire(retained <= 32768, "tiny fragments retained more than 32 KiB of transcript buffers");
+        twfRequire(lineInputCost(f.line, true).charge <= 32768,
+                   "tiny fragments retained more than 32 KiB of transcript buffers");
     }
     tlsserver_lstate_t *ls = lineGetState(f.line, f.tls);
     twfRequire(lineIsAlive(f.line) && ! ls->tls_committed && f.fallback.next_init == 0,
                "incomplete transcript must remain unassigned");
-    size_t allocation_bytes = 0;
-    c_foreach(i, bs_doublequeue_t, ls->fallback_probe.q)
-    {
-        allocation_bytes += sizeof(sbuf_t) + sbufGetTotalCapacity(*i.ref);
-    }
-    twfRequire(allocation_bytes <= 32768, "8201 tiny input bytes retained more than 32 KiB of transcript buffers");
-    uint8_t actual[sizeof(expected)];
-    bufferstreamCopyBytesAt(&ls->fallback_probe, 0, actual, sizeof(actual));
-    twfRequire(bufferstreamGetLength(&ls->fallback_probe) == sizeof(expected) &&
-                   memcmp(actual, expected, sizeof(actual)) == 0,
-               "compaction changed the original bytes");
+    transcript_check_t check = {&f, expected, sizeof(expected)};
+    fallbackFixtureTurn(f.tls, f.line, checkTranscript, &check);
     teardown(&f);
 }
 
@@ -431,7 +417,7 @@ static void tlsCase(const char *sni, bool fallback, bool match)
     {
         tlsserver_lstate_t *ls = lineGetState(f.line, f.tls);
         twfRequire(lineIsAlive(f.line) && ls->tls_committed && f.protected.next_init == 0 && f.wire.prev_payload > 0 &&
-                       bufferstreamIsEmpty(&ls->fallback_probe),
+                       ! tunnelInputHasItem(f.tls, f.line, true),
                    "matching TLS commitment");
         completeProtected(&f);
         f.prev->fnEstD = twfPrevEst;
@@ -508,7 +494,8 @@ static void transcriptLimitCase(bool overflow)
     discard hello(&f, bytes, n, false);
     f.fallback.capture          = capture;
     f.fallback.capture_capacity = (uint32_t) n;
-    sendBytes(&f, bytes, n);
+    sendBytes(&f, bytes, 1);
+    sendBytes(&f, bytes + 1, n - 1);
     if (overflow)
     {
         twfRequire(! lineIsAlive(f.line) && f.fallback.next_init == 0 && f.protected.next_init == 0,

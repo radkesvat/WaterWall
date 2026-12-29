@@ -319,8 +319,9 @@ static ctp_inject_msg_t *ctpAllocatePacketMessage(ctp_handoff_budget_t *budget, 
  * This callback only validates/copies bytes and consults the synchronized
  * registry. Injection always queues to the normal line's owner engine.
  */
-void ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *incoming)
 {
+    sbuf_t *buf                  = inputTake(incoming);
     bool recalculate_checksum = packettunnelTakeChecksumRequest(buf);
 
     if (UNLIKELY(! ctpLineIsPacketLine(t, l)))
@@ -329,7 +330,7 @@ void ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         // packet line. Anything else means the chain contract was violated.
         LOGF("ConnectionToPackets: downstream Payload arrived on a normal line");
         abortProgramNow(1);
-        return;
+        return kInputReady;
     }
 
     ctp_packet_view_t view;
@@ -337,7 +338,7 @@ void ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (UNLIKELY(! ctpPacketIngressGateEnter(t)))
     {
         lineReuseBuffer(l, buf);
-        return;
+        return kInputReady;
     }
 
     /* Classify bounded control bytes before admission. The stack copy settles
@@ -354,7 +355,7 @@ void ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             lineReuseBuffer(l, buf);
             ctpPacketIngressGateLeave(t);
-            return;
+            return kInputReady;
         }
         packet_bytes         = recovery_packet;
         recalculate_checksum = false;
@@ -368,7 +369,7 @@ void ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         lineReuseBuffer(l, buf);
         ctpPacketIngressGateLeave(t);
-        return;
+        return kInputReady;
     }
     memoryCopy(msg->data, packet_bytes, msg->len);
 
@@ -377,7 +378,7 @@ void ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         lineReuseBuffer(l, buf);
         ctpInjectMessageDestroy(msg);
         ctpPacketIngressGateLeave(t);
-        return;
+        return kInputReady;
     }
 
     if (! ctpBuildPacketView(t, msg->data, msg->len, &view))
@@ -385,7 +386,7 @@ void ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         lineReuseBuffer(l, buf);
         ctpInjectMessageDestroy(msg);
         ctpPacketIngressGateLeave(t);
-        return;
+        return kInputReady;
     }
 
     if (UNLIKELY(view.is_fragment))
@@ -396,7 +397,7 @@ void ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         lineReuseBuffer(l, buf);
         ctpInjectMessageDestroy(msg);
         ctpPacketIngressGateLeave(t);
-        return;
+        return kInputReady;
     }
 
     // The packet-line buffer belongs to this worker's pool and must not travel.
@@ -410,9 +411,10 @@ void ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
         LOGD("ConnectionToPackets: dropping a return packet that matches no registered flow");
         ctpInjectMessageDestroy(msg);
         ctpPacketIngressGateLeave(t);
-        return;
+        return kInputReady;
     }
 
     discard ctpInjectPublish(t, &view.flow_key, generation, owner_wid, msg);
     ctpPacketIngressGateLeave(t);
+    return kInputReady;
 }

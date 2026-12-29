@@ -1,16 +1,18 @@
+#include "../../Internals/paired_streams.h"
 #include "structure.h"
 #include "tunnel_dispatch.h"
 
-/* One spare holds at most 64 KiB / 256 KiB. Any entry fits an empty
- * application direction. Fresh carrier input waits at our own slot. */
-static void deliver(void *userdata)
+static void applicationChanged(preconnectclient_spare_t *spare);
+
+/* Only this carrier turn advances the server-first cursor. The application's
+ * own delivery and pressure decide when to send the next piece. */
+static void deliver(preconnectclient_spare_t *spare)
 {
-    preconnectclient_spare_t *spare       = userdata;
     tunnel_t                 *t           = spare->t;
     line_t                   *carrier     = spare->carrier;
     line_t                   *application = spare->application;
     const bool                closing     = tunnelFinishIsDeferred(t, carrier);
-    if (! lineCanStartWork(application, t) || (! closing && ! lineCanStartWork(carrier, t)))
+    if (! tunnelDispatchAdmitCallback(application, t))
         return;
 
     /* A reader can defer its own EOF to flush an earlier write. Retire
@@ -21,12 +23,28 @@ static void deliver(void *userdata)
         return;
     }
 
-    if (bufferqueueGetEntryCount(&spare->pending_payloads))
+    if (tunnelDeliveryPending(application, false))
     {
-        if (spare->read_paused)
+        const bool waiting = tunnelNotifyDelivery(t, application, false, false);
+        discard    waiting; // Quiescence or a pending close owns a refused wake.
+        return;
+    }
+    input_t *input = tunnelInput(t, carrier, false);
+    if (inputHasItem(input))
+    {
+        if (! inputLength(input))
+        {
+            inputDrop(input);
+            preconnectclientAwaitDelivery(spare);
             return;
-        if (tunnelSubmitPayload(t, application, false, bufferqueuePopFront(&spare->pending_payloads), NULL, NULL) ==
-            kTunnelPayloadRefused)
+        }
+        if (pairedWaitWritable(t, application, false))
+            return;
+        sbuf_t *piece =
+            streamTakeBytes(inputStream(input), min(inputLength(input), (size_t) kTunnelPayloadHandoffBytes));
+        if (! piece)
+            return;
+        if (tunnelSubmitPayload(t, application, false, piece, NULL, NULL) == kTunnelPayloadRefused)
         {
             tunnelFailLine(t, carrier);
             return;
@@ -36,8 +54,8 @@ static void deliver(void *userdata)
     }
     if (tunnelReceiverPayloadPending(t, carrier, false))
     {
-        if (! spare->read_paused)
-            tunnelUnblockDownstreamPayload(t, carrier);
+        if (! pairedWaitWritable(t, application, false))
+            tunnelHoldPressure(t, carrier, false);
         return;
     }
 
@@ -46,21 +64,56 @@ static void deliver(void *userdata)
         tunnelCompleteFinish(t, carrier);
         return;
     }
-    bufferqueueDestroy(&spare->pending_payloads);
-    bufferbudgetAssertEmpty(&spare->pending_budget);
     spare->handing_off = false;
-    tunnelUnblockDownstreamPayload(t, carrier);
-    if (! spare->read_paused)
-        tunnelNextUpstreamResume(t, carrier);
+    applicationChanged(spare);
+}
+
+static void applicationChanged(preconnectclient_spare_t *spare)
+{
+    tunnel_t *t = spare->t;
+    pairedSourcePressure(t, spare->carrier, false, pairedConsumerPaused(t, spare->application, false));
+}
+
+static void carrierChanged(preconnectclient_spare_t *spare)
+{
+    tunnel_t *t = spare->t;
+    pairedSourcePressure(t, spare->application, true, pairedConsumerPaused(t, spare->carrier, true));
 }
 
 void preconnectclientAwaitDelivery(preconnectclient_spare_t *spare)
 {
-    /* A Finish can arrive before application delivery settles. Keep
-     * only this carrier decision eligible for that deferred drain. */
-    const bool waiting = tunnelAfterLinkedPayloadFor(
-        spare->t, spare->carrier, spare->application, false, true, &spare->delivery, deliver, spare);
-    discard waiting; // Quiescence or a pending Abort owns a refused wake.
+    /* The carrier can receive Finish while the application still owns
+     * an earlier piece. Recheck delivery after the carrier's runnable
+     * reactions settle. Parked carrier input depends on this handoff. */
+    const bool waiting = tunnelNotifyIdle(spare->t, spare->carrier, false, true);
+    discard    waiting;
+}
+
+void preconnectclientProgress(tunnel_t *t, line_t *l)
+{
+    preconnectclient_lstate_t *ls    = lineGetState(l, t);
+    preconnectclient_spare_t  *spare = ls->spare;
+    if (l == spare->application)
+    {
+        if (spare->handing_off)
+            preconnectclientAwaitDelivery(spare);
+        else
+            applicationChanged(spare);
+        return;
+    }
+    if (tunnelNotified(t, l, true, kNotifyPressure))
+        carrierChanged(spare);
+    if (tunnelNotified(t, l, false, kNotifyIdle))
+        deliver(spare);
+}
+
+void preconnectclientCancelProgress(preconnectclient_spare_t *spare)
+{
+    if (! spare->application)
+        return;
+    tunnelCancelNotify(spare->t, spare->application, false, kNotifyPressure | kNotifyDelivery | kNotifyWritable);
+    tunnelCancelNotify(spare->t, spare->carrier, true, kNotifyPressure);
+    tunnelCancelNotify(spare->t, spare->carrier, false, kNotifyIdle);
 }
 
 void preconnectclientHandoff(preconnectclient_spare_t *spare, line_t *application)
@@ -71,17 +124,13 @@ void preconnectclientHandoff(preconnectclient_spare_t *spare, line_t *applicatio
     preconnectclientLinestateInitialize(lineGetState(application, t), spare);
 
     tunnelPrevDownstreamEst(t, application);
-    if (spare->pending_pause)
-    {
-        spare->pending_pause = false;
-        tunnelPrevDownstreamPause(t, application);
-    }
-
-    if (bufferqueueGetEntryCount(&spare->pending_payloads))
+    carrierChanged(spare);
+    if (tunnelInputHasItem(t, spare->carrier, false))
     {
         spare->handing_off = true;
-        tunnelBlockDownstreamPayload(t, spare->carrier);
-        tunnelNextUpstreamPause(t, spare->carrier);
+        tunnelHoldInput(t, spare->carrier, false);
         preconnectclientAwaitDelivery(spare);
     }
+    else
+        applicationChanged(spare);
 }

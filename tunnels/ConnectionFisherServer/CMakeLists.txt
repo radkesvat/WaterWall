@@ -1,13 +1,10 @@
 add_library(ConnectionFisherServer STATIC
     instance/create.c
-    instance/api.c
     instance/node.c
     common/helpers.c
     common/line_state.c
     upstream/init.c
     upstream/payload.c
-    upstream/pause.c
-    upstream/resume.c
 )
 
 target_include_directories(ConnectionFisherServer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

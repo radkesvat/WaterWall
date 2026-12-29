@@ -6,7 +6,7 @@
  * queues intact for drain. */
 enum
 {
-    // Each eligible exit has separate budgets for deliveries and decisions.
+    // Each eligible exit has separate budgets for deliveries and progress callbacks.
     // Only the scheduled fairness wake can resume a yielded suffix.
     kTunnelDispatchQuantum = 64,
     // One loop iteration can admit more events than a quantum. From the third pass
@@ -17,13 +17,12 @@ enum
 void tunnelDispatchQuiesce(worker_t *worker);
 void tunnelDispatchDrain(worker_t *worker);
 
-/* Current worker. Has the last pass spent its quantum with ready work left?
- * One poll can report more sockets than a pass has turns. */
-bool tunnelDispatchYielded(void);
+/* Independent root available, regardless of queued events or admission. */
+bool tunnelDispatchCanStartRoot(const line_t *line);
 
-/* Owner worker. Admit a fresh operation on a normal line, including a
- * timer or loop wake. Check each linked owner before using its work.
- * A flow callback or scoped decision already has admission on its line. */
+/* Owner worker. Query admission for a linked owner before using its work.
+ * This does not enter a frame. Use tunnelRunRoot or tunnelRunCallback
+ * for independent normal-line protocol entry. */
 bool tunnelDispatchAdmitCallback(line_t *line, tunnel_t *owner);
 
 /* Owner worker. Check only expiry and Abort for an otherwise authorized

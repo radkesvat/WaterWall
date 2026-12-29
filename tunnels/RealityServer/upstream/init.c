@@ -1,3 +1,4 @@
+#include "../../Internals/paired_pressure.h"
 #include "structure.h"
 
 void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
@@ -16,12 +17,7 @@ void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 
     const wid_t             wid    = lineGetWID(l);
     realityserver_worker_t *worker = &ts->workers[wid];
-    if (worker->quiescing)
-    {
-        tunnelCloseFrom(t, l);
-        return;
-    }
-    realityserverLinestateInitialize(ls, lineGetBufferPool(l));
+    realityserverLinestateInitialize(ls);
     ls->owner                 = t;
     ls->line                  = l;
     ls->destination_init_sent = true;
@@ -56,4 +52,5 @@ void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     worker->visitors = cover;
 
     tunnelSelectUpstreamInit(t, visitor, ts->destination_tunnel);
+    pairedPressureStart(t, l, visitor);
 }

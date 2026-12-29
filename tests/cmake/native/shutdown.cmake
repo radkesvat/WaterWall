@@ -15,7 +15,9 @@ if(TARGET ww AND LINUX AND UNIX)
   target_compile_definitions(ww PUBLIC APPLICATION_SHUTDOWN_TEST_HOOKS=1)
   target_compile_definitions(shutdown_manager_test PRIVATE APPLICATION_SHUTDOWN_TEST_HOOKS=1)
   target_link_options(shutdown_manager_test PRIVATE
-    "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=epoll_ctl" "-Wl,--wrap=close")
+    "-Wl,--wrap=getHRTimeUs" "-Wl,--wrap=epoll_ctl" "-Wl,--wrap=close"
+    "-Wl,--wrap=wloopDestroy" "-Wl,--wrap=workerWaitForPhase" "-Wl,--wrap=workerJoin"
+    "-Wl,--wrap=workerSpawn")
   target_link_libraries(shutdown_manager_test PRIVATE ww)
   add_waterwall_unit_test(
     waterwall.shutdown_manager_unit

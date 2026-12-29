@@ -278,7 +278,7 @@ For `CONNECT`:
 - the requested destination is copied into `lineGetDestinationAddressContext(line)`
 - the transport protocol is set to TCP
 - upstream `Init` is sent to the next tunnel
-- if the next node closes during `Init` or startup `Pause` replay, the server sends a SOCKS5 failure reply
+- if the next node closes during `Init`, the server sends a SOCKS5 failure reply
 - otherwise it sends success before backend responses. Later failure, including delayed DNS rejection, closes the stream
 - after success, ready payload drains in FIFO order, including bytes received during `Init`
 - downstream `Est` is forwarded in order, including repeats
@@ -345,14 +345,15 @@ When a UDP datagram from an accepted association arrives:
 When a reply comes back from the next tunnel:
 
 - the reply payload is wrapped into a SOCKS5 UDP response header
-- the source address in that header identifies the remote endpoint associated with that reply
+- the source field identifies the requested endpoint
 - the wrapped datagram is sent back toward the previous node
 
-With `UdpConnector` on the same remote line and `"balance-mode": "packet"`,
-different servers can answer datagrams from one flow. Each reply carries the
-responding server's IP and port, even when replies arrive out of order or a
-queue delays the datagram. This requires the return path to preserve the
-datagram's sender metadata.
+Each reply carries the address type, exact address or domain bytes and
+port requested by the client. A DNS name stays a name after resolution.
+For example, if the client requests X and `UdpConnector` sends to
+configured servers A and B in packet mode, both replies identify X.
+This holds even if B answers first or a transform replaces the buffer.
+Each client and requested endpoint has a separate remote line.
 
 #### Outbound UDP processing
 
@@ -396,11 +397,10 @@ multiple disconnected clients; they are not global reservations.
 
 ### Splice Support
 
-Socks5Server supports splice-backed TCP CONNECT payloads. Complete client
-deliveries are materialized with `sbufEnsureOrdinary()` until the TCP setup phase
-is established, before parsing or admission during CONNECT Init. Later TCP payloads and
-necessary opaque ordering queues can retain their original buffers. Success
-replies still precede backend response bodies, and existing limits remain intact.
+Socks5Server gathers the negotiation headers from WaterWall's TCP input.
+A CONNECT body can stay in a pipe even when it arrives with the request.
+The server submits success before the original tail and any backend response.
+Closing during a partial message fails the line without starting a backend.
 
 UDP client and remote lines request ordinary reads in both directions. A UDP-only
 service also requests ordinary reads on its TCP control line during Init. In a
@@ -430,12 +430,10 @@ Source-backed metadata:
 
 A TCP-only server also skips the per-worker UDP association maps.
 
-The server relays repeated TCP pressure and transport Est notifications.
-A Pause received before next Init is replayed once that side is initialized.
-A Resume received before opening clears it. A Resume submitted during
-Init follows the original request body. The success reply and accepted
-bodies do not wait for Resume. The worker delivers later input after
-the original request body.
+The server forwards repeated transport Est notifications. The selected
+TCP service inherits the current receive hold during Init. The server
+submits the success reply and accepted body in order, even during an
+advisory hold. Later input follows the original request body.
 
 Once the server has submitted CONNECT success and the original tail, it
 releases its protocol state.

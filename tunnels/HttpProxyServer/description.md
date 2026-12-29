@@ -69,7 +69,7 @@ curl --noproxy "" --proxy http://127.0.0.1:8080 --proxy-basic --proxy-user alice
 | `no-auth` | false; set true for unauthenticated access, omitting both other selectors |
 | `users` | Nonempty array of `{ "username": "...", "password": "..." }`; unlimited, untracked access (warning below) |
 | `auth-client-node-name` | Existing AuthenticationClient for tracked accounts; exclusive with users and no-auth true |
-| `fallback-node-name` | Optional name of a distinct L4 service that receives the original bytes, including credentials, on authentication failure |
+| `fallback-node-name` | Optional name of a distinct stream service that receives the original bytes, including credentials, on authentication failure |
 | `sweep-interval-ms` | 1000; tracked-mode UserController enforcement interval |
 | `max-header-bytes` | 32768; 1024–65536, per request/response header block |
 | `max-pending-bytes` | 262144; 65536–1048576, at least the header limit |
@@ -82,11 +82,18 @@ curl --noproxy "" --proxy http://127.0.0.1:8080 --proxy-basic --proxy-user alice
 
 Timeouts and the sweep interval are integers from 1 through 2147483647 milliseconds. Unknown, duplicate, conflicting, missing, and incorrectly typed settings fail startup. Both a previous and next L4 node are required by topology validation.
 
-Fixed limits are an 8192-byte start line, 128 header fields, a 1024-byte chunk-size/extension line, a 16384-byte/64-field trailer section, and 32 informational responses per exchange. Pending content is counted across both directions, including queued rewritten headers. The working budget `P = max-pending-bytes` covers four coalesced stream/output buffers with allocation charge at most `4 * P`. Each direction also permits one already-delivered remainder of at most `D = 2 MiB` bytes. This fixed per-direction headroom is independent of pool sizes, RAM profile and splice settings. Total retained logical bytes are at most `P + 2 * D`. A single delivery is limited to `P + D`; an immediately drainable prefix may consume working space before the remainder is retained. Each remainder uses ordinary best-fit storage with payload capacity at most `max(small capacity, 2 * D)` plus cache-line rounding, full pool padding, the sbuf header, and aligned-allocation overhead. Deferred input participates in pressure and drains FIFO before newer bytes; header parsing/rewrite scratch and credentials have separate bounded storage. Input is processed in streaming slices, so the pending limit is not a body-size limit. Pressure pauses production and resumes below the low watermark; overflow closes the exchange.
+Fixed limits are an 8192-byte start line, 128 header fields, a 1024-byte chunk-size/extension line, a 16384-byte/64-field trailer section, and 32 informational responses per exchange. The configured
+`max-pending-bytes` limits the working window across both directions.
+Count partial metadata and generated headers together. Each body slice
+uses the remaining space and carries at most 1 MiB. A body can span any
+number of slices. Rewriting a header can increase its size and cause a
+503 if it no longer fits.
 
-While a direction holds a deferred remainder, WaterWall queues further
-input in that direction. The proxy can still process a response when
-an upload stalls.
+WaterWall charges an unread suffix and further queued input to the same
+line budget. The proxy can still process the response if an upload stalls.
+The producer pressure thresholds are three quarters and one half of
+`max-pending-bytes`. A partial header alone keeps its producer eligible
+to deliver the next fragment.
 
 ### Authentication and accounting
 
@@ -148,12 +155,16 @@ The `tests/cases/http_proxy/` fixture also demonstrates a Router-selected outbou
 
 ### Authentication fallback
 
-`fallback-node-name` selects a distinct L4 service when authentication
+`fallback-node-name` selects a distinct stream service when authentication
 fails. This includes missing credentials, an unsupported scheme, rejected
 Basic encoding, a local pair mismatch, an unavailable AuthenticationClient
 or users table, and account rejection for an unknown or mismatched user,
 disabled or expired account, exceeded limit or missing required account ID.
 The setting has no effect in `no-auth` mode.
+
+The named service and any private helper at its input must accept the
+original byte stream. A datagram-only fallback fails startup. A converter
+farther along the path can still use UDP.
 
 Malformed HTTP, duplicate authorization fields, invalid authority or
 framing, unsupported features, header limits and timeouts, internal
@@ -211,12 +222,10 @@ On service EOF, accepted replies drain toward the client subject to
 receiver pressure. On client Finish, the proxy releases undeliverable
 replies and drains accepted uploads toward the live service.
 
-When fallback is possible, the proxy keeps a temporary copy of the original
-request header, bounded by `max-header-bytes + 1`. It wipes the copy after
-deciding the route or rejecting the request. Replay counts against the working
-budget before branch `Init`. The body and following bytes stay in their
-existing buffers under the same `P` and `D` limits. Ready fallback relay
-can preserve splice buffers under the same conditions as CONNECT.
+The parser uses a temporary mutable header copy, bounded by
+`max-header-bytes + 1`. The original bytes remain on the wire line
+until the route is selected. Fallback replays the original request
+before later input and can preserve splice buffers just like CONNECT.
 
 ### CONNECT stream handoff
 
@@ -229,9 +238,10 @@ tunnel bytes in both directions, including early data received during
 An immediate refusal during `Init` produces `502`, even if the route
 reported `Est` first. The client receives no success or early banner.
 Expiry of the connect or idle deadline before success produces `504`.
-After success, a failure closes the raw stream. The proxy forwards the
-first genuine `Est` toward the client and clears the connect deadline
-independently of the HTTP response.
+After success, a failure closes the raw stream. The proxy forwards every
+transport `Est` toward the client. Only the first clears the connect
+deadline and counts as idle progress. Repeated notifications never
+trigger another HTTP response.
 
 ```text
 TcpListener -> HttpProxyServer -> TrojanServer -> TcpConnector
@@ -296,23 +306,15 @@ multiple disconnected clients; they are not global reservations.
 ### Splice buffers
 
 On eligible Linux chains, HttpProxyServer accepts splice input in both directions.
-HTTP requests and responses, including bodies and trailers, are fully materialized
-for parsing. CONNECT transition data, fallback replay and paused input
-also become ordinary buffers before entering session storage. Once CONNECT
-success has been handed off, or fallback Init and older directional replay have
-completed, a complete new splice buffer can pass intact to an unpaused receiver.
-Ordinary HTTP never becomes opaque merely because a destination was selected.
+The proxy inspects bounded metadata and can pass eligible body ranges
+without reading the pipe. CONNECT and fallback can forward an intact
+wrapper after their opening handoff. Ordinary HTTP continues to check
+message framing throughout the exchange.
 
 Before initializing the outbound route for ordinary HTTP, the proxy
 requests ordinary reads in both directions on the same line. CONNECT
 and fallback leave the line's read preferences unchanged. The proxy
 still accepts splice input already in flight or arriving through Mux.
-
-Conversion temporarily allocates one ordinary input of at most `P + D` logical
-bytes, with the existing remainder allocation bound: `max(small capacity, 2 * D)`
-plus alignment, onward padding and buffer header overhead. Existing admission
-still bounds retained bytes; this is neither an RSS bound nor a promise of no
-copying. All retained session buffers remain ordinary.
 
 Core `misc.splice`, platform support and every node in the expanded chain,
 including UserController, DomainResolver and fallback branches, determine

@@ -48,3 +48,9 @@ void realityclientHandlePeerAlert(tunnel_t *t, line_t *l, uint8_t alert)
     discard alert;
     realityclientCloseLineBidirectional(t, l);
 }
+
+void realityclientTunnelDownstreamFinish(tunnel_t *t, line_t *l)
+{
+    if (tunnelInputHasItem(t, l, false))
+        tunnelFailLine(t, l);
+}

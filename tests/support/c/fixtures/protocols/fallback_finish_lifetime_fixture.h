@@ -21,6 +21,11 @@
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
+#include "splice_buffer.h"
+#include "tunnel_dispatch.h"
+#include "tunnel_flow_advanced.h"
+#include "tunnel_progress.h"
+#include "wloop_internal.h"
 
 typedef struct fallback_finish_fixture_s fallback_finish_fixture_t;
 typedef void (*fallback_finish_inject_fn)(fallback_finish_fixture_t *fixture, line_t *line);
@@ -35,7 +40,7 @@ struct fallback_finish_fixture_s
     tunnel_t                     *node;
     tunnel_t                     *fallback;
     fallback_finish_inject_fn     inject_during_init;
-    fallback_finish_inject_fn     inject_during_pause;
+    fallback_finish_inject_fn     inject_on_held_init;
     fallback_finish_inject_fn     inject_during_payload;
     uint8_t                       received[256];
     uint32_t                      received_len;
@@ -45,8 +50,7 @@ struct fallback_finish_fixture_s
     uint8_t                       received_suffix[kFallbackFinishCaptureSpan];
     uint32_t                      received_suffix_len;
     uint32_t                      init_calls;
-    uint32_t                      pause_calls;
-    uint32_t                      resume_calls;
+    bool                          held_at_init;
     uint32_t                      payload_calls;
     uint32_t                      finish_calls;
 };
@@ -63,6 +67,13 @@ typedef struct fallback_finish_scheduled_task_s
 } fallback_finish_scheduled_task_t;
 
 static fallback_finish_scheduled_task_t g_fallback_finish_task;
+
+/* A classified transcript belongs to the receiving slot. Match the production
+ * authentication turn instead of invoking a helper with an unprotected view. */
+static inline void fallbackFixtureTurn(tunnel_t *owner, line_t *line, TunnelCallbackFn run, void *arg)
+{
+    twfRequire(tunnelRunRoot(owner, line, run, arg), "fallback turn was not admitted");
+}
 
 static fallback_finish_fixture_t *fallbackFinishFixture(tunnel_t *t)
 {
@@ -88,22 +99,13 @@ static void fallbackFinishFallbackInit(tunnel_t *t, line_t *line)
     {
         fixture->inject_during_init(fixture, line);
     }
-}
-
-static void fallbackFinishFallbackPause(tunnel_t *t, line_t *line)
-{
-    fallback_finish_fixture_t *fixture = fallbackFinishFixture(t);
-    ++fixture->pause_calls;
-    if (fixture->inject_during_pause != NULL)
+    if (! tunnelConsumerPaused(t, line, false))
+        return;
+    fixture->held_at_init = true;
+    if (fixture->inject_on_held_init != NULL)
     {
-        fixture->inject_during_pause(fixture, line);
+        fixture->inject_on_held_init(fixture, line);
     }
-}
-
-static void fallbackFinishFallbackResume(tunnel_t *t, line_t *line)
-{
-    discard line;
-    ++fallbackFinishFixture(t)->resume_calls;
 }
 
 static void fallbackFinishCapturePayload(fallback_finish_fixture_t *fixture, const sbuf_t *buf)
@@ -147,8 +149,9 @@ static void fallbackFinishCapturePayload(fallback_finish_fixture_t *fixture, con
     fixture->received_total_len += len;
 }
 
-static void fallbackFinishFallbackPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t fallbackFinishFallbackPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t                    *buf     = sbufEnsureOrdinary(lineGetBufferPool(line), inputTake(input));
     fallback_finish_fixture_t *fixture = fallbackFinishFixture(t);
 
     fallbackFinishCapturePayload(fixture, buf);
@@ -159,6 +162,7 @@ static void fallbackFinishFallbackPayload(tunnel_t *t, line_t *line, sbuf_t *buf
     {
         fixture->inject_during_payload(fixture, line);
     }
+    return kInputReady;
 }
 
 static void fallbackFinishFallbackFinish(tunnel_t *t, line_t *line)
@@ -176,8 +180,6 @@ static tunnel_t *fallbackFinishCreateBranch(fallback_finish_fixture_t *fixture)
 
     *(fallback_finish_fixture_t **) tunnelGetState(fallback) = fixture;
     fallback->fnInitU                                        = fallbackFinishFallbackInit;
-    fallback->fnPauseU                                       = fallbackFinishFallbackPause;
-    fallback->fnResumeU                                      = fallbackFinishFallbackResume;
     fallback->fnPayloadU                                     = fallbackFinishFallbackPayload;
     fallback->fnFinishU                                      = fallbackFinishFallbackFinish;
     fixture->fallback                                        = fallback;
@@ -233,18 +235,22 @@ line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, Lin
     return delay_ms == 0 ? kLineTaskSubmitAcceptedAsync : kLineTaskSubmitTimerArmed;
 }
 
+static void fallbackFinishInvokeTask(void *context)
+{
+    const fallback_finish_scheduled_task_t *task = context;
+    task->callback(task->tunnel, task->line);
+}
+
 static void fallbackFinishDriveDelayedTask(void)
 {
     twfRequire(g_fallback_finish_task.pending, "the test expected a delayed fallback task");
 
-    const fallback_finish_scheduled_task_t task = g_fallback_finish_task;
+    fallback_finish_scheduled_task_t task = g_fallback_finish_task;
     memoryZero(&g_fallback_finish_task, sizeof(g_fallback_finish_task));
 
-    if (lineCanStartWork(task.line, task.tunnel))
-    {
-        task.callback(task.tunnel, task.line);
-    }
-    else if (task.on_cancel != NULL)
+    wloop_t *loop = getWorkerLoop(lineGetWID(task.line));
+    wloopEnterOperation();
+    if (! tunnelRunRoot(task.tunnel, task.line, fallbackFinishInvokeTask, &task) && task.on_cancel != NULL)
     {
         task.on_cancel(task.tunnel,
                        task.line,
@@ -253,4 +259,5 @@ static void fallbackFinishDriveDelayedTask(void)
                                                 : kLineTaskCancelTunnelRetired);
     }
     lineUnref(task.line);
+    wloopLeaveOperation(loop);
 }

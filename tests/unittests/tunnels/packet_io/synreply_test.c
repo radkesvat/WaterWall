@@ -141,8 +141,9 @@ static void sendPacket(line_t *line, const packet_t *packet, bool upstream)
     require(fixture.incoming == NULL, "original packet was not forwarded");
 }
 
-static void recordPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t recordPayload(tunnel_t *t, line_t *line, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (fixture.incoming != NULL)
     {
         const packet_t *expected = fixture.incoming;
@@ -171,7 +172,7 @@ static void recordPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
             fixture.finish_during_payload = false;
             tunnelPrevDownstreamFinish(t, line);
         }
-        return;
+        return kInputReady;
     }
 
     recordEvent(t, line, kReply);
@@ -185,6 +186,7 @@ static void recordPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     require(! sbufGetRecalculateChecksum(buf), "reply requested checksum repair");
     memoryCopy(fixture.reply.bytes, sbufGetRawPtr(buf), kReplyLength);
     lineReuseBuffer(line, buf);
+    return kInputReady;
 }
 
 static void setupWorkers(void)
@@ -276,27 +278,20 @@ static void setupChain(const char *settings)
     fixture.prev->fnPayloadD = fixture.next->fnPayloadU = recordPayload;
     fixture.prev->fnInitD = fixture.next->fnInitU = recordInit;
     fixture.prev->fnEstD = fixture.next->fnEstU = recordEst;
-    fixture.prev->fnPauseD = fixture.next->fnPauseU = recordPause;
-    fixture.prev->fnResumeD = fixture.next->fnResumeU = recordResume;
+    fixture.prev->fnPacketPauseD = fixture.next->fnPacketPauseU = recordPause;
+    fixture.prev->fnPacketResumeD = fixture.next->fnPacketResumeU = recordResume;
     fixture.prev->fnFinishD = fixture.next->fnFinishU = recordFinish;
     tunnelBind(fixture.prev, fixture.synreply);
     tunnelBind(fixture.synreply, fixture.next);
 
     fixture.chain = tunnelchainCreate(kWorkers);
-    tunnelchainInsert(fixture.chain, fixture.prev);
-    tunnelchainInsert(fixture.chain, fixture.synreply);
-    tunnelchainInsert(fixture.chain, fixture.next);
+    require(tunnelchainInsert(fixture.chain, fixture.prev) && tunnelchainInsert(fixture.chain, fixture.synreply) &&
+                tunnelchainInsert(fixture.chain, fixture.next),
+            "chain assembly failed");
     node_layer_solver_status_t status = {0};
     require(nodeLayerSolveChain(fixture.chain, &status), status.message);
     require(fixture.chain->contains_packet_node, "chain was not classified as Layer 3");
-    uint32_t offset = 0;
-    for (uint16_t i = 0; i < fixture.chain->tunnels.len; ++i)
-    {
-        tunnel_t *t = fixture.chain->tunnels.tuns[i];
-        t->onIndex(t, i, &offset);
-    }
-    tunnelchainFinalize(fixture.chain);
-    require(fixture.chain->finalized, "chain finalization failed");
+    require(tunnelchainFinalize(fixture.chain), "chain finalization failed");
 }
 
 static void teardownChain(void)
@@ -645,13 +640,13 @@ static void checkLifecycle(void)
     tunnelPrevDownstreamEst(fixture.next, line);
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelNextUpstreamPause(fixture.prev, line);
-        tunnelPrevDownstreamPause(fixture.next, line);
+        tunnelPacketNextUpstreamPause(fixture.prev, line);
+        tunnelPacketPrevDownstreamPause(fixture.next, line);
     }
     for (unsigned i = 0; i < 2; ++i)
     {
-        tunnelNextUpstreamResume(fixture.prev, line);
-        tunnelPrevDownstreamResume(fixture.next, line);
+        tunnelPacketNextUpstreamResume(fixture.prev, line);
+        tunnelPacketPrevDownstreamResume(fixture.next, line);
     }
     const event_t signals[] = {{kInit, true},
                                {kInit, false},

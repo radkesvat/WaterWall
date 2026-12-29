@@ -91,7 +91,6 @@ static bool vmessserverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
                              nodeUserControllerGet(),
                              node,
                              ".user-controller",
-                             kNodeChildLinkOwnerNext,
                              node->node_settings_json))
     {
         LOGF("VmessServer: failed to configure internal UserController node");
@@ -415,7 +414,6 @@ static bool vmessserverParseProtocolOptions(vmessserver_tstate_t *ts, const cJSO
                     &replay->jitter_ms))
         return false;
 
-    replay->max_batch_bytes = kVmessServerMaxPendingBytes;
     if (replay->delay_ms == 0 && replay->jitter_ms > 0)
         LOGD("VmessServer: fallback-intentional-delay-jitter-ms is ignored because fallback-intentional-delay-ms is 0");
 
@@ -488,19 +486,16 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
     t->fnInitU    = &vmessserverTunnelUpstreamInit;
     t->fnFinishU  = &vmessserverTunnelUpstreamFinish;
     t->fnPayloadU = &vmessserverTunnelUpstreamPayload;
-    t->fnPauseU   = &vmessserverTunnelUpstreamPause;
-    t->fnResumeU  = &vmessserverTunnelUpstreamResume;
+    t->onRetryDownstream = vmessserverUdpWritable;
+    t->onRetryUpstream   = vmessserverFallbackTask;
     t->fnEstD     = &vmessserverTunnelDownstreamEst;
-    t->fnPayloadD = &vmessserverTunnelDownstreamPayload;
-    t->fnPauseD   = &vmessserverTunnelDownstreamPause;
-    t->fnResumeD  = &vmessserverTunnelDownstreamResume;
-
-    t->payloadAdmissionD = &vmessserverResponseAdmission;
+    t->fnPayloadD        = &vmessserverTunnelDownstreamPayload;
 
     t->onQuiesceRequest = vmessserverAuthOnQuiesceRequest;
     t->onWorkerQuiesce  = vmessserverAuthOnWorkerQuiesce;
     t->onWorkerStop     = vmessserverAuthOnWorkerStop;
-    t->onPrepare        = &vmessserverTunnelOnPrepair;
+    t->onPrepare          = &vmessserverTunnelOnPrepare;
+    t->onProtocolProgress = vmessserverProgress;
     t->onLineCleanup    = vmessserverCleanup;
     t->onDestroy        = &vmessserverTunnelDestroy;
 
@@ -563,9 +558,9 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (ts->auth_client_node != NULL || ts->fallback_node != NULL)
+    if (ts->user_controller_tunnel != NULL || ts->fallback_node != NULL)
     {
-        t->onChain = &vmessserverTunnelOnChain;
+        t->onDescribe = &vmessserverTunnelDescribe;
     }
 
     ts->replay         = vmessReplayCreate(ts->replay_max_entries);
@@ -582,6 +577,10 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
         vmessserverTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }
+    const uint8_t encrypted              = (1U << kVmessServerModeAes) | (1U << kVmessServerModeChaCha);
+    t->required_input_upstream           = ts->allowed_security & encrypted ? VMESS_MAX_BODY_WIRE_SIZE
+                                           : ts->allowed_security & (1U << kVmessServerModeNone) ? UINT16_MAX
+                                                                                                 : VMESS_REQUEST_WIRE_MAX;
     const bool                  stream   = ts->allow_connect;
     const bool                  datagram = ts->allow_udp && (ts->allowed_security & kVmessServerSecurityUdp) != 0;
     const enum node_layer_group logical_side =
@@ -592,5 +591,6 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
         ts->user_controller_node.layer_group_prev_node = logical_side;
         ts->user_controller_node.layer_group_next_node = logical_side;
     }
+    t->separate_input_lines = true;
     return t;
 }

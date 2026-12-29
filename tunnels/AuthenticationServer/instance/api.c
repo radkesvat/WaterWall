@@ -74,9 +74,3 @@ bool authenticationserverRegisterApi(tunnel_t *t)
                                                        .execution             = kNodeApiCallingWorker}};
     return nodeApiRegister(t, operations, sizeof(operations) / sizeof(*operations));
 }
-
-api_result_t authenticationserverTunnelApi(tunnel_t *instance, sbuf_t *message)
-{
-    discard instance;
-    return tunnelapiRecycleMessage(message);
-}

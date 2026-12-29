@@ -3,6 +3,7 @@
  * Cases: large offsets, dense slot clearing, size limits, physical references and domain release.
  * CTest: waterwall.line_state_index_unit
  */
+#include "tunnel_dispatch_internal.h"
 #include "wwapi.h"
 
 #include "test_assert.h"
@@ -37,20 +38,13 @@ static void testLargeOffsets(void)
         tunnels[i] = tunnelCreate(&node, 0, kLineStateSize);
         require(tunnels[i] != NULL, "failed to create test tunnel");
         require(tunnels[i]->lstate_size == kLineStateSize, "unexpected aligned line-state size");
-        tunnelchainInsert(chain, tunnels[i]);
-    }
-
-    uint32_t mem_offset = 0;
-    for (uint16_t i = 0; i < kTunnelCount; ++i)
-    {
-        tunnels[i]->onIndex(tunnels[i], i, &mem_offset);
+        require(tunnelchainInsert(chain, tunnels[i]), "failed to insert test tunnel");
     }
 
     require(tunnels[18]->lstate_offset == 66816U, "19th line-state offset wrapped below 64 KiB");
     require(tunnels[255]->chain_index == 255 && tunnels[255]->lstate_offset == 946560U,
             "high-index line-state slot was truncated or wrapped");
-    require(mem_offset == kTunnelCount * kLineStateSize, "indexed line-state total is incorrect");
-    require(mem_offset == chain->sum_line_state_size, "indexed and accumulated line-state totals differ");
+    require(chain->sum_line_state_size == kTunnelCount * kLineStateSize, "indexed line-state total is incorrect");
 
     tunnelchainDestroy(chain);
     for (uint16_t i = 0; i < kTunnelCount; ++i)
@@ -170,18 +164,16 @@ static void testDenseSlots(void)
         require(tunnels[i] != NULL, "failed to create dense tunnel");
         require(tunnels[i]->tstate_size == kCpuLineCacheSize, "tunnel-wide alignment changed");
         require(tunnels[i]->lstate_size == reserved[i], "line-state reservation is not dense");
-        tunnelchainInsert(chain, tunnels[i]);
-        const uint32_t expected_offset = offset;
-        tunnels[i]->onIndex(tunnels[i], i, &offset);
-        require(tunnels[i]->chain_index == i && tunnels[i]->lstate_offset == expected_offset &&
-                    offset == expected_offset + reserved[i],
+        require(tunnelchainInsert(chain, tunnels[i]), "failed to insert dense tunnel");
+        require(tunnels[i]->chain_index == i && tunnels[i]->lstate_offset == offset,
                 "dense line-state indexing truncated or overlapped a slot");
+        offset += reserved[i];
     }
     require(offset == chain->sum_line_state_size, "dense indexed and reserved totals differ");
     require(tunnels[255]->lstate_size != 0 && tunnels[255]->lstate_offset > tunnels[192]->lstate_offset,
             "fixture did not reserve distinct nonzero high-index line state");
 
-    tunnelchainFinalize(chain);
+    require(tunnelchainFinalize(chain), "dense chain failed to finalize");
     require(chain->finalized && chain->tunnels.len == kMaxChainLen, "dense chain lost a slot at finalization");
     const size_t state_at = lineStateOffset(chain->tunnels.len);
     uint32_t item_size;
@@ -206,15 +198,20 @@ static void testDenseSlots(void)
                     line->creator == NULL && ! lineHasParticipants(line),
                 "fresh allocation did not have one raw hold and no participants");
         require(line->slot_count == kMaxChainLen, "line checkout truncated its runtime slot count");
+        require(sizeof(line_t) + line->slot_bytes == state_at, "line checkout cached the wrong protocol offset");
+        uint8_t *slots = (uint8_t *) line + lineDispatchSlotOffset(line->slot_count);
         for (size_t i = 0; i < ARRAY_SIZE(tunnels); ++i)
+        {
+            require((uint8_t *) dispatchSlot(line, tunnels[i]) == slots + i * sizeof(line_dispatch_slot_t),
+                    "dispatch slot is outside the indexed inline array");
             require(! lineTunnelIsAttached(line, tunnels[i]) && tunnelIsEnabledForLine(tunnels[i], line),
                     "new or recycled line inherited a slot");
+        }
         require(! linePrefersOrdinaryReadUpstream(line) && ! linePrefersOrdinaryReadDownstream(line),
                 "new or recycled line inherited ordinary-read preferences");
         require(! lineIsFallback(line) && ! lineHasPeerWriteShutdown(line),
                 "new or recycled line inherited fallback or peer write-shutdown state");
-        require(! line->watch_eof_while_paused && ! line->wants_datagram_peer,
-                "new or recycled line inherited an adapter request");
+        require(! line->watch_eof_while_paused, "new or recycled line inherited an adapter request");
         require(line->selected_route == NULL && line->pending_init == NULL && ! line->aborting,
                 "new or recycled line inherited a route or pending dispatch state");
         require(lineGetMark(line) == NULL && ! line->is_packet_line, "new normal line inherited a mark or packet role");
@@ -228,9 +225,10 @@ static void testDenseSlots(void)
         require((uintptr_t) line % kCpuLineCacheSize == 0, "line allocation is not cache aligned");
         uint8_t *states = (uint8_t *) line + state_at;
         require((uintptr_t) states % kCpuLineCacheSize == 0, "protocol storage must start on a cache boundary");
-        for (size_t byte = 0; byte < item_size - state_at; ++byte)
+        for (size_t byte = offsetof(line_t, slot_storage); byte < item_size; ++byte)
         {
-            require(states[byte] == 0, "line creation left state or terminal padding dirty");
+            require(((const uint8_t *) line)[byte] == 0,
+                    "line creation left dispatch, protocol or padding bytes dirty");
         }
 
         for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i)
@@ -270,7 +268,6 @@ static void testDenseSlots(void)
         line->peer_write_shutdown             = true;
         line->has_mark                        = true;
         line->watch_eof_while_paused          = true;
-        line->wants_datagram_peer             = true;
         lineReleaseUnregistered(line);
         require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "dense line was not returned to its pool");
     }
@@ -301,13 +298,13 @@ static void testSizeLimits(void)
     require(lineStateOffset(0) == sizeof(line_t), "raw lines reserved slots without a chain");
     for (uint16_t count = 0; count <= kMaxChainLen; ++count)
     {
-        const size_t phases_end = offsetof(line_t, slot_storage) + count;
-        const size_t extras     = lineSlotExtraOffset(count);
-        const size_t end        = extras + count * sizeof(struct line_slot_extra_s *);
-        const size_t start      = lineStateOffset(count);
-        require(extras >= phases_end && extras - phases_end < sizeof(struct line_slot_extra_s *) &&
-                    extras % _Alignof(struct line_slot_extra_s *) == 0,
-                "runtime pointer table overlaps phase bytes or is misaligned");
+        const size_t metadata_end = offsetof(line_t, slot_storage) + 2U * count;
+        const size_t slots        = lineDispatchSlotOffset(count);
+        const size_t alignment    = _Alignof(line_dispatch_slot_t);
+        const size_t end          = slots + count * sizeof(line_dispatch_slot_t);
+        const size_t start        = lineStateOffset(count);
+        require(slots >= metadata_end && slots - metadata_end < alignment && slots % alignment == 0,
+                "inline slots overlap phase or transport bytes or are misaligned");
         require(start >= end && start - end < kCpuLineCacheSize && start % kCpuLineCacheSize == 0,
                 "runtime slots overlap protocol state or have excessive padding");
         require(tunnelchainTryComputeLineItemSize(32, count, &value) && value == start + kCpuLineCacheSize,

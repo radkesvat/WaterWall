@@ -315,19 +315,18 @@ tunnel_t *testerclientTunnelCreate(node_t *node)
     }
 
     t->onLineCleanup = testerclientCleanup;
-    t->fnInitU    = &testerclientTunnelUpstreamInit;
-    t->fnFinishU  = &testerclientTunnelUpstreamFinish;
-    t->fnPayloadU = &testerclientTunnelUpstreamPayload;
-    t->fnPauseU   = &testerclientTunnelUpstreamPause;
-    t->fnResumeU  = &testerclientTunnelUpstreamResume;
-    t->fnInitD    = &testerclientTunnelDownstreamInit;
-    t->fnEstD     = &testerclientTunnelDownstreamEst;
-    t->fnFinishD  = &testerclientTunnelDownstreamFinish;
-    t->fnPayloadD = &testerclientTunnelDownstreamPayload;
-    t->fnPauseD   = &testerclientTunnelDownstreamPause;
-    t->fnResumeD  = &testerclientTunnelDownstreamResume;
+    t->onProtocolProgress = testerclientBurstSettled;
+    t->fnInitU         = &testerclientTunnelUpstreamInit;
+    t->fnFinishU       = &testerclientTunnelUpstreamFinish;
+    t->fnPayloadU      = &testerclientTunnelUpstreamPayload;
+    t->fnPacketPauseU  = &testerclientTunnelUpstreamPause;
+    t->fnPacketResumeU = &testerclientTunnelUpstreamResume;
+    t->fnInitD         = &testerclientTunnelDownstreamInit;
+    t->fnEstD          = &testerclientTunnelDownstreamEst;
+    t->fnFinishD       = &testerclientTunnelDownstreamFinish;
+    t->fnPayloadD      = &testerclientTunnelDownstreamPayload;
 
-    t->onPrepare    = &testerclientTunnelOnPrepair;
+    t->onPrepare    = &testerclientTunnelOnPrepare;
     t->onWorkerStop = &testerclientTunnelOnWorkerStop;
     t->onDestroy    = &testerclientTunnelDestroy;
 
@@ -344,11 +343,14 @@ tunnel_t *testerclientTunnelCreate(node_t *node)
     node->layer_group = ts->packet_mode ? kNodeLayer3 : kNodeLayer4;
     if (ts->packet_mode)
     {
+        t->fnPacketPauseD  = &testerclientTunnelDownstreamPause;
+        t->fnPacketResumeD = &testerclientTunnelDownstreamResume;
         node->flags |= kNodeFlagHandlesPacketHeadInit;
         t->fnInitU = testerclientStartLine;
     }
     else
     {
+        t->onRetryUpstream = testerclientOnProduce;
         t->onStart = testerclientTunnelOnStart;
     }
     getBoolFromJsonObjectOrDefault(&ts->packet_stateless, settings, "packet-stateless", false);
@@ -356,8 +358,10 @@ tunnel_t *testerclientTunnelCreate(node_t *node)
     getIntFromJsonObjectOrDefault(&packet_start_delay_ms, settings, "packet-start-delay-ms", 0);
     getIntFromJsonObjectOrDefault(&chunk_count, settings, "chunk-count", kTesterClientChunkCount);
     getIntFromJsonObjectOrDefault(&max_payload_size, settings, "max-payload-size", 0);
-    getIntFromJsonObjectOrDefault(
-        &split_payload_delay_ms, settings, "split-payload-delay-ms", kTesterClientSplitPayloadDelayMs);
+    getIntFromJsonObjectOrDefault(&split_payload_delay_ms,
+                                  settings,
+                                  "split-payload-delay-ms",
+                                  ts->packet_mode ? 0 : kTesterClientSplitPayloadDelayMs);
     getIntFromJsonObjectOrDefault(
         &split_payload_burst, settings, "split-payload-burst", kTesterClientSplitPayloadBurst);
 

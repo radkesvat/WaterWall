@@ -2,22 +2,17 @@
 
 #include "loggers/network_logger.h"
 
-static void tlsserverWireReady(void *userdata)
-{
-    tlsserver_lstate_t *ls = userdata;
-    tlsserverResumeBackend(ls->tunnel, ls->line, ls);
-}
-
-void tlsserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t tlsserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *incoming)
 {
     tlsserver_lstate_t *ls = lineGetState(l, t);
     assert(! ls->upstream_finished);
     if (ls->fallback_mode)
     {
-        tunnelPrevDownstreamPayload(t, l, buf);
-        return;
+        inputForward(incoming);
+        return kInputReady;
     }
 
+    sbuf_t *buf = inputTake(incoming);
     assert(ls->handshake_completed);
     if (ls->verbose)
     {
@@ -41,27 +36,20 @@ void tlsserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
             tlsserverPrintSSLError();
             goto failed;
         }
-        if (UNLIKELY(! tlsserverFlushSslOutput(t, l, ls, false)))
+        if (UNLIKELY(! tlsserverFlushSslOutput(t, l, ls)))
             goto failed;
         sbufShiftRight(buf, (size_t) written);
     }
-    /* A transport can block without Pause. Gate the next plaintext input
-     * until it has accepted the current ciphertext and can receive again. */
-    if ((tunnelNeighborPayloadBlocked(t, l, false) || tunnelPressurePending(t, l, false)) && tunnelCanSend(t, l, false))
-    {
-        if (! tunnelDecide(t, l, false, kTunnelDecisionWritable, false, &ls->direct_ready, tlsserverWireReady, ls))
-        {
-            lineReuseBuffer(l, buf);
-            tunnelFailLine(t, l);
-            return;
-        }
-        tlsserverPauseBackend(t, l);
-    }
+    /* Finish this batch even if pressure arrived during encryption.
+     * Hold later plaintext until the wire accepts the last record. */
+    if (tunnelWriteDownstream(t, l) == kTunnelFlowWaiting)
+        tunnelHoldDownstreamInput(t, l);
     lineReuseBuffer(l, buf);
-    return;
+    return kInputReady;
 
 failed:
     lineReuseBuffer(l, buf);
     tlsserverPrintSSLState(ls->ssl);
     tlsserverCloseLineFatal(t, l);
+    return kInputReady;
 }

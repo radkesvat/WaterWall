@@ -2,6 +2,7 @@
 
 #include "../session_output.h"
 #include "quic_common.h"
+#include "tunnel_progress.h"
 
 enum
 {
@@ -24,12 +25,9 @@ struct quic_context
     wid_t                       wid;
     buffer_pool_t              *pool;
     ww_quic_engine_t           *engine;
-    wtimer_t                   *timer;
-    wloop_deferred_t            pump_deferred;
-    tunnel_feedback_wait_t      release_pressure;
-    tunnel_feedback_wait_t      resume_carrier;
-    tunnel_feedback_wait_t      output_ready;
-    tunnel_feedback_wait_t      reader_gone;
+    tunnel_wake_t               alarm;
+    tunnel_wake_t               pump_deferred;
+    line_t                     *waiting_on_line; // Awaiting delivery on this line or a carrier drain turn.
     quic_context_t             *previous;
     quic_context_t             *next;
     buffer_budget_t             application_budget;
@@ -46,7 +44,8 @@ struct quic_context
     bool                        driving : 1;
     bool                        started : 1;
     bool                        pressure : 1;
-    bool                        carrier_paused : 1;
+    bool                        release_pressure : 1;
+    bool                        resume_carrier : 1;
     bool                        application_paused_carrier : 1;
 };
 
@@ -64,7 +63,9 @@ void            quicStartDrainDeadline(quic_context_t *context, uint64_t elapsed
 void            quicPeerFinish(quic_context_t *context);
 void            quicReleaseActiveApplication(quic_context_t *context);
 bool            quicFeedCarrierDatagram(quic_context_t *context);
-void            quicForwardApplicationFlow(quic_context_t *context, bool paused);
+void            quicReleaseApplicationPressure(quic_context_t *context);
+void            quicCancelProgress(quic_context_t *context);
+bool            quicCarrierPaused(quic_context_t *context);
 void            quicResumeApplication(quic_context_t *context);
 void            quicUpdateApplicationPressure(quic_context_t *context);
 void            quicUpdateReaderWait(quic_context_t *context);

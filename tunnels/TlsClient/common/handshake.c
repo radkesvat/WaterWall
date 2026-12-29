@@ -1,6 +1,7 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 
 static void logHandshakeComplete(line_t *l, tlsclient_lstate_t *ls)
 {
@@ -50,11 +51,14 @@ static tlsclient_handshake_result_t completeHandshake(tunnel_t *t, line_t *l, tl
     if (ls->verbose)
         logHandshakeComplete(l, ls);
     ls->handshake_completed = true;
-    if (ls->read_paused && tunnelCanSend(t, l, false))
-        tunnelNextUpstreamPause(t, l);
+    tunnelRequireControlInput(t, l, false, false);
     if (! ts->handshake_takeover_enabled)
     {
-        return tunnelStartupOpenGated(&ls->startup) ? kTlsClientHandshakeComplete : kTlsClientHandshakeFailed;
+        /* Finished reverses direction. Keep the existing startup hold
+         * until the wire accepts it, including through a capacity stall. */
+        if (tunnelWriteUpstream(t, l) == kTunnelFlowProceed)
+            tunnelReleaseUpstreamInput(t, l);
+        return kTlsClientHandshakeComplete;
     }
 
     /* The owner can release TLS or take the unread tail. It cannot
@@ -107,24 +111,25 @@ static tlsclient_handshake_result_t advanceHandshake(tunnel_t *t, line_t *l, tls
     }
 }
 
-tlsclient_handshake_result_t tlsclientConsumeHandshake(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, sbuf_t *buf)
+tlsclient_handshake_result_t tlsclientConsumeHandshake(tunnel_t *t, line_t *l, tlsclient_lstate_t *ls, input_t *input)
 {
     const tlsclient_tstate_t *ts = tunnelGetState(t);
     if (! ts->handshake_takeover_enabled)
     {
-        if (! tlsclientFeedCiphertext(ls, buf))
+        if (! tlsclientFeedCiphertext(ls, inputTake(input)))
             return kTlsClientHandshakeFailed;
         return advanceHandshake(t, l, ls);
     }
 
     /* Give BoringSSL one complete record at a time so that any coalesced
      * post-handshake bytes stay in the stream until the owner takes them. */
-    bufferstreamPush(&ls->takeover_stream, buf);
+    stream_input_t *stream = inputStream(input);
+    streamDiscardEmpty(stream);
     while (true)
     {
         sbuf_t *record  = NULL;
         bool    invalid = false;
-        if (! tlsclientTakeoverTryReadRecord(ls, &record, &invalid))
+        if (! tlsclientTakeoverTryReadRecord(stream, &record, &invalid))
         {
             if (! invalid)
                 return kTlsClientHandshakeNeedInput;

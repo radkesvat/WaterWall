@@ -72,20 +72,24 @@ static bool pingipv4Transform(tunnel_t *t, line_t *l, sbuf_t *buf, bool upstream
     return false;
 }
 
-static void pingipv4Upstream(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pingipv4Upstream(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (pingipv4Transform(t, l, buf, true))
     {
         tunnelNextUpstreamPayload(t, l, buf);
     }
+    return kInputReady;
 }
 
-static void pingipv4Downstream(tunnel_t *t, line_t *l, sbuf_t *buf)
+static input_result_t pingipv4Downstream(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (pingipv4Transform(t, l, buf, false))
     {
         tunnelPrevDownstreamPayload(t, l, buf);
     }
+    return kInputReady;
 }
 
 tunnel_t *pingipv4NodeCreate(node_t *node, ping_ipv4_role_t role)

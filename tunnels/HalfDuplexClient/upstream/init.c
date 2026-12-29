@@ -1,15 +1,13 @@
 #include "structure.h"
+#include "tunnel_startup.h"
 
 void halfduplexclientTunnelUpstreamInit(tunnel_t *t, line_t *main)
 {
-    address_context_t *destination = lineGetDestinationAddressContext(main);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, main, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, main);
         return;
     }
-    addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
 
     // Both child Inits queue behind this main-line callback. A child can
     // finish before the other Init runs, so publish both roles first.
@@ -24,4 +22,5 @@ void halfduplexclientTunnelUpstreamInit(tunnel_t *t, line_t *main)
     halfduplexclientSetPair(t, pair->download, pair);
     tunnelSelectUpstreamInit(t, pair->upload, ts->upload_tunnel);
     tunnelSelectUpstreamInit(t, pair->download, ts->download_tunnel);
+    halfduplexclientBindPair(pair);
 }

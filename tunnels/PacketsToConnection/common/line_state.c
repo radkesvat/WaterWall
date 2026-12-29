@@ -1,26 +1,21 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
-/* UDP allocates its ingress queue only while feedback is outstanding. */
+/* UDP allocates its ingress queue only while waiting for delivery. */
 void ptcLinestateInitialize(ptc_lstate_t *ls, tunnel_t *t, line_t *l, ptc_line_kind_t kind, void *pcb)
 {
-    lineRef(l);
-
     lineZeroState(ls, sizeof(*ls));
     ls->tunnel = t;
     ls->line   = l;
     ls->engine = wwLwipEngineCurrent();
     assert(ls->engine != NULL && currentThreadOwnsWorker(lineGetWID(l)));
-    ls->kind   = (uint8_t) kind;
+    ls->kind = (uint8_t) kind;
 
     if (kind == kPtcLineKindTcp)
     {
         ls->tcp_pcb   = pcb;
         ls->ack_queue = sbuf_ack_queue_t_init();
 
-        ls->pause_queue     = bufferqueueCreate(kPtcRetainQueueCapacity);
-        const bool reserved = sbuf_ack_queue_t_reserve(&ls->ack_queue, kPtcRetainQueueCapacity);
+        const bool reserved = sbuf_ack_queue_t_reserve(&ls->ack_queue, kPtcAckQueueCapacity);
         assert(reserved);
         discard reserved;
     }
@@ -33,43 +28,15 @@ void ptcLinestateInitialize(ptc_lstate_t *ls, tunnel_t *t, line_t *l, ptc_line_k
 }
 
 /*
- * Paused buffers are still referenced by their acknowledgement records, and they
- * occupy the matching suffix of that queue in the same order. Walking the two
- * together is single-pass; searching the record queue per buffer, as this used
- * to, made teardown quadratic in the number of retained payloads.
- */
-static void ptcReleasePauseQueue(ptc_lstate_t *ls, buffer_pool_t *pool)
-{
-    size_t index = ptcFrontPauseAckIndexOf(ls);
-
-    while (bufferqueueGetEntryCount(&ls->pause_queue) > 0)
-    {
-        sbuf_t     *buf = bufferqueuePopFront(&ls->pause_queue);
-        sbuf_ack_t *ack = ptcPauseAckRecordAt(ls, index);
-
-        assert(ack->buf == buf);
-        ack->buf = NULL;
-        bufferpoolReuseBuffer(pool, buf);
-        ++index;
-    }
-
-    bufferqueueDestroy(&ls->pause_queue);
-}
-
-/*
  * Dropping the queue removes every remaining record at once, so the retained
  * byte counter is reconciled here rather than per record. It must reach exactly
  * zero: any residue means a record entered without being counted, or left
  * without being subtracted.
  */
-static void ptcReleaseAckQueue(ptc_lstate_t *ls, buffer_pool_t *pool)
+static void ptcReleaseAckQueue(ptc_lstate_t *ls)
 {
     c_foreach(i, sbuf_ack_queue_t, ls->ack_queue)
     {
-        if ((*i.ref).buf != NULL)
-        {
-            bufferpoolReuseBuffer(pool, (*i.ref).buf);
-        }
         assert(ls->pending_bytes >= (*i.ref).total);
         ls->pending_bytes -= (*i.ref).total;
     }
@@ -81,24 +48,18 @@ static void ptcReleaseAckQueue(ptc_lstate_t *ls, buffer_pool_t *pool)
 
 void ptcLinestateDestroy(ptc_lstate_t *ls)
 {
-    wid_t          wid  = lineGetWID(ls->line);
-    line_t        *l    = ls->line;
-    buffer_pool_t *pool = getWorkerBufferPool(wid);
-
-    udpIngressDrop(&ls->udp_ingress, l);
-    wwLwipBridgeCancelCredit(&ls->feedback_credit, ls->line);
-    ptcCancelUdpIdleTimer(ls);
+    udpIngressDrop(&ls->udp_ingress, ls->line, ls->tunnel);
+    wwLwipBridgeCancelCredit(&ls->receive_credit, ls->line);
     ptcOwnedLineUnregister(ls);
 
     if (ls->kind == kPtcLineKindTcp)
     {
         if (ls->rx_delivery != NULL)
         {
-            bufferpoolReuseBuffer(pool, ls->rx_delivery);
+            lineReuseBuffer(ls->line, ls->rx_delivery);
             ls->rx_delivery = NULL;
         }
-        ptcReleasePauseQueue(ls, pool);
-        ptcReleaseAckQueue(ls, pool);
+        ptcReleaseAckQueue(ls);
     }
 
 #ifdef DEBUG
@@ -108,5 +69,4 @@ void ptcLinestateDestroy(ptc_lstate_t *ls)
 #endif
 
     lineZeroState(ls, sizeof(*ls));
-    lineUnref(l);
 }

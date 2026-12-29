@@ -74,29 +74,24 @@ sends `Est`. Probes never wait for it, and a `FISH!` reply never generates it.
 
 - upstream `Init` on the original line allocates per-line bridge state and spawns the child lines
 - child lines are initialized before any buffered payload is released
-- upstream payload received before selection is queued in a normal `buffer_queue_t`
-- once a winner is selected, the independent queued-payload drain preserves FIFO and honors child transport Pause
+- upstream payload received before selection stays on the main line
+- once a winner is selected, each write waits for that transport to accept it
 
-The upstream application backlog allows 2 MiB of logical bytes and 8 MiB
-of queue charge. Its first retained payload blocks further uploads at
-this node and pauses the application source. Later input waits in WW.
-The selected child’s transport Pause adds a separate hold. Probes and replies
-can still complete. Reply pressure from the application side takes effect on
-the selected carrier after its handshake.
-
-The winner drains the FIFO in ordered pieces of up to 1 MiB plus framing.
-It waits for delivery and feedback from each write, including the last one
-before releasing the application source. New input joins the tail. Empty staged TCP buffers consume no entry.
+The first nonempty upload pauses further application input while the
+probe exchange continues. WaterWall retains that upload and queues later
+input under the main line's data budget. The winner sends pieces of up to
+1 MiB in order. It waits for the transport to accept each piece before
+sending the next one or releasing the source. Pressure on application
+replies applies to the winner after selection.
 
 The first eligible candidate whose complete `FISH!` is processed wins.
-A wrong marker, more than 2 MiB of data accompanying it or a closed
-candidate removes only that attempt. Other attempts keep their original
+A wrong marker or a closed candidate removes only that attempt. Other attempts keep their original
 deadline, readiness signal and queued uploads. A committed winner is
 never replaced.
 
 If the application finishes with accepted uploads but no winner, selection
 continues until the original five-second deadline. Without pending bytes,
-the unselected race ends immediately. The winner takes the remaining queue
+the unselected race ends immediately. The winner takes the remaining upload suffix
 and releases its main-line reference. It drains in order under transport
 pressure, then receives one Finish. The 30-second upload limit starts at
 the original application Finish, including time spent waiting for selection.
@@ -118,22 +113,21 @@ The child lines created by `ConnectionFisherClient` are internal bridge lines.
 - they must never be sent to `prev`
 - the original line is valid only toward `prev`
 
-After selection, the tunnel bridges payload, `Pause`, `Resume` and `Finish`
-between the main line and the winner.
+After selection, the tunnel bridges payload and `Finish` between the
+main line and the winner. Each consumer controls the other line’s producer.
 
 ### Splice Support and Setup Retirement
 
-Both nodes accept ordinary buffers and private-pipe payloads. Complete deliveries entering handshake
-or selection parsing are materialized with `sbufEnsureOrdinary()`; application FIFOs retain buffers
-opaquely. A complete five-byte marker can carry up to 2 MiB of following application data. An incomplete
-marker retains at most four bytes, and the marker does not consume the application-data allowance.
+Both nodes read only the five-byte marker needed for selection. A partial
+marker keeps at most four bytes on that line. An incomplete marker at EOF
+fails the attempt. Application bytes following the marker travel in order,
+in pieces of up to 1 MiB. A suitable private pipe can carry the body.
 
-After setup and FIFO drain, the client releases its handshake streams and empty queue storage but
-keeps the main-to-selected-child mapping and endpoint flow control needed for payload, pressure and Finish.
-The server releases its protocol state after backend Init and replay, then forwards transparently
-until Finish. Ready payloads preserve their buffers without inspection, materialization or the startup
-backlog limit. Server backend initialization still waits for the first application payload, so losing
-candidates create no backend connection. Neither node requests ordinary reads for the established TCP stream.
+The client keeps the main line linked to the selected child. The server
+opens the backend only on the first nonempty application input, then
+forwards transparently after handing it off. This keeps losing candidates
+from creating backend connections. Both nodes accept ordinary and
+splice-backed data on the established TCP stream.
 
 ### Node Metadata
 

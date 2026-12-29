@@ -123,8 +123,9 @@ Local DNS runs before the client core Init and following transport Init. The
 selected numeric origin and port appear in both CONNECT authority and Host;
 IPv6 is bracketed. Configured and dynamic address/port values can be mixed.
 The following connector independently selects and resolves the **proxy** with
-its own policy. Missing dynamic target values or explicitly UDP, ICMP, or packet
-destination protocols close the affected line; an unspecified protocol becomes TCP.
+its own policy. Missing dynamic target values or an incoming transport
+offer that excludes TCP close the affected line. A TCP-and-UDP offer
+selects TCP.
 
 For example, these settings resolve the origin locally:
 
@@ -355,11 +356,12 @@ packets or the application's writes.
 response.** WaterWall's `Finish` closes the exchange in both directions.
 A finite upload that needs a later response must use a known length.
 
-HttpProxyClient submits each chunk's body and trailing CRLF before
-processing the source's orderly `Finish`. If the response is incomplete
-and the worker still accepts work, the client submits `0\r\n\r\n`
-after earlier chunks, even during advisory Pause. WaterWall orders
-`Finish` behind that output without waiting for a response.
+On the source's orderly `Finish`, HttpProxyClient finishes sending the
+current chunk and its trailing CRLF. If the response is incomplete and
+the worker still accepts work, the client submits `0\r\n\r\n` after
+earlier chunks. An advisory pause alone cannot suppress that terminal
+chunk. WaterWall orders `Finish` behind the output without waiting for
+a response.
 
 A charged prefix alone cannot complete a managed upload. For example,
 if the controller accepts `abc` but the quota cannot cover the remaining
@@ -382,14 +384,14 @@ incomplete upload; the origin should consume the bytes it needs before respondin
 ### Response and Connection Behavior
 
 The client submits the request header immediately after the following `Init`,
-even during advisory Pause. The header can reach the transport before the
+even if the transport has asked the source to pause. The header can reach the transport before the
 source receives feedback from `Init`. Each transport `Est`, including repeats,
 passes to the source independently of the proxy's acceptance decision.
 
 CONNECT pauses its source at startup. The dispatcher holds in-flight
-uploads until a successful final response and a writable path. A delivered
-Pause stops further replay. Resume follows the proxy's own backlog and
-last-write feedback once both holds clear. Source `Finish` waits behind
+uploads until a successful final response and a writable path. If the
+transport pauses again, replay stops at the next unsent upload. The source
+can continue once replay finishes and the transport is ready. Source `Finish` waits behind
 earlier uploads, including during negotiation. A stalled close is subject
 to the line's closing deadline.
 
@@ -399,9 +401,9 @@ if the application is still connected. A banner in the same read waits
 at a blocked application or is discarded for a closed one.
 
 HTTP mode sends its body immediately after the request header and can receive
-a response while uploading. The current chunk and its suffix stay together
-through Pause. After startup, pressure signals pass through in both directions,
-including duplicates.
+a response while uploading. A paused upload resumes at the first unsent
+byte. The client sends the trailing CRLF with the last piece of each chunk
+before starting another chunk.
 
 Both modes remain active for the lifetime of the line: CONNECT retains its
 configured idle deadline after negotiation, and HTTP mode also retains body
@@ -436,8 +438,9 @@ interface; an established CONNECT tunnel does not inspect the protocol inside it
 Splice requires a supported platform/build, `misc.splice`, and support from every
 node in the expanded chain. HttpProxyClient preserves eligible splice buffers
 for established CONNECT relay, fixed/chunked uploads, and response buffers wholly
-inside a known body-data range. A chunked upload prepends its size to the body
-buffer and sends a separate CRLF suffix in FIFO order.
+inside a known body-data range. A chunked upload adds its size once, on
+the first piece. If the prefix needs more room than the buffer has,
+WaterWall replaces that buffer with one that has sufficient padding.
 
 Header/framing input and buffers crossing body boundaries may be fully
 materialized into ordinary best-fit storage. HttpProxyClient does not request
@@ -445,26 +448,20 @@ ordinary reads by default and handles both ordinary and splice input in all
 phases. Adding TlsClient disables splice for the chain. Splice support does not
 guarantee zero-copy on every delivery.
 
-Origin DNS and CONNECT use the same line. By default, uploads, replies
-and control records share **8 MiB of queued storage**. Each record costs
-space, including its buffer capacity, padding and overhead. At full
-charge a direct read can still deliver a CONNECT response inline if no
-older work prevents it. A reply from a different line must queue. That
-reply, a queued pressure signal or a queued `Finish` aborts the line if
-its complete charge cannot fit.
+Origin DNS and CONNECT use the same line. By default, queued and retained uploads and
+replies share **8,128 KiB** including records, buffer capacity, padding and
+overhead. WaterWall reserves **64 KiB** separately for control records
+such as `Est` and `Finish`. A full data queue still permits these
+controls and an eligible inline CONNECT response. An HTTP 200 that must
+queue needs room for its entire data charge. Overflow of either queue
+aborts the line.
 
-Each input delivered to the client is limited to **2 MiB**. A response buffer
-that needs parsing must also fit 2 MiB of queue charge after materialization.
-Streaming bodies can span many deliveries. A 2 MiB upload followed by
-one byte fits as two deliveries. Combining them into one exceeds the
-delivery limit and closes the line.
-
-Parser limits also include an 8192-byte start line, 128 header fields, a 1024-byte
-chunk-size/extension line, and a 16384-byte/64-field trailer section. Header and
-framing scratch have separate bounded storage. Materialization can temporarily
-add one ordinary input buffer containing up to 2 MiB of payload. These limits
-are independent of buffer-pool tiers and kernel pipe capacity and are not a
-total process-memory guarantee.
+The client streams data in pieces of up to 1 MiB plus framing. A larger
+delivery can span several turns. Partial metadata and queued input share
+the line's data allowance. Header and trailer checks have independent
+limits of 8192 bytes for the start line, 128 header fields, 1024 bytes
+for each chunk-size line including extensions, and 16384 bytes or
+64 fields for trailers.
 
 ### Node Metadata
 

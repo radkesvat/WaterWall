@@ -8,34 +8,17 @@ static bool trojanclientCreateInternalDomainResolver(tunnel_t *t, node_t *node)
 {
     trojanclient_tstate_t *ts = tunnelGetState(t);
 
-    if (! ts->resolve_domains)
+    if (! ts->dns_policy.resolve)
     {
         return true;
     }
 
-    ts->domain_resolver_settings = dnsPolicyCreateResolverSettings(&ts->dns_policy);
-
-    if (! nodeConfigureChild(&ts->domain_resolver_node,
-                             nodeDomainResolverGet(),
-                             node,
-                             ".domain-resolver",
-                             kNodeChildLinkNone,
-                             ts->domain_resolver_settings))
-    {
-        LOGF("TrojanClient: failed to configure internal DomainResolver node");
+    if (! domainresolverCreateChild(&ts->domain_resolver, node, &ts->dns_policy))
         return false;
-    }
 
-    ts->domain_resolver_tunnel = nodemanagerCreateTunnelInstance(&ts->domain_resolver_node);
-    if (ts->domain_resolver_tunnel == NULL)
-    {
-        LOGF("TrojanClient: failed to create internal DomainResolver");
-        return false;
-    }
-
-    domainresolverTunnelUseLineStrategy(ts->domain_resolver_tunnel, true);
-    domainresolverTunnelSetPrepareHook(ts->domain_resolver_tunnel, t, 0, trojanclientDomainResolverPrepare, NULL);
-    ts->domain_resolver_node.instance = ts->domain_resolver_tunnel;
+    domainresolverTunnelUseLineStrategy(ts->domain_resolver.instance, true);
+    domainresolverTunnelSetPrepareHook(ts->domain_resolver.instance, t, 0, trojanclientDomainResolverPrepare, NULL);
+    t->onDescribe = trojanclientTunnelDescribe;
     return true;
 }
 
@@ -213,11 +196,7 @@ static bool parseDnsBehaviour(trojanclient_tstate_t *ts, const cJSON *settings)
         .strategy      = kDsInvalid,
         .core_strategy = GSTATE.domain_strategy,
     };
-    if (! dnsPolicyParseSettings(&ts->dns_policy, settings, &defaults, "TrojanClient->settings->dns-behaviour"))
-        return false;
-    ts->resolve_domains = ts->dns_policy.resolve;
-    ts->domain_strategy = ts->dns_policy.strategy;
-    return true;
+    return dnsPolicyParseSettings(&ts->dns_policy, settings, &defaults, "TrojanClient->settings->dns-behaviour");
 }
 
 static bool parseFirstPayloadTimeout(trojanclient_tstate_t *ts, const cJSON *settings)
@@ -244,17 +223,16 @@ tunnel_t *trojanclientTunnelCreate(node_t *node)
     trojanclient_tstate_t *ts       = tunnelGetState(t);
     const cJSON           *settings = node->node_settings_json;
 
+    t->required_input_downstream = kTrojanMaxUdpFrame;
+    t->fnFinishU                 = trojanclientTunnelUpstreamFinish;
+    t->fnFinishD                 = trojanclientTunnelDownstreamFinish;
+    t->onProtocolProgress = trojanclientProgress;
     t->onLineCleanup = trojanclientCleanup;
     t->fnInitU       = &trojanclientTunnelUpstreamInit;
-    t->fnPayloadU = &trojanclientTunnelUpstreamPayload;
-    t->fnPauseU   = &trojanclientTunnelUpstreamPause;
-    t->fnResumeU  = &trojanclientTunnelUpstreamResume;
+    t->fnPayloadU    = &trojanclientTunnelUpstreamPayload;
     t->fnEstD        = &trojanclientTunnelDownstreamEst;
-    t->fnPayloadD = &trojanclientTunnelDownstreamPayload;
-    t->fnPauseD   = &trojanclientTunnelDownstreamPause;
-    t->fnResumeD  = &trojanclientTunnelDownstreamResume;
+    t->fnPayloadD    = &trojanclientTunnelDownstreamPayload;
 
-    t->onChain   = &trojanclientTunnelOnChain;
     t->onDestroy = &trojanclientTunnelDestroy;
 
     if (! checkJsonIsObjectAndHasChild(settings))

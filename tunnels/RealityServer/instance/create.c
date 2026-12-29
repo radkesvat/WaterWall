@@ -7,19 +7,16 @@ static void configureTunnelCallbacks(tunnel_t *t)
     t->fnInitU    = &realityserverTunnelUpstreamInit;
     t->fnFinishU  = &realityserverTunnelUpstreamFinish;
     t->fnPayloadU = &realityserverTunnelUpstreamPayload;
-    t->fnPauseU   = &realityserverTunnelUpstreamPause;
-    t->fnResumeU  = &realityserverTunnelUpstreamResume;
+    t->required_input_upstream = kRealityServerTlsHeaderSize + kRealityV2MaxTlsRecordBody;
     t->fnEstD     = &realityserverTunnelDownstreamEst;
     t->fnFinishD  = &realityserverTunnelDownstreamFinish;
     t->fnPayloadD = &realityserverTunnelDownstreamPayload;
-    t->fnPauseD   = &realityserverTunnelDownstreamPause;
-    t->fnResumeD  = &realityserverTunnelDownstreamResume;
 
-    t->onWorkerQuiesce = &realityserverTunnelOnWorkerQuiesce;
-    t->onWorkerStop    = &realityserverTunnelOnWorkerStop;
-    t->onChain   = &realityserverTunnelOnChain;
-    t->onLineCleanup   = realityserverCleanup;
-    t->onDestroy = &realityserverTunnelDestroy;
+    t->onWorkerStop       = &realityserverTunnelOnWorkerStop;
+    t->onDescribe         = &realityserverTunnelDescribe;
+    t->onLineCleanup      = realityserverCleanup;
+    t->onProtocolProgress = realityserverProtocolProgress;
+    t->onDestroy          = &realityserverTunnelDestroy;
 }
 
 static bool parseTls12GcmNoncePolicy(const cJSON *settings, uint8_t *policy)
@@ -126,5 +123,6 @@ tunnel_t *realityserverTunnelCreate(node_t *node)
 
     ts->workers_count = getWorkersCount();
     ts->workers       = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
+    t->separate_branch_lines = true;
     return t;
 }

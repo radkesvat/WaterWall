@@ -105,6 +105,12 @@ void signalmanagerBlockHandledSignalsForCurrentThread(void);
 /** Translate any signal-safe mailbox value into the durable controller state. */
 void signalmanagerConsumePendingShutdownSignal(void);
 
+/** Coordinator only. Stop waking the loop before destroying its self-pipe reader. */
+void signalmanagerRetireWakeup(void);
+
+/** Coordinator only. Accept the last pending signal and freeze the shutdown result. */
+bool signalmanagerArbitrateFinalization(application_shutdown_snapshot_t *snapshot);
+
 /**
  * @brief Arbitrate a startup failure against any already-pending graceful signal.
  *

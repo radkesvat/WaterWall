@@ -6,8 +6,7 @@ void socks5serverTunnelDownstreamEst(tunnel_t *t, line_t *l)
     socks5server_lstate_t *ls = lineGetState(l, t);
 
     if (ls->kind == kSocks5ServerLineKindNone ||
-        (ls->kind == kSocks5ServerLineKindControlTcp &&
-         (ls->phase == kSocks5ServerPhaseConnectStarting || ls->phase == kSocks5ServerPhaseTcpEstablished)))
+        (ls->kind == kSocks5ServerLineKindControlTcp && ls->phase == kSocks5ServerPhaseConnectStarting))
     {
         tunnelPrevDownstreamEst(t, l);
     }

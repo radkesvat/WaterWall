@@ -12,8 +12,10 @@
 
 #include "VlessServer/internal.h"
 
+#include "fixtures/payload_gate.h"
 #include "fixtures/protocols/fallback_finish_lifetime_fixture.h"
 #include "muxserver_fixture.h"
+#include "net/tunnel_progress.h"
 
 enum
 {
@@ -80,6 +82,10 @@ static void fixtureSetup(muxserver_vless_fixture_t *fixture)
     fixture->vless->onLineCleanup = vlessserverCleanup;
     fixture->vless->fnPayloadU = vlessserverTunnelUpstreamPayload;
     fixture->vless->fnFinishU     = vlessserverTunnelUpstreamFinish;
+    fixture->vless->fnFinishD               = vlessserverTunnelDownstreamFinish;
+    fixture->vless->onRetryUpstream         = vlessserverFallbackTask;
+    fixture->vless->onProtocolProgress      = vlessserverProgress;
+    fixture->vless->required_input_upstream = kVlessMaxRequestLen;
 
     fixture->fallback.node = fixture->vless;
     fallbackFinishCreateBranch(&fixture->fallback);
@@ -89,7 +95,6 @@ static void fixtureSetup(muxserver_vless_fixture_t *fixture)
     vless_ts->fallback_tunnel                        = fixture->fallback.fallback;
     vless_ts->fallback_replay_config.delay_ms        = 7;
     vless_ts->fallback_replay_config.jitter_ms       = 0;
-    vless_ts->fallback_replay_config.max_batch_bytes = kVlessServerMaxPendingBytes;
 
     fallbackFinishResetScheduledTask();
     fixture->chain = twfChainCreate(
@@ -136,7 +141,7 @@ static void fixtureTeardown(muxserver_vless_fixture_t *fixture)
 {
     if (lineCanStartWork(fixture->parent, fixture->prev))
         tunnelCloseFrom(fixture->prev, fixture->parent);
-    muxserverTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
+    muxTestStopWorker(fixture->mux, &fixture->env.worker);
     twfRequire(fixture->fallback.finish_calls == 1 && fixture->fallback.payload_calls == 1,
                "a late replay task duplicated a completed fallback");
     requireVlessStateZero(&fixture->fallback, fixture->child);
@@ -212,7 +217,15 @@ static void caseBlockedFallback(bool lose_parent)
     queueFallbackFifo(&fixture);
     tunnel_t *branch = fixture.fallback.fallback;
     line_t   *child  = fixture.child;
-    tunnelBlockUpstreamPayload(branch, child);
+    // The branch pauses the peer before the final handoff.
+    uint8_t pause[kMuxFrameLength];
+    fixture.trace.capture          = pause;
+    fixture.trace.capture_capacity = sizeof(pause);
+    twf_payload_gate_t gate = {0};
+    twfParkPayload(&gate, branch, child, true);
+    twfRequire(fixture.trace.capture_len == sizeof(pause) && pause[3] == kMuxFlagFlowPause,
+               "the fallback hold failed to pause its peer");
+    fixture.trace.capture = NULL;
     if (lose_parent)
         tunnelCloseFrom(fixture.prev, fixture.parent);
     else
@@ -222,7 +235,7 @@ static void caseBlockedFallback(bool lose_parent)
     }
     muxTestSettle();
     const buffer_budget_cost_t usage = lineQueuedCost(child, true);
-    twfRequire(lineIsAlive(fixture.parent) != lose_parent && ! fixture.trace.prev_payload &&
+    twfRequire(lineIsAlive(fixture.parent) != lose_parent && fixture.trace.prev_payload == 1 &&
                    ! fixture.trace.prev_finish && lineIsAlive(child) && child->close_item &&
                    ! lineTunnelIsAttached(child, fixture.mux) && ! lineTunnelIsAttached(child, fixture.vless) &&
                    linePayloadParked(child, true) && tunnelReceiverPayloadPending(branch, child, true) &&
@@ -235,11 +248,11 @@ static void caseBlockedFallback(bool lose_parent)
     twfRequire(! fixture.fallback.payload_calls && ! fixture.fallback.finish_calls &&
                    lineQueuedCost(child, true).charge == usage.charge,
                "late fallback timer reentered the retired VLESS slot");
-    tunnelUnblockUpstreamPayload(branch, child);
+    twfReleasePayload(&gate);
     muxTestSettle();
     twfRequire(! lineIsAlive(child) && ! child->aborting && ! lineQueuedCost(child, true).charge &&
                    fixture.fallback.payload_calls == 1 && fixture.fallback.finish_calls == 1 &&
-                   ! fixture.trace.prev_payload && ! fixture.trace.prev_finish,
+                   fixture.trace.prev_payload == 1 && ! fixture.trace.prev_finish,
                "fallback did not finish once after unblocking");
     twfRequireEqualText((const char *) fixture.fallback.received, "first-second", "reordered terminal transcript");
     requireChildResourcesReleased(&fixture);

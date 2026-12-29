@@ -1,19 +1,17 @@
 #include "structure.h"
 
-void muxclientTunnelDownstreamPayload(tunnel_t *t, line_t *parent_l, sbuf_t *buf)
+input_result_t muxclientTunnelDownstreamPayload(tunnel_t *t, line_t *parent_l, input_t *input)
 {
-    muxclient_tstate_t *ts     = tunnelGetState(t);
     muxclient_lstate_t *parent = lineGetState(parent_l, t);
-    if (UNLIKELY(muxclientAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) ||
-                 parent->parent_finishing))
+    if (UNLIKELY(parent->parent_finishing))
     {
-        lineReuseBuffer(parent_l, buf);
-        return;
+        while (inputHasItem(input))
+            inputDrop(input);
+        return kInputReady;
     }
-    if (parent->parent_state->credit != NULL)
-    {
-        muxCreditReceive(parent->parent_state->credit, buf);
-        return;
-    }
-    muxReactiveReceive(parent, buf);
+    stream_input_t *stream = inputStream(input);
+    streamDiscardEmpty(stream);
+    if (parent->parent_state->credit)
+        return muxCreditReceive(parent->parent_state->credit, stream);
+    return muxReactiveReceive(parent, stream);
 }

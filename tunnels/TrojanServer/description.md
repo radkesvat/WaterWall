@@ -172,7 +172,7 @@ configuration error.
   other nodes still apply.
 
 - `fallback-node-name` `(string)`
-  Name of an existing node used as fallback for unauthenticated invalid probes or failed authentication.
+  Name of a stream branch for unauthenticated invalid probes or failed authentication.
 
   Aliases:
 
@@ -185,8 +185,8 @@ configuration error.
 
   The server submits `Init` before replay. Only payload is delayed. This small delay exists to reduce
   timing-based active-probe fingerprints where a detector compares how quickly an invalid probe is handed to fallback.
-  Set to `0` to disable the intentional delay. The server then submits accepted input without delay, even after
-  Pause. The worker delivers later input after the initial replay.
+  Set to `0` to disable the intentional delay. The server then submits accepted input without delay, even during
+  an advisory hold. The worker delivers later input after the initial replay.
 
   This value must be calibrated against the public behavior the fallback should resemble. The important question is
   whether the fallback branch would answer faster or slower than that behavior, not whether it is co-located or remote.
@@ -412,6 +412,14 @@ The exact listener, TLS, connector, and fallback node settings depend on those n
 
 ### Fallback Behavior
 
+Fallback carries the incoming byte stream even when the protected
+`next` handles only UDP. WaterWall checks the named target and the
+branch entry at startup. Both must accept streams, even if a private
+helper is the first hop. A direct `UdpConnector` target fails this check.
+A converter farther along the path can still carry the stream over UDP.
+In database mode, use a separate branch so fallback traffic bypasses the
+private UserController.
+
 Raw fallback replays on the borrowed input line. It preserves the source
 identity and the established destination choice. A handoff with an unset,
 unpinned destination transport uses TCP before the fallback branch's `Init`.
@@ -423,14 +431,14 @@ fallback branch with the original buffered bytes preserved. `TrojanServer` does 
 doing this.
 
 The server submits `Init` before replay. During normal live operation, nonzero delay uses the configured delay
-and jitter. At delay zero, the server submits accepted input without delay, even under Pause. Branch Init and replay
-precede newer input. The delayed FIFO is bounded to 2 MiB of logical bytes and 8 MiB of queue charge
-per line. Before refusing ordinary input on charge pressure, it coalesces the batch into
-best-fit storage when that fits the limits, preserving byte order and the scheduled delay. Downstream responses from
-fallback are not intentionally delayed.
+and jitter. At delay zero, the server submits accepted input without delay, even during an advisory hold. Branch Init and replay
+precede newer input.
 
-Scheduled fallback output waits for branch permission and sends at most 1 MiB per handoff. On upstream `Finish`, the server submits at most one final FIFO batch before fallback `Finish`,
-including when the branch has requested Pause. A branch still inside Init discards the local batch. Delay and jitter are
+The wire line holds the original transcript until replay. Scheduled batches
+wait for permission and send at most 1 MiB per handoff. Downstream replies
+have no intentional delay. On upstream `Finish`, the server flushes the
+remaining bytes in order before fallback `Finish`, including during an
+advisory hold. Delay and jitter are
 only mitigations; they do not prove timing indistinguishability. Measure the deployment path and choose values that match
 the service being impersonated.
 
@@ -541,27 +549,26 @@ handles are recorded before main branch Init.
 
 TCP bodies remain opaque after the request. The worker delivers later
 input after the initial body. The server submits
-valid input after Init without waiting for Est or Resume. It remembers
-the latest Pause or Resume before branch selection. On an initialized TCP
-path it relays every notification, including repeats. Delayed fallback
-can hold the source while the selected branch is blocked.
-After passing on the pending pressure and draining earlier input on
-normal TCP, the server releases its protocol state. It stays attached
+valid input after Init without waiting for Est. The selected branch
+inherits current receive pressure at Init. A delayed fallback batch
+can hold the source while that branch is blocked.
+After draining earlier input on normal TCP, the server releases its
+protocol state. It stays attached
 to forward events transparently until Finish. Published credentials
 remain on the line. UDP and fallback keep their protocol state.
 
 The server submits Init to the selected fallback branch before replaying
 the inspected prefix and untouched input tail exactly once, ahead of
-newer input. At zero delay, the server submits the saved bytes in one
-batch. The worker delivers input submitted during Init or Pause separately
+newer input. At zero delay, the server submits the saved bytes in bounded
+pieces. The worker delivers input submitted during Init or replay separately
 afterward. The delay and jitter apply only to payloads. Delayed
 replay waits for branch permission and submits up to 1 MiB per handoff.
 Mixed or pipe-backed assembly uses exact movement with ordinary fallback.
 An orderly source Finish can submit one final batch to an initialized
-branch without waiting for Resume.
+branch even during an advisory hold.
 
 Fallback can submit a local reply without Est and immediately follow it
-with Finish. These reverse callbacks queue in order. Even after Pause
+with Finish. These reverse callbacks queue in order. Even during a hold
 the client receives an admitted reply before Finish. Replies to the
 final batch after the source has finished stop at the retired slot.
 
@@ -569,13 +576,13 @@ UDP reads the 11-byte IPv4, 23-byte IPv6 or `8 + domain_length` header
 and extracts exactly one body, including an empty datagram. The server
 owns a normal backend line per destination on the client worker. It
 registers that line with its destination and the client's identities
-before submitting Init, current receiver pressure and the first body.
+before submitting Init and the first body.
 
 Each paused backend contributes once to stopping new input from the
 carrier. The source resumes when all contributions clear. Client
 pressure on replies reaches every backend, including later additions.
 The decoder handles at most 64 datagrams per pass and yields between
-frames after 1 MiB. The bounded reader holds the remaining wire bytes
+frames after 1 MiB. The carrier holds the remaining wire bytes
 ahead of later input. Across all reads, up to 64 datagrams can await
 their backend creator. Taking or canceling one frees room for any
 destination. Each receiver then uses its own line's queue budget.
@@ -584,7 +591,7 @@ Order is preserved **per destination**. For example, after `X1, X2, Y1`
 in one read, Y can receive `Y1` before X receives `X2`. X still receives
 its own datagrams in order. A blocked X leaves Y runnable. The first
 backend Est maps once to the client association. Framed replies may
-precede Est or follow Pause.
+precede Est or arrive during a hold.
 
 A failed Init, loss during pressure or delivery, and backend queue
 overflow remove only that destination. The carrier and other backends
@@ -592,26 +599,11 @@ remain available. Drop whole datagrams for a closing backend without
 retrying them. A later datagram can create a replacement after removal.
 Malformed framing or an exhausted carrier input limit closes the carrier.
 
-| Retained work | Fixed limit |
-| --- | --- |
-| Initial/UDP wire input, including active head and cached headers | 2,162,950 bytes (2 MiB plus a 65,798-byte maximum frame) |
-| Initial TCP body after header removal | 2 MiB logical bytes and 8 MiB queue charge |
-| Delayed fallback backlog | 2 MiB logical bytes and 8 MiB queue charge |
-| Initial fallback replay at zero delay | 2 MiB logical bytes and 8 MiB queue charge |
-| Initial header cache | 320 actual bytes |
-| Incoming UDP body | 65,535 bytes |
-| Backend reply body | 65,535 bytes |
-
-Initial assembly permits a partial request followed by a full 2 MiB delivery.
-Consumed headers are removed before applying the selected path's body budget.
-Fragments and admitted datagrams have no 1,024-record cap. Before yielding,
-waiting for more bytes or storing input while a wakeup is pending, the server compacts
-retained UDP input if its charge exceeds 8 MiB, including the active head.
-Compaction preserves byte order and the full datagram body limit.
-
-Equality passes; retained-state overflow closes the affected association. Direct
-opaque paths have no queue merely to impose a byte limit. These logical limits
-are independent of RAM profile, buffer geometry and pipe capacity.
+The wire line holds partial headers, incomplete datagrams and fallback
+input under its shared storage allowance. The request header is at most
+320 bytes and the largest UDP frame is 65,798 bytes. One frame can span
+many reads. At carrier EOF the server drains complete frames first. A
+truncated header or body aborts the association.
 
 Both incoming datagrams and backend replies accept 0 through 65,535 payload bytes,
 matching the two-byte length field. Empty datagrams remain valid. The frame adds

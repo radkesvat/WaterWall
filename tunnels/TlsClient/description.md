@@ -202,20 +202,20 @@ or provide independent TLS and TCP cut profiles.
 
 `wait-for-est` defaults to true: output waits until transport Est has been
 forwarded, then fragment delays start. The TLS assembly deadline may run before
-Est or during a wire Pause. The assembly deadline ends when rewriting
-completes. A paused or blocked receiver keeps due fragments in the helper's
-FIFO until delivery can continue. Startup plaintext waiting at TlsClient
+Est or while the wire is paused. The assembly deadline ends when rewriting
+completes. WaterWall retains due fragments at the helper's input while
+the receiver is paused or blocked. Startup plaintext waiting at TlsClient
 does not prevent the ClientHello from reaching a ready transport.
 Timed eligibility starts at the first Est by default. Explicit `wait-for-est:
 false` permits output scheduling before Est. Later buffering may combine writes
 or change spacing on the wire; neither mode promises TCP packet boundaries.
 
-The helper borrows the same line. Its own FIFO allows 8 MiB of logical
-bytes, 8 MiB of capacity charge and 1,024 jobs. Source Finish waits for
+The helper borrows the same line. Its unread fragments share the line's
+data budget with queued plaintext and other input. Source Finish waits for
 accepted output, including a pending Est, delay or writable receiver,
 within the line's closing deadline. Losing the transport cancels the
 remaining work. Local pressure release waits for feedback from the last
-write and respects a received Pause. Once startup, shaping, pressure and
+write and respects current wire pressure. Once startup, shaping, pressure and
 queued work have settled, the helper forwards later events transparently.
 TlsClient remains active. Its record queue has independent limits.
 
@@ -266,9 +266,10 @@ Reaching a limit never releases delayed records early.
 
 The sender pauses the producer when queued ciphertext reaches 6 MiB **or** allocation charge reaches
 24 MiB. It clears that hold only when ciphertext falls to 3 MiB or less **and** charge falls to 12 MiB or
-less. A received Pause remains in effect independently. Repeated notifications pass through when no local
-hold blocks them. An armed timer can expire during Pause. The sender waits for Resume before
-releasing more records. If the event loop refuses a timer, records already queued become due
+less. Wire pressure applies independently. The plaintext producer stays paused until
+both holds clear and queued input drains. A timer can expire while the wire is blocked.
+Due records wait for the output path to become writable.
+If the event loop refuses a timer, records already queued become due
 immediately. Delivery still respects wire pressure and ordering.
 
 After the configured scope ends, the sender keeps the producer paused until all delayed records have drained,
@@ -279,7 +280,7 @@ TlsClient submits the last handshake flight before releasing plaintext.
 A cleartext `Finish` waits behind earlier accepted plaintext, including
 input blocked during negotiation, wire pressure or shaping. Once that
 input drains, the client cancels the timer and sends accepted ciphertext
-in order without waiting for the delay or Resume. The line's closing
+in order without waiting for the delay or wire readiness. The line's closing
 deadline bounds the entire wait. A wire-side `Finish` cancels retained
 output and finishes only the open cleartext side.
 
@@ -588,7 +589,7 @@ This path is used by internal owners such as `RealityClient`; it has no JSON set
 - `tlsclientTunnelGetHandshakeBinding()` captures the negotiated binding while BoringSSL is retained. Its client random
   is the emitted ClientHelloOuter random, including when real ECH is accepted.
 - `tlsclientTunnelDeinitAfterHandshake()` performs the TLS 1.2-only immediate release.
-- `tlsclientTunnelBeginTakeoverDrain()` starts TLS 1.3 external post-handshake dispatch and returns accumulated raw bytes.
+- `tlsclientTunnelBeginTakeoverDrain()` starts TLS 1.3 external post-handshake dispatch and returns the unread wire suffix from WaterWall.
 - `tlsclientTunnelConsumePostHandshakeRecord()` consumes one TLS 1.3 record and submits generated output. On Close or Fatal the owner must close its own path.
 - `tlsclientTunnelCompleteTakeover()` releases retained TLS state and enters raw pass-through.
 
@@ -627,13 +628,19 @@ checks that result on return. TLS completion and later Reality activation do
 not emit an extra `Est`.
 
 Ordinary TlsClient pauses the cleartext producer in `Init`. In-flight plaintext can arrive
-before transport `Est` or TLS completion. Waiting input uses the line's shared dispatch
-budget. The default allows 8 MiB of allocation and event charges across
-both directions. Overflow aborts the line. Inline writes use no queue space.
+before transport `Est` or TLS completion. Waiting input stays in the line's queue.
+Both directions share a default 8,128 KiB for queued and unread input,
+including allocation, record and segment charges. WaterWall reserves
+64 KiB separately for controls. A required operation that exceeds
+the line budget aborts the line.
 
-After the handshake, the dispatcher delivers waiting inputs in order. Wire and shaping
-pressure can stop replay before the next input. The producer resumes after this backlog and
-feedback from the last write settle and all pressure clears. This source pressure does not pause incoming TLS handshake records.
+TLS handshake records can still arrive when the application pauses downloads.
+Once the handshake completes, the application's current hold applies to
+further reads. The dispatcher delivers queued plaintext in order when the
+wire accepts the last handshake flight. If wire pressure arrives after a
+write was allowed, one plaintext batch can still be encrypted. Further
+plaintext waits for the wire and the record shaper. The producer resumes
+when both holds clear and earlier input has drained.
 
 #### Upstream payload behavior
 
@@ -674,7 +681,7 @@ The tunnel:
 A fatal `SSL_read()` error or an input BIO limit violation produces a specific `WARN` message.
 Certificate verification failures include the BoringSSL result and reason at `ERROR` level.
 
-Handshake-takeover mode changes only this internal path. It accumulates and validates complete TLS records, feeds one
+Handshake-takeover mode reads complete TLS records from WaterWall, feeds one
 record at a time to `SSL_connect()`, and stops at the exact record that completes the handshake. It verifies that neither
 the read BIO nor BoringSSL's internal TLS read buffer owns later ciphertext. For TLS 1.3, the owner can then retain the
 SSL/BIO state, submit complete post-handshake records one at a time, discard any cover application plaintext, and flush

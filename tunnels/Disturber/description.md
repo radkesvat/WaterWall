@@ -135,7 +135,7 @@ disturbance's sequence and outcomes may naturally occur in runs.
 
 ### What It Does
 
-- Forwards normal line events and payload through the chain.
+- Forwards normal line events and payload through the chain. WaterWall tracks pressure independently in each direction. Only worker packet lines forward Pause and Resume.
 - Randomly closes connections at startup or mid-stream.
 - Randomly drops payload.
 - Randomly duplicates payload.
@@ -198,8 +198,8 @@ When delayed delivery triggers:
 
 This is useful for testing timeout behavior, jitter tolerance, retransmission logic, and buffering correctness.
 
-A held packet or UDP payload keeps its original source, destination and
-ports through reordering, duplication or delay. On a normal line, the
+A delayed or reordered datagram stays on its original line. A worker
+packet carries its addresses in its bytes. On a normal line, the
 dispatcher propagates `Finish` to the remaining attached side. Registered
 cleanup releases held payloads in both directions, including on abort.
 

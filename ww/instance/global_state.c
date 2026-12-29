@@ -137,12 +137,7 @@ static bool initializeShortCuts(void)
         return false;
     }
 
-    void **space = memoryAllocate(shortcut_bytes);
-    if (UNLIKELY(space == NULL))
-    {
-        return false;
-    }
-
+    void                      **space         = memoryAllocate(shortcut_bytes);
     wloop_t                   **loops         = (wloop_t **) (space + (0 * total_workers));
     buffer_pool_t             **buffer_pools  = (buffer_pool_t **) (space + (1 * total_workers));
     threadsafe_generic_pool_t **wios_pools    = (threadsafe_generic_pool_t **) (space + (2 * total_workers));
@@ -310,7 +305,8 @@ static void globalstateRollbackConstruction(wid_t constructed_workers, bool ares
     {
         worker_t *worker     = getWorker(wid);
         worker->thread_valid = false;
-        if (! atomicLoadExplicit(&worker->resources_destroyed, memory_order_relaxed))
+        // A failed workerInit already released its resources and published Joined.
+        if (workerGetLifecycle(worker) == kWorkerLifecycleInitialized)
         {
             workerDestroyUnstartedResources(worker);
         }
@@ -551,14 +547,7 @@ ww_startup_result_t createGlobalState(const ww_construction_data_t init_data)
             startupFailureRecord(1);
             goto rollback;
         }
-        worker_t *workers = memoryAllocate(worker_bytes);
-        if (UNLIKELY(workers == NULL))
-        {
-            LOGF("GlobalState: failed to allocate worker registry");
-            startupFailureRecord(1);
-            goto rollback;
-        }
-        WORKERS = workers;
+        WORKERS = memoryAllocate(worker_bytes);
 
         if (UNLIKELY(! initializeMasterPools()))
         {
@@ -697,14 +686,11 @@ rollback:
 
 static void globalstateRequireWorkerPhase(worker_lifecycle_e phase)
 {
+    // A worker can still own its loop and pools after starting teardown.
+    // Never-started workers already published Joined, satisfying every wait.
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
-        worker_t *worker = getWorker(wid);
-        if (atomicLoadExplicit(&worker->resources_destroyed, memory_order_relaxed))
-        {
-            continue;
-        }
-        if (! workerWaitForPhase(worker, phase, 30000))
+        if (! workerWaitForPhase(getWorker(wid), phase, 30000))
         {
             LOGF("Worker %d did not acknowledge lifecycle phase %d", workerWIDForLog(wid), (int) phase);
             abortProgramNow(1);
@@ -739,10 +725,7 @@ void globalstateRunShutdownSequence(void)
     for (wid_t wid = 1; wid < getWorkersCount(); ++wid)
     {
         worker_t *worker = getWorker(wid);
-        if (! atomicLoadExplicit(&worker->resources_destroyed, memory_order_relaxed))
-        {
-            discard workerRequestQuiesceWithContext(worker, &context);
-        }
+        discard   workerRequestQuiesceWithContext(worker, &context);
     }
 
     applicationShutdownAdvancePhase(kApplicationShutdownQuiescingWorkers);
@@ -756,10 +739,6 @@ void globalstateRunShutdownSequence(void)
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
         worker_t *worker = getWorker(wid);
-        if (atomicLoadExplicit(&worker->resources_destroyed, memory_order_relaxed))
-        {
-            continue;
-        }
         if (! workerRequestDrain(worker))
         {
             LOGF("Worker %d could not enter the drain phase", workerWIDForLog(wid));
@@ -776,10 +755,6 @@ void globalstateRunShutdownSequence(void)
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
         worker_t *worker = getWorker(wid);
-        if (atomicLoadExplicit(&worker->resources_destroyed, memory_order_relaxed))
-        {
-            continue;
-        }
         if (! workerRequestTeardown(worker))
         {
             LOGF("Worker %d could not enter the teardown phase", workerWIDForLog(wid));

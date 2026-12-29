@@ -38,14 +38,18 @@ static bool packetTransform(tunnel_t *t, line_t *l, sbuf_t **buf, bool upstream)
     return true;
 }
 
-void encryptionclientPacketUpstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t encryptionclientPacketUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (packetTransform(t, l, &buf, true))
         tunnelNextUpstreamPayload(t, l, buf);
+    return kInputReady;
 }
 
-void encryptionclientPacketDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf)
+input_result_t encryptionclientPacketDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
+    sbuf_t *buf = inputTake(input);
     if (packetTransform(t, l, &buf, false))
         tunnelPrevDownstreamPayload(t, l, buf);
+    return kInputReady;
 }

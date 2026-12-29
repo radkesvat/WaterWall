@@ -265,13 +265,14 @@ through `abortProgramNow(1)`. Downstream `Est` and payload callbacks remain supp
   notifications and the UDP control line maps readiness once to its application.
 - `DownstreamPayload` consumes method, auth, and command replies from the proxy.
 - Direct TCP pauses the source at Init. WaterWall holds uploads until the command succeeds
-  and the transport permits replay. By default both directions and control records share
-  8 MiB of queued storage including capacity and overhead.
-- A delivered Pause stops further uploads. The source resumes once the client's backlog
+  and the transport permits replay. The two directions share 8,128 KiB by default for queued and retained
+  payloads, including buffer capacity and record storage. The line reserves another 64 KiB
+  for WaterWall controls. A queued SOCKS reply uses payload space.
+- An active transport hold stops further uploads. The source resumes once the client's backlog
   drains and the last write's feedback and both holds clear. Source Finish waits behind
   earlier uploads, subject to the line's closing deadline.
 - While negotiating, keep reading SOCKS replies even if the application has paused downloads.
-  Forward the remaining hold after command success only for a connected application.
+  Once the command succeeds, the current download hold applies to the transport.
 - once negotiation and replay settle, the client releases protocol state and forwards transparently until Finish.
 - handshake failure requests managed close on the initialized participants
 - in UDP mode, upstream payload is wrapped in a SOCKS5 UDP request header and sent through the UDP relay line
@@ -288,13 +289,11 @@ The client ignores the bound address in a successful `CONNECT` reply, so it
 accepts a zero-length bound domain there. A UDP relay needs an address and a
 nonzero port. An empty relay domain or one containing a NUL byte is invalid.
 
-The client queues the greeting behind the control line’s `Init`. A `Pause`
-issued during that Init applies to subsequent traffic. The client reports
-control transport `Est` once to the application. After a successful
-`UDP ASSOCIATE`, the client initializes the relay and forwards any held
-receive `Pause`. The worker delivers queued datagrams in order as both
-transports allow writes. It checks feedback between writes and before the
-final source `Resume`. The relay can receive data before `Est`, allowing a
+The client queues the greeting behind the control line's `Init` and reports
+control transport `Est` once to the application. After `UDP ASSOCIATE`
+succeeds, the relay starts with the application's current receive hold.
+The worker checks both transports between sends and before releasing the
+source. The relay can receive data before `Est`, allowing a
 `Router` to choose a route from the first datagram.
 
 During negotiation, the client asks the source to pause as soon as the queue
@@ -314,11 +313,9 @@ flow while paused. These settings leave TCP and established UDP forwarding uncha
 
 ### Splice Support
 
-Socks5Client supports splice-backed TCP payloads. During method, authentication
-and command negotiation, complete proxy-reply deliveries are materialized with
-`sbufEnsureOrdinary()` before parsing the handshake. After negotiation,
-TCP payloads and necessary opaque FIFO entries can retain their original buffers.
-The incomplete-handshake and application-backlog limits remain separate.
+Socks5Client gathers only SOCKS reply metadata from the TCP stream.
+A CONNECT body arriving with the reply can keep its pipe-backed storage.
+WaterWall retains incomplete metadata on the same line as queued uploads.
 
 UDP application, TCP control and UDP relay lines request ordinary reads in both
 directions for their lifetimes. UDP target preparation sets the application
@@ -331,8 +328,9 @@ The internal DomainResolver remains splice-capable. Actual activation requires
 an eligible finalized chain and `misc.splice`; a TLS or other blocking node still
 disables splice for the entire payload chain.
 
-The 4,096-byte bound applies only to incomplete reply metadata. A complete
-reply can include a larger application body. Later input follows that tail.
+The largest command reply uses 262 bytes of metadata. A complete reply can
+include a larger application body. Later input follows that tail.
+Closing during a partial reply fails the line.
 Empty proxy TCP input and an established UDP control line's extra TCP bytes
 are discarded. Handshake storage is allocated on first use.
 

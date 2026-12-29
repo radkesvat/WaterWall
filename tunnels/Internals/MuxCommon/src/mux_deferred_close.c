@@ -2,6 +2,7 @@
 
 #include "line.h"
 #include "tunnel_dispatch.h"
+#include "tunnel_progress.h"
 
 void muxDeferredCloseAdd(mux_deferred_closes_t *queue, mux_deferred_close_t *item, line_t *line)
 {
@@ -50,35 +51,52 @@ void muxDeferredCloseRemove(mux_deferred_closes_t *queue, mux_deferred_close_t *
         discard wloopDeferCancel(getCurrentWorkerLoop(), &queue->wakeup);
 }
 
-static void muxDeferredClosesDrain(mux_deferred_closes_t *queue, bool stopping)
+void muxCloseSingleChild(tunnel_t *t, line_t *line, MuxDeferredCloseFn deliver)
 {
-    assert(! queue->running);
-    queue->running   = true;
-    queue->batch_end = queue->tail;
-    while (queue->head != NULL && (stopping || (queue->batch_end != NULL && ! queue->quiesced)))
-    {
-        mux_deferred_close_t *item = queue->head;
-        line_t               *line = muxDeferredCloseTake(queue, item);
-        // Stop still owes cleanup after ordinary callback admission closes.
-        if (stopping ? lineCanStartWork(line, queue->tunnel) : tunnelDispatchAdmitCallback(line, queue->tunnel))
-        {
-            /* The dispatch wake can itself have yielded with older Init,
-             * pressure or a competing Finish still in its FIFO. */
-            if (! stopping && ! tunnelDispatchCanStartBatch(line))
-                muxDeferredCloseAdd(queue, item, line);
-            else
-                queue->deliver(queue->tunnel, line, stopping);
-        }
-        lineUnref(line);
-    }
-    queue->batch_end = NULL;
-    queue->running   = false;
+    if (wloopIsQuiescing(getCurrentWorkerLoop()))
+        tunnelFailLine(t, line);
+    else if (tunnelDispatchAdmitCallback(line, t))
+        deliver(t, line);
+    lineUnref(line);
+}
+
+typedef struct
+{
+    mux_deferred_closes_t *queue;
+    line_t                *line;
+} mux_child_turn_t;
+
+static void deliverChild(void *userdata)
+{
+    mux_child_turn_t *turn = userdata;
+    turn->queue->deliver(turn->queue->tunnel, turn->line);
 }
 
 static void muxDeferredClosesOnWake(void *userdata)
 {
     mux_deferred_closes_t *queue = userdata;
-    muxDeferredClosesDrain(queue, false);
+    assert(! queue->running);
+    queue->running   = true;
+    queue->batch_end = queue->tail;
+    while (queue->batch_end)
+    {
+        mux_deferred_close_t *item = queue->head;
+        line_t               *line = muxDeferredCloseTake(queue, item);
+        if (tunnelDispatchHasRunnableEntries(line))
+        {
+            /* The dispatch wake can itself have yielded with older Init,
+             * pressure or a competing Finish still in its FIFO. */
+            if (tunnelDispatchAdmitCallback(line, queue->tunnel))
+                muxDeferredCloseAdd(queue, item, line);
+        }
+        else
+        {
+            mux_child_turn_t turn = {.queue = queue, .line = line};
+            discard          tunnelRunRoot(queue->tunnel, line, deliverChild, &turn);
+        }
+        lineUnref(line);
+    }
+    queue->running = false;
     muxDeferredClosesSchedule(queue, queue->tunnel, getCurrentWorkerWID(), queue->deliver);
 }
 
@@ -88,23 +106,24 @@ void muxDeferredClosesSchedule(mux_deferred_closes_t *queue, tunnel_t *t, wid_t 
     assert(queue->tunnel == NULL || (queue->tunnel == t && queue->deliver == deliver));
     queue->tunnel  = t;
     queue->deliver = deliver;
-    if (queue->head == NULL || wloopDeferPending(&queue->wakeup) || queue->running || queue->quiesced)
+    if (queue->head == NULL || wloopDeferPending(&queue->wakeup) || queue->running)
         return;
 
-    wloop_t *loop = getWorkerLoop(wid);
-    assert(loop != NULL);
-    discard wloopDefer(loop, &queue->wakeup, muxDeferredClosesOnWake, queue);
+    discard wloopDefer(getWorkerLoop(wid), &queue->wakeup, muxDeferredClosesOnWake, queue);
 }
 
 void muxDeferredClosesQuiesce(mux_deferred_closes_t *queue)
 {
-    queue->quiesced = true;
-    if (wloopDeferPending(&queue->wakeup))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &queue->wakeup);
+    discard wloopDeferCancel(getCurrentWorkerLoop(), &queue->wakeup);
 }
 
 void muxDeferredClosesStop(mux_deferred_closes_t *queue)
 {
-    muxDeferredClosesQuiesce(queue);
-    muxDeferredClosesDrain(queue, true);
+    assert(! queue->running && ! wloopDeferPending(&queue->wakeup));
+    while (queue->head)
+    {
+        line_t *line = muxDeferredCloseTake(queue, queue->head);
+        tunnelFailLine(queue->tunnel, line);
+        lineUnref(line);
+    }
 }

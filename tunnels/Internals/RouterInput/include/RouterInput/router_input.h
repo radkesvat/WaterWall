@@ -1,31 +1,33 @@
 #pragma once
 
 #include "buffer_queue.h"
+#include "generic_sniffer.h"
 #include "line.h"
 
-#define i_type router_route_queue_t
-#define i_key  routing_context_t
-#include "stc/deque.h"
+/* A single large read may complete the header after a short undecided prefix. */
+enum
+{
+    kRouterInputMaxPrefix = kGenericSnifferMaxWindowBytes + kTunnelPayloadHandoffBytes
+};
 
-// Startup storage on the borrowed line's worker. The router latches the delivery mode before branch Init can change the
-// offer.
+/* Resolved stream bytes stay in WW. Only UDP and undecided inputs need
+ * individually owned records while the classifier waits for a decision. */
 typedef struct router_input_s
 {
-    buffer_queue_t       datagrams;
-    router_route_queue_t routes;
-    size_t               route_charge;
-    bool                 pending_pause;
-    sbuf_t              *pending; // stream bytes, or a private inspection copy while datagrams are queued
+    buffer_queue_t datagrams;
+    sbuf_t        *inspection;
 } router_input_t;
 
 void routerinputInit(router_input_t *input);
-void routerinputDestroy(router_input_t *input, line_t *line);
+void routerinputDestroy(router_input_t *input);
 
-// Consumes buf even on refusal. NULL requires the router to close the line.
-// The return value borrows ordinary storage until the next input operation.
-WW_MUST_USE const sbuf_t *routerinputSubmit(router_input_t *input, line_t *line, sbuf_t *buf, bool preserve_deliveries,
-                                            const char *router_name);
+/* Takes a complete record on every result. The borrowed view can combine
+ * several submissions for inspection without disturbing replay boundaries. */
+WW_MUST_USE const sbuf_t *routerinputDatagram(router_input_t *input, line_t *line, sbuf_t *buf,
+                                              const char *router_name);
 
-// Called from the router's upstream Init or Payload after publishing the
-// selection. The flow frame protects the classification batch until submitted.
-void routerinputReplay(router_input_t *input, tunnel_t *t, line_t *line, tunnel_t *entry, bool datagrams);
+/* The classifier borrows this prefix only until the next cursor mutation.
+ * A null data pointer means admission failed and the caller must stop. */
+sbuf_read_view_t routerinputInspect(router_input_t *input, line_t *line, input_t *incoming, const char *router_name);
+
+WW_MUST_USE bool routerinputReplay(router_input_t *input, tunnel_t *t, line_t *line, tunnel_t *entry);
