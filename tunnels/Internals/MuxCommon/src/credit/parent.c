@@ -951,7 +951,7 @@ static void syncSource(mux_credit_parent_t *p, mux_session_t *s)
     muxChildFlowSync(p->t, s->child, s->flow, ! s->closing, p->config.orientation);
 }
 
-static bool stage(mux_credit_parent_t *p, mux_session_t *s, sbuf_t *buf)
+static bool stageCreditPayload(mux_credit_parent_t *p, mux_session_t *s, sbuf_t *buf)
 {
     if (sbufGetQueueCharge(buf) > kChildStage - stagedCharge(s))
         return false;
@@ -978,7 +978,7 @@ void muxCreditSend(mux_credit_parent_t *p, mux_cid_t cid, sbuf_t *buf)
     const size_t queued = stagedBytes(s);
     if (p->config.adaptive_window && ! queued && s->tx.committed && s->tx.committed == s->tx.released)
         muxWindowRestart(&s->window, p->initial_window, muxNow(p));
-    if (bytes > UINT64_MAX - s->tx.committed - queued || ! stage(p, s, buf))
+    if (bytes > UINT64_MAX - s->tx.committed - queued || ! stageCreditPayload(p, s, buf))
     {
         LOGW("Credit Mux: resetting cid=%u on staging or offset limit, bytes=%zu queued=%zu", cid, bytes, queued);
         bufferpoolReuseBuffer(p->pool, buf);
