@@ -642,68 +642,24 @@ static char *substituteVariables(const char *json_text, const cJSON *variables, 
             return NULL;
         }
 
-        /* Preserve invalid string evidence through substitution: cJSON's
-         * serializer truncates decoded NUL and could otherwise turn a malformed
-         * configured string into a valid prefix. Unrelated host
-         * values retain their permissive parsing and ordinary serialization. */
-        const char *raw        = NULL;
-        size_t      raw_length = 0;
-        if (apiConfigRawVariableSpan(
-                raw_variables, raw_variables_length, variables, variable_value, &raw, &raw_length) &&
-            ! apiConfigStringValid(raw, raw_length))
+        /* Copy the parsed value from the comment-stripped source. Reprinting
+         * would turn e.g. 443.0 into an integer and truncate decoded NULs,
+         * including in nested arrays and objects. */
+        const char *raw;
+        size_t      raw_length;
+        if (! apiConfigRawVariableSpan(
+                raw_variables, raw_variables_length, variables, variable_value, &raw, &raw_length))
         {
-            bool append_ok = appendJsonChunk(&output, &out_len, &capacity, raw, raw_length);
-            memoryFree(variable_name);
-            if (! append_ok)
-            {
-                memoryFree(output);
-                return NULL;
-            }
-            i = placeholder_end;
-            continue;
-        }
-
-        char *replacement;
-        if (configPolicyIsRestricted())
-        {
-            /* cJSON asks for five spare bytes even for an exact-fit print.
-             * It cannot grow this buffer; reject before copying excess output. */
-            size_t room = WW_HOST_NODE_JSON_LIMIT - out_len;
-            replacement = memoryAllocate(room + 5);
-            if (replacement != NULL &&
-                (! cJSON_PrintPreallocated((cJSON *) variable_value, replacement, (int) (room + 5), false) ||
-                 strlen(replacement) > room))
-            {
-                memoryFree(replacement);
-                replacement = NULL;
-            }
-        }
-        else
-        {
-            replacement = cJSON_PrintUnformatted((cJSON *) variable_value);
-        }
-        if (replacement == NULL)
-        {
-            LOGF("JSON Error: config file \"%s\" could not serialize variable \"%s\"",
+            LOGF("JSON Error: config file \"%s\" could not locate variable \"%s\"",
                  configPolicyDiagnostic(file_path),
                  configPolicyDiagnostic(variable_name));
             memoryFree(variable_name);
             memoryFree(output);
             return NULL;
         }
-
-        bool append_ok = appendJsonChunk(&output, &out_len, &capacity, replacement, stringLength(replacement));
-        if (configPolicyIsRestricted())
-        {
-            memoryFree(replacement);
-        }
-        else
-        {
-            cJSON_free(replacement);
-        }
         memoryFree(variable_name);
 
-        if (! append_ok)
+        if (! appendJsonChunk(&output, &out_len, &capacity, raw, raw_length))
         {
             memoryFree(output);
             return NULL;
