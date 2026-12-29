@@ -1,11 +1,12 @@
 /*
  * Covers: domainresolver flow.
- * Cases: runGreeting, runBudget, runPressure, run
+ * Cases: runGreeting, runBudget, runPressure, run, runPacketReplayStop
  * CTest: waterwall.domainresolver_flow_unit
  */
 #include "DomainResolver/structure.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/worker_shutdown.h"
 #include "loggers/dns_logger.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
@@ -30,6 +31,7 @@ static LineDnsResolveFn               dns_callback;
 static line_t                        *dns_line;
 static tunnel_t                      *dns_tunnel;
 static void                          *dns_userdata;
+static bool                           synchronous_answer;
 static bool                           finish_in_init, inject_after_first;
 static char                           wire[8];
 static size_t                         wire_length;
@@ -112,6 +114,17 @@ static tunnel_chain_t *applicationChain(bool packet)
     tunnel_t *path[] = {resolver->prev, resolver, resolver->next};
     return twfChainCreate(path, ARRAY_SIZE(path), packet);
 }
+
+static void answerLookup(void)
+{
+    dns_resolved_addr_t answer = {.family = AF_INET, .addrlen = sizeof(struct sockaddr_in)};
+    struct sockaddr_in *addr   = (struct sockaddr_in *) &answer.addr;
+    addr->sin_family           = AF_INET;
+    addr->sin_addr.s_addr      = htonl(INADDR_LOOPBACK);
+    lineDeliverDnsResult(dns_line, dns_tunnel, dns_callback, dns_userdata, ARES_SUCCESS, &answer, 1);
+    lineUnref(dns_line);
+}
+
 int __wrap_lineResolveDomainServiceAsync(line_t *line, const char *domain, const char *service, int socktype,
                                          LineDnsResolveFn callback, tunnel_t *t, void *userdata);
 int __wrap_lineResolveDomainServiceAsync(line_t *line, const char *domain, const char *service, int socktype,
@@ -125,6 +138,8 @@ int __wrap_lineResolveDomainServiceAsync(line_t *line, const char *domain, const
     dns_tunnel   = t;
     dns_userdata = userdata;
     lineRef(line);
+    if (synchronous_answer)
+        answerLookup();
     return ARES_SUCCESS;
 }
 
@@ -323,6 +338,66 @@ enum resolver_finish_case
     kResolverResetWithUpload,
 };
 
+static void stopResolver(line_t *packet, unsigned expected_cleanups)
+{
+    worker_t                     *worker  = getCurrentWorker();
+    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+    twfBeginWorkerQuiesce(worker);
+    resolver->onWorkerQuiesce(resolver, worker->wid, context);
+    twfDrainWorkerDispatch(worker);
+    resolver->onWorkerStop(resolver, worker->wid, context);
+    twfRequire(lineIsAlive(packet) && prepare_destroy_count == expected_cleanups,
+               "resolver Stop missed or repeated packet preparation cleanup");
+    twfRequireLineStateZeroed(packet, resolver, "resolver Stop left packet state in the worker line");
+}
+
+static void runPacketReplayStop(bool fire)
+{
+    twfSetCase(fire ? "packet DNS replay completes before Stop" : "Stop owns canceled packet DNS replay and input");
+    twf_worker_env_t env;
+    twfWorkerEnvSetup(&env, 4096, 32);
+    node_t node    = {.type = (char *) "DomainResolver"};
+    resolver       = domainresolverTunnelCreate(&node);
+    tunnel_t *prev = tunnelCreate(NULL, 0, 0), *next = tunnelCreate(NULL, 0, 0);
+    twfRequire(resolver && prev && next, "could not create packet DNS fixture");
+    tunnelBind(prev, resolver);
+    tunnelBind(resolver, next);
+    prev->fnPacketPauseD = packetPause;
+    next->fnInitU        = noop;
+    domainresolverTunnelSetPrepareHook(resolver, next, 33, prepareLine, destroyPreparedLine);
+    tunnel_chain_t    *chain  = applicationChain(true);
+    line_t            *packet = chain->packet_lines[0];
+    address_context_t *dest   = lineGetDestinationAddressContext(packet);
+    addresscontextDomainSet(dest, "resolver.invalid", 16);
+    addresscontextSetPort(dest, 80);
+    prepare_destroy_count = 0;
+    packet_source_paused  = false;
+    // A native cache hit during packet Init defers opening the egress.
+    synchronous_answer = true;
+    tunnelNextUpstreamInit(prev, packet);
+    synchronous_answer                = false;
+    const domainresolver_lstate_t *ls = lineGetState(packet, resolver);
+    twfRequire(ls->replay && wloopDeferPending(&ls->replay->packet_wake),
+               "packet cache hit did not defer the egress Init");
+    if (fire)
+    {
+        discard wloopProcessEvents(env.loop, 0);
+        twfRequire(! ls->replay && ls->phase == kDomainResolverPhaseOpen, "packet replay did not settle");
+    }
+    else
+    {
+        submit(packet, 'A');
+        twfRequire(packet_source_paused && bufferqueueGetEntryCount(&ls->pending) == 1,
+                   "packet replay lost the pending datagram before Stop");
+    }
+    stopResolver(packet, 1);
+    twfChainDestroy(chain);
+    tunnelDestroy(next);
+    tunnelDestroy(prev);
+    domainresolverTunnelDestroy(resolver, wwLifecycleStartupRollback());
+    twfWorkerEnvTeardown(&env);
+}
+
 static void run(bool close_now, bool literal, enum resolver_finish_case mode, const resolver_framing_case_t *framing)
 {
     finish_framing = framing;
@@ -408,12 +483,7 @@ static void run(bool close_now, bool literal, enum resolver_finish_case mode, co
             if (! packet_line)
                 twfRequire(tunnelConsumerPaused(prev, line, true), "DNS did not hold upload before egress Init");
         }
-        dns_resolved_addr_t answer = {.family = AF_INET, .addrlen = sizeof(struct sockaddr_in)};
-        struct sockaddr_in *addr   = (struct sockaddr_in *) &answer.addr;
-        addr->sin_family           = AF_INET;
-        addr->sin_addr.s_addr      = htonl(INADDR_LOOPBACK);
-        lineDeliverDnsResult(dns_line, dns_tunnel, dns_callback, dns_userdata, ARES_SUCCESS, &answer, 1);
-        lineUnref(dns_line);
+        answerLookup();
         if (delayed)
         {
             if (mode == kResolverBackloggedInit || mode == kResolverFinishWithUpload)
@@ -537,10 +607,9 @@ teardown:
         tunnelNextUpstreamInit(prev, packet);
         twfRequire(lineIsAlive(packet) && tunnelIsEnabledForLine(resolver, packet) && prepare_destroy_count == 1,
                    "resolver bypassed or destroyed the chain's actual packet line");
-        /* Worker-state teardown precedes the chain's final packet-line release. */
-        domainresolverLinestateDestroy(resolver, packet);
-        twfRequire(prepare_destroy_count == 2, "packet prepare state was not destroyed exactly once");
     }
+    // The packet slot may also be untouched or already cleaned by Finish.
+    stopResolver(chain->packet_lines[0], ! close_now && literal ? 2 : 1);
     twfChainDestroy(chain);
     twfRequireNoLeakedBuffers();
     tunnelDestroy(next);
@@ -1102,6 +1171,8 @@ int main(void)
     const resolver_framing_case_t paused = {
         "paused TCP stream waits for Resume after Finish", 0, IP_PROTO_TCP, 0, false, 2, false};
     run(false, false, kResolverPausedFinish, &paused);
+    runPacketReplayStop(false);
+    runPacketReplayStop(true);
     runLimitLogging();
     return 0;
 }

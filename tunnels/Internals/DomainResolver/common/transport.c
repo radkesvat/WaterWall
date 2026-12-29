@@ -168,24 +168,32 @@ static domainresolver_socket_t *dnsTransportSocket(domainresolver_transport_t *t
 /* A blocked c-ares write can outlive writable interest. Only wait while
  * there is a real write obligation. A delivery and a pressure wait are
  * mutually exclusive on this socket. */
-static bool dnsTransportWriteReady(domainresolver_socket_t *socket)
+static void dnsTransportCheckPressure(void *userdata)
 {
+    domainresolver_socket_t *socket  = userdata;
     tunnel_t *creator = socket->transport->creator;
     line_t   *line    = socket->line;
-    if (! socket->write_admitted || tunnelOutputSealed(creator, line, true))
-        return false;
+    if (! socket->write_admitted)
+        return;
+    if (tunnelOutputSealed(creator, line, true))
+    {
+        socket->write_admitted = false;
+        return;
+    }
     if (! tunnelConsumerPaused(creator, line, true))
-        return true;
+        return;
     socket->write_admitted = false;
     if (! tunnelNotifyPressure(creator, line, true, false))
         tunnelFailLine(creator, line);
-    return false;
 }
 
+/* c-ares checks sockets independently. Its readiness pass must leave
+ * each creator's frame before processing the next handle. */
 static bool dnsTransportCanWrite(domainresolver_socket_t *socket)
 {
     return (socket->write_interest || socket->write_blocked) && ! socket->failed && socket->line != NULL &&
-           tunnelDispatchAdmitCallback(socket->line, socket->transport->creator) && dnsTransportWriteReady(socket);
+           tunnelRunRoot(socket->transport->creator, socket->line, dnsTransportCheckPressure, socket) &&
+           socket->write_admitted;
 }
 
 /* Leave a short write's suffix with c-ares. One wake handles Init,
@@ -357,30 +365,11 @@ static int dnsTransportSetOption(ares_socket_t handle, ares_socket_opt_t option,
     return -1;
 }
 
-static int dnsTransportConnect(ares_socket_t handle, const struct sockaddr *address, ares_socklen_t length,
-                               unsigned int flags, void *userdata)
+static void dnsTransportStart(void *userdata)
 {
-    domainresolver_transport_t *transport = userdata;
-    domainresolver_socket_t    *socket    = dnsTransportSocket(transport, handle);
-    if (socket == NULL || socket->failed || socket->line != NULL || flags != 0 || address == NULL ||
-        address->sa_family != socket->family ||
-        (socket->family == AF_INET && length != (ares_socklen_t) sizeof(struct sockaddr_in)) ||
-        (socket->family == AF_INET6 && length != (ares_socklen_t) sizeof(struct sockaddr_in6)))
-    {
-        dnsTransportSetError(ECONNREFUSED);
-        return -1;
-    }
-    memoryCopy(&socket->peer, address, (size_t) length);
-    /* c-ares chooses this address solely from the resolver's explicit numeric
-     * server list. This line is a connected logical flow: terminal UDP adapters
-     * demultiplex by the full peer (including port), while proxy protocols bind
-     * their reply stream to this target. A local source context is not recvfrom
-     * metadata and must never be used to authenticate the DNS peer. */
-    line_t *line = lineCreateForTunnel(transport->creator, transport->wid);
-    socket->line = line;
-    ++socket->refs;
-    domainresolver_lstate_t *ls = lineGetState(line, transport->owner);
-    ls->dns_transport           = socket;
+    domainresolver_socket_t    *socket    = userdata;
+    domainresolver_transport_t *transport = socket->transport;
+    line_t                     *line      = socket->line;
     addresscontextFromSockAddrWithProtocol(
         lineGetDestinationAddressContext(line), &socket->peer, socket->tcp ? IP_PROTO_TCP : IP_PROTO_UDP);
     addresscontextSetResolverDns(lineGetDestinationAddressContext(line), true);
@@ -390,41 +379,104 @@ static int dnsTransportConnect(ares_socket_t handle, const struct sockaddr *addr
     addresscontextSetDestinationPinned(lineGetDestinationAddressContext(line), true);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(line), socket->tcp ? IP_PROTO_TCP : IP_PROTO_UDP);
     linePreferOrdinaryReadBoth(line);
-    lineRef(line);
     domainresolver_tstate_t *ts = tunnelGetState(transport->owner);
     if (dnsTransportUsesPreparation(ts))
     {
         /* This owned line already contains the exact transport association.
          * Ordinary helper Init would overwrite it. Only initialize the owner's
          * preparation storage and run its destination selector once. */
+        void *storage = domainresolverGetUserLineState(ts, lineGetState(line, transport->owner));
         if (ts->user_lstate_size > 0)
-            memoryZeroAligned32(domainresolverGetUserLineState(ts, ls), ts->user_lstate_size);
-        const bool prepared =
-            ts->prepare(transport->owner, ts->prepare_owner, line, domainresolverGetUserLineState(ts, ls));
-        if (! lineCanStartWork(line, transport->creator))
-            goto failed;
-        if (! prepared)
+            memoryZeroAligned32(storage, ts->user_lstate_size);
+        if (! ts->prepare(transport->owner, ts->prepare_owner, line, storage))
         {
             dnsTransportFail(socket);
-            goto failed;
+            return;
         }
     }
-    /* The egress can close the DNS line before this outer Init returns. */
     tunnelSelectUpstreamInit(transport->creator, line, transport->egress);
-    if (! lineCanStartWork(line, transport->creator))
-        goto failed;
-    lineUnref(line);
     dnsTransportSettleWrite(socket);
+}
+
+static int dnsTransportConnect(ares_socket_t handle, const struct sockaddr *address, ares_socklen_t length,
+                               unsigned int flags, void *userdata)
+{
+    domainresolver_transport_t *transport = userdata;
+    domainresolver_socket_t    *socket    = dnsTransportSocket(transport, handle);
+    if (socket == NULL || socket->failed || socket->line != NULL || flags != 0 || address == NULL ||
+        transport->quiesced || wloopIsQuiescing(transport->resolver.loop) || address->sa_family != socket->family ||
+        (socket->family == AF_INET && length != (ares_socklen_t) sizeof(struct sockaddr_in)) ||
+        (socket->family == AF_INET6 && length != (ares_socklen_t) sizeof(struct sockaddr_in6)))
+    {
+        dnsTransportSetError(ECONNREFUSED);
+        return -1;
+    }
+    // The pinned server is the complete reply peer, including its port.
+    memoryCopy(&socket->peer, address, (size_t) length);
+    socket->line = lineCreateForTunnel(transport->creator, transport->wid);
+    ++socket->refs;
+    // The private head owns dispatch. Its callbacks share the resolver's
+    // reserved storage for this socket on the newly created DNS line.
+    domainresolver_lstate_t *ls = lineGetState(socket->line, transport->owner);
+    ls->dns_transport           = socket;
+    if (! tunnelRunRoot(transport->creator, socket->line, dnsTransportStart, socket))
+        dnsTransportFail(socket);
+    // c-ares can keep Finish or Abort queued. The creator may still be
+    // active after losing its peer. A pending Init keeps the edge open.
+    if (! socket->line || ! tunnelOutputOpen(transport->creator, socket->line, true))
+    {
+        dnsTransportSetError(ECONNREFUSED);
+        return -1;
+    }
     if (socket->tcp && ! socket->transport_established)
     {
         dnsTransportSetError(EINPROGRESS);
         return -1;
     }
     return 0;
-failed:
-    lineUnref(line);
-    dnsTransportSetError(ECONNREFUSED);
-    return -1;
+}
+
+typedef struct
+{
+    domainresolver_socket_t *socket;
+    const void              *data;
+    size_t                   length;
+    int                      error;
+} dns_transport_write_t;
+
+static void dnsTransportWrite(void *userdata)
+{
+    dns_transport_write_t      *write     = userdata;
+    domainresolver_socket_t    *socket    = write->socket;
+    domainresolver_transport_t *transport = socket->transport;
+    dnsTransportCheckPressure(socket);
+    if (! socket->write_admitted)
+    {
+        /* c-ares 1.34.8 clears UDP WRITE interest after a would-block flush.
+         * Retain that pending send independently until capacity can retry it. */
+        socket->write_blocked = true;
+        write->error          = EWOULDBLOCK;
+        return;
+    }
+    socket->write_blocked = false;
+    if (! socket->tcp && write->length > kDnsTransportMaxDatagram)
+    {
+        dnsTransportLogLimit(
+            transport, socket, SOCK_DGRAM, kDnsTransportLogSendDatagram, 0, write->length, kDnsTransportMaxDatagram);
+        write->error = ENOBUFS;
+        return;
+    }
+    if (socket->tcp)
+        write->length = min(write->length, (size_t) kDnsTransportTcpWriteChunk);
+    line_t *line = socket->line;
+    sbuf_t *buf  = bufferpoolGetBestFit(
+        lineGetBufferPool(line), write->length, tunnelGetChain(transport->owner)->sum_padding_left);
+    sbufSetLength(buf, write->length);
+    sbufWrite(buf, write->data, write->length);
+    /* c-ares owns its write memory. Only this copied, pool-owned buffer crosses
+     * the tunnel boundary; a TCP short write leaves its suffix with c-ares. */
+    tunnelUpstreamPayload(transport->egress, line, buf);
+    dnsTransportSettleWrite(socket);
 }
 
 static ares_ssize_t dnsTransportSend(ares_socket_t handle, const void *data, size_t length, int flags,
@@ -433,40 +485,25 @@ static ares_ssize_t dnsTransportSend(ares_socket_t handle, const void *data, siz
     discard                     flags;
     domainresolver_transport_t *transport = userdata;
     domainresolver_socket_t    *socket    = dnsTransportSocket(transport, handle);
-    if (socket == NULL || socket->line == NULL || ! tunnelDispatchAdmitCallback(socket->line, transport->creator) ||
-        (address != NULL && ! dnsTransportPeerEquals(&socket->peer, address, address_length)))
+    dns_transport_write_t       write     = {.socket = socket, .data = data, .length = length};
+    if (! socket || ! socket->line || (address && ! dnsTransportPeerEquals(&socket->peer, address, address_length)) ||
+        ! tunnelRunRoot(transport->creator, socket->line, dnsTransportWrite, &write))
+        write.error = ECONNREFUSED;
+    // Leaving the creator frame can run other callbacks that change errno.
+    if (write.error)
     {
-        dnsTransportSetError(ECONNREFUSED);
+        dnsTransportSetError(write.error);
         return -1;
     }
-    if (! dnsTransportWriteReady(socket))
-    {
-        /* c-ares 1.34.8 clears UDP WRITE interest after a would-block flush.
-         * Retain that pending send independently until capacity can retry it. */
-        socket->write_blocked = true;
-        dnsTransportSetError(EWOULDBLOCK);
-        return -1;
-    }
-    socket->write_blocked = false;
-    if (! socket->tcp && length > kDnsTransportMaxDatagram)
-    {
-        dnsTransportLogLimit(
-            transport, socket, SOCK_DGRAM, kDnsTransportLogSendDatagram, 0, length, kDnsTransportMaxDatagram);
-        dnsTransportSetError(ENOBUFS);
-        return -1;
-    }
-    const size_t accepted = socket->tcp ? min(length, (size_t) kDnsTransportTcpWriteChunk) : length;
-    line_t      *line     = socket->line;
-    sbuf_t      *buf =
-        bufferpoolGetBestFit(lineGetBufferPool(line), accepted, tunnelGetChain(transport->owner)->sum_padding_left);
-    sbufSetLength(buf, accepted);
-    sbufWrite(buf, data, accepted);
-    /* c-ares owns its write memory. Only this copied, pool-owned buffer crosses
-     * the tunnel boundary; a TCP short write leaves its suffix with c-ares. */
-    tunnelUpstreamPayload(transport->egress, line, buf);
-    if (socket->line != NULL)
-        dnsTransportSettleWrite(socket);
-    return (ares_ssize_t) accepted;
+    return (ares_ssize_t) write.length;
+}
+
+static void dnsTransportResumeRead(void *userdata)
+{
+    domainresolver_socket_t *socket  = userdata;
+    tunnel_t                *creator = socket->transport->creator;
+    if (tunnelInputHeld(creator, socket->line, false))
+        tunnelReleaseDownstreamInput(creator, socket->line);
 }
 
 static ares_ssize_t dnsTransportReceive(ares_socket_t handle, void *data, size_t length, int flags,
@@ -513,10 +550,8 @@ static ares_ssize_t dnsTransportReceive(ares_socket_t handle, void *data, size_t
 
     // Queued bytes belong to the virtual socket even after line cleanup.
     // Reopening the line's receive gate is a separate owner operation.
-    if (socket->line != NULL && bufferqueueGetLength(&socket->input) <= kDnsTransportReadLow &&
-        tunnelInputHeld(transport->creator, socket->line, false) &&
-        tunnelDispatchAdmitCallback(socket->line, transport->creator))
-        tunnelReleaseDownstreamInput(transport->creator, socket->line);
+    if (socket->line != NULL && bufferqueueGetLength(&socket->input) <= kDnsTransportReadLow)
+        discard tunnelRunRoot(transport->creator, socket->line, dnsTransportResumeRead, socket);
     return (ares_ssize_t) copied;
 }
 
@@ -739,7 +774,11 @@ void domainresolverTransportWritable(tunnel_t *owner, line_t *line)
     if (socket->line != line)
         return;
     socket->write_admitted = lineTunnelIsAttached(line, socket->transport->egress);
-    if (dnsTransportCanWrite(socket))
+    // Already in the creator's protocol progress callback.
+    if (! socket->write_interest && ! socket->write_blocked)
+        return;
+    dnsTransportCheckPressure(socket);
+    if (socket->write_admitted)
         asyncdnsWakeTransport(&socket->transport->resolver);
 }
 
