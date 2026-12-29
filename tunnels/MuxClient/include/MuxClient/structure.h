@@ -27,11 +27,6 @@ typedef struct muxclient_worker_state_s
     uint32_t              stall_retired_parents;
 } muxclient_worker_state_t;
 
-static inline bool muxclientAdmissionClosedOnWorker(const muxclient_worker_state_t *worker)
-{
-    return worker->deferred_closes.quiesced;
-}
-
 typedef struct muxclient_tstate_s
 {
     uint8_t  concurrency_mode; // timer, counter, fixed-connections-count
@@ -104,7 +99,7 @@ void muxclientCloseIdleExhaustedParentLine(tunnel_t *t, muxclient_tstate_t *ts, 
                                            muxclient_lstate_t *parent_ls);
 
 void muxclientSetDetachedPaused(tunnel_t *t, muxclient_lstate_t *child, bool paused);
-void muxclientHandleParentLoss(tunnel_t *t, line_t *parent_l, bool notify_parent_next);
+void muxclientCloseParent(tunnel_t *t, line_t *parent_l);
 
 void muxclientRegisterParent(muxclient_tstate_t *ts, muxclient_lstate_t *ls);
 void muxclientUnregisterParent(muxclient_tstate_t *ts, muxclient_lstate_t *ls);

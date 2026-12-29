@@ -332,11 +332,9 @@ void muxReactiveFinishInput(mux_line_t *parent)
 {
     mux_parent_state_t *state = parent->parent_state;
     state->receive_finishing  = true;
-    if (state->deferred->quiesced)
-        return;
-    tunnel_t  *t       = parent->t;
-    line_t    *carrier = parent->l;
-    const bool up      = ! muxToCarrierUpstream(parent);
+    tunnel_t  *t              = parent->t;
+    line_t    *carrier        = parent->l;
+    const bool up             = ! muxToCarrierUpstream(parent);
     if (wloopDeferPending(&state->continuation) ||
         muxReactiveReceive(parent, inputStream(tunnelInput(t, carrier, up))) == kInputBlocked)
         tunnelDeferFinish(t, carrier);

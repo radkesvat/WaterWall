@@ -81,7 +81,7 @@ bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
     if (g_timer_reset_requests_stop)
     {
         g_timer_reset_requests_stop = false;
-        twfRequire(wloopCloseNormalAdmission(weventGetLoop(timer)), "failed to request stop before timer reset");
+        twfRequire(wloopRequestQuiesce(weventGetLoop(timer)), "failed to request stop before timer reset");
     }
     return __real_wtimerReset(timer, timeout_ms);
 }
@@ -1185,7 +1185,7 @@ static void casePausedRecreationAfterRefusedPost(bool stop_before_retry)
     if (stop_before_retry)
     {
         workerMessagesCloseAdmission(getWorker(0));
-        twfRequire(wloopCloseNormalAdmission(getWorkerLoop(0)), "failed to request worker stop");
+        twfRequire(wloopRequestQuiesce(getWorkerLoop(0)), "failed to request worker stop");
         wloopBeginQuiesce(getWorkerLoop(0));
         packetstostreamTunnelOnWorkerQuiesce(fixture.p2s, 0, wwLifecycleProcessShutdown());
         twfRequire(! wloopDeferPending(&ls->recreate_retry), "worker Quiesce retained the retry");
@@ -1249,7 +1249,7 @@ static void caseWorkerStopClosesOwnedOutputLine(void)
 static void stopDuringPacketWake(wevent_t *event)
 {
     packetstostream_fixture_t *fixture = weventGetUserdata(event);
-    twfRequire(wloopCloseNormalAdmission(getWorkerLoop(0)), "failed to request worker stop");
+    twfRequire(wloopRequestQuiesce(getWorkerLoop(0)), "failed to request worker stop");
     tunnelNextUpstreamPayload(fixture->prev, fixture->packet_line, flowPacket('A'));
 }
 
@@ -1288,7 +1288,7 @@ static void caseShutdownRefusesReplacement(void)
     packetstostream_fixture_t fixture;
     flowFixtureSetup(&fixture, true);
     workerMessagesCloseAdmission(getWorker(0));
-    twfRequire(wloopCloseNormalAdmission(getWorkerLoop(0)), "failed to request worker stop");
+    twfRequire(wloopRequestQuiesce(getWorkerLoop(0)), "failed to request worker stop");
     tunnelNextUpstreamPayload(fixture.prev, fixture.packet_line, flowPacket('A'));
     twfRequireEqualU32(fixture.trace.next_payload, 1, "the admitted wake lost its last packet");
     wloopBeginQuiesce(getWorkerLoop(0));

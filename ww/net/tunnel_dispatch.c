@@ -440,7 +440,7 @@ void tunnelBypassLine(tunnel_t *t, line_t *line)
 void dispatchRequestBoundary(worker_t *worker)
 {
     tunnel_dispatch_t *dispatch = &worker->dispatch;
-    if (! dispatch->driving && (! dispatch->stopping || dispatch->draining))
+    if (! dispatch->driving && dispatch->phase != kDispatchQuiesced)
         worker->loop->on_boundary = dispatchBoundary;
 }
 
@@ -509,7 +509,7 @@ void dispatchAbort(line_t *line)
  * Its own close has to consume the item before that loop advances. */
 static void settleStopAborts(tunnel_dispatch_t *dispatch)
 {
-    if (dispatch->draining && ! dispatch->active && ! dispatch->driving)
+    if (dispatch->phase == kDispatchDraining && ! dispatch->active && ! dispatch->driving)
         settleAborts(dispatch);
 }
 
@@ -558,7 +558,7 @@ bool tunnelDispatchAdmitCallback(line_t *line, tunnel_t *owner)
     if (line->creator == NULL)
         return true;
     worker_t *worker = dispatchWorker(line);
-    return ! worker->dispatch.stopping && ! wloopIsQuiescing(worker->loop) && tunnelDispatchHasTime(line);
+    return dispatchAdmitsNormal(worker) && tunnelDispatchHasTime(line);
 }
 
 static bool beginClose(line_t *line)
@@ -567,7 +567,7 @@ static bool beginClose(line_t *line)
     tunnel_dispatch_t *dispatch = &worker->dispatch;
     if (line->aborting)
         return false;
-    if (dispatch->stopping || wloopIsQuiescing(worker->loop))
+    if (! dispatchAdmitsNormal(worker))
     {
         dispatchAbort(line);
         return false;
@@ -603,7 +603,7 @@ static bool outputOpen(tunnel_t *self, line_t *line, bool upstream, bool enforce
 {
     tunnel_dispatch_t *dispatch = &dispatchWorker(line)->dispatch;
     assert(! line->is_packet_line);
-    if (! lineIsAlive(line) || dispatch->stopping || line->aborting)
+    if (! lineIsAlive(line) || dispatch->phase != kDispatchRunning || line->aborting)
         return false;
     if (deadlineReached(line))
     {
@@ -1428,7 +1428,7 @@ static tunnel_payload_result_t dispatchDirectional(worker_t *worker, tunnel_t *s
             abortProgramNow(1);
         }
     }
-    if (! lineIsAlive(line) || dispatch->stopping || wloopIsQuiescing(worker->loop) || ! tunnelDispatchHasTime(line))
+    if (! lineIsAlive(line) || ! dispatchAdmitsNormal(worker) || ! tunnelDispatchHasTime(line))
         return kTunnelPayloadRefused;
     tunnel_dispatch_entry_t event = {
         .line = line, .sender = sender, .kind = kind, .upstream = upstream, .payload = payload};
@@ -1612,11 +1612,13 @@ static size_t serviceLine(worker_t *worker)
 static void resumeDispatch(void *userdata)
 {
     worker_t *worker = userdata;
-    assert(currentThreadOwnsWorker(worker->wid) && ! worker->dispatch.stopping);
+    assert(currentThreadOwnsWorker(worker->wid) && dispatchAdmitsNormal(worker));
     worker->loop->on_boundary = dispatchBoundary;
 }
 
-static void drive(void *userdata)
+/* The loop admits this entire pass. A line can still abort, expire or
+ * lose an eligible receiver between any two deliveries. */
+static void driveNormal(void *userdata)
 {
     worker_t          *worker   = userdata;
     tunnel_dispatch_t *dispatch = &worker->dispatch;
@@ -1631,8 +1633,6 @@ static void drive(void *userdata)
     {
         dispatch->driving = true;
         settleAborts(dispatch);
-        if (dispatch->stopping || wloopIsQuiescing(loop))
-            break;
         if (events && allowance && queueHasEntries(&dispatch->runnable))
         {
             --events;
@@ -1648,8 +1648,6 @@ static void drive(void *userdata)
     }
     dispatch->driving = false;
     loop->on_boundary = NULL;
-    if (dispatch->stopping || wloopIsQuiescing(loop))
-        return;
     if (queueHasEntries(&dispatch->runnable) || queueHasEntries(&dispatch->progress_ready))
     {
         if (! wloopDeferPending(&dispatch->wake) && ! wloopDefer(loop, &dispatch->wake, resumeDispatch, worker))
@@ -1660,6 +1658,18 @@ static void drive(void *userdata)
     }
 }
 
+/* A direct drain can already have armed the boundary while marking lines.
+ * Consume it here without granting a normal turn or scheduling a wake. */
+static void driveAborts(worker_t *worker)
+{
+    tunnel_dispatch_t *dispatch = &worker->dispatch;
+    assert(! dispatch->active && ! dispatch->driving);
+    dispatch->driving = true;
+    settleAborts(dispatch);
+    dispatch->driving         = false;
+    worker->loop->on_boundary = NULL;
+}
+
 static void dispatchBoundary(wloop_t *loop)
 {
     worker_t *worker = tryGetCurrentWorker();
@@ -1668,23 +1678,19 @@ static void dispatchBoundary(wloop_t *loop)
         LOGF("Tunnel callback boundary outside its owning worker");
         abortProgramNow(1);
     }
-    if (worker->dispatch.stopping)
-    {
-        if (worker->dispatch.draining)
-            drive(worker);
-        return;
-    }
-    if (wloopIsQuiescing(loop))
-        drive(worker);
-    else
-        wloopInvokeNormalCallback(loop, drive, worker);
+    if (dispatchAdmitsNormal(worker))
+        wloopInvokeNormalCallback(loop, driveNormal, worker);
+    else if (worker->dispatch.phase != kDispatchQuiesced)
+        driveAborts(worker);
 }
 
 void tunnelDispatchQuiesce(worker_t *worker)
 {
     tunnel_dispatch_t *dispatch = &worker->dispatch;
     assert(worker->loop && ! dispatch->active && ! dispatch->driving);
-    dispatch->stopping        = true;
+    if (dispatch->phase != kDispatchRunning)
+        return;
+    dispatch->phase           = kDispatchQuiesced;
     worker->loop->on_boundary = NULL;
     if (dispatch->closing)
         localidletableQuiesce(dispatch->closing);
@@ -1709,8 +1715,8 @@ static void cancelLineQueue(struct list_head *queue)
 void tunnelDispatchDrain(worker_t *worker)
 {
     tunnel_dispatch_t *dispatch = &worker->dispatch;
-    assert(worker->loop && dispatch->stopping && ! wloopDeferPending(&dispatch->wake));
-    dispatch->draining = true;
+    assert(worker->loop && dispatch->phase != kDispatchRunning && ! wloopDeferPending(&dispatch->wake));
+    dispatch->phase = kDispatchDraining;
     wloopEnterOperation();
     if (dispatch->closing)
         localidletableDrainItems(dispatch->closing);
@@ -1720,7 +1726,7 @@ void tunnelDispatchDrain(worker_t *worker)
     {
         cancelLineQueue(&dispatch->runnable);
         cancelLineQueue(&dispatch->parked);
-        drive(worker);
+        driveAborts(worker);
     } while (queueHasEntries(&dispatch->runnable) || queueHasEntries(&dispatch->parked));
     if (dispatch->closing)
     {

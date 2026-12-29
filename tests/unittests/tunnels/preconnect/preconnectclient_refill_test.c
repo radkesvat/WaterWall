@@ -382,7 +382,7 @@ static void fixtureTeardown(void)
 {
     refill_fixture_t             *f       = fixture;
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    discard                       wloopCloseNormalAdmission(f->env.loop);
+    discard                       wloopRequestQuiesce(f->env.loop);
     wloopBeginQuiesce(f->env.loop);
     tunnelDispatchQuiesce(&f->env.worker);
     preconnectclientTunnelOnWorkerQuiesce(f->client, 0, context);
@@ -669,7 +669,7 @@ static void testRecoveryRefusals(void)
     wtimerTestMakePendingOneShot(box()->retry_timer);
     const unsigned                opens   = f.opens;
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    require(wloopCloseNormalAdmission(f.env.loop), "could not close retry admission");
+    require(wloopRequestQuiesce(f.env.loop), "could not request shutdown");
     wloopBeginQuiesce(f.env.loop);
     preconnectclientTunnelOnWorkerQuiesce(f.client, 0, context);
     preconnectclientRefill(f.client, 0);
@@ -926,7 +926,7 @@ static void testLateInitAndQueuedOpen(bool have_table)
     const unsigned opens   = f.opens;
     const unsigned pending = f.pending_count;
 
-    require(wloopCloseNormalAdmission(f.env.loop), "could not request stop");
+    require(wloopRequestQuiesce(f.env.loop), "could not request stop");
     preconnectclientRefill(f.client, 0);
     require(f.pending_count == pending, "full open window reserved another spare");
 

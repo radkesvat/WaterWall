@@ -193,12 +193,6 @@ static size_t pqOpenDescriptorCount(void)
     return count;
 }
 
-static void pqQuietBorrowedFinish(tunnel_t *t, line_t *l)
-{
-    discard t;
-    discard l;
-}
-
 static void caseThousandsOfChildren(void)
 {
     twfSetCase("10000 children across four parents reserve no pipes and retain independently");
@@ -252,20 +246,9 @@ static void caseThousandsOfChildren(void)
         }
     }
     twfRequire(pqMaterializedBodyBytes == 0, "independent parent retention read body bytes");
-    f.prev->fnFinishD                      = pqQuietBorrowedFinish;
-    f.next->fnFinishU                      = pqQuietBorrowedFinish;
-    const ww_lifecycle_context_t *shutdown = wwLifecycleProcessShutdown();
-    discard                       wloopRequestQuiesce(f.env.loop);
-    pqQuiesce(f.mux, 0, shutdown);
-    wloopQuiesceNormalWork(f.env.loop);
-#ifndef MUX_OUTPUT_CLIENT
-    /* The source owns the server parents. Client parents belong to worker Stop. */
-    for (unsigned p = 0; p < 4; ++p)
-    {
-        closeFrameEndpoint(f.prev, parents[p]);
-    }
-#endif
-    pqStop(f.mux, 0, shutdown);
+    frameQuiesce(&f);
+    frameDrain(&f);
+    twfRequire(! f.trace.next_finish && ! f.trace.prev_finish, "worker drain delivered a successful Finish");
     for (unsigned c = 0; c < 10000; ++c)
     {
         twfRequire(! lineIsAlive(children[c]), "high-child shutdown retained an owned/source line");

@@ -103,7 +103,7 @@ void realityserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reaso
 {
     realityserver_lstate_t *ls = lineGetState(line, t);
     if (! ls->line)
-        return; // Refused transport or quiescing worker before branch creation.
+        return; // Refused transport before branch creation.
     if (! ls->visitor_link)
     {
         retireVisitor(t, line, reason);

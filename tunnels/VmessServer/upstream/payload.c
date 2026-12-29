@@ -10,11 +10,7 @@ input_result_t vmessserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, input
         vmessserverSendFallbackPayload(t, line, ls);
         return kInputReady;
     }
-    /* A relay can flush its last same-line bytes before forwarding Finish.
-     * Once the loop quiesces a separate service cannot accept that data. */
-    if (ls->phase == kVmessServerPhaseClosing || ls->closing_output || ls->next_finished ||
-        UNLIKELY(wloopIsQuiescing(getCurrentWorkerLoop()) ||
-                 workerGetLifecycle(getCurrentWorker()) >= kWorkerLifecycleQuiesced))
+    if (ls->phase == kVmessServerPhaseClosing || ls->closing_output || ls->next_finished)
     {
         while (inputHasItem(input))
             inputDrop(input);

@@ -23,7 +23,6 @@ enum realityserver_gcm_nonce_policy_e
 typedef struct realityserver_worker_s
 {
     struct realityserver_lstate_s *visitors;
-    bool                           quiescing;
 } realityserver_worker_t;
 
 typedef struct realityserver_tstate_s
@@ -191,7 +190,6 @@ WW_EXPORT void         realityserverTunnelDestroy(tunnel_t *t, const ww_lifecycl
 WW_EXPORT tunnel_t    *realityserverTunnelCreate(node_t *node);
 WW_EXPORT api_result_t realityserverTunnelApi(tunnel_t *instance, sbuf_t *message);
 
-void    realityserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void    realityserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void    realityserverRetireVisitor(tunnel_t *t, line_t *frontend);
 void    realityserverProtocolProgress(tunnel_t *t, line_t *line);

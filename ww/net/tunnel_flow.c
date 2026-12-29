@@ -122,7 +122,7 @@ void dispatchFlowAttach(line_t *line, tunnel_t *receiver, tunnel_t *predecessor)
 void tunnelRequireControlInput(tunnel_t *self, line_t *line, bool up, bool required)
 {
     worker_t *worker = flowWorker(line);
-    if (line->aborting || worker->dispatch.stopping || wloopIsQuiescing(worker->loop))
+    if (line->aborting || ! dispatchAdmitsNormal(worker))
         return;
     assert(lineTunnelIsAttached(line, self) && tunnelIsEnabledForLine(self, line));
     tunnel_input_t *input = &bindDispatchSlot(line, self)->input[up];
@@ -178,7 +178,7 @@ void dispatchFlowRetire(line_t *line, line_dispatch_slot_t *slot, bool transpare
 static void holdInput(tunnel_t *self, line_t *line, bool up, bool gate)
 {
     worker_t *worker = flowWorker(line);
-    if (line->aborting || worker->dispatch.stopping || wloopIsQuiescing(worker->loop))
+    if (line->aborting || ! dispatchAdmitsNormal(worker))
         return;
     assert(lineTunnelIsAttached(line, self) && tunnelIsEnabledForLine(self, line));
     wloopEnterOperation();
@@ -240,8 +240,8 @@ static void releaseInput(tunnel_t *self, line_t *line, bool up, TunnelProgressFn
     }
     // With no replay or completion there is nothing to schedule. In
     // particular, a transient hold inside one callback leaves no history.
-    if ((input->payloads || done || startup) && ! worker->dispatch.stopping && ! wloopIsQuiescing(worker->loop) &&
-        dispatchMayRun(line, self, true) && tunnelCanSend(self, line, ! up))
+    if ((input->payloads || done || startup) && dispatchAdmitsNormal(worker) && dispatchMayRun(line, self, true) &&
+        tunnelCanSend(self, line, ! up))
     {
         // The last dequeue precedes receiver entry. A rehold in that
         // callback must cancel the release before the source can resume.
@@ -354,7 +354,7 @@ static tunnel_progress_t checkProgress(tunnel_t *self, line_t *line, bool up, pr
 {
     const bool drain  = request == kProgressDrain;
     worker_t  *worker = flowWorker(line);
-    if (worker->dispatch.stopping || wloopIsQuiescing(worker->loop) || ! dispatchMayRun(line, self, drain))
+    if (! dispatchAdmitsNormal(worker) || ! dispatchMayRun(line, self, drain))
         return kTunnelFlowStopped;
 
     tunnel_input_t *input = slotInput(line, self, up);

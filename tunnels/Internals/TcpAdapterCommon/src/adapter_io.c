@@ -133,8 +133,8 @@ bool tcpAdapterStartRead(tcp_adapter_t *ls)
 void tcpAdapterRetryRead(tunnel_t *t, line_t *line)
 {
     tcp_adapter_t *ls = lineGetState(line, t);
-    if (ls->io == NULL || wioHasReadEOF(ls->io))
-        return;
+    // Read EOF cancels this retry. Terminal loss aborts the line.
+    assert(ls->io != NULL && ! wioHasReadEOF(ls->io));
     const tunnel_progress_t progress = checkReadHandoff(ls);
     if (progress != kTunnelFlowProceed)
     {
@@ -164,9 +164,16 @@ void tcpAdapterOnRead(wio_t *io, sbuf_t *buf)
     }
     tcpAdapterApplyReadPreference(ls);
     recordProgress(ls);
-    if (! lineCallWithRefWithBuf(line, upstream ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload, t, buf) ||
-        ! lineCanStartWork(line, t) || ls->io != io)
+    if (upstream)
+        tunnelNextUpstreamPayload(t, line, buf);
+    else
+        tunnelPrevDownstreamPayload(t, line, buf);
+
+    // Reverse Finish and cleanup wait for the WIO read callback to return.
+    // Abort can still stop further work immediately.
+    if (! lineCanStartWork(line, t))
         return;
+    assert(ls->io == io);
 
     // A decoder may need more wire input for credit even with decoded
     // bytes parked farther along this direction. Wait only at our handoff.
@@ -264,7 +271,7 @@ void tcpAdapterFinish(tcp_adapter_t *ls, bool linger, uint64_t max_discard_bytes
     }
 
 #ifdef OS_LINUX
-    if (linger && ! wioHasReadEOF(io) && ! wloopIsQuiescing(weventGetLoop(io)))
+    if (linger && ! wioHasReadEOF(io))
     {
         // Arm reads while still attached. A registration failure is terminal
         // and must fail the line if output could not be preserved.

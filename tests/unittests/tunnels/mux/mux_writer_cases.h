@@ -521,16 +521,8 @@ static void pqCancelWriter(pq_fixture_t *f, pq_wait_end_t end, bool controls)
         muxAdvanceToDeadline(f->child_l);
         break;
     case kCancelShutdown:
-        pqQuiesce(f->mux, 0, wwLifecycleProcessShutdown());
-        tunnelDispatchQuiesce(&f->env.worker);
-        tunnelDispatchDrain(&f->env.worker);
-        // WW cancels held work. Idle carrier ownership remains with
-        // MuxClient or MuxServer's previous endpoint.
-#ifndef MUX_OUTPUT_CLIENT
-        if (lineIsAlive(f->parent_l))
-            tunnelFailLine(f->prev, f->parent_l);
-#endif
-        pqStop(f->mux, 0, wwLifecycleProcessShutdown());
+        frameQuiesce(f);
+        frameDrain(f);
         break;
     case kCancelInputOverflow:
         pqSend(f->mux, f->child_l, pqChargedBuffer(512));
@@ -893,7 +885,7 @@ static void pqRefillControl(tunnel_t *t, line_t *line)
                "the competing control did not run between selection and entry");
     pqRefillChild = NULL;
     twfRequire(tunnelConsumerPaused(t, line, kReceiveUp), "the writer lost its competing Pause");
-    twfRequire(muxSendControlFrame(t, f->parent_l, child->parent, line, child->connection_id, kMuxFlagFlowPause),
+    twfRequire(pqControl(f, line, child->connection_id, kMuxFlagFlowPause),
                "an essential control could not use the selected writer's available space");
 }
 

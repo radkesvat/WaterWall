@@ -20,6 +20,11 @@ an existing hold. It uses a real socketpair shutdown because a peek would
 see the controlled marker as data. Check both idle EOF and a byte queued
 ahead of FIN that must wait for the read retry.
 
+`runClosingRead()` makes the first consumer close or abort while the adapter
+forwards a read. Both cases check the socket before returning from the WIO
+callback and verify one cleanup afterward. The Abort case applies pressure
+between arming the read and delivering it.
+
 `runYieldedPressure()` queues the second write either before the first
 delivery or after it blocks. Check the original charge and grant, and look
 for an active producer hold at settlement. Replay can end with a short
@@ -39,8 +44,18 @@ and cancels pending input before the next ordinary callback.
 
 The [feedback fixture](../../../support/c/fixtures/protocols/adapter_feedback.h)
 fills one worker quantum with unrelated runnable lines and leaves a known
-number of turns pending. Connector Est and listener Init run directly,
-in a real wake and ahead of the outstanding fairness wake.
+number of turns pending. Connector Est and listener Init run inside an
+admitted callback, in a real wake and ahead of the outstanding fairness
+wake. Enter the listener through `wloopInvokeNormalCallback()` or a normal
+event so queued replies wait for the whole accept callback.
+
+`runAcceptedAdmissionCase()` separates three cases. A listener whose stop
+gate is closed refuses a queued accept. A forced timer refusal releases
+the socket. A stop request during timer setup lets the accept finish and
+the next poll checkpoint closes admission. `runLateInitCase()` checks an
+already quiescent connector separately from timer refusal before socket
+attachment and a synchronous connect failure afterward.
+
 The [Mux case](tcp_listener_mux_startup.h) adds a child to an already pressured
 parent. Check an early read across queued Init and decode the parent's
 Open and Data records in order. A resolver/connector composition

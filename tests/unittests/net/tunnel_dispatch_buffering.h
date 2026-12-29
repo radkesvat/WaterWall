@@ -523,6 +523,54 @@ static void releaseSiblingGate(tunnel_t *t, line_t *line, line_cleanup_reason_t 
         tunnelReleaseUpstreamInput(t, other_line);
 }
 
+static void caseLoopClosedBeforeDispatchQuiesce(void)
+{
+    twfSetCase("a closed loop settles Abort without granting a normal turn before dispatcher quiescence");
+    twf_worker_env_t env;
+    twfWorkerEnvSetup(&env, 8192, 0);
+    twf_trace_t trace = {0};
+    tunnel_t   *owner = twfCreatePrevTunnel(&trace);
+    tunnel_t   *sink  = twfCreateNextTunnel(&trace);
+    tunnelBind(owner, sink);
+    tunnel_chain_t *chain   = twfChainCreate((tunnel_t *[]) {owner, sink}, 2, false);
+    line_t         *waiting = twfObservedLine(owner);
+    line_t         *closing = twfObservedLine(owner);
+    tunnelNextUpstreamInit(owner, waiting);
+    tunnelNextUpstreamInit(owner, closing);
+    tunnelHoldUpstreamInput(sink, waiting);
+    tunnelNextUpstreamPayload(owner, waiting, payload(waiting, 'x'));
+    owner->onProtocolProgress = rejectProgress;
+    twfRequire(tunnelNotifyWritable(owner, waiting, true, false), "failed to park a writer");
+
+    // On worker 0 a lifecycle hook can run after a closing poll checkpoint
+    // and before the worker cancels its dispatcher notifications.
+    wloopBeginQuiesce(env.loop);
+    wloopEnterOperation();
+    tunnelReleaseUpstreamInput(sink, waiting);
+    tunnelCloseFrom(owner, closing);
+    admission = (admission_trace_t) {0};
+    twfRequire(checkedInput(owner, waiting, true, payload(waiting, '!')) == kTunnelPayloadRefused &&
+                   ! admission.marker && ! admission.commits && admission.settlements == 1 &&
+                   ! tunnelDispatchAdmitCallback(waiting, owner) && ! tunnelRequestTurn(owner, waiting, true, false),
+               "the closed loop admitted a new submission or wake");
+    wloopLeaveOperation(env.loop);
+    twfRequire(! lineIsAlive(closing) && closing->aborting && lineRunnableEventCount(waiting) == 1 &&
+                   tunnelNotifyPending(owner, waiting, true, kNotifyWritable) &&
+                   ! wloopDeferPending(&env.worker.dispatch.wake),
+               "the boundary skipped Abort, ran ordinary work or scheduled another turn");
+    tunnelDispatchQuiesce(&env.worker);
+    tunnelDispatchDrain(&env.worker);
+    twfRequire(! lineIsAlive(waiting) && waiting->aborting && ! lineInputCost(waiting, true).charge,
+               "dispatcher drain left the queued payload behind");
+    twfRequireEqualText(trace.seq, "II", "shutdown delivered a Payload or graceful Finish");
+    twfReleaseObservedLine(closing);
+    twfReleaseObservedLine(waiting);
+    twfChainDestroy(chain);
+    tunnelDestroy(sink);
+    tunnelDestroy(owner);
+    twfWorkerEnvTeardown(&env);
+}
+
 static void caseEmptyGateDrain(void)
 {
     twfSetCase("an empty gate owns a writer wait even without a payload or runnable event");
@@ -565,7 +613,9 @@ static void caseEmptyGateDrain(void)
     twfRequire(! lineIsAlive(line) && ! lineIsAlive(outer_line), "a sibling's cleanup hid an empty gate from drain");
     twfRequireEqualText(trace.seq, "IIIkk", "drain missed a gate or sent a graceful Finish");
     twfRequire(lineIsAlive(idle) && ! idle->aborting, "dispatcher drain retired an idle owner's line");
-    // A worker Stop hook must see the line gone before advancing to the next owner entry.
+    // Repeated cleanup must not move the worker back to quiescence.
+    // A Stop hook must see the line gone before advancing to the next owner entry.
+    tunnelDispatchQuiesce(&env.worker);
     wloopEnterOperation();
     tunnelFailLine(owner, idle);
     twfRequire(! lineIsAlive(idle), "owner Stop had to return before cleanup settled");

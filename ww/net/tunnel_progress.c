@@ -13,7 +13,7 @@ bool tunnelDispatchCanStartBatch(const line_t *line)
     const tunnel_dispatch_frame_t *frame    = dispatch->active;
     // A progress callback is an independent root on its own line. Nested
     // flow handlers and other lines still have to wait for this return.
-    return ! dispatch->stopping && lineIsAlive(line) && ! line->aborting &&
+    return dispatch->phase == kDispatchRunning && lineIsAlive(line) && ! line->aborting &&
            (! frame || (frame->callback && frame->line == line)) && ! dispatch->driving &&
            lineRunnableEventCount(line) == 0;
 }
@@ -211,7 +211,7 @@ void dispatchWakeProgress(line_t *line)
     if (line->progress_ready || ! queueHasEntries(&line->progress_slots) || line->aborting)
         return;
     worker_t *worker = getCurrentWorker();
-    if (worker->dispatch.stopping || ! firstReady(line))
+    if (worker->dispatch.phase != kDispatchRunning || ! firstReady(line))
         return;
     line->progress_ready = true;
     list_move_tail(&line->progress_link, queueHead(&worker->dispatch.progress_ready));
@@ -256,8 +256,8 @@ void tunnelCancelNotify(tunnel_t *self, line_t *line, bool up, unsigned flags)
 static bool requestNotification(tunnel_t *self, line_t *line, bool up, bool drain, uint16_t flag, size_t max_pending)
 {
     worker_t *worker = dispatchWorker(line);
-    if ((! line->creator && ! line->is_packet_line) || ! self->onProtocolProgress || worker->dispatch.stopping ||
-        wloopIsQuiescing(worker->loop) || ! dispatchMayRun(line, self, drain) || ! tunnelDispatchHasTime(line))
+    if ((! line->creator && ! line->is_packet_line) || ! self->onProtocolProgress || ! dispatchAdmitsNormal(worker) ||
+        ! dispatchMayRun(line, self, drain) || ! tunnelDispatchHasTime(line))
         return false;
     if (line->is_packet_line && (drain || ! (flag & (kNotifyTurn | kNotifyDelivery | kNotifyIdle))))
         return false;
@@ -461,8 +461,7 @@ bool tunnelRetainDrain(tunnel_t *self, line_t *line, tunnel_drain_t *token)
 {
     worker_t *worker = dispatchWorker(line);
     assert(self && ! line->is_packet_line);
-    if (worker->dispatch.stopping || wloopIsQuiescing(worker->loop) || ! dispatchMayRun(line, self, true) ||
-        ! tunnelDispatchHasTime(line))
+    if (! dispatchAdmitsNormal(worker) || ! dispatchMayRun(line, self, true) || ! tunnelDispatchHasTime(line))
         return false;
     if (token->line)
         return token->line == line && token->owner == self;
@@ -495,8 +494,7 @@ bool tunnelRunDrain(tunnel_drain_t *token, TunnelDrainFn run, void *userdata)
     wloopEnterOperation();
     list_del(&token->node);
     *token           = (tunnel_drain_t) {0};
-    const bool valid = ! worker->dispatch.stopping && ! wloopIsQuiescing(worker->loop) &&
-                       dispatchMayRun(line, owner, true) && tunnelDispatchHasTime(line);
+    const bool valid = dispatchAdmitsNormal(worker) && dispatchMayRun(line, owner, true) && tunnelDispatchHasTime(line);
     if (valid)
         dispatchRunCallback(line, owner, run, userdata);
     lineUnref(line);

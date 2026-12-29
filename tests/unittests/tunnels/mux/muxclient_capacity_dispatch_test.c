@@ -11,6 +11,7 @@
  */
 #include "MuxClient/structure.h"
 #include "fixtures/payload_gate.h"
+#include "fixtures/worker_shutdown.h"
 #include "net/tunnel_flow_advanced.h"
 #include "net/tunnel_progress.h"
 
@@ -145,6 +146,7 @@ static void fixtureFinishChild(muxclient_capacity_fixture_t *fixture, line_t *ch
 
 static void fixtureTeardown(muxclient_capacity_fixture_t *fixture)
 {
+    muxTestDrainWorker(fixture->mux, &fixture->env.worker);
     for (uint32_t i = 0; i < fixture->child_count; ++i)
     {
         line_t *child_l = fixture->children[i];
@@ -608,7 +610,7 @@ static void caseProductionHashDispatchAtScale(void)
 }
 
 static line_t *g_shutdown_other_parent;
-static bool    g_shutdown_other_finished;
+static bool    g_shutdown_other_closed;
 
 static input_result_t closeFromEndpoint(tunnel_t *t, line_t *line, input_t *input)
 {
@@ -624,22 +626,20 @@ static void shutdownSourceFinish(tunnel_t *t, line_t *child_l)
     twfRequireLineStateZeroed(child_l, g_client_fixture->mux, "source Finish observed live MUX state");
 }
 
-static void shutdownSourceCleanup(tunnel_t *t, line_t *child_l, line_cleanup_reason_t reason)
+static void shutdownCarrierCleanup(tunnel_t *next, line_t *carrier, line_cleanup_reason_t reason)
 {
-    discard t;
-    discard child_l;
-    if (reason == kLineCleanupAbort && g_shutdown_other_parent != NULL)
+    twfRequire(reason == kLineCleanupAbort, "carrier received ordinary cleanup during shutdown");
+    if (g_shutdown_other_parent == NULL)
+        return;
+
+    // Terminal socket cleanup can close a second connection owned by this endpoint.
+    line_t *other           = g_shutdown_other_parent;
+    g_shutdown_other_parent = NULL;
+    if (lineCanStartWork(other, next))
     {
-        line_t *other           = g_shutdown_other_parent;
-        g_shutdown_other_parent = NULL;
-        if (lineCanStartWork(other, g_client_fixture->next) && lineCanStartWork(other, g_client_fixture->mux))
-        {
-            g_shutdown_other_finished = true;
-            g_client_fixture->next->fnPayloadU = closeFromEndpoint;
-            sbuf_t *marker                     = bufferpoolGetSmallBuffer(g_client_fixture->env.pool);
-            sbufAppendBytesInPlace(marker, "close", 5);
-            tunnelUpstreamPayload(g_client_fixture->next, other, marker);
-        }
+        twfRequire(carrier != other, "retiring carrier accepted independent work");
+        tunnelCloseFrom(next, other);
+        g_shutdown_other_closed = true;
     }
 }
 
@@ -680,46 +680,44 @@ static void caseShutdownInventory(uint8_t mode, unsigned order, unsigned reentra
         twfRequire(first_ls->parent->selection_retired, "old parent was not retired");
         twfRequire(first_ls->parent->parent_state->owned, "retirement removed parent ownership");
     }
-    fixture.prev->onLineCleanup = shutdownSourceCleanup;
-    tunnelHoldDownstreamInput(fixture.prev, first);
-    tunnelHoldDownstreamInput(fixture.prev, second);
-    sendParentFrame(&fixture, parent_a, first_ls->connection_id, kMuxFlagData, 7);
-    sendParentFrame(&fixture, parent_b, second_ls->connection_id, kMuxFlagData, 9);
+    fixture.next->onLineCleanup = shutdownCarrierCleanup;
+    if (order != 1)
+    {
+        tunnelHoldDownstreamInput(fixture.prev, first);
+        tunnelHoldDownstreamInput(fixture.prev, second);
+        sendParentFrame(&fixture, parent_a, first_ls->connection_id, kMuxFlagData, 7);
+        sendParentFrame(&fixture, parent_b, second_ls->connection_id, kMuxFlagData, 9);
+    }
     memoryZero(&fixture.trace, sizeof(fixture.trace));
-    muxclientTunnelOnWorkerQuiesce(fixture.mux, 0, wwLifecycleProcessShutdown());
+    muxTestDrainWorker(fixture.mux, &fixture.env.worker);
     if (order == 1)
     {
+        twfRequire(lineIsAlive(first) && lineIsAlive(second), "dispatch retired idle children before owner Stop");
         fixtureFinishChild(&fixture, first);
         fixtureFinishChild(&fixture, second);
     }
     else if (order == 2)
-    {
         tunnelCloseFrom(fixture.next, parent_a);
-    }
+
+    twfRequire(first->aborting && second->aborting && ! lineIsAlive(first) && ! lineIsAlive(second),
+               "dispatch or source drain failed to abort children");
+    g_shutdown_other_closed = false;
     if (reentrant)
     {
-        g_shutdown_other_parent = reentrant == 2 ? parent_b : parent_a;
+        twfRequire(lineIsAlive(parent_a) && lineIsAlive(parent_b) && ts->worker_states[0].owned_parents,
+                   "dispatch removed idle carriers before MuxClient Stop");
+        // Choose the live sibling or the current carrier, independent of list order.
+        line_t *current         = ts->worker_states[0].owned_parents->l;
+        g_shutdown_other_parent = reentrant == 2 ? current : (current == parent_a ? parent_b : parent_a);
     }
-    g_shutdown_other_finished = false;
     muxclientTunnelOnWorkerStop(fixture.mux, 0, wwLifecycleProcessShutdown());
     twfRequire(! lineIsAlive(parent_a) && ! lineIsAlive(parent_b), "owner drain left a parent alive");
-    twfRequire(! lineIsAlive(first) && ! lineIsAlive(second), "source Finish left borrowed children alive");
     twfRequire(ts->worker_states[0].owned_parents == NULL, "owner inventory survived drain");
     twfRequire(ts->worker_states[0].unsatisfied_line == NULL, "selected parent survived drain");
-    twfRequire(g_shutdown_other_finished == (reentrant == 1),
-               "child shutdown callback did not distinguish a live parent from the one already retired");
-    twfRequireEqualU32(fixture.trace.prev_finish, 0, "source Finish reflected or reported canceled data");
-    twfRequire(order == 1 || (first->aborting && second->aborting), "worker stop did not abort blocked children");
+    twfRequire(! g_shutdown_other_parent && g_shutdown_other_closed == (reentrant == 1),
+               "carrier cleanup did not distinguish a live sibling from the retiring carrier");
     muxReactiveWorkerCheck(&ts->worker_states[0].reactive);
-    twfRequireEqualU32(fixture.trace.next_finish,
-                       (mode == kConcurrencyModeFixedConnectionsCount ? 3U : 2U) - (order == 2 ? 1U : 0U) -
-                           (g_shutdown_other_finished ? 1U : 0U),
-                       "parent Finish reflected or repeated");
-    twfRequireEqualU32(fixture.trace.next_payload + fixture.trace.prev_payload, 0, "shutdown emitted Payload");
-    for (uint32_t i = 0; i < fixture.trace.len; ++i)
-    {
-        twfRequire(fixture.trace.seq[i] == 'f' || fixture.trace.seq[i] == 'F', "shutdown emitted non-Finish work");
-    }
+    twfRequireEqualU32(fixture.trace.len, 0, "shutdown delivered ordinary flow");
     muxclientTunnelOnWorkerStop(fixture.mux, 0, wwLifecycleProcessShutdown());
     lineUnref(parent_a);
     lineUnref(parent_b);
@@ -864,6 +862,24 @@ static void caseWorkerDrainIsLocal(uint8_t flow_control)
                "worker 0 expiry probed another worker or instance");
     localidletableTestRunExpiry(states[1]->worker_states[0].keepalive_table);
     twfRequireEqualU32(traces[1].next_payload, 1, "second instance did not retain its own ping schedule");
+    twfBeginWorkerQuiesce(&workers[0]);
+    for (unsigned instance = 0; instance < 2; ++instance)
+        muxclientTunnelOnWorkerQuiesce(muxes[instance], 0, wwLifecycleProcessShutdown());
+    testWorkerBindWID(1);
+    twfRequire(! localidletableTestIsQuiesced(states[0]->worker_states[1].keepalive_table),
+               "worker 0 quiesced another worker's keepalive table");
+    loops[1]->cur_hrtime = 2000000;
+    localidletableTestRunExpiry(states[0]->worker_states[1].keepalive_table);
+    twfRequire(traces[0].next_payload == 2 && traces[1].next_payload == 1,
+               "worker 1 lost its own schedule or probed another instance");
+    localidletableTestRunExpiry(states[1]->worker_states[1].keepalive_table);
+    twfRequireEqualU32(traces[1].next_payload, 2, "second instance lost its worker 1 schedule");
+    twfBeginWorkerQuiesce(&workers[1]);
+    for (unsigned instance = 0; instance < 2; ++instance)
+        muxclientTunnelOnWorkerQuiesce(muxes[instance], 1, wwLifecycleProcessShutdown());
+
+    testWorkerBindWID(0);
+    twfDrainWorkerDispatch(&workers[0]);
     muxclientTunnelOnWorkerStop(muxes[0], 0, wwLifecycleProcessShutdown());
     twfRequire(! lineIsAlive(parents[0][0]), "worker drain retained its own parent");
     twfRequire(lineIsAlive(parents[0][1]), "worker drain closed another worker's parent");
@@ -875,20 +891,12 @@ static void caseWorkerDrainIsLocal(uint8_t flow_control)
                        states[0]->worker_states[1].credit.parents != NULL &&
                        states[1]->worker_states[0].credit.parents != NULL,
                    "worker drain crossed a Credit Mux inventory boundary");
-    twfRequire(states[0]->worker_states[1].owned_parents != NULL &&
-                   ! muxclientAdmissionClosedOnWorker(&states[0]->worker_states[1]),
-               "worker 0 changed worker 1 state");
-    muxclientTunnelOnWorkerStop(muxes[0], 0, wwLifecycleProcessShutdown());
-    testWorkerBindWID(1);
-    loops[1]->cur_hrtime = 2000000;
-    localidletableTestRunExpiry(states[0]->worker_states[1].keepalive_table);
-    twfRequire(traces[0].next_payload == 2 && traces[1].next_payload == 1,
-               "worker 1 lost its own schedule or probed another instance");
-    localidletableTestRunExpiry(states[1]->worker_states[1].keepalive_table);
-    twfRequireEqualU32(traces[1].next_payload, 2, "second instance lost its worker 1 schedule");
+    twfRequire(states[0]->worker_states[1].owned_parents != NULL, "worker 0 drained worker 1's inventory");
     for (wid_t wid = 0; wid < 2; ++wid)
     {
         testWorkerBindWID(wid);
+        if (wid == 1)
+            twfDrainWorkerDispatch(&workers[wid]);
         for (unsigned instance = 0; instance < 2; ++instance)
         {
             muxclientTunnelOnWorkerStop(muxes[instance], wid, wwLifecycleProcessShutdown());
@@ -897,8 +905,6 @@ static void caseWorkerDrainIsLocal(uint8_t flow_control)
                        "worker drain retained its parent or idle table");
             twfReleaseObservedLine(parents[instance][wid]);
         }
-        tunnelDispatchQuiesce(&workers[wid]);
-        tunnelDispatchDrain(&workers[wid]);
     }
     testWorkerBindWID(0);
     for (unsigned instance = 0; instance < 2; ++instance)
@@ -1061,8 +1067,9 @@ static void caseIdleParentWaitsForOutput(uint8_t mode, bool stop)
                    "pending idle parent stayed selectable");
     if (stop)
     {
-        muxclientTunnelOnWorkerStop(f.mux, 0, wwLifecycleProcessShutdown());
-        twfRequire(! lineIsAlive(parent) && f.trace.next_payload == 0, "Stop waited for Resume or emitted output");
+        muxTestStopWorker(f.mux, &f.env.worker);
+        twfRequire(! lineIsAlive(parent) && parent->aborting && ! f.trace.next_payload && ! f.trace.next_finish,
+                   "Stop waited for Resume or emitted output or Finish");
     }
     else
     {

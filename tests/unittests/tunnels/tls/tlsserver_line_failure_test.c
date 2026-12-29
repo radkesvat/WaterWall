@@ -12,6 +12,7 @@
  */
 #include "TlsServer/structure.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/worker_shutdown.h"
 #include "tunnel_flow_advanced.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
@@ -279,10 +280,9 @@ static void caseHandshakeCancellation(handshake_cancel_t cause)
     }
     else if (cause == kWorkerStop)
     {
-        wloopCloseNormalAdmission(fixture.env.loop);
-        tunnelDispatchQuiesce(getCurrentWorker());
-        wloopQuiesceNormalWork(fixture.env.loop);
-        tunnelDispatchDrain(getCurrentWorker());
+        wloopRequestQuiesce(fixture.env.loop);
+        twfBeginWorkerQuiesce(&fixture.env.worker);
+        twfDrainWorkerDispatch(&fixture.env.worker);
         /* This fixture's wire owns the idle normal line. */
         tunnelFailLine(fixture.prev, l);
     }

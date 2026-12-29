@@ -8,7 +8,7 @@
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
-#include "net/tunnel_dispatch.h"
+#include "fixtures/worker_shutdown.h"
 #include "udplistener_shutdown_fixture.h"
 
 enum
@@ -100,9 +100,10 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     lineRef(parent);
     twfRequire(parent_ls->children_count == 1, "the real Mux Init did not attach the UdpListener-owned child");
 
+    twfBeginWorkerQuiesce(&env.worker);
+    localidletableQuiesce(idle_table);
     muxclientTunnelOnWorkerQuiesce(mux, 0, wwLifecycleProcessShutdown());
-    tunnelDispatchQuiesce(&env.worker);
-    tunnelDispatchDrain(&env.worker);
+    twfDrainWorkerDispatch(&env.worker);
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
     twfRequire(socket.idle_tables[0] == NULL, "SocketManager retained the drained UdpListener inventory");
     twfRequire(! lineIsAlive(child), "UdpListener source drain left its owned child alive");
@@ -159,8 +160,9 @@ static void caseUdpSourceDrainWithoutMux(void)
     twfRequire(udplistenerShutdownFixtureAttach(udp, line, idle_table, &socket, kShutdownIdleHash) != NULL,
                "failed to publish the UdpListener control line");
     tunnelNextUpstreamInit(udp, line);
-    tunnelDispatchQuiesce(&env.worker);
-    tunnelDispatchDrain(&env.worker);
+    twfBeginWorkerQuiesce(&env.worker);
+    localidletableQuiesce(idle_table);
+    twfDrainWorkerDispatch(&env.worker);
 
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
     twfRequire(! lineIsAlive(line), "non-Mux UdpListener source drain left its line alive");

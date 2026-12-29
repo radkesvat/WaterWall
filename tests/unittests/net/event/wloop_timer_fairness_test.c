@@ -137,9 +137,9 @@ static void fixtureInit(fixture_t *fix, bool with_io)
 static void fixtureCleanup(fixture_t *fix)
 {
     workerMessagesCloseAdmission(fix->worker);
-    const bool woken = wloopCloseNormalAdmission(fix->loop);
+    const bool woken = wloopRequestQuiesce(fix->loop);
     require(wloopQuiesceRequested(fix->loop) && woken == (fix->loop->bufpool != NULL),
-            "loop admission closure did not match wake channel availability");
+            "stop request did not match wake channel availability");
     wloopBeginQuiesce(fix->loop);
     workerMessagesCleanupPending(fix->worker);
     wloopQuiesceNormalWork(fix->loop);

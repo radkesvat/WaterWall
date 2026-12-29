@@ -174,7 +174,8 @@ static void fixtureTeardown(muxserver_admission_fixture_t *fixture)
         fixture->parents[i] = NULL;
     }
 
-    muxserverTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
+    if (fixture->env.worker.dispatch.phase == kDispatchRunning)
+        muxTestStopWorker(fixture->mux, &fixture->env.worker);
     muxserver_tstate_t *ts = tunnelGetState(fixture->mux);
     twfRequireEqualU32((uint32_t) atomicLoadRelaxed(&ts->live_children_count),
                        0,

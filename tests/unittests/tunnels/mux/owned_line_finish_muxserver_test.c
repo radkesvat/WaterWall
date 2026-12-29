@@ -131,7 +131,8 @@ static void fixtureTeardown(muxserver_fixture_t *fixture)
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->live_children_count), 0, "fixture teardown retained an aggregate child slot");
     requireLiveChildResources(fixture, 0, "fixture teardown retained an idle child");
-    muxserverTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
+    if (fixture->env.worker.dispatch.phase == kDispatchRunning)
+        muxTestStopWorker(fixture->mux, &fixture->env.worker);
     muxReactiveWorkerCheck(&ts->worker_states[0].reactive);
     twfRequireNoLeakedBuffers();
     twfChainDestroy(fixture->chain);
@@ -340,7 +341,7 @@ static void caseOrderedDrain(bool parent_loss, drain_case_t mode, uint32_t first
     tunnelResumeInput(f.next, service, true);
     twfRequire(linePayloadParked(service, true) && ! f.trace.len, "late Resume released a hard gate");
     if (mode == kStop)
-        muxserverTunnelOnWorkerStop(f.mux, 0, wwLifecycleProcessShutdown());
+        muxTestStopWorker(f.mux, &f.env.worker);
     else if (mode == kLocalLoss)
         tunnelFailLine(f.next, service);
     else
@@ -477,13 +478,8 @@ static void caseWorkerStopBeforeDelivery(bool timer_refused)
         discard wloopRequestQuiesce(f.env.loop);
         wloopBeginQuiesce(f.env.loop);
     }
-    wloopEnterOperation();
     tunnelCloseFrom(f.prev, f.parent_l);
-    muxserverTunnelOnWorkerQuiesce(f.mux, 0, wwLifecycleProcessShutdown());
-    wloopLeaveOperation(f.env.loop);
-    tunnelDispatchQuiesce(&f.env.worker);
-    tunnelDispatchDrain(&f.env.worker);
-    muxserverTunnelOnWorkerStop(f.mux, 0, wwLifecycleProcessShutdown());
+    muxTestStopWorker(f.mux, &f.env.worker);
     twfRequire(! lineIsAlive(f.parent_l) && ! lineIsAlive(f.child_l) && ! lineIsAlive(sibling) &&
                    ! f.trace.next_payload && ! f.trace.prev_finish && ! workerState(&f)->bindings,
                "shutdown left pending services or delivered blocked input");

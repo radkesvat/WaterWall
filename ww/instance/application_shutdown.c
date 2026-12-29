@@ -111,10 +111,6 @@ application_shutdown_t *applicationShutdownCreate(void)
     assert(application_shutdown_gstate == NULL);
 
     application_shutdown_t *controller = memoryAllocateZero(sizeof(*controller));
-    if (controller == NULL)
-    {
-        return NULL;
-    }
     if (! mutexTryInit(&controller->mutex))
     {
         memoryFree(controller);

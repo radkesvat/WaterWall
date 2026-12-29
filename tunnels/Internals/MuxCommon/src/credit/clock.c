@@ -8,7 +8,7 @@ static void muxWake(void *userdata)
 
 void muxCreditDefer(mux_credit_parent_t *p)
 {
-    if (p->destroyed || p->config.worker->quiesced || wloopDeferPending(&p->config.output->turn))
+    if (p->destroyed || wloopDeferPending(&p->config.output->turn))
         return;
 
     // Both protocols publish the carrier turn where direct Ping checks it.
@@ -73,7 +73,7 @@ static void muxDeadlineExpired(wtimer_t *timer)
     worker->deadline = 0;
     weventSetUserData(timer, NULL);
 
-    for (unsigned n = 0; n < 64 && ! worker->quiesced; ++n)
+    for (unsigned n = 0; n < 64; ++n)
     {
         mux_credit_parent_t *p = worker->due_head;
         if (p == NULL || p->deadline > muxNow(p))
@@ -89,7 +89,7 @@ static void muxDeadlineExpired(wtimer_t *timer)
 bool muxCreditSchedule(mux_credit_parent_t *p, uint64_t deadline)
 {
     mux_credit_worker_t *worker = p->config.worker;
-    if (deadline != 0 && (worker->quiesced || p->destroyed))
+    if (deadline != 0 && p->destroyed)
         return false;
     if (p->deadline == deadline && (deadline == 0 || worker->timer != NULL))
         return true;
@@ -149,7 +149,6 @@ void muxCreditUnlink(mux_credit_parent_t *p)
 
 void muxCreditQuiesce(mux_credit_worker_t *worker)
 {
-    worker->quiesced = true;
     wtimerDeleteAndClear(&worker->timer);
     worker->deadline = 0;
     // Keep parent ownership intact for the independent client and server drains.

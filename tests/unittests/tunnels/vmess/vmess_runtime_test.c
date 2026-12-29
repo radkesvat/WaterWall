@@ -21,6 +21,7 @@
 #define TWF_CUSTOM_PROCESS_API_WRAPS
 #include "fixtures/protocols/est_backend_probe.h"
 #include "fixtures/protocols/proxy_deadline.h"
+#include "fixtures/worker_shutdown.h"
 #undef TWF_CUSTOM_PROCESS_API_WRAPS
 #include "loggers/network_logger.h"
 
@@ -223,18 +224,31 @@ static void setup(est_fixture_t *f, uint32_t timeout_ms)
     setupServer(f, timeout_ms, false);
 }
 
+static void quiesceServer(est_fixture_t *f)
+{
+    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
+    vmessserverAuthOnQuiesceRequest(f->node, context);
+    twfBeginWorkerQuiesce(&f->env.worker);
+    vmessserverAuthOnWorkerQuiesce(f->node, 0, context);
+}
+
+static void drainServer(est_fixture_t *f)
+{
+    twfDrainWorkerDispatch(&f->env.worker);
+    vmessserverAuthOnWorkerStop(f->node, 0, wwLifecycleStartupRollback());
+}
+
 static void closeFixture(est_fixture_t *f)
 {
     tunnel_t *head = f->prev->prev;
     if (lineIsAlive(f->line))
         tunnelCloseFrom(head ? head : f->prev, f->line);
-    vmessserver_tstate_t         *ts      = tunnelGetState(f->node);
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    vmessserverAuthOnQuiesceRequest(f->node, context);
-    workerMessagesCloseAdmission(&f->env.worker);
-    workerMessagesCleanupPending(&f->env.worker);
-    vmessserverAuthOnWorkerQuiesce(f->node, 0, context);
-    vmessserverAuthOnWorkerStop(f->node, 0, context);
+    if (f->env.worker.dispatch.phase != kDispatchDraining)
+    {
+        quiesceServer(f);
+        drainServer(f);
+    }
+    vmessserver_tstate_t *ts = tunnelGetState(f->node);
     vmessserverAuthDestroy(ts->auth);
     ts->auth = NULL;
     vmessReplayDestroy(ts->replay);
@@ -730,9 +744,8 @@ static void tcpServiceContextAndSettlement(void)
         lineRef(service);
         if (worker_stop)
         {
-            vmessserverAuthOnQuiesceRequest(f.node, wwLifecycleStartupRollback());
-            vmessserverAuthOnWorkerQuiesce(f.node, 0, wwLifecycleStartupRollback());
-            vmessserverAuthOnWorkerStop(f.node, 0, wwLifecycleStartupRollback());
+            quiesceServer(&f);
+            drainServer(&f);
         }
         else
             tunnelCloseFrom(f.next, service);
@@ -947,18 +960,12 @@ static void cancelWireResponse(void)
                    "wire lost the queued response after service retirement");
         if (stop)
         {
-            const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
             wloopRequestQuiesce(f.env.loop);
-            wloopBeginQuiesce(f.env.loop);
-            tunnelDispatchQuiesce(&f.env.worker);
-            vmessserverAuthOnQuiesceRequest(f.node, context);
-            vmessserverAuthOnWorkerQuiesce(f.node, 0, context);
-            wloopQuiesceNormalWork(f.env.loop);
-            vmessserverAuthOnWorkerStop(f.node, 0, context);
+            quiesceServer(&f);
             twfRequire(! tunnelNotifyPending(f.node, f.line, false, kNotifyGateOpen) && lineIsAlive(f.line) &&
                            bufferbudgetGetUsage(&wire->response_budget).bytes == 1,
                        "quiescence detached the response from its live wire");
-            tunnelDispatchDrain(&f.env.worker);
+            drainServer(&f);
         }
         else
         {
@@ -1003,6 +1010,34 @@ static void authenticationDeadlineAndCancellation(void)
 
     pump(&f, 10);
     twfRequire(f.init_count == 0 && f.down_finish_count == 0, "canceled auth reopened or reflected Finish");
+    closeFixture(&f);
+}
+
+static void authenticationShutdown(void)
+{
+    est_fixture_t f;
+    setup(&f, 1000);
+    /* The coordinator can close shared authentication admission while this
+     * worker can still deliver a normal Payload and orderly Finish. */
+    vmessserverAuthOnQuiesceRequest(f.node, wwLifecycleStartupRollback());
+    sendBytes(&f, vector_request, sizeof(vector_request));
+    twfRequire(! wloopIsQuiescing(f.env.loop) && ! lineIsAlive(f.line) && f.down_finish_count == 1 && ! f.init_count,
+               "shared authentication stop did not reject the pending wire during an admitted turn");
+    closeFixture(&f);
+
+    setup(&f, 1000);
+    vmessserver_tstate_t *ts = tunnelGetState(f.node);
+    sendBytes(&f, vector_request, sizeof(vector_request));
+    uint64_t pending, bytes, cache;
+    twfRequire(vmessserverAuthSnapshot(ts->auth, &pending, &bytes, &cache) && pending == 1 &&
+                   bytes == sizeof(vector_request) && ! cache && ! f.init_count,
+               "authentication did not queue the request before shutdown");
+    quiesceServer(&f);
+    twfRequire(! twfComponentTimers(f.env.loop), "authentication quiescence retained a timer");
+    drainServer(&f);
+    twfRequire(vmessserverAuthSnapshot(ts->auth, &pending, &bytes, &cache) && ! pending && ! bytes && ! cache &&
+                   ! lineIsAlive(f.line) && ! f.down_finish_count && ! f.init_count,
+               "worker drain ran the pending authentication job or retained its wire");
     closeFixture(&f);
 }
 
@@ -1262,12 +1297,12 @@ static void udpDomainRecreation(void)
     closeFixture(&f);
 }
 
-static void sealSend(est_fixture_t *f, vmess_body_ctx_t *sender, const void *bytes, size_t size)
+static tunnel_payload_result_t sealSend(est_fixture_t *f, vmess_body_ctx_t *sender, const void *bytes, size_t size)
 {
     uint8_t wire[1024];
     size_t  length;
     twfRequire(vmessBodySeal(sender, bytes, size, false, wire, sizeof(wire), &length) == kWCryptoOk, "runtime seal");
-    sendBytes(f, wire, length);
+    return tunnelSubmitPayload(f->prev, f->line, true, estBytes(f->line, wire, length), NULL, NULL);
 }
 
 static size_t decoded_batch_bytes;
@@ -1607,7 +1642,8 @@ static void deniedSecurityAndTermination(void)
     closeFixture(&f);
 }
 
-static void sendPacket(est_fixture_t *f, vmess_body_ctx_t *tx, unsigned destination, bool ipv6, bool empty)
+static tunnel_payload_result_t sendPacket(est_fixture_t *f, vmess_body_ctx_t *tx, unsigned destination, bool ipv6,
+                                          bool empty)
 {
     vmess_packet_addr_t address    = {.address_type = ipv6 ? 3 : 1, .port = (uint16_t) (4242 + destination)};
     address.address[ipv6 ? 15 : 3] = (uint8_t) (destination + 1);
@@ -1617,7 +1653,7 @@ static void sendPacket(est_fixture_t *f, vmess_body_ctx_t *tx, unsigned destinat
     size_t  prefix;
     twfRequire(vmessPacketAddrEncode(&address, data, sizeof(data), &prefix) == kWCryptoOk, "packet envelope");
     data[prefix] = (uint8_t) destination;
-    sealSend(f, tx, data, prefix + ! empty);
+    return sealSend(f, tx, data, prefix + ! empty);
 }
 
 static size_t burst_count, burst_seen[2];
@@ -2730,33 +2766,35 @@ static void packetaddrStoppedSourceSettlesFinalPayload(void)
     tunnelHoldPressure(f.next, observed_backends[0], true);
     twfRequire(ls->paused_backends && tunnelConsumerPaused(f.prev, f.line, true), "backend did not pause its carrier");
 
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
     wloopRequestQuiesce(f.env.loop);
     wloopBeginQuiesce(f.env.loop);
-    vmessserverAuthOnQuiesceRequest(f.node, context);
-    vmessserverAuthOnWorkerQuiesce(f.node, 0, context);
-    wloopQuiesceNormalWork(f.env.loop);
-    vmessserverAuthOnWorkerStop(f.node, 0, context);
+
+    /* The loop has closed but neither the dispatcher nor the VMess worker
+     * hook has quiesced. Refuse the handoff before entering the parser. */
+    const uint64_t before = atomicLoadU64Relaxed(&ts->stats.rx_application_bytes);
+    twfRequire(sendPacket(&f, &tx, 1, false, false) == kTunnelPayloadRefused && lineIsAlive(f.line) &&
+                   ls->udp_destination_count == 1 && f.init_count == 1 && f.up_len == 1 &&
+                   atomicLoadU64Relaxed(&ts->stats.rx_application_bytes) == before,
+               "loop closure admitted a final packet before worker quiescence");
+
+    quiesceServer(&f);
+    drainServer(&f);
     twfRequire(wloopIsQuiescing(f.env.loop) && source_resume_count == 0 && f.init_count == 1 && ! f.up_finish_count &&
                    lineIsAlive(f.line) && ls->udp_destination_count == 0 && ts->owned_backends[0] == NULL &&
                    twfComponentTimers(f.env.loop) == 0,
                "worker Stop restarted the paused source or retained its backend/deadline");
 
-    /* The loop has quiesced before the worker publishes Quiesced. A final
-     * same-line handoff must not queue a fresh backend Init for a later drain. */
-    const uint64_t before = atomicLoadU64Relaxed(&ts->stats.rx_application_bytes);
-    sendPacket(&f, &tx, 0, false, false);
-    twfRequire(lineIsAlive(f.line) && f.init_count == 1 && f.up_len == 1 && ls->udp_destination_count == 0 &&
-                   ts->owned_backends[0] == NULL && source_resume_count == 0 &&
-                   atomicLoadU64Relaxed(&ts->stats.rx_application_bytes) == before,
-               "final cleanup payload created or charged a packetaddr backend after quiescence");
+    twfRequire(sendPacket(&f, &tx, 0, false, false) == kTunnelPayloadRefused && lineIsAlive(f.line) &&
+                   f.init_count == 1 && f.up_len == 1 && ls->udp_destination_count == 0 && ! ts->owned_backends[0] &&
+                   ! source_resume_count && atomicLoadU64Relaxed(&ts->stats.rx_application_bytes) == before,
+               "worker Stop allowed a final packet to recreate a backend");
 
-    /* Check settlement before closeFixture can invoke a second worker Stop. */
+    /* The source owner's Stop can follow the VMess worker's Stop. */
     tunnelCloseFrom(f.prev, f.line);
     twfRequire(! lineIsAlive(f.line) && ts->owned_backends[0] == NULL && ! f.up_finish_count &&
                    f.down_finish_count == 0 && source_resume_count == 0 && twfComponentTimers(f.env.loop) == 0,
-               "mandatory carrier Finish depended on another Stop to settle the final backend");
-    twfRequireLineStateZeroed(f.line, f.node, "carrier Finish retained cleanup state");
+               "source drain retained a backend or sent Finish");
+    twfRequireLineStateZeroed(f.line, f.node, "source drain retained cleanup state");
 
     twfRequireEqualU32(twfLineRefCount(f.line), 1, "final backend retained its carrier reference");
     releaseObservedBackend(&f, 0);
@@ -2806,16 +2844,10 @@ static void packetaddrPendingInitAtWorkerDrain(void)
                    ! f.init_count && ! f.up_len && wloopDeferPending(&f.env.worker.dispatch.wake),
                "packetaddr Init did not queue across the yield");
     lineRef(pending);
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    vmessserverAuthOnQuiesceRequest(f.node, context);
-    wloopBeginQuiesce(f.env.loop);
-    tunnelDispatchQuiesce(&f.env.worker);
-    vmessserverAuthOnWorkerQuiesce(f.node, 0, context);
-    wloopQuiesceNormalWork(f.env.loop);
+    quiesceServer(&f);
     twfRequire(! wloopDeferPending(&f.env.worker.dispatch.wake) && lineIsAlive(pending),
                "quiescence ran or forgot the pending backend");
-    tunnelDispatchDrain(&f.env.worker);
-    vmessserverAuthOnWorkerStop(f.node, 0, context);
+    drainServer(&f);
     twfRequire(! f.init_count && ! f.up_len && ! f.up_finish_count && ! ts->owned_backends[0] &&
                    ! wire->udp_destination_count && lineIsAlive(f.line),
                "dispatcher drain reached an uninitialized service or lost its carrier");
@@ -2850,15 +2882,8 @@ static void packetaddrTerminalFlushDuringDrain(void)
     delayed_packet                        = &tx;
     nested_calls                          = 0;
     f.prev->fnFinishU                     = flushPacketDuringFinish;
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    vmessserverAuthOnQuiesceRequest(f.node, context);
-    wloopBeginQuiesce(f.env.loop);
-    tunnelDispatchQuiesce(&f.env.worker);
-    vmessserverAuthOnWorkerQuiesce(f.node, 0, context);
-    wloopQuiesceNormalWork(f.env.loop);
-    atomicStoreExplicit(&f.env.worker.lifecycle, kWorkerLifecycleDrainRequested, memory_order_release);
-    tunnelDispatchDrain(&f.env.worker);
-    vmessserverAuthOnWorkerStop(f.node, 0, context);
+    quiesceServer(&f);
+    drainServer(&f);
     tunnelCloseFrom(f.prev->prev, f.line);
     twfRequire(! lineIsAlive(f.line) && ! nested_calls && ! f.init_count && ! f.up_len && ! f.up_finish_count,
                "worker-drain relay reached an uninitialized service");
@@ -3392,6 +3417,7 @@ int main(void)
     TEST_RUN_CASE(cancelWireResponse);
     TEST_RUN_CASE(authenticationMessageRefusal);
     TEST_RUN_CASE(authenticationDeadlineAndCancellation);
+    TEST_RUN_CASE(authenticationShutdown);
     TEST_RUN_CASE(authenticationRefreshAfterMiss);
     TEST_RUN_CASE(authenticationRefreshWithTightCache);
     TEST_RUN_CASE(authenticationCacheRetry);

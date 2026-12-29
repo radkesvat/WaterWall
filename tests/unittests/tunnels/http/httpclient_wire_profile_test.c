@@ -105,7 +105,7 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb callback, uint32_t timeout_m
     if (request_stop_before_timer_add)
     {
         twfRequire(! wloopIsQuiescing(loop), "timer seam must run within the active owner phase");
-        wloopCloseNormalAdmission(loop);
+        wloopRequestQuiesce(loop);
     }
     return __real_wtimerAdd(loop, callback, timeout_ms, repeat);
 }
@@ -389,7 +389,7 @@ static void caseOwnedTransportInitAfterWorkerStop(bool split)
                    f.trace.prev_finish == 1 && ! f.line->aborting && ts->workers[0].owned_lines == NULL,
                "late Init published a transport after component Stop");
     f.carrier = f.line;
-    wloopCloseNormalAdmission(f.env.loop);
+    wloopRequestQuiesce(f.env.loop);
     tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(f.env.loop);
     tunnelDispatchDrain(getCurrentWorker());
@@ -1692,7 +1692,7 @@ static void caseHttp2ShutdownCancelsDrain(bool draining)
     setupBlockedUploadMode(&f, true);
     if (draining)
         finishApplication(&f);
-    wloopCloseNormalAdmission(f.env.loop);
+    wloopRequestQuiesce(f.env.loop);
     tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(f.env.loop);
     f.http->onWorkerQuiesce(f.http, 0, NULL);
@@ -1742,7 +1742,7 @@ static void caseHttp2StayAliveShutdown(void)
     setupDetachedHttp2(&f);
     peerStartResponse(&f, true);
     twfRequire(lineIsAlive(f.carrier), "clean response END_STREAM prematurely closed the session");
-    wloopCloseNormalAdmission(f.env.loop);
+    wloopRequestQuiesce(f.env.loop);
     tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(f.env.loop);
     f.http->onWorkerQuiesce(f.http, 0, NULL);

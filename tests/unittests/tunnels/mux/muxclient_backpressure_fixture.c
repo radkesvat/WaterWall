@@ -165,7 +165,7 @@ void mxbMuxClientDestroy(mxb_fixture_t *fixture)
         twfReleaseObservedLine(fixture->parent);
         fixture->parent = NULL;
     }
-    muxclientTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
+    muxTestStopWorker(fixture->mux, &fixture->env.worker);
     muxReactiveWorkerCheck(&ts->worker_states[0].reactive);
     twfChainDestroy(fixture->chain);
     fixture->chain = NULL;

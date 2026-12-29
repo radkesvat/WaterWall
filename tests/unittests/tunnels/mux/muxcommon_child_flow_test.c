@@ -165,19 +165,21 @@ static void testSourcePressure(void)
         next->fnFinishU             = acceptInit;
         tunnelNextUpstreamInit(prev, child);
         flow.peer_flow_paused = true;
-        muxChildFlowSync(sender, child, &flow, true, false, orientations[i]);
+        muxChildFlowSync(sender, child, &flow, true, orientations[i]);
         require(tunnelConsumerPaused(source, child, up) && ! tunnelConsumerPaused(other, child, ! up),
                 "child hold reached the wrong direction");
         flow.parent_write_paused = true;
         flow.peer_flow_paused    = false;
-        muxChildFlowSync(sender, child, &flow, true, false, orientations[i]);
+        muxChildFlowSync(sender, child, &flow, true, orientations[i]);
         require(tunnelConsumerPaused(source, child, up), "peer release bypassed a local hold");
+        flow.wire_paused         = true;
         flow.parent_write_paused = false;
-        muxChildFlowSync(sender, child, &flow, true, true, orientations[i]);
-        require(tunnelConsumerPaused(source, child, up), "quiescence resumed a producer");
-        muxChildFlowSync(sender, child, &flow, true, false, orientations[i]);
+        muxChildFlowSync(sender, child, &flow, true, orientations[i]);
+        require(tunnelConsumerPaused(source, child, up), "local release bypassed a wire hold");
+        flow.wire_paused = false;
+        muxChildFlowSync(sender, child, &flow, true, orientations[i]);
         require(! tunnelConsumerPaused(source, child, up), "producer stayed paused after all holds cleared");
-        muxChildFlowSync(sender, child, &flow, false, false, orientations[i]);
+        muxChildFlowSync(sender, child, &flow, false, orientations[i]);
         require(tunnelConsumerPaused(source, child, up) && ! lineRunnableEventCount(child),
                 "close failed to stop production without queued work");
         tunnelCloseFrom(prev, child);

@@ -196,9 +196,9 @@ void muxReactiveFinishTurn(mux_line_t *child)
     if (! muxParentActive(t, parent->l))
     {
         // EOF can seal the carrier before its last read reaches Mux.
-        // Leave Data to parent cleanup. Shutdown and an unsent empty
-        // Open/Close pair have no remaining delivery to wait for.
-        if (parent->parent_state->deferred->quiesced || ! inputHasItem(input))
+        // Leave Data to parent cleanup. An unsent empty Open/Close
+        // pair has no remaining delivery to wait for.
+        if (! inputHasItem(input))
             tunnelFailLine(t, line);
         return;
     }
@@ -208,8 +208,7 @@ void muxReactiveFinishTurn(mux_line_t *child)
 
 void muxReactiveFinishChild(mux_line_t *child)
 {
-    if (! child->parent || child->close_state != kMuxChildCloseOpen)
-        return;
+    assert(child->binding && child->parent && child->close_state == kMuxChildCloseOpen);
     const bool data = tunnelInputHasItem(child->t, child->l, muxToCarrierUpstream(child->parent));
     if (! data && child->open_frame_submitted)
         return; // Cleanup submits the established CID's Close.

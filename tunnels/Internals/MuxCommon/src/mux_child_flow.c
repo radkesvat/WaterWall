@@ -55,13 +55,11 @@ bool muxChildSourcePaused(const mux_child_flow_t *child, bool child_open)
     return child->peer_flow_paused || child->parent_write_paused || child->wire_paused || ! child_open;
 }
 
-void muxChildFlowSync(tunnel_t *t, line_t *child_l, mux_child_flow_t *flow, bool child_open, bool quiescing,
+void muxChildFlowSync(tunnel_t *t, line_t *child_l, mux_child_flow_t *flow, bool child_open,
                       mux_orientation_t orientation)
 {
     assert(t != NULL && child_l != NULL && flow != NULL && lineIsAlive(child_l));
     assert(orientation == kMuxChildrenTowardPrev || orientation == kMuxChildrenTowardNext);
-    if (quiescing)
-        return;
     const bool upstream = orientation == kMuxChildrenTowardPrev;
     if (muxChildSourcePaused(flow, child_open))
         tunnelHoldPressure(t, child_l, upstream);

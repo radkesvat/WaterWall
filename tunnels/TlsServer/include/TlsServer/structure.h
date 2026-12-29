@@ -124,7 +124,8 @@ int    tlsserverOnAlpnSelect(SSL *ssl, const unsigned char **out, unsigned char 
                              unsigned int inlen, void *arg);
 void   tlsserverPrintSSLState(const SSL *ssl);
 void   tlsserverPrintSSLError(void);
-bool   tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool independent);
+/* Flush the BIO only in this slot's Payload or Finish frame. Independent wakes drain queued records. */
+bool   tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 bool   tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool force, bool independent);
 bool   tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool independent);
 void   tlsserverCancelShapedOutputTimer(tlsserver_lstate_t *ls);

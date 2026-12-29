@@ -195,7 +195,7 @@ static void discardSessions(mux_credit_parent_t *p)
 
 void muxCreditDrainSessions(mux_credit_worker_t *worker)
 {
-    assert(worker->quiesced);
+    assert(! worker->timer && ! worker->due_head && ! worker->due_tail);
     for (mux_credit_parent_t *p = worker->parents; p; p = p->next)
     {
         assert(! p->running && ! p->client);
@@ -238,7 +238,7 @@ uint32_t muxCreditCount(const mux_credit_parent_t *p)
 bool muxCreditCanAttach(const mux_credit_parent_t *p)
 {
     const uint32_t slots = p->received ? p->tx.limits.slots : p->local.slots;
-    return ! p->grace_at && ! p->config.worker->quiesced && muxCreditCount(p) < slots;
+    return ! p->grace_at && muxCreditCount(p) < slots;
 }
 
 void muxCreditAttach(mux_credit_parent_t *p, mux_cid_t cid, line_t *child, mux_child_flow_t *flow,
@@ -326,7 +326,7 @@ static void failParent(mux_credit_parent_t *p, mux_cid_t cid, const char *reason
     if (p->finishing)
         p->input_failed = true;
     else
-        p->config.loss(p->t, p->parent, true);
+        p->config.loss(p->t, p->parent);
 }
 
 static bool carrierWritable(const mux_credit_parent_t *p)
@@ -879,7 +879,7 @@ static bool settleInput(mux_credit_parent_t *p, stream_input_t *stream);
 
 void muxCreditFinishInput(mux_credit_parent_t *p)
 {
-    if (p->config.worker->quiesced || p->parent->aborting)
+    if (p->parent->aborting)
         return;
     stream_input_t *stream = inputStream(tunnelInput(p->t, p->parent, ! p->client));
     if (! muxCreditReady(p))
@@ -948,7 +948,7 @@ static void syncSource(mux_credit_parent_t *p, mux_session_t *s)
         return;
     s->flow->wire_paused      = s->closing || writerHeld(p, s);
     s->flow->peer_flow_paused = s->peer_paused;
-    muxChildFlowSync(p->t, s->child, s->flow, ! s->closing, p->config.worker->quiesced, p->config.orientation);
+    muxChildFlowSync(p->t, s->child, s->flow, ! s->closing, p->config.orientation);
 }
 
 static bool stage(mux_credit_parent_t *p, mux_session_t *s, sbuf_t *buf)
@@ -1400,7 +1400,7 @@ static void muxWaitForOutput(mux_credit_parent_t *p)
 
 static input_result_t pump(mux_credit_parent_t *p, stream_input_t *stream)
 {
-    if (! p->started || p->finishing || p->config.worker->quiesced || ! tunnelDispatchAdmitCallback(p->parent, p->t))
+    if (! p->started || p->finishing || ! tunnelDispatchAdmitCallback(p->parent, p->t))
         return kInputReady;
     if (p->running || p->config.output->pumping)
     {
@@ -1418,7 +1418,7 @@ static input_result_t pump(mux_credit_parent_t *p, stream_input_t *stream)
     p->turn_bytes             = 0;
     p->config.output->pumping = true;
     unsigned n                = 0;
-    while (! p->destroyed && lineCanStartWork(parent, p->t) && ! p->config.worker->quiesced && ! p->input_failed)
+    while (! p->destroyed && lineCanStartWork(parent, p->t) && ! p->input_failed)
     {
         if (n == kPumpSteps || p->turn_bytes >= kPumpBytes)
         {
@@ -1439,7 +1439,7 @@ static input_result_t pump(mux_credit_parent_t *p, stream_input_t *stream)
             p->input_ready = false;
         if (p->input_failed || (stream && ! settleInput(p, stream)))
             failParent(p, 0, "carrier input limit");
-        else if (! p->config.worker->quiesced)
+        else
         {
             if (n == kPumpSteps || p->turn_bytes >= kPumpBytes)
                 muxCreditDefer(p);

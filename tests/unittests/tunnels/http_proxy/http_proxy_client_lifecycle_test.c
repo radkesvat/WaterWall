@@ -781,7 +781,7 @@ static void closedAdmission(void)
     openLine(connect_settings);
     sendText(false, "older");
     wloop_t *loop = getWorkerLoop(0);
-    require(wloopCloseNormalAdmission(loop), "could not request owner quiescence");
+    require(wloopRequestQuiesce(loop), "could not request owner quiescence");
     wloopBeginQuiesce(loop);
     /* A late Init cannot start the timer or the next transport. */
     line_t *held = line;

@@ -15,6 +15,8 @@ static inline void muxclientTestBind(tunnel_t *t)
     for (uint32_t wid = 0; wid < ts->workers_count; ++wid)
         muxReactiveWorkerInit(&ts->worker_states[wid].reactive);
     t->onRetryUpstream    = muxReactiveDrain;
+    t->onWorkerQuiesce    = muxclientTunnelOnWorkerQuiesce;
+    t->onWorkerStop       = muxclientTunnelOnWorkerStop;
     t->onProtocolProgress = muxProtocolProgress;
     t->onLineCleanup = muxclientCleanup;
     t->fnInitU    = &muxclientTunnelUpstreamInit;

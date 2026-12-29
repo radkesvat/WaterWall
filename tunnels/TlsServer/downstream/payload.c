@@ -36,7 +36,7 @@ input_result_t tlsserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t 
             tlsserverPrintSSLError();
             goto failed;
         }
-        if (UNLIKELY(! tlsserverFlushSslOutput(t, l, ls, false)))
+        if (UNLIKELY(! tlsserverFlushSslOutput(t, l, ls)))
             goto failed;
         sbufShiftRight(buf, (size_t) written);
     }

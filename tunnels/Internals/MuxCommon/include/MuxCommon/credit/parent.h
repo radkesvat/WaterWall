@@ -15,7 +15,6 @@ typedef struct mux_credit_worker_s
     mux_credit_parent_t *due_head, *due_tail;
     wtimer_t            *timer;
     uint64_t             deadline;
-    bool                 quiesced;
 } mux_credit_worker_t;
 
 typedef struct mux_credit_config_s
@@ -35,7 +34,7 @@ typedef struct mux_credit_config_s
      * path (including muxCreditDetach and notification to the child). */
     void (*open)(tunnel_t *, line_t *parent, mux_cid_t);
     void (*close)(tunnel_t *, line_t *child, bool failed);
-    void (*loss)(tunnel_t *, line_t *parent, bool notify);
+    void (*loss)(tunnel_t *, line_t *parent);
     void (*activity)(tunnel_t *, line_t *child);               // Optional server idle refresh.
     void (*pong)(tunnel_t *, line_t *parent, mux_cid_t token); // Optional client acknowledgement.
     void (*idle)(tunnel_t *, line_t *parent);                  // Optional retirement check after last session.

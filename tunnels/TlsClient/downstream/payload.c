@@ -44,11 +44,7 @@ input_result_t tlsclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t 
     tlsclient_tstate_t *ts = tunnelGetState(t);
     tlsclient_lstate_t *ls = lineGetState(l, t);
 
-    if (ls->upstream_finished)
-    {
-        inputDrop(incoming);
-        return kInputReady;
-    }
+    assert(! ls->upstream_finished);
 
     if (ls->takeover_phase == kTlsClientTakeoverDrain || ls->takeover_phase == kTlsClientTakeoverPassthrough)
     {

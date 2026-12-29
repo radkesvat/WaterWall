@@ -17,11 +17,6 @@ void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 
     const wid_t             wid    = lineGetWID(l);
     realityserver_worker_t *worker = &ts->workers[wid];
-    if (worker->quiescing)
-    {
-        tunnelCloseFrom(t, l);
-        return;
-    }
     realityserverLinestateInitialize(ls);
     ls->owner                 = t;
     ls->line                  = l;

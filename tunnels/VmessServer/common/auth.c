@@ -33,7 +33,6 @@ typedef struct vmessserver_auth_worker_s
     uint64_t                    timer_due_ms;
     size_t                      count;
     wid_t                       wid;
-    bool                        stopping;
     bool                        pump_queued; /* runtime mutex; cancellation may be foreign */
 } vmessserver_auth_worker_t;
 
@@ -164,7 +163,7 @@ static bool authDropObsoleteCurrent(vmessserver_auth_runtime_t *runtime, uint64_
 static bool authArmWorker(vmessserver_auth_worker_t *worker, uint64_t due_ms)
 {
     assert(currentThreadOwnsWorker(worker->wid));
-    if (worker->stopping || authStopping(worker->runtime))
+    if (authStopping(worker->runtime))
         return false;
     if (worker->timer != NULL && worker->timer_due_ms <= due_ms)
         return true;
@@ -276,8 +275,7 @@ static void authDiscardBuild(vmessserver_auth_runtime_t *runtime)
 static void authBuildRetryTimer(wtimer_t *timer)
 {
     vmessserver_auth_runtime_t *runtime = weventGetUserdata(timer);
-    if (runtime == NULL)
-        return;
+    assert(runtime && runtime->retry_timer == timer);
     runtime->retry_timer = NULL;
     authRequestBuild(runtime);
 }
@@ -555,8 +553,7 @@ static void authLookupMiss(vmessserver_auth_job_t *job)
 static void authWorkerTimer(wtimer_t *timer)
 {
     vmessserver_auth_worker_t *worker = weventGetUserdata(timer);
-    if (worker == NULL)
-        return;
+    assert(worker && worker->timer == timer);
     worker->timer = NULL;
     authRunWorker(worker);
 }
@@ -564,11 +561,12 @@ static void authWorkerTimer(wtimer_t *timer)
 static void authRunWorker(vmessserver_auth_worker_t *worker)
 {
     assert(currentThreadOwnsWorker(worker->wid));
-    if (worker->stopping || authStopping(worker->runtime))
-        return;
     mutexLock(&worker->runtime->mutex);
+    const bool     stopping    = worker->runtime->stopping;
     const uint64_t cache_event = worker->runtime->cache_event;
     mutexUnlock(&worker->runtime->mutex);
+    if (stopping)
+        return;
     const uint64_t start = getHRTimeUs();
     size_t         turns = max(worker->count, (size_t) (kVmessAuthWorkerTrials / kVmessAuthLineTrials)), trials = 0;
     while (worker->head != NULL && turns-- != 0 && trials < kVmessAuthWorkerTrials &&
@@ -848,10 +846,8 @@ void vmessserverAuthOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
 {
     discard context;
     assert(currentThreadOwnsWorker(wid));
-    vmessserver_tstate_t      *ts     = tunnelGetState(t);
-    vmessserver_auth_worker_t *worker = &ts->auth->workers[wid];
-    worker->stopping                  = true;
-    wtimerDeleteAndClear(&worker->timer);
+    vmessserver_tstate_t *ts = tunnelGetState(t);
+    wtimerDeleteAndClear(&ts->auth->workers[wid].timer);
     if (wid == 0)
         wtimerDeleteAndClear(&ts->auth->retry_timer);
 }
@@ -862,7 +858,7 @@ void vmessserverAuthOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_cont
     assert(currentThreadOwnsWorker(wid));
     vmessserver_tstate_t      *ts     = tunnelGetState(t);
     vmessserver_auth_worker_t *worker = &ts->auth->workers[wid];
-    while (ts->owned_backends != NULL && ts->owned_backends[wid] != NULL)
+    while (ts->owned_backends[wid] != NULL)
         tunnelFailLine(t, ts->owned_backends[wid]->line);
     while (worker->head != NULL)
         tunnelFailLine(t, worker->head->state->line);

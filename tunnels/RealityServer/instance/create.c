@@ -12,12 +12,11 @@ static void configureTunnelCallbacks(tunnel_t *t)
     t->fnFinishD  = &realityserverTunnelDownstreamFinish;
     t->fnPayloadD = &realityserverTunnelDownstreamPayload;
 
-    t->onWorkerQuiesce = &realityserverTunnelOnWorkerQuiesce;
-    t->onWorkerStop    = &realityserverTunnelOnWorkerStop;
-    t->onDescribe      = &realityserverTunnelDescribe;
-    t->onLineCleanup   = realityserverCleanup;
+    t->onWorkerStop       = &realityserverTunnelOnWorkerStop;
+    t->onDescribe         = &realityserverTunnelDescribe;
+    t->onLineCleanup      = realityserverCleanup;
     t->onProtocolProgress = realityserverProtocolProgress;
-    t->onDestroy = &realityserverTunnelDestroy;
+    t->onDestroy          = &realityserverTunnelDestroy;
 }
 
 static bool parseTls12GcmNoncePolicy(const cJSON *settings, uint8_t *policy)

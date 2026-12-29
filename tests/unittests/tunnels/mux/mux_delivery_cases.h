@@ -447,11 +447,10 @@ static void caseLargeDetachedTransfer(bool refuse, bool stopping)
                "large transfer changed the reservation, restored a default or lost a failed binding");
     if (stopping)
     {
-        pqStop(f.mux, 0, wwLifecycleProcessShutdown());
+        frameQuiesce(&f);
         twfRequire(worker->bindings == 1 && lineIsAlive(f.child_l),
-                   "node Stop released a binding still in use by another endpoint");
-        tunnelDispatchQuiesce(&f.env.worker);
-        tunnelDispatchDrain(&f.env.worker);
+                   "quiescence released a binding still in use by another endpoint");
+        frameDrain(&f);
     }
     else if (! refuse)
     {

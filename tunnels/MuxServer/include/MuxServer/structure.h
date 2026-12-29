@@ -28,11 +28,6 @@ typedef struct muxserver_worker_state_s
     local_idle_table_t           *child_idle_table;
 } muxserver_worker_state_t;
 
-static inline bool muxserverAdmissionClosedOnWorker(const muxserver_worker_state_t *worker)
-{
-    return worker->deferred_closes.quiesced;
-}
-
 typedef struct muxserver_tstate_s
 {
     mux_memory_budget_t memory_budget;
@@ -127,6 +122,6 @@ WW_MUST_USE bool             muxserverArmChildIdle(tunnel_t *t, muxserver_lstate
 void                         muxserverRefreshChildIdle(tunnel_t *t, muxserver_lstate_t *child_ls);
 
 void                           muxserverSetDetachedPaused(tunnel_t *t, muxserver_lstate_t *child, bool paused);
-void muxserverHandleParentLoss(tunnel_t *t, line_t *parent_l, bool notify_parent_prev);
+void                           muxserverCloseParent(tunnel_t *t, line_t *parent_l);
 muxserver_detached_registry_t *muxserverGetDetachedRegistry(tunnel_t *t, line_t *child_l);
 muxserver_worker_state_t      *muxserverGetWorkerState(tunnel_t *t, line_t *line);

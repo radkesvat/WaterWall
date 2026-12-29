@@ -446,7 +446,7 @@ bool workerMessagesOpenAdmission(worker_t *worker)
     const bool ready = worker->loop != NULL && worker->message_queue != NULL &&
                        (worker->loop->message_owner == NULL || worker->loop->message_owner == worker) &&
                        ! wloopIsQuiescing(worker->loop) &&
-                       ! atomicLoadExplicit(&worker->resources_destroyed, memory_order_relaxed) &&
+                       ! atomicLoadExplicit(&worker->teardown_started, memory_order_relaxed) &&
                        atomicLoadExplicit(&worker->lifecycle, memory_order_relaxed) ==
                            (w_atomic_int_value_t) kWorkerLifecycleInitialized &&
                        ! atomicLoadExplicit(&worker->message_admission_open, memory_order_relaxed);

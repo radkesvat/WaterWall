@@ -137,7 +137,7 @@ static void shutdownTestGlobalState(void)
         require(workerExitJoin(getWorker(wid)), "failed to stop a line-task fixture worker");
     }
 
-    if (! atomicLoadExplicit(&getWorker(0)->resources_destroyed, memory_order_relaxed))
+    if (workerGetLifecycle(getWorker(0)) < kWorkerLifecycleExited)
     {
         teardownCurrentWorker(getWorker(0));
     }

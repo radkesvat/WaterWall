@@ -2528,6 +2528,7 @@ static void casePacketAndStop(twf_worker_env_t *env)
 int main(void)
 {
     caseManagedFlow();
+    caseLoopClosedBeforeDispatchQuiesce();
     caseEmptyGateDrain();
     caseUnchosenBackEdge(false);
     caseUnchosenBackEdge(true);

@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 195
+EXPECTED_TOTAL_ABORTS = 194
 
 
 # ---------------------------------------------------------------------------
@@ -358,8 +358,6 @@ MANIFEST = [
      "runtime list invariant: PipeTunnel pair registry head mismatch"),
     ("ww/net/pipe_tunnel.c", "pipePairDetach", 1, "LOGF",
      "runtime ownership invariant: PipeTunnel detach received an unrelated line"),
-    ("ww/net/pipe_tunnel.c", "pipeSend", 1, "LOGF",
-     "runtime dispatch invariant: PipeTunnel message kind has no callback"),
     ("ww/net/pipe_tunnel.c", "pipetunnelDefaultOnStop", 1, "LOGF",
      "all workers must settle their PipeTunnel pairs before final Stop"),
     ("ww/net/pipe_tunnel.c", "pipetunnelDestroy", 1, "LOGF",
@@ -378,7 +376,7 @@ MANIFEST = [
      "a registered close deadline must remain indexed until removed or expired"),
     ("ww/net/tunnel_dispatch.c", "tunnelFailLine", 1, "LOGF",
      "Abort requires a participant in a managed normal line"),
-    ("ww/net/tunnel_dispatch.c", "drive", 1, "LOGF",
+    ("ww/net/tunnel_dispatch.c", "driveNormal", 1, "LOGF",
      "queued work on a live loop must have a continuation"),
     ("ww/net/tunnel_flow.c", "flowWorker", 1, "LOGF",
      "managed input and producer state require a registered normal line"),

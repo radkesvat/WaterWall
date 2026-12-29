@@ -179,7 +179,7 @@ static void testCancel(void)
             wtimerTestMakePendingOneShot(owner->window.timer);
         if (mode == 2)
         {
-            wloopCloseNormalAdmission(env.loop);
+            wloopRequestQuiesce(env.loop);
             wloopQuiesceNormalWork(env.loop);
             twfRequire(owner->window.timer->quiesced, "quiescence did not retain the owner timer handle");
         }

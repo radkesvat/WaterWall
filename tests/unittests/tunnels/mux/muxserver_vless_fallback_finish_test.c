@@ -141,7 +141,7 @@ static void fixtureTeardown(muxserver_vless_fixture_t *fixture)
 {
     if (lineCanStartWork(fixture->parent, fixture->prev))
         tunnelCloseFrom(fixture->prev, fixture->parent);
-    muxserverTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
+    muxTestStopWorker(fixture->mux, &fixture->env.worker);
     twfRequire(fixture->fallback.finish_calls == 1 && fixture->fallback.payload_calls == 1,
                "a late replay task duplicated a completed fallback");
     requireVlessStateZero(&fixture->fallback, fixture->child);

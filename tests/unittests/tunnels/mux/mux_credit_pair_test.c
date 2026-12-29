@@ -17,6 +17,7 @@
 #include "fixtures/managed_lines.h"
 #include "fixtures/payload_gate.h"
 #include "fixtures/protocols/splice_source.h"
+#include "fixtures/worker_shutdown.h"
 
 enum
 {
@@ -362,8 +363,10 @@ static void checkStream(stream_t *s)
 static void teardown(void)
 {
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+    twfBeginWorkerQuiesce(&pair->env.worker);
     pair->client->onWorkerQuiesce(pair->client, 0, context);
     pair->server->onWorkerQuiesce(pair->server, 0, context);
+    twfDrainWorkerDispatch(&pair->env.worker);
     pair->client->onWorkerStop(pair->client, 0, context);
     pair->server->onWorkerStop(pair->server, 0, context);
     pair->server->onStop(pair->server, context);

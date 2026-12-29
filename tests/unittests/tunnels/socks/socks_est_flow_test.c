@@ -1142,7 +1142,7 @@ static void testFinalFeedback(bool udp, unsigned count, feedback_action_t action
     {
         socksLstate *ls = lineGetState(application, node);
         twfRequire(wloopDeferPending(&ls->wake) && up_len == 0, "UDP backlog escaped before its wake");
-        discard wloopCloseNormalAdmission(env.loop);
+        discard wloopRequestQuiesce(env.loop);
         wloopBeginQuiesce(env.loop);
         wloopQuiesceNormalWork(env.loop);
         twfRequire(! wloopDeferPending(&ls->wake), "pending application wake survived quiescence");

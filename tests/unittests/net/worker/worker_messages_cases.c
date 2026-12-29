@@ -1345,7 +1345,7 @@ void testAdmissionOpenIsOneWayAndChecked(void)
     incomplete.wid = 0;
     mutexInit(&incomplete.control_mutex);
     atomic_init(&incomplete.lifecycle, (w_atomic_int_value_t) kWorkerLifecycleInitialized);
-    atomic_init(&incomplete.resources_destroyed, false);
+    atomic_init(&incomplete.teardown_started, false);
     atomic_init(&incomplete.message_admission_open, false);
 
     require(! workerMessagesOpenAdmission(&incomplete), "message admission opened before loop/queue readiness");

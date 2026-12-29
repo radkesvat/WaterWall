@@ -546,18 +546,18 @@ static void caseDetachedConfiguration(void)
     GSTATE.ram_profile = previous_ram_profile;
 }
 
-static void caseQuiescenceDropsPayload(bool parent_input, bool paused)
+static void caseQuiescenceRefusesPayload(bool parent_input, bool paused)
 {
-    twfSetCase("MuxClient discards final neighbour payload after worker quiescence");
+    twfSetCase("Dispatch refuses MuxClient payload after worker quiescence");
     muxclient_fixture_t fixture;
     fixtureSetup(&fixture, 128);
     muxclient_lstate_t *child_ls  = lineGetState(fixture.child_l, fixture.mux);
     muxclient_lstate_t *parent_ls = lineGetState(fixture.parent_l, fixture.mux);
     if (paused)
         tunnelHoldPressure(fixture.prev, fixture.child_l, false);
-    muxclientTunnelOnWorkerQuiesce(fixture.mux, 0, wwLifecycleProcessShutdown());
+    frameQuiesce(&fixture);
 
-    // A neighbour can synchronously flush final bytes before propagating Finish.
+    // Late submissions transfer ownership without reaching Mux.
     if (parent_input)
     {
         sendParsedTinyClientData(&fixture, 1);
@@ -566,17 +566,21 @@ static void caseQuiescenceDropsPayload(bool parent_input, bool paused)
             fixture.next, fixture.parent_l, makeControlFrame(&fixture, kMuxFlagFlowPause, kTestChildCid));
         tunnelPrevDownstreamPayload(
             fixture.next, fixture.parent_l, makeControlFrame(&fixture, kMuxFlagFlowResume, kTestChildCid));
-        tunnelPrevDownstreamPayload(
-            fixture.next, fixture.parent_l, makeControlFrame(&fixture, kMuxFlagClose, kTestChildCid));
+        sbuf_t *close = makeControlFrame(&fixture, kMuxFlagClose, kTestChildCid);
+        twfRequire(tunnelSubmitPayload(fixture.next, fixture.parent_l, false, close, NULL, NULL) ==
+                       kTunnelPayloadRefused,
+                   "late Close passed dispatch after quiescence");
     }
     else
     {
-        tunnelNextUpstreamPayload(fixture.prev, fixture.child_l, makePatternPayload(&fixture, 1));
+        sbuf_t *buf = makePatternPayload(&fixture, 1);
+        twfRequire(tunnelSubmitPayload(fixture.prev, fixture.child_l, true, buf, NULL, NULL) == kTunnelPayloadRefused,
+                   "late child data passed dispatch after quiescence");
     }
 
     twfRequireEqualU32(fixture.trace.len, 0, "quiesced payload emitted MUX callbacks");
     twfRequire(child_ls->l == fixture.child_l && child_ls->parent == parent_ls,
-               "quiesced payload changed child membership before Finish");
+               "quiesced payload changed child membership before cleanup");
     twfRequire(! child_ls->open_frame_submitted && ! child_ls->child_flow.peer_flow_paused &&
                    tunnelConsumerPaused(fixture.mux, fixture.child_l, false) == paused,
                "quiesced payload changed wire or flow-control state");
@@ -784,9 +788,9 @@ int main(void)
     caseUnpausedFrameKeepsReceiveAllocation();
     casePooledRetainedFrames(false);
     casePooledRetainedFrames(true);
-    caseQuiescenceDropsPayload(false, false);
-    caseQuiescenceDropsPayload(true, false);
-    caseQuiescenceDropsPayload(true, true);
+    caseQuiescenceRefusesPayload(false, false);
+    caseQuiescenceRefusesPayload(true, false);
+    caseQuiescenceRefusesPayload(true, true);
     caseUpstreamFraming(kMuxMaxDataFrameLength, 1, "a payload exactly at the per-frame limit stays one frame");
     caseUpstreamFraming(kMuxMaxDataFrameLength + 1U, 2, "a payload one byte over the limit becomes two frames");
     caseUpstreamFraming((3U * kMuxMaxDataFrameLength) - 5U, 3, "a payload spanning three frames is fragmented");

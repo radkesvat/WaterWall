@@ -121,6 +121,52 @@ static input_result_t pacedRead(tunnel_t *t, line_t *line, input_t *input)
     return kInputReady;
 }
 
+static input_result_t closeOnRead(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard pacedRead(t, line, input);
+    tunnelCloseFrom(t, line);
+    return kInputReady;
+}
+
+static input_result_t abortOnRead(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard pacedRead(t, line, input);
+    tunnelFailLine(t, line);
+    return kInputReady;
+}
+
+static void deliverClosingRead(void *userdata)
+{
+    tcp_progress_fixture_t *f   = userdata;
+    sbuf_t                 *buf = bufferpoolGetSmallBuffer(f->env.pool);
+    sbufAppendBytesInPlace(buf, "A", 1);
+    wioHandleRead(f->io, buf);
+    twfRequire(f->greeting_bytes == 1 && ! f->adapter_finishes && ! f->cleanups &&
+                   (f->line->aborting || tunnelOutputSealed(adapter, f->line, ! kWriteUpstream)) &&
+                   wioExists(f->env.loop, f->fd) && (wioGetEvents(f->io) & WW_READ),
+               "peer close retired the adapter or changed the socket inside the read callback");
+}
+
+static void runClosingRead(bool abort_line)
+{
+    twfSetCase(abort_line ? "peer aborts a TCP read under pressure" : "peer closes during a TCP read");
+    tcp_progress_fixture_t f;
+    progressSetup(&f, false);
+    if (kWriteUpstream)
+        neighbor->fnPayloadD = abort_line ? abortOnRead : closeOnRead;
+    else
+        neighbor->fnPayloadU = abort_line ? abortOnRead : closeOnRead;
+    wioSetCallBackRead(f.io, tcpAdapterOnRead);
+    twfRequire(tcpAdapterStartRead(lineGetState(f.line, adapter)), "could not arm closing read");
+    if (abort_line)
+        pauseAdapter(f.line); // The last read can arrive after pressure. Abort must suppress its retry.
+    wloopInvokeNormalCallback(f.env.loop, deliverClosingRead, &f);
+    twfRequire(! lineIsAlive(f.line) && f.cleanups == 1 && f.aborts == abort_line &&
+                   f.adapter_finishes == ! abort_line && progressSocketClosed(&f),
+               "read close did not settle once at callback exit");
+    progressTeardown(&f);
+}
+
 static void runOptimisticRead(bool eof)
 {
     twfSetCase(eof ? "EOF can precede a late TCP hold check" : "one late TCP read parks without replaying its bytes");

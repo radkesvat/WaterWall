@@ -5,7 +5,7 @@
  * CTest: waterwall.muxserver_admission_concurrency_unit
  */
 #include "MuxServer/structure.h"
-#include "tunnel_dispatch.h"
+#include "mux_fixture.h"
 
 #include "fixtures/managed_lines.h"
 #include "test_assert.h"
@@ -270,9 +270,7 @@ static WTHREAD_ROUTINE(admissionRaceMain)
         if (command == kAdmissionRaceCommandCleanupAndExit)
         {
             muxserver_tstate_t *ts = tunnelGetState(fixture->mux);
-            muxserverTunnelOnWorkerStop(fixture->mux, wid, wwLifecycleProcessShutdown());
-            tunnelDispatchQuiesce(&fixture->workers[wid]);
-            tunnelDispatchDrain(&fixture->workers[wid]);
+            muxTestStopWorker(fixture->mux, &fixture->workers[wid]);
             require(ts->worker_states[wid].detached_registry.count == 0,
                     "aggregate race retained a detached child during teardown");
             require(ts->worker_states[wid].child_idle_table == NULL,

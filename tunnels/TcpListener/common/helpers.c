@@ -21,7 +21,7 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
     tunnel_t               *t    = data->tunnel;
     tcplistener_tstate_t   *ts   = tunnelGetState(t);
 
-    assert(wid == data->wid);
+    assert(wid == data->wid && wloopCurrentThreadInNormalCallback(loop));
     if (UNLIKELY(atomicLoadRelaxed(&ts->stopping)))
     {
         LOGD("TcpListener: rejecting accepted FD:%x because tunnel is stopping", wioGetFD(io));
@@ -40,7 +40,7 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
     }
 
     local_idle_table_t *table = tryEnsureWorkerIdleTable(ts, loop, wid);
-    if (UNLIKELY(table == NULL || wloopIsQuiescing(loop)))
+    if (UNLIKELY(table == NULL))
         goto refuse_socket;
 
     line_t               *l  = lineCreateForTunnel(t, wid);
@@ -81,11 +81,12 @@ void tcplistenerOnInboundConnected(wevent_t *ev)
     wioSetCallBackRead(io, tcpAdapterOnRead);
     socketacceptresultDestroy(data);
 
-    // Init always precedes the first Payload, including on a fresh companion.
-    if (! lineCallWithRef(l, tunnelNextUpstreamInit, t) || ! lineCanStartWork(l, t) || ls->io != io)
-        return;
+    // A rejection can seal the edge now. Reverse Finish and Abort cleanup
+    // wait for the accept callback to return.
+    tunnelNextUpstreamInit(t, l);
     if (! tunnelCanSend(t, l, true))
         return;
+    assert(ls->io == io);
     const bool started = tcpAdapterStartRead(ls);
     discard    started; // Registration failure has already retired the socket.
     return;

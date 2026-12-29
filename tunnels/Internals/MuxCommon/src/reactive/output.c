@@ -258,21 +258,6 @@ void muxReactiveSend(mux_line_t *child, sbuf_t *buf, const mux_encoding_t *geome
         muxReactiveWakeWriter(parent);
 }
 
-bool muxSendControlFrame(tunnel_t *t, line_t *parent_l, mux_line_t *parent_ls, line_t *child_l, mux_cid_t cid,
-                         uint8_t flag)
-{
-    if (parent_ls->parent_finishing)
-        return false;
-    mux_line_t *child       = lineGetState(child_l, t);
-    sbuf_t     *control_buf = muxControlFrame(t, parent_l, cid, flag, false);
-    lineRef(child_l);
-    const bool parent_alive = muxSendParentOutput(t, parent_l, control_buf, child, flag);
-    const bool child_alive =
-        lineCanStartWork(child_l, t) && child->parent == parent_ls && child->close_state == kMuxChildCloseOpen;
-    lineUnref(child_l);
-    return parent_alive && child_alive;
-}
-
 bool muxReactiveSendClose(tunnel_t *t, line_t *parent_l, mux_cid_t cid, bool open_submitted)
 {
     sbuf_t *buf = muxControlFrame(t, parent_l, cid, kMuxFlagClose, ! open_submitted);

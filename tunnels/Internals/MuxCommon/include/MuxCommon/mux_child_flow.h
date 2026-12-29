@@ -36,5 +36,5 @@ typedef enum mux_orientation_e
 
 /* Apply this child's combined pressure to the source of its data.
  * Independent input gates and wire credit have separate owners. */
-void muxChildFlowSync(tunnel_t *t, line_t *child_l, mux_child_flow_t *flow, bool child_open, bool quiescing,
+void muxChildFlowSync(tunnel_t *t, line_t *child_l, mux_child_flow_t *flow, bool child_open,
                       mux_orientation_t orientation);

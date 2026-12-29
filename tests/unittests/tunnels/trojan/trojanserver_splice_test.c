@@ -1848,7 +1848,7 @@ static void testUdpParserTurns(void)
                    "shutdown fixture did not retain an input obligation");
         if (stop)
         {
-            wloopCloseNormalAdmission(f.env.loop);
+            wloopRequestQuiesce(f.env.loop);
             wloopQuiesceNormalWork(f.env.loop);
             tunnelDispatchQuiesce(&f.env.worker);
             tunnelFailLine(f.prev, f.line);
@@ -2118,7 +2118,7 @@ static void testShutdownAdmission(void)
         uint32_t n = request(wire, 0, mode == 1);
         if (mode == 2)
             wire[0] = '!'; // Unauthenticated input would normally select fallback.
-        wloopCloseNormalAdmission(f.env.loop);
+        wloopRequestQuiesce(f.env.loop);
         tunnelUpstreamPayload(f.t, f.line, bytes(wire, n, true, 320));
         if (mode == 1 && lineIsAlive(f.line))
             datagram(1001, "A", 1, true);
@@ -2133,7 +2133,7 @@ static void testShutdownAdmission(void)
     uint8_t  wire[320];
     uint32_t n = request(wire, 0, false);
     tunnelUpstreamPayload(f.t, f.line, bytes(wire, n, true, 320));
-    wloopCloseNormalAdmission(f.env.loop);
+    wloopRequestQuiesce(f.env.loop);
     tunnelUpstreamPayload(f.t, f.line, bytes("final", 5, true, 320));
     tunnelDownstreamPayload(f.t, f.line, bytes("reply", 5, true, 320));
     twfRequire(lineIsAlive(f.line) && f.up_len == 5 && f.down_len == 5 && f.inits == 1,
@@ -2144,7 +2144,7 @@ static void testShutdownAdmission(void)
     begin(false, false, 128);
     startUdp();
     datagram(1001, "A", 1, true);
-    wloopCloseNormalAdmission(f.env.loop);
+    wloopRequestQuiesce(f.env.loop);
     datagram(1001, "B", 1, true);
     twfRequire(lineIsAlive(f.line) && f.calls_up == 2 && f.inits == 1, "shutdown suppressed an existing UDP backend");
     datagram(1002, "C", 1, true);

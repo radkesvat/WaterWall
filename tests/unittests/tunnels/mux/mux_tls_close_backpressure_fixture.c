@@ -118,8 +118,7 @@ void mxbTeardownEnvironment(mxb_fixture_t *fixture)
     mxbRequire(fixture->chain == NULL, "composition retained a chain");
     memoryFree(fixture->decrypted);
     fixture->decrypted = NULL;
-    tunnelDispatchQuiesce(&env->worker);
-    tunnelDispatchDrain(&env->worker);
+    mxbRequire(env->worker.dispatch.phase == kDispatchDraining, "Mux teardown skipped worker drain");
     wloopDestroy(&env->loop);
     threadsafegenericpoolDestroy(env->wios_pool);
     bufferpoolDestroy(env->pool);

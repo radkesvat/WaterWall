@@ -477,8 +477,7 @@ static void caseCreditWorkerStopsBeforeParent(void)
     sbufWriteUI8(reply, 0xff);
     tunnelPrevDownstreamPayload(f.next, line, reply);
 
-    muxserverTunnelOnWorkerQuiesce(f.mux, 0, wwLifecycleProcessShutdown());
-    muxserverTunnelOnWorkerStop(f.mux, 0, wwLifecycleProcessShutdown());
+    muxTestStopWorker(f.mux, &f.env.worker);
     twfRequire(! lineIsAlive(line) && line->aborting && lineIsAlive(parent) && ! f.trace.next_finish &&
                    ! f.trace.prev_finish,
                "worker stop failed to settle only its owned line");
@@ -487,7 +486,7 @@ static void caseCreditWorkerStopsBeforeParent(void)
     twfRequire(state->children_count == 0 && muxCreditCount(state->parent_state->credit) == 0 &&
                    f.trace.capture_len == 0 && ts->worker_states[0].credit.timer == NULL,
                "server resumed traffic or retained a timer after worker stop");
-    tunnelCloseFrom(f.prev, parent);
-    twfRequire(ts->worker_states[0].credit.parents == NULL, "server retained a Credit Mux parent after final Finish");
+    tunnelFailLine(f.prev, parent);
+    twfRequire(ts->worker_states[0].credit.parents == NULL, "server retained a Credit Mux parent after owner drain");
     fixtureTeardown(&f);
 }

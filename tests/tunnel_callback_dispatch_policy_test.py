@@ -136,7 +136,7 @@ def check_examples():
         ("if (t.onRetryDownstream == NULL) return;", [(1, "onRetryDownstream")]),
         ("(*t).fnPacketPauseU(t, l);", [(1, "fnPacketPauseU")]),
         ("t->onRetryDownstream = peer->onRetryDownstream;", [(1, "onRetryDownstream")]),
-        ("s->flow->wire_paused = true; muxChildFlowSync(t, child, s->flow, open, stopped, d);", []),
+        ("s->flow->wire_paused = true; muxChildFlowSync(t, child, s->flow, open, d);", []),
         ("save(wakeProgress);", [(1, "wakeProgress")]),
         ("wakeProgress(flow);", [(1, "wakeProgress")]),
         ("save(&checkProgress);", [(1, "checkProgress")]),

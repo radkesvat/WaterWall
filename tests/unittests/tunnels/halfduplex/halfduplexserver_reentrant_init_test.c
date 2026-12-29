@@ -19,6 +19,7 @@
 #include "fixtures/controlled_clock.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/halfduplex_splice_fixture.h"
+#include "fixtures/worker_shutdown.h"
 #include "tunnel_dispatch.h"
 #include "wloop_internal.h"
 
@@ -335,8 +336,11 @@ static void fixtureTeardown(halfduplexserver_fixture_t *fixture)
     twfReleaseObservedLine(fixture->upload_line);
     twfReleaseObservedLine(fixture->download_line);
     twfReleaseObservedLine(fixture->main_line);
-    tunnelCloseFrom(fixture->replacement_line->creator, fixture->replacement_line);
-    twfReleaseObservedLine(fixture->replacement_line);
+    if (fixture->replacement_line)
+    {
+        tunnelCloseFrom(fixture->replacement_line->creator, fixture->replacement_line);
+        twfReleaseObservedLine(fixture->replacement_line);
+    }
 
     twfRequireNoLeakedBuffers();
     twfChainDestroy(fixture->chain);
@@ -349,6 +353,14 @@ static void fixtureTeardown(halfduplexserver_fixture_t *fixture)
         tunnelDestroy(fixture->peer_prev);
     }
     g_fixture = NULL;
+    twfWorkerEnvTeardown(&fixture->env);
+}
+
+static void drainDispatch(twf_worker_env_t *env, tunnel_t *server)
+{
+    twfBeginWorkerQuiesce(&env->worker);
+    halfduplexserverQuiesceDrains(server, 0, wwLifecycleProcessShutdown());
+    twfDrainWorkerDispatch(&env->worker);
 }
 
 static void runRejectedPairingCase(bool upload_first, transport_close_case_t close_case)
@@ -393,14 +405,18 @@ static void runRejectedPairingCase(bool upload_first, transport_close_case_t clo
     }
     if (close_case == kTransportCloseSuperseded)
         tunnelCloseFrom(fixture.upload_tunnel->prev, fixture.upload_line);
-    if (close_case == kTransportCloseCanceled)
-        halfduplexserverQuiesceDrains(fixture.halfduplex, 0, NULL);
-    else
+    const bool canceled = close_case == kTransportCloseCanceled;
+    if (! canceled)
         twfRequire(wloopProcessEvents(fixture.env.loop, 0) >= 0, "deferred close did not dispatch");
-    halfduplexserverStopDrains(fixture.halfduplex, 0, NULL);
-    twfRequire(fixture.buffer_shortcut_hidden, "the download owner did not run");
+    drainDispatch(&fixture.env, fixture.halfduplex);
+    halfduplexserverStopDrains(fixture.halfduplex, 0, wwLifecycleProcessShutdown());
+    const bool download_finished = direct_download || ! canceled;
+    const bool upload_finished   = close_case == kTransportCloseDelivered || fallback;
+    twfRequire(fixture.buffer_shortcut_hidden == download_finished, "wrong download Finish at worker stop");
     twfRequireEqualText(fixture.trace.seq,
-                        close_case == kTransportCloseSuperseded ? "eeIf" : "eeIff",
+                        ! download_finished ? "eeI"
+                        : upload_finished   ? "eeIff"
+                                            : "eeIf",
                         "upload Finish was lost or reflected");
     fixtureTeardown(&fixture);
 }
@@ -748,19 +764,15 @@ static void caseLastIntroDuringWorkerDrain(bool late_upload)
     line_t *last      = late_upload ? f.paired_upload : f.paired_download;
     uint8_t intro[kHLFDIntroSize];
     protocolBuildIntro(intro, late_upload ? kHLFDCmdDownload : kHLFDCmdUpload, drain_pair_id);
+    twfRequire(wloopRequestQuiesce(f.env.loop), "could not request stop before the first intro");
     protocolSendBytes(&f, first, intro, sizeof(intro));
     halfduplexserver_tstate_t *ts = tunnelGetState(f.halfduplex);
     twfRequire(hmap_cons_t_size(late_upload ? &ts->download_line_map : &ts->upload_line_map) == 1,
                "first half did not wait for the late intro");
     last_intro_line                         = last;
     protocolIngress(&f, last)->prev->fnFinishU = flushLastIntro;
-    wloopBeginQuiesce(f.env.loop);
-    tunnelDispatchQuiesce(&f.env.worker);
-    halfduplexserverQuiesceDrains(f.halfduplex, 0, NULL);
-    wloopQuiesceNormalWork(f.env.loop);
-    atomicStoreExplicit(&f.env.worker.lifecycle, kWorkerLifecycleDrainRequested, memory_order_release);
-    tunnelDispatchDrain(&f.env.worker);
-    halfduplexserverStopDrains(f.halfduplex, 0, NULL);
+    drainDispatch(&f.env, f.halfduplex);
+    halfduplexserverStopDrains(f.halfduplex, 0, wwLifecycleProcessShutdown());
     // A different owner's Stop must clean its line without re-entering
     // the middle protocol that would flush the last half of this pair.
     tunnelCloseFrom(f.paired_owner, last);
@@ -1647,12 +1659,8 @@ static void caseUploadDrainWaitsForOwnerTurn(unsigned mode)
     if (mode == 2)
     {
         twfRequire(wloopRequestQuiesce(f.env.loop), "could not request event-loop quiescence");
-        wloopBeginQuiesce(f.env.loop);
-        tunnelDispatchQuiesce(&f.env.worker);
-        halfduplexserverQuiesceDrains(f.halfduplex, 0, NULL);
-        wloopQuiesceNormalWork(f.env.loop);
-        tunnelDispatchDrain(&f.env.worker);
-        halfduplexserverStopDrains(f.halfduplex, 0, NULL);
+        drainDispatch(&f.env, f.halfduplex);
+        halfduplexserverStopDrains(f.halfduplex, 0, wwLifecycleProcessShutdown());
     }
     else
         protocolDispatchServiceAndTransport(&f);
@@ -1694,12 +1702,8 @@ static void caseTransportFinishDefersSibling(unsigned side, bool shutdown)
     if (shutdown)
     {
         twfRequire(wloopRequestQuiesce(f.env.loop), "could not request event-loop quiescence");
-        wloopBeginQuiesce(f.env.loop);
-        tunnelDispatchQuiesce(&f.env.worker);
-        halfduplexserverQuiesceDrains(f.halfduplex, 0, NULL);
-        wloopQuiesceNormalWork(f.env.loop);
-        tunnelDispatchDrain(&f.env.worker);
-        halfduplexserverStopDrains(f.halfduplex, 0, NULL);
+        drainDispatch(&f.env, f.halfduplex);
+        halfduplexserverStopDrains(f.halfduplex, 0, wwLifecycleProcessShutdown());
     }
     else
         protocolDispatchServiceAndTransport(&f);
@@ -1763,20 +1767,15 @@ static void caseUploadCloseReturnsBeforePairedDownloadFinish(transport_close_cas
     if (close_case == kTransportCloseCanceled)
     {
         twfRequire(wloopRequestQuiesce(f.env.loop), "could not request event-loop quiescence");
-        wloopBeginQuiesce(f.env.loop);
-        tunnelDispatchQuiesce(&f.env.worker);
-        workerMessagesCloseAdmission(&f.env.worker);
-        workerMessagesCleanupPending(&f.env.worker);
+        drainDispatch(&f.env, f.halfduplex);
         twfRequire(f.transport_finish_count == 1, "canceling the task called the download owner");
-        halfduplexserverQuiesceDrains(f.halfduplex, 0, NULL);
-        wloopQuiesceNormalWork(f.env.loop);
-        tunnelDispatchDrain(&f.env.worker);
-        halfduplexserverStopDrains(f.halfduplex, 0, NULL);
+        halfduplexserverStopDrains(f.halfduplex, 0, wwLifecycleProcessShutdown());
     }
     else if (close_case == kTransportCloseRefused)
     {
         twfRequire(twfComponentTimers(f.env.loop) == 0, "scheduler refusal armed a fallback timer");
-        halfduplexserverStopDrains(f.halfduplex, 0, NULL);
+        drainDispatch(&f.env, f.halfduplex);
+        halfduplexserverStopDrains(f.halfduplex, 0, wwLifecycleProcessShutdown());
     }
     else
     {

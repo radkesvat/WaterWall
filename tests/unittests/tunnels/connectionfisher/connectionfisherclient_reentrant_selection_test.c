@@ -351,7 +351,7 @@ static void turn(void)
 static void stopWorker(void)
 {
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    discard                       wloopCloseNormalAdmission(f.env.loop);
+    discard                       wloopRequestQuiesce(f.env.loop);
     wloopBeginQuiesce(f.env.loop);
     tunnelDispatchQuiesce(&f.env.worker);
     f.client->onWorkerQuiesce(f.client, 0, context);

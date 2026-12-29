@@ -72,7 +72,7 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
                 LOGD("TlsServer: worker %u decrypted %d TLS application bytes", (unsigned int) lineGetWID(l), n);
             }
 
-            if (! tlsserverFlushSslOutput(t, l, ls, false))
+            if (! tlsserverFlushSslOutput(t, l, ls))
             {
                 bufferpoolReuseBuffer(pool, data_buf);
                 return false;
@@ -85,7 +85,7 @@ static bool tlsserverReadDecryptedData(tunnel_t *t, line_t *l, tlsserver_lstate_
         const int ssl_error = SSL_get_error(ls->ssl, n);
         bufferpoolReuseBuffer(pool, data_buf);
 
-        if (! tlsserverFlushSslOutput(t, l, ls, false))
+        if (! tlsserverFlushSslOutput(t, l, ls))
         {
             return false;
         }

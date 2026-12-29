@@ -78,13 +78,13 @@ enum tlsserver_handshake_result_e tlsserverPerformHandshake(tunnel_t *t, line_t 
     if (failed && ! ls->tls_committed && ts->fallback_tunnel != NULL)
     {
         LOGW("TlsServer: OpenSSL rejected TLS-looking bytes before ServerHello; closing connection");
-        discard tlsserverFlushSslOutput(t, l, ls, false);
+        discard tlsserverFlushSslOutput(t, l, ls);
         return kTlsServerHandshakeFatal;
     }
 
     /* A reversed flight can exhaust the line queue. Abort bars opening
      * the service even while this handshake frame still owns its state. */
-    if (! tlsserverFlushSslOutput(t, l, ls, false) || ! lineCanStartWork(l, t))
+    if (! tlsserverFlushSslOutput(t, l, ls) || ! lineCanStartWork(l, t))
     {
         LOGW("TlsServer: TLS handshake failed while flushing handshake output");
         return kTlsServerHandshakeFatal;

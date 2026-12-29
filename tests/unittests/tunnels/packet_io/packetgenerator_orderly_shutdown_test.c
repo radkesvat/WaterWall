@@ -48,7 +48,7 @@ bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
     if (g_timer_reset_requests_stop)
     {
         g_timer_reset_requests_stop = false;
-        twfRequire(wloopCloseNormalAdmission(weventGetLoop(timer)), "failed to request stop before timer reset");
+        twfRequire(wloopRequestQuiesce(weventGetLoop(timer)), "failed to request stop before timer reset");
     }
     return __real_wtimerReset(timer, timeout_ms);
 }

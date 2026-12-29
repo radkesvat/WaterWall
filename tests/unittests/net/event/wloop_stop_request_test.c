@@ -75,7 +75,7 @@ void __wrap_wloopInvokeWriteCallback(wio_t *io)
     if (request_before_write_callback != NULL && io == request_before_write_callback)
     {
         request_before_write_callback = NULL;
-        require(wloopCloseNormalAdmission(io->loop), "failed to request shutdown after a completed send");
+        require(wloopRequestQuiesce(io->loop), "failed to request shutdown after a completed send");
     }
     __real_wloopInvokeWriteCallback(io);
 }
@@ -240,7 +240,7 @@ static WTHREAD_ROUTINE(operationStopRequesterMain) // NOLINT
 {
     request_race_t *race = userdata;
     require(waitForSemaphore(&race->operation_entered), "the owner did not reach the injected boundary");
-    race->request_result = wloopCloseNormalAdmission(race->loop);
+    race->request_result = wloopRequestQuiesce(race->loop);
     semaphorePost(&race->request_finished);
     return 0;
 }
@@ -491,7 +491,7 @@ static void testAdmittedRegistrationPublishesAfterRequest(env_t *env)
 
 static void requestStopThenWriteEvent(wevent_t *event)
 {
-    require(wloopCloseNormalAdmission(event->loop), "failed to close admission inside an admitted callback");
+    require(wloopRequestQuiesce(event->loop), "failed to request shutdown inside an admitted callback");
     crossLoopWriteEvent(event);
 }
 
@@ -630,7 +630,7 @@ static void acceptedCrossLoopWriteCallback(wio_t *io)
     probe->target_b_saw_b = wloopCurrentThreadInNormalCallback(probe->loop_b);
     probe->target_b_saw_a = wloopCurrentThreadInNormalCallback(probe->loop_a);
 
-    require(wloopCloseNormalAdmission(probe->loop_a), "failed to close loop A from loop B's callback");
+    require(wloopRequestQuiesce(probe->loop_a), "failed to request loop A shutdown from loop B's callback");
     probe->nested_a_write_result = wioWrite(probe->target_a, makeWriteBuffer(probe->pool, 1));
 }
 
@@ -746,7 +746,7 @@ static void controlAuthorityCallback(wevent_t *event)
     control_authority_probe_t *probe = weventGetUserdata(event);
     probe->saw_normal_authority      = wloopCurrentThreadInNormalCallback(probe->loop);
     probe->metadata_matches          = event->loop == probe->loop;
-    require(wloopCloseNormalAdmission(probe->loop), "failed to request shutdown from control cleanup");
+    require(wloopRequestQuiesce(probe->loop), "failed to request shutdown from control cleanup");
     probe->write_result = wioWrite(probe->target, makeWriteBuffer(probe->pool, 1));
     require(! wloopCurrentThreadInNormalCallback(probe->loop), "write leaked normal authority into control cleanup");
 }
@@ -1702,7 +1702,7 @@ static void customEventChunkClose(wevent_t *event)
     ++probe->runs;
     if (index == probe->stopper_position)
     {
-        require(wloopCloseNormalAdmission(probe->loop), "chunked custom-event stopper could not close admission");
+        require(wloopRequestQuiesce(probe->loop), "chunked custom-event stopper could not request shutdown");
     }
 }
 
@@ -1795,7 +1795,7 @@ static void testControlCleanupDrainsAfterNormalAdmissionCloses(env_t *env)
     loop_runner_t runner;
     runnerCreate(&runner, env);
 
-    require(wloopRequestQuiesce(runner.loop), "failed to close normal admission for control cleanup");
+    require(wloopRequestQuiesce(runner.loop), "failed to request shutdown for control cleanup");
 
     unsigned int runs = 0;
     wevent_t     event;
@@ -1986,7 +1986,7 @@ static void testImmediateConnectErrorSettles(env_t *env, bool refuse_close_post)
     require(refused_native_connect_fd == -1 && race.close_error == ECONNREFUSED && ! wioExists(loop, race.fd) &&
                 race.close_callbacks == 1 && event_queue_empty(&loop->control_events),
             "owner connect failure did not settle once inline");
-    require(wloopCloseNormalAdmission(loop), "failed to close the immediate connect error loop");
+    require(wloopRequestQuiesce(loop), "failed to request stop after immediate connect error");
     wloopQuiesceNormalWork(loop);
     require(! wioExists(loop, race.fd) && race.close_callbacks == 1 && wloopNIOS(loop) == initial_ios &&
                 wloopNTimers(loop) == 0 && fcntl(race.fd, F_GETFD) == -1 && errno == EBADF,
@@ -2016,7 +2016,7 @@ static WTHREAD_ROUTINE(firstQueueTransactionMain) // NOLINT
     }
     else
     {
-        race->request_result = wloopCloseNormalAdmission(race->loop);
+        race->request_result = wloopRequestQuiesce(race->loop);
     }
     wake_writer_race = NULL;
     return 0;
@@ -2028,7 +2028,7 @@ static WTHREAD_ROUTINE(secondQueueTransactionMain) // NOLINT
     semaphorePost(&race->contender_entered);
     if (race->post_wins)
     {
-        race->request_result = wloopCloseNormalAdmission(race->loop);
+        race->request_result = wloopRequestQuiesce(race->loop);
     }
     else
     {

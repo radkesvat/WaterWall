@@ -7,8 +7,6 @@ add_library(PreConnectServer STATIC
                     common/line_state.c
                     upstream/init.c
                     upstream/payload.c
-                    downstream/est.c
-                    downstream/payload.c
 )
 
 target_include_directories(PreConnectServer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

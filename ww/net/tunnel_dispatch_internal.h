@@ -158,6 +158,13 @@ static inline bool inputHeld(const tunnel_input_t *input)
     return input->gates != 0;
 }
 
+/* Owner only. The loop can close admission before dispatcher quiescence.
+ * A pending stop request leaves the current turn admitted. */
+static inline bool dispatchAdmitsNormal(const worker_t *worker)
+{
+    return worker->dispatch.phase == kDispatchRunning && ! wloopIsQuiescing(worker->loop);
+}
+
 worker_t *dispatchWorker(const line_t *line);
 void      dispatchSchedule(worker_t *worker, line_t *line);
 void      dispatchAbort(line_t *line);

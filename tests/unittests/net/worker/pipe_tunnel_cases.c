@@ -1611,6 +1611,34 @@ static void pipeRunBlockedReceiver(bool upstream, bool large)
     pipeMessageCaseDrainAndDestroy(&fixture);
 }
 
+static void pipeAbortAfterReply(void *worker, void *arg1, void *arg2, void *arg3)
+{
+    discard                      worker;
+    discard                      arg3;
+    pipe_message_case_fixture_t *fixture = arg1;
+    tunnelPrevDownstreamPayload(fixture->child, fixture->owned, arg2);
+    tunnelFailLine(fixture->child, fixture->owned);
+}
+
+static void pipeRunQueuedAbort(bool close_first)
+{
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseSetup(&fixture);
+    pipe_payload_lifetime_t lifetime;
+    // Worker 0 has not polled. Its inbox now holds a reply followed by
+    // the Abort wake. The terminal publication must suppress the reply.
+    pipeOnWorker(1, pipeAbortAfterReply, &fixture, pipeTestPayload(&lifetime));
+    require(atomicLoadRelaxed(&g_pipe_owned_finish_count) == 1, "companion did not abort before receiver poll");
+    if (close_first)
+        tunnelCloseFrom(fixture.previous, fixture.borrowed);
+    pipeWaitForQueue(0);
+    require(! lineIsAlive(fixture.borrowed) && fixture.borrowed->aborting == ! close_first &&
+                ! atomicLoadRelaxed(&g_pipe_borrowed_payload_count) && atomicLoadRelaxed(&lifetime.releases) == 1 &&
+                atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == (unsigned) ! close_first,
+            "late Abort delivered a reply, duplicated cleanup or reopened a detached side");
+    pipeMessageCaseDrainAndDestroy(&fixture);
+}
+
 static void pipeRunBlockedBudgetRefusal(void)
 {
     pipe_message_case_fixture_t fixture;
@@ -2246,6 +2274,8 @@ void testPipePausedReceiverReplay(void)
 
 void testPipePayloadFinishLateAndRefused(void)
 {
+    pipeRunQueuedAbort(false);
+    pipeRunQueuedAbort(true);
     pipeRunQueuedSourceClose(true);
     pipeRunQueuedSourceClose(false);
     pipeRunCanceledFinish();

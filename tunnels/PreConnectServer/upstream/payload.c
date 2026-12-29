@@ -5,7 +5,8 @@ input_result_t preconnectserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, inp
     preconnectserver_lstate_t *ls = lineGetState(l, t);
 
     /* Even an empty delivery must honor the deadline before the next timer sweep. */
-    if (ls->idle_handle == NULL || getHRTimeUs() / 1000U >= ls->idle_handle->expire_at_ms)
+    assert(ls->idle_handle != NULL);
+    if (getHRTimeUs() / 1000U >= ls->idle_handle->expire_at_ms)
     {
         inputDrop(input);
         tunnelCloseFrom(t, l);

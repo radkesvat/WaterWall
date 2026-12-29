@@ -347,7 +347,7 @@ static void setupFixtureMode(test_fixture_t *fixture, enum udpconnector_balance_
 static void drainFixtureWorker(test_fixture_t *fixture)
 {
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    twfRequire(wloopCloseNormalAdmission(fixture->env.loop), "could not close UDP admission before drain");
+    twfRequire(wloopRequestQuiesce(fixture->env.loop), "could not request shutdown before drain");
     wloopBeginQuiesce(fixture->env.loop);
     tunnelDispatchQuiesce(&fixture->env.worker);
     fixture->connector->onWorkerQuiesce(fixture->connector, 0, context);
@@ -1030,7 +1030,7 @@ static void testQuiesce(bool owner_first)
     for (unsigned i = 0; i < ARRAY_SIZE(lines); ++i)
         lines[i] = createAndInitLineIpv4(&f, "127.0.0.1", 22000 + i);
     const ww_lifecycle_context_t *ctx = wwLifecycleProcessShutdown();
-    twfRequire(wloopCloseNormalAdmission(f.env.loop), "could not close UDP admission");
+    twfRequire(wloopRequestQuiesce(f.env.loop), "could not request shutdown");
     wloopBeginQuiesce(f.env.loop);
     tunnelDispatchQuiesce(&f.env.worker);
     f.connector->onWorkerQuiesce(f.connector, 0, ctx);
@@ -1143,7 +1143,7 @@ static void sendFinalPacketsAcrossStop(void *context)
 {
     test_fixture_t *f    = context;
     line_t         *line = fixtureWorker(f)->head->line;
-    twfRequire(wloopCloseNormalAdmission(f->env.loop), "failed to request stop");
+    twfRequire(wloopRequestQuiesce(f->env.loop), "failed to request stop");
     expectSend(f, line, 0, 0, "A");
     expectSend(f, line, 1, 3, "B");
 }

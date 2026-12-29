@@ -19,7 +19,7 @@ static void rejectFreshOpen(tunnel_t *t, line_t *parent_l, muxserver_lstate_t *p
                  (unsigned) kMuxServerRejectedOpenBurst,
                  (unsigned) kMuxServerRejectedOpenRefillPerSecond);
         }
-        muxserverHandleParentLoss(t, parent_l, true);
+        muxserverCloseParent(t, parent_l);
         return;
     }
 
@@ -59,13 +59,11 @@ void muxserverOpenChild(tunnel_t *t, line_t *parent_l, mux_cid_t cid)
         {
             LOGW("MuxServer: closing parent on duplicate Open cid %u", (unsigned int) cid);
         }
-        muxserverHandleParentLoss(t, parent_l, true);
+        muxserverCloseParent(t, parent_l);
         return;
     }
 
     const wid_t wid = lineGetWID(parent_l);
-    if (UNLIKELY(muxserverAdmissionClosedOnWorker(&ts->worker_states[wid])))
-        return;
 
     if (parent_ls->children_count >= ts->limits.max_children)
     {

@@ -775,6 +775,16 @@ static void testServerReentrantReadOrder(void)
     serverFixtureTeardown(&fixture);
 }
 
+/* A successful TLS read flushes pending output in the server's Payload frame. */
+static void serverFlushOnRead(server_delay_fixture_t *fixture)
+{
+    const uint32_t before = fixture->context.next_payload;
+    requireServer(SSL_write(fixture->client, "X", 1) == 1, "failed to encrypt client input");
+    tunnelNextUpstreamPayload(fixture->prev, fixture->line, serverDrainBio(fixture, SSL_get_wbio(fixture->client)));
+    requireServer(lineCanStartWork(fixture->line, fixture->tls) && fixture->context.next_payload == before + 1,
+                  "TLS read failed to flush output and deliver plaintext");
+}
+
 static void testServerDelayedOutputAtLimit(void)
 {
     server_delay_fixture_t fixture;
@@ -784,8 +794,8 @@ static void testServerDelayedOutputAtLimit(void)
     for (size_t i = 0; i < kTlsRecordShapingQueueHardLimit / record_size; ++i)
         serverQueueRecord(&fixture, record_size - kTlsRecordShapingRecordHeaderSize);
 
-    requireServer(tlsserverFlushSslOutput(fixture.tls, fixture.line, ls, true) &&
-                      tlsrecordshapingOutputQueueBytes(&ls->shaping_output) == kTlsRecordShapingQueueHardLimit &&
+    serverFlushOnRead(&fixture);
+    requireServer(tlsrecordshapingOutputQueueBytes(&ls->shaping_output) == kTlsRecordShapingQueueHardLimit &&
                       fixture.context.prev_payload == 0 && ls->shaping_output_timer != NULL &&
                       ls->shaping_producer_paused,
                   "the exact ciphertext limit must preserve the delayed FIFO");
@@ -831,9 +841,9 @@ static void testServerImmediateRetirementAndDirectOutput(void)
                       ! ls->shaping_output.initialized,
                   "server post-retirement output re-entered the shaping queue");
 
-    requireServer(SSL_key_update(ls->ssl, SSL_KEY_UPDATE_REQUESTED) == 1 && SSL_do_handshake(ls->ssl) == 1 &&
-                      tlsserverFlushSslOutput(fixture.tls, fixture.line, ls, true),
+    requireServer(SSL_key_update(ls->ssl, SSL_KEY_UPDATE_REQUESTED) == 1 && SSL_do_handshake(ls->ssl) == 1,
                   "server post-retirement KeyUpdate output failed");
+    serverFlushOnRead(&fixture);
     requireServer(fixture.context.prev_payload == 3 && ls->shaping_state.application_records_seen == 1 &&
                       ! ls->shaping_output.initialized,
                   "server post-retirement KeyUpdate re-entered the shaping queue");

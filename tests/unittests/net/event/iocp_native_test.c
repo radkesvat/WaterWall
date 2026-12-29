@@ -373,7 +373,7 @@ static void requestStopAfterDirectSend(wio_t *io)
 {
     direct_write_state_t *state = weventGetUserdata(io);
     state->hook_calls++;
-    require(wloopCloseNormalAdmission(io->loop), "failed to close admission after a direct send");
+    require(wloopRequestQuiesce(io->loop), "failed to request shutdown after a direct send");
 }
 
 static void requestStopAfterSendPublication(wio_t *io)
@@ -382,7 +382,7 @@ static void requestStopAfterSendPublication(wio_t *io)
     state->hook_calls++;
     if (io->iocp_send_active != NULL && ! wloopQuiesceRequested(io->loop))
     {
-        require(wloopCloseNormalAdmission(io->loop), "failed to close admission after send publication");
+        require(wloopRequestQuiesce(io->loop), "failed to request shutdown after send publication");
     }
 }
 
@@ -2742,7 +2742,7 @@ static unsigned __stdcall requestStopDuringPartialSend(void *arg)
     {
         return 2;
     }
-    return wloopCloseNormalAdmission(state->loop) ? 0 : 1;
+    return wloopRequestQuiesce(state->loop) ? 0 : 1;
 }
 
 static int sendPrefixThenWaitForRequest(wio_t *io, const char *data, int length)

@@ -278,7 +278,7 @@ static void nextInit(tunnel_t *t, line_t *l)
         f.env.loop->cur_hrtime = first_payload_cached_us;
         break;
     case kInitRequestQuiesce:
-        wloopCloseNormalAdmission(f.env.loop);
+        wloopRequestQuiesce(f.env.loop);
         break;
     case kInitEstWithPayload:
         f.boundary = 3;
@@ -357,7 +357,7 @@ static void resumed(tunnel_t *t, line_t *l)
 static void requestQuiesce(unsigned mode)
 {
     if (mode == 1)
-        wloopCloseNormalAdmission(f.env.loop);
+        wloopRequestQuiesce(f.env.loop);
     else
     {
         assert(mode == 2);
@@ -823,7 +823,7 @@ static void testPressure(void)
             f.action = kActionApplicationFinish;
         if (close == 3)
         {
-            wloopCloseNormalAdmission(f.env.loop);
+            wloopRequestQuiesce(f.env.loop);
             wloopQuiesceNormalWork(f.env.loop);
             twfRequire(! wloopDeferPending(&f.env.worker.dispatch.wake), "Stop left a runnable parser");
             finishFromApplication();
@@ -1797,7 +1797,7 @@ static void testTimers(void)
             }
             else if (mode == 2)
             {
-                wloopCloseNormalAdmission(f.env.loop);
+                wloopRequestQuiesce(f.env.loop);
                 wloopQuiesceNormalWork(f.env.loop);
                 twfRequire(ls->first_payload.timer->quiesced && f.requests == 0,
                            "quiescence emitted header or reclaimed owner's timer handle");

@@ -64,9 +64,7 @@ void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line)
     halfduplexserver_lstate_t *ls       = lineGetState(line, t);
     const wid_t                wid      = lineGetWID(line);
     wloop_t                   *loop     = getWorkerLoop(wid);
-    if (wloopIsQuiescing(loop))
-        return;
-    buffer_queue_t detached;
+    buffer_queue_t             detached;
     bufferqueueInitEmpty(&detached);
     if (! halfduplexserverTakeDetachedUpload(t, line, &detached))
     {

@@ -148,8 +148,9 @@ void muxReactiveWireProgress(mux_line_t *child)
     }
     else if (! departed && (parked || (! threshold && lineQueuedPayloadCount(child->l, upstream))))
         return;
-    discard muxSendControlFrame(
-        t, parent->l, parent, child->l, child->connection_id, pause ? kMuxFlagFlowPause : kMuxFlagFlowResume);
+    const uint8_t flag    = pause ? kMuxFlagFlowPause : kMuxFlagFlowResume;
+    sbuf_t       *control = muxControlFrame(t, parent->l, child->connection_id, flag, false);
+    discard       muxSendParentOutput(t, parent->l, control, child, flag);
 }
 
 void muxReactiveObserve(mux_line_t *child)
@@ -337,10 +338,11 @@ void muxReactiveDetachParent(mux_line_t *parent)
             ! updateBinding(binding, binding->charge, linePayloadParked(binding->line, binding->upstream)))
             binding->refused = true;
     }
+    const bool stopping = wloopIsQuiescing(getCurrentWorkerLoop());
     for (mux_receive_binding_t *binding = group->head, *next; binding; binding = next)
     {
         next = binding->next;
-        if (binding == truncated || binding->refused || state->deferred->quiesced)
+        if (binding == truncated || binding->refused || stopping)
             tunnelFailLine(parent->t, binding->line);
         else if (binding->notify)
             endChild(parent->t, binding->line, ! binding->upstream);

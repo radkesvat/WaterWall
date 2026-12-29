@@ -498,7 +498,7 @@ static void caseUnacceptedWireStop(http_version_mode_t mode)
     httpserver_tstate_t *ts = tunnelGetState(fixture.http);
     twfRequire(! fixture.service && ! fixture.trace.next_init && ! list_empty(&ts->split_workers[0].transports),
                "incomplete wire lost its inventory entry or exposed service");
-    wloopCloseNormalAdmission(fixture.env.loop);
+    wloopRequestQuiesce(fixture.env.loop);
     tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(fixture.env.loop);
     tunnelDispatchDrain(getCurrentWorker());
@@ -1530,7 +1530,7 @@ static void caseHttp2QuiescedDrainCleanup(void)
     fixtureFinishService(&fixture);
     twfRequire(fixture.line->close_item && twfComponentTimers(fixture.env.loop) == 0,
                "blocked response did not use the WW deadline");
-    wloopCloseNormalAdmission(fixture.env.loop);
+    wloopRequestQuiesce(fixture.env.loop);
     tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(fixture.env.loop);
     tunnelDispatchDrain(getCurrentWorker());

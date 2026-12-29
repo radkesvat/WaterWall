@@ -79,7 +79,7 @@ void shutdownTestGlobalState(void)
      * Release its event-loop resources explicitly so the c-ares channel is
      * cleaned before destroyGlobalState() tears down the global library.
      */
-    if (! atomicLoadExplicit(&getWorker(0)->resources_destroyed, memory_order_relaxed))
+    if (workerGetLifecycle(getWorker(0)) < kWorkerLifecycleExited)
     {
         teardownCurrentWorker(getWorker(0));
     }

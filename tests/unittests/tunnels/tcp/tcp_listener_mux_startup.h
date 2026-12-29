@@ -1,6 +1,7 @@
 #pragma once
 #include "MuxCommon/mux_line.h"
 #include "MuxCommon/reactive/encode.h"
+#include "fixtures/worker_shutdown.h"
 
 /* Real TcpListener children and a real reactive MuxClient. The final
  * transport records parent traffic and supplies the TCP pressure gate. */
@@ -74,7 +75,7 @@ static wio_t *acceptMuxChild(twf_worker_env_t *env, int *peer_fd, bool through_w
                    "Mux accept did not reach the listener");
     }
     else
-        tcplistenerOnInboundConnected(&event);
+        wloopInvokeNormalCallback(env->loop, acceptSocket, &event);
     twfRequire(weventGetUserdata(io) != NULL && ! wioIsClosed(io), "Mux accept lost the listener");
     return io;
 }
@@ -232,12 +233,19 @@ static void runAcceptedMuxPauseCase(mux_startup_t mode)
     observed_read_io = NULL;
     wioClose(first_io);
     wioClose(second_io);
-    neighbor->onWorkerStop(neighbor, 0, wwLifecycleProcessShutdown());
+    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+    tcplistenerTunnelOnQuiesceRequest(adapter, context);
+    twfBeginWorkerQuiesce(&env.worker);
+    tcplistenerTunnelOnWorkerQuiesce(adapter, 0, context);
+    neighbor->onWorkerQuiesce(neighbor, 0, context);
+    twfDrainWorkerDispatch(&env.worker);
+    tcplistenerTunnelOnWorkerStop(adapter, 0, context);
+    neighbor->onWorkerStop(neighbor, 0, context);
     twfReleaseObservedLine(first_line);
     twfReleaseObservedLine(second_line);
     twfReleaseObservedLine(pressured_parent);
     pressured_parent = NULL;
-    localidletableDestroy(tables[0]);
+    twfRequire(! tables[0], "worker Stop retained the listener idle table");
     close(peer[0]);
     close(peer[1]);
     twfChainDestroy(chain);

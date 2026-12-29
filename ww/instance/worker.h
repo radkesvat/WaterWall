@@ -18,6 +18,13 @@ enum
 
 typedef struct worker_message_queue_s worker_message_queue_t;
 
+typedef enum
+{
+    kDispatchRunning = 0,
+    kDispatchQuiesced, // Ordinary work revoked. Leave queued lines for drain.
+    kDispatchDraining  // Forced cleanup continues through worker Stop hooks.
+} dispatch_phase_t;
+
 /* Owner-local, initially empty. A queued turn can outlive its submitting
  * stack. The wakeup never owns its lines, payloads or cleanup obligations. */
 typedef struct tunnel_dispatch_s
@@ -31,7 +38,8 @@ typedef struct tunnel_dispatch_s
     struct local_idle_table_s      *closing;
     wloop_deferred_t                wake;
     unsigned                        progress_left;
-    bool                            driving, stopping, draining;
+    dispatch_phase_t                phase;
+    bool                            driving;
 } tunnel_dispatch_t;
 
 /**
@@ -87,7 +95,7 @@ typedef struct worker_s
     wcond_mutex_t          control_condition_mutex;
     wcondvar_t             control_condition;
     atomic_int             lifecycle;           // worker_lifecycle_e
-    atomic_bool            resources_destroyed; // guards one-shot own-resource teardown
+    atomic_bool            teardown_started;    // One-shot claim. Only the lifecycle acknowledges completion.
     ww_lifecycle_context_t lifecycle_context;
     bool                   lifecycle_context_set;
     /*
@@ -260,6 +268,7 @@ bool workerQuiesceRequested(const worker_t *worker);
 
 /**
  * @brief Publish a drain or teardown release to a parked worker.
+ * Requests for a phase already reached succeed without changing the lifecycle.
  */
 bool workerRequestDrain(worker_t *worker);
 bool workerRequestTeardown(worker_t *worker);
@@ -281,8 +290,8 @@ void workerDestroyUnstartedResources(worker_t *worker);
 /**
  * @brief Waits for a worker's spawned OS thread to exit.
  *
- * Does not advance the worker lifecycle. Use only after the worker has reached
- * kWorkerLifecycleExited.
+ * Call after the worker has reached kWorkerLifecycleExited. A successful
+ * join publishes kWorkerLifecycleJoined. An already joined worker is a no-op.
  *
  * @param worker Pointer to the worker structure.
  * @return true after a confirmed join, false while thread ownership remains.

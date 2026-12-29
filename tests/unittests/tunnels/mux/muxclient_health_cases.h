@@ -229,7 +229,7 @@ static void caseParentSoftReplacement(bool blocked_output)
 }
 
 static line_t *health_other_parent;
-static bool    health_quiesce;
+static bool    health_request_stop;
 static line_t *health_new_child;
 static void    healthFinishInEst(tunnel_t *prev, line_t *child)
 {
@@ -256,8 +256,8 @@ static void healthClosingParent(tunnel_t *next, line_t *parent)
         health_other_parent = NULL;
         tunnelCloseFrom(next, other);
     }
-    if (health_quiesce)
-        muxclientTunnelOnWorkerQuiesce(g_client_fixture->mux, 0, wwLifecycleProcessShutdown());
+    if (health_request_stop)
+        twfRequire(wloopRequestQuiesce(g_client_fixture->env.loop), "could not request shutdown during Finish");
 }
 
 static void caseIdleStalledParent(unsigned action)
@@ -279,7 +279,7 @@ static void caseIdleStalledParent(unsigned action)
     fixtureFinishChild(&f, child);
     health_other_parent =
         ts->fixed_parent_lines[0] == old_parent ? ts->fixed_parent_lines[1] : ts->fixed_parent_lines[0];
-    health_quiesce = action == 1;
+    health_request_stop = action == 1;
     f.next->fnFinishU = healthClosingParent;
     healthTime(&f, 11000);
     line_t *fresh = lineCreateForTunnel(f.prev, 0);
@@ -295,7 +295,7 @@ static void caseIdleStalledParent(unsigned action)
     lineUnref(old_parent);
     /* The fresh selection is already admitted before the stale carrier's
      * queued Finish can reach next. Its owner can still close from Est or
-     * a queued payload. Quiescence must bar subsequent admissions. */
+     * a queued payload. A stop request leaves this turn admitted. */
     twfRequire(f.trace.prev_est == before_est + 1, "fresh Est was lost or repeated");
     if (action >= 2)
     {
@@ -304,10 +304,21 @@ static void caseIdleStalledParent(unsigned action)
         twfRequireLineStateZeroed(fresh, f.mux, "closed child retained mux state");
     }
     if (action == 1)
-        twfRequire(! lineIsAlive(fixtureOpenChild(&f)), "quiescence admitted another child");
+    {
+        twfRequire(wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop),
+                   "a stop request closed admission inside Finish");
+        twfRequire(lineCanStartWork(fixtureOpenChild(&f), f.mux), "stop request interrupted the admitted turn");
+        line_t *late = lineCreateForTunnel(f.prev, 0);
+        addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(late), IP_PROTO_TCP);
+        fixtureTrackChild(&f, late);
+        muxTestQuiesceWorker(f.mux, &f.env.worker);
+        tunnelNextUpstreamInit(f.prev, late);
+        twfRequire(lineCanStartWork(late, f.prev) && ! lineTunnelIsAttached(late, f.mux),
+                   "late Init entered MuxClient after quiescence");
+    }
     if (action == 0)
         twfRequire(lineCanStartWork(fixtureOpenChild(&f), f.mux), "sibling close left replacement selection invalid");
-    health_quiesce = false;
+    health_request_stop = false;
     fixtureTeardown(&f);
 }
 
@@ -475,14 +486,14 @@ static input_result_t healthCloseSnapshot(tunnel_t *next, line_t *parent_l, inpu
         health_other_parent = NULL;
         tunnelCloseFrom(next, other);
     }
-    muxclientTunnelOnWorkerQuiesce(f->mux, 0, wwLifecycleProcessShutdown());
+    twfRequire(wloopRequestQuiesce(f->env.loop), "probe callback could not request shutdown");
     tunnelCloseFrom(next, parent_l);
     return kInputReady;
 }
 
 static void caseParentProbeSnapshotReentrancy(void)
 {
-    twfSetCase("probe callback may destroy itself, another snapshot parent, and quiesce");
+    twfSetCase("probe callback may destroy itself and another snapshot parent while requesting shutdown");
     muxclient_capacity_fixture_t f;
     fixtureSetup(&f, kConcurrencyModeFixedConnectionsCount, 2);
     muxclient_tstate_t *ts = tunnelGetState(f.mux);
@@ -499,9 +510,12 @@ static void caseParentProbeSnapshotReentrancy(void)
     healthTime(&f, 1001);
     healthTick(f.mux);
     twfRequire(ts->worker_states[0].owned_parents == NULL, "snapshot retained closed parents");
+    twfRequire(wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop),
+               "probe callback interrupted the admitted turn");
+    muxTestQuiesceWorker(f.mux, &f.env.worker);
     twfRequire(localidletableTestIsQuiesced(ts->worker_states[0].keepalive_table) &&
                    twfComponentTimers(f.env.loop) == 0,
-               "reentrant quiescence rearmed the retired keepalive timer");
+               "quiescence left a keepalive timer after the probe requested shutdown");
     f.next->fnPayloadU = twfNextPayload;
     fixtureTeardown(&f);
 }
@@ -743,7 +757,7 @@ static void caseKeepaliveTableAdmission(bool quiesce_before_est)
     muxclient_lstate_t *parent = ((muxclient_lstate_t *) lineGetState(child, f.mux))->parent;
     twfRequire(ts->worker_states[0].keepalive_table == NULL, "Init eagerly created a keepalive table");
     if (quiesce_before_est)
-        muxclientTunnelOnWorkerQuiesce(f.mux, 0, wwLifecycleProcessShutdown());
+        muxTestQuiesceWorker(f.mux, &f.env.worker);
     tunnelPrevDownstreamEst(f.next, parent->l);
     if (quiesce_before_est)
     {
@@ -796,8 +810,7 @@ static void caseKeepaliveLoopAdmission(mux_idle_timer_stop_t stop)
     twfRequireEqualU32(f.trace.next_payload, 1, "final Est dropped the initialized child's synchronous Payload");
     line_t *parent_l = parent->l;
     lineRef(parent_l);
-    wloopBeginQuiesce(f.env.loop);
-    muxclientTunnelOnWorkerStop(f.mux, 0, wwLifecycleProcessShutdown());
+    muxTestStopWorker(f.mux, &f.env.worker);
     twfRequire(worker->keepalive_table == NULL && worker->owned_parents == NULL && ! lineIsAlive(parent_l) &&
                    twfComponentTimers(f.env.loop) == 0,
                "worker Stop left an owned parent or keepalive timer");

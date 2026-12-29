@@ -2,13 +2,6 @@
 
 input_result_t muxserverTunnelDownstreamPayload(tunnel_t *t, line_t *child_l, input_t *input)
 {
-    muxserver_tstate_t *ts = tunnelGetState(t);
-    // Neighbours may flush final bytes before Finish while this worker is draining.
-    if (UNLIKELY(muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(child_l)])))
-    {
-        inputDrop(input);
-        return kInputReady;
-    }
     muxserver_lstate_t *child_ls = lineGetState(child_l, t);
 
     if (! child_ls->is_child)

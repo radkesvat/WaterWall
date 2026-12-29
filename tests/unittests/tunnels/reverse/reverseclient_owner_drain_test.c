@@ -179,7 +179,7 @@ static void nextInit(tunnel_t *next, line_t *line)
     }
     else if (fixture->behavior == kEndpointCloseDuringInit)
     {
-        discard wloopCloseNormalAdmission(getWorkerLoop(lineGetWID(line)));
+        discard wloopRequestQuiesce(getWorkerLoop(lineGetWID(line)));
         tunnelCloseFrom(fixture->next, line);
     }
 }
@@ -271,7 +271,7 @@ static void prevInit(tunnel_t *prev, line_t *line)
         tunnelDownstreamEst(prev, line);
     if (g_fixture->close_downstream_init)
     {
-        discard wloopCloseNormalAdmission(getWorkerLoop(lineGetWID(line)));
+        discard wloopRequestQuiesce(getWorkerLoop(lineGetWID(line)));
         tunnelCloseFrom(g_fixture->prev, line);
     }
     else if (g_fixture->nested_count != 0)
@@ -475,7 +475,7 @@ static void expirePair(reverseclient_fixture_t *fixture)
 static void quiesceFixture(reverseclient_fixture_t *fixture)
 {
     workerMessagesCloseAdmission(getWorker(0));
-    discard wloopCloseNormalAdmission(getWorkerLoop(0));
+    discard wloopRequestQuiesce(getWorkerLoop(0));
     wloopBeginQuiesce(getWorkerLoop(0));
     tunnelDispatchQuiesce(getWorker(0));
     reverseclientTunnelOnWorkerQuiesce(fixture->reverse, 0, shutdownContext());
@@ -1102,7 +1102,7 @@ static void payloadAfterHeldInit(line_t *line)
 static void closeAfterHeldInit(line_t *line)
 {
     payloadAfterHeldInit(line);
-    discard wloopCloseNormalAdmission(getWorkerLoop(lineGetWID(line)));
+    discard wloopRequestQuiesce(getWorkerLoop(lineGetWID(line)));
     tunnelCloseFrom(g_fixture->prev, line);
 }
 
@@ -1251,7 +1251,7 @@ static void testInvalidActivation(uint32_t size, bool truncated)
     fixtureSetup(&fixture, kEndpointEstablish);
     createFirstPair(&fixture);
     workerMessagesCloseAdmission(getWorker(0));
-    discard wloopCloseNormalAdmission(getWorkerLoop(0));
+    discard wloopRequestQuiesce(getWorkerLoop(0));
     uint8_t header[4];
     reverseActivationWriteSize(header, size);
     tunnelPrevDownstreamPayload(fixture.next, fixture.upstream_line, activationPart(header, truncated ? 3 : 4));
@@ -1540,7 +1540,7 @@ static void testFinishBeforeDrainDoesNotDuplicateClose(void)
     createFirstPair(&fixture);
 
     workerMessagesCloseAdmission(getWorker(0));
-    discard wloopCloseNormalAdmission(getWorkerLoop(0));
+    discard wloopRequestQuiesce(getWorkerLoop(0));
     tunnelCloseFrom(fixture.next, fixture.upstream_line);
     require(activeFixtureCount(&fixture) == 0, "adjacent Finish retained the pair");
     quiesceAndDrain(&fixture);
@@ -1807,6 +1807,7 @@ static void teardownGlobalState(void)
     require(workerRequestTeardown(worker0), "failed to request worker-0 teardown");
     require(workerRequestTeardown(worker1), "failed to request worker-1 teardown");
     workerPerformTeardown(worker0);
+    require(workerWaitForPhase(worker1, kWorkerLifecycleExited, 5000), "worker 1 failed to exit");
     require(workerJoin(worker1), "failed to join worker 1");
     destroyGlobalState();
 }

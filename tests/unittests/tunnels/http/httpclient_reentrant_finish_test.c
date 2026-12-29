@@ -717,7 +717,7 @@ static void caseSplitShutdownSettlesDeferredClose(bool accepted)
     splitFixtureSetup(&fixture);
     if (! accepted)
     {
-        wloopCloseNormalAdmission(fixture.env.loop);
+        wloopRequestQuiesce(fixture.env.loop);
         wloopBeginQuiesce(fixture.env.loop);
     }
 
@@ -729,7 +729,7 @@ static void caseSplitShutdownSettlesDeferredClose(bool accepted)
                    lineIsAlive(fixture.upload_line) == accepted && lineIsAlive(fixture.download_line) == accepted,
                "quiescence did not cancel late split close admission");
 
-    wloopCloseNormalAdmission(fixture.env.loop);
+    wloopRequestQuiesce(fixture.env.loop);
     tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(fixture.env.loop);
     tunnelDispatchDrain(getCurrentWorker());
@@ -745,7 +745,7 @@ static input_result_t closeAdmissionOnFirstSplitPayload(tunnel_t *next, line_t *
     twfRecordNextPayload(next, line, buf);
     if (twfTrace(next)->next_payload == 1)
     {
-        twfRequire(wloopCloseNormalAdmission(getCurrentWorkerLoop()), "failed to close admission during final output");
+        twfRequire(wloopRequestQuiesce(getCurrentWorkerLoop()), "failed to request shutdown during final output");
     }
     return kInputReady;
 }
@@ -791,7 +791,7 @@ static void caseSplitShutdownClosesActiveTrio(void)
     httpclient_split_fixture_t fixture;
     splitFixtureSetup(&fixture);
 
-    wloopCloseNormalAdmission(fixture.env.loop);
+    wloopRequestQuiesce(fixture.env.loop);
     tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(fixture.env.loop);
     tunnelDispatchDrain(getCurrentWorker());
@@ -1451,7 +1451,7 @@ static void caseStartupOrdering(bool split, unsigned finish_at, split_startup_pr
                        "direct close interrupted an admitted write or duplicated the final chunk");
     }
 
-    wloopCloseNormalAdmission(base->env.loop);
+    wloopRequestQuiesce(base->env.loop);
     tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(base->env.loop);
     tunnelDispatchDrain(getCurrentWorker());

@@ -2,10 +2,8 @@
 
 input_result_t muxserverTunnelUpstreamPayload(tunnel_t *t, line_t *parent_l, input_t *input)
 {
-    muxserver_tstate_t *ts     = tunnelGetState(t);
     muxserver_lstate_t *parent = lineGetState(parent_l, t);
-    if (UNLIKELY(muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) ||
-                 parent->parent_finishing))
+    if (UNLIKELY(parent->parent_finishing))
     {
         while (inputHasItem(input))
             inputDrop(input);

@@ -446,7 +446,7 @@ static void checkTerminalPiece(writer_mode_t mode, uint64_t deadline)
     }
     else if (mode == kStopTerminal)
     {
-        wloopCloseNormalAdmission(f.env.loop);
+        wloopRequestQuiesce(f.env.loop);
         tunnelDispatchQuiesce(getCurrentWorker());
         wloopQuiesceNormalWork(f.env.loop);
         tunnelDispatchDrain(getCurrentWorker());

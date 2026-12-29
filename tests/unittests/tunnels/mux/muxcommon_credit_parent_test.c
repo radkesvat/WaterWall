@@ -18,6 +18,7 @@
 #include "fixtures/managed_lines.h"
 #include "fixtures/payload_gate.h"
 #include "fixtures/protocols/splice_source.h"
+#include "fixtures/worker_shutdown.h"
 #include "net/tunnel_flow_advanced.h"
 #include "net/tunnel_progress.h"
 #include "wloop_internal.h"
@@ -256,9 +257,9 @@ static void cleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
         releaseChild(t, line);
 }
 
-static void loseParent(tunnel_t *t, line_t *parent, bool notify)
+static void loseParent(tunnel_t *t, line_t *parent)
 {
-    twfRequire(t == f.mux && parent == f.parent && notify && f.expect_loss, "unexpected parent loss");
+    twfRequire(t == f.mux && parent == f.parent && f.expect_loss, "unexpected parent loss");
     f.expect_loss = false;
     tunnelCloseFrom(t, parent);
 }
@@ -278,7 +279,7 @@ static void attachChild(tunnel_t *t, line_t *child)
     bufferqueueAttachBudget(&state->queue, &f.inbound);
     muxCreditAttach(f.credit, cid, child, &state->flow, &state->queue);
     muxCreditObserve(f.credit, cid);
-    muxChildFlowSync(t, child, &state->flow, true, false, kMuxChildrenTowardPrev);
+    muxChildFlowSync(t, child, &state->flow, true, kMuxChildrenTowardPrev);
 }
 
 static void protocolProgress(tunnel_t *t, line_t *line)
@@ -400,7 +401,9 @@ static void teardown(void)
         twfRequire(muxCreditCount(f.credit) == 0, "wire session survived both DONEs");
         tunnelCloseFrom(f.mux, f.parent);
     }
+    twfBeginWorkerQuiesce(&f.env.worker);
     muxCreditQuiesce(&f.worker);
+    twfDrainWorkerDispatch(&f.env.worker);
     twfRequire(! f.worker.parents && ! f.worker.due_head && ! f.worker.due_tail && ! f.worker.timer,
                "engine left a worker callback armed");
     splicestreamDestroy(f.capture);

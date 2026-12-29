@@ -139,7 +139,7 @@ static void consumePacket(tunnel_t *t, line_t *line, sbuf_t *buf)
         twfRequire(! sbufGetRecalculateChecksum(buf), "nested delivery resurrected consumed intent");
     }
     if (fixture->close_after_first && fixture->delivered == 1)
-        discard wloopCloseNormalAdmission(getCurrentWorkerLoop());
+        discard wloopRequestQuiesce(getCurrentWorkerLoop());
     if (fixture->bypass_after_first && fixture->delivered == 1)
         tunnelBypassLine(t, line);
     fixture->receiving = false;

@@ -1181,7 +1181,7 @@ static void caseSplitCloseDuringShutdown(bool server_stops_first, bool timer_ref
     line_t                             *main    = setupSplitClose(&fixture, &capture, kIncompleteUploadRequest);
     if (timer_refused || server_stops_first)
     {
-        twfRequire(wloopCloseNormalAdmission(fixture.env.loop), "could not request test-loop quiescence");
+        twfRequire(wloopRequestQuiesce(fixture.env.loop), "could not request test-loop quiescence");
         wloopBeginQuiesce(fixture.env.loop);
     }
     if (! server_stops_first)
@@ -1197,7 +1197,7 @@ static void caseSplitCloseDuringShutdown(bool server_stops_first, bool timer_ref
                    "unexpected split continuation admission result");
         if (! timer_refused)
         {
-            twfRequire(wloopCloseNormalAdmission(fixture.env.loop), "could not close test loop admission");
+            twfRequire(wloopRequestQuiesce(fixture.env.loop), "could not request shutdown");
             tunnelHoldPressure(fixture.next, main, true);
             tunnelReleaseUpstreamInput(fixture.next, main);
             twfRequireEqualText(fixture.prev_trace.seq, "", "retired main mapped control to a detached upload");

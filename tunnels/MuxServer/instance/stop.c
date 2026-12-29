@@ -36,8 +36,9 @@ void muxserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
 
 void muxserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
-    muxserverTunnelOnWorkerQuiesce(t, wid, context);
+    discard             context;
     muxserver_tstate_t *ts = tunnelGetState(t);
+    assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
 
     muxserver_worker_state_t      *worker_state = &ts->worker_states[wid];
     muxserver_detached_registry_t *registry     = &worker_state->detached_registry;

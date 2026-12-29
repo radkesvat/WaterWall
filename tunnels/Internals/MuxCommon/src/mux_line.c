@@ -5,9 +5,8 @@
 
 static void closeCreditChild(tunnel_t *t, line_t *line, bool failed);
 
-void muxInitLine(mux_line_t *ls, const mux_limits_t *limits, mux_memory_budget_t *budget,
-                 mux_deferred_closes_t *deferred, mux_reactive_worker_t *worker, bool credit, bool keepalive,
-                 uint64_t *generation)
+void muxInitLine(mux_line_t *ls, const mux_limits_t *limits, mux_memory_budget_t *budget, mux_reactive_worker_t *worker,
+                 bool credit, bool keepalive, uint64_t *generation)
 {
     bufferqueueInitEmpty(&ls->packed);
     if (ls->is_child)
@@ -19,7 +18,6 @@ void muxInitLine(mux_line_t *ls, const mux_limits_t *limits, mux_memory_budget_t
     mux_parent_state_t *state = memoryAllocateZero(sizeof(*state));
     ls->parent_state          = state;
     state->limits             = limits;
-    state->deferred           = deferred;
     state->keepalive          = keepalive;
     if (! credit)
     {
@@ -73,6 +71,18 @@ void muxInitCredit(mux_line_t *parent, mux_credit_worker_t *worker, mux_memory_b
         .idle             = role->idle,
     };
     state->credit = muxCreditCreate(parent->t, parent->l, &config);
+}
+
+/* Received Finish can still owe ordered input to existing children.
+ * WW invokes parent cleanup once that input has settled. */
+void muxFinishParentInput(mux_line_t *parent)
+{
+    assert(! parent->is_child);
+    parent->parent_finishing = true;
+    if (parent->parent_state->credit)
+        muxCreditFinishInput(parent->parent_state->credit);
+    else
+        muxReactiveFinishInput(parent);
 }
 
 void muxDestroyLine(mux_line_t *ls, mux_memory_budget_t *budget)
@@ -345,10 +355,10 @@ bool muxDetachCreditChild(mux_line_t *child, mux_memory_budget_t *budget)
     return true;
 }
 
-bool muxBeginCreditDrain(mux_line_t *child, bool stopping)
+bool muxBeginCreditDrain(mux_line_t *child)
 {
     assert(child->is_child && ! child->parent);
-    if (stopping || child->close_state == kMuxChildCloseLocalPending)
+    if (child->close_state == kMuxChildCloseLocalPending)
         tunnelFailLine(child->t, child->l);
     else if (tunnelStreamReaderGone(child->t, child->l, child->role->orientation == kMuxChildrenTowardNext))
         tunnelCloseFrom(child->t, child->l);

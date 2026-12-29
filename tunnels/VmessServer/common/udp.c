@@ -17,7 +17,7 @@ void vmessserverUpdateUdpSourcePause(tunnel_t *t, line_t *client_l)
     vmessserver_lstate_t *client = lineGetState(client_l, t);
     if (client->paused_backends)
         tunnelHoldPressure(t, client_l, true);
-    else if (! wloopIsQuiescing(getWorkerLoop(lineGetWID(client_l))))
+    else
         tunnelReleaseUpstreamInput(t, client_l);
 }
 

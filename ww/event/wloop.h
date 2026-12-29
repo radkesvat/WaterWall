@@ -196,9 +196,6 @@ WW_EXPORT bool wloopRequestQuiesce(wloop_t *loop);
 /** Thread-safe observation of the published request, not owner acknowledgement. */
 WW_EXPORT bool wloopQuiesceRequested(wloop_t *loop);
 
-/** Publish the same stop request as wloopRequestQuiesce(). */
-WW_EXPORT bool wloopCloseNormalAdmission(wloop_t *loop);
-
 /** Whether normal execution has ended. Requires owner-thread or exclusive access
  * to a live, non-NULL loop; a pending stop request alone does not change this. */
 WW_EXPORT bool wloopIsQuiescing(const wloop_t *loop);

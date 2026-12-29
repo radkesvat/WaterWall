@@ -13,6 +13,7 @@
 
 #include "fixtures/managed_lines.h"
 #include "fixtures/payload_gate.h"
+#include "fixtures/worker_shutdown.h"
 #include "net/tunnel_dispatch.h"
 #include "test_assert.h"
 
@@ -688,10 +689,10 @@ static void serverFixtureDestroy(server_lifecycle_fixture_t *fixture)
     }
     twfReleaseObservedLine(fixture->context.visitor);
     twfReleaseObservedLine(fixture->line);
+    twfBeginWorkerQuiesce(&fixture->worker);
+    twfDrainWorkerDispatch(&fixture->worker);
     twfChainDestroy(fixture->chain);
     realityserverTunnelstateDestroy(tunnelGetState(fixture->reality));
-    tunnelDispatchQuiesce(&fixture->worker);
-    tunnelDispatchDrain(&fixture->worker);
     wloopDestroy(&fixture->worker.loop);
     GSTATE.shortcut_loops = fixture->saved_loops;
     tunnelDestroy(fixture->prev);
@@ -1098,20 +1099,24 @@ static void testServerVisitorAdmissionAndStop(void)
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(second), kAddressContextTransportTcp);
     tunnelNextUpstreamInit(fixture.prev, second);
     line_t *other_visitor = fixture.context.visitor;
-    requireServer(first != other_visitor && lineCanStartWork(first, fixture.reality), "visitor inventory overlap");
+    requireServer(first != other_visitor && lineCanStartWork(first, fixture.reality) &&
+                      lineCanStartWork(other_visitor, fixture.reality),
+                  "visitor inventory overlap");
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    realityserverTunnelOnWorkerQuiesce(fixture.reality, 0, context);
     line_t *refused = twfObservedLine(fixture.prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(refused), kAddressContextTransportTcp);
+    twfBeginWorkerQuiesce(&fixture.worker);
     tunnelNextUpstreamInit(fixture.prev, refused);
-    twfReleaseObservedLine(refused);
-    TEST_EQUAL_TEXT(TEST_FAILURE_EXIT, fixture.context.events, "iiD", "visitor admitted during quiescence");
+    requireServer(lineSlotPhase(refused, fixture.reality) == kLineSlotFresh, "quiescence allowed a new frontend");
+    TEST_EQUAL_TEXT(TEST_FAILURE_EXIT, fixture.context.events, "ii", "visitor admitted during quiescence");
 
-    tunnelDispatchQuiesce(&fixture.worker);
-    tunnelDispatchDrain(&fixture.worker);
+    twfDrainWorkerDispatch(&fixture.worker);
     realityserverTunnelOnWorkerStop(fixture.reality, 0, context);
     realityserverTunnelOnWorkerStop(fixture.reality, 0, context);
-    TEST_EQUAL_TEXT(TEST_FAILURE_EXIT, fixture.context.events, "iiD", "worker Stop delivered ordinary Finish");
+    // The refused line never reached RealityServer. Its creator still owes cleanup.
+    tunnelCloseFrom(fixture.prev, refused);
+    twfReleaseObservedLine(refused);
+    TEST_EQUAL_TEXT(TEST_FAILURE_EXIT, fixture.context.events, "ii", "worker Stop delivered ordinary Finish");
     requireServer(! lineIsAlive(first) && ! lineIsAlive(second) && ! lineIsAlive(other_visitor) &&
                       ! lineIsAlive(fixture.line),
                   "worker Stop missed a visitor or its frontend");

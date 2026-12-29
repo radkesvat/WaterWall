@@ -281,7 +281,7 @@ bool tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *l
 
     wloop_t *loop = getWorkerLoop(lineGetWID(l));
     while (ls->shaping_output_timer == NULL && ! ls->shaping_retired && ! tunnelOutputSealed(t, l, false) &&
-           ! tunnelRetryPending(t, l, false) && ! wloopDeferPending(&ls->output_wake) && ! wloopIsQuiescing(loop))
+           ! tunnelRetryPending(t, l, false) && ! wloopDeferPending(&ls->output_wake))
     {
         uint32_t delay_ms;
         if (! tlsrecordshapingOutputQueueNextDelay(&ls->shaping_output, wloopNowMonotonicMS(loop), &delay_ms))

@@ -1091,7 +1091,7 @@ static void workerShutdown(tunnel_chain_t *chain)
     parkAtReceiver(false, "queued");
     require(twfComponentTimers(loop) == 1 && tunnelReceiverPayloadPending(next, client, true),
             "shutdown did not start with live proxy work");
-    require(wloopCloseNormalAdmission(loop), "could not close worker admission");
+    require(wloopRequestQuiesce(loop), "could not request shutdown");
     wloopBeginQuiesce(loop);
     tunnelNextUpstreamPayload(prev, client, makeInput(client, "late", representation));
     httpproxyserverTunnelOnWorkerQuiesce(proxy, 0, NULL);

@@ -59,14 +59,14 @@ typedef tcpconnector_tstate_t adapter_tstate_t;
 
 static tunnel_t *adapter, *neighbor;
 
-typedef enum idle_timer_stop_e
+typedef enum idle_timer_action_e
 {
-    kIdleTimerStopNone,
-    kIdleTimerStopBeforeAdd,
-    kIdleTimerStopAfterAdd,
-} idle_timer_stop_e;
+    kIdleTimerNormal,
+    kIdleTimerRefuse,
+    kIdleTimerRequestStop,
+} idle_timer_action_t;
 
-static idle_timer_stop_e idle_timer_stop;
+static idle_timer_action_t idle_timer_action;
 static bool              refuse_flush;
 static bool              controlled_pair;
 static unsigned          controlled_shutdowns;
@@ -105,21 +105,14 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout, uint32
         refuse_flush = false;
         return NULL;
     }
-    const idle_timer_stop_e stage = idle_timer_stop;
-    idle_timer_stop               = kIdleTimerStopNone;
-    if (stage == kIdleTimerStopBeforeAdd)
-    {
-        twfRequire(! wloopIsQuiescing(loop), "timer refusal fixture already quiesced");
-        wloopBeginQuiesce(loop);
-    }
+    const idle_timer_action_t action = idle_timer_action;
+    idle_timer_action                = kIdleTimerNormal;
+    if (action == kIdleTimerRefuse)
+        return NULL; // Inject timer refusal independently of shutdown.
     wtimer_t *timer = __real_wtimerAdd(loop, cb, timeout, repeat);
-    if (stage == kIdleTimerStopBeforeAdd)
-        twfRequire(timer == NULL, "quiescing owner admitted a timer");
-    if (stage == kIdleTimerStopAfterAdd)
-    {
-        twfRequire(timer != NULL, "failed to create timer before exclusive quiescence");
-        wloopBeginQuiesce(loop);
-    }
+    if (action == kIdleTimerRequestStop)
+        twfRequire(timer != NULL && wloopCurrentThreadInNormalCallback(loop) && wloopRequestQuiesce(loop),
+                   "failed to request shutdown during accept");
     return timer;
 }
 
@@ -626,6 +619,13 @@ static void progressSetupTunnels(tcp_progress_fixture_t *fixture, bool with_reso
 #endif
 }
 
+#ifdef TCP_PAUSE_TEST_LISTENER
+static void acceptSocket(void *event)
+{
+    tcplistenerOnInboundConnected(event);
+}
+#endif
+
 static void progressSetupWithSockets(tcp_progress_fixture_t *fixture, bool with_resolver, const int sockets[2])
 {
     progressSetupTunnels(fixture, with_resolver);
@@ -656,7 +656,7 @@ static void progressSetupWithSockets(tcp_progress_fixture_t *fixture, bool with_
     weventSetUserData(&event, accepted);
     if (inject_startup_failure)
         fail_read_registration = fixture->io;
-    tcplistenerOnInboundConnected(&event);
+    wloopInvokeNormalCallback(event.loop, acceptSocket, &event);
     if (inject_startup_failure)
         return;
     twfRequire(fixture->line != NULL && lineCanStartWork(fixture->line, adapter),
@@ -957,7 +957,7 @@ static void runCloseLingerCase(bool queued_output, bool stopping)
     if (stopping)
     {
         const int fd = wioGetFD(fixture.io);
-        wloopCloseNormalAdmission(fixture.env.loop);
+        wloopRequestQuiesce(fixture.env.loop);
         wloopBeginQuiesce(fixture.env.loop);
 #ifdef TCP_PAUSE_TEST_LISTENER
         tcplistenerTunnelOnQuiesceRequest(adapter, wwLifecycleProcessShutdown());
@@ -1143,7 +1143,7 @@ static void runCloseDiscardFlushCase(discard_flush_finish_t completion)
     }
     else if (completion == kDiscardFlushStop)
     {
-        wloopCloseNormalAdmission(fixture.env.loop);
+        wloopRequestQuiesce(fixture.env.loop);
         wloopBeginQuiesce(fixture.env.loop);
         tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
         tcpconnectorTunnelOnWorkerStop(adapter, 0, wwLifecycleProcessShutdown());
@@ -1260,7 +1260,7 @@ static void runCloseLingerAdmissionCase(void)
     tcp_progress_fixture_t fixture;
     progressSetup(&fixture, false);
     configureCloseFixture(&fixture, true);
-    wloopCloseNormalAdmission(fixture.env.loop);
+    wloopRequestQuiesce(fixture.env.loop);
     wloopBeginQuiesce(fixture.env.loop);
 #ifdef TCP_PAUSE_TEST_LISTENER
     tcplistenerTunnelOnQuiesceRequest(adapter, wwLifecycleProcessShutdown());
@@ -1272,8 +1272,8 @@ static void runCloseLingerAdmissionCase(void)
     twfRequire(! lineIsAlive(fixture.line) && progressSocketClosed(&fixture) &&
                    localidletableGetItemCount(fixture.tables[0]) == 0,
                "late Finish retained a line, socket or new idle entry during quiescence");
-    twfRequire(fixture.finishes == 0 && fixture.retries == 0,
-               "quiescent Finish reflected a callback toward its sender");
+    twfRequire(fixture.aborts == 1 && ! fixture.adapter_finishes && ! fixture.finishes && ! fixture.retries,
+               "quiescence allowed ordinary Finish instead of forcing cleanup");
     progressTeardown(&fixture);
 }
 
@@ -2138,22 +2138,16 @@ int __wrap_socket(int domain, int type, int protocol);
 
 int __wrap_socket(int domain, int type, int protocol)
 {
-    int fd;
-    if (controlled_pair && capture_connect_socket && domain == AF_INET && type == SOCK_STREAM)
-    {
-        int fds[2];
-        twfRequire(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0, "late Init socketpair");
-        fd = fds[0];
-        close(fds[1]);
-    }
-    else
-        fd = __real_socket(domain, type, protocol);
-    if (capture_connect_socket && domain == AF_INET && type == SOCK_STREAM)
-    {
-        twfRequire(created_connect_fd == -1, "late Init created more than one connector socket");
-        created_connect_fd = fd;
-    }
-    return fd;
+    if (! capture_connect_socket || domain != AF_INET || type != SOCK_STREAM)
+        return __real_socket(domain, type, protocol);
+
+    // An IPv4 connect on this local socket fails synchronously without network access.
+    int fds[2];
+    twfRequire(created_connect_fd == -1, "late Init created more than one connector socket");
+    twfRequire(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0, "late Init socketpair");
+    close(fds[1]);
+    created_connect_fd = fds[0];
+    return created_connect_fd;
 }
 
 static bool prepareLoopback(tunnel_t *resolver, tunnel_t *owner, line_t *line, void *user_lstate)
@@ -2329,23 +2323,21 @@ static void runLateInitCase(void)
 
         if (stage < 3)
         {
-            wloopCloseNormalAdmission(env.loop);
+            wloopRequestQuiesce(env.loop);
             tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleOwnedChildStop());
             wloopQuiesceNormalWork(env.loop);
             if (stage == 0)
                 tcpconnectorTunnelOnWorkerStop(adapter, 0, wwLifecycleOwnedChildStop());
         }
-        else
-        {
-            idle_timer_stop = stage == 3 ? kIdleTimerStopBeforeAdd : kIdleTimerStopAfterAdd;
-        }
+        else if (stage == 3)
+            idle_timer_action = kIdleTimerRefuse;
         local_idle_table_t *old_table = tables[0];
         uint32_t            ios       = wloopNIOS(env.loop);
         late_init_finishes            = 0;
         capture_connect_socket        = true;
         created_connect_fd            = -1;
-        // Late Init is refused at dispatch admission. A transition to
-        // quiescence inside a started dial must still release its socket.
+        // Quiescence rejects Init before socket creation. A live dial can
+        // independently lose its idle timer or its socket.
         wloopEnterOperation();
         tunnelNextUpstreamInit(neighbor, line);
         if (stage < 3)
@@ -2360,11 +2352,17 @@ static void runLateInitCase(void)
                        "synchronous connect refusal left the adapter waiting for socket notification");
         wloopLeaveOperation(env.loop);
         capture_connect_socket = false;
-        twfRequire(idle_timer_stop == kIdleTimerStopNone, "Init did not reach its first idle timer admission");
+        twfRequire(idle_timer_action == kIdleTimerNormal, "Init did not reach its first idle timer admission");
+        // A pre-attachment refusal closes an unused dial normally. Socket
+        // loss after attaching the callbacks aborts without Finish.
+        const unsigned expected_finishes = stage == 3;
+        twfRequire(late_init_finishes == expected_finishes && (created_connect_fd >= 0) == (stage >= 3),
+                   "wrong close path or socket creation during Init");
+        wloopBeginQuiesce(env.loop);
         tunnelDispatchQuiesce(&env.worker);
         tunnelDispatchDrain(&env.worker);
-        twfRequire(! lineIsAlive(line) && late_init_finishes == 0 && twfLineRefCount(line) == 1,
-                   "late Init generated ordinary Finish or retained the borrowed line");
+        twfRequire(! lineIsAlive(line) && late_init_finishes == expected_finishes && twfLineRefCount(line) == 1,
+                   "drain generated ordinary Finish or retained the borrowed line");
         twfRequireLineStateZeroed(line, resolver, "late Init left resolver state alive");
         twfRequire((stage == 4 ? tables[0] != NULL : tables[0] == old_table) &&
                        (tables[0] == NULL || localidletableGetItemCount(tables[0]) == 0) && wloopNIOS(env.loop) == ios,
@@ -2375,7 +2373,7 @@ static void runLateInitCase(void)
         tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleOwnedChildStop());
         wloopQuiesceNormalWork(env.loop);
         tcpconnectorTunnelOnWorkerStop(adapter, 0, wwLifecycleOwnedChildStop());
-        twfRequire(tables[0] == NULL && wloopNTimers(env.loop) == 0 && late_init_finishes == 0,
+        twfRequire(tables[0] == NULL && wloopNTimers(env.loop) == 0 && late_init_finishes == expected_finishes,
                    "connector Stop retained a timer or repeated borrowed Finish");
         twfChainDestroy(chain);
         resolver->onDestroy(resolver, wwLifecycleStartupRollback());
@@ -2824,7 +2822,7 @@ static void runDirectionalPair(direct_close_t mode)
     direct_dials          = 0;
     direct_test_active    = true;
     observe_direct_accept = true;
-    tcplistenerOnInboundConnected(&ev);
+    wloopInvokeNormalCallback(env.loop, acceptSocket, &ev);
     observe_direct_accept = false;
     line_t *line          = expected_line;
     twfRequire(line != NULL, "the direct TCP chain never reached Init");
@@ -3010,12 +3008,11 @@ static void drainAcceptedLines(twf_worker_env_t *env)
 
 static void runAcceptedAdmissionCase(void)
 {
-    for (idle_timer_stop_e stage = kIdleTimerStopNone; stage <= kIdleTimerStopAfterAdd; ++stage)
+    for (idle_timer_action_t stage = kIdleTimerNormal; stage <= kIdleTimerRequestStop; ++stage)
     {
-        twfSetCase(stage == kIdleTimerStopNone ? "TcpListener refuses a detached socket with an existing table"
-                   : stage == kIdleTimerStopBeforeAdd
-                       ? "TcpListener retires an attached socket on timer refusal"
-                       : "TcpListener refuses a line after timer setup closes admission");
+        twfSetCase(stage == kIdleTimerNormal ? "a stopping TcpListener refuses a detached socket with an existing table"
+                   : stage == kIdleTimerRefuse ? "TcpListener retires an attached socket on timer refusal"
+                                               : "TcpListener completes an admitted accept after a stop request");
         twf_worker_env_t env;
         twfWorkerEnvSetup(&env, 4096, 64);
         twfRequire(wloopPrepareWakeup(env.loop), "failed to prepare listener fixture wakeup");
@@ -3026,7 +3023,7 @@ static void runAcceptedAdmissionCase(void)
         neighbor->fnFinishU = acceptDrainFinish;
 
         adapter_tstate_t   *ts        = tunnelGetState(adapter);
-        local_idle_table_t *old_table = stage == kIdleTimerStopNone ? localIdleTableCreate(env.loop) : NULL;
+        local_idle_table_t *old_table = stage == kIdleTimerNormal ? localIdleTableCreate(env.loop) : NULL;
         local_idle_table_t *tables[1] = {old_table};
         ts->idle_tables               = tables;
         ts->initial_idle_timeout_ms   = 60000;
@@ -3046,26 +3043,26 @@ static void runAcceptedAdmissionCase(void)
 
         socket_accept_result_t *result = memoryAllocateZero(sizeof(*result));
         *result        = (socket_accept_result_t) {.io = io, .tunnel = adapter, .wid = 0, .real_localport = 1234};
-        wevent_t event = {.loop = env.loop, .userdata = result};
+        wevent_t event                 = {.loop = env.loop, .userdata = result, .cb = tcplistenerOnInboundConnected};
         expected_line  = NULL;
         accepted_results_destroyed = 0;
         accepted_finishes          = 0;
 
-        if (stage == kIdleTimerStopNone)
-        {
-            twfRequire(wloopCloseNormalAdmission(env.loop), "failed to request stop before accept delivery");
-            wloopBeginQuiesce(env.loop);
+        if (stage == kIdleTimerNormal)
             tcplistenerTunnelOnQuiesceRequest(adapter, wwLifecycleOwnedChildStop());
-        }
-        idle_timer_stop = stage;
-        tcplistenerOnInboundConnected(&event);
-        twfRequire(idle_timer_stop == kIdleTimerStopNone && accepted_results_destroyed == 1,
+        idle_timer_action = stage;
+        twfRequire(wloopPostEvent(env.loop, &event) && wloopProcessEvents(env.loop, 0) >= 0, "dispatch accept");
+        twfRequire(idle_timer_action == kIdleTimerNormal && accepted_results_destroyed == 1,
                    "accept did not settle the transferred result at the requested checkpoint");
-        if (stage == kIdleTimerStopAfterAdd)
+        if (stage == kIdleTimerRequestStop)
         {
-            twfRequire(expected_line == NULL && tables[0] != NULL && localidletableGetItemCount(tables[0]) == 0 &&
-                           wloopNTimers(env.loop) == 1 && ! wioExists(env.loop, sockets[0]) && ! accepted_finishes,
-                       "listener opened a new line after effective quiescence");
+            twfRequire(wloopQuiesceRequested(env.loop) && ! wloopIsQuiescing(env.loop) && expected_line &&
+                           lineCanStartWork(expected_line, adapter) &&
+                           tunnelRetryPending(adapter, expected_line, true) && tables[0] &&
+                           localidletableGetItemCount(tables[0]) == 1 && wioExists(env.loop, sockets[0]),
+                       "pending stop interrupted the admitted accept or lost its socket inventory");
+            twfRequire(wloopProcessEvents(env.loop, 0) == 0 && wloopIsQuiescing(env.loop),
+                       "stop did not close admission at the next checkpoint");
         }
         else
         {
@@ -3075,8 +3072,15 @@ static void runAcceptedAdmissionCase(void)
                        "accept refusal published a line, table, or retained WIO");
         }
 
+        wloopBeginQuiesce(env.loop);
         drainAcceptedLines(&env);
-        twfRequire(accepted_finishes == 0, "accept refusal finished a neighbor before Init");
+        if (expected_line)
+        {
+            twfRequire(! lineIsAlive(expected_line), "Stop retained the admitted line");
+            twfReleaseObservedLine(expected_line);
+            expected_line = NULL;
+        }
+        twfRequire(accepted_finishes == 0, "accept refusal or forced drain emitted ordinary Finish");
         twfRequire(tables[0] == NULL && wloopNTimers(env.loop) == 0 &&
                        masterpoolGetCheckedOut(chain->masterpool_line_pool) == lines &&
                        fcntl(sockets[0], F_GETFD) == -1 && errno == EBADF,
@@ -3173,7 +3177,7 @@ static void runAcceptedInitPauseCase(bool ipv6, twf_adapter_entry_t entry, accep
     observed_read_io     = io;
     observed_read_starts = 0;
     if (entry == kAdapterDirect)
-        tcplistenerOnInboundConnected(&event);
+        wloopInvokeNormalCallback(env.loop, acceptSocket, &event);
     else
     {
         event.cb = tcplistenerOnInboundConnected;
@@ -3190,7 +3194,7 @@ static void runAcceptedInitPauseCase(bool ipv6, twf_adapter_entry_t entry, accep
         if (mode == kAcceptedStop)
         {
             twfRequire(tunnelConsumerPaused(adapter, expected_line, true) && ! (io->events & WW_READ) &&
-                           wloopCloseNormalAdmission(env.loop),
+                           wloopRequestQuiesce(env.loop),
                        "listener ignored the initial hold before Stop");
             tcplistenerTunnelOnQuiesceRequest(adapter, wwLifecycleOwnedChildStop());
             wloopBeginQuiesce(env.loop);
@@ -3329,6 +3333,8 @@ static void runDispatchCases(void)
     runSmallPartialWriteCase(true);
     runCompletionBeforeReply(false);
     runCompletionBeforeReply(true);
+    runClosingRead(false);
+    runClosingRead(true);
     runOptimisticRead(false);
     runOptimisticRead(true);
     runPacedRead(kReadGateFirst);

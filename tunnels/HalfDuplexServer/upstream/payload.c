@@ -292,15 +292,8 @@ input_result_t halfduplexserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, inp
     {
     case kCsUnkown:
     case kCsUploadInTable: {
-        // An owner can flush after the peer inventory has drained.
         stream_input_t *stream = inputStream(input);
         streamDiscardEmpty(stream);
-        if (UNLIKELY(wloopIsQuiescing(getCurrentWorkerLoop())))
-        {
-            if (streamAvailable(stream))
-                streamConsume(stream, streamAvailable(stream));
-            break;
-        }
         if (ls->state == kCsUnkown)
             handleUnknownState(t, l, stream, tunnelGetState(owner), ls);
         else

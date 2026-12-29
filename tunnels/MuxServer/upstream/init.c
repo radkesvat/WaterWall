@@ -14,8 +14,7 @@ void muxserverTunnelUpstreamInit(tunnel_t *t, line_t *parent_l)
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     muxserver_tstate_t *ts = tunnelGetState(t);
-    if (muxserverAdmissionClosedOnWorker(&ts->worker_states[lineGetWID(parent_l)]) ||
-        ! muxMemoryReserveParent(&ts->memory_budget, tunnelGetNode(t)))
+    if (! muxMemoryReserveParent(&ts->memory_budget, tunnelGetNode(t)))
     {
         tunnelCloseFrom(t, parent_l);
         return;

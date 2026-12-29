@@ -584,7 +584,7 @@ static void testResumeWake(bool refuse)
                "paused response disappeared or missed a writer retry");
     if (refuse)
     {
-        discard wloopCloseNormalAdmission(env.loop);
+        discard wloopRequestQuiesce(env.loop);
         wloopBeginQuiesce(env.loop);
     }
     tunnelReleaseInput(owner, line, false);

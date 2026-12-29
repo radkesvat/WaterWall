@@ -19,7 +19,7 @@ static const mux_role_t muxserverRole = {
     .orientation  = kMuxChildrenTowardNext,
     .set_blocked  = muxserverSetDetachedPaused,
     .defer        = muxserverDeferChild,
-    .loss         = muxserverHandleParentLoss,
+    .loss         = muxserverCloseParent,
     .activity     = muxserverChildActivity,
     .open         = muxserverOpenChild,
 };
@@ -38,7 +38,6 @@ void muxserverLinestateInitialize(tunnel_t *t, muxserver_lstate_t *ls, line_t *l
     muxInitLine(ls,
                 &ts->limits,
                 &ts->memory_budget,
-                &worker->deferred_closes,
                 &worker->reactive,
                 ts->flow_control == kMuxCredit,
                 ts->keepalive,

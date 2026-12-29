@@ -41,7 +41,7 @@ typedef struct mux_role_s
     mux_orientation_t orientation;
     void (*set_blocked)(tunnel_t *, mux_line_t *child, bool blocked);
     void (*defer)(tunnel_t *, mux_line_t *child);
-    void (*loss)(tunnel_t *, line_t *parent, bool notify);
+    void (*loss)(tunnel_t *, line_t *parent);
     void (*open)(tunnel_t *, line_t *parent, mux_cid_t); // Server only.
     void (*activity)(tunnel_t *, line_t *child);
     void (*release_slot)(tunnel_t *);                          // Server service survives its retired endpoint.
@@ -58,7 +58,6 @@ typedef struct muxserver_rejection_bucket_s
 typedef struct mux_parent_state_s
 {
     const mux_limits_t    *limits;
-    mux_deferred_closes_t *deferred;
     mux_credit_parent_t   *credit;
     mux_hold_list_t        local_holds;
     mux_parent_output_t    output;
@@ -143,18 +142,17 @@ static inline mux_line_t *muxOutputParent(tunnel_t *t, line_t *carrier)
 
 static inline bool muxParentActive(tunnel_t *t, line_t *carrier)
 {
-    mux_line_t *parent = muxOutputParent(t, carrier);
-    return parent && ! parent->parent_state->deferred->quiesced;
+    return muxOutputParent(t, carrier) != NULL;
 }
 
 /* The endpoint fills identity and role first. A NULL generation counter
  * leaves optional per-line statistics unallocated. */
-void muxInitLine(mux_line_t *ls, const mux_limits_t *limits, mux_memory_budget_t *budget,
-                 mux_deferred_closes_t *deferred, mux_reactive_worker_t *worker, bool credit, bool keepalive,
-                 uint64_t *generation);
+void muxInitLine(mux_line_t *ls, const mux_limits_t *limits, mux_memory_budget_t *budget, mux_reactive_worker_t *worker,
+                 bool credit, bool keepalive, uint64_t *generation);
 void muxInitCredit(mux_line_t *parent, mux_credit_worker_t *worker, mux_memory_budget_t *budget, bool keepalive,
                    bool adaptive);
 void muxDestroyLine(mux_line_t *ls, mux_memory_budget_t *budget);
+void muxFinishParentInput(mux_line_t *parent);
 void muxProtocolProgress(tunnel_t *t, line_t *line);
 
 void                 muxIndexChild(mux_line_t *parent, mux_line_t *child);
@@ -177,7 +175,6 @@ input_result_t muxReactiveWrite(mux_line_t *child, input_t *input);
 void muxReactiveSend(mux_line_t *child, sbuf_t *buf, const mux_encoding_t *geometry);
 bool muxReactiveSendClose(tunnel_t *t, line_t *carrier, mux_cid_t cid, bool open_submitted);
 bool muxSendParentOutput(tunnel_t *t, line_t *carrier, sbuf_t *buf, mux_line_t *child, uint8_t flag);
-bool muxSendControlFrame(tunnel_t *t, line_t *carrier, mux_line_t *parent, line_t *child, mux_cid_t cid, uint8_t flag);
 void muxReactiveObserve(mux_line_t *child);
 void muxReactiveSyncSource(mux_line_t *child);
 void muxReactiveWakeWriter(mux_line_t *parent);
@@ -205,5 +202,5 @@ void muxReactiveRevisit(mux_line_t *child, bool upstream);
  * any sibling. Only a surviving queue needs rebinding for the drain. */
 WW_MUST_USE bool         muxDetachCreditChild(mux_line_t *child, mux_memory_budget_t *budget);
 /* Recheck the reader before each detached turn. Return on false after a close or Abort request. */
-WW_MUST_USE bool         muxBeginCreditDrain(mux_line_t *child, bool stopping);
+WW_MUST_USE bool         muxBeginCreditDrain(mux_line_t *child);
 mux_child_drain_result_t muxDrainPacked(mux_line_t *child, mux_memory_budget_t *budget);

@@ -7,6 +7,7 @@
 #include "PreConnectServer/structure.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/worker_lines.h"
+#include "fixtures/worker_shutdown.h"
 #include "test_assert.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
@@ -29,6 +30,7 @@ typedef struct deadline_fixture_s
     tunnel_chain_t  *chain;
     line_t          *line;
     unsigned         next_init, next_payload, next_finish, prev_finish;
+    unsigned         prev_est, greetings;
     unsigned         close_during_init;
     bool             reenter_during_init, resume_in_init;
     bool             paused_at_init;
@@ -63,11 +65,16 @@ static void nextInit(tunnel_t *t, line_t *l)
     }
     else if (fixture->reenter_during_init)
     {
+        tunnelPrevDownstreamEst(t, l);
+        sbuf_t *greeting = bufferpoolGetSmallBuffer(lineGetBufferPool(l));
+        sbufAppendBytesInPlace(greeting, "hello", 5);
+        tunnelPrevDownstreamPayload(t, l, greeting);
         sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(l));
         sbufSetLength(buf, 1);
         sbufGetMutablePtr(buf)[0] = 'y';
         tunnelNextUpstreamPayload(fixture->prev, l, buf);
-        require(fixture->next_payload == 0, "nested input escaped the opening FIFO during Init");
+        require(! fixture->next_payload && ! fixture->prev_est && ! fixture->greetings,
+                "nested input or greeting escaped the opening callback");
     }
 }
 
@@ -99,6 +106,24 @@ static void prevFinish(tunnel_t *t, line_t *l)
     discard t;
     require(l == fixture->line && fixture->prev_finish == 0, "duplicate or wrong frontend Finish");
     ++fixture->prev_finish;
+}
+
+static void prevEst(tunnel_t *t, line_t *l)
+{
+    require(t == fixture->prev && l == fixture->line && tunnelIsTransparentForLine(fixture->server, l),
+            "backend Est bypassed the transparent handoff");
+    ++fixture->prev_est;
+}
+
+static input_result_t prevGreeting(tunnel_t *t, line_t *l, input_t *input)
+{
+    sbuf_t *greeting = inputTake(input);
+    require(t == fixture->prev && l == fixture->line && fixture->prev_est == 1 && sbufGetLength(greeting) == 5 &&
+                memoryEqual(sbufGetRawPtr(greeting), "hello", 5),
+            "backend greeting changed or overtook Est");
+    ++fixture->greetings;
+    lineReuseBuffer(l, greeting);
+    return kInputReady;
 }
 
 static preconnectserver_tstate_t *state(void)
@@ -169,14 +194,11 @@ static void teardown(void)
 {
     deadline_fixture_t           *f       = fixture;
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    discard                       wloopCloseNormalAdmission(f->env.loop);
-    wloopBeginQuiesce(f->env.loop);
-    tunnelDispatchQuiesce(&f->env.worker);
+    twfBeginWorkerQuiesce(&f->env.worker);
     preconnectserverTunnelOnWorkerQuiesce(f->server, 0, context);
+    twfDrainWorkerDispatch(&f->env.worker);
     if (lineIsAlive(f->line))
         ownerClose();
-    wloopQuiesceNormalWork(f->env.loop);
-    tunnelDispatchDrain(&f->env.worker);
     preconnectserverTunnelOnWorkerStop(f->server, 0, context);
     require(state()->waiting_lines[0] == NULL && lineState()->l == NULL && ! lineIsAlive(f->line),
             "server retained its waiting deadline or borrowed state");
@@ -287,10 +309,13 @@ static void testOpeningReentry(void)
 {
     deadline_fixture_t f;
     setup(&f);
+    f.prev->fnEstD        = prevEst;
+    f.prev->fnPayloadD    = prevGreeting;
     f.reenter_during_init = true;
     sendFirst();
     require(lineIsAlive(f.line) && f.next_payload == 5 && tunnelIsTransparentForLine(f.server, f.line),
             "nested input failed to cross the transparent handoff");
+    require(f.prev_est == 1 && f.greetings == 1, "transparent handoff lost or repeated the backend greeting");
     teardown();
 }
 
@@ -313,12 +338,10 @@ static void testServerDrainsBeforeOwner(void)
     deadline_fixture_t f;
     setup(&f);
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    require(wloopCloseNormalAdmission(f.env.loop), "could not request server stop");
-    wloopBeginQuiesce(f.env.loop);
-    tunnelDispatchQuiesce(&f.env.worker);
+    require(wloopRequestQuiesce(f.env.loop), "could not request server stop");
+    twfBeginWorkerQuiesce(&f.env.worker);
     preconnectserverTunnelOnWorkerQuiesce(f.server, 0, context);
-    wloopQuiesceNormalWork(f.env.loop);
-    tunnelDispatchDrain(&f.env.worker);
+    twfDrainWorkerDispatch(&f.env.worker);
     require(localidletableTestIsQuiesced(state()->waiting_lines[0]), "waiting timer survived quiescence");
     preconnectserverTunnelOnWorkerStop(f.server, 0, context);
     require(! lineIsAlive(f.line) && lineState()->idle_handle == NULL && state()->waiting_lines[0] == NULL &&
@@ -338,7 +361,7 @@ static void testLateInit(bool have_table)
         f.line = twfObservedLine(f.prev);
         addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f.line), IP_PROTO_TCP);
     }
-    require(wloopCloseNormalAdmission(f.env.loop), "could not request stop before Init");
+    require(wloopRequestQuiesce(f.env.loop), "could not request stop before Init");
     tunnelNextUpstreamInit(f.prev, f.line);
     require(lineIsAlive(f.line) && f.prev_finish == 0 && f.next_init == 0 && ! lineState()->gate.opened &&
                 lineState()->idle_handle != NULL && ! wloopIsQuiescing(f.env.loop),
@@ -346,19 +369,20 @@ static void testLateInit(bool have_table)
     teardown();
 }
 
-static void testLateFirstPayload(bool after_drain)
+static void testLateFirstPayload(bool quiescing)
 {
     deadline_fixture_t f;
     setup(&f);
-    require(wloopCloseNormalAdmission(f.env.loop), "could not request stop before payload");
-    if (after_drain)
+    require(wloopRequestQuiesce(f.env.loop), "could not request stop before payload");
+    if (quiescing)
     {
         const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-        wloopBeginQuiesce(f.env.loop);
-        tunnelDispatchQuiesce(&f.env.worker);
+        twfBeginWorkerQuiesce(&f.env.worker);
         preconnectserverTunnelOnWorkerQuiesce(f.server, 0, context);
-        wloopQuiesceNormalWork(f.env.loop);
-        tunnelDispatchDrain(&f.env.worker);
+        sendFirst();
+        require(lineIsAlive(f.line) && lineState()->idle_handle != NULL && ! f.next_init && ! f.next_payload,
+                "quiescence allowed a waiting line to open the backend");
+        twfDrainWorkerDispatch(&f.env.worker);
         preconnectserverTunnelOnWorkerStop(f.server, 0, context);
         require(! lineIsAlive(f.line) && lineState()->idle_handle == NULL && f.prev_finish == 0 && f.next_init == 0,
                 "worker drain did not finish its waiting line through the owner");
@@ -414,7 +438,7 @@ static void testRejectedInit(bool quiescing)
     setupLine(&f, false);
     if (quiescing)
     {
-        require(wloopCloseNormalAdmission(f.env.loop), "could not close server admission");
+        require(wloopRequestQuiesce(f.env.loop), "could not request shutdown");
         wloopBeginQuiesce(f.env.loop);
     }
     else
@@ -422,8 +446,9 @@ static void testRejectedInit(bool quiescing)
     tunnelNextUpstreamInit(f.prev, f.line);
     if (quiescing)
     {
-        tunnelDispatchQuiesce(&f.env.worker);
-        tunnelDispatchDrain(&f.env.worker);
+        require(lineSlotPhase(f.line, f.server) == kLineSlotFresh, "quiescence allowed server Init");
+        twfBeginWorkerQuiesce(&f.env.worker);
+        twfDrainWorkerDispatch(&f.env.worker);
         ownerClose();
     }
     require(! lineIsAlive(f.line) && f.prev_finish == ! quiescing && f.next_init == 0 &&

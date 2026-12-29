@@ -30,8 +30,6 @@
 #define pqPayloadSlot        fnPayloadU
 #define pqCapture            twfNextPayload
 #define pqRecord             twfRecordNextPayload
-#define pqQuiesce            muxclientTunnelOnWorkerQuiesce
-#define pqStop               muxclientTunnelOnWorkerStop
 #else
 #define pq_fixture_t         muxserver_fixture_t
 #define pq_state_t           muxserver_lstate_t
@@ -49,8 +47,6 @@
 #define pqPayloadSlot        fnPayloadD
 #define pqCapture            twfPrevPayload
 #define pqRecord             twfRecordPrevPayload
-#define pqQuiesce            muxserverTunnelOnWorkerQuiesce
-#define pqStop               muxserverTunnelOnWorkerStop
 #endif
 
 /* sbufConcat may grow its first buffer. Its internal destruction is in the
@@ -151,6 +147,14 @@ static void pqReleaseParent(pq_fixture_t *f)
     muxTestSettle();
 }
 
+/* Inject a control at the carrier handoff. Probe tokens belong to the
+ * carrier, while FlowPause and FlowResume update a particular child. */
+static bool pqControl(pq_fixture_t *f, line_t *child, mux_cid_t cid, uint8_t flag)
+{
+    sbuf_t *buf = muxControlFrame(f->mux, f->parent_l, cid, flag, false);
+    return muxSendParentOutput(f->mux, f->parent_l, buf, child ? lineGetState(child, f->mux) : NULL, flag);
+}
+
 static void pqObserveCarrier(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     // A parked handoff replays before the carrier releases its producer.
@@ -169,9 +173,8 @@ static void pqObserveCarrier(tunnel_t *t, line_t *l, sbuf_t *buf)
         pqParentPause(pqFixture);
     if (pqDeliveries == pqKeepaliveAt)
     {
-        pq_state_t *parent = lineGetState(pqFixture->parent_l, pqFixture->mux);
-        discard muxSendControlFrame(pqFixture->mux, pqFixture->parent_l, parent, pqFixture->child_l, 91, kMuxFlagPong);
-        discard muxSendControlFrame(pqFixture->mux, pqFixture->parent_l, parent, pqFixture->child_l, 92, kMuxFlagPong);
+        discard pqControl(pqFixture, NULL, 91, kMuxFlagPong);
+        discard pqControl(pqFixture, NULL, 92, kMuxFlagPong);
     }
     if (pqDeliveries == pqToggleAt)
     {
@@ -275,7 +278,7 @@ static void caseKeepaliveParentPause(void)
     pqSend(f.mux, sibling, makePatternPayload(&f, 2));
     const size_t charge = muxOutputCharge(pqOutput(&f));
     twfRequire(charge != 0 && pqDeliveries == 1, "ordinary output escaped Pause");
-    discard     muxSendControlFrame(f.mux, f.parent_l, parent, f.child_l, 93, kMuxFlagPing);
+    discard pqControl(&f, NULL, 93, kMuxFlagPing);
     twfRequire(pqDeliveries == 1 && muxOutputCharge(pqOutput(&f)) > charge,
                "paused Ping escaped its FIFO or lost its charge");
     pqReleaseParent(&f);
@@ -333,10 +336,8 @@ static void caseParentPumpReentrancy(void)
     pqSend(f.mux, f.child_l, makePatternPayload(&f, 1));
     pqSend(f.mux, second, makePatternPayload(&f, 2));
     pqSend(f.mux, third, makePatternPayload(&f, 3));
-    twfRequire(muxSendControlFrame(f.mux, f.parent_l, parent, f.child_l, kTestChildCid, kMuxFlagFlowPause),
-               "queued FlowPause failed");
-    twfRequire(muxSendControlFrame(f.mux, f.parent_l, parent, f.child_l, kTestChildCid, kMuxFlagFlowResume),
-               "queued FlowResume failed");
+    twfRequire(pqControl(&f, f.child_l, kTestChildCid, kMuxFlagFlowPause), "queued FlowPause failed");
+    twfRequire(pqControl(&f, f.child_l, kTestChildCid, kMuxFlagFlowResume), "queued FlowResume failed");
     pqParentPause(&f);
     twfRequire(! pqHeld(f.child_l) && ! pqHeld(second) && ! pqHeld(third) && pqDeliveries == 1,
                "carrier Pause escaped below high water");
@@ -591,12 +592,12 @@ static void     pqMutationRetry(tunnel_t *t, line_t *l)
     else if (pqResumeMutationMode == 3)
         pqMutationAdded = pqSibling(pqFixture, parent, 102);
     else
-        pqQuiesce(pqFixture->mux, lineGetWID(l), wwLifecycleProcessShutdown());
+        twfRequire(wloopRequestQuiesce(pqFixture->env.loop), "retry could not request worker shutdown");
 }
 
 static void caseParentResumeMutation(unsigned mode)
 {
-    twfSetCase("nonempty release tolerates self/sibling removal, attachment, parent death and quiescence");
+    twfSetCase("nonempty release tolerates self/sibling removal, attachment, parent death and a stop request");
     pq_fixture_t f;
     pqSetup(&f);
     pq_tstate_t   *ts                                               = tunnelGetState(f.mux);
@@ -623,8 +624,9 @@ static void caseParentResumeMutation(unsigned mode)
         pqMutationSibling = NULL;
     }
     else if (mode == 4)
-        twfRequire(pqRetries == 1 && muxOutputCharge(pqOutput(&f)) == cost,
-                   "quiescence allowed payload or another retry");
+        twfRequire(wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop) && pqRetries == 2 &&
+                       ! muxOutputCharge(pqOutput(&f)),
+                   "a stop request revoked an admitted sibling retry or stranded output");
     else
         twfRequire(muxOutputCharge(pqOutput(&f)) == 0, "mutation stranded retained output");
     if (pqMutationAdded)
@@ -674,8 +676,7 @@ static void caseControlIsNotWriter(void)
     pqParentPause(&f);
     const uint8_t flags[] = {kMuxFlagFlowPause, kMuxFlagFlowResume, kMuxFlagClose};
     for (size_t i = 0; i < ARRAY_SIZE(flags); ++i)
-        twfRequire(muxSendControlFrame(f.mux, f.parent_l, parent, f.child_l, kTestChildCid, flags[i]),
-                   "control admission failed");
+        twfRequire(pqControl(&f, f.child_l, kTestChildCid, flags[i]), "control admission failed");
     twfRequire(pqOutput(&f)->sources_throttled && ! pqHeld(f.child_l) && ! parent->parent_state->local_holds.count &&
                    ! pqDeliveries,
                "control was misattributed as child production");
@@ -940,8 +941,7 @@ static void caseParentGate(bool resume_in_pause)
                        muxOutputCharge(pqOutput(&f)) == 2 * charge,
                    "an earlier writer bypassed the closed gate or lost its next write");
         pqParentPause(&f);
-        twfRequire(muxSendControlFrame(f.mux, f.parent_l, parent, f.child_l, 91, kMuxFlagPong),
-                   "a writer gate blocked independent control input");
+        twfRequire(pqControl(&f, NULL, 91, kMuxFlagPong), "a writer gate blocked independent control input");
         pqWaitForProduction(f.child_l, pqReady);
         pqPauseAt = 3;
         pqReleaseParent(&f);
@@ -1070,12 +1070,11 @@ static void caseParentHardLimit(bool defaults, bool shutdown)
     lineRef(f.child_l);
     if (shutdown)
     {
-#ifdef MUX_OUTPUT_CLIENT
-        pqStop(f.mux, 0, wwLifecycleProcessShutdown());
-#else
-        pqStop(f.mux, 0, wwLifecycleProcessShutdown());
-        closeFrameEndpoint(pqParentSink(&f), f.parent_l); // actual borrowed-parent owner drives its Finish
-#endif
+        frameQuiesce(&f);
+        frameDrain(&f);
+        twfRequire(f.parent_l->aborting && sibling->aborting && ! pqDeliveries && ! f.trace.next_finish &&
+                       ! f.trace.prev_finish,
+                   "worker drain delivered stalled output or a successful Finish");
     }
     else
     {
@@ -1344,7 +1343,7 @@ static void caseParentWriteConfiguration(void)
                                original_ts->limits.parent_write_resume_threshold == default_resume &&
                                original_ts->limits.parent_write_limit == 536870912,
                            "node instances shared settings");
-                frameStop(&parsed);
+                frameDestroy(&parsed);
                 frameFixture = pqFixture = &f;
             }
             pqDestroy(mux, wwLifecycleProcessShutdown());
@@ -2204,8 +2203,7 @@ static void caseSpliceParentOutput(bool paused)
         int available = -1;
         twfRequire(ioctl(pqExpectedPipe, FIONREAD, &available) == 0 && available == 32,
                    "queued parent body was consumed before Resume");
-        pq_state_t *parent = lineGetState(f.parent_l, f.mux);
-        twfRequire(muxSendControlFrame(f.mux, f.parent_l, parent, f.child_l, kTestChildCid, kMuxFlagFlowPause),
+        twfRequire(pqControl(&f, f.child_l, kTestChildCid, kMuxFlagFlowPause),
                    "interleaved control could not enter paused output");
         sbuf_t *second      = pqSplicePattern(&f, 17);
         pqParentPipeFDs[1]  = sbufSpliceMetadata(second).pipefd[0];

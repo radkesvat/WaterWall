@@ -83,9 +83,9 @@ local_idle_table_t *localIdleTableCreate(wloop_t *loop);
 /**
  * @brief Create a worker-local idle table on first use, such as when the first connection arrives.
  *
- * Shutdown can close timer admission during the call. Check the result before
- * publishing work that depends on the table's deadlines. For startup code
- * that guarantees timer admission is open, use localIdleTableCreate().
+ * A pending stop request leaves an admitted turn open. A caller entering
+ * after quiescence gets NULL. Check the result before publishing work that
+ * needs the deadlines. With guaranteed admission use localIdleTableCreate().
  *
  * @param loop Event loop owned by the calling worker.
  * @return The new table, or NULL if the loop has closed timer admission.

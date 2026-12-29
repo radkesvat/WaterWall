@@ -1,9 +1,6 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void muxclientTunnelDownstreamFinish(tunnel_t *t, line_t *parent_l)
 {
-    // The next side sent Finish, so parent teardown must not call back toward it.
-    muxclientHandleParentLoss(t, parent_l, false);
+    muxFinishParentInput(lineGetState(parent_l, t));
 }

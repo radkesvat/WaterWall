@@ -836,8 +836,8 @@ restores a still-selectable parent. A retired parent never rejoins selection.
 Its existing children keep working until they finish. An unresponsive
 parent with no children closes without waiting for Resume.
 
-In Reactive Mux, keepalive expiry on an idle parent and worker shutdown
-can discard whole frames still waiting at Mux and then send Finish.
+In Reactive Mux, keepalive expiry on an idle parent can discard whole
+frames still waiting at Mux and then send Finish.
 If any output is already queued at a later hop, WaterWall aborts that
 carrier because the later hop may hold only part of a frame.
 
@@ -1031,9 +1031,10 @@ waiting for a peer or deadline. Credit Mux also settles its independent
 sessions and discards staged bytes. Keep worker accounting available
 until all remaining lines release their bindings and charges.
 
-MuxClient closes its full inventory of owned carriers, including idle
-and retired parents. A borrowed application line can outlive this worker
-hook. Its owner and the dispatcher settle the remaining delivery.
+MuxClient aborts all remaining owned carriers, including idle and retired
+parents. Worker shutdown sends no Finish. A borrowed application line can
+outlive this worker hook. Its owner and the dispatcher settle the remaining
+delivery.
 
 ### Node Metadata
 
