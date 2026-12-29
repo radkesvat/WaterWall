@@ -734,7 +734,8 @@ static void cancelMatching(line_t *line, tunnel_t *receiver, int direction)
         if (! queueHasEntries(pending))
             return;
     }
-    LIST_HEAD(removed);
+    struct list_head removed;
+    list_init(&removed);
     struct list_node *node, *next;
     list_for_each_safe(node, next, pending)
     {
