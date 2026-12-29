@@ -35,8 +35,7 @@ static signal_manager_t *signalmanager_gstate = NULL;
 
 enum
 {
-    // Self-pipe marker for a programmatic (non-signal) shutdown request. Real
-    // signal numbers are always >= 1, so 0 is unambiguous.
+    // The mailbox carries the signal number. This byte only wakes the reader.
     kShutdownRequestMarker = 0
 };
 
@@ -64,7 +63,7 @@ static void *windows_before_entry_context;
 /*
  * Minimal state the POSIX async handler is allowed to touch. It must not
  * dereference signalmanager_gstate, which can be freed during late teardown.
- * Both are reset while the handled signals are blocked in signalmanagerDestroy.
+ * The manager resets these fields with the handled signals blocked.
  */
 static volatile sig_atomic_t posix_shutdown_pipe_write_fd = -1;
 static volatile sig_atomic_t posix_stop_signal_seen       = 0;
@@ -316,6 +315,15 @@ void signalmanagerRunExitObservers(void)
 // Main-thread shutdown handoff
 // --------------------------------------------------------------------------
 
+void signalmanagerRetireWakeup(void)
+{
+#if ! defined(OS_WIN)
+    // Only the main thread receives graceful signals. A handler sees
+    // either a live pipe or a coordinator that no longer needs a wake.
+    posix_shutdown_pipe_write_fd = -1;
+#endif
+}
+
 #if ! defined(OS_WIN)
 static bool signalmanagerBlockGracefulSet(sigset_t *previous)
 {
@@ -348,6 +356,14 @@ static int signalmanagerTakePendingSignal(void)
     return signum;
 }
 
+static int acceptPendingSignal(void)
+{
+    const int signum = signalmanagerTakePendingSignal();
+    if (signum != 0)
+        discard applicationShutdownAcceptSignal(signum);
+    return signum;
+}
+
 void signalmanagerConsumePendingShutdownSignal(void)
 {
     sigset_t previous;
@@ -356,11 +372,7 @@ void signalmanagerConsumePendingShutdownSignal(void)
         return;
     }
 
-    const int signum = signalmanagerTakePendingSignal();
-    if (signum != 0)
-    {
-        discard applicationShutdownAcceptSignal(signum);
-    }
+    const int signum = acceptPendingSignal();
     signalmanagerRestoreSignalMask(&previous, signum != 0 ? 128 + signum : 1);
 }
 
@@ -413,6 +425,22 @@ application_shutdown_request_result_e signalmanagerArbitrateStartupFailure(int e
     return applicationShutdownRequestTyped(exit_code, kApplicationShutdownReasonStartupFailure);
 }
 #endif
+
+bool signalmanagerArbitrateFinalization(application_shutdown_snapshot_t *snapshot)
+{
+#if defined(OS_WIN)
+    // Console requests already serialize with finalization on the controller mutex.
+    return applicationShutdownBeginFinalizing(snapshot);
+#else
+    sigset_t previous;
+    if (! signalmanagerBlockGracefulSet(&previous))
+        return false;
+    discard    acceptPendingSignal();
+    const bool frozen = applicationShutdownBeginFinalizing(snapshot);
+    signalmanagerRestoreSignalMask(&previous, frozen ? snapshot->exit_code : 1);
+    return frozen;
+#endif
+}
 
 bool requestProgramShutdown(int exit_code)
 {
@@ -672,9 +700,9 @@ fail:
  *
  * Strictly minimal and async-signal-safe: it preserves errno, consults only
  * `volatile sig_atomic_t` statics (never the manager object, which can be freed
- * during late teardown) and performs a single write() to the self-pipe. Exit
- * code arbitration and the shutdown state transitions happen later, in worker
- * 0's pipe callback, where normal C synchronization and logging are safe.
+ * during late teardown) and wakes the self-pipe while the loop is available.
+ * The main thread arbitrates status when it consumes the mailbox, including
+ * the final check after the exit observers and application finalizer.
  *
  * A second handled stop signal forces an immediate exit so a stuck teardown
  * cannot trap the operator.
@@ -693,10 +721,8 @@ static void posixGracefulSignalHandler(int signum)
     const int fd = (int) posix_shutdown_pipe_write_fd;
     if (fd < 0)
     {
-        // No handoff available (very early, or the manager was already torn
-        // down): restore the default disposition and re-raise.
-        signal(signum, SIG_DFL);
-        raise(signum);
+        // The coordinator owns the mailbox after the loop has returned.
+        // Its reader may already be closed, so writing could fail with EPIPE.
         errno = saved_errno;
         return;
     }

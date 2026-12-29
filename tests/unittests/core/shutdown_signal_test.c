@@ -10,8 +10,8 @@
  *   - startup rollback runs the observer and application finalizer once, in that order;
  *   - SIGINT and SIGTERM produce the documented 128 + signum exit status;
  *   - a signal arriving while another worker is busy is still handled;
- *   - a signal that follows a programmatic success request does not overwrite
- *     the already recorded status (first non-zero wins, zero never overwrites);
+ *   - a first signal during programmatic shutdown preserves cleanup and raises
+ *     a successful status without overwriting an earlier failure;
  *   - a second stop signal forces an immediate exit while cleanup is blocked.
  *   - a full wake pipe still leaves a durable mailbox request for worker 0.
  */
@@ -55,6 +55,9 @@ typedef enum
     kSignalCaseTermBusyWorker,
     kSignalCaseIntStatus,
     kSignalCaseAfterSuccessRequest,
+    kSignalCaseDuringQuiesce,
+    kSignalCaseObserverAfterSuccess,
+    kSignalCaseObserverAfterFailure,
     kSignalCaseFullPipe,
     kSignalCaseSecondSignalForcesExit
 } signal_case_t;
@@ -65,6 +68,7 @@ typedef enum
 // ---------------------------------------------------------------------------
 
 static int           child_report_fd = -1;
+static signal_report_t child_report;
 static signal_case_t child_case;
 static atomic_bool   worker_is_busy;
 static atomic_bool   ready_for_signal;
@@ -94,6 +98,12 @@ static void reportingExitCallback(void *userdata, int signum)
 
     atomicStoreExplicit(&cleanup_entered, true, memory_order_release);
 
+    if (child_case == kSignalCaseObserverAfterSuccess || child_case == kSignalCaseObserverAfterFailure)
+    {
+        require(getWorker(0)->loop == NULL, "late signal arrived before loop destruction");
+        require(raise(SIGTERM) == 0, "could not raise SIGTERM during exit observer");
+    }
+
     if (child_case == kSignalCaseSecondSignalForcesExit)
     {
         // Deliberately stuck cleanup: only the operator escape hatch (a second
@@ -118,8 +128,28 @@ static void reportingExitCallback(void *userdata, int signum)
     report.phase_is_destroying_workers =
         (uint8_t) (applicationShutdownGetPhase() == kApplicationShutdownDestroyingWorkers);
 
-    ssize_t written = write(child_report_fd, &report, sizeof(report));
-    discard written;
+    require(! child_report.magic, "exit observer ran twice");
+    child_report = report;
+}
+
+static void signalDuringQuiesce(wevent_t *ev)
+{
+    require(wloopIsQuiescing(ev->loop) && applicationShutdownGetPhase() == kApplicationShutdownQuiescingWorkers,
+            "control callback did not run during worker quiescence");
+    require(raise(SIGTERM) == 0, "could not raise SIGTERM during worker quiescence");
+}
+
+static void requestBeforeSignal(wevent_t *ev)
+{
+    require(requestProgramShutdown(child_case == kSignalCaseObserverAfterFailure ? 7 : 0),
+            "programmatic shutdown request failed");
+    if (child_case == kSignalCaseDuringQuiesce)
+    {
+        // The current wake captured its batch before entry. The owner
+        // settles this control post after closing normal admission.
+        wevent_t control = {.cb = signalDuringQuiesce};
+        require(wloopPostControlEvent(ev->loop, &control), "could not post a control event for quiescence");
+    }
 }
 
 /* Keeps a non-zero worker occupied while the signal is delivered. */
@@ -138,10 +168,8 @@ static void busyWorkerEventCB(wevent_t *ev)
 static atomic_bool signal_was_raised;
 
 /*
- * Runs on worker 0 and keeps it out of its poll loop until both control bytes
- * (the programmatic request marker and the signal number) are sitting in the
- * shutdown self-pipe. Worker 0 then drains the whole batch in one read, which is
- * what makes the arbitration result deterministic rather than a scheduling race.
+ * Keep worker 0 inside an admitted turn until the programmatic request
+ * and the signal have both arrived.
  */
 static void worker0BusyEventCB(wevent_t *ev)
 {
@@ -170,7 +198,7 @@ static WTHREAD_ROUTINE(successRequestMain) // NOLINT
     return 0;
 }
 
-static void joinSignalHelperThreads(void)
+static void finalizeSignalCase(void)
 {
     if (sender_thread_valid)
     {
@@ -182,6 +210,9 @@ static void joinSignalHelperThreads(void)
         require(safeThreadJoin(requester_thread), "failed to join the success-request thread");
         requester_thread_valid = false;
     }
+    // Report only after both the exit observer and the finalizer ran.
+    require(write(child_report_fd, &child_report, sizeof(child_report)) == sizeof(child_report),
+            "could not report signal cleanup");
 }
 
 typedef struct
@@ -297,7 +328,7 @@ static WTHREAD_ROUTINE(signalSenderMain) // NOLINT
 
         if (child_case == kSignalCaseAfterSuccessRequest)
         {
-            // The programmatic request must be in the pipe before the signal is.
+            // The controller must accept the request before the signal.
             discard waitForBool(&worker_is_busy, kWaitTimeoutMs);
         }
     }
@@ -336,7 +367,7 @@ _Noreturn static void runChild(signal_case_t scenario, int report_fd)
     init_data.workers_count          = kTestWorkerCount;
     init_data.ram_profile            = kRamProfileS1Memory;
     init_data.mtu_size               = 1500;
-    init_data.application_finalizer  = joinSignalHelperThreads;
+    init_data.application_finalizer  = finalizeSignalCase;
 
     init_data.internal_logger_data.log_level = child_log_level;
     init_data.core_logger_data.log_level     = child_log_level;
@@ -348,6 +379,14 @@ _Noreturn static void runChild(signal_case_t scenario, int report_fd)
 
     switch (scenario)
     {
+    case kSignalCaseDuringQuiesce:
+    case kSignalCaseObserverAfterSuccess:
+    case kSignalCaseObserverAfterFailure: {
+        wevent_t request = {.cb = requestBeforeSignal};
+        require(wloopPostEvent(getWorkerLoop(0), &request), "could not schedule programmatic shutdown");
+        runMainThread();
+        _Exit(83);
+    }
     case kSignalCaseTermBusyWorker:
         child_plan = (child_plan_t) {.wid = 1, .cb = busyWorkerEventCB, .signal_to_raise = SIGTERM};
         break;
@@ -472,8 +511,7 @@ static void checkCleanShutdown(const signal_result_t *result, int expected_statu
     require(result->first.callback_tid == result->first.main_tid, message);
 
     // Inside the async handler every graceful signal is blocked by sa_mask; the
-    // callback observing them unblocked proves it ran from worker 0's event loop
-    // and not from the handler's context.
+    // observer runs on the main thread after worker 0's loop has exited.
     snprintf(message, sizeof(message), "%s: the shutdown callback ran inside the async signal handler context", label);
     require(result->first.stop_signals_blocked == 0, message);
 
@@ -724,12 +762,16 @@ int main(void)
     checkCleanShutdown(&result, 128 + SIGINT, "SIGINT");
 
     // 4. A signal arriving after a programmatic success request but before
-    //    worker 0 begins teardown. Worker 0 is held busy until both control
-    //    bytes are in the self-pipe, so it drains the whole batch in one read:
-    //    the request coalesces into the in-flight shutdown, and the signal's
-    //    128 + signum wins over the initial zero deterministically.
+    //    worker 0 begins teardown raises the initial zero to 128 + signum.
     result = runSignalCase(kSignalCaseAfterSuccessRequest);
     checkCleanShutdown(&result, 128 + SIGTERM, "signal after success request");
+
+    result = runSignalCase(kSignalCaseObserverAfterSuccess);
+    checkCleanShutdown(&result, 128 + SIGTERM, "first signal during exit observer after success");
+    result = runSignalCase(kSignalCaseObserverAfterFailure);
+    checkCleanShutdown(&result, 7, "first signal during exit observer after failure");
+    result = runSignalCase(kSignalCaseDuringQuiesce);
+    checkCleanShutdown(&result, 128 + SIGTERM, "first signal during worker quiescence");
 
     // 5. A full pipe is only a saturated wake edge; the signal-safe mailbox is
     //    still translated into the durable request.
