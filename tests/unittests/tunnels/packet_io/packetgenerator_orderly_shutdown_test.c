@@ -123,6 +123,14 @@ static void fixtureSetup(packetgenerator_fixture_t *fixture)
     fixture->worker.loop = getWorkerLoop(0);
 }
 
+static void setElapsedSchedule(packetgenerator_tstate_t *state)
+{
+    // Both packets must be due before feedback arrives, even on a freshly booted runner.
+    const uint64_t now_ms    = getHRTimeUs() / 1000U;
+    state->duration_ms       = 1;
+    state->schedule_start_ms = (now_ms > 2U) ? (now_ms - 2U) : 0;
+}
+
 static void fixtureTeardown(packetgenerator_fixture_t *fixture)
 {
     packetgeneratorTunnelOnWorkerQuiesce(fixture->sender, 0, wwLifecycleProcessShutdown());
@@ -220,9 +228,7 @@ static void caseReentrantFinishStopsReadyBatch(unsigned feedback, bool final_pac
     packetgenerator_tstate_t       *state = tunnelGetState(fixture.sender);
     packetgenerator_worker_state_t *slot  = &fixture.worker_slots[0];
 
-    const uint64_t now_ms    = getHRTimeUs() / 1000U;
-    state->duration_ms       = 1;
-    state->schedule_start_ms = (now_ms > 2U) ? (now_ms - 2U) : 0;
+    setElapsedSchedule(state);
     slot->packet_index_begin = 0;
     slot->packet_index_end   = 2;
     slot->next_packet_index  = 0;
@@ -289,8 +295,8 @@ static void casePauseAndResume(bool stop)
     packetgenerator_worker_state_t *slot  = &fixture.worker_slots[0];
     packetgenerator_tstate_t       *state = tunnelGetState(fixture.sender);
     slot->packet_index_begin              = 0;
-    state->schedule_start_ms              = 0;
-    fixture.next->fnPayloadU              = pauseFromFirstPacket;
+    setElapsedSchedule(state);
+    fixture.next->fnPayloadU = pauseFromFirstPacket;
     tunnelPacketPrevDownstreamPause(fixture.next, fixture.packet_line);
     packetgeneratorStartWorker(&fixture.worker, fixture.sender, NULL, NULL);
     twfRequireEqualU32(fixture.trace.next_payload, 0, "startup ignored an early Pause");
