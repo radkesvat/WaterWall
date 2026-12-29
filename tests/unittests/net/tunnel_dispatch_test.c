@@ -2389,6 +2389,46 @@ static void closeBeforeDrain(tunnel_t *t, line_t *l)
 #include "tunnel_dispatch_managed.h"
 #include "tunnel_dispatch_wake.h"
 
+static input_result_t queueArrivals(tunnel_t *sink, line_t *packet, input_t *input)
+{
+    inputDrop(input);
+    for (unsigned i = 0; i < 3 * kTunnelDispatchQuantum; ++i)
+        tunnelPacketPrevDownstreamPause(sink, packet);
+    return kInputReady;
+}
+
+static void submitArrivals(wevent_t *event)
+{
+    tunnel_t *sink = event->userdata;
+    sendPacket(sink, tunnelchainGetWorkerPacketLine(sink->chain, 0));
+}
+
+static void caseSustainedArrivals(twf_worker_env_t *env, tunnel_t *source, tunnel_t *sink, line_t *packet)
+{
+    twfSetCase("a packet line that gets more than one quantum per turn is still emptied");
+    enum
+    {
+        kArrivals = 3 * kTunnelDispatchQuantum,
+        kTurns    = 32
+    };
+    source->fnPacketPauseD = countFiller;
+    sink->fnPayloadU       = queueArrivals;
+    filler_count           = 0;
+    unsigned emptied       = 0;
+    for (unsigned turn = 0; turn < kTurns; ++turn)
+    {
+        wevent_t event = {.cb = submitArrivals, .userdata = sink};
+        twfRequire(wloopPostEvent(env->loop, &event) && wloopProcessEvents(env->loop, 0) >= 0,
+                   "could not run an arrival turn");
+        emptied += ! lineRunnableEventCount(packet);
+    }
+    twfRequire(emptied, "service fell behind for good, so a producer that waits for an empty queue would starve");
+    while (wloopDeferPending(&env->worker.dispatch.wake))
+        twfRequire(wloopProcessEvents(env->loop, 0) >= 0, "could not drain the last arrivals");
+    twfRequire(filler_count == kTurns * kArrivals && twfLineRefCount(packet) == 1,
+               "sustained arrivals lost an event or retained a reference");
+}
+
 static void casePacketAndStop(twf_worker_env_t *env)
 {
     twfSetCase("mixed packet and normal line fixture");
@@ -2408,6 +2448,7 @@ static void casePacketAndStop(twf_worker_env_t *env)
     line_t         *packet  = tunnelchainGetWorkerPacketLine(chain, 0);
     twfRequirePacketHold(packet);
     casePacketOrder(source, first, sink, packet);
+    caseSustainedArrivals(env, source, sink, packet);
     twfSetCase("packet bytes, persistent lifetime and pending work at quiescence");
     sink->fnPayloadU    = queuePacketBurst;
     sink->onLineCleanup = cleanupDuringPacketBurst;

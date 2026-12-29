@@ -329,7 +329,8 @@ static void caseReadyLineOrder(twf_worker_env_t *env)
         {
             twfRequire(boundary.observed && filler_count == kTunnelDispatchQuantum - 1,
                        "quiet decision did not run within its independent allowance");
-            for (unsigned used = kTunnelDispatchQuantum - 1; used < boundary.submitted; used += kTunnelDispatchQuantum)
+            // Every pass over the same backlog serves as much as all earlier ones.
+            for (unsigned used = kTunnelDispatchQuantum - 1; used < boundary.submitted; used = 2 * used + 1)
             {
                 twfRequire(filler_count == used && wloopDeferPending(&env->worker.dispatch.wake),
                            "the busy suffix lost its turn or its continuation");
@@ -537,10 +538,11 @@ static void caseFeedbackAcrossClose(twf_worker_env_t *env, feedback_case_t mode)
 
     wevent_t event = {.cb = submitFeedbackBurst};
     twfRequire(wloopPostEvent(env->loop, &event), "could not post feedback burst");
-    for (unsigned n = 0; n < max(busy, quiet); n += quantum)
+    // A busy suffix gets more events per pass. Decisions keep their budget.
+    for (unsigned n = 0, total = quantum; n < quiet || total / 2 < busy; n += quantum, total *= 2)
     {
         twfRequire(wloopProcessEvents(env->loop, 0) >= 0, "failed to dispatch feedback burst");
-        const unsigned delivered = min(n + quantum, busy);
+        const unsigned delivered = min(total, busy);
         const unsigned decisions = min(n + quantum, quiet);
         const unsigned closes    = mode == kCloseDuringFifo ? delivered / quantum : (mode == kCloseDuringFeedback);
         twfRequire(boundary.notifications == closes, "wrong count of inline socket notifications");

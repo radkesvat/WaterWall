@@ -1637,9 +1637,12 @@ static void driveNormal(void *userdata)
     wloop_t           *loop     = worker->loop;
     assert(! dispatch->active && ! dispatch->driving);
     const bool yielded = wloopDeferPending(&dispatch->wake);
-    unsigned   events  = yielded ? 0 : kTunnelDispatchQuantum;
+    unsigned   events  = 0;
     if (! yielded)
+    {
+        events                  = max(dispatch->granted, (unsigned) kTunnelDispatchQuantum);
         dispatch->progress_left = kTunnelDispatchQuantum;
+    }
     size_t allowance = 2U * kTunnelPayloadHandoffBytes;
     for (;;)
     {
@@ -1660,7 +1663,13 @@ static void driveNormal(void *userdata)
     }
     dispatch->driving = false;
     loop->on_boundary = NULL;
-    if (queueHasEntries(&dispatch->runnable) || queueHasEntries(&dispatch->progress_ready))
+    const bool more   = queueHasEntries(&dispatch->runnable) || queueHasEntries(&dispatch->progress_ready);
+    if (! more)
+        dispatch->granted = 0;
+    else if (! yielded && ! events)
+        dispatch->granted =
+            dispatch->granted ? min(2U * dispatch->granted, (unsigned) kTunnelDispatchCatchUp) : kTunnelDispatchQuantum;
+    if (more)
     {
         if (! wloopDeferPending(&dispatch->wake) && ! wloopDefer(loop, &dispatch->wake, resumeDispatch, worker))
         {

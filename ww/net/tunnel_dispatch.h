@@ -8,7 +8,10 @@ enum
 {
     // Each eligible exit has separate budgets for deliveries and progress callbacks.
     // Only the scheduled fairness wake can resume a yielded suffix.
-    kTunnelDispatchQuantum = 64
+    kTunnelDispatchQuantum = 64,
+    // One loop iteration can admit more events than a quantum. From the third pass
+    // in a row that uses up its events, each has twice as many as the one before.
+    kTunnelDispatchCatchUp = 4096
 };
 
 void tunnelDispatchQuiesce(worker_t *worker);
