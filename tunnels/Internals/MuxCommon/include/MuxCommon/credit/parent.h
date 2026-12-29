@@ -54,6 +54,7 @@ void     muxCreditDrainSessions(mux_credit_worker_t *worker);
 bool     muxCreditReady(const mux_credit_parent_t *credit);
 bool     muxCreditCanAttach(const mux_credit_parent_t *credit);
 uint32_t muxCreditCount(const mux_credit_parent_t *credit);
+size_t   muxCreditClosingCount(const mux_credit_parent_t *credit);
 /* At parent loss, does this CID still owe part of an incoming DATA body? */
 bool muxCreditHasIncompleteData(const mux_credit_parent_t *credit, mux_cid_t cid);
 

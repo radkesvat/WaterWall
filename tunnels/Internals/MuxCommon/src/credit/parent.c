@@ -235,6 +235,19 @@ uint32_t muxCreditCount(const mux_credit_parent_t *p)
     return (uint32_t) mux_session_map_t_size(&p->sessions);
 }
 
+size_t muxCreditClosingCount(const mux_credit_parent_t *p)
+{
+    // A rejected Open can also wait for DONE without ever having a child.
+    size_t count = 0;
+    c_foreach(it, mux_session_map_t, p->sessions)
+    {
+        const mux_session_t *s = it.ref->second;
+        if (s->closing && s->attached_once)
+            ++count;
+    }
+    return count;
+}
+
 bool muxCreditCanAttach(const mux_credit_parent_t *p)
 {
     const uint32_t slots = p->received ? p->tx.limits.slots : p->local.slots;

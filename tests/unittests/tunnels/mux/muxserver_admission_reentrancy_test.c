@@ -14,6 +14,7 @@
 #include "MuxCommon/credit/wire.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/payload_gate.h"
+#include "loggers/network_logger.h"
 #include "mux_deadline_clock.h"
 #include "mux_selector_cases.h"
 #include "muxserver_fixture.h"
@@ -54,6 +55,31 @@ typedef struct muxserver_admission_fixture_s
 } muxserver_admission_fixture_t;
 
 static muxserver_admission_fixture_t *g_server_fixture = NULL;
+static size_t                         pending_closes;
+
+static void captureParentStats(int level, const char *message, int length)
+{
+    if (level != LOG_LEVEL_INFO || length <= 0)
+        return;
+    // Logger handlers receive a byte span. Both fields are in the prefix.
+    char         prefix[512];
+    const size_t count = MIN_SIZE((size_t) length, sizeof(prefix) - 1);
+    memoryCopy(prefix, message, count);
+    prefix[count] = '\0';
+    if (! strstr(prefix, "MuxServer: main line stats"))
+        return;
+    const char *field = strstr(prefix, "children-close-pending=");
+    twfRequire(field && sscanf(field, "children-close-pending=%zu", &pending_closes) == 1,
+               "main line stats omitted pending child closes");
+}
+
+static void requirePendingCloses(mux_line_t *parent, size_t expected)
+{
+    const muxserver_tstate_t *ts = tunnelGetState(parent->t);
+    pending_closes               = SIZE_MAX;
+    muxLogParentStats(parent, ts->flow_control, ts->selector_source, ts->adaptive_window);
+    twfRequire(pending_closes == expected, "main line stats miscounted pending child closes");
+}
 
 static uint64_t serverMemoryNow(void *userdata)
 {
@@ -134,6 +160,7 @@ static void fixtureSetup(muxserver_admission_fixture_t *fixture, uint32_t captur
     tunnelBind(fixture->mux, fixture->next);
 
     muxserver_tstate_t *ts                = tunnelGetState(fixture->mux);
+    ts->flow_control                         = kMuxReactive;
     ts->limits.child_buffer_limit            = kMuxDefaultChildBufferLimit;
     ts->limits.child_buffer_resume_threshold = kMuxDefaultChildBufferResumeThreshold;
     ts->limits.parent_buffer_limit           = kMuxDefaultParentBufferLimit;
@@ -1009,6 +1036,7 @@ static void caseOpenDataClose(bool credit, unsigned feedback, unsigned close_cas
     {
         twfRequire(lineIsAlive(f.service) && ! f.trace.next_payload && ! f.trace.next_finish,
                    "Credit Data or Close overtook the Pause from service Init");
+        requirePendingCloses(state, 1);
         tunnelReleaseInput(f.next, f.service, true);
         muxTestSettle();
         twfRequire(lineIsAlive(f.service) && f.trace.next_payload == 1 && ! f.trace.next_finish,
@@ -1023,6 +1051,7 @@ static void caseOpenDataClose(bool credit, unsigned feedback, unsigned close_cas
                        lineQueuedCost(f.service, true).charge == muxChildQueueUsage(state->parent_state).charge &&
                        f.service->close_deadline_ms,
                    "queued Init did not protect the blocked first frame and its ordered close");
+        requirePendingCloses(state, 1);
         if (close_case == kServiceExpired)
             muxAdvanceToDeadline(f.service);
         if (close_case == kServiceLost)
@@ -1035,6 +1064,7 @@ static void caseOpenDataClose(bool credit, unsigned feedback, unsigned close_cas
         twfRequire(tunnelFinishIsDeferred(f.next, f.service) && f.service->close_deadline_ms &&
                        f.trace.next_payload == 1 && f.trace.next_finish == 1,
                    "empty gate withheld Finish or its deadline");
+        requirePendingCloses(state, 1);
         tunnelCompleteFinish(f.next, f.service);
     }
     muxTestSettle();
@@ -1042,11 +1072,13 @@ static void caseOpenDataClose(bool credit, unsigned feedback, unsigned close_cas
                    ! lineIsAlive(f.service) && ! state->children_count &&
                    muxChildQueueUsage(state->parent_state).charge == 0,
                "peer Close did not settle the service once");
+    requirePendingCloses(state, credit ? 1 : 0);
     twfReleaseObservedLine(f.service);
     if (credit)
     {
         sendFrame(&f, parent, 37, kMuxFlagDone, 0);
         twfRequire(! muxCreditCount(state->parent_state->credit), "DONE retained the closed session");
+        requirePendingCloses(state, 0);
     }
     twfRequire(lineCanStartWork(parent, f.mux) && ! f.trace.prev_finish, "service shutdown killed the carrier");
     fixtureTeardown(&f);
@@ -1055,6 +1087,10 @@ static void caseOpenDataClose(bool credit, unsigned feedback, unsigned close_cas
 
 int main(void)
 {
+    logger_t *logger = createNetworkLogger(NULL, false);
+    twfRequire(logger != NULL, "failed to create MuxServer statistics logger");
+    loggerSetLevel(logger, LOG_LEVEL_INFO);
+    loggerSetHandler(logger, captureParentStats);
     for (unsigned i = 63; i <= 65; ++i)
     {
         for (unsigned scenario = kServicePause; scenario <= kServiceLost; ++scenario)
@@ -1098,6 +1134,7 @@ int main(void)
     caseChildInitCanDestroyParent();
     caseClosedCidCannotAffectReuse();
 
+    networkloggerDestroy();
     printf("muxserver_admission_reentrancy_test: all cases passed\n");
     return 0;
 }

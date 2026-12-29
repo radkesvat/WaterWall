@@ -138,6 +138,7 @@ static void caseCreditRejectionAndReuse(void)
     twfRequire(f.trace.next_init == 1 && f.trace.next_payload == 0, "rejected Open reached the service");
     twfRequire(state->children_count == 0 && muxCreditCount(state->parent_state->credit) == 1,
                "rejected session lost its terminal record or retained a line");
+    requirePendingCloses(state, 0);
     sendFrame(&f, parent, 1, kMuxFlagClose, 0);
     twfRequire(f.trace.capture_len >= 2U * kMuxFrameLength, "missing DONE after rejection");
     requireCreditFrame(&f, f.trace.capture_len - kMuxFrameLength, 1, kMuxFlagDone, 0);

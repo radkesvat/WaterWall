@@ -1,6 +1,7 @@
-#include "MuxCommon/mux_pressure.h"
+#include "MuxCommon/mux_line.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_flow_advanced.h"
 
 static void observe(mux_pressure_queue_t *peak, mux_pressure_queue_t sample)
 {
@@ -159,7 +160,7 @@ void muxPressureHandoff(mux_pressure_t *p, mux_cid_t cid)
          getHRTimeUs());
 }
 
-void muxPressureStats(const mux_pressure_t *p)
+static void logPressureStats(const mux_pressure_t *p)
 {
     if (! p->output)
         return;
@@ -190,4 +191,64 @@ void muxPressureStats(const mux_pressure_t *p)
          p->blocked,
          (unsigned long long) blockedTime(p, getHRTimeUs()),
          p->peak_window);
+}
+
+void muxLogParentStats(mux_line_t *parent, uint8_t flow_control, uint8_t selector_source, bool adaptive_window)
+{
+    assert(! parent->is_child);
+    mux_parent_state_t *state             = parent->parent_state;
+    const bool          upstream          = muxToCarrierUpstream(parent);
+    uint32_t            child_read_paused = 0, child_write_paused = 0;
+    uint32_t            parent_write_paused = 0, peer_flow_paused = 0;
+    for (mux_line_t *child = parent->child_next; child; child = child->child_next)
+    {
+        if (muxChildSourcePaused(&child->child_flow, true) || tunnelInputAwaitingResume(child->t, child->l, upstream))
+            ++child_read_paused;
+        if (tunnelConsumerPaused(child->t, child->l, ! upstream))
+            ++child_write_paused;
+        if (child->child_flow.parent_write_paused)
+            ++parent_write_paused;
+        if (child->child_flow.peer_flow_paused)
+            ++peer_flow_paused;
+    }
+
+    const mux_parent_output_t *output = &state->output;
+    const wid_t                wid    = lineGetWID(parent->l);
+    const uint64_t             now_us = wloopNowLoopRunTime(getWorkerLoop(wid));
+    LOGI("%s: main line stats wid=%u children-count=%u wire-session-count=%u children-close-pending=%zu "
+         "childs-read-paused=%u childs-write-paused=%u "
+         "parent-child-queue-charge=%zu parent-input-queue-charge=%zu "
+         "parent-output-queued-bytes=%zu parent-output-queue-charge=%zu parent-output-queue-items=%zu "
+         "parent-transport-paused=%s parent-sources-throttled=%s "
+         "children-parent-write-paused=%u children-peer-flow-paused=%u "
+         "parent-output-throttle-ms=%llu parent-output-last-throttle-ms=%llu "
+         "parent-write-buffer-pause-threshold=%u parent-write-buffer-resume-threshold=%u parent-write-buffer-limit=%u "
+         "flow-control=%s wire-version=%u selector-source=%s adaptive-window=%s node=%s",
+         upstream ? "MuxClient" : "MuxServer",
+         (unsigned int) wid,
+         parent->children_count,
+         state->credit ? muxCreditCount(state->credit) : parent->children_count,
+         state->credit ? muxCreditClosingCount(state->credit) : muxReactiveClosingCount(state->receive),
+         child_read_paused,
+         child_write_paused,
+         muxChildQueueUsage(state).charge,
+         state->credit ? muxCreditAssemblyCharge(state->credit) : state->assembly_charge,
+         (size_t) muxOutputBytes(output),
+         muxOutputCharge(output),
+         (size_t) muxOutputCount(output),
+         boolToYesNo(tunnelConsumerPaused(parent->t, parent->l, upstream)),
+         boolToYesNo(output->sources_throttled),
+         parent_write_paused,
+         peer_flow_paused,
+         (unsigned long long) muxParentOutputThrottleMS(output, now_us),
+         (unsigned long long) (output->last_throttle_us / 1000),
+         state->limits->parent_write_pause_threshold,
+         state->limits->parent_write_resume_threshold,
+         state->limits->parent_write_limit,
+         muxFlowControlName(flow_control),
+         (unsigned) flow_control,
+         muxSelectorSourceName(selector_source),
+         boolToYesNo(adaptive_window),
+         muxNodeLabel(tunnelGetNode(parent->t)));
+    logPressureStats(&state->pressure);
 }

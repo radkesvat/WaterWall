@@ -1,17 +1,13 @@
 #include "structure.h"
-
-#include "loggers/network_logger.h"
+#include "tunnel_startup.h"
 
 void muxserverTunnelUpstreamInit(tunnel_t *t, line_t *parent_l)
 {
-    address_context_t *destination = lineGetDestinationAddressContext(parent_l);
-    if (lineSelectInputTransport(t, parent_l, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, parent_l, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, parent_l);
         return;
     }
-    addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     muxserver_tstate_t *ts = tunnelGetState(t);
     if (! muxMemoryReserveParent(&ts->memory_budget, tunnelGetNode(t)))

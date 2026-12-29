@@ -356,7 +356,8 @@ static void caseBorrowedTransfer(bool refuse)
     pq_tstate_t *ts                       = tunnelGetState(f.mux);
     pq_state_t  *parent                   = lineGetState(f.parent_l, f.mux);
     parent->connection_id                 = kTestChildCid;
-    ts->worker_states[0].unsatisfied_line = f.parent_l;
+    parent->parent_state->selection_slot  = &ts->worker_states[0].selectable_parent;
+    *parent->parent_state->selection_slot = f.parent_l;
     f.mux->fnInitU                        = muxclientTunnelUpstreamInit;
     f.hops[0]->fnInitU                    = pqInitWithReply;
     const size_t cost                     = pooledBufferCharge(f.env.pool, true) + tunnelQueuedEventSize();

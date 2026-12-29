@@ -2,7 +2,6 @@
 add_library(MuxClient STATIC
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     instance/stop.c
                     common/helpers.c

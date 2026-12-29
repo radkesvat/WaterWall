@@ -22,7 +22,6 @@ typedef struct mux_writer_wait_s mux_writer_wait_t;
 typedef enum
 {
     kMuxChildCloseOpen,
-    kMuxChildClosePeerDraining,
     kMuxChildCloseParentGonePending,
     kMuxChildCloseParentGoneDraining,
     kMuxChildCloseLocalPending,
@@ -151,6 +150,7 @@ void muxInitLine(mux_line_t *ls, const mux_limits_t *limits, mux_memory_budget_t
 void muxInitCredit(mux_line_t *parent, mux_credit_worker_t *worker, mux_memory_budget_t *budget, bool keepalive,
                    bool adaptive);
 void muxDestroyLine(mux_line_t *ls, mux_memory_budget_t *budget);
+void muxLogParentStats(mux_line_t *parent, uint8_t flow_control, uint8_t selector_source, bool adaptive_window);
 void muxFinishParentInput(mux_line_t *parent);
 void muxProtocolProgress(tunnel_t *t, line_t *line);
 

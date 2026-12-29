@@ -374,6 +374,13 @@ and has no role in flow-control progress.
 Use `wire-session-count` to see occupied slots. In Reactive Mux it matches
 `children-count`. In Credit Mux it includes closing records, and
 `childs-read-paused` includes writers waiting for wire credit.
+
+`children-close-pending` counts children still closing. In Reactive Mux
+this includes writers draining their final input and lines that WaterWall
+is finishing after their CID was released. In Credit Mux it includes
+closing sessions waiting for DONE. Rejected Opens occupy wire slots
+but never count as closing children.
+
 `pressure stats` reports peak child and carrier queue usage in bytes,
 charge and entries. The `pending-controls` field counts control entries
 awaiting handoff at Mux in Reactive Mux and CIDs awaiting feedback in

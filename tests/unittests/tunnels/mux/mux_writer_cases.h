@@ -164,6 +164,9 @@ static void caseWriterShortage(bool below_resume, bool established, bool close_s
     }
     else
         pqPauseAt = 1;
+    const mux_receive_group_t *group = child->parent->parent_state->receive;
+    twfRequire(muxReactiveClosingCount(group) == (size_t) close_source,
+               "pending closes did not distinguish a deferred Finish from a blocked writer");
     pqReleaseParent(&f);
     if (! close_source)
     {
@@ -186,6 +189,7 @@ static void caseWriterShortage(bool below_resume, bool established, bool close_s
                    (! close_source || frames[data + 1].flags == kMuxFlagClose) && ! muxOutputCharge(pqOutput(&f)) &&
                    pqRetries == ! close_source,
                "the accepted writer, requested retry or ordered Close was lost or duplicated");
+    twfRequire(muxReactiveClosingCount(group) == 0, "delivered final write left a pending child close");
     fixtureTeardown(&f);
 }
 

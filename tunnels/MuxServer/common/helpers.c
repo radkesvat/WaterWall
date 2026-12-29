@@ -256,92 +256,11 @@ void muxserverRefreshChildIdle(tunnel_t *t, muxserver_lstate_t *child_ls)
         worker_state->child_idle_table, child_ls->child_idle_item, ts->active_child_idle_timeout_ms);
 }
 
-typedef struct muxserver_parent_stats_s
-{
-    uint32_t parent_write_paused;
-    uint32_t peer_flow_paused;
-    uint32_t child_read_paused;
-    uint32_t child_write_paused;
-    uint32_t children_close_pending;
-} muxserver_parent_stats_t;
-
-static void muxserverCollectParentStats(muxserver_lstate_t *parent_ls, muxserver_parent_stats_t *stats)
-{
-    memoryZero(stats, sizeof(*stats));
-
-    for (muxserver_lstate_t *child_ls = parent_ls->child_next; child_ls != NULL; child_ls = child_ls->child_next)
-    {
-        if (muxChildSourcePaused(&child_ls->child_flow, true) ||
-            tunnelInputAwaitingResume(child_ls->t, child_ls->l, false))
-        {
-            stats->child_read_paused++;
-        }
-        if (child_ls->child_flow.parent_write_paused)
-        {
-            stats->parent_write_paused++;
-        }
-        if (child_ls->child_flow.peer_flow_paused)
-            stats->peer_flow_paused++;
-        if (tunnelConsumerPaused(child_ls->t, child_ls->l, true))
-        {
-            stats->child_write_paused++;
-        }
-        if (child_ls->close_state == kMuxChildClosePeerDraining)
-        {
-            stats->children_close_pending++;
-        }
-    }
-}
-
 static void muxserverParentStatsLogTask(tunnel_t *t, line_t *parent_l)
 {
-    muxserver_tstate_t *ts        = tunnelGetState(t);
-    muxserver_lstate_t *parent_ls = lineGetState(parent_l, t);
-
-    assert(ts->log_main_line_stats && ! parent_ls->is_child);
-
-    muxserver_parent_stats_t stats;
-    muxserverCollectParentStats(parent_ls, &stats);
-
-    mux_parent_output_t *output = &parent_ls->parent_state->output;
-    const uint64_t       now_us = wloopNowLoopRunTime(getWorkerLoop(lineGetWID(parent_l)));
-    LOGI("MuxServer: main line stats wid=%u children-count=%u wire-session-count=%u children-close-pending=%u "
-         "childs-read-paused=%u childs-write-paused=%u "
-         "parent-child-queue-charge=%zu parent-input-queue-charge=%zu "
-         "parent-output-queued-bytes=%zu parent-output-queue-charge=%zu parent-output-queue-items=%zu "
-         "parent-transport-paused=%s parent-sources-throttled=%s "
-         "children-parent-write-paused=%u children-peer-flow-paused=%u "
-         "parent-output-throttle-ms=%llu parent-output-last-throttle-ms=%llu "
-         "parent-write-buffer-pause-threshold=%u parent-write-buffer-resume-threshold=%u parent-write-buffer-limit=%u "
-         "flow-control=%s wire-version=%u selector-source=%s adaptive-window=%s node=%s",
-         (unsigned int) lineGetWID(parent_l),
-         parent_ls->children_count,
-         parent_ls->parent_state->credit ? muxCreditCount(parent_ls->parent_state->credit) : parent_ls->children_count,
-         stats.children_close_pending,
-         stats.child_read_paused,
-         stats.child_write_paused,
-         muxChildQueueUsage(parent_ls->parent_state).charge,
-         parent_ls->parent_state->credit ? muxCreditAssemblyCharge(parent_ls->parent_state->credit)
-                                         : parent_ls->parent_state->assembly_charge,
-         (size_t) muxOutputBytes(output),
-         muxOutputCharge(output),
-         (size_t) muxOutputCount(output),
-         boolToYesNo(tunnelConsumerPaused(t, parent_l, false)),
-         boolToYesNo(output->sources_throttled),
-         stats.parent_write_paused,
-         stats.peer_flow_paused,
-         (unsigned long long) muxParentOutputThrottleMS(output, now_us),
-         (unsigned long long) (output->last_throttle_us / 1000),
-         ts->limits.parent_write_pause_threshold,
-         ts->limits.parent_write_resume_threshold,
-         ts->limits.parent_write_limit,
-         muxFlowControlName(ts->flow_control),
-         (unsigned) ts->flow_control,
-         muxSelectorSourceName(ts->selector_source),
-         boolToYesNo(ts->adaptive_window),
-         muxNodeLabel(tunnelGetNode(t)));
-    muxPressureStats(&parent_ls->parent_state->pressure);
-
+    muxserver_tstate_t *ts = tunnelGetState(t);
+    assert(ts->log_main_line_stats);
+    muxLogParentStats(lineGetState(parent_l, t), ts->flow_control, ts->selector_source, ts->adaptive_window);
     muxserverScheduleParentStatsLog(t, parent_l);
 }
 

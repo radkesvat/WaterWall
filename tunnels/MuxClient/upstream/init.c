@@ -1,17 +1,13 @@
 #include "structure.h"
-
-#include "loggers/network_logger.h"
+#include "tunnel_startup.h"
 
 void muxclientTunnelUpstreamInit(tunnel_t *t, line_t *child_l)
 {
-    address_context_t *destination = lineGetDestinationAddressContext(child_l);
-    if (lineSelectInputTransport(t, child_l, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, child_l, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, child_l);
         return;
     }
-    addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     muxclient_lstate_t *child_ls = lineGetState(child_l, t);
     // The Init frame protects this borrowed child. Publish its state before

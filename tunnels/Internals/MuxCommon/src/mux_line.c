@@ -332,7 +332,7 @@ mux_line_t *muxFindChildByConnectionId(mux_line_t *parent, mux_cid_t cid)
 bool muxDetachCreditChild(mux_line_t *child, mux_memory_budget_t *budget)
 {
     mux_parent_state_t *state = child->parent->parent_state;
-    assert(child->close_state == kMuxChildCloseOpen || child->close_state == kMuxChildClosePeerDraining);
+    assert(child->close_state == kMuxChildCloseOpen);
     assert(! child->deferred_close.line);
     const bool upstream   = ! muxToCarrierUpstream(child->parent);
     const bool departed   = tunnelStreamReaderGone(child->t, child->l, upstream);

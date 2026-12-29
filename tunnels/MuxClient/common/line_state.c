@@ -18,7 +18,7 @@ static void muxclientCheckIdle(tunnel_t *t, line_t *parent_l)
     muxclient_tstate_t *ts     = tunnelGetState(t);
     muxclient_lstate_t *parent = lineGetState(parent_l, t);
     if (parent->children_count == 0 && muxclientParentShouldCloseWhenIdle(ts, parent))
-        muxclientCloseIdleExhaustedParentLine(t, ts, lineGetWID(parent_l), parent_l, parent);
+        muxclientCloseIdleExhaustedParent(parent);
 }
 
 static const mux_role_t muxclientRole = {

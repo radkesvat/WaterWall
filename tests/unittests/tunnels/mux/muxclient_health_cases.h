@@ -226,6 +226,7 @@ static void caseParentSoftReplacement(bool blocked_output)
     fixtureFinishChild(&f, first);
     twfRequire(! lineIsAlive(old_parent) && ts->worker_states[0].stall_retired_parents == 0,
                "expired retired parent waited for Resume after its final child left");
+    twfRequire(ts->fixed_parent_lines[0] == replacement, "old parent cleanup cleared its replacement's fixed slot");
     lineUnref(old_parent);
     line_t *fourth = fixtureOpenChild(&f);
     twfRequire(((muxclient_lstate_t *) lineGetState(fourth, f.mux))->parent->l != replacement,
@@ -544,7 +545,7 @@ static void caseParentProbeOtherModes(uint8_t mode)
     healthTime(&f, 10000);
     const uint32_t before_init = f.trace.next_init;
     healthTick(f.mux);
-    twfRequire(parent->selection_retired && ts->worker_states[0].unsatisfied_line == NULL && lineIsAlive(child) &&
+    twfRequire(parent->selection_retired && ts->worker_states[0].selectable_parent == NULL && lineIsAlive(child) &&
                    f.trace.next_init == before_init,
                "paused non-fixed parent did not retire on the worker timer");
     line_t             *second      = fixtureOpenChild(&f);

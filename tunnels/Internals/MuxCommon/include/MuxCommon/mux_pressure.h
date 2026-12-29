@@ -72,4 +72,3 @@ void muxPressureLocal(mux_pressure_t *p, mux_pressure_child_t *child, mux_cid_t 
                       mux_pressure_queue_t queue, const mux_parent_output_t *output);
 void muxPressurePeer(mux_pressure_t *p, mux_pressure_child_t *child, mux_cid_t cid, uint8_t flag, uint64_t committed);
 void muxPressureHandoff(mux_pressure_t *p, mux_cid_t cid);
-void muxPressureStats(const mux_pressure_t *p);

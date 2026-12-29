@@ -130,9 +130,7 @@ static void muxclientPongDeadlineExpired(void *userdata)
     }
     else
     {
-        assert(state->selection_slot != NULL && *state->selection_slot == l);
-        muxclient_tstate_t *ts = tunnelGetState(t);
-        muxclientRetireUnresponsiveParent(t, ts, lineGetWID(l), state->selection_slot);
+        muxclientRetireUnresponsiveParent(t, l);
         if (muxParentActive(t, l) && ! parent->selection_retired && state->awaiting_pong)
         {
             /* Retirement capacity can be occupied. Retry without moving the

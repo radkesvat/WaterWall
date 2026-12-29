@@ -24,6 +24,17 @@ struct mux_receive_binding_s
     bool               refused;
 };
 
+size_t muxReactiveClosingCount(const mux_receive_group_t *group)
+{
+    // Close can retire the CID while WW still owes delivery or Finish.
+    // A writer draining its final input keeps the CID until cleanup.
+    size_t count = 0;
+    for (const mux_receive_binding_t *binding = group->head; binding; binding = binding->next)
+        if (! binding->child || tunnelFinishIsDeferred(group->owner, binding->line))
+            ++count;
+    return count;
+}
+
 void muxReactiveWorkerCheck(const mux_reactive_worker_t *worker)
 {
     if (UNLIKELY(worker->bindings || worker->detached_count || worker->blocked_count || worker->blocked_charge))
@@ -277,7 +288,7 @@ void muxReactiveCloseChild(mux_line_t *child)
     mux_line_t *parent  = child->parent;
     line_t     *carrier = parent->l;
     tunnel_t   *t       = child->t;
-    child->close_state  = kMuxChildClosePeerDraining;
+    child->close_state  = kMuxChildCloseLocalPending;
     muxLeaveConnection(child);
     endChild(t, child->l, muxToCarrierUpstream(parent));
     muxReactiveWakeWriter(parent);

@@ -203,14 +203,14 @@ static void caseCounterParentRetiresOnlyOnNextSelection(void)
     muxclient_lstate_t *parent_ls    = first_ls->parent;
     muxclient_lstate_t *second_ls    = lineGetState(second_child, fixture.mux);
     twfRequire(second_ls->parent == parent_ls, "counter capacity split children before exhaustion");
-    twfRequire(! parent_ls->selection_retired && ts->worker_states[0].unsatisfied_line == first_parent,
+    twfRequire(! parent_ls->selection_retired && ts->worker_states[0].selectable_parent == first_parent,
                "counter parent retired before another selection was needed");
 
     line_t             *third_child = fixtureOpenChild(&fixture);
     muxclient_lstate_t *third_ls    = lineGetState(third_child, fixture.mux);
     line_t             *new_parent  = third_ls->parent->l;
     twfRequire(parent_ls->selection_retired, "counter-exhausted parent was not retired on the next selection");
-    twfRequire(new_parent != first_parent && ts->worker_states[0].unsatisfied_line == new_parent,
+    twfRequire(new_parent != first_parent && ts->worker_states[0].selectable_parent == new_parent,
                "counter mode selected its retired parent again");
 
     fixtureFinishChild(&fixture, first_child);
@@ -220,7 +220,7 @@ static void caseCounterParentRetiresOnlyOnNextSelection(void)
     twfRequireEqualU32(fixture.trace.next_finish,
                        parent_finishes_before + 1U,
                        "retired counter parent did not close through the owned-parent path");
-    twfRequire(ts->worker_states[0].unsatisfied_line == new_parent,
+    twfRequire(ts->worker_states[0].selectable_parent == new_parent,
                "retired parent close displaced the replacement selection");
     fixtureTeardown(&fixture);
 }
@@ -238,14 +238,14 @@ static void caseTimerParentRetiresOnlyOnNextSelection(void)
     line_t             *first_parent = parent_ls->l;
     parent_ls->creation_epoch        = 0;
     ts->concurrency_duration         = 1;
-    twfRequire(! parent_ls->selection_retired && ts->worker_states[0].unsatisfied_line == first_parent,
+    twfRequire(! parent_ls->selection_retired && ts->worker_states[0].selectable_parent == first_parent,
                "expired timer parent retired without a selection request");
 
     line_t             *second_child = fixtureOpenChild(&fixture);
     muxclient_lstate_t *second_ls    = lineGetState(second_child, fixture.mux);
     line_t             *new_parent   = second_ls->parent->l;
     twfRequire(parent_ls->selection_retired, "expired timer parent was not retired on the next selection");
-    twfRequire(new_parent != first_parent && ts->worker_states[0].unsatisfied_line == new_parent,
+    twfRequire(new_parent != first_parent && ts->worker_states[0].selectable_parent == new_parent,
                "timer mode selected its retired parent again");
 
     const uint32_t parent_finishes_before = fixture.trace.next_finish;
@@ -368,14 +368,14 @@ static void caseHardCapIndependentOfMode(uint8_t mode, const char *case_name)
     line_t             *old_parent_l = old_parent->l;
     twfRequire(second_ls->parent == old_parent, "the first two children did not share the selected parent");
     twfRequireEqualU32(old_parent->children_count, 2, "the selected parent did not reach the exact hard cap");
-    twfRequire(! old_parent->selection_retired && ts->worker_states[0].unsatisfied_line == old_parent_l,
+    twfRequire(! old_parent->selection_retired && ts->worker_states[0].selectable_parent == old_parent_l,
                "the parent retired merely because its second child reached the cap");
 
     line_t             *third_child = fixtureOpenChild(&fixture);
     muxclient_lstate_t *third_ls    = lineGetState(third_child, fixture.mux);
     muxclient_lstate_t *new_parent  = third_ls->parent;
     twfRequire(old_parent->selection_retired, "the capped parent did not retire when new capacity was requested");
-    twfRequire(new_parent != old_parent && ts->worker_states[0].unsatisfied_line == new_parent->l,
+    twfRequire(new_parent != old_parent && ts->worker_states[0].selectable_parent == new_parent->l,
                "the third child reused the capped or retired parent");
 
     fixtureFinishChild(&fixture, first_child);
@@ -390,7 +390,7 @@ static void caseHardCapIndependentOfMode(uint8_t mode, const char *case_name)
     twfRequireEqualU32(fixture.trace.next_finish,
                        parent_finishes_before + 1U,
                        "retired parent's final child did not close it through the owned-parent path");
-    twfRequire(ts->worker_states[0].unsatisfied_line == new_parent->l,
+    twfRequire(ts->worker_states[0].selectable_parent == new_parent->l,
                "retired parent destruction displaced the current replacement parent");
     fixtureTeardown(&fixture);
 }
@@ -713,7 +713,7 @@ static void caseShutdownInventory(uint8_t mode, unsigned order, unsigned reentra
     muxclientTunnelOnWorkerStop(fixture.mux, 0, wwLifecycleProcessShutdown());
     twfRequire(! lineIsAlive(parent_a) && ! lineIsAlive(parent_b), "owner drain left a parent alive");
     twfRequire(ts->worker_states[0].owned_parents == NULL, "owner inventory survived drain");
-    twfRequire(ts->worker_states[0].unsatisfied_line == NULL, "selected parent survived drain");
+    twfRequire(ts->worker_states[0].selectable_parent == NULL, "selected parent survived drain");
     twfRequire(! g_shutdown_other_parent && g_shutdown_other_closed == (reentrant == 1),
                "carrier cleanup did not distinguish a live sibling from the retiring carrier");
     muxReactiveWorkerCheck(&ts->worker_states[0].reactive);
@@ -733,7 +733,7 @@ static void caseInitClosesInventoriedParent(void)
     fixture.prev->fnFinishD   = shutdownSourceFinish;
     line_t             *child = fixtureOpenChild(&fixture);
     muxclient_tstate_t *ts    = tunnelGetState(fixture.mux);
-    twfRequire(ts->worker_states[0].owned_parents == NULL && ts->worker_states[0].unsatisfied_line == NULL,
+    twfRequire(ts->worker_states[0].owned_parents == NULL && ts->worker_states[0].selectable_parent == NULL,
                "Init failure retained parent publication");
     twfRequire(! lineIsAlive(child), "failed Init did not finish source child");
     fixtureTeardown(&fixture);
@@ -824,8 +824,8 @@ static void caseWorkerDrainIsLocal(uint8_t flow_control)
             muxclient_lstate_t *parent = lineGetState(parents[instance][wid], mux);
             muxclientLinestateInitialize(mux, parent, parents[instance][wid], false, 0);
             muxclientRegisterParent(ts, parent);
-            ts->worker_states[wid].unsatisfied_line = parents[instance][wid];
-            parent->parent_state->selection_slot    = &ts->worker_states[wid].unsatisfied_line;
+            ts->worker_states[wid].selectable_parent = parents[instance][wid];
+            parent->parent_state->selection_slot     = &ts->worker_states[wid].selectable_parent;
             tunnelNextUpstreamInit(mux, parents[instance][wid]);
             if (flow_control == kMuxCredit)
             {
@@ -1063,7 +1063,7 @@ static void caseIdleParentWaitsForOutput(uint8_t mode, bool stop)
                "last-child Finish lost parent output ownership");
     twfRequire(f.trace.next_payload == 0, "final Close bypassed parent Pause");
     if (mode != kConcurrencyModeFixedConnectionsCount)
-        twfRequire(ts->worker_states[0].unsatisfied_line == NULL && parent_state->selection_retired,
+        twfRequire(ts->worker_states[0].selectable_parent == NULL && parent_state->selection_retired,
                    "pending idle parent stayed selectable");
     if (stop)
     {

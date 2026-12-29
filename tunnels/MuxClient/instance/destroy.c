@@ -19,7 +19,7 @@ void muxclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
             LOGF("MuxClient: destroy observed undelivered child notifications on worker %u", wid);
             abortProgramNow(1);
         }
-        if (UNLIKELY(ts->worker_states[wid].owned_parents != NULL || ts->worker_states[wid].unsatisfied_line != NULL ||
+        if (UNLIKELY(ts->worker_states[wid].owned_parents != NULL || ts->worker_states[wid].selectable_parent != NULL ||
                      ts->worker_states[wid].credit.parents != NULL || ts->worker_states[wid].credit.timer != NULL ||
                      ts->worker_states[wid].credit.due_head != NULL || ts->worker_states[wid].credit.due_tail != NULL ||
                      ts->worker_states[wid].stall_retired_parents != 0 ||
