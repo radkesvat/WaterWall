@@ -419,9 +419,10 @@ def udp_balancing_config(mode, endpoint):
             policy["servers"] = [endpoint]
         if mode == "chain":
             policy["dns-next"] = "dns-out"
+    # Absolute names keep the host's search domains out of the query list, even after NXDOMAIN.
     settings = {"balance-mode": "packet", "dns-behaviour": policy,
                 "addresses": [{"address": address, "port": SERVICE, "weight": 1}
-                              for address in (HOST, "udp-balance.test", "absent-balance.test", "tcp-balance.test")]}
+                              for address in (HOST, "udp-balance.test.", "absent-balance.test.", "tcp-balance.test.")]}
     nodes = [node("in", "UdpListener", {"address": HOST, "port": APP}, "out"),
              node("out", "UdpConnector", settings)]
     if mode == "chain":
