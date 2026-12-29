@@ -138,8 +138,9 @@ static void testStaticWriteReceipts(void)
     udpsock_t           socket    = {.io = io, .idle_tables = tables, .listener_fd = wioGetFD(io)};
     sockaddr_u          local     = *wioGetLocaladdrU(io);
     discard             tosSetCurrentWorker(1);
+    const uint64_t      base = twfRealTimeMS() + 1;
+    twfSetTimeMS(base);
     local_idle_table_t *table = udpsockGetWorkerIdleTable(&socket);
-    localidletableTestSetNowMS(table, 100);
     line_t            *lines[2];
     local_idle_item_t *items[2];
     for (unsigned i = 0; i < 2; ++i)
@@ -166,14 +167,25 @@ static void testStaticWriteReceipts(void)
     twfRequire(activity_sends == 1 && items[1]->expire_at_ms == initial && twfLineRefCount(lines[1]) == refs,
                "failed empty datagram refreshed inactivity or retained a line");
     activity_error = 0;
-    tunnelPrevDownstreamPayload(next, lines[1], bufferpoolGetSmallBuffer(env.pools[1]));
-    tosPumpWorker(&env, 0);
-    twfRequire(activity_sends == 2 && items[1]->expire_at_ms == initial && twfLineRefCount(lines[1]) == refs + 1,
-               "socket worker modified a peer deadline on the remote worker");
-    tosPumpWorker(&env, 1);
-    twfRequire(items[0]->expire_at_ms == initial && items[1]->expire_at_ms > initial &&
-                   items[1]->expire_at_ms <= 100 + kUdpKeepExpireTime && twfLineRefCount(lines[1]) == refs,
-               "static successful empty write did not refresh only its own peer");
+    // The origin can collect a receipt in a turn that sampled its clock
+    // before the send, or receive it later. Each worker's samples advance.
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        const uint64_t sent     = base + (i ? 30 : 20);
+        const uint64_t origin   = base + (i ? 40 : 10);
+        const uint64_t previous = items[1]->expire_at_ms;
+        tunnelPrevDownstreamPayload(next, lines[1], bufferpoolGetSmallBuffer(env.pools[1]));
+        twfSetTimeMS(sent);
+        tosPumpWorker(&env, 0);
+        twfRequire(activity_sends == 2 + i && items[1]->expire_at_ms == previous &&
+                       twfLineRefCount(lines[1]) == refs + 1,
+                   "socket worker modified a peer deadline on the remote worker");
+        twfSetTimeMS(origin);
+        tosPumpWorker(&env, 1);
+        twfRequire(items[0]->expire_at_ms == initial && items[1]->expire_at_ms == sent + kUdpKeepExpireTime &&
+                       twfLineRefCount(lines[1]) == refs,
+                   "static UDP receipt did not preserve the exact send deadline for its peer");
+    }
     tunnelPrevDownstreamPayload(next, lines[0], bufferpoolGetSmallBuffer(env.pools[1]));
     tosPumpWorker(&env, 0);
     localidletableTestSetNowMS(table, initial);
@@ -191,16 +203,17 @@ static void testStaticWriteReceipts(void)
     workerMessagesCloseAdmission(&env.workers[1]);
     tunnelPrevDownstreamPayload(next, lines[1], bufferpoolGetSmallBuffer(env.pools[1]));
     tosPumpWorker(&env, 0);
-    twfRequire(activity_sends == 4 && items[1]->expire_at_ms == active && twfLineRefCount(lines[1]) == refs,
+    twfRequire(activity_sends == 5 && items[1]->expire_at_ms == active && twfLineRefCount(lines[1]) == refs,
                "refused receipt leaked an origin hold or refreshed the timer");
     discard tosSetCurrentWorker(0);
     workerMessagesCloseAdmission(&env.workers[0]);
     discard tosSetCurrentWorker(1);
     tunnelPrevDownstreamPayload(next, lines[1], bufferpoolGetSmallBuffer(env.pools[1]));
-    twfRequire(activity_sends == 4 && items[1]->expire_at_ms == active && twfLineRefCount(lines[1]) == refs,
+    twfRequire(activity_sends == 5 && items[1]->expire_at_ms == active && twfLineRefCount(lines[1]) == refs,
                "a refused post affected the live association");
     socketmanagerDrainUdpSocketForWorker(&socket, 1);
     twfReleaseObservedLine(lines[1]);
+    twfSetTimeMS(0);
     discard tosSetCurrentWorker(0);
     wioClose(io);
     twfRequireNoLeakedBuffers();

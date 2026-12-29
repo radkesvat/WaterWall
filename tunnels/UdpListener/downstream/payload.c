@@ -7,10 +7,11 @@ static void recordReply(tunnel_t *t, line_t *line, uint64_t sent_ms)
     udplistener_lstate_t *ls = lineGetState(line, t);
     if (ls->idle_handle == NULL)
         return; // A peer expiry can precede a cross-worker receipt.
-    const uint64_t now   = wloopNowMonotonicMS(getCurrentWorkerLoop());
-    const uint64_t delay = now > sent_ms ? now - sent_ms : 0;
-    if (delay < kUdpKeepExpireTime)
-        localidletableKeepIdleItemForAtleast(ls->idle_handle->table, ls->idle_handle, kUdpKeepExpireTime - delay);
+    // The origin worker may have sampled its clock before the socket worker sent the reply.
+    const uint64_t now      = wloopNowMonotonicMS(getCurrentWorkerLoop());
+    const uint64_t deadline = sent_ms > UINT64_MAX - kUdpKeepExpireTime ? UINT64_MAX : sent_ms + kUdpKeepExpireTime;
+    if (deadline > now)
+        localidletableKeepIdleItemForAtleast(ls->idle_handle->table, ls->idle_handle, deadline - now);
 }
 
 input_result_t udplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
