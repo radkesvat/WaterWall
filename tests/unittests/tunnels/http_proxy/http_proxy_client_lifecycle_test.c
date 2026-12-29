@@ -1555,7 +1555,7 @@ static void limitsAndTimers(void)
     settleClient();
     static const char start[] = "\r\n\r\n200001\r\n";
     const char       *body    = strstr(sent, start);
-    require(body, "missing size of the complete chunk");
+    require(body != NULL, "missing size of the complete chunk");
     body += sizeof(start) - 1;
     require(! lineIsAlive(line) && ! line->aborting && finishes == 1 && writes == 6 &&
                 strspn(body, "X") == large_upload && ! stringCompare(body + large_upload, "\r\n0\r\n\r\n") &&
