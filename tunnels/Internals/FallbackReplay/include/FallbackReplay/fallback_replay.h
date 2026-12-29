@@ -17,26 +17,21 @@ typedef enum fallback_replay_result_e
     kFallbackReplayRefused
 } fallback_replay_result_e;
 
-/* WW retains the transcript in the server's upstream input. A scheduled
- * task and a writer retry never own the same turn. */
+/* WW holds the selected route and the transcript. Only publish the replay
+ * policy when the selected edge accepts output, including behind queued Init. */
 typedef struct fallback_replay_s
 {
     const fallback_replay_config_t *config;
-    tunnel_t                       *branch;
     bool                            task_pending;
-    bool                            initialized;
 } fallback_replay_t;
 
-/* Publish the fallback phase before the selected Init. Leave the original
- * transcript unread until that branch has accepted Init. */
-void fallbackReplayBegin(fallback_replay_t *replay, line_t *line, tunnel_t *branch,
-                         const fallback_replay_config_t *config);
-void fallbackReplayMarkInitialized(fallback_replay_t *replay);
+/* Publish the server's fallback phase before entering this helper. Select
+ * the branch and submit the unread transcript in one protected turn. */
+fallback_replay_result_e fallbackReplayStart(fallback_replay_t *replay, tunnel_t *owner, line_t *line, tunnel_t *branch,
+                                             const fallback_replay_config_t *config, LineTaskFnNoBuf task);
 
-/* Use from the owner's protected frame. Initial and delayed batches include
- * all delivered bytes. Later zero-delay input forwards its original segment. */
-fallback_replay_result_e fallbackReplayInitDone(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
-                                                LineTaskFnNoBuf task);
+/* Delayed batches include all delivered bytes. Later zero-delay input
+ * forwards its original segment. */
 fallback_replay_result_e fallbackReplaySubmit(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
                                               LineTaskFnNoBuf task);
 

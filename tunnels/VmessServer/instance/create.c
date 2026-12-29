@@ -494,7 +494,7 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
     t->onQuiesceRequest = vmessserverAuthOnQuiesceRequest;
     t->onWorkerQuiesce  = vmessserverAuthOnWorkerQuiesce;
     t->onWorkerStop     = vmessserverAuthOnWorkerStop;
-    t->onPrepare        = &vmessserverTunnelOnPrepair;
+    t->onPrepare          = &vmessserverTunnelOnPrepare;
     t->onProtocolProgress = vmessserverProgress;
     t->onLineCleanup    = vmessserverCleanup;
     t->onDestroy        = &vmessserverTunnelDestroy;

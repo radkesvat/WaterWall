@@ -1,10 +1,9 @@
 add_library(VlessServer STATIC
     instance/create.c
     instance/destroy.c
-    instance/api.c
     instance/node.c
     instance/chain.c
-    instance/prepair.c
+    instance/prepare.c
     common/input.c
     common/fallback.c
     common/auth.c

@@ -394,7 +394,7 @@ tunnel_t *trojanserverTunnelCreate(node_t *node)
     t->fnEstD     = &trojanserverTunnelDownstreamEst;
     t->fnPayloadD      = &trojanserverTunnelDownstreamPayload;
 
-    t->onPrepare = &trojanserverTunnelOnPrepair;
+    t->onPrepare          = &trojanserverTunnelOnPrepare;
     t->onProtocolProgress = trojanserverProgress;
     t->onLineCleanup = trojanserverCleanup;
     t->onDestroy = &trojanserverTunnelDestroy;

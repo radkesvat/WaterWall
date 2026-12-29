@@ -5,26 +5,6 @@
 #include "tunnel_flow_advanced.h"
 #include "wfrand.h"
 
-void fallbackReplayBegin(fallback_replay_t *replay, line_t *line, tunnel_t *branch,
-                         const fallback_replay_config_t *config)
-{
-    assert(lineIsAlive(line) && lineIsOnCurrentWorker(line));
-    assert(replay->branch == NULL && config != NULL && branch != NULL);
-    replay->config = config;
-    replay->branch = branch;
-
-    address_context_t *destination = lineGetDestinationAddressContext(line);
-    if (addresscontextClassifyTransport(destination) == kAddressContextTransportNone &&
-        ! addresscontextDestinationIsPinned(destination))
-        addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
-}
-
-void fallbackReplayMarkInitialized(fallback_replay_t *replay)
-{
-    assert(replay->branch != NULL && ! replay->initialized);
-    replay->initialized = true;
-}
-
 static fallback_replay_result_e scheduleBatch(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
                                               LineTaskFnNoBuf task)
 {
@@ -43,65 +23,87 @@ static fallback_replay_result_e scheduleBatch(fallback_replay_t *replay, tunnel_
     return kFallbackReplayOk;
 }
 
-static bool sendPiece(tunnel_t *branch, line_t *line, input_t *input)
+static fallback_replay_result_e discardBatch(tunnel_t *owner, line_t *line)
+{
+    input_t *input = tunnelInput(owner, line, true);
+    while (inputHasItem(input))
+        inputDrop(input);
+    return kFallbackReplayGone;
+}
+
+static bool sendPiece(tunnel_t *owner, line_t *line, input_t *input)
 {
     stream_input_t *stream = inputStream(input);
     const size_t    amount = min(streamAvailable(stream), kTunnelPayloadHandoffBytes);
     sbuf_t         *piece  = amount ? streamTakeBytes(stream, amount) : inputTake(input);
     if (piece == NULL)
         return false;
-    tunnelUpstreamPayload(branch, line, piece);
+    tunnelNextUpstreamPayload(owner, line, piece);
     return ! line->aborting;
 }
 
 /* Initial replay without a delay and the terminal flush are admitted batches.
  * Neither waits for a new writer turn. A large batch still uses bounded sends. */
-static fallback_replay_result_e sendBatch(fallback_replay_t *replay, tunnel_t *owner, line_t *line)
+static fallback_replay_result_e sendBatch(tunnel_t *owner, line_t *line)
 {
     input_t *input = tunnelInput(owner, line, true);
     while (inputHasItem(input))
     {
-        if (! sendPiece(replay->branch, line, input))
+        if (! sendPiece(owner, line, input))
             return kFallbackReplayGone;
     }
     return kFallbackReplayOk;
 }
 
-fallback_replay_result_e fallbackReplayInitDone(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
-                                                LineTaskFnNoBuf task)
+fallback_replay_result_e fallbackReplayStart(fallback_replay_t *replay, tunnel_t *owner, line_t *line, tunnel_t *branch,
+                                             const fallback_replay_config_t *config, LineTaskFnNoBuf task)
 {
-    assert(replay->initialized);
-    if (replay->config->delay_ms)
+    assert(lineIsAlive(line) && lineIsOnCurrentWorker(line));
+    assert(replay->config == NULL && config != NULL && branch != NULL);
+    address_context_t *destination = lineGetDestinationAddressContext(line);
+    if (addresscontextClassifyTransport(destination) == kAddressContextTransportNone &&
+        ! addresscontextDestinationIsPinned(destination))
+        addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
+
+    lineMarkFallback(line);
+    tunnelSelectUpstreamInit(owner, line, branch);
+    /* Queued Init accepts ordered output. An inline refusal seals this
+     * edge before the server sees the reverse Finish. */
+    if (! tunnelCanSend(owner, line, true))
+        return discardBatch(owner, line);
+
+    replay->config = config;
+    if (config->delay_ms)
         return scheduleBatch(replay, owner, line, task);
-    return sendBatch(replay, owner, line);
+    return sendBatch(owner, line);
 }
 
 fallback_replay_result_e fallbackReplaySubmit(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
                                               LineTaskFnNoBuf task)
 {
-    /* The branch may have closed during Init after submitting a nested
-     * upload. That upload can enter before the queued reverse Finish. */
-    if (! replay->initialized)
-    {
-        input_t *input = tunnelInput(owner, line, true);
-        while (inputHasItem(input))
-            inputDrop(input);
-        return kFallbackReplayGone;
-    }
+    /* A nested upload can enter before the branch's reverse Finish.
+     * Discard refused input and never arm a timer for a sealed edge. */
+    if (replay->config == NULL)
+        return discardBatch(owner, line);
     if (replay->config->delay_ms)
-        return scheduleBatch(replay, owner, line, task);
+        return tunnelOutputSealed(owner, line, true) ? discardBatch(owner, line)
+                                                     : scheduleBatch(replay, owner, line, task);
 
     inputForward(tunnelInput(owner, line, true));
     return line->aborting ? kFallbackReplayGone : kFallbackReplayOk;
 }
 
-static fallback_replay_result_e writeBatch(fallback_replay_t *replay, tunnel_t *owner, line_t *line)
+fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_t *owner, line_t *line)
 {
+    if (replay->config == NULL)
+        return kFallbackReplayGone;
+    replay->task_pending = false;
+
     input_t          *input    = tunnelInput(owner, line, true);
     tunnel_progress_t progress = tunnelWriteUpstream(owner, line);
     if (progress == kTunnelFlowProceed && inputHasItem(input))
     {
-        if (! sendPiece(replay->branch, line, input))
+        if (! sendPiece(owner, line, input))
             return kFallbackReplayGone;
 
         /* Keep any suffix due now. Never start a second timer or release
@@ -121,18 +123,10 @@ static fallback_replay_result_e writeBatch(fallback_replay_t *replay, tunnel_t *
     return kFallbackReplayOk;
 }
 
-fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_t *owner, line_t *line)
-{
-    if (! replay->initialized)
-        return kFallbackReplayGone;
-    replay->task_pending = false;
-    return writeBatch(replay, owner, line);
-}
-
 void fallbackReplayCloseFromPrev(fallback_replay_t *replay, tunnel_t *owner, line_t *line)
 {
-    if (replay->initialized)
-        discard sendBatch(replay, owner, line);
+    if (replay->config != NULL)
+        discard sendBatch(owner, line);
 }
 
 void fallbackReplayDestroy(fallback_replay_t *replay)

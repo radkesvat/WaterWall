@@ -1033,6 +1033,32 @@ static void testAuthentication(void)
     twfRequire(! lineIsAlive(f.line) && f.fallback_inits == 0, "late bad CRLF fell back after authentication");
     end();
 }
+static void onTcpReplyDuringInit(tunnel_t *t, line_t *l)
+{
+    onInit(t, l);
+    tunnelPrevDownstreamPayload(t, l, bytes("banner", 6, true, 320));
+    tunnelCloseFrom(t, l);
+    twfRequire(! f.calls_down && ! f.finishes, "reverse traffic interrupted TCP Init");
+}
+
+static void testTcpReplyDuringInit(void)
+{
+    twfSetCase("TCP backend replies and closes during Init before Est");
+    begin(false, false, 128);
+    f.auto_est      = false;
+    f.next->fnInitU = onTcpReplyDuringInit;
+    uint8_t  wire[320];
+    uint32_t length = request(wire, 0, false);
+    wire[length++]  = 'A';
+    tunnelNextUpstreamPayload(f.prev, f.line, bytes(wire, length, true, 320));
+    twfRequire(f.inits == 1 && ! f.ests && ! f.calls_up && f.calls_down == 1 && f.down_len == 6 &&
+                   memoryEqual(f.down, "banner", 6),
+               "TCP handoff lost the queued banner or sent the tail to a closed backend");
+    twfRequire(! lineIsAlive(f.line) && ! f.line->aborting && f.finishes == 1 && ! f.branch_finishes,
+               "TCP handoff lost or reflected the backend Finish");
+    end();
+}
+
 static void testReentrancy(void)
 {
     twfSetCase("TCP/fallback Init and Est barriers, producer permission and callback death");
@@ -2175,6 +2201,7 @@ int main(void)
     testRequests();
     testCredentialSnapshots();
     testAuthentication();
+    testTcpReplyDuringInit();
     testReentrancy();
     testUdpFrames();
     testUdpNestedRetention();

@@ -4,12 +4,6 @@
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
 
-bool trojanserverIsUdp(const trojanserver_lstate_t *ls)
-{
-    return ls->line_kind == kTrojanServerLineKindClient &&
-           (ls->phase == kTrojanServerPhaseUdpWaitPacket || ls->phase == kTrojanServerPhaseUdpEstablished);
-}
-
 void trojanserverScheduleInput(trojanserver_lstate_t *client)
 {
     tunnel_t *t     = client->tunnel;
@@ -67,7 +61,6 @@ input_result_t trojanserverDrainUdp(tunnel_t *t, line_t *l, trojanserver_lstate_
             lineReuseBuffer(l, body);
             continue;
         }
-        ls->phase = kTrojanServerPhaseUdpEstablished;
         ++ls->pending_udp;
         trojanserver_lstate_t *destination = lineGetState(remote, t);
         ++destination->pending_udp;
@@ -90,27 +83,6 @@ void trojanserverFinishUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
     }
     ls->orderly_finish = true;
     tunnelCompleteFinish(t, l);
-}
-
-void trojanserverOnNextEstablished(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls)
-{
-    if (ls->line_kind == kTrojanServerLineKindUdpRemote)
-    {
-        line_t *client_l = ls->client_line;
-        if (! client_l || ! tunnelDispatchAdmitCallback(client_l, t))
-            return;
-        ls->phase                     = kTrojanServerPhaseUdpEstablished;
-        trojanserver_lstate_t *client = lineGetState(client_l, t);
-        if (! client->prev_est_sent)
-        {
-            client->prev_est_sent = true;
-            tunnelPrevDownstreamEst(t, client_l);
-        }
-        return;
-    }
-    if (ls->phase == kTrojanServerPhaseTcpConnecting)
-        ls->phase = kTrojanServerPhaseTcpEstablished;
-    tunnelPrevDownstreamEst(t, l);
 }
 
 void trojanserverReconcileSource(tunnel_t *t, trojanserver_lstate_t *client)

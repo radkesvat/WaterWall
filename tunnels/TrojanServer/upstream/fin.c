@@ -10,7 +10,7 @@ void trojanserverTunnelUpstreamFinish(tunnel_t *t, line_t *l)
     }
     if (tunnelInputHasItem(t, l, true))
     {
-        if (! trojanserverIsUdp(ls))
+        if (ls->line_kind != kTrojanServerLineKindClient || ls->phase != kTrojanServerPhaseUdp)
         {
             tunnelFailLine(t, l);
             return;

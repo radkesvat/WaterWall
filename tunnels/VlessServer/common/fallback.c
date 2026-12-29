@@ -1,5 +1,4 @@
 #include "internal.h"
-#include "tunnel_flow_advanced.h"
 
 static bool vlessserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_result_e result)
 {
@@ -28,12 +27,8 @@ bool vlessserverStartFallback(tunnel_t *t, line_t *l)
         tunnelCloseFrom(t, l);
         return false;
     }
-    fallbackReplayBegin(&ls->fallback, l, ts->fallback_tunnel, &ts->fallback_replay_config);
-    ls->phase = kVlessServerPhaseFallback;
-    lineMarkFallback(l);
-    tunnelSelectUpstreamInit(t, l, ts->fallback_tunnel);
-    if (! lineCanStartWork(l, t))
-        return false;
-    fallbackReplayMarkInitialized(&ls->fallback);
-    return vlessserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, vlessserverFallbackTask));
+    ls->phase                             = kVlessServerPhaseFallback;
+    const fallback_replay_result_e result = fallbackReplayStart(
+        &ls->fallback, t, l, ts->fallback_tunnel, &ts->fallback_replay_config, vlessserverFallbackTask);
+    return vlessserverFallbackResult(t, l, result);
 }

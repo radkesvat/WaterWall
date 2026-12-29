@@ -102,7 +102,7 @@ line_t *trojanserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, troj
     trojanserverLinestateInitialize(remote, t, line, kTrojanServerLineKindUdpRemote);
     remote->client_line = client_l;
     remote->remote_key  = key;
-    remote->phase       = kTrojanServerPhaseUdpConnecting;
+    remote->phase       = kTrojanServerPhaseUdp;
     lineRef(client_l);
     /* The client already carries this account after earlier authentication layers. */
     lineCopyIngressContext(line, client_l);

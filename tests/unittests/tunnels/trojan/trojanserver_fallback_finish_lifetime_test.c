@@ -389,6 +389,25 @@ static void caseZeroDelayStartupPreservesFifo(bool independent)
     fixtureDestroyClosedLine(&fixture);
 }
 
+static void caseBranchRefusesInit(void)
+{
+    twfSetCase("TrojanServer preserves an orderly Init refusal when scheduling is unavailable");
+    trojanserver_fallback_fixture_t fixture;
+    fixtureSetupUnselected(&fixture);
+    tunnelHoldPressure(fixture.prev, fixture.line, false);
+    fixture.fallback.inject_during_init  = injectTrojanInitInput;
+    fixture.fallback.inject_on_held_init = injectTrojanBranchFinish;
+    g_fallback_finish_task.refuse        = true;
+    startFallbackWithProbe(&fixture, false);
+
+    twfRequire(! lineIsAlive(fixture.line) && ! fixture.line->aborting, "refused Init became a replay failure");
+    twfRequire(fixture.fallback.init_calls == 1 && ! fixture.fallback.payload_calls && ! fixture.fallback.finish_calls,
+               "refused fallback received a replay or a reflected Finish");
+    twfRequireEqualText(fixture.trace.seq, "f", "branch refusal failed to finish the source once");
+    releaseOwnerReference(&fixture);
+    fixtureDestroyClosedLine(&fixture);
+}
+
 static void caseSourceCloseDuringStartup(void)
 {
     for (unsigned root = 0; root < 2; ++root)
@@ -539,6 +558,7 @@ int main(void)
     caseOrdinaryDelayedBatchWaitsForResume();
     caseZeroDelayIsInlineAndRetainedBytesDoNotOvertake();
     caseNestedZeroDelayInputDrainsSynchronously();
+    caseBranchRefusesInit();
     caseSourceCloseDuringStartup();
     caseZeroDelayStartupPreservesFifo(false);
     caseZeroDelayStartupPreservesFifo(true);

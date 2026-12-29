@@ -3,7 +3,6 @@ add_library(TlsServer STATIC
                     ../Internals/TlsBufferBio/buffer_bio.c
                     instance/create.c
                     instance/destroy.c
-                    instance/api.c
                     instance/node.c
                     instance/chain.c
                     common/close.c

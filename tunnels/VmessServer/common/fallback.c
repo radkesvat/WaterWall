@@ -1,6 +1,5 @@
 #include "auth.h"
 #include "internal.h"
-#include "tunnel_flow_advanced.h"
 
 static bool vmessserverFallbackResult(tunnel_t *t, line_t *l, fallback_replay_result_e result)
 {
@@ -30,12 +29,8 @@ bool vmessserverStartFallback(tunnel_t *t, line_t *l)
         return false;
     }
     vmessserverAuthLineDetach(ls);
-    fallbackReplayBegin(&ls->fallback, l, ts->fallback_tunnel, &ts->fallback_replay_config);
-    ls->phase = kVmessServerPhaseFallback;
-    lineMarkFallback(l);
-    tunnelSelectUpstreamInit(t, l, ts->fallback_tunnel);
-    if (! lineCanStartWork(l, t))
-        return false;
-    fallbackReplayMarkInitialized(&ls->fallback);
-    return vmessserverFallbackResult(t, l, fallbackReplayInitDone(&ls->fallback, t, l, vmessserverFallbackTask));
+    ls->phase                             = kVmessServerPhaseFallback;
+    const fallback_replay_result_e result = fallbackReplayStart(
+        &ls->fallback, t, l, ts->fallback_tunnel, &ts->fallback_replay_config, vmessserverFallbackTask);
+    return vmessserverFallbackResult(t, l, result);
 }

@@ -15,7 +15,7 @@ input_result_t trojanserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t
     }
     if (ls->phase == kTrojanServerPhaseWaitInitial && ! trojanserverParseInitial(t, l, ls, input))
         return kInputReady;
-    if (trojanserverIsUdp(ls))
+    if (ls->phase == kTrojanServerPhaseUdp)
         return trojanserverDrainUdp(t, l, ls, inputStream(input), false);
     return kInputReady;
 }

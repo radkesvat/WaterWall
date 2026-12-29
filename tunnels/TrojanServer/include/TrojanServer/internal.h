@@ -20,11 +20,8 @@ input_result_t trojanserverDrainUdp(tunnel_t *t, line_t *l, trojanserver_lstate_
                                     bool finishing);
 void           trojanserverFinishUdp(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls);
 
-void trojanserverOnNextEstablished(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls);
-void                     trojanserverFallbackTask(tunnel_t *t, line_t *l);
-void                     trojanserverSendFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls);
-
-bool trojanserverIsUdp(const trojanserver_lstate_t *ls);
+void trojanserverFallbackTask(tunnel_t *t, line_t *l);
+void trojanserverSendFallbackPayload(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls);
 
 /* Shared implementation helpers; callbacks retain their directional admission. */
 void                       trojanserverApplyDestinationContext(line_t *l, const socks_address_t *target, bool udp);

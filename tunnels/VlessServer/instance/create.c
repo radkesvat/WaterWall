@@ -399,7 +399,7 @@ tunnel_t *vlessserverTunnelCreate(node_t *node)
     t->fnEstD        = &vlessserverTunnelDownstreamEst;
     t->fnPayloadD      = &vlessserverTunnelDownstreamPayload;
 
-    t->onPrepare = &vlessserverTunnelOnPrepair;
+    t->onPrepare = &vlessserverTunnelOnPrepare;
     t->onDestroy = &vlessserverTunnelDestroy;
 
     if (! nodeHasNext(node))

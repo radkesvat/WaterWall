@@ -2,7 +2,7 @@
 
 #include "loggers/network_logger.h"
 
-void vlessserverTunnelOnPrepair(tunnel_t *t)
+void vlessserverTunnelOnPrepare(tunnel_t *t)
 {
     vlessserver_tstate_t *ts = tunnelGetState(t);
 

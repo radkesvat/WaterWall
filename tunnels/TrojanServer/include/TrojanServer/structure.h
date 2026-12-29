@@ -44,11 +44,7 @@ typedef enum trojanserver_phase_e
     kTrojanServerPhaseClosing = 0,
     kTrojanServerPhaseWaitInitial,
     kTrojanServerPhaseFallback,
-    kTrojanServerPhaseTcpConnecting,
-    kTrojanServerPhaseTcpEstablished,
-    kTrojanServerPhaseUdpWaitPacket,
-    kTrojanServerPhaseUdpConnecting,
-    kTrojanServerPhaseUdpEstablished
+    kTrojanServerPhaseUdp
 } trojanserver_phase_t;
 
 typedef enum trojanserver_auth_result_e
@@ -94,7 +90,7 @@ typedef struct trojanserver_lstate_s
     trojanserver_line_kind_t line_kind;
     trojanserver_phase_t     phase;
 
-    bool prev_est_sent : 1; // Est has been sent toward prev on the client line.
+    bool transport_est_sent : 1; // Map the first backend Est to the UDP carrier.
 
     /* WW records the received level. These bits track the receiver
      * obligations on independently closing backend lines. */

@@ -4,7 +4,7 @@ add_library(VmessServer STATIC
     instance/api.c
     instance/node.c
     instance/chain.c
-    instance/prepair.c
+    instance/prepare.c
     common/input.c
     common/fallback.c
     common/replay.c

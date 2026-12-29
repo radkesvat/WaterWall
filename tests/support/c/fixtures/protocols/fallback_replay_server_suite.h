@@ -374,6 +374,67 @@ static void injectInputDuringInit(fallback_finish_fixture_t *fallback, line_t *l
     twfRequire(! g_fallback_finish_task.pending, "unfinished branch Init scheduled replay");
 }
 
+static void selectWithEarlierInput(void *userdata)
+{
+    fallback_server_fixture_t *fixture = userdata;
+    /* A protected root with runnable work queues the selected Init. The
+     * earlier upload waits outside the current transcript until we return. */
+    tunnelUpstreamPayload(fixture->node, fixture->line, fallbackFinishMakePayload(fixture->env.pool, "-next"));
+    selectServerFallback(fixture);
+    twfRequire(! fixture->fallback.init_calls && ! fixture->fallback.payload_calls,
+               "fallback Init bypassed earlier runnable input");
+}
+
+static void caseQueuedInit(void)
+{
+    twfSetCase("a queued fallback Init accepts the transcript before later input");
+    fallback_server_fixture_t fixture;
+    fixtureSetupUnselected(&fixture, 0);
+    retainInitialTranscript(&fixture);
+    fallbackFixtureTurn(fixture.node, fixture.line, selectWithEarlierInput, &fixture);
+    twfRequire(fixture.fallback.init_calls == 1 && fixture.fallback.payload_calls == 2,
+               "queued fallback Init lost or repeated a handoff");
+    twfRequireEqualText(
+        (const char *) fixture.fallback.received, "prefix-tail-next", "queued Init changed replay order");
+    closeFromPreviousOwner(&fixture);
+    releaseOwnerReference(&fixture);
+    fixtureDestroyClosedLine(&fixture);
+}
+
+static void refuseAfterNestedInput(fallback_finish_fixture_t *fallback, line_t *line)
+{
+    injectInputDuringInit(fallback, line);
+    tunnelCloseFrom(fallback->fallback, line);
+}
+
+static void selectRefusedFallback(void *userdata)
+{
+    fallback_server_fixture_t *fixture  = userdata;
+    const bool                 accepted = fallbackServerStartFallback(fixture->node, fixture->line);
+    twfRequire(! g_fallback_finish_task.pending, "refused Init scheduled the initial transcript");
+    twfRequire(! accepted, "a sealed fallback branch reported success");
+    twfRequire(! tunnelInputHasItem(fixture->node, fixture->line, true), "refused Init retained the transcript");
+}
+
+static void caseBranchRefusesInit(uint32_t delay_ms)
+{
+    twfSetCase("fallback Init queues nested input then refuses the transcript");
+    fallback_server_fixture_t fixture;
+    fixtureSetupUnselected(&fixture, delay_ms);
+    retainInitialTranscript(&fixture);
+    tunnelHoldPressure(fixture.prev, fixture.line, false);
+    fixture.fallback.inject_on_held_init = refuseAfterNestedInput;
+    fallbackFixtureTurn(fixture.node, fixture.line, selectRefusedFallback, &fixture);
+
+    twfRequire(fixture.fallback.init_calls == 1 && ! fixture.fallback.payload_calls && ! fixture.fallback.finish_calls,
+               "refused fallback received a replay or a reflected Finish");
+    twfRequire(! g_fallback_finish_task.pending, "nested input scheduled replay after branch refusal");
+    twfRequire(! lineIsAlive(fixture.line) && ! fixture.line->aborting, "branch refusal failed orderly teardown");
+    twfRequireEqualText(fixture.trace.seq, "f", "branch refusal failed to finish the source once");
+    releaseOwnerReference(&fixture);
+    fixtureDestroyClosedLine(&fixture);
+}
+
 static void caseInitialTranscriptWithNestedInitAndPayload(void)
 {
     twfSetCase("fallback initial transcript precedes nested Init and Payload input");
@@ -503,13 +564,23 @@ static void caseSourceCloseDuringPayload(uint32_t delay_ms)
     fixtureDestroyClosedLine(&fixture);
 }
 
-static void caseBranchFinishDuringInlinePayload(void)
+static void closeAfterNestedPayload(fallback_finish_fixture_t *fallback, line_t *line)
 {
-    twfSetCase("fallback inline branch Finish retires node state and owner line before return");
+    injectNestedPayload(fallback, line);
+    tunnelCloseFrom(fallback->fallback, line);
+}
+
+static void caseBranchFinishDuringPayload(uint32_t delay_ms)
+{
+    twfSetCase("branch Finish during replay prevents a new batch for earlier nested input");
     fallback_server_fixture_t fixture;
-    fixtureSetupWithDelay(&fixture, 0);
-    fixture.fallback.inject_during_payload = injectServerBranchFinish;
+    fixtureSetupWithDelay(&fixture, delay_ms);
+    fixture.fallback.inject_during_payload = closeAfterNestedPayload;
     tunnelNextUpstreamPayload(fixture.prev, fixture.line, fallbackFinishMakePayload(fixture.env.pool, "final"));
+    if (delay_ms)
+        fallbackFinishDriveDelayedTask();
+    twfRequire(! g_fallback_finish_task.pending, "nested input started a timer for a sealed branch");
+    twfRequireEqualU32(fixture.fallback.payload_calls, 1, "nested input reached a closed branch");
     twfRequire(! lineIsAlive(fixture.line), "branch Finish returned before owner line retirement");
     twfRequireLineStateZeroed(fixture.line, fixture.node, "branch Finish retained node state");
     twfRequireEqualU32(fixture.fallback.finish_calls, 0, "branch Finish was reflected toward its sender");
@@ -616,11 +687,15 @@ static void fallbackReplayRunServerSuite(void)
     caseZeroDelayWithoutBacklogDoesNotSchedule();
     caseAlreadyPausedCloseFlushesLocalBatch();
     caseInitialTranscriptWithNestedInitAndPayload();
+    caseQueuedInit();
+    caseBranchRefusesInit(7);
+    caseBranchRefusesInit(0);
     caseCloseFromEstAfterInit();
     caseCloseDuringHeldInit();
     caseDelayedPayloadReentrySchedulesAnotherTurn();
     caseScheduleRefusalClosesAndReleasesTranscript();
     caseSourceCloseDuringPayload(0);
     caseSourceCloseDuringPayload(7);
-    caseBranchFinishDuringInlinePayload();
+    caseBranchFinishDuringPayload(0);
+    caseBranchFinishDuringPayload(7);
 }

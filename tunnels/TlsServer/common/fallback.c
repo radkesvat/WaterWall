@@ -40,17 +40,9 @@ bool tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
     tlsserver_tstate_t *ts = tunnelGetState(t);
     assert(ts->fallback_tunnel != NULL && ! ls->fallback_mode);
 
-    fallbackReplayBegin(&ls->fallback, l, ts->fallback_tunnel, &ts->fallback_replay_config);
-    lineMarkFallback(l);
-    tlsserverDisarmHandshakeDeadline(ls);
     tlsserverLinestateRelease(ls);
-
-    /* Publish the selected branch and transcript before Init can admit later bytes. */
-    ls->fallback_mode = true;
-    tunnelSelectUpstreamInit(t, l, ts->fallback_tunnel);
-    if (! tunnelCanSend(t, l, true))
-        return false;
-    fallbackReplayMarkInitialized(&ls->fallback);
-    return tlsserverFallbackResult(
-        t, l, fallbackReplayInitDone(&ls->fallback, t, l, tlsserverDelayedFallbackPayloadTask));
+    ls->fallback_mode                     = true;
+    const fallback_replay_result_e result = fallbackReplayStart(
+        &ls->fallback, t, l, ts->fallback_tunnel, &ts->fallback_replay_config, tlsserverDelayedFallbackPayloadTask);
+    return tlsserverFallbackResult(t, l, result);
 }

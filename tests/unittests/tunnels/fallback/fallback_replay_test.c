@@ -106,15 +106,8 @@ static input_result_t replayInput(tunnel_t *owner, line_t *line, input_t *input)
         return kInputReady;
     twfRequire(inputStream(input) != NULL, "fallback was not a stream");
     fallback_replay_result_e result;
-    if (replay->branch == NULL)
-    {
-        fallbackReplayBegin(replay, line, fixture->branch.fallback, &fixture->config);
-        tunnelSelectUpstreamInit(owner, line, fixture->branch.fallback);
-        if (! tunnelCanSend(owner, line, true))
-            return kInputReady;
-        fallbackReplayMarkInitialized(replay);
-        result = fallbackReplayInitDone(replay, owner, line, replayTask);
-    }
+    if (! lineIsFallback(line))
+        result = fallbackReplayStart(replay, owner, line, fixture->branch.fallback, &fixture->config, replayTask);
     else
         result = fallbackReplaySubmit(replay, owner, line, replayTask);
     if (result == kFallbackReplayRefused)

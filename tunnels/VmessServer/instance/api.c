@@ -117,9 +117,3 @@ bool vmessserverRegisterApi(tunnel_t *t)
                                                        .execution             = kNodeApiCallingWorker}};
     return nodeApiRegister(t, operations, sizeof(operations) / sizeof(operations[0]));
 }
-
-api_result_t vmessserverTunnelApi(tunnel_t *instance, sbuf_t *message)
-{
-    discard instance;
-    return tunnelapiUnsupportedMessage(message);
-}

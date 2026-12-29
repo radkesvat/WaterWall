@@ -65,11 +65,10 @@ bool trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls,
     streamConsume(stream, kTrojanAddressOffset + target.consumed + kTrojanCrlfLen);
     if (command == kTrojanCmdUdpAssociate)
     {
-        ls->phase = kTrojanServerPhaseUdpWaitPacket;
+        ls->phase = kTrojanServerPhaseUdp;
         return true;
     }
     trojanserverApplyDestinationContext(l, &target, false);
-    ls->phase = kTrojanServerPhaseTcpConnecting;
     tunnelNextUpstreamInit(t, l);
     while (inputHasItem(input))
         inputForward(input);
