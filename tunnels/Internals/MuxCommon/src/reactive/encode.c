@@ -67,15 +67,21 @@ static mux_encode_result_t measure(const buffer_pool_t *pool, size_t length, siz
      * the storage sum also proves the full encoded length fits. */
     const size_t      full = length / kMuxMaxDataFrameLength;
     const size_t      tail = length % kMuxMaxDataFrameLength;
-    buffer_pool_fit_t large, small;
-    if (! bufferpoolQueryBestFit(pool, kMuxMaxDataFrameLength, encoding->padding, &large) ||
-        (tail && ! bufferpoolQueryBestFit(pool, tail, encoding->padding, &small)))
+    buffer_pool_fit_t large;
+    if (! bufferpoolQueryBestFit(pool, kMuxMaxDataFrameLength, encoding->padding, &large))
         return kMuxEncodeLimit;
-    const size_t last = tail ? small.allocation_charge : 0;
-    if (full > (SIZE_MAX - last) / large.allocation_charge)
+    size_t tail_charge = 0;
+    if (tail)
+    {
+        buffer_pool_fit_t small;
+        if (! bufferpoolQueryBestFit(pool, tail, encoding->padding, &small))
+            return kMuxEncodeLimit;
+        tail_charge = small.allocation_charge;
+    }
+    if (full > (SIZE_MAX - tail_charge) / large.allocation_charge)
         return kMuxEncodeLimit;
     encoding->full_charge = large.allocation_charge;
-    encoding->charge      = full * encoding->full_charge + last;
+    encoding->charge      = full * encoding->full_charge + tail_charge;
     encoding->slots       = full + (tail != 0);
     assert(encoding->charge >= encoded_length);
     return kMuxEncodeSuccess;
