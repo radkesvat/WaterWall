@@ -74,7 +74,7 @@ typedef struct streamtopackets_writer_s
 {
     buffer_queue_t   pending;
     buffer_budget_t  budget;
-    wloop_deferred_t wake;
+    tunnel_wake_t    wake;
     tunnel_t        *owner;
     line_t          *carrier;
 } streamtopackets_writer_t;

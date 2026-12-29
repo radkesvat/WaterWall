@@ -500,6 +500,14 @@ static void settleCopy(void *context, bool delivered)
     settleInput(&admission, delivered);
 }
 
+static void cancelReadyGrant(void *context)
+{
+    twf_payload_gate_t *gate = context;
+    line_t             *line = gate->line;
+    twfReleasePayload(gate);
+    closeHere(path[kC], line);
+}
+
 static void caseCopiedGrant(void)
 {
     twfSetCase("a queued grant survives its caller and moves with the direction budget");
@@ -508,6 +516,7 @@ static void caseCopiedGrant(void)
     {
         kDeliver,
         kCancel,
+        kLocalCancel,
         kShort,
         kOverflow
     };
@@ -545,6 +554,11 @@ static void caseCopiedGrant(void)
                            "the queued grant did not follow its buffer");
                 if (mode == kCancel)
                     tunnelFailLine(path[kC], line);
+                else if (mode == kLocalCancel)
+                {
+                    twfRequire(tunnelRunRoot(path[kC], line, cancelReadyGrant, &gate), "independent close refused");
+                    twfRequire(! line->dispatch_queue, "last copied grant left a retired line parked");
+                }
                 else
                 {
                     twfReleasePayload(&gate);

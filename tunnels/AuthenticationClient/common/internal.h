@@ -56,6 +56,7 @@ bool authenticationclientIdDetachedLocked(authenticationclient_tstate_t *ts, uin
 bool authenticationclientSendUsageBatch(tunnel_t *t, bool catchup);
 
 void authenticationclientResumeSync(tunnel_t *t);
+void authenticationclientSyncWake(void *context);
 
 bool authenticationclientAcknowledgeUsageBatch(tunnel_t *t, const uint8_t *data, uint32_t length);
 

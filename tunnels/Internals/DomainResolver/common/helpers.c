@@ -48,7 +48,7 @@ void domainresolverPrepareEndpoints(tunnel_t *resolver, line_t *line, address_co
     ls->endpoint_count = count;
 }
 
-static void openPath(tunnel_t *t, line_t *l, bool independent);
+static void openPath(tunnel_t *t, line_t *l);
 static void openResolvedPath(tunnel_t *t, line_t *l);
 static void submitLookup(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls);
 static void advanceEndpoints(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, bool independent);
@@ -63,25 +63,15 @@ static void replayPending(void *userdata)
     assert(ls->replay == replay);
     ls->replay = NULL;
     memoryFree(replay);
-    // A loop wake can outlive the deadline while startup input holds Finish.
-    if (tunnelDispatchAdmitCallback(l, t))
-    {
-        /* A loop wake owns no line reference. A same-direction admission
-         * failure can retire this slot during an independent replay. */
-        lineRef(l);
-        if (action == kDomainResolverSubmitLookup)
-        {
-            if (ls->endpoints)
-                advanceEndpoints(t, l, ls, true);
-            else
-                submitLookup(t, l, ls);
-        }
-        else if (action == kDomainResolverOpenResolved)
-            openResolvedPath(t, l);
-        else
-            domainresolverDrainPending(t, l);
-        lineUnref(l);
-    }
+    // Packet lines are chain-owned. Normal replay already occupies this slot.
+    if (l->is_packet_line && ! lineCanStartWork(l, t))
+        return;
+    if (action == kDomainResolverSubmitLookup)
+        advanceEndpoints(t, l, ls, true);
+    else if (action == kDomainResolverOpenResolved)
+        openResolvedPath(t, l);
+    else
+        domainresolverDrainPending(t, l);
 }
 
 static void scheduleReplay(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, domainresolver_replay_action_t action)
@@ -92,7 +82,10 @@ static void scheduleReplay(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls, 
     replay->line                    = l;
     replay->action                  = action;
     ls->replay                      = replay;
-    if (! wloopDefer(getWorkerLoop(lineGetWID(l)), &replay->wake, replayPending, replay))
+    const bool armed                = l->is_packet_line
+                                          ? wloopDefer(getWorkerLoop(lineGetWID(l)), &replay->packet_wake, replayPending, replay)
+                                          : tunnelDefer(t, l, &replay->wake, kTunnelWakeOrdinary, replayPending, replay);
+    if (! armed)
         domainresolverCloseLine(t, l);
 }
 
@@ -106,7 +99,7 @@ static void openResolvedPath(tunnel_t *t, line_t *l)
         scheduleReplay(t, l, lineGetState(l, t), kDomainResolverOpenResolved);
         return;
     }
-    openPath(t, l, true);
+    openPath(t, l);
 }
 
 void domainresolverProgress(tunnel_t *t, line_t *line)
@@ -126,14 +119,14 @@ void domainresolverProgress(tunnel_t *t, line_t *line)
     // A clean EOF can leave accepted uploads ahead of Finish. With no
     // such input, the closing source no longer needs a connection.
     if (tunnelCanSend(t, line, false) || tunnelReceiverPayloadPending(t, line, true))
-        openPath(t, line, true);
+        openPath(t, line);
 }
 
 void domainresolverDrainPending(tunnel_t *t, line_t *l)
 {
     domainresolver_lstate_t *ls = lineGetState(l, t);
     assert(! ls->stream);
-    if (ls->phase != kDomainResolverPhaseOpen || ls->init_dispatching || ls->draining || ls->replay != NULL)
+    if (ls->phase != kDomainResolverPhaseOpen || ls->packet_handoff || ls->replay != NULL)
     {
         if (l->is_packet_line)
             domainresolverUpdatePacketPressure(t, l);
@@ -150,7 +143,6 @@ void domainresolverDrainPending(tunnel_t *t, line_t *l)
         // Preserve the whole datagram until the first consumer can take it.
         if (! empty && ! l->is_packet_line)
         {
-            // A direct registration can run the writer before returning.
             const tunnel_progress_t progress = tunnelWriteUpstream(t, l);
             if (progress == kTunnelFlowWaiting)
                 return;
@@ -179,32 +171,30 @@ void domainresolverDrainPending(tunnel_t *t, line_t *l)
         }
         ++entries;
         bytes += sbufGetLength(bufferqueueFront(&ls->pending));
-        ls->draining = true;
+        ls->packet_handoff = l->is_packet_line;
         tunnelNextUpstreamPayload(t, l, bufferqueuePopFront(&ls->pending));
-        if (! lineCanStartWork(l, t) || ls->phase != kDomainResolverPhaseOpen)
+        if (l->is_packet_line && (! lineCanStartWork(l, t) || ls->phase != kDomainResolverPhaseOpen))
             return;
-        ls->draining = false;
+        ls->packet_handoff = false;
     }
     domainresolverUpdatePacketPressure(t, l);
 }
 
-static void openPath(tunnel_t *t, line_t *l, bool independent)
+static void openPath(tunnel_t *t, line_t *l)
 {
     domainresolver_lstate_t *ls = lineGetState(l, t);
-    /* Init owns its flow frame. A DNS completion or replay wake holds
-     * the allocation but can lose the resolver slot on each handoff. */
     ls->phase            = kDomainResolverPhaseOpen;
-    ls->init_dispatching = true;
+    ls->packet_handoff          = l->is_packet_line;
     tunnelNextUpstreamInit(t, l);
-    if ((independent && ! lineCanStartWork(l, t)) || ls->phase != kDomainResolverPhaseOpen)
+    if (l->is_packet_line && (! lineCanStartWork(l, t) || ls->phase != kDomainResolverPhaseOpen))
         return;
 
-    ls->init_dispatching = false;
+    ls->packet_handoff = false;
     if (l->is_packet_line && ls->packet_read_paused && ! ls->packet_read_pause_sent)
     {
         ls->packet_read_pause_sent = true;
         tunnelPacketNextUpstreamPause(t, l);
-        if (independent && ! lineCanStartWork(l, t))
+        if (! lineCanStartWork(l, t))
             return;
     }
 
@@ -287,8 +277,7 @@ static void domainresolverOnDnsResolved(tunnel_t *t, line_t *l, void *userdata, 
 
     if (ls->endpoints)
     {
-        /* Cache hits can complete inside submission. Consume the answer now,
-         * then continue on the owner loop, never recursively inside c-ares. */
+        // Continue on another owner turn, never recursively inside c-ares.
         ls->has_usable_endpoint |= domainresolverEndpointUsable(dest_ctx);
         ++ls->endpoint_index;
         scheduleReplay(t, l, ls, kDomainResolverSubmitLookup);
@@ -301,8 +290,7 @@ static void domainresolverOnDnsResolved(tunnel_t *t, line_t *l, void *userdata, 
     }
     if (ls->stream)
     {
-        // Leave the DNS callback before entering another tunnel. A cache
-        // hit can arrive inside the original Init.
+        // Leave resolver bookkeeping before entering the stream connector.
         if (! tunnelRequestTurn(t, l, true, false))
             domainresolverCloseLine(t, l);
         return;
@@ -377,10 +365,7 @@ static void advanceEndpoints(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls
         }
         if (! ts->resolve || ! provider->resolve || ! addresscontextIsDomain(endpoint))
             continue;
-        if (custom && ! independent)
-            scheduleReplay(t, l, ls, kDomainResolverSubmitLookup);
-        else
-            submitLookup(t, l, ls);
+        submitLookup(t, l, ls);
         return;
     }
 
@@ -389,7 +374,7 @@ static void advanceEndpoints(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls
     else if (independent)
         openResolvedPath(t, l);
     else
-        openPath(t, l, false);
+        openPath(t, l);
 }
 
 void domainresolverStart(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls)
@@ -406,7 +391,7 @@ void domainresolverStart(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls)
     if (! ts->resolve || addresscontextIsIpType(dest_ctx) || addresscontextIsDomainResolved(dest_ctx) ||
         (ts->allow_missing_destination && ! addresscontextIsDomain(dest_ctx)))
     {
-        openPath(t, l, false);
+        openPath(t, l);
         return;
     }
     if (UNLIKELY(! addresscontextIsDomain(dest_ctx)))
@@ -421,13 +406,7 @@ void domainresolverStart(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls)
     ls->phase = kDomainResolverPhaseResolving;
     if (ls->stream)
         tunnelStartupHold(t, l);
-    if (lookupProvider(ts)->mode != kDomainResolverModeNative)
-    {
-        /* c-ares can open and close a DNS line during submission. Give its
-         * creator an independent worker turn, including on a private head. */
-        scheduleReplay(t, l, ls, kDomainResolverSubmitLookup);
-        return;
-    }
+    // The provider owns any deferral needed to create a private DNS line.
     submitLookup(t, l, ls);
 }
 

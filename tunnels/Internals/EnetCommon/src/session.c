@@ -1,4 +1,5 @@
 #include "EnetCommon/session.h"
+#include "../../session_output.h"
 
 #include "EnetCommon/driver.h"
 #include "buffer_budget.h"
@@ -592,13 +593,19 @@ void enetSessionQuiesce(enet_session_t *s)
     wtimerDeleteAndClear(&s->timer);
 }
 
-static void sessionTimerCallback(wtimer_t *timer)
+static void runSessionTimer(void *userdata)
 {
-    enet_session_t *s = weventGetUserdata(timer);
-    assert(s != NULL && s->timer == timer);
+    enet_session_t *s = userdata;
     /* A maintenance timer can fire early. The same deadline must be eligible for rearming. */
     s->timer_deadline = 0;
     enetSessionTick(s, sessionNow(s));
+}
+
+static void sessionTimerCallback(wtimer_t *timer)
+{
+    enet_session_t *s = weventGetUserdata(timer);
+    assert(s && s->timer == timer);
+    sessionRunWake(s->config.output, runSessionTimer, s);
 }
 
 enet_session_t *enetSessionCreate(const enet_session_config_t *config, const enet_session_callbacks_t *callbacks,

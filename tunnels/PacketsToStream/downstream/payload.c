@@ -11,12 +11,10 @@ static void packetstostreamContinueInput(void *userdata)
     line_t                   *packet_line = tunnelchainGetWorkerPacketLine(t->chain, getCurrentWorkerWID());
     packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
     line_t                   *carrier     = ls->line;
-    if (! carrier || ! tunnelDispatchAdmitCallback(carrier, t))
-        return;
-
-    if (tunnelDispatchCanStartBatch(packet_line) && tunnelDispatchCanStartBatch(carrier))
+    assert(carrier);
+    if (! tunnelDispatchHasRunnableEntries(packet_line) && ! tunnelDispatchHasRunnableEntries(carrier))
         tunnelResumeInput(t, carrier, false);
-    else if (! wloopDefer(getCurrentWorkerLoop(), &ls->read_wake, packetstostreamContinueInput, t))
+    else if (! tunnelDefer(t, carrier, &ls->read_wake, kTunnelWakeOrdinary, packetstostreamContinueInput, t))
         tunnelFailLine(t, carrier);
 }
 
@@ -88,7 +86,7 @@ static input_result_t packetstostreamRead(tunnel_t *t, line_t *l, input_t *input
         return kInputReady;
     }
 
-    if (! finishing && ! wloopDefer(getCurrentWorkerLoop(), &ls->read_wake, packetstostreamContinueInput, t))
+    if (! finishing && ! tunnelDefer(t, l, &ls->read_wake, kTunnelWakeOrdinary, packetstostreamContinueInput, t))
     {
         tunnelFailLine(t, l);
         return kInputReady;

@@ -11,7 +11,7 @@ input_result_t domainresolverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input
     }
 
     /* In-flight input can arrive before an empty FIFO releases its hold. */
-    if (ls->phase == kDomainResolverPhaseResolving || ls->init_dispatching || ls->draining || ls->pending_source_hold)
+    if (ls->phase == kDomainResolverPhaseResolving || ls->packet_handoff || ls->pending_source_hold)
     {
         domainresolverQueuePayload(t, l, ls, inputTake(input));
         return kInputReady;

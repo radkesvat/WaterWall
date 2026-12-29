@@ -9,6 +9,7 @@
 #include "fixtures/protocols/udp_local_socket.h"
 #include "net/tunnel_dispatch.h"
 #include "net/tunnel_flow_advanced.h"
+#include "worker_messages.h"
 
 static unsigned writes;
 static uint16_t ports[8];
@@ -474,6 +475,10 @@ static void testCacheHits(void)
                             "\"dns-behaviour\":{\"resolve\":true,\"strategy\":\"accept-dns-returned-order\"}}";
     tunnel_t  *source     = openFixture(false, observeEst, settings);
     line_t    *line       = createLine(source);
+    // A cache hit during Init must leave the active frame before delivery.
+    mutexInit(&env.worker.control_mutex);
+    workerMessagesInit(&env.worker);
+    twfRequire(workerMessagesOpenAdmission(&env.worker), "DNS result queue did not open");
     setName(line, "logical.test");
     control_draws = true;
     tunnelNextUpstreamInit(source, line);
@@ -487,6 +492,9 @@ static void testCacheHits(void)
                    addresses[0] == htonl(0x7f000002U) && addresses[1] == addresses[0] && addresses[2] == addresses[0],
                "duplicate peer selection lost a weight or port");
     expectLookupCount(2);
+    workerMessagesDestroy(&env.worker);
+    mutexDestroy(&env.worker.control_mutex);
+    env.worker.loop = env.loop;
     closeFixture(source, line);
 }
 

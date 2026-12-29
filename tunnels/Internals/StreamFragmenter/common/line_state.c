@@ -23,11 +23,6 @@ void streamfragmenterCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reaso
 {
     discard                    reason;
     streamfragmenter_lstate_t *ls = lineGetState(l, t);
-    tunnelCancelDrain(&ls->timer_op);
-    tunnelCancelDrain(&ls->wake_op);
-    if (wloopDeferPending(&ls->wake))
-        discard wloopDeferCancel(getWorkerLoop(lineGetWID(l)), &ls->wake);
-    wtimerDeleteAndClear(&ls->timer);
     lineZeroState(ls, sizeof(*ls));
 }
 
@@ -36,9 +31,8 @@ void streamfragmenterTryTransparent(tunnel_t *t, line_t *l)
     streamfragmenter_lstate_t       *ls = lineGetState(l, t);
     const streamfragmenter_tstate_t *ts = tunnelGetState(t);
     assert(ls->tunnel == t);
-    if (ls->waiting_for_est || wloopDeferPending(&ls->wake) || ls->timer ||
-        ls->protocol == kStreamFragmenterCollecting || tunnelInputHasItem(t, l, true) ||
-        tunnelReceiverPayloadPending(t, l, true) || tunnelRetryPending(t, l, true))
+    if (ls->waiting_for_est || tunnelWakePending(&ls->wake) || ls->protocol == kStreamFragmenterCollecting ||
+        tunnelInputHasItem(t, l, true) || tunnelReceiverPayloadPending(t, l, true) || tunnelRetryPending(t, l, true))
         return;
     // An earlier hop can still hold an eligible arrival. Only the arrival timestamp ends timed scope.
     if (! ls->exhausted && ! (ts->tls_hello_fragment && ls->protocol == kStreamFragmenterOpaque))

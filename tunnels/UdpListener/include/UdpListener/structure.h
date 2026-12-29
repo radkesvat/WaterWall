@@ -122,7 +122,7 @@ bool udplistenerDynamicEndpointTestShouldFail(udplistener_dynamic_endpoint_test_
 #endif
 
 void udplistenerOnConnectionExpire(local_idle_item_t *idle_udp);
-void udplistenerReceive(udplistener_lstate_t *ls, sbuf_t *buf);
+void udplistenerReceive(udplistener_lstate_t *ls, sbuf_t *buf, bool created);
 void onUdpListenerFilteredPayloadReceived(wevent_t *ev);
 
 // Dynamic provider implementation functions

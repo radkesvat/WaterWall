@@ -76,7 +76,10 @@ typedef enum
  * A blocked normal datagram writer parks in the dispatcher instead. */
 typedef struct domainresolver_replay_s
 {
-    wloop_deferred_t               wake;
+    union {
+        tunnel_wake_t    wake;
+        wloop_deferred_t packet_wake;
+    };
     tunnel_t                      *resolver;
     line_t                        *line;
     domainresolver_replay_action_t action;
@@ -95,8 +98,7 @@ typedef struct domainresolver_lstate_s
     uint32_t                 endpoint_index;
     domainresolver_replay_t *replay;
     bool                     has_usable_endpoint;
-    bool                     init_dispatching;
-    bool                     draining;
+    bool                     packet_handoff; // Only packet callbacks can reenter this slot.
     bool                     stream;
     bool                     pending_source_hold; // Local datagram hold through last-write feedback.
     bool                     packet_write_paused;

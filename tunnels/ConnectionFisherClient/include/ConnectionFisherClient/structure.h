@@ -29,14 +29,12 @@ struct connectionfisherclient_lstate_s
     connectionfisherclient_role_e role;
     tunnel_t                     *owner;
     line_t                       *line;
-    wloop_deferred_t              wake;     // Winning child's upload drain.
+    tunnel_wake_t                 wake; // Main selection deadline or winning child's upload turn.
 
     /* The main owns the association until loss or an orderly drain. */
     connectionfisherclient_lstate_t  *next_main;
     connectionfisherclient_lstate_t **link;
-    wtimer_t                         *selection_timer;
     uint64_t                          selection_deadline_ms;
-    tunnel_drain_t                    selection_timeout; // Retain only this timeout while main Finish waits.
     uint32_t                          child_count;
     uint32_t                          open_child_count;
     line_t                          **child_lines;

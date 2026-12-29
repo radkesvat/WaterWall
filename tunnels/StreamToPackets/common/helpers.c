@@ -105,5 +105,5 @@ void streamtopacketsSendSensitivePong(tunnel_t *t, line_t *stream_line)
         lineReuseBuffer(stream_line, buf);
         return;
     }
-    lineDeliverPayload(stream_line, tunnelPrevDownstreamPayload, t, buf);
+    tunnelPrevDownstreamPayload(t, stream_line, buf);
 }

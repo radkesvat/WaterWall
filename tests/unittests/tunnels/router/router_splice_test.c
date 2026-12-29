@@ -1337,12 +1337,13 @@ static void testSniffDeadline(bool udp)
     line_t *line = f.line;
     const sniffrouter_lstate_t *ls = lineGetState(line, f.router);
     tunnelUpstreamInit(f.router, line);
-    require(ls->sniff_timer == NULL, "deadline armed before any incomplete input");
+    require(! tunnelWakePending(&ls->sniff_timer), "deadline armed before any incomplete input");
     tunnelUpstreamPayload(f.router, line, payload("G", 1, false, 0));
-    require(ls->sniff_timer != NULL && loop->ntimers == timers + 1, "deadline was not armed");
-    const uint64_t deadline = ls->sniff_timer->next_timeout;
+    require(tunnelWakePending(&ls->sniff_timer) && loop->ntimers == timers + 1, "deadline was not armed");
+    const uint64_t deadline = ls->sniff_timer.timer->next_timeout;
     tunnelUpstreamPayload(f.router, line, payload("ET ", 3, false, 0));
-    require(ls->sniff_timer != NULL && ls->sniff_timer->next_timeout == deadline && loop->ntimers == timers + 1,
+    require(tunnelWakePending(&ls->sniff_timer) && ls->sniff_timer.timer->next_timeout == deadline &&
+                loop->ntimers == timers + 1,
             "second fragment moved or duplicated the deadline");
 
     atomicStoreRelaxed(&loop->status, WLOOP_STATUS_RUNNING);

@@ -14,7 +14,6 @@ static inline hps_tstate_t *hpsSettings(hps_session_t *s)
     return tunnelGetState(s->t);
 }
 
-void hpsDetachTimer(hps_session_t *s);
 void hpsCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 input_result_t hpsRun(hps_session_t *s, hps_direction_t incoming);
 void hpsProgress(tunnel_t *t, line_t *l);

@@ -181,7 +181,7 @@ static bool readerPending(void)
     if (! lineIsAlive(f.stream_line))
         return false;
 #ifdef TEST_PACKETS_TO_STREAM
-    return wloopDeferPending(&parserState()->read_wake) || tunnelFinishIsDeferred(f.bridge, f.stream_line);
+    return tunnelWakePending(&parserState()->read_wake) || tunnelFinishIsDeferred(f.bridge, f.stream_line);
 #else
     return wloopDeferPending(&parserState()->read_input.wake) || tunnelFinishIsDeferred(f.bridge, f.stream_line);
 #endif

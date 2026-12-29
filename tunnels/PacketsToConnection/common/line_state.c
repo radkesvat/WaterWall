@@ -58,7 +58,6 @@ void ptcLinestateDestroy(ptc_lstate_t *ls)
 
     udpIngressDrop(&ls->udp_ingress, l, ls->tunnel);
     wwLwipBridgeCancelCredit(&ls->receive_credit, ls->line);
-    ptcCancelUdpIdleTimer(ls);
     ptcOwnedLineUnregister(ls);
 
     if (ls->kind == kPtcLineKindTcp)

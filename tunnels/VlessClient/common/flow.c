@@ -11,17 +11,15 @@ void vlessclientTryCompleteTcp(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
     tunnelMakeTransparent(t, l);
 }
 
-/* The caller supplies a flow frame or a physical timer-root reference. */
 static void sendDueRequest(tunnel_t *t, line_t *l)
 {
     vlessclient_lstate_t *ls = lineGetState(l, t);
     if (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload))
         return;
 
-    const bool complete = ls->kind == kVlessClientLineKindDirect && ls->response_complete;
     if (UNLIKELY(! vlessclientSendInitialRequest(t, l, ls, NULL)))
         tunnelCloseFrom(t, l);
-    else if (complete && lineCanStartWork(l, t))
+    else
         vlessclientTryCompleteTcp(t, l, ls);
 }
 
@@ -33,16 +31,12 @@ void vlessclientSendIdleHeader(vlessclient_lstate_t *ls)
         return;
     if (ls->kind == kVlessClientLineKindUdpCarrier && ! proxyClientIdleCarrierReady(t, line, ls->application_line))
         return;
-    lineRef(line);
     sendDueRequest(t, line);
-    lineUnref(line);
 }
 
 static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t event)
 {
     vlessclient_lstate_t *ls = owner;
-    if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
-        return;
     if (event == kFirstPayloadWindowDue)
         vlessclientSendIdleHeader(ls);
     else
@@ -66,7 +60,7 @@ void vlessclientStartNext(tunnel_t *t, line_t *l, line_t *application)
     assert(! ls->request_sent);
     wloop_t *loop = getWorkerLoop(lineGetWID(l));
     firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
-    switch (firstPayloadWindowArm(&ls->first_payload, loop, firstPayloadWindowNotified, ls))
+    switch (firstPayloadWindowArm(&ls->first_payload, t, l, firstPayloadWindowNotified, ls))
     {
     case kFirstPayloadWindowArmDue:
         sendDueRequest(t, l);

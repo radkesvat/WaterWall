@@ -16,8 +16,7 @@ void halfduplexserverLinestateDestroy(halfduplexserver_lstate_t *ls)
         if (ls->next_service != NULL)
             ls->next_service->service_link = ls->service_link;
     }
-    if (wloopDeferPending(&ls->close_deferred))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->close_deferred);
+    tunnelWakeCancel(&ls->close_deferred);
     closeDrainEnd(&ls->close_drain);
     bufferqueueDestroy(&ls->detached);
     lineZeroState(ls, sizeof(*ls));

@@ -97,7 +97,7 @@ static void replay(void *userdata)
     tunnel_t             *t           = pair->t;
     line_t               *destination = pair->destination_line;
     line_t               *transport   = pair->transport_line;
-    if (! tunnelDispatchAdmitCallback(destination, t) || (transport && ! tunnelDispatchAdmitCallback(transport, t)))
+    if (transport && ! tunnelDispatchAdmitCallback(transport, t))
         return;
     reverseclient_activation_t *activation = &pair->activation;
     // Pair retirement cancels this wake. A downstream Finish cannot
@@ -112,7 +112,7 @@ static void replay(void *userdata)
             break;
         }
         if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes || ! tunnelDispatchCanStartBatch(destination) ||
-            (transport && ! tunnelDispatchCanStartBatch(transport)))
+            (transport && tunnelDispatchHasRunnableEntries(transport)))
         {
             reverseclientScheduleWake(pair);
             break;
@@ -169,9 +169,13 @@ void reverseclientScheduleWake(reverseclient_pair_t *pair)
 {
     // The pair is registered through cancellation or delivery. Stop
     // handles any refusal after the loop has closed normal admission.
-    if (! wloopDeferPending(&pair->wake) &&
+    if (! tunnelWakePending(&pair->wake) &&
         ! tunnelNotifyPending(pair->t, pair->destination_line, true, kNotifyDelivery | kNotifyWritable))
-        discard wloopDefer(getCurrentWorkerLoop(), &pair->wake, replay, pair);
+    {
+        const bool scheduled =
+            tunnelDefer(pair->t, pair->destination_line, &pair->wake, kTunnelWakeOrdinary, replay, pair);
+        discard scheduled;
+    }
 }
 
 void reverseclientReceiveActivation(reverseclient_pair_t *pair, input_t *input)

@@ -1,38 +1,31 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_dispatch.h"
 
-static void onSniffTimeout(wtimer_t *timer)
+static void onSniffTimeout(void *context)
 {
-    sniffrouter_lstate_t *ls = weventGetUserdata(timer);
-    assert(ls->sniff_timer == timer && ! ls->committed);
-    ls->sniff_timer = NULL;
-    if (tunnelDispatchAdmitCallback(ls->line, ls->router))
-        tunnelCloseFrom(ls->router, ls->line);
+    sniffrouter_lstate_t *ls = context;
+    tunnelCloseFrom(ls->router, ls->line);
 }
 
 static void waitForMoreInput(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, uint32_t timeout_ms)
 {
     // This is a fixed deadline from the first incomplete delivery.
-    if (timeout_ms == 0 || ls->sniff_timer != NULL)
+    if (timeout_ms == 0 || tunnelWakePending(&ls->sniff_timer))
         return;
 
-    ls->sniff_timer = wtimerAddDeadline(getWorkerLoop(lineGetWID(l)), onSniffTimeout, timeout_ms);
-    if (ls->sniff_timer == NULL)
+    ls->router = t;
+    ls->line   = l;
+    if (! tunnelTimerArmDeadline(t, l, &ls->sniff_timer, timeout_ms, kTunnelWakeOrdinary, onSniffTimeout, ls))
     {
         LOGE("SniffRouter: could not arm classification deadline, closing line");
         tunnelCloseFrom(t, l);
-        return;
     }
-    ls->router = t;
-    ls->line   = l;
-    weventSetUserData(ls->sniff_timer, ls);
 }
 
 void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target)
 {
-    wtimerDeleteAndClear(&ls->sniff_timer);
+    tunnelWakeCancel(&ls->sniff_timer);
     ls->committed = true;
     if (! routerinputReplay(&ls->input, t, l, target != NULL ? target : t->next))
         return;

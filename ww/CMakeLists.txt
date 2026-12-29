@@ -169,6 +169,7 @@ add_library(ww STATIC
     net/tunnel_queue.c
     net/tunnel_input.c
     net/tunnel_progress.c
+    net/tunnel_wake.c
     net/tunnel_flow.c
     net/tunnel_diagnostics.c
     net/line.c
@@ -1769,6 +1770,7 @@ if(BUILD_TESTING)
         net/tunnel_queue.c
         net/tunnel_input.c
         net/tunnel_progress.c
+        net/tunnel_wake.c
         net/tunnel_flow.c
         net/pipe_tunnel.c
         net/wchecksum.c

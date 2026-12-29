@@ -14,6 +14,7 @@
 #include "fixtures/protocols/proxy_deadline.h"
 #include "fixtures/protocols/proxy_splice_faults.h"
 #include "fixtures/protocols/splice_source.h"
+#include "fixtures/worker_shutdown.h"
 
 static bool     count_domain_allocations;
 static unsigned domain_allocations;
@@ -134,9 +135,14 @@ static void performAction(unsigned boundary)
     }
     if (action == 5)
     {
-        sbuf_t *upload = f.nested ? f.nested : bytes("C", 1, false, 320);
+        const bool timer_upload = f.nested != NULL;
+        sbuf_t    *upload       = timer_upload ? f.nested : bytes("C", 1, false, 320);
         f.nested       = NULL;
         tunnelUpstreamPayload(f.t, f.application, upload);
+        if (timer_upload)
+            twfRequire(tunnelReceiverPayloadPending(f.next->prev, f.application, true) &&
+                           ! tunnelInputHasItem(f.next->prev, f.application, true),
+                       "nested upload entered the client during its protected timer write");
     }
     if (action == 6)
         tunnelDownstreamPayload(f.t, f.carrier, bytes("Z", 1, false, 320));
@@ -251,7 +257,8 @@ static input_result_t receive(tunnel_t *t, line_t *l, input_t *input)
     if (request)
     {
         const trojanclient_lstate_t *ls = lineGetState(l, t->prev);
-        twfRequire(tunnelIsEnabledForLine(t->prev, l) && ls->request_sent && ls->first_payload.timer == NULL,
+        twfRequire(tunnelIsEnabledForLine(t->prev, l) && ls->request_sent &&
+                       ! tunnelWakePending(&ls->first_payload.wake),
                    "request reached the transport before admission or after setup retirement");
     }
     uint32_t n    = sbufGetLength(b);
@@ -1392,7 +1399,7 @@ static void testTimers(void)
     {
         begin(udp, "127.0.0.1", 128, kInitSetCachedClock, false);
         trojanclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-        twfRequire(f.ests == 0 && f.requests == 0 && ls->first_payload.timer != NULL &&
+        twfRequire(f.ests == 0 && f.requests == 0 && tunnelWakePending(&ls->first_payload.wake) &&
                        ls->first_payload.deadline_us == (udp ? f.init_time : first_payload_cached_us) + 400000,
                    "first-payload deadline missed Init or sampled the wrong clock");
         end();
@@ -1424,7 +1431,7 @@ static void testTimers(void)
             begin(udp, "127.0.0.1", 128, 0, false);
             establish();
             trojanclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-            twfRequire(f.ests == (udp ? 1U : 2U) && f.requests == 0 && ls->first_payload.timer != NULL,
+            twfRequire(f.ests == (udp ? 1U : 2U) && f.requests == 0 && tunnelWakePending(&ls->first_payload.wake),
                        "idle deadline missing or header sent early");
             uint64_t deadline = ls->first_payload.deadline_us;
             establish();
@@ -1434,36 +1441,38 @@ static void testTimers(void)
             if (mode == 0)
             {
                 tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, true, 320));
-                twfRequire(ls->first_payload.timer == NULL && twfComponentTimers(f.env.loop) == 0 &&
+                twfRequire(! tunnelWakePending(&ls->first_payload.wake) && twfComponentTimers(f.env.loop) == 0 &&
                                f.up_len == 68 + (udp ? 11 + 1 : 1),
                            "data did not cancel timer");
             }
             else if (mode == 1)
             {
-                wtimerTestMakePendingOneShot(ls->first_payload.timer);
+                wtimerTestMakePendingOneShot(ls->first_payload.wake.timer);
                 discard wloopProcessEvents(f.env.loop, 0);
-                twfRequire(f.requests == 0 && ls->first_payload.timer != NULL && twfComponentTimers(f.env.loop) == 1,
+                twfRequire(f.requests == 0 && tunnelWakePending(&ls->first_payload.wake) &&
+                               twfComponentTimers(f.env.loop) == 1,
                            "early rounded expiry violated absolute deadline");
             }
             else if (mode == 8)
             {
-                refuse_first_payload_reset = true;
-                wtimerTestMakePendingOneShot(ls->first_payload.timer);
+                refuse_first_payload_rearm = true;
+                wtimerTestMakePendingOneShot(ls->first_payload.wake.timer);
                 discard wloopProcessEvents(f.env.loop, 0);
-                refuse_first_payload_reset = false;
+                twfRequire(! refuse_first_payload_rearm, "replacement one-shot was never requested");
                 twfRequire(! lineIsAlive(f.application) && f.requests == 0 && twfComponentTimers(f.env.loop) == 0,
                            "first-payload rearm refusal stranded the association");
             }
             else if (mode == 2)
             {
                 wloopRequestQuiesce(f.env.loop);
-                wloopQuiesceNormalWork(f.env.loop);
-                twfRequire(ls->first_payload.timer->quiesced && f.requests == 0,
-                           "quiescence emitted header or reclaimed owner's timer handle");
+                twfBeginWorkerQuiesce(&f.env.worker);
+                twfRequire(! tunnelWakePending(&ls->first_payload.wake) && f.requests == 0,
+                           "quiescence emitted a header or left a registered wake");
+                twfDrainWorkerDispatch(&f.env.worker);
             }
             else if (mode == 3)
             {
-                wtimerTestMakePendingOneShot(ls->first_payload.timer);
+                wtimerTestMakePendingOneShot(ls->first_payload.wake.timer);
                 tunnelCloseFrom(f.next, f.carrier);
                 discard wloopProcessEvents(f.env.loop, 0);
                 twfRequire(! lineIsAlive(f.application) && f.requests == 0, "canceled pending timer emitted header");
@@ -1473,7 +1482,7 @@ static void testTimers(void)
                 if (mode != 4)
                     tunnelHoldPressure(f.next, f.carrier, true);
                 ls->first_payload.deadline_us = getHRTimeUs() - 1;
-                wtimerTestMakePendingOneShot(ls->first_payload.timer);
+                wtimerTestMakePendingOneShot(ls->first_payload.wake.timer);
                 if (mode == 4)
                 {
                     f.boundary = 2;
@@ -1486,7 +1495,7 @@ static void testTimers(void)
                 {
                     twfRequire(f.requests == (udp ? 0U : 1U) &&
                                    firstPayloadWindowIsDue(&ls->first_payload) == (udp != 0) &&
-                                   ls->first_payload.timer == NULL,
+                                   ! tunnelWakePending(&ls->first_payload.wake),
                                "due header ignored the exact-line role or retained executing one-shot");
                     if (mode == 5)
                         tunnelReleaseInput(f.next, f.carrier, true);
@@ -1517,7 +1526,8 @@ static void testTimers(void)
         twfRequire(lineIsAlive(f.application) && f.requests == 0 && twfComponentTimers(f.env.loop) == 1 &&
                        wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop),
                    "stop request interrupted first-payload timer creation in the final turn");
-        wloopQuiesceNormalWork(f.env.loop);
+        twfBeginWorkerQuiesce(&f.env.worker);
+        twfDrainWorkerDispatch(&f.env.worker);
         end();
     }
     twfSetCase("real-loop idle header expires with no Est");
@@ -1560,12 +1570,12 @@ static void testNestedClients(bool timer_first)
     f.action   = 5;
     if (timer_first)
     {
-        // The first client's header pushes the nested upload over one handoff.
-        // The inner client still owes the tail when the timer regains control.
+        // The header write triggers a nested upload. The timer protects
+        // the inner slot until it has switched to the default relay.
         f.nested                      = bytes(data, length, false, 320);
         trojanclient_lstate_t *ls     = lineGetState(f.application, inner);
         ls->first_payload.deadline_us = getHRTimeUs() - 1;
-        wtimerTestMakePendingOneShot(ls->first_payload.timer);
+        wtimerTestMakePendingOneShot(ls->first_payload.wake.timer);
         discard wloopProcessEvents(f.env.loop, 0);
     }
     else
@@ -1574,9 +1584,9 @@ static void testNestedClients(bool timer_first)
         tunnelUpstreamPayload(f.t, f.application, bytes(data, length, false, 320));
     }
     const size_t expected = length + 640 + (timer_first ? 0U : 1U);
-    twfRequire(f.requests == 1 && f.deliveries_up == 2 && ! f.last_splice && f.up_len == expected &&
-                   memcmp(f.up, f.up + 320, 320) == 0 && memcmp(f.up + 640, data, length) == 0 &&
-                   (timer_first || f.up[f.up_len - 1] == 'C'),
+    twfRequire(f.requests == 1 && f.deliveries_up == (timer_first ? 1U : 2U) && ! f.last_splice &&
+                   f.up_len == expected && memcmp(f.up, f.up + 320, 320) == 0 &&
+                   memcmp(f.up + 640, data, length) == 0 && (timer_first || f.up[f.up_len - 1] == 'C'),
                "nested first requests lost a header or reordered the split body");
     twfRequire(tunnelIsTransparentForLine(inner, f.application) && tunnelIsTransparentForLine(f.t, f.application) &&
                    ! twfComponentTimers(f.env.loop),
@@ -1597,8 +1607,8 @@ static void testTimerWorker(void)
     begin(true, "127.0.0.1", 128, 0, false);
     establish();
     trojanclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-    twfRequire(lineGetWID(f.carrier) == 1 && ls->first_payload.timer != NULL &&
-                   ls->first_payload.timer->loop == f.env.loop && ls->first_payload.timer->loop->wid == 1,
+    twfRequire(lineGetWID(f.carrier) == 1 && tunnelWakePending(&ls->first_payload.wake) &&
+                   ls->first_payload.wake.timer->loop == f.env.loop && ls->first_payload.wake.timer->loop->wid == 1,
                "timer used foreign worker loop");
     end();
     test_wid = 0;

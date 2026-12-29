@@ -310,7 +310,7 @@ void authenticationclientStatusSnapshot(tunnel_t *t, bool include_accounting, si
                 now);
     out->retry_deadline_valid        = ts->reconnect_timer != NULL;
     out->retry_remaining_ms          = elapsed(ts->reconnect_due_ms, loop_now);
-    out->request_deadline_valid      = ts->request_timer != NULL;
+    out->request_deadline_valid      = tunnelWakePending(&ts->request_timer);
     out->request_remaining_ms        = elapsed(ts->request_deadline_ms, loop_now);
     out->applied_config_revision     = ts->local_config_revision;
     out->applied_stats_revision      = ts->local_stats_revision;

@@ -4,7 +4,7 @@
  * use tunnel_flow.h instead. The owner worker runs one protected
  * onProtocolProgress callback for the slot's currently eligible flags.
  * Recheck the protocol state, association and other lines on entry. */
-#include "line_types.h"
+#include "tunnel_wake.h"
 
 /* Only eligible events and close actions count as runnable. CanStartBatch also
  * requires a live line, open dispatch and no active flow traversal.
@@ -87,7 +87,7 @@ WW_MUST_USE bool tunnelNotifyCapacity(tunnel_t *self, line_t *line, bool upstrea
 /* No runnable events on this line. Parked input may still be waiting. */
 WW_MUST_USE bool tunnelNotifyIdle(tunnel_t *self, line_t *line, bool upstream, bool drain);
 
-typedef void (*TunnelDrainFn)(void *userdata);
+typedef TunnelCallbackFn TunnelDrainFn;
 
 /* A one-shot external wake, registered on the owner worker. Cancel
  * before releasing token storage. A late source needs an independent

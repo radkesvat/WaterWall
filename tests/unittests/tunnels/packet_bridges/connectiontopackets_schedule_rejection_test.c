@@ -724,7 +724,7 @@ static void caseScaledSendCapacity(unsigned mode)
         if (mode == 2)
             pcb->snd_buf = 2U * 1024U * 1024U;
         leaveEngine();
-        ctpResumeWriteTask(fixture.ctp, fixture.line);
+        runBridgeTask(fixture.ctp, fixture.line, ctpResumeWriteTask);
         enterEngine();
         requireQueuedBytes(pcb, length + later);
         twfRequire(! ls->write_blocked && ! ls->write_poll_armed &&
@@ -798,7 +798,7 @@ static void caseOwnerClosesDuringDelivery(void)
 
     // Model the scheduler's reference across the callback and its reverse Finish.
     lineRef(fixture.line);
-    ctpDeliverPayloadTask(fixture.ctp, fixture.line, buf);
+    runBridgeDelivery(fixture.ctp, fixture.line, ctpDeliverPayloadTask, buf);
     twfRequire(! lineIsAlive(fixture.line) && ! fixture.owner_finish_calls,
                "owner Finish did not retire the borrowed flow exactly once");
     twfRequireLineStateZeroed(fixture.line, fixture.ctp, "delivery restored credit on a retired flow");
@@ -834,15 +834,15 @@ static void pauseUdpEst(tunnel_t *prev, line_t *line)
 static void runUdpEstAndPayload(wevent_t *event)
 {
     ctp_fixture_t *f = weventGetUserdata(event);
-    ctpEstablishedTask(f->ctp, f->line);
-    ctpDeliverPayloadTask(f->ctp, f->line, bufferpoolGetSmallBuffer(f->env.pool));
+    runBridgeTask(f->ctp, f->line, ctpEstablishedTask);
+    runBridgeDelivery(f->ctp, f->line, ctpDeliverPayloadTask, bufferpoolGetSmallBuffer(f->env.pool));
     twfRequire(f->trace.prev_est == 1, "CTP missed Est");
 }
 
 static void receiveWhileBusy(void *context)
 {
     ctp_fixture_t *f = context;
-    ctpDeliverPayloadTask(f->ctp, f->line, bufferpoolGetSmallBuffer(f->env.pool));
+    tunnelPrevDownstreamPayload(f->ctp, f->line, bufferpoolGetSmallBuffer(f->env.pool));
 }
 
 static void caseUdpEstFeedback(void)
@@ -859,15 +859,15 @@ static void caseUdpEstFeedback(void)
     twfRequire(! tunnelConsumerPaused(f.ctp, f.line, false) && f.trace.prev_payload == 1,
                "CTP latched transient Est pressure");
     tunnelHoldPressure(f.prev, f.line, false);
-    ctpDeliverPayloadTask(f.ctp, f.line, bufferpoolGetSmallBuffer(f.env.pool));
+    runBridgeDelivery(f.ctp, f.line, ctpDeliverPayloadTask, bufferpoolGetSmallBuffer(f.env.pool));
     twfRequire(f.trace.prev_payload == 1, "CTP admitted a datagram under pressure");
     tunnelReleaseDownstreamInput(f.prev, f.line);
     wloopEnterOperation();
     twfSubmitWhileBusy(NULL, f.prev, f.line, false, receiveWhileBusy, &f);
-    ctpDeliverPayloadTask(f.ctp, f.line, bufferpoolGetSmallBuffer(f.env.pool));
+    runBridgeDelivery(f.ctp, f.line, ctpDeliverPayloadTask, bufferpoolGetSmallBuffer(f.env.pool));
     twfRequire(lineQueuedPayloadCount(f.line, false) == 1 && ls->udp_ingress, "CTP lost its private suffix");
     tunnelHoldPressure(f.prev, f.line, false);
-    ctpDeliverPayloadTask(f.ctp, f.line, bufferpoolGetSmallBuffer(f.env.pool));
+    runBridgeDelivery(f.ctp, f.line, ctpDeliverPayloadTask, bufferpoolGetSmallBuffer(f.env.pool));
     twfRequire(! ls->udp_ingress, "CTP retained a private suffix after observing pressure");
     wloopLeaveOperation(f.env.loop);
     tunnelReleaseDownstreamInput(f.prev, f.line);
@@ -928,7 +928,7 @@ static void establishBeforeReply(wevent_t *event)
 {
     ctp_fixture_t *fixture = weventGetUserdata(event);
     lineRef(fixture->line);
-    ctpEstablishedTask(fixture->ctp, fixture->line);
+    runBridgeTask(fixture->ctp, fixture->line, ctpEstablishedTask);
     lineUnref(fixture->line);
     ctp_lstate_t *ls = lineGetState(fixture->line, fixture->ctp);
     twfRequire(tunnelConsumerPaused(fixture->prev, fixture->line, true) && ! ls->write_blocked &&
@@ -965,7 +965,7 @@ static void caseEstReplyKeepsWritePressure(void)
     IP_ADDR4(&pcb->remote_ip, 192, 0, 2, 1);
     TCP_REG_ACTIVE(pcb);
     leaveEngine();
-    ctpResumeWriteTask(fixture.ctp, fixture.line);
+    runBridgeTask(fixture.ctp, fixture.line, ctpResumeWriteTask);
     twfRequire(! tunnelConsumerPaused(fixture.prev, fixture.line, true) && ! ls->write_blocked &&
                    ! tunnelInputHeld(fixture.ctp, fixture.line, true) && strcmp(fixture.trace.seq, "e") == 0,
                "CTP did not resume exactly once on final drain");
@@ -1001,7 +1001,7 @@ static void caseCreditHeldAtHandoff(bool parked)
     if (parked)
         tunnelHoldDownstreamInput(fixture.prev, fixture.line);
     lineRef(fixture.line);
-    ctpDeliverPayloadTask(fixture.ctp, fixture.line, buf);
+    runBridgeDelivery(fixture.ctp, fixture.line, ctpDeliverPayloadTask, buf);
     lineUnref(fixture.line);
     // The writer can release its hold while the receive side still owes
     // credit for a parked handoff or a Pause beyond this worker turn.
@@ -1072,7 +1072,7 @@ static void caseParkedWindow(bool close)
         sbuf_t *buf = bufferpoolGetBestFit(fixture.env.pool, 32768, 0);
         sbufSetLength(buf, 32768);
         memset(sbufGetMutablePtr(buf), i, 32768);
-        ctpDeliverPayloadTask(fixture.ctp, fixture.line, buf);
+        runBridgeDelivery(fixture.ctp, fixture.line, ctpDeliverPayloadTask, buf);
         twfRequire(lineCanStartWork(fixture.line, fixture.ctp) && ls->rx_uncredited == TCP_WND && fixture.received == 0,
                    "CTP closed or credited the flow behind a parked handoff");
     }
@@ -1081,7 +1081,7 @@ static void caseParkedWindow(bool close)
         enterEngine();
         discard ctpDetachFlowLocked(fixture.ctp, ls, false);
         leaveEngine();
-        ctpCloseLineTask(fixture.ctp, fixture.line);
+        runBridgeTask(fixture.ctp, fixture.line, ctpCloseLineTask);
         twfRequire(! lineIsAlive(fixture.line) && ! fixture.owner_finish_calls && fixture.received == 0,
                    "CTP waited for the parked receive to finish after TCP reset");
         lineUnref(fixture.line);
@@ -1147,7 +1147,7 @@ static void caseReceiveCredit(uint32_t amount, bool expect_update, bool fail_onc
         sbufSetLength(buf, amount);
         memoryZero(sbufGetMutablePtr(buf), amount);
         lineRef(fixture.line);
-        ctpDeliverPayloadTask(fixture.ctp, fixture.line, buf);
+        runBridgeDelivery(fixture.ctp, fixture.line, ctpDeliverPayloadTask, buf);
         lineUnref(fixture.line);
         twfRequire(ls->receive_credit.pending > 0 && ls->rx_uncredited == amount,
                    "CTP did not retain the receive credit while held");

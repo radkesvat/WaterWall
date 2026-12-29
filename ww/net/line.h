@@ -96,15 +96,23 @@ static inline bool lineIsAlive(const line_t *line)
     return line->lifetime_holds != 0 || lineHasParticipants(line);
 }
 
+/* Normal slots are indexed by the creator's finalized chain. Two
+ * unrelated tunnels can have the same index on different chains. */
+static inline bool lineHasNormalSlot(const line_t *line, const tunnel_t *t)
+{
+    return line->creator && t && t->chain_index < line->slot_count &&
+           line->creator->chain->tunnels.tuns[t->chain_index] == t;
+}
+
 /* Pure slot check. An active slot can have a parked Finish and an elapsed
- * deadline. Use tunnelDispatchAdmitCallback for an independent normal-line
- * wake and this query to recheck the slot after a callout. */
+ * deadline. Independent callbacks enter via tunnel_wake.h. This query
+ * rechecks a slot after a callout that can change its state. */
 static inline bool lineCanStartWork(const line_t *line, const tunnel_t *t)
 {
     if (line->aborting)
         return false;
     if (line->creator != NULL)
-        return t != NULL && lineSlotPhase(line, t) == kLineSlotActive;
+        return lineHasNormalSlot(line, t) && lineSlotPhase(line, t) == kLineSlotActive;
     return line->lifetime_holds != 0 && (! line->is_packet_line || t == NULL || tunnelIsEnabledForLine(t, line));
 }
 
@@ -506,9 +514,9 @@ WW_MUST_USE uint8_t lineSelectInputTransport(tunnel_t *self, line_t *line, uint8
 typedef void (*LineTaskFnWithBuf)(tunnel_t *t, line_t *l, sbuf_t *buf);
 typedef void (*LineTaskFnNoBuf)(tunnel_t *t, line_t *l);
 
-/* Deliver an independent buffered callback on the owner worker. Queued
- * work waits for the outer operation to return. The caller protects the
- * line through entry and transfers the buffer to the callback. */
+/* Bracket a buffered handoff on the owner worker. Queued work waits for
+ * the outer operation to return. This only supplies the loop boundary.
+ * The caller protects any normal-line slot and transfers the buffer. */
 void lineDeliverPayload(line_t *line, LineTaskFnWithBuf fn, tunnel_t *t, sbuf_t *buf);
 
 /** Terminal reason delivered when an admitted or rejected line task will not execute. */
@@ -564,14 +572,16 @@ typedef void (*LineDnsResolveFn)(tunnel_t *t, line_t *l, void *userdata, int sta
                                  const dns_resolved_addr_t *addrs, size_t naddrs);
 
 /**
- * @brief Schedule a no-buffer task on the line's next event-loop iteration.
+ * @brief Queue a no-buffer task on the line's owner worker.
  *
  * Submission is allowed from any thread only while the caller holds an
  * independently synchronized live handle which prevents logical destruction
  * and final reclamation until this function acquires its own reference. A raw
  * pointer or a physical reference alone cannot prevent close.
- * The task always executes on the immutable owner WID
- * and is force-queued. Death, forced cleanup or retirement of the task's
+ * The task is force-queued on the immutable owner WID. It never runs inline,
+ * but can join a pending wake before the worker takes its queue snapshot.
+ * Each registered normal-line task enters a protected
+ * callback for its participant. Death, forced cleanup or retirement of the task's
  * participant cancels delivery. A later sibling/independent-leg
  * notification needs its own still-valid association after the original close.
  *
@@ -622,8 +632,8 @@ WW_MUST_USE line_task_submit_result_e lineScheduleTaskWithBuf(line_t *const line
  * @brief Schedule a delayed no-buffer task on the line's worker thread.
  *
  * The stable-handle and exactly-one task-or-cancellation rules from
- * lineScheduleTask() apply. delay_ms == 0 is force-queued for a later loop
- * iteration and returns kLineTaskSubmitAcceptedAsync. A positive delay called
+ * lineScheduleTask() apply. A zero delay uses the same queue and returns
+ * kLineTaskSubmitAcceptedAsync on success. A positive delay called
  * on the owner worker returns kLineTaskSubmitTimerArmed only after timer
  * installation succeeds. A foreign positive-delay submission returns
  * kLineTaskSubmitAcceptedAsync once owner-side setup is queued. Timer allocation
@@ -677,13 +687,21 @@ WW_MUST_USE line_task_submit_result_e lineScheduleDelayedTaskWithBuf(line_t *con
                                                                      uint32_t delay_ms, tunnel_t *t, sbuf_t *buf,
                                                                      LineTaskCancelFn on_cancel);
 
+/* Complete a line-bound provider query on its owner worker. The caller
+ * holds the allocation and lends the addresses for this call. A result
+ * arriving during a traversal is copied for a later protected callback. */
+void lineDeliverDnsResult(line_t *line, tunnel_t *owner, LineDnsResolveFn callback, void *userdata, int status,
+                          const dns_resolved_addr_t *addrs, size_t count);
+
 /**
  * @brief Resolve a domain on the line's worker while retaining its allocation.
  *
  * Must be called from line->wid. Submission returns ARES_ECANCELLED if
  * tunnelDispatchAdmitCallback(line, t) fails. Completion rechecks admission and
  * releases the reference even when skipping the user's callback due to
- * retirement, ARES_ECANCELLED or ARES_EDESTRUCTION.
+ * retirement, ARES_ECANCELLED or ARES_EDESTRUCTION. A cache hit during
+ * normal-line dispatch waits for a new owner turn. Keep userdata valid through
+ * completion or participant retirement.
  *
  * @param line Target line.
  * @param domain Domain name to resolve.

@@ -65,8 +65,7 @@ typedef struct mux_parent_state_s
     buffer_budget_t        packed_budget; // Credit Mux only.
     mux_receive_group_t   *receive;       // Reactive Mux only.
     size_t                 assembly_charge;
-    tunnel_drain_t         parser;
-    wloop_deferred_t       continuation;
+    tunnel_wake_t          continuation;
     mux_writer_wait_t     *writer_head, *writer_tail;
     bool                   keepalive;
     bool                   receive_finishing;

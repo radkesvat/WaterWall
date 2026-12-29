@@ -7,11 +7,13 @@
 #undef __wrap_bufferpoolReuseBuffer
 #include "fixtures/managed_lines.h"
 #include "fixtures/user_runtime.h"
+#include "fixtures/worker_shutdown.h"
 #include "loggers/network_logger.h"
 #include "net/tunnel_flow_advanced.h"
 
 static unsigned carrier_inits, carrier_sends;
 static bool     refuse_init, pause_init, replace_on_send, pause_on_send;
+static bool     check_init_feedback;
 static unsigned carrier_receives, pause_events;
 static uint64_t received_carrier_id;
 static uint32_t now_millis;
@@ -101,17 +103,15 @@ static size_t submitInnerPacket(tunnel_t *client, char id)
     return charge;
 }
 
-static void openFromPacket(tunnel_t *client, line_t *packet_line)
+static void observeInitFeedback(tunnel_t *client, line_t *line)
 {
-    wireguardclient_tstate_t *state = tunnelGetState(client);
-    twfRequire(tunnelchainIsWorkerPacketLine(client->chain, packet_line), "missing packet role");
-    const unsigned before = carrier_inits;
-    twfRequire(wireguardclientEnsureCarrier(state) == NULL && state->carrier != NULL && carrier_inits == before &&
-                   ! wireguardclientCarrierWritable(state),
-               "queued carrier became writable before Init");
-    const address_context_t *destination = lineGetDestinationAddressContext(state->carrier);
-    twfRequire(destination->port == 51820 && addresscontextIsIpType(destination),
-               "pending carrier lost its prepared destination");
+    if (check_init_feedback)
+    {
+        twfRequire(tunnelNotifyPending(client, line, true, kNotifyDelivery) &&
+                       ! wireguardclientCarrierWritable(tunnelGetState(client)),
+                   "feedback reached the client before it armed the carrier readiness wait");
+        check_init_feedback = false;
+    }
 }
 
 static void carrierInit(tunnel_t *t, line_t *line)
@@ -133,6 +133,8 @@ static void carrierInit(tunnel_t *t, line_t *line)
         addresscontextDomainSet(selected, "relay.example.invalid", 21);
         addresscontextSetPort(selected, 443);
         addresscontextSetOnlyProtocol(selected, IP_PROTO_TCP);
+        if (check_init_feedback)
+            tunnelPrevDownstreamEst(t, line);
         if (pause_init)
         {
             pause_init                      = false;
@@ -163,11 +165,11 @@ static input_result_t carrierPayload(tunnel_t *t, line_t *line, input_t *input)
         {
             const char id    = nested_packet_id;
             nested_packet_id = 0;
-            /* The fresh packet waits for this handoff. Admission time, queue
-             * age and initial key eligibility precede the final key check. */
-            clock_reads_until_advance = 4;
-            advance_clock_to          = now_millis + 1U;
-            discard submitInnerPacket(t->prev, id);
+            // Fresh input during a handoff takes the packet path and
+            // reaches the client in a later worker message.
+            tunnelUpstreamPayload(t->prev,
+                                  tunnelchainGetWorkerPacketLine(t->chain, 0),
+                                  makeInnerPacket(getCurrentWorkerBufferPool(), id));
         }
         return kInputReady;
     }
@@ -629,6 +631,10 @@ static void testKeyRefusal(wireguardclient_tstate_t *state)
     setTime(key->keypair_millis + key_lifetime - 1U);
     nested_packet_id = 'l';
     charge           = submitInnerPacket(state->tunnel, 'k');
+    twfRequire(key_refusals == 2 && atomicLoad(&state->dispatch.count) == 1, "fresh packet bypassed its worker");
+    clock_reads_until_advance = 2; // The new arrival's admission, then the final key check.
+    advance_clock_to          = now_millis + 1U;
+    discard wloopProcessEvents(getCurrentWorkerLoop(), 0);
     twfRequire(key_refusals == 3, "packet arriving during handoff missed the final key refusal");
     expectPending(state, 1, charge, "nested key refusal escaped its send or charged the wrong packet");
     renewKey(state);
@@ -757,8 +763,16 @@ int main(void)
     refuse_init     = false;
     pause_init      = true;
     now_millis      = 1900;
-    client->fnInitU = openFromPacket;
-    tunnelUpstreamInit(client, tunnelchainGetWorkerPacketLine(chain, 0));
+    // Exercise the real packet handler. Even on worker 0 it posts an
+    // independent job before opening the carrier. Use an unroutable
+    // packet so the startup FIFO remains empty until the next test.
+    sbuf_t *trigger_open                = makeInnerPacket(environment.pools[0], 'x');
+    sbufGetMutablePtr(trigger_open)[16] = 192;
+    tunnelUpstreamPayload(client, tunnelchainGetWorkerPacketLine(chain, 0), trigger_open);
+    twfRequire(! state->carrier && carrier_inits == 1 && atomicLoad(&state->dispatch.count) == 1,
+               "packet delivery opened the carrier inline");
+    for (unsigned i = 0; i < 8 && ! state->carrier; ++i)
+        discard wloopProcessEvents(getCurrentWorkerLoop(), 0);
     twfRequire(state->carrier != NULL && ! wireguardclientCarrierWritable(state) &&
                    lineRunnableEventCount(state->carrier) != 0,
                "queued carrier skipped pending feedback");
@@ -807,8 +821,13 @@ int main(void)
     twfRequire(state->engine.callbacks.output(state, bufferpoolGetSmallBuffer(environment.pools[0]), NULL, NULL, 0) &&
                    carrier_sends == 2 && state->carrier == NULL,
                "old carrier completion did not retire the original slot");
-    twfRequire(wireguardclientEnsureCarrier(state) != NULL && state->carrier != first,
-               "carrier was not replaced after the old callback returned");
+    // A replacement may get feedback before its first send. Its startup
+    // frame must arm the readiness wait before any reverse event can run.
+    client->fnEstD      = observeInitFeedback;
+    check_init_feedback = true;
+    twfRequire(wireguardclientEnsureCarrier(state) != NULL && state->carrier != first && ! check_init_feedback &&
+                   wireguardclientCarrierWritable(state),
+               "replacement did not settle Init feedback before becoming writable");
     twfRequire(state->carrier_id != first_carrier_id && state->carrier_id != 0,
                "replacement carrier reused a cookie identity");
     twfRequire(! lineIsAlive(first), "old carrier Finish returned with a live normal line");
@@ -842,18 +861,19 @@ int main(void)
                "queued Resume did not wait for outstanding feedback");
     wireguardDeviceDestroy(&remote_engine);
     client->onQuiesceRequest(client, wwLifecycleProcessShutdown());
+    twfBeginWorkerQuiesce(getCurrentWorker());
     client->onWorkerQuiesce(client, 0, wwLifecycleProcessShutdown());
     twfRequire(! tunnelNotifyPending(client, replacement, true, kNotifyWritable | kNotifyDelivery),
                "quiescence retained a carrier continuation");
-    settleFeedback();
     twfRequire(! state->engine.callbacks.output(state, bufferpoolGetSmallBuffer(environment.pools[0]), NULL, NULL, 0) &&
                    carrier_sends == 2,
                "quiesced carrier admitted a new write");
     tunnelDownstreamPayload(client, replacement, bufferpoolGetSmallBuffer(environment.pools[0]));
     twfRequire(carrier_receives == 2, "quiesced carrier admitted new input");
     lineRef(replacement);
+    twfDrainWorkerDispatch(getCurrentWorker());
     client->onWorkerStop(client, 0, wwLifecycleProcessShutdown());
-    twfRequire(! lineIsAlive(replacement) && state->carrier == NULL, "owner Finish retained a live normal line");
+    twfRequire(! lineIsAlive(replacement) && state->carrier == NULL, "worker drain retained a live normal line");
     twfReleaseObservedLine(replacement);
     client->onWorkerStop(client, 0, wwLifecycleProcessShutdown());
     twfChainDestroy(chain);

@@ -97,7 +97,7 @@ typedef struct halfduplexserver_lstate_s
     struct halfduplexserver_lstate_s  *next_service;
     struct halfduplexserver_lstate_s **service_link;
     close_drain_t                      close_drain;
-    wloop_deferred_t                   close_deferred;
+    tunnel_wake_t                      close_deferred;
 } halfduplexserver_lstate_t;
 
 typedef struct halfduplexserver_detached_upload_s

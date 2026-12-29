@@ -42,7 +42,7 @@ if(TARGET TrojanClient AND UNIX AND NOT APPLE)
     target_link_libraries(${trojan_test} PRIVATE ww)
     target_link_options(${trojan_test} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
       "-Wl,--wrap=sbufCreateWithPadding"
-      "-Wl,--wrap=wtimerReset" "-Wl,--wrap=getHRTimeUs")
+      "-Wl,--wrap=wtimerAdd" "-Wl,--wrap=getHRTimeUs")
     if(mode STREQUAL "no_splice")
       target_compile_definitions(${trojan_test} PRIVATE WW_HAVE_SPLICE=0)
     else()
@@ -106,7 +106,7 @@ if(TARGET VlessClient AND UNIX AND NOT APPLE)
     target_link_libraries(${vless_test} PRIVATE ww)
     target_link_options(${vless_test} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS}
       "-Wl,--wrap=sbufCreateWithPadding"
-      "-Wl,--wrap=wtimerReset" "-Wl,--wrap=getHRTimeUs")
+      "-Wl,--wrap=wtimerAdd" "-Wl,--wrap=getHRTimeUs")
     if(mode STREQUAL "no_splice")
       target_compile_definitions(${vless_test} PRIVATE WW_HAVE_SPLICE=0)
     else()

@@ -8,7 +8,6 @@ void sniffrouterLinestateInitialize(sniffrouter_lstate_t *ls)
 
 void sniffrouterLinestateDestroy(sniffrouter_lstate_t *ls)
 {
-    wtimerDeleteAndClear(&ls->sniff_timer);
     routerinputDestroy(&ls->input);
     lineZeroState(ls, sizeof(*ls));
 }

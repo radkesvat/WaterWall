@@ -73,7 +73,7 @@ void reverseserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_conte
     discard wloopDeferCancel(getWorkerLoop(wid), &ts->workers[wid].retry_match);
     for (reverseserver_lstate_t *ls = ts->workers[wid].active; ls; ls = ls->next_active)
     {
-        discard wloopDeferCancel(getWorkerLoop(wid), &ls->wake);
+        tunnelWakeCancel(&ls->wake);
         closeDrainCancelTimer(&ls->close_drain);
     }
 }
@@ -98,7 +98,7 @@ static void replayClose(void *userdata)
     reverseserver_lstate_t *ls   = userdata;
     line_t                 *line = ls->line;
     tunnel_t               *t    = ls->tunnel;
-    if (! tunnelDispatchAdmitCallback(line, t) || ls->phase != kReverseHalfDraining)
+    if (ls->phase != kReverseHalfDraining)
         return;
     size_t   bytes     = 0;
     unsigned remaining = 64;
@@ -148,9 +148,12 @@ static void replayClose(void *userdata)
 void reverseserverPumpClose(tunnel_t *t, line_t *line)
 {
     reverseserver_lstate_t *ls = lineGetState(line, t);
-    if (! wloopDeferPending(&ls->wake) &&
+    if (! tunnelWakePending(&ls->wake) &&
         ! tunnelNotifyPending(t, line, false, kNotifyDelivery | kNotifyGateOpen | kNotifyWritable))
-        discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, replayClose, ls);
+    {
+        const bool scheduled = tunnelDefer(t, line, &ls->wake, kTunnelWakeOrdinary, replayClose, ls);
+        discard    scheduled;
+    }
 }
 
 void reverseserverFinishHalf(tunnel_t *t, line_t *line)
@@ -174,8 +177,7 @@ void reverseserverFinishHalf(tunnel_t *t, line_t *line)
     receiver->phase        = kReverseHalfDraining;
     receiver->user_line    = from_user ? NULL : survivor;
     receiver->reverse_line = from_user ? survivor : NULL;
-    if (wloopDeferPending(&receiver->wake))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &receiver->wake);
+    tunnelWakeCancel(&receiver->wake);
     tunnelCancelNotify(t, survivor, false, kNotifyPressure | kNotifyWritable | kNotifyDelivery | kNotifyGateOpen);
     source->phase = kReverseHalfClosed;
     if (receiver->activation == NULL && bufferqueueGetEntryCount(&receiver->pending) == 0 &&

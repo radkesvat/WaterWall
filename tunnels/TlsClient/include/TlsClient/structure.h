@@ -50,8 +50,8 @@ typedef struct tlsclient_lstate_s
     BIO                            *wbio;
     tlsrecordshaping_output_queue_t shaping_output;
     tlsrecordshaping_state_t        shaping_state;
-    wtimer_t                       *shaping_output_timer;
-    wloop_deferred_t                output_wake;
+    tunnel_wake_t                   shaping_output_timer;
+    tunnel_wake_t                   output_wake;
     tlsclient_takeover_phase_t      takeover_phase;
     // Reality binds the visible ClientHello, including when ECH hides a different inner random.
     uint8_t                         outer_client_random[SSL3_RANDOM_SIZE];

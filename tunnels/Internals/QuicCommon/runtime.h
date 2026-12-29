@@ -25,8 +25,8 @@ struct quic_context
     wid_t                       wid;
     buffer_pool_t              *pool;
     ww_quic_engine_t           *engine;
-    wtimer_t                   *timer;
-    wloop_deferred_t            pump_deferred;
+    tunnel_wake_t               alarm;
+    tunnel_wake_t               pump_deferred;
     line_t                     *output_ready; // The destination holding the head of the event FIFO.
     quic_context_t             *previous;
     quic_context_t             *next;

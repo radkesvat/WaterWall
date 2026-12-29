@@ -38,7 +38,7 @@ static uintptr_t       last_up, last_down, second_up;
 static size_t          second_up_headroom, last_down_headroom;
 static bool            in_init, init_est, init_pause, init_resume, init_finish, source_in_est, rewrite_target;
 static unsigned        on_write, write_action, on_receive, receive_action, close_signal;
-static bool            late_init, quiesce_in_init;
+static bool            request_stop_in_init;
 static const char     *early_response;
 
 static bool close_source, close_next;
@@ -70,7 +70,7 @@ static void requireParsingRetired(void)
             "CONNECT retained borrowed parsed header pointers");
     for (unsigned i = 0; i < kHpsFieldLimit; ++i)
         require(! ls->response.fields[i].name && ! ls->response.fields[i].value, "CONNECT retained a field pointer");
-    require(ls->timer != NULL, "CONNECT parsing retirement canceled the idle/drain timer");
+    require(tunnelWakePending(&ls->timer), "CONNECT parsing retirement canceled the idle/drain timer");
 }
 static sbuf_t *input(const void *bytes, size_t length)
 {
@@ -337,8 +337,8 @@ static void nextInit(tunnel_t *t, line_t *l)
         tunnelReleaseUpstreamInput(next, l);
     if (init_finish)
         tunnelCloseFrom(t, l);
-    if (quiesce_in_init)
-        httpproxyclientTunnelOnWorkerQuiesce(proxy, 0, NULL);
+    if (request_stop_in_init)
+        require(wloopRequestQuiesce(getWorkerLoop(0)), "request worker stop inside Init");
     in_init = false;
 }
 static tunnel_t *config(const char *settings)
@@ -393,8 +393,6 @@ static void openLine(const char *settings)
     sent[0] = received[0] = 0;
     writes = finishes = previous_finishes = established = next_inits = 0;
     last_up = last_down = second_up = 0;
-    if (late_init)
-        httpproxyclientTunnelOnWorkerQuiesce(proxy, 0, NULL);
     if (! defer_start)
     {
         tunnelNextUpstreamInit(prev, line);
@@ -417,7 +415,7 @@ static void closeLine(void)
 
     cJSON_Delete(node.node_settings_json);
     init_est = init_pause = init_resume = init_finish = source_in_est = rewrite_target = false;
-    late_init = quiesce_in_init = false;
+    request_stop_in_init                                                               = false;
     on_write = write_action = on_receive = receive_action = close_signal = 0;
 }
 
@@ -699,7 +697,7 @@ static void blockedUpload(void)
             else
             {
                 ls->connect_at = hpcNow(line) - 30000;
-                ls->timer->cb((wevent_t *) ls->timer);
+                wtimerTestDispatchRepeating(ls->timer.timer);
             }
             require(! lineIsAlive(line) && writes == 1 && count.canceled == 3 && ! count.entered && ! count.delivered &&
                         ! tunnelPayloadPending(line, true),
@@ -782,13 +780,17 @@ static void delayedUploadFeedback(bool cancel)
     closeLine();
 }
 
+#ifndef HPC_DNS_TEST
 static void closedAdmission(void)
 {
     testCaseSet("CONNECT admission refusal and coordinated cancellation");
+    request_stop_in_init = true;
     openLine(connect_settings);
+    wloop_t      *loop = getWorkerLoop(0);
+    hpc_lstate_t *ls   = lineGetState(line, proxy);
+    require(wloopQuiesceRequested(loop) && ! wloopIsQuiescing(loop) && writes == 1 && tunnelWakePending(&ls->timer),
+            "stop request interrupted an admitted Init");
     sendText(false, "older");
-    wloop_t *loop = getWorkerLoop(0);
-    require(wloopRequestQuiesce(loop), "could not request owner quiescence");
     wloopBeginQuiesce(loop);
     /* A late Init cannot start the timer or the next transport. */
     line_t *held = line;
@@ -802,10 +804,11 @@ static void closedAdmission(void)
     twfReleaseObservedLine(line);
     line = held;
     sendText(true, "HTTP/1.1 200 OK\r\n\r\n");
-    httpproxyclientTunnelOnWorkerQuiesce(proxy, 0, NULL);
-    require(! twfComponentTimers(loop) && writes == 1, "refused release retained protocol work");
-    /* Existing dispatcher inputs settle during the worker's drain. */
+    sendText(false, "late");
     tunnelDispatchQuiesce(getCurrentWorker());
+    require(! twfComponentTimers(loop) && ! tunnelWakePending(&ls->timer) && writes == 1,
+            "quiescence left the proxy timer or admitted late traffic");
+    /* Existing dispatcher inputs settle during the worker's drain. */
     wloopQuiesceNormalWork(loop);
     tunnelDispatchDrain(getCurrentWorker());
     require(! lineIsAlive(line) && line->aborting && writes == 1 && ! finishes && ! previous_finishes &&
@@ -813,6 +816,8 @@ static void closedAdmission(void)
             "refused release retained a line or input through drain");
     closeLine();
 }
+
+#endif
 
 static void connectParserRetirement(void)
 {
@@ -876,7 +881,7 @@ static void connectParserRetirement(void)
     requireParsingRetired();
     hpc_lstate_t *ls = lineGetState(line, proxy);
     ls->progress_at  = hpcNow(line) - 300000;
-    ls->timer->cb((wevent_t *) ls->timer);
+    wtimerTestDispatchRepeating(ls->timer.timer);
     require(! lineIsAlive(line) && ! line->aborting && previous_finishes == 1 && finishes == 1,
             "accepted CONNECT did not close normally at idle timeout");
     closeLine();
@@ -907,7 +912,7 @@ static void responseEnd(bool idle)
         {
             hpc_lstate_t *ls = lineGetState(line, proxy);
             ls->progress_at  = hpcNow(line) - 300000;
-            ls->timer->cb((wevent_t *) ls->timer);
+            wtimerTestDispatchRepeating(ls->timer.timer);
         }
         else
             tunnelCloseFrom(next, line);
@@ -1185,15 +1190,6 @@ static void ordinaryReadPreferences(void)
 
 static void additionalBoundaries(void)
 {
-    late_init = true;
-    openLine(connect_settings);
-    require(! lineIsAlive(line) && ! writes && ! finishes, "late Init created work");
-    closeLine();
-    quiesce_in_init = true;
-    openLine(connect_settings);
-    require(lineIsAlive(line) && ! writes && ! ((hpc_lstate_t *) lineGetState(line, proxy))->timer,
-            "quiescence during Init emitted header or retained timer");
-    closeLine();
     init_est     = true;
     close_signal = 1;
     openLine(connect_settings);
@@ -1341,13 +1337,13 @@ static void additionalBoundaries(void)
         if (mode == 0)
             sendText(true, "HTTP/1.1 200");
         loop->cur_hrtime = (start + duration - 1) * 1000;
-        ls->timer->cb((wevent_t *) ls->timer);
+        wtimerTestDispatchRepeating(ls->timer.timer);
         require(lineIsAlive(line), "deadline early");
         tunnelHoldPressure(next, line, true);
         tunnelReleaseUpstreamInput(next, line);
         tunnelDownstreamEst(proxy, line);
         loop->cur_hrtime = (start + duration) * 1000;
-        ls->timer->cb((wevent_t *) ls->timer);
+        wtimerTestDispatchRepeating(ls->timer.timer);
         require(! lineIsAlive(line), "cached deadline missed");
         closeLine();
     }
@@ -1388,7 +1384,7 @@ static void connectIdleTimeout(void)
 
             hpc_lstate_t *ls = lineGetState(line, proxy);
             ls->progress_at  = hpcNow(line) - 300000;
-            ls->timer->cb((wevent_t *) ls->timer);
+            wtimerTestDispatchRepeating(ls->timer.timer);
             if (suffix)
                 require(! lineIsAlive(line) && line->aborting && ! previous_finishes && ! finishes,
                         "idle timeout silently discarded a retained CONNECT suffix");
@@ -1421,7 +1417,7 @@ static void emptyResponseProgress(void)
     require(ls->progress_at == start + 500, "new chunk input did not refresh idle time");
     loop->cur_hrtime = (ls->progress_at + 300000) * 1000;
     sendText(true, "");
-    ls->timer->cb((wevent_t *) ls->timer);
+    wtimerTestDispatchRepeating(ls->timer.timer);
     require(! lineIsAlive(line) && line->aborting, "empty response input prevented idle expiry");
     closeLine();
     wloopUpdateTime(loop);
@@ -1482,33 +1478,21 @@ static void limitsAndTimers(void)
     sendText(true, "HTTP/1.1 200 OK\r\n");
     hpc_lstate_t *ls = lineGetState(line, proxy);
     ls->header_at    = hpcNow(line) - 15000;
-    wtimer_t *timer  = ls->timer;
-    timer->cb((wevent_t *) timer);
+    wtimerTestDispatchRepeating(ls->timer.timer);
     require(! lineIsAlive(line), "header deadline");
     closeLine();
     openLine(connect_settings);
     ls             = lineGetState(line, proxy);
     ls->connect_at = hpcNow(line) - 30000;
     tunnelHoldPressure(next, line, true);
-    timer = ls->timer;
-    timer->cb((wevent_t *) timer);
+    wtimerTestDispatchRepeating(ls->timer.timer);
     require(! lineIsAlive(line), "paused CONNECT deadline");
     closeLine();
     openLine(get_settings);
     ls              = lineGetState(line, proxy);
     ls->progress_at = hpcNow(line) - 300000;
-    timer           = ls->timer;
-    timer->cb((wevent_t *) timer);
+    wtimerTestDispatchRepeating(ls->timer.timer);
     require(! lineIsAlive(line), "idle deadline");
-    closeLine();
-    openLine(connect_settings);
-    httpproxyclientTunnelOnWorkerQuiesce(proxy, 0, NULL);
-    ls = lineGetState(line, proxy);
-    require(! ls->timer, "timer quiescence");
-    unsigned before = writes;
-    sendText(false, "late");
-    require(writes == before, "quiescence payload");
-    tunnelFailLine(prev, line);
     closeLine();
 }
 #ifdef HPC_DNS_TEST
@@ -1572,7 +1556,11 @@ int main(void)
         directBuffers();
     }
 #endif
+#ifdef HPC_DNS_TEST
+    dnsShutdown();
+#else
     closedAdmission();
+#endif
     wloopDestroy(&loop);
     testWorkerUnbindWID();
     threadsafegenericpoolDestroy(io_pool);

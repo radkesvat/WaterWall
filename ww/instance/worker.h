@@ -35,6 +35,7 @@ typedef struct tunnel_dispatch_s
     struct list_head                aborts;   // Forced cleanup takes priority over ordinary work.
     struct list_head                progress_ready;
     struct list_head                progress_parked; // Other lines with pending slot notifications.
+    struct list_head                wakes;           // Includes timer-only slots with no queued events.
     struct local_idle_table_s      *closing;
     wloop_deferred_t                wake;
     unsigned                        progress_left;

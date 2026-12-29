@@ -1220,10 +1220,12 @@ static void receiveStaticBatch(wevent_t *event)
                "a cleared startup hold discarded fresh UDP input");
 }
 
-static void receiveWhileBusy(void *context)
+/* A backlog can outlive a dispatch quantum. Queue the earlier handoff
+ * directly and exercise the real socket root for subsequent arrivals. */
+static void queueDatagram(void *context)
 {
-    wevent_t *event = context;
-    sendFiltered(weventGetUserdata(event), event->privdata);
+    udplistener_lstate_t *ls = context;
+    tunnelNextUpstreamPayload(ls->tunnel, ls->line, bufferpoolGetSmallBuffer(lineGetBufferPool(ls->line)));
 }
 
 static void testStaticInitPause(bool yield_first)
@@ -1252,7 +1254,7 @@ static void testStaticInitPause(bool yield_first)
     {
         const unsigned before = fixture.accepted_payload_calls;
         wloopEnterOperation();
-        twfSubmitWhileBusy(NULL, fixture.next, line, true, receiveWhileBusy, &event);
+        twfSubmitWhileBusy(NULL, fixture.next, line, true, queueDatagram, ls);
         sendFiltered(&fixture, &socket);
         twfRequire(lineQueuedPayloadCount(line, true) == 1 && ls->ingress != NULL,
                    "the second datagram crossed a still-pending handoff");

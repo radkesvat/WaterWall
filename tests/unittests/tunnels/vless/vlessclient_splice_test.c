@@ -18,6 +18,7 @@
 #include "fixtures/protocols/proxy_deadline.h"
 #include "fixtures/protocols/proxy_splice_faults.h"
 #include "fixtures/protocols/splice_source.h"
+#include "fixtures/worker_shutdown.h"
 
 static test_splice_inventory_hold_t held_pipes;
 
@@ -736,10 +737,10 @@ static void testEmptyUdp(bool pipe)
             if (after_est)
                 establish();
             vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-            twfRequire(ls->first_payload.timer != NULL, "Init did not arm the idle request timer");
+            twfRequire(tunnelWakePending(&ls->first_payload.wake), "Init did not arm the idle request timer");
             tunnelUpstreamPayload(f.t, f.application, bytes("", 0, pipe, pad ? 320 : 0));
             twfRequire(f.requests == 1 && f.up_len == 28 && f.up[18] == 2 && f.up[26] == 0 && f.up[27] == 0 &&
-                           ! f.last_splice && ls->request_sent && ls->first_payload.timer == NULL &&
+                           ! f.last_splice && ls->request_sent && ! tunnelWakePending(&ls->first_payload.wake) &&
                            ! firstPayloadWindowIsDue(&ls->first_payload) && twfComponentTimers(f.env.loop) == 0,
                        "first empty UDP did not send one ordinary request/frame or cancel idle wait");
             establish();
@@ -1533,7 +1534,7 @@ static void testQueuedCarrierTimer(void)
     twfRequire(lineRunnableEventCount(f.carrier) > kTunnelDispatchQuantum && tunnelConsumerPaused(f.t, f.carrier, true),
                "pressure fixture did not cross a turn");
     ls->first_payload.deadline_us = getHRTimeUs() - 1;
-    wtimerTestMakePendingOneShot(ls->first_payload.timer);
+    wtimerTestMakePendingOneShot(ls->first_payload.wake.timer);
     for (unsigned turn = 0; turn < 6; ++turn)
         discard wloopProcessEvents(f.env.loop, 0);
     twfRequire(f.ests == 1 && f.pauses == 1 && f.requests == 0 && firstPayloadWindowIsDue(&ls->first_payload),
@@ -1725,7 +1726,7 @@ static void testTimers(void)
     {
         begin(udp, "127.0.0.1", 128, kInitSetCachedClock, false);
         vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-        twfRequire(f.ests == 0 && f.requests == 0 && ls->first_payload.timer != NULL &&
+        twfRequire(f.ests == 0 && f.requests == 0 && tunnelWakePending(&ls->first_payload.wake) &&
                        ls->first_payload.deadline_us == (udp ? f.init_time : first_payload_cached_us) + 400000,
                    "first-payload deadline missed Init or sampled the wrong clock");
         end();
@@ -1757,7 +1758,7 @@ static void testTimers(void)
             begin(udp, "127.0.0.1", 128, 0, false);
             establish();
             vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-            twfRequire(f.ests == (udp ? 1U : 2U) && f.requests == 0 && ls->first_payload.timer != NULL,
+            twfRequire(f.ests == (udp ? 1U : 2U) && f.requests == 0 && tunnelWakePending(&ls->first_payload.wake),
                        "idle deadline missing or header sent early");
             uint64_t deadline = ls->first_payload.deadline_us;
             establish();
@@ -1773,7 +1774,7 @@ static void testTimers(void)
             if (mode == 0)
             {
                 tunnelUpstreamPayload(f.t, f.application, bytes("A", 1, true, 320));
-                twfRequire(ls->first_payload.timer == NULL && twfComponentTimers(f.env.loop) == 0 &&
+                twfRequire(! tunnelWakePending(&ls->first_payload.wake) && twfComponentTimers(f.env.loop) == 0 &&
                                f.up_len == 26 + (udp ? 2 + 1 : 1),
                            "data did not cancel timer");
                 if (! udp)
@@ -1781,30 +1782,32 @@ static void testTimers(void)
             }
             else if (mode == 1)
             {
-                wtimerTestMakePendingOneShot(ls->first_payload.timer);
+                wtimerTestMakePendingOneShot(ls->first_payload.wake.timer);
                 discard wloopProcessEvents(f.env.loop, 0);
-                twfRequire(f.requests == 0 && ls->first_payload.timer != NULL && twfComponentTimers(f.env.loop) == 1,
+                twfRequire(f.requests == 0 && tunnelWakePending(&ls->first_payload.wake) &&
+                               twfComponentTimers(f.env.loop) == 1,
                            "early rounded expiry violated absolute deadline");
             }
             else if (mode == 8)
             {
-                refuse_first_payload_reset = true;
-                wtimerTestMakePendingOneShot(ls->first_payload.timer);
+                refuse_first_payload_rearm = true;
+                wtimerTestMakePendingOneShot(ls->first_payload.wake.timer);
                 discard wloopProcessEvents(f.env.loop, 0);
-                refuse_first_payload_reset = false;
+                twfRequire(! refuse_first_payload_rearm, "replacement one-shot was never requested");
                 twfRequire(! lineIsAlive(f.application) && f.requests == 0 && twfComponentTimers(f.env.loop) == 0,
                            "first-payload rearm refusal stranded the association");
             }
             else if (mode == 2)
             {
                 wloopRequestQuiesce(f.env.loop);
-                wloopQuiesceNormalWork(f.env.loop);
-                twfRequire(ls->first_payload.timer->quiesced && f.requests == 0,
-                           "quiescence emitted header or reclaimed owner's timer handle");
+                twfBeginWorkerQuiesce(&f.env.worker);
+                twfRequire(! tunnelWakePending(&ls->first_payload.wake) && f.requests == 0,
+                           "quiescence emitted a header or left a registered wake");
+                twfDrainWorkerDispatch(&f.env.worker);
             }
             else if (mode == 3)
             {
-                wtimerTestMakePendingOneShot(ls->first_payload.timer);
+                wtimerTestMakePendingOneShot(ls->first_payload.wake.timer);
                 tunnelCloseFrom(f.next, f.carrier);
                 discard wloopProcessEvents(f.env.loop, 0);
                 twfRequire(! lineIsAlive(f.application) && f.requests == 0, "canceled pending timer emitted header");
@@ -1814,7 +1817,7 @@ static void testTimers(void)
                 if (mode != 4)
                     tunnelHoldPressure(f.next, f.carrier, true);
                 ls->first_payload.deadline_us = getHRTimeUs() - 1;
-                wtimerTestMakePendingOneShot(ls->first_payload.timer);
+                wtimerTestMakePendingOneShot(ls->first_payload.wake.timer);
                 if (mode == 4)
                 {
                     f.boundary = 2;
@@ -1827,7 +1830,7 @@ static void testTimers(void)
                 {
                     twfRequire(f.requests == (udp ? 0U : 1U) &&
                                    firstPayloadWindowIsDue(&ls->first_payload) == (udp != 0) &&
-                                   ls->first_payload.timer == NULL,
+                                   ! tunnelWakePending(&ls->first_payload.wake),
                                "due header ignored the exact-line role or retained executing one-shot");
                     if (mode == 5)
                         tunnelReleaseInput(f.next, f.carrier, true);
@@ -1860,7 +1863,8 @@ static void testTimers(void)
         twfRequire(lineIsAlive(f.application) && f.requests == 0 && twfComponentTimers(f.env.loop) == 1 &&
                        wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop),
                    "stop request interrupted first-payload timer creation in the final turn");
-        wloopQuiesceNormalWork(f.env.loop);
+        twfBeginWorkerQuiesce(&f.env.worker);
+        twfDrainWorkerDispatch(&f.env.worker);
         end();
     }
     twfSetCase("real-loop idle header expires with no Est");
@@ -1926,8 +1930,8 @@ static void testTimerWorker(void)
     begin(true, "127.0.0.1", 128, 0, false);
     establish();
     vlessclient_lstate_t *ls = lineGetState(f.carrier, f.t);
-    twfRequire(lineGetWID(f.carrier) == 1 && ls->first_payload.timer != NULL &&
-                   ls->first_payload.timer->loop == f.env.loop && ls->first_payload.timer->loop->wid == 1,
+    twfRequire(lineGetWID(f.carrier) == 1 && tunnelWakePending(&ls->first_payload.wake) &&
+                   ls->first_payload.wake.timer->loop == f.env.loop && ls->first_payload.wake.timer->loop->wid == 1,
                "timer used foreign worker loop");
     end();
     test_wid = 0;

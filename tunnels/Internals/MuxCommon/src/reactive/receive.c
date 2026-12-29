@@ -29,26 +29,14 @@ static void runParser(void *userdata)
         tunnelCompleteFinish(t, carrier);
 }
 
-static void wakeParser(void *userdata)
-{
-    mux_line_t *parent = userdata;
-    discard     tunnelRunDrain(&parent->parent_state->parser, runParser, parent);
-}
-
 /* Only the independent parser turn can hold this carrier. A blocked
  * child or an incomplete frame still needs later carrier reads. */
 static void scheduleParser(mux_line_t *parent)
 {
     mux_parent_state_t *state = parent->parent_state;
-    if (wloopDeferPending(&state->continuation))
-        return;
-    if (! tunnelRetainDrain(parent->t, parent->l, &state->parser) ||
-        ! wloopDefer(getCurrentWorkerLoop(), &state->continuation, wakeParser, parent))
-    {
-        tunnelCancelDrain(&state->parser);
+    if (! tunnelWakePending(&state->continuation) &&
+        ! tunnelDefer(parent->t, parent->l, &state->continuation, kTunnelWakeDrain, runParser, parent))
         tunnelFailLine(parent->t, parent->l);
-        return;
-    }
 }
 
 static void releaseAssembly(mux_parent_state_t *state)
@@ -59,9 +47,7 @@ static void releaseAssembly(mux_parent_state_t *state)
 
 void muxReactiveReleaseInput(mux_parent_state_t *state)
 {
-    if (wloopDeferPending(&state->continuation))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &state->continuation);
-    tunnelCancelDrain(&state->parser);
+    tunnelWakeCancel(&state->continuation);
     releaseAssembly(state);
 }
 
@@ -335,7 +321,7 @@ void muxReactiveFinishInput(mux_line_t *parent)
     tunnel_t  *t              = parent->t;
     line_t    *carrier        = parent->l;
     const bool up             = ! muxToCarrierUpstream(parent);
-    if (wloopDeferPending(&state->continuation) ||
+    if (tunnelWakePending(&state->continuation) ||
         muxReactiveReceive(parent, inputStream(tunnelInput(t, carrier, up))) == kInputBlocked)
         tunnelDeferFinish(t, carrier);
 }

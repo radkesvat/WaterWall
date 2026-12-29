@@ -9,7 +9,7 @@
  * Preserve its expanded target and exact unsent suffix across feedback. */
 typedef struct httpclient_split_start_s
 {
-    wloop_deferred_t       wake;
+    tunnel_wake_t          wake;
     http1_header_t         header;
     size_t                 offset;
     enum
@@ -32,8 +32,7 @@ void httpclientSplitCancelStartup(httpclient_lstate_t *ls)
         tunnelCancelNotify(ls->tunnel, ls->split_upload_line, true, kNotifyDelivery | kNotifyWritable);
     if (ls->split_download_line)
         tunnelCancelNotify(ls->tunnel, ls->split_download_line, true, kNotifyDelivery | kNotifyWritable);
-    if (wloopDeferPending(&start->wake))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &start->wake);
+    tunnelWakeCancel(&start->wake);
     memoryFree(start->header.data);
     memoryFree(start);
 }
@@ -325,7 +324,8 @@ static void splitStart(void *userdata);
 
 static void scheduleStartup(httpclient_lstate_t *ls)
 {
-    if (! wloopDefer(getCurrentWorkerLoop(), &ls->split_start->wake, splitStart, ls))
+    // An accepted body may still need both headers after application Finish.
+    if (! tunnelDefer(ls->tunnel, ls->line, &ls->split_start->wake, kTunnelWakeDrain, splitStart, ls))
         tunnelFailLine(ls->tunnel, ls->line);
 }
 
@@ -348,7 +348,7 @@ static void releaseUploadSource(httpclient_lstate_t *main)
     tunnel_t            *t      = main->tunnel;
     line_t              *source = main->line;
     line_t              *upload = main->split_upload_line;
-    if (main->split_retiring || main->split_start || ! tunnelDispatchAdmitCallback(source, t))
+    if (main->split_retiring || main->split_start)
         return;
 
     if (upload)
@@ -403,61 +403,53 @@ static void splitStartReady(httpclient_lstate_t *ls)
     line_t                   *download = ls->split_download_line;
     httpclient_split_start_t *start    = ls->split_start;
     assert(start && upload && download && ! ls->split_retiring);
-    // A deferred opening still belongs to the main line.
-    const bool closing = tunnelFinishIsDeferred(t, main);
-    if ((! closing && ! tunnelDispatchAdmitCallback(main, t)) || ! tunnelDispatchAdmitCallback(upload, t) ||
-        ! tunnelDispatchAdmitCallback(download, t))
+    // The main's idle notification admits the opening, including deferred Finish.
+    if (! tunnelDispatchAdmitCallback(upload, t) || ! tunnelDispatchAdmitCallback(download, t))
         return;
-    httpclient_lstate_t *uls = lineGetState(upload, t);
-    /* A transport reply and a cross-line application close both wait for
-     * this callback to return. Neither may turn a failed first fragment
-     * into a complete request or an orderly upload half-close. */
-    unsigned remaining = 64;
-    /* A retained opening runs in a main-line frame. Its wire sends
-     * must queue, so wait for each one before the next fragment. */
-    while (remaining-- && tunnelDispatchCanStartBatch(main))
-    {
-        line_t *pending = tunnelDeliveryPending(upload, true)     ? upload
-                          : tunnelDeliveryPending(download, true) ? download
-                                                                  : NULL;
-        if (pending)
-        {
-            if (! tunnelNotifyDelivery(t, pending, true, false))
-                goto fail;
-            return;
-        }
-        if (start->stage == kSplitDownloadHandoff)
-        {
-            if (closing)
-            {
-                splitRetireMain(t, ls, NULL, true);
-                tunnelCompleteFinish(t, main);
-                return;
-            }
-            start->stage = kSplitUploadBody;
-        }
-        if (start->stage == kSplitUploadBody && ! uls->upload_body)
-        {
-            httpclientSplitCancelStartup(ls);
-            retryUploadSource(ls);
-            return;
-        }
 
-        line_t *wire = start->stage == kSplitDownloadHeader ? download : upload;
-        if (! tunnelOutputOpen(t, wire, true))
-            return; // The departing transport owns the pair's close.
-        if (tunnelConsumerPaused(t, wire, true) || tunnelNeighborPayloadBlocked(t, wire, true))
+    line_t *pending = tunnelDeliveryPending(upload, true)     ? upload
+                      : tunnelDeliveryPending(download, true) ? download
+                                                              : NULL;
+    if (pending)
+    {
+        if (! tunnelNotifyDelivery(t, pending, true, false))
+            goto fail;
+        return;
+    }
+    if (start->stage == kSplitDownloadHandoff)
+    {
+        if (tunnelFinishIsDeferred(t, main))
         {
-            if (! tunnelNotifyWritable(t, wire, true, false))
-                goto fail;
+            splitRetireMain(t, ls, NULL, true);
+            tunnelCompleteFinish(t, main);
             return;
         }
-        if (start->stage == kSplitUploadBody)
-        {
-            if (! sendUploadChunk(uls))
-                goto fail;
-            continue;
-        }
+        start->stage = kSplitUploadBody;
+    }
+    httpclient_lstate_t *uls = lineGetState(upload, t);
+    if (start->stage == kSplitUploadBody && ! uls->upload_body)
+    {
+        httpclientSplitCancelStartup(ls);
+        retryUploadSource(ls);
+        return;
+    }
+
+    line_t *wire = start->stage == kSplitDownloadHeader ? download : upload;
+    if (! tunnelOutputOpen(t, wire, true))
+        return; // The departing transport owns the pair's close.
+    if (tunnelConsumerPaused(t, wire, true) || tunnelNeighborPayloadBlocked(t, wire, true))
+    {
+        if (! tunnelNotifyWritable(t, wire, true, false))
+            goto fail;
+        return;
+    }
+    if (start->stage == kSplitUploadBody)
+    {
+        if (! sendUploadChunk(uls))
+            goto fail;
+    }
+    else
+    {
         if (start->header.data == NULL)
         {
             start->header = httpclientBuildHttp1RequestHeaders(t, wire);
@@ -483,7 +475,10 @@ static void splitStartReady(httpclient_lstate_t *ls)
                 start->stage = kSplitDownloadHandoff;
         }
     }
-    scheduleStartup(ls);
+    // Every wire write queues on another line. Wait for its delivery and
+    // feedback before advancing the cursor or reopening the source.
+    if (! tunnelNotifyDelivery(t, wire, true, false))
+        goto fail;
     return;
 fail:
     tunnelFailLine(t, main);

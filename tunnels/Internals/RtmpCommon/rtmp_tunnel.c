@@ -35,11 +35,8 @@ typedef struct rtmp_lstate_s
     rtmp_session_t        *session;
     line_t                *line;
     tunnel_t              *tunnel;
-    wloop_t               *loop;
-    wtimer_t              *timer;
-    wloop_deferred_t       pump_deferred;
-    tunnel_drain_t         pump_drain;
-    tunnel_drain_t         timer_drain;
+    tunnel_wake_t          timer;
+    tunnel_wake_t          pump_deferred;
     uint64_t               started_us;
     uint64_t               deadline_us;
     bool                   handoff[2];
@@ -112,17 +109,14 @@ static bool rtmpStep(rtmp_lstate_t *ls, uint32_t elapsed_ms, bool *progress)
 
 static void rtmpCancelDeadline(rtmp_lstate_t *ls)
 {
-    tunnelCancelDrain(&ls->timer_drain);
-    wtimerDeleteAndClear(&ls->timer);
+    tunnelWakeCancel(&ls->timer);
     ls->deadline    = kRtmpNoDeadline;
     ls->deadline_us = 0;
 }
 
 static void rtmpCancelWakeups(rtmp_lstate_t *ls)
 {
-    tunnelCancelDrain(&ls->pump_drain);
-    if (wloopDeferPending(&ls->pump_deferred))
-        discard wloopDeferCancel(ls->loop, &ls->pump_deferred);
+    tunnelWakeCancel(&ls->pump_deferred);
     rtmpCancelDeadline(ls);
 }
 
@@ -130,7 +124,6 @@ static void rtmpDestroyLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason
 {
     discard        reason;
     rtmp_lstate_t *ls = lineGetState(l, t);
-    rtmpCancelWakeups(ls);
     if (ls->session != NULL)
         rtmpSessionDestroy(ls->session);
     lineZeroState(ls, sizeof(*ls));
@@ -164,29 +157,15 @@ static void rtmpTimeout(void *user)
              ls->deadline == kRtmpSetupDeadline ? "session setup timed out" : "application output stalled");
 }
 
-static void rtmpDeadlineExpired(wtimer_t *timer)
-{
-    rtmp_lstate_t *ls = weventGetUserdata(timer);
-    assert(ls != NULL && ls->timer == timer && ls->session != NULL);
-
-    /* The event loop releases the executing one-shot. */
-    ls->timer = NULL;
-    discard tunnelRunDrain(&ls->timer_drain, rtmpTimeout, ls);
-}
-
 static bool rtmpSetDeadline(rtmp_lstate_t *ls, rtmp_deadline_t deadline, uint32_t delay_ms)
 {
     const uint64_t now = getHRTimeUs();
-    if (! tunnelRetainDrain(ls->tunnel, ls->line, &ls->timer_drain))
-        return false;
-    if (ls->timer == NULL)
+    if (tunnelWakePending(&ls->timer))
     {
-        ls->timer = wtimerAddDeadline(ls->loop, rtmpDeadlineExpired, delay_ms);
-        if (ls->timer == NULL)
+        if (! tunnelTimerReset(&ls->timer, delay_ms))
             return false;
-        weventSetUserData(ls->timer, ls);
     }
-    else if (! wtimerReset(ls->timer, delay_ms))
+    else if (! tunnelTimerArmDeadline(ls->tunnel, ls->line, &ls->timer, delay_ms, kTunnelWakeDrain, rtmpTimeout, ls))
         return false;
     ls->deadline    = deadline;
     ls->deadline_us = now + (uint64_t) delay_ms * 1000U;
@@ -418,24 +397,17 @@ static void rtmpPumpNewTurn(void *userdata)
     rtmpPumpReady(ls);
 }
 
-static void rtmpPumpDeferred(void *userdata)
-{
-    rtmp_lstate_t *ls = userdata;
-    discard        tunnelRunDrain(&ls->pump_drain, rtmpPumpNewTurn, ls);
-}
-
 static void rtmpYield(rtmp_lstate_t *ls)
 {
     if (rtmpDrainCanceled(ls))
         return;
-    if (! tunnelRetainDrain(ls->tunnel, ls->line, &ls->pump_drain) ||
-        ! wloopDefer(ls->loop, &ls->pump_deferred, rtmpPumpDeferred, ls))
+    if (! tunnelDefer(ls->tunnel, ls->line, &ls->pump_deferred, kTunnelWakeDrain, rtmpPumpNewTurn, ls))
         rtmpFail(ls->tunnel, ls->line, "pump continuation refused");
 }
 
 static void rtmpPumpReady(rtmp_lstate_t *ls)
 {
-    if (ls->defer_app_resume && ! rtmpWirePending(ls) && ! ls->handoff[true] && ! wloopDeferPending(&ls->pump_deferred))
+    if (ls->defer_app_resume && ! rtmpWirePending(ls) && ! ls->handoff[true] && ! tunnelWakePending(&ls->pump_deferred))
     {
         const rtmp_tstate_t *ts       = tunnelGetState(ls->tunnel);
         const bool           upstream = ts->role == kRtmpClientRole;
@@ -487,7 +459,7 @@ static void rtmpPump(rtmp_lstate_t *ls, bool continued)
     line_t              *l  = ls->line;
     const rtmp_tstate_t *ts = tunnelGetState(t);
     const bool           wire_upstream = ts->role == kRtmpClientRole;
-    if (wloopDeferPending(&ls->pump_deferred) || rtmpPumpPending(ls))
+    if (tunnelWakePending(&ls->pump_deferred) || rtmpPumpPending(ls))
     {
         rtmpPublishAppPressure(t, l, ls, ts);
         if (rtmpPendingRx(ls) >= RTMP_SESSION_HIGH_WATER)
@@ -604,7 +576,7 @@ bool rtmpInitLine(tunnel_t *t, line_t *l)
     }
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
-    *ls = (rtmp_lstate_t) {.line = l, .tunnel = t, .loop = getWorkerLoop(lineGetWID(l)), .started_us = getHRTimeUs()};
+    *ls         = (rtmp_lstate_t) {.line = l, .tunnel = t, .started_us = getHRTimeUs()};
     ls->session = rtmpSessionCreate(ts->role == kRtmpServerRole,
                                     settings->app,
                                     settings->stream,

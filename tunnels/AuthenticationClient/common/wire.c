@@ -93,7 +93,7 @@ bool authenticationclientWriteRequest(tunnel_t *t, line_t *line, authenticationc
     sbuf_t    *piece = tunnelTakeStreamPiece(line, &ls->request);
     const bool more  = ls->request != NULL;
     tunnelNextUpstreamPayload(t, line, piece);
-    if (! more || ! lineCanStartWork(line, t))
+    if (! more || line->aborting)
         return ! more;
 
     if (tunnelYieldWriter(t, line, true) == kTunnelFlowStopped)
@@ -161,7 +161,6 @@ bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const ui
     const bool brotli = ts->brotli_negotiated;
     line_t    *line   = ts->control_line;
     assert(line != NULL && lineIsAlive(line));
-    lineRef(line);
     mutexUnlock(&ts->control_mutex);
 
     authenticationclientUpdateRequestTimer(t);
@@ -172,7 +171,6 @@ bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const ui
     {
         authenticationclientRemovePendingById(t, correlation_id);
 
-        lineUnref(line);
         return false;
     }
 
@@ -198,14 +196,13 @@ bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const ui
     }
     else
         tunnelNextUpstreamPayload(t, line, message);
-    bool alive = lineCanStartWork(line, t);
+    const bool alive = ! line->aborting;
     if (UNLIKELY(! alive) && ts->verbose)
     {
         LOGD("AuthenticationClient: control line closed while sending %s request correlation-id=%u",
              authenticationclientRequestTypeName(request_type),
              (unsigned int) correlation_id);
     }
-    lineUnref(line);
     return alive;
 }
 

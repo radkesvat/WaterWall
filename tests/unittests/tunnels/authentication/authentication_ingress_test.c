@@ -5,6 +5,7 @@
 #include "../../../../tunnels/Internals/AuthenticationCommon/codec.h"
 #include "AuthenticationClient/structure.h"
 #include "authentication_sync_peer.h"
+#include "control_turn.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/user_runtime.h"
 #include "loggers/network_logger.h"
@@ -627,7 +628,8 @@ static void testEarlyAuthentication(bool paused)
     start();
     if (paused)
     {
-        require(authenticate_requests == 0 && state()->pending_count == 0 && state()->request_timer == NULL,
+        require(authenticate_requests == 0 && state()->pending_count == 0 &&
+                    ! tunnelWakePending(&state()->request_timer),
                 "Authenticate escaped an Init-time hold");
         tunnelReleaseInput(transport, observed_line, true);
         drainOutput();
@@ -635,7 +637,7 @@ static void testEarlyAuthentication(bool paused)
     require(authenticate_requests == 1 && ! state()->connected && state()->authenticated &&
                 authenticationclientIsReady(client),
             "control session did not authenticate and synchronize before Est");
-    require(authenticationclientSendPing(client) && state()->pending_count == 0, "authenticated Ping waited for Est");
+    require(authTestSendPing(client) && state()->pending_count == 0, "authenticated Ping waited for Est");
     tunnelPrevDownstreamEst(transport, observed_line);
     tunnelPrevDownstreamEst(transport, observed_line);
     require(authenticate_requests == 1 && state()->connected && authenticationclientIsReady(client),
@@ -742,10 +744,9 @@ static void testLargeControlWrite(bool cancel)
     sbuf_t      *data     = bytesBuffer(NULL, length);
     for (size_t i = 0; i < length; ++i)
         sbufGetMutablePtr(data)[i] = (uint8_t) i;
-    require(authenticationclientSendRequest(client, kAuthenticationClientRequestTypePing, sbufGetRawPtr(data), length),
-            "large control request did not start");
+    require(authTestSendPingData(client, sbufGetRawPtr(data), length), "large control request did not start");
     require(captured_length == kTunnelPayloadHandoffBytes && state()->write_paused &&
-                tunnelRetryPending(client, observed_line, true) && ! authenticationclientSendPing(client),
+                tunnelRetryPending(client, observed_line, true) && ! authTestSendPing(client),
             "new control work overtook the retained request");
     if (! cancel)
     {
@@ -811,7 +812,7 @@ static void testClientReentry(bool burst)
     authenticationclientRequestPull(client);
     const size_t second = captured_length;
     require(second > 29 && state()->pull_in_flight, "first response was not held");
-    require(authenticationclientSendPing(client), "second request failed");
+    require(authTestSendPing(client), "second request failed");
     require(captured_length > second + 29, "second response was not held");
     authenticationclientRequestPull(client); /* Runs after the held first pull. */
     memoryZero(captured + 4, 8);

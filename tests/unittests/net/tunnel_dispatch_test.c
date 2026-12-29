@@ -2387,6 +2387,7 @@ static void closeBeforeDrain(tunnel_t *t, line_t *l)
 // Reuse the grant, budget, route and clock fixtures above.
 #include "tunnel_dispatch_input.h"
 #include "tunnel_dispatch_managed.h"
+#include "tunnel_dispatch_wake.h"
 
 static void casePacketAndStop(twf_worker_env_t *env)
 {
@@ -2597,6 +2598,8 @@ int main(void)
     caseNestedWatermarks();
     casePartialDirections();
     caseInputRefusal();
+    caseProtectedWakes(&env);
+    caseWakeFinish(&env);
     caseBothBudgetsFull(&env);
     caseHeldHandoff(&env);
     caseDescriptorCopy();

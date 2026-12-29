@@ -398,17 +398,8 @@ struct ctp_lstate_s
     ctp_flow_key_t flow_key;   /* published once at open, read under flows_lock */
     uint64_t       generation; /* published once at open, read under flows_lock */
 
-    /*
-     * The active-open deadline, owned by this line's event worker and by nothing
-     * else. It holds exactly one line reference, taken when it is armed and
-     * released either by the callback or by whoever cancels it.
-     *
-     * It is a real timer rather than a delayed line task because a delayed task
-     * cannot be cancelled: a successful connection would keep its message, and
-     * the line allocation behind it, until the configured timeout elapsed - up to
-     * the ~49.7 days a uint32_t millisecond count can express.
-     */
-    wtimer_t *connect_timer;
+    // A successful open cancels its deadline immediately.
+    tunnel_wake_t connect_timer;
 
     uint64_t last_drop_log_ms;
 
@@ -515,15 +506,7 @@ bool ctpDetachFlowLocked(tunnel_t *t, ctp_lstate_t *ls, bool graceful);
 void ctpCloseLineTowardPrevWithoutDrain(tunnel_t *t, line_t *l);
 void ctpCloseLineTask(tunnel_t *t, line_t *l);
 
-/*
- * Both run on the line's owner event worker and nowhere else - that is what
- * makes the single line reference the timer holds safe to hand between the
- * callback and the canceller without any further synchronization.
- *
- * Cancelling is idempotent, so every teardown path may call it unconditionally.
- */
 bool ctpArmConnectDeadline(tunnel_t *t, line_t *l, ctp_lstate_t *ls);
-void ctpCancelConnectDeadline(ctp_lstate_t *ls);
 void ctpRetryRead(tunnel_t *t, line_t *l);
 void ctpProtocolProgress(tunnel_t *t, line_t *l);
 void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf);

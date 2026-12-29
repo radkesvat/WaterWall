@@ -61,7 +61,7 @@ static void replayStartup(void *userdata)
     halfduplexserver_lstate_t *ls   = userdata;
     tunnel_t                  *t    = ls->ingress_tunnel;
     line_t                    *main = ls->main_line;
-    if (! tunnelDispatchAdmitCallback(main, t) || ls->state != kCsService ||
+    if (ls->state != kCsService ||
         (ls->upload_line && ! tunnelDispatchAdmitCallback(ls->upload_line, ls->upload_tunnel)))
         return;
     // Only the service receives feedback from these writes. Its reverse
@@ -138,11 +138,12 @@ void halfduplexserverScheduleStartup(tunnel_t *t, line_t *main)
 {
     halfduplexserver_lstate_t *ls = lineGetState(main, t);
     if (ls->state != kCsService || tunnelNotifyPending(t, main, true, kNotifyDelivery | kNotifyWritable) ||
-        wloopDeferPending(&ls->close_deferred))
+        tunnelWakePending(&ls->close_deferred))
         return;
     /* Quiescence can refuse or cancel this wake. The worker's service
      * inventory still owns the line, any detached pieces and its deadline. */
-    discard wloopDefer(getCurrentWorkerLoop(), &ls->close_deferred, replayStartup, ls);
+    const bool scheduled = tunnelDefer(t, main, &ls->close_deferred, kTunnelWakeOrdinary, replayStartup, ls);
+    discard    scheduled;
 }
 
 static void downloadChanged(halfduplexserver_lstate_t *ls)
@@ -182,7 +183,7 @@ void halfduplexserverProgress(tunnel_t *t, line_t *line)
     }
     if (tunnelNotified(t, line, true, kNotifyPressure))
         serviceChanged(ls);
-    if (tunnelNotified(t, line, true, kNotifyDelivery | kNotifyWritable) && ! wloopDeferPending(&ls->close_deferred))
+    if (tunnelNotified(t, line, true, kNotifyDelivery | kNotifyWritable) && ! tunnelWakePending(&ls->close_deferred))
         replayStartup(ls);
 }
 

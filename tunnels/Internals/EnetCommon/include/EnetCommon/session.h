@@ -34,6 +34,7 @@ typedef struct enet_session_config_s
     enet_settings_t settings;
     bool            client;            /* true sends the native connect request; false waits for one */
     buffer_pool_t  *pool;              /* owner worker's pool; outlives the session */
+    struct session_output_s *output; /* Endpoint owning independent wakes, or NULL for a standalone driver. */
     wloop_t        *loop;              /* NULL permits deterministic explicit Tick calls */
     uint64_t (*now)(void *clock_user); /* NULL uses the loop's monotonic clock */
     void *clock_user;

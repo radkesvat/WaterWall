@@ -44,14 +44,13 @@ void settleLookup(line_t *line, int status, uint32_t ip)
     LineDnsResolveFn finish       = on_result;
     on_result                     = NULL;
     query_line                    = NULL;
-    if (! asyncdnsStatusIsShutdown(status) && tunnelDispatchAdmitCallback(line, query_resolver))
-        finish(query_resolver,
-               line,
-               query_userdata,
-               status,
-               NULL,
-               answers,
-               status == ARES_SUCCESS ? ARRAY_SIZE(answers) : 0);
+    lineDeliverDnsResult(line,
+                         query_resolver,
+                         finish,
+                         query_userdata,
+                         status,
+                         answers,
+                         status == ARES_SUCCESS ? ARRAY_SIZE(answers) : 0);
     lineUnref(line);
 }
 

@@ -17,9 +17,9 @@ typedef struct ww_lwip_bridge_credit_s
     uint32_t pending;
     // FIN can seal this endpoint while a previous short write still owns
     // the gate. Its poll or ACK must leave lwIP before replay can continue.
-    tunnel_drain_t   retry;
-    wloop_deferred_t retry_wake;
-    LineTaskFnNoBuf  retry_write;
+    tunnel_wake_t    retry_wake;
+    TunnelCallbackFn retry_write;
+    void            *writer;
 } ww_lwip_bridge_credit_t;
 
 static inline void wwLwipBridgeAppendReceive(sbuf_t *dest, const sbuf_t *buf)
@@ -59,46 +59,12 @@ WW_MUST_USE static inline sbuf_t *wwLwipBridgeReserveReceive(buffer_pool_t *pool
     return grown;
 }
 
-typedef struct ww_lwip_bridge_retry_s
-{
-    tunnel_t       *tunnel;
-    line_t         *line;
-    LineTaskFnNoBuf run;
-} ww_lwip_bridge_retry_t;
-
-static inline void wwLwipBridgeRunRetry(void *userdata)
-{
-    const ww_lwip_bridge_retry_t *task = userdata;
-    task->run(task->tunnel, task->line);
-}
-
-/* A posted owner task holds the allocation, but only a protected turn
- * may borrow the attached writer's WW cursor. A FIN already waiting for
- * earlier writes may have sealed the slot to new work. */
-static inline void wwLwipBridgeRunWriter(tunnel_t *t, line_t *line, LineTaskFnNoBuf run)
-{
-    tunnel_drain_t token = {0};
-    if (! tunnelRetainDrain(t, line, &token))
-        return;
-    ww_lwip_bridge_retry_t task = {t, line, run};
-    discard                tunnelRunDrain(&token, wwLwipBridgeRunRetry, &task);
-}
-
-static inline void wwLwipBridgeLeaveStack(void *userdata)
-{
-    ww_lwip_bridge_credit_t *credit = userdata;
-    ww_lwip_bridge_retry_t   task   = {credit->retry.owner, credit->retry.line, credit->retry_write};
-    discard                  tunnelRunDrain(&credit->retry, wwLwipBridgeRunRetry, &task);
-}
-
-/* Retain only the write retry for the current peer FIN. Cleanup cancels
- * both the loop wake and its permission before releasing the slot. */
+/* A worker task already runs in the writer's slot. Only a retry from
+ * inside lwIP needs a separate turn that can survive the peer's FIN. */
 static inline bool wwLwipBridgeWakeWriter(ww_lwip_bridge_credit_t *credit, tunnel_t *t, line_t *line)
 {
-    if (wloopDeferPending(&credit->retry_wake))
-        return true;
-    if (tunnelRetainDrain(t, line, &credit->retry) &&
-        wloopDefer(getCurrentWorkerLoop(), &credit->retry_wake, wwLwipBridgeLeaveStack, credit))
+    if (tunnelWakePending(&credit->retry_wake) ||
+        tunnelDefer(t, line, &credit->retry_wake, kTunnelWakeDrain, credit->retry_write, credit->writer))
         return true;
     tunnelFailLine(t, line);
     return false;
@@ -118,7 +84,7 @@ static inline void wwLwipBridgeClose(ww_lwip_bridge_credit_t *credit, tunnel_t *
  * whole window and need more space than WW has left. Use the existing
  * read retry to submit it under the original close deadline. */
 static inline void wwLwipBridgePeerFinished(ww_lwip_bridge_credit_t *credit, tunnel_t *t, line_t *line, bool upstream,
-                                            LineTaskFnNoBuf retry)
+                                            TunnelCallbackFn retry, void *writer)
 {
     if (! tunnelCanSend(t, line, upstream))
         return;
@@ -126,6 +92,7 @@ static inline void wwLwipBridgePeerFinished(ww_lwip_bridge_credit_t *credit, tun
         return;
     assert(! credit->tail || tunnelRetryPending(t, line, upstream));
     credit->retry_write = retry;
+    credit->writer      = writer;
     if (! credit->tail)
         wwLwipBridgeClose(credit, t, line, upstream);
 }
@@ -159,8 +126,8 @@ WW_MUST_USE static inline uint32_t wwLwipBridgeReceive(ww_lwip_bridge_credit_t *
         sbuf_t                       *piece  = tunnelTakeStreamPiece(line, &credit->tail);
         const uint32_t                amount = sbufGetLength(piece);
         const tunnel_payload_result_t result = tunnelSubmitPayload(t, line, upstream, piece, NULL, NULL);
-        // The task keeps the allocation. A direct submission can retire its slot.
-        if (! lineCanStartWork(line, t) || ! tunnelCanSend(t, line, upstream))
+        // A terminal handoff can still seal the output or abort this line.
+        if (! tunnelCanSend(t, line, upstream))
             return 0;
         if (result == kTunnelPayloadRefused)
         {
@@ -194,9 +161,7 @@ WW_MUST_USE static inline uint32_t wwLwipBridgeReceive(ww_lwip_bridge_credit_t *
 
 static inline void wwLwipBridgeCancelCredit(ww_lwip_bridge_credit_t *credit, line_t *line)
 {
-    if (wloopDeferPending(&credit->retry_wake))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &credit->retry_wake);
-    tunnelCancelDrain(&credit->retry);
+    tunnelWakeCancel(&credit->retry_wake);
     if (credit->tail != NULL)
         lineReuseBuffer(line, credit->tail);
     *credit = (ww_lwip_bridge_credit_t) {0};

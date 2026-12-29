@@ -28,7 +28,10 @@ void domainresolverLinestateDestroy(tunnel_t *t, line_t *l)
     domainresolver_lstate_t *ls = lineGetState(l, t);
     if (ls->replay != NULL)
     {
-        discard wloopDeferCancel(getWorkerLoop(lineGetWID(l)), &ls->replay->wake);
+        if (l->is_packet_line)
+            discard wloopDeferCancel(getWorkerLoop(lineGetWID(l)), &ls->replay->packet_wake);
+        else
+            tunnelWakeCancel(&ls->replay->wake);
         memoryFree(ls->replay);
         ls->replay = NULL;
     }

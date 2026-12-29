@@ -277,26 +277,31 @@ typedef enum
     kReadTransparentGate
 } paced_read_t;
 
-/* Keep the first consumer active across one read batch. It cannot
- * deliver either byte yet and has not applied producer pressure. */
-static void pacedReadBatch(void *userdata)
+/* Leave the first handoff queued without applying producer pressure.
+ * The following WIO read is a new root, never nested in that receiver. */
+static void queueEarlierRead(void *userdata)
 {
     tcp_progress_fixture_t *f = userdata;
-    for (unsigned i = 0; i < 2; ++i)
-    {
-        twfRequire((wioGetEvents(f->io) & WW_READ) && ! tunnelConsumerPaused(adapter, f->line, ! kWriteUpstream),
-                   "premature read hold");
-        sbuf_t *buf = bufferpoolGetSmallBuffer(f->env.pool);
-        sbufAppendBytesInPlace(buf, "AB" + i, 1);
-        wioHandleRead(f->io, buf);
-    }
-    twfRequire(! (wioGetEvents(f->io) & WW_READ) && tunnelRetryPending(adapter, f->line, ! kWriteUpstream),
-               "queued reads did not stop at half capacity");
+    sbuf_t                 *buf = bufferpoolGetSmallBuffer(f->env.pool);
+    sbufAppendBytesInPlace(buf, "A", 1);
+    if (kWriteUpstream)
+        tunnelPrevDownstreamPayload(adapter, f->line, buf);
+    else
+        tunnelNextUpstreamPayload(adapter, f->line, buf);
 }
 
 static void busyReadReceiver(void *userdata)
 {
-    twfSubmitWhileBusy(userdata, neighbor, progress_fixture->line, ! kWriteUpstream, pacedReadBatch, progress_fixture);
+    tcp_progress_fixture_t *f = progress_fixture;
+    twfSubmitWhileBusy(NULL, neighbor, f->line, ! kWriteUpstream, queueEarlierRead, f);
+    twfRequire((wioGetEvents(f->io) & WW_READ) && ! tunnelConsumerPaused(adapter, f->line, ! kWriteUpstream),
+               "premature read hold");
+    sbuf_t *buf = bufferpoolGetSmallBuffer(f->env.pool);
+    sbufAppendBytesInPlace(buf, "B", 1);
+    wioHandleRead(f->io, buf);
+    twfRequire(! (wioGetEvents(f->io) & WW_READ) && tunnelRetryPending(adapter, f->line, ! kWriteUpstream),
+               "queued reads did not stop at half capacity");
+    twfParkPayload(userdata, neighbor, f->line, ! kWriteUpstream);
 }
 
 static void runPacedRead(paced_read_t mode)

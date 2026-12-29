@@ -17,11 +17,6 @@ typedef struct hps_local_user_s
     char password[256];
 } hps_local_user_t;
 
-typedef struct hps_worker_s
-{
-    hps_session_t *timers;
-    bool           quiescing;
-} hps_worker_t;
 
 typedef struct hps_tstate_s
 {
@@ -31,8 +26,6 @@ typedef struct hps_tstate_s
     tunnel_t         *auth;
     node_t            controller_node;
     tunnel_t         *controller;
-    hps_worker_t     *workers;
-    unsigned          worker_count;
     uint32_t          max_header;
     uint32_t          max_pending;
     uint32_t          header_timeout;
@@ -95,9 +88,7 @@ struct hps_session_s
 {
     tunnel_t              *t;
     line_t                *line;
-    hps_session_t         *timer_prev;
-    hps_session_t         *timer_next;
-    wtimer_t              *timer;
+    tunnel_wake_t          timer;
     hps_direction_state_t  directions[2];
     hps_phase_t            phase;
     uint64_t               progress_at;

@@ -16,4 +16,5 @@ typedef struct line_task_msg_s
     tunnel_t            *tunnel;
     line_t              *line;
     sbuf_t              *buf;
+    bool                 buffered; // Select the callback signature independently of the payload pointer.
 } line_task_msg_t;

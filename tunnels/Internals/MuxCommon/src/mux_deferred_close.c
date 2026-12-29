@@ -60,6 +60,18 @@ void muxCloseSingleChild(tunnel_t *t, line_t *line, MuxDeferredCloseFn deliver)
     lineUnref(line);
 }
 
+typedef struct
+{
+    mux_deferred_closes_t *queue;
+    line_t                *line;
+} mux_child_turn_t;
+
+static void deliverChild(void *userdata)
+{
+    mux_child_turn_t *turn = userdata;
+    turn->queue->deliver(turn->queue->tunnel, turn->line);
+}
+
 static void muxDeferredClosesOnWake(void *userdata)
 {
     mux_deferred_closes_t *queue = userdata;
@@ -70,14 +82,17 @@ static void muxDeferredClosesOnWake(void *userdata)
     {
         mux_deferred_close_t *item = queue->head;
         line_t               *line = muxDeferredCloseTake(queue, item);
-        if (tunnelDispatchAdmitCallback(line, queue->tunnel))
+        if (tunnelDispatchHasRunnableEntries(line))
         {
             /* The dispatch wake can itself have yielded with older Init,
              * pressure or a competing Finish still in its FIFO. */
-            if (! tunnelDispatchCanStartBatch(line))
+            if (tunnelDispatchAdmitCallback(line, queue->tunnel))
                 muxDeferredCloseAdd(queue, item, line);
-            else
-                queue->deliver(queue->tunnel, line);
+        }
+        else
+        {
+            mux_child_turn_t turn = {.queue = queue, .line = line};
+            discard          tunnelRunRoot(queue->tunnel, line, deliverChild, &turn);
         }
         lineUnref(line);
     }

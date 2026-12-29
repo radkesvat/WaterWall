@@ -61,7 +61,6 @@ void packetstostreamTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
     {
         packetstostream_lstate_t *ls = lineGetState(packet_line, t);
         discard                   wloopDeferCancel(getWorkerLoop(wid), &ls->recreate_retry);
-        discard                   wloopDeferCancel(getWorkerLoop(wid), &ls->read_wake);
         tunnelCancelNotify(t, packet_line, true, kNotifyIdle);
         tunnelCancelNotify(t, packet_line, false, kNotifyIdle);
         if (ls->line != NULL)

@@ -15,6 +15,7 @@
 #include "tunnel_admission.h"
 #include "tunnel_flow.h"
 #include "tunnel_input.h"
+#include "tunnel_wake.h"
 #include "wlibc.h"
 #include "wloop.h"
 #include "worker.h"

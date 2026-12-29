@@ -1,4 +1,5 @@
 #include "GnsCommon/session.h"
+#include "../../session_output.h"
 
 #include "GnsCommon/engine.h"
 #include "GnsCommon/port.h"
@@ -777,14 +778,18 @@ void gnsSessionQuiesce(gns_session_t *s)
     wtimerDeleteAndClear(&s->timer);
 }
 
-static void sessionTimerCallback(wtimer_t *timer)
+typedef struct
 {
-    gns_session_t *s = weventGetUserdata(timer);
-    assert(s != NULL && s->timer == timer);
+    gns_session_t *session;
+    wtimer_t      *timer;
+} gns_tick_t;
+
+static void runSessionTimer(void *userdata)
+{
+    const gns_tick_t *tick  = userdata;
+    gns_session_t    *s     = tick->session;
+    wtimer_t         *timer = tick->timer;
     gnsSessionRetain(s);
-    /* Dispatch owns this due one-shot until it is successfully reset. */
-    s->timer = NULL;
-    weventSetUserData(timer, NULL);
     sessionDrive(s);
     if (! s->dead && ! s->quiesced)
     {
@@ -801,7 +806,24 @@ static void sessionTimerCallback(wtimer_t *timer)
     gnsSessionRelease(s);
 }
 
+static void sessionTimerCallback(wtimer_t *timer)
+{
+    gns_session_t *s = weventGetUserdata(timer);
+    assert(s && s->timer == timer);
+    /* Dispatch owns this due one-shot until it is successfully reset. */
+    s->timer = NULL;
+    weventSetUserData(timer, NULL);
+    gns_tick_t tick = {s, timer};
+    sessionRunWake(s->config.output, runSessionTimer, &tick);
+}
+
 /* The port's wake: GNS's own thread left something for the session while no call of the session was running. */
+static void sessionPortWake(void *user)
+{
+    gns_session_t *s = user;
+    sessionRunWake(s->config.output, gnsSessionContinue, s);
+}
+
 void gnsSessionContinue(void *user)
 {
     sessionDrive(user);
@@ -819,7 +841,7 @@ gns_session_t *gnsSessionCreate(const gns_session_config_t *config, const gns_se
                      (buffer_budget_cost_t) {.bytes = kGnsSessionNestedBytes, .charge = kGnsSessionNestedCharge});
     s->connect_deadline_us = sessionDeadline(getHRTimeUs(), config->settings.timeout_initial_ms);
     s->port =
-        gnsPortCreate(config->wid, config->settings.carrier_queue_limit, config->port_admission, gnsSessionContinue, s);
+        gnsPortCreate(config->wid, config->settings.carrier_queue_limit, config->port_admission, sessionPortWake, s);
 
     /* Synthetic addresses are only registration keys. The port's token is unique among the ports that exist. */
     const uint64_t key = (uint64_t) gnsPortToken(s->port);

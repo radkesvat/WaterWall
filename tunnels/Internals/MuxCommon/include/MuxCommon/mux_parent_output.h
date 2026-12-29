@@ -3,11 +3,12 @@
 #include "MuxCommon/mux_limits.h"
 #include "tunnel_flow_advanced.h"
 #include "tunnel_progress.h"
+#include "tunnel_wake.h"
 
 typedef struct mux_parent_output_s
 {
     struct mux_output_binding_s *binding;
-    wloop_deferred_t       turn;
+    tunnel_wake_t                turn;
     tunnel_t              *owner;
     line_t                *carrier;
     uint64_t               throttle_started_us;
@@ -51,7 +52,7 @@ static inline bool muxOutputFits(size_t used, size_t frames_charge, size_t frame
 
 static inline bool muxParentOutputBusy(const mux_parent_output_t *output)
 {
-    return output->pumping || wloopDeferPending(&output->turn) ||
+    return output->pumping || tunnelWakePending(&output->turn) ||
            tunnelNotifyPending(output->owner,
                                output->carrier,
                                output->upstream,
@@ -83,6 +84,5 @@ static inline uint64_t muxParentOutputThrottleMS(const mux_parent_output_t *outp
 
 static inline void muxParentOutputDestroy(mux_parent_output_t *output)
 {
-    if (wloopDeferPending(&output->turn))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &output->turn);
+    tunnelWakeCancel(&output->turn);
 }

@@ -267,6 +267,12 @@ void preconnectclientTake(preconnectclient_spare_t *spare, line_t *application)
     preconnectclientRefill(t, wid);
 }
 
+static void openCarrier(void *userdata)
+{
+    preconnectclient_spare_t *spare = userdata;
+    tunnelNextUpstreamInit(spare->t, spare->carrier);
+}
+
 /* A worker message or retry timer transfers one connecting reservation.
  * The owner publishes it before Init and retains it through any reply. */
 void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
@@ -313,5 +319,6 @@ void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
         abortProgramNow(1);
     }
 
-    tunnelNextUpstreamInit(t, carrier);
+    if (! tunnelRunRoot(t, carrier, openCarrier, spare))
+        tunnelFailLine(t, carrier);
 }

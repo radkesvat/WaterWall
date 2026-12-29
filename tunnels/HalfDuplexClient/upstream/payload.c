@@ -202,15 +202,19 @@ void halfduplexclientProgress(tunnel_t *t, line_t *line)
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(t, line);
     if (tunnelNotified(t, line, true, kNotifyPressure) || tunnelNotified(t, line, false, kNotifyPressure))
         halfduplexclientBindPair(pair);
-    if (tunnelNotified(t, line, true, kNotifyDelivery | kNotifyWritable) && ! wloopDeferPending(&pair->wake))
+    if (tunnelNotified(t, line, true, kNotifyDelivery | kNotifyWritable) && ! tunnelWakePending(&pair->wake))
         resumePump(pair);
 }
 
 void halfduplexclientSchedulePump(halfduplexclient_pair_t *pair)
 {
     // Quiescence can cancel/refuse a wake. Stop still owns every pair.
-    if (! wloopDeferPending(&pair->wake) && ! waitingForTransport(pair))
-        discard wloopDefer(getCurrentWorkerLoop(), &pair->wake, resumePump, pair);
+    if (! tunnelWakePending(&pair->wake) && ! waitingForTransport(pair))
+    {
+        line_t    *owner     = pair->main ? pair->main : pair->upload;
+        const bool scheduled = tunnelDefer(pair->tunnel, owner, &pair->wake, kTunnelWakeOrdinary, resumePump, pair);
+        discard    scheduled;
+    }
 }
 
 input_result_t halfduplexclientTunnelUpstreamPayload(tunnel_t *t, line_t *main, input_t *input)
@@ -227,7 +231,7 @@ input_result_t halfduplexclientTunnelUpstreamPayload(tunnel_t *t, line_t *main, 
     {
         // The entire first body, even an empty one, stays in WW until
         // actual download delivery and both transports' feedback.
-        if (waitingForTransport(pair) || wloopDeferPending(&pair->wake))
+        if (waitingForTransport(pair) || tunnelWakePending(&pair->wake))
             return kInputBlocked;
         return pump(pair, input);
     }

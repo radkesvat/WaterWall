@@ -911,6 +911,7 @@ static void checkResolvedApplication(tunnel_t *t, line_t *line)
 }
 
 static unsigned nested_backlog;
+static bool     reject_nested;
 
 static void ignoreNotification(tunnel_t *t, line_t *line)
 {
@@ -921,7 +922,14 @@ static void ignoreNotification(tunnel_t *t, line_t *line)
 static void nestedResult(tunnel_t *application, line_t *line, void *userdata, int status, const char *error,
                          const dns_resolved_addr_t *addrs, size_t count)
 {
-    twfRequire(lineCanStartWork(line, application), "nested DNS result reached a retired line");
+    twfRequire(lineCanStartWork(line, application) && ! tunnelDispatchCanStartRoot(line),
+               "nested DNS result ran outside a live participant's frame");
+    if (reject_nested)
+    {
+        twfRequire(status == ARES_EFORMERR && ! addrs && ! count, "deferred submission lost its refusal");
+        ++results;
+        return;
+    }
     resolved(userdata, status, error, addrs, count);
     const struct sockaddr_in *address = (const struct sockaddr_in *) &addrs[0].addr;
     twfRequire(ntohs(address->sin_port) == 5300, "deferred lookup lost its service");
@@ -964,15 +972,17 @@ static void testNestedLookup(tunnel_t *source, tunnel_t *application)
     domainresolver_tstate_t *ts = tunnelGetState(resolver);
     application->fnInitU = application->fnFinishU = ignoreNotification;
     application->fnPayloadU                    = nestedLookup;
-    for (unsigned mode = 0; mode < 4; ++mode)
+    for (unsigned mode = 0; mode < 5; ++mode)
     {
         const bool retire = mode == 2;
-        const bool cancel = mode == 3;
+        const bool cancel = mode == 4;
+        reject_nested     = mode == 3;
         nested_backlog    = mode < 2 ? kTunnelDispatchQuantum + mode : 0;
-        twfSetCase(cancel      ? "quiesce before deferred DNS submission"
-                   : retire    ? "retire before deferred DNS submission"
-                   : mode == 0 ? "consumer lookup at a dispatch turn boundary"
-                               : "consumer lookup across a dispatch yield");
+        twfSetCase(cancel          ? "quiesce before deferred DNS submission"
+                   : retire        ? "retire before deferred DNS submission"
+                   : reject_nested ? "deferred DNS submission refuses a malformed name"
+                   : mode == 0     ? "consumer lookup at a dispatch turn boundary"
+                                   : "consumer lookup across a dispatch yield");
         const unsigned initial_results       = results;
         line_t        *line                  = twfObservedLine(source);
         twfRequire(addresscontextSetIpAddressPortProtocol(
@@ -986,6 +996,13 @@ static void testNestedLookup(tunnel_t *source, tunnel_t *application)
         if (cancel)
             domainresolverTunnelOnWorkerQuiesce(resolver, 0, wwLifecycleProcessShutdown());
         domainresolver_transport_t *transport = ts->dns_workers[0];
+        if (reject_nested)
+        {
+            // Inject a malformed name after queue admission to exercise the
+            // provider's own error callback without entering c-ares.
+            dns_pending_query_t *pending = list_first_entry(&transport->pending_queries, dns_pending_query_t, entry);
+            pending->names[0]            = '\0';
+        }
         for (unsigned i = 0; i < 96 && ! cancel &&
                              (transport->pending_query_charge || (! retire && results == initial_results) ||
                               lineRunnableEventCount(line) != 0);
@@ -998,7 +1015,7 @@ static void testNestedLookup(tunnel_t *source, tunnel_t *application)
             tunnelCloseFrom(source, line);
         domainresolverTransportDestroy(transport);
         ts->dns_workers[0] = NULL;
-        if (! cancel && ! retire)
+        if (! cancel && ! retire && ! reject_nested)
             releaseObserved();
         else
             twfRequire(! observed_line, "canceled consumer lookup opened a DNS line");
@@ -1018,8 +1035,8 @@ static void expireBeforeLookup(void *userdata)
 
 static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t *options)
 {
-    /* Exercise the borrowed application path on the same chain as the
-     * dedicated head. A canceled lookup must never create a DNS channel. */
+    /* A provider can own pending submissions without opening a DNS socket
+     * or touching the private branch until the submitting slot is admitted. */
     domainresolver_tstate_t      *ts        = tunnelGetState(resolver);
     const domainresolver_tstate_t saved     = *ts;
     domainresolver_transport_t   *workers[] = {NULL};
@@ -1059,8 +1076,9 @@ static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t
         if (expired)
             twfRequire(wloopDefer(getWorkerLoop(0), &expire, expireBeforeLookup, line), "cannot queue clock change");
         tunnelNextUpstreamInit(source, line);
-        twfRequire(workers[0] == NULL && observed_line == NULL && lineCanStartWork(line, resolver),
-                   "custom DNS opened inside application Init");
+        twfRequire(workers[0] && workers[0]->pending_query_charge && ! workers[0]->sockets && ! observed_line &&
+                       lineCanStartWork(line, resolver),
+                   "custom DNS did not wait for a fresh turn after application Init");
         if (expired)
             tunnelNextUpstreamPayload(source, line, makeInput(line, 1, 'X'));
         if (cancel || expired)
@@ -1069,8 +1087,9 @@ static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t
         twfSetTimeMS(0);
         init_pauses = false;
         if (cancel || expired)
-            twfRequire(workers[0] == NULL && observed_line == NULL && line->aborting == expired,
-                       "an expired or canceled lookup opened a private channel or missed Abort");
+            twfRequire(! workers[0]->pending_query_charge && list_empty(&workers[0]->pending_queries) &&
+                           ! workers[0]->sockets && ! observed_line && writes == before && line->aborting == expired,
+                       "an expired or canceled query survived, opened a DNS socket or missed Abort");
         else
         {
             twfRequire(workers[0] != NULL && observed_line != NULL && observed_line != line &&
@@ -1085,10 +1104,11 @@ static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t
                            tunnelIsTransparentForLine(resolver, line),
                        "private DNS did not open the borrowed path after Resume");
             tunnelCloseFrom(source, line);
-            domainresolverTransportDestroy(workers[0]);
-            workers[0] = NULL;
-            releaseObserved();
         }
+        domainresolverTransportDestroy(workers[0]);
+        workers[0] = NULL;
+        if (! cancel && ! expired)
+            releaseObserved();
         twfRequire(! lineIsAlive(line) && twfLineRefCount(line) == 1, "application cleanup leaked a lookup reference");
         twfReleaseObservedLine(line);
     }

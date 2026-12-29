@@ -527,10 +527,8 @@ handed off to WaterWall can still reach its receiver.
 - On `ERR_MEM`, the bridge tries smaller prefixes and keeps the remaining bytes in order.
   While a write stays blocked, `tcp_poll` schedules retries even if no bytes are in flight
   to trigger `tcp_sent`. Any other write error closes the flow once.
-- The active-open deadline is a cancellable per-line timer owned by that line's event worker, holding exactly one line
-  reference. A successful connection cancels it immediately: a fire-and-forget delayed task would have kept its message
-  and the line allocation behind it alive for the whole configured timeout, up to the ~49.7 days a `uint32_t`
-  millisecond count can express.
+- The line's worker arms a cancellable timer for the active open. Connection success or slot retirement
+  cancels the timer immediately, even when the configured timeout spans several days.
 - A generation counter stops a *queued* packet of an old flow from being injected into a new flow that reused its tuple
   between lookup and delivery, and it is revalidated on the original owner engine with exact netif identity immediately before injection. It cannot
   identify a packet that arrives from the network after a tuple was retired and reused, because an IP packet carries no

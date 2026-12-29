@@ -231,7 +231,7 @@ typedef struct ptc_lstate_s
      * reference. At most TCP_WND bytes may join the pending delivery. */
     sbuf_t *rx_delivery;
 
-    wtimer_t *udp_idle_timer;
+    tunnel_wake_t udp_idle_timer;
     // Sum of the original totals of all unacknowledged writes. Only
     // the newest ACK record can still have an uncopied suffix in WW.
     uint32_t                pending_bytes;
@@ -361,8 +361,6 @@ void ptcDrainOwnedLinesOnCurrentWorker(tunnel_t *t, wid_t wid);
 void ptcCloseLineForStop(tunnel_t *t, line_t *l);
 void ptcCleanupLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 bool ptcArmUdpIdleOnOwnerThread(ptc_lstate_t *ls);
-void ptcCancelUdpIdleTimer(ptc_lstate_t *ls);
-bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls);
 void ptcOpenLineTask(tunnel_t *t, line_t *l);
 void ptcRetryRead(tunnel_t *t, line_t *l);
 void ptcProtocolProgress(tunnel_t *t, line_t *l);
@@ -370,7 +368,7 @@ void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf);
 void ptcCloseLineTask(tunnel_t *t, line_t *l);
 void ptcResumeUpstreamTask(tunnel_t *t, line_t *l);
 void ptcWriteRetryTask(tunnel_t *t, line_t *l);
-void ptcRetryWriter(tunnel_t *t, line_t *l);
+void ptcRetryWriter(void *userdata);
 bool ptcFakeDnsLoadSettings(ptc_tstate_t *ts, const cJSON *settings);
 void ptcFakeDnsDestroy(ptc_tstate_t *ts);
 /* True when fake DNS is enabled and this is the address it answers on. */

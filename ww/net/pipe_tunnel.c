@@ -433,22 +433,18 @@ static void pipeHoldIfBlocked(tunnel_t *t, line_t *line, bool up)
         tunnelFailLine(t, line);
 }
 
-/* Set the hold and submit the post in one owner operation. */
-static void pipeDeliverPost(tunnel_t *t, line_t *line, sbuf_t *payload)
+/* The wrapper's current turn owns the hold. Submitting to the same
+ * slot leaves the actual delivery ordered behind earlier posted input. */
+static void pipeReceivePayload(pipe_flow_t *flow, sbuf_t *payload)
 {
-    const pipetunnel_line_state_t *ls = lineGetState(line, t);
-    const bool                     up = ls->role == kPipeLineOwned;
+    tunnel_t  *t    = flow->pair->wrapper;
+    line_t    *line = pipeReceiver(flow);
+    const bool up   = flow == &flow->pair->up;
     pipeHoldIfBlocked(t, line, up);
     if (up)
         tunnelUpstreamPayload(t, line, payload);
     else
         tunnelDownstreamPayload(t, line, payload);
-}
-
-static void pipeReceivePayload(pipe_flow_t *flow, sbuf_t *payload)
-{
-    // The message holds both allocations through the association check.
-    lineDeliverPayload(pipeReceiver(flow), pipeDeliverPost, flow->pair->wrapper, payload);
     pipeCheckConsumer(flow);
 }
 
@@ -485,45 +481,56 @@ static void pipeReceiveFinish(pipe_pair_t *pair, line_t *line, pipe_flow_t *flow
     pipeReconcileLine(pair, line);
 }
 
-/* The message owns the pair independently of the receiving attachment. */
-static void pipeApplyMessage(pipe_flow_t *flow, pipe_message_type_t type, sbuf_t *payload)
+typedef struct
+{
+    pipe_flow_t        *flow;
+    pipe_message_type_t type;
+    sbuf_t             *payload;
+} pipe_message_t;
+
+static void pipeApplyMessage(void *userdata)
+{
+    const pipe_message_t *message = userdata;
+    pipe_flow_t          *flow    = message->flow;
+    pipe_pair_t *pair = flow->pair;
+    tunnel_t             *t       = pair->wrapper;
+    line_t               *line    = pipeReceiver(flow);
+    switch (message->type)
+    {
+    case kPipeMessageInit:
+        pipeSyncSource(&pair->down);
+        tunnelNextUpstreamInit(t, line);
+        pipeCheckConsumer(flow);
+        break;
+    case kPipeMessageEst:
+        tunnelPrevDownstreamEst(t, line);
+        break;
+    case kPipeMessageFinish:
+        pipeReceiveFinish(pair, line, flow);
+        break;
+    case kPipeMessagePayload:
+        pipeReceivePayload(flow, message->payload);
+        break;
+    case kPipeMessageRecheck:
+        // Acquire all stores coalesced behind this wake, including a
+        // release immediately followed by a fresh hold.
+        discard atomicExchangeExplicit(&pipeOpposite(flow)->recheck_posted, false, memory_order_acq_rel);
+        pipeSyncSource(pipeOpposite(flow));
+        break;
+    }
+}
+
+/* The force-queued message owns the pair independently of the receiving
+ * attachment. Register its creator before entering the first normal turn. */
+static void pipeReceiveMessage(pipe_flow_t *flow, pipe_message_type_t type, sbuf_t *payload)
 {
     pipe_pair_t *pair = flow->pair;
-    tunnel_t    *t    = pair->wrapper;
     line_t      *line = pipeReceiver(flow);
     if (type == kPipeMessageInit)
         pipeEnsureCreator(pair, line);
-    if (! pipePrepareReceiver(pair, line) || ! tunnelDispatchHasTime(line))
-    {
+    pipe_message_t message = {flow, type, payload};
+    if (! pipePrepareReceiver(pair, line) || ! tunnelRunRoot(pair->wrapper, line, pipeApplyMessage, &message))
         pipeDiscardPayload(payload);
-    }
-    else
-    {
-        switch (type)
-        {
-        case kPipeMessageInit:
-            pipeSyncSource(&pair->down);
-            tunnelNextUpstreamInit(t, line);
-            pipeCheckConsumer(flow);
-            break;
-        case kPipeMessageEst:
-            tunnelPrevDownstreamEst(t, line);
-            break;
-        case kPipeMessageFinish:
-            pipeReceiveFinish(pair, line, flow);
-            break;
-        case kPipeMessagePayload:
-            pipeReceivePayload(flow, payload);
-            break;
-        case kPipeMessageRecheck:
-            // Acquire all stores coalesced behind this wake, including a
-            // release immediately followed by a fresh hold.
-            discard atomicExchangeExplicit(&pipeOpposite(flow)->recheck_posted, false, memory_order_acq_rel);
-            pipeSyncSource(pipeOpposite(flow));
-            break;
-        }
-    }
-
     pipePairUnref(pair);
 }
 
@@ -532,7 +539,7 @@ static void pipeApplyMessage(pipe_flow_t *flow, pipe_message_type_t type, sbuf_t
     {                                                                                                                  \
         discard worker;                                                                                                \
         discard arg3;                                                                                                  \
-        pipeApplyMessage(arg1, type, arg2);                                                                            \
+        pipeReceiveMessage(arg1, type, arg2);                                                                          \
     }
 
 PIPE_RECEIVER(pipeOnInit, kPipeMessageInit)

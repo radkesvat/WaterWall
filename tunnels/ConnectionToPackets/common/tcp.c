@@ -311,7 +311,7 @@ err_t ctpTcpConnectedCallback(void *arg, struct tcp_pcb *tpcb, err_t err)
     {
         /* Win the deadline race in this callback, before any queued task runs. */
         ls->connected = true;
-        ctpCancelConnectDeadline(ls);
+        tunnelWakeCancel(&ls->connect_timer);
         const line_task_submit_result_e result = lineScheduleTask(ls->line, ctpEstablishedTask, ls->tunnel, NULL);
         if (result == kLineTaskSubmitRejectedSettled)
         {

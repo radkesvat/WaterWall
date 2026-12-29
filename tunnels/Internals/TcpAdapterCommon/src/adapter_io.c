@@ -148,18 +148,25 @@ void tcpAdapterRetryRead(tunnel_t *t, line_t *line)
     discard wioRead(ls->io);
 }
 
-void tcpAdapterOnRead(wio_t *io, sbuf_t *buf)
+typedef struct
 {
-    tcp_adapter_t *ls   = weventGetUserdata(io);
+    tcp_adapter_t *adapter;
+    sbuf_t        *buf;
+} tcp_read_t;
+
+static void forwardRead(void *context)
+{
+    const tcp_read_t *input    = context;
+    tcp_adapter_t    *ls       = input->adapter;
     tunnel_t      *t    = ls->tunnel;
     line_t        *line = ls->line;
-    assert(ls->io == io && sbufGetLength(buf) != 0);
+    sbuf_t           *buf      = input->buf;
     const bool upstream = ! ls->write_upstream;
-    if (! tunnelDispatchAdmitCallback(line, t) || ! tunnelCanSend(t, line, upstream))
+    if (! tunnelCanSend(t, line, upstream))
     {
         // An earlier Finish may still be parked behind accepted writes.
         lineReuseBuffer(line, buf);
-        wioPauseTcpRead(io);
+        wioPauseTcpRead(ls->io);
         return;
     }
     tcpAdapterApplyReadPreference(ls);
@@ -169,17 +176,27 @@ void tcpAdapterOnRead(wio_t *io, sbuf_t *buf)
     else
         tunnelPrevDownstreamPayload(t, line, buf);
 
-    // Reverse Finish and cleanup wait for the WIO read callback to return.
-    // Abort can still stop further work immediately.
+    // Socket loss can still detach the WIO and abort the line inline.
     if (! lineCanStartWork(line, t))
         return;
-    assert(ls->io == io);
 
     // A decoder may need more wire input for credit even with decoded
     // bytes parked farther along this direction. Wait only at our handoff.
     if (tunnelConsumerPaused(t, line, upstream) ||
         (tunnelProducerShouldYield(line, upstream) && tunnelNeighborPayloadBlocked(t, line, upstream)))
         discard waitForRead(ls);
+}
+
+void tcpAdapterOnRead(wio_t *io, sbuf_t *buf)
+{
+    tcp_adapter_t *ls = weventGetUserdata(io);
+    assert(ls->io == io && sbufGetLength(buf) != 0);
+    tcp_read_t input = {.adapter = ls, .buf = buf};
+    if (! tunnelRunRoot(ls->tunnel, ls->line, forwardRead, &input))
+    {
+        bufferpoolReuseBuffer(wloopGetBufferPool(weventGetLoop(io)), buf);
+        wioPauseTcpRead(io);
+    }
 }
 
 static bool armWrite(tcp_adapter_t *ls)

@@ -9,8 +9,7 @@ void halfduplexclientEndPair(halfduplexclient_pair_t *pair, const char *reason)
     *pair->link  = pair->next;
     if (pair->next != NULL)
         pair->next->link = pair->link;
-    if (wloopDeferPending(&pair->wake))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &pair->wake);
+    tunnelWakeCancel(&pair->wake);
     closeDrainEnd(&pair->deadline);
     if (reason != NULL)
         LOGW("HalfDuplexClient: %s with %zu undelivered upload bytes",
@@ -69,7 +68,7 @@ void halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_co
     assert(currentThreadOwnsWorker(wid));
     for (halfduplexclient_pair_t *pair = ts->pairs[wid]; pair != NULL; pair = pair->next)
     {
-        discard wloopDeferCancel(getWorkerLoop(wid), &pair->wake);
+        tunnelWakeCancel(&pair->wake);
         closeDrainCancelTimer(&pair->deadline);
     }
 }

@@ -2,7 +2,6 @@
 #include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_dispatch.h"
 
 // Kept in its own block below the logger: device_flow_affinity.h pulls in the
 // internal logger, and whichever logger a translation unit sees first is the
@@ -865,33 +864,45 @@ void testerclientWatchdogTask(tunnel_t *t, line_t *l)
     }
 }
 
-static void testerclientScheduleCompletedStreamCloseOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
+static void testerclientCloseCompletedStreamTask(void *userdata)
 {
-    worker_t                    *real_worker = worker;
-    tunnel_t                    *t           = arg1;
-    testerclient_tstate_t       *ts          = tunnelGetState(t);
-    testerclient_worker_state_t *slot        = &ts->workers[real_worker->wid];
+    line_t                *l  = userdata;
+    tunnel_t              *t  = l->creator;
+    testerclient_lstate_t *ls = lineGetState(l, t);
+
+    if (! ls->response_complete)
+    {
+        // Category D: this task is only ever scheduled for a completed worker,
+        // so reaching it unverified is a scheduler-logic violation.
+        LOGF("TesterClient: scheduled close before response verification completed");
+        abortProgramNow(1);
+    }
+
+    if (! testerclientRequestSettled(ls))
+    {
+        /* An early verified reply can precede the last request bytes.
+         * The existing sender, peer Finish or original watchdog settles
+         * the stream. A held producer waits for its retry without polling. */
+        ls->close_after_request = true;
+        return;
+    }
+
+    testerclientCloseVerified(t, l);
+}
+
+static void testerclientCloseOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
+{
+    const worker_t              *owner = worker;
+    tunnel_t                    *t     = arg1;
+    const testerclient_tstate_t *ts    = tunnelGetState(t);
+    line_t                      *line  = ts->workers[owner->wid].line;
 
     discard arg2;
     discard arg3;
 
-    /* Each worker owns a single stream. Finish and local close both
-     * clear slot->line before this worker can run the sweep. */
-    if (slot->line != NULL && slot->completed && ! slot->close_scheduled && tunnelDispatchAdmitCallback(slot->line, t))
-    {
-        slot->close_scheduled = true;
-        const line_task_submit_result_e result =
-            lineScheduleTask(slot->line, testerclientCloseCompletedStreamTask, t, NULL);
-        if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
-        {
-            slot->close_scheduled = false;
-            testerclientFail(t, slot->line, "failed to schedule completed-line close");
-        }
-        else
-        {
-            assert(result == kLineTaskSubmitAcceptedAsync);
-        }
-    }
+    // A peer Finish may already have detached this worker's stream.
+    if (line)
+        discard tunnelRunRoot(t, line, testerclientCloseCompletedStreamTask, line);
 }
 
 static void testerclientScheduleCompletedStreamClose(tunnel_t *t)
@@ -900,11 +911,9 @@ static void testerclientScheduleCompletedStreamClose(tunnel_t *t)
 
     for (wid_t wi = 0; wi < tc->workers_count; ++wi)
     {
-        // A line and its worker slot have the same owner worker. Queue the slot
-        // inspection there so a concurrent Finish cannot destroy the line
-        // between a foreign worker's pointer load and lineScheduleTask().
-        if (UNLIKELY(sendWorkerMessageForceQueueWithCleanup(
-                         wi, testerclientScheduleCompletedStreamCloseOnWorker, NULL, t, NULL, NULL) !=
+        // Only the owner may read the slot. Queue once even for the final
+        // worker so its verification callback returns before the close.
+        if (UNLIKELY(sendWorkerMessageForceQueueWithCleanup(wi, testerclientCloseOnWorker, NULL, t, NULL, NULL) !=
                      kWorkerMessageSubmitAccepted))
         {
             LOGE("TesterClient: failed to schedule completed-line inspection on worker %u", (unsigned int) wi);
@@ -946,8 +955,6 @@ void testerclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
     const bool verified   = ls->close_verified && reason == kLineCleanupNormal;
     const bool failed     = reason == kLineCleanupAbort && ! ls->terminal_failure;
     slot->line            = NULL;
-    slot->close_scheduled = true;
-    slot->closed          = true;
     testerclientLinestateDestroy(ls);
 
     /* A lost exchange must finish the test even when WW skipped Finish.
@@ -966,35 +973,6 @@ void testerclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
         testerclientRequestSuccessfulShutdown(tc);
         return;
     }
-}
-
-void testerclientCloseCompletedStreamTask(tunnel_t *t, line_t *l)
-{
-    testerclient_tstate_t       *ts   = tunnelGetState(t);
-    testerclient_worker_state_t *slot = &ts->workers[lineGetWID(l)];
-    testerclient_lstate_t       *ls   = lineGetState(l, t);
-
-    assert(slot->line == l && ! slot->closed);
-    discard slot;
-
-    if (! ls->response_complete)
-    {
-        // Category D: this task is only ever scheduled for a completed worker,
-        // so reaching it unverified is a scheduler-logic violation.
-        LOGF("TesterClient: scheduled close before response verification completed");
-        abortProgramNow(1);
-    }
-
-    if (! testerclientRequestSettled(ls))
-    {
-        /* An early verified reply can precede the last request bytes.
-         * The existing sender, peer Finish or original watchdog settles
-         * the stream. A held producer waits for its retry without polling. */
-        ls->close_after_request = true;
-        return;
-    }
-
-    testerclientCloseVerified(t, l);
 }
 
 void testerclientMarkWorkerComplete(tunnel_t *t, line_t *l)

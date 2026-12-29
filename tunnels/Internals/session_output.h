@@ -12,8 +12,9 @@
  * can serve several sessions and has only one slot for their notifications. */
 typedef struct session_output_s
 {
-    wloop_deferred_t continuation;
+    tunnel_wake_t    continuation;
     tunnel_t        *owner;
+    line_t          *carrier; // Stable through native termination, even after the application detaches.
     bool             client, shared_carrier;
     bool             release_producer, release_reads;
     bool             waiting_wire, waiting_plain;
@@ -23,6 +24,17 @@ enum
 {
     kSessionOutputQuantum = 64
 };
+
+/* Timers and force-queued port wakes enter through the carrier. Application
+ * and service callbacks already run in their own frame. Standalone engines
+ * have neither line and call their own driver directly. */
+static inline void sessionRunWake(const session_output_t *output, TunnelCallbackFn run, void *userdata)
+{
+    if (output)
+        discard tunnelRunRoot(output->owner, output->carrier, run, userdata);
+    else
+        run(userdata);
+}
 
 static inline bool sessionAdmitDrive(tunnel_t *owner, line_t *carrier, line_t *application)
 {
@@ -75,8 +87,7 @@ static inline void sessionOutputCancel(session_output_t *output, line_t *carrier
         sessionCancelMember(output->owner, carrier);
     output->release_producer = output->release_reads = false;
     output->waiting_plain = output->waiting_wire = false;
-    if (wloopDeferPending(&output->continuation))
-        discard wloopDeferCancel(output->continuation.loop, &output->continuation);
+    tunnelWakeCancel(&output->continuation);
 }
 
 /* No transport can take more writes. Remove the gate's parked input before
@@ -260,7 +271,7 @@ static inline session_output_result_t sessionOutputCheck(session_output_t *outpu
         sessionWatchReader(output, line);
         return kSessionOutputWait;
     }
-    if ((wire ? output->waiting_wire : output->waiting_plain) || wloopDeferPending(&output->continuation))
+    if ((wire ? output->waiting_wire : output->waiting_plain) || tunnelWakePending(&output->continuation))
         return kSessionOutputWait;
     if (tunnelDeliveryPending(line, upstream))
     {
@@ -277,7 +288,8 @@ static inline session_output_result_t sessionOutputCheck(session_output_t *outpu
     }
     if (sent >= kSessionOutputQuantum)
     {
-        discard wloopDefer(getWorkerLoop(lineGetWID(line)), &output->continuation, resume, session);
+        discard tunnelDefer(
+            output->owner, output->carrier, &output->continuation, kTunnelWakeOrdinary, resume, session);
         return kSessionOutputWait;
     }
     return kSessionOutputReady;

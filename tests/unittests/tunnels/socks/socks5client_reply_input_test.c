@@ -574,7 +574,7 @@ static void blockedUdpRelay(void)
     socks5client_lstate_t *ls = lineGetState(application, client);
     for (unsigned i = 0; i < 3; ++i)
         discard wloopProcessEvents(env.loop, 0);
-    twfRequire(up_length == 0 && tunnelConsumerPaused(prev, application, true) && ! wloopDeferPending(&ls->wake) &&
+    twfRequire(up_length == 0 && tunnelConsumerPaused(prev, application, true) && ! tunnelWakePending(&ls->wake) &&
                    bufferqueueGetEntryCount(&ls->pending_up) != 0,
                "UDP replay ran through a blocked relay");
     tunnelUpstreamPayload(client, application, bytes("C", 1));
@@ -583,6 +583,41 @@ static void blockedUdpRelay(void)
     twfRequire(up_length == 33 && upstream[10] == 'A' && upstream[21] == 'B' && upstream[32] == 'C' &&
                    ! tunnelConsumerPaused(prev, application, true),
                "relay lost datagram ordering or the final Resume");
+    teardown();
+}
+
+static void udpReplayAcrossYield(void)
+{
+    twfSetCase("SOCKS UDP retains the startup suffix and producer hold across a dispatcher yield");
+    enum
+    {
+        count      = kTunnelDispatchQuantum + 1,
+        frame_size = 11
+    };
+    setupBeforeInit(false, true);
+    socks5client_tstate_t *ts = tunnelGetState(client);
+    ts->udp_startup_datagrams = count;
+    ts->udp_startup_bytes     = 65536;
+    initialize();
+    negotiate();
+    for (unsigned i = 0; i < count; ++i)
+    {
+        const uint8_t value = (uint8_t) i;
+        tunnelUpstreamPayload(client, application, bytes(&value, 1));
+    }
+    deliver(command_reply, sizeof(command_reply));
+    discard                wloopProcessEvents(env.loop, 0);
+    socks5client_lstate_t *ls = lineGetState(application, client);
+    twfRequire(up_length && up_length < count * frame_size && bufferqueueGetEntryCount(&ls->pending_up) &&
+                   tunnelConsumerPaused(prev, application, true) && wloopDeferPending(&env.worker.dispatch.wake),
+               "UDP replay skipped the dispatcher yield or released the producer with datagrams pending");
+    for (unsigned i = 0; i < 4 && wloopDeferPending(&env.worker.dispatch.wake); ++i)
+        discard wloopProcessEvents(env.loop, 0);
+    twfRequire(up_length == count * frame_size && ! bufferqueueGetCharge(&ls->pending_up) &&
+                   ! socks5clientReplayPending(ls) && ! tunnelConsumerPaused(prev, application, true),
+               "UDP replay lost its continuation or left the producer held");
+    for (unsigned i = 0; i < count; ++i)
+        twfRequire(upstream[(i + 1) * frame_size - 1] == i, "queued relay datagrams changed order");
     teardown();
 }
 
@@ -917,6 +952,7 @@ int main(int argc, char **argv)
 #endif
     udpWireVectors();
     blockedUdpRelay();
+    udpReplayAcrossYield();
     udpInvalidAddresses();
     rejection();
     queuedReplies();

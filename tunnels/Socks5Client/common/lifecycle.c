@@ -32,8 +32,7 @@ static void detachUdpAssociation(tunnel_t *t, line_t *application, line_t *origi
     line_t                *members[] = {app->udp_line, app->control_line, application};
     app->phase                       = kSocks5ClientPhaseClosing;
     app->udp_line = app->control_line = NULL;
-    if (wloopDeferPending(&app->wake))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &app->wake);
+    tunnelWakeCancel(&app->wake);
     for (size_t i = 0; i < ARRAY_SIZE(members); ++i)
     {
         line_t *member = members[i];

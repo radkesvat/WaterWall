@@ -113,6 +113,8 @@ line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, Lin
                                                          tunnel_t *t, LineTaskCancelFn on_cancel)
 {
     delayed_line_task_submissions += 1U;
+    if (task == speedtestclientWatchdogTask)
+        twfRequire(! tunnelDispatchCanStartRoot(line), "HELLO startup left the creator frame before the watchdog");
     if (task == speedtestclientSendTask || task == speedtestclientRetryHelloTask)
     {
         retry_task_submissions++;

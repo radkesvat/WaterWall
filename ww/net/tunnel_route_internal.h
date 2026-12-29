@@ -81,14 +81,12 @@ static inline bool selectEdge(line_t *line, tunnel_t *from, tunnel_t *to)
     if (from == NULL || to == NULL || line->pending_init != NULL)
         return false;
 
-    /* Registration already matched the creator's chain to the allocation. */
-    const tunnel_chain_t *chain = line->creator->chain;
-    if (UNLIKELY(from->chain != chain || to->chain != chain))
+    if (UNLIKELY(! lineHasNormalSlot(line, from) || ! lineHasNormalSlot(line, to)))
     {
         LOGF("Normal Init does not belong to this line's finalized chain");
         abortProgramNow(1);
     }
-    if (! lineTunnelIsAttached(line, from) || ! freshSlot(line, to))
+    if (lineSlotPhase(line, from) != kLineSlotActive || ! freshSlot(line, to))
         return false;
 
     const bool      ordinary = from->next == to && to->prev == from;

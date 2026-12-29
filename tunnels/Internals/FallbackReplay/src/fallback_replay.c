@@ -30,19 +30,15 @@ static fallback_replay_result_e scheduleBatch(fallback_replay_t *replay, tunnel_
 {
     input_t *input = tunnelInput(owner, line, true);
     streamDiscardEmpty(inputStream(input));
-    if (replay->timer.line || ! inputHasItem(input))
+    if (replay->task_pending || ! inputHasItem(input))
         return kFallbackReplayOk;
-    if (! tunnelRetainDrain(owner, line, &replay->timer))
-        return kFallbackReplayRefused;
 
     /* A jittered zero is still a scheduled batch. More deliveries may join
      * it until the timer fires, without extending this deadline. */
     const uint32_t delay = fastRandJittered32(replay->config->delay_ms, replay->config->jitter_ms);
     if (lineScheduleDelayedTask(line, task, delay, owner, NULL) == kLineTaskSubmitRejectedSettled)
-    {
-        tunnelCancelDrain(&replay->timer);
         return kFallbackReplayRefused;
-    }
+    replay->task_pending = true;
     tunnelSetInputDrainable(owner, line, true, true);
     return kFallbackReplayOk;
 }
@@ -125,31 +121,12 @@ static fallback_replay_result_e writeBatch(fallback_replay_t *replay, tunnel_t *
     return kFallbackReplayOk;
 }
 
-typedef struct replay_turn_s
-{
-    fallback_replay_t       *replay;
-    tunnel_t                *owner;
-    line_t                  *line;
-    fallback_replay_result_e result;
-} replay_turn_t;
-
-static void delayedWrite(void *userdata)
-{
-    replay_turn_t *turn = userdata;
-    turn->result        = writeBatch(turn->replay, turn->owner, turn->line);
-}
-
 fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_t *owner, line_t *line)
 {
     if (! replay->initialized)
         return kFallbackReplayGone;
-    if (! replay->timer.line)
-        return writeBatch(replay, owner, line);
-
-    replay_turn_t turn = {.replay = replay, .owner = owner, .line = line};
-    if (! tunnelRunDrain(&replay->timer, delayedWrite, &turn) || ! lineCanStartWork(line, owner))
-        return kFallbackReplayGone;
-    return turn.result;
+    replay->task_pending = false;
+    return writeBatch(replay, owner, line);
 }
 
 void fallbackReplayCloseFromPrev(fallback_replay_t *replay, tunnel_t *owner, line_t *line)
@@ -160,6 +137,5 @@ void fallbackReplayCloseFromPrev(fallback_replay_t *replay, tunnel_t *owner, lin
 
 void fallbackReplayDestroy(fallback_replay_t *replay)
 {
-    tunnelCancelDrain(&replay->timer);
     *replay = (fallback_replay_t) {0};
 }

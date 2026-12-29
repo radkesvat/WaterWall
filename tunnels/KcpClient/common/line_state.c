@@ -204,6 +204,7 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     const kcp_config_t config    = {
            .options = ts->options,
            .pool    = lineGetBufferPool(transport),
+           .output  = &session->output,
            .loop    = getWorkerLoop(wid),
     };
     const kcp_callbacks_t callbacks = {
@@ -219,6 +220,7 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     uint8_t       client_nonce[kKcpNonceSize];
     const uint8_t server_nonce[kKcpNonceSize] = {0};
     kcpNonceGenerate(client_nonce);
+    session->output = (session_output_t) {.owner = t, .carrier = transport, .client = true};
     session->engine = kcpSessionCreate(&config, &callbacks, session, true, client_nonce, server_nonce, NULL);
     if (session->engine == NULL)
     {
@@ -227,7 +229,6 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
         return false;
     }
 
-    session->output = (session_output_t) {.owner = t, .client = true};
     kcpSessionRetain(session->engine); // Application slot.
     *application_ls                  = (kcpclient_lstate_t) {.session = session, .role = kKcpClientApplication};
     kcpclient_lstate_t *transport_ls = lineGetState(transport, t);

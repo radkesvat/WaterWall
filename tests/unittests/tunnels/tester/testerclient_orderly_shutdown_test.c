@@ -25,6 +25,7 @@
 #include "TesterClient/interface.h"
 #include "TesterClient/structure.h"
 #include "fixtures/payload_gate.h"
+#include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
 #include "tunnel_progress.h"
 
@@ -97,6 +98,8 @@ line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, Lin
                                                          tunnel_t *t, LineTaskCancelFn on_cancel)
 {
     delayed_line_task_submissions += 1U;
+    if (task == testerclientWatchdogTask && ! line->is_packet_line)
+        twfRequire(! tunnelDispatchCanStartRoot(line), "request startup left the creator frame before the watchdog");
     if (task == testerclientRequestSendTask)
     {
         ++delayed_request_submissions;
@@ -716,7 +719,7 @@ static void runOwnedStartup(testerclient_start_case_e start_case, bool in_callba
     if (start_case == kOwnedStartFinish || start_case == kOwnedStartRefused)
     {
         tosRequireAcceptedRequest(1);
-        twfRequire(ts->workers[0].line == NULL && ts->workers[0].closed, "startup failure left the owned line alive");
+        twfRequire(ts->workers[0].line == NULL, "startup failure left the owned line attached");
         twfRequireEqualU32(trace.next_finish,
                            start_case == kOwnedStartRefused ? 1 : 0,
                            "startup failure sent Finish in the wrong direction");
@@ -832,7 +835,9 @@ static void caseEarlyResponseDuringPause(early_response_end_t outcome)
     {
         tosPumpWorker(&env, 0);
         tosRequireNoProcessApiCall();
-        twfRequire(lineIsAlive(line) && ts->workers[0].close_scheduled && twfComponentTimers(env.loops[0]) == 1 &&
+        twfRequire(lineIsAlive(line), "the completion sweep closed a paused request");
+        testerclient_lstate_t *ls = lineGetState(line, tester);
+        twfRequire(ls->close_after_request && twfComponentTimers(env.loops[0]) == 1 &&
                        TIMER_ENTRY(env.loops[0]->timers.root)->next_timeout == deadline,
                    "waiting for the last write armed a polling timer or changed the deadline");
         if (outcome == kEarlyResume)
@@ -847,7 +852,6 @@ static void caseEarlyResponseDuringPause(early_response_end_t outcome)
             tunnelRequireControlInput(relay, line, true, true);
             tosPumpWorker(&env, 0);
             tosRequireNoProcessApiCall();
-            testerclient_lstate_t *ls = lineGetState(line, tester);
             twfRequire(ls->request_complete && ls->response_complete && ls->close_after_request &&
                            tunnelNotifyPending(tester, line, true, kNotifyDelivery) &&
                            lineQueuedPayloadCount(line, true) == 1 && ! trace.next_payload &&
@@ -1120,10 +1124,8 @@ static void caseTerminalDownstreamFinishClosesOwnedLine(void)
     tunnelCloseFrom(fixture.next, fixture.line);
     tosRequireAcceptedRequest(1);
 
-    // Detached before the destroy: the completion sweep schedules close tasks
-    // straight off this slot.
     twfRequire(ts->workers[0].line == NULL, "the terminal failure must detach the worker slot");
-    twfRequire(ts->workers[0].closed, "the terminal failure must mark the worker line closed");
+    twfRequire(! lineIsAlive(fixture.line), "the terminal failure must close the worker line");
 
     // next finished us, so nothing may go back that way.
     twfRequireEqualU32(fixture.trace.next_finish, 0, "a received downstream Finish must not be reflected upstream");
@@ -1193,8 +1195,7 @@ static void caseSuccessfulDownstreamFinishClosesBeforeSweep(void)
     wid_t previous_wid = tosSetCurrentWorker(0);
     tunnelCloseFrom(next, lines[0]);
     twfRequire(ts->workers[0].line == NULL, "successful Finish must detach the completed worker slot");
-    twfRequire(ts->workers[0].close_scheduled, "successful Finish must suppress a later close schedule");
-    twfRequire(ts->workers[0].closed, "successful Finish must mark the completed worker closed");
+    twfRequire(! lineIsAlive(lines[0]), "successful Finish must close the completed worker line");
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->closed_workers), 1, "successful Finish must count the closed worker");
     twfRequireEqualU32(trace.next_finish, 0, "a received downstream Finish must not be reflected upstream");
@@ -1211,13 +1212,16 @@ static void caseSuccessfulDownstreamFinishClosesBeforeSweep(void)
     testerclientMarkWorkerComplete(tester, lines[1]);
     discard tosSetCurrentWorker(previous_wid);
 
+    // The sweep already runs on the line owner. A refused extra task must
+    // never turn a verified response into a failure.
+    fail_next_line_task = true;
     tosPumpWorker(&env, 0);
     tosPumpWorker(&env, 1);
-    tosPumpWorker(&env, 1);
+    twfRequire(fail_next_line_task, "the completion sweep depended on a second task");
+    fail_next_line_task = false;
 
     twfRequire(ts->workers[0].line == NULL, "the sweep must leave the externally closed slot detached");
     twfRequire(ts->workers[1].line == NULL, "the sweep must detach the internally closed slot");
-    twfRequire(ts->workers[1].closed, "the sweep must mark the final worker closed");
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->closed_workers), kWorkerCount, "every completed stream must be counted");
     twfRequireEqualU32(trace.next_finish, 1, "only the internally closed worker may send upstream Finish");
@@ -1225,6 +1229,7 @@ static void caseSuccessfulDownstreamFinishClosesBeforeSweep(void)
     twfRequireLineStateZeroed(lines[1], tester, "the final worker line state was not destroyed");
 
     previous_wid = tosSetCurrentWorker(1);
+    twfRequire(! lineIsAlive(lines[1]), "the sweep must close the final worker line");
     twfReleaseObservedLine(lines[1]);
     lines[1] = NULL;
     discard tosSetCurrentWorker(previous_wid);
@@ -1251,7 +1256,6 @@ static void caseWorkerStopClosesUnscheduledOwnedLine(void)
     testerclientTunnelOnWorkerStop(fixture.tester, lineGetWID(fixture.line), wwLifecycleProcessShutdown());
 
     twfRequire(ts->workers[0].line == NULL, "worker Stop must detach the owned line");
-    twfRequire(ts->workers[0].closed, "worker Stop must mark the owned line closed");
     twfRequireEqualU32(fixture.trace.next_finish, 1, "worker Stop must finish away from the owning head");
     tosRequireNoProcessApiCall();
     twfRequire(! lineIsAlive(fixture.line), "worker Stop returned with the owned line still alive");

@@ -41,6 +41,24 @@ static bool holdMessage(wid_t wid, WorkerMessageCallback run, WorkerMessageClean
     held[held_count++] = (held_t) {.wid = wid, .run = run, .cancel = cancel, .args = {a, b, c}};
     return true;
 }
+
+// Line tasks use the timed API even for zero delay. Its internal call to the
+// force-queue function is in the same object file, so the linker cannot wrap it.
+worker_message_submit_result_e __real_sendWorkerMessageTimedWithCleanup(wid_t, WorkerMessageCallback,
+                                                                        WorkerMessageCleanupCallback, uint32_t, void *,
+                                                                        void *, void *);
+worker_message_submit_result_e __wrap_sendWorkerMessageTimedWithCleanup(wid_t, WorkerMessageCallback,
+                                                                        WorkerMessageCleanupCallback, uint32_t, void *,
+                                                                        void *, void *);
+worker_message_submit_result_e __wrap_sendWorkerMessageTimedWithCleanup(wid_t wid, WorkerMessageCallback run,
+                                                                        WorkerMessageCleanupCallback cancel,
+                                                                        uint32_t delay_ms, void *a, void *b, void *c)
+{
+    if (delay_ms == 0 && wg_submit_hook && wg_submit_hook(wid, run, cancel, a, b, c))
+        return kWorkerMessageSubmitAccepted;
+    return __real_sendWorkerMessageTimedWithCleanup(wid, run, cancel, delay_ms, a, b, c);
+}
+
 static void runMessage(void *userdata)
 {
     held_t *job = userdata;

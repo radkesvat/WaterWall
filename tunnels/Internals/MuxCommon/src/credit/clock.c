@@ -8,12 +8,13 @@ static void muxWake(void *userdata)
 
 void muxCreditDefer(mux_credit_parent_t *p)
 {
-    if (p->destroyed || wloopDeferPending(&p->config.output->turn))
+    if (p->destroyed || tunnelWakePending(&p->config.output->turn))
         return;
 
     // Both protocols publish the carrier turn where direct Ping checks it.
     // Closed loop admission leaves accepted work in the parent inventory for Stop.
-    discard wloopDefer(p->loop, &p->config.output->turn, muxWake, p);
+    const bool scheduled = tunnelDefer(p->t, p->parent, &p->config.output->turn, kTunnelWakeOrdinary, muxWake, p);
+    discard    scheduled;
 }
 
 static void muxRemoveDeadline(mux_credit_parent_t *p)
@@ -80,7 +81,7 @@ static void muxDeadlineExpired(wtimer_t *timer)
             break;
         muxRemoveDeadline(p);
         // Pump may destroy this parent, remove a sibling or change the next deadline.
-        muxCreditPump(p);
+        discard tunnelRunRoot(p->t, p->parent, muxWake, p);
     }
     if (! muxArmDeadline(worker))
         muxCreditDefer(worker->due_head);
@@ -132,7 +133,7 @@ bool muxCreditSchedule(mux_credit_parent_t *p, uint64_t deadline)
 void muxCreditUnlink(mux_credit_parent_t *p)
 {
     mux_credit_worker_t *worker = p->config.worker;
-    discard              wloopDeferCancel(p->loop, &p->config.output->turn);
+    tunnelWakeCancel(&p->config.output->turn);
     muxRemoveDeadline(p);
     if (p->prev != NULL)
         p->prev->next = p->next;
@@ -154,7 +155,7 @@ void muxCreditQuiesce(mux_credit_worker_t *worker)
     // Keep parent ownership intact for the independent client and server drains.
     for (mux_credit_parent_t *p = worker->parents; p != NULL; p = p->next)
     {
-        discard wloopDeferCancel(p->loop, &p->config.output->turn);
+        tunnelWakeCancel(&p->config.output->turn);
         muxRemoveDeadline(p);
     }
     assert(worker->due_head == NULL && worker->due_tail == NULL);

@@ -138,7 +138,7 @@ close:
 
 input_result_t httpproxyclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    if (! hpcAllowed(t, l) || tunnelFinishIsDeferred(t, l))
+    if (tunnelFinishIsDeferred(t, l))
     {
         while (inputHasItem(input))
             inputDrop(input);

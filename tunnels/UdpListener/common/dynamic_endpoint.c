@@ -404,7 +404,8 @@ void udplistenerOnDynamicEndpointRead(wio_t *io, sbuf_t *buf)
 
     tunnel_t *listener = ep->tunnel;
     line_t   *line     = ep->line;
-    if (line == NULL)
+    const bool created  = line == NULL;
+    if (created)
     {
         udplistener_tstate_t          *ts  = tunnelGetState(listener);
         udplistener_worker_registry_t *reg = &ts->worker_registries[wid];
@@ -445,24 +446,11 @@ void udplistenerOnDynamicEndpointRead(wio_t *io, sbuf_t *buf)
                                  .local_addr       = effective_local_addr,
         };
 
-        /* Finish can detach this line while leaving the endpoint active.
-         * Provider close can reclaim the endpoint during Init. */
-        const udplistener_dynamic_endpoint_handle_t handle = ep->handle;
-        idle->userdata                                     = ls;
+        // Publish the binding before the listener submits Init.
+        idle->userdata = ls;
         ep->line = line;
-        if (! lineCallWithRef(line, tunnelNextUpstreamInit, listener))
-        {
-            udplistenerRecycleDynamicBuffer(callback_pool, buf);
-            return;
-        }
-        ep = udplistenerFindDynamicEndpoint(listener, handle);
-        if (ep == NULL || ep->line != line)
-        {
-            udplistenerRecycleDynamicBuffer(callback_pool, buf);
-            return;
-        }
     }
-    udplistenerReceive(lineGetState(line, listener), buf);
+    udplistenerReceive(lineGetState(line, listener), buf, created);
 }
 
 udplistener_dynamic_provider_t udplistenerGetDynamicProvider(tunnel_t *t)

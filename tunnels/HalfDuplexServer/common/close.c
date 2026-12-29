@@ -170,7 +170,7 @@ static void notifyTransport(tunnel_t *actor, tunnel_t *t, line_t *line, bool def
      * retirement, even when both halves now share the same worker. */
     halfduplexserver_tstate_t *ts = tunnelGetState(halfduplexserverOwner(t));
     closeDrainBegin(&ls->close_drain, &ts->workers[lineGetWID(line)].drains, transportCloseDrain);
-    if (! wloopDefer(getCurrentWorkerLoop(), &ls->close_deferred, finishPendingTransport, ls) && t == actor &&
+    if (! tunnelDefer(t, line, &ls->close_deferred, kTunnelWakeOrdinary, finishPendingTransport, ls) && t == actor &&
         allow_fallback)
         tunnelCloseFrom(t, line);
     /* Otherwise Stop still owns the entry. Independent Finish cancels it. */
@@ -214,8 +214,7 @@ void halfduplexserverCloseGroup(tunnel_t *actor, line_t *main, line_t *finished,
     ls->upload_tunnel = ls->download_tunnel = NULL;
     ls->state                               = kCsServiceFinishPending;
     tunnelCancelNotify(owner, main, true, kNotifyPressure | kNotifyDelivery | kNotifyWritable);
-    if (wloopDeferPending(&ls->close_deferred))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->close_deferred);
+    tunnelWakeCancel(&ls->close_deferred);
     closeDrainEnd(&ls->close_drain);
 
     if (! service_finished)
@@ -225,7 +224,11 @@ void halfduplexserverCloseGroup(tunnel_t *actor, line_t *main, line_t *finished,
         else if (owner == actor)
             tunnelCloseFrom(owner, main);
         else
-            discard wloopDefer(getCurrentWorkerLoop(), &ls->close_deferred, finishPendingService, ls);
+        {
+            const bool scheduled =
+                tunnelDefer(owner, main, &ls->close_deferred, kTunnelWakeOrdinary, finishPendingService, ls);
+            discard scheduled;
+        }
     }
     if (download != NULL)
     {
@@ -272,13 +275,13 @@ void halfduplexserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_co
     halfduplexserver_worker_t *worker = &ts->workers[wid];
     for (halfduplexserver_lstate_t *ls = worker->services; ls != NULL; ls = ls->next_service)
     {
-        discard wloopDeferCancel(getWorkerLoop(wid), &ls->close_deferred);
+        tunnelWakeCancel(&ls->close_deferred);
         closeDrainCancelTimer(&ls->close_drain);
     }
     for (close_drain_t *drain = worker->drains; drain != NULL; drain = drain->next)
     {
         halfduplexserver_lstate_t *ls = container_of(drain, halfduplexserver_lstate_t, close_drain);
-        discard                    wloopDeferCancel(getWorkerLoop(wid), &ls->close_deferred);
+        tunnelWakeCancel(&ls->close_deferred);
         closeDrainCancelTimer(drain);
     }
 }

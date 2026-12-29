@@ -159,7 +159,7 @@ bool __wrap_wloopDefer(wloop_t *loop, wloop_deferred_t *item, WLoopDeferredFn ru
     {
         halfduplexserver_fixture_t *fixture = g_fixture;
         halfduplexserver_lstate_t  *ls      = lineGetState(fixture->upload_line, fixture->upload_tunnel);
-        if (userdata != ls || item != &ls->close_deferred)
+        if (item != &ls->close_deferred.deferred)
             return __real_wloopDefer(loop, item, run, userdata);
         twfRequire(ls->state == kCsTransportFinishPending && ls->ingress_tunnel == fixture->upload_tunnel,
                    "scheduled the wrong upload ingress");
@@ -401,7 +401,7 @@ static void runRejectedPairingCase(bool upload_first, transport_close_case_t clo
     if (! refused)
     {
         halfduplexserver_lstate_t *ls = lineGetState(fixture.upload_line, fixture.upload_tunnel);
-        twfRequire(wloopDeferPending(&ls->close_deferred), "accepted close lost its continuation");
+        twfRequire(tunnelWakePending(&ls->close_deferred), "accepted close lost its continuation");
     }
     if (close_case == kTransportCloseSuperseded)
         tunnelCloseFrom(fixture.upload_tunnel->prev, fixture.upload_line);
@@ -1503,7 +1503,7 @@ static void caseParkedService(void)
     halfduplexserver_lstate_t *service = lineGetState(f.main_line, f.halfduplex);
     twfRequire(tunnelPayloadPending(f.main_line, true) && ! service->initial_bytes &&
                    tunnelNotifyPending(f.halfduplex, f.main_line, true, kNotifyDelivery) &&
-                   ! tunnelDispatchHasRunnableEntries(f.main_line) && ! wloopDeferPending(&service->close_deferred) &&
+                   ! tunnelDispatchHasRunnableEntries(f.main_line) && ! tunnelWakePending(&service->close_deferred) &&
                    orderHeld() && ! f.forwarded_length &&
                    tunnelInputBytes(protocolIngress(&f, order.upload), order.upload, true) == 3,
                "parked service handoff advanced replay or released the upload");
@@ -1759,7 +1759,7 @@ static void caseUploadCloseReturnsBeforePairedDownloadFinish(transport_close_cas
         halfduplexserver_lstate_t *pending = secondary
                                                  ? lineGetState(service, f.halfduplex)
                                                  : lineGetState(order.download, protocolIngress(&f, order.download));
-        twfRequire(wloopDeferPending(&pending->close_deferred) && masterpoolGetCheckedOut(messages) == 0 &&
+        twfRequire(tunnelWakePending(&pending->close_deferred) && masterpoolGetCheckedOut(messages) == 0 &&
                        twfComponentTimers(f.env.loop) == 0,
                    "sibling work was not deferred locally without a message or timer");
     }

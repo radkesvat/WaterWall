@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 194
+EXPECTED_TOTAL_ABORTS = 195
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +364,8 @@ MANIFEST = [
      "runtime ownership invariant: PipeTunnel destroy with live pairs"),
     # Managed relays, including Encryption and PipeTunnel, share these
     # direction and lifetime checks at the dispatch boundary.
+    ("ww/net/tunnel_dispatch.c", "dispatchRunCallback", 1, "LOGF",
+     "protected callback entry must never overwrite a worker traversal"),
     ("ww/net/tunnel_dispatch.c", "dispatchWorker", 1, "LOGF",
      "only the owning worker may dispatch a line"),
     ("ww/net/tunnel_dispatch.c", "dispatchBoundary", 1, "LOGF",

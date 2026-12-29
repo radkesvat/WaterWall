@@ -172,8 +172,7 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
                                     ! tunnelInputHasItem(t, transport, false);
         reverseclientRemoveSpare(worker, pair, healthy_expiry);
     }
-    if (wloopDeferPending(&pair->wake))
-        discard wloopDeferCancel(getWorkerLoop(wid), &pair->wake);
+    tunnelWakeCancel(&pair->wake);
     closeDrainEnd(&pair->drain);
     if (activation->initial_payload)
     {
@@ -241,6 +240,13 @@ void reverseclientWriteHandshake(tunnel_t *t, line_t *transport)
         tunnelFailLine(t, transport);
 }
 
+static void openTransport(void *userdata)
+{
+    reverseclient_pair_t *pair = userdata;
+    tunnelNextUpstreamInit(pair->t, pair->transport_line);
+    reverseclientWriteHandshake(pair->t, pair->transport_line);
+}
+
 void reverseclientOpenPair(tunnel_t *t, wid_t wid)
 {
     reverseclient_tstate_t       *ts    = tunnelGetState(t);
@@ -293,8 +299,7 @@ void reverseclientOpenPair(tunnel_t *t, wid_t wid)
     reverseclientLinestateInitialize(lineGetState(destination, t), pair);
     reverseclientRegisterPair(state, pair);
 
-    // A worker message or retry timer owns this root. Reverse callbacks
-    // wait for its return, and immediate withdrawal closes the send edge.
-    tunnelNextUpstreamInit(t, transport);
-    reverseclientWriteHandshake(t, transport);
+    // The message or retry timer publishes the pair before its first turn.
+    if (! tunnelRunRoot(t, transport, openTransport, pair))
+        tunnelFailLine(t, transport);
 }

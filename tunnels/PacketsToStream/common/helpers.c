@@ -79,9 +79,19 @@ static void packetstostreamDisarmTimeoutTimer(tunnel_t *t, wid_t wid)
     *timer_slot = NULL;
 }
 
-static void packetstostreamSendSensitivePing(tunnel_t *t, line_t *packet_line, packetstostream_lstate_t *ls,
-                                             line_t *stream_line, bool created)
+typedef struct
 {
+    tunnel_t *tunnel;
+    line_t   *packet_line;
+    bool      created;
+} packetstostream_ping_t;
+
+static void packetstostreamSendSensitivePing(void *userdata)
+{
+    const packetstostream_ping_t *ping        = userdata;
+    tunnel_t                     *t           = ping->tunnel;
+    line_t                       *packet_line = ping->packet_line;
+    packetstostream_lstate_t     *ls          = lineGetState(packet_line, t);
     packetstostream_tstate_t *ts  = tunnelGetState(t);
     sbuf_t                   *buf = packetstostreamCreateHeartbeatPacket(packet_line, kSensitivePingByte);
 
@@ -110,13 +120,8 @@ static void packetstostreamSendSensitivePing(tunnel_t *t, line_t *packet_line, p
     ls->pong_deadline_us  = now_us + (uint64_t) ts->tolerance_ms * 1000U;
     ls->awaiting_pong     = true;
 
-    if (! created)
-    {
-        tunnelNextUpstreamPayload(t, stream_line, buf);
-        return;
-    }
-    if (lineCallWithRefWithBuf(stream_line, tunnelNextUpstreamPayload, t, buf) && ls->line == stream_line &&
-        ! ls->paused)
+    tunnelNextUpstreamPayload(t, ls->line, buf);
+    if (ping->created && ! ls->paused)
         packetstostreamResumePacketSource(t, packet_line, ls);
 }
 
@@ -232,7 +237,6 @@ void packetstostreamResetOutputLineState(tunnel_t *t, line_t *packet_line, packe
 
     packetstostreamDisarmTimeoutTimer(t, lineGetWID(packet_line));
 
-    discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->read_wake);
     if (ls->record)
     {
         lineReuseBuffer(packet_line, ls->record);
@@ -402,32 +406,18 @@ void packetstostreamHeartbeatTimerCallback(wtimer_t *timer)
         return;
     }
 
-    packetstostreamSendSensitivePing(t, packet_line, ls, stream_line, created);
+    packetstostream_ping_t ping = {t, packet_line, created};
+    discard                tunnelRunRoot(t, stream_line, packetstostreamSendSensitivePing, &ping);
 }
 
-void packetstostreamTimeoutTimerCallback(wtimer_t *timer)
+static void packetstostreamCheckPong(void *userdata)
 {
+    wtimer_t                 *timer       = userdata;
     tunnel_t *t = weventGetUserdata(timer);
-    assert(t != NULL);
-
     packetstostream_tstate_t *ts = tunnelGetState(t);
-    // One checked identity for the packet line and the per-worker timer slot.
     const wid_t wid = getLoopWorkerWID(weventGetLoop(timer));
-    assert(ts->worker_timeout_timers != NULL && ts->worker_timeout_timers[wid] == timer);
-
-    line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), wid);
-    assert(packet_line != NULL && lineIsAlive(packet_line));
-
-    packetstostream_lstate_t *ls = lineGetState(packet_line, t);
-    // The timer lives on the packet worker. A blocked reply can keep
-    // the carrier attached past its close deadline and before the sweep.
-    if (! ls->awaiting_pong || ! tunnelDispatchAdmitCallback(ls->line, t))
-    {
-        ts->worker_timeout_timers[wid] = NULL;
-        return;
-    }
-
-    assert(lineGetWID(packet_line) == wid);
+    line_t                   *packet_line = tunnelchainGetWorkerPacketLine(t->chain, wid);
+    packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
     const uint64_t now_us = getHRTimeUs();
     if (now_us < ls->pong_deadline_us)
     {
@@ -435,11 +425,11 @@ void packetstostreamTimeoutTimerCallback(wtimer_t *timer)
         const uint32_t remaining_ms = (uint32_t) ((ls->pong_deadline_us - now_us + 999U) / 1000U);
         if (wtimerReset(timer, remaining_ms))
         {
+            ts->worker_timeout_timers[wid] = timer;
             return;
         }
 
         // The dispatcher reclaims the detached one-shot after this callback.
-        ts->worker_timeout_timers[wid] = NULL;
         weventSetUserData(timer, NULL);
         ls->awaiting_pong    = false;
         ls->ping_sent_at_us  = 0;
@@ -447,11 +437,25 @@ void packetstostreamTimeoutTimerCallback(wtimer_t *timer)
         return;
     }
 
-    ts->worker_timeout_timers[wid] = NULL;
     const uint64_t elapsed_ms      = (now_us - ls->ping_sent_at_us) / 1000U;
 
     LOGW("PacketsToStream: sensitive-mode ping timed out after %llums (limit=%u ms), resetting connection",
          (unsigned long long) elapsed_ms,
          (unsigned int) ts->tolerance_ms);
     packetstostreamCloseOutputLineAndScheduleRecreate(t, packet_line, ls);
+}
+
+void packetstostreamTimeoutTimerCallback(wtimer_t *timer)
+{
+    tunnel_t                 *t   = weventGetUserdata(timer);
+    packetstostream_tstate_t *ts  = tunnelGetState(t);
+    const wid_t               wid = getLoopWorkerWID(weventGetLoop(timer));
+    assert(ts->worker_timeout_timers[wid] == timer);
+    // Expiry consumes the packet worker's one-shot, including a stale
+    // timeout or an expired carrier. Only a successful reset republishes it.
+    ts->worker_timeout_timers[wid]        = NULL;
+    line_t                   *packet_line = tunnelchainGetWorkerPacketLine(t->chain, wid);
+    packetstostream_lstate_t *ls          = lineGetState(packet_line, t);
+    if (ls->awaiting_pong)
+        discard tunnelRunRoot(t, ls->line, packetstostreamCheckPong, timer);
 }

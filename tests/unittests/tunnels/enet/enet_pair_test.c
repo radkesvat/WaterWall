@@ -17,6 +17,7 @@
 #include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/session_reader.h"
+#include "net/tunnel_dispatch.h"
 #include "net/tunnel_progress.h"
 
 enum
@@ -58,6 +59,7 @@ typedef struct fixture_s
     bool            fallback;
     bool            hold_wire; /* datagrams wait in the queue */
     bool            drop_wire; /* datagrams are lost */
+    bool            expect_service_rearm;
 } fixture_t;
 
 static fixture_t *active;
@@ -81,6 +83,12 @@ bool __real_wtimerReset(wtimer_t *timer, uint32_t timeout_ms);
 bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms);
 bool __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
 {
+    if (active && active->expect_service_rearm && timeout_ms == 50)
+    {
+        active->expect_service_rearm = false;
+        enetRequire(! tunnelDispatchCanStartRoot(active->carrier),
+                    "the service timer drove ENet outside its carrier callback");
+    }
     ++timer_resets;
     return __real_wtimerReset(timer, timeout_ms);
 }
@@ -1188,7 +1196,9 @@ static void caseAdmissionDeadline(void)
     advance(150U - (unsigned) (clock_us / 1000U % 100U));
     fixture.drop_wire = true;
     openApp();
+    fixture.expect_service_rearm = true;
     advance(1950);
+    enetRequire(! fixture.expect_service_rearm, "the early service wake did not rearm the final 50 ms");
     enetRequire(fixture.carrier_finishes == 0, "the server gave up before no-recv-timeout-ms");
     advance(50);
     enetRequire(carrierFinished(), "a carrier without a native connection was not finished");

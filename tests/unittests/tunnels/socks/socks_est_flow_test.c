@@ -188,7 +188,7 @@ static void sourceResume(tunnel_t *t, line_t *l)
     socksLstate *ls = lineGetState(l, node);
     if (udp_case)
         twfRequire(! tunnelConsumerPaused(prev, application, true) && ! socks5clientTransportsPaused(ls) &&
-                       ! wloopDeferPending(&ls->wake) && bufferqueueGetEntryCount(&ls->pending_up) == 0 &&
+                       ! tunnelWakePending(&ls->wake) && bufferqueueGetEntryCount(&ls->pending_up) == 0 &&
                        ls->phase == kSocks5ClientPhaseEstablished,
                    "source resumed before protocol backlog/transport hold cleared");
     else
@@ -871,7 +871,7 @@ static void blockRelayReplay(wloop_t *loop, line_t *relay, size_t count)
     twfRequire(bufferqueueGetEntryCount(&app->pending_up) == count &&
                    bufferqueueGetCharge(&app->pending_up) == charge && ! tunnelPayloadPending(relay, true) &&
                    tunnelConsumerPaused(prev, application, true) &&
-                   tunnelNotifyPending(node, relay, true, kNotifyPressure) && ! wloopDeferPending(&app->wake),
+                   tunnelNotifyPending(node, relay, true, kNotifyPressure) && ! tunnelWakePending(&app->wake),
                "a relay hold moved a private datagram out of the application FIFO or lost its wake");
 }
 
@@ -944,7 +944,7 @@ static void udpCombinedCompanionPressure(bool by_bytes)
     twfRequire(lineIsAlive(application) && lineIsAlive(udp_control) && lineIsAlive(udp_relay),
                "UDP association did not stay active");
     twfRequire(app_ls->phase == kSocks5ClientPhaseEstablished && ! tunnelConsumerPaused(prev, application, true) &&
-                   ! socks5clientTransportsPaused(app_ls) && ! wloopDeferPending(&app_ls->wake) &&
+                   ! socks5clientTransportsPaused(app_ls) && ! tunnelWakePending(&app_ls->wake) &&
                    bufferqueueGetEntryCount(&app_ls->pending_up) == 0 &&
                    ! tunnelConsumerPaused(node, udp_control, true) && ! tunnelConsumerPaused(node, udp_relay, true),
                "UDP association did not start with clear pressure and local holds");
@@ -1026,7 +1026,7 @@ static void udpCombinedCompanionPressure(bool by_bytes)
                        bufferqueueGetEntryCount(&app_ls->pending_up) == 1 &&
                        bufferqueueGetCharge(&app_ls->pending_up) && tunnelConsumerPaused(prev, application, true) &&
                        tunnelNotifyPending(node, udp_relay, true, kNotifyCapacity) &&
-                       ! wloopDeferPending(&app_ls->wake),
+                       ! tunnelWakePending(&app_ls->wake),
                    "the next datagram bypassed a parked live handoff or lost its capacity wake");
         twfReleasePayload(&gate);
         twfRequire(up_len == before + 2 && memoryEqual(upstream + before, "LM", 2) &&
@@ -1117,7 +1117,7 @@ static void testFinalFeedback(bool udp, unsigned count, feedback_action_t action
         twfSetCase("expired SOCKS5 application cannot replay a queued UDP datagram");
         twfSetTimeMS(twfRealTimeMS());
         socksLstate *ls = lineGetState(application, node);
-        twfRequire(wloopDeferPending(&ls->wake) && ! up_len, "UDP backlog escaped before its wake");
+        twfRequire(tunnelWakePending(&ls->wake) && ! up_len, "UDP backlog escaped before its wake");
         twfExpireProxyInput(prev, node, application, true);
         twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && ! up_len && ! source_resumes && ! lineIsAlive(application) &&
                        application->aborting,
@@ -1141,11 +1141,13 @@ static void testFinalFeedback(bool udp, unsigned count, feedback_action_t action
     else if (action == kFeedbackQuiesce)
     {
         socksLstate *ls = lineGetState(application, node);
-        twfRequire(wloopDeferPending(&ls->wake) && up_len == 0, "UDP backlog escaped before its wake");
+        twfRequire(tunnelWakePending(&ls->wake) && up_len == 0, "UDP backlog escaped before its wake");
         discard wloopRequestQuiesce(env.loop);
         wloopBeginQuiesce(env.loop);
+        tunnelDispatchQuiesce(&env.worker);
         wloopQuiesceNormalWork(env.loop);
-        twfRequire(! wloopDeferPending(&ls->wake), "pending application wake survived quiescence");
+        tunnelDispatchDrain(&env.worker);
+        twfRequire(! tunnelWakePending(&ls->wake), "pending application wake survived quiescence");
     }
     else
     {

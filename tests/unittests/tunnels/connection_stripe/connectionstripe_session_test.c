@@ -23,6 +23,7 @@
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/session_reader.h"
 #include "fixtures/protocols/splice_source.h"
+#include "fixtures/worker_shutdown.h"
 #include "net/tunnel_flow_advanced.h"
 #include "net/tunnel_progress.h"
 #include "wloop_internal.h"
@@ -682,24 +683,45 @@ static void requireDead(line_t *line, tunnel_chain_t *chain)
     twfReleaseObservedLine(line);
 }
 
+static void discardWire(wire_queue_t *queue)
+{
+    while (queue->head)
+    {
+        wire_piece_t *piece = queue->head;
+        queue->head         = piece->next;
+        memoryFree(piece);
+    }
+    queue->tail = NULL;
+}
+
 static void teardown(void)
 {
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    f.client->onQuiesceRequest(f.client, context);
-    f.server->onQuiesceRequest(f.server, context);
-    f.client->onWorkerStop(f.client, 0, context);
-    f.server->onWorkerStop(f.server, 0, context);
-    pump(SIZE_MAX);
+    tunnel_t                     *members[] = {f.client, f.server_wrapper, f.server};
+    for (unsigned i = 0; i < ARRAY_SIZE(members); ++i)
+        members[i]->onQuiesceRequest(members[i], context);
+    discard wloopRequestQuiesce(f.env.loop);
+    twfBeginWorkerQuiesce(&f.env.worker);
+    for (unsigned i = 0; i < ARRAY_SIZE(members); ++i)
+        members[i]->onWorkerQuiesce(members[i], 0, context);
+    twfRequire(! wloopNTimers(f.env.loop), "Stripe left a deadline timer armed during quiescence");
+    twfRequire(list_empty(&f.env.loop->deferred) && list_empty(&f.env.loop->deferred_ready),
+               "Stripe left a pump or sibling notification for loop cleanup");
+    twfDrainWorkerDispatch(&f.env.worker);
+    for (unsigned i = 0; i < ARRAY_SIZE(members); ++i)
+        members[i]->onWorkerStop(members[i], 0, context);
+
+    // Fixture owners settle any remaining lines without dispatching more wire traffic.
     if (lineIsAlive(f.client_main))
-    {
-        tunnelCloseFrom(f.application, f.client_main);
-    }
+        tunnelFailLine(f.application, f.client_main);
     for (unsigned i = 0; i < f.lane_count; ++i)
+    {
         if (lineIsAlive(f.lanes[i].server))
-        {
-            tunnelCloseFrom(f.server_transport, f.lanes[i].server);
-        }
-    pump(SIZE_MAX);
+            tunnelFailLine(f.server_transport, f.lanes[i].server);
+        discardWire(&f.lanes[i].upload);
+        discardWire(&f.lanes[i].download);
+    }
+    twfRequire(! wloopNTimers(f.env.loop), "Stripe rearmed a deadline during Stop");
     requireDead(f.client_main, f.client_chain);
     requireDead(f.server_main, f.server_chain);
     for (unsigned i = 0; i < f.lane_count; ++i)
@@ -708,8 +730,8 @@ static void teardown(void)
         requireDead(f.lanes[i].server, f.server_chain);
     }
     twfRequireNoLeakedBuffers();
-    f.client->onStop(f.client, context);
-    f.server->onStop(f.server, context);
+    for (unsigned i = 0; i < ARRAY_SIZE(members); ++i)
+        members[i]->onStop(members[i], context);
     twfChainDestroy(f.client_chain);
     twfChainDestroy(f.server_chain);
     f.client->onDestroy(f.client, context);
@@ -1232,11 +1254,9 @@ static void caseSiblingFinishReentry(bool client)
     f.retire_application_during_transport_finish = client;
     f.retire_backend_during_transport_finish     = ! client;
     if (client)
-        f.client->onWorkerStop(f.client, 0, wwLifecycleProcessShutdown());
+        tunnelCloseFrom(f.client_transport, f.lanes[3].client);
     else
-    {
         tunnelCloseFrom(f.server_transport, f.lanes[3].server);
-    }
     pump(SIZE_MAX);
     twfRequire(f.injected_finish && ! lineIsAlive(f.client_main) && ! lineIsAlive(f.server_main),
                "sibling Finish did not complete reentrant application retirement");
@@ -1319,16 +1339,10 @@ static void caseServerSiblingFinish(server_sibling_mode_t mode)
         twfRequire(f.backend_aborts == 1 && ! lineIsAlive(f.server_main),
                    "transport loss did not abort the owned service line");
     }
-    else
-    {
-        const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-        discard                       wloopRequestQuiesce(f.env.loop);
-        f.server->onWorkerQuiesce(f.server, 0, context);
-        discard wloopProcessEvents(f.env.loop, 2);
-        twfRequire(f.lanes[0].server_finishes == 0 && f.lanes[2].server_finishes == 0 && f.backend_finishes == 0,
-                   "quiescence dispatched normal sibling notifications before worker Stop");
-    }
     teardown();
+    if (mode != kSiblingNormal)
+        twfRequire(f.lanes[0].server_aborts == 1 && f.lanes[2].server_aborts == 1 && ! f.backend_finishes,
+                   "quiescence dispatched normal sibling notifications during shutdown");
     twfRequire(f.lanes[0].server_finishes + f.lanes[0].server_aborts == 1 &&
                    f.lanes[2].server_finishes + f.lanes[2].server_aborts == 1 && f.backend_aborts == 1,
                "sibling close did not settle the surviving lanes and service exactly once");
@@ -1358,6 +1372,13 @@ static void caseServerExpectedTransportFinish(bool close_control)
     while (deliver(0, true, SIZE_MAX) || deliver(1, true, SIZE_MAX) || deliver(2, true, SIZE_MAX))
         ;
     ownerTurn();
+    // The application submitted CLOSE_ACK. After it detaches, the
+    // control lane sends the reciprocal CLOSE on its own turn.
+    ownerTurn();
+    wire_queue_t *controls = &f.lanes[0].download;
+    twfRequire(controls->head && controls->head->bytes[0] == kStripeCloseAck && controls->tail &&
+                   controls->tail->bytes[0] == kStripeClose,
+               "the server must have sent CLOSE_ACK and CLOSE before transport Finish");
     twfRequire(f.backend_finishes == 1 && ! lineIsAlive(f.server_main) && f.lanes[0].server_finishes == 0 &&
                    f.lanes[1].server_finishes == 0 && f.lanes[2].server_finishes == 0,
                "fixture did not enter server expected transport Finish state");
@@ -1454,40 +1475,41 @@ static void caseCloseOvertakesData(bool upload)
     teardown();
 }
 
-static void caseCloseAfterQuiesce(bool upload)
+static void caseCloseAtQuiescence(bool upload)
 {
-    twfSetCase("ConnectionStripe peer Close after worker quiescence cannot rearm a drain timer");
+    twfSetCase("a parked Stripe CLOSE cannot start a drain after quiescence");
     setup(8);
     start(SIZE_MAX);
     tunnel_t *receiver = upload ? f.server : f.client;
-    receiver->onWorkerQuiesce(receiver, 0, wwLifecycleProcessShutdown());
-    if (upload)
-    {
-        tunnelCloseFrom(f.application, f.client_main);
-    }
-    else
-        tunnelCloseFrom(f.backend, f.server_main);
-    pump(SIZE_MAX);
-    twfRequire(! lineIsAlive(f.client_main) && ! lineIsAlive(f.server_main),
-               "peer Close during quiescence left its application alive");
+    line_t       *lane     = upload ? f.lanes[0].server : f.lanes[0].client;
+    wire_queue_t *controls = upload ? &f.lanes[0].upload : &f.lanes[0].download;
+    tunnelHoldInput(receiver, lane, upload);
+    tunnelCloseFrom(upload ? f.application : f.backend, upload ? f.client_main : f.server_main);
+    ownerTurn();
+    twfRequire(controls->head && controls->head->bytes[0] == kStripeClose && deliver(0, upload, SIZE_MAX) &&
+                   tunnelReceiverPayloadPending(receiver, lane, upload),
+               "peer CLOSE did not park at Stripe before shutdown");
     teardown();
+    twfRequire((upload ? f.backend_aborts : f.app_aborts) == 1, "a parked CLOSE completed normally during shutdown");
 }
 
-static void caseJoinAfterQuiesce(void)
+static void caseJoinAtQuiescence(void)
 {
-    twfSetCase("ConnectionStripe pending JOIN cannot create an application after server quiescence");
+    twfSetCase("the final Stripe JOIN cannot open a service during worker drain");
     setup(8);
     startApplication();
-    twfRequire(f.lane_count == 8 && f.backend_inits == 0,
-               "quiesced JOIN fixture did not retain every introduction before backend setup");
-    f.server->onWorkerQuiesce(f.server, 0, wwLifecycleProcessShutdown());
-    pump(11);
-    twfRequire(f.backend_inits == 0 && f.server_main == NULL && ! lineIsAlive(f.client_main),
-               "late JOIN started an application or left the rejected client alive after quiescence");
-    for (unsigned i = 0; i < f.lane_count; ++i)
-        twfRequire(! lineIsAlive(f.lanes[i].client) && ! lineIsAlive(f.lanes[i].server),
-                   "quiesced JOIN rejection did not close every transport");
+    ownerTurn();
+    twfRequire(f.lane_count == 8 && ! f.backend_inits, "unexpected service before the first JOIN");
+    for (unsigned i = 1; i < f.lane_count; ++i)
+        twfRequire(deliver(i, true, SIZE_MAX), "missing Stripe introduction");
+    line_t *lane = f.lanes[0].server;
+    twfRequire(deliver(0, true, 11), "missing split JOIN prefix");
+    tunnelHoldInput(f.server, lane, true);
+    twfRequire(deliver(0, true, SIZE_MAX) && tunnelReceiverPayloadPending(f.server, lane, true),
+               "final JOIN suffix did not park at Stripe before shutdown");
     teardown();
+    twfRequire(! f.backend_inits && ! f.server_main && f.app_aborts == 1,
+               "worker drain opened a service or left the incomplete group active");
 }
 
 static void caseDuplexReceiveWindow(void)
@@ -1623,6 +1645,20 @@ static void caseInvalidData(unsigned mode)
     teardown();
 }
 
+static wire_queue_t *captureTwoDataRecords(bool upload, uint8_t seed)
+{
+    sendPattern(upload, 32749, seed);
+    // Both records use one lane. Its first cross-line handoff must
+    // settle before the pump can submit the second.
+    ownerTurn();
+    ownerTurn();
+    wire_queue_t *queue = upload ? &f.lanes[0].upload : &f.lanes[0].download;
+    wire_piece_t *first = queue->head, *second = first ? first->next : NULL;
+    twfRequire(second && ! second->next && first->bytes[0] == kStripeData && second->bytes[0] == kStripeData,
+               "fixture did not capture two complete DATA frames");
+    return queue;
+}
+
 static void caseDuplicateOrOverlap(bool upload, bool duplicate)
 {
     twfSetCase("Stripe recycles rejected duplicate and overlapping DATA before session abort");
@@ -1632,11 +1668,7 @@ static void caseDuplicateOrOverlap(bool upload, bool duplicate)
         tunnelHoldPressure(f.backend, f.server_main, true);
     else
         tunnelHoldPressure(f.application, f.client_main, false);
-    sendPattern(upload, 32749, 23);
-    ownerTurn();
-    wire_queue_t *queue  = upload ? &f.lanes[0].upload : &f.lanes[0].download;
-    wire_piece_t *second = queue->head ? queue->head->next : NULL;
-    twfRequire(second != NULL && second->bytes[0] == 3, "fixture did not capture a second DATA record");
+    wire_piece_t *second = captureTwoDataRecords(upload, 23)->head->next;
     PUT_BE64(second->bytes + 8, duplicate ? 0 : 1);
     if (duplicate)
         PUT_BE64(second->bytes + 16, 0);
@@ -1897,7 +1929,6 @@ static void caseStripeTimerAdmission(bool client)
     twfRequire(f.lane_count == 1 && f.backend_inits == 0 && f.app_finishes == 0 && lineIsAlive(f.client_main) &&
                    wloopNTimers(f.env.loop) != 0,
                "stop request interrupted the admitted Stripe Init or its timer publication");
-    wloopQuiesceNormalWork(f.env.loop);
     teardown();
     twfRequire(f.app_aborts == 1 && f.backend_inits == 0,
                "worker Stop failed to settle the final-turn Stripe group before backend admission");
@@ -2071,9 +2102,9 @@ static void runCases(void)
     caseFrameWindow(false);
     caseCloseOvertakesData(true);
     caseCloseOvertakesData(false);
-    caseCloseAfterQuiesce(true);
-    caseCloseAfterQuiesce(false);
-    caseJoinAfterQuiesce();
+    caseCloseAtQuiescence(true);
+    caseCloseAtQuiescence(false);
+    caseJoinAtQuiescence();
     caseTransportFailure(true, 0);
     caseTransportFailure(false, 0);
     caseTransportFailure(true, 3);
@@ -2157,12 +2188,8 @@ static void caseSpliceBatch(bool upload)
     twfSetCase("Stripe drains several complete frames from one mixed input");
     setup(1);
     start(SIZE_MAX);
-    sendPattern(upload, 32749, 61);
-    ownerTurn();
-    wire_queue_t *queue = upload ? &f.lanes[0].upload : &f.lanes[0].download;
-    wire_piece_t *first = queue->head, *second = first ? first->next : NULL;
-    twfRequire(second && ! second->next && first->bytes[0] == 3 && second->bytes[0] == 3,
-               "batch fixture did not capture two complete DATA frames");
+    wire_queue_t *queue = captureTwoDataRecords(upload, 61);
+    wire_piece_t *first = queue->head, *second = first->next;
     uint8_t bytes[32749 + 48];
     memoryCopy(bytes, first->bytes, first->length);
     memoryCopy(bytes + first->length, second->bytes, second->length);

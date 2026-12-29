@@ -71,7 +71,7 @@ static input_result_t uploadPiece(tunnel_t *t, line_t *l, input_t *input, bool d
 
 input_result_t httpproxyclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {
-    if (! hpcAllowed(t, l) || tunnelFinishIsDeferred(t, l) || inputLength(input) == 0)
+    if (tunnelFinishIsDeferred(t, l) || inputLength(input) == 0)
     {
         inputDrop(input);
         return kInputReady;

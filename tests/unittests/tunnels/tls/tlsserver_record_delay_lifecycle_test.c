@@ -651,15 +651,46 @@ static bool serverSubmitApplication(tunnel_t *tls, line_t *line, tlsserver_lstat
     return lineCanStartWork(line, tls);
 }
 
+typedef enum
+{
+    kServerDrainReady,
+    kServerDrainAll,
+    kServerSchedule
+} server_shaping_action_t;
+
+typedef struct
+{
+    server_delay_fixture_t *fixture;
+    server_shaping_action_t action;
+    bool                    result;
+} server_shaping_turn_t;
+
+static void serverRunShaping(void *userdata)
+{
+    server_shaping_turn_t *turn = userdata;
+    tunnel_t              *tls  = turn->fixture->tls;
+    line_t                *line = turn->fixture->line;
+    tlsserver_lstate_t    *ls   = lineGetState(line, tls);
+    turn->result                = turn->action == kServerSchedule
+                                      ? tlsserverScheduleShapedOutput(tls, line, ls)
+                                      : tlsserverDrainShapedOutput(tls, line, ls, turn->action == kServerDrainAll);
+}
+
+static bool serverShapingTurn(server_delay_fixture_t *fixture, server_shaping_action_t action)
+{
+    server_shaping_turn_t turn = {.fixture = fixture, .action = action};
+    return tunnelRunRoot(fixture->tls, fixture->line, serverRunShaping, &turn) && turn.result;
+}
+
 static void runServerOutput(server_delay_fixture_t *fixture)
 {
     tlsserver_lstate_t *ls = lineGetState(fixture->line, fixture->tls);
     for (unsigned i = 0;
-         i < 32 && (wloopDeferPending(&ls->output_wake) || tunnelInputReleasing(fixture->tls, fixture->line, false) ||
+         i < 32 && (tunnelWakePending(&ls->output_wake) || tunnelInputReleasing(fixture->tls, fixture->line, false) ||
                     tunnelDispatchHasRunnableEntries(fixture->line));
          ++i)
         requireServer(wloopProcessEvents(fixture->loops[0], 0) >= 0, "TLS server output wake");
-    requireServer(! (wloopDeferPending(&ls->output_wake) || tunnelInputReleasing(fixture->tls, fixture->line, false) ||
+    requireServer(! (tunnelWakePending(&ls->output_wake) || tunnelInputReleasing(fixture->tls, fixture->line, false) ||
                      tunnelDispatchHasRunnableEntries(fixture->line)),
                   "TLS server output did not settle");
 }
@@ -796,7 +827,7 @@ static void testServerDelayedOutputAtLimit(void)
 
     serverFlushOnRead(&fixture);
     requireServer(tlsrecordshapingOutputQueueBytes(&ls->shaping_output) == kTlsRecordShapingQueueHardLimit &&
-                      fixture.context.prev_payload == 0 && ls->shaping_output_timer != NULL &&
+                      fixture.context.prev_payload == 0 && tunnelWakePending(&ls->shaping_output_timer) &&
                       ls->shaping_producer_paused,
                   "the exact ciphertext limit must preserve the delayed FIFO");
 
@@ -823,8 +854,8 @@ static void testServerImmediateRetirementAndDirectOutput(void)
         serverSubmitApplication(fixture.tls, fixture.line, ls, serverMakeBytes(&fixture, first, sizeof(first))),
         "server could not flush its final shaped record");
     ls = lineGetState(fixture.line, fixture.tls);
-    requireServer(ls->shaping_retired && ! ls->shaping_output.initialized && ls->shaping_output_timer == NULL &&
-                      fixture.context.prev_payload == 1,
+    requireServer(ls->shaping_retired && ! ls->shaping_output.initialized &&
+                      ! tunnelWakePending(&ls->shaping_output_timer) && fixture.context.prev_payload == 1,
                   "server did not retire immediately at its empty scoped boundary");
 
     uint8_t header[SSL3_RT_HEADER_LENGTH] = {SSL3_RT_APPLICATION_DATA, 0x03, 0x03, 0, 1};
@@ -887,7 +918,7 @@ static void testServerRetiresBeforeReentrantProducerResume(void)
         "server delayed final record did not establish its local barrier");
     tunnelHoldPressure(fixture.prev, fixture.line, false);
     fixture.context.downstream_payload_on_next_resume = serverMakeBytes(&fixture, second, sizeof(second));
-    requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, true, true), "server final drain failed");
+    requireServer(serverShapingTurn(&fixture, kServerDrainAll), "server final drain failed");
     requireServer(ls->shaping_retired && fixture.context.next_resume == 0 &&
                       ! fixture.context.downstream_resume_payload_sent,
                   "server retirement released source while wire pressure remained");
@@ -909,7 +940,7 @@ static void testServerRetirementSurvivesReentrantFinalPause(bool hold_input)
     serverQueueRecordWithDelay(&fixture, 32, 0);
     (hold_input ? tunnelHoldInput : tunnelHoldPressure)(fixture.prev, fixture.line, false);
     fixture.context.pause_on_prev_payload = true;
-    requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, false, true) && ! ls->shaping_retired &&
+    requireServer(serverShapingTurn(&fixture, kServerDrainReady) && ! ls->shaping_retired &&
                       fixture.context.prev_payload == 0,
                   "paused server released shaping");
     tunnelReleaseInput(fixture.prev, fixture.line, false);
@@ -941,7 +972,7 @@ static void testServerLastWriteFeedback(void)
             ls->shaping_producer_paused,
         "server pressure before final write");
     fixture.context.queue_pause = true;
-    requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, true, true) && ls->shaping_retired &&
+    requireServer(serverShapingTurn(&fixture, kServerDrainAll) && ls->shaping_retired &&
                       tunnelConsumerPaused(fixture.tls, fixture.line, false) && ! fixture.context.next_resume,
                   "server resumed before queued wire Pause");
     runServerOutput(&fixture);
@@ -1006,16 +1037,15 @@ static void testServerCombinesWireAndShapingPressure(void)
         {
             serverQueueRecord(&fixture, 18000);
         }
-        requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, false, true) &&
-                          ls->shaping_producer_paused && fixture.context.next_pause == 1,
+        requireServer(serverShapingTurn(&fixture, kServerDrainReady) && ls->shaping_producer_paused &&
+                          fixture.context.next_pause == 1,
                       "server local high-water pressure did not pause the source");
-        requireServer(tlsserverScheduleShapedOutput(fixture.tls, fixture.line, ls, true) &&
-                          ls->shaping_output_timer != NULL,
+        requireServer(serverShapingTurn(&fixture, kServerSchedule) && tunnelWakePending(&ls->shaping_output_timer),
                       "server pressure blocked the ciphertext delay timer");
-        wtimer_t *timer = ls->shaping_output_timer;
+        wtimer_t *timer = ls->shaping_output_timer.timer;
         tunnelHoldPressure(fixture.prev, fixture.line, false);
         tunnelHoldPressure(fixture.prev, fixture.line, false);
-        requireServer(tunnelConsumerPaused(fixture.tls, fixture.line, false) && ls->shaping_output_timer == timer,
+        requireServer(tunnelConsumerPaused(fixture.tls, fixture.line, false) && ls->shaping_output_timer.timer == timer,
                       "server Pause canceled the delay timer");
         if (! local_first)
         {
@@ -1026,7 +1056,7 @@ static void testServerCombinesWireAndShapingPressure(void)
                           "server wire Resume released local shaping pressure");
         }
         tlsserverCancelShapedOutputTimer(ls);
-        requireServer(tlsserverDrainShapedOutput(fixture.tls, fixture.line, ls, true, true) &&
+        requireServer(serverShapingTurn(&fixture, kServerDrainAll) &&
                           tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output) && ! ls->shaping_producer_paused,
                       "server pressure prevented the ciphertext drain");
         if (local_first)
@@ -1061,8 +1091,8 @@ static void testServerSynchronousFinishSuppressesIncomingPayload(void)
         serverSubmitApplication(fixture.tls, fixture.line, ls, serverMakeBytes(&fixture, first, sizeof(first))) &&
             serverSubmitApplication(fixture.tls, fixture.line, ls, serverMakeBytes(&fixture, second, sizeof(second))),
         "server lifecycle fixture could not queue application ciphertext");
-    requireServer(tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 2 && ls->shaping_output_timer != NULL &&
-                      fixture.context.prev_payload == 0,
+    requireServer(tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 2 &&
+                      tunnelWakePending(&ls->shaping_output_timer) && fixture.context.prev_payload == 0,
                   "server lifecycle fixture did not defer application ciphertext");
     fixture.context.upstream_payload_on_prev_payload = serverMakeBytes(&fixture, incoming, sizeof(incoming));
     fixture.context.pause_on_prev_payload            = true;
@@ -1106,8 +1136,9 @@ static void testServerDueTimerFinishRetiresExactLine(bool finish_from_owner)
     loop->cur_hrtime = enqueue_time_us;
     tunnelDownstreamPayload(fixture.tls, fixture.line, serverMakeBytes(&fixture, last, sizeof(last)));
     tlsserver_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
-    requireServer(tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 2 && ls->shaping_output_timer != NULL &&
-                      twfComponentTimers(loop) == 1 && fixture.context.prev_payload == 0,
+    requireServer(tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 2 &&
+                      tunnelWakePending(&ls->shaping_output_timer) && twfComponentTimers(loop) == 1 &&
+                      fixture.context.prev_payload == 0,
                   "server due-timer fixture did not retain delayed ciphertext");
 
     fixture.context.finish_on_prev_payload           = finish_from_owner;
@@ -1151,8 +1182,8 @@ static void testBlockedOutput(void)
     tunnelHoldDownstreamInput(fixture.prev, fixture.line);
     serverQueueRecordWithDelay(&fixture, 32, 0);
     serverQueueRecordWithDelay(&fixture, 32, 0);
-    requireServer(tlsserverScheduleShapedOutput(fixture.tls, fixture.line, ls, true) &&
-                      tunnelRetryPending(fixture.tls, fixture.line, false) && ! wloopDeferPending(&ls->output_wake) &&
+    requireServer(serverShapingTurn(&fixture, kServerSchedule) &&
+                      tunnelRetryPending(fixture.tls, fixture.line, false) && ! tunnelWakePending(&ls->output_wake) &&
                       tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 2 && ! fixture.context.prev_payload,
                   "TLS replay consumed records despite an empty receiver block");
     tunnelReleaseDownstreamInput(fixture.prev, fixture.line);
@@ -1171,9 +1202,9 @@ static void testServerReadyDrainStopsAtPause(void)
     serverQueueRecordWithDelay(&fixture, 32, 0);
     tunnelHoldPressure(fixture.prev, fixture.line, false);
     fixture.context.pause_on_prev_payload = true;
-    requireServer(tlsserverScheduleShapedOutput(fixture.tls, fixture.line, ls, true) &&
+    requireServer(serverShapingTurn(&fixture, kServerSchedule) &&
                       tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 2 && fixture.context.prev_payload == 0 &&
-                      ! wloopDeferPending(&ls->output_wake),
+                      ! tunnelWakePending(&ls->output_wake),
                   "server started a delayed send while paused");
     tunnelReleaseInput(fixture.prev, fixture.line, false);
     runServerOutput(&fixture);
@@ -1188,9 +1219,9 @@ static void testServerReadyDrainStopsAtPause(void)
 
     serverQueueRecordWithDelay(&fixture, 32, 0);
     serverQueueRecordWithDelay(&fixture, 32, 1000);
-    requireServer(tlsserverScheduleShapedOutput(fixture.tls, fixture.line, ls, true) &&
-                      fixture.context.prev_payload == 3 && tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 1 &&
-                      ls->shaping_output_timer != NULL,
+    requireServer(serverShapingTurn(&fixture, kServerSchedule) && fixture.context.prev_payload == 3 &&
+                      tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 1 &&
+                      tunnelWakePending(&ls->shaping_output_timer),
                   "ready prefix left its delayed suffix without a timer");
     serverFixtureTeardown(&fixture);
 }

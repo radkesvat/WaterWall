@@ -412,8 +412,7 @@ static void run(bool close_now, bool literal, enum resolver_finish_case mode, co
         struct sockaddr_in *addr   = (struct sockaddr_in *) &answer.addr;
         addr->sin_family           = AF_INET;
         addr->sin_addr.s_addr      = htonl(INADDR_LOOPBACK);
-        if (tunnelDispatchAdmitCallback(dns_line, dns_tunnel))
-            dns_callback(dns_tunnel, dns_line, dns_userdata, ARES_SUCCESS, NULL, &answer, 1);
+        lineDeliverDnsResult(dns_line, dns_tunnel, dns_callback, dns_userdata, ARES_SUCCESS, &answer, 1);
         lineUnref(dns_line);
         if (delayed)
         {
@@ -577,7 +576,7 @@ static void checkDelayedFeedback(wloop_t *loop, line_t *line, unsigned action)
 
 static void resolveFromLoop(void *userdata)
 {
-    dns_callback(dns_tunnel, dns_line, dns_userdata, ARES_SUCCESS, NULL, userdata, 1);
+    lineDeliverDnsResult(dns_line, dns_tunnel, dns_callback, dns_userdata, ARES_SUCCESS, userdata, 1);
     twfRequire(! init_count && ! established_count && tunnelNotifyPending(resolver, dns_line, true, kNotifyTurn) &&
                    tunnelReceiverPayloadPending(resolver, dns_line, true) &&
                    tunnelConsumerPaused(resolver->prev, dns_line, true) && ! wire_length,
@@ -673,10 +672,10 @@ static void runPressure(unsigned action)
                            "DNS reply did not settle Est before replay");
             }
             else
-                dns_callback(dns_tunnel, dns_line, dns_userdata, ARES_SUCCESS, NULL, &answer, 1);
+                lineDeliverDnsResult(dns_line, dns_tunnel, dns_callback, dns_userdata, ARES_SUCCESS, &answer, 1);
             if (action == kRefusedReplay)
             {
-                twfRequire(! lineCanStartWork(line, resolver), "refused Init decision retained the resolver");
+                twfRequire(! init_count && ! wire_length, "DNS entered a quiescing worker");
                 tunnelDispatchQuiesce(getCurrentWorker());
                 wloopQuiesceNormalWork(env.loop);
                 tunnelDispatchDrain(getCurrentWorker());
@@ -965,7 +964,7 @@ static void runBudget(bool overflow, bool resolve_first, bool literal)
         struct sockaddr_in *addr   = (struct sockaddr_in *) &answer.addr;
         addr->sin_family           = AF_INET;
         addr->sin_addr.s_addr      = htonl(INADDR_LOOPBACK);
-        dns_callback(dns_tunnel, dns_line, dns_userdata, ARES_SUCCESS, NULL, &answer, 1);
+        lineDeliverDnsResult(dns_line, dns_tunnel, dns_callback, dns_userdata, ARES_SUCCESS, &answer, 1);
         twfRequire(init_count == 1 && established_count == 1 && budget_replies == 1 && budget_wire_bytes == 0,
                    "DNS completion drained through Pause or deferred Est/downstream reply");
     }

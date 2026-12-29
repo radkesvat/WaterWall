@@ -94,6 +94,7 @@ typedef struct line_dispatch_slot_s
     tunnel_dispatch_entry_t *candidate; // Earliest eligible event at this slot.
     tunnel_dispatch_entry_t *transition;
     struct list_head         drains;
+    struct list_head         wakes;
     struct list_node         progress;
     struct list_node         action;
     tunnel_t                *target; // Owner for queued work and callbacks. NULL until first use.
@@ -198,7 +199,8 @@ void dispatchUpdateProducerLimits(line_t *line, bool upstream);
 void dispatchRunProgress(tunnel_dispatch_t *dispatch);
 void dispatchCancelProgress(tunnel_dispatch_t *dispatch);
 void dispatchRevokeSlot(line_t *line, line_dispatch_slot_t *slot, progress_revocation_t mode);
-void dispatchRunCallback(line_t *line, tunnel_t *self, TunnelDrainFn run, void *userdata);
+void dispatchCancelWakes(line_dispatch_slot_t *slot, progress_revocation_t mode);
+void dispatchRunCallback(line_t *line, tunnel_t *self, TunnelCallbackFn run, void *userdata);
 
 void dispatchRefreshProgress(line_t *line, line_dispatch_slot_t *slot);
 bool dispatchMayRun(line_t *line, tunnel_t *owner, bool drain);

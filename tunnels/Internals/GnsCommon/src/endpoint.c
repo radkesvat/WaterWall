@@ -51,7 +51,7 @@ struct gns_association_s
     bool                   carrier_established;
     bool                   application_established;
     bool                   carrier_read_hold; /* the stream consumer asks the UDP adapter to stop reads */
-    wloop_deferred_t       start_wake;
+    tunnel_wake_t          start_wake;
     bool                   client_start_pending; /* client: awaiting carrier admission or capacity */
 };
 
@@ -214,8 +214,7 @@ static void associationTerminal(void *user, gns_session_result_t result)
 
     /* The session has stopped all native work. Unlink it before either close can run another callback. */
     sessionOutputCancel(&a->output, a->carrier, a->application);
-    if (wloopDeferPending(&a->start_wake))
-        discard wloopDeferCancel(getWorkerLoop(a->wid), &a->start_wake);
+    tunnelWakeCancel(&a->start_wake);
     if (a->prev != NULL)
     {
         a->prev->next = a->next;
@@ -276,6 +275,7 @@ static gns_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *appl
         .client         = ts->role == kGnsClientEndpoint,
         .wid            = wid,
         .pool           = getWorkerBufferPool(wid),
+        .output         = &a->output,
         .loop           = getWorkerLoop(wid),
         .port_admission = &ts->port_admission,
     };
@@ -289,13 +289,13 @@ static gns_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *appl
         .terminal     = associationTerminal,
         .destroy_user = associationDestroyUser,
     };
+    a->output  = (session_output_t) {.owner = t, .carrier = carrier, .client = config.client};
     a->session = gnsSessionCreate(&config, &callbacks, a);
     if (a->session == NULL)
     {
         memoryFree(a);
         return NULL;
     }
-    a->output                     = (session_output_t) {.owner = t, .client = config.client};
     gns_endpoint_worker_t *worker = &ts->workers[wid];
     a->next                       = worker->associations;
     if (a->next != NULL)
@@ -311,14 +311,14 @@ static gns_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *appl
 
 /* Carrier Init can queue. Start native GNS only on an owner turn
  * where the carrier is attached and writable. The original connect/close timers run throughout.
- * A pending wake belongs to the worker inventory and is canceled before terminal cleanup. */
+ * The carrier owns the wake even after application Finish. */
 static void startClient(void *user)
 {
     gns_association_t           *a       = user;
     const gns_endpoint_tstate_t *ts      = tunnelGetState(a->tunnel);
     line_t                      *carrier = a->carrier;
-    if (! a->client_start_pending || ! endpointAdmissionOpen(ts, a->wid) || ! carrier ||
-        ! tunnelCanSend(a->tunnel, carrier, true) || a->output.release_producer)
+    if (! a->client_start_pending || ! endpointAdmissionOpen(ts, a->wid) || ! tunnelCanSend(a->tunnel, carrier, true) ||
+        a->output.release_producer)
         return;
     // The carrier belongs to this association. Its Init can still be
     // queued behind another line. A detached application may have left
@@ -340,7 +340,8 @@ static void startClient(void *user)
 
 static bool scheduleClientStart(gns_association_t *a)
 {
-    if (wloopDeferPending(&a->start_wake) || wloopDefer(getWorkerLoop(a->wid), &a->start_wake, startClient, a))
+    if (tunnelWakePending(&a->start_wake) ||
+        tunnelDefer(a->tunnel, a->carrier, &a->start_wake, kTunnelWakeOrdinary, startClient, a))
         return true;
     gnsSessionAbort(a->session, kGnsSessionAborted);
     return false;
@@ -588,8 +589,7 @@ static void endpointOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     for (gns_association_t *a = ts->workers[wid].associations; a != NULL; a = a->next)
     {
         sessionOutputCancel(&a->output, a->carrier, a->application);
-        if (wloopDeferPending(&a->start_wake))
-            discard wloopDeferCancel(getWorkerLoop(wid), &a->start_wake);
+        tunnelWakeCancel(&a->start_wake);
         gnsSessionQuiesce(a->session);
     }
 }

@@ -173,13 +173,12 @@ void authenticationserverProgress(tunnel_t *t, line_t *l)
 static void responseDeferred(void *userdata)
 {
     authenticationserver_lstate_t *ls = userdata;
-    if (tunnelDispatchAdmitCallback(ls->response_line, ls->response_tunnel))
-        discard drainResponses(ls->response_tunnel, ls->response_line, ls, false);
+    discard                        drainResponses(ls->response_tunnel, ls->response_line, ls, false);
 }
 
 static bool responseScheduled(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls)
 {
-    return wloopDeferPending(&ls->response_wake) || tunnelNotifyPending(t, l, false, kNotifyDelivery) ||
+    return tunnelWakePending(&ls->response_wake) || tunnelNotifyPending(t, l, false, kNotifyDelivery) ||
            tunnelRetryPending(t, l, false);
 }
 
@@ -196,7 +195,7 @@ static bool waitForResponseTurn(tunnel_t *t, line_t *l, authenticationserver_lst
     {
         ls->response_line   = l;
         ls->response_tunnel = t;
-        if (wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->response_wake, responseDeferred, ls))
+        if (tunnelDefer(t, l, &ls->response_wake, kTunnelWakeOrdinary, responseDeferred, ls))
             return true;
     }
     authenticationserverCloseLine(t, l, "could not resume response delivery");
@@ -205,10 +204,8 @@ static bool waitForResponseTurn(tunnel_t *t, line_t *l, authenticationserver_lst
 
 static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t *ls, bool fresh)
 {
-    if (ls->response_draining || responseScheduled(t, l, ls))
-    {
+    if (responseScheduled(t, l, ls))
         return true;
-    }
     /* A new unpaused response can make its first submission in the
      * request frame. A backlog must observe feedback before each chunk. */
     unsigned remaining_chunks = kTunnelPayloadHandoffBytes / kAuthenticationServerOutputChunkSize;
@@ -274,13 +271,9 @@ static bool drainResponses(tunnel_t *t, line_t *l, authenticationserver_lstate_t
             bufferpoolReuseBuffer(ls->pool, chunk);
             chunk = compact;
         }
-        /* A direct handoff outside the loop can still deliver a nested
-         * request or retire this session before the helper returns. */
-        ls->response_draining = true;
         tunnelPrevDownstreamPayload(t, l, chunk);
-        if (! lineCanStartWork(l, t))
+        if (l->aborting)
             return false;
-        ls->response_draining = false;
     }
 }
 
@@ -304,7 +297,7 @@ static bool authenticationserverSendOrQueueResponse(tunnel_t *t, line_t *l, auth
 {
     /* A policy task can also start a response. Its last chunk stays
      * reserved across reverse feedback and pending dispatch work. */
-    if (! ls->response_draining && ! tunnelDeliveryPending(l, false))
+    if (! tunnelDeliveryPending(l, false))
         settleResponse(ls);
     const bool fresh = ls->active_response == NULL && ls->active_response_cost.budget == NULL &&
                        bufferqueueGetEntryCount(&ls->response_queue) == 0;

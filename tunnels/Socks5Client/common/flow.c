@@ -61,69 +61,33 @@ void socks5clientQueueDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
     socks5clientDrainDatagrams(t, l);
 }
 
-static void replay(socks5client_lstate_t *ls);
-
-/* The loop wake needs admission on the application that owns the FIFO. */
-static void wakeApplication(void *userdata)
+/* Replay always runs on the application. The relay is another line,
+ * so each accepted datagram queues until this turn returns. */
+static void replay(void *userdata)
 {
     socks5client_lstate_t *ls = userdata;
-    if (tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
-        replay(ls);
-}
-
-static void scheduleReplay(socks5client_lstate_t *ls)
-{
-    /* The borrowed application stays attached through the wake. Its
-     * owner settles the group if worker quiescence cancels delivery. */
-    if (! socks5clientReplayPending(ls))
-        discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, wakeApplication, ls);
-}
-
-/* Application datagrams are independently paced by both transports.
- * Recheck their queued feedback before each handoff and again before
- * releasing the last hold. */
-static void replay(socks5client_lstate_t *ls)
-{
     line_t                *l  = ls->line;
     tunnel_t              *t  = ls->tunnel;
     if (ls->phase == kSocks5ClientPhaseClosing || ! lineCanStartWork(ls->control_line, t) ||
-        ! lineCanStartWork(ls->udp_line, t))
+        ! lineCanStartWork(ls->udp_line, t) || ! tunnelCanSend(t, ls->control_line, true) ||
+        ! tunnelCanSend(t, ls->udp_line, true))
         return;
-    unsigned remaining = 64;
-    size_t   bytes     = 0;
-    for (;;)
+    if (! tunnelPayloadPending(ls->udp_line, true))
     {
-        if (! tunnelCanSend(t, ls->control_line, true) || ! tunnelCanSend(t, ls->udp_line, true))
-            return;
-        /* One outstanding datagram leaves the FIFO on the application.
-         * Neither the next datagram nor the final release can overtake it. */
-        if (tunnelPayloadPending(ls->udp_line, true))
-        {
-            if (! tunnelNotifyCapacity(t, ls->udp_line, true, false, 1))
-                tunnelFailLine(t, l);
-            return;
-        }
-        if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes)
-        {
-            scheduleReplay(ls);
-            return;
-        }
         if (socks5clientTransportsPaused(ls) || bufferqueueGetEntryCount(&ls->pending_up) == 0)
         {
             updateSourcePressure(t, l);
             return;
         }
-        /* Check the first receiver before taking a private datagram.
-         * Keep its datagram and charge here until the relay accepts it. */
         if (pairedWaitWritable(t, ls->udp_line, true))
             return;
-        /* Any call back to the application or control waits for the
-         * relay traversal and this wake. A local framing error closes. */
         sbuf_t *buf = bufferqueuePopFront(&ls->pending_up);
-        bytes += sbufGetLength(buf);
         if (! socks5clientForwardUdpPayloadToRelay(t, l, ls, buf))
             return;
     }
+    // Neither the next datagram nor the final release may pass this handoff.
+    if (! tunnelNotifyCapacity(t, ls->udp_line, true, false, 1))
+        tunnelFailLine(t, l);
 }
 
 /* Cross-line UDP replay waits for its own wake. */
@@ -132,8 +96,12 @@ void socks5clientDrainDatagrams(tunnel_t *t, line_t *l)
     socks5client_lstate_t *ls = lineGetState(l, t);
     assert(ls->kind == kSocks5ClientLineKindUdpApplication);
     if (ls->phase == kSocks5ClientPhaseEstablished && ! socks5clientTransportsPaused(ls) &&
-        bufferqueueGetEntryCount(&ls->pending_up) != 0)
-        scheduleReplay(ls);
+        bufferqueueGetEntryCount(&ls->pending_up) != 0 && ! socks5clientReplayPending(ls) &&
+        ! tunnelDefer(t, l, &ls->wake, kTunnelWakeOrdinary, replay, ls))
+    {
+        tunnelFailLine(t, l);
+        return;
+    }
     updateSourcePressure(t, l);
 }
 

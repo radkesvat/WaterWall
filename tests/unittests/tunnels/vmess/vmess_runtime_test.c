@@ -995,7 +995,7 @@ static void authenticationDeadlineAndCancellation(void)
     twfSetTimeMS(0);
 
     setup(&f, 10);
-    twfRequireEqualU32(twfLineRefCount(f.line), 3, "pending authentication did not retain its line");
+    twfRequireEqualU32(twfLineRefCount(f.line), 2, "pending wire must have only the creator and observer references");
     sendBytes(&f, vector_request, 15);
     const uint64_t end = getHRTimeUs() + 500000;
     while (lineIsAlive(f.line) && getHRTimeUs() < end)

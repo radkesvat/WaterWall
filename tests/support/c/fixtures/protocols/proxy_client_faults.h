@@ -1,8 +1,8 @@
 #pragma once
 
-/* TrojanClient and VlessClient exercise first-request allocation and timer refusal.
+/* Proxy clients exercise first-request allocation and timer refusal.
  * Include once, in place of the ordinary line harness. Keep its ownership ledger
- * for every successful checkout. Link the harness wrappers and --wrap=wtimerReset. */
+ * for every successful checkout. Link the harness wrappers and --wrap=wtimerAdd. */
 #define __wrap_bufferpoolTryGetBestFit trackedTryGetBestFit
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #undef __wrap_bufferpoolTryGetBestFit
@@ -21,10 +21,17 @@ sbuf_t     *__wrap_bufferpoolTryGetBestFit(buffer_pool_t *pool, uint64_t size, u
     return trackedTryGetBestFit(pool, size, padding);
 }
 
-static bool refuse_first_payload_reset;
-bool        __real_wtimerReset(wtimer_t *, uint32_t);
-bool        __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms);
-bool        __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
+/* Refuse the replacement one-shot only. A close can also arm the
+ * worker's repeating deadline sweep during the same callback. */
+static bool refuse_first_payload_rearm;
+wtimer_t   *__real_wtimerAdd(wloop_t *, wtimer_cb, uint32_t, uint32_t);
+wtimer_t   *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t delay, uint32_t repeat);
+wtimer_t   *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t delay, uint32_t repeat)
 {
-    return ! refuse_first_payload_reset && __real_wtimerReset(timer, timeout_ms);
+    if (refuse_first_payload_rearm && repeat == 1)
+    {
+        refuse_first_payload_rearm = false;
+        return NULL;
+    }
+    return __real_wtimerAdd(loop, cb, delay, repeat);
 }

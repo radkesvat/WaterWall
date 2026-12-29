@@ -37,13 +37,6 @@ typedef enum streamfragmenter_protocol_e
     kStreamFragmenterOpaque
 } streamfragmenter_protocol_t;
 
-typedef enum streamfragmenter_timer_kind_e
-{
-    kStreamFragmenterTimerNone,
-    kStreamFragmenterTimerAssembly,
-    kStreamFragmenterTimerDelay
-} streamfragmenter_timer_kind_t;
-
 /* Inspect new bytes once. The original wire prefix remains in WW until
  * detection succeeds, fails, times out or receives Finish. */
 typedef struct streamfragmenter_tls_parser_s
@@ -79,9 +72,7 @@ typedef struct streamfragmenter_lstate_s
 {
     tunnel_t                     *tunnel;
     line_t                       *line; /* Borrowed normal line. */
-    wtimer_t                     *timer;
-    wloop_deferred_t              wake;
-    tunnel_drain_t                timer_op, wake_op;
+    tunnel_wake_t                 wake; // Assembly, a fragment delay or the next burst, never simultaneously.
     uint64_t                      deadline_us, assembly_deadline_us, due_us;
     streamfragmenter_tls_parser_t tls_parser;
     streamfragmenter_boundary_t   boundaries[kStreamFragmenterMaxCuts];
@@ -90,7 +81,6 @@ typedef struct streamfragmenter_lstate_s
     uint32_t                      consumed, length;
     uint8_t                       next_cut;
     streamfragmenter_protocol_t   protocol;
-    streamfragmenter_timer_kind_t timer_kind;
     bool                          exhausted : 1;
     bool                          waiting_for_est : 1;
     bool                          delay_started : 1;
@@ -105,7 +95,6 @@ void streamfragmenterDrain(tunnel_t *t, line_t *l);
 input_result_t streamfragmenterWrite(tunnel_t *t, line_t *l, input_t *input);
 void streamfragmenterCandidateFallback(tunnel_t *t, line_t *l);
 bool streamfragmenterArmAssemblyTimer(tunnel_t *t, line_t *l);
-void streamfragmenterCancelAssemblyTimer(streamfragmenter_lstate_t *ls);
 
 uint32_t                      streamfragmenterTlsNeed(const streamfragmenter_tls_parser_t *parser);
 streamfragmenter_tls_result_t streamfragmenterTlsFeed(streamfragmenter_tls_parser_t *parser, const uint8_t *bytes,

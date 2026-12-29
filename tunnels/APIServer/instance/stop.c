@@ -15,9 +15,5 @@ void apiserverOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context
     assert(currentThreadOwnsWorker(wid));
     apiserver_tstate_t *ts = tunnelGetState(t);
     for (apiserver_lstate_t *ls = ts->sessions[wid]; ls; ls = ls->next)
-    {
-        ls->quiesced = true;
-        apiserverCancelWakeups(ls);
         apiserverAbandonJob(ls);
-    }
 }

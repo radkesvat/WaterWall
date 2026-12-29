@@ -180,16 +180,10 @@ void tlsserverTunnelstateDestroy(tlsserver_tstate_t *ts)
     ts->ciphers      = NULL;
 }
 
-static void tlsserverHandshakeDeadlineTimerCallback(wtimer_t *timer)
+static void tlsserverHandshakeDeadline(void *userdata)
 {
-    tlsserver_lstate_t *ls = weventGetUserdata(timer);
-    assert(ls != NULL && ls->handshake_deadline_timer == timer && ! ls->handshake_completed && ! ls->fallback_mode &&
-           ls->ssl != NULL && ls->line != NULL && ls->tunnel != NULL && lineIsAlive(ls->line));
-
-    ls->handshake_deadline_timer = NULL;
-    if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
-        return;
-
+    tlsserver_lstate_t *ls = userdata;
+    assert(! ls->handshake_completed && ! ls->fallback_mode && ls->ssl);
     const tlsserver_tstate_t *ts = tunnelGetState(ls->tunnel);
     LOGW("TlsServer: closing connection: TLS handshake deadline expired (handshake_timeout_ms=%u)",
          ts->handshake_timeout_ms);
@@ -198,7 +192,7 @@ static void tlsserverHandshakeDeadlineTimerCallback(wtimer_t *timer)
 
 void tlsserverDisarmHandshakeDeadline(tlsserver_lstate_t *ls)
 {
-    wtimerDeleteAndClear(&ls->handshake_deadline_timer);
+    tunnelWakeCancel(&ls->handshake_deadline_timer);
 }
 
 bool tlsserverArmHandshakeDeadline(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
@@ -213,19 +207,16 @@ bool tlsserverArmHandshakeDeadline(tunnel_t *t, line_t *l, tlsserver_lstate_t *l
 
     tlsserverDisarmHandshakeDeadline(ls);
 
-    wtimer_t *timer = wtimerAddDeadline(
-        getWorkerLoop(lineGetWID(l)), tlsserverHandshakeDeadlineTimerCallback, ts->handshake_timeout_ms);
-
-    if (timer == NULL)
+    if (! tunnelTimerArmDeadline(t,
+                                 l,
+                                 &ls->handshake_deadline_timer,
+                                 ts->handshake_timeout_ms,
+                                 kTunnelWakeOrdinary,
+                                 tlsserverHandshakeDeadline,
+                                 ls))
     {
-        // the deadline stays disarmed and no userdata is published; the caller closes this line
         LOGE("TlsServer: failed to create the TLS handshake deadline timer for this line");
         return false;
     }
-
-    ls->handshake_deadline_timer = timer;
-
-    weventSetUserData(timer, ls);
-
     return true;
 }

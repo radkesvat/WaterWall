@@ -46,12 +46,6 @@ wio_t *__wrap_boundUdpSocketCreate(wloop_t *loop, const bound_udp_config_t *conf
     return controlled_endpoints ? activitySocket(loop, 35002) : __real_boundUdpSocketCreate(loop, config);
 }
 
-static void receiveDynamicWhileBusy(void *context)
-{
-    udplistener_dynamic_endpoint_t *ep = context;
-    udplistenerOnDynamicEndpointRead(ep->wio, bufferpoolGetSmallBuffer(lineGetBufferPool(ep->line)));
-}
-
 static void testDynamicActivity(void)
 {
     twfSetCase("dynamic listener association expires independently of its pinned endpoint");
@@ -108,7 +102,7 @@ static void testDynamicActivity(void)
     ls   = lineGetState(line, f.listener);
     item = ls->idle_handle;
     wloopEnterOperation();
-    twfSubmitWhileBusy(NULL, f.next, line, true, receiveDynamicWhileBusy, ep);
+    twfSubmitWhileBusy(NULL, f.next, line, true, queueDatagram, ls);
     tunnelHoldUpstreamInput(f.next, line);
     wloopLeaveOperation(f.env.loop);
     twfRequire(linePayloadParked(line, true), "no datagram parked at expiry");

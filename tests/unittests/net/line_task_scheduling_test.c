@@ -3,7 +3,7 @@
  * Cases: testShutdownContext, testSuccessfulSubmissions, testSynchronousRefusals,
  * testLineDeathNullAndBufferedSettlement, testParticipantRetirement, testCancellationInTaskBatch,
  * testTransparentParticipant, testQuiescenceSettlement, testTeardownSettlement, testTaskDuringBacklog,
- * testTimerInstallAdmissionBoundary, testPendingTimerLoopDestruction, testDatagramTask CTest:
+ * testTimerInstallAdmissionBoundary, testPendingTimerLoopDestruction, testDatagramTask, testCachedResult CTest:
  * waterwall.line_task_scheduling_unit
  */
 /* Focused contract coverage for the four canonical line-task schedulers. */
@@ -297,6 +297,8 @@ static void probeTask(tunnel_t *t, line_t *line)
 {
     line_task_probe_t *probe = taskProbe(t);
     require(lineIsOnCurrentWorker(line), "line task ran outside its owner worker");
+    if (line->creator)
+        require(! tunnelDispatchCanStartRoot(line), "registered task ran outside the dispatcher");
     atomicStoreExplicit(&probe->callback_wid, (int) lineGetWID(line), memory_order_relaxed);
     atomicStoreExplicit(
         &probe->task_time_us, wloopNowLoopRunTime(getWorkerLoop(lineGetWID(line))), memory_order_relaxed);
@@ -307,6 +309,12 @@ static void probeTaskWithBuf(tunnel_t *t, line_t *line, sbuf_t *buf)
 {
     probeTask(t, line);
     sbufDestroy(buf);
+}
+
+static void probeTaskWithoutPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+{
+    require(buf == NULL, "buffered task received a stale payload");
+    probeTask(t, line);
 }
 
 static void probeCancellation(tunnel_t *t, line_t *line, line_task_cancel_reason_e reason)
@@ -473,6 +481,17 @@ static void testSuccessfulSubmissions(line_task_test_env_t *env)
             "executed buffered task did not take and settle ownership exactly once");
     lineReleaseUnregistered(line);
     requirePoolBaseline(env, "owner buffered task leaked a scheduling record");
+
+    // The chosen API determines the callback signature even for a null argument.
+    probeReset(&probe);
+    line = createLine(env, 0);
+    require(lineScheduleTaskWithBuf(line, probeTaskWithoutPayload, probe_tunnel, NULL, probeCancellation) ==
+                kLineTaskSubmitAcceptedAsync,
+            "buffered task with a null argument was refused");
+    pumpOwnerUntilTerminal(&probe, "buffered task with a null argument did not run");
+    requireTaskDisposition(&probe, "null argument changed the task's disposition");
+    lineReleaseUnregistered(line);
+    requirePoolBaseline(env, "buffered task with a null argument leaked a scheduling record");
 
     probeReset(&probe);
     line = createLine(env, 0);
@@ -891,6 +910,72 @@ static void unexpectedDnsResult(tunnel_t *t, line_t *line, void *userdata, int s
     require(false, "DNS callback ran after its participant retired");
 }
 
+static void observeCachedResult(tunnel_t *t, line_t *line, void *userdata, int status, const char *error,
+                                const dns_resolved_addr_t *addrs, size_t count)
+{
+    discard error;
+    require(userdata == taskProbe(t) && status == ARES_SUCCESS && count == 1 && addrs[0].ttl == 42,
+            "deferred result lost its request or borrowed the provider's address");
+    probeTask(t, line);
+}
+
+static void deliverCachedResult(tunnel_t *t, line_t *line)
+{
+    require(! tunnelDispatchCanStartRoot(line), "cache lookup ran outside a dispatcher frame");
+    dns_resolved_addr_t address = {.family = AF_INET, .ttl = 42};
+    lineDeliverDnsResult(line, t, observeCachedResult, taskProbe(t), ARES_SUCCESS, &address, 1);
+    address.ttl = 0;
+    require(! probeTerminalCount(taskProbe(t)), "cache hit reentered the requesting callback");
+}
+
+static void queueCachedResult(void *arg)
+{
+    line_t *line = arg;
+    deliverCachedResult(line->creator, line);
+}
+
+static void declineCachedResult(void *arg)
+{
+    workerMessagesEnqueueTestSetFailure(kWorkerMessageEnqueueFailWakeupPost);
+    queueCachedResult(arg);
+}
+
+static void closeBeforeCachedResult(void *arg)
+{
+    line_t *line = arg;
+    deliverCachedResult(line->creator, line);
+    tunnelCloseFrom(line->creator, line);
+}
+
+static void testCachedResult(line_task_test_env_t *env)
+{
+    line_task_probe_t probe;
+    probeReset(&probe);
+    tunnel_t *owner = probeTunnelCreate(&probe);
+    tunnel_t *peer  = probeTunnelCreate(&probe);
+    line_t   *line  = createManagedLine(owner, NULL, peer, acceptWhileActive);
+    require(lineScheduleTask(line, deliverCachedResult, owner, NULL) == kLineTaskSubmitAcceptedAsync,
+            "could not schedule cache lookup");
+    pumpOwnerUntilTerminal(&probe, "missing deferred DNS result");
+    requireTaskDisposition(&probe, "cache hit did not run exactly once");
+    probeReset(&probe);
+    require(tunnelRunRoot(owner, line, closeBeforeCachedResult, line), "could not close during cache lookup");
+    discard wloopProcessEvents(getWorkerLoop(0), 0);
+    require(! lineIsAlive(line) && atomicLoadU32Relaxed(&line->allocation_refs) == 1 && ! probeTerminalCount(&probe),
+            "a stale DNS answer ran after close or kept the line alive");
+    twfReleaseObservedLine(line);
+    line = twfObservedLine(owner);
+    tunnelNextUpstreamInit(owner, line);
+    require(tunnelRunRoot(owner, line, declineCachedResult, line), "could not enter second lookup");
+    require(! lineIsAlive(line) && atomicLoadU32Relaxed(&line->allocation_refs) == 1 && ! probeTerminalCount(&probe),
+            "refused DNS continuation lost the answer without failing or retained a line");
+    twfReleaseObservedLine(line);
+    twfChainDestroy(owner->chain);
+    tunnelDestroy(peer);
+    tunnelDestroy(owner);
+    requirePoolBaseline(env, "deferred DNS retained a scheduling record");
+}
+
 static void testParticipantRetirement(line_task_test_env_t *env, bool buffered)
 {
     line_task_probe_t probe, active;
@@ -1035,9 +1120,9 @@ static void testDeferredParticipant(line_task_test_env_t *env, bool aborting)
             "Finish failed to isolate the deferred slot");
     if (aborting)
         tunnelFailLine(peer, line);
-    // On Abort only the observer and scheduler remain. Otherwise the
-    // creator, closing item and explicit drain registration also hold it.
-    probe.expected_cancel_refcount = aborting ? 2 : 5;
+    // On Abort only the observer and scheduler remain. A deferred slot
+    // still has the creator and closing item. Its drain uses the slot's lifetime.
+    probe.expected_cancel_refcount = aborting ? 2 : 4;
     pumpOwnerUntilTerminal(&probe, "unrelated task did not settle on deferred Finish");
     requireCancelDisposition(&probe,
                              aborting ? kLineTaskCancelLineDead : kLineTaskCancelTunnelRetired,
@@ -1190,10 +1275,18 @@ static void testQuiescenceSettlement(void)
     tunnel_t *relay        = probeTunnelCreate(&armed_probe);
     line_t   *closing_line = createBackloggedLine(armed_tunnel, relay, buffered_tunnel, finishLater);
     tunnelMakeTransparent(relay, closing_line);
+    // The creator is still active with a queued Finish. Quiescence cancels
+    // the copied answer before a worker message can attempt delivery.
+    const uint32_t refs = atomicLoadU32Relaxed(&closing_line->allocation_refs);
+    require(tunnelRunRoot(armed_tunnel, closing_line, queueCachedResult, closing_line) &&
+                atomicLoadU32Relaxed(&closing_line->allocation_refs) == refs + 1,
+            "queued DNS answer did not take its own reference");
     worker_t *worker = getWorker(0);
     require(workerInstallApplicationQuiesceRequest(worker, testShutdownContext()) != kWorkerQuiesceRequestUnavailable,
             "failed to request line-task quiescence");
     workerPerformQuiesce(worker, testShutdownContext());
+    require(! atomicLoadRelaxed(&armed_probe.tasks) && atomicLoadU32Relaxed(&closing_line->allocation_refs) == refs,
+            "quiescence delivered a queued DNS answer or leaked its reference");
     require(! wloopDeferPending(&worker->dispatch.wake) && lineIsAlive(closing_line) &&
                 tunnelIsTransparentForLine(relay, closing_line) && lineRunnableEventCount(closing_line) == 1,
             "quiescence retained a wakeup or lost the pending line");
@@ -1367,6 +1460,7 @@ int main(void)
 
     testSuccessfulSubmissions(&env);
     testDatagramTask(&env);
+    testCachedResult(&env);
     testSynchronousRefusals(&env);
     testLineDeathNullAndBufferedSettlement(&env);
     testParticipantRetirement(&env, false);

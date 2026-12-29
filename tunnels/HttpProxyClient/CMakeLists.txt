@@ -1,5 +1,5 @@
 add_library(HttpProxyClient STATIC
-    instance/chain.c instance/create.c instance/node.c instance/api.c instance/destroy.c instance/stop.c
+    instance/chain.c instance/create.c instance/node.c instance/api.c instance/destroy.c
     common/settings.c common/request.c common/lifecycle.c
     upstream/init.c upstream/payload.c upstream/fin.c
     downstream/payload.c downstream/fin.c)

@@ -1901,9 +1901,13 @@ static void resolveConnectorLoopback(void)
     addr->sin_addr.s_addr      = htonl(INADDR_LOOPBACK);
     wloop_t *loop              = getWorkerLoop(lineGetWID(connector_dns_line));
     wloopEnterOperation();
-    if (tunnelDispatchAdmitCallback(connector_dns_line, connector_dns_tunnel))
-        connector_dns_callback(
-            connector_dns_tunnel, connector_dns_line, connector_dns_userdata, ARES_SUCCESS, NULL, &answer, 1);
+    lineDeliverDnsResult(connector_dns_line,
+                         connector_dns_tunnel,
+                         connector_dns_callback,
+                         connector_dns_userdata,
+                         ARES_SUCCESS,
+                         &answer,
+                         1);
     lineUnref(connector_dns_line);
     connector_dns_callback = NULL;
     connector_dns_line     = NULL;
@@ -2427,6 +2431,7 @@ void __wrap_socketacceptresultDestroy(socket_accept_result_t *result)
         tcplistener_lstate_t *ls = weventGetUserdata(result->io);
         twfRequire(ls != NULL, "direct accept refused before line allocation");
         expected_line = ls->line;
+        twfRequire(! tunnelDispatchCanStartRoot(expected_line), "listener setup ran outside a dispatcher frame");
         twfRequire(lineCanStartWork(expected_line, result->tunnel) &&
                        ! lineTunnelIsAttached(expected_line, result->tunnel->next),
                    "accepted line did not start with only the listener attached");
@@ -2897,7 +2902,8 @@ static void runDirectionalPair(direct_close_t mode)
         else
         {
             if (mode == kDirectFailDns)
-                connector_dns_callback(resolver, line, connector_dns_userdata, ARES_ENOTFOUND, NULL, NULL, 0);
+                lineDeliverDnsResult(
+                    line, resolver, connector_dns_callback, connector_dns_userdata, ARES_ENOTFOUND, NULL, 0);
             else
             {
                 wloopBeginQuiesce(env.loop);

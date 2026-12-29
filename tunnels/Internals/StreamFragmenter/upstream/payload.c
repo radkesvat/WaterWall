@@ -75,7 +75,7 @@ static bool feedCandidate(streamfragmenter_lstate_t *ls, const streamfragmenter_
             if (! wire)
                 return false;
             streamfragmenterTlsPlan(wire, ls->length, ls->cuts, ts, ls->boundaries);
-            streamfragmenterCancelAssemblyTimer(ls);
+            tunnelWakeCancel(&ls->wake);
             ls->protocol  = kStreamFragmenterOpaque;
             ls->rewriting = true;
             return true;

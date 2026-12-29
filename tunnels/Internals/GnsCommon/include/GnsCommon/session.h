@@ -38,6 +38,7 @@ typedef struct gns_session_config_s
     bool               client;         /* true connects; false waits for the one connection of its carrier */
     wid_t              wid;            /* the worker that owns the session */
     buffer_pool_t     *pool;           /* that worker's pool; outlives the session */
+    struct session_output_s *output;         /* Endpoint owning independent wakes, or NULL for a standalone driver. */
     wloop_t           *loop;           /* that worker's loop */
     quiescence_gate_t *port_admission; /* shared external callback admission; outlives the session's port */
 } gns_session_config_t;

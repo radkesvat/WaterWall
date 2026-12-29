@@ -7,6 +7,7 @@
 #include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/payload_gate.h"
+#include "fixtures/worker_shutdown.h"
 #include "instance/worker_messages.h"
 #include "net/tunnel_flow_advanced.h"
 #include "tunnel_progress.h"
@@ -373,18 +374,14 @@ static void openWithLimit(const char *key, unsigned value)
     cJSON_Delete(json);
 }
 
-static void closeLine(void)
+static void destroyFixture(void)
 {
-    releaseLine(line);
-    for (unsigned i = 0; i < 8; ++i)
-        pump();
     apiserver_tstate_t *ts = tunnelGetState(api);
     size_t              bytes, jobs;
     nodeApiDomainGetUsage(ts->domain, &bytes, &jobs);
     require(bytes == 0 && jobs == 0 && atomicLoad(&ts->session_count) == 0, "API reservation/session leak");
     nodeApiDomainGetUsage(ts->unauthenticated_domain, &bytes, &jobs);
     require(bytes == 0 && jobs == 0, "API unauthenticated reservation leak");
-    require(twfComponentTimers(getWorkerLoop(0)) == timer_baseline, "API timer leak");
     twfChainDestroy(chain);
     api->onDestroy(api, wwLifecycleStartupRollback());
     nodeApiUnregister(&target);
@@ -395,6 +392,15 @@ static void closeLine(void)
     require(held.callback == NULL && ! hold_message && ! hold_reply, "held detached completion leaked");
     close_est = close_output = pause_output = refuse_timer = refuse_message = refuse_reply = false;
     nested_fragments                                                                       = 0;
+}
+
+static void closeLine(void)
+{
+    releaseLine(line);
+    for (unsigned i = 0; i < 8; ++i)
+        pump();
+    require(twfComponentTimers(getWorkerLoop(0)) == timer_baseline, "API timer leak");
+    destroyFixture();
 }
 
 static void sendBytes(const void *bytes, size_t size)
@@ -1103,7 +1109,7 @@ static void pauseFromFirstQueuedReply(void)
     require(writes == 1 && tunnelConsumerPaused(api, line, false) && state()->request_count == 8,
             "a queued write overtook feedback from the first resumed reply");
     pump();
-    require(writes == 1 && ! wloopDeferPending(&state()->continuation), "paused replies continued polling or writing");
+    require(writes == 1 && ! tunnelWakePending(&state()->continuation), "paused replies continued polling or writing");
     pause_output = false;
     tunnelReleaseInput(source, line, false);
     expectQueuedResponsesDrained(9, false);
@@ -1122,7 +1128,7 @@ static void parkedReplyBeforeOperation(void)
     sendRequest(request);
     pump();
     require(! calls && ! writes && ! state()->job && lineQueuedPayloadCount(line, false) == 1 &&
-                tunnelNotifyPending(api, line, false, kNotifyDelivery) && ! wloopDeferPending(&state()->continuation),
+                tunnelNotifyPending(api, line, false, kNotifyDelivery) && ! tunnelWakePending(&state()->continuation),
             "a later operation overtook a submitted reply or polled for its delivery");
     twfReleasePayload(&gate);
     settle(1);
@@ -1141,13 +1147,13 @@ static void blockedReply(void)
         pump();
         require(writes == 0 && ! lineQueuedPayloadCount(line, false) && state()->request_count == 9 &&
                     producerPaused() && tunnelRetryPending(api, line, false) &&
-                    ! wloopDeferPending(&state()->continuation),
+                    ! tunnelWakePending(&state()->continuation),
                 "blocked handoff polled or let the next operation overtake the first reply");
         if (pause)
         {
             tunnelHoldPressure(source, line, false); // Keep the hold while admitting input.
             pump();
-            require(! writes && tunnelRetryPending(api, line, false) && ! wloopDeferPending(&state()->continuation),
+            require(! writes && tunnelRetryPending(api, line, false) && ! tunnelWakePending(&state()->continuation),
                     "active pressure canceled or duplicated the pending writer");
         }
         tunnelReleaseDownstreamInput(source, line);
@@ -1168,8 +1174,8 @@ static void queuedErrorsContinueAfterResume(void)
                     producerPaused(),
                 "paused immediate-error queue fixture did not reach input pressure");
         tunnelReleaseInput(source, line, false);
-        require(writes == kApiTurnFrames && wloopDeferPending(&state()->continuation) && state()->timer &&
-                    state()->timer->next_timeout > now_us + 1000,
+        require(writes == kApiTurnFrames && tunnelWakePending(&state()->continuation) &&
+                    tunnelWakePending(&state()->deadline) && state()->deadline.timer->next_timeout > now_us + 1000,
                 "ready replies did not yield with their real request deadline intact");
         if (extra_resume)
         {
@@ -1179,7 +1185,7 @@ static void queuedErrorsContinueAfterResume(void)
             wevent_t event = {.cb = resumeQueuedErrors, .userdata = &ran};
             require(wloopPostEvent(getWorkerLoop(0), &event), "could not post a redundant release");
             require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && ran && writes == 2 * kApiTurnFrames &&
-                        state()->request_count == 9 - 2 * kApiTurnFrames && wloopDeferPending(&state()->continuation),
+                        state()->request_count == 9 - 2 * kApiTurnFrames && tunnelWakePending(&state()->continuation),
                     "redundant release and continuation spent two output quanta in the same turn");
         }
         expectQueuedResponsesDrained(9, false);
@@ -1187,51 +1193,40 @@ static void queuedErrorsContinueAfterResume(void)
     }
 }
 
+static uint8_t *requestBatch(const char *text, unsigned count, size_t *frame_size)
+{
+    size_t   size;
+    uint8_t *one   = frame(text, &size);
+    uint8_t *batch = memoryAllocate(count * size);
+    for (unsigned i = 0; i < count; ++i)
+        memcpy(batch + i * size, one, size);
+    memoryFree(one);
+    *frame_size = size;
+    return batch;
+}
+
 static void rawBacklogContinuation(void)
 {
     const unsigned count = 2 * kApiTurnFrames + 1;
     char          *text  = changedRequest("operation", "unlisted");
     size_t         size;
-    uint8_t       *one   = frame(text, &size);
-    uint8_t       *batch = memoryAllocate(count * size);
-    for (unsigned i = 0; i < count; ++i)
-        memcpy(batch + i * size, one, size);
-    memoryFree(one);
+    uint8_t       *batch = requestBatch(text, count, &size);
     memoryFree(text);
 
-    for (unsigned mode = 0; mode < 3; ++mode)
-    {
-        openLine();
-        sendBytes(batch, count * size);
-        require(writes == 1 && state()->input_fragments && state()->request_count == kApiTurnFrames - 1 &&
-                    state()->timer && state()->timer->next_timeout > now_us + 1000 &&
-                    wloopDeferPending(&state()->continuation),
-                "raw input suffix lost its wake or pending request deadline");
-        if (mode == 0)
-        {
-            require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && writes == 1 + kApiTurnFrames &&
-                        wloopDeferPending(&state()->continuation),
-                    "raw input suffix exceeded or missed its next-turn budget");
-            require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && writes == count &&
-                        ! wloopDeferPending(&state()->continuation) && state()->timer && ! state()->input_fragments,
-                    "fixed-clock parser did not restore its idle deadline after the final frame");
-        }
-        else
-        {
-            if (mode == 1)
-                sourceClose();
-            else
-            {
-                api->onWorkerQuiesce(api, 0, wwLifecycleStartupRollback());
-                require(lineIsAlive(line) && state()->quiesced && state()->input_fragments,
-                        "quiescence released borrowed session input before its owner closed");
-            }
-            require(list_empty(&getWorkerLoop(0)->deferred) && wloopProcessEvents(getWorkerLoop(0), 0) >= 0 &&
-                        writes == 1,
-                    "a cancelled parser continuation delivered output");
-        }
-        closeLine();
-    }
+    openLine();
+    sendBytes(batch, count * size);
+    require(writes == 1 && state()->input_fragments && state()->request_count == kApiTurnFrames - 1 &&
+                tunnelWakePending(&state()->deadline) && state()->deadline.timer->next_timeout > now_us + 1000 &&
+                tunnelWakePending(&state()->continuation),
+            "raw input suffix lost its wake or pending request deadline");
+    require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && writes == 1 + kApiTurnFrames &&
+                tunnelWakePending(&state()->continuation),
+            "raw input suffix exceeded or missed its next-turn budget");
+    require(wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && writes == count &&
+                ! tunnelWakePending(&state()->continuation) && tunnelWakePending(&state()->deadline) &&
+                ! state()->input_fragments,
+            "fixed-clock parser did not restore its idle deadline after the final frame");
+    closeLine();
     // Disconnect before the next parser turn. No later operation may
     // execute, but Finish must identify a truncated final request.
     for (unsigned truncate = 0; truncate < 2; ++truncate)
@@ -1245,6 +1240,8 @@ static void rawBacklogContinuation(void)
         require(! lineIsAlive(line) && line->aborting == (truncate != 0) && ! calls && writes == 1 &&
                     ! lineInputCost(line, true).charge,
                 "EOF missed a truncated request or executed a late operation");
+        require(list_empty(&getWorkerLoop(0)->deferred) && wloopProcessEvents(getWorkerLoop(0), 0) >= 0 && writes == 1,
+                "a cancelled parser continuation delivered output");
         closeLine();
     }
     memoryFree(batch);
@@ -1335,38 +1332,39 @@ static void timerReuse(void)
     size_t   size;
     uint8_t *bytes = frame(request, &size);
     openLine();
-    wtimer_t      *timer    = state()->timer;
+    wtimer_t      *timer    = state()->deadline.timer;
     const uint64_t idle_due = timer->next_timeout;
     now_us += 500000;
     sendBytes(bytes, 1);
     uint64_t frame_deadline = state()->frame_deadline;
-    require(state()->timer == timer && timer_adds == 1 && timer_resets == 1 && timer->next_timeout < idle_due &&
-                timer->next_timeout <= frame_deadline * 1000 && timer->next_timeout + 100000 >= frame_deadline * 1000,
+    require(state()->deadline.timer == timer && timer_adds == 1 && timer_resets == 1 &&
+                timer->next_timeout < idle_due && timer->next_timeout <= frame_deadline * 1000 &&
+                timer->next_timeout + 100000 >= frame_deadline * 1000,
             "first fragment did not reuse the timer with a fresh cached time and earlier deadline");
     for (size_t i = 1; i < 4; ++i)
     {
         now_us += 500000;
         sendBytes(bytes + i, 1);
-        require(state()->timer == timer && state()->frame_deadline == frame_deadline && timer_adds == 1,
+        require(state()->deadline.timer == timer && state()->frame_deadline == frame_deadline && timer_adds == 1,
                 "header fragments recreated a timer or slid the arrival deadline");
     }
     unsigned resets = timer_resets;
     wtimerTestMakePendingOneShot(timer);
     require(timer->pending && timer->destroy, "due-pending timer fixture");
-    require(apiserverArmTimer(state()) && state()->timer == timer && timer->pending && timer->pending_reset &&
+    require(apiserverArmTimer(state()) && state()->deadline.timer == timer && timer->pending && timer->pending_reset &&
                 ! timer->destroy && timer_resets == resets + 1 && timer_adds == 1,
             "ordinary reset failed to revive a published due-pending timer");
     pump();
-    require(lineIsAlive(line) && state()->timer == timer && ! timer->pending && ! timer->pending_reset &&
+    require(lineIsAlive(line) && state()->deadline.timer == timer && ! timer->pending && ! timer->pending_reset &&
                 ! timer->destroy && timer_adds == 1,
             "obsolete pending timer dispatched after reset");
     closeLine();
 
     openLine();
-    timer = state()->timer;
+    timer = state()->deadline.timer;
     require(__real_wtimerReset(timer, 1), "early wake fixture");
     pump();
-    require(lineIsAlive(line) && state()->timer != NULL && timer_adds == 2,
+    require(lineIsAlive(line) && tunnelWakePending(&state()->deadline) && timer_adds == 2,
             "timer callback did not clear publication before adding its replacement");
     closeLine();
 
@@ -1374,7 +1372,7 @@ static void timerReuse(void)
     {
         openLine();
         if (pending)
-            wtimerTestMakePendingOneShot(state()->timer);
+            wtimerTestMakePendingOneShot(state()->deadline.timer);
         refuse_timer = true;
         sendBytes(bytes, 1);
         require(! lineIsAlive(line) && timer_adds == 1 && timer_resets == 1,
@@ -1710,16 +1708,33 @@ static void partialOutputExpiry(void)
 static void shutdownCase(void)
 {
     openLine();
-    sendRequest(request);
+    size_t         size;
+    const unsigned count = kApiTurnFrames + 1;
+    uint8_t       *batch = requestBatch(request, count, &size);
+    sendBytes(batch, count * size);
+    memoryFree(batch);
+    require(state()->job && state()->input_fragments && tunnelWakePending(&state()->continuation) &&
+                tunnelWakePending(&state()->deadline),
+            "expected a pending job, parser continuation and deadline");
+
     const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
     nodeApiCloseAdmission();
     api->onQuiesceRequest(api, context);
+    require(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
+            "quiesce");
+    twfBeginWorkerQuiesce(getWorker(0));
+    require(! tunnelWakePending(&state()->continuation) && ! tunnelWakePending(&state()->deadline) &&
+                list_empty(&getWorkerLoop(0)->deferred) && twfComponentTimers(getWorkerLoop(0)) == timer_baseline,
+            "dispatcher retained session wakes before worker quiesce");
     api->onWorkerQuiesce(api, 0, context);
-    require(state()->timer == NULL && state()->job == NULL && lineIsAlive(line), "borrowed quiescence contract");
-    for (unsigned i = 0; i < 6; ++i)
-        pump();
+    require(! state()->job && lineIsAlive(line) && state()->input_fragments,
+            "quiescence kept the job or released borrowed input before owner cleanup");
+    workerPerformQuiesce(getWorker(0), context);
+    require(workerRequestDrain(getWorker(0)), "drain request");
+    workerPerformDrain(getWorker(0), context);
+    releaseLine(line);
     require(calls == 0 && captured_size == 0, "quiesced API work delivered");
-    closeLine();
+    destroyFixture();
 }
 
 static void secretRelease(void)
@@ -1800,14 +1815,8 @@ int main(void)
     TEST_RUN_CASE(unauthenticatedBudget);
     TEST_RUN_CASE(lateCompletionAndReuse);
     TEST_RUN_CASE(partialOutputExpiry);
-    TEST_RUN_CASE(shutdownCase);
     TEST_RUN_CASE(secretRelease);
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    require(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
-            "quiesce");
-    workerPerformQuiesce(getWorker(0), context);
-    require(workerRequestDrain(getWorker(0)), "drain request");
-    workerPerformDrain(getWorker(0), context);
+    TEST_RUN_CASE(shutdownCase);
     require(workerRequestTeardown(getWorker(0)), "teardown request");
     workerPerformTeardown(getWorker(0));
     destroyGlobalState();

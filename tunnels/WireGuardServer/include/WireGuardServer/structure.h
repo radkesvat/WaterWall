@@ -53,7 +53,10 @@ typedef struct wireguardserver_delivery_s
  * The owner is the ingress worker or worker 0 for the packet edge. */
 typedef struct wireguardserver_queue_s
 {
-    wloop_deferred_t       wake;
+    union {
+        tunnel_wake_t    ingress_wake;
+        wloop_deferred_t packet_wake;
+    };
     server_t              *state;
     ingress_t             *ingress;
     wireguardserver_fifo_t pending;

@@ -54,8 +54,8 @@ typedef struct apiserver_lstate_s
     struct apiserver_lstate_s **previous;
     tunnel_t                   *tunnel;
     line_t                     *line;
-    wtimer_t                   *timer;
-    wloop_deferred_t            continuation;
+    tunnel_wake_t               deadline;
+    tunnel_wake_t               continuation;
     buffer_budget_t             budget;
     uint64_t                    session_token;
     uint64_t                    request_token;
@@ -80,7 +80,6 @@ typedef struct apiserver_lstate_s
     size_t                      output_offset;
     bool                        input_limited : 1; // Hysteresis covers both closed and predictive pressure.
     bool                        close_after_output : 1;
-    bool                        quiesced : 1;
     bool                        authenticated : 1;
 } apiserver_lstate_t;
 
@@ -107,7 +106,6 @@ const char *apiserverAuthorize(apiserver_tstate_t *ts, api_request_t *request, t
  * registry entry; the Init callback must notify the source owner of rejection. */
 bool     apiserverLinestateInitialize(tunnel_t *t, line_t *line);
 void     apiserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
-void     apiserverCancelWakeups(apiserver_lstate_t *ls);
 bool     apiserverReserve(apiserver_lstate_t *ls, size_t charge);
 void     apiserverRelease(apiserver_lstate_t *ls, size_t charge);
 void     apiserverMarkAuthenticated(apiserver_lstate_t *ls);

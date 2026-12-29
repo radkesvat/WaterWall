@@ -5,18 +5,17 @@
 #include "tunnel_dispatch.h"
 #include "tunnel_progress.h"
 
-static void keepaliveclientPingExpired(local_idle_item_t *item);
-static void keepaliveclientPongDeadlineExpired(local_idle_item_t *item);
+static void keepaliveclientProbeExpired(local_idle_item_t *item);
 
 static local_idle_item_t *keepaliveclientCreateIdleItem(tunnel_t *t, line_t *l, local_idle_item_t **slot,
-                                                        LocalIdleExpireCallBack callback, uint64_t age_ms)
+                                                        uint64_t age_ms)
 {
     assert(lineIsOnCurrentWorker(l));
     assert(*slot == NULL);
     keepaliveclient_tstate_t *ts    = tunnelGetState(t);
     local_idle_table_t       *table = ts->worker_states[lineGetWID(l)].idle_table;
-    local_idle_item_t        *item =
-        localidletableCreateItem(table, (hash_t) (uintptr_t) slot, lineGetState(l, t), callback, age_ms);
+    local_idle_item_t        *item  = localidletableCreateItem(
+        table, (hash_t) (uintptr_t) slot, lineGetState(l, t), keepaliveclientProbeExpired, age_ms);
     if (UNLIKELY(item == NULL))
     {
         LOGF("KeepAliveClient: duplicate idle item for a line");
@@ -147,47 +146,47 @@ static bool keepaliveclientSendPingFrame(tunnel_t *t, line_t *l)
         /* Publish the deadline before handing off the ping. */
         ls->awaiting_pong      = true;
         ls->pong_deadline_ms   = now + ts->tolerance_ms;
-        ls->pong_deadline_item = keepaliveclientCreateIdleItem(
-            t, l, &ls->pong_deadline_item, keepaliveclientPongDeadlineExpired, ts->tolerance_ms);
+        ls->pong_deadline_item = keepaliveclientCreateIdleItem(t, l, &ls->pong_deadline_item, ts->tolerance_ms);
     }
     keepaliveSendControl(t, l, kKeepAliveFrameKindPing, true);
-    return lineCanStartWork(l, t);
+    return ! l->aborting;
 }
 
-static void keepaliveclientPingExpired(local_idle_item_t *item)
+static void keepaliveclientPingExpired(void *userdata)
 {
+    local_idle_item_t        *item = userdata;
     keepaliveclient_lstate_t *ls = item->userdata;
-    line_t                   *l  = ls->line;
-    tunnel_t                 *t  = ls->tunnel;
-    assert(lineIsOnCurrentWorker(l));
-    assert(ls->ping_item == item);
-    /* A local timeout retires this slot. A peer Finish waits for the
-     * whole idle sweep and removes the recurring item during cleanup. */
-    if (! tunnelDispatchAdmitCallback(l, t) || keepaliveclientStopIfClosing(ls) || ! keepaliveclientSendPingFrame(t, l))
-    {
-        // Abort runs after the sweep. The table owns this expiring item.
-        ls->ping_item = NULL;
+    if (keepaliveclientStopIfClosing(ls) || ! keepaliveclientSendPingFrame(ls->tunnel, ls->line))
         return;
-    }
-    const uint64_t now = wloopNowMonotonicMS(getWorkerLoop(lineGetWID(l)));
+    const uint64_t now = wloopNowMonotonicMS(getCurrentWorkerLoop());
     const uint64_t age = ls->next_ping_at_ms > now ? ls->next_ping_at_ms - now : kKeepAlivePingRetryMs;
     /* Retry without moving the due time or an outstanding reply deadline. */
     localidletableKeepIdleItemForAtleast(item->table, item, age);
+    ls->ping_item = item;
 }
 
-static void keepaliveclientPongDeadlineExpired(local_idle_item_t *item)
+static void keepaliveclientPongDeadlineExpired(void *userdata)
 {
+    local_idle_item_t        *item = userdata;
     keepaliveclient_lstate_t *ls = item->userdata;
-    tunnel_t                 *t  = ls->tunnel;
-    line_t                   *l  = ls->line;
-    assert(lineIsOnCurrentWorker(l));
-    assert(ls->awaiting_pong && ls->pong_deadline_item == item);
-    keepaliveclientRemoveIdleItem(&ls->pong_deadline_item);
-    if (! tunnelDispatchAdmitCallback(l, t) || keepaliveclientStopIfClosing(ls))
+    assert(ls->awaiting_pong);
+    if (keepaliveclientStopIfClosing(ls))
         return;
-    keepaliveclient_tstate_t *ts = tunnelGetState(t);
+    keepaliveclient_tstate_t *ts = tunnelGetState(ls->tunnel);
     LOGW("KeepAliveClient: pong timed out (tolerance=%u ms), closing connection", ts->tolerance_ms);
-    tunnelFailLine(t, l);
+    tunnelFailLine(ls->tunnel, ls->line);
+}
+
+static void keepaliveclientProbeExpired(local_idle_item_t *item)
+{
+    keepaliveclient_lstate_t *ls   = item->userdata;
+    const bool                ping = item == ls->ping_item;
+    local_idle_item_t       **slot = ping ? &ls->ping_item : &ls->pong_deadline_item;
+    assert(*slot == item);
+    // Expiry owns the item even if admission is denied. Only a renewed ping is published again.
+    *slot = NULL;
+    discard tunnelRunRoot(
+        ls->tunnel, ls->line, ping ? keepaliveclientPingExpired : keepaliveclientPongDeadlineExpired, item);
 }
 
 void keepaliveclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
@@ -212,8 +211,7 @@ void keepaliveclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
         ls->established     = true;
         ls->next_ping_at_ms = wloopNowMonotonicMS(loop) + ts->ping_interval_ms;
         if (! state->quiesced && state->idle_table != NULL)
-            ls->ping_item =
-                keepaliveclientCreateIdleItem(t, l, &ls->ping_item, keepaliveclientPingExpired, ts->ping_interval_ms);
+            ls->ping_item = keepaliveclientCreateIdleItem(t, l, &ls->ping_item, ts->ping_interval_ms);
     }
     tunnelPrevDownstreamEst(t, l);
 }

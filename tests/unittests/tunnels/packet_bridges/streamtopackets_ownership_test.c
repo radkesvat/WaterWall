@@ -717,7 +717,7 @@ static void caseDelayedReturnPressureAndClose(void)
     pumpAllWorkers();
     twfRequire(tunnelNotifyPending(g_fixture.s2p, carrier, false, kNotifyGateOpen) &&
                    bufferqueueGetEntryCount(&ls->writer.pending) && ls->read_input.ready &&
-                   ! wloopDeferPending(&ls->writer.wake) && ! wloopDeferPending(&ls->read_input.wake),
+                   ! tunnelWakePending(&ls->writer.wake) && ! wloopDeferPending(&ls->read_input.wake),
                "blocked carrier did not hold both the selected returns and Pong");
     closeStreamLine(carrier);
     pumpAllWorkers();
@@ -873,7 +873,7 @@ static void casePauseDuringSelectedDrain(bool blocked)
     const streamtopackets_lstate_t *ls = lineGetState(carrier, g_fixture.s2p);
     if (blocked)
     {
-        twfRequire(bufferqueueGetEntryCount(&ls->writer.pending) == 3 && ! wloopDeferPending(&ls->writer.wake),
+        twfRequire(bufferqueueGetEntryCount(&ls->writer.pending) == 3 && ! tunnelWakePending(&ls->writer.wake),
                    "a blocked carrier lost selected writes or caused polling");
         tunnelReleaseDownstreamInput(g_fixture.prev, carrier);
         pumpAllWorkers();

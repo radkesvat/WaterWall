@@ -16,11 +16,6 @@ typedef enum
 typedef struct hpc_lstate_s hpc_lstate_t;
 typedef struct
 {
-    hpc_lstate_t *timers;
-    bool          quiescing;
-} hpc_worker_t;
-typedef struct
-{
     char                *target, *path, *headers;
     char                 method[8], authorization[685];
     uint64_t             content_length;
@@ -28,8 +23,6 @@ typedef struct
     uint16_t             port;
     hpc_upload_t         upload;
     bool                 connect, dynamic_address, dynamic_port, verbose;
-    wid_t                worker_count;
-    hpc_worker_t        *workers;
     dns_policy_t         dns_policy;
     bool                 resolve_domains;
     enum domain_strategy domain_strategy;
@@ -41,8 +34,7 @@ struct hpc_lstate_s
 {
     tunnel_t                   *t;
     line_t                     *line;
-    hpc_lstate_t               *timer_prev, *timer_next;
-    wtimer_t                   *timer;
+    tunnel_wake_t               timer;
     sbuf_t                     *request;
     char                       *saved_header;
     size_t                      header_scanned;

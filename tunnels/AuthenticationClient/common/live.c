@@ -18,8 +18,7 @@ void authenticationclientTrackTableLocked(authenticationclient_tstate_t *ts)
 
 static void liveDiscardWindow(authenticationclient_live_t *live)
 {
-    if (wloopDeferPending(&live->continuation))
-        discard wloopDeferCancel(getWorkerLoop(0), &live->continuation);
+    tunnelWakeCancel(&live->continuation);
     memoryFree(live->rows);
     live->rows  = NULL;
     live->count = live->position = 0;
@@ -30,7 +29,7 @@ static void liveDiscardWindow(authenticationclient_live_t *live)
 void authenticationclientLiveClose(authenticationclient_tstate_t *ts)
 {
     authenticationclient_live_t *live = &ts->live;
-    wtimerDeleteAndClear(&live->timer);
+    tunnelWakeCancel(&live->timer);
     liveDiscardWindow(live);
     *live = (authenticationclient_live_t) {0};
 }
@@ -111,8 +110,7 @@ static void liveWritePart(void *context)
     tunnel_t                      *t    = context;
     authenticationclient_tstate_t *ts   = tunnelGetState(t);
     authenticationclient_live_t   *live = &ts->live;
-    if (! live->pending || ! authenticationclientAdmitControlWork(t) || ! liveMayWrite(ts) ||
-        ! authenticationclientCanProduce(t))
+    if (! live->pending || ! liveMayWrite(ts) || ! authenticationclientCanProduce(t))
         return;
     if (authenticationclientLocalTimeMS() >= live->next_ms)
     {
@@ -127,8 +125,7 @@ static void liveWritePart(void *context)
         liveDiscardWindow(live);
         return;
     }
-    /* Publish progress first. An adjacent server may reply, pause, or retire
-     * this session before the request returns. The copied JSON is ours. */
+    // Advance the window once before handoff. The next part has its own protected turn.
     if (stop == live->count)
         liveDiscardWindow(live);
     else
@@ -145,9 +142,9 @@ void authenticationclientLiveResume(tunnel_t *t)
 {
     authenticationclient_tstate_t *ts   = tunnelGetState(t);
     authenticationclient_live_t   *live = &ts->live;
-    if (! live->pending || wloopDeferPending(&live->continuation) || ! liveMayWrite(ts))
+    if (! live->pending || tunnelWakePending(&live->continuation) || ! liveMayWrite(ts))
         return;
-    if (! wloopDefer(getWorkerLoop(0), &live->continuation, liveWritePart, t))
+    if (! tunnelDefer(t, ts->control_line, &live->continuation, kTunnelWakeOrdinary, liveWritePart, t))
         liveDiscardWindow(live);
 }
 
@@ -181,18 +178,11 @@ void authenticationclientLiveRejected(tunnel_t *t, bool disabled)
         authenticationclientUpdateRequestTimer(t);
 }
 
-static void liveTick(wtimer_t *timer)
+static void liveTick(void *context)
 {
-    tunnel_t *t = weventGetUserdata(timer);
-    if (t == NULL)
-        return;
+    tunnel_t                      *t    = context;
     authenticationclient_tstate_t *ts   = tunnelGetState(t);
     authenticationclient_live_t   *live = &ts->live;
-    if (! authenticationclientAdmitControlWork(t))
-    {
-        live->timer = NULL;
-        return;
-    }
     liveDiscardWindow(live);
     rwlockWriteLock(&ts->users_lock);
     const uint64_t now      = authenticationclientLocalTimeMS();
@@ -217,7 +207,6 @@ static void liveTick(wtimer_t *timer)
     rwlockWriteUnlock(&ts->users_lock);
     if (UINT64_MAX - live->end_ms < advance || UINT64_MAX - live->next_ms < advance || live->sequence == UINT64_MAX)
     {
-        live->timer = NULL;
         authenticationclientLiveClose(ts);
         return;
     }
@@ -225,11 +214,11 @@ static void liveTick(wtimer_t *timer)
     live->next_ms += advance;
     const uint64_t reset_at = authenticationclientLocalTimeMS();
     const uint32_t delay    = reset_at < live->next_ms ? (uint32_t) (live->next_ms - reset_at) : 1U;
-    if (! wtimerReset(timer, delay))
+    if (! tunnelTimerArmDeadline(t, ts->control_line, &live->timer, delay, kTunnelWakeOrdinary, liveTick, t))
     {
-        live->timer = NULL;
         authenticationclientLiveClose(ts);
-        authenticationclientRequiredWorkFailed(t, "live measurement timer reset");
+        if (authenticationclientAdmitControlWork(t))
+            authenticationclientRequiredWorkFailed(t, "live measurement timer reset");
         return;
     }
     if (live->pending)
@@ -275,12 +264,11 @@ bool authenticationclientLiveSession(tunnel_t *t, uint64_t server_ms, uint32_t i
     live->interval_ms                 = interval;
     live->next_ms                     = now + delay;
     live->end_ms                      = projected + delay - interval;
-    live->timer                       = wtimerAddDeadline(getWorkerLoop(0), liveTick, delay);
-    if (live->timer == NULL)
+    if (! tunnelTimerArmDeadline(t, ts->control_line, &live->timer, delay, kTunnelWakeOrdinary, liveTick, t))
     {
-        authenticationclientRequiredWorkFailed(t, "live measurement timer");
+        if (authenticationclientAdmitControlWork(t))
+            authenticationclientRequiredWorkFailed(t, "live measurement timer");
         return false;
     }
-    weventSetUserData(live->timer, t);
     return true;
 }

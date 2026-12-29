@@ -5,6 +5,7 @@
 #include "line.h"
 #include "loggers/log_rate_limiter.h"
 #include "tunnel_progress.h"
+#include "tunnel_wake.h"
 
 typedef enum traffic_shaper_mode_e
 {
@@ -64,9 +65,14 @@ typedef struct traffic_shaper_s
     buffer_queue_t                  queue; // Packets and datagrams only.
     buffer_budget_t                *budget;
     buffer_budget_cost_t            retained_cost;
-    wtimer_t                       *timer;
-    wloop_deferred_t                continuation;
-    tunnel_drain_t                  pacing; // One protected timer or owner-local turn.
+    union {
+        tunnel_wake_t pacing; // One timer or owner-local turn on a normal line.
+        struct
+        {
+            wtimer_t        *timer;
+            wloop_deferred_t continuation;
+        } packet;
+    };
     tunnel_t                       *owner;
     const traffic_shaper_ops_t     *ops;
     void                           *context;
@@ -108,7 +114,6 @@ WW_MUST_USE traffic_shaper_submit_t trafficshaperSubmitRecord(traffic_shaper_t *
 void trafficshaperWritable(traffic_shaper_t *shaper);
 /* The owner's onProtocolProgress hook supplies both normal directions. */
 void trafficshaperProgress(traffic_shaper_t *upload, traffic_shaper_t *download);
-void trafficshaperTimerCallback(wtimer_t *timer);
 void trafficshaperSetExternalPause(traffic_shaper_t *shaper, bool paused);
 /* Reuses or resets an existing timer; scheduling refusal is reported without
  * emitting callbacks. delay_ms==0 selects owner-local deferral. */

@@ -78,6 +78,7 @@ typedef struct kcp_config_s
 {
     kcp_options_t  options;
     buffer_pool_t *pool;               /* Owner worker, outlives the session. */
+    struct session_output_s *output; /* Endpoint owning independent wakes, or NULL for a standalone driver. */
     wloop_t       *loop;               /* NULL permits deterministic explicit Tick calls. */
     uint64_t (*now)(void *clock_user); /* NULL uses loop's monotonic clock. */
     void *clock_user;

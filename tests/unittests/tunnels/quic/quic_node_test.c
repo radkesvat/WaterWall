@@ -807,7 +807,7 @@ static void testLinkedAlarmExpiry(void)
     for (unsigned i = 0; i < 8; ++i)
         tunnelNextUpstreamPayload(f.prev, f.line, estBytes(f.line, "x", 1));
     quic_context_t *context = quicGetContext(f.node, f.line);
-    twfRequire(tunnelReceiverPayloadPending(f.node, f.line, true) && wtimerReset(context->timer, 1),
+    twfRequire(tunnelReceiverPayloadPending(f.node, f.line, true) && tunnelTimerReset(&context->alarm, 1),
                "expected a pending QUIC alarm with a blocked application");
     const uint32_t previous      = GSTATE.line_close_timeout_ms;
     GSTATE.line_close_timeout_ms = 25;
@@ -833,13 +833,13 @@ static void testDeadlineRearm(void)
     tunnelNextUpstreamInit(f.prev, f.line);
     quic_context_t *context  = quicGetContext(f.node, f.line);
     const uint64_t  deadline = ww_quic_engine_deadline(context->engine);
-    const uint64_t  first    = weventGetId(context->timer);
-    twfRequire(wtimerReset(context->timer, 1), "could not advance the QUIC wakeup");
+    const uint64_t  first    = weventGetId(context->alarm.timer);
+    twfRequire(tunnelTimerReset(&context->alarm, 1), "could not advance the QUIC wakeup");
     wwSleepMS(3);
     discard wloopProcessEvents(f.env.loop, 0);
-    twfRequire(lineIsAlive(f.line) && context->timer != NULL && weventGetId(context->timer) != first &&
-                   weventGetUserdata(context->timer) == context && twfComponentTimers(f.env.loop) == 1 &&
-                   ww_quic_engine_deadline(context->engine) == deadline,
+    twfRequire(lineIsAlive(f.line) && tunnelWakeIsTimer(&context->alarm) &&
+                   weventGetId(context->alarm.timer) != first && context->alarm.userdata == context &&
+                   twfComponentTimers(f.env.loop) == 1 && ww_quic_engine_deadline(context->engine) == deadline,
                "QUIC did not replace the expired one-shot at the original deadline");
     abortCarrier(&f);
     destroyQuic(&f);
@@ -2263,8 +2263,8 @@ static void testPausedCarrierResumeAbortReentry(void)
                            "stop request interrupted the admitted application Finish");
                 /* The close reconciliation staged FIN after the pump's work loop.
                  * Both its owner continuation and the independent drain deadline must survive the request. */
-                twfRequire(context != NULL && context->draining && context->fin_sent && context->timer != NULL &&
-                               wloopDeferPending(&context->pump_deferred),
+                twfRequire(context != NULL && context->draining && context->fin_sent &&
+                               tunnelWakeIsTimer(&context->alarm) && tunnelWakePending(&context->pump_deferred),
                            "stop request prevented admitted final-flush progress");
                 discard wloopProcessEvents(f.env.loop, 0);
                 twfRequire(wloopIsQuiescing(f.env.loop), "the next checkpoint did not observe the stop request");

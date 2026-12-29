@@ -29,7 +29,7 @@ void socks5clientWatchReplyPressure(socks5client_lstate_t *app);
 
 static inline bool socks5clientReplayPending(const socks5client_lstate_t *app)
 {
-    return wloopDeferPending(&app->wake) || tunnelNotifyPending(app->tunnel, app->line, true, kNotifyTurn) ||
+    return tunnelWakePending(&app->wake) || tunnelNotifyPending(app->tunnel, app->line, true, kNotifyTurn) ||
            (app->udp_line && tunnelNotifyPending(app->tunnel, app->udp_line, true, kNotifyCapacity | kNotifyWritable));
 }
 

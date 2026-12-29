@@ -19,8 +19,6 @@ void socks5clientLinestateDestroy(socks5client_lstate_t *ls)
 {
     if (ls->kind == kSocks5ClientLineKindUdpApplication)
     {
-        if (wloopDeferPending(&ls->wake))
-            discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->wake);
         bufferqueueDestroy(&ls->pending_up);
         bufferbudgetAssertEmpty(&ls->pending_budget);
     }

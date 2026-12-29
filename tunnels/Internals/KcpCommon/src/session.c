@@ -1,4 +1,5 @@
 #include "KcpCommon/session.h"
+#include "../../session_output.h"
 #include "buffer_budget.h"
 #include "loggers/network_logger.h"
 
@@ -1037,11 +1038,17 @@ void kcpSessionQuiesce(kcp_session_t *s)
     wtimerDeleteAndClear(&s->timer);
 }
 
+static void runSessionTimer(void *userdata)
+{
+    kcp_session_t *s = userdata;
+    kcpSessionTick(s, sessionNow(s));
+}
+
 static void timerCallback(wtimer_t *timer)
 {
     kcp_session_t *s = weventGetUserdata(timer);
-    assert(s != NULL && s->timer == timer);
-    kcpSessionTick(s, sessionNow(s));
+    assert(s && s->timer == timer);
+    sessionRunWake(s->config.output, runSessionTimer, s);
 }
 
 kcp_session_t *kcpSessionCreate(const kcp_config_t *config, const kcp_callbacks_t *callbacks, void *user, bool client,

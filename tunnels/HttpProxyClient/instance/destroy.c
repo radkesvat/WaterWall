@@ -16,11 +16,5 @@ void httpproxyclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *con
         memoryFree(ts->headers);
     }
     memoryZero(ts->authorization, sizeof(ts->authorization));
-    if (ts->workers)
-    {
-        for (wid_t i = 0; i < ts->worker_count; ++i)
-            assert(! ts->workers[i].timers);
-        memoryFree(ts->workers);
-    }
     tunnelDestroy(t);
 }

@@ -1,6 +1,5 @@
 #include "APIServer/structure.h"
 #include "loggers/network_logger.h"
-#include "tunnel_progress.h"
 
 bool apiserverReserve(apiserver_lstate_t *ls, size_t charge)
 {
@@ -57,16 +56,6 @@ void apiserverAbandonJob(apiserver_lstate_t *ls)
     }
 }
 
-void apiserverCancelWakeups(apiserver_lstate_t *ls)
-{
-    tunnelCancelNotify(ls->tunnel, ls->line, false, kNotifyDelivery);
-    tunnelCancelNotify(ls->tunnel, ls->line, true, kNotifyTurn);
-    tunnelCancelDownstreamRetry(ls->tunnel, ls->line);
-    if (wloopDeferPending(&ls->continuation))
-        discard wloopDeferCancel(getWorkerLoop(lineGetWID(ls->line)), &ls->continuation);
-    wtimerDeleteAndClear(&ls->timer);
-}
-
 void apiserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {
     discard             reason;
@@ -74,7 +63,6 @@ void apiserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
     if (! ls->previous)
         return; // A transport or session refusal preceded publication.
     apiserver_tstate_t *ts = tunnelGetState(t);
-    apiserverCancelWakeups(ls);
     apiserverAbandonJob(ls);
     if (ls->input_charge)
         apiserverRelease(ls, ls->input_charge);

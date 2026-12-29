@@ -425,9 +425,15 @@ static void caseDrainPeerLoss(twf_worker_env_t *env)
                "the last byte did not span a worker turn");
     events = (twf_trace_t) {0};
     wloopEnterOperation();
+    tunnel_wake_t wake = {0};
+    twfRequire(tunnelDefer(path[kC], line, &wake, kTunnelWakeDrain, rejectDecision, NULL),
+               "the open C-D edge lost its deferred drain");
     twfRequire(tunnelRequestTurn(path[kC], line, true, true), "the open C-D edge lost its drain decision");
     closeHere(path[kD], line);
     checkCanceledDrain(line);
+    twfRequire(! tunnelWakePending(&wake) &&
+                   ! tunnelDefer(path[kC], line, &wake, kTunnelWakeDrain, rejectDecision, NULL),
+               "peer loss kept or readmitted a deferred drain before cleanup");
     wloopLeaveOperation(env->loop);
     twfRequire(! tunnelNotifyPending(drain.owner, line, true, kNotifyTurn) && lineTunnelIsAttached(line, path[kC]) &&
                    ! events.len,

@@ -54,6 +54,10 @@ _Static_assert(_Generic(&tunnelHoldInput, void (*)(tunnel_t *, line_t *, bool): 
                "wwapi.h must expose managed input holds");
 _Static_assert(_Generic(&tunnelReleaseInput, void (*)(tunnel_t *, line_t *, bool): 1, default: 0),
                "wwapi.h must expose managed input releases");
+_Static_assert(_Generic(&tunnelRunCallback,
+                   tunnel_callback_result_t (*)(tunnel_t *, line_t *, TunnelCallbackFn, void *): 1,
+                   default: 0),
+               "wwapi.h must expose protected callbacks");
 _Static_assert(_Generic(&tunnelProduce, tunnel_progress_t (*)(tunnel_t *, line_t *, bool): 1, default: 0),
                "wwapi.h must expose producer checks");
 _Static_assert(_Generic(&tunnelWrite, tunnel_progress_t (*)(tunnel_t *, line_t *, bool): 1, default: 0),

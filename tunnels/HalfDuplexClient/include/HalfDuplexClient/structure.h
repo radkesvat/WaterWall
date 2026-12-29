@@ -45,7 +45,7 @@ typedef struct halfduplexclient_pair_s
     unsigned                         refs;
     struct halfduplexclient_pair_s  *next;
     struct halfduplexclient_pair_s **link;
-    wloop_deferred_t                 wake;
+    tunnel_wake_t                    wake;
     halfduplexclient_intro_phase_t   intro_phase;
     bool                             ending;
     bool                             est_forwarded;

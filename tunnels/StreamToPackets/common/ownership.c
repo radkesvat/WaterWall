@@ -667,6 +667,12 @@ typedef struct streamtopackets_line_write_msg_s
     uint64_t  generation;
 } streamtopackets_line_write_msg_t;
 
+static void streamtopacketsDeliverPostedWrite(void *userdata)
+{
+    streamtopackets_line_write_msg_t *msg = userdata;
+    streamtopacketsDeliverSelectedWrite(msg->tunnel, msg->line, msg->line_id, msg->generation, msg->buf);
+}
+
 static void streamtopacketsWriteSelectedLineOnWorker(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
     worker_t                         *worker = worker_arg;
@@ -679,7 +685,8 @@ static void streamtopacketsWriteSelectedLineOnWorker(void *worker_arg, void *arg
     discard worker;
 
     // The message owns the selected identity until submission or disposal.
-    streamtopacketsDeliverSelectedWrite(msg->tunnel, msg->line, msg->line_id, msg->generation, msg->buf);
+    if (! tunnelRunRoot(msg->tunnel, msg->line, streamtopacketsDeliverPostedWrite, msg))
+        bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), msg->buf);
 
     lineUnref(msg->line);
     memoryFree(msg);
@@ -741,7 +748,7 @@ void streamtopacketsDrainSelectedWrites(void *userdata)
     streamtopackets_writer_t *writer = userdata;
     tunnel_t                 *t      = writer->owner;
     line_t                   *l      = writer->carrier;
-    if (! lineCanStartWork(l, t) || ! tunnelCanSend(t, l, false))
+    if (! tunnelCanSend(t, l, false))
         return;
 
     streamtopackets_lstate_t *ls = lineGetState(l, t);
@@ -757,11 +764,11 @@ void streamtopacketsDrainSelectedWrites(void *userdata)
             lineReuseBuffer(l, buf);
             continue;
         }
-        lineDeliverPayload(l, tunnelPrevDownstreamPayload, t, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
     }
 
     if (bufferqueueGetEntryCount(&writer->pending) != 0)
-        discard wloopDefer(getCurrentWorkerLoop(), &writer->wake, streamtopacketsDrainSelectedWrites, writer);
+        discard tunnelDefer(t, l, &writer->wake, kTunnelWakeOrdinary, streamtopacketsDrainSelectedWrites, writer);
 }
 
 void streamtopacketsDeliverSelectedWrite(tunnel_t *t, line_t *l, uint64_t line_id, uint64_t generation, sbuf_t *buf)
@@ -783,13 +790,13 @@ void streamtopacketsDeliverSelectedWrite(tunnel_t *t, line_t *l, uint64_t line_i
     if (bufferqueueGetEntryCount(&writer->pending) == 0 && tunnelDispatchCanStartBatch(l) &&
         ! streamtopacketsWritePending(t, l))
     {
-        lineDeliverPayload(l, tunnelPrevDownstreamPayload, t, buf);
+        tunnelPrevDownstreamPayload(t, l, buf);
         return;
     }
 
-    if (! wloopDeferPending(&writer->wake) && ! tunnelNotifyPending(t, l, false, kNotifyGateOpen | kNotifyDelivery))
+    if (! tunnelWakePending(&writer->wake) && ! tunnelNotifyPending(t, l, false, kNotifyGateOpen | kNotifyDelivery))
     {
-        if (! wloopDefer(getCurrentWorkerLoop(), &writer->wake, streamtopacketsDrainSelectedWrites, writer))
+        if (! tunnelDefer(t, l, &writer->wake, kTunnelWakeOrdinary, streamtopacketsDrainSelectedWrites, writer))
         {
             lineReuseBuffer(l, buf);
             return;

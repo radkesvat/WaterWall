@@ -3822,7 +3822,7 @@ static void caseCoalescedDataAcrossTurns(void)
     }
     frameBlock(&f, f.child_l);
     pqReceive(f.mux, f.parent_l, buf);
-    twfRequire(frameQueued(f.child_l) == 64 && wloopDeferPending(&parent->parent_state->continuation) &&
+    twfRequire(frameQueued(f.child_l) == 64 && tunnelWakePending(&parent->parent_state->continuation) &&
                    parent->parent_state->assembly_charge && ! child->flow_paused_sent &&
                    tunnelInputHeld(f.mux, f.parent_l, kReceiveUp) &&
                    tunnelConsumerPaused(pqParentSink(&f), f.parent_l, kReceiveUp),

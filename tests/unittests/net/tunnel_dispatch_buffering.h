@@ -546,6 +546,10 @@ static void caseLoopClosedBeforeDispatchQuiesce(void)
     // and before the worker cancels its dispatcher notifications.
     wloopBeginQuiesce(env.loop);
     wloopEnterOperation();
+    twfRequire(! tunnelFinishDelivery(owner, closing, true, settleInput, &admission) &&
+                   ! tunnelCanSend(owner, closing, true) && ! tunnelOutputOpen(owner, closing, true) &&
+                   ! tunnelDispatchCanStartBatch(closing),
+               "the closed loop promised a handoff, batch or Finish observation");
     tunnelReleaseUpstreamInput(sink, waiting);
     tunnelCloseFrom(owner, closing);
     admission = (admission_trace_t) {0};
@@ -604,8 +608,18 @@ static void caseEmptyGateDrain(void)
     tunnelReleaseUpstreamInput(sink, idle);
     twfRequire(! twfWorkerRunnableCount(&env) && ! wloopDeferPending(&env.worker.dispatch.wake),
                "an empty gate kept the worker awake");
+    tunnel_wake_t timer = {0}, later = {0};
+    twfRequire(tunnelTimerArmDeadline(owner, idle, &timer, 1, kTunnelWakeOrdinary, rejectDecision, NULL) &&
+                   tunnelDefer(sink, idle, &later, kTunnelWakeDrain, rejectDecision, NULL),
+               "idle line failed to register owner wakes");
     wloopBeginQuiesce(env.loop);
+    twfRequire(! tunnelTimerReset(&timer, 2) &&
+                   tunnelRunCallback(owner, idle, rejectDecision, NULL) == kTunnelCallbackDenied,
+               "closed loop admitted a reset or ordinary callback");
     tunnelDispatchQuiesce(&env.worker);
+    twfRequire(! tunnelWakePending(&timer) && ! tunnelWakePending(&later) &&
+                   ! tunnelDefer(owner, idle, &later, kTunnelWakeOrdinary, rejectDecision, NULL),
+               "quiescence missed an idle line outside the dispatcher's progress queues");
     twfRequire(! tunnelNotifyPending(owner, line, true, kNotifyWritable), "quiescence missed the empty gate's writer");
     tunnelFailLine(owner, outer_line);
     twfRequire(lineIsAlive(outer_line) && outer_line->aborting, "pending Abort ran before worker drain");

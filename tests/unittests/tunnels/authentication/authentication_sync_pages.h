@@ -194,7 +194,7 @@ static void testMalformedPagesAndBackoff(void)
         const uint64_t                 now   = authenticationclientLocalTimeMS();
         const uint64_t                 delay = streak <= 2 ? 1000 : 2000;
         require(ts->sync_retry_streak == streak && ts->pull_retry_not_before_ms == now + delay &&
-                    ts->control_line != NULL && ! ts->staging.active && ts->progress_timer != NULL &&
+                    ts->control_line != NULL && ! ts->staging.active && tunnelWakePending(&ts->progress_timer) &&
                     atomicLoadU64(&ts->users_generation) == stable_generation &&
                     authenticationclientCanAuthenticate(clients[0]),
                 "repeated bad pages lost their fixed exponential retry deadline or old cache");
@@ -202,7 +202,7 @@ static void testMalformedPagesAndBackoff(void)
         requestPull(clients[0]);
         authenticationclientResumeSync(clients[0]);
         authenticationclientOpenControlLine(clients[0]);
-        require(page_requests == requests && ts->control_line != NULL && ts->progress_timer != NULL &&
+        require(page_requests == requests && ts->control_line != NULL && tunnelWakePending(&ts->progress_timer) &&
                     ts->pull_retry_not_before_ms == now + delay,
                 "direct work bypassed or extended a failed-page retry deadline");
         hold_page_position = 128;
@@ -210,7 +210,7 @@ static void testMalformedPagesAndBackoff(void)
         require(held_request != NULL && ts->authenticated && ts->staging.active && ts->staging.position == 128 &&
                     ts->sync_retry_streak == streak && ts->pull_retry_not_before_ms == now + delay,
                 "Session or valid intermediate page reset the failed-refresh streak");
-        require(authenticationclientSendPing(clients[0]) && ts->sync_retry_streak == streak &&
+        require(authTestSendPing(clients[0]) && ts->sync_retry_streak == streak &&
                     ts->pull_retry_not_before_ms == now + delay && ts->staging.position == 128,
                 "valid Pong reset retry history or changed page progress");
         if (streak < 3)

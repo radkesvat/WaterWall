@@ -427,7 +427,7 @@ static void testStartup(void)
         f.close_on_est = close != 0;
         start();
         turn();
-        twfRequire(f.est == 1 && state(f.main)->selection_timer == NULL && f.main_finish == 0,
+        twfRequire(f.est == 1 && ! tunnelWakePending(&state(f.main)->wake) && f.main_finish == 0,
                    "selection retained a timer, lost Est or reflected Finish");
         if (close)
             twfRequire(! lineIsAlive(f.main) && f.sent_count == 0 && f.received_count == 0,
@@ -498,7 +498,7 @@ static void testFailureAndStop(void)
         start();
         if (mode == 2)
         {
-            twfRequire(wtimerReset(state(f.main)->selection_timer, 1), "could not advance selection timeout");
+            twfRequire(tunnelTimerReset(&state(f.main)->wake, 1), "could not advance selection timeout");
             for (unsigned i = 0; i < 4 && lineIsAlive(f.main); ++i)
                 discard wloopProcessEvents(f.env.loop, 10);
         }
@@ -709,7 +709,7 @@ static void testBlockedWinner(void)
         turn();
         twfRequire(! tunnelPayloadPending(winner, true) && ! tunnelDispatchHasRunnableEntries(winner) &&
                        tunnelNotifyPending(f.client, winner, true, kNotifyWritable) &&
-                       ! wloopDeferPending(&state(winner)->wake) && sourceHeld() && f.sent_count == 0 &&
+                       ! tunnelWakePending(&state(winner)->wake) && sourceHeld() && f.sent_count == 0 &&
                        tunnelInputHasItem(f.client, f.main, true) &&
                        tunnelReceiverPayloadPending(f.client, f.main, true) == (count == 2),
                    "blocked handoff resumed the source, popped a suffix or polled");
@@ -1012,7 +1012,7 @@ static void testUploadWakeDeadline(void)
         }
         if (mode == kDelayedWake || mode == kAfterYield)
         {
-            twfRequire(wloopDeferPending(&state(winner)->wake), "expected a pending upload wake before expiry");
+            twfRequire(tunnelWakePending(&state(winner)->wake), "expected a pending upload wake before expiry");
             f.clock_ms = 1025;
         }
         for (unsigned i = 0; i < 4 && lineIsAlive(winner); ++i)
@@ -1038,7 +1038,7 @@ static void testStopBeforeReplay(void)
     start();
     sendInput("A");
     reply(f.child[kWinner], "FISH!");
-    twfRequire(wloopDeferPending(&state(f.child[kWinner])->wake), "independent backlog was not scheduled");
+    twfRequire(tunnelWakePending(&state(f.child[kWinner])->wake), "independent backlog was not scheduled");
     stopWorker();
     twfRequire(f.sent_count == 0 && f.main_aborted && f.aborts[kWinner] && ! f.child_finish[kWinner],
                "worker stop restarted pending output or lost a terminal notice");
@@ -1157,7 +1157,7 @@ static void advanceAfterValidation(tunnel_t *t, line_t *child)
 {
     discard t;
     twfRequire(child == f.child[0] && state(f.main)->selected_child == child && ! f.sent_count &&
-                   ! state(f.main)->selection_timer,
+                   ! tunnelWakePending(&state(f.main)->wake),
                "selection lost the committed winner before transfer");
     f.clock_ms = 6100;
 }
@@ -1236,9 +1236,13 @@ static void testFinishDuringSelection(void)
         f.clock_ms = 1000;
         start();
         preload(100U << 10);
+        wtimer_t *selection = state(f.main)->wake.timer;
+        twfRequire(selection != NULL, "selection deadline missing");
+        const uint64_t original_expiry = selection->next_timeout;
         f.clock_ms = 3000;
         tunnelCloseFrom(f.owner, f.main);
-        twfRequire(tunnelFinishIsDeferred(f.client, f.main) && state(f.main)->selection_deadline_ms == 6000,
+        twfRequire(tunnelFinishIsDeferred(f.client, f.main) && state(f.main)->selection_deadline_ms == 6000 &&
+                       state(f.main)->wake.timer == selection && selection->next_timeout == original_expiry,
                    "preselection close did not retain the exact race");
         if (mode == 0)
         {

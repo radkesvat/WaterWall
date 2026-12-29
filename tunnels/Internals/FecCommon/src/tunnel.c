@@ -7,13 +7,10 @@
 #include "tunnel_flow_advanced.h"
 #include "tunnel_progress.h"
 
-typedef struct fec_line_s fec_line_t;
-
 typedef struct fec_worker_s
 {
-    fec_line_t  *lines;
     fec_codec_t *codec;
-    bool         quiescing;
+    size_t       active_lines;
 } fec_worker_t;
 
 typedef struct fec_tunnel_s
@@ -24,28 +21,25 @@ typedef struct fec_tunnel_s
     atomic_bool   stopping;
 } fec_tunnel_t;
 
-/* A borrowed normal line owns these slots. The worker list only inventories
- * callback roots for quiescence. The creator drains the normal line. */
-struct fec_line_s
+/* The slot owns its wakes. Count borrowed lines so the worker's shared
+ * codec outlives every encoder and decoder that uses it. */
+typedef struct fec_line_s
 {
     tunnel_t       *tunnel;
     line_t         *line;
     fec_worker_t   *worker;
-    fec_line_t     *prev;
-    fec_line_t     *next;
     fec_encoder_t  *encoder;
     fec_decoder_t  *decoder;
-    wtimer_t       *timer;
+    tunnel_wake_t   timer;
     uint64_t        sender;
     uint64_t        peer;
     uint64_t        deadline;
     buffer_budget_t budget;
     buffer_queue_t  wire;
     buffer_queue_t  plain;
-    bool            draining;
-};
+} fec_line_t;
 
-static void fecTimerFired(wtimer_t *timer);
+static void fecTimerFired(void *userdata);
 
 /* Several datagrams can arrive in one busy turn while the loop clock is stale.
  * Use the same monotonic source as the deadline timer at each admission. */
@@ -56,7 +50,7 @@ static uint64_t fecNowMs(void)
 
 static void cancelTimer(fec_line_t *ls)
 {
-    wtimerDeleteAndClear(&ls->timer);
+    tunnelWakeCancel(&ls->timer);
     ls->deadline = 0;
 }
 
@@ -68,7 +62,7 @@ static void armTimer(fec_line_t *ls)
     if (ls->deadline == next)
         return;
 
-    if (! next || ls->worker->quiescing)
+    if (! next)
     {
         cancelTimer(ls);
         return;
@@ -76,15 +70,13 @@ static void armTimer(fec_line_t *ls)
     /* Arming starts a relative delay. Deduct time spent coding the block. */
     const uint64_t now   = fecNowMs();
     const uint32_t delay = next > now ? (uint32_t) (next - now) : 1;
-    if (ls->timer == NULL)
+    if (tunnelWakePending(&ls->timer))
     {
-        ls->timer = wtimerAddDeadline(getWorkerLoop(lineGetWID(ls->line)), fecTimerFired, delay);
-        if (! ls->timer)
-            return; /* Loop admission has closed. Finish still owns the partial blocks. */
-        weventSetUserData(ls->timer, ls);
+        if (! tunnelTimerReset(&ls->timer, delay))
+            return;
     }
-    else if (! wtimerReset(ls->timer, delay))
-        return;
+    else if (! tunnelTimerArmDeadline(ls->tunnel, ls->line, &ls->timer, delay, kTunnelWakeOrdinary, fecTimerFired, ls))
+        return; // Finish still owns any partial block.
     ls->deadline = next;
 }
 
@@ -130,7 +122,7 @@ static void stageDatagram(void *user, const fec_header_t *header, const uint8_t 
         bufferpoolReuseBuffer(pool, buf);
 }
 
-static void deliverDatagrams(fec_line_t *ls, bool independent);
+static void deliverDatagrams(fec_line_t *ls, bool from_timer);
 
 static void deliverWritable(tunnel_t *t, line_t *line)
 {
@@ -169,25 +161,21 @@ static bool stopWriter(fec_line_t *ls, buffer_queue_t *output, bool upstream)
 
 static void handoff(fec_line_t *ls, buffer_queue_t *output, bool upstream)
 {
-    lineDeliverPayload(ls->line,
-                       upstream ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload,
-                       ls->tunnel,
-                       bufferqueuePopFront(output));
+    sbuf_t *buf = bufferqueuePopFront(output);
+    if (upstream)
+        tunnelNextUpstreamPayload(ls->tunnel, ls->line, buf);
+    else
+        tunnelPrevDownstreamPayload(ls->tunnel, ls->line, buf);
 }
 
-static void deliverDatagrams(fec_line_t *ls, bool independent)
+static void deliverDatagrams(fec_line_t *ls, bool from_timer)
 {
-    /* A timer has no active flow slot. Same-direction input can append a
-     * new original inline. Keep the existing batch ahead of that input. */
-    if (ls->draining)
-        return;
     tunnel_t           *t    = ls->tunnel;
     line_t             *line = ls->line;
     const fec_tunnel_t *ts   = tunnelGetState(t);
-    ls->draining             = true;
     unsigned packets         = 0;
     size_t   bytes           = 0;
-    while (! ls->worker->quiescing && ! atomicLoadRelaxed(&ts->stopping))
+    while (! atomicLoadRelaxed(&ts->stopping))
     {
         const bool wire_up = ts->role == kFecClient;
         const bool wire    = hasOutput(ls, &ls->wire, wire_up);
@@ -201,7 +189,7 @@ static void deliverDatagrams(fec_line_t *ls, bool independent)
         // Give a queued peer change or Finish one turn before another
         // timer handoff. The writer then waits only on its output path.
         // Each submitted repair already carries the original peer ID.
-        const bool defer = (independent && tunnelDispatchHasRunnableEntries(line)) || packets == 64 ||
+        const bool defer = (from_timer && tunnelDispatchHasRunnableEntries(line)) || packets == 64 ||
                            bytes >= kTunnelPayloadHandoffBytes;
         const tunnel_progress_t progress =
             defer ? tunnelYieldWriter(t, line, upstream) : tunnelWrite(t, line, upstream);
@@ -225,12 +213,7 @@ static void deliverDatagrams(fec_line_t *ls, bool independent)
         }
         else
             tunnelReleaseInput(t, line, upstream);
-        /* An earlier relay can reject nested input. Its same-direction
-         * Finish reaches the idle timer slot even while this receiver runs. */
-        if (independent && ! lineCanStartWork(line, t))
-            return;
     }
-    ls->draining = false;
 }
 
 static void processDeadlines(fec_line_t *ls, uint64_t now)
@@ -242,22 +225,16 @@ static void processDeadlines(fec_line_t *ls, uint64_t now)
         fecEncoderFlush(ls->encoder, stageDatagram, ls);
 }
 
-static void fecTimerFired(wtimer_t *timer)
+static void fecTimerFired(void *userdata)
 {
-    fec_line_t *ls = weventGetUserdata(timer);
-    assert(ls && ls->timer == timer);
-    ls->timer                = NULL; /* The loop reclaims the executing one-shot. */
-    ls->deadline             = 0;
-    const fec_tunnel_t *ts   = tunnelGetState(ls->tunnel);
-    line_t             *line = ls->line;
-    if (ls->worker->quiescing || atomicLoadRelaxed(&ts->stopping) || ! tunnelDispatchAdmitCallback(line, ls->tunnel))
+    fec_line_t *ls         = userdata;
+    ls->deadline           = 0;
+    const fec_tunnel_t *ts = tunnelGetState(ls->tunnel);
+    if (atomicLoadRelaxed(&ts->stopping))
         return;
     processDeadlines(ls, fecNowMs());
     armTimer(ls);
-    /* An inline Finish can retire the slot before the next admission check. */
-    lineRef(line);
     deliverDatagrams(ls, true);
-    lineUnref(line);
 }
 
 static void encode(fec_line_t *ls, const sbuf_t *buf, uint64_t now)
@@ -325,7 +302,7 @@ static void fecPayload(tunnel_t *t, line_t *line, sbuf_t *buf, bool upstream)
 {
     fec_line_t         *ls = lineGetState(line, t);
     const fec_tunnel_t *ts = tunnelGetState(t);
-    if (ls->worker->quiescing || atomicLoadRelaxed(&ts->stopping))
+    if (atomicLoadRelaxed(&ts->stopping))
     {
         lineReuseBuffer(line, buf);
         return;
@@ -364,7 +341,7 @@ static bool openLine(tunnel_t *t, line_t *line)
     fec_worker_t *worker = &ts->workers[lineGetWID(line)];
     fec_line_t   *ls     = lineGetState(line, t);
     lineZeroState(ls, sizeof(*ls));
-    if (worker->quiescing || atomicLoadRelaxed(&ts->stopping))
+    if (atomicLoadRelaxed(&ts->stopping))
         return false;
     address_context_t *destination = lineGetDestinationAddressContext(line);
     if (! addresscontextSelectTransport(destination, kAddressContextTransportUdp))
@@ -379,10 +356,7 @@ static bool openLine(tunnel_t *t, line_t *line)
     ls->worker = worker;
     ls->line   = line;
     ls->tunnel = t;
-    ls->next   = worker->lines;
-    if (ls->next)
-        ls->next->prev = ls;
-    worker->lines = ls;
+    ++worker->active_lines;
 
     const size_t limit = ts->options.byte_limit;
     bufferbudgetInit(&ls->budget, (buffer_budget_cost_t) {.bytes = limit, .charge = 4U * limit});
@@ -399,19 +373,14 @@ static void closeLine(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
     fec_line_t *ls = lineGetState(line, t);
     if (! ls->worker)
         return; // Transport refused before registration.
-    if (ls->prev)
-        ls->prev->next = ls->next;
-    else
-        ls->worker->lines = ls->next;
-    if (ls->next)
-        ls->next->prev = ls->prev;
 
-    cancelTimer(ls);
     bufferqueueDestroy(&ls->wire);
     bufferqueueDestroy(&ls->plain);
     bufferbudgetAssertEmpty(&ls->budget);
     fecEncoderDestroy(ls->encoder);
     fecDecoderDestroy(ls->decoder);
+    assert(ls->worker->active_lines);
+    --ls->worker->active_lines;
     lineZeroState(ls, sizeof(*ls));
 }
 
@@ -427,9 +396,9 @@ static void finish(tunnel_t *t, line_t *line, bool upstream)
 {
     fec_line_t   *ls     = lineGetState(line, t);
     buffer_queue_t *output = outputFor(ls, upstream);
-    /* A timer already in a handoff can receive Finish at this idle slot.
-     * Cancel its suffix. Never generate new repairs or wait during close. */
-    while (! ls->draining && ! tunnelConsumerPaused(t, line, upstream) && bufferqueueGetEntryCount(output) &&
+    /* A timer can leave ready repairs behind when Finish queues.
+     * Submit them to the live side without waiting or making new repairs. */
+    while (! tunnelConsumerPaused(t, line, upstream) && bufferqueueGetEntryCount(output) &&
            tunnelCanSend(t, line, upstream) && ! tunnelNeighborPayloadBlocked(t, line, upstream))
         handoff(ls, output, upstream);
 }
@@ -451,27 +420,13 @@ static void fecQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context
     atomicStoreRelaxed(&ts->stopping, true);
 }
 
-static void fecWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
-{
-    discard context;
-    assert(currentThreadOwnsWorker(wid));
-    fec_tunnel_t *ts     = tunnelGetState(t);
-    fec_worker_t *worker = &ts->workers[wid];
-    worker->quiescing    = true;
-    for (fec_line_t *ls = worker->lines; ls; ls = ls->next)
-    {
-        cancelWriters(ls);
-        cancelTimer(ls);
-    }
-}
-
 static void fecDestroyTunnel(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard       context;
     fec_tunnel_t *ts = tunnelGetState(t);
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
-        if (UNLIKELY(ts->workers[wid].lines != NULL))
+        if (UNLIKELY(ts->workers[wid].active_lines != 0))
         {
             LOGF("FEC: live borrowed lines remain on worker %u during destruction", (unsigned) wid);
             abortProgramNow(1);
@@ -505,7 +460,6 @@ tunnel_t *fecTunnelCreate(node_t *node, fec_role_t role)
     t->onRetryUpstream   = deliverWritable;
     t->onRetryDownstream = deliverWritable;
     t->onQuiesceRequest  = fecQuiesceRequest;
-    t->onWorkerQuiesce   = fecWorkerQuiesce;
     t->onDestroy         = fecDestroyTunnel;
     return t;
 }

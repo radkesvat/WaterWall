@@ -363,7 +363,8 @@ int main(void)
     openLine(json);
     tunnel_t                  *fragment = tls->next;
     streamfragmenter_lstate_t *fs       = lineGetState(line, fragment);
-    twfRequire(! writes && tunnelInputHasItem(fragment, line, true) && ! fs->timer, "ClientHello escaped before Est");
+    twfRequire(! writes && tunnelInputHasItem(fragment, line, true) && ! tunnelWakeIsTimer(&fs->wake),
+               "ClientHello escaped before Est");
     uint8_t        expected[65536];
     const uint32_t expected_size = tunnelInputBytes(fragment, line, true);
     twfRequire(expected_size > 300 && expected_size <= sizeof(expected), "ClientHello capture size");
@@ -388,7 +389,7 @@ int main(void)
     tunnelHoldUpstreamInput(transport_helper, line);
     tunnelReleaseInput(backend, line, true);
     twfRequire(wloopProcessEvents(env.loop, 0) >= 0 && ! writes && tunnelInputHasItem(fragment, line, true) &&
-                   ! wloopDeferPending(&fs->wake),
+                   ! tunnelWakePending(&fs->wake),
                "fragmenter polled or wrote through the blocked transport helper");
     tunnelReleaseUpstreamInput(transport_helper, line);
     for (unsigned i = 0; i < 4 && writes < 3; ++i)
@@ -415,7 +416,7 @@ int main(void)
     fs                                           = lineGetState(line, fragment);
     streamfragmenter_tstate_t *fragment_settings = tunnelGetState(fragment);
     twfRequire(fragment_settings->tls_hello_fragment && fragment_settings->tls_hello_timeout_ms == 1000 &&
-                   tunnelInputHasItem(fragment, line, true) && fs->rewriting && ! fs->timer,
+                   tunnelInputHasItem(fragment, line, true) && fs->rewriting && ! tunnelWakeIsTimer(&fs->wake),
                "TlsClient nested TLS hello settings or collection");
     tunnelPrevDownstreamEst(backend, line);
     twfRequire(wloopProcessEvents(env.loop, 0) >= 0, "queued suffix wake");
@@ -476,8 +477,8 @@ int main(void)
     openLine(json);
     tunnelPrevDownstreamEst(backend, line);
     fs = lineGetState(line, tls->next);
-    twfRequire(fs->timer != NULL && ! writes, "delayed fragment missing");
-    wtimerTestMakePendingOneShot(fs->timer);
+    twfRequire(tunnelWakeIsTimer(&fs->wake) && ! writes, "delayed fragment missing");
+    wtimerTestMakePendingOneShot(fs->wake.timer);
     sourceFinish();
     twfRequire(line->close_item && tunnelFinishIsDeferred(tls->next, line) && ! writes,
                "fragment delay did not retain the ordered Finish");

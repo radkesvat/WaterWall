@@ -75,6 +75,9 @@ static inline void wioUpdateTcpReadCapacity(wio_t *io, uint32_t received, uint32
 /* Reproduce the exact due one-shot state after heap removal and before pending
  * dispatch, so raw-loop destruction can verify its reclamation route. */
 void wtimerTestMakePendingOneShot(wtimer_t *timer);
+/* Drive one expiry and reclaim the one-shot without refreshing the test
+ * clock or running unrelated timers and deferred work. */
+void wtimerTestDispatchOneShot(wtimer_t *timer);
 #endif
 
 #ifdef WW_IDLE_TABLE_TEST_SEAM

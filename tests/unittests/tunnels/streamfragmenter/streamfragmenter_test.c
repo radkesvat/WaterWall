@@ -101,6 +101,27 @@ static streamfragmenter_lstate_t *state(void)
 {
     return lineGetState(line, fragmenter);
 }
+
+static bool timerPending(void)
+{
+    return tunnelWakeIsTimer(&state()->wake);
+}
+
+static bool continuationPending(void)
+{
+    return tunnelWakePending(&state()->wake) && ! timerPending();
+}
+
+static bool assemblyTimerPending(void)
+{
+    return state()->protocol == kStreamFragmenterCollecting && timerPending();
+}
+
+static bool delayTimerPending(void)
+{
+    return state()->delay_started && timerPending();
+}
+
 static void requireTransparent(void)
 {
     require(tunnelIsTransparentForLine(fragmenter, line), "completed shaping did not become transparent");
@@ -472,7 +493,7 @@ static void configuration(void)
     memset(data, 'x', 65);
     data[65] = 0;
     sendText(data);
-    require(writes == 64 && wloopDeferPending(&state()->wake), "cut burst did not schedule its final remainder");
+    require(writes == 64 && continuationPending(), "cut burst did not schedule its final remainder");
     advance(0);
     require(writes == 65 && output_size == 65, "64th cut mask bit");
     closeLine();
@@ -618,9 +639,7 @@ static void timersAndFifo(void)
 }
 static void settleJobs(void)
 {
-    for (unsigned i = 0;
-         i < 48 && lineIsAlive(line) && (lineRunnableEventCount(line) || wloopDeferPending(&state()->wake));
-         ++i)
+    for (unsigned i = 0; i < 48 && lineIsAlive(line) && (lineRunnableEventCount(line) || continuationPending()); ++i)
         advance(0);
 }
 
@@ -653,7 +672,7 @@ static void replayReblocks(void)
     require(writes == 2 && ! strcmp(output, "abcd") && source_paused && ! resumes &&
                 tunnelInputHasItem(next, line, true) && tunnelConsumerPaused(fragmenter, line, true) &&
                 tunnelRetryPending(fragmenter, line, true) && ! tunnelInputHasItem(fragmenter, line, true) &&
-                ! state()->timer,
+                ! timerPending(),
             "reblocking on replay lost the source hold before transparency");
     tunnelResumeInput(next, line, true);
     requireTransparent();
@@ -675,8 +694,8 @@ static void blockedOutput(void)
         advance(1000);
         advance(0);
         require(writes == 1 && source_paused && ! resumes && tunnelInputHasItem(fragmenter, line, true) &&
-                    ! state()->timer && ! wloopDeferPending(&state()->wake) &&
-                    tunnelRetryPending(fragmenter, line, true) && ! tunnelPayloadPending(line, true),
+                    ! tunnelWakePending(&state()->wake) && tunnelRetryPending(fragmenter, line, true) &&
+                    ! tunnelPayloadPending(line, true),
                 "fragmenter polled, transferred its suffix or released its producer during a receiver block");
         if (mode)
         {
@@ -771,7 +790,7 @@ static void largeScheduledJob(bool finish)
     tunnelNextUpstreamPayload(previous, line, buf);
     advance(2000);
     require(writes == 1 && lengths[0] == kTunnelPayloadHandoffBytes && tunnelInputHasItem(fragmenter, line, true) &&
-                wloopDeferPending(&state()->wake),
+                continuationPending(),
             "large retained fragment ignored the handoff or turn bound");
     if (finish)
         sourceClose();
@@ -811,7 +830,7 @@ static void pauseAndReentry(void)
     sendText("abcdef");
     consumerPause();
     advance(20000);
-    require(! writes && ! state()->timer && source_paused, "due fragment escaped a consumer Pause");
+    require(! writes && ! timerPending() && source_paused, "due fragment escaped a consumer Pause");
     on_resume = inject;
     tunnelReleaseInput(next, line, true);
     settleJobs();
@@ -905,7 +924,7 @@ static void lastWriteFeedback(void)
         reachFinalWrite();
         if (early)
             tunnelReleaseInput(next, line, true);
-        for (unsigned i = 0; i < 5 && (lineRunnableEventCount(line) || wloopDeferPending(&state()->wake)); ++i)
+        for (unsigned i = 0; i < 5 && (lineRunnableEventCount(line) || continuationPending()); ++i)
             advance(0);
         require(pauses == 1 && resumes == early && source_paused == ! early,
                 "feedback and local pressure released out of order");
@@ -991,7 +1010,7 @@ static void limitsAndCleanup(void)
     openLine(settings);
     sendText("abcd");
     sourceClose();
-    require(tunnelFinishIsDeferred(fragmenter, line) && state()->timer && ! writes,
+    require(tunnelFinishIsDeferred(fragmenter, line) && timerPending() && ! writes,
             "pending delay lost its retained operation");
     advance(60000000);
     require(line->aborting && ! lineIsAlive(line) && ! finish_count && ! writes, "delay outlived the closing deadline");
@@ -1023,7 +1042,7 @@ static void limitsAndCleanup(void)
                     "a long drain did not yield with source pressure intact");
         else
         {
-            require(! writes && ! state()->timer && source_paused && ! resumes,
+            require(! writes && ! timerPending() && source_paused && ! resumes,
                     "due output advanced during consumer Pause");
             on_resume = inject;
             tunnelReleaseInput(next, line, true);
@@ -1071,7 +1090,7 @@ static void limitsAndCleanup(void)
         openLine(settings);
         sendText("abcd");
         sendText("later");
-        wtimerTestMakePendingOneShot(state()->timer);
+        wtimerTestMakePendingOneShot(state()->wake.timer);
         if (direction == 0)
             sourceClose();
         else
@@ -1105,21 +1124,21 @@ static void injectDuringEst(void)
 {
     inject();
     tunnelReleaseInput(next, line, true);
-    require(! writes && ! state()->timer, "nested input/Resume escaped Est forwarding");
+    require(! writes && ! timerPending(), "nested input/Resume escaped Est forwarding");
 }
 
 static void injectAndRepeatEst(void)
 {
     injectDuringEst();
     tunnelDownstreamEst(fragmenter, line);
-    require(! writes && ! state()->timer, "nested input/Resume/Est escaped outer Est forwarding");
+    require(! writes && ! timerPending(), "nested input/Resume/Est escaped outer Est forwarding");
 }
 
 static void injectAfterEstWindow(void)
 {
     now_us += 10000;
     inject();
-    require(! writes && ! state()->timer && tunnelInputBytes(fragmenter, line, true) == 4,
+    require(! writes && ! timerPending() && tunnelInputBytes(fragmenter, line, true) == 4,
             "reverse input interrupted Est forwarding");
 }
 
@@ -1130,7 +1149,7 @@ static void delayedEst(void)
     openLine("{\"mode\":\"timed\",\"duration-ms\":10,\"cuts\":[[2,5,100]],\"wait-for-est\":false}");
     advance(10000);
     sendText("abcd");
-    require(writes == 1 && ! establishments && ! state()->timer, "explicit false did not preserve pre-Est delivery");
+    require(writes == 1 && ! establishments && ! timerPending(), "explicit false did not preserve pre-Est delivery");
     closeLine();
 
     /* After Est submits NEW, the ready writer can finish both pieces at
@@ -1138,10 +1157,10 @@ static void delayedEst(void)
     on_est = injectDuringEst;
     openLine("{\"mode\":\"counter\",\"count\":1,\"cuts\":[[2,0,100]],\"wait-for-est\":true}");
     require(writes == 2 && ! strcmp(output, "NEW") && ! tunnelConsumerPaused(previous, line, true) &&
-                ! wloopDeferPending(&state()->wake),
+                ! continuationPending(),
             "Est feedback lost a slice or retained an unnecessary wake");
     advance(0);
-    require(writes == 2 && ! strcmp(output, "NEW") && ! state()->timer, "Init/Est input escaped or remained stuck");
+    require(writes == 2 && ! strcmp(output, "NEW") && ! timerPending(), "Init/Est input escaped or remained stuck");
     closeLine();
 
     defer_est = true;
@@ -1149,7 +1168,7 @@ static void delayedEst(void)
     sendText("abcd");
     on_est = injectAfterEstWindow;
     tunnelDownstreamEst(fragmenter, line);
-    require(tunnelReceiverPayloadCount(fragmenter, line, true) == 1 && state()->timer,
+    require(tunnelReceiverPayloadCount(fragmenter, line, true) == 1 && timerPending(),
             "timed window started after Est forwarding");
     advance(0);
     advance(4999);
@@ -1163,18 +1182,18 @@ static void delayedEst(void)
     sendText("abcd");
     sendText("EFGH");
     sendText("IJKL");
-    require(state()->remaining == 1 && ! writes && ! state()->timer && ! state()->delay_started,
+    require(state()->remaining == 1 && ! writes && ! timerPending() && ! state()->delay_started,
             "pre-Est counter or scheduling");
     advance(1000000);
     consumerPause();
     tunnelReleaseInput(next, line, true);
-    require(pauses == 1 && ! resumes && source_paused && ! writes && ! state()->timer,
+    require(pauses == 1 && ! resumes && source_paused && ! writes && ! timerPending(),
             "pre-Est pressure forwarding or Resume opened the gate");
     on_est = injectAndRepeatEst;
     tunnelDownstreamEst(fragmenter, line);
-    require(establishments == 2 && ! writes && state()->timer, "Est feedback did not arm a delay");
+    require(establishments == 2 && ! writes && timerPending(), "Est feedback did not arm a delay");
     advance(0);
-    require(! writes && state()->timer, "Est not forwarded before scheduling");
+    require(! writes && timerPending(), "Est not forwarded before scheduling");
     advance(4999);
     require(! writes, "connection wait consumed first delay");
     advance(1);
@@ -1212,10 +1231,10 @@ static void delayedEst(void)
     sendText("abcd");
     consumerPause();
     tunnelDownstreamEst(fragmenter, line);
-    require(establishments == 1 && source_paused && state()->timer && ! writes,
+    require(establishments == 1 && source_paused && timerPending() && ! writes,
             "Pause held Est or lost fragment delay");
     advance(20000);
-    require(! writes && source_paused && ! state()->timer, "post-Est output ignored a consumer Pause");
+    require(! writes && source_paused && ! timerPending(), "post-Est output ignored a consumer Pause");
     tunnelReleaseInput(next, line, true);
     settleJobs();
     require(writes == 2 && ! strcmp(output, "abcd") && ! source_paused, "post-Est due work stalled on Resume");
@@ -1238,7 +1257,7 @@ static void delayedEst(void)
     sendText("abcd");
     tunnelDownstreamEst(fragmenter, line);
     advance(0);
-    require(writes == 2 && lengths[0] == 0 && lengths[1] == 4 && ! state()->timer, "empty arrival lost counter scope");
+    require(writes == 2 && lengths[0] == 0 && lengths[1] == 4 && ! timerPending(), "empty arrival lost counter scope");
     closeLine();
 
     const char *disabled[] = {
@@ -1252,7 +1271,7 @@ static void delayedEst(void)
         defer_est = true;
         openLine(disabled[i]);
         sendText("abcd");
-        require(! writes && ! state()->timer, "disabled shaping bypassed startup wait");
+        require(! writes && ! timerPending(), "disabled shaping bypassed startup wait");
         tunnelDownstreamEst(fragmenter, line);
         require(writes == 1 && lengths[0] == 4, "disabled shaping gained cuts");
         requireTransparent();
@@ -1292,7 +1311,7 @@ static void delayedEst(void)
     sendText("abcd");
     for (unsigned i = 1; i < kBurst; ++i)
         sendText("");
-    require(lineIsAlive(line) && source_paused && ! state()->timer, "pre-Est budget equality/pressure");
+    require(lineIsAlive(line) && source_paused && ! timerPending(), "pre-Est budget equality/pressure");
     sendText("");
     require(lineIsAlive(line) && ! writes && tunnelInputBytes(fragmenter, line, true) == 4 &&
                 lineQueuedPayloadCount(line, true) == kBurst,
@@ -1322,8 +1341,7 @@ static void shutdownCleanup(void)
     openLine("{\"mode\":\"counter\",\"count\":1,\"tls-hello-fragment\":true,"
              "\"cuts\":[[25,2,100]]}");
     sendBytes(hello_wire, 8);
-    require(length > 8 && state()->timer_kind == kStreamFragmenterTimerAssembly,
-            "assembly timer missing before quiescence");
+    require(length > 8 && assemblyTimerPending(), "assembly timer missing before quiescence");
     line_t *assembling = line;
     line               = twfObservedLine(previous);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
@@ -1342,7 +1360,7 @@ static void shutdownCleanup(void)
     sourceClose();
     twfReleaseObservedLine(line);
     line = assembling;
-    require(! lineIsAlive(line) && ! state()->timer && ! tunnelInputHasItem(fragmenter, line, true) && writes == 1,
+    require(! lineIsAlive(line) && ! timerPending() && ! tunnelInputHasItem(fragmenter, line, true) && writes == 1,
             "quiescence failed to cancel assembly input and timer");
     closeLine();
 }
@@ -1412,8 +1430,7 @@ static void tlsHelloFraming(void)
     openLine(settings);
     const uint64_t start = now_us;
     sendBytes(hello_wire, length);
-    require(! writes && state()->protocol == kStreamFragmenterOpaque &&
-                state()->timer_kind == kStreamFragmenterTimerDelay,
+    require(! writes && state()->protocol == kStreamFragmenterOpaque && delayTimerPending(),
             "complete hello must release assembly timer");
     advance(1999);
     require(! writes, "first TLS delay started early");
@@ -1613,15 +1630,15 @@ static void tlsHelloDeadlineAndLifecycle(void)
     defer_est               = true;
     openLine(settings);
     sendBytes(hello_wire, 8);
-    require(state()->timer_kind == kStreamFragmenterTimerAssembly && ! writes, "pre-Est assembly timer missing");
+    require(assemblyTimerPending() && ! writes, "pre-Est assembly timer missing");
     advance(9999);
     require(! writes && state()->protocol == kStreamFragmenterCollecting, "assembly deadline fired early");
     advance(1);
-    require(! writes && state()->protocol == kStreamFragmenterOpaque && ! state()->timer,
+    require(! writes && state()->protocol == kStreamFragmenterOpaque && ! timerPending(),
             "pre-Est timeout crossed startup gate");
     sendBytes(hello_wire + 8, length - 8);
     tunnelDownstreamEst(fragmenter, line);
-    require(writes == 2 && ! wloopDeferPending(&state()->wake), "pre-Est suffix failed to follow the prefix");
+    require(writes == 2 && ! continuationPending(), "pre-Est suffix failed to follow the prefix");
     advance(0);
     require(output_size == length && memoryCompare(output, hello_wire, length) == 0, "pre-Est timeout replay");
     closeLine();
@@ -1641,7 +1658,7 @@ static void tlsHelloDeadlineAndLifecycle(void)
     sendBytes(hello_wire, 8);
     consumerPause();
     advance(10000);
-    require(! writes && source_paused && ! state()->timer && state()->protocol == kStreamFragmenterOpaque,
+    require(! writes && source_paused && ! timerPending() && state()->protocol == kStreamFragmenterOpaque,
             "Pause stopped assembly expiry or released fallback output");
     tunnelReleaseInput(next, line, true);
     settleJobs();
@@ -1654,8 +1671,7 @@ static void tlsHelloDeadlineAndLifecycle(void)
     consumerPause();
     now_us += 10000; /* Resume runs before the due timer dispatch. */
     tunnelReleaseInput(next, line, true);
-    require(! writes && state()->timer_kind == kStreamFragmenterTimerAssembly,
-            "transparent Resume unexpectedly drove assembly");
+    require(! writes && assemblyTimerPending(), "transparent Resume unexpectedly drove assembly");
     advance(0);
     require(output_size == 8 && ! source_paused, "due assembly timer did not release fallback");
     requireTransparent();
@@ -1665,18 +1681,18 @@ static void tlsHelloDeadlineAndLifecycle(void)
     sendBytes(hello_wire, 8);
     now_us += 10000; /* Timer dispatch is delayed behind another callback. */
     sendBytes(hello_wire + 8, length - 8);
-    require(output_size == length && memoryCompare(output, hello_wire, length) == 0 && ! state()->timer,
+    require(output_size == length && memoryCompare(output, hello_wire, length) == 0 && ! timerPending(),
             "late timer dispatched after completed input");
     closeLine();
 
     defer_est = true;
     openLine(settings);
     sendBytes(hello_wire, length);
-    require(state()->protocol == kStreamFragmenterOpaque && ! state()->timer && ! writes,
+    require(state()->protocol == kStreamFragmenterOpaque && ! timerPending() && ! writes,
             "completed hello stayed on assembly timer");
     advance(1000000);
     tunnelDownstreamEst(fragmenter, line);
-    require(state()->timer_kind == kStreamFragmenterTimerDelay && ! writes, "Est wait consumed first fragment delay");
+    require(delayTimerPending() && ! writes, "Est wait consumed first fragment delay");
     advance(2000);
     require(writes == 2 && checkOutputHello(100) == length + 5, "completed hello was abandoned after Est wait");
     closeLine();
@@ -1685,7 +1701,7 @@ static void tlsHelloDeadlineAndLifecycle(void)
     {
         openLine(settings);
         sendBytes(hello_wire, 8);
-        require(state()->timer_kind == kStreamFragmenterTimerAssembly, "pending assembly timer missing");
+        require(assemblyTimerPending(), "pending assembly timer missing");
         if (direction == 0)
             sourceClose();
         else
@@ -1713,7 +1729,7 @@ static void tlsHelloSelectionAndOwnership(void)
     openLine(settings);
     on_payload = inject;
     sendBytes(hello_wire, length);
-    require(writes == 4 && ! tunnelInputHasItem(fragmenter, line, true) && ! wloopDeferPending(&state()->wake),
+    require(writes == 4 && ! tunnelInputHasItem(fragmenter, line, true) && ! continuationPending(),
             "new payload lost its position behind the active hello suffix");
     advance(0);
     require(writes == 4 && checkOutputHello(100) == length + 10 && output_size == length + 13 &&
@@ -1753,7 +1769,7 @@ static void tlsHelloSelectionAndOwnership(void)
     require(writes == 1, "first cut delay did not start at completion");
     consumerPause();
     advance(10000);
-    require(writes == 1 && source_paused && ! state()->timer, "second TLS cut ignored a consumer Pause");
+    require(writes == 1 && source_paused && ! timerPending(), "second TLS cut ignored a consumer Pause");
     tunnelReleaseInput(next, line, true);
     settleJobs();
     require(writes == 3 && checkOutputHello(100) == length + 10 && ! source_paused,
@@ -1777,7 +1793,7 @@ static void tlsHelloSelectionAndOwnership(void)
         if (event == 2)
             on_payload = signalSourceClose;
         sendBytes(hello_wire, length);
-        require(writes == 1 && (event == 2 || state()->timer_kind == kStreamFragmenterTimerDelay),
+        require(writes == 1 && (event == 2 || delayTimerPending()),
                 "partial rewritten hello did not retain its next cut");
         if (event == 0)
             sourceClose();

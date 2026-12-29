@@ -9,6 +9,7 @@
  */
 /* PTC receive staging stays owned by the line until deferred delivery. */
 #include "PacketsToConnection/structure.h"
+#include "bridge_task.h"
 #include "capacity.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/lwip/lwip_test_runtime.h"
@@ -43,17 +44,8 @@ typedef struct fixture_s
     bool                      record_credit_output;
 } fixture_t;
 
-typedef struct queued_task_s
-{
-    line_t           *line;
-    tunnel_t         *tunnel;
-    LineTaskFnNoBuf   callback;
-    LineTaskFnWithBuf buffered_callback;
-    sbuf_t           *buffer;
-} queued_task_t;
-
 static fixture_t    *fixture;
-static queued_task_t tasks[1024];
+static bridge_task_t tasks[1024];
 static unsigned      task_count;
 static bool          reject_task;
 static bool          custom_inputs;
@@ -105,7 +97,7 @@ line_task_submit_result_e __wrap_lineScheduleTask(line_t *line, LineTaskFnNoBuf 
         return kLineTaskSubmitRejectedSettled;
     twfRequire(task_count < ARRAY_SIZE(tasks), "receive task queue overflow");
     lineRef(line);
-    tasks[task_count++] = (queued_task_t) {.line = line, .tunnel = tunnel, .callback = callback};
+    tasks[task_count++] = (bridge_task_t) {.line = line, .owner = tunnel, .run = callback};
     return kLineTaskSubmitAcceptedAsync;
 }
 
@@ -122,8 +114,7 @@ line_task_submit_result_e __wrap_lineScheduleTaskWithBuf(line_t *line, LineTaskF
     }
     twfRequire(task_count < ARRAY_SIZE(tasks), "buffered receive task queue overflow");
     lineRef(line);
-    tasks[task_count++] =
-        (queued_task_t) {.line = line, .tunnel = tunnel, .buffered_callback = callback, .buffer = buffer};
+    tasks[task_count++] = (bridge_task_t) {.line = line, .owner = tunnel, .deliver = callback, .buf = buffer};
     return kLineTaskSubmitAcceptedAsync;
 }
 
@@ -131,17 +122,10 @@ static void runTask(void)
 {
     twfRequire(task_count != 0, "no deferred task to run");
     twfRequire(wwLwipEngineCurrent() == NULL, "receive delivery reentered the active stack");
-    const queued_task_t task = tasks[0];
+    bridge_task_t task = tasks[0];
     memmove(tasks, tasks + 1, --task_count * sizeof(tasks[0]));
-    if (tunnelDispatchAdmitCallback(task.line, task.tunnel))
-    {
-        if (task.buffer != NULL)
-            task.buffered_callback(task.tunnel, task.line, task.buffer);
-        else
-            task.callback(task.tunnel, task.line);
-    }
-    else if (task.buffer != NULL)
-        lineReuseBuffer(task.line, task.buffer);
+    if (! tunnelRunRoot(task.owner, task.line, bridgeTask, &task) && task.buf)
+        lineReuseBuffer(task.line, task.buf);
     lineUnref(task.line);
 }
 
@@ -376,7 +360,8 @@ static void teardown(fixture_t *f)
 
 static void pauseService(fixture_t *f)
 {
-    twfRequire(ptcEnsureNextInit(f->ptc, f->line, lineGetState(f->line, f->ptc)), "service Init was rejected");
+    runBridgeTask(f->ptc, f->line, ptcOpenLineTask);
+    twfRequire(tunnelCanSend(f->ptc, f->line, true), "service Init was rejected");
     tunnelHoldPressure(f->next, f->line, true);
 }
 
@@ -465,7 +450,8 @@ static void caseCreditWaitsForPayload(bool close)
     fixture_t f;
     setup(&f);
     ptc_lstate_t *ls = lineGetState(f.line, f.ptc);
-    twfRequire(ptcEnsureNextInit(f.ptc, f.line, ls), "service Init was rejected");
+    runBridgeTask(f.ptc, f.line, ptcOpenLineTask);
+    twfRequire(tunnelCanSend(f.ptc, f.line, true), "service Init was rejected");
     tunnelHoldUpstreamInput(f.next, f.line);
     for (unsigned i = 0; i < TCP_WND / 8192; ++i)
         submit(8192);
@@ -606,7 +592,8 @@ static void caseWindowAndFin(bool blocked)
     if (blocked)
         f.next->fnInitU = queueServiceEst;
     wloopEnterOperation();
-    twfRequire(ptcEnsureNextInit(f.ptc, f.line, ls), "service Init was rejected");
+    runBridgeTask(f.ptc, f.line, ptcOpenLineTask);
+    twfRequire(tunnelCanSend(f.ptc, f.line, true), "service Init was rejected");
     if (blocked)
     {
         // The three handoffs queue behind Est within the same worker
@@ -662,7 +649,8 @@ static void caseDetachedReceiveCredit(bool paused, bool retry_first)
     ww_lwip_engine_t *previous;
     if (retry_first)
     {
-        twfRequire(ptcEnsureNextInit(f.ptc, f.line, ls), "retry fixture service Init failed");
+        runBridgeTask(f.ptc, f.line, ptcOpenLineTask);
+        twfRequire(tunnelCanSend(f.ptc, f.line, true), "retry fixture service Init failed");
         enableCreditOutput(&f);
         twfRequire(wwLwipEngineEnter(f.engine, &previous), "retry fixture engine entry failed");
         ls->tcp_pcb->snd_buf = 0;
@@ -740,7 +728,7 @@ static void caseBoundAndCancellation(void)
     twfRequire(task_count == 1 && ls->rx_uncredited == TCP_WND, "bound refusal changed task/credit ownership");
     /* Cancel the scheduler's reference before owner Stop, without entering line
      * state or touching the owner's staging storage from cancellation. */
-    const queued_task_t canceled = tasks[--task_count];
+    const bridge_task_t canceled = tasks[--task_count];
     testWorkerBindWID(kInvalidWID);
     lineUnref(canceled.line);
     testWorkerBindWID(0);
@@ -917,7 +905,7 @@ static void caseReuseCancellation(bool foreign_cancel)
     twfRequire(task_count == 1 && g_twf_buffers.live_count == 1, "adopted receive did not have one owner/task");
     if (foreign_cancel)
     {
-        const queued_task_t canceled = tasks[--task_count];
+        const bridge_task_t canceled = tasks[--task_count];
         testWorkerBindWID(kInvalidWID);
         lineUnref(canceled.line);
         testWorkerBindWID(0);

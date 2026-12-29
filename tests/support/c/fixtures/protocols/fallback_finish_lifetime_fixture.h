@@ -70,11 +70,9 @@ static fallback_finish_scheduled_task_t g_fallback_finish_task;
 
 /* A classified transcript belongs to the receiving slot. Match the production
  * authentication turn instead of invoking a helper with an unprotected view. */
-static inline void fallbackFixtureTurn(tunnel_t *owner, line_t *line, TunnelDrainFn run, void *arg)
+static inline void fallbackFixtureTurn(tunnel_t *owner, line_t *line, TunnelCallbackFn run, void *arg)
 {
-    tunnel_drain_t token = {0};
-    twfRequire(tunnelRetainDrain(owner, line, &token), "fallback turn registration failed");
-    twfRequire(tunnelRunDrain(&token, run, arg), "fallback turn was not admitted");
+    twfRequire(tunnelRunRoot(owner, line, run, arg), "fallback turn was not admitted");
 }
 
 static fallback_finish_fixture_t *fallbackFinishFixture(tunnel_t *t)
@@ -237,20 +235,22 @@ line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, Lin
     return delay_ms == 0 ? kLineTaskSubmitAcceptedAsync : kLineTaskSubmitTimerArmed;
 }
 
+static void fallbackFinishInvokeTask(void *context)
+{
+    const fallback_finish_scheduled_task_t *task = context;
+    task->callback(task->tunnel, task->line);
+}
+
 static void fallbackFinishDriveDelayedTask(void)
 {
     twfRequire(g_fallback_finish_task.pending, "the test expected a delayed fallback task");
 
-    const fallback_finish_scheduled_task_t task = g_fallback_finish_task;
+    fallback_finish_scheduled_task_t task = g_fallback_finish_task;
     memoryZero(&g_fallback_finish_task, sizeof(g_fallback_finish_task));
 
     wloop_t *loop = getWorkerLoop(lineGetWID(task.line));
     wloopEnterOperation();
-    if (tunnelDispatchAdmitCallback(task.line, task.tunnel))
-    {
-        task.callback(task.tunnel, task.line);
-    }
-    else if (task.on_cancel != NULL)
+    if (! tunnelRunRoot(task.tunnel, task.line, fallbackFinishInvokeTask, &task) && task.on_cancel != NULL)
     {
         task.on_cancel(task.tunnel,
                        task.line,

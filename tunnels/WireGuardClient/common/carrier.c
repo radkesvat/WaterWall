@@ -72,12 +72,20 @@ bool wireguardclientCarrierWritable(wireguardclient_tstate_t *state)
     return *phase == kCarrierOpen && ! tunnelConsumerPaused(state->tunnel, state->carrier, true);
 }
 
+static void startCarrier(void *userdata)
+{
+    wireguardclient_tstate_t *state = userdata;
+    tunnelNextUpstreamInit(state->tunnel, state->carrier);
+    // Register the readiness wait before any response to Init can run.
+    discard settleCarrier(state);
+}
+
 line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state)
 {
     assert(currentThreadOwnsWorker(0));
     line_t *line = state->carrier;
-    if (LIKELY(line != NULL))
-        return settleCarrier(state) ? line : NULL;
+    if (line)
+        return line;
     const uint32_t now = getTickMS();
     if (! atomicLoad(&state->dispatch.open) ||
         (state->attempted && now - state->last_attempt < kCarrierRetryIntervalMs))
@@ -95,7 +103,11 @@ line_t *wireguardclientEnsureCarrier(wireguardclient_tstate_t *state)
     wireguardclient_carrier_phase_t *phase = lineGetState(line, state->tunnel);
     *phase                                 = kCarrierStarting;
     addresscontextCopy(lineGetDestinationAddressContext(line), &state->endpoint);
-    if (! lineCallWithRef(line, tunnelNextUpstreamInit, state->tunnel))
+    // Both the maintenance timer and the force-queued packet job are independent roots.
+    if (! tunnelRunRoot(state->tunnel, line, startCarrier, state))
+    {
+        tunnelCloseFrom(state->tunnel, line);
         return NULL;
-    return state->carrier == line && settleCarrier(state) ? line : NULL;
+    }
+    return state->carrier;
 }

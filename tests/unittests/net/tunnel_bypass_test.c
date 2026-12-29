@@ -12,6 +12,7 @@
 #include "wwapi.h"
 
 #include "fixtures/packet_workers.h"
+#include "net/tunnel_dispatch.h"
 #include "net/tunnel_progress.h"
 #include "wloop_internal.h"
 
@@ -985,7 +986,12 @@ static void testRetirementOwnership(tunnel_t **path, line_t *line)
     }
 }
 
-/* Neither registration nor Init may use a different chain's slots,
+static void countCallback(void *context)
+{
+    ++*(unsigned *) context;
+}
+
+/* Neither registration, independent entry nor Init may use a different chain's slots,
  * even when both pairs have identical indices and reciprocal edges. */
 static void testRejectsForeignChain(void)
 {
@@ -1011,6 +1017,19 @@ static void testRejectsForeignChain(void)
     lineReleaseUnregistered(raw);
 
     line_t *line  = twfObservedLine(pairs[0][0]);
+    tunnel_drain_t drain   = {0};
+    unsigned       calls   = 0;
+    tunnel_t      *wrong[] = {pairs[1][0], &unindexed};
+    for (unsigned i = 0; i < ARRAY_SIZE(wrong); ++i)
+    {
+        require(! tunnelRetainDrain(wrong[i], line, &drain) && ! drain.line,
+                "an unrelated owner retained the creator's drain");
+        require(! lineCanStartWork(line, wrong[i]) && ! tunnelDispatchAdmitCallback(line, wrong[i]) &&
+                    ! tunnelRunRoot(wrong[i], line, countCallback, &calls),
+                "a matching index admitted the wrong callback owner");
+    }
+    require(tunnelRetainDrain(pairs[0][0], line, &drain) && tunnelRunDrain(&drain, countCallback, &calls) && calls == 1,
+            "rejected callbacks interfered with the creator's drain");
     pid_t   child = fork();
     require(child >= 0, "could not fork mismatched Init test");
     if (child == 0)

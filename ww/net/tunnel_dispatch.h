@@ -14,9 +14,12 @@ enum
 void tunnelDispatchQuiesce(worker_t *worker);
 void tunnelDispatchDrain(worker_t *worker);
 
-/* Owner worker. Admit a fresh operation on a normal line, including a
- * timer or loop wake. Check each linked owner before using its work.
- * A flow callback or progress callback already has admission on its line. */
+/* Independent root available, regardless of queued events or admission. */
+bool tunnelDispatchCanStartRoot(const line_t *line);
+
+/* Owner worker. Query admission for a linked owner before using its work.
+ * This does not enter a frame. Use tunnelRunRoot or tunnelRunCallback
+ * for independent normal-line protocol entry. */
 bool tunnelDispatchAdmitCallback(line_t *line, tunnel_t *owner);
 
 /* Owner worker. Check only expiry and Abort for an otherwise authorized

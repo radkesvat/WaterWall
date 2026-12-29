@@ -63,7 +63,7 @@ bool hpcDomainResolverPrepare(tunnel_t *resolver, tunnel_t *owner, line_t *l, vo
     discard         user_lstate;
     hpc_tstate_t   *ts = tunnelGetState(owner);
     hps_authority_t authority;
-    if (! hpcAllowed(owner, l) || ! selectAuthority(owner, l, false, &authority))
+    if (! selectAuthority(owner, l, false, &authority))
         return false;
     address_context_t *dest = lineGetDestinationAddressContext(l);
     if (addresscontextDestinationIsPinned(dest))

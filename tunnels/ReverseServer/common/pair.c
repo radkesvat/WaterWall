@@ -79,14 +79,14 @@ static void replayPair(void *userdata)
     if (user->phase != kReverseHalfPaired || ! pairIsActive(t, user_line, reverse_line))
         return;
     reverseserver_lstate_t *spare = lineGetState(reverse_line, t);
-    // Each half receives only upstream callbacks. Replies to these
-    // downstream handoffs and work on the other line wait for our return.
+    // This turn belongs to the user. The reverse leg can have no
+    // runnable work and still require a cross-line queue handoff.
     size_t   bytes     = 0;
     unsigned remaining = 64;
     for (;;)
     {
         if (remaining-- == 0 || bytes >= kTunnelPayloadHandoffBytes || ! tunnelDispatchCanStartBatch(user_line) ||
-            ! tunnelDispatchCanStartBatch(reverse_line))
+            tunnelDispatchHasRunnableEntries(reverse_line))
         {
             reverseserverDrainPair(t, user_line);
             return;
@@ -136,7 +136,7 @@ static void replayPair(void *userdata)
         user->replaying  = reverse_busy;
         spare->replaying = user_busy;
         refreshDestination(spare);
-        if (! tunnelDispatchCanStartBatch(user_line) || ! tunnelDispatchCanStartBatch(reverse_line))
+        if (! tunnelDispatchCanStartBatch(user_line) || tunnelDispatchHasRunnableEntries(reverse_line))
         {
             reverseserverDrainPair(t, user_line);
             return;
@@ -149,10 +149,11 @@ static void replayPair(void *userdata)
 void reverseserverDrainPair(tunnel_t *t, line_t *user_line)
 {
     reverseserver_lstate_t *user = lineGetState(user_line, t);
-    if (wloopDeferPending(&user->wake))
+    if (tunnelWakePending(&user->wake))
         return;
     // A refused wake during quiescence leaves both halves in the worker inventory.
-    discard wloopDefer(getCurrentWorkerLoop(), &user->wake, replayPair, user);
+    const bool scheduled = tunnelDefer(t, user_line, &user->wake, kTunnelWakeOrdinary, replayPair, user);
+    discard    scheduled;
 }
 
 void reverseserverPair(tunnel_t *t, line_t *user_line, line_t *reverse_line)

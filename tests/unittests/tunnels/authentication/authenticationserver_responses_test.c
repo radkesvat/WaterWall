@@ -147,7 +147,7 @@ static void drainOutput(void)
     twfRequire(depth == 0, "cannot drive the loop inside an output callback");
     authenticationserver_lstate_t *ls = lineGetState(line, server);
     for (unsigned i = 0;
-         lineIsAlive(line) && (wloopDeferPending(&ls->response_wake) || lineRunnableEventCount(line) != 0);
+         lineIsAlive(line) && (tunnelWakePending(&ls->response_wake) || lineRunnableEventCount(line) != 0);
          ++i)
     {
         twfRequire(i < 64, "response delivery did not settle");
@@ -590,7 +590,7 @@ static void testResumeWake(bool refuse)
     tunnelReleaseInput(owner, line, false);
     if (refuse)
     {
-        twfRequire(! wloopDeferPending(&ls->response_wake), "release scheduled a response during quiescence");
+        twfRequire(! tunnelWakePending(&ls->response_wake), "release scheduled a response during quiescence");
         tunnelDispatchQuiesce(&env.worker);
         tunnelFailLine(owner, line);
         tunnelDispatchDrain(&env.worker);
@@ -599,7 +599,7 @@ static void testResumeWake(bool refuse)
     }
     else
     {
-        twfRequire(callbacks == limit && wloopDeferPending(&ls->response_wake),
+        twfRequire(callbacks == limit && tunnelWakePending(&ls->response_wake),
                    "writer did not yield at the output limit");
         tunnelCloseFrom(owner, line);
         discard wloopProcessEvents(env.loop, 0);
@@ -633,13 +633,13 @@ static void testExpiredResponseWake(void)
     wloop_deferred_t expire = {0};
     twfRequire(wloopDefer(env.loop, &expire, expireBeforeResponse, line), "could not queue clock change");
     tunnelReleaseDownstreamInput(transport, line);
-    twfRequire(callbacks == limit && wloopDeferPending(&ls->response_wake), "writer did not yield at the output limit");
+    twfRequire(callbacks == limit && tunnelWakePending(&ls->response_wake), "writer did not yield at the output limit");
     tunnelHoldDownstreamInput(transport, line);
     tunnelCloseFrom(owner, line);
     twfRequire(line->close_item && tunnelReceiverPayloadPending(transport, line, true),
                "expected Finish behind blocked transport input");
     twfRequire(lineCanStartWork(line, server) && tunnelConsumerPaused(server, line, false) && ls->reserved_charge &&
-                   wloopDeferPending(&ls->response_wake),
+                   tunnelWakePending(&ls->response_wake),
                "transport did not retain the paused response wake");
     discard wloopProcessEvents(env.loop, 0);
     twfRequire(line->aborting && ! lineIsAlive(line) && callbacks == limit && ! closes,
@@ -663,7 +663,7 @@ static void testBlockedOutput(void)
     twfRequire(! callbacks && tunnelReceiverPayloadPending(owner, line, false) &&
                    ls->active_response_cost.budget == &ls->response_budget &&
                    bufferqueueGetEntryCount(&ls->response_queue) == 1 &&
-                   tunnelNotifyPending(server, line, false, kNotifyDelivery) && ! wloopDeferPending(&ls->response_wake),
+                   tunnelNotifyPending(server, line, false, kNotifyDelivery) && ! tunnelWakePending(&ls->response_wake),
                "blocked reply lost its reservation or polled");
     twfReleasePayload(&gate);
     drainOutput();
@@ -688,16 +688,16 @@ static void testBlockedResponseSuffix(bool pause)
     sbuf_t      *response             = bufferpoolGetBestFit(env.pool, length, 64);
     memorySet(sbufAppendSpaceInPlace(response, length), 'x', length);
     twfRequire(bufferqueueTryPushBack(&ls->response_queue, &response), "queue response behind a held input");
-    authenticationserverResponseWritable(server, line);
+    twfRequire(tunnelYieldWriter(server, line, false) == kTunnelFlowWaiting, "response writer turn refused");
     twfRequire(lineCanStartWork(line, server) && callbacks == 1 && ls->active_response &&
                    sbufGetLength(ls->active_response) == 3 && ! lineQueuedCost(line, false).charge &&
-                   ! wloopDeferPending(&ls->response_wake) && tunnelRetryPending(server, line, false),
+                   ! tunnelWakePending(&ls->response_wake) && tunnelRetryPending(server, line, false),
                "the writer lost its private suffix or polled a closed gate");
     if (pause)
     {
         tunnelHoldPressure(owner, line, false); // Open the gate but keep pressure.
         discard wloopProcessEvents(env.loop, 0);
-        twfRequire(callbacks == 1 && tunnelRetryPending(server, line, false) && ! wloopDeferPending(&ls->response_wake),
+        twfRequire(callbacks == 1 && tunnelRetryPending(server, line, false) && ! tunnelWakePending(&ls->response_wake),
                    "opening the gate released a paused writer or started polling");
     }
     tunnelReleaseDownstreamInput(owner, line);
@@ -728,7 +728,7 @@ static void testMaximumAndReentry(bool paused, bool finish)
     pause_once     = true;
     nested_request = ! finish;
     close_once     = finish;
-    authenticationserverResponseWritable(server, line);
+    twfRequire(tunnelYieldWriter(server, line, false) == kTunnelFlowWaiting, "response writer turn refused");
     twfRequire(lineIsAlive(line) == (! finish || paused), "response writer mishandled a closing endpoint");
     if (paused)
         tunnelReleaseInput(owner, line, false);
@@ -784,7 +784,7 @@ static void testEndpointRetiresBeforeOwnerFinish(void)
         sbufGetMutablePtr(response)[0] = (uint8_t) i;
         twfRequire(bufferqueueTryPushBack(&ls->response_queue, &response), "could not queue test response");
     }
-    authenticationserverResponseWritable(server, line);
+    twfRequire(tunnelYieldWriter(server, line, false) == kTunnelFlowWaiting, "response writer turn refused");
     twfRequire(lineIsAlive(line) && ! lineTunnelIsAttached(line, server) && callbacks == 1 && closes == 0,
                "endpoint continued after its transport closed");
     drainOutput();

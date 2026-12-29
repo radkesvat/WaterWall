@@ -9,7 +9,11 @@ enum
     kApiOutputChunk = 16 * 1024
 };
 
-static void sessionTimer(wtimer_t *timer);
+static void continueSession(void *userdata)
+{
+    apiserver_lstate_t *ls = userdata;
+    apiserverProgress(ls->tunnel, ls->line);
+}
 
 static const char *dispatchError(node_api_dispatch_status_t status)
 {
@@ -82,7 +86,6 @@ static uint64_t minimum(uint64_t current, uint64_t value)
 
 bool apiserverArmTimer(apiserver_lstate_t *ls)
 {
-    assert(! ls->quiesced);
     uint64_t now = nodeApiNowMs();
     uint64_t due = UINT64_MAX;
     due          = minimum(due, ls->frame_deadline);
@@ -94,40 +97,20 @@ bool apiserverArmTimer(apiserver_lstate_t *ls)
     if (due == UINT64_MAX)
     {
         /* A bounded turn can leave only raw input for its continuation. */
-        wtimerDeleteAndClear(&ls->timer);
+        tunnelWakeCancel(&ls->deadline);
         return true;
     }
     uint64_t wait = due > now ? due - now : 1;
     if (wait > UINT32_MAX)
         wait = UINT32_MAX;
-    wloop_t *loop = getWorkerLoop(lineGetWID(ls->line));
-    if (ls->timer)
+    if (tunnelWakePending(&ls->deadline))
     {
-        /* Reset uses the owner's cached time, including outside loop dispatch.
-         * It also suppresses an obsolete due-pending delivery. */
-        wloopUpdateTime(loop);
-        return wtimerReset(ls->timer, (uint32_t) wait);
+        // Reset uses cached loop time and suppresses a pending obsolete expiry.
+        wloopUpdateTime(getCurrentWorkerLoop());
+        return tunnelTimerReset(&ls->deadline, (uint32_t) wait);
     }
-    ls->timer = wtimerAdd(loop, sessionTimer, (uint32_t) wait, 1);
-    if (! ls->timer)
-        return false;
-    weventSetUserData(ls->timer, ls);
-    return true;
-}
-
-/* Session cleanup cancels the timer and continuation on the owner.
- * The return hop can still retire before its Finish reaches the gateway. */
-static void continueSession(void *userdata)
-{
-    apiserver_lstate_t *ls = userdata;
-    if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
-        return;
-    // A deferral or job completion has no input view. Let WW supply one
-    // on a protected turn, preserving the existing per-loop quantum.
-    if (! ls->input_fragments)
-        apiserverProgress(ls->tunnel, ls->line);
-    else if (! tunnelRequestTurn(ls->tunnel, ls->line, true, false))
-        tunnelFailLine(ls->tunnel, ls->line);
+    return tunnelTimerArm(
+        ls->tunnel, ls->line, &ls->deadline, (uint32_t) wait, false, kTunnelWakeOrdinary, continueSession, ls);
 }
 
 static bool scheduleRunnableWork(apiserver_lstate_t *ls)
@@ -144,7 +127,7 @@ static bool scheduleRunnableWork(apiserver_lstate_t *ls)
     if (! parse_more && request_ready && ! tunnelDispatchHasRunnableEntries(ls->line) &&
         tunnelPayloadPending(ls->line, false))
         return tunnelNotifyDelivery(ls->tunnel, ls->line, false, false);
-    return wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->continuation, continueSession, ls);
+    return tunnelDefer(ls->tunnel, ls->line, &ls->continuation, kTunnelWakeOrdinary, continueSession, ls);
 }
 
 static bool checkDeadlines(apiserver_lstate_t *ls)
@@ -255,14 +238,12 @@ static bool clientAttached(apiserver_lstate_t *ls)
 void apiserverProgress(tunnel_t *t, line_t *line)
 {
     apiserver_lstate_t *ls = lineGetState(line, t);
-    if (ls->quiesced || ! clientAttached(ls))
+    if (! clientAttached(ls))
         return;
     /* This call services the pending turn. Any remaining work must yield to
      * a new snapshot, even if the old continuation was already captured. */
     tunnelCancelNotify(t, line, false, kNotifyDelivery);
-    tunnelCancelNotify(t, line, true, kNotifyTurn);
-    if (wloopDeferPending(&ls->continuation))
-        discard wloopDeferCancel(getWorkerLoop(lineGetWID(line)), &ls->continuation);
+    tunnelWakeCancel(&ls->continuation);
     bool good = checkDeadlines(ls) && (! ls->input_fragments || apiserverParseInput(ls, tunnelInput(t, line, true)));
     size_t   output_bytes = 0;
     unsigned responses    = 0;
@@ -335,12 +316,29 @@ void apiserverProgress(tunnel_t *t, line_t *line)
     }
 }
 
-static void sessionTimer(wtimer_t *timer)
+typedef struct
 {
-    apiserver_lstate_t *ls = weventGetUserdata(timer);
-    assert(ls && ls->timer == timer);
-    ls->timer = NULL; /* Due one-shot belongs to pending-event reclamation. */
-    continueSession(ls);
+    apiserver_lstate_t     *session;
+    const node_api_reply_t *reply;
+} api_completion_t;
+
+static void completeSession(void *userdata)
+{
+    const api_completion_t *completion = userdata;
+    apiserver_lstate_t     *ls         = completion->session;
+    const node_api_reply_t *reply      = completion->reply;
+    if (! clientAttached(ls))
+        return;
+    node_api_job_t *job = ls->job;
+    ls->job             = NULL;
+    nodeApiJobRelease(job); /* Completion still owns its independent job reference. */
+    if (! apiserverPublishResponse(
+            ls, dispatchError(reply->status), reply->operation, reply->result_code, reply->body, reply->body_size))
+    {
+        tunnelFailLine(ls->tunnel, ls->line);
+        return;
+    }
+    apiserverProgress(ls->tunnel, ls->line);
 }
 
 void apiserverComplete(void *context, uint64_t session, uint64_t request, const node_api_reply_t *reply)
@@ -352,19 +350,9 @@ void apiserverComplete(void *context, uint64_t session, uint64_t request, const 
     for (; ls; ls = ls->next)
         if (ls->session_token == session)
             break;
-    if (! ls || ls->request_token != request || ! ls->job || ls->quiesced ||
-        ! tunnelDispatchAdmitCallback(ls->line, t) || ! clientAttached(ls))
+    if (! ls || ls->request_token != request || ! ls->job)
         return;
-    node_api_job_t *job = ls->job;
-    ls->job             = NULL;
-    nodeApiJobRelease(job); /* Completion still owns its independent job reference. */
-    line_t *line = ls->line;
-    if (! apiserverPublishResponse(
-            ls, dispatchError(reply->status), reply->operation, reply->result_code, reply->body, reply->body_size))
-    {
-        tunnelFailLine(t, line);
-        return;
-    }
-    /* Encoding the reply above cannot call out or replace the session. */
-    continueSession(ls);
+    // Completion always arrives by worker message. The reply is borrowed until this call returns.
+    api_completion_t completion = {.session = ls, .reply = reply};
+    discard          tunnelRunRoot(t, ls->line, completeSession, &completion);
 }

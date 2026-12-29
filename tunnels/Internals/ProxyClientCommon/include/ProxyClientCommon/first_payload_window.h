@@ -15,8 +15,8 @@ typedef enum first_payload_window_event_e
     kFirstPayloadWindowRearmFailed
 } first_payload_window_event_t;
 
-/* Both notifications run with the timer slot cleared and may destroy the window
- * and its containing owner. The helper touches neither after calling out. */
+/* Both notifications run in the sending slot's protected frame. The
+ * one-shot has detached and the callback can retire its owner. */
 typedef void (*FirstPayloadWindowNotifyFn)(void *owner, first_payload_window_event_t event);
 
 /* Embedded at a stable address in the client's line state. Zero is idle; all
@@ -24,7 +24,9 @@ typedef void (*FirstPayloadWindowNotifyFn)(void *owner, first_payload_window_eve
  * owns only its timer, never a line or line reference. Fields are private. */
 typedef struct first_payload_window_s
 {
-    wtimer_t                  *timer;
+    tunnel_wake_t              wake;
+    tunnel_t                  *tunnel;
+    line_t                    *line;
     uint64_t                   deadline_us;
     FirstPayloadWindowNotifyFn notify;
     void                      *owner;
@@ -42,8 +44,9 @@ void firstPayloadWindowStart(first_payload_window_t *window, wloop_t *loop, uint
  * ArmFailed leaves no timer, and Armed retains notify/owner until expiry or
  * cancellation. The node handles initial arm and asynchronous rearm refusal.
  * Notify may receive a nullable owner if the caller needs no context. */
-WW_MUST_USE first_payload_window_arm_result_t firstPayloadWindowArm(first_payload_window_t *window, wloop_t *loop,
-                                                                    FirstPayloadWindowNotifyFn notify, void *owner);
+WW_MUST_USE first_payload_window_arm_result_t firstPayloadWindowArm(first_payload_window_t *window, tunnel_t *t,
+                                                                    line_t *line, FirstPayloadWindowNotifyFn notify,
+                                                                    void *owner);
 
 static inline bool firstPayloadWindowIsDue(const first_payload_window_t *window)
 {
@@ -52,7 +55,6 @@ static inline bool firstPayloadWindowIsDue(const first_payload_window_t *window)
 }
 
 /* Idempotent, including zero/unstarted state and notification callbacks. Clears
- * the due latch even with no timer. Request commitment and teardown must cancel
- * before discarding the containing state. Quiesced handles remain deletable on
- * the owner worker while its loop is alive. Does not restart the window. */
+ * the due latch on request commitment. WW cancels outstanding timers when
+ * retiring a slot or quiescing its worker. */
 void firstPayloadWindowCancel(first_payload_window_t *window);

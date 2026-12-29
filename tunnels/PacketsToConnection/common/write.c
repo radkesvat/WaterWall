@@ -194,12 +194,14 @@ void ptcWriteRetryTask(tunnel_t *t, line_t *l)
 {
     ptc_lstate_t *ls       = lineGetState(l, t);
     ls->write_retry_queued = false;
-    wwLwipBridgeRunWriter(t, l, ptcRetryWriter);
+    ptcRetryWriter(ls);
 }
 
-void ptcRetryWriter(tunnel_t *t, line_t *l)
+void ptcRetryWriter(void *userdata)
 {
-    ptc_lstate_t *ls = lineGetState(l, t);
+    ptc_lstate_t *ls = userdata;
+    tunnel_t     *t  = ls->tunnel;
+    line_t       *l  = ls->line;
     if (ls->tcp_pcb == NULL)
         return;
 

@@ -2,25 +2,16 @@
 #include "internal.h"
 #include "tunnel_dispatch.h"
 
-/* The caller supplies a flow frame or a physical timer-root reference. */
-static void sendDueRequest(tunnel_t *t, line_t *l, bool independent)
+static void sendDueRequest(tunnel_t *t, line_t *l)
 {
     trojanclient_lstate_t *ls = lineGetState(l, t);
     if (ls->request_sent || ! firstPayloadWindowIsDue(&ls->first_payload))
         return;
 
-    const bool direct = ls->kind == kTrojanClientLineKindDirect;
     if (UNLIKELY(! trojanclientSendInitialRequest(t, l, ls, NULL)))
-    {
         tunnelCloseFrom(t, l);
-        return;
-    }
-    if (! direct)
-        return;
-    // A timer write can admit an upload that yields mid-item. Its last Payload takes over.
-    if (independent && (! lineCanStartWork(l, t) || tunnelInputHasItem(t, l, true)))
-        return;
-    tunnelMakeTransparent(t, l);
+    else if (ls->kind == kTrojanClientLineKindDirect)
+        tunnelMakeTransparent(t, l);
 }
 
 void trojanclientSendIdleHeader(trojanclient_lstate_t *ls)
@@ -31,16 +22,12 @@ void trojanclientSendIdleHeader(trojanclient_lstate_t *ls)
         return;
     if (ls->kind == kTrojanClientLineKindUdpCarrier && ! proxyClientIdleCarrierReady(t, line, ls->application_line))
         return;
-    lineRef(line);
-    sendDueRequest(t, line, true);
-    lineUnref(line);
+    sendDueRequest(t, line);
 }
 
 static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t event)
 {
     trojanclient_lstate_t *ls = owner;
-    if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
-        return;
     if (event == kFirstPayloadWindowDue)
         trojanclientSendIdleHeader(ls);
     else
@@ -64,10 +51,10 @@ void trojanclientStartNext(tunnel_t *t, line_t *l, line_t *application)
     assert(! ls->request_sent);
     wloop_t *loop = getWorkerLoop(lineGetWID(l));
     firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
-    switch (firstPayloadWindowArm(&ls->first_payload, loop, firstPayloadWindowNotified, ls))
+    switch (firstPayloadWindowArm(&ls->first_payload, t, l, firstPayloadWindowNotified, ls))
     {
     case kFirstPayloadWindowArmDue:
-        sendDueRequest(t, l, false);
+        sendDueRequest(t, l);
         break;
     case kFirstPayloadWindowArmFailed:
         tunnelCloseFrom(t, l);

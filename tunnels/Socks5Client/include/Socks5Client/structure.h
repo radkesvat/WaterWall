@@ -62,7 +62,7 @@ typedef struct socks5client_lstate_s
     line_t           *udp_line;
     address_context_t target_addr;
     // UDP uses configurable burst thresholds and two independent transports.
-    wloop_deferred_t         wake;
+    tunnel_wake_t            wake;
     buffer_budget_t          pending_budget;
     buffer_queue_t           pending_up;
     socks5client_phase_t     phase;

@@ -2,6 +2,7 @@
  * Real worker queue, control lines, timers and parsing with a controlled clock. */
 #include "AuthenticationClient/structure.h"
 #include "application_shutdown.h"
+#include "control_turn.h"
 #include "tunnel_flow_advanced.h"
 #include "tunnel_progress.h"
 #define TWF_CUSTOM_PROCESS_API_WRAPS
@@ -72,12 +73,6 @@ static const char      *authentication_secret;
 static char            *authentication_text;
 static size_t           authentication_secret_length, authentication_text_length;
 static unsigned         wiped_json_secrets, wiped_texts, forwarded_authentication;
-
-/* Private send/rollback seams exercise capacity released before wire delivery. */
-bool authenticationclientSendRequest(tunnel_t *t, uint8_t request_type, const uint8_t *request_data,
-                                     uint32_t request_data_len);
-void authenticationclientRemovePendingById(tunnel_t *t, uint32_t correlation_id);
-bool authenticationclientLiveSession(tunnel_t *t, uint64_t server_ms, uint32_t interval_ms, uint64_t received_at_ms);
 
 char *__real_cJSON_PrintUnformatted(const cJSON *json);
 char *__wrap_cJSON_PrintUnformatted(const cJSON *json);
@@ -257,9 +252,9 @@ static void teardown(void)
     twfRequire(! ts->reconnect_work_pending, "cancellation retained retry latch");
     authenticationclientTunnelOnWorkerQuiesce(client, 0, wwLifecycleProcessShutdown());
     authenticationclientTunnelOnWorkerStop(client, 0, wwLifecycleProcessShutdown());
-    twfRequire(ts->control_line == NULL && ts->request_timer == NULL && ts->reconnect_timer == NULL &&
-                   ts->progress_timer == NULL && ts->live.timer == NULL && ts->live.rows == NULL &&
-                   ! wloopDeferPending(&ts->live.continuation),
+    twfRequire(ts->control_line == NULL && ! tunnelWakePending(&ts->request_timer) && ts->reconnect_timer == NULL &&
+                   ! tunnelWakePending(&ts->progress_timer) && ! tunnelWakePending(&ts->live.timer) &&
+                   ts->live.rows == NULL && ! tunnelWakePending(&ts->live.continuation),
                "stop left control resources alive");
     memoryFree(ts->pending_requests);
     cJSON_free(ts->pending_batch);
@@ -363,8 +358,8 @@ static void openFromWake(wevent_t *event)
     discard event;
     authenticationclientOpenControlLine(client);
     authenticationclient_tstate_t *ts = tunnelGetState(client);
-    twfRequire(inits == 1 && ts->control_line && ! ts->write_admitted && ! ts->pending_count && ! ts->request_timer &&
-                   ! sends,
+    twfRequire(inits == 1 && ts->control_line && ! ts->write_admitted && ! ts->pending_count &&
+                   ! tunnelWakePending(&ts->request_timer) && ! sends,
                "Authenticate or its deadline overtook queued control-line startup");
 }
 
@@ -383,25 +378,25 @@ static void testControlLineWake(void)
                    "control-line wake did not run");
         twfAdapterYieldFinish(&pending);
         if (establish)
-            twfRequire(! ts->connected && ! sends && ts->request_timer && ts->pending_count == 1 &&
+            twfRequire(! ts->connected && ! sends && tunnelWakePending(&ts->request_timer) && ts->pending_count == 1 &&
                            tunnelPayloadPending(ts->control_line, true),
                        "pending Est delayed Authenticate submission or its request deadline");
         else
-            twfRequire(! sends && ! ts->request_timer && ! ts->pending_count,
+            twfRequire(! sends && ! tunnelWakePending(&ts->request_timer) && ! ts->pending_count,
                        "refusal or active pressure admitted a control request");
         pump(0);
         if (fail_init)
-            twfRequire(! ts->control_line && ts->reconnect_timer && ! sends && ! ts->request_timer,
+            twfRequire(! ts->control_line && ts->reconnect_timer && ! sends && ! tunnelWakePending(&ts->request_timer),
                        "a rejected control line published a request or lost its retry");
         else
         {
             if (pause_init)
             {
-                twfRequire(ts->write_paused && ! sends && ! ts->request_timer,
+                twfRequire(ts->write_paused && ! sends && ! tunnelWakePending(&ts->request_timer),
                            "a paused control line started Authenticate");
                 tunnelReleaseInput(transport, ts->control_line, true);
             }
-            twfRequire(sends == 1 && ts->pending_count == 1 && ts->request_timer &&
+            twfRequire(sends == 1 && ts->pending_count == 1 && tunnelWakePending(&ts->request_timer) &&
                            last_type == kAuthenticationClientRequestTypeAuthenticate,
                        "control line missed or duplicated its first request");
         }
@@ -428,11 +423,11 @@ static void testControlGenerationReplacement(void)
                "Abort retained control generation or its wake");
     pump(0);
     twfAdapterYieldFinish(&pending);
-    twfRequire(ts->control_line && ts->control_line != old && ts->write_paused && ! sends && ! ts->request_timer &&
-                   ! ts->pending_count,
+    twfRequire(ts->control_line && ts->control_line != old && ts->write_paused && ! sends &&
+                   ! tunnelWakePending(&ts->request_timer) && ! ts->pending_count,
                "stale control decision authorized a replacement");
     tunnelReleaseInput(transport, ts->control_line, true);
-    twfRequire(sends == 1 && ts->pending_count == 1 && ts->request_timer &&
+    twfRequire(sends == 1 && ts->pending_count == 1 && tunnelWakePending(&ts->request_timer) &&
                    last_type == kAuthenticationClientRequestTypeAuthenticate,
                "new control generation did not authenticate exactly once");
     twfReleaseObservedLine(old);
@@ -484,7 +479,7 @@ static void testDeadlinesAndMalformed(void)
     authenticationclient_tstate_t *ts = setup();
     authenticationclientOpenControlLine(client);
     twfRequire(! ts->connected && sends == 1 && last_type == kAuthenticationClientRequestTypeAuthenticate &&
-                   ts->request_timer != NULL && ts->pending_count == 1,
+                   tunnelWakePending(&ts->request_timer) && ts->pending_count == 1,
                "Authenticate did not start its independent deadline before Est");
     pump(99);
     twfRequire(finishes == 0, "request expired early");
@@ -497,10 +492,10 @@ static void testDeadlinesAndMalformed(void)
     openAuthenticated(ts);
     /* Model an authenticated session whose required initial pull completed. */
     ts->pull_requested = ts->pull_required = false;
-    twfRequire(authenticationclientSendPing(client), "first manual request failed");
+    twfRequire(authTestSendPing(client), "first manual request failed");
     uint32_t first = last_id;
     pump(50);
-    twfRequire(authenticationclientSendPing(client), "second manual request failed");
+    twfRequire(authTestSendPing(client), "second manual request failed");
     reply(25, first, true);
     twfRequire(ts->pending_count == 1, "reply settled another request");
     pump(50);
@@ -512,9 +507,9 @@ static void testDeadlinesAndMalformed(void)
     ts = setup();
     openAuthenticated(ts);
     ts->pull_requested = ts->pull_required = false;
-    twfRequire(authenticationclientSendPing(client), "early request failed");
+    twfRequire(authTestSendPing(client), "early request failed");
     pump(50);
-    twfRequire(authenticationclientSendPing(client), "later request failed");
+    twfRequire(authTestSendPing(client), "later request failed");
     pump(50);
     twfRequire(finishes == 1, "later request postponed an earlier deadline");
     teardown();
@@ -524,7 +519,7 @@ static void testDeadlinesAndMalformed(void)
     establish              = true;
     authenticationclientOpenControlLine(client);
     pump(200000);
-    twfRequire(ts->request_timer == NULL && finishes == 0, "zero timeout did not disable watchdog");
+    twfRequire(! tunnelWakePending(&ts->request_timer) && finishes == 0, "zero timeout did not disable watchdog");
     teardown();
     const uint32_t malformed[] = {3, kAuthenticationClientMaxResponsePayload + 17, 17};
     for (unsigned i = 0; i < 3; ++i)
@@ -544,13 +539,28 @@ static void requestPull(void *context)
     authenticationclientRequestPull(context);
 }
 
+static void testPullFromTransport(void)
+{
+    authenticationclient_tstate_t *ts = setup();
+    openAuthenticated(ts);
+    ts->pull_requested = ts->pull_required = false;
+    // A public request on worker 0 can originate inside another slot's callback.
+    twfRequire(tunnelRunRoot(transport, ts->control_line, requestPull, client) && ts->pull_requested && ! sends &&
+                   tunnelWakePending(&ts->progress_timer),
+               "nested pull ran on the transport stack or lost its continuation");
+    pump(1);
+    twfRequire(sends == 1 && ts->pull_in_flight && ! tunnelWakePending(&ts->progress_timer),
+               "nested pull failed to run exactly once on its control line");
+    teardown();
+}
+
 static void testExpiredControlLine(void)
 {
     authenticationclient_tstate_t *ts = setup();
     openAuthenticated(ts);
     ts->pull_requested = ts->pull_required = false;
     ts->request_timeout_ms                 = 0;
-    twfRequire(authenticationclientSendPing(client), "could not start a control request");
+    twfRequire(authTestSendPing(client), "could not start a control request");
     line_t *line = ts->control_line;
     tunnelHoldDownstreamInput(client, line);
     reply(25, last_id, true);
@@ -575,13 +585,13 @@ static void testPausedProgress(void)
     openAuthenticated(ts);
     ts->pull_requested = ts->pull_required = true;
     authenticationclientScheduleSyncProgress(client);
-    twfRequire(ts->progress_timer != NULL, "eligible synchronization did not schedule progress");
+    twfRequire(tunnelWakePending(&ts->progress_timer), "eligible synchronization did not schedule progress");
     tunnelHoldPressure(transport, ts->control_line, true);
     authenticationclientResumeSync(client);
     for (unsigned i = 0; i < 20; ++i)
     {
         pump(1);
-        twfRequire(ts->progress_timer == NULL && ts->pending_count == 0,
+        twfRequire(! tunnelWakePending(&ts->progress_timer) && ts->pending_count == 0,
                    "paused synchronization armed repeated progress work");
     }
     tunnelReleaseInput(transport, ts->control_line, true);
@@ -606,7 +616,7 @@ static void testPendingCapacityProgress(void)
         ts->request_timeout_ms            = mode == 0 ? 0 : 100;
         openAuthenticated(ts);
         ts->pull_requested = ts->pull_required = false;
-        twfRequire(authenticationclientSendPing(client), "capacity Ping failed");
+        twfRequire(authTestSendPing(client), "capacity Ping failed");
         const uint32_t ping     = last_id;
         logger_handler original = getNetworkLoggerHandle();
         loggerSetHandler(getNetworkLogger(), captureCapacityWarning);
@@ -617,15 +627,16 @@ static void testPendingCapacityProgress(void)
             authenticationclientResumeSync(client);
             authenticationclientScheduleSyncProgress(client);
             pump(1);
-            twfRequire(sends == 1 && ts->pending_count == 1 && ts->progress_timer == NULL &&
+            twfRequire(sends == 1 && ts->pending_count == 1 && ! tunnelWakePending(&ts->progress_timer) &&
                            ts->pending_batch == NULL && ts->pull_requested && ts->push_requested,
                        "full pending table sent, rebuilt a batch, lost demand or spun its progress timer");
         }
         loggerSetHandler(getNetworkLogger(), original);
         twfRequire(capacity_warnings == 0, "ordinary pending capacity pressure emitted a warning");
-        wtimer_t *deadline = ts->request_timer;
+        wtimer_t *deadline = ts->request_timer.timer;
         reply(25, ping + 1, true);
-        twfRequire(sends == 1 && ts->pending_count == 1 && ts->progress_timer == NULL && ts->request_timer == deadline,
+        twfRequire(sends == 1 && ts->pending_count == 1 && ! tunnelWakePending(&ts->progress_timer) &&
+                       ts->request_timer.timer == deadline,
                    "stale Pong freed capacity or invented a wakeup");
         if (mode == 2)
         {
@@ -658,9 +669,8 @@ static void testPendingCapacityProgress(void)
     openAuthenticated(ts);
     ts->pull_required                 = false;
     ts->pull_requested                = true;
-    twfRequire(! authenticationclientSendRequest(
-                   client, kAuthenticationClientRequestTypePing, NULL, kAuthenticationClientMaxRequestData + 1U) &&
-                   ts->pending_count == 0 && ts->progress_timer != NULL && sends == 0,
+    twfRequire(! authTestSendPingData(client, NULL, kAuthenticationClientMaxRequestData + 1U) &&
+                   ts->pending_count == 0 && tunnelWakePending(&ts->progress_timer) && sends == 0,
                "local send rollback did not defer a capacity continuation");
     pump(1);
     twfRequire(sends == 1 && ts->pull_in_flight, "rollback continuation lost an explicit ordinary pull");
@@ -671,12 +681,12 @@ static void testPendingCapacityProgress(void)
     ts->pull_required                 = false;
     ts->pull_requested                = true;
     authenticationclientRemovePendingById(client, 999);
-    twfRequire(ts->progress_timer == NULL, "stale rollback correlation invented a continuation");
+    twfRequire(! tunnelWakePending(&ts->progress_timer), "stale rollback correlation invented a continuation");
     authenticationclientScheduleSyncProgress(client);
-    twfRequire(ts->progress_timer != NULL, "ordinary explicit pull was missing from runnable work");
+    twfRequire(tunnelWakePending(&ts->progress_timer), "ordinary explicit pull was missing from runnable work");
     authenticationclientTunnelOnQuiesceRequest(client, wwLifecycleProcessShutdown());
     pump(1);
-    twfRequire(sends == 0 && ts->progress_timer == NULL, "quiescence rearmed capacity continuation");
+    twfRequire(sends == 0 && ! tunnelWakePending(&ts->progress_timer), "quiescence rearmed capacity continuation");
     teardown();
 }
 
@@ -745,7 +755,7 @@ static void testRefusalClassificationAndDiagnostics(void)
     authenticationclient_tstate_t *ts = setup();
     openAuthenticated(ts);
     ts->pull_requested = ts->pull_required = false;
-    twfRequire(authenticationclientSendPing(client), "diagnostic request failed");
+    twfRequire(authTestSendPing(client), "diagnostic request failed");
     uint8_t bytes[160];
     memorySet(bytes, 1, sizeof(bytes));
     const uint8_t special[] = {'\r', '\n', 0x1B, '\t', 0, '\\', 0xC0, 0xFF, 0x7F, 'A'};
@@ -813,7 +823,7 @@ static void testRepeatedSyncBackoff(void)
         authenticationclientResumeSync(client);
         authenticationclientScheduleReconnect(client);
         twfRequire(inits == 0 && ts->pending_count == 0 && ts->sync_retry_not_before_ms == due &&
-                       ts->progress_timer == NULL && ts->reconnect_timer != NULL,
+                       ! tunnelWakePending(&ts->progress_timer) && ts->reconnect_timer != NULL,
                    "direct work bypassed or extended failed-sync backoff");
         delay = min(delay * 2, UINT64_C(60000));
     }
@@ -870,7 +880,7 @@ static void testFirstUseWaitsForPendingCapacity(void)
     ts->users_loaded = ts->clock_loaded = true;
     ts->pull_requested = ts->pull_required = false;
     memset(ts->accounting_epoch, 'a', 64);
-    twfRequire(authenticationclientSendPing(client), "first-use capacity Ping");
+    twfRequire(authTestSendPing(client), "first-use capacity Ping");
     const uint32_t      ping   = last_id;
     const user_handle_t handle = {.user_id = 42, .generation = 1};
     for (unsigned i = 0; i < 20; ++i)
@@ -878,7 +888,8 @@ static void testFirstUseWaitsForPendingCapacity(void)
         twfRequire(authenticationclientUserAddTraffic(client, &handle, 1, 0), "first-use traffic");
         pump(1);
         twfRequire(ts->first_usage_push_requested && ts->first_usage_push_deferred &&
-                       user->runtime.first_usage_push_requested && ts->progress_timer == NULL && sends == 1,
+                       user->runtime.first_usage_push_requested && ! tunnelWakePending(&ts->progress_timer) &&
+                       sends == 1,
                    "pending capacity reset first-use latches or repeatedly scheduled work");
     }
     reply(25, ping, true);
@@ -904,10 +915,10 @@ static void testLiveWindows(void)
     user_t *user = usersLookupByIdentifier(ts->users, 42);
     userActivityAttach(ts->activity, user);
     ts->live_interval_ms = 0;
-    twfRequire(authenticationclientLiveSession(client, 5170, 500, 100000) && ts->live.timer == NULL,
+    twfRequire(authenticationclientLiveSession(client, 5170, 500, 100000) && ! tunnelWakePending(&ts->live.timer),
                "explicitly disabled measurements armed a timer");
     ts->live_interval_ms = 300;
-    twfRequire(authenticationclientLiveSession(client, 5170, 500, 100000) && ts->live.timer == NULL,
+    twfRequire(authenticationclientLiveSession(client, 5170, 500, 100000) && ! tunnelWakePending(&ts->live.timer),
                "unusable grid prevented billing or sent incompatible windows");
     ts->live_interval_ms = UINT32_MAX;
     twfRequire(authenticationclientLiveSession(client, 5170, 500, 100000), "server measurement grid refused");
@@ -948,7 +959,7 @@ static void testLiveWindows(void)
     const uint32_t stale     = last_id;
     discard        userAccountTrafficScaled(user, 40, 50, 2000, 0, NULL);
     pump(1000);
-    twfRequire(sends == 2 && ts->pending_count == 0 && authenticationclientSendPing(client),
+    twfRequire(sends == 2 && ts->pending_count == 0 && authTestSendPing(client),
                "missed boundary replayed traffic or retained a stale sample in the last pending slot");
     reply(25, stale, true);
     twfRequire(ts->pending_count == 1, "late measurement reply retired a reliable request");
@@ -956,8 +967,8 @@ static void testLiveWindows(void)
     reply(25, last_id, true);
     finish_payload = true;
     pump(500);
-    twfRequire(sends == 4 && ts->control_line == NULL && ts->live.timer == NULL &&
-                   ! wloopDeferPending(&ts->live.continuation) && ts->live.rows == NULL,
+    twfRequire(sends == 4 && ts->control_line == NULL && ! tunnelWakePending(&ts->live.timer) &&
+                   ! tunnelWakePending(&ts->live.continuation) && ts->live.rows == NULL,
                "synchronous Finish left a measurement job attached");
     teardown();
 }
@@ -1000,7 +1011,7 @@ static void testMultipartLiveWindow(void)
     reply_type = kAuthenticationClientResponseTypeOk;
     reply(25, last_id, true);
     pump(1);
-    twfRequire(sends == 1 && live->pending && ! wloopDeferPending(&live->continuation),
+    twfRequire(sends == 1 && live->pending && ! tunnelWakePending(&live->continuation),
                "paused continuation wrote or kept polling");
     tunnelReleaseInput(transport, ts->control_line, true);
     pump(0);
@@ -1014,15 +1025,15 @@ static void testMultipartLiveWindow(void)
     for (size_t i = 0; i < ARRAY_SIZE(errors); ++i)
     {
         queueLargeWindow(live);
-        twfRequire(live->pending && wloopDeferPending(&live->continuation), "refusal fixture missing second part");
+        twfRequire(live->pending && tunnelWakePending(&live->continuation), "refusal fixture missing second part");
         errorReply((const uint8_t *) errors[i], (uint32_t) strlen(errors[i]));
-        twfRequire(ts->authenticated && ts->pending_count == 0 && live->timer != NULL && ! live->pending &&
-                       live->rows == NULL && ! wloopDeferPending(&live->continuation),
+        twfRequire(ts->authenticated && ts->pending_count == 0 && tunnelWakePending(&live->timer) && ! live->pending &&
+                       live->rows == NULL && ! tunnelWakePending(&live->continuation),
                    "rejected measurement retained a partial sample or interrupted reliable traffic");
     }
     live->pending = true;
     authenticationclientResumeSync(client);
-    twfRequire(wloopDeferPending(&live->continuation), "shutdown fixture did not queue a sample");
+    twfRequire(tunnelWakePending(&live->continuation), "shutdown fixture did not queue a sample");
     teardown();
 }
 
@@ -1035,9 +1046,8 @@ static void testAdmissionClosesBeforeNodeQuiesce(void)
         if (mode == 0)
         {
             openAuthenticated(ts);
-            twfRequire(authenticationclientSendPing(client), "shutdown deadline fixture");
-            wtimerDelete(ts->request_timer);
-            ts->request_timer = NULL;
+            twfRequire(authTestSendPing(client), "shutdown deadline fixture");
+            tunnelWakeCancel(&ts->request_timer);
         }
         else if (mode == 3)
         {
@@ -1065,7 +1075,8 @@ static void testAdmissionClosesBeforeNodeQuiesce(void)
             ts->pull_interval_ms = 1000;
             twfRequire(! authenticationclientStartSyncTimer(client), "closed admission armed sync timer");
         }
-        twfRequire(ts->request_timer == NULL && ts->reconnect_timer == NULL && ! ts->reconnect_work_pending,
+        twfRequire(! tunnelWakePending(&ts->request_timer) && ts->reconnect_timer == NULL &&
+                       ! ts->reconnect_work_pending,
                    "closed admission retained a required callback root");
         teardown();
     }
@@ -1087,6 +1098,7 @@ int main(void)
     testControlGenerationReplacement();
     testRetryProgress();
     testDeadlinesAndMalformed();
+    testPullFromTransport();
     testExpiredControlLine();
     testPausedProgress();
     testPendingCapacityProgress();

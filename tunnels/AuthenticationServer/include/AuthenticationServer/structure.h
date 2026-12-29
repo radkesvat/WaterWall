@@ -134,10 +134,9 @@ typedef struct authenticationserver_lstate_s
     buffer_budget_reservation_t    active_response_cost;
     sbuf_t                        *active_response;
     buffer_pool_t                 *pool;
-    wloop_deferred_t               response_wake;
+    tunnel_wake_t                  response_wake;
     tunnel_t                      *response_tunnel;
     line_t                        *response_line;
-    bool                           response_draining;
     bool                           reject_further_input;
 } authenticationserver_lstate_t;
 

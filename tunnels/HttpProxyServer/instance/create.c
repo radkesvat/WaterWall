@@ -26,7 +26,6 @@ tunnel_t *httpproxyserverTunnelCreate(node_t *node)
     t->fnFinishD       = httpproxyserverTunnelDownstreamFinish;
     t->fnPayloadD      = httpproxyserverTunnelDownstreamPayload;
     t->onPrepare       = httpproxyserverTunnelOnPrepair;
-    t->onWorkerQuiesce = httpproxyserverTunnelOnWorkerQuiesce;
     t->onDestroy       = httpproxyserverTunnelDestroy;
     if (! hpsParseSettings(ts, node))
     {
@@ -34,8 +33,6 @@ tunnel_t *httpproxyserverTunnelCreate(node_t *node)
         goto fail;
     }
     t->required_input_upstream = t->required_input_downstream = max(ts->max_header, kHpsTrailerLimit);
-    ts->worker_count = getWorkersCount();
-    ts->workers      = memoryAllocateZero(sizeof(*ts->workers) * ts->worker_count);
     if (ts->auth_mode == kHpsAuthTracked)
     {
         if (! nodeConfigureChild(

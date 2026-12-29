@@ -14,46 +14,17 @@ static void continueDrain(void *userdata)
     streamfragmenterDrain(ls->tunnel, ls->line);
 }
 
-static void runBurst(void *userdata)
-{
-    streamfragmenter_lstate_t *ls = userdata;
-    tunnelRunDrain(&ls->wake_op, continueDrain, ls);
-}
-
-static void fragmentTimer(wtimer_t *timer)
-{
-    streamfragmenter_lstate_t *ls = weventGetUserdata(timer);
-    assert(ls && ls->timer == timer && ls->timer_kind != kStreamFragmenterTimerNone);
-    ls->timer      = NULL;
-    ls->timer_kind = kStreamFragmenterTimerNone;
-    tunnelRunDrain(&ls->timer_op, continueDrain, ls);
-}
-
-static bool armTimer(streamfragmenter_lstate_t *ls, streamfragmenter_timer_kind_t kind, uint64_t remaining)
+static bool armTimer(streamfragmenter_lstate_t *ls, uint64_t remaining)
 {
     const uint32_t delay = (uint32_t) ((remaining + 999) / 1000);
-    ls->timer            = wtimerAdd(getWorkerLoop(lineGetWID(ls->line)), fragmentTimer, delay, 1);
-    if (! ls->timer)
-        return false;
-    ls->timer_kind = kind;
-    weventSetUserData(ls->timer, ls);
-    return tunnelRetainDrain(ls->tunnel, ls->line, &ls->timer_op);
-}
-
-void streamfragmenterCancelAssemblyTimer(streamfragmenter_lstate_t *ls)
-{
-    if (ls->timer_kind != kStreamFragmenterTimerAssembly)
-        return;
-    wtimerDeleteAndClear(&ls->timer);
-    tunnelCancelDrain(&ls->timer_op);
-    ls->timer_kind = kStreamFragmenterTimerNone;
+    return tunnelTimerArm(ls->tunnel, ls->line, &ls->wake, delay, false, kTunnelWakeDrain, continueDrain, ls);
 }
 
 void streamfragmenterCandidateFallback(tunnel_t *t, line_t *l)
 {
     streamfragmenter_lstate_t *ls = lineGetState(l, t);
     assert(ls->protocol == kStreamFragmenterCollecting);
-    streamfragmenterCancelAssemblyTimer(ls);
+    tunnelWakeCancel(&ls->wake);
     ls->cuts     = 0;
     ls->protocol = kStreamFragmenterOpaque;
 }
@@ -70,8 +41,7 @@ bool streamfragmenterArmAssemblyTimer(tunnel_t *t, line_t *l)
         streamfragmenterCandidateFallback(t, l);
         return true;
     }
-    return ls->timer_kind == kStreamFragmenterTimerAssembly ||
-           armTimer(ls, kStreamFragmenterTimerAssembly, ls->assembly_deadline_us - now);
+    return tunnelWakePending(&ls->wake) || armTimer(ls, ls->assembly_deadline_us - now);
 }
 
 static uint64_t remainingDelay(streamfragmenter_lstate_t *ls, const streamfragmenter_tstate_t *ts)
@@ -174,7 +144,7 @@ input_result_t streamfragmenterWrite(tunnel_t *t, line_t *l, input_t *input)
     const streamfragmenter_tstate_t *ts = tunnelGetState(t);
     if (tunnelOutputSealed(t, l, true))
         return kInputReady;
-    if (ls->waiting_for_est || ls->timer || wloopDeferPending(&ls->wake) || tunnelRetryPending(t, l, true))
+    if (ls->waiting_for_est || tunnelWakePending(&ls->wake) || tunnelRetryPending(t, l, true))
         return kInputBlocked;
 
     const bool finishing = tunnelFinishIsDeferred(t, l);
@@ -186,7 +156,7 @@ input_result_t streamfragmenterWrite(tunnel_t *t, line_t *l, input_t *input)
         const uint64_t remaining = inputLength(input) ? remainingDelay(ls, ts) : 0;
         if (remaining)
         {
-            if (! armTimer(ls, kStreamFragmenterTimerDelay, remaining))
+            if (! armTimer(ls, remaining))
             {
                 LOGW("StreamFragmenter: timer admission refused");
                 tunnelFailLine(t, l);
@@ -199,8 +169,7 @@ input_result_t streamfragmenterWrite(tunnel_t *t, line_t *l, input_t *input)
             return writerWait(t, l, progress);
         if (bytes >= kTunnelPayloadHandoffBytes || entries == 64)
         {
-            if (! tunnelRetainDrain(t, l, &ls->wake_op) ||
-                ! wloopDefer(getWorkerLoop(lineGetWID(l)), &ls->wake, runBurst, ls))
+            if (! tunnelDefer(t, l, &ls->wake, kTunnelWakeDrain, continueDrain, ls))
             {
                 tunnelFailLine(t, l);
                 return kInputReady;

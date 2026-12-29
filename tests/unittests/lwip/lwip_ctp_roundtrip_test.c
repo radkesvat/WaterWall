@@ -15,6 +15,7 @@
 #include "PacketsToConnection/interface.h"
 #include "devices/device_flow_affinity.h"
 #include "fixtures/managed_lines.h"
+#include "net/tunnel_progress.h"
 #include "port_registry.h"
 #include "worker_messages.h"
 
@@ -101,10 +102,17 @@ static unsigned protocolOf(line_t *l)
 {
     return lineGetDestinationAddressContext(l)->proto_tcp ? 0 : 1;
 }
-static void queueStaleUdpReply(line_t *line)
+static void sendUdpRequest(tunnel_t *t, line_t *l)
 {
+    tunnelNextUpstreamPayload(t, l, bytes(l, "udp-echo"));
+}
+
+static void queueStaleUdpReply(tunnel_t *t, line_t *packet_line)
+{
+    CHECK(t == wire && tunnelNotified(t, packet_line, false, kNotifyIdle));
+    line_t *line = clients[lineGetWID(packet_line)][1];
+    CHECK(line && lineCanStartWork(line, source));
     ctp_lstate_t *ls          = lineGetState(line, ctp);
-    line_t       *packet_line = tunnelchainGetWorkerPacketLine(chain, lineGetWID(line));
     sbuf_t       *buf         = bufferpoolGetBestFit(lineGetBufferPool(packet_line), 36, 0);
     CHECK(buf != NULL);
     sbufSetLength(buf, 36);
@@ -121,7 +129,10 @@ static void queueStaleUdpReply(line_t *line)
     PUT_BE16(p + 24, 16);
     memcpy(p + 28, "stale001", 8);
     CHECK(calcFullPacketChecksum(p, 36));
-    tunnelPrevDownstreamPayload(wire, packet_line, buf);
+    // Let CTP capture the old generation on the idle packet line. Its
+    // forced owner message must still be waiting when we reuse the tuple.
+    tunnelPrevDownstreamPayload(t, packet_line, buf);
+    CHECK(! tunnelDispatchHasRunnableEntries(packet_line));
     const uint64_t    old_generation = ls->generation;
     ww_lwip_engine_t *previous;
     CHECK(wwLwipEngineEnter(ls->engine, &previous));
@@ -141,14 +152,7 @@ static void queueStaleUdpReply(line_t *line)
     CHECK(ls->generation != old_generation);
     udp_recv(ls->udp_pcb, ctpUdpRecvCallback, ls);
     wwLwipEngineLeave(ls->engine, previous);
-}
-
-static void sendUdpRequest(tunnel_t *t, line_t *l)
-{
-    // Begin outside a normal-line callback. The old generation must reach
-    // the CTP packet reader before the fixture replaces its registration.
-    queueStaleUdpReply(l);
-    tunnelNextUpstreamPayload(t, l, bytes(l, "udp-echo"));
+    CHECK(lineScheduleTask(line, sendUdpRequest, source, NULL) == kLineTaskSubmitAcceptedAsync);
 }
 
 static void sourceEst(tunnel_t *t, line_t *l)
@@ -156,7 +160,7 @@ static void sourceEst(tunnel_t *t, line_t *l)
     CHECK(t == source && wwLwipEngineCurrent() == NULL && currentThreadOwnsWorker(lineGetWID(l)));
     ++established[lineGetWID(l)];
     if (protocolOf(l) == 1)
-        CHECK(lineScheduleTask(l, sendUdpRequest, t, NULL) == kLineTaskSubmitAcceptedAsync);
+        CHECK(tunnelNotifyIdle(wire, tunnelchainGetWorkerPacketLine(chain, lineGetWID(l)), false, false));
     else
         tunnelNextUpstreamPayload(t, l, bytes(l, "tcp-echo"));
 }
@@ -442,6 +446,7 @@ int main(void)
     wire->fnInitU      = wireInit;
     wire->fnPayloadU   = wireUp;
     wire->fnPayloadD   = wireDown;
+    wire->onProtocolProgress = queueStaleUdpReply;
     echo->fnInitU      = echoInit;
     echo->fnPayloadU   = echoPayload;
     echo->fnFinishU    = absorb;

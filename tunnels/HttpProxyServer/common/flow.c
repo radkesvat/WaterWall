@@ -351,8 +351,6 @@ void hpsProgress(tunnel_t *t, line_t *l)
 
 input_result_t hpsRun(hps_session_t *s, hps_direction_t incoming)
 {
-    if (hpsSettings(s)->workers[lineGetWID(s->line)].quiescing)
-        return kInputReady;
     hpsPump(s);
     if (s->line->aborting)
         return kInputReady;
@@ -400,7 +398,6 @@ void hpsFinish(hps_session_t *s, hps_direction_t d)
         s->phase = kHpsRelay; /* The departed client no longer needs the 200. */
     if ((s->phase == kHpsRelay || s->phase == kHpsFallback) && ! retained(s, d))
         return;
-    hpsDetachTimer(s);
     s->finishing_upload = up;
     if (up)
     {

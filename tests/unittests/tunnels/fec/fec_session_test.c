@@ -227,7 +227,10 @@ static void teardown(void)
 {
     if (fixture.line)
         closeLine(fixture.line);
-    require(fixture.timers == twfComponentTimers(getWorkerLoop(0)), "FEC timer survived line retirement");
+    // Full worker quiescence also stops the system load sampler.
+    wloop_t *loop = getWorkerLoop(0);
+    require((wloopIsQuiescing(loop) ? 0 : fixture.timers) == twfComponentTimers(loop),
+            "FEC timer survived line retirement");
     for (unsigned i = 0; i < fixture.emitted; ++i)
         bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), fixture.wire[i]);
     const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
@@ -237,7 +240,6 @@ static void teardown(void)
         tunnel_t *t = fixture.tunnels[i];
         if (t == NULL)
             continue;
-        t->onWorkerStop(t, 0, context);
         t->onDestroy(t, context);
     }
     for (unsigned i = 0; i < kNodes; ++i)
@@ -1023,10 +1025,9 @@ static input_result_t captureDuringExpiry(tunnel_t *t, line_t *line, input_t *in
     discard capture(t, line, input);
     if (fixture.emitted == 4)
     {
-        // The FEC timer itself occupies no flow slot. This same-direction
-        // original can enter the encoder while the first repair runs.
+        // The timer owns the encoder slot until the handoff returns.
         sendDatagram(line, 4, 8);
-        require(lineRunnableEventCount(line) == 0 && fixture.emitted == 4,
+        require(lineRunnableEventCount(line) == 1 && fixture.emitted == 4,
                 "nested original bypassed the staged repair batch");
     }
     return kInputReady;
@@ -1042,7 +1043,7 @@ static void caseTimerNestedInput(bool reply)
     advance(20);
     require(fixture.emitted == 6 && sbufGetRawPtr(fixture.wire[3])[18] == 3 &&
                 sbufGetRawPtr(fixture.wire[4])[18] == 3 && sbufGetRawPtr(fixture.wire[5])[18] == 0,
-            "independent parity was lost or overtaken by a new original");
+            "staged parity was lost or overtaken by a new original");
     teardown();
 }
 
@@ -1053,27 +1054,30 @@ static input_result_t refuseNestedOriginal(tunnel_t *t, line_t *line, input_t *i
     return kInputReady;
 }
 
-static input_result_t retireEncoderDuringExpiry(tunnel_t *t, line_t *line, input_t *input)
+static input_result_t finishDuringExpiry(tunnel_t *t, line_t *line, input_t *input)
 {
     discard capture(t, line, input);
+    // Trigger close only on the first repair. Finish can deliver the second.
+    fixture.tunnels[kWire]->fnPayloadU    = capture;
     fixture.tunnels[kIngress]->fnPayloadU = refuseNestedOriginal;
     sendDatagram(line, 4, 8);
-    require(! lineCanStartWork(line, fixture.tunnels[kClient]) && ! fixture.service_finishes,
-            "same-direction Finish did not retire the idle encoder before reaching the active wire");
+    require(lineCanStartWork(line, fixture.tunnels[kClient]) && ! fixture.service_finishes && fixture.emitted == 4,
+            "same-direction Finish interrupted the active timer handoff");
     return kInputReady;
 }
 
-static void caseTimerInlineFinish(void)
+static void caseTimerQueuedFinish(void)
 {
-    testCaseSet("an earlier relay can finish the encoder during independent parity output");
+    testCaseSet("an earlier relay queues Finish behind the encoder timer and its remaining repair");
     setupRoute(false, four_two, four_two, true, false);
     for (uint8_t i = 1; i <= 3; ++i)
         sendDatagram(fixture.line, i, 9);
-    fixture.tunnels[kWire]->fnPayloadU = retireEncoderDuringExpiry;
+    fixture.tunnels[kWire]->fnPayloadU = finishDuringExpiry;
     advance(20);
-    require(! lineIsAlive(fixture.line) && fixture.emitted == 4 && fixture.service_finishes == 1 &&
-                fixture.owner_finishes == 1,
-            "independent parity continued after inline Finish or lost a terminal callback");
+    require(! lineIsAlive(fixture.line) && fixture.emitted == 5 && fixture.service_finishes == 1 &&
+                fixture.owner_finishes == 1 && sbufGetRawPtr(fixture.wire[3])[19] == 4 &&
+                sbufGetRawPtr(fixture.wire[4])[19] == 5,
+            "queued Finish lost a staged repair or a terminal callback");
     teardown();
 }
 
@@ -1117,19 +1121,51 @@ static void caseStop(void)
     require(fixture.emitted == 1 && ! fixture.owner_finishes, "Finish reflected or left pending parity");
     teardown();
 
-    testCaseSet("worker quiescence detaches timer roots before owner drain");
-    setup(true, "{}", "{}");
+    testCaseSet("FEC request stops new work and timed parity while the worker is still open");
+    setup(true, two_one, two_one);
     sendDatagram(fixture.line, 1, 12);
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    for (unsigned i = kClient; i <= kServer; i += 2)
-    {
-        tunnel_t *t = fixture.tunnels[i];
-        t->onQuiesceRequest(t, context);
-        t->onWorkerQuiesce(t, 0, context);
-    }
+    tunnel_t *server = fixture.tunnels[kServer];
+    server->onQuiesceRequest(server, wwLifecycleStartupRollback());
+    sendDatagram(fixture.line, 2, 12);
     advance(30);
     require(fixture.emitted == 1 && lineIsAlive(fixture.line) && fixture.timers == twfComponentTimers(getWorkerLoop(0)),
-            "quiescence emitted parity, destroyed a borrowed line or retained a timer");
+            "FEC request admitted a new original, emitted parity or retained its timer after expiry");
+    teardown();
+}
+
+static void caseWorkerStop(const ww_lifecycle_context_t *context)
+{
+    testCaseSet("dispatcher quiescence cancels the FEC timer and writer before borrowed line drain");
+    setup(true, two_one, two_one);
+    worker_t *worker = getWorker(0);
+    tunnel_t *server = fixture.tunnels[kServer];
+    line_t   *line   = fixture.line;
+    tunnelHoldInput(fixture.tunnels[kWire], line, false);
+
+    // A worker request alone does not interrupt an admitted turn.
+    wloopEnterOperation();
+    require(workerInstallApplicationQuiesceRequest(worker, context) != kWorkerQuiesceRequestUnavailable,
+            "worker quiescence failed");
+    sendDatagram(line, 1, 12);
+    sendDatagram(line, 2, 12);
+    wloopLeaveOperation(worker->loop);
+    require(! fixture.emitted && tunnelRetryPending(server, line, false) &&
+                tunnelReceiverPayloadPending(server, line, false) &&
+                twfComponentTimers(worker->loop) == fixture.timers + 1,
+            "expected a pending timer, a blocked writer and a queued input before quiescence");
+
+    // The test chain is outside the node manager. Deliver its request explicitly.
+    for (unsigned i = kClient; i <= kServer; i += 2)
+        fixture.tunnels[i]->onQuiesceRequest(fixture.tunnels[i], context);
+    workerPerformQuiesce(worker, context);
+    require(lineIsAlive(line) && ! fixture.emitted && ! tunnelRetryPending(server, line, false) &&
+                ! twfComponentTimers(worker->loop),
+            "quiescence retained a writer or timer, emitted a datagram or destroyed the borrowed line");
+    require(workerRequestDrain(worker), "worker drain refused");
+    workerPerformDrain(worker, context);
+    for (unsigned i = kClient; i <= kServer; i += 2)
+        fixture.tunnels[i]->onWorkerStop(fixture.tunnels[i], 0, context);
+    require(! lineIsAlive(line) && line->aborting && ! fixture.emitted, "worker drain lost the parked FEC input");
     teardown();
 }
 
@@ -1188,15 +1224,11 @@ int main(void)
     caseBlockedParity(false, true);
     caseTimerNestedInput(false);
     caseTimerNestedInput(true);
-    caseTimerInlineFinish();
+    caseTimerQueuedFinish();
     caseReentrantFinish();
     caseStop();
     const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    require(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
-            "worker quiescence failed");
-    workerPerformQuiesce(getWorker(0), context);
-    require(workerRequestDrain(getWorker(0)), "worker drain refused");
-    workerPerformDrain(getWorker(0), context);
+    caseWorkerStop(context);
     require(workerRequestTeardown(getWorker(0)), "worker teardown refused");
     workerPerformTeardown(getWorker(0));
     destroyGlobalState();

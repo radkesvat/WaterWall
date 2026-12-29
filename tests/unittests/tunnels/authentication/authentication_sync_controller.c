@@ -109,8 +109,7 @@ static void resumed(tunnel_t *t, line_t *l)
         check_resume_progress           = false;
         usercontroller_lstate_t *ls     = usercontrollerGetLineState(controller, l);
         traffic_shaper_t        *shaper = &ls->directions[t == controller->prev ? 0 : 1].shaper;
-        require(trafficshaperPending(shaper) != 0 &&
-                    (wloopDeferPending(&shaper->continuation) || shaper->timer != NULL),
+        require(trafficshaperPending(shaper) != 0 && tunnelWakePending(&shaper->pacing),
                 "a producer retry left retained datagrams without a wake");
     }
     if (close_in_resume)
@@ -347,7 +346,8 @@ static void controllerSealedDatagram(tunnel_t *auth, bool upstream, bool held)
         controllerConsumerPressure(a, first, upstream, true);
     controllerSend(a, first, 11, 'x', upstream);
     usercontroller_direction_t *output = &usercontrollerGetLineState(a, first)->directions[! upstream];
-    require(output->ticket && (held || output->shaper.timer), "datagram must retain an unspent turn");
+    require(output->ticket && (held || tunnelWakeIsTimer(&output->shaper.pacing)),
+            "datagram must retain an unspent turn");
     (upstream ? tunnelHoldDownstreamInput : tunnelHoldUpstreamInput)(a, first);
     controllerSend(a, first, 1, 'r', ! upstream);
     tunnelCloseFrom(upstream ? a->next : a->prev, first);
@@ -355,8 +355,7 @@ static void controllerSealedDatagram(tunnel_t *auth, bool upstream, bool held)
                 ! producerPaused(a, first, upstream),
             "datagram withdrawal crossed the parked Finish");
     controllerSend(a, second, 10, 'b', upstream);
-    require(frames == 1 && frame_marks[0] == 'b' && ! output->ticket && ! output->shaper.timer &&
-                ! wloopDeferPending(&output->shaper.continuation),
+    require(frames == 1 && frame_marks[0] == 'b' && ! output->ticket && ! tunnelWakePending(&output->shaper.pacing),
             "a departed datagram consumer kept the live line's fair turn");
     (upstream ? tunnelReleaseDownstreamInput : tunnelReleaseUpstreamInput)(a, first);
     const user_stat_t stats = controllerStats(auth);
@@ -399,7 +398,8 @@ static void controllerDatagramPressureCases(tunnel_t *auth, void (*advance)(unsi
         controllerDatagramDuringHold(a, first, upstream, 'q');
         usercontroller_lstate_t *ls = usercontrollerGetLineState(a, first);
         require(trafficshaperPending(&ls->directions[direction].shaper) == allowance &&
-                    ls->directions[direction].shaper.timer && ! tunnelRetryPending(a, first, upstream),
+                    tunnelWakeIsTimer(&ls->directions[direction].shaper.pacing) &&
+                    ! tunnelRetryPending(a, first, upstream),
                 "accepted datagram failed to return to its credit timer");
         controllerSend(a, first, 1, 'x', upstream);
         // With the queue full, a refused arrival in the same sequence
@@ -439,10 +439,10 @@ static void controllerDatagramPressureCases(tunnel_t *auth, void (*advance)(unsi
         controllerSend(a, first, 11, 'a', upstream);
         ls                        = usercontrollerGetLineState(a, first);
         traffic_shaper_t *pending = &ls->directions[direction].shaper;
-        require(tunnelNotifyPending(a, first, upstream, kNotifyPressure) && pending->timer,
+        require(tunnelNotifyPending(a, first, upstream, kNotifyPressure) && tunnelWakeIsTimer(&pending->pacing),
                 "an eligible shared ticket missed a credit wait");
         controllerConsumerPressure(a, first, upstream, true);
-        require(! pending->timer && ! tunnelNotifyPending(a, first, upstream, kNotifyPressure) &&
+        require(! tunnelWakeIsTimer(&pending->pacing) && ! tunnelNotifyPending(a, first, upstream, kNotifyPressure) &&
                     tunnelRetryPending(a, first, upstream),
                 "a held shared ticket kept its rate timer or lost its writer");
         controllerConsumerPressure(a, first, upstream, true);
@@ -452,8 +452,7 @@ static void controllerDatagramPressureCases(tunnel_t *auth, void (*advance)(unsi
                     producerPaused(a, first, upstream),
                 "consumer pressure failed to gate datagrams, yield its fair turn, or forward producer pressure");
         ls = usercontrollerGetLineState(a, first);
-        require(ls->directions[direction].shaper.timer == NULL &&
-                    ! wloopDeferPending(&ls->directions[direction].shaper.continuation),
+        require(! tunnelWakePending(&ls->directions[direction].shaper.pacing),
                 "externally paused datagrams must not poll for credit");
         waitForProducer(a, first, upstream);
         check_resume_progress = true;
@@ -845,13 +844,13 @@ static void controllerBlockedOutput(tunnel_t *auth, void (*advance)(unsigned), b
     advance(0);
     usercontroller_lstate_t *ls     = usercontrollerGetLineState(a, first);
     traffic_shaper_t        *shaper = &ls->directions[! upstream].shaper;
-    require(! frames && producerPaused(a, first, upstream) && ! shaper->timer && shaper->retained_cost.bytes == 11 &&
-                tunnelRetryPending(a, first, upstream) && tunnelInputHeld(a, first, upstream) &&
-                ! tunnelPayloadPending(first, upstream),
+    require(! frames && producerPaused(a, first, upstream) && ! tunnelWakeIsTimer(&shaper->pacing) &&
+                shaper->retained_cost.bytes == 11 && tunnelRetryPending(a, first, upstream) &&
+                tunnelInputHeld(a, first, upstream) && ! tunnelPayloadPending(first, upstream),
             "a blocked delivery consumed a grant or left the shaper polling");
     // The consumer opens for input while keeping advisory pressure.
     controllerConsumerPressure(a, first, upstream, true);
-    require(producerPaused(a, first, upstream) && ! shaper->timer && ! wloopDeferPending(&shaper->continuation) &&
+    require(producerPaused(a, first, upstream) && ! tunnelWakePending(&shaper->pacing) &&
                 tunnelRetryPending(a, first, upstream),
             "opening the input gate stole the writer turn under pressure");
     controllerSend(b, second, 10, 'b', upstream);
@@ -900,8 +899,8 @@ static void controllerSealedReply(tunnel_t *auth, void (*advance)(unsigned), boo
     {
         controllerSend(t, line, 4096, 'R', ! upstream);
         controllerSend(t, line, 1, 'r', ! upstream); // Another in-flight reply parks in WW.
-        require(reply->ticket && reply->shaper.timer &&
-                    reply->shaper.timer->next_timeout > getHRTimeUs() + close_ms * 1000U &&
+        require(reply->ticket && reply->shaper.pacing.timer &&
+                    reply->shaper.pacing.timer->next_timeout > getHRTimeUs() + close_ms * 1000U &&
                     tunnelReceiverPayloadPending(t, line, ! upstream) && producerPaused(t, line, upstream) &&
                     producerPaused(t, line, ! upstream),
                 "expected a live reply waiting for credit beyond the close deadline");
@@ -914,7 +913,7 @@ static void controllerSealedReply(tunnel_t *auth, void (*advance)(unsigned), boo
         controllerSend(t, line, 4096, 'R', ! upstream);
     advance(0);
     require(lineCanStartWork(line, t) && ! reply->ticket && ! reply->shaper.retained_cost.charge &&
-                ! reply->shaper.timer && ! tunnelReceiverPayloadPending(t, line, ! upstream) &&
+                ! tunnelWakePending(&reply->shaper.pacing) && ! tunnelReceiverPayloadPending(t, line, ! upstream) &&
                 ! producerPaused(t, line, ! upstream),
             "a sealed reply retained its ticket, queued input or producer hold");
     require(frames == 1 && ! owner_finishes && tunnelReceiverPayloadPending(t, line, upstream),
@@ -1060,7 +1059,7 @@ static void controllerContinuationRefused(tunnel_t *auth)
     controllerPolicy(auth, 100, 0, 0);
     tunnel_t *t          = authTestControllerCreate(auth);
     line_t   *line       = authTestControllerOpen(t);
-    refused_continuation = &usercontrollerGetLineState(t, line)->directions[0].shaper.continuation;
+    refused_continuation = &usercontrollerGetLineState(t, line)->directions[0].shaper.pacing.deferred;
     controllerSend(t, line, 11, 'e', true);
     require(! refused_continuation && ! lineIsAlive(line) && line->aborting && ! frames && ! owner_finishes &&
                 controllerStats(auth).traffic.u == 0,
@@ -1329,8 +1328,7 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     require(controllerStats(auth).traffic.u == 4, "overflow datagram charged quota");
     usercontrollerTunnelOnQuiesceRequest(a, wwLifecycleProcessShutdown());
     usercontrollerTunnelOnWorkerQuiesce(a, 0, wwLifecycleProcessShutdown());
-    require(ls->directions[0].shaper.timer == NULL && ! wloopDeferPending(&ls->directions[0].shaper.continuation),
-            "quiescence retained asynchronous roots");
+    require(! tunnelWakePending(&ls->directions[0].shaper.pacing), "quiescence retained asynchronous roots");
     controllerClose(a, first);
     authTestControllerDestroy(a);
     require(controllerStats(auth).traffic.u == 4, "Finish charged discarded accepted FIFO");
@@ -1415,8 +1413,8 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     controllerSend(a, first, 11, 'u', true);
     controllerSend(a, first, 11, 'd', false);
     ls = usercontrollerGetLineState(a, first);
-    require(wloopDeferPending(&ls->directions[0].shaper.continuation) &&
-                wloopDeferPending(&ls->directions[1].shaper.continuation),
+    require(wloopDeferPending(&ls->directions[0].shaper.pacing.deferred) &&
+                wloopDeferPending(&ls->directions[1].shaper.pacing.deferred),
             "both directions must track their admitted continuations");
     usercontrollerTunnelOnQuiesceRequest(a, wwLifecycleProcessShutdown());
     usercontrollerTunnelOnWorkerQuiesce(a, 0, wwLifecycleProcessShutdown());

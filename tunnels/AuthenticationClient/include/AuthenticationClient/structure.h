@@ -128,8 +128,8 @@ typedef struct authenticationclient_bandwidth_ticket_s
 /* Worker 0 owns the measurement clock and at most one outgoing window. */
 typedef struct authenticationclient_live_s
 {
-    wtimer_t           *timer;
-    wloop_deferred_t    continuation;
+    tunnel_wake_t       timer;
+    tunnel_wake_t       continuation;
     user_live_sample_t *rows;
     size_t              count, position;
     uint64_t            sequence, end_ms, next_ms, previous_ms;
@@ -212,8 +212,8 @@ typedef struct authenticationclient_tstate_s
     wtimer_t                      *ping_timer;
     wtimer_t                      *sync_timer;
     wtimer_t                      *reconnect_timer;
-    wtimer_t                      *request_timer;
-    wtimer_t                      *progress_timer;
+    tunnel_wake_t                  request_timer;
+    tunnel_wake_t                  progress_timer;
     uint64_t                       reconnect_due_ms;
     uint64_t                       stats_retry_not_before_ms;
     uint64_t                       sync_retry_not_before_ms;

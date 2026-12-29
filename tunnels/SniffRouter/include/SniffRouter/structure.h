@@ -51,7 +51,7 @@ typedef struct sniffrouter_tstate_s
 typedef struct sniffrouter_lstate_s
 {
     router_input_t input;
-    wtimer_t      *sniff_timer;
+    tunnel_wake_t  sniff_timer;
     tunnel_t      *router;
     line_t        *line;
     bool           committed;

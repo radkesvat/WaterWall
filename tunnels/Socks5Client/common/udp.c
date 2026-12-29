@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
 
 #include "loggers/network_logger.h"
@@ -30,8 +31,7 @@ bool socks5clientForwardUdpPayloadToRelay(tunnel_t *t, line_t *application_l, so
         return false;
     }
 
-    tunnelNextUpstreamPayload(t, application_ls->udp_line, buf);
-    return true;
+    return tunnelSubmitPayload(t, application_ls->udp_line, true, buf, NULL, NULL) != kTunnelPayloadRefused;
 }
 
 bool socks5clientStartUdpRelayLine(tunnel_t *t, line_t *control_l, socks5client_lstate_t *control_ls,

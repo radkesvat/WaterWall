@@ -50,8 +50,6 @@ static void cleanupMain(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_c
     *ls->link = ls->next_main;
     if (ls->next_main != NULL)
         ls->next_main->link = ls->link;
-    tunnelCancelDrain(&ls->selection_timeout);
-    wtimerDeleteAndClear(&ls->selection_timer);
 
     /* Each child is held by its participant until the cleanup frame
      * returns. Remove every backlink before requesting any sibling close. */
@@ -63,7 +61,7 @@ static void cleanupMain(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_c
         connectionfisherclient_lstate_t *member = lineGetState(child, t);
         assert(member->main_line == ls->line);
         member->main_line = NULL;
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &member->wake);
+        tunnelWakeCancel(&member->wake);
         lineUnref(ls->line);
     }
     for (uint32_t i = 0; i < ls->child_count; ++i)
@@ -81,7 +79,6 @@ static void cleanupMain(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_c
 
 static void cleanupChild(tunnel_t *t, connectionfisherclient_lstate_t *ls, line_cleanup_reason_t reason)
 {
-    discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->wake);
     closeDrainEnd(&ls->close_drain);
     if (ls->detached_upload)
         lineReuseBuffer(ls->line, ls->detached_upload);

@@ -237,7 +237,7 @@ static void holdAtLimiter(void)
         (speedlimit_bucket_t) {.has_clock = true, .last_refill_ms = wloopNowMonotonicMS(getWorkerLoop(0))};
     upload.suffix_owner = upload.limiter;
     submitUpload("abcdef", 6);
-    require(ls->up.timer != NULL && tunnelInputBytes(upload.limiter, upload.line, true) == 6 && ! upload.grants,
+    require(ls->up.pacing.timer != NULL && tunnelInputBytes(upload.limiter, upload.line, true) == 6 && ! upload.grants,
             "unpaced upload");
 }
 
@@ -382,10 +382,7 @@ void authTestControllerUploadCases(tunnel_t *auth, void (*advance)(unsigned))
     holdAtLimiter();
     speedlimit_lstate_t *limiter      = lineGetState(upload.line, upload.limiter);
     limiter->line_bucket.tokens_units = 3 * kSpeedLimitUnitsPerByte;
-    wtimer_t *timer                   = limiter->up.timer;
-    trafficshaperTimerCallback(timer);
-    weventSetUserData(timer, NULL);
-    wtimerDelete(timer);
+    wtimerTestDispatchOneShot(limiter->up.pacing.timer);
     closeUpload(true, 3, 1, "3\r\nabc\r\n");
 
     controllerPolicy(auth, 0, 0, 3);

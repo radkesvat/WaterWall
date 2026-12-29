@@ -184,7 +184,7 @@ static void caseHandshakeDeadlineTimerFails(void)
     twfRequireEqualU32(fixture.trace.next_init, 0, "the sibling line opened a service before the handshake");
 
     tlsserver_lstate_t *sibling_ls = lineGetState(sibling, fixture.tls);
-    twfRequire(sibling_ls->handshake_deadline_timer != NULL,
+    twfRequire(tunnelWakePending(&sibling_ls->handshake_deadline_timer),
                "the sibling line published an armed deadline with no timer");
 
     tunnelCloseFrom(fixture.prev, sibling);
@@ -238,7 +238,7 @@ static void caseZeroTimeoutNeedsNoTimer(void)
     twfRequireEqualU32(fixture.trace.next_init, 0, "disabling the handshake timer opened the protected branch");
 
     tlsserver_lstate_t *ls = lineGetState(l, fixture.tls);
-    twfRequire(ls->handshake_deadline_timer == NULL, "a zero timeout still created a timer");
+    twfRequire(! tunnelWakePending(&ls->handshake_deadline_timer), "a zero timeout still created a timer");
 
     tunnelCloseFrom(fixture.prev, l);
     twfReleaseObservedLine(l);

@@ -473,8 +473,8 @@ Important internal rules:
   use the original flow peer even when a later node rewrites the line source.
   Every submission result transfers the buffer. A required control refusal makes
   the producer terminal in its owner engine. Cleanup runs on that owner
-- UDP idle close uses one cancellable owner-worker timer. The timer owns exactly one line reference while armed,
-  activity resets the same timer, and close cancels it and drops the reference before line state is zeroed
+- UDP idle close uses a timer registered on the service slot. Activity resets the timer on its owner worker.
+  Retirement cancels the timer before clearing the slot.
 - packets emitted back to the packet side use the worker packet line for that packet worker
 - the worker-local netifs use the instance `mtu`, so a response larger than it leaves as IPv4 fragments
   rather than as one oversized raw packet the packet topology could not carry. Fake-DNS replies go out through that

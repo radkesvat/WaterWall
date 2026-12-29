@@ -345,11 +345,9 @@ static void resetClient(tunnel_chain_t *chain)
 
 static void fireServerTimer(void)
 {
-    wtimer_t *timer = session()->timer;
+    wtimer_t *timer = session()->timer.timer;
     require(timer != NULL, "missing server deadline timer");
-    wloopEnterOperation();
-    timer->cb((wevent_t *) timer);
-    wloopLeaveOperation(getWorkerLoop(0));
+    wtimerTestDispatchRepeating(timer);
     settleServer();
 }
 
@@ -1111,10 +1109,9 @@ static void workerShutdown(tunnel_chain_t *chain)
     require(wloopRequestQuiesce(loop), "could not request shutdown");
     wloopBeginQuiesce(loop);
     tunnelNextUpstreamPayload(prev, client, makeInput(client, "late", representation));
-    httpproxyserverTunnelOnWorkerQuiesce(proxy, 0, NULL);
+    tunnelDispatchQuiesce(getCurrentWorker());
     require(! twfComponentTimers(loop) && lineIsAlive(client) && ! sent_len,
             "quiescence left a timer, admitted work or closed the borrowed line");
-    tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(loop);
     tunnelFailLine(prev, client);
     tunnelDispatchDrain(getCurrentWorker());

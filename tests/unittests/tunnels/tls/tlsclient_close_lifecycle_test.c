@@ -426,9 +426,9 @@ static void fixtureDestroy(tlsclient_lifecycle_fixture_t *fixture)
 static void runClientOutput(tlsclient_lifecycle_fixture_t *fixture)
 {
     tlsclient_lstate_t *ls = lineGetState(fixture->line, fixture->tls);
-    for (unsigned i = 0; i < 32 && wloopDeferPending(&ls->output_wake); ++i)
+    for (unsigned i = 0; i < 32 && tunnelWakePending(&ls->output_wake); ++i)
         requireTlsClient(wloopProcessEvents(fixture->worker.loop, 0) >= 0, "TLS output wake");
-    requireTlsClient(! wloopDeferPending(&ls->output_wake), "TLS output wake did not settle");
+    requireTlsClient(! tunnelWakePending(&ls->output_wake), "TLS output wake did not settle");
 }
 
 static void requireScenario(tlsclient_lifecycle_fixture_t *fixture, const char *expected_events)
@@ -1849,7 +1849,7 @@ static void testFinishDuringFinalHandshakeFlight(bool shaped)
     {
         tlsclient_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
         requireTlsClient(fixture.line->close_item && tunnelReceiverPayloadPending(fixture.tls, fixture.line, true) &&
-                             ls->shaping_output_timer,
+                             ls->shaping_output_timer.timer,
                          "source Finish discarded the queued plaintext suffix");
         loop->cur_hrtime += 2000000;
         requireTlsClient(tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, false, true) ||
@@ -1889,7 +1889,7 @@ static void testReceiveRetirementDrainsPendingPlaintext(enum pending_close_case 
     runClientOutput(&fixture);
     requireTlsClient(ls->handshake_completed && ls->shaping_state.application_records_seen == 4 &&
                          tlsrecordshapingOutputQueueCount(&ls->shaping_output) == 5 &&
-                         ls->shaping_output_timer != NULL && ls->shaping_producer_paused &&
+                         tunnelWakePending(&ls->shaping_output_timer) && ls->shaping_producer_paused &&
                          tunnelReceiverPayloadPending(fixture.tls, fixture.line, true),
                      "TLS delayed output did not hold later plaintext behind the first delivered input");
     requireTlsClient(completeServerHandshake(server), "TLS receive-retirement server handshake failed");
@@ -1902,7 +1902,7 @@ static void testReceiveRetirementDrainsPendingPlaintext(enum pending_close_case 
         fixture.context.finish_downstream_on_next_payload = mode == kWireFinishesDuringFinalDrain;
         tunnelCloseFrom(fixture.prev, fixture.line);
         requireTlsClient(fixture.line->close_item && tunnelReceiverPayloadPending(fixture.tls, fixture.line, true) &&
-                             ls->shaping_output_timer,
+                             ls->shaping_output_timer.timer,
                          "Finish overtook the final plaintext suffix");
         advanceReceiveClock(loops[0]);
         discard tlsclientDrainShapedOutput(fixture.tls, fixture.line, ls, false, true);
@@ -1913,7 +1913,7 @@ static void testReceiveRetirementDrainsPendingPlaintext(enum pending_close_case 
                          "TLS final drain reflected pressure or notified a finished direction");
         requirePeerPlaintext(server, expected_records == 1 ? 16384 : 81921, expected_records != 1);
         requireTlsClient(fixture.context.upstream_capture_bytes > ciphertext_before &&
-                             ls->shaping_output_timer == NULL && twfComponentTimers(loops[0]) == 0,
+                             ! tunnelWakePending(&ls->shaping_output_timer) && twfComponentTimers(loops[0]) == 0,
                          "TLS final drain retained a timer or failed to hand off ciphertext");
         requireTlsClient(fixture.context.upstream_payload_count == handoffs_before + expected_records,
                          "TLS final drain lost or duplicated a ciphertext handoff");
@@ -1948,7 +1948,8 @@ static void testReceiveRetirementDrainsPendingPlaintext(enum pending_close_case 
     }
     else
     {
-        requireTlsClient(lineIsAlive(fixture.line) && ls->shaping_retired && ls->shaping_output_timer == NULL,
+        requireTlsClient(lineIsAlive(fixture.line) && ls->shaping_retired &&
+                             ! tunnelWakePending(&ls->shaping_output_timer),
                          "TLS receive path did not retire its final shaped records and timer");
         requireTlsClient(! tunnelPayloadPending(fixture.line, true) &&
                              ! tunnelInputHeld(fixture.tls, fixture.line, true) &&

@@ -139,23 +139,38 @@ static bool acceptsSender(const udpconnector_lstate_t *ls, const wio_t *io, cons
     return false;
 }
 
-void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf)
+typedef struct
 {
-    udpconnector_lstate_t *ls   = weventGetUserdata(io);
-    buffer_pool_t         *pool = wloopGetBufferPool(weventGetLoop(io));
-    assert(ls && (ls->v4 == io || ls->v6 == io));
+    wio_t  *io;
+    sbuf_t *buf;
+} connector_input_t;
 
+static void receiveDatagram(void *context)
+{
+    const connector_input_t *input = context;
+    wio_t                   *io    = input->io;
+    udpconnector_lstate_t   *ls    = weventGetUserdata(io);
     line_t   *line = ls->line;
     tunnel_t *t    = ls->tunnel;
-    // Admission also enforces the closing deadline during a hold.
-    if (udpconnectorLineWorker(t, line)->quiescing || ! tunnelDispatchAdmitCallback(line, t) ||
-        ! tunnelCanSend(t, line, false) || ! acceptsSender(ls, io, wioGetPeerAddrU(io)))
+    if (! tunnelCanSend(t, line, false) || ! acceptsSender(ls, io, wioGetPeerAddrU(io)))
     {
-        bufferpoolReuseBuffer(pool, buf);
+        lineReuseBuffer(line, input->buf);
         return;
     }
     udpIngressReceive(
-        &ls->ingress, line, t, false, buf, ls->idle_handle, kUdpKeepExpireTime, tunnelPrevDownstreamPayload);
+        &ls->ingress, line, t, false, input->buf, ls->idle_handle, kUdpKeepExpireTime, tunnelPrevDownstreamPayload);
+}
+
+void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf)
+{
+    udpconnector_lstate_t *ls = weventGetUserdata(io);
+    assert(ls && (ls->v4 == io || ls->v6 == io));
+    buffer_pool_t    *pool  = wloopGetBufferPool(weventGetLoop(io));
+    connector_input_t input = {.io = io, .buf = buf};
+    // Admission enforces the closing deadline even for a paused receiver.
+    if (udpconnectorLineWorker(ls->tunnel, ls->line)->quiescing ||
+        ! tunnelRunRoot(ls->tunnel, ls->line, receiveDatagram, &input))
+        bufferpoolReuseBuffer(pool, buf);
 }
 
 void udpconnectorProgress(tunnel_t *t, line_t *line)

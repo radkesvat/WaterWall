@@ -7,26 +7,6 @@ uint64_t hpcNow(line_t *l)
 {
     return wloopNowMonotonicMS(getWorkerLoop(lineGetWID(l)));
 }
-bool hpcAllowed(tunnel_t *t, line_t *l)
-{
-    hpc_tstate_t *ts = tunnelGetState(t);
-    return ! ts->workers[lineGetWID(l)].quiescing;
-}
-void hpcDetachTimer(hpc_lstate_t *ls)
-{
-    if (! ls->timer)
-        return;
-    hpc_tstate_t *ts = tunnelGetState(ls->t);
-    hpc_worker_t *w  = &ts->workers[lineGetWID(ls->line)];
-    if (ls->timer_prev)
-        ls->timer_prev->timer_next = ls->timer_next;
-    else
-        w->timers = ls->timer_next;
-    if (ls->timer_next)
-        ls->timer_next->timer_prev = ls->timer_prev;
-    ls->timer_prev = ls->timer_next = NULL;
-    wtimerDeleteAndClear(&ls->timer);
-}
 void hpcReleaseResponseStorage(hpc_lstate_t *ls)
 {
     char *header                              = ls->saved_header;
@@ -43,7 +23,6 @@ void hpcDestroyState(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     discard       reason;
     hpc_lstate_t *ls = lineGetState(l, t);
-    hpcDetachTimer(ls);
     if (ls->request)
     {
         memoryZero(sbufGetMutablePtr(ls->request), sbufGetLength(ls->request));
@@ -64,14 +43,12 @@ static bool owesInput(tunnel_t *t, line_t *l, bool up)
     return (tunnelInputBytes(t, l, up) || tunnelReceiverPayloadPending(t, l, up)) && ! tunnelStreamReaderGone(t, l, up);
 }
 
-static void timeout(wtimer_t *timer)
+static void timeout(void *context)
 {
-    hpc_lstate_t *ls  = weventGetUserdata(timer);
+    hpc_lstate_t *ls  = context;
     tunnel_t     *t   = ls->t;
     line_t       *l   = ls->line;
     hpc_tstate_t *ts  = tunnelGetState(t);
-    if (! tunnelDispatchAdmitCallback(l, t) || ! hpcAllowed(t, l))
-        return;
     uint64_t      now = hpcNow(l);
     if ((ls->header_started && ! ls->accepted && now - ls->header_at >= ts->header_timeout) ||
         (ts->connect && ! ls->accepted && now - ls->connect_at >= ts->connect_timeout) ||
@@ -103,16 +80,7 @@ bool hpcStartTimer(tunnel_t *t, line_t *l)
     uint32_t      interval = min(1000, min(ts->header_timeout, ts->idle_timeout));
     if (ts->connect)
         interval = min(interval, ts->connect_timeout);
-    ls->timer = wtimerAdd(getWorkerLoop(lineGetWID(l)), timeout, interval, INFINITE);
-    if (! ls->timer)
-        return false;
-    hpc_worker_t *w = &ts->workers[lineGetWID(l)];
-    ls->timer_next  = w->timers;
-    if (w->timers)
-        w->timers->timer_prev = ls;
-    w->timers = ls;
-    weventSetUserData(ls->timer, ls);
-    return true;
+    return tunnelTimerArm(t, l, &ls->timer, interval, true, kTunnelWakeOrdinary, timeout, ls);
 }
 
 /* Only a deferred Finish keeps a parser turn after ordinary retries are

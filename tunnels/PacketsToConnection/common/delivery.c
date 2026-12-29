@@ -4,7 +4,7 @@
 #include "tunnel_flow_advanced.h"
 #include "tunnel_progress.h"
 
-bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls)
+static bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls)
 {
     ptc_tstate_t *state = tunnelGetState(t);
     if (state->source_epoch != NULL &&
@@ -20,7 +20,8 @@ bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls)
     }
 
     ls->next_init_sent = true;
-    return lineCallWithRef(l, tunnelNextUpstreamInit, t) && lineCanStartWork(l, t);
+    tunnelNextUpstreamInit(t, l);
+    return tunnelCanSend(t, l, true);
 }
 
 void ptcOpenLineTask(tunnel_t *t, line_t *l)
@@ -146,7 +147,7 @@ void ptcCloseLineTask(tunnel_t *t, line_t *l)
         return;
     }
     if (ptcEnsureNextInit(t, l, ls))
-        wwLwipBridgePeerFinished(&ls->receive_credit, t, l, true, ptcRetryWriter);
+        wwLwipBridgePeerFinished(&ls->receive_credit, t, l, true, ptcRetryWriter, ls);
     ptcNextGateLeave(t);
 }
 

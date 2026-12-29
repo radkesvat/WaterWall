@@ -24,15 +24,9 @@ void authenticationclientRequiredWorkFailed(tunnel_t *t, const char *operation)
         requiredWorkFailed(t, operation);
 }
 
-static void syncProgress(wtimer_t *timer)
+void authenticationclientSyncWake(void *context)
 {
-    tunnel_t *t = weventGetUserdata(timer);
-    if (t == NULL)
-        return;
-    authenticationclient_tstate_t *ts = tunnelGetState(t);
-    ts->progress_timer                = NULL;
-    if (authenticationclientAdmitControlWork(t))
-        authenticationclientResumeSync(t);
+    authenticationclientResumeSync(context);
 }
 
 void authenticationclientScheduleSyncProgress(tunnel_t *t)
@@ -64,14 +58,12 @@ void authenticationclientScheduleSyncProgress(tunnel_t *t)
         delay = due > now ? (uint32_t) min(due - now, (uint64_t) UINT32_MAX) : 1U;
     }
     mutexUnlock(&ts->control_mutex);
-    if (! needed || ts->progress_timer != NULL)
+    if (! needed || tunnelWakePending(&ts->progress_timer))
         return;
-    /* Independent of optional jobs; nonzero delay also bounds retry and
-     * synchronous fixture/reentrant transports to one continuation per turn. */
-    ts->progress_timer = wtimerAddDeadline(getWorkerLoop(0), syncProgress, delay);
-    if (ts->progress_timer != NULL)
-        weventSetUserData(ts->progress_timer, t);
-    else
+    // One nonzero delay per continuation keeps long synchronizations fair.
+    if (! tunnelTimerArmDeadline(
+            t, ts->control_line, &ts->progress_timer, delay, kTunnelWakeOrdinary, authenticationclientSyncWake, t) &&
+        authenticationclientAdmitControlWork(t))
         authenticationclientRequiredWorkFailed(t, "synchronization progress timer");
 }
 
@@ -170,13 +162,9 @@ void authenticationclientReconnectTimerCallback(wtimer_t *timer)
     authenticationclientOpenControlLine(t);
 }
 
-static void requestDeadline(wtimer_t *timer)
+static void requestDeadline(void *context)
 {
-    tunnel_t *t = weventGetUserdata(timer);
-    if (t == NULL)
-        return;
-    authenticationclient_tstate_t *ts = tunnelGetState(t);
-    ts->request_timer                 = NULL;
+    tunnel_t *t = context;
     if (! authenticationclientCloseTimedOutControlLine(t))
         authenticationclientUpdateRequestTimer(t);
 }
@@ -191,22 +179,16 @@ void authenticationclientUpdateRequestTimer(tunnel_t *t)
         for (uint32_t i = 0; i < ts->pending_count; ++i)
             earliest = min(earliest, ts->pending_requests[i].created_at_ms + ts->request_timeout_ms);
     mutexUnlock(&ts->control_mutex);
-    if (ts->request_timer != NULL && earliest == ts->request_deadline_ms)
+    if (tunnelWakePending(&ts->request_timer) && earliest == ts->request_deadline_ms)
         return;
-    if (ts->request_timer != NULL)
-    {
-        weventSetUserData(ts->request_timer, NULL);
-        wtimerDelete(ts->request_timer);
-        ts->request_timer = NULL;
-    }
+    tunnelWakeCancel(&ts->request_timer);
     ts->request_deadline_ms = earliest;
     if (earliest == UINT64_MAX)
         return;
     const uint64_t now   = wloopNowMonotonicMS(getWorkerLoop(0));
     const uint32_t delay = earliest > now ? (uint32_t) min(earliest - now, (uint64_t) UINT32_MAX) : 1U;
-    ts->request_timer    = wtimerAdd(getWorkerLoop(0), requestDeadline, delay, 1);
-    if (ts->request_timer != NULL)
-        weventSetUserData(ts->request_timer, t);
-    else
+    if (! tunnelTimerArm(
+            t, ts->control_line, &ts->request_timer, delay, false, kTunnelWakeOrdinary, requestDeadline, t) &&
+        authenticationclientAdmitControlWork(t))
         authenticationclientRequiredWorkFailed(t, "request deadline timer");
 }

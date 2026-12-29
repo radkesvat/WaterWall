@@ -166,9 +166,8 @@ hps_step_t hpsProcessBody(hps_session_t *s, hps_direction_t d)
 
 input_result_t hpsReceive(hps_session_t *s, hps_direction_t d, input_t *input)
 {
-    if (hpsSettings(s)->workers[lineGetWID(s->line)].quiescing || (d == kHpsUpstream && s->upload_stopped) ||
-        s->phase == kHpsError || s->phase == kHpsClosed || s->phase == kHpsAbort ||
-        tunnelFinishIsDeferred(s->t, s->line))
+    if ((d == kHpsUpstream && s->upload_stopped) || s->phase == kHpsError || s->phase == kHpsClosed ||
+        s->phase == kHpsAbort || tunnelFinishIsDeferred(s->t, s->line))
     {
         while (inputHasItem(input))
             inputDrop(input);

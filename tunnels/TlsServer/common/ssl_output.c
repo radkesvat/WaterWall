@@ -56,7 +56,7 @@ bool tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
     ls->shaping_state.maximum_queued_ciphertext_bytes =
         max(ls->shaping_state.maximum_queued_ciphertext_bytes, tlsrecordshapingOutputQueueBytes(&ls->shaping_output));
     /* Only a terminal handoff may bypass the ordinary release deadlines. */
-    if (! tlsserverDrainShapedOutput(t, l, ls, ls->upstream_finished, false))
+    if (! tlsserverDrainShapedOutput(t, l, ls, ls->upstream_finished))
         return false;
-    return tlsserverScheduleShapedOutput(t, l, ls, false);
+    return tlsserverScheduleShapedOutput(t, l, ls);
 }

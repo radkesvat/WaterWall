@@ -2,9 +2,15 @@
 
 #include "loggers/network_logger.h"
 
-static void speedtestclientStartHello(tunnel_t *t, line_t *l, speedtestclient_lstate_t *ls)
+static void speedtestclientStartHello(void *userdata)
 {
+    line_t                   *l     = userdata;
+    tunnel_t                 *t     = l->creator;
     speedtestclient_tstate_t *state = tunnelGetState(t);
+    speedtestclient_lstate_t *ls    = lineGetState(l, t);
+
+    // Refusal seals the edge even if Finish runs on a later turn.
+    tunnelNextUpstreamInit(t, l);
     if (atomicLoadRelaxed(&state->stopping) || ! tunnelCanSend(t, l, true) || ! speedtestclientScheduleSend(t, l, ls))
         return;
 
@@ -38,14 +44,12 @@ static void speedtestclientStartStream(void *worker, void *arg1, void *arg2, voi
         return;
     }
 
-    line_t                   *l  = lineCreateForTunnel(t, real_worker->wid);
-    speedtestclient_lstate_t *ls = lineGetState(l, t);
-    speedtestclientLinestateInitialize(ls, t, l, stream_id);
+    line_t *l = lineCreateForTunnel(t, real_worker->wid);
+    speedtestclientLinestateInitialize(lineGetState(l, t), t, l, stream_id);
     assert(state->owned_lines[stream_id] == NULL);
     state->owned_lines[stream_id] = l;
-    // Refusal seals the edge even if Finish runs on a later turn.
-    tunnelNextUpstreamInit(t, l);
-    speedtestclientStartHello(t, l, ls);
+    if (! tunnelRunRoot(t, l, speedtestclientStartHello, l))
+        tunnelFailLine(t, l);
 }
 
 static void speedtestclientCleanupStartStream(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)

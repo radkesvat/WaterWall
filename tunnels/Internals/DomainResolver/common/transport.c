@@ -652,9 +652,8 @@ static void dnsTransportRunQuery(void *userdata)
      * transfers completion to c-ares, including its shutdown path. */
     dnsTransportUnlinkQuery(pending);
     int status = transport->quiesced ? ARES_ECANCELLED : dnsTransportSubmitQuery(transport, pending->line, query);
-    if (status != ARES_SUCCESS && ! asyncdnsStatusIsShutdown(status) &&
-        tunnelDispatchAdmitCallback(pending->line, query->tunnel))
-        query->on_line(query->tunnel, pending->line, query->userdata, status, ares_strerror(status), NULL, 0);
+    if (status != ARES_SUCCESS)
+        lineDeliverDnsResult(pending->line, query->tunnel, query->on_line, query->userdata, status, NULL, 0);
     lineUnref(pending->line);
     memoryFree(pending);
 }
@@ -669,7 +668,7 @@ int domainresolverTransportResolve(domainresolver_transport_t *transport, line_t
         return ARES_ECANCELLED;
     /* Immediate line-bound submission checks admission in the line API.
      * Only the deferred path acquires its own line reference here. */
-    if (tunnelDispatchCanStartBatch(line))
+    if (tunnelDispatchCanStartRoot(line) && tunnelDispatchCanStartBatch(line))
         return dnsTransportSubmitQuery(transport, line, query);
     if (! tunnelDispatchAdmitCallback(line, query->tunnel))
         return ARES_ECANCELLED;

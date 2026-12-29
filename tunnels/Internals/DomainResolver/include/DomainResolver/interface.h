@@ -42,6 +42,8 @@ WW_EXPORT bool                 domainresolverTunnelResolutionEnabled(tunnel_t *r
 WW_EXPORT enum domain_strategy domainresolverTunnelStrategy(tunnel_t *resolver);
 /* Custom channels may submit on a later owner turn. Domain and service are copied.
  * A non-success return leaves settlement with the caller and never calls cb.
+ * Normal-line results enter the callback tunnel's protected slot. Keep
+ * userdata valid until delivery or retirement, even for cache hits.
  * Line-bound delivery is suppressed on retirement or shutdown. */
 WW_EXPORT int domainresolverTunnelResolve(tunnel_t *provider, line_t *line, const char *domain, const char *service,
                                           int socktype, LineDnsResolveFn cb, tunnel_t *callback_tunnel, void *userdata);

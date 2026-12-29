@@ -935,17 +935,17 @@ typedef enum
     kStop
 } burst_case_t;
 
-/* A receive while the destination is busy queues the first handoff.
- * The caller keeps its operation open to inject the rest of the burst. */
-static void receiveWhileBusy(void *context)
+/* Stage an older handoff. Socket callbacks enter independently after
+ * the earlier traversal, while the batch still delays delivery. */
+static void queueReply(void *context)
 {
     udpconnector_lstate_t *ls = context;
-    receiveFrom(NULL, ls->v4, ls->targets->addr, "A");
+    tunnelPrevDownstreamPayload(ls->tunnel, ls->line, makeDatagram(NULL, "A"));
 }
 
 static void queueFirstReply(test_fixture_t *f, line_t *line)
 {
-    twfSubmitWhileBusy(NULL, f->prev, line, false, receiveWhileBusy, lineGetState(line, f->connector));
+    twfSubmitWhileBusy(NULL, f->prev, line, false, queueReply, lineGetState(line, f->connector));
     twfRequire(tunnelPayloadPending(line, false) && ! tunnelConsumerPaused(f->connector, line, false),
                "the first reply did not queue at the busy receiver");
 }

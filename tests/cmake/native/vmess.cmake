@@ -62,7 +62,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET VmessClient)
     waterwall_line_failure_test_use_tunnel(${target} VmessClient)
     target_link_options(${target} PRIVATE ${WATERWALL_LINE_FAILURE_WRAPS})
     if(kind STREQUAL "runtime")
-      target_link_options(${target} PRIVATE "-Wl,--wrap=wtimerReset" "-Wl,--wrap=getHRTimeUs")
+      target_link_options(${target} PRIVATE "-Wl,--wrap=wtimerAdd" "-Wl,--wrap=getHRTimeUs")
     endif()
     target_link_libraries(${target} PRIVATE ww VmessCommon)
     add_waterwall_unit_test(waterwall.vmess_client_${kind}_unit ${target}

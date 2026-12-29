@@ -127,7 +127,7 @@ static void trafficshaperNotify(traffic_shaper_t *shaper)
                                        trafficshaperOutputGone(shaper));
 }
 
-static void trafficshaperDrainAdmitted(void *userdata);
+static void trafficshaperDrainAdmitted(traffic_shaper_t *shaper);
 
 void trafficshaperWritable(traffic_shaper_t *shaper)
 {
@@ -139,34 +139,36 @@ void trafficshaperWritable(traffic_shaper_t *shaper)
 static void trafficshaperContinue(void *userdata)
 {
     traffic_shaper_t *shaper = userdata;
-    if (shaper->line->is_packet_line)
-    {
-        if (tunnelDispatchAdmitCallback(shaper->line, shaper->owner))
-            trafficshaperDrainAdmitted(shaper);
-        return;
-    }
     tunnelCancelNotify(shaper->owner, shaper->line, shaper->upstream, kNotifyPressure);
-    // A final slice can prompt a synchronous reply. Keep the owner protected
-    // through the subsequent gate check and release of its own input.
-    tunnelRunDrain(&shaper->pacing, trafficshaperDrainAdmitted, shaper);
+    trafficshaperDrainAdmitted(shaper);
 }
 
-void trafficshaperTimerCallback(wtimer_t *timer)
+static void trafficshaperContinuePacket(void *userdata)
+{
+    traffic_shaper_t *shaper = userdata;
+    if (tunnelDispatchAdmitCallback(shaper->line, shaper->owner))
+        trafficshaperDrainAdmitted(shaper);
+}
+
+static void trafficshaperPacketTimer(wtimer_t *timer)
 {
     traffic_shaper_t *shaper = weventGetUserdata(timer);
-    assert(shaper != NULL && shaper->timer == timer && lineIsAlive(shaper->line));
-    shaper->timer = NULL;
-    trafficshaperContinue(shaper);
+    assert(shaper->packet.timer == timer && shaper->line->is_packet_line);
+    shaper->packet.timer = NULL;
+    trafficshaperContinuePacket(shaper);
 }
 
 static void trafficshaperCancelPacing(traffic_shaper_t *shaper)
 {
-    if (! shaper->line->is_packet_line)
-        tunnelCancelNotify(shaper->owner, shaper->line, shaper->upstream, kNotifyPressure);
-    wtimerDeleteAndClear(&shaper->timer);
-    if (wloopDeferPending(&shaper->continuation))
-        discard wloopDeferCancel(getWorkerLoop(lineGetWID(shaper->line)), &shaper->continuation);
-    tunnelCancelDrain(&shaper->pacing);
+    if (shaper->line->is_packet_line)
+    {
+        wtimerDeleteAndClear(&shaper->packet.timer);
+        if (wloopDeferPending(&shaper->packet.continuation))
+            discard wloopDeferCancel(getWorkerLoop(lineGetWID(shaper->line)), &shaper->packet.continuation);
+        return;
+    }
+    tunnelCancelNotify(shaper->owner, shaper->line, shaper->upstream, kNotifyPressure);
+    tunnelWakeCancel(&shaper->pacing);
 }
 
 /* Reader loss and a shared ticket's pressure change can arrive together.
@@ -190,52 +192,57 @@ void trafficshaperProgress(traffic_shaper_t *upload, traffic_shaper_t *download)
     }
 }
 
+/* Worker packet lines outlive individual flows and use their own pacing. */
+static bool trafficshaperSchedulePacket(traffic_shaper_t *shaper, uint32_t delay_ms)
+{
+    if (wloopDeferPending(&shaper->packet.continuation))
+        return true;
+    wloop_t *loop = getWorkerLoop(lineGetWID(shaper->line));
+    if (! delay_ms)
+    {
+        wtimerDeleteAndClear(&shaper->packet.timer);
+        return wloopDefer(loop, &shaper->packet.continuation, trafficshaperContinuePacket, shaper);
+    }
+    if (shaper->packet.timer)
+        return wtimerReset(shaper->packet.timer, delay_ms);
+    shaper->packet.timer = wtimerAdd(loop, trafficshaperPacketTimer, delay_ms, 1);
+    if (! shaper->packet.timer)
+        return false;
+    weventSetUserData(shaper->packet.timer, shaper);
+    return true;
+}
+
+static bool trafficshaperScheduleNormal(traffic_shaper_t *shaper, uint32_t delay_ms)
+{
+    tunnel_wake_t *wake = &shaper->pacing;
+    if (trafficshaperWaiting(shaper) || (tunnelWakePending(wake) && ! tunnelWakeIsTimer(wake)))
+        return true;
+    // Relinquish a shared fair turn promptly when the consumer pauses.
+    if (shaper->ops->state_changed && ! tunnelNotifyPressure(shaper->owner, shaper->line, shaper->upstream, false))
+        return false;
+    if (! delay_ms)
+    {
+        tunnelWakeCancel(wake);
+        return tunnelDefer(shaper->owner, shaper->line, wake, kTunnelWakeDrain, trafficshaperContinue, shaper);
+    }
+    if (tunnelWakePending(wake))
+        return tunnelTimerReset(wake, delay_ms);
+    return tunnelTimerArm(
+        shaper->owner, shaper->line, wake, delay_ms, false, kTunnelWakeDrain, trafficshaperContinue, shaper);
+}
+
 bool trafficshaperSchedule(traffic_shaper_t *shaper, uint32_t delay_ms)
 {
     if (shaper->stopped)
         return false;
-    if (trafficshaperWaiting(shaper) || wloopDeferPending(&shaper->continuation))
-        return true;
-    if (! shaper->line->is_packet_line)
-    {
-        if (! tunnelRetainDrain(shaper->owner, shaper->line, &shaper->pacing))
-            return false;
-        // Relinquish a shared fair turn promptly when the consumer pauses.
-        if (shaper->ops->state_changed && ! tunnelNotifyPressure(shaper->owner, shaper->line, shaper->upstream, false))
-            return false;
-    }
-    if (delay_ms != 0)
-    {
-        if (shaper->timer != NULL)
-        {
-            const bool reset = wtimerReset(shaper->timer, delay_ms);
-            if (! reset)
-                LOGW("TrafficShaper: drain timer reset refused (worker=%u, delay_ms=%u, queued_items=%zu)",
-                     (unsigned) lineGetWID(shaper->line),
-                     delay_ms,
-                     trafficshaperPending(shaper));
-            return reset;
-        }
-        wtimer_t *timer = wtimerAdd(getWorkerLoop(lineGetWID(shaper->line)), trafficshaperTimerCallback, delay_ms, 1);
-        if (timer == NULL)
-        {
-            LOGW("TrafficShaper: drain timer creation refused (worker=%u, delay_ms=%u, queued_items=%zu)",
-                 (unsigned) lineGetWID(shaper->line),
-                 delay_ms,
-                 trafficshaperPending(shaper));
-            return false;
-        }
-        shaper->timer = timer;
-        weventSetUserData(timer, shaper);
-        return true;
-    }
-    if (shaper->timer != NULL)
-    {
-        weventSetUserData(shaper->timer, NULL);
-        wtimerDelete(shaper->timer);
-        shaper->timer = NULL;
-    }
-    return wloopDefer(getWorkerLoop(lineGetWID(shaper->line)), &shaper->continuation, trafficshaperContinue, shaper);
+    const bool armed = shaper->line->is_packet_line ? trafficshaperSchedulePacket(shaper, delay_ms)
+                                                    : trafficshaperScheduleNormal(shaper, delay_ms);
+    if (! armed && delay_ms)
+        LOGW("TrafficShaper: pacing timer refused (worker=%u, delay_ms=%u, queued_items=%zu)",
+             (unsigned) lineGetWID(shaper->line),
+             delay_ms,
+             trafficshaperPending(shaper));
+    return armed;
 }
 
 void trafficshaperInit(traffic_shaper_t *shaper, line_t *line, tunnel_t *owner, bool upstream, buffer_budget_t *budget,
@@ -615,9 +622,8 @@ traffic_shaper_submit_t trafficshaperSubmitRecord(traffic_shaper_t *shaper, sbuf
     return kTrafficShaperRetained;
 }
 
-static void trafficshaperDrainAdmitted(void *userdata)
+static void trafficshaperDrainAdmitted(traffic_shaper_t *shaper)
 {
-    traffic_shaper_t *shaper = userdata;
     if (shaper->stopped)
         return;
     if (trafficshaperNormalStream(shaper))

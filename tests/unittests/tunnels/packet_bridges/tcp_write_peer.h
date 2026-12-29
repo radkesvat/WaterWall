@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bridge_task.h"
 #include "capacity.h"
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "lwip/priv/tcp_priv.h"
@@ -181,7 +182,7 @@ static void stageReadBeforeFin(tunnel_t *bridge, tunnel_t *application, line_t *
         sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
         sbufSetLength(buf, 1);
         *sbufGetMutablePtr(buf) = (uint8_t) i;
-        deliver(bridge, line, buf);
+        runBridgeDelivery(bridge, line, deliver, buf);
     }
     lineUnref(line);
     twfRequire(tunnelRetryPending(bridge, line, upstream), "bridge lost its receive retry before peer FIN");

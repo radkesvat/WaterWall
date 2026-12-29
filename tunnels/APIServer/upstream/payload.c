@@ -49,7 +49,7 @@ input_result_t apiserverUpstreamPayload(tunnel_t *t, line_t *line, input_t *inpu
     ++ls->input_fragments;
     ls->idle_deadline = arrived_ms + ts->limits.idle_timeout_ms;
     // After disconnect, Finish checks framing without starting any operation.
-    if (! ls->quiesced && ! atomicLoad(&ts->stopping))
+    if (! atomicLoad(&ts->stopping))
         apiserverProgress(t, line);
     return kInputReady;
 }

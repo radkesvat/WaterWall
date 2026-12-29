@@ -3,8 +3,7 @@
 #include "loggers/network_logger.h"
 #include "tunnel_progress.h"
 
-static void muxclientPingExpired(local_idle_item_t *item);
-static void muxclientPongDeadlineExpired(local_idle_item_t *item);
+static void muxclientKeepaliveExpired(local_idle_item_t *item);
 
 static void muxclientRemoveKeepaliveItem(local_idle_item_t **slot)
 {
@@ -18,13 +17,14 @@ static void muxclientRemoveKeepaliveItem(local_idle_item_t **slot)
 }
 
 static local_idle_item_t *muxclientCreateKeepaliveItem(muxclient_lstate_t *parent, local_idle_item_t **slot,
-                                                       LocalIdleExpireCallBack callback, uint64_t age_ms)
+                                                       uint64_t age_ms)
 {
     _Static_assert(sizeof(uintptr_t) <= sizeof(hash_t), "MuxClient keepalive item keys must fit pointers");
     assert(lineIsOnCurrentWorker(parent->l) && *slot == NULL);
     muxclient_tstate_t *ts    = tunnelGetState(parent->t);
     local_idle_table_t *table = ts->worker_states[lineGetWID(parent->l)].keepalive_table;
-    local_idle_item_t  *item  = localidletableCreateItem(table, (hash_t) (uintptr_t) slot, parent, callback, age_ms);
+    local_idle_item_t  *item =
+        localidletableCreateItem(table, (hash_t) (uintptr_t) slot, parent, muxclientKeepaliveExpired, age_ms);
     if (UNLIKELY(item == NULL))
     {
         LOGF("MuxClient: duplicate keepalive item key");
@@ -73,16 +73,14 @@ static bool muxclientProbeParent(tunnel_t *t, line_t *l)
         return true;
 
     sbuf_t *buf = muxControlFrame(t, l, ++state->ping_token, kMuxFlagPing, false);
-    // Publish the token and deadline before a synchronous Pong or Finish.
+    // Publish the token and deadline before submitting the probe.
     state->awaiting_pong      = true;
     state->ping_sent_at_ms    = now;
     state->next_ping_at_ms    = now + ts->ping_interval_ms;
-    state->pong_deadline_item = muxclientCreateKeepaliveItem(
-        parent, &state->pong_deadline_item, muxclientPongDeadlineExpired, ts->pong_timeout_ms);
+    state->pong_deadline_item = muxclientCreateKeepaliveItem(parent, &state->pong_deadline_item, ts->pong_timeout_ms);
     if (! state->credit)
         return muxSendParentOutput(t, l, buf, NULL, kMuxFlagPing);
 
-    // Both timer callers retain the parent across the Credit handoff.
     muxclientWriteDirect(t, l, &state->output, buf);
     if (muxParentActive(t, l) && ! muxParentOutputBusy(&state->output))
         muxCreditPump(state->credit);
@@ -99,46 +97,33 @@ static void muxclientRearmPing(muxclient_lstate_t *parent)
     localidletableKeepIdleItemForAtleast(state->ping_item->table, state->ping_item, age);
 }
 
-static void muxclientPingExpired(local_idle_item_t *item)
+static void muxclientPingExpired(void *userdata)
 {
+    local_idle_item_t  *item   = userdata;
     muxclient_lstate_t *parent = item->userdata;
     tunnel_t           *t      = parent->t;
     line_t             *l      = parent->l;
-    assert(lineIsOnCurrentWorker(l));
-    assert(parent->parent_state->ping_item == item);
-    /* Only this exact line needs a reference. Reentrant sibling removal takes
-     * that sibling out of the table before the heap visits it. */
-    lineRef(l);
-    // A write can seal the carrier immediately and leave cleanup queued.
-    // The expiring item cannot remain published through that gap.
-    parent->parent_state->ping_item = NULL;
     if (muxclientProbeParent(t, l) && muxParentActive(t, l) && ! parent->selection_retired)
     {
         parent->parent_state->ping_item = item;
         muxclientRearmPing(parent);
     }
-    lineUnref(l);
 }
 
-static void muxclientPongDeadlineExpired(local_idle_item_t *item)
+static void muxclientPongDeadlineExpired(void *userdata)
 {
+    local_idle_item_t        *item   = userdata;
     muxclient_lstate_t       *parent = item->userdata;
     muxclient_parent_state_t *state  = parent->parent_state;
     tunnel_t                 *t      = parent->t;
     line_t                   *l      = parent->l;
-    assert(lineIsOnCurrentWorker(l));
-    assert(state->awaiting_pong && state->pong_deadline_item == item);
+    assert(state->awaiting_pong);
     if (! muxParentActive(t, l))
-    {
-        /* Admission can close while the parent is still in the inventory.
-         * The table reclaims this item as soon as the callback returns. */
-        state->pong_deadline_item = NULL;
         return;
-    }
-    lineRef(l);
     if (! state->peer_keepalive)
     {
-        // An unconfirmed peer may have keepalive disabled: retry discovery.
+        // Release the table key before the next discovery probe reuses it.
+        state->pong_deadline_item = item;
         muxclientAcknowledgePong(state);
         if (muxclientProbeParent(t, l))
             muxclientRearmPing(parent);
@@ -147,8 +132,6 @@ static void muxclientPongDeadlineExpired(local_idle_item_t *item)
     {
         assert(state->selection_slot != NULL && *state->selection_slot == l);
         muxclient_tstate_t *ts = tunnelGetState(t);
-        /* Retirement can disarm the parent or even destroy its state. */
-        state->pong_deadline_item = NULL;
         muxclientRetireUnresponsiveParent(t, ts, lineGetWID(l), state->selection_slot);
         if (muxParentActive(t, l) && ! parent->selection_retired && state->awaiting_pong)
         {
@@ -158,7 +141,25 @@ static void muxclientPongDeadlineExpired(local_idle_item_t *item)
             state->pong_deadline_item = item;
         }
     }
-    lineUnref(l);
+}
+
+static void muxclientKeepaliveExpired(local_idle_item_t *item)
+{
+    muxclient_lstate_t       *parent = item->userdata;
+    muxclient_parent_state_t *state  = parent->parent_state;
+    const bool                ping   = state->ping_item == item;
+    local_idle_item_t       **slot   = ping ? &state->ping_item : &state->pong_deadline_item;
+    assert(*slot == item);
+    // The table reclaims this item even if admission is closed. Publish
+    // it again only when extending the deadline for a later attempt.
+    *slot                = NULL;
+    TunnelCallbackFn run = ping ? muxclientPingExpired : muxclientPongDeadlineExpired;
+    if (tunnelRunCallback(parent->t, parent->l, run, item) == kTunnelCallbackBusy &&
+        lineCanStartWork(parent->l, parent->t))
+    {
+        localidletableKeepIdleItemForAtleast(item->table, item, kMuxKeepaliveRetryMs);
+        *slot = item;
+    }
 }
 
 void muxclientArmKeepalive(tunnel_t *t, muxclient_lstate_t *parent)
@@ -181,5 +182,5 @@ void muxclientArmKeepalive(tunnel_t *t, muxclient_lstate_t *parent)
         // Installing the table timer refreshes the owner's cached loop clock.
         state->next_ping_at_ms = wloopNowMonotonicMS(loop) + age;
     }
-    state->ping_item = muxclientCreateKeepaliveItem(parent, &state->ping_item, muxclientPingExpired, age);
+    state->ping_item = muxclientCreateKeepaliveItem(parent, &state->ping_item, age);
 }

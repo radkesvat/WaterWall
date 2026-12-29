@@ -35,8 +35,6 @@ typedef struct testerclient_worker_state_s
 {
     line_t *line;
     bool    completed;
-    bool    close_scheduled;
-    bool    closed;
 } testerclient_worker_state_t;
 
 typedef struct testerclient_tstate_s
@@ -133,7 +131,6 @@ void     testerclientRequestSendTask(tunnel_t *t, line_t *l);
 void     testerclientOnProduce(tunnel_t *t, line_t *l);
 void     testerclientBurstSettled(tunnel_t *t, line_t *l);
 void     testerclientWatchdogTask(tunnel_t *t, line_t *l);
-void     testerclientCloseCompletedStreamTask(tunnel_t *t, line_t *l);
 /* Returns false after a scheduling refusal has settled the request. */
 bool     testerclientScheduleRequestSend(tunnel_t *t, line_t *l, testerclient_lstate_t *ls);
 void     testerclientMarkWorkerComplete(tunnel_t *t, line_t *l);

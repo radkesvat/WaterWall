@@ -1,5 +1,6 @@
 #include "ConnectionStripeCommon/stripe.h"
 #include "../../session_output.h"
+#include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
 #include "tunnel_progress.h"
@@ -44,7 +45,6 @@ typedef struct stripe_worker_s
     local_idle_table_t *timers;
     uint32_t            session_count;
     uint32_t            pending_count;
-    bool                quiesced;
 } stripe_worker_t;
 
 typedef struct stripe_state_s
@@ -164,7 +164,6 @@ static stripe_worker_t *stripeWorker(tunnel_t *t, wid_t wid)
 
 static bool stripeTryInitTimers(stripe_worker_t *w, wid_t wid)
 {
-    assert(! w->quiesced);
     if (! w->timers)
         w->timers = localIdleTableTryCreate(getWorkerLoop(wid));
     return w->timers != NULL;
@@ -226,14 +225,16 @@ static bool stripeOutputUpstream(const stripe_line_t *ls)
 static bool stripeOutputPending(stripe_line_t *ls)
 {
     const bool upstream = stripeOutputUpstream(ls);
-    if (tunnelNotifyPending(ls->tunnel, ls->line, upstream, kNotifyInit | kNotifyDelivery) ||
+    if (tunnelNotifyPending(ls->tunnel, ls->line, upstream, kNotifyInit | kNotifyDelivery | kNotifyDeliveryOrParked) ||
         ! tunnelCanSend(ls->tunnel, ls->line, upstream))
         return true;
     bool waiting;
     if (upstream && ! tunnelNeighborIsAttached(ls->tunnel, ls->line, true))
         waiting = tunnelNotifyInit(ls->tunnel, ls->line, upstream, false);
     else if (tunnelPayloadPending(ls->line, upstream))
-        waiting = tunnelNotifyDelivery(ls->tunnel, ls->line, upstream, false);
+        waiting = ls->role == kStripeTransportLine && ! linePayloadParked(ls->line, upstream)
+                      ? tunnelNotifyDeliveryOrParked(ls->tunnel, ls->line, upstream, false)
+                      : tunnelNotifyDelivery(ls->tunnel, ls->line, upstream, false);
     else
         return false;
     discard waiting; // Worker Stop settles the inventory if admission closes.
@@ -347,10 +348,7 @@ static void stripeAbortGroup(stripe_session_t *s, const char *reason, bool defer
     /* The original borrowed transport may share its owner with the other
      * lanes. Allow its close to finish before notifying those siblings.
      * Worker Stop still owns the group if the owner loop refuses the wake. */
-    if (! s->worker->quiesced)
-    {
-        discard wloopDefer(getWorkerLoop(s->wid), &s->finish_deferred, stripeFinishDeferred, s);
-    }
+    discard wloopDefer(getWorkerLoop(s->wid), &s->finish_deferred, stripeFinishDeferred, s);
 }
 
 static void stripeAbort(stripe_session_t *s, const char *reason)
@@ -379,7 +377,7 @@ static stripe_session_t *stripeSessionCreate(tunnel_t *t, wid_t wid, stripe_id_t
 {
     stripe_state_t  *ts = stripeState(t);
     stripe_worker_t *w  = stripeWorker(t, wid);
-    if (w->quiesced || w->session_count >= ts->max_sessions || ! stripeTryInitTimers(w, wid))
+    if (w->session_count >= ts->max_sessions || ! stripeTryInitTimers(w, wid))
         return NULL;
     stripe_session_t *s = memoryAllocateZero(sizeof(*s));
     s->tunnel           = t;
@@ -503,7 +501,10 @@ static bool stripeMemberPaused(stripe_line_t *ls)
     return sessionOutputLevel(ls->tunnel, ls->line, stripeOutputUpstream(ls));
 }
 
-static int stripeWritableLane(stripe_session_t *s)
+// A cross-line DATA submission queues even on a healthy lane. Wait for
+// delivery or a parked write before pausing an active producer. Sending
+// another record or resuming a held producer requires an actual free lane.
+static int stripeFindLane(stripe_session_t *s, bool allow_in_flight)
 {
     for (unsigned n = 0; n < s->count; ++n)
     {
@@ -511,7 +512,11 @@ static int stripeWritableLane(stripe_session_t *s)
         if (s->lanes[i])
         {
             stripe_line_t *ls = lineGetState(s->lanes[i], s->tunnel);
-            if (! stripeMemberPaused(ls) && ! stripeOutputPending(ls))
+            if (stripeMemberPaused(ls))
+                continue;
+            if (! stripeOutputPending(ls) ||
+                (allow_in_flight &&
+                 tunnelNotifyPending(ls->tunnel, ls->line, stripeOutputUpstream(ls), kNotifyDeliveryOrParked)))
                 return (int) i;
         }
     }
@@ -531,7 +536,7 @@ static void stripeSourcePressure(stripe_session_t *s, bool can_resume)
     assert(! s->local_close);
     stripe_state_t *ts     = stripeState(s->tunnel);
     const size_t    charge = bufferbudgetGetUsage(&s->tx_budget).charge;
-    bool            pause  = ! s->ready || ! stripeHasCredit(s) || stripeWritableLane(s) < 0 ||
+    bool            pause  = ! s->ready || ! stripeHasCredit(s) || stripeFindLane(s, ! s->source_paused) < 0 ||
                  charge >= (uint64_t) ts->max_buffered * 3 / 4;
     if (s->source_paused && charge > ts->max_buffered / 2)
         pause = true;
@@ -556,8 +561,6 @@ static void stripeSourcePressure(stripe_session_t *s, bool can_resume)
 
 static bool stripeStartDrain(stripe_session_t *s, uint64_t submitted_ms)
 {
-    if (s->worker->quiesced)
-        return false;
     wloop_t *loop = getWorkerLoop(s->wid);
     wloopUpdateTime(loop);
     const uint64_t now       = wloopNowMonotonicMS(loop);
@@ -618,7 +621,7 @@ static stripe_delivery_t stripeTransmit(stripe_session_t *s)
 {
     if (! stripeHasCredit(s))
         return kStripeNoDelivery;
-    int index = stripeWritableLane(s);
+    int index = stripeFindLane(s, false);
     if (index < 0)
         return kStripeNoDelivery;
     if (! s->tx_active)
@@ -671,16 +674,9 @@ static stripe_delivery_t stripePendingJoin(stripe_session_t *s)
     return kStripeNoDelivery;
 }
 
-static void stripeWake(void *userdata)
+static void stripePumpReady(void *userdata)
 {
     stripe_session_t *s = userdata;
-    // The registry holds the session through this wake. Only a local
-    // protocol abort can reclaim it before a queued reply runs.
-    assert(! s->closed);
-    // A writable lane can outlive an application whose Finish is parked.
-    // After detachment the session drains under its own deadline.
-    if (s->application && ! tunnelDispatchAdmitCallback(s->application, s->tunnel))
-        return;
     const bool app_upstream = stripeState(s->tunnel)->output->owned_line_role == kStripeApplicationLine;
     for (unsigned remaining = 64; remaining != 0; --remaining)
     {
@@ -774,11 +770,20 @@ static void stripeWake(void *userdata)
     stripePump(s);
 }
 
+static void stripeWake(void *userdata)
+{
+    stripe_session_t *s = userdata;
+    assert(! s->closed);
+    // The group owns the wake. Application Finish can leave control lane
+    // zero to run it. Losing that lane aborts the group and cancels the wake.
+    line_t *member = s->application ? s->application : s->lanes[0];
+    assert(member);
+    discard tunnelRunRoot(s->tunnel, member, stripePumpReady, s);
+}
+
 static void stripePump(stripe_session_t *s)
 {
     assert(! s->closed);
-    if (s->worker->quiesced)
-        return;
     // Hold a fast source immediately. Only an independent wake can safely
     // release that hold after draining the protocol's separate queues.
     if (! wloopDeferPending(&s->pump_deferred))
@@ -1009,13 +1014,6 @@ static void stripeServerJoin(tunnel_t *t, line_t *line, stream_input_t *stream)
     stripe_line_t  *ls        = lineGetState(line, t);
     stripe_state_t *ts        = stripeState(t);
     const char     *rejection = "invalid JOIN header, member index, count or receive window";
-    /* Existing owners may flush synchronously during drain. They must not
-     * complete a pending group or create another application after quiescence. */
-    if (stripeWorker(t, lineGetWID(line))->quiesced)
-    {
-        rejection = "JOIN admission closed";
-        goto reject;
-    }
     if (streamAvailable(stream) < kStripeJoinSize)
     {
         if (! streamSettle(stream, ts->max_buffered))
@@ -1118,11 +1116,6 @@ void connectionstripeClientInit(tunnel_t *t, line_t *app)
     }
     addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
     wid_t wid = lineGetWID(app);
-    if (stripeWorker(t, wid)->quiesced)
-    {
-        tunnelCloseFrom(t, app);
-        return;
-    }
     stripe_id_t id;
     do
     {
@@ -1167,7 +1160,7 @@ void connectionstripeServerInit(tunnel_t *t, line_t *line)
     wid_t            wid = lineGetWID(line);
     stripe_worker_t *w   = stripeWorker(t, wid);
     stripeLineInit(t, line, NULL, kStripeTransportLine, 0);
-    if (w->quiesced || w->pending_count >= ts->max_pending || ! stripeTryInitTimers(w, wid))
+    if (w->pending_count >= ts->max_pending || ! stripeTryInitTimers(w, wid))
     {
         tunnelCloseFrom(t, line);
         return;
@@ -1256,21 +1249,19 @@ static void stripeWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_conte
 {
     discard          context;
     stripe_worker_t *w = stripeWorker(t, wid);
-    w->quiesced        = true;
+    // WW has stopped line dispatch. The group still owns its clock and both loop wakes.
     if (w->timers)
         localidletableQuiesce(w->timers);
     for (stripe_session_t *s = w->head; s; s = s->next)
     {
-        if (wloopDeferPending(&s->pump_deferred))
-            discard wloopDeferCancel(getWorkerLoop(wid), &s->pump_deferred);
-        if (wloopDeferPending(&s->finish_deferred))
-            discard wloopDeferCancel(getWorkerLoop(wid), &s->finish_deferred);
+        discard wloopDeferCancel(getWorkerLoop(wid), &s->pump_deferred);
+        discard wloopDeferCancel(getWorkerLoop(wid), &s->finish_deferred);
     }
 }
 
 static void stripeWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
-    stripeWorkerQuiesce(t, wid, context);
+    discard          context;
     stripe_worker_t *w = stripeWorker(t, wid);
     while (w->head)
     {

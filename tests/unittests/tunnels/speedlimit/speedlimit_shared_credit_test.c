@@ -131,7 +131,8 @@ static void caseConcurrentCredit(bool shared)
         bool                 waiting = probe->output == NULL;
         direct += ! waiting;
         twfRequire(tunnelConsumerPaused(owner, probe->line, true) == waiting &&
-                       trafficshaperPending(&ls->up) == (size_t) waiting && (ls->up.timer != NULL) == waiting,
+                       trafficshaperPending(&ls->up) == (size_t) waiting &&
+                       tunnelWakePending(&ls->up.pacing) == waiting,
                    "wrong local pressure or pending timer after grant");
         tunnelCloseFrom(owner, probe->line);
         twfRequire(probe->finishes == 1 && sbufGetLength(probe->output) == kBytes, "final handoff count or size");

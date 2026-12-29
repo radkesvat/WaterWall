@@ -3,7 +3,7 @@ void hpcFinishUpload(tunnel_t *t, line_t *l)
 {
     hpc_lstate_t *ls       = lineGetState(l, t);
     hpc_tstate_t *ts       = tunnelGetState(t);
-    if (ts->connect || (ls->accepted && ls->body.kind == kHpsBodyDone) || ! hpcAllowed(t, l))
+    if (ts->connect || (ls->accepted && ls->body.kind == kHpsBodyDone))
         return;
     if (ts->upload == kHpcBodyFixed && ls->upload_remaining != 0)
     {

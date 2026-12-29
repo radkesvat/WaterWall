@@ -14,6 +14,7 @@
 #else
 #include "PacketsToConnection/structure.h"
 #endif
+#include "bridge_task.h"
 #include "engine_runtime.h"
 #include "fixtures/managed_lines.h"
 #include "lwip/priv/tcp_priv.h"
@@ -228,7 +229,7 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
         ctp_lstate_t *ls    = lineGetState(normal_line, bridge);
         ctp_tstate_t *state = tunnelGetState(bridge);
         require(ls->tunnel == bridge && ls->kind == kCtpLineKindUdp && ! ls->terminal_pending &&
-                    ls->connect_timer == NULL && (ls->udp_pcb != NULL) == ! refuse_submission &&
+                    ! tunnelWakePending(&ls->connect_timer) && (ls->udp_pcb != NULL) == ! refuse_submission &&
                     ls->flow_registered == ! refuse_submission,
                 "UDP admission did not retain or settle its PCB and registration");
         require(state->active_lines[kOwner] == ls && state->terminal_lines[kOwner] == NULL &&
@@ -293,7 +294,8 @@ static void ownerCallback(void *worker, void *a, void *b, void *c)
     pcb->snd_buf = 0;
     wwLwipEngineLeave(engine, previous);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(normal_line), IP_PROTO_TCP);
-    require(ptcEnsureNextInit(bridge, normal_line, ls), "service Init refused");
+    runBridgeTask(bridge, normal_line, ptcOpenLineTask);
+    require(tunnelCanSend(bridge, normal_line, true), "service Init refused");
     tunnelPrevDownstreamPayload(next, normal_line, retained_buffer);
     require(tunnelInputBytes(bridge, normal_line, false) == 19 && ls->pending_bytes == 19 && ls->write_poll_armed,
             "PTC retained-buffer setup failed");

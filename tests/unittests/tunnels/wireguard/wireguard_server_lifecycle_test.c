@@ -646,7 +646,7 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
             twfRequire(published == 0 && atomicLoad(&f.state->dispatch.count) == kBurst &&
                            wireguardserver_fifo_t_size(&binding->ingress->output.pending) == 2 &&
                            tunnelNotifyPending(f.server, line, false, kNotifyGateOpen) &&
-                           ! wloopDeferPending(&binding->ingress->output.wake),
+                           ! tunnelWakePending(&binding->ingress->output.ingress_wake),
                        "blocked carrier output lost its binding check or polled the receiver");
         }
         const held_retirement_t *job = &jobs[i];

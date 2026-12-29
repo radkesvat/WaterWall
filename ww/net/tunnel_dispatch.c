@@ -549,16 +549,6 @@ bool tunnelDispatchHasTime(line_t *line)
     return ! line->aborting;
 }
 
-bool tunnelDispatchAdmitCallback(line_t *line, tunnel_t *owner)
-{
-    if (! lineCanStartWork(line, owner))
-        return false;
-    if (line->creator == NULL)
-        return true;
-    worker_t *worker = dispatchWorker(line);
-    return dispatchAdmitsNormal(worker) && tunnelDispatchHasTime(line);
-}
-
 static bool beginClose(line_t *line)
 {
     worker_t          *worker   = dispatchWorker(line);
@@ -599,9 +589,9 @@ bool tunnelStartCloseDeadline(tunnel_t *self, line_t *line)
 
 static bool outputOpen(tunnel_t *self, line_t *line, bool upstream, bool enforce_deadline)
 {
-    tunnel_dispatch_t *dispatch = &dispatchWorker(line)->dispatch;
+    worker_t *worker = dispatchWorker(line);
     assert(! line->is_packet_line);
-    if (! lineIsAlive(line) || dispatch->phase != kDispatchRunning || line->aborting)
+    if (! lineIsAlive(line) || ! dispatchAdmitsNormal(worker) || line->aborting)
         return false;
     if (deadlineReached(line))
     {
@@ -708,6 +698,9 @@ static void settleEvent(tunnel_dispatch_entry_t *entry, bool delivered)
     {
         memoryFree(entry->delivery.context);
         dispatchInputRelease(line, entry->upstream, (buffer_budget_cost_t) {.charge = entry->delivery.context_size});
+        // Cancellation can run outside serviceLine. Unlinking the event
+        // left the line parked while the copied grant was still charged.
+        dispatchSchedule(getCurrentWorker(), line);
     }
     if (! line->is_packet_line)
         dispatchNotify(line, entry->upstream);
@@ -1176,14 +1169,21 @@ void tunnelCloseAfterInput(tunnel_t *self, line_t *line, bool upstream)
     wloopLeaveOperation(worker->loop);
 }
 
-void dispatchRunCallback(line_t *line, tunnel_t *self, TunnelDrainFn run, void *userdata)
+void dispatchRunCallback(line_t *line, tunnel_t *self, TunnelCallbackFn run, void *userdata)
 {
-    tunnel_dispatch_t *dispatch = &getCurrentWorker()->dispatch;
-    assert(! dispatch->active);
+    tunnel_dispatch_t *dispatch = &dispatchWorker(line)->dispatch;
+    assert(run &&
+           (line->is_packet_line || (lineTunnelIsAttached(line, self) && ! tunnelIsTransparentForLine(self, line))));
+    if (UNLIKELY(dispatch->active || dispatch->driving))
+    {
+        LOGF("A protected callback cannot interrupt an active dispatch traversal");
+        abortProgramNow(1);
+    }
     enterLine(line);
     tunnel_dispatch_frame_t frame = {.line = line, .target = self, .callback = true};
     dispatch->active              = &frame;
     run(userdata);
+    assert(dispatch->active == &frame);
     leaveFrame(dispatch, &frame);
     leaveLine(line);
 }
@@ -1223,6 +1223,8 @@ static bool deliverFinish(tunnel_dispatch_frame_t *frame, const tunnel_dispatch_
         line->slot_storage[t->chain_index] = kLineSlotRetiring;
     dispatchRevokeSlot(line, slot, kRevokeOrdinary);
     invokeFlow(frame, NULL);
+    // Finish may keep an existing timer as a drain without moving its deadline.
+    dispatchCancelWakes(slot, kRevokeOrdinary);
     if (tunnelDispatchHasTime(line) && slot->finish == kSlotFinishActive && (! frame->deferred || slot->cancel_drain))
         requestCompletion(line, slot, frame);
     return true;
@@ -1456,7 +1458,7 @@ static tunnel_payload_result_t dispatchDirectional(worker_t *worker, tunnel_t *s
         {
             if (! sender)
                 sender = start->prev;
-            if (! sender || ! lineCanStartWork(line, sender) || ! selectEdge(line, sender, start))
+            if (! selectEdge(line, sender, start))
                 return kTunnelPayloadRefused;
             event.sender = sender;
         }
@@ -1701,6 +1703,8 @@ void tunnelDispatchQuiesce(worker_t *worker)
     worker->loop->on_boundary = NULL;
     if (dispatch->closing)
         localidletableQuiesce(dispatch->closing);
+    while (queueHasEntries(&dispatch->wakes))
+        tunnelWakeCancel(list_first_entry(&dispatch->wakes, tunnel_wake_t, worker_node));
     dispatchCancelProgress(dispatch);
     if (wloopDeferPending(&dispatch->wake))
         discard wloopDeferCancel(worker->loop, &dispatch->wake);

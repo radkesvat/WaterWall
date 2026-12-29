@@ -18,8 +18,6 @@ void streamtopacketsLinestateInitialize(streamtopackets_lstate_t *ls)
 
 void streamtopacketsLinestateDestroy(streamtopackets_lstate_t *ls)
 {
-    if (wloopDeferPending(&ls->writer.wake))
-        discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->writer.wake);
     bufferqueueDestroy(&ls->writer.pending);
     bufferbudgetAssertEmpty(&ls->writer.budget);
     discard wloopDeferCancel(getCurrentWorkerLoop(), &ls->read_input.wake);

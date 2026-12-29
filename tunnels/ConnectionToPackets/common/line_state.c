@@ -42,12 +42,6 @@ void ctpLinestateDestroy(ctp_lstate_t *ls)
     udpIngressDrop(&ls->udp_ingress, l, ls->tunnel);
     wwLwipBridgeCancelCredit(&ls->receive_credit, ls->line);
 
-    /*
-     * Every state release cancels the deadline before clearing the state, so
-     * neither the timer nor its line reference can outlive the state it reads.
-     */
-    ctpCancelConnectDeadline(ls);
-
 #ifdef DEBUG
     /*
      * Every producer must already be detached: once tcp_arg()/udp_recv() were

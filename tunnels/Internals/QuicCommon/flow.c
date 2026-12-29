@@ -416,15 +416,14 @@ void quicPump(quic_context_t *context)
             ! tunnelDispatchAdmitCallback(context->application_line, context->tunnel))
             return;
         drainReceived(context);
-        if (context->attached && ! context->timer)
+        if (context->attached && ! tunnelWakePending(&context->alarm))
             quicScheduleWakeups(context, false);
         return;
     }
     if (! sessionAdmitDrive(context->tunnel, context->carrier_line, context->application_line))
         return;
     /* A timer or synchronous input can service the backlog before its queued turn. */
-    if (wloopDeferPending(&context->pump_deferred))
-        discard wloopDeferCancel(getWorkerLoop(context->wid), &context->pump_deferred);
+    tunnelWakeCancel(&context->pump_deferred);
     if (quicDrainExpired(context))
         return;
     if (! context->started)

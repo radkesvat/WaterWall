@@ -193,6 +193,7 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
     const kcp_config_t config = {
         .options = ts->options,
         .pool    = carrier->pool,
+        .output  = &session->output,
         .loop    = getWorkerLoop(carrier->wid),
     };
     const kcp_callbacks_t callbacks = {
@@ -205,6 +206,8 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
         .terminal     = sessionTerminal,
         .destroy_user = sessionDestroyed,
     };
+    session->output = (session_output_t) {
+        .owner = carrier->tunnel, .carrier = carrier->line, .client = false, .shared_carrier = true};
     session->engine = kcpSessionCreate(
         &config, &callbacks, session, false, carrier->client_nonce, carrier->server_nonce, &carrier->pending_settings);
     if (session->engine == NULL)
@@ -213,7 +216,6 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
         memoryFree(session);
         return;
     }
-    session->output  = (session_output_t) {.owner = carrier->tunnel, .client = false, .shared_carrier = true};
     line_t *service  = lineCreateForTunnel(carrier->tunnel, carrier->wid);
     session->service = service;
     copyServiceContext(service, carrier->line);
@@ -230,7 +232,7 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
     carrier->sessions = session;
     ++carrier->session_count;
     carrier->pending = false;
-    wtimerDeleteAndClear(&carrier->pending_timer);
+    tunnelWakeCancel(&carrier->pending_timer);
     // READY must enter the carrier before the independent service Init.
     // An admitted packet can still wait behind older carrier feedback.
     kcp_session_t *engine = session->engine;

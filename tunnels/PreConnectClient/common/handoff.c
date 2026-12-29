@@ -12,8 +12,7 @@ static void deliver(preconnectclient_spare_t *spare)
     line_t                   *carrier     = spare->carrier;
     line_t                   *application = spare->application;
     const bool                closing     = tunnelFinishIsDeferred(t, carrier);
-    if (! tunnelDispatchAdmitCallback(application, t) ||
-        ! (closing ? tunnelDispatchHasTime(carrier) : tunnelDispatchAdmitCallback(carrier, t)))
+    if (! tunnelDispatchAdmitCallback(application, t))
         return;
 
     /* A reader can defer its own EOF to flush an earlier write. Retire

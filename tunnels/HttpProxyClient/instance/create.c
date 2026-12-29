@@ -18,7 +18,6 @@ tunnel_t *httpproxyclientTunnelCreate(node_t *node)
     t->onRetryUpstream    = hpcRetryUpload;
     t->onRetryDownstream  = hpcRetryResponse;
     t->onProtocolProgress = hpcDrainTurn;
-    t->onWorkerQuiesce = httpproxyclientTunnelOnWorkerQuiesce;
     if (! hpcParseSettings(ts, node))
     {
         LOGF("HttpProxyClient: invalid settings or missing next node");
@@ -26,8 +25,6 @@ tunnel_t *httpproxyclientTunnelCreate(node_t *node)
         return NULL;
     }
     t->required_input_downstream = ts->connect ? ts->max_header : max(ts->max_header, kHpsTrailerLimit);
-    ts->worker_count = getWorkersCount();
-    ts->workers      = memoryAllocateZero(sizeof(*ts->workers) * ts->worker_count);
     if (ts->resolve_domains)
     {
         ts->domain_resolver_settings = dnsPolicyCreateResolverSettings(&ts->dns_policy);

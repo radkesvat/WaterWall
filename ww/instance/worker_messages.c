@@ -858,7 +858,7 @@ static worker_message_submit_result_e sendWorkerMessageTimedTransactional(wid_t 
                                                                           uint32_t delay_ms, void *arg1, void *arg2,
                                                                           void *arg3, bool retain_on_refusal)
 {
-    /* delay=0 means "run on next event-loop iteration", not immediate inline execution. */
+    // Zero delay can join a pending wake before the worker takes its snapshot.
     if (delay_ms == 0)
     {
         return retain_on_refusal ? sendWorkerMessageForceQueueRetainOnRefusal(wid, cb, cleanup, arg1, arg2, arg3)

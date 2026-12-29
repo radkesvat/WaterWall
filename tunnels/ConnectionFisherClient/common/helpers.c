@@ -50,19 +50,14 @@ static void closeDrainExpired(close_drain_t *drain)
     finishDrain(ls, "close drain timed out");
 }
 
-/* The winner owns this wake. Upload feedback and any call on the
- * other line wait for its return. Recheck both lines on each restart
- * and check pressure from the last write before releasing the source. */
-static void drainPendingUploads(void *userdata)
+/* The main or the winner owns this turn. Both callbacks admit the
+ * other line before coming here. Check pressure from the last write
+ * before releasing the source. */
+static void drainPendingUploads(connectionfisherclient_lstate_t *ls)
 {
-    connectionfisherclient_lstate_t *ls        = userdata;
     tunnel_t                        *t         = ls->owner;
     line_t                          *child     = ls->line;
     line_t                          *main_line = ls->main_line;
-    if (! tunnelDispatchAdmitCallback(child, t) ||
-        (main_line != NULL ? ! tunnelDispatchAdmitCallback(main_line, t) : ! closeDrainIsActive(&ls->close_drain)))
-        return;
-
     if (main_line && tunnelDispatchHasRunnableEntries(main_line))
     {
         if (! tunnelNotifyIdle(t, main_line, true, false))
@@ -119,9 +114,16 @@ static void drainPendingUploads(void *userdata)
         finishDrain(ls, NULL);
 }
 
+static void winnerReady(void *userdata)
+{
+    connectionfisherclient_lstate_t *ls = userdata;
+    if (ls->main_line ? tunnelDispatchAdmitCallback(ls->main_line, ls->owner) : closeDrainIsActive(&ls->close_drain))
+        drainPendingUploads(ls);
+}
+
 void connectionfisherclientScheduleUploadDrain(connectionfisherclient_lstate_t *ls)
 {
-    if (wloopDeferPending(&ls->wake) ||
+    if (tunnelWakePending(&ls->wake) ||
         tunnelNotifyPending(ls->owner, ls->line, true, kNotifyDelivery | kNotifyWritable) ||
         (ls->main_line && tunnelNotifyPending(ls->owner, ls->main_line, true, kNotifyIdle)))
         return;
@@ -129,9 +131,8 @@ void connectionfisherclientScheduleUploadDrain(connectionfisherclient_lstate_t *
             ? ! closeDrainIsActive(&ls->close_drain)
             : ! tunnelInputHeld(ls->owner, ls->main_line, true) && ! tunnelInputHasItem(ls->owner, ls->main_line, true))
         return;
-    /* Child cleanup cancels the wake. The upload drain checks its slot before work.
-     * Quiescence can refuse a wake. Stop owns every group and detached drain. */
-    discard wloopDefer(getCurrentWorkerLoop(), &ls->wake, drainPendingUploads, ls);
+    if (! tunnelDefer(ls->owner, ls->line, &ls->wake, kTunnelWakeOrdinary, winnerReady, ls))
+        tunnelFailLine(ls->owner, ls->line);
 }
 
 /* Either Finish itself or a protected decision on the deferred main
@@ -201,7 +202,7 @@ void connectionfisherclientProgress(tunnel_t *t, line_t *line)
         }
         if (tunnelNotified(t, line, false, kNotifyPressure))
             applicationChanged(ls);
-        if (tunnelNotified(t, line, true, kNotifyIdle))
+        if (tunnelNotified(t, line, true, kNotifyIdle) && tunnelDispatchAdmitCallback(ls->selected_child, t))
             drainPendingUploads(lineGetState(ls->selected_child, t));
         return;
     }
@@ -209,7 +210,7 @@ void connectionfisherclientProgress(tunnel_t *t, line_t *line)
     if (pressure)
         transportChanged(ls);
     if (tunnelNotified(t, line, true, kNotifyDelivery | kNotifyWritable))
-        drainPendingUploads(ls);
+        winnerReady(ls);
     else if (pressure && ! tunnelConsumerPaused(t, line, true))
         connectionfisherclientScheduleUploadDrain(ls);
 }
@@ -220,23 +221,9 @@ void connectionfisherclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecy
     assert(currentThreadOwnsWorker(wid));
     connectionfisherclient_tstate_t *ts     = tunnelGetState(t);
     connectionfisherclient_worker_t *worker = &ts->workers[wid];
-    wloop_t                         *loop   = getWorkerLoop(wid);
-    for (connectionfisherclient_lstate_t *ls = worker->mains; ls != NULL; ls = ls->next_main)
-    {
-        wtimerDeleteAndClear(&ls->selection_timer);
-        tunnelCancelDrain(&ls->selection_timeout);
-        if (ls->selected_child != NULL)
-        {
-            connectionfisherclient_lstate_t *child = lineGetState(ls->selected_child, t);
-            discard                          wloopDeferCancel(loop, &child->wake);
-        }
-    }
+    // WW cancels both slot wakes. Only a detached winner has an independent deadline.
     for (close_drain_t *drain = worker->drains; drain != NULL; drain = drain->next)
-    {
-        connectionfisherclient_lstate_t *child = container_of(drain, connectionfisherclient_lstate_t, close_drain);
-        discard                          wloopDeferCancel(loop, &child->wake);
         closeDrainCancelTimer(drain);
-    }
 }
 
 void connectionfisherclientStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
@@ -276,8 +263,7 @@ static void selectChild(tunnel_t *t, line_t *child, stream_input_t *stream)
     ls->child_handshake_complete = true;
     main_ls->selected_child   = child;
     main_ls->open_child_count = 1;
-    wtimerDeleteAndClear(&main_ls->selection_timer);
-    tunnelCancelDrain(&main_ls->selection_timeout);
+    tunnelWakeCancel(&main_ls->wake);
 
     for (uint32_t i = 0; i < main_ls->child_count; ++i)
     {

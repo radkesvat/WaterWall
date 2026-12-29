@@ -90,44 +90,23 @@ void tlsserverRecordMessageCallback(int write_p, int version, int content_type, 
 
 void tlsserverCancelShapedOutputTimer(tlsserver_lstate_t *ls)
 {
-    wtimerDeleteAndClear(&ls->shaping_output_timer);
+    tunnelWakeCancel(&ls->shaping_output_timer);
 }
 
-static void tlsserverContinueOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool independent);
+static void tlsserverWakeOutput(void *userdata);
 
-/* Timer and loop callbacks can lose the slot during replay. The WW
- * writer wake below enters in a protected frame on this same line. */
-static void tlsserverWakeOutput(void *userdata)
-{
-    tlsserver_lstate_t *ls = userdata;
-    line_t             *l  = ls->line;
-    if (! tunnelDispatchAdmitCallback(l, ls->tunnel))
-        return;
-    lineRef(l);
-    tlsserverContinueOutput(ls->tunnel, l, ls, true);
-    lineUnref(l);
-}
-
-static void tlsserverYieldOutput(tlsserver_lstate_t *ls)
-{
-    /* A duplicate keeps its place. Quiescence detaches the wake and
-     * leaves the bounded backlog with this slot for cleanup. */
-    discard wloopDefer(getWorkerLoop(lineGetWID(ls->line)), &ls->output_wake, tlsserverWakeOutput, ls);
-}
-
-static bool tlsserverSetShapingPressure(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool pause, bool independent)
+static void tlsserverSetShapingPressure(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool pause)
 {
     if (pause == ls->shaping_producer_paused || ls->upstream_finished)
-        return true;
+        return;
     ls->shaping_producer_paused = pause;
     if (pause)
         tunnelHoldDownstreamInput(t, l);
     else if (! tunnelRetryPending(t, l, false))
         tunnelReleaseDownstreamInput(t, l);
-    return ! independent || (lineCanStartWork(l, t) && ! ls->resources_released);
 }
 
-static bool tlsserverTryRetireShaping(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool independent)
+static bool tlsserverTryRetireShaping(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
     if (ls->shaping_retired)
     {
@@ -161,25 +140,27 @@ static bool tlsserverTryRetireShaping(tunnel_t *t, line_t *l, tlsserver_lstate_t
         LOGD("TlsServer: configured TLS 1.3 record shaping scope drained; output shaper retired");
     }
 
-    return tlsserverSetShapingPressure(t, l, ls, false, independent);
+    tlsserverSetShapingPressure(t, l, ls, false);
+    return true;
 }
 
-static bool tlsserverUpdateShapingBackpressure(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool independent)
+static bool tlsserverUpdateShapingBackpressure(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
     const tlsserver_tstate_t *ts        = tunnelGetState(t);
     const bool                exhausted = tlsrecordshapingScopeIsExhausted(&ts->record_shaping, &ls->shaping_state);
     if (exhausted && tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output))
-        return tlsserverTryRetireShaping(t, l, ls, independent);
+        return tlsserverTryRetireShaping(t, l, ls);
 
     /* After the final shaped record, keep later writes behind its deadline. */
     const bool pause =
         exhausted || tunnelRetryPending(t, l, false) ||
-        (wloopDeferPending(&ls->output_wake) && ! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output)) ||
+        (tunnelWakePending(&ls->output_wake) && ! tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output)) ||
         tlsrecordshapingOutputQueueShouldPause(&ls->shaping_output, ls->shaping_producer_paused);
-    return tlsserverSetShapingPressure(t, l, ls, pause, independent);
+    tlsserverSetShapingPressure(t, l, ls, pause);
+    return true;
 }
 
-bool tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool force, bool independent)
+bool tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool force)
 {
     if (ls->shaping_retired)
     {
@@ -191,7 +172,7 @@ bool tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, 
     }
 
     wloop_t *loop = getWorkerLoop(lineGetWID(l));
-    for (size_t sent = 0; force || (! wloopDeferPending(&ls->output_wake) && ! tunnelRetryPending(t, l, false)); ++sent)
+    for (size_t sent = 0; force || (! tunnelWakePending(&ls->output_wake) && ! tunnelRetryPending(t, l, false)); ++sent)
     {
         const uint64_t now_ms = wloopNowMonotonicMS(loop);
         if (! force)
@@ -203,7 +184,8 @@ bool tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, 
                 break;
             if (head != NULL && sent == kTlsRecordShapingTurnRecords)
             {
-                tlsserverYieldOutput(ls);
+                if (! tunnelDefer(t, l, &ls->output_wake, kTunnelWakeOrdinary, tlsserverWakeOutput, ls))
+                    return false;
                 break;
             }
             const tunnel_progress_t progress = tunnelWriteDownstream(t, l);
@@ -213,8 +195,7 @@ bool tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, 
                 return tunnelOutputSealed(t, l, false);
             if (progress == kTunnelFlowWaiting)
             {
-                if (! tlsserverSetShapingPressure(t, l, ls, true, independent))
-                    return false;
+                tlsserverSetShapingPressure(t, l, ls, true);
                 break;
             }
             if (head == NULL)
@@ -224,19 +205,17 @@ bool tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, 
         if (record == NULL)
             break;
         tunnelPrevDownstreamPayload(t, l, record);
-        if (independent && (! lineCanStartWork(l, t) || ls->resources_released))
-            return false;
-        if (ls->shaping_retired)
-            return true;
     }
-    return tlsserverUpdateShapingBackpressure(t, l, ls, independent);
+    return tlsserverUpdateShapingBackpressure(t, l, ls);
 }
 
-static void tlsserverContinueOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool independent)
+/* The deadline, burst continuation and writer retry all own this slot. */
+static void tlsserverWakeOutput(void *userdata)
 {
-    if ((! tlsserverDrainShapedOutput(t, l, ls, false, independent) ||
-         ! tlsserverScheduleShapedOutput(t, l, ls, independent)) &&
-        lineCanStartWork(l, t) && ! ls->resources_released)
+    tlsserver_lstate_t *ls = userdata;
+    tunnel_t           *t  = ls->tunnel;
+    line_t             *l  = ls->line;
+    if ((! tlsserverDrainShapedOutput(t, l, ls, false) || ! tlsserverScheduleShapedOutput(t, l, ls)) && ! l->aborting)
         tlsserverCloseLineFatal(t, l);
 }
 
@@ -248,20 +227,12 @@ void tlsserverWireReady(tunnel_t *t, line_t *l)
     /* An inbound callback may have started draining a due prefix
      * before its timer fired. Finish that work on the writer wake. */
     if (ls->shaping_producer_paused)
-        tlsserverContinueOutput(t, l, ls, false);
+        tlsserverWakeOutput(ls);
     else
         tunnelReleaseDownstreamInput(t, l);
 }
 
-static void tlsserverShapingOutputTimerCallback(wtimer_t *timer)
-{
-    tlsserver_lstate_t *ls = weventGetUserdata(timer);
-    assert(ls != NULL && ls->shaping_output_timer == timer);
-    ls->shaping_output_timer = NULL;
-    tlsserverWakeOutput(ls);
-}
-
-bool tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool independent)
+bool tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls)
 {
     if (ls->upstream_finished || ls->shaping_retired)
     {
@@ -276,12 +247,13 @@ bool tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *l
     if (tlsrecordshapingScopeIsExhausted(&ts->record_shaping, &ls->shaping_state) &&
         tlsrecordshapingOutputQueueIsEmpty(&ls->shaping_output))
     {
-        return tlsserverTryRetireShaping(t, l, ls, independent);
+        return tlsserverTryRetireShaping(t, l, ls);
     }
 
     wloop_t *loop = getWorkerLoop(lineGetWID(l));
-    while (ls->shaping_output_timer == NULL && ! ls->shaping_retired && ! tunnelOutputSealed(t, l, false) &&
-           ! tunnelRetryPending(t, l, false) && ! wloopDeferPending(&ls->output_wake))
+    while (! tunnelWakePending(&ls->shaping_output_timer) && ! ls->shaping_retired &&
+           ! tunnelOutputSealed(t, l, false) && ! tunnelRetryPending(t, l, false) &&
+           ! tunnelWakePending(&ls->output_wake))
     {
         uint32_t delay_ms;
         if (! tlsrecordshapingOutputQueueNextDelay(&ls->shaping_output, wloopNowMonotonicMS(loop), &delay_ms))
@@ -290,24 +262,21 @@ bool tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *l
         {
             /* The ready prefix can have a delayed suffix. Recheck after the
              * handoff in case it retired the shaper or armed its own timer. */
-            if (! tlsserverDrainShapedOutput(t, l, ls, false, independent))
+            if (! tlsserverDrainShapedOutput(t, l, ls, false))
                 return false;
             continue;
         }
 
-        ls->shaping_output_timer = wtimerAddDeadline(loop, tlsserverShapingOutputTimerCallback, delay_ms);
-        if (ls->shaping_output_timer != NULL)
-        {
-            weventSetUserData(ls->shaping_output_timer, ls);
+        if (tunnelTimerArmDeadline(
+                t, l, &ls->shaping_output_timer, delay_ms, kTunnelWakeOrdinary, tlsserverWakeOutput, ls))
             break;
-        }
         if (! ls->shaping_timer_failure_logged)
         {
             LOGW("TlsServer: record shaping timer admission rejected, draining queued ciphertext immediately");
             ls->shaping_timer_failure_logged = true;
         }
         tlsrecordshapingOutputQueueClearDelays(&ls->shaping_output);
-        return tlsserverDrainShapedOutput(t, l, ls, false, independent);
+        return tlsserverDrainShapedOutput(t, l, ls, false);
     }
     return true;
 }

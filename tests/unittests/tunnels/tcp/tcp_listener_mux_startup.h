@@ -7,7 +7,6 @@
  * transport records parent traffic and supplies the TCP pressure gate. */
 static line_t   *pressured_parent;
 static tunnel_t *mux_transport;
-static wevent_t *queued_accept;
 typedef enum
 {
     kLowThreshold,
@@ -16,28 +15,38 @@ typedef enum
     kEarlyRelease
 } mux_startup_t;
 
-static input_result_t acceptFromCarrier(tunnel_t *t, line_t *line, input_t *input)
+static void submitChildInit(void *context)
 {
-    sbuf_t *trigger = inputTake(input);
-    if (! queued_accept)
-    {
-        twfRecordNextPayload(t, line, trigger);
-        return kInputReady;
-    }
-    lineReuseBuffer(line, trigger);
-    twfRequire(t == mux_transport && line == pressured_parent && queued_accept != NULL,
-               "wrong carrier for queued accept");
-    tcplistenerOnInboundConnected(queued_accept);
-    queued_accept = NULL;
-    return kInputReady;
+    tunnelNextUpstreamInit(adapter, context);
 }
 
+static void startChildRead(void *context)
+{
+    twfRequire(tcpAdapterStartRead(context), "could not arm a child with pending Init");
+}
+
+/* A real accept enters on its own turn. To exercise a pending companion
+ * Init, prepare an attached socket and submit Init from the parent line. */
 static void queueChildInit(wevent_t *event)
 {
-    queued_accept = event;
-    tunnelUpstreamPayload(
-        mux_transport, pressured_parent, bufferpoolGetSmallBuffer(lineGetBufferPool(pressured_parent)));
-    twfRequire(queued_accept == NULL, "carrier did not trigger a queued accept");
+    socket_accept_result_t *result = weventGetUserdata(event);
+    adapter_tstate_t       *ts     = tunnelGetState(adapter);
+    line_t                 *child  = lineCreateForTunnel(adapter, result->wid);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(child), IP_PROTO_TCP);
+    wioAttach(event->loop, result->io);
+    twfRequire(tcpAdapterAttach(adapter,
+                                child,
+                                result->io,
+                                ts->idle_tables[result->wid],
+                                false,
+                                ts->initial_idle_timeout_ms,
+                                ts->active_idle_timeout_ms),
+               "queued child socket setup failed");
+    wioSetCallBackRead(result->io, tcpAdapterOnRead);
+    socketacceptresultDestroy(result);
+    twfRequire(tunnelRunRoot(mux_transport, pressured_parent, submitChildInit, child) &&
+                   tunnelRunRoot(adapter, child, startChildRead, lineGetState(child, adapter)),
+               "queued child startup turn denied");
 }
 
 static void registerParent(tunnel_t *t, line_t *line)
@@ -129,7 +138,6 @@ static void runAcceptedMuxPauseCase(mux_startup_t mode)
     pressured_parent      = NULL;
     transport->fnInitU    = registerParent;
     mux_transport         = transport;
-    transport->fnPayloadU = acceptFromCarrier;
     tunnelBind(adapter, neighbor);
     tunnelBind(neighbor, transport);
     tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {adapter, neighbor, transport}, 3, false);

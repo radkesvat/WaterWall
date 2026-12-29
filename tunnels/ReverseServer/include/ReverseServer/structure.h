@@ -23,7 +23,7 @@ typedef struct reverseserver_lstate_s
     struct reverseserver_lstate_s **active_link;
     tunnel_t                       *tunnel;
     line_t                         *line;
-    wloop_deferred_t                wake;
+    tunnel_wake_t                   wake;
     /* Only the opening side is set until pairing. Both lines are borrowed. */
     line_t *user_line;
     line_t *reverse_line;

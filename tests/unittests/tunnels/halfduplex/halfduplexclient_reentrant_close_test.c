@@ -874,7 +874,7 @@ static void caseRetiredUploadPressure(bool late)
     const halfduplexclient_pair_t *pair = halfduplexclientGetPair(r.client, r.main);
     twfRequire(! uploadHeld() && r.upload_callbacks == 1 && ! lineQueuedPayloadCount(r.main, true) &&
                    ! tunnelNotifyPending(r.client, r.download, true, kNotifyDelivery | kNotifyWritable) &&
-                   ! wloopDeferPending(&pair->wake) && ! tunnelInputReleasing(r.client, r.main, true),
+                   ! tunnelWakePending(&pair->wake) && ! tunnelInputReleasing(r.client, r.main, true),
                "obsolete input stranded the producer or caused duplicate release");
     tunnelCloseFrom(r.download_next, r.download);
     runtimeTeardown();
@@ -1036,7 +1036,7 @@ static void caseParkedDelivery(void)
     runtimeTurn();
     runtimeTurn();
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(r.client, r.main);
-    twfRequire(r.upload_callbacks == 1 && uploadHeld() && ! wloopDeferPending(&pair->wake) &&
+    twfRequire(r.upload_callbacks == 1 && uploadHeld() && ! tunnelWakePending(&pair->wake) &&
                    tunnelPayloadPending(r.upload, true) && tunnelReceiverPayloadPending(r.client, r.main, true) &&
                    tunnelNotifyPending(r.client, r.upload, true, kNotifyDelivery) &&
                    ! tunnelInputHasItem(r.client, r.main, true),
@@ -1061,7 +1061,7 @@ static void caseParkedDownloadIntro(bool charge, bool overflow)
     submitAndHoldTransport(parkedUpload(charge), true);
     runtimeTurn();
     halfduplexclient_pair_t *pair = halfduplexclientGetPair(r.client, r.main);
-    twfRequire(tunnelPayloadPending(r.download, true) && ! wloopDeferPending(&pair->wake) && ! r.download_callbacks &&
+    twfRequire(tunnelPayloadPending(r.download, true) && ! tunnelWakePending(&pair->wake) && ! r.download_callbacks &&
                    ! r.upload_callbacks && uploadHeld(),
                "blocked download intro advanced upload, polled or released the source");
     if (overflow)

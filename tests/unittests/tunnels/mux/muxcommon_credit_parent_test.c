@@ -995,7 +995,7 @@ static void testDeferredInputBudget(void)
                    muxCreditAssemblyCharge(f.credit) + bufferbudgetGetUsage(&f.inbound).charge < receive &&
                    tunnelInputHeld(f.mux, f.parent, false),
                "busy pump did not compact the oversized input within shared capacity");
-    twfRequire(wloopDeferPending(&f.output.turn), "busy output did not defer the credit pump");
+    twfRequire(tunnelWakePending(&f.output.turn), "busy output did not defer the credit pump");
     f.output.pumping = false;
     advanceClock(1);
     twfRequire(! tunnelInputBytes(f.mux, f.parent, false) && ! tunnelInputHeld(f.mux, f.parent, false),

@@ -206,7 +206,8 @@ if(LINUX AND TARGET WireGuardServer)
       "-Wl,--wrap=bufferpoolGetMediumBuffer" "-Wl,--wrap=bufferpoolGetSmallBuffer"
       "-Wl,--wrap=bufferpoolReuseBuffer" "-Wl,--wrap=sbufDestroy")
   endforeach()
-  target_link_options(wireguard_server_retirement_test PRIVATE "-Wl,--wrap=ptcRetireSourceRange")
+  target_link_options(wireguard_server_retirement_test PRIVATE
+    "-Wl,--wrap=ptcRetireSourceRange" "-Wl,--wrap=sendWorkerMessageTimedWithCleanup")
   target_link_options(wireguard_server_capacity_test PRIVATE "-Wl,--wrap=getTickMS" "-Wl,--wrap=getHRTimeUs")
   add_waterwall_unit_test(waterwall.wireguard_server_retirement_unit wireguard_server_retirement_test
     "unit;tunnels;wireguard;retirement;workers;authentication")

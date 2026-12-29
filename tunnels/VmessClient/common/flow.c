@@ -23,8 +23,6 @@ void vmessclientSendIdleHeader(vmessclient_lstate_t *ls)
 static void firstPayloadWindowNotified(void *owner, first_payload_window_event_t event)
 {
     vmessclient_lstate_t *ls = owner;
-    if (! tunnelDispatchAdmitCallback(ls->line, ls->tunnel))
-        return;
     if (event == kFirstPayloadWindowDue)
         vmessclientSendIdleHeader(ls);
     else
@@ -46,7 +44,7 @@ void vmessclientStartNext(tunnel_t *t, line_t *l)
     vmessclient_tstate_t *ts   = tunnelGetState(t);
     wloop_t              *loop = getWorkerLoop(lineGetWID(l));
     firstPayloadWindowStart(&ls->first_payload, loop, ts->first_payload_timeout_ms);
-    switch (firstPayloadWindowArm(&ls->first_payload, loop, firstPayloadWindowNotified, ls))
+    switch (firstPayloadWindowArm(&ls->first_payload, t, l, firstPayloadWindowNotified, ls))
     {
     case kFirstPayloadWindowArmDue:
         sendDueRequest(t, l);

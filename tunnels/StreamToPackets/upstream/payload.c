@@ -79,6 +79,28 @@ void streamtopacketsFinishRead(tunnel_t *t, line_t *l)
         tunnelCompleteFinish(t, l);
 }
 
+static void publishPong(void *userdata)
+{
+    streamtopackets_lstate_t *ls = userdata;
+    streamtopacketsSendSensitivePong(ls->writer.owner, ls->writer.carrier);
+}
+
+/* A UDP record may contain several packets. Decode the next one on the
+ * carrier, then leave that frame before checking the publication epoch. */
+static void prepareRecord(void *userdata)
+{
+    streamtopackets_lstate_t *ls = userdata;
+    tunnel_t                 *t  = ls->writer.owner;
+    line_t                   *l  = ls->writer.carrier;
+    // A drain turn consumes its permission. Keep the final cursor turn.
+    if (tunnelFinishIsDeferred(t, l) && ! tunnelRetainDrain(t, l, &ls->read_input.drain))
+    {
+        tunnelFailLine(t, l);
+        return;
+    }
+    discard preparePacket(ls, NULL);
+}
+
 /* This independent wake can enter the packet line directly. A cross-line
  * queued call would leave a takeover window after the generation check. */
 static void streamtopacketsContinueInput(void *userdata)
@@ -94,10 +116,19 @@ static void streamtopacketsContinueInput(void *userdata)
     line_t                   *packet_line = tunnelchainGetWorkerPacketLine(t->chain, lineGetWID(l));
     for (unsigned i = 0; i < kIpv4StreamTurnPackets; ++i)
     {
-        if (! ls->read_input.ready && ! preparePacket(ls, NULL))
-            break;
+        if (! ls->read_input.ready)
+        {
+            if (! ls->read_input.record)
+                break;
+            const bool entered = finishing ? tunnelRunDrain(&ls->read_input.drain, prepareRecord, ls)
+                                           : tunnelRunRoot(t, l, prepareRecord, ls);
+            if (! entered || l->aborting)
+                return;
+            if (! ls->read_input.ready)
+                break;
+        }
         sbuf_t *packet = ls->read_input.ready;
-        if (! packet || ! tunnelDispatchCanStartBatch(l) || ! tunnelDispatchCanStartBatch(packet_line))
+        if (! tunnelDispatchCanStartBatch(l) || ! tunnelDispatchCanStartBatch(packet_line))
         {
             schedulePublication(ls);
             return;
@@ -118,8 +149,8 @@ static void streamtopacketsContinueInput(void *userdata)
         if (ping)
         {
             lineReuseBuffer(l, packet);
-            if (reply)
-                streamtopacketsSendSensitivePong(t, l);
+            if (reply && ! tunnelRunRoot(t, l, publishPong, ls))
+                return;
         }
         else
             streamtopacketsForwardDecodedPacket(t, l, packet, ls->source_generation);
@@ -148,7 +179,7 @@ void streamtopacketsProgress(tunnel_t *t, line_t *l)
     // Selected returns and the reader's Pong share one carrier. Let
     // earlier returns go first and recheck the gate before the Pong.
     streamtopackets_lstate_t *ls = lineGetState(l, t);
-    if (bufferqueueGetEntryCount(&ls->writer.pending) && ! wloopDeferPending(&ls->writer.wake))
+    if (bufferqueueGetEntryCount(&ls->writer.pending) && ! tunnelWakePending(&ls->writer.wake))
         streamtopacketsDrainSelectedWrites(&ls->writer);
     if (ls->read_input.ready)
         schedulePublication(ls);

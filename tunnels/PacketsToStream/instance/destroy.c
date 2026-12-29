@@ -40,7 +40,7 @@ static void packetstostreamVerifyPacketStateDrained(tunnel_t *t)
 
         /* Worker-local state must have settled before its pool is retired. */
         packetstostream_lstate_t *ls = lineGetState(packet_line, t);
-        if (UNLIKELY(ls->line || ls->record || ls->recreation_queued || wloopDeferPending(&ls->read_wake) ||
+        if (UNLIKELY(ls->line || ls->record || ls->recreation_queued || tunnelWakePending(&ls->read_wake) ||
                      wloopDeferPending(&ls->recreate_retry)))
         {
             LOGF("PacketsToStream: finalized packet line on worker %u retained undrained line state",

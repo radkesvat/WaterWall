@@ -4,9 +4,9 @@
  * CTest: waterwall.vmess_client_runtime_unit, Debug and Release. */
 #include "VmessClient/internal.h"
 #include "fixtures/dispatch_timers.h"
-#include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/flow_probe.h"
+#include "fixtures/protocols/proxy_client_faults.h"
 #include "fixtures/protocols/proxy_deadline.h"
 #include "loggers/network_logger.h"
 #include "tunnel_dispatch.h"
@@ -14,14 +14,6 @@
 #include "wloop_internal.h"
 
 #include "vectors.h"
-
-static bool refuse_first_payload_reset;
-bool        __real_wtimerReset(wtimer_t *, uint32_t);
-bool        __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms);
-bool        __wrap_wtimerReset(wtimer_t *timer, uint32_t timeout_ms)
-{
-    return ! refuse_first_payload_reset && __real_wtimerReset(timer, timeout_ms);
-}
 
 enum
 {
@@ -455,7 +447,7 @@ static input_result_t queueCarrier(tunnel_t *owner, line_t *application, input_t
     const vmessclient_lstate_t *carrier = lineGetState(f.carrier, f.client);
     twfRequire(carrier->application_line == application && carrier->target_addr.port == 443,
                "Init submitted before association and target were ready");
-    twfRequire(carrier->first_payload.timer != NULL, "queued Init delayed the first-payload deadline");
+    twfRequire(tunnelWakePending(&carrier->first_payload.wake), "queued Init delayed the first-payload deadline");
     if (initial_action == kInitStopBeforeCarrier)
     {
         wloopBeginQuiesce(f.env.loop);
@@ -669,7 +661,8 @@ static void timing(void)
         begin(settings, udp);
         initial_action           = 0;
         vmessclient_lstate_t *ls = lineGetState(f.carrier, f.client);
-        twfRequire(ls->first_payload.timer != NULL && f.up_calls == 0, "live Init did not arm one idle timer");
+        twfRequire(tunnelWakePending(&ls->first_payload.wake) && f.up_calls == 0,
+                   "live Init did not arm one idle timer");
         pump(25);
         twfRequire(udp ? f.up_size == 0 : f.up_size != 0, "idle header pressure semantics changed");
         tunnelReleaseInput(f.next, f.carrier, true);
@@ -739,17 +732,17 @@ static void timing(void)
         twfSetCase("first-payload rearm refusal closes the association");
         begin(configuration("aes-128-gcm", udp), udp);
         vmessclient_lstate_t *ls = lineGetState(f.carrier, f.client);
-        twfRequire(ls->first_payload.timer != NULL, "rearm refusal case did not arm a timer");
-        wtimer_t      *timer    = ls->first_payload.timer;
+        twfRequire(tunnelWakePending(&ls->first_payload.wake), "rearm refusal case did not arm a timer");
+        wtimer_t      *timer    = ls->first_payload.wake.timer;
         const uint64_t deadline = ls->first_payload.deadline_us;
         tunnelDownstreamEst(f.client, f.carrier);
         tunnelDownstreamEst(f.client, f.carrier);
-        twfRequire(ls->first_payload.timer == timer && ls->first_payload.deadline_us == deadline,
+        twfRequire(ls->first_payload.wake.timer == timer && ls->first_payload.deadline_us == deadline,
                    "late or repeated Est rearmed the first-payload window");
-        refuse_first_payload_reset = true;
-        wtimerTestMakePendingOneShot(ls->first_payload.timer);
+        refuse_first_payload_rearm = true;
+        wtimerTestMakePendingOneShot(ls->first_payload.wake.timer);
         discard wloopProcessEvents(f.env.loop, 0);
-        refuse_first_payload_reset = false;
+        twfRequire(! refuse_first_payload_rearm, "replacement one-shot was never requested");
         twfRequire(! lineIsAlive(f.application) && f.up_calls == 0 && twfComponentTimers(f.env.loop) == 0,
                    "first-payload rearm refusal stranded the association");
         expectOnlyReason(kVmessClientReasonAdmissionRefused);
@@ -758,8 +751,8 @@ static void timing(void)
     fixture_wid = 1;
     begin(configuration("aes-128-gcm", true), true);
     vmessclient_lstate_t *ls = lineGetState(f.carrier, f.client);
-    twfRequire(ls->first_payload.timer != NULL && ls->first_payload.timer->loop == f.env.loop &&
-                   ls->first_payload.timer->loop->wid == 1,
+    twfRequire(tunnelWakePending(&ls->first_payload.wake) && ls->first_payload.wake.timer->loop == f.env.loop &&
+                   ls->first_payload.wake.timer->loop->wid == 1,
                "timer uses wrong owner worker");
     end();
     fixture_wid = 0;
@@ -849,7 +842,7 @@ static void queuedCarrierTimer(void)
                        tunnelConsumerPaused(f.client, f.carrier, true),
                    "carrier pressure did not wait beyond the worker turn");
         ls->first_payload.deadline_us = getHRTimeUs() - 1;
-        wtimerTestMakePendingOneShot(ls->first_payload.timer);
+        wtimerTestMakePendingOneShot(ls->first_payload.wake.timer);
         discard wloopProcessEvents(f.env.loop, 0);
         twfRequire(firstPayloadWindowIsDue(&ls->first_payload) &&
                        tunnelNotifyPending(f.client, f.carrier, true, kNotifyPressure) && f.up_calls == 0,

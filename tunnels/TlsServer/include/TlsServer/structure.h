@@ -47,9 +47,9 @@ typedef struct tlsserver_lstate_s
     SSL                            *ssl;
     BIO                            *rbio;
     BIO                            *wbio;
-    wtimer_t                       *handshake_deadline_timer;
-    wtimer_t                       *shaping_output_timer;
-    wloop_deferred_t                output_wake;
+    tunnel_wake_t                   handshake_deadline_timer;
+    tunnel_wake_t                   shaping_output_timer;
+    tunnel_wake_t                   output_wake;
     fallback_replay_t               fallback;
     tlsrecordshaping_output_queue_t shaping_output;
     tlsrecordshaping_state_t        shaping_state;
@@ -126,8 +126,8 @@ void   tlsserverPrintSSLState(const SSL *ssl);
 void   tlsserverPrintSSLError(void);
 /* Flush the BIO only in this slot's Payload or Finish frame. Independent wakes drain queued records. */
 bool   tlsserverFlushSslOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
-bool   tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool force, bool independent);
-bool   tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool independent);
+bool   tlsserverDrainShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls, bool force);
+bool   tlsserverScheduleShapedOutput(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 void   tlsserverCancelShapedOutputTimer(tlsserver_lstate_t *ls);
 void   tlsserverStartProtectedBranch(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);
 bool   tlsserverStartFallback(tunnel_t *t, line_t *l, tlsserver_lstate_t *ls);

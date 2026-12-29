@@ -55,6 +55,11 @@ only the carrier if EOF arrives first.
 
 ## lwIP normal flows
 
+The [task fixture](bridge_task.h) runs intercepted worker tasks in the
+bridge's protected slot. Exercise a busy receiver by queuing the first
+delivery on its active slot, then run the next task after the receiver
+returns. Keep the enclosing worker operation open while checking order.
+
 The [TCP peer](tcp_write_peer.h) injects acknowledgements against a short
 send window. Both scheduling fixtures start three 16 KiB writes. The
 uncopied part of the first write and both later deliveries must count

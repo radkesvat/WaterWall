@@ -97,9 +97,9 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
    Queued grants can be canceled. Protect shared resources separately.
    If continuing outside a protected call or on another line, retain it
    and check survival.
-   Check slots with `lineCanStartWork(line, t)`. At each
-   [independent wake](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#deadline-admission)
-   check admission on each line owning work and validate detachable resources.
+   Use [protected entry](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#protected-entry)
+   for independent wakes. Check linked owners and detachable resources.
+   Query slots with `lineCanStartWork(line, t)`.
    [Request protocol progress](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#waiting-for-feedback)
    before relying on queued replies. If `lineCallWithRef*` returns false,
    touch neither line nor state.

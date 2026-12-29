@@ -142,8 +142,8 @@ static inline void udpIngressReceive(udp_ingress_t **slot, line_t *line, tunnel_
         udpIngressArm(slot, line, t);
 }
 
-/* Register the suffix before handing off this datagram. The next
- * delivery turn waits for this delivery to settle. */
+/* Called inside onProtocolProgress. Arm the next turn before handing off
+ * this datagram so later deliveries wait for this one to settle. */
 static inline void udpIngressDeliver(udp_ingress_t **slot, line_t *line, tunnel_t *t, LineTaskFnWithBuf deliver)
 {
     if (tunnelConsumerPaused(t, line, (*slot)->upstream))
@@ -153,5 +153,5 @@ static inline void udpIngressDeliver(udp_ingress_t **slot, line_t *line, tunnel_
     }
     udp_ingress_packet_t packet = udpIngressPop(slot);
     udpIngressArm(slot, line, t);
-    lineDeliverPayload(line, deliver, t, packet.buf);
+    deliver(t, line, packet.buf);
 }

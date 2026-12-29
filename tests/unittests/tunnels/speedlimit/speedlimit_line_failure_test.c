@@ -22,6 +22,7 @@
 #include "SpeedLimit/structure.h"
 #include "fixtures/managed_lines.h"
 #include "tunnel_flow_advanced.h"
+#include "wloop_internal.h"
 
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "loggers/network_logger.h"
@@ -32,7 +33,6 @@
 
 static uint32_t  g_timer_calls        = 0;
 static uint32_t  g_timer_fail_at_call = 0; // 1-based; 0 disables injection
-static wtimer_t *g_last_timer         = NULL;
 static unsigned  drop_warnings;
 static char      drop_message[1024];
 
@@ -50,7 +50,8 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uin
 
 wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uint32_t repeat)
 {
-    if (cb != trafficshaperTimerCallback)
+    // Only pacing uses a one-shot here. The closing table has a periodic timer.
+    if (repeat != 1)
         return __real_wtimerAdd(loop, cb, timeout_ms, repeat);
     ++g_timer_calls;
     if (g_timer_fail_at_call == g_timer_calls)
@@ -58,27 +59,13 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t timeout_ms, uin
         return NULL;
     }
 
-    g_last_timer = __real_wtimerAdd(loop, cb, timeout_ms, repeat);
-    return g_last_timer;
+    return __real_wtimerAdd(loop, cb, timeout_ms, repeat);
 }
 
 static void timerInjectionReset(uint32_t fail_at_call)
 {
     g_timer_calls        = 0;
     g_timer_fail_at_call = fail_at_call;
-    g_last_timer         = NULL;
-}
-
-// A drain callback clears its own line-state pointer before running, so the timer object itself outlives the
-// line state and this test owns it from that point on.
-static void releaseOrphanedTimer(void)
-{
-    if (g_last_timer != NULL)
-    {
-        weventSetUserData(g_last_timer, NULL);
-        wtimerDelete(g_last_timer);
-        g_last_timer = NULL;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -134,8 +121,8 @@ static sbuf_t *makePayload(speedlimit_fixture_t *fixture, uint32_t length)
 }
 
 /**
- * Empty the line's token bucket so the very next grant request is refused. The event loop never runs in this
- * test, so its cached "now" does not advance and the bucket cannot silently refill.
+ * Empty the line's token bucket so the very next grant request is refused. The test dispatches
+ * individual timers without advancing the loop clock or silently refilling credit.
  */
 static void drainLineTokens(speedlimit_fixture_t *fixture, line_t *l)
 {
@@ -186,7 +173,6 @@ static void requireSiblingLineStillWorks(speedlimit_fixture_t *fixture)
 
 static void fixtureTeardown(speedlimit_fixture_t *fixture)
 {
-    releaseOrphanedTimer();
     twfRequireNoLeakedBuffers();
     twfChainDestroy(fixture->chain);
     tunnelDestroy(fixture->prev);
@@ -286,14 +272,14 @@ static void caseRescheduleAfterPartialSliceFails(void)
     twfRequire(tunnelConsumerPaused(fixture.prev, l, true), "queued payload failed to pause its source");
 
     speedlimit_lstate_t *ls = lineGetState(l, fixture.speedlimit);
-    twfRequire(ls->up.timer != NULL, "the first upstream drain timer was not armed");
+    twfRequire(ls->up.pacing.timer != NULL, "the first upstream drain timer was not armed");
 
-    wtimer_t *armed_timer = ls->up.timer;
+    wtimer_t *armed_timer = ls->up.pacing.timer;
 
     // A partial grant must reserve the next wake before spending credit or advancing the WW cursor.
     grantLineTokens(&fixture, l, kTestPayloadLength / 4U);
     timerInjectionReset(1);
-    trafficshaperTimerCallback(armed_timer);
+    wtimerTestDispatchOneShot(armed_timer);
 
     twfRequireEqualText(fixture.trace.seq, "I", "an orderly Finish escaped after required bytes were lost");
     twfRequire(l->aborting, "missing Abort on drain refusal");
@@ -301,10 +287,6 @@ static void caseRescheduleAfterPartialSliceFails(void)
     twfRequireEqualU32(twfRecycleCount() - recycled_start, 1, "the unsplit WW item was not recycled exactly once");
     twfRequireLineStateZeroed(l, fixture.speedlimit, "the failing line state was not zeroed");
     twfRequire(! lineIsAlive(l) && twfLineRefCount(l) == 1, "failed line retained a participant or reference");
-
-    // The callback detached the timer from the line state before the failure, so the test owns it now.
-    g_last_timer = armed_timer;
-    releaseOrphanedTimer();
 
     requireSiblingLineStillWorks(&fixture);
 
@@ -333,15 +315,15 @@ static void caseFinalWriteNeedsNoTimer(void)
     twfRequire(tunnelConsumerPaused(fixture.prev, l, true), "queued payload failed to pause its source");
 
     speedlimit_lstate_t *ls          = lineGetState(l, fixture.speedlimit);
-    wtimer_t            *armed_timer = ls->up.timer;
+    wtimer_t            *armed_timer = ls->up.pacing.timer;
     twfRequire(armed_timer != NULL, "the first upstream drain timer was not armed");
 
     // A final slice with no rate work left must not depend on a timer.
     grantLineTokens(&fixture, l, kTestSmallPayloadSize);
     timerInjectionReset(1);
-    trafficshaperTimerCallback(armed_timer);
+    wtimerTestDispatchOneShot(armed_timer);
 
-    twfRequire(g_timer_calls == 0 && ! ls->up.timer && lineCanStartWork(l, fixture.speedlimit),
+    twfRequire(g_timer_calls == 0 && ! tunnelWakePending(&ls->up.pacing) && lineCanStartWork(l, fixture.speedlimit),
                "final stream write attempted an unnecessary timer");
     twfRequireEqualText(fixture.trace.seq, "IP", "missing completed write");
     twfRequire(! tunnelConsumerPaused(fixture.prev, l, true), "a completed write did not release its source");
@@ -349,9 +331,6 @@ static void caseFinalWriteNeedsNoTimer(void)
     tunnelCloseFrom(fixture.prev, l);
     twfRequireLineStateZeroed(l, fixture.speedlimit, "completed line state was not zeroed");
     twfRequire(! lineIsAlive(l) && twfLineRefCount(l) == 1, "completed line retained a participant or reference");
-
-    g_last_timer = armed_timer;
-    releaseOrphanedTimer();
 
     requireSiblingLineStillWorks(&fixture);
 
@@ -374,10 +353,9 @@ static void caseResumeScheduleFails(bool upstream)
     else
         tunnelDownstreamPayload(fixture.speedlimit, l, makePayload(&fixture, 8));
     speedlimit_lstate_t *ls      = lineGetState(l, fixture.speedlimit);
-    wtimer_t            *pending = upstream ? ls->up.timer : ls->down.timer;
+    wtimer_t            *pending = upstream ? ls->up.pacing.timer : ls->down.pacing.timer;
     tunnelHoldPressure(upstream ? fixture.next : fixture.prev, l, upstream);
-    trafficshaperTimerCallback(pending);
-    releaseOrphanedTimer();
+    wtimerTestDispatchOneShot(pending);
     twfRequire(fixture.trace.next_payload == 0 && fixture.trace.prev_payload == 0,
                "paused drain sent payload before retry failure");
     timerInjectionReset(1);
@@ -454,13 +432,9 @@ static void caseFailureWithSharedCredit(void)
 
 static void runPacketDrain(traffic_shaper_t *shaper)
 {
-    wtimer_t *timer = shaper->timer;
+    wtimer_t *timer = shaper->packet.timer;
     twfRequire(timer != NULL, "packet FIFO had no drain timer");
-    trafficshaperTimerCallback(timer);
-    if (g_last_timer == timer)
-        g_last_timer = NULL;
-    weventSetUserData(timer, NULL);
-    wtimerDelete(timer);
+    wtimerTestDispatchOneShot(timer);
 }
 
 static input_result_t checkPacedPacket(tunnel_t *t, line_t *line, input_t *input)
@@ -512,7 +486,7 @@ static void casePacketPacingAndFailure(bool upstream)
     const size_t cost                                   = sbufGetQueueCharge(paced);
     bufferbudgetInit(shaper->budget, (buffer_budget_cost_t) {8, cost - 1});
     send(t, line, makePayload(&fixture, 8));
-    twfRequire(! trafficshaperPending(shaper) && ! shaper->timer && ! shaper->packet_hold &&
+    twfRequire(! trafficshaperPending(shaper) && ! shaper->packet.timer && ! shaper->packet_hold &&
                    bufferbudgetGetUsage(shaper->budget).charge == 0,
                "one-byte overflow retained a packet, hold or timer");
     bufferbudgetInit(shaper->budget, (buffer_budget_cost_t) {8, cost});

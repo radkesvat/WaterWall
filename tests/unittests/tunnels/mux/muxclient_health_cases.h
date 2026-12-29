@@ -119,13 +119,18 @@ static void caseParentFirstProbeWaitsForInterval(void)
                    ! tunnelPayloadPending(parent->l, true) && ! muxOutputCount(&state->output),
                "a held transport queued a probe or started a reply deadline");
     tunnelReleaseUpstreamInput(f.next, parent->l);
+    // Let the retry actually expire inside the carrier write. The
+    // dispatcher must leave the active callback in control.
+    healthTime(&f, 122000);
     f.next->fnPayloadU = healthTickDuringWrite;
     healthSend(&f, child);
+    twfRequire(! state->awaiting_pong && state->ping_item && localidletableTestGetDeadline(state->ping_item) == 123000,
+               "an expiry during delivery failed to keep exactly one probe retry");
     f.next->fnPayloadU            = twfNextPayload;
     const uint32_t before_handoff = f.trace.next_payload;
-    healthTime(&f, 122000);
+    healthTime(&f, 123000);
     healthTick(f.mux);
-    twfRequire(f.trace.next_payload == before_handoff + 1 && state->awaiting_pong && state->ping_sent_at_ms == 122000 &&
+    twfRequire(f.trace.next_payload == before_handoff + 1 && state->awaiting_pong && state->ping_sent_at_ms == 123000 &&
                    ! parent->selection_retired && lineIsAlive(child),
                "Resume lost the due first probe or started its deadline before handoff");
     fixtureTeardown(&f);

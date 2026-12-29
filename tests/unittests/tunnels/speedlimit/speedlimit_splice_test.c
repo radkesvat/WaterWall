@@ -83,7 +83,7 @@ static size_t pendingBytes(void)
 
 static wtimer_t *timer(void)
 {
-    return upstream ? state()->up.timer : state()->down.timer;
+    return upstream ? state()->up.pacing.timer : state()->down.pacing.timer;
 }
 
 static sbuf_t *ordinary(const void *data, uint32_t length)
@@ -313,19 +313,11 @@ static void tokens(uint32_t bytes)
     atomicStoreU64Relaxed(&ts->global_bucket.last_refill_ms, now);
 }
 
-static void fireTimer(void *userdata)
-{
-    trafficshaperTimerCallback(userdata);
-}
-
 static void tick(void)
 {
     wtimer_t *pending = timer();
     twfRequire(pending != NULL, "missing drain timer");
-    wloopInvokeNormalCallback(env.loop, fireTimer, pending);
-    /* Direct invocation leaves event-loop dispatch/reclamation to the fixture. */
-    weventSetUserData(pending, NULL);
-    wtimerDelete(pending);
+    wtimerTestDispatchOneShot(pending);
 }
 
 static void releasePath(void)
@@ -413,8 +405,8 @@ static void testSealedReply(bool up, bool held)
     if (held)
     {
         discard tunnelSubmitPayload(consumer, line, ! up, ordinary("R", 1), NULL, NULL);
-        twfRequire(reply->timer && reply->timer->next_timeout > (now + close_ms) * 1000 && producerPaused() &&
-                       tunnelConsumerPaused(consumer, line, ! up),
+        twfRequire(reply->pacing.timer && reply->pacing.timer->next_timeout > (now + close_ms) * 1000 &&
+                       producerPaused() && tunnelConsumerPaused(consumer, line, ! up),
                    "the live reply did not hold its producer past the close deadline");
     }
     const uint32_t timeout       = GSTATE.line_close_timeout_ms;
@@ -424,8 +416,8 @@ static void testSealedReply(bool up, bool held)
     if (! held)
         discard tunnelSubmitPayload(consumer, line, ! up, ordinary("R", 1), NULL, NULL);
     discard wloopProcessEvents(env.loop, 0);
-    twfRequire(lineCanStartWork(line, node) && ! reply->timer && ! lineInputCost(line, ! up).charge &&
-                   ! tunnelConsumerPaused(consumer, line, ! up),
+    twfRequire(lineCanStartWork(line, node) && ! tunnelWakePending(&reply->pacing) &&
+                   ! lineInputCost(line, ! up).charge && ! tunnelConsumerPaused(consumer, line, ! up),
                "a sealed reply retained its charge or kept its producer paused");
     twfRequire(! received_length && ! finishes && tunnelReceiverPayloadPending(node, line, up),
                "discarding the reply released the independent upload hold");
@@ -456,8 +448,9 @@ static void testSealedReplyAtYield(bool up)
     twfRequire(! tunnelConsumerPaused(node, line, ! up) && ! tunnelInputHasItem(node, line, ! up),
                "a sealed reader retained pressure or credit");
     discard wloopProcessEvents(env.loop, 0);
-    twfRequire(! reply->timer && ! tunnelInputHeld(node, line, ! up) && ! tunnelInputReleasing(node, line, ! up) &&
-                   ! tunnelConsumerPaused(consumer, line, ! up) && received_length == 1,
+    twfRequire(! tunnelWakePending(&reply->pacing) && ! tunnelInputHeld(node, line, ! up) &&
+                   ! tunnelInputReleasing(node, line, ! up) && ! tunnelConsumerPaused(consumer, line, ! up) &&
+                   received_length == 1,
                "withdrawal rearmed a sealed writer or failed to release its producer");
     finishSealedUpload(now, "ZAB");
 }

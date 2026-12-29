@@ -38,8 +38,8 @@ void authenticationclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_
     wtimerDeleteAndClear(&ts->sync_timer);
     wtimerDeleteAndClear(&ts->journal_timer);
     wtimerDeleteAndClear(&ts->reconnect_timer);
-    wtimerDeleteAndClear(&ts->request_timer);
-    wtimerDeleteAndClear(&ts->progress_timer);
+    tunnelWakeCancel(&ts->request_timer);
+    tunnelWakeCancel(&ts->progress_timer);
     authenticationclientLiveClose(ts);
 }
 

@@ -9,11 +9,12 @@ bool tunnelDispatchHasRunnableEntries(const line_t *line)
 
 bool tunnelDispatchCanStartBatch(const line_t *line)
 {
-    const tunnel_dispatch_t       *dispatch = &dispatchWorker(line)->dispatch;
+    const worker_t                *worker   = dispatchWorker(line);
+    const tunnel_dispatch_t       *dispatch = &worker->dispatch;
     const tunnel_dispatch_frame_t *frame    = dispatch->active;
     // A progress callback is an independent root on its own line. Nested
     // flow handlers and other lines still have to wait for this return.
-    return dispatch->phase == kDispatchRunning && lineIsAlive(line) && ! line->aborting &&
+    return dispatchAdmitsNormal(worker) && lineIsAlive(line) && ! line->aborting &&
            (! frame || (frame->callback && frame->line == line)) && ! dispatch->driving &&
            lineRunnableEventCount(line) == 0;
 }
@@ -92,17 +93,17 @@ bool tunnelNeighborPayloadBlocked(tunnel_t *self, line_t *line, bool upstream)
 
 bool dispatchMayRun(line_t *line, tunnel_t *owner, bool drain)
 {
-    if (! lineIsAlive(line) || line->aborting)
-        return false;
     if (! drain)
         return lineCanStartWork(line, owner);
+    if (line->aborting || ! lineHasNormalSlot(line, owner))
+        return false;
     const line_dispatch_slot_t *slot = dispatchSlot(line, owner);
     // Both edges can seal while older input still keeps the slot active.
     if (slot->cancel_drain || slot->cleaning)
         return false;
     if (slot->finish != kSlotFinishNone)
         return slot->finish == kSlotFinishActive;
-    return lineCanStartWork(line, owner) || slot->local_eof || slot->transition;
+    return lineSlotPhase(line, owner) == kLineSlotActive || slot->local_eof || slot->transition;
 }
 
 bool tunnelPressureChanged(tunnel_t *self, line_t *line, bool up)
@@ -223,7 +224,7 @@ void dispatchWakeProgress(line_t *line)
     if (line->progress_ready || ! queueHasEntries(&line->progress_slots) || line->aborting)
         return;
     worker_t *worker = getCurrentWorker();
-    if (worker->dispatch.phase != kDispatchRunning || ! firstReady(line))
+    if (! dispatchAdmitsNormal(worker) || ! firstReady(line))
         return;
     line->progress_ready = true;
     list_move_tail(&line->progress_link, queueHead(&worker->dispatch.progress_ready));
@@ -445,8 +446,11 @@ void dispatchRevokeSlot(line_t *line, line_dispatch_slot_t *slot, progress_revoc
     }
     dispatchRefreshProgress(line, slot);
     if (mode != kRevokeOrdinary)
+    {
+        dispatchCancelWakes(slot, mode);
         while (queueHasEntries(&slot->drains))
             tunnelCancelDrain(list_first_entry(&slot->drains, tunnel_drain_t, node));
+    }
 }
 
 static void cancelProgressQueue(struct list_head *queue)
@@ -467,49 +471,4 @@ void dispatchCancelProgress(tunnel_dispatch_t *dispatch)
 {
     cancelProgressQueue(&dispatch->progress_ready);
     cancelProgressQueue(&dispatch->progress_parked);
-}
-
-bool tunnelRetainDrain(tunnel_t *self, line_t *line, tunnel_drain_t *token)
-{
-    worker_t *worker = dispatchWorker(line);
-    assert(self && ! line->is_packet_line);
-    if (! dispatchAdmitsNormal(worker) || ! dispatchMayRun(line, self, true) || ! tunnelDispatchHasTime(line))
-        return false;
-    if (token->line)
-        return token->line == line && token->owner == self;
-    lineRef(line);
-    token->owner = self;
-    token->line  = line;
-    list_add_tail(&token->node, queueHead(&bindDispatchSlot(line, self)->drains));
-    return true;
-}
-
-void tunnelCancelDrain(tunnel_drain_t *token)
-{
-    line_t *line = token->line;
-    if (line)
-    {
-        discard dispatchWorker(line);
-        list_del(&token->node);
-        *token = (tunnel_drain_t) {0};
-        lineUnref(line);
-    }
-}
-
-bool tunnelRunDrain(tunnel_drain_t *token, TunnelDrainFn run, void *userdata)
-{
-    line_t *line = token->line;
-    if (! line)
-        return false;
-    tunnel_t *owner  = token->owner;
-    worker_t *worker = dispatchWorker(line);
-    wloopEnterOperation();
-    list_del(&token->node);
-    *token           = (tunnel_drain_t) {0};
-    const bool valid = dispatchAdmitsNormal(worker) && dispatchMayRun(line, owner, true) && tunnelDispatchHasTime(line);
-    if (valid)
-        dispatchRunCallback(line, owner, run, userdata);
-    lineUnref(line);
-    wloopLeaveOperation(worker->loop);
-    return valid;
 }

@@ -238,6 +238,7 @@ static enet_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *app
         .settings = ts->settings,
         .client   = ts->role == kEnetClientEndpoint,
         .pool     = getWorkerBufferPool(wid),
+        .output   = &a->output,
         .loop     = getWorkerLoop(wid),
     };
     const enet_session_callbacks_t callbacks = {
@@ -250,13 +251,13 @@ static enet_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *app
         .terminal     = associationTerminal,
         .destroy_user = associationDestroyUser,
     };
+    a->output  = (session_output_t) {.owner = t, .carrier = carrier, .client = config.client};
     a->session = enetSessionCreate(&config, &callbacks, a);
     if (a->session == NULL)
     {
         memoryFree(a);
         return NULL;
     }
-    a->output                      = (session_output_t) {.owner = t, .client = config.client};
     enet_endpoint_worker_t *worker = &ts->workers[wid];
     a->next                        = worker->associations;
     if (a->next != NULL)

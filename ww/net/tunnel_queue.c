@@ -7,8 +7,9 @@ void resetDispatchSlot(line_dispatch_slot_t *slot)
 {
     assert(! slot->input[0].delivered.first && ! slot->input[1].delivered.first && ! slot->input[0].pending &&
            ! slot->input[1].pending && ! queueHasEntries(&slot->pending) && ! queueHasEntries(&slot->controls) &&
-           ! slot->candidate && ! slot->ready.next && ! queueHasEntries(&slot->drains) && ! slot->progress.next &&
-           ! slot->transition && ! slot->action.next && ! inputHeld(&slot->input[0]) && ! inputHeld(&slot->input[1]));
+           ! slot->candidate && ! slot->ready.next && ! queueHasEntries(&slot->drains) &&
+           ! queueHasEntries(&slot->wakes) && ! slot->progress.next && ! slot->transition && ! slot->action.next &&
+           ! inputHeld(&slot->input[0]) && ! inputHeld(&slot->input[1]));
     // Empty list heads may still point at themselves. Clear the complete record before reuse.
     memoryZero(slot, sizeof(*slot));
 }

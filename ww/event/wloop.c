@@ -1794,6 +1794,14 @@ void wtimerTestMakePendingOneShot(wtimer_t *timer)
     __wtimer_del(timer);
     EVENT_PENDING(timer);
 }
+
+void wtimerTestDispatchOneShot(wtimer_t *timer)
+{
+    wloop_t *loop = timer->loop;
+    assert(loop->npendings == 0);
+    wtimerTestMakePendingOneShot(timer);
+    discard wloopProcessPendings(loop);
+}
 #endif
 
 #ifdef WW_IDLE_TABLE_TEST_SEAM

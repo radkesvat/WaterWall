@@ -99,6 +99,17 @@ void authenticationclientControlReady(tunnel_t *t, line_t *line)
         discard authenticationclientSendAuthenticate(t);
 }
 
+static void startControl(void *context)
+{
+    tunnel_t                      *t    = context;
+    authenticationclient_tstate_t *ts   = tunnelGetState(t);
+    line_t                        *line = ts->control_line;
+    tunnelNextUpstreamInit(t, line);
+    // Settle Init before reserving the first request. Est can still be queued.
+    if (! tunnelNotifyInit(t, line, true, false))
+        tunnelFailLine(t, line);
+}
+
 void authenticationclientOpenControlLine(tunnel_t *t)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(t);
@@ -152,12 +163,8 @@ void authenticationclientOpenControlLine(tunnel_t *t)
     ts->control_line = line;
     mutexUnlock(&ts->control_mutex);
 
-    if (lineCallWithRef(line, tunnelNextUpstreamInit, t) && ts->control_line == line)
-    {
-        // Settle Init before reserving the first request. Est can still be queued.
-        const bool admitted = tunnelNotifyInit(t, line, true, false);
-        discard admitted; // Stop owns startup if quiescence has closed admission.
-    }
+    if (! tunnelRunRoot(t, line, startControl, t))
+        tunnelFailLine(t, line);
 }
 
 void authenticationclientReleaseControlLine(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)

@@ -16,9 +16,14 @@ static void testerclientArmWatchdog(tunnel_t *t, line_t *l)
         assert(result == kLineTaskSubmitTimerArmed);
 }
 
-static void testerclientStartRequest(tunnel_t *t, line_t *l)
+static void testerclientStartRequest(void *userdata)
 {
+    line_t                *l  = userdata;
+    tunnel_t              *t  = l->creator;
     testerclient_lstate_t *ls = lineGetState(l, t);
+
+    // Init can seal the edge immediately. Reverse callbacks wait for this turn.
+    tunnelNextUpstreamInit(t, l);
     if (! tunnelCanSend(t, l, true))
         return;
     ls->request_ready = true;
@@ -38,18 +43,22 @@ void testerclientStartLine(tunnel_t *t, line_t *l)
     // A peer head can initialize this packet line first through a Bridge.
     if (! ts->packet_mode)
         testerclientLinestateInitialize(ls);
-    ls->flow_id           = (uint8_t) wid;
-    slot->line            = l;
-    slot->completed       = false;
-    slot->close_scheduled = false;
-    slot->closed          = false;
+    ls->flow_id = (uint8_t) wid;
+    *slot       = (testerclient_worker_state_t) {.line = l};
 
     if (! ts->packet_mode || ts->initial_dest_context_enabled)
     {
         addresscontextCopy(lineGetDestinationAddressContext(l), &ts->initial_dest_context);
     }
 
-    if (ts->packet_mode && ts->packet_start_immediately)
+    if (! ts->packet_mode)
+    {
+        if (! tunnelRunRoot(t, l, testerclientStartRequest, l))
+            tunnelFailLine(t, l);
+        return;
+    }
+
+    if (ts->packet_start_immediately)
     {
         // Startup owns the first send, even if Init synchronously reports Est or Resume.
         ls->request_send_scheduled = true;
@@ -57,21 +66,8 @@ void testerclientStartLine(tunnel_t *t, line_t *l)
 
     if (! lineCallWithRef(l, tunnelNextUpstreamInit, t))
     {
-        if (ts->packet_mode)
-        {
-            LOGF("TesterClient: packet line died during packet-mode init");
-            abortProgramNow(1);
-        }
-        return;
-    }
-
-    if (! ts->packet_mode)
-    {
-        // A direct Init can retire this slot. A live producer sees the
-        // current hold when reserving its first turn.
-        if (lineCanStartWork(l, t))
-            testerclientStartRequest(t, l);
-        return;
+        LOGF("TesterClient: packet line died during packet-mode init");
+        abortProgramNow(1);
     }
     if (ls->terminal_failure)
         return;

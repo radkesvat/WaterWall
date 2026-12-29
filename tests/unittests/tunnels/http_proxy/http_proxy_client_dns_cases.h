@@ -57,10 +57,7 @@ static void dnsComplete(int status, const dns_resolved_addr_t *answers, size_t c
     require(dns_callback != NULL, "pending DNS");
     LineDnsResolveFn callback = dns_callback;
     dns_callback              = NULL;
-    /* Mirror the framework gate: completion on a dead line only releases its
-     * reference. Shared line DNS cancellation tests cover the actual service. */
-    if (lineCanStartWork(line, dns_tunnel))
-        callback(dns_tunnel, line, dns_userdata, status, "fixture", answers, count);
+    lineDeliverDnsResult(line, dns_tunnel, callback, dns_userdata, status, answers, count);
     lineUnref(line);
     settleClient();
 }
@@ -208,7 +205,7 @@ static void dnsTests(void)
                                                                          : AF_UNSPEC),
                         "origin DNS did not query the selected family");
                 require(lookups == 1 && ! stringCompare(lookup_name, "origin.test") && ! next_inits && ! writes &&
-                            ! ((hpc_tstate_t *) tunnelGetState(proxy))->workers[0].timers,
+                            ! lineTunnelIsAttached(line, proxy) && ! twfComponentTimers(getWorkerLoop(0)),
                         "DNS must precede core Init, timer and transport");
                 getWorkerLoop(0)->cur_hrtime += UINT64_C(1000000);
                 dnsComplete(ARES_SUCCESS, both + (set == 2), set ? 1 : 2);
@@ -227,7 +224,8 @@ static void dnsTests(void)
                                   mixed & 2 ? 8443 : 443);
                     numericWire(expected);
                     hpc_lstate_t *ls = lineGetState(line, proxy);
-                    require(ls->timer && ls->progress_at == hpcNow(line), "DNS consumed idle deadline");
+                    require(tunnelWakePending(&ls->timer) && ls->progress_at == hpcNow(line),
+                            "DNS consumed idle deadline");
                 }
                 closeLine();
             }
@@ -296,9 +294,11 @@ static void dnsTests(void)
                 sourceClose();
             if (failure == 6)
                 tunnelFailLine(prev, line);
-            if (failure == 4)
-                httpproxyclientTunnelOnWorkerQuiesce(proxy, 0, NULL);
-            dnsComplete(failure == 1 ? ARES_ENOTFOUND : ARES_SUCCESS, both, failure >= 3 ? 2 : 0);
+            dnsComplete(failure == 1   ? ARES_ENOTFOUND
+                        : failure == 4 ? ARES_ETIMEOUT
+                                       : ARES_SUCCESS,
+                        both,
+                        failure >= 3 ? 2 : 0);
         }
         if (failure == 3)
         {
@@ -383,4 +383,23 @@ static void dnsTests(void)
         closeLine();
     }
     puts("http_proxy_client_dns: passed");
+}
+
+static void dnsShutdown(void)
+{
+    testCaseSet("worker quiescence before origin DNS completion");
+    dnsOpen(2, false, false, "origin.test");
+    dnsStart();
+    sendText(false, "retained");
+    wloop_t *loop = getWorkerLoop(0);
+    wloopBeginQuiesce(loop);
+    tunnelDispatchQuiesce(getCurrentWorker());
+    const dns_resolved_addr_t origin = answer("192.0.2.20");
+    dnsComplete(ARES_SUCCESS, &origin, 1);
+    require(! lineTunnelIsAttached(line, proxy) && ! next_inits && ! writes && ! twfComponentTimers(loop),
+            "late DNS completion started proxy negotiation");
+    wloopQuiesceNormalWork(loop);
+    tunnelDispatchDrain(getCurrentWorker());
+    require(! lineIsAlive(line) && line->aborting, "worker drain left a resolver with held input");
+    closeLine();
 }

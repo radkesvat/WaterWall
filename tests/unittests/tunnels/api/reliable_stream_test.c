@@ -14,6 +14,7 @@
 #include "KcpClient/interface.h"
 #include "KcpServer/interface.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/worker_shutdown.h"
 #include "test_assert.h"
 #include "wevent.h"
 #include "wwapi.h"
@@ -293,11 +294,17 @@ int main(void)
     nodeApiCloseAdmission();
     const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
     apiserverOnQuiesceRequest(api, context);
-    apiserverOnWorkerQuiesce(api, 0, context);
     client->onQuiesceRequest(client, context);
     server->onQuiesceRequest(server, context);
+    require(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
+            "Worker zero quiescence request failed");
+    twfBeginWorkerQuiesce(getWorker(0));
+    apiserverOnWorkerQuiesce(api, 0, context);
     client->onWorkerQuiesce(client, 0, context);
     server->onWorkerQuiesce(server, 0, context);
+    workerPerformQuiesce(getWorker(0), context);
+    require(workerRequestDrain(getWorker(0)), "Worker zero drain request failed");
+    workerPerformDrain(getWorker(0), context);
     tunnelCloseFrom(source, connection);
     twfReleaseObservedLine(connection);
     connection = NULL;
@@ -323,11 +330,6 @@ int main(void)
         memoryFree(nodes[i].type);
     }
     nodeApiUnregister(&target);
-    require(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
-            "Worker zero quiescence request failed");
-    workerPerformQuiesce(getWorker(0), context);
-    require(workerRequestDrain(getWorker(0)), "Worker zero drain request failed");
-    workerPerformDrain(getWorker(0), context);
     require(workerRequestTeardown(getWorker(0)), "Worker zero teardown request failed");
     workerPerformTeardown(getWorker(0));
     destroyGlobalState();

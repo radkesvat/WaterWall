@@ -23,7 +23,7 @@ typedef struct fallback_replay_s
 {
     const fallback_replay_config_t *config;
     tunnel_t                       *branch;
-    tunnel_drain_t                  timer;
+    bool                            task_pending;
     bool                            initialized;
 } fallback_replay_t;
 
@@ -40,8 +40,8 @@ fallback_replay_result_e fallbackReplayInitDone(fallback_replay_t *replay, tunne
 fallback_replay_result_e fallbackReplaySubmit(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
                                               LineTaskFnNoBuf task);
 
-/* Use the same task as the upstream writer retry. A timer gives the writer
- * a protected turn before consulting the borrowed input. */
+/* Use the same task as the upstream writer retry. Both entries
+ * already hold a protected turn on the owner slot. */
 fallback_replay_result_e fallbackReplayOnTask(fallback_replay_t *replay, tunnel_t *owner, line_t *line);
 
 /* Upstream Finish submits remaining bytes ahead of the selected Finish.

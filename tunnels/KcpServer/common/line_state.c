@@ -40,21 +40,21 @@ void kcpserverCarrierRelease(kcpserver_carrier_t *carrier)
     assert(carrier != NULL && carrier->refs > 0);
     if (--carrier->refs == 0)
     {
-        assert(! carrier->active && carrier->sessions == NULL && carrier->pending_timer == NULL &&
+        assert(! carrier->active && carrier->sessions == NULL && ! tunnelWakePending(&carrier->pending_timer) &&
                carrier->carrier_read_holds == 0);
         memoryFree(carrier);
     }
 }
 
-static void pendingExpired(wtimer_t *timer)
+static void pendingExpired(void *userdata)
 {
-    kcpserver_carrier_t *carrier = weventGetUserdata(timer);
-    assert(carrier != NULL && carrier->active && carrier->pending_timer == timer);
-    uint64_t now = wloopNowMonotonicMS(weventGetLoop(timer));
+    kcpserver_carrier_t *carrier = userdata;
+    assert(carrier->active);
+    uint64_t now = wloopNowMonotonicMS(getWorkerLoop(carrier->wid));
     if (now < carrier->pending_deadline)
     {
         uint32_t delay = (uint32_t) min(carrier->pending_deadline - now, (uint64_t) UINT32_MAX);
-        if (! wtimerReset(timer, max(1U, delay)))
+        if (! tunnelTimerReset(&carrier->pending_timer, max(1U, delay)))
         {
             kcpserverCarrierClose(carrier, true);
         }
@@ -62,7 +62,7 @@ static void pendingExpired(wtimer_t *timer)
     else
     {
         carrier->pending = false;
-        wtimerDeleteAndClear(&carrier->pending_timer);
+        tunnelWakeCancel(&carrier->pending_timer);
         if (carrier->sessions == NULL)
         {
             kcpserverCarrierClose(carrier, true);
@@ -75,17 +75,16 @@ bool kcpserverArmPending(kcpserver_carrier_t *carrier, uint64_t deadline)
     uint64_t now              = wloopNowMonotonicMS(getWorkerLoop(carrier->wid));
     uint32_t delay            = (uint32_t) min(deadline > now ? deadline - now : 1, (uint64_t) UINT32_MAX);
     carrier->pending_deadline = deadline;
-    if (carrier->pending_timer != NULL)
-    {
-        return wtimerReset(carrier->pending_timer, max(1U, delay));
-    }
-    carrier->pending_timer = wtimerAdd(getWorkerLoop(carrier->wid), pendingExpired, max(1U, delay), INFINITE);
-    if (carrier->pending_timer == NULL)
-    {
-        return false;
-    }
-    weventSetUserData(carrier->pending_timer, carrier);
-    return true;
+    if (tunnelWakePending(&carrier->pending_timer))
+        return tunnelTimerReset(&carrier->pending_timer, max(1U, delay));
+    return tunnelTimerArm(carrier->tunnel,
+                          carrier->line,
+                          &carrier->pending_timer,
+                          max(1U, delay),
+                          true,
+                          kTunnelWakeOrdinary,
+                          pendingExpired,
+                          carrier);
 }
 
 bool kcpserverLinestateInitialize(kcpserver_lstate_t *ls, line_t *l, tunnel_t *t)
@@ -157,7 +156,7 @@ void kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner)
         carrier->next->prev = carrier->prev;
     }
     carrier->prev = carrier->next = NULL;
-    wtimerDeleteAndClear(&carrier->pending_timer);
+    tunnelWakeCancel(&carrier->pending_timer);
     /* Abort every engine and detach every service before calling either neighbor.
      * A service peer can still Finish a sibling while the notifications run. */
     struct service_end

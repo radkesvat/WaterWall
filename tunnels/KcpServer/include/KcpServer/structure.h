@@ -61,7 +61,7 @@ struct kcpserver_carrier_s
     size_t               session_count;
     size_t               carrier_read_holds;
     uint32_t             refs;
-    wtimer_t            *pending_timer;
+    tunnel_wake_t        pending_timer;
     uint64_t             pending_deadline;
     uint8_t              client_nonce[kKcpNonceSize];
     uint8_t              server_nonce[kKcpNonceSize];
