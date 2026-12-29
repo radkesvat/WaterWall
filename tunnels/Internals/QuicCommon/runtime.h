@@ -27,7 +27,7 @@ struct quic_context
     ww_quic_engine_t           *engine;
     tunnel_wake_t               alarm;
     tunnel_wake_t               pump_deferred;
-    line_t                     *output_ready; // The destination holding the head of the event FIFO.
+    line_t                     *waiting_on_line; // Awaiting delivery on this line or a carrier drain turn.
     quic_context_t             *previous;
     quic_context_t             *next;
     buffer_budget_t             application_budget;

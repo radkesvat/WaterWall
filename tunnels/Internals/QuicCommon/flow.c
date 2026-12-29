@@ -68,7 +68,7 @@ void quicUpdateApplicationPressure(quic_context_t *context)
 static void waitDelivery(quic_context_t *context, line_t *line, bool upstream)
 {
     if (tunnelNotifyDelivery(context->tunnel, line, upstream, false))
-        context->output_ready = line;
+        context->waiting_on_line = line;
     else
         quicRetire(context, true);
 }
@@ -345,7 +345,7 @@ static void drainReceived(quic_context_t *context)
         quicRetire(context, false);
         return;
     }
-    if (quicDrainExpired(context) || context->output_ready)
+    if (quicDrainExpired(context) || context->waiting_on_line)
         return;
 
     for (unsigned work = 0; work < kQuicPumpWork; ++work)
@@ -399,7 +399,7 @@ static void drainReceived(quic_context_t *context)
         }
     }
     if (tunnelRequestTurn(t, carrier, upstream, true))
-        context->output_ready = carrier;
+        context->waiting_on_line = carrier;
     else
         quicRetire(context, true);
 }
@@ -437,7 +437,7 @@ void quicPump(quic_context_t *context)
     {
         if (quicDrainExpired(context))
             break;
-        if (! context->output_ready && quicDeliverEvent(context))
+        if (! context->waiting_on_line && quicDeliverEvent(context))
         {
             continue;
         }
@@ -450,7 +450,7 @@ void quicPump(quic_context_t *context)
             quicFail(context, ww_quic_engine_error(context->engine));
             break;
         }
-        if (context->output_ready)
+        if (context->waiting_on_line)
             break;
         if (quicFeedCarrierDatagram(context))
         {

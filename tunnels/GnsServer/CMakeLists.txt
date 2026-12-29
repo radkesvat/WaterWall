@@ -5,7 +5,6 @@ add_library(GnsServer STATIC
   upstream/init.c
   upstream/payload.c
   upstream/fin.c
-  downstream/est.c
   downstream/payload.c
   downstream/fin.c
 )

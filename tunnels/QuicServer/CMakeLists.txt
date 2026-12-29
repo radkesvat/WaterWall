@@ -1,7 +1,6 @@
 add_library(QuicServer STATIC
   instance/create.c
   instance/node.c
-  instance/api.c
   instance/stop.c
   instance/destroy.c
   common/output.c

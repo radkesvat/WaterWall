@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "tunnel_startup.h"
 
 #include "loggers/network_logger.h"
 #include "tunnel_flow_advanced.h"
@@ -214,14 +215,9 @@ static quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     quic_worker_t *worker = &state->workers[lineGetWID(l)];
     if (worker->quiescing || atomicLoadRelaxed(&state->stopping))
         return NULL;
-    address_context_t *destination = lineGetDestinationAddressContext(l);
-    const uint8_t      transport   = state->client ? kAddressContextTransportTcp : kAddressContextTransportUdp;
-    if (lineSelectInputTransport(t, l, transport) == 0)
-    {
-        tunnelLogTransportRefusal(t, destination, transport);
+    const uint8_t transport = state->client ? kAddressContextTransportTcp : kAddressContextTransportUdp;
+    if (tunnelSelectAndPublishTransport(t, l, transport) == 0)
         return NULL;
-    }
-    addresscontextSetTransportOffer(destination, transport);
 
     quic_context_t *context = memoryCalloc(1, sizeof(*context));
     context->tunnel         = t;
@@ -312,7 +308,7 @@ void quicUpdateReaderWait(quic_context_t *context)
     const bool           up    = ! state->client;
     // A parked handoff and a paused reader can overlap. Keep the wake
     // until the last dependency clears.
-    if (context->application_paused_carrier || context->output_ready == application)
+    if (context->application_paused_carrier || context->waiting_on_line == application)
     {
         const bool armed = tunnelNotifyReaderGone(t, application, up, false);
         discard    armed;
@@ -429,7 +425,7 @@ void quicFinishCarrier(tunnel_t *t, line_t *l)
         tunnelHoldInput(t, application, state->client);
         // The application may close behind its earlier parked write.
         // Start on a carrier-owned turn with both cancellation paths armed.
-        context->output_ready = l;
+        context->waiting_on_line = l;
         if (! tunnelNotifyReaderGone(t, application, ! state->client, false) ||
             ! tunnelRequestTurn(t, l, ! state->client, true))
             quicRetire(context, true);
@@ -522,11 +518,11 @@ void quicProtocolProgress(tunnel_t *t, line_t *line)
         // Only a carrier drain turn may advance the receive cursor.
         if (line == carrier)
         {
-            context->output_ready = NULL;
+            context->waiting_on_line = NULL;
             quicWake(context);
         }
         else if (tunnelRequestTurn(t, carrier, ! up, true))
-            context->output_ready = carrier;
+            context->waiting_on_line = carrier;
         else
             tunnelFailLine(t, carrier);
         return;
@@ -542,10 +538,10 @@ void quicProtocolProgress(tunnel_t *t, line_t *line)
     }
     if (app && ! context->draining)
         checkPressure(context, line);
-    if (context->output_ready == line &&
+    if (context->waiting_on_line == line &&
         (gone || tunnelNotified(t, line, line == carrier ? up : ! up, kNotifyDelivery)))
     {
-        context->output_ready = NULL;
+        context->waiting_on_line = NULL;
         quicWake(context);
     }
 }

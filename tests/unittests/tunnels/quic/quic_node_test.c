@@ -1836,7 +1836,7 @@ static void parkedReply(bool client, reader_case_t order)
             twfRequire(ww_quic_engine_write(peer.engine, (const uint8_t *) "X", 1), "second peer reply refused");
         deliverPeerBatch(&f, order != kPlaintextBeforeEOF);
         const quic_context_t *context = quicGetContext(f.node, app);
-        twfRequire(context && context->output_ready == app && ! context->draining,
+        twfRequire(context && context->waiting_on_line == app && ! context->draining,
                    "QUIC skipped a live reader's handoff");
     }
     const bool held = order == kPauseAtEOF || order == kResumeBeforeEOF || order == kFinAndResumeBeforeEOF;

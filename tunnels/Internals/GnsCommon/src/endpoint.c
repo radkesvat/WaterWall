@@ -1,4 +1,5 @@
 #include "GnsCommon/endpoint.h"
+#include "tunnel_startup.h"
 
 #include "GnsCommon/port.h"
 #include "GnsCommon/session.h"
@@ -48,8 +49,7 @@ struct gns_association_s
     gns_association_t     *next;
     session_output_t       output;
     wid_t                  wid;
-    bool                   carrier_established;
-    bool                   application_established;
+    bool                   est_forwarded;
     bool                   carrier_read_hold; /* the stream consumer asks the UDP adapter to stop reads */
     tunnel_wake_t          start_wake;
     bool                   client_start_pending; /* client: awaiting carrier admission or capacity */
@@ -352,15 +352,10 @@ static bool clientAdmit(tunnel_t *t, line_t *application)
     gns_endpoint_tstate_t *ts  = tunnelGetState(t);
     const wid_t            wid = lineGetWID(application);
     assert(lineIsOnCurrentWorker(application) && wid < ts->workers_count);
-    address_context_t *application_destination = lineGetDestinationAddressContext(application);
     if (! endpointAdmissionOpen(ts, wid))
         return false;
-    if (lineSelectInputTransport(t, application, kAddressContextTransportTcp) == 0)
-    {
-        tunnelLogTransportRefusal(t, application_destination, kAddressContextTransportTcp);
+    if (tunnelSelectAndPublishTransport(t, application, kAddressContextTransportTcp) == 0)
         return false;
-    }
-    addresscontextSetTransportOffer(application_destination, kAddressContextTransportTcp);
 
     line_t *carrier = lineCreateForTunnel(t, wid);
     copyCompanionContext(carrier, application, IP_PROTO_UDP);
@@ -396,19 +391,12 @@ void gnsEndpointServerInit(tunnel_t *t, line_t *carrier)
     gns_endpoint_tstate_t *ts  = tunnelGetState(t);
     const wid_t            wid = lineGetWID(carrier);
     assert(lineIsOnCurrentWorker(carrier) && wid < ts->workers_count);
-    address_context_t *destination = lineGetDestinationAddressContext(carrier);
-    if (! endpointAdmissionOpen(ts, wid))
+    if (! endpointAdmissionOpen(ts, wid) ||
+        tunnelSelectAndPublishTransport(t, carrier, kAddressContextTransportUdp) == 0)
     {
         tunnelCloseFrom(t, carrier);
         return;
     }
-    if (lineSelectInputTransport(t, carrier, kAddressContextTransportUdp) == 0)
-    {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportUdp);
-        tunnelCloseFrom(t, carrier);
-        return;
-    }
-    addresscontextSetTransportOffer(destination, kAddressContextTransportUdp);
     gns_association_t *a = associationCreate(t, wid, NULL, carrier);
     if (a == NULL)
     {
@@ -433,35 +421,18 @@ void gnsEndpointCarrierPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
     gnsSessionInput(ls->association->session, buf);
 }
 
-void gnsEndpointApplicationEst(tunnel_t *t, line_t *line)
+/* Only the owned companion receives Est. A queued Est can arrive
+ * after that edge has closed or the native session has stopped. */
+static void endpointDownstreamEst(tunnel_t *t, line_t *line)
 {
-    gns_endpoint_lstate_t *ls = lineGetState(line, t);
-    assert(ls->role == kGnsApplicationLine && ls->association != NULL);
+    const gns_endpoint_lstate_t *ls = lineGetState(line, t);
     gns_association_t           *a  = ls->association;
-    const gns_endpoint_tstate_t *ts = tunnelGetState(t);
-    assert(ts->role == kGnsServerEndpoint && ts->output->carrier_est != NULL);
-    if (gnsSessionIsAlive(a->session) && a->carrier != NULL && ! a->application_established &&
-        tunnelCanSend(t, line, true) && tunnelCanSend(t, a->carrier, false))
-    {
-        a->application_established = true;
-        ts->output->carrier_est(t, a->carrier);
-    }
-}
-
-void gnsEndpointCarrierEst(tunnel_t *t, line_t *line)
-{
-    gns_endpoint_lstate_t *ls = lineGetState(line, t);
-    assert(ls->role == kGnsCarrierLine && ls->association != NULL);
-    gns_association_t           *a  = ls->association;
-    const gns_endpoint_tstate_t *ts = tunnelGetState(t);
-    assert(ts->role == kGnsClientEndpoint && ts->output->application_est != NULL);
-    if (! gnsSessionIsAlive(a->session) || a->carrier_established || ! tunnelCanSend(t, line, true))
+    assert(a && ls->role == (a->output.client ? kGnsCarrierLine : kGnsApplicationLine));
+    line_t *borrowed = a->output.client ? a->application : a->carrier;
+    if (! borrowed || a->est_forwarded || ! gnsSessionIsAlive(a->session) || ! tunnelCanSend(t, line, true))
         return;
-    a->carrier_established = true;
-    if (a->application != NULL)
-    {
-        ts->output->application_est(t, a->application);
-    }
+    a->est_forwarded = true;
+    tunnelPrevDownstreamEst(t, borrowed);
 }
 
 /* Only a carrier-owned drain turn may hand off the next private buffer.
@@ -659,6 +630,7 @@ tunnel_t *gnsEndpointCreate(node_t *node, gns_endpoint_role_t role, const gns_ou
     }
     ts->workers_count   = getWorkersCount();
     ts->workers         = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
+    t->fnEstD               = endpointDownstreamEst;
     t->onProtocolProgress = endpointProgress;
     t->onLineCleanup    = endpointDetach;
     t->onQuiesceRequest = endpointOnQuiesceRequest;

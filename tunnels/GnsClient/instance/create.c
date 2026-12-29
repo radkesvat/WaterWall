@@ -11,7 +11,6 @@ tunnel_t *gnsclientTunnelCreate(node_t *node)
     t->fnInitU    = gnsclientTunnelUpstreamInit;
     t->fnPayloadU = gnsclientTunnelUpstreamPayload;
     t->fnFinishU  = gnsclientTunnelUpstreamFinish;
-    t->fnEstD     = gnsclientTunnelDownstreamEst;
     t->fnPayloadD = gnsclientTunnelDownstreamPayload;
     t->fnFinishD  = gnsclientTunnelDownstreamFinish;
     return t;

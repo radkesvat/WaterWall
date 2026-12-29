@@ -11,7 +11,6 @@ tunnel_t *enetserverTunnelCreate(node_t *node)
     t->fnInitU    = enetserverTunnelUpstreamInit;
     t->fnPayloadU = enetserverTunnelUpstreamPayload;
     t->fnFinishU  = enetserverTunnelUpstreamFinish;
-    t->fnEstD     = enetserverTunnelDownstreamEst;
     t->fnPayloadD = enetserverTunnelDownstreamPayload;
     t->fnFinishD  = enetserverTunnelDownstreamFinish;
     return t;
