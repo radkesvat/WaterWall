@@ -47,39 +47,31 @@ void httpserverSplitDestroyWorkers(httpserver_tstate_t *ts)
     memoryFree(ts->split_workers);
 }
 
-static bool splitFindCookieValue(const char *headers, const char *name, char *out, size_t out_cap)
+/* Keep the value in the bounded header. Copying through a fixed-size
+ * scratch buffer could turn different IDs into the same prefix. */
+static http1_span_t splitNamedValue(http1_span_t fields, const char *name, char separator)
 {
-    char cookie[1024];
-    if (! httpFindHeaderValue(headers, "Cookie", cookie, sizeof(cookie)))
+    if (! fields.length)
+        return (http1_span_t) {0};
+    const size_t name_len = strlen(name);
+    const char  *part     = fields.data;
+    const char  *end      = part + fields.length;
+    while (part < end)
     {
-        return false;
+        const char *next = memchr(part, separator, (size_t) (end - part));
+        if (! next)
+            next = end;
+        if (separator == ';')
+            while (part < next && (*part == ' ' || *part == '\t'))
+                ++part;
+        const char *eq = memchr(part, '=', (size_t) (next - part));
+        if (eq && (size_t) (eq - part) == name_len && memoryCompare(part, name, name_len) == 0)
+            return (http1_span_t) {.data = eq + 1, .length = (size_t) (next - eq - 1)};
+        if (next == end)
+            break;
+        part = next + 1;
     }
-
-    size_t name_len = strlen(name);
-    char  *saveptr  = NULL;
-#ifdef COMPILER_MSVC
-    char *part = strtok_s(cookie, ";", &saveptr);
-#else
-    char *part = strtok_r(cookie, ";", &saveptr);
-#endif
-    while (part != NULL)
-    {
-        while (*part == ' ' || *part == '\t')
-        {
-            ++part;
-        }
-        if (strncmp(part, name, name_len) == 0 && part[name_len] == '=')
-        {
-            stringCopyN(out, part + name_len + 1, out_cap);
-            return true;
-        }
-#ifdef COMPILER_MSVC
-        part = strtok_s(NULL, ";", &saveptr);
-#else
-        part = strtok_r(NULL, ";", &saveptr);
-#endif
-    }
-    return false;
+    return (http1_span_t) {0};
 }
 
 /* Stop at the next literal without consuming it. Trailing literals are
@@ -108,7 +100,7 @@ static size_t splitPathFieldLength(const char *path, size_t remaining, const cha
 /* Match one candidate and capture the ID in the same pass. Comparing the
  * raw template prefix again would treat earlier substitutions as literals. */
 static bool splitMatchPath(const httpserver_tstate_t *ts, const char *templ, const char *path, const char *direction,
-                           hash_t *hash_out)
+                           http1_span_t *id_out)
 {
     const char *end       = path + strcspn(path, "?");
     const char *id        = NULL;
@@ -166,62 +158,40 @@ static bool splitMatchPath(const httpserver_tstate_t *ts, const char *templ, con
     {
         if (id == NULL)
             return false;
-        *hash_out = calcHashBytes(id, id_len);
+        *id_out = (http1_span_t) {.data = id, .length = id_len};
     }
     return true;
 }
 
-static bool splitQueryValue(const char *path, const char *name, char *out, size_t out_cap)
-{
-    const char *q = strchr(path, '?');
-    if (q == NULL)
-    {
-        return false;
-    }
-    ++q;
-
-    size_t name_len = strlen(name);
-    while (*q != '\0')
-    {
-        const char *end = strchr(q, '&');
-        if (end == NULL)
-        {
-            end = q + strlen(q);
-        }
-        const char *eq = memchr(q, '=', (size_t) (end - q));
-        if (eq != NULL && (size_t) (eq - q) == name_len && strncmp(q, name, name_len) == 0)
-        {
-            size_t value_len = (size_t) (end - eq - 1);
-            value_len        = min(value_len, out_cap - 1U);
-            memoryCopy(out, eq + 1, value_len);
-            out[value_len] = '\0';
-            return true;
-        }
-        q = *end == '&' ? end + 1 : end;
-    }
-    return false;
-}
-
-static bool splitFindField(http_split_placement_t placement, const char *name, const char *path, const char *headers,
-                           char *out, size_t out_cap)
+static http1_span_t splitFindField(http_split_placement_t placement, const char *name, const char *path,
+                                   const char *headers)
 {
     switch (placement)
     {
-    case kHttpSplitPlacementQuery:
-        return splitQueryValue(path, name, out, out_cap);
+    case kHttpSplitPlacementQuery: {
+        const char *query = strchr(path, '?');
+        if (query)
+            return splitNamedValue((http1_span_t) {query + 1, strlen(query + 1)}, name, '&');
+        break;
+    }
     case kHttpSplitPlacementHeader:
-        return httpFindHeaderValue(headers, name, out, out_cap);
+        return httpFindHeaderSpan(headers, name);
     case kHttpSplitPlacementCookie:
-        return splitFindCookieValue(headers, name, out, out_cap);
+        return splitNamedValue(httpFindHeaderSpan(headers, "Cookie"), name, ';');
     case kHttpSplitPlacementPath:
         // Path substitutions are checked by splitMatchPath for each eligible half.
-        return false;
+        break;
     }
-    return false;
+    return (http1_span_t) {0};
+}
+
+static bool splitDirectionMatches(http1_span_t field, const char *expected)
+{
+    return ! field.data || (field.length == strlen(expected) && stringStartsWithIgnoreCase(field.data, expected));
 }
 
 static bool splitMatchRequest(const httpserver_tstate_t *ts, const httpserver_split_request_t *info,
-                              const char *headers, httpserver_split_role_t *role, hash_t *hash_out)
+                              const char *headers, httpserver_split_role_t *role, http1_span_t *id)
 {
     if (! httpserverAuthorityMatchesExpectedHost(ts->expected_host, info->host))
     {
@@ -233,10 +203,9 @@ static bool splitMatchRequest(const httpserver_tstate_t *ts, const httpserver_sp
 
     if (ts->split_token != NULL && ts->split_token_placement != kHttpSplitPlacementPath)
     {
-        char token[256];
-        if (! splitFindField(
-                ts->split_token_placement, ts->split_token_name, info->path, headers, token, sizeof(token)) ||
-            stringCompare(token, ts->split_token) != 0)
+        const http1_span_t token = splitFindField(ts->split_token_placement, ts->split_token_name, info->path, headers);
+        if (! token.data || token.length != strlen(ts->split_token) ||
+            memoryCompare(token.data, ts->split_token, token.length) != 0)
         {
             LOGW("HttpServer: split HTTP/1.1 token mismatch");
             return false;
@@ -245,26 +214,23 @@ static bool splitMatchRequest(const httpserver_tstate_t *ts, const httpserver_sp
 
     if (ts->split_id_placement != kHttpSplitPlacementPath)
     {
-        char id[256];
-        if (! splitFindField(ts->split_id_placement, ts->split_id_name, info->path, headers, id, sizeof(id)) ||
-            id[0] == '\0')
+        *id = splitFindField(ts->split_id_placement, ts->split_id_name, info->path, headers);
+        if (! id->length)
         {
             LOGW("HttpServer: split HTTP/1.1 request has no pairing identifier");
             return false;
         }
-        *hash_out = calcHashBytes(id, strlen(id));
     }
 
     // Without a separate direction field, the method and path must identify exactly one half.
-    char       direction[128];
-    const bool has_direction = splitFindField(
-        ts->split_direction_placement, ts->split_direction_name, info->path, headers, direction, sizeof(direction));
+    const http1_span_t direction =
+        splitFindField(ts->split_direction_placement, ts->split_direction_name, info->path, headers);
     const bool upload = stringAsciiCaseEquals(info->method, ts->split_upload_method) &&
-                        (! has_direction || stringAsciiCaseEquals(direction, ts->split_upload_value)) &&
-                        splitMatchPath(ts, ts->split_upload_path, info->path, ts->split_upload_value, hash_out);
+                        splitDirectionMatches(direction, ts->split_upload_value) &&
+                        splitMatchPath(ts, ts->split_upload_path, info->path, ts->split_upload_value, id);
     const bool download = stringAsciiCaseEquals(info->method, ts->split_download_method) &&
-                          (! has_direction || stringAsciiCaseEquals(direction, ts->split_download_value)) &&
-                          splitMatchPath(ts, ts->split_download_path, info->path, ts->split_download_value, hash_out);
+                          splitDirectionMatches(direction, ts->split_download_value) &&
+                          splitMatchPath(ts, ts->split_download_path, info->path, ts->split_download_value, id);
     if (upload == download)
     {
         LOGW("HttpServer: split HTTP/1.1 request did not match exactly one half method_bytes=%zu path_bytes=%zu",
@@ -289,7 +255,6 @@ static void splitUnlockMaps(httpserver_tstate_t *ts)
     mutexUnlock(&ts->split_upload_map_mutex);
 }
 
-static void splitRemoveFromMaps(tunnel_t *t, httpserver_lstate_t *ls);
 typedef enum split_header_result_e
 {
     kSplitHeaderContinue,
@@ -303,7 +268,6 @@ static split_header_result_t splitPipeCurrentLineToWorker(tunnel_t *t, line_t *l
     /* Pairing has inspected the header without consuming it. The
      * companion receives that same prefix before later wire input. */
     stream_input_t *wire = inputStream(tunnelInput(t, l, true));
-    splitRemoveFromMaps(t, ls);
     if (! pipeTo(t, l, target_wid))
         return kSplitHeaderRejected;
 
@@ -316,34 +280,32 @@ static split_header_result_t splitPipeCurrentLineToWorker(tunnel_t *t, line_t *l
     return kSplitHeaderTransferred;
 }
 
+/* Only the waiting half's worker can erase its entry. Drop the borrowed
+ * span before the map releases its bytes, including on a local match. */
+static void splitEraseWaiting(hmap_httpserver_split_t *map, hmap_httpserver_split_t_iter it)
+{
+    it.ref->second->split_waiting_id = (http1_span_t) {0};
+    hmap_httpserver_split_t_erase_at(map, it);
+}
+
 static void splitRemoveFromMaps(tunnel_t *t, httpserver_lstate_t *ls)
 {
-    httpserver_tstate_t *ts = tunnelGetState(t);
-    if (! ts->split_maps_initialized)
-    {
+    if (! ls->split_waiting_id.data)
         return;
-    }
 
-    if (ls->split_role == kHttpServerSplitRoleUpload)
+    httpserver_tstate_t     *ts     = tunnelGetState(t);
+    const bool               upload = ls->split_role == kHttpServerSplitRoleUpload;
+    hmap_httpserver_split_t *map    = upload ? &ts->split_upload_map : &ts->split_download_map;
+    wmutex_t                *lock   = upload ? &ts->split_upload_map_mutex : &ts->split_download_map_mutex;
+    mutexLock(lock);
+    hmap_httpserver_split_t_iter it = hmap_httpserver_split_t_find(map, ls->split_waiting_id);
+    if (UNLIKELY(! it.ref || it.ref->second != ls))
     {
-        mutexLock(&ts->split_upload_map_mutex);
-        hmap_httpserver_split_t_iter it = hmap_httpserver_split_t_find(&ts->split_upload_map, ls->split_hash);
-        if (it.ref != hmap_httpserver_split_t_end(&ts->split_upload_map).ref && it.ref->second == ls)
-        {
-            hmap_httpserver_split_t_erase_at(&ts->split_upload_map, it);
-        }
-        mutexUnlock(&ts->split_upload_map_mutex);
+        LOGF("HttpServer: waiting split half lost its map entry");
+        abortProgramNow(1);
     }
-    else if (ls->split_role == kHttpServerSplitRoleDownload)
-    {
-        mutexLock(&ts->split_download_map_mutex);
-        hmap_httpserver_split_t_iter it = hmap_httpserver_split_t_find(&ts->split_download_map, ls->split_hash);
-        if (it.ref != hmap_httpserver_split_t_end(&ts->split_download_map).ref && it.ref->second == ls)
-        {
-            hmap_httpserver_split_t_erase_at(&ts->split_download_map, it);
-        }
-        mutexUnlock(&ts->split_download_map_mutex);
-    }
+    splitEraseWaiting(map, it);
+    mutexUnlock(lock);
 }
 
 static void splitClearPeerReference(tunnel_t *t, line_t *peer_line, line_t *dead_line)
@@ -605,14 +567,13 @@ bool httpserverSplitStartService(httpserver_lstate_t *upload)
 }
 
 static void splitApplyParsedHeader(line_t *l, httpserver_lstate_t *ls, size_t header_end,
-                                   const httpserver_split_request_t *info, httpserver_split_role_t role, hash_t hash)
+                                   const httpserver_split_request_t *info, httpserver_split_role_t role)
 {
     streamConsume(inputStream(tunnelInput(ls->tunnel, l, true)), header_end);
 
     ls->runtime_proto     = kHttpServerRuntimeHttp1;
     ls->h1_headers_parsed = true;
     ls->split_role        = role;
-    ls->split_hash        = hash;
 
     if (role == kHttpServerSplitRoleUpload)
     {
@@ -631,88 +592,51 @@ static void splitApplyParsedHeader(line_t *l, httpserver_lstate_t *ls, size_t he
     ls->h1_request_finished = true;
 }
 
-static split_header_result_t splitInsertOrPairUpload(tunnel_t *t, line_t *l, size_t header_end,
-                                                     const httpserver_split_request_t *info, hash_t hash)
+static split_header_result_t splitInsertOrPair(tunnel_t *t, line_t *l, size_t header_end,
+                                               const httpserver_split_request_t *info, httpserver_split_role_t role,
+                                               http1_span_t id)
 {
-    httpserver_tstate_t *ts            = tunnelGetState(t);
-    httpserver_lstate_t *ls            = lineGetState(l, t);
-    line_t              *download_line = NULL;
+    httpserver_tstate_t     *ts       = tunnelGetState(t);
+    httpserver_lstate_t     *ls       = lineGetState(l, t);
+    const bool               upload   = role == kHttpServerSplitRoleUpload;
+    hmap_httpserver_split_t *opposite = upload ? &ts->split_download_map : &ts->split_upload_map;
+    hmap_httpserver_split_t *own      = upload ? &ts->split_upload_map : &ts->split_download_map;
 
     splitLockMaps(ts);
-    hmap_httpserver_split_t_iter it = hmap_httpserver_split_t_find(&ts->split_download_map, hash);
-    if (it.ref != hmap_httpserver_split_t_end(&ts->split_download_map).ref)
+    hmap_httpserver_split_t_iter it = hmap_httpserver_split_t_find(opposite, id);
+    if (it.ref)
     {
-        httpserver_lstate_t *dls = it.ref->second;
-        download_line            = dls->split_download_line;
-        assert(dls->split_role == kHttpServerSplitRoleDownload && download_line != NULL);
-        wid_t download_wid = lineGetWID(download_line);
-        if (download_wid != lineGetWID(l))
+        line_t     *peer     = it.ref->second->line;
+        const wid_t peer_wid = lineGetWID(peer);
+        if (peer_wid != lineGetWID(l))
         {
             splitUnlockMaps(ts);
-            return splitPipeCurrentLineToWorker(t, l, ls, download_wid);
+            return splitPipeCurrentLineToWorker(t, l, ls, peer_wid);
         }
-        hmap_httpserver_split_t_erase_at(&ts->split_download_map, it);
-        splitApplyParsedHeader(l, ls, header_end, info, kHttpServerSplitRoleUpload, hash);
+        splitEraseWaiting(opposite, it);
+        splitApplyParsedHeader(l, ls, header_end, info, role);
         splitUnlockMaps(ts);
-        bool ok = tunnelDispatchAdmitCallback(download_line, t) && splitPair(t, l, download_line);
+        const bool ok = tunnelDispatchAdmitCallback(peer, t) && splitPair(t, upload ? l : peer, upload ? peer : l);
         /* Once paired, leave both links intact for Abort. A malformed
          * first body can cancel the service before its queued Init. */
-        if (! ok && ! ls->split_main_line && lineCanStartWork(download_line, t))
-            tunnelFailLine(t, download_line);
+        if (! ok && ! ls->split_main_line && lineCanStartWork(peer, t))
+            tunnelFailLine(t, peer);
         return ok ? kSplitHeaderContinue : kSplitHeaderRejected;
     }
 
-    splitApplyParsedHeader(l, ls, header_end, info, kHttpServerSplitRoleUpload, hash);
-    bool inserted = hmap_httpserver_split_t_insert(&ts->split_upload_map, hash, ls).inserted;
+    splitApplyParsedHeader(l, ls, header_end, info, role);
+    hmap_httpserver_split_t_result result = hmap_httpserver_split_t_emplace(own, id, ls);
+    if (result.inserted)
+        ls->split_waiting_id = result.ref->first;
     splitUnlockMaps(ts);
-    if (! inserted)
+    if (! result.inserted)
     {
-        LOGW("HttpServer: duplicate split upload request closed");
-        return kSplitHeaderRejected;
-    }
-    return kSplitHeaderContinue;
-}
-
-static split_header_result_t splitInsertOrPairDownload(tunnel_t *t, line_t *l, size_t header_end,
-                                                       const httpserver_split_request_t *info, hash_t hash)
-{
-    httpserver_tstate_t *ts          = tunnelGetState(t);
-    httpserver_lstate_t *ls          = lineGetState(l, t);
-    line_t              *upload_line = NULL;
-
-    splitLockMaps(ts);
-    hmap_httpserver_split_t_iter it = hmap_httpserver_split_t_find(&ts->split_upload_map, hash);
-    if (it.ref != hmap_httpserver_split_t_end(&ts->split_upload_map).ref)
-    {
-        httpserver_lstate_t *uls = it.ref->second;
-        upload_line              = uls->split_upload_line;
-        assert(uls->split_role == kHttpServerSplitRoleUpload && upload_line != NULL);
-        wid_t upload_wid = lineGetWID(upload_line);
-        if (upload_wid != lineGetWID(l))
-        {
-            splitUnlockMaps(ts);
-            return splitPipeCurrentLineToWorker(t, l, ls, upload_wid);
-        }
-        hmap_httpserver_split_t_erase_at(&ts->split_upload_map, it);
-        splitApplyParsedHeader(l, ls, header_end, info, kHttpServerSplitRoleDownload, hash);
-        splitUnlockMaps(ts);
-        bool ok = tunnelDispatchAdmitCallback(upload_line, t) && splitPair(t, upload_line, l);
-        if (! ok && ! ls->split_main_line && lineCanStartWork(upload_line, t))
-            tunnelFailLine(t, upload_line);
-        return ok ? kSplitHeaderContinue : kSplitHeaderRejected;
-    }
-
-    splitApplyParsedHeader(l, ls, header_end, info, kHttpServerSplitRoleDownload, hash);
-    bool inserted = hmap_httpserver_split_t_insert(&ts->split_download_map, hash, ls).inserted;
-    splitUnlockMaps(ts);
-    if (! inserted)
-    {
-        LOGW("HttpServer: duplicate split download request closed");
+        LOGW("HttpServer: duplicate split %s request closed", upload ? "upload" : "download");
         return kSplitHeaderRejected;
     }
     /* Pairing can happen inside the download header callback. Serialize
      * early service output behind the complete opening header. */
-    return httpserverTransportFlushPendingDown(t, l, ls) ? kSplitHeaderContinue : kSplitHeaderRejected;
+    return upload || httpserverTransportFlushPendingDown(t, l, ls) ? kSplitHeaderContinue : kSplitHeaderRejected;
 }
 
 static split_header_result_t splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
@@ -743,8 +667,8 @@ static split_header_result_t splitHandleHeaders(tunnel_t *t, line_t *l, httpserv
 
     httpFindHeaderValue(fields, "Host", info.host, sizeof(info.host));
     httpserver_split_role_t role;
-    hash_t                  hash;
-    if (! splitMatchRequest(tunnelGetState(t), &info, fields, &role, &hash))
+    http1_span_t            id = {0};
+    if (! splitMatchRequest(tunnelGetState(t), &info, fields, &role, &id))
     {
         memoryFree(header_text);
         return kSplitHeaderRejected;
@@ -757,13 +681,9 @@ static split_header_result_t splitHandleHeaders(tunnel_t *t, line_t *l, httpserv
         return kSplitHeaderRejected;
     }
 
+    const split_header_result_t result = splitInsertOrPair(t, l, header_end, &info, role, id);
     memoryFree(header_text);
-
-    if (role == kHttpServerSplitRoleUpload)
-    {
-        return splitInsertOrPairUpload(t, l, header_end, &info, hash);
-    }
-    return splitInsertOrPairDownload(t, l, header_end, &info, hash);
+    return result;
 }
 
 void httpserverSplitUpstreamInit(tunnel_t *t, line_t *l)

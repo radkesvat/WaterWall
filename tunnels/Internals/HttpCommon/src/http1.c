@@ -141,82 +141,46 @@ bool httpShouldSkipUpgradeExtraHeader(const char *name)
            stringAsciiCaseEquals(name, "http2-settings");
 }
 
-bool httpFindHeaderValue(const char *headers, const char *name, char *out, size_t out_cap)
+http1_span_t httpFindHeaderSpan(const char *headers, const char *name)
 {
-    if (headers == NULL || name == NULL || out == NULL || out_cap == 0)
-    {
-        return false;
-    }
-
-    out[0] = '\0';
-
     const char *line = strstr(headers, "\r\n");
     if (line == NULL)
-    {
-        return false;
-    }
+        return (http1_span_t) {0};
     line += 2;
 
+    const size_t name_len = strlen(name);
     while (*line != '\0')
     {
         const char *next = strstr(line, "\r\n");
-        if (next == NULL)
-        {
+        if (next == NULL || next == line)
             break;
-        }
 
-        if (next == line)
+        const char *colon = memchr(line, ':', (size_t) (next - line));
+        if (colon != NULL && (size_t) (colon - line) == name_len && stringStartsWithIgnoreCase(line, name))
         {
-            break;
+            const char *begin = colon + 1;
+            while (begin < next && (*begin == ' ' || *begin == '\t'))
+                ++begin;
+            while (next > begin && (next[-1] == ' ' || next[-1] == '\t'))
+                --next;
+            return (http1_span_t) {.data = begin, .length = (size_t) (next - begin)};
         }
-
-        const char *colon = strchr(line, ':');
-        if (colon != NULL && colon < next)
-        {
-            size_t key_len = (size_t) (colon - line);
-            if (strlen(name) == key_len)
-            {
-                bool match = true;
-                for (size_t i = 0; i < key_len; ++i)
-                {
-                    if (! asciiCaseEqual((uint8_t) line[i], (uint8_t) name[i]))
-                    {
-                        match = false;
-                        break;
-                    }
-                }
-
-                if (match)
-                {
-                    const char *value_begin = colon + 1;
-                    while (value_begin < next && (*value_begin == ' ' || *value_begin == '\t'))
-                    {
-                        ++value_begin;
-                    }
-
-                    const char *value_end = next;
-                    while (value_end > value_begin && (value_end[-1] == ' ' || value_end[-1] == '\t'))
-                    {
-                        --value_end;
-                    }
-
-                    size_t value_len = (size_t) (value_end - value_begin);
-                    if (value_len >= out_cap)
-                    {
-                        value_len = out_cap - 1U;
-                    }
-
-                    memoryCopy(out, value_begin, value_len);
-                    out[value_len] = '\0';
-                    return true;
-                }
-            }
-        }
-
         line = next + 2;
     }
+    return (http1_span_t) {0};
+}
 
-    return false;
+bool httpFindHeaderValue(const char *headers, const char *name, char *out, size_t out_cap)
+{
+    if (headers == NULL || name == NULL || out == NULL || out_cap == 0)
+        return false;
+
+    const http1_span_t value  = httpFindHeaderSpan(headers, name);
+    const size_t       length = min(value.length, out_cap - 1U);
+    if (length)
+        memoryCopy(out, value.data, length);
+    out[length] = '\0';
+    return value.data != NULL;
 }
 
 bool httpValidateRequiredHeaders(const char *headers, const cJSON *required)

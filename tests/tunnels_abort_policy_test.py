@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 176
+EXPECTED_TOTAL_ABORTS = 177
 
 
 # ---------------------------------------------------------------------------
@@ -60,6 +60,8 @@ _DIAGNOSTIC_RE = re.compile(
 # signal handler, allocator failure, corrupt logger or abortProgramNow itself.
 
 MANIFEST = [
+    ("tunnels/HttpServer/common/split.c", "splitRemoveFromMaps", 1, "LOGF",
+     "a waiting split half must still own its exact map entry at removal"),
     ("tunnels/Internals/WireGuardCommon/src/input.c", "wireguardCommonDecrypt", 1, "LOGF",
      "runtime decryption buffer geometry invariant"),
     ("tunnels/WireGuardClient/downstream/fin.c", "wireguardclientTunnelDownstreamFinish", 2, "LOGF",

@@ -5,7 +5,7 @@
  * caseTransportRoleAbsorbsAllCallbacks, caseInitializedRoleForwardsSameLine,
  * caseFinishedNextSuppressesBackpressure, caseWaitingBoundary, casePendingDownloadPressure, casePairedLargeChunk,
  * casePairedChunkBatch, caseMigrationReplay, caseSplitPathTemplates, caseSplitLongTarget, caseSplitHeaderBytes,
- * caseSplitIngressContext
+ * caseSplitIngressContext, caseSplitIdentifier
  * Limits: Migration substitutes pipeTo and pipeReplayUpstreamPayload; real cross-worker delivery remains
  * integration coverage. Component fixtures do not establish host-network or application-throughput behavior.
  * CTest: waterwall.httpserver_split_callback_boundary_unit
@@ -815,6 +815,83 @@ static void caseSplitLongTarget(void)
     fixtureTeardownSplitPairing(&fixture);
 }
 
+static line_t *submitSplitId(httpserver_split_callback_fixture_t *fixture, bool upload, const char *id)
+{
+    const httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+    char                       request[kTestLargeBufferSize];
+    const char                *path = upload ? "POST /upload" : "GET /download";
+    const char                *body = upload ? "Content-Length: 9\r\n" : "";
+    int                        length;
+    switch (ts->split_id_placement)
+    {
+    case kHttpSplitPlacementQuery:
+        length = snprintf(request, sizeof(request), "%s?id=%s&more=1 HTTP/1.1\r\n%s\r\n", path, id, body);
+        break;
+    case kHttpSplitPlacementHeader:
+        length = snprintf(request, sizeof(request), "%s HTTP/1.1\r\nID: \t%s \t\r\n%s\r\n", path, id, body);
+        break;
+    case kHttpSplitPlacementCookie:
+        length = snprintf(request, sizeof(request), "%s HTTP/1.1\r\nCookie: a=1; id=%s; b=2\r\n%s\r\n", path, id, body);
+        break;
+    case kHttpSplitPlacementPath:
+        length = snprintf(request, sizeof(request), "%s/%s.bin HTTP/1.1\r\n%s\r\n", path, id, body);
+        break;
+    default:
+        twfRequire(false, "unknown split placement");
+        return NULL;
+    }
+    twfRequire(length > 0 && (size_t) length < sizeof(request), "split ID request overflow");
+    line_t *line = fixtureCreateInitializedLine(fixture);
+    submitSplitBytes(fixture->http, line, request, (size_t) length);
+    return line;
+}
+
+static void caseSplitIdentifier(http_split_placement_t placement, bool upload_first)
+{
+    twfSetCase("HttpServer pairs only complete split identifiers in either arrival order");
+    httpserver_split_callback_fixture_t fixture;
+    fixtureSetupSplitPairing(&fixture);
+    httpserver_tstate_t *ts = tunnelGetState(fixture.http);
+    ts->split_id_placement  = placement;
+    if (placement == kHttpSplitPlacementPath)
+    {
+        ts->split_upload_path   = (char *) "/upload/{id}.bin";
+        ts->split_download_path = (char *) "/download/{id}.bin";
+    }
+
+    // Both IDs extend past the old field and cookie buffers. The difference
+    // is a single byte in one order and the length in the other.
+    char id[1202];
+    memorySet(id, 'a', sizeof(id) - 1);
+    id[sizeof(id) - 1] = '\0';
+    line_t *first      = submitSplitId(&fixture, upload_first, id);
+    id[sizeof(id) - 2] = upload_first ? 'A' : '\0';
+    line_t *other      = submitSplitId(&fixture, ! upload_first, id);
+    requireNoNextCallbacks(&fixture.next_capture, "different split IDs were paired by their common prefix");
+    twfRequire(hmap_httpserver_split_t_size(&ts->split_upload_map) == 1 &&
+                   hmap_httpserver_split_t_size(&ts->split_download_map) == 1,
+               "different split IDs did not retain both waiting halves");
+    const httpserver_lstate_t *first_ls = lineGetState(first, fixture.http);
+    const httpserver_lstate_t *other_ls = lineGetState(other, fixture.http);
+    twfRequire(! httpserverSplitIdEqual(&first_ls->split_waiting_id, &other_ls->split_waiting_id),
+               "split key equality ignored the full length or the last byte");
+    id[sizeof(id) - 2] = 'a';
+    line_t *match      = submitSplitId(&fixture, ! upload_first, id);
+    twfRequireEqualText(fixture.next_capture.events, "I", "an exact split ID did not start one service");
+    const httpserver_lstate_t *main = lineGetState(fixture.next_capture.lines[0], fixture.http);
+    twfRequire(main->split_upload_line == (upload_first ? first : match) &&
+                   main->split_download_line == (upload_first ? match : first),
+               "split service used the wrong half");
+    finishServiceFromNext(fixture.next, fixture.next_capture.lines[0]);
+    dispatchSplitClose(&fixture);
+    twfRequire(lineCanStartWork(other, fixture.http), "matched pair cleanup displaced another waiting half");
+    finishOwnedTransport(fixture.prev, other);
+    releaseClosedTransport(other);
+    releaseClosedTransport(first);
+    releaseClosedTransport(match);
+    fixtureTeardownSplitPairing(&fixture);
+}
+
 static void caseSplitPathTemplates(bool download_first)
 {
     twfSetCase("HttpServer pairs substituted split paths and consumes the complete literal suffix");
@@ -853,10 +930,13 @@ static void caseSplitPathTemplates(bool download_first)
     const char *down = "POST /ww/pair/download/456/key.bin?cb=d HTTP/1.1\r\nHost: example.test\r\n\r\n";
     submitSplitRequest(fixture.http, download_first ? download : upload, download_first ? down : up);
     requireNoNextCallbacks(&fixture.next_capture, "split published a single half");
+    const httpserver_lstate_t *waiting = lineGetState(download_first ? download : upload, fixture.http);
+    twfRequire(waiting->split_waiting_id.length == 4 && memcmp(waiting->split_waiting_id.data, "pair", 4) == 0,
+               "split ID included a delimiter, suffix or query");
     submitSplitRequest(fixture.http, download_first ? upload : download, download_first ? up : down);
     twfRequireEqualText(fixture.next_capture.events, "IB", "split templates lost the paired body");
     httpserver_lstate_t *ls = lineGetState(upload, fixture.http);
-    twfRequire(ls->split_hash == calcHashBytes("pair", 4), "split ID included a delimiter, suffix or query");
+    twfRequire(! waiting->split_waiting_id.data, "paired half retained a borrowed split ID");
 
     finishServiceFromNext(fixture.next, ls->split_main_line);
     dispatchSplitClose(&fixture);
@@ -1704,10 +1784,13 @@ static void caseMigrationReplay(bool large, bool paused, migration_result_t resu
     /* Only worker identity is read under the matching-map lock. This
      * intercepted transfer never dispatches on the remote placeholder. */
     line_t              remote    = {.wid = 1};
-    httpserver_lstate_t remote_ls = {.split_role = kHttpServerSplitRoleDownload, .split_download_line = &remote};
-    const hash_t        hash      = calcHashBytes("remote", 6);
-    twfRequire(hmap_httpserver_split_t_insert(&ts->split_download_map, hash, &remote_ls).inserted,
-               "failed to publish remote split peer");
+    httpserver_lstate_t remote_ls = {
+        .line = &remote, .split_role = kHttpServerSplitRoleDownload, .split_download_line = &remote};
+    const http1_span_t                   id = {"remote", 6};
+    const hmap_httpserver_split_t_result result_entry =
+        hmap_httpserver_split_t_emplace(&ts->split_download_map, id, &remote_ls);
+    twfRequire(result_entry.inserted, "failed to publish remote split peer");
+    remote_ls.split_waiting_id = result_entry.ref->first;
 
     static const char request[] =
         "POST /upload?id=remote HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1073741824\r\n\r\n";
@@ -1747,7 +1830,8 @@ static void caseMigrationReplay(bool large, bool paused, migration_result_t resu
     twfReleaseObservedLine(upload);
     migration_capture = NULL;
     memoryFree(expected);
-    hmap_httpserver_split_t_erase(&ts->split_download_map, hash);
+    remote_ls.split_waiting_id = (http1_span_t) {0};
+    twfRequire(hmap_httpserver_split_t_erase(&ts->split_download_map, id) == 1, "migration consumed the remote ID");
     twfRequire(hmap_httpserver_split_t_size(&ts->split_upload_map) == 0 &&
                    hmap_httpserver_split_t_size(&ts->split_download_map) == 0,
                "retained a matched or departed split half");
@@ -1810,6 +1894,11 @@ int main(void)
     caseSplitUploadEof(false, true);
     caseSplitPathTemplates(false);
     caseSplitPathTemplates(true);
+    for (http_split_placement_t placement = kHttpSplitPlacementQuery; placement <= kHttpSplitPlacementPath; ++placement)
+    {
+        caseSplitIdentifier(placement, false);
+        caseSplitIdentifier(placement, true);
+    }
     for (unsigned role = 0; role < 2; ++role)
     {
         caseUnmatchedDeparture(role, false);

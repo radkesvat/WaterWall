@@ -16,10 +16,48 @@
 #include "nghttp2/nghttp2.h"
 #include "tunnel_progress.h"
 
-#define i_type hmap_httpserver_split_t      // NOLINT
-#define i_key  hash_t                       // NOLINT
-#define i_val  struct httpserver_lstate_s * // NOLINT
+/* Look up a borrowed span. Only insertion of a new waiting half copies
+ * the ID. Map growth moves the descriptor and keeps its bytes stable. */
+static inline http1_span_t httpserverCopySplitId(http1_span_t id)
+{
+    assert(id.length && id.length <= kHttp1MaxHeaderBytes);
+    char *copy = memoryAllocate(id.length);
+    memoryCopy(copy, id.data, id.length);
+    return (http1_span_t) {.data = copy, .length = id.length};
+}
+
+static inline void httpserverDropSplitId(http1_span_t *id)
+{
+    memoryFree((void *) id->data);
+}
+
+static inline size_t httpserverSplitIdHash(const http1_span_t *id)
+{
+    return (size_t) calcHashBytes(id->data, id->length);
+}
+
+static inline bool httpserverSplitIdEqual(const http1_span_t *a, const http1_span_t *b)
+{
+    return a->length == b->length && memoryCompare(a->data, b->data, a->length) == 0;
+}
+
+#define i_type     hmap_httpserver_split_t      // NOLINT
+#define i_key      http1_span_t                 // NOLINT
+#define i_val      struct httpserver_lstate_s * // NOLINT
+#define i_hash     httpserverSplitIdHash        // NOLINT
+#define i_eq       httpserverSplitIdEqual       // NOLINT
+#define i_keyfrom  httpserverCopySplitId        // NOLINT
+#define i_keydrop  httpserverDropSplitId        // NOLINT
+#define i_no_clone                              // NOLINT
 #include "stc/hmap.h"
+#undef i_no_clone
+#undef i_keydrop
+#undef i_keyfrom
+#undef i_eq
+#undef i_hash
+#undef i_val
+#undef i_key
+#undef i_type
 
 typedef enum httpserver_runtime_proto_e
 {
@@ -98,7 +136,7 @@ typedef struct httpserver_lstate_s
     line_t                  *split_main_line;
     line_t                  *split_upload_line;
     line_t                  *split_download_line;
-    hash_t                   split_hash;
+    http1_span_t             split_waiting_id; // Borrows the map key until removal.
     struct list_head         split_entry;
     struct list_head         transport_entry;
     httpserver_split_close_t split_close;
