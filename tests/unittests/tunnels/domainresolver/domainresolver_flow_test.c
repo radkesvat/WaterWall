@@ -1,6 +1,6 @@
 /*
  * Covers: domainresolver flow.
- * Cases: runGreeting, runBudget, runPressure, run, runPacketReplayStop
+ * Cases: runGreeting, runBudget, runPressure, run, runPacketReplayStop, runOpeningFailures
  * CTest: waterwall.domainresolver_flow_unit
  */
 #include "DomainResolver/structure.h"
@@ -1066,6 +1066,95 @@ teardown:
     twfWorkerEnvTeardown(&env);
 }
 
+static line_failure_t opening_failure;
+static unsigned       answer_finishes;
+
+static void answerInit(tunnel_t *self, line_t *line)
+{
+    tunnelSetOpenFailureRole(self, line, kOpenFailureAnswer);
+    tunnelNextUpstreamInit(self, line);
+}
+
+static void answerFinish(tunnel_t *self, line_t *line)
+{
+    opening_failure = tunnelOpenFailure(self, line);
+    ++answer_finishes;
+}
+
+static void rejectSetup(tunnel_t *self, line_t *line)
+{
+    ++init_count;
+    twfRequire(tunnelTryRejectOpen(self, line, kLineFailureSetup, 0), "resolver blocked inline setup rejection");
+}
+
+static void runOpeningFailures(void)
+{
+    twfSetCase("TCP application DNS failures and rejection during the next Init");
+    twf_worker_env_t env;
+    twfWorkerEnvSetup(&env, 4096, 32);
+    node_t node     = {.type = (char *) "DomainResolver"};
+    resolver        = domainresolverTunnelCreate(&node);
+    tunnel_t *owner = tunnelCreate(NULL, 0, 0), *answer = tunnelCreate(NULL, 0, 0), *next = tunnelCreate(NULL, 0, 0);
+    twfRequire(owner && answer && resolver && next, "failed to create opening failure fixture");
+    tunnelBind(owner, answer);
+    tunnelBind(answer, resolver);
+    tunnelBind(resolver, next);
+    owner->fnFinishD            = ownerFinish;
+    answer->fnInitU             = answerInit;
+    answer->fnFinishD           = answerFinish;
+    next->fnInitU               = rejectSetup;
+    domainresolver_tstate_t *ts = tunnelGetState(resolver);
+    ts->strategy                = kDsOnlyIpV4;
+    tunnel_t       *path[]      = {owner, answer, resolver, next};
+    tunnel_chain_t *chain       = twfChainCreate(path, ARRAY_SIZE(path), false);
+    const struct
+    {
+        int            status;
+        line_failure_t expected;
+    } cases[] = {{ARES_ENOTFOUND, kLineFailureDns},
+                 {ARES_ENODATA, kLineFailureDns},
+                 {ARES_ESERVFAIL, kLineFailureDns},
+                 {ARES_EREFUSED, kLineFailureDns},
+                 {ARES_ENOTIMP, kLineFailureDns},
+                 {ARES_ETIMEOUT, kLineFailureDns},
+                 {ARES_EFORMERR, kLineFailureNone},
+                 {ARES_ENOTINITIALIZED, kLineFailureNone},
+                 {ARES_SUCCESS, kLineFailureSetup}};
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        line_t            *line = twfObservedLine(owner);
+        address_context_t *dest = lineGetDestinationAddressContext(line);
+        addresscontextDomainSet(dest, "resolver.invalid", 16);
+        addresscontextSetPort(dest, 80);
+        addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
+        init_count = answer_finishes = 0;
+        dns_callback                 = NULL;
+        tunnelNextUpstreamInit(owner, line);
+        twfRequire(dns_callback && dns_line == line && ! init_count, "application did not wait for DNS");
+        submit(line, 'x');
+        twfRequire(tunnelReceiverPayloadPending(resolver, line, true), "DNS hold failed to park the upload");
+        if (cases[i].status == ARES_SUCCESS)
+            answerLookup();
+        else
+        {
+            lineDeliverDnsResult(dns_line, dns_tunnel, dns_callback, dns_userdata, cases[i].status, NULL, 0);
+            lineUnref(dns_line);
+        }
+        settleDispatch(env.loop);
+        twfRequire(init_count == (unsigned) (cases[i].status == ARES_SUCCESS) && answer_finishes == 1 &&
+                       opening_failure == cases[i].expected && ! line->aborting,
+                   "wrong opening cause or unexpected connector Init after DNS");
+        twfReleaseObservedLine(line);
+    }
+    twfRequireNoLeakedBuffers();
+    twfChainDestroy(chain);
+    tunnelDestroy(next);
+    tunnelDestroy(answer);
+    tunnelDestroy(owner);
+    domainresolverTunnelDestroy(resolver, wwLifecycleStartupRollback());
+    twfWorkerEnvTeardown(&env);
+}
+
 static void runLimitLogging(void)
 {
     twfSetCase("application DNS limits report distinct causes and aggregate across closed lines");
@@ -1173,6 +1262,7 @@ int main(void)
     run(false, false, kResolverPausedFinish, &paused);
     runPacketReplayStop(false);
     runPacketReplayStop(true);
+    runOpeningFailures();
     runLimitLogging();
     return 0;
 }

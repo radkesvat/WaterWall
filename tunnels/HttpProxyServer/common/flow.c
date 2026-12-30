@@ -87,8 +87,9 @@ void hpsFail(hps_session_t *s, unsigned status)
         s->phase = kHpsClosed;
         return;
     }
-    s->phase      = kHpsError;
-    s->connect_at = 0;
+    s->phase           = kHpsError;
+    s->response_header = false;
+    s->connect_at      = 0;
     hpsStopUpload(s);
     cancelDirection(s, kHpsDownstream);
     tunnelDiscardInput(s->t, s->line, false);
@@ -194,7 +195,11 @@ static bool flush(hps_session_t *s, hps_direction_t d)
     sbuf_t *b   = dir->output;
     dir->output = NULL;
     if (d == kHpsDownstream && ! s->response_header)
+    {
+        /* Submission commits the final reply even if WW queues it. */
         s->final_committed = true;
+        tunnelSetOpenFailureRole(s->t, s->line, kOpenFailureStop);
+    }
     hpsDeliverPayload(s, d, b);
     return true;
 }
@@ -402,9 +407,15 @@ void hpsFinish(hps_session_t *s, hps_direction_t d)
     }
     else
     {
-        hpsStopUpload(s);
-        if (s->phase == kHpsConnect)
-            hpsFail(s, 502);
+        const line_failure_t failure = tunnelOpenFailure(s->t, s->line);
+        if (failure != kLineFailureNone && tunnelStreamReaderGone(s->t, s->line, false))
+            return;
+        /* Keep a local error already waiting for client credit. hpsFail
+         * also refuses to append a second final response. */
+        if (s->phase == kHpsConnect || (s->phase == kHpsExchange && failure != kLineFailureNone))
+            hpsFail(s, failure == kLineFailureConnectTimeout ? 504 : 502);
+        else
+            hpsStopUpload(s);
     }
     /* Finish already follows older inputs at this slot. Its remaining
      * work belongs to the delivered cursor and any generated header. */

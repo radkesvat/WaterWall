@@ -4,7 +4,11 @@
 
 static void timeout(void *context)
 {
-    hps_session_t               *s     = context;
+    hps_session_t *s = context;
+    // A terminal callback in this same batch can start ordered close
+    // before Finish reaches the proxy. Its deadline now bounds the reply.
+    if (s->phase == kHpsError && s->line->close_deadline_ms)
+        return;
     const hps_direction_state_t *up    = &s->directions[kHpsUpstream];
     const hps_direction_state_t *down  = &s->directions[kHpsDownstream];
     uint64_t now   = hpsNowMs(s);

@@ -14,6 +14,8 @@ void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match
 
     tunnel_t *entry = match.target != NULL ? match.target : t->next;
     ls->committed   = true;
+    if (transport == kAddressContextTransportTcp)
+        tunnelSetOpenFailureRole(t, l, kOpenFailureRelay);
     if (! routerinputReplay(&ls->input, t, l, entry))
         return;
     if (entry == t->next)

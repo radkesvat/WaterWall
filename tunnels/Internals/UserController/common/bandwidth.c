@@ -151,7 +151,7 @@ static void usercontrollerSettleGrant(void *context, bool delivered)
      * bytes. Only this producer's delivered Finish proves the end of input. */
     const bool fail = delivered && meter->stream && meter->stopped && ! meter->finished[delivery->upstream];
     if (fail)
-        tunnelFailLine(meter->owner, meter->line);
+        tunnelFailLineWithCause(meter->owner, meter->line, kLineFailurePolicy, 0);
     else if (! meter->stream && meter->stopped && lineCanStartWork(meter->line, meter->owner))
         usercontrollerCloseLine(meter->owner, meter->line, kUserControllerCloseInternal);
     usercontrollerReleaseMeter(meter);

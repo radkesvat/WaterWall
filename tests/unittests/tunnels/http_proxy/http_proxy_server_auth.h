@@ -293,6 +293,16 @@ static void fallbackSelection(tunnel_chain_t *chain)
     for (size_t i = 0; i < ARRAY_SIZE(denials); ++i)
         expectFallback(chain, denials[i]);
 
+    resetClient(chain);
+    delay_establishment = true;
+    sendBytes(false, kMissingAuth);
+    require(backend == fallback && ! tunnelTryRejectOpen(backend, client, kLineFailureConnect, 0),
+            "authentication fallback opted in to ordinary HTTP opening errors");
+    tunnelFailLine(backend, client);
+    require(! lineIsAlive(client) && client->aborting && ! client_writes && ! client_finishes,
+            "a failed fallback dial injected an HTTP reply");
+    finishCase();
+
     const char *malformed[] = {
         "GET http://a/ HTTP/1.1\r\nHost: a\r\nProxy-Authorization: x\r\nProxy-Authorization: y\r\n\r\n",
         "GET http://a/ HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",

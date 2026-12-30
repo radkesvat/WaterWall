@@ -258,6 +258,15 @@ whether they arrive in the same read or later. Even a second request to
 the same host needs a new connection. The proxy never retries a request
 or switches to a second route.
 
+For ordinary HTTP, `TcpConnector` can report a failed opening directly
+or through a TCP route with `Router`, the proxy's account controller
+or `SpeedLimit` in `pause` mode. The proxy sends `502 Bad Gateway` for
+a DNS failure, setup refusal or failed connection. A connect timeout
+produces `504 Gateway Timeout`. The proxy keeps any error already chosen
+for the request. The client must still be able to receive the reply before
+the close deadline. A reset after connection can leave the client with
+no response or a partial response.
+
 Fixed-length and chunked bodies stream incrementally. The proxy supports
 close-delimited responses, HEAD and other bodyless responses, informational
 responses, `Expect: 100-continue` and early final responses. An early final

@@ -79,6 +79,8 @@ void usercontrollerOpenLine(tunnel_t *tunnel, line_t *line, bool from_next)
         return;
     }
 
+    if (! packet && mode == kUserControllerPayloadStream)
+        tunnelSetOpenFailureRole(tunnel, line, kOpenFailureRelay);
     if (from_next)
         tunnelPrevDownstreamInit(tunnel, line);
     else

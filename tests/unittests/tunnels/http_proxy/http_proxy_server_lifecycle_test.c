@@ -36,6 +36,7 @@ static size_t      received_len, sent_len, received_at_finish, sent_at_finish;
 static char        received[4 * 1024 * 1024 + 65536], sent[4 * 1024 * 1024];
 static bool        delay_establishment, refuse, finish_request, pause_request, pause_response;
 static bool        in_backend_init, establish_on_request, pause_on_init, answer_on_request;
+static bool        reject_open_in_init;
 static unsigned    init_burst;
 static const char *init_banner;
 static unsigned    representation;
@@ -283,6 +284,13 @@ static void backendInit(tunnel_t *t, line_t *l)
     ++opens;
     fallback_opens += t == fallback;
     in_backend_init = true;
+    if (reject_open_in_init)
+    {
+        require(tunnelTryRejectOpen(t, l, kLineFailureSetup, 0), "HTTP could not answer a setup refusal in Init");
+        require(! backend_cleanups && ! client_writes, "opening refusal reentered the proxy during Init");
+        in_backend_init = false;
+        return;
+    }
     if (! delay_establishment || close_on == 1)
         tunnelPrevDownstreamEst(t, l);
     for (unsigned i = 0; i < init_burst; ++i)
@@ -329,6 +337,7 @@ static void startClient(tunnel_chain_t *chain, uint8_t protocol)
     last_wrapper[0] = last_wrapper[1] = 0;
     delay_establishment = refuse = finish_request = pause_request = pause_response = false;
     in_backend_init = establish_on_request = pause_on_init = answer_on_request = false;
+    reject_open_in_init                                                        = false;
     close_on                                                                   = 0;
     close_after_pressure                                                       = false;
     init_banner                                                                = NULL;
@@ -479,6 +488,109 @@ static void httpStartupCases(tunnel_chain_t *chain)
     requireExchangeClosed();
     require(! establishments && strstr(received, "\r\n\r\nok"), "a reply from request delivery required Est");
     finishCase();
+}
+
+static void requireOpeningReply(const char *status)
+{
+    require(! lineIsAlive(client) && ! client->aborting && ! aborted_endpoints && ! closes && client_finishes == 1 &&
+                client_writes == 1 && received_at_finish == received_len && strstr(received, status) &&
+                strstr(received, "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            "opening refusal lost, replaced or repeated the selected error");
+    finishCase();
+}
+
+static void openingFailureCases(tunnel_chain_t *chain)
+{
+    resetClient(chain);
+    reject_open_in_init = true;
+    sendBytes(false, get_request);
+    require(! request_writes, "a request entered the refused backend");
+    requireOpeningReply("502 Bad Gateway");
+
+    /* The same callback can still parse the body and submit a local 400
+     * before the dispatcher acts on the refusal from Init. */
+    const char *invalid_chunk = "POST http://a/ HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n";
+    resetClient(chain);
+    reject_open_in_init = true;
+    sendBytes(false, invalid_chunk);
+    require(opens == 1 && ! request_writes, "expected refusal in Init before the invalid chunk was parsed");
+    requireOpeningReply("400 Bad Request");
+
+    /* A completed upload can still be waiting for the dial. A local error
+     * can also be waiting for client credit when the same dial fails. */
+    const struct
+    {
+        unsigned       local_error;
+        line_failure_t failure;
+        const char    *status;
+    } cases[] = {{0, kLineFailureConnect, "502 Bad Gateway"},
+                 {0, kLineFailureConnectTimeout, "504 Gateway Timeout"},
+                 {400, kLineFailureConnectTimeout, "400 Bad Request"},
+                 {504, kLineFailureConnect, "504 Gateway Timeout"}};
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        resetClient(chain);
+        delay_establishment = true;
+        submitClientPressure(true);
+        sendBytes(false, cases[i].local_error == 400 ? invalid_chunk : get_request);
+        require(backend && request_writes == 1 && session()->upload_stopped, "expected a pending dial after upload");
+        if (cases[i].local_error == 504)
+        {
+            const hps_tstate_t *settings = tunnelGetState(proxy);
+            getWorkerLoop(0)->cur_hrtime = (session()->connect_at + settings->connect_timeout) * 1000;
+            fireServerTimer();
+            wloopUpdateTime(getWorkerLoop(0));
+        }
+        require(session()->phase == (cases[i].local_error ? kHpsError : kHpsExchange),
+                "wrong local error state before opening refusal");
+        wloopEnterOperation();
+        require(tunnelTryRejectOpen(backend, client, cases[i].failure, 0), "opening refusal lost its HTTP owner");
+        if (cases[i].local_error == 504)
+        {
+            // An idle check in the same batch precedes delivery of the
+            // rejection. The line deadline already bounds the waiting 504.
+            const hps_tstate_t *settings = tunnelGetState(proxy);
+            getWorkerLoop(0)->cur_hrtime = (session()->progress_at + settings->idle_timeout) * 1000;
+            wtimerTestDispatchRepeating(session()->timer.timer);
+            require(session()->phase == kHpsError, "idle check discarded a pending error during close");
+            wloopUpdateTime(getWorkerLoop(0));
+        }
+        wloopLeaveOperation(getWorkerLoop(0));
+        settleServer();
+        require(! backend && ! client_writes && lineIsAlive(client) && client->close_item &&
+                    tunnelFinishIsDeferred(proxy, client),
+                "a refused opening did not wait for client credit under the close deadline");
+        submitClientPressure(false);
+        requireOpeningReply(cases[i].status);
+    }
+
+    resetClient(chain);
+    delay_establishment = true;
+    sendBytes(false, get_request);
+    wloopEnterOperation();
+    require(tunnelTryRejectOpen(backend, client, kLineFailureConnect, 0), "failed to schedule opening refusal");
+    tunnelCloseFrom(prev, client);
+    wloopLeaveOperation(getWorkerLoop(0));
+    settleServer();
+    require(! lineIsAlive(client) && ! client_writes && ! client_finishes,
+            "opening refusal answered a departed client");
+    finishCase();
+
+    for (unsigned paused = 0; paused < 2; ++paused)
+    {
+        resetClient(chain);
+        delay_establishment = true;
+        if (paused)
+            submitClientPressure(true);
+        sendBytes(false, connect_request);
+        require(backend && ! tunnelTryRejectOpen(backend, client, kLineFailureConnect, 0),
+                "CONNECT opted in to ordinary HTTP opening errors");
+        tunnelFailLine(backend, client);
+        require(! lineIsAlive(client) && client->aborting && ! client_finishes &&
+                    ! stringCompare(received, paused ? "" : connect_success),
+                "CONNECT changed its reply after dial failure");
+        finishCase();
+    }
 }
 
 static void connectAdmissionCases(tunnel_chain_t *chain)
@@ -693,6 +805,15 @@ static void parkAtReceiver(bool down, const char *bytes)
 
 static void blockedRelay(tunnel_chain_t *chain)
 {
+    resetClient(chain);
+    sendBytes(false, get_request);
+    parkAtReceiver(true, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n");
+    require(session()->final_committed && ! client_writes, "a queued final response did not commit");
+    backendEof();
+    require(! lineIsAlive(client) && client->aborting && ! client_writes && ! client_finishes,
+            "a truncated response with a queued final header did not abort");
+    finishCase();
+
     for (unsigned down = 0; down < 2; ++down)
     {
         for (unsigned eof = 0; eof < 2; ++eof)
@@ -1087,6 +1208,25 @@ static void cachedTimeoutClock(tunnel_chain_t *chain)
 }
 
 #ifdef HPS_CLOCK_TEST
+static void openingDeadline(tunnel_chain_t *chain)
+{
+    twfSetTimeMS(twfRealTimeMS());
+    resetClient(chain);
+    delay_establishment = true;
+    submitClientPressure(true);
+    sendBytes(false, get_request);
+    require(tunnelTryRejectOpen(backend, client, kLineFailureConnectTimeout, 0), "opening refusal did not start");
+    settleServer();
+    require(client->close_item && ! backend && ! client_writes, "missing opening refusal deadline");
+    twfSetTimeMS(client->close_deadline_ms);
+    submitClientPressure(false);
+    require(! lineIsAlive(client) && client->aborting && ! client_writes && ! client_finishes && aborted_endpoints == 1,
+            "opening refusal outlived its original close deadline");
+    finishCase();
+    twfSetTimeMS(0);
+    wloopUpdateTime(getWorkerLoop(0));
+}
+
 static void relayDeadline(tunnel_chain_t *chain)
 {
     for (unsigned down = 0; down < 2; ++down)
@@ -1201,6 +1341,7 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     refuseDatagram(chain);
     singleExchange(chain);
     httpStartupCases(chain);
+    openingFailureCases(chain);
     connectAdmissionCases(chain);
     httpBodyCases(chain);
     responseEof(chain);
@@ -1212,6 +1353,7 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     transparentEntry(chain);
     cachedTimeoutClock(chain);
 #ifdef HPS_CLOCK_TEST
+    openingDeadline(chain);
     relayDeadline(chain);
 #endif
     testAuthAndFallback(chain);

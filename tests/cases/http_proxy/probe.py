@@ -258,6 +258,34 @@ def local_auth(pair):
     return b"Proxy-Authorization: Basic " + base64.b64encode(pair) + b"\r\n"
 
 
+def expect_bad_gateway(wire, route):
+    try:
+        code, headers, body = wire.final_response()
+    except EOFError as error:
+        raise AssertionError(f"{route} closed without an HTTP error response") from error
+    require(code == 502 and headers.get(b"content-length") == b"0" and not body,
+            f"{route} expected an empty 502 response, got HTTP {code}")
+
+
+def refused_http(port):
+    # Keep the client open, including when a POST has more bytes to send.
+    # A rejected opening must end the upload without waiting for its suffix.
+    target = f" http://127.0.0.1:{port}/refused HTTP/1.1\r\nHost: a\r\n".encode()
+    post = b"POST" + target + b"Content-Length: 3\r\n"
+    for label, request_bytes in (("GET", b"GET" + target + b"\r\n"),
+                                 ("POST", post + b"\r\nabc"),
+                                 ("partial POST", post + b"\r\na"),
+                                 ("Expect", post + b"Expect: 100-continue\r\n\r\n")):
+        wire = connect()
+        with wire.sock:
+            wire.sock.sendall(request_bytes)
+            expect_bad_gateway(wire, label)
+    wire = connect(29081)
+    with wire.sock:
+        wire.sock.sendall(post + local_auth(b"user:pass") + b"\r\nabc")
+        expect_bad_gateway(wire, "tracked POST")
+
+
 def separate_exchanges(origin, port, pairs):
     identities = set()
     for pair in pairs:
@@ -540,6 +568,7 @@ def run():
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))
             port = reserved.getsockname()[1]
+            refused_http(port)
             wire = connect()
             with wire.sock:
                 wire.sock.sendall((f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: a\r\n\r\n").encode())

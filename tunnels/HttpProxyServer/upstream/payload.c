@@ -8,6 +8,10 @@ input_result_t httpproxyserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, inpu
 static void startRoute(hps_session_t *s, tunnel_t *entry)
 {
     s->connect_at = hpsNowMs(s);
+    /* Init can reject inline. Even a complete GET can still be waiting
+     * for the connection when the proxy finishes its upload. */
+    if (s->phase == kHpsExchange)
+        tunnelSetOpenFailureRole(s->t, s->line, kOpenFailureAnswer);
     tunnelSelectUpstreamInit(s->t, s->line, entry);
     /* Let a rejection during Init win before committing CONNECT. A
      * parked banner or an upload waiting for 200 cannot prove readiness. */

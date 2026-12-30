@@ -8,6 +8,22 @@ if(TARGET HttpProxyServer AND TARGET AuthenticationServer AND TARGET Router AND 
   add_waterwall_test_labels(waterwall.http_proxy_fallback_config "integration" "http" "proxy" "configuration")
 endif()
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND
+   TARGET HttpProxyServer AND TARGET TcpListener AND TARGET TcpConnector AND TARGET DomainResolver AND TARGET Router)
+  set(_proxy_open_options)
+  if(TARGET SpeedLimit)
+    list(APPEND _proxy_open_options --speed-limit)
+  endif()
+  if(TARGET AuthenticationClient AND TARGET AuthenticationServer)
+    list(APPEND _proxy_open_options --tracked)
+  endif()
+  add_waterwall_netns_test(waterwall.http_proxy_open_failures
+    "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cases/http_proxy/open_failures.py"
+    "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" ${_proxy_open_options})
+  set_tests_properties(waterwall.http_proxy_open_failures PROPERTIES TIMEOUT 45)
+  add_waterwall_test_labels(waterwall.http_proxy_open_failures "integration" "http" "proxy" "tcp" "dns")
+endif()
+
 if(LINUX AND TARGET HttpProxyServer AND TARGET TcpListener AND TARGET TcpConnector)
   add_waterwall_probe_integration_test(waterwall.http_proxy_fallback_halfclose_probe http_proxy_fallback_halfclose_probe 15)
   add_waterwall_test_labels(waterwall.http_proxy_fallback_halfclose_probe "http" "proxy" "tcp")

@@ -49,6 +49,25 @@ relaying bytes on the original connection.
 
 Additional selection edges: `route-selector` also selects `route-out` through its configured rules; `local-router` also selects `local-route-out` through its configured rules.
 
+## Opening failures
+
+The acceptance probe reserves a loopback port without listening. GET and
+POST, including an unfinished upload, must receive one empty 502 and EOF.
+CONNECT keeps its early 200. The routed GET still reaches a working origin.
+
+The [Linux namespace test](open_failures.py) builds a separate configuration.
+Local DNS returns the same delayed IPv4 address to a connector bound to
+`::1`. The client must see 502 on the direct path and through a Router that
+selects by port or by the first HTTP bytes. A listening fallback catches
+any missed route. A numeric IPv6 request on each path tests a real refusal.
+The same port then accepts requests and resets before any response, after
+103 or during a 200 body. No reset may produce another status.
+
+When available, the test includes tracked users and both SpeedLimit modes.
+Pause permits 502. Drop and a quota abort must close without a response.
+The next request from the exhausted account must receive 407.
+
 ## [Probe](../../README.md#runner-verdicts)
 
 - `waterwall.http_proxy_acceptance`
+- `waterwall.http_proxy_open_failures` (Linux)

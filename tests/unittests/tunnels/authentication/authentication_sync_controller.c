@@ -937,6 +937,77 @@ static void queueSharedGrant(void *context)
     controllerSend(direction->tunnel, direction->line, 4, 'x', direction->upstream);
 }
 
+static void answerInit(tunnel_t *self, line_t *line)
+{
+    tunnelSetOpenFailureRole(self, line, kOpenFailureAnswer);
+    tunnelNextUpstreamInit(self, line);
+}
+
+static void answerFinish(tunnel_t *self, line_t *line)
+{
+    require(tunnelOpenFailure(self, line) == kLineFailureSetup, "controller lost the opening result");
+    ++observed_finishes;
+}
+
+static input_result_t rejectDuringGrant(tunnel_t *endpoint, line_t *line, input_t *input)
+{
+    consumeBuffer(endpoint, line, inputTake(input));
+    require(tunnelTryRejectOpen(endpoint, line, kLineFailureSetup, 0), "setup rejection bypassed the controller");
+    return kInputReady;
+}
+
+static void controllerRejectedOpen(tunnel_t *auth, bool quota)
+{
+    controllerTraceReset();
+    observed_finishes = 0;
+    controllerPolicy(auth, 0, 0, 0);
+    controllerPolicy(auth, 100, 0, quota ? 2 : 32);
+    tunnel_t *owner = tunnelCreate(NULL, 0, 0), *answer = tunnelCreate(NULL, 0, 0);
+    tunnel_t *controller = controllerNode(auth), *endpoint = tunnelCreate(NULL, 0, 0);
+    require(owner && answer && endpoint, "opening failure fixture allocation");
+    owner->fnFinishD     = finished;
+    answer->fnInitU      = answerInit;
+    answer->fnFinishD    = answerFinish;
+    endpoint->fnInitU    = initialized;
+    endpoint->fnPayloadU = quota ? rejectDuringGrant : consumed;
+    tunnelBind(owner, answer);
+    tunnelBind(answer, controller);
+    tunnelBind(controller, endpoint);
+    twfChainCreate((tunnel_t *[]) {owner, answer, controller, endpoint}, 4, false);
+    line_t             *line = twfObservedLine(owner);
+    const user_handle_t user = {.generation = authenticationclientUsersGeneration(auth), .user_id = 42};
+    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), kAddressContextTransportTcp);
+    lineAddUser(line, &user, NULL, NULL);
+    tunnelNextUpstreamInit(owner, line);
+
+    // The first grant enters the receiver. A crossing grant requests Abort as the callback returns.
+    controllerSend(controller, line, 2, 'a', true);
+    if (! quota)
+    {
+        twf_payload_gate_t       gate = {0};
+        usercontroller_lstate_t *ls   = usercontrollerGetLineState(controller, line);
+        twfSubmitWhileBusy(&gate, endpoint, line, true, queueSharedGrant, &ls->directions[0]);
+        const user_bandwidth_result_t held =
+            authenticationclientUserBandwidthPreview(auth, &user, kUserBandwidthUpload, 0, 10, false);
+        require(lineQueuedPayloadCount(line, true) == 1 && held.grant == 4,
+                "second grant did not reserve four bytes behind the pending open");
+        require(tunnelTryRejectOpen(endpoint, line, kLineFailureSetup, 0), "parked grant prevented setup rejection");
+        require(authenticationclientUserBandwidthPreview(auth, &user, kUserBandwidthUpload, 0, 10, false).grant == 8,
+                "setup rejection refunded the wrong grant");
+    }
+    require(! lineIsAlive(line) && line->aborting == quota && owner_finishes == (unsigned) ! quota &&
+                observed_finishes == owner_finishes && frames == 1 && delivered[0] == 2 &&
+                controllerStats(auth).traffic.u == 2,
+            "opening failure changed committed traffic or overrode a quota abort");
+    require(line->failure.cause == kLineFailureSetup &&
+                line->failure.abort_cause == (quota ? kLineFailurePolicy : kLineFailureNone),
+            "opening failure and quota abort lost their distinct causes");
+    authTestControllerCheckReleased(auth);
+    twfReleaseObservedLine(line);
+    authTestControllerDestroy(controller);
+    tunnelDestroy(owner);
+}
+
 static void controllerCancelSharedGrant(tunnel_t *auth, bool upstream)
 {
     controllerTraceReset();
@@ -1202,6 +1273,8 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     controllerBlockedOutput(auth, advance, false);
     controllerCancelSharedGrant(auth, true);
     controllerCancelSharedGrant(auth, false);
+    controllerRejectedOpen(auth, false);
+    controllerRejectedOpen(auth, true);
     controllerChargedEntry(auth, false);
     controllerChargedEntry(auth, true);
     controllerQueuedStartup(auth);

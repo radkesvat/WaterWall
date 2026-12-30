@@ -16,6 +16,7 @@ void speedlimitTunnelUpstreamInit(tunnel_t *t, line_t *l)
             return;
         }
         addresscontextSetTransportOffer(dest, transport);
+        tunnelSetOpenFailureRole(t, l, kOpenFailureRelay);
     }
     speedlimit_lstate_t *ls = lineGetState(l, t);
     speedlimitLinestateInitialize(ls, t, l);

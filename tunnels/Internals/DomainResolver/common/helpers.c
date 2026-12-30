@@ -185,6 +185,8 @@ static void openPath(tunnel_t *t, line_t *l)
     domainresolver_lstate_t *ls = lineGetState(l, t);
     ls->phase            = kDomainResolverPhaseOpen;
     ls->packet_handoff          = l->is_packet_line;
+    if (ls->stream)
+        tunnelSetOpenFailureRole(t, l, kOpenFailureRelay);
     tunnelNextUpstreamInit(t, l);
     if (l->is_packet_line && (! lineCanStartWork(l, t) || ls->phase != kDomainResolverPhaseOpen))
         return;
@@ -246,6 +248,25 @@ static address_context_t *lookupTarget(line_t *line, domainresolver_lstate_t *ls
     return &ls->endpoints[ls->endpoint_index];
 }
 
+static bool negativeLookup(int status, const dns_resolved_addr_t *selected)
+{
+    // Deferred provider submission errors can also reach the result callback.
+    switch (status)
+    {
+    case ARES_SUCCESS:
+        return selected == NULL;
+    case ARES_ENODATA:
+    case ARES_ENOTFOUND:
+    case ARES_ESERVFAIL:
+    case ARES_ENOTIMP:
+    case ARES_EREFUSED:
+    case ARES_ETIMEOUT:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void domainresolverOnDnsResolved(tunnel_t *t, line_t *l, void *userdata, int status, const char *error,
                                         const dns_resolved_addr_t *addrs, size_t naddrs)
 {
@@ -285,6 +306,8 @@ static void domainresolverOnDnsResolved(tunnel_t *t, line_t *l, void *userdata, 
     }
     if (! resolved)
     {
+        if (ls->stream && negativeLookup(status, selected) && tunnelTryRejectOpen(t, l, kLineFailureDns, 0))
+            return;
         domainresolverCloseLine(t, l);
         return;
     }
