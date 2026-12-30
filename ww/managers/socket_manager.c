@@ -2377,6 +2377,12 @@ static void distributeUdpPayload(const udp_payload_t pl, const listener_endpoint
     sbufDestroy(pl.buf);
 }
 
+static wid_t udpPeerWorker(sockaddr_u *peer, wid_t worker_count)
+{
+    // Narrow only the remainder so ports 256 apart can select different workers.
+    return (wid_t) (sockaddrPort(peer) % worker_count);
+}
+
 /**
  * @brief Snapshot both endpoints before handing this datagram off to its line worker.
  */
@@ -2392,12 +2398,11 @@ static void dispatchReceivedUdpDatagram(wio_t *io, sbuf_t *buf, uint16_t local_p
     }
     // Redirects keep the logical listener port independently of the physical reply socket.
     sockaddrSetPort(&local_addr, local_port);
-    sockaddr_u *peer_addr  = wioGetPeerAddrU(io);
-    wid_t       target_wid = (wid_t) sockaddrPort(peer_addr) % getWorkersCount();
+    sockaddr_u *peer_addr = wioGetPeerAddrU(io);
 
     udp_payload_t item = (udp_payload_t) {.sock           = endpoint->udp_socket,
                                           .buf            = buf,
-                                          .wid            = target_wid,
+                                          .wid            = udpPeerWorker(peer_addr, getWorkersCount()),
                                           .peer_addr      = *peer_addr,
                                           .real_localaddr = local_addr,
                                           .real_localport = local_port,

@@ -1,7 +1,7 @@
 /*
  * Covers: socket manager lifetime.
  * Cases: registration and construction failures; endpoint sharing, registry growth,
- * setup failure, port collision diagnostics, retirement and delivery settlement.
+ * setup failure, port collision diagnostics, retirement, UDP affinity and delivery settlement.
  * CTest: waterwall.socket_manager_lifetime_unit
  */
 #include "wwapi.h"
@@ -479,6 +479,21 @@ static void caseEndpointRetirement(twf_worker_env_t *env, wevent_cb retire)
     require(wwStartupSucceeded(wwStartupContextEnd(&setup)), "endpoint retirement setup failed");
 }
 
+static void caseUdpPeerAffinity(void)
+{
+    sockaddr_u peer = {.sin = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}};
+    // All three ports have the same low byte.
+    sockaddrSetPort(&peer, 1000);
+    const wid_t first = udpPeerWorker(&peer, 3);
+    require(first == 1, "wrong UDP worker for port 1000");
+    sockaddrSetPort(&peer, 1256);
+    require(udpPeerWorker(&peer, 3) == 2, "UDP worker selection ignored the high byte of port 1256");
+    sockaddrSetPort(&peer, 1512);
+    require(udpPeerWorker(&peer, 3) == 0, "UDP worker selection ignored the high byte of port 1512");
+    sockaddrSetPort(&peer, 1000);
+    require(udpPeerWorker(&peer, 3) == first, "returning UDP peer changed workers");
+}
+
 static WTHREAD_ROUTINE(cancelQueuedAccept)
 {
     workerMessagesCleanupPending(userdata);
@@ -651,6 +666,8 @@ int main(void)
     testCaseSet("socket_manager_endpoint_terminal_send");
     caseEndpointRetirement(&env, poisonDuringDispatch);
 #endif
+    testCaseSet("socket_manager_udp_peer_affinity");
+    caseUdpPeerAffinity();
     testCaseSet("socket_manager_delivery_settlement");
     caseDeliverySettlement(&env);
     workerMessagesDestroy(&env.worker);
