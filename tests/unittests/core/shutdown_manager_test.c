@@ -141,6 +141,13 @@ static bool waitForCount(atomic_int *counter, uint8_t target, unsigned int timeo
     return atomicLoadExplicit(counter, memory_order_acquire) >= (w_atomic_int_value_t) target;
 }
 
+static void requireWorkerShortcutsCleared(wid_t wid)
+{
+    require(getWorkerLoop(wid) == NULL && getWorkerBufferPool(wid) == NULL && getWorkerWiosPool(wid) == NULL &&
+                getWorkerContextPool(wid) == NULL,
+            "worker retained shortcuts to destroyed resources");
+}
+
 /* Worker 2 has claimed teardown but still owns its saved loop. Hold it
  * there until the coordinator waits for Exited, even if worker 0 runs first. */
 void __real_wloopDestroy(wloop_t **loop);
@@ -154,6 +161,9 @@ void __wrap_wloopDestroy(wloop_t **loop)
         {
             atomicStoreExplicit(&teardown_paused, true, memory_order_release);
             require(waitForBool(&exit_wait_started, kWaitTimeoutMs), "coordinator skipped the worker exit wait");
+            require(getWorkerLoop(2) == *loop && getWorkerBufferPool(2) != NULL && getWorkerWiosPool(2) != NULL &&
+                        getWorkerContextPool(2) != NULL,
+                    "worker lost its shortcuts before loop destruction");
         }
         else if (currentThreadOwnsWorker(0))
         {
@@ -311,6 +321,7 @@ static void reportingExitCallback(void *userdata, int signum)
             report.workers_stopped = 0;
             break;
         }
+        requireWorkerShortcutsCleared(wid);
     }
     if (child_scenario == kScenarioSpontaneousWorkerFailure)
     {
@@ -655,6 +666,7 @@ _Noreturn static void runChild(scenario_t scenario, int report_fd)
             require(workerGetLifecycle(worker) == kWorkerLifecycleJoined && ! worker->thread_valid &&
                         worker->loop == NULL && worker->message_queue == NULL,
                     "unstarted worker retained resources after spawn failure");
+            requireWorkerShortcutsCleared(wid);
         }
         registerAtExitCallBack(reportingExitCallback, NULL);
         require(signalmanagerArbitrateStartupFailure(startup.exit_code) != kApplicationShutdownRequestUnavailable,

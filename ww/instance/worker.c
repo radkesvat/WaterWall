@@ -294,6 +294,17 @@ void workerPerformDrain(worker_t *worker, const ww_lifecycle_context_t *context)
 
 static void workerDestroyPools(worker_t *worker)
 {
+    // Final wake WIO cleanup uses the shortcuts until wloopDestroy returns.
+    // Early construction failures can precede publication of the registry.
+    if (GSTATE.shortcut_loops != NULL)
+    {
+        const wid_t wid                    = worker->wid;
+        GSTATE.shortcut_loops[wid]         = NULL;
+        GSTATE.shortcut_buffer_pools[wid]  = NULL;
+        GSTATE.shortcut_wios_pools[wid]    = NULL;
+        GSTATE.shortcut_context_pools[wid] = NULL;
+    }
+
     if (worker->wios_pool)
     {
         threadsafegenericpoolDestroy(worker->wios_pool);
