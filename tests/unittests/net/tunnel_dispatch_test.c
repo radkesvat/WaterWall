@@ -2292,10 +2292,15 @@ static void casePacketOrder(tunnel_t *source, tunnel_t *relay, tunnel_t *sink, l
     source->fnPayloadD = queuePacketInputs;
     relay->fnPayloadU  = bypassWithWaitingOutput;
     sink->fnPayloadU   = respond;
-    tunnelDownstreamPayload(source, packet, payload(packet, 'x'));
+    sbuf_t      *x      = payload(packet, 'x');
+    const size_t charge = sbufGetQueueCharge(x) + tunnelQueuedEventSize();
+    tunnelDownstreamPayload(source, packet, x);
     twfRequireEqualText(events.seq, "hxyz", "packet bypass reordered pending inputs behind the forwarded body");
     twfRequire(lineRunnableEventCount(packet) == 0 && twfLineRefCount(packet) == 1,
                "packet handoff retained a delivery");
+    const packet_queue_stats_t *up = &getCurrentWorker()->dispatch.packet_queues[true];
+    twfRequire(! up->count && ! up->charge && up->peak_count == 4 && up->peak_charge == 4 * charge,
+               "packet bypass changed queued storage or double-counted a handoff");
     source->fnPayloadD = packetReply;
 }
 
@@ -2415,7 +2420,11 @@ static void casePacketAndStop(twf_worker_env_t *env)
     other_line          = lineCreateForTunnel(sink, 0);
     lineRef(other_line);
     filler_count = 0;
+    const packet_queue_stats_t *down = &env->worker.dispatch.packet_queues[false];
+    twfRequire(! down->peak_count && ! down->peak_charge, "inline packets entered the queue totals");
     sendPacket(sink, packet);
+    twfRequire(down->count == 1 && down->peak_count == 1 && down->charge == down->peak_charge,
+               "packet controls contributed to Payload peaks");
     twfRequire(lineRunnableEventCount(packet) == kBurstCount + 3 - (kTunnelDispatchQuantum - 1) &&
                    twfLineRefCount(packet) == 2,
                "pending packet events must share one reference in addition to the chain's reference");
@@ -2425,6 +2434,7 @@ static void casePacketAndStop(twf_worker_env_t *env)
     twfRequire(filler_count == kBurstCount && packet_count == 1 && packet_finishes == 2 && twfLineRefCount(packet) == 1,
                "large packet queue dropped data, coalesced Finish or retained references");
     twfRequire(packet_cleanups == 1 && ! lineIsAlive(other_line), "lost or repeated companion cleanup");
+    twfRequire(! down->count && ! down->charge, "delivered packet retained its queue charge");
     twfRequireOwnedLineReclaimed(other_line, "queued cleanup behind packet burst");
     other_line       = NULL;
     packet_count     = 0;
@@ -2450,6 +2460,7 @@ static void casePacketAndStop(twf_worker_env_t *env)
     twfRequireEqualText(events.seq, "eyz", "a fresh packet forward overtook the bypassed relay's queued input");
     twfRequire(! tunnelIsEnabledForLine(relay, packet) && packet_count == 1 && twfLineRefCount(packet) == 1,
                "bypassing a packet transform leaked or delivered its stale reply");
+    twfRequire(! down->count && ! down->charge, "canceled reply retained its queue charge");
     tunnelCloseFrom(source, normal);
     twfReleaseObservedLine(normal);
 
@@ -2467,6 +2478,11 @@ static void casePacketAndStop(twf_worker_env_t *env)
     source->fnPacketPauseD = countFiller;
     sink->fnPayloadU       = yieldAfterBatch;
     sendPacket(sink, packet);
+    // The queued reply and this empty, larger allocation both survive until drain.
+    sbuf_t      *empty = bufferpoolGetLargeBuffer(lineGetBufferPool(packet));
+    const size_t total = down->charge + sbufGetQueueCharge(empty) + tunnelQueuedEventSize();
+    tunnelDownstreamPayload(source, packet, empty);
+    twfRequire(down->count == 2 && down->charge == total, "empty packet lost its backing allocation charge");
     line_t *active_branch;
     line_t *branch_line = branchBeforeDrain(&active_branch);
     // A pending packet wake leaves an ordered close waiting at quiescence.
@@ -2498,10 +2514,12 @@ static void casePacketAndStop(twf_worker_env_t *env)
                    ! tunnelRequestTurn(path[kA], outer_line, true, false),
                "quiescence retained or readmitted a notification");
     closeHere(path[kA], outer_line);
-    twfRequire(outer_line->aborting && lineRunnableEventCount(packet) == 1 && lineRunnableEventCount(other_line) == 1,
+    twfRequire(outer_line->aborting && lineRunnableEventCount(packet) == 2 && lineRunnableEventCount(other_line) == 1,
                "local close ran unrelated queue cleanup before worker drain");
     events = (twf_trace_t) {0};
     tunnelDispatchDrain(&env->worker);
+    twfRequire(! down->count && ! down->charge && down->peak_count == 2 && down->peak_charge == total,
+               "worker drain leaked queued packet storage or lost its peaks");
     twfRequire(rejecting->failure.cause == kLineFailureConnect &&
                    rejecting->failure.abort_cause == kLineFailureShutdown && ! lineIsAlive(rejecting),
                "table drain reported a deadline or ran a pending rejection");

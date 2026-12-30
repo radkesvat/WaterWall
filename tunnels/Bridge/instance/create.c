@@ -18,14 +18,14 @@ tunnel_t *bridgeTunnelCreate(node_t *node)
     t->fnInitU         = &bridgeTunnelUpstreamInit;
     t->fnEstU          = &bridgeTunnelUpstreamEst;
     t->fnFinishU       = &bridgeTunnelUpstreamFinish;
-    t->fnPayloadU      = &bridgeTunnelUpstreamPayload;
+    t->fnPayloadU      = &bridgeTunnelPayload;
     t->fnPacketPauseU  = &bridgeTunnelUpstreamPause;
     t->fnPacketResumeU = &bridgeTunnelUpstreamResume;
 
     t->fnInitD         = &bridgeTunnelDownstreamInit;
     t->fnEstD          = &bridgeTunnelDownstreamEst;
     t->fnFinishD       = &bridgeTunnelDownstreamFinish;
-    t->fnPayloadD      = &bridgeTunnelDownstreamPayload;
+    t->fnPayloadD      = &bridgeTunnelPayload;
     t->fnPacketPauseD  = &bridgeTunnelDownstreamPause;
     t->fnPacketResumeD = &bridgeTunnelDownstreamResume;
 

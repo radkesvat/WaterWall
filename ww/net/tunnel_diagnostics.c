@@ -5,6 +5,23 @@
 #include "objects/node.h"
 #include "tunnel_dispatch_internal.h"
 
+void dispatchReportPacketQueues(const worker_t *worker)
+{
+    for (unsigned up = 0; up < 2; ++up)
+    {
+        const packet_queue_stats_t *stats = &worker->dispatch.packet_queues[up];
+        assert(! stats->count && ! stats->charge);
+        if (stats->peak_count && getNetworkLogger())
+            loggerPrint(getNetworkLogger(),
+                        LOG_LEVEL_INFO,
+                        "Packet dispatch worker=%u direction=%s peak_packets=%zu peak_charge_bytes=%zu",
+                        (unsigned) worker->wid,
+                        up ? "upstream" : "downstream",
+                        stats->peak_count,
+                        stats->peak_charge);
+    }
+}
+
 void dispatchRecordFailure(line_t *line, tunnel_t *source, line_failure_t cause, line_failure_direction_t direction,
                            int error)
 {

@@ -1,5 +1,6 @@
 #include "local_widle_table.h"
 #include "objects/node.h"
+#include "packet_tunnel.h"
 #include "tunnel_dispatch_internal.h"
 
 static void dispatchBoundary(wloop_t *loop);
@@ -1399,6 +1400,13 @@ static void afterInit(line_t *line, tunnel_t *target, tunnel_t *predecessor)
     dispatchWakeProgress(line);
 }
 
+/* A paired turn can reach an ancestor several hops later. Only the
+ * synchronous part of that path still has a stack to protect. */
+static bool onPairedPath(const tunnel_dispatch_frame_t *frame)
+{
+    return frame && (frame->forwarding_pair || frame->after_pair);
+}
+
 static bool deliver(tunnel_dispatch_entry_t *event, tunnel_dispatch_entry_t *queued, bool *admitted)
 {
     line_t            *line     = event->line;
@@ -1451,6 +1459,7 @@ static bool deliver(tunnel_dispatch_entry_t *event, tunnel_dispatch_entry_t *que
     tunnel_dispatch_frame_t frame = {.line        = line,
                                      .target      = t,
                                      .parent      = dispatch->active,
+                                     .after_pair  = packet && onPairedPath(dispatch->active),
                                      .upstream    = up,
                                      .kind        = event->kind,
                                      .delivery_ms = event->delivery_ms,
@@ -1478,9 +1487,11 @@ static bool canEnter(const tunnel_dispatch_entry_t *event)
     const tunnel_dispatch_frame_t *active = getCurrentWorker()->dispatch.active;
     line_t                        *line   = event->line;
     bool                           up     = event->upstream;
-    if ((! active || active->callback) && line->runnable_event_count)
+    if ((! active || active->callback || active->forwarding_pair) && line->runnable_event_count)
         return false;
-    if (active && (active->line != line || active->cleaning || (! active->callback && active->upstream != up)))
+    if (active && (active->line != line || active->cleaning))
+        return false;
+    if (active && ! active->callback && active->upstream != up && ! active->forwarding_pair)
         return false;
     const line_dispatch_slot_t *slot  = dispatchSlot(line, event->start);
     const tunnel_input_t       *input = &slot->input[up];
@@ -1505,7 +1516,8 @@ static tunnel_payload_result_t submitFlow(tunnel_dispatch_entry_t *event, bool *
     const bool         wait_init = ! init && ! line->is_packet_line && ! lineTunnelIsAttached(line, t);
     if (wait_init && ! awaitsInit(line, t))
         return kTunnelPayloadRefused;
-    const bool busy = ! line->is_packet_line && activeFrame(dispatch, line, t) != NULL;
+    const bool guard = ! line->is_packet_line || onPairedPath(dispatch->active);
+    const bool busy  = guard && activeFrame(dispatch, line, t) != NULL;
     if (! wait_init && ! busy && canEnter(event))
         return deliver(event, NULL, admitted) ? kTunnelPayloadInline : kTunnelPayloadRefused;
 
@@ -1565,8 +1577,8 @@ static tunnel_payload_result_t dispatchDirectional(worker_t *worker, tunnel_t *s
     if (packet)
     {
         event.sender       = local ? frame->target : NULL;
-        event.packet_reply = payload && local && ! frame->callback && frame->upstream != upstream &&
-                             tunnelIsEnabledForLine(event.sender, line);
+        event.packet_reply = payload && local && ! frame->callback && ! frame->forwarding_pair &&
+                             frame->upstream != upstream && tunnelIsEnabledForLine(event.sender, line);
         start = resolveTarget(start, line, upstream);
     }
     else
@@ -1608,10 +1620,11 @@ static tunnel_payload_result_t dispatchDirectional(worker_t *worker, tunnel_t *s
         // Watchdogs compare against the loop clock frozen at submission,
         // even if another timer advances it before the receiver runs.
         // Per-item timing (e.g. fragment selection) needs microseconds.
-        event.delivery_ms = local && frame->kind == kTunnelFlowPayload && frame->upstream == upstream
-                                ? frame->delivery_ms
-                                : wloopNowMonotonicMS(worker->loop);
-        event.time_us     = local && frame->timed[upstream] ? frame->time_us[upstream] : getHRTimeUs();
+        const bool input_up = local && frame->forwarding_pair ? frame->upstream : upstream;
+        event.delivery_ms   = local && frame->kind == kTunnelFlowPayload && frame->upstream == input_up
+                                  ? frame->delivery_ms
+                                  : wloopNowMonotonicMS(worker->loop);
+        event.time_us       = local && frame->timed[input_up] ? frame->time_us[input_up] : getHRTimeUs();
     }
     if (delivery)
         event.delivery = *delivery;
@@ -1646,6 +1659,23 @@ void tunnelDispatchFlow(tunnel_t *start, line_t *line, tunnel_flow_kind_t kind, 
                         tunnel_t *sender)
 {
     discard dispatchSubmission(start, line, kind, upstream, payload, sender, NULL, NULL);
+}
+
+void inputForwardAcrossPair(input_t *input, tunnel_t *peer)
+{
+    line_t                  *line  = input->line;
+    tunnel_dispatch_frame_t *frame = dispatchWorker(line)->dispatch.active;
+    assert(frame && frame->kind == kTunnelFlowPayload && input == &frame->views[frame->upstream]);
+    assert(peer && peer != input->self && peer->chain == input->self->chain &&
+           tunnelchainIsWorkerPacketLine(peer->chain, line));
+    // The peer's physical direction selects the handler. Only this handoff
+    // continues the original packet. A reply from the receiver still waits.
+    frame->forwarding_pair = true;
+    if (input->upstream)
+        tunnelPrevDownstreamPayload(peer, line, inputTake(input));
+    else
+        tunnelNextUpstreamPayload(peer, line, inputTake(input));
+    frame->forwarding_pair = false;
 }
 
 tunnel_payload_result_t tunnelSubmitPayload(tunnel_t *self, line_t *line, bool upstream, sbuf_t *payload,
@@ -1884,4 +1914,5 @@ void tunnelDispatchDrain(worker_t *worker)
     assert(! queueHasEntries(&dispatch->runnable) && ! queueHasEntries(&dispatch->parked) &&
            ! queueHasEntries(&dispatch->aborts) && ! queueHasEntries(&dispatch->progress_ready) &&
            ! queueHasEntries(&dispatch->progress_parked));
+    dispatchReportPacketQueues(worker);
 }

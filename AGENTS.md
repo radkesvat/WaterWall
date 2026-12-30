@@ -84,9 +84,9 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
    slot in Init. Never mask unsafe ordering with an `initialized` flag.
 5. [Dispatch](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#directional-dispatch)
    runs one line per worker and one callback per normal slot at a time.
-   Same-direction forwards to idle slots can nest. Self, active ancestors
-   and receivers with earlier work wait for outer return, as do reversals
-   and other lines (even Init). Ready lines rotate. Each serves its earliest
+   Same-direction forwards to idle slots can nest. Normal self and ancestor
+   calls, busy receivers, reversals (except Bridge packet relays) and other
+   lines (even Init) wait for outer return. Ready lines rotate. Each serves its earliest
    eligible event. Never infer cross-line order or drain in a handler.
    [Rely on dispatcher guarantees](WaterWall-Docs/docs/05-devguides/part5-tunnel-anatomy.mdx#avoiding-redundant-checks-and-state).
    Add state or hooks only for distinct duties. One logical flow per normal

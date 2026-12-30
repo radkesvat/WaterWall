@@ -656,8 +656,9 @@ void tunnelBypassLine(tunnel_t *self, line_t *line);
  * A worker executes one line at a time. Same-direction forwarding can
  * enter an idle receiver inline. Older work at that hop, a pending handoff
  * or a normal receiver anywhere on the active stack forces queued delivery.
- * Reversals and calls to another line always queue, including Init. Never
- * assume a queued Init has run. The current frame protects its own slot.
+ * Calls to another line always queue, including Init. Reversals queue
+ * except when inputForwardAcrossPair continues a packet on an idle path.
+ * Never assume a queued Init has run. The current frame protects its own slot.
  * The entire outer event callback and its captured batch return before
  * round-robin service. Direct callers outside a protected operation can still
  * receive Finish before the forwarding helper returns. */

@@ -26,6 +26,14 @@ typedef enum
     kDispatchDraining  // Forced cleanup continues through worker Stop hooks.
 } dispatch_phase_t;
 
+/* Owner-local observations across this worker's packet lines. Only Payload
+ * events waiting in the dispatcher contribute to these totals. */
+typedef struct
+{
+    size_t count, charge;
+    size_t peak_count, peak_charge;
+} packet_queue_stats_t;
+
 /* Owner-local, initially empty. A queued turn can outlive its submitting
  * stack. The wakeup never owns its lines, payloads or cleanup obligations. */
 typedef struct tunnel_dispatch_s
@@ -44,6 +52,7 @@ typedef struct tunnel_dispatch_s
     bool                            driving;
     bool                            report_failures;
     line_failure_bucket_t           failures[kLineFailureCount];
+    packet_queue_stats_t            packet_queues[2]; // Indexed by physical direction (upstream = true).
 } tunnel_dispatch_t;
 
 /**

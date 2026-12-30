@@ -19,6 +19,11 @@
  */
 tunnel_t *packettunnelCreate(node_t *node, size_t tstate_size, size_t lstate_size);
 
+/* Bridge only. Transfer the current packet unchanged through the matching
+ * side of the peer on the same worker packet line. Generated replies use
+ * the ordinary directional helpers. */
+void inputForwardAcrossPair(input_t *input, tunnel_t *peer);
+
 /* Exclusive startup only. The device initiator must establish its private
  * checksum mode before publishing the pair, and before starting producers. */
 bool packettunnelTrustedChecksumPairEligible(const tunnel_t *source, const tunnel_t *consumer);

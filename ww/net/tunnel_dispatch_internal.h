@@ -31,6 +31,8 @@ typedef struct tunnel_dispatch_frame_s
     tunnel_flow_kind_t              kind;
     bool                            upstream, transparent, cleaning;
     bool     callback; // A protected progress hook or external completion has no incoming direction.
+    bool     forwarding_pair; // Only while transferring this packet through its paired edge.
+    bool     after_pair;      // Inline descendants must also avoid active ancestors.
     uint16_t notified[2];
     bool     finishing, deferred, complete_on_return;
     bool     opened[2], timed[2], yield_input;
@@ -183,6 +185,7 @@ void      dispatchRequestBoundary(worker_t *worker);
 void dispatchAbort(line_t *line, tunnel_t *source, line_failure_t cause, line_failure_direction_t direction, int error);
 void dispatchCountFailure(worker_t *worker, const line_t *line);
 void dispatchReportFailures(worker_t *worker);
+void dispatchReportPacketQueues(const worker_t *worker);
 
 static inline void dispatchFailInput(line_t *line, tunnel_t *source, bool up, line_failure_t cause)
 {

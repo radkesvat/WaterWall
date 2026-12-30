@@ -446,14 +446,28 @@ tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event)
     entry->sequence = ++line->next_sequence;
     list_add_tail(&entry->order, queueHead(&line->events));
 
-    const bool            up   = entry->upstream;
-    line_dispatch_slot_t *slot = bindDispatchSlot(line, entry->start);
+    worker_t             *worker = getCurrentWorker();
+    const bool            up     = entry->upstream;
+    line_dispatch_slot_t *slot   = bindDispatchSlot(line, entry->start);
     ++slot->input[up].pending;
     if (line->is_packet_line)
+    {
+        if (entry->payload)
+        {
+            // Observation only. Leave cost.bytes zero so the event consumes
+            // the same dispatch quantum as before.
+            entry->cost.charge          = sbufGetQueueCharge(entry->payload) + sizeof(*entry);
+            packet_queue_stats_t *stats = &worker->dispatch.packet_queues[up];
+            ++stats->count;
+            stats->charge += entry->cost.charge;
+            stats->peak_count  = max(stats->peak_count, stats->count);
+            stats->peak_charge = max(stats->peak_charge, stats->charge);
+        }
         ++line->runnable_event_count;
+    }
     else
         linkReceiverEvent(slot, entry);
-    dispatchSchedule(getCurrentWorker(), line);
+    dispatchSchedule(worker, line);
     // A producer can reach high water while parked on pressure alone.
     if (! line->is_packet_line && entry->payload)
         dispatchUpdateProducerLimits(line, up);
@@ -465,6 +479,7 @@ tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event)
  * here. In both paths the grant copy stays charged until settlement. */
 void dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry, bool transfer)
 {
+    worker_t             *worker = getCurrentWorker();
     line_t               *line  = entry->line;
     const bool            up    = entry->upstream;
     line_dispatch_slot_t *slot  = dispatchSlot(line, entry->start);
@@ -474,6 +489,13 @@ void dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry, bool transfer)
     list_del(&entry->order);
     if (line->is_packet_line)
     {
+        if (entry->payload)
+        {
+            packet_queue_stats_t *stats = &worker->dispatch.packet_queues[up];
+            assert(stats->count && stats->charge >= entry->cost.charge);
+            --stats->count;
+            stats->charge -= entry->cost.charge;
+        }
         --line->runnable_event_count;
         resetIdlePacketSlot(line, slot);
     }
@@ -492,7 +514,7 @@ void dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry, bool transfer)
         }
     }
     entry->release_line = --line->backlog_count == 0;
-    dispatchSchedule(getCurrentWorker(), line);
+    dispatchSchedule(worker, line);
     // During transfer the buffer has left the queue but has yet to enter
     // the receiving frame. Sample after consumption or rejection instead.
     if (! line->is_packet_line && entry->payload && ! transfer)
