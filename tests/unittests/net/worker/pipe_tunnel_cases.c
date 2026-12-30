@@ -823,7 +823,7 @@ typedef struct pipe_blocking_barrier_s
     atomic_bool done;
 } pipe_blocking_barrier_t;
 
-static void pipeBlockingBarrier(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void pipeBlockingBarrier(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard                  worker;
     discard                  arg2;
@@ -901,8 +901,7 @@ static void pipeRunAdmittedLateCase(bool upstream, bool finish)
 
     if (upstream)
     {
-        require(sendWorkerMessageForceQueueWithCleanup(
-                    1, (WorkerMessageCallback) pipeBlockingBarrier, NULL, &barrier, NULL, NULL),
+        require(sendWorkerMessageForceQueueWithCleanup(1, pipeBlockingBarrier, NULL, &barrier, NULL, NULL),
                 "failed to admit the pipe late-dispatch barrier");
         waitForAtomicBool(&barrier.entered, "pipe late-dispatch barrier did not stop worker 1");
         if (finish)
@@ -1144,8 +1143,7 @@ static void pipeRunQueuedSourceClose(bool upstream)
     {
         fixture.previous->fnFinishD = pipeRequirePayloadBeforeBorrowedFinish;
     }
-    require(sendWorkerMessageForceQueueWithCleanup(
-                1, (WorkerMessageCallback) pipeBlockingBarrier, NULL, &barrier, NULL, NULL),
+    require(sendWorkerMessageForceQueueWithCleanup(1, pipeBlockingBarrier, NULL, &barrier, NULL, NULL),
             "source-close barrier refused");
     waitForAtomicBool(&barrier.entered, "source-close barrier not entered");
 
@@ -1361,8 +1359,7 @@ static void pipeRunReceiverReplay(bool upstream)
     pipe_blocking_barrier_t barrier = {0};
     if (upstream)
     {
-        require(sendWorkerMessageForceQueueWithCleanup(
-                    1, (WorkerMessageCallback) pipeBlockingBarrier, NULL, &barrier, NULL, NULL),
+        require(sendWorkerMessageForceQueueWithCleanup(1, pipeBlockingBarrier, NULL, &barrier, NULL, NULL),
                 "pipe replay barrier refused");
         waitForAtomicBool(&barrier.entered, "pipe replay barrier not entered");
     }
@@ -1616,6 +1613,231 @@ static void pipeRunBlockedReceiver(bool upstream, bool large)
     pipeMessageCaseDrainAndDestroy(&fixture);
 }
 
+enum
+{
+    kPipeTestWindow = 4U << 20,
+    kPipeTestLow    = 2U << 20,
+    kPipeTestStream = 5 * kTunnelPayloadHandoffBytes + 17
+};
+
+typedef struct
+{
+    bool         upstream;
+    uint32_t     initial;
+    atomic_u32_t charged;
+    atomic_u32_t refunded;
+    atomic_u32_t received;
+    atomic_bool  finished;
+} pipe_window_trace_t;
+
+static atomic_ptr_t g_pipe_window;
+
+/* Either worker may settle a reservation. Count deltas independently:
+ * concurrent callbacks need not arrive in the order of the atomic updates. */
+void pipeTunnelWindowChangedTestSeam(bool upstream, size_t before, size_t after);
+void pipeTunnelWindowChangedTestSeam(bool upstream, size_t before, size_t after)
+{
+    pipe_window_trace_t *trace = atomicLoadPtrExplicit(&g_pipe_window, memory_order_acquire);
+    if (! trace)
+        return;
+    require(upstream == trace->upstream && before <= kPipeTestWindow && after <= kPipeTestWindow,
+            "pipe exceeded its directional window or charged the opposite flow");
+    if (after > before)
+        atomicAddU32Explicit(&trace->charged, (uint32_t) (after - before), memory_order_relaxed);
+    else
+        atomicAddU32Explicit(&trace->refunded, (uint32_t) (before - after), memory_order_relaxed);
+}
+
+static uint8_t pipeWindowByte(size_t offset)
+{
+    return (uint8_t) (offset + offset / kTunnelPayloadHandoffBytes);
+}
+
+static void pipeSendWindowStream(void *worker, void *arg1, void *finish, void *unused)
+{
+    discard                      unused;
+    pipe_message_case_fixture_t *fixture = arg1;
+    const bool                   up      = ((worker_t *) worker)->wid == 0;
+    tunnel_t                    *source  = up ? fixture->previous : fixture->child;
+    line_t                      *line    = up ? fixture->borrowed : fixture->owned;
+    sbuf_t                      *buf     = sbufCreate(kPipeTestStream);
+    sbufSetLength(buf, kPipeTestStream);
+    uint8_t *bytes = sbufGetMutablePtr(buf);
+    for (size_t i = 0; i < kPipeTestStream; ++i)
+        bytes[i] = pipeWindowByte(i);
+    (up ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload)(source, line, buf);
+    require(! line->aborting && tunnelConsumerPaused(source, line, up),
+            "an unpolled pipe receiver did not stop the producer at the window limit");
+    if (finish)
+        tunnelCloseFrom(source, line);
+}
+
+static input_result_t pipeReceiveWindowStream(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard              t;
+    pipe_window_trace_t *trace  = atomicLoadPtrExplicit(&g_pipe_window, memory_order_acquire);
+    sbuf_t              *buf    = inputTake(input);
+    const size_t         length = sbufGetLength(buf);
+    const size_t         offset = atomicLoadU32Relaxed(&trace->received);
+    require(lineIsOnCurrentWorker(line) && length && length <= kTunnelPayloadHandoffBytes &&
+                length <= kPipeTestStream - offset && ! atomicLoadRelaxed(&trace->finished),
+            "pipe stream exceeded a handoff or delivered after Finish");
+    const uint8_t *bytes = sbufGetRawPtr(buf);
+    for (size_t i = 0; i < length; ++i)
+        require(bytes[i] == pipeWindowByte(offset + i), "pipe changed byte order across a window refill");
+    atomicStoreU32Relaxed(&trace->received, (uint32_t) (offset + length));
+    lineReuseBuffer(line, buf);
+    return kInputReady;
+}
+
+static void pipeFinishWindowStream(tunnel_t *t, line_t *line)
+{
+    if (line->creator != t && line->creator != t->prev)
+        return; // Local pre-migration child.
+    pipe_window_trace_t *trace = atomicLoadPtrExplicit(&g_pipe_window, memory_order_acquire);
+    require(lineIsOnCurrentWorker(line) && atomicLoadU32Relaxed(&trace->received) == kPipeTestStream &&
+                ! atomicExchangeExplicit(&trace->finished, true, memory_order_release),
+            "pipe Finish overtook the unsent suffix or arrived twice");
+}
+
+static void pipeRunWindowStream(bool upstream, bool stop)
+{
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseCreateWithInit(&fixture, pipeTestStreamInit);
+    fixture.child->fnPayloadU = fixture.previous->fnPayloadD = pipeReceiveWindowStream;
+    fixture.child->fnFinishU = fixture.previous->fnFinishD = pipeFinishWindowStream;
+    pipeMessageCasePublish(&fixture);
+    const wid_t         sender   = upstream ? 0 : 1;
+    const wid_t         receiver = upstream ? 1 : 0;
+    pipe_window_trace_t trace    = {.upstream = upstream};
+    atomicStorePtrExplicit(&g_pipe_window, &trace, memory_order_release);
+
+    // Worker 0 polls only when this fixture drives it. Stop worker 1 inside
+    // an earlier batch so no pressure signal can explain a source hold.
+    pipe_blocking_barrier_t barrier = {0};
+    if (upstream)
+    {
+        require(sendWorkerMessageForceQueueWithCleanup(1, pipeBlockingBarrier, NULL, &barrier, NULL, NULL) ==
+                    kWorkerMessageSubmitAccepted,
+                "pipe window barrier refused");
+        waitForAtomicBool(&barrier.entered, "pipe window barrier not entered");
+    }
+    require(sendWorkerMessageForceQueueWithCleanup(receiver, pipeSetReceiverBlocked, NULL, &fixture, &fixture, NULL) ==
+                kWorkerMessageSubmitAccepted,
+            "pipe receiver gate refused");
+    pipeOnWorker(sender, pipeSendWindowStream, &fixture, stop ? NULL : &fixture);
+    const uint32_t first = atomicLoadU32Relaxed(&trace.charged);
+    require(first > kPipeTestLow && first <= kPipeTestWindow && ! atomicLoadU32Relaxed(&trace.refunded),
+            "stalled worker did not retain a bounded first batch");
+    if (upstream)
+        atomicStoreExplicit(&barrier.release, true, memory_order_release);
+    pipeWaitForQueue(receiver);
+    pipeWaitForQueue(sender);
+    require(! atomicLoadU32Relaxed(&trace.received) && ! atomicLoadU32Relaxed(&trace.refunded) &&
+                atomicLoadU32Relaxed(&trace.charged) == first && ! atomicLoadRelaxed(&trace.finished),
+            "parking a batch at the receiver returned credit or let the source send more");
+    if (! stop)
+    {
+        pipeOnWorker(receiver, pipeSetReceiverBlocked, &fixture, NULL);
+        for (unsigned i = 0; i < 16 && ! atomicLoadExplicit(&trace.finished, memory_order_acquire); ++i)
+        {
+            pipeWaitForQueue(sender);
+            pipeWaitForQueue(receiver);
+        }
+        require(atomicLoadExplicit(&trace.finished, memory_order_acquire) &&
+                    atomicLoadU32Relaxed(&trace.charged) >= kPipeTestStream,
+                "pipe failed to resume its unsent suffix and Finish without another input");
+    }
+    pipeWaitForQueue(sender);
+    pipeWaitForQueue(receiver);
+    pipeMessageCaseDrainAndDestroy(&fixture);
+    require(atomicLoadU32Relaxed(&trace.refunded) == atomicLoadU32Relaxed(&trace.charged) &&
+                (! stop || (! atomicLoadU32Relaxed(&trace.received) && ! atomicLoadRelaxed(&trace.finished))),
+            "pipe drain lost window credit or delivered canceled input");
+    atomicStorePtrExplicit(&g_pipe_window, NULL, memory_order_release);
+}
+
+/* Three short pieces fill more than half the window without reaching
+ * the receiving line's pressure thresholds. A fourth must wait for credit
+ * alone. On cancellation instead size the fourth for an exact fit. */
+static void pipeSendWindowRecords(void *worker, void *arg1, void *exact, void *unused)
+{
+    discard                      unused;
+    pipe_message_case_fixture_t *fixture = arg1;
+    const uint16_t               padding = bufferpoolGetLargeBufferPadding(lineGetBufferPool(fixture->owned));
+    require(((worker_t *) worker)->wid == 1, "wrong window producer");
+    size_t unit = 0;
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        size_t capacity = kTunnelPayloadHandoffBytes;
+        if (exact && i == 3)
+            capacity -= 4 * (unit - kTunnelPayloadHandoffBytes);
+        // Put the sub-cache-line remainder in aligned padding.
+        const uint16_t extra = (uint16_t) (capacity % kCpuLineCacheSize);
+        sbuf_t        *buf   = sbufCreateWithPadding(capacity - extra, (uint16_t) (padding + extra));
+        if (! i)
+            unit = sbufGetQueueCharge(buf) + tunnelQueuedEventSize();
+        if (exact && i == 3)
+            require(3 * unit + sbufGetQueueCharge(buf) + tunnelQueuedEventSize() == kPipeTestWindow,
+                    "pipe exact-fit fixture geometry changed");
+        sbufSetLength(buf, 1);
+        sbufGetMutablePtr(buf)[0] = (uint8_t) i;
+        tunnelPrevDownstreamPayload(fixture->child, fixture->owned, buf);
+    }
+    pipe_window_trace_t *trace = atomicLoadPtrExplicit(&g_pipe_window, memory_order_acquire);
+    trace->initial             = (uint32_t) (exact ? kPipeTestWindow : 3 * unit);
+    require(atomicLoadU32Relaxed(&trace->charged) == trace->initial && ! atomicLoadU32Relaxed(&trace->refunded),
+            "pipe failed to count backing storage and entry metadata or refused an exact fit");
+}
+
+static input_result_t pipeReceiveWindowRecord(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard              t;
+    pipe_window_trace_t *trace = atomicLoadPtrExplicit(&g_pipe_window, memory_order_acquire);
+    const unsigned       i     = atomicIncU32Relaxed(&trace->received);
+    sbuf_t              *buf   = inputTake(input);
+    require(currentThreadOwnsWorker(0) && i < 4 && sbufGetLength(buf) == 1 && sbufGetRawPtr(buf)[0] == i,
+            "window refill lost a short piece or changed FIFO order");
+    lineReuseBuffer(line, buf);
+    if (i == 2)
+    {
+        // Worker 0 has already forwarded the first two pieces. Observe
+        // the sender before returning the third or polling for more work.
+        pipeWaitForQueue(1);
+        require(atomicLoadU32Relaxed(&trace->charged) > trace->initial,
+                "low-water crossing without a pressure change did not wake the sender");
+    }
+    return kInputReady;
+}
+
+static void pipeRunWindowRecords(bool cancel)
+{
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseCreateWithInit(&fixture, pipeTestStreamInit);
+    fixture.previous->fnPayloadD = pipeReceiveWindowRecord;
+    pipeMessageCasePublish(&fixture);
+    pipe_window_trace_t trace = {0};
+    atomicStorePtrExplicit(&g_pipe_window, &trace, memory_order_release);
+    pipeOnWorker(1, pipeSendWindowRecords, &fixture, cancel ? &fixture : NULL);
+    if (cancel)
+    {
+        fixture.wrapper->onQuiesceRequest(fixture.wrapper, testShutdownContext());
+        fixture.wrapper->onWorkerQuiesce(fixture.wrapper, 0, testShutdownContext());
+        workerMessagesCleanupPending(getWorker(0));
+    }
+    else
+    {
+        pipeWaitForQueue(0);
+        pipeWaitForQueue(1);
+        pipeWaitForQueue(0);
+    }
+    require(atomicLoadU32Relaxed(&trace.received) == (cancel ? 0U : 4U) &&
+                atomicLoadU32Relaxed(&trace.charged) == atomicLoadU32Relaxed(&trace.refunded),
+            "pipe left credit outstanding or delivered a canceled record");
+    pipeMessageCaseDrainAndDestroy(&fixture);
+    atomicStorePtrExplicit(&g_pipe_window, NULL, memory_order_release);
+}
+
 static void pipeRefuseSetup(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard                      worker;
@@ -1689,6 +1911,43 @@ static void pipeRunBlockedBudgetRefusal(void)
                 atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 1,
             "pipe retention refusal lost or duplicated peer cleanup");
     pipeMessageCaseDrainAndDestroy(&fixture);
+}
+
+static void pipeReplayBeyondSourceBudget(void *userdata)
+{
+    pipe_message_case_fixture_t *fixture = userdata;
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        sbuf_t *buf = sbufCreate(kTunnelPayloadHandoffBytes);
+        sbufSetLength(buf, kTunnelPayloadHandoffBytes);
+        memorySet(sbufGetMutablePtr(buf), i, kTunnelPayloadHandoffBytes);
+        require(pipeReplayUpstreamPayload(fixture->child, fixture->borrowed, buf) == (i < 3),
+                "replay did not stop at the source's retention limit");
+        if (i == 2)
+            pipeWaitForQueue(1); // No outstanding post can notice Abort for the parked receiver.
+    }
+}
+
+static void pipeRunSourceBudgetRefusal(void)
+{
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseCreateWithInit(&fixture, pipeTestStreamInit);
+    pipeMessageCasePublish(&fixture);
+    pipeOnWorker(1, pipeSetReceiverBlocked, &fixture, &fixture);
+    pipeWaitForQueue(0);
+    require(lineTryRebindBudget(fixture.wrapper, fixture.borrowed, true, NULL, 0), "source ceiling refused");
+    pipe_window_trace_t trace = {.upstream = true};
+    atomicStorePtrExplicit(&g_pipe_window, &trace, memory_order_release);
+    require(tunnelRunRoot(fixture.child, fixture.borrowed, pipeReplayBeyondSourceBudget, &fixture),
+            "replay root refused");
+    pipeWaitForQueue(1);
+    require(! lineIsAlive(fixture.borrowed) && fixture.borrowed->failure.cause == kLineFailureCapacity &&
+                atomicLoadRelaxed(&g_pipe_owned_finish_count) == 1 &&
+                ! atomicLoadRelaxed(&g_pipe_owned_payload_count) &&
+                atomicLoadU32Relaxed(&trace.charged) == atomicLoadU32Relaxed(&trace.refunded),
+            "source retention refusal stranded a parked companion or its credit");
+    pipeMessageCaseDrainAndDestroy(&fixture);
+    atomicStorePtrExplicit(&g_pipe_window, NULL, memory_order_release);
 }
 
 #ifdef WW_WORKER_MESSAGE_LINK_WRAP
@@ -1765,14 +2024,32 @@ static void pipeRunBlockedFinish(bool expire)
 
 static void pipePostBeforeFinish(void *worker, void *arg1, void *finish, void *unused)
 {
-    discard                      unused;
     pipe_message_case_fixture_t *fixture  = arg1;
     const bool                   borrowed = ((worker_t *) worker)->wid == 0;
     tunnel_t                    *sender   = borrowed ? fixture->previous : fixture->child;
     line_t                      *line     = borrowed ? fixture->borrowed : fixture->owned;
+    const bool                   full     = finish && *(const bool *) finish;
+    if (full)
+        pipeSendWindowStream(worker, fixture, NULL, unused);
     (borrowed ? tunnelNextUpstreamPayload : tunnelPrevDownstreamPayload)(sender, line, pipeTestPayload(NULL));
+    if (full)
+        require(tunnelInputHasItem(fixture->wrapper, line, borrowed) &&
+                    tunnelReceiverPayloadPending(fixture->wrapper, line, borrowed),
+                "expected an unsent stream suffix and a later queued write before Finish");
     if (finish)
         tunnelCloseFrom(sender, line);
+}
+
+static input_result_t pipeReceiveFinalUpload(tunnel_t *t, line_t *line, input_t *input)
+{
+    const unsigned offset = atomicLoadRelaxed(&g_pipe_pressure_received);
+    if (offset == kPipeTestStream)
+        return (lineGetWID(line) ? pipeTestOwnedPayload : pipeTestBorrowedPayload)(t, line, input);
+    require(atomicLoadRelaxed(&g_pipe_pressure_resumes) == 1 && inputLength(input) <= kPipeTestStream - offset,
+            "final upload passed the ACK hold or lost its queued tail");
+    atomicStoreRelaxed(&g_pipe_pressure_received, offset + (unsigned) inputLength(input));
+    inputDrop(input);
+    return kInputReady;
 }
 
 static void pipeResumeForAck(tunnel_t *t, line_t *line)
@@ -1795,12 +2072,20 @@ static void pipeResumeForAckWithPressure(tunnel_t *t, line_t *line)
     tunnelHoldPressure(t, line, lineGetWID(line) != 0);
 }
 
-static void pipeRunDepartedReader(bool upstream, bool consumer_paused)
+static void pipeRunDepartedReader(bool upstream, bool consumer_paused, bool full)
 {
     pipe_message_case_fixture_t fixture;
-    pipeMessageCaseCreate(&fixture);
-    fixture.child->fnFinishU    = pipeRequirePayloadBeforeOwnedFinish;
-    fixture.previous->fnFinishD = pipeRequirePayloadBeforeBorrowedFinish;
+    pipeMessageCaseCreateWithInit(&fixture, full ? pipeTestStreamInit : pipeTestOwnedInit);
+    if (full)
+    {
+        atomicStoreRelaxed(&g_pipe_pressure_received, 0);
+        if (upstream)
+            fixture.child->fnPayloadU = pipeReceiveFinalUpload;
+        else
+            fixture.previous->fnPayloadD = pipeReceiveFinalUpload;
+    }
+    fixture.child->fnFinishU         = pipeRequirePayloadBeforeOwnedFinish;
+    fixture.previous->fnFinishD      = pipeRequirePayloadBeforeBorrowedFinish;
     fixture.child->onRetryDownstream = fixture.previous->onRetryUpstream =
         consumer_paused ? pipeResumeForAckWithPressure : pipeResumeForAck;
     atomicStoreRelaxed(&g_pipe_pressure_resumes, 0);
@@ -1816,7 +2101,11 @@ static void pipeRunDepartedReader(bool upstream, bool consumer_paused)
     pipeOnWorker(receiver, pipeCheckSourceHold, &fixture, &fixture);
     require(! atomicLoadRelaxed(&g_pipe_pressure_resumes), "a parked reply did not hold the surviving producer");
 
-    pipeOnWorker(sender, pipePostBeforeFinish, &fixture, &fixture);
+    // At a full window the queued tail blocks Finish. The sealed reply
+    // edge must wake the ACK reader before that Finish can be delivered.
+    pipeOnWorker(sender, pipePostBeforeFinish, &fixture, &full);
+    if (full)
+        pipeWaitForTurn(sender);
     pipeWaitForQueue(receiver);
     pipeWaitForTurn(receiver);
     require(atomicLoadRelaxed(&g_pipe_pressure_resumes) == 1,
@@ -1829,11 +2118,42 @@ static void pipeRunDepartedReader(bool upstream, bool consumer_paused)
         pipeWaitForTurn(receiver);
     }
     pipeWaitForQueue(sender);
+    if (full)
+    {
+        // The ACK releases the first batch. Its credit sends the suffix,
+        // the queued tail and finally Finish back across the pipe.
+        pipeWaitForQueue(receiver);
+        pipeWaitForTurn(receiver);
+        pipeWaitForQueue(sender);
+        require(atomicLoadRelaxed(&g_pipe_pressure_received) == kPipeTestStream,
+                "reader departure stranded the full-window upload");
+    }
     require(atomicLoadRelaxed(&g_pipe_owned_payload_count) == upstream &&
                 atomicLoadRelaxed(&g_pipe_borrowed_payload_count) == ! upstream &&
                 atomicLoadRelaxed(&g_pipe_owned_finish_count) == upstream &&
                 atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == ! upstream,
             "pipe lost the final upload or Finish, or reflected a reply to the departed reader");
+    pipeMessageCaseDrainAndDestroy(&fixture);
+}
+
+static void pipeRunCrossedFinish(void)
+{
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseCreateWithInit(&fixture, pipeTestStreamInit);
+    pipeMessageCasePublish(&fixture);
+    pipeOnWorker(0, pipeSetReceiverBlocked, &fixture, &fixture);
+    pipeOnWorker(1, pipeSetReceiverBlocked, &fixture, &fixture);
+    pipeOnWorker(0, pipeSendWindowStream, &fixture, NULL);
+    pipeOnWorker(1, pipeSendWindowStream, &fixture, &fixture);
+    // Both readers leave before worker zero polls the reverse direction.
+    tunnelCloseFrom(fixture.previous, fixture.borrowed);
+    pipeWaitForQueue(0);
+    pipeWaitForQueue(1);
+    pipeWaitForQueue(0);
+    require(! lineIsAlive(fixture.borrowed) && ! fixture.borrowed->aborting &&
+                atomicLoadU32Relaxed(&fixture.borrowed->allocation_refs) == 1 &&
+                ! atomicLoadRelaxed(&g_pipe_owned_finish_count) && ! atomicLoadRelaxed(&g_pipe_borrowed_finish_count),
+            "crossed Finish retained a blocked sender or aborted a departed reader");
     pipeMessageCaseDrainAndDestroy(&fixture);
 }
 
@@ -2035,18 +2355,34 @@ static void pipeRunQuiescedMigration(void)
 
 static line_t *pipe_migration_source;
 
+enum
+{
+    kMigrationTail   = 3,
+    kMigrationPrefix = kPipeTestStream - kMigrationTail
+};
+
 /* A carrier can submit two reads on a service line before that line runs.
  * The first read identifies a session on another worker. */
-static void pipeSubmitMigrationBatch(tunnel_t *owner, line_t *carrier)
+static void pipeSubmitMigrationReads(tunnel_t *owner, line_t *carrier, unsigned prefix)
 {
-    const unsigned lengths[] = {44, 3};
+    const unsigned lengths[] = {prefix, kMigrationTail};
     for (unsigned i = 0; i < ARRAY_SIZE(lengths); ++i)
     {
-        sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(carrier));
+        sbuf_t *buf = bufferpoolGetBestFit(lineGetBufferPool(carrier), lengths[i], 0);
         memorySet(sbufGetMutablePtr(buf), 'A' + i, lengths[i]);
         sbufSetLength(buf, lengths[i]);
         tunnelNextUpstreamPayload(owner, pipe_migration_source, buf);
     }
+}
+
+static void pipeSubmitMigrationBatch(tunnel_t *owner, line_t *carrier)
+{
+    pipeSubmitMigrationReads(owner, carrier, 44);
+}
+
+static void pipeSubmitWindowMigration(tunnel_t *owner, line_t *carrier)
+{
+    pipeSubmitMigrationReads(owner, carrier, kMigrationPrefix);
 }
 
 static input_result_t pipeMigrateDuringBatch(tunnel_t *t, line_t *line, input_t *input)
@@ -2059,7 +2395,7 @@ static input_result_t pipeMigrateDuringBatch(tunnel_t *t, line_t *line, input_t 
         return kInputReady;
     }
     const unsigned index = atomicLoadRelaxed(&g_pipe_owned_payload_count);
-    require(index < 2 && sbufGetLength(buf) == (index == 0 ? 44 : 3),
+    require(index < 2 && sbufGetLength(buf) == (index == 0 ? 44 : kMigrationTail),
             "a queued carrier delivery overtook the migration prefix");
     for (unsigned i = 0; i < sbufGetLength(buf); ++i)
         require(sbufGetRawPtr(buf)[i] == 'A' + index, "migration changed carrier bytes");
@@ -2084,6 +2420,80 @@ static void pipeRunMigrationBatch(void)
     pipeReleaseObserved(carrier);
     pipe_migration_source = NULL;
     pipeMessageCaseDrainAndDestroy(&fixture);
+}
+
+static input_result_t pipeMigrateWindowStream(tunnel_t *t, line_t *line, input_t *input)
+{
+    if (! pipeIsCompanion(t, line))
+    {
+        stream_input_t *stream = inputStream(input);
+        require(stream && streamAvailable(stream) == kMigrationPrefix && pipeTo(t, line, 1),
+                "failed to migrate the large TCP prefix");
+        require(pipeReplayUpstreamInput(t, line, stream), "failed to admit the complete migration prefix");
+        return kInputReady;
+    }
+
+    pipe_window_trace_t *trace  = atomicLoadPtrExplicit(&g_pipe_window, memory_order_acquire);
+    sbuf_t              *buf    = inputTake(input);
+    const size_t         offset = atomicLoadU32Relaxed(&trace->received);
+    const size_t         length = sbufGetLength(buf);
+    require(length && length <= kTunnelPayloadHandoffBytes && length <= kPipeTestStream - offset &&
+                ! atomicLoadRelaxed(&trace->finished),
+            "migration exceeded a stream handoff or delivered after Finish");
+    const uint8_t *bytes = sbufGetRawPtr(buf);
+    for (size_t i = 0; i < length; ++i)
+        require(bytes[i] == (offset + i < kMigrationPrefix ? 'A' : 'B'),
+                "later carrier input overtook a migration prefix waiting for credit");
+    atomicStoreU32Relaxed(&trace->received, (uint32_t) (offset + length));
+    lineReuseBuffer(line, buf);
+    return kInputReady;
+}
+
+static void pipeRunWindowMigration(void)
+{
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseCreateWithInit(&fixture, pipeTestStreamInit);
+    fixture.previous->fnEstD    = pipeSubmitWindowMigration;
+    fixture.child->fnPayloadU   = pipeMigrateWindowStream;
+    fixture.child->fnFinishU    = pipeFinishWindowStream;
+    pipe_migration_source       = fixture.borrowed;
+    line_t             *carrier = pipeTestCreateSourceLine(fixture.chain);
+    pipe_window_trace_t trace   = {.upstream = true};
+    atomicStorePtrExplicit(&g_pipe_window, &trace, memory_order_release);
+
+    /* The companion cannot return any credit before the later read and
+     * Finish are both waiting behind the unsent part of the first read. */
+    pipe_blocking_barrier_t barrier = {0};
+    require(sendWorkerMessageForceQueueWithCleanup(1, pipeBlockingBarrier, NULL, &barrier, NULL, NULL) ==
+                kWorkerMessageSubmitAccepted,
+            "migration barrier refused");
+    waitForAtomicBool(&barrier.entered, "migration barrier not entered");
+    tunnelPrevDownstreamEst(fixture.wrapper, carrier);
+    const uint32_t first = atomicLoadU32Relaxed(&trace.charged);
+    require(first > kPipeTestLow && first <= kPipeTestWindow && ! atomicLoadU32Relaxed(&trace.refunded) &&
+                tunnelReceiverPayloadPending(fixture.wrapper, fixture.borrowed, true) &&
+                tunnelConsumerPaused(fixture.previous, fixture.borrowed, true),
+            "a stalled migration did not hold later input behind its bounded prefix");
+    tunnelCloseFrom(fixture.previous, fixture.borrowed);
+    atomicStoreExplicit(&barrier.release, true, memory_order_release);
+    for (unsigned i = 0; i < 16 && ! atomicLoadExplicit(&trace.finished, memory_order_acquire); ++i)
+    {
+        pipeWaitForQueue(1);
+        pipeWaitForQueue(0);
+    }
+    pipeWaitForQueue(1);
+    pipeWaitForQueue(0);
+    require(atomicLoadExplicit(&trace.finished, memory_order_acquire) && ! lineIsAlive(fixture.borrowed) &&
+                ! fixture.borrowed->aborting && ! atomicLoadRelaxed(&g_pipe_borrowed_finish_count),
+            "migration failed to resume its prefix, later read and ordered Finish");
+    tunnelCloseFrom(fixture.previous, carrier);
+    pipeReleaseObserved(carrier);
+    pipe_migration_source = NULL;
+    pipeMessageCaseDrainAndDestroy(&fixture);
+    require(atomicLoadU32Relaxed(&trace.charged) >= kPipeTestStream &&
+                atomicLoadU32Relaxed(&trace.charged) == atomicLoadU32Relaxed(&trace.refunded),
+            "migration skipped or leaked sender credit");
+    atomicStorePtrExplicit(&g_pipe_window, NULL, memory_order_release);
 }
 
 static void pipeRunUnpaired(void)
@@ -2174,8 +2584,13 @@ static atomic_uint g_pipe_parked_deliveries;
 
 static size_t pipeDatagramLength(unsigned n)
 {
-    // Synthetic whole records can exceed the stream handoff size.
-    return n == 0 ? 0 : n == kPipeParkedInputs - 1 ? kTunnelPayloadHandoffBytes + 1U : 1U;
+    // The prefix never reaches low water. The final whole record fits
+    // on its own and has to wait for the prefix to drain.
+    if (n == kPipeParkedInputs - 2)
+        return kTunnelPayloadHandoffBytes / 2;
+    if (n == kPipeParkedInputs - 1)
+        return kPipeTestWindow - kTunnelPayloadHandoffBytes / 4;
+    return n == 0 ? 0 : 1;
 }
 
 static input_result_t pipeCheckParkedPayload(tunnel_t *t, line_t *line, input_t *input)
@@ -2235,21 +2650,45 @@ static void pipeRunParkedDatagrams(bool upstream, bool flexible)
     fixture.child->fnPayloadU    = pipeCheckParkedPayload;
     fixture.previous->fnPayloadD = pipeCheckParkedPayload;
     pipeMessageCasePublish(&fixture);
-    const wid_t sender   = upstream ? 0 : 1;
-    const wid_t receiver = upstream ? 1 : 0;
+    const wid_t         sender   = upstream ? 0 : 1;
+    const wid_t         receiver = upstream ? 1 : 0;
+    pipe_window_trace_t trace    = {.upstream = upstream};
+    atomicStorePtrExplicit(&g_pipe_window, &trace, memory_order_release);
     atomicStoreRelaxed(&g_pipe_parked_deliveries, 0);
     pipeOnWorker(receiver, pipeSetReceiverBlocked, &fixture, &fixture);
     pipeWaitForQueue(sender);
     pipeOnWorker(sender, pipeSendDatagrams, &fixture, NULL);
     pipeWaitForQueue(receiver);
-    require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == 0, "receiver ignored input hold on datagrams");
+    const uint32_t first = atomicLoadU32Relaxed(&trace.charged);
+    require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == 0 && first > 0 && first < kPipeTestLow &&
+                ! atomicLoadU32Relaxed(&trace.refunded),
+            "pipe split a waiting datagram or released its parked prefix");
     pipeOnWorker(receiver, pipeSetReceiverPaused, &fixture, &fixture);
     pipeWaitForTurn(receiver);
     require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == 0, "advisory pressure released the empty datagram");
     pipeResumeReceiver(receiver, &fixture);
     pipeWaitForTurn(receiver);
     pipeWaitForQueue(sender);
-    require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == kPipeParkedInputs, "parked payload was lost");
+    pipeWaitForQueue(receiver);
+    pipeWaitForQueue(sender);
+    require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == kPipeParkedInputs &&
+                atomicLoadU32Relaxed(&trace.charged) > kPipeTestWindow &&
+                atomicLoadU32Relaxed(&trace.refunded) == atomicLoadU32Relaxed(&trace.charged),
+            "releasing the consumer stranded a whole datagram or its credit");
+
+    if (! upstream)
+    {
+        // Worker 0 has not polled. This time no receiver hold changes.
+        // Only the refund to zero can wake worker 1 for the large record.
+        atomicStoreRelaxed(&g_pipe_parked_deliveries, 0);
+        pipeOnWorker(1, pipeSendDatagrams, &fixture, NULL);
+        pipeWaitForQueue(0);
+        pipeWaitForQueue(1);
+        pipeWaitForQueue(0);
+        pipeWaitForQueue(1);
+        require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == kPipeParkedInputs,
+                "a whole datagram needed another arrival to wake an empty window");
+    }
 
     /* Leave another batch parked for owner-worker cleanup. */
     pipeOnWorker(receiver, pipeSetReceiverPaused, &fixture, &fixture);
@@ -2257,13 +2696,46 @@ static void pipeRunParkedDatagrams(bool upstream, bool flexible)
     pipeOnWorker(sender, pipeSendDatagrams, &fixture, NULL);
     pipeWaitForQueue(receiver);
     pipeMessageCaseDrainAndDestroy(&fixture);
-    require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == kPipeParkedInputs, "Stop delivered a parked payload");
+    require(atomicLoadRelaxed(&g_pipe_parked_deliveries) == kPipeParkedInputs &&
+                atomicLoadU32Relaxed(&trace.charged) == atomicLoadU32Relaxed(&trace.refunded),
+            "Stop delivered a parked datagram or retained its credit");
+    atomicStorePtrExplicit(&g_pipe_window, NULL, memory_order_release);
+}
+
+static void pipeCheckDatagramAbort(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
+{
+    require(reason == kLineCleanupAbort && line->failure.cause == kLineFailureCapacity,
+            "oversized datagram did not propagate a capacity Abort");
+    pipeTestClearChild(t, line, reason);
+}
+
+static void pipeRunOversizedDatagram(bool flexible)
+{
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseCreateWithInit(&fixture, flexible ? pipeTestFlexibleInit : pipeTestDatagramInit);
+    fixture.child->onLineCleanup = pipeCheckDatagramAbort;
+    pipeMessageCasePublish(&fixture);
+    // A one-byte record can still own storage larger than the whole window.
+    sbuf_t *buf = sbufCreate(kPipeTestWindow + 1U);
+    sbufSetLength(buf, 1);
+    sbufGetMutablePtr(buf)[0] = 1;
+    atomic_uint releases      = 0;
+    watchBufferDisposal(buf, &releases);
+    tunnelNextUpstreamPayload(fixture.previous, fixture.borrowed, buf);
+    pipeWaitForQueue(1);
+    require(! lineIsAlive(fixture.borrowed) && fixture.borrowed->failure.cause == kLineFailureCapacity &&
+                atomicLoadRelaxed(&releases) == 1 && ! atomicLoadRelaxed(&g_pipe_owned_payload_count) &&
+                atomicLoadRelaxed(&g_pipe_owned_finish_count) == 1 &&
+                atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 1,
+            "oversized datagram was delivered, leaked or left a peer waiting");
+    pipeMessageCaseDrainAndDestroy(&fixture);
 }
 
 void testPipePausedReceiverReplay(void)
 {
     pipeRunUnpaired();
     pipeRunMigrationBatch();
+    pipeRunWindowMigration();
     pipeRunQuiescedMigration();
     pipeRunCanceledInit();
     pipeRunStalledDrain();
@@ -2275,7 +2747,14 @@ void testPipePausedReceiverReplay(void)
     pipeRunBlockedReceiver(false, false);
     pipeRunBlockedReceiver(true, true);
     pipeRunBlockedReceiver(false, true);
+    pipeRunWindowStream(true, false);
+    pipeRunWindowStream(false, false);
+    pipeRunWindowStream(true, true);
+    pipeRunWindowStream(false, true);
+    pipeRunWindowRecords(false);
+    pipeRunWindowRecords(true);
     pipeRunBlockedBudgetRefusal();
+    pipeRunSourceBudgetRefusal();
     pipeRunRetainedPrefix(true);
     pipeRunRetainedPrefix(false);
 #ifdef WW_WORKER_MESSAGE_LINK_WRAP
@@ -2283,14 +2762,19 @@ void testPipePausedReceiverReplay(void)
 #endif
     pipeRunBlockedFinish(false);
     pipeRunBlockedFinish(true);
-    pipeRunDepartedReader(true, false);
-    pipeRunDepartedReader(false, false);
-    pipeRunDepartedReader(true, true);
-    pipeRunDepartedReader(false, true);
+    pipeRunDepartedReader(true, false, false);
+    pipeRunDepartedReader(false, false, false);
+    pipeRunDepartedReader(true, true, false);
+    pipeRunDepartedReader(false, true, false);
+    pipeRunDepartedReader(true, false, true);
+    pipeRunDepartedReader(false, false, true);
+    pipeRunCrossedFinish();
     pipeRunParkedDatagrams(true, false);
     pipeRunParkedDatagrams(false, false);
     pipeRunParkedDatagrams(true, true);
     pipeRunParkedDatagrams(false, true);
+    pipeRunOversizedDatagram(false);
+    pipeRunOversizedDatagram(true);
     pipeRunReceiverReplay(true);
     pipeRunReceiverReplay(false);
     pipeRunParkedReceiverClose(true);

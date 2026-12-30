@@ -221,6 +221,21 @@ input_t *tunnelInput(tunnel_t *self, line_t *line, bool up)
     return frame->opened[up] ? &frame->views[up] : openInput(frame, up, NULL, false);
 }
 
+bool tunnelStagePipeInput(tunnel_t *wrapper, line_t *line, bool up, sbuf_t *piece)
+{
+    assert(wrapper->is_pipe_wrapper && lineTunnelIsAttached(line, wrapper));
+    // Migration can run inside the child after its wrapper has handed
+    // off the entire item. The old view must be empty on return. Keep
+    // the prefix before any later carrier arrivals queued at the wrapper.
+    const tunnel_dispatch_frame_t *frame = activeFrame(&dispatchWorker(line)->dispatch, line, wrapper);
+    assert(! frame || ! frame->opened[up] || ! inputHasItem(&frame->views[up]));
+    discard frame;
+    input_t saved;
+    dispatchInputOpen(&saved, wrapper, line, up, false, piece, getHRTimeUs(), false);
+    dispatchInputClose(&saved, ! line->aborting);
+    return ! line->aborting;
+}
+
 static void closeInputs(tunnel_dispatch_frame_t *frame)
 {
     line_t   *line = frame->line;

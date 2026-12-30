@@ -26,7 +26,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 # Total number of audited Category-D conversions. The manifest must account for
 # every one of them.
-EXPECTED_TOTAL_ABORTS = 177
+EXPECTED_TOTAL_ABORTS = 178
 
 
 # ---------------------------------------------------------------------------
@@ -316,10 +316,12 @@ MANIFEST = [
      "only an unregistered, unattached line with its sole initial hold permits raw release"),
     ("ww/net/packet_tunnel.c", "packettunnelLifecycleAnchorPublish", 3, "LOGF",
      "runtime packet-line invariant: lifecycle-anchor publication must keep the worker packet line alive"),
+    ("ww/net/pipe_tunnel.c", "pipeRefund", 1, "LOGF",
+     "runtime accounting invariant: a pipe cannot return more than its outstanding window charge"),
     ("ww/net/pipe_tunnel.c", "pipePairRef", 1, "LOGF",
      "runtime reference invariant: PipeTunnel pair reference is dead or overflowed"),
     ("ww/net/pipe_tunnel.c", "pipePairUnref", 2, "LOGF",
-     "runtime ownership invariant: PipeTunnel pair underflow or final release while attached"),
+     "runtime ownership invariant: PipeTunnel pair underflow or final release while attached or charged"),
     ("ww/net/pipe_tunnel.c", "pipePairMaybeUnregister", 1, "LOGF",
      "runtime list invariant: PipeTunnel pair registry head mismatch"),
     ("ww/net/pipe_tunnel.c", "pipePairDetach", 1, "LOGF",

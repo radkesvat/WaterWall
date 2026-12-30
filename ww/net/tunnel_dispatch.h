@@ -19,6 +19,11 @@ void tunnelDispatchDrain(worker_t *worker);
 void dispatchRecordFailure(line_t *line, tunnel_t *source, line_failure_t cause, line_failure_direction_t direction,
                            int error);
 
+/* A PipeTunnel can take a whole arrival before discovering that one
+ * of its pieces must wait. Stage that owned piece in the wrapper's WW
+ * cursor, ahead of later submissions. Takes ownership on every result. */
+WW_MUST_USE bool tunnelStagePipeInput(tunnel_t *wrapper, line_t *line, bool upstream, sbuf_t *piece);
+
 /* Independent root available, regardless of queued events or admission. */
 bool tunnelDispatchCanStartRoot(const line_t *line);
 

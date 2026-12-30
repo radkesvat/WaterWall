@@ -35,6 +35,8 @@ void pipetunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
  * A source transport's outstanding write
  * hold applies to the companion before Init. Each worker parks data until
  * its consumer is available and publishes its own hold to the other worker.
+ * A separate allowance per direction covers posted and parked pieces.
+ * Unsent pieces wait on the source line under its normal input limit.
  *
  * Both wrapper and child have already joined this transport. On success
  * transfer delivered stream bytes through pipeReplayUpstreamInput(), an
@@ -68,8 +70,8 @@ bool pipeIsCompanion(tunnel_t *child, line_t *line);
 /**
  * Replay one saved upstream payload on the borrowed line's worker immediately
  * after a successful pipeTo() or a true return from the preceding replay.
- * Post this prefix to the destination inbox before later source deliveries
- * can enter the wrapper. A refused post closes through the wrapper's owner.
+ * Keep this prefix ahead of later source deliveries even when the pipe is
+ * full. A refused worker post closes through the wrapper's owner.
  * Ownership of the payload transfers on every call. A true return allows the
  * caller to submit the next piece immediately without an intervening callback.
  * On false, release the remaining locally owned pieces.
@@ -93,7 +95,7 @@ static inline bool pipeReplayUpstreamInput(tunnel_t *child, line_t *line, stream
 
 /* A saved stream prefix can span more than one dispatch allowance.
  * Transfer every piece before later carrier input, honoring the wrapper's
- * permission after each post. Consumes the buffer on both outcomes.
+ * permission after each piece. Consumes the buffer on both outcomes.
  * Datagram callers always use pipeReplayUpstreamPayload() for a whole record. */
 static inline bool pipeReplayUpstreamPieces(tunnel_t *child, line_t *line, sbuf_t *buf)
 {
