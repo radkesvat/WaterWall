@@ -565,6 +565,28 @@ void tunnelMakeTransparent(tunnel_t *self, line_t *line);
 
 /* Stop work immediately. Forced cleanup waits for active callbacks. */
 void tunnelFailLine(tunnel_t *self, line_t *line);
+void tunnelFailLineWithCause(tunnel_t *self, line_t *line, line_failure_t cause, int error);
+
+/* Explicit promises on one selected TCP stream. A relay can abandon
+ * uploads without signaling independent success. Only the protocol
+ * owning a live, uncommitted request may answer. Set before the next Init. */
+typedef enum
+{
+    kOpenFailureStop,
+    kOpenFailureRelay,
+    kOpenFailureAnswer
+} tunnel_open_failure_role_t;
+
+void tunnelSetOpenFailureRole(tunnel_t *self, line_t *line, tunnel_open_failure_role_t role);
+
+/* Endpoint only, on a proven DNS, setup or dial failure before any
+ * application write. Detach terminal I/O first. True owns settlement
+ * (including a competing Abort), so return immediately. On false apply
+ * the original failure policy. Either result records the diagnosis. */
+WW_MUST_USE bool tunnelTryRejectOpen(tunnel_t *self, line_t *line, line_failure_t cause, int error);
+
+/* Only the answering slot's downstream Finish sees the opening result. */
+line_failure_t tunnelOpenFailure(tunnel_t *self, line_t *line);
 
 /* Borrow this slot's delivered input for the current protected callback,
  * including Finish and authorized drains. Neither view survives return.

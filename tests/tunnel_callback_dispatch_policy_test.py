@@ -48,7 +48,7 @@ DISPATCH_NAME = (
     r"dispatch(?:Input\w+|ResumeInput|ApplyInputResult)|"
     r"dispatchFlow\w*|dispatchMayRun|dispatchProducerHeld|dispatchSetInputGate|"
     r"dispatchCancelWakes|dispatchAdmitsNormal|inputDrainable|"
-    r"dispatch(?:Worker|Schedule(?:Action)?|Abort|RequestBoundary|IsPressure|Notify)|"
+    r"dispatch(?:Worker|Schedule(?:Action)?|Abort|FailInput|RecordFailure|CountFailure|ReportFailures|RequestBoundary|IsPressure|Notify)|"
     r"dispatch(?:FirstEvent|Enqueue|Unlink(?:Event)?|ReleaseBindings)|"
     r"dispatchUpdate(?:Input|ProducerLimits)|"
     r"dispatch(?:RunCallback|RunProgress|WakeProgress|RefreshProgress|CancelProgress|ReleaseInput|RevokeSlot)"
@@ -69,7 +69,8 @@ OWNER_HELPER = (
     r"tunnel(?:Hold|Release)(?:Upstream|Downstream)?Input|"
     r"tunnel(?:Produce|Write)(?:Upstream|Downstream)?|tunnelYield(?:Upstream|Downstream)?Producer|"
     r"tunnelCancel(?:Upstream|Downstream)?Retry|"
-    r"tunnel(?:CloseFrom|CloseSide|CloseAfterInput|FailLine|MakeTransparent|DeferFinish|CompleteFinish)|"
+    r"tunnel(?:CloseFrom|CloseSide|CloseAfterInput|FailLine(?:WithCause)?|MakeTransparent|DeferFinish|CompleteFinish)|"
+    r"tunnel(?:TryRejectOpen|SetOpenFailureRole|OpenFailure)|"
     r"tunnel(?:StartCloseDeadline|RequestTurn|CancelNotify|Notified|PressureChanged|RetainDrain)|"
     r"tunnelNotify(?:Pending|Delivery(?:OrParked)?|Idle|Init|Pressure|Capacity|Writable|GateOpen|ReaderGone|OutputSealed)"
 )
@@ -561,6 +562,10 @@ def check_examples():
         ("tunnelYieldInput(t, l, up); return kInputBlocked;", []),
         ("tunnelInputHasItem(t, l, up); inputForward(input);", []),
         ("tunnelFailLine(self, l);", []),
+        ("tunnelFailLineWithCause(t->next, l, cause, 0);", [(1, "tunnelFailLineWithCause")]),
+        ("tunnelSetOpenFailureRole(t->prev, l, role);", [(1, "tunnelSetOpenFailureRole")]),
+        ("tunnelTryRejectOpen(t->next, l, cause, 0);", [(1, "tunnelTryRejectOpen")]),
+        ("tunnelOpenFailure(t->prev, l);", [(1, "tunnelOpenFailure")]),
         ("tunnel_flow_state_t *x = slotFlow(l, t, d);", [(1, "tunnel_flow_state_t"), (1, "slotFlow")]),
         ("dispatchSetInputGate(l, t, d, kInputHold, true);", [(1, "dispatchSetInputGate"), (1, "kInputHold")]),
         ("if (slot->gates & kInputReplay) return;", [(1, "kInputReplay")]),

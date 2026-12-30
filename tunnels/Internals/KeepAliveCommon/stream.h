@@ -90,7 +90,7 @@ static inline uint8_t keepaliveRead(tunnel_t *t, line_t *line, keepalive_reader_
                      length,
                      (unsigned) kKeepAliveFrameTypeSize,
                      (unsigned) kKeepAliveMaxFrameBodyLength);
-                tunnelFailLine(t, line);
+                tunnelFailLineWithCause(t, line, kLineFailureProtocol, 0);
                 return 0;
             }
             reader->kind      = header[kKeepAliveFrameLengthSize];

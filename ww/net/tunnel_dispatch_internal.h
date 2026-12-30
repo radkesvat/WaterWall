@@ -52,6 +52,7 @@ typedef struct tunnel_dispatch_entry_s
     uint64_t                  sequence, time_us, delivery_ms;
     tunnel_flow_kind_t        kind;
     slot_transition_t         transition;
+    line_failure_t            rejected_open; // Follows only this downstream Finish to its answering slot.
     bool                      upstream, packet_reply, release_line;
 } tunnel_dispatch_entry_t;
 
@@ -100,6 +101,10 @@ typedef struct line_dispatch_slot_s
     tunnel_t                *target; // Owner for queued work and callbacks. NULL until first use.
     uint64_t                 finish_time_ms;
     slot_finish_t            finish;
+
+    tunnel_open_failure_role_t open_role;
+    line_failure_t             rejected_open; // Pending endpoint action or the Finish currently being handled.
+
     uint8_t                  next_turn;
     bool                     init_held, hold_uploads, finish_upstream, local_eof;
     bool                     observed_finish, cancel_drain, cleaning, close;
@@ -173,8 +178,16 @@ static inline bool dispatchAdmitsNormal(const worker_t *worker)
 
 worker_t *dispatchWorker(const line_t *line);
 void      dispatchSchedule(worker_t *worker, line_t *line);
-void      dispatchAbort(line_t *line);
 void      dispatchRequestBoundary(worker_t *worker);
+
+void dispatchAbort(line_t *line, tunnel_t *source, line_failure_t cause, line_failure_direction_t direction, int error);
+void dispatchCountFailure(worker_t *worker, const line_t *line);
+void dispatchReportFailures(worker_t *worker);
+
+static inline void dispatchFailInput(line_t *line, tunnel_t *source, bool up, line_failure_t cause)
+{
+    dispatchAbort(line, source, cause, up ? kLineFailureUpload : kLineFailureDownload, 0);
+}
 
 void                     resetDispatchSlot(line_dispatch_slot_t *slot);
 void                     resetIdlePacketSlot(line_t *line, line_dispatch_slot_t *slot);

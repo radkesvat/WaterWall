@@ -23,6 +23,12 @@
 static int (*direct_stream_send_hook)(wio_t *io, const char *data, int length);
 static void (*after_direct_send_hook)(wio_t *io);
 static int next_send_error;
+static int next_connect_error;
+
+void wioIocpTestFailNextConnect(int error)
+{
+    next_connect_error = error;
+}
 
 void wioIocpTestFailNextSend(int error)
 {
@@ -955,9 +961,8 @@ static void dispatch_connect(wio_t *io, woverlapped_t *record)
     }
     if (err != 0)
     {
-        io->error = err;
         recordRetire(record);
-        wioClose(io);
+        wioFailConnect(io, err);
         return;
     }
 
@@ -1338,8 +1343,18 @@ int wioConnect(wio_t *io)
     record->fd = wioGetFD(io);
 
     recordMarkPosted(record);
-    const BOOL connect_posted =
-        ConnectEx(wioGetFD(io), io->peeraddr, (int) SOCKADDR_LEN(io->peeraddr), NULL, 0, &dwbytes, &record->ovlp);
+    BOOL connect_posted;
+#if defined(WATERWALL_IOCP_TEST_HOOKS)
+    if (next_connect_error != 0)
+    {
+        WSASetLastError(next_connect_error);
+        next_connect_error = 0;
+        connect_posted     = FALSE;
+    }
+    else
+#endif
+        connect_posted =
+            ConnectEx(wioGetFD(io), io->peeraddr, (int) SOCKADDR_LEN(io->peeraddr), NULL, 0, &dwbytes, &record->ovlp);
     if (connect_posted != TRUE)
     {
         int err = WSAGetLastError();
@@ -1348,8 +1363,8 @@ int wioConnect(wio_t *io)
             printError("ConnectEx error: %d\n", err);
             recordUnpost(record);
             recordRetire(record);
-            connect_error = err;
-            goto error;
+            wioFailConnect(io, err);
+            return err;
         }
     }
     io->connecting = 1;

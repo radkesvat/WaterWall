@@ -103,6 +103,8 @@ void     wioIocpTestSetAfterDirectSendHook(void (*hook)(wio_t *io));
 // the rollback of a published send record without exhausting native resources.
 void wioIocpTestFailNextAssociation(int error);
 void wioIocpTestFailNextSend(int error);
+// Fail ConnectEx immediately after the operation is attached and marked posted.
+void wioIocpTestFailNextConnect(int error);
 #endif
 
 #endif

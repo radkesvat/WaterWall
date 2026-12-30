@@ -117,7 +117,8 @@ static const char *getSourceBindIp(const tcpconnector_socket_options_t *socket_o
     return interface_ip;
 }
 
-static bool bindSourceIpIfNeeded(int sockfd, int addr_type, const tcpconnector_socket_options_t *socket_options)
+static bool bindSourceIpIfNeeded(int sockfd, int addr_type, const tcpconnector_socket_options_t *socket_options,
+                                 int *error)
 {
     char        interface_ip[INET_ADDRSTRLEN] = {0};
     const char *source_ip                     = getSourceBindIp(socket_options, interface_ip, sizeof(interface_ip));
@@ -149,20 +150,36 @@ static bool bindSourceIpIfNeeded(int sockfd, int addr_type, const tcpconnector_s
 
     if (bind(sockfd, &local_addr.sa, sockaddrLen(&local_addr)) < 0)
     {
-        const int error = socketERRNO();
-        LOGE("TcpConnector: refusing connection: source address bind failed (fd=%d, socket_error=%d)", sockfd, error);
+        *error = socketERRNO();
+        LOGE("TcpConnector: refusing connection: source address bind failed (fd=%d, socket_error=%d)", sockfd, *error);
         return false;
     }
 
     return true;
 }
 
+static void closeBeforeAttachment(tunnel_t *t, line_t *l)
+{
+    // Without an answering owner, never report an undelivered upload as complete.
+    if (tunnelPayloadPending(l, true))
+        tunnelFailLine(t, l);
+    else
+        tunnelCloseFrom(t, l);
+}
+
 static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, const tcpconnector_prepared_connection_t *prepared)
 {
     tcpconnector_tstate_t               *ts             = tunnelGetState(t);
-    address_context_t                   *dest_ctx       = &(l->routing_context.dest_ctx);
+    address_context_t                   *dest_ctx       = lineGetDestinationAddressContext(l);
     int                                  sockfd         = -1;
+    int                                  error          = 0;
     const tcpconnector_socket_options_t *socket_options = &prepared->socket_options;
+
+    if (! addresscontextCanConvertToSockAddr(dest_ctx) || ! addresscontextHasPort(dest_ctx))
+    {
+        LOGE("TcpConnector: destination address or port is not initialized");
+        goto fail;
+    }
 
     // apply free bind if needed
     if (prepared->outbound_ip_range > 0)
@@ -182,7 +199,7 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, const tcpconnector_
 
     if (sockfd < 0)
     {
-        const int error = socketERRNO();
+        error = socketERRNO();
         LOGE(
             "TcpConnector: refusing connection: socket creation failed (family=%d, socket_error=%d)", addr_type, error);
         goto fail;
@@ -195,7 +212,7 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, const tcpconnector_
 
     if (! socketOptionApplySendBuffer(sockfd, socket_options->send_buffer_size))
     {
-        const int error = socketERRNO();
+        error = socketERRNO();
         LOGE("TcpConnector: refusing connection: SO_SNDBUF failed "
              "(fd=%d, requested_bytes=%d, socket_error=%d)",
              sockfd,
@@ -206,7 +223,7 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, const tcpconnector_
 
     if (! socketOptionApplyRecvBuffer(sockfd, socket_options->recv_buffer_size))
     {
-        const int error = socketERRNO();
+        error = socketERRNO();
         LOGE("TcpConnector: refusing connection: SO_RCVBUF failed "
              "(fd=%d, requested_bytes=%d, socket_error=%d)",
              sockfd,
@@ -217,14 +234,14 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, const tcpconnector_
 
     if (socketOptionBindToDevice(sockfd, socket_options->interface_name) != 0)
     {
-        const int error = socketERRNO();
+        error = socketERRNO();
         LOGE("TcpConnector: refusing connection: interface bind failed (fd=%d, socket_error=%d)", sockfd, error);
         goto fail;
     }
 
     if (egressPinApply(sockfd, addr_type, socket_options->interface_name) != 0)
     {
-        const int error = socketERRNO();
+        error = socketERRNO();
         LOGE("TcpConnector: refusing connection: egress pin failed (fd=%d, socket_error=%d)", sockfd, error);
         goto fail;
     }
@@ -241,7 +258,7 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, const tcpconnector_
     {
         if (socketOptionSetFwMark(sockfd, socket_options->fwmark) < 0)
         {
-            const int error = socketERRNO();
+            error = socketERRNO();
             LOGE("TcpConnector: refusing connection: SO_MARK failed (fd=%d, mark=%d, socket_error=%d)",
                  sockfd,
                  socket_options->fwmark,
@@ -250,18 +267,20 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, const tcpconnector_
         }
     }
 
-    if (! bindSourceIpIfNeeded(sockfd, addr_type, socket_options))
+    if (! bindSourceIpIfNeeded(sockfd, addr_type, socket_options, &error))
     {
         goto fail;
     }
 
+    // WIO adoption, splice and idle registration are infrastructure
+    // failures. They do not establish an opening failure on this route.
     wio_t *io = wioGet(loop, sockfd);
     if (UNLIKELY(io == NULL))
     {
-        // No event io took ownership of the socket, so fail still owns it.
-        goto fail;
+        SAFE_CLOSESOCKET(sockfd);
+        closeBeforeAttachment(t, l);
+        return;
     }
-    sockfd = -1;
 
 #if defined(OS_LINUX) && ! defined(OS_ANDROID)
     wioSetPeerWriteShutdownDetection(io, lineIsFallback(l));
@@ -295,13 +314,13 @@ static void tcpconnectorBeginConnect(tunnel_t *t, line_t *l, const tcpconnector_
 
 fail_io:
     wioClose(io);
+    closeBeforeAttachment(t, l);
+    return;
+
 fail:
     SAFE_CLOSESOCKET(sockfd);
-    if (tunnelPayloadPending(l, true))
-        tunnelFailLine(t, l);
-    else
-        tunnelCloseFrom(t, l);
-    return;
+    if (! tunnelTryRejectOpen(t, l, kLineFailureSetup, error))
+        closeBeforeAttachment(t, l);
 }
 
 bool tcpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, line_t *l, void *user_lstate)
@@ -379,26 +398,11 @@ void tcpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
     tcpconnector_tstate_t                    *ts = tunnelGetState(t);
     const tcpconnector_prepared_connection_t *prepared =
         domainresolverTunnelGetUserLineState(ts->domain_resolver.instance, l);
-    address_context_t *dest_ctx = lineGetDestinationAddressContext(l);
-
     if (UNLIKELY(prepared == NULL))
     {
         LOGF("TcpConnector: prepared connection settings are missing");
         abortProgramNow(1);
     }
 
-    if (! addresscontextCanConvertToSockAddr(dest_ctx) || ! addresscontextHasPort(dest_ctx))
-    {
-        LOGE("TcpConnector: destination address or port is not initialized");
-        goto fail;
-    }
-
     tcpconnectorBeginConnect(t, l, prepared);
-    return;
-
-fail:
-    if (tunnelPayloadPending(l, true))
-        tunnelFailLine(t, l);
-    else
-        tunnelCloseFrom(t, l);
 }

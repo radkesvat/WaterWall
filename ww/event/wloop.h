@@ -129,6 +129,13 @@ typedef enum
     WIO_CLIENT_SIDE = 1,
 } wio_side_e;
 
+typedef enum
+{
+    kWioConnectFailureNone = 0,
+    kWioConnectFailed,
+    kWioConnectTimedOut
+} wio_connect_failure_t;
+
 #define WIO_DEFAULT_CONNECT_TIMEOUT    10000 // ms
 #define WIO_DEFAULT_CLOSE_TIMEOUT      60000 // ms
 #define WIO_DEFAULT_KEEPALIVE_TIMEOUT  75000 // ms
@@ -379,6 +386,10 @@ WW_EXPORT int  wioEnableSplice(wio_t *io);
 WW_EXPORT void wioDisableSplice(wio_t *io);
 WW_EXPORT bool wioIsSpliceEnabled(const wio_t *io);
 WW_EXPORT int              wioGetError(wio_t *io);
+// A confirmed TCP dial failure or connect deadline, available during the close
+// callback. None includes cancellation, setup errors and all failures after
+// connect success, even if a queued write suppressed the connect callback.
+WW_EXPORT wio_connect_failure_t wioGetConnectFailure(const wio_t *io);
 WW_EXPORT int              wioGetEvents(wio_t *io);
 WW_EXPORT int              wioGetREvents(wio_t *io);
 WW_EXPORT wio_type_e       wioGetType(wio_t *io);

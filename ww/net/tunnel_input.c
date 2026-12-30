@@ -413,7 +413,7 @@ bool streamReserveTake(stream_input_t *stream, size_t n)
         size_t charge;
         if (! ordinaryCharge(n, padding, &charge))
         {
-            dispatchAbort(view->line);
+            dispatchFailInput(view->line, view->self, view->upstream, kLineFailureCapacity);
             return false;
         }
         if (view->self->chain->supports_splice && hasPipeBody(view, head, n))
@@ -427,7 +427,7 @@ bool streamReserveTake(stream_input_t *stream, size_t n)
         }
         if (! view->take_pipe && ! acquire(view, 0, charge))
         {
-            dispatchAbort(view->line);
+            dispatchFailInput(view->line, view->self, view->upstream, kLineFailureCapacity);
             return false;
         }
         view->take_charge = charge;
@@ -529,7 +529,7 @@ bool streamCompactPrefix(stream_input_t *stream, size_t n, size_t capacity, size
     *folded = 0;
     if (! packPrefix(view, n, capacity, 0, canExtend(view, n, capacity), folded))
     {
-        dispatchAbort(view->line);
+        dispatchFailInput(view->line, view->self, view->upstream, kLineFailureCapacity);
         return false;
     }
     return true;
@@ -642,7 +642,7 @@ const uint8_t *streamPeek(stream_input_t *stream, size_t n)
     return view->peek;
 
 fail:
-    dispatchAbort(view->line);
+    dispatchFailInput(view->line, view->self, view->upstream, kLineFailureCapacity);
     return NULL;
 }
 
@@ -817,7 +817,7 @@ static bool retainArrival(input_t *view, size_t max_charge)
             return false;
         if (! packPrefix(view, total, total, padding, false, NULL))
         {
-            dispatchAbort(view->line);
+            dispatchFailInput(view->line, view->self, view->upstream, kLineFailureCapacity);
             return false;
         }
         return true;
@@ -844,7 +844,7 @@ static bool retainArrival(input_t *view, size_t max_charge)
         charge = old + extra;
         if (! acquire(view, fresh, view->charged ? extra : charge))
         {
-            dispatchAbort(view->line);
+            dispatchFailInput(view->line, view->self, view->upstream, kLineFailureCapacity);
             return false;
         }
     }
@@ -889,7 +889,7 @@ void dispatchInputClose(input_t *view, bool keep)
         return;
     }
     if (keep && ! view->line->aborting)
-        dispatchAbort(view->line);
+        dispatchFailInput(view->line, view->self, view->upstream, kLineFailureCapacity);
     while (inputHasItem(view))
         inputDrop(view);
 }

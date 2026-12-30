@@ -6,7 +6,7 @@ static void dispatchBoundary(wloop_t *loop);
 static void cancelEvents(line_t *line, tunnel_t *receiver);
 static void disarmClose(line_t *line);
 static void settleFinish(line_t *line, tunnel_t *owner, bool upstream, bool delivered);
-static void finishSide(tunnel_t *self, line_t *line, bool upstream, bool reserved);
+static void finishSide(tunnel_t *self, line_t *line, bool upstream, bool reserved, line_failure_t rejection);
 static void settleTransition(tunnel_t *self, line_t *line, slot_transition_t transition);
 static void settleAborts(tunnel_dispatch_t *dispatch);
 
@@ -113,6 +113,8 @@ static void leaveLine(line_t *line)
     releaseRoute(line);
     --line->lifetime_holds;
     dispatchWakeProgress(line);
+    if (line->failure.cause != kLineFailureNone)
+        dispatchCountFailure(getCurrentWorker(), line);
     lineUnref(line);
 }
 
@@ -490,12 +492,14 @@ static void disarmClose(line_t *line)
     lineUnref(line);
 }
 
-void dispatchAbort(line_t *line)
+void dispatchAbort(line_t *line, tunnel_t *source, line_failure_t cause, line_failure_direction_t direction, int error)
 {
     if (line->aborting || ! lineIsAlive(line))
         return;
     assert(! line->is_packet_line && line->creator);
     worker_t *worker = dispatchWorker(line);
+    dispatchRecordFailure(line, source, cause, direction, error);
+    line->failure.abort_cause = cause == kLineFailureUnspecified ? line->failure.cause : cause;
     lineRef(line);
     line->aborting = true;
     disarmClose(line);
@@ -513,14 +517,21 @@ static void settleStopAborts(tunnel_dispatch_t *dispatch)
 
 void tunnelFailLine(tunnel_t *self, line_t *line)
 {
+    tunnelFailLineWithCause(self, line, kLineFailureUnspecified, 0);
+}
+
+void tunnelFailLineWithCause(tunnel_t *self, line_t *line, line_failure_t cause, int error)
+{
     worker_t *worker = dispatchWorker(line);
-    if (UNLIKELY(line->is_packet_line || ! line->creator || self->chain != line->creator->chain))
+    if (UNLIKELY(! lineHasNormalSlot(line, self) || cause <= kLineFailureNone || cause >= kLineFailureCount))
     {
-        LOGF("Only a participant on a managed normal line can request Abort");
+        LOGF("Abort requires a managed normal line, a participant and a valid failure cause");
         abortProgramNow(1);
     }
     wloopEnterOperation();
-    dispatchAbort(line);
+    if (cause == kLineFailureUnspecified && ! dispatchAdmitsNormal(worker))
+        cause = kLineFailureShutdown;
+    dispatchAbort(line, self, cause, kLineFailureNoDirection, error);
     settleStopAborts(&worker->dispatch);
     wloopLeaveOperation(worker->loop);
 }
@@ -532,7 +543,8 @@ static void closeExpired(local_idle_item_t *item)
     // Expiry owns the item. During table drain it is already detached.
     line->close_item        = NULL;
     line->close_deadline_ms = 0;
-    dispatchAbort(line);
+    dispatchAbort(
+        line, NULL, item->expiring ? kLineFailureCloseDeadline : kLineFailureShutdown, kLineFailureNoDirection, 0);
     lineUnref(line);
 }
 
@@ -545,7 +557,7 @@ bool tunnelDispatchHasTime(line_t *line)
 {
     assert(lineIsOnCurrentWorker(line));
     if (deadlineReached(line))
-        dispatchAbort(line);
+        dispatchAbort(line, NULL, kLineFailureCloseDeadline, kLineFailureNoDirection, 0);
     return ! line->aborting;
 }
 
@@ -557,7 +569,7 @@ static bool beginClose(line_t *line)
         return false;
     if (! dispatchAdmitsNormal(worker))
     {
-        dispatchAbort(line);
+        dispatchAbort(line, NULL, kLineFailureShutdown, kLineFailureNoDirection, 0);
         return false;
     }
     if (line->close_item)
@@ -573,7 +585,7 @@ static bool beginClose(line_t *line)
     }
     if (! line->close_item)
     {
-        dispatchAbort(line);
+        dispatchAbort(line, NULL, kLineFailureCapacity, kLineFailureNoDirection, 0);
         return false;
     }
     lineRef(line);
@@ -596,7 +608,7 @@ static bool outputOpen(tunnel_t *self, line_t *line, bool upstream, bool enforce
     if (deadlineReached(line))
     {
         if (enforce_deadline)
-            dispatchAbort(line);
+            dispatchAbort(line, NULL, kLineFailureCloseDeadline, kLineFailureNoDirection, 0);
         return false;
     }
     if (! lineTunnelIsAttached(line, self))
@@ -832,6 +844,81 @@ static bool sealEdge(line_t *line, tunnel_t *self, bool upstream, bool retaining
     return true;
 }
 
+static bool atRouteEnd(line_t *line, tunnel_t *self)
+{
+    tunnel_t *next = lineNeighbor(line, self, true);
+    return ! line->pending_init && (! next || freshSlot(line, next));
+}
+
+void tunnelSetOpenFailureRole(tunnel_t *self, line_t *line, tunnel_open_failure_role_t role)
+{
+    discard dispatchWorker(line);
+    assert(lineHasNormalSlot(line, self) && lineTunnelIsAttached(line, self));
+    assert(role == kOpenFailureStop || role == kOpenFailureRelay || role == kOpenFailureAnswer);
+    assert(role == kOpenFailureStop || (lineSlotPhase(line, self) == kLineSlotActive && atRouteEnd(line, self)));
+    bindDispatchSlot(line, self)->open_role = role;
+}
+
+/* Start on the client side of the failed endpoint. Transparency alone
+ * says nothing about a protocol's earlier promises to its client. */
+static bool canAnswerOpenFailure(line_t *line, tunnel_t *first)
+{
+    for (tunnel_t *t = first; t; t = lineNeighbor(line, t, false))
+    {
+        const line_dispatch_slot_t *slot = dispatchSlot(line, t);
+        if ((! lineCanStartWork(line, t) && ! tunnelIsTransparentForLine(t, line)) ||
+            ! lineInputIsStream(line, t, true) || ! tunnelCanSend(t, line, false))
+            return false;
+        if (slot->open_role == kOpenFailureAnswer)
+            return ! tunnelIsTransparentForLine(t, line) && ! tunnelStreamReaderGone(t, line, false);
+        if (slot->open_role != kOpenFailureRelay)
+            return false;
+    }
+    return false;
+}
+
+bool tunnelTryRejectOpen(tunnel_t *self, line_t *line, line_failure_t cause, int error)
+{
+    worker_t *worker = dispatchWorker(line);
+    if (! lineHasNormalSlot(line, self) || ! lineTunnelIsAttached(line, self) ||
+        (cause != kLineFailureDns && cause != kLineFailureSetup && cause != kLineFailureConnect &&
+         cause != kLineFailureConnectTimeout))
+        return false;
+
+    dispatchRecordFailure(line, self, cause, kLineFailureUpload, error);
+    if (! lineCanStartWork(line, self) || line->close_item || lineIsFallback(line) || ! atRouteEnd(line, self) ||
+        ! lineInputIsStream(line, self, true) || ! tunnelCanSend(self, line, false) ||
+        ! canAnswerOpenFailure(line, lineNeighbor(line, self, false)))
+        return false;
+
+    /* A WIO terminal callback has control authority only. Seal and
+     * revoke immediately, but let Init and any active grants unwind
+     * before canceling older uploads or delivering protocol work. */
+    wloopEnterOperation();
+    if (beginClose(line))
+    {
+        line_dispatch_slot_t *slot            = bindDispatchSlot(line, self);
+        line->slot_storage[self->chain_index] = kLineSlotRetiring;
+        slot->rejected_open                   = cause;
+        dispatchRevokeSlot(line, slot, kRevokeAll);
+        if (sealEdge(line, self, false, false))
+            dispatchScheduleAction(line, slot);
+        else
+            dispatchAbort(line, self, kLineFailureDelivery, kLineFailureDownload, 0);
+    }
+    wloopLeaveOperation(worker->loop);
+    return true;
+}
+
+line_failure_t tunnelOpenFailure(tunnel_t *self, line_t *line)
+{
+    const tunnel_dispatch_frame_t *frame = currentFrame(self, line);
+    if (! frame || ! frame->finishing || frame->upstream || line->aborting)
+        return kLineFailureNone;
+    const line_dispatch_slot_t *slot = dispatchSlot(line, self);
+    return slot->open_role == kOpenFailureAnswer ? slot->rejected_open : kLineFailureNone;
+}
+
 /* Revoke entry before releasing any callbacks' owner storage. A cleared
  * transparent relay still has its selected edges and received pressure. */
 static void retireSlot(tunnel_t *t, line_t *line, bool transparent)
@@ -923,7 +1010,7 @@ static void settleTransition(tunnel_t *self, line_t *line, slot_transition_t tra
         if (tunnelInputHasItem(self, line, false) || tunnelInputHasItem(self, line, true))
         {
             // The default relay cannot recover a parser's already delivered suffix.
-            dispatchAbort(line);
+            dispatchAbort(line, self, kLineFailureMisuse, kLineFailureNoDirection, 0);
             return;
         }
         retireSlot(self, line, true);
@@ -937,9 +1024,9 @@ static void settleTransition(tunnel_t *self, line_t *line, slot_transition_t tra
     const bool down = sealEdge(line, self, false, false);
     retireSlot(self, line, false);
     if (up)
-        finishSide(self, line, true, true);
+        finishSide(self, line, true, true, kLineFailureNone);
     if (down)
-        finishSide(self, line, false, true);
+        finishSide(self, line, false, true, kLineFailureNone);
 }
 
 static void requestTransition(tunnel_t *self, line_t *line, slot_transition_t request)
@@ -1015,8 +1102,11 @@ void tunnelMakeTransparent(tunnel_t *self, line_t *line)
 
 static tunnel_payload_result_t submitFlow(tunnel_dispatch_entry_t *event, bool *admitted);
 
-static void finishSide(tunnel_t *self, line_t *line, bool upstream, bool reserved)
+static void finishSide(tunnel_t *self, line_t *line, bool upstream, bool reserved, line_failure_t rejection)
 {
+    /* An unsuccessful opening cannot stand in for observed delivery. */
+    if (rejection != kLineFailureNone)
+        settleFinish(line, self, upstream, false);
     if (! tunnelDispatchHasTime(line))
         return;
     tunnel_t *peer = lineNeighbor(line, self, upstream);
@@ -1032,12 +1122,13 @@ static void finishSide(tunnel_t *self, line_t *line, bool upstream, bool reserve
         settleFinish(line, self, upstream, false);
         return;
     }
-    tunnel_dispatch_entry_t event = {.line     = line,
-                                     .start    = peer,
-                                     .sender   = self,
-                                     .kind     = kTunnelFlowFinish,
-                                     .upstream = upstream,
-                                     .time_us  = getHRTimeUs()};
+    tunnel_dispatch_entry_t event = {.line          = line,
+                                     .start         = peer,
+                                     .sender        = self,
+                                     .kind          = kTunnelFlowFinish,
+                                     .rejected_open = rejection,
+                                     .upstream      = upstream,
+                                     .time_us       = getHRTimeUs()};
     if (submitFlow(&event, NULL) == kTunnelPayloadRefused)
         settleFinish(line, self, upstream, false);
 }
@@ -1084,7 +1175,7 @@ static void completeClose(tunnel_t *self, line_t *line)
     if (! tunnelDispatchHasTime(line))
         return;
     if (slot->local_eof)
-        finishSide(self, line, ! slot->finish_upstream, true);
+        finishSide(self, line, ! slot->finish_upstream, true, kLineFailureNone);
     else if (! slot->cancel_drain)
     {
         // A transport can terminate here with an unused configured next hop.
@@ -1093,7 +1184,7 @@ static void completeClose(tunnel_t *self, line_t *line)
         if (! peer || freshSlot(line, peer))
             settleFinish(line, self, slot->finish_upstream, slot->observed_finish);
         else
-            finishSide(self, line, slot->finish_upstream, false);
+            finishSide(self, line, slot->finish_upstream, false, slot->rejected_open);
     }
     if (! line->aborting)
         retireSlot(self, line, false);
@@ -1139,7 +1230,7 @@ void tunnelCloseSide(tunnel_t *self, line_t *line, bool upstream)
         line->slot_storage[self->chain_index] = kLineSlotDeferred;
         dispatchRevokeSlot(line, slot, kRevokeOrdinary);
         if (sealEdge(line, self, upstream, true))
-            finishSide(self, line, upstream, true);
+            finishSide(self, line, upstream, true, kLineFailureNone);
     }
     leaveLine(line);
     wloopLeaveOperation(worker->loop);
@@ -1200,6 +1291,18 @@ static bool deliverFinish(tunnel_dispatch_frame_t *frame, const tunnel_dispatch_
     if (slot->finish != kSlotFinishNone)
         return false;
 
+    if (event->rejected_open != kLineFailureNone)
+    {
+        assert(! frame->upstream && event->sender);
+        if (slot->open_role == kOpenFailureStop ||
+            (slot->open_role == kOpenFailureAnswer && (frame->transparent || ! lineCanStartWork(line, t))))
+        {
+            dispatchFailInput(line, t, false, kLineFailureDelivery);
+            return false;
+        }
+        slot->rejected_open = event->rejected_open;
+    }
+
     // Registration identifies a sender. Advance only when its Finish
     // reaches this hop. A local EOF or a competing close cannot stand in.
     line_direction_t *dir = &line->directions[frame->upstream];
@@ -1224,6 +1327,9 @@ static bool deliverFinish(tunnel_dispatch_frame_t *frame, const tunnel_dispatch_
         line->slot_storage[t->chain_index] = kLineSlotRetiring;
     dispatchRevokeSlot(line, slot, kRevokeOrdinary);
     invokeFlow(frame, NULL);
+    // The client-facing side receives only the protocol's own output and Finish.
+    if (slot->open_role != kOpenFailureRelay)
+        slot->rejected_open = kLineFailureNone;
     // Finish may keep an existing timer as a drain without moving its deadline.
     dispatchCancelWakes(slot, kRevokeOrdinary);
     if (tunnelDispatchHasTime(line) && slot->finish == kSlotFinishActive && (! frame->deferred || slot->cancel_drain))
@@ -1241,7 +1347,7 @@ static bool deliverPayload(tunnel_dispatch_frame_t *frame, const tunnel_dispatch
         if (result != kDeliveryAccept)
         {
             if (result != kDeliveryDrop)
-                dispatchAbort(frame->line);
+                dispatchFailInput(frame->line, event->sender, frame->upstream, kLineFailureDelivery);
             if (charged)
             {
                 dispatchInputRelease(frame->line, frame->upstream, bufferbudgetGetCost(event->payload));
@@ -1303,7 +1409,7 @@ static bool deliver(tunnel_dispatch_entry_t *event, tunnel_dispatch_entry_t *que
             ++line->directions[up].attempts;
         if (UNLIKELY(sbufGetLength(event->payload) > SIZE_MAX - tunnelInputBytes(t, line, up)))
         {
-            dispatchAbort(line);
+            dispatchFailInput(line, t, up, kLineFailureCapacity);
             valid = false;
         }
     }
@@ -1545,6 +1651,18 @@ static void serviceAction(line_t *line)
     line_dispatch_slot_t *slot = list_first_entry(&line->actions, line_dispatch_slot_t, action);
     tunnel_t             *t    = slot->target;
     removeAction(line, slot);
+    if (slot->rejected_open != kLineFailureNone && slot->finish == kSlotFinishNone)
+    {
+        const line_failure_t cause = slot->rejected_open;
+        retireSlot(t, line, false);
+        // A cancellation can still fail the line. Otherwise check the
+        // selected route one hop at a time on delivery. The answering
+        // protocol may already have queued a local reply and retired.
+        // Finish stops there without canceling that earlier output.
+        if (! line->aborting)
+            finishSide(t, line, false, true, cause);
+        return;
+    }
     for (unsigned up = 0; up < 2; ++up)
     {
         if (slot->input[up].discard_payloads)
@@ -1692,6 +1810,8 @@ static void dispatchBoundary(wloop_t *loop)
         wloopInvokeNormalCallback(loop, driveNormal, worker);
     else if (worker->dispatch.phase != kDispatchQuiesced)
         driveAborts(worker);
+    if (worker->dispatch.report_failures)
+        dispatchReportFailures(worker);
 }
 
 void tunnelDispatchQuiesce(worker_t *worker)
@@ -1720,7 +1840,7 @@ static void cancelLineQueue(struct list_head *queue)
         if (line->is_packet_line)
             cancelEvents(line, NULL);
         else
-            dispatchAbort(line);
+            dispatchAbort(line, NULL, kLineFailureShutdown, kLineFailureNoDirection, 0);
     }
 }
 

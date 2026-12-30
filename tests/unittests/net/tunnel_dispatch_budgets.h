@@ -1,5 +1,6 @@
 #pragma once
 
+#include "loggers/network_logger.h"
 #include "tunnel_flow_advanced.h"
 
 // A queued record owns the event, allocation capacity and padding, even when empty.
@@ -234,8 +235,31 @@ static void caseControlLimit(twf_worker_env_t *env)
     path[kB]->fnEstD     = tunnelDefaultDownstreamEst;
 }
 
+static unsigned capacity_warnings;
+
+static void countCapacityWarning(int level, const char *message, int length)
+{
+    if (level != LOG_LEVEL_WARN || length <= 0)
+        return;
+    char warning[512];
+    snprintf(warning, sizeof(warning), "%.*s", length, message);
+    if (! strstr(warning, "cause=capacity"))
+        return;
+    const tunnel_dispatch_t *dispatch = &getCurrentWorker()->dispatch;
+    twfRequire(! dispatch->active && ! dispatch->driving && ! queueHasEntries(&dispatch->aborts),
+               "warning ran inside cancellation");
+    ++capacity_warnings;
+}
+
 static void caseDirectionalLimits(twf_worker_env_t *env)
 {
+    logger_t *logger = createNetworkLogger(NULL, false);
+    twfRequire(logger != NULL, "capacity warning fixture");
+    loggerSetLevel(logger, LOG_LEVEL_WARN);
+    loggerSetHandler(logger, countCapacityWarning);
+    line_failure_bucket_t *capacity      = &env->worker.dispatch.failures[kLineFailureCapacity];
+    *capacity                            = (line_failure_bucket_t) {0};
+    const uint64_t            now        = env->loop->cur_hrtime;
     const enum ram_profiles_e initial    = GSTATE.ram_profile;
     const enum ram_profiles_e profiles[] = {kRamProfileS1Memory,
                                             kRamProfileS2Memory,
@@ -256,6 +280,8 @@ static void caseDirectionalLimits(twf_worker_env_t *env)
         twfRequireEqualText(events.seq, "e", "data capacity blocked an inline control");
         admission     = (admission_trace_t) {0};
         const bool up = i % 2 == 0;
+        // All but the last refusal share a window. No elapsed wall time is required.
+        env->loop->cur_hrtime = now + (i + 1 == ARRAY_SIZE(profiles) ? 1000000 : 0);
         twfRequire(checkedInput(path[up ? kB : kD], line, up, payload(line, 'x')) == kTunnelPayloadRefused &&
                        admission.settlements == 1 && ! admission.marker && ! admission.commits &&
                        ! tunnelPayloadPending(line, true) && ! tunnelPayloadPending(line, false) &&
@@ -263,6 +289,12 @@ static void caseDirectionalLimits(twf_worker_env_t *env)
                    "overflow left retained data or committed a refused grant");
         twfRequireEqualText(events.seq, "e", "overflow fabricated a graceful Finish");
         twfRequireEqualText(abort_order.seq, "BCDEA", "overflow failed to settle the participants");
+        twfRequire(line->failure.cause == kLineFailureCapacity && line->failure.abort_cause == kLineFailureCapacity &&
+                       line->failure.direction == (up ? kLineFailureUpload : kLineFailureDownload) &&
+                       line->failure.slot == path[kC]->chain_index && line->failure.queued_bytes == 2 &&
+                       line->failure.retained_charge == kLinePayloadLimit && capacity->rate.total == i + 1 &&
+                       capacity->aborts == i + 1 && capacity_warnings == (i + 1 == ARRAY_SIZE(profiles) ? 2U : 1U),
+                   "overflow lost its source, pre-cancellation charges, rate limit or once-only count");
         checkDeath(line);
         twfRequire(! wloopDeferPending(&env->worker.dispatch.wake), "spurious wake after overflow");
         tunnelNextUpstreamInit(path[kA], sibling);
@@ -270,6 +302,7 @@ static void caseDirectionalLimits(twf_worker_env_t *env)
         checkDeath(sibling);
     }
     GSTATE.ram_profile = initial;
+    networkloggerDestroy();
 }
 
 static void caseTransfers(void)

@@ -1856,6 +1856,7 @@ typedef struct prebound_connect_state_s
     int    accepted;
     int    error;
     int    writes;
+    wio_connect_failure_t connect_failure;
 } prebound_connect_state_t;
 
 static void preboundConnectAccept(wio_t *connio)
@@ -1878,6 +1879,7 @@ static void preboundConnectClosed(wio_t *io)
     require(wioIsClosed(io) && wioGetWriteCharge(io) == 0 && ! wioIsDraining(io),
             "closing ConnectEx retained queued output or its drain timer");
     st->error = wioGetError(io);
+    st->connect_failure = wioGetConnectFailure(io);
     st->closed++;
 }
 
@@ -1887,6 +1889,9 @@ typedef enum connecting_output_e
     kConnectCancel,
     kConnectFinish,
     kConnectOverflow,
+    kConnectRefused,
+    kConnectAborted,
+    kConnectDeadline,
     kConnectWriteError
 } connecting_output_t;
 
@@ -1946,13 +1951,26 @@ static void testConnectWithPreBoundSocket(env_t *env, connecting_output_t mode)
 
     if (mode == kConnectWriteError)
         wioIocpTestFailNextSend(WSAENETDOWN);
-    if (mode == kConnectCancel || mode == kConnectOverflow || mode == kConnectFinish)
+    if (mode != kConnectDrain && mode != kConnectWriteError)
     {
         // Dequeue success before the owner can start the queued writes.
         for (int i = 0; i < 500 && client->iocp_completed_head == NULL; ++i)
             require(iowatcherPollEvents(loop, 10) >= 0, "could not dequeue ConnectEx");
         require(client->iocp_completed_head != NULL && ! wioIsConnected(client), "connect was not pending");
-        if (mode == kConnectFinish)
+        if (mode == kConnectRefused || mode == kConnectAborted)
+        {
+            // Inject a failed completion at the ownership boundary. Keep
+            // the real record, pending dispatch and queued output intact.
+            woverlapped_t *record = client->iocp_completed_head;
+            require(record->kind == WOVERLAPPED_CONNECT && record->error == 0, "missing ConnectEx completion");
+            record->error = mode == kConnectRefused ? ERROR_CONNECTION_REFUSED : ERROR_OPERATION_ABORTED;
+        }
+        else if (mode == kConnectDeadline)
+        {
+            // Both the deadline and the native operation are waiting for dispatch.
+            wtimerTestMakePendingOneShot(client->connect_timer);
+        }
+        else if (mode == kConnectFinish)
         {
             require(wioTryWriteTcp(client, makeFilledBuffer(env->buffer_pool, 'C', 1)) == 0 &&
                         client->iocp_send_active == NULL && wioGetWriteBufSize(client) == 3 &&
@@ -1989,6 +2007,9 @@ static void testConnectWithPreBoundSocket(env_t *env, connecting_output_t mode)
         require(! st.closed && wioGetWriteCharge(client) == 0, "ConnectEx left output charged after settlement");
     if (mode == kConnectWriteError)
         require(st.error == WSAENETDOWN, "ConnectEx lost its first write error");
+    if (mode == kConnectRefused || mode == kConnectAborted)
+        require(st.error == (mode == kConnectRefused ? ERROR_CONNECTION_REFUSED : ERROR_OPERATION_ABORTED),
+                "ConnectEx lost its completion error");
     if (mode == kConnectFinish)
         require(st.closed == 1 && st.error == 0 && st.writes == 3,
                 "pending ConnectEx Finish did not drain before close");
@@ -2021,6 +2042,12 @@ static void testConnectWithPreBoundSocket(env_t *env, connecting_output_t mode)
         wioClose(client);
     wioClose(server);
     require(st.closed == 1, "pre-bound ConnectEx client did not close exactly once");
+    if (mode == kConnectDeadline)
+        require(st.error == ETIMEDOUT && st.connect_failure == kWioConnectTimedOut,
+                "pending completion overrode the expired ConnectEx deadline");
+    else
+        require(st.connect_failure == (mode == kConnectRefused ? kWioConnectFailed : kWioConnectFailureNone),
+                "ConnectEx confused failed opening, cancellation or first write failure");
     require(pumpUntilOnlyWakeOperationRemains(loop, 500), "pre-bound ConnectEx operations did not drain");
     wloopDestroy(&loop);
 }
@@ -3577,6 +3604,7 @@ typedef struct connect_timer_state_s
     int closed;
     int accepted;
     int error;
+    wio_connect_failure_t connect_failure;
 } connect_timer_state_t;
 
 static void connectTimerAccept(wio_t *connio)
@@ -3596,6 +3624,7 @@ static void connectTimerClosed(wio_t *io)
     connect_timer_state_t *st = weventGetUserdata(io);
     require(wioIsClosed(io) && io->connect_timer == NULL, "closing ConnectEx retained its timer");
     st->error = wioGetError(io);
+    st->connect_failure = wioGetConnectFailure(io);
     st->closed++;
 }
 
@@ -3617,11 +3646,50 @@ static void testConnectAdmissionRefusal(env_t *env)
     require(wioConnect(client) == WSA_OPERATION_ABORTED && st.error == WSA_OPERATION_ABORTED && ! wioExists(loop, fd) &&
                 loop->ntimers == 0,
             "connect admission refusal did not close the socket without a timer");
-    require(st.connected == 0 && st.closed == 1 && wloopGetIocpLiveOperations(loop) == operations,
+    require(st.connected == 0 && st.closed == 1 && st.connect_failure == kWioConnectFailureNone &&
+                wloopGetIocpLiveOperations(loop) == operations,
             "connect admission refusal invoked the wrong callback or posted native work");
     wloopQuiesceNormalWork(loop);
     wloopDestroy(&loop);
     require(st.closed == 1, "connect admission cleanup repeated the close");
+}
+
+static void testConnectFailureOrigin(env_t *env)
+{
+    wloop_t       *loop       = createRunningTestLoop(env, 0);
+    const uint32_t operations = wloopGetIocpLiveOperations(loop);
+    // The same native error can come from registration or ConnectEx itself.
+    static const struct
+    {
+        bool                  association;
+        int                   error;
+        wio_connect_failure_t expected;
+    } cases[] = {
+        {true, WSAECONNREFUSED, kWioConnectFailureNone},
+        {false, WSAECONNREFUSED, kWioConnectFailed},
+        {false, WSAENETUNREACH, kWioConnectFailed},
+        {false, WSAETIMEDOUT, kWioConnectTimedOut},
+        {false, WSAECONNRESET, kWioConnectFailureNone},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        connect_timer_state_t st     = {0};
+        wio_t                *client = wioCreateSocket(loop, "127.0.0.1", 1, WIO_TYPE_TCP, WIO_CLIENT_SIDE);
+        require(client && wioGetConnectFailure(client) == kWioConnectFailureNone, "fresh WIO inherited a failed dial");
+        weventSetUserData(client, &st);
+        wioSetCallBackConnect(client, connectTimerConnected);
+        wioSetCallBackClose(client, connectTimerClosed);
+        if (cases[i].association)
+            wioIocpTestFailNextAssociation(cases[i].error);
+        else
+            wioIocpTestFailNextConnect(cases[i].error);
+        require(wioConnect(client) == cases[i].error && st.error == cases[i].error &&
+                    st.connect_failure == cases[i].expected,
+                "immediate ConnectEx failure lost its origin or native code");
+        require(st.closed == 1 && ! st.connected && ! loop->ntimers && wloopGetIocpLiveOperations(loop) == operations,
+                "failed ConnectEx leaked a timer, operation or notification");
+    }
+    wloopDestroy(&loop);
 }
 
 static void testConnectTimerLifecycle(env_t *env)
@@ -4116,6 +4184,7 @@ int main(int argc, char **argv)
     testCloseDuringDrain(&env);
     testWriteCallbackClose(&env);
     testConnectAdmissionRefusal(&env);
+    testConnectFailureOrigin(&env);
     testConnectTimerLifecycle(&env);
     testReadRestartFromCallback(&env);
     testAcceptExSlotRecovery(&env);

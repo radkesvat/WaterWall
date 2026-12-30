@@ -44,14 +44,18 @@ enum
     kExpectedChunkBytes = 1024U * 1024U
 };
 
-static char last_warning[2048];
+static char frame_warning[2048];
 static void captureDiagnostic(int level, const char *text, int length)
 {
-    if (level != LOG_LEVEL_WARN)
+    if (level != LOG_LEVEL_WARN || length <= 0)
         return;
-    const size_t bytes = min((size_t) length, sizeof(last_warning) - 1);
-    memoryCopy(last_warning, text, bytes);
-    last_warning[bytes] = '\0';
+    // The dispatcher may also report the line ending after this warning.
+    char         warning[sizeof(frame_warning)];
+    const size_t bytes = min((size_t) length, sizeof(warning) - 1);
+    memoryCopy(warning, text, bytes);
+    warning[bytes] = '\0';
+    if (strstr(warning, "invalid frame body length"))
+        memoryCopy(frame_warning, warning, bytes + 1);
 }
 
 static twf_worker_env_t env;
@@ -1190,6 +1194,7 @@ static void testIncrementalDelivery(void)
 
 static void testTruncatedFrame(void)
 {
+    twfSetCase("KeepAlive rejects incomplete frames at Finish");
     const uint8_t bytes[] = {0, 0, 0, 2, 2}; // A Ping with its body still due.
     for (unsigned length = 1; length <= sizeof(bytes); ++length)
     {
@@ -1198,8 +1203,8 @@ static void testTruncatedFrame(void)
         decode(node, line, ordinary(bytes, 0));
         twfRequire(lineIsAlive(line) && ! wire_calls && ! plain_calls, "empty delivery completed a truncated frame");
         tunnelCloseFrom(decodeUpstream ? prev : next, line);
-        twfRequire(! lineIsAlive(line) && line->aborting && ! wire_calls && ! finishes &&
-                       ! lineInputCost(line, decodeUpstream).charge,
+        twfRequire(! lineIsAlive(line) && line->aborting && line->failure.cause == kLineFailureProtocol &&
+                       ! wire_calls && ! finishes && ! lineInputCost(line, decodeUpstream).charge,
                    "incomplete Ping sent a reply, finished cleanly or leaked storage");
         teardown();
     }
@@ -1263,6 +1268,7 @@ static void testAdvisoryControlReplies(void)
 
 static void testControlAndRejection(void)
 {
+    twfSetCase("KeepAlive control frames and invalid frame lengths");
     setup();
     const uint8_t controls[] = {0, 0, 0, 1, 2, 0, 0, 0, 1, 3, 0, 0, 0, 2, 9, 'X', 0, 0, 0, 1, 1};
     for (unsigned i = 0; i < sizeof(controls); ++i)
@@ -1282,11 +1288,12 @@ static void testControlAndRejection(void)
     twfRequire(wire_calls == 3, "Resume changed regular ping behavior");
 #endif
     const uint8_t invalid[] = {0, 0, 0, 0, 1};
-    last_warning[0]         = '\0';
+    frame_warning[0]        = '\0';
     decode(node, line, ordinary(invalid, sizeof(invalid)));
-    twfRequire(! lineIsAlive(line) && line->aborting && finishes == 0, "invalid frame did not close both directions");
-    twfRequire(strstr(last_warning, "closing connection") && strstr(last_warning, "body_bytes=0") &&
-                   strstr(last_warning, "minimum_bytes=1") && strstr(last_warning, "protocol_limit_bytes=1048577"),
+    twfRequire(! lineIsAlive(line) && line->aborting && finishes == 0 && line->failure.cause == kLineFailureProtocol,
+               "invalid frame did not close both directions with a protocol error");
+    twfRequire(strstr(frame_warning, "closing connection") && strstr(frame_warning, "body_bytes=0") &&
+                   strstr(frame_warning, "minimum_bytes=1") && strstr(frame_warning, "protocol_limit_bytes=1048577"),
                "invalid frame diagnostic omitted the action, observed body bytes or protocol bounds");
     teardown();
 
@@ -1307,11 +1314,11 @@ static void testControlAndRejection(void)
         header[4] = 1;
         decode(node, line, ordinary(header, 4));
         twfRequire(lineIsAlive(line), "partial wide header was rejected before the kind arrived");
-        last_warning[0] = '\0';
+        frame_warning[0] = '\0';
         decode(node, line, ordinary(header + 4, 1));
         char observed[64];
         snprintf(observed, sizeof(observed), "body_bytes=%u", rejected[i]);
-        twfRequire(strstr(last_warning, observed) && strstr(last_warning, "protocol_limit_bytes=1048577"),
+        twfRequire(strstr(frame_warning, observed) && strstr(frame_warning, "protocol_limit_bytes=1048577"),
                    "wide rejected frame diagnostic truncated its observed length or omitted the limit");
         twfRequire(! lineIsAlive(line) && plain_calls == 0 && line->aborting && finishes == 0,
                    "oversized frame length waited for a body or escaped validation");

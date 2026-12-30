@@ -6,6 +6,7 @@
 #include "buffer_budget.h"
 #include "chain.h"
 #include "generic_pool.h"
+#include "line_failure.h"
 #include "objects/user_handle.h"
 #include "wlibc.h"
 #include "worker.h"
@@ -111,6 +112,7 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     uint64_t                  next_sequence;
     uint64_t                  close_deadline_ms;
     struct local_idle_item_s *close_item;
+    line_failure_info_t       failure; // First failure, before cancellation releases any input.
     unsigned                  blocked_inputs;
     uint32_t                  slot_bytes; // Additional bytes beyond sizeof(line_t) before protocol storage.
     buffer_budget_t           default_budget;

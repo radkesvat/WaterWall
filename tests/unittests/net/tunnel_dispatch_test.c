@@ -2387,6 +2387,7 @@ static void closeBeforeDrain(tunnel_t *t, line_t *l)
 // Reuse the grant, budget, route and clock fixtures above.
 #include "tunnel_dispatch_input.h"
 #include "tunnel_dispatch_managed.h"
+#include "tunnel_dispatch_opening.h"
 #include "tunnel_dispatch_wake.h"
 
 static void casePacketAndStop(twf_worker_env_t *env)
@@ -2486,6 +2487,8 @@ static void casePacketAndStop(twf_worker_env_t *env)
     boundary.packet_owner          = source;
     admission_trace_t      grant   = {0};
     line_t                *parked  = parkBeforeDrain(&grant);
+    line_t                *rejecting = openingLine(true);
+    wloopInvokeControlCallback(env->loop, rejectFromControl, rejecting);
     wloopInvokeControlCallback(env->loop, registerShutdownDecisions, packet);
     tunnelDispatchQuiesce(&env->worker);
     twfRequire(! tunnelNotifyPending(path[kA], parked, true, kNotifyDelivery) &&
@@ -2499,6 +2502,10 @@ static void casePacketAndStop(twf_worker_env_t *env)
                "local close ran unrelated queue cleanup before worker drain");
     events = (twf_trace_t) {0};
     tunnelDispatchDrain(&env->worker);
+    twfRequire(rejecting->failure.cause == kLineFailureConnect &&
+                   rejecting->failure.abort_cause == kLineFailureShutdown && ! lineIsAlive(rejecting),
+               "table drain reported a deadline or ran a pending rejection");
+    checkDeath(rejecting);
     twfRequire(! lineIsAlive(partial) && partial->aborting && ! lineInputCost(partial, true).charge,
                "worker drain missed a partial reader");
     checkDeath(partial);
@@ -2611,6 +2618,7 @@ int main(void)
     caseLinkedProducer(&env);
     caseOutputSealed();
     caseClosingClock(&env);
+    caseOpeningFailure(&env);
     caseDeferredFinish(&env);
     caseDrainPeerLoss(&env);
     casePendingInitCompletion(&env);

@@ -384,6 +384,47 @@ static void wioCancelTimers(wio_t *io)
     wioDelHeartBeatTimer(io);
 }
 
+// Only classify a result reported by the dial itself. A reset, cancellation
+// or unknown result cannot prove why the connection ended. IOCP completions
+// carry Win32 errors while immediate failures carry Winsock errors.
+void wioFailConnect(wio_t *io, int error)
+{
+    if (io->io_type == WIO_TYPE_TCP && ! io->connected)
+    {
+        switch (error)
+        {
+#ifdef OS_WIN
+        case ERROR_CONNECTION_REFUSED:
+        case ERROR_HOST_UNREACHABLE:
+        case ERROR_NETWORK_UNREACHABLE:
+        case WSAECONNREFUSED:
+        case WSAEHOSTUNREACH:
+        case WSAENETUNREACH:
+        case WSAEADDRNOTAVAIL:
+        case WSAEACCES:
+#else
+        case ECONNREFUSED:
+        case EHOSTUNREACH:
+        case ENETUNREACH:
+        case EADDRNOTAVAIL:
+        case EACCES:
+        case EPERM:
+#endif
+            io->connect_failure = kWioConnectFailed;
+            break;
+#ifdef OS_WIN
+        case WSAETIMEDOUT:
+        case ERROR_SEM_TIMEOUT:
+        case ERROR_TIMEOUT:
+#endif
+        case ETIMEDOUT:
+            io->connect_failure = kWioConnectTimedOut;
+            break;
+        }
+    }
+    wioCloseWithError(io, error);
+}
+
 void wioConnectTimeout(wtimer_t *timer)
 {
     wio_t *io                          = timer->privdata;
@@ -395,7 +436,7 @@ void wioConnectTimeout(wtimer_t *timer)
           io->connect_timeout ? io->connect_timeout : WIO_DEFAULT_CONNECT_TIMEOUT,
           SOCKADDR_STR(io->localaddr, localaddrstr),
           SOCKADDR_STR(io->peeraddr, peeraddrstr));
-    wioCloseWithError(io, ETIMEDOUT);
+    wioFailConnect(io, ETIMEDOUT);
 }
 
 static void wioCloseTimeout(wtimer_t *timer)
@@ -691,6 +732,12 @@ int wioGetError(wio_t *io)
 {
     assert(! io->detached);
     return io->error;
+}
+
+wio_connect_failure_t wioGetConnectFailure(const wio_t *io)
+{
+    assert(! io->detached);
+    return io->connect_failure;
 }
 
 int wioGetEvents(wio_t *io)

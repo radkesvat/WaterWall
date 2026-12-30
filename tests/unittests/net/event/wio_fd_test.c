@@ -717,6 +717,7 @@ typedef struct socket_callback_s
 {
     wio_t *listener;
     int    error;
+    wio_connect_failure_t connect_failure;
     int    entries;
     int    closes;
 } socket_callback_t;
@@ -730,6 +731,7 @@ static void observeSocketClose(wio_t *io)
             "close retained normal authority or lost its descriptor");
     require(io->close_timer == NULL && wioGetWriteCharge(io) == 0, "close retained its timer or pending writes");
     state->error = wioGetError(io);
+    state->connect_failure = wioGetConnectFailure(io);
     ++state->closes;
 }
 
@@ -818,6 +820,8 @@ static void testSocketTimerBoundaries(void)
             require(wloopProcessEvents(env.loop, 100) >= 0, "could not dispatch the socket deadline");
         require(state.closes == 1 && state.entries == (mode == 3) && wloopNTimers(env.loop) == 0,
                 "socket deadline left a live timer or notified more than once");
+        require(state.connect_failure == (mode == 4 ? kWioConnectTimedOut : kWioConnectFailureNone),
+                "TCP connect timeout and unrelated terminal notifications were confused");
         if (mode != 3)
             require(state.error == ETIMEDOUT && ! wioExists(env.loop, fds[0]),
                     "socket timeout lost its terminal cause");
@@ -1033,6 +1037,77 @@ static void unexpectedConnect(wio_t *io)
 {
     discard io;
     require(false, "retired connect completion reached a closed socket or its replacement");
+}
+
+static void testConnectRefusal(void)
+{
+    test_env_t env;
+    setup(&env);
+    enum
+    {
+        kImmediate,
+        kPending,
+        kCanceled,
+        kDeadline
+    };
+    for (unsigned mode = kImmediate; mode <= kDeadline; ++mode)
+    {
+        // A bound, non-listening Unix socket refuses synchronously. A
+        // reserved loopback port exercises nonblocking completion via SO_ERROR.
+        sockaddr_u peer = {0};
+        if (mode == kImmediate)
+        {
+            peer.sa.sa_family = AF_UNIX;
+            const pid_t pid   = getpid();
+            memcpy(&peer.sa.sa_data[1], &pid, sizeof(pid));
+        }
+        else
+        {
+            peer.sin.sin_family      = AF_INET;
+            peer.sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        }
+        socklen_t len      = sockaddrLen(&peer);
+        const int reserved = socket(peer.sa.sa_family, SOCK_STREAM, 0);
+        require(reserved >= 0 && bind(reserved, &peer.sa, len) == 0 && getsockname(reserved, &peer.sa, &len) == 0,
+                "could not reserve the refused endpoint");
+        const int fd = socket(peer.sa.sa_family, SOCK_STREAM, 0);
+        wio_t    *io = wioGet(env.loop, fd);
+        require(io && wioGetConnectFailure(io) == kWioConnectFailureNone, "fresh WIO inherited a dial failure");
+        socket_callback_t state = {0};
+        wioSetContext(io, &state);
+        wioSetPeerAddr(io, &peer.sa, (int) len);
+        wioSetCallBackConnect(io, unexpectedConnect);
+        wioSetCallBackClose(io, observeSocketClose);
+        const int result = wioConnect(io);
+        if (mode == kImmediate)
+            require(result < 0 && state.closes == 1, "immediate refusal did not close inline");
+        else
+        {
+            require(result == 0 && ! state.closes && io->connecting, "expected a pending TCP dial");
+            sbuf_t *buf = bufferpoolGetSmallBuffer(env.buffers);
+            sbufAppendBytesInPlace(buf, "x", 1);
+            require(wioTryWriteTcp(io, buf) == 0, "output bypassed the pending dial");
+            // The same native error on an explicit close proves nothing about the dial.
+            if (mode == kCanceled)
+                wioCloseWithError(io, ECONNREFUSED);
+            // Make the actual dial deadline due before dispatching readiness.
+            else if (mode == kDeadline)
+                wtimerTestMakePendingOneShot(io->connect_timer);
+            for (int i = 0; i < 8 && ! state.closes; ++i)
+                require(wloopProcessEvents(env.loop, 100) >= 0, "failed to dispatch pending refusal");
+        }
+        require(state.closes == 1 && ! wioExists(env.loop, fd) && ! wloopNTimers(env.loop),
+                "failed TCP dial leaked a descriptor, timer or terminal callback");
+        if (mode == kDeadline)
+            require(state.error == ETIMEDOUT && state.connect_failure == kWioConnectTimedOut,
+                    "readiness overrode the expired dial deadline");
+        else
+            require(state.error == ECONNREFUSED &&
+                        state.connect_failure == (mode == kCanceled ? kWioConnectFailureNone : kWioConnectFailed),
+                    "lost the native refusal or misclassified cancellation");
+        close(reserved);
+    }
+    teardown(&env);
 }
 
 static void replaceDuringConnectFlush(wio_t *io)
@@ -3740,6 +3815,7 @@ int main(int argc, char **argv)
 #endif
     testCloseBatch();
     testCloseFromAcceptAndConnect();
+    testConnectRefusal();
     testSocketTimerBoundaries();
     testCanceledSocketHandoff();
     testDeferredSocketOperations();

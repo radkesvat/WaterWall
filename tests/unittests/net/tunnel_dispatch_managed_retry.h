@@ -59,7 +59,9 @@ static void caseRetryConflicts(twf_worker_env_t *env)
             twfRequireEqualU32(second,
                                kTunnelFlowStopped,
                                ready ? "accepted a conflict before entry" : "accepted a conflict while parked");
-            twfRequire(line->aborting, "a conflicting request did not fail its line");
+            twfRequire(line->aborting && line->failure.cause == kLineFailureMisuse &&
+                           line->failure.slot == owner->chain_index && line->failure.direction == kLineFailureUpload,
+                       "conflicting retry was not attributed to the requesting slot");
             wloopLeaveOperation(env->loop);
             twfRequireEqualText(abort_order.seq, "BCDEA", "a conflict failed to retire all participants once");
             twfRequire(managed.cleanups == kCount && ! managed.produced[true] && ! managed.writable[true] &&

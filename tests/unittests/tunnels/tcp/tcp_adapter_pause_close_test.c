@@ -224,6 +224,7 @@ typedef struct tcp_progress_fixture_s
     int                 peer;
     unsigned            retries, finishes, cleanups, aborts, adapter_finishes;
     unsigned            init_calls, est_calls;
+    line_failure_t      opening_failure;
     bool                peer_shutdown_at_finish;
     size_t              greeting_bytes;
     tunnel_t           *resolver;
@@ -265,7 +266,7 @@ static bool progressSocketClosed(const tcp_progress_fixture_t *fixture)
 }
 
 /* Bind first so the fixture uses the same slot order and line pools as the live path. */
-static tunnel_chain_t *bindAdapter(tunnel_t *resolver)
+static tunnel_chain_t *bindAdapter(tunnel_t *prefix)
 {
     adapter->onLineCleanup = tcpAdapterCleanup;
     if (kWriteUpstream)
@@ -273,7 +274,7 @@ static tunnel_chain_t *bindAdapter(tunnel_t *resolver)
     else
         adapter->onRetryUpstream = tcpAdapterRetryRead;
 #ifdef TCP_PAUSE_TEST_LISTENER
-    twfRequire(resolver == NULL, "listener fixture has no resolver prefix");
+    twfRequire(prefix == NULL, "listener fixture has no prefix");
     adapter->fnPayloadD = tcplistenerTunnelDownstreamPayload;
     adapter->fnFinishD  = tcplistenerTunnelDownstreamFinish;
     tunnelBind(adapter, neighbor);
@@ -281,11 +282,11 @@ static tunnel_chain_t *bindAdapter(tunnel_t *resolver)
 #else
     adapter->fnPayloadU = tcpconnectorTunnelUpstreamPayload;
     adapter->fnFinishU  = tcpconnectorTunnelUpstreamFinish;
-    if (resolver != NULL)
+    if (prefix != NULL)
     {
-        tunnelBind(neighbor, resolver);
-        tunnelBind(resolver, adapter);
-        return twfChainCreate((tunnel_t *[]) {neighbor, resolver, adapter}, 3, false);
+        tunnelBind(neighbor, prefix);
+        tunnelBind(prefix, adapter);
+        return twfChainCreate((tunnel_t *[]) {neighbor, prefix, adapter}, 3, false);
     }
     tunnelBind(neighbor, adapter);
     return twfChainCreate((tunnel_t *[]) {neighbor, adapter}, 2, false);
@@ -626,10 +627,9 @@ static void acceptSocket(void *event)
 }
 #endif
 
-static void progressSetupWithSockets(tcp_progress_fixture_t *fixture, bool with_resolver, const int sockets[2])
+static void progressBindSockets(tcp_progress_fixture_t *fixture, tunnel_t *prefix, const int sockets[2])
 {
-    progressSetupTunnels(fixture, with_resolver);
-    fixture->chain = bindAdapter(fixture->resolver);
+    fixture->chain         = bindAdapter(prefix);
     adapter->onLineCleanup = progressCleanup;
 #ifdef TCP_PAUSE_TEST_LISTENER
     adapter->fnFinishD = progressAdapterFinish;
@@ -672,6 +672,12 @@ static void progressSetupWithSockets(tcp_progress_fixture_t *fixture, bool with_
     if (fixture->resolver == NULL)
         tunnelNextUpstreamInit(neighbor, fixture->line);
 #endif
+}
+
+static void progressSetupWithSockets(tcp_progress_fixture_t *fixture, bool with_resolver, const int sockets[2])
+{
+    progressSetupTunnels(fixture, with_resolver);
+    progressBindSockets(fixture, fixture->resolver, sockets);
 }
 
 static void progressSetup(tcp_progress_fixture_t *fixture, bool with_resolver)
@@ -1312,8 +1318,17 @@ typedef enum pending_connect_e
     kPendingPartial,
     kPendingDialError,
     kPendingFirstWriteError,
-    kPendingTimeout
+    kPendingTimeout,
+    kPendingAmbiguousError
 } pending_connect_t;
+
+static void armPendingDialTimeout(tcp_progress_fixture_t *fixture)
+{
+    fixture->io->connect_timeout = 1;
+    fixture->io->connect_timer   = wtimerAddDeadline(fixture->env.loop, wioConnectTimeout, 1);
+    twfRequire(fixture->io->connect_timer != NULL, "failed to arm a pending dial timeout");
+    fixture->io->connect_timer->privdata = fixture->io;
+}
 
 static void completePendingConnect(wevent_t *event)
 {
@@ -1347,12 +1362,7 @@ static void runCloseLingerPendingConnectCase(pending_connect_t mode)
     wevent_t completion = wioMakeDeferredEvent(fixture.io, completePendingConnect);
     completion.loop     = fixture.env.loop;
     if (mode == kPendingTimeout)
-    {
-        fixture.io->connect_timeout = 1;
-        fixture.io->connect_timer   = wtimerAddDeadline(fixture.env.loop, wioConnectTimeout, 1);
-        twfRequire(fixture.io->connect_timer != NULL, "failed to arm a pending dial timeout");
-        fixture.io->connect_timer->privdata = fixture.io;
-    }
+        armPendingDialTimeout(&fixture);
     else
         twfRequire(wloopPostEvent(fixture.env.loop, &completion), "could not queue connect completion");
     finishLine(fixture.line);
@@ -1374,6 +1384,8 @@ static void runCloseLingerPendingConnectCase(pending_connect_t mode)
         fail_send_number    = 1;
     }
     if (mode == kPendingDialError)
+        wioFailConnect(fixture.io, ECONNREFUSED);
+    if (mode == kPendingAmbiguousError)
         wioCloseWithError(fixture.io, ECONNREFUSED);
     discard wloopProcessEvents(fixture.env.loop, 2);
     if (mode == kPendingPartial)
@@ -1392,7 +1404,88 @@ static void runCloseLingerPendingConnectCase(pending_connect_t mode)
                    recv(fixture.peer, wire, sizeof(wire), MSG_DONTWAIT) == (success ? 3 : 0) &&
                    (! success || (memoryEqual(wire, "ABC", 3) && recv(fixture.peer, wire, 1, MSG_DONTWAIT) == 0)),
                "pending connect lost output, escaped the sealed edge or failed cleanup");
+    if (mode == kPendingTimeout || mode == kPendingDialError)
+        twfRequire(fixture.line->failure.cause ==
+                           (mode == kPendingTimeout ? kLineFailureConnectTimeout : kLineFailureConnect) &&
+                       fixture.line->failure.error == (mode == kPendingTimeout ? ETIMEDOUT : ECONNREFUSED),
+                   "failed dial lost its diagnosis during the required Finish drain");
+    if (mode == kPendingAmbiguousError)
+        twfRequire(fixture.line->failure.cause == kLineFailureTransport && fixture.line->failure.error == ECONNREFUSED,
+                   "unattributed refusal was treated as a proved dial failure");
     progressTeardown(&fixture);
+}
+
+static void answerInit(tunnel_t *t, line_t *line)
+{
+    tunnelSetOpenFailureRole(t, line, kOpenFailureAnswer);
+    tunnelNextUpstreamInit(t, line);
+}
+
+static void answerFinish(tunnel_t *t, line_t *line)
+{
+    twfRequire(! progress_fixture->opening_failure && ! lineTunnelIsAttached(line, adapter),
+               "opening result repeated or overtook adapter cleanup");
+    progress_fixture->opening_failure = tunnelOpenFailure(t, line);
+}
+
+static void runOpenFailureCase(pending_connect_t mode)
+{
+    twfSetCase("only a proved dial failure can reject a queued upload toward an answering protocol");
+    tcp_progress_fixture_t fixture;
+    progressSetupTunnels(&fixture, false);
+    tunnel_t *answer = tunnelCreate(NULL, 0, 0);
+    int       sockets[2];
+    twfRequire(answer && socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) == 0,
+               "opening failure fixture setup failed");
+    answer->fnInitU   = answerInit;
+    answer->fnFinishD = answerFinish;
+    progressBindSockets(&fixture, answer, sockets);
+    beginFixtureConnect(fixture.io);
+    sbuf_t *buf = twfTrackAcquired(sbufCreate(3));
+    sbufAppendBytesInPlace(buf, "ABC", 3);
+    submit(fixture.line, buf);
+    twfRequire(wioGetWriteBufSize(fixture.io) == 3, "pending dial did not retain the upload");
+
+    line_failure_t expected = kLineFailureNone;
+    int            error    = ETIMEDOUT;
+    if (mode == kPendingTimeout)
+    {
+        expected = kLineFailureConnectTimeout;
+        armPendingDialTimeout(&fixture);
+        for (unsigned i = 0; i < 32 && lineIsAlive(fixture.line); ++i)
+            discard wloopProcessEvents(fixture.env.loop, 2);
+    }
+    else if (mode == kPendingDialError)
+    {
+        expected = kLineFailureConnect;
+        error    = ECONNREFUSED;
+        wioFailConnect(fixture.io, error);
+    }
+    else if (mode == kPendingFirstWriteError)
+    {
+        error               = EPIPE;
+        observed_write_fd   = fixture.fd;
+        observed_send_count = 0;
+        fail_send_number    = 1;
+        wioConnectCallBack(fixture.io);
+        observed_write_fd = -1;
+        twfRequire(! fail_send_number, "first queued send never ran");
+    }
+    else
+        wioCloseWithError(fixture.io, error); // Same error as a dial timeout, with no evidence of the phase.
+
+    const bool answered = expected != kLineFailureNone;
+    char       wire;
+    twfRequire(! lineIsAlive(fixture.line) && fixture.cleanups == 1 && fixture.aborts == ! answered &&
+                   fixture.finishes == answered && fixture.opening_failure == expected && ! fixture.est_calls &&
+                   ! fixture.retries && progressSocketClosed(&fixture) &&
+                   ! localidletableGetItemCount(fixture.tables[0]) && recv(fixture.peer, &wire, 1, MSG_DONTWAIT) == 0,
+               "opening classification changed delivery or left the adapter attached");
+    twfRequire(fixture.line->failure.cause == (answered ? expected : kLineFailureTransport) &&
+                   fixture.line->failure.error == error,
+               "socket diagnosis lost its phase or native error");
+    progressTeardown(&fixture);
+    tunnelDestroy(answer);
 }
 #endif
 
@@ -1761,6 +1854,66 @@ static void runTerminalSocketLoss(bool queued_reply)
     twfRequire(progressSocketClosed(&fixture) && ! lineIsAlive(fixture.line) && fixture.aborts == 1 &&
                    ! fixture.finishes && fixture.retries == 0 && twfRecycleCount() == recycled + queued_reply,
                "socket loss did not settle the earlier reply and Finish once");
+    progressTeardown(&fixture);
+}
+
+static unsigned idle_expiry_warnings;
+
+static void countIdleExpiry(int level, const char *message, int length)
+{
+    discard message;
+    if (level == LOG_LEVEL_WARN && length > 0)
+        ++idle_expiry_warnings;
+}
+
+static void runIdleEnd(bool stop)
+{
+    twfSetCase(stop ? "worker drain closes an idle TCP socket without reporting expiry"
+                    : "natural TCP idle expiry warns once and aborts");
+    tcp_progress_fixture_t fixture;
+    progressSetup(&fixture, false);
+    logger_t *logger = createNetworkLogger(NULL, false);
+    twfRequire(logger != NULL, "failed to create idle log fixture");
+    loggerSetLevel(logger, LOG_LEVEL_WARN);
+    loggerSetHandler(logger, countIdleExpiry);
+    idle_expiry_warnings = 0;
+    if (stop)
+    {
+#ifdef TCP_PAUSE_TEST_LISTENER
+        tcplistenerTunnelOnQuiesceRequest(adapter, wwLifecycleProcessShutdown());
+#endif
+        wloopBeginQuiesce(fixture.env.loop);
+        tunnelDispatchQuiesce(&fixture.env.worker);
+#ifdef TCP_PAUSE_TEST_LISTENER
+        tcplistenerTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
+#else
+        tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
+#endif
+        wloopQuiesceNormalWork(fixture.env.loop);
+        tunnelDispatchDrain(&fixture.env.worker);
+        twfRequire(lineIsAlive(fixture.line) && localidletableGetItemCount(fixture.tables[0]) == 1,
+                   "idle socket did not reach the adapter's own inventory drain");
+#ifdef TCP_PAUSE_TEST_LISTENER
+        tcplistenerTunnelOnWorkerStop(adapter, 0, wwLifecycleProcessShutdown());
+#else
+        tcpconnectorTunnelOnWorkerStop(adapter, 0, wwLifecycleProcessShutdown());
+#endif
+        twfRequire(fixture.tables[0] == NULL, "worker stop retained the TCP idle table");
+    }
+    else
+    {
+        const adapter_lstate_t *ls = lineGetState(fixture.line, adapter);
+        localidletableTestSetNowMS(fixture.tables[0], ls->idle_handle->expire_at_ms);
+        localidletableTestRunExpiry(fixture.tables[0]);
+        twfRequire(! localidletableGetItemCount(fixture.tables[0]), "expiry retained the idle socket");
+    }
+    twfRequire(idle_expiry_warnings == (unsigned) ! stop, "TCP idle warning did not distinguish expiry from drain");
+    twfRequire(fixture.line->failure.cause == (stop ? kLineFailureShutdown : kLineFailureIdleTimeout),
+               "TCP idle diagnosis did not distinguish expiry from drain");
+    twfRequire(! lineIsAlive(fixture.line) && progressSocketClosed(&fixture) && fixture.aborts == 1 &&
+                   ! fixture.finishes && ! fixture.retries,
+               "idle end retained a line, sent Finish or left the socket attached");
+    networkloggerDestroy();
     progressTeardown(&fixture);
 }
 
@@ -3351,6 +3504,8 @@ static void runDispatchCases(void)
     runDirectWriteFailureReentryCase(true);
     runTerminalSocketLoss(false);
     runTerminalSocketLoss(true);
+    runIdleEnd(false);
+    runIdleEnd(true);
     runQuiescedWrite();
     runInitialReadFailure();
     runReadRegistrationFailure(false);
@@ -3362,8 +3517,10 @@ static void runDispatchCases(void)
         runEstReplyCase(false, entry);
         runEstReplyCase(true, entry);
     }
-    for (pending_connect_t mode = kPendingUnused; mode <= kPendingTimeout; ++mode)
+    for (pending_connect_t mode = kPendingUnused; mode <= kPendingAmbiguousError; ++mode)
         runCloseLingerPendingConnectCase(mode);
+    for (pending_connect_t mode = kPendingDialError; mode <= kPendingAmbiguousError; ++mode)
+        runOpenFailureCase(mode);
     runConnectingSmallPartialCase();
     runConnectingThresholdCase(false);
     runConnectingThresholdCase(true);

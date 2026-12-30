@@ -181,13 +181,18 @@ static void caseClosingClock(twf_worker_env_t *env)
                    ! second->aborting && localidletableGetItemCount(table) == 1 && ! first->default_budget.used.charge,
                "sweep failed to reclaim an idle closing line or expired its sibling");
     twfRequireEqualText(abort_order.seq, "DE", "sweep missed a live borrower");
+    twfRequire(first->failure.cause == kLineFailureCloseDeadline && first->failure.slot == UINT16_MAX &&
+                   first->failure.retained_charge && first->failure.queued_bytes == 1,
+               "deadline lost its cause or parked input snapshot");
     twfRequireEqualText(events.seq, "BBCC", "expired upload reached the service");
     twfReleaseObservedLine(first);
     line_t *reuse = createLine(path[kA]);
 #if BYPASS_GENERIC_POOL != 1
     twfRequire(reuse == first, "deadline case did not exercise pool reuse");
 #endif
-    twfRequire(! reuse->close_item && ! reuse->close_deadline_ms && ! reuse->aborting, "stale deadline after checkout");
+    twfRequire(! reuse->close_item && ! reuse->close_deadline_ms && ! reuse->aborting &&
+                   reuse->failure.cause == kLineFailureNone,
+               "stale deadline or failure after checkout");
     tunnelReleaseUpstreamInput(path[kD], second);
     twfRequireEqualText(events.seq, "BBCCxDE", "second line lost its upload before the later deadline");
     twfRequire(! second->close_item && ! localidletableGetItemCount(table), "early completion left a table entry");
@@ -210,6 +215,7 @@ static void caseClosingClock(twf_worker_env_t *env)
                    ! localidletableGetItemCount(table),
                "expired admission entered a handler or retained its grant");
     twfRequireEqualText(abort_order.seq, "CDE", "expired admission left work behind");
+    twfRequire(first->failure.cause == kLineFailureCloseDeadline, "admission missed close deadline diagnosis");
     expireIdle(env);
     checkDeath(first);
 
@@ -814,6 +820,8 @@ static void caseFailedFinish(twf_worker_env_t *env)
             }
         }
         twfRequireEqualText(events.seq, "BC", "a failed final output propagated a successful Finish");
+        twfRequire(line->failure.cause == kLineFailureDelivery && line->failure.slot == path[kC]->chain_index,
+                   "failed grant lost the responsible sender");
         twfRequireEqualText(abort_order.seq,
                             mode == 0   ? "BCDE"
                             : mode == 1 ? "CDE"

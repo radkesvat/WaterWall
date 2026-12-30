@@ -47,10 +47,19 @@ static void onSocketLoss(wio_t *io)
     tcp_adapter_t *ls = weventGetUserdata(io);
     assert(ls->io == io);
     LOGD("%s: terminal socket loss for FD:%x", adapterName(ls), wioGetFD(io));
-    // The WIO has already discarded its queue. Sever this association now,
-    // even when Abort must wait for an active flow callback to return.
+    // Queued writes can fail before the connect callback. Only WIO knows
+    // whether opening failed or the established stream lost data.
+    const int                   error   = wioGetError(io);
+    const wio_connect_failure_t failure = ls->write_upstream ? wioGetConnectFailure(io) : kWioConnectFailureNone;
     detachSocket(ls);
-    tunnelFailLine(ls->tunnel, ls->line);
+    if (failure == kWioConnectFailed || failure == kWioConnectTimedOut)
+    {
+        const line_failure_t cause = failure == kWioConnectTimedOut ? kLineFailureConnectTimeout : kLineFailureConnect;
+        if (! tunnelTryRejectOpen(ls->tunnel, ls->line, cause, error))
+            tunnelFailLine(ls->tunnel, ls->line);
+        return;
+    }
+    tunnelFailLineWithCause(ls->tunnel, ls->line, kLineFailureTransport, error);
 }
 
 static void expireConnection(local_idle_item_t *item)
@@ -58,8 +67,8 @@ static void expireConnection(local_idle_item_t *item)
     tcp_adapter_t *ls = item->userdata;
     item->userdata    = NULL;
     ls->idle_handle   = NULL;
-    LOGW("%s: expired 1 tcp connection on FD:%x", adapterName(ls), wioGetFD(ls->io));
-    tunnelFailLine(ls->tunnel, ls->line);
+    // Stop drains the same inventory. Only real expiry merits a timeout warning.
+    tunnelFailLineWithCause(ls->tunnel, ls->line, item->expiring ? kLineFailureIdleTimeout : kLineFailureShutdown, 0);
 }
 
 static void onReadEOF(wio_t *io)
@@ -252,7 +261,9 @@ void tcpAdapterWrite(tcp_adapter_t *ls, sbuf_t *buf)
     const int result = wioTryWriteTcp(ls->io, buf);
     if (UNLIKELY(result < 0))
     {
-        if (result != kWioWriteTerminal)
+        if (result == kWioWriteOverflow)
+            tunnelFailLineWithCause(ls->tunnel, ls->line, kLineFailureCapacity, 0);
+        else if (result != kWioWriteTerminal)
             tunnelFailLine(ls->tunnel, ls->line);
         return;
     }
@@ -272,9 +283,10 @@ void tcpAdapterWrite(tcp_adapter_t *ls, sbuf_t *buf)
 void tcpAdapterFinish(tcp_adapter_t *ls, bool linger, uint64_t max_discard_bytes)
 {
     wio_t *io = ls->io;
-    if (UNLIKELY(wioGetError(io) != 0))
+    const int error = wioGetError(io);
+    if (UNLIKELY(error != 0))
     {
-        tunnelFailLine(ls->tunnel, ls->line);
+        tunnelFailLineWithCause(ls->tunnel, ls->line, kLineFailureTransport, error);
         return;
     }
     if (ls->write_upstream && ! wioIsConnected(io))

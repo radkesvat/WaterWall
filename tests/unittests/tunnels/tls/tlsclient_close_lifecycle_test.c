@@ -1109,7 +1109,9 @@ static void testOrdinaryPeerCloseNotify(bool corrupt, bool verbose)
         requireTlsLog(LOG_LEVEL_DEBUG, "downstream TLS processing failed");
         if (verbose)
             requireTlsLog(LOG_LEVEL_DEBUG, "BoringSSL State");
-        requireTlsClient(tlsLogCount == (verbose ? 3U : 2U), "unexpected or duplicate TLS read diagnostics");
+        // The fresh worker also reports its first Abort after TLS cleanup.
+        requireTlsLog(LOG_LEVEL_WARN, " abort=");
+        requireTlsClient(tlsLogCount == (verbose ? 4U : 3U), "unexpected or duplicate TLS read diagnostics");
     }
     else
     {
@@ -1142,7 +1144,10 @@ static void testInputBioLimitWarning(bool handshake_completed)
                      "ordinary TLS did not settle the startup hold exactly once");
     requireTlsClient(fixture.line->aborting == handshake_completed,
                      "TLS failure did not preserve the terminal outcome");
-    requireTlsClient(tlsLogCount == 2, "input BIO limit must emit one warning and one debug summary");
+    if (handshake_completed)
+        requireTlsLog(LOG_LEVEL_WARN, " abort=");
+    requireTlsClient(tlsLogCount == (handshake_completed ? 3U : 2U),
+                     "input BIO limit must emit a TLS warning and debug summary plus a line report only on Abort");
     requireTlsLog(LOG_LEVEL_WARN, "TLS input BIO limit exceeded");
     requireTlsLog(LOG_LEVEL_DEBUG, "downstream TLS processing failed");
     fixtureDestroy(&fixture);

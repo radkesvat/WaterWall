@@ -230,6 +230,7 @@ struct wio_s
     // derived from the value's type.
     int       fd;      // Primary descriptor, -1 after close or release without close.
     int error;
+    wio_connect_failure_t connect_failure;
     int events;
     int revents;
 
@@ -350,6 +351,8 @@ uint32_t wioSetNextID(void);
 
 void wioAcceptCallBack(wio_t *io);
 void wioConnectCallBack(wio_t *io);
+// Only a native connect result or the connect timer can report a failed dial.
+void wioFailConnect(wio_t *io, int error);
 void wioHandleRead(wio_t *io, sbuf_t *buf);
 void wioHandleReadEOF(wio_t *io);
 void wioConnectTimeout(wtimer_t *timer);

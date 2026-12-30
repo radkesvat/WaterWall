@@ -14,6 +14,11 @@ enum
 void tunnelDispatchQuiesce(worker_t *worker);
 void tunnelDispatchDrain(worker_t *worker);
 
+/* Owner-only diagnostic. A pipe can carry an orderly failure to its
+ * peer, without also transferring any permission to answer. */
+void dispatchRecordFailure(line_t *line, tunnel_t *source, line_failure_t cause, line_failure_direction_t direction,
+                           int error);
+
 /* Independent root available, regardless of queued events or admission. */
 bool tunnelDispatchCanStartRoot(const line_t *line);
 

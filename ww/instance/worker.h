@@ -2,6 +2,7 @@
 
 #include "async_dns.h"
 #include "lifecycle.h"
+#include "net/line_failure.h"
 #include "threadsafe_generic_pool.h"
 #include "watomic.h"
 #include "wlibc.h"
@@ -41,6 +42,8 @@ typedef struct tunnel_dispatch_s
     unsigned                        progress_left;
     dispatch_phase_t                phase;
     bool                            driving;
+    bool                            report_failures;
+    line_failure_bucket_t           failures[kLineFailureCount];
 } tunnel_dispatch_t;
 
 /**

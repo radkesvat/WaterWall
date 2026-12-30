@@ -367,7 +367,8 @@ static tunnel_progress_t checkProgress(tunnel_t *self, line_t *line, bool up, pr
         // role's turn. Both roles use the same directional callback.
         if (UNLIKELY(input->writer != (role == kProgressWriter)))
         {
-            tunnelFailLine(self, line);
+            dispatchFailInput(line, self, up, kLineFailureMisuse);
+            wloopRequestBoundary(worker->loop);
             return kTunnelFlowStopped;
         }
         // The owner can explicitly retain this very handoff for a queued
@@ -386,7 +387,8 @@ static tunnel_progress_t checkProgress(tunnel_t *self, line_t *line, bool up, pr
     if (UNLIKELY(! (up ? self->onRetryUpstream : self->onRetryDownstream)))
     {
         // Waiting without a wake would strand accepted work indefinitely.
-        tunnelFailLine(self, line);
+        dispatchFailInput(line, self, up, kLineFailureMisuse);
+        wloopRequestBoundary(worker->loop);
         return kTunnelFlowStopped;
     }
     line_dispatch_slot_t *slot = bindDispatchSlot(line, self);

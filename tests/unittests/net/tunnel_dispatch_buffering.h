@@ -566,6 +566,9 @@ static void caseLoopClosedBeforeDispatchQuiesce(void)
     tunnelDispatchDrain(&env.worker);
     twfRequire(! lineIsAlive(waiting) && waiting->aborting && ! lineInputCost(waiting, true).charge,
                "dispatcher drain left the queued payload behind");
+    twfRequire(closing->failure.cause == kLineFailureShutdown && waiting->failure.cause == kLineFailureShutdown &&
+                   env.worker.dispatch.failures[kLineFailureShutdown].rate.total == 2,
+               "worker stop lost or misclassified a shutdown cause");
     twfRequireEqualText(trace.seq, "II", "shutdown delivered a Payload or graceful Finish");
     twfReleaseObservedLine(closing);
     twfReleaseObservedLine(waiting);

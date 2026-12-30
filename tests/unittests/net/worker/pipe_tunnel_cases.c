@@ -1616,13 +1616,38 @@ static void pipeRunBlockedReceiver(bool upstream, bool large)
     pipeMessageCaseDrainAndDestroy(&fixture);
 }
 
+static void pipeRefuseSetup(void *worker, void *arg1, void *arg2, void *arg3)
+{
+    discard                      worker;
+    discard                      arg2;
+    discard                      arg3;
+    pipe_message_case_fixture_t *fixture = arg1;
+    require(! tunnelTryRejectOpen(fixture->child, fixture->owned, kLineFailureSetup, 0),
+            "an opening response was authorized across a pipe");
+    tunnelCloseFrom(fixture->child, fixture->owned);
+}
+
+static void pipeRunSetupFailure(void)
+{
+    pipe_message_case_fixture_t fixture;
+    pipeMessageCaseCreateWithInit(&fixture, pipeTestStreamInit);
+    pipeMessageCasePublish(&fixture);
+    pipeOnWorker(1, pipeRefuseSetup, &fixture, NULL);
+    pipeWaitForQueue(0);
+    require(! lineIsAlive(fixture.borrowed) && ! fixture.borrowed->aborting &&
+                fixture.borrowed->failure.cause == kLineFailureSetup &&
+                atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 1,
+            "an orderly refusal lost its cause or forced an Abort on the other worker");
+    pipeMessageCaseDrainAndDestroy(&fixture);
+}
+
 static void pipeAbortAfterReply(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard                      worker;
     discard                      arg3;
     pipe_message_case_fixture_t *fixture = arg1;
     tunnelPrevDownstreamPayload(fixture->child, fixture->owned, arg2);
-    tunnelFailLine(fixture->child, fixture->owned);
+    tunnelFailLineWithCause(fixture->child, fixture->owned, kLineFailureProtocol, 0);
 }
 
 static void pipeRunQueuedAbort(bool close_first)
@@ -1638,6 +1663,7 @@ static void pipeRunQueuedAbort(bool close_first)
         tunnelCloseFrom(fixture.previous, fixture.borrowed);
     pipeWaitForQueue(0);
     require(! lineIsAlive(fixture.borrowed) && fixture.borrowed->aborting == ! close_first &&
+                fixture.borrowed->failure.cause == (close_first ? kLineFailureNone : kLineFailureProtocol) &&
                 ! atomicLoadRelaxed(&g_pipe_borrowed_payload_count) && atomicLoadRelaxed(&lifetime.releases) == 1 &&
                 atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == (unsigned) ! close_first,
             "late Abort delivered a reply, duplicated cleanup or reopened a detached side");
@@ -2279,6 +2305,7 @@ void testPipePausedReceiverReplay(void)
 
 void testPipePayloadFinishLateAndRefused(void)
 {
+    pipeRunSetupFailure();
     pipeRunQueuedAbort(false);
     pipeRunQueuedAbort(true);
     pipeRunQueuedSourceClose(true);

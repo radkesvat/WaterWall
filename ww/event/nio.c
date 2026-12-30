@@ -76,29 +76,38 @@ accept_error:
           socketStrError(io->error));
 }
 
-static void nio_connect(wio_t *io)
+static void nio_connect(wio_t *io, bool pending)
 {
-    // printd("nio_connect connfd=%d\n", wioGetFD(io));
-    socklen_t addrlen = sizeof(sockaddr_u);
-    int       ret     = getpeername(wioGetFD(io), io->peeraddr, &addrlen);
-    if (ret < 0)
+    // A readiness notification can mean success or failure. Preserve the
+    // actual dial error before getpeername can report only ENOTCONN. An
+    // immediate connect already succeeded before its copied event was posted.
+    if (pending && io->io_type == WIO_TYPE_TCP)
     {
-        io->error = socketERRNO();
-        goto connect_error;
+        int       error = 0;
+        socklen_t size  = sizeof(error);
+        if (getsockopt(wioGetFD(io), SOL_SOCKET, SO_ERROR, (char *) &error, &size) < 0)
+        {
+            wioCloseWithError(io, socketERRNO());
+            return;
+        }
+        if (error != 0)
+        {
+            wlogw("connfd=%d connect error: %s:%d", wioGetFD(io), socketStrError(error), error);
+            wioFailConnect(io, error);
+            return;
+        }
     }
-    else
+    socklen_t addrlen = sizeof(sockaddr_u);
+    if (getpeername(wioGetFD(io), io->peeraddr, &addrlen) < 0)
     {
-        addrlen = sizeof(sockaddr_u);
-        getsockname(wioGetFD(io), io->localaddr, &addrlen);
-
-        wioConnectCallBack(io);
-
+        const int error = socketERRNO();
+        wlogw("connfd=%d getpeername error: %s:%d", wioGetFD(io), socketStrError(error), error);
+        wioCloseWithError(io, error);
         return;
     }
-
-connect_error:
-    wlogw("connfd=%d connect error: %s:%d", wioGetFD(io), socketStrError(io->error), io->error);
-    wioClose(io);
+    addrlen = sizeof(sockaddr_u);
+    getsockname(wioGetFD(io), io->localaddr, &addrlen);
+    wioConnectCallBack(io);
 }
 
 static void nio_connect_event_cb(wevent_t *ev)
@@ -106,7 +115,7 @@ static void nio_connect_event_cb(wevent_t *ev)
     wio_t *io = wioResolveDeferredEvent(ev);
     if (io != NULL)
     {
-        nio_connect(io);
+        nio_connect(io, false);
     }
 }
 
@@ -707,7 +716,7 @@ static void wio_handle_events(wio_t *io)
         {
             if (write_queue_is_empty(&io->write_queue))
                 wioDel(io, WW_WRITE);
-            nio_connect(io);
+            nio_connect(io, true);
         }
         else
         {
@@ -744,15 +753,15 @@ int wioConnect(wio_t *io)
         wioClose(io);
         return -1;
     }
-    int ret = connect(wioGetFD(io), io->peeraddr, SOCKADDR_LEN(io->peeraddr));
+    const int ret   = connect(wioGetFD(io), io->peeraddr, SOCKADDR_LEN(io->peeraddr));
+    const int error = ret < 0 ? socketERRNO() : 0;
 #ifdef OS_WIN
-    if (ret < 0 && socketERRNO() != WSAEWOULDBLOCK)
-    {
+    if (ret < 0 && error != WSAEWOULDBLOCK)
 #else
-    if (ret < 0 && socketERRNO() != EINPROGRESS)
-    {
+    if (ret < 0 && error != EINPROGRESS)
 #endif
-        wioCloseWithError(io, socketERRNO());
+    {
+        wioFailConnect(io, error);
         return ret;
     }
     if (ret == 0)
