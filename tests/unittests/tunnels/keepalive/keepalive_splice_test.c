@@ -852,13 +852,20 @@ static void testWatchdogPauseAndEst(void)
 
 static void testWatchdogSettings(void)
 {
+    twfSetCase("KeepAlive client settings and timer defaults");
     setupWithSettings("{\"ping-interval\":10,\"tolerance-ms\":30,\"sensitive-mode\":false}");
     const char *invalid[] = {"{\"tolerance-ms\":0}",
                              "{\"tolerance-ms\":-1}",
                              "{\"sensitive-mode\":\"yes\"}",
                              "{\"tolerance-ms\":\"30\"}",
                              "{\"tolerance-ms\":1.5}",
-                             "{\"tolerance-ms\":2147483648}"};
+                             "{\"tolerance-ms\":2147483648}",
+                             "{\"ping-interval\":\"10\"}",
+                             "{\"ping-interval\":null}",
+                             "{\"ping-interval\":0}",
+                             "{\"ping-interval\":1.5}",
+                             "{\"ping-interval\":1e2}",
+                             "{\"ping-interval\":2147483648}"};
     for (unsigned i = 0; i < ARRAY_SIZE(invalid); ++i)
     {
         node_t config             = nodeGet();
@@ -885,6 +892,14 @@ static void testWatchdogSettings(void)
     const keepaliveclient_tstate_t *ts = tunnelGetState(node);
     twfRequire(! ts->sensitive_mode && ts->tolerance_ms == 90000 && ts->ping_interval_ms == 30000,
                "incorrect watchdog defaults");
+    teardown();
+    setupWithSettings("{\"ping-interval\":1}");
+    ts = tunnelGetState(node);
+    twfRequire(ts->ping_interval_ms == 1, "incorrect minimum ping interval");
+    teardown();
+    setupWithSettings("{\"ping-interval\":2147483647}");
+    ts = tunnelGetState(node);
+    twfRequire(ts->ping_interval_ms == 2147483647, "incorrect maximum ping interval");
     teardown();
 }
 #endif

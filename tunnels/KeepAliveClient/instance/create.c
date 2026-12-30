@@ -4,8 +4,8 @@
 
 static bool keepaliveclientLoadSettings(keepaliveclient_tstate_t *ts, const cJSON *settings)
 {
-    int     ping_interval_ms;
-    int64_t tolerance_ms = kKeepAliveDefaultToleranceMs;
+    int64_t ping_interval_ms = kKeepAliveDefaultPingMs;
+    int64_t tolerance_ms     = kKeepAliveDefaultToleranceMs;
 
     ts->sensitive_mode = false;
     if (jsonGetObjectBoolean(settings, "sensitive-mode", &ts->sensitive_mode) == kJsonValueInvalid)
@@ -19,11 +19,9 @@ static bool keepaliveclientLoadSettings(keepaliveclient_tstate_t *ts, const cJSO
         return false;
     }
 
-    getIntFromJsonObjectOrDefault(&ping_interval_ms, settings, "ping-interval", kKeepAliveDefaultPingMs);
-
-    if (ping_interval_ms < 1)
+    if (jsonGetObjectIntegerInRange(settings, "ping-interval", 1, INT_MAX, &ping_interval_ms) == kJsonValueInvalid)
     {
-        LOGF("JSON Error: KeepAliveClient->settings->ping-interval (int field) : expected a value >= 1");
+        LOGF("JSON Error: KeepAliveClient->settings->ping-interval (int field) : expected an integer in 1..INT_MAX");
         return false;
     }
 

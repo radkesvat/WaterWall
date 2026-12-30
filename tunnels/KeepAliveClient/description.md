@@ -125,7 +125,7 @@ Top-level fields:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `ping-interval` | integer | `30000` | Periodic ping interval in milliseconds. Must be at least `1`; startup fails if the value is lower. |
+| `ping-interval` | integer | `30000` | Milliseconds between pings, in `1..2147483647`. Only omission selects the default. Strings, decimals and exponent notation fail at startup. |
 | `sensitive-mode` | boolean | `false` | Enables one outstanding ping per line and closes on a missing or late pong. |
 | `tolerance-ms` | integer | `90000` | Reply deadline in milliseconds, including time spent under local backpressure. Must be in `1..2147483647`. Used when sensitive mode is enabled. |
 
