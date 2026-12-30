@@ -31,7 +31,7 @@ static sbuf_t *frameUploadIntro(halfduplexclient_pair_t *pair, sbuf_t *input)
         buffer_pool_t *pool    = lineGetBufferPool(pair->upload);
         const uint16_t padding = bufferpoolGetLargeBufferPadding(pool);
         const size_t   length  = sbufGetLength(input);
-        // Both paths supply at most one handoff plus a resident splice prefix.
+        // A detached handoff can include a prefix in the original left padding.
         assert(length <= kTunnelPayloadHandoffBytes + UINT16_MAX);
         const size_t total = length + kHLFDIntroSize;
         framed             = bufferpoolGetBestFit(pool, total, padding);

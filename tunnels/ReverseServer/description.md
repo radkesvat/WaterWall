@@ -229,11 +229,11 @@ prefix are outside the application budget.
 
 A refused admission closes the waiting half, or both halves if already paired.
 A pending activation holds both sources. After activation each leg can
-replay independently in pieces of up to 1 MiB. Ready payloads skip the
-waiting FIFO. WaterWall queues cross-line deliveries on the receiving
-line. By default both directions on that line share up to 8,128 KiB for
-queued and retained input, including metadata. WaterWall reserves
-a separate 64 KiB for queued controls such
+replay independently in pieces of up to 1 MiB plus any prefix in reserved
+left padding. Ready payloads skip the waiting FIFO. WaterWall queues
+cross-line deliveries on the receiving line. By default both directions
+on that line share up to 8,128 KiB for queued and retained input, including
+metadata. WaterWall reserves a separate 64 KiB for queued controls such
 as Init, Est and Finish. These limits are independent of the per-half application FIFO.
 
 #### Establishment semantics

@@ -1617,6 +1617,7 @@ enum
 {
     kPipeTestWindow = 4U << 20,
     kPipeTestLow    = 2U << 20,
+    kPipeTestHeader = 32,
     kPipeTestStream = 5 * kTunnelPayloadHandoffBytes + 17
 };
 
@@ -1624,6 +1625,7 @@ typedef struct
 {
     bool         upstream;
     uint32_t     initial;
+    uintptr_t    framed;
     atomic_u32_t charged;
     atomic_u32_t refunded;
     atomic_u32_t received;
@@ -1758,34 +1760,46 @@ static void pipeRunWindowStream(bool upstream, bool stop)
 }
 
 /* Three short pieces fill more than half the window without reaching
- * the receiving line's pressure thresholds. A fourth must wait for credit
- * alone. On cancellation instead size the fourth for an exact fit. */
+ * the receiving line's pressure thresholds. A full body with a prepended
+ * header waits for credit alone. The cancellation case uses an exact fit. */
 static void pipeSendWindowRecords(void *worker, void *arg1, void *exact, void *unused)
 {
     discard                      unused;
     pipe_message_case_fixture_t *fixture = arg1;
+    pipe_window_trace_t         *trace   = atomicLoadPtrExplicit(&g_pipe_window, memory_order_acquire);
     const uint16_t               padding = bufferpoolGetLargeBufferPadding(lineGetBufferPool(fixture->owned));
     require(((worker_t *) worker)->wid == 1, "wrong window producer");
     size_t unit = 0;
-    for (unsigned i = 0; i < 4; ++i)
+    for (unsigned i = 0; i < 3; ++i)
     {
-        size_t capacity = kTunnelPayloadHandoffBytes;
-        if (exact && i == 3)
-            capacity -= 4 * (unit - kTunnelPayloadHandoffBytes);
-        // Put the sub-cache-line remainder in aligned padding.
-        const uint16_t extra = (uint16_t) (capacity % kCpuLineCacheSize);
-        sbuf_t        *buf   = sbufCreateWithPadding(capacity - extra, (uint16_t) (padding + extra));
-        if (! i)
-            unit = sbufGetQueueCharge(buf) + tunnelQueuedEventSize();
-        if (exact && i == 3)
-            require(3 * unit + sbufGetQueueCharge(buf) + tunnelQueuedEventSize() == kPipeTestWindow,
-                    "pipe exact-fit fixture geometry changed");
+        sbuf_t *buf = sbufCreateWithPadding(kTunnelPayloadHandoffBytes, padding);
+        unit        = sbufGetQueueCharge(buf) + tunnelQueuedEventSize();
         sbufSetLength(buf, 1);
         sbufGetMutablePtr(buf)[0] = (uint8_t) i;
         tunnelPrevDownstreamPayload(fixture->child, fixture->owned, buf);
     }
-    pipe_window_trace_t *trace = atomicLoadPtrExplicit(&g_pipe_window, memory_order_acquire);
-    trace->initial             = (uint32_t) (exact ? kPipeTestWindow : 3 * unit);
+
+    sbuf_t *last;
+    if (exact)
+    {
+        const size_t capacity = kTunnelPayloadHandoffBytes - 4 * (unit - kTunnelPayloadHandoffBytes);
+        // Put the sub-cache-line remainder in aligned padding.
+        const uint16_t extra = (uint16_t) (capacity % kCpuLineCacheSize);
+        last                 = sbufCreateWithPadding(capacity - extra, (uint16_t) (padding + extra));
+        sbufSetLength(last, 1);
+        sbufGetMutablePtr(last)[0] = 3;
+        require(3 * unit + sbufGetQueueCharge(last) + tunnelQueuedEventSize() == kPipeTestWindow,
+                "pipe exact-fit fixture geometry changed");
+    }
+    else
+    {
+        last = sbufCreateWithPadding(kTunnelPayloadHandoffBytes, (uint16_t) (padding + kPipeTestHeader));
+        memorySet(sbufAppendSpaceInPlace(last, kTunnelPayloadHandoffBytes), 3, kTunnelPayloadHandoffBytes);
+        memorySet(sbufShiftLeft(last, kPipeTestHeader), 'H', kPipeTestHeader);
+        trace->framed = (uintptr_t) last;
+    }
+    tunnelPrevDownstreamPayload(fixture->child, fixture->owned, last);
+    trace->initial = (uint32_t) (exact ? kPipeTestWindow : 3 * unit);
     require(atomicLoadU32Relaxed(&trace->charged) == trace->initial && ! atomicLoadU32Relaxed(&trace->refunded),
             "pipe failed to count backing storage and entry metadata or refused an exact fit");
 }
@@ -1796,8 +1810,21 @@ static input_result_t pipeReceiveWindowRecord(tunnel_t *t, line_t *line, input_t
     pipe_window_trace_t *trace = atomicLoadPtrExplicit(&g_pipe_window, memory_order_acquire);
     const unsigned       i     = atomicIncU32Relaxed(&trace->received);
     sbuf_t              *buf   = inputTake(input);
-    require(currentThreadOwnsWorker(0) && i < 4 && sbufGetLength(buf) == 1 && sbufGetRawPtr(buf)[0] == i,
-            "window refill lost a short piece or changed FIFO order");
+    require(currentThreadOwnsWorker(0) && i < 4, "unexpected window delivery");
+    if (i == 3)
+    {
+        require((uintptr_t) buf == trace->framed && sbufGetLength(buf) == kTunnelPayloadHandoffBytes + kPipeTestHeader,
+                "pipe split or copied a full body with a prepended header");
+        const uint8_t *bytes = sbufGetRawPtr(buf);
+        require(bytes[0] == 'H' && bytes[kPipeTestHeader - 1] == 'H' && bytes[kPipeTestHeader] == i &&
+                    bytes[sbufGetLength(buf) - 1] == i,
+                "window refill changed the header or body");
+        const size_t charge = sbufGetQueueCharge(buf) + tunnelQueuedEventSize();
+        require(atomicLoadU32Relaxed(&trace->charged) == trace->initial + charge,
+                "wrong window charge for a framed body");
+    }
+    else
+        require(sbufGetLength(buf) == 1 && sbufGetRawPtr(buf)[0] == i, "window refill changed FIFO order");
     lineReuseBuffer(line, buf);
     if (i == 2)
     {

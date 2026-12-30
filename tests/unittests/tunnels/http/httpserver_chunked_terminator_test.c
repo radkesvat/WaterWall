@@ -19,6 +19,7 @@
 #include "http_managed_fixture.h"
 #include "loggers/network_logger.h"
 #include "net/tunnel_flow_advanced.h"
+#include "wendian.h"
 
 enum
 {
@@ -944,25 +945,27 @@ static void caseBlockedWireLeaves(bool queued)
     fixtureTeardown(&fixture);
 }
 
-static void caseBlockedWebSocketResponse(void)
+static void caseBlockedWebSocketResponse(uint32_t size, bool padded, unsigned handoffs)
 {
     twfSetCase("a large WebSocket response waits for an idle wire and stays one frame");
     httpserver_chunked_fixture_t fixture;
     fixtureOpenWire(&fixture, true);
-    const unsigned size            = 4U << 20;
-    const uint8_t  header[]        = {0x82, 127, 0, 0, 0, 0, 0, 0x40, 0, 0};
+    uint8_t header[10] = {0x82, 127};
+    PUT_BE64(header + 2, (uint64_t) size);
+    sbuf_t *body = bufferpoolGetBestFit(fixture.env.pool, size, padded ? kHttpServerRequiredPaddingLeft : 0);
+    twfRequire((sbufGetHeadroom(body) >= sizeof(header)) == padded, "unexpected WebSocket header space");
+    memorySet(sbufAppendSpaceInPlace(body, size), 'W', size);
     fixture.trace.capture_capacity = size + sizeof(header);
     fixture.trace.capture          = memoryAllocateZero(fixture.trace.capture_capacity);
     tunnelHoldDownstreamInput(fixture.prev, fixture.line);
-    tunnelDownstreamPayload(fixture.http, fixture.line, pendingBuffer(fixture.line, size, size, 'W'));
+    tunnelDownstreamPayload(fixture.http, fixture.line, body);
     httpTestSettle(fixture.env.loop);
     twfRequire(tunnelConsumerPaused(fixture.next, fixture.line, false), "a blocked wire did not hold the service");
     twfRequire(tunnelReceiverPayloadPending(fixture.prev, fixture.line, false), "a blocked wire lost its large frame");
     tunnelReleaseDownstreamInput(fixture.prev, fixture.line);
     httpTestSettle(fixture.env.loop);
     twfRequire(! tunnelConsumerPaused(fixture.next, fixture.line, false), "wire release did not unblock service");
-    twfRequire(fixture.trace.prev_payload == size / kTunnelPayloadHandoffBytes + 1,
-               "wire did not deliver the complete frame in bounded pieces before Resume");
+    twfRequireEqualU32(fixture.trace.prev_payload, handoffs, "unexpected number of WebSocket handoffs before Resume");
     twfRequire(fixture.trace.capture_len == size + sizeof(header) &&
                    memcmp(fixture.trace.capture, header, sizeof(header)) == 0 &&
                    fixture.trace.capture[sizeof(header)] == 'W' &&
@@ -1205,7 +1208,10 @@ int main(void)
     caseBlockedWireResponse(true);
     caseBlockedWireLeaves(true);
     caseBlockedWireLeaves(false);
-    caseBlockedWebSocketResponse();
+    caseBlockedWebSocketResponse(4U << 20, false, 5);
+    caseBlockedWebSocketResponse(1U << 20, true, 1);
+    caseBlockedWebSocketResponse((1U << 20) + 1, true, 2);
+    caseBlockedWebSocketResponse(1U << 20, false, 2);
     for (unsigned mode = 0; mode < 4; ++mode)
         casePendingDrainReentry(mode);
     for (unsigned ws = 0; ws < 2; ++ws)

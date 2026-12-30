@@ -13,12 +13,16 @@ static inline bool tunnelStreamItemFits(const input_t *input)
 
 static inline bool tunnelStreamNeedsSplit(const sbuf_t *buf)
 {
-    const size_t prefix = sbufIsSplice(buf) ? sbufGetResidentPrefixLength(buf) : 0;
-    return sbufGetLength(buf) - prefix > kTunnelPayloadHandoffBytes;
+    /* A prepend can use the original left padding on either representation.
+     * Consuming bytes can move the cursor beyond that reservation. */
+    const size_t initial = sbufGetInitialHeadroom(buf);
+    const size_t current = sbufGetHeadroom(buf);
+    const size_t prefix  = current < initial ? initial - current : 0;
+    return sbufGetLength(buf) > kTunnelPayloadHandoffBytes + prefix;
 }
 
 /* Bound the producer's handoff independently of current queue occupancy.
- * Preserve a fitting splice prefix and body. Compact a small payload on
+ * Preserve a fitting prefix and body. Compact a small payload on
  * oversized storage so it cannot consume a large share of a queue by itself.
  * Only submission decides whether the destination can admit this piece. */
 WW_MUST_USE static inline sbuf_t *tunnelTakeStreamPiece(line_t *line, sbuf_t **source)

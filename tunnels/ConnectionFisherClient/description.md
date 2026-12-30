@@ -79,10 +79,10 @@ sends `Est`. Probes never wait for it, and a `FISH!` reply never generates it.
 
 The first nonempty upload pauses further application input while the
 probe exchange continues. WaterWall retains that upload and queues later
-input under the main line's data budget. The winner sends pieces of up to
-1 MiB in order. It waits for the transport to accept each piece before
-sending the next one or releasing the source. Pressure on application
-replies applies to the winner after selection.
+input under the main line's data budget. While the main line is open, the
+winner sends pieces of up to 1 MiB in order. It waits for the transport
+to accept each piece before sending the next one or releasing the source.
+Pressure on application replies applies to the winner after selection.
 
 The first eligible candidate whose complete `FISH!` is processed wins.
 A wrong marker or a closed candidate removes only that attempt. Other attempts keep their original
@@ -92,9 +92,10 @@ never replaced.
 If the application finishes with accepted uploads but no winner, selection
 continues until the original five-second deadline. Without pending bytes,
 the unselected race ends immediately. The winner takes the remaining upload suffix
-and releases its main-line reference. It drains in order under transport
-pressure, then receives one Finish. The 30-second upload limit starts at
-the original application Finish, including time spent waiting for selection.
+and releases its main-line reference. During this drain a 1 MiB body can
+travel with a prefix in reserved left padding. The winner drains in order
+under transport pressure, then receives one Finish. The 30-second upload
+limit starts at the original application Finish, including time spent waiting for selection.
 Winner loss, expiry or worker shutdown ends the drain.
 
 ### Finish And Safety Behavior
