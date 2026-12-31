@@ -601,25 +601,6 @@ static void wgServerFixtureClose(wg_server_fixture_t *f, const ww_lifecycle_cont
     twfRequireNoLeakedBuffers();
     tosRequireNoProcessApiCall();
     tosWorkerEnvTeardown(&f->env);
-    for (wid_t wid = 0; wid < f->env.count; ++wid)
-    {
-        threadsafegenericpoolDestroy(f->env.wios_pools[wid]);
-        master_pool_t *masters[] = {f->env.large_masters[wid],
-                                    f->env.small_masters[wid],
-                                    f->env.medium_masters[wid],
-                                    f->env.splice_masters[wid]};
-        for (unsigned i = 0; i < 4; ++i)
-        {
-            masterpoolMakeEmpty(masters[i]);
-            masterpoolDestroy(masters[i]);
-        }
-    }
-    twfRequire(masterpoolGetCheckedOut(f->env.message_master) == 0, "worker message records survived teardown");
-    masterpoolMakeEmpty(f->env.message_master);
-    masterpoolDestroy(f->env.message_master);
-    masterpoolMakeEmpty(f->env.wios_master);
-    masterpoolDestroy(f->env.wios_master);
-    GSTATE.masterpool_messages = NULL;
     networkloggerDestroy();
     userTestRuntimeCleanup();
     wg_fixture = NULL;

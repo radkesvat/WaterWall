@@ -334,6 +334,26 @@ static void tosWorkerEnvTeardown(tos_worker_env_t *env)
     GSTATE.shortcut_buffer_pools = NULL;
     GSTATE.shortcut_loops        = NULL;
     GSTATE.shortcut_wios_pools   = NULL;
+    GSTATE.masterpool_messages   = NULL;
+
+    // The local caches can return objects to these masters until every
+    // loop and worker queue has drained.
+    for (wid_t wi = 0; wi < env->count; ++wi)
+    {
+        threadsafegenericpoolDestroy(env->wios_pools[wi]);
+        master_pool_t *masters[] = {
+            env->large_masters[wi], env->medium_masters[wi], env->small_masters[wi], env->splice_masters[wi]};
+        for (size_t i = 0; i < ARRAY_SIZE(masters); ++i)
+        {
+            masterpoolMakeEmpty(masters[i]);
+            masterpoolDestroy(masters[i]);
+        }
+    }
+    twfRequire(masterpoolGetCheckedOut(env->message_master) == 0, "worker message records survived teardown");
+    masterpoolMakeEmpty(env->message_master);
+    masterpoolDestroy(env->message_master);
+    masterpoolMakeEmpty(env->wios_master);
+    masterpoolDestroy(env->wios_master);
 }
 
 // ---------------------------------------------------------------------------

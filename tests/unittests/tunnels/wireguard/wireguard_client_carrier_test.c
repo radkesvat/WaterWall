@@ -884,24 +884,6 @@ int main(void)
     twfRequireNoLeakedBuffers();
     tosRequireNoProcessApiCall();
     tosWorkerEnvTeardown(&environment);
-    for (wid_t wid = 0; wid < environment.count; ++wid)
-    {
-        threadsafegenericpoolDestroy(environment.wios_pools[wid]);
-        master_pool_t *masters[] = {environment.large_masters[wid],
-                                    environment.medium_masters[wid],
-                                    environment.small_masters[wid],
-                                    environment.splice_masters[wid]};
-        for (size_t i = 0; i < ARRAY_SIZE(masters); ++i)
-        {
-            masterpoolMakeEmpty(masters[i]);
-            masterpoolDestroy(masters[i]);
-        }
-    }
-    masterpoolMakeEmpty(environment.message_master);
-    masterpoolDestroy(environment.message_master);
-    masterpoolMakeEmpty(environment.wios_master);
-    masterpoolDestroy(environment.wios_master);
-    GSTATE.masterpool_messages = NULL;
     networkloggerDestroy();
     userTestRuntimeCleanup();
     return 0;
