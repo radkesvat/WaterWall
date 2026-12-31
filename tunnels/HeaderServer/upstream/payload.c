@@ -347,15 +347,25 @@ input_result_t headerserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t
     }
 
     sbuf_t *tail = NULL;
-    if (streamAvailable(stream) != 0)
+    if (streamAvailable(stream))
     {
-        tail = streamTakeBytes(stream, streamAvailable(stream));
-        if (tail == NULL)
+        // The protocol header can select UDP. Keep the entire first datagram together.
+        const bool tcp =
+            addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)) == kAddressContextTransportTcp;
+        tail = tcp ? streamTakeHandoff(stream) : streamTakeBytes(stream, streamAvailable(stream));
+        if (! tail)
             return kInputReady;
     }
     tunnelNextUpstreamInit(t, l);
-    if (tail != NULL)
+    while (tail)
+    {
         tunnelNextUpstreamPayload(t, l, tail);
+        if (! streamAvailable(stream))
+            break;
+        tail = streamTakeHandoff(stream);
+        if (! tail)
+            return kInputReady;
+    }
     tunnelMakeTransparent(t, l);
     return kInputReady;
 }

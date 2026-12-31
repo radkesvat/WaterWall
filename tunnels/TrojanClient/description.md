@@ -116,9 +116,10 @@ configuration error.
 
 - `settings.first-payload-timeout-ms`
   Integer milliseconds from 0 through 4,294,967,295. The client waits up to 400 ms
-  by default. If the first payload arrives sooner, it goes out immediately with
-  the request. For a TCP service that sends a greeting first, set this to `0`
-  to send the request immediately after submitting Init to the next node.
+  by default. If data arrives sooner, the request goes out immediately with
+  the first TCP piece or UDP datagram. For a TCP service that sends a greeting
+  first, set this to `0` to send the request immediately after submitting Init
+  to the next node.
 
 - `settings.protocol`
   Selects the Trojan command and the protocol placed in `line->dest_ctx`.
@@ -292,10 +293,12 @@ In UDP mode:
 `Init` prepares the destination and initializes the next node.
 The first eligible application payload may arrive before transport `Est`, during its
 callback, or during an advisory hold. The complete request and first TCP piece
-or whole UDP datagram share one ordinary buffer. A TCP piece carries at most
-1 MiB of data, with any remaining bytes following in order. Ordinary input
-is reused in place when its headroom fits all headers. Otherwise a best-fit ordinary
-buffer is allocated; any resident prefix and private-pipe body are copied in order.
+or whole UDP datagram share one ordinary buffer. A TCP piece can carry a
+full 1 MiB of data when reserved left padding can hold the largest TCP
+request. Otherwise the first piece leaves room for the request within
+that 1 MiB. Remaining bytes follow in order.
+The client reuses suitable ordinary input. When copying splice input,
+it places the resident prefix before the private-pipe body.
 Empty TCP input does not trigger a request. Empty Trojan UDP datagrams are valid.
 
 Direct TCP transport `Est` reaches the live application promptly, including repeated

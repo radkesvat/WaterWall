@@ -414,8 +414,48 @@ static void testNestedHeader(bool splice)
     }
 }
 
+static unsigned header_pieces;
+
+static input_result_t largeHeaderReceive(tunnel_t *t, line_t *l, input_t *input)
+{
+    discard t;
+    sbuf_t *buf = inputTake(input);
+    easyRequire(tunnelStreamBufferFits(buf) && ! sbufIsSplice(buf), "unbounded HeaderClient output");
+    const uint8_t *bytes = sbufGetRawPtr(buf);
+    if (! header_pieces)
+        easyRequire(sbufGetLength(buf) == kTunnelPayloadHandoffBytes && bytes[0] == IP_PROTO_TCP && bytes[1] == 'A' &&
+                        bytes[kTunnelPayloadHandoffBytes - 1] == 'A',
+                    "first piece lost protocol or body");
+    else
+        easyRequire(sbufGetLength(buf) == 1 && bytes[0] == 'B', "suffix lost data or repeated the header");
+    ++header_pieces;
+    lineReuseBuffer(l, buf);
+    return kInputReady;
+}
+
 static void testHeaderHeadroom(void)
 {
+    // A consumed byte provides physical space, but contributes no extra allowance.
+    node_t descriptor             = nodeHeaderClientGet();
+    descriptor.node_settings_json = cJSON_Parse("{\"data\":\"dest_context->protocol\"}");
+    easy_fixture_t large;
+    easySetup(&large, descriptor.createHandle(&descriptor));
+    large.next->fnPayloadU = largeHeaderReceive;
+    tunnelNextUpstreamInit(large.prev, large.line);
+    sbuf_t *input = sbufCreateWithPadding(kTunnelPayloadHandoffBytes + 1, 64);
+    sbufSetLength(input, kTunnelPayloadHandoffBytes + 1);
+    sbufShiftRight(input, 1);
+    memorySet(sbufGetMutablePtr(input), 'A', kTunnelPayloadHandoffBytes);
+    sbufGetMutablePtr(input)[kTunnelPayloadHandoffBytes - 1] = 'B';
+    easyWatch(input);
+    tunnelNextUpstreamPayload(large.prev, large.line, input);
+    easyRequireDisposed();
+    easyRequire(header_pieces == 2 && tunnelIsTransparentForLine(large.node, large.line),
+                "HeaderClient did not finish its first handoff");
+    easyTeardown(&large);
+    cJSON_Delete(descriptor.node_settings_json);
+    memoryFree(descriptor.type);
+
     for (unsigned advertised = 0; advertised < 2; ++advertised)
     {
         node_t node             = nodeHeaderClientGet();

@@ -40,35 +40,15 @@ bool trojanclientSendInitialRequest(tunnel_t *t, line_t *l, trojanclient_lstate_
     const size_t   udp_header_len = udp && body != NULL ? trojanUdpHeaderLength(&target) : 0;
     const size_t   header_len     = request_len + udp_header_len;
     const size_t   body_len       = body == NULL ? 0 : sbufGetLength(body);
-    const uint64_t total          = (uint64_t) header_len + body_len;
-    assert(header_len <= t->node->required_padding_left);
     assert(header_len <= kTrojanClientInitialPadding && (! udp || body_len <= kTrojanMaxUdpBody));
 
-    buffer_pool_t *pool    = lineGetBufferPool(l);
-    const uint16_t padding = bufferpoolGetLargeBufferPadding(pool);
-    const bool     reuse   = body != NULL && ! sbufIsSplice(body) && sbufGetHeadroom(body) >= header_len;
-    sbuf_t        *buf     = reuse ? body : bufferpoolTryGetBestFit(pool, total, padding);
-    if (UNLIKELY(buf == NULL))
-    {
-        if (body != NULL)
-            lineReuseBuffer(l, body);
+    sbuf_t *buf = tunnelPrependStreamHeader(t, l, body, header_len);
+    if (UNLIKELY(! buf))
         return false;
-    }
-
-    uint8_t *header = reuse ? sbufShiftLeft(buf, header_len) : sbufGetMutablePtr(buf);
+    uint8_t *header = sbufGetMutablePtr(buf);
     writeRequest(header, request_len, tunnelGetState(t), udp ? &udpAssociateAddress : &target, udp);
     if (udp_header_len != 0)
         trojanWriteUdpHeader(header + request_len, udp_header_len, &target, (uint16_t) body_len);
-    if (! reuse)
-    {
-        sbufSetLength(buf, header_len);
-        if (body != NULL)
-        {
-            buf = sbufMoveRangeTo(pool, body, buf, body_len, total, padding);
-            lineReuseBuffer(l, body);
-        }
-    }
-
     firstPayloadWindowCancel(&ls->first_payload);
     ls->request_sent = true;
     tunnelNextUpstreamPayload(t, l, buf);

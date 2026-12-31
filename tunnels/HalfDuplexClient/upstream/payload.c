@@ -5,7 +5,7 @@ static sbuf_t *makeDownloadIntro(halfduplexclient_pair_t *pair)
 {
     assert(pair->intro_phase == kHalfDuplexIntroPending);
     buffer_pool_t *pool  = lineGetBufferPool(pair->download);
-    sbuf_t        *intro = bufferpoolGetBestFit(pool, kHLFDIntroSize, bufferpoolGetLargeBufferPadding(pool));
+    sbuf_t        *intro = tunnelStreamBuffer(pool, kHLFDIntroSize, bufferpoolGetLargeBufferPadding(pool));
     PUT_BE64(pair->pair_id, fastRand64());
     PUT_BE64(pair->pair_id + kHLFDPairIdSize / 2, fastRand64());
     uint8_t *wire = sbufGetMutablePtr(intro);
@@ -19,23 +19,9 @@ static sbuf_t *makeDownloadIntro(halfduplexclient_pair_t *pair)
 static sbuf_t *frameUploadIntro(halfduplexclient_pair_t *pair, sbuf_t *input)
 {
     assert(pair->intro_phase == kHalfDuplexDownloadIntroDelivered);
-    assert(tunnelGetNode(pair->tunnel)->required_padding_left >= kHLFDIntroSize);
-    sbuf_t *framed = input;
-    if (! sbufIsSplice(input) && sbufGetHeadroom(input) >= kHLFDIntroSize)
-        sbufShiftLeft(framed, kHLFDIntroSize);
-    else
-    {
-        buffer_pool_t *pool    = lineGetBufferPool(pair->upload);
-        const uint16_t padding = bufferpoolGetLargeBufferPadding(pool);
-        const size_t   length  = sbufGetLength(input);
-        // A detached handoff can include a prefix in the original left padding.
-        assert(length <= kTunnelPayloadHandoffBytes + UINT16_MAX);
-        const size_t total = length + kHLFDIntroSize;
-        framed             = bufferpoolGetBestFit(pool, total, padding);
-        sbufSetLength(framed, kHLFDIntroSize);
-        framed = sbufMoveRangeTo(pool, input, framed, length, total, padding);
-        bufferpoolReuseBuffer(pool, input);
-    }
+    sbuf_t *framed = tunnelPrependStreamHeader(pair->tunnel, pair->upload, input, kHLFDIntroSize);
+    if (UNLIKELY(! framed))
+        return NULL;
     uint8_t *wire = sbufGetMutablePtr(framed);
     wire[0]       = kHLFDCmdUpload;
     memoryCopy(wire + kHLFDPairIdOffset, pair->pair_id, kHLFDPairIdSize);
@@ -163,19 +149,21 @@ static input_result_t pump(halfduplexclient_pair_t *pair, input_t *input)
         else
         {
             assert(pair->intro_phase >= kHalfDuplexDownloadIntroDelivered);
-            sbuf_t *buf;
-            if (closing)
-                buf = tunnelTakeStreamPiece(pair->upload, &pair->detached_upload);
-            // A whole item needs only the intro's actual headroom. Range
-            // extraction would first restore the entire pool reservation.
-            else if (! inputLength(input) || tunnelStreamItemFits(input))
-                buf = inputTake(input);
-            else
-                buf = streamTakeBytes(inputStream(input), MIN_SIZE(inputLength(input), kTunnelPayloadHandoffBytes));
+            const bool     intro  = pair->intro_phase == kHalfDuplexDownloadIntroDelivered;
+            const uint16_t header = intro ? kHLFDIntroSize : 0;
+            sbuf_t        *buf = closing ? tunnelTakeStreamPieceWithHeader(pair->upload, &pair->detached_upload, header)
+                                         : streamTakeBody(input, header);
             if (! buf)
                 return kInputReady;
-            if (pair->intro_phase == kHalfDuplexDownloadIntroDelivered)
+            if (intro)
+            {
                 buf = frameUploadIntro(pair, buf);
+                if (UNLIKELY(! buf))
+                {
+                    halfduplexclientEndPair(pair, "upload intro refused");
+                    return kInputReady;
+                }
+            }
             bytes += sbufGetLength(buf);
             if (tunnelSubmitPayload(t, pair->upload, true, buf, NULL, NULL) == kTunnelPayloadRefused)
             {

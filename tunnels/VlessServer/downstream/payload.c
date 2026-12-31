@@ -6,7 +6,7 @@ input_result_t vlessserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_
     vlessserver_lstate_t *ls = lineGetState(l, t);
     if (ls->phase == kVlessServerPhaseTcp)
     {
-        sbuf_t *piece = proxyTakeTcpPiece(input);
+        sbuf_t *piece = streamTakeBody(input, ls->response_sent ? 0 : kVlessResponseLen);
         if (! piece)
             return kInputReady;
         vlessserverForwardResponse(t, l, piece);

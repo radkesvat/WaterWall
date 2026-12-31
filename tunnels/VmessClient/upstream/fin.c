@@ -1,4 +1,3 @@
-#include "../../Internals/proxy_stream.h"
 #include "internal.h"
 
 void vmessclientTunnelUpstreamFinish(tunnel_t *t, line_t *l)
@@ -11,7 +10,7 @@ void vmessclientTunnelUpstreamFinish(tunnel_t *t, line_t *l)
         input_t *input = tunnelInput(t, l, true);
         while (inputHasItem(input))
         {
-            sbuf_t *piece = proxyTakeTcpPiece(input);
+            sbuf_t *piece = streamTakeBody(input, 0);
             if (! piece || ! vmessclientTransmit(t, l, piece))
                 return;
         }

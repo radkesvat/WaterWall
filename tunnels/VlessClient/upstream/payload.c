@@ -19,7 +19,7 @@ input_result_t vlessclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t 
 
     line_t               *next    = udp ? ls->carrier_line : l;
     vlessclient_lstate_t *next_ls = lineGetState(next, t);
-    sbuf_t               *buf     = udp ? inputTake(input) : proxyTakeTcpPiece(input);
+    sbuf_t *buf = udp ? inputTake(input) : streamTakeBody(input, next_ls->request_sent ? 0 : kVlessMaxRequestLen);
     if (! buf)
         return kInputReady;
     if (! next_ls->request_sent)

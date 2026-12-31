@@ -1,34 +1,5 @@
 #include "internal.h"
 
-/* Consume the complete first reply on every path. Its header and body share one ordinary buffer. */
-static sbuf_t *vlessserverPrependFirstResponse(line_t *l, sbuf_t *body)
-{
-    sbuf_t *out = body;
-    if (! sbufIsSplice(body) && sbufGetHeadroom(body) >= kVlessResponseLen)
-    {
-        sbufShiftLeft(out, kVlessResponseLen);
-    }
-    else
-    {
-        buffer_pool_t *pool     = lineGetBufferPool(l);
-        const size_t   body_len = sbufGetLength(body);
-        const uint64_t total    = (uint64_t) kVlessResponseLen + body_len;
-        out                     = bufferpoolTryGetBestFit(pool, total, bufferpoolGetLargeBufferPadding(pool));
-        if (UNLIKELY(out == NULL))
-        {
-            lineReuseBuffer(l, body);
-            return NULL;
-        }
-        sbufReadRangeToMemory(body, sbufGetMutablePtr(out) + kVlessResponseLen, body_len);
-        sbufSetLength(out, total);
-        lineReuseBuffer(l, body);
-    }
-    uint8_t *header = sbufGetMutablePtr(out);
-    header[0]       = kVlessVersion;
-    header[1]       = 0;
-    return out;
-}
-
 void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     vlessserver_lstate_t *ls = lineGetState(l, t);
@@ -38,15 +9,15 @@ void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
         return;
     }
 
-    const bool tcp = ls->phase == kVlessServerPhaseTcp;
     if (sbufGetLength(buf) == 0)
     {
         lineReuseBuffer(l, buf);
         return;
     }
+    const bool tcp = ls->phase == kVlessServerPhaseTcp;
     assert(t->node->required_padding_left >= kVlessResponseLen + (tcp ? 0 : kVlessUdpHeaderLen));
-    buf = vlessserverPrependFirstResponse(l, buf);
-    if (UNLIKELY(buf == NULL))
+    buf = tunnelPrependStreamHeader(t, l, buf, kVlessResponseLen);
+    if (UNLIKELY(! buf))
     {
         if (tcp)
             tunnelFailLine(t, l);
@@ -54,6 +25,9 @@ void vlessserverForwardResponse(tunnel_t *t, line_t *l, sbuf_t *buf)
             tunnelCloseFrom(t, l);
         return;
     }
+    uint8_t *header   = sbufGetMutablePtr(buf);
+    header[0]         = kVlessVersion;
+    header[1]         = 0;
     ls->response_sent = true;
     tunnelPrevDownstreamPayload(t, l, buf);
 }

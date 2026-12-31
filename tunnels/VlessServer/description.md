@@ -509,8 +509,8 @@ contain the version and all 16 UUID bytes in its **logical** length, including b
 bytes, including an empty callback, takes fallback/rejection. Credential admission is cached. Unsupported addons
 and other malformed requests close the flow after that point. The original body follows the accepted header in order.
 The first nonempty TCP piece or first framed UDP reply, including an empty datagram, shares one ordinary buffer with
-the `00 00` response header. Ordinary input with
-enough headroom is reused in place; splice-backed input or insufficient headroom uses a best-fit ordinary buffer.
+the `00 00` response header. The server reuses suitable ordinary input.
+It copies splice input or input without enough headroom to a padded ordinary buffer.
 Later opaque TCP replies retain their representation where possible. UDP uses one fixed request destination and exact two-byte
 length framing, with bodies of 0..65,535 bytes. Pipe allocation or transfer pressure uses complete ordinary fallback;
 not every frame is guaranteed zero-copy.
@@ -518,6 +518,7 @@ not every frame is guaranteed zero-copy.
 The wire line holds partial frames, early body bytes and fallback input
 under its shared storage allowance. A large TCP reply is delivered in
 pieces of up to 1 MiB, with the response header on the first piece only.
+The two-byte header counts toward that limit unless it occupies reserved left padding.
 The maximum UDP frame is 65,537 bytes.
 
 The UDP decoder submits up to 64 datagrams per pass. It preserves any

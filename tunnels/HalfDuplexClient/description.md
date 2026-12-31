@@ -236,11 +236,11 @@ buffers. Received Finish is never reflected toward its sender.
 
 The first upstream delivery, including an empty delivery, triggers both 17-byte
 intros with the same 128-bit pair ID. The upload intro and the first body piece
-share an ordinary buffer. A large first input travels in order
-in pieces of up to 1 MiB plus framing. The client
-reuses ordinary input with sufficient headroom. It copies a splice prefix
-and private-pipe body in order when framing an introduction. The download
-intro is ordinary. Later ready payloads retain their original representation.
+share an ordinary buffer. A large first input travels in order in pieces
+of up to 1 MiB. The intro can accompany a full piece in reserved padding.
+When copying splice input, the client counts the inline intro within 1 MiB
+and copies the resident prefix before the private-pipe body. The download
+intro is ordinary. Later fitting payloads retain their original representation.
 The input can retain a private pipe while the client waits for the
 download introduction. Allocated outputs retain onward padding.
 

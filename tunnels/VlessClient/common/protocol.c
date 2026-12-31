@@ -48,36 +48,17 @@ bool vlessclientSendInitialRequest(tunnel_t *t, line_t *l, vlessclient_lstate_t 
     const size_t   body_len    = body == NULL ? 0 : sbufGetLength(body);
     const size_t   request_len = requestLength(&ls->target_addr);
     const size_t   header_len  = request_len + (udp && body != NULL ? kVlessUdpHeaderLen : 0);
-    const uint64_t total       = (uint64_t) header_len + body_len;
-    assert(header_len <= t->node->required_padding_left);
     assert(header_len <= kVlessClientInitialPadding && (! udp || body_len <= kVlessMaxUdpBody));
 
-    buffer_pool_t *pool    = lineGetBufferPool(l);
-    const uint16_t padding = bufferpoolGetLargeBufferPadding(pool);
-    const bool     reuse   = body != NULL && ! sbufIsSplice(body) && sbufGetHeadroom(body) >= header_len;
-    sbuf_t        *buf     = reuse ? body : bufferpoolTryGetBestFit(pool, total, padding);
-    if (UNLIKELY(buf == NULL))
-    {
-        if (body != NULL)
-            lineReuseBuffer(l, body);
+    sbuf_t *buf = tunnelPrependStreamHeader(t, l, body, header_len);
+    if (UNLIKELY(! buf))
         return false;
-    }
-
-    uint8_t *header = reuse ? sbufShiftLeft(buf, header_len) : sbufGetMutablePtr(buf);
+    uint8_t *header = sbufGetMutablePtr(buf);
     writeRequest(header, tunnelGetState(t), &ls->target_addr, udp);
-    if (udp && body != NULL)
+    if (header_len > request_len)
     {
         const uint16_t length = htobe16((uint16_t) body_len);
         memoryCopy(header + request_len, &length, sizeof(length));
-    }
-    if (! reuse)
-    {
-        sbufSetLength(buf, header_len);
-        if (body != NULL)
-        {
-            buf = sbufMoveRangeTo(pool, body, buf, body_len, total, padding);
-            lineReuseBuffer(l, body);
-        }
     }
     firstPayloadWindowCancel(&ls->first_payload);
     ls->request_sent = true;

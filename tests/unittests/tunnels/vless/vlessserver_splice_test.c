@@ -273,6 +273,8 @@ static input_result_t capture(tunnel_t *t, line_t *l, input_t *input)
     if (t == f.prev)
     {
         twfRequire(l == f.line, "reply used backend line");
+        if (! f.calls_down && ! f.calls_fallback)
+            twfRequire(tunnelStreamBufferFits(b), "first response exceeded the stream handoff limit");
         if (f.trace_tcp_handoff)
             twfRequire(f.calls_down == 0 ? tunnelIsEnabledForLine(f.t, l) : tunnelIsTransparentForLine(f.t, l),
                        "server did not switch to transparent forwarding between replies");
@@ -788,6 +790,15 @@ static void testResponseOrdering(void)
                    f.down[0] == 0 && f.down[1] == 0 &&
                    memoryCompare(f.down + 2, body, (2 * kTunnelPayloadHandoffBytes)) == 0,
                "first reply did not use two bounded pieces with a single response header");
+    end();
+
+    begin(false, false, 128);
+    tunnelUpstreamPayload(f.t, f.line, bytes(wire, n, false, 320));
+    tunnelDownstreamPayload(f.t, f.line, bytes(body, kTunnelPayloadHandoffBytes, false, 0));
+    drainWorker();
+    twfRequire(f.calls_down == 2 && f.down_len == kTunnelPayloadHandoffBytes + 2 && ! f.down[0] && ! f.down[1] &&
+                   memoryEqual(f.down + 2, body, kTunnelPayloadHandoffBytes),
+               "first response lost its suffix when the header needed a copy");
     memoryFree(body);
     end();
 

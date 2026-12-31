@@ -245,6 +245,42 @@ static void testStartupPause(void)
     }
 }
 
+static unsigned tail_pieces;
+
+static input_result_t largeTail(tunnel_t *t, line_t *l, input_t *input)
+{
+    discard t;
+    sbuf_t *buf = inputTake(input);
+    twfRequire(tunnelStreamBufferFits(buf) && ! sbufIsSplice(buf), "unbounded HeaderServer output");
+    const uint8_t *bytes = sbufGetRawPtr(buf);
+    if (! tail_pieces)
+        twfRequire(sbufGetLength(buf) == kTunnelPayloadHandoffBytes && bytes[0] == 'A' &&
+                       bytes[kTunnelPayloadHandoffBytes - 1] == 'A',
+                   "header leaked or first tail piece truncated");
+    else
+        twfRequire(sbufGetLength(buf) == 1 && bytes[0] == 'B', "lost last tail byte");
+    ++tail_pieces;
+    lineReuseBuffer(l, buf);
+    return kInputReady;
+}
+
+static void testLargeTail(void)
+{
+    est_fixture_t f;
+    headerSetup(&f, "{\"override\":\"dest_context->port\"}");
+    f.next->fnPayloadU = largeTail;
+    tunnelUpstreamInit(f.node, f.line);
+    sbuf_t *buf = twfTrackAcquired(sbufCreateWithPadding(kTunnelPayloadHandoffBytes + 3, 64));
+    sbufAppendBytesInPlace(buf, "\x01\xbb", 2);
+    memorySet(sbufAppendSpaceInPlace(buf, kTunnelPayloadHandoffBytes), 'A', kTunnelPayloadHandoffBytes);
+    sbufAppendBytesInPlace(buf, "B", 1);
+    tunnelUpstreamPayload(f.node, f.line, buf);
+    twfRequire(f.init_count == 1 && tail_pieces == 2, "large tail changed Init or handoff count");
+    headerRequireTransparent(&f);
+    tunnelCloseFrom(f.prev, f.line);
+    estFixtureDestroy(&f);
+}
+
 static bool overflow_during_init;
 
 static void queueDuringHeaderInit(est_fixture_t *f, line_t *l)
@@ -789,6 +825,7 @@ int main(void)
     TEST_RUN_CASE(testHeaderProtocol);
     TEST_RUN_CASE(testHeaderMark);
     TEST_RUN_CASE(testLargeQueuedInput);
+    TEST_RUN_CASE(testLargeTail);
     twfSetCase("initial Est with nested input");
     testInitialOrder(false);
     twfSetCase("owner closes during Est");

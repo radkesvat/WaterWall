@@ -21,7 +21,7 @@ input_result_t trojanclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t
 
     line_t                *next    = udp ? ls->carrier_line : l;
     trojanclient_lstate_t *next_ls = lineGetState(next, t);
-    sbuf_t                *buf     = udp ? inputTake(input) : proxyTakeTcpPiece(input);
+    sbuf_t *buf = udp ? inputTake(input) : streamTakeBody(input, next_ls->request_sent ? 0 : kTrojanMaxRequestLen);
     if (! buf)
         return kInputReady;
     if (! next_ls->request_sent)

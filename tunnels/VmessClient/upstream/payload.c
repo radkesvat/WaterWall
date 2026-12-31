@@ -1,4 +1,3 @@
-#include "../../Internals/proxy_stream.h"
 #include "internal.h"
 
 input_result_t vmessclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
@@ -28,7 +27,7 @@ input_result_t vmessclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t 
         inputDrop(input);
         return kInputReady;
     }
-    sbuf_t *buf = udp ? inputTake(input) : proxyTakeTcpPiece(input);
+    sbuf_t *buf = udp ? inputTake(input) : streamTakeBody(input, 0);
     if (! buf)
     {
         vmessclientSetReason(ls, kVmessClientReasonRetainedInput);

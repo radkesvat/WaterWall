@@ -213,6 +213,7 @@ static input_result_t runtimeReceive(tunnel_t *t, line_t *l, input_t *input)
     sbuf_t *buf = inputTake(input);
     twfRequire(t == (l == r.upload ? r.next : r.download_next), "Payload used the wrong branch");
     twfRequire(r.init_count == 2, "pair intro sent before adjacent Init");
+    twfRequire(tunnelStreamBufferFits(buf), "transport received an oversized handoff");
     if (r.upload_callbacks == 0 || l == r.download)
         twfRequire(! sbufIsSplice(buf), "intro output must be ordinary");
     buf             = halfduplexTestMaterialize(r.env.pool, buf);
@@ -527,7 +528,17 @@ static void runRuntimeCase(unsigned mode)
         if (mode == 1)
             twfRequire(! tunnelInputHasItem(r.client, r.main, true), "first-intro nested batch stranded behind hold");
         if (mode == 12)
+        {
             twfRequire(r.upload_callbacks == 1, "compaction lost an empty first delivery");
+            // After the intro there is no framing copy to shrink a large allocation.
+            sbuf_t *empty = twfTrackAcquired(sbufCreateWithPadding(4 * 1024 * 1024, 64));
+            tunnelNextUpstreamPayload(r.prev, r.main, empty);
+            tunnelNextUpstreamPayload(r.prev, r.main, runtimePayload("B", 1));
+            runtimeTurn();
+            twfRequire(r.upload_callbacks == 3 && r.upload_length == kHLFDIntroSize + 1 &&
+                           r.upload_bytes[kHLFDIntroSize] == 'B',
+                       "post-intro compaction lost an empty delivery or reordered the following byte");
+        }
         tunnelCloseFrom(r.prev, r.main);
         runtimeTurn();
         if (lineIsAlive(r.download))

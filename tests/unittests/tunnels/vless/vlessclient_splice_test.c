@@ -305,6 +305,8 @@ static input_result_t receive(tunnel_t *t, line_t *l, input_t *input)
     bool request = up && f.requests == 0;
 
     twfRequire(l == (up ? f.carrier : f.application), "Payload used wrong line");
+    if (request)
+        twfRequire(tunnelStreamBufferFits(b), "first request exceeded the stream handoff limit");
     if (request && f.expect_active_request)
     {
         vlessclient_lstate_t *ls = lineGetState(l, f.t);
@@ -1585,6 +1587,20 @@ static void testFirstPayload(void)
     tunnelUpstreamPayload(f.t, f.application, bytes("", 0, false, 320));
     twfRequire(f.requests == 1 && f.up_len == 28 && f.up[26] == 0 && f.up[27] == 0,
                "first empty UDP datagram was dropped");
+    end();
+
+    twfSetCase("a full first body without headroom leaves an ordered suffix after the header");
+    begin(false, "127.0.0.1", 128, 0, false);
+    uint8_t *data = memoryAllocate(kTunnelPayloadHandoffBytes);
+    for (size_t i = 0; i < kTunnelPayloadHandoffBytes; ++i)
+        data[i] = (uint8_t) (i % 251);
+    tunnelUpstreamPayload(f.t, f.application, bytes(data, kTunnelPayloadHandoffBytes, false, 0));
+    for (unsigned i = 0; i < 4 && ! f.deliveries_up; ++i)
+        discard wloopProcessEvents(f.env.loop, 0);
+    twfRequire(f.requests == 1 && f.deliveries_up == 1 && f.up_len == 26 + kTunnelPayloadHandoffBytes &&
+                   memoryEqual(f.up + 26, data, kTunnelPayloadHandoffBytes),
+               "framing repeated the header or lost the end of the first body");
+    memoryFree(data);
     end();
 }
 

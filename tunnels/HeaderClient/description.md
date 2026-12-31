@@ -457,7 +457,12 @@ before that handoff.
 
 ### Splice support
 
-The one-time header is written only into advertised real left padding, ahead of any existing prefix. The application body stays in its private pipe; subsequent upstream and all downstream payloads pass through unchanged. HeaderServer inspects a bounded prefix and can forward the remaining application bytes in the original pipe.
+The node writes the one-time header in its reserved left padding ahead of
+any existing prefix. A fitting body can stay in its private pipe. A large
+first TCP delivery can span several pieces with just one header. A UDP
+input in destination-protocol mode stays whole. Subsequent upstream
+and all downstream payloads pass through unchanged. HeaderServer inspects
+a bounded prefix and can forward the remaining bytes in their original pipe.
 
 Ordinary fallback buffers remain accepted. Splice requires a supported Linux build, `misc.splice` enabled, no packet nodes, and support from every node in the finalized chain, including all branches and private helpers. The capability flag does not bypass these checks. No performance improvement is promised without measurement.
 

@@ -161,7 +161,14 @@ input_result_t headerclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t
 
     sbufShiftLeft(buf, header_len);
     sbufWrite(buf, header, header_len);
-    tunnelNextUpstreamPayload(t, l, buf);
+    // The destination-protocol mode can receive an indivisible UDP record.
+    if (inputStream(input))
+    {
+        while (buf)
+            tunnelNextUpstreamPayload(t, l, tunnelTakeStreamPiece(l, &buf));
+    }
+    else
+        tunnelNextUpstreamPayload(t, l, buf);
     tunnelMakeTransparent(t, l);
     return kInputReady;
 }

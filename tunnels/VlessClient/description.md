@@ -105,7 +105,7 @@ and `verbose` as a JSON boolean. Invalid types cause a configuration error.
 
 For a TCP service that sends a greeting first, set `first-payload-timeout-ms` to
 `0` to send the request as soon as the client submits the next Init. With the default
-`400`, an earlier application payload sends the request immediately in the same buffer.
+`400`, data arriving sooner triggers the request immediately with the first TCP piece.
 
 - `settings.first-payload-timeout-ms`
   Integer milliseconds from 0 through 4,294,967,295; default 400. Zero disables deliberate waiting.
@@ -302,10 +302,12 @@ Response format:
 `Init` prepares the destination and initializes the next node.
 The first eligible application payload may arrive before transport `Est`, during its
 callback, or during an advisory hold. The complete request and first TCP piece
-or whole UDP datagram share one ordinary buffer. A TCP piece carries at most
-1 MiB of data, with any remaining bytes following in order. Ordinary input
-is reused in place when its headroom fits all headers. Otherwise a best-fit ordinary
-buffer is allocated; any resident prefix and private-pipe body are copied in order.
+or whole UDP datagram share one ordinary buffer. A TCP piece can carry a
+full 1 MiB of data when reserved left padding can hold the largest TCP
+request. Otherwise the first piece leaves room for the request within
+that 1 MiB. Remaining bytes follow in order.
+The client reuses suitable ordinary input. When copying splice input,
+it places the resident prefix before the private-pipe body.
 Empty TCP input does not trigger a request. An empty UDP datagram emits a `00 00` length prefix and triggers the
 initial request when it is the first application payload.
 
