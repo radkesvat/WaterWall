@@ -4,6 +4,10 @@ add_waterwall_isolated_test(waterwall.dns_slow_answer
 set_tests_properties(waterwall.dns_slow_answer PROPERTIES TIMEOUT 60)
 add_waterwall_test_labels(waterwall.dns_slow_answer "integration" "tunnels" "socks" "dns")
 add_waterwall_case_resource_lock(waterwall.dns_slow_answer dns_slow_answer)
+if(TARGET DomainResolver AND TARGET Bridge AND TARGET TesterClient AND TARGET TesterServer)
+  add_waterwall_integration_test(waterwall.domainresolver_packet_bridge_roundtrip domainresolver_packet_bridge_roundtrip)
+  add_waterwall_test_labels(waterwall.domainresolver_packet_bridge_roundtrip "dns" "packet")
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND
    TARGET TcpListener AND TARGET TcpConnector AND TARGET DomainResolver)
   foreach(mode IN ITEMS ordinary splice)

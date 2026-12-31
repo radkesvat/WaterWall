@@ -1,0 +1,51 @@
+{
+  "name": "domainresolver-packet-bridge-roundtrip",
+  "nodes": [
+    {
+      "name": "client",
+      "type": "TesterClient",
+      "settings": {
+        "packet-mode": true,
+        "packet-start-immediately": false,
+        "chunk-count": 3
+      },
+      "next": "client-bridge"
+    },
+    {
+      "name": "client-bridge",
+      "type": "Bridge",
+      "settings": {"pair": "to-client"}
+    },
+    {
+      "name": "to-server",
+      "type": "Bridge",
+      "settings": {"pair": "server-bridge"},
+      "next": "resolver"
+    },
+    {
+      "name": "resolver",
+      "type": "DomainResolver",
+      "settings": {"resolve": false},
+      "next": "to-client"
+    },
+    {
+      "name": "to-client",
+      "type": "Bridge",
+      "settings": {"pair": "client-bridge"}
+    },
+    {
+      "name": "server-bridge",
+      "type": "Bridge",
+      "settings": {"pair": "to-server"},
+      "next": "server"
+    },
+    {
+      "name": "server",
+      "type": "TesterServer",
+      "settings": {
+        "packet-mode": true,
+        "chunk-count": 3
+      }
+    }
+  ]
+}

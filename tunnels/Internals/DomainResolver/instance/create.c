@@ -73,6 +73,13 @@ tunnel_t *domainresolverTunnelCreate(node_t *node)
         return NULL;
     }
 
+    // A Bridge can reverse Init and Est on the shared packet line.
+    if (! ts->resolve)
+    {
+        t->fnInitD = tunnelPrevDownstreamInit;
+        t->fnEstU  = tunnelNextUpstreamEst;
+    }
+
     ts->pending_logs = memoryCalloc(getWorkersCount(), sizeof(*ts->pending_logs));
     return t;
 }
