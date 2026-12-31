@@ -368,4 +368,4 @@ Source-backed metadata:
 | `layer_group` | `kNodeLayer4` |
 | `layer_group_prev_node` | `kNodeLayerNone` |
 | `layer_group_next_node` | `kNodeLayer4Stream` in TCP mode or `kNodeLayer4Datagram` in UDP mode |
-| `required_padding_left` | `0` bytes |
+| `required_padding_left` | `48` bytes for the header on the first piece of each DATA frame |

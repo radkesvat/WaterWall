@@ -14,7 +14,7 @@ bool httpclientSendBytesUp(tunnel_t *t, line_t *l, const void *data, uint32_t le
     }
 
     buffer_pool_t *pool      = lineGetBufferPool(l);
-    uint32_t       max_chunk = bufferpoolGetLargeBufferSize(pool);
+    uint32_t       max_chunk = min(bufferpoolGetLargeBufferSize(pool), (uint32_t) kTunnelPayloadHandoffBytes);
     if (max_chunk == 0)
     {
         return false;

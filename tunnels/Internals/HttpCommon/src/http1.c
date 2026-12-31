@@ -257,28 +257,39 @@ sbuf_t *http1TakeChunk(buffer_pool_t *pool, sbuf_t **source, bool cross_line, bo
     assert(length != 0);
     const size_t   headroom = sbufGetHeadroom(payload);
     const size_t   tailroom = sbufGetTailroom(payload);
+    /* The trailing CRLF always counts against the handoff. A size line
+     * prepended into space recovered by an earlier read counts too. */
     const uint32_t limit =
-        ! client && headroom >= kHttp1ChunkPrefix && tailroom >= 2 ? kTunnelPayloadHandoffBytes : kHttp1ChunkBody;
+        ! client && headroom >= kHttp1ChunkPrefix && tailroom >= 2 ? kTunnelPayloadHandoffBytes - 2 : kHttp1ChunkBody;
     const uint32_t body_len = min(length, limit);
     char           prefix[kHttp1ChunkPrefix + 1];
     const int      prefix_len = snprintf(prefix, sizeof(prefix), "%x\r\n", body_len);
     assert(prefix_len > 0 && (size_t) prefix_len < sizeof(prefix));
 
     sbuf_t *frame;
-    if (length == body_len && headroom >= (size_t) prefix_len && tailroom >= 2 &&
-        (! cross_line || sbufGetQueueCharge(payload) <= 2U * kTunnelPayloadHandoffBytes))
+    if (length == body_len && tunnelStreamCanFrame(payload, (uint16_t) prefix_len, 2))
     {
         frame   = payload;
         *source = NULL;
-        sbufShiftLeft(frame, prefix_len);
-        sbufWrite(frame, prefix, prefix_len);
+        sbufByteCopy(sbufShiftLeft(frame, prefix_len), prefix, prefix_len);
     }
     else
     {
         const size_t frame_len = prefix_len + body_len + 2;
-        frame                  = cross_line ? httpDataBuffer(pool, frame_len) : httpFrameBuffer(pool, frame_len);
+        if (frame_len > kTunnelPayloadHandoffBytes)
+        {
+            /* The copy has its own padding. Put the size line there to
+             * keep a full body slice and its trailer in one handoff. */
+            const uint16_t padding = max(bufferpoolGetLargeBufferPadding(pool), (uint16_t) prefix_len);
+            frame                  = tunnelStreamBuffer(pool, body_len + 2, padding);
+            sbufByteCopy(sbufShiftLeft(frame, prefix_len), prefix, prefix_len);
+        }
+        else
+        {
+            frame = cross_line ? httpDataBuffer(pool, frame_len) : httpFrameBuffer(pool, frame_len);
+            sbufAppendBytesInPlace(frame, prefix, prefix_len);
+        }
         sbufSetRecalculateChecksum(frame, sbufGetRecalculateChecksum(payload));
-        sbufAppendBytesInPlace(frame, prefix, prefix_len);
         sbufAppendBytesInPlace(frame, sbufGetRawPtr(payload), body_len);
         if (body_len == length)
         {
@@ -289,5 +300,6 @@ sbuf_t *http1TakeChunk(buffer_pool_t *pool, sbuf_t **source, bool cross_line, bo
             sbufShiftRight(payload, body_len);
     }
     sbufAppendBytesInPlace(frame, "\r\n", 2);
+    assert(tunnelStreamBufferFits(frame));
     return frame;
 }

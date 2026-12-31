@@ -112,27 +112,33 @@ bool obfuscatorStripRecord(sbuf_t *buf)
     return true;
 }
 
-sbuf_t *obfuscatorEncodeStream(buffer_pool_t *pool, sbuf_t *buf, uint32_t skip, uint8_t key)
+sbuf_t *obfuscatorTakeEncodedBatch(buffer_pool_t *pool, sbuf_t **source, uint32_t skip, uint8_t key)
 {
+    sbuf_t *buf = *source;
     assert(! sbufIsSplice(buf));
     const uint32_t length = sbufGetLength(buf);
-    if (length <= UINT16_MAX && sbufGetHeadroom(buf) >= kObfuscatorTlsRecordHeaderSize)
+    if (length <= UINT16_MAX && sbufGetHeadroom(buf) >= kObfuscatorTlsRecordHeaderSize && tunnelStreamBufferFits(buf))
     {
+        *source = NULL;
         obfuscatorApplyXor(buf, skip, key);
         sbufShiftLeft(buf, kObfuscatorTlsRecordHeaderSize);
         writeHeader(buf, length);
         return buf;
     }
-    const uint64_t records = max(UINT64_C(1), ((uint64_t) length + 65534) / 65535);
-    const uint64_t total   = length + kObfuscatorTlsRecordHeaderSize * records;
-    sbuf_t        *out     = bufferpoolTryGetBestFit(pool, total, bufferpoolGetLargeBufferPadding(pool));
-    if (! out)
+
+    /* Include a short final record if it fits. Otherwise emit only full
+     * records so batching never moves an XOR skip boundary. */
+    static_assert((unsigned) kObfuscatorMaxRecordBytes <= kTunnelPayloadHandoffBytes, "one record must fit a handoff");
+    uint32_t records = length ? 1U + (length - 1U) / UINT16_MAX : 1U;
+    uint64_t total   = (uint64_t) length + kObfuscatorTlsRecordHeaderSize * records;
+    if (total > kTunnelPayloadHandoffBytes)
     {
-        bufferpoolReuseBuffer(pool, buf);
-        return NULL;
+        records = kTunnelPayloadHandoffBytes / kObfuscatorMaxRecordBytes;
+        total   = records * kObfuscatorMaxRecordBytes;
     }
+    sbuf_t        *out   = tunnelStreamBuffer(pool, (size_t) total, bufferpoolGetLargeBufferPadding(pool));
     uint8_t *const start = sbufGetMutablePtr(out);
-    for (uint64_t record = 0; record < records; ++record)
+    for (uint32_t record = 0; record < records; ++record)
     {
         const uint32_t n = min(sbufGetLength(buf), UINT16_MAX);
         writeHeader(out, n);
@@ -143,8 +149,12 @@ sbuf_t *obfuscatorEncodeStream(buffer_pool_t *pool, sbuf_t *buf, uint32_t skip, 
         out->data += n;
     }
     out->data = start;
-    sbufSetLength(out, total);
-    bufferpoolReuseBuffer(pool, buf);
+    sbufSetLength(out, (size_t) total);
+    if (! sbufGetLength(buf))
+    {
+        bufferpoolReuseBuffer(pool, buf);
+        *source = NULL;
+    }
     return out;
 }
 
@@ -171,7 +181,7 @@ obfuscator_decode_result_t obfuscatorDecodeStream(buffer_pool_t *pool, stream_in
         if (! *out)
         {
             const size_t capacity = min(streamAvailable(stream), (size_t) kTunnelPayloadHandoffBytes);
-            *out                  = bufferpoolGetBestFit(pool, capacity, bufferpoolGetLargeBufferPadding(pool));
+            *out                  = tunnelStreamBuffer(pool, capacity, bufferpoolGetLargeBufferPadding(pool));
         }
         if (length == 0)
         {

@@ -423,17 +423,19 @@ void speedtestserverSendTask(tunnel_t *t, line_t *l)
         const uint32_t size     = ls->payload_size;
         uint64_t      *sequence = warmup ? &ls->next_warmup_sequence : &ls->next_send_sequence;
         const uint32_t seed     = speedtestSeed(ls->stream_id, *sequence, true);
-        sbuf_t        *buf      = speedtestDataPiece(
-            &ls->data, l, size, first ? kSpeedTestServerFrameHeaderSize : 0, ls->verify_payload, seed);
+        sbuf_t        *buf      = speedtestDataPiece(&ls->data, l, size, ls->verify_payload, seed);
         if (first)
         {
             uint16_t flags = (uint16_t) ((speedtestserverBaseFlags(ls) | kSpeedTestServerFlagDownload) &
                                          (uint16_t) ~kSpeedTestServerFlagUpload);
             if (warmup)
                 flags |= kSpeedTestServerFlagWarmup;
+            assert(t->node->required_padding_left >= kSpeedTestServerFrameHeaderSize);
+            uint8_t *header = sbufShiftLeft(buf, kSpeedTestServerFrameHeaderSize);
             speedtestserverWriteHeader(
-                sbufGetMutablePtr(buf), kSpeedTestServerFrameData, flags, ls->stream_id, size, *sequence, now_us, 0, 0);
+                header, kSpeedTestServerFrameData, flags, ls->stream_id, size, *sequence, now_us, 0, 0);
         }
+        assert(tunnelStreamBufferFits(buf));
         if (ls->data.offset == 0)
         {
             ++*sequence;

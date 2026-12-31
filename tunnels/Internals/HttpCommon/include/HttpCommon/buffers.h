@@ -6,7 +6,7 @@
  * required headroom. The worker's medium tier scales with its RAM profile. */
 static inline sbuf_t *httpFrameBuffer(buffer_pool_t *pool, size_t length)
 {
-    return bufferpoolGetBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool));
+    return tunnelStreamBuffer(pool, length, bufferpoolGetLargeBufferPadding(pool));
 }
 
 /* A generated DATA slice or HTTP chunk often crosses to another line.
@@ -17,5 +17,5 @@ static inline sbuf_t *httpDataBuffer(buffer_pool_t *pool, size_t length)
     const uint16_t padding = bufferpoolGetLargeBufferPadding(pool);
     if (length > bufferpoolGetSmallBufferSize(pool) && length < bufferpoolGetMediumBufferSize(pool))
         return sbufCreateWithPadding(length, padding);
-    return bufferpoolGetBestFit(pool, length, padding);
+    return tunnelStreamBuffer(pool, length, padding);
 }

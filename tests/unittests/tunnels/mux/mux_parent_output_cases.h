@@ -185,7 +185,9 @@ static void pqObserveCarrier(tunnel_t *t, line_t *l, sbuf_t *buf)
 
 static input_result_t pqSink(tunnel_t *t, line_t *line, input_t *input)
 {
-    pqObserveCarrier(t, line, inputTake(input));
+    sbuf_t *buf = inputTake(input);
+    twfRequire(tunnelStreamBufferFits(buf), "Mux handed oversized output to the carrier");
+    pqObserveCarrier(t, line, buf);
     return kInputReady;
 }
 

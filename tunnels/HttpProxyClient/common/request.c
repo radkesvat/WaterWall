@@ -3,7 +3,7 @@
 sbuf_t *hpcBuffer(line_t *l, size_t n)
 {
     buffer_pool_t *pool = lineGetBufferPool(l);
-    return bufferpoolGetBestFit(pool, n, bufferpoolGetLargeBufferPadding(pool));
+    return tunnelStreamBuffer(pool, n, bufferpoolGetLargeBufferPadding(pool));
 }
 static bool append(char *out, size_t cap, size_t *at, const char *s)
 {

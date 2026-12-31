@@ -126,7 +126,7 @@ bool h2OutputSendBuffer(h2_output_t *output, sbuf_t *buf)
 bool h2OutputSend(h2_output_t *output, const uint8_t *bytes, size_t length)
 {
     buffer_pool_t *pool      = lineGetBufferPool(output->wire);
-    const size_t   max_piece = bufferpoolGetLargeBufferSize(pool);
+    const size_t   max_piece = min(bufferpoolGetLargeBufferSize(pool), (uint32_t) kTunnelPayloadHandoffBytes);
     if (max_piece == 0)
         return false;
     h2_handoff_t *handoff = beginSpan(output);

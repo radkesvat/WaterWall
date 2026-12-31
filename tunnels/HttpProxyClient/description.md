@@ -344,8 +344,8 @@ remaining count is rejected before any of that buffer is forwarded. A zero
 content length completes the request at the header. An empty payload callback
 never signals end-of-body in any mode.
 
-Chunked encoding puts a hexadecimal size before each piece of body data and a
-CRLF after it. It lets the header be sent before the total upload size is known.
+Chunked encoding puts a hexadecimal size before each chunk and a CRLF
+after it. It lets the header be sent before the total upload size is known.
 The application supplies raw bytes; HttpProxyClient adds chunk framing and
 removes it from chunked responses. Chunk boundaries do not need to match TCP
 packets or the application's writes.
@@ -402,8 +402,8 @@ at a blocked application or is discarded for a closed one.
 
 HTTP mode sends its body immediately after the request header and can receive
 a response while uploading. A paused upload resumes at the first unsent
-byte. The client sends the trailing CRLF with the last piece of each chunk
-before starting another chunk.
+byte. The client sends the trailing CRLF separately after the last piece
+of each chunk and before starting another chunk.
 
 Both modes remain active for the lifetime of the line: CONNECT retains its
 configured idle deadline after negotiation, and HTTP mode also retains body
@@ -439,8 +439,8 @@ Splice requires a supported platform/build, `misc.splice`, and support from ever
 node in the expanded chain. HttpProxyClient preserves eligible splice buffers
 for established CONNECT relay, fixed/chunked uploads, and response buffers wholly
 inside a known body-data range. A chunked upload adds its size once, on
-the first piece. If the prefix needs more room than the buffer has,
-WaterWall replaces that buffer with one that has sufficient padding.
+the first piece. WaterWall replaces the buffer if needed to fit the
+size line in reserved padding.
 
 Header/framing input and buffers crossing body boundaries may be fully
 materialized into ordinary best-fit storage. HttpProxyClient does not request
@@ -456,7 +456,7 @@ controls and an eligible inline CONNECT response. An HTTP 200 that must
 queue needs room for its entire data charge. Overflow of either queue
 aborts the line.
 
-The client streams data in pieces of up to 1 MiB plus framing. A larger
+The client streams data in pieces of up to 1 MiB. A larger
 delivery can span several turns. Partial metadata and queued input share
 the line's data allowance. Header and trailer checks have independent
 limits of 8192 bytes for the start line, 128 header fields, 1024 bytes

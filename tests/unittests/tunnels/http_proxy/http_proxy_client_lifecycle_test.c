@@ -72,6 +72,13 @@ static void requireParsingRetired(void)
         require(! ls->response.fields[i].name && ! ls->response.fields[i].value, "CONNECT retained a field pointer");
     require(tunnelWakePending(&ls->timer), "CONNECT parsing retirement canceled the idle/drain timer");
 }
+// A source delivery can be larger than any one outgoing proxy frame.
+static sbuf_t *sourceBuffer(size_t length)
+{
+    buffer_pool_t *pool = lineGetBufferPool(line);
+    return bufferpoolGetBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool));
+}
+
 static sbuf_t *input(const void *bytes, size_t length)
 {
 #if WW_HAVE_SPLICE
@@ -96,7 +103,7 @@ static sbuf_t *input(const void *bytes, size_t length)
         return b;
     }
 #endif
-    sbuf_t *b = hpcBuffer(line, length);
+    sbuf_t *b = sourceBuffer(length);
     require(b != NULL, "ordinary allocation");
     memoryCopy(sbufGetMutablePtr(b), bytes, length);
     sbufSetLength(b, (uint32_t) length);
@@ -213,7 +220,7 @@ static void action(tunnel_t *owner, unsigned which)
         else
         {
             close_next = true;
-            sbuf_t *marker = hpcBuffer(line, 1);
+            sbuf_t *marker = sourceBuffer(1);
             sbufSetLength(marker, 1);
             sbufWrite(marker, "!", 1);
             tunnelUpstreamPayload(next, line, marker);
@@ -258,6 +265,7 @@ static input_result_t nextPayload(tunnel_t *t, line_t *l, input_t *input)
     discard t;
     require(! in_init, "header/body entered unfinished Init");
     require(l == line, "upload identity");
+    require(tunnelStreamBufferFits(b), "proxy upload exceeded the stream handoff limit");
     size_t n = sbufGetLength(b);
     require(n < sizeof(sent) - sent_length, "capture capacity");
     last_up = (uintptr_t) b;
@@ -1339,7 +1347,7 @@ static void additionalBoundaries(void)
     closeLine();
     openLine(connect_settings);
     const size_t large_upload = 2U * 1024 * 1024;
-    sbuf_t      *b            = hpcBuffer(line, large_upload);
+    sbuf_t      *b            = sourceBuffer(large_upload);
     memorySet(sbufGetMutablePtr(b), 0, large_upload);
     sbufSetLength(b, large_upload);
     tunnelUpstreamPayload(entry, line, b);
@@ -1356,7 +1364,7 @@ static void additionalBoundaries(void)
             "full upload did not drain on Resume");
     closeLine();
     openLine(connect_settings);
-    b = hpcBuffer(line, large_upload);
+    b = sourceBuffer(large_upload);
     memorySet(sbufGetMutablePtr(b), 0, large_upload);
     sbufSetLength(b, large_upload);
     tunnelUpstreamPayload(entry, line, b);
@@ -1459,7 +1467,7 @@ static void connectIdleTimeout(void)
             tunnel_t *reader = up ? next : prev;
             tunnelHoldInput(reader, line, up);
             const size_t n = kTunnelPayloadHandoffBytes + suffix;
-            sbuf_t      *b = hpcBuffer(line, n);
+            sbuf_t      *b = sourceBuffer(n);
             memorySet(sbufGetMutablePtr(b), 'x', n);
             sbufSetLength(b, n);
             if (up)
@@ -1545,10 +1553,27 @@ static void limitsAndTimers(void)
                 "oversized upload lost bytes, exceeded the handoff limit or retained a suffix");
         closeLine();
     }
+    // Reclaimed body space is physically writable, but a full chunk must
+    // use actual padding for its length prefix.
+    openLine(chunk_settings);
+    sbuf_t *full = sourceBuffer(kTunnelPayloadHandoffBytes + 8);
+    sbufSetLength(full, kTunnelPayloadHandoffBytes + 8);
+    sbufShiftRight(full, 8);
+    memorySet(sbufGetMutablePtr(full), 'R', kTunnelPayloadHandoffBytes);
+    tunnelNextUpstreamPayload(prev, line, full);
+    settleClient();
+    static const char full_header[] = "\r\n\r\n100000\r\n";
+    const char       *recovered     = strstr(sent, full_header);
+    require(recovered && writes == 3 &&
+                strspn(recovered + sizeof(full_header) - 1, "R") == kTunnelPayloadHandoffBytes &&
+                ! stringCompare(recovered + sizeof(full_header) - 1 + kTunnelPayloadHandoffBytes, "\r\n"),
+            "chunk framing changed the full body after a prefix read");
+    closeLine();
+
     /* Finish can reach the proxy before the next writer turn. Only the
      * first piece carries a size, and the final CRLF precedes the zero chunk. */
     openLine(chunk_settings);
-    sbuf_t *chunk = hpcBuffer(line, large_upload);
+    sbuf_t *chunk = sourceBuffer(large_upload);
     sbufSetLength(chunk, large_upload);
     memorySet(sbufGetMutablePtr(chunk), 'X', large_upload);
     wloopInvokeNormalCallback(getWorkerLoop(0), submitChunkAndFinish, chunk);

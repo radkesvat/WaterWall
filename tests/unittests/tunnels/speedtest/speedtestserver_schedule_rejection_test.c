@@ -26,6 +26,7 @@ enum
     kSpeedServerTestBufferSize = 4096,
     kSpeedServerTestPayloadSize = 256,
     kSpeedServerTestFrameSize   = kSpeedTestServerFrameHeaderSize + kSpeedServerTestPayloadSize,
+    kLargeDownloadTail          = 123,
 };
 
 typedef enum download_peer_e
@@ -127,7 +128,7 @@ static void ownerFinish(tunnel_t *prev, line_t *line)
 static void fixtureSetupPath(speedtestserver_fixture_t *fixture, twf_trace_t *relay, bool udp)
 {
     memoryZero(fixture, sizeof(*fixture));
-    twfWorkerEnvSetup(&fixture->env, kSpeedServerTestBufferSize, 0);
+    twfWorkerEnvSetup(&fixture->env, kSpeedServerTestBufferSize, kSpeedTestServerFrameHeaderSize);
 
     fixture->prev                    = twfCreatePrevTunnel(&fixture->trace);
     fixture->node                    = nodeSpeedTestServerGet();
@@ -136,6 +137,7 @@ static void fixtureSetupPath(speedtestserver_fixture_t *fixture, twf_trace_t *re
     twfRequire(fixture->node.node_settings_json != NULL, "invalid SpeedTestServer fixture settings");
     fixture->speed = speedtestserverTunnelCreate(&fixture->node);
     twfRequire(fixture->speed != NULL, "failed to create SpeedTestServer fixture tunnel");
+    twfRequireEqualU32(fixture->node.required_padding_left, 48, "SpeedTestServer needs one DATA header");
     if (relay != NULL)
     {
         fixture->relay             = twfCreatePrevTunnel(relay);
@@ -697,6 +699,18 @@ static void caseUploadReportAfterBacklog(bool cancel)
     fixtureTeardownAfterClose(&fixture);
 }
 
+static input_result_t receiveDownloadPiece(tunnel_t *prev, line_t *line, input_t *input)
+{
+    sbuf_t        *buf    = inputTake(input);
+    const uint32_t offset = twfTrace(prev)->capture_len;
+    if (offset == 0)
+        requireDataPiece(line, buf, kTunnelPayloadHandoffBytes, kSpeedTestServerFrameHeaderSize);
+    else if (offset == kSpeedTestServerFrameHeaderSize + kTunnelPayloadHandoffBytes)
+        requireDataPiece(line, buf, kLargeDownloadTail, 0);
+    twfRecordPrevPayload(prev, line, buf);
+    return kInputReady;
+}
+
 static void caseLargeDownload(bool interrupt)
 {
     twfSetCase("upload END cannot insert a REPORT in the middle of a paused download DATA frame");
@@ -704,13 +718,14 @@ static void caseLargeDownload(bool interrupt)
     fixtureSetup(&f);
     master_pool_t *messages = fixtureOpenWorkerMessages(&f);
     sbuf_t        *hello    = makeHello(&f, kSpeedTestServerFlagUpload | kSpeedTestServerFlagDownload);
-    const uint32_t size     = kTunnelPayloadHandoffBytes + 123;
+    const uint32_t size     = kTunnelPayloadHandoffBytes + kLargeDownloadTail;
     PUT_BE32(sbufGetMutablePtr(hello) + kSpeedTestServerFrameHeaderSize + 12, size);
     tunnelNextUpstreamPayload(f.prev, f.line, hello);
     speedtestserver_lstate_t *ls = lineGetState(f.line, f.speed);
     ls->measure_end_ms           = speedtestserverNowMs() + 60000;
     f.trace.capture_capacity     = size + 2 * kSpeedTestServerFrameHeaderSize + kSpeedTestServerReportSize;
     f.trace.capture              = memoryAllocate(f.trace.capture_capacity);
+    f.prev->fnPayloadD           = receiveDownloadPiece;
     discard wloopProcessEvents(f.env.loop, 0);
     tunnelHoldPressure(f.prev, f.line, false);
     uint8_t end[kSpeedTestServerFrameHeaderSize];
@@ -743,6 +758,7 @@ static void caseLargeDownload(bool interrupt)
     twfRequire(f.trace.capture_len == f.trace.capture_capacity &&
                    speedtestserverReadHeader(f.trace.capture, data, &frame) &&
                    frame.type == kSpeedTestServerFrameData && frame.payload_len == size &&
+                   (frame.flags & kSpeedTestServerFlagDownload) && ! (frame.flags & kSpeedTestServerFlagUpload) &&
                    speedtestserverReadHeader(f.trace.capture + data, f.trace.capture_len - data, &report) &&
                    report.type == kSpeedTestServerFrameReport && (report.flags & kSpeedTestServerFlagUpload) &&
                    ls->upload_report_sent && ls->sender.bytes == size && ls->sender.packets == 1,
@@ -765,7 +781,10 @@ static void caseDataBurst(bool udp, bool blocked)
     fixtureSetupPath(&f, blocked ? &relay : NULL, udp);
     master_pool_t *messages = fixtureOpenWorkerMessages(&f);
     uint16_t       flags    = kSpeedTestServerFlagDownload | (udp ? kSpeedTestServerFlagUdp : 0);
-    tunnelNextUpstreamPayload(f.prev, f.line, makeHello(&f, flags));
+    const uint32_t size     = udp && ! blocked ? kSpeedTestServerMaxUdpPayloadSize : kSpeedServerTestPayloadSize;
+    sbuf_t        *hello    = makeHello(&f, flags);
+    PUT_BE32(sbufGetMutablePtr(hello) + kSpeedTestServerFrameHeaderSize + 12, size);
+    tunnelNextUpstreamPayload(f.prev, f.line, hello);
     twfRequireEqualU32(f.trace.prev_payload, 1, "expected one ACK before download");
     speedtestserver_lstate_t *ls = lineGetState(f.line, f.speed);
     ls->measure_end_ms           = speedtestserverNowMs() + 60000;
@@ -792,6 +811,10 @@ static void caseDataBurst(bool udp, bool blocked)
         tunnelRequireControlInput(f.relay, f.line, false, false);
         twfRequireEqualU32(f.trace.prev_payload, 1 + 2 * (udp ? 32U : 1U), "download release lost queued DATA");
     }
+    twfRequireEqualU32(f.trace.prev_payload_bytes,
+                       kSpeedTestServerFrameHeaderSize +
+                           (f.trace.prev_payload - 1) * (size + kSpeedTestServerFrameHeaderSize),
+                       "download burst did not deliver whole DATA frames");
     workerMessagesCleanupPending(&f.env.worker);
     fixtureCloseReceiver(&f);
     fixtureCloseWorkerMessages(&f, messages);

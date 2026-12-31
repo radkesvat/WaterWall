@@ -8,6 +8,7 @@
  * caseFragmentedReceiverFrames, caseDatagramReceiverVerification, caseMalformedReceiverLengthClosesLine
  * CTest: waterwall.speedtestclient_orderly_shutdown_test_unit
  */
+#include "SpeedTestClient/interface.h"
 #include "SpeedTestClient/structure.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/payload_gate.h"
@@ -34,6 +35,7 @@ typedef struct speedtestclient_fixture_s
 {
     tos_worker_env_t env;
     twf_trace_t      trace;
+    node_t           node;
     tunnel_t        *speed;
     tunnel_t        *relay;
     tunnel_t        *next;
@@ -144,13 +146,26 @@ line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, Lin
     return kLineTaskSubmitRejectedSettled;
 }
 
-static void fixtureSetupPath(speedtestclient_fixture_t *fixture, bool relay)
+static void fixtureSetupPath(speedtestclient_fixture_t *fixture, bool relay, const char *mode, const char *direction,
+                             bool verify)
 {
     memoryZero(fixture, sizeof(*fixture));
     tosWorkerEnvSetup(&fixture->env, kTestWorkers, kTestBufferSize, kTestBufferSize);
 
-    fixture->speed = tunnelCreate(NULL, sizeof(speedtestclient_tstate_t), sizeof(speedtestclient_lstate_t));
+    cJSON *settings = cJSON_CreateObject();
+    cJSON_AddStringToObject(settings, "mode", mode);
+    cJSON_AddStringToObject(settings, "direction", direction);
+    cJSON_AddBoolToObject(settings, "verify-payload", verify);
+    cJSON_AddBoolToObject(settings, "terminate-on-complete", false);
+    cJSON_AddNumberToObject(settings, "target-bits-per-sec", 0);
+    cJSON_AddNumberToObject(settings, "start-delay-ms", 1);
+    cJSON_AddNumberToObject(settings, "connection-count", kTestWorkers);
+    fixture->node                    = nodeSpeedTestClientGet();
+    fixture->node.name               = (char *) "speed";
+    fixture->node.node_settings_json = settings;
+    fixture->speed                   = speedtestclientTunnelCreate(&fixture->node);
     twfRequire(fixture->speed != NULL, "failed to create SpeedTestClient fixture tunnel");
+    twfRequireEqualU32(fixture->node.required_padding_left, 48, "SpeedTestClient needs one DATA header");
     fixture->next = twfCreateNextTunnel(&fixture->trace);
     if (relay)
     {
@@ -162,27 +177,14 @@ static void fixtureSetupPath(speedtestclient_fixture_t *fixture, bool relay)
     else
         tunnelBind(fixture->speed, fixture->next);
 
-    fixture->speed->onLineCleanup = speedtestclientCleanup;
-    fixture->speed->onRetryUpstream = speedtestclientOnProduce;
-    fixture->speed->onProtocolProgress = speedtestclientProgress;
-    fixture->speed->fnFinishD     = speedtestclientTunnelDownstreamFinish;
-    fixture->speed->fnPayloadD = speedtestclientTunnelDownstreamPayload;
-    tunnel_t *path[]                   = {fixture->speed, fixture->next, fixture->relay};
-    fixture->chain                     = twfChainCreateForWorkers(path, relay ? 3 : 2, false, kTestWorkers);
+    tunnel_t *path[]     = {fixture->speed, fixture->next, fixture->relay};
+    fixture->chain       = twfChainCreateForWorkers(path, relay ? 3 : 2, false, kTestWorkers);
     fixture->line_master = fixture->chain->masterpool_line_pool;
-
-    speedtestclient_tstate_t *state = tunnelGetState(fixture->speed);
-    state->connection_count         = kTestWorkers;
-    state->start_delay_ms           = 1;
-    state->owned_lines              = memoryAllocateZero(kTestWorkers * sizeof(*state->owned_lines));
-    twfRequire(state->owned_lines != NULL, "failed to allocate SpeedTestClient owner inventory");
-    atomic_init(&state->stopping, false);
-    mutexInit(&state->aggregate_mutex);
 }
 
 static void fixtureSetup(speedtestclient_fixture_t *fixture)
 {
-    fixtureSetupPath(fixture, false);
+    fixtureSetupPath(fixture, false, "tcp", "upload", false);
 }
 
 static line_t *publishLine(speedtestclient_fixture_t *fixture, uint32_t stream_id, bool init_sent)
@@ -217,14 +219,13 @@ static void fixtureTeardown(speedtestclient_fixture_t *fixture)
     {
         twfRequire(state->owned_lines[stream_id] == NULL, "SpeedTestClient teardown found a live owner slot");
     }
-    memoryFree(state->owned_lines);
-    state->owned_lines = NULL;
-    mutexDestroy(&state->aggregate_mutex);
     twfChainDestroy(fixture->chain);
     if (fixture->relay)
         tunnelDestroy(fixture->relay);
     tunnelDestroy(fixture->next);
-    tunnelDestroy(fixture->speed);
+    speedtestclientTunnelDestroy(fixture->speed, wwLifecycleProcessShutdown());
+    cJSON_Delete(fixture->node.node_settings_json);
+    memoryFree(fixture->node.type);
     tosWorkerEnvTeardown(&fixture->env);
 }
 
@@ -444,8 +445,6 @@ static void caseFinishDuringInitSkipsHello(bool yield)
     speedtestclient_tstate_t *state = tunnelGetState(fixture.speed);
     state->upload                   = true;
     state->duration_ms              = 1000;
-    fixture.speed->fnFinishD        = speedtestclientTunnelDownstreamFinish;
-    fixture.speed->fnEstD           = speedtestclientTunnelDownstreamEst;
     fixture.next->fnInitU           = yield ? yieldBeforeInitFinish : finishDuringInit;
 
     send_task_submissions = delayed_line_task_submissions = 0;
@@ -487,16 +486,13 @@ static void casePauseDuringInitDefersHelloAndMeasurement(void)
     twfSetCase("SpeedTestClient pressure during Init defers HELLO and measurement");
     tosResetProcessApi(true);
     speedtestclient_fixture_t fixture;
-    fixtureSetup(&fixture);
+    fixtureSetupPath(&fixture, false, "tcp", "download", false);
 
     speedtestclient_tstate_t *state = tunnelGetState(fixture.speed);
-    state->mode                     = kSpeedTestClientModeTcp;
-    state->download                 = true;
     state->warmup_ms                = 30;
     state->duration_ms              = 1000;
     state->report_interval_ms       = 60000;
     state->payload_size             = 256;
-    fixture.speed->fnEstD           = speedtestclientTunnelDownstreamEst;
     fixture.next->fnInitU           = pauseDuringInit;
     uint8_t hello[kSpeedTestClientFrameHeaderSize + kSpeedTestClientHelloSize];
     fixture.trace.capture          = hello;
@@ -587,19 +583,14 @@ static void caseAckDuringHello(bool queued_est)
     twfSetCase("SpeedTestClient ACK queued by HELLO prevents a redundant retry");
     tosResetProcessApi(true);
     speedtestclient_fixture_t fixture;
-    fixtureSetup(&fixture);
+    fixtureSetupPath(&fixture, false, "udp", "download", false);
     speedtestclient_tstate_t *state = tunnelGetState(fixture.speed);
-    state->mode                     = kSpeedTestClientModeUdp;
-    state->download                 = true;
     state->duration_ms              = 1000;
     state->payload_size             = 256;
     state->report_interval_ms       = 60000;
     fixture.next->fnPayloadU        = ackDuringHello;
     if (queued_est)
-    {
         fixture.next->fnInitU = queueEstDuringInit;
-        fixture.speed->fnEstD = speedtestclientTunnelDownstreamEst;
-    }
     send_task_submissions = retry_task_submissions = report_task_submissions = 0;
     runStartupTimer(&fixture);
     if (queued_est)
@@ -623,11 +614,8 @@ static void caseAckWithPausedHello(bool upload)
     twfSetCase("a UDP ACK cancels a held HELLO retry only when the sender has no DATA left");
     tosResetProcessApi(true);
     speedtestclient_fixture_t f;
-    fixtureSetup(&f);
+    fixtureSetupPath(&f, false, "udp", upload ? "upload" : "download", false);
     speedtestclient_tstate_t *state = tunnelGetState(f.speed);
-    state->mode                     = kSpeedTestClientModeUdp;
-    state->upload                   = upload;
-    state->download                 = ! upload;
     state->duration_ms              = 60000;
     state->payload_size             = 256;
     state->report_interval_ms       = 60000;
@@ -665,15 +653,12 @@ static void caseRepeatedEstPreservesUdpRetrySchedule(void)
     twfSetCase("SpeedTestClient repeated Est preserves the UDP handshake retry schedule");
     tosResetProcessApi(true);
     speedtestclient_fixture_t fixture;
-    fixtureSetup(&fixture);
+    fixtureSetupPath(&fixture, false, "udp", "upload", false);
 
     speedtestclient_tstate_t *state = tunnelGetState(fixture.speed);
-    state->mode                     = kSpeedTestClientModeUdp;
-    state->upload                   = true;
     state->duration_ms              = 1000;
     state->payload_size             = 256;
     state->report_interval_ms       = 120000;
-    fixture.speed->fnEstD           = speedtestclientTunnelDownstreamEst;
     fixture.next->fnPayloadU        = repeatEstDuringHello;
     send_task_submissions           = 0;
     retry_task_submissions          = 0;
@@ -756,16 +741,23 @@ typedef enum upload_release_e
     kCapacityBeforeResume
 } upload_release_t;
 
+static input_result_t receiveUploadPiece(tunnel_t *next, line_t *line, input_t *input)
+{
+    sbuf_t *buf = inputTake(input);
+    requireDataPiece(
+        line, buf, kTunnelPayloadHandoffBytes, twfTrace(next)->next_payload ? 0 : kSpeedTestClientFrameHeaderSize);
+    twfRecordNextPayload(next, line, buf);
+    return kInputReady;
+}
+
 static void caseLargeUpload(upload_release_t release)
 {
     twfSetCase("a blocked maximum TCP DATA frame keeps one header and one sequence across worker turns");
     tosResetProcessApi(true);
     speedtestclient_fixture_t f;
-    fixtureSetupPath(&f, true);
+    fixtureSetupPath(&f, true, "tcp", "upload", true);
+    f.next->fnPayloadU              = receiveUploadPiece;
     speedtestclient_tstate_t *state = tunnelGetState(f.speed);
-    state->mode                     = kSpeedTestClientModeTcp;
-    state->upload                   = true;
-    state->verify_payload           = true;
     state->payload_size             = kSpeedTestClientMaxPayloadSize;
     line_t                   *line  = publishLine(&f, 0, true);
     speedtestclient_lstate_t *ls    = lineGetState(line, f.speed);
@@ -779,13 +771,21 @@ static void caseLargeUpload(upload_release_t release)
     tunnelRequireControlInput(f.relay, line, true, true);
     twfParkPayload(&gate, f.next, line, true);
     twfRequire(speedtestclientScheduleSend(f.speed, line, ls), "upload scheduling failed");
-    // Include the first header, rounded allocations and dispatch records.
+    // The first header adds wire bytes but uses the same storage charge.
     // The piece crossing high water must still be handed off intact.
+    buffer_pool_fit_t fit;
+    twfRequire(
+        bufferpoolQueryBestFit(f.env.pools[0], kTunnelPayloadHandoffBytes, kSpeedTestClientFrameHeaderSize, &fit),
+        "could not size a full DATA piece");
     unsigned staged = 0;
     while (lineQueuedCost(line, true).charge < kLinePayloadLimit / 2)
     {
         discard wloopProcessEvents(f.env.loops[0], 0);
         ++staged;
+        const buffer_budget_cost_t cost = lineQueuedCost(line, true);
+        twfRequire(cost.bytes == kSpeedTestClientFrameHeaderSize + staged * kTunnelPayloadHandoffBytes &&
+                       cost.charge == staged * (fit.allocation_charge + tunnelQueuedEventSize()),
+                   "upload queue charged DATA framing twice or lost body bytes");
         twfRequire(lineQueuedPayloadCount(line, true) == staged &&
                        staged < state->payload_size / kTunnelPayloadHandoffBytes,
                    "upload stalled before high water or bypassed its per-turn bound");
@@ -850,6 +850,7 @@ static void caseLargeUpload(upload_release_t release)
     speedtestclient_frame_t frame;
     twfRequire(speedtestclientReadHeader(f.trace.capture, f.trace.capture_len, &frame) &&
                    frame.type == kSpeedTestClientFrameData && frame.sequence == 0 &&
+                   (frame.flags & kSpeedTestClientFlagUpload) && ! (frame.flags & kSpeedTestClientFlagDownload) &&
                    frame.payload_len == state->payload_size && ls->sender.bytes == state->payload_size &&
                    ls->sender.packets == 1 && ls->next_send_sequence == 1 &&
                    speedtestVerifyPattern(frame.payload, frame.payload_len, speedtestSeed(0, 0, false)),
@@ -867,11 +868,9 @@ static void caseDataBurst(bool udp)
     twfSetCase("SpeedTestClient yields after one TCP DATA frame and keeps UDP bursts");
     tosResetProcessApi(true);
     speedtestclient_fixture_t f;
-    fixtureSetup(&f);
+    fixtureSetupPath(&f, false, udp ? "udp" : "tcp", "upload", false);
     speedtestclient_tstate_t *state = tunnelGetState(f.speed);
-    state->mode                     = udp ? kSpeedTestClientModeUdp : kSpeedTestClientModeTcp;
-    state->upload                   = true;
-    state->payload_size             = 256;
+    state->payload_size             = udp ? kSpeedTestClientMaxUdpPayloadSize : 256;
     line_t                   *line  = publishLine(&f, 0, true);
     speedtestclient_lstate_t *ls    = lineGetState(line, f.speed);
     ls->hello_sent                  = true;
@@ -882,6 +881,9 @@ static void caseDataBurst(bool udp)
     {
         discard wloopProcessEvents(f.env.loops[0], 0);
         twfRequireEqualU32(f.trace.next_payload, i * (udp ? 32U : 1U), "unexpected upload burst");
+        twfRequireEqualU32(f.trace.next_payload_bytes,
+                           f.trace.next_payload * (state->payload_size + kSpeedTestClientFrameHeaderSize),
+                           "upload burst did not deliver whole DATA frames");
     }
     workerMessagesCleanupPending(&f.env.workers[0]);
     drainWorker(&f, 0);
@@ -963,15 +965,11 @@ static void caseAcceptedReportCancellationLeavesOwnerDrainSafe(void)
 static line_t *prepareReceiver(speedtestclient_fixture_t *fixture, bool verify_payload, uint8_t mode)
 {
     tosResetProcessApi(true);
-    fixtureSetup(fixture);
+    fixtureSetupPath(fixture, false, mode == kSpeedTestClientModeUdp ? "udp" : "tcp", "download", verify_payload);
     speedtestclient_tstate_t *state = tunnelGetState(fixture->speed);
     state->connection_count         = 1;
     state->duration_ms              = 1000;
     state->payload_size             = 256;
-    state->mode                     = mode;
-    state->download                 = true;
-    state->verify_payload           = verify_payload;
-    state->terminate_on_complete    = false;
     line_t                   *line  = publishLine(fixture, 0, true);
     speedtestclient_lstate_t *ls    = lineGetState(line, fixture->speed);
     ls->hello_sent = ls->ack_received = true;
@@ -1437,7 +1435,7 @@ static void caseLargeTcpReceive(const speedtest_large_receive_t *test)
 
 int main(void)
 {
-    testSpliceInventoryInitialize(0);
+    testSpliceInventoryInitialize(kSpeedTestClientFrameHeaderSize);
     caseConstructorInputRequirement();
     caseConstructorBandwidthBounds();
     caseConstructorTimeoutBounds();

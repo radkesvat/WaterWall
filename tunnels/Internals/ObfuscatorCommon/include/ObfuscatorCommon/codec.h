@@ -15,9 +15,7 @@ enum obfuscator_skip_parts_e
 enum
 {
     kObfuscatorTlsRecordHeaderSize = 5,
-    kObfuscatorMaxRecordBytes      = UINT16_MAX + kObfuscatorTlsRecordHeaderSize,
-    /* Keep XOR skip boundaries intact when splitting a large stream delivery. */
-    kObfuscatorWholeRecords = (kTunnelPayloadHandoffBytes / UINT16_MAX) * UINT16_MAX
+    kObfuscatorMaxRecordBytes      = UINT16_MAX + kObfuscatorTlsRecordHeaderSize
 };
 typedef enum
 {
@@ -34,8 +32,9 @@ void obfuscatorApplyXor(sbuf_t *buf, uint32_t skip, uint8_t key);
 sbuf_t *obfuscatorWrapRecord(buffer_pool_t *pool, sbuf_t *buf);
 /* Keeps ownership. Invalid records remain unmodified. */
 bool obfuscatorStripRecord(sbuf_t *buf);
-/* Takes buf on every result; NULL means aggregate allocation geometry was refused. */
-sbuf_t *obfuscatorEncodeStream(buffer_pool_t *pool, sbuf_t *buf, uint32_t skip, uint8_t key);
+/* Take one owned aggregate of whole records, including their headers in
+ * the handoff limit. The caller owns *source until the last batch clears it. */
+WW_MUST_USE sbuf_t *obfuscatorTakeEncodedBatch(buffer_pool_t *pool, sbuf_t **source, uint32_t skip, uint8_t key);
 /* Extract complete records into one owned aggregate of at most 1 MiB.
  * The WW cursor keeps incomplete records. Failed means WW already aborted. */
 obfuscator_decode_result_t obfuscatorDecodeStream(buffer_pool_t *pool, stream_input_t *stream, uint32_t skip,

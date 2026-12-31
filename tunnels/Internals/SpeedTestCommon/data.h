@@ -115,20 +115,20 @@ static inline bool speedtestMayProduce(tunnel_t *t, line_t *line, bool upstream,
 static inline sbuf_t *speedtestBuffer(line_t *line, uint32_t length)
 {
     buffer_pool_t *pool = lineGetBufferPool(line);
-    sbuf_t        *buf  = bufferpoolGetBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool));
+    sbuf_t        *buf  = tunnelStreamBuffer(pool, length, bufferpoolGetLargeBufferPadding(pool));
     sbufSetLength(buf, length);
     return buf;
 }
 
-/* The caller fills the header only on the first piece. UDP frames always fit
- * in that piece. Returning to offset zero completes the logical frame. */
-static inline sbuf_t *speedtestDataPiece(speedtest_data_t *data, line_t *line, uint32_t size, uint32_t header,
-                                         bool verify, uint32_t seed)
+/* The caller prepends the header from reserved headroom on the first piece.
+ * UDP frames fit in one piece. Offset zero completes the logical frame. */
+static inline sbuf_t *speedtestDataPiece(speedtest_data_t *data, line_t *line, uint32_t size, bool verify,
+                                         uint32_t seed)
 {
     assert(data->offset < size);
     const uint32_t length = min(size - data->offset, (uint32_t) kTunnelPayloadHandoffBytes);
-    sbuf_t        *buf    = speedtestBuffer(line, header + length);
-    uint8_t       *body   = sbufGetMutablePtr(buf) + header;
+    sbuf_t        *buf    = speedtestBuffer(line, length);
+    uint8_t       *body   = sbufGetMutablePtr(buf);
     if (verify)
         speedtestFillPattern(body, length, seed + data->offset);
     else

@@ -1334,13 +1334,15 @@ static void caseFullGreetingOnAcceptance(void)
     part += 4;
     for (unsigned i = 0; i < 2; ++i)
     {
-        twfRequire(memcmp(part, "100000\r\n", 8) == 0, "missing greeting chunk");
-        part += 8;
-        for (size_t j = 0; j < kTunnelPayloadHandoffBytes; ++j)
+        /* Reserve the final CRLF in the first handoff. The remaining
+         * two body bytes must precede the next greeting or Finish. */
+        twfRequire(memcmp(part, "ffffe\r\n", 7) == 0, "missing greeting chunk");
+        part += 7;
+        for (size_t j = 0; j < kTunnelPayloadHandoffBytes - 2; ++j)
             twfRequire(part[j] == (char) ('A' + i), "greeting changed or reordered");
-        part += kTunnelPayloadHandoffBytes;
-        twfRequire(memcmp(part, "\r\n", 2) == 0, "truncated greeting chunk");
-        part += 2;
+        part += kTunnelPayloadHandoffBytes - 2;
+        twfRequire(memcmp(part, i ? "\r\n2\r\nBB\r\n" : "\r\n2\r\nAA\r\n", 9) == 0, "truncated greeting chunk");
+        part += 9;
     }
     twfRequire(strcmp(part, "0\r\n\r\n") == 0 && fixture.trace.prev_finish == 1 && ! fixture.trace.next_finish,
                "detached response lost its final chunk or Finish");

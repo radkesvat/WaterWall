@@ -47,21 +47,32 @@ static inline bool muxTurnFull(size_t bytes, unsigned entries)
     return bytes >= kTunnelPayloadHandoffBytes || entries >= 64;
 }
 
-/* An independent drain has only one handoff in flight. A tiny frame can
- * still pin an oversized ordinary backing store. Bound that allocation
- * independently of the destination's current queue usage. */
+/* Reactive staging accounts for the complete original allocation until
+ * the carrier takes it. Compact only at the outward handoff so the bytes
+ * reserved before publishing a batch stay exact. Open and Data can share
+ * one frame. Preserve their bytes in the original order. */
+WW_MUST_USE static inline sbuf_t *muxPrepareHandoff(buffer_pool_t *pool, sbuf_t *buf)
+{
+    if (tunnelStreamBufferFits(buf))
+        return buf;
+    const size_t length = sbufGetLength(buf);
+    const size_t body   = MIN_SIZE(length, kMuxMaxDataFrameLength);
+    const size_t prefix = length - body;
+    assert(prefix <= 2 * kMuxFrameLength);
+    const uint16_t padding = max(bufferpoolGetLargeBufferPadding(pool), (uint16_t) prefix);
+    sbuf_t        *copy    = tunnelStreamBuffer(pool, body, padding);
+    sbufSetLength(copy, body);
+    uint8_t *wire = sbufShiftLeft(copy, prefix);
+    sbufReadRangeToMemory(buf, wire, length);
+    bufferpoolReuseBuffer(pool, buf);
+    assert(tunnelStreamBufferFits(copy));
+    return copy;
+}
+
 static inline void muxHandoff(tunnel_t *t, line_t *line, bool upstream, sbuf_t *buf)
 {
     assert(! tunnelPayloadPending(line, upstream));
-    assert(sbufGetLength(buf) <= kMuxMaxDataFrameLength + 2 * kMuxFrameLength);
-    if (UNLIKELY(! sbufIsSplice(buf) && sbufGetQueueCharge(buf) > 2U * kTunnelPayloadHandoffBytes))
-    {
-        sbuf_t *copy =
-            sbufCreateWithPadding(sbufGetLength(buf), bufferpoolGetLargeBufferPadding(lineGetBufferPool(line)));
-        sbufMoveTo(copy, buf, sbufGetLength(buf));
-        lineReuseBuffer(line, buf);
-        buf = copy;
-    }
+    buf = muxPrepareHandoff(lineGetBufferPool(line), buf);
     if (upstream)
         tunnelNextUpstreamPayload(t, line, buf);
     else

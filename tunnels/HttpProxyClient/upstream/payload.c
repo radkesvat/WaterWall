@@ -36,24 +36,23 @@ static input_result_t uploadPiece(tunnel_t *t, line_t *l, input_t *input, bool d
         assert(count > 0 && count <= kHpcRequiredPaddingLeft);
     }
 
-    const size_t n = min(remaining, (size_t) kTunnelPayloadHandoffBytes);
-    /* A whole fresh chunk can reuse its wrapper even when earlier hops
-     * spent some padding. Let WW reserve a replacement if the prefix won't fit. */
-    stream_input_t *stream = inputStream(input);
-    const bool      direct = n == remaining && (! count || sbufGetHeadroom(streamArrival(stream)) >= count);
-    sbuf_t         *b      = direct ? inputTake(input) : streamTakeBytes(stream, n);
+    sbuf_t *b = streamTakeBody(input, 0);
     if (! b)
         return kInputReady;
+    const size_t n = sbufGetLength(b);
     if (count)
     {
-        if (sbufGetHeadroom(b) < count || tunnelGetNode(t)->required_padding_left < count)
+        if (UNLIKELY(tunnelGetNode(t)->required_padding_left < count))
         {
             lineReuseBuffer(l, b);
             tunnelFailLine(t, l);
             return kInputReady;
         }
+        b = tunnelStreamEnsureHeadroom(lineGetBufferPool(l), b, (uint16_t) count);
+        assert(sbufGetHeadroom(b) >= count);
         memoryCopy(sbufShiftLeft(b, count), prefix, count);
     }
+    assert(tunnelStreamBufferFits(b));
     if (! ts->connect && ts->upload == kHpcBodyFixed)
         ls->upload_remaining -= n;
     ls->progress_at = hpcNow(l);

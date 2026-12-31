@@ -27,11 +27,12 @@ static inline void keepaliveSendFrame(tunnel_t *t, line_t *line, sbuf_t *buf, ui
     assert(length <= kKeepAliveMaxPayloadChunkSize);
     assert(t->node->required_padding_left >= kKeepAliveFramePrefixSize);
     /* Only the prefix needs to be resident, even for a private-pipe body. */
-    buf                     = sbufEnsureHeadroom(lineGetBufferPool(line), buf, kKeepAliveFramePrefixSize);
+    buf                     = tunnelStreamEnsureHeadroom(lineGetBufferPool(line), buf, kKeepAliveFramePrefixSize);
     uint8_t *header         = sbufShiftLeft(buf, kKeepAliveFramePrefixSize);
     uint32_t network_length = htonl(length + kKeepAliveFrameTypeSize);
     sbufByteCopy(header, &network_length, sizeof(network_length));
     header[kKeepAliveFrameLengthSize] = kind;
+    assert(tunnelStreamBufferFits(buf));
     if (upstream)
         tunnelNextUpstreamPayload(t, line, buf);
     else

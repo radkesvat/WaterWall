@@ -687,6 +687,31 @@ static void caseChunkedSuffixTailroom(size_t tailroom, bool shifted, bool separa
     fixtureTeardown(&fixture);
 }
 
+static void caseChunkHandoff(bool cross_line, size_t consumed, size_t charge)
+{
+    twfSetCase("HTTP/1 chunk framing counts recovered headroom and retained charge");
+    twf_worker_env_t env;
+    /* A large pooled replacement would exceed the charge limit itself. */
+    twfWorkerEnvSetup(&env, kTunnelStreamHandoffCharge, 32);
+    const size_t length = kTunnelPayloadHandoffBytes - 2;
+    sbuf_t      *body   = httpTestChargedBuffer(charge);
+    memorySet(sbufAppendSpaceInPlace(body, consumed + length), 'D', consumed + length);
+    sbufShiftRight(body, consumed);
+    sbufSetRecalculateChecksum(body, true);
+    const uint32_t recycled = twfRecycleCount();
+    sbuf_t        *chunk    = http1TakeChunk(env.pool, &body, cross_line, false);
+    const bool     reuse    = ! consumed && charge == kTunnelStreamHandoffCharge;
+    twfRequire(! body && tunnelStreamBufferFits(chunk) && sbufGetRecalculateChecksum(chunk),
+               "HTTP/1 chunk lost its body or exceeded the handoff limit");
+    twfRequireEqualU32(twfRecycleCount() - recycled, reuse ? 0 : 1, "unexpected HTTP chunk replacement");
+    const uint8_t *wire = sbufGetRawPtr(chunk);
+    twfRequire(sbufGetLength(chunk) == 7 + length + 2 && memoryEqual(wire, "ffffe\r\nD", 8) &&
+                   memoryEqual(wire + 7 + length - 1, "D\r\n", 3),
+               "HTTP/1 chunk changed its size line, body or terminator");
+    bufferpoolReuseBuffer(env.pool, chunk);
+    twfWorkerEnvTeardown(&env);
+}
+
 static void fixtureOpenWire(httpserver_chunked_fixture_t *fixture, bool websocket);
 
 static void caseWaitingResponseLimit(bool websocket, bool overflow)
@@ -783,11 +808,12 @@ static void recordResponse(tunnel_t *prev, line_t *line, sbuf_t *buf)
     }
     if (write >= 5)
     {
-        const size_t   length = min(response_order.length, (uint32_t) kTunnelPayloadHandoffBytes);
+        const size_t   length = min(response_order.length, (uint32_t) kTunnelPayloadHandoffBytes - 2);
         const uint8_t *bytes  = sbufGetRawPtr(buf);
         char           prefix[16];
         const size_t   n = snprintf(prefix, sizeof(prefix), "%x\r\n", (unsigned) length);
-        twfRequire(length && sbufGetLength(buf) == n + length + 2 && memcmp(bytes, prefix, n) == 0 && bytes[n] == 'D' &&
+        twfRequire(length && tunnelStreamBufferFits(buf) && sbufGetLength(buf) == n + length + 2 &&
+                       memcmp(bytes, prefix, n) == 0 && bytes[n] == 'D' &&
                        memcmp(bytes + n + length - 1, "D\r\n", 3) == 0,
                    "large response changed chunk framing or body");
         response_order.length -= length;
@@ -829,7 +855,7 @@ static void caseQueuedResponse(void)
         }
         tunnelReleaseDownstreamInput(fixture.http, fixture.line);
         httpTestSettle(fixture.env.loop);
-        twfRequire(response_order.writes == 6 && ! response_order.length, "response drain missed a handoff");
+        twfRequire(response_order.writes == 7 && ! response_order.length, "response drain missed a handoff");
         twfRequire(lineIsAlive(fixture.line) && ! fixture.trace.prev_finish && ! fixture.trace.next_finish,
                    "ready response was charged against the startup queue");
         bufferbudgetAssertEmpty(&ls->pending_down_budget);
@@ -904,7 +930,7 @@ static void caseBlockedWireResponse(bool finish)
     {
         tunnelReleaseDownstreamInput(fixture.prev, fixture.line);
         httpTestSettle(fixture.env.loop);
-        twfRequire(response_order.writes == 8 && response_order.length == 0, "wire lost a chunk");
+        twfRequire(response_order.writes == 9 && response_order.length == 0, "wire lost a chunk");
         twfRequire(tunnelConsumerPaused(fixture.next, fixture.line, false),
                    "last-write Pause escaped the local output hold");
         tunnelReleaseDownstreamInput(fixture.prev, fixture.line);
@@ -1202,6 +1228,12 @@ int main(void)
     caseChunkedSuffixTailroom(0, false, true, false);
     caseChunkedSuffixTailroom(1, true, false, true);
     caseChunkedSuffixTailroom(0, false, true, true);
+    for (unsigned split = 0; split < 2; ++split)
+    {
+        caseChunkHandoff(split, 0, kTunnelStreamHandoffCharge);
+        caseChunkHandoff(split, 1, kTunnelStreamHandoffCharge);
+        caseChunkHandoff(split, 0, kTunnelStreamHandoffCharge + kSbufAllocationAlignment);
+    }
     caseDirectResponseReentry();
     caseQueuedResponse();
     caseBlockedWireResponse(false);

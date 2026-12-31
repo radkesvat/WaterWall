@@ -12,6 +12,12 @@
 #include "ObfuscatorServer/interface.h"
 #include "fixtures/managed_lines.h"
 
+/* Fifteen full records and one shorter record exactly fill a 1 MiB handoff. */
+enum
+{
+    kExactBatchInput = (1U << 20) - 16U * 5U
+};
+
 static node_t makeNode(bool server, cJSON *settings)
 {
     node_t node = server ? nodeObfuscatorServerGet() : nodeObfuscatorClientGet();
@@ -65,6 +71,7 @@ static input_result_t captureWire(tunnel_t *t, line_t *l, input_t *input)
 static input_result_t receive(tunnel_t *t, line_t *l, input_t *input)
 {
     sbuf_t *buf = inputTake(input);
+    twfRequire(tunnelStreamBufferFits(buf), "decoded aggregate exceeded the handoff limit");
     twfRequire(! sbufGetRecalculateChecksum(buf), "stream decoder acquired a packet checksum request");
     const uint8_t *p = sbufGetRawPtr(buf);
     for (uint32_t i = 0; i < sbufGetLength(buf); ++i)
@@ -97,10 +104,13 @@ static input_result_t receive(tunnel_t *t, line_t *l, input_t *input)
 
 static uint32_t validateRecords(const sbuf_t *encoded, uint32_t plaintext_offset)
 {
+    twfRequire(sbufGetLength(encoded) <= kTunnelPayloadHandoffBytes && tunnelStreamBufferFits(encoded),
+               "encoded aggregate exceeded the wire or backing limit");
     uint32_t       offset = 0;
     const uint8_t *p      = sbufGetRawPtr(encoded);
     while (offset < sbufGetLength(encoded))
     {
+        twfRequire(plaintext_offset % UINT16_MAX == 0, "aggregate split changed a record boundary");
         twfRequire(sbufGetLength(encoded) - offset >= 5, "truncated record header");
         twfRequire(p[offset] == 23 && p[offset + 1] == 3 && p[offset + 2] == 3, "invalid TLS-like header");
         uint32_t body = ((uint32_t) p[offset + 3] << 8) | p[offset + 4];
@@ -117,11 +127,11 @@ static uint32_t validateRecords(const sbuf_t *encoded, uint32_t plaintext_offset
 
 static input_result_t receiveEncodedBatch(tunnel_t *t, line_t *l, input_t *input)
 {
-    discard        t;
-    sbuf_t        *encoded = inputTake(input);
-    const uint32_t end     = validateRecords(encoded, received);
-    twfRequire(end > received && end - received <= kTunnelPayloadHandoffBytes,
-               "large encoded handoff exceeded the stream limit");
+    discard t;
+    sbuf_t *encoded = inputTake(input);
+    twfRequire(received == calls * 15U * UINT16_MAX, "non-final batch did not pack all full records");
+    const uint32_t end = validateRecords(encoded, received);
+    twfRequire(end > received, "empty batch during a large encode");
     ++calls;
     received = end;
     lineReuseBuffer(l, encoded);
@@ -181,6 +191,8 @@ static void runCase(bool reverse, uint32_t length, uint32_t fragment, uint32_t h
         else
             twfRequire((uintptr_t) wire != input_identity, "encoder reused input without room for every record header");
         twfRequire(validateRecords(wire, 0) == length, "encoder changed aggregate length");
+        if (length == kExactBatchInput)
+            twfRequire(sbufGetLength(wire) == kTunnelPayloadHandoffBytes, "exact wire fit left space unused");
         received = calls  = 0;
         pause_on_delivery = fragment == 0;
         sbuf_t *encoded   = wire;
@@ -479,24 +491,34 @@ static void testLargeDeliveries(bool server, uint32_t ordinary_size, uint32_t sp
                        0 &&
                    lineInputCost(line, server).charge == 0,
                "Obfuscator lost a split record or reordered Est");
-    // The encoder must also split before handoff without moving XOR skip boundaries.
-    received = calls = 0;
-    input            = bufferpoolGetBestFit(env.pool, limit, 128);
-    sbufSetLength(input, limit);
-    for (uint32_t i = 0; i < limit; ++i)
-        sbufGetMutablePtr(input)[i] = pattern(i);
+    // Include a single record whose backing is too large to forward in place.
+    const struct
+    {
+        uint32_t length, capacity, batches;
+    } cases[] = {
+        {kExactBatchInput + 1U, kExactBatchInput + 1U, 2},
+        {kTunnelPayloadHandoffBytes, kTunnelPayloadHandoffBytes, 2},
+        {limit, limit, 3},
+        {UINT16_MAX, limit, 1},
+    };
     if (server)
-    {
         prev->fnPayloadD = receiveEncodedBatch;
-        tunnelDownstreamPayload(t, line, input);
-    }
     else
-    {
         next->fnPayloadU = receiveEncodedBatch;
-        tunnelUpstreamPayload(t, line, input);
+    for (size_t i = 0; i < ARRAY_SIZE(cases); ++i)
+    {
+        received = calls = 0;
+        input            = bufferpoolGetBestFit(env.pool, cases[i].capacity, 128);
+        sbufSetLength(input, cases[i].length);
+        for (uint32_t j = 0; j < cases[i].length; ++j)
+            sbufGetMutablePtr(input)[j] = pattern(j);
+        if (server)
+            tunnelDownstreamPayload(t, line, input);
+        else
+            tunnelUpstreamPayload(t, line, input);
+        twfRequire(calls == cases[i].batches && received == cases[i].length && ! lineInputCost(line, ! server).charge,
+                   "encoded batch count, bytes or retained storage changed");
     }
-    twfRequire(calls == 3 && received == limit && ! lineInputCost(line, ! server).charge,
-               "large application input was lost or retained");
 
     twfRequire(lineTryRebindBudget(t, line, server, NULL, 1), "failed to install tight line ceiling");
     input = bufferpoolGetSmallBuffer(env.pool);
@@ -692,7 +714,7 @@ int main(void)
     twfRequire(frandGlobalInit(), "random initialization failed");
     testPacketClonePadding(false);
     testPacketClonePadding(true);
-    const uint32_t lengths[] = {65534, 65535, 65536, SPLICE_PAYLOAD_LIMIT};
+    const uint32_t lengths[] = {65534, 65535, 65536, kExactBatchInput};
     for (unsigned direction = 0; direction < 2; ++direction)
         for (unsigned i = 0; i < 4; ++i)
         {
@@ -709,12 +731,12 @@ int main(void)
         }
         runCase(direction != 0, 128, 1, 128);
         for (interruption = 1; interruption <= 5; ++interruption)
-            runCase(direction != 0, SPLICE_PAYLOAD_LIMIT, 0, 128);
+            runCase(direction != 0, kExactBatchInput, 0, 128);
         interruption = 0;
     }
     pool_size = 32768;
-    runCase(false, SPLICE_PAYLOAD_LIMIT, 65521, 128);
-    runCase(true, SPLICE_PAYLOAD_LIMIT, 65521, 128);
+    runCase(false, kExactBatchInput, 65521, 128);
+    runCase(true, kExactBatchInput, 65521, 128);
     for (unsigned server = 0; server < 2; ++server)
     {
         testDatagrams(server != 0, false);

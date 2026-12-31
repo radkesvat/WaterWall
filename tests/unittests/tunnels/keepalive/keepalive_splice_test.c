@@ -160,6 +160,7 @@ static input_result_t captureWire(tunnel_t *t, line_t *l, input_t *input)
 {
     sbuf_t *buf = inputTake(input);
     discard t;
+    twfRequire(tunnelStreamBufferFits(buf), "KeepAlive exceeded the stream handoff limit");
     if (expected_identity != NULL)
         twfRequire(buf == expected_identity, "encoder replaced a complete splice body");
     if (require_splice)
@@ -910,8 +911,13 @@ static void testWatchdogSettings(void)
 
 static void testLargeFrameBoundaries(void)
 {
-    const uint32_t lengths[] = {
-        kExpectedChunkBytes - 1, kExpectedChunkBytes, kExpectedChunkBytes + 1, 2 * kExpectedChunkBytes + 17};
+    // At exactly two chunks the second full body has recovered the
+    // first chunk's space. It cannot count those bytes as header padding.
+    const uint32_t lengths[] = {kExpectedChunkBytes - 1,
+                                kExpectedChunkBytes,
+                                kExpectedChunkBytes + 1,
+                                2 * kExpectedChunkBytes,
+                                2 * kExpectedChunkBytes + 17};
     for (unsigned test = 0; test < ARRAY_SIZE(lengths); ++test)
     {
         setup();

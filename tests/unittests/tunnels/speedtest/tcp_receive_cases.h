@@ -2,6 +2,19 @@
 
 #include "tunnel_admission.h"
 
+/* A full DATA piece uses the same allocation whether or not it carries
+ * the header. Check this at the receiver after any queued handoff. */
+static void requireDataPiece(line_t *line, const sbuf_t *buf, size_t body, size_t header)
+{
+    buffer_pool_t    *pool = lineGetBufferPool(line);
+    buffer_pool_fit_t fit;
+    twfRequire(bufferpoolQueryBestFit(pool, body, bufferpoolGetLargeBufferPadding(pool), &fit) &&
+                   sbufGetInitialHeadroom(buf) == fit.left_padding &&
+                   sbufGetHeadroom(buf) + header == fit.left_padding && sbufGetLength(buf) == body + header &&
+                   sbufGetQueueCharge(buf) == fit.allocation_charge && tunnelStreamBufferFits(buf),
+               "DATA piece exceeded the body allocation or misplaced its header");
+}
+
 // Start with warmup 0. Include measured DATA 0 unless testing the next warmup.
 // Check the next frame before any later DATA or REPORT could hide a premature END.
 typedef enum

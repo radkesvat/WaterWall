@@ -159,6 +159,7 @@ void muxReactiveDeliver(mux_line_t *parent, sbuf_t *buf)
     mux_parent_state_t *state = parent->parent_state;
     if (state->pressure.output)
         muxPressureReactivePop(&state->pressure, buf);
+    buf = muxPrepareHandoff(lineGetBufferPool(parent->l), buf);
     if (muxToCarrierUpstream(parent))
         tunnelNextUpstreamPayload(parent->t, parent->l, buf);
     else

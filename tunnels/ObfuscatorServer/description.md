@@ -183,8 +183,8 @@ This node explicitly disables splice for the entire chain through
 | `required_padding_left` | `5` bytes |
 
 On a framed TCP stream each record carries at most 65,535 body bytes.
-XOR and skip apply per record. The encoder groups up to 1 MiB of data
-plus headers per delivery and splits larger inputs at record boundaries.
+XOR and skip apply per record. The encoder groups whole records into
+deliveries of at most 1 MiB, including all five-byte headers.
 The decoder forwards complete records in order, grouped into at most
 1 MiB of plaintext per delivery. WaterWall keeps any incomplete record
 in the shared line budget. Invalid framing, a required storage refusal or

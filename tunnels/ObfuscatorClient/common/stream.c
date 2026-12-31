@@ -3,24 +3,12 @@
 
 void obfuscatorclientEncodeStream(tunnel_t *t, line_t *l, input_t *input)
 {
-    const obfuscatorclient_tstate_t *ts = tunnelGetState(t);
-    while (inputHasItem(input))
+    const obfuscatorclient_tstate_t *ts     = tunnelGetState(t);
+    sbuf_t                          *source = inputTake(input);
+    while (source)
     {
-        sbuf_t *buf = inputLength(input) > kTunnelPayloadHandoffBytes
-                          ? streamTakeBytes(inputStream(input), kObfuscatorWholeRecords)
-                          : inputTake(input);
-        if (! buf)
-            return;
-        const size_t incoming_bytes = sbufGetLength(buf);
-        sbuf_t      *out            = obfuscatorEncodeStream(lineGetBufferPool(l), buf, ts->skip, ts->xor_key);
-        if (! out)
-        {
-            LOGW(
-                "ObfuscatorClient: closing connection: encoded aggregate allocation geometry refused (input_bytes=%zu)",
-                incoming_bytes);
-            tunnelFailLine(t, l);
-            return;
-        }
+        sbuf_t *out = obfuscatorTakeEncodedBatch(lineGetBufferPool(l), &source, ts->skip, ts->xor_key);
+        assert(tunnelStreamBufferFits(out));
         tunnelNextUpstreamPayload(t, l, out);
     }
 }

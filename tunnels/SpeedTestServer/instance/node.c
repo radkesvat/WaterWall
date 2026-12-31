@@ -10,7 +10,7 @@ node_t nodeSpeedTestServerGet(void)
              .version               = 0001,
              .createHandle          = speedtestserverTunnelCreate,
              .flags                 = kNodeFlagChainEnd | kNodeFlagSupportsSplice,
-             .required_padding_left = 0,
+             .required_padding_left = kSpeedTestServerFrameHeaderSize,
              .layer_group           = kNodeLayer4,
              .layer_group_next_node = kNodeLayerNone,
              .layer_group_prev_node = kNodeLayer4,

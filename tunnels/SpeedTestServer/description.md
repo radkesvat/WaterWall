@@ -328,4 +328,4 @@ Source-backed metadata:
 | `layer_group` | `kNodeLayer4` |
 | `layer_group_prev_node` | `kNodeLayer4` |
 | `layer_group_next_node` | `kNodeLayerNone` |
-| `required_padding_left` | `0` bytes |
+| `required_padding_left` | `48` bytes for the header on the first piece of each DATA frame |

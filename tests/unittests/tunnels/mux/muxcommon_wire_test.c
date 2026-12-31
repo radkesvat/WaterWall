@@ -706,6 +706,28 @@ static void testEncodingAndOwnership(buffer_pool_t *pool)
     require(encoded == input, "in-place encode did not return its input");
     bufferpoolReuseBuffer(pool, encoded);
 
+    // Both allocations have plenty of physical room for Open and Data.
+    // One would put the headers inside a full body, the other would pin
+    // more storage than one handoff permits.
+    for (unsigned recovered = 0; recovered < 2; ++recovered)
+    {
+        const size_t body = recovered ? kMuxMaxDataFrameLength : 1;
+        input             = sbufCreateWithPadding(recovered ? body + 16 : kTunnelStreamHandoffCharge, 32);
+        sbufSetLength(input, body + 16);
+        sbufShiftRight(input, 16);
+        memorySet(sbufGetMutablePtr(input), 'M', body);
+        mux_encoding_t measured;
+        require(muxMeasureEncoding(pool, input, true, &measured) == kMuxEncodeSuccess,
+                "Mux cannot measure the staged frame");
+        encoded = muxEncodeSingle(pool, input, kTestCid, true);
+        require(sbufGetQueueCharge(encoded) == measured.charge, "Mux changed a staged allocation charge");
+        encoded = muxPrepareHandoff(pool, encoded);
+        require(tunnelStreamBufferFits(encoded) && sbufGetLength(encoded) == body + 16 &&
+                    sbufGetRawPtr(encoded)[16] == 'M' && sbufGetRawPtr(encoded)[body + 15] == 'M',
+                "Mux changed a frame or exceeded its handoff limit");
+        bufferpoolReuseBuffer(pool, encoded);
+    }
+
     input = sbufCreateWithPadding(1, 0);
     sbufSetLength(input, 1);
     *sbufGetMutablePtr(input) = patternByte(0);
@@ -1146,6 +1168,21 @@ int main(void)
     testEncodingAndOwnership(test_pool.pool);
 
     testPoolDestroy(&test_pool);
+    // Custom tiers can be unordered. The medium tier can be the first
+    // eligible choice even though it is larger than a stream handoff.
+    test_pool          = testPoolCreateWithSizes(kTestLargeBufferSize, 4U << 20, 32);
+    const size_t body  = 2 * kTestLargeBufferSize;
+    sbuf_t      *input = makePayload(test_pool.pool, body);
+    require(sbufGetQueueCharge(input) > kTunnelStreamHandoffCharge, "expected oversized medium tier");
+    sbuf_t *frame = muxEncodeSingle(test_pool.pool, input, kTestCid, true);
+    frame         = muxPrepareHandoff(test_pool.pool, frame);
+    frame_view_t views[2];
+    require(tunnelStreamBufferFits(frame) && parseFrames(frame, views, 2) == 2,
+            "custom pool exceeded the frame storage limit or lost Open");
+    requirePayload(views, 2, 1, body);
+    bufferpoolReuseBuffer(test_pool.pool, frame);
+    testPoolDestroy(&test_pool);
+
     test_pool = testPoolCreateWithSizes(LARGE_BUFFER_SIZE_RAM_LOW, MEDIUM_BUFFER_SIZE_RAM_LOW, 32);
 #if WW_HAVE_SPLICE
     testMaximumMixedFrame(test_pool.pool, false);
