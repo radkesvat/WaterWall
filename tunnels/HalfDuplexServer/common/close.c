@@ -44,7 +44,7 @@ bool halfduplexserverTakeDetachedUpload(tunnel_t *t, line_t *line, buffer_queue_
     stream_input_t *stream = inputStream(tunnelInput(t, line, true));
     while (streamAvailable(stream))
     {
-        sbuf_t *piece = streamTakeBytes(stream, MIN_SIZE(streamAvailable(stream), kTunnelPayloadHandoffBytes));
+        sbuf_t *piece = streamTakeHandoff(stream);
         if (! piece)
             return false;
         if (! bufferqueueTryPushBack(queue, &piece))

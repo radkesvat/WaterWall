@@ -99,8 +99,7 @@ bool realityserverFlushBufferedToDestination(tunnel_t *t, line_t *l)
     stream_input_t *stream = inputStream(input);
     while (inputHasItem(input))
     {
-        const size_t count   = min(streamAvailable(stream), kTunnelPayloadHandoffBytes);
-        sbuf_t      *pending = count ? streamTakeBytes(stream, count) : inputTake(input);
+        sbuf_t *pending = streamAvailable(stream) ? streamTakeHandoff(stream) : streamTakeBody(input, 0);
         if (! pending || ! realityserverForwardToDestination(t, l, pending))
             return false;
     }

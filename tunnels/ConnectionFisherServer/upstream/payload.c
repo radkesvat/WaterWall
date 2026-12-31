@@ -15,7 +15,7 @@ input_result_t connectionfisherserverTunnelUpstreamPayload(tunnel_t *t, line_t *
     tunnelNextUpstreamInit(t, l);
     while (streamAvailable(stream))
     {
-        sbuf_t *body = streamTakeBytes(stream, min(streamAvailable(stream), (size_t) kTunnelPayloadHandoffBytes));
+        sbuf_t *body = streamTakeHandoff(stream);
         if (! body)
             return kInputReady;
         tunnelNextUpstreamPayload(t, l, body);

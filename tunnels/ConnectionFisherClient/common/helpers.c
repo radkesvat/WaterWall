@@ -297,7 +297,7 @@ static void selectChild(tunnel_t *t, line_t *child, stream_input_t *stream)
      * request induced by the owner or the independent backlog producer. */
     while (streamAvailable(stream))
     {
-        sbuf_t *body = streamTakeBytes(stream, min(streamAvailable(stream), (size_t) kTunnelPayloadHandoffBytes));
+        sbuf_t *body = streamTakeHandoff(stream);
         if (! body)
             return;
         tunnelPrevDownstreamPayload(t, main_line, body);

@@ -114,7 +114,7 @@ bool routerinputReplay(router_input_t *input, tunnel_t *t, line_t *line, tunnel_
         stream_input_t *stream = inputStream(tunnelInput(t, line, true));
         while (streamAvailable(stream))
         {
-            sbuf_t *out = streamTakeBytes(stream, min(streamAvailable(stream), (size_t) kTunnelPayloadHandoffBytes));
+            sbuf_t *out = streamTakeHandoff(stream);
             if (! out)
                 return false;
             tunnelUpstreamPayload(entry, line, out);

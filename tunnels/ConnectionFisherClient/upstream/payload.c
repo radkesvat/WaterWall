@@ -45,7 +45,7 @@ input_result_t connectionfisherclientTunnelUpstreamPayload(tunnel_t *t, line_t *
 
     // Submit one bounded piece per delivery turn. The final confirmation
     // also runs through this callback, then WW can replay later uploads.
-    sbuf_t *piece = streamTakeBytes(stream, min(streamAvailable(stream), (size_t) kTunnelPayloadHandoffBytes));
+    sbuf_t *piece = streamTakeHandoff(stream);
     if (! piece)
         return kInputReady;
     if (tunnelSubmitPayload(t, winner, true, piece, NULL, NULL) == kTunnelPayloadRefused)

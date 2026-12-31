@@ -5,6 +5,7 @@
  */
 
 #include "tunnel.h"
+#include "tunnel_stream.h"
 
 /**
  * @brief Create a new pipeline tunnel.
@@ -83,7 +84,7 @@ static inline bool pipeReplayUpstreamInput(tunnel_t *child, line_t *line, stream
     streamDiscardEmpty(stream);
     while (streamAvailable(stream))
     {
-        sbuf_t *piece = streamTakeBytes(stream, MIN_SIZE(streamAvailable(stream), kTunnelPayloadHandoffBytes));
+        sbuf_t *piece = streamTakeHandoff(stream);
         if (! piece || ! pipeReplayUpstreamPayload(child, line, piece))
             return false;
     }

@@ -29,8 +29,7 @@ static fallback_replay_result_e discardBatch(tunnel_t *owner, line_t *line)
 static bool sendPiece(tunnel_t *owner, line_t *line, input_t *input)
 {
     stream_input_t *stream = inputStream(input);
-    const size_t    amount = min(streamAvailable(stream), kTunnelPayloadHandoffBytes);
-    sbuf_t         *piece  = amount ? streamTakeBytes(stream, amount) : inputTake(input);
+    sbuf_t         *piece  = streamAvailable(stream) ? streamTakeHandoff(stream) : streamTakeBody(input, 0);
     if (piece == NULL)
         return false;
     tunnelNextUpstreamPayload(owner, line, piece);

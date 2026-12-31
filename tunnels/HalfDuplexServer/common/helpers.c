@@ -108,7 +108,9 @@ static void replayStartup(void *userdata)
             discard    waiting;
             return;
         }
-        sbuf_t *buf = tunnelPopStreamPiece(main, &ls->detached);
+        // Finish already cut the sealed queue into padded handoffs.
+        sbuf_t *buf = bufferqueuePopFront(&ls->detached);
+        assert(tunnelStreamBufferFits(buf));
         bytes += sbufGetLength(buf);
         if (tunnelSubmitPayload(t, main, true, buf, NULL, NULL) == kTunnelPayloadRefused)
         {

@@ -623,7 +623,7 @@ void softiplimiterHandleInitialPayload(tunnel_t *t, line_t *l, input_t *input)
     }
 
     // Send the original prefix and coalesced tail before queued input.
-    sbuf_t *first = streamTakeBytes(stream, min(available, (size_t) kTunnelPayloadHandoffBytes));
+    sbuf_t *first = streamTakeHandoff(stream);
     if (! first)
         return;
     // Both admission and passthrough submit Init, but only admitted lines track a table row.
