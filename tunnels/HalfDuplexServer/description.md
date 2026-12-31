@@ -163,24 +163,20 @@ From that block it extracts:
 - the logical connection's full 128-bit pair ID
 - whether this line is the upload side or the download side
 
-The primary owns two hash maps shared by every server in its pairing group:
-
-- upload-line map
-- download-line map
-
-If the matching peer half is already waiting, the server pairs them immediately.
-
-If not, the half-connection is stored in the appropriate map until its partner arrives.
+The primary keeps one map for the entire pairing group. Each 128-bit pair ID
+can have one waiting upload or download. A second half with the same ID and
+role closes without replacing the first. The opposite role completes the pair
+on the first half's worker. A retained upload still counts as a waiting upload
+after its transport closes.
 
 #### Main line creation
 
-Once both halves are available:
+After matching, the primary `HalfDuplexServer` creates a main line on the
+worker that owns the waiting half. It links the download and any live upload
+to that line, then initializes `next`. Only the upload body goes to `next`,
+including any bytes retained after upload closure.
 
-- the primary `HalfDuplexServer` creates one main line toward its next node
-- links that main line to the upload and download transport lines
-- initializes the next node with that main line
-
-After this point, the next node sees a normal single logical line and does not need to know that it came from two transport connections.
+The next node sees one normal WaterWall line for the paired connections.
 
 #### Data flow direction
 
@@ -215,8 +211,8 @@ This is an important implementation detail because the two halves may not land o
 
 Each server retains its own PipeTunnel wrapper. Cross-worker handoff uses the
 arriving half's wrapper, and callbacks to a transport return through that half's
-original server and branch. The primary owns the matching tables and main line;
-responses use the download branch, while service-side pressure reaches the upload
+original server and branch. The primary owns the map and main line.
+Responses use the download branch, while service-side pressure reaches the upload
 branch. All branches belong to one assembled topology for line state, padding,
 layer checks and lifecycle handling.
 

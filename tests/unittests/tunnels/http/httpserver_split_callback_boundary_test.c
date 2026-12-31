@@ -418,28 +418,48 @@ static input_result_t waitingBody(tunnel_t *t, line_t *l, input_t *input)
     --waiting_depth;
     return kInputReady;
 }
+
+static void fixtureSetupSplitPairing(httpserver_split_callback_fixture_t *fixture)
+{
+    fixtureSetup(fixture);
+    httpserver_tstate_t *ts   = tunnelGetState(fixture->http);
+    ts->split_upload_method   = (char *) "POST";
+    ts->split_download_method = (char *) "GET";
+    ts->split_upload_path     = (char *) "/upload";
+    ts->split_download_path   = (char *) "/download";
+    ts->split_id_name         = (char *) "id";
+    ts->split_direction_name  = (char *) "direction";
+    ts->split_upload_value    = (char *) "upload";
+    ts->split_download_value  = (char *) "download";
+    ts->status_code           = 200;
+    ts->split_pending         = hmap_httpserver_split_t_init();
+    mutexInit(&ts->split_mutex);
+}
+
+static void fixtureTeardownSplitPairing(httpserver_split_callback_fixture_t *fixture)
+{
+    httpserver_tstate_t *ts = tunnelGetState(fixture->http);
+    twfRequire(hmap_httpserver_split_t_size(&ts->split_pending) == 0, "retained a matched or departed split half");
+    hmap_httpserver_split_t_drop(&ts->split_pending);
+    mutexDestroy(&ts->split_mutex);
+    fixtureTeardown(fixture);
+}
+
+static bool splitWaiting(const httpserver_tstate_t *ts, const char *id, const httpserver_lstate_t *ls,
+                         httpserver_split_role_t role)
+{
+    const http1_span_t                 key = {id, strlen(id)};
+    const hmap_httpserver_split_t_iter it  = hmap_httpserver_split_t_find(&ts->split_pending, key);
+    return it.ref && it.ref->second == ls && ls->split_role == role;
+}
+
 static void caseWaitingBoundary(uint32_t large, uint32_t length, bool append, bool bypass, bool complete_tail)
 {
     g_pool_size = large;
     httpserver_split_callback_fixture_t fixture;
-    fixtureSetup(&fixture);
+    fixtureSetupSplitPairing(&fixture);
     httpserver_tstate_t *ts             = tunnelGetState(fixture.http);
-    ts->h1_transport_mode               = kHttpH1TransportSplit;
-    ts->split_upload_method             = (char *) "POST";
-    ts->split_download_method           = (char *) "GET";
-    ts->split_upload_path               = (char *) "/upload";
-    ts->split_download_path             = (char *) "/download";
-    ts->split_id_name                   = (char *) "id";
-    ts->split_direction_name            = (char *) "direction";
-    ts->split_upload_value              = (char *) "upload";
-    ts->split_download_value            = (char *) "download";
-    ts->status_code                     = 200;
     ts->no_split_upload_buffering_limit = bypass;
-    ts->split_upload_map                = hmap_httpserver_split_t_init();
-    ts->split_download_map              = hmap_httpserver_split_t_init();
-    mutexInit(&ts->split_upload_map_mutex);
-    mutexInit(&ts->split_download_map_mutex);
-    ts->split_maps_initialized = true;
     fixture.prev->fnFinishD    = recordOwnedTransportFinish;
     fixture.next->fnPayloadU = waitingBody;
     fixture.next->fnFinishU    = callbackCaptureFinish;
@@ -506,49 +526,8 @@ static void caseWaitingBoundary(uint32_t large, uint32_t length, bool append, bo
         releaseClosedTransport(download);
     }
     releaseClosedTransport(upload);
-    twfRequire(hmap_httpserver_split_t_size(&ts->split_upload_map) == 0 &&
-                   hmap_httpserver_split_t_size(&ts->split_download_map) == 0,
-               "retained a matched or departed split half");
-    hmap_httpserver_split_t_drop(&ts->split_upload_map);
-    hmap_httpserver_split_t_drop(&ts->split_download_map);
-    mutexDestroy(&ts->split_upload_map_mutex);
-    mutexDestroy(&ts->split_download_map_mutex);
-    fixtureTeardown(&fixture);
+    fixtureTeardownSplitPairing(&fixture);
     g_pool_size = kTestLargeBufferSize;
-}
-
-static void fixtureSetupSplitPairing(httpserver_split_callback_fixture_t *fixture)
-{
-    fixtureSetup(fixture);
-    httpserver_tstate_t *ts   = tunnelGetState(fixture->http);
-    ts->h1_transport_mode     = kHttpH1TransportSplit;
-    ts->split_upload_method   = (char *) "POST";
-    ts->split_download_method = (char *) "GET";
-    ts->split_upload_path     = (char *) "/upload";
-    ts->split_download_path   = (char *) "/download";
-    ts->split_id_name         = (char *) "id";
-    ts->split_direction_name  = (char *) "direction";
-    ts->split_upload_value    = (char *) "upload";
-    ts->split_download_value  = (char *) "download";
-    ts->status_code           = 200;
-    ts->split_upload_map      = hmap_httpserver_split_t_init();
-    ts->split_download_map    = hmap_httpserver_split_t_init();
-    mutexInit(&ts->split_upload_map_mutex);
-    mutexInit(&ts->split_download_map_mutex);
-    ts->split_maps_initialized = true;
-}
-
-static void fixtureTeardownSplitPairing(httpserver_split_callback_fixture_t *fixture)
-{
-    httpserver_tstate_t *ts = tunnelGetState(fixture->http);
-    twfRequire(hmap_httpserver_split_t_size(&ts->split_upload_map) == 0 &&
-                   hmap_httpserver_split_t_size(&ts->split_download_map) == 0,
-               "retained a matched or departed split half");
-    hmap_httpserver_split_t_drop(&ts->split_upload_map);
-    hmap_httpserver_split_t_drop(&ts->split_download_map);
-    mutexDestroy(&ts->split_upload_map_mutex);
-    mutexDestroy(&ts->split_download_map_mutex);
-    fixtureTeardown(fixture);
 }
 
 typedef enum
@@ -648,8 +627,8 @@ static void caseSplitFraming(const char *wire, size_t length, size_t split, requ
         requireNoNextCallbacks(&fixture.next_capture, "invalid split framing reached the service");
         releaseClosedTransport(upload);
         twfRequire(stringStartsWith((const char *) bytes, "HTTP/1.1 400 "), "split omitted Bad Request");
-        twfRequire(lineIsAlive(download) && hmap_httpserver_split_t_size(&ts->split_download_map) == 1 &&
-                       hmap_httpserver_split_t_size(&ts->split_upload_map) == 0 &&
+        twfRequire(lineIsAlive(download) && hmap_httpserver_split_t_size(&ts->split_pending) == 1 &&
+                       splitWaiting(ts, "pair", lineGetState(download, fixture.http), kHttpServerSplitRoleDownload) &&
                        list_empty(&ts->split_workers[0].pending_close),
                    "rejected upload changed the waiting download or left pending work");
         finishOwnedTransport(fixture.prev, download);
@@ -716,9 +695,11 @@ static void caseUnmatchedDeparture(bool upload, bool owner_timeout)
     submitSplitRequest(fixture.http, duplicate, request);
     twfReleaseObservedLine(duplicate);
     requireNoNextCallbacks(&fixture.next_capture, "unmatched request reached a service");
-    twfRequire(hmap_httpserver_split_t_size(&ts->split_upload_map) == (upload ? 1 : 0) &&
-                   hmap_httpserver_split_t_size(&ts->split_download_map) == (upload ? 0 : 1) &&
-                   lineCanStartWork(waiting, fixture.http),
+    twfRequire(lineCanStartWork(waiting, fixture.http) && hmap_httpserver_split_t_size(&ts->split_pending) == 1 &&
+                   splitWaiting(ts,
+                                "half",
+                                lineGetState(waiting, fixture.http),
+                                upload ? kHttpServerSplitRoleUpload : kHttpServerSplitRoleDownload),
                "duplicate displaced the waiting half");
 
     /* Timeout belongs to the transport. Its terminal callback is independent
@@ -868,15 +849,24 @@ static void caseSplitIdentifier(http_split_placement_t placement, bool upload_fi
     id[sizeof(id) - 2] = upload_first ? 'A' : '\0';
     line_t *other      = submitSplitId(&fixture, ! upload_first, id);
     requireNoNextCallbacks(&fixture.next_capture, "different split IDs were paired by their common prefix");
-    twfRequire(hmap_httpserver_split_t_size(&ts->split_upload_map) == 1 &&
-                   hmap_httpserver_split_t_size(&ts->split_download_map) == 1,
-               "different split IDs did not retain both waiting halves");
+    // Grow the shared map while both roles borrow their IDs. One will pair and the other will close unmatched.
+    const isize_t capacity = hmap_httpserver_split_t_capacity(&ts->split_pending);
+    twfRequire(hmap_httpserver_split_t_reserve(&ts->split_pending, capacity + 1) &&
+                   hmap_httpserver_split_t_capacity(&ts->split_pending) > capacity,
+               "could not grow the split map with both halves waiting");
     const httpserver_lstate_t *first_ls = lineGetState(first, fixture.http);
     const httpserver_lstate_t *other_ls = lineGetState(other, fixture.http);
+    twfRequire(
+        hmap_httpserver_split_t_size(&ts->split_pending) == 2 &&
+            splitWaiting(ts, id, other_ls, upload_first ? kHttpServerSplitRoleDownload : kHttpServerSplitRoleUpload),
+        "different split IDs did not retain both waiting halves");
     twfRequire(! httpserverSplitIdEqual(&first_ls->split_waiting_id, &other_ls->split_waiting_id),
                "split key equality ignored the full length or the last byte");
     id[sizeof(id) - 2] = 'a';
-    line_t *match      = submitSplitId(&fixture, ! upload_first, id);
+    line_t *duplicate  = submitSplitId(&fixture, upload_first, id);
+    releaseClosedTransport(duplicate);
+    requireNoNextCallbacks(&fixture.next_capture, "duplicate split ID paired two halves with the same role");
+    line_t *match = submitSplitId(&fixture, ! upload_first, id);
     twfRequireEqualText(fixture.next_capture.events, "I", "an exact split ID did not start one service");
     const httpserver_lstate_t *main = lineGetState(fixture.next_capture.lines[0], fixture.http);
     twfRequire(main->split_upload_line == (upload_first ? first : match) &&
@@ -1763,32 +1753,17 @@ static void caseMigrationReplay(bool large, bool paused, migration_result_t resu
 {
     twfSetCase("HttpServer split migration preserves the full cursor in bounded pieces");
     httpserver_split_callback_fixture_t fixture;
-    fixtureSetup(&fixture);
-    httpserver_tstate_t *ts   = tunnelGetState(fixture.http);
-    ts->h1_transport_mode     = kHttpH1TransportSplit;
-    ts->split_upload_method   = (char *) "POST";
-    ts->split_download_method = (char *) "GET";
-    ts->split_upload_path     = (char *) "/upload";
-    ts->split_download_path   = (char *) "/download";
-    ts->split_id_name         = (char *) "id";
-    ts->split_direction_name  = (char *) "direction";
-    ts->split_upload_value    = (char *) "upload";
-    ts->split_download_value  = (char *) "download";
-    ts->split_upload_map      = hmap_httpserver_split_t_init();
-    ts->split_download_map    = hmap_httpserver_split_t_init();
-    mutexInit(&ts->split_upload_map_mutex);
-    mutexInit(&ts->split_download_map_mutex);
-
-    ts->split_maps_initialized = true;
-    line_t *upload             = fixtureCreateInitializedLine(&fixture);
-    /* Only worker identity is read under the matching-map lock. This
-     * intercepted transfer never dispatches on the remote placeholder. */
+    fixtureSetupSplitPairing(&fixture);
+    httpserver_tstate_t *ts     = tunnelGetState(fixture.http);
+    line_t              *upload = fixtureCreateInitializedLine(&fixture);
+    /* Matching reads the waiting role and worker under the mutex.
+     * This intercepted transfer never dispatches on the remote placeholder. */
     line_t              remote    = {.wid = 1};
     httpserver_lstate_t remote_ls = {
         .line = &remote, .split_role = kHttpServerSplitRoleDownload, .split_download_line = &remote};
     const http1_span_t                   id = {"remote", 6};
     const hmap_httpserver_split_t_result result_entry =
-        hmap_httpserver_split_t_emplace(&ts->split_download_map, id, &remote_ls);
+        hmap_httpserver_split_t_emplace(&ts->split_pending, id, &remote_ls);
     twfRequire(result_entry.inserted, "failed to publish remote split peer");
     remote_ls.split_waiting_id = result_entry.ref->first;
 
@@ -1830,16 +1805,13 @@ static void caseMigrationReplay(bool large, bool paused, migration_result_t resu
     twfReleaseObservedLine(upload);
     migration_capture = NULL;
     memoryFree(expected);
+    // A same-role arrival must be rejected locally even when the waiting half is remote.
+    releaseClosedTransport(submitSplitId(&fixture, false, id.data));
+    twfRequire(splitWaiting(ts, id.data, &remote_ls, kHttpServerSplitRoleDownload),
+               "migration replaced the remote half");
     remote_ls.split_waiting_id = (http1_span_t) {0};
-    twfRequire(hmap_httpserver_split_t_erase(&ts->split_download_map, id) == 1, "migration consumed the remote ID");
-    twfRequire(hmap_httpserver_split_t_size(&ts->split_upload_map) == 0 &&
-                   hmap_httpserver_split_t_size(&ts->split_download_map) == 0,
-               "retained a matched or departed split half");
-    hmap_httpserver_split_t_drop(&ts->split_upload_map);
-    hmap_httpserver_split_t_drop(&ts->split_download_map);
-    mutexDestroy(&ts->split_upload_map_mutex);
-    mutexDestroy(&ts->split_download_map_mutex);
-    fixtureTeardown(&fixture);
+    twfRequire(hmap_httpserver_split_t_erase(&ts->split_pending, id) == 1, "migration consumed the remote ID");
+    fixtureTeardownSplitPairing(&fixture);
 }
 
 static void caseParkedDownload(split_result_t result)

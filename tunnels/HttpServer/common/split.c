@@ -241,18 +241,6 @@ static bool splitMatchRequest(const httpserver_tstate_t *ts, const httpserver_sp
     return true;
 }
 
-static void splitLockMaps(httpserver_tstate_t *ts)
-{
-    mutexLock(&ts->split_upload_map_mutex);
-    mutexLock(&ts->split_download_map_mutex);
-}
-
-static void splitUnlockMaps(httpserver_tstate_t *ts)
-{
-    mutexUnlock(&ts->split_download_map_mutex);
-    mutexUnlock(&ts->split_upload_map_mutex);
-}
-
 typedef enum split_header_result_e
 {
     kSplitHeaderContinue,
@@ -280,30 +268,27 @@ static split_header_result_t splitPipeCurrentLineToWorker(tunnel_t *t, line_t *l
 
 /* Only the waiting half's worker can erase its entry. Drop the borrowed
  * span before the map releases its bytes, including on a local match. */
-static void splitEraseWaiting(hmap_httpserver_split_t *map, hmap_httpserver_split_t_iter it)
+static void splitEraseWaiting(httpserver_tstate_t *ts, hmap_httpserver_split_t_value *entry)
 {
-    it.ref->second->split_waiting_id = (http1_span_t) {0};
-    hmap_httpserver_split_t_erase_at(map, it);
+    entry->second->split_waiting_id = (http1_span_t) {0};
+    hmap_httpserver_split_t_erase_entry(&ts->split_pending, entry);
 }
 
-static void splitRemoveFromMaps(tunnel_t *t, httpserver_lstate_t *ls)
+static void splitRemoveWaiting(tunnel_t *t, httpserver_lstate_t *ls)
 {
     if (! ls->split_waiting_id.data)
         return;
 
-    httpserver_tstate_t     *ts     = tunnelGetState(t);
-    const bool               upload = ls->split_role == kHttpServerSplitRoleUpload;
-    hmap_httpserver_split_t *map    = upload ? &ts->split_upload_map : &ts->split_download_map;
-    wmutex_t                *lock   = upload ? &ts->split_upload_map_mutex : &ts->split_download_map_mutex;
-    mutexLock(lock);
-    hmap_httpserver_split_t_iter it = hmap_httpserver_split_t_find(map, ls->split_waiting_id);
-    if (UNLIKELY(! it.ref || it.ref->second != ls))
+    httpserver_tstate_t *ts = tunnelGetState(t);
+    mutexLock(&ts->split_mutex);
+    hmap_httpserver_split_t_value *entry = hmap_httpserver_split_t_get_mut(&ts->split_pending, ls->split_waiting_id);
+    if (UNLIKELY(! entry || entry->second != ls))
     {
         LOGF("HttpServer: waiting split half lost its map entry");
         abortProgramNow(1);
     }
-    splitEraseWaiting(map, it);
-    mutexUnlock(lock);
+    splitEraseWaiting(ts, entry);
+    mutexUnlock(&ts->split_mutex);
 }
 
 static void splitClearPeerReference(tunnel_t *t, line_t *peer_line, line_t *dead_line)
@@ -345,7 +330,7 @@ static void splitCloseTransport(tunnel_t *t, line_t *l, bool send_down_finish)
     httpserver_lstate_t *ls = lineGetState(l, t);
     assert(ls->line == l);
     send_down_finish = send_down_finish && ! ls->prev_finished;
-    splitRemoveFromMaps(t, ls);
+    splitRemoveWaiting(t, ls);
     splitDetachLine(t, l, ls);
     if (send_down_finish)
         tunnelCloseFrom(t, l);
@@ -565,15 +550,14 @@ bool httpserverSplitStartService(httpserver_lstate_t *upload)
 }
 
 static void splitApplyParsedHeader(line_t *l, httpserver_lstate_t *ls, size_t header_end,
-                                   const httpserver_split_request_t *info, httpserver_split_role_t role)
+                                   const httpserver_split_request_t *info)
 {
     streamConsume(inputStream(tunnelInput(ls->tunnel, l, true)), header_end);
 
     ls->runtime_proto     = kHttpServerRuntimeHttp1;
     ls->h1_headers_parsed = true;
-    ls->split_role        = role;
 
-    if (role == kHttpServerSplitRoleUpload)
+    if (ls->split_role == kHttpServerSplitRoleUpload)
     {
         ls->split_upload_line = l;
         ls->h1_body_mode      = info->framing.mode;
@@ -594,47 +578,51 @@ static split_header_result_t splitInsertOrPair(tunnel_t *t, line_t *l, size_t he
                                                const httpserver_split_request_t *info, httpserver_split_role_t role,
                                                http1_span_t id)
 {
-    httpserver_tstate_t     *ts       = tunnelGetState(t);
-    httpserver_lstate_t     *ls       = lineGetState(l, t);
-    const bool               upload   = role == kHttpServerSplitRoleUpload;
-    hmap_httpserver_split_t *opposite = upload ? &ts->split_download_map : &ts->split_upload_map;
-    hmap_httpserver_split_t *own      = upload ? &ts->split_upload_map : &ts->split_download_map;
+    httpserver_tstate_t *ts     = tunnelGetState(t);
+    httpserver_lstate_t *ls     = lineGetState(l, t);
+    const bool           upload = role == kHttpServerSplitRoleUpload;
+    line_t              *peer   = NULL;
 
-    splitLockMaps(ts);
-    hmap_httpserver_split_t_iter it = hmap_httpserver_split_t_find(opposite, id);
-    if (it.ref)
+    // Publish the role with the entry. Only the waiting worker can claim it.
+    ls->split_role = role;
+    mutexLock(&ts->split_mutex);
+    hmap_httpserver_split_t_result pending = hmap_httpserver_split_t_emplace(&ts->split_pending, id, ls);
+    if (pending.inserted)
+        ls->split_waiting_id = pending.ref->first;
+    else
     {
-        line_t     *peer     = it.ref->second->line;
-        const wid_t peer_wid = lineGetWID(peer);
+        httpserver_lstate_t *waiting = pending.ref->second;
+        if (waiting->split_role == role)
+        {
+            mutexUnlock(&ts->split_mutex);
+            LOGW("HttpServer: duplicate split %s request closed", upload ? "upload" : "download");
+            return kSplitHeaderRejected;
+        }
+        const wid_t peer_wid = lineGetWID(waiting->line);
         if (peer_wid != lineGetWID(l))
         {
-            splitUnlockMaps(ts);
+            mutexUnlock(&ts->split_mutex);
             return splitPipeCurrentLineToWorker(t, l, ls, peer_wid);
         }
-        splitEraseWaiting(opposite, it);
-        splitApplyParsedHeader(l, ls, header_end, info, role);
-        splitUnlockMaps(ts);
-        const bool ok = tunnelDispatchAdmitCallback(peer, t) && splitPair(t, upload ? l : peer, upload ? peer : l);
-        /* Once paired, leave both links intact for Abort. A malformed
-         * first body can cancel the service before its queued Init. */
-        if (! ok && ! ls->split_main_line && lineCanStartWork(peer, t))
-            tunnelFailLine(t, peer);
-        return ok ? kSplitHeaderContinue : kSplitHeaderRejected;
+        peer = waiting->line;
+        splitEraseWaiting(ts, pending.ref);
     }
+    mutexUnlock(&ts->split_mutex);
 
-    splitApplyParsedHeader(l, ls, header_end, info, role);
-    hmap_httpserver_split_t_result result = hmap_httpserver_split_t_emplace(own, id, ls);
-    if (result.inserted)
-        ls->split_waiting_id = result.ref->first;
-    splitUnlockMaps(ts);
-    if (! result.inserted)
+    // Keep the original header intact for replay when crossing workers.
+    splitApplyParsedHeader(l, ls, header_end, info);
+    if (! peer)
     {
-        LOGW("HttpServer: duplicate split %s request closed", upload ? "upload" : "download");
-        return kSplitHeaderRejected;
+        /* Pairing can happen inside the download header callback. Serialize
+         * early service output behind the complete opening header. */
+        return upload || httpserverTransportFlushPendingDown(t, l, ls) ? kSplitHeaderContinue : kSplitHeaderRejected;
     }
-    /* Pairing can happen inside the download header callback. Serialize
-     * early service output behind the complete opening header. */
-    return upload || httpserverTransportFlushPendingDown(t, l, ls) ? kSplitHeaderContinue : kSplitHeaderRejected;
+    const bool ok = tunnelDispatchAdmitCallback(peer, t) && splitPair(t, upload ? l : peer, upload ? peer : l);
+    /* Once paired, leave both links intact for Abort. A malformed
+     * first body can cancel the service before its queued Init. */
+    if (! ok && ! ls->split_main_line && lineCanStartWork(peer, t))
+        tunnelFailLine(t, peer);
+    return ok ? kSplitHeaderContinue : kSplitHeaderRejected;
 }
 
 static split_header_result_t splitHandleHeaders(tunnel_t *t, line_t *l, httpserver_lstate_t *ls)
@@ -817,7 +805,7 @@ void httpserverSplitRejectInput(tunnel_t *t, line_t *l)
 void httpserverSplitAbort(tunnel_t *t, line_t *l)
 {
     httpserver_lstate_t *ls = lineGetState(l, t);
-    splitRemoveFromMaps(t, ls);
+    splitRemoveWaiting(t, ls);
     if (ls->split_close != kHttpServerSplitCloseNone)
         return;
     line_t *peers[] = {ls->split_main_line, ls->split_upload_line, ls->split_download_line};

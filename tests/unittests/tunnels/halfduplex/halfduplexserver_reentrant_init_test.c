@@ -236,10 +236,9 @@ static tunnel_t *makeServer(tunnel_t *owner)
     ts->owner                     = owner != NULL ? owner : t;
     if (owner == NULL)
     {
-        mutexInit(&ts->pending_line_maps_mutex);
-        ts->pending_line_maps_mutex_initialized = true;
-        ts->upload_line_map                     = hmap_cons_t_with_capacity(kHmapCap);
-        ts->download_line_map                   = hmap_cons_t_with_capacity(kHmapCap);
+        mutexInit(&ts->pending_mutex);
+        ts->pending_mutex_initialized = true;
+        ts->pending                   = hmap_cons_t_with_capacity(kHmapCap);
     }
     t->required_input_upstream = kHLFDIntroSize;
     t->onLineCleanup = halfduplexserverCleanup;
@@ -754,6 +753,15 @@ static void flushLastIntro(tunnel_t *middle, line_t *line)
     }
 }
 
+static bool waitingForPeer(halfduplexserver_protocol_fixture_t *fixture, line_t *line, bool upload)
+{
+    halfduplexserver_tstate_t *ts    = tunnelGetState(fixture->halfduplex);
+    halfduplexserver_lstate_t *ls    = lineGetState(line, protocolIngress(fixture, line));
+    const hmap_cons_t_value   *entry = hmap_cons_t_get(&ts->pending, ls->pair_id);
+    return entry && entry->second == ls &&
+           ls->state == (upload ? kHalfDuplexUploadWaiting : kHalfDuplexDownloadWaiting);
+}
+
 static void caseLastIntroDuringWorkerDrain(bool late_upload)
 {
     twfSetCase("HalfDuplexServer cannot publish a service after its last worker drain");
@@ -768,7 +776,7 @@ static void caseLastIntroDuringWorkerDrain(bool late_upload)
     twfRequire(wloopRequestQuiesce(f.env.loop), "could not request stop before the first intro");
     protocolSendBytes(&f, first, intro, sizeof(intro));
     halfduplexserver_tstate_t *ts = tunnelGetState(f.halfduplex);
-    twfRequire(hmap_cons_t_size(late_upload ? &ts->download_line_map : &ts->upload_line_map) == 1,
+    twfRequire(hmap_cons_t_size(&ts->pending) == 1 && waitingForPeer(&f, first, ! late_upload),
                "first half did not wait for the late intro");
     last_intro_line                         = last;
     protocolIngress(&f, last)->prev->fnFinishU = flushLastIntro;
@@ -781,7 +789,7 @@ static void caseLastIntroDuringWorkerDrain(bool late_upload)
     last_intro_line = NULL;
     tunnelCloseFrom(f.paired_owner, first);
     twfRequire(! f.main_init_count && ! ts->workers[0].services && ! ts->workers[0].drains &&
-                   ! hmap_cons_t_size(&ts->upload_line_map) && ! hmap_cons_t_size(&ts->download_line_map),
+                   hmap_cons_t_is_empty(&ts->pending),
                "late intro reopened the drained service inventory");
     twfRequire(f.transport_finish_count == 2 && ! f.remote_finishes, "worker drain reflected a transport Finish");
     protocolFixtureTeardown(&f);
@@ -834,10 +842,7 @@ static void caseFragmentedIntroPairsAndStripsCompletePrefix(void)
     twfRequireEqualU32(fixture.forwarded_length, sizeof(payload), "upload intro bytes leaked into user payload");
     twfRequire(memoryEqual(fixture.forwarded_payload, payload, sizeof(payload)),
                "the forwarded first upload payload changed after intro removal");
-    twfRequireEqualU32(
-        (uint32_t) hmap_cons_t_size(&ts->upload_line_map), 0, "paired upload remained in the waiting map");
-    twfRequireEqualU32(
-        (uint32_t) hmap_cons_t_size(&ts->download_line_map), 0, "paired download remained in the waiting map");
+    twfRequire(hmap_cons_t_is_empty(&ts->pending), "paired transport remained in the waiting map");
 
     protocolFixtureTeardown(&fixture);
 }
@@ -874,20 +879,21 @@ static void caseSecondHalfOfPairIdParticipatesInMatching(void)
     uint8_t download_intro[kHLFDIntroSize];
     protocolBuildIntro(upload_intro, kHLFDCmdUpload, pair_id_a);
     protocolBuildIntro(download_intro, kHLFDCmdDownload, pair_id_b);
-    protocolSendBytes(&fixture, protocolCreateTransport(&fixture), upload_intro, sizeof(upload_intro));
-    protocolSendBytes(&fixture, protocolCreateTransport(&fixture), download_intro, sizeof(download_intro));
+    line_t *upload   = protocolCreateTransport(&fixture);
+    line_t *download = protocolCreateTransport(&fixture);
+    protocolSendBytes(&fixture, upload, upload_intro, sizeof(upload_intro));
+    protocolSendBytes(&fixture, download, download_intro, sizeof(download_intro));
 
     halfduplexserver_tstate_t *ts = tunnelGetState(fixture.halfduplex);
     twfRequireEqualU32(fixture.main_init_count, 0, "IDs differing only in the second 64-bit half cross-paired");
-    twfRequireEqualU32(
-        (uint32_t) hmap_cons_t_size(&ts->upload_line_map), 1, "unmatched upload was not retained independently");
-    twfRequireEqualU32(
-        (uint32_t) hmap_cons_t_size(&ts->download_line_map), 1, "unmatched download was not retained independently");
+    twfRequire(hmap_cons_t_size(&ts->pending) == 2 && waitingForPeer(&fixture, upload, true) &&
+                   waitingForPeer(&fixture, download, false),
+               "unmatched halves were not retained independently");
 
     protocolFixtureTeardown(&fixture);
 }
 
-static void caseInvalidAndDuplicateRolesCloseLocally(void)
+static void caseInvalidAndDuplicateRolesCloseLocally(bool upload)
 {
     twfSetCase("HalfDuplexServer rejects invalid and duplicate exact roles");
     halfduplexserver_protocol_fixture_t fixture;
@@ -918,19 +924,22 @@ static void caseInvalidAndDuplicateRolesCloseLocally(void)
 
     halfduplexserver_tstate_t *ts = tunnelGetState(fixture.halfduplex);
     twfRequireEqualU32(fixture.transport_finish_count, 1, "invalid role did not close its transport exactly once");
-    twfRequireEqualU32((uint32_t) hmap_cons_t_size(&ts->upload_line_map), 0, "invalid role entered the upload map");
-    twfRequireEqualU32((uint32_t) hmap_cons_t_size(&ts->download_line_map), 0, "invalid role entered the download map");
+    twfRequire(hmap_cons_t_is_empty(&ts->pending), "invalid role entered the waiting map");
 
-    protocolBuildIntro(intro, kHLFDCmdUpload, pair_id);
+    protocolBuildIntro(intro, upload ? kHLFDCmdUpload : kHLFDCmdDownload, pair_id);
+    line_t *first     = protocolCreateTransport(&fixture);
+    line_t *duplicate = protocolCreateTransport(&fixture);
+    protocolSendBytes(&fixture, first, intro, sizeof(intro));
+    protocolSendBytes(&fixture, duplicate, intro, sizeof(intro));
+    twfRequire(fixture.transport_finish_count == 2 && ! lineIsAlive(duplicate) && lineIsAlive(first),
+               "duplicate same-role intro did not close only the duplicate transport");
+    twfRequire(hmap_cons_t_size(&ts->pending) == 1 && waitingForPeer(&fixture, first, upload),
+               "duplicate displaced the original waiting half");
+
+    protocolBuildIntro(intro, upload ? kHLFDCmdDownload : kHLFDCmdUpload, pair_id);
     protocolSendBytes(&fixture, protocolCreateTransport(&fixture), intro, sizeof(intro));
-    protocolSendBytes(&fixture, protocolCreateTransport(&fixture), intro, sizeof(intro));
-    twfRequireEqualU32(
-        fixture.transport_finish_count, 2, "duplicate same-role intro did not close only the duplicate transport");
-    twfRequireEqualU32((uint32_t) hmap_cons_t_size(&ts->upload_line_map),
-                       1,
-                       "duplicate same-role handling changed the original waiting entry");
-    twfRequireEqualU32(
-        (uint32_t) hmap_cons_t_size(&ts->download_line_map), 0, "duplicate upload entered the download map");
+    twfRequire(fixture.main_init_count == 1 && hmap_cons_t_is_empty(&ts->pending),
+               "the original half could not pair after duplicate rejection");
 
     protocolFixtureTeardown(&fixture);
 }
@@ -941,10 +950,8 @@ static void caseSimultaneousOppositeRolesCannotBothMiss(void)
 
     halfduplexserver_tstate_t ts;
     memoryZero(&ts, sizeof(ts));
-    mutexInit(&ts.pending_line_maps_mutex);
-    ts.pending_line_maps_mutex_initialized = true;
-    ts.upload_line_map                     = hmap_cons_t_with_capacity(kHmapCap);
-    ts.download_line_map                   = hmap_cons_t_with_capacity(kHmapCap);
+    mutexInit(&ts.pending_mutex);
+    ts.pending = hmap_cons_t_with_capacity(kHmapCap);
 
     line_t                    upload_line   = {.wid = 0};
     line_t                     download_line = {.wid = 1};
@@ -987,7 +994,7 @@ static void caseSimultaneousOppositeRolesCannotBothMiss(void)
     waitForPendingRendezvousFlag(&probe.first_miss_entered,
                                  "the upload rendezvous did not pause after its opposite-role miss");
 
-    twfRequire(! mutexTryLock(&ts.pending_line_maps_mutex),
+    twfRequire(! mutexTryLock(&ts.pending_mutex),
                "the opposite-role miss seam did not retain the pending-map transaction lock");
 
     twfRequire(threadCreate(&download_thread, pendingClaimThreadMain, &download_claim) == kWThreadErrorNone,
@@ -1010,20 +1017,18 @@ static void caseSimultaneousOppositeRolesCannotBothMiss(void)
                "the concurrent opposite-role arrival did not select the pending peer's worker");
     twfRequire(download_claim.decision.peer == NULL,
                "the cross-WID decision exposed a borrowed peer line-state pointer");
-    twfRequireEqualU32((uint32_t) hmap_cons_t_size(&ts.upload_line_map),
-                       1,
-                       "the cross-WID decision removed its peer before piping completed");
-    twfRequireEqualU32(
-        (uint32_t) hmap_cons_t_size(&ts.download_line_map), 0, "the paired download entered the pending map");
 
-    hmap_cons_t_iter remote_pending = hmap_cons_t_find(&ts.upload_line_map, pair_id);
-    twfRequire(remote_pending.ref != hmap_cons_t_end(&ts.upload_line_map).ref,
-               "the cross-WID pending peer disappeared before test cleanup");
-    hmap_cons_t_erase_at(&ts.upload_line_map, remote_pending);
-
-    hmap_cons_t_drop(&ts.download_line_map);
-    hmap_cons_t_drop(&ts.upload_line_map);
-    mutexDestroy(&ts.pending_line_maps_mutex);
+    // The upload still owns the ID until the download reaches its worker.
+    line_t                                    duplicate_line = {.wid = 1};
+    halfduplexserver_lstate_t                 duplicate      = {.upload_line = &duplicate_line, .pair_id = pair_id};
+    const halfduplexserver_pending_decision_t rejected       = halfduplexserverTestPendingClaim(&ts, &duplicate, true);
+    twfRequire(rejected.result == kHalfDuplexServerPendingDuplicate && ! rejected.peer,
+               "a duplicate upload on another worker was matched or sent for migration");
+    const hmap_cons_t_value *remote_pending = hmap_cons_t_get(&ts.pending, pair_id);
+    twfRequire(hmap_cons_t_size(&ts.pending) == 1 && remote_pending && remote_pending->second == &upload_ls,
+               "the remote match or duplicate displaced the waiting upload");
+    hmap_cons_t_drop(&ts.pending);
+    mutexDestroy(&ts.pending_mutex);
 }
 
 static uint32_t waiting_expected;
@@ -1176,7 +1181,7 @@ static void caseSetupClosureAndRefusal(void)
                 protocolSendBytes(&fixture, up, data + prefix, sizeof(data) - prefix);
                 twfRequire(fixture.transport_finish_count == 1, "setup refusal did not close borrowed input");
                 halfduplexserver_tstate_t *ts = tunnelGetState(fixture.halfduplex);
-                twfRequire(hmap_cons_t_size(&ts->upload_line_map) == 0, "setup refusal left waiting entry");
+                twfRequire(hmap_cons_t_is_empty(&ts->pending), "setup refusal left waiting entry");
             }
             protocolFixtureTeardown(&fixture);
         }
@@ -1864,6 +1869,7 @@ static void caseUploadEofBeforeDownload(unsigned mode)
     f.next->fnFinishU = orderNextFinish;
     order.upload   = protocolCreateTransport(&f);
     order.download = protocolCreateTransport(&f);
+    line_t *duplicate = mode == 0 ? protocolCreateTransport(&f) : NULL;
     uint8_t id[16] = {9}, up[20], down[17];
     protocolBuildIntro(up, kHLFDCmdUpload, id);
     memoryCopy(up + kHLFDIntroSize, "ABC", 3);
@@ -1895,10 +1901,15 @@ static void caseUploadEofBeforeDownload(unsigned mode)
         protocolFixtureTeardown(&f);
         return;
     }
+    // EOF leaves the original ID occupied until its download arrives.
+    memoryCopy(up + kHLFDIntroSize, "XYZ", 3);
+    protocolSendBytes(&f, duplicate, up, sizeof(up));
+    twfRequire(! lineIsAlive(duplicate) && ts->detached_count == 1 && ! f.main_init_count,
+               "a duplicate upload replaced or paired with the detached upload");
     protocolSendBytes(&f, order.download, down, sizeof(down));
     protocolDispatchServiceAndTransport(&f);
     twfRequire(ts->detached_count == 0 && ts->detached_charge == 0 && twfComponentTimers(f.env.loop) == 0 &&
-                   f.main_init_count == 1 && order.next_finishes == 1 && f.transport_finish_count == 2 &&
+                   f.main_init_count == 1 && order.next_finishes == 1 && f.transport_finish_count == 3 &&
                    f.forwarded_length == 3 && memoryEqual(f.forwarded_payload, "ABC", 3),
                "detached upload rendezvous lost data, terminal ordering or accounting");
     protocolFixtureTeardown(&f);
@@ -2122,7 +2133,8 @@ static void runSuite(void)
     }
     caseFragmentedIntroPairsAndStripsCompletePrefix();
     caseSecondHalfOfPairIdParticipatesInMatching();
-    caseInvalidAndDuplicateRolesCloseLocally();
+    caseInvalidAndDuplicateRolesCloseLocally(true);
+    caseInvalidAndDuplicateRolesCloseLocally(false);
 
     splice_inputs = true;
     caseLastIntroDuringWorkerDrain(false);
@@ -2154,7 +2166,8 @@ static void runSuite(void)
     caseWaitingBoundary(SPLICE_PAYLOAD_LIMIT, 2 * kTunnelPayloadHandoffBytes + 18, false, true);
     caseFragmentedIntroPairsAndStripsCompletePrefix();
     caseSecondHalfOfPairIdParticipatesInMatching();
-    caseInvalidAndDuplicateRolesCloseLocally();
+    caseInvalidAndDuplicateRolesCloseLocally(true);
+    caseInvalidAndDuplicateRolesCloseLocally(false);
 }
 
 int main(void)

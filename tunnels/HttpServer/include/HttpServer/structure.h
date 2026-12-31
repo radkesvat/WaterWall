@@ -199,10 +199,8 @@ typedef struct httpserver_tstate_s
     int                    status_code;
     h2_limits_t            h2_limits;
 
-    wmutex_t                   split_upload_map_mutex;
-    wmutex_t                   split_download_map_mutex;
-    hmap_httpserver_split_t    split_upload_map;
-    hmap_httpserver_split_t    split_download_map;
+    wmutex_t                   split_mutex;
+    hmap_httpserver_split_t    split_pending;
     httpserver_split_worker_t *split_workers;
     wid_t                      split_worker_count;
 
@@ -213,7 +211,7 @@ typedef struct httpserver_tstate_s
     http_split_placement_t   split_token_placement;
     bool                     enable_upgrade;
     bool                     websocket_enabled;
-    bool                     split_maps_initialized;
+    bool                     split_mutex_initialized;
     bool                     no_split_upload_buffering_limit;
     bool                     verbose;
 } httpserver_tstate_t;

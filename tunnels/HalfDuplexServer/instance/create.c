@@ -70,10 +70,7 @@ tunnel_t *halfduplexserverTunnelCreate(node_t *node)
     t->fnPayloadD    = &halfduplexserverTunnelDownstreamPayload;
 
     t->onDescribe = &halfduplexserverTunnelDescribe;
-    t->onDestroy = &halfduplexserverTunnelDestroy;
-
-    ts->upload_line_map   = hmap_cons_t_init();
-    ts->download_line_map = hmap_cons_t_init();
+    t->onDestroy  = &halfduplexserverTunnelDestroy;
 
     if (! halfduplexserverReadPair(node, ts))
     {
@@ -85,19 +82,15 @@ tunnel_t *halfduplexserverTunnelCreate(node_t *node)
         ts->owner          = t;
         t->onWorkerQuiesce = &halfduplexserverQuiesceDrains;
         t->onWorkerStop    = &halfduplexserverStopDrains;
-        if (UNLIKELY(! mutexTryInit(&ts->pending_line_maps_mutex)))
+        if (UNLIKELY(! mutexTryInit(&ts->pending_mutex)))
         {
             halfduplexserverTunnelDestroy(t, wwLifecycleStartupRollback());
             return NULL;
         }
-        ts->pending_line_maps_mutex_initialized = true;
+        ts->pending_mutex_initialized = true;
 
-        const bool download_reserved = hmap_cons_t_reserve(&ts->download_line_map, kHmapCap);
-        const bool upload_reserved   = hmap_cons_t_reserve(&ts->upload_line_map, kHmapCap);
-        assert(download_reserved && hmap_cons_t_capacity(&ts->download_line_map) >= kHmapCap);
-        assert(upload_reserved && hmap_cons_t_capacity(&ts->upload_line_map) >= kHmapCap);
-        discard download_reserved;
-        discard upload_reserved;
+        ts->pending = hmap_cons_t_with_capacity(kHmapCap);
+        assert(hmap_cons_t_capacity(&ts->pending) >= kHmapCap);
     }
 
     t->separate_input_lines = true;

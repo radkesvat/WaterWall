@@ -2,35 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-static bool initializeSplitMaps(httpserver_tstate_t *ts)
-{
-    ts->split_upload_map   = hmap_httpserver_split_t_init();
-    ts->split_download_map = hmap_httpserver_split_t_init();
-    // Both fixed reservations have representable geometry; heap exhaustion is fatal.
-    const bool upload_reserved   = hmap_httpserver_split_t_reserve(&ts->split_upload_map, 64);
-    const bool download_reserved = hmap_httpserver_split_t_reserve(&ts->split_download_map, 64);
-    assert(upload_reserved && download_reserved);
-    discard upload_reserved;
-    discard download_reserved;
-    if (UNLIKELY(! mutexTryInit(&ts->split_upload_map_mutex)))
-    {
-        hmap_httpserver_split_t_drop(&ts->split_upload_map);
-        hmap_httpserver_split_t_drop(&ts->split_download_map);
-        LOGF("HttpServer: failed to initialize split upload-map mutex");
-        return false;
-    }
-    if (UNLIKELY(! mutexTryInit(&ts->split_download_map_mutex)))
-    {
-        mutexDestroy(&ts->split_upload_map_mutex);
-        hmap_httpserver_split_t_drop(&ts->split_upload_map);
-        hmap_httpserver_split_t_drop(&ts->split_download_map);
-        LOGF("HttpServer: failed to initialize split download-map mutex");
-        return false;
-    }
-    ts->split_maps_initialized = true;
-    return true;
-}
-
 static bool initializeNghttp2State(httpserver_tstate_t *ts)
 {
     if (ts->version_mode == kHttpVersionModeHttp1)
@@ -85,8 +56,7 @@ tunnel_t *httpserverTunnelCreate(node_t *node)
     httpserver_tstate_t *ts       = tunnelGetState(t);
     const cJSON         *settings = node->node_settings_json;
 
-    if (! httpserverParseSettings(ts, settings) || ! initializeNghttp2State(ts) ||
-        (ts->h1_transport_mode == kHttpH1TransportSplit && ! initializeSplitMaps(ts)))
+    if (! httpserverParseSettings(ts, settings) || ! initializeNghttp2State(ts))
     {
         httpserverTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
@@ -98,6 +68,14 @@ tunnel_t *httpserverTunnelCreate(node_t *node)
     t->onWorkerStop = httpserverSplitWorkerStop;
     if (ts->h1_transport_mode == kHttpH1TransportSplit)
     {
+        if (UNLIKELY(! mutexTryInit(&ts->split_mutex)))
+        {
+            LOGF("HttpServer: failed to initialize split pairing mutex");
+            httpserverTunnelDestroy(t, wwLifecycleStartupRollback());
+            return NULL;
+        }
+        ts->split_mutex_initialized = true;
+        ts->split_pending           = hmap_httpserver_split_t_with_capacity(64);
         t->separate_input_lines = true;
         tunnel_t *pipe_tunnel = pipetunnelCreate(t);
         if (! pipe_tunnel)

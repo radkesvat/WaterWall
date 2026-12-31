@@ -20,56 +20,54 @@ static void checkWaitingLimit(tunnel_t *t, line_t *l, stream_input_t *stream)
 static halfduplexserver_pending_decision_t pendingClaim(halfduplexserver_tstate_t *ts, halfduplexserver_lstate_t *ls,
                                                         bool is_upload)
 {
-    hmap_cons_t *const opposite_map = is_upload ? &ts->download_line_map : &ts->upload_line_map;
-    hmap_cons_t *const own_map      = is_upload ? &ts->upload_line_map : &ts->download_line_map;
-    line_t *const      current_line = is_upload ? ls->upload_line : ls->download_line;
-
-    halfduplexserver_pending_decision_t decision = {
-        .result = kHalfDuplexServerPendingDuplicate, .peer = NULL, .target_wid = kInvalidWID};
+    halfduplexserver_pending_decision_t decision = {.result     = kHalfDuplexServerPendingDuplicate,
+                                                    .target_wid = kInvalidWID};
 
 #ifdef WW_HALFDUPLEXSERVER_RENDEZVOUS_TEST_SEAM
     halfduplexserverPendingBeforeLockTestSeam(is_upload);
 #endif
-    mutexLock(&ts->pending_line_maps_mutex);
-
-    hmap_cons_t_iter opposite = hmap_cons_t_find(opposite_map, ls->pair_id);
-    if (opposite.ref != hmap_cons_t_end(opposite_map).ref)
+    mutexLock(&ts->pending_mutex);
+    hmap_cons_t_result pending = hmap_cons_t_insert(&ts->pending, ls->pair_id, ls);
+    if (pending.inserted)
     {
-        halfduplexserver_lstate_t                *peer      = opposite.ref->second;
-        const bool                                detached  = peer->state == kHalfDuplexUploadDetached;
-        line_t *const                             peer_line = is_upload ? peer->download_line : peer->upload_line;
-        const halfduplexserver_detached_upload_t *upload =
-            detached ? container_of(peer, halfduplexserver_detached_upload_t, entry) : NULL;
-        decision.target_wid = detached ? upload->worker : lineGetWID(peer_line);
-        if (decision.target_wid == lineGetWID(current_line))
-        {
-            hmap_cons_t_erase_at(opposite_map, opposite);
-            if (detached)
-            {
-                --ts->detached_count;
-                ts->detached_charge -= upload->charge;
-            }
-            decision.peer   = peer;
-            decision.result = kHalfDuplexServerPendingMatchedLocal;
-        }
-        else
-        {
-            decision.result = kHalfDuplexServerPendingMatchedRemote;
-        }
-        mutexUnlock(&ts->pending_line_maps_mutex);
+#ifdef WW_HALFDUPLEXSERVER_RENDEZVOUS_TEST_SEAM
+        halfduplexserverPendingMissTestSeam(is_upload);
+#endif
+        ls->state       = is_upload ? kHalfDuplexUploadWaiting : kHalfDuplexDownloadWaiting;
+        decision.result = kHalfDuplexServerPendingInserted;
+        mutexUnlock(&ts->pending_mutex);
         return decision;
     }
 
-#ifdef WW_HALFDUPLEXSERVER_RENDEZVOUS_TEST_SEAM
-    halfduplexserverPendingMissTestSeam(is_upload);
-#endif
-
-    if (hmap_cons_t_insert(own_map, ls->pair_id, ls).inserted)
+    halfduplexserver_lstate_t *peer        = pending.ref->second;
+    const bool                 detached    = peer->state == kHalfDuplexUploadDetached;
+    const bool                 peer_upload = detached || peer->state == kHalfDuplexUploadWaiting;
+    if (is_upload == peer_upload)
     {
-        decision.result = kHalfDuplexServerPendingInserted;
-        ls->state       = is_upload ? kHalfDuplexUploadWaiting : kHalfDuplexDownloadWaiting;
+        mutexUnlock(&ts->pending_mutex);
+        return decision;
     }
-    mutexUnlock(&ts->pending_line_maps_mutex);
+
+    // Only the waiting worker may remove the entry. A remote arrival replays its intro there.
+    const halfduplexserver_detached_upload_t *upload =
+        detached ? container_of(peer, halfduplexserver_detached_upload_t, entry) : NULL;
+    line_t *current_line = is_upload ? ls->upload_line : ls->download_line;
+    line_t *peer_line    = peer_upload ? peer->upload_line : peer->download_line;
+    decision.target_wid  = detached ? upload->worker : lineGetWID(peer_line);
+    if (decision.target_wid == lineGetWID(current_line))
+    {
+        hmap_cons_t_erase_entry(&ts->pending, pending.ref);
+        if (detached)
+        {
+            --ts->detached_count;
+            ts->detached_charge -= upload->charge;
+        }
+        decision.peer   = peer;
+        decision.result = kHalfDuplexServerPendingMatchedLocal;
+    }
+    else
+        decision.result = kHalfDuplexServerPendingMatchedRemote;
+    mutexUnlock(&ts->pending_mutex);
     return decision;
 }
 

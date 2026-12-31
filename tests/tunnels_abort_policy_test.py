@@ -60,7 +60,7 @@ _DIAGNOSTIC_RE = re.compile(
 # signal handler, allocator failure, corrupt logger or abortProgramNow itself.
 
 MANIFEST = [
-    ("tunnels/HttpServer/common/split.c", "splitRemoveFromMaps", 1, "LOGF",
+    ("tunnels/HttpServer/common/split.c", "splitRemoveWaiting", 1, "LOGF",
      "a waiting split half must still own its exact map entry at removal"),
     ("tunnels/Internals/WireGuardCommon/src/input.c", "wireguardCommonDecrypt", 1, "LOGF",
      "runtime decryption buffer geometry invariant"),
@@ -150,12 +150,12 @@ MANIFEST = [
      "runtime flow-callback invariant: ReverseClient pair idle-table detachment"),
     ("tunnels/ReverseClient/common/pair.c", "reverseclientOpenPair", 1, "LOGF",
      "runtime flow-callback invariant: duplicate ReverseClient spare deadline"),
-    ("tunnels/HalfDuplexServer/common/close.c", "waitingUpload", 1, "LOGF",
-     "runtime flow-callback invariant: HalfDuplexServer upload map membership"),
+    ("tunnels/HalfDuplexServer/common/close.c", "waitingHalf", 1, "LOGF",
+     "a waiting transport or detached upload must own its exact rendezvous entry"),
     ("tunnels/HalfDuplexServer/upstream/fin.c", "halfduplexserverTunnelUpstreamFinish", 1, "LOGF",
      "runtime flow-callback invariant: HalfDuplexServer service cannot receive an upstream Finish"),
-    ("tunnels/HalfDuplexServer/common/close.c", "halfduplexserverCleanup", 1, "LOGF",
-     "helper/line-state invariant: a waiting transport owns its rendezvous map entry"),
+    ("tunnels/HalfDuplexServer/instance/destroy.c", "halfduplexserverTunnelDestroy", 1, "LOGF",
+     "the pairing group must have no waiting halves at destruction"),
     ("tunnels/Internals/TcpAdapterCommon/src/adapter_io.c", "detachSocket", 1, "LOGF",
      "helper/line-state invariant: TCP listener and connector must remove the exact idle entry"),
     ("tunnels/TcpConnector/upstream/init.c", "tcpconnectorTunnelUpstreamInit", 1, "LOGF",

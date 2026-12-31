@@ -2,26 +2,27 @@
 
 #include "loggers/network_logger.h"
 
-static hmap_cons_t_iter waitingUpload(halfduplexserver_tstate_t *ts, halfduplexserver_lstate_t *ls)
+// The caller holds pending_mutex through removal or replacement.
+static hmap_cons_t_value *waitingHalf(halfduplexserver_tstate_t *ts, halfduplexserver_lstate_t *ls)
 {
-    hmap_cons_t_iter it = hmap_cons_t_find(&ts->upload_line_map, ls->pair_id);
-    if (UNLIKELY(it.ref == hmap_cons_t_end(&ts->upload_line_map).ref || it.ref->second != ls))
+    hmap_cons_t_value *entry = hmap_cons_t_get_mut(&ts->pending, ls->pair_id);
+    if (UNLIKELY(! entry || entry->second != ls))
     {
-        LOGF("HalfDuplexServer: waiting upload missing from its rendezvous table");
+        LOGF("HalfDuplexServer: waiting half lost its rendezvous entry");
         abortProgramNow(1);
     }
-    return it;
+    return entry;
 }
 
 static void cancelDetachedUpload(halfduplexserver_detached_upload_t *upload, const char *reason)
 {
     halfduplexserver_tstate_t *ts = tunnelGetState(upload->owner);
     halfduplexserver_lstate_t *ls = &upload->entry;
-    mutexLock(&ts->pending_line_maps_mutex);
-    hmap_cons_t_erase_at(&ts->upload_line_map, waitingUpload(ts, ls));
+    mutexLock(&ts->pending_mutex);
+    hmap_cons_t_erase_entry(&ts->pending, waitingHalf(ts, ls));
     --ts->detached_count;
     ts->detached_charge -= upload->charge;
-    mutexUnlock(&ts->pending_line_maps_mutex);
+    mutexUnlock(&ts->pending_mutex);
 
     closeDrainEnd(&ls->close_drain);
     LOGW("HalfDuplexServer: %s with %zu undelivered upload bytes", reason, bufferqueueGetLength(&ls->detached));
@@ -72,12 +73,12 @@ void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line)
         return;
     }
     const size_t charge = bufferqueueGetCharge(&detached);
-    mutexLock(&ts->pending_line_maps_mutex);
-    hmap_cons_t_iter it = waitingUpload(ts, ls);
+    mutexLock(&ts->pending_mutex);
+    hmap_cons_t_value *entry = waitingHalf(ts, ls);
     if (ts->detached_count >= kHalfDuplexServerDetachedUploads ||
         charge > kHalfDuplexServerDetachedCharge - ts->detached_charge)
     {
-        mutexUnlock(&ts->pending_line_maps_mutex);
+        mutexUnlock(&ts->pending_mutex);
         LOGW("HalfDuplexServer: detached upload admission refused with %zu undelivered upload bytes",
              bufferqueueGetLength(&detached));
         bufferqueueDestroy(&detached);
@@ -92,11 +93,11 @@ void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line)
                                            .worker = wid,
                                            .charge = charge};
     ls->state      = kHalfDuplexTransportFinishPending;
-    it.ref->second = &upload->entry;
+    entry->second  = &upload->entry;
     ++ts->detached_count;
     ts->detached_charge += charge;
     closeDrainBeginAt(&upload->entry.close_drain, &ts->workers[wid].drains, detachedUploadExpired, deadline);
-    mutexUnlock(&ts->pending_line_maps_mutex);
+    mutexUnlock(&ts->pending_mutex);
 
     if (! closeDrainArm(&upload->entry.close_drain, loop))
     {
@@ -111,16 +112,9 @@ void halfduplexserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t re
     if (ls->state == kHalfDuplexUploadWaiting || ls->state == kHalfDuplexDownloadWaiting)
     {
         halfduplexserver_tstate_t *ts = tunnelGetState(halfduplexserverOwner(t));
-        hmap_cons_t *map = ls->state == kHalfDuplexUploadWaiting ? &ts->upload_line_map : &ts->download_line_map;
-        mutexLock(&ts->pending_line_maps_mutex);
-        hmap_cons_t_iter it = hmap_cons_t_find(map, ls->pair_id);
-        if (UNLIKELY(it.ref == hmap_cons_t_end(map).ref || it.ref->second != ls))
-        {
-            LOGF("HalfDuplexServer: pending transport lost its rendezvous entry");
-            abortProgramNow(1);
-        }
-        hmap_cons_t_erase_at(map, it);
-        mutexUnlock(&ts->pending_line_maps_mutex);
+        mutexLock(&ts->pending_mutex);
+        hmap_cons_t_erase_entry(&ts->pending, waitingHalf(ts, ls));
+        mutexUnlock(&ts->pending_mutex);
     }
     else if (reason == kLineCleanupAbort && ls->main_line != NULL &&
              (ls->state == kHalfDuplexService || ls->state == kHalfDuplexUploadPaired ||

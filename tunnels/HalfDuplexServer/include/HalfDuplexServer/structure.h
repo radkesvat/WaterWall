@@ -67,10 +67,9 @@ typedef struct halfduplexserver_tstate_s
 {
     node_t                   *pair_node;
     tunnel_t                 *owner;
-    wmutex_t                  pending_line_maps_mutex;
-    hmap_cons_t               upload_line_map;
-    hmap_cons_t               download_line_map;
-    bool                      pending_line_maps_mutex_initialized;
+    wmutex_t                  pending_mutex;
+    hmap_cons_t               pending;
+    bool                      pending_mutex_initialized;
     size_t                    detached_count;
     size_t                    detached_charge;
     halfduplexserver_worker_t workers[];

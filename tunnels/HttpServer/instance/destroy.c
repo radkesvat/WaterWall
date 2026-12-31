@@ -38,13 +38,11 @@ void httpserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
     memoryFree(ts->split_token_name);
 
     httpserverSplitDestroyWorkers(ts);
-    if (ts->split_maps_initialized)
+    if (ts->split_mutex_initialized)
     {
-        mutexDestroy(&ts->split_upload_map_mutex);
-        mutexDestroy(&ts->split_download_map_mutex);
-        hmap_httpserver_split_t_drop(&ts->split_upload_map);
-        hmap_httpserver_split_t_drop(&ts->split_download_map);
-        ts->split_maps_initialized = false;
+        assert(hmap_httpserver_split_t_is_empty(&ts->split_pending));
+        hmap_httpserver_split_t_drop(&ts->split_pending);
+        mutexDestroy(&ts->split_mutex);
     }
 
     tunnelDestroy(t);
