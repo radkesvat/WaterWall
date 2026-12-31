@@ -142,33 +142,56 @@ static bool transferSpare(tunnel_t *t, reverseserver_lstate_t *reverse_state, wi
     line_t                       *reverse_line = reverse_state->reverse_line;
     reverseserver_worker_state_t *worker_state = &ts->workers[lineGetWID(reverse_line)];
     buffer_pool_t                *pool         = lineGetBufferPool(reverse_line);
-    /* The 2 MiB pending budget plus at most 1024 handshake bytes fits padded storage on every target. */
-    const uint32_t length = ts->handshake_length + (uint32_t) bufferqueueGetLength(&reverse_state->pending);
     if (! pipeToWithReservation(t, reverse_line, user_wid, cancelBeforeInit))
     {
         atomicDec(&target->incoming);
         return false;
     }
 
-    sbuf_t  *replay = bufferpoolGetBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool));
-    uint8_t *bytes  = sbufGetMutablePtr(replay);
-    memoryCopy(bytes, ts->handshake_bytes, ts->handshake_length);
-    size_t offset = ts->handshake_length;
-    while (bufferqueueGetEntryCount(&reverse_state->pending) != 0)
+    // Pack the handshake and waiting FIFO directly into at most three handoffs.
+    // Detach all bytes before the first post, which can close the source.
+    assert(ts->handshake_length > 0 && ts->handshake_length <= kTunnelPayloadHandoffBytes);
+    buffer_queue_t *pending = &reverse_state->pending;
+    sbuf_t         *pieces[1 + kReverseServerPendingBytes / kTunnelPayloadHandoffBytes];
+    size_t          count     = 0;
+    size_t          remaining = ts->handshake_length + bufferqueueGetLength(pending);
+    sbuf_t         *body      = NULL;
+    while (remaining)
     {
-        sbuf_t        *body  = bufferqueuePopFront(&reverse_state->pending);
-        const uint32_t count = sbufGetLength(body);
-        sbufReadRangeToMemory(body, bytes + offset, count);
-        offset += count;
-        bufferpoolReuseBuffer(pool, body);
+        const size_t size  = MIN_SIZE(remaining, kTunnelPayloadHandoffBytes);
+        sbuf_t      *piece = tunnelStreamBuffer(pool, size, bufferpoolGetLargeBufferPadding(pool));
+        if (! count)
+            sbufAppendBytesInPlace(piece, ts->handshake_bytes, ts->handshake_length);
+        while (sbufGetLength(piece) < size)
+        {
+            if (! body)
+                body = bufferqueuePopFront(pending);
+            sbufMoveTo(piece, body, MIN_SIZE(sbufGetLength(body), size - sbufGetLength(piece)));
+            if (! sbufGetLength(body))
+            {
+                bufferpoolReuseBuffer(pool, body);
+                body = NULL;
+            }
+        }
+        assert(count < ARRAY_SIZE(pieces));
+        pieces[count++] = piece;
+        remaining -= size;
     }
-    sbufSetLength(replay, length);
+    assert(! body && ! bufferqueueGetEntryCount(pending));
     // The local parser remains a participant until the original wrapper's Finish.
     reverseserverLeaveWaiting(&worker_state->reverse_links, reverse_state, kReverseHalfMoved);
 
     /* A worker message after replay can still precede its delivery. The
      * companion keeps this reservation through matching or opening failure. */
-    discard pipeReplayUpstreamPayload(t, reverse_line, replay);
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (! pipeReplayUpstreamPayload(t, reverse_line, pieces[i]))
+        {
+            while (++i < count)
+                bufferpoolReuseBuffer(pool, pieces[i]);
+            break;
+        }
+    }
     return true;
 }
 

@@ -37,9 +37,11 @@ targets and platform guards.
   refusal of oversized initial input.
 - [`waterwall.reverseserver_matching_unit`](reverseserver_matching_test.c)
   uses three workers and the real PipeTunnel. `testBufferedMigration` moves
-  a spare with 2 MiB of waiting data from worker 0 to worker 1. The rebuilt
-  handshake and data span three stream handoffs. The test checks one activation,
-  every application byte in order, a later read and cleanup on both workers.
+  a spare with just over 1 MiB and then a full 2 MiB of waiting data from
+  worker 0 to worker 1. The rebuilt handshake and data span two or three
+  handoffs. A short suffix must release the larger allocation. Each case checks
+  one activation, every application byte in order, a later read and cleanup
+  on both workers.
   Two silent users on worker 2 must
   activate both spares on workers 0 and 1 without further traffic. In the
   opposite arrival order, two spares compete for one user. The remaining spare
