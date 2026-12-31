@@ -21,6 +21,8 @@
 #include "gns_runtime.h"
 #include "net/tunnel_progress.h"
 
+#include <stdio.h>
+
 #if defined(GNS_PAIR_TEST_WRAP)
 #include "fixtures/controlled_clock.h"
 #endif
@@ -46,7 +48,6 @@ typedef enum carrier_finish_trigger_e
     kNoCarrierFinishTrigger,
     kFinishCarrierWithOpenConsumer,
     kFinishCarrierOnDelivery,
-    kFinishCarrierOnPause,
 } carrier_finish_trigger_t;
 
 typedef struct packet_s
@@ -87,7 +88,6 @@ typedef struct fixture_s
     bool                           pause_carrier_before_service;
     bool                           wire_read_paused[2];
     bool                           application_finished[2];
-    bool                           finish_carrier_on_resume;
     bool                           finish_service_in_init;
     bool                           defer_client_est;
 } fixture_t;
@@ -155,20 +155,15 @@ static void checkPayload(unsigned direction, line_t *line, sbuf_t *payload)
     }
     active->received[direction] += sbufGetLength(payload);
     lineReuseBuffer(line, payload);
-    if (active->carrier_finish_trigger == kFinishCarrierWithOpenConsumer && direction == active->receive_direction)
+    if (active->carrier_finish_trigger != kNoCarrierFinishTrigger && direction == active->receive_direction)
     {
         gnsRequire(active->received[direction] < active->sent[direction], "the first delivery exhausted the batch");
+        if (active->carrier_finish_trigger == kFinishCarrierOnDelivery)
+            twfParkPayload(&active->write_gate, direction ? active->source : active->service, line, ! direction);
         active->carrier_finish_trigger = kNoCarrierFinishTrigger;
         line_t *carrier                = direction ? active->transport : active->carrier;
         gnsRequire(tunnelRequestTurn(active->wire, carrier, ! direction, false),
                    "could not schedule receiving wire loss");
-    }
-    else if (active->carrier_finish_trigger == kFinishCarrierOnDelivery && direction == active->receive_direction)
-    {
-        gnsRequire(active->received[direction] < active->sent[direction], "the first delivery exhausted the batch");
-        /* Model the consumer pausing its source. Its carrier can fail while applying that hold. */
-        active->carrier_finish_trigger = kFinishCarrierOnPause;
-        twfParkPayload(&active->write_gate, direction ? active->source : active->service, line, ! direction);
     }
 }
 
@@ -372,28 +367,13 @@ static void carrierEst(tunnel_t *t, line_t *line)
 
 static void wireReads(tunnel_t *t, line_t *line, bool stopped)
 {
-    if (stopped)
-    {
-
-        const unsigned direction            = line == active->carrier ? 1 : 0;
-        active->wire_read_paused[direction] = true;
-        active->wire_pauses[direction] += 1;
-        if (active->carrier_finish_trigger == kFinishCarrierOnPause && direction != active->receive_direction)
-        {
-            active->carrier_finish_trigger = kNoCarrierFinishTrigger;
-            finishCarrier(t, line, direction);
-        }
-        return;
-    }
-
+    gnsRequire(t == active->wire, "wire pressure reached a foreign node");
     const unsigned direction            = line == active->carrier ? 1 : 0;
-    active->wire_read_paused[direction] = false;
-    active->wire_resumes[direction] += 1;
-    if (active->finish_carrier_on_resume)
-    {
-        active->finish_carrier_on_resume = false;
-        finishCarrier(t, line, direction);
-    }
+    active->wire_read_paused[direction] = stopped;
+    if (stopped)
+        active->wire_pauses[direction] += 1;
+    else
+        active->wire_resumes[direction] += 1;
 }
 
 /* Fixture service: stands where TcpConnector would be. */
@@ -481,6 +461,9 @@ static void serviceFinish(tunnel_t *t, line_t *line)
  * fail the case at its deadline, not pass as a peer that timed out. */
 static const char kDefaultSettings[] =
     "{\"send-rate\":20000000,\"send-buffer-limit\":65536,\"no-recv-timeout-ms\":600000}";
+static const char kSmallReceiver[] =
+    "{\"send-rate\":20000000,\"send-buffer-limit\":65536,\"receive-buffer-limit\":131072,"
+    "\"no-recv-timeout-ms\":600000}";
 static const char kShortHandshake[] = "{\"send-rate\":20000000,\"timeout-initial-ms\":600}";
 
 static void setup(fixture_t *fixture, const char *settings)
@@ -614,8 +597,8 @@ static void pauseApplicationReads(unsigned direction)
     {
         tunnelHoldPressure(active->source, active->app, false);
     }
-    if (active->carrier_finish_trigger == kNoCarrierFinishTrigger)
-        gnsRequire(active->wire_read_paused[direction], "the application did not pause carrier reads");
+    gnsRequire(! active->wire_read_paused[direction] && ! active->wire_pauses[direction],
+               "application pressure blocked UDP ingress");
 }
 
 static void finishApplication(unsigned direction)
@@ -931,11 +914,8 @@ static void caseStartupWakeExpiry(void)
 
 static void appResumeAndFinishCarrier(tunnel_t *t, line_t *line)
 {
-    discard t;
-    discard line;
-    active->receive_direction      = 1;
-    active->carrier_finish_trigger = kFinishCarrierOnPause;
     tunnelHoldPressure(t, line, false);
+    gnsRequire(tunnelRequestTurn(active->wire, active->transport, false, false), "carrier close turn refused");
 }
 
 static bool transportFinished(void)
@@ -1056,8 +1036,8 @@ static void caseApplicationFinish(void)
     fixture.hold_wire = false;
     /* The application detaches. Its carrier retains already accepted bytes until acknowledged. */
     finishApplication(0);
-    gnsRequire(! fixture.wire_read_paused[0] && fixture.wire_resumes[0] == 1,
-               "application Finish stranded the client's carrier read hold");
+    gnsRequire(! fixture.wire_pauses[0] && ! fixture.wire_resumes[0],
+               "application Finish toggled the client's carrier reads");
     gnsRequire(pumpUntilWithin(allFinished, kCloseWaitMs), "the client close did not complete within its drain budget");
     TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, fixture.received[0], 4 * (size_t) kChunk, "bytes sent before Finish were lost");
     gnsRequire(fixture.app_finishes == 0, "Finish was reflected to the application's owner");
@@ -1076,8 +1056,8 @@ static void caseServiceFinish(void)
     sendBytes(1, 4U * kChunk);
     fixture.hold_wire = false;
     finishApplication(1);
-    gnsRequire(! fixture.wire_read_paused[1] && fixture.wire_resumes[1] == 1,
-               "application Finish stranded the server's carrier read hold");
+    gnsRequire(! fixture.wire_pauses[1] && ! fixture.wire_resumes[1],
+               "service Finish toggled the server's carrier reads");
     gnsRequire(pumpUntilWithin(allFinished, kCloseWaitMs), "the server close did not complete within its drain budget");
     gnsRequire(appFinished(), "the application was not finished after the peer closed");
     TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, fixture.received[1], 4 * (size_t) kChunk, "bytes sent before Finish were lost");
@@ -1095,11 +1075,13 @@ static void caseCarrierFinishDuringClose(void)
         pauseApplicationReads(direction);
         fixture.hold_wire = true;
         sendBytes(direction, kChunk);
-        fixture.finish_carrier_on_resume = true;
-        finishApplication(direction);
         line_t *carrier = direction ? fixture.carrier : fixture.transport;
-        gnsRequire(fixture.wire_resumes[direction] == 1 && ! lineIsAlive(carrier),
-                   "reentrant carrier Finish during close did not retire the carrier");
+        wloopEnterOperation();
+        finishApplication(direction);
+        gnsRequire(tunnelRequestTurn(fixture.wire, carrier, direction, false), "carrier close turn refused");
+        wloopLeaveOperation(getWorkerLoop(0));
+        gnsRequire(! fixture.wire_pauses[direction] && ! lineIsAlive(carrier),
+                   "carrier Finish during the send drain did not retire the carrier");
         gnsRequire((direction ? fixture.carrier_finishes : fixture.transport_finishes) == 0,
                    "Finish was reflected toward the carrier that stopped during close");
         teardown();
@@ -1219,7 +1201,7 @@ static void checkCarrierFinishDuringDelivery(bool forced)
                 parked = lineQueuedCost(application, ! direction).bytes;
                 gnsRequire(parked && prefix + parked < fixture.sent[direction] && fixture.received[direction] == prefix,
                            "the receive batch did not span the reader gate and the native session");
-                gnsRequire(fixture.wire_read_paused[! direction], "the receiver did not hold carrier reads");
+                gnsRequire(! fixture.wire_pauses[! direction], "the blocked reader stopped UDP ingress");
                 finishCarrier(fixture.wire, carrier, ! direction);
             }
             if (mode == kReaderLeaves)
@@ -1287,15 +1269,13 @@ static void casePressure(void)
 {
     static fixture_t fixture;
     openPair(&fixture, kDefaultSettings);
-    /* A full consumer on either application side stops datagram ingress on that side's carrier. */
+    /* A full reader holds decoded messages without stopping controls or ACKs. */
     tunnelHoldPressure(fixture.source, fixture.app, false);
     tunnelReleaseDownstreamInput(fixture.source, fixture.app);
-    gnsRequire(fixture.wire_pauses[0] == 1 && fixture.wire_resumes[0] == 1,
-               "application pressure was not relayed to the client's carrier");
+    gnsRequire(! fixture.wire_pauses[0] && ! fixture.wire_resumes[0], "application pressure reached the UDP client");
     tunnelHoldPressure(fixture.service, fixture.service_line, true);
     tunnelReleaseUpstreamInput(fixture.service, fixture.service_line);
-    gnsRequire(fixture.wire_pauses[1] == 1 && fixture.wire_resumes[1] == 1,
-               "service pressure was not relayed to the server's carrier");
+    gnsRequire(! fixture.wire_pauses[1] && ! fixture.wire_resumes[1], "service pressure reached the UDP server");
     /* A full carrier pauses the producer on the application side. */
     tunnelHoldPressure(fixture.wire, fixture.transport, true);
     tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
@@ -1455,6 +1435,105 @@ static void caseConstructorErrors(void)
 
 #include "fixtures/protocols/reliable_pair_cases.h"
 
+static bool reverseDrained(void)
+{
+    const unsigned side = ! active->receive_direction;
+    return active->received[side] == active->sent[side] && (side ? serviceReady() : appReady());
+}
+
+static void casePausedDuplex(void)
+{
+    static fixture_t fixture;
+    for (unsigned side = 0; side < 2; ++side)
+    {
+        setup(&fixture, kSmallReceiver);
+        openApp();
+        if (! side)
+            pauseApplicationReads(0);
+        gnsRequire(pumpUntilWithin(serviceOpened, kCloseWaitMs), "a paused reader blocked the handshake");
+        if (side)
+            pauseApplicationReads(1);
+        fixture.receive_direction = ! side;
+        tunnel_t *reader          = side ? fixture.service : fixture.source;
+        line_t   *reader_line     = side ? fixture.service_line : fixture.app;
+
+        fixture.hold_wire = true;
+        parkFinalUpload(side);
+        // Exceed the decoded queue, reliable reassembly and first staged message together.
+        sendBytes(! side, 32U * kChunk);
+        fixture.hold_wire = false;
+        gnsRequire(pumpUntilWithin(reverseDrained, kCloseWaitMs), "a paused reader stranded the reverse upload");
+        gnsRequire(! fixture.received[! side] && ! tunnelReceiverPayloadPending(reader, reader_line, side) &&
+                       ! fixture.wire_pauses[side] && ! fixture.wire_resumes[side],
+                   "the held reader received a handoff or stopped UDP ingress");
+        gnsRequire(! (side ? appReady() : serviceReady()), "the bounded native receiver acknowledged all input");
+        tunnelReleaseInput(reader, reader_line, side);
+        gnsRequire(pumpUntilWithin(transferDone, kCloseWaitMs) &&
+                       pumpUntilWithin(side ? appReady : serviceReady, kCloseWaitMs),
+                   "releasing a full reader did not recover all reliable bytes and ACKs");
+        teardown();
+    }
+}
+
+static void fillReceiveGap(unsigned direction)
+{
+    // Keep a first delivery in WW, then leave 512 bytes in the native message queue.
+    active->hold_wire = true;
+    sendBytes(direction, 921);
+    deliverPacket(takeDataPacket(direction, 921));
+    active->hold_wire = false;
+    sendBytes(direction, 131072 - 512);
+    gnsRequire(pumpUntilWithin(direction ? serviceReady : appReady, kCloseWaitMs),
+               "the native receiver did not admit its initial messages");
+
+    // The later packet is acknowledged across the gap. Filling it queues the
+    // smaller message, but the larger one must stay in the reassembly buffer.
+    active->hold_wire = true;
+    sendBytes(direction, 251);
+    const packet_t first = takeDataPacket(direction, 251);
+    sendBytes(direction, 577);
+    deliverPacket(takeDataPacket(direction, 577));
+    deliverPacket(first);
+    active->hold_wire = false;
+}
+
+static void casePeerCloseWhilePaused(void)
+{
+    static fixture_t fixture;
+    for (unsigned side = 0; side < 2; ++side)
+        for (unsigned gap = 0; gap < 2; ++gap)
+        {
+            openPair(&fixture, gap ? kSmallReceiver : kDefaultSettings);
+            fixture.receive_direction = ! side;
+            pauseApplicationReads(side);
+            if (gap)
+                fillReceiveGap(! side);
+            else
+                sendChunks(! side, kGnsEngineReceiveBatch + 3);
+            finishApplication(! side);
+            line_t   *carrier     = side ? fixture.carrier : fixture.transport;
+            tunnel_t *reader      = side ? fixture.service : fixture.source;
+            line_t   *reader_line = side ? fixture.service_line : fixture.app;
+            gnsRequire(pumpUntilWithin(receivingCarrierClosing, kCloseWaitMs) && lineIsAlive(carrier) &&
+                           carrier->close_item && lineCanStartWork(reader_line, reader) && ! fixture.received[! side] &&
+                           ! fixture.app_finishes && ! fixture.service_finishes,
+                       "peer close did not retain the paused reader and its ordered drain");
+            tunnelReleaseInput(reader, reader_line, side);
+            gnsRequire(pumpUntilWithin(allFinished, kCloseWaitMs), "peer close did not finish its receive drain");
+            char context[96];
+            snprintf(context,
+                     sizeof(context),
+                     "bytes before Finish at the %s reader (%s)",
+                     side ? "server" : "client",
+                     gap ? "filled gap" : "multiple batches");
+            TEST_EQUAL_SIZE(TEST_FAILURE_EXIT, fixture.received_at_finish[! side], fixture.sent[! side], context);
+            gnsRequire(! reader_line->aborting && fixture.app_finishes == ! side && fixture.service_finishes == side &&
+                           fixture.transport_finishes == 1 && fixture.carrier_finishes == 1,
+                       "peer close did not finish each open side exactly once");
+            teardown();
+        }
+}
+
 int main(void)
 {
     /* Two runtimes in one process: nothing of the first may be needed by, or left for, the second. */
@@ -1485,6 +1564,8 @@ int main(void)
         TEST_RUN_CASE(caseCarrierFinish);
         TEST_RUN_CASE(caseCarrierFinishDuringDelivery);
         TEST_RUN_CASE(casePressure);
+        TEST_RUN_CASE(casePausedDuplex);
+        TEST_RUN_CASE(casePeerCloseWhilePaused);
         TEST_RUN_CASE(caseAdmissionDeadline);
         TEST_RUN_CASE(caseWorkerStopDuringHandshake);
         TEST_RUN_CASE(caseConstructorErrors);

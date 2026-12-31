@@ -652,7 +652,41 @@ static void finishApplication(unsigned direction)
     enetRequire(! lineCanStartWork(application, owner), "owner still accepts new work after close");
 }
 
-static void caseFinishWithReadHold(void)
+static void caseLiveReaderPause(void)
+{
+    static fixture_t fixture;
+    for (unsigned side = 0; side < 2; ++side)
+    {
+        openPair(&fixture, kDefaultSettings);
+        line_t   *application = side ? fixture.service_line : fixture.app;
+        tunnel_t *reader      = side ? fixture.service : fixture.source;
+        tunnelHoldPressure(reader, application, side != 0);
+
+        /* Park a real reply before filling the reverse send window. Its
+         * ACKs have to get past the waiting stream without any new reads. */
+        sendBytes(! side, kChunk);
+        sendBytes(side, 5U * kChunk);
+        advance(50);
+        enetRequire(fixture.received[side] == fixture.sent[side] &&
+                        (side ? fixture.service_resumes : fixture.app_resumes) == 1,
+                    "a slow ENet reader blocked the reverse ACKs");
+        enetRequire(! fixture.wire_pauses[side] && ! fixture.received[! side],
+                    "a paused ENet reader stopped carrier input or accepted a reply");
+
+        /* The sender can disconnect once the transport ACKs its data.
+         * The reader must get the earlier reply before seeing Finish. */
+        finishApplication(! side);
+        advance(50);
+        enetRequire(lineCanStartWork(application, reader) && ! fixture.received[! side],
+                    "peer disconnect overtook a paused ENet reader");
+        tunnelReleaseInput(reader, application, side != 0);
+        enetRequire(pumpUntil(500, allFinished) && fixture.received_at_finish[! side] == kChunk,
+                    "a pending ENet reply was lost before peer Finish");
+        teardown();
+    }
+}
+
+static void caseFinishWithPausedReader(void)
 {
     static fixture_t fixture;
     for (unsigned side = 0; side < 2; ++side)
@@ -666,14 +700,15 @@ static void caseFinishWithReadHold(void)
         {
             tunnelHoldPressure(fixture.service, fixture.service_line, true);
         }
-        enetRequire(fixture.wire_read_paused[side], "the application did not pause its carrier");
+        enetRequire(! fixture.wire_read_paused[side], "a paused reader stopped its carrier");
 
-        /* Hold the first reliable window on the wire. Finishing must open reads for the ACKs of both windows. */
+        /* Hold the first reliable window on the wire. ACKs for both
+         * windows must reach ENet after the stream slot detaches. */
         fixture.hold_wire = true;
         sendBytes(side, 5U * kChunk);
         fixture.hold_wire = false;
         finishApplication(side);
-        enetRequire(fixture.wire_resumes[side] == 1, "application Finish stranded its carrier read hold");
+        enetRequire(! fixture.wire_resumes[side], "application Finish toggled carrier reads");
         enetRequire(pumpUntil(500, allFinished), "the healthy peer did not complete the graceful close");
         enetRequire(fixture.received_at_finish[side] == fixture.sent[side],
                     "a paused close lost accepted stream bytes or finished before delivery");
@@ -787,7 +822,7 @@ static void caseCarrierFinishWithQueuedInput(void)
         kBlockedWrite,
         kPauseReader,
         kResumeBeforeFinish,
-        kTrailingWrite,
+        kReverseWrite,
         kExpireDrain,
         kCancelReader
     };
@@ -799,8 +834,8 @@ static void caseCarrierFinishWithQueuedInput(void)
             line_t   *carrier     = direction ? fixture.transport : fixture.carrier;
             tunnel_t *reader      = direction ? fixture.source : fixture.service;
 
-            /* The first message parks in WW, the second is staged by ENet
-             * and the third waits in the session as an admitted datagram. */
+            /* The first message parks in WW. ENet stages the second and
+             * third datagrams without combining separate handoffs. */
             fixture.hold_wire = true;
             for (unsigned i = 0; i < 3; ++i)
                 sendBytes(direction, 47);
@@ -826,10 +861,9 @@ static void caseCarrierFinishWithQueuedInput(void)
                 twfReholdBeforeReplay(&fixture.write_gate);
                 enetRequire(! fixture.wire_resumes[! direction], "Resume overtook the parked write");
             }
-            if (action == kTrailingWrite)
+            if (action == kReverseWrite)
             {
-                /* This write queues behind the third datagram. Once WW owns
-                 * that message, the obsolete write must not hold the carrier. */
+                /* The reverse write can finish while the reader is parked. */
                 sendBytes(! direction, 1);
                 fixture.reblock_after[direction] = 2;
             }
@@ -853,12 +887,12 @@ static void caseCarrierFinishWithQueuedInput(void)
             }
             else
                 twfReleasePayload(&fixture.write_gate);
-            if (action == kTrailingWrite)
+            if (action == kReverseWrite)
             {
                 enetRequire(fixture.received[direction] == 94 && lineQueuedCost(application, ! direction).bytes == 47,
                             "the reader did not reblock the last handoff");
-                enetRequire(! lineIsAlive(carrier) && ! fixture.received[! direction],
-                            "the obsolete write kept the carrier alive or reached its peer");
+                enetRequire(! lineIsAlive(carrier) && fixture.received[! direction] == 1,
+                            "the parked reader blocked the reverse write or kept the carrier alive");
                 twfReleasePayload(&fixture.write_gate);
             }
             enetRequire(! lineIsAlive(carrier) && ! lineIsAlive(application) && ! fixture.wire_resumes[! direction] &&
@@ -988,15 +1022,14 @@ static void casePressure(void)
 {
     static fixture_t fixture;
     openPair(&fixture, kDefaultSettings);
-    /* A full consumer on either application side stops datagram ingress on that side's carrier. */
+    /* A full stream reader leaves the reverse ACK path open. */
     tunnelHoldPressure(fixture.source, fixture.app, false);
     tunnelReleaseDownstreamInput(fixture.source, fixture.app);
-    enetRequire(fixture.wire_pauses[0] == 1 && fixture.wire_resumes[0] == 1,
-                "application pressure was not relayed to the client's carrier");
+    enetRequire(! fixture.wire_pauses[0] && ! fixture.wire_resumes[0],
+                "application pressure reached the client's carrier");
     tunnelHoldPressure(fixture.service, fixture.service_line, true);
     tunnelReleaseUpstreamInput(fixture.service, fixture.service_line);
-    enetRequire(fixture.wire_pauses[1] == 1 && fixture.wire_resumes[1] == 1,
-                "service pressure was not relayed to the server's carrier");
+    enetRequire(! fixture.wire_pauses[1] && ! fixture.wire_resumes[1], "service pressure reached the server's carrier");
     /* A full carrier pauses the producer on the application side. */
     tunnelHoldPressure(fixture.wire, fixture.transport, true);
     tunnelReleaseUpstreamInput(fixture.wire, fixture.transport);
@@ -1314,6 +1347,7 @@ int main(void)
     {
         enetRuntimeStart();
         timers_at_start = twfComponentTimers(getWorkerLoop(0));
+        TEST_RUN_CASE(caseLiveReaderPause);
         TEST_RUN_CASE(caseIncompatibleOffers);
         TEST_RUN_CASE(caseCarrierInitRefusal);
         TEST_RUN_CASE(caseCarrierResumeRevoked);
@@ -1325,7 +1359,7 @@ int main(void)
         TEST_RUN_CASE(caseTransferAndOwnership);
         TEST_RUN_CASE(caseRepeatedEst);
         TEST_RUN_CASE(caseServiceInitRefusal);
-        TEST_RUN_CASE(caseFinishWithReadHold);
+        TEST_RUN_CASE(caseFinishWithPausedReader);
         TEST_RUN_CASE(caseApplicationFinish);
         TEST_RUN_CASE(caseServiceFinish);
         TEST_RUN_CASE(caseCarrierFinish);

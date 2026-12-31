@@ -46,7 +46,6 @@ struct kcpclient_session_s
     kcpclient_session_t   *next;
     session_output_t       output;
     wid_t                  wid;
-    bool                   application_read_hold;
     bool                   application_est_delivered;
 };
 
@@ -69,5 +68,4 @@ input_result_t kcpclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t 
 
 kcp_session_t *kcpclientDetach(kcpclient_lstate_t *ls);
 bool kcpclientSessionCreate(tunnel_t *t, line_t *application);
-void           kcpclientReleaseReadHold(void *user);
-void           kcpclientCheckApplication(kcpclient_session_t *session);
+bool           kcpclientCanDrain(const kcpclient_session_t *session);

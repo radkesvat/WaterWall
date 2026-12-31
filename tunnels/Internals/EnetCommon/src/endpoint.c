@@ -50,7 +50,6 @@ struct enet_association_s
     session_output_t       output;
     wid_t                  wid;
     bool                   est_forwarded;
-    bool                   carrier_read_hold; /* stream consumer asks the carrier to stop reads */
 };
 
 /* A native session can terminate before an already queued companion event. Each attached slot keeps
@@ -105,10 +104,8 @@ static bool associationAdmitDrive(void *user)
 
 static session_output_result_t associationCheckOutput(void *user, bool wire, unsigned sent, bool terminal)
 {
-    enet_association_t *a      = user;
-    line_t             *target = wire ? a->carrier : a->application;
-    return sessionOutputCheck(
-        &a->output, target, wire, a->carrier_read_hold, sent, terminal, true, enetSessionContinue, a->session);
+    enet_association_t *a = user;
+    return sessionReaderOutputCheck(&a->output, a->application, wire, sent, terminal, enetSessionContinue, a->session);
 }
 
 static void associationEmit(void *user, sbuf_t *packet)
@@ -150,7 +147,6 @@ static void serverPromote(enet_association_t *a)
     endpointAttach(a, service, kEnetApplicationLine);
     sessionLinkCarrier(&a->output, a->carrier, service);
     tunnelNextUpstreamInit(t, service);
-    sessionReadLevel(&a->output, a->carrier, a->application, &a->carrier_read_hold);
 }
 
 static void associationConnected(void *user)
@@ -295,7 +291,6 @@ bool enetEndpointStartClient(tunnel_t *t, line_t *application, line_t *carrier)
     /* The fresh carrier's Init and first datagrams queue behind application Init. */
     tunnelNextUpstreamInit(t, carrier);
     sessionLinkCarrier(&a->output, carrier, application);
-    sessionReadLevel(&a->output, a->carrier, a->application, &a->carrier_read_hold);
     enetSessionStart(a->session);
     return true;
 }
@@ -393,9 +388,8 @@ static void endpointProgress(tunnel_t *t, line_t *line)
         return;
 
     if (a->application)
-        sessionPairProgress(
-            &a->output, line, a->carrier, a->application, enetSessionIsPressured(a->session), &a->carrier_read_hold);
-    if (sessionOutputReady(&a->output, a->carrier, a->application, a->carrier_read_hold))
+        sessionPairProgress(&a->output, line, a->carrier, a->application, enetSessionIsPressured(a->session));
+    if (sessionReaderOutputReady(&a->output, a->application))
         enetSessionContinue(a->session);
 }
 
@@ -404,22 +398,14 @@ void enetEndpointApplicationFinish(tunnel_t *t, line_t *line)
     enet_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kEnetApplicationLine && ls->association != NULL);
     enet_association_t     *a       = ls->association;
-    enet_endpoint_tstate_t *ts                = tunnelGetState(t);
-    const bool              release_read_hold = a->carrier_read_hold;
-    a->carrier_read_hold                      = false;
-    enet_session_t *session                   = endpointTake(t, line);
+    enet_endpoint_tstate_t *ts      = tunnelGetState(t);
+    enet_session_t         *session = endpointTake(t, line);
     if (enetSessionIsAlive(session))
     {
         if (a->carrier == NULL || tunnelFinishIsDeferred(t, a->carrier) || ! endpointAdmissionOpen(ts, a->wid))
             enetSessionAbort(session, kEnetSessionAborted);
         else
-        {
             enetSessionAppFinishAt(session, tunnelFinishTimeMS(t, line));
-            /* A detached application cannot release its hold. Admit ACKs for the remaining drain. */
-            if (release_read_hold && enetSessionIsAlive(session) && a->carrier != NULL &&
-                endpointAdmissionOpen(ts, a->wid))
-                tunnelReleaseInput(t, a->carrier, ! a->output.client);
-        }
     }
 }
 

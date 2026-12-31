@@ -42,7 +42,7 @@ void kcpserverCarrierRelease(kcpserver_carrier_t *carrier)
     if (--carrier->refs == 0)
     {
         assert(! carrier->active && carrier->sessions == NULL && ! tunnelWakePending(&carrier->pending_timer) &&
-               carrier->carrier_read_holds == 0);
+               carrier->receive_charge == 0);
         memoryFree(carrier);
     }
 }

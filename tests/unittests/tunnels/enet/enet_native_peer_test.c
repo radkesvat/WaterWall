@@ -181,7 +181,7 @@ static void pump(fixture_t *fixture)
         wire_node_t *node;
         while ((node = wirePop(&fixture->to_driver)) != NULL)
         {
-            enetDriverInput(fixture->driver, node->data, node->length, fixture->now);
+            enetDriverInput(fixture->driver, node->data, node->length, 0, fixture->now);
             free(node);
         }
         while ((node = wirePop(&fixture->to_native)) != NULL)

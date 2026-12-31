@@ -44,7 +44,6 @@ struct kcpserver_session_s
     kcp_session_t         *engine;
     line_t                *service; // Managed creator slot, detached before Finish callouts.
     session_output_t       output;
-    bool                   carrier_read_held;
     bool                   service_est_delivered;
     kcp_settings_t         offered_settings;
 };
@@ -59,7 +58,7 @@ struct kcpserver_carrier_s
     kcpserver_carrier_t *prev;
     kcpserver_session_t *sessions;
     size_t               session_count;
-    size_t               carrier_read_holds;
+    size_t               receive_charge; // Shared receive storage beyond each session's private allowance.
     uint32_t             refs;
     tunnel_wake_t        pending_timer;
     uint64_t             pending_deadline;
@@ -96,6 +95,5 @@ bool kcpserverCarrierControl(kcpserver_carrier_t *carrier, uint8_t kind, const u
 
 bool kcpserverArmPending(kcpserver_carrier_t *carrier, uint64_t deadline);
 
-void kcpserverSetCarrierReadHold(kcpserver_session_t *session, bool held);
 void kcpserverSessionPressure(void *user, bool paused);
 void kcpserverStartService(kcpserver_session_t *session);

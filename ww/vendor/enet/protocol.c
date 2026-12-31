@@ -464,7 +464,7 @@ enet_protocol_handle_send_reliable (ENetHost * host, ENetPeer * peer, const ENet
       return -1;
 
     if (enet_peer_queue_incoming_command (peer, command, (const enet_uint8 *) command + sizeof (ENetProtocolSendReliable), dataLength, ENET_PACKET_FLAG_RELIABLE, 0) == NULL)
-      return -1;
+      return peer -> totalWaitingData >= host -> maximumWaitingData ? 1 : -1;
 
     return 0;
 }
@@ -621,11 +621,15 @@ enet_protocol_handle_send_fragment (ENetHost * host, ENetPeer * peer, const ENet
     {
        ENetProtocol hostCommand = * command;
 
+       /* A local drain accepts no new assemblies but still needs ACKs. */
+       if (peer -> state == ENET_PEER_STATE_DISCONNECT_LATER)
+         return 1;
+
        hostCommand.header.reliableSequenceNumber = startSequenceNumber;
 
        startCommand = enet_peer_queue_incoming_command (peer, & hostCommand, NULL, totalLength, ENET_PACKET_FLAG_RELIABLE, fragmentCount);
        if (startCommand == NULL)
-         return -1;
+         return peer -> totalWaitingData >= host -> maximumWaitingData ? 1 : -1;
     }
     
     if ((startCommand -> fragments [fragmentNumber / 32] & (1u << (fragmentNumber % 32))) == 0)
@@ -1160,9 +1164,19 @@ enet_protocol_handle_incoming_commands (ENetHost * host, ENetEvent * event)
           break;
 
        case ENET_PROTOCOL_COMMAND_SEND_RELIABLE:
-          if (enet_protocol_handle_send_reliable (host, peer, command, & currentData))
+       case ENET_PROTOCOL_COMMAND_SEND_FRAGMENT:
+       {
+          /* A full queue or local drain refuses only this validated command.
+           * Skip its ACK but process later controls in the same datagram. */
+          int result = commandNumber == ENET_PROTOCOL_COMMAND_SEND_RELIABLE
+                     ? enet_protocol_handle_send_reliable (host, peer, command, & currentData)
+                     : enet_protocol_handle_send_fragment (host, peer, command, & currentData);
+          if (result < 0)
             goto commandError;
+          if (result > 0)
+            continue;
           break;
+       }
 
        case ENET_PROTOCOL_COMMAND_SEND_UNRELIABLE:
           if (enet_protocol_handle_send_unreliable (host, peer, command, & currentData))
@@ -1171,11 +1185,6 @@ enet_protocol_handle_incoming_commands (ENetHost * host, ENetEvent * event)
 
        case ENET_PROTOCOL_COMMAND_SEND_UNSEQUENCED:
           if (enet_protocol_handle_send_unsequenced (host, peer, command, & currentData))
-            goto commandError;
-          break;
-
-       case ENET_PROTOCOL_COMMAND_SEND_FRAGMENT:
-          if (enet_protocol_handle_send_fragment (host, peer, command, & currentData))
             goto commandError;
           break;
 

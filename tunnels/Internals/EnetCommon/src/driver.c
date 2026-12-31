@@ -384,7 +384,8 @@ static bool enetDriverCarriesNextCommand(const enet_driver_t *driver, const uint
     return false;
 }
 
-void enetDriverInput(enet_driver_t *driver, const uint8_t *datagram, size_t length, uint64_t now_ms)
+void enetDriverInput(enet_driver_t *driver, const uint8_t *datagram, size_t length, size_t staged_charge,
+                     uint64_t now_ms)
 {
     if (driver->state == kEnetDriverStateClosed || length == 0 || length > (size_t) kEnetDriverHostMtuMax)
     {
@@ -394,9 +395,12 @@ void enetDriverInput(enet_driver_t *driver, const uint8_t *datagram, size_t leng
     /* Reserve room for the missing command above the ordinary admission threshold. A packet's payload is at most
      * half the limit; its fragment map and packet/command structures keep its full charge below one limit.
      * ENet may cross the doubled threshold by one admitted packet's payload plus that bookkeeping. */
-    driver->host->maximumWaitingData = enetDriverCarriesNextCommand(driver, datagram, length)
-                                           ? (size_t) driver->config.receive_buffer_limit * 2U
-                                           : (size_t) driver->config.receive_buffer_limit;
+    const size_t limit = enetDriverCarriesNextCommand(driver, datagram, length)
+                             ? (size_t) driver->config.receive_buffer_limit * 2U
+                             : (size_t) driver->config.receive_buffer_limit;
+    // Delivery to the session releases ENet's native charge. Until the
+    // application takes those bytes, count their actual buffer storage.
+    driver->host->maximumWaitingData = staged_charge < limit ? limit - staged_charge : 0;
     driver->transport.input          = datagram;
     driver->transport.input_length   = length;
     enetDriverRun(driver);

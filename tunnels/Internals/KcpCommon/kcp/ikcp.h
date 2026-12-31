@@ -286,6 +286,16 @@ struct IKCPSEG
 //---------------------------------------------------------------------
 // IKCPCB
 //---------------------------------------------------------------------
+/* Only contiguous data can use the reserve. It fits a 128 KiB record
+ * plus fragment headers even if later packets fill the shared budget. */
+enum
+{
+    IKCP_RECV_RESERVED = 256 << 10,
+    IKCP_RECV_SESSION  = 4 << 20,
+    IKCP_RECV_SHARED   = 48 << 20,
+    IKCP_ACK_LIMIT     = 65536
+};
+
 struct IKCPCB
 {
 	IUINT32 conv, mtu, mss, state;
@@ -296,7 +306,11 @@ struct IKCPCB
 	IUINT32 current, interval, ts_flush, xmit;
 	IUINT32 nrcv_buf, nsnd_buf;
 	IUINT32 nrcv_que, nsnd_que;
-	IUINT32 nodelay, updated;
+    size_t            rcv_queued_bytes, rcv_buffered_bytes;
+    size_t           *rcv_shared_bytes;
+    int               rcv_paused;
+    int               defer_ack_byte; /* An ordered one-byte control. -1 disables deferral. */
+    IUINT32 nodelay, updated;
 	IUINT32 ts_probe, probe_wait;
 	IUINT32 dead_link, incr;
 	struct IQUEUEHEAD snd_queue;
@@ -374,6 +388,13 @@ IUINT32 ikcp_check(const ikcpcb *kcp, IUINT32 current);
 
 // when you received a low level packet (eg. UDP packet), call it
 int ikcp_input(ikcpcb *kcp, const char *data, long size);
+
+// Close the advertised window without changing the acceptable sequence range.
+void ikcp_pause_receive(ikcpcb *kcp, int paused);
+// Ask for an up-to-date window without consuming a PUSH slot.
+void ikcp_probe_window(ikcpcb *kcp);
+// Release both receive queues at terminal retirement, before removing a session.
+void ikcp_drop_receive(ikcpcb *kcp);
 
 // flush pending data
 void ikcp_flush(ikcpcb *kcp);

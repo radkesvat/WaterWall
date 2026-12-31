@@ -32,6 +32,14 @@ the application; it is not a limit on all ENet or process memory. WaterWall's
 existing temporary threshold increase for a missing reliable command remains in
 the driver. See `radkesvat_changes.txt` for the local change record.
 
+`protocol.c` keeps parsing a datagram when the waiting-data threshold
+refuses a validated reliable message or a new fragment assembly, or when
+a local disconnect prevents a new assembly. The refused command gets
+no ACK so the peer can retry. Later ACKs and controls
+in the same datagram can still release the opposite stream. Malformed
+commands still end parsing. See `testReceiveLimitPreservesFollowingAck`
+in `tests/unittests/tunnels/enet/enet_driver_test.c`.
+
 `peer.c`, `protocol.c` and `include/enet/enet.h` bound peer timeout and ping
 settings to 12 hours, preserving zero-as-default and the retry multiplier.
 Initial and doubled retry durations saturate safely at that limit; retry counts

@@ -44,7 +44,8 @@ struct enet_session_s
     buffer_budget_t     budget;        /* retained input in both directions */
     size_t              pending_bytes; /* only application bytes in work */
     enet_staged_queue_t output;        /* datagrams ENet produced during the last driver call */
-    enet_staged_queue_t inbound;       /* stream bytes ENet delivered during the last driver call */
+    enet_staged_queue_t inbound;       /* ordered stream buffers waiting for this application's reader */
+    size_t              inbound_charge;
 
     enet_driver_close_t      close_reason;
     bool                     started : 1;
@@ -53,6 +54,7 @@ struct enet_session_s
     bool                     pressure : 1;
     bool                     connected : 1;
     bool                     connected_pending : 1;
+    bool                     merge_tail : 1; /* coalesce only within one recovered flight */
 
     bool                     closing : 1;    /* no more application bytes are accepted */
     bool                     close_sent : 1; /* the driver was told to close or abort */
@@ -85,6 +87,23 @@ static void sessionDiscardStaged(enet_session_t *s, enet_staged_queue_t *queue)
     {
         bufferpoolReuseBuffer(s->config.pool, enet_staged_queue_t_pull_front(queue));
     }
+    if (queue == &s->inbound)
+        s->inbound_charge = 0;
+}
+
+static sbuf_t *sessionTakeInbound(enet_session_t *s)
+{
+    sbuf_t      *buffer = enet_staged_queue_t_pull_front(&s->inbound);
+    const size_t charge = sbufGetQueueCharge(buffer);
+    assert(s->inbound_charge >= charge);
+    s->inbound_charge -= charge;
+    return buffer;
+}
+
+static void sessionInputDatagram(enet_session_t *s, const sbuf_t *buffer, uint64_t now)
+{
+    s->merge_tail = false;
+    enetDriverInput(s->driver, sbufGetRawPtr(buffer), sbufGetLength(buffer), s->inbound_charge, now);
 }
 
 static void sessionFlushInbound(enet_session_t *s)
@@ -96,7 +115,7 @@ static void sessionFlushInbound(enet_session_t *s)
             output = kSessionOutputDiscard;
         else if (s->callbacks.check_output)
             output = s->callbacks.check_output(s->user, false, s->sent, s->carrier_finishing || s->closed_pending);
-        if (output == kSessionOutputWait)
+        if (output == kSessionOutputWait || output == kSessionOutputPaused)
             return;
         if (output == kSessionOutputDiscard)
         {
@@ -104,7 +123,7 @@ static void sessionFlushInbound(enet_session_t *s)
             return;
         }
         ++s->sent;
-        s->callbacks.payload(s->user, enet_staged_queue_t_pull_front(&s->inbound));
+        s->callbacks.payload(s->user, sessionTakeInbound(s));
     }
 }
 
@@ -132,8 +151,7 @@ static void sessionStreamSink(void *user, const uint8_t *data, size_t length)
     enet_session_t *s = user;
     /* Recovering a missing datagram can release many small messages at once. Reuse space only in
      * this driver's current batch, so ordinary delivery never waits for the next message. */
-    if (! enet_staged_queue_t_is_empty(&s->inbound) &&
-        length <= sbufGetTailroom(*enet_staged_queue_t_back(&s->inbound)))
+    if (s->merge_tail && length <= sbufGetTailroom(*enet_staged_queue_t_back(&s->inbound)))
     {
         sbuf_t *tail = enet_staged_queue_t_pull_back(&s->inbound);
         sbufAppendBytesInPlace(tail, data, length);
@@ -151,7 +169,9 @@ static void sessionStreamSink(void *user, const uint8_t *data, size_t length)
         sbuf_t      *buffer = bufferpoolGetBestFit(s->config.pool, chunk, padding);
         sbufSetLength(buffer, chunk);
         memoryCopyLarge(sbufGetMutablePtr(buffer), data, chunk);
+        s->inbound_charge += sbufGetQueueCharge(buffer);
         enet_staged_queue_t_push_back(&s->inbound, buffer);
+        s->merge_tail = true;
         data += chunk;
         length -= chunk;
     }
@@ -250,7 +270,7 @@ sbuf_t *enetSessionTakeReceived(enet_session_t *s)
     {
         enet_work_t event = enet_work_queue_t_pull_front(&s->work);
         if (event.wire)
-            enetDriverInput(s->driver, sbufGetRawPtr(event.buffer), sbufGetLength(event.buffer), s->current_now);
+            sessionInputDatagram(s, event.buffer, s->current_now);
         else
             s->pending_bytes -= sbufGetLength(event.buffer);
         bufferbudgetReservationRelease(&event.reservation);
@@ -261,7 +281,7 @@ sbuf_t *enetSessionTakeReceived(enet_session_t *s)
             return NULL;
         }
     }
-    return enet_staged_queue_t_is_empty(&s->inbound) ? NULL : enet_staged_queue_t_pull_front(&s->inbound);
+    return enet_staged_queue_t_is_empty(&s->inbound) ? NULL : sessionTakeInbound(s);
 }
 
 static void sessionFlushOutput(enet_session_t *s, bool terminal)
@@ -369,6 +389,15 @@ static void sessionFlush(enet_session_t *s)
         }
     }
     sessionFlushOutput(s, s->closed_pending);
+    if (s->closed_pending && s->close_reason == kEnetDriverCloseRemote && s->config.output && ! s->closing &&
+        ! s->dead && ! s->quiesced && ! enet_staged_queue_t_is_empty(&s->inbound))
+    {
+        /* ENet can acknowledge and disconnect before a live reader takes
+         * its last bytes. Use the carrier's ordered Finish and drain deadline. */
+        enetSessionQuiesce(s);
+        tunnelCloseAfterInput(s->config.output->owner, s->config.output->carrier, ! s->config.client);
+        return;
+    }
     sessionFlushInbound(s);
     if (s->dead || s->quiesced)
     {
@@ -439,17 +468,15 @@ void enetSessionContinue(void *session)
         {
             break;
         }
-        /* One recovered native flight can occupy the entire receive
-         * allowance. Finish handing off that batch before another input
-         * can decode more. Timer service and outgoing writes can proceed. */
-        if (! enet_work_queue_t_is_empty(&s->work) &&
-            (! enet_work_queue_t_front(&s->work)->wire || enet_staged_queue_t_is_empty(&s->inbound)))
+        /* A blocked stream still needs the peer's ACKs and controls.
+         * The driver counts the staged suffix against receive admission. */
+        if (! enet_work_queue_t_is_empty(&s->work))
         {
             enet_work_t event = enet_work_queue_t_pull_front(&s->work);
             bool        taken = true;
             if (event.wire)
             {
-                enetDriverInput(s->driver, sbufGetRawPtr(event.buffer), sbufGetLength(event.buffer), now);
+                sessionInputDatagram(s, event.buffer, now);
             }
             else
             {
@@ -500,8 +527,7 @@ static void sessionSubmit(enet_session_t *s, sbuf_t *buffer, bool wire)
         return;
     }
 
-    const bool must_wait = ! s->started || s->driving || ! enet_work_queue_t_is_empty(&s->work) ||
-                           (wire && ! enet_staged_queue_t_is_empty(&s->inbound));
+    const bool  must_wait = ! s->started || s->driving || ! enet_work_queue_t_is_empty(&s->work);
     enet_work_t event     = {.buffer = buffer, .wire = wire};
     if (must_wait && ! bufferbudgetTryReserve(&s->budget, buffer, &event.reservation))
     {

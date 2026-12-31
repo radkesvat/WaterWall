@@ -66,6 +66,34 @@ static void caseMalformedReplyAfterFinish(bool server)
     teardown();
 }
 
+static void caseIncompleteTooLarge(bool server)
+{
+    testCaseSet("an incomplete KCP record cannot outgrow the local receive buffer");
+    fixture_t fixture;
+    setup(&fixture, false, 1000, 1000, 65535);
+    endpoint_t *ep = openApp();
+    established(ep);
+    kcp_session_t *receiver = server ? ep->server_session : ep->client_session;
+    uint32_t       sequence = kcpSessionControlBlock(receiver)->rcv_nxt;
+    const size_t   limit    = bufferpoolGetLargeBufferSize(getCurrentWorkerBufferPool());
+    size_t         sent     = 0;
+    while (sent <= limit)
+    {
+        const size_t len = min((size_t) 60000, limit + 1 - sent);
+        receivePush(ep,
+                    server,
+                    sequence++,
+                    (uint8_t) (1 + (limit + 1 - sent - len + 59999) / 60000),
+                    (uint32_t) len,
+                    kKcpFrameData,
+                    sent);
+        sent += len;
+    }
+    require(! kcpSessionIsAlive(receiver) && ! ep->received[! server],
+            "impossible partial message retained or delivered");
+    teardown();
+}
+
 static void caseReceiveMessages(bool server)
 {
     for (unsigned closing = 0; closing < 2; ++closing)

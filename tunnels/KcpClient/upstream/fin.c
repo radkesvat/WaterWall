@@ -11,6 +11,9 @@ void kcpclientTunnelUpstreamFinish(tunnel_t *t, line_t *l)
     {
         // A shutdown request closes new-session admission. The engine
         // observes effective worker quiescence when it starts the drain.
-        kcpSessionAppFinish(engine, tunnelFinishTimeMS(t, l), kcpclientReleaseReadHold);
+        if (kcpclientCanDrain(session))
+            kcpSessionAppFinish(engine, tunnelFinishTimeMS(t, l));
+        else
+            kcpSessionAbort(engine, kKcpAborted);
     }
 }

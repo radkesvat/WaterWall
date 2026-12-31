@@ -8,31 +8,6 @@ static bool carrierCanDrain(const kcpserver_carrier_t *carrier)
     return carrier->active && lineCanStartWork(carrier->line, carrier->tunnel) && ! ts->workers[carrier->wid].quiescing;
 }
 
-static void releaseServiceReadHold(kcpserver_session_t *session, bool resume)
-{
-    assert(session->service == NULL);
-    if (! session->carrier_read_held)
-    {
-        return;
-    }
-    kcpserver_carrier_t *carrier = session->carrier;
-    kcpserverSetCarrierReadHold(session, false);
-    if (resume && carrier->carrier_read_holds == 0 && carrierCanDrain(carrier))
-    {
-        tunnelReleaseUpstreamInput(carrier->tunnel, carrier->line);
-    }
-}
-
-static void resumeCarrierForDrain(void *user)
-{
-    kcpserver_session_t *session = user;
-    releaseServiceReadHold(session, true);
-    if (kcpSessionIsAlive(session->engine) && ! carrierCanDrain(session->carrier))
-    {
-        kcpSessionAbort(session->engine, kKcpAborted);
-    }
-}
-
 void kcpserverFinishService(tunnel_t *t, line_t *l)
 {
     kcpserver_lstate_t *ls = lineGetState(l, t);
@@ -47,7 +22,7 @@ void kcpserverFinishService(tunnel_t *t, line_t *l)
     session->service = NULL;
     // WW releases the slot's engine reference after this callback.
     if (carrierCanDrain(session->carrier))
-        kcpSessionAppFinish(engine, tunnelFinishTimeMS(t, l), resumeCarrierForDrain);
+        kcpSessionAppFinish(engine, tunnelFinishTimeMS(t, l));
     else
         kcpSessionAbort(engine, kKcpAborted);
 }
@@ -55,7 +30,7 @@ void kcpserverFinishService(tunnel_t *t, line_t *l)
 static void sessionDestroyed(void *user)
 {
     kcpserver_session_t *session = user;
-    assert(session->service == NULL && ! session->carrier_read_held);
+    assert(session->service == NULL);
     kcpserverCarrierRelease(session->carrier);
     memoryFree(session);
 }
@@ -85,7 +60,6 @@ static void sessionTerminal(void *user, kcp_result_t result)
     session->service = NULL;
     if (service != NULL)
         lineRef(service);
-    releaseServiceReadHold(session, carrier->sessions != NULL || carrier->pending);
     if (result != kKcpConfirmed && result != kKcpPeerDrained && result != kKcpAborted)
     {
         LOGD("KcpServer: session aborted (result %d)", (int) result);
@@ -109,22 +83,13 @@ static bool serverAdmitDrive(void *user)
     return carrier->active && sessionAdmitDrive(carrier->tunnel, carrier->line, session->service);
 }
 
-static session_output_result_t serverCheckOutput(void *user, bool wire, unsigned sent, bool backlog)
+static session_output_result_t serverCheckOutput(void *user, bool wire, unsigned sent)
 {
     kcpserver_session_t *session = user;
-    kcpserver_carrier_t *carrier = session->carrier;
-    line_t              *target  = wire ? carrier->line : session->service;
-    if (! carrier->active)
+    if (! session->carrier->active)
         return kSessionOutputWait;
-    return sessionOutputCheck(&session->output,
-                              target,
-                              wire,
-                              backlog && session->carrier_read_held,
-                              sent,
-                              false,
-                              backlog,
-                              kcpSessionContinue,
-                              session->engine);
+    return sessionReaderOutputCheck(
+        &session->output, session->service, wire, sent, false, kcpSessionContinue, session->engine);
 }
 
 static void sessionEmit(void *user, sbuf_t *packet)
@@ -155,7 +120,8 @@ static bool sessionPeerClose(void *user)
         session->service = NULL;
         sessionCloseDetachedApplication(session->carrier->tunnel, service, false);
     }
-    resumeCarrierForDrain(session);
+    if (! carrierCanDrain(session->carrier))
+        kcpSessionAbort(session->engine, kKcpAborted);
     return true;
 }
 
@@ -191,10 +157,11 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
     session->offered_settings    = carrier->offered_settings;
     kcpserverCarrierRetain(carrier);
     const kcp_config_t config = {
-        .options = ts->options,
-        .pool    = carrier->pool,
-        .output  = &session->output,
-        .loop    = getWorkerLoop(carrier->wid),
+        .options                = ts->options,
+        .pool                   = carrier->pool,
+        .output                 = &session->output,
+        .loop                   = getWorkerLoop(carrier->wid),
+        .carrier_receive_charge = &carrier->receive_charge,
     };
     const kcp_callbacks_t callbacks = {
         .admit        = serverAdmitDrive,

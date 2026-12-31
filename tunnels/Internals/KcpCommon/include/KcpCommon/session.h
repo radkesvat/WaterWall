@@ -78,6 +78,7 @@ typedef struct kcp_config_s
 {
     kcp_options_t  options;
     buffer_pool_t *pool;               /* Owner worker, outlives the session. */
+    size_t        *carrier_receive_charge; /* Server-only excess above each session's private receive allowance. */
     struct session_output_s *output; /* Endpoint owning independent wakes, or NULL for a standalone driver. */
     wloop_t       *loop;               /* NULL permits deterministic explicit Tick calls. */
     uint64_t (*now)(void *clock_user); /* NULL uses loop's monotonic clock. */
@@ -90,7 +91,7 @@ typedef struct kcp_callbacks_s
     bool (*admit)(void *user);
     /* A wait leaves the record in KCP. Only a stream reply to a departed
      * reader can be consumed without delivery. */
-    session_output_result_t (*check_output)(void *user, bool wire, unsigned sent, bool backlog);
+    session_output_result_t (*check_output)(void *user, bool wire, unsigned sent);
     /* Payload and emit transfer the entire buffer on every return. */
     void (*emit)(void *user, sbuf_t *packet);
     void (*payload)(void *user, sbuf_t *payload);
@@ -117,8 +118,8 @@ void kcpSessionSetReady(kcp_session_t *session);
 void kcpSessionSend(kcp_session_t *session, sbuf_t *payload);
 /* Input takes ownership of the complete outer datagram. Identity is checked before FEC/KCP. */
 void kcpSessionInput(kcp_session_t *session, sbuf_t *packet);
-/* Publish closing before calling the detached application's hook, then drain if still alive. */
-void kcpSessionAppFinish(kcp_session_t *session, uint64_t submitted_ms, void (*before_drain)(void *user));
+/* The endpoint has detached the application. Drain from the original deadline. */
+void kcpSessionAppFinish(kcp_session_t *session, uint64_t submitted_ms);
 void kcpSessionAbort(kcp_session_t *session, kcp_result_t result);
 void kcpSessionTick(kcp_session_t *session, uint64_t now);
 void kcpSessionQuiesce(kcp_session_t *session);

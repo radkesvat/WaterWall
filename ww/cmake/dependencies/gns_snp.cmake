@@ -42,6 +42,14 @@ waterwall_gns_write("${overlay}/csteamnetworkingsockets.cpp" "${text}")
 file(READ "${clientlib}/steamnetworkingsockets_snp.cpp" text)
 string(PREPEND text "#include \"gns_external_transport.h\"\n")
 
+# A gap-fill can advance the reliable cursor past that packet before the
+# completed message queue fills. Its retry then gets a duplicate ACK even
+# though later, already acknowledged bytes still need decoding. Keep the
+# bounded receiver alongside the readable queue until the local API closes.
+waterwall_gns_replace(text "m_receiverState.Shutdown();" [=[
+if ( GetState() != k_ESteamNetworkingConnectionState_ClosedByPeer || !m_bReliableDeliveryPending )
+		m_receiverState.Shutdown();]=])
+
 # Reuse the native decoder, including its length checks and stream cursor.
 # Neither a subsequent payload nor retransmission of the original gap is
 # guaranteed to run this decoder again.

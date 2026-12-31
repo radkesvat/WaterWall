@@ -351,7 +351,7 @@ static void sessionFlushInbound(gns_session_t *s)
             output = kSessionOutputDiscard;
         else if (s->callbacks.check_output)
             output = s->callbacks.check_output(s->user, false, s->sent, s->carrier_finishing);
-        if (output == kSessionOutputWait)
+        if (output == kSessionOutputWait || output == kSessionOutputPaused)
             return;
         if (output == kSessionOutputDiscard)
         {
@@ -501,8 +501,16 @@ static void sessionPoll(gns_session_t *s)
     gnsEngineStatus(s->connection, &status);
     if (status.state == kGnsEngineClosedByPeer)
     {
-        /* A peer close ends input. Flush the remaining ready records in
-         * order without asking the closing association for a future turn. */
+        /* GNS can acknowledge and close while the application still owes
+         * an earlier write. Stop the native driver and order a carrier
+         * Finish so its normal receive drain preserves every ready batch. */
+        if (s->config.output && ! s->closing)
+        {
+            gnsSessionQuiesce(s);
+            tunnelCloseAfterInput(s->config.output->owner, s->config.output->carrier, ! s->config.client);
+            return;
+        }
+        /* Standalone engines have no WW carrier to defer. */
         s->carrier_finishing = true;
         if (! s->closing)
             sessionReceive(s);

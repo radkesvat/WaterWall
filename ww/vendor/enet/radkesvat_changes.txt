@@ -12,6 +12,10 @@ Local source changes:
   overflow. Preserve the existing admission threshold and its one-packet
   overshoot. Allocator overhead and application-owned packets are not charged.
 - include/enet/enet.h: document the updated receive counter and threshold units.
+- protocol.c: on receive capacity refusal, skip the validated reliable
+  message or new fragment assembly without acknowledging it. Continue
+  processing the datagram so later ACKs and controls can make progress.
+  Also continue past new fragment assemblies refused during disconnect.
 - peer.c, protocol.c, include/enet/enet.h: clamp peer timeout/ping settings to
   ENET_PEER_MAXIMUM_TIMEOUT (12 hours); saturate retry durations and attempts;
   preserve the timeoutLimit multiplier with a guarded shift. Check the maximum

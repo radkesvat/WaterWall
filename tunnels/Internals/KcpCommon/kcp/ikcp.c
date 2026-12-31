@@ -245,7 +245,11 @@ ikcpcb* ikcp_create(IUINT32 conv, void *user)
 	kcp->snd_una = 0;
 	kcp->snd_nxt = 0;
 	kcp->rcv_nxt = 0;
-	kcp->ts_recent = 0;
+    kcp->rcv_queued_bytes = kcp->rcv_buffered_bytes = 0;
+    kcp->rcv_shared_bytes                           = NULL;
+    kcp->rcv_paused                                 = 0;
+    kcp->defer_ack_byte                             = -1;
+    kcp->ts_recent = 0;
 	kcp->ts_lastack = 0;
 	kcp->ts_probe = 0;
 	kcp->probe_wait = 0;
@@ -299,6 +303,68 @@ ikcpcb* ikcp_create(IUINT32 conv, void *user)
 	return kcp;
 }
 
+/* Only contiguous data can use the private reserve. A gap can
+ * therefore always close, even when siblings fill the shared budget.
+ * Promoting segments from the reorder buffer can only free credit. */
+static size_t ikcp_extra_bytes(size_t queued, size_t buffered)
+{
+    return buffered + (queued > IKCP_RECV_RESERVED ? queued - IKCP_RECV_RESERVED : 0);
+}
+
+static void ikcp_set_receive_bytes(ikcpcb *kcp, size_t queued, size_t buffered)
+{
+    if (kcp->rcv_shared_bytes)
+    {
+        size_t old = ikcp_extra_bytes(kcp->rcv_queued_bytes, kcp->rcv_buffered_bytes);
+        assert(*kcp->rcv_shared_bytes >= old);
+        *kcp->rcv_shared_bytes -= old;
+        *kcp->rcv_shared_bytes += ikcp_extra_bytes(queued, buffered);
+        assert(*kcp->rcv_shared_bytes <= IKCP_RECV_SHARED);
+    }
+    kcp->rcv_queued_bytes   = queued;
+    kcp->rcv_buffered_bytes = buffered;
+}
+
+static int ikcp_receive_fits(const ikcpcb *kcp, size_t queued, size_t buffered)
+{
+    size_t extra = ikcp_extra_bytes(queued, buffered);
+    if (extra > IKCP_RECV_SESSION - IKCP_RECV_RESERVED)
+        return 0;
+    if (kcp->rcv_shared_bytes)
+    {
+        size_t old = ikcp_extra_bytes(kcp->rcv_queued_bytes, kcp->rcv_buffered_bytes);
+        return extra - old <= IKCP_RECV_SHARED - *kcp->rcv_shared_bytes;
+    }
+    return 1;
+}
+
+/* Don't close a gap just because the reorder buffer is full. Advertise
+ * zero only when even the smallest in-order record cannot enter. */
+static int ikcp_receive_full(const ikcpcb *kcp)
+{
+    size_t minimum = kcp->rcv_queued_bytes + sizeof(IKCPSEG) + 1;
+    return kcp->nrcv_que >= kcp->rcv_wnd ||
+           (minimum > IKCP_RECV_RESERVED && ! ikcp_receive_fits(kcp, minimum, kcp->rcv_buffered_bytes));
+}
+
+void ikcp_drop_receive(ikcpcb *kcp)
+{
+    while (! iqueue_is_empty(&kcp->rcv_buf))
+    {
+        IKCPSEG *seg = iqueue_entry(kcp->rcv_buf.next, IKCPSEG, node);
+        iqueue_del(&seg->node);
+        ikcp_segment_delete(kcp, seg);
+    }
+    while (! iqueue_is_empty(&kcp->rcv_queue))
+    {
+        IKCPSEG *seg = iqueue_entry(kcp->rcv_queue.next, IKCPSEG, node);
+        iqueue_del(&seg->node);
+        ikcp_segment_delete(kcp, seg);
+    }
+    kcp->nrcv_buf = kcp->nrcv_que = 0;
+    ikcp_set_receive_bytes(kcp, 0, 0);
+    kcp->rcv_shared_bytes = NULL;
+}
 
 //---------------------------------------------------------------------
 // release a new kcpcb
@@ -313,18 +379,9 @@ void ikcp_release(ikcpcb *kcp)
 			iqueue_del(&seg->node);
 			ikcp_segment_delete(kcp, seg);
 		}
-		while (!iqueue_is_empty(&kcp->rcv_buf)) {
-			seg = iqueue_entry(kcp->rcv_buf.next, IKCPSEG, node);
-			iqueue_del(&seg->node);
-			ikcp_segment_delete(kcp, seg);
-		}
-		while (!iqueue_is_empty(&kcp->snd_queue)) {
+        ikcp_drop_receive(kcp);
+        while (!iqueue_is_empty(&kcp->snd_queue)) {
 			seg = iqueue_entry(kcp->snd_queue.next, IKCPSEG, node);
-			iqueue_del(&seg->node);
-			ikcp_segment_delete(kcp, seg);
-		}
-		while (!iqueue_is_empty(&kcp->rcv_queue)) {
-			seg = iqueue_entry(kcp->rcv_queue.next, IKCPSEG, node);
 			iqueue_del(&seg->node);
 			ikcp_segment_delete(kcp, seg);
 		}
@@ -356,6 +413,49 @@ void ikcp_setoutput(ikcpcb *kcp, int (*output)(const char *buf, int len,
 	kcp->output = output;
 }
 
+static void ikcp_ack_push(ikcpcb *kcp, IUINT32 sn, IUINT32 ts);
+
+static int ikcp_defer_ack(const ikcpcb *kcp, const char *data, IUINT32 len)
+{
+    return len == 1 && (unsigned char) data[0] == kcp->defer_ack_byte;
+}
+
+/* Leave an ordered control behind earlier records in rcv_buf. This
+ * withholds both its individual ACK and the UNA on every other command.
+ * A matching byte inside a fragmented message is a continuation. */
+static int ikcp_can_promote(const ikcpcb *kcp, int deferred)
+{
+    if (kcp->nrcv_que >= kcp->rcv_wnd)
+        return 0;
+    if (! deferred || ! kcp->nrcv_que)
+        return 1;
+    return iqueue_entry(kcp->rcv_queue.prev, IKCPSEG, node)->frg != 0;
+}
+
+static void ikcp_promote(ikcpcb *kcp)
+{
+    size_t moved = 0;
+    while (! iqueue_is_empty(&kcp->rcv_buf))
+    {
+        IKCPSEG *seg      = iqueue_entry(kcp->rcv_buf.next, IKCPSEG, node);
+        int      deferred = ikcp_defer_ack(kcp, seg->data, seg->len);
+        if (seg->sn != kcp->rcv_nxt || ! ikcp_can_promote(kcp, deferred))
+            break;
+        if (deferred)
+            ikcp_ack_push(kcp, seg->sn, seg->ts);
+        iqueue_del(&seg->node);
+        kcp->nrcv_buf--;
+        iqueue_add_tail(&seg->node, &kcp->rcv_queue);
+        kcp->nrcv_que++;
+        kcp->rcv_nxt++;
+        moved += sizeof(*seg) + seg->len;
+    }
+    if (moved)
+    {
+        assert(kcp->rcv_buffered_bytes >= moved);
+        ikcp_set_receive_bytes(kcp, kcp->rcv_queued_bytes + moved, kcp->rcv_buffered_bytes - moved);
+    }
+}
 
 //---------------------------------------------------------------------
 // user/upper level recv: returns size, returns below zero for EAGAIN
@@ -382,10 +482,10 @@ int ikcp_recv(ikcpcb *kcp, char *buffer, int len)
 	if (peeksize > len) 
 		return -3;
 
-	if (kcp->nrcv_que >= kcp->rcv_wnd)
-		recover = 1;
+    if (ikcp_receive_full(kcp))
+        recover = 1;
 
-	// merge fragment
+    // merge fragment
 	for (len = 0, p = kcp->rcv_queue.next; p != &kcp->rcv_queue; ) {
 		int fragment;
 		seg = iqueue_entry(p, IKCPSEG, node);
@@ -404,8 +504,10 @@ int ikcp_recv(ikcpcb *kcp, char *buffer, int len)
 		}
 
 		if (ispeek == 0) {
-			iqueue_del(&seg->node);
-			ikcp_segment_delete(kcp, seg);
+            assert(kcp->rcv_queued_bytes >= sizeof(*seg) + seg->len);
+            ikcp_set_receive_bytes(kcp, kcp->rcv_queued_bytes - sizeof(*seg) - seg->len, kcp->rcv_buffered_bytes);
+            iqueue_del(&seg->node);
+            ikcp_segment_delete(kcp, seg);
 			kcp->nrcv_que--;
 		}
 
@@ -415,28 +517,17 @@ int ikcp_recv(ikcpcb *kcp, char *buffer, int len)
 
 	assert(len == peeksize);
 
-	// move available data from rcv_buf -> rcv_queue
-	while (! iqueue_is_empty(&kcp->rcv_buf)) {
-		seg = iqueue_entry(kcp->rcv_buf.next, IKCPSEG, node);
-		if (seg->sn == kcp->rcv_nxt && kcp->nrcv_que < kcp->rcv_wnd) {
-			iqueue_del(&seg->node);
-			kcp->nrcv_buf--;
-			iqueue_add_tail(&seg->node, &kcp->rcv_queue);
-			kcp->nrcv_que++;
-			kcp->rcv_nxt++;
-		}	else {
-			break;
-		}
-	}
+    ikcp_promote(kcp);
 
-	// fast recover
-	if (kcp->nrcv_que < kcp->rcv_wnd && recover) {
-		// ready to send back IKCP_CMD_WINS in ikcp_flush
+    // fast recover
+    if (recover && ! ikcp_receive_full(kcp))
+    {
+        // ready to send back IKCP_CMD_WINS in ikcp_flush
 		// tell remote my window size
 		kcp->probe |= IKCP_ASK_TELL;
-	}
+    }
 
-	return len;
+    return len;
 }
 
 
@@ -651,8 +742,16 @@ static void ikcp_ack_push(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 	IUINT32 newsize = kcp->ackcount + 1;
 	IUINT32 *ptr;
 
-	if (newsize > kcp->ackblock) {
-		IUINT32 *acklist;
+    /* Duplicates can keep arriving while an output batch is parked.
+     * Bound selective ACK storage. Cumulative ACKs and retries still work. */
+    if (newsize > IKCP_ACK_LIMIT)
+    {
+        kcp->probe |= IKCP_ASK_TELL;
+        return;
+    }
+    if (newsize > kcp->ackblock)
+    {
+        IUINT32 *acklist;
 		IUINT32 newblock;
 
 		for (newblock = 8; newblock < newsize; newblock <<= 1);
@@ -674,9 +773,9 @@ static void ikcp_ack_push(ikcpcb *kcp, IUINT32 sn, IUINT32 ts)
 
 		kcp->acklist = acklist;
 		kcp->ackblock = newblock;
-	}
+    }
 
-	ptr = &kcp->acklist[kcp->ackcount * 2];
+    ptr = &kcp->acklist[kcp->ackcount * 2];
 	ptr[0] = sn;
 	ptr[1] = ts;
 	kcp->ackcount++;
@@ -692,68 +791,67 @@ static void ikcp_ack_get(const ikcpcb *kcp, int p, IUINT32 *sn, IUINT32 *ts)
 //---------------------------------------------------------------------
 // parse data
 //---------------------------------------------------------------------
-void ikcp_parse_data(ikcpcb *kcp, IKCPSEG *newseg)
+static void ikcp_receive_push(ikcpcb *kcp, IUINT32 sn, IUINT32 ts, IUINT32 frg, const char *data, IUINT32 len)
 {
-	struct IQUEUEHEAD *p, *prev;
-	IUINT32 sn = newseg->sn;
-	int repeat = 0;
-	
-	if (_itimediff(sn, kcp->rcv_nxt + kcp->rcv_wnd) >= 0 ||
-		_itimediff(sn, kcp->rcv_nxt) < 0) {
-		ikcp_segment_delete(kcp, newseg);
-		return;
-	}
+    if (_itimediff(sn, kcp->rcv_nxt) < 0)
+    {
+        ikcp_ack_push(kcp, sn, ts);
+        return;
+    }
+    if (_itimediff(sn, kcp->rcv_nxt + kcp->rcv_wnd) >= 0)
+        return;
 
-	for (p = kcp->rcv_buf.prev; p != &kcp->rcv_buf; p = prev) {
-		IKCPSEG *seg = iqueue_entry(p, IKCPSEG, node);
-		prev = p->prev;
-		if (seg->sn == sn) {
-			repeat = 1;
-			break;
-		}
-		if (_itimediff(sn, seg->sn) > 0) {
-			break;
-		}
-	}
+    struct IQUEUEHEAD *prev = kcp->rcv_buf.prev;
+    while (prev != &kcp->rcv_buf)
+    {
+        IKCPSEG *stored = iqueue_entry(prev, IKCPSEG, node);
+        if (stored->sn == sn)
+        {
+            if (! ikcp_defer_ack(kcp, stored->data, stored->len))
+                ikcp_ack_push(kcp, sn, ts);
+            return;
+        }
+        if (_itimediff(sn, stored->sn) > 0)
+            break;
+        prev = prev->prev;
+    }
 
-	if (repeat == 0) {
-		iqueue_init(&newseg->node);
-		iqueue_add(&newseg->node, p);
-		kcp->nrcv_buf++;
-	}	else {
-		ikcp_segment_delete(kcp, newseg);
-	}
+    /* The enclosing segment has already supplied its reverse ACK and
+     * window. Refuse only the new payload, before copying or ACKing it. */
+    size_t cost     = sizeof(IKCPSEG) + len;
+    int    deferred = ikcp_defer_ack(kcp, data, len);
+    int    ready    = sn == kcp->rcv_nxt && ikcp_can_promote(kcp, deferred);
+    size_t queued   = kcp->rcv_queued_bytes + (ready ? cost : 0);
+    size_t buffered = kcp->rcv_buffered_bytes + (ready ? 0 : cost);
+    if (kcp->nrcv_que >= kcp->rcv_wnd || ! ikcp_receive_fits(kcp, queued, buffered))
+    {
+        kcp->probe |= IKCP_ASK_TELL;
+        return;
+    }
 
-#if 0
-	ikcp_qprint("rcvbuf", &kcp->rcv_buf);
-	printf("rcv_nxt=%lu\n", kcp->rcv_nxt);
-#endif
-
-	// move available data from rcv_buf -> rcv_queue
-	while (! iqueue_is_empty(&kcp->rcv_buf)) {
-		IKCPSEG *seg = iqueue_entry(kcp->rcv_buf.next, IKCPSEG, node);
-		if (seg->sn == kcp->rcv_nxt && kcp->nrcv_que < kcp->rcv_wnd) {
-			iqueue_del(&seg->node);
-			kcp->nrcv_buf--;
-			iqueue_add_tail(&seg->node, &kcp->rcv_queue);
-			kcp->nrcv_que++;
-			kcp->rcv_nxt++;
-		}	else {
-			break;
-		}
-	}
-
-#if 0
-	ikcp_qprint("queue", &kcp->rcv_queue);
-	printf("rcv_nxt=%lu\n", kcp->rcv_nxt);
-#endif
-
-#if 1
-//	printf("snd(buf=%d, queue=%d)\n", kcp->nsnd_buf, kcp->nsnd_que);
-//	printf("rcv(buf=%d, queue=%d)\n", kcp->nrcv_buf, kcp->nrcv_que);
-#endif
+    IKCPSEG *seg = ikcp_segment_new(kcp, len);
+    seg->frg     = frg;
+    seg->ts      = ts;
+    seg->sn      = sn;
+    seg->len     = len;
+    if (len)
+        wwMemoryCopyLarge(seg->data, data, len);
+    ikcp_set_receive_bytes(kcp, queued, buffered);
+    if (ready || ! deferred)
+        ikcp_ack_push(kcp, sn, ts);
+    if (ready)
+    {
+        iqueue_add_tail(&seg->node, &kcp->rcv_queue);
+        ++kcp->nrcv_que;
+        ++kcp->rcv_nxt;
+        ikcp_promote(kcp);
+    }
+    else
+    {
+        iqueue_add(&seg->node, prev);
+        ++kcp->nrcv_buf;
+    }
 }
-
 
 //---------------------------------------------------------------------
 // input data
@@ -774,7 +872,6 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 		IUINT32 ts, sn, len, una, conv;
 		IUINT16 wnd;
 		IUINT8 cmd, frg;
-		IKCPSEG *seg;
 
 		if (size < (int)IKCP_OVERHEAD) break;
 
@@ -836,27 +933,8 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 				ikcp_log(kcp, IKCP_LOG_IN_DATA, 
 					"input psh: sn=%lu ts=%lu", (unsigned long)sn, (unsigned long)ts);
 			}
-			if (_itimediff(sn, kcp->rcv_nxt + kcp->rcv_wnd) < 0) {
-				ikcp_ack_push(kcp, sn, ts);
-				if (_itimediff(sn, kcp->rcv_nxt) >= 0) {
-					seg = ikcp_segment_new(kcp, len);
-					seg->conv = conv;
-					seg->cmd = cmd;
-					seg->frg = frg;
-					seg->wnd = wnd;
-					seg->ts = ts;
-					seg->sn = sn;
-					seg->una = una;
-					seg->len = len;
-
-					if (len > 0) {
-						wwMemoryCopyLarge(seg->data, data, len);
-					}
-
-					ikcp_parse_data(kcp, seg);
-				}
-			}
-		}
+            ikcp_receive_push(kcp, sn, ts, frg, data, len);
+        }
 		else if (cmd == IKCP_CMD_WASK) {
 			// ready to send back IKCP_CMD_WINS in ikcp_flush
 			// tell remote my window size
@@ -928,9 +1006,23 @@ static char *ikcp_encode_seg(char *ptr, const IKCPSEG *seg)
 	return ptr;
 }
 
+void ikcp_pause_receive(ikcpcb *kcp, int paused)
+{
+    if (kcp->rcv_paused != paused)
+    {
+        kcp->rcv_paused = paused;
+        kcp->probe |= IKCP_ASK_TELL;
+    }
+}
+
+void ikcp_probe_window(ikcpcb *kcp)
+{
+    kcp->probe |= IKCP_ASK_SEND;
+}
+
 static IUINT32 ikcp_wnd_unused(const ikcpcb *kcp)
 {
-    if (kcp->nrcv_que < kcp->rcv_wnd)
+    if (! kcp->rcv_paused && ! ikcp_receive_full(kcp))
     {
         return _imin_(kcp->rcv_wnd - kcp->nrcv_que, UINT16_MAX);
     }

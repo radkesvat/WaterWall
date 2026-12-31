@@ -1,37 +1,5 @@
 #include "structure.h"
 
-void kcpserverSetCarrierReadHold(kcpserver_session_t *session, bool held)
-{
-    if (session->carrier_read_held == held)
-    {
-        return;
-    }
-    session->carrier_read_held = held;
-    if (held)
-    {
-        ++session->carrier->carrier_read_holds;
-    }
-    else
-    {
-        assert(session->carrier->carrier_read_holds > 0);
-        --session->carrier->carrier_read_holds;
-    }
-}
-
-/* Each service owns one share of its carrier's read suspension. */
-static void checkService(kcpserver_session_t *session)
-{
-    kcpserver_carrier_t *carrier = session->carrier;
-    if (sessionOutputLevel(carrier->tunnel, session->service, true))
-    {
-        session->output.release_reads = false;
-        kcpserverSetCarrierReadHold(session, true);
-        tunnelHoldPressure(carrier->tunnel, carrier->line, true);
-    }
-    else if (session->carrier_read_held)
-        sessionOutputAllowReads(&session->output, session->service);
-}
-
 void kcpserverSessionPressure(void *user, bool paused)
 {
     kcpserver_session_t *session = user;
@@ -46,22 +14,8 @@ static void sessionProgress(tunnel_t *t, line_t *line, kcpserver_session_t *sess
     if (! carrier->active || ! kcpSessionIsAlive(session->engine) || ! sessionAdmitDrive(t, carrier->line, service))
         return;
     if (service)
-    {
-        if (line == service && tunnelNotified(t, line, true, kNotifyPressure))
-            checkService(session);
-        if (line == carrier->line && tunnelNotified(t, line, false, kNotifyPressure | kNotifyTurn))
-            kcpserverSessionPressure(session, kcpSessionIsPressured(session->engine));
-        if (sessionRecheckProducer(&session->output, line, carrier->line, service) &&
-            ! kcpSessionIsPressured(session->engine))
-            tunnelReleaseDownstreamInput(t, service);
-        if (sessionRecheckReads(&session->output, line, carrier->line, service))
-        {
-            kcpserverSetCarrierReadHold(session, false);
-            if (! carrier->carrier_read_holds)
-                tunnelReleaseUpstreamInput(t, carrier->line);
-        }
-    }
-    if (sessionOutputReady(&session->output, carrier->line, service, session->carrier_read_held))
+        sessionPairProgress(&session->output, line, carrier->line, service, kcpSessionIsPressured(session->engine));
+    if (sessionReaderOutputReady(&session->output, service))
         kcpSessionContinue(session->engine);
 }
 
@@ -96,7 +50,6 @@ void kcpserverStartService(kcpserver_session_t *session)
     kcp_session_t       *engine  = session->engine;
     sessionLinkCarrier(&session->output, carrier->line, session->service);
     tunnelNextUpstreamInit(carrier->tunnel, session->service);
-    checkService(session);
     kcpSessionSetReady(engine);
     kcpSessionStart(engine);
 }

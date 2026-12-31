@@ -46,7 +46,7 @@ typedef struct endpoint_s
     unsigned       app_finishes, service_finishes, transport_finishes, app_aborts, service_aborts;
     unsigned       establishments, pauses[2], resumes[2];
     size_t         received[2], received_at_finish[2], sent[2];
-    bool           app_closed, paused[2], carrier_read_paused, service_est_sent;
+    bool                 app_closed, paused[2], service_est_sent;
 } endpoint_t;
 typedef struct packet_s
 {
@@ -68,7 +68,8 @@ typedef enum service_est_phase_e
 } service_est_phase_t;
 typedef struct fixture_s
 {
-    twf_payload_gate_t   write_gate, reply_gate;
+    twf_payload_gate_t   write_gate;
+    line_t              *park_next_write;
     twf_session_reader_t carrier_reader;
     node_t          nodes[5];
     tunnel_t       *source, *client, *wire, *server, *service;
@@ -104,9 +105,7 @@ typedef struct fixture_s
 
     unsigned expired_pushes, expired_acks;
     sbuf_t  *saved_close, *saved_hello, *saved_confirm, *saved_data, *saved_ack, *saved_parity;
-    bool     enforce_read_pause, server_read_paused, finish_carrier_on_resume, check_configured_peer;
-    unsigned blocked_reads[2], received_on_resume;
-    endpoint_t         *drain_resume_endpoint;
+    bool                finish_carrier_on_close, check_configured_peer;
     service_est_phase_t service_est_phase;
     bool                repeat_est;
     unsigned            carrier_est_relays;
@@ -262,7 +261,14 @@ static void twfReaderProgress(tunnel_t *owner, line_t *line)
     else if (owner == active->service)
         twfCheckReader(&byService(line)->service_reader, owner, line);
     else if (line == active->carrier)
+    {
+        if (tunnelNotified(owner, line, true, kNotifyTurn))
+        {
+            tunnelCloseFrom(owner, line);
+            return;
+        }
         twfCheckReader(&active->carrier_reader, owner, line);
+    }
     else
         twfCheckReader(&byTransport(line)->transport_reader, owner, line);
 }
@@ -346,19 +352,29 @@ static void checkPayload(endpoint_t *ep, unsigned direction, line_t *line, sbuf_
     ep->received[direction] += sbufGetLength(payload);
     lineReuseBuffer(line, payload);
 }
+/* Model the adapter becoming busy after KCP has handed off this record.
+ * Closing the gate beforehand would leave the record inside KCP. */
+static input_result_t parkAcceptedWrite(tunnel_t *t, line_t *line, input_t *input)
+{
+    active->park_next_write = NULL;
+    return twfParkCurrentWrite(&active->write_gate, t, line, t == active->service, input);
+}
+
 static input_result_t appPayload(tunnel_t *t, line_t *line, input_t *input)
 {
-    sbuf_t *payload = inputTake(input);
     require(t == active->source, "unexpected reply target");
-    checkPayload(byApp(line), 1, line, payload);
+    if (active->park_next_write == line)
+        return parkAcceptedWrite(t, line, input);
+    checkPayload(byApp(line), 1, line, inputTake(input));
     return kInputReady;
 }
 static input_result_t servicePayload(tunnel_t *t, line_t *line, input_t *input)
 {
-    sbuf_t *payload = inputTake(input);
     require(t == active->service, "unexpected service target");
+    if (active->park_next_write == line)
+        return parkAcceptedWrite(t, line, input);
     signalServiceEst(t, line, kEstOnServicePayload);
-    checkPayload(byService(line), 0, line, payload);
+    checkPayload(byService(line), 0, line, inputTake(input));
     return kInputReady;
 }
 static void sendBytes(endpoint_t *ep, unsigned direction, size_t size);
@@ -503,8 +519,9 @@ static void serviceReads(tunnel_t *t, line_t *line, bool stopped)
         }
         if (active->service_pressure_action == kServicePressureFinishCarrier)
         {
-            /* Have the actual carrier owner close while applying a read hold. */
-            tunnelHoldPressure(t, line, true);
+            /* Interrupt the pressure relay on the carrier owner's next turn. */
+            active->service_pressure_action = kServicePressureNone;
+            require(tunnelRequestTurn(active->wire, active->carrier, true, false), "carrier close turn refused");
             return;
         }
         if (active->service_pressure_action == kServicePressureFinishOnPause)
@@ -567,33 +584,20 @@ static uint32_t le32(const uint8_t *bytes)
 {
     return (uint32_t) bytes[0] | (uint32_t) bytes[1] << 8 | (uint32_t) bytes[2] << 16 | (uint32_t) bytes[3] << 24;
 }
-static void deliverAdmitted(packet_t packet)
-{
-    if (packet.direction == 0)
-    {
-        if (active->carrier && lineIsAlive(active->carrier))
-            tunnelNextUpstreamPayload(active->wire, active->carrier, packet.buffer);
-        else
-            bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), packet.buffer);
-    }
-    else if (packet.endpoint && packet.endpoint->transport && lineIsAlive(packet.endpoint->transport))
-        tunnelPrevDownstreamPayload(active->wire, packet.endpoint->transport, packet.buffer);
-    else
-        bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), packet.buffer);
-}
 static void deliver(packet_t packet)
 {
     line_t *carrier = packet.direction == 0 ? active->carrier : packet.endpoint ? packet.endpoint->transport : NULL;
-    bool    paused  = packet.direction == 0 ? active->server_read_paused
-                                            : packet.endpoint != NULL && packet.endpoint->carrier_read_paused;
-    if (active->enforce_read_pause && paused && carrier != NULL && lineIsAlive(carrier))
+    // UDP ingress drops an arrival when its peer is paused. It cannot
+    // preserve that datagram for a later release or inspect its KCP session.
+    if (! carrier || ! lineIsAlive(carrier) || tunnelConsumerPaused(active->wire, carrier, ! packet.direction))
     {
-        require(active->count_packets < kMaxPackets, "paused carrier queue exceeded its bound");
-        ++active->blocked_reads[packet.direction];
-        active->queue[active->count_packets++] = packet;
+        bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), packet.buffer);
         return;
     }
-    deliverAdmitted(packet);
+    if (packet.direction == 0)
+        tunnelNextUpstreamPayload(active->wire, carrier, packet.buffer);
+    else
+        tunnelPrevDownstreamPayload(active->wire, carrier, packet.buffer);
 }
 static void queueWire(unsigned direction, endpoint_t *ep, sbuf_t *packet)
 {
@@ -674,9 +678,11 @@ static void queueWire(unsigned direction, endpoint_t *ep, sbuf_t *packet)
             if (! active->saved_close)
                 active->saved_close = copyPacket(packet);
         }
-        if (inner[at + 4] == 82 && active->close_transmissions && direction != active->close_direction &&
+        // Every command carries the cumulative ACK, including reverse DATA.
+        if (active->close_transmissions && direction != active->close_direction &&
             ! memcmp(active->close_nonce, wire.client_nonce, kKcpNonceSize) &&
-            (le32(inner + at + 12) == active->close_sequence || le32(inner + at + 16) > active->close_sequence))
+            ((inner[at + 4] == 82 && le32(inner + at + 12) == active->close_sequence) ||
+             le32(inner + at + 16) > active->close_sequence))
             acknowledges_close = true;
         at += 24U + body;
     }
@@ -720,6 +726,14 @@ static void queueWire(unsigned direction, endpoint_t *ep, sbuf_t *packet)
                 "READY abort did not close both wire admissions");
         return;
     }
+    if (is_close && active->finish_carrier_on_close)
+    {
+        active->finish_carrier_on_close = false;
+        line_t *carrier                 = direction ? active->carrier : ep->transport;
+        lineReuseBuffer(carrier, packet);
+        tunnelCloseFrom(active->wire, carrier);
+        return;
+    }
     if (is_close && active->drop_close && ! active->dropped_close)
     {
         active->dropped_close = true;
@@ -737,7 +751,7 @@ static void queueWire(unsigned direction, endpoint_t *ep, sbuf_t *packet)
         active->backlog_service_init = false;
         // CONFIRM's locally admitted READY and independent service Init
         // can both progress despite unrelated transport notifications.
-        deliverAdmitted((packet_t) {packet, ep, direction});
+        deliver((packet_t) {packet, ep, direction});
         // Cross a worker yield within this line's control allowance.
         for (unsigned i = 0; i < 2 * kTunnelDispatchQuantum; ++i)
             tunnelPrevDownstreamEst(active->wire, ep->transport);
@@ -849,60 +863,12 @@ static void wireEst(tunnel_t *t, line_t *line)
 
 static void wireReads(tunnel_t *t, line_t *line, bool stopped)
 {
+    require(t == active->wire, "wire pressure reached a foreign node");
+    const bool server = line == active->carrier;
     if (stopped)
-    {
-
-        discard t;
-        bool    server = line == active->carrier;
         ++active->wire_pauses[server];
-        if (server)
-        {
-            active->server_read_paused = true;
-            if (active->service_pressure_action == kServicePressureFinishCarrier)
-            {
-                active->service_pressure_action = kServicePressureNone;
-                tunnelCloseFrom(t, line);
-            }
-        }
-        else
-            byTransport(line)->carrier_read_paused = true;
-        return;
-    }
-
-    bool server = line == active->carrier;
-    ++active->wire_resumes[server];
-    if (server)
-        active->server_read_paused = false;
     else
-        byTransport(line)->carrier_read_paused = false;
-    if (active->finish_carrier_on_resume)
-    {
-        active->finish_carrier_on_resume = false;
-        tunnelCloseFrom(t, line);
-        require(! lineCanStartWork(line, t), "Resume reentry left the carrier open");
-        return;
-    }
-    endpoint_t *closing = active->drain_resume_endpoint;
-    if (closing != NULL)
-    {
-        active->drain_resume_endpoint = NULL;
-        require(kcpSessionSendDeadline(server ? closing->server_session : closing->client_session) != 0,
-                "carrier resumed before the KCP close deadline was published");
-        require(! lineCanStartWork(server ? closing->service : closing->app, server ? active->server : active->client),
-                "carrier resumed before detaching application work");
-        for (size_t i = 0; i < active->count_packets; ++i)
-        {
-            packet_t packet = active->queue[i];
-            if (packet.direction == (server ? 0U : 1U) && packet.endpoint == closing)
-            {
-                --active->count_packets;
-                memmove(active->queue + i, active->queue + i + 1, (active->count_packets - i) * sizeof(packet));
-                ++active->received_on_resume;
-                deliver(packet);
-                break;
-            }
-        }
-    }
+        ++active->wire_resumes[server];
 }
 
 static void requireStateZero(line_t *line, tunnel_t *tunnel);
@@ -1174,80 +1140,120 @@ static void caseConfiguredPeer(void)
     teardown();
 }
 
-static void caseSharedCarrierReadHolds(bool terminal)
+static void caseBothReadersPaused(bool fec)
 {
-    testCaseSet(terminal ? "shared read hold released on session-local termination"
-                         : "shared read holds survive repeat Pause, Resume and retirement");
+    testCaseSet("KCP keeps both zero windows alive until a reader resumes");
     fixture_t fixture;
-    setup(&fixture, false, 1000, 1000, 1500);
-    endpoint_t *a = openApp();
-    established(a);
-    endpoint_t *b = openApp();
-    established(b);
-    fixture.enforce_read_pause = true;
-    applicationReadPressure(a, true, true);
-    applicationReadPressure(a, true, true);
-    applicationReadPressure(b, true, true);
-    require(fixture.wire_pauses[1] == 1 && fixture.server_read_paused,
-            "shared carrier stopped reading more than once for overlapping service holds");
-    if (terminal)
-    {
-        applicationReadPressure(b, true, false);
-        require(fixture.wire_resumes[1] == 0 && fixture.server_read_paused,
-                "sibling Resume cleared the remaining service hold");
-        kcpSessionAbort(a->server_session, kKcpProtocolFailure);
-        require(fixture.wire_resumes[1] == 1 && ! fixture.server_read_paused && ! lineIsAlive(a->service) &&
-                    lineIsAlive(b->service) && lineIsAlive(fixture.carrier),
-                "session-local termination stranded the surviving sibling's carrier");
-        sendBytes(b, 0, 12001);
-        pump(100);
-        require(b->received[0] == 12001, "surviving service could not receive after terminal hold release");
-    }
-    else
-    {
-        applicationReadPressure(a, true, false);
-        applicationReadPressure(a, true, false);
-        require(fixture.wire_resumes[1] == 0 && fixture.server_read_paused,
-                "repeat Resume cleared the sibling's read hold");
-        applicationReadPressure(a, true, true);
-        closeService(a);
-        require(fixture.wire_resumes[1] == 0 && fixture.server_read_paused,
-                "service retirement cleared the sibling's read hold");
-        fixture.finish_carrier_on_resume = true;
-        closeService(b);
-        require(fixture.wire_resumes[1] == 1 && ! fixture.finish_carrier_on_resume && ! lineIsAlive(fixture.carrier) &&
-                    ! kcpSessionIsAlive(a->server_session) && ! kcpSessionIsAlive(b->server_session),
-                "final shared hold did not safely resume and synchronously finish the carrier");
-    }
+    setup(&fixture, fec, 1000, 1000, 1500);
+    endpoint_t *ep = openApp();
+    established(ep);
+    applicationReadPressure(ep, false, true);
+    applicationReadPressure(ep, true, true);
+    sendBytes(ep, 0, 211);
+    sendBytes(ep, 1, 347);
+    pump(50);
+    const ikcpcb *client = kcpSessionControlBlock(ep->client_session);
+    const ikcpcb *server = kcpSessionControlBlock(ep->server_session);
+    require(! client->rmt_wnd && ! server->rmt_wnd && ! ep->received[0] && ! ep->received[1],
+            "either reader delivered DATA or failed to close its window");
+    pump(4200);
+    require(kcpSessionIsReady(ep->server_session) && kcpSessionIsReady(ep->client_session) && ! ikcp_waitsnd(client) &&
+                ! ikcp_waitsnd(server),
+            "zero windows blocked keepalives or left undeliverable pings in the send queue");
+    applicationReadPressure(ep, false, false);
+    pump(50);
+    require(! ep->received[0] && ep->received[1] == 347 && server->rmt_wnd && ! client->rmt_wnd,
+            "first window did not reopen independently");
+    applicationReadPressure(ep, true, false);
+    pump(50);
+    require(ep->received[0] == 211 && ep->received[1] == 347 && client->rmt_wnd,
+            "second window did not reopen or reordered delivery");
     teardown();
 }
 
-static void caseCloseReleasesReadHold(bool server, bool peer_first)
+static void caseSharedCarrierSlowService(bool fec, bool terminal)
 {
-    testCaseSet(peer_first ? (server ? "admitted peer CLOSE releases server read hold"
-                                     : "admitted peer CLOSE releases client read hold")
-                           : (server ? "service Finish resumes carrier for ACKs during drain"
-                                     : "application Finish resumes carrier for ACKs during drain"));
+    testCaseSet(terminal ? "a paused KCP service can fail independently of its sibling"
+                         : "a paused KCP service receives ACKs while its sibling transfers in both directions");
+    fixture_t fixture;
+    setup(&fixture, fec, 1000, 1000, 1500);
+    endpoint_t *slow = openApp();
+    established(slow);
+    endpoint_t *other = openApp();
+    established(other);
+
+    ikcpcb *receiver = kcpSessionControlBlock(slow->server_session);
+    size_t *shared   = receiver->rcv_shared_bytes;
+    require(shared && shared == kcpSessionControlBlock(other->server_session)->rcv_shared_bytes,
+            "services do not share the carrier allowance");
+    // Open the initial 128-segment sender window before the service stalls.
+    sendBytes(slow, 1, 1);
+    pump(50);
+    applicationReadPressure(slow, true, true);
+    applicationReadPressure(slow, true, true);
+    applicationReadPressure(other, true, true);
+    sendBytes(slow, 0, 350001);
+    sendBytes(other, 0, 117);
+    pump(50);
+    require(*shared > 0 && ! fixture.wire_pauses[1] && ! slow->received[0] && ! other->received[0] &&
+                ! kcpSessionControlBlock(slow->client_session)->rmt_wnd &&
+                ! kcpSessionControlBlock(other->client_session)->rmt_wnd,
+            "a service pause leaked to UDP or allowed a blocked DATA delivery");
+
+    applicationReadPressure(other, true, false);
+    applicationReadPressure(other, true, false);
+    sendBytes(other, 1, 12001);
+    sendBytes(slow, 1, 70001);
+    require(kcpSessionIsPressured(slow->server_session), "reverse write did not need ACKs to resume");
+    // Pass the 2-second receive timeout while valid traffic keeps both peers alive.
+    pump(2100);
+    require(kcpSessionIsAlive(slow->server_session) && kcpSessionIsAlive(slow->client_session) && ! slow->received[0] &&
+                slow->received[1] == 70002 && slow->resumes[1] == 1 && ! kcpSessionIsPressured(slow->server_session) &&
+                other->received[0] == 117 && other->received[1] == 12001 && ! fixture.wire_pauses[1],
+            "one paused service blocked its reverse ACKs or a sibling on the same carrier");
+
+    if (terminal)
+    {
+        kcpSessionAbort(slow->server_session, kKcpProtocolFailure);
+        require(! lineIsAlive(slow->service) && slow->service_aborts == 1 && ! slow->received[0],
+                "terminating a paused session delivered data or leaked its service");
+    }
+    else
+    {
+        applicationReadPressure(slow, true, false);
+        pump(100);
+        require(slow->received[0] == 350001 && kcpSessionControlBlock(slow->client_session)->rmt_wnd,
+                "resuming a service lost buffered data or left its peer's window shut");
+        closeService(slow);
+        pump(100);
+        require(kcpSessionCloseConfirmed(slow->server_session) && slow->app_finishes == 1,
+                "recovered service did not finish normally");
+    }
+    require(! *shared, "the carrier retained bytes after recovery or session retirement");
+    sendBytes(other, 0, 12001);
+    pump(100);
+    require(other->received[0] == other->sent[0] && lineIsAlive(fixture.carrier) && lineIsAlive(other->service) &&
+                ! fixture.wire_pauses[1] && ! fixture.wire_resumes[1],
+            "retiring a service interrupted its sibling on the shared carrier");
+    teardown();
+}
+
+static void caseCloseWithPausedReader(bool server, bool peer_first)
+{
+    testCaseSet(peer_first ? "an in-flight CLOSE reaches a paused reader with no earlier DATA"
+                           : "a paused reader's own Finish still drains multiple send windows");
     fixture_t fixture;
     setup(&fixture, false, 1200, 1200, 1500);
     endpoint_t *ep = openApp();
     established(ep);
-    fixture.enforce_read_pause = true;
-    applicationReadPressure(ep, server, true);
     const unsigned output = peer_first ? ! server : server;
     kcp_session_t *sender = output ? ep->server_session : ep->client_session;
     if (peer_first)
     {
-        if (output)
-            closeService(ep);
-        else
-            closeApp(ep);
-        pump(30);
-        require(fixture.blocked_reads[output] > 0 && fixture.saved_close != NULL &&
-                    lineIsAlive(server ? ep->service : ep->app),
-                "carrier did not hold the peer CLOSE before explicit admitted delivery");
-        fixture.drain_resume_endpoint = ep;
-        deliverAdmitted((packet_t) {copyPacket(fixture.saved_close), ep, output});
+        (output ? closeService : closeApp)(ep);
+        dispatchTurns();
+        require(fixture.saved_close && ! kcpSessionCloseConfirmed(sender), "expected an in-flight CLOSE");
+        applicationReadPressure(ep, server, true);
     }
     else
     {
@@ -1256,42 +1262,39 @@ static void caseCloseReleasesReadHold(bool server, bool peer_first)
             kFlightBytes = 130001,
             kSendWindow  = 8
         };
+        applicationReadPressure(ep, server, true);
         ikcp_wndsize(kcpSessionControlBlock(sender), kSendWindow, 0);
         sendBytes(ep, output, kFlightBytes);
-        pump(50);
-        require(ikcp_waitsnd(kcpSessionControlBlock(sender)) > kSendWindow && fixture.blocked_reads[! output] > 0 &&
+        pump(10);
+        require(ikcp_waitsnd(kcpSessionControlBlock(sender)) > kSendWindow && ep->received[output] &&
                     ep->received[output] < kFlightBytes,
-                "paused carrier did not hold ACKs with more than one send window queued");
-        fixture.drain_resume_endpoint = ep;
-        if (server)
-            closeService(ep);
-        else
-            closeApp(ep);
-        pump(600);
-        require(ep->received[output] == kFlightBytes && ep->received_at_finish[output] == kFlightBytes,
-                "closing behind a read hold lost accepted bytes or finished before delivery");
+                "expected multiple send windows to drain after Finish");
+        (server ? closeService : closeApp)(ep);
     }
-    pump(100);
-    require(fixture.wire_resumes[server] == 1 && fixture.drain_resume_endpoint == NULL &&
-                fixture.received_on_resume == 1 && kcpSessionCloseConfirmed(sender) &&
+    pump(600);
+    require(! fixture.wire_pauses[server] && kcpSessionCloseConfirmed(sender) &&
+                ep->received_at_finish[output] == ep->sent[output] &&
                 (output ? ep->app_finishes : ep->service_finishes) == 1,
-            "retirement did not resume exactly once, reenter input and confirm CLOSE before the deadline");
+            "a paused reader lost admitted bytes or prevented ordered CLOSE confirmation");
     teardown();
 }
 
-static void caseClientReadHoldResumeFinish(void)
+static void caseCarrierLossDuringClose(bool server)
 {
-    testCaseSet("client drain Resume synchronously finishes the owned carrier");
+    testCaseSet("a carrier can end during CLOSE while the local reader is paused");
     fixture_t fixture;
     setup(&fixture, false, 1000, 1000, 1500);
     endpoint_t *ep = openApp();
     established(ep);
-    applicationReadPressure(ep, false, true);
-    fixture.finish_carrier_on_resume = true;
-    closeApp(ep);
-    require(fixture.wire_resumes[0] == 1 && ! fixture.finish_carrier_on_resume && ! lineIsAlive(ep->transport) &&
-                ! kcpSessionIsAlive(ep->client_session) && ep->app_finishes == 0,
-            "Resume reentry failed to abort the owned carrier without reflecting Finish");
+    applicationReadPressure(ep, server, true);
+    fixture.finish_carrier_on_close = true;
+    (server ? closeService : closeApp)(ep);
+    dispatchTurns();
+    kcp_session_t *sender = server ? ep->server_session : ep->client_session;
+    require(! fixture.finish_carrier_on_close && ! lineIsAlive(server ? fixture.carrier : ep->transport) &&
+                ! kcpSessionIsAlive(sender) && ! kcpSessionCloseConfirmed(sender) &&
+                ! (server ? ep->service_finishes : ep->app_finishes),
+            "carrier loss during drain confirmed CLOSE or reflected Finish");
     teardown();
 }
 
@@ -1540,7 +1543,7 @@ static void casePausedReply(unsigned side, bool close_paused)
     established(ep);
     pump(50);
     // Send two packets before Pause. Delivering the missing first packet
-    // releases both records together, so KCP must retain the second.
+    // releases both records together. Neither has crossed to WW yet.
     for (unsigned i = 0; i < 2; ++i)
     {
         sendBytes(ep, ! side, i ? 47 : 1);
@@ -1557,8 +1560,11 @@ static void casePausedReply(unsigned side, bool close_paused)
     fixture.reverse = false;
     pump(500);
     kcp_session_t *sender = side ? ep->server_session : ep->client_session;
-    require(fixture.reversed && ep->received[! side] == 1 && ikcp_peeksize(kcpSessionControlBlock(sender)) == 48,
-            "KCP lost the paused reader's 47-byte reply or delivered it early");
+    require(fixture.reversed && ! ep->received[! side] && ikcp_peeksize(kcpSessionControlBlock(sender)) == 2 &&
+                ! fixture.wire_pauses[side],
+            "KCP skipped the first held reply or paused UDP ingress");
+    require(ep->received[side] == 70038 && ep->resumes[side] == 1 && ! kcpSessionIsPressured(sender),
+            "a live, blocked reader stopped ACKs needed to deliver the final reverse write");
     if (! close_paused)
     {
         applicationReadPressure(ep, side, false);
@@ -1567,7 +1573,7 @@ static void casePausedReply(unsigned side, bool close_paused)
     }
     (side ? closeService : closeApp)(ep);
     pump(500);
-    require(ep->received[! side] == (close_paused ? 1U : 48U) && ep->received_at_finish[side] == 70038 &&
+    require(ep->received[! side] == (close_paused ? 0U : 48U) && ep->received_at_finish[side] == 70038 &&
                 kcpSessionCloseConfirmed(sender),
             "held reply delayed the final KCP write or crossed Finish");
     teardown();
@@ -2684,18 +2690,18 @@ static void caseParkedCarrier(void)
         twfReleasePayload(&fixture.write_gate);
         pump(500);
         require(ep->received[server] == 65536 && ep->resumes[server] == 1, "KCP flight stalled after unblock");
-        line_t   *application = server ? ep->app : ep->service;
-        tunnel_t *consumer    = server ? fixture.source : fixture.service;
-        twfParkPayload(&fixture.reply_gate, consumer, application, ! server);
+        line_t *application     = server ? ep->app : ep->service;
+        fixture.park_next_write = application;
         sendBytes(ep, server, 1);
         pump(50);
-        require(tunnelPayloadPending(application, ! server), "KCP did not park a stream record");
-        twfReholdBeforeReplay(&fixture.reply_gate);
-        require(fixture.wire_pauses[! server] == 1 && fixture.wire_resumes[! server] == 0,
-                "application Resume overtook a parked KCP record");
-        twfReleasePayload(&fixture.reply_gate);
+        require(! fixture.park_next_write && tunnelPayloadPending(application, ! server),
+                "KCP did not hand off the first record before adapter pressure");
+        twfReholdBeforeReplay(&fixture.write_gate);
+        require(ep->received[server] == 65536 && ! fixture.wire_pauses[! server],
+                "a transient release replayed a parked record or held the UDP carrier");
+        twfReleasePayload(&fixture.write_gate);
         pump(50);
-        require(ep->received[server] == 65537 && fixture.wire_resumes[! server] == 1,
+        require(ep->received[server] == 65537 && ! fixture.wire_resumes[! server],
                 "the parked record lost data or stranded carrier reads");
         teardown();
     }
@@ -2715,13 +2721,17 @@ static void caseAdvisorySignals(void)
         tunnelHoldPressure(fixture.wire, fixture.carrier, false);
         tunnelHoldPressure(fixture.service, ep->service, true);
     }
-    require(ep->paused[0] && ep->paused[1] && ep->carrier_read_paused && fixture.server_read_paused,
-            "repeated advisory holds did not reach all four producers");
+    require(ep->paused[0] && ep->paused[1] && ! fixture.wire_pauses[0] && ! fixture.wire_pauses[1],
+            "carrier pressure did not stop the senders independently of application receive pressure");
     unsigned emitted = fixture.emitted[0] + fixture.emitted[1];
     sendBytes(ep, 0, 10001);
     pump(150);
-    require(ep->received[0] == 10001 && fixture.emitted[0] + fixture.emitted[1] > emitted && ep->resumes[0] == 0,
-            "carrier Pause gated due KCP output or ACK-only progress prematurely resumed the application");
+    require(! ep->received[0] && fixture.emitted[0] + fixture.emitted[1] > emitted && ! ep->resumes[0],
+            "a blocked reader received DATA or suppressed all protocol traffic");
+    tunnelReleaseUpstreamInput(fixture.service, ep->service);
+    pump(150);
+    require(ep->received[0] == 10001 && ! ep->resumes[0] && ! ep->resumes[1],
+            "carrier pressure blocked admitted data or released a producer early");
     for (unsigned i = 0; i < 2; ++i)
     {
         tunnelReleaseDownstreamInput(fixture.source, ep->app);
@@ -2729,8 +2739,9 @@ static void caseAdvisorySignals(void)
         tunnelReleaseDownstreamInput(fixture.wire, fixture.carrier);
         tunnelReleaseUpstreamInput(fixture.service, ep->service);
     }
-    require(! ep->paused[0] && ! ep->paused[1] && ! ep->carrier_read_paused && ! fixture.server_read_paused,
-            "a repeated release stranded a producer");
+    require(! ep->paused[0] && ! ep->paused[1] && ep->resumes[0] == 1 && ep->resumes[1] == 1 &&
+                ! fixture.wire_pauses[0] && ! fixture.wire_pauses[1],
+            "a repeated release stranded a producer or resumed one twice");
     teardown();
 }
 static void caseDeferredPressure(bool fec)
@@ -2994,6 +3005,137 @@ static int captureReceiveWindow(const char *buffer, int length, ikcpcb *kcp, voi
     return 0;
 }
 
+/* Exercise KCP before the application can drain it. Use exact allocation
+ * sizes, including the native segment, to reach both byte boundaries. */
+static void pushCharged(ikcpcb *kcp, uint32_t sn, size_t cost, bool with_ack)
+{
+    uint8_t      packet[kKcpMaximumPacketSize] = {[4] = 81, [6] = 128};
+    const size_t payload                       = cost - sizeof(struct IKCPSEG);
+    size_t       size                          = kKcpSegmentHeaderSize + payload;
+    require(cost > sizeof(struct IKCPSEG) && size + kKcpSegmentHeaderSize <= sizeof(packet), "invalid PUSH geometry");
+    receiveWrite32(packet + 12, sn);
+    receiveWrite32(packet + 20, (uint32_t) payload);
+    packet[size - 1] = (uint8_t) sn;
+    if (with_ack)
+    {
+        // ACK sequence zero *after* a refused PUSH in the same datagram.
+        packet[size + 4] = 82;
+        packet[size + 6] = 7;
+        size += kKcpSegmentHeaderSize;
+    }
+    require(! ikcp_input(kcp, (const char *) packet, (long) size), "KCP refused a valid mixed packet");
+}
+
+static void caseReceiveBytes(void)
+{
+    testCaseSet("KCP admission reserves a missing head and preserves reverse ACKs on refusal");
+    enum
+    {
+        unit = 60 * 1024,
+        full = 64
+    };
+    receive_window_sample_t sample = {0};
+    size_t                  shared = 0;
+    ikcpcb                 *kcp    = ikcp_create(0, &sample);
+    kcp->rcv_shared_bytes          = &shared;
+    ikcp_setoutput(kcp, captureReceiveWindow);
+    ikcp_nodelay(kcp, 1, 10, 2, 1);
+    require(ikcp_send(kcp, "x", 1) == 1, "reverse write failed");
+    ikcp_update(kcp, 1);
+    require(kcp->nsnd_buf == 1, "reverse segment was not in flight");
+    for (unsigned sn = 1; sn <= full; ++sn)
+        pushCharged(kcp, sn, unit, false);
+    require(kcp->nrcv_buf == full && ! kcp->rcv_nxt && shared == IKCP_RECV_SESSION - IKCP_RECV_RESERVED,
+            "reordered segments did not fill exactly the nonreserved space");
+    pushCharged(kcp, full + 1, unit, true);
+    require(! ikcp_waitsnd(kcp) && kcp->rmt_wnd == 7 && kcp->ackcount == full && kcp->nrcv_buf == full,
+            "a refused segment earned an ACK or prevented processing the next command");
+    pushCharged(kcp, 1, unit, false);
+    require(kcp->ackcount == full + 1 && shared == full * unit, "duplicate charged storage again or lost its ACK");
+    pushCharged(kcp, 0, unit, false);
+    require(! kcp->nrcv_buf && kcp->nrcv_que == full + 1 && shared == (full + 1) * unit - IKCP_RECV_RESERVED,
+            "the missing segment failed to convert buffered data into ordered records");
+    for (unsigned sn = full + 1; sn <= full + 3; ++sn)
+        pushCharged(kcp, sn, unit, false);
+    pushCharged(kcp, full + 4, IKCP_RECV_RESERVED - 4 * unit, false);
+    const unsigned before = kcp->ackcount;
+    pushCharged(kcp, full + 5, unit, false);
+    require(kcp->rcv_queued_bytes == IKCP_RECV_SESSION && kcp->ackcount == before && kcp->rcv_nxt == full + 5,
+            "the session crossed its byte ceiling or ACKed missing bytes");
+
+    ikcp_flush(kcp);
+    require(! sample.window, "a full byte allowance still advertised receive space");
+    char data[unit];
+    for (unsigned sn = 0; sn <= full + 5; sn++)
+    {
+        const int n = ikcp_recv(kcp, data, sizeof(data));
+        require(n > 0 && (uint8_t) data[n - 1] == sn, "replay duplicated or skipped a segment");
+        if (! sn)
+        {
+            sample.count = 0;
+            ikcp_flush(kcp);
+            require(sample.count && sample.command == 84 && sample.window, "byte release did not advertise recovery");
+            pushCharged(kcp, full + 5, unit, false);
+        }
+    }
+    require(! shared && ! kcp->rcv_queued_bytes && ! kcp->nrcv_que, "draining left receive charges");
+    ikcp_release(kcp);
+}
+
+static void caseSharedReceiveBytes(void)
+{
+    testCaseSet("KCP sessions share a bounded reorder allowance and retain independent head space");
+    enum
+    {
+        unit     = 60 * 1024,
+        sessions = 13
+    };
+    size_t  shared = 0;
+    ikcpcb *group[sessions];
+    for (unsigned i = 0; i < sessions; i++)
+    {
+        group[i]                   = ikcp_create(0, NULL);
+        group[i]->rcv_shared_bytes = &shared;
+        for (unsigned sn = 1; sn <= 64 && shared < IKCP_RECV_SHARED; ++sn)
+            pushCharged(group[i], sn, min((size_t) unit, IKCP_RECV_SHARED - shared), false);
+    }
+    require(shared == IKCP_RECV_SHARED, "shared test did not reach exact capacity");
+    ikcpcb *sibling           = ikcp_create(0, NULL);
+    sibling->rcv_shared_bytes = &shared;
+    pushCharged(sibling, 1, unit, false);
+    require(! sibling->ackcount && ! sibling->nrcv_buf, "new out-of-order DATA exceeded the carrier budget");
+    pushCharged(sibling, 0, unit, false);
+    require(sibling->nrcv_que == 1 && shared == IKCP_RECV_SHARED, "a full carrier blocked a sibling's first record");
+    ikcp_drop_receive(group[0]);
+    require(shared == IKCP_RECV_SHARED - 64 * unit, "terminal retirement retained shared bytes");
+    pushCharged(sibling, 1, unit, false);
+    require(sibling->rcv_nxt == 2, "retransmission after retirement failed");
+    ikcp_release(sibling);
+    for (unsigned i = 0; i < sessions; i++)
+        ikcp_release(group[i]);
+    require(! shared, "a closed carrier leaked receive credit");
+}
+
+static void caseFragmentAndAckLimit(void)
+{
+    testCaseSet("one-byte DATA tails are not CLOSE and repeated ACKs remain bounded");
+    ikcpcb *kcp         = ikcp_create(0, NULL);
+    kcp->defer_ack_byte = kKcpFrameClose;
+    uint8_t head[25]    = {[4] = 81, [5] = 1, [6] = 128, [20] = 1, [24] = kKcpFrameData};
+    uint8_t tail[25]    = {[4] = 81, [6] = 128, [12] = 1, [20] = 1, [24] = kKcpFrameClose};
+    require(! ikcp_input(kcp, (const char *) tail, sizeof(tail)) && ! kcp->ackcount,
+            "out-of-order control acknowledged early");
+    require(! ikcp_input(kcp, (const char *) head, sizeof(head)), "missing first fragment rejected");
+    char data[2];
+    require(ikcp_recv(kcp, data, sizeof(data)) == 2 && (uint8_t) data[1] == kKcpFrameClose && kcp->ackcount == 2,
+            "a fragmented payload ending in 0xff stalled");
+    for (unsigned i = 0; i < IKCP_ACK_LIMIT; ++i)
+        require(! ikcp_input(kcp, (const char *) tail, sizeof(tail)), "duplicate segment rejected");
+    require(kcp->ackcount == IKCP_ACK_LIMIT && kcp->ackblock == IKCP_ACK_LIMIT && ! kcp->rcv_queued_bytes,
+            "duplicates expanded ACK storage or reentered the queue");
+    ikcp_release(kcp);
+}
+
 static void caseFullReceiveWindow(void)
 {
     testCaseSet("a genuinely full KCP receive queue advertises zero and reports freed space");
@@ -3106,6 +3248,9 @@ int kcpSessionCases(const char *selection)
             caseDeferredPauseFinish(fec != 0);
             caseLargeFlight(fec != 0, false);
             caseLargeFlight(fec != 0, true);
+            caseBothReadersPaused(fec != 0);
+            caseSharedCarrierSlowService(fec != 0, false);
+            caseSharedCarrierSlowService(fec != 0, true);
             caseZeroWindowReopen(fec != 0);
             caseKeepaliveTimer(fec != 0);
             caseAckBatchKeepalive(fec != 0, 0);
@@ -3129,14 +3274,13 @@ int kcpSessionCases(const char *selection)
         }
         caseClientLocalAbort();
         caseConfiguredPeer();
-        caseSharedCarrierReadHolds(false);
-        caseSharedCarrierReadHolds(true);
-        caseClientReadHoldResumeFinish();
         for (unsigned server = 0; server < 2; ++server)
         {
             caseShutdownDuringFinish(server != 0);
-            caseCloseReleasesReadHold(server != 0, false);
-            caseCloseReleasesReadHold(server != 0, true);
+            caseCloseWithPausedReader(server != 0, false);
+            caseCloseWithPausedReader(server != 0, true);
+            caseCarrierLossDuringClose(server != 0);
+            caseCloseBehindHeldData(server != 0);
         }
         caseCarrierStopReentry();
         caseAdvisorySignals();
@@ -3162,6 +3306,9 @@ int kcpSessionCases(const char *selection)
         kcpExtraCases();
         kcpSettingsGeometryCases();
         caseFullReceiveWindow();
+        caseReceiveBytes();
+        caseSharedReceiveBytes();
+        caseFragmentAndAckLimit();
         caseWirePrimitives();
     }
     else
@@ -3173,15 +3320,13 @@ int kcpSessionCases(const char *selection)
             caseCarrierInputLimits();
         }
         else
-        {
             caseClientTransportFinish();
-            caseClientReadHoldResumeFinish();
-        }
+        caseCarrierLossDuringClose(server);
         for (unsigned fec = 0; fec < 2; ++fec)
             for (carrier_end_t ending = kReaderOpen; ending <= kGatedSend; ++ending)
                 caseCarrierEndWithParkedReply(fec != 0, ! server, ending);
         caseShutdownDuringFinish(server);
-        caseCloseReleasesReadHold(server, false);
+        caseCloseWithPausedReader(server, false);
         for (unsigned failure = 0; failure < 3; ++failure)
             caseFailure(failure, server);
         casePressure(server, false);
@@ -3195,6 +3340,7 @@ int kcpSessionCases(const char *selection)
                      ++action)
                     caseServerPressureReentry(fec != 0, action);
         caseReceiveMessages(server);
+        caseIncompleteTooLarge(server);
         caseMalformedReplyAfterFinish(server);
     }
     require(twfComponentTimers(getWorkerLoop(0)) == timers_at_start, "node timer root survived focused fixtures");

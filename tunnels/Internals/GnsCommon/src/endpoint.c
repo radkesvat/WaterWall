@@ -50,7 +50,6 @@ struct gns_association_s
     session_output_t       output;
     wid_t                  wid;
     bool                   est_forwarded;
-    bool                   carrier_read_hold; /* the stream consumer asks the UDP adapter to stop reads */
     tunnel_wake_t          start_wake;
     bool                   client_start_pending; /* client: awaiting carrier admission or capacity */
 };
@@ -107,10 +106,8 @@ static bool associationAdmitDrive(void *user)
 
 static session_output_result_t associationCheckOutput(void *user, bool wire, unsigned sent, bool terminal)
 {
-    gns_association_t *a      = user;
-    line_t            *target = wire ? a->carrier : a->application;
-    return sessionOutputCheck(
-        &a->output, target, wire, a->carrier_read_hold, sent, terminal, true, gnsSessionContinue, a->session);
+    gns_association_t *a = user;
+    return sessionReaderOutputCheck(&a->output, a->application, wire, sent, terminal, gnsSessionContinue, a->session);
 }
 
 static void associationEmit(void *user, sbuf_t *packet)
@@ -185,7 +182,6 @@ static void serverPromote(gns_association_t *a)
     endpointAttach(a, service, kGnsApplicationLine);
     sessionLinkCarrier(&a->output, a->carrier, service);
     tunnelNextUpstreamInit(t, service);
-    sessionReadLevel(&a->output, a->carrier, a->application, &a->carrier_read_hold);
 }
 
 static void associationConnected(void *user)
@@ -374,7 +370,6 @@ static bool clientAdmit(tunnel_t *t, line_t *application)
     /* Carrier Init queues behind application Init. The wake checks readiness. */
     tunnelNextUpstreamInit(t, carrier);
     sessionLinkCarrier(&a->output, carrier, application);
-    sessionReadLevel(&a->output, a->carrier, a->application, &a->carrier_read_hold);
     discard scheduleClientStart(a);
     return true;
 }
@@ -483,13 +478,12 @@ static void endpointProgress(tunnel_t *t, line_t *line)
         return;
 
     if (a->application)
-        sessionPairProgress(
-            &a->output, line, a->carrier, a->application, gnsSessionIsPressured(a->session), &a->carrier_read_hold);
+        sessionPairProgress(&a->output, line, a->carrier, a->application, gnsSessionIsPressured(a->session));
     /* A first write or a detaching application may also have replaced the
      * producer release. The owner turn checks both readiness conditions. */
     if (a->client_start_pending && ! a->output.release_producer && ! scheduleClientStart(a))
         return;
-    if (sessionOutputReady(&a->output, a->carrier, a->application, a->carrier_read_hold))
+    if (sessionReaderOutputReady(&a->output, a->application))
         gnsSessionContinue(a->session);
 }
 
@@ -498,10 +492,8 @@ void gnsEndpointApplicationFinish(tunnel_t *t, line_t *line)
     gns_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kGnsApplicationLine && ls->association != NULL);
     gns_association_t     *a       = ls->association;
-    gns_endpoint_tstate_t *ts                = tunnelGetState(t);
-    const bool             release_read_hold = a->carrier_read_hold;
-    a->carrier_read_hold                     = false;
-    gns_session_t *session                   = endpointTake(t, line);
+    gns_endpoint_tstate_t *ts      = tunnelGetState(t);
+    gns_session_t         *session = endpointTake(t, line);
     if (gnsSessionIsAlive(session))
     {
         if (a->carrier == NULL || tunnelFinishIsDeferred(t, a->carrier) || ! endpointAdmissionOpen(ts, a->wid))
@@ -511,10 +503,6 @@ void gnsEndpointApplicationFinish(tunnel_t *t, line_t *line)
             gnsSessionAppFinishAt(session, tunnelFinishTimeMS(t, line));
             if (gnsSessionIsAlive(session) && a->client_start_pending)
                 discard scheduleClientStart(a);
-            /* A detached application cannot release its hold. Admit ACKs for the remaining drain. */
-            if (release_read_hold && gnsSessionIsAlive(session) && a->carrier != NULL &&
-                endpointAdmissionOpen(ts, a->wid))
-                tunnelReleaseInput(t, a->carrier, ! a->output.client);
         }
     }
 }

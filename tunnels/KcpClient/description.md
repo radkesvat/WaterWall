@@ -122,8 +122,11 @@ once per incoming KCP packet, so grouping ACKs can delay recovery.
 - Choose `0` to leave ordinary data ACKs to the next update or control flush.
 
 With batching, newly available send capacity can wait until the next update.
-The receiver immediately acknowledges PING and CLOSE, including duplicates.
-It fixes the drain deadline before acknowledging the first CLOSE. Every
+The receiver promptly acknowledges accepted PINGs, including retries.
+CLOSE waits behind earlier data. Once it reaches the front, the receiver
+fixes the drain deadline and immediately acknowledges CLOSE and its retries.
+With a zero peer window, keepalives use window probes so both directions
+can stay active while readers are paused. Every
 valid input triggers a flush during ACK-only retention.
 
 ## Usage and troubleshooting
@@ -285,38 +288,36 @@ This protocol does not provide TCP half-close.
 
 #### Backpressure behavior
 
-KCP takes each accepted write before applying its send threshold. These
-bytes can keep draining over the carrier after the application detaches.
-Writes still waiting for delivery use the application line's own budget.
+**Sending.** KCP accepts each write in full before checking
+`kcp-send-buffer-limit`. This soft threshold counts queued and unacknowledged
+segments. Above it, WaterWall holds later writes on the application line.
+Below it, even an ACK alone can reopen that input. At the threshold,
+the current state is unchanged. With `0`, KCP derives the threshold from
+its current windows.
 
-Local KCP pressure stops new application writes at this node. WaterWall
-queues in-flight writes until the backlog falls below the threshold.
-Acknowledgements can reopen that input even while the carrier still
-asks the producer to pause. If a closing application left writes in this
-queue, its read hold can also clear early so ACKs can reach KCP.
-KCP keeps pending replies for a paused reader. When the reader closes,
-KCP discards replies still inside the protocol so ACKs can release the last
-write. Earlier bytes queued at the TCP adapter can still drain.
+The application producer can resume once local KCP pressure and
+the carrier's write pressure have cleared. Accepted bytes can still drain
+after the application detaches.
 
-The client pauses the application producer while either the local KCP
-backlog or the carrier is under pressure. It checks both conditions
-before allowing new reads. In the other direction, a paused application
-reader holds carrier reads. When local Finish or peer CLOSE detaches
-the application, the client releases its hold so the carrier can receive
-ACKs during the drain.
+**Receiving.** When a DATA record is ready and the application has paused
+reading, KCP keeps the record and advertises a zero receive window for
+that session. The carrier keeps receiving packets, including ACKs.
+Once the reader resumes and the pending records drain, KCP announces the
+open window without waiting for a peer probe. Retransmissions, keepalives
+and receive deadlines still apply.
 
-After admitting the complete input and settling KCP packet output, the node
-compares queued and unacknowledged KCP segments with `kcp-send-buffer-limit`.
-Crossing above the threshold sets the local hold; falling below it clears that
-hold, and equality preserves its state. When the setting is `0`, the threshold
-is derived from the current KCP windows. ACK-only input can clear the local hold
-without another outgoing packet.
+Each session can retain up to 4 MiB of receive segments, including metadata.
+KCP reserves 256 KiB of that space for contiguous data so out-of-order
+segments leave room to fill a gap.
+This limit is separate from the input queue's limits of 2 MiB of payload
+and 8 MiB of buffer charge. ACKs and optional FEC use separate storage.
 
-The setting remains a soft segment-count threshold, not a hard memory or
-admission limit. Ready KCP data, acknowledgements, retransmissions and due pings
-continue while the application is paused. KCP windows, timers and the receive
-timeout remain in force. Every payload still needs KCP/FEC processing, so the
-node cannot bypass itself.
+If a new segment cannot fit, KCP withholds its ACK so the sender can retry.
+A duplicate of accepted DATA can be acknowledged again. CLOSE stays behind
+earlier records. If the reader closes, KCP discards undelivered replies.
+Bytes already queued at the TCP adapter can still drain.
+
+Every payload requires KCP processing, so the node cannot bypass itself.
 
 ### Node Metadata
 

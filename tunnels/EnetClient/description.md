@@ -80,7 +80,7 @@ outside the range rejects startup with a message that names the setting.
 | `no-recv-timeout-ms` | `30000` | Maximum unanswered-command duration `T`, from `1` to `43200000` (12 hours). Expiration is checked on protocol service passes, independently of retry timing. |
 | `ping-interval-ms` | `10000` | Silence after which ENet sends a ping, from `1`. It must be smaller than `no-recv-timeout-ms`. |
 | `send-buffer-limit` | `524288` | Outstanding stream bytes above which the previous node is paused, from `4096` to `134217728`. |
-| `receive-buffer-limit` | `1048576` | Admission threshold for queued ENet receive allocations, including payload and bookkeeping, from `131072` to `268435456`. The largest accepted packet payload is half of it. |
+| `receive-buffer-limit` | `1048576` | Admission threshold for the native receive queue and staged stream buffers, from `131072` to `268435456`. The largest accepted packet payload is half of it. |
 | `carrier-queue-limit` | `256` | Datagrams that can wait for carrier delivery, from `1` to `65535`. |
 | `close-drain-timeout-ms` | `30000` | How long a closing connection may wait for the peer to acknowledge the remaining bytes, from `1` to `2147483647`. |
 | `incoming-bandwidth` | `0` | ENet's incoming bandwidth in bytes per second, from `0` to `4294967295`. `0` means unlimited. |
@@ -153,12 +153,10 @@ up native compatibility.
 ### Flow control and memory
 
 - Local send pressure stops new stream input at this node. WaterWall queues
-  in-flight writes until the local hold clears. Datagram processing can
-  continue to receive acknowledgements. If the application closes while a
-  write is queued, its read hold can clear before that write drains.
-  A paused reader keeps its pending replies. Once the reader closes,
-  the node discards obsolete replies so later acknowledgements can
-  release the final write.
+  in-flight writes until the local hold clears. The UDP carrier keeps
+  receiving acknowledgements and other control traffic even if the
+  application stops reading. ENet retains the pending bytes in order.
+  When the reader closes, ENet discards replies it no longer needs.
 - `EnetClient` pauses the previous node when outstanding stream bytes exceed
   `send-buffer-limit`. This includes writes waiting for startup or a callback
   to return, plus bytes already handed to ENet and awaiting acknowledgement.
@@ -167,24 +165,23 @@ up native compatibility.
 - The ENet driver checks its own outstanding bytes before each write. If it
   already holds more than twice `send-buffer-limit`, it refuses the write and
   the connection closes. A single accepted write can cross that threshold.
-- When the previous node pauses the downstream direction, `EnetClient` pauses
-  the next node, which stops datagram intake. That also stops acknowledgements:
-  a pause longer than the liveness timeout can end the connection.
 - An immediately processed write follows the native send limits. The
   session shares one queue for accepted writes and carrier datagrams
-  waiting for startup, a callback or an earlier receive batch. Exceeding
+  waiting for startup or a callback to return. Exceeding
   2 MiB of payload or 8 MiB of buffer allocation charge in that queue
   closes the connection. Later writes waiting for WaterWall to deliver
   them stay in the application line's own budget.
-- At `receive-buffer-limit` ENet stops admitting new queued messages. Refused
-  reliable data is not acknowledged, so the peer can send it again later.
-  To make room for loss recovery, the driver doubles the threshold for a datagram
-  carrying the next missing reliable command. The native receive queue stays
-  below twice the limit plus one admitted packet's payload and bookkeeping.
-  The charge includes packet and command structures and fragment bitmaps, even
-  for empty messages. It excludes allocator overhead, other ENet allocations and
-  buffers already delivered to WaterWall. A packet payload larger than half the
-  limit is never acknowledged, so that connection ends by the peer's timeout.
+- `receive-buffer-limit` covers queued ENet messages and decoded buffers
+  waiting for the application. ENet counts payload and bookkeeping, including
+  fragment maps. WaterWall counts the full allocation of waiting buffers.
+  To recover a gap, the driver doubles the threshold for a datagram carrying
+  the next missing reliable command. One accepted message can cross the
+  threshold. Pool padding and buffer size can also increase memory use.
+- When the receive queue is full, ENet skips new reliable data without
+  acknowledging it. Later acknowledgements in the same datagram still
+  get through. The sender retries the missing data. If a reader stays
+  blocked too long, the unanswered command can time out. A packet payload
+  larger than half the configured limit can never be accepted.
 - At `carrier-queue-limit` staged datagrams, the node drops further
   datagrams until a handoff makes room. ENet retries reliable data after
   its timeout. The connection stays open.
@@ -194,9 +191,8 @@ up native compatibility.
 - When the previous node finishes the stream, `EnetClient` accepts no more
   bytes, lets ENet deliver every byte it already accepted, and then disconnects
   natively. The connection keeps its own carrier line for this after the
-  application line is gone. If the stream paused carrier reads, Finish releases
-  the hold so acknowledgements can arrive during the drain. The node discards
-  incoming stream bytes after Finish.
+  application line is gone. The carrier stays open for ACKs.
+  The node discards incoming stream bytes after Finish.
 - `close-drain-timeout-ms` after that Finish the node stops waiting, sends one
   disconnect and closes. It logs a warning with the number of unacknowledged
   bytes. A close that finished earlier is not proof of delivery either: ENet

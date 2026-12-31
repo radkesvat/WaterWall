@@ -3,6 +3,11 @@
 #include "buffer_budget.h"
 #include "loggers/network_logger.h"
 
+// A complete record can have up to 256 fragments. Its remaining pieces
+// must fit even if all shared space belongs to out-of-order segments.
+_Static_assert(LARGE_BUFFER_SIZE_RAM_HIGH + 256 * sizeof(struct IKCPSEG) <= IKCP_RECV_RESERVED,
+               "KCP head record must fit inside the private reserve");
+
 /* Library callbacks only stage output. User callbacks run with an engine reference
  * and a serialized driver; nested inputs become ordered, bounded work. */
 typedef struct kcp_work_s
@@ -150,6 +155,8 @@ void kcpSessionAbort(kcp_session_t *s, kcp_result_t result)
     if (! s->dead)
     {
         s->dead = true;
+        // A service slot can outlive membership in the carrier's 64-session map.
+        ikcp_drop_receive(s->kcp);
         wtimerDeleteAndClear(&s->timer);
         if (s->callbacks.terminal != NULL)
         {
@@ -290,13 +297,13 @@ static bool inputKcp(void *user, const uint8_t *packet, size_t size)
     {
         return false;
     }
-    const IUINT32 previous_ack_count = s->kcp->ackcount;
     if (ikcp_input(s->kcp, (const char *) packet, (long) size) < 0)
     {
         return false;
     }
-    /* A retransmitted PING queues another ACK without delivering another record. */
-    if (has_ping && s->kcp->ackcount > previous_ack_count)
+    /* A PING retry needs an ACK without another record delivery.
+     * Answer window probes promptly even with long update intervals. */
+    if (has_ping || s->kcp->probe || s->kcp->ackcount == IKCP_ACK_LIMIT)
     {
         s->dirty = true;
         s->flush = true;
@@ -362,8 +369,7 @@ static bool emitOutput(kcp_session_t *s)
     {
         return true;
     }
-    if (s->callbacks.check_output != NULL &&
-        s->callbacks.check_output(s->user, true, s->sent, false) != kSessionOutputReady)
+    if (s->callbacks.check_output != NULL && s->callbacks.check_output(s->user, true, s->sent) != kSessionOutputReady)
         return false;
     kcp_packet_t packet = kcp_packet_queue_t_pull_front(&s->output);
     s->output_bytes -= packet.size;
@@ -601,7 +607,6 @@ static void processApplication(kcp_session_t *s, sbuf_t *buffer)
 
 static void receiveRecords(kcp_session_t *s)
 {
-    bool backlog       = s->receive_pending;
     s->receive_pending = false;
     while (! s->dead && ! s->quiesced)
     {
@@ -613,6 +618,26 @@ static void receiveRecords(kcp_session_t *s)
         const int peek = ikcp_peeksize(s->kcp);
         if (peek < 0)
         {
+            // An incomplete head must still be able to finish in the
+            // configured window and the worker's receive buffer.
+            const ikcpcb *kcp = s->kcp;
+            if (kcp->nrcv_que &&
+                (kcp->nrcv_que >= kcp->rcv_wnd || kcp->rcv_queued_bytes - kcp->nrcv_que * sizeof(struct IKCPSEG) >
+                                                      bufferpoolGetLargeBufferSize(s->config.pool)))
+            {
+                LOGW("Kcp%s: incomplete record exceeds receive capacity (fragments=%u, queued_bytes=%zu)",
+                     s->client ? "Client" : "Server",
+                     (unsigned) kcp->nrcv_que,
+                     kcp->rcv_queued_bytes);
+                kcpSessionAbort(s, kKcpProtocolFailure);
+                return;
+            }
+            if (s->kcp->rcv_paused)
+            {
+                // Don't wait for a peer probe to resume a stalled upload.
+                ikcp_pause_receive(s->kcp, 0);
+                s->flush = true;
+            }
             return;
         }
         if (peek == 0 || (size_t) peek > bufferpoolGetLargeBufferSize(s->config.pool))
@@ -630,9 +655,16 @@ static void receiveRecords(kcp_session_t *s)
          * the last write. Single-byte controls need no Payload admission. */
         session_output_result_t output = kSessionOutputReady;
         if (peek > 1 && ! closing(s) && s->callbacks.check_output != NULL)
-            output = s->callbacks.check_output(s->user, false, s->sent, backlog);
-        if (output == kSessionOutputWait)
+            output = s->callbacks.check_output(s->user, false, s->sent);
+        if (output == kSessionOutputWait || output == kSessionOutputPaused)
         {
+            // A dispatcher handoff or a yield is transient. Only actual
+            // application pressure should close the advertised window.
+            if (output == kSessionOutputPaused && ! s->kcp->rcv_paused)
+            {
+                ikcp_pause_receive(s->kcp, 1);
+                s->flush = true;
+            }
             s->receive_pending = true;
             return;
         }
@@ -663,7 +695,6 @@ static void receiveRecords(kcp_session_t *s)
                 s->callbacks.payload != NULL)
             {
                 ++s->sent;
-                backlog = true;
                 s->callbacks.payload(s->user, buffer);
                 continue;
             }
@@ -767,7 +798,7 @@ static void armTimer(kcp_session_t *s, uint64_t now)
         return;
     }
     uint64_t next;
-    const bool waiting = s->receive_pending || ! kcp_packet_queue_t_is_empty(&s->output);
+    const bool waiting = ! kcp_packet_queue_t_is_empty(&s->output);
     if (sendSettled(s))
     {
         next = s->retention_deadline;
@@ -809,9 +840,9 @@ static void consumeWork(kcp_session_t *s)
             processApplication(s, event.buffer);
         bufferpoolReuseBuffer(s->config.pool, event.buffer);
         bufferbudgetReservationRelease(&event.reservation);
-        if (s->ready && event.wire)
+        if (s->ready && event.wire && ! s->receive_pending)
             receiveRecords(s);
-        if (s->receive_pending || ! kcp_packet_queue_t_is_empty(&s->output))
+        if (! kcp_packet_queue_t_is_empty(&s->output))
             return;
     }
 }
@@ -820,8 +851,15 @@ static void updateKcp(kcp_session_t *s, uint64_t now)
 {
     if (! closing(s) && ! s->ping_sent && now >= kcpDeadline(s->last_recv, s->config.options.ping_interval_ms))
     {
-        const uint8_t ping = kKcpFramePing;
-        sendRecord(s, (const char *) &ping, 1);
+        // A PING is a PUSH and cannot leave a zero-window sender. A
+        // window probe can still make a round trip if both readers pause.
+        if (s->kcp->rmt_wnd == 0)
+            ikcp_probe_window(s->kcp);
+        else
+        {
+            const uint8_t ping = kKcpFramePing;
+            sendRecord(s, (const char *) &ping, 1);
+        }
         s->ping_sent = true;
         s->flush     = true;
     }
@@ -861,11 +899,13 @@ static void drive(kcp_session_t *s)
     kcpSessionRetain(s);
     s->driving = true;
     s->sent    = 0;
+    // Retry a parked application once per entry, never once per outgoing
+    // packet. Incoming ACKs and window probes can run independently.
+    if (s->receive_pending)
+        receiveRecords(s);
     for (;;)
     {
-        if (s->receive_pending)
-            receiveRecords(s);
-        if (! s->receive_pending && (s->ready || kcp_packet_queue_t_is_empty(&s->output)))
+        if (s->ready || kcp_packet_queue_t_is_empty(&s->output))
             consumeWork(s);
         const uint64_t now = sessionNow(s);
         if (s->dead || s->quiesced || expire(s, now))
@@ -882,10 +922,6 @@ static void drive(kcp_session_t *s)
                 break;
             continue;
         }
-        /* A pending receive can hide a CLOSE. Do not publish its ACK
-         * before delivery of the preceding records and application close. */
-        if (s->receive_pending)
-            break;
         if (s->started && s->client && ! s->ready && now >= s->retry_at)
         {
             stageHandshake(s);
@@ -982,9 +1018,9 @@ void kcpSessionInput(kcp_session_t *s, sbuf_t *packet)
     queueWork(s, packet, true);
 }
 
-void kcpSessionAppFinish(kcp_session_t *s, uint64_t submitted_ms, void (*before_drain)(void *user))
+void kcpSessionAppFinish(kcp_session_t *s, uint64_t submitted_ms)
 {
-    assert(before_drain != NULL && ! s->local_finish);
+    assert(! s->local_finish);
     kcpSessionRetain(s);
     if (s->quiesced)
     {
@@ -997,7 +1033,6 @@ void kcpSessionAppFinish(kcp_session_t *s, uint64_t submitted_ms, void (*before_
         s->application_closed = true;
         /* The next periodic update can fall after the negotiated deadline. */
         s->flush = true;
-        before_drain(s->user);
         drive(s);
     }
     kcpSessionRelease(s);
@@ -1078,6 +1113,10 @@ kcp_session_t *kcpSessionCreate(const kcp_config_t *config, const kcp_callbacks_
     s->retry_at           = s->last_recv;
     bufferbudgetInit(&s->budget, (buffer_budget_cost_t) {.bytes = kKcpInputByteLimit, .charge = kKcpInputChargeLimit});
     s->kcp = ikcp_create(0, s);
+    s->kcp->rcv_shared_bytes = config->carrier_receive_charge;
+    // Keep an ordered CLOSE behind earlier unread records. Neither a
+    // selective ACK nor cumulative UNA can escape in a reverse flush.
+    s->kcp->defer_ack_byte = kKcpFrameClose;
     ikcp_setoutput(s->kcp, outputKcp);
     ikcp_nodelay(s->kcp,
                  options->kcp_nodelay ? 1 : 0,

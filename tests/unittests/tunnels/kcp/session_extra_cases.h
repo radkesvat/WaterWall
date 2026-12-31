@@ -262,6 +262,52 @@ static endpoint_t *establishOnSameTick(void)
     return ep;
 }
 
+static void caseCloseBehindHeldData(bool server)
+{
+    testCaseSet("KCP withholds explicit and cumulative CLOSE acknowledgments behind a paused DATA record");
+    fixture_t fixture;
+    setupWithSettings(&fixture, false, 1000, 1000, 1500, 1500, ",\"kcp-ack-batch\":1");
+    endpoint_t    *ep       = establishOnSameTick();
+    kcp_session_t *sender   = server ? ep->client_session : ep->server_session;
+    kcp_session_t *receiver = server ? ep->server_session : ep->client_session;
+    const ikcpcb  *remote   = kcpSessionControlBlock(sender);
+
+    sendBytes(ep, ! server, 1);
+    pump(30);
+    require(fixture.saved_ack && fixture.saved_ack_direction == server && ep->received[! server] == 1,
+            "expected an ACK advertising the original open window");
+    applicationReadPressure(ep, server, true);
+    sendBytes(ep, ! server, 47);
+    pump(30);
+    require(ep->received[! server] == 1 && ! remote->rmt_wnd && ! ikcp_waitsnd(remote),
+            "expected a retained, acknowledged DATA record and a closed receive window");
+
+    // A delayed duplicate ACK can reopen the sender's view of the window.
+    // This lets the real peer send CLOSE while the reader is still blocked.
+    deliver((packet_t) {copyPacket(fixture.saved_ack), ep, server});
+    require(remote->rmt_wnd, "duplicate ACK did not reopen the remote window");
+    (server ? closeApp : closeService)(ep);
+    dispatchTurns();
+    require(fixture.saved_close && ! kcpSessionCloseConfirmed(sender), "expected CLOSE on the wire");
+    flushDirection(! server);
+    deliver((packet_t) {copyPacket(fixture.saved_close), ep, ! server});
+    const ikcpcb  *reverse = kcpSessionControlBlock(receiver);
+    const uint32_t before  = reverse->snd_nxt;
+    sendBytes(ep, server, 3);
+    pump(30);
+    require(reverse->snd_una == before + 1U && ! kcpSessionSendDeadline(receiver) &&
+                ! kcpSessionCloseConfirmed(sender) && ep->received[! server] == 1 &&
+                ! (server ? ep->service_finishes : ep->app_finishes),
+            "reverse output acknowledged CLOSE or passed the blocked record");
+
+    applicationReadPressure(ep, server, false);
+    pump(300);
+    require(kcpSessionCloseConfirmed(sender) && ep->received_at_finish[! server] == 48 &&
+                (server ? ep->service_finishes : ep->app_finishes) == 1,
+            "resuming the reader lost the final record or failed to acknowledge CLOSE");
+    teardown();
+}
+
 typedef enum
 {
     kReaderOpen,
@@ -275,7 +321,7 @@ typedef enum
 
 static void caseParkedReaderEOF(bool server, bool resume)
 {
-    testCaseSet("KCP read EOF reopens ACK ingress without losing an earlier adapter write");
+    testCaseSet("KCP read EOF preserves an earlier adapter write and releases a private reply");
     fixture_t fixture;
     setup(&fixture, false, 3000, 3000, 1500);
     endpoint_t *ep = openApp();
@@ -283,35 +329,33 @@ static void caseParkedReaderEOF(bool server, bool resume)
     tunnel_t      *reader      = server ? fixture.service : fixture.source;
     line_t        *line        = server ? ep->service : ep->app;
     tunnel_drain_t write       = {0};
-    twfParkPayload(&fixture.write_gate, reader, line, server);
+    fixture.park_next_write    = line;
     require(tunnelRetainDrain(reader, line, &write), "could not retain adapter write");
+    // Both records are already in flight. The adapter holds the first write.
+    // KCP must retain the second until reader departure or release.
     sendBytes(ep, ! server, 47);
-    pump(50);
-    require(lineQueuedCost(line, server).bytes == 47, "expected one reply at the closed adapter gate");
-    // A second reply stays private to KCP. Waiting for the first after
-    // EOF would prevent KCP from processing any ACKs behind the second.
     sendBytes(ep, ! server, 23);
+    pump(50);
+    require(! fixture.park_next_write && lineQueuedCost(line, server).bytes == 47,
+            "expected one admitted reply at the closed adapter gate");
     parkLastWrite(ep, server);
     pump(10);
     kcp_session_t *sender = server ? ep->server_session : ep->client_session;
     require(ikcp_peeksize(kcpSessionControlBlock(sender)) == 24, "expected a private KCP reply");
-    // Both replies were in flight. Enforce the hold on the ACKs needed
-    // for the pending upload, which must resume as soon as EOF seals it.
-    fixture.enforce_read_pause = true;
     if (resume)
         twfReholdBeforeReplay(&fixture.write_gate);
-    require(fixture.wire_pauses[server] == 1 && ! fixture.wire_resumes[server],
-            "KCP released a live reader's hold before delivery");
+    require(! fixture.wire_pauses[server] && ! ep->received[! server],
+            "a live blocked adapter received DATA or suppressed UDP ingress");
     tunnelCloseAfterInput(reader, line, server);
     pump(500);
-    require(fixture.wire_resumes[server] == 1 && ep->received[server] == ep->sent[server] &&
-                lineQueuedCost(line, server).bytes == 47 && ! ep->received[! server],
-            "a parked adapter write blocked the final upload after read EOF");
+    require(ep->received[server] == ep->sent[server] && lineQueuedCost(line, server).bytes == 47 &&
+                ! ep->received[! server] && ikcp_peeksize(kcpSessionControlBlock(sender)) < 0,
+            "read EOF lost the admitted reply, kept a private reply or blocked the final upload");
     require(tunnelRunDrain(&write, twfReleaseSessionWrite, &fixture.write_gate), "lost adapter write");
     pump(500);
     require(ep->received_at_finish[! server] == 47 && ep->received_at_finish[server] == ep->sent[server] &&
-                fixture.wire_resumes[server] == 1 && kcpSessionCloseConfirmed(sender),
-            "KCP lost an accepted write, skipped Finish or resumed twice");
+                ! fixture.wire_pauses[server] && kcpSessionCloseConfirmed(sender),
+            "KCP lost an accepted write, skipped Finish or paused UDP ingress");
     teardown();
 }
 
@@ -327,14 +371,15 @@ static void caseCarrierEndWithParkedReply(bool fec, unsigned direction, carrier_
     tunnel_t      *reader   = direction ? fixture.source : fixture.service;
     kcp_session_t *receiver = direction ? ep->client_session : ep->server_session;
     tunnel_drain_t write    = {0};
-    twfParkPayload(&fixture.write_gate, reader, app, ! direction);
+    fixture.park_next_write = app;
     require(tunnelRetainDrain(reader, app, &write), "could not retain adapter write");
 
     sendBytes(ep, direction, 47);
     (direction ? closeService : closeApp)(ep);
     flushDirection(direction);
     flushDirection(! direction);
-    require(fixture.close_transmissions == 1 && lineQueuedCost(app, ! direction).bytes == 47,
+    require(! fixture.park_next_write && fixture.close_transmissions == 1 &&
+                lineQueuedCost(app, ! direction).bytes == 47,
             "expected DATA parked in WW and its sender's CLOSE on the wire");
     if (ending == kPendingPing)
     {

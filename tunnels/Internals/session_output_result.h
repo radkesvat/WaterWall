@@ -6,5 +6,6 @@ typedef enum
 {
     kSessionOutputReady,
     kSessionOutputWait,
+    kSessionOutputPaused, /* KCP can advertise a closed receive window for a live reader. */
     kSessionOutputDiscard
 } session_output_result_t;

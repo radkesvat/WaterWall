@@ -216,7 +216,7 @@ static inline void simStep(sim_world_t *world)
         const unsigned copies    = simChance(world, world->duplicate_permille) ? 2U : 1U;
         for (unsigned i = 0; i < copies; ++i)
         {
-            enetDriverInput(end->driver, datagram->data, datagram->length, world->now);
+            enetDriverInput(end->driver, datagram->data, datagram->length, 0, world->now);
         }
         simSchedule(end);
         free(datagram);

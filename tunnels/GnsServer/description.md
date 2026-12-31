@@ -79,7 +79,7 @@ be an integer in its documented range.
 | `no-recv-timeout-ms` | `30000` | Liveness timeout `T`, from `1` to `2147483647`. Sets the native receive timeout and the maximum wait for acknowledgement progress on outstanding data. |
 | `timeout-initial-ms` | `10000` | How long a carrier may wait for an accepted connection, from `1` to `2147483647`. A carrier without one is finished after that. |
 | `send-buffer-limit` | `524288` | Accepted but unacknowledged bytes above which the next node is paused, from `4096` to `134217728`. If the value exceeds half the [send budget](#flow-control-and-memory), WaterWall warns and lowers it to that threshold. The threshold is 9,600,000 bytes when `send-mtu` is at least `1328`. |
-| `receive-buffer-limit` | `1048576` | Limit for received data that waits behind a missing packet, from `131072` to `268435456`. The largest accepted GNS message is half of it. |
+| `receive-buffer-limit` | `1048576` | Byte limit applied separately to reliable reassembly and to the queue of complete messages, from `131072` to `268435456`. The largest accepted GNS message is half this size. |
 | `carrier-queue-limit` | `256` | Datagrams that may wait in the native port queue, from `1` to `65535`. |
 | `close-drain-timeout-ms` | `30000` | How long a closing connection may wait for the peer to acknowledge the remaining bytes, from `1` to `2147483647`. |
 
@@ -218,12 +218,9 @@ when efficient batching matters more than isolated write latency.
   payload or 8 MiB of buffer charge there closes the connection. Writes
   waiting at the WaterWall input gate use the line's own budget.
 - Local send pressure stops new stream input at this node. WaterWall queues
-  in-flight writes until the local hold clears. Datagram processing can
-  continue to receive acknowledgements. If the application closes while a
-  write is queued, its read hold can clear before that write drains.
-  A paused reader keeps its pending replies. Once the reader closes,
-  the node discards obsolete replies so later acknowledgements can
-  release the final write.
+  in-flight writes until the local hold clears. The node keeps receiving
+  acknowledgements, including those needed for the last write if the
+  reader closes. It discards replies once the reader is gone.
 - `GnsServer` pauses the next node when outstanding bytes exceed
   `send-buffer-limit` or outstanding messages reach 4,096. This includes
   queued data and data awaiting acknowledgement. It releases that hold once
@@ -234,13 +231,18 @@ when efficient batching matters more than isolated write latency.
   of that write. Within these bounds, one write can cross twice
   `send-buffer-limit`. A further write while above that threshold closes
   the connection.
-- When the next node pauses the upstream direction, `GnsServer` pauses the
-  previous node, which stops datagram intake. That also stops acknowledgements:
-  a pause longer than the liveness timeout can end the connection.
-- At `receive-buffer-limit`, GNS refuses more data beyond a gap so the
-  peer can retry it. Once the gap closes, GNS delivers complete messages in
-  order as receive slots become available, even if the peer sends nothing
-  else. A message larger than half the receive limit ends the connection.
+- When the next node pauses the upstream direction, `GnsServer` waits
+  to deliver more stream bytes. It keeps processing UDP datagrams so
+  acknowledgements and control messages can still pass in both directions.
+  While the carrier is active, WaterWall can hold the remainder of one
+  batch of up to 16 messages. Later messages wait in GNS.
+- GNS applies `receive-buffer-limit` separately to the reassembly buffer
+  of each lane and to the queue of complete messages. WaterWall sends on
+  one lane. The queue holds at most `max(1000, receive-buffer-limit / 256)`
+  messages. The peer can retry unacknowledged packets when a buffer fills.
+  A long pause can still trigger the sender's `no-recv-timeout-ms` if
+  acknowledgement of outstanding data stalls. A message larger than half
+  the receive limit ends the connection.
 - When `carrier-queue-limit` datagrams are waiting for the worker, the
   queue refuses additional datagrams. GNS can retry reliable data.
   While the carrier is blocked, the worker can hold the remainder of one
@@ -248,28 +250,25 @@ when efficient batching matters more than isolated write latency.
 
 ## Close and timeouts
 
-- On a full Finish from the next node, `GnsServer` detaches its service
-  line and releases that line's hold on carrier reads. The separate
-  carrier can then receive acknowledgements for bytes already accepted by
-  GNS. The carrier can stay open up to one second after native close,
-  within the original close-drain deadline. This gives the close
-  notice and answers to late packets time to pass. Incoming application bytes
-  are discarded after Finish.
+- On a full Finish from the next node, `GnsServer` detaches the
+  service line. The separate carrier keeps receiving acknowledgements
+  for bytes already accepted by GNS. The carrier can stay open up to
+  one second after native close, within the original close-drain deadline.
+  This gives the close notice and answers to late packets time to pass.
+  Incoming application bytes are discarded after Finish.
 - If delivery remains unconfirmed at `close-drain-timeout-ms`, the node
   logs a warning and ends the session. Include time for headers, retries
   and acknowledgements when setting this deadline. At `send-rate=1024`,
   64 KiB of data alone takes about 64 seconds, longer than the default
   30-second deadline.
-- When the peer closes, GNS discards bytes still unsent locally.
-  GNS has no half-close. The node requests closure of the carrier if it
-  is still attached. On orderly peer close, `GnsServer` submits
-  complete messages and contiguous stream data to the attached service
-  in order.
-- An ordinary carrier `Finish` from the previous node stops the outgoing
-  drain. The node sends and receives no new datagrams.
-  If the service remains open, GNS can defer `Finish` to deliver
-  complete messages and contiguous stream data in order.
-  Delivery beyond a gap is not guaranteed.
+- On orderly peer close, GNS discards bytes still unsent locally and
+  `GnsServer` starts closing the carrier. GNS has no half-close.
+  An ordinary carrier `Finish` also stops outgoing traffic.
+  In both cases the node can defer `Finish` to deliver complete messages
+  in order to the open service line, including messages it can still
+  assemble from contiguous bytes. At close, WaterWall takes all such
+  messages from the bounded native buffers before releasing them, even
+  if they span several batches. Delivery beyond a gap is not guaranteed.
 - If the receiver pauses or blocks, delivery can continue when the receiver
   is ready again, until WaterWall's line close deadline. Bytes already handed to
   WaterWall stay ahead of `Finish`. Forced Abort and shutdown skip this
@@ -291,7 +290,7 @@ when efficient batching matters more than isolated write latency.
 | Debug log shows `refused_datagrams` at session end | This count appears only if the carrier queue filled. Check worker load and burst size before raising `carrier-queue-limit`. A larger queue can use more memory per connection. |
 | Startup warns about `send-rate` and `close-drain-timeout-ms` | At this rate, even one 64 KiB message takes longer than the configured deadline. Allow enough time to send the expected backlog and receive acknowledgements. WaterWall keeps the configured deadline. |
 | Log line `close delivery unconfirmed at the fixed deadline` | The peer did not acknowledge the last bytes within `close-drain-timeout-ms`. Check loss on the path, or raise the timeout for slow paths. |
-| Debug log line `the peer acknowledged nothing for no-recv-timeout-ms` | The peer's packets arrive, but it confirms none of this side's. Check the direction from this node to the peer. |
+| Debug log line `the peer acknowledged nothing for no-recv-timeout-ms` | The peer's packets arrive, but it confirms none of this side's. Check for loss on the way to the peer or a full receive queue behind a slow reader. |
 
 ## Node Metadata
 

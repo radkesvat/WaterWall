@@ -7,6 +7,7 @@
  * scheduling, transfer over an impaired link, and a lost command that meets
  * the receive limit. No WaterWall runtime, socket or wall clock is used. */
 
+#include "enet/protocol.h"
 #include "enet_sim.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
@@ -568,6 +569,84 @@ static void testLostCommandPassesTheReceiveLimit(void)
     simDestroy(&world);
 }
 
+static void testReceiveLimitPreservesFollowingAck(void)
+{
+    enum
+    {
+        kFullMessage,
+        kFullFragment,
+        kClosingFragment
+    };
+    for (unsigned scenario = kFullMessage; scenario <= kClosingFragment; ++scenario)
+    {
+        const bool                 fragmented = scenario != kFullMessage;
+        const bool                 closing    = scenario == kClosingFragment;
+        sim_world_t                world;
+        const enet_driver_config_t client = simConfig(kEnetDriverRoleClient);
+        const enet_driver_config_t server = simConfig(kEnetDriverRoleServer);
+        openConnected(&world, &client, &server, 10);
+        simAdvance(&world, 100);
+
+        /* Combine commands from the real client. Put its ACK after a
+         * reliable command refused during pressure or local drain. */
+        const uint8_t reverse = 13;
+        require(simWrite(&world, 1, &reverse, 1), "reverse write refused");
+        simAdvance(&world, world.delay_ms + 1U);
+        sim_datagram_t *ack = world.queue;
+        require(ack && ! ack->next && ack->to == 1 && ack->length == 2 + sizeof(ENetProtocolAcknowledge) &&
+                    ack->data[2] == ENET_PROTOCOL_COMMAND_ACKNOWLEDGE,
+                "expected an isolated ACK");
+        world.queue        = NULL;
+        const size_t size  = fragmented ? 2000U : 47U;
+        uint8_t     *bytes = simPattern(size, 15);
+        require(simWrite(&world, 0, bytes, size), "forward write refused");
+        const sim_datagram_t *data = world.queue;
+        if (fragmented && data)
+            data = data->next; // The short final fragment arrives first.
+        const unsigned command = fragmented ? ENET_PROTOCOL_COMMAND_SEND_FRAGMENT : ENET_PROTOCOL_COMMAND_SEND_RELIABLE;
+        require(data && data->to == 1 && data->length > sizeof(ENetProtocolHeader) &&
+                    (data->data[sizeof(ENetProtocolHeader)] & ENET_PROTOCOL_COMMAND_MASK) == command &&
+                    data->length + sizeof(ENetProtocolAcknowledge) <= client.host_mtu,
+                "expected room for both commands in one datagram");
+        uint8_t mixed[kSimDatagramCapacity];
+        memcpy(mixed, data->data, data->length);
+        memcpy(mixed + data->length, ack->data + 2, sizeof(ENetProtocolAcknowledge));
+        free(ack);
+        sim_end_t *receiver = &world.end[1];
+        if (closing)
+        {
+            closeEnd(&world, 1);
+            require(enetDriverQueuedBytes(receiver->driver) == 1, "local drain lost the last write");
+        }
+        const uint64_t before = receiver->datagrams_sent;
+        enetDriverInput(receiver->driver,
+                        mixed,
+                        data->length + sizeof(ENetProtocolAcknowledge),
+                        closing ? 0 : 2U * server.receive_buffer_limit,
+                        world.now);
+        simSchedule(receiver);
+        require(! enetDriverQueuedBytes(receiver->driver), "a refused message hid the reverse ACK");
+        if (closing)
+        {
+            require(simAdvanceUntil(&world, 500, bothClosed) && ! receiver->stream_length,
+                    "an obsolete fragment blocked the final disconnect");
+            free(bytes);
+            simDestroy(&world);
+            continue;
+        }
+        require(! receiver->stream_length && receiver->datagrams_sent == before,
+                "the full receiver delivered or acknowledged a refused command");
+
+        /* The original datagrams now arrive after the staged bytes drain. */
+        simAdvance(&world, 100);
+        require(receiver->stream_length == size && ! memcmp(receiver->stream, bytes, size) &&
+                    ! enetDriverQueuedBytes(world.end[0].driver),
+                "the receive limit lost or duplicated a retried message");
+        free(bytes);
+        simDestroy(&world);
+    }
+}
+
 int main(void)
 {
     TEST_RUN_CASE(testHandshakeCompletes);
@@ -588,5 +667,6 @@ int main(void)
     TEST_RUN_CASE(testRefusedDatagramsAreRecoveredAsLoss);
     TEST_RUN_CASE(testTransferSurvivesLossDuplicationAndReordering);
     TEST_RUN_CASE(testLostCommandPassesTheReceiveLimit);
+    TEST_RUN_CASE(testReceiveLimitPreservesFollowingAck);
     return 0;
 }

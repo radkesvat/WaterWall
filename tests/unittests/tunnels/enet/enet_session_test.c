@@ -35,6 +35,7 @@ typedef struct end_s
     unsigned              emitted;
     enet_session_result_t result;
     bool                  echo;                /* send every received buffer back from inside the payload callback */
+    bool                  paused_reader;
     size_t                reply_before_finish; /* answer the next payload with this many bytes, then finish */
 } end_t;
 
@@ -112,6 +113,13 @@ static void endConnected(void *user)
     ((end_t *) user)->connected_calls += 1;
 }
 
+static session_output_result_t endCheckOutput(void *user, bool wire, unsigned sent, bool terminal)
+{
+    discard sent;
+    discard terminal;
+    return ! wire && ((end_t *) user)->paused_reader ? kSessionOutputPaused : kSessionOutputReady;
+}
+
 static void endPressure(void *user, bool paused)
 {
     end_t *end = user;
@@ -167,11 +175,12 @@ static void pairOpen(pair_t *pair, const enet_settings_t *client, const enet_set
             .clock_user = pair,
         };
         const enet_session_callbacks_t callbacks = {
-            .emit      = endEmit,
-            .payload   = endPayload,
-            .connected = endConnected,
-            .pressure  = endPressure,
-            .terminal  = endTerminal,
+            .check_output = endCheckOutput,
+            .emit         = endEmit,
+            .payload      = endPayload,
+            .connected    = endConnected,
+            .pressure     = endPressure,
+            .terminal     = endTerminal,
         };
         end->session = enetSessionCreate(&config, &callbacks, end);
         enetRequire(end->session != NULL, "session creation failed");
@@ -375,6 +384,35 @@ static void testSendHoldFollowsAcknowledgements(void)
                 "the hold changed more than once");
     enetRequire(pairAdvanceUntil(&pair, 1500, transferFinished), "held bytes were not delivered");
     pairRequireStream(&pair.end[1], 5 * kChunk, "the server received a different length");
+    pairClose(&pair);
+}
+
+static void testStagedReceiveLimit(void)
+{
+    static pair_t   pair;
+    enet_settings_t settings      = testSettings();
+    settings.receive_buffer_limit = kEnetDriverReceiveBufferMin;
+    settings.send_buffer_limit    = 1024 * 1024;
+    pairConnect(&pair, &settings, &settings);
+    end_t *reader         = &pair.end[1];
+    reader->paused_reader = true;
+    const size_t total    = 10U * kEnetDriverMaxMessage;
+    pairSend(&pair, 0, total);
+    pairPump(&pair);
+    /* A full native flight can pass into staged buffers. The next one
+     * must compete for the same allowance even though ENet released it. */
+    const size_t pending   = enetSessionQueuedBytes(pair.end[0].session);
+    const size_t allowance = 2U * settings.receive_buffer_limit + kEnetDriverMaxMessage;
+    enetRequire(! reader->stream_length && pending < total && pending >= total - allowance,
+                "a paused reader lost its first flight or acknowledged an unbounded suffix");
+    pairSend(&pair, 1, kChunk);
+    pairPump(&pair);
+    enetRequire(! enetSessionQueuedBytes(reader->session), "queued receive bytes stopped the reverse ACK");
+    pairRequireStream(&pair.end[0], kChunk, "the reverse write did not arrive");
+    reader->paused_reader = false;
+    enetSessionContinue(reader->session);
+    enetRequire(pairAdvanceUntil(&pair, 1900, transferFinished), "the sender failed to retry the refused suffix");
+    pairRequireStream(reader, total, "a retried segment was lost or duplicated");
     pairClose(&pair);
 }
 
@@ -602,6 +640,7 @@ int main(void)
     enetRequire(enetDriverInstall(&memoryAllocate, &memoryFree), "ENet refused the allocator");
     TEST_RUN_CASE(testHandshakeAndTransfer);
     TEST_RUN_CASE(testNestedSendKeepsOrder);
+    TEST_RUN_CASE(testStagedReceiveLimit);
     TEST_RUN_CASE(testLargeApplicationWrites);
     TEST_RUN_CASE(testNestedWriteRetentionLimit);
     TEST_RUN_CASE(testSendHoldFollowsAcknowledgements);

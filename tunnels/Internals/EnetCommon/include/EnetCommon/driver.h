@@ -97,8 +97,10 @@ enet_driver_t *enetDriverCreate(const enet_driver_config_t *config, const enet_d
 /* Frees the driver without telling the peer. Use enetDriverClose or enetDriverAbort first. */
 void enetDriverDestroy(enet_driver_t *driver);
 
-/* Feeds one carrier datagram. Empty datagrams and datagrams above kEnetDriverHostMtuMax are ignored. */
-void enetDriverInput(enet_driver_t *driver, const uint8_t *datagram, size_t length, uint64_t now_ms);
+/* Feeds one carrier datagram. Include the charge of stream buffers still
+ * waiting for the application when admitting new reliable messages. */
+void enetDriverInput(enet_driver_t *driver, const uint8_t *datagram, size_t length, size_t staged_charge,
+                     uint64_t now_ms);
 
 /* Accepts application bytes in order. Bytes offered before the handshake finishes are buffered. Returns false when
  * the bytes were refused: either the queue was already above twice send_buffer_limit and the driver is unchanged,
