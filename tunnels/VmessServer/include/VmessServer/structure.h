@@ -112,8 +112,7 @@ typedef struct vmessserver_tstate_s
     node_t                     *auth_client_node;
     tunnel_t                   *auth_client_tunnel;
 
-    node_t    user_controller_node;
-    tunnel_t *user_controller_tunnel;
+    node_t user_controller;
 
     node_t   *fallback_node;
     tunnel_t *fallback_tunnel;

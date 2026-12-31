@@ -691,7 +691,7 @@ static void testNoAuth(void)
     {
         beginWithSettings(true, false, 128, settings);
         const trojanserver_tstate_t *ts = tunnelGetState(f.t);
-        twfRequire(ts->users == NULL && ts->auth_client_node == NULL && ts->user_controller_tunnel == NULL,
+        twfRequire(ts->users == NULL && ts->auth_client_node == NULL && ts->user_controller.instance == NULL,
                    "anonymous mode created authentication state");
         uint8_t  wire[321];
         uint32_t length = request(wire, 0, udp != 0);

@@ -16,7 +16,7 @@ static tunnel_t *localConfig(const char *json, bool valid)
     {
         t->node          = NULL; /* No runtime callback below needs the temporary configuration node. */
         hps_tstate_t *ts = tunnelGetState(t);
-        require(ts->auth_mode == kHpsAuthLocal && ! ts->controller && ! ts->auth_node && ! ts->auth,
+        require(ts->auth_mode == kHpsAuthLocal && ! ts->user_controller.instance && ! ts->auth_node && ! ts->auth,
                 "local configuration created tracked topology");
         httpproxyserverTunnelOnPrepare(t);
     }

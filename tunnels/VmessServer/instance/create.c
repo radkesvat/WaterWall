@@ -83,32 +83,6 @@ static usercontroller_payload_mode_t vmessserverResolvePayloadMode(tunnel_t *own
                                                           : kUserControllerPayloadStream;
 }
 
-static bool vmessserverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
-{
-    vmessserver_tstate_t *ts = tunnelGetState(t);
-
-    if (! nodeConfigureChild(&ts->user_controller_node,
-                             nodeUserControllerGet(),
-                             node,
-                             ".user-controller",
-                             node->node_settings_json))
-    {
-        LOGF("VmessServer: failed to configure internal UserController node");
-        return false;
-    }
-
-    ts->user_controller_tunnel = nodemanagerCreateTunnelInstance(&ts->user_controller_node);
-    if (ts->user_controller_tunnel == NULL)
-    {
-        LOGF("VmessServer: failed to create internal UserController");
-        return false;
-    }
-
-    usercontrollerSetPayloadModeResolver(ts->user_controller_tunnel, t, vmessserverResolvePayloadMode);
-    ts->user_controller_node.instance = ts->user_controller_tunnel;
-    return true;
-}
-
 static bool fieldIsUniqueAndExact(const cJSON *object, const char *key)
 {
     if (! jsonObjectFieldStringsAreExact(object, key))
@@ -308,7 +282,7 @@ static bool vmessserverHasLocalUserSettings(const cJSON *settings)
            cJSON_GetObjectItemCaseSensitive(settings, "clients") != NULL;
 }
 
-static bool vmessserverParseAuthMode(vmessserver_tstate_t *ts, tunnel_t *t, node_t *node, const cJSON *settings)
+static bool vmessserverParseAuthMode(vmessserver_tstate_t *ts, node_t *node, const cJSON *settings)
 {
     const cJSON *auth_node_json = cJSON_GetObjectItemCaseSensitive(settings, "auth-client-node-name");
 
@@ -331,12 +305,7 @@ static bool vmessserverParseAuthMode(vmessserver_tstate_t *ts, tunnel_t *t, node
         return false;
     }
 
-    if (! vmessserverParseAuthClientNode(ts, node, auth_node_json->valuestring))
-    {
-        return false;
-    }
-
-    return vmessserverCreateUserControllerTunnel(t, node);
+    return vmessserverParseAuthClientNode(ts, node, auth_node_json->valuestring);
 }
 
 static bool readBoolean(const cJSON *settings, const char *key, bool default_value, bool *out)
@@ -552,13 +521,23 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (! vmessserverParseAuthMode(ts, t, node, settings) || ! vmessserverParseFallbackNode(ts, node, settings))
+    if (! vmessserverParseAuthMode(ts, node, settings) || ! vmessserverParseFallbackNode(ts, node, settings))
     {
         vmessserverTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }
 
-    if (ts->user_controller_tunnel != NULL || ts->fallback_node != NULL)
+    const bool stream           = ts->allow_connect;
+    const bool datagram         = ts->allow_udp && (ts->allowed_security & kVmessServerSecurityUdp) != 0;
+    node->layer_group_next_node = stream ? (datagram ? kNodeLayer4 : kNodeLayer4Stream) : kNodeLayer4Datagram;
+    if (ts->auth_client_node != NULL &&
+        ! usercontrollerCreateChild(&ts->user_controller, t, vmessserverResolvePayloadMode))
+    {
+        vmessserverTunnelDestroy(t, wwLifecycleStartupRollback());
+        return NULL;
+    }
+
+    if (ts->user_controller.instance != NULL || ts->fallback_node != NULL)
     {
         t->onDescribe = &vmessserverTunnelDescribe;
     }
@@ -581,16 +560,6 @@ tunnel_t *vmessserverTunnelCreate(node_t *node)
     t->required_input_upstream           = ts->allowed_security & encrypted ? VMESS_MAX_BODY_WIRE_SIZE
                                            : ts->allowed_security & (1U << kVmessServerModeNone) ? UINT16_MAX
                                                                                                  : VMESS_REQUEST_WIRE_MAX;
-    const bool                  stream   = ts->allow_connect;
-    const bool                  datagram = ts->allow_udp && (ts->allowed_security & kVmessServerSecurityUdp) != 0;
-    const enum node_layer_group logical_side =
-        stream ? (datagram ? kNodeLayer4 : kNodeLayer4Stream) : kNodeLayer4Datagram;
-    node->layer_group_next_node = logical_side;
-    if (ts->user_controller_tunnel != NULL)
-    {
-        ts->user_controller_node.layer_group_prev_node = logical_side;
-        ts->user_controller_node.layer_group_next_node = logical_side;
-    }
     t->separate_input_lines = true;
     return t;
 }

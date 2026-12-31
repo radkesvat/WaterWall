@@ -20,6 +20,12 @@ typedef usercontroller_payload_mode_t (*usercontroller_payload_mode_resolver_t)(
 WW_EXPORT void usercontrollerSetPayloadModeResolver(tunnel_t *controller, tunnel_t *owner,
                                                     usercontroller_payload_mode_resolver_t resolver);
 
+/* A protected-output child borrows the owner's settings. Set the owner's
+ * output layer first. A failed create leaves the child descriptor empty. */
+WW_EXPORT WW_MUST_USE bool usercontrollerCreateChild(node_t *child, tunnel_t *owner,
+                                                     usercontroller_payload_mode_resolver_t resolver);
+WW_EXPORT void             usercontrollerDestroyChild(node_t *child);
+
 /**
  * @brief Bring an already-open line under per-user limit enforcement, on demand.
  *

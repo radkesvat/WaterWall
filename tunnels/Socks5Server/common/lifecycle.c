@@ -1,3 +1,4 @@
+#include "UserController/interface.h"
 #include "internal.h"
 
 #include "loggers/network_logger.h"
@@ -10,17 +11,6 @@ void socks5serverRequireCurrentLineWorker(const line_t *l, const char *callback_
              callback_name != NULL ? callback_name : "flow callback");
         abortProgramNow(1);
     }
-}
-
-static void socks5serverDestroyInternalUserController(socks5server_tstate_t *ts)
-{
-    if (ts->user_controller_tunnel != NULL)
-    {
-        tunnelOwnedChildDestroy(ts->user_controller_tunnel);
-        ts->user_controller_tunnel = NULL;
-    }
-
-    ts->user_controller_node.instance = NULL;
 }
 
 static void socks5serverDetachRemoteFromClient(socks5server_lstate_t *remote_ls)
@@ -44,8 +34,7 @@ static void socks5serverDetachRemoteFromClient(socks5server_lstate_t *remote_ls)
 
 void socks5serverTunnelstateDestroy(socks5server_tstate_t *ts)
 {
-    socks5serverDestroyInternalUserController(ts);
-    nodeClearChild(&ts->user_controller_node);
+    usercontrollerDestroyChild(&ts->user_controller);
 
     if (ts->worker_associations != NULL)
     {

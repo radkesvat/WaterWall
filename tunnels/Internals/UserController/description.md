@@ -250,11 +250,17 @@ controller publishes the selection before admission and forwarding. An
 unusable offer closes the line. Declare how the controller chooses its mode
 on all manual instances.
 
-Internal creators instead bind `usercontrollerSetPayloadModeResolver(controller, owner, resolver)` immediately after
-construction, before preparation. A configured mode and a resolver cannot both be supplied. The pure owner-worker
-metadata query runs once during upstream Init. The controller saves its result before admission or forwarding.
-The saved mode also governs later promotion and cannot change with destination metadata.
-SOCKS/Trojan/VLESS resolve initialized TCP versus decoded UDP remote-line roles; HTTP fixes stream mode.
+In tracked mode, the five proxy servers set their protected output layer
+before calling `usercontrollerCreateChild(&ts->user_controller, t, resolver)`.
+The helper borrows the server's settings and binds the resolver. Omit
+`payload-mode` on these servers. Supplying both sources prevents startup.
+
+The resolver reads the initialized line role once during upstream Init on
+the owning worker. SOCKS5, Trojan, VLESS and VMess distinguish TCP from UDP.
+The HTTP proxy always selects stream mode. The controller saves the mode
+before admission or forwarding and keeps it through destination changes
+and later promotion.
+
 WireGuardServer's private connection pipeline selects stream for PTC-owned inner TCP lines and datagram for inner UDP
 lines. Its binding helper attaches the account before Init. Packet lines and encrypted carriers never enter UserController.
 
@@ -308,51 +314,37 @@ wall/accounting clock metadata; unchanged pulls never extend an existing countdo
 
 ### Programmatic Promotion API
 
-For nodes that authenticate a user only after the line is already open (see [Typical Placement](#typical-placement)),
-`UserController` exposes a promotion function in its public `interface.h`:
+If a custom node authenticates a user after `UserController` has received
+Init, it can request admission using this function from `UserController/interface.h`.
 
 ```c
 WW_EXPORT user_admission_result_t usercontrollerTunnelTryManageLine(tunnel_t *t, line_t *l);
 ```
 
-It runs the same admission as upstream `Init` — checking every limit and reserving a connection + IP slot — but on
-demand. A node that wants to use it:
-
-1. Keeps a pointer to its `UserController` instance (created the same way `Socks5Server` builds its internal
-   `UserController`, via `nodeUserControllerGet()` + `createHandle`).
-2. Authenticates the peer and records the user on the line with `lineAddUser()`.
-3. Calls `usercontrollerTunnelTryManageLine(user_controller_instance, line)`.
-
-Return values:
-
-| Result | Meaning |
-| --- | --- |
-| `kUserAdmissionOk` | The line is now managed (admitted), was already managed (idempotent), or carries no user and was left as an unmanaged passthrough. Proceed. |
-| any other `kUserAdmission*` | The user was rejected (disabled, expired, over quota, connection limit, or IP limit). The line is left **unmanaged and untouched**. |
-
-Contract:
-
-- On any non-OK result the function never sends a finish and never destroys line state. The **caller owns the
-  rejection** and must close/drop the line itself; it must not treat a rejected line as admitted. A non-OK call reserves
-  nothing, so retrying later is safe.
-- Call it on the line's owner worker (`lineIsOnCurrentWorker(l)`), and only on a normal line that has already traversed
-  this `UserController` instance. It retains the payload mode saved during Init. Do not call it on packet lines.
-- Once a line is managed this way, traffic accounting, the idle sweep, and slot release at settlement all apply exactly
-  as they do for a line admitted at `Init`; no extra teardown wiring is needed on the caller side.
-
-Example sketch (inside the authenticating node, after a successful handshake on `line`):
+Call it on the owning worker for a normal line that has already traversed
+this controller. Never promote a packet line. In this example, the
+authenticating tunnel `t` runs in its own protected callback and has
+verified the peer's handle. Its private descriptor holds the controller
+instance.
 
 ```c
 lineAddUser(line, &resolved_handle, username, password);
 
-user_admission_result_t admission = usercontrollerTunnelTryManageLine(ts->user_controller_tunnel, line);
+user_admission_result_t admission = usercontrollerTunnelTryManageLine(ts->user_controller.instance, line);
 if (admission != kUserAdmissionOk)
 {
-    // limits exceeded (for example IP limit): reject this peer / close the line here.
+    tunnelCloseFrom(t, line);
     return;
 }
-// admitted: continue bringing the peer up.
 ```
+
+| Result | Meaning |
+| --- | --- |
+| `kUserAdmissionOk` | The controller admitted the user or already manages the line. Without a valid handle, the line stays unmanaged and the call also returns OK. |
+| Any other result | The call leaves no new reservation. The authenticating tunnel must reject the peer on a live line. A retiring slot or expired close deadline returns `kUserAdmissionInvalid`. On deadline expiry the dispatcher requests Abort and handles cleanup. |
+
+Promotion uses the same limit checks, connection and IP reservations,
+traffic accounting, idle sweep and cleanup as admission at Init.
 
 ### Node Metadata
 

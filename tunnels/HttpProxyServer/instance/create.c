@@ -33,20 +33,10 @@ tunnel_t *httpproxyserverTunnelCreate(node_t *node)
         goto fail;
     }
     t->required_input_upstream = t->required_input_downstream = max(ts->max_header, kHpsTrailerLimit);
-    if (ts->auth_mode == kHpsAuthTracked)
-    {
-        if (! nodeConfigureChild(
-                &ts->controller_node, nodeUserControllerGet(), node, ".user-controller", node->node_settings_json))
-            goto fail;
-        ts->controller = nodemanagerCreateTunnelInstance(&ts->controller_node);
-        if (! ts->controller)
-            goto fail;
-        usercontrollerSetPayloadModeResolver(ts->controller, t, httpproxyserverResolvePayloadMode);
-        ts->controller_node.instance              = ts->controller;
-        ts->controller_node.layer_group_prev_node = kNodeLayer4Stream;
-        ts->controller_node.layer_group_next_node = kNodeLayer4Stream;
-    }
-    if (ts->controller != NULL || ts->fallback_node != NULL)
+    if (ts->auth_mode == kHpsAuthTracked &&
+        ! usercontrollerCreateChild(&ts->user_controller, t, httpproxyserverResolvePayloadMode))
+        goto fail;
+    if (ts->user_controller.instance != NULL || ts->fallback_node != NULL)
         t->onDescribe = httpproxyserverTunnelDescribe;
     return t;
 fail:

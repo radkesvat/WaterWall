@@ -58,10 +58,12 @@ static void testProxyServerTopology(node_t server_node, TunnelDescribeFn describ
         twfRequire(roots[i] != NULL, "server topology allocation");
     }
 
-    node_t controller_node    = nodeUserControllerGet();
-    controller_node.name      = (char *) "private-controller";
-    controller_node.hash_name = calcHashBytes(controller_node.name, stringLength(controller_node.name));
-    tunnel_t *controller = controller_node.instance = tunnelCreate(&controller_node, 0, 0);
+    tunnel_t             *server = roots[kServer];
+    proxy_server_state_t *ts     = tunnelGetState(server);
+    twfRequire(
+        nodeConfigureChild(&ts->user_controller, nodeUserControllerGet(), &nodes[kServer], ".user-controller", NULL),
+        "controller descriptor");
+    tunnel_t *controller = ts->user_controller.instance = tunnelCreate(&ts->user_controller, 0, 0);
     twfRequire(controller != NULL, "controller allocation");
     /* Only the server's fallback relation can narrow the helper's input to L4. */
     node_t    inlet_node = {.name                  = (char *) "resolver",
@@ -73,10 +75,7 @@ static void testProxyServerTopology(node_t server_node, TunnelDescribeFn describ
     twfRequire(inlet != NULL, "fallback inlet allocation");
     roots[kFallback]->onDescribe                    = describeFallbackInlet;
     *(tunnel_t **) tunnelGetState(roots[kFallback]) = inlet;
-    tunnel_t *server                                = roots[kServer];
     server->onDescribe                              = describe;
-    proxy_server_state_t *ts                        = tunnelGetState(server);
-    ts->user_controller_tunnel                      = controller;
     ts->fallback_node                               = &nodes[kFallback];
 
     ww_startup_context_t startup = {0};
@@ -119,9 +118,8 @@ static void testProxyServerTopology(node_t server_node, TunnelDescribeFn describ
 
     tunnelchainDestroy(chains[0]);
     tunnelDestroy(inlet);
-    tunnelDestroy(controller);
+    usercontrollerDestroyChild(&ts->user_controller);
     for (unsigned i = 0; i < kRoots; ++i)
         tunnelDestroy(roots[i]);
-    memoryFree(controller_node.type);
     memoryFree(server_node.type);
 }

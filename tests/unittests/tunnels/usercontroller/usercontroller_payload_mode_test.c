@@ -1,5 +1,5 @@
-/* Manual payload-mode parsing, preparation refusal, creator/destination resolution,
- * both terminal directions, packet-only reverse Init, immutable saved framing and late authenticated promotion.
+/* Manual payload-mode parsing, private child rollback, preparation refusal, creator/destination resolution,
+ * both terminal directions, packet-only reverse Init, immutable saved framing and normal-line promotion.
  * The fixture owns normal lines; UserController borrows them. No network traffic.
  * CTest: waterwall.usercontroller_payload_mode_unit. */
 #include "UserController/structure.h"
@@ -68,7 +68,8 @@ void __wrap_authenticationclientUserReleaseConnection(tunnel_t *t, const user_ha
 
 static usercontroller_payload_mode_t resolve(tunnel_t *owner, line_t *line)
 {
-    require(owner == auth_node.instance && lineIsOnCurrentWorker(line), "resolver lacks its owner worker context");
+    require(owner == observed_controller->prev && lineIsOnCurrentWorker(line),
+            "resolver lacks its owner worker context");
     ++resolver_calls;
     return resolved_mode;
 }
@@ -123,6 +124,20 @@ static bool prepare(tunnel_t *controller)
 
 static void testConfigurationRefusals(void)
 {
+    node_t    server = {.type                  = (char *) "Server",
+                        .layer_group_next_node = kNodeLayer4Stream,
+                        .node_settings_json    = cJSON_Parse("{\"auth-client-node-name\":\"missing\"}")};
+    tunnel_t *owner  = tunnelCreate(&server, 0, 0);
+    node_t    child  = {0};
+    require(owner && server.node_settings_json, "private controller fixture");
+    require(! usercontrollerCreateChild(&child, owner, resolve), "unresolved auth node accepted");
+    require(! child.type && ! child.name && ! child.instance && ! child.node_settings_json,
+            "failed controller construction retained a partial child");
+    usercontrollerDestroyChild(&child);
+    require(cJSON_HasObjectItem(server.node_settings_json, "auth-client-node-name"), "rollback lost borrowed settings");
+    tunnelDestroy(owner);
+    cJSON_Delete(server.node_settings_json);
+
     const char *invalid[] = {",\"payload-mode\":null",
                              ",\"payload-mode\":true",
                              ",\"payload-mode\":0",
@@ -158,28 +173,46 @@ static void testConfigurationRefusals(void)
 
 static void testSavedMode(bool reverse, mode_source_t source, usercontroller_payload_mode_t mode, bool packet)
 {
-    node_t      node;
-    const char *setting    = source == kCreatorMode                 ? ""
-                             : source == kDestinationMode           ? ",\"payload-mode\":\"dest_context->protocol\""
-                             : mode == kUserControllerPayloadStream ? ",\"payload-mode\":\"stream\""
-                                                                    : ",\"payload-mode\":\"datagram\"";
-    tunnel_t   *controller = createController(&node, setting);
-    require(controller != NULL, "valid mode controller construction");
-    if (source == kCreatorMode)
-        usercontrollerSetPayloadModeResolver(controller, auth_node.instance, resolve);
-    require(prepare(controller), "valid mode source rejected at prepare");
-    tunnel_t *prev = tunnelCreate(NULL, 0, 0), *next = tunnelCreate(NULL, 0, 0);
+    node_t    node   = {0};
+    node_t    server = {.type = (char *) "Server",
+                        .layer_group_next_node =
+                         mode == kUserControllerPayloadStream ? kNodeLayer4Stream : kNodeLayer4Datagram};
+    tunnel_t *prev = tunnelCreate(&server, 0, 0), *next = tunnelCreate(NULL, 0, 0);
     require(prev != NULL && next != NULL, "endpoint fixture allocation");
+    tunnel_t *controller;
+    if (source == kCreatorMode)
+    {
+        server.node_settings_json = cJSON_Parse("{\"auth-client-node-name\":\"auth-client\"}");
+        require(server.node_settings_json && usercontrollerCreateChild(&node, prev, resolve), "private controller");
+        controller = node.instance;
+        require(controller && tunnelGetNode(controller) == &node &&
+                    node.node_settings_json == server.node_settings_json &&
+                    node.layer_group_prev_node == server.layer_group_next_node &&
+                    node.layer_group_next_node == server.layer_group_next_node,
+                "private controller lost the owner's settings or protected output");
+    }
+    else
+    {
+        const char *setting = source == kDestinationMode             ? ",\"payload-mode\":\"dest_context->protocol\""
+                              : mode == kUserControllerPayloadStream ? ",\"payload-mode\":\"stream\""
+                                                                     : ",\"payload-mode\":\"datagram\"";
+        controller          = createController(&node, setting);
+        require(controller != NULL, "valid mode controller construction");
+    }
+    require(prepare(controller), "valid mode source rejected at prepare");
     prev->fnInitD = next->fnInitU = initialized;
     prev->fnFinishD = next->fnFinishU = finished;
     tunnelBind(prev, controller);
     tunnelBind(controller, next);
     tunnel_chain_t *chain = twfChainCreate((tunnel_t *[]) {prev, controller, next}, 3, packet);
     line_t         *line  = packet ? tunnelchainGetWorkerPacketLine(chain, 0) : twfObservedLine(prev);
-    const uint8_t offer = source != kDestinationMode || mode == kUserControllerPayloadStream
-                              ? kAddressContextTransportBoth
-                              : kAddressContextTransportUdp;
-    addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), offer);
+    if (! packet)
+    {
+        const uint8_t offer = source != kDestinationMode || mode == kUserControllerPayloadStream
+                                  ? kAddressContextTransportBoth
+                                  : kAddressContextTransportUdp;
+        addresscontextSetTransportOffer(lineGetDestinationAddressContext(line), offer);
+    }
     observed_controller                               = controller;
     owner_endpoint                                    = NULL;
     expected_mode = resolved_mode = mode;
@@ -193,6 +226,21 @@ static void testSavedMode(bool reverse, mode_source_t source, usercontroller_pay
                 ls->started_from_next == (packet && reverse),
             "Init direction or resolver count changed");
     require(! ls->managed && ls->payload_mode == mode && admissions == 0, "anonymous Init lost saved mode");
+    require(initialized_line == line, "controller forwarded Init on a different line");
+    if (! packet)
+    {
+        resolved_mode =
+            mode == kUserControllerPayloadStream ? kUserControllerPayloadDatagram : kUserControllerPayloadStream;
+        lineGetDestinationAddressContext(line)->proto_tcp  = ! lineGetDestinationAddressContext(line)->proto_tcp;
+        lineGetDestinationAddressContext(line)->proto_udp  = ! lineGetDestinationAddressContext(line)->proto_udp;
+        lineGetDestinationAddressContext(line)->proto_icmp = true;
+        const user_handle_t handle                         = {.generation = 1, .user_id = 42};
+        lineAddUser(line, &handle, NULL, NULL);
+        require(usercontrollerTunnelTryManageLine(controller, line) == kUserAdmissionOk && ls->managed,
+                "late authenticated promotion failed");
+        require(ls->payload_mode == mode && resolver_calls == (unsigned) (source == kCreatorMode) && admissions == 1,
+                "late promotion or mutable destination changed saved framing");
+    }
     logger_t      *logger           = getNetworkLogger();
     logger_handler previous_handler = loggerGetHandle(logger);
     if (mode == kUserControllerPayloadDatagram)
@@ -214,33 +262,25 @@ static void testSavedMode(bool reverse, mode_source_t source, usercontroller_pay
                         "oversize policy refusal omitted its action, sample or byte limit");
         }
     }
-    resolved_mode =
-        mode == kUserControllerPayloadStream ? kUserControllerPayloadDatagram : kUserControllerPayloadStream;
-    lineGetDestinationAddressContext(line)->proto_tcp  = ! lineGetDestinationAddressContext(line)->proto_tcp;
-    lineGetDestinationAddressContext(line)->proto_udp  = ! lineGetDestinationAddressContext(line)->proto_udp;
-    lineGetDestinationAddressContext(line)->proto_icmp = true;
-    const user_handle_t handle                         = {.generation = 1, .user_id = 42};
-    lineAddUser(line, &handle, NULL, NULL);
-    require(usercontrollerTunnelTryManageLine(controller, line) == kUserAdmissionOk && ls->managed,
-            "late authenticated promotion failed");
-    require(ls->payload_mode == mode && resolver_calls == (unsigned) (source == kCreatorMode) && admissions == 1,
-            "late promotion or mutable destination changed saved framing");
-    require(initialized_line == line, "controller forwarded Init on a different line");
     if (packet)
     {
-        usercontrollerTunnelOnWorkerQuiesce(controller, 0, NULL);
-        usercontrollerTunnelOnWorkerStop(controller, 0, NULL);
+        // A shared worker packet line never carries a peer's identity.
+        const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+        usercontrollerTunnelOnWorkerQuiesce(controller, 0, context);
+        usercontrollerTunnelOnWorkerStop(controller, 0, context);
         require(usercontrollerGetLineState(controller, line)->phase == kUserControllerClosed && prev_finishes == 0 &&
                     next_finishes == 0,
                 "worker stop failed to release packet state locally");
+        twfRequirePacketHold(line);
+        require(admissions == 0 && releases == 0, "packet line used a per-user reservation");
     }
     else
     {
         tunnelCloseFrom(reverse ? next : prev, line);
         require(! lineIsAlive(line) && prev_finishes == (unsigned) reverse && next_finishes == (unsigned) ! reverse,
                 "received Finish was lost or reflected");
+        require(releases == 1, "promotion released incorrectly");
     }
-    require(lineIsAlive(line) == packet && releases == 1, "promotion released incorrectly");
     if (mode == kUserControllerPayloadDatagram)
     {
         require(strstr(oversize_diagnostics, "total_drops=2") &&
@@ -252,9 +292,18 @@ static void testSavedMode(bool reverse, mode_source_t source, usercontroller_pay
     if (! packet)
         twfReleaseObservedLine(line);
     twfChainDestroy(chain);
+    if (source == kCreatorMode)
+    {
+        usercontrollerDestroyChild(&node);
+        require(! node.instance && ! node.type && ! node.name && ! node.node_settings_json &&
+                    cJSON_HasObjectItem(server.node_settings_json, "auth-client-node-name"),
+                "controller teardown retained the child or lost borrowed settings");
+        cJSON_Delete(server.node_settings_json);
+    }
+    else
+        destroyController(&node, controller);
     tunnelDestroy(prev);
     tunnelDestroy(next);
-    destroyController(&node, controller);
 }
 
 static void testRejectedDestination(bool authenticated, unsigned protocols)

@@ -1214,7 +1214,7 @@ static void testNoAuth(void)
         beginWithSettings(true, false, 128, settings);
         const vlessserver_tstate_t *ts = tunnelGetState(f.t);
         twfRequire(ts->no_auth && ts->users == NULL && ts->auth_client_node == NULL &&
-                       ts->user_controller_tunnel == NULL,
+                       ts->user_controller.instance == NULL,
                    "no-auth initialized account state");
         uint8_t  wire[320];
         uint32_t n = request(wire, 0, udp != 0);

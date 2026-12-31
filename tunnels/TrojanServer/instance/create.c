@@ -82,32 +82,6 @@ static usercontroller_payload_mode_t trojanserverResolvePayloadMode(tunnel_t *ow
                                                            : kUserControllerPayloadStream;
 }
 
-static bool trojanserverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
-{
-    trojanserver_tstate_t *ts = tunnelGetState(t);
-
-    if (! nodeConfigureChild(&ts->user_controller_node,
-                             nodeUserControllerGet(),
-                             node,
-                             ".user-controller",
-                             node->node_settings_json))
-    {
-        LOGF("TrojanServer: failed to configure internal UserController node");
-        return false;
-    }
-
-    ts->user_controller_tunnel = nodemanagerCreateTunnelInstance(&ts->user_controller_node);
-    if (ts->user_controller_tunnel == NULL)
-    {
-        LOGF("TrojanServer: failed to create internal UserController");
-        return false;
-    }
-
-    usercontrollerSetPayloadModeResolver(ts->user_controller_tunnel, t, trojanserverResolvePayloadMode);
-    ts->user_controller_node.instance = ts->user_controller_tunnel;
-    return true;
-}
-
 static bool trojanserverParsePasswordValue(trojanserver_tstate_t *ts, const cJSON *item, const char *path,
                                            const char *username)
 {
@@ -266,7 +240,7 @@ static bool trojanserverHasLocalUserSettings(const cJSON *settings)
            cJSON_GetObjectItemCaseSensitive(settings, "clients") != NULL;
 }
 
-static bool trojanserverParseAuthMode(trojanserver_tstate_t *ts, tunnel_t *t, node_t *node, const cJSON *settings)
+static bool trojanserverParseAuthMode(trojanserver_tstate_t *ts, node_t *node, const cJSON *settings)
 {
     const char *no_auth_key = "no-auth";
     if (! jsonObjectFieldStringsAreExact(settings, no_auth_key))
@@ -320,8 +294,7 @@ static bool trojanserverParseAuthMode(trojanserver_tstate_t *ts, tunnel_t *t, no
         return false;
     }
 
-    return parseAuthClientNode(ts, node, auth_node_json->valuestring) &&
-           trojanserverCreateUserControllerTunnel(t, node);
+    return parseAuthClientNode(ts, node, auth_node_json->valuestring);
 }
 
 static bool readBoolean(const cJSON *settings, const char *key, bool default_value, bool *out)
@@ -413,29 +386,29 @@ tunnel_t *trojanserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (! trojanserverParseOptions(ts, settings) || ! trojanserverParseAuthMode(ts, t, node, settings) ||
+    if (! trojanserverParseOptions(ts, settings) || ! trojanserverParseAuthMode(ts, node, settings) ||
         ! parseFallbackNode(ts, node, settings))
     {
         trojanserverTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }
 
-    if (ts->user_controller_tunnel != NULL || ts->fallback_node != NULL)
+    const bool stream           = ts->allow_connect;
+    const bool datagram         = ts->allow_udp;
+    node->layer_group_next_node = stream ? (datagram ? kNodeLayer4 : kNodeLayer4Stream) : kNodeLayer4Datagram;
+    if (ts->auth_client_node != NULL &&
+        ! usercontrollerCreateChild(&ts->user_controller, t, trojanserverResolvePayloadMode))
+    {
+        trojanserverTunnelDestroy(t, wwLifecycleStartupRollback());
+        return NULL;
+    }
+
+    if (ts->user_controller.instance != NULL || ts->fallback_node != NULL)
     {
         t->onDescribe = &trojanserverTunnelDescribe;
     }
 
-    t->required_input_upstream           = ts->allow_udp ? kTrojanMaxUdpFrame : kTrojanMaxRequestLen;
-    const bool                  stream   = ts->allow_connect;
-    const bool                  datagram = ts->allow_udp;
-    const enum node_layer_group logical_side =
-        stream ? (datagram ? kNodeLayer4 : kNodeLayer4Stream) : kNodeLayer4Datagram;
-    node->layer_group_next_node = logical_side;
-    if (ts->user_controller_tunnel != NULL)
-    {
-        ts->user_controller_node.layer_group_prev_node = logical_side;
-        ts->user_controller_node.layer_group_next_node = logical_side;
-    }
+    t->required_input_upstream = ts->allow_udp ? kTrojanMaxUdpFrame : kTrojanMaxRequestLen;
     t->separate_input_lines = ! ts->allow_connect;
     return t;
 }

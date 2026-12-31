@@ -82,32 +82,6 @@ static usercontroller_payload_mode_t vlessserverResolvePayloadMode(tunnel_t *own
                                                           : kUserControllerPayloadStream;
 }
 
-static bool vlessserverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
-{
-    vlessserver_tstate_t *ts = tunnelGetState(t);
-
-    if (! nodeConfigureChild(&ts->user_controller_node,
-                             nodeUserControllerGet(),
-                             node,
-                             ".user-controller",
-                             node->node_settings_json))
-    {
-        LOGF("VlessServer: failed to configure internal UserController node");
-        return false;
-    }
-
-    ts->user_controller_tunnel = nodemanagerCreateTunnelInstance(&ts->user_controller_node);
-    if (ts->user_controller_tunnel == NULL)
-    {
-        LOGF("VlessServer: failed to create internal UserController");
-        return false;
-    }
-
-    usercontrollerSetPayloadModeResolver(ts->user_controller_tunnel, t, vlessserverResolvePayloadMode);
-    ts->user_controller_node.instance = ts->user_controller_tunnel;
-    return true;
-}
-
 static bool vlessserverParseUuidValue(vlessserver_tstate_t *ts, const cJSON *item, const char *path,
                                       const char *username)
 {
@@ -282,7 +256,7 @@ static bool vlessserverParseNoAuth(const cJSON *settings, bool *no_auth)
     return true;
 }
 
-static bool vlessserverParseAuthMode(vlessserver_tstate_t *ts, tunnel_t *t, node_t *node, const cJSON *settings)
+static bool vlessserverParseAuthMode(vlessserver_tstate_t *ts, node_t *node, const cJSON *settings)
 {
     if (! vlessserverParseNoAuth(settings, &ts->no_auth))
         return false;
@@ -318,12 +292,7 @@ static bool vlessserverParseAuthMode(vlessserver_tstate_t *ts, tunnel_t *t, node
         return false;
     }
 
-    if (! vlessserverParseAuthClientNode(ts, node, auth_node_json->valuestring))
-    {
-        return false;
-    }
-
-    return vlessserverCreateUserControllerTunnel(t, node);
+    return vlessserverParseAuthClientNode(ts, node, auth_node_json->valuestring);
 }
 
 static bool readBoolean(const cJSON *settings, const char *key, bool default_value, bool *out)
@@ -416,29 +385,29 @@ tunnel_t *vlessserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    if (! vlessserverParseOptions(ts, settings) || ! vlessserverParseAuthMode(ts, t, node, settings) ||
+    if (! vlessserverParseOptions(ts, settings) || ! vlessserverParseAuthMode(ts, node, settings) ||
         ! vlessserverParseFallbackNode(ts, node, settings))
     {
         vlessserverTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }
 
-    if (ts->user_controller_tunnel != NULL || ts->fallback_node != NULL)
+    const bool stream           = ts->allow_connect;
+    const bool datagram         = ts->allow_udp;
+    node->layer_group_next_node = stream ? (datagram ? kNodeLayer4 : kNodeLayer4Stream) : kNodeLayer4Datagram;
+    if (ts->auth_client_node != NULL &&
+        ! usercontrollerCreateChild(&ts->user_controller, t, vlessserverResolvePayloadMode))
+    {
+        vlessserverTunnelDestroy(t, wwLifecycleStartupRollback());
+        return NULL;
+    }
+
+    if (ts->user_controller.instance != NULL || ts->fallback_node != NULL)
     {
         t->onDescribe = &vlessserverTunnelDescribe;
     }
 
-    t->required_input_upstream           = ts->allow_udp ? kVlessMaxUdpFrame : kVlessMaxRequestLen;
-    const bool                  stream   = ts->allow_connect;
-    const bool                  datagram = ts->allow_udp;
-    const enum node_layer_group logical_side =
-        stream ? (datagram ? kNodeLayer4 : kNodeLayer4Stream) : kNodeLayer4Datagram;
-    node->layer_group_next_node = logical_side;
-    if (ts->user_controller_tunnel != NULL)
-    {
-        ts->user_controller_node.layer_group_prev_node = logical_side;
-        ts->user_controller_node.layer_group_next_node = logical_side;
-    }
+    t->required_input_upstream = ts->allow_udp ? kVlessMaxUdpFrame : kVlessMaxRequestLen;
     t->separate_input_lines = ! ts->allow_connect;
     return t;
 }

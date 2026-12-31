@@ -6,7 +6,7 @@
 bool httpproxyserverTunnelDescribe(tunnel_t *t, topology_t *graph)
 {
     hps_tstate_t *ts = tunnelGetState(t);
-    if (ts->controller != NULL && ! usercontrollerDescribeOutput(graph, t, ts->controller))
+    if (ts->user_controller.instance != NULL && ! usercontrollerDescribeOutput(graph, t, ts->user_controller.instance))
         return false;
     if (ts->fallback_node == NULL)
         return true;

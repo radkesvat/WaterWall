@@ -146,32 +146,6 @@ static usercontroller_payload_mode_t socks5serverResolvePayloadMode(tunnel_t *ow
     return ls->kind == kSocks5ServerLineKindUdpRemote ? kUserControllerPayloadDatagram : kUserControllerPayloadStream;
 }
 
-static bool socks5serverCreateUserControllerTunnel(tunnel_t *t, node_t *node)
-{
-    socks5server_tstate_t *ts = tunnelGetState(t);
-
-    if (! nodeConfigureChild(&ts->user_controller_node,
-                             nodeUserControllerGet(),
-                             node,
-                             ".user-controller",
-                             node->node_settings_json))
-    {
-        LOGF("Socks5Server: failed to configure internal UserController node");
-        return false;
-    }
-
-    ts->user_controller_tunnel = nodemanagerCreateTunnelInstance(&ts->user_controller_node);
-    if (ts->user_controller_tunnel == NULL)
-    {
-        LOGF("Socks5Server: failed to create internal UserController");
-        return false;
-    }
-
-    usercontrollerSetPayloadModeResolver(ts->user_controller_tunnel, t, socks5serverResolvePayloadMode);
-    ts->user_controller_node.instance = ts->user_controller_tunnel;
-    return true;
-}
-
 tunnel_t *socks5serverTunnelCreate(node_t *node)
 {
     tunnel_t *t = tunnelCreate(node, sizeof(socks5server_tstate_t), sizeof(socks5server_lstate_t));
@@ -214,11 +188,23 @@ tunnel_t *socks5serverTunnelCreate(node_t *node)
     }
 
     if (! parseOptions(ts, settings) || ! rejectLegacyAuthSettings(settings) ||
-        ! parseAuthenticationMode(ts, node, settings) || ! parseUdpReplyAddress(ts, settings) ||
-        (! ts->no_auth && ! socks5serverCreateUserControllerTunnel(t, node)))
+        ! parseAuthenticationMode(ts, node, settings) || ! parseUdpReplyAddress(ts, settings))
     {
         socks5serverTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
+    }
+
+    const bool stream           = ts->allow_connect;
+    const bool datagram         = ts->allow_udp;
+    node->layer_group_next_node = stream ? (datagram ? kNodeLayer4 : kNodeLayer4Stream) : kNodeLayer4Datagram;
+    if (ts->auth_client_node != NULL)
+    {
+        if (! usercontrollerCreateChild(&ts->user_controller, t, socks5serverResolvePayloadMode))
+        {
+            socks5serverTunnelDestroy(t, wwLifecycleStartupRollback());
+            return NULL;
+        }
+        t->onDescribe = socks5serverTunnelDescribe;
     }
 
     t->required_input_upstream = ts->no_auth ? 3 + kSocksAddressMaxEncoded : kSocks5MaxControlPrefix;
@@ -235,16 +221,5 @@ tunnel_t *socks5serverTunnelCreate(node_t *node)
         node->layer_group_prev_node = kNodeLayer4Stream;
     }
 
-    const bool                  stream   = ts->allow_connect;
-    const bool                  datagram = ts->allow_udp;
-    const enum node_layer_group logical_side =
-        stream ? (datagram ? kNodeLayer4 : kNodeLayer4Stream) : kNodeLayer4Datagram;
-    node->layer_group_next_node = logical_side;
-    if (ts->user_controller_tunnel != NULL)
-    {
-        t->onDescribe                                  = socks5serverTunnelDescribe;
-        ts->user_controller_node.layer_group_prev_node = logical_side;
-        ts->user_controller_node.layer_group_next_node = logical_side;
-    }
     return t;
 }

@@ -24,8 +24,7 @@ typedef struct hps_tstate_s
     tunnel_t         *fallback;
     node_t           *auth_node;
     tunnel_t         *auth;
-    node_t            controller_node;
-    tunnel_t         *controller;
+    node_t            user_controller;
     uint32_t          max_header;
     uint32_t          max_pending;
     uint32_t          header_timeout;
