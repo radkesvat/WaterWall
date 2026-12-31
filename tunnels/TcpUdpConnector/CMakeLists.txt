@@ -3,7 +3,6 @@ add_library(TcpUdpConnector STATIC
     instance/destroy.c
     instance/node.c
     instance/chain.c
-    common/helpers.c
     upstream/init.c
 )
 

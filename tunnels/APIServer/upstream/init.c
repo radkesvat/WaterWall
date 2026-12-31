@@ -1,15 +1,13 @@
 #include "APIServer/structure.h"
+#include "tunnel_startup.h"
 
 void apiserverUpstreamInit(tunnel_t *t, line_t *line)
 {
-    address_context_t *destination = lineGetDestinationAddressContext(line);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, line, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, line);
         return;
     }
-    addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     if (! apiserverLinestateInitialize(t, line))
     {

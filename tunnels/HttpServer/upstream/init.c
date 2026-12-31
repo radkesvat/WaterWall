@@ -1,17 +1,15 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
+#include "tunnel_startup.h"
 
 void httpserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
-    address_context_t *destination = lineGetDestinationAddressContext(l);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, l, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, l);
         return;
     }
-    addresscontextSetOnlyProtocol(destination, IP_PROTO_TCP);
 
     if (httpserverSplitIsEnabled(t))
     {

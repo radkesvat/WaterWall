@@ -6,6 +6,7 @@
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
 #include "tunnel_progress.h"
+#include "tunnel_startup.h"
 
 typedef struct fec_worker_s
 {
@@ -334,13 +335,8 @@ static bool openLine(tunnel_t *t, line_t *line)
     lineZeroState(ls, sizeof(*ls));
     if (atomicLoadRelaxed(&ts->stopping))
         return false;
-    address_context_t *destination = lineGetDestinationAddressContext(line);
-    if (! addresscontextSelectTransport(destination, kAddressContextTransportUdp))
-    {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportUdp);
+    if (tunnelSelectAndPublishTransport(t, line, kAddressContextTransportUdp) == 0)
         return false;
-    }
-    addresscontextSetTransportOffer(destination, kAddressContextTransportUdp);
 
     if (! worker->codec)
         worker->codec = fecCodecCreate(&ts->options);

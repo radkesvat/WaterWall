@@ -1,12 +1,7 @@
 /*
- * Covers: transport classifier matrix; the explicit inputs, callbacks and expected results below define
- * this suite.
- * Setup: The included implementation/API and the deterministic inputs shown below; no integration
- * topology is implied.
- * Cases: fail
- * Checks: Exact return/byte/order and resource-count oracles in the explicit case bodies.
- * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
- * or application-throughput behavior.
+ * Compare ConnectionToPackets selection and TcpUdpConnector Init for every
+ * source and destination flag combination. Mock entries record the branch
+ * chosen on a normal line without opening sockets.
  * CTest: waterwall.transport_classifier_matrix_unit
  */
 #define kTunnelStateSize kCtpTunnelStateSize
@@ -21,6 +16,8 @@
 #undef kLineStateSize
 #undef kTunnelStateSize
 
+#include "fixtures/callback_trace.h"
+#include "fixtures/single_worker.h"
 #include "lwip/prot/ip4.h"
 
 typedef struct classifier_case_s
@@ -67,18 +64,23 @@ static void fail(const classifier_case_t *dest, const classifier_case_t *source,
 
 int main(void)
 {
-    tunnel_t *selector = memoryAllocateZero(sizeof(tunnel_t) + sizeof(tcpudpconnector_tstate_t));
-    tunnel_t *tcp      = memoryAllocateZero(sizeof(tunnel_t) + 4096);
-    tunnel_t *udp      = memoryAllocateZero(sizeof(tunnel_t) + 4096);
-    if (selector == NULL || tcp == NULL || udp == NULL)
-    {
-        fprintf(stderr, "transport classifier fixture allocation failed\n");
-        return 1;
-    }
-
+    twfSetCase("transport classifier matrix");
+    twfRuntimeSetup();
+    twf_trace_t prev_trace, tcp_trace, udp_trace;
+    tunnel_t   *prev     = twfCreatePrevTunnel(&prev_trace);
+    tunnel_t   *selector = tunnelCreate(NULL, sizeof(tcpudpconnector_tstate_t), 0);
+    tunnel_t   *tcp      = twfCreateNextTunnel(&tcp_trace);
+    tunnel_t   *udp      = twfCreateNextTunnel(&udp_trace);
+    twfRequire(selector != NULL, "failed to create selector");
+    selector->fnInitU = tcpudpconnectorTunnelUpstreamInit;
+    tunnelBind(prev, selector);
+    tunnelBindDown(selector, tcp);
+    tunnelBindDown(selector, udp);
     tcpudpconnector_tstate_t *state = tunnelGetState(selector);
     state->tcp_entry                = tcp;
     state->udp_entry                = udp;
+    tunnel_t       *path[]          = {prev, selector, tcp, udp};
+    tunnel_chain_t *chain           = twfChainCreate(path, ARRAY_SIZE(path), false);
 
     for (size_t dest_index = 0; dest_index < ARRAY_SIZE(kCases); ++dest_index)
     {
@@ -86,14 +88,14 @@ int main(void)
         {
             const classifier_case_t *dest   = &kCases[dest_index];
             const classifier_case_t *source = &kCases[source_index];
-            line_t                   line   = {0};
-            line.routing_context.dest_ctx   = dest->context;
-            line.routing_context.src_ctx    = source->context;
+            line_t                  *line   = twfObservedLine(prev);
+            line->routing_context.dest_ctx  = dest->context;
+            line->routing_context.src_ctx   = source->context;
 
             const uint8_t expected = dest->expected_protocol;
 
             uint8_t protocol = UINT8_C(0xA5);
-            bool    accepted = ctpSelectProtocol(NULL, &line, &protocol);
+            bool    accepted = ctpSelectProtocol(NULL, line, &protocol);
             if (accepted != (expected != 0))
             {
                 fail(dest, source, "ConnectionToPackets", "accept/reject result differed");
@@ -107,18 +109,25 @@ int main(void)
                 fail(dest, source, "ConnectionToPackets", "rejection modified the output protocol");
             }
 
-            tunnel_t *selected = tcpudpconnectorSelectUpstreamTunnel(selector, &line);
-            tunnel_t *wanted   = expected == IP_PROTO_TCP ? tcp : (expected == IP_PROTO_UDP ? udp : NULL);
-            if (selected != wanted)
+            prev_trace = tcp_trace = udp_trace = (twf_trace_t) {0};
+            tunnelNextUpstreamInit(prev, line);
+            if (tcp_trace.next_init != (expected == IP_PROTO_TCP) ||
+                udp_trace.next_init != (expected == IP_PROTO_UDP) || prev_trace.prev_finish != (expected == 0))
             {
                 fail(dest, source, "TcpUdpConnector", "selected connector differed");
             }
+            if (expected != 0)
+                tunnelCloseFrom(prev, line);
+            twfReleaseObservedLine(line);
         }
     }
 
-    memoryFree(udp);
-    memoryFree(tcp);
-    memoryFree(selector);
+    twfChainDestroy(chain);
+    tunnelDestroy(udp);
+    tunnelDestroy(tcp);
+    tunnelDestroy(selector);
+    tunnelDestroy(prev);
+    twfRuntimeTeardown();
     puts("transport classifier matrix tests passed");
     return 0;
 }

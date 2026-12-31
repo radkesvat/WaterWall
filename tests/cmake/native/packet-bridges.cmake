@@ -10,7 +10,7 @@ if(LINUX AND TARGET ww)
 endif()
 
 if(TARGET ConnectionToPackets AND TARGET TcpUdpConnector)
-  waterwall_add_native_executable(transport_classifier_matrix_test SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/transport_classifier_matrix_test.c)
+  waterwall_add_native_executable(transport_classifier_matrix_test SUPPORT SOURCES ${WATERWALL_UNIT_SOURCE_ROOT}/net/transport_classifier_matrix_test.c)
   target_link_libraries(transport_classifier_matrix_test PRIVATE ConnectionToPackets TcpUdpConnector ww)
   add_waterwall_unit_test(
     waterwall.transport_classifier_matrix_unit

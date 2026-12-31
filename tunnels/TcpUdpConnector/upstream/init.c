@@ -1,15 +1,15 @@
 #include "structure.h"
+#include "tunnel_startup.h"
 
 void tcpudpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
-    tunnel_t *entry = tcpudpconnectorSelectUpstreamTunnel(t, l);
-    if (entry == NULL)
+    const uint8_t transport = tunnelSelectAndPublishTransport(t, l, kAddressContextTransportBoth);
+    if (transport == 0)
     {
-        tunnelLogTransportRefusal(t, lineGetDestinationAddressContext(l), kAddressContextTransportBoth);
         tunnelCloseFrom(t, l);
         return;
     }
 
-    lineResolveInputTransport(t, l, addresscontextGetTransportOffer(lineGetDestinationAddressContext(l)));
-    tunnelSelectUpstreamInit(t, l, entry);
+    const tcpudpconnector_tstate_t *ts = tunnelGetState(t);
+    tunnelSelectUpstreamInit(t, l, transport == kAddressContextTransportTcp ? ts->tcp_entry : ts->udp_entry);
 }

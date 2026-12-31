@@ -1,16 +1,14 @@
 #include "../../Internals/paired_pressure.h"
 #include "structure.h"
+#include "tunnel_startup.h"
 
 void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
-    address_context_t *destination = lineGetDestinationAddressContext(l);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, l, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, l);
         return;
     }
-    addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     realityserver_tstate_t *ts = tunnelGetState(t);
     realityserver_lstate_t *ls = lineGetState(l, t);
@@ -28,7 +26,7 @@ void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
      * on a numeric destination. Only its own creator starts attached. */
     line_t *visitor = lineCreateForTunnel(t, wid);
     lineCopyIngressContext(visitor, l);
-    *lineGetDestinationAddressContext(visitor) = addresscontextSnapshot(destination);
+    *lineGetDestinationAddressContext(visitor) = addresscontextSnapshot(lineGetDestinationAddressContext(l));
     const line_mark_t *mark                    = lineGetMark(l);
     if (mark != NULL)
         lineSetMark(visitor, mark);

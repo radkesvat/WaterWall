@@ -2,18 +2,15 @@
 
 #include "loggers/network_logger.h"
 #include "tunnel_flow_advanced.h"
+#include "tunnel_startup.h"
 
 void tlsclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
-    address_context_t *dest      = lineGetDestinationAddressContext(l);
-    const uint8_t      transport = addresscontextSelectTransport(dest, kAddressContextTransportTcp);
-    if (transport == 0)
+    if (tunnelSelectAndPublishTransport(t, l, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, dest, kAddressContextTransportTcp);
         tunnelCloseFrom(t, l);
         return;
     }
-    addresscontextSetTransportOffer(dest, transport);
 
     tlsclient_tstate_t *ts          = tunnelGetState(t);
     tlsclient_lstate_t *ls          = lineGetState(l, t);

@@ -32,6 +32,4 @@ WW_EXPORT tunnel_t    *tcpudpconnectorTunnelCreate(node_t *node);
 
 bool tcpudpconnectorTunnelDescribe(tunnel_t *t, topology_t *graph);
 void tcpudpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l);
-
-tunnel_t *tcpudpconnectorSelectUpstreamTunnel(tunnel_t *t, line_t *l);
-void      tcpudpconnectorTunnelstateDestroy(tcpudpconnector_tstate_t *ts);
+void tcpudpconnectorTunnelstateDestroy(tcpudpconnector_tstate_t *ts);

@@ -1,5 +1,6 @@
 #include "WireGuardServer/structure.h"
 #include "tunnel_flow_advanced.h"
+#include "tunnel_startup.h"
 
 /* Worker 0 chooses an ingress using the synchronized snapshot. The
  * normal line itself can only be sampled by its ingress worker. */
@@ -32,10 +33,9 @@ void wireguardserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
 {
     server_t *state = tunnelGetState(t);
     assert(! tunnelchainIsWorkerPacketLine(t->chain, line));
-    server_line_t *ls                    = lineGetState(line, t);
-    *ls                                  = (server_line_t) {0};
-    const address_context_t *source      = lineGetSourceAddressContext(line);
-    address_context_t       *destination = lineGetDestinationAddressContext(line);
+    server_line_t *ls               = lineGetState(line, t);
+    *ls                             = (server_line_t) {0};
+    const address_context_t *source = lineGetSourceAddressContext(line);
     /* UDP ingress keeps the remote port separately from its local listener port. */
     const uint16_t peer_port = lineGetRoutingContext(line)->peer_source_port;
     if (UNLIKELY(! atomicLoad(&state->dispatch.open) || ! addresscontextIsIpType(source) || peer_port == 0))
@@ -43,13 +43,11 @@ void wireguardserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
         tunnelCloseFrom(t, line);
         return;
     }
-    if (addresscontextSelectTransport(destination, kAddressContextTransportUdp) == 0)
+    if (tunnelSelectAndPublishTransport(t, line, kAddressContextTransportUdp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportUdp);
         tunnelCloseFrom(t, line);
         return;
     }
-    addresscontextSetOnlyProtocol(destination, IP_PROTO_UDP);
     if (! wireguardserverReserveFreshIngress(state))
     {
         tunnelCloseFrom(t, line);

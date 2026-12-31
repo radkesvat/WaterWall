@@ -4,6 +4,7 @@
 #include "net/tunnel_dispatch.h"
 #include "net/tunnel_flow_advanced.h"
 #include "net/tunnel_progress.h"
+#include "net/tunnel_startup.h"
 
 typedef struct rtmp_tstate_s
 {
@@ -570,14 +571,11 @@ bool rtmpInitLine(tunnel_t *t, line_t *l)
     assert(! tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l));
     assert(lineIsOnCurrentWorker(l));
 
-    address_context_t *destination = lineGetDestinationAddressContext(l);
-    if (addresscontextSelectTransport(destination, kAddressContextTransportTcp) == 0)
+    if (tunnelSelectAndPublishTransport(t, l, kAddressContextTransportTcp) == 0)
     {
-        tunnelLogTransportRefusal(t, destination, kAddressContextTransportTcp);
         tunnelCloseFrom(t, l);
         return false;
     }
-    addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     *ls         = (rtmp_lstate_t) {.line = l, .tunnel = t, .started_us = getHRTimeUs()};
     ls->session = rtmpSessionCreate(ts->upstream == kSessionApplication,
