@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_startup.h"
 
 #include "DomainResolver/interface.h"
 
@@ -383,6 +384,13 @@ static bool parseDestinationArray(tcpconnector_tstate_t *state, const cJSON *set
     return true;
 }
 
+static uint8_t destinationNeeds(dynamic_value_t address, dynamic_value_t port)
+{
+    if (address.status == kDvsFirstOption || port.status == kDvsFirstOption)
+        return kStartupApplication; // Source selectors require an incoming connection.
+    return tunnelStartupDestinationNeeds(address.status == kDvsSecondOption, port.status == kDvsSecondOption);
+}
+
 tunnel_t *tcpconnectorTunnelCreate(node_t *node)
 {
     tunnel_t *t = adapterCreate(node, sizeof(tcpconnector_tstate_t), sizeof(tcpconnector_lstate_t), kAdapterChainEnd);
@@ -434,6 +442,15 @@ tunnel_t *tcpconnectorTunnelCreate(node_t *node)
             tcpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
             return NULL;
         }
+    }
+
+    // A spare must be able to open every possible weighted destination.
+    if (! state->destinations_count)
+        t->startup.needs = destinationNeeds(state->dest_addr_selected, state->dest_port_selected);
+    for (uint32_t i = 0; i < state->destinations_count; ++i)
+    {
+        const tcpconnector_destination_t *dest = &state->destinations[i];
+        t->startup.needs |= destinationNeeds(dest->dest_addr_selected, dest->dest_port_selected);
     }
 
     if (! tcpconnectorCreateInternalDomainResolver(t, node))

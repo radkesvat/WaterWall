@@ -1,6 +1,15 @@
 #pragma once
+#include "ProxyClientCommon/destination.h"
 #include "interface.h"
 #include "structure.h"
+
+static inline proxy_client_protocol_t vmessclientTargetProtocol(vmessclient_protocol_t protocol)
+{
+    return protocol == kVmessClientProtocolDestContext ? kProxyClientProtocolDestContext
+           : protocol == kVmessClientProtocolTcp       ? kProxyClientProtocolTcp
+                                                       : kProxyClientProtocolUdp;
+}
+
 void vmessclientLinestateInitialize(vmessclient_lstate_t *ls, line_t *l);
 void vmessclientLinestateDestroy(vmessclient_lstate_t *ls);
 void vmessclientTunnelstateDestroy(vmessclient_tstate_t *ts);

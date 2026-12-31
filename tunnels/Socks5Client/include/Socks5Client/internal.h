@@ -1,9 +1,17 @@
 #pragma once
 
 /* Implementation-only helpers; node exports remain in interface.h. */
+#include "ProxyClientCommon/destination.h"
 #include "SocksAddress/socks5.h"
 #include "structure.h"
 #include "tunnel_flow_advanced.h"
+
+static inline proxy_client_protocol_t socks5clientTargetProtocol(socks5client_protocol_t protocol)
+{
+    return protocol == kSocks5ClientProtocolDestContext ? kProxyClientProtocolDestContext
+           : protocol == kSocks5ClientProtocolTcp       ? kProxyClientProtocolTcp
+                                                        : kProxyClientProtocolUdp;
+}
 
 void socks5clientLinestateInitialize(socks5client_lstate_t *ls, tunnel_t *t, line_t *l, socks5client_line_kind_t kind);
 void socks5clientLinestateDestroy(socks5client_lstate_t *ls);

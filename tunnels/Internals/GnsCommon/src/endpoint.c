@@ -627,5 +627,6 @@ tunnel_t *gnsEndpointCreate(node_t *node, gns_endpoint_role_t role, const gns_ou
     t->onWorkerStop     = endpointOnWorkerStop;
     t->onDestroy        = endpointOnDestroy;
     t->separate_input_lines = true;
+    t->startup.copies_destination = true;
     return t;
 }

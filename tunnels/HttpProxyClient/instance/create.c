@@ -1,6 +1,7 @@
 #include "DomainResolver/interface.h"
 #include "internal.h"
 #include "loggers/network_logger.h"
+#include "tunnel_startup.h"
 
 tunnel_t *httpproxyclientTunnelCreate(node_t *node)
 {
@@ -34,7 +35,11 @@ tunnel_t *httpproxyclientTunnelCreate(node_t *node)
         }
         domainresolverTunnelUseLineStrategy(ts->domain_resolver.instance, true);
         domainresolverTunnelSetPrepareHook(ts->domain_resolver.instance, t, 0, hpcDomainResolverPrepare, NULL);
+        // Only local DNS writes the selected authority to the line.
+        t->startup.provides = kStartupDestination;
         t->onDescribe = httpproxyclientTunnelDescribe;
     }
+    t->startup.needs = tunnelStartupDestinationNeeds(ts->dynamic_address, ts->dynamic_port);
+    t->startup.provides |= kStartupPayload;
     return t;
 }

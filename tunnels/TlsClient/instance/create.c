@@ -596,6 +596,7 @@ tunnel_t *tlsclientTunnelCreate(node_t *node)
              tlsrecordshapingConfigModeName(&ts->record_shaping));
     }
 
+    t->startup.provides = kStartupPayload; // Initial TLS flight
     return t;
 
 fail:

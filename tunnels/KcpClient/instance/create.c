@@ -36,5 +36,6 @@ tunnel_t *kcpclientTunnelCreate(node_t *node)
     ikcp_allocator(&memoryAllocate, &memoryFree);
 
     t->separate_input_lines = true;
+    t->startup.copies_destination = true;
     return t;
 }

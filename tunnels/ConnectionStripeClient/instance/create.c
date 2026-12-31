@@ -12,5 +12,6 @@ tunnel_t *connectionstripeclientTunnelCreate(node_t *node)
     t->fnFinishU  = connectionstripeclientTunnelUpstreamFinish;
     t->fnFinishD  = connectionstripeclientTunnelDownstreamFinish;
     t->fnEstD     = connectionstripeclientTunnelDownstreamEst;
+    t->startup.provides = kStartupPayload; // Each member sends JOIN without waiting for Est.
     return t;
 }

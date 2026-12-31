@@ -2,6 +2,23 @@
 
 #include "loggers/network_logger.h"
 #include "objects/node.h"
+#include "tunnel_startup.h"
+
+static uint8_t allowedTransports(proxy_client_protocol_t protocol)
+{
+    return protocol == kProxyClientProtocolDestContext ? kAddressContextTransportBoth
+           : protocol == kProxyClientProtocolTcp       ? kAddressContextTransportTcp
+                                                       : kAddressContextTransportUdp;
+}
+
+tunnel_startup_context_t proxyClientStartup(proxy_client_protocol_t protocol, bool inherit_address, bool inherit_port)
+{
+    return (tunnel_startup_context_t) {
+        .needs              = tunnelStartupDestinationNeeds(inherit_address, inherit_port),
+        .provides           = kStartupPayload,
+        .tcp_carrier_inputs = allowedTransports(protocol),
+    };
+}
 
 void proxyClientCopyTarget(address_context_t *out, const address_context_t *target, bool resolve_domains)
 {
@@ -33,10 +50,7 @@ bool proxyClientApplyDestination(tunnel_t *client, address_context_t *destinatio
         LOGE("%s: pinned destination requires a valid address and port", client_name);
         return false;
     }
-    const uint8_t allowed   = pinned || selection->protocol == kProxyClientProtocolDestContext
-                                  ? kAddressContextTransportBoth
-                              : selection->protocol == kProxyClientProtocolTcp ? kAddressContextTransportTcp
-                                                                               : kAddressContextTransportUdp;
+    const uint8_t allowed   = pinned ? kAddressContextTransportBoth : allowedTransports(selection->protocol);
     const uint8_t transport = addresscontextSelectTransport(destination, allowed);
     if (transport == 0)
     {

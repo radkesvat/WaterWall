@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_startup.h"
 
 #include "DomainResolver/interface.h"
 
@@ -282,5 +283,8 @@ tunnel_t *ctpTunnelCreate(node_t *node)
     }
 
     t->separate_input_lines = true;
+    t->startup.needs        = tunnelStartupDestinationNeeds(! addresscontextIsIpType(&ts->target_addr) &&
+                                                         ! addresscontextIsDomain(&ts->target_addr),
+                                                     ! addresscontextHasPort(&ts->target_addr));
     return t;
 }

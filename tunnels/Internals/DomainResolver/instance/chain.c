@@ -157,6 +157,8 @@ static bool describeDnsEgress(tunnel_t *t, topology_t *graph, domainresolver_tst
 bool domainresolverTunnelDescribe(tunnel_t *t, topology_t *graph)
 {
     domainresolver_tstate_t *ts = tunnelGetState(t);
+    // An embedded prepare hook declares its own inputs on the owner.
+    t->startup.needs = ts->resolve && ! ts->prepare && ! ts->allow_missing_destination ? kStartupDestinationAddress : 0;
     if (! ts->resolve || ts->provider != NULL || ts->mode == kDomainResolverModeNative)
         return true;
     if (describeDnsEgress(t, graph, ts))

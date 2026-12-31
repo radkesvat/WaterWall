@@ -374,5 +374,8 @@ tunnel_t *vmessclientTunnelCreate(node_t *node)
     else if (ts->framing_transports == kAddressContextTransportTcp)
         node->layer_group_prev_node = kNodeLayer4Stream;
     t->separate_input_lines = ts->framing_transports == kAddressContextTransportUdp;
+    t->startup              = proxyClientStartup(vmessclientTargetProtocol(ts->protocol),
+                                    ts->target_addr_source != kDvsConstant,
+                                    ts->target_port_source != kDvsConstant);
     return t;
 }

@@ -1,4 +1,5 @@
 #include "structure.h"
+#include "tunnel_startup.h"
 
 #include "DomainResolver/interface.h"
 
@@ -427,6 +428,17 @@ tunnel_t *udpconnectorTunnelCreate(node_t *node)
     {
         udpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
+    }
+
+    // A reliable stream can pre-open a UDP carrier. A random port is local to this connector.
+    for (uint32_t i = 0; i < state->destinations_count; ++i)
+    {
+        const udpconnector_destination_t *dest    = &state->destinations[i];
+        const uint32_t                    address = dest->dest_addr_selected.status;
+        const uint32_t                    port    = dest->dest_port_selected.status;
+        if (address == kDvsFromSource || port == kDvsFromSource)
+            t->startup.needs |= kStartupApplication;
+        t->startup.needs |= tunnelStartupDestinationNeeds(address == kDvsFromDest, port == kDvsFromDest);
     }
 
     state->workers = memoryAllocateZero(sizeof(*state->workers) * getWorkersCount());

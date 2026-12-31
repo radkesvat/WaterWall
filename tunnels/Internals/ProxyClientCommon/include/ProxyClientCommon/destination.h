@@ -17,6 +17,10 @@ typedef struct proxy_client_destination_s
     bool                     port_from_context;
 } proxy_client_destination_t;
 
+/* Direct TCP keeps the selected destination. A UDP association opens
+ * a fresh TCP carrier or control line before it can send datagrams. */
+tunnel_startup_context_t proxyClientStartup(proxy_client_protocol_t protocol, bool inherit_address, bool inherit_port);
+
 /* Select address, port and transport before local DNS or direct client Init.
  * target is immutable, distinct from destination and valid for constant fields.
  * Inherited fields come from a snapshot taken before replacing destination.

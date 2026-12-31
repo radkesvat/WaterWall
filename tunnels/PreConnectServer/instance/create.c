@@ -40,6 +40,7 @@ tunnel_t *preconnectserverTunnelCreate(node_t *node)
         return NULL;
     }
     ts->initial_idle_timeout_ms = (uint32_t) timeout_ms;
+    t->startup.needs            = kStartupPayload;
 
     /* A worker-local expiry table is created on first waiting line. */
     return t;

@@ -1,3 +1,4 @@
+#include "node_layer_solver.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"
@@ -30,103 +31,77 @@ static bool preconnectclientLoadSettings(preconnectclient_tstate_t *ts, const cJ
     return true;
 }
 
-static bool preconnectclientContextSelector(const cJSON *item)
+static bool rejectHop(const tunnel_t *hop, const char *reason)
 {
-    if (! cJSON_IsString(item) || item->valuestring == NULL)
-        return false;
-    const char *value = item->valuestring;
-    return stringCompare(value, "src_context->address") == 0 || stringCompare(value, "src_context->port") == 0 ||
-           stringCompare(value, "dest_context->address") == 0 || stringCompare(value, "dest_context->port") == 0 ||
-           stringCompare(value, "line->dest_ctx->address") == 0 || stringCompare(value, "line->dest_ctx->port") == 0;
-}
-
-static bool preconnectclientDynamicEndpoint(const cJSON *settings, const cJSON *address)
-{
-    return preconnectclientContextSelector(address) ||
-           preconnectclientContextSelector(cJSON_GetObjectItemCaseSensitive(settings, "port"));
-}
-
-static bool preconnectclientConnectorNeedsContext(const cJSON *settings)
-{
-    const cJSON *destinations = getJsonObjectItemByKeys(settings, "addresses", "adresses", "destinations");
-    if (destinations == NULL)
-        return preconnectclientDynamicEndpoint(settings, cJSON_GetObjectItemCaseSensitive(settings, "address"));
-
-    const cJSON *entry;
-    cJSON_ArrayForEach(entry, destinations)
-    {
-        if (preconnectclientDynamicEndpoint(entry, cJSON_GetObjectItemCaseSensitive(entry, "address")))
-            return true;
-    }
+    LOGF("PreConnectClient: incompatible upstream node %s (%s): %s",
+         configPolicyDiagnostic(hop->node->name ? hop->node->name : "<unnamed>"),
+         configPolicyDiagnostic(hop->node->type ? hop->node->type : "<unnamed>"),
+         reason);
     return false;
 }
 
-static bool preconnectclientHeaderNeedsContext(const cJSON *settings)
+/* Follow the solved Init path. Alternate branches have a unique predecessor
+ * and the builder has already rejected cycles. */
+static bool validateSparePath(const tunnel_t *hop, uint8_t transport, uint8_t available)
 {
-    /* HeaderClient has already validated data. A spare has a TCP destination
-     * but no ingress identity or inherited line mark. */
-    const char *mode = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(settings, "data"));
-    if (mode == NULL) // Constant port
-        return false;
-    if (stringCompare(mode, "line-mark") == 0)
-        return cJSON_GetObjectItemCaseSensitive(settings, "mark") == NULL;
-    return stringCompare(mode, "dest_context->protocol") != 0 && stringCompare(mode, "line->dest_ctx->protocol") != 0;
-}
-
-static void preconnectclientTunnelOnPrepare(tunnel_t *t)
-{
-    /* Walk the finalized stream path through inserted resolvers. Stop at the
-     * carrier endpoint because packet routing beyond CTP uses a separate line. */
-    for (tunnel_t *next = t->next; next != NULL; next = next->next)
+    for (; hop != NULL; hop = hop->next)
     {
-        node_t *node = tunnelGetNode(next);
-        if (node == NULL || node->type == NULL)
-            continue;
+        const tunnel_startup_context_t startup = hop->startup;
+        const uint8_t                  missing = startup.needs & ~available;
+        if (missing & kStartupApplication)
+            return rejectHop(hop, "spare lacks application context or payload");
+        if (missing & kStartupPayload)
+            return rejectHop(hop, "spare waits for establishment before sending application bytes");
+        if (missing & kStartupDestinationAddress)
+            return rejectHop(hop, "spare lacks destination address");
+        if (missing & kStartupDestinationPort)
+            return rejectHop(hop, "spare lacks destination port");
 
-        const char  *type     = node->type;
-        const cJSON *settings = node->node_settings_json;
-        const bool   ctp      = stringCompare(type, "ConnectionToPackets") == 0;
-        const bool   tcp      = stringCompare(type, "TcpConnector") == 0 || stringCompare(type, "TcpUdpConnector") == 0;
-        bool         incompatible;
-        if (ctp)
+        const unsigned input = nodeLayerDeclaredL4Kinds(hop->node, kTunnelLayerSidePrev);
+        const unsigned kind  = transport == kAddressContextTransportTcp ? kNodeLayer4Stream : kNodeLayer4Datagram;
+        if (! (input & kind) || (startup.tcp_carrier_inputs && ! (startup.tcp_carrier_inputs & transport)))
+            return rejectHop(hop, "incompatible spare transport");
+
+        // Packet routing after the stream endpoint belongs to another path.
+        if (tunnelchainGetResolvedNextLayer(hop->chain, hop->chain_index) == kLayerDomainL3)
+            break;
+
+        if (startup.tcp_carrier_inputs)
         {
-            const cJSON *address = cJSON_GetObjectItemCaseSensitive(settings, "target-address");
-            const cJSON *port    = cJSON_GetObjectItemCaseSensitive(settings, "port");
-            incompatible =
-                ! cJSON_IsString(address) || ! cJSON_IsNumber(port) || preconnectclientContextSelector(address);
-        }
-        else if (tcp)
-        {
-            /* TcpUdpConnector passes these settings to its private TCP child. */
-            incompatible = preconnectclientConnectorNeedsContext(settings);
-        }
-        else if (stringCompare(type, "HeaderClient") == 0)
-        {
-            incompatible = preconnectclientHeaderNeedsContext(settings);
-        }
-        else if (stringCompare(type, "Socks5Client") == 0 || stringCompare(type, "TrojanClient") == 0 ||
-                 stringCompare(type, "VlessClient") == 0 || stringCompare(type, "VmessClient") == 0)
-        {
-            incompatible = preconnectclientDynamicEndpoint(
-                settings, getJsonObjectItemByKeys(settings, "target-address", "address", "target"));
+            // Direct TCP publishes its selected target. A UDP association
+            // opens an independent TCP carrier or control connection.
+            available = transport == kAddressContextTransportTcp ? kStartupDestination : 0;
+            transport = kAddressContextTransportTcp;
         }
         else
         {
-            incompatible = stringCompare(type, "Router") == 0 || stringCompare(type, "SniffRouter") == 0 ||
-                           stringCompare(type, "SoftIpLimiter") == 0 || stringCompare(type, "UserController") == 0;
+            if (hop->separate_input_lines)
+                available &= startup.copies_destination ? kStartupDestination : 0;
+            const unsigned output = nodeLayerDeclaredL4Kinds(hop->node, kTunnelLayerSideNext);
+            if (output == (kNodeLayer4Stream & kNodeLayer4QualifierMask))
+                transport = kAddressContextTransportTcp;
+            else if (output == (kNodeLayer4Datagram & kNodeLayer4QualifierMask))
+                transport = kAddressContextTransportUdp;
         }
+        available |= startup.provides;
 
-        if (incompatible)
+        if (startup.opens_all_branches)
         {
-            LOGF("PreConnectClient: incompatible upstream node %s (%s): spares require a context-independent path",
-                 node->name,
-                 type);
-            startupFailureRecord(1);
-            return;
+            const tunnel_array_t *group = &hop->chain->tunnels;
+            for (uint16_t i = 0; i < group->len; ++i)
+            {
+                const tunnel_t *entry = group->tuns[i];
+                if (entry->prev == hop && entry != hop->next && ! validateSparePath(entry, transport, available))
+                    return false;
+            }
         }
-        if (ctp || tcp)
-            return;
     }
+    return true;
+}
+
+static bool preconnectclientValidateTopology(const tunnel_t *t)
+{
+    return validateSparePath(t->next, kAddressContextTransportTcp, 0);
 }
 
 tunnel_t *preconnectclientTunnelCreate(node_t *node)
@@ -149,7 +124,7 @@ tunnel_t *preconnectclientTunnelCreate(node_t *node)
     t->fnFinishD  = &preconnectclientTunnelDownstreamFinish;
     t->fnPayloadD = &preconnectclientTunnelDownstreamPayload;
 
-    t->onPrepare       = &preconnectclientTunnelOnPrepare;
+    t->onValidateTopology = preconnectclientValidateTopology;
     t->onStart         = &preconnectclientTunnelOnStart;
     t->onWorkerQuiesce = &preconnectclientTunnelOnWorkerQuiesce;
     t->onWorkerStop    = &preconnectclientTunnelOnWorkerStop;

@@ -35,20 +35,50 @@ when the application takes it. **Choose a destination independent of the
 application.** Place routing, authentication, limits and headers that need the
 application's source, destination, user or line mark before the pool.
 
+Startup checks the spare's own path in order. A destination address and a
+destination port are separate requirements. All weighted destinations must
+work, regardless of which one is selected.
+
+For example, consider an `HttpProxyClient` with a fixed `target-address`
+and `"port": "dest_context->port"`. The position of a `HeaderServer` with
+`"override": 443` determines whether the pool can open.
+
+| Order toward the connector | Result |
+| --- | --- |
+| `HeaderServer → PreConnectClient → HttpProxyClient` | Rejected. Only the application line has the port. |
+| `PreConnectClient → HeaderServer → HttpProxyClient` | Accepted. The spare gets the port during Init. |
+
+A `SpeedLimit` between the header and the proxy preserves the port. The
+header supplies no address. These checks also apply when the proxy resolves
+the origin locally. A stay-alive HTTP/2 carrier inherits the destination.
+Split HTTP/1 transports open with independent destinations.
+
 Startup rejects the following placements after the pool.
 
 - `Router`, `SniffRouter`, `SoftIpLimiter` and `UserController`.
-- Address or port selectors that depend on the application in `TcpConnector`
-  or `TcpUdpConnector` (including weighted destinations), `Socks5Client`,
-  `TrojanClient`, `VlessClient` and `VmessClient`.
-- Missing or context-dependent targets in `ConnectionToPackets`.
+- Missing address or port inputs in `TcpConnector`, `TcpUdpConnector`,
+  `UdpConnector`, `ConnectionToPackets`, `HttpProxyClient`, `Socks5Client`, `TrojanClient`,
+  `VlessClient` and `VmessClient`. A spare has no application source fields.
+- `HeaderServer` modes that wait for an incoming header before opening the next hop.
 - `HeaderClient` using the source port, source protocol, PROXY protocol, or
   `line-mark` without a configured `mark`. You can still send a constant port,
   a configured mark or the destination protocol. Each spare already uses TCP.
+- An enabled `DomainResolver` before any hop has supplied a destination
+  address. A proxy or connector's private resolver uses its owner's settings.
+- A local `PreConnectServer` waiting for bytes with no earlier producer.
+  A `TlsClient` handshake or an `HttpProxyClient` request can supply the
+  first bytes. The paired server on the far side is on a different chain.
 
-The check stops at `TcpConnector`, `TcpUdpConnector` or `ConnectionToPackets`.
-Packet routing beyond that bridge is independent. Other nodes and branches
-must also work without application context.
+The check follows the carrier's transport, including a change from TCP
+to UDP at `KcpClient`. A UDP-only proxy cannot accept the initial TCP spare.
+On TCP, SOCKS5, Trojan, VLESS and VMess clients publish their selected
+address and port on the same line. On UDP they open a new TCP carrier
+or control line without either field. `HttpProxyClient` writes its origin
+to the line only when local DNS is enabled.
+
+Both paths of `HalfDuplexClient` start with independent TCP destinations.
+The check stops at the packet path beyond `ConnectionToPackets`. Other
+nodes and optional branches must also work without application context.
 
 Lines marked for fallback, lines with a pinned destination and lines that
 do not offer TCP bypass the pool and open normally with their own context.

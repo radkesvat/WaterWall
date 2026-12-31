@@ -15,11 +15,13 @@ tunnel_t *headerserverTunnelCreate(node_t *node)
     t->fnInitU                                   = headerserverTunnelUpstreamInit;
     if (settings.override_mode == kHeaderServerOverrideModeConstant)
     {
+        t->startup.provides         = kStartupDestinationPort;
         node->layer_group_prev_node = kNodeLayer4;
         node->layer_group_next_node = kNodeLayer4;
         return t;
     }
 
+    t->startup.needs = kStartupApplication; // Next Init waits for the first header.
     t->fnPayloadU = headerserverTunnelUpstreamPayload;
     t->fnFinishU  = headerserverTunnelUpstreamFinish;
     switch (settings.override_mode)

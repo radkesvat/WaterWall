@@ -24,6 +24,8 @@ static bool tcpudpconnectorCreateChildTunnels(tunnel_t *t, node_t *node)
         return false;
     }
     ts->tcp_node.instance = ts->tcp_connector;
+    // A pre-opened TCP stream selects this branch, including its private resolver.
+    t->startup = ts->tcp_connector->startup;
 
     ts->udp_connector = nodemanagerCreateTunnelInstance(&ts->udp_node);
     if (ts->udp_connector == NULL)

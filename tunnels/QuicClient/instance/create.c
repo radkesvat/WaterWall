@@ -41,5 +41,6 @@ tunnel_t *quicclientTunnelCreate(node_t *node)
     t->onWorkerStop     = quicclientTunnelOnWorkerStop;
     t->onDestroy        = quicclientTunnelDestroy;
     t->separate_input_lines = true;
+    t->startup.copies_destination = true;
     return t;
 }

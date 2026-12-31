@@ -146,5 +146,6 @@ tunnel_t *softiplimiterTunnelCreate(node_t *node)
     }
 
     t->required_input_upstream = softiplimiterPrefixLimit(ts->identifier_mode);
+    t->startup.needs           = kStartupApplication;
     return t;
 }

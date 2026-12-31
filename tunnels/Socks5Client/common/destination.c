@@ -1,16 +1,12 @@
 #include "internal.h"
 
-#include "ProxyClientCommon/destination.h"
-
 bool socks5clientApplyTargetContext(tunnel_t *t, line_t *l)
 {
     socks5client_tstate_t           *ts        = tunnelGetState(t);
     address_context_t               *dest_ctx  = lineGetDestinationAddressContext(l);
     const proxy_client_destination_t selection = {
         .target               = &ts->target_addr,
-        .protocol             = ts->protocol == kSocks5ClientProtocolDestContext ? kProxyClientProtocolDestContext
-                                : ts->protocol == kSocks5ClientProtocolTcp       ? kProxyClientProtocolTcp
-                                                                                 : kProxyClientProtocolUdp,
+        .protocol             = socks5clientTargetProtocol(ts->protocol),
         .address_from_context = ts->target_addr_source != kDvsConstant,
         .port_from_context    = ts->target_port_source != kDvsConstant,
     };

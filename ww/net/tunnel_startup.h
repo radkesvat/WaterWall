@@ -4,6 +4,11 @@
 #include "tunnel.h"
 #include "tunnel_flow_advanced.h"
 
+static inline uint8_t tunnelStartupDestinationNeeds(bool inherit_address, bool inherit_port)
+{
+    return (inherit_address ? kStartupDestinationAddress : 0) | (inherit_port ? kStartupDestinationPort : 0);
+}
+
 /* Normal-line selectors that keep the same transport on this line. A
  * refusal leaves the offer intact. The caller owns rollback and close.
  * Converters select input separately before publishing their output. */

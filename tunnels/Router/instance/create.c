@@ -78,6 +78,7 @@ tunnel_t *routerTunnelCreate(node_t *node)
 
     if (ts->sniffing_modes || ts->needed_protocols || ts->needs_http_upgrade_attribute)
         t->required_input_upstream = kRouterInputMaxPrefix;
+    t->startup.needs = kStartupApplication;
     return t;
 
 fail:

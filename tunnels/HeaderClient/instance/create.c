@@ -30,5 +30,9 @@ tunnel_t *headerclientTunnelCreate(node_t *node)
     }
 
     *(headerclient_tstate_t *) tunnelGetState(t) = settings;
+    if (settings.data_mode != kHeaderClientDataModeConstant &&
+        settings.data_mode != kHeaderClientDataModeDestinationProtocol &&
+        ! (settings.data_mode == kHeaderClientDataModeLineMark && settings.has_configured_mark))
+        t->startup.needs = kStartupApplication;
     return t;
 }

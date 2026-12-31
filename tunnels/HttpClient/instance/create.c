@@ -110,6 +110,9 @@ tunnel_t *httpclientTunnelCreate(node_t *node)
 
     t->required_input_downstream =
         ts->start_mode == kHttpClientStartHttp2 ? kHttpReceiveSliceBytes : kHttp1MaxHeaderBytes;
-    t->separate_input_lines = httpclientSplitIsEnabled(t) || httpclientUsesOwnedCarrier(ts);
+    // The independent HTTP/2 carrier snapshots the destination. Split transports copy only ingress.
+    t->startup.copies_destination = httpclientUsesOwnedCarrier(ts);
+    t->startup.provides           = kStartupPayload;
+    t->separate_input_lines       = httpclientSplitIsEnabled(t) || t->startup.copies_destination;
     return t;
 }

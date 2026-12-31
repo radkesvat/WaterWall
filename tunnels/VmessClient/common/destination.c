@@ -1,6 +1,5 @@
 #include "internal.h"
 
-#include "ProxyClientCommon/destination.h"
 #include "loggers/network_logger.h"
 
 bool vmessclientApplyTargetContext(tunnel_t *t, line_t *l)
@@ -16,9 +15,7 @@ bool vmessclientApplyTargetContext(tunnel_t *t, line_t *l)
     addresscontextSetTransportOffer(dest_ctx, supported);
     const proxy_client_destination_t selection = {
         .target               = &ts->target_addr,
-        .protocol             = ts->protocol == kVmessClientProtocolDestContext ? kProxyClientProtocolDestContext
-                                : ts->protocol == kVmessClientProtocolTcp       ? kProxyClientProtocolTcp
-                                                                                : kProxyClientProtocolUdp,
+        .protocol             = vmessclientTargetProtocol(ts->protocol),
         .address_from_context = ts->target_addr_source != kDvsConstant,
         .port_from_context    = ts->target_port_source != kDvsConstant,
     };

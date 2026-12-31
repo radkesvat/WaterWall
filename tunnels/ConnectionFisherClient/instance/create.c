@@ -51,5 +51,6 @@ tunnel_t *connectionfisherclientTunnelCreate(node_t *node)
     }
 
     t->separate_input_lines = true;
+    t->startup.provides     = kStartupPayload; // Every candidate sends a probe behind Init.
     return t;
 }

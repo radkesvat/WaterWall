@@ -78,5 +78,6 @@ tunnel_t *halfduplexclientTunnelCreate(node_t *node)
 
     t->separate_input_lines  = true;
     t->separate_branch_lines = true;
+    t->startup.opens_all_branches = true;
     return t;
 }

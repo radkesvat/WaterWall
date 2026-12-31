@@ -223,5 +223,7 @@ tunnel_t *vlessclientTunnelCreate(node_t *node)
         return NULL;
     }
 
+    t->startup = proxyClientStartup(
+        ts->protocol, ts->target_addr_source != kDvsConstant, ts->target_port_source != kDvsConstant);
     return t;
 }

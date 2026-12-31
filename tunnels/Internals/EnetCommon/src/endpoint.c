@@ -515,5 +515,6 @@ tunnel_t *enetEndpointCreate(node_t *node, enet_endpoint_role_t role, const enet
     t->onWorkerStop     = endpointOnWorkerStop;
     t->onDestroy        = endpointOnDestroy;
     t->separate_input_lines = true;
+    t->startup.copies_destination = true;
     return t;
 }

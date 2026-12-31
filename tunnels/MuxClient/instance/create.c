@@ -227,5 +227,7 @@ tunnel_t *muxclientTunnelCreate(node_t *node)
          boolToYesNo(ts->log_main_line_stats),
          (unsigned long long) ts->memory_budget.limit);
     t->separate_input_lines = true;
+    // A child gets Est at attachment, independently of the parent transport.
+    t->startup.provides = kStartupPayload;
     return t;
 }
