@@ -179,8 +179,6 @@ static line_t *quicCreateCompanion(quic_context_t *context, line_t *source)
     return line;
 }
 
-static void checkApplication(quic_context_t *context);
-
 bool quicCarrierPaused(quic_context_t *context)
 {
     const quic_tstate_t *state = tunnelGetState(context->tunnel);
@@ -203,7 +201,6 @@ void quicPromoteService(quic_context_t *context)
     if (quicCarrierPaused(context))
         tunnelHoldPressure(t, context->application_line, state->client);
     tunnelNextUpstreamInit(t, context->application_line);
-    checkApplication(context);
 }
 
 static quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
@@ -269,52 +266,11 @@ void quicStartLine(tunnel_t *t, line_t *line)
     if (state->client)
     {
         tunnelNextUpstreamInit(t, context->carrier_line);
-        checkApplication(context);
         if (quicCarrierPaused(context))
             tunnelHoldPressure(t, context->application_line, state->client);
     }
     quicPump(context);
     quicLeave(context);
-}
-
-static void quicSetCarrierHold(quic_context_t *context, bool paused)
-{
-    line_t *carrier = context->carrier_line;
-    assert(context->attached && carrier != NULL && lineIsAlive(carrier));
-    tunnel_t            *t      = context->tunnel;
-    const quic_tstate_t *state  = tunnelGetState(t);
-    if (paused)
-        tunnelHoldPressure(t, carrier, ! state->client);
-    else
-        tunnelReleaseInput(t, carrier, ! state->client);
-}
-
-static void releaseCarrierHold(quic_context_t *context)
-{
-    if (! context->application_paused_carrier)
-        return;
-    context->application_paused_carrier = false;
-    if (! ww_quic_engine_closed(context->engine) && ! ww_quic_engine_closing(context->engine))
-        quicSetCarrierHold(context, false);
-}
-
-void quicUpdateReaderWait(quic_context_t *context)
-{
-    line_t *application = context->application_line;
-    if (! application)
-        return;
-    tunnel_t            *t     = context->tunnel;
-    const quic_tstate_t *state = tunnelGetState(t);
-    const bool           up    = ! state->client;
-    // A parked handoff and a paused reader can overlap. Keep the wake
-    // until the last dependency clears.
-    if (context->application_paused_carrier || context->waiting_on_line == application)
-    {
-        const bool armed = tunnelNotifyReaderGone(t, application, up, false);
-        discard    armed;
-    }
-    else
-        tunnelCancelNotify(t, application, up, kNotifyReaderGone);
 }
 
 void quicStartDrainDeadline(quic_context_t *context, uint64_t elapsed_ms)
@@ -337,7 +293,7 @@ static bool quicDrainApplication(quic_context_t *context, bool peer_finish)
     {
         quicCancelProgress(context);
         // A stream FIN still permits ACKs and the remainder of our upload.
-        // Release carrier reads now, keeping the application until its gate drains.
+        // Keep the application until its gate drains.
         if (! peer_finish)
             context->application_line = NULL;
         else if (ww_quic_engine_closing(context->engine) ||
@@ -353,7 +309,6 @@ static bool quicDrainApplication(quic_context_t *context, bool peer_finish)
         return false;
     }
 
-    releaseCarrierHold(context);
     return true;
 }
 
@@ -402,9 +357,7 @@ void quicFinishCarrier(tunnel_t *t, line_t *l)
     const bool           entered     = quicEnter(context);
     const quic_tstate_t *state       = tunnelGetState(t);
     line_t              *application = context->application_line;
-    ww_quic_storage_t storage;
-    ww_quic_engine_storage(context->engine, &storage);
-    const bool unread = storage.plaintext_bytes ||
+    const bool           unread      = ww_quic_engine_receive_pending(context->engine) ||
                         (bufferqueueGetEntryCount(&context->input) && ww_quic_engine_ready(context->engine) &&
                          ! ww_quic_engine_peer_finished(context->engine));
     if (! unread || ! application || ! lineCanStartWork(application, t) ||
@@ -425,7 +378,6 @@ void quicFinishCarrier(tunnel_t *t, line_t *l)
         tunnelHoldInput(t, application, state->client);
         // The application may close behind its earlier parked write.
         // Start on a carrier-owned turn with both cancellation paths armed.
-        context->waiting_on_line = l;
         if (! tunnelNotifyReaderGone(t, application, ! state->client, false) ||
             ! tunnelRequestTurn(t, l, ! state->client, true))
             quicRetire(context, true);
@@ -446,26 +398,6 @@ void quicRelayEst(tunnel_t *t, line_t *l)
         tunnelPrevDownstreamEst(t, target);
 }
 
-/* The two sides are independent lines. Keep their association under
- * observation only while both can exchange application traffic. */
-static void checkApplication(quic_context_t *context)
-{
-    tunnel_t            *t     = context->tunnel;
-    line_t              *l     = context->application_line;
-    const quic_tstate_t *state = tunnelGetState(t);
-    if (tunnelStreamReaderGone(t, l, ! state->client))
-        return; // Reader departure releases any transport hold.
-    if (sessionOutputLevel(t, l, ! state->client))
-    {
-        context->resume_carrier             = false;
-        context->application_paused_carrier = true;
-        quicUpdateReaderWait(context);
-        quicSetCarrierHold(context, true);
-    }
-    else if (context->application_paused_carrier)
-        context->resume_carrier = tunnelRequestTurn(t, l, ! state->client, false);
-}
-
 static void checkPressure(quic_context_t *context, line_t *line)
 {
     tunnel_t            *t       = context->tunnel;
@@ -473,8 +405,6 @@ static void checkPressure(quic_context_t *context, line_t *line)
     line_t              *app     = context->application_line;
     const quic_tstate_t *state   = tunnelGetState(t);
     const bool           up      = state->client;
-    if (line == app && tunnelNotified(t, line, ! up, kNotifyPressure))
-        checkApplication(context);
     if (line == carrier && tunnelNotified(t, line, up, kNotifyPressure))
     {
         if (quicCarrierPaused(context))
@@ -492,16 +422,6 @@ static void checkPressure(quic_context_t *context, line_t *line)
         context->release_pressure = false;
         quicReleaseApplicationPressure(context);
     }
-    if (context->resume_carrier && tunnelNotified(t, line, ! up, settled) &&
-        sessionDeliverySettled(t, carrier, app, ! up))
-    {
-        context->resume_carrier = false;
-        if (sessionCanResumeCarrier(t, carrier, app, up) && ! sessionOutputLevel(t, app, ! up))
-        {
-            releaseCarrierHold(context);
-            quicUpdateReaderWait(context);
-        }
-    }
 }
 
 void quicProtocolProgress(tunnel_t *t, line_t *line)
@@ -517,33 +437,18 @@ void quicProtocolProgress(tunnel_t *t, line_t *line)
     {
         // Only a carrier drain turn may advance the receive cursor.
         if (line == carrier)
-        {
-            context->waiting_on_line = NULL;
             quicWake(context);
-        }
-        else if (tunnelRequestTurn(t, carrier, ! up, true))
-            context->waiting_on_line = carrier;
-        else
+        else if (! tunnelRequestTurn(t, carrier, ! up, true))
             tunnelFailLine(t, carrier);
         return;
     }
     if (! sessionAdmitDrive(t, carrier, app))
         return;
-    const bool gone = line == app && tunnelNotified(t, line, ! up, kNotifyReaderGone);
-    if (gone)
-    {
-        // Keep any pending wire handoff. Only a reply became obsolete.
-        context->resume_carrier = false;
-        releaseCarrierHold(context);
-    }
     if (app && ! context->draining)
         checkPressure(context, line);
-    if (context->waiting_on_line == line &&
-        (gone || tunnelNotified(t, line, line == carrier ? up : ! up, kNotifyDelivery)))
-    {
-        context->waiting_on_line = NULL;
+    if ((line == app && tunnelNotified(t, line, ! up, kNotifyPressure | kNotifyDelivery | kNotifyReaderGone)) ||
+        (line == carrier && tunnelNotified(t, line, up, kNotifyDelivery)))
         quicWake(context);
-    }
 }
 
 void quicCloseAdmission(tunnel_t *t)

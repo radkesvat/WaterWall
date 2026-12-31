@@ -93,6 +93,7 @@ struct Pair
     bool               dropped        = false;
     bool               dropped_marker = false;
     bool                 discard_client_packets = false, discard_server_packets = false;
+    bool                 hold_client_read  = false;
     unsigned             client_fin_events = 0, server_fin_events = 0;
     size_t               client_fin_bytes = 0, server_fin_bytes = 0;
     size_t             packet_number  = 0;
@@ -139,6 +140,8 @@ struct Pair
                         packets.push_back(packet);
                 }
             }
+            else if (event.type == WW_QUIC_EVENT_PLAINTEXT && from_client && hold_client_read)
+                break;
             else if (event.type == WW_QUIC_EVENT_PLAINTEXT)
                 (from_client ? client_bytes : server_bytes)
                     .append(reinterpret_cast<const char *>(event.data), event.length);
@@ -150,7 +153,7 @@ struct Pair
                 (from_client ? client_fin_bytes : server_fin_bytes) =
                     (from_client ? client_bytes : server_bytes).size();
             }
-            ww_quic_engine_consume(engine);
+            ww_quic_engine_consume(engine, &event);
         }
     }
     void Step()
@@ -273,7 +276,7 @@ void TestRoundtrip(bool impairment, const char *protocol)
     ww_quic_storage_t storage{};
     ww_quic_engine_storage(pair.client.get(), &storage);
     require(storage.send_bytes == 0 && storage.send_entries == 0 && storage.wire_entries == 0 &&
-                storage.plaintext_entries == 0,
+                ww_quic_engine_unread(pair.client.get()) == 0,
             "retirement retained owned bytes");
 }
 
@@ -579,6 +582,15 @@ void TestPrematurePeerClose()
     cs.close_drain_timeout_ms = ss.close_drain_timeout_ms = 20;
     Pair pair(cs, ss);
     pair.Handshake();
+    // The final offset can be complete while its bytes are still in
+    // QUICHE. An early CONNECTION_CLOSE discards those bytes.
+    pair.hold_client_read = true;
+    const uint8_t tail[]  = {'e', 'n', 'd'};
+    require(ww_quic_engine_write(pair.server.get(), tail, sizeof(tail)) && ww_quic_engine_finish(pair.server.get()),
+            "early-close fixture could not send its reply and FIN");
+    require(pair.Until([&] { return ww_quic_engine_peer_finished(pair.client.get()); }) &&
+                ww_quic_engine_unread(pair.client.get()) == sizeof(tail) && ! pair.client_fin_events,
+            "a blocked delivery consumed the final bytes or published FIN");
     const std::string payload = Payload(8192);
     require(ww_quic_engine_write(pair.client.get(), reinterpret_cast<const uint8_t *>(payload.data()), payload.size()),
             "early-close fixture did not admit data");
@@ -589,9 +601,9 @@ void TestPrematurePeerClose()
         quic::QUIC_NO_ERROR, "peer stopped early", quic::ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
     require(pair.Until([&] { return ww_quic_engine_closing(pair.client.get()); }),
             "peer close did not enter bounded draining");
-    require(! ww_quic_engine_finish_acked(pair.client.get()) &&
+    require(! ww_quic_engine_finish_acked(pair.client.get()) && ! pair.client_fin_events && pair.client_bytes.empty() &&
                 std::strcmp(ww_quic_engine_error(pair.client.get()), WW_QUIC_CLOSE_FINISHED) != 0,
-            "peer close falsely confirmed unacknowledged output");
+            "peer close falsely confirmed unacknowledged output or an unread reply");
     require(pair.Until([&] { return ww_quic_engine_closed(pair.client.get()); }, 200000),
             "premature peer close did not settle");
 }
@@ -636,7 +648,7 @@ void TestLateOpening(bool client)
                 "late opening released readiness or application bytes");
         if (event.type == WW_QUIC_EVENT_CLOSED)
             ++closed_events;
-        ww_quic_engine_consume(engine);
+        ww_quic_engine_consume(engine, &event);
     }
     require(closed_events == 1, "late opening did not produce exactly one terminal event");
 }
@@ -669,7 +681,7 @@ void TestFinWithoutOpening()
         require(event.type != WW_QUIC_EVENT_READY && event.type != WW_QUIC_EVENT_PLAINTEXT &&
                     event.type != WW_QUIC_EVENT_PEER_FIN,
                 "empty stream released an application event");
-        ww_quic_engine_consume(engine);
+        ww_quic_engine_consume(engine, &event);
     }
 }
 

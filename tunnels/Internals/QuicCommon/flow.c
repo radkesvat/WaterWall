@@ -65,53 +65,40 @@ void quicUpdateApplicationPressure(quic_context_t *context)
     }
 }
 
-static void waitDelivery(quic_context_t *context, line_t *line, bool upstream)
+// A live reader can be held, or an earlier handoff can still be queued.
+// Either wait can end at reader EOF while the last upload still needs ACKs.
+static bool waitReader(quic_context_t *context, bool plaintext)
 {
-    if (tunnelNotifyDelivery(context->tunnel, line, upstream, false))
-        context->waiting_on_line = line;
+    tunnel_t            *t     = context->tunnel;
+    line_t              *app   = context->application_line;
+    const quic_tstate_t *state = tunnelGetState(t);
+    const bool           up    = ! state->client;
+    bool                 armed;
+    if (plaintext && tunnelConsumerPaused(t, app, up))
+        armed = tunnelNotifyPressure(t, app, up, false);
+    else if (tunnelDeliveryPending(app, up))
+        armed = tunnelNotifyDelivery(t, app, up, false);
     else
+        return false;
+    if (! armed || ! tunnelNotifyReaderGone(t, app, up, false))
         quicRetire(context, true);
+    return true;
 }
 
 static sbuf_t *takePayload(quic_context_t *context, ww_quic_event_t event);
 
-static bool quicDeliverEvent(quic_context_t *context)
+static bool quicDeliverEvent(quic_context_t *context, ww_quic_event_t event)
 {
-    ww_quic_event_t event;
-    if (! ww_quic_engine_peek(context->engine, &event))
-    {
-        return false;
-    }
+    tunnel_t            *t     = context->tunnel;
+    const quic_tstate_t *state = tunnelGetState(t);
     if (event.type == WW_QUIC_EVENT_CLOSED)
     {
         quicFail(context, ww_quic_engine_error(context->engine));
         return true;
     }
-    if (event.type == WW_QUIC_EVENT_PEER_FIN)
-    {
-        quicStartDrainDeadline(context, 0);
-        const quic_tstate_t *state       = tunnelGetState(context->tunnel);
-        line_t              *application = context->application_line;
-        const bool gone = application && tunnelStreamReaderGone(context->tunnel, application, ! state->client);
-        // A service Init can submit its greeting, and a final plaintext
-        // delivery can produce a reply. After read EOF, WW still owns
-        // earlier writes but they must no longer hold up incoming ACKs.
-        if (application && ! gone && tunnelDeliveryPending(application, ! state->client))
-        {
-            waitDelivery(context, application, ! state->client);
-            return false;
-        }
-        ww_quic_engine_consume(context->engine);
-        // Once the reader has left, ordered local Finish owns detachment
-        // and supplies the earlier local deadline.
-        if (! gone)
-            quicPeerFinish(context);
-        return true;
-    }
     if (event.type == WW_QUIC_EVENT_READY)
     {
-        ww_quic_engine_consume(context->engine);
-        quic_tstate_t *state = tunnelGetState(context->tunnel);
+        ww_quic_engine_consume(context->engine, &event);
         if (! state->client)
             quicPromoteService(context);
         if (state->verbose)
@@ -121,30 +108,42 @@ static bool quicDeliverEvent(quic_context_t *context)
         }
         return true;
     }
-    quic_tstate_t *state = tunnelGetState(context->tunnel);
-    bool           wire  = event.type == WW_QUIC_EVENT_DATAGRAM;
-    line_t        *line  = wire ? context->carrier_line : context->application_line;
-    if (line == NULL || ! lineCanStartWork(line, context->tunnel) ||
-        (! wire && tunnelStreamReaderGone(context->tunnel, line, ! state->client)))
+    const bool wire = event.type == WW_QUIC_EVENT_DATAGRAM;
+    line_t    *line = wire ? context->carrier_line : context->application_line;
+    if (wire)
     {
-        /* Output toward a side that already finished has no reader. */
-        ww_quic_engine_consume(context->engine);
-        return true;
+        if (tunnelDeliveryPending(line, state->client))
+        {
+            if (! tunnelNotifyDelivery(t, line, state->client, false))
+                quicRetire(context, true);
+            return false;
+        }
     }
-    /* The event ring already owns this record. Keep it at the head until
-     * the previous handoff and its feedback have settled. The
-     * carrier timer continues to service QUICHE's own alarms. */
-    const bool upstream = wire == state->client;
-    if (tunnelDeliveryPending(line, upstream))
+    else
     {
-        waitDelivery(context, line, upstream);
-        return false;
+        // After reader departure preserve earlier WW writes and consume
+        // obsolete input in order. Local Finish owns detachment.
+        const bool gone = line && tunnelStreamReaderGone(t, line, ! state->client);
+        if (line && ! gone && waitReader(context, event.type == WW_QUIC_EVENT_PLAINTEXT))
+            return false;
+        if (event.type == WW_QUIC_EVENT_PEER_FIN)
+        {
+            ww_quic_engine_consume(context->engine, &event);
+            if (! gone)
+                quicPeerFinish(context);
+            return true;
+        }
+        if (! line || gone)
+        {
+            ww_quic_engine_consume(context->engine, &event);
+            return true;
+        }
     }
     sbuf_t *buffer = takePayload(context, event);
     if (buffer)
     {
         TunnelPayloadSender deliver = wire ? state->output->wire_payload : state->output->application_payload;
-        deliver(context->tunnel, line, buffer);
+        deliver(t, line, buffer);
     }
     return true;
 }
@@ -154,15 +153,21 @@ static sbuf_t *takePayload(quic_context_t *context, ww_quic_event_t event)
     const quic_tstate_t *state = tunnelGetState(context->tunnel);
     const bool           wire  = event.type == WW_QUIC_EVENT_DATAGRAM;
     assert(event.length <= WW_QUIC_WRITE_CHUNK);
-    /* Retire staging before allocating the onward buffer, so their heap
-     * allocations never overlap at the output backlog's hard boundary. */
-    uint8_t staged[WW_QUIC_WRITE_CHUNK];
-    memoryCopy(staged, event.data, event.length);
-    ww_quic_engine_consume(context->engine);
-    ww_quic_storage_t storage;
-    ww_quic_engine_storage(context->engine, &storage);
-    size_t retained = (wire ? storage.wire_bytes : storage.plaintext_bytes) +
-                      ((size_t) state->max_buffers + (wire ? 1 : 2)) * WW_QUIC_EVENT_DESCRIPTOR_CHARGE;
+    // Retire wire staging before allocating the onward buffer. Plaintext
+    // stays in QUICHE until we can copy directly into its destination.
+    uint8_t staged[WW_QUIC_MAX_DATAGRAM];
+    // READY occupies one application descriptor. CLOSED shares the wire
+    // budget with the datagram descriptors, including while the ring is empty.
+    size_t retained = WW_QUIC_EVENT_DESCRIPTOR_CHARGE;
+    if (wire)
+    {
+        assert(event.length <= sizeof(staged));
+        memoryCopy(staged, event.data, event.length);
+        ww_quic_engine_consume(context->engine, &event);
+        ww_quic_storage_t storage;
+        ww_quic_engine_storage(context->engine, &storage);
+        retained = storage.wire_bytes + ((size_t) state->max_buffers + 1) * WW_QUIC_EVENT_DESCRIPTOR_CHARGE;
+    }
     uint32_t          length  = (uint32_t) event.length;
     uint16_t          padding = bufferpoolGetLargeBufferPadding(context->pool);
     buffer_pool_fit_t fit;
@@ -202,7 +207,9 @@ static sbuf_t *takePayload(quic_context_t *context, ww_quic_event_t event)
         quicFail(context, reason);
         return NULL;
     }
-    memoryCopy(sbufGetMutablePtr(buffer), staged, length);
+    memoryCopy(sbufGetMutablePtr(buffer), wire ? staged : event.data, length);
+    if (! wire)
+        ww_quic_engine_consume(context->engine, &event);
     sbufSetLength(buffer, length);
     return buffer;
 }
@@ -290,10 +297,16 @@ static bool quicAdvanceClose(quic_context_t *context)
     ww_quic_event_t pending;
     if (ww_quic_engine_closing(context->engine))
     {
-        /* A connection-close packet can follow plaintext staged in the same
-         * engine call. A fairness yield must not retire that reader early. */
-        if (context->application_line != NULL && ! ww_quic_engine_peek(context->engine, &pending))
-            quicPeerFinish(context);
+        // Our FIN is sent only after detaching the application. A connection
+        // close with a live application is premature. QUICHE has already
+        // discarded unread stream data, so a clean Finish could lose a tail.
+        if (context->application_line)
+        {
+            quicCancelProgress(context);
+            line_t *application       = context->application_line;
+            context->application_line = NULL;
+            tunnelFailLine(context->tunnel, application);
+        }
         /* Protocol closing/draining has its own fixed, bounded deadline. */
         context->draining = false;
         return false;
@@ -331,8 +344,8 @@ static bool quicAdvanceClose(quic_context_t *context)
 }
 
 /* A normal carrier Finish leaves no way to recover a missing packet.
- * Feed only datagrams we already own. QUICHE reports peer FIN once it
- * has read through the final stream offset, even with reordered input. */
+ * Feed only datagrams we already own. Require every byte up to the
+ * peer's final stream offset before releasing any private remainder. */
 static void drainReceived(quic_context_t *context)
 {
     tunnel_t            *t           = context->tunnel;
@@ -345,7 +358,7 @@ static void drainReceived(quic_context_t *context)
         quicRetire(context, false);
         return;
     }
-    if (quicDrainExpired(context) || context->waiting_on_line)
+    if (quicDrainExpired(context))
         return;
 
     for (unsigned work = 0; work < kQuicPumpWork; ++work)
@@ -355,31 +368,29 @@ static void drainReceived(quic_context_t *context)
             quicRetire(context, true);
             return;
         }
+        ww_quic_event_t event;
+        const bool      pending = ww_quic_engine_peek(context->engine, &event);
+        // Discard generated packets between inputs. There is no network
+        // left to send them to, even when the admitted batch is large.
+        if (pending && event.type == WW_QUIC_EVENT_DATAGRAM)
+        {
+            ww_quic_engine_consume(context->engine, &event);
+            continue;
+        }
         if (quicFeedCarrierDatagram(context))
             continue;
-
-        ww_quic_event_t event;
-        if (! ww_quic_engine_peek(context->engine, &event))
+        if (! pending || event.type != WW_QUIC_EVENT_PLAINTEXT)
         {
-            quicRetire(context, false);
+            quicRetire(context, ww_quic_engine_receive_pending(context->engine));
             return;
-        }
-        // No wire traffic, new service or reciprocal FIN after carrier loss.
-        if (event.type != WW_QUIC_EVENT_PLAINTEXT)
-        {
-            ww_quic_engine_consume(context->engine);
-            continue;
         }
         if (! ww_quic_engine_peer_finished(context->engine))
         {
             quicRetire(context, true);
             return;
         }
-        if (tunnelDeliveryPending(application, upstream))
-        {
-            waitDelivery(context, application, upstream);
+        if (waitReader(context, true))
             return;
-        }
         sbuf_t *buffer = takePayload(context, event);
         if (! buffer)
             return; // Allocation refusal already retired the association.
@@ -390,17 +401,13 @@ static void drainReceived(quic_context_t *context)
         }
         // WW owns the final handoff, even at the end of our work quota.
         // Retiring now leaves its delivery and Finish on the application.
-        ww_quic_storage_t storage;
-        ww_quic_engine_storage(context->engine, &storage);
-        if (! storage.plaintext_bytes)
+        if (! ww_quic_engine_receive_pending(context->engine))
         {
             quicRetire(context, false);
             return;
         }
     }
-    if (tunnelRequestTurn(t, carrier, upstream, true))
-        context->waiting_on_line = carrier;
-    else
+    if (! tunnelRequestTurn(t, carrier, upstream, true))
         quicRetire(context, true);
 }
 
@@ -437,7 +444,9 @@ void quicPump(quic_context_t *context)
     {
         if (quicDrainExpired(context))
             break;
-        if (! context->waiting_on_line && quicDeliverEvent(context))
+        ww_quic_event_t event;
+        const bool      pending = ww_quic_engine_peek(context->engine, &event);
+        if (pending && quicDeliverEvent(context, event))
         {
             continue;
         }
@@ -450,7 +459,9 @@ void quicPump(quic_context_t *context)
             quicFail(context, ww_quic_engine_error(context->engine));
             break;
         }
-        if (context->waiting_on_line)
+        // Only a blocked wire handoff stops network work. A slow reader
+        // retains its stream window while input, ACKs and uploads continue.
+        if (pending && event.type == WW_QUIC_EVENT_DATAGRAM)
             break;
         if (quicFeedCarrierDatagram(context))
         {
@@ -468,7 +479,6 @@ void quicPump(quic_context_t *context)
     const bool staged = quicAdvanceClose(context);
     if (context->attached)
     {
-        quicUpdateReaderWait(context);
         quicScheduleWakeups(context, work == kQuicPumpWork || staged);
     }
 }

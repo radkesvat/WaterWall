@@ -4,8 +4,7 @@ void quicCancelProgress(quic_context_t *context)
 {
     sessionCancelMember(context->tunnel, context->application_line);
     sessionCancelMember(context->tunnel, context->carrier_line);
-    context->release_pressure = context->resume_carrier = false;
-    context->waiting_on_line                            = NULL;
+    context->release_pressure = false;
 }
 
 void quicCancelWakeups(quic_context_t *context)

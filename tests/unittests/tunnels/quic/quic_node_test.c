@@ -2,7 +2,7 @@
  * managed close from Init/Est/wire/pressure, directional Finish, carrier
  * datagram bounds, byte/empty-entry admission, direct constructor string validation and
  * owner-worker quiescence/drain, split-line ownership, pre-readiness Finish,
- * bounded reliable close and peer Finish, including enforced carrier read holds.
+ * bounded reliable close and peer Finish, including live slow readers.
  * Real engine, independent borrowed and owned normal lines, tracked buffers and
  * exact creator/reference cleanup.
  * CTest: waterwall.quic_node_unit, Debug and optimized Release/no-LTO. */
@@ -26,6 +26,8 @@
 #include "fixtures/protocols/protocol_est_ordering_fixture.h"
 #include "fixtures/protocols/session_reader.h"
 
+static twf_payload_gate_t reply_gate;
+static bool               park_next_reply;
 static unsigned retries;
 static line_t  *owned_line;
 static bool     previous_finished;
@@ -78,6 +80,11 @@ static void fixtureEst(tunnel_t *t, line_t *l)
 static input_result_t fixturePayload(tunnel_t *t, line_t *l, input_t *input)
 {
     requireCallbackSide(t, l);
+    if (park_next_reply)
+    {
+        park_next_reply = false;
+        return twfParkCurrentWrite(&reply_gate, t, l, t == estContext(t)->next, input);
+    }
     estPayload(t, l, input);
     return kInputReady;
 }
@@ -417,8 +424,9 @@ static void testInitAndSignals(void)
         {
             tunnelHoldPressure(f.prev, f.line, false);
             tunnelHoldPressure(f.next, owned_line, true);
-            twfRequire(tunnelConsumerPaused(f.prev, f.line, true) && tunnelConsumerPaused(f.next, owned_line, false),
-                       "QUIC did not map both live holds");
+            twfRequire(applicationHeld(&f) &&
+                           ! tunnelConsumerPaused(client ? f.next : f.prev, carrierLine(&f), ! client),
+                       "QUIC failed to hold the producer independently of carrier reads");
             tunnelReleaseDownstreamInput(f.prev, f.line);
             tunnelReleaseUpstreamInput(f.next, owned_line);
             twfRequire(! tunnelConsumerPaused(f.prev, f.line, true) &&
@@ -1034,13 +1042,6 @@ static void testCarrierFlowUnderPressure(void)
 /* A real opposite-role engine supplies ACKs/FINs through the production node's
  * carrier callback. The wire FIFO preserves ownership until the next peer step.
  * Receivers can submit a final reply and Finish in the same callback. */
-typedef enum peer_resume_action
-{
-    kResumeDeliverInput,
-    kResumeFinishCarrier,
-    kResumeRequestStop
-} peer_resume_action_t;
-
 static struct
 {
     ww_quic_config_t    *config;
@@ -1052,11 +1053,8 @@ static struct
     bool                 fin_sent;
     bool                 closed;
     bool                 abort_on_final_wire;
-    bool                 carrier_reads_paused;
-    peer_resume_action_t resume_action;
+    bool                 hold_packets;
     unsigned             final_wire;
-    unsigned             carrier_resumes;
-    unsigned             resume_inputs;
 } peer;
 
 static void finishApplication(est_fixture_t *f)
@@ -1134,7 +1132,7 @@ static sbuf_t *takePeerPacket(est_fixture_t *f, const ww_quic_event_t *event)
         twfRequire(event->length <= WW_QUIC_MAX_DATAGRAM, "peer emitted an oversized datagram");
         packet = estBytes(carrier, event->data, event->length);
     }
-    ww_quic_engine_consume(peer.engine);
+    ww_quic_engine_consume(peer.engine, event);
     return packet;
 }
 
@@ -1168,7 +1166,7 @@ static void pumpPeer(est_fixture_t *f, bool inline_only)
     {
         if (event.type == WW_QUIC_EVENT_DATAGRAM)
         {
-            if (peer.carrier_reads_paused)
+            if (peer.hold_packets)
                 break;
             // An ACK can queue a response on this carrier. Keep later ACKs
             // at the peer if they would run after acknowledgeAndSignal returns.
@@ -1194,7 +1192,7 @@ static void pumpPeer(est_fixture_t *f, bool inline_only)
         {
             peer.closed = true;
         }
-        ww_quic_engine_consume(peer.engine);
+        ww_quic_engine_consume(peer.engine, &event);
     }
     if (peer.peer_fin && ! peer.fin_sent && ! ww_quic_engine_closed(peer.engine))
         peer.fin_sent = ww_quic_engine_finish(peer.engine);
@@ -1301,9 +1299,9 @@ static void testCarrierAllocationCharge(void)
 
         /* Model a UDP receiver that always hands off a 128 KiB allocation.
          * Its header alone puts it over this node's 128 KiB charge limit. */
-        peer.carrier_reads_paused = true;
+        peer.hold_packets = true;
         stepPeer(&f);
-        peer.carrier_reads_paused = false;
+        peer.hold_packets = false;
         ww_quic_event_t event;
         twfRequire(ww_quic_engine_peek(peer.engine, &event) && event.type == WW_QUIC_EVENT_DATAGRAM,
                    "missing peer handshake datagram");
@@ -1320,7 +1318,7 @@ static void testCarrierAllocationCharge(void)
                        bufferqueueGetCharge(&context->input) == sbufGetQueueCharge(queued) &&
                        sbufGetQueueCharge(queued) <= 128 * 1024,
                    "carrier compaction lost the datagram or charged the wrong allocation");
-        ww_quic_engine_consume(peer.engine);
+        ww_quic_engine_consume(peer.engine, &event);
         quicPump(context);
         quicLeave(context);
         handshakePeer(&f);
@@ -1556,9 +1554,9 @@ static void testServerOpeningBatch(void)
     twfRequire(! owned_line && tunnelConsumerPaused(f.node, f.line, false), "carrier state before service Init");
 
     // Stop the client just after it writes its encrypted marker. Append
-    // plaintext and FIN to the same turn of the server's event ring.
+    // plaintext and FIN before the server processes READY.
     const uint64_t deadline   = ww_quic_now_us() + 1000000;
-    peer.carrier_reads_paused = true;
+    peer.hold_packets         = true;
     while (ww_quic_now_us() < deadline)
     {
         pumpPeer(&f, false);
@@ -1579,7 +1577,7 @@ static void testServerOpeningBatch(void)
                    ww_quic_engine_finish(peer.engine) && ww_quic_engine_flush(peer.engine),
                "peer opening flight did not accept final bytes");
     peer.fin_sent             = true;
-    peer.carrier_reads_paused = false;
+    peer.hold_packets         = false;
     quic_context_t *context   = quicGetContext(f.node, f.line);
     twfRequire(quicEnter(context), "could not stage a server event batch");
     while (ww_quic_now_us() < deadline && ! ww_quic_engine_peer_finished(context->engine))
@@ -1590,10 +1588,9 @@ static void testServerOpeningBatch(void)
         if (! ww_quic_engine_peer_finished(context->engine))
             wwSleepMS(1);
     }
-    ww_quic_storage_t storage;
-    ww_quic_engine_storage(context->engine, &storage);
     twfRequire(! owned_line && ! f.init_count && ww_quic_engine_ready(context->engine) &&
-                   ww_quic_engine_peer_finished(context->engine) && storage.plaintext_bytes == sizeof(kPeerTail) - 1,
+                   ww_quic_engine_peer_finished(context->engine) &&
+                   ww_quic_engine_unread(context->engine) == sizeof(kPeerTail) - 1,
                "server did not stage READY, plaintext and FIN together");
     quicLeave(context);
     wloop_deferred_t wake = {0};
@@ -1630,76 +1627,23 @@ static void testPeerFinish(void)
     }
 }
 
-static twf_session_reader_t peer_reader;
-
 static void twfReaderProgress(tunnel_t *owner, line_t *line)
 {
     discard twfLinkedTurn(owner, line);
-    twfCheckReader(&peer_reader, owner, line);
 }
 
-static bool                 holding_acks;
-
-static void peerReads(tunnel_t *t, line_t *l, bool stopped)
+static void requireCarrierOpen(est_fixture_t *f)
 {
-    requireCallbackSide(t, l);
-    if (stopped)
-    {
-        peer.carrier_reads_paused = true;
-        return;
-    }
-    if (holding_acks)
-    {
-        twfRequire(peer.carrier_reads_paused && ++peer.carrier_resumes == 1, "the carrier released ACK ingress twice");
-        peer.carrier_reads_paused = false;
-        return;
-    }
-    est_fixture_t  *f       = estContext(t);
-    quic_context_t *context = quicGetContext(f->node, l);
-    twfRequire(peer.carrier_reads_paused && ++peer.carrier_resumes == 1, "QUIC released a carrier read hold twice");
-    twfRequire(context->draining && context->application_line == NULL,
-               "QUIC resumed carrier reads before detaching the closing application");
-    // A cross-line close can retire the exact application slot after this
-    // notification. requireSettled checks the final cleanup and references.
-    peer.carrier_reads_paused = false;
-    if (peer.resume_action == kResumeFinishCarrier)
-    {
-        requestCarrierClose(f);
-        return;
-    }
-    if (peer.resume_action == kResumeRequestStop)
-    {
-        twfRequire(wloopRequestQuiesce(f->env.loop), "fixture could not request worker stop from Resume");
-        return;
-    }
-    ww_quic_event_t event;
-    if (ww_quic_engine_peek(peer.engine, &event) && event.type == WW_QUIC_EVENT_DATAGRAM)
-    {
-        sbuf_t *packet = takePeerPacket(f, &event);
-        twfRequire(packet != NULL, "carrier Resume lost the exact line for its pending input");
-        ++peer.resume_inputs;
-        deliverPeerPacket(f, packet);
-    }
+    const bool client = fixtureIsClient(f);
+    twfRequire(! tunnelConsumerPaused(client ? f->next : f->prev, carrierLine(f), ! client),
+               "slow reader blocked carrier ACK and control traffic");
 }
 
-static void pausePeerCarrier(est_fixture_t *f)
+static void pauseReader(est_fixture_t *f)
 {
-    bool      client  = fixtureIsClient(f);
-    tunnel_t *adapter = client ? f->next : f->prev;
-    holding_acks      = false;
-    twfOpenReader(&peer_reader, adapter, carrierLine(f), ! client, peerReads);
-    if (! tunnelInputHeld(client ? f->prev : f->next, applicationLine(f), ! client))
-    {
-        tunnelHoldPressure(client ? f->prev : f->next, applicationLine(f), ! client);
-        tunnelHoldPressure(client ? f->prev : f->next, applicationLine(f), ! client);
-    }
-    twfRequire(peer.carrier_reads_paused, "application Pause did not hold the carrier fixture");
-}
-
-static void holdAcks(est_fixture_t *f)
-{
-    pausePeerCarrier(f);
-    holding_acks = true;
+    const bool client = fixtureIsClient(f);
+    tunnelHoldPressure(client ? f->prev : f->next, applicationLine(f), ! client);
+    requireCarrierOpen(f);
 }
 
 static void stagePeerPackets(est_fixture_t *f, buffer_queue_t *admitted, bool finish)
@@ -1750,19 +1694,117 @@ static unsigned parkFinalUpload(est_fixture_t *f)
     return count + 1;
 }
 
+static uint8_t expected_reply[kHeldReplyBytes];
+
+static input_result_t captureSlowReply(tunnel_t *t, line_t *line, input_t *input)
+{
+    requireCallbackSide(t, line);
+    est_fixture_t *f  = estContext(t);
+    const bool     up = t == f->next;
+    if (park_next_reply)
+    {
+        park_next_reply = false;
+        return twfParkCurrentWrite(&reply_gate, t, line, up, input);
+    }
+    sbuf_t      *buffer   = inputTake(input);
+    size_t      *received = up ? &f->up_len : &f->down_len;
+    const size_t length   = sbufGetLength(buffer);
+    twfRequire(length <= sizeof(expected_reply) - *received &&
+                   memoryCompare(sbufGetRawPtr(buffer), expected_reply + *received, length) == 0,
+               "the resumed reader received missing, repeated or reordered bytes");
+    *received += length;
+    lineReuseBuffer(line, buffer);
+    return kInputReady;
+}
+
+static void slowReader(bool client, bool parked)
+{
+    est_fixture_t f;
+    setupPeer(&f, client);
+    handshakePeer(&f);
+    tunnel_t *reader = client ? f.prev : f.next;
+    line_t   *app    = applicationLine(&f);
+    if (client)
+        reader->fnPayloadD = captureSlowReply;
+    else
+        reader->fnPayloadU = captureSlowReply;
+    if (parked)
+        park_next_reply = true;
+    else
+        pauseReader(&f);
+
+    // Send beyond one receive window while the reverse direction needs
+    // real ACKs to reopen the gate and transmit its last byte.
+    const unsigned upload = parkFinalUpload(&f);
+    for (size_t i = 0; i < sizeof(expected_reply); ++i)
+        expected_reply[i] = (uint8_t) (i * 19 + i / 137);
+    const uint64_t deadline = ww_quic_now_us() + 1000000;
+    size_t         sent     = 0;
+    bool           complete = false;
+    while (ww_quic_now_us() < deadline)
+    {
+        if (sent < sizeof(expected_reply) && ww_quic_engine_write(peer.engine, expected_reply + sent, 8192))
+            sent += 8192;
+        stepPeer(&f);
+        twfRequire(lineIsAlive(app) && lineIsAlive(carrierLine(&f)), "slow reader lost its association");
+        requireCarrierOpen(&f);
+        const quic_context_t *context = quicGetContext(f.node, app);
+        const uint64_t        unread  = ww_quic_engine_unread(context->engine);
+        const size_t          handed  = lineQueuedCost(app, ! client).bytes;
+        // The server consumed the opening marker at offset zero. Reading
+        // one small parked write cannot yet trigger a window update.
+        const size_t window = kPeerReceiveWindow - ! client;
+        twfRequire(unread + handed <= window && ! (client ? f.down_len : f.up_len),
+                   "application pressure replenished stream credit or advanced the reader");
+        ww_quic_storage_t storage;
+        ww_quic_engine_storage(context->engine, &storage);
+        if (sent == sizeof(expected_reply) && unread + handed == window && peer.length == upload &&
+            storage.send_bytes == 0 && ! applicationHeld(&f))
+        {
+            complete = true;
+            break;
+        }
+        wwSleepMS(1);
+    }
+    twfRequire(complete && peer.bytes[upload - 1] == 'b' && tunnelPayloadPending(app, ! client) == parked,
+               "live pressure or a parked reply stranded ACKs or the final reverse write");
+    if (parked)
+        twfReleasePayload(&reply_gate);
+    else
+        tunnelReleaseInput(reader, app, ! client);
+    const uint64_t resumed = ww_quic_now_us() + 1000000;
+    while ((client ? f.down_len : f.up_len) < sizeof(expected_reply) && ww_quic_now_us() < resumed)
+    {
+        stepPeer(&f);
+        wwSleepMS(1);
+    }
+    twfRequire((client ? f.down_len : f.up_len) == sizeof(expected_reply), "Resume failed to return receive credit");
+    finishApplication(&f);
+    waitForRetirement(&f);
+    twfRequire(peer.peer_fin && peer.length == upload, "resumed stream lost its ordered FIN");
+    destroyPeer(&f);
+}
+
+static void testSlowReader(void)
+{
+    for (unsigned client = 0; client < 2; ++client)
+        if (roleEnabled(client != 0))
+            for (unsigned parked = 0; parked < 2; ++parked)
+                slowReader(client != 0, parked != 0);
+}
+
 static void replyBehindSendGate(bool client, bool sealed, bool peer_fin)
 {
     est_fixture_t f;
     setupPeer(&f, client);
     handshakePeer(&f);
     if (sealed)
-        holdAcks(&f);
+        pauseReader(&f);
     const unsigned total = parkFinalUpload(&f);
     if (sealed)
     {
         finishApplication(&f);
-        twfRequire(! peer.carrier_reads_paused && peer.carrier_resumes == 1,
-                   "a sealed application left ACK ingress closed behind the final write");
+        requireCarrierOpen(&f);
     }
 
     // Keep the upload at the adapter. The peer sends its reply and optional
@@ -1810,8 +1852,6 @@ static void adapterFinish(tunnel_t *t, line_t *line)
         next_finished = true;
 }
 
-static twf_payload_gate_t reply_gate;
-
 static void parkedReply(bool client, reader_case_t order)
 {
     est_fixture_t f;
@@ -1823,7 +1863,7 @@ static void parkedReply(bool client, reader_case_t order)
     line_t        *app    = applicationLine(&f);
     tunnel_t      *reader = client ? f.prev : f.next;
     tunnel_drain_t write  = {0};
-    twfParkPayload(&reply_gate, reader, app, ! client);
+    park_next_reply       = true;
     twfRequire(tunnelRetainDrain(reader, app, &write), "could not retain adapter write");
     twfRequire(ww_quic_engine_write(peer.engine, (const uint8_t *) "R", 1), "peer reply was refused");
     deliverPeerBatch(&f, false);
@@ -1836,17 +1876,17 @@ static void parkedReply(bool client, reader_case_t order)
             twfRequire(ww_quic_engine_write(peer.engine, (const uint8_t *) "X", 1), "second peer reply refused");
         deliverPeerBatch(&f, order != kPlaintextBeforeEOF);
         const quic_context_t *context = quicGetContext(f.node, app);
-        twfRequire(context && context->waiting_on_line == app && ! context->draining,
+        twfRequire(context && tunnelNotifyPending(f.node, app, ! client, kNotifyReaderGone) && ! context->draining,
                    "QUIC skipped a live reader's handoff");
     }
     const bool held = order == kPauseAtEOF || order == kResumeBeforeEOF || order == kFinAndResumeBeforeEOF;
     if (held)
     {
-        holdAcks(&f);
+        requireCarrierOpen(&f);
         if (order != kPauseAtEOF)
         {
             twfReholdBeforeReplay(&reply_gate);
-            twfRequire(peer.carrier_reads_paused, "Resume overtook the live reader's reply");
+            requireCarrierOpen(&f);
         }
     }
 
@@ -1862,8 +1902,7 @@ static void parkedReply(bool client, reader_case_t order)
                        "relay fixture sealed the QUIC edge directly");
         if (order == kFinAfterEOF)
             deliverPeerBatch(&f, true);
-        twfRequire(! peer.carrier_reads_paused && peer.carrier_resumes == (unsigned) held,
-                   "EOF kept ACK ingress paused or released the hold twice");
+        requireCarrierOpen(&f);
 
         const uint64_t deadline = ww_quic_now_us() + 1000000;
         while (peer.length < total && lineIsAlive(app) && ww_quic_now_us() < deadline)
@@ -1879,8 +1918,8 @@ static void parkedReply(bool client, reader_case_t order)
     waitForRetirement(&f);
     twfRequire(! app->aborting && applicationFinished(&f) && (client ? f.down_len : f.up_len) == 1 &&
                    (client ? f.down : f.up)[0] == 'R' && peer.length == total && peer.bytes[total - 1] == 'b' &&
-                   peer.peer_fin && peer.carrier_resumes == (unsigned) held,
-               "QUIC lost or repeated a write, Resume or FIN");
+                   peer.peer_fin,
+               "QUIC lost or repeated a write or FIN");
     destroyPeer(&f);
     if (relay)
         tunnelDestroy(relay);
@@ -1907,6 +1946,7 @@ typedef enum
     kTailComplete,
     kTailEarlyFin,
     kTailGap,
+    kTailOnlyGap,
     kTailNoFin,
     kTailRefused,
     kTailAbort
@@ -1920,9 +1960,9 @@ static void stageReply(est_fixture_t *f, buffer_queue_t *packets, const char *by
 
 static void reblockAfterA(est_fixture_t *f, line_t *app)
 {
-    const bool client = fixtureIsClient(f);
+    discard app;
     f->on_up = f->on_down = NULL;
-    twfParkPayload(&reply_gate, client ? f->prev : f->next, app, ! client);
+    park_next_reply       = true;
 }
 
 static void carrierTail(bool client, carrier_tail_t order)
@@ -1940,18 +1980,50 @@ static void carrierTail(bool client, carrier_tail_t order)
     line_t        *carrier = carrierLine(&f);
     tunnel_t      *reader  = client ? f.prev : f.next;
     tunnel_drain_t write   = {0};
-    twfParkPayload(&reply_gate, reader, app, ! client);
+    park_next_reply        = true;
     twfRequire(tunnelRetainDrain(reader, app, &write), "could not retain adapter write");
 
-    // The entire datagram batch was admitted before the reader sent Pause.
-    // A reaches WW, BC waits in the engine and later packets wait for the pump.
+    // A reaches WW, BC waits in QUICHE, and carrier loss can leave
+    // further packets already admitted to the driver.
     buffer_queue_t packets, delayed;
     bufferqueueInitEmpty(&packets);
     bufferqueueInitEmpty(&delayed);
-    stageReply(&f, &packets, "A");
-    if (order != kTailHandedOff)
+    if (order == kTailComplete)
     {
-        stageReply(&f, &packets, "BC");
+        // Put BC and DE across the pinned sequencer's 8 KiB block boundary.
+        // On the server the opening marker already occupied stream offset 0.
+        const uint8_t prefix[8192] = {0};
+        const size_t  length       = sizeof(prefix) - 3 - ! client;
+        park_next_reply            = false;
+        if (client)
+            reader->fnPayloadD = discardWire;
+        else
+            reader->fnPayloadU = discardWire;
+        twfRequire(ww_quic_engine_write(peer.engine, prefix, length), "peer prefix was refused");
+        const uint64_t deadline = ww_quic_now_us() + 1000000;
+        while ((client ? f.down_len : f.up_len) < length && ww_quic_now_us() < deadline)
+            stepPeer(&f);
+        twfRequire((client ? f.down_len : f.up_len) == length, "prefix did not reach the application");
+        if (client)
+            reader->fnPayloadD = fixturePayload;
+        else
+            reader->fnPayloadU = fixturePayload;
+        f.down_len = f.up_len = 0;
+        park_next_reply       = true;
+    }
+    twfRequire(ww_quic_engine_write(peer.engine, (const uint8_t *) "A", 1), "peer A refused");
+    deliverPeerBatch(&f, false);
+    if (order == kTailOnlyGap)
+    {
+        // A standalone FIN reveals the missing suffix. There are no
+        // readable stream bytes or queued packets when the carrier ends.
+        stageReply(&f, &delayed, "BC");
+        deliverPeerBatch(&f, true);
+    }
+    else if (order != kTailHandedOff)
+    {
+        twfRequire(ww_quic_engine_write(peer.engine, (const uint8_t *) "BC", 2), "peer BC refused");
+        deliverPeerBatch(&f, false);
         // Cross the pump quota before the last data and FIN.
         if (order == kTailComplete)
             for (unsigned i = 0; i < kQuicPumpWork; ++i)
@@ -1960,21 +2032,21 @@ static void carrierTail(bool client, carrier_tail_t order)
         if (order != kTailNoFin)
             stagePeerPackets(&f, &packets, true);
     }
-    pausePeerCarrier(&f);
+    requireCarrierOpen(&f);
+    quic_context_t *context = quicGetContext(f.node, carrier);
+    twfRequire(context && quicEnter(context), "could not stage the final carrier batch");
     deliverAdmittedPackets(&f, &packets);
     if (order == kTailEarlyFin)
         deliverAdmittedPackets(&f, &delayed);
     else
-        bufferqueueDestroy(&delayed); // Lose DE in the gap case.
-    discard wloopProcessEvents(f.env.loop, 0);
+        bufferqueueDestroy(&delayed); // Omit the missing bytes in the gap cases.
+    quicLeave(context);
     twfRequire(tunnelReceiverPayloadPending(reader, app, ! client), "A was not parked at the adapter");
-    const quic_context_t *context = quicGetContext(f.node, carrier);
-    twfRequire(context != NULL, "QUIC retired before carrier loss");
-    ww_quic_storage_t storage;
-    ww_quic_engine_storage(context->engine, &storage);
-    twfRequire(storage.plaintext_bytes == (order == kTailHandedOff ? 0U : 2U) &&
-                   (bufferqueueGetEntryCount(&context->input) != 0) == (order != kTailHandedOff),
-               "carrier loss did not separate the WW, engine and datagram queues");
+    twfRequire(
+        ww_quic_engine_receive_pending(context->engine) == (order != kTailHandedOff) &&
+            ww_quic_engine_unread(context->engine) == (order == kTailHandedOff || order == kTailOnlyGap ? 0U : 2U) &&
+            (bufferqueueGetEntryCount(&context->input) != 0) == (order != kTailHandedOff && order != kTailOnlyGap),
+        "carrier loss did not separate the WW, engine and datagram queues");
 
     buffer_budget_t budget;
     if (order == kTailComplete || order == kTailRefused)
@@ -2008,9 +2080,9 @@ static void carrierTail(bool client, carrier_tail_t order)
         bufferbudgetAssertEmpty(&budget);
     const unsigned finishes = client ? f.down_finish_count : f.up_finish_count;
     const size_t   received = client ? f.down_len : f.up_len;
-    twfRequire(! (client ? f.up_finish_count : f.down_finish_count) && ! peer.carrier_resumes,
-               "QUIC reflected Finish or Resume toward a closed carrier");
-    if (order == kTailGap || order == kTailNoFin || order == kTailAbort || order == kTailRefused)
+    twfRequire(! (client ? f.up_finish_count : f.down_finish_count), "QUIC reflected Finish toward a closed carrier");
+    if (order == kTailGap || order == kTailOnlyGap || order == kTailNoFin || order == kTailAbort ||
+        order == kTailRefused)
     {
         twfRequire(app->aborting && ! finishes, "QUIC reported a clean end after losing a required tail");
         if (order == kTailAbort)
@@ -2057,7 +2129,7 @@ static void endReceiveDrain(bool client, drain_end_t end)
     line_t        *carrier = carrierLine(&f);
     tunnel_t      *reader  = client ? f.prev : f.next;
     tunnel_drain_t write   = {0};
-    twfParkPayload(&reply_gate, reader, app, ! client);
+    park_next_reply        = true;
     twfRequire(tunnelRetainDrain(reader, app, &write), "could not retain adapter write");
 
     // Let FIN arrive before BC. As soon as BC fills the gap the engine
@@ -2175,7 +2247,7 @@ static void waitForPausedReply(est_fixture_t *f, const uint8_t *expected)
     twfRequire(false, "paused application failed reliable close before the drain deadline");
 }
 
-static void testPausedCarrierDrain(void)
+static void testPausedReaderDrain(void)
 {
     uint8_t expected[kHeldReplyBytes];
     for (size_t i = 0; i < sizeof(expected); ++i)
@@ -2193,7 +2265,7 @@ static void testPausedCarrierDrain(void)
             bufferqueueInitEmpty(&admitted);
             if (peer_first)
                 stagePeerPackets(&f, &admitted, true);
-            pausePeerCarrier(&f);
+            pauseReader(&f);
             const size_t chunk = 8192;
             for (size_t offset = 0; offset < sizeof(expected); offset += chunk)
                 sendApplicationBytes(&f, expected + offset, chunk);
@@ -2207,39 +2279,22 @@ static void testPausedCarrierDrain(void)
                        "fixture did not leave more than one receive window of accepted bytes outstanding");
 
             if (peer_first)
-            {
-                /* Only packets admitted before Pause get through this gate until Resume. */
-                sbuf_t *packet;
-                while ((packet = bufferqueuePopFront(&admitted)) != NULL)
-                    deliverPeerPacket(&f, packet);
-            }
+                deliverAdmittedPackets(&f, &admitted);
             else
             {
-                ww_quic_event_t event;
-                uint64_t        deadline = ww_quic_now_us() + 100000;
-                do
-                {
-                    stepPeer(&f);
-                    if (ww_quic_engine_peek(peer.engine, &event) && event.type == WW_QUIC_EVENT_DATAGRAM)
-                        break;
-                    wwSleepMS(1);
-                } while (ww_quic_now_us() < deadline);
-                twfRequire(ww_quic_engine_peek(peer.engine, &event) && event.type == WW_QUIC_EVENT_DATAGRAM,
-                           "fixture did not hold peer input for Resume");
+                bufferqueueDestroy(&admitted);
                 finishApplication(&f);
-                twfRequire(peer.resume_inputs == 1, "carrier Resume did not submit the pending input");
             }
-            bufferqueueDestroy(&admitted);
-            twfRequire(peer.carrier_resumes == 1 && ! peer.carrier_reads_paused && ! lineIsAlive(applicationLine(&f)) &&
-                           lineIsAlive(carrierLine(&f)),
-                       "retiring application did not release its carrier read hold exactly once");
+            twfRequire(! lineIsAlive(applicationLine(&f)) && lineIsAlive(carrierLine(&f)),
+                       "closing an application did not leave its carrier available");
+            requireCarrierOpen(&f);
             waitForPausedReply(&f, expected);
             destroyPeer(&f);
         }
     }
 }
 
-static void testPausedCarrierResumeAbortReentry(void)
+static void testPausedReaderStop(void)
 {
     for (unsigned client = 0; client < 2; ++client)
     {
@@ -2250,13 +2305,12 @@ static void testPausedCarrierResumeAbortReentry(void)
             est_fixture_t f;
             setupPeer(&f, client != 0);
             handshakePeer(&f);
-            pausePeerCarrier(&f);
-            peer.resume_action = quiesce ? kResumeRequestStop : kResumeFinishCarrier;
+            pauseReader(&f);
             sendApplication(&f, "queued");
             finishApplication(&f);
-            twfRequire(peer.carrier_resumes == 1, "Resume feedback released carrier reads twice");
             if (quiesce)
             {
+                twfRequire(wloopRequestQuiesce(f.env.loop), "fixture could not request worker stop");
                 quic_context_t *context = quicGetContext(f.node, carrierLine(&f));
                 twfRequire(wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop) &&
                                ! lineIsAlive(applicationLine(&f)) && lineIsAlive(carrierLine(&f)),
@@ -2279,6 +2333,7 @@ static void testPausedCarrierResumeAbortReentry(void)
             }
             else
             {
+                requestCarrierClose(&f);
                 twfRequire(peer.final_wire == 0 && f.up_finish_count == 0 && f.down_finish_count == 0,
                            "carrier Finish continued protocol work or reflected Finish");
             }
@@ -2510,11 +2565,12 @@ int main(void)
     TEST_RUN_CASE(testReliableFinalReply);
     TEST_RUN_CASE(testServerOpeningBatch);
     TEST_RUN_CASE(testPeerFinish);
-    TEST_RUN_CASE(testPausedCarrierDrain);
+    TEST_RUN_CASE(testSlowReader);
+    TEST_RUN_CASE(testPausedReaderDrain);
     TEST_RUN_CASE(testFinishBehindSendGate);
     TEST_RUN_CASE(testCarrierFinishWithParkedReply);
     TEST_RUN_CASE(testReceiveDrainLifecycle);
-    TEST_RUN_CASE(testPausedCarrierResumeAbortReentry);
+    TEST_RUN_CASE(testPausedReaderStop);
     TEST_RUN_CASE(testNestedFinalReply);
     TEST_RUN_CASE(testFinishBeforeReadiness);
     TEST_RUN_CASE(testCloseDeadlineAndShutdown);

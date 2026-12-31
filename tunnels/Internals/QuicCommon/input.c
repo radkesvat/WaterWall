@@ -25,6 +25,9 @@ bool quicFeedCarrierDatagram(quic_context_t *context)
     if (length > 0 && length <= WW_QUIC_MAX_DATAGRAM)
     {
         ww_quic_engine_feed(context->engine, sbufGetRawPtr(buffer), length);
+        // A complete peer FIN starts the deadline even behind a slow reader.
+        if (! context->drain_deadline_us && ww_quic_engine_peer_finished(context->engine))
+            quicStartDrainDeadline(context, 0);
     }
     bufferpoolReuseBuffer(context->pool, buffer);
     return true;

@@ -64,7 +64,7 @@ congestion controller locally.
 | `protocol` | `"h3"` | One exact, printable ASCII ALPN identifier, 1–255 bytes. Both peers must agree. |
 | `handshake-timeout-ms` | `10000` | Integer 1–86,400,000. The handshake and stream opening must both complete within this fixed interval. |
 | `idle-timeout-ms` | `60000` | Integer 1–86,400,000. Both peers advertise a network idle limit. The server adds three seconds of grace to the smaller value. Keepalive traffic can keep an idle application connected, and the carrier can close sooner. |
-| `close-drain-timeout-ms` | `30000` | Integer 1–86,400,000. Local delivery timeout from application `Finish` submission or peer FIN, whichever comes first. A receive-only drain also counts from carrier `Finish` submission. The earliest deadline applies. |
+| `close-drain-timeout-ms` | `30000` | Integer 1–86,400,000. Local delivery timeout from application `Finish` submission or receipt of the peer's FIN and all preceding bytes, whichever comes first. A receive-only drain also counts from carrier `Finish` submission. The earliest deadline applies. |
 | `max-packet-size` | `1350` | Integer 1200–1452. Maximum emitted QUIC datagram. Input independently accepts up to 1,472 bytes. |
 | `max-buffered-bytes` | `8388608` | Integer 65,536–67,108,864. Per-connection bound for each independent retained application/output backlog, including accepted unacknowledged plaintext. |
 | `max-buffered-buffers` | `1024` | Integer 1–65,536. Per-backlog entry bound. Very small limits can close the connection during a handshake or a burst of packets. |
@@ -77,13 +77,13 @@ diagnostic. If you set `max-buffered-bytes` below 4 MiB, also set
 `receive-window-bytes` to a value that fits within that budget. For example,
 a 2 MiB budget (`2097152`) can use a 1 MiB window (`1048576`).
 
-Each configured entry reserves descriptor storage: require
-`(max-buffered-buffers + 1) * 24 <= max-buffered-bytes`. A send ledger reserves
-16 bytes per configured entry. Wire events reserve
-`(max-buffered-buffers + 1) * 24` bytes and plaintext/control events reserve
-`(max-buffered-buffers + 2) * 24` bytes for payload descriptors and the
-READY/PEER_FIN/CLOSED controls. These backing charges count toward allocation
-budgets even while the rings are empty; closing releases them.
+Choose limits that satisfy
+`(max-buffered-buffers + 1) * 24 <= max-buffered-bytes`. The send ledger
+reserves 16 bytes per configured entry. Datagrams and the CLOSED event
+reserve `(max-buffered-buffers + 1) * 24` bytes in the wire budget. The
+READY event reserves another 24 bytes in the application output budget.
+These reservations count even while the queues are empty. QUICHE holds
+unread stream bytes and FIN in its receive window.
 
 ## Usage and troubleshooting
 
@@ -165,9 +165,13 @@ the associated byte budget. Accepted send chunks remain charged while
 unacknowledged; a later ACK cannot bypass an earlier outstanding ledger entry.
 These limits do not claim a hard cap on every QUICHE heap allocation.
 
-An adjacent UDP adapter may stop reads while the application reader is paused, including
-ACK ingress. A finite pause can recover; a sufficiently long pause may expire
-QUIC deadlines. Both nodes block splice and do not implement connection pooling,
+If the application stops reading, QUIC keeps receiving carrier packets.
+Unread bytes stay in QUICHE. Once the receive window fills, the peer waits
+for more credit in that direction. ACKs, control packets and traffic in the
+opposite direction can still pass. Reading again returns credit to the peer.
+Idle and delivery deadlines still apply.
+
+Both nodes block splice and do not implement connection pooling,
 migration across carrier lines, NAT-rebinding reassociation, resumption or 0-RTT.
 
 While the application path is open, QUIC waits for WaterWall to hand off
@@ -177,19 +181,21 @@ also holds when the application pauses temporarily.
 If the application's TCP adapter sees EOF on a read, replies that WaterWall
 already queued there can still drain in order. Once the path to the
 application closes permanently, QUIC discards newly decoded replies.
-It can process the peer's FIN and resume carrier reads for ACKs without
-waiting for those queued replies to drain. The ACKs can free space for
+It can process the peer's FIN without waiting for those queued replies
+to drain. Incoming ACKs can free space for
 earlier application writes to enter QUIC before `Finish` detaches the application.
 
 Both nodes retain the carrier and QUIC engine to deliver
 already accepted bytes, then a stream FIN, under congestion control and loss
 recovery. This includes a client application that finishes before handshake readiness.
 While the carrier is active, `close-drain-timeout-ms` starts when the local
-application submits `Finish` or QUIC receives the peer's FIN, whichever
-comes first. Handshake or idle timeouts, transport failure and shutdown
+application submits `Finish` or QUIC has received the peer's FIN and
+every byte before it, whichever comes first. Handshake or idle timeouts, transport failure and shutdown
 can end the association sooner. Progress and retries never extend the deadline.
 
-Accepted output drains before CONNECTION_CLOSE.
+Accepted output drains before CONNECTION_CLOSE. If the peer ends the
+connection while the application is still attached, QUIC aborts the
+application because the connection close can discard unread bytes.
 After the local FIN is acknowledged and peer FIN is received, the engine enters
 QUIC closing/draining. Its separate fixed retention interval is at most three
 probe timeouts (PTO), capped by `close-drain-timeout-ms`; it handles late close

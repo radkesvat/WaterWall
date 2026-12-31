@@ -27,7 +27,6 @@ struct quic_context
     ww_quic_engine_t           *engine;
     tunnel_wake_t               alarm;
     tunnel_wake_t               pump_deferred;
-    line_t                     *waiting_on_line; // Awaiting delivery on this line or a carrier drain turn.
     quic_context_t             *previous;
     quic_context_t             *next;
     buffer_budget_t             application_budget;
@@ -45,8 +44,6 @@ struct quic_context
     bool                        started : 1;
     bool                        pressure : 1;
     bool                        release_pressure : 1;
-    bool                        resume_carrier : 1;
-    bool                        application_paused_carrier : 1;
 };
 
 static inline size_t quicApplicationEntries(quic_context_t *context)
@@ -68,7 +65,6 @@ void            quicCancelProgress(quic_context_t *context);
 bool            quicCarrierPaused(quic_context_t *context);
 void            quicResumeApplication(quic_context_t *context);
 void            quicUpdateApplicationPressure(quic_context_t *context);
-void            quicUpdateReaderWait(quic_context_t *context);
 void            quicPump(quic_context_t *context);
 void            quicWake(void *userdata);
 void            quicCancelWakeups(quic_context_t *context);

@@ -3,8 +3,9 @@
 /* Private C ABI. No operation calls WaterWall or invokes user callbacks.
  * Handles are confined to their owner's worker; immutable configs may be shared
  * until their last engine has been destroyed. All input bytes are borrowed only
- * for the duration of the call. Events own copies; peek pointers remain valid
- * until consume, close or destroy. No C++ exception crosses this ABI.
+ * for the duration of the call. Peek borrows a wire record or a native stream
+ * region until the next engine mutation. Consume the same event immediately
+ * or peek again on the next turn. No C++ exception crosses this ABI.
  */
 #include <stdbool.h>
 #include <stddef.h>
@@ -76,8 +77,6 @@ extern "C"
         size_t send_allocation;
         size_t wire_bytes;
         size_t wire_entries;
-        size_t plaintext_bytes;
-        size_t plaintext_entries;
     } ww_quic_storage_t;
 
     /* Startup validation includes certificate/key matching and trust-bundle parsing.
@@ -102,7 +101,7 @@ extern "C"
     /* Absolute monotonic microseconds; UINT64_MAX means no pending work. */
     uint64_t    ww_quic_engine_deadline(const ww_quic_engine_t *engine);
     bool        ww_quic_engine_peek(const ww_quic_engine_t *engine, ww_quic_event_t *event);
-    void        ww_quic_engine_consume(ww_quic_engine_t *engine);
+    void        ww_quic_engine_consume(ww_quic_engine_t *engine, const ww_quic_event_t *event);
     void        ww_quic_engine_storage(const ww_quic_engine_t *engine, ww_quic_storage_t *storage);
     bool        ww_quic_engine_ready(const ww_quic_engine_t *engine);
     bool        ww_quic_engine_closed(const ww_quic_engine_t *engine);
@@ -113,6 +112,10 @@ extern "C"
      * stream cannot take the FIN yet. Idempotent once accepted. Peer FIN and local
      * FIN acknowledgment do not close the opposite direction or the connection. */
     bool ww_quic_engine_finish(ww_quic_engine_t *engine);
+    /* The data span includes holes before the highest data offset. A
+     * standalone FIN may additionally reveal a missing suffix. */
+    uint64_t ww_quic_engine_unread(const ww_quic_engine_t *engine);
+    bool     ww_quic_engine_receive_pending(const ww_quic_engine_t *engine);
     bool ww_quic_engine_peer_finished(const ww_quic_engine_t *engine);
     bool ww_quic_engine_finish_acked(const ww_quic_engine_t *engine);
     /* Closing/draining accepts only carrier input and ticks. Its fixed deadline is

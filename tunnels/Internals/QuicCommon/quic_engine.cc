@@ -335,7 +335,7 @@ struct ww_quic_engine final : webtransport::SessionVisitor
         {
             if (length > owner_->config->settings.max_packet_size)
                 return quic::WriteResult(quic::WRITE_STATUS_MSG_TOO_BIG, EMSGSIZE);
-            if (! owner_->Stage(WW_QUIC_EVENT_DATAGRAM, data, length))
+            if (! owner_->StagePacket(data, length))
                 return quic::WriteResult(quic::WRITE_STATUS_ERROR, ENOBUFS);
             return quic::WriteResult(quic::WRITE_STATUS_OK, static_cast<int>(length));
         }
@@ -363,7 +363,7 @@ struct ww_quic_engine final : webtransport::SessionVisitor
     {
       public:
         explicit StreamVisitor(ww_quic_engine *owner) : owner_(owner) {}
-        void OnCanRead() override { owner_->Read(); }
+        void OnCanRead() override { owner_->ReadOpening(); }
         void OnCanWrite() override {}
         void OnResetStreamReceived(webtransport::StreamErrorCode) override { owner_->Fail("Application stream reset"); }
         void OnStopSendingReceived(webtransport::StreamErrorCode) override
@@ -378,7 +378,7 @@ struct ww_quic_engine final : webtransport::SessionVisitor
 
     explicit ww_quic_engine(const ww_quic_config *configuration)
         : config(configuration), alarms(configuration->settings), writer(this), generator(kConnectionIdLength),
-          cache(16), events(size_t(configuration->settings.max_buffered_buffers) * 2 + 3, configuration->settings),
+          cache(16), events(size_t(configuration->settings.max_buffered_buffers) + 2, configuration->settings),
           ledger(configuration->settings.max_buffered_buffers, configuration->settings), created_us(ww_quic_now_us())
     {
         // Synthetic identities are stable for the borrowed carrier association.
@@ -389,34 +389,28 @@ struct ww_quic_engine final : webtransport::SessionVisitor
         peer                    = config->settings.is_client ? server : client;
         storage.send_allocation = ledger.capacity() * WW_QUIC_SEND_DESCRIPTOR_CHARGE;
         wire_allocation         = (size_t(config->settings.max_buffered_buffers) + 1) * WW_QUIC_EVENT_DESCRIPTOR_CHARGE;
-        plaintext_allocation    = (size_t(config->settings.max_buffered_buffers) + 2) * WW_QUIC_EVENT_DESCRIPTOR_CHARGE;
     }
     ~ww_quic_engine() override { Retire(); }
 
-    bool Stage(ww_quic_event_type_t type, const char *data, size_t length)
+    bool StagePacket(const char *data, size_t length)
     {
-        bool    wire       = type == WW_QUIC_EVENT_DATAGRAM;
-        size_t &bytes      = wire ? storage.wire_bytes : storage.plaintext_bytes;
-        size_t &entries    = wire ? storage.wire_entries : storage.plaintext_entries;
-        size_t &allocation = wire ? wire_allocation : plaintext_allocation;
-        size_t  limit      = config->settings.max_buffered_bytes;
-        size_t  charge     = length;
-        if (length > limit - bytes || entries == config->settings.max_buffered_buffers ||
-            charge > 2 * limit - allocation)
+        const size_t limit = config->settings.max_buffered_bytes;
+        if (length > limit - storage.wire_bytes || storage.wire_entries == config->settings.max_buffered_buffers ||
+            length > 2 * limit - wire_allocation)
         {
             char reason[256];
-            std::snprintf(reason,
-                          sizeof(reason),
-                          "QUIC %s staging budget exceeded (retained_bytes=%zu, incoming_bytes=%zu, byte_limit=%zu, "
-                          "retained_entries=%zu, entry_limit=%u, allocation_bytes=%zu, allocation_limit_bytes=%zu)",
-                          wire ? "ciphertext" : "plaintext",
-                          bytes,
-                          length,
-                          limit,
-                          entries,
-                          config->settings.max_buffered_buffers,
-                          allocation,
-                          2 * limit);
+            std::snprintf(
+                reason,
+                sizeof(reason),
+                "QUIC ciphertext staging budget exceeded (retained_bytes=%zu, incoming_bytes=%zu, byte_limit=%zu, "
+                "retained_entries=%zu, entry_limit=%u, allocation_bytes=%zu, allocation_limit_bytes=%zu)",
+                storage.wire_bytes,
+                length,
+                limit,
+                storage.wire_entries,
+                config->settings.max_buffered_buffers,
+                wire_allocation,
+                2 * limit);
             Fail(reason);
             return false;
         }
@@ -424,10 +418,10 @@ struct ww_quic_engine final : webtransport::SessionVisitor
         if (copy == nullptr)
             Fatal(config->settings);
         std::memcpy(copy, data, length);
-        events.push_back({type, copy, length});
-        bytes += length;
-        allocation += charge;
-        ++entries;
+        events.push_back({WW_QUIC_EVENT_DATAGRAM, copy, length});
+        storage.wire_bytes += length;
+        wire_allocation += length;
+        ++storage.wire_entries;
         return true;
     }
     void Fail(absl::string_view reason)
@@ -495,7 +489,7 @@ struct ww_quic_engine final : webtransport::SessionVisitor
         }
         stream_open = true;
         stream->SetVisitor(std::unique_ptr<StreamVisitor>(new (config->settings) StreamVisitor(this)));
-        Read();
+        ReadOpening();
     }
     void OnIncomingUnidirectionalStreamAvailable() override { Fail("Unidirectional application stream refused"); }
     void OnDatagramReceived(absl::string_view) override { Fail("Application datagrams are not supported"); }
@@ -503,49 +497,30 @@ struct ww_quic_engine final : webtransport::SessionVisitor
     void OnCanCreateNewOutgoingUnidirectionalStream() override {}
 
     webtransport::Stream *Stream() const { return session ? session->GetStreamById(0) : nullptr; }
-    void                  Read()
+    // Before the service exists only the opening byte can be consumed.
+    // Leave all application data in QUICHE until the reader accepts it.
+    void ReadOpening()
     {
+        if (ready || closed || closing || ! handshake_ready || config->settings.is_client)
+            return;
         auto *stream = Stream();
-        if (stream == nullptr || closed || peer_fin || closing)
+        if (! stream)
             return;
-        // The client must finish sending the marker before accepting a reply.
-        if (! handshake_ready || (config->settings.is_client && ! ready))
-            return;
-        char bytes[WW_QUIC_WRITE_CHUNK];
-        for (;;)
+        char       marker;
+        const auto result = stream->Read(absl::MakeSpan(&marker, 1));
+        if (! result.bytes_read)
         {
-            auto   result = stream->Read(absl::MakeSpan(bytes));
-            size_t offset = 0;
-            if (! ready && result.bytes_read != 0)
-            {
-                if (bytes[0] != 0)
-                {
-                    Fail("Invalid QUIC application stream opening byte");
-                    return;
-                }
-                if (! MarkReady())
-                    return;
-                offset = 1;
-            }
-            if (result.bytes_read != offset &&
-                ! Stage(WW_QUIC_EVENT_PLAINTEXT, bytes + offset, result.bytes_read - offset))
-                return;
             if (result.fin)
-            {
-                if (! ready)
-                {
-                    Fail("Missing QUIC application stream opening byte");
-                    return;
-                }
-                // The ordered receive end does not discard accepted bytes in the
-                // opposite direction. The runtime settles its application first.
-                peer_fin = true;
-                events.push_back({WW_QUIC_EVENT_PEER_FIN, nullptr, 0});
-                return;
-            }
-            if (result.bytes_read == 0)
-                return;
+                Fail("Missing QUIC application stream opening byte");
+            return;
         }
+        if (marker != 0)
+        {
+            Fail("Invalid QUIC application stream opening byte");
+            return;
+        }
+        if (MarkReady() && result.fin)
+            peer_fin = pending_fin = true;
     }
     quic::QuicConfig Parameters() const
     {
@@ -677,7 +652,7 @@ struct ww_quic_engine final : webtransport::SessionVisitor
         // connection, so its ordinary loss alarms cannot do this for us.
         close_response_after_us = now + close_response_interval_us;
         for (const auto &packet : termination_packets)
-            if (! Stage(WW_QUIC_EVENT_DATAGRAM, packet->data(), packet->length()))
+            if (! StagePacket(packet->data(), packet->length()))
                 return;
     }
     void Reap()
@@ -781,8 +756,8 @@ struct ww_quic_engine final : webtransport::SessionVisitor
             return false;
         if (handshake_ready && config->settings.is_client && ! ready)
             OpenClientStream();
-        if (! closed && handshake_ready && stream_open)
-            Read();
+        if (! ready && stream_open)
+            ReadOpening();
         Reap();
         return ! closed;
     }
@@ -803,7 +778,7 @@ struct ww_quic_engine final : webtransport::SessionVisitor
         events.Release();
         ledger.Release();
         storage         = {};
-        wire_allocation = plaintext_allocation = 0;
+        wire_allocation                        = 0;
         closed                                 = true;
     }
 
@@ -822,7 +797,7 @@ struct ww_quic_engine final : webtransport::SessionVisitor
     Ring<Event>                                   events;
     Ring<Ledger>                                  ledger;
     ww_quic_storage_t                             storage{};
-    size_t                                        wire_allocation = 0, plaintext_allocation = 0;
+    size_t                                                  wire_allocation = 0;
     uint64_t                                      created_us;
     uint64_t                                      send_offset = 0;
     uint64_t                                                closing_deadline_us        = 0;
@@ -837,6 +812,7 @@ struct ww_quic_engine final : webtransport::SessionVisitor
     bool                                          ready           = false;
     bool                                          closed          = false;
     bool                                                    peer_fin        = false;
+    bool                                                    pending_fin     = false;
     bool                                                    fin_sent        = false;
     bool                                                    fin_acked       = false;
     bool                                                    closing         = false;
@@ -987,25 +963,65 @@ extern "C" uint64_t ww_quic_engine_deadline(const ww_quic_engine_t *engine)
 extern "C" bool ww_quic_engine_peek(const ww_quic_engine_t *engine, ww_quic_event_t *event)
 {
     assert(engine && event);
-    if (engine->events.empty())
+    // Always drain wire and control first. A parked stream read must never
+    // sit ahead of ACKs, window updates or packets from the opposite write.
+    if (! engine->events.empty())
+    {
+        const auto &front = engine->events.front();
+        *event            = {front.type, front.bytes, front.length};
+        return true;
+    }
+    if (! ww_quic_engine_ready(engine))
         return false;
-    const auto &front = engine->events.front();
-    *event            = {front.type, front.bytes, front.length};
+    if (engine->peer_fin)
+    {
+        if (! engine->pending_fin)
+            return false;
+        *event = {WW_QUIC_EVENT_PEER_FIN, nullptr, 0};
+        return true;
+    }
+    auto *stream = engine->Stream();
+    if (! stream)
+        return false;
+    const auto region = stream->PeekNextReadableRegion();
+    if (! region.has_data())
+        return false;
+    if (region.fin_next)
+        *event = {WW_QUIC_EVENT_PEER_FIN, nullptr, 0};
+    else
+        *event = {WW_QUIC_EVENT_PLAINTEXT,
+                  reinterpret_cast<const uint8_t *>(region.peeked_data.data()),
+                  std::min<size_t>(region.peeked_data.size(), WW_QUIC_WRITE_CHUNK)};
     return true;
 }
-extern "C" void ww_quic_engine_consume(ww_quic_engine_t *engine)
+extern "C" void ww_quic_engine_consume(ww_quic_engine_t *engine, const ww_quic_event_t *event)
+try
 {
-    assert(engine && ! engine->events.empty());
+    assert(engine && event);
+    if (event->type == WW_QUIC_EVENT_PLAINTEXT || event->type == WW_QUIC_EVENT_PEER_FIN)
+    {
+        // SkipBytes returns receive credit and may stage a window update.
+        // Reading the last bytes can also consume FIN. Publish it separately
+        // so the last application handoff can settle before Finish.
+        if (! engine->peer_fin)
+            engine->peer_fin = engine->Stream()->SkipBytes(event->length);
+        engine->pending_fin = engine->peer_fin && event->type == WW_QUIC_EVENT_PLAINTEXT;
+        return;
+    }
     const auto &front = engine->events.front();
+    assert(front.type == event->type);
     if (front.bytes)
     {
-        bool wire = front.type == WW_QUIC_EVENT_DATAGRAM;
-        (wire ? engine->storage.wire_bytes : engine->storage.plaintext_bytes) -= front.length;
-        --(wire ? engine->storage.wire_entries : engine->storage.plaintext_entries);
-        (wire ? engine->wire_allocation : engine->plaintext_allocation) -= front.length;
+        engine->storage.wire_bytes -= front.length;
+        --engine->storage.wire_entries;
+        engine->wire_allocation -= front.length;
         engine->config->settings.deallocate(front.bytes);
     }
     engine->events.pop_front();
+}
+catch (...)
+{
+    Fatal(engine->config->settings);
 }
 extern "C" void ww_quic_engine_storage(const ww_quic_engine_t *engine, ww_quic_storage_t *storage)
 {
@@ -1045,9 +1061,28 @@ catch (...)
 {
     Fatal(engine->config->settings);
 }
+extern "C" uint64_t ww_quic_engine_unread(const ww_quic_engine_t *engine)
+{
+    if (! ww_quic_engine_ready(engine) || engine->peer_fin)
+        return 0;
+    auto *stream = engine->session->GetActiveStream(0);
+    return stream ? stream->highest_received_byte_offset() - stream->NumBytesConsumed() : 0;
+}
+extern "C" bool ww_quic_engine_receive_pending(const ww_quic_engine_t *engine)
+{
+    if (ww_quic_engine_unread(engine))
+        return true;
+    // A standalone FIN can prove a suffix is missing without advancing
+    // QUICHE's highest received data offset.
+    auto *stream = ww_quic_engine_ready(engine) ? engine->session->GetActiveStream(0) : nullptr;
+    return stream && stream->fin_received() && ! ww_quic_engine_peer_finished(engine);
+}
 extern "C" bool ww_quic_engine_peer_finished(const ww_quic_engine_t *engine)
 {
-    return engine->peer_fin;
+    if (engine->peer_fin)
+        return true;
+    auto *stream = ww_quic_engine_ready(engine) ? engine->Stream() : nullptr;
+    return stream && stream->PeekNextReadableRegion().all_data_received;
 }
 extern "C" bool ww_quic_engine_finish_acked(const ww_quic_engine_t *engine)
 {
