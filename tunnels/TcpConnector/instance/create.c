@@ -44,8 +44,6 @@ static bool parseBasicSettings(tcpconnector_tstate_t *state, const cJSON *settin
         return false;
     }
 
-    getBoolFromJsonObjectOrDefault(&(state->option_tcp_no_delay), settings, "nodelay", true);
-    getBoolFromJsonObjectOrDefault(&(state->option_tcp_fast_open), settings, "fastopen", false);
     state->linger_on_normal_close = true;
     if (jsonGetObjectBoolean(settings, "linger-on-normal-close", &state->linger_on_normal_close) == kJsonValueInvalid)
     {
@@ -68,112 +66,60 @@ static bool parseBasicSettings(tcpconnector_tstate_t *state, const cJSON *settin
         .core_strategy    = GSTATE.domain_strategy,
         .require_dns_next = true,
     };
-    if (! dnsPolicyParseSettings(&state->dns_policy, settings, &dns_defaults, "TcpConnector->settings"))
-        return false;
-    getIntFromJsonObjectOrDefault(&(state->fwmark), settings, "fwmark", kFwMarkInvalid);
-    state->send_buffer_size_set = cJSON_GetObjectItemCaseSensitive(settings, "large-send-buffer") != NULL;
-    state->recv_buffer_size_set = cJSON_GetObjectItemCaseSensitive(settings, "large-recv-buffer") != NULL;
-    if (! getPositiveIntFromJsonObjectOrBoolDefault(
-            &state->send_buffer_size, settings, "large-send-buffer", kDefaultLargeSocketBufferSize, 0))
-    {
-        LOGF("JSON Error: TcpConnector->settings->large-send-buffer (boolean-or-positive-integer field) : The value "
-             "was empty or invalid");
-        return false;
-    }
-    if (! getPositiveIntFromJsonObjectOrBoolDefault(
-            &state->recv_buffer_size, settings, "large-recv-buffer", kDefaultLargeSocketBufferSize, 0))
-    {
-        LOGF("JSON Error: TcpConnector->settings->large-recv-buffer (boolean-or-positive-integer field) : The value "
-             "was empty or invalid");
-        return false;
-    }
-    getStringFromJsonObject(&(state->interface_name), settings, "interface");
-    getStringFromJsonObject(&(state->source_ip), settings, "source-ip");
-    if (state->source_ip != NULL && ! addressIsIp(state->source_ip))
-    {
-        LOGF("JSON Error: TcpConnector->settings->source-ip (string field) : The value must be a valid IP address");
-        memoryFree(state->source_ip);
-        state->source_ip = NULL;
-        return false;
-    }
+    return dnsPolicyParseSettings(&state->dns_policy, settings, &dns_defaults, "TcpConnector->settings");
+}
 
+static bool parseSocketBuffer(int *size, bool *configured, const cJSON *settings, const char *key, const char *path)
+{
+    if (cJSON_GetObjectItemCaseSensitive(settings, key) == NULL)
+        return true;
+
+    if (! getPositiveIntFromJsonObjectOrBoolDefault(size, settings, key, kDefaultLargeSocketBufferSize, 0))
+    {
+        LOGF("JSON Error: %s->%s (boolean-or-positive-integer field) : The value was empty or invalid", path, key);
+        return false;
+    }
+    *configured = true;
     return true;
 }
 
-static bool parseDestinationStringOption(char **dest, const cJSON *settings, const char *key, const char *default_value,
-                                         const char *error_path)
+static bool parseSocketBinding(const char **value, const cJSON *settings, const char *key, const char *path,
+                               bool is_override)
 {
-    assert(*dest == NULL);
-
-    const cJSON *jstr = cJSON_GetObjectItemCaseSensitive(settings, key);
-    if (jstr == NULL)
-    {
-        *dest = stringDuplicate(default_value);
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(settings, key);
+    if (item == NULL)
         return true;
-    }
 
-    if (cJSON_IsNull(jstr))
+    // Top-level bindings ignore non-strings. An override must use null to clear an inherited value.
+    *value = cJSON_GetStringValue(item);
+    if (is_override && *value == NULL && ! cJSON_IsNull(item))
     {
-        return true;
-    }
-
-    if (! cJSON_IsString(jstr) || jstr->valuestring == NULL)
-    {
-        LOGF("JSON Error: %s->%s (string or null field) : The value was invalid", error_path, key);
+        LOGF("JSON Error: %s->%s (string or null field) : The value was invalid", path, key);
         return false;
     }
-
-    *dest = stringDuplicate(jstr->valuestring);
     return true;
 }
 
-static bool parseDestinationSocketOptions(tcpconnector_destination_t *destination, const tcpconnector_tstate_t *state,
-                                          const cJSON *settings, const char *error_path)
+static bool parseSocketOptions(tcpconnector_socket_options_t *options, const cJSON *settings, const char *path,
+                               bool is_override)
 {
-    getBoolFromJsonObjectOrDefault(&destination->option_tcp_no_delay, settings, "nodelay", state->option_tcp_no_delay);
-    getBoolFromJsonObjectOrDefault(
-        &destination->option_tcp_fast_open, settings, "fastopen", state->option_tcp_fast_open);
-    getIntFromJsonObjectOrDefault(&destination->fwmark, settings, "fwmark", state->fwmark);
-    enum domain_strategy domain_strategy = state->dns_policy.strategy;
-    if (! dnsPolicyParseStrategyOverride(&domain_strategy, settings, state->dns_policy.resolve, error_path))
-        return false;
-    destination->domain_strategy      = domain_strategy;
-    destination->send_buffer_size_set = cJSON_GetObjectItemCaseSensitive(settings, "large-send-buffer") != NULL;
-    destination->recv_buffer_size_set = cJSON_GetObjectItemCaseSensitive(settings, "large-recv-buffer") != NULL;
-    if (! getPositiveIntFromJsonObjectOrBoolDefault(&destination->send_buffer_size,
-                                                    settings,
-                                                    "large-send-buffer",
-                                                    kDefaultLargeSocketBufferSize,
-                                                    state->send_buffer_size))
-    {
-        LOGF("JSON Error: %s->large-send-buffer (boolean-or-positive-integer field) : The value was empty or invalid",
-             error_path);
-        return false;
-    }
-    if (! getPositiveIntFromJsonObjectOrBoolDefault(&destination->recv_buffer_size,
-                                                    settings,
-                                                    "large-recv-buffer",
-                                                    kDefaultLargeSocketBufferSize,
-                                                    state->recv_buffer_size))
-    {
-        LOGF("JSON Error: %s->large-recv-buffer (boolean-or-positive-integer field) : The value was empty or invalid",
-             error_path);
-        return false;
-    }
+    getBoolFromJsonObject(&options->option_tcp_no_delay, settings, "nodelay");
+    getBoolFromJsonObject(&options->option_tcp_fast_open, settings, "fastopen");
+    getIntFromJsonObject(&options->fwmark, settings, "fwmark");
 
-    if (! parseDestinationStringOption(
-            &destination->interface_name, settings, "interface", state->interface_name, error_path) ||
-        ! parseDestinationStringOption(&destination->source_ip, settings, "source-ip", state->source_ip, error_path))
+    if (! parseSocketBuffer(
+            &options->send_buffer_size, &options->send_buffer_size_set, settings, "large-send-buffer", path) ||
+        ! parseSocketBuffer(
+            &options->recv_buffer_size, &options->recv_buffer_size_set, settings, "large-recv-buffer", path) ||
+        ! parseSocketBinding(&options->interface_name, settings, "interface", path, is_override) ||
+        ! parseSocketBinding(&options->source_ip, settings, "source-ip", path, is_override))
+        return false;
+
+    if (options->source_ip != NULL && ! addressIsIp(options->source_ip))
     {
+        LOGF("JSON Error: %s->source-ip (string field) : The value must be a valid IP address", path);
         return false;
     }
-
-    if (destination->source_ip != NULL && ! addressIsIp(destination->source_ip))
-    {
-        LOGF("JSON Error: %s->source-ip (string field) : The value must be a valid IP address", error_path);
-        return false;
-    }
-
     return true;
 }
 
@@ -192,8 +138,8 @@ static bool parseDestinationWeight(const cJSON *settings, const char *error_path
 
 static const cJSON *getDestinationArraySettings(const cJSON *settings)
 {
-    const cJSON *jaddresses = cJSON_GetObjectItemCaseSensitive(settings, "addresses");
-    const cJSON *jadresses  = cJSON_GetObjectItemCaseSensitive(settings, "adresses");
+    const cJSON *jaddresses    = cJSON_GetObjectItemCaseSensitive(settings, "addresses");
+    const cJSON *jadresses     = cJSON_GetObjectItemCaseSensitive(settings, "adresses");
     const cJSON *jdestinations = cJSON_GetObjectItemCaseSensitive(settings, "destinations");
 
     if ((jaddresses != NULL) + (jadresses != NULL) + (jdestinations != NULL) > 1)
@@ -211,27 +157,25 @@ static const cJSON *getDestinationArraySettings(const cJSON *settings)
     return jadresses != NULL ? jadresses : jdestinations;
 }
 
-static bool parseDestinationAddress(dynamic_value_t *dest_addr_selected, address_context_t *constant_dest_addr,
-                                    uint64_t *outbound_ip_range, const cJSON *settings, const char *error_path)
+static bool parseDestinationAddress(tcpconnector_destination_t *destination, const cJSON *settings,
+                                    const char *error_path)
 {
-    *dest_addr_selected =
+    destination->dest_addr_selected =
         parseDynamicStrValueFromJsonObject(settings, "address", 2, "src_context->address", "dest_context->address");
 
-    if (dest_addr_selected->status == kDvsEmpty)
+    if (destination->dest_addr_selected.status == kDvsEmpty)
     {
-        LOGF("JSON Error: %s->address (string field) : The vaule was empty or invalid", error_path);
+        LOGF("JSON Error: %s->address (string field) : The value was empty or invalid", error_path);
         return false;
     }
 
-    *outbound_ip_range = 0;
-
-    if (dest_addr_selected->status != kDvsConstant)
+    if (destination->dest_addr_selected.status != kDvsConstant)
     {
         return true;
     }
 
-    char *address_value = dest_addr_selected->string;
-    char *slash         = stringChr(address_value, '/');
+    char     *address_value = destination->dest_addr_selected.string;
+    char     *slash         = stringChr(address_value, '/');
     ip_addr_t parsed_ip;
     if (slash != NULL)
     {
@@ -246,22 +190,22 @@ static bool parseDestinationAddress(dynamic_value_t *dest_addr_selected, address
             return false;
         }
         *slash = '\0';
-        addresscontextSetIp(constant_dest_addr, &parsed_ip);
+        addresscontextSetIp(&destination->constant_dest_addr, &parsed_ip);
         if (family == 4)
         {
-            *outbound_ip_range = prefix_length == 32 ? 0 : (UINT64_C(1) << (32 - prefix_length));
+            destination->outbound_ip_range = prefix_length == 32 ? 0 : (UINT64_C(1) << (32 - prefix_length));
         }
         else
         {
             /* UINT64_MAX represents all 64 host bits, rather than a cardinality. */
-            *outbound_ip_range = prefix_length == 64 ? UINT64_MAX : (UINT64_C(1) << (128 - prefix_length));
+            destination->outbound_ip_range = prefix_length == 64 ? UINT64_MAX : (UINT64_C(1) << (128 - prefix_length));
         }
         return true;
     }
 
     if (ipaddr_aton(address_value, &parsed_ip))
     {
-        addresscontextSetIp(constant_dest_addr, &parsed_ip);
+        addresscontextSetIp(&destination->constant_dest_addr, &parsed_ip);
         return true;
     }
 
@@ -271,26 +215,25 @@ static bool parseDestinationAddress(dynamic_value_t *dest_addr_selected, address
         LOGF("JSON Error: %s->address domain must contain 1 to %u bytes", error_path, (unsigned) UINT8_MAX);
         return false;
     }
-    addresscontextDomainSetConstMem(constant_dest_addr, address_value, (uint8_t) domain_length);
+    addresscontextDomainSetConstMem(&destination->constant_dest_addr, address_value, (uint8_t) domain_length);
     return true;
 }
 
-static bool parseDestinationPort(dynamic_value_t *dest_port_selected, address_context_t *constant_dest_addr,
-                                 const cJSON *settings, const char *error_path)
+static bool parseDestinationPort(tcpconnector_destination_t *destination, const cJSON *settings, const char *error_path)
 {
     const cJSON *item = cJSON_GetObjectItemCaseSensitive(settings, "port");
     int64_t      port;
     if (jsonGetIntegerInRange(item, 1, UINT16_MAX, &port))
     {
-        *dest_port_selected = (dynamic_value_t) {.status = kDvsConstant, .integer = (uint32_t) port};
-        addresscontextSetPort(constant_dest_addr, (uint16_t) port);
+        destination->dest_port_selected = (dynamic_value_t) {.status = kDvsConstant, .integer = (uint32_t) port};
+        addresscontextSetPort(&destination->constant_dest_addr, (uint16_t) port);
         return true;
     }
     if (cJSON_IsString(item))
     {
-        *dest_port_selected =
+        destination->dest_port_selected =
             parseDynamicNumericValueFromJsonObject(settings, "port", 2, "src_context->port", "dest_context->port");
-        if (dest_port_selected->status != kDvsEmpty)
+        if (destination->dest_port_selected.status != kDvsEmpty)
             return true;
     }
 
@@ -299,87 +242,70 @@ static bool parseDestinationPort(dynamic_value_t *dest_port_selected, address_co
     return false;
 }
 
-static void cleanupDestinationArray(tcpconnector_tstate_t *state)
+static bool parseDestinations(tcpconnector_tstate_t *state, const cJSON *settings)
 {
-    if (state->destinations == NULL)
-    {
-        return;
-    }
+    tcpconnector_socket_options_t defaults = {
+        .option_tcp_no_delay = true,
+        .fwmark              = kFwMarkInvalid,
+        .domain_strategy     = state->dns_policy.strategy,
+    };
+    if (! parseSocketOptions(&defaults, settings, "TcpConnector->settings", false))
+        return false;
 
-    for (uint32_t i = 0; i < state->destinations_count; ++i)
-    {
-        tcpconnectorDestinationDeinit(&state->destinations[i]);
-    }
+    const cJSON *array = getDestinationArraySettings(settings);
+    if (startupFailurePending())
+        return false;
 
-    memoryFree(state->destinations);
-    state->destinations              = NULL;
-    state->destinations_count        = 0;
-    state->destinations_weight_total = 0;
-}
-
-static bool parseDestinationArray(tcpconnector_tstate_t *state, const cJSON *settings, const cJSON *jaddresses)
-{
-    assert(jaddresses != NULL);
-
-    if (! cJSON_IsArray(jaddresses) || cJSON_GetArraySize(jaddresses) <= 0)
+    const int count = array == NULL ? 1 : cJSON_GetArraySize(array);
+    if (array != NULL && (! cJSON_IsArray(array) || count <= 0))
     {
         LOGF("JSON Error: TcpConnector->settings->addresses (array field) : The value was empty or invalid");
         startupFailureRecord(1);
         return false;
     }
-
-    if (cJSON_GetObjectItemCaseSensitive(settings, "address") != NULL ||
-        cJSON_GetObjectItemCaseSensitive(settings, "port") != NULL)
+    if (array != NULL && (cJSON_GetObjectItemCaseSensitive(settings, "address") != NULL ||
+                          cJSON_GetObjectItemCaseSensitive(settings, "port") != NULL))
     {
         LOGF("JSON Error: TcpConnector->settings : Use either \"address\"/\"port\" or \"addresses\", not both");
         startupFailureRecord(1);
         return false;
     }
 
-    const int destination_count = cJSON_GetArraySize(jaddresses);
-    size_t    destinations_size;
-    if (! memoryTryComputeArraySize((size_t) destination_count, sizeof(*state->destinations), &destinations_size))
+    size_t size;
+    if (! memoryTryComputeArraySize((size_t) count, sizeof(*state->destinations), &size))
     {
         LOGF("TcpConnector: destination metadata size is not representable");
         return false;
     }
 
-    state->destinations       = memoryAllocateZero(destinations_size);
-    state->destinations_count = (uint32_t) destination_count;
-
-    int          index = 0;
-    const cJSON *entry = NULL;
-    cJSON_ArrayForEach(entry, jaddresses)
+    state->destinations       = memoryAllocateZero(size);
+    state->destinations_count = (uint32_t) count;
+    const cJSON *entry        = array == NULL ? settings : array->child;
+    for (int i = 0; i < count; ++i, entry = entry->next)
     {
-        if (! cJSON_IsObject(entry) || entry->child == NULL)
+        tcpconnector_destination_t *destination = &state->destinations[i];
+        char                        path[96]    = "TcpConnector->settings";
+        destination->weight                     = 1;
+        destination->socket_options             = defaults;
+        if (array != NULL)
         {
-            LOGF("JSON Error: TcpConnector->settings->addresses[%d] (object field) : The value was empty or invalid",
-                 index);
-            cleanupDestinationArray(state);
-            startupFailureRecord(1);
-            return false;
+            snprintf(path, sizeof(path), "TcpConnector->settings->addresses[%d]", i);
+            if (! checkJsonIsObjectAndHasChild(entry))
+            {
+                LOGF("JSON Error: %s (object field) : The value was empty or invalid", path);
+                startupFailureRecord(1);
+                return false;
+            }
+            if (! parseDestinationWeight(entry, path, &destination->weight) ||
+                ! dnsPolicyParseStrategyOverride(
+                    &destination->socket_options.domain_strategy, entry, state->dns_policy.resolve, path) ||
+                ! parseSocketOptions(&destination->socket_options, entry, path, true))
+                return false;
         }
-
-        tcpconnector_destination_t *destination = &state->destinations[index];
-        char                        error_path[96];
-        snprintf(error_path, sizeof(error_path), "TcpConnector->settings->addresses[%d]", index);
-
-        if (! parseDestinationAddress(&destination->dest_addr_selected,
-                                      &destination->constant_dest_addr,
-                                      &destination->outbound_ip_range,
-                                      entry,
-                                      error_path) ||
-            ! parseDestinationPort(
-                &destination->dest_port_selected, &destination->constant_dest_addr, entry, error_path) ||
-            ! parseDestinationWeight(entry, error_path, &destination->weight) ||
-            ! parseDestinationSocketOptions(destination, state, entry, error_path))
-        {
-            cleanupDestinationArray(state);
+        if (! parseDestinationAddress(destination, entry, path) || ! parseDestinationPort(destination, entry, path))
             return false;
-        }
 
         state->destinations_weight_total += destination->weight;
-        index++;
     }
     return true;
 }
@@ -404,59 +330,18 @@ tunnel_t *tcpconnectorTunnelCreate(node_t *node)
     tcpconnector_tstate_t *state    = tunnelGetState(t);
     const cJSON           *settings = node->node_settings_json;
 
-    if (! parseBasicSettings(state, settings))
+    if (! parseBasicSettings(state, settings) || ! parseDestinations(state, settings) ||
+        ! tcpconnectorCreateInternalDomainResolver(t, node))
     {
         tcpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
         return NULL;
     }
 
-    const cJSON *destination_array_settings = getDestinationArraySettings(settings);
-    if (UNLIKELY(startupFailurePending()))
-    {
-        tcpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
-    }
-    if (destination_array_settings != NULL)
-    {
-        if (! parseDestinationArray(state, settings, destination_array_settings))
-        {
-            tcpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
-            return NULL;
-        }
-    }
-    else
-    {
-        if (! parseDestinationAddress(&state->dest_addr_selected,
-                                      &state->constant_dest_addr,
-                                      &state->outbound_ip_range,
-                                      settings,
-                                      "TcpConnector->settings"))
-        {
-            tcpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
-            return NULL;
-        }
-
-        if (! parseDestinationPort(
-                &state->dest_port_selected, &state->constant_dest_addr, settings, "TcpConnector->settings"))
-        {
-            tcpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
-            return NULL;
-        }
-    }
-
-    // A spare must be able to open every possible weighted destination.
-    if (! state->destinations_count)
-        t->startup.needs = destinationNeeds(state->dest_addr_selected, state->dest_port_selected);
+    // A spare must be able to open every possible destination.
     for (uint32_t i = 0; i < state->destinations_count; ++i)
     {
         const tcpconnector_destination_t *dest = &state->destinations[i];
         t->startup.needs |= destinationNeeds(dest->dest_addr_selected, dest->dest_port_selected);
-    }
-
-    if (! tcpconnectorCreateInternalDomainResolver(t, node))
-    {
-        tcpconnectorTunnelDestroy(t, wwLifecycleStartupRollback());
-        return NULL;
     }
 
     state->idle_tables = memoryAllocateZero(sizeof(*state->idle_tables) * getWorkersCount());

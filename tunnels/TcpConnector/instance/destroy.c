@@ -22,25 +22,13 @@ void tcpconnectorTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *contex
         ts->idle_tables = NULL;
     }
 
-    if (ts->destinations != NULL)
+    for (uint32_t i = 0; i < ts->destinations_count; ++i)
     {
-        for (uint32_t i = 0; i < ts->destinations_count; ++i)
-        {
-            tcpconnectorDestinationDeinit(&ts->destinations[i]);
-        }
-        memoryFree(ts->destinations);
+        const tcpconnector_destination_t *destination = &ts->destinations[i];
+        dynamicvalueDestroy(destination->dest_addr_selected);
+        dynamicvalueDestroy(destination->dest_port_selected);
     }
-
-    dynamicvalueDestroy(ts->dest_addr_selected);
-    dynamicvalueDestroy(ts->dest_port_selected);
-    if (ts->interface_name != NULL)
-    {
-        memoryFree(ts->interface_name);
-    }
-    if (ts->source_ip != NULL)
-    {
-        memoryFree(ts->source_ip);
-    }
+    memoryFree(ts->destinations);
 
     dnsPolicyDestroy(&ts->dns_policy);
     tunnelDestroy(t);

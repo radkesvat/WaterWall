@@ -3,96 +3,48 @@
 #include "loggers/network_logger.h"
 #include "tunnel_progress.h"
 
-static const tcpconnector_destination_t *selectWeightedDestination(const tcpconnector_tstate_t *ts)
+static const tcpconnector_destination_t *selectDestination(const tcpconnector_tstate_t *ts)
 {
-    if (ts->destinations_count == 0)
+    assert(ts->destinations_count > 0 && ts->destinations_weight_total > 0);
+    if (ts->destinations_count == 1)
+        return ts->destinations;
+
+    uint64_t                          pick        = fastRand64() % ts->destinations_weight_total;
+    const tcpconnector_destination_t *destination = ts->destinations;
+    while (pick >= destination->weight)
     {
-        return NULL;
+        pick -= destination->weight;
+        ++destination;
     }
-
-    assert(ts->destinations_weight_total > 0);
-
-    uint64_t pick       = fastRand64() % ts->destinations_weight_total;
-    uint64_t cumulative = 0;
-
-    for (uint32_t i = 0; i < ts->destinations_count; ++i)
-    {
-        cumulative += ts->destinations[i].weight;
-        if (pick < cumulative)
-        {
-            return &ts->destinations[i];
-        }
-    }
-
-    return &ts->destinations[ts->destinations_count - 1];
+    return destination;
 }
 
-static tcpconnector_socket_options_t getRootSocketOptions(const tcpconnector_tstate_t *ts)
+static const address_context_t *selectContext(uint32_t selector, const address_context_t *constant,
+                                              const address_context_t *source, const address_context_t *destination)
 {
-    return (tcpconnector_socket_options_t) {
-        .option_tcp_no_delay  = ts->option_tcp_no_delay,
-        .option_tcp_fast_open = ts->option_tcp_fast_open,
-        .domain_strategy      = ts->dns_policy.strategy,
-        .fwmark               = ts->fwmark,
-        .send_buffer_size     = ts->send_buffer_size,
-        .recv_buffer_size     = ts->recv_buffer_size,
-        .interface_name       = ts->interface_name,
-        .source_ip            = ts->source_ip,
-    };
+    if (selector == kDvsFirstOption)
+        return source;
+    if (selector == kDvsSecondOption)
+        return destination;
+    assert(selector == kDvsConstant);
+    return constant;
 }
 
-static tcpconnector_socket_options_t getDestinationSocketOptions(const tcpconnector_destination_t *destination)
+static void applyDestination(line_t *line, const tcpconnector_destination_t *selected)
 {
-    return (tcpconnector_socket_options_t) {
-        .option_tcp_no_delay  = destination->option_tcp_no_delay,
-        .option_tcp_fast_open = destination->option_tcp_fast_open,
-        .domain_strategy      = destination->domain_strategy,
-        .fwmark               = destination->fwmark,
-        .send_buffer_size     = destination->send_buffer_size,
-        .recv_buffer_size     = destination->recv_buffer_size,
-        .interface_name       = destination->interface_name,
-        .source_ip            = destination->source_ip,
-    };
-}
+    const address_context_t *source      = lineGetSourceAddressContext(line);
+    address_context_t       *destination = lineGetDestinationAddressContext(line);
+    const address_context_t *constant    = &selected->constant_dest_addr;
 
-static void setupDestinationAddress(const dynamic_value_t   *dest_addr_selected,
-                                    const address_context_t *constant_dest_addr, address_context_t *dest_ctx,
-                                    const address_context_t *original_dest_ctx, address_context_t *src_ctx)
-{
-    switch ((tcpconnector_strategy_e) dest_addr_selected->status)
-    {
-    case kTcpConnectorStrategyFromSource:
-        addresscontextCopy(dest_ctx, src_ctx);
-        break;
-    case kTcpConnectorStrategyConstant:
-        addresscontextCopy(dest_ctx, constant_dest_addr);
-        break;
-    case kTcpConnectorStrategyFromDest:
-        addresscontextCopy(dest_ctx, original_dest_ctx);
-        break;
-    default:
-        break;
-    }
-}
-
-static void setupDestinationPort(const dynamic_value_t *dest_port_selected, const address_context_t *constant_dest_addr,
-                                 address_context_t *dest_ctx, const address_context_t *original_dest_ctx,
-                                 address_context_t *src_ctx)
-{
-    switch ((tcpconnector_strategy_e) dest_port_selected->status)
-    {
-    case kTcpConnectorStrategyFromSource:
-        addresscontextCopyPort(dest_ctx, src_ctx);
-        break;
-    case kTcpConnectorStrategyConstant:
-        addresscontextCopyPort(dest_ctx, (address_context_t *) constant_dest_addr);
-        break;
-    case kTcpConnectorStrategyFromDest:
-        addresscontextCopyPort(dest_ctx, (address_context_t *) original_dest_ctx);
-        break;
-    default:
-        break;
-    }
+    // Read both selectors before replacing the incoming destination.
+    address_context_t target = {0};
+    addresscontextCopy(&target, selectContext(selected->dest_addr_selected.status, constant, source, destination));
+    addresscontextSetPort(&target,
+                          selectContext(selected->dest_port_selected.status, constant, source, destination)->port);
+    addresscontextSetOnlyProtocol(&target, IP_PROTO_TCP);
+    addresscontextSetDomainStrategy(&target, selected->socket_options.domain_strategy);
+    addresscontextReset(destination);
+    *destination = target;
 }
 
 static const char *getSourceBindIp(const tcpconnector_socket_options_t *socket_options, char *interface_ip,
@@ -327,29 +279,10 @@ bool tcpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, 
 {
     discard resolver;
 
-    tcpconnector_tstate_t              *ts       = tunnelGetState(connector);
+    const tcpconnector_destination_t   *selected = selectDestination(tunnelGetConstState(connector));
     tcpconnector_prepared_connection_t *prepared = user_lstate;
-
-    // findout how to deal with destination address
-    address_context_t                *dest_ctx             = &(l->routing_context.dest_ctx);
-    address_context_t                *src_ctx              = &(l->routing_context.src_ctx);
-    const dynamic_value_t            *dest_addr_selected   = &ts->dest_addr_selected;
-    const dynamic_value_t            *dest_port_selected   = &ts->dest_port_selected;
-    const address_context_t          *constant_dest_addr   = &ts->constant_dest_addr;
-    uint64_t                          outbound_ip_range    = ts->outbound_ip_range;
-    tcpconnector_socket_options_t     socket_options       = getRootSocketOptions(ts);
-    const tcpconnector_destination_t *selected_destination = selectWeightedDestination(ts);
-
-    if (selected_destination != NULL)
-    {
-        dest_addr_selected = &selected_destination->dest_addr_selected;
-        dest_port_selected = &selected_destination->dest_port_selected;
-        constant_dest_addr = &selected_destination->constant_dest_addr;
-        outbound_ip_range  = selected_destination->outbound_ip_range;
-        socket_options     = getDestinationSocketOptions(selected_destination);
-    }
-
-    const bool pinned = addresscontextDestinationIsPinned(dest_ctx);
+    address_context_t                  *dest_ctx = lineGetDestinationAddressContext(l);
+    const bool                          pinned   = addresscontextDestinationIsPinned(dest_ctx);
     if (pinned && (! addresscontextIsValid(dest_ctx) || ! addresscontextHasPort(dest_ctx)))
     {
         LOGE("TcpConnector: pinned destination requires a valid address and port");
@@ -361,35 +294,21 @@ bool tcpconnectorDomainResolverPrepare(tunnel_t *resolver, tunnel_t *connector, 
         return false;
     }
 
+    // A pin fixes the endpoint and disables CIDR randomization, but still uses the selected socket settings.
     if (pinned)
-    {
         addresscontextSetDestinationPinned(dest_ctx, false);
-        // Socket/interface options remain selected, but neither a configured
-        // endpoint nor CIDR host randomization may rewrite this logical peer.
-        prepared->outbound_ip_range = 0;
-        prepared->socket_options    = socket_options;
-        return true;
-    }
-
-
-    address_context_t original_dest_ctx = {0};
-    addresscontextCopy(&original_dest_ctx, dest_ctx);
-
-    setupDestinationAddress(dest_addr_selected, constant_dest_addr, dest_ctx, &original_dest_ctx, src_ctx);
-    setupDestinationPort(dest_port_selected, constant_dest_addr, dest_ctx, &original_dest_ctx, src_ctx);
-    addresscontextSetOnlyProtocol(dest_ctx, IP_PROTO_TCP);
-    addresscontextSetDomainStrategy(dest_ctx, (enum domain_strategy) socket_options.domain_strategy);
-    addresscontextReset(&original_dest_ctx);
-
-    if (! addresscontextHasPort(dest_ctx))
+    else
     {
-        LOGE("TcpConnector: destination port is not initialized");
-        return false;
+        applyDestination(l, selected);
+        if (! addresscontextHasPort(dest_ctx))
+        {
+            LOGE("TcpConnector: destination port is not initialized");
+            return false;
+        }
     }
 
-    prepared->outbound_ip_range = outbound_ip_range;
-    prepared->socket_options    = socket_options;
-
+    prepared->outbound_ip_range = pinned ? 0 : selected->outbound_ip_range;
+    prepared->socket_options    = selected->socket_options;
     return true;
 }
 
