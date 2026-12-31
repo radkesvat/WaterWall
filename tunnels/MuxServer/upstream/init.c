@@ -1,5 +1,4 @@
 #include "structure.h"
-#include "tunnel_startup.h"
 
 void muxserverTunnelUpstreamInit(tunnel_t *t, line_t *parent_l)
 {

@@ -4,7 +4,6 @@
 #include "ProxyClientCommon/destination.h"
 #include "ProxyClientCommon/first_payload_window.h"
 #include "VlessCommon/protocol.h"
-#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum vlessclient_phase_e

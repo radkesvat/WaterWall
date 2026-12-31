@@ -1,12 +1,10 @@
 #include "GnsCommon/endpoint.h"
-#include "tunnel_startup.h"
 
 #include "GnsCommon/port.h"
 #include "GnsCommon/session.h"
 
 #include "../../session_output.h"
 #include "loggers/network_logger.h"
-#include "tunnel_progress.h"
 
 typedef struct gns_association_s gns_association_t;
 

@@ -1,6 +1,5 @@
 #include "structure.h"
 
-#include "capacity.h"
 #include "loggers/network_logger.h"
 
 ctp_handoff_budget_t *ctpHandoffBudgetCreate(size_t max_bytes, size_t max_entries)

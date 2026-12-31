@@ -1,8 +1,6 @@
 #include "ProxyClientCommon/destination.h"
 
 #include "loggers/network_logger.h"
-#include "objects/node.h"
-#include "tunnel_startup.h"
 
 static uint8_t allowedTransports(proxy_client_protocol_t protocol)
 {

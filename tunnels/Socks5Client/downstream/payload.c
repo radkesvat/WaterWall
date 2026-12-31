@@ -1,5 +1,4 @@
 #include "internal.h"
-#include "tunnel_dispatch.h"
 
 input_result_t socks5clientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {

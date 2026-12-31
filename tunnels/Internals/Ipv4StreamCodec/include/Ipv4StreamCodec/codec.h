@@ -1,6 +1,6 @@
 #pragma once
 
-#include "tunnel_input.h"
+#include "wwapi.h"
 
 typedef enum ipv4stream_validation_level_e
 {

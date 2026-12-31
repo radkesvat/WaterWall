@@ -1,8 +1,6 @@
 #pragma once
 
-#include "line.h"
-#include "local_widle_table.h"
-#include "tunnel_progress.h"
+#include "wwapi.h"
 
 enum
 {

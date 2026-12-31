@@ -1,6 +1,5 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
-#include "tunnel_startup.h"
 
 static void timeout(void *context)
 {

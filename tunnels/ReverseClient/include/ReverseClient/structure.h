@@ -2,7 +2,6 @@
 
 #include "ReverseClient/reverseclient_activation.h"
 #include "ReverseClient/reverseclient_handshake.h"
-#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef struct reverseclient_pair_s reverseclient_pair_t;

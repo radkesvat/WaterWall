@@ -4,9 +4,7 @@
 
 #include "DomainResolver/interface.h"
 
-#include "lwip/bridge_credit.h"
 #include "lwip/priv/tcp_priv.h"
-#include "net/udp_ingress.h"
 
 /*
  * ConnectionToPackets is the active-open inverse of PacketsToConnection.

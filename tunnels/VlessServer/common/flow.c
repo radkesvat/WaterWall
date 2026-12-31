@@ -1,6 +1,4 @@
 #include "internal.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
 
 /* Consume the complete first reply on every path. Its header and body share one ordinary buffer. */
 static sbuf_t *vlessserverPrependFirstResponse(line_t *l, sbuf_t *body)

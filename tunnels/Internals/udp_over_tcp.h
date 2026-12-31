@@ -1,9 +1,6 @@
 #pragma once
 
-#include "line.h"
-#include "objects/node.h"
-#include "splice_buffer.h"
-#include "tunnel_progress.h"
+#include "wwapi.h"
 
 enum
 {

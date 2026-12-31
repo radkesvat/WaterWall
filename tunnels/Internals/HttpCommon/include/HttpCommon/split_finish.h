@@ -1,8 +1,6 @@
 #pragma once
 
-#include "line.h"
-#include "tunnel.h"
-#include "tunnel_progress.h"
+#include "wwapi.h"
 
 /* The terminal wire's HTTP slot retires before its last handoff can reach
  * the transport. Keep only the companion allocation until WW reports the

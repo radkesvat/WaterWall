@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "lwip/bridge_limits.h"
 
 void ptcSetChildMtu(tunnel_t *t, uint16_t mtu)
 {

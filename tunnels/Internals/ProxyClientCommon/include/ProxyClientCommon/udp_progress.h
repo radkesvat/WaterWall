@@ -1,8 +1,6 @@
 #pragma once
 
 #include "../../../paired_pressure.h"
-#include "tunnel.h"
-#include "tunnel_admission.h"
 
 /* This timer and the live association share the carrier pressure signal.
  * If a timer sees a new hold before the carrier turn, refresh the source

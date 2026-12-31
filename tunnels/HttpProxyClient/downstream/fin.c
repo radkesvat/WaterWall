@@ -1,6 +1,5 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
-#include "tunnel_progress.h"
 void hpcFinishResponse(tunnel_t *t, line_t *l)
 {
     hpc_lstate_t *ls = lineGetState(l, t);

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "structure.h"
-#include "tunnel_flow_advanced.h"
 
 static inline bool muxclientParentShouldCloseWhenIdle(muxclient_tstate_t *ts, muxclient_lstate_t *parent_ls)
 {

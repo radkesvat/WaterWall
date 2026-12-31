@@ -2,7 +2,6 @@
 #include "AuthenticationServer/api.h"
 #include "common/policy.h"
 #include "common/snapshot.h"
-#include "wendian.h"
 
 static void pageNumber(cJSON *json, const char *key, uint64_t number)
 {

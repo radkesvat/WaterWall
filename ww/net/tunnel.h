@@ -644,6 +644,28 @@ static inline bool tunnelFinishIsDeferred(tunnel_t *self, line_t *line)
 /* Finish the named side now and retain the opposite side for a drain. */
 void tunnelCloseSide(tunnel_t *self, line_t *line, bool upstream);
 
+/* Independent root available, regardless of queued events or admission. */
+bool tunnelDispatchCanStartRoot(const line_t *line);
+
+/* Owner worker. Query admission for a linked owner before using its work.
+ * This does not enter a frame. Use tunnelRunRoot or tunnelRunCallback
+ * for independent normal-line protocol entry. */
+bool tunnelDispatchAdmitCallback(line_t *line, tunnel_t *owner);
+
+/* Owner worker. Check only expiry and Abort for an otherwise authorized
+ * operation, such as a write retry during Finish. Both helpers request
+ * Abort on expiry even before the table sweep. Neither holds a reference. */
+bool tunnelDispatchHasTime(line_t *line);
+
+/* Owner worker, normal lines only. Has close permanently sealed this
+ * output edge? A pending Init, pressure or deadline alone cannot seal it.
+ * This only observes the edge. The caller still needs normal admission. */
+bool tunnelOutputSealed(tunnel_t *self, line_t *line, bool upstream);
+
+/* Normal streams only. Look through transparent or explicitly declared
+ * relays for a sealed output. This never changes admission or Finish order. */
+bool tunnelStreamReaderGone(tunnel_t *self, line_t *line, bool upstream);
+
 /* Use when a decision depends on an open edge, including a submitted Init.
  * Requests Abort on expiry. Use tunnelOutputOpen for a pure readiness probe.
  * Ordinary forwarding already checks the edge at submission. */

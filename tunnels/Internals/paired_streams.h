@@ -1,8 +1,6 @@
 #pragma once
 
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
-#include "tunnel_progress.h"
+#include "wwapi.h"
 
 /* A paired protocol joins distinct normal lines. Sample the live destination
  * at binding and after each change. A sealed destination withdraws its hold

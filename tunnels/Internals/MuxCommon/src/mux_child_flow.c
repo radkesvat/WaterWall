@@ -1,8 +1,6 @@
 #include "MuxCommon/mux_child_flow.h"
 
-#include "line.h"
 #include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
 
 void muxHoldAdd(mux_hold_list_t *list, mux_child_flow_t *child)
 {

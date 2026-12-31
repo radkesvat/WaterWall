@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void packetgeneratorTunnelDownstreamResume(tunnel_t *t, line_t *l)
 {
     assert(tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l));

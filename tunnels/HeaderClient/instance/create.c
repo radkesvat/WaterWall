@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 tunnel_t *headerclientTunnelCreate(node_t *node)
 {
     headerclient_tstate_t settings = {0};

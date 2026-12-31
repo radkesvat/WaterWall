@@ -4,7 +4,6 @@
 #include "FallbackReplay/fallback_replay.h"
 #include "VmessCommon/record_reader.h"
 #include "replay.h"
-#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef struct vmessserver_auth_runtime_s vmessserver_auth_runtime_t;

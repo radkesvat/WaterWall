@@ -1,9 +1,6 @@
 #pragma once
 
 #include "MuxCommon/mux_limits.h"
-#include "tunnel_flow_advanced.h"
-#include "tunnel_progress.h"
-#include "tunnel_wake.h"
 
 typedef struct mux_parent_output_s
 {

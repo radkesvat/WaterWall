@@ -1,8 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
-#include "tunnel_progress.h"
 
 /* Deadlines are observed by different event workers. Use one monotonic clock,
  * independent of each loop's cached time. */

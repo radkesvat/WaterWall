@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "lwip/bridge_write.h"
 
 /*
  * A post-line TCP closer.  The normal line may be destroyed as soon as Finish

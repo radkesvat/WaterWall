@@ -12,9 +12,7 @@
 #include "HttpCommon/websocket_decoder.h"
 #include "wwapi.h"
 
-#include "internal_types/list.h"
 #include "nghttp2/nghttp2.h"
-#include "tunnel_progress.h"
 
 /* Look up a borrowed span. Only insertion of a new waiting half copies
  * the ID. Map growth moves the descriptor and keeps its bytes stable. */

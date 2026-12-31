@@ -1,7 +1,5 @@
 #include "../../Internals/paired_streams.h"
 #include "structure.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_stream.h"
 
 /* A paired line can survive an independent Finish as a drain. Both exact
  * slots must still identify this pair before any further paired delivery. */

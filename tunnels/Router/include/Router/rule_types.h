@@ -1,6 +1,5 @@
 #pragma once
 
-#include "domain_pattern.h"
 #include "geosite.h"
 
 typedef enum router_field_parse_e

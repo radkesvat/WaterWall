@@ -1,6 +1,5 @@
 #include "../../Internals/paired_streams.h"
 #include "structure.h"
-#include "tunnel_dispatch.h"
 
 static void applicationChanged(preconnectclient_spare_t *spare);
 

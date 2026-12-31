@@ -1,7 +1,6 @@
 #include "internal.h"
 
 #include "loggers/network_logger.h"
-#include "objects/users_sync.h"
 
 void authenticationclientDestroyUsers(users_t *users)
 {

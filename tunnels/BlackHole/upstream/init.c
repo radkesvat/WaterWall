@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void blackholeTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {
     blackhole_tstate_t *state = tunnelGetState(t);

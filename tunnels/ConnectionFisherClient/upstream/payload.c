@@ -1,6 +1,5 @@
 #include "../../Internals/paired_streams.h"
 #include "structure.h"
-#include "tunnel_stream.h"
 
 input_result_t connectionfisherclientTunnelUpstreamPayload(tunnel_t *t, line_t *line, input_t *input)
 {

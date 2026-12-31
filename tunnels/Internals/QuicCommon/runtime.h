@@ -2,7 +2,6 @@
 
 #include "../session_output.h"
 #include "quic_common.h"
-#include "tunnel_progress.h"
 
 enum
 {

@@ -10,12 +10,8 @@
 #include "HttpCommon/receive.h"
 #include "HttpCommon/settings.h"
 #include "HttpCommon/websocket_decoder.h"
-#include "close_drain.h"
-#include "tunnel_progress.h"
-#include "tunnel_startup.h"
 #include "wwapi.h"
 
-#include "internal_types/list.h"
 #include "nghttp2/nghttp2.h"
 
 /* Resolved once. Only stay-alive HTTP/2 needs an independent carrier. */

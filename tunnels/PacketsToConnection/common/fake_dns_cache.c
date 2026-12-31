@@ -1,7 +1,5 @@
 #include "fake_dns_internal.h"
 
-#include "loggers/dns_logger.h"
-
 static char *ptcFakeDnsDuplicateString(const char *value, uint8_t len)
 {
     char *out = memoryAllocate((size_t) len + 1U);

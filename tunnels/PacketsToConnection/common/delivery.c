@@ -1,9 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
-#include "tunnel_progress.h"
-
 static bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls)
 {
     ptc_tstate_t *state = tunnelGetState(t);

@@ -1,5 +1,4 @@
 #include "structure.h"
-#include "wloop_internal.h"
 
 #include "loggers/network_logger.h"
 

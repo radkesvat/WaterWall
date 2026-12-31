@@ -1,5 +1,4 @@
 #include "internal.h"
-#include "tunnel_startup.h"
 
 void trojanserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {

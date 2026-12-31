@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
 
 static void logHandshakeComplete(line_t *l, tlsclient_lstate_t *ls)
 {

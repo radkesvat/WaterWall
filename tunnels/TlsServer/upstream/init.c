@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_startup.h"
 
 void tlsserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {

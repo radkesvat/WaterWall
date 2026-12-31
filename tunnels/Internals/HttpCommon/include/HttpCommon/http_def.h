@@ -1,6 +1,6 @@
 #pragma once
 
-#include "net/http_methods.h"
+#include "wwapi.h"
 
 enum http_status
 {

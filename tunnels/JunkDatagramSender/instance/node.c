@@ -1,8 +1,6 @@
 #include "interface.h"
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 node_t nodeJunkDatagramSenderGet(void)
 {
     const char *type_name = "JunkDatagramSender";

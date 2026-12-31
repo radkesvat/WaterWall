@@ -1,8 +1,6 @@
 #include "structure.h"
 
-#include "capacity.h"
 #include "loggers/network_logger.h"
-#include "recovery_packet.h"
 
 enum
 {

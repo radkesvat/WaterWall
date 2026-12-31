@@ -1,7 +1,6 @@
 #include "MuxClient/parent.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_progress.h"
 
 static void muxclientDeliverDeferredChild(tunnel_t *t, line_t *child_l);
 

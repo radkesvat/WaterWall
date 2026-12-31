@@ -1,7 +1,6 @@
 #include "internal.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
 
 /* Inspect exactly the fields through the destination, leaving any body
  * in its original representation. Consume only a complete valid header. */

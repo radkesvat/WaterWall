@@ -2,7 +2,6 @@
 
 #include "AuthenticationClient/interface.h"
 #include "interface.h"
-#include "net/traffic_shaper.h"
 #include "wwapi.h"
 
 typedef struct usercontroller_lstate_s usercontroller_lstate_t;

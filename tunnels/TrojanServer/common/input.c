@@ -2,7 +2,6 @@
 
 #include "TrojanCommon/input.h"
 #include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
 
 bool trojanserverParseInitial(tunnel_t *t, line_t *l, trojanserver_lstate_t *ls, input_t *input)
 {

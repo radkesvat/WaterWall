@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void packetcounterTunnelOnStart(tunnel_t *t)
 {
     packetcounter_tstate_t *state = tunnelGetState(t);

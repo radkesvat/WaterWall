@@ -1,7 +1,5 @@
 #include "fake_dns_internal.h"
 
-#include "loggers/dns_logger.h"
-
 typedef struct ptc_dns_answer_s
 {
     uint32_t fake_addr_network;

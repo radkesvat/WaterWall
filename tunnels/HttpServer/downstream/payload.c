@@ -1,6 +1,4 @@
 #include "structure.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
 
 input_result_t httpserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {

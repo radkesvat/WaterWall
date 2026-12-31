@@ -1,8 +1,6 @@
 #pragma once
 
-#include "buffer_queue.h"
-#include "generic_sniffer.h"
-#include "line.h"
+#include "wwapi.h"
 
 /* A single large read may complete the header after a short undecided prefix. */
 enum

@@ -1,6 +1,5 @@
 #include "ProxyClientCommon/udp_progress.h"
 #include "internal.h"
-#include "tunnel_dispatch.h"
 
 void vlessclientTryCompleteTcp(tunnel_t *t, line_t *l, vlessclient_lstate_t *ls)
 {

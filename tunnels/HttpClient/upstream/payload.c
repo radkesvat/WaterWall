@@ -1,5 +1,4 @@
 #include "structure.h"
-#include "tunnel_dispatch.h"
 
 static void writeUpload(tunnel_t *t, line_t *l, sbuf_t *buf)
 {

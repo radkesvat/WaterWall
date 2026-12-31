@@ -1,6 +1,4 @@
-#include "loggers/network_logger.h"
 #include "structure.h"
-#include "wloop_internal.h"
 
 uint64_t ptcPacketSourceEpoch(tunnel_t *t, const sbuf_t *buf, bool reverse)
 {

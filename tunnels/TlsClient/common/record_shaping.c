@@ -1,8 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
 
 size_t tlsclientRecordPaddingCallback(SSL *ssl, uint8_t type, size_t plaintext_len, size_t max_padding, void *arg)
 {

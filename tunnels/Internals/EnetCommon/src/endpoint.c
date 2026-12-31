@@ -1,12 +1,10 @@
 #include "EnetCommon/endpoint.h"
-#include "tunnel_startup.h"
 
 #include "EnetCommon/driver.h"
 #include "EnetCommon/session.h"
 
 #include "../../session_output.h"
 #include "loggers/network_logger.h"
-#include "tunnel_progress.h"
 
 typedef struct enet_association_s enet_association_t;
 

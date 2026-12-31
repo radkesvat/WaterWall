@@ -1,6 +1,5 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
-#include "tunnel_dispatch.h"
 
 input_result_t vmessclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {

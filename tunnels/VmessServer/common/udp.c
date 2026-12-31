@@ -1,6 +1,4 @@
 #include "internal.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
 
 bool vmessserverUdpMember(tunnel_t *t, const vmessserver_lstate_t *client, line_t *remote)
 {

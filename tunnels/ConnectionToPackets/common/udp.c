@@ -1,9 +1,6 @@
 #include "structure.h"
 
-#include "tunnel_flow_advanced.h"
-
 #include "loggers/network_logger.h"
-#include "port_registry.h"
 
 struct udp_pcb *ctpUdpDetachCallbacksLocked(ctp_lstate_t *ls)
 {

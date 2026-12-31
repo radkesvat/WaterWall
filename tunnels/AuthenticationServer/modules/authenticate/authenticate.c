@@ -3,8 +3,6 @@
 #include "AuthenticationServer/api.h"
 
 #include "common/policy.h"
-#include "loggers/network_logger.h"
-#include "wendian.h"
 
 sbuf_t *authenticationserverAuthenticateHandle(const uint8_t correlation_id[kAuthenticationServerCorrelationIdSize],
                                                tunnel_t *t, line_t *l, authenticationserver_session_t *session,

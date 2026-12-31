@@ -1,4 +1,6 @@
 #pragma once
+
+/* Node-facing WW API. The caller chooses its logger separately. */
 #include "libc/wlibc.h"
 
 #include "wversion.h"
@@ -29,35 +31,52 @@
 
 #include "loggers/log_rate_limiter.h"
 
-#include "lwip/capacity_api.h"
-#include "lwip/engine_runtime.h"
-#include "lwip/pool_cache.h"
-
 #include "net/adapter.h"
 #include "net/async_dns.h"
 #include "net/bound_udp_socket.h"
 #include "net/close_drain.h"
 #include "net/dns_policy.h"
 #include "net/dns_strategy.h"
+#include "net/domain_pattern.h"
 #include "net/egress_pin.h"
 #include "net/generic_sniffer.h"
+#include "net/http_methods.h"
 #include "net/ipv4_packet_view.h"
+#include "net/line.h"
 #include "net/node_layer_solver.h"
 #include "net/packet_affinity.h"
 #include "net/packet_tunnel.h"
 #include "net/pipe_tunnel.h"
 #include "net/sync_dns.h"
 #include "net/tls_client_hello.h"
+#include "net/traffic_shaper.h"
 #include "net/tunnel.h"
+#include "net/tunnel_flow_advanced.h"
+#include "net/tunnel_progress.h"
+#include "net/tunnel_startup.h"
+#include "net/tunnel_stream.h"
+#include "net/udp_ingress.h"
 #include "net/wchecksum.h"
+
+#include "lwip/bridge_credit.h"
+#include "lwip/bridge_limits.h"
+#include "lwip/bridge_write.h"
+#include "lwip/capacity.h"
+#include "lwip/capacity_api.h"
+#include "lwip/engine_runtime.h"
+#include "lwip/pool_cache.h"
+#include "lwip/port_registry.h"
+#include "lwip/recovery_packet.h"
 
 #include "devices/capture/capture.h"
 #include "devices/device_flow_affinity.h"
 #include "devices/device_flow_hash.h"
+#include "devices/device_packet_checksum.h"
 #include "devices/raw/raw.h"
 #include "devices/tun/tun.h"
 #if defined(OS_WIN)
 #include "devices/tun/tun_windows_dns.h"
+#include "devices/windows_kill_switch_control.h"
 #endif
 
 #include "managers/node_manager.h"
@@ -84,3 +103,4 @@
 
 #include "objects/user_handle.h"
 #include "objects/users.h"
+#include "objects/users_sync.h"

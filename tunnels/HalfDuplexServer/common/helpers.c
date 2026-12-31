@@ -1,7 +1,5 @@
 #include "../../Internals/paired_streams.h"
 #include "structure.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_stream.h"
 
 static void serviceChanged(halfduplexserver_lstate_t *ls);
 

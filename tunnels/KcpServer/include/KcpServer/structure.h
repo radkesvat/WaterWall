@@ -4,7 +4,6 @@
 
 #include "../../../Internals/session_output.h"
 #include "KcpCommon/session.h"
-#include "tunnel_progress.h"
 
 typedef struct kcpserver_carrier_s kcpserver_carrier_t;
 typedef struct kcpserver_session_s kcpserver_session_t;

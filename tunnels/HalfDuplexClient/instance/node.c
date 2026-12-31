@@ -1,8 +1,6 @@
 #include "interface.h"
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 node_t nodeHalfDuplexClientGet(void)
 {
     const char *type_name             = "HalfDuplexClient";

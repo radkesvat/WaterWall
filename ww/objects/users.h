@@ -15,8 +15,8 @@
  *   reused until usersClear()/usersDestroy(), so stale pointers do not silently
  *   become another active user during normal removal. The explicitly unpublished
  *   last-addition rollback helper requires continuous external exclusive
- *   ownership with no pointer publication. The private users_sync.h replica
- *   transaction also recycles storage under that stronger ownership contract.
+ *   ownership with no pointer publication. The indexed replica transaction
+ *   in users_sync.h also recycles storage under that stronger ownership contract.
  * - usersAddUser() copies the supplied user into users_t-owned storage.
  *
  * Thread safety:

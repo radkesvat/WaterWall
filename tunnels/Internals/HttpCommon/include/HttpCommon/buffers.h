@@ -1,6 +1,6 @@
 #pragma once
 
-#include "buffer_pool.h"
+#include "wwapi.h"
 
 /* Use the smallest tier that fits both the frame and the entire chain's
  * required headroom. The worker's medium tier scales with its RAM profile. */

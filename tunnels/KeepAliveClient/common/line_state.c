@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void keepaliveclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 {
     discard                   reason;

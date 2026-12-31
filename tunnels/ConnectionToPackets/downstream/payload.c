@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "recovery_packet.h"
 
 /* Routing identity for one complete return packet; fragments are classified
  * only to reject them before transport parsing or worker handoff. */

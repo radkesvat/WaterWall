@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "recovery_packet.h"
 
 /*
  * One emitted IPv4 packet on its way from lwIP to the chain's packet side.

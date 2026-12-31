@@ -1,12 +1,10 @@
 /*
  * CTest: waterwall.wwapi_header_unit
- * Check wwapi.h before optional headers can supply missing declarations.
- * The portable target also compiles each header alone to catch indirect
- * imports. Leave test support out and choose a logger after both groups.
+ * Keep wwapi.h as the sole include until every node API check has run.
+ * The portable target also compiles the component headers in isolation.
  */
 #include "wwapi.h"
 
-/* Check before choosing a logger: shared API headers must not choose for us. */
 #if defined(WW_LOG_H_) || defined(LOGGER_CHOSEN) || defined(wlog) || defined(LOGD) || defined(LOGI) ||                 \
     defined(LOGW) || defined(LOGE) || defined(LOGF)
 #error "wwapi.h must not include logging headers or select a logger"
@@ -81,6 +79,9 @@ _Static_assert(_Generic(&wwLwipRuntimeGet, ww_lwip_engine_t *(*) (uint8_t): 1, d
                "wwapi.h must expose the lwIP runtime API");
 _Static_assert(_Generic(&wwLwipCapacityRegisterApi, bool (*)(tunnel_t *): 1, default: 0),
                "wwapi.h must expose lwIP stack statistics registration");
+_Static_assert(_Generic(&wwLwipBridgeCancelCredit, void (*)(ww_lwip_bridge_credit_t *, line_t *): 1, default: 0) &&
+                   _Generic(&wwLwipBridgeWriteInput, err_t (*)(struct tcp_pcb *, stream_input_t *): 1, default: 0),
+               "wwapi.h must expose TCP bridge credit and stream writes");
 _Static_assert(_Generic(&closeDrainIsActive, bool (*)(const close_drain_t *): 1, default: 0),
                "wwapi.h must expose close drains");
 _Static_assert(_Generic(&bufferreaderTakeBody, sbuf_t *(*) (buffer_reader_t *, uint32_t): 1, default: 0),
@@ -94,59 +95,69 @@ _Static_assert(_Generic(&configLexicalCheckEncoding, bool (*)(const char *, size
 
 _Static_assert(_Generic(&lineSetWatchEOFWhilePaused, void (*)(line_t *, bool): 1, default: 0),
                "wwapi.h must expose the listener EOF watch request");
+_Static_assert(_Generic(&wloopEnterOperation, void (*)(void): 1, default: 0) &&
+                   _Generic(&wloopLeaveOperation, void (*)(wloop_t *): 1, default: 0),
+               "wwapi.h must expose operation boundaries without private event layouts");
 
-/* Opt-in services must also leave logger selection to the caller. */
-#include "net/tunnel_flow_advanced.h"
+_Static_assert(_Generic(&tunnelDispatchAdmitCallback, bool (*)(line_t *, tunnel_t *): 1, default: 0),
+               "wwapi.h must expose callback admission on linked lines");
+_Static_assert(_Generic(&tunnelOutputSealed, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
+               "wwapi.h must expose output edge queries");
 
 _Static_assert(_Generic(&tunnelRequireControlInput, void (*)(tunnel_t *, line_t *, bool, bool): 1, default: 0),
-               "tunnel_flow_advanced.h must expose protocol control input");
+               "wwapi.h must expose protocol control input");
 _Static_assert(_Generic(&tunnelHoldPressure, void (*)(tunnel_t *, line_t *, bool): 1, default: 0),
-               "tunnel_flow_advanced.h must expose pressure-only holds");
+               "wwapi.h must expose pressure-only holds");
 _Static_assert(_Generic(&tunnelReleaseInputThen, void (*)(tunnel_t *, line_t *, bool, TunnelProgressFn): 1, default: 0),
-               "tunnel_flow_advanced.h must expose release completion");
+               "wwapi.h must expose release completion");
 _Static_assert(_Generic(&tunnelReleaseStartupInputThen,
                    void (*)(tunnel_t *, line_t *, TunnelProgressFn): 1,
                    default: 0),
-               "tunnel_flow_advanced.h must expose startup release completion");
+               "wwapi.h must expose startup release completion");
 _Static_assert(_Generic(&tunnelWriteDrain, tunnel_progress_t (*)(tunnel_t *, line_t *, bool): 1, default: 0),
-               "tunnel_flow_advanced.h must expose the deferred writer check");
+               "wwapi.h must expose the deferred writer check");
 _Static_assert(_Generic(&tunnelCheckListenerRead, tunnel_progress_t (*)(tunnel_t *, line_t *): 1, default: 0),
-               "tunnel_flow_advanced.h must expose the listener handoff check");
+               "wwapi.h must expose the listener handoff check");
 _Static_assert(_Generic(&tunnelConsumerPaused, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
-               "tunnel_flow_advanced.h must expose consumer pressure");
+               "wwapi.h must expose consumer pressure");
 _Static_assert(_Generic(&tunnelInputHeld, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
-               "tunnel_flow_advanced.h must expose managed input holds");
+               "wwapi.h must expose managed input holds");
 _Static_assert(_Generic(&tunnelInputGated, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
-               "tunnel_flow_advanced.h must expose input gates");
+               "wwapi.h must expose input gates");
 _Static_assert(_Generic(&tunnelInputReleasing, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
-               "tunnel_flow_advanced.h must expose pending input release");
+               "wwapi.h must expose pending input release");
 _Static_assert(_Generic(&tunnelRetryPending, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
-               "tunnel_flow_advanced.h must expose pending retries");
-
-#include "net/tunnel_startup.h"
+               "wwapi.h must expose pending retries");
 
 _Static_assert(_Generic(&tunnelSelectAndPublishTransport, uint8_t (*)(tunnel_t *, line_t *, uint8_t): 1, default: 0),
-               "tunnel_startup.h must expose transport selection and publication");
-
-#include "net/tunnel_progress.h"
+               "wwapi.h must expose transport selection and publication");
 
 _Static_assert(_Generic(((tunnel_t *) 0)->onProtocolProgress, TunnelProgressFn: 1, default: 0),
-               "tunnel.h must expose the protocol progress hook");
+               "wwapi.h must expose the protocol progress hook");
 _Static_assert(_Generic(&tunnelNotifyDelivery, bool (*)(tunnel_t *, line_t *, bool, bool): 1, default: 0),
-               "tunnel_progress.h must expose delivery notifications");
+               "wwapi.h must expose delivery notifications");
 _Static_assert(_Generic(&tunnelPressureChanged, bool (*)(tunnel_t *, line_t *, bool): 1, default: 0),
-               "tunnel_progress.h must expose the sampled pressure query");
+               "wwapi.h must expose the sampled pressure query");
 _Static_assert(_Generic(&tunnelRetainDrain, bool (*)(tunnel_t *, line_t *, tunnel_drain_t *): 1, default: 0),
-               "tunnel_progress.h must expose retained drains");
-
-#include "net/traffic_shaper.h"
+               "wwapi.h must expose retained drains");
 
 _Static_assert(_Generic(&trafficshaperPending, size_t (*)(const traffic_shaper_t *): 1, default: 0),
-               "traffic_shaper.h must expose traffic shaping");
+               "wwapi.h must expose traffic shaping");
+_Static_assert(_Generic(&tunnelStreamItemFits, bool (*)(const input_t *): 1, default: 0),
+               "wwapi.h must expose bounded stream handoffs");
+_Static_assert(_Generic(&udpIngressDrop, void (*)(udp_ingress_t **, line_t *, tunnel_t *): 1, default: 0),
+               "wwapi.h must expose UDP ingress queues");
+_Static_assert(_Generic(&domainPatternCompile, domain_pattern_t (*)(const char *, uint32_t): 1, default: 0),
+               "wwapi.h must expose domain patterns");
+_Static_assert(_Generic(&usersCommitSyncChange, void (*)(users_t *, users_sync_change_t *): 1, default: 0),
+               "wwapi.h must expose replica synchronization");
+_Static_assert(_Generic(&deviceIpv4ChecksumValidity,
+                   device_packet_checksum_validity_t (*)(const uint8_t *, uint32_t): 1,
+                   default: 0),
+               "wwapi.h must expose device checksum validity");
 
-#if defined(WW_LOG_H_) || defined(LOGGER_CHOSEN) || defined(wlog) || defined(LOGD) || defined(LOGI) ||                 \
-    defined(LOGW) || defined(LOGE) || defined(LOGF)
-#error "Optional flow headers must not include logging headers or select a logger"
+#ifndef WW_HTTP_METHOD_MAP
+#error "wwapi.h must expose HTTP methods"
 #endif
 
 #include "loggers/network_logger.h"

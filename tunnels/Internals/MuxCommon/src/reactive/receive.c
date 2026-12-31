@@ -1,7 +1,6 @@
 #include "MuxCommon/mux_line.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_dispatch.h"
 
 enum
 {

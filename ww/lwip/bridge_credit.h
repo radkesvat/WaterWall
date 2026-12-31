@@ -1,10 +1,7 @@
 #pragma once
 
-#include "wwapi.h"
-
 #include "lwip/opt.h"
-#include "net/tunnel_admission.h"
-#include "net/tunnel_dispatch.h"
+#include "net/tunnel.h"
 #include "net/tunnel_flow_advanced.h"
 #include "net/tunnel_progress.h"
 #include "net/tunnel_stream.h"

@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
 
 void realityclientReleaseApplication(tunnel_t *t, line_t *l)
 {

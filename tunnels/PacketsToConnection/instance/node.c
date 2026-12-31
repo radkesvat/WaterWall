@@ -1,8 +1,6 @@
 #include "interface.h"
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 /*
  * The mirror image of ConnectionToPackets: raw layer-3 packets enter on the
  * previous side and a layer-4 connection leaves on the next side, so this node

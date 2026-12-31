@@ -1,8 +1,6 @@
 #include "structure.h"
-#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
 
 static void speedtestclientWriteU16(uint8_t *ptr, uint16_t value)
 {

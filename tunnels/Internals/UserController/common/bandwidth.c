@@ -1,8 +1,5 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
-#include "tunnel_admission.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
 
 static void usercontrollerLogOversize(const usercontroller_direction_t *direction, log_rate_limiter_report_t report)
 {

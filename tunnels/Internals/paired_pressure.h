@@ -1,6 +1,5 @@
 #pragma once
 
-#include "line.h"
 #include "paired_streams.h"
 
 /* There is one association, already recorded by the protocol. The

@@ -43,11 +43,6 @@ void wloopInvokeControlCallback(wloop_t *loop, wloop_callback_root_cb cb, void *
 /* Require a valid WIO. A NULL write callback is an ordinary no-op. */
 void wloopInvokeWriteCallback(wio_t *io);
 
-/* A synchronous write, direct traversal or cleanup can outlive a nested
- * callback. Save its loop independently of anything the callback can free. */
-void wloopEnterOperation(void);
-/* A lifecycle hook without an attached loop still owes one leave. */
-void wloopLeaveOperation(wloop_t *loop);
 void wloopRequestBoundary(wloop_t *loop);
 
 static inline sbuf_t *wioGetTcpReadBuffer(wio_t *io)

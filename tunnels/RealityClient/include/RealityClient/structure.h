@@ -2,7 +2,6 @@
 
 #include "RealityCommon/reality_v2.h"
 #include "TlsClient/interface.h"
-#include "tunnel_startup.h"
 #include "wwapi.h"
 
 typedef struct realityclient_tstate_s

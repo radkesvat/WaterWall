@@ -1,7 +1,6 @@
 #include "MuxCommon/mux_line.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
 
 static void observe(mux_pressure_queue_t *peak, mux_pressure_queue_t sample)
 {

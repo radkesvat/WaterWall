@@ -1,9 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_admission.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_progress.h"
 
 static void keepaliveclientProbeExpired(local_idle_item_t *item);
 

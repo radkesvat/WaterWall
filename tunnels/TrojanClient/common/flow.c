@@ -1,6 +1,5 @@
 #include "ProxyClientCommon/udp_progress.h"
 #include "internal.h"
-#include "tunnel_dispatch.h"
 
 static void sendDueRequest(tunnel_t *t, line_t *l)
 {

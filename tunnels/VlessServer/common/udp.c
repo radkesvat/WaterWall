@@ -1,8 +1,5 @@
 #include "../../Internals/paired_pressure.h"
 #include "internal.h"
-#include "tunnel_admission.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
 
 static line_t *vlessserverGetOrCreateUdpRemoteLine(tunnel_t *t, line_t *client_l, vlessserver_lstate_t *client_ls)
 {

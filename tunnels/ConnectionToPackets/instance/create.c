@@ -1,10 +1,8 @@
 #include "structure.h"
-#include "tunnel_startup.h"
 
 #include "DomainResolver/interface.h"
 
 #include "loggers/network_logger.h"
-#include "lwip/bridge_limits.h"
 
 static void initializeTunnelCallbacks(tunnel_t *t)
 {

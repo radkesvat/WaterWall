@@ -1,6 +1,4 @@
 #include "structure.h"
-#include "tunnel_flow_advanced.h"
-#include "tunnel_startup.h"
 
 void reverseserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
 {

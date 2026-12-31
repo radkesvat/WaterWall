@@ -1,8 +1,6 @@
 #pragma once
 
 #include "Ipv4StreamCodec/input.h"
-#include "buffer_queue.h"
-#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum streamtopackets_packet_validation_level_e

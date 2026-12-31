@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_progress.h"
 
 typedef enum realityserver_read_result_e
 {

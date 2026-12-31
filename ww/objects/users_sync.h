@@ -2,7 +2,7 @@
 
 #include "users.h"
 
-/* Private indexed replication transaction. Only for a freshly imported or
+/* Indexed replication transaction. Only for a freshly imported or
  * copied replica, with exclusive external ownership from prepare through
  * commit/discard. The owner exposes handles, never pointers, and makes all
  * subsequent structural changes through this interface. This lets a replica

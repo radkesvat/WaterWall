@@ -5,12 +5,8 @@
 #include "policy.h"
 #include "store_internal.h"
 #include "structure.h"
-#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
-#include "wendian.h"
 
 sbuf_t *authenticationserverCreateResponseFrame(line_t *l, uint8_t response_type,
                                                 const uint8_t  correlation_id[kAuthenticationServerCorrelationIdSize],

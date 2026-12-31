@@ -1,7 +1,6 @@
 #pragma once
 
 #include "DomainResolver/interface.h"
-#include "net/udp_ingress.h"
 #include "wwapi.h"
 
 enum udp_connector_dynamic_value_status

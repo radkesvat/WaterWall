@@ -1,6 +1,5 @@
 #include "../../Internals/proxy_stream.h"
 #include "internal.h"
-#include "tunnel_dispatch.h"
 
 /* Direct TCP and the independent UDP carrier submit startup bytes as
  * soon as they are valid. No Est or application queue is required. */

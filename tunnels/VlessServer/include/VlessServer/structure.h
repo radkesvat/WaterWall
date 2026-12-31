@@ -2,7 +2,6 @@
 
 #include "FallbackReplay/fallback_replay.h"
 #include "VlessCommon/protocol.h"
-#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum vlessserver_line_kind_e

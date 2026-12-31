@@ -1,5 +1,4 @@
 #include "structure.h"
-#include "tunnel_startup.h"
 
 void halfduplexclientTunnelUpstreamInit(tunnel_t *t, line_t *main)
 {

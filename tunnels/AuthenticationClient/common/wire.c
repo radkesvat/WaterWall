@@ -2,8 +2,6 @@
 
 #include "../../Internals/AuthenticationCommon/codec.h"
 #include "loggers/network_logger.h"
-#include "tunnel_stream.h"
-#include "wendian.h"
 
 static const char *authenticationclientRequestTypeName(uint8_t request_type)
 {

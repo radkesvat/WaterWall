@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void httpserverLinestateInitialize(httpserver_lstate_t *ls, tunnel_t *t, line_t *l)
 {
     *ls = (httpserver_lstate_t) {.tunnel        = t,

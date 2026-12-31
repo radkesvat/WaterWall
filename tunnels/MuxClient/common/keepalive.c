@@ -1,7 +1,6 @@
 #include "MuxClient/parent.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_progress.h"
 
 static void muxclientKeepaliveExpired(local_idle_item_t *item);
 

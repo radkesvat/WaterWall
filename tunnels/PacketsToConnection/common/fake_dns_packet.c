@@ -1,7 +1,5 @@
 #include "fake_dns_internal.h"
 
-#include "loggers/dns_logger.h"
-
 bool ptcFakeDnsOwnsDestination(tunnel_t *t, const ip4_addr_p_t *dest)
 {
     const ptc_fake_dns_t *dns = &((ptc_tstate_t *) tunnelGetState(t))->fake_dns;

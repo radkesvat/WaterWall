@@ -1,5 +1,4 @@
 #include "codec.h"
-#include "wendian.h"
 
 #include <brotli/decode.h>
 #include <brotli/encode.h>

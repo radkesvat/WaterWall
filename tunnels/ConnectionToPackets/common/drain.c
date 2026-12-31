@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "lwip/bridge_write.h"
 
 /*
  * Finishing a TCP flow that still owes the peer bytes.

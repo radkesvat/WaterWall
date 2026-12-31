@@ -2,8 +2,6 @@
 
 #include "DomainResolver/interface.h"
 #include "DomainResolver/transport.h"
-#include "tunnel_progress.h"
-#include "tunnel_startup.h"
 #include "wwapi.h"
 
 typedef enum domainresolver_phase_e

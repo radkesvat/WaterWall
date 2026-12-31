@@ -1,7 +1,5 @@
 #include "ledger.h"
 
-#include "loggers/network_logger.h"
-
 static int authenticationclientCompareEntries(const void *left, const void *right);
 
 static authenticationclient_accounting_entry_t *authenticationclientCatchupEntry(authenticationclient_tstate_t *ts,

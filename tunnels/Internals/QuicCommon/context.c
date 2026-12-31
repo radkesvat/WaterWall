@@ -1,8 +1,6 @@
 #include "runtime.h"
-#include "tunnel_startup.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
 
 quic_context_t *quicGetContext(tunnel_t *t, line_t *l)
 {

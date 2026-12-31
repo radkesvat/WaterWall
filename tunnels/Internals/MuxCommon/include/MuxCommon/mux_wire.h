@@ -1,7 +1,6 @@
 #ifndef MUX_COMMON_MUX_WIRE_H_
 #define MUX_COMMON_MUX_WIRE_H_
 
-#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef uint32_t mux_length_t;

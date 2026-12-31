@@ -1,8 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "lwip/bridge_write.h"
-#include "port_registry.h"
 
 /*
  * Clears every callback lwIP could still use to reach this line state. Once this

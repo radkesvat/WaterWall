@@ -1,8 +1,5 @@
 #include "../../Internals/paired_streams.h"
-#include "loggers/network_logger.h"
 #include "structure.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_stream.h"
 
 static sbuf_t *makeDownloadIntro(halfduplexclient_pair_t *pair)
 {

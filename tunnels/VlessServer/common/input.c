@@ -1,5 +1,4 @@
 #include "internal.h"
-#include "tunnel_dispatch.h"
 
 void vlessserverResumeInput(tunnel_t *t, line_t *client)
 {

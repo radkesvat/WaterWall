@@ -4,7 +4,6 @@
 #include "ProxyClientCommon/destination.h"
 #include "ProxyClientCommon/first_payload_window.h"
 #include "TrojanCommon/protocol.h"
-#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum trojanclient_phase_e

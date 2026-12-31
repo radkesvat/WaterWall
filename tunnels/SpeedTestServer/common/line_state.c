@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void speedtestserverLinestateInitialize(speedtestserver_lstate_t *ls, tunnel_t *t)
 {
     speedtestserver_tstate_t *state = tunnelGetState(t);

@@ -1,7 +1,5 @@
 #include "../../Internals/paired_streams.h"
 #include "internal.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
 
 /* Each active destination contributes once to the carrier hold. Its
  * contribution is removed at detachment even if the wake is canceled. */

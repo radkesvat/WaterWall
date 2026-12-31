@@ -1,8 +1,4 @@
 #include "structure.h"
-#include "tunnel_flow_advanced.h"
-
-#include "loggers/network_logger.h"
-#include "net/tunnel_admission.h"
 
 input_result_t packetstostreamTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {

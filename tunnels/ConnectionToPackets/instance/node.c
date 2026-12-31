@@ -1,8 +1,6 @@
 #include "interface.h"
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 /*
  * A layer-4 connection enters and raw layer-3 packets leave, so this node operates
  * across both layer groups (kNodeLayer3 | kNodeLayer4 with layer_group_next_node = kNodeLayer3

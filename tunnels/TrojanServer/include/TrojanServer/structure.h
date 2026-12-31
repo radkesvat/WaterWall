@@ -2,7 +2,6 @@
 
 #include "FallbackReplay/fallback_replay.h"
 #include "TrojanCommon/protocol.h"
-#include "tunnel_progress.h"
 #include "wwapi.h"
 
 /* Each remote owns its immutable key; the client map borrows it until detach.

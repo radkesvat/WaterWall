@@ -1,7 +1,5 @@
 #include "internal.h"
 #include "loggers/network_logger.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_progress.h"
 
 uint64_t hpcNow(line_t *l)
 {

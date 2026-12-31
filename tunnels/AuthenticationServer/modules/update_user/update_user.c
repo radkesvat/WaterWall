@@ -1,8 +1,6 @@
 #include "modules/update_user/update_user.h"
 #include "AuthenticationServer/audit.h"
 
-#include "loggers/network_logger.h"
-
 static const char *authenticationserverUsersUpdateResultError(users_update_result_t result)
 {
     switch (result)

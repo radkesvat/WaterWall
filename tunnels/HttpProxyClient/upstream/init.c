@@ -1,5 +1,4 @@
 #include "internal.h"
-#include "tunnel_flow_advanced.h"
 
 void httpproxyclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {

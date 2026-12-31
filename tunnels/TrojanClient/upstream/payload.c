@@ -1,6 +1,5 @@
 #include "../../Internals/proxy_stream.h"
 #include "internal.h"
-#include "tunnel_dispatch.h"
 
 #include "TrojanCommon/output.h"
 

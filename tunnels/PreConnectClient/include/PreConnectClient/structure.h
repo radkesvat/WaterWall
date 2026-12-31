@@ -1,6 +1,5 @@
 #pragma once
 
-#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef struct preconnectclient_spare_s preconnectclient_spare_t;

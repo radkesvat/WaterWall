@@ -19,7 +19,6 @@
 #include "modules/update_user/update_user.h"
 
 #include "modules/dispatcher.h"
-#include "wendian.h"
 
 static const authenticationserver_module_t kAuthenticationServerModules[] = {
     {

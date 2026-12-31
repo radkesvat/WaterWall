@@ -1,7 +1,5 @@
 #include "transport.h"
 
-#include "loggers/network_logger.h"
-
 bool httpclientSendBytesUp(tunnel_t *t, line_t *l, const void *data, uint32_t len)
 {
     httpclient_lstate_t *ls = lineGetState(l, t);

@@ -1,7 +1,5 @@
 #include "ProxyClientCommon/udp_progress.h"
 #include "internal.h"
-#include "tunnel_admission.h"
-#include "tunnel_dispatch.h"
 
 /* Authenticate the length before inspecting the complete bounded envelope.
  * Keep both in the delivered input until the header has been accepted. */

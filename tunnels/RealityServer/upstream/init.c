@@ -1,6 +1,5 @@
 #include "../../Internals/paired_pressure.h"
 #include "structure.h"
-#include "tunnel_startup.h"
 
 void realityserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {

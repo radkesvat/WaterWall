@@ -1,5 +1,4 @@
 #include "transport.h"
-#include "tunnel_dispatch.h"
 
 #include "http_base64.h"
 #include "loggers/network_logger.h"

@@ -1,7 +1,6 @@
 #pragma once
 #include "interface.h"
 #include "structure.h"
-#include "tunnel_dispatch.h"
 
 /* Small shared state accessors; callers own session/line lifetime. */
 static inline uint64_t hpsNowMs(const hps_session_t *s)

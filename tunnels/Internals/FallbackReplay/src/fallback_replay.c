@@ -1,10 +1,5 @@
 #include "FallbackReplay/fallback_replay.h"
 
-#include "tunnel_admission.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
-#include "wfrand.h"
-
 static fallback_replay_result_e scheduleBatch(fallback_replay_t *replay, tunnel_t *owner, line_t *line,
                                               LineTaskFnNoBuf task)
 {

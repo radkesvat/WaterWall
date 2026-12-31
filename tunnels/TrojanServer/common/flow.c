@@ -1,8 +1,5 @@
 #include "TrojanCommon/input.h"
 #include "internal.h"
-#include "tunnel_admission.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
 
 void trojanserverScheduleInput(trojanserver_lstate_t *client)
 {

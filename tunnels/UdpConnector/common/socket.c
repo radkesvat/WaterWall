@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "net/tunnel_dispatch.h"
 
 #if defined(UDPCONNECTOR_TEST_HOOKS)
 bool g_udpconnector_test_interface_fallback;

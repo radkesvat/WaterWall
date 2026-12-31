@@ -1,7 +1,6 @@
 #include "snapshot.h"
 
 #include "AuthenticationServer/api.h"
-#include "wfrand.h"
 
 void authenticationserverSnapshotRelease(authenticationserver_tstate_t *ts, authenticationserver_session_t *session)
 {

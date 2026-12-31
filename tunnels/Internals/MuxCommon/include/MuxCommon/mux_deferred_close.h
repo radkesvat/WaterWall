@@ -1,6 +1,6 @@
 #pragma once
 
-#include "tunnel.h"
+#include "wwapi.h"
 
 typedef void (*MuxDeferredCloseFn)(tunnel_t *t, line_t *line);
 

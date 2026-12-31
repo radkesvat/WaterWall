@@ -1,5 +1,4 @@
 #include "internal.h"
-#include "tunnel_dispatch.h"
 
 #include "TrojanCommon/output.h"
 

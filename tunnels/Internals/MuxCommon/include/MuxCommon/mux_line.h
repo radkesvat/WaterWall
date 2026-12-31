@@ -6,7 +6,6 @@
 #include "MuxCommon/reactive/encode.h"
 #include "MuxCommon/reactive/pressure.h"
 #include "MuxCommon/reactive/retention.h"
-#include "tunnel_progress.h"
 
 typedef struct mux_line_s mux_line_t;
 typedef struct mux_writer_wait_s mux_writer_wait_t;

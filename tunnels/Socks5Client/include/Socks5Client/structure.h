@@ -2,8 +2,6 @@
 
 #include "DomainResolver/interface.h"
 #include "SocksAddress/address_codec.h"
-#include "tunnel_progress.h"
-#include "tunnel_startup.h"
 #include "wwapi.h"
 
 typedef enum socks5client_protocol_e

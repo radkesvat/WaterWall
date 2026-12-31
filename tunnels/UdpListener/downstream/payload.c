@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 static void recordReply(tunnel_t *t, line_t *line, uint64_t sent_ms)
 {
     udplistener_lstate_t *ls = lineGetState(line, t);

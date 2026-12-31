@@ -3,9 +3,7 @@
 #include "interface.h"
 #include "wwapi.h"
 
-#include "lwip/bridge_credit.h"
 #include "lwip/priv/tcp_priv.h"
-#include "net/udp_ingress.h"
 
 typedef struct ptc_udp_flow_key_s
 {

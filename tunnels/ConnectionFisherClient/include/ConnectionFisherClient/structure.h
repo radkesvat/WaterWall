@@ -1,6 +1,5 @@
 #pragma once
 
-#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum connectionfisherclient_role_e

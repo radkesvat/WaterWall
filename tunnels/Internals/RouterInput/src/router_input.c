@@ -1,8 +1,6 @@
 #include "RouterInput/router_input.h"
 
-#include "generic_sniffer.h"
 #include "loggers/network_logger.h"
-#include "splice_buffer.h"
 
 enum
 {

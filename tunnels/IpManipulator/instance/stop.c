@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 static tunnel_t *ipmanipulatorUnchainedTlsChild(tunnel_t *t)
 {
     ipmanipulator_tstate_t *ts    = tunnelGetState(t);

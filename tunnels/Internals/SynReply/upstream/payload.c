@@ -1,7 +1,6 @@
 #include "interface.h"
 #include "structure.h"
 
-#include "devices/device_packet_checksum.h"
 #include "loggers/network_logger.h"
 
 enum

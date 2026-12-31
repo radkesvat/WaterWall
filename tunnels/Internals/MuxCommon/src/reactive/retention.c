@@ -1,7 +1,6 @@
 #include "MuxCommon/mux_line.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_dispatch.h"
 
 /* WW reports Payload charges only. A control can change pressure without
  * changing this charge. The binding outlives its CID and Mux slot so a

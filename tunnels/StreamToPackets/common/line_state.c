@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 /*
  * Only stream lines carry StreamToPackets line state. The chain's persistent
  * worker packet lines are pure forwarding targets for this tunnel: they get no

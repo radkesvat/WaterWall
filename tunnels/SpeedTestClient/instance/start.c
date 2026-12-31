@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 static void speedtestclientStartHello(void *userdata)
 {
     line_t                   *l     = userdata;

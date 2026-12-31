@@ -1,4 +1,3 @@
-#include "node_layer_solver.h"
 #include "structure.h"
 
 #include "loggers/network_logger.h"

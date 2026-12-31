@@ -1,8 +1,6 @@
 #pragma once
 
 #include "interface.h"
-#include "net/tunnel_progress.h"
-#include "net/udp_ingress.h"
 #include "wwapi.h"
 
 typedef enum udplistener_source_kind_e

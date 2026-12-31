@@ -1,8 +1,5 @@
 #include "structure.h"
 
-#ifdef OS_WIN
-#include "devices/windows_kill_switch_control.h"
-#endif
 #include "loggers/network_logger.h"
 
 void tundeviceTunnelOnStart(tunnel_t *t)

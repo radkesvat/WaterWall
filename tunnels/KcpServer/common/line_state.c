@@ -1,7 +1,4 @@
 #include "structure.h"
-#include "tunnel_startup.h"
-
-#include "loggers/network_logger.h"
 
 void kcpserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
 {

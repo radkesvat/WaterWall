@@ -1,7 +1,6 @@
 #include "MuxCommon/credit/packed.h"
 
 #include "MuxCommon/mux_wire.h"
-#include "splice_buffer.h"
 
 bool muxPackedCharge(size_t bytes, uint16_t padding, size_t *charge)
 {

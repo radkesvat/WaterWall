@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void preconnectclientTunnelOnStart(tunnel_t *t)
 {
     /* Each worker fills its own pool; the counters are owner-worker state. */

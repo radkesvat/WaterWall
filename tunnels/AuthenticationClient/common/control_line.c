@@ -1,8 +1,6 @@
 #include "internal.h"
-#include "tunnel_progress.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_dispatch.h"
 
 static void authenticationclientClearSessionLocked(authenticationclient_tstate_t *ts);
 

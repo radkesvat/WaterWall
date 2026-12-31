@@ -1,7 +1,5 @@
 #include "runtime.h"
 
-#include "loggers/network_logger.h"
-
 void quicReleaseActiveApplication(quic_context_t *context)
 {
     if (context->active_application != NULL)

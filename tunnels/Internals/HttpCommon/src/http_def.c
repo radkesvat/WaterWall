@@ -1,5 +1,4 @@
 #include "HttpCommon/http_def.h"
-#include "wlibc.h"
 
 const char *httpStatusReasonPhrase(int status)
 {

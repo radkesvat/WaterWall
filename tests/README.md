@@ -96,10 +96,12 @@ explains required jobs, manual selections and test reports.
   derive record capacity from `tunnelQueuedEventSize()`. A custom Payload
   binding cannot enlarge the WW control allowance. Use real empty Payloads
   for large normal backlogs. The packet burst exercises separate rules.
-- [Public headers](unittests/base/wwapi_header_test.c) run as
-  `waterwall.wwapi_header_unit`. Compile each header separately without
-  precompilation or unity builds so a neighboring source cannot supply
-  the feedback, advanced flow or traffic shaper declarations.
+- The [public header fixture](unittests/base/wwapi_header_test.c) runs as
+  `waterwall.wwapi_header_unit`. It checks the node API through `wwapi.h`
+  alone before selecting a logger. The [compile probes](unittests/portable_contract_tests.cmake)
+  check component headers in isolation and keep private dispatch helpers out
+  of `wwapi.h`. Disable precompiled headers and unity builds for this target
+  so another source cannot supply a missing declaration.
 - The [external-node fixture](unittests/external_node_abi.cmake) runs as
   `waterwall.external_node_abi_v3_unit`. Keep the module header-only. The
   host supplies its input operations explicitly so the library can consume

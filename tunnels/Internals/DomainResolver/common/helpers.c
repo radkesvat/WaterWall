@@ -2,9 +2,6 @@
 
 #include "loggers/dns_logger.h"
 #include "loggers/network_logger.h"
-#include "tunnel_admission.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
 
 static const char *domainresolverCopyDomainForLog(const address_context_t *dest_ctx, char domain[256])
 {

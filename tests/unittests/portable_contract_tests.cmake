@@ -64,7 +64,10 @@ function(_waterwall_probe_header header exposed)
   target_sources(wwapi_header_test PRIVATE "${probe}")
 endfunction()
 
-foreach(header IN ITEMS wwapi.h net/tunnel.h net/tunnel_flow.h)
+_waterwall_probe_header(wwapi.h traffic_shaper_t
+  tunnel_dispatch_entry_t input_storage_t lineNeighbor
+  tunnelDispatchQuiesce tunnelDispatchDrain tunnelStagePipeInput dispatchRecordFailure)
+foreach(header IN ITEMS net/tunnel.h net/tunnel_flow.h)
   _waterwall_probe_header("${header}" TunnelProgressFn
     tunnelWriteDrain tunnel_drain_t traffic_shaper_t)
 endforeach()

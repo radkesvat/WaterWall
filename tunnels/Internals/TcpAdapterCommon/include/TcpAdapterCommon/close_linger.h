@@ -1,7 +1,6 @@
 #pragma once
 
-#include "line.h"
-#include "local_widle_table.h"
+#include "wwapi.h"
 
 static inline bool tcpAdapterShouldLingerOnClose(const line_t *line, bool linger_on_normal_close)
 {

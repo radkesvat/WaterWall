@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 /* Both parsers lend a NUL-terminated field. The response echoes the
  * configured token, so the client must have offered that exact spelling. */
 bool httpserverOffersWebSocketSubprotocol(const char *value, const char *expected)

@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "lwip/bridge_write.h"
 
 void ptcAckQueuePushBack(ptc_lstate_t *ls, uint32_t total)
 {

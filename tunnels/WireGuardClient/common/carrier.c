@@ -1,6 +1,5 @@
 #include "loggers/network_logger.h"
 #include "structure.h"
-#include "tunnel_flow_advanced.h"
 
 void wireguardclientCarrierProgress(tunnel_t *t, line_t *line)
 {

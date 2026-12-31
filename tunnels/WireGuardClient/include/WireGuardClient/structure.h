@@ -3,7 +3,6 @@
 #include "WireGuardClient/interface.h"
 #include "WireGuardCommon/dispatch.h"
 #include "WireGuardCommon/engine.h"
-#include "tunnel_progress.h"
 
 enum
 {

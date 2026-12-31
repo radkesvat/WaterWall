@@ -2,7 +2,6 @@
 #include "DomainResolver/interface.h"
 #include "ProxyClientCommon/first_payload_window.h"
 #include "VmessCommon/record_reader.h"
-#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef enum vmessclient_protocol_e

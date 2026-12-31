@@ -1,7 +1,6 @@
 #pragma once
 
 #include "Ipv4StreamCodec/codec.h"
-#include "line.h"
 
 enum
 {

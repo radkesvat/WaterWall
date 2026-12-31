@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 tunnel_t *keepaliveserverTunnelCreate(node_t *node)
 {
     tunnel_t *t = tunnelCreate(node, 0, sizeof(keepaliveserver_lstate_t));

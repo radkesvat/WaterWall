@@ -1,7 +1,5 @@
 #include "internal.h"
 
-#include "loggers/network_logger.h"
-
 void vmessclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
 {
     vmessclient_lstate_t *ls = lineGetState(l, t);

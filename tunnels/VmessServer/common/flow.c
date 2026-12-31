@@ -1,8 +1,6 @@
 #include "../../Internals/paired_pressure.h"
 #include "internal.h"
 #include "loggers/network_logger.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
 
 static bool vmessserverDrainResponse(tunnel_t *t, line_t *line, bool admitted);
 

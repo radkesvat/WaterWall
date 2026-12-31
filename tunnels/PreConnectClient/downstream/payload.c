@@ -1,5 +1,4 @@
 #include "structure.h"
-#include "tunnel_stream.h"
 
 input_result_t preconnectclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 {

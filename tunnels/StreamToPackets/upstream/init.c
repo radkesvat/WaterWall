@@ -1,6 +1,4 @@
 #include "structure.h"
-#include "tunnel_flow_advanced.h"
-#include "tunnel_startup.h"
 
 /* Return packets can be selected on any worker. Only the owner may
  * read the live carrier, so publish availability through the registry. */

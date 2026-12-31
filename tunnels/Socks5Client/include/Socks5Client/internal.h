@@ -4,7 +4,6 @@
 #include "ProxyClientCommon/destination.h"
 #include "SocksAddress/socks5.h"
 #include "structure.h"
-#include "tunnel_flow_advanced.h"
 
 static inline proxy_client_protocol_t socks5clientTargetProtocol(socks5client_protocol_t protocol)
 {

@@ -1,7 +1,5 @@
 #include "Ipv4StreamCodec/codec.h"
 
-#include "wchecksum.h"
-
 _Static_assert(kMaxAllowedPacketLength >= IP_HLEN && kMaxAllowedPacketLength <= UINT16_MAX,
                "IPv4 stream packet bound must fit the wire length");
 

@@ -1,7 +1,6 @@
 #include "DomainResolver/interface.h"
 #include "internal.h"
 #include "loggers/network_logger.h"
-#include "tunnel_startup.h"
 
 tunnel_t *httpproxyclientTunnelCreate(node_t *node)
 {

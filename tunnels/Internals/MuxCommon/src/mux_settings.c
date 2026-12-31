@@ -1,7 +1,6 @@
 #include "MuxCommon/mux_settings.h"
 
 #include "loggers/network_logger.h"
-#include "node_builder/config_policy.h"
 
 const char *muxNodeLabel(const node_t *node)
 {

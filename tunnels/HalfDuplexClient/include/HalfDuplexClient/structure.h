@@ -1,7 +1,5 @@
 #pragma once
 
-#include "tunnel_flow_advanced.h"
-#include "tunnel_progress.h"
 #include "wwapi.h"
 
 enum

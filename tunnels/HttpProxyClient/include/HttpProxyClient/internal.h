@@ -1,8 +1,6 @@
 #pragma once
 #include "interface.h"
 #include "structure.h"
-#include "tunnel_flow_advanced.h"
-#include "tunnel_progress.h"
 
 /* Only accepted framed responses keep one of these kinds until the
  * last fixed byte or the empty line after the chunk trailers. */

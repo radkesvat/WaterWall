@@ -1,7 +1,6 @@
 #include "internal.h"
 
 #include "ProxyClientCommon/destination.h"
-#include "loggers/network_logger.h"
 
 void vmessclientTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {

@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
 
 #ifdef WW_STREAMTOPACKETS_SELECTION_TEST_SEAM
 void streamtopacketsBeforeRetainTestSeam(void);

@@ -6,8 +6,6 @@
 #include "WireGuardCommon/engine.h"
 #include "WireGuardCommon/prefix.h"
 #include "WireGuardServer/interface.h"
-#include "base/internal_types/list.h"
-#include "tunnel_progress.h"
 
 typedef struct ingress_s ingress_t;
 typedef struct server_s  server_t;

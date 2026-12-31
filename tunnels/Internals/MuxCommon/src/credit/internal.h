@@ -2,7 +2,6 @@
 #include "MuxCommon/credit/packed.h"
 #include "MuxCommon/credit/parent.h"
 #include "loggers/network_logger.h"
-#include "tunnel_progress.h"
 
 /* Work, feedback, releases and closing deadlines are independent. An
  * inactive CID never participates in a pump walk. */

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "nghttp2/nghttp2.h"
-#include "tunnel_progress.h"
 #include "wwapi.h"
 
 typedef struct h2_data_item_s h2_data_item_t;

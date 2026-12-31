@@ -150,6 +150,12 @@ WW_EXPORT wloop_t *wloopCreate(int flags DEFAULT(WLOOP_FLAG_AUTO_FREE), buffer_p
 // WARN: Forbid to call wloopDestroy if WLOOP_FLAG_AUTO_FREE set.
 WW_EXPORT void wloopDestroy(wloop_t **pp);
 
+/* A synchronous write, direct traversal or cleanup can outlive a nested
+ * callback. Save its loop independently of anything the callback can free. */
+void wloopEnterOperation(void);
+/* A lifecycle hook without an attached loop still owes one leave. */
+void wloopLeaveOperation(wloop_t *loop);
+
 /* Owner-local wakeup for component-inventoried work. Accepted entries run FIFO
  * in a bounded snapshot captured before polling on a subsequent outer turn.
  * Never inline. A false result (including duplicate submission or closed

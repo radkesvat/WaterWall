@@ -1,6 +1,4 @@
 #include "WireGuardServer/structure.h"
-#include "tunnel_flow_advanced.h"
-#include "tunnel_startup.h"
 
 /* Worker 0 chooses an ingress using the synchronized snapshot. The
  * normal line itself can only be sampled by its ingress worker. */

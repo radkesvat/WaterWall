@@ -1,6 +1,5 @@
 #include "MuxCommon/mux_settings.h"
 #include "internal.h"
-#include "tunnel_dispatch.h"
 
 enum
 {

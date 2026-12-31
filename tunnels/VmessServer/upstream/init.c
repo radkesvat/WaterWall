@@ -1,6 +1,5 @@
 #include "auth.h"
 #include "internal.h"
-#include "tunnel_startup.h"
 
 void vmessserverTunnelUpstreamInit(tunnel_t *t, line_t *line)
 {

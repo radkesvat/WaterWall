@@ -1,6 +1,6 @@
 #pragma once
 
-#include "tunnel.h"
+#include "wwapi.h"
 
 /* Owner-worker state embedded in a child. Links borrow the containing state;
  * membership is a local pressure reason, independent of peer pressure. Unlink before detaching or destroying the child.

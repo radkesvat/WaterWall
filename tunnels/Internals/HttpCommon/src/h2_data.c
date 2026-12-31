@@ -1,7 +1,5 @@
 #include "HttpCommon/h2_data.h"
 
-#include "loggers/network_logger.h"
-
 struct h2_data_item_s
 {
     sbuf_t         *payload;

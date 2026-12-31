@@ -1,7 +1,6 @@
 #pragma once
 
-#include "line.h"
-#include "tunnel_progress.h"
+#include "wwapi.h"
 
 /* Stable node-owned policy shared by all borrowed frontend lines. */
 typedef struct fallback_replay_config_s

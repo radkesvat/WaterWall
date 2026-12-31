@@ -1,8 +1,6 @@
 #include "interface.h"
 #include "internal.h"
 
-#include "loggers/network_logger.h"
-
 node_t nodeSocks5ClientGet(void)
 {
     const char *type_name         = "Socks5Client";

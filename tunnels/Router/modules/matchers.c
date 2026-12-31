@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 #include "modules/attributes/attributes.h"
 #include "modules/destination_domain/destination_domain.h"
 #include "modules/destination_ip/destination_ip.h"

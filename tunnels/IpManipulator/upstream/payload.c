@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 #include "tricks/echsnitrick/trick.h"
 #include "tricks/firstsni/trick.h"
 #include "tricks/overlapsni/trick.h"

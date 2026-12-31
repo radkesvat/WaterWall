@@ -1,6 +1,6 @@
 #pragma once
 
-#include "wendian.h"
+#include "wwapi.h"
 
 #define HTTP2_MAGIC       "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 #define HTTP2_MAGIC_LEN   (sizeof(HTTP2_MAGIC) - 1)

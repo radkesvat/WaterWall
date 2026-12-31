@@ -2,8 +2,6 @@
 #include "TcpAdapterCommon/close_linger.h"
 
 #include "loggers/network_logger.h"
-#include "net/tunnel_dispatch.h"
-#include "net/tunnel_flow_advanced.h"
 
 static const char *adapterName(const tcp_adapter_t *ls)
 {

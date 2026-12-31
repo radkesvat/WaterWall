@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 static bool tlsclientHostnameBytesAreValid(const uint8_t *hostname, uint32_t hostname_length)
 {
     if (hostname == NULL || hostname_length == 0 || hostname_length > kTlsClientMaxSniLength)

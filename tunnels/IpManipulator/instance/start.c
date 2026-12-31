@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 static void ipmanipulatorStartUnchainedHelper(tunnel_t *helper)
 {
     if (helper != NULL && tunnelGetChain(helper) == NULL)

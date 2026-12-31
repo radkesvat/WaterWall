@@ -1,7 +1,6 @@
 #include "structure.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_startup.h"
 
 void authenticationserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
 {

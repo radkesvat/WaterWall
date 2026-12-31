@@ -1,6 +1,5 @@
 #include "../../Internals/paired_streams.h"
 #include "internal.h"
-#include "tunnel_dispatch.h"
 
 #include "loggers/network_logger.h"
 

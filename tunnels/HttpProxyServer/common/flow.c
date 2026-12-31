@@ -1,5 +1,4 @@
 #include "internal.h"
-#include "tunnel_flow_advanced.h"
 
 /* Every turn belongs to the proxy slot. It can submit more work without
  * another proxy callback reentering its parser or changing its route. */

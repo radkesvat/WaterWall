@@ -1,6 +1,6 @@
 #pragma once
 
-#include "tunnel_input.h"
+#include "wwapi.h"
 
 enum
 {

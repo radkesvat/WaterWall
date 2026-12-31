@@ -1,7 +1,6 @@
 #include "peer_store.h"
 
 #include "WireGuardCommon/prefix.h"
-#include "loggers/network_logger.h"
 
 static bool wireguardCommonAllowedIpMatches(const wireguard_allowed_ip_t *allowed, const ip_addr_t *ipaddr)
 {

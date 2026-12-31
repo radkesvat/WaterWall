@@ -1,7 +1,6 @@
 #include "../common/transport.h"
 
 #include "loggers/network_logger.h"
-#include "tunnel_flow_advanced.h"
 
 /* A resumed WebSocket body belongs to the preceding library batch.
  * Finish it before admitting new HTTP/2 DATA into the decoder. */

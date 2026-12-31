@@ -3,7 +3,6 @@
 
 #include "GnsCommon/engine.h"
 #include "GnsCommon/port.h"
-#include "buffer_budget.h"
 #include "loggers/network_logger.h"
 
 enum

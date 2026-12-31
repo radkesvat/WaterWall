@@ -2,9 +2,6 @@
 #include "DomainResolver/structure.h"
 
 #include "loggers/dns_logger.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
-#include "wloop_internal.h"
 
 enum
 {

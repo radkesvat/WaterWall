@@ -1,7 +1,6 @@
 #pragma once
 
-#include "tunnel.h"
-#include "tunnel_admission.h"
+#include "wwapi.h"
 
 /* A request or first reply adds a bounded header to one stream piece.
  * Keep a larger suffix on the cursor so another Payload can never pass it. */

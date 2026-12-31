@@ -1,6 +1,6 @@
 #pragma once
 
-#include "tunnel.h"
+#include "wwapi.h"
 
 typedef enum proxy_client_protocol_e
 {

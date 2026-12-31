@@ -1,8 +1,6 @@
 #include "policy.h"
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void authenticationserverLinestateInitialize(authenticationserver_lstate_t *ls, buffer_pool_t *pool)
 {
     *ls = (authenticationserver_lstate_t) {.response_queue = bufferqueueCreate(kAuthenticationServerResponseQueueCap),

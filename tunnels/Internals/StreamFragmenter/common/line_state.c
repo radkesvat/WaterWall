@@ -1,5 +1,4 @@
 #include "structure.h"
-#include "tunnel_flow_advanced.h"
 
 void streamfragmenterLinestateInitialize(streamfragmenter_lstate_t *ls, tunnel_t *t, line_t *l)
 {

@@ -1,7 +1,5 @@
 #include "structure.h"
 
-#include "loggers/network_logger.h"
-
 void tcplistenerTunnelOnStart(tunnel_t *t)
 {
     tcplistener_tstate_t *state   = tunnelGetState(t);

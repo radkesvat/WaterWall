@@ -1,6 +1,5 @@
 #include "KcpCommon/session.h"
 #include "../../session_output.h"
-#include "buffer_budget.h"
 #include "loggers/network_logger.h"
 
 // A complete record can have up to 256 fragments. Its remaining pieces

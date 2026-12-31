@@ -2,8 +2,6 @@
 
 #include "HttpCommon/buffers.h"
 #include "HttpCommon/output.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_flow_advanced.h"
 
 /* WW can settle a queued piece after HTTP has retired. The slot detaches
  * this record at cleanup. Its final settlement then releases it. */

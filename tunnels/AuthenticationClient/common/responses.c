@@ -1,5 +1,4 @@
 #include "internal.h"
-#include "wendian.h"
 
 #include "loggers/network_logger.h"
 

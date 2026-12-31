@@ -2,7 +2,6 @@
 
 #include "ReverseClient/reverseclient_handshake.h"
 #include "RouterInput/router_input.h"
-#include "domain_pattern.h"
 #include "wwapi.h"
 
 enum sniffrouter_classify_result_e
