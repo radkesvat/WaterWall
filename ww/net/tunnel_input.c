@@ -1,5 +1,6 @@
 #include "splice_stream.h"
 #include "tunnel_dispatch_internal.h"
+#include "tunnel_stream.h"
 
 /* A delivered suffix moves into the callback by value. The newest
  * segment needs no allocation unless it survives this turn. */
@@ -359,7 +360,7 @@ static bool hasPipeBody(const input_t *view, const input_segment_t *item, size_t
 
 static bool oversizedBacking(const sbuf_t *buf)
 {
-    return ! sbufIsSplice(buf) && sbufGetQueueCharge(buf) > 2U * kTunnelPayloadHandoffBytes &&
+    return ! sbufIsSplice(buf) && sbufGetQueueCharge(buf) > kTunnelStreamHandoffCharge &&
            sbufGetLength(buf) <= kTunnelPayloadHandoffBytes;
 }
 
@@ -390,7 +391,8 @@ static size_t pipeAssemblyCharge(const buffer_pool_t *pool, size_t bytes, size_t
     const uint16_t    padding = bufferpoolGetLargeBufferPadding(pool);
     if (bufferpoolGetSpliceBufferPadding(pool) < padding || ! pipeCharge(pool, bytes, append, &charge) ||
         ! bufferpoolQueryBestFit(pool, bytes, padding, &fit) || fit.allocation_charge > SIZE_MAX - charge ||
-        max(charge, fit.allocation_charge) > limit)
+        max(charge, fit.allocation_charge) > limit ||
+        (bytes <= kTunnelPayloadHandoffBytes && fit.allocation_charge > kTunnelStreamHandoffCharge))
         return 0;
     return charge + fit.allocation_charge;
 }
@@ -434,6 +436,22 @@ bool streamReserveTake(stream_input_t *stream, size_t n)
     }
     view->take_size = n;
     return true;
+}
+
+sbuf_t *streamTakeBody(input_t *input, uint16_t header)
+{
+    const sbuf_t *head   = firstItem(input)->buf;
+    const size_t  length = sbufGetLength(head);
+    const size_t  limit  = tunnelStreamBodyLimit(input->line, head, header);
+    if (length <= limit && sbufGetQueueCharge(head) <= kTunnelStreamHandoffCharge)
+        return inputTake(input);
+    if (! length)
+    {
+        lineReuseBuffer(input->line, inputTake(input));
+        buffer_pool_t *pool = lineGetBufferPool(input->line);
+        return tunnelStreamBuffer(pool, 0, bufferpoolGetLargeBufferPadding(pool));
+    }
+    return streamTakeBytes(inputStream(input), min(length, limit));
 }
 
 sbuf_t *streamTakeBytes(stream_input_t *stream, size_t n)

@@ -411,7 +411,7 @@ fail:
  * Require WW to compact it before passing it on to another receiver. */
 static bool trafficshaperNeedsRange(const input_t *input, size_t bytes)
 {
-    return bytes && (bytes < inputLength(input) || inputCharge(input) > 2U * kTunnelPayloadHandoffBytes);
+    return bytes && (bytes < inputLength(input) || inputCharge(input) > kTunnelStreamHandoffCharge);
 }
 
 static sbuf_t *trafficshaperTake(traffic_shaper_t *shaper, input_t *input, size_t bytes)

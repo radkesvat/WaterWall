@@ -455,7 +455,7 @@ static stripe_delivery_t stripeSend(stripe_session_t *s, unsigned index, sbuf_t 
     const bool upstream = stripeOutputUpstream(s->tunnel, kSessionCarrier);
     assert(! tunnelPayloadPending(line, upstream));
     // A small DATA record can still occupy an oversized pool allocation.
-    if (sbufGetQueueCharge(buf) > 2U * kTunnelPayloadHandoffBytes)
+    if (sbufGetQueueCharge(buf) > kTunnelStreamHandoffCharge)
         buf = stripeCanonicalCopy(s, buf);
     if (tunnelSubmitPayload(s->tunnel, line, upstream, buf, NULL, NULL) == kTunnelPayloadRefused)
     {

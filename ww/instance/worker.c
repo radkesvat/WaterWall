@@ -433,6 +433,10 @@ bool workerTryCreateBufferPool(worker_t *worker)
     static_assert(SMALL_BUFFER_SIZE <= MEDIUM_BUFFER_SIZE_RAM_HIGH &&
                       MEDIUM_BUFFER_SIZE_RAM_HIGH <= LARGE_BUFFER_SIZE_RAM_HIGH,
                   "High-memory worker buffers must satisfy small <= medium <= large");
+    static_assert(LARGE_BUFFER_SIZE_RAM_LOW <= kTunnelPayloadHandoffBytes &&
+                      LARGE_BUFFER_SIZE_RAM_HIGH <= kTunnelPayloadHandoffBytes &&
+                      SPLICE_PAYLOAD_LIMIT <= kTunnelPayloadHandoffBytes,
+                  "Worker stream reads must fit a single handoff");
     assert(worker != NULL);
     assert(worker->buffer_pool == NULL);
 

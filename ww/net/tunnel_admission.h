@@ -5,8 +5,11 @@
 
 enum
 {
-    // Stream producers leave space for framing. Datagram boundaries are indivisible.
-    kTunnelPayloadHandoffBytes = 1U << 20
+    // Bound a new stream handoff independently of the line budget. Only
+    // prepends in reserved headroom can accompany a full body. A small
+    // suffix can retain much more storage than its length suggests.
+    kTunnelPayloadHandoffBytes = 1U << 20,
+    kTunnelStreamHandoffCharge = 2U << 20
 };
 
 /* Use checked submission for accounting or completion. Ordinary forwarding

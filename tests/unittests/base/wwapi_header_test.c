@@ -145,6 +145,15 @@ _Static_assert(_Generic(&trafficshaperPending, size_t (*)(const traffic_shaper_t
                "wwapi.h must expose traffic shaping");
 _Static_assert(_Generic(&tunnelStreamItemFits, bool (*)(const input_t *): 1, default: 0),
                "wwapi.h must expose bounded stream handoffs");
+_Static_assert(_Generic(&tunnelStreamBufferFits, bool (*)(const sbuf_t *): 1, default: 0),
+               "wwapi.h must expose framed stream handoff limits");
+_Static_assert(_Generic(&streamTakeHandoff, sbuf_t *(*) (stream_input_t *): 1, default: 0),
+               "wwapi.h must expose bounded stream extraction");
+_Static_assert(_Generic(&streamTakeBody, sbuf_t *(*) (input_t *, uint16_t): 1, default: 0) &&
+                   _Generic(&tunnelPrependStreamHeader,
+                       sbuf_t *(*) (tunnel_t *, line_t *, sbuf_t *, uint16_t): 1,
+                       default: 0),
+               "wwapi.h must expose bounded opening frames");
 _Static_assert(_Generic(&udpIngressDrop, void (*)(udp_ingress_t **, line_t *, tunnel_t *): 1, default: 0),
                "wwapi.h must expose UDP ingress queues");
 _Static_assert(_Generic(&domainPatternCompile, domain_pattern_t (*)(const char *, uint32_t): 1, default: 0),
