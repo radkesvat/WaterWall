@@ -636,9 +636,16 @@ static void caseFinishObservation(twf_worker_env_t *env)
         twfRequire(tunnelFinishIsDeferred(path[kB], line) && drain.settlements == 1 && ! drain.success &&
                        admission.settlements == 1 && admission.delivered == ! retire,
                    "discarded Finish held its observer until an unrelated drain or reported success");
+        // Each surviving drain queues its own action. They share one worker queue entry.
+        wloopEnterOperation();
         if (! retire)
             tunnelCompleteFinish(path[kC], line);
         tunnelCompleteFinish(path[kB], line);
+        twfRequire(! line->backlog_count && lineRunnableEventCount(line) == (retire ? 1U : 2U) &&
+                       tunnelDispatchHasRunnableEntries(line) && ! tunnelDispatchCanStartBatch(line) &&
+                       twfWorkerRunnableCount(env) == 1,
+                   "close actions alone must schedule the line once and prevent a new batch");
+        wloopLeaveOperation(env->loop);
         checkDeath(line);
     }
     path[kC]->fnInitU    = initUp;
@@ -674,6 +681,9 @@ static void releaseBeforeRetirement(void *ctx)
     twfRequire(line == outer_line && ! lineCanStartWork(line, path[kB]), "a retained wake admitted new work");
     checkProtectedState(path[kB], line);
     tunnelReleaseUpstreamInput(path[kB], line);
+    twfRequire(! linePayloadParked(line, true) && tunnelDispatchHasRunnableEntries(line) &&
+                   lineRunnableEventCount(line) == 1,
+               "only x can run before the waiting transition or Finish");
 }
 
 static void caseParkedTransition(twf_worker_env_t *env)
@@ -704,7 +714,8 @@ static void caseParkedTransition(twf_worker_env_t *env)
         }
         tunnelPrevDownstreamEst(path[kC], other_line);
         twfRequire(! events.len && ! lineRunnableEventCount(outer_line) &&
-                       outer_line->backlog_count == (mode == 3 ? 3U : 2U) &&
+                       ! tunnelDispatchHasRunnableEntries(outer_line) && linePayloadParked(outer_line, true) &&
+                       tunnelDispatchCanStartBatch(outer_line) && outer_line->backlog_count == (mode == 3 ? 3U : 2U) &&
                        ! wloopDeferPending(&env->worker.dispatch.wake) && ! lineCanStartWork(outer_line, path[kB]) &&
                        outer_line->close_deadline_ms == (request_close ? clock_ms + GSTATE.line_close_timeout_ms : 0),
                    "cleanup skipped held input, spun while blocked or lost its deadline");

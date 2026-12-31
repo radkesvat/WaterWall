@@ -477,12 +477,12 @@ static void setDispatchQueue(line_t *line, struct list_head *queue)
 void dispatchSchedule(worker_t *worker, line_t *line)
 {
     // The current turn rotates on return. Only Abort can take the link
-    // sooner, even if cancellation changes the runnable count again.
+    // sooner, even if cancellation changes which events can run.
     if (line->servicing || line->aborting)
         return;
 
     tunnel_dispatch_t *dispatch = &worker->dispatch;
-    if (line->runnable_event_count)
+    if (lineHasRunnableEvents(line))
     {
         setDispatchQueue(line, &dispatch->runnable);
         if (! wloopDeferPending(&dispatch->wake))
@@ -799,7 +799,6 @@ void dispatchScheduleAction(line_t *line, line_dispatch_slot_t *slot)
     if (! slot->action.next)
     {
         list_add_tail(&slot->action, queueHead(&line->actions));
-        ++line->runnable_event_count;
         dispatchSchedule(getCurrentWorker(), line);
     }
 }
@@ -809,7 +808,6 @@ static void removeAction(line_t *line, line_dispatch_slot_t *slot)
     if (slot->action.next)
     {
         dispatchUnlink(&slot->action);
-        --line->runnable_event_count;
         dispatchSchedule(getCurrentWorker(), line);
     }
 }
@@ -1498,7 +1496,7 @@ static bool canEnter(const tunnel_dispatch_entry_t *event)
     const tunnel_dispatch_frame_t *active = getCurrentWorker()->dispatch.active;
     line_t                        *line   = event->line;
     bool                           up     = event->upstream;
-    if ((! active || active->callback || active->forwarding_pair) && line->runnable_event_count)
+    if ((! active || active->callback || active->forwarding_pair) && lineHasRunnableEvents(line))
         return false;
     if (active && (active->line != line || active->cleaning))
         return false;
@@ -1735,8 +1733,7 @@ static void serviceAction(line_t *line)
     if (line->aborting)
         return;
 
-    if (slot->cancel_drain && ! slot->init_held &&
-        (slot->finish != kSlotFinishNone || (! slot->input[0].runnable && ! slot->input[1].runnable)))
+    if (slot->cancel_drain && ! slot->init_held && (slot->finish != kSlotFinishNone || ! slotHasEligibleInput(slot)))
     {
         retireSlot(t, line, false);
         return;
@@ -1768,7 +1765,7 @@ static size_t serviceLine(worker_t *worker)
 {
     tunnel_dispatch_t *dispatch = &worker->dispatch;
     line_t            *line     = list_first_entry(&dispatch->runnable, line_t, dispatch_link);
-    assert(! line->servicing && ! line->aborting && line->runnable_event_count &&
+    assert(! line->servicing && ! line->aborting && lineHasRunnableEvents(line) &&
            line->dispatch_queue == &dispatch->runnable);
     enterLine(line);
     line->servicing = true;

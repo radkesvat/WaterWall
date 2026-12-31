@@ -834,7 +834,7 @@ static void caseSharedProgress(twf_worker_env_t *env)
     twfRequire(tunnelYieldUpstreamProducer(owner, line) == kTunnelFlowWaiting &&
                    tunnelYieldWriter(owner, line, false) == kTunnelFlowWaiting &&
                    tunnelRequestTurn(owner, line, true, false) && ! events.len && twfLineRefCount(line) == 2 &&
-                   ! lineRunnableEventCount(line),
+                   ! lineRunnableEventCount(line) && ! tunnelDispatchHasRunnableEntries(line),
                "arming progress retained a job reference or created a flow event");
     wloopLeaveOperation(env->loop);
     twfRequire(events.len == 6 && progress_turns == 4 && strchr(events.seq, 'd') && strchr(events.seq, 'p') &&

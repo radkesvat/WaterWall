@@ -1341,6 +1341,8 @@ static input_result_t submitBeforeHandoff(tunnel_t *t, line_t *l, input_t *incom
             discard observeUp(t, l, incoming);
         else
             discard observeDown(t, l, incoming);
+        twfRequire(lineRunnableEventCount(l) == 2 && tunnelDispatchHasRunnableEntries(l),
+                   "C's ready transition and the later Payload must both count during delivery");
         return kInputReady;
     }
     sbuf_t *buf = inputTake(incoming);
@@ -1441,7 +1443,8 @@ static void caseReceiverPromotion(twf_worker_env_t *env)
     tunnelPrevDownstreamEst(path[kB], other_line);
     tunnelNextUpstreamPayload(path[kB], other_line, payload(other_line, 'y'));
     tunnelPrevDownstreamPayload(path[kD], other_line, payload(other_line, 'z'));
-    twfRequire(! events.len && lineRunnableEventCount(other_line) == 5, "wrong runnable count across two receivers");
+    twfRequire(! events.len && lineRunnableEventCount(other_line) == 5 && twfWorkerRunnableCount(env) == 1,
+               "three replies and two Est events should give their line one worker turn");
     wloopLeaveOperation(env->loop);
 
     twfRequireEqualText(events.seq, "rehxkeyz", "the reopened input or handoff lost its original position");
@@ -2340,7 +2343,8 @@ static void armPacketBypass(tunnel_t *relay, line_t *packet)
 static void bypassFromProgress(tunnel_t *relay, line_t *packet)
 {
     twfRequire(tunnelNotified(relay, packet, true, kNotifyTurn) &&
-                   tunnelNotifyPending(relay, packet, true, kNotifyIdle) && lineRunnableEventCount(packet) == 1,
+                   tunnelNotifyPending(relay, packet, true, kNotifyIdle) && lineRunnableEventCount(packet) == 1 &&
+                   ! tunnelDispatchCanStartBatch(packet),
                "packet bypass did not run between the event pass and its suffix");
     // This turn has no incoming direction. Its upstream output must
     // precede the queued input and survive the relay's retirement.
@@ -2352,6 +2356,11 @@ static input_result_t receiveAfterPacketBypass(tunnel_t *t, line_t *packet, inpu
 {
     sbuf_t *buf = inputTake(input);
     twfRequire(! t->next, "packet entered a relay after it bypassed itself in the progress hook");
+    // The line is off the worker queue during delivery. Only h has a successor.
+    const size_t remaining = events.len == 0 ? 1 : 0;
+    twfRequire(lineRunnableEventCount(packet) == remaining &&
+                   tunnelDispatchHasRunnableEntries(packet) == (remaining != 0),
+               "packet readiness did not follow the undelivered suffix");
     discard consume(packet, buf);
     return kInputReady;
 }

@@ -87,6 +87,10 @@ static void caseOpeningFailure(twf_worker_env_t *env)
         refuse_entry = mode == kNoDeadline;
         wloopInvokeControlCallback(env->loop, rejectFromControl, line);
         refuse_entry = false;
+        // The upload stays queued until the rejection action or Abort cancels it.
+        twfRequire(lineRunnableEventCount(line) == (mode == kNoDeadline ? 1U : 2U) &&
+                       tunnelDispatchHasRunnableEntries(line),
+                   "the pending upload and its rejection action were not counted independently");
         twfRequire(! admission.settlements && tunnelOpenFailure(path[kB], line) == kLineFailureNone,
                    "rejection interrupted its terminal source");
         if (mode == kExpire)

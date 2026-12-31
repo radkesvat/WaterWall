@@ -1,8 +1,7 @@
 #include "line.h"
 #include "line_task_internal.h"
 #include "node_layer_solver.h"
-#include "tunnel_dispatch.h"
-#include "tunnel_route_internal.h"
+#include "tunnel_dispatch_internal.h"
 
 #include "loggers/internal_logger.h"
 #include "wloop_internal.h"
@@ -284,11 +283,11 @@ void lineUnref(line_t *l)
         abortProgramNow(1);
     }
     assert(! l->dispatch_queue && ! l->dispatch_link.next && ! l->dispatch_link.prev && ! l->servicing);
-    assert(lineRunnableEventCount(l) == 0 && l->backlog_count == 0 && l->close_item == NULL &&
-           l->pending_init == NULL && l->default_budget.used.charge == 0 && l->directions[0].queued.charge == 0 &&
+    assert(! lineHasRunnableEvents(l) && l->backlog_count == 0 && l->close_item == NULL && l->pending_init == NULL &&
+           l->default_budget.used.charge == 0 && l->directions[0].queued.charge == 0 &&
            l->directions[1].queued.charge == 0 && ! l->blocked_inputs);
 
-    assert(l->progress_slots.next == NULL || list_empty(&l->progress_slots));
+    assert(! queueHasEntries(&l->progress_slots));
 
     /* Every line pool in a chain has one item geometry and one shared master.
      * Pool zero is therefore stable allocator metadata even when the line's

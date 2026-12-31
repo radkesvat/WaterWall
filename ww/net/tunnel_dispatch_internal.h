@@ -72,8 +72,8 @@ typedef struct tunnel_input_s
 {
     input_storage_t  delivered;
     struct list_head queued;
-    size_t           pending, payloads;
-    size_t           runnable, parked;
+    size_t           pending, payloads, parked;
+    bool             eligible; // The head Payload or Finish can compete for delivery.
     uint8_t          gates;
     bool             local_paused, consumer_paused;
     bool             resume_input, drainable;
@@ -159,6 +159,19 @@ static inline line_dispatch_slot_t *bindDispatchSlot(line_t *line, tunnel_t *t)
 static inline tunnel_input_t *slotInput(line_t *line, const tunnel_t *t, bool upstream)
 {
     return &dispatchSlot(line, t)->input[upstream];
+}
+
+/* During service the line is off the worker queue but may still have work. */
+static inline bool lineHasRunnableEvents(const line_t *line)
+{
+    if (line->is_packet_line)
+        return queueHasEntries(&line->events);
+    return queueHasEntries(&line->ready_receivers) || queueHasEntries(&line->actions);
+}
+
+static inline bool slotHasEligibleInput(const line_dispatch_slot_t *slot)
+{
+    return slot->input[0].eligible || slot->input[1].eligible;
 }
 
 static inline bool inputHeld(const tunnel_input_t *input)

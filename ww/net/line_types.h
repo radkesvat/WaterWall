@@ -99,15 +99,14 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     uint8_t has_mark : 1;               // A routing mark was assigned, even if all its bytes are zero.
 
     // Dispatch follows the same path through final cleanup, even after the creator retires.
-    tunnel_t                 *creator;              // Tunnel that opened this line. NULL on raw and packet lines.
-    tunnel_t                 *pending_init;         // Sole fresh successor awaiting ordered Init.
-    size_t                    backlog_count;        // All queued entries, including parked input, share one reference.
-    size_t                    runnable_event_count; // Queued deliveries and cleanup, excluding blocked input.
-    struct list_node          dispatch_link;        // At most one worker queue per line.
-    struct list_head         *dispatch_queue;       // Runnable, parked, pending Abort or NULL while unlinked.
-    struct list_head          events;               // All queued events, in submission order.
-    struct list_head          ready_receivers;      // Normal slots ordered by their earliest eligible event.
-    struct list_head          actions;              // Input discards and competing closes.
+    tunnel_t                 *creator;         // Tunnel that opened this line. NULL on raw and packet lines.
+    tunnel_t                 *pending_init;    // Sole fresh successor awaiting ordered Init.
+    size_t                    backlog_count;   // Queued event records, including parked input, share one reference.
+    struct list_node          dispatch_link;   // At most one worker queue per line.
+    struct list_head         *dispatch_queue;  // Runnable, parked, pending Abort or NULL while unlinked.
+    struct list_head          events;          // All queued events, in submission order.
+    struct list_head          ready_receivers; // Normal slots ordered by their earliest eligible event.
+    struct list_head          actions;         // Due actions run before events and use no backlog records.
     uint64_t                  next_sequence;
     uint64_t                  close_deadline_ms;
     struct local_idle_item_s *close_item;
@@ -133,7 +132,6 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
 /* The host computes this cache-aligned offset using the private dispatch layout. */
 size_t lineStateOffset(uint16_t slot_count);
 
-static inline size_t lineRunnableEventCount(const line_t *line)
-{
-    return line->runnable_event_count;
-}
+/* Exact diagnostic snapshot with owner or exclusive access. Walks normal-line
+ * queues on demand. Use tunnelDispatchHasRunnableEntries() for readiness. */
+size_t lineRunnableEventCount(const line_t *line);

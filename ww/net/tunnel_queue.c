@@ -124,6 +124,47 @@ bool tunnelReceiverPayloadPending(tunnel_t *self, line_t *line, bool upstream)
     return tunnelReceiverPayloadCount(self, line, upstream) != 0;
 }
 
+static size_t queueLength(const struct list_head *queue)
+{
+    if (! queueHasEntries(queue))
+        return 0;
+    size_t                  count = 0;
+    const struct list_node *node;
+    list_for_each(node, queue)
+    {
+        ++count;
+    }
+    return count;
+}
+
+size_t lineRunnableEventCount(const line_t *line)
+{
+    if (line->is_packet_line)
+        return line->backlog_count;
+
+    size_t count = queueLength(&line->actions);
+    if (! queueHasEntries(&line->ready_receivers))
+        return count;
+
+    const struct list_node *node;
+    list_for_each(node, &line->ready_receivers)
+    {
+        const line_dispatch_slot_t *slot = list_entry(node, line_dispatch_slot_t, ready);
+        count += queueLength(&slot->controls);
+        if (slot->candidate->transition)
+            ++count;
+
+        // All eligible Payloads count together. A trailing Finish waits for the last one.
+        for (unsigned up = 0; up < 2; ++up)
+        {
+            const tunnel_input_t *input = &slot->input[up];
+            if (input->eligible)
+                count += input->payloads ? input->payloads : 1;
+        }
+    }
+    return count;
+}
+
 size_t tunnelQueuedEventSize(void)
 {
     return sizeof(tunnel_dispatch_entry_t);
@@ -255,7 +296,7 @@ static tunnel_dispatch_entry_t *receiverCandidate(const line_dispatch_slot_t *sl
     for (unsigned up = 0; up < 2; ++up)
     {
         const tunnel_input_t *input = &slot->input[up];
-        if (! input->runnable)
+        if (! input->eligible)
             continue;
         tunnel_dispatch_entry_t *head = list_first_entry(&input->queued, tunnel_dispatch_entry_t, channel);
         if (! first || head->sequence < first->sequence)
@@ -271,13 +312,6 @@ static void refreshReceiver(line_t *line, line_dispatch_slot_t *slot)
     tunnel_dispatch_entry_t *first = receiverCandidate(slot);
     if (slot->candidate == first)
         return;
-
-    // Inputs and ordinary controls count every runnable record. A
-    // transition is runnable exactly while it is the candidate.
-    if (slot->candidate && slot->candidate->transition)
-        --line->runnable_event_count;
-    if (first && first->transition)
-        ++line->runnable_event_count;
 
     dispatchUnlink(&slot->ready);
     slot->candidate = first;
@@ -306,21 +340,16 @@ static void refreshInput(line_t *line, line_dispatch_slot_t *slot, bool upstream
 
     // A gate alone cannot delay Finish. A successor's Init can, even
     // when the final input has already moved to that successor.
-    size_t runnable = 0;
-    if (! freshSlot(line, slot->target))
-    {
-        if (input->payloads)
-            runnable = held || (upstream && slot->hold_uploads) ? 0 : input->payloads;
-        else if (input->finish && ! slot->init_held)
-            runnable = 1;
-    }
-    line->runnable_event_count = line->runnable_event_count - input->runnable + runnable;
-    input->runnable            = runnable;
+    if (freshSlot(line, slot->target))
+        input->eligible = false;
+    else if (input->payloads)
+        input->eligible = ! held && ! (upstream && slot->hold_uploads);
+    else
+        input->eligible = input->finish && ! slot->init_held;
 
     // Both neighbors may leave with eligible input still at this slot.
     // If replay blocks again, neither parked Finish can drive cleanup.
-    if (slot->cancel_drain && ! slot->init_held && ! slot->cleaning && ! line->aborting && ! runnable &&
-        ! slot->input[! upstream].runnable)
+    if (slot->cancel_drain && ! slot->init_held && ! slot->cleaning && ! line->aborting && ! slotHasEligibleInput(slot))
         dispatchScheduleAction(line, slot);
 }
 
@@ -406,7 +435,6 @@ static void linkReceiverEvent(line_dispatch_slot_t *slot, tunnel_dispatch_entry_
     else
     {
         list_add_tail(&entry->channel, queueHead(&slot->controls));
-        ++line->runnable_event_count;
         if (entry->kind == kTunnelFlowInit)
             line->pending_init = entry->start;
     }
@@ -439,7 +467,6 @@ static void unlinkReceiverEvent(line_dispatch_slot_t *slot, tunnel_dispatch_entr
     else
     {
         list_del(&entry->channel);
-        --line->runnable_event_count;
         if (entry->kind == kTunnelFlowInit)
             line->pending_init = NULL;
     }
@@ -482,9 +509,7 @@ tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event)
     const bool            up   = entry->upstream;
     line_dispatch_slot_t *slot = bindDispatchSlot(line, entry->start);
     ++slot->input[up].pending;
-    if (line->is_packet_line)
-        ++line->runnable_event_count;
-    else
+    if (! line->is_packet_line)
         linkReceiverEvent(slot, entry);
     dispatchSchedule(worker, line);
     // A producer can reach high water while parked on pressure alone.
@@ -515,7 +540,6 @@ void dispatchUnlinkEvent(tunnel_dispatch_entry_t *entry, bool transfer)
             --stats->count;
             stats->charge -= entry->cost.charge;
         }
-        --line->runnable_event_count;
         resetIdlePacketSlot(line, slot);
     }
     else

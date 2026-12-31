@@ -4,7 +4,7 @@
 bool tunnelDispatchHasRunnableEntries(const line_t *line)
 {
     discard dispatchWorker(line);
-    return lineRunnableEventCount(line) != 0;
+    return lineHasRunnableEvents(line);
 }
 
 bool tunnelDispatchCanStartBatch(const line_t *line)
@@ -16,7 +16,7 @@ bool tunnelDispatchCanStartBatch(const line_t *line)
     // flow handlers and other lines still have to wait for this return.
     return dispatchAdmitsNormal(worker) && lineIsAlive(line) && ! line->aborting &&
            (! frame || (frame->callback && frame->line == line)) && ! dispatch->driving &&
-           lineRunnableEventCount(line) == 0;
+           ! lineHasRunnableEvents(line);
 }
 
 buffer_budget_cost_t lineDrainableCost(const line_t *line, bool upstream)
@@ -140,7 +140,7 @@ static uint16_t readyNotifications(line_t *line, line_dispatch_slot_t *slot, boo
         flags &= dispatchMayRun(line, t, true) ? input->drain_notify : 0;
     if (line->pending_init)
         flags &= ~kNotifyInit;
-    if (lineRunnableEventCount(line))
+    if (lineHasRunnableEvents(line))
         flags &= ~kNotifyIdle;
     if ((flags & (kNotifyDelivery | kNotifyDeliveryOrParked)) && tunnelDeliveryPending(line, up))
     {

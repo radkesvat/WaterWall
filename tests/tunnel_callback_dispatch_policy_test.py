@@ -47,7 +47,7 @@ DISPATCH_NAME = (
     r"kInput(?:Block|Hold|Replay|Callback|AllGates)|lineNeighbor|lineInput(?:Transport|IsStream|IsDatagram)|"
     r"dispatch(?:Input\w+|ResumeInput|ApplyInputResult)|"
     r"dispatchFlow\w*|dispatchMayRun|dispatchProducerHeld|dispatchSetInputGate|"
-    r"dispatchCancelWakes|dispatchAdmitsNormal|inputDrainable|"
+    r"dispatchCancelWakes|dispatchAdmitsNormal|lineHasRunnableEvents|slotHasEligibleInput|inputDrainable|"
     r"dispatch(?:Worker|Schedule(?:Action)?|Abort|FailInput|RecordFailure|CountFailure|ReportFailures|RequestBoundary|IsPressure|Notify)|"
     r"dispatch(?:FirstEvent|Enqueue|Unlink(?:Event)?|ReleaseBindings)|"
     r"dispatchUpdate(?:Input|ProducerLimits)|"
@@ -55,7 +55,7 @@ DISPATCH_NAME = (
 )
 DISPATCH_MEMBER = (
     r"participant_count|slot_count|slot_bytes|backlog_count|pending_init|default_budget|blocked_inputs|"
-    r"runnable_event_count|ready_receivers|progress_(?:slots|link|ready)|feedback_waiters|close_item|dispatch_link|dispatch_queue"
+    r"ready_receivers|progress_(?:slots|link|ready)|feedback_waiters|close_item|dispatch_link|dispatch_queue"
 )
 OWNER_HELPER = (
     r"tunnel(?:NextUpstream|PrevDownstream)(?:Init|Est|Payload|Finish)|"
@@ -529,6 +529,9 @@ def check_examples():
         ("list_empty(&worker->dispatch.wakes);", [(1, "wakes")]),
         ("dispatchCancelWakes(slot, mode);", [(1, "dispatchCancelWakes")]),
         ("if (dispatchAdmitsNormal(worker)) run();", [(1, "dispatchAdmitsNormal")]),
+        ("if (lineHasRunnableEvents(l) || slotHasEligibleInput(slot)) return;",
+         [(1, "lineHasRunnableEvents"), (1, "slotHasEligibleInput")]),
+        ("if (tunnelDispatchHasRunnableEntries(l)) return;", []),
         ("if (inputDrainable(input)) run();", [(1, "inputDrainable")]),
         ("tunnelRunCallback(self->next, l, run, arg);", [(1, "tunnelRunCallback")]),
         ("tunnelRunRoot(self->prev, l, run, arg);", [(1, "tunnelRunRoot")]),
