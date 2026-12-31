@@ -21,8 +21,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
-  # A newer push must not interrupt tagging or draft uploads.
-  cancel-in-progress: ${{ github.event_name != 'push' || github.ref_name != github.event.repository.default_branch }}
+  cancel-in-progress: true
 
 env:
   cpm-path: .cpm
@@ -318,9 +317,6 @@ jobs:
         run: ccache -sv
 
   linux:
-    # Each matrix member configures the same project version at this commit.
-    outputs:
-      version: ${{ steps.configure.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -402,7 +398,6 @@ jobs:
         run: ccache --zero-stats
 
       - name: Configure CMake
-        id: configure
         shell: bash
         env:
           CLANG_VERSION: ${{ matrix.clang_version }}
@@ -417,7 +412,17 @@ jobs:
           -DWW_BUILD_LOAD_TESTS=${{ matrix.preset == 'linux-gcc-x64' && 'ON' || 'OFF' }} \
           -DWATERWALL_ENABLE_TUN_TCP_SPEEDTEST=${{ matrix.preset == 'linux-gcc-x64' && inputs.extended_tests && 'ON' || 'OFF' }} \
           -DCPM_SOURCE_CACHE="${{ env.cpm-path }}"
-          echo "version=$(cat build/${{ matrix.preset }}/ww/cmake/version.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Save the configured version for release
+        if: >-
+          matrix.preset == 'linux-gcc-x64' && github.event_name == 'push' &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-version
+          path: build/${{ matrix.preset }}/ww/cmake/version.txt
+          if-no-files-found: error
+
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }}
       - name: Check Linux runtime dependencies
@@ -1122,78 +1127,3 @@ jobs:
 
       - name: Show ccache statistics
         run: ccache -sv
-
-  release:
-    if: success() && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    needs:
-      - linux-tsan
-      - windows-shutdown
-      - unit-tests
-      - crypto-backends
-      - android
-      - bsd
-      - ios
-      - linux
-      - macos
-      - msys2
-      - windows
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: Choose new version or resume this commit's release
-        id: version
-        env:
-          VERSION: ${{ needs.linux.outputs.version }}
-        run: |
-          tag="v${VERSION:?Missing configured project version}"
-          if git show-ref --verify --quiet "refs/tags/$tag"; then
-            if [[ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$GITHUB_SHA" ]]; then
-              echo "$tag already belongs to an earlier commit."
-              exit 0
-            fi
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-
-      - name: Download products
-        if: steps.version.outputs.tag != ''
-        uses: actions/download-artifact@v7
-        with:
-          pattern: Waterwall-*
-          path: downloaded_artifacts
-
-      - name: Verify the complete product set and prepare all archives
-        if: steps.version.outputs.tag != ''
-        run: python3 tests/package_release_artifacts.py downloaded_artifacts zipped_artifacts
-
-      - name: Tag, upload to a draft and publish
-        if: steps.version.outputs.tag != ''
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-        run: |
-          if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git tag -a "$TAG" "$GITHUB_SHA" -m "Release $TAG"
-            git push origin "refs/tags/$TAG"
-          fi
-          if draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft'); then
-            if [[ "$draft" != true ]]; then
-              echo "$TAG is already published."
-              exit 0
-            fi
-          else
-            gh release create "$TAG" --target "$GITHUB_SHA" --draft --title "$TAG" --notes "WaterWall $TAG"
-          fi
-          gh release upload "$TAG" zipped_artifacts/*.zip --clobber
-          release_url=$(gh release view "$TAG" --json apiUrl --jq '.apiUrl')
-          # --clobber only replaces matching files. Check the entire draft, including assets from prior attempts.
-          gh api "$release_url/assets" --paginate --jq '.[] | @json' \
-            | python3 tests/check_release_assets.py zipped_artifacts
-          gh api --method PATCH "$release_url" -F draft=false --silent

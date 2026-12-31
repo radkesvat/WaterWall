@@ -50,6 +50,39 @@ class CTestResultsTest(unittest.TestCase):
 
 
 class ReleaseArtifactsTest(unittest.TestCase):
+    def test_release_follows_the_tested_commit_when_the_branch_advances(self):
+        selector = Path(__file__).resolve().with_name("select_release_tag.sh")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            version = root / "version.txt"
+            version.write_text("1.2.3\n")
+            # Keep the fixture independent of the caller's repository, hooks and signing settings.
+            env = dict(PATH=os.environ["PATH"], HOME=temporary, GIT_CONFIG_NOSYSTEM="1")
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org", *args],
+                    cwd=root, env=env, text=True, timeout=10).strip()
+
+            def select(sha, *, check=True):
+                return subprocess.run(["bash", selector, sha, version], cwd=root, env=env,
+                                      capture_output=True, text=True, check=check, timeout=10)
+
+            git("init", "-q")
+            git("commit", "--allow-empty", "-qm", "tested")
+            tested = git("rev-parse", "HEAD")
+            git("commit", "--allow-empty", "-qm", "newer push")
+            newer = git("rev-parse", "HEAD")
+            self.assertEqual(select(tested).stdout, "tag=v1.2.3\n")
+            git("tag", "-a", "v1.2.3", tested, "-m", "draft")
+            self.assertEqual(select(tested).stdout, "tag=v1.2.3\n")
+            self.assertEqual(select(newer).stdout, "")
+
+            git("checkout", "-q", "--detach", tested)
+            self.assertNotEqual(select(newer, check=False).returncode, 0)
+            version.write_text("1.2.3\ntag=v9.9.9\n")
+            self.assertNotEqual(select(tested, check=False).returncode, 0)
+
     def test_only_the_complete_uploaded_draft_can_be_published(self):
         checker = Path(__file__).with_name("check_release_assets.py")
         with tempfile.TemporaryDirectory() as temporary:

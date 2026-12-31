@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+jobs:
+  release:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+      github.event.workflow_run.path == '.github/workflows/ci.yaml'
+    concurrency:
+      group: waterwall-release
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-latest
+    env:
+      CI_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      # Start from the trusted default branch and verify the CI commit before using its scripts.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Download the configured version
+        uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          name: release-version
+          path: release-version
+
+      - name: Choose new version or resume this commit's release
+        id: version
+        run: bash tests/select_release_tag.sh "$CI_SHA" release-version/version.txt >> "$GITHUB_OUTPUT"
+
+      - name: Download products
+        if: steps.version.outputs.tag != ''
+        uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          pattern: Waterwall-*
+          path: downloaded_artifacts
+
+      - name: Verify the complete product set and prepare all archives
+        if: steps.version.outputs.tag != ''
+        run: |
+          git checkout --detach "$CI_SHA"
+          python3 tests/package_release_artifacts.py downloaded_artifacts zipped_artifacts
+
+      - name: Tag, upload to a draft and publish
+        if: steps.version.outputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" "$CI_SHA" -m "Release $TAG"
+            git push origin "refs/tags/$TAG"
+          fi
+          if draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft'); then
+            if [[ "$draft" != true ]]; then
+              echo "$TAG is already published."
+              exit 0
+            fi
+          else
+            gh release create "$TAG" --target "$CI_SHA" --draft --title "$TAG" --notes "WaterWall $TAG"
+          fi
+          gh release upload "$TAG" zipped_artifacts/*.zip --clobber
+          release_url=$(gh release view "$TAG" --json apiUrl --jq '.apiUrl')
+          # --clobber only replaces matching files. Check the entire draft, including assets from prior attempts.
+          gh api "$release_url/assets" --paginate --jq '.[] | @json' \
+            | python3 tests/check_release_assets.py zipped_artifacts
+          gh api --method PATCH "$release_url" -F draft=false --silent
