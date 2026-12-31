@@ -50,7 +50,7 @@ static void fullReadAndClose(void *userdata)
     fullRead(userdata);
     const size_t uploads = lineQueuedPayloadCount(line, true);
     tunnelCloseFrom(prev, line);
-    require(line->close_item && line->backlog_count == uploads + 1 &&
+    require(lineHasCloseDeadline(line) && line->backlog_count == uploads + 1 &&
                 lineQueuedCost(line, true).charge == kLinePayloadLimit,
             "Finish could not follow a full replay queue");
 }
@@ -136,7 +136,7 @@ static void fullQueue(void)
         case kOverflowReply:
         case kQueuedReply:
             sourceClose();
-            require(lineIsAlive(line) && line->close_item && ! lineRunnableEventCount(line) &&
+            require(lineIsAlive(line) && lineHasCloseDeadline(line) && ! lineRunnableEventCount(line) &&
                         line->backlog_count == records + 1 && lineQueuedCost(line, true).charge == limit,
                     "orderly Finish did not park independently behind blocked uploads");
             /* A parked Finish at the proxy forces the 200 to queue. */

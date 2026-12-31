@@ -1905,10 +1905,10 @@ static void caseApplicationDeadline(bool upload)
     GSTATE.line_close_timeout_ms = 25;
     twfSetTimeMS(twfRealTimeMS());
     tunnelCloseFrom(upload ? f.application : f.backend, source);
-    twfRequire(source->close_deadline_ms && tunnelReceiverPayloadPending(member, source, upload) &&
+    twfRequire(lineHasCloseDeadline(source) && tunnelReceiverPayloadPending(member, source, upload) &&
                    ! tunnelDispatchHasRunnableEntries(source),
                "Stripe did not hold application Finish behind input");
-    twfSetTimeMS(source->close_deadline_ms);
+    twfSetTimeMS(twfCloseDeadlineMS(source));
     ownerTurn();
     twfRequire(! f.wire_ordinary[upload] && ! f.wire_splice[upload] && source->aborting && ! lineIsAlive(source),
                "an expired application started another lane write");

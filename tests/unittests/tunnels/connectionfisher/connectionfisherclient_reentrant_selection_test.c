@@ -983,7 +983,7 @@ static void testUploadWakeDeadline(void)
             sendInput("B");
         tunnelCloseFrom(f.owner, f.main);
         wloopLeaveOperation(f.env.loop);
-        twfRequire(f.main->close_deadline_ms == 1025, "Finish did not start the main deadline");
+        twfRequire(twfCloseDeadlineMS(f.main) == 1025, "Finish did not start the main deadline");
         f.clock_ms = mode == kLateSelection ? 1025 : 1024;
         reply(winner, "FISH!");
         if (mode == kLateSelection)

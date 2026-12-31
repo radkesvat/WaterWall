@@ -331,7 +331,7 @@ static void caseOrderedDrain(bool parent_loss, drain_case_t mode, uint32_t first
         tunnelNextUpstreamPayload(
             f.prev, f.parent_l, muxControlFrame(f.mux, f.parent_l, kTestChildCid, kMuxFlagClose, false));
     muxTestSettle();
-    twfRequire(! lineTunnelIsAttached(service, f.mux) && lineIsAlive(service) && service->close_deadline_ms &&
+    twfRequire(! lineTunnelIsAttached(service, f.mux) && lineIsAlive(service) && lineHasCloseDeadline(service) &&
                    service->backlog_count == 3 && lineQueuedCost(service, true).charge == charge && ! f.trace.len,
                "CID retirement did not preserve both payloads and the following Finish");
     twfRequire(worker->detached_count == (size_t) parent_loss && worker->blocked_count == (size_t) parent_loss &&
@@ -346,11 +346,11 @@ static void caseOrderedDrain(bool parent_loss, drain_case_t mode, uint32_t first
         tunnelFailLine(f.next, service);
     else
     {
-        const uint64_t deadline = service->close_deadline_ms;
+        const uint64_t deadline = twfCloseDeadlineMS(service);
         tunnelReleaseUpstreamInput(f.next, service);
         if (mode == kReblock)
         {
-            twfRequire(lineIsAlive(service) && service->close_deadline_ms == deadline &&
+            twfRequire(lineIsAlive(service) && twfCloseDeadlineMS(service) == deadline &&
                            lineQueuedCost(service, true).bytes == second && worker->blocked_count == 1 &&
                            worker->blocked_charge == decodedCost(f.env.pool, second) && service->backlog_count == 2 &&
                            f.trace.next_payload == 1 && ! f.trace.next_finish,

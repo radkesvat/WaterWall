@@ -424,7 +424,8 @@ static void caseBranchRoutes(twf_worker_env_t *env)
             else
                 checkRetired(branch.prefix, other_line);
             twfRequireEqualText(branch.e_events.seq, "IPIFIPF", "wrong order of selected Init, queued input or close");
-            twfRequire(! other_line->pending_init && ! other_line->close_item, "pending Init survived its owner");
+            twfRequire(! other_line->pending_init && ! lineHasCloseDeadline(other_line),
+                       "pending Init survived its owner");
             twfReleaseObservedLine(other_line);
             other_line = NULL;
         }

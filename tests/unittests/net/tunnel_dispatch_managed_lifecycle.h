@@ -745,7 +745,7 @@ static void caseManagedFinish(twf_worker_env_t *env)
         {
             // D stays blocked. The repeated drain request itself must notice expiry.
             wloopEnterOperation();
-            clock_ms = line->close_deadline_ms;
+            clock_ms = twfCloseDeadlineMS(line);
             twfRequire(tunnelWriteDrain(path[kC], line, true) == kTunnelFlowStopped && line->aborting,
                        "an expired drain coalesced with the parked retry");
             wloopLeaveOperation(env->loop);
@@ -755,7 +755,7 @@ static void caseManagedFinish(twf_worker_env_t *env)
             wloopEnterOperation();
             tunnelReleaseUpstreamInput(path[kD], line);
             if (mode == kDrainExpiryAtEntry)
-                clock_ms = line->close_deadline_ms; // Already ready, but entry is too late.
+                clock_ms = twfCloseDeadlineMS(line); // Already ready, but entry is too late.
             wloopLeaveOperation(env->loop);
         }
         const bool expired = mode == kDrainExpiryAtEntry || mode == kDrainExpiryWhileParked;

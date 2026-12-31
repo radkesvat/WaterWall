@@ -1338,9 +1338,9 @@ static void testPairedWakeDeadline(bool expired, bool matched)
     GSTATE.line_close_timeout_ms = 25;
     twfSetTimeMS(twfRealTimeMS());
     tunnelCloseFrom(f.next, f.u);
-    twfRequire(! f.activation_count && f.u->close_deadline_ms && ! tunnelDispatchHasRunnableEntries(f.u),
+    twfRequire(! f.activation_count && lineHasCloseDeadline(f.u) && ! tunnelDispatchHasRunnableEntries(f.u),
                "user Finish did not park before activation");
-    twfSetTimeMS(f.u->close_deadline_ms - (expired ? 0 : 1));
+    twfSetTimeMS(twfCloseDeadlineMS(f.u) - (expired ? 0 : 1));
     if (! matched)
         tunnelNextUpstreamPayload(f.prev, f.d, payload(handshake, sizeof(handshake), false, 0));
     settleReplay();

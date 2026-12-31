@@ -350,7 +350,7 @@ static void transparentTraffic(void)
 #ifndef SOCKS_EST_SERVER
 static void finishPendingNegotiation(void)
 {
-    twfRequire(lineIsAlive(application) && application->close_item && ! next_finishes &&
+    twfRequire(lineIsAlive(application) && lineHasCloseDeadline(application) && ! next_finishes &&
                    tunnelReceiverPayloadPending(node, application, true),
                "source close discarded the startup upload or missed its deadline");
     const uint8_t method[]   = {5, 0};

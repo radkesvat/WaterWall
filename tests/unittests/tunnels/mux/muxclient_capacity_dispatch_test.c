@@ -474,7 +474,7 @@ static void caseServerCloseTargetsOnlyIndexedChild(void)
     sendParentFrame(&fixture, parent_l, third_cid, kMuxFlagClose, 0);
     twfRequireLineStateZeroed(third, fixture.mux, "server Close kept the borrowed endpoint");
     twfRequire(! muxFindChildByConnectionId(parent_ls, third_cid) && linePayloadParked(third, false) &&
-                   lineQueuedCost(third, false).bytes == 1 && third->close_deadline_ms,
+                   lineQueuedCost(third, false).bytes == 1 && lineHasCloseDeadline(third),
                "server Close kept a CID routable or lost charged data");
     tunnelResumeInput(fixture.prev, third, false);
     twfRequire(! fixture.trace.prev_payload && linePayloadParked(third, false),
@@ -987,7 +987,7 @@ static void caseNewChildInheritsOutputGate(bool close_in_est, bool release_in_es
                        ! ((muxclient_lstate_t *) lineGetState(second, f.mux))->open_frame_submitted,
                    "early Est write bypassed the inherited gate");
     if (close_in_est)
-        twfRequire(lineIsAlive(second) == aggregate && (! aggregate || second->close_deadline_ms),
+        twfRequire(lineIsAlive(second) == aggregate && (! aggregate || lineHasCloseDeadline(second)),
                    "reentrant Est Finish bypassed an earlier blocked Payload");
     else
     {

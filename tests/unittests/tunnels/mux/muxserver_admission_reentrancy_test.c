@@ -1049,7 +1049,7 @@ static void caseOpenDataClose(bool credit, unsigned feedback, unsigned close_cas
                        ! state->children_count && ! lineTunnelIsAttached(f.service, f.mux) &&
                        linePayloadParked(f.service, true) && lineQueuedCost(f.service, true).bytes == 5 &&
                        lineQueuedCost(f.service, true).charge == muxChildQueueUsage(state->parent_state).charge &&
-                       f.service->close_deadline_ms,
+                       lineHasCloseDeadline(f.service),
                    "queued Init did not protect the blocked first frame and its ordered close");
         requirePendingCloses(state, 1);
         if (close_case == kServiceExpired)
@@ -1061,7 +1061,7 @@ static void caseOpenDataClose(bool credit, unsigned feedback, unsigned close_cas
     }
     else if (close_case == kServiceDeferred)
     {
-        twfRequire(tunnelFinishIsDeferred(f.next, f.service) && f.service->close_deadline_ms &&
+        twfRequire(tunnelFinishIsDeferred(f.next, f.service) && lineHasCloseDeadline(f.service) &&
                        f.trace.next_payload == 1 && f.trace.next_finish == 1,
                    "empty gate withheld Finish or its deadline");
         requirePendingCloses(state, 1);

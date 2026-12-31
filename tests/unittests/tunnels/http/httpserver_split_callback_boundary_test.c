@@ -669,8 +669,8 @@ static void caseExpiredSplitHalf(bool upload)
     tunnelHoldUpstreamInput(fixture.http, waiting);
     submitSplitRequest(fixture.http, waiting, "x");
     finishOwnedTransport(fixture.prev, waiting);
-    twfRequire(waiting->close_item && ! lineRunnableEventCount(waiting), "split Finish was not parked");
-    split_wait.now_us = waiting->close_deadline_ms * 1000;
+    twfRequire(lineHasCloseDeadline(waiting) && ! lineRunnableEventCount(waiting), "split Finish was not parked");
+    split_wait.now_us = twfCloseDeadlineMS(waiting) * 1000;
     submitSplitRequest(fixture.http, joining, upload ? get : post);
     split_wait.now_us = 0;
     requireNoNextCallbacks(&fixture.next_capture, "opened a service for an expired split pair");
@@ -1385,7 +1385,7 @@ static void caseInBandEndWithParkedResponse(bool download_ends, bool expire)
     tunnelHoldPressure(fixture.next, main, true);
     twfRequire(tunnelConsumerPaused(fixture.prev, capture.upload, true), "service did not hold upload reads");
     submitSplitRequest(fixture.http, capture.upload, "0\r\n\r\n");
-    twfRequire(lineIsAlive(main) && main->close_item && ! lineRunnableEventCount(main),
+    twfRequire(lineIsAlive(main) && lineHasCloseDeadline(main) && ! lineRunnableEventCount(main),
                "in-band completion passed the earlier response or left the worker spinning");
     // Sealing clears the service hold even while the response waits.
     twfRequire(! tunnelConsumerPaused(fixture.next, main, false), "request EOF failed to withdraw the service hold");
@@ -1402,7 +1402,7 @@ static void caseInBandEndWithParkedResponse(bool download_ends, bool expire)
         return;
     }
     if (expire)
-        split_wait.now_us = main->close_deadline_ms * 1000;
+        split_wait.now_us = twfCloseDeadlineMS(main) * 1000;
     tunnelReleaseDownstreamInput(fixture.prev, capture.download);
     if (expire)
     {

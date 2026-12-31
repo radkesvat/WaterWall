@@ -236,7 +236,7 @@ static void caseBlockedFallback(bool lose_parent)
     muxTestSettle();
     const buffer_budget_cost_t usage = lineQueuedCost(child, true);
     twfRequire(lineIsAlive(fixture.parent) != lose_parent && fixture.trace.prev_payload == 1 &&
-                   ! fixture.trace.prev_finish && lineIsAlive(child) && child->close_item &&
+                   ! fixture.trace.prev_finish && lineIsAlive(child) && lineHasCloseDeadline(child) &&
                    ! lineTunnelIsAttached(child, fixture.mux) && ! lineTunnelIsAttached(child, fixture.vless) &&
                    linePayloadParked(child, true) && tunnelReceiverPayloadPending(branch, child, true) &&
                    usage.bytes == strlen("first-second") && usage.charge > usage.bytes &&

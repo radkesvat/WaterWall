@@ -963,9 +963,10 @@ static void casePausedUdpReadAtDeadline(void)
     wloopEnterOperation();
     tunnelCloseFrom(f.prev, f.line);
     // The closing edge has withdrawn pressure before the deadline sweep.
-    twfRequire(! tunnelConsumerPaused(f.ctp, f.line, false) && lineCanStartWork(f.line, f.ctp) && f.line->close_item,
+    twfRequire(! tunnelConsumerPaused(f.ctp, f.line, false) && lineCanStartWork(f.line, f.ctp) &&
+                   lineHasCloseDeadline(f.line),
                "UDP close did not leave the receiver active");
-    write_clock_ms = f.line->close_deadline_ms;
+    write_clock_ms = twfCloseDeadlineMS(f.line);
     enterEngine();
     struct pbuf *p = pbuf_alloc(PBUF_RAW, 1, PBUF_RAM);
     twfRequire(p != NULL, "CTP could not allocate the UDP reply");

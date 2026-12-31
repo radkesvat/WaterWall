@@ -575,7 +575,7 @@ static void runOrderedEOF(ordered_eof_mode_t mode, bool loopback)
                "EOF fixture failed to separate WW and WIO ownership");
     if (! local)
         finishLine(line);
-    const uint64_t deadline = line->close_deadline_ms;
+    const uint64_t deadline = twfCloseDeadlineMS(line);
     twfRequire(! fixture.adapter_finishes && lineTunnelIsAttached(line, adapter) &&
                    (local ? deadline == 0 : deadline != 0),
                "Finish overtook B or was left without a deadline");
@@ -595,8 +595,8 @@ static void runOrderedEOF(ordered_eof_mode_t mode, bool loopback)
     discard wloopProcessEvents(loop, 0);
     twfRequire(wioExists(loop, fixture.fd) && ls->io == io && ! wioIsDraining(io) &&
                    wioHasReadEOF(io) == (mode != kOrderedWriteFirst) && ! grant.commits && ! grant.settlements &&
-                   ! fixture.retries && ! fixture.adapter_finishes && line->close_item != NULL &&
-                   (local || line->close_deadline_ms == deadline),
+                   ! fixture.retries && ! fixture.adapter_finishes && lineHasCloseDeadline(line) &&
+                   (local || twfCloseDeadlineMS(line) == deadline),
                "EOF or a worker yield released the attached socket before replay");
 #ifndef TCP_PAUSE_TEST_LISTENER
     if (diagnostic)
@@ -677,7 +677,7 @@ static void runOrderedEOF(ordered_eof_mode_t mode, bool loopback)
     const bool failed = mode >= kOrderedGrantFailure;
     twfRequire(! lineIsAlive(line) && progressSocketClosed(&fixture) && fixture.cleanups == 1 &&
                    fixture.aborts == failed && fixture.adapter_finishes == ! failed && fixture.finishes == local &&
-                   ! fixture.retries && ! line->close_item && ! localidletableGetItemCount(fixture.tables[0]),
+                   ! fixture.retries && ! lineHasCloseDeadline(line) && ! localidletableGetItemCount(fixture.tables[0]),
                "ordered EOF left a line, idle item, duplicate completion or reflected callback");
     twfRequire(grant.commits == (mode <= kOrderedWriteFailure) && grant.settlements == 1 &&
                    grant.entered == (! failed || mode == kOrderedWriteFailure) &&
@@ -690,11 +690,11 @@ static void runOrderedEOF(ordered_eof_mode_t mode, bool loopback)
 static void completeWriteAtDeadline(wio_t *io)
 {
     line_t *line = progress_fixture->line;
-    twfRequire(wioCheckWriteComplete(io) && test_clock_us / 1000 + 1 == line->close_deadline_ms,
+    twfRequire(wioCheckWriteComplete(io) && test_clock_us / 1000 + 1 == twfCloseDeadlineMS(line),
                "expected WIO to send A before expiry");
     // The send has completed. Its progress callback starts at the deadline,
     // before the worker can sweep the line or give B a dispatch turn.
-    test_clock_us = line->close_deadline_ms * 1000;
+    test_clock_us = twfCloseDeadlineMS(line) * 1000;
     wioSetCallBackWrite(io, tcpAdapterOnWriteComplete);
     wloopInvokeWriteCallback(io);
     twfRequire(line->aborting && tunnelInputHeld(adapter, line, kWriteUpstream),
@@ -713,11 +713,11 @@ static void runWriteWakeDeadline(void)
     tcp_write_grant_t grant = {.result = kDeliveryAccept};
     queueWrite(f.line, "B", &grant);
     finishLine(f.line);
-    twfRequire(f.line->close_deadline_ms == test_clock_us / 1000 + 25 &&
+    twfRequire(twfCloseDeadlineMS(f.line) == test_clock_us / 1000 + 25 &&
                    wioGetCallBackWrite(f.io) == tcpAdapterOnWriteComplete,
                "parked Finish lost the write wake or the closing deadline");
     wioSetCallBackWrite(f.io, completeWriteAtDeadline);
-    test_clock_us = (f.line->close_deadline_ms - 1) * 1000;
+    test_clock_us = (twfCloseDeadlineMS(f.line) - 1) * 1000;
     discard wloopProcessEvents(f.env.loop, 0);
     test_clock_us = 0;
     twfRequire(! lineIsAlive(f.line) && progressSocketClosed(&f) && f.cleanups == 1 && f.aborts == 1 &&
@@ -826,7 +826,7 @@ static void runSplitResponse(bool linger_enabled)
                "fallback split failed to retain the WIO and WW portions separately");
     twfRequire(writeHeld(line), "the stalled split did not publish pressure");
     finishLine(line);
-    twfRequire(! fixture.adapter_finishes && line->close_item != NULL && ! fixture.retries &&
+    twfRequire(! fixture.adapter_finishes && lineHasCloseDeadline(line) && ! fixture.retries &&
                    line->backlog_count == 2 &&
                    lineQueuedCost(line, kWriteUpstream).charge == charge[1] + tunnelQueuedEventSize(),
                "fallback Finish overtook response output or retained an obsolete hold");
@@ -882,7 +882,7 @@ static void runBulkReplay(bool expiry)
         submit(line, buf);
     }
     finishLine(line);
-    const uint64_t deadline = line->close_deadline_ms;
+    const uint64_t deadline = twfCloseDeadlineMS(line);
     twfRequire(lineQueuedPayloadCount(line, kWriteUpstream) == 4 && line->backlog_count == 5 &&
                    lineQueuedCost(line, kWriteUpstream).charge == stored &&
                    lineQueuedCost(line, kWriteUpstream).bytes == 4 * kBulkRecord &&
@@ -904,7 +904,7 @@ static void runBulkReplay(bool expiry)
         discard      wloopProcessEvents(f.env.loop, 0);
         if (! lineIsAlive(line))
             continue;
-        twfRequire(line->close_deadline_ms == deadline && ! f.adapter_finishes && ! f.retries && wioHasReadEOF(f.io) &&
+        twfRequire(twfCloseDeadlineMS(line) == deadline && ! f.adapter_finishes && ! f.retries && wioHasReadEOF(f.io) &&
                        ! wioIsDraining(f.io),
                    "slow progress extended the deadline or transferred output early");
         if (bulk.accepted > before)

@@ -157,8 +157,8 @@ static void caseWriterShortage(bool below_resume, bool established, bool close_s
     {
         pqFinish(f.mux, f.child_l);
         muxTestSettle();
-        twfRequire(f.child_l->close_deadline_ms && pqGranted(&grant) && ! lineCanStartWork(f.child_l, pqSource(&f)) &&
-                       tunnelFinishIsDeferred(f.mux, f.child_l) &&
+        twfRequire(lineHasCloseDeadline(f.child_l) && pqGranted(&grant) &&
+                       ! lineCanStartWork(f.child_l, pqSource(&f)) && tunnelFinishIsDeferred(f.mux, f.child_l) &&
                        lineInputCost(f.child_l, ! kReceiveUp).charge == retained,
                    "Finish bypassed the retained Data or failed to start its deadline");
     }
@@ -218,13 +218,13 @@ static void caseDeferredWriterPeerPause(bool empty)
     muxTestSettle();
     pqFinish(f.mux, f.child_l);
     muxTestSettle();
-    const uint64_t deadline = f.child_l->close_deadline_ms;
+    const uint64_t deadline = twfCloseDeadlineMS(f.child_l);
     twfRequire(deadline && tunnelFinishIsDeferred(f.mux, f.child_l) && child->child_flow.peer_flow_paused &&
                    ! pqDeliveries && child->writer,
                "the peer hold or the final Data was lost at Finish");
     pqReleaseParent(&f);
     twfRequire(pqDeliveries == 2 && ! muxOutputCharge(pqOutput(&f)) && pqGranted(&grant) &&
-                   lineInputCost(f.child_l, ! kReceiveUp).charge == cost && f.child_l->close_deadline_ms == deadline &&
+                   lineInputCost(f.child_l, ! kReceiveUp).charge == cost && twfCloseDeadlineMS(f.child_l) == deadline &&
                    tunnelFinishIsDeferred(f.mux, f.child_l) && ! tunnelDispatchHasRunnableEntries(f.child_l),
                "freeing carrier space bypassed peer pressure or changed the close deadline");
     writeFrameHeader(signal, 0, kMuxFlagFlowResume, kTestChildCid);
@@ -287,7 +287,7 @@ static void caseDeferredWriterWithHeldReply(pq_writer_loss_t loss)
     }
     tunnelCloseFrom(f.hops[0], f.child_l);
     muxTestSettle();
-    const uint64_t deadline = f.child_l->close_deadline_ms;
+    const uint64_t deadline = twfCloseDeadlineMS(f.child_l);
     twfRequire(deadline && tunnelFinishIsDeferred(f.mux, f.child_l) && frameQueued(f.child_l) == 1,
                "the relay did not leave independent drains on both sides");
     if (loss == kCarrierSealedBeforeFinish)
@@ -300,7 +300,7 @@ static void caseDeferredWriterWithHeldReply(pq_writer_loss_t loss)
         pqReceiveBytes(&f, input, kMuxFrameLength);
     }
     muxTestSettle();
-    twfRequire(lineIsAlive(f.child_l) && ! f.child_l->aborting && f.child_l->close_deadline_ms == deadline &&
+    twfRequire(lineIsAlive(f.child_l) && ! f.child_l->aborting && twfCloseDeadlineMS(f.child_l) == deadline &&
                    frameQueued(f.child_l) == 1 && ! pqChildDeliveries(&f) &&
                    ! (kReceiveUp ? f.trace.next_finish : f.trace.prev_finish),
                "canceling the deferred writer also canceled the endpoint's accepted reply");
@@ -365,7 +365,7 @@ static void caseDepartedReader(bool backlog)
     pqFinish(f.mux, f.child_l);
     muxTestSettle();
     frame_view_t frames[4];
-    twfRequire(lineIsAlive(f.child_l) && f.child_l->close_deadline_ms && ! grant.commits &&
+    twfRequire(lineIsAlive(f.child_l) && lineHasCloseDeadline(f.child_l) && ! grant.commits &&
                    parseFrames(f.capture, f.trace.capture_len, frames, 4) == 2 &&
                    frames[0].flags == kMuxFlagFlowPause && frames[1].flags == kMuxFlagFlowResume,
                "the retired reader left its peer paused behind the parked writer");
@@ -538,7 +538,7 @@ static void pqCancelWriter(pq_fixture_t *f, pq_wait_end_t end, bool controls)
     {
         // Only the two Est events and the action discarding the
         // retained writer can run. Close waits at this Mux slot.
-        twfRequire(f->child_l->close_deadline_ms && ! lineCanStartWork(f->child_l, f->mux) &&
+        twfRequire(lineHasCloseDeadline(f->child_l) && ! lineCanStartWork(f->child_l, f->mux) &&
                        tunnelInputHasItem(f->mux, f->child_l, ! kReceiveUp) && lineRunnableEventCount(f->child_l) == 3,
                    "companion close bypassed earlier writer input or blocked its Est events");
         if (end == kCancelCarrier)
@@ -637,13 +637,13 @@ static void caseDeferredEmptyPair(pq_wait_end_t end)
     pq_state_t *parent = child->parent;
     pqFinish(f.mux, f.child_l);
     muxTestSettle();
-    const uint64_t deadline = f.child_l->close_deadline_ms;
+    const uint64_t deadline = twfCloseDeadlineMS(f.child_l);
     twfRequire(deadline && tunnelFinishIsDeferred(f.mux, f.child_l) && child->writer && ! child->open_frame_submitted &&
                    parent->parent_state->writer_head == child->writer &&
                    parent->parent_state->writer_tail == child->writer && ! pqDeliveries &&
                    muxOutputCharge(pqOutput(&f)) == pqFrameCharge(8192),
                "a blocked empty pair did not preserve the CID and its single obligation");
-    twfRequire(wloopProcessEvents(f.env.loop, 0) == 0 && ! pqDeliveries && f.child_l->close_deadline_ms == deadline,
+    twfRequire(wloopProcessEvents(f.env.loop, 0) == 0 && ! pqDeliveries && twfCloseDeadlineMS(f.child_l) == deadline,
                "a waiting empty pair polled or refreshed the deadline");
     pqCancelWriter(&f, end, false);
     const bool lost = end == kCancelCarrier || end == kCancelShutdown;
@@ -995,7 +995,7 @@ static void caseCarrierExpiryDuringWrite(void)
     muxTestSettle();
     tunnelCloseAfterInput(pqParentSink(&f), f.parent_l, up);
     muxTestSettle();
-    twfRequire(linePayloadParked(f.parent_l, up) && f.parent_l->close_deadline_ms &&
+    twfRequire(linePayloadParked(f.parent_l, up) && lineHasCloseDeadline(f.parent_l) &&
                    lineCanStartWork(f.parent_l, f.mux) && ! pqDeliveries,
                "the carrier needs an earlier parked delivery and a live Mux endpoint");
     muxAdvanceToDeadline(f.parent_l);

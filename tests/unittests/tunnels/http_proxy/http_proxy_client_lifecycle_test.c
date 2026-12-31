@@ -769,7 +769,7 @@ static void blockedUpload(void)
             {
                 tunnelHoldPressure(next, line, true);
                 sourceClose();
-                require(! lineCanStartWork(line, prev) && lineCanStartWork(line, proxy) && line->close_item &&
+                require(! lineCanStartWork(line, prev) && lineCanStartWork(line, proxy) && lineHasCloseDeadline(line) &&
                             ! lineRunnableEventCount(line) && line->backlog_count == 4 && ! count.canceled,
                         "source close discarded blocked uploads or left a runnable Finish");
             }

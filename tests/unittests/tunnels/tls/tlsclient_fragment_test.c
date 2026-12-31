@@ -397,7 +397,7 @@ int main(void)
     tunnelReleaseInput(backend, line, true);
     twfRequire(writes == 3, "Resume repeated completed output");
     sourceFinish();
-    twfRequire(line->close_item && tunnelReceiverPayloadPending(tls, line, true) && ! next_finishes,
+    twfRequire(lineHasCloseDeadline(line) && tunnelReceiverPayloadPending(tls, line, true) && ! next_finishes,
                "source Finish bypassed pending TLS input");
     tunnelFailLine(backend, line);
     closeLine();
@@ -449,7 +449,7 @@ int main(void)
             tunnelCloseFrom(backend, line);
         if (event == 1)
         {
-            twfRequire(line->close_item && writes == 1 && ! next_finishes,
+            twfRequire(lineHasCloseDeadline(line) && writes == 1 && ! next_finishes,
                        "paused ClientHello suffix lost its ordered Finish");
             tunnelReleaseInput(backend, line, true);
         }
@@ -476,7 +476,7 @@ int main(void)
     twfRequire(tunnelWakeIsTimer(&fs->wake) && ! writes, "delayed fragment missing");
     wtimerTestMakePendingOneShot(fs->wake.timer);
     sourceFinish();
-    twfRequire(line->close_item && tunnelFinishIsDeferred(tls->next, line) && ! writes,
+    twfRequire(lineHasCloseDeadline(line) && tunnelFinishIsDeferred(tls->next, line) && ! writes,
                "fragment delay did not retain the ordered Finish");
     tunnelFailLine(backend, line);
     twfRequire(! lineIsAlive(line) && ! writes && ! next_finishes, "failed transport emitted a delayed fragment");

@@ -938,7 +938,7 @@ static void casePausedTimerAtClose(void)
     tunnelCloseFrom(fixture.tunnels[kSource], line);
     GSTATE.line_close_timeout_ms = previous;
     require(tunnelReceiverPayloadPending(fixture.tunnels[kClient], line, true) &&
-                line->close_deadline_ms == clock_us / 1000U + 20 && ! tunnelDispatchHasRunnableEntries(line),
+                twfCloseDeadlineMS(line) == clock_us / 1000U + 20 && ! tunnelDispatchHasRunnableEntries(line),
             "expected parked input at the encoder");
     advance(20);
     require(line->aborting && ! lineIsAlive(line) && fixture.emitted == 1 && ! fixture.service_finishes,

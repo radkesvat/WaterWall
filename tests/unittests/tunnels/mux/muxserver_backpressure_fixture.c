@@ -92,13 +92,13 @@ bool mxbMuxServerChildIsPeerDraining(const mxb_fixture_t *fixture)
     if (fixture->credit)
         return child->parent && mxbMuxServerChildIsPaused(fixture) &&
                tunnelConsumerPaused(fixture->tls, fixture->child, fixture->client);
-    return ! lineTunnelIsAttached(fixture->child, fixture->mux) && fixture->child->close_deadline_ms;
+    return ! lineTunnelIsAttached(fixture->child, fixture->mux) && lineHasCloseDeadline(fixture->child);
 }
 
 bool mxbMuxServerChildIsParentGoneDraining(const mxb_fixture_t *fixture)
 {
     if (! fixture->credit)
-        return ! lineTunnelIsAttached(fixture->child, fixture->mux) && fixture->child->close_deadline_ms;
+        return ! lineTunnelIsAttached(fixture->child, fixture->mux) && lineHasCloseDeadline(fixture->child);
     return ((muxserver_lstate_t *) lineGetState(fixture->child, fixture->mux))->close_state ==
            kMuxChildCloseParentGoneDraining;
 }

@@ -315,7 +315,7 @@ static void caseRetryRegistrationExpiry(twf_worker_env_t *env)
     owner->onRetryUpstream  = observeUpstreamProducer;
     clock_ms                = __real_getHRTimeUs() / 1000U + 1;
     line_t        *line     = startClosing(kC);
-    const uint64_t deadline = line->close_deadline_ms;
+    const uint64_t deadline = twfCloseDeadlineMS(line);
     twfRequire(lineCanStartWork(line, owner) && tunnelCanSend(owner, line, true),
                "queued Finish did not leave the producer's output open");
 

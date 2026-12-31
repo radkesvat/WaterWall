@@ -59,7 +59,7 @@ static line_t *managedLine(void)
 static void managedDeath(line_t *line)
 {
     twfRequire(! line->blocked_inputs && ! line->dispatch_queue && ! line->default_budget.used.charge &&
-                   ! line->default_budget.used.bytes && ! line->close_item &&
+                   ! line->default_budget.used.bytes && ! lineHasCloseDeadline(line) &&
                    (! line->progress_slots.next || list_empty(&line->progress_slots)) && ! line->progress_ready,
                "a managed gate, charge, deadline or progress request survived cleanup");
     checkDeath(line);
@@ -255,6 +255,8 @@ static void caseCombinedHolds(twf_worker_env_t *env)
                                tunnelWrite(writer, line, up) == kTunnelFlowWaiting && twfLineRefCount(line) == 2,
                            "a producer or writer missed the delivered hold");
 
+            // Neither job is the listener's special read retry.
+            lineSetWatchEOFWhilePaused(line, true);
             if (local_first)
                 tunnelReleaseInput(relay, line, up);
             else
@@ -266,6 +268,7 @@ static void caseCombinedHolds(twf_worker_env_t *env)
                        "the first release cleared an independent reason");
             twfRequire(tunnelConsumerPaused(source, line, up), "an overlapping hold failed to keep the source stopped");
             requireParkedFlow(env);
+            lineSetWatchEOFWhilePaused(line, false);
             if (local_first)
                 setConsumerHold(line, up, false);
             else

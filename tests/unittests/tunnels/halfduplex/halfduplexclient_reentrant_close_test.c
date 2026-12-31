@@ -365,7 +365,8 @@ static void runtimeTurn(void)
 static void runtimeTeardown(void)
 {
     halfduplexclient_tstate_t *ts = tunnelGetState(r.client);
-    twfRequire(ts->pairs[0] == NULL && ! r.main->close_item && ! r.upload->close_item && ! r.download->close_item,
+    twfRequire(ts->pairs[0] == NULL && ! lineHasCloseDeadline(r.main) && ! lineHasCloseDeadline(r.upload) &&
+                   ! lineHasCloseDeadline(r.download),
                "client retained pair or timer after close");
     twfReleaseObservedLine(r.main);
     twfReleaseObservedLine(r.upload);
@@ -619,7 +620,7 @@ static void caseSourceFinishDrainsUpload(source_close_case_t scenario)
         twfRequire(lineIsAlive(r.download), "upload settlement retired the download before the peer");
         tunnelCloseFrom(r.download_next, r.download);
     }
-    twfRequire(! lineIsAlive(r.download) && ! r.download->close_item && ts->pairs[0] == NULL,
+    twfRequire(! lineIsAlive(r.download) && ! lineHasCloseDeadline(r.download) && ts->pairs[0] == NULL,
                "upload drain leaked association, download or timer");
     runtimeTeardown();
 }
@@ -989,12 +990,12 @@ static void caseSourceDeadline(bool expired)
     GSTATE.line_close_timeout_ms = 25;
     twfSetTimeMS(twfRealTimeMS());
     tunnelCloseFrom(r.prev, r.main);
-    twfRequire(! r.upload_callbacks && r.main->close_deadline_ms &&
+    twfRequire(! r.upload_callbacks && lineHasCloseDeadline(r.main) &&
                    tunnelReceiverPayloadPending(r.client, r.main, true),
                "expected a parked application Finish");
 
     // The writable notification can run before the release returns.
-    twfSetTimeMS(r.main->close_deadline_ms - (expired ? 0 : 1));
+    twfSetTimeMS(twfCloseDeadlineMS(r.main) - (expired ? 0 : 1));
     tunnelReleaseInput(r.next, r.upload, true);
     runtimeTurn();
     runtimeTurn();

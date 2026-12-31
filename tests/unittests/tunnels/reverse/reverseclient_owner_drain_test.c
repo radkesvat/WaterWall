@@ -1401,9 +1401,9 @@ static void testBlockedActivation(bool expire_transport)
         tunnelHoldDownstreamInput(fixture.reverse, transport);
         tunnelPrevDownstreamPayload(fixture.next, transport, activationPart(bytes + 4, 1));
         tunnelCloseFrom(fixture.next, transport);
-        require(transport->close_deadline_ms && tunnelReceiverPayloadPending(fixture.reverse, transport, false),
+        require(lineHasCloseDeadline(transport) && tunnelReceiverPayloadPending(fixture.reverse, transport, false),
                 "transport Finish did not park behind input");
-        twfSetTimeMS(transport->close_deadline_ms);
+        twfSetTimeMS(twfCloseDeadlineMS(transport));
         lineUnref(transport);
     }
 #endif

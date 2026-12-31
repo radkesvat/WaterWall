@@ -316,7 +316,7 @@ static void casePeerCloseBatch(bool lose_parent)
     pqReceiveBytes(&f, input, (uint32_t) off);
     muxTestSettle();
     const size_t   cost     = splitCost(f.env.pool, 11);
-    const uint64_t deadline = f.child_l->close_deadline_ms;
+    const uint64_t deadline = twfCloseDeadlineMS(f.child_l);
     twfRequire(deadline && ! lineTunnelIsAttached(f.child_l, f.mux) &&
                    ! muxFindChildByConnectionId(parent, kTestChildCid) && lineIsAlive(sibling) &&
                    parent->children_count == 1 && ! pqHeld(sibling) && ! pqDeliveries && pqChildDeliveries(&f) == 1 &&
@@ -329,7 +329,7 @@ static void casePeerCloseBatch(bool lose_parent)
         muxTestSettle();
         twfRequire(! lineIsAlive(sibling) && worker->detached_count == 1 && worker->blocked_count == 1 &&
                        worker->blocked_charge == cost && bufferbudgetGetUsage(&worker->detached).charge == cost &&
-                       f.child_l->close_deadline_ms == deadline,
+                       twfCloseDeadlineMS(f.child_l) == deadline,
                    "loss of a parent with a retired endpoint lost charge or restarted its deadline");
     }
     frameUnblock(&f, f.child_l);

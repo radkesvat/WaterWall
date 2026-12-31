@@ -1531,7 +1531,7 @@ static void caseUploadFinishDrainsPausedService(bool service_closes, bool expire
     GSTATE.line_close_timeout_ms = 25;
     twfSetTimeMS(twfRealTimeMS());
     orderClose(1);
-    twfRequire(f.main_line != NULL && order.next_finishes == 0 && order.upload->close_deadline_ms &&
+    twfRequire(f.main_line != NULL && order.next_finishes == 0 && lineHasCloseDeadline(order.upload) &&
                    tunnelReceiverPayloadPending(upload, order.upload, true),
                "upload Finish bypassed gated input or closed the paused service early");
     if (service_closes)
@@ -1540,7 +1540,7 @@ static void caseUploadFinishDrainsPausedService(bool service_closes, bool expire
         order.close_side  = 0;
     }
     // The writable notification can run before the release returns.
-    twfSetTimeMS(order.upload->close_deadline_ms - (expired ? 0 : 1));
+    twfSetTimeMS(twfCloseDeadlineMS(order.upload) - (expired ? 0 : 1));
     tunnelReleaseUpstreamInput(f.next, f.main_line);
     protocolDispatchServiceAndTransport(&f);
     const size_t length = expired ? 0 : service_closes ? 1 : 3;
@@ -1850,8 +1850,8 @@ static void caseExpiredPairing(bool upload_first)
     protocolSendBytes(&f, first, (const uint8_t *) "x", 1);
     twfSetTimeMS(twfRealTimeMS());
     tunnelCloseFrom(first->creator, first);
-    twfRequire(first->close_deadline_ms && ! tunnelDispatchHasRunnableEntries(first), "expected a parked Finish");
-    twfSetTimeMS(first->close_deadline_ms);
+    twfRequire(lineHasCloseDeadline(first) && ! tunnelDispatchHasRunnableEntries(first), "expected a parked Finish");
+    twfSetTimeMS(twfCloseDeadlineMS(first));
     protocolBuildIntro(intro, upload_first ? kHLFDCmdDownload : kHLFDCmdUpload, drain_pair_id);
     protocolSendBytes(&f, second, intro, sizeof(intro));
     twfRequire(! f.main_init_count && ! lineIsAlive(first) && ! lineIsAlive(second) && first->aborting,

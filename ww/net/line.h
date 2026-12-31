@@ -96,6 +96,13 @@ static inline bool lineIsAlive(const line_t *line)
     return line->lifetime_holds != 0 || lineHasParticipants(line);
 }
 
+/* Owner or exclusive access. This only tests registration. A deadline
+ * can already have elapsed before the next admission check or sweep. */
+static inline bool lineHasCloseDeadline(const line_t *line)
+{
+    return line->close_item != NULL;
+}
+
 /* Normal slots are indexed by the creator's finalized chain. Two
  * unrelated tunnels can have the same index on different chains. */
 static inline bool lineHasNormalSlot(const line_t *line, const tunnel_t *t)

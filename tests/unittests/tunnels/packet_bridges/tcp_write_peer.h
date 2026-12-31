@@ -255,10 +255,10 @@ static void drainSegmentedWrites(bridge_close_mode_t mode, bridge_ack_time_t tim
         wwLwipEngineLeave(engine, previous);
         discard wloopProcessEvents(loop, 0);
     }
-    twfRequire(lineIsAlive(line) && line->close_item && tunnelInputHeld(bridge, line, upstream) &&
+    twfRequire(lineIsAlive(line) && lineHasCloseDeadline(line) && tunnelInputHeld(bridge, line, upstream) &&
                    lineQueuedPayloadCount(line, upstream) == 2 && ! peer->finished,
                "Finish released the PCB ahead of accepted writes");
-    const uint64_t deadline = line->close_deadline_ms;
+    const uint64_t deadline = twfCloseDeadlineMS(line);
     twfRequire(deadline == write_clock_ms + GSTATE.line_close_timeout_ms, "unexpected TCP close deadline");
     if (mode == kPeerFinWithTail)
     {
@@ -268,7 +268,7 @@ static void drainSegmentedWrites(bridge_close_mode_t mode, bridge_ack_time_t tim
         {
             ++write_clock_ms;
             tunnelReleaseInput(application, line, ! upstream);
-            twfRequire(line->close_deadline_ms == deadline && ! tunnelRetryPending(bridge, line, ! upstream) &&
+            twfRequire(twfCloseDeadlineMS(line) == deadline && ! tunnelRetryPending(bridge, line, ! upstream) &&
                            tunnelInputHeld(bridge, line, upstream),
                        "receiver release extended the deadline or unblocked the opposite writer");
         }
@@ -325,7 +325,7 @@ static void drainSegmentedWrites(bridge_close_mode_t mode, bridge_ack_time_t tim
         twfRequire(peer->received > before || peer->finished || peer->resets, "ACK failed to wake the replay");
         if (lineIsAlive(line))
         {
-            twfRequire(deadline == line->close_deadline_ms, "ACK extended the closing deadline");
+            twfRequire(deadline == twfCloseDeadlineMS(line), "ACK extended the closing deadline");
             if (lineQueuedPayloadCount(line, upstream) == 1)
             {
                 twfRequire(tunnelInputHeld(bridge, line, upstream) && peer->received > kWriteSize &&
@@ -337,7 +337,7 @@ static void drainSegmentedWrites(bridge_close_mode_t mode, bridge_ack_time_t tim
         else if (! peer->resets && peer->received < kWriteTotal)
             transferred = true;
     }
-    twfRequire(! lineIsAlive(line) && ! line->close_item && ! lineQueuedPayloadCount(line, upstream),
+    twfRequire(! lineIsAlive(line) && ! lineHasCloseDeadline(line) && ! lineQueuedPayloadCount(line, upstream),
                "pressure retained a closed bridge or its WW backlog");
     twfRequire(! peer->expect_reset ? reblocked && transferred && peer->finished && peer->received == kWriteTotal
                                     : ! peer->finished && peer->resets == 1 && peer->received < kWriteTotal,

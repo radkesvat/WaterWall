@@ -3,12 +3,6 @@
 
 typedef enum
 {
-    kProgressProducer,
-    kProgressWriter
-} progress_role_t;
-
-typedef enum
-{
     kProgressCheck,
     kProgressYield,
     kProgressDrain,
@@ -59,7 +53,7 @@ bool tunnelInputReleasing(tunnel_t *self, line_t *line, bool upstream)
 bool tunnelRetryPending(tunnel_t *self, line_t *line, bool upstream)
 {
     discard flowWorker(line);
-    return slotInput(line, self, upstream)->notify_resume;
+    return slotInput(line, self, upstream)->retry_role != kRetryNone;
 }
 
 void lineSetWatchEOFWhilePaused(line_t *line, bool watch)
@@ -171,7 +165,7 @@ void dispatchFlowRetire(line_t *line, line_dispatch_slot_t *slot, bool transpare
         input->local_paused = input->require_control = input->startup_replay = false;
         if (transparent)
             propagate(line, slot->target, up);
-        assert(! input->release_pending && ! input->notify_resume && ! input->notify);
+        assert(! input->release_pending && input->retry_role == kRetryNone && ! input->notify);
     }
 }
 
@@ -337,18 +331,18 @@ void dispatchUpdateProducerLimits(line_t *line, bool up)
     list_for_each(node, &line->progress_slots)
     {
         tunnel_input_t *input = &list_entry(node, line_dispatch_slot_t, progress)->input[up];
-        if (input->notify_resume && ! input->writer)
+        if (input->retry_role == kRetryProducer)
             input->capacity_limited = dispatchProducerHeld(line, up, input->capacity_limited);
     }
 }
 
-static bool waitForConsumer(tunnel_t *self, line_t *line, bool up, progress_role_t role)
+static bool waitForConsumer(tunnel_t *self, line_t *line, bool up, retry_role_t role)
 {
     return tunnelConsumerPaused(self, line, up) ||
-           (role == kProgressWriter && tunnelNeighborPayloadBlocked(self, line, up));
+           (role == kRetryWriter && tunnelNeighborPayloadBlocked(self, line, up));
 }
 
-static tunnel_progress_t checkProgress(tunnel_t *self, line_t *line, bool up, progress_role_t role,
+static tunnel_progress_t checkProgress(tunnel_t *self, line_t *line, bool up, retry_role_t role,
                                        progress_request_t request)
 {
     const bool drain  = request == kProgressDrain;
@@ -357,7 +351,7 @@ static tunnel_progress_t checkProgress(tunnel_t *self, line_t *line, bool up, pr
         return kTunnelFlowStopped;
 
     tunnel_input_t *input = slotInput(line, self, up);
-    if (input->notify_resume)
+    if (input->retry_role != kRetryNone)
     {
         // A seal makes the pending turn responsible for reporting output
         // loss. A timer in this batch must not settle the same job first.
@@ -365,7 +359,7 @@ static tunnel_progress_t checkProgress(tunnel_t *self, line_t *line, bool up, pr
             return kTunnelFlowStopped;
         // Even an immediately eligible operation cannot take another
         // role's turn. Both roles use the same directional callback.
-        if (UNLIKELY(input->writer != (role == kProgressWriter)))
+        if (UNLIKELY(input->retry_role != role))
         {
             dispatchFailInput(line, self, up, kLineFailureMisuse);
             wloopRequestBoundary(worker->loop);
@@ -380,7 +374,7 @@ static tunnel_progress_t checkProgress(tunnel_t *self, line_t *line, bool up, pr
     if (! tunnelCanSend(self, line, up))
         return kTunnelFlowStopped;
 
-    const bool capacity = role == kProgressProducer && tunnelProducerShouldYield(line, up);
+    const bool capacity = role == kRetryProducer && tunnelProducerShouldYield(line, up);
     if (request != kProgressYield && ! capacity && ! waitForConsumer(self, line, up, role))
         return kTunnelFlowProceed;
 
@@ -392,8 +386,7 @@ static tunnel_progress_t checkProgress(tunnel_t *self, line_t *line, bool up, pr
         return kTunnelFlowStopped;
     }
     line_dispatch_slot_t *slot = bindDispatchSlot(line, self);
-    input->notify_resume       = true;
-    input->writer              = role == kProgressWriter;
+    input->retry_role          = role;
     input->retry_drain         = drain;
     input->capacity_limited    = capacity;
     input->wake_for_eof_watch  = request == kProgressListenerRead && ! line->watch_eof_while_paused;
@@ -405,42 +398,42 @@ static tunnel_progress_t checkProgress(tunnel_t *self, line_t *line, bool up, pr
 
 tunnel_progress_t tunnelProduce(tunnel_t *self, line_t *line, bool upstream)
 {
-    return checkProgress(self, line, upstream, kProgressProducer, kProgressCheck);
+    return checkProgress(self, line, upstream, kRetryProducer, kProgressCheck);
 }
 
 tunnel_progress_t tunnelWrite(tunnel_t *self, line_t *line, bool upstream)
 {
-    return checkProgress(self, line, upstream, kProgressWriter, kProgressCheck);
+    return checkProgress(self, line, upstream, kRetryWriter, kProgressCheck);
 }
 
 tunnel_progress_t tunnelCheckListenerRead(tunnel_t *self, line_t *line)
 {
     assert(self == line->creator);
-    return checkProgress(self, line, true, kProgressWriter, kProgressListenerRead);
+    return checkProgress(self, line, true, kRetryWriter, kProgressListenerRead);
 }
 
 tunnel_progress_t tunnelWriteDrain(tunnel_t *self, line_t *line, bool upstream)
 {
-    return checkProgress(self, line, upstream, kProgressWriter, kProgressDrain);
+    return checkProgress(self, line, upstream, kRetryWriter, kProgressDrain);
 }
 
 tunnel_progress_t tunnelYieldProducer(tunnel_t *self, line_t *line, bool upstream)
 {
-    return checkProgress(self, line, upstream, kProgressProducer, kProgressYield);
+    return checkProgress(self, line, upstream, kRetryProducer, kProgressYield);
 }
 
 tunnel_progress_t tunnelYieldWriter(tunnel_t *self, line_t *line, bool upstream)
 {
-    return checkProgress(self, line, upstream, kProgressWriter, kProgressYield);
+    return checkProgress(self, line, upstream, kRetryWriter, kProgressYield);
 }
 
 void tunnelCancelRetry(tunnel_t *self, line_t *line, bool upstream)
 {
     discard               flowWorker(line);
     line_dispatch_slot_t *slot = dispatchSlot(line, self);
-    if (slot->input[upstream].notify_resume)
+    if (slot->input[upstream].retry_role != kRetryNone)
     {
-        slot->input[upstream].notify_resume = false;
+        slot->input[upstream].retry_role = kRetryNone;
         dispatchRefreshProgress(line, slot);
     }
 }

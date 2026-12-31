@@ -14,7 +14,8 @@ bool tunnelDispatchHasRunnableEntries(const line_t *line);
 bool tunnelDispatchCanStartBatch(const line_t *line);
 
 /* Check gates and waiting handoffs through transparent relays up to the
- * first consumer. A sealed edge ends the check, even while the old
+ * first consumer. During this slot's normal Finish handler, ready handoffs
+ * can precede its final output. A sealed edge ends the check, even while the old
  * receiver drains admitted bytes. A clear result does not grant a send. */
 bool tunnelNeighborPayloadBlocked(tunnel_t *self, line_t *line, bool upstream);
 /* Pending includes all queued Payloads, even runnable and empty buffers. */

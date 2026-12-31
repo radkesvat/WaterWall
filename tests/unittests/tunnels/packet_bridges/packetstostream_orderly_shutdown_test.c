@@ -933,7 +933,7 @@ static void casePongWakeAtCarrierDeadline(void)
     GSTATE.line_close_timeout_ms = previous_timeout;
 
     wtimer_t *timer = fixture.timeout_timer_slot[0];
-    twfRequire(timer && timer->next_timeout == stream->close_deadline_ms * 1000U &&
+    twfRequire(timer && timer->next_timeout == twfCloseDeadlineMS(stream) * 1000U &&
                    timer->next_timeout < ls->pong_deadline_us && lineCanStartWork(stream, fixture.p2s) &&
                    tunnelReceiverPayloadPending(fixture.p2s, stream, false),
                "expected a parked Finish and early PONG wake before the closing sweep");

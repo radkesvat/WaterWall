@@ -159,7 +159,7 @@ static void caseWakeFinish(twf_worker_env_t *env)
     twfRequire(tunnelDefer(owner, line, &wakes.later, kTunnelWakeDrain, rejectDecision, NULL) &&
                    tunnelTimerArmDeadline(owner, line, &wakes.timer, 60000, kTunnelWakeDrain, rejectDecision, NULL),
                "drain permissions refused");
-    clock_ms = line->close_deadline_ms;
+    clock_ms = twfCloseDeadlineMS(line);
     discard wloopProcessEvents(env->loop, 0);
     twfRequire(line->aborting && ! tunnelWakePending(&wakes.later) && ! tunnelWakePending(&wakes.timer) &&
                    ! drain.wake.line,

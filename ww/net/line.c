@@ -283,8 +283,8 @@ void lineUnref(line_t *l)
         abortProgramNow(1);
     }
     assert(! l->dispatch_queue && ! l->dispatch_link.next && ! l->dispatch_link.prev && ! l->servicing);
-    assert(! lineHasRunnableEvents(l) && l->backlog_count == 0 && l->close_item == NULL && l->pending_init == NULL &&
-           l->default_budget.used.charge == 0 && l->directions[0].queued.charge == 0 &&
+    assert(! lineHasRunnableEvents(l) && l->backlog_count == 0 && ! lineHasCloseDeadline(l) &&
+           l->pending_init == NULL && l->default_budget.used.charge == 0 && l->directions[0].queued.charge == 0 &&
            l->directions[1].queued.charge == 0 && ! l->blocked_inputs);
 
     assert(! queueHasEntries(&l->progress_slots));

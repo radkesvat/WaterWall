@@ -320,7 +320,7 @@ static void fixtureFinishService(httpserver_fixture_t *fixture)
     tunnelCloseFrom(fixture->next, fixture->line);
     twfRequire(! lineCanStartWork(fixture->line, fixture->next), "finished service still admitted work");
     if (lineIsAlive(fixture->line))
-        twfRequire(tunnelFinishIsDeferred(fixture->http, fixture->line) && fixture->line->close_item &&
+        twfRequire(tunnelFinishIsDeferred(fixture->http, fixture->line) && lineHasCloseDeadline(fixture->line) &&
                        ! twfComponentTimers(fixture->env.loop),
                    "response lost its WW closing obligation");
 }
@@ -1045,7 +1045,7 @@ static void fixtureRequireDrainClosed(httpserver_fixture_t *fixture, uint32_t in
                    ! fixture->trace.next_finish,
                "drain delivered the wrong terminal result");
     twfRequireLineStateZeroed(fixture->line, fixture->http, "drain retained HTTP/2 state");
-    twfRequire(! lineIsAlive(fixture->line) && ! fixture->line->close_item, "drain retained a closing line");
+    twfRequire(! lineIsAlive(fixture->line) && ! lineHasCloseDeadline(fixture->line), "drain retained a closing line");
     twfRequireEqualU32(twfLineRefCount(fixture->line), initial_refc - 1, "drain leaked a line reference");
     twfRequire(twfComponentTimers(fixture->env.loop) == 0, "drain retained a timer");
     fixtureAdvanceTo(fixture, now_us + UINT64_C(1000000));
@@ -1162,12 +1162,12 @@ static void caseWebSocketPeerClose(uint32_t window, bool expire)
     fixtureFeedWire(&fixture, close, sizeof(close));
     if (window < sizeof(reply))
     {
-        twfRequire(lineIsAlive(fixture.line) && fixture.line->close_item &&
+        twfRequire(lineIsAlive(fixture.line) && lineHasCloseDeadline(fixture.line) &&
                        tunnelFinishIsDeferred(fixture.http, fixture.line) &&
                        ! lineTunnelIsAttached(fixture.line, fixture.next) &&
                        h2DataPendingBytes(&ls->h2_data) == sizeof(reply) - window,
                    "peer Close discarded a blocked reply or kept the service attached");
-        const uint64_t deadline = fixture.line->close_deadline_ms;
+        const uint64_t deadline = twfCloseDeadlineMS(fixture.line);
         fixtureAdvanceTo(&fixture, now_us);
         twfRequire(! lineTunnelIsAttached(fixture.line, fixture.next) && fixture.trace.next_finish == 1,
                    "waiting for response credit kept the service open");
@@ -1240,10 +1240,10 @@ static void caseServiceFinishesDuringConnect(bool parked, bool expire)
         tunnelHoldPressure(fixture.prev, fixture.line, false);
     fixtureSendConnect(&fixture, 1, NULL);
     httpTestSettle(fixture.env.loop);
-    twfRequire(fixture.trace.next_init == 1 && fixture.line->close_item &&
+    twfRequire(fixture.trace.next_init == 1 && lineHasCloseDeadline(fixture.line) &&
                    ! lineCanStartWork(fixture.line, fixture.next),
                "accepted CONNECT did not start or retire service");
-    const uint64_t deadline = fixture.line->close_deadline_ms;
+    const uint64_t deadline = twfCloseDeadlineMS(fixture.line);
     if (parked)
     {
         twfRequire(tunnelReceiverPayloadPending(fixture.http, fixture.line, false) &&
@@ -1252,7 +1252,7 @@ static void caseServiceFinishesDuringConnect(bool parked, bool expire)
         tunnelReleaseDownstreamInput(fixture.prev, fixture.line);
         httpTestSettle(fixture.env.loop);
     }
-    twfRequire(tunnelFinishIsDeferred(fixture.http, fixture.line) && fixture.line->close_deadline_ms == deadline &&
+    twfRequire(tunnelFinishIsDeferred(fixture.http, fixture.line) && twfCloseDeadlineMS(fixture.line) == deadline &&
                    ! twfComponentTimers(fixture.env.loop),
                "deferred greeting replaced its deadline");
     if (expire)
@@ -1362,7 +1362,7 @@ static void caseHttp2GracefulGoAwayPreservesAcceptedResponse(void)
     const uint32_t initial_refc    = twfLineRefCount(fixture.line);
     fixtureFinishService(&fixture);
     httpserver_lstate_t *ls       = lineGetState(fixture.line, fixture.http);
-    const uint64_t                 deadline = fixture.line->close_deadline_ms;
+    const uint64_t                 deadline = twfCloseDeadlineMS(fixture.line);
     const local_idle_item_t *const timer    = fixture.line->close_item;
 
     sbuf_t              *input  = fixturePayload(&fixture, HTTP2_FRAME_HDLEN + 8);
@@ -1377,7 +1377,7 @@ static void caseHttp2GracefulGoAwayPreservesAcceptedResponse(void)
     twfRequire(lineIsAlive(fixture.line) && ! lineTunnelIsAttached(fixture.line, fixture.next) &&
                    h2DataPendingBytes(&ls->h2_data) == kHttp2BodySize && fixture.trace.prev_finish == 0,
                "graceful GOAWAY discarded the accepted response or revived the service");
-    twfRequire(fixture.line->close_deadline_ms == deadline && fixture.line->close_item == timer,
+    twfRequire(twfCloseDeadlineMS(fixture.line) == deadline && fixture.line->close_item == timer,
                "graceful GOAWAY changed the fixed response deadline");
     twfRequire(fixture.trace.next_payload == 0 && fixture.trace.next_finish == 0,
                "graceful GOAWAY called the retired service");
@@ -1451,9 +1451,9 @@ static void caseHttp2FinishReleasesCarrier(enum carrier_resume_case mode)
 
     if (mode == kCarrierWithholdsCredit)
     {
-        twfRequire(fixture.line->close_item != NULL && fixture.trace.prev_finish == 0,
+        twfRequire(lineHasCloseDeadline(fixture.line) && fixture.trace.prev_finish == 0,
                    "carrier Resume ended a response without credit");
-        fixtureAdvanceTo(&fixture, fixture.line->close_deadline_ms * 1000 + 1000);
+        fixtureAdvanceTo(&fixture, twfCloseDeadlineMS(fixture.line) * 1000 + 1000);
         fixtureRequireDrainClosed(&fixture, initial_refc, false);
     }
     else if (mode == kCarrierClosesOnResume)
@@ -1488,13 +1488,13 @@ static void caseHttp2DrainDeadline(uint32_t timeout_ms, bool complete, bool befo
     fixture.trace.capture_capacity = sizeof(captured);
     const uint32_t refs            = twfLineRefCount(fixture.line);
     fixtureFinishService(&fixture);
-    const uint64_t           deadline = fixture.line->close_deadline_ms;
+    const uint64_t           deadline = twfCloseDeadlineMS(fixture.line);
     const local_idle_item_t *item     = fixture.line->close_item;
     twfRequire(deadline == now_us / 1000 + timeout_ms && item && timer_add_calls == 1,
                "blocked response did not start a single WW closing deadline");
     fixtureAdvanceTo(&fixture, now_us + 10000000);
     fixtureIncreaseResponseWindow(&fixture, 7);
-    twfRequire(fixture.line->close_item == item && fixture.line->close_deadline_ms == deadline &&
+    twfRequire(fixture.line->close_item == item && twfCloseDeadlineMS(fixture.line) == deadline &&
                    ! twfComponentTimers(fixture.env.loop) && fixture.trace.capture_len == HTTP2_FRAME_HDLEN + 7,
                "partial response credit moved the closing deadline");
     if (complete)
@@ -1520,9 +1520,9 @@ static input_result_t expireDrainDuringResponseOutput(tunnel_t *prev, line_t *li
 {
     sbuf_t *buf = inputTake(input);
     twfRecordPrevPayload(prev, line, buf);
-    twfRequire(line->close_deadline_ms != 0, "final output began before publishing the drain deadline");
+    twfRequire(lineHasCloseDeadline(line), "final output began before publishing the drain deadline");
     /* The loop cache stays unchanged while this synchronous downstream callback runs. */
-    now_us = line->close_deadline_ms * 1000;
+    now_us = twfCloseDeadlineMS(line) * 1000;
     return kInputReady;
 }
 
@@ -1571,13 +1571,14 @@ static void caseHttp2QuiescedDrainCleanup(void)
     fixtureQueueBlockedResponse(&fixture);
     const uint32_t initial_refc = twfLineRefCount(fixture.line);
     fixtureFinishService(&fixture);
-    twfRequire(fixture.line->close_item && twfComponentTimers(fixture.env.loop) == 0,
+    twfRequire(lineHasCloseDeadline(fixture.line) && twfComponentTimers(fixture.env.loop) == 0,
                "blocked response did not use the WW deadline");
     wloopRequestQuiesce(fixture.env.loop);
     tunnelDispatchQuiesce(getCurrentWorker());
     wloopQuiesceNormalWork(fixture.env.loop);
     tunnelDispatchDrain(getCurrentWorker());
-    twfRequire(! fixture.line->close_item && fixture.line->aborting, "worker drain left its WW deadline active");
+    twfRequire(! lineHasCloseDeadline(fixture.line) && fixture.line->aborting,
+               "worker drain left its WW deadline active");
     twfRequireLineStateZeroed(fixture.line, fixture.http, "carrier drain retained the quiesced timer or HTTP/2 state");
     twfRequireEqualText(fixture.trace.seq, "", "quiesced cleanup reflected Finish toward a finished direction");
     twfRequireEqualU32(twfLineRefCount(fixture.line), initial_refc - 1, "quiesced cleanup leaked a line reference");

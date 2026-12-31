@@ -16,7 +16,7 @@ void udplistenerOnConnectionExpire(local_idle_item_t *idle_udp)
     }
 
     LOGD("UdpListener: expired 1 udp connection FD:%x ", ls->listener_fd);
-    if (ls->line->close_deadline_ms != 0 || linePayloadParked(ls->line, true) || linePayloadParked(ls->line, false))
+    if (lineHasCloseDeadline(ls->line) || linePayloadParked(ls->line, true) || linePayloadParked(ls->line, false))
         tunnelFailLine(ls->tunnel, ls->line);
     else
         tunnelCloseFrom(ls->tunnel, ls->line);

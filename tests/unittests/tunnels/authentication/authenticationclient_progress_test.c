@@ -565,13 +565,14 @@ static void testExpiredControlLine(void)
     tunnelHoldDownstreamInput(client, line);
     reply(25, last_id, true);
     tunnelCloseFrom(transport, line);
-    twfRequire(ts->control_line == line && line->close_item && lineCanStartWork(line, client) && ts->pending_count == 1,
+    twfRequire(ts->control_line == line && lineHasCloseDeadline(line) && lineCanStartWork(line, client) &&
+                   ts->pending_count == 1,
                "expected control Finish behind a blocked reply");
 
     /* Worker 0 receives independent pull demand before the idle sweep.
      * No request may reserve a correlation on the expired generation. */
     const uint32_t next = ts->next_correlation_id;
-    atomicStoreU64(&clock_us, line->close_deadline_ms * 1000U);
+    atomicStoreU64(&clock_us, twfCloseDeadlineMS(line) * 1000U);
     wloopInvokeNormalCallback(env.loop, requestPull, client);
     twfRequire(ts->next_correlation_id == next && sends == 1 && ts->control_line == NULL && ! ts->pending_count &&
                    ts->reconnect_timer,

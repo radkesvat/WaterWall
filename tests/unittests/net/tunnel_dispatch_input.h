@@ -412,6 +412,11 @@ static input_result_t consumeDrainedItem(tunnel_t *t, line_t *line, input_t *inp
     ++cursor.forwards;
     const size_t remaining = cursor.forwards == 1 ? 300U << 10 : 0;
     twfRequire(lineDrainableCost(line, cursor.up).bytes == remaining, "nested receiver lost the writer's suffix");
+    // The second item can still be queued or already in C's open cursor.
+    const size_t delivered = remaining - lineQueuedCost(line, cursor.up).bytes;
+    twfRequire(tunnelInputBytes(path[kC], line, cursor.up) == delivered &&
+                   tunnelInputHasItem(path[kC], line, cursor.up) == (delivered != 0),
+               "nested snapshot missed the open cursor or included an undelivered item");
     return kInputReady;
 }
 
@@ -637,6 +642,9 @@ static void caseConcurrentWakes(twf_worker_env_t *env)
         sendSegment(line, cursor.expected);
         twfRequire(tunnelInputAwaitingResume(path[kC], line, true) && tunnelRetryPending(path[kC], line, true),
                    "blocked writer did not arrange an independent wake");
+        tunnelResumeInput(path[kC], line, true);
+        twfRequire(cursor.retries == 1 && ! cursor.forwards && tunnelRetryPending(path[kC], line, true),
+                   "a parked writer suppressed an independent input wake or lost its retry");
         wloopEnterOperation();
         tunnelResumeInput(path[kC], line, true); // Timer fires in the same batch as the writer release.
         if (cancel)
@@ -650,7 +658,7 @@ static void caseConcurrentWakes(twf_worker_env_t *env)
         }
         tunnelReleaseUpstreamInput(path[kD], line);
         wloopLeaveOperation(env->loop);
-        twfRequire(cursor.arrivals == 1 && cursor.retries == ! cancel && cursor.forwards == ! cancel &&
+        twfRequire(cursor.arrivals == 1 && cursor.retries == (cancel ? 1U : 2U) && cursor.forwards == ! cancel &&
                        ! tunnelInputHasItem(path[kC], line, true) && ! tunnelInputHeld(path[kC], line, true) &&
                        ! tunnelConsumerPaused(path[kB], line, true) && ! lineInputCost(line, true).charge,
                    "overlapping wakes repeated a retry or left the writer charged or paused");

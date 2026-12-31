@@ -438,7 +438,7 @@ static void testPingAtClosingDeadline(void)
     GSTATE.line_close_timeout_ms = 10;
     tunnelCloseAfterInput(next, line, true);
     GSTATE.line_close_timeout_ms = previous;
-    const uint64_t deadline = line->close_deadline_ms;
+    const uint64_t deadline      = twfCloseDeadlineMS(line);
     twfRequire(deadline == 1010 && linePayloadParked(line, true) && lineCanStartWork(line, node),
                "expected a parked write with the line deadline at the first ping");
 

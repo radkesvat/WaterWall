@@ -1082,10 +1082,10 @@ static void testNestedLookup(tunnel_t *source, tunnel_t *application)
 static void expireBeforeLookup(void *userdata)
 {
     line_t *line = userdata;
-    twfRequire(line->close_deadline_ms && lineCanStartWork(line, resolver) && linePayloadParked(line, true),
+    twfRequire(lineHasCloseDeadline(line) && lineCanStartWork(line, resolver) && linePayloadParked(line, true),
                "expected a lookup with Finish waiting behind startup input");
     // The loop has already processed its timers for this turn.
-    twfSetTimeMS(line->close_deadline_ms);
+    twfSetTimeMS(twfCloseDeadlineMS(line));
 }
 
 static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t *options)
@@ -1283,7 +1283,7 @@ static void testTransportClosingDeadline(domainresolver_transport_t *transport, 
     const unsigned before = writes;
     parkWrite(transport, handle, 'A');
     tunnelCloseAfterInput(next, observed_line, true);
-    const uint64_t deadline = observed_line->close_deadline_ms;
+    const uint64_t deadline = twfCloseDeadlineMS(observed_line);
     twfRequire(deadline && linePayloadParked(observed_line, true) &&
                    lineCanStartWork(observed_line, transport->creator),
                "expected pending EOF behind a parked write");

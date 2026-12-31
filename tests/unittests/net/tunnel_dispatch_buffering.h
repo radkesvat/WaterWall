@@ -68,9 +68,14 @@ static void openBeforeFinish(void *userdata)
 
 static void finishWithReadyReceiver(tunnel_t *t, line_t *line)
 {
+    // A synchronous drain is still inside Finish, even after deferring it.
+    if (reblock_in_replay)
+        tunnelDeferFinish(t, line);
     twfRequire(! tunnelNeighborPayloadBlocked(t, line, true), "a ready replay blocked final output");
     tunnelNextUpstreamPayload(t, line, payload(line, 'f'));
     finishUp(t, line);
+    if (reblock_in_replay)
+        tunnelCompleteFinish(t, line);
 }
 
 static void finishWithBlockedReceiver(tunnel_t *t, line_t *line)
@@ -161,7 +166,7 @@ static void caseBlockedReplay(twf_worker_env_t *env)
             path[kB]->fnFinishU = finishWithBlockedReceiver;
             closeHere(path[kA], line);
             twfRequireEqualText(events.seq, "B", "Finish skipped the blocked handshake");
-            twfRequire(line->backlog_count == 4 && ! lineRunnableEventCount(line) && line->close_item &&
+            twfRequire(line->backlog_count == 4 && ! lineRunnableEventCount(line) && lineHasCloseDeadline(line) &&
                            lineCanStartWork(line, path[kC]),
                        "the handshake lost its ordered suffix");
             tunnelReleaseUpstreamInput(path[kC], line);

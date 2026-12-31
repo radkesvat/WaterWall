@@ -111,7 +111,7 @@ static line_t *startClosing(unsigned gate)
 {
     line_t *l = createLine(path[kA]);
     tunnelNextUpstreamInit(path[kA], l);
-    twfRequire(! l->close_item && ! l->close_deadline_ms, "active line had a closing deadline");
+    twfRequire(! lineHasCloseDeadline(l), "active line had a closing deadline");
     tunnelHoldUpstreamInput(path[gate], l);
     tunnelNextUpstreamPayload(path[gate - 1], l, payload(l, 'x'));
     twfRequire(! tunnelOutputSealed(path[gate], l, false), "a blocked input sealed the reply edge");
@@ -119,9 +119,9 @@ static line_t *startClosing(unsigned gate)
     checkRetired(path[kA], l);
     twfRequire(tunnelOutputSealed(path[gate], l, false) && ! tunnelOutputSealed(path[gate], l, true),
                "parked Finish must seal only the return path");
-    twfRequire(l->backlog_count == 2 && ! lineRunnableEventCount(l) && l->close_item && twfLineRefCount(l) == 4 &&
-                   l->close_deadline_ms == clock_ms + GSTATE.line_close_timeout_ms &&
-                   l->close_deadline_ms == localidletableTestGetDeadline(l->close_item) &&
+    twfRequire(l->backlog_count == 2 && ! lineRunnableEventCount(l) && lineHasCloseDeadline(l) &&
+                   twfLineRefCount(l) == 4 &&
+                   localidletableTestGetDeadline(l->close_item) == clock_ms + GSTATE.line_close_timeout_ms &&
                    localidletableGetIdleItemByHash(l->close_item->table, (hash_t) (uintptr_t) l) == l->close_item,
                "parked Finish lost its first absolute deadline, registration or creator");
     return l;
@@ -136,7 +136,7 @@ static delivery_result_t commitAcrossDeadline(void *context)
 
 static input_result_t acceptAcrossDeadline(tunnel_t *t, line_t *line, input_t *input)
 {
-    twfRequire(clock_ms == line->close_deadline_ms && ! line->aborting, "expiry revoked an accepted handoff");
+    twfRequire(clock_ms == twfCloseDeadlineMS(line) && ! line->aborting, "expiry revoked an accepted handoff");
     discard acceptInput(t, line, input);
     twfRequire(tunnelSubmitPayload(t, line, true, payload(line, 'y'), NULL, NULL) == kTunnelPayloadRefused &&
                    line->aborting,
@@ -155,17 +155,17 @@ static void caseClosingClock(twf_worker_env_t *env)
     line_t             *first    = startClosing(kC);
     local_idle_item_t  *item     = first->close_item;
     local_idle_table_t *table    = env->worker.dispatch.closing;
-    const uint64_t      deadline = first->close_deadline_ms;
+    const uint64_t      deadline = twfCloseDeadlineMS(first);
     clock_ms += 10;
     line_t *second = startClosing(kD);
     twfRequire(localidletableGetItemCount(table) == 2 && registrations == 2 &&
-                   second->close_deadline_ms == deadline + 10,
+                   twfCloseDeadlineMS(second) == deadline + 10,
                "two lines shared their closing clock");
     clock_ms = deadline - 1;
     tunnelHoldUpstreamInput(path[kD], first);
     tunnelReleaseUpstreamInput(path[kC], first);
     tunnelPrevDownstreamEst(path[kE], first);
-    twfRequire(first->close_item == item && first->close_deadline_ms == deadline && registrations == 2 &&
+    twfRequire(first->close_item == item && twfCloseDeadlineMS(first) == deadline && registrations == 2 &&
                    first->backlog_count == 2 && ! lineRunnableEventCount(first),
                "later Finish or Est renewed the deadline");
     twfRequireEqualText(events.seq, "BBCC", "Finish passed a gate or missed a released slot");
@@ -177,8 +177,8 @@ static void caseClosingClock(twf_worker_env_t *env)
                    ! first->aborting && first->close_item == item,
                "a readiness check mutated the expired line before the owner could process it");
     expireIdle(env);
-    twfRequire(first->aborting && ! lineIsAlive(first) && ! first->close_item && ! first->close_deadline_ms &&
-                   ! second->aborting && localidletableGetItemCount(table) == 1 && ! first->default_budget.used.charge,
+    twfRequire(first->aborting && ! lineIsAlive(first) && ! lineHasCloseDeadline(first) && ! second->aborting &&
+                   localidletableGetItemCount(table) == 1 && ! first->default_budget.used.charge,
                "sweep failed to reclaim an idle closing line or expired its sibling");
     twfRequireEqualText(abort_order.seq, "DE", "sweep missed a live borrower");
     twfRequire(first->failure.cause == kLineFailureCloseDeadline && first->failure.slot == UINT16_MAX &&
@@ -190,12 +190,12 @@ static void caseClosingClock(twf_worker_env_t *env)
 #if BYPASS_GENERIC_POOL != 1
     twfRequire(reuse == first, "deadline case did not exercise pool reuse");
 #endif
-    twfRequire(! reuse->close_item && ! reuse->close_deadline_ms && ! reuse->aborting &&
-                   reuse->failure.cause == kLineFailureNone,
+    twfRequire(! lineHasCloseDeadline(reuse) && ! reuse->aborting && reuse->failure.cause == kLineFailureNone,
                "stale deadline or failure after checkout");
     tunnelReleaseUpstreamInput(path[kD], second);
     twfRequireEqualText(events.seq, "BBCCxDE", "second line lost its upload before the later deadline");
-    twfRequire(! second->close_item && ! localidletableGetItemCount(table), "early completion left a table entry");
+    twfRequire(! lineHasCloseDeadline(second) && ! localidletableGetItemCount(table),
+               "early completion left a table entry");
     checkDeath(second);
     clock_ms += 11;
     expireIdle(env);
@@ -211,8 +211,8 @@ static void caseClosingClock(twf_worker_env_t *env)
     admission = (admission_trace_t) {0};
     twfRequire(wloopNowMonotonicMS(env->loop) < clock_ms &&
                    checkedInput(path[kD], first, false, payload(first, '!')) == kTunnelPayloadRefused &&
-                   ! admission.commits && ! admission.delivered && admission.settlements == 1 && ! first->close_item &&
-                   ! localidletableGetItemCount(table),
+                   ! admission.commits && ! admission.delivered && admission.settlements == 1 &&
+                   ! lineHasCloseDeadline(first) && ! localidletableGetItemCount(table),
                "expired admission entered a handler or retained its grant");
     twfRequireEqualText(abort_order.seq, "CDE", "expired admission left work behind");
     twfRequire(first->failure.cause == kLineFailureCloseDeadline, "admission missed close deadline diagnosis");
@@ -238,7 +238,7 @@ static void caseClosingClock(twf_worker_env_t *env)
     GSTATE.line_close_timeout_ms = UINT32_MAX;
     events = abort_order = (twf_trace_t) {0};
     first                = startClosing(kC);
-    twfRequire(first->close_deadline_ms > UINT32_MAX, "maximum override wrapped");
+    twfRequire(twfCloseDeadlineMS(first) > UINT32_MAX, "maximum override wrapped");
     tunnelFailLine(path[kC], first);
     checkDeath(first);
     events = abort_order = (twf_trace_t) {0};
@@ -327,7 +327,7 @@ static line_t *beginDeferred(unsigned index)
     drain.owner->fnFinishU = deferInput;
     wloopInvokeNormalCallback(getWorkerLoop(0), driveDeferred, line);
     drain.owner->fnFinishU = finishUp;
-    twfRequire(drain.finishes == 1 && ! drain.settlements && lineIsAlive(line) && line->close_item &&
+    twfRequire(drain.finishes == 1 && ! drain.settlements && lineIsAlive(line) && lineHasCloseDeadline(line) &&
                    ! line->backlog_count && ! lineRunnableEventCount(line) && ! lineCanStartWork(line, drain.owner) &&
                    tunnelFinishIsDeferred(drain.owner, line) && ! tunnelRequestTurn(drain.owner, line, true, false),
                "deferral completed early, spun or revived independent admission");
@@ -348,7 +348,8 @@ static void caseDeferredFinish(twf_worker_env_t *env)
                "reverse reply did not park at the deferred receiver");
     twfRequire(tunnelRunDrain(&drain.wake, finishDrain, &drain) &&
                    ! tunnelRunDrain(&drain.wake, rejectDecision, NULL) && drain.settlements == 1 && drain.success &&
-                   ! line->close_item && ! admission.commits && ! admission.delivered && admission.settlements == 1,
+                   ! lineHasCloseDeadline(line) && ! admission.commits && ! admission.delivered &&
+                   admission.settlements == 1,
                "lost drain wake or failed to cancel obsolete input");
     twfRequireEqualText(events.seq, "BCzDE", "the final output passed Finish or traveled toward the source");
     checkDeath(line);
@@ -378,9 +379,9 @@ static void caseDeferredFinish(twf_worker_env_t *env)
         else if (mode == 1)
             closeHere(path[kD], line);
         else
-            clock_ms = line->close_deadline_ms;
+            clock_ms = twfCloseDeadlineMS(line);
         twfRequire(! tunnelRunDrain(&drain.wake, rejectDecision, NULL) && ! drain.wakes && ! drain.success &&
-                       drain.settlements == 1 && ! line->close_item &&
+                       drain.settlements == 1 && ! lineHasCloseDeadline(line) &&
                        ! localidletableGetItemCount(env->worker.dispatch.closing),
                    "a canceled close ran a retained callback or settled as success");
         twfRequire(! lineIsAlive(line) && line->aborting == (mode != 1),
@@ -446,7 +447,7 @@ static void caseDrainPeerLoss(twf_worker_env_t *env)
                "the canceled decision waited for cleanup or the worker resumed early");
     discard wloopProcessEvents(env->loop, 0);
     twfRequireEqualText(events.seq, "kxE", "peer loss repeated cleanup or skipped the older delivery");
-    twfRequire(! line->aborting && ! drain.success && drain.settlements == 1 && ! line->close_item,
+    twfRequire(! line->aborting && ! drain.success && drain.settlements == 1 && ! lineHasCloseDeadline(line),
                "peer loss did not cancel the original Finish once");
     checkDeath(line);
     clock_ms = 0;
@@ -524,7 +525,7 @@ static void casePendingInitCompletion(twf_worker_env_t *env)
             twfRequireEqualText(abort_order.seq, cancel ? "BA" : "", "Abort entered C or missed a participant");
             twfRequire(admission.commits == (unsigned) ! cancel && admission.delivered == ! cancel &&
                            admission.settlements == 1 && drain.settlements == 1 && drain.success == ! cancel &&
-                           ! line->close_item && ! line->default_budget.used.charge &&
+                           ! lineHasCloseDeadline(line) && ! line->default_budget.used.charge &&
                            ! wloopDeferPending(&env->worker.dispatch.wake),
                        "early completion lost settlement or retained queued work");
             checkDeath(line);
@@ -717,11 +718,11 @@ static void caseParkedTransition(twf_worker_env_t *env)
                        ! tunnelDispatchHasRunnableEntries(outer_line) && linePayloadParked(outer_line, true) &&
                        tunnelDispatchCanStartBatch(outer_line) && outer_line->backlog_count == (mode == 3 ? 3U : 2U) &&
                        ! wloopDeferPending(&env->worker.dispatch.wake) && ! lineCanStartWork(outer_line, path[kB]) &&
-                       outer_line->close_deadline_ms == (request_close ? clock_ms + GSTATE.line_close_timeout_ms : 0),
+                       twfCloseDeadlineMS(outer_line) == (request_close ? clock_ms + GSTATE.line_close_timeout_ms : 0),
                    "cleanup skipped held input, spun while blocked or lost its deadline");
         if (mode == 2)
         {
-            clock_ms = outer_line->close_deadline_ms;
+            clock_ms = twfCloseDeadlineMS(outer_line);
             expireIdle(env);
             twfRequireEqualText(abort_order.seq, "BCDEA", "deadline failed to retire a parked close request");
             twfRequireEqualText(events.seq, "k", "timeout permitted input or ordinary Finish");
@@ -838,9 +839,9 @@ static void caseFailedFinish(twf_worker_env_t *env)
                             : mode == 1 ? "CDE"
                                         : "DE",
                             "failure missed an attached slot or cleaned a retired sender again");
-        twfRequire(line->aborting && ! lineIsAlive(line) && ! line->close_item && ! line->default_budget.used.charge &&
-                       admission.commits == 1 && admission.settlements == 1 && drain.settlements == 1 &&
-                       ! drain.success,
+        twfRequire(line->aborting && ! lineIsAlive(line) && ! lineHasCloseDeadline(line) &&
+                       ! line->default_budget.used.charge && admission.commits == 1 && admission.settlements == 1 &&
+                       drain.settlements == 1 && ! drain.success,
                    "required failure leaked a grant, charge or terminal obligation");
         checkDeath(line);
     }
@@ -857,15 +858,18 @@ static void closeBoth(void *ctx)
     // older input runs, but it no longer has a peer for its drain.
     tunnelHoldPressure(path[kD], line, true);
     twfRequire(tunnelWriteDrain(path[kC], line, true) == kTunnelFlowWaiting &&
+                   tunnelYieldWriter(path[kC], line, false) == kTunnelFlowWaiting &&
                    tunnelRequestTurn(path[kC], line, true, true) &&
                    tunnelNotifyOutputSealed(path[kC], line, false, false),
                "could not arm a drain and an independent close watch");
     closeHere(path[kB], line);
     closeHere(path[kD], line);
     twfRequire(lineCanStartWork(line, path[kC]) && ! tunnelRetryPending(path[kC], line, true) &&
+                   tunnelRetryPending(path[kC], line, false) &&
                    ! tunnelNotifyPending(path[kC], line, true, kNotifyTurn) &&
                    tunnelNotifyPending(path[kC], line, false, kNotifyOutputSealed),
-               "second seal kept a drain or canceled an active protocol's independent watch");
+               "second seal kept a drain or canceled an active protocol's ordinary work");
+    tunnelCancelDownstreamRetry(path[kC], line);
     if (competing_closes)
     {
         // Check before releasing older input. The fully blocked case
@@ -893,6 +897,7 @@ static void caseCompetingCloses(twf_worker_env_t *env)
     twfSetCase("both neighbors close before a drain, during a deferred Finish or before a second block");
     clock_ms             = __real_getHRTimeUs() / 1000U + 1;
     path[kC]->onProtocolProgress = path[kC]->onRetryUpstream = rejectProgress;
+    path[kC]->onRetryDownstream                              = rejectProgress;
     path[kC]->fnPayloadU = path[kC]->fnPayloadD = competingInput;
     path[kC]->fnFinishU                         = deferInput;
     for (competing_closes = 0; competing_closes < 3; ++competing_closes)
@@ -918,7 +923,7 @@ static void caseCompetingCloses(twf_worker_env_t *env)
             tunnelPrevDownstreamPayload(path[kD], line, payload(line, 'z'));
         }
         wloopInvokeNormalCallback(env->loop, closeBoth, line);
-        twfRequire(! lineIsAlive(line) && ! line->aborting && ! line->close_item && ! line->backlog_count &&
+        twfRequire(! lineIsAlive(line) && ! line->aborting && ! lineHasCloseDeadline(line) && ! line->backlog_count &&
                        ! drain.wake.line && ! tunnelRunDrain(&drain.wake, rejectDecision, NULL) && ! drain.success &&
                        drain.settlements == 1,
                    "the lost drain stranded a slot, granted success or kept a stale wake");
@@ -932,6 +937,7 @@ static void caseCompetingCloses(twf_worker_env_t *env)
     path[kC]->fnPayloadU = tunnelDefaultUpstreamPayload;
     path[kC]->fnPayloadD = payloadDown;
     path[kC]->fnFinishU  = finishUp;
+    path[kC]->onRetryDownstream = NULL;
     clock_ms             = 0;
     wloopUpdateTime(env->loop);
 }

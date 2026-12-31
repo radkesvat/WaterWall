@@ -902,7 +902,7 @@ static void caseStartupWakeExpiry(void)
     gnsRequire(tunnelReceiverPayloadPending(fixture.client, fixture.app, true) && ! wireHasPacket(),
                "expected a delayed handshake with Finish behind the last write");
     // Only the owner clock advances. The native library retains its own clock.
-    twfSetTimeMS(fixture.app->close_deadline_ms);
+    twfSetTimeMS(twfCloseDeadlineMS(fixture.app));
     gnsTestStep();
     twfSetTimeMS(0);
     gnsRequire(! lineIsAlive(fixture.app) && fixture.app->aborting && ! lineIsAlive(fixture.transport) &&
@@ -1515,8 +1515,8 @@ static void casePeerCloseWhilePaused(void)
             tunnel_t *reader      = side ? fixture.service : fixture.source;
             line_t   *reader_line = side ? fixture.service_line : fixture.app;
             gnsRequire(pumpUntilWithin(receivingCarrierClosing, kCloseWaitMs) && lineIsAlive(carrier) &&
-                           carrier->close_item && lineCanStartWork(reader_line, reader) && ! fixture.received[! side] &&
-                           ! fixture.app_finishes && ! fixture.service_finishes,
+                           lineHasCloseDeadline(carrier) && lineCanStartWork(reader_line, reader) &&
+                           ! fixture.received[! side] && ! fixture.app_finishes && ! fixture.service_finishes,
                        "peer close did not retain the paused reader and its ordered drain");
             tunnelReleaseInput(reader, reader_line, side);
             gnsRequire(pumpUntilWithin(allFinished, kCloseWaitMs), "peer close did not finish its receive drain");

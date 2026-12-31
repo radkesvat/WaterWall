@@ -624,7 +624,7 @@ static void caseWindowAndFin(bool blocked)
     discard wloopProcessEvents(f.env.loop, 0);
     if (blocked)
     {
-        twfRequire(! f.delivered && ! f.finishes && lineIsAlive(f.line) && f.line->close_item &&
+        twfRequire(! f.delivered && ! f.finishes && lineIsAlive(f.line) && lineHasCloseDeadline(f.line) &&
                        ls->receive_credit.tail && ls->rx_uncredited == TCP_WND &&
                        lineQueuedCost(f.line, true).bytes + sbufGetLength(ls->receive_credit.tail) == f.submitted,
                    "peer FIN overtook a blocked receive or lost the required suffix");

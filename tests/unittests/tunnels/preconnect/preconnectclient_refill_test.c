@@ -1229,7 +1229,7 @@ static void testPausedHandoffFinish(handoff_result_t result)
     if (result == kHandoffCancel)
         tunnelHoldDownstreamInput(f.prev, application);
     if (result == kHandoffExpire)
-        fake_now_us = carrier->close_deadline_ms * 1000U;
+        fake_now_us = twfCloseDeadlineMS(carrier) * 1000U;
     if (result != kHandoffCancel)
         tunnelReleaseInput(f.prev, application, false);
     fake_now_us = 0;

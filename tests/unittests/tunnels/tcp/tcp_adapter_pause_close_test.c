@@ -1371,7 +1371,7 @@ static void runCloseLingerPendingConnectCase(pending_connect_t mode)
                        wioResolveDeferredEvent(&completion) == NULL,
                    "Finish retained an unused dial");
     else
-        twfRequire(tunnelFinishIsDeferred(adapter, fixture.line) && fixture.line->close_item != NULL &&
+        twfRequire(tunnelFinishIsDeferred(adapter, fixture.line) && lineHasCloseDeadline(fixture.line) &&
                        ! lineCanStartWork(fixture.line, adapter) && ! wioIsDraining(fixture.io) &&
                        localidletableGetItemCount(fixture.tables[0]) == 1 && ! (wioGetEvents(fixture.io) & WW_READ),
                    "Finish released the pending dial before output could start");
@@ -2792,7 +2792,7 @@ static void checkDirectionalReplay(tunnel_t *listener, line_t *line, wio_t *io, 
     if (orderly)
     {
         notifyDirectEOF(io);
-        twfRequire(! lineCanStartWork(line, listener) && lineIsAlive(line) && line->close_item != NULL,
+        twfRequire(! lineCanStartWork(line, listener) && lineIsAlive(line) && lineHasCloseDeadline(line),
                    "clean source EOF discarded a blocked suffix");
     }
     else if (reset)
@@ -3038,10 +3038,10 @@ static void runDirectionalPair(direct_close_t mode)
                        "source retirement lost a pending upload or started an early dial");
             if (pending)
                 twfRequire(tunnelReceiverPayloadPending(resolver, line, true) && lineCanStartWork(line, resolver) &&
-                               line->close_item,
+                               lineHasCloseDeadline(line),
                            "required DNS input lost ownership or the closing deadline");
             if (mode == kDirectDeadlineDuringDNS)
-                test_clock_us = line->close_deadline_ms * 1000;
+                test_clock_us = twfCloseDeadlineMS(line) * 1000;
             resolveConnectorLoopback();
             test_clock_us = 0;
             if (dial)

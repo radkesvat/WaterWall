@@ -13,7 +13,7 @@ static void testPausedConnectorReadAtDeadline(void)
     expectSend(&f, line, 0, 0, "request");
     queueHeldClose(f.prev, f.connector, line, false);
     wloopEnterOperation();
-    twfSetTimeMS(line->close_deadline_ms);
+    twfSetTimeMS(twfCloseDeadlineMS(line));
     receiveFrom(&f, ls->v4, ls->targets->addr, "");
     twfRequire(line->aborting && ! f.payload_calls, "paused UDP reply missed the closing deadline");
     twfSetTimeMS(0);

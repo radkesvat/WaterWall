@@ -207,8 +207,8 @@ static void captureWrite(tunnel_t *next, line_t *line, sbuf_t *buf)
     lineReuseBuffer(line, buf);
     if (f->expire_drain_output)
     {
-        twfRequire(line->close_item && f->wire[3] == NGHTTP2_DATA, "expiry missed the first DATA handoff");
-        now_us                 = line->close_deadline_ms * 1000;
+        twfRequire(lineHasCloseDeadline(line) && f->wire[3] == NGHTTP2_DATA, "expiry missed the first DATA handoff");
+        now_us                 = twfCloseDeadlineMS(line) * 1000;
         f->expire_drain_output = false;
     }
     else if (f->pending_refill)
@@ -561,7 +561,7 @@ static void caseFinishDuringWebSocketReplay(bool resume)
     if (! resume)
     {
         tunnelCloseFrom(f.prev, f.line);
-        twfRequire(lineIsAlive(f.line) && f.line->close_item && f.writes == 1 && ! f.trace.next_finish,
+        twfRequire(lineIsAlive(f.line) && lineHasCloseDeadline(f.line) && f.writes == 1 && ! f.trace.next_finish,
                    "Finish passed the blocked WebSocket frame");
     }
     tunnelReleaseUpstreamInput(f.next, f.line);
@@ -746,7 +746,7 @@ static void casePendingManyBuffers(void)
     twfRequire(lineIsAlive(f.line) && tunnelReceiverPayloadPending(f.http, f.line, true) && ! f.writes,
                "empty uploads escaped the startup block");
     tunnelCloseFrom(f.prev, f.line);
-    twfRequire(lineIsAlive(f.line) && f.line->close_item && ! f.trace.next_finish && ! f.trace.prev_finish,
+    twfRequire(lineIsAlive(f.line) && lineHasCloseDeadline(f.line) && ! f.trace.next_finish && ! f.trace.prev_finish,
                "Finish overtook empty Payloads awaiting the Upgrade");
     tunnelFailLine(f.next, f.line);
     twfRequireLineStateZeroed(f.line, f.http, "readiness teardown retained queue accounting");
@@ -1197,7 +1197,7 @@ static void caseCustomUpgrade(unsigned action)
     if (action == 0 || action == 2)
     {
         if (action == 2)
-            twfRequire(f.line->close_item && ! lineCanStartWork(f.line, f.prev),
+            twfRequire(lineHasCloseDeadline(f.line) && ! lineCanStartWork(f.line, f.prev),
                        "source Finish did not park behind accepted raw bytes");
         twfRequire(! f.writes && tunnelReceiverPayloadPending(f.http, f.line, true),
                    "raw replay ignored the transport hold");
@@ -1267,7 +1267,7 @@ static void finishApplication(fixture_t *f)
         twfRequireLineStateZeroed(f->line, f->http, "detachment retained application state");
     }
     else if (lineIsAlive(f->line))
-        twfRequire(tunnelFinishIsDeferred(f->http, f->line) && f->line->close_item &&
+        twfRequire(tunnelFinishIsDeferred(f->http, f->line) && lineHasCloseDeadline(f->line) &&
                        ! ((httpclient_tstate_t *) tunnelGetState(f->http))->workers[0].owned_lines &&
                        twfComponentTimers(f->env.loop) == 0,
                    "HTTP drain did not share WW's closing entry");
@@ -1350,7 +1350,7 @@ static void caseHttp2FinishDrainsAfterApplicationDies(void)
     finishApplication(&f);
     httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
     twfRequire(lineIsAlive(f.carrier) && ls->session != NULL && h2DataPendingBytes(&ls->h2_data) == kLargeBody &&
-                   f.line->close_item != NULL && f.trace.next_finish == 0,
+                   lineHasCloseDeadline(f.line) && f.trace.next_finish == 0,
                "application Finish discarded flow-controlled upload data");
 
     peerStartResponse(&f, false);
@@ -1376,7 +1376,7 @@ static void caseHttp2DrainDeadline(uint32_t timeout_ms, bool complete, bool befo
     GSTATE.line_close_timeout_ms = timeout_ms;
     finishApplication(&f);
     httpclient_lstate_t     *ls       = lineGetState(f.line, f.http);
-    const uint64_t           deadline = f.line->close_deadline_ms;
+    const uint64_t           deadline = twfCloseDeadlineMS(f.line);
     const local_idle_item_t *item     = f.line->close_item;
     twfRequire(deadline == now_us / 1000 + timeout_ms && item != NULL && timer_add_calls == 1,
                "application Finish did not arm exactly one WW closing deadline");
@@ -1399,7 +1399,7 @@ static void caseHttp2DrainDeadline(uint32_t timeout_ms, bool complete, bool befo
                        "partial upload window submission failed");
             peerPump(&f);
             twfRequire(h2DataPendingBytes(&ls->h2_data) == kLargeBody - 7 * (i + 1) &&
-                           f.line->close_deadline_ms == deadline && f.line->close_item == item &&
+                           twfCloseDeadlineMS(f.line) == deadline && f.line->close_item == item &&
                            twfComponentTimers(f.env.loop) == 0,
                        "progress changed the WW deadline");
         }
@@ -1445,8 +1445,9 @@ static void caseHttp2ClosingAdmission(bool refuse)
     finishApplication(&f);
     if (! refuse)
     {
-        twfRequire(timer_add_calls == 1 && ! f.trace.prev_finish && lineIsAlive(f.line) && f.line->close_item &&
-                       wloopQuiesceRequested(f.env.loop) && ! wloopIsQuiescing(f.env.loop),
+        twfRequire(timer_add_calls == 1 && ! f.trace.prev_finish && lineIsAlive(f.line) &&
+                       lineHasCloseDeadline(f.line) && wloopQuiesceRequested(f.env.loop) &&
+                       ! wloopIsQuiescing(f.env.loop),
                    "a stop request interrupted an admitted close");
         tunnelDispatchQuiesce(getCurrentWorker());
         wloopQuiesceNormalWork(f.env.loop);
@@ -1477,7 +1478,7 @@ static void caseDetachedUploadDeadline(uint32_t core_ms, bool complete)
     const uint64_t start         = now_us / 1000;
     finishApplication(&f);
     httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
-    twfRequire(f.line != f.carrier && ! f.carrier->close_item && ! ls->application_line &&
+    twfRequire(f.line != f.carrier && ! lineHasCloseDeadline(f.carrier) && ! ls->application_line &&
                    ls->detached_upload.deadline_ms == start + 30000 && twfComponentTimers(f.env.loop) == 1,
                "application deadline leaked into the retained HTTP/2 carrier");
     advanceClock(&f, (start + 10000) * 1000);
@@ -1487,7 +1488,7 @@ static void caseDetachedUploadDeadline(uint32_t core_ms, bool complete)
     if (complete)
     {
         twfRequire(f.received_body == kLargeBody && f.end_streams == 1 && ! ls->detached_upload.timer &&
-                       ! f.carrier->close_item && twfComponentTimers(f.env.loop) == 0,
+                       ! lineHasCloseDeadline(f.carrier) && twfComponentTimers(f.env.loop) == 0,
                    "successful upload retained close work");
         advanceClock(&f, (start + 610000) * 1000);
         checkRetainedCarrierPing(&f);
@@ -1516,7 +1517,7 @@ static void caseDetachedH2cLateAcceptance(void)
     tunnelNextUpstreamPayload(f.prev, f.line, textPayload(&f, "upload"));
     finishApplication(&f);
     const httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
-    twfRequire(f.line != f.carrier && ls->detached_upload.timer && ! f.carrier->close_item,
+    twfRequire(f.line != f.carrier && ls->detached_upload.timer && ! lineHasCloseDeadline(f.carrier),
                "pending h2c upgrade lost its independent deadline");
     now_us = ls->detached_upload.deadline_ms * 1000;
     tunnelPrevDownstreamPayload(
@@ -1548,11 +1549,11 @@ static void caseHttp2LinkedUploadDeadline(void)
     tunnelNextUpstreamPayload(f.prev, f.line, payload(&f, kH2DataPauseBytes, false));
     tunnelNextUpstreamPayload(f.prev, f.line, payload(&f, 1, false));
     tunnelCloseFrom(f.prev, f.line);
-    twfRequire(f.line->close_item && ! f.carrier->close_item && lineQueuedPayloadCount(f.line, true) == 1 &&
-                   ! lineRunnableEventCount(f.line) && ! f.writes,
+    twfRequire(lineHasCloseDeadline(f.line) && ! lineHasCloseDeadline(f.carrier) &&
+                   lineQueuedPayloadCount(f.line, true) == 1 && ! lineRunnableEventCount(f.line) && ! f.writes,
                "window exhaustion did not keep the application linked");
     const uint8_t credit[] = {0, 0, 4, NGHTTP2_WINDOW_UPDATE, 0, 0, 0, 0, 1, 0, 0, 0, 7};
-    now_us                 = f.line->close_deadline_ms * 1000 - 1;
+    now_us                 = twfCloseDeadlineMS(f.line) * 1000 - 1;
     feedWire(&f, credit, sizeof(credit));
     twfRequire(f.writes == 1 && f.wire_length == 9 + 7, "the carrier lost credit before the deadline");
     tunnelHoldPressure(f.next, f.carrier, true);
@@ -1579,7 +1580,8 @@ static void caseHttp2CarrierEndsWithParkedUpload(void)
     twfRequire(tunnelInputGated(f.http, f.line, true) && lineQueuedPayloadCount(f.line, true) == 1,
                "the in-flight suffix did not park on the separate application line");
     tunnelCloseFrom(f.next, f.carrier);
-    twfRequire(! lineIsAlive(f.line) && ! f.line->backlog_count && ! f.line->close_item && f.trace.prev_finish == 1,
+    twfRequire(! lineIsAlive(f.line) && ! f.line->backlog_count && ! lineHasCloseDeadline(f.line) &&
+                   f.trace.prev_finish == 1,
                "carrier loss stranded its application input or closed the application twice");
     requireCarrierClosed(&f, 0);
     teardown(&f);
@@ -1706,9 +1708,9 @@ static void caseHttp2FinishBeforeWebSocketReady(void)
     finishApplication(&f);
     httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
     twfRequire(lineIsAlive(f.carrier) && ! bufferqueueGetEntryCount(&ls->pending_up) &&
-                   tunnelInputBytes(f.http, f.line, true) == 6 && f.line->close_item != NULL,
+                   tunnelInputBytes(f.http, f.line, true) == 6 && lineHasCloseDeadline(f.line),
                "application Finish discarded an upload waiting for WebSocket readiness");
-    advanceClock(&f, f.line->close_deadline_ms * 1000 + 1001000);
+    advanceClock(&f, twfCloseDeadlineMS(f.line) * 1000 + 1001000);
     requireCarrierClosed(&f, 0);
     teardown(&f);
 }
@@ -2244,13 +2246,13 @@ static void caseWebSocketCloseCredit(bool peer_close, uint8_t credit, bool expir
     {
         const httpclient_lstate_t *ls = lineGetState(f.carrier, f.http);
         twfRequire(lineIsAlive(f.carrier) && ls->application_line == NULL &&
-                       ! tunnelConsumerPaused(f.next, f.carrier, false) && f.line->close_item != NULL &&
+                       ! tunnelConsumerPaused(f.next, f.carrier, false) && lineHasCloseDeadline(f.line) &&
                        timer_add_calls == 1 && h2DataPendingBytes(&ls->h2_data) == 6U - credit &&
                        f.writes == (credit != 0) &&
                        (credit == 0 || (frameLength(f.wire) == credit && ! (f.wire[4] & NGHTTP2_FLAG_END_STREAM))),
                    "partial Close lost its carrier or finalized prematurely");
         if (expire)
-            advanceClock(&f, f.line->close_deadline_ms * 1000 + 1001000);
+            advanceClock(&f, twfCloseDeadlineMS(f.line) * 1000 + 1001000);
         else
         {
             const uint8_t update[] = {0, 0, 4, NGHTTP2_WINDOW_UPDATE, 0, 0, 0, 0, 1, 0, 0, 0, (uint8_t) (6 - credit)};

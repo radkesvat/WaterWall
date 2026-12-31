@@ -821,7 +821,7 @@ static void testLinkedAlarmExpiry(void)
     GSTATE.line_close_timeout_ms = 25;
     ownerFinish(&f, f.line);
     GSTATE.line_close_timeout_ms = previous;
-    twfSetTimeMS(f.line->close_deadline_ms);
+    twfSetTimeMS(twfCloseDeadlineMS(f.line));
     discard wloopProcessEvents(f.env.loop, 0);
     twfSetTimeMS(0);
     twfRequire(! lineIsAlive(f.line) && f.line->aborting && ! lineIsAlive(owned_line),
@@ -2181,7 +2181,7 @@ static void endReceiveDrain(bool client, drain_end_t end)
         tunnelFailLine(f.node, carrier);
         break;
     case kDrainLineExpiry:
-        twfSetTimeMS(carrier->close_deadline_ms);
+        twfSetTimeMS(twfCloseDeadlineMS(carrier));
         break;
     case kDrainTimerExpiry: {
         const uint64_t deadline = context->drain_deadline_us;

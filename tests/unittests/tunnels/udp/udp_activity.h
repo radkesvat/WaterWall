@@ -53,6 +53,6 @@ static void queueHeldClose(tunnel_t *owner, tunnel_t *source, line_t *line, bool
                "failed to request the sibling close");
     tunnelCloseFrom(owner, other);
     twfReleaseObservedLine(other);
-    twfRequire(line->close_item && lineCanStartWork(line, source) && tunnelConsumerPaused(source, line, up),
+    twfRequire(lineHasCloseDeadline(line) && lineCanStartWork(line, source) && tunnelConsumerPaused(source, line, up),
                "UDP close did not wait for the paused peer");
 }

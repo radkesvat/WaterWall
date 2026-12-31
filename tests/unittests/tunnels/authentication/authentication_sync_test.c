@@ -2950,12 +2950,12 @@ static void testControllerClosingDeadline(void)
     tunnelHoldUpstreamInput(controller, closing);
     authTestControllerPayload(controller, closing);
     tunnelCloseFrom(controller->prev, closing);
-    require(closing->close_item && lineCanStartWork(closing, controller) && lineIsAlive(other),
+    require(lineHasCloseDeadline(closing) && lineCanStartWork(closing, controller) && lineIsAlive(other),
             "expected one closing controller line and one active sibling");
 
     /* A policy sweep can reach the line before the closing table does.
      * The account itself is still eligible on both connections. */
-    atomicStoreU64(&now_us, closing->close_deadline_ms * 1000U);
+    atomicStoreU64(&now_us, twfCloseDeadlineMS(closing) * 1000U);
     wloopEnterOperation();
     authTestControllerSweep(controller);
     wloopLeaveOperation(loops[0]);

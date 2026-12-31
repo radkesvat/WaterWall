@@ -130,14 +130,6 @@ static const tunnel_dispatch_frame_t *activeFrame(const tunnel_dispatch_t *dispa
     return frame;
 }
 
-static tunnel_dispatch_frame_t *currentFrame(tunnel_t *self, line_t *line)
-{
-    tunnel_dispatch_frame_t *frame = dispatchWorker(line)->dispatch.active;
-    return frame != NULL && frame->line == line && frame->target == self && ! frame->cleaning && ! line->is_packet_line
-               ? frame
-               : NULL;
-}
-
 uint64_t tunnelPayloadTimeMS(tunnel_t *self, line_t *line)
 {
     const tunnel_dispatch_frame_t *frame = currentFrame(self, line);
@@ -501,8 +493,7 @@ static void disarmClose(line_t *line)
     local_idle_item_t *item = line->close_item;
     if (! item)
         return;
-    line->close_item        = NULL;
-    line->close_deadline_ms = 0;
+    line->close_item = NULL;
     if (UNLIKELY(! localidletableRemoveIdleItem(item->table, item)))
     {
         LOGF("Dispatch lost a live closing deadline");
@@ -560,8 +551,7 @@ static void closeExpired(local_idle_item_t *item)
     line_t *line = item->userdata;
     assert(line->close_item == item);
     // Expiry owns the item. During table drain it is already detached.
-    line->close_item        = NULL;
-    line->close_deadline_ms = 0;
+    line->close_item = NULL;
     dispatchAbort(
         line, NULL, item->expiring ? kLineFailureCloseDeadline : kLineFailureShutdown, kLineFailureNoDirection, 0);
     lineUnref(line);
@@ -569,7 +559,8 @@ static void closeExpired(local_idle_item_t *item)
 
 static bool deadlineReached(const line_t *line)
 {
-    return line->close_item && getHRTimeUs() / 1000U >= line->close_deadline_ms;
+    const local_idle_item_t *item = line->close_item;
+    return item && getHRTimeUs() / 1000U >= item->expire_at_ms;
 }
 
 bool tunnelDispatchHasTime(line_t *line)
@@ -591,7 +582,7 @@ static bool beginClose(line_t *line)
         dispatchAbort(line, NULL, kLineFailureShutdown, kLineFailureNoDirection, 0);
         return false;
     }
-    if (line->close_item)
+    if (lineHasCloseDeadline(line))
         return tunnelDispatchHasTime(line);
     assert(GSTATE.line_close_timeout_ms > 0);
     if (! dispatch->closing)
@@ -602,13 +593,12 @@ static bool beginClose(line_t *line)
         line->close_item = localidletableCreateItem(
             dispatch->closing, (hash_t) (uintptr_t) line, line, closeExpired, GSTATE.line_close_timeout_ms);
     }
-    if (! line->close_item)
+    if (! lineHasCloseDeadline(line))
     {
         dispatchAbort(line, NULL, kLineFailureCapacity, kLineFailureNoDirection, 0);
         return false;
     }
     lineRef(line);
-    line->close_deadline_ms = line->close_item->expire_at_ms;
     return true;
 }
 
@@ -665,7 +655,7 @@ bool tunnelStreamReaderGone(tunnel_t *self, line_t *line, bool upstream)
     // relay may still need the bytes, for example to decode a credit grant.
     while (! tunnelOutputSealed(self, line, upstream))
     {
-        if (! line->close_item)
+        if (! lineHasCloseDeadline(line))
             return false;
         self = lineNeighbor(line, self, upstream);
         if (! self || ! lineTunnelIsAttached(line, self))
@@ -902,8 +892,8 @@ bool tunnelTryRejectOpen(tunnel_t *self, line_t *line, line_failure_t cause, int
         return false;
 
     dispatchRecordFailure(line, self, cause, kLineFailureUpload, error);
-    if (! lineCanStartWork(line, self) || line->close_item || lineIsFallback(line) || ! atRouteEnd(line, self) ||
-        ! lineInputIsStream(line, self, true) || ! tunnelCanSend(self, line, false) ||
+    if (! lineCanStartWork(line, self) || lineHasCloseDeadline(line) || lineIsFallback(line) ||
+        ! atRouteEnd(line, self) || ! lineInputIsStream(line, self, true) || ! tunnelCanSend(self, line, false) ||
         ! canAnswerOpenFailure(line, lineNeighbor(line, self, false)))
         return false;
 
@@ -929,7 +919,7 @@ bool tunnelTryRejectOpen(tunnel_t *self, line_t *line, line_failure_t cause, int
 line_failure_t tunnelOpenFailure(tunnel_t *self, line_t *line)
 {
     const tunnel_dispatch_frame_t *frame = currentFrame(self, line);
-    if (! frame || ! frame->finishing || frame->upstream || line->aborting)
+    if (! frame || frame->kind != kTunnelFlowFinish || frame->upstream || line->aborting)
         return kLineFailureNone;
     const line_dispatch_slot_t *slot = dispatchSlot(line, self);
     return slot->open_role == kOpenFailureAnswer ? slot->rejected_open : kLineFailureNone;
@@ -1160,13 +1150,13 @@ static void finishSide(tunnel_t *self, line_t *line, bool upstream, bool reserve
 
 void tunnelDeferFinish(tunnel_t *self, line_t *line)
 {
-    tunnel_dispatch_frame_t *frame = currentFrame(self, line);
-    assert(frame && frame->finishing && ! frame->deferred);
+    const tunnel_dispatch_frame_t *frame = currentFrame(self, line);
+    assert(frame && frame->kind == kTunnelFlowFinish);
+    discard frame;
+    // Completing a deferred Finish moves the slot back to Retiring.
+    assert(lineSlotPhase(line, self) == kLineSlotRetiring && dispatchSlot(line, self)->finish == kSlotFinishActive);
     if (! line->aborting)
-    {
-        frame->deferred                       = true;
         line->slot_storage[self->chain_index] = kLineSlotDeferred;
-    }
 }
 
 /* Only the Init that reserved this predecessor delays completion. An
@@ -1336,7 +1326,6 @@ static bool deliverFinish(tunnel_dispatch_frame_t *frame, const tunnel_dispatch_
         dir->finish_owner     = t;
         slot->observed_finish = true;
     }
-    frame->finishing      = true;
     slot->finish          = kSlotFinishActive;
     slot->finish_upstream = frame->upstream;
     slot->finish_time_ms  = event->time_us / 1000U;
@@ -1357,7 +1346,8 @@ static bool deliverFinish(tunnel_dispatch_frame_t *frame, const tunnel_dispatch_
         slot->rejected_open = kLineFailureNone;
     // Finish may keep an existing timer as a drain without moving its deadline.
     dispatchCancelWakes(slot, kRevokeOrdinary);
-    if (tunnelDispatchHasTime(line) && slot->finish == kSlotFinishActive && (! frame->deferred || slot->cancel_drain))
+    if (tunnelDispatchHasTime(line) && slot->finish == kSlotFinishActive &&
+        (lineSlotPhase(line, t) != kLineSlotDeferred || slot->cancel_drain))
         requestCompletion(line, slot, frame);
     return true;
 }
@@ -1432,14 +1422,15 @@ static bool deliver(tunnel_dispatch_entry_t *event, tunnel_dispatch_entry_t *que
     else
         valid = valid && lineTunnelIsAttached(line, t);
 
-    // A queued event leaves the queue once, even if the handler blocks.
-    // Check cursor arithmetic before transferring its charge and committing.
+    // A normal receiver is idle here, so all unread bytes are in its slot.
+    // Check cursor arithmetic before transferring the charge and committing.
+    assert(packet || ! activeFrame(dispatch, line, t));
     const bool payload = ! packet && event->kind == kTunnelFlowPayload;
     if (valid && payload)
     {
         if (queued)
             ++line->directions[up].attempts;
-        if (UNLIKELY(sbufGetLength(event->payload) > SIZE_MAX - tunnelInputBytes(t, line, up)))
+        if (UNLIKELY(sbufGetLength(event->payload) > SIZE_MAX - slotInput(line, t, up)->delivered.bytes))
         {
             dispatchFailInput(line, t, up, kLineFailureCapacity);
             valid = false;
@@ -1464,7 +1455,6 @@ static bool deliver(tunnel_dispatch_entry_t *event, tunnel_dispatch_entry_t *que
         discard joined;
         dispatchFlowAttach(line, t, event->sender);
     }
-    assert(packet || ! activeFrame(dispatch, line, t));
     tunnel_dispatch_frame_t frame = {.line        = line,
                                      .target      = t,
                                      .parent      = dispatch->active,

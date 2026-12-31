@@ -656,8 +656,8 @@ static void testClientReadyDrainStopsAtPause(void)
 static void expireBeforeClientWake(void *userdata)
 {
     line_t *line = userdata;
-    requireClient(line->close_deadline_ms != 0, "client Finish did not start a deadline");
-    twfSetTimeMS(line->close_deadline_ms);
+    requireClient(lineHasCloseDeadline(line), "client Finish did not start a deadline");
+    twfSetTimeMS(twfCloseDeadlineMS(line));
 }
 
 static void testClientBoundedOutput(bool expire)

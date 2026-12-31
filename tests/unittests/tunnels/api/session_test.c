@@ -1280,7 +1280,7 @@ static void disconnectDuringBackpressure(void)
                 lineQueuedPayloadCount(line, true) == 1,
             "expected one request held outside the busy gateway");
     sourceClose();
-    require(lineIsAlive(line) && line->close_item, "source close passed the queued request");
+    require(lineIsAlive(line) && lineHasCloseDeadline(line), "source close passed the queued request");
     require(__real_sendWorkerMessageForceQueueWithCleanup(
                 0, held.callback, held.cleanup, held.args[0], held.args[1], held.args[2]) ==
                 kWorkerMessageSubmitAccepted,
@@ -1288,7 +1288,7 @@ static void disconnectDuringBackpressure(void)
     memoryZero(&held, sizeof(held));
     for (unsigned i = 0; i < 8 && lineIsAlive(line); ++i)
         pump();
-    require(! lineIsAlive(line) && ! line->aborting && ! line->close_item && calls == 1 && ! writes,
+    require(! lineIsAlive(line) && ! line->aborting && ! lineHasCloseDeadline(line) && calls == 1 && ! writes,
             "disconnected gateway retained pressure, executed another request or reflected output");
     closeLine();
 }

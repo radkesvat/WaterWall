@@ -874,7 +874,7 @@ static void caseCarrierFinishWithQueuedInput(void)
                 tunnelFailLine(reader, application);
             else if (action == kExpireDrain)
             {
-                clock_us = carrier->close_deadline_ms * 1000;
+                clock_us = twfCloseDeadlineMS(carrier) * 1000;
                 twfReleasePayload(&fixture.write_gate);
             }
             else if (action == kPauseReader)

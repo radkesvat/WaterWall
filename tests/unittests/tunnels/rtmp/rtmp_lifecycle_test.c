@@ -1719,7 +1719,7 @@ static void drainAtRtmpDeadline(est_fixture_t *f, bool server, uint64_t timeout_
         twfRequire(tunnelReceiverPayloadPending(f->node, f->line, server), "missing final carrier read");
     }
     tunnelCloseAfterInput(wire, f->line, ! server);
-    const uint64_t deadline = f->line->close_deadline_ms;
+    const uint64_t deadline = twfCloseDeadlineMS(f->line);
     now_us += timeout_us;
     twfRequire(now_us / 1000U < deadline && tunnelOutputSealed(f->node, f->line, ! server) &&
                    ! tunnelOutputSealed(f->node, f->line, server),
@@ -1733,7 +1733,7 @@ static void drainAtRtmpDeadline(est_fixture_t *f, bool server, uint64_t timeout_
     else
         discard wloopProcessEvents(f->env.loop, 0);
     twfRequire(lineIsAlive(f->line) && ! f->line->aborting && ! twfComponentTimers(f->env.loop) &&
-                   f->line->close_deadline_ms == deadline && tunnelReceiverPayloadPending(wire, f->line, ! server),
+                   twfCloseDeadlineMS(f->line) == deadline && tunnelReceiverPayloadPending(wire, f->line, ! server),
                "RTMP timeout canceled an earlier carrier write or changed its close deadline");
     twfRequire(tunnelRunDrain(&write, twfReleaseSessionWrite, &wire_gate), "carrier lost its write wake after EOF");
     twfRequire(! lineIsAlive(f->line) && ! f->line->aborting && f->down_finish_count == 1 &&

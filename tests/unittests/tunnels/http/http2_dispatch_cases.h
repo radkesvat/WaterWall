@@ -420,7 +420,7 @@ static void checkTerminalPiece(writer_mode_t mode, uint64_t deadline)
     requireWireParked();
     twfRequire(writer.gate && writer.remaining && lineQueuedPayloadCount(f.line, kWireOutputUpstream) == 1 &&
                    tunnelReceiverPayloadPending(writer.wire, f.line, kWireOutputUpstream) &&
-                   tunnelFinishIsDeferred(f.http, f.line) && f.line->close_deadline_ms == deadline,
+                   tunnelFinishIsDeferred(f.http, f.line) && twfCloseDeadlineMS(f.line) == deadline,
                "terminal piece was not retained under the first closing deadline");
     if (mode == kResetTerminal || mode == kResetNoError)
     {
@@ -498,7 +498,7 @@ static void creditWithParkedInput(writer_mode_t mode, bool closing, bool rebound
     if (closing)
         tunnelCloseFrom(writer.producer, f.owner_line);
     settleWriter();
-    const uint64_t deadline = f.owner_line->close_deadline_ms;
+    const uint64_t deadline = twfCloseDeadlineMS(f.owner_line);
     twfRequire((closing || producerHeld()) && tunnelInputGated(f.http, f.owner_line, kWireOutputUpstream) &&
                    ! writer.grants && ! writer.finish_entries &&
                    h2DataPendingBytes(&state()->h2_data) == kInitialBytes &&
@@ -636,12 +636,12 @@ static void creditWithParkedInput(writer_mode_t mode, bool closing, bool rebound
         {
 #ifdef TEST_HTTP_CLIENT
             if (retain_carrier)
-                twfRequire(! lineIsAlive(f.owner_line) && ! f.line->close_deadline_ms &&
+                twfRequire(! lineIsAlive(f.owner_line) && ! lineHasCloseDeadline(f.line) &&
                                closeDrainIsActive(&state()->detached_upload),
                            "detached upload lost its independent deadline");
             else
 #endif
-                twfRequire(tunnelFinishIsDeferred(f.http, f.line) && f.line->close_deadline_ms == deadline,
+                twfRequire(tunnelFinishIsDeferred(f.http, f.line) && twfCloseDeadlineMS(f.line) == deadline,
                            "unfinished upload did not retain the first closing deadline");
         }
         writerCredit(1, kSpareCredit);
@@ -671,7 +671,7 @@ static void creditWithParkedInput(writer_mode_t mode, bool closing, bool rebound
     }
 #ifdef TEST_HTTP_CLIENT
     if (retain_carrier)
-        twfRequire(! f.line->close_deadline_ms && ! closeDrainIsActive(&state()->detached_upload),
+        twfRequire(! lineHasCloseDeadline(f.line) && ! closeDrainIsActive(&state()->detached_upload),
                    "completed stay-alive session retained a closing deadline");
 #endif
     closeWriter();

@@ -15,7 +15,7 @@ static void testPausedListenerReadAtDeadline(void)
     lineRef(line);
     queueHeldClose(f.next, f.listener, line, true);
     wloopEnterOperation();
-    twfSetTimeMS(line->close_deadline_ms);
+    twfSetTimeMS(twfCloseDeadlineMS(line));
     sendFiltered(&f, &socket);
     twfRequire(line->aborting && f.accepted_payload_calls == 1, "paused UDP peer missed the closing deadline");
     twfSetTimeMS(0);

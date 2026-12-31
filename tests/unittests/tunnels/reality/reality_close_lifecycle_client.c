@@ -1158,7 +1158,7 @@ static void testClientHandoffRequestAndQueue(void)
                   "client released application data before ACK");
 
     tunnelCloseFrom(fixture.prev, fixture.line);
-    requireClient(fixture.line->close_item && ! lineRunnableEventCount(fixture.line) &&
+    requireClient(lineHasCloseDeadline(fixture.line) && ! lineRunnableEventCount(fixture.line) &&
                       tunnelReceiverPayloadPending(fixture.reality, fixture.line, true) &&
                       strcmp(fixture.context.events, "R") == 0,
                   "client pre-ACK local Finish crossed held plaintext");
@@ -1677,7 +1677,8 @@ static void testClientSourcePauseClose(void)
 {
     client_lifecycle_fixture_t fixture;
     clientFixtureInitializeWithPoolSizes(&fixture, 8192, MEDIUM_BUFFER_SIZE_RAM_HIGH, 1024, kClientFinishOnPause);
-    requireClient(fixture.line->close_item && tunnelReceiverPayloadPending(fixture.reality, fixture.line, true) &&
+    requireClient(lineHasCloseDeadline(fixture.line) &&
+                      tunnelReceiverPayloadPending(fixture.reality, fixture.line, true) &&
                       ! lineRunnableEventCount(fixture.line) && ! fixture.context.events_len,
                   "Reality source Finish crossed blocked plaintext");
     clientFixtureEnableTls13Takeover(&fixture);

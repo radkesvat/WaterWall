@@ -34,7 +34,7 @@ typedef struct tunnel_dispatch_frame_s
     bool     forwarding_pair; // Only while transferring this packet through its paired edge.
     bool     after_pair;      // Inline descendants must also avoid active ancestors.
     uint16_t notified[2];
-    bool     finishing, deferred, complete_on_return;
+    bool     complete_on_return;
     bool     opened[2], timed[2], yield_input;
     uint64_t time_us[2];  // Timestamp of the item currently being relayed.
     uint64_t delivery_ms; // Cached loop time at the original Payload submission.
@@ -68,11 +68,19 @@ enum
     kInputAllGates = kInputHold | kInputReplay | kInputCallback
 };
 
+typedef enum
+{
+    kRetryNone,
+    kRetryProducer,
+    kRetryWriter
+} retry_role_t;
+
 typedef struct tunnel_input_s
 {
     input_storage_t  delivered;
     struct list_head queued;
     size_t           pending, payloads, parked;
+    retry_role_t     retry_role;
     bool             eligible; // The head Payload or Finish can compete for delivery.
     uint8_t          gates;
     bool             local_paused, consumer_paused;
@@ -81,7 +89,7 @@ typedef struct tunnel_input_s
     bool             sealed;
     bool             finish, discard_payloads;
 
-    bool             notify_resume, writer, retry_drain, capacity_limited, wake_for_eof_watch;
+    bool             retry_drain, capacity_limited, wake_for_eof_watch;
     bool             release_pending, observed_pause;
     uint16_t         notify, drain_notify;
     size_t           max_pending;
@@ -194,6 +202,15 @@ static inline bool dispatchAdmitsNormal(const worker_t *worker)
 worker_t *dispatchWorker(const line_t *line);
 void      dispatchSchedule(worker_t *worker, line_t *line);
 void      dispatchRequestBoundary(worker_t *worker);
+
+/* Only this normal slot's current callback, excluding cleanup and ancestors. */
+static inline tunnel_dispatch_frame_t *currentFrame(const tunnel_t *self, const line_t *line)
+{
+    tunnel_dispatch_frame_t *frame = dispatchWorker(line)->dispatch.active;
+    if (! frame || frame->line != line || frame->target != self || frame->cleaning || line->is_packet_line)
+        return NULL;
+    return frame;
+}
 
 void dispatchAbort(line_t *line, tunnel_t *source, line_failure_t cause, line_failure_direction_t direction, int error);
 void dispatchCountFailure(worker_t *worker, const line_t *line);

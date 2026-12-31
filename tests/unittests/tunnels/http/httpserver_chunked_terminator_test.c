@@ -919,7 +919,7 @@ static void caseBlockedWireResponse(bool finish)
     if (finish)
     {
         tunnelCloseFrom(fixture.next, fixture.line);
-        twfRequire(lineIsAlive(fixture.line) && fixture.line->close_item && response_order.writes == 4,
+        twfRequire(lineIsAlive(fixture.line) && lineHasCloseDeadline(fixture.line) && response_order.writes == 4,
                    "service Finish overtook a blocked HTTP/1 response");
         tunnelReleaseDownstreamInput(fixture.prev, fixture.line);
         httpTestSettle(fixture.env.loop);

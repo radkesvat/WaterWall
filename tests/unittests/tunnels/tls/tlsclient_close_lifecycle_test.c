@@ -1853,7 +1853,8 @@ static void testFinishDuringFinalHandshakeFlight(bool shaped)
     if (shaped)
     {
         tlsclient_lstate_t *ls = lineGetState(fixture.line, fixture.tls);
-        requireTlsClient(fixture.line->close_item && tunnelReceiverPayloadPending(fixture.tls, fixture.line, true) &&
+        requireTlsClient(lineHasCloseDeadline(fixture.line) &&
+                             tunnelReceiverPayloadPending(fixture.tls, fixture.line, true) &&
                              ls->shaping_output_timer.timer,
                          "source Finish discarded the queued plaintext suffix");
         loop->cur_hrtime += 2000000;
@@ -1906,7 +1907,8 @@ static void testReceiveRetirementDrainsPendingPlaintext(enum pending_close_case 
     {
         fixture.context.finish_downstream_on_next_payload = mode == kWireFinishesDuringFinalDrain;
         tunnelCloseFrom(fixture.prev, fixture.line);
-        requireTlsClient(fixture.line->close_item && tunnelReceiverPayloadPending(fixture.tls, fixture.line, true) &&
+        requireTlsClient(lineHasCloseDeadline(fixture.line) &&
+                             tunnelReceiverPayloadPending(fixture.tls, fixture.line, true) &&
                              ls->shaping_output_timer.timer,
                          "Finish overtook the final plaintext suffix");
         advanceReceiveClock(loops[0]);
@@ -2000,11 +2002,12 @@ static void testSourcePauseCanCloseQueuedPlaintext(void)
 {
     tlsclient_lifecycle_fixture_t fixture;
     fixtureStart(&fixture, kCloseOnHold);
-    requireTlsClient(
-        lineIsAlive(fixture.line) && fixture.line->close_item && ! lineCanStartWork(fixture.line, fixture.prev) &&
-            tunnelReceiverPayloadPending(fixture.tls, fixture.line, true) && fixture.context.source_pause_count == 1 &&
-            ! fixture.context.source_resume_count && ! fixture.context.events[0],
-        "early Finish passed startup plaintext");
+    requireTlsClient(lineIsAlive(fixture.line) && lineHasCloseDeadline(fixture.line) &&
+                         ! lineCanStartWork(fixture.line, fixture.prev) &&
+                         tunnelReceiverPayloadPending(fixture.tls, fixture.line, true) &&
+                         fixture.context.source_pause_count == 1 && ! fixture.context.source_resume_count &&
+                         ! fixture.context.events[0],
+                     "early Finish passed startup plaintext");
     tunnelFailLine(fixture.next, fixture.line);
     requireTlsClient(! lineIsAlive(fixture.line) && ! fixture.context.events[0],
                      "wire loss leaked queued plaintext or emitted Finish");

@@ -92,7 +92,7 @@ void udpconnectorRetire(udpconnector_lstate_t *ls)
     tunnel_t *t    = ls->tunnel;
     line_t   *line = ls->line;
     detachResources(ls);
-    if (line->close_deadline_ms != 0 || linePayloadParked(line, true) || linePayloadParked(line, false))
+    if (lineHasCloseDeadline(line) || linePayloadParked(line, true) || linePayloadParked(line, false))
         tunnelFailLine(t, line);
     else
         tunnelCloseFrom(t, line);

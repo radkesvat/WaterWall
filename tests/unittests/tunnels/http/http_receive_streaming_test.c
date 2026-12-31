@@ -1425,8 +1425,8 @@ static void caseSmallWebSocketMessages(message_case_t mode)
         {
             tunnelCloseFrom(kWireOutputUpstream ? f.next : f.prev, f.line);
             httpTestSettle(f.env.loop);
-            twfRequire(tunnelFinishIsDeferred(f.http, f.line) && f.line->close_deadline_ms && ! f.trace.prev_finish &&
-                           ! f.trace.next_finish && ! f.delivered,
+            twfRequire(tunnelFinishIsDeferred(f.http, f.line) && lineHasCloseDeadline(f.line) &&
+                           ! f.trace.prev_finish && ! f.trace.next_finish && ! f.delivered,
                        "clean wire EOF overtook the parser's held input");
         }
         if (mode == kCancelRead)
@@ -1533,7 +1533,7 @@ static void caseBlockedHttp2Output(bool finish)
         tunnelCloseFrom(f.next, f.line);
 #endif
         twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "could not transfer the response to the wire");
-        twfRequire(tunnelFinishIsDeferred(f.http, f.line) && f.line->close_item != NULL,
+        twfRequire(tunnelFinishIsDeferred(f.http, f.line) && lineHasCloseDeadline(f.line),
                    "HTTP/2 provider lost its closing deadline");
     }
 #ifdef TEST_HTTP_CLIENT

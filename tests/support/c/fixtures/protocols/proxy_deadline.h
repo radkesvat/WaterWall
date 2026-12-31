@@ -26,8 +26,8 @@ static inline void twfExpireProxyInput(tunnel_t *sender, tunnel_t *receiver, lin
     GSTATE.line_close_timeout_ms = 25;
     tunnelCloseFrom(sender, line);
     GSTATE.line_close_timeout_ms = previous;
-    twfRequire(line->close_item && lineCanStartWork(line, receiver) &&
+    twfRequire(lineHasCloseDeadline(line) && lineCanStartWork(line, receiver) &&
                    tunnelReceiverPayloadPending(receiver, line, upstream),
                "parked input did not retain the closing proxy slot");
-    twfSetTimeMS(line->close_deadline_ms);
+    twfSetTimeMS(twfCloseDeadlineMS(line));
 }

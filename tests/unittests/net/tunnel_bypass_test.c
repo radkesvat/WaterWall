@@ -899,7 +899,7 @@ static void testSelectedCreatorRetirement(void)
                 tunnelNeighborIsAttached(owner, line, true) && ! lineTunnelIsAttached(line, owner) &&
                 ! tunnelIsEnabledForLine(owner, line) && lineCanStartWork(line, chosen) &&
                 lineRunnableEventCount(line) == 1 && atomicLoadU32Relaxed(&line->allocation_refs) == 4 &&
-                line->close_item != NULL,
+                lineHasCloseDeadline(line),
             "creator retirement lost the surviving branch or released the route early");
     requireCreatorRejected(line, unused, "a live line replaced its retired creator");
     expected_line     = line;
@@ -992,6 +992,45 @@ static void testRetirementOwnership(tunnel_t **path, line_t *line)
         require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1, cases[i].failure);
     }
 }
+
+#ifdef DEBUG
+static void (*afterDefer)(tunnel_t *, line_t *);
+
+static void attemptSecondDefer(tunnel_t *t, line_t *line)
+{
+    tunnelDeferFinish(t, line);
+    if (afterDefer)
+        afterDefer(t, line);
+    tunnelDeferFinish(t, line);
+    _Exit(24);
+}
+
+static void testFinishDeferralGuards(tunnel_t **path, line_t *line)
+{
+    // Completion changes the phase and Abort hides the public Deferred
+    // query. Neither permits the handler to defer a second time.
+    void (*const actions[])(tunnel_t *, line_t *) = {NULL, tunnelCompleteFinish, tunnelFailLine};
+    for (unsigned i = 0; i < ARRAY_SIZE(actions); ++i)
+    {
+        pid_t child = fork();
+        require(child >= 0, "could not fork repeated Finish deferral test");
+        if (child == 0)
+        {
+            const struct rlimit no_core = {0, 0};
+            discard             setrlimit(RLIMIT_CORE, &no_core);
+            afterDefer         = actions[i];
+            path[1]->fnInitU   = acceptInit;
+            path[1]->fnFinishU = attemptSecondDefer;
+            tunnelNextUpstreamInit(path[0], line);
+            tunnelCloseFrom(path[0], line);
+            _Exit(25);
+        }
+        int status;
+        require(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT,
+                "a normal Finish handler could defer twice");
+    }
+}
+#endif
 
 static void countCallback(void *context)
 {
@@ -1222,6 +1261,9 @@ int main(void)
     testTemporaryHoldGuards(path[0], line);
     testNormalDirections(path, line);
     testRetirementOwnership(path, line);
+#ifdef DEBUG
+    testFinishDeferralGuards(path, line);
+#endif
 #endif
 
     testFinishQueuesCompanion(path, line);

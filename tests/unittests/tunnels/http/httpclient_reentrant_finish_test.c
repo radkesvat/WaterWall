@@ -962,11 +962,11 @@ static void caseSplitUploadWakeDeadline(void)
     tunnelNextUpstreamPayload(f.prev, f.main_line, bodyInput(1, 0, 'b'));
     finishSplitMainFromOwner(f.prev, f.main_line);
     wloopLeaveOperation(f.env.loop);
-    twfRequire(f.trace.next_payload == 1 && f.main_line->close_item &&
+    twfRequire(f.trace.next_payload == 1 && lineHasCloseDeadline(f.main_line) &&
                    tunnelReceiverPayloadPending(f.http, f.main_line, true) && ! lineRunnableEventCount(f.main_line),
                "split upload did not park Finish behind a second body");
 
-    split_wait.now_us = f.main_line->close_deadline_ms * 1000;
+    split_wait.now_us = twfCloseDeadlineMS(f.main_line) * 1000;
     twfRequire(wloopProcessEvents(f.env.loop, 0) >= 0, "could not run the split upload wake");
     split_wait.now_us = 0;
     twfRequire(f.trace.next_payload == 1 && ! f.trace.next_finish && f.main_line->aborting && f.upload_line->aborting &&
@@ -1093,7 +1093,7 @@ static void startupSourceResume(tunnel_t *prev, line_t *line)
                        "download opening did not leave in-flight application input at HTTP");
         finishSplitMainFromOwner(prev, line);
         if (f->finish_at == 4)
-            twfRequire(lineIsAlive(line) && line->close_deadline_ms && ! lineCanStartWork(line, prev),
+            twfRequire(lineIsAlive(line) && lineHasCloseDeadline(line) && ! lineCanStartWork(line, prev),
                        "source Finish bypassed the parked startup bytes");
     }
     else
@@ -1333,8 +1333,8 @@ static void caseStartupOrdering(bool split, unsigned finish_at, split_startup_pr
     {
         httpTestSettle(base->env.loop);
         twfRequire(wloopProcessEvents(base->env.loop, 0) >= 0 && tunnelFinishIsDeferred(base->http, base->main_line) &&
-                       base->main_line->close_item && f.wire_length == kForcedSendChunkSize && ! f.download_length &&
-                       ! tunnelReceiverPayloadPending(base->next, base->upload_line, true) &&
+                       lineHasCloseDeadline(base->main_line) && f.wire_length == kForcedSendChunkSize &&
+                       ! f.download_length && ! tunnelReceiverPayloadPending(base->next, base->upload_line, true) &&
                        ! wloopDeferPending(&getCurrentWorker()->dispatch.wake),
                    "pending application Finish could not wait for blocked split headers");
         if (pressure == kBlockOpening)
@@ -1347,7 +1347,7 @@ static void caseStartupOrdering(bool split, unsigned finish_at, split_startup_pr
             tunnelCloseFrom(base->next, base->download_line);
         else
         {
-            split_wait.deadline = base->main_line->close_deadline_ms;
+            split_wait.deadline = twfCloseDeadlineMS(base->main_line);
             splitExpire(base->env.loop);
             split_wait.now_us = 0;
         }

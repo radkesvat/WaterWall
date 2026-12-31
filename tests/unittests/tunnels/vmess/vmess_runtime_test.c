@@ -856,7 +856,8 @@ static void serviceFinishDuringPartialResponse(void)
                    tunnelNotifyPending(f.node, f.line, false, kNotifyGateOpen) &&
                    bufferbudgetGetUsage(&wire->response_budget).bytes == sizeof(input) - VMESS_TCP_RECORD_SIZE + 4,
                "service retirement lost the active suffix or its nested reply reservation");
-    twfRequire(tunnelFinishIsDeferred(f.node, f.line) && f.line->close_item && ! lineRunnableEventCount(f.line),
+    twfRequire(tunnelFinishIsDeferred(f.node, f.line) && lineHasCloseDeadline(f.line) &&
+                   ! lineRunnableEventCount(f.line),
                "service EOF lost the wire deadline behind a blocked response");
     tunnelReleaseDownstreamInput(f.prev, f.line);
     settle(&f);
@@ -954,7 +955,7 @@ static void cancelWireResponse(void)
         tunnelCloseFrom(f.next, service);
         twfReleaseObservedLine(service);
         vmessserver_lstate_t *wire = lineGetState(f.line, f.node);
-        twfRequire(tunnelFinishIsDeferred(f.node, f.line) && f.line->close_item && wire->next_finished &&
+        twfRequire(tunnelFinishIsDeferred(f.node, f.line) && lineHasCloseDeadline(f.line) && wire->next_finished &&
                        tunnelNotifyPending(f.node, f.line, false, kNotifyGateOpen) &&
                        bufferbudgetGetUsage(&wire->response_budget).bytes == 1 && f.down_len > VMESS_TCP_RECORD_SIZE,
                    "wire lost the queued response after service retirement");
@@ -1836,7 +1837,7 @@ static void recordBurstAcrossTurns(void)
             lineRef(service);
             tunnelCloseFrom(f.prev, f.line);
             settle(&f);
-            twfRequire(tunnelFinishIsDeferred(f.node, f.line) == ! extra && f.line->close_item &&
+            twfRequire(tunnelFinishIsDeferred(f.node, f.line) == ! extra && lineHasCloseDeadline(f.line) &&
                            lineQueuedPayloadCount(f.line, true) == extra &&
                            tunnelReceiverPayloadPending(f.next, service, true) && ! burst_count &&
                            ! f.up_finish_count && ! lineRunnableEventCount(f.line),

@@ -1984,7 +1984,7 @@ static void pipeSetReceiverClock(void *worker, void *arg, void *unused, void *un
     discard unused2;
     require(((worker_t *) worker)->wid == 0, "wrong receiving worker");
     const line_t *line = arg;
-    twfSetTimeMS(line ? line->close_deadline_ms : 0);
+    twfSetTimeMS(line ? twfCloseDeadlineMS(line) : 0);
 }
 
 static void pipeRunExpiredReceiver(void)
@@ -1997,7 +1997,7 @@ static void pipeRunExpiredReceiver(void)
     // Model an already submitted write at the endpoint before EOF.
     tunnelPrevDownstreamPayload(fixture.wrapper, line, pipeTestPayload(NULL));
     tunnelCloseAfterInput(fixture.previous, line, false);
-    require(line->close_deadline_ms && tunnelReceiverPayloadPending(fixture.previous, line, false) &&
+    require(lineHasCloseDeadline(line) && tunnelReceiverPayloadPending(fixture.previous, line, false) &&
                 lineCanStartWork(line, fixture.wrapper),
             "expected the endpoint's EOF to wait for its first write");
 

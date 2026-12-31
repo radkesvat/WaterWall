@@ -73,7 +73,10 @@ initializes only a fresh header. The caller supplies any slot storage. The
 UDP and SOCKS wrong-worker probes protect the first slot with a guard page.
 For flow callbacks, use [`managed_lines.h`](c/fixtures/managed_lines.h) to
 build an indexed chain and retain an observer across close. Check slot
-retirement and pool balance before destroying the fixture.
+retirement and pool balance before destroying the fixture. Use
+`lineHasCloseDeadline(line)` to check registration. For a controlled clock,
+`twfCloseDeadlineMS(line)` reads the owner's absolute deadline in milliseconds
+and returns zero when disarmed. Sample it on the owning worker.
 
 Include only the needed pieces. Simple codec/atomic tests must not inherit
 runtime guards. [HeaderServer](../unittests/tunnels/header/headerserver_est_ordering_test.c) uses

@@ -160,9 +160,9 @@ static void splitRequireWaiting(wloop_t *loop, line_t *main)
     httpTestSettle(loop);
     twfRequire(! tunnelConsumerPaused(split_wait.wire, split_wait.second, ! split_wait.upstream),
                "retired split reader kept the opposite writer paused");
-    split_wait.deadline = split_wait.first->close_deadline_ms;
-    twfRequire(! lineIsAlive(main) && split_wait.deadline && split_wait.first->close_item &&
-                   lineCanStartWork(split_wait.second, split_wait.owner) && ! split_wait.second->close_item &&
+    split_wait.deadline = twfCloseDeadlineMS(split_wait.first);
+    twfRequire(! lineIsAlive(main) && split_wait.deadline && lineHasCloseDeadline(split_wait.first) &&
+                   lineCanStartWork(split_wait.second, split_wait.owner) && ! lineHasCloseDeadline(split_wait.second) &&
                    ! tunnelDispatchHasRunnableEntries(split_wait.first) && ! split_wait.body &&
                    ! wloopDeferPending(&getCurrentWorker()->dispatch.wake) && ! twfComponentTimers(loop),
                "stalled split pair polled, closed its companion or lost its deadline");
@@ -205,7 +205,7 @@ static void splitResolveClose(wloop_t *loop, split_result_t result)
         twfRequire(split_wait.body && tunnelInputGated(split_wait.wire, split_wait.first, split_wait.upstream) &&
                        ! split_wait.ending && ! split_wait.first_finishes && ! split_wait.second_finishes &&
                        lineCanStartWork(split_wait.second, split_wait.owner) &&
-                       split_wait.first->close_deadline_ms == split_wait.deadline &&
+                       twfCloseDeadlineMS(split_wait.first) == split_wait.deadline &&
                        tunnelReceiverPayloadPending(split_wait.wire, split_wait.first, split_wait.upstream) &&
                        ! tunnelDispatchHasRunnableEntries(split_wait.first) &&
                        ! wloopDeferPending(&getCurrentWorker()->dispatch.wake),
@@ -229,7 +229,7 @@ static void splitResolveClose(wloop_t *loop, split_result_t result)
                 twfRequire(split_wait.ending == 5 && split_wait.first_finishes == 1 && ! split_wait.second_finishes &&
                                tunnelFinishIsDeferred(split_wait.wire, split_wait.first) &&
                                lineCanStartWork(split_wait.second, split_wait.owner) &&
-                               split_wait.first->close_deadline_ms == split_wait.deadline,
+                               twfCloseDeadlineMS(split_wait.first) == split_wait.deadline,
                            "companion closed before the first transport completed its deferred flush");
                 if (result == kExpireTransport)
                     splitExpire(loop);
@@ -239,8 +239,9 @@ static void splitResolveClose(wloop_t *loop, split_result_t result)
         }
     }
     httpTestSettle(loop);
-    twfRequire(! lineIsAlive(split_wait.first) && ! lineIsAlive(split_wait.second) && ! split_wait.first->close_item &&
-                   ! split_wait.second->close_item && ! lineQueuedCost(split_wait.first, split_wait.upstream).charge,
+    twfRequire(! lineIsAlive(split_wait.first) && ! lineIsAlive(split_wait.second) &&
+                   ! lineHasCloseDeadline(split_wait.first) && ! lineHasCloseDeadline(split_wait.second) &&
+                   ! lineQueuedCost(split_wait.first, split_wait.upstream).charge,
                "completed split operation retained a line, deadline or queued wire bytes");
     const bool success   = result == kReleaseSplit || result == kCloseCompanion || result == kDeferTransport;
     const bool delivered = success || result == kExpireTransport;

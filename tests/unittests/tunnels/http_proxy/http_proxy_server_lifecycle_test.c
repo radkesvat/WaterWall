@@ -557,7 +557,7 @@ static void openingFailureCases(tunnel_chain_t *chain)
         }
         wloopLeaveOperation(getWorkerLoop(0));
         settleServer();
-        require(! backend && ! client_writes && lineIsAlive(client) && client->close_item &&
+        require(! backend && ! client_writes && lineIsAlive(client) && lineHasCloseDeadline(client) &&
                     tunnelFinishIsDeferred(proxy, client),
                 "a refused opening did not wait for client credit under the close deadline");
         submitClientPressure(false);
@@ -1217,8 +1217,8 @@ static void openingDeadline(tunnel_chain_t *chain)
     sendBytes(false, get_request);
     require(tunnelTryRejectOpen(backend, client, kLineFailureConnectTimeout, 0), "opening refusal did not start");
     settleServer();
-    require(client->close_item && ! backend && ! client_writes, "missing opening refusal deadline");
-    twfSetTimeMS(client->close_deadline_ms);
+    require(lineHasCloseDeadline(client) && ! backend && ! client_writes, "missing opening refusal deadline");
+    twfSetTimeMS(twfCloseDeadlineMS(client));
     submitClientPressure(false);
     require(! lineIsAlive(client) && client->aborting && ! client_writes && ! client_finishes && aborted_endpoints == 1,
             "opening refusal outlived its original close deadline");
@@ -1239,10 +1239,10 @@ static void relayDeadline(tunnel_chain_t *chain)
                 backendEof();
             else
                 clientClose();
-            require(lineIsAlive(client) && client->close_item && ! lineRunnableEventCount(client) &&
+            require(lineIsAlive(client) && lineHasCloseDeadline(client) && ! lineRunnableEventCount(client) &&
                         tunnelReceiverPayloadPending(down ? prev : next, client, ! down),
                     "expected an ordered Finish behind the last relay handoff");
-            twfSetTimeMS(client->close_deadline_ms - 1 + late);
+            twfSetTimeMS(twfCloseDeadlineMS(client) - 1 + late);
             relayGate(down, false);
             require(! lineIsAlive(client) && client->aborting == late && aborted_endpoints == late &&
                         ! stringCompare(down ? received : sent, late ? "" : "final") && closes == (! down && ! late) &&

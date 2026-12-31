@@ -63,7 +63,8 @@ static reverseserver_lstate_t *oldestUser(tunnel_t *t, reverseserver_worker_stat
             continue;
         }
         // An upload accepted before EOF still needs the spare, even behind a gate.
-        if (! line->close_deadline_ms || bufferqueueGetEntryCount(&user->pending) || tunnelPayloadPending(line, true))
+        if (! lineHasCloseDeadline(line) || bufferqueueGetEntryCount(&user->pending) ||
+            tunnelPayloadPending(line, true))
             return user;
         if (tunnelOutputSealed(t, line, false))
         {

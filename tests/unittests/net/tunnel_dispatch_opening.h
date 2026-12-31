@@ -52,8 +52,8 @@ static void caseOpeningFailure(twf_worker_env_t *env)
         line_t *line = openingLine(false);
         if (transparent)
             makeTransparent(path[kC], line);
-        twfRequire(! tunnelTryRejectOpen(path[kE], line, kLineFailureConnect, ECONNREFUSED) && ! line->close_item &&
-                       lineCanStartWork(line, path[kE]),
+        twfRequire(! tunnelTryRejectOpen(path[kE], line, kLineFailureConnect, ECONNREFUSED) &&
+                       ! lineHasCloseDeadline(line) && lineCanStartWork(line, path[kE]),
                    "unknown hop allowed rejection");
         tunnelFailLine(path[kE], line);
         twfRequire(line->failure.cause == kLineFailureConnect && ! events.len, "unhandled loss sent Finish");
@@ -94,7 +94,7 @@ static void caseOpeningFailure(twf_worker_env_t *env)
         twfRequire(! admission.settlements && tunnelOpenFailure(path[kB], line) == kLineFailureNone,
                    "rejection interrupted its terminal source");
         if (mode == kExpire)
-            clock_ms = line->close_deadline_ms;
+            clock_ms = twfCloseDeadlineMS(line);
         if (mode == kHardAbort)
             tunnelFailLineWithCause(path[kD], line, kLineFailurePolicy, 0);
         wloopLeaveOperation(env->loop);

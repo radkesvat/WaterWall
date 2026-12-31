@@ -611,7 +611,7 @@ static void testResumeWake(bool refuse)
 static void expireBeforeResponse(void *context)
 {
     line_t *closing = context;
-    twfSetTimeMS(closing->close_deadline_ms);
+    twfSetTimeMS(twfCloseDeadlineMS(closing));
 }
 
 static void testExpiredResponseWake(void)
@@ -636,7 +636,7 @@ static void testExpiredResponseWake(void)
     twfRequire(callbacks == limit && tunnelWakePending(&ls->response_wake), "writer did not yield at the output limit");
     tunnelHoldDownstreamInput(transport, line);
     tunnelCloseFrom(owner, line);
-    twfRequire(line->close_item && tunnelReceiverPayloadPending(transport, line, true),
+    twfRequire(lineHasCloseDeadline(line) && tunnelReceiverPayloadPending(transport, line, true),
                "expected Finish behind blocked transport input");
     twfRequire(lineCanStartWork(line, server) && tunnelConsumerPaused(server, line, false) && ls->reserved_charge &&
                    tunnelWakePending(&ls->response_wake),

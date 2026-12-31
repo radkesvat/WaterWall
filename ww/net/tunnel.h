@@ -629,7 +629,7 @@ void tunnelYieldInput(tunnel_t *self, line_t *line, bool upstream);
  * must stay out of those watermarks. */
 void tunnelSetInputDrainable(tunnel_t *self, line_t *line, bool upstream, bool drainable);
 
-/* Defer from a normal Finish handler. Keep the exact drain wakes live.
+/* Defer once from a normal Finish handler. Keep the exact drain wakes live.
  * Complete on the owner worker as the last action on this slot. This
  * revokes drain entry immediately, even if a required Init still needs
  * the slot attached. */

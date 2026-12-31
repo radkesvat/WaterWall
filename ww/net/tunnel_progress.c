@@ -69,11 +69,10 @@ bool tunnelPayloadShouldYield(const line_t *line, bool upstream)
 
 bool tunnelNeighborPayloadBlocked(tunnel_t *self, line_t *line, bool upstream)
 {
-    discard dispatchWorker(line);
+    const tunnel_dispatch_frame_t *frame = currentFrame(self, line);
     if (! lineIsAlive(line) || line->aborting)
         return false;
-    const tunnel_dispatch_frame_t *frame = getCurrentWorker()->dispatch.active;
-    const bool finishing                 = frame && frame->line == line && frame->target == self && frame->finishing;
+    const bool finishing = frame && frame->kind == kTunnelFlowFinish;
     /* A transparent relay cannot consume bytes. The first active
      * protocol can, even when its own output is blocked farther on. */
     for (tunnel_t *t = lineNeighbor(line, self, upstream); t; t = lineNeighbor(line, t, upstream))
@@ -171,18 +170,20 @@ static uint16_t readyNotifications(line_t *line, line_dispatch_slot_t *slot, boo
     return (uint16_t) flags;
 }
 
-static bool retryReady(line_t *line, line_dispatch_slot_t *slot, bool up)
+static retry_role_t readyRetry(line_t *line, line_dispatch_slot_t *slot, bool up)
 {
     tunnel_t             *t     = slot->target;
     const tunnel_input_t *input = &slot->input[up];
-    if (! input->notify_resume || ! dispatchMayRun(line, t, input->retry_drain))
-        return false;
+    if (input->retry_role == kRetryNone || ! dispatchMayRun(line, t, input->retry_drain))
+        return kRetryNone;
     // The surviving writer must also resolve a lost output. The listener
     // can start observing EOF while ordinary reads remain paused.
     if (! tunnelOutputOpen(t, line, up) || (input->wake_for_eof_watch && line->watch_eof_while_paused))
-        return true;
-    return ! input->consumer_paused && ! input->capacity_limited &&
-           (! input->writer || ! tunnelNeighborPayloadBlocked(t, line, up));
+        return input->retry_role;
+    if (input->consumer_paused || input->capacity_limited ||
+        (input->retry_role == kRetryWriter && tunnelNeighborPayloadBlocked(t, line, up)))
+        return kRetryNone;
+    return input->retry_role;
 }
 
 static bool releaseReady(line_t *line, line_dispatch_slot_t *slot, bool up)
@@ -202,7 +203,7 @@ static bool resumeReady(line_t *line, line_dispatch_slot_t *slot, bool up)
 
 static bool interested(const tunnel_input_t *input)
 {
-    return input->notify_resume || input->resume_input || input->release_pending || input->notify;
+    return input->retry_role != kRetryNone || input->resume_input || input->release_pending || input->notify;
 }
 
 static line_dispatch_slot_t *firstReady(line_t *line)
@@ -212,8 +213,8 @@ static line_dispatch_slot_t *firstReady(line_t *line)
     {
         line_dispatch_slot_t *slot = list_entry(node, line_dispatch_slot_t, progress);
         for (unsigned up = 0; up < 2; ++up)
-            if (releaseReady(line, slot, up) || retryReady(line, slot, up) || resumeReady(line, slot, up) ||
-                readyNotifications(line, slot, up))
+            if (releaseReady(line, slot, up) || readyRetry(line, slot, up) != kRetryNone ||
+                resumeReady(line, slot, up) || readyNotifications(line, slot, up))
                 return slot;
     }
     return NULL;
@@ -381,17 +382,17 @@ static void runProgress(void *userdata)
         // A pending writer still owns the handoff. Let its ready hook
         // join an input wake from this batch before reopening the cursor.
         // Otherwise the first resume can only see Waiting and block again.
-        const bool retry = retryReady(line, slot, up);
-        if (resumeReady(line, slot, up) && ! (retry && input->writer))
+        const retry_role_t retry = readyRetry(line, slot, up);
+        if (retry != kRetryWriter && resumeReady(line, slot, up))
         {
             input->resume_input = false;
             dispatchRefreshProgress(line, slot);
             dispatchResumeInput(frame, up);
             return;
         }
-        if (retry)
+        if (retry != kRetryNone)
         {
-            input->notify_resume = false;
+            input->retry_role = kRetryNone;
             dispatchRefreshProgress(line, slot);
             (up ? t->onRetryUpstream : t->onRetryDownstream)(t, line);
             return;
@@ -430,15 +431,15 @@ void dispatchRevokeSlot(line_t *line, line_dispatch_slot_t *slot, progress_revoc
     for (unsigned up = 0; up < 2; ++up)
     {
         tunnel_input_t *input = &slot->input[up];
+        if (mode == kRevokeAll || mode == (input->retry_drain ? kRevokeDrains : kRevokeOrdinary))
+            input->retry_role = kRetryNone;
         if (mode != kRevokeDrains)
             input->resume_input = false;
         if (mode == kRevokeOrdinary)
         {
-            input->notify_resume &= input->retry_drain;
             input->notify &= input->drain_notify;
             continue;
         }
-        input->notify_resume &= mode == kRevokeDrains && ! input->retry_drain;
         input->notify &= mode == kRevokeDrains ? ~input->drain_notify : 0;
         input->drain_notify    = 0;
         input->release_pending = false;

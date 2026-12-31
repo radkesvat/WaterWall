@@ -77,7 +77,7 @@ static void fixtureInit(tunnel_t *t, line_t *line)
         return;
     ++snapshot.normal_inits;
     snapshot.line_state_offset = (size_t) ((uintptr_t) lineGetState(line, t) - (uintptr_t) line);
-    snapshot.init_admitted     = lineTunnelIsAttached(line, t) && lineCanStartWork(line, t);
+    snapshot.init_admitted = lineTunnelIsAttached(line, t) && lineCanStartWork(line, t) && ! lineHasCloseDeadline(line);
 }
 
 static void fixturePacketPause(tunnel_t *t, line_t *line)
@@ -129,7 +129,7 @@ static void fixtureFinish(tunnel_t *t, line_t *line)
         return;
     }
     ++snapshot.normal_finishes;
-    snapshot.finish_retiring = fixtureRetiring(t, line);
+    snapshot.finish_retiring = fixtureRetiring(t, line) && lineHasCloseDeadline(line);
 }
 
 static void fixtureCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)

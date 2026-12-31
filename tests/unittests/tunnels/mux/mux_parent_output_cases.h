@@ -3568,7 +3568,7 @@ static void caseSlowChildWithHealthySibling(bool peer_close)
         writeFrameHeader(close, 0, kMuxFlagClose, kTestChildCid);
         pqReceiveBytes(&f, close, sizeof(close));
         muxTestSettle();
-        twfRequire(! lineTunnelIsAttached(f.child_l, f.mux) && f.child_l->close_deadline_ms &&
+        twfRequire(! lineTunnelIsAttached(f.child_l, f.mux) && lineHasCloseDeadline(f.child_l) &&
                        frameQueued(f.child_l) == 58 && ! tunnelCanSend(pqSource(&f), f.child_l, ! kReceiveUp),
                    "peer Close failed to seal the stalled service edge");
     }

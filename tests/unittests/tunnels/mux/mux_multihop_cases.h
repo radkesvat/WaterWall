@@ -168,7 +168,7 @@ static void caseSerialGates(bool sink_first, bool close, bool lose_parent)
     pqReceiveBytes(&f, input, (uint32_t) off);
     muxTestSettle();
     const size_t   cost     = splitCost(f.env.pool, 1);
-    const uint64_t deadline = f.child_l->close_deadline_ms;
+    const uint64_t deadline = twfCloseDeadlineMS(f.child_l);
     twfRequire(pqSerial.sibling == 1 && pqSerial.visits[0] == 3 && pqSerial.finishes[0] == (unsigned) close &&
                    ! pqSerial.visits[1] && ! pqSerial.visits[2] && ! pqSerial.visits[3] && ! ! deadline == close &&
                    frameQueued(f.child_l) == 3 && frameCost(f.child_l).charge == 3 * cost &&
@@ -181,7 +181,7 @@ static void caseSerialGates(bool sink_first, bool close, bool lose_parent)
         pqLoseFixtureParent(&f, f.parent_l);
         muxTestSettle();
         twfRequire(! lineTunnelIsAttached(f.child_l, f.mux) && worker->blocked_count == 1 &&
-                       worker->blocked_charge == 3 * cost && f.child_l->close_deadline_ms == deadline,
+                       worker->blocked_charge == 3 * cost && twfCloseDeadlineMS(f.child_l) == deadline,
                    "detachment after relay retirement lost or duplicated a blocked charge");
     }
     if (sink_first)
@@ -206,7 +206,7 @@ static void caseSerialGates(bool sink_first, bool close, bool lose_parent)
     }
     twfRequire(pqSerial.visits[3] == 2 && ! pqSerial.finishes[3] && frameQueued(f.child_l) == 1 &&
                    frameCost(f.child_l).charge == cost && f.child_l->backlog_count == 1U + close &&
-                   f.child_l->close_deadline_ms == deadline && pqDeliveries == 1 &&
+                   twfCloseDeadlineMS(f.child_l) == deadline && pqDeliveries == 1 &&
                    (! lose_parent || (worker->blocked_count == 1 && worker->blocked_charge == cost)),
                "the endpoint's reblock on y allowed z, Finish or FlowResume through");
     frameUnblock(&f, f.child_l);

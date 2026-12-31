@@ -359,13 +359,13 @@ static void testExpiredTimer(bool up)
     submit(ordinary("A", 1));
     submit(ordinary("B", 1));
     tunnelCloseFrom(up ? prev : next, line);
-    twfRequire(line->close_item && lineCanStartWork(line, node) && timer() &&
+    twfRequire(lineHasCloseDeadline(line) && lineCanStartWork(line, node) && timer() &&
                    tunnelReceiverPayloadPending(node, line, up),
                "expected Finish behind blocked limiter input");
 
     /* With no credit this wake would just rearm, without a dispatch
      * submission to notice that the closing deadline has passed. */
-    twfSetTimeMS(line->close_deadline_ms);
+    twfSetTimeMS(twfCloseDeadlineMS(line));
     tick();
     twfRequire(line->aborting && ! lineIsAlive(line) && ! payloads && ! finishes,
                "expired pacing wake retained the line or delivered output");

@@ -108,8 +108,7 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     struct list_head          ready_receivers; // Normal slots ordered by their earliest eligible event.
     struct list_head          actions;         // Due actions run before events and use no backlog records.
     uint64_t                  next_sequence;
-    uint64_t                  close_deadline_ms;
-    struct local_idle_item_s *close_item;
+    struct local_idle_item_s *close_item; // The worker's table entry fixes the deadline at first close.
     line_failure_info_t       failure; // First failure, before cancellation releases any input.
     unsigned                  blocked_inputs;
     uint32_t                  slot_bytes; // Additional bytes beyond sizeof(line_t) before protocol storage.
