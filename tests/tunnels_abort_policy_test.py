@@ -251,8 +251,8 @@ MANIFEST = [
     # worker packet line is process-lifetime state, so its death during chain
     # initialization invalidates the assumptions orderly teardown relies on.
     # ------------------------------------------------------------------
-    ("ww/managers/node_manager.c", "nodemanagerInitializeLineOnTargetWorker", 1, "LOGF",
-     "worker-task invariant: NodeManager persistent packet line died during chain init"),
+    ("ww/net/packet_tunnel.c", "packettunnelInitOnWorker", 1, "LOGF",
+     "worker-task invariant: persistent packet line died during packet Init"),
     # ------------------------------------------------------------------
     # Cleanup-run Category-D classifications. These branches either prevent
     # an immediate invalid dereference/rewire or reject a lifetime violation

@@ -588,15 +588,14 @@ static void caseSynchronousEstPreservesPacketStartDelay(void)
     last_request_delay_ms                                                                       = 0;
 
     // The manager admits each worker's Init before invoking the node's onStart.
-    for (wid_t wid = 0; wid < kWorkers; ++wid)
-    {
-        twfRequirePacketHold(packet_lines[wid]);
-        twfRequire(sendWorkerMessageForceQueueWithCleanup(
-                       wid, nodemanagerInitializeLineOnTargetWorker, NULL, tester, packet_lines[wid], NULL) ==
-                       kWorkerMessageSubmitAccepted,
-                   "could not queue the manager's packet-head Init");
-    }
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    twfRequire(packettunnelQueueInit(tester, NULL), "could not queue the manager's packet-head Init");
     tester->onStart(tester);
+    twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "packet head startup failed");
+    twfRequireEqualU32(trace.next_init, 0, "packet head ran Init before worker dispatch");
+    for (wid_t wid = 0; wid < kWorkers; ++wid)
+        twfRequirePacketHold(packet_lines[wid]);
     // Another head in a Bridge pair can initialize the same line from downstream first.
     tunnelDownstreamInit(tester, packet_lines[0]);
     twfRequirePacketHold(packet_lines[0]);

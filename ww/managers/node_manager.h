@@ -120,10 +120,6 @@ void nodemanagerStop(const ww_lifecycle_context_t *context);
  */
 void nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context_t *context);
 
-/* Internal worker task, exposed so the packet-line death contract can be
- * exercised against the production callback rather than a copied model. */
-void nodemanagerInitializeLineOnTargetWorker(void *worker, void *tunnel, void *line, void *unused);
-
 /**
  * @brief Get global node manager state pointer.
  *

@@ -1,7 +1,7 @@
 /*
  * Covers: connectiontopackets schedule rejection; the explicit inputs, callbacks and expected results
  * below define this suite.
- * Cases: caseOwnerRetryRefusalPublishesAndDrainsTerminalLine,
+ * Cases: casePacketInit, caseOwnerRetryRefusalPublishesAndDrainsTerminalLine,
  * caseCreditedDeliveryRefusalTransfersBufferAndRetainsPbuf, casePendingBudgetAllowsOneReadOfHeadroom,
  * caseTerminalPayloadReentry, caseOwnerClosesDuringDelivery, caseCreditHeldAtHandoff, caseStopOrdering,
  * caseScaledSendCapacity, caseSegmentPressure, casePausedUdpReadAtDeadline
@@ -168,6 +168,70 @@ static void initFixtureFlow(tunnel_t *t, line_t *line)
 static void holdUploadBeforeDial(tunnel_t *t, line_t *line)
 {
     tunnelHoldUpstreamInput(t, line);
+}
+
+/* Only the packet output and the three callback gates participate in CTP
+ * startup. No application line or engine is needed for either path. */
+static void casePacketInit(bool refuse_second)
+{
+    twfSetCase(refuse_second ? "CTP refuses startup when the second worker rejects packet Init"
+                             : "CTP rechecks the packet output gate on each worker");
+    tosResetProcessApi(true);
+    tos_worker_env_t env;
+    tosWorkerEnvSetup(&env, 2, 4096, 1024);
+    twf_trace_t trace = {0};
+    tunnel_t   *ctp   = tunnelCreate(NULL, sizeof(ctp_tstate_t), sizeof(ctp_lstate_t));
+    tunnel_t   *next  = twfCreateNextTunnel(&trace);
+    twfRequire(ctp != NULL, "failed to create CTP startup fixture");
+    tunnelBind(ctp, next);
+    tunnel_chain_t *chain = twfChainCreateForWorkers((tunnel_t *[]) {ctp, next}, 2, true, env.count);
+    ctp_tstate_t   *state = tunnelGetState(ctp);
+    atomic_init(&state->stopping, false);
+    quiescenceGateInit(&state->prev_gate);
+    quiescenceGateInit(&state->next_gate);
+    quiescenceGateInit(&state->packet_ingress_gate);
+
+    if (refuse_second)
+        workerMessagesCloseAdmission(&env.workers[1]);
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    ctpTunnelOnPrepare(ctp);
+    if (! startupFailurePending())
+        ctpTunnelOnStart(ctp);
+    const ww_startup_result_t result = wwStartupContextEnd(&startup);
+    twfRequire(! trace.next_init, "CTP ran packet Init during startup");
+    if (refuse_second)
+    {
+        twfRequire(! wwStartupSucceeded(result) && result.exit_code == 1 && ctpTunnelIsStopping(ctp),
+                   "CTP left admission open after partial packet Init refusal");
+    }
+    else
+    {
+        twfRequire(wwStartupSucceeded(result), "CTP failed to admit both packet Init posts");
+        tosPumpWorker(&env, 0);
+        twfRequire(trace.next_init == 1, "CTP missed or repeated the first worker's Init");
+        // Isolate gate closure from the separate stopping flag.
+        quiescenceGateClose(&state->next_gate);
+        twfRequire(quiescenceGateIsClosedAndQuiesced(&state->next_gate), "CTP retained the first Init's gate");
+        tosPumpWorker(&env, 1);
+        twfRequire(trace.next_init == 1, "late CTP packet Init crossed the closed gate");
+    }
+    const ww_lifecycle_context_t *context = refuse_second ? wwLifecycleStartupRollback() : wwLifecycleProcessShutdown();
+    ctpTunnelOnQuiesceRequest(ctp, context);
+    // On rollback the first worker still owns an accepted Init.
+    for (wid_t wid = 0; wid < env.count; ++wid)
+    {
+        const wid_t previous = tosSetCurrentWorker(wid);
+        workerMessagesCloseAdmission(&env.workers[wid]);
+        workerMessagesCleanupPending(&env.workers[wid]);
+        discard tosSetCurrentWorker(previous);
+    }
+    ctpTunnelOnQuiesceWait(ctp, context);
+    tosRequireNoProcessApiCall();
+    twfChainDestroy(chain);
+    tunnelDestroy(next);
+    tunnelDestroy(ctp);
+    tosWorkerEnvTeardown(&env);
 }
 
 static void ctpFixtureSetupWithKind(ctp_fixture_t *fixture, ctp_line_kind_t kind, bool delayed)
@@ -1201,6 +1265,8 @@ int main(void)
     twfRequire(lwipTestRuntimeInitialize(), "failed to initialize the lwIP random runtime");
     wwLwipEngineSharedInit();
 
+    casePacketInit(false);
+    casePacketInit(true);
     caseDialRefusal(false);
     caseDialRefusal(true);
     const uint32_t headroom_pool_sizes[] = {4096, 65536, 131072};

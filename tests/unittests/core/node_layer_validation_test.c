@@ -17,9 +17,11 @@
 
 #include "fixtures/managed_lines.h"
 #include "fixtures/worker_registry_fixture.h"
+#include "fixtures/worker_shutdown.h"
 #include "node_builder/input_hints.h"
 #include "test_assert.h"
 #include "tunnel_startup.h"
+#include "wevent.h"
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 #ifdef WW_TEST_SOCKS_SPLICE_NODES
@@ -2126,22 +2128,62 @@ static void testPacketLineInitAndPayloadExecution(void)
     test_packet_lstate_t *ls = lineGetState(pkt_line, &t_mid);
     require(ls->magic == 0, "Line state was non-zero before Init");
 
-    // 2. Run the startup task on the packet line's registered worker.
-    const wid_t saved_workers       = GSTATE.workers_count;
+    // 2. Exercise the manager's actual queue, including the wake for worker 0.
+    const uint32_t              saved_workers = GSTATE.workers_count;
+    threadsafe_generic_pool_t **saved_wios    = GSTATE.shortcut_wios_pools;
+    master_pool_t              *masters[4];
+    for (size_t i = 0; i < ARRAY_SIZE(masters); ++i)
+        masters[i] = masterpoolCreateWithCapacity(4);
+    buffer_pool_t *pool = bufferpoolCreate(masters[0], masters[1], masters[2], 4, 8192, 4096, 1024, 4096, 4096);
+    threadsafe_generic_pool_t *wios =
+        threadsafegenericpoolCreateWithDefaultAllocatorAndCapacity(masters[3], sizeof(wio_t), 4);
+    require(pool && wios, "packet startup pools missing");
     GSTATE.workers_count            = 1;
+    GSTATE.shortcut_wios_pools      = &wios;
     test_worker_registry_t registry = {0};
-    testWorkerRegistryInstallForDispatch(&registry);
+    testWorkerRegistryInstall(&registry);
     testWorkerBindWID(0);
-    nodemanagerInitializeLineOnTargetWorker(&registry.slots[0], &t_head, pkt_line, NULL);
+    worker_t *worker    = getWorker(0);
+    wloop_t  *loop      = wloopCreate(0, pool, 0);
+    worker->loop        = loop;
+    worker->buffer_pool = pool;
+    worker->wios_pool   = wios;
+    mutexInit(&worker->control_mutex);
+    workerMessagesInit(worker);
+    require(workerMessagesOpenAdmission(worker), "could not open packet startup queue");
+
+    node_manager_config_t config = {.chains = vec_chains_t_init()};
+    require(vec_chains_t_push(&config.chains, chain), "could not register packet chain");
+    ww_startup_context_t startup = {0};
+    wwStartupContextBegin(&startup);
+    require(initializePacketTunnels(&config), "manager failed to queue packet Init");
+    require(wwStartupSucceeded(wwStartupContextEnd(&startup)), "packet startup failed");
+    require(ls->init_count == 0, "packet Init ran inline during startup");
+    for (unsigned i = 0; i < 8; ++i)
+        discard wloopProcessEvents(loop, 0);
     require(ls->init_count == 1, "Init callback did not run exactly once");
     require(ls->magic == 0xCAFEBABE, "Init callback did not initialize line state magic");
 
     // 3. Execute Payload callback on worker packet line
     tunnelUpstreamPayload(&t_head, pkt_line, sbufCreate(0));
     require(ls->payload_count == 1, "Payload callback did not run");
+    twfBeginWorkerQuiesce(worker);
+    twfDrainWorkerDispatch(worker);
+    workerMessagesDestroy(worker);
+    mutexDestroy(&worker->control_mutex);
+    wloopDestroy(&loop);
     testWorkerUnbindWID();
     testWorkerRegistryRestore(&registry);
-    GSTATE.workers_count = saved_workers;
+    GSTATE.workers_count       = saved_workers;
+    GSTATE.shortcut_wios_pools = saved_wios;
+    threadsafegenericpoolDestroy(wios);
+    bufferpoolDestroy(pool);
+    for (size_t i = 0; i < ARRAY_SIZE(masters); ++i)
+    {
+        masterpoolMakeEmpty(masters[i]);
+        masterpoolDestroy(masters[i]);
+    }
+    vec_chains_t_drop(&config.chains);
 
     // The chain owns the persistent packet line, but each tunnel still owns and
     // must settle its exact line-state slot before chain teardown.

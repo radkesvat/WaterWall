@@ -6,9 +6,9 @@
 #include "api/node_api.h"
 #include "chain.h"
 #include "global_state.h"
-#include "line.h"
 #include "loggers/internal_logger.h"
 #include "net/node_layer_solver.h"
+#include "net/packet_tunnel.h"
 #include "node_builder/config_lexical.h"
 #include "node_builder/config_policy.h"
 #include "node_builder/input_hints.h"
@@ -283,36 +283,6 @@ static void startTunnels(node_manager_config_t *cfg)
     }
 }
 
-void nodemanagerInitializeLineOnTargetWorker(void *worker, void *_tunnel, void *_line, void *arg3)
-{
-    discard worker;
-    discard arg3;
-    assert(_tunnel != NULL);
-    assert(_line != NULL);
-
-    tunnel_t *tunnel = (tunnel_t *) _tunnel;
-    line_t   *line   = (line_t *) _line;
-
-    assert(lineIsOnCurrentWorker(line));
-
-    const LineTaskFnNoBuf init =
-        (tunnel->node->flags & kNodeFlagHandlesPacketHeadInit) != 0 ? tunnelUpstreamInit : tunnelNextUpstreamInit;
-    if (! lineCallWithRef(line, init, tunnel))
-    {
-        /*
-         * Category D: a persistent worker packet line is process-lifetime state
-         * that may not die at runtime. Once that contract is violated, orderly
-         * teardown can no longer assume line state is structurally valid, so
-         * this runs on a worker but must still hard-abort.
-         */
-        LOGF("NodeManager: node startup failure: line initialization failed for node (\"%s\") on worker %d",
-             configPolicyDiagnostic(tunnel->node->name),
-             workerWIDForLog(getWID()));
-        abortProgramNow(1);
-        return;
-    }
-}
-
 static bool tunnelIsManagerPacketInitHead(const tunnel_chain_t *chain, uint16_t index)
 {
     assert(chain != NULL);
@@ -322,8 +292,7 @@ static bool tunnelIsManagerPacketInitHead(const tunnel_chain_t *chain, uint16_t 
     const tunnel_t *tunnel = chain->tunnels.tuns[index];
     assert(tunnel != NULL && tunnel->node != NULL);
 
-    return tunnel->prev == NULL && tunnel->next != NULL &&
-           (tunnel->node->flags & kNodeFlagChainHead) != 0 &&
+    return tunnel->prev == NULL && tunnel->next != NULL && (tunnel->node->flags & kNodeFlagChainHead) != 0 &&
            tunnelchainGetResolvedNextLayer(chain, index) == kLayerDomainL3;
 }
 
@@ -338,33 +307,10 @@ static bool initializePacketTunnels(node_manager_config_t *cfg)
     {
         tunnel_chain_t *chain = *chain_ref.ref;
         assert(chain != NULL);
-        if (chain->tunnels.len == 0)
-        {
-            continue;
-        }
-
-        assert(chain->layer_solution_ready);
         for (uint16_t ti = 0; ti < chain->tunnels.len; ++ti)
         {
-            if (! tunnelIsManagerPacketInitHead(chain, ti))
-            {
-                continue;
-            }
-
-            tunnel_t *head = chain->tunnels.tuns[ti];
-            for (wid_t wi = 0; wi < getWorkersCount(); wi++)
-            {
-                line_t *l = tunnelchainGetWorkerPacketLine(chain, wi);
-                if (UNLIKELY(sendWorkerMessageForceQueueWithCleanup(
-                                 wi, &nodemanagerInitializeLineOnTargetWorker, NULL, head, l, NULL) !=
-                             kWorkerMessageSubmitAccepted))
-                {
-                    LOGF("NodeManager: failed to admit packet-chain Init for node \"%s\" on worker %d",
-                         configPolicyDiagnostic(head->node->name),
-                         workerWIDForLog(wi));
-                    return false;
-                }
-            }
+            if (tunnelIsManagerPacketInitHead(chain, ti) && ! packettunnelQueueInit(chain->tunnels.tuns[ti], NULL))
+                return false;
         }
     }
     return true;
@@ -998,10 +944,7 @@ ww_startup_result_t nodemanagerStartConfigs(void)
         if (startupWasStopped())
             return wwStartupContextEnd(&startup);
         if (! initializePacketTunnels(*conf.ref))
-        {
-            startupFailureRecord(1);
             return wwStartupContextEnd(&startup);
-        }
         prepareTunnels(*conf.ref);
         if (startupFailurePending())
             return wwStartupContextEnd(&startup);

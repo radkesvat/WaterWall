@@ -8,9 +8,62 @@
 #include "line.h"
 #include "loggers/internal_logger.h"
 #include "net/node_layer_solver.h"
+#include "node_builder/config_policy.h"
 #include "objects/node.h"
 #include "utils/json_helpers.h"
 #include "wchecksum.h"
+#include "worker_messages.h"
+
+static void packettunnelInitOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
+{
+    const worker_t           *owner  = worker;
+    tunnel_t                 *origin = arg1;
+    const packet_init_gate_t *gate   = arg2;
+    discard                   arg3;
+
+    // Quiescence can close the origin after the post was accepted.
+    if (gate != NULL && ! gate->enter(origin))
+        return;
+
+    line_t *line = tunnelchainGetWorkerPacketLine(origin->chain, owner->wid);
+    assert(lineIsOnCurrentWorker(line));
+    const LineTaskFnNoBuf init =
+        (origin->node->flags & kNodeFlagHandlesPacketHeadInit) != 0 ? tunnelUpstreamInit : tunnelNextUpstreamInit;
+    const bool alive = lineCallWithRef(line, init, origin);
+    if (gate != NULL && gate->leave != NULL)
+        gate->leave(origin);
+
+    if (UNLIKELY(! alive))
+    {
+        LOGF("Packet line died during Init from node \"%s\" on worker %u",
+             configPolicyDiagnostic(origin->node->name != NULL ? origin->node->name : origin->node->type),
+             (unsigned int) owner->wid);
+        abortProgramNow(1);
+    }
+}
+
+bool packettunnelQueueInit(tunnel_t *origin, const packet_init_gate_t *gate)
+{
+    const tunnel_chain_t *chain = origin->chain;
+    assert(chain->finalized && chain->contains_packet_node && origin->next != NULL);
+    assert(gate == NULL || gate->enter != NULL);
+
+    // Queue even on worker 0. No reader starts until all paths are admitted.
+    for (wid_t wid = 0; wid < chain->workers_count; ++wid)
+    {
+        if (UNLIKELY(sendWorkerMessageForceQueueWithCleanup(
+                         wid, packettunnelInitOnWorker, NULL, origin, (void *) gate, NULL) !=
+                     kWorkerMessageSubmitAccepted))
+        {
+            LOGF("Failed to queue packet Init from node \"%s\" on worker %u",
+                 configPolicyDiagnostic(origin->node->name != NULL ? origin->node->name : origin->node->type),
+                 (unsigned int) wid);
+            startupFailureRecord(1);
+            return false;
+        }
+    }
+    return true;
+}
 
 bool packettunnelTrustedChecksumPairEligible(const tunnel_t *source, const tunnel_t *consumer)
 {
