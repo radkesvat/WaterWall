@@ -133,14 +133,15 @@ exceptions, and repeat when scope expands. Unrelated sections are optional.
     state and pools live. One coordinator handles termination. A shutdown request
     never substitutes for local cleanup.
 11. [Pressure](WaterWall-Docs/docs/05-devguides/part2-lines-and-callbacks.mdx#flow-control-roles-and-admission)
-    is current state per normal slot and data direction. WW combines holds
-    through replay. Arrange an independent release. Map lines explicitly.
-    Check `tunnelProduce` for fresh work and `tunnelWrite` for private output.
-    Waiting preserves the cursor. Stopped promises no retry. Recheck in
-    `onRetryUpstream` or `onRetryDownstream`. Finish or cancel the one pending
-    retry per direction before switching roles. Check capacity before taking input.
-    Request one-shot protocol notifications on the owning slot. Recheck
-    associations in `onProtocolProgress`.
+    is per normal slot and direction. WW combines holds through replay.
+    Map lines explicitly. Plan independent release. A slow stream must
+    leave packet input open for control traffic.
+    Check `tunnelProduce` for fresh work, `tunnelWrite` for private output.
+    Waiting keeps the cursor. Stopped promises no retry. Recheck in
+    `onRetryUpstream` or `onRetryDownstream`. Finish or cancel the sole retry
+    per direction before role changes. Check capacity before taking input.
+    Arm one-shot notifications on the owner slot. Recheck associations in
+    `onProtocolProgress`.
 12. Check nullable constructors before assigning callbacks or accessing state.
     Close external callback admission and quiesce before reclaiming reachable state.
     A terminal WIO stops I/O immediately. Its [terminal callback](WaterWall-Docs/docs/05-devguides/runtime/event-dispatch.mdx#wio-lifetime)

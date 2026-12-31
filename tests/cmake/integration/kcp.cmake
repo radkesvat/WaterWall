@@ -5,3 +5,10 @@ add_waterwall_integration_test(waterwall.kcp_fec_disturber_roundtrip kcp_fec_dis
 add_waterwall_integration_test(waterwall.kcp_ack_batch_disturber_roundtrip kcp_ack_batch_disturber_roundtrip)
 add_waterwall_probe_integration_test(waterwall.kcp_service_close_probe kcp_service_close_probe 30)
 add_waterwall_probe_integration_test(waterwall.kcp_upload_close_probe kcp_upload_close_probe 60)
+
+# Keep both slow-service probes on private loopback, including the relay's two UDP source ports.
+block(SCOPE_FOR VARIABLES)
+  set(WATERWALL_ENABLE_INTEGRATION_TEST_NETNS ON)
+  add_waterwall_probe_integration_test(waterwall.kcp_shared_peer_probe kcp_shared_peer_probe 45)
+  add_waterwall_probe_integration_test(waterwall.kcp_block_echo_probe kcp_block_echo_probe 60)
+endblock()

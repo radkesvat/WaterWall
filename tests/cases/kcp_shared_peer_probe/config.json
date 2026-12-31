@@ -1,0 +1,45 @@
+{
+  "name": "kcp-shared-peer-probe",
+  "nodes": [
+    {
+      "name": "client-in",
+      "type": "TcpListener",
+      "settings": { "address": "127.0.0.1", "port": 27400, "nodelay": true },
+      "next": "kcp-client"
+    },
+    {
+      "name": "kcp-client",
+      "type": "KcpClient",
+      "settings": { "kcp-send-window": 16, "kcp-recv-window": 128, "kcp-ack-batch": 1 },
+      "next": "udp-out"
+    },
+    {
+      "name": "udp-out",
+      "type": "UdpConnector",
+      "settings": { "address": "127.0.0.1", "port": 27401 }
+    },
+    {
+      "name": "udp-in",
+      "type": "UdpListener",
+      "settings": { "address": "127.0.0.1", "port": 27404 },
+      "next": "kcp-server"
+    },
+    {
+      "name": "kcp-server",
+      "type": "KcpServer",
+      "settings": { "kcp-send-window": 16, "kcp-recv-window": 128, "kcp-ack-batch": 1 },
+      "next": "service-out"
+    },
+    {
+      "name": "service-out",
+      "type": "TcpConnector",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 27405,
+        "fastopen": false,
+        "nodelay": true,
+        "large-send-buffer": 8192
+      }
+    }
+  ]
+}

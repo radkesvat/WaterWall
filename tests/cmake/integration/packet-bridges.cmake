@@ -22,6 +22,11 @@ add_waterwall_integration_test(waterwall.udp_connector_packet_balance_mode_round
 add_waterwall_integration_test(waterwall.connection_to_packets_tcp_bridge_roundtrip connection_to_packets_tcp_bridge_roundtrip)
 add_waterwall_integration_test(waterwall.connection_to_packets_tcp_bridge_multiworker_roundtrip connection_to_packets_tcp_bridge_multiworker_roundtrip)
 add_waterwall_integration_test(waterwall.connection_to_packets_udp_bridge_roundtrip connection_to_packets_udp_bridge_roundtrip)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND
+   TARGET ConnectionToPackets AND TARGET PacketsToConnection AND TARGET TcpListener AND
+   TARGET TcpConnector AND TARGET Router AND TARGET BlackHole)
+  add_waterwall_slow_reader_probe(connection_to_packets)
+endif()
 if(TARGET FakeTcpHeaderClient AND TARGET FakeTcpHeaderServer AND TARGET IpOverrider)
   if(TARGET EncryptionClient AND TARGET EncryptionServer AND TARGET TesterClient AND TARGET TesterServer)
     add_waterwall_integration_test(waterwall.fake_tcp_header_encrypted_packet_roundtrip fake_tcp_header_encrypted_packet_roundtrip)

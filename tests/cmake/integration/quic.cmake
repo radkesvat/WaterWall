@@ -1,6 +1,9 @@
 # All live QUIC endpoints are private loopback peers.
 if(TARGET QuicClient AND TARGET QuicServer AND
    CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+  if(TARGET TcpListener AND TARGET TcpConnector AND TARGET UdpListener AND TARGET UdpConnector)
+    add_waterwall_slow_reader_probe(quic)
+  endif()
   set(quic_modes direct udp udp-impaired failures service-close-udp upload-close-udp server-first-close-udp)
   if(TARGET UdpOverTcpClient)
     list(APPEND quic_modes shutdown)

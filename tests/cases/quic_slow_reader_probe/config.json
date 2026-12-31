@@ -1,0 +1,46 @@
+{
+  "name": "quic-slow-reader-probe",
+  "nodes": [
+    {
+      "name": "client-in",
+      "type": "TcpListener",
+      "settings": { "address": "127.0.0.1", "port": 27410, "nodelay": true, "large-send-buffer": 8192 },
+      "next": "quic-client"
+    },
+    {
+      "name": "quic-client",
+      "type": "QuicClient",
+      "settings": { "sni": "tls.integration.test", "verify": true, "ca-file": "server.crt" },
+      "next": "udp-out"
+    },
+    {
+      "name": "udp-out",
+      "type": "UdpConnector",
+      "settings": { "address": "127.0.0.1", "port": 27411 }
+    },
+    {
+      "name": "udp-in",
+      "type": "UdpListener",
+      "settings": { "address": "127.0.0.1", "port": 27411 },
+      "next": "quic-server"
+    },
+    {
+      "name": "quic-server",
+      "type": "QuicServer",
+      "settings": { "cert-file": "server.crt", "key-file": "server.key" },
+      "next": "service-out"
+    },
+    {
+      "name": "service-out",
+      "type": "TcpConnector",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 27412,
+        "fastopen": false,
+        "nodelay": true,
+        "large-send-buffer": 8192,
+        "large-recv-buffer": 8192
+      }
+    }
+  ]
+}

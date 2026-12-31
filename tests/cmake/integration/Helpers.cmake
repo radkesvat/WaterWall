@@ -181,6 +181,15 @@ function(add_waterwall_probe_integration_test test_name case_name timeout_second
   add_waterwall_test_labels(${test_name} "integration" "tunnels" "probe")
   add_waterwall_case_resource_lock(${test_name} ${case_name})
 endfunction()
+
+# Slow-reader probes use the same private loopback ports for every transport.
+function(add_waterwall_slow_reader_probe protocol)
+  set(WATERWALL_ENABLE_INTEGRATION_TEST_NETNS ON)
+  set(case_name "${protocol}_slow_reader_probe")
+  add_waterwall_probe_integration_test(waterwall.${case_name} ${case_name} 80)
+  add_waterwall_test_labels(waterwall.${case_name} "${protocol}")
+endfunction()
+
 function(add_waterwall_privileged_probe_integration_test test_name case_name timeout_seconds)
   set(case_dir "${WATERWALL_TEST_SOURCE_ROOT}/cases/${case_name}")
 

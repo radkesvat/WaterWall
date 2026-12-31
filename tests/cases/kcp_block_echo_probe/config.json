@@ -1,0 +1,44 @@
+{
+  "name": "kcp-block-echo-probe",
+  "nodes": [
+    {
+      "name": "client-in",
+      "type": "TcpListener",
+      "settings": { "address": "127.0.0.1", "port": 27410, "nodelay": true, "large-send-buffer": 8192 },
+      "next": "kcp-client"
+    },
+    {
+      "name": "kcp-client",
+      "type": "KcpClient",
+      "next": "udp-out"
+    },
+    {
+      "name": "udp-out",
+      "type": "UdpConnector",
+      "settings": { "address": "127.0.0.1", "port": 27411 }
+    },
+    {
+      "name": "udp-in",
+      "type": "UdpListener",
+      "settings": { "address": "127.0.0.1", "port": 27411 },
+      "next": "kcp-server"
+    },
+    {
+      "name": "kcp-server",
+      "type": "KcpServer",
+      "next": "service-out"
+    },
+    {
+      "name": "service-out",
+      "type": "TcpConnector",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 27412,
+        "fastopen": false,
+        "nodelay": true,
+        "large-send-buffer": 8192,
+        "large-recv-buffer": 8192
+      }
+    }
+  ]
+}

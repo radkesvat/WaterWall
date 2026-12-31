@@ -1,0 +1,69 @@
+{
+  "name": "connection-to-packets-slow-reader",
+  "nodes": [
+    {
+      "name": "proxy-listener",
+      "type": "TcpListener",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 27410,
+        "nodelay": true,
+        "large-send-buffer": 131072,
+        "large-recv-buffer": 131072
+      },
+      "next": "connection-to-packets"
+    },
+    {
+      "name": "connection-to-packets",
+      "type": "ConnectionToPackets",
+      "settings": {
+        "source-ipv4": "10.90.0.1",
+        "target-address": "10.90.0.2",
+        "port": 27412,
+        "mtu": 1500,
+        "dns-behaviour": {
+          "resolve": true,
+          "strategy": "only-ipv4"
+        }
+      },
+      "next": "packets-to-connection"
+    },
+    {
+      "name": "packets-to-connection",
+      "type": "PacketsToConnection",
+      "next": "select-transport"
+    },
+    {
+      "name": "select-transport",
+      "type": "Router",
+      "settings": {
+        "rules": [
+          {
+            "network": "tcp",
+            "target": "target-connector"
+          }
+        ]
+      },
+      "next": "discard-other-transport"
+    },
+    {
+      "name": "discard-other-transport",
+      "type": "BlackHole",
+      "settings": {
+        "mode": "passive"
+      }
+    },
+    {
+      "name": "target-connector",
+      "type": "TcpConnector",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": "dest_context->port",
+        "nodelay": true,
+        "fastopen": false,
+        "large-send-buffer": 131072,
+        "large-recv-buffer": 131072
+      }
+    }
+  ]
+}
