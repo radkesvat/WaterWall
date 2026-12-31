@@ -50,6 +50,21 @@ static inline size_t quicApplicationEntries(quic_context_t *context)
 {
     return bufferqueueGetEntryCount(&context->application) + (context->active_application != NULL);
 }
+
+/* A client opens the next-side carrier at once. A server waits for
+ * authenticated stream opening before creating its next-side service. */
+void           quicStartLine(tunnel_t *t, line_t *line);
+void           quicProtocolProgress(tunnel_t *t, line_t *line);
+void           quicSlotDestroy(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
+input_result_t quicSubmitApplication(tunnel_t *t, line_t *l, input_t *input);
+input_result_t quicSubmitCarrier(tunnel_t *t, line_t *l, input_t *input);
+/* Application Finish leaves accepted writes on the carrier. Carrier Finish
+ * can retain the receive side to hand off a complete stream to the application.
+ * Neither helper reflects Finish toward its caller. */
+void quicFinishApplication(tunnel_t *t, line_t *l);
+void quicFinishCarrier(tunnel_t *t, line_t *l);
+void quicRelayEst(tunnel_t *t, line_t *l);
+
 quic_context_t *quicGetContext(tunnel_t *t, line_t *l);
 bool            quicEnter(quic_context_t *context);
 void            quicLeave(quic_context_t *context);

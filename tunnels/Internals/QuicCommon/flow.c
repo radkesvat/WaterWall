@@ -142,8 +142,8 @@ static bool quicDeliverEvent(quic_context_t *context, ww_quic_event_t event)
     sbuf_t *buffer = takePayload(context, event);
     if (buffer)
     {
-        TunnelPayloadSender deliver = wire ? state->output->wire_payload : state->output->application_payload;
-        deliver(t, line, buffer);
+        const bool upstream = wire ? state->client : ! state->client;
+        sessionSendPayload(t, line, upstream, buffer);
     }
     return true;
 }

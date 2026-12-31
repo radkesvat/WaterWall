@@ -1,4 +1,5 @@
-#include "EnetClient/structure.h"
+#include "EnetClient/interface.h"
+#include "EnetCommon/endpoint.h"
 
 void enetclientTunnelUpstreamInit(tunnel_t *t, line_t *application)
 {

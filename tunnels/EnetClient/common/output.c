@@ -1,7 +1,0 @@
-#include "EnetClient/structure.h"
-
-/* Borrow the application line from prev and create the carrier toward next. */
-const enet_output_t enetclientOutput = {
-    .application_payload = tunnelPrevDownstreamPayload,
-    .carrier_payload     = tunnelNextUpstreamPayload,
-};

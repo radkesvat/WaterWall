@@ -1,4 +1,4 @@
-#include "quic_common.h"
+#include "runtime.h"
 
 #include "loggers/network_logger.h"
 
@@ -158,9 +158,8 @@ bool quicReadCommonSettings(const node_t *node, quic_node_settings_t *settings)
     return true;
 }
 
-bool quicConfigureTunnel(tunnel_t *t, const quic_node_settings_t *settings, const quic_output_t *output)
+bool quicConfigureTunnel(tunnel_t *t, const quic_node_settings_t *settings)
 {
-    assert(output != NULL && output->wire_payload != NULL && output->application_payload != NULL);
     const ww_quic_settings_t *engine     = &settings->engine;
     char                      error[512] = {0};
     ww_quic_config_t         *config     = ww_quic_config_create(engine, error, sizeof(error));
@@ -172,12 +171,18 @@ bool quicConfigureTunnel(tunnel_t *t, const quic_node_settings_t *settings, cons
     quic_tstate_t *state = tunnelGetState(t);
     *state               = (quic_tstate_t) {.config                 = config,
                                             .workers                = memoryCalloc(getWorkersCount(), sizeof(quic_worker_t)),
-                                            .output                 = output,
                                             .max_bytes              = engine->max_buffered_bytes,
                                             .max_buffers            = engine->max_buffered_buffers,
                                             .close_drain_timeout_ms = engine->close_drain_timeout_ms,
                                             .client                 = engine->is_client,
                                             .verbose                = settings->verbose};
     atomic_init(&state->stopping, false);
+
+    sessionBindFlow(
+        t, state->client, quicSubmitApplication, quicFinishApplication, quicSubmitCarrier, quicFinishCarrier);
+    t->fnInitU            = quicStartLine;
+    t->fnEstD             = quicRelayEst;
+    t->onProtocolProgress = quicProtocolProgress;
+    t->onLineCleanup      = quicSlotDestroy;
     return true;
 }

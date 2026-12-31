@@ -20,7 +20,6 @@ typedef struct gns_endpoint_tstate_s
 {
     gns_settings_t         settings; /* immutable after construction */
     gns_endpoint_role_t    role;
-    const gns_output_t    *output;
     quiescence_gate_t      port_admission;
     wid_t                  workers_count;
     gns_endpoint_worker_t *workers;
@@ -115,16 +114,14 @@ static void associationEmit(void *user, sbuf_t *packet)
     gns_association_t *a       = user;
     line_t            *carrier = a->carrier;
     assert(carrier != NULL); /* A finishing carrier drains only decoded input. */
-    const gns_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
-    ts->output->carrier_payload(a->tunnel, carrier, packet);
+    sessionSendPayload(a->tunnel, carrier, a->output.client, packet);
 }
 
 static void associationPayload(void *user, sbuf_t *payload)
 {
     gns_association_t *a           = user;
     line_t            *application = a->application;
-    const gns_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
-    ts->output->application_payload(a->tunnel, application, payload);
+    sessionSendPayload(a->tunnel, application, ! a->output.client, payload);
 }
 
 static bool scheduleClientStart(gns_association_t *a);
@@ -374,13 +371,13 @@ static bool clientAdmit(tunnel_t *t, line_t *application)
     return true;
 }
 
-void gnsEndpointClientInit(tunnel_t *t, line_t *application)
+static void endpointClientInit(tunnel_t *t, line_t *application)
 {
     if (! clientAdmit(t, application))
         tunnelCloseFrom(t, application);
 }
 
-void gnsEndpointServerInit(tunnel_t *t, line_t *carrier)
+static void endpointServerInit(tunnel_t *t, line_t *carrier)
 {
     /* The incoming normal line belongs to the UDP source. The service line waits for the native handshake. */
     gns_endpoint_tstate_t *ts  = tunnelGetState(t);
@@ -401,19 +398,21 @@ void gnsEndpointServerInit(tunnel_t *t, line_t *carrier)
     gnsSessionStart(a->session);
 }
 
-void gnsEndpointApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t endpointApplicationPayload(tunnel_t *t, line_t *line, input_t *input)
 {
     gns_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kGnsApplicationLine && ls->association != NULL);
     /* The session admits the complete payload before a pressure or output callback can reenter. */
-    gnsSessionSend(ls->association->session, buf);
+    gnsSessionSend(ls->association->session, inputTake(input));
+    return kInputReady;
 }
 
-void gnsEndpointCarrierPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t endpointCarrierPayload(tunnel_t *t, line_t *line, input_t *input)
 {
     gns_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kGnsCarrierLine && ls->association != NULL);
-    gnsSessionInput(ls->association->session, buf);
+    gnsSessionInput(ls->association->session, inputTake(input));
+    return kInputReady;
 }
 
 /* Only the owned companion receives Est. A queued Est can arrive
@@ -487,7 +486,7 @@ static void endpointProgress(tunnel_t *t, line_t *line)
         gnsSessionContinue(a->session);
 }
 
-void gnsEndpointApplicationFinish(tunnel_t *t, line_t *line)
+static void endpointApplicationFinish(tunnel_t *t, line_t *line)
 {
     gns_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kGnsApplicationLine && ls->association != NULL);
@@ -507,7 +506,7 @@ void gnsEndpointApplicationFinish(tunnel_t *t, line_t *line)
     }
 }
 
-void gnsEndpointCarrierFinish(tunnel_t *t, line_t *line)
+static void endpointCarrierFinish(tunnel_t *t, line_t *line)
 {
     gns_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kGnsCarrierLine && ls->association != NULL);
@@ -588,7 +587,7 @@ static void endpointOnDestroy(tunnel_t *t, const ww_lifecycle_context_t *context
     tunnelDestroy(t);
 }
 
-tunnel_t *gnsEndpointCreate(node_t *node, gns_endpoint_role_t role, const gns_output_t *output)
+tunnel_t *gnsEndpointCreate(node_t *node, gns_endpoint_role_t role)
 {
     tunnel_t *t = tunnelCreate(node, sizeof(gns_endpoint_tstate_t), sizeof(gns_endpoint_lstate_t));
     if (! t)
@@ -596,9 +595,9 @@ tunnel_t *gnsEndpointCreate(node_t *node, gns_endpoint_role_t role, const gns_ou
         return NULL;
     }
     gns_endpoint_tstate_t *ts        = tunnelGetState(t);
-    const char            *node_type = role == kGnsClientEndpoint ? "GnsClient" : "GnsServer";
+    const bool             client    = role == kGnsClientEndpoint;
+    const char            *node_type = client ? "GnsClient" : "GnsServer";
     ts->role                         = role;
-    ts->output                       = output;
     if (! gnsSettingsParse(&ts->settings, node->node_settings_json, node_type))
     {
         tunnelDestroy(t);
@@ -616,17 +615,25 @@ tunnel_t *gnsEndpointCreate(node_t *node, gns_endpoint_role_t role, const gns_ou
         LOGF("%s: could not open a new port admission gate", node_type);
         abortProgramNow(1);
     }
-    ts->workers_count   = getWorkersCount();
-    ts->workers         = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
-    t->fnEstD               = endpointDownstreamEst;
-    t->onProtocolProgress = endpointProgress;
-    t->onLineCleanup    = endpointDetach;
-    t->onQuiesceRequest = endpointOnQuiesceRequest;
-    t->onWorkerQuiesce  = endpointOnWorkerQuiesce;
-    t->onQuiesceWait    = endpointOnQuiesceWait;
-    t->onWorkerStop     = endpointOnWorkerStop;
-    t->onDestroy        = endpointOnDestroy;
-    t->separate_input_lines = true;
+    ts->workers_count = getWorkersCount();
+    ts->workers       = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
+
+    sessionBindFlow(t,
+                    client,
+                    endpointApplicationPayload,
+                    endpointApplicationFinish,
+                    endpointCarrierPayload,
+                    endpointCarrierFinish);
+    t->fnInitU                    = client ? endpointClientInit : endpointServerInit;
+    t->fnEstD                     = endpointDownstreamEst;
+    t->onProtocolProgress         = endpointProgress;
+    t->onLineCleanup              = endpointDetach;
+    t->onQuiesceRequest           = endpointOnQuiesceRequest;
+    t->onWorkerQuiesce            = endpointOnWorkerQuiesce;
+    t->onQuiesceWait              = endpointOnQuiesceWait;
+    t->onWorkerStop               = endpointOnWorkerStop;
+    t->onDestroy                  = endpointOnDestroy;
+    t->separate_input_lines       = true;
     t->startup.copies_destination = true;
     return t;
 }

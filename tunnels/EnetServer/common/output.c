@@ -1,8 +1,0 @@
-#include "EnetServer/structure.h"
-
-/* Borrow the carrier from prev and create the service line toward next. */
-const enet_output_t enetserverOutput = {
-    .create_application  = enetserverCreateApplication,
-    .application_payload = tunnelNextUpstreamPayload,
-    .carrier_payload     = tunnelPrevDownstreamPayload,
-};

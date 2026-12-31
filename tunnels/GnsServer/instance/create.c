@@ -1,17 +1,7 @@
-#include "GnsServer/structure.h"
+#include "GnsCommon/endpoint.h"
+#include "GnsServer/interface.h"
 
 tunnel_t *gnsserverTunnelCreate(node_t *node)
 {
-    tunnel_t *t = gnsEndpointCreate(node, kGnsServerEndpoint, &gnsserverOutput);
-    if (! t)
-    {
-        return NULL;
-    }
-
-    t->fnInitU    = gnsserverTunnelUpstreamInit;
-    t->fnPayloadU = gnsserverTunnelUpstreamPayload;
-    t->fnFinishU  = gnsserverTunnelUpstreamFinish;
-    t->fnPayloadD = gnsserverTunnelDownstreamPayload;
-    t->fnFinishD  = gnsserverTunnelDownstreamFinish;
-    return t;
+    return gnsEndpointCreate(node, kGnsServerEndpoint);
 }

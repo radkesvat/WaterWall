@@ -3,13 +3,6 @@ add_library(QuicClient STATIC
   instance/node.c
   instance/stop.c
   instance/destroy.c
-  common/output.c
-  upstream/init.c
-  upstream/payload.c
-  upstream/fin.c
-  downstream/est.c
-  downstream/payload.c
-  downstream/fin.c
 )
 target_include_directories(QuicClient PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(QuicClient PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/QuicClient)

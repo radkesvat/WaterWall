@@ -2,18 +2,10 @@
 
 #include "wwapi.h"
 
-WW_EXPORT node_t       nodeQuicServerGet(void);
-WW_EXPORT tunnel_t    *quicserverTunnelCreate(node_t *node);
-WW_EXPORT void         quicserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
+WW_EXPORT node_t    nodeQuicServerGet(void);
+WW_EXPORT tunnel_t *quicserverTunnelCreate(node_t *node);
+WW_EXPORT void      quicserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 
 void quicserverTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void quicserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 void quicserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-
-void quicserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
-input_result_t quicserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
-void quicserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
-
-void quicserverTunnelDownstreamEst(tunnel_t *t, line_t *l);
-input_result_t quicserverTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
-void quicserverTunnelDownstreamFinish(tunnel_t *t, line_t *l);

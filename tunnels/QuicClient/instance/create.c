@@ -22,25 +22,17 @@ tunnel_t *quicclientTunnelCreate(node_t *node)
     {
         return NULL;
     }
-    if (! quicConfigureTunnel(t, &settings, &quicclientOutput))
+    if (! quicConfigureTunnel(t, &settings))
     {
         tunnelDestroy(t);
         return NULL;
     }
 
-    t->onProtocolProgress = quicProtocolProgress;
-    t->onLineCleanup    = quicSlotDestroy;
-    t->fnInitU          = quicclientTunnelUpstreamInit;
-    t->fnPayloadU       = quicclientTunnelUpstreamPayload;
-    t->fnPayloadD       = quicclientTunnelDownstreamPayload;
-    t->fnFinishU        = quicclientTunnelUpstreamFinish;
-    t->fnFinishD        = quicclientTunnelDownstreamFinish;
-    t->fnEstD           = quicclientTunnelDownstreamEst;
-    t->onQuiesceRequest = quicclientTunnelOnQuiesceRequest;
-    t->onWorkerQuiesce  = quicclientTunnelOnWorkerQuiesce;
-    t->onWorkerStop     = quicclientTunnelOnWorkerStop;
-    t->onDestroy        = quicclientTunnelDestroy;
-    t->separate_input_lines = true;
+    t->onQuiesceRequest           = quicclientTunnelOnQuiesceRequest;
+    t->onWorkerQuiesce            = quicclientTunnelOnWorkerQuiesce;
+    t->onWorkerStop               = quicclientTunnelOnWorkerStop;
+    t->onDestroy                  = quicclientTunnelDestroy;
+    t->separate_input_lines       = true;
     t->startup.copies_destination = true;
     return t;
 }

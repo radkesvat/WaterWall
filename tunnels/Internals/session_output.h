@@ -25,6 +25,26 @@ enum
     kSessionOutputQuantum = 64
 };
 
+/* The client borrows the application line from prev, the server the carrier.
+ * Bind Finish to the same side as Payload, including after the other side detaches. */
+static inline void sessionBindFlow(tunnel_t *t, bool client, TunnelFlowRoutinePayload application_payload,
+                                   TunnelFlowRoutineFinish application_finish, TunnelFlowRoutinePayload carrier_payload,
+                                   TunnelFlowRoutineFinish carrier_finish)
+{
+    t->fnPayloadU = client ? application_payload : carrier_payload;
+    t->fnFinishU  = client ? application_finish : carrier_finish;
+    t->fnPayloadD = client ? carrier_payload : application_payload;
+    t->fnFinishD  = client ? carrier_finish : application_finish;
+}
+
+static inline void sessionSendPayload(tunnel_t *t, line_t *line, bool upstream, sbuf_t *payload)
+{
+    if (upstream)
+        tunnelNextUpstreamPayload(t, line, payload);
+    else
+        tunnelPrevDownstreamPayload(t, line, payload);
+}
+
 /* Timers and force-queued port wakes enter through the carrier. Application
  * and service callbacks already run in their own frame. Standalone engines
  * have neither line and call their own driver directly. */

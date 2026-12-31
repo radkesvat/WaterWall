@@ -19,19 +19,12 @@ typedef enum enet_endpoint_role_e
     kEnetServerEndpoint,
 } enet_endpoint_role_t;
 
-/* Payload follows each role's actual neighbor. Both Init calls go upstream. */
-typedef struct enet_output_s
-{
-    /* Server only: create an owned application line and copy the carrier context. No outward callbacks here;
-     * common code publishes the association before sending Init. Creation uses the runtime's fatal OOM policy. */
-    line_t *(*create_application)(tunnel_t *t, line_t *carrier);
-    TunnelPayloadSender application_payload;
-    TunnelPayloadSender carrier_payload;
-} enet_output_t;
+/* Only the server creates a service. Prepare its context without calling out.
+ * The endpoint publishes the association before submitting Init. */
+typedef line_t *(*enet_create_application_fn)(tunnel_t *t, line_t *carrier);
 
-/* Creates the tunnel with the shared state, the parsed settings, downstream Est and the lifecycle hooks.
- * The node registers the remaining flow callbacks. Invalid settings are logged and return NULL. */
-tunnel_t *enetEndpointCreate(node_t *node, enet_endpoint_role_t role, const enet_output_t *output);
+tunnel_t *enetEndpointCreate(node_t *node, enet_endpoint_role_t role, TunnelFlowRoutineInit init,
+                             enet_create_application_fn create_application);
 
 /* Checks the borrowed line offer and admission on its worker. Call at the start of the node's Init,
  * before creating or attaching lines. Neither this nor a failed attachment makes outward callbacks. */
@@ -44,10 +37,3 @@ bool enetEndpointStartClient(tunnel_t *t, line_t *application, line_t *carrier);
  * makes no outward callbacks: finish preparing its context, then call StartServer and touch no state afterwards. */
 bool enetEndpointAttachServer(tunnel_t *t, line_t *carrier);
 void enetEndpointStartServer(tunnel_t *t, line_t *carrier);
-
-/* Node callbacks name the exact line role. These functions own pressure composition, close order and reentrant
- * cleanup. */
-void enetEndpointApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
-void enetEndpointCarrierPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
-void enetEndpointApplicationFinish(tunnel_t *t, line_t *line);
-void enetEndpointCarrierFinish(tunnel_t *t, line_t *line);

@@ -142,12 +142,14 @@ static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, quic_side_t side)
     }
 }
 
-void quicSubmitApplication(tunnel_t *t, line_t *l, sbuf_t *buffer)
+input_result_t quicSubmitApplication(tunnel_t *t, line_t *l, input_t *input)
 {
-    quicSubmit(t, l, buffer, kQuicApplication);
+    quicSubmit(t, l, inputTake(input), kQuicApplication);
+    return kInputReady;
 }
 
-void quicSubmitCarrier(tunnel_t *t, line_t *l, sbuf_t *buffer)
+input_result_t quicSubmitCarrier(tunnel_t *t, line_t *l, input_t *input)
 {
-    quicSubmit(t, l, buffer, kQuicCarrier);
+    quicSubmit(t, l, inputTake(input), kQuicCarrier);
+    return kInputReady;
 }

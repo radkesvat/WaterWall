@@ -18,12 +18,12 @@ typedef struct enet_endpoint_worker_s
 
 typedef struct enet_endpoint_tstate_s
 {
-    enet_settings_t         settings; /* immutable after construction */
-    enet_endpoint_role_t    role;
-    const enet_output_t    *output;
-    atomic_bool             stopping;
-    wid_t                   workers_count;
-    enet_endpoint_worker_t *workers;
+    enet_settings_t            settings; /* immutable after construction */
+    enet_endpoint_role_t       role;
+    enet_create_application_fn create_application;
+    atomic_bool                stopping;
+    wid_t                      workers_count;
+    enet_endpoint_worker_t    *workers;
 } enet_endpoint_tstate_t;
 
 typedef enum enet_line_role_e
@@ -113,8 +113,7 @@ static void associationEmit(void *user, sbuf_t *packet)
     enet_association_t *a       = user;
     line_t             *carrier = a->carrier;
     assert(carrier != NULL); /* A finishing carrier drains only decoded input. */
-    const enet_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
-    ts->output->carrier_payload(a->tunnel, carrier, packet);
+    sessionSendPayload(a->tunnel, carrier, a->output.client, packet);
 }
 
 static void associationPayload(void *user, sbuf_t *payload)
@@ -122,8 +121,7 @@ static void associationPayload(void *user, sbuf_t *payload)
     enet_association_t *a           = user;
     line_t             *application = a->application;
     assert(application != NULL); /* The session delivers after promotion and drops data after application Finish. */
-    const enet_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
-    ts->output->application_payload(a->tunnel, application, payload);
+    sessionSendPayload(a->tunnel, application, ! a->output.client, payload);
 }
 
 static void associationPressure(void *user, bool send_hold)
@@ -142,8 +140,8 @@ static void serverPromote(enet_association_t *a)
         enetSessionAbort(a->session, kEnetSessionAborted);
         return;
     }
-    line_t                 *service    = ts->output->create_application(t, a->carrier);
-    a->application                     = service;
+    line_t *service = ts->create_application(t, a->carrier);
+    a->application  = service;
     endpointAttach(a, service, kEnetApplicationLine);
     sessionLinkCarrier(&a->output, a->carrier, service);
     tunnelNextUpstreamInit(t, service);
@@ -309,19 +307,21 @@ void enetEndpointStartServer(tunnel_t *t, line_t *carrier)
     enetSessionStart(ls->association->session);
 }
 
-void enetEndpointApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t endpointApplicationPayload(tunnel_t *t, line_t *line, input_t *input)
 {
     enet_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kEnetApplicationLine && ls->association != NULL);
     /* The session admits the complete payload before a pressure or output callback can reenter. */
-    enetSessionSend(ls->association->session, buf);
+    enetSessionSend(ls->association->session, inputTake(input));
+    return kInputReady;
 }
 
-void enetEndpointCarrierPayload(tunnel_t *t, line_t *line, sbuf_t *buf)
+static input_result_t endpointCarrierPayload(tunnel_t *t, line_t *line, input_t *input)
 {
     enet_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kEnetCarrierLine && ls->association != NULL);
-    enetSessionInput(ls->association->session, buf);
+    enetSessionInput(ls->association->session, inputTake(input));
+    return kInputReady;
 }
 
 /* Only the owned companion receives Est. A queued Est can arrive
@@ -393,7 +393,7 @@ static void endpointProgress(tunnel_t *t, line_t *line)
         enetSessionContinue(a->session);
 }
 
-void enetEndpointApplicationFinish(tunnel_t *t, line_t *line)
+static void endpointApplicationFinish(tunnel_t *t, line_t *line)
 {
     enet_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kEnetApplicationLine && ls->association != NULL);
@@ -409,7 +409,7 @@ void enetEndpointApplicationFinish(tunnel_t *t, line_t *line)
     }
 }
 
-void enetEndpointCarrierFinish(tunnel_t *t, line_t *line)
+static void endpointCarrierFinish(tunnel_t *t, line_t *line)
 {
     enet_endpoint_lstate_t *ls = lineGetState(line, t);
     assert(ls->role == kEnetCarrierLine && ls->association != NULL);
@@ -481,18 +481,20 @@ static void endpointOnDestroy(tunnel_t *t, const ww_lifecycle_context_t *context
     tunnelDestroy(t);
 }
 
-tunnel_t *enetEndpointCreate(node_t *node, enet_endpoint_role_t role, const enet_output_t *output)
+tunnel_t *enetEndpointCreate(node_t *node, enet_endpoint_role_t role, TunnelFlowRoutineInit init,
+                             enet_create_application_fn create_application)
 {
-    assert(role != kEnetServerEndpoint || output->create_application != NULL);
+    assert(init && (role == kEnetServerEndpoint) == (create_application != NULL));
     tunnel_t *t = tunnelCreate(node, sizeof(enet_endpoint_tstate_t), sizeof(enet_endpoint_lstate_t));
     if (! t)
     {
         return NULL;
     }
     enet_endpoint_tstate_t *ts        = tunnelGetState(t);
-    const char             *node_type = role == kEnetClientEndpoint ? "EnetClient" : "EnetServer";
+    const bool              client    = role == kEnetClientEndpoint;
+    const char             *node_type = client ? "EnetClient" : "EnetServer";
     ts->role                          = role;
-    ts->output                        = output;
+    ts->create_application            = create_application;
     if (! enetSettingsParse(&ts->settings, node->node_settings_json, node_type))
     {
         tunnelDestroy(t);
@@ -505,16 +507,24 @@ tunnel_t *enetEndpointCreate(node_t *node, enet_endpoint_role_t role, const enet
         return NULL;
     }
     atomic_init(&ts->stopping, false);
-    ts->workers_count   = getWorkersCount();
-    ts->workers         = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
-    t->fnEstD               = endpointDownstreamEst;
-    t->onProtocolProgress = endpointProgress;
-    t->onLineCleanup    = endpointDetach;
-    t->onQuiesceRequest = endpointOnQuiesceRequest;
-    t->onWorkerQuiesce  = endpointOnWorkerQuiesce;
-    t->onWorkerStop     = endpointOnWorkerStop;
-    t->onDestroy        = endpointOnDestroy;
-    t->separate_input_lines = true;
+    ts->workers_count = getWorkersCount();
+    ts->workers       = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
+
+    sessionBindFlow(t,
+                    client,
+                    endpointApplicationPayload,
+                    endpointApplicationFinish,
+                    endpointCarrierPayload,
+                    endpointCarrierFinish);
+    t->fnInitU                    = init;
+    t->fnEstD                     = endpointDownstreamEst;
+    t->onProtocolProgress         = endpointProgress;
+    t->onLineCleanup              = endpointDetach;
+    t->onQuiesceRequest           = endpointOnQuiesceRequest;
+    t->onWorkerQuiesce            = endpointOnWorkerQuiesce;
+    t->onWorkerStop               = endpointOnWorkerStop;
+    t->onDestroy                  = endpointOnDestroy;
+    t->separate_input_lines       = true;
     t->startup.copies_destination = true;
     return t;
 }
