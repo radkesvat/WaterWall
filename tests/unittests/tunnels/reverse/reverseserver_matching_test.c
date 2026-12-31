@@ -23,6 +23,48 @@ static line_t      *users[2];
 static line_t      *waiting_spares[3]; /* One spare per source worker, accessed on its owner. */
 static atomic_u32_t activations;
 
+enum
+{
+    kReplayBytes = 2U << 20
+};
+static atomic_u32_t received;
+
+// A 1 MiB boundary changes the pattern's phase. Only the later read contains 0xff.
+static uint8_t replayByte(size_t offset)
+{
+    return offset == kReplayBytes ? 0xff : (uint8_t) (offset % 251);
+}
+
+static input_result_t receiveReplay(tunnel_t *t, line_t *line, input_t *input)
+{
+    discard t;
+    require(lineIsOnCurrentWorker(line) && lineGetWID(line) == 1 && line == users[0], "replay reached the wrong user");
+    sbuf_t        *buf    = inputTake(input);
+    const uint32_t offset = atomicLoadU32Relaxed(&received);
+    const size_t   length = sbufGetLength(buf);
+    require(! sbufIsSplice(buf) && length && length <= kTunnelPayloadHandoffBytes &&
+                length <= kReplayBytes + 1 - offset,
+            "oversized or repeated replay");
+    const uint8_t *bytes = sbufGetRawPtr(buf);
+    for (size_t i = 0; i < length; ++i)
+        require(bytes[i] == replayByte(offset + i), "replay changed byte order");
+    lineReuseBuffer(line, buf);
+    atomicStoreU32(&received, offset + (uint32_t) length);
+    return kInputReady;
+}
+
+static void sendMarker(tunnel_t *t, line_t *line)
+{
+    const tunnel_progress_t progress = tunnelProduceUpstream(t, line);
+    require(progress != kTunnelFlowStopped, "spare stopped before the later read");
+    if (progress == kTunnelFlowWaiting)
+        return;
+    sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
+    sbufWriteUI8(buf, 0xff);
+    sbufSetLength(buf, 1);
+    tunnelNextUpstreamPayload(t, line, buf);
+}
+
 static void established(tunnel_t *t, line_t *line)
 {
     require(lineIsOnCurrentWorker(line) && lineTunnelIsAttached(line, t), "Est missed the owning endpoint");
@@ -173,11 +215,16 @@ static void runOn(wid_t wid, operation_t operation, unsigned user)
     require(atomicLoadExplicit(&request.done, memory_order_acquire), "worker did not complete the test operation");
 }
 
+static uint32_t awaitCount(const atomic_u32_t *counter, uint32_t count)
+{
+    for (unsigned i = 0; i < 5000 && atomicLoadU32(counter) < count; ++i)
+        discard wloopProcessEvents(getWorkerLoop(0), 1);
+    return atomicLoadU32(counter);
+}
+
 static void awaitActivations(uint32_t count, const char *failure)
 {
-    for (unsigned i = 0; i < 5000 && atomicLoadU32(&activations) < count; ++i)
-        discard wloopProcessEvents(getWorkerLoop(0), 1);
-    require(atomicLoadU32(&activations) == count, failure);
+    require(awaitCount(&activations, count) == count, failure);
 }
 
 static void awaitCleanup(void)
@@ -203,6 +250,36 @@ static void awaitCleanup(void)
     atomicStoreU32(&activations, 0);
 }
 
+static void testBufferedMigration(void)
+{
+    // Both reads are already in flight when the handshake holds the spare.
+    buffer_pool_t *pool = getCurrentWorkerBufferPool();
+    sbuf_t        *reads[kReplayBytes / kTunnelPayloadHandoffBytes];
+    for (size_t n = 0; n < ARRAY_SIZE(reads); ++n)
+    {
+        reads[n]       = bufferpoolGetBestFit(pool, kTunnelPayloadHandoffBytes, bufferpoolGetLargeBufferPadding(pool));
+        uint8_t *bytes = sbufGetMutablePtr(reads[n]);
+        for (size_t i = 0; i < kTunnelPayloadHandoffBytes; ++i)
+            bytes[i] = replayByte(n * kTunnelPayloadHandoffBytes + i);
+        sbufSetLength(reads[n], kTunnelPayloadHandoffBytes);
+    }
+    runOn(0, kOpenSpare, 0);
+    line_t *spare = waiting_spares[0];
+    for (size_t n = 0; n < ARRAY_SIZE(reads); ++n)
+        require(lineCallWithRefWithBuf(spare, tunnelNextUpstreamPayload, peers, reads[n]),
+                "spare rejected waiting data");
+
+    // Migration rebuilds the handshake ahead of the full 2 MiB FIFO. Let
+    // the user free space before sending another byte through the live pipe.
+    runOn(1, kOpenUser, 0);
+    awaitActivations(1, "buffered spare did not activate");
+    require(awaitCount(&received, 1) && lineCanStartWork(spare, peers), "buffered replay did not start");
+    sendMarker(peers, spare);
+    require(awaitCount(&received, kReplayBytes + 1) == kReplayBytes + 1, "migration lost buffered or later bytes");
+    runOn(1, kCloseUser, 0);
+    awaitCleanup();
+}
+
 int main(void)
 {
     testCaseSet("ReverseServer concurrent matching");
@@ -218,11 +295,13 @@ int main(void)
     bridge           = tunnelCreate(NULL, 0, 0);
     require(wrapper && peers && bridge, "endpoint construction failed");
     peers->onProtocolProgress = handshakeSettled;
-    peers->fnEstD     = established;
-    peers->fnPayloadD = receiveActivation;
-    peers->fnFinishD  = finishSpare;
-    bridge->fnEstD    = established;
-    bridge->fnFinishD = unexpectedUserFinish;
+    peers->onRetryUpstream    = sendMarker;
+    peers->fnEstD             = established;
+    peers->fnPayloadD         = receiveActivation;
+    peers->fnFinishD          = finishSpare;
+    bridge->fnEstD            = established;
+    bridge->fnPayloadD        = receiveReplay;
+    bridge->fnFinishD         = unexpectedUserFinish;
 
     server = pipetunnelGetChild(wrapper);
     tunnelBind(peers, wrapper);
@@ -233,6 +312,8 @@ int main(void)
     server->onStart(server);
     require(applicationShutdownCommitRuntime(), "runtime commit failed");
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+
+    testBufferedMigration();
 
     /* Two users see the same first spare before its owner processes either request. */
     runOn(0, kOpenSpare, 0);

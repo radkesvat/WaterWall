@@ -31,7 +31,11 @@ targets and platform guards.
   and cleanup on nested Payload or Finish, repeated holds and releases, and
   refusal of oversized initial input.
 - [`waterwall.reverseserver_matching_unit`](reverseserver_matching_test.c)
-  uses three workers and the real PipeTunnel. Two silent users on worker 2 must
+  uses three workers and the real PipeTunnel. `testBufferedMigration` moves
+  a spare with 2 MiB of waiting data from worker 0 to worker 1. The rebuilt
+  handshake and data span three stream handoffs. The test checks one activation,
+  every application byte in order, a later read and cleanup on both workers.
+  Two silent users on worker 2 must
   activate both spares on workers 0 and 1 without further traffic. In the
   opposite arrival order, two spares compete for one user. The remaining spare
   must still be able to serve a user on another worker. A local spare arriving

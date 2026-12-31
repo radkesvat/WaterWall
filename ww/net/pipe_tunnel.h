@@ -4,9 +4,7 @@
  * Declares cross-worker pipe tunnel APIs.
  */
 
-#include "line.h"
 #include "tunnel.h"
-#include "tunnel_stream.h"
 
 /**
  * @brief Create a new pipeline tunnel.
@@ -39,10 +37,9 @@ void pipetunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
  * Unsent pieces wait on the source line under its normal input limit.
  *
  * Both wrapper and child have already joined this transport. On success
- * transfer delivered stream bytes through pipeReplayUpstreamInput(), an
- * owned prefix through pipeReplayUpstreamPieces() or a whole datagram
- * through pipeReplayUpstreamPayload(). Detach any
- * local protocol duties. The original child remains a participant until it
+ * transfer delivered stream bytes through pipeReplayUpstreamInput() or an
+ * owned buffer through pipeReplayUpstreamPayload(). Detach any local
+ * protocol duties. The original child remains a participant until it
  * receives upstream Finish. A refusal leaves the original attachment intact.
  *
  * @param t Wrapped child, on the transport worker.
@@ -68,13 +65,13 @@ bool pipeCanReply(tunnel_t *child, line_t *line);
 bool pipeIsCompanion(tunnel_t *child, line_t *line);
 
 /**
- * Replay one saved upstream payload on the borrowed line's worker immediately
- * after a successful pipeTo() or a true return from the preceding replay.
- * Keep this prefix ahead of later source deliveries even when the pipe is
- * full. A refused worker post closes through the wrapper's owner.
- * Ownership of the payload transfers on every call. A true return allows the
- * caller to submit the next piece immediately without an intervening callback.
- * On false, release the remaining locally owned pieces.
+ * Replay one owned buffer on the borrowed line's worker immediately after
+ * pipeTo() or pipeToWithReservation() succeeds. PipeTunnel splits exact TCP
+ * streams as needed and keeps each datagram whole, including empty ones.
+ * The entire buffer precedes later source deliveries even when the pipe is full.
+ * Ownership transfers on every call. A true return permits another immediate
+ * replay without an intervening callback. On false, release any other buffers
+ * still owned locally. The wrapper handles a refused worker post.
  */
 bool pipeReplayUpstreamPayload(tunnel_t *child, line_t *line, sbuf_t *payload);
 
@@ -89,26 +86,6 @@ static inline bool pipeReplayUpstreamInput(tunnel_t *child, line_t *line, stream
         sbuf_t *piece = streamTakeBytes(stream, MIN_SIZE(streamAvailable(stream), kTunnelPayloadHandoffBytes));
         if (! piece || ! pipeReplayUpstreamPayload(child, line, piece))
             return false;
-    }
-    return true;
-}
-
-/* A saved stream prefix can span more than one dispatch allowance.
- * Transfer every piece before later carrier input, honoring the wrapper's
- * permission after each piece. Consumes the buffer on both outcomes.
- * Datagram callers always use pipeReplayUpstreamPayload() for a whole record. */
-static inline bool pipeReplayUpstreamPieces(tunnel_t *child, line_t *line, sbuf_t *buf)
-{
-    buffer_pool_t *pool = lineGetBufferPool(line);
-    while (buf)
-    {
-        sbuf_t *piece = tunnelTakeStreamPiece(line, &buf);
-        if (! pipeReplayUpstreamPayload(child, line, piece))
-        {
-            if (buf)
-                bufferpoolReuseBuffer(pool, buf);
-            return false;
-        }
     }
     return true;
 }

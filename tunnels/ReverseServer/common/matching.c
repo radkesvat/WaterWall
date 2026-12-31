@@ -168,7 +168,7 @@ static bool transferSpare(tunnel_t *t, reverseserver_lstate_t *reverse_state, wi
 
     /* A worker message after replay can still precede its delivery. The
      * companion keeps this reservation through matching or opening failure. */
-    discard pipeReplayUpstreamPieces(t, reverse_line, replay);
+    discard pipeReplayUpstreamPayload(t, reverse_line, replay);
     return true;
 }
 
