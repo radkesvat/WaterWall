@@ -1303,21 +1303,22 @@ static void testRouterInitEvaluatesOrderedMetadataPrefix(void)
         tunnelNextUpstreamInit(router->prev, line);
         require(lineGetMark(line) != NULL && memoryEqual(lineGetMark(line)->bytes, mark.bytes, kLineMarkSize),
                 "Router consumed or altered the mark during Init");
-        router_lstate_t *ls = lineGetState(line, router);
         require(gRouterTargetInitCalls == (cases[ci].selected >= 0),
                 "ordered Router initialized a branch at the wrong phase");
         if (cases[ci].selected >= 0)
         {
-            require(lineTunnelIsAttached(line, ts->rules[cases[ci].selected].target_tunnel),
-                    "ordered metadata evaluation selected the wrong branch");
+            require(tunnelIsTransparentForLine(router, line) &&
+                        lineTunnelIsAttached(line, ts->rules[cases[ci].selected].target_tunnel),
+                    "ordered metadata selection did not hand off to the matching branch");
         }
         else
         {
-            require(! ls->committed, "ordered Router skipped an earlier payload dependency");
+            require(lineCanStartWork(line, router), "ordered Router skipped an earlier payload dependency");
         }
 
         if (cases[ci].sniff_domain)
         {
+            router_lstate_t   *ls = lineGetState(line, router);
             uint8_t            hello[256];
             const uint32_t     length = makeClientHello(hello, "selected.example.test");
             router_match_ctx_t mctx   = {
@@ -1362,7 +1363,7 @@ static void testRouterInitClearsDetectedProtocolsAndPreservesRouteControl(void)
     require(dest->detected_protocols == 0, "Router Init retained previous protocol observations");
     require(addresscontextDestinationIsPinned(dest), "Router Init erased the destination pin");
     require(addresscontextIsResolverDns(dest), "Router Init erased resolver DNS origin");
-    require(! ls->committed, "Router upstream init committed a route before sniffing");
+    require(lineCanStartWork(line, router), "Router upstream init committed a route before sniffing");
     require(ls->input.inspection == NULL, "Router upstream init left pending payload state");
     require(gRouterFallbackInitCalls == 0, "payload-dependent Router rule selection initialized a branch too early");
 

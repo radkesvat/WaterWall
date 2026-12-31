@@ -876,6 +876,22 @@ static void testSelectedCreatorRetirement(void)
     line_t         *line  = twfObservedLine(owner);
     tunnelSelectUpstreamInit(owner, line, chosen);
 
+    // Neither end of the selected path is a middle relay.
+    tunnel_t *ends[] = {owner, chosen};
+    for (unsigned i = 0; i < ARRAY_SIZE(ends); ++i)
+    {
+        pid_t child = fork();
+        require(child >= 0, "could not fork endpoint transparency test");
+        if (child == 0)
+        {
+            tunnelMakeTransparent(ends[i], line);
+            _Exit(24);
+        }
+        int status;
+        require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1,
+                "an endpoint became transparent");
+    }
+
     // Keep the reverse Finish queued until the owner has returned from Est.
     wloopEnterOperation();
     tunnelPrevDownstreamEst(chosen, line);
@@ -934,16 +950,6 @@ static void attemptForeignTransparency(tunnel_t *t, line_t *line)
     _Exit(24);
 }
 
-static void attemptAlternateTransparency(tunnel_t *t, line_t *line)
-{
-    tunnel_t *alternate = t->next->next;
-    tunnelSelectUpstreamInit(t, line, alternate);
-    if (! lineTunnelIsAttached(line, alternate) || lineTunnelIsAttached(line, t->next))
-        _Exit(25);
-    tunnelMakeTransparent(t, line);
-    _Exit(24);
-}
-
 static void attemptNormalBypass(tunnel_t *t, line_t *line)
 {
     tunnelBypassLine(t, line);
@@ -966,7 +972,6 @@ static void testRetirementOwnership(tunnel_t **path, line_t *line)
     } cases[] = {
         {attemptForeignClose, unexpectedDelivery, "a callback closed its caller's slot"},
         {attemptForeignTransparency, unexpectedDelivery, "a callback made another tunnel transparent"},
-        {attemptAlternateTransparency, unexpectedDelivery, "a selector made its alternate route transparent"},
         {attemptNormalBypass, unexpectedDelivery, "a callback physically bypassed a normal relay"},
         {acceptInit, attemptCloseDuringFinish, "a receiver originated a second Finish"},
     };
@@ -979,7 +984,6 @@ static void testRetirementOwnership(tunnel_t **path, line_t *line)
             path[1]->fnInitU   = cases[i].init;
             path[1]->fnFinishU = cases[i].finish;
             path[2]->fnInitU   = acceptInit;
-            path[3]->fnInitU   = acceptInit;
             tunnelNextUpstreamInit(path[0], line);
             tunnelCloseFrom(path[0], line);
             _Exit(25);

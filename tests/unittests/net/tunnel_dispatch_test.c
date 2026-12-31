@@ -1572,6 +1572,13 @@ static void caseParkedPredecessor(twf_worker_env_t *env)
     path[kC]->fnInitU = initUp;
 }
 
+static void retrySelectedWrite(tunnel_t *t, line_t *l)
+{
+    twfRequire(t == path[kA] && tunnelWriteUpstream(t, l) == kTunnelFlowProceed,
+               "writer woke before the selected handoff cleared");
+    twfRecord(&events, 'w');
+}
+
 static void caseDeferredPredecessor(twf_worker_env_t *env)
 {
     twfSetCase("a live sender may extend its path before receiving Finish");
@@ -1586,17 +1593,26 @@ static void caseDeferredPredecessor(twf_worker_env_t *env)
     twfRequireEqualText(events.seq, "BCDE", "Finish failed to reach the new participants");
     checkDeath(l);
 
-    twfSetCase("a transparent relay remains the predecessor for a queued Init");
-    events = (twf_trace_t) {0};
-    l      = createBackloggedLine(env);
-    tunnelNextUpstreamInit(path[kB], l);
+    twfSetCase("a transparent selector exposes the pending handoff behind an alternate Init");
+    events                    = (twf_trace_t) {0};
+    l                         = createBackloggedLine(env);
+    path[kA]->onRetryUpstream = retrySelectedWrite;
+    tunnelSelectUpstreamInit(path[kB], l, path[kD]);
+    tunnelNextUpstreamPayload(path[kB], l, payload(l, 'x'));
+    twfRequire(! tunnelNeighborPayloadBlocked(path[kA], l, true), "writer looked past an active protocol");
     makeTransparent(path[kB], l);
     checkTransparent(path[kB], l);
+    checkFresh(path[kD], l);
+    twfRequire(! tunnelConsumerPaused(path[kA], l, true) && tunnelNeighborPayloadBlocked(path[kA], l, true) &&
+                   tunnelWriteUpstream(path[kA], l) == kTunnelFlowWaiting,
+               "a queued upload behind the selected Init did not stop the writer");
     discard wloopProcessEvents(env->loop, 0);
+    checkFresh(path[kC], l);
     twfRequire(lineCanStartWork(l, path[kE]), "transition incorrectly canceled a valid Init");
     closeHere(path[kA], l);
-    twfRequireEqualText(events.seq, "eCDE", "Finish did not traverse the transparent slot");
+    twfRequireEqualText(events.seq, "exwDE", "alternate Init, upload, writer retry or Finish ran out of order");
     checkDeath(l);
+    path[kA]->onRetryUpstream = NULL;
 
     // Forwarding B(x) must not pull a pending C(Init) past an earlier
     // B(Finish). Reversing those two entries must deliver x before close.

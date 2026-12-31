@@ -28,4 +28,7 @@ WW_MUST_USE const sbuf_t *routerinputDatagram(router_input_t *input, line_t *lin
  * A null data pointer means admission failed and the caller must stop. */
 sbuf_read_view_t routerinputInspect(router_input_t *input, line_t *line, input_t *incoming, const char *router_name);
 
-WW_MUST_USE bool routerinputReplay(router_input_t *input, tunnel_t *t, line_t *line, tunnel_t *entry);
+/* Submit Init and the classification batch to the selected entry (NULL
+ * selects next). On success become transparent. On failure Abort owns
+ * the line. In both cases the router's cleanup releases the input. */
+WW_MUST_USE bool routerinputReplay(router_input_t *input, tunnel_t *t, line_t *line, tunnel_t *target);

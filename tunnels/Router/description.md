@@ -723,12 +723,11 @@ even when the selected branch uses TCP or changes its destination in `Init`.
 A reverse `Finish` waits until Router finishes submitting the batch. The dispatcher
 recycles buffers addressed to a branch that has already closed.
 
-After submitting branch Init and the initial replay, Router clears its
-protocol state if the callable entry is its ordinary `next`. This includes
-a rule that selects that entry. Router stays in the chain as a transparent
-relay. A different target keeps the routing decision active until close.
-The dispatcher propagates `Finish` only along the selected path.
-Destination metadata published by sniffing remains on the line.
+After submitting branch `Init` and any buffered input, Router clears its
+classification state and remains attached as a transparent relay. This
+applies to every rule target and to the default `next`. The line keeps
+the selected path through `Finish` and retains the destination metadata
+published by sniffing.
 
 Only the selected branch inherits current pressure when its `Init` begins.
 A hold released before selection has no effect. Already admitted input replays in order.
@@ -975,14 +974,13 @@ Router stops immediately and closes the line without trying another rule.
 
 ### Splice Support
 
-While the route is undecided, Router materializes each complete splice payload
-into ordinary memory before buffering and sniffing. The selected branch receives
-the buffered bytes intact. During selected Init and initial replay,
-the worker accepts additional upstream input as ordinary buffers and delivers
-each one separately in submission order. After startup, payloads pass through
-unchanged in both directions. Metadata-only routing normally commits during
-Init and preserves splice buffers from the first subsequent delivery. The internal DomainResolver retains its
-splice capability when `dns-behaviour.resolve` is enabled.
+Router inspects a stream prefix through the receiving cursor. While UDP
+is possible, it keeps whole datagrams in ordinary buffers. Input queued
+during branch `Init` or replay follows the startup bytes in order.
+The transparent relay forwards later splice buffers unchanged in both
+directions. A route selected during `Init` preserves the first splice
+delivery too. The internal DomainResolver retains its splice capability
+when `dns-behaviour.resolve` is enabled.
 
 Splice activation still requires an eligible finalized chain and `misc.splice`.
 Every configured branch and internal helper participates in that check, including

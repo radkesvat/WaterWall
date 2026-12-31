@@ -26,23 +26,13 @@ static void waitForMoreInput(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, u
 void sniffrouterCommitRoute(tunnel_t *t, line_t *l, sniffrouter_lstate_t *ls, tunnel_t *target)
 {
     tunnelWakeCancel(&ls->sniff_timer);
-    ls->committed = true;
-    if (! routerinputReplay(&ls->input, t, l, target != NULL ? target : t->next))
-        return;
-    // A configured target remains a routing decision even when it names next.
-    if (target == NULL)
+    if (routerinputReplay(&ls->input, t, l, target))
         tunnelMakeTransparent(t, l);
 }
 
 input_result_t sniffrouterTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *incoming)
 {
-    sniffrouter_lstate_t *ls = lineGetState(l, t);
-    if (ls->committed)
-    {
-        inputForward(incoming);
-        return kInputReady;
-    }
-
+    sniffrouter_lstate_t  *ls   = lineGetState(l, t);
     const sbuf_read_view_t view = routerinputInspect(&ls->input, l, incoming, "SniffRouter");
     if (! view.data)
     {

@@ -37,6 +37,12 @@ static void branchInit(tunnel_t *t, line_t *l)
     tunnelSelectUpstreamInit(t, l, *(tunnel_t **) lineGetState(l, t));
 }
 
+// D has a private output but no configured next.
+static void selectPrivateOutput(tunnel_t *t, line_t *l)
+{
+    tunnelSelectUpstreamInit(t, l, branch.e);
+}
+
 static input_result_t branchPayload(tunnel_t *t, line_t *l, input_t *input)
 {
     sbuf_t *buf = inputTake(input);
@@ -69,7 +75,8 @@ static void branchSetup(bool with_prefix, bool merge)
     tunnelBindDown(branch.b, branch.entry);
     if (with_prefix)
         tunnelBind(branch.prefix, branch.d);
-    tunnelBind(branch.d, branch.e);
+    tunnelBindDown(branch.d, branch.e);
+    branch.d->fnInitU = selectPrivateOutput;
     tunnel_t *nodes[] = {branch.d, branch.a, branch.e, branch.c, branch.b, branch.x, branch.prefix};
     branch.chain      = twfChainCreate(nodes, ARRAY_SIZE(nodes), false);
 }
@@ -357,6 +364,14 @@ static void caseBranchRoutes(twf_worker_env_t *env)
                        lineNeighbor(x, branch.b, false) == branch.x && lineNeighbor(x, branch.b, true) == branch.prefix,
                    "interleaved lines lost their selected input or output");
         tunnelMakeTransparent(branch.prefix, x);
+        if (merge)
+        {
+            tunnelMakeTransparent(branch.b, x);
+            tunnelMakeTransparent(branch.d, x);
+            checkTransparent(branch.b, x);
+            checkTransparent(branch.d, x);
+            twfRequire(lineCanStartWork(a, branch.b), "the alternate handoff disabled the default line");
+        }
         tunnelNextUpstreamPayload(branch.a, a, payload(a, 'c'));
         tunnelNextUpstreamPayload(branch.x, x, payload(x, 'e'));
         tunnelPrevDownstreamEst(branch.e, x);

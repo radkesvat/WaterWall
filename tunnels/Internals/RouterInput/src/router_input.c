@@ -97,8 +97,9 @@ sbuf_read_view_t routerinputInspect(router_input_t *input, line_t *line, input_t
     return (sbuf_read_view_t) {.data = length ? streamPeek(stream, length) : (const uint8_t *) "", .length = length};
 }
 
-bool routerinputReplay(router_input_t *input, tunnel_t *t, line_t *line, tunnel_t *entry)
+bool routerinputReplay(router_input_t *input, tunnel_t *t, line_t *line, tunnel_t *target)
 {
+    tunnel_t *entry = target != NULL ? target : t->next;
     tunnelSelectUpstreamInit(t, line, entry);
     if (bufferqueueGetEntryCount(&input->datagrams))
     {
@@ -107,7 +108,6 @@ bool routerinputReplay(router_input_t *input, tunnel_t *t, line_t *line, tunnel_
         sbuf_t *out;
         while ((out = bufferqueuePopFront(&input->datagrams)) != NULL)
             tunnelUpstreamPayload(entry, line, out);
-        routerinputDestroy(input);
     }
     else if (tunnelInputHasItem(t, line, true))
     {

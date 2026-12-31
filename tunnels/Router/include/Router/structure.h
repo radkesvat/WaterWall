@@ -65,7 +65,6 @@ typedef struct router_lstate_s
     router_input_t input;
     uint32_t       sniffed_attributes;
     uint8_t        network_offer;
-    bool           committed;
 } router_lstate_t;
 
 // Each classification gets independent source and destination lookups.

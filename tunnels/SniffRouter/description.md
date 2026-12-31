@@ -184,8 +184,8 @@ uses `destination-domain` and `target`.
   block can therefore fall back even when the `Host` line is already visible.
 - With `"sniff-timeout-ms": 10000`, a ten-second timer starts the first time
   classification needs more input. Further fragments do not extend the deadline.
-  Selection cancels the timer. Expiry or failure to start the timer closes the
-  connection without starting either branch. Listener idle limits still apply.
+  Selection cancels the timer before branch `Init`. Expiry or failure to start
+  the timer closes the connection without starting either branch. Listener idle limits still apply.
   Even a partial read refreshes the active idle timeout on TcpListener
   (default 600 seconds). The initial timeout (default 60 seconds) covers the
   wait for the first bytes.
@@ -204,12 +204,11 @@ uses `destination-domain` and `target`.
   closes only initialized sides. Replay preserves UDP contents, boundaries and
   order even if the branch changes the destination.
 - Only the selected branch inherits current pressure when its `Init` begins.
-A hold released before selection has no effect. Already admitted input replays in order.
-- When no route matches, SniffRouter submits Init and the initial replay,
-  then clears its protocol state and forwards transparently at the same
-  position. An explicitly matched route remains active, including one that
-  names top-level `next`. Transport establishment travels downstream in both
-  cases. Only the selected branch participates in closure.
+  A hold released before selection has no effect. Already admitted input replays in order.
+- After submitting branch `Init` and any buffered input, SniffRouter clears its
+  classification state and remains attached as a transparent relay. This
+  applies to every match, including one that names top-level `next`, and to
+  the default. Only the selected branch participates in closure.
 
 ### TLS SNI routing and Nginx Camouflage
 
@@ -309,13 +308,11 @@ currently provide this detector.
 
 ### Splice Support
 
-While the route is undecided, SniffRouter materializes each complete splice payload
-into ordinary memory before buffering and classification. Buffered bytes are
-replayed intact to the selected branch. During selected-branch `Init` and
-initial replay, the worker accepts additional upstream input as ordinary
-buffers and delivers each one separately in submission order. After startup,
-payloads pass through unchanged in both directions. Complete headers are
-classified before the incomplete-input cutoff.
+SniffRouter inspects a stream prefix through the receiving cursor and
+keeps whole UDP datagrams in ordinary buffers. Complete headers are
+classified before the incomplete-input cutoff. Input queued during branch
+`Init` or replay follows the startup bytes in order. The transparent relay
+forwards later splice buffers unchanged in both directions.
 
 Splice activation still requires an eligible finalized chain and `misc.splice`.
 Every configured route and internal helper participates in that check. A route

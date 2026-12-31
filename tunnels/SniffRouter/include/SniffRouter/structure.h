@@ -53,7 +53,6 @@ typedef struct sniffrouter_lstate_s
     tunnel_wake_t  sniff_timer;
     tunnel_t      *router;
     line_t        *line;
-    bool           committed;
 } sniffrouter_lstate_t;
 
 enum

@@ -14,12 +14,18 @@ rejects a packet-only helper at the entry to a normal connection branch.
 private-pipe and resident-prefix-plus-pipe input: split sniffing, exact initial
 replay, opaque forwarding in both directions, metadata-only Init commitment,
 complete oversized headers, and Finish during retained input or branch callbacks.
-It verifies transparent forwarding and zeroed state on the default route,
-inherited pressure, ordered replay during a hold, delivery of large
-buffers queued during branch Init, and Finish on a borrowed line. When a
-configured route selects the same entry as `next`, Router can become transparent
-while SniffRouter keeps its routing state. The fixture also checks Router's
-internal DomainResolver capability. Both routers replay the classification
+Both routers must clear their state and forward transparently on the default
+route, a named alternate and an explicit match for `next`. SniffRouter must
+cancel its classification deadline before branch Init.
+`testSelectedReaderDeparture()` holds the alternate branch during Init.
+The writer must see the gate through the router until the branch accepts
+the replay. In each direction, endpoint EOF then seals the reader's edge
+while an earlier write still waits. The writer must observe the departure
+and the write must arrive before Finish.
+
+The fixture also checks inherited pressure, large buffers queued during
+branch Init, Finish on a borrowed line and Router's internal DomainResolver
+capability. Both routers replay the classification
 batch and reentrant datagrams, including an empty one, with the endpoint
 and pin state chosen by branch Init. In `testDatagramSelection()` the branch
 holds input after the first datagram. The creator tries to transfer the

@@ -12,25 +12,15 @@ void routerCommitRoute(tunnel_t *t, line_t *l, router_lstate_t *ls, router_match
         addresscontextSetTransportOffer(lineGetDestinationAddressContext(l), transport);
     }
 
-    tunnel_t *entry = match.target != NULL ? match.target : t->next;
-    ls->committed   = true;
     if (transport == kAddressContextTransportTcp)
         tunnelSetOpenFailureRole(t, l, kOpenFailureRelay);
-    if (! routerinputReplay(&ls->input, t, l, entry))
-        return;
-    if (entry == t->next)
+    if (routerinputReplay(&ls->input, t, l, match.target))
         tunnelMakeTransparent(t, l);
 }
 
 input_result_t routerTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *incoming)
 {
-    router_lstate_t *ls = lineGetState(l, t);
-    if (ls->committed)
-    {
-        inputForward(incoming);
-        return kInputReady;
-    }
-
+    router_lstate_t       *ls   = lineGetState(l, t);
     const sbuf_read_view_t view = routerinputInspect(&ls->input, l, incoming, "Router");
     if (! view.data)
     {

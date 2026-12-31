@@ -582,8 +582,8 @@ WW_MUST_USE bool tunnelStartCloseDeadline(tunnel_t *self, line_t *line);
  * orders Finish toward each initialized neighbor. */
 void tunnelCloseFrom(tunnel_t *self, line_t *line);
 
-/* Last protocol action of a middle relay. The forwarding defaults must
- * suffice for every queued and future event, including route selection. */
+/* Last protocol action of a normal middle hop. The defaults must cover
+ * every queued and future event along the line's selected edges. */
 void tunnelMakeTransparent(tunnel_t *self, line_t *line);
 
 /* Stop work immediately. Forced cleanup waits for active callbacks. */

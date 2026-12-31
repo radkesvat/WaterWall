@@ -1046,15 +1046,16 @@ static void settleTransition(tunnel_t *self, line_t *line, slot_transition_t tra
         finishSide(self, line, false, true, kLineFailureNone);
 }
 
-/* A middle hop can finish its protocol before opening its configured
- * output. In that case the fresh default only establishes eligibility.
- * It remains outside the selected path, even during cleanup. */
 static bool canMakeTransparent(const tunnel_t *self, const line_t *line)
 {
-    if (self == line->creator || ! self->next)
+    if (self == line->creator)
         return false;
-    const tunnel_t *selected = lineNeighbor(line, self, true);
-    return selected ? selected == self->next : self->next->prev == self && freshSlot(line, self->next);
+    if (lineNeighbor(line, self, true))
+        return true;
+
+    // Before Init, a fresh reciprocal default identifies a middle hop.
+    // Becoming transparent leaves that output unopened.
+    return self->next && self->next->prev == self && freshSlot(line, self->next);
 }
 
 static void requestTransition(tunnel_t *self, line_t *line, slot_transition_t request)
