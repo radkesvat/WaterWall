@@ -15,10 +15,10 @@ typedef struct fec_worker_s
 
 typedef struct fec_tunnel_s
 {
-    fec_options_t options;
-    fec_worker_t *workers;
-    fec_role_t    role;
-    atomic_bool   stopping;
+    fec_options_t  options;
+    fec_worker_t  *workers;
+    session_side_t upstream;
+    atomic_bool    stopping;
 } fec_tunnel_t;
 
 /* The slot owns its wakes. Count borrowed lines so the worker's shared
@@ -109,7 +109,7 @@ static void stageDatagram(void *user, const fec_header_t *header, const uint8_t 
     if (header)
     {
         fec_header_t wire = *header;
-        wire.reply_to     = ts->role == kFecServer ? ls->peer : 0;
+        wire.reply_to     = ts->upstream == kSessionApplication ? ls->peer : 0;
         fecWriteHeader(dest, &ts->options, &wire, (uint16_t) length);
         dest += kFecHeaderSize;
     }
@@ -135,12 +135,6 @@ static bool hasOutput(fec_line_t *ls, const buffer_queue_t *output, bool upstrea
            ! tunnelRetryPending(ls->tunnel, ls->line, upstream);
 }
 
-static buffer_queue_t *outputFor(fec_line_t *ls, bool upstream)
-{
-    const fec_tunnel_t *ts = tunnelGetState(ls->tunnel);
-    return upstream == (ts->role == kFecClient) ? &ls->wire : &ls->plain;
-}
-
 static bool stopWriter(fec_line_t *ls, buffer_queue_t *output, bool upstream)
 {
     // Expiry, quiescence and retirement leave cleanup with the owner.
@@ -161,11 +155,7 @@ static bool stopWriter(fec_line_t *ls, buffer_queue_t *output, bool upstream)
 
 static void handoff(fec_line_t *ls, buffer_queue_t *output, bool upstream)
 {
-    sbuf_t *buf = bufferqueuePopFront(output);
-    if (upstream)
-        tunnelNextUpstreamPayload(ls->tunnel, ls->line, buf);
-    else
-        tunnelPrevDownstreamPayload(ls->tunnel, ls->line, buf);
+    sessionSendPayload(ls->tunnel, ls->line, upstream, bufferqueuePopFront(output));
 }
 
 static void deliverDatagrams(fec_line_t *ls, bool from_timer)
@@ -177,12 +167,15 @@ static void deliverDatagrams(fec_line_t *ls, bool from_timer)
     size_t   bytes           = 0;
     while (! atomicLoadRelaxed(&ts->stopping))
     {
-        const bool wire_up = ts->role == kFecClient;
-        const bool wire    = hasOutput(ls, &ls->wire, wire_up);
-        if (! wire && ! hasOutput(ls, &ls->plain, ! wire_up))
-            break;
-        buffer_queue_t *output   = wire ? &ls->wire : &ls->plain;
-        const bool    upstream = wire == wire_up;
+        buffer_queue_t *output   = &ls->wire;
+        bool            upstream = ts->upstream == kSessionCarrier;
+        if (! hasOutput(ls, output, upstream))
+        {
+            output   = &ls->plain;
+            upstream = ts->upstream == kSessionApplication;
+            if (! hasOutput(ls, output, upstream))
+                break;
+        }
         /* A parity or recovery burst can exceed the normal-line limit.
          * Keep each unsent datagram charged in the output queue. A
          * suspended wire must still allow decoded traffic to progress. */
@@ -254,11 +247,11 @@ static void encode(fec_line_t *ls, const sbuf_t *buf, uint64_t now)
     fecEncodePacket(ls->encoder, sbufGetRawPtr(buf), length, now, stageDatagram, ls);
 }
 
-static bool selectPeer(fec_line_t *ls, const fec_header_t *header, fec_role_t role)
+static bool selectPeer(fec_line_t *ls, const fec_header_t *header, bool client)
 {
     /* The client can initiate without a handshake. Once it has sent data,
      * only responses addressed to this exact client generation are valid. */
-    const uint64_t expected = role == kFecClient ? ls->sender : 0;
+    const uint64_t expected = client ? ls->sender : 0;
     if (header->reply_to != expected)
         return false;
 
@@ -271,7 +264,7 @@ static bool selectPeer(fec_line_t *ls, const fec_header_t *header, fec_role_t ro
 
     /* A UDP peer can restart on the same address. Never include a previous
      * client's reply in a block bound to the new client. */
-    if (ls->peer != 0 || role == kFecServer)
+    if (ls->peer != 0 || ! client)
     {
         fecEncoderDiscardPending(ls->encoder);
         cancelWriters(ls);
@@ -287,7 +280,7 @@ static void decode(fec_line_t *ls, const sbuf_t *buf, uint64_t now)
     const fec_tunnel_t *ts = tunnelGetState(ls->tunnel);
     fec_header_t        header;
     if (! fecReadHeader(sbufGetRawPtr(buf), sbufGetLength(buf), &ts->options, &header) ||
-        ! selectPeer(ls, &header, ts->role))
+        ! selectPeer(ls, &header, ts->upstream == kSessionCarrier))
         return;
     fecDecodePacket(ls->decoder,
                     &header,
@@ -298,41 +291,39 @@ static void decode(fec_line_t *ls, const sbuf_t *buf, uint64_t now)
                     ls);
 }
 
-static void fecPayload(tunnel_t *t, line_t *line, sbuf_t *buf, bool upstream)
+static input_result_t fecPayload(tunnel_t *t, line_t *line, input_t *input, session_side_t destination)
 {
-    fec_line_t         *ls = lineGetState(line, t);
-    const fec_tunnel_t *ts = tunnelGetState(t);
+    sbuf_t             *buf = inputTake(input);
+    fec_line_t         *ls  = lineGetState(line, t);
+    const fec_tunnel_t *ts  = tunnelGetState(t);
     if (atomicLoadRelaxed(&ts->stopping))
     {
         lineReuseBuffer(line, buf);
-        return;
+        return kInputReady;
     }
 
     /* A packet can arrive just before a due timer is dispatched. Expire
      * first so the packet cannot revive a block or postpone a flush. */
     const uint64_t now = fecNowMs();
     processDeadlines(ls, now);
-    if (upstream == (ts->role == kFecClient))
+    if (destination == kSessionCarrier)
         encode(ls, buf, now);
     else
         decode(ls, buf, now);
     lineReuseBuffer(line, buf);
     armTimer(ls);
     deliverDatagrams(ls, false);
-}
-
-static input_result_t fecUpstreamPayload(tunnel_t *t, line_t *line, input_t *input)
-{
-    sbuf_t *buf = inputTake(input);
-    fecPayload(t, line, buf, true);
     return kInputReady;
 }
 
-static input_result_t fecDownstreamPayload(tunnel_t *t, line_t *line, input_t *input)
+static input_result_t fecEncodePayload(tunnel_t *t, line_t *line, input_t *input)
 {
-    sbuf_t *buf = inputTake(input);
-    fecPayload(t, line, buf, false);
-    return kInputReady;
+    return fecPayload(t, line, input, kSessionCarrier);
+}
+
+static input_result_t fecDecodePayload(tunnel_t *t, line_t *line, input_t *input)
+{
+    return fecPayload(t, line, input, kSessionApplication);
 }
 
 static bool openLine(tunnel_t *t, line_t *line)
@@ -392,10 +383,12 @@ static void fecUpstreamInit(tunnel_t *t, line_t *line)
         tunnelCloseFrom(t, line);
 }
 
-static void finish(tunnel_t *t, line_t *line, bool upstream)
+static void finish(tunnel_t *t, line_t *line, session_side_t destination)
 {
-    fec_line_t   *ls     = lineGetState(line, t);
-    buffer_queue_t *output = outputFor(ls, upstream);
+    fec_line_t         *ls       = lineGetState(line, t);
+    const fec_tunnel_t *ts       = tunnelGetState(t);
+    const bool          upstream = ts->upstream == destination;
+    buffer_queue_t     *output   = destination == kSessionCarrier ? &ls->wire : &ls->plain;
     /* A timer can leave ready repairs behind when Finish queues.
      * Submit them to the live side without waiting or making new repairs. */
     while (! tunnelConsumerPaused(t, line, upstream) && bufferqueueGetEntryCount(output) &&
@@ -403,14 +396,14 @@ static void finish(tunnel_t *t, line_t *line, bool upstream)
         handoff(ls, output, upstream);
 }
 
-static void fecUpstreamFinish(tunnel_t *t, line_t *line)
+static void fecEncodeFinish(tunnel_t *t, line_t *line)
 {
-    finish(t, line, true);
+    finish(t, line, kSessionCarrier);
 }
 
-static void fecDownstreamFinish(tunnel_t *t, line_t *line)
+static void fecDecodeFinish(tunnel_t *t, line_t *line)
 {
-    finish(t, line, false);
+    finish(t, line, kSessionApplication);
 }
 
 static void fecQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
@@ -437,7 +430,7 @@ static void fecDestroyTunnel(tunnel_t *t, const ww_lifecycle_context_t *context)
     tunnelDestroy(t);
 }
 
-tunnel_t *fecTunnelCreate(node_t *node, fec_role_t role)
+tunnel_t *fecTunnelCreate(node_t *node, session_side_t upstream)
 {
     fec_options_t options;
     if (! fecParseSettings(node, &options))
@@ -448,14 +441,11 @@ tunnel_t *fecTunnelCreate(node_t *node, fec_role_t role)
 
     fec_tunnel_t *ts = tunnelGetState(t);
     ts->options      = options;
-    ts->role         = role;
+    ts->upstream     = upstream;
     ts->workers      = memoryAllocateZero(sizeof(*ts->workers) * getWorkersCount());
     atomic_init(&ts->stopping, false);
-    t->fnInitU           = fecUpstreamInit;
-    t->fnPayloadU        = fecUpstreamPayload;
-    t->fnPayloadD        = fecDownstreamPayload;
-    t->fnFinishU         = fecUpstreamFinish;
-    t->fnFinishD         = fecDownstreamFinish;
+    t->fnInitU = fecUpstreamInit;
+    sessionBindFlow(t, upstream, fecEncodePayload, fecEncodeFinish, fecDecodePayload, fecDecodeFinish);
     t->onLineCleanup     = closeLine;
     t->onRetryUpstream   = deliverWritable;
     t->onRetryDownstream = deliverWritable;

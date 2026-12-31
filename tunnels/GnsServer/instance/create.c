@@ -3,5 +3,5 @@
 
 tunnel_t *gnsserverTunnelCreate(node_t *node)
 {
-    return gnsEndpointCreate(node, kGnsServerEndpoint);
+    return gnsEndpointCreate(node, kSessionApplication, gnsserverTunnelUpstreamInit, gnsserverCreateApplication);
 }

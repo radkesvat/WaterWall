@@ -18,23 +18,18 @@ typedef struct gns_endpoint_worker_s
 
 typedef struct gns_endpoint_tstate_s
 {
-    gns_settings_t         settings; /* immutable after construction */
-    gns_endpoint_role_t    role;
-    quiescence_gate_t      port_admission;
-    wid_t                  workers_count;
-    gns_endpoint_worker_t *workers;
+    gns_settings_t            settings; /* immutable after construction */
+    session_side_t            upstream;
+    gns_create_application_fn create_application;
+    quiescence_gate_t         port_admission;
+    wid_t                     workers_count;
+    gns_endpoint_worker_t    *workers;
 } gns_endpoint_tstate_t;
-
-typedef enum gns_line_role_e
-{
-    kGnsApplicationLine = 1,
-    kGnsCarrierLine,
-} gns_line_role_t;
 
 typedef struct gns_endpoint_lstate_s
 {
     gns_association_t *association;
-    gns_line_role_t    role;
+    session_side_t     role;
 } gns_endpoint_lstate_t;
 
 /* Stable until the session's final reference runs destroy_user. */
@@ -56,7 +51,7 @@ struct gns_association_s
 /* A native session can terminate before an already queued companion event. Each attached slot keeps
  * the dead session and its association valid through its own ordered cleanup. The dispatcher owns line
  * lifetime, including Init cancellation and the race between a local close and a received Finish. */
-static void endpointAttach(gns_association_t *a, line_t *line, gns_line_role_t role)
+static void endpointAttach(gns_association_t *a, line_t *line, session_side_t role)
 {
     gns_endpoint_lstate_t *ls = lineGetState(line, a->tunnel);
     gnsSessionRetain(a->session);
@@ -69,7 +64,7 @@ static gns_session_t *endpointTake(tunnel_t *t, line_t *line)
 {
     gns_endpoint_lstate_t *ls   = lineGetState(line, t);
     gns_association_t     *a    = ls->association;
-    line_t               **link = ls->role == kGnsApplicationLine ? &a->application : &a->carrier;
+    line_t               **link = ls->role == kSessionApplication ? &a->application : &a->carrier;
     if (*link == NULL)
         return a->session; // Native termination already detached this member.
     assert(*link == line);
@@ -114,14 +109,14 @@ static void associationEmit(void *user, sbuf_t *packet)
     gns_association_t *a       = user;
     line_t            *carrier = a->carrier;
     assert(carrier != NULL); /* A finishing carrier drains only decoded input. */
-    sessionSendPayload(a->tunnel, carrier, a->output.client, packet);
+    sessionSendPayload(a->tunnel, carrier, a->output.upstream == kSessionCarrier, packet);
 }
 
 static void associationPayload(void *user, sbuf_t *payload)
 {
     gns_association_t *a           = user;
     line_t            *application = a->application;
-    sessionSendPayload(a->tunnel, application, ! a->output.client, payload);
+    sessionSendPayload(a->tunnel, application, a->output.upstream == kSessionApplication, payload);
 }
 
 static bool scheduleClientStart(gns_association_t *a);
@@ -140,7 +135,7 @@ static void associationPressure(void *user, bool send_hold)
     sessionUpdateProducer(&a->output, a->carrier, a->application, send_hold);
 }
 
-static void copyCompanionContext(line_t *companion, const line_t *original, uint8_t protocol)
+void gnsEndpointCopyCompanionContext(line_t *companion, const line_t *original, uint8_t protocol)
 {
     lineCopyContext(companion, original);
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(companion), protocol);
@@ -163,32 +158,24 @@ static void copyCompanionContext(line_t *companion, const line_t *original, uint
     }
 }
 
-/* GNS admitted the peer. Create the owned service line and open it toward the next node. */
-static void serverPromote(gns_association_t *a)
+static void associationConnected(void *user)
 {
-    tunnel_t              *t  = a->tunnel;
-    gns_endpoint_tstate_t *ts = tunnelGetState(t);
+    gns_association_t           *a  = user;
+    tunnel_t                    *t  = a->tunnel;
+    const gns_endpoint_tstate_t *ts = tunnelGetState(t);
+    /* Keep this hook on the client too. sessionPoll rechecks staged input after the callback. */
+    if (ts->upstream == kSessionCarrier)
+        return;
     if (! endpointAdmissionOpen(ts, a->wid))
     {
         gnsSessionAbort(a->session, kGnsSessionAborted);
         return;
     }
-    line_t *service = lineCreateForTunnel(t, a->wid);
-    copyCompanionContext(service, a->carrier, IP_PROTO_TCP);
-    a->application = service;
-    endpointAttach(a, service, kGnsApplicationLine);
+    line_t *service = ts->create_application(t, a->carrier);
+    a->application  = service;
+    endpointAttach(a, service, kSessionApplication);
     sessionLinkCarrier(&a->output, a->carrier, service);
     tunnelNextUpstreamInit(t, service);
-}
-
-static void associationConnected(void *user)
-{
-    gns_association_t           *a  = user;
-    const gns_endpoint_tstate_t *ts = tunnelGetState(a->tunnel);
-    if (ts->role == kGnsServerEndpoint)
-    {
-        serverPromote(a);
-    }
 }
 
 static void associationTerminal(void *user, gns_session_result_t result)
@@ -196,13 +183,12 @@ static void associationTerminal(void *user, gns_session_result_t result)
     gns_association_t     *a           = user;
     tunnel_t              *t           = a->tunnel;
     gns_endpoint_tstate_t *ts          = tunnelGetState(t);
-    const bool             client      = ts->role == kGnsClientEndpoint;
     line_t                *application = a->application;
     gns_session_t         *session     = a->session;
 
     if (result != kGnsSessionClosed && result != kGnsSessionPeerClosed && result != kGnsSessionAborted)
     {
-        LOGD("Gns%s: session ended (result %d)", client ? "Client" : "Server", (int) result);
+        LOGD("%s: session ended (result %d)", tunnelGetNode(t)->type, (int) result);
     }
 
     /* The session has stopped all native work. Unlink it before either close can run another callback. */
@@ -229,12 +215,12 @@ static void associationTerminal(void *user, gns_session_result_t result)
     {
         // Abort can skip the final handoff. A peer that has already
         // closed its edge no longer needs the staged reply.
-        const bool lost_stream =
-            gnsSessionHasUndeliveredStream(session) && ! tunnelStreamReaderGone(t, application, ! client);
+        const bool lost_stream = gnsSessionHasUndeliveredStream(session) &&
+                                 ! tunnelStreamReaderGone(t, application, a->output.upstream == kSessionApplication);
         if (lost_stream || result == kGnsSessionCapacityFailure || result == kGnsSessionProtocolFailure)
             tunnelFailLine(t, application);
         else if (lineCanStartWork(application, t))
-            sessionCloseDetachedApplication(t, application, client);
+            sessionCloseDetachedApplication(t, application, a->output.upstream == kSessionCarrier);
     }
     if (carrier)
     {
@@ -265,7 +251,7 @@ static gns_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *appl
     a->wid                            = wid;
     const gns_session_config_t config = {
         .settings       = ts->settings,
-        .client         = ts->role == kGnsClientEndpoint,
+        .client         = ts->upstream == kSessionCarrier,
         .wid            = wid,
         .pool           = getWorkerBufferPool(wid),
         .output         = &a->output,
@@ -282,7 +268,7 @@ static gns_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *appl
         .terminal     = associationTerminal,
         .destroy_user = associationDestroyUser,
     };
-    a->output  = (session_output_t) {.owner = t, .carrier = carrier, .client = config.client};
+    a->output  = (session_output_t) {.owner = t, .carrier = carrier, .upstream = ts->upstream};
     a->session = gnsSessionCreate(&config, &callbacks, a);
     if (a->session == NULL)
     {
@@ -297,8 +283,8 @@ static gns_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *appl
     }
     worker->associations = a;
     if (application != NULL)
-        endpointAttach(a, application, kGnsApplicationLine);
-    endpointAttach(a, carrier, kGnsCarrierLine);
+        endpointAttach(a, application, kSessionApplication);
+    endpointAttach(a, carrier, kSessionCarrier);
     return a;
 }
 
@@ -340,29 +326,21 @@ static bool scheduleClientStart(gns_association_t *a)
     return false;
 }
 
-static bool clientAdmit(tunnel_t *t, line_t *application)
+bool gnsEndpointPrepareInit(tunnel_t *t, line_t *line, uint8_t transport)
 {
-    gns_endpoint_tstate_t *ts  = tunnelGetState(t);
-    const wid_t            wid = lineGetWID(application);
-    assert(lineIsOnCurrentWorker(application) && wid < ts->workers_count);
-    if (! endpointAdmissionOpen(ts, wid))
-        return false;
-    if (tunnelSelectAndPublishTransport(t, application, kAddressContextTransportTcp) == 0)
-        return false;
+    const gns_endpoint_tstate_t *ts  = tunnelGetState(t);
+    const wid_t                  wid = lineGetWID(line);
+    assert(lineIsOnCurrentWorker(line) && wid < ts->workers_count);
+    return endpointAdmissionOpen(ts, wid) && tunnelSelectAndPublishTransport(t, line, transport) != 0;
+}
 
-    line_t *carrier = lineCreateForTunnel(t, wid);
-    copyCompanionContext(carrier, application, IP_PROTO_UDP);
-    /* The UDP adapter routes this carrier independently of the application's destination. */
-    address_context_t *destination = lineGetDestinationAddressContext(carrier);
-    addresscontextSetDestinationPinned(destination, false);
-    addresscontextSetResolverDns(destination, false);
-
+bool gnsEndpointStartClient(tunnel_t *t, line_t *application, line_t *carrier)
+{
+    const wid_t wid = lineGetWID(application);
+    assert(((gns_endpoint_tstate_t *) tunnelGetState(t))->upstream == kSessionCarrier && lineGetWID(carrier) == wid);
     gns_association_t *a = associationCreate(t, wid, application, carrier);
     if (a == NULL)
-    {
-        tunnelCloseFrom(t, carrier);
         return false;
-    }
     a->client_start_pending = true;
     /* Carrier Init queues behind application Init. The wake checks readiness. */
     tunnelNextUpstreamInit(t, carrier);
@@ -371,37 +349,20 @@ static bool clientAdmit(tunnel_t *t, line_t *application)
     return true;
 }
 
-static void endpointClientInit(tunnel_t *t, line_t *application)
+bool gnsEndpointStartServer(tunnel_t *t, line_t *carrier)
 {
-    if (! clientAdmit(t, application))
-        tunnelCloseFrom(t, application);
-}
-
-static void endpointServerInit(tunnel_t *t, line_t *carrier)
-{
-    /* The incoming normal line belongs to the UDP source. The service line waits for the native handshake. */
-    gns_endpoint_tstate_t *ts  = tunnelGetState(t);
-    const wid_t            wid = lineGetWID(carrier);
-    assert(lineIsOnCurrentWorker(carrier) && wid < ts->workers_count);
-    if (! endpointAdmissionOpen(ts, wid) ||
-        tunnelSelectAndPublishTransport(t, carrier, kAddressContextTransportUdp) == 0)
-    {
-        tunnelCloseFrom(t, carrier);
-        return;
-    }
-    gns_association_t *a = associationCreate(t, wid, NULL, carrier);
+    assert(((gns_endpoint_tstate_t *) tunnelGetState(t))->upstream == kSessionApplication);
+    gns_association_t *a = associationCreate(t, lineGetWID(carrier), NULL, carrier);
     if (a == NULL)
-    {
-        tunnelCloseFrom(t, carrier);
-        return;
-    }
+        return false;
     gnsSessionStart(a->session);
+    return true;
 }
 
 static input_result_t endpointApplicationPayload(tunnel_t *t, line_t *line, input_t *input)
 {
     gns_endpoint_lstate_t *ls = lineGetState(line, t);
-    assert(ls->role == kGnsApplicationLine && ls->association != NULL);
+    assert(ls->role == kSessionApplication && ls->association != NULL);
     /* The session admits the complete payload before a pressure or output callback can reenter. */
     gnsSessionSend(ls->association->session, inputTake(input));
     return kInputReady;
@@ -410,7 +371,7 @@ static input_result_t endpointApplicationPayload(tunnel_t *t, line_t *line, inpu
 static input_result_t endpointCarrierPayload(tunnel_t *t, line_t *line, input_t *input)
 {
     gns_endpoint_lstate_t *ls = lineGetState(line, t);
-    assert(ls->role == kGnsCarrierLine && ls->association != NULL);
+    assert(ls->role == kSessionCarrier && ls->association != NULL);
     gnsSessionInput(ls->association->session, inputTake(input));
     return kInputReady;
 }
@@ -421,8 +382,8 @@ static void endpointDownstreamEst(tunnel_t *t, line_t *line)
 {
     const gns_endpoint_lstate_t *ls = lineGetState(line, t);
     gns_association_t           *a  = ls->association;
-    assert(a && ls->role == (a->output.client ? kGnsCarrierLine : kGnsApplicationLine));
-    line_t *borrowed = a->output.client ? a->application : a->carrier;
+    assert(a && ls->role == a->output.upstream);
+    line_t *borrowed = a->output.upstream == kSessionCarrier ? a->application : a->carrier;
     if (! borrowed || a->est_forwarded || ! gnsSessionIsAlive(a->session) || ! tunnelCanSend(t, line, true))
         return;
     a->est_forwarded = true;
@@ -433,9 +394,9 @@ static void endpointDownstreamEst(tunnel_t *t, line_t *line)
  * Reader departure can instead wake us on the application line. */
 static void drainReceived(gns_association_t *a)
 {
-    tunnel_t          *t           = a->tunnel;
-    line_t            *application = a->application;
-    const bool         upstream    = ! a->output.client;
+    tunnel_t  *t           = a->tunnel;
+    line_t    *application = a->application;
+    const bool upstream    = a->output.upstream == kSessionApplication;
     if (! tunnelDispatchHasTime(a->carrier) || ! tunnelDispatchAdmitCallback(application, t))
         return;
     if (tunnelStreamReaderGone(t, application, upstream))
@@ -464,12 +425,11 @@ static void endpointProgress(tunnel_t *t, line_t *line)
     gns_association_t     *a  = ls->association;
     if (! a->carrier || ! endpointAdmissionOpen(tunnelGetState(t), a->wid))
         return;
-    const bool up = a->output.client;
     if (tunnelFinishIsDeferred(t, a->carrier))
     {
         if (line == a->carrier)
             drainReceived(a);
-        else if (! tunnelRequestTurn(t, a->carrier, ! up, true))
+        else if (! tunnelRequestTurn(t, a->carrier, a->output.upstream == kSessionApplication, true))
             gnsSessionAbort(a->session, kGnsSessionAborted);
         return;
     }
@@ -489,7 +449,7 @@ static void endpointProgress(tunnel_t *t, line_t *line)
 static void endpointApplicationFinish(tunnel_t *t, line_t *line)
 {
     gns_endpoint_lstate_t *ls = lineGetState(line, t);
-    assert(ls->role == kGnsApplicationLine && ls->association != NULL);
+    assert(ls->role == kSessionApplication && ls->association != NULL);
     gns_association_t     *a       = ls->association;
     gns_endpoint_tstate_t *ts      = tunnelGetState(t);
     gns_session_t         *session = endpointTake(t, line);
@@ -509,15 +469,15 @@ static void endpointApplicationFinish(tunnel_t *t, line_t *line)
 static void endpointCarrierFinish(tunnel_t *t, line_t *line)
 {
     gns_endpoint_lstate_t *ls = lineGetState(line, t);
-    assert(ls->role == kGnsCarrierLine && ls->association != NULL);
+    assert(ls->role == kSessionCarrier && ls->association != NULL);
     gns_association_t *a       = ls->association;
     gns_session_t     *session = a->session;
     if (! gnsSessionIsAlive(session))
         return;
-    const gns_endpoint_tstate_t *ts = tunnelGetState(t);
+    const gns_endpoint_tstate_t *ts          = tunnelGetState(t);
     line_t                      *application = a->application;
     if (endpointAdmissionOpen(ts, a->wid) && application && tunnelDispatchAdmitCallback(application, t) &&
-        ! tunnelStreamReaderGone(t, application, ! a->output.client))
+        ! tunnelStreamReaderGone(t, application, a->output.upstream == kSessionApplication))
     {
         gnsSessionCarrierFinish(session);
         if (gnsSessionHasUndeliveredStream(session))
@@ -578,7 +538,7 @@ static void endpointOnDestroy(tunnel_t *t, const ww_lifecycle_context_t *context
     {
         if (UNLIKELY(ts->workers[wid].associations != NULL))
         {
-            LOGF("Gns%s: session roots remain at destruction", ts->role == kGnsClientEndpoint ? "Client" : "Server");
+            LOGF("%s: session roots remain at destruction", tunnelGetNode(t)->type);
             abortProgramNow(1);
         }
     }
@@ -587,24 +547,25 @@ static void endpointOnDestroy(tunnel_t *t, const ww_lifecycle_context_t *context
     tunnelDestroy(t);
 }
 
-tunnel_t *gnsEndpointCreate(node_t *node, gns_endpoint_role_t role)
+tunnel_t *gnsEndpointCreate(node_t *node, session_side_t upstream, TunnelFlowRoutineInit init,
+                            gns_create_application_fn create_application)
 {
+    assert(init && (upstream == kSessionApplication) == (create_application != NULL));
     tunnel_t *t = tunnelCreate(node, sizeof(gns_endpoint_tstate_t), sizeof(gns_endpoint_lstate_t));
     if (! t)
     {
         return NULL;
     }
-    gns_endpoint_tstate_t *ts        = tunnelGetState(t);
-    const bool             client    = role == kGnsClientEndpoint;
-    const char            *node_type = client ? "GnsClient" : "GnsServer";
-    ts->role                         = role;
-    if (! gnsSettingsParse(&ts->settings, node->node_settings_json, node_type))
+    gns_endpoint_tstate_t *ts = tunnelGetState(t);
+    ts->upstream              = upstream;
+    ts->create_application    = create_application;
+    if (! gnsSettingsParse(&ts->settings, node->node_settings_json, node->type))
     {
         tunnelDestroy(t);
         return NULL;
     }
     /* The library and the table behind its accept callback are shared by every GNS node of the process. */
-    if (! gnsRuntimeAcquire(node_type))
+    if (! gnsRuntimeAcquire(node->type))
     {
         tunnelDestroy(t);
         return NULL;
@@ -612,19 +573,19 @@ tunnel_t *gnsEndpointCreate(node_t *node, gns_endpoint_role_t role)
     quiescenceGateInit(&ts->port_admission);
     if (UNLIKELY(! quiescenceGateOpen(&ts->port_admission)))
     {
-        LOGF("%s: could not open a new port admission gate", node_type);
+        LOGF("%s: could not open a new port admission gate", node->type);
         abortProgramNow(1);
     }
     ts->workers_count = getWorkersCount();
     ts->workers       = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
 
     sessionBindFlow(t,
-                    client,
+                    ts->upstream,
                     endpointApplicationPayload,
                     endpointApplicationFinish,
                     endpointCarrierPayload,
                     endpointCarrierFinish);
-    t->fnInitU                    = client ? endpointClientInit : endpointServerInit;
+    t->fnInitU                    = init;
     t->fnEstD                     = endpointDownstreamEst;
     t->onProtocolProgress         = endpointProgress;
     t->onLineCleanup              = endpointDetach;

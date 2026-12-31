@@ -1,4 +1,4 @@
-#include "EnetServer/structure.h"
+#include "EnetServer/interface.h"
 
 /* Called only after ENet admits the peer. Common code attaches and initializes the prepared line. */
 line_t *enetserverCreateApplication(tunnel_t *t, line_t *carrier)

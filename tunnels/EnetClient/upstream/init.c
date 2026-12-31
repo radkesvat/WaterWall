@@ -3,7 +3,7 @@
 
 void enetclientTunnelUpstreamInit(tunnel_t *t, line_t *application)
 {
-    if (! enetEndpointPrepareInit(t, application))
+    if (! enetEndpointPrepareInit(t, application, kAddressContextTransportTcp))
     {
         tunnelCloseFrom(t, application);
         return;

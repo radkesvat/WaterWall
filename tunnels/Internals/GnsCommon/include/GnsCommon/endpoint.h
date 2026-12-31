@@ -1,6 +1,6 @@
 #pragma once
 
-#include "wwapi.h"
+#include "../../../session_flow.h"
 
 /*
  * Tunnel half of the GNS nodes, shared by GnsClient and GnsServer.
@@ -13,10 +13,18 @@
  * next node when GNS admits the native connection. Each attached slot holds one reference to the session.
  */
 
-typedef enum gns_endpoint_role_e
-{
-    kGnsClientEndpoint,
-    kGnsServerEndpoint,
-} gns_endpoint_role_t;
+/* Server only. Prepare the service after admission without calling out.
+ * The endpoint attaches it and samples carrier pressure before sending Init. */
+typedef line_t *(*gns_create_application_fn)(tunnel_t *t, line_t *carrier);
 
-tunnel_t *gnsEndpointCreate(node_t *node, gns_endpoint_role_t role);
+tunnel_t *gnsEndpointCreate(node_t *node, session_side_t upstream, TunnelFlowRoutineInit init,
+                            gns_create_application_fn create_application);
+
+/* Check worker admission and select the borrowed line's transport before creating a companion. */
+bool gnsEndpointPrepareInit(tunnel_t *t, line_t *line, uint8_t transport);
+void gnsEndpointCopyCompanionContext(line_t *companion, const line_t *original, uint8_t protocol);
+
+/* On refusal the caller closes its slots. Success publishes the association and
+ * starts the handshake (deferred on the client). Touch neither line after success. */
+bool gnsEndpointStartClient(tunnel_t *t, line_t *application, line_t *carrier);
+bool gnsEndpointStartServer(tunnel_t *t, line_t *carrier);

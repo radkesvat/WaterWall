@@ -35,7 +35,7 @@ static bool     next_finished;
 
 static bool fixtureIsClient(est_fixture_t *f)
 {
-    return ((quic_tstate_t *) tunnelGetState(f->node))->client;
+    return tunnelGetNode(f->node)->layer_group_next_node == kNodeLayer4Datagram;
 }
 
 static line_t *applicationLine(est_fixture_t *f)
@@ -392,8 +392,7 @@ static void openForCallbacks(est_fixture_t *f);
 
 static void eagerInit(est_fixture_t *f, line_t *l)
 {
-    quic_tstate_t *state = tunnelGetState(f->node);
-    if (state->client)
+    if (fixtureIsClient(f))
     {
         tunnelNextUpstreamPayload(f->prev, f->line, estBytes(f->line, "A", 1));
     }
@@ -453,7 +452,7 @@ static void testInitAndSignals(void)
 
 static void checkSplitLineContextAtInit(est_fixture_t *f, line_t *l)
 {
-    const quic_tstate_t     *state    = tunnelGetState(f->node);
+    const bool               client   = fixtureIsClient(f);
     const address_context_t *original = lineGetDestinationAddressContext(f->line);
     const address_context_t *copied   = lineGetDestinationAddressContext(l);
     twfRequire(lineGetSourceAddressContext(l)->port == 12345 && copied->port == 443 &&
@@ -462,15 +461,14 @@ static void checkSplitLineContextAtInit(est_fixture_t *f, line_t *l)
                "split QUIC line lost endpoint identity or aliased owned domain memory");
     twfRequire(addresscontextDestinationIsPinned(original) && addresscontextIsResolverDns(original),
                "QUIC handoff cleared the borrowed line's resolver metadata");
-    twfRequire(addresscontextDestinationIsPinned(copied) == ! state->client &&
-                   addresscontextIsResolverDns(copied) == ! state->client,
+    twfRequire(addresscontextDestinationIsPinned(copied) == ! client && addresscontextIsResolverDns(copied) == ! client,
                "QUIC handed the wrong resolver metadata to the companion Init");
     const address_context_t *source = lineGetSourceAddressContext(l);
-    twfRequire(copied->proto_udp == state->client && copied->proto_tcp == ! state->client &&
-                   source->proto_udp == state->client && source->proto_tcp == ! state->client,
+    twfRequire(copied->proto_udp == client && copied->proto_tcp == ! client && source->proto_udp == client &&
+                   source->proto_tcp == ! client,
                "split QUIC line copied the wrong transport protocol");
 #if QUIC_TEST_HAS_UDP_CONNECTOR
-    if (state->client)
+    if (client)
         twfCheckConfiguredUdpPeer(l, 12346);
 #endif
 }

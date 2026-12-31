@@ -9,12 +9,6 @@ enum
     kQuicPumpWork = 256
 };
 
-typedef enum quic_side
-{
-    kQuicApplication,
-    kQuicCarrier
-} quic_side_t;
-
 /* Registry membership, each occupied slot and the entered driver protect the
  * context independently. Detaching either side cancels pressure release. */
 struct quic_context

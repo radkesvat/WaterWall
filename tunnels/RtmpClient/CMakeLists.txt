@@ -3,11 +3,6 @@ add_library(RtmpClient STATIC
     instance/node.c
     common/settings.c
     upstream/init.c
-    upstream/payload.c
-    upstream/fin.c
-    downstream/est.c
-    downstream/payload.c
-    downstream/fin.c
 )
 target_include_directories(RtmpClient PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(RtmpClient PUBLIC ww PRIVATE RtmpTunnelCommon)

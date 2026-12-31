@@ -26,18 +26,20 @@ void quicReleaseApplicationPressure(quic_context_t *context)
     assert(context->attached && context->application_line != NULL && context->carrier_line != NULL);
     const quic_tstate_t *state = tunnelGetState(context->tunnel);
     if (atomicLoadRelaxed(&state->stopping) || state->workers[context->wid].quiescing ||
-        ! tunnelCanSend(context->tunnel, context->application_line, ! state->client) ||
-        ! tunnelCanSend(context->tunnel, context->carrier_line, state->client) || needsApplicationPressure(context))
+        ! tunnelCanSend(context->tunnel, context->application_line, state->upstream == kSessionApplication) ||
+        ! tunnelCanSend(context->tunnel, context->carrier_line, state->upstream == kSessionCarrier) ||
+        needsApplicationPressure(context))
         return;
     context->pressure = false;
     if (! quicCarrierPaused(context))
-        tunnelReleaseInput(context->tunnel, context->application_line, state->client);
+        tunnelReleaseInput(context->tunnel, context->application_line, state->upstream == kSessionCarrier);
 }
 
 void quicResumeApplication(quic_context_t *context)
 {
-    const quic_tstate_t *state   = tunnelGetState(context->tunnel);
-    context->release_pressure    = tunnelRequestTurn(context->tunnel, context->application_line, state->client, false);
+    const quic_tstate_t *state = tunnelGetState(context->tunnel);
+    context->release_pressure =
+        tunnelRequestTurn(context->tunnel, context->application_line, state->upstream == kSessionCarrier, false);
 }
 
 void quicUpdateApplicationPressure(quic_context_t *context)
@@ -47,7 +49,7 @@ void quicUpdateApplicationPressure(quic_context_t *context)
         return;
     tunnel_t            *t     = context->tunnel;
     const quic_tstate_t *state = tunnelGetState(t);
-    const bool           up    = state->client;
+    const bool           up    = state->upstream == kSessionCarrier;
     if (needsApplicationPressure(context))
     {
         context->release_pressure = false;
@@ -72,7 +74,7 @@ static bool waitReader(quic_context_t *context, bool plaintext)
     tunnel_t            *t     = context->tunnel;
     line_t              *app   = context->application_line;
     const quic_tstate_t *state = tunnelGetState(t);
-    const bool           up    = ! state->client;
+    const bool           up    = state->upstream == kSessionApplication;
     bool                 armed;
     if (plaintext && tunnelConsumerPaused(t, app, up))
         armed = tunnelNotifyPressure(t, app, up, false);
@@ -99,22 +101,23 @@ static bool quicDeliverEvent(quic_context_t *context, ww_quic_event_t event)
     if (event.type == WW_QUIC_EVENT_READY)
     {
         ww_quic_engine_consume(context->engine, &event);
-        if (! state->client)
+        if (state->upstream == kSessionApplication)
             quicPromoteService(context);
         if (state->verbose)
         {
             LOGD("%s: authenticated QUIC connection and application stream ready",
-                 state->client ? "QuicClient" : "QuicServer");
+                 tunnelGetNode(context->tunnel)->type);
         }
         return true;
     }
-    const bool wire = event.type == WW_QUIC_EVENT_DATAGRAM;
-    line_t    *line = wire ? context->carrier_line : context->application_line;
-    if (wire)
+    const session_side_t destination = event.type == WW_QUIC_EVENT_DATAGRAM ? kSessionCarrier : kSessionApplication;
+    const bool           upstream    = destination == state->upstream;
+    line_t              *line = destination == kSessionCarrier ? context->carrier_line : context->application_line;
+    if (destination == kSessionCarrier)
     {
-        if (tunnelDeliveryPending(line, state->client))
+        if (tunnelDeliveryPending(line, upstream))
         {
-            if (! tunnelNotifyDelivery(t, line, state->client, false))
+            if (! tunnelNotifyDelivery(t, line, upstream, false))
                 quicRetire(context, true);
             return false;
         }
@@ -123,7 +126,7 @@ static bool quicDeliverEvent(quic_context_t *context, ww_quic_event_t event)
     {
         // After reader departure preserve earlier WW writes and consume
         // obsolete input in order. Local Finish owns detachment.
-        const bool gone = line && tunnelStreamReaderGone(t, line, ! state->client);
+        const bool gone = line && tunnelStreamReaderGone(t, line, upstream);
         if (line && ! gone && waitReader(context, event.type == WW_QUIC_EVENT_PLAINTEXT))
             return false;
         if (event.type == WW_QUIC_EVENT_PEER_FIN)
@@ -141,10 +144,7 @@ static bool quicDeliverEvent(quic_context_t *context, ww_quic_event_t event)
     }
     sbuf_t *buffer = takePayload(context, event);
     if (buffer)
-    {
-        const bool upstream = wire ? state->client : ! state->client;
         sessionSendPayload(t, line, upstream, buffer);
-    }
     return true;
 }
 
@@ -319,8 +319,9 @@ static bool quicAdvanceClose(quic_context_t *context)
         // write. Keep driving the carrier. A queued local Finish owns
         // detachment on a sealed edge and keeps its original timestamp.
         const quic_tstate_t *state = tunnelGetState(context->tunnel);
-        if (tunnelReceiverPayloadPending(context->tunnel, context->application_line, state->client) ||
-            tunnelStreamReaderGone(context->tunnel, context->application_line, ! state->client))
+        if (tunnelReceiverPayloadPending(
+                context->tunnel, context->application_line, state->upstream == kSessionCarrier) ||
+            tunnelStreamReaderGone(context->tunnel, context->application_line, state->upstream == kSessionApplication))
             return false;
         quicPeerFinish(context);
         if (! context->attached)
@@ -352,7 +353,7 @@ static void drainReceived(quic_context_t *context)
     const quic_tstate_t *state       = tunnelGetState(t);
     line_t              *carrier     = context->carrier_line;
     line_t              *application = context->application_line;
-    const bool           upstream    = ! state->client;
+    const bool           upstream    = state->upstream == kSessionApplication;
     if (tunnelStreamReaderGone(t, application, upstream))
     {
         quicRetire(context, false);

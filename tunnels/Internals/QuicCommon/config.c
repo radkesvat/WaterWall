@@ -158,14 +158,15 @@ bool quicReadCommonSettings(const node_t *node, quic_node_settings_t *settings)
     return true;
 }
 
-bool quicConfigureTunnel(tunnel_t *t, const quic_node_settings_t *settings)
+bool quicConfigureTunnel(tunnel_t *t, quic_node_settings_t *settings, session_side_t upstream)
 {
+    settings->engine.is_client           = upstream == kSessionCarrier;
     const ww_quic_settings_t *engine     = &settings->engine;
     char                      error[512] = {0};
     ww_quic_config_t         *config     = ww_quic_config_create(engine, error, sizeof(error));
     if (config == NULL)
     {
-        LOGF("JSON Error: %s: %s", engine->is_client ? "QuicClient" : "QuicServer", error);
+        LOGF("JSON Error: %s: %s", tunnelGetNode(t)->type, error);
         return false;
     }
     quic_tstate_t *state = tunnelGetState(t);
@@ -174,12 +175,12 @@ bool quicConfigureTunnel(tunnel_t *t, const quic_node_settings_t *settings)
                                             .max_bytes              = engine->max_buffered_bytes,
                                             .max_buffers            = engine->max_buffered_buffers,
                                             .close_drain_timeout_ms = engine->close_drain_timeout_ms,
-                                            .client                 = engine->is_client,
+                                            .upstream               = upstream,
                                             .verbose                = settings->verbose};
     atomic_init(&state->stopping, false);
 
     sessionBindFlow(
-        t, state->client, quicSubmitApplication, quicFinishApplication, quicSubmitCarrier, quicFinishCarrier);
+        t, state->upstream, quicSubmitApplication, quicFinishApplication, quicSubmitCarrier, quicFinishCarrier);
     t->fnInitU            = quicStartLine;
     t->fnEstD             = quicRelayEst;
     t->onProtocolProgress = quicProtocolProgress;

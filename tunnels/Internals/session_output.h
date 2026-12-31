@@ -5,6 +5,7 @@
 #include "net/tunnel_dispatch.h"
 #include "net/tunnel_flow_advanced.h"
 #include "net/tunnel_progress.h"
+#include "session_flow.h"
 #include "session_output_result.h"
 
 /* Staged datagrams and decoded records belong to the native session until
@@ -12,38 +13,19 @@
  * can serve several sessions and has only one slot for their notifications. */
 typedef struct session_output_s
 {
-    tunnel_wake_t    continuation;
-    tunnel_t        *owner;
-    line_t          *carrier; // Stable through native termination, even after the application detaches.
-    bool             client, shared_carrier;
-    bool             release_producer;
-    bool             waiting_wire, waiting_plain;
+    tunnel_wake_t  continuation;
+    tunnel_t      *owner;
+    line_t        *carrier; // Stable through native termination, even after the application detaches.
+    session_side_t upstream;
+    bool           shared_carrier;
+    bool           release_producer;
+    bool           waiting_wire, waiting_plain;
 } session_output_t;
 
 enum
 {
     kSessionOutputQuantum = 64
 };
-
-/* The client borrows the application line from prev, the server the carrier.
- * Bind Finish to the same side as Payload, including after the other side detaches. */
-static inline void sessionBindFlow(tunnel_t *t, bool client, TunnelFlowRoutinePayload application_payload,
-                                   TunnelFlowRoutineFinish application_finish, TunnelFlowRoutinePayload carrier_payload,
-                                   TunnelFlowRoutineFinish carrier_finish)
-{
-    t->fnPayloadU = client ? application_payload : carrier_payload;
-    t->fnFinishU  = client ? application_finish : carrier_finish;
-    t->fnPayloadD = client ? carrier_payload : application_payload;
-    t->fnFinishD  = client ? carrier_finish : application_finish;
-}
-
-static inline void sessionSendPayload(tunnel_t *t, line_t *line, bool upstream, sbuf_t *payload)
-{
-    if (upstream)
-        tunnelNextUpstreamPayload(t, line, payload);
-    else
-        tunnelPrevDownstreamPayload(t, line, payload);
-}
 
 /* Timers and force-queued port wakes enter through the carrier. Application
  * and service callbacks already run in their own frame. Standalone engines
@@ -81,13 +63,13 @@ static inline bool sessionCarrierPaused(session_output_t *output, line_t *carrie
         const bool armed = tunnelRequestTurn(owner, carrier, false, false);
         discard    armed;
     }
-    return sessionOutputLevel(owner, carrier, output->client);
+    return sessionOutputLevel(owner, carrier, output->upstream == kSessionCarrier);
 }
 
 static inline void sessionLinkCarrier(session_output_t *output, line_t *carrier, line_t *application)
 {
     if (sessionCarrierPaused(output, carrier))
-        tunnelHoldPressure(output->owner, application, output->client);
+        tunnelHoldPressure(output->owner, application, output->upstream == kSessionCarrier);
 }
 
 static inline void sessionCancelMember(tunnel_t *owner, line_t *line)
@@ -112,10 +94,10 @@ static inline void sessionOutputCancel(session_output_t *output, line_t *carrier
 
 /* No transport can take more writes. Remove the gate's parked input before
  * requesting close. The application still receives earlier replies. */
-static inline void sessionCloseDetachedApplication(tunnel_t *owner, line_t *application, bool client)
+static inline void sessionCloseDetachedApplication(tunnel_t *owner, line_t *application, bool carrier_upstream)
 {
     lineRef(application);
-    tunnelDiscardInput(owner, application, client);
+    tunnelDiscardInput(owner, application, carrier_upstream);
     if (lineCanStartWork(application, owner))
         tunnelCloseFrom(owner, application);
     lineUnref(application);
@@ -143,7 +125,7 @@ static inline void sessionUpdateProducer(session_output_t *output, line_t *carri
                                          bool local_hold)
 {
     tunnel_t  *owner = output->owner;
-    const bool up    = output->client;
+    const bool up    = output->upstream == kSessionCarrier;
     if (! application || ! carrier || ! lineCanStartWork(application, owner))
         return;
     output->release_producer = false;
@@ -171,20 +153,22 @@ static inline void sessionUpdateProducer(session_output_t *output, line_t *carri
 
 static inline bool sessionRecheckProducer(session_output_t *output, line_t *line, line_t *carrier, line_t *application)
 {
+    const bool up = output->upstream == kSessionCarrier;
     if (! output->release_producer ||
-        ! tunnelNotified(output->owner, line, output->client, kNotifyTurn | kNotifyDelivery | kNotifyIdle) ||
-        ! sessionDeliverySettled(output->owner, application, carrier, output->client))
+        ! tunnelNotified(output->owner, line, up, kNotifyTurn | kNotifyDelivery | kNotifyIdle) ||
+        ! sessionDeliverySettled(output->owner, application, carrier, up))
         return false;
     output->release_producer = false;
-    return tunnelCanSend(output->owner, carrier, output->client) &&
-           tunnelCanSend(output->owner, application, ! output->client) && ! sessionCarrierPaused(output, carrier);
+    return tunnelCanSend(output->owner, carrier, up) &&
+           tunnelCanSend(output->owner, application, output->upstream == kSessionApplication) &&
+           ! sessionCarrierPaused(output, carrier);
 }
 
 static inline void sessionPairProgress(session_output_t *output, line_t *line, line_t *carrier, line_t *application,
                                        bool send_hold)
 {
     tunnel_t      *owner = output->owner;
-    const bool     up    = output->client;
+    const bool     up    = output->upstream == kSessionCarrier;
     const unsigned flags = kNotifyPressure | (output->shared_carrier ? kNotifyTurn : 0);
     if (line == carrier && tunnelNotified(owner, line, up, flags))
         sessionUpdateProducer(output, carrier, application, send_hold);
@@ -201,7 +185,7 @@ static inline session_output_result_t sessionReaderOutputCheck(session_output_t 
 {
     tunnel_t  *owner = output->owner;
     line_t    *line  = wire ? output->carrier : application;
-    const bool up    = wire == output->client;
+    const bool up    = output->upstream == (wire ? kSessionCarrier : kSessionApplication);
     if (! line || ! lineCanStartWork(line, owner))
         return kSessionOutputWait;
     if (! wire && tunnelStreamReaderGone(owner, line, up))
@@ -253,9 +237,9 @@ static inline bool sessionReaderOutputReady(session_output_t *output, line_t *ap
     line_t   *carrier = output->carrier;
     if (output->waiting_wire)
     {
-        if (tunnelDeliveryPending(carrier, output->client))
+        if (tunnelDeliveryPending(carrier, output->upstream == kSessionCarrier))
         {
-            const bool armed = tunnelNotifyDelivery(owner, carrier, output->client, false);
+            const bool armed = tunnelNotifyDelivery(owner, carrier, output->upstream == kSessionCarrier, false);
             discard    armed;
         }
         else
@@ -264,7 +248,7 @@ static inline bool sessionReaderOutputReady(session_output_t *output, line_t *ap
             ready                = true;
         }
     }
-    const bool     up    = ! output->client;
+    const bool     up    = output->upstream == kSessionApplication;
     const unsigned flags = kNotifyPressure | kNotifyDelivery | kNotifyReaderGone;
     if (! output->waiting_plain || ! application || ! tunnelNotified(owner, application, up, flags))
         return ready;
@@ -278,7 +262,7 @@ static inline bool sessionReaderOutputReady(session_output_t *output, line_t *ap
 static inline bool sessionAwaitReceive(session_output_t *output, line_t *carrier, line_t *application)
 {
     tunnel_t *owner = output->owner;
-    bool      up    = ! output->client;
+    bool      up    = output->upstream == kSessionApplication;
     if (tunnelConsumerPaused(owner, application, up))
         return tunnelNotifyPressure(owner, application, up, false);
     if (tunnelDeliveryPending(application, up))
@@ -291,8 +275,8 @@ static inline bool sessionBeginReceive(session_output_t *output, line_t *carrier
     tunnel_t *owner = output->owner;
     sessionOutputCancel(output, carrier, application);
     tunnelDeferFinish(owner, carrier);
-    tunnelDiscardInput(owner, application, output->client);
-    tunnelHoldInput(owner, application, output->client);
-    return tunnelNotifyReaderGone(owner, application, ! output->client, false) &&
+    tunnelDiscardInput(owner, application, output->upstream == kSessionCarrier);
+    tunnelHoldInput(owner, application, output->upstream == kSessionCarrier);
+    return tunnelNotifyReaderGone(owner, application, output->upstream == kSessionApplication, false) &&
            sessionAwaitReceive(output, carrier, application);
 }

@@ -63,7 +63,7 @@ enet_session_t *enetSessionCreate(const enet_session_config_t *config, const ene
                                   void *user);
 void            enetSessionRetain(enet_session_t *session);
 void            enetSessionRelease(enet_session_t *session);
-/* Start protocol output after the neighbouring Init has safely returned. */
+/* Start after publication. The client's carrier Init may still be queued ahead of the first datagrams. */
 void enetSessionStart(enet_session_t *session);
 /* Continue a staged batch after a deferred or blocked output. */
 void enetSessionContinue(void *session);

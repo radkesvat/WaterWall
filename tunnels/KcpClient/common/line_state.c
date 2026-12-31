@@ -183,7 +183,7 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     uint8_t       client_nonce[kKcpNonceSize];
     const uint8_t server_nonce[kKcpNonceSize] = {0};
     kcpNonceGenerate(client_nonce);
-    session->output = (session_output_t) {.owner = t, .carrier = transport, .client = true};
+    session->output = (session_output_t) {.owner = t, .carrier = transport, .upstream = kSessionCarrier};
     session->engine = kcpSessionCreate(&config, &callbacks, session, true, client_nonce, server_nonce, NULL);
     if (session->engine == NULL)
     {

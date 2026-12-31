@@ -1,4 +1,5 @@
-#include "RtmpServer/structure.h"
+#include "RtmpServer/interface.h"
+#include "rtmp_tunnel.h"
 
 tunnel_t *rtmpserverTunnelCreate(node_t *node)
 {
@@ -7,17 +8,5 @@ tunnel_t *rtmpserverTunnelCreate(node_t *node)
     {
         return NULL;
     }
-    tunnel_t *t = rtmpTunnelCreate(node, &settings, kRtmpServerRole);
-    if (t == NULL)
-    {
-        return NULL;
-    }
-
-    t->fnInitU    = rtmpserverTunnelUpstreamInit;
-    t->fnPayloadU = rtmpserverTunnelUpstreamPayload;
-    t->fnFinishU  = rtmpserverTunnelUpstreamFinish;
-    t->fnEstD     = rtmpserverTunnelDownstreamEst;
-    t->fnPayloadD = rtmpserverTunnelDownstreamPayload;
-    t->fnFinishD  = rtmpserverTunnelDownstreamFinish;
-    return t;
+    return rtmpTunnelCreate(node, &settings, kSessionApplication, rtmpserverTunnelUpstreamInit);
 }

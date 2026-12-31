@@ -1,6 +1,6 @@
 #pragma once
 
-#include "wwapi.h"
+#include "../../../session_flow.h"
 
 /*
  * Tunnel half of the ENet nodes, shared by EnetClient and EnetServer.
@@ -13,27 +13,18 @@
  * next node when ENet admits the native connection. Each attached slot holds one reference to the session.
  */
 
-typedef enum enet_endpoint_role_e
-{
-    kEnetClientEndpoint,
-    kEnetServerEndpoint,
-} enet_endpoint_role_t;
-
 /* Only the server creates a service. Prepare its context without calling out.
  * The endpoint publishes the association before submitting Init. */
 typedef line_t *(*enet_create_application_fn)(tunnel_t *t, line_t *carrier);
 
-tunnel_t *enetEndpointCreate(node_t *node, enet_endpoint_role_t role, TunnelFlowRoutineInit init,
+tunnel_t *enetEndpointCreate(node_t *node, session_side_t upstream, TunnelFlowRoutineInit init,
                              enet_create_application_fn create_application);
 
-/* Checks the borrowed line offer and admission on its worker. Call at the start of the node's Init,
- * before creating or attaching lines. Neither this nor a failed attachment makes outward callbacks. */
-bool enetEndpointPrepareInit(tunnel_t *t, line_t *line);
-/* After PrepareInit succeeds, attach the prepared client carrier, publish both lines, send its Init and start
- * the session if still alive. False leaves the carrier owned by the caller for cleanup; true transfers it to
- * the association through queued Init or its cancellation. Touch neither line after success. */
+/* Check worker admission and select the borrowed line's transport before creating a companion. */
+bool enetEndpointPrepareInit(tunnel_t *t, line_t *line, uint8_t transport);
+
+/* On refusal the caller closes its slots, including the client's empty carrier.
+ * Success publishes the association before starting ENet. The client submits
+ * carrier Init before its first datagrams. Touch neither line after success. */
 bool enetEndpointStartClient(tunnel_t *t, line_t *application, line_t *carrier);
-/* After PrepareInit succeeds, associate the server's borrowed carrier with its new session. Success
- * makes no outward callbacks: finish preparing its context, then call StartServer and touch no state afterwards. */
-bool enetEndpointAttachServer(tunnel_t *t, line_t *carrier);
-void enetEndpointStartServer(tunnel_t *t, line_t *carrier);
+bool enetEndpointStartServer(tunnel_t *t, line_t *carrier);

@@ -38,7 +38,7 @@ bool quicFeedCarrierDatagram(quic_context_t *context)
 static unsigned quicPendingMarker(const quic_context_t *context, const ww_quic_storage_t *storage)
 {
     const quic_tstate_t *state = tunnelGetState(context->tunnel);
-    return state->client && storage->send_bytes == 0 && ! ww_quic_engine_ready(context->engine);
+    return state->upstream == kSessionCarrier && storage->send_bytes == 0 && ! ww_quic_engine_ready(context->engine);
 }
 
 static bool quicAdmitApplication(quic_context_t *context, sbuf_t *buffer)
@@ -86,11 +86,11 @@ static bool quicTryCompactCarrier(quic_context_t *context, sbuf_t *buffer)
     return true;
 }
 
-static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, quic_side_t side)
+static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, session_side_t side)
 {
     quic_context_t *context = quicGetContext(t, l);
     assert(context != NULL);
-    const bool application = side == kQuicApplication;
+    const bool     application = side == kSessionApplication;
     quic_tstate_t *state       = tunnelGetState(t);
     if (! context->attached || state->workers[context->wid].quiescing ||
         l != (application ? context->application_line : context->carrier_line))
@@ -144,12 +144,12 @@ static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, quic_side_t side)
 
 input_result_t quicSubmitApplication(tunnel_t *t, line_t *l, input_t *input)
 {
-    quicSubmit(t, l, inputTake(input), kQuicApplication);
+    quicSubmit(t, l, inputTake(input), kSessionApplication);
     return kInputReady;
 }
 
 input_result_t quicSubmitCarrier(tunnel_t *t, line_t *l, input_t *input)
 {
-    quicSubmit(t, l, inputTake(input), kQuicCarrier);
+    quicSubmit(t, l, inputTake(input), kSessionCarrier);
     return kInputReady;
 }

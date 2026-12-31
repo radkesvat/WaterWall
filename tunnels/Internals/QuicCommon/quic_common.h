@@ -1,7 +1,7 @@
 #pragma once
 
+#include "../session_flow.h"
 #include "quic_engine.h"
-#include "wwapi.h"
 
 typedef struct quic_context quic_context_t;
 
@@ -19,7 +19,7 @@ typedef struct quic_tstate
     uint32_t          max_bytes;
     uint32_t          max_buffers;
     uint32_t          close_drain_timeout_ms;
-    bool              client;
+    session_side_t    upstream;
     bool              verbose;
     atomic_bool       stopping;
 } quic_tstate_t;
@@ -38,7 +38,7 @@ typedef struct quic_node_settings
 bool quicReadCommonSettings(const node_t *node, quic_node_settings_t *settings);
 bool quicReadString(const cJSON *json, const char *name, const char **value, bool required);
 bool quicReadBoolean(const cJSON *json, const char *name, bool *value);
-bool quicConfigureTunnel(tunnel_t *t, const quic_node_settings_t *settings);
+bool quicConfigureTunnel(tunnel_t *t, quic_node_settings_t *settings, session_side_t upstream);
 
 void quicCloseAdmission(tunnel_t *t);
 void quicQuiesceWorker(tunnel_t *t, wid_t wid);

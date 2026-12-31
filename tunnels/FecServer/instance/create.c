@@ -3,5 +3,5 @@
 
 tunnel_t *fecserverTunnelCreate(node_t *node)
 {
-    return fecTunnelCreate(node, kFecServer);
+    return fecTunnelCreate(node, kSessionApplication);
 }

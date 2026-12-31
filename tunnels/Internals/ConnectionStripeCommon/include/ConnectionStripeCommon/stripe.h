@@ -1,6 +1,6 @@
 #pragma once
 
-#include "wwapi.h"
+#include "../../../session_flow.h"
 
 /* Wire integers are big endian; never serialize a native C structure.
  * Header: type(1), reserved zero(3), body length(4), byte offset(8), aux(8).
@@ -38,44 +38,9 @@ static inline bool connectionstripeRecordGapFits(uint64_t first_index, uint64_t 
     return records <= kStripeFrameWindow && bytes >= records && bytes <= records * kStripeMaxFrame;
 }
 
-typedef enum stripe_endpoint_role_e
-{
-    kStripeClientEndpoint,
-    kStripeServerEndpoint,
-} stripe_endpoint_role_t;
+/* Prepare one fresh member on the source worker without dispatching Init.
+ * The client creates each transport from its application. The server creates
+ * the service from lane zero after the group is complete. */
+typedef line_t *(*stripe_create_owned_fn)(tunnel_t *t, line_t *source);
 
-typedef enum stripe_line_role_e
-{
-    kStripeApplicationLine,
-    kStripeTransportLine,
-} stripe_line_role_t;
-
-/* Immutable node-owned output mapping, borrowed for the tunnel's lifetime.
- * Every callback is required and uses the normal tunnel dispatch helpers.
- * Payload transfers its buffer on every return and reports local admission. Common code initiates managed
- * close from this node's own slot. Init starts an owned companion. Est notifies
- * the borrowed application (client) or incoming transport (server). */
-typedef bool (*StripeSubmitFn)(tunnel_t *self, line_t *line, sbuf_t *payload);
-
-typedef struct stripe_output_s
-{
-    stripe_line_role_t      owned_line_role;
-    TunnelFlowRoutineInit   init_owned;
-    TunnelFlowRoutineEst    est_borrowed;
-    StripeSubmitFn          transport_payload;
-    StripeSubmitFn          application_payload;
-} stripe_output_t;
-
-/* Creates the shared state and lifecycle hooks; the node registers its flow
- * callbacks. The server node wraps the result in PipeTunnel after registration. */
-tunnel_t *connectionstripeCreate(node_t *node, stripe_endpoint_role_t role, const stripe_output_t *output);
-
-/* Node callbacks identify the exact application/transport role. These methods
- * own admission, pressure composition, protocol progress and reentrant cleanup. */
-void connectionstripeClientInit(tunnel_t *t, line_t *application);
-void connectionstripeServerInit(tunnel_t *t, line_t *transport);
-void connectionstripeApplicationPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
-void connectionstripeTransportPayload(tunnel_t *t, line_t *line, input_t *input);
-void connectionstripeApplicationFinish(tunnel_t *t, line_t *line);
-void connectionstripeTransportFinish(tunnel_t *t, line_t *line);
-void connectionstripeClientTransportEstablished(tunnel_t *t, line_t *line);
+tunnel_t *connectionstripeCreate(node_t *node, session_side_t upstream, stripe_create_owned_fn create_owned);

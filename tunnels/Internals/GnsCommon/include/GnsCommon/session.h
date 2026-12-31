@@ -66,7 +66,7 @@ gns_session_t *gnsSessionCreate(const gns_session_config_t *config, const gns_se
                                 void *user);
 void           gnsSessionRetain(gns_session_t *session);
 void           gnsSessionRelease(gns_session_t *session);
-/* Start after the neighbouring Init has safely returned. Nothing is emitted before it. */
+/* Start the client on a writable carrier after Init. The server starts on its borrowed carrier before service Init. */
 void gnsSessionStart(gns_session_t *session);
 /* Continue a staged batch after a deferred or blocked output. */
 void gnsSessionContinue(void *session);

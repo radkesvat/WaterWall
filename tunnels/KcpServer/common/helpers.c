@@ -174,7 +174,7 @@ void kcpserverPromoteSession(kcpserver_carrier_t *carrier)
         .destroy_user = sessionDestroyed,
     };
     session->output = (session_output_t) {
-        .owner = carrier->tunnel, .carrier = carrier->line, .client = false, .shared_carrier = true};
+        .owner = carrier->tunnel, .carrier = carrier->line, .upstream = kSessionApplication, .shared_carrier = true};
     session->engine = kcpSessionCreate(
         &config, &callbacks, session, false, carrier->client_nonce, carrier->server_nonce, &carrier->pending_settings);
     if (session->engine == NULL)

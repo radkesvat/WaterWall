@@ -7,8 +7,8 @@
 
 typedef struct rtmp_tstate_s
 {
-    rtmp_settings_t      settings;
-    rtmp_role_t          role;
+    rtmp_settings_t settings;
+    session_side_t  upstream;
 } rtmp_tstate_t;
 
 typedef enum rtmp_deadline_e
@@ -25,9 +25,9 @@ enum
 
 typedef struct rtmp_handoff_s
 {
-    tunnel_t *owner;
-    line_t   *line;
-    bool      wire;
+    tunnel_t      *owner;
+    line_t        *line;
+    session_side_t destination;
 } rtmp_handoff_t;
 
 typedef struct rtmp_lstate_s
@@ -53,20 +53,20 @@ typedef struct rtmp_lstate_s
     bool rx_high_water_reached : 1;
 } rtmp_lstate_t;
 
-static bool rtmpAppUpstream(const rtmp_lstate_t *ls)
+static bool rtmpWireUpstream(const rtmp_lstate_t *ls)
 {
     const rtmp_tstate_t *ts = tunnelGetState(ls->tunnel);
-    return ts->role == kRtmpClientRole;
+    return ts->upstream == kSessionCarrier;
 }
 
 static bool rtmpHasTxTail(const rtmp_lstate_t *ls)
 {
-    return rtmpSessionHasWireData(ls->session) || tunnelInputHasItem(ls->tunnel, ls->line, rtmpAppUpstream(ls));
+    return rtmpSessionHasWireData(ls->session) || tunnelInputHasItem(ls->tunnel, ls->line, rtmpWireUpstream(ls));
 }
 
 static size_t rtmpPendingRx(const rtmp_lstate_t *ls)
 {
-    return rtmpSessionDecodedBytes(ls->session) + tunnelInputBytes(ls->tunnel, ls->line, ! rtmpAppUpstream(ls));
+    return rtmpSessionDecodedBytes(ls->session) + tunnelInputBytes(ls->tunnel, ls->line, ! rtmpWireUpstream(ls));
 }
 
 /* The session borrows a bounded prefix only for a synchronous codec call.
@@ -74,7 +74,7 @@ static size_t rtmpPendingRx(const rtmp_lstate_t *ls)
 static bool rtmpReadCarrier(rtmp_lstate_t *ls, bool final, bool *progress)
 {
     *progress     = false;
-    const bool up = ! rtmpAppUpstream(ls);
+    const bool up = ! rtmpWireUpstream(ls);
     if (rtmpSessionPeerClosed(ls->session) || ! tunnelInputHasItem(ls->tunnel, ls->line, up))
         return ! final || rtmpSessionReceive(ls->session, NULL, 0, true);
 
@@ -93,7 +93,7 @@ static bool rtmpStep(rtmp_lstate_t *ls, uint32_t elapsed_ms, bool *progress)
     if (! rtmpReadCarrier(ls, false, progress))
         return false;
     const size_t block = rtmpSessionWritableBlock(ls->session);
-    const bool   up    = rtmpAppUpstream(ls);
+    const bool   up    = rtmpWireUpstream(ls);
     if (! block || ! tunnelInputHasItem(ls->tunnel, ls->line, up))
         return true;
 
@@ -140,8 +140,7 @@ static void rtmpFail(tunnel_t *t, line_t *line, const char *reason)
  * Application EOF alone can still need negotiation and send credit. */
 static bool rtmpStopDeadlineIfCarrierGone(rtmp_lstate_t *ls)
 {
-    const rtmp_tstate_t *ts = tunnelGetState(ls->tunnel);
-    if (! tunnelStreamReaderGone(ls->tunnel, ls->line, ts->role == kRtmpClientRole))
+    if (! tunnelStreamReaderGone(ls->tunnel, ls->line, rtmpWireUpstream(ls)))
         return false;
     rtmpCancelDeadline(ls);
     return true;
@@ -188,7 +187,8 @@ static bool rtmpUpdateSendDeadline(rtmp_lstate_t *ls, const rtmp_tstate_t *ts, b
     {
         // Bytes already parked at this input belong to the same stalled
         // send queue. A new refill starts with fresh credit.
-        if (! rtmpHasTxTail(ls) && ! tunnelReceiverPayloadPending(ls->tunnel, ls->line, ts->role == kRtmpClientRole))
+        if (! rtmpHasTxTail(ls) &&
+            ! tunnelReceiverPayloadPending(ls->tunnel, ls->line, ts->upstream == kSessionCarrier))
         {
             rtmpCancelDeadline(ls);
             return true;
@@ -219,13 +219,12 @@ static bool rtmpPumpPending(const rtmp_lstate_t *ls)
 
 static bool rtmpWirePending(const rtmp_lstate_t *ls)
 {
-    const rtmp_tstate_t *ts = tunnelGetState(ls->tunnel);
-    return tunnelNotifyPending(ls->tunnel, ls->line, ts->role == kRtmpClientRole, kNotifyGateOpen);
+    return tunnelNotifyPending(ls->tunnel, ls->line, rtmpWireUpstream(ls), kNotifyGateOpen);
 }
 
-static void rtmpPublishAppPressure(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstate_t *ts)
+static void rtmpPublishAppPressure(tunnel_t *t, line_t *l, rtmp_lstate_t *ls)
 {
-    const bool upstream = ts->role == kRtmpClientRole;
+    const bool upstream = rtmpWireUpstream(ls);
     const bool tail     = rtmpHasTxTail(ls);
     const bool paused   = tunnelConsumerPaused(t, l, upstream);
     // A held DATA tail needs its own wake. ACKs must remain writable
@@ -250,13 +249,13 @@ static void rtmpPublishAppPressure(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, co
     }
 }
 
-static void rtmpPublishCarrierPressure(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstate_t *ts)
+static void rtmpPublishCarrierPressure(tunnel_t *t, line_t *l, rtmp_lstate_t *ls)
 {
     const size_t pending = rtmpPendingRx(ls);
     ls->rx_high_water_reached =
         ls->rx_high_water_reached ? pending > RTMP_SESSION_LOW_WATER : pending >= RTMP_SESSION_HIGH_WATER;
 
-    const bool upstream = ts->role == kRtmpServerRole;
+    const bool upstream = ! rtmpWireUpstream(ls);
     const bool need_control =
         ! rtmpSessionIsActive(ls->session) || ls->finishing_application || ls->deadline == kRtmpSendDeadline;
     tunnelRequireControlInput(t, l, upstream, need_control);
@@ -280,14 +279,17 @@ static void rtmpSettle(void *userdata, bool delivered)
     if (! lineTunnelIsAttached(item->line, item->owner))
         return;
     rtmp_lstate_t *ls = lineGetState(item->line, item->owner);
-    assert(ls->handoff[item->wire]);
-    ls->handoff[item->wire] = false;
-    if (! delivered && tunnelCanSend(item->owner, item->line, item->wire == rtmpAppUpstream(ls)))
+    assert(ls->handoff[item->destination]);
+    ls->handoff[item->destination] = false;
+    const rtmp_tstate_t *ts        = tunnelGetState(item->owner);
+    if (! delivered && tunnelCanSend(item->owner, item->line, item->destination == ts->upstream))
         tunnelFailLine(item->owner, item->line);
 }
 
-static bool rtmpSend(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstate_t *ts, bool wire, size_t length)
+static bool rtmpSend(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstate_t *ts, session_side_t destination,
+                     size_t length)
 {
+    const bool     wire = destination == kSessionCarrier;
     buffer_pool_t *pool = lineGetBufferPool(l);
     sbuf_t        *buf  = bufferpoolTryGetBestFit(pool, length, bufferpoolGetLargeBufferPadding(pool));
     if (buf == NULL)
@@ -324,18 +326,18 @@ static bool rtmpSend(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstat
      * hold until that feedback has had its turn. */
     if (sent_application_data && ! rtmpHasTxTail(ls))
         ls->defer_app_resume = true;
-    const bool upstream = wire == (ts->role == kRtmpClientRole);
+    const bool upstream = destination == ts->upstream;
     if (ls->terminal_receive)
         return tunnelSubmitPayload(t, l, upstream, buf, NULL, NULL) != kTunnelPayloadRefused;
 
     // Only this handoff is a prerequisite. Waiting for all Payloads would
     // include requests parked at this writer's own input gate.
-    assert(! ls->handoff[wire]);
-    ls->handoff[wire]                     = true;
-    rtmp_handoff_t                  item  = {.owner = t, .line = l, .wire = wire};
+    assert(! ls->handoff[destination]);
+    ls->handoff[destination]              = true;
+    rtmp_handoff_t                  item  = {.owner = t, .line = l, .destination = destination};
     const tunnel_payload_delivery_t grant = {
         .context = &item, .context_size = sizeof(item), .commit = rtmpCommit, .settle = rtmpSettle};
-    const tunnel_payload_result_t   result = tunnelSubmitPayload(t, l, upstream, buf, NULL, &grant);
+    const tunnel_payload_result_t result = tunnelSubmitPayload(t, l, upstream, buf, NULL, &grant);
     if (result == kTunnelPayloadRefused)
         return false;
     if (result == kTunnelPayloadQueued || tunnelNeighborPayloadBlocked(t, l, upstream))
@@ -357,7 +359,7 @@ static void rtmpFinishReceive(rtmp_lstate_t *ls, bool local)
     tunnel_t            *t        = ls->tunnel;
     line_t              *l        = ls->line;
     const rtmp_tstate_t *ts       = tunnelGetState(t);
-    const bool           upstream = ts->role == kRtmpServerRole;
+    const bool           upstream = ts->upstream == kSessionApplication;
     ls->terminal_receive          = true;
     const unsigned pending        = kNotifyTurn | kNotifyInit | kNotifyPressure | kNotifyGateOpen | kNotifyWritable;
     tunnelCancelNotify(ls->tunnel, ls->line, true, pending);
@@ -368,7 +370,7 @@ static void rtmpFinishReceive(rtmp_lstate_t *ls, bool local)
         const size_t length = rtmpSessionPeekPlain(ls->session);
         if (length)
         {
-            if (! rtmpSend(t, l, ls, ts, false, length))
+            if (! rtmpSend(t, l, ls, ts, kSessionApplication, length))
                 break;
             continue;
         }
@@ -407,10 +409,10 @@ static void rtmpYield(rtmp_lstate_t *ls)
 
 static void rtmpPumpReady(rtmp_lstate_t *ls)
 {
-    if (ls->defer_app_resume && ! rtmpWirePending(ls) && ! ls->handoff[true] && ! tunnelWakePending(&ls->pump_deferred))
+    if (ls->defer_app_resume && ! rtmpWirePending(ls) && ! ls->handoff[kSessionCarrier] &&
+        ! tunnelWakePending(&ls->pump_deferred))
     {
-        const rtmp_tstate_t *ts       = tunnelGetState(ls->tunnel);
-        const bool           upstream = ts->role == kRtmpClientRole;
+        const bool upstream = rtmpWireUpstream(ls);
         if (tunnelNeighborPayloadBlocked(ls->tunnel, ls->line, upstream))
         {
             if (! rtmpDrainCanceled(ls) && ! tunnelNotifyGateOpen(ls->tunnel, ls->line, upstream, true))
@@ -422,7 +424,7 @@ static void rtmpPumpReady(rtmp_lstate_t *ls)
     rtmpPump(ls, true);
 }
 
-static bool rtmpAcceptPublication(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, const rtmp_tstate_t *ts)
+static bool rtmpAcceptPublication(tunnel_t *t, line_t *l, rtmp_lstate_t *ls)
 {
     if (! ls->next_admitted)
     {
@@ -444,7 +446,7 @@ static bool rtmpAcceptPublication(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, con
             tunnelFailLine(ls->tunnel, ls->line);
         return false;
     }
-    rtmpPublishAppPressure(t, l, ls, ts);
+    rtmpPublishAppPressure(t, l, ls);
     if (! rtmpSessionAccept(ls->session))
     {
         rtmpFail(t, l, "could not queue publication acceptance");
@@ -455,15 +457,15 @@ static bool rtmpAcceptPublication(tunnel_t *t, line_t *l, rtmp_lstate_t *ls, con
 
 static void rtmpPump(rtmp_lstate_t *ls, bool continued)
 {
-    tunnel_t            *t  = ls->tunnel;
-    line_t              *l  = ls->line;
-    const rtmp_tstate_t *ts = tunnelGetState(t);
-    const bool           wire_upstream = ts->role == kRtmpClientRole;
+    tunnel_t            *t             = ls->tunnel;
+    line_t              *l             = ls->line;
+    const rtmp_tstate_t *ts            = tunnelGetState(t);
+    const bool           wire_upstream = ts->upstream == kSessionCarrier;
     if (tunnelWakePending(&ls->pump_deferred) || rtmpPumpPending(ls))
     {
-        rtmpPublishAppPressure(t, l, ls, ts);
+        rtmpPublishAppPressure(t, l, ls);
         if (rtmpPendingRx(ls) >= RTMP_SESSION_HIGH_WATER)
-            rtmpPublishCarrierPressure(t, l, ls, ts);
+            rtmpPublishCarrierPressure(t, l, ls);
         return;
     }
     if (! continued)
@@ -480,32 +482,32 @@ static void rtmpPump(rtmp_lstate_t *ls, bool continued)
             rtmpCancelDeadline(ls);
         /* Finish may still be parked behind an upload. A refused reply
          * would stop the pump before it reads that upload's ACK. */
-        if (tunnelOutputSealed(t, l, ts->role == kRtmpServerRole))
+        if (tunnelOutputSealed(t, l, ts->upstream == kSessionApplication))
             rtmpSessionDiscardDecoded(ls->session);
-        if (ls->finishing_application && ! rtmpHasTxTail(ls) && ! ls->handoff[true])
+        if (ls->finishing_application && ! rtmpHasTxTail(ls) && ! ls->handoff[kSessionCarrier])
         {
             tunnelCompleteFinish(t, l);
             return;
         }
-        rtmpPublishAppPressure(t, l, ls, ts);
-        rtmpPublishCarrierPressure(t, l, ls, ts);
+        rtmpPublishAppPressure(t, l, ls);
+        rtmpPublishCarrierPressure(t, l, ls);
         if (rtmpPumpPending(ls))
             return;
         ++ls->pump_work;
         if (rtmpSessionPublishPending(ls->session))
         {
-            if (! rtmpAcceptPublication(t, l, ls, ts))
+            if (! rtmpAcceptPublication(t, l, ls))
                 return;
             continue;
         }
         // A carrier hold excludes application chunks. The peer may still
         // need handshake or ACK output in order to release that very hold.
-        const size_t wire = rtmpWirePending(ls) || ls->handoff[true]
+        const size_t wire = rtmpWirePending(ls) || ls->handoff[kSessionCarrier]
                                 ? 0
                                 : rtmpSessionPeekWire(ls->session, tunnelConsumerPaused(t, l, wire_upstream));
         if (wire)
         {
-            if (! rtmpSend(t, l, ls, ts, true, wire))
+            if (! rtmpSend(t, l, ls, ts, kSessionCarrier, wire))
                 return;
             if (ls->defer_app_resume)
             {
@@ -522,12 +524,13 @@ static void rtmpPump(rtmp_lstate_t *ls, bool continued)
             ! tunnelNotifyWritable(t, l, ! wire_upstream, true))
             tunnelFailLine(t, l);
         const size_t plain = tunnelConsumerPaused(t, l, ! wire_upstream) ||
-                                     tunnelNotifyPending(t, l, ! wire_upstream, kNotifyWritable) || ls->handoff[false]
+                                     tunnelNotifyPending(t, l, ! wire_upstream, kNotifyWritable) ||
+                                     ls->handoff[kSessionApplication]
                                  ? 0
                                  : rtmpSessionPeekPlain(ls->session);
         if (plain)
         {
-            if (! rtmpSend(t, l, ls, ts, false, plain))
+            if (! rtmpSend(t, l, ls, ts, kSessionApplication, plain))
                 return;
             if (! continued && (rtmpPendingRx(ls) != 0 || ls->rx_high_water_reached))
             {
@@ -555,7 +558,7 @@ static void rtmpPump(rtmp_lstate_t *ls, bool continued)
         if (! progress)
             return;
     }
-    rtmpPublishCarrierPressure(t, l, ls, ts);
+    rtmpPublishCarrierPressure(t, l, ls);
     rtmpYield(ls);
 }
 
@@ -577,7 +580,7 @@ bool rtmpInitLine(tunnel_t *t, line_t *l)
     addresscontextSetTransportOffer(destination, kAddressContextTransportTcp);
 
     *ls         = (rtmp_lstate_t) {.line = l, .tunnel = t, .started_us = getHRTimeUs()};
-    ls->session = rtmpSessionCreate(ts->role == kRtmpServerRole,
+    ls->session = rtmpSessionCreate(ts->upstream == kSessionApplication,
                                     settings->app,
                                     settings->stream,
                                     settings->tc_url,
@@ -589,7 +592,7 @@ bool rtmpInitLine(tunnel_t *t, line_t *l)
         tunnelCloseFrom(t, l);
         return false;
     }
-    tunnelRequireControlInput(t, l, ts->role == kRtmpServerRole, true);
+    tunnelRequireControlInput(t, l, ts->upstream == kSessionApplication, true);
     return true;
 }
 
@@ -604,7 +607,7 @@ void rtmpStartCarrier(tunnel_t *t, line_t *l)
         rtmpFail(t, l, "could not start the RTMP handshake");
 }
 
-void rtmpNextEstablished(tunnel_t *t, line_t *l)
+static void rtmpNextEstablished(tunnel_t *t, line_t *l)
 {
     rtmp_lstate_t *ls = lineGetState(l, t);
     assert(ls->session != NULL && ls->next_admitted);
@@ -616,15 +619,16 @@ void rtmpNextEstablished(tunnel_t *t, line_t *l)
     tunnelPrevDownstreamEst(t, l);
 }
 
-void rtmpSubmitInput(tunnel_t *t, line_t *l, input_t *input, bool application)
+static input_result_t rtmpSubmitInput(tunnel_t *t, line_t *l, input_t *input, session_side_t source)
 {
     rtmp_lstate_t *ls = lineGetState(l, t);
-    if (! ls->session || ls->terminal_receive || (application && ls->finishing_application))
+    if (! ls->session || ls->terminal_receive || (source == kSessionApplication && ls->finishing_application))
     {
         inputDrop(input);
-        return;
+        return kInputReady;
     }
-    const bool upstream = rtmpAppUpstream(ls) == application;
+    const rtmp_tstate_t *ts       = tunnelGetState(t);
+    const bool           upstream = source != ts->upstream;
     assert(upstream || ls->next_admitted);
     stream_input_t *stream = inputStream(input);
     streamDiscardEmpty(stream);
@@ -632,38 +636,54 @@ void rtmpSubmitInput(tunnel_t *t, line_t *l, input_t *input, bool application)
      * the codec. Unread bytes here wait for the pump, credit or a writer. */
     tunnelSetInputDrainable(t, l, upstream, true);
     rtmpPump(ls, false);
+    return kInputReady;
 }
 
-void rtmpApplicationFinish(tunnel_t *t, line_t *l)
+static input_result_t rtmpApplicationPayload(tunnel_t *t, line_t *l, input_t *input)
+{
+    return rtmpSubmitInput(t, l, input, kSessionApplication);
+}
+
+static input_result_t rtmpCarrierPayload(tunnel_t *t, line_t *l, input_t *input)
+{
+    return rtmpSubmitInput(t, l, input, kSessionCarrier);
+}
+
+static void rtmpApplicationFinish(tunnel_t *t, line_t *l)
 {
     rtmp_lstate_t *ls = lineGetState(l, t);
-    if (! rtmpHasTxTail(ls) && ! ls->handoff[true])
+    if (! rtmpHasTxTail(ls) && ! ls->handoff[kSessionCarrier])
         return;
     // Keep negotiation and ACK input available while the accepted upload
     // drains. The departed application can no longer consume responses.
     ls->finishing_application = true;
     const rtmp_tstate_t *ts   = tunnelGetState(t);
-    tunnelCancelNotify(t, l, ts->role == kRtmpClientRole, kNotifyPressure);
-    tunnelCancelNotify(t, l, ts->role != kRtmpClientRole, kNotifyWritable);
+    tunnelCancelNotify(t, l, ts->upstream == kSessionCarrier, kNotifyPressure);
+    tunnelCancelNotify(t, l, ts->upstream == kSessionApplication, kNotifyWritable);
     tunnelDeferFinish(t, l);
     rtmpPump(ls, false);
 }
 
-void rtmpCarrierFinish(tunnel_t *t, line_t *l)
+static void rtmpCarrierFinish(tunnel_t *t, line_t *l)
 {
     rtmpFinishReceive(lineGetState(l, t), false);
 }
 
-tunnel_t *rtmpTunnelCreate(node_t *node, const rtmp_settings_t *settings, rtmp_role_t role)
+tunnel_t *rtmpTunnelCreate(node_t *node, const rtmp_settings_t *settings, session_side_t upstream,
+                           TunnelFlowRoutineInit init)
 {
     assert(node != NULL && settings != NULL);
     tunnel_t *t = tunnelCreate(node, sizeof(rtmp_tstate_t), sizeof(rtmp_lstate_t));
     if (t != NULL)
     {
+        t->fnInitU = init;
+        t->fnEstD  = rtmpNextEstablished;
+        sessionBindFlow(
+            t, upstream, rtmpApplicationPayload, rtmpApplicationFinish, rtmpCarrierPayload, rtmpCarrierFinish);
         t->onProtocolProgress = rtmpProtocolProgress;
-        t->onLineCleanup  = rtmpDestroyLine;
-        rtmp_tstate_t *ts = tunnelGetState(t);
-        *ts               = (rtmp_tstate_t) {.settings = *settings, .role = role};
+        t->onLineCleanup      = rtmpDestroyLine;
+        rtmp_tstate_t *ts     = tunnelGetState(t);
+        *ts                   = (rtmp_tstate_t) {.settings = *settings, .upstream = upstream};
     }
     return t;
 }

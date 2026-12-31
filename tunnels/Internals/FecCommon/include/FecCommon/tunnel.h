@@ -1,11 +1,5 @@
 #pragma once
 
-#include "wwapi.h"
+#include "../../../session_flow.h"
 
-typedef enum fec_role_e
-{
-    kFecClient,
-    kFecServer,
-} fec_role_t;
-
-tunnel_t *fecTunnelCreate(node_t *node, fec_role_t role);
+tunnel_t *fecTunnelCreate(node_t *node, session_side_t upstream);

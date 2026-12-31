@@ -1,4 +1,4 @@
-#include "ConnectionStripeServer/structure.h"
+#include "ConnectionStripeServer/interface.h"
 
 void connectionstripeserverTunnelDownstreamEst(tunnel_t *t, line_t *line)
 {

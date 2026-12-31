@@ -69,7 +69,7 @@ void quicRetire(quic_context_t *context, bool fail_stream)
         if (fail_stream)
             tunnelFailLine(context->tunnel, application);
         else
-            sessionCloseDetachedApplication(context->tunnel, application, state->client);
+            sessionCloseDetachedApplication(context->tunnel, application, state->upstream == kSessionCarrier);
     }
     if (carrier)
     {
@@ -114,7 +114,7 @@ void quicFail(quic_context_t *context, const char *reason)
     assert(context->attached && context->driving);
     quic_tstate_t *state = tunnelGetState(context->tunnel);
     if (strcmp(reason, WW_QUIC_CLOSE_FINISHED) == 0)
-        LOGD("%s: association finished", state->client ? "QuicClient" : "QuicServer");
+        LOGD("%s: association finished", tunnelGetNode(context->tunnel)->type);
     else
     {
         const buffer_budget_cost_t application = bufferbudgetGetUsage(&context->application_budget);
@@ -126,7 +126,7 @@ void quicFail(quic_context_t *context, const char *reason)
              "send_bytes=%zu, send_entries=%zu, send_charge_bytes=%zu, carrier_queued_bytes=%zu, "
              "carrier_entries=%zu, carrier_charge_bytes=%zu, "
              "max-buffered-bytes=%u, max-buffered-buffers=%u, allocation_limit_bytes=%zu)",
-             state->client ? "QuicClient" : "QuicServer",
+             tunnelGetNode(context->tunnel)->type,
              (unsigned) context->wid,
              reason,
              application.bytes,
@@ -159,12 +159,12 @@ static void quicCopyContext(line_t *next, line_t *previous, const quic_tstate_t 
     if (linePrefersOrdinaryReadDownstream(previous))
         linePreferOrdinaryReadDownstream(next);
     address_context_t *destination = lineGetDestinationAddressContext(next);
-    if (state->client)
+    if (state->upstream == kSessionCarrier)
     {
         addresscontextSetDestinationPinned(destination, false);
         addresscontextSetResolverDns(destination, false);
     }
-    const uint8_t protocol = state->client ? IP_PROTO_UDP : IP_PROTO_TCP;
+    const uint8_t protocol = state->upstream == kSessionCarrier ? IP_PROTO_UDP : IP_PROTO_TCP;
     addresscontextSetOnlyProtocol(lineGetSourceAddressContext(next), protocol);
     addresscontextSetOnlyProtocol(destination, protocol);
 }
@@ -182,14 +182,14 @@ static line_t *quicCreateCompanion(quic_context_t *context, line_t *source)
 bool quicCarrierPaused(quic_context_t *context)
 {
     const quic_tstate_t *state = tunnelGetState(context->tunnel);
-    return sessionOutputLevel(context->tunnel, context->carrier_line, state->client);
+    return sessionOutputLevel(context->tunnel, context->carrier_line, state->upstream == kSessionCarrier);
 }
 
 void quicPromoteService(quic_context_t *context)
 {
     tunnel_t      *t     = context->tunnel;
     quic_tstate_t *state = tunnelGetState(t);
-    assert(! state->client && ! context->application_line && context->carrier_line);
+    assert(state->upstream == kSessionApplication && ! context->application_line && context->carrier_line);
     if (state->workers[context->wid].quiescing || atomicLoadRelaxed(&state->stopping))
     {
         quicRetire(context, true);
@@ -199,7 +199,7 @@ void quicPromoteService(quic_context_t *context)
     // The backend can start producing in Init. Publish the shared carrier
     // level before the new edge attaches, including for synchronous Init.
     if (quicCarrierPaused(context))
-        tunnelHoldPressure(t, context->application_line, state->client);
+        tunnelHoldPressure(t, context->application_line, false);
     tunnelNextUpstreamInit(t, context->application_line);
 }
 
@@ -212,7 +212,8 @@ static quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     quic_worker_t *worker = &state->workers[lineGetWID(l)];
     if (worker->quiescing || atomicLoadRelaxed(&state->stopping))
         return NULL;
-    const uint8_t transport = state->client ? kAddressContextTransportTcp : kAddressContextTransportUdp;
+    const uint8_t transport =
+        state->upstream == kSessionCarrier ? kAddressContextTransportTcp : kAddressContextTransportUdp;
     if (tunnelSelectAndPublishTransport(t, l, transport) == 0)
         return NULL;
 
@@ -224,7 +225,7 @@ static quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     context->attached       = true;
     line_state->context     = context;
     context->slot_refs      = 1;
-    if (state->client)
+    if (state->upstream == kSessionCarrier)
     {
         context->application_line = l;
         context->carrier_line     = quicCreateCompanion(context, l);
@@ -245,7 +246,7 @@ static quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     worker->sessions = context;
     if (state->verbose)
         LOGD("%s: initializing split association on worker %u with datagram carrier",
-             state->client ? "QuicClient" : "QuicServer",
+             tunnelGetNode(context->tunnel)->type,
              (unsigned) context->wid);
     bool entered = quicEnter(context);
     assert(entered);
@@ -263,11 +264,11 @@ void quicStartLine(tunnel_t *t, line_t *line)
         return;
     }
     const quic_tstate_t *state = tunnelGetState(t);
-    if (state->client)
+    if (state->upstream == kSessionCarrier)
     {
         tunnelNextUpstreamInit(t, context->carrier_line);
         if (quicCarrierPaused(context))
-            tunnelHoldPressure(t, context->application_line, state->client);
+            tunnelHoldPressure(t, context->application_line, true);
     }
     quicPump(context);
     quicLeave(context);
@@ -297,10 +298,10 @@ static bool quicDrainApplication(quic_context_t *context, bool peer_finish)
         if (! peer_finish)
             context->application_line = NULL;
         else if (ww_quic_engine_closing(context->engine) ||
-                 ! tunnelReceiverPayloadPending(context->tunnel, application, state->client))
+                 ! tunnelReceiverPayloadPending(context->tunnel, application, state->upstream == kSessionCarrier))
         {
             context->application_line = NULL;
-            sessionCloseDetachedApplication(context->tunnel, application, state->client);
+            sessionCloseDetachedApplication(context->tunnel, application, state->upstream == kSessionCarrier);
         }
     }
     if (state->workers[context->wid].quiescing || atomicLoadRelaxed(&state->stopping))
@@ -361,7 +362,7 @@ void quicFinishCarrier(tunnel_t *t, line_t *l)
                         (bufferqueueGetEntryCount(&context->input) && ww_quic_engine_ready(context->engine) &&
                          ! ww_quic_engine_peer_finished(context->engine));
     if (! unread || ! application || ! lineCanStartWork(application, t) ||
-        tunnelStreamReaderGone(t, application, ! state->client))
+        tunnelStreamReaderGone(t, application, state->upstream == kSessionApplication))
     {
         context->carrier_line = NULL;
         quicRetire(context, false);
@@ -374,12 +375,12 @@ void quicFinishCarrier(tunnel_t *t, line_t *l)
         quicCancelWakeups(context);
         context->draining = true;
         startFinishDeadline(context, l);
-        tunnelDiscardInput(t, application, state->client);
-        tunnelHoldInput(t, application, state->client);
+        tunnelDiscardInput(t, application, state->upstream == kSessionCarrier);
+        tunnelHoldInput(t, application, state->upstream == kSessionCarrier);
         // The application may close behind its earlier parked write.
         // Start on a carrier-owned turn with both cancellation paths armed.
-        if (! tunnelNotifyReaderGone(t, application, ! state->client, false) ||
-            ! tunnelRequestTurn(t, l, ! state->client, true))
+        if (! tunnelNotifyReaderGone(t, application, state->upstream == kSessionApplication, false) ||
+            ! tunnelRequestTurn(t, l, state->upstream == kSessionApplication, true))
             quicRetire(context, true);
     }
     if (entered)
@@ -391,9 +392,10 @@ void quicRelayEst(tunnel_t *t, line_t *l)
     quic_context_t *context = quicGetContext(t, l);
     assert(context != NULL);
     const quic_tstate_t *state = tunnelGetState(t);
-    if (! context->attached || (state->client ? context->carrier_line : context->application_line) != l)
+    if (! context->attached ||
+        (state->upstream == kSessionCarrier ? context->carrier_line : context->application_line) != l)
         return;
-    line_t              *target = state->client ? context->application_line : context->carrier_line;
+    line_t *target = state->upstream == kSessionCarrier ? context->application_line : context->carrier_line;
     if (target != NULL)
         tunnelPrevDownstreamEst(t, target);
 }
@@ -404,7 +406,7 @@ static void checkPressure(quic_context_t *context, line_t *line)
     line_t              *carrier = context->carrier_line;
     line_t              *app     = context->application_line;
     const quic_tstate_t *state   = tunnelGetState(t);
-    const bool           up      = state->client;
+    const bool           up      = state->upstream == kSessionCarrier;
     if (line == carrier && tunnelNotified(t, line, up, kNotifyPressure))
     {
         if (quicCarrierPaused(context))
@@ -430,7 +432,7 @@ void quicProtocolProgress(tunnel_t *t, line_t *line)
     if (! context->attached)
         return;
     const quic_tstate_t *state   = tunnelGetState(t);
-    const bool           up      = state->client;
+    const bool           up      = state->upstream == kSessionCarrier;
     line_t              *carrier = context->carrier_line;
     line_t              *app     = context->application_line;
     if (tunnelFinishIsDeferred(t, carrier))

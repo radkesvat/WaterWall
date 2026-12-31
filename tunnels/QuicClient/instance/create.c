@@ -9,7 +9,6 @@ tunnel_t *quicclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    settings.engine.is_client = true;
     if (! quicReadString(json, "sni", &settings.engine.sni, true) ||
         ! quicReadString(json, "ca-file", &settings.engine.ca_file, false) ||
         ! quicReadBoolean(json, "verify", &settings.engine.verify))
@@ -22,7 +21,7 @@ tunnel_t *quicclientTunnelCreate(node_t *node)
     {
         return NULL;
     }
-    if (! quicConfigureTunnel(t, &settings))
+    if (! quicConfigureTunnel(t, &settings, kSessionCarrier))
     {
         tunnelDestroy(t);
         return NULL;

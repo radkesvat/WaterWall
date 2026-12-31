@@ -175,6 +175,14 @@ class CarrierRelay:
         for gate in self.gates.values():
             assert gate["held"].is_set() and gate["release"].is_set(), "cross-lane frame order was not exercised"
 
+    def assert_bidirectional(self):
+        for number, member in enumerate(self.connections):
+            upload, download = member["bytes"]
+            assert min(upload, download) > 16384, (
+                f"carrier {number} (lane {member['index']}) expected over 16384 bytes per direction, "
+                f"got {upload} upstream and {download} downstream"
+            )
+
     def drop_member(self, session):
         member = next(member for member in self.connections if member["session"] == session and member["index"] == 3)
         member["dropped"] = True
@@ -477,8 +485,7 @@ def run_mux(binary, carrier, *, enabled=True, trace=False):
                 assert len(relay.connections) == LANES, "later child opened a new Stripe group"
                 if carrier == "tcp":
                     assert relay.session(1) == session, "the shared Stripe group changed"
-                assert all(min(member["bytes"]) > 16384 for member in relay.connections), \
-                    "a shared carrier did not carry bidirectional traffic"
+                relay.assert_bidirectional()
                 relay.assert_exercised()
                 assert_no_extra_backend(backend)
                 shutdown_active(process, survivor, service)
@@ -520,8 +527,7 @@ def run(binary, carrier, *, enabled=True, trace=False):
                 final_number = SESSIONS + 1
                 if relay is not None:
                     relay.assert_exercised()
-                    assert all(min(member["bytes"]) > 16384 for member in relay.connections), \
-                        "a carrier did not carry application data in both directions"
+                    relay.assert_bidirectional()
                     relay_close(process, backend, relay, SESSIONS + 1, 0)
                     relay_close(process, backend, relay, SESSIONS + 2, 1)
                     relay_failure(process, backend, relay, SESSIONS + 3)

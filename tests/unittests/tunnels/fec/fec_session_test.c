@@ -946,19 +946,36 @@ static void casePausedTimerAtClose(void)
     teardown();
 }
 
-static void caseReadyFinish(void)
+static void caseReadyFinish(bool reply, bool decoded)
 {
-    testCaseSet("FEC hands off a ready original before Finish even when its wake has yet to run");
-    setup(false, two_one, two_one);
-    tunnel_t *receiver = fixture.tunnels[kWire];
-    tunnelHoldUpstreamInput(receiver, fixture.line);
-    sendDatagram(fixture.line, 8, 5);
+    testCaseSet(decoded ? "FEC hands off a decoded datagram before carrier Finish"
+                        : "FEC hands off an encoded original before application Finish");
+    setup(reply, two_one, two_one);
+    tunnel_t *wire     = fixture.tunnels[kWire];
+    tunnel_t *source   = fixture.tunnels[reply ? kService : kSource];
+    tunnel_t *target   = fixture.tunnels[reply ? kSource : kService];
+    tunnel_t *receiver = decoded ? target : wire;
+    // Both codecs share this line. A hold at the decoder's output also stops
+    // the encoder, so capture the original first when testing the decoder.
+    if (decoded)
+        sendDatagram(fixture.line, 8, 5);
+    tunnelHoldInput(receiver, fixture.line, ! reply);
+    if (decoded)
+        replay(0);
+    else
+        sendDatagram(fixture.line, 8, 5);
+
+    // Make the destination writable, then close before the writer retry runs.
     wloopEnterOperation();
-    tunnelReleaseUpstreamInput(receiver, fixture.line);
-    tunnelCloseFrom(fixture.tunnels[kSource], fixture.line);
+    tunnelReleaseInput(receiver, fixture.line, ! reply);
+    require(fixture.staged && bufferqueueGetEntryCount(fixture.staged) == 1, "expected one staged datagram at Finish");
+    tunnelCloseFrom(decoded ? wire : source, fixture.line);
     wloopLeaveOperation(getWorkerLoop(0));
-    require(fixture.emitted == 1 && fixture.service_finishes == 1 && ! lineIsAlive(fixture.line),
-            "ready original was lost or the finished source was resumed");
+    require(fixture.emitted == 1 && fixture.delivered == decoded && fixture.received[8] == decoded,
+            "Finish lost or duplicated a ready datagram");
+    require(fixture.owner_finishes == (decoded || reply) && fixture.service_finishes == (decoded || ! reply) &&
+                ! lineIsAlive(fixture.line),
+            "Finish missed a live endpoint or returned to the sender");
     teardown();
 }
 
@@ -1207,6 +1224,8 @@ int main(void)
         caseGatedParity(reply);
         caseOutputBudget(reply, false);
         caseOutputBudget(reply, true);
+        caseReadyFinish(reply, false);
+        caseReadyFinish(reply, true);
     }
     casePausedParity(false);
     casePausedParity(true);
@@ -1218,7 +1237,6 @@ int main(void)
     caseSealedWriter(false);
     caseSealedWriter(true);
     casePausedTimerAtClose();
-    caseReadyFinish();
     caseBlockedParity(false, false);
     caseBlockedParity(true, false);
     caseBlockedParity(false, true);

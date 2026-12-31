@@ -3,5 +3,5 @@
 
 tunnel_t *enetclientTunnelCreate(node_t *node)
 {
-    return enetEndpointCreate(node, kEnetClientEndpoint, enetclientTunnelUpstreamInit, NULL);
+    return enetEndpointCreate(node, kSessionCarrier, enetclientTunnelUpstreamInit, NULL);
 }

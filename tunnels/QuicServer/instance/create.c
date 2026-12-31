@@ -9,7 +9,6 @@ tunnel_t *quicserverTunnelCreate(node_t *node)
         return NULL;
     }
 
-    settings.engine.is_client = false;
     if (! quicReadString(json, "cert-file", &settings.engine.cert_file, true) ||
         ! quicReadString(json, "key-file", &settings.engine.key_file, true))
     {
@@ -21,7 +20,7 @@ tunnel_t *quicserverTunnelCreate(node_t *node)
     {
         return NULL;
     }
-    if (! quicConfigureTunnel(t, &settings))
+    if (! quicConfigureTunnel(t, &settings, kSessionApplication))
     {
         tunnelDestroy(t);
         return NULL;
