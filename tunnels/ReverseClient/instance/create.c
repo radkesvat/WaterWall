@@ -62,6 +62,9 @@ tunnel_t *reverseclientTunnelCreate(node_t *node)
         goto fail;
     }
 
+    for (wid_t wid = 0; wid < wc; ++wid)
+        ts->workers[wid].refill = (spare_refill_t) {
+            .owner = t, .open = reverseclientOpenPair, .report_refusal = reverseclientReportQueueRefusal};
     t->required_input_downstream = kReverseActivationHeaderSize;
     t->separate_input_lines      = true;
     return t;

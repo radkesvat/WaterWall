@@ -8,20 +8,6 @@ static preconnectclient_worker_pool_t *preconnectclientSparePool(preconnectclien
     return &ts->workers[lineGetWID(spare->carrier)];
 }
 
-static void preconnectclientResetRecovery(preconnectclient_worker_pool_t *pool)
-{
-    pool->failure_streak = 0;
-    wtimerDeleteAndClear(&pool->retry_timer);
-}
-
-static void preconnectclientRecordFailure(preconnectclient_worker_pool_t *pool)
-{
-    if (pool->failure_streak < kPreConnectClientFailureStreakCap)
-    {
-        pool->failure_streak++;
-    }
-}
-
 static void preconnectclientRegisterSpare(preconnectclient_worker_pool_t *pool, preconnectclient_spare_t *spare)
 {
     spare->owned_prev = NULL;
@@ -65,7 +51,7 @@ static void preconnectclientReadyPushBack(preconnectclient_worker_pool_t *pool, 
         pool->ready_head = spare;
     }
     pool->ready_tail = spare;
-    pool->ready_count++;
+    spareMarkEstablished(&pool->refill);
 }
 
 static void preconnectclientReadyRemove(preconnectclient_worker_pool_t *pool, preconnectclient_spare_t *spare)
@@ -90,8 +76,7 @@ static void preconnectclientReadyRemove(preconnectclient_worker_pool_t *pool, pr
     }
     spare->ready_next = NULL;
     spare->ready_prev = NULL;
-    assert(pool->ready_count > 0);
-    pool->ready_count--;
+    spareReleaseUnused(&pool->refill);
 }
 
 static void preconnectclientDetachIdleItem(preconnectclient_spare_t *spare)
@@ -128,8 +113,7 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
     switch (spare->phase)
     {
     case kPreConnectClientSpareConnecting:
-        assert(pool->connecting_count > 0);
-        pool->connecting_count--;
+        spareReleaseOpening(&pool->refill);
         break;
     case kPreConnectClientSpareReady:
         preconnectclientReadyRemove(pool, spare);
@@ -141,7 +125,8 @@ void preconnectclientCloseSpare(preconnectclient_spare_t *spare, preconnectclien
     /* Withdrawal can be observed before the peer Finish reaches us. */
     if (! taken && (origin == kPreConnectClientCloseFromNext || origin == kPreConnectClientCloseWithdrawn))
     {
-        preconnectclientRecordFailure(pool);
+        // Each unused failure advances the delay, even within a batch.
+        spareAdvanceBackoff(&pool->refill);
     }
 
     preconnectclientCancelProgress(spare);
@@ -206,7 +191,7 @@ void preconnectclientExpireUnusedSpare(preconnectclient_spare_t *spare)
     // Finish can wait behind a greeting even after a ready spare lost its write edge.
     const bool healthy = spare->phase == kPreConnectClientSpareReady && tunnelCanSend(spare->t, spare->carrier, true);
     if (healthy)
-        preconnectclientResetRecovery(preconnectclientSparePool(spare));
+        spareResetBackoff(&preconnectclientSparePool(spare)->refill);
     preconnectclientCloseSpare(spare, healthy ? kPreConnectClientCloseInternal : kPreConnectClientCloseWithdrawn);
 }
 
@@ -214,7 +199,6 @@ void preconnectclientMarkReady(preconnectclient_spare_t *spare)
 {
     preconnectclient_worker_pool_t *pool = preconnectclientSparePool(spare);
     assert(spare->phase == kPreConnectClientSpareConnecting);
-    assert(pool->connecting_count > 0);
     assert(spare->idle_handle != NULL);
     /* Est cannot make a transport usable after its opening deadline. */
     if (getHRTimeUs() / 1000U >= spare->idle_handle->expire_at_ms)
@@ -230,15 +214,13 @@ void preconnectclientMarkReady(preconnectclient_spare_t *spare)
         preconnectclientCloseSpare(spare, kPreConnectClientCloseWithdrawn);
         return;
     }
-    pool->connecting_count--;
     spare->phase = kPreConnectClientSpareReady;
     preconnectclientReadyPushBack(pool, spare);
 
-    /* Est can be followed immediately by Finish. Keep the current failure streak. */
     LOGD("PreConnectClient: spare established, wid: %d ready: %u connecting: %u",
          (int) lineGetWID(spare->carrier),
-         pool->ready_count,
-         pool->connecting_count);
+         pool->refill.unused_count,
+         pool->refill.connecting_count);
     preconnectclientRefill(spare->t, lineGetWID(spare->carrier));
 }
 
@@ -256,7 +238,7 @@ void preconnectclientTake(preconnectclient_spare_t *spare, line_t *application)
     /* A submitted replay ends recovery. A later owner Finish cannot
      * undo that selection, even if it arrives during Est delivery. */
     preconnectclientHandoff(spare, application);
-    preconnectclientResetRecovery(pool);
+    spareResetBackoff(&pool->refill);
     preconnectclientRefill(t, wid);
 }
 
@@ -273,7 +255,7 @@ void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
     preconnectclient_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid));
     preconnectclient_worker_pool_t *pool = &ts->workers[wid];
-    assert(pool->connecting_count > 0);
+    assert(pool->refill.connecting_count > 0);
 
     wloop_t *loop = getWorkerLoop(wid);
     assert(wloopCurrentThreadInNormalCallback(loop));
@@ -282,7 +264,7 @@ void preconnectclientOpenSpare(tunnel_t *t, wid_t wid)
         pool->unused_spares = localIdleTableTryCreate(loop);
         if (pool->unused_spares == NULL)
         {
-            --pool->connecting_count;
+            spareReleaseOpening(&pool->refill);
             /* No timer admission means this worker cannot maintain a pool.
              * Leave real application lines independent of that pool. */
             return;

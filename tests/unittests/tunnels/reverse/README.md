@@ -11,6 +11,11 @@ targets and platform guards.
   deadlines and a single delayed retry. A worker observer after four
   reservations sees one rejected Init still waiting for its Finish.
   Healthy connects can fill all four places before any remote Est.
+  On Linux, `testWakeRefusal` refuses the worker wake for both the initial
+  refill and an open that has already reserved a slot. Each failure must
+  request shutdown and leave no reservation, line or retry. A fork before
+  worker startup gives each case its own shutdown controller. Normal
+  admission closure and cancellation must leave shutdown status unchanged.
   Each worker quiesces its local idle
   table and drains its pairs before destroying the table. A transport hold
   during Init postpones the handshake until the consumer is ready.

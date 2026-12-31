@@ -6,7 +6,7 @@
  * Handoff reentry during Est, a hold or Payload closes the exact owned carrier
  * and settles the pair without stale spare or backlog access.
  * Setup: Real worker, line, idle table, deadline timer and buffer ownership.
- * Healthy open messages are captured; the timer seam dispatches a real
+ * Startup and reserved open messages are captured. The timer seam dispatches a real
  * pending one-shot without sleeping. A mock transport reports Est or waits.
  * CTest: waterwall.preconnectclient_refill_unit
  */
@@ -78,22 +78,39 @@ worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid
 wtimer_t                      *__real_wtimerAddDeadline(wloop_t *loop, wtimer_cb callback, uint32_t delay);
 wtimer_t                      *__wrap_wtimerAddDeadline(wloop_t *loop, wtimer_cb callback, uint32_t delay);
 
+static preconnectclient_tstate_t *state(void)
+{
+    return tunnelGetState(fixture->client);
+}
+
+static preconnectclient_worker_pool_t *box(void)
+{
+    return &state()->workers[0];
+}
+
+static spare_refill_t *refill(void)
+{
+    return &box()->refill;
+}
+
 static worker_message_submit_result_e captureOpen(wid_t wid, WorkerMessageCallback callback,
                                                   WorkerMessageCleanupCallback cleanup, void *arg1, void *arg2,
                                                   void *arg3)
 {
     require(wid == 0 && currentThreadOwnsWorker(wid), "refill scheduled outside its owner");
-    require(fixture->pending_count < ARRAY_SIZE(fixture->pending) && cleanup != NULL,
+    require(fixture->pending_count < ARRAY_SIZE(fixture->pending) && (arg1 == fixture->client || cleanup != NULL),
             "too many queued opens or missing cleanup");
     if (wloopIsQuiescing(getWorkerLoop(wid)))
     {
-        cleanup(arg1, arg2, arg3, kWorkerMessageCancelAdmissionClosed);
+        if (cleanup)
+            cleanup(arg1, arg2, arg3, kWorkerMessageCancelAdmissionClosed);
         return kWorkerMessageSubmitRejectedCleanupRan;
     }
     if (fixture->refuse_open)
     {
         fixture->refuse_open = false;
-        cleanup(arg1, arg2, arg3, kWorkerMessageCancelEnqueueFailure);
+        if (cleanup)
+            cleanup(arg1, arg2, arg3, kWorkerMessageCancelEnqueueFailure);
         return kWorkerMessageSubmitRejectedCleanupRan;
     }
     fixture->pending[fixture->pending_count++] = (refill_message_t) {callback, cleanup, {arg1, arg2, arg3}};
@@ -104,7 +121,7 @@ worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid
                                                                              WorkerMessageCleanupCallback cleanup,
                                                                              void *arg1, void *arg2, void *arg3)
 {
-    if (fixture != NULL && arg1 == fixture->client)
+    if (fixture != NULL && (arg1 == fixture->client || arg1 == refill()))
         return captureOpen(wid, callback, cleanup, arg1, arg2, arg3);
     return __real_sendWorkerMessageForceQueueWithCleanup(wid, callback, cleanup, arg1, arg2, arg3);
 }
@@ -123,16 +140,6 @@ wtimer_t *__wrap_wtimerAddDeadline(wloop_t *loop, wtimer_cb callback, uint32_t d
         }
     }
     return __real_wtimerAddDeadline(loop, callback, delay);
-}
-
-static preconnectclient_tstate_t *state(void)
-{
-    return tunnelGetState(fixture->client);
-}
-
-static preconnectclient_worker_pool_t *box(void)
-{
-    return &state()->workers[0];
 }
 
 static void nextInit(tunnel_t *t, line_t *l)
@@ -266,7 +273,7 @@ static input_result_t prevPayload(tunnel_t *t, line_t *l, input_t *input)
     return kInputReady;
 }
 
-static void fixtureSetupWithMinimum(refill_fixture_t *f, uint32_t minimum)
+static void fixtureCreate(refill_fixture_t *f, uint32_t minimum)
 {
     memoryZero(f, sizeof(*f));
     twfWorkerEnvSetup(&f->env, 65536, 0);
@@ -290,8 +297,13 @@ static void fixtureSetupWithMinimum(refill_fixture_t *f, uint32_t minimum)
     f->chain                   = twfChainCreate(path, ARRAY_SIZE(path), false);
     state()->minimum_unused    = minimum;
     state()->unused_timeout_ms = kPreConnectClientDefaultUnusedTimeout;
+}
+
+static void fixtureSetupWithMinimum(refill_fixture_t *f, uint32_t minimum)
+{
+    fixtureCreate(f, minimum);
     preconnectclientRefill(f->client, 0);
-    require(f->pending_count == min(minimum, (uint32_t) kPreConnectClientMaxOpening) && box()->retry_timer == NULL,
+    require(f->pending_count == min(minimum, (uint32_t) kSpareMaxOpening) && refill()->retry_timer == NULL,
             "healthy initial refill exceeded its opening window or was delayed");
 }
 
@@ -323,16 +335,16 @@ static void dispatchOpen(void)
 
 static void dispatchRetry(void)
 {
-    require(box()->retry_timer != NULL && box()->connecting_count == 0,
+    require(refill()->retry_timer != NULL && refill()->connecting_count == 0,
             "retry overlapped another connecting reservation");
-    wtimerTestMakePendingOneShot(box()->retry_timer);
+    wtimerTestMakePendingOneShot(refill()->retry_timer);
     discard wloopProcessEvents(getWorkerLoop(0), 0);
 }
 
 static void runOpen(void)
 {
     const unsigned opens = fixture->opens;
-    if (box()->retry_timer != NULL)
+    if (refill()->retry_timer != NULL)
         dispatchRetry();
     else
         dispatchOpen();
@@ -359,20 +371,17 @@ static void refuseRetention(void)
     sendHeld(1);
 }
 
-static void requireBackoff(unsigned streak)
+static void requireBackoff(uint32_t base)
 {
-    uint32_t base = kPreConnectClientRetryBaseMs;
-    for (unsigned i = 1; i < streak && base < kPreConnectClientRetryMaxMs; ++i)
-        base = min(base * 2U, (uint32_t) kPreConnectClientRetryMaxMs);
-    require(box()->failure_streak == streak, "unused-spare failure streak did not accumulate");
-    require(box()->retry_timer != NULL && fixture->pending_count == 0 && box()->connecting_count == 0 &&
+    require(refill()->retry_base_ms == base, "wrong base delay after unused spare failure");
+    require(refill()->retry_timer != NULL && fixture->pending_count == 0 && refill()->connecting_count == 0 &&
                 fixture->retry_delay >= base - base / 4U && fixture->retry_delay <= base + base / 4U,
             "replacement did not use the expected jittered exponential delay");
 }
 
 static void requireRetired(void)
 {
-    require(fixture->upstream == NULL && box()->owned_spares == NULL && box()->ready_count == 0 &&
+    require(fixture->upstream == NULL && box()->owned_spares == NULL && refill()->unused_count == 0 &&
                 masterpoolGetCheckedOut(fixture->chain->masterpool_line_pool) == 0 &&
                 (box()->unused_spares == NULL || localidletableGetItemCount(box()->unused_spares) == 0),
             "failed spare retained its line, ready slot or timeout");
@@ -389,13 +398,14 @@ static void fixtureTeardown(void)
     while (f->pending_count != 0)
     {
         refill_message_t msg = popOpen();
-        msg.cleanup(msg.args[0], msg.args[1], msg.args[2], kWorkerMessageCancelQuiesced);
+        if (msg.cleanup)
+            msg.cleanup(msg.args[0], msg.args[1], msg.args[2], kWorkerMessageCancelQuiesced);
     }
     wloopQuiesceNormalWork(f->env.loop);
     tunnelDispatchDrain(&f->env.worker);
     preconnectclientTunnelOnWorkerStop(f->client, 0, context);
     requireRetired();
-    require(box()->connecting_count == 0 && f->pending_count == 0 && box()->retry_timer == NULL,
+    require(refill()->connecting_count == 0 && f->pending_count == 0 && refill()->retry_timer == NULL,
             "shutdown retained a retry reservation");
     preconnectclientTunnelOnStop(f->client, context);
     twfChainDestroy(f->chain);
@@ -410,12 +420,13 @@ static void testRepeatedRefusal(void)
 {
     refill_fixture_t f;
     fixtureSetup(&f);
-    for (unsigned i = 0; i < kPreConnectClientFailureStreakCap + 2U; ++i)
+    const uint32_t bases[] = {500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000};
+    for (unsigned i = 0; i < ARRAY_SIZE(bases); ++i)
     {
         f.establish             = i != 0; // also cover overflow before Est
-        const unsigned previous = min(i, (unsigned) kPreConnectClientFailureStreakCap);
+        const uint32_t previous = i ? bases[i - 1] : 0;
         runOpen();
-        require(box()->failure_streak == previous, "Est erased an outstanding failure streak");
+        require(refill()->retry_base_ms == previous, "Est erased an outstanding retry delay");
         sendHeld((128U << 10));
         require(f.upstream != NULL && tunnelInputBytes(f.client, f.upstream, false) == (128U << 10),
                 "valid held bytes were not retained");
@@ -423,7 +434,7 @@ static void testRepeatedRefusal(void)
         requireRetired();
         require(f.aborts == i + 1U && ! f.finishes && f.delivered == 0,
                 "held-data refusal duplicated Finish or published bytes");
-        requireBackoff(min(i + 1U, (unsigned) kPreConnectClientFailureStreakCap));
+        requireBackoff(bases[i]);
     }
     fixtureTeardown();
 }
@@ -449,7 +460,7 @@ static void testLargeGreeting(void)
     const size_t held = lineInputCost(carrier, false).charge;
     require(lineTryRebindBudget(f.client, carrier, false, NULL, held), "could not limit spare to its greeting");
     sendHeld(0);
-    require(f.upstream == carrier && ! box()->failure_streak && lineInputCost(carrier, false).charge == held,
+    require(f.upstream == carrier && ! refill()->retry_base_ms && lineInputCost(carrier, false).charge == held,
             "an empty arrival consumed space or retired a spare holding a greeting");
     require(lineTryRebindBudget(f.client, carrier, false, NULL, kLinePayloadLimit), "could not restore spare budget");
     sendHeld(2 * kTunnelPayloadHandoffBytes + 1);
@@ -501,16 +512,16 @@ static void testRecovery(bool expire, bool close_during_take)
     fixtureSetup(&f);
     runOpen();
     refuseRetention();
-    requireBackoff(1);
+    requireBackoff(500);
     runOpen();
-    require(box()->failure_streak == 1 && box()->ready_count == 1, "Est prematurely ended recovery");
+    require(refill()->retry_base_ms == 500 && refill()->unused_count == 1, "Est prematurely ended recovery");
     if (expire)
     {
         local_idle_table_t *table = box()->unused_spares;
         localidletableTestSetNowMS(table, localidletableTestGetDeadline(box()->ready_head->idle_handle));
         localidletableTestRunExpiry(table);
         requireRetired();
-        require(box()->failure_streak == 0 && f.pending_count == 1 && box()->retry_timer == NULL,
+        require(refill()->retry_base_ms == 0 && f.pending_count == 1 && refill()->retry_timer == NULL,
                 "normal ready expiry did not restore healthy refill");
     }
     else
@@ -524,13 +535,14 @@ static void testRecovery(bool expire, bool close_during_take)
             requireRetired();
             require(f.delivered == 0 && f.finishes == 1 && f.aborts == 1,
                     "owner close lost the carrier or delivered held bytes");
-            require(box()->failure_streak == 0 && f.pending_count == 1 && box()->retry_timer == NULL,
+            require(refill()->retry_base_ms == 0 && f.pending_count == 1 && refill()->retry_timer == NULL,
                     "an owner close after accepted Est undid the completed handoff");
         }
         else
         {
-            require(lineIsAlive(d) && box()->ready_count == 0 && f.delivered == 4, "successful handoff lost held data");
-            require(box()->failure_streak == 0 && f.pending_count == 1 && box()->retry_timer == NULL,
+            require(lineIsAlive(d) && refill()->unused_count == 0 && f.delivered == 4,
+                    "successful handoff lost held data");
+            require(refill()->retry_base_ms == 0 && f.pending_count == 1 && refill()->retry_timer == NULL,
                     "completed take did not restore healthy refill");
         }
     }
@@ -551,35 +563,35 @@ static void exerciseMiss(void)
 static void runOpeningBatch(void *context)
 {
     refill_fixture_t *f = context;
-    for (unsigned i = 0; i < kPreConnectClientMaxOpening; ++i)
+    for (unsigned i = 0; i < kSpareMaxOpening; ++i)
         runOpenMessage(NULL);
-    require(f->opens == kPreConnectClientMaxOpening && box()->connecting_count == kPreConnectClientMaxOpening &&
-                box()->retry_timer == NULL && box()->ready_count == 0 && f->pending_count == 0,
+    require(f->opens == kSpareMaxOpening && refill()->connecting_count == kSpareMaxOpening &&
+                refill()->retry_timer == NULL && refill()->unused_count == 0 && f->pending_count == 0,
             "the batch lost or duplicated a reservation before any reply");
 }
 
 static void testOpeningBatch(bool refuse, bool establish)
 {
     refill_fixture_t f;
-    fixtureSetupWithMinimum(&f, kPreConnectClientMaxOpening);
+    fixtureSetupWithMinimum(&f, kSpareMaxOpening);
     f.close_during_init = refuse;
     f.establish         = establish;
     wloopInvokeNormalCallback(f.env.loop, runOpeningBatch, &f);
     if (refuse)
     {
         requireRetired();
-        requireBackoff(kPreConnectClientMaxOpening);
+        requireBackoff(4000);
         require(f.timer_arms == 1, "one failed batch must arm exactly one retry");
         dispatchRetry();
         requireRetired();
-        requireBackoff(kPreConnectClientMaxOpening + 1U);
-        require(f.opens == kPreConnectClientMaxOpening + 1U && f.timer_arms == 2,
+        requireBackoff(8000);
+        require(f.opens == kSpareMaxOpening + 1U && f.timer_arms == 2,
                 "persistent refusal started more than one trial per retry");
     }
     else if (establish)
     {
-        require(box()->ready_count == kPreConnectClientMaxOpening && f.opens == kPreConnectClientMaxOpening &&
-                    box()->connecting_count == 0 && f.pending_count == 0,
+        require(refill()->unused_count == kSpareMaxOpening && f.opens == kSpareMaxOpening &&
+                    refill()->connecting_count == 0 && f.pending_count == 0,
                 "successful opening lost or duplicated capacity");
     }
     fixtureTeardown();
@@ -592,58 +604,59 @@ static void testSingleFlightRecovery(void)
     f.establish = false;
     runOpen();
     runOpen();
-    require(box()->connecting_count == 4 && f.pending_count == 2, "wrong initial reservation count");
+    require(refill()->connecting_count == 4 && f.pending_count == 2, "wrong initial reservation count");
 
     // Fail one of the two already-started lines while two healthy opens are queued.
     refuseRetention();
-    require(box()->failure_streak == 1 && box()->connecting_count == 3 && box()->retry_timer == NULL,
+    require(refill()->retry_base_ms == 500 && refill()->connecting_count == 3 && refill()->retry_timer == NULL,
             "recovery started before outstanding opens settled");
     const unsigned opens = f.opens;
     dispatchOpen();
     dispatchOpen();
-    require(f.opens == opens && f.pending_count == 0 && box()->connecting_count == 1 && box()->retry_timer == NULL,
+    require(f.opens == opens && f.pending_count == 0 && refill()->connecting_count == 1 &&
+                refill()->retry_timer == NULL,
             "queued healthy opens escaped recovery");
 
     // The remaining started connection is allowed to settle, not aborted.
     f.upstream = box()->owned_spares->carrier;
     refuseRetention();
     requireRetired();
-    requireBackoff(2);
+    requireBackoff(1000);
 
-    wtimer_t      *retry = box()->retry_timer;
+    wtimer_t      *retry = refill()->retry_timer;
     const unsigned arms  = f.timer_arms;
     for (unsigned i = 0; i < 8; ++i)
     {
         preconnectclientRefill(f.client, 0);
         exerciseMiss();
     }
-    require(box()->retry_timer == retry && f.timer_arms == arms && f.opens == opens,
+    require(refill()->retry_timer == retry && f.timer_arms == arms && f.opens == opens,
             "pool misses duplicated or restarted the pending deadline");
 
     runOpen();
-    require(box()->connecting_count == 1 && box()->retry_timer == NULL,
+    require(refill()->connecting_count == 1 && refill()->retry_timer == NULL,
             "deadline did not transfer to exactly one trial");
     for (unsigned i = 0; i < 8; ++i)
     {
         preconnectclientRefill(f.client, 0);
         exerciseMiss();
     }
-    require(f.opens == opens + 1 && f.pending_count == 0 && f.timer_arms == arms && box()->retry_timer == NULL,
+    require(f.opens == opens + 1 && f.pending_count == 0 && f.timer_arms == arms && refill()->retry_timer == NULL,
             "refill overlapped a connecting trial");
 
     // A synchronous Est is not proof of recovery; only another delayed trial is allowed.
     tunnelPrevDownstreamEst(f.next, f.upstream);
-    require(box()->failure_streak == 2 && box()->ready_count == 1 && box()->connecting_count == 0,
+    require(refill()->retry_base_ms == 1000 && refill()->unused_count == 1 && refill()->connecting_count == 0,
             "Est prematurely left recovery");
-    requireBackoff(2);
+    requireBackoff(1000);
     require(f.timer_arms == arms + 1, "next trial was not paced");
 
     // A real take cancels even a pending retry callback and restores healthy filling.
-    wtimerTestMakePendingOneShot(box()->retry_timer);
+    wtimerTestMakePendingOneShot(refill()->retry_timer);
     line_t *d = applicationLine();
     tunnelNextUpstreamInit(f.prev, d);
-    require(box()->failure_streak == 0 && box()->retry_timer == NULL && f.pending_count == 4 &&
-                box()->connecting_count == 4,
+    require(refill()->retry_base_ms == 0 && refill()->retry_timer == NULL && f.pending_count == 4 &&
+                refill()->connecting_count == 4,
             "successful take did not cancel retry and refill normally");
     discard wloopProcessEvents(getWorkerLoop(0), 0);
     require(f.opens == opens + 1 && f.pending_count == 4, "canceled pending retry still ran");
@@ -658,20 +671,20 @@ static void testRecoveryRefusals(void)
     f.refuse_timer = true;
     refuseRetention();
     requireRetired();
-    require(box()->failure_streak == 1 && box()->retry_timer == NULL && box()->connecting_count == 0,
+    require(refill()->retry_base_ms == 500 && refill()->retry_timer == NULL && refill()->connecting_count == 0,
             "timer refusal retained a reservation");
     exerciseMiss();
-    requireBackoff(1);
+    requireBackoff(500);
 
     // Reentrant Finish in the trial's Init must be able to reserve exactly one new deadline.
     f.close_during_init = true;
     dispatchRetry();
     requireRetired();
-    requireBackoff(2);
+    requireBackoff(1000);
     f.close_during_init = false;
 
     // Owner quiescence cancels even an already pending deadline.
-    wtimerTestMakePendingOneShot(box()->retry_timer);
+    wtimerTestMakePendingOneShot(refill()->retry_timer);
     const unsigned                opens   = f.opens;
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     require(wloopRequestQuiesce(f.env.loop), "could not request shutdown");
@@ -679,7 +692,35 @@ static void testRecoveryRefusals(void)
     preconnectclientTunnelOnWorkerQuiesce(f.client, 0, context);
     preconnectclientRefill(f.client, 0);
     discard wloopProcessEvents(getWorkerLoop(0), 0);
-    require(box()->retry_timer == NULL && f.opens == opens, "quiescence allowed a retry to open");
+    require(refill()->retry_timer == NULL && f.opens == opens, "quiescence allowed a retry to open");
+    fixtureTeardown();
+}
+
+static void testCanceledInitialRefill(void)
+{
+    refill_fixture_t f;
+    fixtureCreate(&f, 1);
+    preconnectclientTunnelOnStart(f.client);
+    require(f.pending_count == 1 && ! refill()->connecting_count, "queued startup reserved a slot");
+    fixtureTeardown();
+}
+
+static void testInitialRefill(bool refuse)
+{
+    refill_fixture_t f;
+    fixtureCreate(&f, 1);
+    f.refuse_open = refuse;
+    preconnectclientTunnelOnStart(f.client);
+    require(! f.refuse_open && f.pending_count == (refuse ? 0U : 1U) && refill()->connecting_count == 0 &&
+                refill()->retry_timer == NULL && ! f.opens,
+            "startup reserved an open before the worker received its refill");
+    if (refuse)
+        exerciseMiss();
+    else
+        dispatchOpen();
+    require(f.pending_count == 1 && refill()->connecting_count == 1, "worker did not reserve exactly one spare");
+    runOpen();
+    require(refill()->unused_count == 1, "worker did not establish its spare");
     fixtureTeardown();
 }
 
@@ -689,13 +730,13 @@ static void testHealthyQueueRefusal(void)
     fixtureSetup(&f);
     refill_message_t msg = popOpen();
     msg.cleanup(msg.args[0], msg.args[1], msg.args[2], kWorkerMessageCancelEnqueueFailure);
-    require(box()->connecting_count == 0, "queued open cleanup retained its reservation");
+    require(refill()->connecting_count == 0, "queued open cleanup retained its reservation");
     f.refuse_open = true;
     preconnectclientRefill(f.client, 0);
-    require(box()->connecting_count == 0 && box()->retry_timer == NULL && f.pending_count == 0,
+    require(refill()->connecting_count == 0 && refill()->retry_timer == NULL && f.pending_count == 0,
             "refused healthy open retained its reservation");
     exerciseMiss();
-    require(f.pending_count == 1 && box()->connecting_count == 1, "healthy refill did not recover after refusal");
+    require(f.pending_count == 1 && refill()->connecting_count == 1, "healthy refill did not recover after refusal");
     fixtureTeardown();
 }
 
@@ -722,7 +763,8 @@ static void testExpiredSelection(bool have_fresh)
     fake_now_us = deadline * 1000U;
     require(lineCallWithRef(d, tunnelNextUpstreamInit, f.prev), "spare expiry closed the application");
     fake_now_us = 0;
-    require(lineIsAlive(d) && f.finishes == 1 && box()->ready_count == 0, "expired spare was not retired exactly once");
+    require(lineIsAlive(d) && f.finishes == 1 && refill()->unused_count == 0,
+            "expired spare was not retired exactly once");
     require(localidletableGetItemCount(box()->unused_spares) == 0, "expired/taken spare retained an idle item");
     if (have_fresh)
     {
@@ -787,8 +829,8 @@ static void testWithdrawnSelection(bool have_fresh, bool parked)
         f.next->fnPayloadU = withdrawCarrier;
     }
     tunnelNextUpstreamInit(f.prev, app);
-    require(! lineIsAlive(old) && ! box()->ready_count && ! localidletableGetItemCount(box()->unused_spares) &&
-                box()->connecting_count == f.pending_count && ! f.prev_finishes,
+    require(! lineIsAlive(old) && ! refill()->unused_count && ! localidletableGetItemCount(box()->unused_spares) &&
+                refill()->connecting_count == f.pending_count && ! f.prev_finishes,
             "withdrawal leaked a reservation or closed a viable application");
     twfReleaseObservedLine(old);
     if (have_fresh)
@@ -799,7 +841,7 @@ static void testWithdrawnSelection(bool have_fresh, bool parked)
     {
         require(tunnelIsTransparentForLine(f.client, app) && f.bypass_opens == 1 && ! f.delivered,
                 "withdrawn spare consumed a pool miss");
-        requireBackoff(1);
+        requireBackoff(500);
         closeBypassedApplication(app);
     }
     fixtureTeardown();
@@ -811,7 +853,7 @@ static void testWithdrawnExpiry(bool selection)
     fixtureSetup(&f);
     runOpen();
     refuseRetention();
-    requireBackoff(1);
+    requireBackoff(500);
     runOpen();
     line_t *carrier = f.upstream;
     lineRef(carrier);
@@ -835,7 +877,7 @@ static void testWithdrawnExpiry(bool selection)
     }
     twfReleaseObservedLine(carrier);
     requireRetired();
-    requireBackoff(2);
+    requireBackoff(1000);
     fixtureTeardown();
 }
 
@@ -850,7 +892,7 @@ static void testFreshOpeningDeadline(void)
     fake_now_us                = wloopNowLoopRunTime(f.env.loop) + 35000U;
     dispatchOpen();
     fake_now_us = 0;
-    require(box()->ready_count == 1 && f.finishes == 0 && box()->failure_streak == 0,
+    require(refill()->unused_count == 1 && f.finishes == 0 && refill()->retry_base_ms == 0,
             "stale loop time expired a spare on immediate Est");
     fixtureTeardown();
 }
@@ -865,7 +907,7 @@ static void testLateEst(void)
     tunnelPrevDownstreamEst(f.next, f.upstream);
     fake_now_us = 0;
     requireRetired();
-    requireBackoff(1);
+    requireBackoff(500);
     require(f.finishes == 1, "late Est did not close the timed-out connecting spare");
     fixtureTeardown();
 }
@@ -875,14 +917,13 @@ static void testHealthyOpeningWindow(void)
     refill_fixture_t f;
     fixtureSetupWithMinimum(&f, kPreConnectClientMaxMinimumUnused);
     f.establish = false;
-    for (unsigned i = 0; i < kPreConnectClientMaxOpening; ++i)
+    for (unsigned i = 0; i < kSpareMaxOpening; ++i)
         dispatchOpen();
-    require(f.opens == kPreConnectClientMaxOpening && f.pending_count == 0 &&
-                box()->connecting_count == kPreConnectClientMaxOpening,
+    require(f.opens == kSpareMaxOpening && f.pending_count == 0 && refill()->connecting_count == kSpareMaxOpening,
             "healthy startup exceeded its opening window");
     for (unsigned i = 0; i < 8; ++i)
         exerciseMiss();
-    require(f.pending_count == 0 && box()->connecting_count == kPreConnectClientMaxOpening,
+    require(f.pending_count == 0 && refill()->connecting_count == kSpareMaxOpening,
             "misses escaped the healthy opening window");
 
     f.establish = true;
@@ -892,10 +933,10 @@ static void testHealthyOpeningWindow(void)
         tunnelPrevDownstreamEst(f.next, s->carrier);
     while (f.pending_count != 0)
     {
-        require(box()->connecting_count <= kPreConnectClientMaxOpening, "refill exceeded the opening window");
+        require(refill()->connecting_count <= kSpareMaxOpening, "refill exceeded the opening window");
         dispatchOpen();
     }
-    require(box()->ready_count == kPreConnectClientMaxMinimumUnused && box()->connecting_count == 0 &&
+    require(refill()->unused_count == kPreConnectClientMaxMinimumUnused && refill()->connecting_count == 0 &&
                 f.opens == kPreConnectClientMaxMinimumUnused,
             "bounded healthy refill did not reach the configured pool size");
     fixtureTeardown();
@@ -917,7 +958,7 @@ static void testFlexibleApplication(void)
     line_t *hit = applicationLine();
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(hit), kAddressContextTransportBoth);
     require(lineCallWithRef(hit, tunnelNextUpstreamInit, f.prev), "pool hit closed the application");
-    require(f.handoff_est == 1 && box()->ready_count == 0 && f.bypass_opens == 1,
+    require(f.handoff_est == 1 && refill()->unused_count == 0 && f.bypass_opens == 1,
             "flexible application did not take its TCP spare");
     fixtureTeardown();
 }
@@ -930,7 +971,7 @@ static void testFallbackApplicationBypass(void)
     line_t *application = applicationLine();
     lineMarkFallback(application);
     require(lineCallWithRef(application, tunnelNextUpstreamInit, f.prev), "fallback application closed");
-    require(f.bypass_opens == 1 && box()->ready_count == 1 && tunnelIsTransparentForLine(f.client, application) &&
+    require(f.bypass_opens == 1 && refill()->unused_count == 1 && tunnelIsTransparentForLine(f.client, application) &&
                 f.bypass_was_fallback,
             "fallback application lost its close policy or consumed a spare");
     closeBypassedApplication(application);
@@ -949,7 +990,7 @@ static void testPinnedApplicationBypass(void)
     addresscontextSetOnlyProtocol(dest, IP_PROTO_TCP);
     addresscontextSetDestinationPinned(dest, true);
     require(lineCallWithRef(d, tunnelNextUpstreamInit, f.prev), "pinned application closed");
-    require(f.bypass_opens == 1 && box()->ready_count == 1 && tunnelIsTransparentForLine(f.client, d),
+    require(f.bypass_opens == 1 && refill()->unused_count == 1 && tunnelIsTransparentForLine(f.client, d),
             "pinned application was attached to a context-free spare");
     require(addresscontextDestinationIsPinned(dest) && dest->port == 1234, "normal open lost its destination pin");
     closeBypassedApplication(d);
@@ -971,7 +1012,7 @@ static void testLateInitAndQueuedOpen(bool have_table)
 
     /* A stop request does not revoke work in the owner's final normal turn. */
     dispatchOpen();
-    require(f.opens == opens + 1 && box()->connecting_count == pending - 1 && box()->unused_spares != NULL &&
+    require(f.opens == opens + 1 && refill()->connecting_count == pending - 1 && box()->unused_spares != NULL &&
                 ! wloopIsQuiescing(f.env.loop),
             "stop request revoked an admitted spare open");
 
@@ -1262,7 +1303,7 @@ static void testDirectReentry(void)
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(application), IP_PROTO_UDP);
     tunnelNextUpstreamInit(f.prev, application);
     require(f.direct_payload == 1 && ! tunnelConsumerPaused(f.next, application, false) && f.bypass_opens == 1 &&
-                box()->ready_count == 1 && tunnelIsTransparentForLine(f.client, application),
+                refill()->unused_count == 1 && tunnelIsTransparentForLine(f.client, application),
             "direct Init reentry did not settle before transparent handoff");
     sbuf_t *buf = bufferpoolGetSmallBuffer(lineGetBufferPool(application));
     sbufSetLength(buf, 0);
@@ -1301,13 +1342,13 @@ static void testQueuedFeedback(void)
         tunnelNextUpstreamInit(f.prev, application);
         if (wait)
         {
-            require(f.bypass_opens == 1 && box()->ready_count == 1, "took a carrier with older feedback");
+            require(f.bypass_opens == 1 && refill()->unused_count == 1, "took a carrier with older feedback");
             closeBypassedApplication(application);
             discard wloopProcessEvents(f.env.loop, 0);
             application = applicationLine();
             tunnelNextUpstreamInit(f.prev, application);
         }
-        require(box()->ready_count == 0 && ! tunnelConsumerPaused(f.prev, application, true) && f.handoff_est == 1,
+        require(refill()->unused_count == 0 && ! tunnelConsumerPaused(f.prev, application, true) && f.handoff_est == 1,
                 "a transient hold outlived its release or the eligible spare was lost after yield");
         fixtureTeardown();
     }
@@ -1361,6 +1402,9 @@ int main(void)
     testOpeningBatch(false, true);
     testOpeningBatch(false, false);
     testRecoveryRefusals();
+    testCanceledInitialRefill();
+    testInitialRefill(false);
+    testInitialRefill(true);
     testHealthyQueueRefusal();
     testExpiredSelection(false);
     testExpiredSelection(true);

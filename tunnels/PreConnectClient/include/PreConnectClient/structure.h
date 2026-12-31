@@ -1,6 +1,6 @@
 #pragma once
 
-#include "wwapi.h"
+#include "../../../Internals/spare_refill_state.h"
 
 typedef struct preconnectclient_spare_s preconnectclient_spare_t;
 
@@ -11,14 +11,8 @@ typedef struct preconnectclient_worker_pool_s
     /* Established spares not yet taken, oldest first. */
     preconnectclient_spare_t *ready_head;
     preconnectclient_spare_t *ready_tail;
-    /* One owner-worker monotonic deadline for a delayed recovery trial. */
-    wtimer_t              *retry_timer;
-    local_idle_table_t    *unused_spares;
-    /* Queued healthy opens plus spares waiting for Est; excludes retry_timer. */
-    uint32_t connecting_count;
-    uint32_t ready_count;
-    /* Failed unused spares since the last successful handoff or ready expiry. */
-    uint32_t failure_streak;
+    local_idle_table_t       *unused_spares;
+    spare_refill_t            refill;
 } preconnectclient_worker_pool_t;
 
 typedef struct preconnectclient_tstate_s
@@ -69,11 +63,7 @@ enum
     kLineStateSize                        = sizeof(preconnectclient_lstate_t),
     kPreConnectClientDefaultMinimumUnused = 4,
     kPreConnectClientMaxMinimumUnused     = 64,
-    kPreConnectClientMaxOpening           = 4,
-    kPreConnectClientDefaultUnusedTimeout = 30 * 1000,
-    kPreConnectClientRetryBaseMs          = 500,
-    kPreConnectClientRetryMaxMs           = 30 * 1000,
-    kPreConnectClientFailureStreakCap     = 16
+    kPreConnectClientDefaultUnusedTimeout = 30 * 1000
 };
 
 WW_EXPORT void      preconnectclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
@@ -94,6 +84,7 @@ input_result_t preconnectclientTunnelDownstreamPayload(tunnel_t *t, line_t *l, i
 void preconnectclientLinestateInitialize(preconnectclient_lstate_t *ls, preconnectclient_spare_t *spare);
 void preconnectclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 
+void preconnectclientReportQueueRefusal(wid_t wid, worker_message_cancel_reason_e reason);
 void preconnectclientRefill(tunnel_t *t, wid_t wid);
 void preconnectclientRequestRefillOnWorker(tunnel_t *t, wid_t wid);
 

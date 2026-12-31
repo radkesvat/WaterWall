@@ -8,7 +8,7 @@ void preconnectclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_life
     assert(currentThreadOwnsWorker(wid));
     preconnectclient_tstate_t      *ts   = tunnelGetState(t);
     preconnectclient_worker_pool_t *pool = &ts->workers[wid];
-    wtimerDeleteAndClear(&pool->retry_timer);
+    wtimerDeleteAndClear(&pool->refill.retry_timer);
     for (preconnectclient_spare_t *spare = pool->owned_spares; spare; spare = spare->owned_next)
         preconnectclientCancelProgress(spare);
     if (pool->unused_spares != NULL)
@@ -34,13 +34,14 @@ void preconnectclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecyc
         localidletableDestroy(pool->unused_spares);
         pool->unused_spares = NULL;
     }
-    if (UNLIKELY(pool->retry_timer != NULL || pool->connecting_count != 0 || pool->ready_count != 0))
+    if (UNLIKELY(pool->refill.retry_timer != NULL || pool->refill.connecting_count != 0 ||
+                 pool->refill.unused_count != 0))
     {
         LOGF("PreConnectClient: worker %d stopped with %u connecting, %u ready and retry_pending=%d",
              (int) wid,
-             (unsigned int) pool->connecting_count,
-             (unsigned int) pool->ready_count,
-             (int) (pool->retry_timer != NULL));
+             (unsigned int) pool->refill.connecting_count,
+             (unsigned int) pool->refill.unused_count,
+             (int) (pool->refill.retry_timer != NULL));
         abortProgramNow(1);
     }
 }

@@ -59,25 +59,18 @@ static void reverseclientRemoveSpare(reverseclient_worker_state_t *state, revers
     }
     if (pair->phase == kReverseClientPairConnecting)
     {
-        assert(state->connecting_count > 0);
-        --state->connecting_count;
+        spareReleaseOpening(&state->refill);
     }
     else
     {
-        assert(pair->phase == kReverseClientPairUnused && state->unused_count > 0);
-        --state->unused_count;
+        assert(pair->phase == kReverseClientPairUnused);
+        spareReleaseUnused(&state->refill);
     }
 
-    // Est alone is insufficient. A transport can close immediately after Est.
     if (healthy)
-    {
-        state->retry_base_ms = 0;
-        wtimerDeleteAndClear(&state->retry_timer);
-    }
-    else if (state->retry_base_ms == 0)
-    {
-        state->retry_base_ms = kReverseClientRetryBaseMs;
-    }
+        spareResetBackoff(&state->refill);
+    else if (! state->refill.retry_base_ms)
+        spareAdvanceBackoff(&state->refill);
 }
 
 void reverseclientMarkActive(reverseclient_pair_t *pair)
@@ -252,7 +245,12 @@ void reverseclientOpenPair(tunnel_t *t, wid_t wid)
 {
     reverseclient_tstate_t       *ts    = tunnelGetState(t);
     reverseclient_worker_state_t *state = &ts->workers[wid];
-    assert(currentThreadOwnsWorker(wid) && state->connecting_count > 0);
+    assert(currentThreadOwnsWorker(wid) && state->refill.connecting_count > 0);
+
+    // Only the timer starts a trial in recovery. A failed batch shares
+    // the first delay. Advance once here for the following trial.
+    if (state->refill.retry_base_ms)
+        spareAdvanceBackoff(&state->refill);
 
     wloop_t *loop = getWorkerLoop(wid);
     assert(wloopCurrentThreadInNormalCallback(loop));
@@ -261,7 +259,7 @@ void reverseclientOpenPair(tunnel_t *t, wid_t wid)
         state->spare_deadlines = localIdleTableTryCreate(loop);
         if (state->spare_deadlines == NULL)
         {
-            --state->connecting_count;
+            spareReleaseOpening(&state->refill);
             return; // Timer admission closed before either line was created.
         }
     }

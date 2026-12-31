@@ -14,14 +14,12 @@ void reverseclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
         return;
     }
 
-    assert(worker->connecting_count > 0);
-    worker->connecting_count--;
-    worker->unused_count++;
+    spareMarkEstablished(&worker->refill);
     pair->phase = kReverseClientPairUnused;
 
     LOGD("ReverseClient: connected, wid: %d unused: %u active: %u",
          lineGetWID(l),
-         worker->unused_count,
+         worker->refill.unused_count,
          atomicLoadU32Relaxed(&ts->active_pairs));
     reverseclientRefill(t, lineGetWID(l));
 }

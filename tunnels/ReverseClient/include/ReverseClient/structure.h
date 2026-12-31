@@ -1,8 +1,8 @@
 #pragma once
 
+#include "../../../Internals/spare_refill_state.h"
 #include "ReverseClient/reverseclient_activation.h"
 #include "ReverseClient/reverseclient_handshake.h"
-#include "wwapi.h"
 
 typedef struct reverseclient_pair_s reverseclient_pair_t;
 
@@ -10,10 +10,7 @@ typedef struct reverseclient_worker_state_s
 {
     reverseclient_pair_t  *owned_pairs;
     local_idle_table_t    *spare_deadlines;
-    wtimer_t              *retry_timer;
-    uint32_t               unused_count;
-    uint32_t               connecting_count; // Includes queued opens until dispatch or cancellation.
-    uint32_t               retry_base_ms;    // Zero during normal refill.
+    spare_refill_t         refill;
     bool                   stopping;
 } reverseclient_worker_state_t;
 
@@ -96,9 +93,6 @@ enum
     kReverseClientDefaultMinimumUnused   = 4,
     kReverseClientDefaultUnusedTimeoutMs = 30 * 1000,
     kReverseClientExpiryJitterPercent    = 15,
-    kReverseClientMaxOpening             = 4,
-    kReverseClientRetryBaseMs            = 500,
-    kReverseClientRetryMaxMs             = 30 * 1000,
     kReverseClientPendingCharge          = 8 * 1024 * 1024,
     kReverseClientPendingBytes           = 2 * 1024 * 1024,
     kReverseClientActivationDeliveries   = 1024
@@ -126,6 +120,7 @@ void reverseclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reaso
 void reverseclientLinestateDestroy(reverseclient_lstate_t *ls);
 
 void   reverseclientQueueInitialRefill(tunnel_t *t, wid_t wid);
+void   reverseclientReportQueueRefusal(wid_t wid, worker_message_cancel_reason_e reason);
 void   reverseclientRefill(tunnel_t *t, wid_t wid);
 void   reverseclientOpenPair(tunnel_t *t, wid_t wid);
 void   reverseclientScheduleWake(reverseclient_pair_t *pair);

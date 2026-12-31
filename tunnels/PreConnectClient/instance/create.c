@@ -138,6 +138,8 @@ tunnel_t *preconnectclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    /* Each worker lazily creates its own expiry table before opening spares. */
+    for (wid_t wid = 0; wid < wc; ++wid)
+        ts->workers[wid].refill = (spare_refill_t) {
+            .owner = t, .open = preconnectclientOpenSpare, .report_refusal = preconnectclientReportQueueRefusal};
     return t;
 }
