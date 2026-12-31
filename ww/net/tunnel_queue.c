@@ -192,7 +192,33 @@ static size_t queuedControls(const line_t *line)
     return line->backlog_count - line->directions[0].payloads - line->directions[1].payloads;
 }
 
-static bool reserveEvent(line_t *line, const tunnel_dispatch_entry_t *event, buffer_budget_cost_t *cost)
+static bool reservePacketEvent(worker_t *worker, const tunnel_dispatch_entry_t *event, buffer_budget_cost_t *cost)
+{
+    if (! event->payload)
+        return true;
+
+    packet_queue_stats_t *stats = &worker->dispatch.packet_queues[event->upstream];
+    assert(stats->charge <= kPacketQueueMaxCharge);
+    const size_t available = kPacketQueueMaxCharge - stats->charge;
+    const size_t charge    = sbufGetQueueCharge(event->payload);
+    if (UNLIKELY(stats->count >= kPacketQueueMaxEntries || available < sizeof(*event) ||
+                 charge > available - sizeof(*event)))
+    {
+        if (stats->drops != UINT64_MAX)
+            ++stats->drops;
+        return false;
+    }
+
+    // Queued packets spend one dispatch turn and leave the stream byte allowance intact.
+    cost->charge = charge + sizeof(*event);
+    ++stats->count;
+    stats->charge += cost->charge;
+    stats->peak_count  = max(stats->peak_count, stats->count);
+    stats->peak_charge = max(stats->peak_charge, stats->charge);
+    return true;
+}
+
+static bool reserveNormalEvent(line_t *line, const tunnel_dispatch_entry_t *event, buffer_budget_cost_t *cost)
 {
     if (! event->payload)
         return queuedControls(line) < kLineControlReserve / sizeof(*event);
@@ -422,9 +448,16 @@ static void unlinkReceiverEvent(line_dispatch_slot_t *slot, tunnel_dispatch_entr
 
 tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event)
 {
-    line_t              *line = event->line;
-    buffer_budget_cost_t cost = {0};
-    if (! line->is_packet_line && ! reserveEvent(line, event, &cost))
+    worker_t            *worker = getCurrentWorker();
+    line_t              *line   = event->line;
+    buffer_budget_cost_t cost   = {0};
+    if (line->is_packet_line)
+    {
+        // The caller recycles a refused packet. The shared line stays live.
+        if (! reservePacketEvent(worker, event, &cost))
+            return NULL;
+    }
+    else if (! reserveNormalEvent(line, event, &cost))
     {
         dispatchFailInput(line, event->start, event->upstream, kLineFailureCapacity);
         return NULL;
@@ -446,25 +479,11 @@ tunnel_dispatch_entry_t *dispatchEnqueue(const tunnel_dispatch_entry_t *event)
     entry->sequence = ++line->next_sequence;
     list_add_tail(&entry->order, queueHead(&line->events));
 
-    worker_t             *worker = getCurrentWorker();
-    const bool            up     = entry->upstream;
-    line_dispatch_slot_t *slot   = bindDispatchSlot(line, entry->start);
+    const bool            up   = entry->upstream;
+    line_dispatch_slot_t *slot = bindDispatchSlot(line, entry->start);
     ++slot->input[up].pending;
     if (line->is_packet_line)
-    {
-        if (entry->payload)
-        {
-            // Observation only. Leave cost.bytes zero so the event consumes
-            // the same dispatch quantum as before.
-            entry->cost.charge          = sbufGetQueueCharge(entry->payload) + sizeof(*entry);
-            packet_queue_stats_t *stats = &worker->dispatch.packet_queues[up];
-            ++stats->count;
-            stats->charge += entry->cost.charge;
-            stats->peak_count  = max(stats->peak_count, stats->count);
-            stats->peak_charge = max(stats->peak_charge, stats->charge);
-        }
         ++line->runnable_event_count;
-    }
     else
         linkReceiverEvent(slot, entry);
     dispatchSchedule(worker, line);

@@ -4,7 +4,7 @@
  * and line pools. Calls to another line in either direction wait until the
  * current traversal returns. Self and ancestor calls wait for their own slot.
  * Also exercises transparent forwarding, protected cleanup, a large backlog, yield,
- * packet ordering, checksum intent and drain.
+ * packet ordering, per-worker packet limits, checksum intent and drain.
  * Checks: brackets mark an active frame, lowercase letters record events
  * at their destinations, and capital letters identify recipients of Finish.
  * CTest: waterwall.tunnel_dispatch_unit
@@ -2395,6 +2395,94 @@ static void closeBeforeDrain(tunnel_t *t, line_t *l)
 #include "tunnel_dispatch_opening.h"
 #include "tunnel_dispatch_wake.h"
 
+static void casePacketLimits(bool by_charge)
+{
+    twfSetCase(by_charge ? "packet queue storage is shared across chains"
+                         : "packet queue entries are shared across chains");
+    twf_worker_env_t env;
+    twfWorkerEnvSetup(&env, 8192, 0);
+    node_t          node = {.type = (char *) "DispatchPacket", .layer_group = kNodeLayer3};
+    tunnel_t       *source[2], *sink[2];
+    tunnel_chain_t *chain[2];
+    line_t         *packet[2];
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        source[i] = tunnelCreate(&node, 0, 0);
+        sink[i]   = tunnelCreate(&node, 0, 0);
+        twfRequire(source[i] && sink[i], "packet queue endpoints unavailable");
+        tunnelBind(source[i], sink[i]);
+        source[i]->fnEstD       = tunnelPacketNextUpstreamPause;
+        sink[i]->fnPacketPauseU = countFiller;
+        sink[i]->fnPayloadU     = i ? respond : receiveGroup;
+        source[i]->fnPayloadD   = respond;
+        chain[i]                = twfChainCreate((tunnel_t *[]) {source[i], sink[i]}, 2, true);
+        packet[i]               = tunnelchainGetWorkerPacketLine(chain[i], 0);
+    }
+
+    const packet_queue_stats_t *up       = &env.worker.dispatch.packet_queues[true];
+    const packet_queue_stats_t *down     = &env.worker.dispatch.packet_queues[false];
+    const unsigned              count    = by_charge ? recordsPerGroup() : kPacketQueueMaxEntries;
+    const size_t                overhead = tunnelQueuedEventSize() + sizeof(sbuf_t) + kSbufAllocationAlignment;
+    const size_t                charge   = by_charge ? kPacketQueueMaxCharge : count * (overhead + kCpuLineCacheSize);
+    events                               = (twf_trace_t) {0};
+    filler_count                         = 0;
+    wloopEnterOperation();
+    // The reversed Pause leaves a backlog for every following packet in the batch.
+    tunnelDownstreamEst(source[0], packet[0]);
+    if (by_charge)
+    {
+        // Even the first empty packet can retain more than the entire allowance.
+        tunnelNextUpstreamPayload(source[0], packet[0], queuedAllocation(kPacketQueueMaxCharge, 0));
+        twfRequire(up->drops == 1 && ! up->peak_count && ! up->peak_charge && twfRecycleCount() == 1,
+                   "oversized packet entered the queue or escaped recycling");
+    }
+    const uint64_t dropped  = up->drops;
+    const unsigned recycled = twfRecycleCount();
+    for (unsigned i = 0; i < count; ++i)
+    {
+        const size_t capacity = i ? kCpuLineCacheSize : charge - count * overhead - (count - 1) * kCpuLineCacheSize;
+        tunnelNextUpstreamPayload(source[0], packet[0], queuedAllocation(capacity, 0));
+    }
+    twfRequire(up->count == count && up->charge == charge && up->drops == dropped && twfRecycleCount() == recycled,
+               "packet queue rejected an exact fit or charged controls");
+
+    // An idle path can still deliver inline. Once its own control is queued,
+    // a new packet in the full direction must be discarded exactly once.
+    tunnelNextUpstreamPayload(source[1], packet[1], payload(packet[1], 'i'));
+    twfRequireEqualText(events.seq, "i", "a full worker queue blocked an inline packet");
+    tunnelDownstreamEst(source[1], packet[1]);
+    sbuf_t *extra = payload(packet[1], 'x');
+    tunnelNextUpstreamPayload(source[1], packet[1], extra);
+    twfRequire(up->count == count && up->charge == charge && up->drops == dropped + 1 &&
+                   twfRecycleCount() == recycled + 2,
+               "excess packet escaped the worker limit or lost ownership");
+    twfRequireLastRecycle(extra, env.pool, "dispatcher recycled the wrong packet");
+    tunnelPrevDownstreamPayload(sink[1], packet[1], payload(packet[1], 'r'));
+    twfRequire(down->count == 1 && ! down->drops, "one full packet direction blocked the other");
+    wloopLeaveOperation(env.loop);
+    for (unsigned i = 0; i <= count / kTunnelDispatchQuantum && wloopDeferPending(&env.worker.dispatch.wake); ++i)
+        discard wloopProcessEvents(env.loop, 0);
+    twfRequire(filler_count == 2 && ! up->count && ! up->charge && ! down->count && ! down->charge &&
+                   twfRecycleCount() == recycled + count + 3,
+               "packet queue lost a control or retained storage after delivery");
+    twfRequireEqualText(events.seq, "ir", "packet overflow changed reverse delivery");
+
+    wloopEnterOperation();
+    tunnelDownstreamEst(source[1], packet[1]);
+    tunnelNextUpstreamPayload(source[1], packet[1], payload(packet[1], 'a'));
+    twfRequire(up->count == 1 && up->drops == dropped + 1, "packet queue failed to recover");
+    wloopLeaveOperation(env.loop);
+    twfRequireEqualText(events.seq, "ira", "recovered packet was not delivered");
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        twfRequirePacketHold(packet[i]);
+        twfChainDestroy(chain[i]);
+        tunnelDestroy(source[i]);
+        tunnelDestroy(sink[i]);
+    }
+    twfWorkerEnvTeardown(&env);
+}
+
 static void casePacketAndStop(twf_worker_env_t *env)
 {
     twfSetCase("mixed packet and normal line fixture");
@@ -2553,6 +2641,8 @@ static void casePacketAndStop(twf_worker_env_t *env)
 
 int main(void)
 {
+    casePacketLimits(false);
+    casePacketLimits(true);
     caseManagedFlow();
     caseLoopClosedBeforeDispatchQuiesce();
     caseEmptyGateDrain();

@@ -26,12 +26,19 @@ typedef enum
     kDispatchDraining  // Forced cleanup continues through worker Stop hooks.
 } dispatch_phase_t;
 
-/* Owner-local observations across this worker's packet lines. Only Payload
- * events waiting in the dispatcher contribute to these totals. */
+/* All packet lines on a worker share these limits in each direction.
+ * Only Payload events waiting in the dispatcher consume capacity. */
+enum
+{
+    kPacketQueueMaxEntries = 4096,
+    kPacketQueueMaxCharge  = 16U * 1024U * 1024U
+};
+
 typedef struct
 {
-    size_t count, charge;
-    size_t peak_count, peak_charge;
+    size_t   count, charge;
+    size_t   peak_count, peak_charge;
+    uint64_t drops;
 } packet_queue_stats_t;
 
 /* Owner-local, initially empty. A queued turn can outlive its submitting

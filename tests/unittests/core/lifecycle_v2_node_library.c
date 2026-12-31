@@ -206,6 +206,8 @@ static void fixtureDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 static tunnel_t *fixtureCreate(node_t *node)
 {
     snapshot.tunnel_state_offset = offsetof(tunnel_t, state);
+    snapshot.worker_size         = sizeof(worker_t);
+    snapshot.worker_wid_offset   = offsetof(worker_t, wid);
     const size_t allocation_size = snapshot.tunnel_state_offset + kCpuLineCacheSize;
 #ifdef OS_WIN
     tunnel_t *t = _aligned_malloc(allocation_size, kCpuLineCacheSize);

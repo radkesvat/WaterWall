@@ -277,6 +277,8 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
                 snapshot.tunnel_state_offset == offsetof(tunnel_t, state) &&
                 (uintptr_t) tunnelGetState(tunnel) % kCpuLineCacheSize == 0,
             "external node and host disagree on tunnel state offset or alignment");
+    require(snapshot.worker_size == sizeof(worker_t) && snapshot.worker_wid_offset == offsetof(worker_t, wid),
+            "external node and host disagree on worker array stride or worker ID offset");
     node_t          source = {.type                  = (char *) "HostSource",
                               .flags                 = kNodeFlagChainHead,
                               .layer_group           = kNodeLayerAnything,

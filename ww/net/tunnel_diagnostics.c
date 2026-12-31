@@ -11,14 +11,16 @@ void dispatchReportPacketQueues(const worker_t *worker)
     {
         const packet_queue_stats_t *stats = &worker->dispatch.packet_queues[up];
         assert(! stats->count && ! stats->charge);
-        if (stats->peak_count && getNetworkLogger())
+        if ((stats->peak_count || stats->drops) && getNetworkLogger())
             loggerPrint(getNetworkLogger(),
                         LOG_LEVEL_INFO,
-                        "Packet dispatch worker=%u direction=%s peak_packets=%zu peak_charge_bytes=%zu",
+                        "Packet dispatch worker=%u direction=%s peak_packets=%zu peak_charge_bytes=%zu "
+                        "dropped_packets=%" PRIu64,
                         (unsigned) worker->wid,
                         up ? "upstream" : "downstream",
                         stats->peak_count,
-                        stats->peak_charge);
+                        stats->peak_charge,
+                        stats->drops);
     }
 }
 

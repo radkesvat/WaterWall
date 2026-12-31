@@ -698,6 +698,10 @@ void tunnelBypassLine(tunnel_t *self, line_t *line);
  * ownership of each Payload even on refusal. Earlier accepted writes
  * retain their order. A caller that needs admission uses tunnelSubmitPayload.
  *
+ * A packet Payload that cannot run inline must fit the worker's queue
+ * limits for its direction. WW recycles excess packets and keeps the
+ * shared line open. Packet controls consume neither limit.
+ *
  * A worker executes one line at a time. Same-direction forwarding can
  * enter an idle receiver inline. Older work at that hop, a pending handoff
  * or a normal receiver anywhere on the active stack forces queued delivery.
