@@ -101,7 +101,6 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     // Dispatch follows the same path through final cleanup, even after the creator retires.
     tunnel_t                 *creator;              // Tunnel that opened this line. NULL on raw and packet lines.
     tunnel_t                 *pending_init;         // Sole fresh successor awaiting ordered Init.
-    struct tunnel_route_s    *selected_route;       // Branch or merge choices. NULL for the usual next/prev path.
     size_t                    backlog_count;        // All queued entries, including parked input, share one reference.
     size_t                    runnable_event_count; // Queued deliveries and cleanup, excluding blocked input.
     struct list_node          dispatch_link;        // At most one worker queue per line.
@@ -127,7 +126,7 @@ typedef MSVC_ATTR_ALIGNED_LINE_CACHE struct line_s
     line_mark_t       mark;                      // Optional 16-byte routing label, valid when has_mark is set.
     line_user_auth_t  user_auths[kLineMaxUsers]; // User identities and credentials recorded by authentication layers.
 
-    // WW owns the phase and transport bytes followed by the aligned array of dispatch slots.
+    // WW owns phase and transport bytes, selected links and aligned dispatch slots.
     uint8_t slot_storage[];
 } GNU_ATTR_ALIGNED_LINE_CACHE line_t;
 

@@ -5,41 +5,35 @@
 #include "line.h"
 #include "loggers/internal_logger.h"
 
-/* Only a branch or merge needs extra route storage. Keep its first
- * exceptional edge with the tail so a single choice needs one allocation. */
-typedef struct tunnel_edge_s
+/* The route follows the phase and transport byte arrays. Keep it
+ * separate from dispatch slots, which can reset while a line is live. */
+typedef struct line_route_slot_s
 {
-    tunnel_t             *from, *to;
-    struct tunnel_edge_s *next;
-} tunnel_edge_t;
+    uint16_t prev, next; // chain_index + 1, or zero for an unselected edge.
+} line_route_slot_t;
 
-typedef struct tunnel_route_s
-{
-    tunnel_t     *tail;
-    tunnel_edge_t first;
-} tunnel_route_t;
+static_assert(kMaxChainLen <= UINT16_MAX, "selected links must encode every chain index plus one");
 
-static inline tunnel_t *lineNeighbor(const line_t *line, tunnel_t *self, bool upstream)
+static inline size_t lineRouteOffset(uint16_t slot_count)
 {
-    if (! upstream && self == line->creator)
-        return NULL;
-    const tunnel_route_t *route = line->selected_route;
-    if (route != NULL)
-    {
-        /* The configured next at the end of a chosen path may lead
-         * back into it. Only a successful Init extends that path. */
-        if (upstream && self == route->tail)
-            return NULL;
-        for (const tunnel_edge_t *edge = &route->first; edge != NULL; edge = edge->next)
-        {
-            if (upstream ? edge->from == self : edge->to == self)
-                return upstream ? edge->to : edge->from;
-        }
-    }
-    /* A nonreciprocal hop exists only after selection. */
-    if (upstream && (self->next == line->creator || (self->next != NULL && self->next->prev != self)))
-        return NULL;
-    return upstream ? self->next : self->prev;
+    return ALIGN2(offsetof(line_t, slot_storage) + 2U * slot_count, _Alignof(line_route_slot_t));
+}
+
+static inline size_t lineSlotMetadataEnd(uint16_t slot_count)
+{
+    return lineRouteOffset(slot_count) + sizeof(line_route_slot_t) * slot_count;
+}
+
+/* Configured neighbors supply candidates for Init only. A retired slot
+ * still connects its selected peers for Finish and forced cleanup. */
+static inline tunnel_t *lineNeighbor(const line_t *line, const tunnel_t *self, bool upstream)
+{
+    assert(lineHasNormalSlot(line, self));
+    const line_route_slot_t *route = (const void *) ((const uint8_t *) line + lineRouteOffset(line->slot_count));
+    const line_route_slot_t *slot  = &route[self->chain_index];
+    const uint16_t           link  = upstream ? slot->next : slot->prev;
+    assert(link <= line->slot_count);
+    return link ? line->creator->chain->tunnels.tuns[link - 1U] : NULL;
 }
 
 /* One transport byte per incoming edge, indexed by its upstream receiver.
@@ -78,7 +72,7 @@ static inline bool freshSlot(const line_t *line, const tunnel_t *t)
  * reserves the single open end, even if it is the default branch. */
 static inline bool selectEdge(line_t *line, tunnel_t *from, tunnel_t *to)
 {
-    if (from == NULL || to == NULL || line->pending_init != NULL)
+    if (from == NULL || to == NULL)
         return false;
 
     if (UNLIKELY(! lineHasNormalSlot(line, from) || ! lineHasNormalSlot(line, to)))
@@ -86,49 +80,22 @@ static inline bool selectEdge(line_t *line, tunnel_t *from, tunnel_t *to)
         LOGF("Normal Init does not belong to this line's finalized chain");
         abortProgramNow(1);
     }
-    if (lineSlotPhase(line, from) != kLineSlotActive || ! freshSlot(line, to))
+    line_route_slot_t *route = (void *) ((uint8_t *) line + lineRouteOffset(line->slot_count));
+    if (lineSlotPhase(line, from) != kLineSlotActive || route[from->chain_index].next || ! freshSlot(line, to))
         return false;
 
-    const bool      ordinary = from->next == to && to->prev == from;
-    tunnel_route_t *route    = line->selected_route;
-    if (route == NULL && ! ordinary)
-    {
-        tunnel_t *next = lineNeighbor(line, from, true);
-        if (next != NULL && ! freshSlot(line, next))
-            return false;
-
-        route                = memoryAllocate(sizeof(*route));
-        *route               = (tunnel_route_t) {.tail = to, .first = {.from = from, .to = to}};
-        line->selected_route = route;
-    }
-    else if (route != NULL)
-    {
-        if (route->tail != from)
-            return false;
-        route->tail = to;
-        if (! ordinary)
-        {
-            tunnel_edge_t *edge = memoryAllocate(sizeof(*edge));
-            *edge               = (tunnel_edge_t) {.from = from, .to = to, .next = route->first.next};
-            route->first.next   = edge;
-        }
-    }
+    // A queued Init already occupies its predecessor's next link.
+    // Install both links before transport capture can walk back.
+    assert(! line->pending_init && ! route[to->chain_index].prev);
+    route[from->chain_index].next = to->chain_index + 1U;
+    route[to->chain_index].prev   = from->chain_index + 1U;
     lineCaptureInputTransport(line, to);
     return true;
 }
 
-static inline void releaseRoute(line_t *line)
+/* Clear transports and links together. Retired phases survive until reuse. */
+static inline void clearRoute(line_t *line)
 {
-    memoryZero(line->slot_storage + line->slot_count, line->slot_count);
-    if (line->selected_route == NULL)
-        return;
-    tunnel_edge_t *edge = line->selected_route->first.next;
-    while (edge != NULL)
-    {
-        tunnel_edge_t *next = edge->next;
-        memoryFree(edge);
-        edge = next;
-    }
-    memoryFree(line->selected_route);
-    line->selected_route = NULL;
+    const size_t start = offsetof(line_t, slot_storage) + line->slot_count;
+    memoryZero((uint8_t *) line + start, lineSlotMetadataEnd(line->slot_count) - start);
 }

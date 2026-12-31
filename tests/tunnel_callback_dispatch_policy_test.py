@@ -37,9 +37,9 @@ OBSOLETE_API = (
 CALLBACK_NAME = rf"fn(?:Init|Est|Payload|Finish|PacketPause|PacketResume)[UD]|onLineCleanup|{PROGRESS_HOOK}"
 DISPATCH_NAME = (
     r"tunnelDispatchFlow|lineRegisterParticipant|lineCheckout|slot_storage|"
-    r"lineSlotPhase|lineHasNormalSlot|lineDispatchSlotOffset|lineStateOffset|"
+    r"lineSlotPhase|lineHasNormalSlot|lineRouteOffset|lineSlotMetadataEnd|lineDispatchSlotOffset|lineStateOffset|"
     r"kLineSlot(?:Fresh|Active|Retiring|Deferred|Transparent|Retired)|"
-    r"line_dispatch_slot_[st]|dispatchSlot|bindDispatchSlot|resetDispatchSlot|resetIdlePacketSlot|"
+    r"line_(?:route|dispatch)_slot_[st]|dispatchSlot|bindDispatchSlot|resetDispatchSlot|resetIdlePacketSlot|"
     r"tunnel_dispatch(?:_frame|_entry)?_[st]|currentFrame|activeFrame|wakeProgress|checkProgress|"
     r"input_(?:storage|segment)_[st]|tunnel_flow_state_[st]|tunnel_input_[st]|slotInput|inputHeld|slotFlow|flowWorker|ensureFlow|"
     r"tunnelDefaultPressurePair|adapterDisabledPressurePair|tunnelValidateFlow|"
@@ -625,6 +625,9 @@ def check_examples():
         ("line.backlog_count = 0; line.default_budget = NULL;", [(1, "backlog_count"), (1, "default_budget")]),
         ("lineSlotPhase(l, t) == kLineSlotActive;", [(1, "lineSlotPhase"), (1, "kLineSlotActive")]),
         ("lineHasNormalSlot(l, t);", [(1, "lineHasNormalSlot")]),
+        ("line_route_slot_t *r = (void *)(base + lineRouteOffset(n));",
+         [(1, "line_route_slot_t"), (1, "lineRouteOffset")]),
+        ("lineSlotMetadataEnd(n);", [(1, "lineSlotMetadataEnd")]),
         ("lineDispatchSlotOffset(n); lineStateOffset(n);", [(1, "lineDispatchSlotOffset"), (1, "lineStateOffset")]),
         ("line_dispatch_slot_t *x = dispatchSlot(l, t);", [(1, "line_dispatch_slot_t"), (1, "dispatchSlot")]),
         ("line->slot_bytes = 0;", [(1, "slot_bytes")]),

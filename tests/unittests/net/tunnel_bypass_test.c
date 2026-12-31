@@ -688,6 +688,8 @@ static void testTransitionRequiresDestroyedState(tunnel_chain_t *chain, tunnel_t
         lineRef(line);
         tunnelMakeTransparent(t, line);
         require(tunnelIsTransparentForLine(t, line), "clean slot could not become transparent");
+        require(! tunnelNeighborIsAttached(t->next, line, false) && ! tunnelCanSend(t, line, true),
+                "transparency installed an edge to a fresh successor");
         tunnelCloseFrom(t->prev, line);
         twfReleaseObservedLine(line);
         installRecorders(t);
@@ -841,7 +843,7 @@ static void testTemporaryHoldGuards(tunnel_t *owner, line_t *line)
 
 static void requireCreatorRejected(line_t *line, tunnel_t *unused, const char *message)
 {
-    require(unused->chain_index < line->slot_count && line->slot_storage[unused->chain_index] == kLineSlotFresh,
+    require(unused->chain_index < line->slot_count && lineSlotPhase(line, unused) == kLineSlotFresh,
             "candidate creator must target a fresh slot");
     pid_t child = fork();
     require(child >= 0, "could not fork creator registration test");
@@ -877,10 +879,11 @@ static void testSelectedCreatorRetirement(void)
     // Keep the reverse Finish queued until the owner has returned from Est.
     wloopEnterOperation();
     tunnelPrevDownstreamEst(chosen, line);
-    require(lineIsAlive(line) && line->creator == owner && line->lifetime_holds == 0 && line->selected_route != NULL &&
-                ! lineTunnelIsAttached(line, owner) && ! tunnelIsEnabledForLine(owner, line) &&
-                lineCanStartWork(line, chosen) && lineRunnableEventCount(line) == 1 &&
-                atomicLoadU32Relaxed(&line->allocation_refs) == 4 && line->close_item != NULL,
+    require(lineIsAlive(line) && line->creator == owner && line->lifetime_holds == 0 &&
+                tunnelNeighborIsAttached(owner, line, true) && ! lineTunnelIsAttached(line, owner) &&
+                ! tunnelIsEnabledForLine(owner, line) && lineCanStartWork(line, chosen) &&
+                lineRunnableEventCount(line) == 1 && atomicLoadU32Relaxed(&line->allocation_refs) == 4 &&
+                line->close_item != NULL,
             "creator retirement lost the surviving branch or released the route early");
     requireCreatorRejected(line, unused, "a live line replaced its retired creator");
     expected_line     = line;
@@ -889,9 +892,9 @@ static void testSelectedCreatorRetirement(void)
     expected_upstream = true;
     deliveries        = 0;
     wloopLeaveOperation(getCurrentWorker()->loop);
-    require(deliveries == 1 && ! lineIsAlive(line) && line->creator == owner && line->selected_route == NULL &&
-                ! lineTunnelIsAttached(line, chosen) && ! tunnelIsEnabledForLine(chosen, line),
-            "last branch Finish lost the creator identity or retained the route");
+    require(deliveries == 1 && ! lineIsAlive(line) && line->creator == owner && ! lineTunnelIsAttached(line, chosen) &&
+                ! tunnelIsEnabledForLine(chosen, line),
+            "last branch Finish lost the creator identity or left the selected receiver attached");
     requireCreatorRejected(line, unused, "a dead line registered a new creator");
     twfReleaseObservedLine(line);
     // No remembered creator exists to reject registration after raw disposal.

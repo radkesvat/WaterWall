@@ -111,7 +111,7 @@ static void leaveLine(line_t *line)
     settleFinish(line, NULL, true, false);
     settleFinish(line, NULL, false, false);
     dispatchReleaseBindings(line);
-    releaseRoute(line);
+    clearRoute(line);
     --line->lifetime_holds;
     dispatchWakeProgress(line);
     if (line->failure.cause != kLineFailureNone)
@@ -377,10 +377,13 @@ static void invokeFlow(tunnel_dispatch_frame_t *frame, sbuf_t *buf)
 
 static bool awaitsInit(const line_t *line, tunnel_t *target)
 {
-    if (line->pending_init != target || ! freshSlot(line, target))
+    if (line->pending_init != target)
         return false;
+    // The Init reservation is unlinked before attachment. An earlier
+    // Finish can still retire the selected predecessor before delivery.
     tunnel_t *prev = lineNeighbor(line, target, false);
-    return prev != NULL && lineTunnelIsAttached(line, prev);
+    assert(prev && freshSlot(line, target));
+    return lineTunnelIsAttached(line, prev);
 }
 
 /* Packet submissions from outside this traversal have no sender frame.
@@ -862,8 +865,7 @@ static bool sealEdge(line_t *line, tunnel_t *self, bool upstream, bool retaining
 
 static bool atRouteEnd(line_t *line, tunnel_t *self)
 {
-    tunnel_t *next = lineNeighbor(line, self, true);
-    return ! line->pending_init && (! next || freshSlot(line, next));
+    return lineNeighbor(line, self, true) == NULL;
 }
 
 void tunnelSetOpenFailureRole(tunnel_t *self, line_t *line, tunnel_open_failure_role_t role)
@@ -1004,8 +1006,7 @@ static void settleAborts(tunnel_dispatch_t *dispatch)
                 resetDispatchSlot(dispatchSlot(line, fresh));
             settleFinish(line, NULL, true, false);
             settleFinish(line, NULL, false, false);
-            for (tunnel_t *t = lineNeighbor(line, owner, true); t && ! freshSlot(line, t);
-                 t           = lineNeighbor(line, t, true))
+            for (tunnel_t *t = lineNeighbor(line, owner, true); t; t = lineNeighbor(line, t, true))
                 if (lineTunnelIsAttached(line, t))
                     retireSlot(t, line, false);
             if (lineTunnelIsAttached(line, owner))
@@ -1045,6 +1046,17 @@ static void settleTransition(tunnel_t *self, line_t *line, slot_transition_t tra
         finishSide(self, line, false, true, kLineFailureNone);
 }
 
+/* A middle hop can finish its protocol before opening its configured
+ * output. In that case the fresh default only establishes eligibility.
+ * It remains outside the selected path, even during cleanup. */
+static bool canMakeTransparent(const tunnel_t *self, const line_t *line)
+{
+    if (self == line->creator || ! self->next)
+        return false;
+    const tunnel_t *selected = lineNeighbor(line, self, true);
+    return selected ? selected == self->next : self->next->prev == self && freshSlot(line, self->next);
+}
+
 static void requestTransition(tunnel_t *self, line_t *line, slot_transition_t request)
 {
     worker_t                *worker   = dispatchWorker(line);
@@ -1064,9 +1076,7 @@ static void requestTransition(tunnel_t *self, line_t *line, slot_transition_t re
             slot->close = true;
         return;
     }
-    if (UNLIKELY(request == kTransitionTransparent &&
-                 (self == line->creator || ! self->next || lineNeighbor(line, self, true) != self->next ||
-                  ! lineNeighbor(line, self, false))))
+    if (UNLIKELY(request == kTransitionTransparent && ! canMakeTransparent(self, line)))
     {
         LOGF("Only a middle relay can become transparent");
         abortProgramNow(1);
@@ -1194,7 +1204,7 @@ static void completeClose(tunnel_t *self, line_t *line)
         finishSide(self, line, ! slot->finish_upstream, true, kLineFailureNone);
     else if (! slot->cancel_drain)
     {
-        // A transport can terminate here with an unused configured next hop.
+        // An earlier Finish can win before the selected successor's Init.
         // Only a Finish actually received here can fulfill an observation.
         tunnel_t *peer = lineNeighbor(line, self, slot->finish_upstream);
         if (! peer || freshSlot(line, peer))

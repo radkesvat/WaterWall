@@ -285,8 +285,8 @@ void lineUnref(line_t *l)
     }
     assert(! l->dispatch_queue && ! l->dispatch_link.next && ! l->dispatch_link.prev && ! l->servicing);
     assert(lineRunnableEventCount(l) == 0 && l->backlog_count == 0 && l->close_item == NULL &&
-           l->selected_route == NULL && l->pending_init == NULL && l->default_budget.used.charge == 0 &&
-           l->directions[0].queued.charge == 0 && l->directions[1].queued.charge == 0 && ! l->blocked_inputs);
+           l->pending_init == NULL && l->default_budget.used.charge == 0 && l->directions[0].queued.charge == 0 &&
+           l->directions[1].queued.charge == 0 && ! l->blocked_inputs);
 
     assert(l->progress_slots.next == NULL || list_empty(&l->progress_slots));
 
@@ -294,7 +294,7 @@ void lineUnref(line_t *l)
      * Pool zero is therefore stable allocator metadata even when the line's
      * routing owner differs. It also avoids indexing by pseudo/invalid TLS. */
     generic_pool_t *const provenance_pool = l->pools[0];
-    // Phase bytes survive retirement. Transport, dispatch slots and protocol storage must be clear.
+    // Only phases can survive logical death. Check transports, links, dispatch slots and protocol storage.
     debugAssertZeroBuf(l->slot_storage + l->slot_count,
                        genericpoolGetItemSize(provenance_pool) - offsetof(line_t, slot_storage) - l->slot_count);
 

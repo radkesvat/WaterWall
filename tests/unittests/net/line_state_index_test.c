@@ -212,8 +212,8 @@ static void testDenseSlots(void)
         require(! lineIsFallback(line) && ! lineHasPeerWriteShutdown(line),
                 "new or recycled line inherited fallback or peer write-shutdown state");
         require(! line->watch_eof_while_paused, "new or recycled line inherited an adapter request");
-        require(line->selected_route == NULL && line->pending_init == NULL && ! line->aborting,
-                "new or recycled line inherited a route or pending dispatch state");
+        require(line->pending_init == NULL && ! line->aborting,
+                "new or recycled line inherited pending dispatch state");
         require(lineGetMark(line) == NULL && ! line->is_packet_line, "new normal line inherited a mark or packet role");
         require(sizeof(line->allocation_refs) == sizeof(uint32_t) && atomicLoadU32Relaxed(&line->allocation_refs) == 1,
                 "new line did not start with one 32-bit reference");
@@ -298,13 +298,18 @@ static void testSizeLimits(void)
     require(lineStateOffset(0) == sizeof(line_t), "raw lines reserved slots without a chain");
     for (uint16_t count = 0; count <= kMaxChainLen; ++count)
     {
-        const size_t metadata_end = offsetof(line_t, slot_storage) + 2U * count;
+        const size_t bytes_end    = offsetof(line_t, slot_storage) + 2U * count;
+        const size_t route        = lineRouteOffset(count);
+        const size_t route_align  = _Alignof(line_route_slot_t);
+        const size_t metadata_end = route + count * sizeof(line_route_slot_t);
         const size_t slots        = lineDispatchSlotOffset(count);
         const size_t alignment    = _Alignof(line_dispatch_slot_t);
         const size_t end          = slots + count * sizeof(line_dispatch_slot_t);
         const size_t start        = lineStateOffset(count);
+        require(route >= bytes_end && route - bytes_end < route_align && route % route_align == 0,
+                "selected links overlap phase or transport bytes or are misaligned");
         require(slots >= metadata_end && slots - metadata_end < alignment && slots % alignment == 0,
-                "inline slots overlap phase or transport bytes or are misaligned");
+                "dispatch slots overlap line metadata or are misaligned");
         require(start >= end && start - end < kCpuLineCacheSize && start % kCpuLineCacheSize == 0,
                 "runtime slots overlap protocol state or have excessive padding");
         require(tunnelchainTryComputeLineItemSize(32, count, &value) && value == start + kCpuLineCacheSize,

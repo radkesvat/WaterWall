@@ -136,7 +136,7 @@ static inline void dispatchUnlink(struct list_node *node)
 
 static inline size_t lineDispatchSlotOffset(uint16_t slot_count)
 {
-    return ALIGN2(offsetof(line_t, slot_storage) + 2U * slot_count, _Alignof(line_dispatch_slot_t));
+    return ALIGN2(lineSlotMetadataEnd(slot_count), _Alignof(line_dispatch_slot_t));
 }
 
 static inline line_dispatch_slot_t *dispatchSlot(line_t *line, const tunnel_t *t)

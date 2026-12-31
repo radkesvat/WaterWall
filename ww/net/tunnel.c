@@ -70,7 +70,7 @@ void tunnelDefaultUpstreamFinish(tunnel_t *self, line_t *line)
  * while the chosen entry is waiting to attach. */
 input_result_t tunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, input_t *input)
 {
-    assert(self->next != NULL || (! line->is_packet_line && lineNeighbor(line, self, true) != NULL));
+    assert(line->is_packet_line ? self->next != NULL : lineNeighbor(line, self, true) != NULL);
     discard self;
     discard line;
     inputForward(input);
@@ -80,14 +80,14 @@ input_result_t tunnelDefaultUpstreamPayload(tunnel_t *self, line_t *line, input_
 // Default upstream pause function
 void tunnelPacketDefaultUpstreamPause(tunnel_t *self, line_t *line)
 {
-    assert(self->next != NULL || (! line->is_packet_line && lineNeighbor(line, self, true) != NULL));
+    assert(self->next != NULL);
     tunnelPacketNextUpstreamPause(self, line);
 }
 
 // Default upstream resume function
 void tunnelPacketDefaultUpstreamResume(tunnel_t *self, line_t *line)
 {
-    assert(self->next != NULL || (! line->is_packet_line && lineNeighbor(line, self, true) != NULL));
+    assert(self->next != NULL);
     tunnelPacketNextUpstreamResume(self, line);
 }
 
@@ -103,7 +103,7 @@ void tunnelDefaultDownstreamInit(tunnel_t *self, line_t *line)
 // Default downstream establishment function
 void tunnelDefaultDownstreamEst(tunnel_t *self, line_t *line)
 {
-    assert(self->prev != NULL || line->selected_route != NULL);
+    assert(line->is_packet_line ? self->prev != NULL : lineNeighbor(line, self, false) != NULL);
     tunnelPrevDownstreamEst(self, line);
 }
 
@@ -117,7 +117,7 @@ void tunnelDefaultDownstreamFinish(tunnel_t *self, line_t *line)
 // Default downstream payload function
 input_result_t tunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, input_t *input)
 {
-    assert(self->prev != NULL || line->selected_route != NULL);
+    assert(line->is_packet_line ? self->prev != NULL : lineNeighbor(line, self, false) != NULL);
     discard self;
     discard line;
     inputForward(input);
@@ -127,14 +127,14 @@ input_result_t tunnelDefaultDownstreamPayload(tunnel_t *self, line_t *line, inpu
 // Default downstream pause function
 void tunnelPacketDefaultDownstreamPause(tunnel_t *self, line_t *line)
 {
-    assert(self->prev != NULL || line->selected_route != NULL);
+    assert(self->prev != NULL);
     tunnelPacketPrevDownstreamPause(self, line);
 }
 
 // Default downstream resume function
 void tunnelPacketDefaultDownstreamResume(tunnel_t *self, line_t *line)
 {
-    assert(self->prev != NULL || line->selected_route != NULL);
+    assert(self->prev != NULL);
     tunnelPacketPrevDownstreamResume(self, line);
 }
 

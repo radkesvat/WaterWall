@@ -568,9 +568,9 @@ static inline bool tunnelIsTransparentForLine(const tunnel_t *t, const line_t *l
     return lineSlotPhase(line, t) == kLineSlotTransparent;
 }
 
-/* Inspect the actual normal-line hop, including transparent slots and
- * selected merges. Attachment alone does not establish Payload admission
- * or delivery. In-tree accounting uses tunnelSubmitPayload for admission. */
+/* Inspect the neighbor selected at Init, including transparent slots and
+ * merges. An unselected edge or a receiver still awaiting Init returns
+ * false. Attachment alone does not establish Payload admission or delivery. */
 bool tunnelNeighborIsAttached(tunnel_t *self, line_t *line, bool upstream);
 
 /* Start the ordinary close deadline now when a bridge has received EOF

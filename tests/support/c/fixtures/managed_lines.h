@@ -80,10 +80,10 @@ static inline void twfReleaseObservedLine(line_t *line)
 {
     twfRequire(! lineIsAlive(line), "line survived close");
     twfRequire(lineRunnableEventCount(line) == 0 && line->backlog_count == 0, "queued work survived close");
-    twfRequire(line->selected_route == NULL && line->pending_init == NULL, "line retained route or Init metadata");
+    twfRequire(line->pending_init == NULL, "line retained a pending Init");
     twfRequireEqualU32(atomicLoadU32Relaxed(&line->allocation_refs), 1, "expected only the observer reference");
     generic_pool_t *pool = line->pools[lineGetWID(line)];
-    // Retired slots keep their identity after all protocol storage is clear.
+    // Only phase bytes may survive. Check every transport, route link, dispatch slot and protocol reservation.
     const size_t size  = genericpoolGetItemSize(pool);
     const size_t start = offsetof(line_t, slot_storage) + line->slot_count;
     twfRequire(start <= size, "runtime slots exceed the line allocation");
