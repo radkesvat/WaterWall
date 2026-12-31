@@ -5,7 +5,7 @@ enum
     kStatusMaximumBodySize = 4096
 };
 
-static const char *boolean(bool value)
+static const char *statusBoolean(bool value)
 {
     return value ? "true" : "false";
 }
@@ -190,7 +190,7 @@ static api_result_t statusApi(tunnel_t *t, sbuf_t *message, const node_api_call_
             return (api_result_t) {.result_code = kApiResultError};                                                    \
         used += (size_t) written;                                                                                      \
     } while (0)
-#define BOOL(field) APPEND(",\"" #field "\":%s", boolean(snapshot.field))
+#define BOOL(field) APPEND(",\"" #field "\":%s", statusBoolean(snapshot.field))
 #define U64(field)  APPEND(",\"" #field "\":\"%" PRIu64 "\"", snapshot.field)
 #define STATUS_OPTIONAL(name, valid, value)                                                                            \
     do                                                                                                                 \
