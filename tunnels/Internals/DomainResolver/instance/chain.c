@@ -148,8 +148,7 @@ static bool describeDnsEgress(tunnel_t *t, topology_t *graph, domainresolver_tst
         }
     }
 
-    // Only the independent DNS edge requires L4. The application's own
-    // prev and next can still carry packets.
+    // Validate the DNS route separately from the application's solved layer.
     return domainresolverDnsEntrySupportsTransport(target) && topologyDependency(graph, t, ts->dns_head) &&
            topologyConnect(graph, ts->dns_head, target, &ts->dns_egress);
 }
@@ -177,14 +176,27 @@ bool domainresolverTunnelDescribe(tunnel_t *t, topology_t *graph)
 bool domainresolverTunnelValidateTopology(const tunnel_t *t)
 {
     const domainresolver_tstate_t *ts = tunnelGetConstState(t);
-    if (! ts->resolve || ts->mode == kDomainResolverModeNative)
+    if (! ts->resolve)
         return true;
 
     const tunnel_chain_t *chain = t->chain;
-    assert(chain->layer_solution_ready && ts->dns_egress != NULL && ts->dns_egress->chain == chain);
-    if (tunnelchainGetResolvedPrevLayer(chain, ts->dns_egress->chain_index) != kLayerDomainL4)
+    assert(chain->layer_solution_ready);
+    if (ts->mode != kDomainResolverModeNative)
     {
-        LOGF("DomainResolver: DNS egress must provide a layer-4 transport edge");
+        assert(ts->dns_egress != NULL && ts->dns_egress->chain == chain);
+        if (tunnelchainGetResolvedPrevLayer(chain, ts->dns_egress->chain_index) != kLayerDomainL4)
+        {
+            LOGF("DomainResolver: DNS egress must provide a layer-4 transport edge");
+            return false;
+        }
+    }
+
+    // A shared packet line has no per-flow destination. Even a seeded lookup
+    // can fail and send Finish to a permanent packet endpoint.
+    if (ts->embedded_owner == NULL && tunnelchainGetResolvedPrevLayer(chain, t->chain_index) == kLayerDomainL3)
+    {
+        LOGF("DomainResolver: standalone resolution requires a layer-4 application edge at node \"%s\"",
+             configPolicyDiagnostic(t->node->name));
         return false;
     }
     return true;

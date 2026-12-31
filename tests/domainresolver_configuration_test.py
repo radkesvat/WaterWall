@@ -73,6 +73,34 @@ def consumer_config(kind, policy="omitted", extra=None):
     return nodes
 
 
+def packet_configuration(binary):
+    # The same chain contains a normal TCP line before the bridge and a
+    # shared worker packet line after it. Only the former can carry a per-flow destination.
+    nodes = consumer_config("ConnectionToPackets")
+    nodes[0]["next"] = "resolve"
+    nodes.append(node("resolve", "DomainResolver", {}, "consumer"))
+    run(binary, "mixed-normal-resolver", nodes, valid=True)
+
+    # BlackHole accepts both layers. An independent L4 DNS route cannot
+    # supply an application destination for the bridge's packet Init.
+    application_error = "standalone resolution requires a layer-4 application edge"
+    servers = ["127.0.0.1:53"]
+    cases = (
+        ("disabled", {"resolve": False}, None),
+        ("native", {}, application_error),
+        ("direct", {"mode": "direct", "servers": servers}, application_error),
+        ("separate-dns", {"mode": "chain", "servers": servers, "dns-next": "dns-out"}, application_error),
+        ("shared-dns", {"mode": "chain", "servers": servers}, "DNS egress must provide a layer-4 transport edge"),
+    )
+    for label, settings, refusal in cases:
+        nodes = consumer_config("ConnectionToPackets")
+        nodes[1]["next"] = "resolve"
+        nodes.append(node("resolve", "DomainResolver", settings, "app-out"))
+        if "dns-next" in settings:
+            nodes.append(connector("dns-out"))
+        run(binary, "packet-" + label, nodes, valid=refusal is None, diagnostic_name=refusal)
+
+
 def embedded_configuration(binary, consumers):
     for kind in consumers:
         for label, policy in (("omitted", "omitted"), ("disabled", {"resolve": False}),
@@ -114,13 +142,7 @@ def embedded_configuration(binary, consumers):
                                                                                     "strategy": "prefer-ipv4"}),
             diagnostic_name="ConnectionToPackets")
 
-        # BlackHole accepts both layers, so only the solved application edge
-        # can expose an invalid shared DNS route before worker startup.
-        nodes = consumer_config("ConnectionToPackets")
-        nodes[1]["next"] = "resolve"
-        settings = {"mode": "chain", "servers": ["127.0.0.1:53"]}
-        nodes.append(node("resolve", "DomainResolver", settings, "app-out"))
-        run(binary, "packet-shared-dns", nodes, diagnostic_name="DNS egress must provide a layer-4 transport edge")
+        packet_configuration(binary)
 
     if "Router" in consumers:
         shared = {"resolve": True, "mode": "chain", "servers": ["127.0.0.1:53"]}

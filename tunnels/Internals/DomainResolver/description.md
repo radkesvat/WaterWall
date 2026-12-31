@@ -29,6 +29,14 @@ before the node that needs the resolved address:
 TcpListener -> Socks5Server -> DomainResolver -> application next
 ```
 
+Place an enabled standalone `DomainResolver` on the TCP or UDP side of
+a packet bridge. For example, put it before `ConnectionToPackets`.
+Startup rejects it on the layer-3 packet side in every DNS mode, even
+with a separate `dns-next` or a packet-mode `TesterClient` that sets
+`dest-context`. The shared packet line has no per-flow destination.
+Setting `"resolve": false` allows pass-through without a lookup.
+Nodes with built-in DNS support use their own `dns-behaviour` settings.
+
 ## Minimal practical example
 
 Node fragment; define the referenced neighbors and peers in the same deployment.
