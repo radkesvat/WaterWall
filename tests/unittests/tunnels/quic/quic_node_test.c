@@ -197,7 +197,9 @@ static void setupQuicPath(est_fixture_t *f, bool client, uint32_t max_bytes, uin
     }
 #endif
     twfRequire(metadata->createHandle != NULL, "QUIC fixture requested a disabled node");
-    twfRequire(metadata->layer_group == kNodeLayer4 && metadata->can_have_prev && metadata->can_have_next &&
+    twfRequire(metadata->layer_group == kNodeLayer4 &&
+                   metadata->layer_group_prev_node == (client ? kNodeLayer4Stream : kNodeLayer4Datagram) &&
+                   metadata->layer_group_next_node == (client ? kNodeLayer4Datagram : kNodeLayer4Stream) &&
                    (metadata->flags & kNodeFlagBlocksSplice) != 0 && metadata->required_padding_left == 0,
                "QUIC node metadata changed its layer, adjacency, splice or padding contract");
     cJSON *json = metadata->node_settings_json = cJSON_CreateObject();

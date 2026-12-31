@@ -234,22 +234,18 @@ static void openLine(const char *settings)
                                      .flags                 = kNodeFlagChainEnd | kNodeFlagSupportsSplice,
                                      .layer_group           = kNodeLayer4,
                                      .layer_group_prev_node = kNodeLayer4Stream,
-                                     .layer_group_next_node = kNodeLayerNone,
-                                     .can_have_prev         = true};
+                                     .layer_group_next_node = kNodeLayerNone};
     helper_node          = (node_t) {.type                  = (char *) "transport-helper",
                                      .flags                 = kNodeFlagSupportsSplice,
                                      .required_padding_left = 64,
                                      .layer_group           = kNodeLayer4,
                                      .layer_group_prev_node = kNodeLayer4Stream,
-                                     .layer_group_next_node = kNodeLayer4Stream,
-                                     .can_have_prev         = true,
-                                     .can_have_next         = true};
+                                     .layer_group_next_node = kNodeLayer4Stream};
     static node_t source = {.type                  = (char *) "Source",
                             .flags                 = kNodeFlagChainHead | kNodeFlagSupportsSplice,
                             .layer_group           = kNodeLayer4,
                             .layer_group_prev_node = kNodeLayerNone,
-                            .layer_group_next_node = kNodeLayer4Stream,
-                            .can_have_next         = true};
+                            .layer_group_next_node = kNodeLayer4Stream};
     source.hash_next     = tls_node.hash_name;
     previous             = tunnelCreate(&source, 0, 0);
     twfRequire(previous != NULL, "source constructor failed");

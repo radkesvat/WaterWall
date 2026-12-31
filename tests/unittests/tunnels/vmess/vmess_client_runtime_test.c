@@ -484,7 +484,8 @@ static void begin(cJSON *settings, bool udp)
     }
     f.node = nodeVmessClientGet();
     twfRequire(f.node.flags == kNodeFlagBlocksSplice && f.node.required_padding_left == 0 &&
-                   f.node.layer_group == kNodeLayer4 && f.node.can_have_prev && f.node.can_have_next,
+                   f.node.layer_group == kNodeLayer4 && f.node.layer_group_prev_node == kNodeLayer4 &&
+                   f.node.layer_group_next_node == kNodeLayer4Stream,
                "client metadata violates topology or ordinary-buffer contract");
     f.node.node_settings_json = settings;
     f.client                  = vmessclientTunnelCreate(&f.node);

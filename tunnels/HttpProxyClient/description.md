@@ -468,8 +468,6 @@ for each chunk-size line including extensions, and 16384 bytes or
 | Property | Value |
 | --- | --- |
 | Node flags | `kNodeFlagSupportsSplice` |
-| `can_have_prev` | `true` |
-| `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer4` |
 | `layer_group_prev_node` | `kNodeLayer4Stream` |
 | `layer_group_next_node` | `kNodeLayer4Stream` |

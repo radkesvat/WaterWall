@@ -229,6 +229,14 @@ static bool validSideMask(enum node_layer_group group, enum node_layer_group sam
     return validLayerBase(group & ~opposite);
 }
 
+// A neighbor can appear in a diagnostic before its own descriptor is checked.
+static const char *nodeLabel(const node_t *node)
+{
+    if (node == NULL)
+        return "unnamed";
+    return node->name != NULL ? node->name : (node->type != NULL ? node->type : "unnamed");
+}
+
 bool nodeLayerValidateNodeMetadata(const node_t *node, node_layer_solver_status_t *status)
 {
     if (node == NULL)
@@ -241,7 +249,7 @@ bool nodeLayerValidateNodeMetadata(const node_t *node, node_layer_solver_status_
         return false;
     }
 
-    const char *name = node->name != NULL ? node->name : (node->type != NULL ? node->type : "unnamed");
+    const char *name = nodeLabel(node);
 
     const enum node_layer_group lg = node->layer_group;
     if (lg != kNodeLayerNone && ! validLayerBase(lg))
@@ -328,33 +336,6 @@ bool nodeLayerValidateNodeMetadata(const node_t *node, node_layer_solver_status_
         return false;
     }
 
-    // 4. Capability / mask consistency
-    if (! node->can_have_next && req_next != kNodeLayerNone)
-    {
-        if (status != NULL)
-        {
-            status->code           = kNodeLayerSolverErrMetadataShape;
-            status->primary_tunnel = node->instance;
-            snprintf(status->message, sizeof(status->message),
-                     "node (\"%s\") specifies can_have_next = false but specifies layer_group_next_node != kNodeLayerNone",
-                     name);
-        }
-        return false;
-    }
-
-    if (! node->can_have_prev && req_prev != kNodeLayerNone)
-    {
-        if (status != NULL)
-        {
-            status->code           = kNodeLayerSolverErrMetadataShape;
-            status->primary_tunnel = node->instance;
-            snprintf(status->message, sizeof(status->message),
-                     "node (\"%s\") specifies can_have_prev = false but specifies layer_group_prev_node != kNodeLayerNone",
-                     name);
-        }
-        return false;
-    }
-
     return true;
 }
 
@@ -403,7 +384,7 @@ bool nodeLayerSolveChain(tunnel_chain_t *chain, node_layer_solver_status_t *stat
             return false;
         }
 
-        const char *name = t->node->name != NULL ? t->node->name : t->node->type;
+        const char *name = nodeLabel(t->node);
 
         if (t->next == NULL && t->prev == NULL && ! (t->node->flags & kNodeFlagNoChain))
         {
@@ -430,35 +411,7 @@ bool nodeLayerSolveChain(tunnel_chain_t *chain, node_layer_solver_status_t *stat
             return false;
         }
 
-        if (t->next != NULL && ! t->node->can_have_next)
-        {
-            if (status != NULL)
-            {
-                status->code             = kNodeLayerSolverErrStructural;
-                status->primary_tunnel   = t;
-                status->secondary_tunnel = t->next;
-                snprintf(status->message, sizeof(status->message),
-                         "node (\"%s\") has next node (\"%s\") but specifies can_have_next = false",
-                         name, t->next->node != NULL ? t->next->node->name : "unnamed");
-            }
-            return false;
-        }
-
-        if (t->prev != NULL && ! t->node->can_have_prev)
-        {
-            if (status != NULL)
-            {
-                status->code             = kNodeLayerSolverErrStructural;
-                status->primary_tunnel   = t;
-                status->secondary_tunnel = t->prev;
-                snprintf(status->message, sizeof(status->message),
-                         "node (\"%s\") has previous node (\"%s\") but specifies can_have_prev = false",
-                         name, t->prev->node != NULL ? t->prev->node->name : "unnamed");
-            }
-            return false;
-        }
-
-        if (t->next == NULL && ! (t->node->flags & kNodeFlagChainEnd) && ! (t->node->flags & kNodeFlagNoChain))
+        if (t->next == NULL && t->prev != NULL && ! (t->node->flags & kNodeFlagChainEnd))
         {
             if (status != NULL)
             {
@@ -470,7 +423,7 @@ bool nodeLayerSolveChain(tunnel_chain_t *chain, node_layer_solver_status_t *stat
             return false;
         }
 
-        if (t->prev == NULL && ! (t->node->flags & kNodeFlagChainHead) && ! (t->node->flags & kNodeFlagNoChain))
+        if (t->prev == NULL && t->next != NULL && ! (t->node->flags & kNodeFlagChainHead))
         {
             if (status != NULL)
             {
@@ -490,9 +443,11 @@ bool nodeLayerSolveChain(tunnel_chain_t *chain, node_layer_solver_status_t *stat
                 status->code             = kNodeLayerSolverErrStructural;
                 status->primary_tunnel   = t;
                 status->secondary_tunnel = t->next;
-                snprintf(status->message, sizeof(status->message),
+                snprintf(status->message,
+                         sizeof(status->message),
                          "node (\"%s\") next node (\"%s\") is not in the same assembled chain",
-                         name, t->next->node != NULL ? t->next->node->name : "unnamed");
+                         name,
+                         nodeLabel(t->next->node));
             }
             return false;
         }
@@ -504,9 +459,11 @@ bool nodeLayerSolveChain(tunnel_chain_t *chain, node_layer_solver_status_t *stat
                 status->code             = kNodeLayerSolverErrStructural;
                 status->primary_tunnel   = t;
                 status->secondary_tunnel = t->prev;
-                snprintf(status->message, sizeof(status->message),
+                snprintf(status->message,
+                         sizeof(status->message),
                          "node (\"%s\") previous node (\"%s\") is not in the same assembled chain",
-                         name, t->prev->node != NULL ? t->prev->node->name : "unnamed");
+                         name,
+                         nodeLabel(t->prev->node));
             }
             return false;
         }
@@ -524,7 +481,7 @@ bool nodeLayerSolveChain(tunnel_chain_t *chain, node_layer_solver_status_t *stat
                          "node (\"%s\") is linked to next node (\"%s\") but specifies layer_group_next_node = "
                          "kNodeLayerNone",
                          name,
-                         t->next->node->name);
+                         nodeLabel(t->next->node));
             }
             return false;
         }
@@ -541,7 +498,7 @@ bool nodeLayerSolveChain(tunnel_chain_t *chain, node_layer_solver_status_t *stat
                          "node (\"%s\") is linked to previous node (\"%s\") but specifies layer_group_prev_node = "
                          "kNodeLayerNone",
                          name,
-                         t->prev->node->name);
+                         nodeLabel(t->prev->node));
             }
             return false;
         }

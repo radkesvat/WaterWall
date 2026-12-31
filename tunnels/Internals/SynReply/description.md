@@ -90,7 +90,6 @@ The capture of the reply is the success criterion. The sink also consumes the cl
 | --- | --- |
 | `type` | `SynReply` |
 | `flags` | `0` (no flags set) |
-| `can_have_prev` / `can_have_next` | `true` / `true` |
 | `layer_group` | `kNodeLayer3` |
 | `layer_group_prev_node` / `layer_group_next_node` | `kNodeLayer3` / `kNodeLayer3` |
 | `required_padding_left` | `0` bytes |

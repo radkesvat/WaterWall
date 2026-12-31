@@ -215,15 +215,12 @@ Source-backed values from `instance/node.c` and the shared framing constants:
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagSupportsSplice` |
-| `can_have_prev` | `true` |
-| `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer4` |
 | `layer_group_prev_node` | `kNodeLayer4Stream` |
 | `layer_group_next_node` | `kNodeLayer4Stream` |
 | `required_padding_left` | `24` bytes (`kStripeHeaderSize`) |
 
-`can_have_next` describes topology capability; this node's constructor requires
-`next`. Its internal PipeTunnel preserves splice capability and handles worker
+The constructor requires `next`. Its internal PipeTunnel preserves splice capability and handles worker
 handoff without changing the configured node's layer requirements or
 application-side `next`. Both directions accept ordinary, pipe-backed splice,
 and mixed input. DATA can retain its private pipe through framing, reordering,

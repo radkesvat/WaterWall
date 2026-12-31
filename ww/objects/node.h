@@ -128,7 +128,9 @@ enum node_flags
     kNodeFlagHandlesPacketHeadInit = (1 << 12),
     // On normal streams, neither direction needs Payload locally once
     // the reader beyond this relay has permanently closed.
-    kNodeFlagStreamRelay = (1 << 13)
+    kNodeFlagStreamRelay = (1 << 13),
+    // Prefer large TCP socket buffers throughout the chain when settings are omitted.
+    kNodeFlagPreferLargeTcpBuffers = (1 << 14)
 };
 
 enum node_layer_group
@@ -268,24 +270,9 @@ struct node_s
     enum node_layer_group layer_group;
     enum node_layer_group layer_group_next_node;
     enum node_layer_group layer_group_prev_node;
-    bool                  can_have_next;
-    bool                  can_have_prev;
-    bool                  is_adapter;
 
     tunnel_t *instance;
 };
-
-/**
- * @brief Check if node is implemented as an adapter endpoint.
- *
- * @param node Node definition.
- * @return true Node is an adapter.
- * @return false Node is not an adapter.
- */
-static inline bool nodeIsAdapter(node_t *node)
-{
-    return node->is_adapter;
-}
 
 /**
  * @brief Check whether node has no configured next node.

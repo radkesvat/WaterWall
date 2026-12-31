@@ -256,15 +256,15 @@ static void testFreeBindBoundaries(void)
 }
 #endif
 
-static void testBuffers(bool tune_enabled, bool client, bool server, unsigned send_option, unsigned recv_option,
-                        int default_size)
+static void testBuffers(bool tune_enabled, bool prefer_large, unsigned send_option, unsigned recv_option)
 {
     GSTATE.tcp_tune_enabled = tune_enabled;
+    const int default_size  = prefer_large ? kDefaultLargeSocketBufferSize : 0;
     /* Zero is omitted; the remaining values model explicit false, true and an integer. */
     const int      configured_sizes[]  = {0, 0, kDefaultLargeSocketBufferSize, 131072};
     const int      destination_sizes[] = {0, 0, kDefaultLargeSocketBufferSize, 65536};
     node_t         node                = {.type = (char *) "TcpConnector"};
-    tunnel_chain_t chain               = {.mux_client_tunnel_present = client, .mux_server_tunnel_present = server};
+    tunnel_chain_t chain               = {.prefer_large_tcp_buffers = prefer_large};
     tunnel_t      *t                   = tunnelCreate(&node, sizeof(tcpconnector_tstate_t), 0);
     require(t != NULL, "failed to allocate connector fixture");
     t->chain                     = &chain;
@@ -449,18 +449,15 @@ static void testDnsPolicyDestinations(void)
 int main(void)
 {
     testCaseSet("tcpconnector_mux_buffers_test");
-    const int default_sizes[] = {
-        0, kDefaultLargeSocketBufferSize, kDefaultLargeSocketBufferSize, kDefaultLargeSocketBufferSize};
     for (unsigned tune = 0; tune < 2; ++tune)
     {
-        for (unsigned mux = 0; mux < 4; ++mux)
+        for (unsigned prefer_large = 0; prefer_large < 2; ++prefer_large)
         {
             for (unsigned send_option = 0; send_option < 4; ++send_option)
             {
                 for (unsigned recv_option = 0; recv_option < 4; ++recv_option)
                 {
-                    testBuffers(
-                        tune != 0, (mux & 1U) != 0, (mux & 2U) != 0, send_option, recv_option, default_sizes[mux]);
+                    testBuffers(tune != 0, prefer_large != 0, send_option, recv_option);
                 }
             }
         }

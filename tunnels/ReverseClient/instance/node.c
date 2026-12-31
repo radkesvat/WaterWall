@@ -16,8 +16,6 @@ node_t nodeReverseClientGet(void)
              .layer_group           = kNodeLayer4,
              .layer_group_next_node = kNodeLayer4Stream,
              .layer_group_prev_node = kNodeLayer4Stream,
-             .can_have_next         = true,
-             .can_have_prev         = true,
     };
     return node_reverseclient;
 }

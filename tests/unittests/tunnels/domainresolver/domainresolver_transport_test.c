@@ -1188,8 +1188,7 @@ static void testDedicatedHead(tunnel_t *application, const asyncdns_options_t *o
                              .flags                 = kNodeFlagChainHead,
                              .layer_group           = kNodeLayer4,
                              .layer_group_next_node = kNodeLayer4,
-                             .layer_group_prev_node = kNodeLayerNone,
-                             .can_have_next         = true};
+                             .layer_group_prev_node = kNodeLayerNone};
     tunnel_t *source      = tunnelCreate(&source_node, 0, 0);
     twfRequire(source != NULL, "failed to create lookup source");
     source->fnEstD = ignoreNotification;
@@ -1214,8 +1213,7 @@ static void testDedicatedHead(tunnel_t *application, const asyncdns_options_t *o
                                             .flags                 = kNodeFlagChainEnd,
                                             .layer_group           = kNodeLayer4,
                                             .layer_group_prev_node = kNodeLayer4,
-                                            .layer_group_next_node = kNodeLayerNone,
-                                            .can_have_prev         = true};
+                                            .layer_group_next_node = kNodeLayerNone};
     ts->dns_connector           = tunnelCreate(&ts->dns_connector_node, 0, 0);
     twfRequire(ts->dns_connector != NULL, "failed to create the DNS branch egress");
     ts->dns_connector_node.instance = ts->dns_connector;
@@ -1322,8 +1320,7 @@ int main(int argc, char **argv)
                           .flags                 = kNodeFlagChainEnd,
                           .layer_group           = kNodeLayer4,
                           .layer_group_prev_node = kNodeLayer4,
-                          .layer_group_next_node = kNodeLayerNone,
-                          .can_have_prev         = true};
+                          .layer_group_next_node = kNodeLayerNone};
     tunnel_t *next     = tunnelCreate(&app_node, 0, 0);
     twfRequire(resolver != NULL && next != NULL, "failed to create fixture tunnels");
     tunnelBind(resolver, next);

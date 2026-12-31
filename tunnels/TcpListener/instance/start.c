@@ -8,7 +8,7 @@ void tcplistenerTunnelOnStart(tunnel_t *t)
     const tunnel_chain_t *chain   = tunnelGetChain(t);
     bool                  changed = false;
 
-    if (chain->mux_client_tunnel_present || chain->mux_server_tunnel_present)
+    if (chain->prefer_large_tcp_buffers)
     {
         if (! state->send_buffer_size_set)
         {

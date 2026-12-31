@@ -2,30 +2,16 @@
 
 #include "loggers/network_logger.h"
 
-static bool tcpudpconnectorConfigureChildNode(node_t *child, node_t template_node, const node_t *owner,
-                                              const char *suffix, cJSON *settings)
-{
-    if (! nodeConfigureChild(child, template_node, owner, suffix, settings))
-    {
-        return false;
-    }
-
-    child->can_have_next = false;
-    return true;
-}
-
 static bool tcpudpconnectorCreateChildTunnels(tunnel_t *t, node_t *node)
 {
     tcpudpconnector_tstate_t *ts = tunnelGetState(t);
 
-    if (! tcpudpconnectorConfigureChildNode(
-            &ts->tcp_node, nodeTcpConnectorGet(), node, ".tcp-connector", ts->child_settings))
+    if (! nodeConfigureChild(&ts->tcp_node, nodeTcpConnectorGet(), node, ".tcp-connector", ts->child_settings))
     {
         LOGF("TcpUdpConnector: failed to configure internal TcpConnector node");
         return false;
     }
-    if (! tcpudpconnectorConfigureChildNode(
-            &ts->udp_node, nodeUdpConnectorGet(), node, ".udp-connector", ts->child_settings))
+    if (! nodeConfigureChild(&ts->udp_node, nodeUdpConnectorGet(), node, ".udp-connector", ts->child_settings))
     {
         LOGF("TcpUdpConnector: failed to configure internal UdpConnector node");
         return false;
@@ -71,8 +57,6 @@ static bool tcpudpconnectorCreateDnsProvider(tunnel_t *t, node_t *node)
                              ts->resolver_settings))
         return false;
     ts->resolver_node.flags |= kNodeFlagNoChain;
-    ts->resolver_node.can_have_prev         = false;
-    ts->resolver_node.can_have_next         = false;
     ts->resolver_node.layer_group           = kNodeLayer4;
     ts->resolver_node.layer_group_prev_node = kNodeLayerNone;
     ts->resolver_node.layer_group_next_node = kNodeLayerNone;

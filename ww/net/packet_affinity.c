@@ -478,9 +478,7 @@ tunnel_t *flowAffinityTunnelCreate(flow_affinity_direction_t direction)
                                                           .hash_type             = calcHashBytes("FlowAffinity", sizeof("FlowAffinity") - 1),
                                                           .layer_group           = kNodeLayer3,
                                                           .layer_group_prev_node = kNodeLayer3,
-                                                          .layer_group_next_node = kNodeLayer3,
-                                                          .can_have_prev         = true,
-                                                          .can_have_next         = true};
+                                                          .layer_group_next_node = kNodeLayer3};
     t->node                                   = &state->node;
     state->node.instance                      = t;
     state->affinity                           = packetAffinityCreate(

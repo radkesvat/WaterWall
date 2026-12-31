@@ -88,8 +88,7 @@ static tunnel_t *openFixture(bool combined, void (*on_est)(tunnel_t *, line_t *)
                                                                .flags                 = kNodeFlagChainHead,
                                                                .layer_group           = kNodeLayer4,
                                                                .layer_group_prev_node = kNodeLayerNone,
-                                                               .layer_group_next_node = kNodeLayer4Datagram,
-                                                               .can_have_next         = true};
+                                                               .layer_group_next_node = kNodeLayer4Datagram};
     connector_node                                 = combined ? nodeTcpUdpConnectorGet() : nodeUdpConnectorGet();
     connector_node.name                            = (char *) "out";
     connector_node.node_settings_json              = cJSON_Parse(settings);

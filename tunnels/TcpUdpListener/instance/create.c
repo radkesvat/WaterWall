@@ -12,28 +12,16 @@ static void tcpudplistenerConfigureCallbacks(tunnel_t *t)
     t->onDestroy  = &tcpudplistenerTunnelDestroy;
 }
 
-static bool tcpudplistenerConfigureChildNode(node_t *child, node_t template_node, const node_t *owner,
-                                             const char *suffix)
-{
-    if (! nodeConfigureChild(child, template_node, owner, suffix, owner->node_settings_json))
-    {
-        return false;
-    }
-
-    child->can_have_prev = false;
-    return true;
-}
-
 static bool tcpudplistenerCreateChildTunnels(tunnel_t *t, node_t *node)
 {
     tcpudplistener_tstate_t *ts = tunnelGetState(t);
 
-    if (! tcpudplistenerConfigureChildNode(&ts->tcp_node, nodeTcpListenerGet(), node, ".tcp-listener"))
+    if (! nodeConfigureChild(&ts->tcp_node, nodeTcpListenerGet(), node, ".tcp-listener", node->node_settings_json))
     {
         LOGF("TcpUdpListener: failed to configure internal TcpListener node");
         return false;
     }
-    if (! tcpudplistenerConfigureChildNode(&ts->udp_node, nodeUdpListenerGet(), node, ".udp-listener"))
+    if (! nodeConfigureChild(&ts->udp_node, nodeUdpListenerGet(), node, ".udp-listener", node->node_settings_json))
     {
         LOGF("TcpUdpListener: failed to configure internal UdpListener node");
         return false;

@@ -44,8 +44,6 @@ static node_t makeInputHint(const char *type, enum node_layer_group layer)
         .layer_group           = layer,
         .layer_group_next_node = layer,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
 }
 

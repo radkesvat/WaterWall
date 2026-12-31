@@ -307,8 +307,8 @@ static void caseSettings(void)
     {
         node_t *node = &nodes[i];
         require(node->layer_group == kNodeLayer4 && node->layer_group_prev_node == kNodeLayer4Datagram &&
-                    node->layer_group_next_node == kNodeLayer4Datagram && node->can_have_prev && node->can_have_next &&
-                    (node->flags & kNodeFlagBlocksSplice) && node->required_padding_left == 0,
+                    node->layer_group_next_node == kNodeLayer4Datagram && (node->flags & kNodeFlagBlocksSplice) &&
+                    node->required_padding_left == 0,
                 "FEC must operate between ordinary datagram neighbors");
         for (size_t j = 0; j < ARRAY_SIZE(invalid); ++j)
         {

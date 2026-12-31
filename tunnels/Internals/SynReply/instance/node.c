@@ -12,7 +12,5 @@ node_t nodeSynReplyGet(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayer3,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
 }

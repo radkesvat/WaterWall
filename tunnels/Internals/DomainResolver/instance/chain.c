@@ -45,7 +45,6 @@ tunnel_t *domainresolverCreateDnsHead(tunnel_t *owner)
                   .layer_group           = kNodeLayer4,
                   .layer_group_next_node = kNodeLayer4,
                   .layer_group_prev_node = kNodeLayerNone,
-                  .can_have_next         = true,
     };
     tunnel_t *head = tunnelCreate(&ts->dns_head_node, sizeof(domainresolver_dns_head_t), 0);
     if (head == NULL)

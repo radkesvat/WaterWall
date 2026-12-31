@@ -44,8 +44,6 @@ static void testProxyServerTopology(node_t server_node, TunnelDescribeFn describ
                 .layer_group           = kNodeLayer4,
                 .layer_group_prev_node = first ? kNodeLayerNone : kNodeLayer4,
                 .layer_group_next_node = end ? kNodeLayerNone : kNodeLayer4,
-                .can_have_prev         = ! first,
-                .can_have_next         = ! end,
             };
         node->name      = names[i];
         node->hash_name = calcHashBytes(node->name, stringLength(node->name));
@@ -70,9 +68,7 @@ static void testProxyServerTopology(node_t server_node, TunnelDescribeFn describ
                             .type                  = (char *) "TestResolver",
                             .layer_group           = kNodeLayerAnything,
                             .layer_group_prev_node = kNodeLayerAnything,
-                            .layer_group_next_node = kNodeLayer4,
-                            .can_have_prev         = true,
-                            .can_have_next         = true};
+                            .layer_group_next_node = kNodeLayer4};
     tunnel_t *inlet = inlet_node.instance = tunnelCreate(&inlet_node, 0, 0);
     twfRequire(inlet != NULL, "fallback inlet allocation");
     roots[kFallback]->onDescribe                    = describeFallbackInlet;
@@ -96,7 +92,6 @@ static void testProxyServerTopology(node_t server_node, TunnelDescribeFn describ
     /* Removing just one hop must admit the same protected and fallback paths. */
     node_t *head                = &nodes[kRoots - 2];
     head->flags                 = kNodeFlagChainHead;
-    head->can_have_prev         = false;
     head->layer_group_prev_node = kNodeLayerNone;
     nodes[kOutbound].type       = (char *) "UserController";
     wwStartupContextBegin(&startup);

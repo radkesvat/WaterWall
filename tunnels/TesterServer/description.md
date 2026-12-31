@@ -355,8 +355,6 @@ selects layer 4 for stream mode or layer 3 for packet mode.
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagChainEnd` |
-| `can_have_prev` | `true` |
-| `can_have_next` | `false` |
 | `layer_group` | `kNodeLayerAnything` |
 | `layer_group_prev_node` | `kNodeLayerAnything` |
 | `layer_group_next_node` | `kNodeLayerNone` |

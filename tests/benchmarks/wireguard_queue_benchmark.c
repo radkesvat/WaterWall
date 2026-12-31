@@ -470,14 +470,12 @@ static void benchSetup(bench_env_t *env)
                                   .flags                 = kNodeFlagChainHead,
                                   .layer_group           = kNodeLayer3,
                                   .layer_group_prev_node = kNodeLayerNone,
-                                  .layer_group_next_node = kNodeLayer3,
-                                  .can_have_next         = true};
+                                  .layer_group_next_node = kNodeLayer3};
     static node_t carrier_node = {.type                  = (char *) "BenchmarkCarrierSink",
                                   .flags                 = kNodeFlagChainEnd,
                                   .layer_group           = kNodeLayer4,
                                   .layer_group_prev_node = kNodeLayer4Datagram,
-                                  .layer_group_next_node = kNodeLayerNone,
-                                  .can_have_prev         = true};
+                                  .layer_group_next_node = kNodeLayerNone};
     env->prev_sink             = tunnelCreate(&packet_node, 0, 0);
     env->carrier_sink          = tunnelCreate(&carrier_node, 0, 0);
     benchRequire(env->prev_sink != NULL && env->carrier_sink != NULL, "benchmark endpoint creation failed");

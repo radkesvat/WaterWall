@@ -817,8 +817,6 @@ Source-backed metadata:
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagChainHead` |
-| `can_have_prev` | `false` |
-| `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer4` |
 | `layer_group_prev_node` | `kNodeLayerNone` |
 | `layer_group_next_node` | `kNodeLayer4Stream` |

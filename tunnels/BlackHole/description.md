@@ -175,8 +175,6 @@ Source-backed metadata:
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagChainEnd` &#124; `kNodeFlagNoChain` &#124; `kNodeFlagSupportsSplice` |
-| `can_have_prev` | `true` |
-| `can_have_next` | `false` |
 | `layer_group` | `kNodeLayerAnything` |
 | `layer_group_prev_node` | `kNodeLayerAnything` |
 | `layer_group_next_node` | `kNodeLayerNone` |

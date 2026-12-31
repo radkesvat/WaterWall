@@ -823,7 +823,6 @@ diagnostic every five seconds across both directions, all reasons and all worker
 | --- | --- |
 | `version` | `1` |
 | node flags | `kNodeFlagNone` |
-| `can_have_prev`, `can_have_next` | `true` |
 | node and neighbour layers | `kNodeLayer3` |
 | `required_padding_left` | `61` bytes |
 | line state | none |

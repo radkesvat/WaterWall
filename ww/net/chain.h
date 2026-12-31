@@ -72,8 +72,7 @@ typedef struct tunnel_chain_s
     size_t                               input_data_limit; // Shared by both directions, excludes the control reserve.
     wid_t                                workers_count;
     bool                                 contains_packet_node : 1;
-    bool                                 mux_client_tunnel_present : 1;
-    bool                                 mux_server_tunnel_present : 1;
+    bool                                 prefer_large_tcp_buffers : 1;
     bool                                 layer_solution_ready : 1;
     bool                                 finalized : 1;
     bool                                 started : 1;

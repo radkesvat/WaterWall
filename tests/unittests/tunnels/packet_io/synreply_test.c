@@ -255,20 +255,16 @@ static void setupChain(const char *settings)
                              .layer_group           = kNodeLayer3,
                              .layer_group_next_node = kNodeLayer3,
                              .layer_group_prev_node = kNodeLayerNone,
-                             .can_have_next         = true,
                              .required_padding_left = kHeadroom};
     fixture.tail = (node_t) {.name                  = (char *) "tail",
                              .type                  = (char *) "PacketTail",
                              .flags                 = kNodeFlagChainEnd,
                              .layer_group           = kNodeLayer3,
                              .layer_group_next_node = kNodeLayerNone,
-                             .layer_group_prev_node = kNodeLayer3,
-                             .can_have_prev         = true};
+                             .layer_group_prev_node = kNodeLayer3};
     loadSettings(&fixture.node, settings);
     require(fixture.node.required_padding_left == 0 && fixture.node.layer_group == kNodeLayer3 &&
-                fixture.node.layer_group_prev_node == kNodeLayer3 &&
-                fixture.node.layer_group_next_node == kNodeLayer3 && fixture.node.can_have_prev &&
-                fixture.node.can_have_next,
+                fixture.node.layer_group_prev_node == kNodeLayer3 && fixture.node.layer_group_next_node == kNodeLayer3,
             "SynReply advertised the wrong middle-node metadata");
     fixture.prev     = packettunnelCreate(&fixture.head, 0, 0);
     fixture.synreply = fixture.node.createHandle(&fixture.node);

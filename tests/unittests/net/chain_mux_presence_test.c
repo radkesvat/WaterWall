@@ -1,6 +1,6 @@
 /*
- * Covers: chain-wide Mux flags for both the ordinary path and a side branch.
- * An independent chain in the same topology must keep its own flags.
+ * Covers: the TCP buffer preference follows node flags across both branches.
+ * A Mux type name alone must not opt in or affect an independent chain.
  * CTest: waterwall.chain_mux_presence_unit
  */
 #include "wwapi.h"
@@ -9,44 +9,36 @@
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
-static void requirePresence(const tunnel_chain_t *chain, bool client, bool server)
-{
-    require(chain->mux_client_tunnel_present == client, "incorrect MuxClient presence");
-    require(chain->mux_server_tunnel_present == server, "incorrect MuxServer presence");
-}
-
 static bool describeSelector(tunnel_t *t, topology_t *graph)
 {
     tunnel_t *alternate = *(tunnel_t **) tunnelGetState(t);
     return topologyBranch(graph, t, kTunnelLayerSideNext, alternate, NULL);
 }
 
-static node_t testNode(const char *name, const char *type, enum node_flags role)
+static node_t testNode(const char *name, const char *type, enum node_flags flags)
 {
-    const bool prev = role != kNodeFlagChainHead && role != kNodeFlagNoChain;
-    const bool next = role != kNodeFlagChainEnd && role != kNodeFlagNoChain;
+    const bool prev = (flags & (kNodeFlagChainHead | kNodeFlagNoChain)) == 0;
+    const bool next = (flags & (kNodeFlagChainEnd | kNodeFlagNoChain)) == 0;
     return (node_t) {
         .name                  = (char *) name,
         .type                  = (char *) type,
         .hash_name             = calcHashBytes(name, stringLength(name)),
-        .flags                 = role,
+        .flags                 = flags,
         .layer_group           = kNodeLayer4,
-        .can_have_prev         = prev,
-        .can_have_next         = next,
         .layer_group_prev_node = prev ? kNodeLayer4 : kNodeLayerNone,
         .layer_group_next_node = next ? kNodeLayer4 : kNodeLayerNone,
     };
 }
 
-static void testBranchFlags(unsigned primary, unsigned alternate)
+static void testBranchFlags(bool primary, bool alternate)
 {
     node_t nodes[] = {
         testNode("selector", "Selector", kNodeFlagChainHead),
-        testNode("primary-a", primary & 1U ? "MuxClient" : "Relay", kNodeFlagNone),
-        testNode("primary-b", primary & 2U ? "MuxServer" : "Relay", kNodeFlagNone),
+        testNode("primary-a", "MuxClient", kNodeFlagNone),
+        testNode("primary-b", "Relay", primary ? kNodeFlagPreferLargeTcpBuffers : kNodeFlagNone),
         testNode("primary-end", "Sink", kNodeFlagChainEnd),
-        testNode("alternate-a", alternate & 1U ? "MuxClient" : "Relay", kNodeFlagNone),
-        testNode("alternate-b", alternate & 2U ? "MuxServer" : "Relay", kNodeFlagNone),
+        testNode("alternate-a", "MuxServer", kNodeFlagNone),
+        testNode("alternate-b", "Relay", alternate ? kNodeFlagPreferLargeTcpBuffers : kNodeFlagNone),
         testNode("alternate-end", "Sink", kNodeFlagChainEnd),
         testNode("standalone", "BlackHole", kNodeFlagNoChain),
     };
@@ -55,7 +47,7 @@ static void testBranchFlags(unsigned primary, unsigned alternate)
     {
         roots[i] = nodes[i].instance = tunnelCreate(&nodes[i], i == 0 ? sizeof(tunnel_t *) : 0, 0);
         require(roots[i] != NULL, "failed to create tunnel");
-        if (nodes[i].can_have_next)
+        if (nodes[i].layer_group_next_node != kNodeLayerNone)
         {
             nodes[i].next      = nodes[i + 1].name;
             nodes[i].hash_next = nodes[i + 1].hash_name;
@@ -71,9 +63,9 @@ static void testBranchFlags(unsigned primary, unsigned alternate)
             "wrong grouping of selector and standalone tunnel");
     for (size_t i = 0; i < count; ++i)
         require(chains[i]->layer_solution_ready && ! chains[i]->finalized, "wrong construction phase");
-    const unsigned flags = primary | alternate;
-    requirePresence(roots[0]->chain, (flags & 1U) != 0, (flags & 2U) != 0);
-    requirePresence(roots[7]->chain, false, false);
+    require(roots[0]->chain->prefer_large_tcp_buffers == (primary || alternate),
+            "TCP buffer preference must come from the flags on either branch");
+    require(! roots[7]->chain->prefer_large_tcp_buffers, "TCP buffer preference escaped to another chain");
     for (size_t i = 0; i < ARRAY_SIZE(roots); ++i)
         tunnelDestroy(roots[i]);
     for (size_t i = 0; i < count; ++i)
@@ -85,9 +77,10 @@ int main(void)
     testCaseSet("chain_mux_presence_test");
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    for (unsigned primary = 0; primary < 4; ++primary)
-        for (unsigned alternate = 0; alternate < 4; ++alternate)
-            testBranchFlags(primary, alternate);
+    testBranchFlags(false, false);
+    testBranchFlags(true, false);
+    testBranchFlags(false, true);
+    testBranchFlags(true, true);
     require(wwStartupSucceeded(wwStartupContextEnd(&startup)), "chain construction failed");
     return 0;
 }

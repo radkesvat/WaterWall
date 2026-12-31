@@ -31,7 +31,6 @@ enum lifecycle_fixture_stage_e
 
 static lifecycle_node_fixture_snapshot_t snapshot;
 static lifecycle_node_fixture_host_t     host;
-static char fixture_node_name[]          = "LifecycleV2Fixture";
 
 FIXTURE_EXPORT uint32_t waterwallNodeLifecycleAbiVersion(void);
 FIXTURE_EXPORT node_t   nodeGet(void);
@@ -270,11 +269,13 @@ FIXTURE_EXPORT node_t nodeGet(void)
         memcpy(type, "LifecycleV2Fixture", sizeof("LifecycleV2Fixture"));
     }
     return (node_t) {
-        .name         = fixture_node_name,
-        .type         = type,
-        .flags        = kNodeFlagNoChain,
-        .createHandle = fixtureCreate,
-        .layer_group  = kNodeLayerAnything,
+        .type                  = type,
+        .flags                 = kNodeFlagChainEnd | kNodeFlagPreferLargeTcpBuffers,
+        .required_padding_left = 0,
+        .createHandle          = fixtureCreate,
+        .layer_group           = kNodeLayerAnything,
+        .layer_group_prev_node = kNodeLayer3 | kNodeLayer4Stream,
+        .layer_group_next_node = kNodeLayerNone,
     };
 }
 

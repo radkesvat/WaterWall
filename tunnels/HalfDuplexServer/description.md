@@ -333,8 +333,6 @@ Source-backed metadata:
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagChainEnd \| kNodeFlagSupportsSplice` |
-| `can_have_prev` | `true` |
-| `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer4` |
 | `layer_group_prev_node` | `kNodeLayer4Stream` |
 | `layer_group_next_node` | `kNodeLayer4Stream` |

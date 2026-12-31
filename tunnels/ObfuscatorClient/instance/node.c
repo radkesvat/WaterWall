@@ -16,8 +16,6 @@ node_t nodeObfuscatorClientGet(void)
              .layer_group           = kNodeLayerAnything,
              .layer_group_next_node = kNodeLayerSameAsPrev,
              .layer_group_prev_node = kNodeLayerSameAsNext,
-             .can_have_next         = true,
-             .can_have_prev         = true,
     };
     return node_obfuscatorclient;
 }

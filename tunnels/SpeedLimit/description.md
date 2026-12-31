@@ -318,8 +318,6 @@ Source-backed metadata:
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagSupportsSplice` |
-| `can_have_prev` | `true` |
-| `can_have_next` | `true` |
 | `layer_group` | `kNodeLayerAnything` |
 | `layer_group_prev_node` | `kNodeLayerSameAsNext`, with `kNodeLayer3` and `kNodeLayer4Stream` in `pause` mode |
 | `layer_group_next_node` | `kNodeLayerSameAsPrev`, with `kNodeLayer3` and `kNodeLayer4Stream` in `pause` mode |

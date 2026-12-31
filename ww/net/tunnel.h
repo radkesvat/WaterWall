@@ -101,6 +101,28 @@ typedef void (*TunnelLineCleanup)(tunnel_t *, line_t *, line_cleanup_reason_t);
 typedef void (*TunnelPacketSignalFn)(tunnel_t *, line_t *line);
 typedef splice_retcode_t (*TunnelFlowRoutineSplice)(tunnel_t *, line_t *line, int pipe_fd, size_t len);
 
+/* Context read during stream startup. A pre-opened TCP line has no
+ * application identity, payload, source, mark or inherited destination. */
+enum tunnel_startup_field
+{
+    kStartupDestinationAddress = 1 << 0,
+    kStartupDestinationPort    = 1 << 1,
+    kStartupDestination        = kStartupDestinationAddress | kStartupDestinationPort,
+    kStartupApplication        = 1 << 2,
+    kStartupPayload            = 1 << 3 // Opening bytes generated before application data or transport Est.
+};
+
+/* Declare from parsed settings before topology validation. Check needs
+ * before adding fields guaranteed to reach the next Init on this line. */
+typedef struct tunnel_startup_context_s
+{
+    uint8_t needs;
+    uint8_t provides;
+    bool    copies_destination; // A separate output line inherits the input address and port.
+    uint8_t tcp_carrier_inputs; // Accepted transports when TCP keeps its target and UDP opens a fresh TCP line.
+    bool    opens_all_branches; // Each distinct branch is required during startup.
+} tunnel_startup_context_t;
+
 /*
  * External nodes use this layout for callbacks and inline state access.
  * Update the external-node ABI revision for incompatible layout changes.
@@ -118,6 +140,7 @@ struct tunnel_s
     bool            is_pipe_wrapper;
     bool            separate_input_lines;  // Ordinary next always starts on a separate line.
     bool            separate_branch_lines; // Alternate entries always start on separate lines.
+    tunnel_startup_context_t startup;
     // Largest indivisible input prefix per direction. Fixed before chain finalization.
     size_t required_input_upstream, required_input_downstream;
 

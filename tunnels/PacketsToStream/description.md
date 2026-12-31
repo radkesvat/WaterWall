@@ -300,8 +300,6 @@ Source-backed metadata:
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagNone` |
-| `can_have_prev` | `true` |
-| `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer3` &#124; `kNodeLayer4` |
 | `layer_group_prev_node` | `kNodeLayer3` |
 | `layer_group_next_node` | `kNodeLayer4` for `"both"`, `kNodeLayer4Stream` for `"tcp"`, or `kNodeLayer4Datagram` for `"udp"` |

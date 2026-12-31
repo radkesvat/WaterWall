@@ -86,15 +86,8 @@ bool tunnelchainInsert(tunnel_chain_t *tci, tunnel_t *t)
     tci->tunnels.tuns[tci->tunnels.len++] = t;
     tci->sum_padding_left     = next_padding;
     tci->sum_line_state_size  = next_line_state_size;
-    const node_t *node = tunnelGetNode(t);
-    if (stringCompare(node->type, "MuxClient") == 0)
-    {
-        tci->mux_client_tunnel_present = true;
-    }
-    else if (stringCompare(node->type, "MuxServer") == 0)
-    {
-        tci->mux_server_tunnel_present = true;
-    }
+    if ((tunnelGetNode(t)->flags & kNodeFlagPreferLargeTcpBuffers) != 0)
+        tci->prefer_large_tcp_buffers = true;
 
     return true;
 }

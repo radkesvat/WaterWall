@@ -7,9 +7,7 @@ bool wireguardserverCreatePipeline(server_t *state, node_t *node)
                                   .version               = 1,
                                   .layer_group           = kNodeLayer4,
                                   .layer_group_prev_node = kNodeLayer4,
-                                  .layer_group_next_node = kNodeLayer4,
-                                  .can_have_next         = true,
-                                  .can_have_prev         = true};
+                                  .layer_group_next_node = kNodeLayer4};
     binding_template.hash_type = calcHashBytes(binding_template.type, strlen(binding_template.type));
     if (! nodeConfigureChild(
             &state->ptc_node, nodePacketsToConnectionGet(), node, ".packets", node->node_settings_json) ||

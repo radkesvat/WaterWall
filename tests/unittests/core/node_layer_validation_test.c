@@ -131,8 +131,6 @@ static void testValidL4Chain(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayer4,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_mid = {
         .name                  = (char *) "mid",
@@ -141,8 +139,6 @@ static void testValidL4Chain(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayer4,
         .layer_group_prev_node = kNodeLayer4,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_tail = {
         .name                  = (char *) "tail",
@@ -151,8 +147,6 @@ static void testValidL4Chain(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer4,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_head = {.node = &n_head};
@@ -194,7 +188,6 @@ static void testConfiguredL4Links(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayer4Stream,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
         .hash_next             = 1,
     };
     node_t helper = {
@@ -203,8 +196,6 @@ static void testConfiguredL4Links(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerSameAsPrev,
         .layer_group_prev_node = kNodeLayerSameAsNext,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t sink = {
         .type                  = (char *) "TestNode",
@@ -213,7 +204,6 @@ static void testConfiguredL4Links(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer4Datagram,
-        .can_have_prev         = true,
     };
     tunnel_chain_t chain   = {0};
     tunnel_t       from    = {.node = &source};
@@ -272,14 +262,12 @@ static void testInputHintMetadata(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_prev_node = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerNone,
-        .can_have_prev         = true,
     };
 
     for (unsigned i = 0; i < ARRAY_SIZE(hints); ++i)
     {
         node_t *hint = &hints[i];
-        require(hint->flags == kNodeFlagChainHead && ! hint->can_have_prev && hint->can_have_next,
-                "input hint does not describe a chain head");
+        require(hint->flags == kNodeFlagChainHead, "input hint does not describe a chain head");
         require(hint->layer_group_prev_node == kNodeLayerNone && hint->layer_group == layers[i] &&
                     hint->layer_group_next_node == layers[i],
                 "input hint does not declare its input layer");
@@ -313,8 +301,6 @@ static void testValidTransparentMiddleChainL4(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayer4,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_mid = {
         .name                  = (char *) "mid",
@@ -323,8 +309,6 @@ static void testValidTransparentMiddleChainL4(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerSameAsPrev,
         .layer_group_prev_node = kNodeLayerSameAsNext,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_tail = {
         .name                  = (char *) "tail",
@@ -333,8 +317,6 @@ static void testValidTransparentMiddleChainL4(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer4,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_head = {.node = &n_head};
@@ -369,8 +351,6 @@ static void testValidTransparentMiddleChainL3(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_mid = {
         .name                  = (char *) "mid",
@@ -379,8 +359,6 @@ static void testValidTransparentMiddleChainL3(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerSameAsPrev,
         .layer_group_prev_node = kNodeLayerSameAsNext,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_tail = {
         .name                  = (char *) "tail",
@@ -389,8 +367,6 @@ static void testValidTransparentMiddleChainL3(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer3,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_head = {.node = &n_head};
@@ -426,8 +402,6 @@ static void testValidMultiHopTransparent(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_mid1 = {
         .name                  = (char *) "mid1",
@@ -436,8 +410,6 @@ static void testValidMultiHopTransparent(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerSameAsPrev,
         .layer_group_prev_node = kNodeLayerSameAsNext,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_mid2 = {
         .name                  = (char *) "mid2",
@@ -446,8 +418,6 @@ static void testValidMultiHopTransparent(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerSameAsPrev,
         .layer_group_prev_node = kNodeLayerSameAsNext,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_tail = {
         .name                  = (char *) "tail",
@@ -456,8 +426,6 @@ static void testValidMultiHopTransparent(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer3,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_head = {.node = &n_head};
@@ -498,8 +466,6 @@ static void testValidOppositeLayerChainL3toL4(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_mid = {
         .name                  = (char *) "bridge",
@@ -508,8 +474,6 @@ static void testValidOppositeLayerChainL3toL4(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerAnything | kNodeLayerOppositePrev,
         .layer_group_prev_node = kNodeLayerAnything | kNodeLayerOppositeNext,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_tail = {
         .name                  = (char *) "tail",
@@ -518,8 +482,6 @@ static void testValidOppositeLayerChainL3toL4(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer4,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_head = {.node = &n_head};
@@ -555,8 +517,6 @@ static void testValidOppositeLayerChainL4toL3(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayer4,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_mid = {
         .name                  = (char *) "bridge",
@@ -565,8 +525,6 @@ static void testValidOppositeLayerChainL4toL3(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerAnything | kNodeLayerOppositePrev,
         .layer_group_prev_node = kNodeLayerAnything | kNodeLayerOppositeNext,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_tail = {
         .name                  = (char *) "tail",
@@ -575,8 +533,6 @@ static void testValidOppositeLayerChainL4toL3(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer3,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_head = {.node = &n_head};
@@ -616,8 +572,6 @@ static void testValidBridgeSameLayerL3(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_br_a = {
         .name                  = (char *) "bridge-a",
@@ -626,8 +580,6 @@ static void testValidBridgeSameLayerL3(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerAnything,
         .layer_group_prev_node = kNodeLayerAnything,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_ping = {
         .name                  = (char *) "ping",
@@ -636,8 +588,6 @@ static void testValidBridgeSameLayerL3(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_br_b = {
         .name                  = (char *) "bridge-b",
@@ -646,8 +596,6 @@ static void testValidBridgeSameLayerL3(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerAnything,
         .layer_group_prev_node = kNodeLayerAnything,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_tun  = {.node = &n_tun};
@@ -689,8 +637,6 @@ static void testValidBridgeSameLayerL4(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayer4,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_br_a = {
         .name                  = (char *) "bridge-a",
@@ -699,8 +645,6 @@ static void testValidBridgeSameLayerL4(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerAnything,
         .layer_group_prev_node = kNodeLayerAnything,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_tcp_out = {
         .name                  = (char *) "tcp-out",
@@ -709,8 +653,6 @@ static void testValidBridgeSameLayerL4(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer4,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
     node_t n_br_b = {
         .name                  = (char *) "bridge-b",
@@ -719,8 +661,6 @@ static void testValidBridgeSameLayerL4(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerAnything,
         .layer_group_prev_node = kNodeLayerAnything,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_tcp_in  = {.node = &n_tcp_in};
@@ -763,8 +703,6 @@ static void testRejectBridgeMixedLayerL3L4(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_br_a = {
         .name                  = (char *) "bridge-a",
@@ -773,8 +711,6 @@ static void testRejectBridgeMixedLayerL3L4(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerAnything,
         .layer_group_prev_node = kNodeLayerAnything,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_tcp = {
         .name                  = (char *) "tcp-in",
@@ -783,8 +719,6 @@ static void testRejectBridgeMixedLayerL3L4(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayer4,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_br_b = {
         .name                  = (char *) "bridge-b",
@@ -793,8 +727,6 @@ static void testRejectBridgeMixedLayerL3L4(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerAnything,
         .layer_group_prev_node = kNodeLayerAnything,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_tun  = {.node = &n_tun};
@@ -835,8 +767,6 @@ static void testRejectBridgeMixedLayerAcrossTransparent(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_obf1 = {
         .name                  = (char *) "obf1",
@@ -845,8 +775,6 @@ static void testRejectBridgeMixedLayerAcrossTransparent(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerSameAsPrev,
         .layer_group_prev_node = kNodeLayerSameAsNext,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_br_a = {
         .name                  = (char *) "bridge-a",
@@ -855,8 +783,6 @@ static void testRejectBridgeMixedLayerAcrossTransparent(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerAnything,
         .layer_group_prev_node = kNodeLayerAnything,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_tcp = {
         .name                  = (char *) "tcp-in",
@@ -865,8 +791,6 @@ static void testRejectBridgeMixedLayerAcrossTransparent(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayer4,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_obf2 = {
         .name                  = (char *) "obf2",
@@ -875,8 +799,6 @@ static void testRejectBridgeMixedLayerAcrossTransparent(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerSameAsPrev,
         .layer_group_prev_node = kNodeLayerSameAsNext,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_br_b = {
         .name                  = (char *) "bridge-b",
@@ -885,8 +807,6 @@ static void testRejectBridgeMixedLayerAcrossTransparent(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerAnything,
         .layer_group_prev_node = kNodeLayerAnything,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_tun  = {.node = &n_tun};
@@ -940,8 +860,6 @@ static void testBridgeRelationsAcrossPaths(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_br_a = {
         .name                  = (char *) "bridge-a",
@@ -950,8 +868,6 @@ static void testBridgeRelationsAcrossPaths(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerAnything,
         .layer_group_prev_node = kNodeLayerAnything,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_ping = {
         .name                  = (char *) "ping-in",
@@ -960,8 +876,6 @@ static void testBridgeRelationsAcrossPaths(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_br_b = {
         .name                  = (char *) "bridge-b",
@@ -970,8 +884,6 @@ static void testBridgeRelationsAcrossPaths(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerAnything,
         .layer_group_prev_node = kNodeLayerAnything,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_tun  = {.node = &n_tun};
@@ -1013,8 +925,6 @@ static node_t makeLoggerTunnelNode(const char *name)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerSameAsPrev,
         .layer_group_prev_node = kNodeLayerSameAsNext,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     return node;
 }
@@ -1182,8 +1092,6 @@ static node_t makeDisturberNode(const char *name)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerSameAsPrev,
         .layer_group_prev_node = kNodeLayerSameAsNext,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     return node;
 }
@@ -1197,8 +1105,6 @@ static node_t makeDomainResolverNode(const char *name)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerSameAsPrev,
         .layer_group_prev_node = kNodeLayerSameAsNext,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     return node;
 }
@@ -1213,8 +1119,7 @@ static node_t makeStreamHead(const node_t *next)
                      .flags                 = kNodeFlagChainHead | kNodeFlagSupportsSplice,
                      .layer_group           = kNodeLayer4,
                      .layer_group_prev_node = kNodeLayerNone,
-                     .layer_group_next_node = kNodeLayer4Stream,
-                     .can_have_next         = true};
+                     .layer_group_next_node = kNodeLayer4Stream};
 }
 
 static node_t makeTail(enum node_layer_group input, unsigned splice_flags)
@@ -1225,8 +1130,7 @@ static node_t makeTail(enum node_layer_group input, unsigned splice_flags)
                      .flags                 = kNodeFlagChainEnd | splice_flags,
                      .layer_group           = input & kNodeLayerAnything,
                      .layer_group_next_node = kNodeLayerNone,
-                     .layer_group_prev_node = input,
-                     .can_have_prev         = true};
+                     .layer_group_prev_node = input};
 }
 
 static void absorbSignal(tunnel_t *self, line_t *line)
@@ -1291,9 +1195,7 @@ static void testAlternateSourceSide(enum node_layer_group output, bool same_targ
                           .hash_next             = sink.hash_name,
                           .layer_group           = kNodeLayerAnything,
                           .layer_group_prev_node = kNodeLayer4Stream,
-                          .layer_group_next_node = output,
-                          .can_have_prev         = true,
-                          .can_have_next         = true};
+                          .layer_group_next_node = output};
     node_t    source   = makeStreamHead(&selector);
     tunnel_t  head     = {.node = &source};
     tunnel_t  tail     = {.node = &sink};
@@ -1344,7 +1246,6 @@ static void testFullChainSolvingAndIndexing(bool branched)
             node.layer_group           = kNodeLayer4;
             node.layer_group_prev_node = kNodeLayerNone;
             node.layer_group_next_node = kNodeLayer4;
-            node.can_have_prev         = false;
         }
         else if (i == 255 || (branched && i == 127))
         {
@@ -1352,7 +1253,6 @@ static void testFullChainSolvingAndIndexing(bool branched)
             node.layer_group           = kNodeLayer4;
             node.layer_group_prev_node = kNodeLayer4;
             node.layer_group_next_node = kNodeLayerNone;
-            node.can_have_next         = false;
         }
         tunnels[i] = configuredTunnel(cfg, node, i == 0 && branched ? sizeof(tunnel_t *) : 0, 32);
         if (branched && i == 128)
@@ -1399,8 +1299,6 @@ static void testValidLoggerTunnelL3toL3(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_log  = makeLoggerTunnelNode("logger");
     node_t n_tail = {
@@ -1410,8 +1308,6 @@ static void testValidLoggerTunnelL3toL3(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer3,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_head = {.node = &n_head};
@@ -1446,8 +1342,6 @@ static void testValidLoggerTunnelL4toL4(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayer4,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_log  = makeLoggerTunnelNode("logger");
     node_t n_tail = {
@@ -1457,8 +1351,6 @@ static void testValidLoggerTunnelL4toL4(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer4,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_head = {.node = &n_head};
@@ -1493,8 +1385,6 @@ static void testRejectLoggerTunnelL3toL4(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_log  = makeLoggerTunnelNode("logger");
     node_t n_tail = {
@@ -1504,8 +1394,6 @@ static void testRejectLoggerTunnelL3toL4(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer4,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_head = {.node = &n_head};
@@ -1552,8 +1440,6 @@ static void testValidConditionalSameAsHead(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer4,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_log  = {.node = &n_log};
@@ -1581,8 +1467,6 @@ static void testValidConditionalSameAsTail(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayer4,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_log = makeOptionalTransparentNode("tail-optional");
 
@@ -1613,8 +1497,6 @@ static void testRejectMiddleNodesAtBoundaries(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer4,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_dist = {.node = &n_dist};
@@ -1676,8 +1558,6 @@ static void testRejectMiddleNodesAtBoundaries(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayer4,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t   n_logger_tail = makeLoggerTunnelNode("logger-tail");
     tunnel_t t_head        = {.node = &n_head};
@@ -1694,6 +1574,52 @@ static void testRejectMiddleNodesAtBoundaries(void)
     require(! nodeLayerSolveChain(&chain5, &status5), "LoggerTunnel at chain tail without flag was accepted");
 }
 
+static void testForbiddenNeighbors(void)
+{
+    testCaseSet("forbidden neighbors and standalone placement");
+    node_t         tail   = makeTail(kNodeLayer4Stream, kNodeFlagSupportsSplice);
+    node_t         head   = makeStreamHead(&tail);
+    tunnel_chain_t chain  = {0};
+    tunnel_t       source = {.node = &head, .chain = &chain};
+    tunnel_t       sink   = {.node = &tail, .chain = &chain};
+    bindTunnels(&source, &sink);
+    tunnelarrayInsert(&chain.tunnels, &source);
+    tunnelarrayInsert(&chain.tunnels, &sink);
+    node_layer_solver_status_t status = {0};
+
+    head.layer_group_next_node = kNodeLayerNone;
+    require(! nodeLayerSolveChain(&chain, &status) && status.code == kNodeLayerSolverErrStructural &&
+                status.primary_tunnel == &source,
+            "a link to a forbidden next neighbor was accepted");
+    sink.node = NULL;
+    require(! nodeLayerSolveChain(&chain, &status) && status.code == kNodeLayerSolverErrStructural,
+            "a forbidden link with a missing target descriptor was accepted");
+    sink.node                  = &tail;
+    head.layer_group_next_node = kNodeLayer4Stream;
+    tail.layer_group_prev_node = kNodeLayerNone;
+    require(! nodeLayerSolveChain(&chain, &status) && status.code == kNodeLayerSolverErrStructural &&
+                status.primary_tunnel == &sink,
+            "a link to a forbidden previous neighbor was accepted");
+
+    tail.layer_group_prev_node = kNodeLayer4Stream;
+    tail.flags                 = kNodeFlagNoChain;
+    require(! nodeLayerSolveChain(&chain, &status), "a standalone-only node was allowed a neighbor");
+    tail.flags |= kNodeFlagChainEnd;
+    require(nodeLayerSolveChain(&chain, &status), "a standalone or terminal node was rejected as a chain end");
+
+    tail.layer_group_next_node = kNodeLayer4Stream;
+    tail.flags                 = kNodeFlagNoChain | kNodeFlagChainHead;
+    require(! nodeLayerSolveChain(&chain, &status), "standalone permission allowed a head to act as a tail");
+    tail.flags                 = kNodeFlagNoChain | kNodeFlagChainEnd;
+    head.layer_group_prev_node = kNodeLayer4Stream;
+    head.flags                 = kNodeFlagNoChain | kNodeFlagChainEnd;
+    require(! nodeLayerSolveChain(&chain, &status), "standalone permission allowed a tail to act as a head");
+    head.flags = kNodeFlagNoChain | kNodeFlagChainHead;
+    require(nodeLayerSolveChain(&chain, &status), "valid optional boundaries were rejected");
+    source.next = sink.prev = NULL;
+    require(nodeLayerSolveChain(&chain, &status), "standalone placement was rejected");
+}
+
 static void testRejectOppositeMissingSide(void)
 {
     // Opposite on head node with no previous side must be strictly rejected
@@ -1704,8 +1630,6 @@ static void testRejectOppositeMissingSide(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayer3 | kNodeLayerOppositePrev, // requires prev
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_tail = {
         .name                  = (char *) "tail",
@@ -1714,8 +1638,6 @@ static void testRejectOppositeMissingSide(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer4,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     tunnel_t t_head = {.node = &n_head};
@@ -1749,8 +1671,6 @@ static void testMalformedMetadataMatrix(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer4,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
     require(nodeLayerValidateNodeMetadata(&base, &status), "base metadata validation failed");
 
@@ -1768,19 +1688,16 @@ static void testMalformedMetadataMatrix(void)
 
     // 4. Multiple relation bits in layer_group_next_node
     node_t bad_multi_rel                = base;
-    bad_multi_rel.can_have_next         = true;
     bad_multi_rel.layer_group_next_node = kNodeLayerSameAsPrev | kNodeLayerOppositePrev;
     require(! nodeLayerValidateNodeMetadata(&bad_multi_rel, &status), "Multiple relation bits did not fail");
 
     // 5. Base bits combined with SameAs in layer_group_next_node
     node_t bad_base_same                = base;
-    bad_base_same.can_have_next         = true;
     bad_base_same.layer_group_next_node = kNodeLayer3 | kNodeLayerSameAsPrev;
     require(! nodeLayerValidateNodeMetadata(&bad_base_same, &status), "Base plus SameAs did not fail");
 
     // 6. Wrong-direction relative flag (SameAsNext in next_node)
     node_t bad_dir_next                = base;
-    bad_dir_next.can_have_next         = true;
     bad_dir_next.layer_group_next_node = kNodeLayerSameAsNext;
     require(! nodeLayerValidateNodeMetadata(&bad_dir_next, &status),
             "Forward-referencing relative flag in next_node did not fail");
@@ -1793,23 +1710,16 @@ static void testMalformedMetadataMatrix(void)
 
     // 8. Bare Opposite without base layer in next_node
     node_t bad_bare_opp                = base;
-    bad_bare_opp.can_have_next         = true;
     bad_bare_opp.layer_group_next_node = kNodeLayerOppositePrev;
     require(! nodeLayerValidateNodeMetadata(&bad_bare_opp, &status), "Bare Opposite without base layer did not fail");
 
-    // 9. can_have_next = false with non-None next_node
-    node_t bad_can_next                = base;
-    bad_can_next.can_have_next         = false;
-    bad_can_next.layer_group_next_node = kNodeLayer4;
-    require(! nodeLayerValidateNodeMetadata(&bad_can_next, &status),
-            "can_have_next = false with non-None did not fail");
-
-    // 10. can_have_prev = false with non-None prev_node
-    node_t bad_can_prev                = base;
-    bad_can_prev.can_have_prev         = false;
-    bad_can_prev.layer_group_prev_node = kNodeLayer4;
-    require(! nodeLayerValidateNodeMetadata(&bad_can_prev, &status),
-            "can_have_prev = false with non-None did not fail");
+    // A forbidden side needs the explicit None mask, with no other bits.
+    node_t bad_next                = base;
+    bad_next.layer_group_next_node = kNodeLayerNone | kNodeLayer4;
+    require(! nodeLayerValidateNodeMetadata(&bad_next, &status), "None combined with a next layer was accepted");
+    node_t bad_prev                = base;
+    bad_prev.layer_group_prev_node = 0;
+    require(! nodeLayerValidateNodeMetadata(&bad_prev, &status), "an omitted previous mask was accepted");
 }
 
 /* ========================================================================= */
@@ -2165,8 +2075,6 @@ static void testPacketLineInitAndPayloadExecution(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_mid = {
         .name                  = (char *) "test-mid",
@@ -2175,8 +2083,6 @@ static void testPacketLineInitAndPayloadExecution(void)
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = kNodeLayerSameAsPrev,
         .layer_group_prev_node = kNodeLayerSameAsNext,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_tail = {
         .name                  = (char *) "tail",
@@ -2185,8 +2091,6 @@ static void testPacketLineInitAndPayloadExecution(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer3,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     // The manager starts at the next node for an ordinary packet head.
@@ -2271,8 +2175,6 @@ static void testExpandedTopology(unsigned helper_splice_flags, bool packet_chain
         .layer_group           = packet_chain ? kNodeLayer3 : kNodeLayer4,
         .layer_group_next_node = packet_chain ? kNodeLayer3 : kNodeLayer4,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_inserted = {
         .name                  = (char *) "inserted",
@@ -2281,8 +2183,6 @@ static void testExpandedTopology(unsigned helper_splice_flags, bool packet_chain
         .layer_group           = kNodeLayerAnything,
         .layer_group_next_node = packet_chain ? kNodeLayerSameAsPrev : kNodeLayer4Stream,
         .layer_group_prev_node = packet_chain ? kNodeLayerSameAsNext : kNodeLayer4Datagram,
-        .can_have_next         = true,
-        .can_have_prev         = true,
     };
     node_t n_tail = {
         .name                  = (char *) "tail",
@@ -2291,8 +2191,6 @@ static void testExpandedTopology(unsigned helper_splice_flags, bool packet_chain
         .layer_group           = packet_chain ? kNodeLayer3 : kNodeLayer4,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = packet_chain ? kNodeLayer3 : kNodeLayer4Stream,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     n_head.hash_name = 1;
@@ -2417,6 +2315,8 @@ static void testRealTcpMuxSpliceCapability(void)
     require((muxclient.flags & kNodeFlagSupportsSplice) != 0, "MuxClient does not advertise splice capability");
     require((muxserver.flags & kNodeFlagSupportsSplice) != 0, "MuxServer does not advertise splice capability");
     require((tail.flags & kNodeFlagSupportsSplice) != 0, "TcpConnector lost splice capability");
+    require((muxclient.flags & kNodeFlagPreferLargeTcpBuffers) != 0, "MuxClient lost its TCP buffer preference");
+    require((muxserver.flags & kNodeFlagPreferLargeTcpBuffers) != 0, "MuxServer lost its TCP buffer preference");
     require(muxclient.required_padding_left == 16 && muxserver.required_padding_left == 8,
             "Mux splice capability changed its framing padding budgets");
 
@@ -2672,22 +2572,18 @@ static void testEasyNodeSpliceCapability(void)
                                                                               : dual ? kNodeLayerAnything
                                                                                      : kNodeLayer4),
                 "easy node previous layer changed");
-        require(node->can_have_prev && node->can_have_next == (i != 3) && node->is_adapter == (i == 3),
-                "easy node placement constraints changed");
         for (unsigned packet = 0; packet <= (unsigned) dual; ++packet)
         {
             node_t   head = {.type                  = (char *) "source",
                              .flags                 = kNodeFlagChainHead | kNodeFlagSupportsSplice,
                              .layer_group           = packet ? kNodeLayer3 : kNodeLayer4,
                              .layer_group_next_node = packet ? kNodeLayer3 : kNodeLayer4,
-                             .layer_group_prev_node = kNodeLayerNone,
-                             .can_have_next         = true};
+                             .layer_group_prev_node = kNodeLayerNone};
             node_t   tail = {.type                  = (char *) "sink",
                              .flags                 = kNodeFlagChainEnd | kNodeFlagSupportsSplice,
                              .layer_group           = packet ? kNodeLayer3 : kNodeLayer4,
                              .layer_group_prev_node = packet ? kNodeLayer3 : kNodeLayer4,
-                             .layer_group_next_node = kNodeLayerNone,
-                             .can_have_prev         = true};
+                             .layer_group_next_node = kNodeLayerNone};
             tunnel_t a = {.node = &head}, b = {.node = node}, c = {.node = &tail};
             bindTunnels(&a, &b);
             if (i != 3)
@@ -2718,8 +2614,15 @@ static void testUdpSpliceCapabilities(void)
         bool head = i == 0 || i == 2;
         require(nodes[i].flags == ((head ? kNodeFlagChainHead : kNodeFlagChainEnd) | kNodeFlagSupportsSplice),
                 "UDP capability changed placement flags");
-        require(nodes[i].required_padding_left == 0 && nodes[i].can_have_next == head && nodes[i].can_have_prev != head,
-                "UDP capability changed padding or placement");
+        require(nodes[i].required_padding_left == 0, "UDP capability changed padding");
+        if (head)
+            require(nodes[i].layer_group_prev_node == kNodeLayerNone &&
+                        nodes[i].layer_group_next_node != kNodeLayerNone,
+                    "UDP listener must allow only a next neighbor");
+        else
+            require(nodes[i].layer_group_next_node == kNodeLayerNone &&
+                        nodes[i].layer_group_prev_node != kNodeLayerNone,
+                    "UDP connector must allow only a previous neighbor");
         require(nodes[i].layer_group == (i == 0 ? kNodeLayerAnything : kNodeLayer4), "UDP capability changed layer");
     }
     cJSON *settings = cJSON_Parse("{\"enabled\":true}");
@@ -2794,8 +2697,6 @@ static void testNodeManagerPreFinalizationChainCleanup(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayer3,
         .layer_group_prev_node = kNodeLayerNone,
-        .can_have_next         = true,
-        .can_have_prev         = false,
     };
     node_t n_tail = {
         .name                  = (char *) "tail-l4",
@@ -2804,8 +2705,6 @@ static void testNodeManagerPreFinalizationChainCleanup(void)
         .layer_group           = kNodeLayer4,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer4,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
 
     ww_startup_context_t startup = {0};
@@ -2857,6 +2756,7 @@ int main(void)
     testValidConditionalSameAsHead();
     testValidConditionalSameAsTail();
     testRejectMiddleNodesAtBoundaries();
+    testForbiddenNeighbors();
     testRejectOppositeMissingSide();
     testMalformedMetadataMatrix();
     testPacketLineInitAndPayloadExecution();

@@ -60,7 +60,7 @@ These are node fragments; define the referenced neighboring nodes in the surroun
 
 Top-level `next` is intentionally unused for this tunnel in configuration.
 
-WaterWall connects the resolved `down` entry as the ordinary `next` neighbor and resolves `up` as a separate branch. Both entries include any private helpers. This is why `can_have_next` is `true` and `layer_group_next_node` is `kNodeLayer3`.
+WaterWall connects the resolved `down` entry as the ordinary `next` neighbor and resolves `up` as a separate branch. Both entries include any private helpers. This is why `layer_group_next_node` is `kNodeLayer3`.
 
 ## Implementation details
 
@@ -71,8 +71,6 @@ Source-backed metadata:
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagChainEnd` |
-| `can_have_prev` | `true` |
-| `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer3` |
 | `layer_group_prev_node` | `kNodeLayer3` |
 | `layer_group_next_node` | `kNodeLayer3` |

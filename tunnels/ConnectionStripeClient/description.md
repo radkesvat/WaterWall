@@ -232,15 +232,12 @@ Source-backed values from `instance/node.c` and the shared framing constants:
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagSupportsSplice` |
-| `can_have_prev` | `true` |
-| `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer4` |
 | `layer_group_prev_node` | `kNodeLayer4Stream` |
 | `layer_group_next_node` | `kNodeLayer4Stream` |
 | `required_padding_left` | `24` bytes (`kStripeHeaderSize`) |
 
-`can_have_next` describes topology capability; this node's constructor requires
-`next`. Both directions accept ordinary, pipe-backed splice, and mixed input.
+The constructor requires `next`. Both directions accept ordinary, pipe-backed splice, and mixed input.
 DATA can retain its private pipe through framing and receive reordering when
 `misc.splice` is enabled and every node in the expanded chain supports splice.
 Plain TCP and Mux/TCP can use this path. TLS and KCP still block splice for their

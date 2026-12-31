@@ -13,9 +13,7 @@ static node_t    up_node, down_node;
 static node_t    helper_node = {.type                  = (char *) "Private",
                                 .layer_group           = kNodeLayer3,
                                 .layer_group_prev_node = kNodeLayer3,
-                                .layer_group_next_node = kNodeLayer3,
-                                .can_have_next         = true,
-                                .can_have_prev         = true};
+                                .layer_group_next_node = kNodeLayer3};
 static tunnel_t *helper;
 
 node_t *__wrap_nodemanagerGetConfigNodeByName(node_manager_config_t *cfg, const char *name);
@@ -76,15 +74,13 @@ static void checkSplit(bool refuse)
                                     .flags                 = kNodeFlagChainHead,
                                     .layer_group           = kNodeLayer3,
                                     .layer_group_prev_node = kNodeLayerNone,
-                                    .layer_group_next_node = kNodeLayer3,
-                                    .can_have_next         = true};
+                                    .layer_group_next_node = kNodeLayer3};
     up_node                      = (node_t) {.type                  = (char *) "Upload",
                                              .hash_name             = 2,
                                              .flags                 = kNodeFlagChainEnd,
                                              .layer_group           = kNodeLayer3,
                                              .layer_group_prev_node = kNodeLayer3,
-                                             .layer_group_next_node = kNodeLayerNone,
-                                             .can_have_prev         = true};
+                                             .layer_group_next_node = kNodeLayerNone};
     down_node                    = up_node;
     down_node.type               = (char *) "Download";
     down_node.hash_name          = 3;

@@ -331,15 +331,13 @@ static void wgServerFixtureSetupInOrder(wg_server_fixture_t *f, wid_t workers, c
                                 .flags                 = kNodeFlagChainHead,
                                 .layer_group           = kNodeLayer4,
                                 .layer_group_prev_node = kNodeLayerNone,
-                                .layer_group_next_node = kNodeLayer4Datagram,
-                                .can_have_next         = true};
+                                .layer_group_next_node = kNodeLayer4Datagram};
     wgNameNode(&f->adapter_node, "adapter", &f->config);
     f->sink_node = (node_t) {.type                  = stringDuplicate("FixtureSink"),
                              .flags                 = kNodeFlagChainEnd,
                              .layer_group           = kNodeLayer4,
                              .layer_group_prev_node = kNodeLayer4,
-                             .layer_group_next_node = kNodeLayerNone,
-                             .can_have_prev         = true};
+                             .layer_group_next_node = kNodeLayerNone};
     wgNameNode(&f->sink_node, "sink", &f->config);
     f->adapter                   = tunnelCreate(&f->adapter_node, 0, 0);
     f->sink                      = tunnelCreate(&f->sink_node, 0, 0);

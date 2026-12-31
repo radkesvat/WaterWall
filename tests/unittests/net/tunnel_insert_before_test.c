@@ -55,8 +55,6 @@ static node_t testNode(const char *name, enum node_flags role, uint16_t padding)
         .layer_group           = kNodeLayer4,
         .layer_group_prev_node = role == kNodeFlagChainHead ? kNodeLayerNone : kNodeLayer4,
         .layer_group_next_node = role == kNodeFlagChainEnd ? kNodeLayerNone : kNodeLayer4,
-        .can_have_prev         = role != kNodeFlagChainHead,
-        .can_have_next         = role != kNodeFlagChainEnd,
     };
 }
 

@@ -157,7 +157,6 @@ static void testMetadata(const node_case_t *c)
     require(node.layer_group == kNodeLayer3 && node.layer_group_prev_node == kNodeLayer3 &&
                 node.layer_group_next_node == kNodeLayer3,
             "node is not a Layer-3 packet transform between Layer-3 neighbours");
-    require(node.can_have_prev && node.can_have_next, "node must accept both neighbours");
     require(node.createHandle != NULL, "node has no constructor");
     memoryFree(node.type);
 }
@@ -629,9 +628,7 @@ node_t __wrap_nodelibraryLoadByTypeName(const char *name)
                      .required_padding_left = 24,
                      .layer_group           = kNodeLayer3,
                      .layer_group_prev_node = kNodeLayer3,
-                     .layer_group_next_node = kNodeLayer3,
-                     .can_have_prev         = true,
-                     .can_have_next         = true};
+                     .layer_group_next_node = kNodeLayer3};
 }
 
 static faketcpheader_encryption_t *nodeEncryption(const node_case_t *c, tunnel_t *t)
@@ -695,15 +692,13 @@ static void testEncryptionHelper(const node_case_t *c)
                                                .flags                 = kNodeFlagChainHead,
                                                .layer_group           = kNodeLayer3,
                                                .layer_group_prev_node = kNodeLayerNone,
-                                               .layer_group_next_node = kNodeLayer3,
-                                               .can_have_next         = true};
+                                               .layer_group_next_node = kNodeLayer3};
         node_t  next_node                   = {.type                  = (char *) (client ? carrier_neighbors[i] : "Next"),
                                                .hash_name             = owner.hash_next,
                                                .flags                 = kNodeFlagChainEnd,
                                                .layer_group           = kNodeLayer3,
                                                .layer_group_prev_node = kNodeLayer3,
-                                               .layer_group_next_node = kNodeLayerNone,
-                                               .can_have_prev         = true};
+                                               .layer_group_next_node = kNodeLayerNone};
         node_t *carrier_node    = client ? &next_node : &previous_node;
         carrier_node->hash_type = calcHashBytes(carrier_node->type, stringLength(carrier_node->type));
         carrier_node->required_padding_left = i == 0 ? 0 : 24;

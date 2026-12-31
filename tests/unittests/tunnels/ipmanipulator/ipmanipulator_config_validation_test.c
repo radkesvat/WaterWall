@@ -543,8 +543,6 @@ static void testNodeLayerMetadata(void)
            .layer_group           = kNodeLayer3,
            .layer_group_next_node = kNodeLayer3,
            .layer_group_prev_node = kNodeLayerNone,
-           .can_have_next         = true,
-           .can_have_prev         = false,
     };
     node_t n_tail = {
         .name                  = (char *) "tail",
@@ -553,8 +551,6 @@ static void testNodeLayerMetadata(void)
         .layer_group           = kNodeLayer3,
         .layer_group_next_node = kNodeLayerNone,
         .layer_group_prev_node = kNodeLayer3,
-        .can_have_next         = false,
-        .can_have_prev         = true,
     };
     tunnel_t *t_head = tunnelCreate(&n_head, 0, 0);
     tunnel_t *t_tail = tunnelCreate(&n_tail, 0, 0);

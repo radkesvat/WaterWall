@@ -328,8 +328,6 @@ Source-backed metadata:
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagChainHead` &#124; `kNodeFlagSupportsSplice` |
-| `can_have_prev` | `false` |
-| `can_have_next` | `true` |
 | `layer_group` | `kNodeLayerAnything` |
 | `layer_group_prev_node` | `kNodeLayerNone` |
 | `layer_group_next_node` | `kNodeLayer3 \| kNodeLayer4Datagram` |

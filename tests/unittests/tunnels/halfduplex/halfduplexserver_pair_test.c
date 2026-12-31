@@ -42,8 +42,6 @@ static node_t makeNode(const char *name, unsigned flags)
                      .type                  = (char *) "test",
                      .hash_name             = calcHashBytes(name, stringLength(name)),
                      .flags                 = flags | kNodeFlagSupportsSplice,
-                     .can_have_prev         = true,
-                     .can_have_next         = true,
                      .layer_group           = kNodeLayer4,
                      .layer_group_prev_node = kNodeLayer4,
                      .layer_group_next_node = kNodeLayer4};

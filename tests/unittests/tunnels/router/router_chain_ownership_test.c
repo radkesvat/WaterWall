@@ -20,8 +20,6 @@ static node_t testNode(const char *name, enum node_flags flags)
         .layer_group           = kNodeLayer4,
         .layer_group_prev_node = flags == kNodeFlagChainHead ? kNodeLayerNone : kNodeLayer4,
         .layer_group_next_node = flags == kNodeFlagChainEnd ? kNodeLayerNone : kNodeLayer4,
-        .can_have_prev         = flags != kNodeFlagChainHead,
-        .can_have_next         = flags != kNodeFlagChainEnd,
     };
 }
 

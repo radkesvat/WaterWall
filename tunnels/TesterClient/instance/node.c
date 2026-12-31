@@ -16,8 +16,6 @@ node_t nodeTesterClientGet(void)
               .layer_group           = kNodeLayerAnything,
               .layer_group_next_node = kNodeLayerAnything,
               .layer_group_prev_node = kNodeLayerNone,
-              .can_have_next         = true,
-              .can_have_prev         = false,
     };
     return node_testerclient;
 }

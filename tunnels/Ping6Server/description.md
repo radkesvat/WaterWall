@@ -224,7 +224,6 @@ worker; a later stateful consumer establishes its own transport-flow affinity.
 | --- | --- |
 | `version` | `1` |
 | flags | `kNodeFlagNone` |
-| `can_have_prev` / `can_have_next` | `true` / `true` |
 | node / previous / next layer | `kNodeLayer3` |
 | `required_padding_left` | `9` bytes (direct) or `49` (ipv6-in-ipv4), selected during construction |
 | line state | none |

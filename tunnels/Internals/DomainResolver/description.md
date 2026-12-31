@@ -794,8 +794,6 @@ Each direction has its own pressure state.
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagSupportsSplice` |
-| `can_have_prev` | `true` |
-| `can_have_next` | `true` |
 | `layer_group` | `kNodeLayerAnything` |
 | `layer_group_prev_node` | `kNodeLayerSameAsNext` |
 | `layer_group_next_node` | `kNodeLayerSameAsPrev` |

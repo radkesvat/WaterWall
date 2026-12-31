@@ -1182,7 +1182,6 @@ static node_t packetSink(const char *name)
         .layer_group           = kNodeLayer3,
         .layer_group_prev_node = kNodeLayer3,
         .layer_group_next_node = kNodeLayerNone,
-        .can_have_prev         = true,
     };
 }
 
@@ -1204,7 +1203,6 @@ static void testHelperInitDeduplication(test_env_t *env)
                                          .layer_group           = kNodeLayer3,
                                          .layer_group_prev_node = kNodeLayerNone,
                                          .layer_group_next_node = kNodeLayer3,
-                                         .can_have_next         = true,
                                          .next                  = owner.name,
                                          .hash_next             = owner.hash_name};
         tunnel_t head                 = {.node = &source};

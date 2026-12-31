@@ -134,8 +134,6 @@ static void registerProbeTypes(void)
                        .layer_group = kNodeLayer4,
                        .layer_group_prev_node = i == 0 ? kNodeLayerNone : kNodeLayer4,
                        .layer_group_next_node = i == 0 ? kNodeLayer4 : kNodeLayerNone,
-                       .can_have_next         = i == 0,
-                       .can_have_prev         = i != 0,
                        .createHandle          = probeCreate};
         nodelibraryRegister(node);
     }

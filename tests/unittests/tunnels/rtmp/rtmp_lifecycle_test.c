@@ -36,7 +36,8 @@ static void setupFixture(est_fixture_t *f, node_t *metadata, bool server)
 {
     estFixtureBegin(f);
     *metadata = server ? nodeRtmpServerGet() : nodeRtmpClientGet();
-    twfRequire(metadata->layer_group == kNodeLayer4 && metadata->can_have_prev && metadata->can_have_next &&
+    twfRequire(metadata->layer_group == kNodeLayer4 && metadata->layer_group_prev_node == kNodeLayer4Stream &&
+                   metadata->layer_group_next_node == kNodeLayer4Stream &&
                    (metadata->flags & kNodeFlagBlocksSplice) != 0 && metadata->required_padding_left == 0,
                "RTMP metadata changed its layer, adjacency, splice or padding contract");
     metadata->node_settings_json = cJSON_CreateObject();

@@ -264,6 +264,11 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
 
     node_t node = nodelibraryLoadByTypeName(type);
     require(node.createHandle != NULL, "current external-node ABI fixture was rejected");
+    require(node.flags == (kNodeFlagChainEnd | kNodeFlagPreferLargeTcpBuffers) &&
+                node.layer_group == kNodeLayerAnything &&
+                node.layer_group_prev_node == (kNodeLayer3 | kNodeLayer4Stream) &&
+                node.layer_group_next_node == kNodeLayerNone,
+            "external node and host disagree on terminal metadata");
     tunnel_t *tunnel = nodemanagerCreateTunnelInstance(&node);
     require(tunnel != NULL, "current external-node ABI tunnel construction failed");
     lifecycle_node_fixture_snapshot_t snapshot;
@@ -272,10 +277,20 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
                 snapshot.tunnel_state_offset == offsetof(tunnel_t, state) &&
                 (uintptr_t) tunnelGetState(tunnel) % kCpuLineCacheSize == 0,
             "external node and host disagree on tunnel state offset or alignment");
-    tunnel_t        owner = {.node = &node, .lstate_size = kCpuLineCacheSize};
-    tunnel_chain_t *chain = tunnelchainCreate(1);
+    node_t          source = {.type                  = (char *) "HostSource",
+                              .flags                 = kNodeFlagChainHead,
+                              .layer_group           = kNodeLayerAnything,
+                              .layer_group_prev_node = kNodeLayerNone,
+                              .layer_group_next_node = kNodeLayer3 | kNodeLayer4Stream};
+    node_t          middle = {.type                  = (char *) "HostRelay",
+                              .flags                 = kNodeFlagNone,
+                              .layer_group           = kNodeLayerAnything,
+                              .layer_group_prev_node = kNodeLayerSameAsNext,
+                              .layer_group_next_node = kNodeLayerSameAsPrev};
+    tunnel_t        owner  = {.node = &source, .lstate_size = kCpuLineCacheSize};
+    tunnel_chain_t *chain  = tunnelchainCreate(1);
     // The host relay adds one dispatch slot without moving the terminal's relative protocol offset.
-    tunnel_t *relay = tunnelCreate(&node, 0, 0);
+    tunnel_t *relay = tunnelCreate(&middle, 0, 0);
     require(relay != NULL, "failed to create a host relay");
     tunnelBind(&owner, relay);
     tunnelBind(relay, tunnel);
@@ -283,6 +298,9 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
             "failed to assemble the external fixture chain");
     require(tunnel->chain_index == 2 && tunnel->lstate_offset == owner.lstate_size,
             "host did not assign the external terminal its own slot after the stateless relay");
+    require(nodeLayerSolveChain(chain, NULL), "external terminal does not fit the host chain");
+    require(chain->prefer_large_tcp_buffers, "host ignored the external terminal's TCP buffer preference");
+    // Both layers remain possible. Exercise both callback paths on the same module instance.
     chain->contains_packet_node = true;
     require(tunnelchainFinalize(chain), "failed to finalize external fixture chain");
     const wid_t saved_workers       = GSTATE.workers_count;

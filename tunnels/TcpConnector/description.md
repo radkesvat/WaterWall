@@ -140,16 +140,17 @@ array and connect the neighboring nodes shown above.
 - `large-send-buffer` `(boolean or positive integer)`
   Sets `SO_SNDBUF` on outbound sockets.
   `true` uses WaterWall's default large socket buffer size, currently `16777216` bytes. `false` leaves the kernel default unchanged. A positive integer sets the requested byte size directly.
-  Default: `false`, or `true` when this option is omitted and the chain contains `MuxClient` or `MuxServer`.
+  The chain-wide preference below determines the default.
 
 - `large-recv-buffer` `(boolean or positive integer)`
   Sets `SO_RCVBUF` on outbound sockets.
   `true` uses WaterWall's default large socket buffer size, currently `16777216` bytes. `false` leaves the kernel default unchanged. A positive integer sets the requested byte size directly.
-  Default: `false`, or `true` when this option is omitted and the chain contains `MuxClient` or `MuxServer`.
+  The chain-wide preference below determines the default.
 
-  Mux chains explicitly request 16 MiB for omitted buffer options, regardless of
-  core `misc.tcp-tune` or sysctl success. Without a Mux node, omitted options use
-  kernel defaults. Explicit `false`, `true`, or byte sizes keep their meanings.
+  `MuxClient` and `MuxServer` set `kNodeFlagPreferLargeTcpBuffers`. Any node
+  with this flag, even on a side branch, requests 16 MiB per omitted option
+  for the whole chain. Otherwise omitted options use kernel defaults. Explicit
+  settings take precedence independently of `misc.tcp-tune` or sysctl success.
 
 - `fwmark` `(integer)`
   Linux-style socket mark.
@@ -169,7 +170,7 @@ array and connect the neighboring nodes shown above.
   Controls local lookup, address selection and DNS transport. By default, native resolution uses the core address preference. See DNS behaviour below.
 
 When `addresses` is used, destination-specific options can be set at the top level as defaults and overridden independently by each address object. A destination's `dns-behaviour` accepts only `strategy`; lookup enablement and DNS transport remain node settings.
-For `large-send-buffer` and `large-recv-buffer`, an omitted top-level value becomes `true` automatically when the finalized chain contains `MuxClient` or `MuxServer`, independently of core `misc.tcp-tune`. A per-address omitted value inherits the effective top-level value. Explicit `false` still disables explicit socket buffer sizing.
+For `large-send-buffer` and `large-recv-buffer`, each omitted per-address option inherits the effective top-level value. Set either option to `false` to keep the corresponding kernel default.
 
 ### DNS behaviour
 
@@ -495,8 +496,6 @@ Source-backed metadata:
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagChainEnd \| kNodeFlagSupportsSplice` |
-| `can_have_prev` | `true` |
-| `can_have_next` | `false` |
 | `layer_group` | `kNodeLayer4` |
 | `layer_group_prev_node` | `kNodeLayer4Stream` |
 | `layer_group_next_node` | `kNodeLayerNone` |

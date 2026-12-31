@@ -377,8 +377,6 @@ Source-backed metadata:
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagSupportsSplice` |
-| `can_have_prev` | `true` |
-| `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer4` |
 | `layer_group_prev_node` | `kNodeLayer4` for constant port, otherwise `kNodeLayer4Stream` |
 | `layer_group_next_node` | `kNodeLayer4` for constant port and protocol override, otherwise `kNodeLayer4Stream` |

@@ -106,16 +106,17 @@ One of `port` or `port-range` is required.
 - `large-send-buffer` `(boolean or positive integer)`
   Sets `SO_SNDBUF` on accepted TCP sockets.
   `true` uses WaterWall's default large socket buffer size, currently `16777216` bytes. `false` leaves the kernel default unchanged. A positive integer sets the requested byte size directly.
-  Default: `false`, or `true` when this option is omitted and the chain contains `MuxClient` or `MuxServer`.
+  The chain-wide preference below determines the default.
 
 - `large-recv-buffer` `(boolean or positive integer)`
   Sets `SO_RCVBUF` on accepted TCP sockets.
   `true` uses WaterWall's default large socket buffer size, currently `16777216` bytes. `false` leaves the kernel default unchanged. A positive integer sets the requested byte size directly.
-  Default: `false`, or `true` when this option is omitted and the chain contains `MuxClient` or `MuxServer`.
+  The chain-wide preference below determines the default.
 
-  Mux chains explicitly request 16 MiB for omitted buffer options, regardless of
-  core `misc.tcp-tune` or sysctl success. Without a Mux node, omitted options use
-  kernel defaults. Explicit `false`, `true`, or byte sizes keep their meanings.
+  `MuxClient` and `MuxServer` set `kNodeFlagPreferLargeTcpBuffers`. Any node
+  with this flag, even on a side branch, requests 16 MiB per omitted option
+  for the whole chain. Otherwise omitted options use kernel defaults. Explicit
+  settings take precedence independently of `misc.tcp-tune` or sysctl success.
 
 - `interface` `(string)`
   Restricts the listener to a local network interface.
@@ -348,8 +349,6 @@ Source-backed metadata:
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagChainHead \| kNodeFlagSupportsSplice` |
-| `can_have_prev` | `false` |
-| `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer4` |
 | `layer_group_prev_node` | `kNodeLayerNone` |
 | `layer_group_next_node` | `kNodeLayer4Stream` |

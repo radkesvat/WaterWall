@@ -22,8 +22,6 @@ node_t nodeConnectionToPacketsGet(void)
               .layer_group           = kNodeLayer3 | kNodeLayer4,
               .layer_group_next_node = kNodeLayer3,
               .layer_group_prev_node = kNodeLayer4,
-              .can_have_next         = true,
-              .can_have_prev         = true,
     };
     return node_ctp;
 }

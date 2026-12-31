@@ -93,8 +93,6 @@ Source-backed metadata:
 | Property | Value |
 | --- | --- |
 | node flags | `kNodeFlagChainHead` &#124; `kNodeFlagSingleton` |
-| `can_have_prev` | `false` |
-| `can_have_next` | `true` |
 | `layer_group` | `kNodeLayer3` |
 | `layer_group_prev_node` | `kNodeLayerNone` |
 | `layer_group_next_node` | `kNodeLayer3` |

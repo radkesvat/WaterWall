@@ -104,7 +104,7 @@ line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, Lin
 static tunnel_t *createTester(node_t *node, bool packet_mode, bool stateless, unsigned chunks)
 {
     *node = nodeTesterServerGet();
-    twfRequire(node->flags == kNodeFlagChainEnd && ! node->can_have_next && node->can_have_prev &&
+    twfRequire(node->flags == kNodeFlagChainEnd && node->layer_group_prev_node == kNodeLayerAnything &&
                    node->layer_group_next_node == kNodeLayerNone,
                "TesterServer must terminate the chain");
     cJSON *settings = cJSON_CreateObject();

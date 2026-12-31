@@ -102,8 +102,6 @@ static node_t testNode(const char *name, enum node_flags role)
         .layer_group           = kNodeLayer4,
         .layer_group_prev_node = prev ? kNodeLayer4 : kNodeLayerNone,
         .layer_group_next_node = next ? kNodeLayer4 : kNodeLayerNone,
-        .can_have_prev         = prev,
-        .can_have_next         = next,
     };
 }
 
