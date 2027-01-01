@@ -205,6 +205,8 @@ static void testAdmissionAndRefusal(void)
     require(tunWriterTrySend(&writer, refused) == kTunWriterSendDown, "closed writer accepted output");
     const size_t charge = sbufGetAllocationCharge(refused);
     require(tunWriterOpen(&writer, 2, SIZE_MAX, &output, writeBatch), "open packet-limited writer");
+    reject_next = true;
+    require(tunWriterTrySend(&writer, refused) == kTunWriterSendClosed, "first flush refusal not reported");
     require(tunWriterTrySend(&writer, packet(0, 64)) == kTunWriterSendOk, "worker zero admission");
     testWorkerBindWID(1);
     require(tunWriterTrySend(&writer, packet(1, 64)) == kTunWriterSendOk, "worker one admission");

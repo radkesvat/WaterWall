@@ -97,37 +97,20 @@ void                           __real_bufferpoolReuseBuffer(buffer_pool_t *pool,
 void                           __wrap_bufferpoolReuseBuffer(buffer_pool_t *pool, sbuf_t *buffer);
 void                           __real_sbufDestroy(sbuf_t *buffer);
 void                           __wrap_sbufDestroy(sbuf_t *buffer);
-worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback callback,
-                                                                             WorkerMessageCleanupCallback cleanup,
-                                                                             void *arg1, void *arg2, void *arg3);
 worker_message_submit_result_e __wrap_sendWorkerMessageTimedWithCleanup(wid_t wid, WorkerMessageCallback callback,
                                                                         WorkerMessageCleanupCallback cleanup,
                                                                         uint32_t delay_ms, void *arg1, void *arg2,
                                                                         void *arg3);
-
-static worker_message_submit_result_e captureMessage(wid_t wid, WorkerMessageCallback callback,
-                                                     WorkerMessageCleanupCallback cleanup, uint32_t delay_ms,
-                                                     void *arg1, void *arg2, void *arg3)
-{
-    require(message_count < ARRAY_SIZE(messages), "raw retry did not yield or exceeded the bounded fixture");
-    messages[message_count++] = (captured_message_t) {wid, delay_ms, callback, cleanup, arg1, arg2, arg3};
-    return kWorkerMessageSubmitAccepted;
-}
-
-worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback callback,
-                                                                             WorkerMessageCleanupCallback cleanup,
-                                                                             void *arg1, void *arg2, void *arg3)
-{
-    return captureMessage(wid, callback, cleanup, 0, arg1, arg2, arg3);
-}
 
 worker_message_submit_result_e __wrap_sendWorkerMessageTimedWithCleanup(wid_t wid, WorkerMessageCallback callback,
                                                                         WorkerMessageCleanupCallback cleanup,
                                                                         uint32_t delay_ms, void *arg1, void *arg2,
                                                                         void *arg3)
 {
-    require(delay_ms == 1, "raw EAGAIN retry did not use its bounded event delay");
-    return captureMessage(wid, callback, cleanup, delay_ms, arg1, arg2, arg3);
+    require(delay_ms <= 1, "raw writer scheduled a delay beyond the 1 ms retry interval");
+    require(message_count < ARRAY_SIZE(messages), "raw retry did not yield or exceeded the bounded fixture");
+    messages[message_count++] = (captured_message_t) {wid, delay_ms, callback, cleanup, arg1, arg2, arg3};
+    return kWorkerMessageSubmitAccepted;
 }
 
 static void runMessage(captured_message_t message)
@@ -386,7 +369,8 @@ static void testHeaderOnlyAndBatchLimit(void)
         armSends(expected, count == 1 ? 1 : 2);
         for (unsigned i = 0; i < count; ++i)
             queuePacket(&rdev, i, 0, sizeof(struct iphdr));
-        require(send_calls == 0 && message_count == 1, "raw enqueue performed native I/O or failed coalescing");
+        require(send_calls == 0 && message_count == 1 && messages[0].delay_ms == 0,
+                "raw enqueue did not queue one immediate drain");
         runAllMessages();
         require(send_calls == send_count, "raw 512-packet batch limit did not preserve native batching");
         for (unsigned i = 0; i < count; ++i)
@@ -445,7 +429,9 @@ static void testSendErrorPolicy(void)
     for (unsigned i = 0; i < 8; ++i)
         queuePacket(&rdev, i, 0, 21);
     runMessage(takeMessage());
-    require(send_calls == 1 && buffers[0].settled == 0, "EINTR retried synchronously or discarded output");
+    require(send_calls == 1 && buffers[0].settled == 0 && message_count - message_head == 1 &&
+                messages[message_head].delay_ms == 0,
+            "EINTR did not preserve the packet and queue one immediate retry");
     runAllMessages();
     require(send_calls == send_count && rawLifecycleLoad(&rdev.lifecycle) == kRawLifecycleFailed,
             "raw errors stopped before or continued beyond the terminal failure");

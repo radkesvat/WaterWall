@@ -8,7 +8,8 @@
 
 #define i_type tun_writer_buffers_t
 #define i_key  sbuf_t *
-#include "stc/deque.h"
+#define i_opt  c_no_clone
+#include "stc/queue.h"
 
 typedef struct tun_writer_queue_s
 {
@@ -97,7 +98,7 @@ static void tunWriterDiscardQueue(tun_writer_generation_t *generation, tun_write
 {
     while (! tun_writer_buffers_t_is_empty(&queue->buffers))
     {
-        sbuf_t      *buffer = tun_writer_buffers_t_pull_front(&queue->buffers);
+        sbuf_t      *buffer = tun_writer_buffers_t_pull(&queue->buffers);
         const size_t charge = sbufGetAllocationCharge(buffer);
         sbufDestroy(buffer);
         tunWriterReleaseBudget(generation, 1, charge);
@@ -167,7 +168,7 @@ static void tunWriterDrain(void *worker_arg, void *arg1, void *arg2, void *arg3)
         /* An oversized retained allocation still makes progress alone. */
         if (count != 0 && next_charge > kTunWriterBatchCharge - min(charge, (size_t) kTunWriterBatchCharge))
             break;
-        buffers[count++] = tun_writer_buffers_t_pull_front(&queue->buffers);
+        buffers[count++] = tun_writer_buffers_t_pull(&queue->buffers);
         charge += next_charge;
     }
 
@@ -306,16 +307,16 @@ tun_writer_send_result_t tunWriterTrySend(tun_writer_t *writer, sbuf_t *buffer)
         queue->last_refused_limit   = generation->charge_limit;
         goto budget_refused;
     }
-    discard tun_writer_buffers_t_push_back(&queue->buffers, buffer);
+    /* The flush is force-queued on this worker. CloseWait also waits for
+     * the gate, so neither can drain before the append. */
     if (! queue->scheduled && ! tunWriterSchedule(generation, queue, worker->wid))
     {
-        assert(tun_writer_buffers_t_size(&queue->buffers) == 1);
-        discard tun_writer_buffers_t_pull_back(&queue->buffers);
         atomicStoreExplicit(&queue->cancelled, false, memory_order_release);
         tunWriterReleaseBudget(generation, 1, charge);
         result = kTunWriterSendClosed;
         goto done;
     }
+    discard tun_writer_buffers_t_push(&queue->buffers, buffer);
     result = kTunWriterSendOk;
     goto done;
 budget_refused:

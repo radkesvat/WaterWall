@@ -8,7 +8,8 @@
 
 #define i_type raw_writer_buffers_t
 #define i_key  sbuf_t *
-#include "stc/deque.h"
+#define i_opt  c_no_clone
+#include "stc/queue.h"
 
 struct raw_writer_lane_s
 {
@@ -103,13 +104,13 @@ static void rawWriterDiscardLane(raw_writer_lane_t *lane)
     lane->batch_offset = lane->batch_count = 0;
     while (! raw_writer_buffers_t_is_empty(&lane->buffers))
     {
-        sbufDestroy(raw_writer_buffers_t_pull_front(&lane->buffers));
+        sbufDestroy(raw_writer_buffers_t_pull(&lane->buffers));
         count++;
     }
     rawWriterReleasePackets(lane->generation, count);
 }
 
-static void rawWriterDrain(worker_t *worker, void *arg1, void *arg2, void *arg3);
+static void rawWriterDrain(void *worker_arg, void *arg1, void *arg2, void *arg3);
 
 static void rawWriterTokenCancelled(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
 {
@@ -126,17 +127,8 @@ static void rawWriterTokenCancelled(void *arg1, void *arg2, void *arg3, worker_m
 static bool rawWriterPostToken(raw_writer_generation_t *generation, raw_writer_lane_t *lane, uint32_t delay_ms)
 {
     discard                              atomicIncExplicit(&generation->references, memory_order_relaxed);
-    const worker_message_submit_result_e result =
-        delay_ms == 0
-            ? sendWorkerMessageForceQueueWithCleanup(
-                  lane->wid, (WorkerMessageCallback) rawWriterDrain, rawWriterTokenCancelled, generation, lane, NULL)
-            : sendWorkerMessageTimedWithCleanup(lane->wid,
-                                                (WorkerMessageCallback) rawWriterDrain,
-                                                rawWriterTokenCancelled,
-                                                delay_ms,
-                                                generation,
-                                                lane,
-                                                NULL);
+    const worker_message_submit_result_e result = sendWorkerMessageTimedWithCleanup(
+        lane->wid, rawWriterDrain, rawWriterTokenCancelled, delay_ms, generation, lane, NULL);
     assert(result == kWorkerMessageSubmitAccepted || result == kWorkerMessageSubmitRejectedCleanupRan);
     return result == kWorkerMessageSubmitAccepted;
 }
@@ -150,9 +142,10 @@ static bool rawWriterSchedule(raw_writer_generation_t *generation, raw_writer_la
     return false;
 }
 
-static void rawWriterDrain(worker_t *worker, void *arg1, void *arg2, void *arg3)
+static void rawWriterDrain(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
     discard                  arg3;
+    worker_t                *worker     = worker_arg;
     raw_writer_generation_t *generation = arg1;
     raw_writer_lane_t       *lane       = arg2;
     assert(currentThreadOwnsWorker(worker->wid));
@@ -176,7 +169,7 @@ static void rawWriterDrain(worker_t *worker, void *arg1, void *arg2, void *arg3)
     if (lane->batch_count == 0)
     {
         while (lane->batch_count < ARRAY_SIZE(lane->batch) && ! raw_writer_buffers_t_is_empty(&lane->buffers))
-            lane->batch[lane->batch_count++] = raw_writer_buffers_t_pull_front(&lane->buffers);
+            lane->batch[lane->batch_count++] = raw_writer_buffers_t_pull(&lane->buffers);
     }
 
     bool failed = false;
@@ -322,16 +315,16 @@ raw_writer_send_result_t rawWriterTrySend(raw_writer_t *writer, sbuf_t *buffer)
     result = kRawWriterSendFull;
     if (! rawWriterReservePacket(generation, lane, sbufGetLength(buffer)))
         goto done;
-    discard raw_writer_buffers_t_push_back(&lane->buffers, buffer);
+    /* A zero-delay token waits for this worker to return. CloseWait also
+     * waits for the gate, so neither can drain before the append. */
     if (! lane->scheduled && ! rawWriterSchedule(generation, lane, 0))
     {
-        assert(lane->batch_count == 0 && raw_writer_buffers_t_size(&lane->buffers) == 1);
-        discard raw_writer_buffers_t_pull_back(&lane->buffers);
         atomicStoreExplicit(&lane->cancelled, false, memory_order_release);
         rawWriterReleasePackets(generation, 1);
         result = kRawWriterSendClosed;
         goto done;
     }
+    discard raw_writer_buffers_t_push(&lane->buffers, buffer);
     result = kRawWriterSendOk;
 done:
     quiescenceGateLeave(&generation->gate);

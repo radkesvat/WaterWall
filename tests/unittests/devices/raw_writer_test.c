@@ -69,9 +69,6 @@ typedef struct output_s
     unsigned                  stopped;
 } output_t;
 
-worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback callback,
-                                                                             WorkerMessageCleanupCallback cleanup,
-                                                                             void *arg1, void *arg2, void *arg3);
 worker_message_submit_result_e __wrap_sendWorkerMessageTimedWithCleanup(wid_t wid, WorkerMessageCallback callback,
                                                                         WorkerMessageCleanupCallback cleanup,
                                                                         uint32_t delay, void *arg1, void *arg2,
@@ -80,9 +77,12 @@ void                           __real_sbufDestroy(sbuf_t *buffer);
 void                           __wrap_sbufDestroy(sbuf_t *buffer);
 bool                           __wrap_requestProgramShutdown(int code);
 
-static worker_message_submit_result_e capture(wid_t wid, uint32_t delay, WorkerMessageCallback callback,
-                                              WorkerMessageCleanupCallback cleanup, void *arg1, void *arg2, void *arg3)
+worker_message_submit_result_e __wrap_sendWorkerMessageTimedWithCleanup(wid_t wid, WorkerMessageCallback callback,
+                                                                        WorkerMessageCleanupCallback cleanup,
+                                                                        uint32_t delay, void *arg1, void *arg2,
+                                                                        void *arg3)
 {
+    require(delay <= 1, "raw writer scheduled a delay beyond the 1 ms retry interval");
     pthread_mutex_lock(&capture_mutex);
     if (reject_next)
     {
@@ -95,22 +95,6 @@ static worker_message_submit_result_e capture(wid_t wid, uint32_t delay, WorkerM
     captured[captured_count++] = (captured_t) {wid, delay, callback, cleanup, arg1, arg2, arg3};
     pthread_mutex_unlock(&capture_mutex);
     return kWorkerMessageSubmitAccepted;
-}
-
-worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid_t wid, WorkerMessageCallback callback,
-                                                                             WorkerMessageCleanupCallback cleanup,
-                                                                             void *arg1, void *arg2, void *arg3)
-{
-    return capture(wid, 0, callback, cleanup, arg1, arg2, arg3);
-}
-
-worker_message_submit_result_e __wrap_sendWorkerMessageTimedWithCleanup(wid_t wid, WorkerMessageCallback callback,
-                                                                        WorkerMessageCleanupCallback cleanup,
-                                                                        uint32_t delay, void *arg1, void *arg2,
-                                                                        void *arg3)
-{
-    require(delay == 1, "blocked writer must use bounded delayed retry");
-    return capture(wid, delay, callback, cleanup, arg1, arg2, arg3);
 }
 
 void __wrap_sbufDestroy(sbuf_t *buffer)
@@ -222,7 +206,8 @@ static void testBatchAndPartialFifo(void)
     require(rawWriterOpen(&writer, 1024, 1, &output, writeBatch, stopWorker), "open batching writer");
     for (unsigned i = 0; i < 513; ++i)
         require(rawWriterTrySend(&writer, packet(i)) == kRawWriterSendOk, "batch admission");
-    require(captured_count == 1 && output.calls == 0, "submission wrote inline or did not coalesce");
+    require(captured_count == 1 && captured[0].delay == 0 && output.calls == 0,
+            "submission did not queue one immediate drain");
     runAll();
     require(output.calls == 2 && output.batch_sizes[0] == 512 && output.batch_sizes[1] == 1, "512-packet drain bound");
     for (unsigned i = 0; i < 513; ++i)
@@ -325,6 +310,7 @@ static void testExternalCompletionAndRetirement(void)
     pthread_t completion;
     require(pthread_create(&completion, NULL, notifyForeign, output.lanes[0]) == 0, "completion create");
     require(pthread_join(completion, NULL) == 0, "completion join");
+    require(captured_count == 1 && captured[0].delay == 0, "native completion did not queue one immediate drain");
     runAll();
     require(output.counts[0] == 2 && output.sequences[0][0] == 0 && output.sequences[0][1] == 1,
             "external completion violated FIFO");
@@ -368,11 +354,11 @@ static void testRefusalCancellationAndStaleTokens(void)
     raw_writer_t writer;
     output_t     old = {.prefix = SIZE_MAX}, reopened = {.prefix = SIZE_MAX};
     rawWriterInit(&writer);
-    require(rawWriterOpen(&writer, 8, 1, &old, writeBatch, stopWorker), "open refusal writer");
+    require(rawWriterOpen(&writer, 1, 1, &old, writeBatch, stopWorker), "open refusal writer");
     sbuf_t *buffer = packet(0);
     reject_next    = true;
     require(rawWriterTrySend(&writer, buffer) == kRawWriterSendClosed, "refusal not returned to caller");
-    require(rawWriterTrySend(&writer, buffer) == kRawWriterSendOk, "refusal consumed original buffer");
+    require(rawWriterTrySend(&writer, buffer) == kRawWriterSendOk, "refusal lost the buffer or its only packet slot");
     captured_t stale = takeToken(0);
     rawWriterCloseWait(&writer);
     require(rawWriterOpen(&writer, 8, 1, &reopened, writeBatch, stopWorker), "reopen writer");

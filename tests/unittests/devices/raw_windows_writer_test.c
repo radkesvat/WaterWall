@@ -67,10 +67,11 @@ static log_rate_limiter_report_t fixtureDiscardRecord(log_rate_limiter_t *limite
     return logRateLimiterRecordAt(limiter, interval_ms, discard_clock_ms);
 }
 
-static worker_message_submit_result_e fixtureQueue(wid_t wid, WorkerMessageCallback callback,
-                                                   WorkerMessageCleanupCallback cleanup, void *arg1, void *arg2,
-                                                   void *arg3)
+static worker_message_submit_result_e fixtureTimed(wid_t wid, WorkerMessageCallback callback,
+                                                   WorkerMessageCleanupCallback cleanup, uint32_t delay, void *arg1,
+                                                   void *arg2, void *arg3)
 {
+    require(delay == 0, "Windows output used a polling retry instead of completion notification");
     const bool foreign = ! currentThreadIsWorker();
     EnterCriticalSection(&capture_lock);
     if (reject_next)
@@ -89,21 +90,6 @@ static worker_message_submit_result_e fixtureQueue(wid_t wid, WorkerMessageCallb
     return kWorkerMessageSubmitAccepted;
 }
 
-static worker_message_submit_result_e fixtureTimed(wid_t wid, WorkerMessageCallback callback,
-                                                   WorkerMessageCleanupCallback cleanup, uint32_t delay, void *arg1,
-                                                   void *arg2, void *arg3)
-{
-    discard wid;
-    discard callback;
-    discard cleanup;
-    discard delay;
-    discard arg1;
-    discard arg2;
-    discard arg3;
-    require(false, "Windows output used a polling retry instead of completion notification");
-    return kWorkerMessageSubmitRejectedCleanupRan;
-}
-
 static void fixtureDestroyBuffer(sbuf_t *buf)
 {
     for (size_t i = 0; i < ARRAY_SIZE(operations); ++i)
@@ -120,12 +106,10 @@ static bool fixtureShutdownRequest(int status)
     return true;
 }
 
-#define sendWorkerMessageForceQueueWithCleanup fixtureQueue
 #define sendWorkerMessageTimedWithCleanup      fixtureTimed
 #define requestProgramShutdown                 fixtureShutdownRequest
 #define sbufDestroy                            fixtureDestroyBuffer
 #include "../../../ww/devices/raw/raw_writer.c"
-#undef sendWorkerMessageForceQueueWithCleanup
 #undef sendWorkerMessageTimedWithCleanup
 #undef requestProgramShutdown
 #undef sbufDestroy

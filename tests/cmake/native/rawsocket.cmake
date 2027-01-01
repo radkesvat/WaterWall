@@ -15,7 +15,6 @@ if(TARGET ww AND LINUX)
     ${CMAKE_SOURCE_DIR}/ww/devices/raw/raw_writer.c)
   target_link_libraries(raw_writer_test PRIVATE ww)
   target_link_options(raw_writer_test PRIVATE
-    "-Wl,--wrap=sendWorkerMessageForceQueueWithCleanup"
     "-Wl,--wrap=sendWorkerMessageTimedWithCleanup"
     "-Wl,--wrap=sbufDestroy"
     "-Wl,--wrap=requestProgramShutdown")
@@ -29,7 +28,6 @@ if(TARGET ww AND LINUX)
     "-Wl,--wrap=rawLinuxNotrackRemove"
     "-Wl,--wrap=sendmmsg"
     "-Wl,--wrap=poll"
-    "-Wl,--wrap=sendWorkerMessageForceQueueWithCleanup"
     "-Wl,--wrap=sendWorkerMessageTimedWithCleanup"
     "-Wl,--wrap=bufferpoolReuseBuffer"
     "-Wl,--wrap=sbufDestroy"
