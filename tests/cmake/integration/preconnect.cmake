@@ -52,7 +52,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND
   add_waterwall_isolated_test(waterwall.preconnect_config
     "${PYTHON3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/preconnect_config_validation_test.py"
     "$<TARGET_FILE:${WATERWALL_TEST_TARGET}>" ${preconnect_config_modes})
-  set_tests_properties(waterwall.preconnect_config PROPERTIES TIMEOUT 120)
+  # With all modes enabled, over 100 serial launches each unpack the CI runtime.
+  # The fixture enforces separate startup and shutdown deadlines for each child.
+  set_tests_properties(waterwall.preconnect_config PROPERTIES TIMEOUT 360)
   add_waterwall_test_labels(waterwall.preconnect_config "integration" "tunnels" "configuration")
   add_waterwall_case_resource_lock(waterwall.preconnect_config preconnect_config)
 endif()
