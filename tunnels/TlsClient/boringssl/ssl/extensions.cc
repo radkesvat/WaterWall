@@ -1853,9 +1853,21 @@ static bool ext_ec_point_add_extension(const SSL_HANDSHAKE *hs, CBB *out) {
   CBB contents, formats;
   if (!CBB_add_u16(out, TLSEXT_TYPE_ec_point_formats) ||
       !CBB_add_u16_length_prefixed(out, &contents) ||
-      !CBB_add_u8_length_prefixed(&contents, &formats) ||
-      !CBB_add_u8(&formats, TLSEXT_ECPOINTFORMAT_uncompressed) ||
-      !CBB_flush(out)) {
+      !CBB_add_u8_length_prefixed(&contents, &formats)) {
+    return false;
+  }
+  // SSL_set_hello_profile may replace the advertised point format list. The
+  // caller guarantees it contains the uncompressed format (RFC 8422), which is
+  // the only format this stack can use.
+  if (hs->ssl->hello_ec_point_formats.empty()) {
+    if (!CBB_add_u8(&formats, TLSEXT_ECPOINTFORMAT_uncompressed)) {
+      return false;
+    }
+  } else if (!CBB_add_bytes(&formats, hs->ssl->hello_ec_point_formats.data(),
+                            hs->ssl->hello_ec_point_formats.size())) {
+    return false;
+  }
+  if (!CBB_flush(out)) {
     return false;
   }
 
@@ -4324,6 +4336,33 @@ static_assert(kNumExtensions <=
               "too many extensions for received bitset");
 
 bool ssl_setup_extension_permutation(SSL_HANDSHAKE *hs) {
+  if (!hs->ssl->hello_extension_order.empty() && !hs->config->permute_extensions) {
+    // SSL_set_hello_profile: the listed extensions come first, in the given
+    // order; everything else keeps its relative library order after them (so
+    // padding and pre_shared_key stay last).
+    Array<uint8_t> fixed;
+    if (!fixed.InitForOverwrite(kNumExtensions)) {
+      return false;
+    }
+    bool placed[kNumExtensions] = {false};
+    size_t n = 0;
+    for (uint16_t type : hs->ssl->hello_extension_order) {
+      for (size_t i = 0; i < kNumExtensions; i++) {
+        if (kExtensions[i].value == type && !placed[i]) {
+          placed[i] = true;
+          fixed[n++] = static_cast<uint8_t>(i);
+          break;
+        }
+      }
+    }
+    for (size_t i = 0; i < kNumExtensions; i++) {
+      if (!placed[i]) {
+        fixed[n++] = static_cast<uint8_t>(i);
+      }
+    }
+    hs->extension_permutation = std::move(fixed);
+    return true;
+  }
   if (!hs->config->permute_extensions) {
     return true;
   }

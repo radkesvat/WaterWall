@@ -4353,6 +4353,13 @@ class SSLImpl : public ssl_st {
   ssl_record_write_finish_func record_write_finish = nullptr;
   void *record_write_arg = nullptr;
 
+  // WaterWall's optional ClientHello advertisement overrides, see
+  // SSL_set_hello_profile. Empty means the default advertisement.
+  Array<uint16_t> hello_tls13_ciphers;
+  Array<uint16_t> hello_tls12_ciphers;
+  Array<uint16_t> hello_extension_order;
+  Array<uint8_t> hello_ec_point_formats;
+
   // session info
 
   // initial_timeout_duration_ms is the default DTLS timeout duration in

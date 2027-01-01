@@ -2974,6 +2974,32 @@ void SSL_set_record_write_buffer_callbacks(
   ssl_impl->record_write_arg = reserve != nullptr ? arg : nullptr;
 }
 
+template <typename T>
+static bool CopyHelloList(Array<T> *out, const T *data, size_t count) {
+  if (count == 0 || data == nullptr) {
+    out->Reset();
+    return true;
+  }
+  return out->CopyFrom(Span(data, count));
+}
+
+int SSL_set_hello_profile(SSL *ssl, const SSL_HELLO_PROFILE *profile) {
+  auto *ssl_impl = FromOpaque(ssl);
+  static const SSL_HELLO_PROFILE kEmpty = {};
+  if (profile == nullptr) {
+    profile = &kEmpty;
+  }
+  return CopyHelloList(&ssl_impl->hello_tls13_ciphers, profile->tls13_ciphers,
+                       profile->num_tls13_ciphers) &&
+         CopyHelloList(&ssl_impl->hello_tls12_ciphers, profile->tls12_ciphers,
+                       profile->num_tls12_ciphers) &&
+         CopyHelloList(&ssl_impl->hello_extension_order,
+                       profile->extension_order, profile->num_extension_order) &&
+         CopyHelloList(&ssl_impl->hello_ec_point_formats,
+                       profile->ec_point_formats,
+                       profile->num_ec_point_formats);
+}
+
 void SSL_CTX_set_keylog_callback(SSL_CTX *ctx,
                                  void (*cb)(const SSL *ssl, const char *line)) {
   FromOpaque(ctx)->keylog_callback = cb;

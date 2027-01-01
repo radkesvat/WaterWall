@@ -1,0 +1,521 @@
+{
+ "name": "rdp_fallback_probe",
+ "nodes": [
+  {
+   "name": "l-same",
+   "type": "TcpListener",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26650,
+    "nodelay": true
+   },
+   "next": "rs-same"
+  },
+  {
+   "name": "rs-same",
+   "type": "RdpServer",
+   "settings": {
+    "wire-profile": "dev-unvalidated-v1",
+    "tls": {
+     "certificate-file": "server.crt",
+     "private-key-file": "server.key"
+    },
+    "private-auth": {
+     "keys-file": "keys.json"
+    },
+    "fallback": {
+     "node": "fb-same",
+     "backend-identity": "same-leaf-as-frontend"
+    }
+   },
+   "next": "app-same"
+  },
+  {
+   "name": "app-same",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26670,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "fb-same",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26660,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "l-diff",
+   "type": "TcpListener",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26651,
+    "nodelay": true
+   },
+   "next": "rs-diff"
+  },
+  {
+   "name": "rs-diff",
+   "type": "RdpServer",
+   "settings": {
+    "wire-profile": "dev-unvalidated-v1",
+    "tls": {
+     "certificate-file": "server.crt",
+     "private-key-file": "server.key"
+    },
+    "private-auth": {
+     "keys-file": "keys.json"
+    },
+    "fallback": {
+     "node": "fb-diff",
+     "backend-identity": "same-leaf-as-frontend"
+    }
+   },
+   "next": "app-diff"
+  },
+  {
+   "name": "app-diff",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26670,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "fb-diff",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26661,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "l-raw",
+   "type": "TcpListener",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26652,
+    "nodelay": true
+   },
+   "next": "rs-raw"
+  },
+  {
+   "name": "rs-raw",
+   "type": "RdpServer",
+   "settings": {
+    "wire-profile": "dev-unvalidated-v1",
+    "tls": {
+     "certificate-file": "server.crt",
+     "private-key-file": "server.key"
+    },
+    "private-auth": {
+     "keys-file": "keys.json"
+    },
+    "fallback": {
+     "node": "fb-raw",
+     "backend-identity": "same-leaf-as-frontend"
+    }
+   },
+   "next": "app-raw"
+  },
+  {
+   "name": "app-raw",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26670,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "fb-raw",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26662,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "l-down",
+   "type": "TcpListener",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26653,
+    "nodelay": true
+   },
+   "next": "rs-down"
+  },
+  {
+   "name": "rs-down",
+   "type": "RdpServer",
+   "settings": {
+    "wire-profile": "dev-unvalidated-v1",
+    "tls": {
+     "certificate-file": "server.crt",
+     "private-key-file": "server.key"
+    },
+    "private-auth": {
+     "keys-file": "keys.json"
+    },
+    "fallback": {
+     "node": "fb-down",
+     "backend-identity": "same-leaf-as-frontend"
+    }
+   },
+   "next": "app-down"
+  },
+  {
+   "name": "app-down",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26670,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "fb-down",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26669,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "l-short",
+   "type": "TcpListener",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26654,
+    "nodelay": true
+   },
+   "next": "rs-short"
+  },
+  {
+   "name": "rs-short",
+   "type": "RdpServer",
+   "settings": {
+    "wire-profile": "dev-unvalidated-v1",
+    "tls": {
+     "certificate-file": "server.crt",
+     "private-key-file": "server.key"
+    },
+    "private-auth": {
+     "keys-file": "keys.json"
+    },
+    "fallback": {
+     "node": "fb-short",
+     "backend-identity": "same-leaf-as-frontend"
+    },
+    "limits": {
+     "classification-deadline-ms": 400
+    }
+   },
+   "next": "app-short"
+  },
+  {
+   "name": "app-short",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26670,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "fb-short",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26660,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "cl-same",
+   "type": "TcpListener",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26640,
+    "nodelay": true
+   },
+   "next": "rc-same"
+  },
+  {
+   "name": "rc-same",
+   "type": "RdpClient",
+   "settings": {
+    "wire-profile": "dev-unvalidated-v1",
+    "server": {
+     "pin-sha256": "15c46099f3cbfb98c71bb4257e423cfdcf181fb7edb4d65b1ec20b38642adaa5",
+     "sni": "rdp.integration.test"
+    },
+    "private-auth": {
+     "key-id": 7,
+     "key-file": "client.key"
+    }
+   },
+   "next": "cc-same"
+  },
+  {
+   "name": "cc-same",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26650,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "cl-diff",
+   "type": "TcpListener",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26641,
+    "nodelay": true
+   },
+   "next": "rc-diff"
+  },
+  {
+   "name": "rc-diff",
+   "type": "RdpClient",
+   "settings": {
+    "wire-profile": "dev-unvalidated-v1",
+    "server": {
+     "pin-sha256": "15c46099f3cbfb98c71bb4257e423cfdcf181fb7edb4d65b1ec20b38642adaa5",
+     "sni": "rdp.integration.test"
+    },
+    "private-auth": {
+     "key-id": 7,
+     "key-file": "client.key"
+    }
+   },
+   "next": "cc-diff"
+  },
+  {
+   "name": "cc-diff",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26651,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "cl-down",
+   "type": "TcpListener",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26643,
+    "nodelay": true
+   },
+   "next": "rc-down"
+  },
+  {
+   "name": "rc-down",
+   "type": "RdpClient",
+   "settings": {
+    "wire-profile": "dev-unvalidated-v1",
+    "server": {
+     "pin-sha256": "15c46099f3cbfb98c71bb4257e423cfdcf181fb7edb4d65b1ec20b38642adaa5",
+     "sni": "rdp.integration.test"
+    },
+    "private-auth": {
+     "key-id": 7,
+     "key-file": "client.key"
+    }
+   },
+   "next": "cc-down"
+  },
+  {
+   "name": "cc-down",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26653,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "l-stand",
+   "type": "TcpListener",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26655,
+    "nodelay": true
+   },
+   "next": "rs-stand"
+  },
+  {
+   "name": "rs-stand",
+   "type": "RdpServer",
+   "settings": {
+    "wire-profile": "dev-unvalidated-v1",
+    "tls": {
+     "certificate-file": "server.crt",
+     "private-key-file": "server.key"
+    },
+    "private-auth": {
+     "keys-file": "keys.json"
+    },
+    "limits": {
+     "classification-deadline-ms": 400
+    }
+   },
+   "next": "app-stand"
+  },
+  {
+   "name": "app-stand",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26670,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "cl-bad",
+   "type": "TcpListener",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26644,
+    "nodelay": true
+   },
+   "next": "rc-bad"
+  },
+  {
+   "name": "rc-bad",
+   "type": "RdpClient",
+   "settings": {
+    "wire-profile": "dev-unvalidated-v1",
+    "server": {
+     "pin-sha256": "15c46099f3cbfb98c71bb4257e423cfdcf181fb7edb4d65b1ec20b38642adaa5",
+     "sni": "rdp.integration.test"
+    },
+    "private-auth": {
+     "key-id": 99,
+     "key-file": "client.key"
+    }
+   },
+   "next": "cc-bad"
+  },
+  {
+   "name": "cc-bad",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26655,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "l-slow",
+   "type": "TcpListener",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26656,
+    "nodelay": true
+   },
+   "next": "rs-slow"
+  },
+  {
+   "name": "rs-slow",
+   "type": "RdpServer",
+   "settings": {
+    "wire-profile": "dev-unvalidated-v1",
+    "tls": {
+     "certificate-file": "server.crt",
+     "private-key-file": "server.key"
+    },
+    "private-auth": {
+     "keys-file": "keys.json"
+    },
+    "fallback": {
+     "node": "fb-slow",
+     "backend-identity": "same-leaf-as-frontend"
+    },
+    "limits": {
+     "backend-connect-deadline-ms": 400,
+     "opening-deadline-ms": 9000
+    }
+   },
+   "next": "app-slow"
+  },
+  {
+   "name": "app-slow",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26670,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "fb-slow",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26663,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "l-bound",
+   "type": "TcpListener",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26657,
+    "nodelay": true
+   },
+   "next": "rs-bound"
+  },
+  {
+   "name": "rs-bound",
+   "type": "RdpServer",
+   "settings": {
+    "wire-profile": "dev-unvalidated-v1",
+    "tls": {
+     "certificate-file": "server.crt",
+     "private-key-file": "server.key"
+    },
+    "private-auth": {
+     "keys-file": "keys.json"
+    },
+    "fallback": {
+     "node": "fb-bound",
+     "backend-identity": "same-leaf-as-frontend"
+    },
+    "limits": {
+     "precommit-entries": 4
+    }
+   },
+   "next": "app-bound"
+  },
+  {
+   "name": "app-bound",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26670,
+    "fastopen": false
+   }
+  },
+  {
+   "name": "fb-bound",
+   "type": "TcpConnector",
+   "settings": {
+    "address": "127.0.0.1",
+    "port": 26664,
+    "fastopen": false
+   }
+  }
+ ]
+}

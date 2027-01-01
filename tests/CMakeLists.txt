@@ -94,7 +94,7 @@ add_subdirectory(benchmarks)
 foreach(family IN ITEMS
     support core api devices dns enet fec gns halfduplex http-framing http-proxy
     kcp mux packet-bridges ping preconnect quic reverse routing rtmp socks
-    stream-codecs tls-reality trojan-vless vmess wireguard-packets
+    stream-codecs rdp tls-reality trojan-vless vmess wireguard-packets
     connection-stripe speed)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/integration/${family}.cmake")
 endforeach()

@@ -1,0 +1,10 @@
+if(TARGET RdpClient AND TARGET RdpServer)
+  add_waterwall_integration_test(waterwall.rdp_roundtrip rdp_roundtrip)
+  add_waterwall_integration_test(waterwall.rdp_roundtrip_tls12 rdp_roundtrip_tls12)
+  add_waterwall_integration_test(waterwall.rdp_roundtrip_shaping rdp_roundtrip_shaping)
+endif()
+
+if(TARGET RdpClient AND TARGET RdpServer AND TARGET TcpListener AND TARGET TcpConnector AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_waterwall_probe_integration_test(waterwall.rdp_fallback_probe rdp_fallback_probe 40)
+  add_waterwall_test_labels(waterwall.rdp_fallback_probe "rdp" "tcp")
+endif()

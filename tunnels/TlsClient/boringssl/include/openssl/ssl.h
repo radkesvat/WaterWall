@@ -5246,6 +5246,32 @@ OPENSSL_EXPORT void SSL_set_record_write_buffer_callbacks(
     SSL *ssl, ssl_record_write_reserve_func reserve,
     ssl_record_write_finish_func finish, void *arg);
 
+// ssl_hello_profile_st lists optional ClientHello advertisement overrides. Every
+// array may be NULL/empty, which keeps WaterWall's default for that field.
+// |tls13_ciphers| and |tls12_ciphers| are cipher suite IDs in wire order;
+// |extension_order| lists extension type values that are sent first, in that
+// order (extensions that are not sent anyway are skipped, all others follow in
+// the library's own order); |ec_point_formats| are the point format codes.
+typedef struct ssl_hello_profile_st {
+  const uint16_t *tls13_ciphers;
+  size_t num_tls13_ciphers;
+  const uint16_t *tls12_ciphers;
+  size_t num_tls12_ciphers;
+  const uint16_t *extension_order;
+  size_t num_extension_order;
+  const uint8_t *ec_point_formats;
+  size_t num_ec_point_formats;
+} SSL_HELLO_PROFILE;
+
+// SSL_set_hello_profile copies |profile| into |ssl| (NULL clears it). It only
+// changes what a client advertises in the ClientHello: which suites a server
+// may select is still decided by the cipher and protocol configuration (a
+// suite that is advertised here but not configured is rejected if selected),
+// so this never widens what the connection accepts. Call it before the
+// handshake starts. Returns one on success and zero on allocation failure.
+OPENSSL_EXPORT int SSL_set_hello_profile(SSL *ssl,
+                                         const SSL_HELLO_PROFILE *profile);
+
 // SSL_CTX_set_keylog_callback configures a callback to log key material. This
 // is intended for debugging use with tools like Wireshark. The `cb` function
 // should log `line` followed by a newline, synchronizing with any concurrent

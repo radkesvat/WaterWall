@@ -107,7 +107,12 @@ static bool ssl_write_client_cipher_list(const SSL_HANDSHAKE *hs, CBB *out,
         SSL_CIPHER_AES_256_GCM_SHA384,
         SSL_CIPHER_CHACHA20_POLY1305_SHA256,
     };
-    for (uint16_t cipher : kChromeTLS13Ciphers) {
+    // SSL_set_hello_profile may replace the advertisement (not the set that
+    // is accepted from the server).
+    const Span<const uint16_t> tls13_advert =
+        ssl->hello_tls13_ciphers.empty() ? Span<const uint16_t>(kChromeTLS13Ciphers)
+                                         : Span<const uint16_t>(ssl->hello_tls13_ciphers);
+    for (uint16_t cipher : tls13_advert) {
       if (!CBB_add_u16(&child, cipher)) {
         return false;
       }
@@ -130,7 +135,10 @@ static bool ssl_write_client_cipher_list(const SSL_HANDSHAKE *hs, CBB *out,
         0x002F,  // TLS_RSA_WITH_AES_128_CBC_SHA
         0x0035,  // TLS_RSA_WITH_AES_256_CBC_SHA
     };
-    for (uint16_t cipher : kChromeTLS12Ciphers) {
+    const Span<const uint16_t> tls12_advert =
+        ssl->hello_tls12_ciphers.empty() ? Span<const uint16_t>(kChromeTLS12Ciphers)
+                                         : Span<const uint16_t>(ssl->hello_tls12_ciphers);
+    for (uint16_t cipher : tls12_advert) {
       if (!CBB_add_u16(&child, cipher)) {
         return false;
       }

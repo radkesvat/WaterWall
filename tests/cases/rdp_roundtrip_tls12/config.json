@@ -1,0 +1,17 @@
+{
+  "name": "rdp_roundtrip_tls12",
+  "nodes": [
+    {"name": "tester-client", "type": "TesterClient", "settings": {"allow-early-response": true}, "next": "rdp-client"},
+    {"name": "rdp-client", "type": "RdpClient",
+     "settings": {"wire-profile": "local-rdp-tls12-v1",
+                  "server": {"pin-sha256": "15c46099f3cbfb98c71bb4257e423cfdcf181fb7edb4d65b1ec20b38642adaa5", "sni": "rdp.integration.test"},
+                  "private-auth": {"key-id": 7, "key-file": "client.key"}},
+     "next": "rdp-server"},
+    {"name": "rdp-server", "type": "RdpServer",
+     "settings": {"wire-profile": "local-rdp-tls12-v1",
+                  "tls": {"certificate-file": "server.crt", "private-key-file": "server.key"},
+                  "private-auth": {"keys-file": "keys.json"}},
+     "next": "tester-server"},
+    {"name": "tester-server", "type": "TesterServer", "settings": {"streaming-response": true}}
+  ]
+}
