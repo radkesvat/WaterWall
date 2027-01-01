@@ -54,49 +54,27 @@ static bool         refuse_next_delayed_line_task;
 static unsigned int line_task_submissions;
 static unsigned int delayed_line_task_submissions;
 
-line_task_submit_result_e __real_lineScheduleTask(line_t *const line, LineTaskFnNoBuf task, tunnel_t *t,
-                                                  LineTaskCancelFn on_cancel);
-line_task_submit_result_e __wrap_lineScheduleTask(line_t *const line, LineTaskFnNoBuf task, tunnel_t *t,
-                                                  LineTaskCancelFn on_cancel);
 line_task_submit_result_e __real_lineScheduleDelayedTask(line_t *const line, LineTaskFnNoBuf task, uint32_t delay_ms,
                                                          tunnel_t *t, LineTaskCancelFn on_cancel);
 line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, LineTaskFnNoBuf task, uint32_t delay_ms,
                                                          tunnel_t *t, LineTaskCancelFn on_cancel);
 
-line_task_submit_result_e __wrap_lineScheduleTask(line_t *const line, LineTaskFnNoBuf task, tunnel_t *t,
-                                                  LineTaskCancelFn on_cancel)
-{
-    line_task_submissions += 1U;
-    if (! refuse_next_line_task)
-    {
-        return __real_lineScheduleTask(line, task, t, on_cancel);
-    }
-
-    refuse_next_line_task = false;
-    lineRef(line);
-    if (on_cancel != NULL)
-    {
-        on_cancel(t, line, kLineTaskCancelEnqueueFailure);
-    }
-    lineUnref(line);
-    return kLineTaskSubmitRejectedSettled;
-}
-
 line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, LineTaskFnNoBuf task, uint32_t delay_ms,
                                                          tunnel_t *t, LineTaskCancelFn on_cancel)
 {
-    delayed_line_task_submissions += 1U;
-    if (! refuse_next_delayed_line_task)
-    {
-        return __real_lineScheduleDelayedTask(line, task, delay_ms, t, on_cancel);
-    }
+    if (delay_ms)
+        ++delayed_line_task_submissions;
+    else
+        ++line_task_submissions;
 
-    refuse_next_delayed_line_task = false;
+    bool *refuse = delay_ms ? &refuse_next_delayed_line_task : &refuse_next_line_task;
+    if (! *refuse)
+        return __real_lineScheduleDelayedTask(line, task, delay_ms, t, on_cancel);
+
+    *refuse = false;
     lineRef(line);
     if (on_cancel != NULL)
-    {
-        on_cancel(t, line, kLineTaskCancelAdmissionClosed);
-    }
+        on_cancel(t, line, delay_ms ? kLineTaskCancelAdmissionClosed : kLineTaskCancelEnqueueFailure);
     lineUnref(line);
     return kLineTaskSubmitRejectedSettled;
 }
@@ -892,6 +870,30 @@ static void caseDefaultStreamResponseTurns(bool blocked, stream_end_e end)
     tunnelDestroy(relay);
 }
 
+static void caseZeroDelayResponseBursts(void)
+{
+    twfSetCase("TesterServer queues a full second burst at zero delay");
+    testerserver_borrowed_fixture_t f;
+    borrowedFixtureSetup(
+        &f, "{\"chunk-count\":3,\"max-payload-size\":2,\"split-payload-burst\":2,\"split-payload-delay-ms\":0}");
+    tunnelNextUpstreamInit(f.owner, f.line);
+    for (uint8_t i = 0; i < 3; ++i)
+        submitRequestChunk(f.owner, f.tester, f.line, i);
+
+    // Chunks of 1, 2 and 4 bytes produce two bursts of two buffers each.
+    testerserver_lstate_t *ls = lineGetState(f.line, f.tester);
+    discard                wloopProcessEvents(f.env.loops[0], 0);
+    twfRequire(f.trace.prev_payload == 2 && f.trace.prev_payload_bytes == 3 && ! twfComponentTimers(f.env.loops[0]),
+               "first response burst did not yield without a timer");
+    discard wloopProcessEvents(f.env.loops[0], 0);
+    twfRequire(f.trace.prev_payload == 4 && f.trace.prev_payload_bytes == 7 && ls->response_sent &&
+                   ! ls->response_send_scheduled,
+               "second response burst did not finish in one turn");
+    tunnelCloseFrom(f.owner, f.line);
+    tosRequireNoProcessApiCall();
+    borrowedFixtureTeardown(&f);
+}
+
 static void caseBorrowedFinishOnFinalResponse(void)
 {
     twfSetCase("testerserver owner finishes while accepting the final response byte");
@@ -1628,6 +1630,7 @@ int main(void)
     caseDefaultStreamResponseTurns(true, kFinishNormally);
     caseDefaultStreamResponseTurns(false, kAbortAfterSuccess);
     caseDefaultStreamResponseTurns(true, kAbortBeforeShutdown);
+    caseZeroDelayResponseBursts();
     caseAbortBeforeResponse();
     caseBorrowedFinishOnFinalResponse();
     caseBorrowedSplitResumePreservesDelay(false);

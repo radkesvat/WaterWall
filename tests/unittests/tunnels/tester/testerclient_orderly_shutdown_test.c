@@ -64,8 +64,6 @@ static unsigned int request_line_task_submissions;
 static unsigned int delayed_request_submissions;
 static uint32_t     last_request_delay_ms;
 
-line_task_submit_result_e __real_lineScheduleTask(line_t *const line, LineTaskFnNoBuf task, tunnel_t *t,
-                                                  LineTaskCancelFn on_cancel);
 line_task_submit_result_e __wrap_lineScheduleTask(line_t *const line, LineTaskFnNoBuf task, tunnel_t *t,
                                                   LineTaskCancelFn on_cancel);
 line_task_submit_result_e __real_lineScheduleDelayedTask(line_t *const line, LineTaskFnNoBuf task, uint32_t delay_ms,
@@ -74,55 +72,43 @@ line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, Lin
                                                          tunnel_t *t, LineTaskCancelFn on_cancel);
 void                      testerclientStartWorkerTestInvoke(worker_t *worker, tunnel_t *t);
 
+// The completion sweep must not schedule an extra task through either API.
 line_task_submit_result_e __wrap_lineScheduleTask(line_t *const line, LineTaskFnNoBuf task, tunnel_t *t,
                                                   LineTaskCancelFn on_cancel)
 {
-    if (task == testerclientRequestSendTask)
-        ++request_line_task_submissions;
-    if (! fail_next_line_task)
-    {
-        return __real_lineScheduleTask(line, task, t, on_cancel);
-    }
-
-    fail_next_line_task = false;
-    lineRef(line);
-    if (on_cancel != NULL)
-    {
-        on_cancel(t, line, kLineTaskCancelEnqueueFailure);
-    }
-    lineUnref(line);
-    return kLineTaskSubmitRejectedSettled;
+    return __wrap_lineScheduleDelayedTask(line, task, 0, t, on_cancel);
 }
 
 line_task_submit_result_e __wrap_lineScheduleDelayedTask(line_t *const line, LineTaskFnNoBuf task, uint32_t delay_ms,
                                                          tunnel_t *t, LineTaskCancelFn on_cancel)
 {
-    delayed_line_task_submissions += 1U;
     if (task == testerclientWatchdogTask && ! line->is_packet_line)
         twfRequire(! tunnelDispatchCanStartRoot(line), "request startup left the creator frame before the watchdog");
-    if (task == testerclientRequestSendTask)
+    if (delay_ms)
     {
-        ++delayed_request_submissions;
-        last_request_delay_ms = delay_ms;
-    }
-    if (fail_next_delayed_line_task)
-    {
-        fail_next_delayed_line_task = false;
-        lineRef(line);
-        if (on_cancel != NULL)
+        ++delayed_line_task_submissions;
+        if (task == testerclientRequestSendTask)
         {
-            on_cancel(t, line, kLineTaskCancelAdmissionClosed);
+            ++delayed_request_submissions;
+            last_request_delay_ms = delay_ms;
         }
-        lineUnref(line);
-        if (forbid_delayed_line_task_after_refusal)
-        {
-            forbid_delayed_line_task = true;
-        }
-        return kLineTaskSubmitRejectedSettled;
+        twfRequire(! forbid_delayed_line_task, "TesterClient armed a watchdog after request admission failed");
     }
+    else if (task == testerclientRequestSendTask)
+        ++request_line_task_submissions;
 
-    twfRequire(! forbid_delayed_line_task, "TesterClient armed a watchdog after request admission failed");
-    return __real_lineScheduleDelayedTask(line, task, delay_ms, t, on_cancel);
+    bool *fail = delay_ms ? &fail_next_delayed_line_task : &fail_next_line_task;
+    if (! *fail)
+        return __real_lineScheduleDelayedTask(line, task, delay_ms, t, on_cancel);
+
+    *fail = false;
+    lineRef(line);
+    if (on_cancel != NULL)
+        on_cancel(t, line, delay_ms ? kLineTaskCancelAdmissionClosed : kLineTaskCancelEnqueueFailure);
+    lineUnref(line);
+    if (forbid_delayed_line_task_after_refusal)
+        forbid_delayed_line_task = true;
+    return kLineTaskSubmitRejectedSettled;
 }
 
 static void fixtureSetupPath(testerclient_fixture_t *fixture, bool packet_mode, tunnel_t *relay)
@@ -978,6 +964,35 @@ static void caseDefaultStreamRequestTurns(bool blocked, bool abort_line)
     tunnelDestroy(relay);
 }
 
+static void caseZeroDelayRequestBursts(void)
+{
+    twfSetCase("TesterClient queues a full second burst at zero delay");
+    tosResetProcessApi(true);
+    testerclient_fixture_t f;
+    fixtureSetup(&f, false);
+    openRequestQueue(&f);
+    testerclient_tstate_t *ts  = tunnelGetState(f.tester);
+    ts->max_payload_size       = 2;
+    ts->split_payload_burst    = 2;
+    ts->split_payload_delay_ms = 0;
+    testerclient_lstate_t *ls  = lineGetState(f.line, f.tester);
+    ls->request_complete       = false;
+    ls->request_ready          = true;
+    twfRequire(testerclientScheduleRequestSend(f.tester, f.line, ls), "request scheduling failed");
+
+    // Chunks of 1, 2 and 4 bytes produce two bursts of two buffers each.
+    discard wloopProcessEvents(f.env.loop, 0);
+    twfRequire(f.trace.next_payload == 2 && f.trace.next_payload_bytes == 3 && ! twfComponentTimers(f.env.loop),
+               "first request burst did not yield without a timer");
+    discard wloopProcessEvents(f.env.loop, 0);
+    twfRequire(f.trace.next_payload == 4 && f.trace.next_payload_bytes == 7 && ls->request_complete &&
+                   ! ls->request_send_scheduled,
+               "second request burst did not finish in one turn");
+    tosRequireNoProcessApiCall();
+    closeRequestQueue(&f);
+    fixtureTeardown(&f);
+}
+
 static void caseQueuedPacketPause(bool paced)
 {
     twfSetCase(paced ? "packet Resume finishes the interrupted burst before applying the delay"
@@ -1639,6 +1654,7 @@ int main(void)
     caseDefaultStreamRequestTurns(false, false);
     caseDefaultStreamRequestTurns(true, false);
     caseDefaultStreamRequestTurns(true, true);
+    caseZeroDelayRequestBursts();
     caseQueuedPacketPause(false);
     caseQueuedPacketPause(true);
     casePacketConsumerAffinity(true);

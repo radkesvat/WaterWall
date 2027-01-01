@@ -53,10 +53,7 @@ foreach(orderly_case IN ITEMS
       )
     endif()
     if(orderly_tunnel STREQUAL "TesterServer")
-      target_link_options(${orderly_test} PRIVATE
-        "-Wl,--wrap=lineScheduleTask"
-        "-Wl,--wrap=lineScheduleDelayedTask"
-      )
+      target_link_options(${orderly_test} PRIVATE "-Wl,--wrap=lineScheduleDelayedTask")
     endif()
     if(orderly_tunnel STREQUAL "TesterClient")
       target_sources(${orderly_test} PRIVATE

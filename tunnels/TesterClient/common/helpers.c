@@ -716,20 +716,21 @@ bool testerclientScheduleRequestSend(tunnel_t *t, line_t *l, testerclient_lstate
         return true;
 
     // A pressure wake may split the burst. Only its last slice spends the delay.
-    const bool split = ls->split_payloads_sent != 0 && ls->split_payloads_sent >= ts->split_payload_burst;
-    if (split)
+    uint32_t delay_ms = 0;
+    if (ls->split_payloads_sent != 0 && ls->split_payloads_sent >= ts->split_payload_burst)
+    {
         ls->split_payloads_sent = 0;
-    ls->request_send_scheduled = true;
-    const line_task_submit_result_e result =
-        split ? lineScheduleDelayedTask(l, testerclientRequestSendTask, ts->split_payload_delay_ms, t, NULL)
-              : lineScheduleTask(l, testerclientRequestSendTask, t, NULL);
+        delay_ms                = ts->split_payload_delay_ms;
+    }
+    ls->request_send_scheduled             = true;
+    const line_task_submit_result_e result = lineScheduleDelayedTask(l, testerclientRequestSendTask, delay_ms, t, NULL);
     if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
     {
         ls->request_send_scheduled = false;
         testerclientFail(t, l, "failed to schedule request progress");
         return false;
     }
-    assert(result == (split && ts->split_payload_delay_ms ? kLineTaskSubmitTimerArmed : kLineTaskSubmitAcceptedAsync));
+    assert(result == (delay_ms ? kLineTaskSubmitTimerArmed : kLineTaskSubmitAcceptedAsync));
     return true;
 }
 

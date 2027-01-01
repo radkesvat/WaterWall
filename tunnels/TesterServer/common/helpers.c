@@ -902,24 +902,23 @@ void testerserverScheduleResponseSend(tunnel_t *t, line_t *l, testerserver_lstat
         return;
 
     // A queued request can extend the prefix, but cannot bypass a split delay.
-    const bool split = ! ts->packet_mode && ts->max_payload_size && ls->split_payloads_sent >= ts->split_payload_burst;
-    if (split)
+    uint32_t delay_ms = 0;
+    if (! ts->packet_mode && ts->max_payload_size && ls->split_payloads_sent >= ts->split_payload_burst)
+    {
         ls->split_payloads_sent = 0;
+        delay_ms                = ts->split_payload_delay_ms;
+    }
     ls->response_send_scheduled = true;
     const line_task_submit_result_e result =
-        split ? lineScheduleDelayedTask(l, testerserverResponseSendTask, ts->split_payload_delay_ms, t, NULL)
-              : lineScheduleTask(l, testerserverResponseSendTask, t, NULL);
+        lineScheduleDelayedTask(l, testerserverResponseSendTask, delay_ms, t, NULL);
     if (UNLIKELY(result == kLineTaskSubmitRejectedSettled))
     {
         ls->response_send_scheduled = false;
         LOGE("TesterServer: failed to schedule response progress");
         testerserverFail(t, l, "response progress task admission failed");
+        return;
     }
-    else
-    {
-        assert(result ==
-               (split && ts->split_payload_delay_ms ? kLineTaskSubmitTimerArmed : kLineTaskSubmitAcceptedAsync));
-    }
+    assert(result == (delay_ms ? kLineTaskSubmitTimerArmed : kLineTaskSubmitAcceptedAsync));
 }
 
 static void continueResponseSend(tunnel_t *t, line_t *l, testerserver_lstate_t *ls)
