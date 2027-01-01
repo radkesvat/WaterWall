@@ -16,4 +16,6 @@ uintptr_t waterwallLifecycleStopEvent(void);
 #ifdef WATERWALL_LIFECYCLE_TEST_HOOKS
 /* One-shot setup failures; present only in the focused fixture. */
 void waterwallLifecycleTestFailSetup(bool thread_creation);
+/* Remove the runtime's right to signal the already validated ready event. */
+bool waterwallLifecycleTestDenyReadySignal(void);
 #endif

@@ -270,6 +270,7 @@ static void splitFixtureInitializeWorker(httpclient_split_fixture_t *fixture)
     ts->worker_count        = 1;
     ts->workers             = &fixture->worker;
     list_init(&fixture->worker.split_closes);
+    fixture->http->onWorkerStop       = httpclientTunnelOnWorkerStop;
     fixture->http->fnInitU    = httpclientTunnelUpstreamInit;
     fixture->http->fnFinishU  = httpclientTunnelUpstreamFinish;
     fixture->http->onProtocolProgress = httpclientProgress;
@@ -729,13 +730,10 @@ static void caseSplitShutdownSettlesDeferredClose(bool accepted)
                    lineIsAlive(fixture.upload_line) == accepted && lineIsAlive(fixture.download_line) == accepted,
                "quiescence did not cancel late split close admission");
 
-    wloopRequestQuiesce(fixture.env.loop);
-    tunnelDispatchQuiesce(getCurrentWorker());
-    wloopQuiesceNormalWork(fixture.env.loop);
-    tunnelDispatchDrain(getCurrentWorker());
-    httpclientTunnelOnWorkerStop(fixture.http, 0, wwLifecycleProcessShutdown());
+    httpTestStopWorker(fixture.http, wwLifecycleProcessShutdown());
     twfRequireEqualText(fixture.trace.seq, "", "worker Stop emitted canceled final output");
-    twfRequire(twfComponentTimers(fixture.env.loop) == 0, "worker stop retained the split close continuation");
+    twfRequire(! wloopDeferPending(&fixture.worker.split_close_deferred) && ! twfComponentTimers(fixture.env.loop),
+               "worker stop retained the split close continuation");
     splitFixtureTeardown(&fixture);
 }
 
@@ -773,10 +771,7 @@ static void caseSplitClosesFinishTheirAdmittedSnapshot(void)
                    ! lineIsAlive(download),
                "the admitted split-close snapshot did not settle all of its lines");
 
-    tunnelDispatchQuiesce(getCurrentWorker());
-    wloopQuiesceNormalWork(fixture.env.loop);
-    tunnelDispatchDrain(getCurrentWorker());
-    httpclientTunnelOnWorkerStop(fixture.http, 0, wwLifecycleStartupRollback());
+    httpTestStopWorker(fixture.http, wwLifecycleStartupRollback());
     twfRequireEqualText(fixture.trace.seq, "PPPFPPPFFF", "abortive Stop repeated an already-settled split close");
     twfRequire(! lineIsAlive(upload) && ! lineIsAlive(download), "Stop retained the second split pair");
     twfReleaseObservedLine(upload);
@@ -791,11 +786,7 @@ static void caseSplitShutdownClosesActiveTrio(void)
     httpclient_split_fixture_t fixture;
     splitFixtureSetup(&fixture);
 
-    wloopRequestQuiesce(fixture.env.loop);
-    tunnelDispatchQuiesce(getCurrentWorker());
-    wloopQuiesceNormalWork(fixture.env.loop);
-    tunnelDispatchDrain(getCurrentWorker());
-    httpclientTunnelOnWorkerStop(fixture.http, 0, wwLifecycleProcessShutdown());
+    httpTestStopWorker(fixture.http, wwLifecycleProcessShutdown());
     twfRequire(! lineIsAlive(fixture.main_line) && fixture.main_line->aborting && fixture.upload_line->aborting &&
                    fixture.download_line->aborting,
                "worker stop did not retire the whole split trio");
@@ -1451,11 +1442,7 @@ static void caseStartupOrdering(bool split, unsigned finish_at, split_startup_pr
                        "direct close interrupted an admitted write or duplicated the final chunk");
     }
 
-    wloopRequestQuiesce(base->env.loop);
-    tunnelDispatchQuiesce(getCurrentWorker());
-    wloopQuiesceNormalWork(base->env.loop);
-    tunnelDispatchDrain(getCurrentWorker());
-    base->http->onWorkerStop(base->http, 0, wwLifecycleStartupRollback());
+    httpTestStopWorker(base->http, wwLifecycleStartupRollback());
     httpclient_tstate_t *ts = tunnelGetState(base->http);
     twfRequire(ts->workers[0].owned_lines == NULL && ! wloopDeferPending(&ts->workers[0].split_close_deferred) &&
                    list_empty(&ts->workers[0].split_closes),

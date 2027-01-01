@@ -51,7 +51,6 @@ typedef struct domainresolver_tstate_s
     node_t                                dns_connector_node;
     tunnel_t                             *dns_egress;
     domainresolver_transport_t          **dns_workers;
-    bool                                 *dns_worker_closed;
     domainresolver_pending_logs_t        *pending_logs; /* Indexed only by the line's owner worker. */
     unsigned                              dns_workers_count;
     bool                                  resolve;

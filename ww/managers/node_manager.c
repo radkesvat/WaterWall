@@ -50,15 +50,23 @@ typedef struct node_manager_config_s
 #define i_key  node_manager_config_t * // NOLINT
 #include "stc/vec.h"
 
+/* Only the main thread starts these passes. Record entry before calling any
+ * hooks so repeated requests cannot run the same pass again. Startup can
+ * fail before Start, and a standalone owner can call Stop directly. */
+typedef enum
+{
+    kNodeManagerBuilding = 0,
+    kNodeManagerStarted,
+    kNodeManagerQuiesceRequested,
+    kNodeManagerQuiesceWait,
+    kNodeManagerStopped
+} node_manager_phase_t;
+
 typedef struct node_manager_s
 {
     vec_configs_t          configs;
-    bool                   startup_started;
-    atomic_bool            quiesce_request_started;
-    atomic_bool            quiesce_wait_started;
-    atomic_bool            stop_started;
+    node_manager_phase_t   phase;
     ww_lifecycle_context_t stop_context;
-    bool                   stop_context_set;
 } node_manager_t;
 
 static node_manager_t *nodemanager_gstate;
@@ -888,7 +896,7 @@ static node_manager_config_t *createNodeManagerConfig(config_file_t *config_file
 
 ww_startup_result_t nodemanagerBuildConfigFile(config_file_t *config_file)
 {
-    assert(! nodemanager_gstate->startup_started);
+    assert(nodemanager_gstate->phase == kNodeManagerBuilding);
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
 
@@ -919,8 +927,8 @@ static bool startupWasStopped(void)
 
 ww_startup_result_t nodemanagerStartConfigs(void)
 {
-    assert(! nodemanager_gstate->startup_started);
-    nodemanager_gstate->startup_started = true;
+    assert(nodemanager_gstate->phase == kNodeManagerBuilding);
+    nodemanager_gstate->phase           = kNodeManagerStarted;
     ww_startup_context_t startup        = {0};
     wwStartupContextBegin(&startup);
     if (! validateApiTargetNames())
@@ -961,100 +969,53 @@ ww_startup_result_t nodemanagerStartConfigs(void)
     return wwStartupContextEnd(&startup);
 }
 
-void nodemanagerQuiesceRequest(const ww_lifecycle_context_t *context)
+static void runMainShutdownPass(node_manager_phase_t phase, const ww_lifecycle_context_t *context)
 {
-    nodeApiCloseAdmission();
-    if (nodemanager_gstate == NULL ||
-        atomicExchangeExplicit(&nodemanager_gstate->quiesce_request_started, true, memory_order_relaxed))
-    {
+    node_manager_t *manager = nodemanager_gstate;
+    if (! manager || manager->phase >= phase)
         return;
-    }
 
-    c_foreach(conf, vec_configs_t, nodemanager_gstate->configs)
+    manager->phase = phase;
+    if (phase == kNodeManagerStopped)
+        manager->stop_context = *context;
+
+    c_foreach(conf, vec_configs_t, manager->configs)
     {
-        node_manager_config_t *cfg = *conf.ref;
-        if (cfg == NULL)
+        c_foreach(chain, vec_chains_t, (*conf.ref)->chains)
         {
-            continue;
-        }
-        c_foreach(chain, vec_chains_t, cfg->chains)
-        {
-            tunnel_chain_t *tunnel_chain = *chain.ref;
-            if (! tunnel_chain->finalized)
+            tunnel_chain_t *tc = *chain.ref;
+            if (! tc->finalized)
                 continue;
-            for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
+            for (uint16_t i = 0; i < tc->tunnels.len; i++)
             {
-                tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
-                wloop_t  *loop   = beginLifecycleCallback();
-                tunnel->onQuiesceRequest(tunnel, context);
+                tunnel_t *t    = tc->tunnels.tuns[i];
+                wloop_t  *loop = beginLifecycleCallback();
+                if (phase == kNodeManagerQuiesceRequested)
+                    t->onQuiesceRequest(t, context);
+                else if (phase == kNodeManagerQuiesceWait)
+                    t->onQuiesceWait(t, context);
+                else
+                    t->onStop(t, context);
                 wloopLeaveOperation(loop);
             }
         }
     }
+}
+
+void nodemanagerQuiesceRequest(const ww_lifecycle_context_t *context)
+{
+    nodeApiCloseAdmission();
+    runMainShutdownPass(kNodeManagerQuiesceRequested, context);
 }
 
 void nodemanagerQuiesceWait(const ww_lifecycle_context_t *context)
 {
-    if (nodemanager_gstate == NULL ||
-        atomicExchangeExplicit(&nodemanager_gstate->quiesce_wait_started, true, memory_order_relaxed))
-    {
-        return;
-    }
-
-    c_foreach(conf, vec_configs_t, nodemanager_gstate->configs)
-    {
-        node_manager_config_t *cfg = *conf.ref;
-        if (cfg == NULL)
-        {
-            continue;
-        }
-        c_foreach(chain, vec_chains_t, cfg->chains)
-        {
-            tunnel_chain_t *tunnel_chain = *chain.ref;
-            if (! tunnel_chain->finalized)
-                continue;
-            for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
-            {
-                tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
-                wloop_t  *loop   = beginLifecycleCallback();
-                tunnel->onQuiesceWait(tunnel, context);
-                wloopLeaveOperation(loop);
-            }
-        }
-    }
+    runMainShutdownPass(kNodeManagerQuiesceWait, context);
 }
 
 void nodemanagerStop(const ww_lifecycle_context_t *context)
 {
-    if (nodemanager_gstate == NULL ||
-        atomicExchangeExplicit(&nodemanager_gstate->stop_started, true, memory_order_relaxed))
-    {
-        return;
-    }
-    nodemanager_gstate->stop_context     = *context;
-    nodemanager_gstate->stop_context_set = true;
-
-    c_foreach(conf, vec_configs_t, nodemanager_gstate->configs)
-    {
-        node_manager_config_t *cfg = *conf.ref;
-        if (cfg == NULL)
-        {
-            continue;
-        }
-        c_foreach(chain, vec_chains_t, cfg->chains)
-        {
-            tunnel_chain_t *tunnel_chain = *chain.ref;
-            if (! tunnel_chain->finalized)
-                continue;
-            for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
-            {
-                tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
-                wloop_t  *loop   = beginLifecycleCallback();
-                tunnel->onStop(tunnel, context);
-                wloopLeaveOperation(loop);
-            }
-        }
-    }
+    runMainShutdownPass(kNodeManagerStopped, context);
 }
 
 void nodemanagerQuiesceWorker(wid_t wid, const ww_lifecycle_context_t *context)
@@ -1067,13 +1028,7 @@ void nodemanagerQuiesceWorker(wid_t wid, const ww_lifecycle_context_t *context)
 
     c_foreach(conf, vec_configs_t, nodemanager_gstate->configs)
     {
-        node_manager_config_t *cfg = *conf.ref;
-        if (cfg == NULL)
-        {
-            continue;
-        }
-
-        c_foreach(chain, vec_chains_t, cfg->chains)
+        c_foreach(chain, vec_chains_t, (*conf.ref)->chains)
         {
             tunnel_chain_t *tunnel_chain = *chain.ref;
             if (! tunnel_chain->finalized)
@@ -1108,13 +1063,7 @@ void nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context_t *con
 
     c_foreach(conf, vec_configs_t, nodemanager_gstate->configs)
     {
-        node_manager_config_t *cfg = *conf.ref;
-        if (cfg == NULL)
-        {
-            continue;
-        }
-
-        c_foreach(chain, vec_chains_t, cfg->chains)
+        c_foreach(chain, vec_chains_t, (*conf.ref)->chains)
         {
             tunnel_chain_t *tunnel_chain = *chain.ref;
             if (! tunnel_chain->finalized)
@@ -1149,10 +1098,6 @@ node_manager_t *nodemanagerCreate(void)
         memoryFree(state);
         return NULL;
     }
-    atomicStoreRelaxed(&state->quiesce_request_started, false);
-    atomicStoreRelaxed(&state->quiesce_wait_started, false);
-    atomicStoreRelaxed(&state->stop_started, false);
-
     nodeApiRegistryInitialize();
     nodemanager_gstate = state;
     return state;
@@ -1163,9 +1108,10 @@ void nodemanagerDestroyNode(node_t *node)
     tunnel_t *t = node->instance;
     if (t)
     {
-        const ww_lifecycle_context_t *context = nodemanager_gstate != NULL && nodemanager_gstate->stop_context_set
-                                                    ? &nodemanager_gstate->stop_context
-                                                    : wwLifecycleStartupRollback();
+        const ww_lifecycle_context_t *context =
+            nodemanager_gstate != NULL && nodemanager_gstate->phase == kNodeManagerStopped
+                ? &nodemanager_gstate->stop_context
+                : wwLifecycleStartupRollback();
         nodeApiUnregister(t);
         wloop_t *loop = beginLifecycleCallback();
         t->onDestroy(t, context);

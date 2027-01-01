@@ -9,7 +9,6 @@ typedef struct quic_worker
 {
     quic_context_t *sessions;
     size_t          contexts; // Includes detached drivers and deferred slot cleanups.
-    bool            quiescing;
 } quic_worker_t;
 
 typedef struct quic_tstate
@@ -41,6 +40,5 @@ bool quicReadBoolean(const cJSON *json, const char *name, bool *value);
 bool quicConfigureTunnel(tunnel_t *t, quic_node_settings_t *settings, session_side_t upstream);
 
 void quicCloseAdmission(tunnel_t *t);
-void quicQuiesceWorker(tunnel_t *t, wid_t wid);
 void quicStopWorker(tunnel_t *t, wid_t wid);
 void quicDestroyState(tunnel_t *t);

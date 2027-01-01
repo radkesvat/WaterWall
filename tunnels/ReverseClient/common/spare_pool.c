@@ -22,10 +22,8 @@ void reverseclientReportQueueRefusal(wid_t wid, worker_message_cancel_reason_e r
 
 void reverseclientRefill(tunnel_t *t, wid_t wid)
 {
-    reverseclient_tstate_t       *ts    = tunnelGetState(t);
-    reverseclient_worker_state_t *state = &ts->workers[wid];
-    if (! state->stopping)
-        spareRefill(&state->refill, wid, ts->minimum_unused);
+    reverseclient_tstate_t *ts = tunnelGetState(t);
+    spareRefill(&ts->workers[wid].refill, wid, ts->minimum_unused);
 }
 
 static void reverseclientInitialRefillCanceled(void *arg1, void *arg2, void *arg3,

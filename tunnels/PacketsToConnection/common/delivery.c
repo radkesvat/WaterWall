@@ -22,7 +22,7 @@ static bool ptcEnsureNextInit(tunnel_t *t, line_t *l, ptc_lstate_t *ls)
 
 void ptcOpenLineTask(tunnel_t *t, line_t *l)
 {
-    if (! ptcNextGateEnter(t))
+    if (! ptcTunnelAccepting(t))
     {
         ptcCloseLineForStop(t, l);
         return;
@@ -32,7 +32,6 @@ void ptcOpenLineTask(tunnel_t *t, line_t *l)
 
     if (! ptcEnsureNextInit(t, l, ls))
     {
-        ptcNextGateLeave(t);
         return;
     }
 
@@ -40,7 +39,6 @@ void ptcOpenLineTask(tunnel_t *t, line_t *l)
     {
         tunnelCloseFrom(t, l);
     }
-    ptcNextGateLeave(t);
 }
 
 static void ptcRead(tunnel_t *t, line_t *l, ptc_lstate_t *ls, sbuf_t *buf)
@@ -61,7 +59,7 @@ static void ptcRead(tunnel_t *t, line_t *l, ptc_lstate_t *ls, sbuf_t *buf)
 
 void ptcRetryRead(tunnel_t *t, line_t *l)
 {
-    if (! ptcNextGateEnter(t))
+    if (! ptcTunnelAccepting(t))
     {
         ptcCloseLineForStop(t, l);
         return;
@@ -69,7 +67,6 @@ void ptcRetryRead(tunnel_t *t, line_t *l)
     ptc_lstate_t *ls = lineGetState(l, t);
     if (ptcEnsureNextInit(t, l, ls))
         ptcRead(t, l, ls, NULL);
-    ptcNextGateLeave(t);
 }
 
 static void ptcSubmitHeldDatagram(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -87,20 +84,19 @@ void ptcProtocolProgress(tunnel_t *t, line_t *l)
     ptc_lstate_t *ls = lineGetState(l, t);
     if (! tunnelNotified(t, l, true, kNotifyDelivery) || ! ls->udp_ingress)
         return;
-    if (! ptcNextGateEnter(t))
+    if (! ptcTunnelAccepting(t))
     {
         ptcCloseLineForStop(t, ls->line);
         return;
     }
     udpIngressDeliver(&ls->udp_ingress, ls->line, t, ptcSubmitHeldDatagram);
-    ptcNextGateLeave(t);
 }
 
 void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     buffer_pool_t *pool = lineGetBufferPool(l);
 
-    if (! ptcNextGateEnter(t))
+    if (! ptcTunnelAccepting(t))
     {
         bufferpoolReuseBuffer(pool, buf);
         ptcCloseLineForStop(t, l);
@@ -112,7 +108,6 @@ void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
     if (! ptcEnsureNextInit(t, l, ls))
     {
         bufferpoolReuseBuffer(pool, buf);
-        ptcNextGateLeave(t);
         return;
     }
 
@@ -122,7 +117,6 @@ void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
         {
             bufferpoolReuseBuffer(pool, buf);
             tunnelCloseFrom(t, l);
-            ptcNextGateLeave(t);
             return;
         }
         udpIngressReceive(&ls->udp_ingress, l, t, true, buf, NULL, 0, tunnelNextUpstreamPayload);
@@ -131,20 +125,18 @@ void ptcDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
     {
         ptcRead(t, l, ls, buf);
     }
-    ptcNextGateLeave(t);
 }
 
 void ptcCloseLineTask(tunnel_t *t, line_t *l)
 {
     ptc_lstate_t *ls = lineGetState(l, t);
-    if (! ptcNextGateEnter(t))
+    if (! ptcTunnelAccepting(t))
     {
         ptcCloseLineForStop(t, l);
         return;
     }
     if (ptcEnsureNextInit(t, l, ls))
         wwLwipBridgePeerFinished(&ls->receive_credit, t, l, true, ptcRetryWriter, ls);
-    ptcNextGateLeave(t);
 }
 
 void ptcReleaseDownstreamInput(tunnel_t *t, line_t *l)
@@ -152,12 +144,11 @@ void ptcReleaseDownstreamInput(tunnel_t *t, line_t *l)
     ptc_lstate_t *ls = lineGetState(l, t);
     if (ls->write_paused || ls->tcp_pcb == NULL)
         return;
-    if (! ptcNextGateEnter(t))
+    if (! ptcTunnelAccepting(t))
     {
         ptcCloseLineForStop(t, l);
         return;
     }
     tunnelSetInputDrainable(t, l, false, false);
     tunnelReleaseDownstreamInput(t, l);
-    ptcNextGateLeave(t);
 }

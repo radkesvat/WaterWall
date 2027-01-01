@@ -123,10 +123,8 @@ static void processControl(kcpserver_carrier_t *carrier, const kcp_wire_t *wire,
                            uint64_t now)
 {
     kcpserver_tstate_t *ts = tunnelGetState(carrier->tunnel);
-    if (atomicLoadRelaxed(&ts->stopping) || ts->workers[carrier->wid].quiescing)
-    {
+    if (atomicLoadRelaxed(&ts->stopping))
         return;
-    }
     if (wire->kind == kKcpHello)
         handleHello(carrier, wire, settings, &ts->options, now);
     else if (wire->kind == kKcpConfirm)

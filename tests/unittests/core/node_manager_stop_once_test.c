@@ -52,6 +52,8 @@ static void tunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *co
     discard t;
     require(context == &kShutdownContext, "quiesce request lost its lifecycle context");
     ++quiesce_request_calls;
+    if (quiesce_request_calls == 1)
+        nodemanagerQuiesceRequest(context);
 }
 
 static void tunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
@@ -269,8 +271,11 @@ int main(void)
     require(worker_post_cleanups == 4, "worker drain refusal cleanup did not settle exactly once");
 
     nodemanagerStop(&kShutdownContext);
-    nodemanagerStop(&kShutdownContext);
-    require(stop_calls == 2, "final stop pass was not once-only");
+    nodemanagerStop(wwLifecycleStartupRollback());
+    nodemanagerQuiesceRequest(&kShutdownContext);
+    nodemanagerQuiesceWait(&kShutdownContext);
+    require(stop_calls == 2 && quiesce_request_calls == 2 && quiesce_wait_calls == 2,
+            "a repeated pass ran hooks again after Stop");
     require(! phase_order_failed, "node lifecycle stages ran out of order or on the wrong worker");
 
     dropConfig(first_cfg);

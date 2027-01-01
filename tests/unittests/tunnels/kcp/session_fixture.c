@@ -3,8 +3,9 @@
  * owns application and shared UDP carrier lines; each node owns its split lines.
  * A controllable monotonic clock avoids wall-clock sleeps. Datagram capture,
  * selective loss, replay and pair reversal prove the requested wire event was
- * exercised. Every fixture ends with real node quiescence/worker Stop, releases
- * inspection references, and checks KCP/FEC/timer/line settlement.
+ * exercised. Ordinary cases share a running worker. Shutdown cases get a
+ * fresh worker so admission stays closed through drain and teardown.
+ * Every fixture checks KCP/FEC/timer/line settlement.
  * CTest: waterwall.kcp_session_unit and both line-failure unit entries.
  */
 #include "session_fixture.h"
@@ -15,6 +16,7 @@
 #include "fixtures/dispatch_timers.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/session_reader.h"
+#include "fixtures/worker_shutdown.h"
 #include "net/tunnel_admission.h"
 #include "net/tunnel_dispatch.h"
 #include "net/tunnel_progress.h"
@@ -388,15 +390,20 @@ static void serviceFinish(tunnel_t *t, line_t *line)
     ep->received_at_finish[0] = ep->received[0];
 }
 
+static void requestPairShutdown(void)
+{
+    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+    active->client->onQuiesceRequest(active->client, context);
+    active->server->onQuiesceRequest(active->server, context);
+}
+
 static void applicationCleanup(tunnel_t *self, line_t *line, line_cleanup_reason_t reason)
 {
     if (active->shutdown_on_cleanup)
     {
         require(reason == kLineCleanupNormal, "shutdown request did not start in normal cleanup");
-        active->shutdown_on_cleanup           = false;
-        const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-        active->client->onQuiesceRequest(active->client, context);
-        active->server->onQuiesceRequest(active->server, context);
+        active->shutdown_on_cleanup = false;
+        requestPairShutdown();
     }
     if (reason != kLineCleanupAbort)
         return;
@@ -768,11 +775,9 @@ static void queueWire(unsigned direction, endpoint_t *ep, sbuf_t *packet)
         active->queue[active->count_packets++] = queued;
         if (active->shutdown_on_emit)
         {
-            active->shutdown_on_emit              = false;
-            active->nested_shutdown               = true;
-            const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-            active->client->onQuiesceRequest(active->client, context);
-            active->server->onQuiesceRequest(active->server, context);
+            active->shutdown_on_emit = false;
+            active->nested_shutdown  = true;
+            requestPairShutdown();
             /* The worker performs Stop only after this callback returns. */
         }
     }
@@ -1041,24 +1046,8 @@ static void requireStateZero(line_t *line, tunnel_t *tunnel)
     for (size_t i = 0; i < tunnel->lstate_size; ++i)
         require(state[i] == 0, "retired line kept nonzero node state");
 }
-static void teardown(void)
+static void releaseFixture(void)
 {
-    fail_timer = fail_encoder = fail_decoder = 0;
-    const ww_lifecycle_context_t *context    = wwLifecycleStartupRollback();
-    active->client->onQuiesceRequest(active->client, context);
-    active->server->onQuiesceRequest(active->server, context);
-    active->client->onWorkerQuiesce(active->client, 0, context);
-    active->server->onWorkerQuiesce(active->server, 0, context);
-    for (unsigned i = 0; i < active->count; ++i)
-        closeApp(&active->endpoints[i]);
-    if (active->carrier && lineIsAlive(active->carrier))
-    {
-        tunnelCloseFrom(active->wire, active->carrier);
-    }
-    dispatchTurns();
-    active->client->onWorkerStop(active->client, 0, context);
-    active->server->onWorkerStop(active->server, 0, context);
-    dispatchTurns();
     for (size_t i = 0; i < active->count_packets; ++i)
         bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), active->queue[i].buffer);
     active->count_packets = 0;
@@ -1073,7 +1062,7 @@ static void teardown(void)
             bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), saved[i]);
     for (unsigned i = 0; i < active->session_count; ++i)
     {
-        require(! kcpSessionIsAlive(active->sessions[i].session), "session survived worker Stop");
+        require(! kcpSessionIsAlive(active->sessions[i].session), "session survived fixture cleanup");
         kcpSessionRelease(active->sessions[i].session);
     }
     for (unsigned i = 0; i < active->count; ++i)
@@ -1106,13 +1095,32 @@ static void teardown(void)
     tunnel_t *tunnels[] = {active->source, active->client, active->wire, active->server, active->service};
     twfChainDestroy(active->chain);
     for (unsigned i = 0; i < ARRAY_SIZE(tunnels); ++i)
-        tunnels[i]->onDestroy(tunnels[i], context);
+        tunnels[i]->onDestroy(tunnels[i], wwLifecycleProcessShutdown());
     for (unsigned i = 0; i < ARRAY_SIZE(active->nodes); ++i)
     {
         cJSON_Delete(active->nodes[i].node_settings_json);
         memoryFree(active->nodes[i].type);
     }
     active = NULL;
+}
+
+/* Abort the two sides of the simulated network independently. An application
+ * that already closed can still have a live transport waiting for an ACK. */
+static void teardown(void)
+{
+    fail_timer = fail_encoder = fail_decoder = 0;
+    for (unsigned i = 0; i < active->count; ++i)
+    {
+        endpoint_t *ep = &active->endpoints[i];
+        if (lineIsAlive(ep->app))
+            tunnelFailLine(active->source, ep->app);
+        if (ep->transport && lineIsAlive(ep->transport))
+            tunnelFailLine(active->wire, ep->transport);
+    }
+    if (active->carrier && lineIsAlive(active->carrier))
+        tunnelFailLine(active->wire, active->carrier);
+    dispatchTurns();
+    releaseFixture();
 }
 
 static void applicationReadPressure(endpoint_t *ep, bool server, bool paused)
@@ -2532,50 +2540,111 @@ static void caseShutdownDuringFinish(bool server)
     teardown();
 }
 
-static void caseShutdownPhases(bool fec)
+static unsigned startRuntime(void)
 {
-    for (unsigned phase = 0; phase < 5; ++phase)
-    {
-        testCaseSet("shutdown aborts pending handshake, drain, CLOSE wait, retention and nested callback");
-        fixture_t fixture;
-        setup(&fixture, fec, 1000, 1000, 1500);
-        endpoint_t *ep = openApp();
-        if (phase != 0)
-        {
-            established(ep);
-            if (phase == 1)
-                sendBytes(ep, 0, 70001);
-            if (phase == 4)
-                fixture.shutdown_on_emit = true;
-            closeApp(ep);
-            if (phase == 2 || phase == 4)
-            {
-                clock_us += 10000;
-                wloopUpdateTime(getWorkerLoop(0));
-                kcpSessionTick(ep->client_session, clock_us / 1000);
-            }
-            if (phase == 3)
-            {
-                pump(100);
-                require(kcpSessionCloseConfirmed(ep->client_session),
-                        "shutdown retention fixture never acknowledged CLOSE");
-            }
-            if (phase == 4)
-            {
-                require(fixture.nested_shutdown, "shutdown was not requested inside an output callback");
-                const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-                fixture.client->onWorkerQuiesce(fixture.client, 0, context);
-                fixture.server->onWorkerQuiesce(fixture.server, 0, context);
-                dispatchTurns();
-                fixture.client->onWorkerStop(fixture.client, 0, context);
-                fixture.server->onWorkerStop(fixture.server, 0, context);
-                require(! kcpSessionIsAlive(ep->client_session) && ! kcpSessionIsAlive(ep->server_session),
-                        "session survived Stop following a nested shutdown request");
-            }
-        }
-        teardown();
-    }
+    static char            log_off[]    = "OFF";
+    ww_construction_data_t init         = {.workers_count = 1, .ram_profile = kRamProfileS2Memory, .mtu_size = 1500};
+    init.internal_logger_data.log_level = log_off;
+    init.core_logger_data.log_level     = log_off;
+    init.network_logger_data.log_level  = log_off;
+    init.dns_logger_data.log_level      = log_off;
+    require(wwStartupSucceeded(createGlobalState(init)), "worker runtime construction failed");
+    atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_release);
+    require(applicationShutdownCommitRuntime(), "runtime commit failed");
+    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+    return twfComponentTimers(getWorkerLoop(0));
 }
+
+static void stopPair(unsigned timers_at_start, bool worker_first)
+{
+    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+    worker_t                     *worker  = getWorker(0);
+    require(workerInstallApplicationQuiesceRequest(worker, context) != kWorkerQuiesceRequestUnavailable,
+            "worker quiescence request failed");
+    if (! worker_first && ! active->nested_shutdown)
+        requestPairShutdown();
+    twfBeginWorkerQuiesce(worker);
+    active->client->onWorkerQuiesce(active->client, 0, context);
+    active->server->onWorkerQuiesce(active->server, 0, context);
+    require(twfComponentTimers(worker->loop) == timers_at_start, "KCP timer survived worker quiescence");
+    workerPerformQuiesce(worker, context);
+    if (worker_first)
+        requestPairShutdown();
+    require(workerRequestDrain(worker), "worker drain refused");
+    workerPerformDrain(worker, context);
+    active->client->onWorkerStop(active->client, 0, context);
+    active->server->onWorkerStop(active->server, 0, context);
+}
+
+static void finishRuntime(void)
+{
+    releaseFixture();
+    require(workerRequestTeardown(getWorker(0)), "worker teardown refused");
+    workerPerformTeardown(getWorker(0));
+    destroyGlobalState();
+}
+
+typedef enum
+{
+    kHandshake,
+    kSendDrain,
+    kCloseWait,
+    kAckRetention,
+    kNestedRequest,
+    kPendingFinish,
+} shutdown_phase_t;
+
+static void shutdownDuringSession(bool fec, shutdown_phase_t phase)
+{
+    const unsigned timers_at_start = startRuntime();
+    fixture_t      fixture;
+    setup(&fixture, fec, 1000, 1000, 1500);
+    endpoint_t *ep = openApp();
+    if (phase != kHandshake)
+    {
+        established(ep);
+        if (phase == kSendDrain)
+            sendBytes(ep, 0, 70001);
+        if (phase == kPendingFinish)
+            parkLastWrite(ep, 0);
+        fixture.shutdown_on_emit = phase == kNestedRequest;
+        closeApp(ep);
+        if (phase == kCloseWait || phase == kNestedRequest)
+        {
+            clock_us += 10000;
+            wloopUpdateTime(getWorkerLoop(0));
+            kcpSessionTick(ep->client_session, clock_us / 1000);
+        }
+        if (phase == kAckRetention)
+        {
+            pump(100);
+            require(kcpSessionCloseConfirmed(ep->client_session), "shutdown fixture never acknowledged CLOSE");
+        }
+        if (phase == kNestedRequest)
+            require(fixture.nested_shutdown, "shutdown was not requested inside an output callback");
+        if (phase == kPendingFinish)
+            require(lineQueuedPayloadCount(ep->app, true) == 1, "Finish did not wait for the parked upload");
+    }
+    const size_t   packets  = fixture.count_packets;
+    const unsigned finishes = ep->service_finishes;
+    require(kcpSessionIsAlive(ep->client_session), "KCP session ended before shutdown");
+    stopPair(timers_at_start, false);
+    require(fixture.count_packets == packets && ep->service_finishes == finishes && ! ep->app_finishes &&
+                ! ep->transport_finishes && ! fixture.carrier_finishes,
+            "worker shutdown emitted KCP output or ordinary Finish");
+    finishRuntime();
+}
+
+static void caseShutdownPhases(void)
+{
+    for (unsigned fec = 0; fec < 2; ++fec)
+        for (shutdown_phase_t phase = kHandshake; phase <= kPendingFinish; ++phase)
+        {
+            testCaseSet("KCP shutdown during handshake, drain, CLOSE, retention, nested request or parked Finish");
+            shutdownDuringSession(fec != 0, phase);
+        }
+}
+
 static void caseClientLocalAbort(void)
 {
     testCaseSet("client local abort closes the application before finishing its transport");
@@ -2590,18 +2659,18 @@ static void caseClientLocalAbort(void)
     require(ep->app_aborts == 1 && ep->transport_finishes == 1, "client abort must settle each peer exactly once");
     teardown();
 }
-static void caseCarrierStopReentry(void)
+static void caseCarrierStopReentry(unsigned timers_at_start)
 {
-    testCaseSet("local carrier retirement closes owner admission before service Finish reentry");
+    testCaseSet("early worker quiescence withdraws the carrier before service Abort");
     fixture_t fixture;
     setup(&fixture, false, 1000, 1000, 1500);
     endpoint_t *ep = openApp();
     established(ep);
     fixture.require_dead_carrier = true;
-    fixture.server->onWorkerStop(fixture.server, 0, wwLifecycleStartupRollback());
+    stopPair(timers_at_start, true);
     require(! lineIsAlive(fixture.carrier) && ! lineIsAlive(ep->service) && ep->service_aborts == 1,
             "local carrier Stop did not settle exact owned service after source admission closure");
-    teardown();
+    finishRuntime();
 }
 
 static void caseClientTransportFinish(void)
@@ -3212,19 +3281,12 @@ static void caseWirePrimitives(void)
 }
 int kcpSessionCases(const char *selection)
 {
-    static char            log_off[]    = "OFF";
-    ww_construction_data_t init         = {.workers_count = 1, .ram_profile = 4, .mtu_size = 1500};
-    init.internal_logger_data.log_level = log_off;
-    init.core_logger_data.log_level     = log_off;
-    init.network_logger_data.log_level  = log_off;
-    init.dns_logger_data.log_level      = log_off;
-    require(wwStartupSucceeded(createGlobalState(init)), "worker runtime construction failed");
-    atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_release);
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
-    unsigned timers_at_start = twfComponentTimers(getWorkerLoop(0));
+    if (! strcmp(selection, "session"))
+        caseShutdownPhases();
+
+    const unsigned timers_at_start = startRuntime();
     if (! strcmp(selection, "session"))
     {
-
         for (unsigned fec = 0; fec < 2; ++fec)
         {
             for (unsigned direction = 0; direction < 2; ++direction)
@@ -3267,7 +3329,6 @@ int kcpSessionCases(const char *selection)
             caseSimultaneous(fec != 0, true);
             caseReceiveOnlyExpiry(fec != 0);
             caseZeroWindow(fec != 0);
-            caseShutdownPhases(fec != 0);
             caseDeadline(fec != 0);
             caseReconnect(fec != 0);
             caseOuterRejection(fec != 0);
@@ -3282,7 +3343,6 @@ int kcpSessionCases(const char *selection)
             caseCarrierLossDuringClose(server != 0);
             caseCloseBehindHeldData(server != 0);
         }
-        caseCarrierStopReentry();
         caseAdvisorySignals();
         caseParkedCarrier();
         for (unsigned side = 0; side < 2; ++side)
@@ -3344,15 +3404,7 @@ int kcpSessionCases(const char *selection)
         caseMalformedReplyAfterFinish(server);
     }
     require(twfComponentTimers(getWorkerLoop(0)) == timers_at_start, "node timer root survived focused fixtures");
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    require(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
-            "worker quiescence failed");
-    workerPerformQuiesce(getWorker(0), context);
-    require(workerRequestDrain(getWorker(0)), "worker drain refused");
-    workerPerformDrain(getWorker(0), context);
-    require(workerRequestTeardown(getWorker(0)), "worker teardown refused");
-    workerPerformTeardown(getWorker(0));
-    destroyGlobalState();
+    caseCarrierStopReentry(timers_at_start);
     printf("kcp_%s: all cases passed\n", selection);
     return 0;
 }

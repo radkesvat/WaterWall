@@ -49,7 +49,6 @@ typedef struct udpconnector_worker_s
     udpconnector_lstate_t *head;
     local_idle_table_t    *idle_table;
     uint64_t               next_line_idle_id;
-    bool                   quiescing;
 } udpconnector_worker_t;
 
 typedef struct udpconnector_tstate_s

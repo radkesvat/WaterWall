@@ -14,20 +14,18 @@ void kcpclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     discard             context;
     kcpclient_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
-    ts->workers[wid].quiescing = true;
-    for (kcpclient_session_t *s = ts->workers[wid].sessions; s != NULL; s = s->next)
-    {
-        sessionOutputCancel(&s->output, s->transport, s->application);
-        kcpSessionQuiesce(s->engine);
-    }
+    assert(wloopIsQuiescing(getWorkerLoop(wid)));
+    for (kcpclient_session_t *s = ts->sessions[wid]; s != NULL; s = s->next)
+        kcpSessionDisarmTimer(s->engine);
 }
 
 void kcpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
-    kcpclientTunnelOnWorkerQuiesce(t, wid, context);
+    discard             context;
     kcpclient_tstate_t *ts = tunnelGetState(t);
-    while (ts->workers[wid].sessions != NULL)
-        kcpSessionAbort(ts->workers[wid].sessions->engine, kKcpAborted);
+    assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
+    while (ts->sessions[wid] != NULL)
+        kcpSessionAbort(ts->sessions[wid]->engine, kKcpAborted);
 }
 
 void kcpclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
@@ -36,12 +34,12 @@ void kcpclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
     kcpclient_tstate_t *ts = tunnelGetState(t);
     for (wid_t wid = 0; wid < ts->workers_count; ++wid)
     {
-        if (UNLIKELY(ts->workers[wid].sessions != NULL))
+        if (UNLIKELY(ts->sessions[wid] != NULL))
         {
             LOGF("KcpClient: owned transports remain at destruction");
             abortProgramNow(1);
         }
     }
-    memoryFree(ts->workers);
+    memoryFree(ts->sessions);
     tunnelDestroy(t);
 }

@@ -4,7 +4,7 @@ input_result_t udpconnectorTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t
 {
     udpconnector_lstate_t *ls = lineGetState(l, t);
     // Terminal loss can precede delivery of a previously admitted upload.
-    if (ls->idle_handle == NULL || udpconnectorLineWorker(t, l)->quiescing)
+    if (ls->idle_handle == NULL)
     {
         inputDrop(input);
         return kInputReady;

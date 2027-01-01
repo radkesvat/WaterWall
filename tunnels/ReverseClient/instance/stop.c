@@ -9,13 +9,9 @@ void reverseclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecyc
 
     reverseclient_tstate_t       *ts     = tunnelGetState(t);
     reverseclient_worker_state_t *worker = &ts->workers[wid];
-    worker->stopping                     = true;
     wtimerDeleteAndClear(&worker->refill.retry_timer);
     for (reverseclient_pair_t *pair = worker->owned_pairs; pair; pair = pair->next)
-    {
-        tunnelWakeCancel(&pair->wake);
         closeDrainCancelTimer(&pair->drain);
-    }
     if (worker->spare_deadlines != NULL)
     {
         localidletableQuiesce(worker->spare_deadlines);
@@ -36,7 +32,7 @@ void reverseclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_
     // Active pairs leave the deadline index but remain in the owner registry.
     while (worker->owned_pairs != NULL)
     {
-        reverseclientClosePair(worker->owned_pairs, kReverseClientCloseInternal);
+        reverseclientClosePair(worker->owned_pairs, kReverseClientCloseFailed);
     }
     if (worker->spare_deadlines != NULL)
     {

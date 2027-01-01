@@ -9,8 +9,7 @@ void kcpclientTunnelUpstreamFinish(tunnel_t *t, line_t *l)
     kcp_session_t       *engine   = kcpclientDetach(ls);
     if (attached && kcpSessionIsAlive(engine))
     {
-        // A shutdown request closes new-session admission. The engine
-        // observes effective worker quiescence when it starts the drain.
+        // A shutdown request blocks new sessions. An admitted Finish can still send CLOSE.
         if (kcpclientCanDrain(session))
             kcpSessionAppFinish(engine, tunnelFinishTimeMS(t, l));
         else

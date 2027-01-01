@@ -256,6 +256,7 @@ static void fixtureSetupPath(httpserver_fixture_t *fixture, bool delayed)
         fixture->chain = httpTestChain(fixture->http);
     }
     httpserverSplitInitWorkers(ts);
+    fixture->http->onWorkerStop = httpserverSplitWorkerStop;
     fixture->line = httpTestLine(fixture->prev);
     if (delayed)
         tunnelNextUpstreamInit(fixture->prev, fixture->line);
@@ -279,7 +280,8 @@ static void fixtureStartDirect(httpserver_fixture_t *fixture)
 
 static void fixtureTeardown(httpserver_fixture_t *fixture)
 {
-    httpserverSplitWorkerStop(fixture->http, 0, wwLifecycleStartupRollback());
+    if (lineIsAlive(fixture->line))
+        httpTestStopWorker(fixture->http, wwLifecycleStartupRollback());
     twfRequireNoLeakedBuffers();
     twfRequire(twfComponentTimers(fixture->env.loop) == 0, "HttpServer retained a drain timer after cleanup");
     twfReleaseObservedLine(fixture->line);
@@ -325,7 +327,7 @@ static void fixtureFinishService(httpserver_fixture_t *fixture)
                    "response lost its WW closing obligation");
 }
 
-static void fixtureStartCapable(httpserver_fixture_t *fixture, http_version_mode_t mode)
+static void fixturePrepareCapable(httpserver_fixture_t *fixture, http_version_mode_t mode)
 {
     httpserver_tstate_t *ts = tunnelGetState(fixture->http);
     ts->version_mode        = mode;
@@ -333,6 +335,11 @@ static void fixtureStartCapable(httpserver_fixture_t *fixture, http_version_mode
     fixtureInitializeHttp2Callbacks(ts);
     /* A real ingress offers TCP before initializing this stream transport. */
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture->line), IP_PROTO_TCP);
+}
+
+static void fixtureStartCapable(httpserver_fixture_t *fixture, http_version_mode_t mode)
+{
+    fixturePrepareCapable(fixture, mode);
     tunnelNextUpstreamInit(fixture->gate ? fixture->gate : fixture->prev, fixture->line);
 }
 
@@ -426,13 +433,18 @@ static void caseCapableInitPreservesContext(http_version_mode_t mode)
 
 static void caseCapableInitRefusesStoppedWorker(void)
 {
-    twfSetCase("HttpServer refuses new service ownership after component WorkerStop");
+    twfSetCase("late Init after worker Stop cannot register a new HTTP wire");
     httpserver_fixture_t fixture;
     fixtureSetup(&fixture);
-    httpserverSplitWorkerStop(fixture.http, 0, wwLifecycleStartupRollback());
-    fixtureStartCapable(&fixture, kHttpVersionModeHttp2);
-    twfRequire(fixture.service == NULL && fixture.trace.next_init == 0, "closed admission published a new service");
-    twfRequireEqualText(fixture.trace.seq, "f", "refused service Init did not synchronously close its wire");
+    fixturePrepareCapable(&fixture, kHttpVersionModeHttp2);
+    httpTestStopWorker(fixture.http, wwLifecycleStartupRollback());
+    tunnelNextUpstreamInit(fixture.prev, fixture.line);
+    httpserver_tstate_t *ts = tunnelGetState(fixture.http);
+    twfRequire(lineCanStartWork(fixture.line, fixture.prev) && ! lineTunnelIsAttached(fixture.line, fixture.http) &&
+                   ! fixture.service && ! fixture.trace.next_init && list_empty(&ts->split_workers[0].transports),
+               "late Init attached HTTP or published a new wire or service");
+    tunnelFailLine(fixture.prev, fixture.line);
+    twfRequireEqualText(fixture.trace.seq, "", "late Init or source cleanup fabricated Finish");
     twfRequireLineStateZeroed(fixture.line, fixture.http, "refused service Init retained protocol storage");
     fixtureTeardown(&fixture);
 }
@@ -500,11 +512,7 @@ static void caseUnacceptedWireStop(http_version_mode_t mode)
     httpserver_tstate_t *ts = tunnelGetState(fixture.http);
     twfRequire(! fixture.service && ! fixture.trace.next_init && ! list_empty(&ts->split_workers[0].transports),
                "incomplete wire lost its inventory entry or exposed service");
-    wloopRequestQuiesce(fixture.env.loop);
-    tunnelDispatchQuiesce(getCurrentWorker());
-    wloopQuiesceNormalWork(fixture.env.loop);
-    tunnelDispatchDrain(getCurrentWorker());
-    httpserverSplitWorkerStop(fixture.http, 0, wwLifecycleProcessShutdown());
+    httpTestStopWorker(fixture.http, wwLifecycleProcessShutdown());
     twfRequire(! lineIsAlive(fixture.line) && list_empty(&ts->split_workers[0].transports) &&
                    ! fixture.trace.next_finish && ! fixture.trace.prev_finish,
                "Stop left an unaccepted wire or notified an absent service");
@@ -1573,10 +1581,8 @@ static void caseHttp2QuiescedDrainCleanup(void)
     fixtureFinishService(&fixture);
     twfRequire(lineHasCloseDeadline(fixture.line) && twfComponentTimers(fixture.env.loop) == 0,
                "blocked response did not use the WW deadline");
-    wloopRequestQuiesce(fixture.env.loop);
-    tunnelDispatchQuiesce(getCurrentWorker());
-    wloopQuiesceNormalWork(fixture.env.loop);
-    tunnelDispatchDrain(getCurrentWorker());
+    twfBeginWorkerQuiesce(&fixture.env.worker);
+    twfDrainWorkerDispatch(&fixture.env.worker);
     twfRequire(! lineHasCloseDeadline(fixture.line) && fixture.line->aborting,
                "worker drain left its WW deadline active");
     twfRequireLineStateZeroed(fixture.line, fixture.http, "carrier drain retained the quiesced timer or HTTP/2 state");

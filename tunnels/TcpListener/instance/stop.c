@@ -25,8 +25,6 @@ void tcplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_co
     assert(currentThreadOwnsWorker(wid));
 
     tcplistener_tstate_t *ts = tunnelGetState(t);
-    atomicStoreRelaxed(&ts->stopping, true);
-
     assert(ts->idle_tables != NULL);
 
     local_idle_table_t *table = ts->idle_tables[wid];

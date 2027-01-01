@@ -28,7 +28,7 @@ tunnel_t *kcpclientTunnelCreate(node_t *node)
     }
     atomic_init(&ts->stopping, false);
     ts->workers_count  = getWorkersCount();
-    ts->workers        = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
+    ts->sessions       = memoryAllocateZero(sizeof(*ts->sessions) * ts->workers_count);
     t->onWorkerQuiesce = kcpclientTunnelOnWorkerQuiesce;
     t->onWorkerStop    = kcpclientTunnelOnWorkerStop;
     t->onDestroy       = kcpclientTunnelDestroy;

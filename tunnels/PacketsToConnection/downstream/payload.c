@@ -134,14 +134,13 @@ input_result_t ptcTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input
 
     if (outcome == kPtcFlushRetryable)
     {
-        if (! ptcNextGateEnter(t))
+        if (! ptcTunnelAccepting(t))
         {
             ptcCloseLineForStop(t, l);
             return kInputReady;
         }
         tunnelSetInputDrainable(t, l, false, true);
         tunnelHoldDownstreamInput(t, l);
-        ptcNextGateLeave(t);
     }
     return kInputReady;
 }

@@ -108,12 +108,6 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
 {
     httpclient_lstate_t *app_ls = lineGetState(application, t);
     const wid_t          wid    = lineGetWID(application);
-    httpclient_tstate_t *ts     = tunnelGetState(t);
-    if (ts->workers[wid].split_stopping)
-    {
-        tunnelCloseFrom(t, application);
-        return;
-    }
 
     line_t              *carrier = lineCreateForTunnel(t, wid);
     httpclient_lstate_t *ls      = lineGetState(carrier, t);
@@ -145,9 +139,6 @@ void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_con
     httpclient_tstate_t       *ts       = tunnelGetState(t);
     httpclient_worker_state_t *ws       = &ts->workers[wid];
     discard                    context;
-    ws->split_stopping                  = true;
-    if (wloopDeferPending(&ws->split_close_deferred))
-        discard wloopDeferCancel(getWorkerLoop(wid), &ws->split_close_deferred);
     /* WW has canceled all continuations. Idle carriers and split wires
      * still belong to this worker and must not start another drain. */
     while (ws->owned_lines != NULL)

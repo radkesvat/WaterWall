@@ -95,7 +95,6 @@ typedef struct httpserver_split_worker_s
     struct list_head transports;
     struct list_head pending_close;
     wloop_deferred_t close_deferred;
-    bool             stopping;
 } httpserver_split_worker_t;
 
 typedef struct httpserver_lstate_s

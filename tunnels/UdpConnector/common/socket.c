@@ -167,15 +167,14 @@ void udpconnectorOnSocketRecvFrom(wio_t *io, sbuf_t *buf)
     buffer_pool_t    *pool  = wloopGetBufferPool(weventGetLoop(io));
     connector_input_t input = {.io = io, .buf = buf};
     // Admission enforces the closing deadline even for a paused receiver.
-    if (udpconnectorLineWorker(ls->tunnel, ls->line)->quiescing ||
-        ! tunnelRunRoot(ls->tunnel, ls->line, receiveDatagram, &input))
+    if (! tunnelRunRoot(ls->tunnel, ls->line, receiveDatagram, &input))
         bufferpoolReuseBuffer(pool, buf);
 }
 
 void udpconnectorProgress(tunnel_t *t, line_t *line)
 {
     udpconnector_lstate_t *ls = lineGetState(line, t);
-    if (udpconnectorLineWorker(t, line)->quiescing || ! tunnelCanSend(t, line, false))
+    if (! tunnelCanSend(t, line, false))
     {
         udpIngressDrop(&ls->ingress, line, t);
         return;

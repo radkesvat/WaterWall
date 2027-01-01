@@ -516,9 +516,9 @@ all normal lines. Extra credit, traffic and upload progress never extend
 it. Expiry, stream cancellation, transport loss or shutdown can abort
 the upload before a successful ending.
 
-During shutdown, the owner loop determines when new HTTP/2 carriers and split
-transports stop opening. Worker Stop settles any split closes still queued after
-the originating Finish returns.
+Once the owner loop closes normal admission, HttpClient cannot open a
+new HTTP/2 carrier or split transport. Worker Stop drains the owned lines
+and settles split closes still queued after the originating Finish returns.
 
 HTTP/2 pauses the application above **1 MiB** of pending upload data and resumes
 below **256 KiB** when the next transport is ready. While the upload needs

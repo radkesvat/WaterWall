@@ -58,6 +58,7 @@ typedef enum
     kSignalCaseDuringQuiesce,
     kSignalCaseObserverAfterSuccess,
     kSignalCaseObserverAfterFailure,
+    kSignalCaseDuringFinalizer,
     kSignalCaseFullPipe,
     kSignalCaseSecondSignalForcesExit
 } signal_case_t;
@@ -200,6 +201,13 @@ static WTHREAD_ROUTINE(successRequestMain) // NOLINT
 
 static void finalizeSignalCase(void)
 {
+    if (child_case == kSignalCaseDuringFinalizer)
+    {
+        require(child_report.magic == kReportMagic &&
+                    applicationShutdownGetPhase() == kApplicationShutdownDestroyingWorkers,
+                "application finalizer ran outside the window between observers and status capture");
+        require(raise(SIGTERM) == 0, "could not raise SIGTERM during finalization");
+    }
     if (sender_thread_valid)
     {
         require(safeThreadJoin(sender_thread), "failed to join the signal-sender thread");
@@ -380,6 +388,7 @@ _Noreturn static void runChild(signal_case_t scenario, int report_fd)
     switch (scenario)
     {
     case kSignalCaseDuringQuiesce:
+    case kSignalCaseDuringFinalizer:
     case kSignalCaseObserverAfterSuccess:
     case kSignalCaseObserverAfterFailure: {
         wevent_t request = {.cb = requestBeforeSignal};
@@ -772,6 +781,8 @@ int main(void)
     checkCleanShutdown(&result, 7, "first signal during exit observer after failure");
     result = runSignalCase(kSignalCaseDuringQuiesce);
     checkCleanShutdown(&result, 128 + SIGTERM, "first signal during worker quiescence");
+    result = runSignalCase(kSignalCaseDuringFinalizer);
+    checkCleanShutdown(&result, 128 + SIGTERM, "first signal during application finalizer");
 
     // 5. A full pipe is only a saturated wake edge; the signal-safe mailbox is
     //    still translated into the durable request.

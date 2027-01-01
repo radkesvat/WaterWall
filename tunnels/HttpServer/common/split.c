@@ -348,7 +348,7 @@ static void splitCloseMain(tunnel_t *t, line_t *main_line, bool send_next_finish
         tunnelCloseFrom(t, main_line);
 }
 
-static void splitRunPendingClose(httpserver_split_worker_t *worker, struct list_head *pending)
+static void splitRunPendingClose(struct list_head *pending)
 {
     while (! list_empty(pending))
     {
@@ -360,7 +360,7 @@ static void splitRunPendingClose(httpserver_split_worker_t *worker, struct list_
         ls->split_entry = (struct list_head) {0};
         if (ls->split_close == kHttpServerSplitCloseResponse)
         {
-            if (worker->stopping || ! httpserverAwaitResponseWire(ls))
+            if (! httpserverAwaitResponseWire(ls))
                 tunnelFailLine(t, l);
         }
         else if (lineCanStartWork(l, t))
@@ -379,9 +379,7 @@ static void splitCloseDeferred(void *userdata)
     struct list_head           pending;
     list_init(&pending);
     list_splice_init(&worker->pending_close, &pending);
-    splitRunPendingClose(worker, &pending);
-    if (! list_empty(&worker->pending_close) && ! wloopDeferPending(&worker->close_deferred))
-        discard wloopDefer(getCurrentWorkerLoop(), &worker->close_deferred, splitCloseDeferred, worker);
+    splitRunPendingClose(&pending);
 }
 
 static void splitRetire(httpserver_lstate_t *ls, httpserver_split_close_t how)
@@ -423,11 +421,8 @@ static void splitQueueRetired(tunnel_t *t, line_t *l)
         list_add_tail(&ls->split_entry, &worker->pending_close);
     }
 
-    if (! wloopDeferPending(&worker->close_deferred) && ! worker->stopping)
-    {
-        discard wloopDefer(getWorkerLoop(wid), &worker->close_deferred, splitCloseDeferred, worker);
-        /* Closed admission leaves the list for owner-worker Stop. */
-    }
+    /* A pending wake covers the whole list. Worker Stop settles canceled closes. */
+    discard wloopDefer(getWorkerLoop(wid), &worker->close_deferred, splitCloseDeferred, worker);
 }
 
 static void splitQueueClose(tunnel_t *t, line_t *l)
@@ -464,10 +459,6 @@ void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_contex
     httpserver_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->split_worker_count);
     httpserver_split_worker_t *worker = &ts->split_workers[wid];
-    worker->stopping                  = true;
-    if (wloopDeferPending(&worker->close_deferred))
-        discard wloopDeferCancel(getWorkerLoop(wid), &worker->close_deferred);
-
     /* Pending and unmatched lines may have no queued WW work. Stop
      * consumes their inventory without starting another terminal write. */
     while (! list_empty(&worker->pending_close))
@@ -486,10 +477,6 @@ static bool splitPair(tunnel_t *t, line_t *upload_line, line_t *download_line)
     httpserver_tstate_t *ts  = tunnelGetState(t);
     assert(lineIsOnCurrentWorker(upload_line) && lineGetWID(download_line) == wid && wid < ts->split_worker_count);
     httpserver_split_worker_t *worker = &ts->split_workers[wid];
-    if (worker->stopping)
-    {
-        return false;
-    }
 
     /* The upload carries the request's ingress identity in either arrival order.
      * The service gets a fresh TCP destination independent of both transports. */
@@ -676,11 +663,6 @@ void httpserverSplitUpstreamInit(tunnel_t *t, line_t *l)
 {
     httpserver_tstate_t       *ts     = tunnelGetState(t);
     httpserver_split_worker_t *worker = &ts->split_workers[lineGetWID(l)];
-    if (worker->stopping)
-    {
-        tunnelCloseFrom(t, l);
-        return;
-    }
     httpserver_lstate_t *ls = lineGetState(l, t);
     httpserverLinestateInitialize(ls, t, l);
     list_add(&ls->transport_entry, &worker->transports);

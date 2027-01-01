@@ -9,59 +9,6 @@ uint64_t ctpNowMs(void)
     return (uint64_t) (getHRTimeUs() / 1000ULL);
 }
 
-bool ctpTunnelIsStopping(tunnel_t *t)
-{
-    ctp_tstate_t *ts = tunnelGetState(t);
-    return atomicLoadRelaxed(&ts->stopping);
-}
-
-static bool ctpGateEnter(tunnel_t *t, quiescence_gate_t *gate)
-{
-    if (UNLIKELY(ctpTunnelIsStopping(t) || ! quiescenceGateEnter(gate)))
-    {
-        return false;
-    }
-    if (UNLIKELY(ctpTunnelIsStopping(t)))
-    {
-        quiescenceGateLeave(gate);
-        return false;
-    }
-    return true;
-}
-
-bool ctpPrevGateEnter(tunnel_t *t)
-{
-    return ctpGateEnter(t, &((ctp_tstate_t *) tunnelGetState(t))->prev_gate);
-}
-
-void ctpPrevGateLeave(tunnel_t *t)
-{
-    ctp_tstate_t *ts = tunnelGetState(t);
-    quiescenceGateLeave(&ts->prev_gate);
-}
-
-bool ctpNextGateEnter(tunnel_t *t)
-{
-    return ctpGateEnter(t, &((ctp_tstate_t *) tunnelGetState(t))->next_gate);
-}
-
-bool ctpPacketIngressGateEnter(tunnel_t *t)
-{
-    return ctpGateEnter(t, &((ctp_tstate_t *) tunnelGetState(t))->packet_ingress_gate);
-}
-
-void ctpPacketIngressGateLeave(tunnel_t *t)
-{
-    ctp_tstate_t *ts = tunnelGetState(t);
-    quiescenceGateLeave(&ts->packet_ingress_gate);
-}
-
-void ctpNextGateLeave(tunnel_t *t)
-{
-    ctp_tstate_t *ts = tunnelGetState(t);
-    quiescenceGateLeave(&ts->next_gate);
-}
-
 static void ctpTerminalEnqueue(tunnel_t *t, ctp_lstate_t *ls)
 {
     ctp_tstate_t *ts  = tunnelGetState(t);
@@ -285,12 +232,6 @@ bool ctpDetachFlowLocked(tunnel_t *t, ctp_lstate_t *ls, bool graceful)
         return false;
     }
 
-    if (UNLIKELY(atomicLoadRelaxed(&ts->stopping)))
-    {
-        /* Stop was published but has not swept the registry yet. Detach for real. */
-        graceful = false;
-    }
-
     if (ls->kind == kCtpLineKindUdp)
     {
         struct udp_pcb *pcb = ctpUdpDetachCallbacksLocked(ls);
@@ -304,7 +245,8 @@ bool ctpDetachFlowLocked(tunnel_t *t, ctp_lstate_t *ls, bool graceful)
         return false;
     }
 
-    if (! graceful)
+    // A request closes new drains. The owner still has to detach the PCB.
+    if (! graceful || ! ctpTunnelAccepting(t))
     {
         return ctpTcpAbortFlowLocked(t, ls);
     }
@@ -419,11 +361,8 @@ void ctpCloseLineTowardPrevWithoutDrain(tunnel_t *t, line_t *l)
         return;
     }
     // A rejected Init with no required upload can report ordinary refusal.
-    if (ctpPrevGateEnter(t))
-    {
+    if (ctpTunnelAccepting(t))
         tunnelCloseFrom(t, l);
-        ctpPrevGateLeave(t);
-    }
     else
     {
         discard ctpDetachCarrier(t, ls, false);
@@ -436,13 +375,12 @@ static void ctpRetryWriter(void *userdata);
 void ctpCloseLineTask(tunnel_t *t, line_t *l)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
-    if (! ls->tcp_pcb || ! ctpPrevGateEnter(t))
+    if (! ls->tcp_pcb || ! ctpTunnelAccepting(t))
     {
         tunnelFailLine(t, l);
         return;
     }
     wwLwipBridgePeerFinished(&ls->receive_credit, t, l, false, ctpRetryWriter, ls);
-    ctpPrevGateLeave(t);
 }
 
 static void ctpConnectDeadlineTimerCallback(void *userdata)
@@ -458,7 +396,7 @@ static void ctpConnectDeadlineTimerCallback(void *userdata)
     const bool        entered = wwLwipEngineEnter(ls->engine, &previous);
     assert(entered);
     discard entered;
-    if (! ctpTunnelIsStopping(t))
+    if (ctpTunnelAccepting(t))
         discard ctpTcpAbortFlowLocked(t, ls);
     wwLwipEngineLeave(ls->engine, previous);
     tunnelFailLine(t, ls->line);
@@ -486,7 +424,7 @@ static void ctpRead(tunnel_t *t, line_t *l, ctp_lstate_t *ls, sbuf_t *buf)
     const bool     retry    = buf == NULL;
     const uint32_t received = wwLwipBridgeReceive(&ls->receive_credit, t, l, false, buf);
     // A refused required control can detach the PCB before owner cleanup.
-    if (! received || ! ls->tcp_pcb || ctpTunnelIsStopping(t))
+    if (! received || ! ls->tcp_pcb || ! ctpTunnelAccepting(t))
         return;
 
     ww_lwip_engine_t *previous;
@@ -503,10 +441,9 @@ static void ctpRead(tunnel_t *t, line_t *l, ctp_lstate_t *ls, sbuf_t *buf)
 
 void ctpRetryRead(tunnel_t *t, line_t *l)
 {
-    if (ctpTunnelIsStopping(t) || ! ctpPrevGateEnter(t))
+    if (! ctpTunnelAccepting(t))
         return;
     ctpRead(t, l, lineGetState(l, t), NULL);
-    ctpPrevGateLeave(t);
 }
 
 void ctpProtocolProgress(tunnel_t *t, line_t *l)
@@ -514,13 +451,12 @@ void ctpProtocolProgress(tunnel_t *t, line_t *l)
     ctp_lstate_t *ls = lineGetState(l, t);
     if (! tunnelNotified(t, l, false, kNotifyDelivery) || ! ls->udp_ingress)
         return;
-    if (ctpTunnelIsStopping(t) || ! ctpPrevGateEnter(t))
+    if (! ctpTunnelAccepting(t))
     {
         udpIngressDrop(&ls->udp_ingress, ls->line, t);
         return;
     }
     udpIngressDeliver(&ls->udp_ingress, ls->line, t, tunnelPrevDownstreamPayload);
-    ctpPrevGateLeave(t);
 }
 
 void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
@@ -528,15 +464,8 @@ void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
     ctp_lstate_t *ls = lineGetState(l, t);
     assert(ls->tunnel == t && ls->line == l);
 
-    // A task admitted before the stop request can meet a closed delivery
-    // gate. Keep the borrowed slot available for the source's Finish.
-    if (ctpTunnelIsStopping(t))
-    {
-        lineReuseBuffer(l, buf);
-        return;
-    }
-
-    if (! ctpPrevGateEnter(t))
+    // A queued task can outlive admission. Keep the borrowed slot for its source's Finish.
+    if (! ctpTunnelAccepting(t))
     {
         lineReuseBuffer(l, buf);
         return;
@@ -548,7 +477,6 @@ void ctpDeliverPayloadTask(tunnel_t *t, line_t *l, sbuf_t *buf)
     }
     else
         udpIngressReceive(&ls->udp_ingress, l, t, false, buf, NULL, 0, tunnelPrevDownstreamPayload);
-    ctpPrevGateLeave(t);
 }
 
 static void ctpFlushWriter(tunnel_t *t, line_t *l)
@@ -570,22 +498,19 @@ void ctpEstablishedTask(tunnel_t *t, line_t *l)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
     assert(ls->tunnel == t && ls->line == l);
-    if (ls->est_sent || ! ls->connected || ctpTunnelIsStopping(t))
+    if (ls->est_sent || ! ls->connected || ! ctpTunnelAccepting(t))
         return;
 
     ls->est_sent = true;
     if (ls->kind == kCtpLineKindTcp && ls->write_blocked)
     {
         ctpFlushWriter(t, l);
-        if (l->aborting)
+        // Main quiescence can close admission during stack work.
+        if (l->aborting || ! ctpTunnelAccepting(t))
             return;
     }
 
-    /* Main quiescence may close admission during this owner's stack work. */
-    if (! ctpPrevGateEnter(t))
-        return;
     tunnelPrevDownstreamEst(t, l);
-    ctpPrevGateLeave(t);
     if (! l->aborting)
         ctpApplyWriteBackpressure(t, l);
 }
@@ -595,7 +520,7 @@ static void ctpRetryWriter(void *userdata)
     ctp_lstate_t *ls = userdata;
     tunnel_t     *t  = ls->tunnel;
     line_t       *l  = ls->line;
-    if (ctpTunnelIsStopping(t))
+    if (! ctpTunnelAccepting(t))
         return;
     ctpFlushWriter(t, l);
     if (! l->aborting)
@@ -617,19 +542,13 @@ void ctpApplyWriteBackpressure(tunnel_t *t, line_t *l)
 {
     ctp_lstate_t *ls = lineGetState(l, t);
 
-    if (ctpTunnelIsStopping(t))
-    {
-        return;
-    }
-
-    if (! ctpPrevGateEnter(t))
+    if (! ctpTunnelAccepting(t))
         return;
     tunnelSetInputDrainable(t, l, true, ls->write_blocked);
     if (ls->write_blocked)
         tunnelHoldUpstreamInput(t, l);
     else
         tunnelReleaseUpstreamInput(t, l);
-    ctpPrevGateLeave(t);
 }
 
 void ctpDetachWorkerLines(tunnel_t *t, wid_t wid)

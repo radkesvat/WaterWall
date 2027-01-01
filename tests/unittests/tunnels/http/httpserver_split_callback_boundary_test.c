@@ -135,6 +135,7 @@ static void fixtureSetup(httpserver_split_callback_fixture_t *fixture)
     httpserver_tstate_t *ts = tunnelGetState(fixture->http);
     ts->h1_transport_mode   = kHttpH1TransportSplit;
     httpserverSplitInitWorkers(ts);
+    fixture->http->onWorkerStop = httpserverSplitWorkerStop;
 }
 
 static line_t *fixtureCreateInitializedLine(httpserver_split_callback_fixture_t *fixture)
@@ -707,7 +708,7 @@ static void caseUnmatchedDeparture(bool upload, bool owner_timeout)
     if (owner_timeout)
         finishOwnedTransport(fixture.prev, waiting);
     else
-        httpserverSplitWorkerStop(fixture.http, 0, wwLifecycleProcessShutdown());
+        httpTestStopWorker(fixture.http, wwLifecycleProcessShutdown());
     twfRequireEqualU32(fixture.prev_trace.prev_finish, 1, "wrong Finish path on unmatched close");
     twfReleaseObservedLine(waiting);
     fixtureTeardownSplitPairing(&fixture);
@@ -1274,10 +1275,7 @@ static void caseSplitCloseDuringShutdown(bool server_stops_first, bool timer_ref
             finishOwnedTransport(fixture.prev, capture.upload);
         }
     }
-    tunnelDispatchQuiesce(getCurrentWorker());
-    wloopQuiesceNormalWork(fixture.env.loop);
-    tunnelDispatchDrain(getCurrentWorker());
-    httpserverSplitWorkerStop(fixture.http, 0, wwLifecycleProcessShutdown());
+    httpTestStopWorker(fixture.http, wwLifecycleProcessShutdown());
 
     twfRequireEqualText(fixture.next_capture.events, "I", "shutdown reported a canceled service as complete");
     requireCallbacksOnLine(&fixture.next_capture, main, "shutdown used the wrong service line");

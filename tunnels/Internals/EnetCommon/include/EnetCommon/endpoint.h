@@ -20,7 +20,7 @@ typedef line_t *(*enet_create_application_fn)(tunnel_t *t, line_t *carrier);
 tunnel_t *enetEndpointCreate(node_t *node, session_side_t upstream, TunnelFlowRoutineInit init,
                              enet_create_application_fn create_application);
 
-/* Check worker admission and select the borrowed line's transport before creating a companion. */
+/* Check endpoint admission and select the borrowed line's transport before creating a companion. */
 bool enetEndpointPrepareInit(tunnel_t *t, line_t *line, uint8_t transport);
 
 /* On refusal the caller closes its slots, including the client's empty carrier.

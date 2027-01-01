@@ -4,8 +4,7 @@
 
 static bool carrierCanDrain(const kcpserver_carrier_t *carrier)
 {
-    const kcpserver_tstate_t *ts = tunnelGetState(carrier->tunnel);
-    return carrier->active && lineCanStartWork(carrier->line, carrier->tunnel) && ! ts->workers[carrier->wid].quiescing;
+    return carrier->active && lineCanStartWork(carrier->line, carrier->tunnel);
 }
 
 void kcpserverFinishService(tunnel_t *t, line_t *l)

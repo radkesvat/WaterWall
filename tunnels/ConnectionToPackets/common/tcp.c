@@ -106,8 +106,8 @@ bool ctpTcpOpenFlow(tunnel_t *t, line_t *l, ctp_lstate_t *ls, const ip_addr_t *d
     assert(entered);
     discard entered;
 
-    /* Main quiescence may publish stopping during this owner's stack work. */
-    if (UNLIKELY(atomicLoadRelaxed(&ts->stopping)))
+    /* Main quiescence can close admission during this owner's stack work. */
+    if (UNLIKELY(! ctpTunnelAccepting(t)))
     {
         goto done;
     }
@@ -200,7 +200,7 @@ done:
  * writer or Finish can borrow this cursor inside the owner engine. */
 ctp_flush_result_t ctpFlushPendingLocked(ctp_lstate_t *ls)
 {
-    struct tcp_pcb    *pcb    = ctpTunnelIsStopping(ls->tunnel) ? NULL : ls->tcp_pcb;
+    struct tcp_pcb    *pcb    = ctpTunnelAccepting(ls->tunnel) ? ls->tcp_pcb : NULL;
     ctp_flush_result_t result = kCtpFlushProgressed;
     stream_input_t    *stream = inputStream(tunnelInput(ls->tunnel, ls->line, true));
     assert(stream);

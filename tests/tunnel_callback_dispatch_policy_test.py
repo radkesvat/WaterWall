@@ -150,7 +150,6 @@ REVIEWED_ROOTS = {
     # Worker batches, packet publication, provider submission and the dispatcher itself.
     "wloopDefer": (
         ("tunnels/HttpClient/common/split.c", "splitQueueClose", "splitCloseDeferred"),
-        ("tunnels/HttpServer/common/split.c", "splitCloseDeferred", "splitCloseDeferred"),
         ("tunnels/HttpServer/common/split.c", "splitQueueRetired", "splitCloseDeferred"),
         ("tunnels/Internals/ConnectionStripeCommon/src/stripe.c", "stripeAbortGroup", "stripeFinishDeferred"),
         ("tunnels/Internals/ConnectionStripeCommon/src/stripe.c", "stripePump", "stripeWake"),

@@ -29,11 +29,10 @@ typedef enum usercontroller_close_origin_e
 
 typedef struct usercontroller_worker_state_s
 {
-    line_t  **lines;
-    size_t    line_count;
-    size_t    line_capacity;
-    wtimer_t *sweep_timer;
-    bool      quiesced;
+    line_t      **lines;
+    size_t        line_count;
+    size_t        line_capacity;
+    wtimer_t     *sweep_timer;
     atomic_ullong recheck_id;
 } usercontroller_worker_state_t;
 

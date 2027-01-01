@@ -13,6 +13,7 @@
 #include "fixtures/payload_gate.h"
 #include "fixtures/protocols/adapter_feedback.h"
 #include "fixtures/protocols/udp_splice_fixture.h"
+#include "fixtures/worker_shutdown.h"
 #include "wloop_internal.h"
 
 #if defined(OS_LINUX)
@@ -347,12 +348,9 @@ static void setupFixtureMode(test_fixture_t *fixture, enum udpconnector_balance_
 static void drainFixtureWorker(test_fixture_t *fixture)
 {
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    twfRequire(wloopRequestQuiesce(fixture->env.loop), "could not request shutdown before drain");
-    wloopBeginQuiesce(fixture->env.loop);
-    tunnelDispatchQuiesce(&fixture->env.worker);
+    twfBeginWorkerQuiesce(&fixture->env.worker);
     fixture->connector->onWorkerQuiesce(fixture->connector, 0, context);
-    wloopQuiesceNormalWork(fixture->env.loop);
-    tunnelDispatchDrain(&fixture->env.worker);
+    twfDrainWorkerDispatch(&fixture->env.worker);
     fixture->connector->onWorkerStop(fixture->connector, 0, context);
 }
 
@@ -372,22 +370,25 @@ static void teardownFixture(test_fixture_t *fixture)
     udpconnector_worker_t *worker = fixtureWorker(fixture);
     twfRequire(! worker->head && (! worker->idle_table || ! localidletableGetItemCount(worker->idle_table)),
                "cleanup retained an idle item or attached connector");
-    if (! worker->quiescing)
-    {
-        fixture->connector->onWorkerQuiesce(fixture->connector, 0, wwLifecycleProcessShutdown());
-        fixture->connector->onWorkerStop(fixture->connector, 0, wwLifecycleProcessShutdown());
-    }
+    if (! wloopIsQuiescing(fixture->env.loop))
+        drainFixtureWorker(fixture);
     twfRequire(! worker->idle_table && ! worker->head, "worker stop retained active UDP state");
     destroyFixturePath(fixture);
     twfWorkerEnvTeardown(&fixture->env);
 }
 
-static line_t *startFixtureLine(test_fixture_t *fixture, const char *address, uint16_t port, bool pinned)
+static line_t *prepareFixtureLine(test_fixture_t *fixture, const char *address, uint16_t port, bool pinned)
 {
     line_t            *l           = twfObservedLine(fixture->prev);
     address_context_t *destination = lineGetDestinationAddressContext(l);
     twfRequire(addresscontextSetIpAddressPortProtocol(destination, address, port, IP_PROTO_UDP), "bad test address");
     addresscontextSetDestinationPinned(destination, pinned);
+    return l;
+}
+
+static line_t *startFixtureLine(test_fixture_t *fixture, const char *address, uint16_t port, bool pinned)
+{
+    line_t *l = prepareFixtureLine(fixture, address, port, pinned);
     tunnelNextUpstreamInit(fixture->prev, l);
     return l;
 }
@@ -846,16 +847,23 @@ static void testWorkerAndInstanceIsolation(void)
                "UDP line used a different worker's socket or idle list");
     const ww_lifecycle_context_t *ctx = wwLifecycleProcessShutdown();
     closeFixtureLine(first.prev, c);
+    twfBeginWorkerQuiesce(&env.workers[1]);
     first.connector->onWorkerQuiesce(first.connector, 1, ctx);
     second.connector->onWorkerQuiesce(second.connector, 1, ctx);
+    discard tosSetCurrentWorker(0);
+    twfBeginWorkerQuiesce(&env.workers[0]);
+    first.connector->onWorkerQuiesce(first.connector, 0, ctx);
+    second.connector->onWorkerQuiesce(second.connector, 0, ctx);
+
+    discard tosSetCurrentWorker(1);
+    twfDrainWorkerDispatch(&env.workers[1]);
     first.connector->onWorkerStop(first.connector, 1, ctx);
     second.connector->onWorkerStop(second.connector, 1, ctx);
     discard tosSetCurrentWorker(0);
     twfRequire(wioIsOpened(la->v4) && wioIsOpened(lb->v4), "worker stop closed foreign sockets");
+    twfDrainWorkerDispatch(&env.workers[0]);
     closeFixtureLine(first.prev, a);
     closeFixtureLine(second.prev, b);
-    first.connector->onWorkerQuiesce(first.connector, 0, ctx);
-    second.connector->onWorkerQuiesce(second.connector, 0, ctx);
     first.connector->onWorkerStop(first.connector, 0, ctx);
     second.connector->onWorkerStop(second.connector, 0, ctx);
     destroyFixturePath(&first);
@@ -1029,10 +1037,11 @@ static void testQuiesce(bool owner_first)
     line_t      *lines[2];
     for (unsigned i = 0; i < ARRAY_SIZE(lines); ++i)
         lines[i] = createAndInitLineIpv4(&f, "127.0.0.1", 22000 + i);
+    line_t                       *late        = prepareFixtureLine(&f, "127.0.0.1", 22002, false);
+    const size_t                  active_wios = masterpoolGetCheckedOut(f.env.wios_master);
     const ww_lifecycle_context_t *ctx = wwLifecycleProcessShutdown();
     twfRequire(wloopRequestQuiesce(f.env.loop), "could not request shutdown");
-    wloopBeginQuiesce(f.env.loop);
-    tunnelDispatchQuiesce(&f.env.worker);
+    twfBeginWorkerQuiesce(&f.env.worker);
     f.connector->onWorkerQuiesce(f.connector, 0, ctx);
     for (unsigned i = 0; i < ARRAY_SIZE(lines); ++i)
     {
@@ -1041,8 +1050,19 @@ static void testQuiesce(bool owner_first)
                        ! (wioGetEvents(ls->v4) & WW_READ) && ! (wioGetEvents(ls->v6) & WW_READ),
                    "worker quiescence retained a UDP reader");
     }
-    wloopQuiesceNormalWork(f.env.loop);
-    tunnelDispatchDrain(&f.env.worker);
+    // The dispatcher refuses work before the connector can reuse its installed idle table.
+    tunnelNextUpstreamInit(f.prev, late);
+    twfRequire(! lineTunnelIsAttached(late, f.prev->next) && ! lineTunnelIsAttached(late, f.connector) &&
+                   f.est_calls == ARRAY_SIZE(lines),
+               "late Init entered the resolver or connector");
+    twfRequire(localidletableGetItemCount(fixtureWorker(&f)->idle_table) == ARRAY_SIZE(lines) &&
+                   masterpoolGetCheckedOut(f.env.wios_master) == active_wios,
+               "late Init acquired connector resources");
+    twfRequire(tunnelSubmitPayload(f.prev, lines[0], true, makeDatagram(&f, "late"), NULL, NULL) ==
+                   kTunnelPayloadRefused,
+               "quiescence admitted a datagram on an existing line");
+    twfDrainWorkerDispatch(&f.env.worker);
+    closeFixtureLine(f.prev, late);
     if (owner_first)
         for (unsigned i = 0; i < ARRAY_SIZE(lines); ++i)
             tunnelCloseFrom(f.prev, lines[i]);
@@ -1063,7 +1083,6 @@ static void testInitAdmissionSettlement(void)
 {
     enum
     {
-        kQuiesced,
         kTimerRefused,
         kTimerStop,
         kReadRefused,
@@ -1072,8 +1091,7 @@ static void testInitAdmissionSettlement(void)
         kDescriptorLimit,
         kPortLimit
     };
-    static const char *names[] = {[kQuiesced]        = "quiesced worker",
-                                  [kTimerRefused]    = "timer refusal",
+    static const char *names[] = {[kTimerRefused]    = "timer refusal",
                                   [kTimerStop]       = "stop after timer creation",
                                   [kReadRefused]     = "failed read registration",
                                   [kBindRefused]     = "failed bind",
@@ -1089,9 +1107,6 @@ static void testInitAdmissionSettlement(void)
         udpconnector_worker_t *worker   = fixtureWorker(&f);
         const bool             stopped  = stage == kTimerRefused || stage == kTimerStop;
         line_t                *existing = stopped ? NULL : createAndInitLineIpv4(&f, "127.0.0.1", 20001);
-        if (stage == kQuiesced)
-            udpconnectorTunnelOnWorkerQuiesce(f.connector, 0, wwLifecycleOwnedChildStop());
-
         g_idle_timer_stop     = stage == kTimerRefused ? kIdleTimerStopBeforeAdd
                                 : stage == kTimerStop  ? kIdleTimerStopAfterAdd
                                                        : kIdleTimerStopNone;
@@ -1115,7 +1130,7 @@ static void testInitAdmissionSettlement(void)
                        countOpenFileDescriptors() == fds && masterpoolGetCheckedOut(f.env.wios_master) == wios,
                    "refused Init retained an idle item, descriptor or WIO");
         twfReleaseObservedLine(failed);
-        if (existing && stage != kQuiesced)
+        if (existing)
             expectSend(&f, existing, 0, 0, "still active");
         drainFixtureWorker(&f);
         if (existing)

@@ -16,6 +16,12 @@ void waterwallLifecycleTestFailSetup(bool thread_creation)
 {
     fail_setup = thread_creation ? 2 : 1;
 }
+
+bool waterwallLifecycleTestDenyReadySignal(void)
+{
+    HANDLE process = GetCurrentProcess();
+    return DuplicateHandle(process, ready_event, process, &ready_event, 0, FALSE, DUPLICATE_CLOSE_SOURCE) != FALSE;
+}
 #endif
 
 static void lifecycleRequestShutdown(int exit_code)

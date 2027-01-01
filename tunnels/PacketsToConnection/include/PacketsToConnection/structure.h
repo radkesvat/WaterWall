@@ -197,8 +197,6 @@ typedef struct ptc_tstate_s
     uint32_t                    max_pending_entries;
     uint32_t                    udp_idle_timeout_ms;
     ptc_fake_dns_t              fake_dns;
-    quiescence_gate_t           output_gate;
-    quiescence_gate_t           next_gate;
     wmutex_t                    drain_lock;
     wmutex_t                    dns_lock;
     uint32_t                    drain_bytes;
@@ -206,7 +204,7 @@ typedef struct ptc_tstate_s
     /* Each slot and its intrusive links are confined to that event worker. */
     line_t      **owned_lines;
     uint32_t      owned_worker_count;
-    atomic_bool   stopping;
+    atomic_bool   accepting;
     atomic_ullong fragment_drops;
     bool          lwip_resources_destroyed;
 } ptc_tstate_t;
@@ -292,7 +290,6 @@ WW_EXPORT tunnel_t *ptcTunnelCreate(node_t *node);
 
 void ptcTunnelOnStart(tunnel_t *t);
 void ptcTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void ptcTunnelOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context);
 void ptcTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 void ptcTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 
@@ -313,14 +310,19 @@ void ptcLinestateDestroy(ptc_lstate_t *ls);
 
 err_t ptcNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipaddr);
 
-/* The Stop gate is published before owner-worker drain and route removal. */
-bool ptcTunnelIsStopping(tunnel_t *t);
+/* Start publishes the worker registries. A request can close admission
+ * during a worker turn. Every admitted callback finishes on its worker
+ * before that worker acknowledges quiescence, so no extra wait is needed. */
+static inline bool ptcTunnelAccepting(tunnel_t *t)
+{
+    const ptc_tstate_t *state = tunnelGetState(t);
+    return atomicLoadExplicit(&state->accepting, memory_order_acquire);
+}
+
 /* Requires the current owner engine. Returns true only when this call aborted a TCP pcb. */
 bool ptcRequiredControlRefusedLocked(ptc_lstate_t *ls, const char *operation);
 bool ptcScheduleTcpControlLocked(ptc_lstate_t *ls, LineTaskFnNoBuf task, const char *operation);
 void ptcDrainTerminalLinesOnCurrentWorker(tunnel_t *t, wid_t wid);
-bool ptcNextGateEnter(tunnel_t *t);
-void ptcNextGateLeave(tunnel_t *t);
 
 /* RX_POOL is process-global and may retain live pbufs across node lifetimes. */
 void ptcRxWrapperPoolInitializeOnce(void);

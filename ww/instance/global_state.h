@@ -462,7 +462,11 @@ WW_EXPORT void runMainThread(void);
  * This function exits the main thread
  */
 WW_EXPORT void finishGlobalState(const application_shutdown_snapshot_t *snapshot);
-WW_EXPORT void globalstateRunShutdownSequence(void);
+
+/* Main thread, outside dispatch. Claim an accepted request and run cleanup
+ * through the application finalizer. Only the successful caller may proceed
+ * to final status arbitration. Returns false before a request or on reentry. */
+WW_MUST_USE WW_EXPORT bool globalstateRunShutdownSequence(void);
 
 /*!
  * @brief Creates the global state.

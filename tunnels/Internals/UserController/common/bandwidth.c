@@ -26,8 +26,7 @@ static user_bandwidth_direction_t usercontrollerBandwidthUserDirection(usercontr
 static bool usercontrollerBandwidthStopping(usercontroller_direction_t *direction)
 {
     const usercontroller_tstate_t *ts = tunnelGetState(direction->tunnel);
-    return atomicLoadExplicit(&ts->shaping_stopping, memory_order_acquire) ||
-           (ts->worker_states != NULL && ts->worker_states[lineGetWID(direction->line)].quiesced);
+    return atomicLoadExplicit(&ts->shaping_stopping, memory_order_acquire);
 }
 
 // Even a worker packet path using stream pressure must earn one whole

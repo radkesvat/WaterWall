@@ -127,7 +127,6 @@ typedef struct speedtestclient_lstate_s
     speedtestclient_stats_t receiver;
     speedtestclient_stats_t remote_sender;
     speedtestclient_stats_t remote_receiver;
-    bool                    worker_cleanup;
     bool                    success;
     bool                    est_received;
     bool                    hello_sent;

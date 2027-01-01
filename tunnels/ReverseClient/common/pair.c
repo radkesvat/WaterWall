@@ -131,8 +131,7 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
     if (transport)
         tunnelCancelNotify(t, transport, true, kNotifyPressure);
     tunnelCancelNotify(t, destination, true, kNotifyPressure | kNotifyDelivery | kNotifyWritable);
-    if (origin == kReverseClientCloseTransport && ! transport->aborting && ! worker->stopping && active &&
-        lineCanStartWork(destination, t) &&
+    if (origin == kReverseClientCloseTransport && ! transport->aborting && active && lineCanStartWork(destination, t) &&
         (activation->initial_payload != NULL || bufferqueueGetEntryCount(&activation->pending) != 0 ||
          (activation->dispatching && tunnelPayloadPending(destination, true))))
     {
@@ -182,7 +181,7 @@ void reverseclientClosePair(reverseclient_pair_t *pair, reverseclient_close_orig
     const bool closing_both = transport != NULL && received == NULL;
     if (closing_both)
         lineRef(destination);
-    const bool failed = origin == kReverseClientCloseFailed || worker->stopping || queued_handshake;
+    const bool failed = origin == kReverseClientCloseFailed || queued_handshake;
 
     // Registration and both directions of admission are gone. The slot on
     // each line holds its own reference until managed cleanup or Finish.
@@ -210,9 +209,9 @@ static void reverseclientExpireSpare(local_idle_item_t *item)
 {
     reverseclient_pair_t *pair = item->userdata;
     assert(pair->idle_handle == item && pair->phase != kReverseClientPairActive);
-    // Expiration and worker drain both settle this item on return.
+    // Only natural expiry can retire a healthy spare. Worker drain forces Abort.
     pair->idle_handle = NULL;
-    reverseclientClosePair(pair, kReverseClientCloseExpired);
+    reverseclientClosePair(pair, item->expiring ? kReverseClientCloseExpired : kReverseClientCloseFailed);
 }
 
 void reverseclientWriteHandshake(tunnel_t *t, line_t *transport)
@@ -255,14 +254,7 @@ void reverseclientOpenPair(tunnel_t *t, wid_t wid)
     wloop_t *loop = getWorkerLoop(wid);
     assert(wloopCurrentThreadInNormalCallback(loop));
     if (state->spare_deadlines == NULL)
-    {
-        state->spare_deadlines = localIdleTableTryCreate(loop);
-        if (state->spare_deadlines == NULL)
-        {
-            spareReleaseOpening(&state->refill);
-            return; // Timer admission closed before either line was created.
-        }
-    }
+        state->spare_deadlines = localIdleTableCreate(loop);
 
     // Reserve the deadline before allocating either owned line. Expiration runs on this worker.
     reverseclient_pair_t *pair = memoryAllocate(sizeof(*pair));

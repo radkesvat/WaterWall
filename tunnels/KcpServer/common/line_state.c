@@ -89,10 +89,8 @@ bool kcpserverLinestateInitialize(kcpserver_lstate_t *ls, line_t *l, tunnel_t *t
 {
     kcpserver_tstate_t *ts = tunnelGetState(t);
     assert(lineIsOnCurrentWorker(l) && lineGetWID(l) < ts->workers_count);
-    if (atomicLoadRelaxed(&ts->stopping) || ts->workers[lineGetWID(l)].quiescing)
-    {
+    if (atomicLoadRelaxed(&ts->stopping))
         return false;
-    }
     if (tunnelSelectAndPublishTransport(t, l, kAddressContextTransportUdp) == 0)
         return false;
 
@@ -110,13 +108,12 @@ bool kcpserverLinestateInitialize(kcpserver_lstate_t *ls, line_t *l, tunnel_t *t
         kcpserverCarrierRelease(carrier);
         return false;
     }
-    kcpserver_worker_t *worker = &ts->workers[lineGetWID(l)];
-    carrier->next              = worker->carriers;
+    carrier->next = ts->carriers[carrier->wid];
     if (carrier->next != NULL)
     {
         carrier->next->prev = carrier;
     }
-    worker->carriers = carrier;
+    ts->carriers[carrier->wid] = carrier;
     *ls              = (kcpserver_lstate_t) {.kind = kKcpServerCarrier, .carrier = carrier};
     return true;
 }
@@ -134,15 +131,14 @@ void kcpserverCarrierClose(kcpserver_carrier_t *carrier, bool notify_owner)
     tunnel_t           *t      = carrier->tunnel;
     line_t             *line   = carrier->line;
     kcpserver_tstate_t *ts     = tunnelGetState(t);
-    kcpserver_worker_t *worker = &ts->workers[carrier->wid];
     if (carrier->prev != NULL)
     {
         carrier->prev->next = carrier->next;
     }
     else
     {
-        assert(worker->carriers == carrier);
-        worker->carriers = carrier->next;
+        assert(ts->carriers[carrier->wid] == carrier);
+        ts->carriers[carrier->wid] = carrier->next;
     }
     if (carrier->next != NULL)
     {

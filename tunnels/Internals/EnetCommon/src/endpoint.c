@@ -8,12 +8,6 @@
 
 typedef struct enet_association_s enet_association_t;
 
-typedef struct enet_endpoint_worker_s
-{
-    enet_association_t *associations; /* every session root of this worker, including detached drains */
-    bool                quiescing;
-} enet_endpoint_worker_t;
-
 typedef struct enet_endpoint_tstate_s
 {
     enet_settings_t            settings; /* immutable after construction */
@@ -21,7 +15,7 @@ typedef struct enet_endpoint_tstate_s
     enet_create_application_fn create_application;
     atomic_bool                stopping;
     wid_t                      workers_count;
-    enet_endpoint_worker_t    *workers;
+    enet_association_t       **associations; /* Per worker, including detached drains. */
 } enet_endpoint_tstate_t;
 
 typedef struct enet_endpoint_lstate_s
@@ -81,9 +75,9 @@ static void endpointDetach(tunnel_t *t, line_t *line, line_cleanup_reason_t reas
     enetSessionRelease(session);
 }
 
-static bool endpointAdmissionOpen(const enet_endpoint_tstate_t *ts, wid_t wid)
+static bool endpointAdmissionOpen(const enet_endpoint_tstate_t *ts)
 {
-    return ! atomicLoadRelaxed(&ts->stopping) && ! ts->workers[wid].quiescing;
+    return ! atomicLoadRelaxed(&ts->stopping);
 }
 
 /* Session callbacks always run outside the native driver. */
@@ -128,7 +122,7 @@ static void serverPromote(void *user)
     enet_association_t           *a  = user;
     tunnel_t                     *t  = a->tunnel;
     const enet_endpoint_tstate_t *ts = tunnelGetState(t);
-    if (! endpointAdmissionOpen(ts, a->wid))
+    if (! endpointAdmissionOpen(ts))
     {
         enetSessionAbort(a->session, kEnetSessionAborted);
         return;
@@ -161,7 +155,7 @@ static void associationTerminal(void *user, enet_session_result_t result)
     }
     else
     {
-        ts->workers[a->wid].associations = a->next;
+        ts->associations[a->wid] = a->next;
     }
     if (a->next != NULL)
     {
@@ -234,13 +228,12 @@ static enet_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *app
         memoryFree(a);
         return NULL;
     }
-    enet_endpoint_worker_t *worker = &ts->workers[wid];
-    a->next                        = worker->associations;
+    a->next = ts->associations[wid];
     if (a->next != NULL)
     {
         a->next->prev = a;
     }
-    worker->associations = a;
+    ts->associations[wid] = a;
     if (application != NULL)
         endpointAttach(a, application, kSessionApplication);
     endpointAttach(a, carrier, kSessionCarrier);
@@ -250,9 +243,8 @@ static enet_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *app
 bool enetEndpointPrepareInit(tunnel_t *t, line_t *line, uint8_t transport)
 {
     const enet_endpoint_tstate_t *ts  = tunnelGetState(t);
-    const wid_t                   wid = lineGetWID(line);
-    assert(lineIsOnCurrentWorker(line) && wid < ts->workers_count);
-    return endpointAdmissionOpen(ts, wid) && tunnelSelectAndPublishTransport(t, line, transport) != 0;
+    assert(lineIsOnCurrentWorker(line) && lineGetWID(line) < ts->workers_count);
+    return endpointAdmissionOpen(ts) && tunnelSelectAndPublishTransport(t, line, transport) != 0;
 }
 
 bool enetEndpointStartClient(tunnel_t *t, line_t *application, line_t *carrier)
@@ -347,7 +339,7 @@ static void endpointProgress(tunnel_t *t, line_t *line)
 {
     enet_endpoint_lstate_t *ls = lineGetState(line, t);
     enet_association_t     *a  = ls->association;
-    if (! a->carrier || ! endpointAdmissionOpen(tunnelGetState(t), a->wid))
+    if (! a->carrier || ! endpointAdmissionOpen(tunnelGetState(t)))
         return;
     if (tunnelFinishIsDeferred(t, a->carrier))
     {
@@ -375,7 +367,7 @@ static void endpointApplicationFinish(tunnel_t *t, line_t *line)
     enet_session_t         *session = endpointTake(t, line);
     if (enetSessionIsAlive(session))
     {
-        if (a->carrier == NULL || tunnelFinishIsDeferred(t, a->carrier) || ! endpointAdmissionOpen(ts, a->wid))
+        if (a->carrier == NULL || tunnelFinishIsDeferred(t, a->carrier) || ! endpointAdmissionOpen(ts))
             enetSessionAbort(session, kEnetSessionAborted);
         else
             enetSessionAppFinishAt(session, tunnelFinishTimeMS(t, line));
@@ -392,7 +384,7 @@ static void endpointCarrierFinish(tunnel_t *t, line_t *line)
         return;
     const enet_endpoint_tstate_t *ts          = tunnelGetState(t);
     line_t                       *application = a->application;
-    if (endpointAdmissionOpen(ts, a->wid) && application && tunnelDispatchAdmitCallback(application, t) &&
+    if (endpointAdmissionOpen(ts) && application && tunnelDispatchAdmitCallback(application, t) &&
         ! tunnelStreamReaderGone(t, application, a->output.upstream == kSessionApplication))
     {
         enetSessionCarrierFinish(session);
@@ -419,22 +411,19 @@ static void endpointOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     discard                 context;
     enet_endpoint_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
-    ts->workers[wid].quiescing = true;
-    for (enet_association_t *a = ts->workers[wid].associations; a != NULL; a = a->next)
-    {
-        sessionOutputCancel(&a->output, a->carrier, a->application);
+    for (enet_association_t *a = ts->associations[wid]; a != NULL; a = a->next)
         enetSessionQuiesce(a->session);
-    }
 }
 
 static void endpointOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
-    endpointOnWorkerQuiesce(t, wid, context);
+    discard                 context;
     enet_endpoint_tstate_t *ts = tunnelGetState(t);
+    assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
     /* Shutdown does not wait for graceful deadlines. Each abort removes its entry and closes both attached slots. */
-    while (ts->workers[wid].associations != NULL)
+    while (ts->associations[wid] != NULL)
     {
-        enetSessionAbort(ts->workers[wid].associations->session, kEnetSessionAborted);
+        enetSessionAbort(ts->associations[wid]->session, kEnetSessionAborted);
     }
 }
 
@@ -444,13 +433,13 @@ static void endpointOnDestroy(tunnel_t *t, const ww_lifecycle_context_t *context
     enet_endpoint_tstate_t *ts = tunnelGetState(t);
     for (wid_t wid = 0; wid < ts->workers_count; ++wid)
     {
-        if (UNLIKELY(ts->workers[wid].associations != NULL))
+        if (UNLIKELY(ts->associations[wid] != NULL))
         {
             LOGF("%s: session roots remain at destruction", tunnelGetNode(t)->type);
             abortProgramNow(1);
         }
     }
-    memoryFree(ts->workers);
+    memoryFree(ts->associations);
     tunnelDestroy(t);
 }
 
@@ -479,7 +468,7 @@ tunnel_t *enetEndpointCreate(node_t *node, session_side_t upstream, TunnelFlowRo
     }
     atomic_init(&ts->stopping, false);
     ts->workers_count = getWorkersCount();
-    ts->workers       = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
+    ts->associations  = memoryAllocateZero(sizeof(*ts->associations) * ts->workers_count);
 
     sessionBindFlow(t,
                     ts->upstream,

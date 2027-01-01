@@ -19,18 +19,11 @@
  */
 tunnel_t *packettunnelCreate(node_t *node, size_t tstate_size, size_t lstate_size);
 
-/* Optional admission check on the receiving worker. A successful entry
- * with a matching leave holds the origin's gate across Init. */
-typedef struct packet_init_gate_s
-{
-    bool (*enter)(tunnel_t *origin);
-    void (*leave)(tunnel_t *origin);
-} packet_init_gate_t;
-
 /* During preparation, queue one upstream Init per worker for this L3 path.
- * The gate must be NULL or have static storage. A failed post records
- * startup failure and stops submission. Accepted posts settle on rollback. */
-bool packettunnelQueueInit(tunnel_t *origin, const packet_init_gate_t *gate);
+ * The optional flag belongs to the origin and stays live through delivery
+ * or cancellation. Each worker checks it on entry. A failed post records
+ * startup failure and stops submission. */
+bool packettunnelQueueInit(tunnel_t *origin, const atomic_bool *accepting);
 
 /* Bridge only. Transfer the current packet unchanged through the matching
  * side of the peer on the same worker packet line. Generated replies use

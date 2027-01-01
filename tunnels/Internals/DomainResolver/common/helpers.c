@@ -358,12 +358,6 @@ static void advanceEndpoints(tunnel_t *t, line_t *l, domainresolver_lstate_t *ls
 {
     const domainresolver_tstate_t *ts       = tunnelGetState(t);
     const domainresolver_tstate_t *provider = lookupProvider(ts);
-    const bool                     custom   = provider->mode != kDomainResolverModeNative;
-    if (independent && custom && provider->dns_worker_closed[lineGetWID(l)])
-    {
-        domainresolverCloseLine(t, l);
-        return;
-    }
 
     /* Scan a bounded batch of numeric or unusable entries. A single
      * unresolved entry suspends the cursor until its line-bound result. */

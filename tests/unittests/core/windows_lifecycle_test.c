@@ -230,8 +230,16 @@ static void testInvalidHandles(void)
     require(thread != NULL && WaitForSingleObject(thread, 5000U) == WAIT_OBJECT_0, "fixture did not abandon its mutex");
     CloseHandle(thread);
     require(! waterwallLifecycleStart(inheritedCopy(mutex), 0, 0), "abandoned stop wait was accepted");
-
     CloseHandle(mutex);
+
+    HANDLE stop    = eventCreate(false);
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0U, 4096U, NULL);
+    require(mapping != NULL, "could not create invalid readiness handle");
+    require(! waterwallLifecycleStart(inheritedCopy(stop), inheritedCopy(mapping), 0), "wrong-type readiness accepted");
+    require(! waterwallLifecycleStopEvent() && ! applicationShutdownWasRequested(),
+            "invalid handle retained a stop event or chose a shutdown result before its owner");
+    CloseHandle(stop);
+    CloseHandle(mapping);
     fixtureDestroy(workers, &loop);
 }
 
@@ -241,27 +249,19 @@ static void testReadiness(bool signal_failure)
     wloop_t  loop;
     fixtureCreate(workers, &loop);
     HANDLE stop  = eventCreate(false);
-    HANDLE ready = signal_failure ? CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0U, 4096U, NULL)
-                                  : eventCreate(false);
-    require(ready != NULL, "could not create readiness handle");
-    if (signal_failure)
-    {
-        require(! waterwallLifecycleStart(inheritedCopy(stop), inheritedCopy(ready), 0),
-                "wrong-type readiness accepted");
-        fixtureDestroy(workers, &loop);
-        CloseHandle(stop);
-        CloseHandle(ready);
-        return;
-    }
+    HANDLE ready = eventCreate(false);
     require(waterwallLifecycleStart(inheritedCopy(stop), inheritedCopy(ready), 0), "ready setup failed");
     require(applicationShutdownCommitRuntime(), "runtime commit refused");
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+    if (signal_failure)
+        require(waterwallLifecycleTestDenyReadySignal(), "could not restrict the runtime readiness handle");
     waterwallLifecyclePublishReady();
     if (signal_failure)
     {
         ww_lifecycle_context_t selected;
+        require(WaitForSingleObject(ready, 0U) == WAIT_TIMEOUT, "failed notification published readiness");
         require(applicationShutdownGetExitCode() == 1 && applicationShutdownGetSelectedContext(&selected) &&
-                    selected.scope == wwLifecycleProcessShutdown()->scope,
+                    selected.scope == kWwLifecycleProcessShutdown && selected.close_policy == kWwLifecycleCloseGraceful,
                 "readiness failure did not select nonzero process shutdown");
     }
     else

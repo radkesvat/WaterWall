@@ -188,7 +188,7 @@ void quicPromoteService(quic_context_t *context)
     tunnel_t      *t     = context->tunnel;
     quic_tstate_t *state = tunnelGetState(t);
     assert(state->upstream == kSessionApplication && ! context->application_line && context->carrier_line);
-    if (state->workers[context->wid].quiescing || atomicLoadRelaxed(&state->stopping))
+    if (atomicLoadRelaxed(&state->stopping))
     {
         quicRetire(context, true);
         return;
@@ -207,8 +207,7 @@ static quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     quic_lstate_t *line_state = lineGetState(l, t);
     lineZeroState(line_state, sizeof(*line_state));
     quic_tstate_t *state = tunnelGetState(t);
-    quic_worker_t *worker = &state->workers[lineGetWID(l)];
-    if (worker->quiescing || atomicLoadRelaxed(&state->stopping))
+    if (atomicLoadRelaxed(&state->stopping))
         return NULL;
     const uint8_t transport =
         state->upstream == kSessionCarrier ? kAddressContextTransportTcp : kAddressContextTransportUdp;
@@ -237,6 +236,7 @@ static quic_context_t *quicBeginLineInit(tunnel_t *t, line_t *l)
     bufferqueueInitEmpty(&context->input);
     bufferqueueAttachBudget(&context->application, &context->application_budget);
     bufferqueueAttachBudget(&context->input, &context->input_budget);
+    quic_worker_t *worker = &state->workers[context->wid];
     ++worker->contexts;
     context->next = worker->sessions;
     if (context->next != NULL)
@@ -302,7 +302,7 @@ static bool quicDrainApplication(quic_context_t *context, bool peer_finish)
             sessionCloseDetachedApplication(context->tunnel, application, state->upstream == kSessionCarrier);
         }
     }
-    if (state->workers[context->wid].quiescing || atomicLoadRelaxed(&state->stopping))
+    if (atomicLoadRelaxed(&state->stopping))
     {
         quicRetire(context, false);
         return false;
@@ -456,22 +456,11 @@ void quicCloseAdmission(tunnel_t *t)
     quic_tstate_t *state = tunnelGetState(t);
     atomicStoreRelaxed(&state->stopping, true);
 }
-void quicQuiesceWorker(tunnel_t *t, wid_t wid)
-{
-    assert(currentThreadOwnsWorker(wid));
-    quic_tstate_t *state = tunnelGetState(t);
-    state->workers[wid].quiescing = true;
-    for (quic_context_t *session = state->workers[wid].sessions; session != NULL; session = session->next)
-    {
-        assert(! session->driving);
-        quicCancelWakeups(session);
-    }
-}
+
 void quicStopWorker(tunnel_t *t, wid_t wid)
 {
     assert(currentThreadOwnsWorker(wid));
     quic_tstate_t *state = tunnelGetState(t);
-    state->workers[wid].quiescing = true;
     while (state->workers[wid].sessions != NULL)
     {
         quic_context_t *context = state->workers[wid].sessions;
@@ -482,6 +471,7 @@ void quicStopWorker(tunnel_t *t, wid_t wid)
         quicLeave(context);
     }
 }
+
 void quicDestroyState(tunnel_t *t)
 {
     quic_tstate_t *state = tunnelGetState(t);

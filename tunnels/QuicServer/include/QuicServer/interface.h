@@ -8,4 +8,3 @@ WW_EXPORT void      quicserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_cont
 
 void quicserverTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
 void quicserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void quicserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);

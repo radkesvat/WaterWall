@@ -12,6 +12,7 @@
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/payload_gate.h"
+#include "fixtures/worker_shutdown.h"
 #include "loggers/dns_logger.h"
 #include "net/node_layer_solver.h"
 #include "tunnel_dispatch.h"
@@ -796,9 +797,7 @@ static void testQueryFamilies(tunnel_t *next, const asyncdns_options_t *options)
     domainresolverTunnelSetProvider(helper, resolver);
     domainresolverTunnelUseLineStrategy(helper, true);
     domainresolver_transport_t *workers[1] = {NULL};
-    bool                        closed[1]  = {false};
     ts->dns_workers                        = workers;
-    ts->dns_worker_closed                  = closed;
     ts->dns_workers_count                  = 1;
     ts->dns_egress                         = next;
     answer_ipv6                            = true;
@@ -1048,9 +1047,16 @@ static void testNestedLookup(tunnel_t *source, tunnel_t *application)
         tunnelNextUpstreamPayload(source, line, makeInput(line, 1, 1));
         if (retire)
             tunnelCloseFrom(source, line);
-        if (cancel)
-            domainresolverTunnelOnWorkerQuiesce(resolver, 0, wwLifecycleProcessShutdown());
         domainresolver_transport_t *transport = ts->dns_workers[0];
+        if (cancel)
+        {
+            // A standalone transport can close while the worker still admits callbacks.
+            domainresolverTransportQuiesce(transport);
+            twfRequire(domainresolverTunnelResolve(
+                           resolver, line, "late.test", NULL, SOCK_DGRAM, nestedResult, application, NULL) ==
+                           ARES_ECANCELLED,
+                       "closed transport accepted a lookup on a live worker");
+        }
         if (reject_nested)
         {
             // Inject a malformed name after queue admission to exercise the
@@ -1094,11 +1100,7 @@ static void testCustomLookupTurn(tunnel_t *application, const asyncdns_options_t
      * or touching the private branch until the submitting slot is admitted. */
     domainresolver_tstate_t      *ts        = tunnelGetState(resolver);
     const domainresolver_tstate_t saved     = *ts;
-    domainresolver_transport_t   *workers[] = {NULL};
-    bool                          closed[]  = {false};
-    ts->dns_workers                         = workers;
-    ts->dns_worker_closed                   = closed;
-    ts->dns_workers_count                   = 1;
+    domainresolver_transport_t  **workers   = ts->dns_workers;
     ts->strategy                            = kDsOnlyIpV4;
     ts->prepare                             = NULL;
     ts->user_lstate_destroy                 = NULL;
@@ -1238,23 +1240,38 @@ static void testDedicatedHead(tunnel_t *application, const asyncdns_options_t *o
     twfRequire(chain->finalized && wwStartupSucceeded(result), "DNS branch failed startup");
     testEarlyTcpQuery(ts->dns_egress, options, true);
     testTransportFinishWithWaiters(ts->dns_egress, options);
+    ts->dns_workers_count = 1;
+    ts->dns_workers       = memoryCalloc(ts->dns_workers_count, sizeof(*ts->dns_workers));
+    ts->dns_options       = *options;
     testCustomLookupTurn(application, options);
 
     twfSetCase("worker quiescence bars a late connection on an open virtual handle");
-    domainresolver_transport_t *transport = domainresolverTransportCreate(resolver, ts->dns_egress, 0, options);
+    line_t                     *waiter    = twfObservedLine(source);
+    domainresolver_transport_t *transport = domainresolverGetTransportForLine(resolver, waiter);
     twfRequire(transport != NULL, "failed to create final private channel");
     ares_socket_t handle     = dnsTransportOpen(AF_INET, SOCK_DGRAM, 0, transport);
     sockaddr_u    peer       = {0};
     peer.sin.sin_family      = AF_INET;
     peer.sin.sin_port        = htons(53);
     peer.sin.sin_addr.s_addr = htonl(0x7f000035U);
-    wloopBeginQuiesce(transport->resolver.loop);
+    twfBeginWorkerQuiesce(getCurrentWorker());
     twfRequire(
         handle != ARES_SOCKET_BAD && dnsTransportConnect(handle, &peer.sa, sizeof(peer.sin), 0, transport) == -1 &&
             errno == ECONNREFUSED && ! observed_line && ! transport->sockets->line && transport->sockets->refs == 1,
         "late connect opened a private DNS line or left its socket retained");
     twfRequire(dnsTransportClose(handle, transport) == 0, "could not close rejected virtual handle");
-    domainresolverTransportDestroy(transport);
+    domainresolverTunnelOnWorkerQuiesce(resolver, 0, wwLifecycleProcessShutdown());
+    twfDrainWorkerDispatch(getCurrentWorker());
+    domainresolverTunnelOnWorkerStop(resolver, 0, wwLifecycleProcessShutdown());
+    // The source can still own a line when the provider's Stop hook has finished.
+    twfRequire(
+        lineCanStartWork(waiter, source) &&
+            domainresolverTunnelResolve(resolver, waiter, "late.test", NULL, SOCK_DGRAM, nestedResult, source, NULL) ==
+                ARES_ENOTINITIALIZED &&
+            ts->dns_workers[0] == NULL,
+        "late lookup recreated the provider's channel after worker Stop");
+    tunnelCloseFrom(source, waiter);
+    twfReleaseObservedLine(waiter);
     twfChainDestroy(chain);
     resolver->prev = NULL;
     tunnelDestroy(source);

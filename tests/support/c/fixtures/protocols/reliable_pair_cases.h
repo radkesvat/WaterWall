@@ -3,12 +3,146 @@
 /* The ENet and GNS pair tests each use a five-node route and two independent
  * creators in the fixture. The wire receives the client's carrier Init and,
  * on success, creates a separate datagram line toward the real server. Both
- * drivers supply fixture_t, active, setup, kDefaultSettings, openApp, teardown
+ * drivers supply fixture_t, active, setup, kDefaultSettings, openApp
  * and timers_at_start. Teardown inspects every slot and the shared line pool. */
 #include "fixtures/managed_lines.h"
+#include "fixtures/worker_shutdown.h"
 #include "net/tunnel_dispatch.h"
 #include "net/tunnel_progress.h"
 #include "wloop_internal.h"
+
+static void requireRetired(line_t *line, tunnel_t *tunnel, const char *message)
+{
+    if (line == NULL)
+    {
+        return;
+    }
+    twfRequire(! lineIsAlive(line), message);
+    twfRequire(! lineTunnelIsAttached(line, tunnel), "participant survived close");
+    twfReleaseObservedLine(line);
+}
+
+static void destroyPair(void)
+{
+    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
+    for (size_t i = 0; i < active->count_packets; ++i)
+    {
+        bufferpoolReuseBuffer(getWorkerBufferPool(0), active->queue[i].buffer);
+    }
+    requireRetired(active->app, active->client, "the application line survived cleanup");
+    requireRetired(active->transport, active->client, "the client's owned carrier survived cleanup");
+    requireRetired(active->service_line, active->server, "the server's owned service line survived cleanup");
+    requireRetired(active->carrier, active->server, "the borrowed carrier survived its owner's cleanup");
+    /* Destroying the last GNS tunnel stops the library and its thread. */
+    twfChainDestroy(active->chain);
+    tunnel_t *tunnels[] = {active->source, active->client, active->wire, active->server, active->service};
+    for (unsigned i = 0; i < ARRAY_SIZE(tunnels); ++i)
+    {
+        tunnels[i]->onDestroy(tunnels[i], context);
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(active->nodes); ++i)
+    {
+        cJSON_Delete(active->nodes[i].node_settings_json);
+        memoryFree(active->nodes[i].type);
+    }
+    active = NULL;
+}
+
+static void requestPairStop(void)
+{
+    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
+    active->client->onQuiesceRequest(active->client, context);
+    active->server->onQuiesceRequest(active->server, context);
+}
+
+static void waitForPairProducers(void)
+{
+    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
+    active->client->onQuiesceWait(active->client, context);
+    active->server->onQuiesceWait(active->server, context);
+}
+
+/* Ordinary cases share a running loop. Close the fixture's own lines and
+ * abort any detached drain at the wire before releasing the endpoints. */
+static void teardown(void)
+{
+    requestPairStop();
+    if (active->app && lineIsAlive(active->app))
+    {
+        tunnelCloseFrom(active->source, active->app);
+        twfRequire(! lineCanStartWork(active->app, active->source), "owner admitted work after close");
+    }
+    if (active->carrier && lineIsAlive(active->carrier))
+    {
+        tunnelCloseFrom(active->wire, active->carrier);
+        twfRequire(! lineIsAlive(active->carrier), "owner close did not retire both participants");
+    }
+    if (active->transport && lineIsAlive(active->transport))
+        tunnelFailLine(active->wire, active->transport);
+    waitForPairProducers();
+    destroyPair();
+    // A queued GNS port wake must see the detached port.
+    discard wloopProcessEvents(getWorkerLoop(0), 0);
+}
+
+/* Our pair is outside NodeManager's inventory. Run its hooks after
+ * closing dispatch, while its raw service timers are still observable. */
+static void quiescePairWorker(void)
+{
+    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
+    worker_t                     *worker  = getWorker(0);
+    twfRequire(workerInstallApplicationQuiesceRequest(worker, context) != kWorkerQuiesceRequestUnavailable,
+               "worker quiescence request failed");
+    twfBeginWorkerQuiesce(worker);
+    twfRequire(list_empty(&worker->loop->deferred), "dispatcher retained a protocol continuation");
+    active->client->onWorkerQuiesce(active->client, 0, context);
+    active->server->onWorkerQuiesce(active->server, 0, context);
+    twfRequire(twfComponentTimers(worker->loop) == timers_at_start, "quiescence left a session timer attached");
+    workerPerformQuiesce(worker, context);
+}
+
+static void drainPairWorker(void)
+{
+    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
+    waitForPairProducers();
+    twfRequire(workerRequestDrain(getWorker(0)), "worker drain refused");
+    workerPerformDrain(getWorker(0), context);
+    active->client->onWorkerStop(active->client, 0, context);
+    active->server->onWorkerStop(active->server, 0, context);
+    twfRequire(! active->app_finishes && ! active->carrier_finishes && ! active->transport_finishes &&
+                   ! active->service_finishes,
+               "worker drain called a normal Finish handler");
+}
+
+static void stopHandshake(void)
+{
+    const size_t packets = active->count_packets;
+    twfRequire(twfComponentTimers(getWorkerLoop(0)) == timers_at_start + 2, "missing handshake timers");
+    requestPairStop();
+    quiescePairWorker();
+    twfRequire(lineIsAlive(active->transport) && lineIsAlive(active->carrier),
+               "quiescence retired a handshake before drain");
+    drainPairWorker();
+    twfRequire(! active->service_inits && active->count_packets == packets, "shutdown advanced a pending handshake");
+    destroyPair();
+}
+
+static void caseClosedEndpointAdmission(void)
+{
+    static fixture_t fixture;
+    setup(&fixture, kDefaultSettings);
+    requestPairStop();
+    openApp();
+    twfRequire(! lineIsAlive(fixture.app) && fixture.app_finishes == 1 && ! fixture.transport,
+               "closed client admission opened a carrier");
+    fixture.carrier = twfObservedLine(fixture.wire);
+    addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(fixture.carrier), IP_PROTO_UDP);
+    tunnelNextUpstreamInit(fixture.wire, fixture.carrier);
+    twfRequire(! lineIsAlive(fixture.carrier) && fixture.carrier_finishes == 1 && ! fixture.service_line,
+               "closed server admission admitted a carrier");
+    waitForPairProducers();
+    destroyPair();
+}
 
 static void caseIncompatibleOffers(void)
 {
@@ -406,17 +540,9 @@ static void caseWorkerQuiescesBeforePortClosure(void)
     line_t *late = twfObservedLine(fixture.wire);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(late), kAddressContextTransportBoth);
 
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    wloop_t                      *loop    = getWorkerLoop(0);
+    wloop_t *loop = getWorkerLoop(0);
     twfRequire(twfComponentTimers(loop) == timers_at_start + 2, "expected a timer for each established session");
-    twfRequire(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
-               "worker quiescence request failed");
-    wloopBeginQuiesce(loop);
-    tunnelDispatchQuiesce(getWorker(0));
-    fixture.client->onWorkerQuiesce(fixture.client, 0, context);
-    fixture.server->onWorkerQuiesce(fixture.server, 0, context);
-    twfRequire(twfComponentTimers(loop) == timers_at_start, "early worker quiescence left a session timer attached");
-    workerPerformQuiesce(getWorker(0), context);
+    quiescePairWorker();
     twfRequire(lineIsAlive(fixture.transport) && lineIsAlive(fixture.service_line),
                "early worker quiescence retired an established session before drain");
     tunnelNextUpstreamInit(fixture.wire, late);
@@ -425,21 +551,12 @@ static void caseWorkerQuiescesBeforePortClosure(void)
                    ! lineTunnelIsAttached(late, fixture.server),
                "a quiesced server worker admitted a new carrier");
 
-    fixture.client->onQuiesceRequest(fixture.client, context);
-    fixture.server->onQuiesceRequest(fixture.server, context);
-    fixture.client->onQuiesceWait(fixture.client, context);
-    fixture.server->onQuiesceWait(fixture.server, context);
-    twfRequire(workerRequestDrain(getWorker(0)), "worker drain refused");
-    workerPerformDrain(getWorker(0), context);
+    requestPairStop();
+    drainPairWorker();
     tunnelCloseFrom(fixture.wire, late);
-    fixture.client->onWorkerStop(fixture.client, 0, context);
-    fixture.server->onWorkerStop(fixture.server, 0, context);
     requireRetired(late, fixture.server, "a late Init survived worker drain");
     twfRequire(! lineIsAlive(fixture.transport) && ! lineIsAlive(fixture.service_line) && ! lineIsAlive(fixture.app) &&
                    ! lineIsAlive(fixture.carrier),
                "a session member survived worker drain");
-    twfRequire(! fixture.app_finishes && ! fixture.carrier_finishes && ! fixture.transport_finishes &&
-                   ! fixture.service_finishes,
-               "worker drain called a normal Finish handler");
-    teardown();
+    destroyPair();
 }

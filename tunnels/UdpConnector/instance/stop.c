@@ -17,7 +17,6 @@ void udpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycl
     assert(currentThreadOwnsWorker(wid));
     udpconnector_tstate_t *ts     = tunnelGetState(t);
     udpconnector_worker_t *worker = &ts->workers[wid];
-    worker->quiescing             = true;
 
     if (worker->idle_table != NULL)
         localidletableQuiesce(worker->idle_table);
@@ -34,7 +33,6 @@ void udpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     assert(currentThreadOwnsWorker(wid));
     udpconnector_tstate_t *ts     = tunnelGetState(t);
     udpconnector_worker_t *worker = &ts->workers[wid];
-    worker->quiescing             = true;
     if (worker->idle_table != NULL)
     {
         localidletableDrainItems(worker->idle_table);

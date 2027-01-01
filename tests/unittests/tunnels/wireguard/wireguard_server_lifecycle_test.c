@@ -666,6 +666,12 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
         tunnelReleaseDownstreamInput(f.adapter, line);
     if (settlement == kStopBeforePublish)
     {
+        wgServerFixtureQuiesce(&f, wwLifecycleProcessShutdown());
+        twfRequire(! atomicLoad(&f.state->dispatch.count) && ! atomicLoad(&f.state->dispatch.bytes),
+                   "worker quiescence retained queued output reservations");
+        if (blocked)
+            twfRequire(! tunnelNotifyPending(f.server, line, false, kNotifyGateOpen),
+                       "worker quiescence retained the blocked ingress notification");
         wgServerFixtureClose(&f, wwLifecycleProcessShutdown());
         twfRequire(published == 0, "shutdown published queued output");
         return;

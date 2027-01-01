@@ -208,8 +208,7 @@ static void splitDrainCloses(struct list_head *pending)
         list_del_init(&ls->split_close_node);
         if (ls->split_send_final_chunk)
         {
-            httpclient_tstate_t *ts = tunnelGetState(ls->tunnel);
-            if (ts->workers[lineGetWID(ls->line)].split_stopping || ! awaitUpload(ls))
+            if (! awaitUpload(ls))
                 tunnelFailLine(ls->tunnel, ls->line);
         }
         else if (lineCanStartWork(ls->line, ls->tunnel))
@@ -234,11 +233,8 @@ static void splitQueueClose(tunnel_t *t, line_t *l)
     const wid_t                wid = lineGetWID(l);
     httpclient_worker_state_t *ws  = &ts->workers[wid];
     list_add_tail(&ls->split_close_node, &ws->split_closes);
-    if (! ws->split_stopping && ! wloopDeferPending(&ws->split_close_deferred))
-    {
-        /* Refused admission leaves the close inventory for worker Stop. */
-        discard wloopDefer(getWorkerLoop(wid), &ws->split_close_deferred, splitCloseDeferred, ws);
-    }
+    /* A pending wake covers the whole list. Worker Stop settles canceled closes. */
+    discard wloopDefer(getWorkerLoop(wid), &ws->split_close_deferred, splitCloseDeferred, ws);
 }
 
 static void splitDetachTransport(tunnel_t *t, line_t *wire)
@@ -567,11 +563,6 @@ void httpclientProgress(tunnel_t *t, line_t *l)
 void httpclientSplitUpstreamInit(tunnel_t *t, line_t *l)
 {
     httpclient_tstate_t *ts = tunnelGetState(t);
-    if (ts->workers[lineGetWID(l)].split_stopping)
-    {
-        tunnelCloseFrom(t, l);
-        return;
-    }
     httpclient_lstate_t *ls = lineGetState(l, t);
 
     httpclientLinestateInitialize(ls, t, l);

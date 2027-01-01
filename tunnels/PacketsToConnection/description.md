@@ -485,14 +485,15 @@ Important internal rules:
   the IPv4 header, allocates the shared identification value, and applies fragmentation with stack-owned offsets, MF
   flags, per-fragment lengths, and checksums. That publication happens inside the owner engine, which is legal
   because netif output only calls a certified enqueue-only TUN sink inline; arbitrary neighbours stay deferred
-- separate gates cover packet and normal-line submissions. `onQuiesceRequest()` closes
-  both, and `onQuiesceWait()` waits for admitted calls. The dispatcher settles
-  queued events before owner-worker drain. Refusal recycles locally held data
-  and leaves pending teardown with the owner
+- `onStart()` opens [bridge admission](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/packets/lwip#bridge-drain)
+  for packets and normal lines. `onQuiesceRequest()` closes it. Queued work
+  checks admission on the receiving worker. The coordinator waits for every
+  worker to quiesce before draining owned lines. Refusal recycles locally
+  held data and leaves pending teardown with the owner.
 - netif output copies each pbuf packet directly into one best-fit, padded sbuf. A reciprocal immediate TunDevice
   that certifies enqueue-only packet delivery receives that same buffer inline on the owner packet worker;
   other neighbours receive it through deferred delivery. No arbitrary callback can reenter stack input.
-  Quiesce closes output admission; canceled messages destroy their detached sbuf without borrowing a worker pool.
+  Canceled messages destroy their detached sbuf without borrowing a worker pool.
   Fake-DNS mapping transactions and reverse-name copying use one node mutex shared across workers. No cache-entry
   pointer escapes that scope. The mutex is released before stack output, neighbour callbacks or worker posts
 - top-level packet parsing reads only the version byte before normalizing cursor alignment. Shifted packet buffers are
@@ -600,7 +601,7 @@ IDs use separate shared sequences with their existing finite-width wrap behavior
 Worker-local detached drain lists retain each node's aggregate 4,096-object and
 16 MiB allowance. Pool/quota locks never cover stack traversal or output.
 
-Worker quiescence detaches engine timers before normal-loop admission closes. Nodes
+Each worker closes normal loop admission before detaching its engine timer. Nodes
 remove their local stack roots during owner drain. Runtime teardown then releases
 engines after detached messages settle and before loops and pools disappear. Shared
 pools, occupancy accounts and the process ISN secret finalize after all workers exit.

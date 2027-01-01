@@ -24,7 +24,7 @@ void quicReleaseApplicationPressure(quic_context_t *context)
 {
     assert(context->attached && context->application_line != NULL && context->carrier_line != NULL);
     const quic_tstate_t *state = tunnelGetState(context->tunnel);
-    if (atomicLoadRelaxed(&state->stopping) || state->workers[context->wid].quiescing ||
+    if (atomicLoadRelaxed(&state->stopping) ||
         ! tunnelCanSend(context->tunnel, context->application_line, state->upstream == kSessionApplication) ||
         ! tunnelCanSend(context->tunnel, context->carrier_line, state->upstream == kSessionCarrier) ||
         needsApplicationPressure(context))
@@ -414,9 +414,6 @@ static void drainReceived(quic_context_t *context)
 void quicPump(quic_context_t *context)
 {
     assert(context->driving && context->attached);
-    const quic_tstate_t *state = tunnelGetState(context->tunnel);
-    if (state->workers[context->wid].quiescing)
-        return;
     if (tunnelFinishIsDeferred(context->tunnel, context->carrier_line))
     {
         if (! tunnelDispatchHasTime(context->carrier_line) ||

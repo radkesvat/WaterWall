@@ -331,20 +331,13 @@ static void teardown(void)
     http_tstate_t *ts = tunnelGetState(f.http);
     if (lineCanStartWork(f.owner_line, f.prev))
         tunnelCloseFrom(f.prev, f.owner_line);
-#ifdef TEST_HTTP_CLIENT
-    if (ts->workers)
-    {
-        httpclientTunnelOnWorkerStop(f.http, 0, wwLifecycleStartupRollback());
-        memoryFree(ts->workers);
-    }
-#else
-    if (ts->split_workers)
-    {
-        httpserverSplitWorkerStop(f.http, 0, wwLifecycleStartupRollback());
-        httpserverSplitDestroyWorkers(ts);
-    }
-#endif
     httpTestSettle(f.env.loop);
+    httpTestStopWorker(f.http, wwLifecycleStartupRollback());
+#ifdef TEST_HTTP_CLIENT
+    memoryFree(ts->workers);
+#else
+    httpserverSplitDestroyWorkers(ts);
+#endif
     if (f.line != f.owner_line)
         twfReleaseObservedLine(f.line);
     twfReleaseObservedLine(f.owner_line);
@@ -385,6 +378,7 @@ static void setupRequest(void)
 #else
     ts->status_code = 200;
     httpserverSplitInitWorkers(ts);
+    f.http->onWorkerStop = httpserverSplitWorkerStop;
     f.http->fnInitU = httpserverTunnelUpstreamInit;
     tunnelNextUpstreamInit(f.prev, f.line);
     twfRequire(! f.trace.next_init, "service initialized before a complete request");
@@ -837,6 +831,7 @@ static void prepareHttp2(bool coalesced, bool websocket, uint32_t small)
     ts->worker_count = 1;
     ts->workers      = memoryAllocateZero(sizeof(*ts->workers));
     list_init(&ts->workers[0].split_closes);
+    f.http->onWorkerStop = httpclientTunnelOnWorkerStop;
     f.http->fnInitU = httpclientTunnelUpstreamInit;
     tunnelNextUpstreamInit(f.prev, f.owner_line);
 #ifdef WW_TEST_HTTP_TLS
@@ -864,6 +859,7 @@ static void prepareHttp2(bool coalesced, bool websocket, uint32_t small)
     twfRequire(httpserverBuildHttp2Headers(ts), "HTTP/2 headers setup failed");
     ts->version_mode = kHttpVersionModeHttp2;
     httpserverSplitInitWorkers(ts);
+    f.http->onWorkerStop = httpserverSplitWorkerStop;
     f.http->fnInitU = httpserverTunnelUpstreamInit;
     tunnelNextUpstreamInit(f.prev, f.owner_line);
 #ifdef WW_TEST_HTTP_TLS

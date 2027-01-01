@@ -349,7 +349,7 @@ static void setupBridge(void)
     state->netifs         = memoryAllocateZero(2 * sizeof(*state->netifs));
     state->active_lines   = memoryAllocateZero(2 * sizeof(*state->active_lines));
     state->terminal_lines = memoryAllocateZero(2 * sizeof(*state->terminal_lines));
-    atomic_init(&state->stopping, false);
+    atomic_init(&state->accepting, false);
     atomic_init(&state->fragment_drops, 0);
     if (udp_init_scenario)
     {
@@ -366,12 +366,7 @@ static void setupBridge(void)
                                            ctpDomainResolverPrepare,
                                            NULL);
     }
-    quiescenceGateInit(&state->prev_gate);
-    quiescenceGateInit(&state->next_gate);
-    quiescenceGateInit(&state->packet_ingress_gate);
-    require(quiescenceGateOpen(&state->prev_gate) && quiescenceGateOpen(&state->next_gate) &&
-                quiescenceGateOpen(&state->packet_ingress_gate),
-            "CTP gate setup failed");
+    ctpTunnelOnStart(bridge);
     source->fnFinishD = finished;
 #else
     static node_t node = {.type = (char *) "PacketsToConnection"};
@@ -463,12 +458,10 @@ static void runScenario(bool accepted_success, bool udp, bool refuse)
     require(applicationShutdownGetExitCode() == expected, "terminal refusal changed the selected shutdown status");
 #if TEST_CONNECTION_TO_PACKETS
     ctpTunnelOnQuiesceRequest(bridge, wwLifecycleProcessShutdown());
-    ctpTunnelOnQuiesceWait(bridge, wwLifecycleProcessShutdown());
 #else
     ptcTunnelOnQuiesceRequest(bridge, wwLifecycleProcessShutdown());
-    ptcTunnelOnQuiesceWait(bridge, wwLifecycleProcessShutdown());
 #endif
-    globalstateRunShutdownSequence();
+    require(globalstateRunShutdownSequence(), "main thread did not claim the requested shutdown");
     application_shutdown_snapshot_t final_status;
     require(applicationShutdownBeginFinalizing(&final_status) && final_status.exit_code == expected,
             "owner drain changed the final shutdown status");

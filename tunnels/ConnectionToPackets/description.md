@@ -488,7 +488,8 @@ handed off to WaterWall can still reach its receiver.
   no-op until the registry exists - the registry owns `flows_lock`, and locking one that was never created, or one its
   own rollback already destroyed, is undefined behavior rather than a recoverable error.
 - `onPrepare()` queues one packet-side Init per worker before any reader starts.
-  `onStart()` opens the callback gates. The workers deliver Init when their loops start.
+  `onStart()` opens bridge admission before workers run. The worker checks
+  admission before forwarding Init.
 - A gracefully closed TCP flow leaves a tombstone in the flow registry so late FIN/ACK traffic still reaches the right
   worker and netif. It is a routing grace period of `2 * TCP_MSL`, not a model of the PCB's lifetime. The node-owned
   closer uses TX-only `tcp_shutdown(pcb, 0, 1)` and tracks the PCB through `FIN_WAIT_1`, `FIN_WAIT_2`, `CLOSING`, or
@@ -533,16 +534,16 @@ handed off to WaterWall can still reach its receiver.
   between lookup and delivery, and it is revalidated on the original owner engine with exact netif identity immediately before injection. It cannot
   identify a packet that arrives from the network after a tuple was retired and reused, because an IP packet carries no
   generation. Tombstones reduce that late-network-packet window but cannot eliminate it.
-- `onQuiesceRequest()` publishes stopping, closes new admission through the previous-side, next-side, and
-  packet-classification/publication gates, and requests callback detachment without waiting.
-  `onQuiesceWait()` proves already-admitted callbacks have returned. `onWorkerStop()` detaches that worker's
-  PCB callbacks, flow registrations, deadlines, drains and netif inside its engine. Terminal TCP cleanup aborts
-  PCBs so they cannot outlive the removed interface. Stack pointers are cleared before release. Any surviving borrowed slot
-  keeps its pending buffers and references until the source retires it.
-  Main `onStop()` checks completed owner barriers and releases shared registries; it never traverses foreign PCBs.
-  Publishing `stopping` alone does not detach a PCB: close performs the real idempotent owner-side cleanup.
-  Every queued task enters the relevant gate, so a rejected task suppresses its data and lifecycle events
-  toward either neighbour, while close paths stay live so borrowed lines can still be released by their owners.
+- `onQuiesceRequest()` closes [bridge admission](https://radkesvat.github.io/WaterWall-Docs/docs/devguides/packets/lwip#bridge-drain)
+  for both the packet and connection sides. Queued work checks admission on the
+  receiving worker. All bridge calls run on event workers. The coordinator waits
+  for every worker to quiesce before starting the drain.
+- `onWorkerStop()` detaches PCB callbacks, flow registrations, deadlines,
+  drains and the netif inside that worker's engine. It aborts remaining TCP
+  PCBs before removing their interface and clears the stack pointers.
+  A surviving borrowed slot keeps its pending buffers and references until
+  its source retires it, even if the bridge drains first. Main-thread
+  `onStop()` verifies the worker barriers and releases shared registries.
 - Creation establishes the per-worker netif array, initial flow map capacity and fixed tombstone ring before
   any flow callback can run. Heap allocation failure is fatal; other constructor failures unwind initialized resources.
 - lwIP replays refused receive data from its owner-loop timer. Delivery retains the existing pbuf/credit and queued
@@ -580,7 +581,7 @@ IDs use separate shared sequences with their existing finite-width wrap behavior
 Worker-local detached drain lists retain each node's aggregate 4,096-object and
 16 MiB allowance. Pool/quota locks never cover stack traversal or output.
 
-Worker quiescence detaches engine timers before normal-loop admission closes. Nodes
+Each worker closes normal loop admission before detaching its engine timer. Nodes
 remove their local stack roots during owner drain. Runtime teardown then releases
 engines after detached messages settle and before loops and pools disappear. Shared
 pools, occupancy accounts and the process ISN secret finalize after all workers exit.

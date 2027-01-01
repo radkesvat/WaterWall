@@ -109,7 +109,7 @@ static void clientTerminal(void *user, kcp_result_t result)
     if (session->prev != NULL)
         session->prev->next = session->next;
     else
-        ts->workers[session->wid].sessions = session->next;
+        ts->sessions[session->wid] = session->next;
     if (session->next != NULL)
         session->next->prev = session->prev;
     session->prev = session->next = NULL;
@@ -138,9 +138,8 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     kcpclient_tstate_t *ts  = tunnelGetState(t);
     const wid_t         wid = lineGetWID(application);
     assert(wid < ts->workers_count);
-    kcpclient_worker_t *worker         = &ts->workers[wid];
     kcpclient_lstate_t *application_ls = lineGetState(application, t);
-    if (atomicLoadRelaxed(&ts->stopping) || worker->quiescing)
+    if (atomicLoadRelaxed(&ts->stopping))
         return false;
     if (tunnelSelectAndPublishTransport(t, application, kAddressContextTransportTcp) == 0)
         return false;
@@ -196,10 +195,10 @@ bool kcpclientSessionCreate(tunnel_t *t, line_t *application)
     kcpclient_lstate_t *transport_ls = lineGetState(transport, t);
     kcpSessionRetain(session->engine); // Carrier slot.
     *transport_ls                    = (kcpclient_lstate_t) {.session = session, .role = kKcpClientTransport};
-    session->next                    = worker->sessions;
+    session->next                    = ts->sessions[wid];
     if (session->next != NULL)
         session->next->prev = session;
-    worker->sessions = session;
+    ts->sessions[wid] = session;
 
     /* From application Init, the fresh transport's Init and HELLO queue in order. */
     tunnelNextUpstreamInit(t, transport);

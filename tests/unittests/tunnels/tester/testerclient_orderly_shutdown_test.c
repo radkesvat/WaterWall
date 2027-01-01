@@ -32,6 +32,7 @@
 #include "ev_memory.h"
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/worker_shutdown.h"
 #include "startup.h"
 #include "wloop_internal.h"
 
@@ -164,10 +165,18 @@ static void fixtureSetup(testerclient_fixture_t *fixture, bool packet_mode)
     fixtureSetupPath(fixture, packet_mode, NULL);
 }
 
+static void drainWorker(tunnel_t *tester)
+{
+    worker_t *worker = getCurrentWorker();
+    twfBeginWorkerQuiesce(worker);
+    twfDrainWorkerDispatch(worker);
+    testerclientTunnelOnWorkerStop(tester, worker->wid, wwLifecycleProcessShutdown());
+}
+
 static void fixtureTeardown(testerclient_fixture_t *fixture)
 {
     if (lineIsAlive(fixture->line))
-        testerclientTunnelOnWorkerStop(fixture->tester, 0, wwLifecycleProcessShutdown());
+        drainWorker(fixture->tester);
     // Destroying the queue detaches the loop needed by the owner's close.
     if (fixture->env.worker.message_queue != NULL)
     {
@@ -512,7 +521,7 @@ static void runPacketStartScheduleRefusal(uint32_t start_delay_ms)
 
     forbid_delayed_line_task               = false;
     forbid_delayed_line_task_after_refusal = false;
-    testerclientTunnelOnWorkerStop(tester, 0, wwLifecycleProcessShutdown());
+    drainWorker(tester);
     twfRequirePacketHold(packet_lines[0]);
     twfRequireLineStateZeroed(packet_lines[0], tester, "worker Stop left rejected packet-start state alive");
     discard tosSetCurrentWorker(previous_wid);
@@ -602,8 +611,8 @@ static void caseSynchronousEstPreservesPacketStartDelay(void)
     for (wid_t wid = 0; wid < kWorkers; ++wid)
     {
         testWorkerBindWID(wid);
-        workerMessagesCloseAdmission(getWorker(wid));
-        workerMessagesCleanupPending(getWorker(wid));
+        twfBeginWorkerQuiesce(getWorker(wid));
+        twfDrainWorkerDispatch(getWorker(wid));
         twfRequireEqualU32(twfLineRefCount(packet_lines[wid]), 1, "canceled packet start retained line references");
         tester->onWorkerStop(tester, wid, wwLifecycleProcessShutdown());
         twfRequirePacketHold(packet_lines[wid]);
@@ -725,7 +734,6 @@ static void runOwnedStartup(testerclient_start_case_e start_case, bool in_callba
             tosPumpWorker(&env, 0);
             twfRequire(wloopIsQuiescing(env.loops[0]), "the next checkpoint did not enter quiescence");
             twfRequireEqualU32(trace.next_payload, 0, "the next turn ran a request after observing stop");
-            workerMessagesCloseAdmission(&env.workers[0]);
         }
         else
         {
@@ -743,8 +751,9 @@ static void runOwnedStartup(testerclient_start_case_e start_case, bool in_callba
             twfRequireEqualU32(trace.next_payload, 1, "startup did not send exactly one request");
         }
         tosRequireNoProcessApiCall();
-        workerMessagesCleanupPending(&env.workers[0]);
-        testerclientTunnelOnWorkerStop(tester, 0, wwLifecycleProcessShutdown());
+        drainWorker(tester);
+        twfRequire(! ts->workers[0].line && ! trace.next_finish, "worker drain retained a stream or emitted Finish");
+        tosRequireNoProcessApiCall();
     }
     twfChainDestroy(chain);
     tunnelDestroy(next);
@@ -1267,10 +1276,11 @@ static void caseWorkerStopClosesUnscheduledOwnedLine(void)
     fixtureSetup(&fixture, false);
 
     testerclient_tstate_t *ts = tunnelGetState(fixture.tester);
-    testerclientTunnelOnWorkerStop(fixture.tester, lineGetWID(fixture.line), wwLifecycleProcessShutdown());
+    drainWorker(fixture.tester);
 
     twfRequire(ts->workers[0].line == NULL, "worker Stop must detach the owned line");
-    twfRequireEqualU32(fixture.trace.next_finish, 1, "worker Stop must finish away from the owning head");
+    twfRequire(fixture.line->aborting && ! fixture.trace.next_finish && ! atomicLoadRelaxed(&ts->closed_workers),
+               "worker Stop delivered Finish or counted an unfinished stream as verified");
     tosRequireNoProcessApiCall();
     twfRequire(! lineIsAlive(fixture.line), "worker Stop returned with the owned line still alive");
     twfRequireLineStateZeroed(fixture.line, fixture.tester, "worker Stop left TesterClient line state behind");
@@ -1315,7 +1325,7 @@ static void casePacketWorkerStopSettlesOwnerState(void)
         ls->request_send_scheduled = true;
         ls->packet_paused          = true;
 
-        testerclientTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
+        drainWorker(tester);
 
         twfRequireLineStateZeroed(line, tester, "packet worker Stop left TesterClient state behind");
         twfRequirePacketHold(line);
@@ -1638,7 +1648,7 @@ static void casePacketConsumerAffinity(bool enabled)
     for (wid_t wid = 0; wid < 2; ++wid)
     {
         testWorkerBindWID(wid);
-        testerclientTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
+        drainWorker(tester);
     }
     testerclientTunnelDestroy(tester, wwLifecycleProcessShutdown());
     tunnelchainDestroy(chain);

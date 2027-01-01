@@ -1,12 +1,6 @@
 #include "WireGuardServer/structure.h"
 #include "loggers/network_logger.h"
 
-static bool packetInitAllowed(tunnel_t *t)
-{
-    server_t *state = tunnelGetState(t);
-    return atomicLoad(&state->dispatch.open);
-}
-
 void wireguardserverTunnelOnPrepare(tunnel_t *t)
 {
     server_t *state      = tunnelGetState(t);
@@ -23,6 +17,5 @@ void wireguardserverTunnelOnPrepare(tunnel_t *t)
     }
 
     // Each routed server starts its own L3 path, even on a shared packet line.
-    static const packet_init_gate_t gate = {.enter = packetInitAllowed};
-    discard                         packettunnelQueueInit(t, &gate);
+    discard packettunnelQueueInit(t, &state->dispatch.open);
 }

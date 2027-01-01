@@ -446,10 +446,8 @@ static void checkTerminalPiece(writer_mode_t mode, uint64_t deadline)
     }
     else if (mode == kStopTerminal)
     {
-        wloopRequestQuiesce(f.env.loop);
-        tunnelDispatchQuiesce(getCurrentWorker());
-        wloopQuiesceNormalWork(f.env.loop);
-        tunnelDispatchDrain(getCurrentWorker());
+        twfBeginWorkerQuiesce(&f.env.worker);
+        twfDrainWorkerDispatch(&f.env.worker);
     }
     else
         wireGate(false);

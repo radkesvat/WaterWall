@@ -15,7 +15,7 @@ input_result_t ctpTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *incomin
     ctp_tstate_t *ts = tunnelGetState(t);
     ctp_lstate_t *ls = lineGetState(l, t);
 
-    if (UNLIKELY(ctpTunnelIsStopping(t)))
+    if (UNLIKELY(! ctpTunnelAccepting(t)))
     {
         // A final batch can arrive after this node stopped. Do not report
         // successful completion of a stream whose accepted bytes were lost.

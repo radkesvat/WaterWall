@@ -25,6 +25,7 @@
 #include "fixtures/controlled_clock.h"
 #include "fixtures/protocols/protocol_est_ordering_fixture.h"
 #include "fixtures/protocols/session_reader.h"
+#include "fixtures/worker_shutdown.h"
 
 static twf_payload_gate_t reply_gate;
 static bool               park_next_reply;
@@ -861,26 +862,24 @@ static void testQuiescenceBeforeOwnerDrain(void)
         {
             continue;
         }
-        est_fixture_t f;
-        discard        setupPumpBacklog(&f, client != 0);
-        quic_tstate_t *state = tunnelGetState(f.node);
-        twfRequire(twfComponentTimers(f.env.loop) == 1 && state->workers[0].sessions != NULL,
+        est_fixture_t   f;
+        quic_context_t *context = setupPumpBacklog(&f, client != 0);
+        quic_tstate_t  *state   = tunnelGetState(f.node);
+        twfRequire(twfComponentTimers(f.env.loop) == 1 && state->workers[0].sessions == context &&
+                       tunnelWakeIsTimer(&context->alarm) && tunnelWakePending(&context->pump_deferred),
                    "QUIC active handshake has no owner alarm/registry entry");
         /* A local quiesce can precede the coordinator's request. */
-        wloopBeginQuiesce(f.env.loop);
-        tunnelDispatchQuiesce(&f.env.worker);
-        f.node->onWorkerQuiesce(f.node, 0, NULL);
-        const size_t queued = bufferqueueGetEntryCount(&state->workers[0].sessions->input);
+        const size_t queued = bufferqueueGetEntryCount(&context->input);
+        twfBeginWorkerQuiesce(&f.env.worker);
         deliverPeerPacket(&f, estBytes(carrierLine(&f), "", 0));
-        twfRequire(lineIsAlive(f.line) && state->workers[0].sessions != NULL && twfComponentTimers(f.env.loop) == 0 &&
-                       list_empty(&f.env.loop->deferred) &&
-                       bufferqueueGetEntryCount(&state->workers[0].sessions->input) == queued,
+        twfRequire(lineIsAlive(f.line) && state->workers[0].sessions == context &&
+                       twfComponentTimers(f.env.loop) == 0 && ! tunnelWakePending(&context->alarm) &&
+                       ! tunnelWakePending(&context->pump_deferred) && list_empty(&f.env.loop->deferred) &&
+                       bufferqueueGetEntryCount(&context->input) == queued,
                    "QUIC worker quiescence failed to detach wakeups from the live association");
-        f.node->onQuiesceRequest(f.node, NULL);
-        twfRequire(f.node->onWorkerStop != NULL, "QUIC owner has no worker drain hook");
-        wloopQuiesceNormalWork(f.env.loop);
-        tunnelDispatchDrain(&f.env.worker);
-        f.node->onWorkerStop(f.node, 0, NULL);
+        f.node->onQuiesceRequest(f.node, wwLifecycleProcessShutdown());
+        twfDrainWorkerDispatch(&f.env.worker);
+        f.node->onWorkerStop(f.node, 0, wwLifecycleProcessShutdown());
         twfRequire(! lineIsAlive(f.line) && (client ? ! lineIsAlive(owned_line) : ! owned_line) &&
                        ! f.up_finish_count && ! f.down_finish_count,
                    "QUIC worker drain did not finish both exact line lifecycles");
@@ -2194,12 +2193,10 @@ static void endReceiveDrain(bool client, drain_end_t end)
         break;
     }
     case kDrainWorkerStop:
-        wloopBeginQuiesce(f.env.loop);
-        tunnelDispatchQuiesce(&f.env.worker);
-        f.node->onWorkerQuiesce(f.node, 0, NULL);
-        wloopQuiesceNormalWork(f.env.loop);
-        tunnelDispatchDrain(&f.env.worker);
-        f.node->onWorkerStop(f.node, 0, NULL);
+        f.node->onQuiesceRequest(f.node, wwLifecycleProcessShutdown());
+        twfBeginWorkerQuiesce(&f.env.worker);
+        twfDrainWorkerDispatch(&f.env.worker);
+        f.node->onWorkerStop(f.node, 0, wwLifecycleProcessShutdown());
         break;
     }
     const bool released = tunnelRunDrain(&write, twfReleaseSessionWrite, &reply_gate);
@@ -2322,12 +2319,10 @@ static void testPausedReaderStop(void)
                            "stop request prevented admitted final-flush progress");
                 discard wloopProcessEvents(f.env.loop, 0);
                 twfRequire(wloopIsQuiescing(f.env.loop), "the next checkpoint did not observe the stop request");
-                f.node->onQuiesceRequest(f.node, NULL);
-                tunnelDispatchQuiesce(&f.env.worker);
-                f.node->onWorkerQuiesce(f.node, 0, NULL);
-                wloopQuiesceNormalWork(f.env.loop);
-                tunnelDispatchDrain(&f.env.worker);
-                f.node->onWorkerStop(f.node, 0, NULL);
+                f.node->onQuiesceRequest(f.node, wwLifecycleProcessShutdown());
+                twfBeginWorkerQuiesce(&f.env.worker);
+                twfDrainWorkerDispatch(&f.env.worker);
+                f.node->onWorkerStop(f.node, 0, wwLifecycleProcessShutdown());
                 twfRequire(! f.up_finish_count && ! f.down_finish_count,
                            "checkpoint drain sent Finish in the wrong direction");
             }
@@ -2423,10 +2418,11 @@ static void testCloseDeadlineAndShutdown(void)
                        "closing association was not retained independently of its application");
             if (shutdown)
             {
-                f.node->onQuiesceRequest(f.node, NULL);
-                f.node->onWorkerQuiesce(f.node, 0, NULL);
+                f.node->onQuiesceRequest(f.node, wwLifecycleProcessShutdown());
+                twfBeginWorkerQuiesce(&f.env.worker);
                 twfRequire(twfComponentTimers(f.env.loop) == 0, "quiescence retained a close timer");
-                f.node->onWorkerStop(f.node, 0, NULL);
+                twfDrainWorkerDispatch(&f.env.worker);
+                f.node->onWorkerStop(f.node, 0, wwLifecycleProcessShutdown());
             }
             else
             {
@@ -2440,9 +2436,8 @@ static void testCloseDeadlineAndShutdown(void)
                            "pre-readiness close exceeded its configured 300 ms deadline");
             }
             requireSettled(&f);
-            twfRequire(client ? f.up_finish_count == 1 && f.down_finish_count == 0
-                              : f.up_finish_count == 0 && f.down_finish_count == 1,
-                       "deadline/shutdown reflected Finish toward the retired application");
+            twfRequire(f.up_finish_count == (client && ! shutdown) && f.down_finish_count == (! client && ! shutdown),
+                       "deadline or worker drain delivered an unexpected Finish");
             destroyQuic(&f);
         }
     }
@@ -2456,17 +2451,22 @@ static void testClosedAdmission(void)
             continue;
         est_fixture_t f;
         setupQuic(&f, client != 0);
-        f.node->onQuiesceRequest(f.node, NULL);
+        f.node->onQuiesceRequest(f.node, wwLifecycleProcessShutdown());
         tunnelNextUpstreamInit(f.prev, f.line);
         twfRequire(owned_line == NULL && f.init_count == 0 && f.down_finish_count == 1,
                    "closed QUIC admission created a companion or forwarded Init");
         destroyQuic(&f);
 
         setupQuic(&f, client != 0);
-        f.node->onWorkerQuiesce(f.node, 0, NULL);
+        twfBeginWorkerQuiesce(&f.env.worker);
         tunnelNextUpstreamInit(f.prev, f.line);
-        twfRequire(owned_line == NULL && f.init_count == 0 && f.down_finish_count == 1,
+        twfRequire(owned_line == NULL && f.init_count == 0 && f.down_finish_count == 0 &&
+                       ! lineTunnelIsAttached(f.line, f.node) && lineIsAlive(f.line),
                    "quiesced worker admitted a QUIC companion before the global request");
+        f.node->onQuiesceRequest(f.node, wwLifecycleProcessShutdown());
+        twfDrainWorkerDispatch(&f.env.worker);
+        ownerFinish(&f, f.line);
+        f.node->onWorkerStop(f.node, 0, wwLifecycleProcessShutdown());
         destroyQuic(&f);
     }
 }

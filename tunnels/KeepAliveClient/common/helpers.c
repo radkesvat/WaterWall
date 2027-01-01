@@ -112,7 +112,7 @@ void keepaliveclientUntrackLine(tunnel_t *t, line_t *l)
     keepaliveclientStopProbes(ls);
     assert(state->active_lines != 0);
     --state->active_lines;
-    if (state->quiesced && state->active_lines == 0 && state->idle_table != NULL)
+    if (state->active_lines == 0 && state->idle_table != NULL && wloopIsQuiescing(getCurrentWorkerLoop()))
     {
         /* Owner drain may run after this tunnel's lifecycle hook. */
         localidletableDestroy(state->idle_table);
@@ -126,7 +126,7 @@ static bool keepaliveclientSendPingFrame(tunnel_t *t, line_t *l)
         return true;
     keepaliveclient_tstate_t *ts = tunnelGetState(t);
     keepaliveclient_lstate_t *ls = lineGetState(l, t);
-    assert(ls->established && ! ts->worker_states[lineGetWID(l)].quiesced);
+    assert(ls->established);
     const uint64_t now = wloopNowMonotonicMS(getWorkerLoop(lineGetWID(l)));
     if (ts->sensitive_mode)
     {
@@ -194,21 +194,12 @@ void keepaliveclientTunnelDownstreamEst(tunnel_t *t, line_t *l)
     {
         keepaliveclient_worker_state_t *state = &ts->worker_states[lineGetWID(l)];
         wloop_t                        *loop  = getWorkerLoop(lineGetWID(l));
-        if (! state->quiesced && state->idle_table == NULL)
-        {
-            /* A synchronous lifecycle callback may deliver Est after timer creation closes. */
-            state->idle_table = localIdleTableTryCreate(loop);
-            if (UNLIKELY(state->idle_table == NULL && ! wloopIsQuiescing(loop)))
-            {
-                LOGF("KeepAliveClient: failed to create idle timer with loop admission open");
-                abortProgramNow(1);
-            }
-        }
+        if (state->idle_table == NULL)
+            state->idle_table = localIdleTableCreate(loop);
         /* Table creation refreshes the loop clock while installing its timer. */
         ls->established     = true;
         ls->next_ping_at_ms = wloopNowMonotonicMS(loop) + ts->ping_interval_ms;
-        if (! state->quiesced && state->idle_table != NULL)
-            ls->ping_item = keepaliveclientCreateIdleItem(t, l, &ls->ping_item, ts->ping_interval_ms);
+        ls->ping_item       = keepaliveclientCreateIdleItem(t, l, &ls->ping_item, ts->ping_interval_ms);
     }
     tunnelPrevDownstreamEst(t, l);
 }

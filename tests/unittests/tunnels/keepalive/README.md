@@ -34,8 +34,10 @@ The orderly-shutdown fixture checks embedded allocation and zero initialization
 for four worker slots, then exercises two client instances across two workers,
 checking independent idle tables, exact-line removal, surviving-line pings and
 line references. It checks close requests for the current line and an
-unvisited due sibling, lazy table timer failure, late Est after quiescence,
-and owner-worker table destruction with line cleanup before or after quiescence.
+unvisited due sibling, lazy table timer failure and owner-worker table destruction
+with line cleanup before or after quiescence. A stop request during Est lets
+that callback finish installing its timer. After worker quiescence the dispatcher
+refuses a late Est before it can create a timer or reach the line owner.
 The `framed_keepalive_client_{watchdog,timeout}_splice_{true,false}` socket
 cases check large transfers and continued pings after timely replies, closure of
 both TCP endpoints after a missing reply, and orderly shutdown.

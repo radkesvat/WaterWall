@@ -40,9 +40,9 @@ void ctpTunnelUpstreamInit(tunnel_t *t, line_t *l)
     // Line state exists before any resolver, lwIP or scheduling work can observe it.
     ctpLinestateInitialize(ls, t, l, kind);
 
-    if (UNLIKELY(ctpTunnelIsStopping(t)))
+    if (UNLIKELY(! ctpTunnelAccepting(t)))
     {
-        LOGD("ConnectionToPackets: refusing a new flow because the node is stopping");
+        LOGD("ConnectionToPackets: refusing a new flow while admission is closed");
         ctpCloseLineTowardPrevWithoutDrain(t, l);
         return;
     }

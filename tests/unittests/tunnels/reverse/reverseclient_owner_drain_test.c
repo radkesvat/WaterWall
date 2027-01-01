@@ -26,6 +26,7 @@
 #endif
 #include "application_shutdown.h"
 #include "global_state.h"
+#include "managers/node_manager.c" /* Register the multiworker fixture for real owner lifecycle hooks. */
 #include "splice_buffer.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
@@ -83,9 +84,8 @@ typedef struct reverseclient_fixture_s
     uint8_t             application[128];
     uint32_t            application_length;
     line_t             *startup_lines[2];
-    unsigned int        startup_finishes[2];
+    unsigned int        startup_aborts[2];
     atomic_bool         startup_ready[2];
-    atomic_bool         other_worker_drained;
 } reverseclient_fixture_t;
 
 static reverseclient_fixture_t *g_fixture;
@@ -246,7 +246,7 @@ static void endpointCleanup(tunnel_t *self, line_t *line, line_cleanup_reason_t 
     if (self == fixture->prev)
         ++fixture->downstream_abort_count;
     else if (line == fixture->startup_lines[wid])
-        ++fixture->startup_finishes[wid];
+        ++fixture->startup_aborts[wid];
     else if (line == fixture->replacement)
         ++fixture->replacement_finishes;
     else
@@ -1038,14 +1038,17 @@ static void testPendingRejection(bool quiesce)
     reverseclientRefill(fixture.reverse, 0);
     require(state->refill.connecting_count == kSpareMaxOpening, "refill duplicated pending reservations");
     if (quiesce)
-        reverseclientTunnelOnWorkerQuiesce(fixture.reverse, 0, shutdownContext());
-    for (unsigned i = 0; i < kSpareMaxOpening && state->owned_pairs; ++i)
-        discard wloopProcessEvents(getWorkerLoop(0), 0);
+        quiesceFixture(&fixture);
+    else
+        for (unsigned i = 0; i < kSpareMaxOpening && state->owned_pairs; ++i)
+            discard wloopProcessEvents(getWorkerLoop(0), 0);
     require(state->refill.connecting_count == 0 && state->owned_pairs == NULL &&
                 fixture.upstream_init_count == kSpareMaxOpening && ! fixture.handshake_count &&
                 (state->refill.retry_timer != NULL) == ! quiesce,
             "queued rejection lost cleanup, started another batch or failed to settle retry");
-    quiesceAndDrain(&fixture);
+    if (! quiesce)
+        quiesceFixture(&fixture);
+    drainFixture(&fixture);
     fixtureTeardown(&fixture);
 }
 
@@ -1743,50 +1746,21 @@ static input_result_t startupPayload(tunnel_t *next, line_t *line, input_t *inpu
     return kInputReady;
 }
 
-static void startupFinish(tunnel_t *next, line_t *line)
-{
-    reverseclient_fixture_t      *fixture = g_fixture;
-    const wid_t                   wid     = lineGetWID(line);
-    const reverseclient_lstate_t *ls      = lineGetState(line, fixture->reverse);
-    require(next == fixture->next && fixture->startup_lines[wid] == line && ls->pair == NULL,
-            "worker drain called Finish before detaching its startup pair");
-    ++fixture->startup_finishes[wid];
-}
-
-static void drainStartupWorker(void *worker_arg, void *arg1, void *arg2, void *arg3)
-{
-    discard                  arg2;
-    discard                  arg3;
-    worker_t                *worker  = worker_arg;
-    reverseclient_fixture_t *fixture = arg1;
-    require(workerRequestQuiesceWithContext(worker, wwLifecycleStartupRollback()),
-            "second worker could not request its own stop");
-    /* This fixture drains its unregistered component on the owner callback.
-     * Stop producer admission first; the worker enters quiescence on return. */
-    workerMessagesCloseAdmission(worker);
-    reverseclientTunnelOnWorkerQuiesce(fixture->reverse, worker->wid, shutdownContext());
-    workerMessagesCleanupPending(worker);
-    reverseclientTunnelOnWorkerStop(fixture->reverse, worker->wid, shutdownContext());
-    const reverseclient_tstate_t *ts = tunnelGetState(fixture->reverse);
-    require(reverseclientOwnedPairCount(fixture->reverse, worker->wid) == 0 &&
-                ts->workers[worker->wid].spare_deadlines == NULL,
-            "second worker retained its startup pair or local table");
-    atomicStoreExplicit(&fixture->other_worker_drained, true, memory_order_release);
-}
-
 static void testMultiworkerStartup(void)
 {
     reverseclient_fixture_t fixture;
     fixtureSetup(&fixture, kEndpointLeaveConnecting);
     fixture.next->fnInitU    = startupInit;
     fixture.next->fnPayloadU = startupPayload;
-    fixture.next->fnFinishU  = startupFinish;
-    atomic_init(&fixture.other_worker_drained, false);
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
         atomic_init(&fixture.startup_ready[wid], false);
     }
 
+    node_manager_config_t config  = {0};
+    node_manager_t       *manager = nodemanagerGetState();
+    require(vec_chains_t_push(&config.chains, fixture.chain) && vec_configs_t_push(&manager->configs, &config),
+            "could not publish the startup chain");
     reverseclientTunnelOnStart(fixture.reverse);
     const reverseclient_tstate_t *ts = tunnelGetState(fixture.reverse);
     require(ts->workers[0].refill.connecting_count == 0 && ts->workers[1].refill.connecting_count == 0 &&
@@ -1794,6 +1768,7 @@ static void testMultiworkerStartup(void)
             "main-thread startup reserved open slots or created a deadline table before the owner callbacks");
     /* Production queues component starts before releasing event workers.
      * The queued commands now run concurrently on two actual owner threads. */
+    require(applicationShutdownCommitRuntime(), "runtime commit failed");
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
 
     discard wloopProcessEvents(getWorkerLoop(0), 0);
@@ -1802,16 +1777,20 @@ static void testMultiworkerStartup(void)
             "startup did not create its first pair on worker 0");
     waitForFlag(&fixture.startup_ready[1], "startup did not create its first pair on worker 1");
 
-    require(sendWorkerMessageForceQueueWithCleanup(1, drainStartupWorker, NULL, &fixture, NULL, NULL) ==
-                kWorkerMessageSubmitAccepted,
-            "could not schedule the second owner's startup drain");
-    waitForFlag(&fixture.other_worker_drained, "second worker did not drain its pair");
-    require(workerWaitForPhase(getWorker(1), kWorkerLifecycleQuiesced, 5000),
+    // Let the real worker return from its admitted turn before running either hook.
+    worker_t *other = getWorker(1);
+    require(workerRequestQuiesceWithContext(other, shutdownContext()) &&
+                workerWaitForPhase(other, kWorkerLifecycleQuiesced, 5000),
             "second worker did not finish its final callback turn");
-    quiesceAndDrain(&fixture);
-    require(fixture.startup_finishes[0] == 1 && fixture.startup_finishes[1] == 1,
-            "startup pair cleanup did not notify both initialized sides exactly once");
+    quiesceFixture(&fixture);
+    require(workerRequestDrain(other) && workerWaitForPhase(other, kWorkerLifecycleDrained, 5000),
+            "second worker did not drain its pair");
+    drainFixture(&fixture);
+    require(fixture.startup_aborts[0] == 1 && fixture.startup_aborts[1] == 1,
+            "worker drain did not abort both startup transports exactly once");
     require(! applicationShutdownWasRequested(), "startup owner drain requested shutdown");
+    vec_configs_t_pop(&manager->configs);
+    vec_chains_t_drop(&config.chains);
     fixtureTeardown(&fixture);
 }
 
@@ -1819,7 +1798,7 @@ static void teardownGlobalState(void)
 {
     ww_lifecycle_context_t        selected;
     const ww_lifecycle_context_t *context =
-        applicationShutdownGetSelectedContext(&selected) ? &selected : wwLifecycleStartupRollback();
+        applicationShutdownGetSelectedContext(&selected) ? &selected : shutdownContext();
     worker_t *worker0 = getWorker(0);
     worker_t *worker1 = getWorker(1);
     require(workerRequestQuiesceWithContext(worker1, context), "failed to request worker-1 quiesce");

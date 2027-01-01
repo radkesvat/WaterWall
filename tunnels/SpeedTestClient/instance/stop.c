@@ -24,8 +24,6 @@ void speedtestclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycl
         }
 
         assert(lineGetWID(l) == wid);
-        speedtestclient_lstate_t *ls = lineGetState(l, t);
-        ls->worker_cleanup           = true;
         tunnelCloseFrom(t, l);
     }
 }

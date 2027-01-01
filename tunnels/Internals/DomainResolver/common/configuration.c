@@ -68,6 +68,5 @@ bool domainresolverConfigureTransport(tunnel_t *t, const cJSON *settings)
         return false;
     ts->dns_workers_count = getWorkersCount();
     ts->dns_workers       = memoryCalloc(ts->dns_workers_count, sizeof(*ts->dns_workers));
-    ts->dns_worker_closed = memoryCalloc(ts->dns_workers_count, sizeof(*ts->dns_worker_closed));
     return true;
 }

@@ -90,8 +90,7 @@ static void quicSubmit(tunnel_t *t, line_t *l, sbuf_t *buffer, session_side_t si
     assert(context != NULL);
     const bool     application = side == kSessionApplication;
     quic_tstate_t *state       = tunnelGetState(t);
-    if (! context->attached || state->workers[context->wid].quiescing ||
-        l != (application ? context->application_line : context->carrier_line))
+    if (! context->attached || l != (application ? context->application_line : context->carrier_line))
     {
         bufferpoolReuseBuffer(context->pool, buffer);
         return;

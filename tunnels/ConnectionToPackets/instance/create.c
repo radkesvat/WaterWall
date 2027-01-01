@@ -24,7 +24,6 @@ static void initializeTunnelCallbacks(tunnel_t *t)
     t->onPrepare        = &ctpTunnelOnPrepare;
     t->onStart          = &ctpTunnelOnStart;
     t->onQuiesceRequest = &ctpTunnelOnQuiesceRequest;
-    t->onQuiesceWait    = &ctpTunnelOnQuiesceWait;
     t->onStop           = &ctpTunnelOnStop;
     t->onWorkerStop     = &ctpTunnelOnWorkerStop;
     t->onDestroy        = &ctpTunnelDestroy;
@@ -247,11 +246,8 @@ tunnel_t *ctpTunnelCreate(node_t *node)
         .pending_delivery_headroom = wwLwipBridgePendingDeliveryHeadroom(RAM_PROFILE),
         .next_generation           = 0,
     };
-    atomic_init(&ts->stopping, false);
+    atomic_init(&ts->accepting, false);
     atomic_init(&ts->fragment_drops, 0);
-    quiescenceGateInit(&ts->prev_gate);
-    quiescenceGateInit(&ts->next_gate);
-    quiescenceGateInit(&ts->packet_ingress_gate);
     ts->handoff_budget = ctpHandoffBudgetCreate(kCtpHandoffMaxBytes, kCtpHandoffMaxEntries);
     if (ts->handoff_budget == NULL)
     {

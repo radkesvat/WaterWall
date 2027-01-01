@@ -18,9 +18,8 @@ void usercontrollerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecy
         return;
     }
 
-    wtimerDeleteAndClear(&ts->worker_states[wid].sweep_timer);
     usercontroller_worker_state_t *ws = &ts->worker_states[wid];
-    ws->quiesced                      = true;
+    wtimerDeleteAndClear(&ws->sweep_timer);
     for (size_t i = 0; i < ws->line_count; ++i)
     {
         line_t *line = ws->lines[i];

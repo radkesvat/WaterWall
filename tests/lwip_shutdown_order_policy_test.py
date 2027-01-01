@@ -44,6 +44,8 @@ def main():
     require_order(
         exit_body,
         (
+            "applicationShutdownBeginCoordination(&context)",
+            "signalmanagerRetireWakeup()",
             "nodemanagerQuiesceRequest(&context)",
             "workerRequestQuiesceWithContext(worker, &context)",
             "workerPerformQuiesce(getWorker(0), &context)",
@@ -62,20 +64,27 @@ def main():
         "the controller must join all owners before shared lwIP finalization",
     )
 
-    structure = read_source("tunnels/PacketsToConnection/include/PacketsToConnection/structure.h")
-    if re.search(r"\batomic_bool\s+stopping\s*;", structure) is None:
-        raise AssertionError("PacketsToConnection stopping gate is not atomic")
-
-    quiesce_body = function_body(
-        "tunnels/PacketsToConnection/instance/pre_stop.c", "ptcTunnelOnQuiesceRequest"
-    )
-    if "atomicStoreRelaxed(&state->stopping, true)" not in quiesce_body:
-        raise AssertionError("PacketsToConnection does not close its stopping gate during quiesce")
+    for bridge, prefix in (("PacketsToConnection", "ptc"), ("ConnectionToPackets", "ctp")):
+        header = f"tunnels/{bridge}/include/{bridge}/structure.h"
+        if re.search(r"\batomic_bool\s+accepting\s*;", read_source(header)) is None:
+            raise AssertionError(f"{bridge} admission is not atomic")
+        admission = function_body(header, f"{prefix}TunnelAccepting")
+        if "atomicLoadExplicit(&state->accepting, memory_order_acquire)" not in admission:
+            raise AssertionError(f"{bridge} does not acquire published startup state")
+        start = function_body(f"tunnels/{bridge}/instance/start.c", f"{prefix}TunnelOnStart")
+        if not re.search(r"atomicStoreExplicit\(&\w+->accepting, true, memory_order_release\)", start):
+            raise AssertionError(f"{bridge} does not publish admission at Start")
+        request = function_body(f"tunnels/{bridge}/instance/pre_stop.c", f"{prefix}TunnelOnQuiesceRequest")
+        if not re.search(r"atomicStoreExplicit\(&\w+->accepting, false, memory_order_release\)", request):
+            raise AssertionError(f"{bridge} does not close admission on quiesce request")
 
     worker_quiesce = function_body("ww/instance/worker.c", "workerPerformQuiesce")
     require_order(worker_quiesce,
-                  ("wwLwipRuntimeQuiesceWorker(worker->wid)", "wloopQuiesceNormalWork(worker->loop)"),
-                  "engine timers must detach before normal work is discarded")
+                  ("wloopBeginQuiesce(worker->loop)", "tunnelDispatchQuiesce(worker)",
+                   "wwLwipRuntimeQuiesceWorker(worker->wid)", "nodemanagerQuiesceWorker(worker->wid, context)",
+                   "workerMessagesCleanupPending(worker)", "wloopQuiesceNormalWork(worker->loop)",
+                   "workerPublishLifecycle(worker, kWorkerLifecycleQuiesced)"),
+                  "worker hooks require closed dispatch and all worker work must settle before acknowledgment")
     worker_teardown = function_body("ww/instance/worker.c", "workerPerformTeardown")
     require_order(worker_teardown,
                   ("workerMessagesCloseAdmissionAndDetach", "workerMessagesDestroyDetached(queue)",
@@ -87,15 +96,15 @@ def main():
 
     payload_body = function_body("tunnels/PacketsToConnection/upstream/payload.c", "ptcTunnelUpstreamPayload")
     require_order(payload_body,
-                  ("atomicLoadRelaxed(&state->stopping)", "packettunnelFinalizeChecksumRequest(",
+                  ("! ptcTunnelAccepting(t)", "packettunnelFinalizeChecksumRequest(",
                    "atomicIncU64Relaxed(&state->fragment_drops)",
                    "packetAffinityForward(state->input_affinity, l, buf)"),
                   "PTC validates and rejects fragments before assigning its consumer worker")
     owner_body = function_body("tunnels/PacketsToConnection/upstream/payload.c",
                                "ptcTunnelUpstreamPayloadAfterAffinity")
     require_order(owner_body,
-                  ("atomicLoadRelaxed(&state->stopping)", "wwLwipRuntimeGet(lineGetWID(l))",
-                   "wwLwipEngineEnter(engine, &previous)", "atomicLoadRelaxed(&state->stopping)",
+                  ("! ptcTunnelAccepting(t)", "wwLwipRuntimeGet(lineGetWID(l))",
+                   "wwLwipEngineEnter(engine, &previous)", "! ptcTunnelAccepting(t)",
                    "processV4(t, l, buf)"),
                   "PTC dispatch continuation rechecks admission before its flow owner's engine")
     ptc_stop = function_body("tunnels/PacketsToConnection/instance/stop.c", "ptcTunnelOnWorkerStop")

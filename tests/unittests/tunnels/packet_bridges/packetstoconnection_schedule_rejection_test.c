@@ -179,11 +179,7 @@ static void ptcFixtureSetup(ptc_fixture_t *fixture)
     state->max_pending_entries       = kPtcMaxPendingEntries;
     state->pending_delivery_headroom = wwLwipBridgePendingDeliveryHeadroom(kRamProfileS1Memory);
     twfRequire(state->owned_lines != NULL, "failed to allocate the PTC owner registry");
-    atomic_init(&state->stopping, false);
-    quiescenceGateInit(&state->output_gate);
-    quiescenceGateInit(&state->next_gate);
-    twfRequire(quiescenceGateOpen(&state->output_gate), "failed to open the PTC output gate");
-    twfRequire(quiescenceGateOpen(&state->next_gate), "failed to open the PTC next-callback gate");
+    atomic_init(&state->accepting, true);
 
     fixture->line = lineCreateForTunnel(fixture->ptc, 0);
 
@@ -1172,7 +1168,7 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
         else
         {
             if (settlement == 4)
-                quiescenceGateClose(&((ptc_tstate_t *) tunnelGetState(fixture.ptc))->output_gate);
+                ptcTunnelOnQuiesceRequest(fixture.ptc, wwLifecycleProcessShutdown());
             output_callback(&fixture.env.worker, fixture.ptc, output_buffer, output_metadata);
             if (delayed)
             {
@@ -1181,7 +1177,7 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
                 if (settlement == 6)
                     epoch++;
                 if (settlement == 7)
-                    quiescenceGateClose(&state->output_gate);
+                    ptcTunnelOnQuiesceRequest(fixture.ptc, wwLifecycleProcessShutdown());
                 for (unsigned i = 0; i < 4; ++i)
                     discard wloopProcessEvents(fixture.env.loop, 0);
                 twfRequire(! wloopDeferPending(&route.output_wake) && route.output_count == 0 &&
@@ -1193,11 +1189,11 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
     twfRequire(output_deliveries == ((certified || settlement == 0 || settlement == 5) ? 1 : 0),
                "wrong delivery count");
     twfRequireNoLeakedBuffers();
-    quiescenceGateClose(&state->output_gate);
+    ptcTunnelOnQuiesceRequest(fixture.ptc, wwLifecycleProcessShutdown());
     enterEngine();
-    twfRequire(ptcNetifOutput(&netif, &head, NULL) == ERR_IF, "closed output gate accepted work");
+    twfRequire(ptcNetifOutput(&netif, &head, NULL) == ERR_IF, "PTC accepted output after quiesce request");
     leaveEngine();
-    twfRequire(g_twf_buffers.total_acquired == 1, "closed gate allocated a buffer");
+    twfRequire(g_twf_buffers.total_acquired == 1, "PTC allocated an output buffer after quiesce request");
     tunnelCloseFrom(fixture.ptc, fixture.line);
     fixture.line = NULL;
     ptcFixtureTeardown(&fixture);

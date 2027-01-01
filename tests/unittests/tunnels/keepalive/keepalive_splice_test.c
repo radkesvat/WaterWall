@@ -9,6 +9,7 @@
 #include "fixtures/failure/tunnel_line_failure_harness.h"
 #include "fixtures/managed_lines.h"
 #include "fixtures/protocols/splice_source.h"
+#include "fixtures/worker_shutdown.h"
 #include "loggers/network_logger.h"
 #include "tunnel_admission.h"
 #include "tunnel_dispatch.h"
@@ -368,6 +369,13 @@ static void setup(void)
     setupWithSettings(NULL);
 }
 
+static void quiesceWorker(void)
+{
+    twfBeginWorkerQuiesce(&env.worker);
+    node->onWorkerQuiesce(node, 0, wwLifecycleProcessShutdown());
+    twfDrainWorkerDispatch(&env.worker);
+}
+
 static void teardown(void)
 {
     if (lineIsAlive(line))
@@ -375,6 +383,8 @@ static void teardown(void)
     twfRequireLineStateZeroed(line, node, "KeepAlive retained line state");
     twfRequireEqualU32(twfLineRefCount(line), 1, "KeepAlive leaked line references");
     twfReleaseObservedLine(line);
+    if (! wloopIsQuiescing(env.loop))
+        quiesceWorker();
     twfRequireNoLeakedBuffers();
     twfChainDestroy(chain);
     tunnelDestroy(prev);
@@ -382,7 +392,6 @@ static void teardown(void)
 #ifdef TEST_KEEPALIVE_SERVER
     tunnelDestroy(node);
 #else
-    keepaliveclientTunnelOnWorkerQuiesce(node, 0, wwLifecycleProcessShutdown());
     keepaliveclientTunnelDestroy(node, wwLifecycleProcessShutdown());
 #endif
     cJSON_Delete(metadata.node_settings_json);
@@ -1093,8 +1102,7 @@ static void testDeferredReader(void)
                    "queued frames lost their FIFO position");
         if (mode == kStop)
         {
-            tunnelDispatchQuiesce(&env.worker);
-            tunnelDispatchDrain(&env.worker);
+            quiesceWorker();
         }
         else
         {

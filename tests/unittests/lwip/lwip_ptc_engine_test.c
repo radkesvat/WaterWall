@@ -758,6 +758,7 @@ int main(void)
         nodes[i].node_settings_json = cJSON_Parse("{\"fake-dns\":{\"cache-size\":2,\"ttl\":0}}");
         f->ptc                      = ptcTunnelCreate(&nodes[i]);
         CHECK(f->ptc);
+        CHECK(! ptcTunnelAccepting(f->ptc));
         CHECK(((ptc_tstate_t *) tunnelGetState(f->ptc))->pending_delivery_headroom == 4U * 1024U * 1024U);
 #ifdef PTC_SOURCE_SCOPE_FIXTURE
         if (i == 0)
@@ -814,8 +815,6 @@ int main(void)
         ptcTunnelOnQuiesceRequest(fixtures[i].ptc, wwLifecycleProcessShutdown());
     workerPerformQuiesce(getWorker(0), wwLifecycleProcessShutdown());
     CHECK(workerWaitForPhase(getWorker(1), kWorkerLifecycleQuiesced, 5000));
-    for (unsigned i = 0; i < 2; ++i)
-        ptcTunnelOnQuiesceWait(fixtures[i].ptc, wwLifecycleProcessShutdown());
     for (wid_t i = 0; i < 2; ++i)
         CHECK(workerRequestDrain(getWorker(i)));
     workerPerformDrain(getWorker(0), wwLifecycleProcessShutdown());

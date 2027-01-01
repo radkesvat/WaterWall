@@ -11,7 +11,6 @@ typedef struct reverseclient_worker_state_s
     reverseclient_pair_t  *owned_pairs;
     local_idle_table_t    *spare_deadlines;
     spare_refill_t         refill;
-    bool                   stopping;
 } reverseclient_worker_state_t;
 
 typedef struct reverseclient_tstate_s

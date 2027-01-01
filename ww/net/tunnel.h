@@ -176,7 +176,8 @@ struct tunnel_s
     TunnelStatusCb onStart;
     // Main thread: close admission and request producer stop without blocking; preserve resources needed for drain.
     TunnelLifecycleCb onQuiesceRequest;
-    // Each owner worker: detach its timers, watchers, and callback sources before acknowledging quiescence.
+    // Each owner worker: ordinary dispatch is closed and managed wakes are revoked.
+    // Detach independent timers, watchers and callback sources before acknowledging quiescence.
     TunnelWorkerLifecycleCb onWorkerQuiesce;
     // Main thread, after all workers quiesce: join or detach external producers; preserve resources needed for drain.
     TunnelLifecycleCb onQuiesceWait;

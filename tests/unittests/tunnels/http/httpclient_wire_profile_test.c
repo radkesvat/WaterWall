@@ -366,25 +366,22 @@ static void teardown(fixture_t *f)
 
 static void caseOwnedTransportInitAfterWorkerStop(bool split)
 {
-    twfSetCase(split ? "HttpClient refuses split creation after component WorkerStop"
-                     : "HttpClient refuses HTTP/2 carrier creation after component WorkerStop");
+    twfSetCase(split ? "late Init after worker Stop cannot create HTTP split transports"
+                     : "late Init after worker Stop cannot create an HTTP/2 carrier");
     fixture_t f;
     setupFixture(&f,
                  split ? "{\"host\":\"unit.test\",\"http-version\":1,\"http1-mode\":\"split\"}"
                        : "{\"host\":\"unit.test\",\"http-version\":2,\"stay-alive\":true}");
-    /* Exercise component refusal while WW can still admit Init. */
-    f.http->onWorkerStop(f.http, 0, wwLifecycleProcessShutdown());
+    httpTestStopWorker(f.http, wwLifecycleProcessShutdown());
     tunnelNextUpstreamInit(f.prev, f.line);
     httpclient_tstate_t *ts = tunnelGetState(f.http);
-    twfRequire(! lineIsAlive(f.line) && f.carrier == NULL && f.trace.next_init == 0 && f.trace.next_finish == 0 &&
-                   f.trace.prev_finish == 1 && ! f.line->aborting && ts->workers[0].owned_lines == NULL,
-               "late Init published a transport after component Stop");
+    twfRequire(lineCanStartWork(f.line, f.prev) && ! lineTunnelIsAttached(f.line, f.http) && ! f.carrier &&
+                   ! ts->workers[0].owned_lines && ! f.trace.next_init && ! f.trace.next_finish &&
+                   ! f.trace.prev_finish,
+               "late Init attached HTTP, created a transport or delivered Finish");
+    tunnelFailLine(f.prev, f.line);
+    twfRequire(! lineIsAlive(f.line) && ! f.trace.prev_finish, "source cleanup fabricated Finish");
     f.carrier = f.line;
-    wloopRequestQuiesce(f.env.loop);
-    tunnelDispatchQuiesce(getCurrentWorker());
-    wloopQuiesceNormalWork(f.env.loop);
-    tunnelDispatchDrain(getCurrentWorker());
-    f.http->onWorkerStop(f.http, 0, wwLifecycleProcessShutdown());
     teardown(&f);
 }
 
@@ -1449,10 +1446,7 @@ static void caseHttp2ClosingAdmission(bool refuse)
                        lineHasCloseDeadline(f.line) && wloopQuiesceRequested(f.env.loop) &&
                        ! wloopIsQuiescing(f.env.loop),
                    "a stop request interrupted an admitted close");
-        tunnelDispatchQuiesce(getCurrentWorker());
-        wloopQuiesceNormalWork(f.env.loop);
-        tunnelDispatchDrain(getCurrentWorker());
-        f.http->onWorkerStop(f.http, 0, wwLifecycleProcessShutdown());
+        httpTestStopWorker(f.http, wwLifecycleProcessShutdown());
     }
     twfRequire(f.line->aborting && ! f.end_streams, "failed closing registration sent a stream ending");
     requireCarrierClosed(&f, 0);
@@ -1686,12 +1680,7 @@ static void caseHttp2ShutdownCancelsDrain(bool draining)
     setupBlockedUploadMode(&f, true);
     if (draining)
         finishApplication(&f);
-    wloopRequestQuiesce(f.env.loop);
-    tunnelDispatchQuiesce(getCurrentWorker());
-    wloopQuiesceNormalWork(f.env.loop);
-    f.http->onWorkerQuiesce(f.http, 0, NULL);
-    tunnelDispatchDrain(getCurrentWorker());
-    f.http->onWorkerStop(f.http, 0, NULL);
+    httpTestStopWorker(f.http, wwLifecycleProcessShutdown());
     requireCarrierClosed(&f, 0);
     twfRequire(! f.trace.prev_finish && f.line->aborting == ! draining && ! lineIsAlive(f.line),
                "shutdown reflected Finish toward a detached application or left an active application alive");
@@ -1736,12 +1725,7 @@ static void caseHttp2StayAliveShutdown(void)
     setupDetachedHttp2(&f);
     peerStartResponse(&f, true);
     twfRequire(lineIsAlive(f.carrier), "clean response END_STREAM prematurely closed the session");
-    wloopRequestQuiesce(f.env.loop);
-    tunnelDispatchQuiesce(getCurrentWorker());
-    wloopQuiesceNormalWork(f.env.loop);
-    f.http->onWorkerQuiesce(f.http, 0, NULL);
-    tunnelDispatchDrain(getCurrentWorker());
-    f.http->onWorkerStop(f.http, 0, NULL);
+    httpTestStopWorker(f.http, wwLifecycleProcessShutdown());
     requireCarrierClosed(&f, 0);
     twfRequire(f.trace.prev_finish == 0, "worker stop notified a detached application");
     teardown(&f);

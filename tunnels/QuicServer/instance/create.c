@@ -27,7 +27,6 @@ tunnel_t *quicserverTunnelCreate(node_t *node)
     }
 
     t->onQuiesceRequest           = quicserverTunnelOnQuiesceRequest;
-    t->onWorkerQuiesce            = quicserverTunnelOnWorkerQuiesce;
     t->onWorkerStop               = quicserverTunnelOnWorkerStop;
     t->onDestroy                  = quicserverTunnelDestroy;
     t->separate_input_lines       = true;

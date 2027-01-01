@@ -40,19 +40,11 @@ static void ctpEmitRecoveryPacketCleanup(void *arg1, void *arg2, void *arg3, wor
 static void ctpEmitPacketOnWorkerClass(worker_t *worker, tunnel_t *t, sbuf_t *buf, ctp_handoff_budget_t *budget,
                                        bool recovery)
 {
-    const size_t charge      = sbufGetAllocationCharge(buf);
-    line_t      *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), worker->wid);
-    if (UNLIKELY(packet_line == NULL || ctpTunnelIsStopping(t)))
+    ctpReleaseOutput(budget, recovery, sbufGetAllocationCharge(buf));
+    line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), worker->wid);
+    if (UNLIKELY(packet_line == NULL || ! ctpTunnelAccepting(t)))
     {
         sbufDestroy(buf);
-        ctpReleaseOutput(budget, recovery, charge);
-        return;
-    }
-
-    ctpReleaseOutput(budget, recovery, charge);
-    if (UNLIKELY(! ctpNextGateEnter(t)))
-    {
-        bufferpoolReuseBuffer(lineGetBufferPool(packet_line), buf);
         return;
     }
 
@@ -70,8 +62,6 @@ static void ctpEmitPacketOnWorkerClass(worker_t *worker, tunnel_t *t, sbuf_t *bu
     }
     lineUnref(packet_line);
 #endif
-
-    ctpNextGateLeave(t);
 }
 
 static void ctpEmitPacketOnWorker(void *worker, void *arg1, void *arg2, void *arg3)
@@ -157,11 +147,8 @@ err_t ctpNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
     assert(currentThreadOwnsWorker(ctx->wid));
     assert(ctx->engine == wwLwipEngineCurrent());
 
-    /*
-     * Owner teardown may emit while detaching objects; the stopping gate
-     * prevents publication after node admission closes.
-     */
-    if (UNLIKELY(atomicLoadRelaxed(&ts->stopping)))
+    // Detaching stack objects can still emit packets during owner teardown.
+    if (UNLIKELY(! ctpTunnelAccepting(t)))
     {
         return ERR_IF;
     }

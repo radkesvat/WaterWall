@@ -7,18 +7,12 @@
 
 typedef struct kcpclient_session_s kcpclient_session_t;
 
-typedef struct kcpclient_worker_s
-{
-    kcpclient_session_t *sessions;
-    bool                 quiescing;
-} kcpclient_worker_t;
-
 typedef struct kcpclient_tstate_s
 {
-    kcp_options_t       options;
-    atomic_bool         stopping;
-    wid_t               workers_count;
-    kcpclient_worker_t *workers;
+    kcp_options_t         options;
+    atomic_bool           stopping;
+    wid_t                 workers_count;
+    kcpclient_session_t **sessions; // Per-worker lists include detached transports.
 } kcpclient_tstate_t;
 
 /* Application lines are borrowed; transport lines are created and owned here. */

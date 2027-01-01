@@ -6,9 +6,6 @@ bool udpconnectorLinestateInitialize(udpconnector_lstate_t *ls, tunnel_t *t, lin
 {
     *ls                           = (udpconnector_lstate_t) {.tunnel = t, .line = line};
     udpconnector_worker_t *worker = udpconnectorLineWorker(t, line);
-    if (worker->quiescing)
-        return false;
-
     if (worker->idle_table == NULL)
     {
         worker->idle_table = localIdleTableTryCreate(getWorkerLoop(lineGetWID(line)));

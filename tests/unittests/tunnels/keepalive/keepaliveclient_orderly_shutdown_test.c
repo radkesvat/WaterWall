@@ -11,6 +11,7 @@
 #include "KeepAliveClient/interface.h"
 #include "KeepAliveClient/structure.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/worker_shutdown.h"
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "wloop_internal.h"
@@ -154,12 +155,22 @@ static void fixtureSetup(fixture_t *fixture)
     fixture->chain = bindFixture(fixture->owner, fixture->client, fixture->next);
 }
 
+static void quiesceClients(tunnel_t *const *clients, unsigned count)
+{
+    worker_t *worker = getCurrentWorker();
+    twfBeginWorkerQuiesce(worker);
+    for (unsigned i = 0; i < count; ++i)
+        keepaliveclientTunnelOnWorkerQuiesce(clients[i], worker->wid, wwLifecycleProcessShutdown());
+    twfDrainWorkerDispatch(worker);
+}
+
 static void fixtureTeardown(fixture_t *fixture)
 {
     for (wid_t wid = 0; wid < kTestWorkerCount; ++wid)
     {
         discard tosSetCurrentWorker(wid);
-        keepaliveclientTunnelOnWorkerQuiesce(fixture->client, wid, wwLifecycleProcessShutdown());
+        if (! wloopIsQuiescing(g_env.loops[wid]))
+            quiesceClients(&fixture->client, 1);
     }
     twfRequireNoLeakedBuffers();
     tosRequireNoProcessApiCall();
@@ -198,11 +209,11 @@ static void caseEmbeddedWorkerStateAllocation(void)
     for (wid_t wid = 0; wid < kTosMaxWorkers; ++wid)
     {
         keepaliveclient_worker_state_t *state = &ts->worker_states[wid];
-        twfRequire(state->idle_table == NULL && state->active_lines == 0 && ! state->quiesced,
+        twfRequire(state->idle_table == NULL && state->active_lines == 0,
                    "embedded worker slot was not zero initialized");
         twfRequire(wloopNTimers(g_env.loops[wid]) == 0, "constructor created an idle timer eagerly");
         discard tosSetCurrentWorker(wid);
-        keepaliveclientTunnelOnWorkerQuiesce(t, wid, wwLifecycleProcessShutdown());
+        quiesceClients(&t, 1);
     }
     keepaliveclientTunnelDestroy(t, wwLifecycleProcessShutdown());
     tosRequireNoProcessApiCall();
@@ -255,14 +266,12 @@ static void caseIdleTableAdmissionClosed(void)
     wloopInvokeNormalCallback(loop, deliverEst, &context);
     twfRequire(g_quiescing_loop == NULL && ! wloopIsQuiescing(loop), "stop request revoked the admitted Est callback");
     twfRequire(owner->est_count == 1 && lineIsAlive(l), "admitted Est did not finish normally");
-    twfRequire(! ts->worker_states[0].quiesced && ts->worker_states[0].active_lines == 1 &&
-                   ts->worker_states[0].idle_table != NULL && ls->ping_item != NULL && ls->pong_deadline_item == NULL &&
-                   wloopNTimers(loop) == 1,
+    twfRequire(ts->worker_states[0].active_lines == 1 && ts->worker_states[0].idle_table != NULL &&
+                   ls->ping_item != NULL && ls->pong_deadline_item == NULL && wloopNTimers(loop) == 1,
                "admitted Est did not publish its timer for owner cleanup");
 
-    wloopBeginQuiesce(loop);
     lineRef(l);
-    keepaliveclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
+    quiesceClients(&fixture.client, 1);
     tunnelCloseFrom(fixture.owner, l);
     next_state_t *next = tunnelGetState(fixture.next);
     twfRequire(l->aborting && ! lineIsAlive(l) && next->finish_count == 0 && owner->finish_count == 0 &&
@@ -303,7 +312,7 @@ static void caseReentrantClose(bool close_current)
     if (! close_current)
     {
         twfRequireEqualU32(twfLineRefCount(first), 1, "idle callback leaked its current-line reference");
-        keepaliveclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
+        quiesceClients(&fixture.client, 1);
         twfRequire(ts->worker_states[0].idle_table != NULL &&
                        localidletableTestIsQuiesced(ts->worker_states[0].idle_table),
                    "quiescence destroyed a table before borrowed lines drained");
@@ -321,8 +330,11 @@ static void caseQuiescenceBeforeEst(void)
     line_t                   *l  = fixtureCreateLine(&fixture, false);
     keepaliveclient_tstate_t *ts = tunnelGetState(fixture.client);
     twfRequire(ts->worker_states[0].idle_table == NULL, "Init created a timer before Est");
-    keepaliveclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
+    quiesceClients(&fixture.client, 1);
     tunnelPrevDownstreamEst(fixture.next, l);
+    const owner_state_t            *owner = tunnelGetState(fixture.owner);
+    const keepaliveclient_lstate_t *ls    = lineGetState(l, fixture.client);
+    twfRequire(! ls->established && ! owner->est_count, "worker admitted Est after quiescence");
     twfRequire(ts->worker_states[0].idle_table == NULL && wloopNTimers(g_env.loops[0]) == 0,
                "late Est recreated a timer after quiescence");
     next_state_t *next = tunnelGetState(fixture.next);
@@ -415,9 +427,14 @@ static void caseWorkerAndInstanceIsolation(void)
             next_state_t *output = tunnelGetState(nexts[instance]);
             twfRequireEqualU32(
                 output->worker_payload_counts[wid], 5, "idle table lost a survivor or revisited a closed line");
-            /* Exercise cleanup both before and after this tunnel's quiescence hook. */
-            if (wid == 0)
-                keepaliveclientTunnelOnWorkerQuiesce(client, wid, wwLifecycleProcessShutdown());
+        }
+
+        // Drain the first worker's borrowers during shutdown and the other's before shutdown.
+        if (wid == 0)
+            quiesceClients(clients, kInstances);
+        for (unsigned instance = 0; instance < kInstances; ++instance)
+        {
+            tunnel_t *client = clients[instance];
             for (int i = 2; i >= 0; i -= 2)
             {
                 line_t *l = lines[instance][wid][i];
@@ -427,7 +444,12 @@ static void caseWorkerAndInstanceIsolation(void)
                 twfRequireLineStateZeroed(l, client, "closed line retained KeepAlive state");
                 twfReleaseObservedLine(l);
             }
-            keepaliveclientTunnelOnWorkerQuiesce(client, wid, wwLifecycleProcessShutdown());
+        }
+        if (wid != 0)
+            quiesceClients(clients, kInstances);
+        for (unsigned instance = 0; instance < kInstances; ++instance)
+        {
+            const keepaliveclient_worker_state_t *state = &states[instance]->worker_states[wid];
             twfRequire(state->idle_table == NULL && state->active_lines == 0, "quiesced owner drain retained a table");
             if (wid == 0)
             {

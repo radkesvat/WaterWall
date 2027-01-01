@@ -386,7 +386,7 @@ int main(void)
     awaitCleanup();
 
     require(! applicationShutdownWasRequested() && requestProgramShutdown(0), "unexpected shutdown");
-    globalstateRunShutdownSequence();
+    require(globalstateRunShutdownSequence(), "main thread failed to claim shutdown");
     twfChainDestroy(chain);
     wrapper->onDestroy(wrapper, wwLifecycleProcessShutdown());
     tunnelDestroy(peers);

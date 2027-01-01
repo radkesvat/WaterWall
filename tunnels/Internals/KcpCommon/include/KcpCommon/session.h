@@ -122,7 +122,9 @@ void kcpSessionInput(kcp_session_t *session, sbuf_t *packet);
 void kcpSessionAppFinish(kcp_session_t *session, uint64_t submitted_ms);
 void kcpSessionAbort(kcp_session_t *session, kcp_result_t result);
 void kcpSessionTick(kcp_session_t *session, uint64_t now);
-void kcpSessionQuiesce(kcp_session_t *session);
+/* Worker quiescence has closed dispatch and canceled managed wakes.
+ * Disarm the raw engine timer. Only abort and release remain after this point. */
+void kcpSessionDisarmTimer(kcp_session_t *session);
 bool kcpSessionIsAlive(const kcp_session_t *session);
 bool kcpSessionIsReady(const kcp_session_t *session);
 /* At carrier Finish only. The endpoint must also check for writes still in WW. */

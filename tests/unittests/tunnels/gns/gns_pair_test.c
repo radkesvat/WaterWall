@@ -8,7 +8,7 @@
  * service thread and reads its own clock, so the test runs in real time and waits with deadlines. Covers line
  * ownership and context, transfer, Est mapping, every Finish path,
  * Pause/Resume composition, the admission deadline, worker shutdown with and without a finished handshake, and
- * constructor errors. Every case starts and stops the library, and the whole list runs on two runtimes in one
+ * constructor errors. Every case starts and stops the library, and the whole list runs twice in one
  * process. */
 
 #include "GnsClient/interface.h"
@@ -637,62 +637,7 @@ static void sendChunks(unsigned direction, int count)
     }
 }
 
-static void requireRetired(line_t *line, tunnel_t *tunnel, const char *message)
-{
-    if (line == NULL)
-    {
-        return;
-    }
-    gnsRequire(! lineIsAlive(line), message);
-    gnsRequire(! lineTunnelIsAttached(line, tunnel), "participant survived close");
-    twfReleaseObservedLine(line);
-}
-
-static void teardown(void)
-{
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    active->client->onQuiesceRequest(active->client, context);
-    active->server->onQuiesceRequest(active->server, context);
-    active->client->onWorkerQuiesce(active->client, 0, context);
-    active->server->onWorkerQuiesce(active->server, 0, context);
-    active->client->onQuiesceWait(active->client, context);
-    active->server->onQuiesceWait(active->server, context);
-    if (active->app != NULL && lineIsAlive(active->app))
-    {
-        tunnelCloseFrom(active->source, active->app);
-        gnsRequire(! lineCanStartWork(active->app, active->source), "owner still accepts new work after close");
-    }
-    if (active->carrier != NULL && lineIsAlive(active->carrier))
-    {
-        tunnelCloseFrom(active->wire, active->carrier);
-        gnsRequire(! lineIsAlive(active->carrier), "owner close did not retire both participants");
-    }
-    active->client->onWorkerStop(active->client, 0, context);
-    active->server->onWorkerStop(active->server, 0, context);
-    for (size_t i = 0; i < active->count_packets; ++i)
-    {
-        bufferpoolReuseBuffer(getWorkerBufferPool(0), active->queue[i].buffer);
-    }
-    requireRetired(active->app, active->client, "the application line survived cleanup");
-    requireRetired(active->transport, active->client, "the client's owned carrier survived cleanup");
-    requireRetired(active->service_line, active->server, "the server's owned service line survived cleanup");
-    requireRetired(active->carrier, active->server, "the borrowed carrier survived its owner's cleanup");
-    /* Destroying the last GNS tunnel stops the library and its thread. */
-    twfChainDestroy(active->chain);
-    tunnel_t *tunnels[] = {active->source, active->client, active->wire, active->server, active->service};
-    for (unsigned i = 0; i < ARRAY_SIZE(tunnels); ++i)
-    {
-        tunnels[i]->onDestroy(tunnels[i], context);
-    }
-    for (unsigned i = 0; i < ARRAY_SIZE(active->nodes); ++i)
-    {
-        cJSON_Delete(active->nodes[i].node_settings_json);
-        memoryFree(active->nodes[i].type);
-    }
-    active = NULL;
-    /* Wakes that were on their way to the sessions find them gone. */
-    gnsTestStep();
-}
+static void teardown(void);
 
 static bool serviceOpened(void)
 {
@@ -1334,64 +1279,6 @@ static void caseAdmissionDeadline(void)
     teardown();
 }
 
-/* Worker stop while the native handshake is in flight: the client waits for an answer to its first packet, and
- * the server has answered a carrier that has no service line yet. */
-static void stopDuringHandshake(bool before_start)
-{
-    static fixture_t fixture;
-    setup(&fixture, kDefaultSettings);
-    fixture.hold_wire = true;
-    openApp();
-    gnsRequire(fixture.transport != NULL && fixture.carrier != NULL, "the client did not open its carrier");
-    if (before_start)
-    {
-        gnsRequire(! wireHasPacket(), "native handshake preceded feedback on carrier Init");
-        const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-        fixture.client->onWorkerQuiesce(fixture.client, 0, context);
-        gnsTestStep();
-        gnsRequire(! wireHasPacket() && lineIsAlive(fixture.transport), "startup wake ran after quiesce");
-        fixture.client->onWorkerStop(fixture.client, 0, context);
-        gnsTestStep();
-        gnsRequire(! wireHasPacket() && ! lineIsAlive(fixture.transport) && fixture.transport_finishes == 1 &&
-                       fixture.app_finishes == 1,
-                   "stop lost the pre-start session");
-        teardown();
-        return;
-    }
-    gnsRequire(pumpUntil(wireHasPacket) && fixture.count_packets == 1 && fixture.queue[0].direction == 0,
-               "the client did not send exactly one first packet");
-    /* Give the server the packet and keep its answer on the wire. */
-    sbuf_t *request       = fixture.queue[0].buffer;
-    fixture.count_packets = 0;
-    tunnelNextUpstreamPayload(fixture.wire, fixture.carrier, request);
-    gnsRequire(pumpUntil(serverAnswered), "the server did not answer the client's first packet");
-    gnsRequire(fixture.service_inits == 0, "the server created a service line before the native handshake");
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    fixture.client->onQuiesceRequest(fixture.client, context);
-    fixture.server->onQuiesceRequest(fixture.server, context);
-    fixture.client->onWorkerQuiesce(fixture.client, 0, context);
-    fixture.server->onWorkerQuiesce(fixture.server, 0, context);
-    fixture.client->onQuiesceWait(fixture.client, context);
-    fixture.server->onQuiesceWait(fixture.server, context);
-    gnsRequire(twfComponentTimers(getWorkerLoop(0)) == timers_at_start,
-               "worker quiescence left a handshake timer attached");
-    fixture.client->onWorkerStop(fixture.client, 0, context);
-    fixture.server->onWorkerStop(fixture.server, 0, context);
-    gnsRequire(! lineIsAlive(fixture.transport) && fixture.transport_finishes == 1,
-               "the client's carrier survived a stop during the handshake");
-    gnsRequire(fixture.app_finishes == 1 && fixture.carrier_finishes == 1,
-               "a borrowed line's owner was not told at a stop during the handshake");
-    gnsRequire(fixture.service_inits == 0 && fixture.service_finishes == 0,
-               "a stop during the handshake created or finished a service line");
-    teardown();
-}
-
-static void caseWorkerStopDuringHandshake(void)
-{
-    stopDuringHandshake(true);
-    stopDuringHandshake(false);
-}
-
 static void caseConstructorErrors(void)
 {
     static const struct
@@ -1434,6 +1321,44 @@ static void caseConstructorErrors(void)
 }
 
 #include "fixtures/protocols/reliable_pair_cases.h"
+
+/* Worker stop while the native handshake is in flight: the client waits for an answer to its first packet, and
+ * the server has answered a carrier that has no service line yet. */
+static void stopDuringHandshake(bool before_start)
+{
+    static fixture_t fixture;
+    setup(&fixture, kDefaultSettings);
+    fixture.hold_wire = true;
+    openApp();
+    gnsRequire(fixture.transport != NULL && fixture.carrier != NULL, "the client did not open its carrier");
+    if (before_start)
+    {
+        gnsRequire(! wireHasPacket(), "native handshake preceded feedback on carrier Init");
+        gnsRequire(! list_empty(&getWorkerLoop(0)->deferred), "missing deferred GNS startup");
+        stopHandshake();
+        return;
+    }
+    gnsRequire(pumpUntil(wireHasPacket) && fixture.count_packets == 1 && fixture.queue[0].direction == 0,
+               "the client did not send exactly one first packet");
+    /* Give the server the packet and keep its answer on the wire. */
+    sbuf_t *request       = fixture.queue[0].buffer;
+    fixture.count_packets = 0;
+    tunnelNextUpstreamPayload(fixture.wire, fixture.carrier, request);
+    gnsRequire(pumpUntil(serverAnswered), "the server did not answer the client's first packet");
+    gnsRequire(fixture.service_inits == 0, "the server created a service line before the native handshake");
+    stopHandshake();
+}
+
+static void caseWorkerStopDuringHandshake(void)
+{
+    for (unsigned before_start = 0; before_start < 2; ++before_start)
+    {
+        gnsTestRuntimeStart();
+        timers_at_start = twfComponentTimers(getWorkerLoop(0));
+        stopDuringHandshake(before_start != 0);
+        gnsTestRuntimeStop();
+    }
+}
 
 static bool reverseDrained(void)
 {
@@ -1536,12 +1461,13 @@ static void casePeerCloseWhilePaused(void)
 
 int main(void)
 {
-    /* Two runtimes in one process: nothing of the first may be needed by, or left for, the second. */
+    /* Repeat the suite in one process. Each worker stop needs a fresh runtime. */
     for (int runtime = 0; runtime < 2; ++runtime)
     {
         gnsTestRuntimeStart();
         timers_at_start = twfComponentTimers(getWorkerLoop(0));
         TEST_RUN_CASE(caseIncompatibleOffers);
+        TEST_RUN_CASE(caseClosedEndpointAdmission);
         TEST_RUN_CASE(caseCarrierInitRefusal);
         TEST_RUN_CASE(caseCarrierResumeRevoked);
         TEST_RUN_CASE(caseFinishBehindSendGate);
@@ -1567,11 +1493,11 @@ int main(void)
         TEST_RUN_CASE(casePausedDuplex);
         TEST_RUN_CASE(casePeerCloseWhilePaused);
         TEST_RUN_CASE(caseAdmissionDeadline);
-        TEST_RUN_CASE(caseWorkerStopDuringHandshake);
         TEST_RUN_CASE(caseConstructorErrors);
         TEST_RUN_CASE(caseWorkerQuiescesBeforePortClosure);
         gnsRequire(twfComponentTimers(getWorkerLoop(0)) == 0, "a timer survived worker drain");
         gnsTestRuntimeStop();
+        TEST_RUN_CASE(caseWorkerStopDuringHandshake);
     }
     return 0;
 }

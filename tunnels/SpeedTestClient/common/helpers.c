@@ -975,7 +975,7 @@ void speedtestclientCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason
     const uint32_t            stream_id = ls->stream_id;
     speedtestclient_tstate_t *state     = tunnelGetState(t);
     speedtestclientDetachStream(state, l, stream_id);
-    if (ls->worker_cleanup || (reason == kLineCleanupAbort && wloopIsQuiescing(getCurrentWorkerLoop())))
+    if (reason == kLineCleanupAbort && wloopIsQuiescing(getCurrentWorkerLoop()))
     {
         speedtestclientLinestateDestroy(ls);
         return;

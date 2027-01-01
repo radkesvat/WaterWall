@@ -22,6 +22,7 @@
 
 #include "fixtures/failure/tunnel_orderly_shutdown_harness.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/worker_shutdown.h"
 #include "net/tunnel_dispatch.h"
 #include "wloop_internal.h"
 
@@ -183,15 +184,12 @@ static void fixtureSetup(packetstostream_fixture_t *fixture, bool sensitive_mode
 
 static void fixtureTeardown(packetstostream_fixture_t *fixture)
 {
-    wloopBeginQuiesce(getWorkerLoop(0));
-    tunnelDispatchQuiesce(getWorker(0));
+    twfBeginWorkerQuiesce(getWorker(0));
     packetstostreamTunnelOnWorkerQuiesce(fixture->p2s, 0, wwLifecycleProcessShutdown());
     twfRequire(fixture->worker_timer_slot[0] == NULL && fixture->timeout_timer_slot[0] == NULL,
                "worker quiescence retained a sensitive-mode timer");
 
-    workerMessagesCloseAdmission(getWorker(0));
-    workerMessagesCleanupPending(getWorker(0));
-    tunnelDispatchDrain(getWorker(0));
+    twfDrainWorkerDispatch(getWorker(0));
     packetstostreamTunnelOnWorkerStop(fixture->p2s, 0, wwLifecycleProcessShutdown());
     twfRequireLineStateZeroed(fixture->packet_line, fixture->p2s, "the owner retained packet state");
     twfRequireNoLeakedBuffers();
@@ -1184,12 +1182,11 @@ static void casePausedRecreationAfterRefusedPost(bool stop_before_retry)
 
     if (stop_before_retry)
     {
-        workerMessagesCloseAdmission(getWorker(0));
         twfRequire(wloopRequestQuiesce(getWorkerLoop(0)), "failed to request worker stop");
-        wloopBeginQuiesce(getWorkerLoop(0));
+        twfBeginWorkerQuiesce(getWorker(0));
         packetstostreamTunnelOnWorkerQuiesce(fixture.p2s, 0, wwLifecycleProcessShutdown());
         twfRequire(! wloopDeferPending(&ls->recreate_retry), "worker Quiesce retained the retry");
-        workerMessagesCleanupPending(getWorker(0));
+        twfDrainWorkerDispatch(getWorker(0));
         packetstostreamTunnelOnWorkerStop(fixture.p2s, 0, wwLifecycleProcessShutdown());
     }
 
@@ -1224,10 +1221,13 @@ static void caseWorkerStopClosesOwnedOutputLine(void)
     fixtureSetup(&fixture, true);
 
     lineRef(fixture.stream_line);
-    wloopBeginQuiesce(getWorkerLoop(0));
-    tunnelDispatchQuiesce(getWorker(0));
+    twfRequire(tunnelNotifyPending(fixture.p2s, fixture.stream_line, true, kNotifyPressure),
+               "expected a pending carrier pressure notification");
+    twfBeginWorkerQuiesce(getWorker(0));
+    twfRequire(! tunnelNotifyPending(fixture.p2s, fixture.stream_line, true, kNotifyPressure),
+               "dispatcher left carrier pressure pending before worker quiesce");
     packetstostreamTunnelOnWorkerQuiesce(fixture.p2s, 0, wwLifecycleProcessShutdown());
-    tunnelDispatchDrain(getWorker(0));
+    twfDrainWorkerDispatch(getWorker(0));
     packetstostreamTunnelOnWorkerStop(fixture.p2s, 0, wwLifecycleProcessShutdown());
 
     tosRequireNoProcessApiCall();

@@ -20,7 +20,7 @@ typedef line_t *(*gns_create_application_fn)(tunnel_t *t, line_t *carrier);
 tunnel_t *gnsEndpointCreate(node_t *node, session_side_t upstream, TunnelFlowRoutineInit init,
                             gns_create_application_fn create_application);
 
-/* Check worker admission and select the borrowed line's transport before creating a companion. */
+/* Check endpoint admission and select the borrowed line's transport before creating a companion. */
 bool gnsEndpointPrepareInit(tunnel_t *t, line_t *line, uint8_t transport);
 void gnsEndpointCopyCompanionContext(line_t *companion, const line_t *original, uint8_t protocol);
 

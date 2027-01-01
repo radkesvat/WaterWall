@@ -75,7 +75,6 @@ struct kcp_session_s
     bool               dirty : 1;
     bool               flush : 1;
     bool               dead : 1;
-    bool               quiesced : 1;
     bool               application_closed : 1;
     bool               local_finish : 1;
     bool               peer_closed : 1;
@@ -363,7 +362,7 @@ static sbuf_t *deliveryBuffer(buffer_pool_t *pool, size_t size)
 
 static bool emitOutput(kcp_session_t *s)
 {
-    if (s->dead || s->quiesced || kcp_packet_queue_t_is_empty(&s->output) || expire(s, sessionNow(s)) ||
+    if (s->dead || kcp_packet_queue_t_is_empty(&s->output) || expire(s, sessionNow(s)) ||
         kcp_packet_queue_t_is_empty(&s->output))
     {
         return true;
@@ -607,7 +606,7 @@ static void processApplication(kcp_session_t *s, sbuf_t *buffer)
 static void receiveRecords(kcp_session_t *s)
 {
     s->receive_pending = false;
-    while (! s->dead && ! s->quiesced)
+    while (! s->dead)
     {
         const uint64_t now = sessionNow(s);
         if (expire(s, now))
@@ -792,7 +791,7 @@ static bool hasKcpWork(const ikcpcb *kcp)
 
 static void armTimer(kcp_session_t *s, uint64_t now)
 {
-    if (s->timer == NULL || s->dead || s->quiesced || ! s->started)
+    if (s->timer == NULL || s->dead || ! s->started)
     {
         return;
     }
@@ -823,7 +822,7 @@ static void armTimer(kcp_session_t *s, uint64_t now)
 
 static void consumeWork(kcp_session_t *s)
 {
-    while (! s->dead && ! s->quiesced && ! kcp_work_queue_t_is_empty(&s->work))
+    while (! s->dead && ! kcp_work_queue_t_is_empty(&s->work))
     {
         const uint64_t now = sessionNow(s);
         if (expire(s, now))
@@ -892,7 +891,7 @@ static void updateKcp(kcp_session_t *s, uint64_t now)
 
 static void drive(kcp_session_t *s)
 {
-    if (s->driving || s->dead || s->quiesced || (s->callbacks.admit && ! s->callbacks.admit(s->user)))
+    if (s->driving || s->dead || (s->callbacks.admit && ! s->callbacks.admit(s->user)))
         return;
 
     kcpSessionRetain(s);
@@ -907,7 +906,7 @@ static void drive(kcp_session_t *s)
         if (s->ready || kcp_packet_queue_t_is_empty(&s->output))
             consumeWork(s);
         const uint64_t now = sessionNow(s);
-        if (s->dead || s->quiesced || expire(s, now))
+        if (s->dead || expire(s, now))
             break;
         if (s->ready)
             closeProgress(s, now);
@@ -937,16 +936,16 @@ static void drive(kcp_session_t *s)
         }
         if (s->started && ! emitOutput(s))
             break;
-        if (s->dead || s->quiesced)
+        if (s->dead)
             break;
         if (kcp_work_queue_t_is_empty(&s->work) && kcp_packet_queue_t_is_empty(&s->output))
             reconcilePressure(s);
-        if (s->dead || s->quiesced || ! s->started || (! s->client && ! s->ready))
+        if (s->dead || ! s->started || (! s->client && ! s->ready))
             break;
         if (kcp_work_queue_t_is_empty(&s->work) && ! (s->ready && s->dirty) && kcp_packet_queue_t_is_empty(&s->output))
             break;
     }
-    if (! s->dead && ! s->quiesced && ! s->pressure)
+    if (! s->dead && ! s->pressure)
         reconcilePressure(s);
     s->driving = false;
     if (! s->dead)
@@ -961,7 +960,7 @@ void kcpSessionContinue(void *session)
 
 static void queueWork(kcp_session_t *s, sbuf_t *buffer, bool wire)
 {
-    if (s->dead || s->quiesced || (! wire && s->application_closed))
+    if (s->dead || (! wire && s->application_closed))
     {
         bufferpoolReuseBuffer(s->config.pool, buffer);
     }
@@ -1000,7 +999,7 @@ void kcpSessionSend(kcp_session_t *s, sbuf_t *payload)
 {
     /* An outer call can copy its entire accepted input directly into KCP before
      * any callback. Only nested work needs the retained-buffer admission budget. */
-    if (! s->driving && ! s->dead && ! s->quiesced && ! s->application_closed && kcp_work_queue_t_is_empty(&s->work))
+    if (! s->driving && ! s->dead && ! s->application_closed && kcp_work_queue_t_is_empty(&s->work))
     {
         kcpSessionRetain(s);
         processApplication(s, payload);
@@ -1021,11 +1020,7 @@ void kcpSessionAppFinish(kcp_session_t *s, uint64_t submitted_ms)
 {
     assert(! s->local_finish);
     kcpSessionRetain(s);
-    if (s->quiesced)
-    {
-        kcpSessionAbort(s, kKcpAborted);
-    }
-    else if (! s->dead)
+    if (! s->dead)
     {
         beginClose(s, submitted_ms);
         s->local_finish = true;
@@ -1039,7 +1034,7 @@ void kcpSessionAppFinish(kcp_session_t *s, uint64_t submitted_ms)
 
 void kcpSessionStart(kcp_session_t *s)
 {
-    if (! s->dead && ! s->quiesced)
+    if (! s->dead)
     {
         s->started = true;
         s->dirty   = true;
@@ -1049,7 +1044,7 @@ void kcpSessionStart(kcp_session_t *s)
 
 void kcpSessionSetReady(kcp_session_t *s)
 {
-    if (! s->dead && ! s->quiesced)
+    if (! s->dead)
     {
         markReady(s);
         drive(s);
@@ -1059,16 +1054,16 @@ void kcpSessionSetReady(kcp_session_t *s)
 void kcpSessionTick(kcp_session_t *s, uint64_t now)
 {
     s->current_now = now;
-    if (! s->dead && ! s->quiesced && s->started)
+    if (! s->dead && s->started)
     {
         s->dirty = ! sendSettled(s);
         drive(s);
     }
 }
 
-void kcpSessionQuiesce(kcp_session_t *s)
+void kcpSessionDisarmTimer(kcp_session_t *s)
 {
-    s->quiesced = true;
+    assert(! s->driving);
     wtimerDeleteAndClear(&s->timer);
 }
 
@@ -1185,7 +1180,7 @@ bool kcpSessionCanFinishReader(const kcp_session_t *s)
 {
     // An ordered peer CLOSE proves that all preceding DATA left KCP.
     // An attached reader can still owe writes in the opposite direction.
-    if (! s->peer_closed || s->quiesced)
+    if (! s->peer_closed)
         return false;
     c_foreach(item, kcp_work_queue_t, s->work) if (! item.ref->wire && sbufGetLength(item.ref->buffer)) return false;
     return ! hasPendingData(&s->kcp->snd_queue) && ! hasPendingData(&s->kcp->snd_buf);

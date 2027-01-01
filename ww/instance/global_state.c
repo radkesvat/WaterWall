@@ -710,17 +710,15 @@ static void globalstateDestroyWorkersThatNeverStarted(wid_t first)
     }
 }
 
-void globalstateRunShutdownSequence(void)
+bool globalstateRunShutdownSequence(void)
 {
     assert((uint64_t) getTID() == GSTATE.main_thread_id);
 
     ww_lifecycle_context_t context;
-    if (! applicationShutdownGetSelectedContext(&context))
-    {
-        LOGF("Application shutdown has no selected lifecycle context");
-        abortProgramNow(1);
-    }
+    if (! applicationShutdownBeginCoordination(&context))
+        return false;
 
+    signalmanagerRetireWakeup();
     nodemanagerQuiesceRequest(&context);
     for (wid_t wid = 1; wid < getWorkersCount(); ++wid)
     {
@@ -790,6 +788,7 @@ void globalstateRunShutdownSequence(void)
         GSTATE.application_finalizer();
         GSTATE.application_finalizer = NULL;
     }
+    return true;
 }
 
 /*!

@@ -357,14 +357,19 @@ typedef struct ctp_tstate_s
     uint32_t          max_pending_bytes;
     uint32_t          pending_delivery_headroom;
 
-    quiescence_gate_t prev_gate;
-    quiescence_gate_t next_gate;
-    quiescence_gate_t packet_ingress_gate;
-    atomic_bool       stopping;
+    /* All delivery runs on event workers. Their quiescence barrier covers
+     * admitted callbacks, while this flag closes new work during a turn. */
+    atomic_bool       accepting;
     atomic_ullong     fragment_drops;
     bool              lwip_resources_destroyed;
     bool              flow_registry_initialized;
 } ctp_tstate_t;
+
+static inline bool ctpTunnelAccepting(tunnel_t *t)
+{
+    const ctp_tstate_t *state = tunnelGetState(t);
+    return atomicLoadExplicit(&state->accepting, memory_order_acquire);
+}
 
 /*
  * Resolver-side scratch filled by the prepare hook before DNS runs, so protocol
@@ -434,7 +439,6 @@ bool ctpTunnelDescribe(tunnel_t *t, topology_t *graph);
 void ctpTunnelOnPrepare(tunnel_t *t);
 void ctpTunnelOnStart(tunnel_t *t);
 void ctpTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void ctpTunnelOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context);
 void ctpTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
 void ctpTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
 bool ctpLoadSettings(ctp_tstate_t *ts, const cJSON *settings);
@@ -525,14 +529,7 @@ typedef enum ctp_flush_result_e
 
 ctp_flush_result_t ctpFlushPendingLocked(ctp_lstate_t *ls);
 void               ctpApplyWriteBackpressure(tunnel_t *t, line_t *l);
-bool               ctpTunnelIsStopping(tunnel_t *t);
 bool               ctpLineIsPacketLine(tunnel_t *t, line_t *l);
-bool               ctpPrevGateEnter(tunnel_t *t);
-void               ctpPrevGateLeave(tunnel_t *t);
-bool               ctpNextGateEnter(tunnel_t *t);
-void               ctpNextGateLeave(tunnel_t *t);
-bool               ctpPacketIngressGateEnter(tunnel_t *t);
-void               ctpPacketIngressGateLeave(tunnel_t *t);
 bool               ctpRequiredControlRefusedLocked(tunnel_t *t, ctp_lstate_t *ls, const char *operation);
 void               ctpDrainTerminalLinesOnCurrentWorker(tunnel_t *t, wid_t wid);
 void               ctpTerminalCancel(ctp_lstate_t *ls);

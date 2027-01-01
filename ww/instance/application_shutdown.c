@@ -1,6 +1,7 @@
 #include "application_shutdown.h"
 
 #include "global_state.h"
+#include "loggers/internal_logger.h"
 #include "managers/signal_manager.h"
 #include "worker.h"
 
@@ -9,12 +10,8 @@ struct application_shutdown_s
     wmutex_t                      mutex;
     application_shutdown_phase_e  phase;
     application_shutdown_reason_e reason;
-    ww_lifecycle_context_t        cleanup_context;
     int                           exit_code;
     bool                          runtime_committed;
-    bool                          cleanup_context_set;
-    bool                          status_frozen;
-    bool                          coordinator_claimed;
 };
 
 static application_shutdown_t *application_shutdown_gstate;
@@ -57,18 +54,37 @@ int applicationShutdownFatalStatusSnapshot(int fallback_exit_code)
     return recorded != 0 ? recorded : fallback_exit_code;
 }
 
-static void applicationShutdownArbitrateStatusLocked(application_shutdown_t *controller, int exit_code,
-                                                     application_shutdown_reason_e reason)
+/* Commit and the first accepted request take the same lock. Once Requested
+ * is published the commit decision cannot change, even during rollback. */
+static const ww_lifecycle_context_t *shutdownContextLocked(const application_shutdown_t *controller)
 {
-    if (! controller->status_frozen && controller->exit_code == 0 && exit_code != 0)
+    return controller->runtime_committed ? wwLifecycleProcessShutdown() : wwLifecycleStartupRollback();
+}
+
+static void raiseExitStatusLocked(application_shutdown_t *controller, int exit_code)
+{
+    if (controller->exit_code == 0 && exit_code != 0)
     {
         controller->exit_code = exit_code;
         applicationShutdownFatalStatusEscalate(exit_code);
     }
-    if (controller->reason == kApplicationShutdownReasonNone && reason != kApplicationShutdownReasonNone)
+}
+
+bool applicationShutdownBeginCoordination(ww_lifecycle_context_t *context)
+{
+    application_shutdown_t *controller = application_shutdown_gstate;
+    if (controller == NULL || context == NULL)
+        return false;
+
+    mutexLock(&controller->mutex);
+    const bool claimed = controller->phase == kApplicationShutdownRequested;
+    if (claimed)
     {
-        controller->reason = reason;
+        controller->phase = kApplicationShutdownClosingAdmissions;
+        *context          = *shutdownContextLocked(controller);
     }
+    mutexUnlock(&controller->mutex);
+    return claimed;
 }
 
 void applicationShutdownAdvancePhase(application_shutdown_phase_e phase)
@@ -77,10 +93,15 @@ void applicationShutdownAdvancePhase(application_shutdown_phase_e phase)
     assert(controller != NULL);
 
     mutexLock(&controller->mutex);
-    if (controller->phase < phase)
+    const application_shutdown_phase_e current = controller->phase;
+    if (UNLIKELY(phase < kApplicationShutdownQuiescingWorkers || phase > kApplicationShutdownDestroyingWorkers ||
+                 phase != current + 1))
     {
-        controller->phase = phase;
+        mutexUnlock(&controller->mutex);
+        LOGF("Invalid application shutdown transition from phase %d to %d", (int) current, (int) phase);
+        abortProgramNow(1);
     }
+    controller->phase = phase;
     mutexUnlock(&controller->mutex);
 }
 
@@ -93,15 +114,14 @@ bool applicationShutdownBeginFinalizing(application_shutdown_snapshot_t *snapsho
     }
 
     mutexLock(&controller->mutex);
-    if (controller->phase != kApplicationShutdownDestroyingWorkers || controller->status_frozen)
+    if (controller->phase != kApplicationShutdownDestroyingWorkers)
     {
         mutexUnlock(&controller->mutex);
         return false;
     }
     controller->phase         = kApplicationShutdownFinalizing;
-    controller->status_frozen = true;
     snapshot->reason          = controller->reason;
-    snapshot->cleanup_context = controller->cleanup_context;
+    snapshot->cleanup_context = *shutdownContextLocked(controller);
     snapshot->exit_code       = controller->exit_code;
     mutexUnlock(&controller->mutex);
     return true;
@@ -156,9 +176,9 @@ static application_shutdown_request_result_e applicationShutdownRequestInternal(
     mutexLock(&controller->mutex);
     if (controller->phase != kApplicationShutdownRunning)
     {
-        if (update_accepted_status)
+        if (update_accepted_status && controller->phase != kApplicationShutdownFinalizing)
         {
-            applicationShutdownArbitrateStatusLocked(controller, exit_code, reason);
+            raiseExitStatusLocked(controller, exit_code);
         }
         mutexUnlock(&controller->mutex);
         return kApplicationShutdownRequestAlreadyAccepted;
@@ -170,12 +190,11 @@ static application_shutdown_request_result_e applicationShutdownRequestInternal(
         return kApplicationShutdownRequestUnavailable;
     }
 
-    const ww_lifecycle_context_t *context =
-        controller->runtime_committed ? wwLifecycleProcessShutdown() : wwLifecycleStartupRollback();
     /* Shutdown lock order is controller, worker control_mutex, then loop
      * custom_events_mutex. Worker failure paths release control_mutex before
      * reporting into this controller. */
-    const worker_quiesce_request_result_e worker_result = workerInstallApplicationQuiesceRequest(&WORKERS[0], context);
+    const worker_quiesce_request_result_e worker_result =
+        workerInstallApplicationQuiesceRequest(&WORKERS[0], shutdownContextLocked(controller));
     if (worker_result == kWorkerQuiesceRequestUnavailable)
     {
         mutexUnlock(&controller->mutex);
@@ -189,10 +208,9 @@ static application_shutdown_request_result_e applicationShutdownRequestInternal(
     }
 #endif
 
-    applicationShutdownArbitrateStatusLocked(controller, exit_code, reason);
-    controller->cleanup_context     = *context;
-    controller->cleanup_context_set = true;
-    controller->phase               = kApplicationShutdownRequested;
+    controller->reason = reason;
+    raiseExitStatusLocked(controller, exit_code);
+    controller->phase = kApplicationShutdownRequested;
     mutexUnlock(&controller->mutex);
 
     if (worker_result == kWorkerQuiesceRequestAcceptedWakeDelivered)
@@ -229,10 +247,10 @@ bool applicationShutdownGetSelectedContext(ww_lifecycle_context_t *context)
     }
 
     mutexLock(&controller->mutex);
-    const bool selected = controller->cleanup_context_set;
+    const bool selected = controller->phase >= kApplicationShutdownRequested;
     if (selected)
     {
-        *context = controller->cleanup_context;
+        *context = *shutdownContextLocked(controller);
     }
     mutexUnlock(&controller->mutex);
     return selected;
@@ -327,33 +345,14 @@ bool applicationShutdownWasRequested(void)
 
 void applicationShutdownCoordinate(void)
 {
-    application_shutdown_t *controller = application_shutdown_gstate;
-    if (controller == NULL)
-    {
+    if (application_shutdown_gstate == NULL)
         return;
-    }
 
-    if (applicationShutdownGetPhase() == kApplicationShutdownRunning &&
-        applicationShutdownRequestTyped(1, kApplicationShutdownReasonWorkerFailure) ==
-            kApplicationShutdownRequestUnavailable)
-    {
+    // A loop stopped on its own needs a request. Preserve any verdict already accepted.
+    if (! applicationShutdownRequestPreservingAcceptedStatus(1, kApplicationShutdownReasonWorkerFailure))
         abortProgramNow(1);
-    }
-
-    mutexLock(&controller->mutex);
-    if (controller->coordinator_claimed)
-    {
-        mutexUnlock(&controller->mutex);
+    if (! globalstateRunShutdownSequence())
         return;
-    }
-    controller->coordinator_claimed = true;
-    assert(controller->phase != kApplicationShutdownRunning);
-    assert(controller->cleanup_context_set);
-    mutexUnlock(&controller->mutex);
-
-    signalmanagerRetireWakeup();
-    applicationShutdownAdvancePhase(kApplicationShutdownClosingAdmissions);
-    globalstateRunShutdownSequence();
 
     application_shutdown_snapshot_t snapshot;
     if (! signalmanagerArbitrateFinalization(&snapshot))

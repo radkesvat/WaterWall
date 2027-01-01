@@ -312,7 +312,7 @@ int main(void)
     nodeApiUnregister(&target);
     require(! nodeApiHasRegistration(&target) && nodeApiFind(&target, "stack-stats") == NULL,
             "unregister retained capacity operation");
-    globalstateRunShutdownSequence();
+    require(globalstateRunShutdownSequence(), "main thread failed to claim shutdown");
     destroyGlobalState();
     return 0;
 }

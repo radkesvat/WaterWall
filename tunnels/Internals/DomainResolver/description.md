@@ -786,10 +786,12 @@ never deliver DNS callbacks into the application's previous node.
 Persistent worker packet lines remain chain-owned.
 
 The resolver borrows application lines and owns the separate normal DNS lines.
-Owner-worker quiescence closes lookup admission, detaches readiness/timer roots
-and settles c-ares callbacks and retained references. Channel cleanup drains DNS
-lines while neighbors and pools remain alive. Worker stop releases the quiesced
-transport; final destruction releases configuration and private children.
+Once the owner loop closes normal admission, the provider cannot open
+or reuse a custom channel for a new lookup. Worker quiescence detaches
+readiness callbacks and timers and settles c-ares callbacks and retained
+references. Channel cleanup drains DNS lines while neighbors and pools
+remain alive. Worker Stop releases the transport. Final destruction
+releases configuration and private children.
 
 ### Node Metadata
 

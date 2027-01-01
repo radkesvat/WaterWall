@@ -8,12 +8,6 @@
 
 typedef struct gns_association_s gns_association_t;
 
-typedef struct gns_endpoint_worker_s
-{
-    gns_association_t *associations; /* every session root of this worker, including detached drains */
-    bool               quiescing;
-} gns_endpoint_worker_t;
-
 typedef struct gns_endpoint_tstate_s
 {
     gns_settings_t            settings; /* immutable after construction */
@@ -21,7 +15,7 @@ typedef struct gns_endpoint_tstate_s
     gns_create_application_fn create_application;
     quiescence_gate_t         port_admission;
     wid_t                     workers_count;
-    gns_endpoint_worker_t    *workers;
+    gns_association_t       **associations; /* Per worker, including detached drains. */
 } gns_endpoint_tstate_t;
 
 typedef struct gns_endpoint_lstate_s
@@ -83,9 +77,9 @@ static void endpointDetach(tunnel_t *t, line_t *line, line_cleanup_reason_t reas
     gnsSessionRelease(session);
 }
 
-static bool endpointAdmissionOpen(const gns_endpoint_tstate_t *ts, wid_t wid)
+static bool endpointAdmissionOpen(const gns_endpoint_tstate_t *ts)
 {
-    return quiescenceGateIsActive(&ts->port_admission) && ! ts->workers[wid].quiescing;
+    return quiescenceGateIsActive(&ts->port_admission);
 }
 
 /* Session callbacks. They run after the GNS call has returned. */
@@ -164,7 +158,7 @@ static void associationConnected(void *user)
     /* Keep this hook on the client too. sessionPoll rechecks staged input after the callback. */
     if (ts->upstream == kSessionCarrier)
         return;
-    if (! endpointAdmissionOpen(ts, a->wid))
+    if (! endpointAdmissionOpen(ts))
     {
         gnsSessionAbort(a->session, kGnsSessionAborted);
         return;
@@ -198,7 +192,7 @@ static void associationTerminal(void *user, gns_session_result_t result)
     }
     else
     {
-        ts->workers[a->wid].associations = a->next;
+        ts->associations[a->wid] = a->next;
     }
     if (a->next != NULL)
     {
@@ -273,13 +267,12 @@ static gns_association_t *associationCreate(tunnel_t *t, wid_t wid, line_t *appl
         memoryFree(a);
         return NULL;
     }
-    gns_endpoint_worker_t *worker = &ts->workers[wid];
-    a->next                       = worker->associations;
+    a->next = ts->associations[wid];
     if (a->next != NULL)
     {
         a->next->prev = a;
     }
-    worker->associations = a;
+    ts->associations[wid] = a;
     if (application != NULL)
         endpointAttach(a, application, kSessionApplication);
     endpointAttach(a, carrier, kSessionCarrier);
@@ -294,7 +287,7 @@ static void startClient(void *user)
     gns_association_t           *a       = user;
     const gns_endpoint_tstate_t *ts      = tunnelGetState(a->tunnel);
     line_t                      *carrier = a->carrier;
-    if (! a->client_start_pending || ! endpointAdmissionOpen(ts, a->wid) || ! tunnelCanSend(a->tunnel, carrier, true) ||
+    if (! a->client_start_pending || ! endpointAdmissionOpen(ts) || ! tunnelCanSend(a->tunnel, carrier, true) ||
         a->output.release_producer)
         return;
     // The carrier belongs to this association. Its Init can still be
@@ -327,9 +320,8 @@ static bool scheduleClientStart(gns_association_t *a)
 bool gnsEndpointPrepareInit(tunnel_t *t, line_t *line, uint8_t transport)
 {
     const gns_endpoint_tstate_t *ts  = tunnelGetState(t);
-    const wid_t                  wid = lineGetWID(line);
-    assert(lineIsOnCurrentWorker(line) && wid < ts->workers_count);
-    return endpointAdmissionOpen(ts, wid) && tunnelSelectAndPublishTransport(t, line, transport) != 0;
+    assert(lineIsOnCurrentWorker(line) && lineGetWID(line) < ts->workers_count);
+    return endpointAdmissionOpen(ts) && tunnelSelectAndPublishTransport(t, line, transport) != 0;
 }
 
 bool gnsEndpointStartClient(tunnel_t *t, line_t *application, line_t *carrier)
@@ -421,7 +413,7 @@ static void endpointProgress(tunnel_t *t, line_t *line)
 {
     gns_endpoint_lstate_t *ls = lineGetState(line, t);
     gns_association_t     *a  = ls->association;
-    if (! a->carrier || ! endpointAdmissionOpen(tunnelGetState(t), a->wid))
+    if (! a->carrier || ! endpointAdmissionOpen(tunnelGetState(t)))
         return;
     if (tunnelFinishIsDeferred(t, a->carrier))
     {
@@ -453,7 +445,7 @@ static void endpointApplicationFinish(tunnel_t *t, line_t *line)
     gns_session_t         *session = endpointTake(t, line);
     if (gnsSessionIsAlive(session))
     {
-        if (a->carrier == NULL || tunnelFinishIsDeferred(t, a->carrier) || ! endpointAdmissionOpen(ts, a->wid))
+        if (a->carrier == NULL || tunnelFinishIsDeferred(t, a->carrier) || ! endpointAdmissionOpen(ts))
             gnsSessionAbort(session, kGnsSessionAborted);
         else
         {
@@ -474,7 +466,7 @@ static void endpointCarrierFinish(tunnel_t *t, line_t *line)
         return;
     const gns_endpoint_tstate_t *ts          = tunnelGetState(t);
     line_t                      *application = a->application;
-    if (endpointAdmissionOpen(ts, a->wid) && application && tunnelDispatchAdmitCallback(application, t) &&
+    if (endpointAdmissionOpen(ts) && application && tunnelDispatchAdmitCallback(application, t) &&
         ! tunnelStreamReaderGone(t, application, a->output.upstream == kSessionApplication))
     {
         gnsSessionCarrierFinish(session);
@@ -501,13 +493,8 @@ static void endpointOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     discard                context;
     gns_endpoint_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
-    ts->workers[wid].quiescing = true;
-    for (gns_association_t *a = ts->workers[wid].associations; a != NULL; a = a->next)
-    {
-        sessionOutputCancel(&a->output, a->carrier, a->application);
-        tunnelWakeCancel(&a->start_wake);
+    for (gns_association_t *a = ts->associations[wid]; a != NULL; a = a->next)
         gnsSessionQuiesce(a->session);
-    }
 }
 
 static void endpointOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context)
@@ -519,12 +506,13 @@ static void endpointOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *con
 
 static void endpointOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
 {
-    endpointOnWorkerQuiesce(t, wid, context);
+    discard                context;
     gns_endpoint_tstate_t *ts = tunnelGetState(t);
+    assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
     /* Shutdown does not wait for graceful deadlines. Each abort removes its entry and closes both attached slots. */
-    while (ts->workers[wid].associations != NULL)
+    while (ts->associations[wid] != NULL)
     {
-        gnsSessionAbort(ts->workers[wid].associations->session, kGnsSessionAborted);
+        gnsSessionAbort(ts->associations[wid]->session, kGnsSessionAborted);
     }
 }
 
@@ -534,13 +522,13 @@ static void endpointOnDestroy(tunnel_t *t, const ww_lifecycle_context_t *context
     gns_endpoint_tstate_t *ts = tunnelGetState(t);
     for (wid_t wid = 0; wid < ts->workers_count; ++wid)
     {
-        if (UNLIKELY(ts->workers[wid].associations != NULL))
+        if (UNLIKELY(ts->associations[wid] != NULL))
         {
             LOGF("%s: session roots remain at destruction", tunnelGetNode(t)->type);
             abortProgramNow(1);
         }
     }
-    memoryFree(ts->workers);
+    memoryFree(ts->associations);
     gnsRuntimeRelease();
     tunnelDestroy(t);
 }
@@ -575,7 +563,7 @@ tunnel_t *gnsEndpointCreate(node_t *node, session_side_t upstream, TunnelFlowRou
         abortProgramNow(1);
     }
     ts->workers_count = getWorkersCount();
-    ts->workers       = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
+    ts->associations  = memoryAllocateZero(sizeof(*ts->associations) * ts->workers_count);
 
     sessionBindFlow(t,
                     ts->upstream,

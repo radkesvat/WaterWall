@@ -15,6 +15,8 @@
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
+static const ww_lifecycle_context_t kStopContext = {.scope        = kWwLifecycleProcessShutdown,
+                                                    .close_policy = kWwLifecycleCloseAbortive};
 static unsigned       created, prepared, started;
 static bool           fail_prepare;
 static unsigned       stop_phase;
@@ -85,6 +87,14 @@ static void probeStart(tunnel_t *tunnel)
         stop_requested = true;
 }
 
+static void probeDestroy(tunnel_t *tunnel, const ww_lifecycle_context_t *context)
+{
+    const ww_lifecycle_context_t *expected = fail_prepare ? wwLifecycleStartupRollback() : &kStopContext;
+    require(context->scope == expected->scope && context->close_policy == expected->close_policy,
+            "node destruction lost the owner's first Stop context or the rollback default");
+    tunnelDestroy(tunnel);
+}
+
 static tunnel_t *probeCreate(node_t *node)
 {
     require(prepared == 0 && started == 0, "a previous configuration started during topology construction");
@@ -96,6 +106,7 @@ static tunnel_t *probeCreate(node_t *node)
         tunnel->required_input_upstream = 12U << 20;
     tunnel->onPrepare = probePrepare;
     tunnel->onStart   = probeStart;
+    tunnel->onDestroy = probeDestroy;
     ++created;
     return tunnel;
 }
@@ -202,9 +213,12 @@ static void exerciseStartup(bool fail, unsigned stop, bool resolve_hint)
     require(started == expected_started, "startup failure or shutdown request started a later configuration");
     if (stop != 0)
         require(stop_requested, "shutdown fixture did not request its stop");
-    const ww_lifecycle_context_t context = {.scope        = kWwLifecycleProcessShutdown,
-                                            .close_policy = kWwLifecycleCloseAbortive};
-    nodemanagerStop(&context);
+    // The failed standalone fixture never started a producer and can be destroyed directly.
+    if (! fail)
+    {
+        nodemanagerStop(&kStopContext);
+        nodemanagerStop(wwLifecycleStartupRollback());
+    }
     nodemanagerDestroy();
     GSTATE.node_manager = NULL;
     nodelibraryCleanup();

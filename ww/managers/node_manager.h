@@ -103,7 +103,9 @@ ww_startup_result_t nodemanagerBuildConfigFile(config_file_t *config_file);
 ww_startup_result_t nodemanagerStartConfigs(void);
 
 /**
- * @brief Stop all loaded chained tunnel runtime instances.
+ * @brief Stop finalized chains. The main thread owns request, wait and Stop.
+ * Each pass runs once. Each worker separately quiesces its local resources
+ * after its loop and dispatcher have closed ordinary admission.
  */
 void nodemanagerQuiesceRequest(const ww_lifecycle_context_t *context);
 void nodemanagerQuiesceWorker(wid_t wid, const ww_lifecycle_context_t *context);

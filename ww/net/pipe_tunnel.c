@@ -1042,11 +1042,6 @@ static bool pipetunnelDescribe(tunnel_t *t, topology_t *graph)
     return topologyAfter(graph, t, pipetunnelGetChild(t));
 }
 
-static void pipetunnelDefaultOnStart(tunnel_t *t)
-{
-    atomicStoreExplicit(&pipeTunnelState(t)->stopping, false, memory_order_release);
-}
-
 static void pipetunnelDefaultOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard             context;
@@ -1187,7 +1182,6 @@ tunnel_t *pipetunnelCreate(tunnel_t *child)
     pt->onProtocolProgress = pipeProgress;
     pt->is_pipe_wrapper    = true;
     pt->onDescribe         = &pipetunnelDescribe;
-    pt->onStart            = &pipetunnelDefaultOnStart;
     pt->onQuiesceRequest   = &pipetunnelDefaultOnQuiesceRequest;
     pt->onStop             = &pipetunnelDefaultOnStop;
     pt->onWorkerQuiesce    = &pipetunnelDefaultOnWorkerQuiesce;

@@ -100,7 +100,7 @@ int main(void)
     require(applicationShutdownCommitRuntime(), "runtime commit failed");
     atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
     require(wloopRun(getWorkerLoop(0)) == kWLoopRunQuiesced, "main loop did not quiesce");
-    globalstateRunShutdownSequence();
+    require(globalstateRunShutdownSequence(), "main thread failed to claim shutdown");
     require(retained[0].freed == 1 && retained[1].freed == 1, "retained pbuf not released exactly once");
     require(atomicLoadExplicit(&settled, memory_order_relaxed) == 2, "pending messages not settled exactly once");
     require(! GSTATE.flag_lwip_initialized && ! wwLwipTestTcpIsnSecretIsInitialized(),

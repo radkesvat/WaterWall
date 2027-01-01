@@ -84,7 +84,6 @@ tunnel_t *ptcTunnelCreate(node_t *node)
 
     t->onStart          = &ptcTunnelOnStart;
     t->onQuiesceRequest = &ptcTunnelOnQuiesceRequest;
-    t->onQuiesceWait    = &ptcTunnelOnQuiesceWait;
     t->onStop           = &ptcTunnelOnStop;
     t->onWorkerStop     = &ptcTunnelOnWorkerStop;
     t->onDestroy        = &ptcTunnelDestroy;
@@ -108,9 +107,7 @@ tunnel_t *ptcTunnelCreate(node_t *node)
         return NULL;
     }
 
-    quiescenceGateInit(&ts->output_gate);
-    quiescenceGateInit(&ts->next_gate);
-    atomic_init(&ts->stopping, false);
+    atomic_init(&ts->accepting, false);
     atomic_init(&ts->fragment_drops, 0);
     if (UNLIKELY(! mutexTryInit(&ts->drain_lock)))
     {

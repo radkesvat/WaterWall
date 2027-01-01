@@ -85,26 +85,18 @@ static void ptcFlushScopedOutput(void *userdata)
 {
     interface_route_context_t *route = userdata;
     tunnel_t                  *t     = route->tunnel;
-    ptc_tstate_t              *state = tunnelGetState(t);
     line_t                    *line  = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), route->packet_wid);
     for (unsigned i = 0; i < kPtcScopedOutputTurn && route->output_head != NULL; ++i)
     {
         if (! tunnelDispatchCanStartBatch(line))
             break;
-        if (! quiescenceGateEnter(&state->output_gate))
+        if (! ptcTunnelAccepting(t))
         {
             ptcCancelScopedOutput(route);
             return;
         }
         ptc_output_record_t *record = ptcPopScopedOutput(route);
-        if (! ptcTunnelIsStopping(t))
-            ptcPublishOutput(t, line, record->buf, record);
-        else
-        {
-            sbufDestroy(record->buf);
-            memoryFree(record);
-        }
-        quiescenceGateLeave(&state->output_gate);
+        ptcPublishOutput(t, line, record->buf, record);
     }
     if (route->output_head != NULL &&
         ! wloopDefer(getCurrentWorkerLoop(), &route->output_wake, ptcFlushScopedOutput, route))
@@ -139,17 +131,11 @@ static void ptcEmitPacketOnWorker(void *worker_arg, void *arg1, void *arg2, void
     tunnel_t            *t      = arg1;
     sbuf_t              *buf    = arg2;
     ptc_output_record_t *record = arg3;
-    ptc_tstate_t *state = tunnelGetState(t);
-    if (UNLIKELY(! quiescenceGateEnter(&state->output_gate)))
+    if (ptcTunnelAccepting(t))
     {
-        memoryFree(record);
-        bufferpoolReuseBuffer(worker->buffer_pool, buf);
-        return;
-    }
-    line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), worker->wid);
-    assert(packet_line != NULL);
-    if (! ptcTunnelIsStopping(t))
-    {
+        line_t *packet_line = tunnelchainGetWorkerPacketLine(tunnelGetChain(t), worker->wid);
+        assert(packet_line != NULL);
+        ptc_tstate_t              *state  = tunnelGetState(t);
         const bool                 scoped = state->source_epoch != NULL;
         interface_route_context_t *route = scoped && state->routes_v4 != NULL && worker->wid < state->route_worker_count
                                                ? state->routes_v4[worker->wid]
@@ -159,16 +145,11 @@ static void ptcEmitPacketOnWorker(void *worker_arg, void *arg1, void *arg2, void
         if (! scoped || (route != NULL && route->output_head == NULL && tunnelDispatchCanStartBatch(packet_line)))
         {
             ptcPublishOutput(t, packet_line, buf, record);
-            quiescenceGateLeave(&state->output_gate);
             return;
         }
         if (route != NULL && ptcQueueScopedOutput(route, buf, record))
-        {
-            quiescenceGateLeave(&state->output_gate);
             return;
-        }
     }
-    quiescenceGateLeave(&state->output_gate);
     memoryFree(record);
     bufferpoolReuseBuffer(worker->buffer_pool, buf);
 }
@@ -419,16 +400,9 @@ err_t ptcNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
 
     assert(currentThreadOwnsWorker(packet_wid));
     assert(route_ctx->engine == wwLwipEngineCurrent());
-    /* Owner cleanup can emit while removing protocol objects; the closed node
-     * gate prevents publication to a neighbor that has already stopped. */
-    if (UNLIKELY(ptcTunnelIsStopping(t) || ! quiescenceGateEnter(&state->output_gate)))
+    /* Removing protocol objects can emit packets after the neighbor has stopped. */
+    if (UNLIKELY(! ptcTunnelAccepting(t)))
     {
-        return ERR_IF;
-    }
-
-    if (UNLIKELY(ptcTunnelIsStopping(t)))
-    {
-        quiescenceGateLeave(&state->output_gate);
         return ERR_IF;
     }
 
@@ -440,7 +414,6 @@ err_t ptcNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
     if (UNLIKELY(pbufLargeCopyToPtr(p, sbufGetMutablePtr(buf)) != length))
     {
         lineReuseBuffer(packet_line, buf);
-        quiescenceGateLeave(&state->output_gate);
         return ERR_BUF;
     }
     sbufSetLength(buf, length);
@@ -449,13 +422,11 @@ err_t ptcNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
     if (state->source_epoch != NULL && UNLIKELY(captured_epoch == 0))
     {
         lineReuseBuffer(packet_line, buf);
-        quiescenceGateLeave(&state->output_gate);
         return ERR_IF;
     }
     if (packettunnelCanEnqueueDownstreamInline(t, packet_line))
     {
         ptcEmitPacketBufferAdmitted(t, packet_line, buf);
-        quiescenceGateLeave(&state->output_gate);
         return ERR_OK;
     }
 
@@ -469,6 +440,5 @@ err_t ptcNetifOutput(struct netif *netif, struct pbuf *p, const ip4_addr_t *ipad
     }
     const worker_message_submit_result_e queued =
         sendWorkerMessageForceQueueWithCleanup(packet_wid, ptcEmitPacketOnWorker, ptcEmitPacketCleanup, t, buf, record);
-    quiescenceGateLeave(&state->output_gate);
     return queued == kWorkerMessageSubmitAccepted ? ERR_OK : ERR_MEM;
 }

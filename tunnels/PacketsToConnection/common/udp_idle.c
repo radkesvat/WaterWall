@@ -4,11 +4,8 @@ static void ptcUdpIdleTimerCallback(void *userdata)
 {
     ptc_lstate_t *ls = userdata;
     tunnel_t *t = ls->tunnel;
-    if (ptcNextGateEnter(t))
-    {
+    if (ptcTunnelAccepting(t))
         tunnelCloseFrom(t, ls->line);
-        ptcNextGateLeave(t);
-    }
     else
         ptcCloseLineForStop(t, ls->line);
 }

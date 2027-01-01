@@ -13,6 +13,7 @@
 #include "fixtures/managed_lines.h"
 #include "fixtures/payload_gate.h"
 #include "fixtures/splice_inventory.h"
+#include "fixtures/worker_shutdown.h"
 #include "tunnel_progress.h"
 
 #include "ev_memory.h"
@@ -208,6 +209,8 @@ static line_t *publishLine(speedtestclient_fixture_t *fixture, uint32_t stream_i
 static void drainWorker(speedtestclient_fixture_t *fixture, wid_t wid)
 {
     const wid_t previous = tosSetCurrentWorker(wid);
+    twfBeginWorkerQuiesce(getCurrentWorker());
+    twfDrainWorkerDispatch(getCurrentWorker());
     speedtestclientTunnelOnWorkerStop(fixture->speed, wid, wwLifecycleProcessShutdown());
     discard tosSetCurrentWorker(previous);
 }
@@ -299,6 +302,8 @@ static void caseWorkerStopDrainsOnlyItsPublishedSlots(void)
     publishLine(&fixture, 0, false);
     publishLine(&fixture, 1, true);
     speedtestclient_tstate_t *state = tunnelGetState(fixture.speed);
+    state->terminate_on_complete    = true;
+    speedtestclientTunnelOnQuiesceRequest(fixture.speed, wwLifecycleProcessShutdown());
 
     drainWorker(&fixture, 0);
     twfRequire(state->owned_lines[0] == NULL, "worker 0 did not clear its slot before close");
@@ -310,9 +315,10 @@ static void caseWorkerStopDrainsOnlyItsPublishedSlots(void)
 
     drainWorker(&fixture, 1);
     twfRequire(state->owned_lines[1] == NULL, "worker 1 did not clear its slot before close");
-    twfRequireEqualU32(fixture.trace.next_finish, 1, "an initialized line did not emit exactly one Finish");
+    twfRequireEqualU32(fixture.trace.next_finish, 0, "worker drain delivered an ordinary Finish");
     drainWorker(&fixture, 1);
-    twfRequireEqualU32(fixture.trace.next_finish, 1, "repeated worker stop emitted another Finish");
+    twfRequireEqualU32(fixture.trace.next_finish, 0, "repeated worker stop emitted Finish");
+    twfRequire(! state->completed_streams && ! state->failed_streams, "worker drain recorded a test result");
     twfRequireEqualU32(masterpoolGetCheckedOut(fixture.line_master), 0, "worker stop retained an owned line");
     tosRequireNoProcessApiCall();
 
@@ -525,7 +531,6 @@ static void casePauseDuringInitDefersHelloAndMeasurement(void)
     twfRequireEqualU32(send_task_submissions, 1, "retry did not schedule exactly one startup send");
     twfRequireEqualU32(report_task_submissions, 1, "first HELLO did not schedule reporting");
 
-    workerMessagesCleanupPending(&fixture.env.workers[0]);
     drainWorker(&fixture, 0);
     fixtureTeardown(&fixture);
 }
@@ -604,7 +609,6 @@ static void caseAckDuringHello(bool queued_est)
                    retry_task_submissions == 0 && report_task_submissions == 1,
                "queued ACK admitted another sender or retry timer");
     twfRequireEqualU32(twfComponentTimers(fixture.env.loops[0]), 2, "expected only a watchdog and a progress timer");
-    workerMessagesCleanupPending(&fixture.env.workers[0]);
     drainWorker(&fixture, 0);
     fixtureTeardown(&fixture);
 }
@@ -642,7 +646,6 @@ static void caseAckWithPausedHello(bool upload)
                    ! retry_task_submissions && twfComponentTimers(f.env.loops[0]) == 2,
                "repeated release changed the sender or the report and watchdog timers");
     lineUnref(line);
-    workerMessagesCleanupPending(&f.env.workers[0]);
     drainWorker(&f, 0);
     tosRequireNoProcessApiCall();
     fixtureTeardown(&f);
@@ -696,7 +699,6 @@ static void caseRepeatedEstPreservesUdpRetrySchedule(void)
     twfRequire(! ls->retry_scheduled && ls->send_scheduled, "expired UDP retry consumed the DATA sender");
     twfRequireEqualU32(delayed_line_task_submissions, submissions, "expired retry posted a second pacing timer");
     twfRequireEqualU32(fixture.trace.next_payload, 1, "expired HELLO retry overwrote ACK");
-    workerMessagesCleanupPending(&fixture.env.workers[0]);
     hold_udp_retry_timer = false;
     drainWorker(&fixture, 0);
     twfRequireEqualU32(masterpoolGetCheckedOut(fixture.line_master), 0, "UDP retry test retained its owned line");
@@ -857,7 +859,6 @@ static void caseLargeUpload(upload_release_t release)
                "maximum TCP DATA frame changed wire bytes or logical accounting");
     memoryFree(f.trace.capture);
     f.trace.capture = NULL;
-    workerMessagesCleanupPending(&f.env.workers[0]);
     drainWorker(&f, 0);
     tosRequireNoProcessApiCall();
     fixtureTeardown(&f);
@@ -885,7 +886,6 @@ static void caseDataBurst(bool udp)
                            f.trace.next_payload * (state->payload_size + kSpeedTestClientFrameHeaderSize),
                            "upload burst did not deliver whole DATA frames");
     }
-    workerMessagesCleanupPending(&f.env.workers[0]);
     drainWorker(&f, 0);
     tosRequireNoProcessApiCall();
     fixtureTeardown(&f);
@@ -925,7 +925,6 @@ static void casePacingCounterBeyondMultiplyRange(uint64_t rate, bool saturated_d
     if (saturated_delay)
         twfRequireEqualU32(retry_delay_ms, UINT32_MAX, "large pacing delay was not safely saturated");
     twfRequireEqualU32(twfComponentTimers(fixture.env.loops[0]), 1, "paced send did not retain one timer");
-    workerMessagesCleanupPending(&fixture.env.workers[0]);
     drainWorker(&fixture, 0);
     twfRequireEqualU32(masterpoolGetCheckedOut(fixture.line_master), 0, "paced send retained its owned line");
     twfRequireNoLeakedBuffers();
@@ -950,12 +949,13 @@ static void caseAcceptedReportCancellationLeavesOwnerDrainSafe(void)
     twfRequireEqualU32(delayed_line_task_submissions, 1, "accepted report used the wrong number of submissions");
     twfRequireEqualU32((uint32_t) fixture.env.loops[0]->ntimers, 1, "accepted report did not arm its timer");
 
-    workerMessagesCleanupPending(&fixture.env.workers[0]);
-    twfRequireEqualU32((uint32_t) fixture.env.loops[0]->ntimers, 0, "quiescence did not cancel the accepted report");
+    lineRef(line);
     drainWorker(&fixture, 0);
-
+    twfRequireEqualU32((uint32_t) fixture.env.loops[0]->ntimers, 0, "quiescence did not cancel the accepted report");
     twfRequire(state->owned_lines[0] == NULL, "owner drain left the canceled-report line published");
-    twfRequireEqualU32(fixture.trace.next_finish, 1, "owner drain did not finish the initialized line once");
+    twfRequire(line->aborting && ! fixture.trace.next_finish && ! state->completed_streams && ! state->failed_streams,
+               "owner drain delivered Finish or recorded a verdict for an unfinished stream");
+    twfReleaseObservedLine(line);
     twfRequireEqualU32(
         masterpoolGetCheckedOut(fixture.line_master), 0, "owner drain retained the canceled-report line");
     tosRequireNoProcessApiCall();

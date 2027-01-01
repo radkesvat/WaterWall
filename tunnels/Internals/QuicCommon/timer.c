@@ -26,7 +26,7 @@ void quicWake(void *userdata)
 void quicScheduleWakeups(quic_context_t *context, bool more_work)
 {
     quic_tstate_t *state = tunnelGetState(context->tunnel);
-    if (state->workers[context->wid].quiescing || atomicLoadRelaxed(&state->stopping))
+    if (atomicLoadRelaxed(&state->stopping))
     {
         quicCancelWakeups(context);
         return;

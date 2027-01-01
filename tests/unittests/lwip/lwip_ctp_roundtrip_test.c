@@ -463,7 +463,7 @@ int main(void)
     wwStartupContextBegin(&startup);
     ctp->onPrepare(ctp);
     CHECK(! startupFailurePending());
-    CHECK(quiescenceGateIsClosedAndQuiesced(&((ctp_tstate_t *) tunnelGetState(ctp))->next_gate));
+    CHECK(! ctpTunnelAccepting(ctp));
     ptc->onStart(ptc);
     for (wid_t i = 0; i < 2; ++i)
         CHECK(sendWorkerMessageForceQueueWithCleanup(i, setup, NULL, NULL, NULL, NULL) == kWorkerMessageSubmitAccepted);

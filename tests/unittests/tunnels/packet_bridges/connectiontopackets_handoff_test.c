@@ -415,17 +415,14 @@ int main(void)
     tunnel_t       *path[] = {t, next};
     tunnel_chain_t *chain  = twfChainCreate(path, 2, true);
     ctp_tstate_t   *state  = tunnelGetState(t);
-    atomic_init(&state->stopping, false);
-    quiescenceGateInit(&state->next_gate);
-    twfRequire(quiescenceGateOpen(&state->next_gate), "next gate did not open");
-    quiescenceGateInit(&state->packet_ingress_gate);
-    twfRequire(quiescenceGateOpen(&state->packet_ingress_gate), "packet ingress gate did not open");
+    atomic_init(&state->accepting, false);
     ctp_netif_ctx_t ctx       = {.tunnel = t, .wid = 0, .engine = engine, .added = true};
     ctx.netif.state           = &ctx;
     ctp_netif_ctx_t *netifs[] = {&ctx};
     state->netifs             = netifs;
     state->netifs_count       = 1;
 
+    ctpTunnelOnStart(t);
     caseRecoveryAckDrains(t, &ctx, &env.worker);
 
     const size_t emit_charge = kCpuLineCacheSize + 64U + sizeof(sbuf_t) + kSbufAllocationAlignment;
@@ -465,7 +462,7 @@ int main(void)
     memoryCopy(bytes, expected_output_bytes, sizeof(bytes));
     twfRequire(output_deliveries == 1, "accepted output did not deliver");
     requireEmpty(state->handoff_budget);
-    for (unsigned mode = 0; mode < 4; ++mode)
+    for (unsigned mode = 0; mode < 2; ++mode)
     {
         refuse_queue = mode == 0;
         twfRequire(wwLwipEngineEnter(engine, &previous), "output retry engine entry");
@@ -473,18 +470,6 @@ int main(void)
         wwLwipEngineLeave(engine, previous);
         if (mode == 1)
             settle(&env.worker, true);
-        if (mode == 2)
-        {
-            atomicStoreRelaxed(&state->stopping, true);
-            settle(&env.worker, false);
-            atomicStoreRelaxed(&state->stopping, false);
-        }
-        if (mode == 3)
-        {
-            quiescenceGateClose(&state->next_gate);
-            settle(&env.worker, false);
-            twfRequire(quiescenceGateOpen(&state->next_gate), "next gate did not reopen");
-        }
         requireEmpty(state->handoff_budget);
     }
     refuse_queue = false;
@@ -554,7 +539,7 @@ int main(void)
     requireEmpty(state->handoff_budget);
 
     ctp_flow_key_t key = {.protocol = IP_PROTO_TCP};
-    for (unsigned mode = 0; mode < 4; ++mode)
+    for (unsigned mode = 0; mode < 3; ++mode)
     {
         ctp_inject_msg_t *msg = ctpAllocatePacketMessage(state->handoff_budget, 48, false);
         twfRequire(msg != NULL, "input admission did not recover");
@@ -562,28 +547,53 @@ int main(void)
         twfRequire(ctpInjectPublish(t, &key, 1, 0, msg) == ! refuse_queue, "input publication result");
         if (mode == 1)
             settle(&env.worker, true);
-        if (mode == 2 || mode == 3)
+        if (mode == 2)
         {
-            flow_alive = mode == 3;
-            atomicStoreRelaxed(&state->stopping, mode == 3);
+            flow_alive = false;
             settle(&env.worker, false);
-            atomicStoreRelaxed(&state->stopping, false);
         }
         requireEmpty(state->handoff_budget);
     }
 
+    ctpHandoffBudgetDetach(state->handoff_budget);
+
+    // One retained pbuf and three queued handoffs span the same admission closure.
+    state->handoff_budget = ctpHandoffBudgetCreate(4096, 4);
+    twfRequire(state->handoff_budget != NULL, "shutdown handoff budget creation failed");
     refuse_queue             = false;
     flow_alive               = true;
     ctp_inject_msg_t *msg    = ctpAllocatePacketMessage(state->handoff_budget, 48, false);
+    twfRequire(msg != NULL, "retained input admission failed");
     const size_t      charge = msg->charge;
     twfRequire(ctpInjectPublish(t, &key, 1, 0, msg), "retained input publication");
     settle(&env.worker, false);
     twfRequire(retained_pbuf != NULL && state->handoff_budget->bytes == charge && state->handoff_budget->entries == 1,
                "custom pbuf charge was released at dispatch instead of actual free");
+    ctp_handoff_budget_t *budget = state->handoff_budget;
+    ctp_inject_msg_t     *late   = ctpAllocatePacketMessage(budget, 48, false);
+    twfRequire(late && ctpInjectPublish(t, &key, 1, 0, late), "late input publication");
     twfRequire(wwLwipEngineEnter(engine, &previous), "detached output engine entry");
+    twfRequire(ctpNetifOutput(&ctx.netif, &p, NULL) == ERR_OK, "late output admission failed");
     twfRequire(ctpNetifOutput(&ctx.netif, &p, NULL) == ERR_OK, "detached output admission failed");
     wwLwipEngineLeave(engine, previous);
-    ctp_handoff_budget_t *budget = state->handoff_budget;
+
+    ctpTunnelOnQuiesceRequest(t, wwLifecycleProcessShutdown());
+    // Both directions share a full budget. Closed admission must refuse before reserving space.
+    sbuf_t *late_input = bufferpoolGetSmallBuffer(env.worker.buffer_pool);
+    sbufSetLength(late_input, 40);
+    makeAck(sbufGetMutablePtr(late_input), 49152, 100, 200, TCP_ACK);
+    tunnelPrevDownstreamPayload(next, tunnelchainGetWorkerPacketLine(chain, 0), late_input);
+    twfRequire(budget->ingress_refused == 0, "closed node tried to reserve packet ingress");
+    twfRequire(wwLwipEngineEnter(engine, &previous), "closed output engine entry");
+    twfRequire(ctpNetifOutput(&ctx.netif, &p, NULL) == ERR_IF, "closed node admitted new output");
+    wwLwipEngineLeave(engine, previous);
+    const unsigned delivered = output_deliveries;
+    settle(&env.worker, false);
+    settle(&env.worker, false);
+    twfRequire(queued_count == 1 && budget->entries == 2 && budget->bytes == charge + emit_charge &&
+                   output_deliveries == delivered,
+               "queued packets crossed closure or retained their budgets");
+
     observed_budget              = budget;
     budget_frees                 = 0;
     ctpHandoffBudgetDetach(budget);

@@ -75,8 +75,7 @@ static void runInput(uint16_t fragments, uint8_t protocol, bool shifted, uint32_
     require(t != NULL, "tunnel creation failed");
     tunnel_chain_t *chain = twfChainCreate(&t, 1, true);
     line_t         *line  = tunnelchainGetWorkerPacketLine(chain, 0);
-    test_state_t *state = tunnelGetState(t);
-    atomic_init(&state->stopping, false);
+    test_state_t   *state = tunnelGetState(t);
     atomic_init(&state->fragment_drops, 0);
 #if TEST_PACKETS_TO_CONNECTION
     t->fnPayloadU         = ptcTunnelUpstreamPayload;
@@ -87,9 +86,8 @@ static void runInput(uint16_t fragments, uint8_t protocol, bool shifted, uint32_
     state->handoff_budget = ctpHandoffBudgetCreate(kCtpHandoffMaxBytes, kCtpHandoffMaxEntries);
     require(state->handoff_budget != NULL, "budget creation failed");
     IP4_ADDR(&state->source_ip, 10, 0, 0, 2);
-    quiescenceGateInit(&state->packet_ingress_gate);
-    require(quiescenceGateOpen(&state->packet_ingress_gate), "input gate did not open");
 #endif
+    atomic_init(&state->accepting, true);
 
     recycled = 0;
     recycled_with_request = 0;
@@ -126,8 +124,6 @@ static void runInput(uint16_t fragments, uint8_t protocol, bool shifted, uint32_
 #else
     require(state->handoff_budget->bytes == 0 && state->handoff_budget->entries == 0,
             "rejected input retained its copy");
-    quiescenceGateClose(&state->packet_ingress_gate);
-    require(quiescenceGateIsClosedAndQuiesced(&state->packet_ingress_gate), "input gate was not settled");
     ctpHandoffBudgetDetach(state->handoff_budget);
 #endif
     twfChainDestroy(chain);

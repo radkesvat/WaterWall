@@ -31,7 +31,7 @@ tunnel_t *kcpserverTunnelCreate(node_t *node)
     }
     atomic_init(&ts->stopping, false);
     ts->workers_count = getWorkersCount();
-    ts->workers       = memoryAllocateZero(sizeof(*ts->workers) * ts->workers_count);
+    ts->carriers      = memoryAllocateZero(sizeof(*ts->carriers) * ts->workers_count);
 
     ikcp_allocator(&memoryAllocate, &memoryFree);
 

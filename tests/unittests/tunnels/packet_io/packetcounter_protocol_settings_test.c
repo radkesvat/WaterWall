@@ -170,19 +170,29 @@ static void checkReport(report_case_t scenario)
     GSTATE.application_shutdown = applicationShutdownCreate();
     require(GSTATE.application_shutdown && applicationShutdownCommitRuntime(), "shutdown controller setup failed");
     require(requestProgramShutdown(0) && applicationShutdownGetExitCode() == 0, "successful shutdown not accepted");
+    ww_lifecycle_context_t context;
+    require(applicationShutdownBeginCoordination(&context), "failed to claim report shutdown");
+    tunnel->onQuiesceRequest(tunnel, &context);
+    applicationShutdownAdvancePhase(kApplicationShutdownQuiescingWorkers);
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
         testWorkerBindWID(wid);
         twfBeginWorkerQuiesce(getWorker(wid));
+        tunnel->onWorkerQuiesce(tunnel, wid, &context);
     }
+    testWorkerBindWID(0);
+    applicationShutdownAdvancePhase(kApplicationShutdownQuiescingExternalProducers);
+    tunnel->onQuiesceWait(tunnel, &context);
+    applicationShutdownAdvancePhase(kApplicationShutdownDrainingWorkers);
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
         testWorkerBindWID(wid);
         twfDrainWorkerDispatch(getWorker(wid));
+        tunnel->onWorkerStop(tunnel, wid, &context);
     }
     testWorkerBindWID(0);
     applicationShutdownAdvancePhase(kApplicationShutdownStoppingComponents);
-    tunnel->onStop(tunnel, wwLifecycleProcessShutdown());
+    tunnel->onStop(tunnel, &context);
 
     if (fail_open)
     {
@@ -203,7 +213,7 @@ static void checkReport(report_case_t scenario)
     application_shutdown_snapshot_t snapshot;
     require(applicationShutdownBeginFinalizing(&snapshot) && snapshot.exit_code == (fail_open ? 1 : 0),
             "Stop selected the wrong final status for the report");
-    packetcounterTunnelDestroy(tunnel, wwLifecycleProcessShutdown());
+    packetcounterTunnelDestroy(tunnel, &context);
     require(! isFile(path), "Destroy repeated the report after Stop");
     applicationShutdownDestroy();
     GSTATE.application_shutdown = NULL;

@@ -2,7 +2,7 @@
  * Covers: packetstoconnection receive batch; the explicit inputs, callbacks and expected results below
  * define this suite.
  * Cases: caseBatchAndPause, caseDeferredReceiveCreditAcks, caseReentryAndFin, caseCloseDuringDelivery,
- * caseBoundAndCancellation, caseDetachedReceiveCredit,
+ * caseQueuedReceiveAfterQuiesceRequest, caseBoundAndCancellation, caseDetachedReceiveCredit,
  * caseRefusalThenRetry, caseReusePadding, caseReuseFallback, caseReuseRefusal; the driver lists the
  * remaining cases
  * CTest: waterwall.packetstoconnection_receive_batch_unit
@@ -29,6 +29,7 @@ typedef struct fixture_s
     interface_route_context_t route;
     uint32_t                  submitted;
     uint32_t                  delivered;
+    unsigned                  inits;
     unsigned                  payloads;
     unsigned                  finishes;
     bool                      inject_on_init;
@@ -222,7 +223,7 @@ static void enableCreditOutput(fixture_t *f)
 
 static void onInit(tunnel_t *t, line_t *l)
 {
-    discard t;
+    ++fixture->inits;
     if (fixture->inject_on_init)
     {
         fixture->inject_on_init = false;
@@ -304,10 +305,7 @@ static void setup(fixture_t *f)
     ts->owned_lines         = memoryAllocateZero(sizeof(*ts->owned_lines));
     twfRequire(ts->owned_lines != NULL, "receive fixture owner registry allocation failed");
     mutexInit(&ts->drain_lock);
-    atomic_init(&ts->stopping, false);
-    quiescenceGateInit(&ts->output_gate);
-    quiescenceGateInit(&ts->next_gate);
-    twfRequire(quiescenceGateOpen(&ts->output_gate) && quiescenceGateOpen(&ts->next_gate), "receive gates failed");
+    atomic_init(&ts->accepting, true);
     f->line = lineCreateForTunnel(f->ptc, 0);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(f->line), IP_PROTO_TCP);
     ww_lwip_engine_t *previous;
@@ -708,6 +706,23 @@ static void caseCloseDuringDelivery(bool during_init)
     teardown(&f);
 }
 
+static void caseQueuedReceiveAfterQuiesceRequest(void)
+{
+    twfSetCase("PTC refuses a queued receive between node closure and worker quiescence");
+    fixture_t f;
+    setup(&f);
+    submit(1460);
+    lineRef(f.line);
+    ptcTunnelOnQuiesceRequest(f.ptc, wwLifecycleProcessShutdown());
+    runTask();
+    twfRequire(! f.inits && ! f.payloads && ! f.finishes, "PTC contacted its service after closing admission");
+    twfRequire(! lineIsAlive(f.line), "refused delivery left the PTC line alive");
+    twfRequireLineStateZeroed(f.line, f.ptc, "refused delivery retained PTC receive state");
+    lineUnref(f.line);
+    f.line = NULL;
+    teardown(&f);
+}
+
 static void caseBoundAndCancellation(void)
 {
     twfSetCase("PTC caps pending receive and owner drain settles canceled tasks");
@@ -1006,6 +1021,7 @@ int main(void)
     caseDetachedReceiveCredit(false, true);
     caseCloseDuringDelivery(true);
     caseCloseDuringDelivery(false);
+    caseQueuedReceiveAfterQuiesceRequest();
     caseBoundAndCancellation();
     caseRefusalThenRetry();
     caseReusePadding(16, false);

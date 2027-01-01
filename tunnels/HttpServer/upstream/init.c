@@ -20,11 +20,6 @@ void httpserverTunnelUpstreamInit(tunnel_t *t, line_t *l)
     httpserver_lstate_t *ls = lineGetState(l, t);
 
     httpserver_split_worker_t *worker = &ts->split_workers[lineGetWID(l)];
-    if (worker->stopping)
-    {
-        tunnelCloseFrom(t, l);
-        return;
-    }
     httpserverLinestateInitialize(ls, t, l);
     list_add(&ls->transport_entry, &worker->transports);
     if (ts->version_mode == kHttpVersionModeHttp1)

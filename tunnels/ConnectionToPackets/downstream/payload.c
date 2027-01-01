@@ -114,8 +114,7 @@ static void ctpInjectPacketOnWorker(void *worker_arg, void *arg1, void *arg2, vo
         exact_netif = true;
     }
 
-    if (exact_netif && ! atomicLoadRelaxed(&ts->stopping) &&
-        ctpFlowStillOwns(t, &msg->key, msg->generation, worker->wid))
+    if (exact_netif && ctpTunnelAccepting(t) && ctpFlowStillOwns(t, &msg->key, msg->generation, worker->wid))
     {
 
         /* The detached allocation supplies one aligned custom pbuf. Its
@@ -334,7 +333,7 @@ input_result_t ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *incom
 
     ctp_packet_view_t view;
 
-    if (UNLIKELY(! ctpPacketIngressGateEnter(t)))
+    if (UNLIKELY(! ctpTunnelAccepting(t)))
     {
         lineReuseBuffer(l, buf);
         return kInputReady;
@@ -353,7 +352,6 @@ input_result_t ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *incom
         if (! packettunnelFinalizeChecksumRequest(recalculate_checksum, recovery_packet, packet_length))
         {
             lineReuseBuffer(l, buf);
-            ctpPacketIngressGateLeave(t);
             return kInputReady;
         }
         packet_bytes         = recovery_packet;
@@ -367,7 +365,6 @@ input_result_t ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *incom
     if (UNLIKELY(msg == NULL))
     {
         lineReuseBuffer(l, buf);
-        ctpPacketIngressGateLeave(t);
         return kInputReady;
     }
     memoryCopy(msg->data, packet_bytes, msg->len);
@@ -376,7 +373,6 @@ input_result_t ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *incom
     {
         lineReuseBuffer(l, buf);
         ctpInjectMessageDestroy(msg);
-        ctpPacketIngressGateLeave(t);
         return kInputReady;
     }
 
@@ -384,7 +380,6 @@ input_result_t ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *incom
     {
         lineReuseBuffer(l, buf);
         ctpInjectMessageDestroy(msg);
-        ctpPacketIngressGateLeave(t);
         return kInputReady;
     }
 
@@ -395,7 +390,6 @@ input_result_t ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *incom
                  "ingress or reassemble before this node (further drops counted silently)");
         lineReuseBuffer(l, buf);
         ctpInjectMessageDestroy(msg);
-        ctpPacketIngressGateLeave(t);
         return kInputReady;
     }
 
@@ -409,11 +403,9 @@ input_result_t ctpTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *incom
     {
         LOGD("ConnectionToPackets: dropping a return packet that matches no registered flow");
         ctpInjectMessageDestroy(msg);
-        ctpPacketIngressGateLeave(t);
         return kInputReady;
     }
 
     discard ctpInjectPublish(t, &view.flow_key, generation, owner_wid, msg);
-    ctpPacketIngressGateLeave(t);
     return kInputReady;
 }

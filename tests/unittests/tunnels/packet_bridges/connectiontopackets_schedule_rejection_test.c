@@ -4,7 +4,7 @@
  * Cases: casePacketInit, caseOwnerRetryRefusalPublishesAndDrainsTerminalLine,
  * caseCreditedDeliveryRefusalTransfersBufferAndRetainsPbuf, casePendingBudgetAllowsOneReadOfHeadroom,
  * caseTerminalPayloadReentry, caseOwnerClosesDuringDelivery, caseCreditHeldAtHandoff, caseStopOrdering,
- * caseScaledSendCapacity, caseSegmentPressure, casePausedUdpReadAtDeadline
+ * caseScaledSendCapacity, caseSegmentPressure, caseUdpTasksAfterQuiesceRequest, casePausedUdpReadAtDeadline
  * CTest: waterwall.connectiontopackets_schedule_rejection_unit
  */
 /* Real CTP owner-engine callbacks reconcile refused scheduled work without
@@ -170,12 +170,11 @@ static void holdUploadBeforeDial(tunnel_t *t, line_t *line)
     tunnelHoldUpstreamInput(t, line);
 }
 
-/* Only the packet output and the three callback gates participate in CTP
- * startup. No application line or engine is needed for either path. */
+/* The packet Init is queued before Start. Its worker checks admission at delivery. */
 static void casePacketInit(bool refuse_second)
 {
     twfSetCase(refuse_second ? "CTP refuses startup when the second worker rejects packet Init"
-                             : "CTP rechecks the packet output gate on each worker");
+                             : "CTP rechecks admission on each worker");
     tosResetProcessApi(true);
     tos_worker_env_t env;
     tosWorkerEnvSetup(&env, 2, 4096, 1024);
@@ -186,23 +185,20 @@ static void casePacketInit(bool refuse_second)
     tunnelBind(ctp, next);
     tunnel_chain_t *chain = twfChainCreateForWorkers((tunnel_t *[]) {ctp, next}, 2, true, env.count);
     ctp_tstate_t   *state = tunnelGetState(ctp);
-    atomic_init(&state->stopping, false);
-    quiescenceGateInit(&state->prev_gate);
-    quiescenceGateInit(&state->next_gate);
-    quiescenceGateInit(&state->packet_ingress_gate);
-
+    atomic_init(&state->accepting, false);
     if (refuse_second)
         workerMessagesCloseAdmission(&env.workers[1]);
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
     ctpTunnelOnPrepare(ctp);
+    twfRequire(! ctpTunnelAccepting(ctp), "CTP opened admission before Start");
     if (! startupFailurePending())
         ctpTunnelOnStart(ctp);
     const ww_startup_result_t result = wwStartupContextEnd(&startup);
     twfRequire(! trace.next_init, "CTP ran packet Init during startup");
     if (refuse_second)
     {
-        twfRequire(! wwStartupSucceeded(result) && result.exit_code == 1 && ctpTunnelIsStopping(ctp),
+        twfRequire(! wwStartupSucceeded(result) && result.exit_code == 1 && ! ctpTunnelAccepting(ctp),
                    "CTP left admission open after partial packet Init refusal");
     }
     else
@@ -210,14 +206,14 @@ static void casePacketInit(bool refuse_second)
         twfRequire(wwStartupSucceeded(result), "CTP failed to admit both packet Init posts");
         tosPumpWorker(&env, 0);
         twfRequire(trace.next_init == 1, "CTP missed or repeated the first worker's Init");
-        // Isolate gate closure from the separate stopping flag.
-        quiescenceGateClose(&state->next_gate);
-        twfRequire(quiescenceGateIsClosedAndQuiesced(&state->next_gate), "CTP retained the first Init's gate");
-        tosPumpWorker(&env, 1);
-        twfRequire(trace.next_init == 1, "late CTP packet Init crossed the closed gate");
     }
     const ww_lifecycle_context_t *context = refuse_second ? wwLifecycleStartupRollback() : wwLifecycleProcessShutdown();
     ctpTunnelOnQuiesceRequest(ctp, context);
+    if (! refuse_second)
+    {
+        tosPumpWorker(&env, 1);
+        twfRequire(trace.next_init == 1, "late CTP packet Init crossed closed admission");
+    }
     // On rollback the first worker still owns an accepted Init.
     for (wid_t wid = 0; wid < env.count; ++wid)
     {
@@ -226,7 +222,6 @@ static void casePacketInit(bool refuse_second)
         workerMessagesCleanupPending(&env.workers[wid]);
         discard tosSetCurrentWorker(previous);
     }
-    ctpTunnelOnQuiesceWait(ctp, context);
     tosRequireNoProcessApiCall();
     twfChainDestroy(chain);
     tunnelDestroy(next);
@@ -285,13 +280,8 @@ static void ctpFixtureSetupWithKind(ctp_fixture_t *fixture, ctp_line_kind_t kind
     twfRequire(state->active_lines != NULL, "failed to allocate active inventory");
     twfRequire(state->terminal_lines != NULL, "failed to allocate the CTP terminal registry");
     twfRequire(ctpFlowRegistryInitialize(state), "failed to initialize the CTP flow registry");
-    atomic_init(&state->stopping, false);
-    quiescenceGateInit(&state->prev_gate);
-    quiescenceGateInit(&state->next_gate);
-    quiescenceGateInit(&state->packet_ingress_gate);
-    twfRequire(quiescenceGateOpen(&state->prev_gate), "failed to open the CTP previous-callback gate");
-    twfRequire(quiescenceGateOpen(&state->next_gate), "failed to open the CTP next-callback gate");
-    twfRequire(quiescenceGateOpen(&state->packet_ingress_gate), "failed to open the CTP packet-ingress gate");
+    atomic_init(&state->accepting, false);
+    ctpTunnelOnStart(fixture->ctp);
 
     g_fixture     = fixture;
     fixture->line = lineCreateForTunnel(fixture->prev, 0);
@@ -943,6 +933,25 @@ static void caseUdpEstFeedback(void)
     ctpFixtureTeardown(&f);
 }
 
+static void caseUdpTasksAfterQuiesceRequest(void)
+{
+    twfSetCase("CTP suppresses late UDP Est and Payload while the worker still admits tasks");
+    ctp_fixture_t f;
+    ctpFixtureSetupWithKind(&f, kCtpLineKindUdp, false);
+    ctp_lstate_t *ls = lineGetState(f.line, f.ctp);
+    ls->connected    = true;
+    lineRef(f.line);
+    ctpTunnelOnQuiesceRequest(f.ctp, wwLifecycleProcessShutdown());
+    runBridgeTask(f.ctp, f.line, ctpEstablishedTask);
+    runBridgeDelivery(f.ctp, f.line, ctpDeliverPayloadTask, bufferpoolGetSmallBuffer(f.env.pool));
+    twfRequire(! f.trace.prev_est && ! f.trace.prev_payload && lineCanStartWork(f.line, f.ctp),
+               "late UDP tasks notified the source or retired its borrowed slot");
+    tunnelCloseFrom(f.prev, f.line);
+    twfReleaseObservedLine(f.line);
+    f.line = NULL;
+    ctpFixtureTeardown(&f);
+}
+
 static void casePausedUdpReadAtDeadline(void)
 {
     twfSetCase("CTP checks the borrowed line deadline before discarding paused UDP input");
@@ -1284,6 +1293,7 @@ int main(void)
     caseOwnerClosesDuringDelivery();
     caseEstReplyKeepsWritePressure();
     caseUdpEstFeedback();
+    caseUdpTasksAfterQuiesceRequest();
     casePausedUdpReadAtDeadline();
     caseCreditHeldAtHandoff(false);
     caseCreditHeldAtHandoff(true);

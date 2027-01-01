@@ -7,7 +7,7 @@
  * would. EnetClient owns its transport line and EnetServer owns its service line. Worker timers are real; the
  * clock is replaced at link time, so time moves only when a test advances it. Covers line ownership and context,
  * transfer, Est mapping, every Finish path, Pause/Resume composition, the admission deadline, worker shutdown
- * with and without a finished handshake, and constructor errors. The whole list runs on two runtimes in one
+ * with and without a finished handshake, and constructor errors. The whole list runs twice in one
  * process. Linux only: the clock is replaced with the linker's --wrap option. */
 
 #include "EnetClient/interface.h"
@@ -492,57 +492,7 @@ static void sendBytes(unsigned direction, size_t size)
     flushWire();
 }
 
-static void requireRetired(line_t *line, tunnel_t *tunnel, const char *message)
-{
-    if (line == NULL)
-    {
-        return;
-    }
-    enetRequire(! lineIsAlive(line), message);
-    enetRequire(! lineTunnelIsAttached(line, tunnel), "participant survived close");
-    twfReleaseObservedLine(line);
-}
-
-static void teardown(void)
-{
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    active->client->onQuiesceRequest(active->client, context);
-    active->server->onQuiesceRequest(active->server, context);
-    active->client->onWorkerQuiesce(active->client, 0, context);
-    active->server->onWorkerQuiesce(active->server, 0, context);
-    if (active->app != NULL && lineIsAlive(active->app))
-    {
-        tunnelCloseFrom(active->source, active->app);
-        enetRequire(! lineIsAlive(active->app), "owner close did not retire both participants");
-    }
-    if (active->carrier != NULL && lineIsAlive(active->carrier))
-    {
-        tunnelCloseFrom(active->wire, active->carrier);
-        enetRequire(! lineIsAlive(active->carrier), "owner close did not retire both participants");
-    }
-    active->client->onWorkerStop(active->client, 0, context);
-    active->server->onWorkerStop(active->server, 0, context);
-    for (size_t i = 0; i < active->count_packets; ++i)
-    {
-        bufferpoolReuseBuffer(getWorkerBufferPool(0), active->queue[i].buffer);
-    }
-    requireRetired(active->app, active->client, "the application line survived cleanup");
-    requireRetired(active->transport, active->client, "the client's owned carrier survived cleanup");
-    requireRetired(active->service_line, active->server, "the server's owned service line survived cleanup");
-    requireRetired(active->carrier, active->server, "the borrowed carrier survived its owner's cleanup");
-    twfChainDestroy(active->chain);
-    tunnel_t *tunnels[] = {active->source, active->client, active->wire, active->server, active->service};
-    for (unsigned i = 0; i < ARRAY_SIZE(tunnels); ++i)
-    {
-        tunnels[i]->onDestroy(tunnels[i], context);
-    }
-    for (unsigned i = 0; i < ARRAY_SIZE(active->nodes); ++i)
-    {
-        cJSON_Delete(active->nodes[i].node_settings_json);
-        memoryFree(active->nodes[i].type);
-    }
-    active = NULL;
-}
+static void teardown(void);
 
 static bool serviceOpened(void)
 {
@@ -1274,42 +1224,6 @@ static void caseIgnoredInputKeepsServiceDeadline(void)
     teardown();
 }
 
-/* Worker stop while the native handshake is in flight: the client waits for an answer to its connect request, and
- * the server has answered a carrier that has no service line yet. */
-static void caseWorkerStopDuringHandshake(void)
-{
-    static fixture_t fixture;
-    setup(&fixture, kDefaultSettings);
-    fixture.hold_wire = true;
-    openApp();
-    enetRequire(fixture.transport != NULL && fixture.carrier != NULL, "the client did not open its carrier");
-    enetRequire(fixture.count_packets == 1 && fixture.queue[0].direction == 0,
-                "the client did not send exactly one connect request");
-    /* Give the server the request and keep its answer on the wire. */
-    sbuf_t *request       = fixture.queue[0].buffer;
-    fixture.count_packets = 0;
-    tunnelNextUpstreamPayload(fixture.wire, fixture.carrier, request);
-    enetRequire(fixture.count_packets >= 1 && fixture.queue[0].direction == 1,
-                "the server did not answer the connect request");
-    enetRequire(fixture.service_inits == 0, "the server created a service line before the native handshake");
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    fixture.client->onQuiesceRequest(fixture.client, context);
-    fixture.server->onQuiesceRequest(fixture.server, context);
-    fixture.client->onWorkerQuiesce(fixture.client, 0, context);
-    fixture.server->onWorkerQuiesce(fixture.server, 0, context);
-    enetRequire(twfComponentTimers(getWorkerLoop(0)) == timers_at_start,
-                "worker quiescence left a handshake timer attached");
-    fixture.client->onWorkerStop(fixture.client, 0, context);
-    fixture.server->onWorkerStop(fixture.server, 0, context);
-    enetRequire(! lineIsAlive(fixture.transport) && fixture.transport_finishes == 1,
-                "the client's carrier survived a stop during the handshake");
-    enetRequire(fixture.app_finishes == 1 && fixture.carrier_finishes == 1,
-                "a borrowed line's owner was not told at a stop during the handshake");
-    enetRequire(fixture.service_inits == 0 && fixture.service_finishes == 0,
-                "a stop during the handshake created or finished a service line");
-    teardown();
-}
-
 static void caseConstructorErrors(void)
 {
     static const char *invalid[] = {
@@ -1340,15 +1254,37 @@ static bool pumpUntilWithin(bool (*done)(void), unsigned timeout_ms)
 
 #include "fixtures/protocols/reliable_pair_cases.h"
 
+/* Worker stop while the native handshake is in flight: the client waits for an answer to its connect request, and
+ * the server has answered a carrier that has no service line yet. */
+static void caseWorkerStopDuringHandshake(void)
+{
+    static fixture_t fixture;
+    setup(&fixture, kDefaultSettings);
+    fixture.hold_wire = true;
+    openApp();
+    enetRequire(fixture.transport != NULL && fixture.carrier != NULL, "the client did not open its carrier");
+    enetRequire(fixture.count_packets == 1 && fixture.queue[0].direction == 0,
+                "the client did not send exactly one connect request");
+    /* Give the server the request and keep its answer on the wire. */
+    sbuf_t *request       = fixture.queue[0].buffer;
+    fixture.count_packets = 0;
+    tunnelNextUpstreamPayload(fixture.wire, fixture.carrier, request);
+    enetRequire(fixture.count_packets >= 1 && fixture.queue[0].direction == 1,
+                "the server did not answer the connect request");
+    enetRequire(fixture.service_inits == 0, "the server created a service line before the native handshake");
+    stopHandshake();
+}
+
 int main(void)
 {
-    /* Two runtimes in one process: nothing of the first may be needed by, or left for, the second. */
+    /* Repeat the suite in one process. Each worker stop needs a fresh runtime. */
     for (int runtime = 0; runtime < 2; ++runtime)
     {
         enetRuntimeStart();
         timers_at_start = twfComponentTimers(getWorkerLoop(0));
         TEST_RUN_CASE(caseLiveReaderPause);
         TEST_RUN_CASE(caseIncompatibleOffers);
+        TEST_RUN_CASE(caseClosedEndpointAdmission);
         TEST_RUN_CASE(caseCarrierInitRefusal);
         TEST_RUN_CASE(caseCarrierResumeRevoked);
         TEST_RUN_CASE(caseFinishBehindSendGate);
@@ -1373,11 +1309,15 @@ int main(void)
         TEST_RUN_CASE(caseSendThreshold);
         TEST_RUN_CASE(caseStartupPressure);
         TEST_RUN_CASE(casePressureDuringPayload);
-        TEST_RUN_CASE(caseWorkerStopDuringHandshake);
         TEST_RUN_CASE(caseIgnoredInputKeepsServiceDeadline);
         TEST_RUN_CASE(caseConstructorErrors);
         TEST_RUN_CASE(caseWorkerQuiescesBeforePortClosure);
         enetRequire(twfComponentTimers(getWorkerLoop(0)) == 0, "a timer survived worker drain");
+        enetRuntimeStop();
+
+        enetRuntimeStart();
+        timers_at_start = twfComponentTimers(getWorkerLoop(0));
+        TEST_RUN_CASE(caseWorkerStopDuringHandshake);
         enetRuntimeStop();
     }
     return 0;

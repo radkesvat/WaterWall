@@ -8,7 +8,6 @@ void domainresolverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecy
         return;
     assert(currentThreadOwnsWorker(wid));
     assert(wid < ts->dns_workers_count);
-    ts->dns_worker_closed[wid] = true;
     if (ts->dns_workers[wid] != NULL)
         domainresolverTransportQuiesce(ts->dns_workers[wid]);
 }
@@ -43,7 +42,9 @@ domainresolver_transport_t *domainresolverGetTransportForLine(tunnel_t *t, line_
     const wid_t              wid = lineGetWID(l);
     assert(lineIsOnCurrentWorker(l));
     assert(wid < ts->dns_workers_count);
-    if (ts->dns_worker_closed[wid])
+    // The provider API can run outside Init. Never create a channel during worker cleanup.
+    const wloop_t *loop = getWorker(wid)->loop;
+    if (loop == NULL || wloopIsQuiescing(loop))
         return NULL;
     assert(ts->dns_egress != NULL);
     if (ts->dns_workers[wid] == NULL)

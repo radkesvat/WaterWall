@@ -7,14 +7,13 @@ void keepaliveclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
 
     keepaliveclient_tstate_t       *ts    = tunnelGetState(t);
     keepaliveclient_worker_state_t *state = &ts->worker_states[wid];
-    state->quiesced                       = true;
-    if (state->idle_table != NULL)
-    {
+    if (state->idle_table == NULL)
+        return;
+    if (state->active_lines)
         localidletableQuiesce(state->idle_table);
-        if (state->active_lines == 0)
-        {
-            localidletableDestroy(state->idle_table);
-            state->idle_table = NULL;
-        }
+    else
+    {
+        localidletableDestroy(state->idle_table);
+        state->idle_table = NULL;
     }
 }

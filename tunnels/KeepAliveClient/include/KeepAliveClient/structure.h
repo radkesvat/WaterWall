@@ -9,7 +9,6 @@ typedef struct keepaliveclient_worker_state_s
     /* Quiescence stops expiry; the last borrowed line releases its table. */
     local_idle_table_t *idle_table;
     size_t              active_lines;
-    bool                quiesced;
 } keepaliveclient_worker_state_t;
 
 typedef struct keepaliveclient_tstate_s

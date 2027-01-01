@@ -65,7 +65,7 @@ static void testProductionSettingsReachProductionNetif(void)
 
         ctp_tstate_t *ts = tunnelGetState(t);
         memoryZero(ts, sizeof(*ts));
-        atomic_init(&ts->stopping, false);
+        atomic_init(&ts->accepting, true);
 
         cJSON *settings = cJSON_Parse(settings_json[i]);
         require(settings != NULL, "failed to parse settings");

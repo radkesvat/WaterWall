@@ -31,7 +31,7 @@ bool ctpUdpOpenFlow(tunnel_t *t, line_t *l, ctp_lstate_t *ls, const ip_addr_t *d
     assert(entered);
     discard entered;
 
-    if (UNLIKELY(atomicLoadRelaxed(&ts->stopping)))
+    if (UNLIKELY(! ctpTunnelAccepting(t)))
     {
         goto done;
     }
@@ -164,7 +164,7 @@ void ctpUdpSendPayload(tunnel_t *t, line_t *l, ctp_lstate_t *ls, sbuf_t *buf)
     assert(entered);
     discard entered;
 
-    if (! atomicLoadRelaxed(&ts->stopping) && ls->udp_pcb != NULL)
+    if (ctpTunnelAccepting(t) && ls->udp_pcb != NULL)
     {
         // A zero-length datagram is valid UDP and reaches the peer as a header
         // with no payload, so it is sent rather than discarded.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fixtures/managed_lines.h"
+#include "fixtures/worker_shutdown.h"
 #include "tunnel_admission.h"
 
 /* Each fixture binds its real neighbors before indexing. Protocol-focused
@@ -17,6 +18,20 @@ static inline line_t *httpTestLine(tunnel_t *owner)
     line_t *line = twfObservedLine(owner);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(line), IP_PROTO_TCP);
     return line;
+}
+
+/* Stop runs after normal dispatch closes and the loop unlinks deferred closes.
+ * A fixture can inspect the effects of dispatch drain before running Stop. */
+static inline void httpTestStopWorker(tunnel_t *http, const ww_lifecycle_context_t *context)
+{
+    worker_t *worker = getCurrentWorker();
+    if (worker->dispatch.phase != kDispatchDraining)
+    {
+        twfBeginWorkerQuiesce(worker);
+        http->onWorkerQuiesce(http, worker->wid, context);
+        twfDrainWorkerDispatch(worker);
+    }
+    http->onWorkerStop(http, worker->wid, context);
 }
 
 /* Vary charge independently of the payload by one padding alignment. */

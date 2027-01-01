@@ -8,18 +8,12 @@
 typedef struct kcpserver_carrier_s kcpserver_carrier_t;
 typedef struct kcpserver_session_s kcpserver_session_t;
 
-typedef struct kcpserver_worker_s
-{
-    kcpserver_carrier_t *carriers; // Session/timer roots, including detached service drains.
-    bool                 quiescing;
-} kcpserver_worker_t;
-
 typedef struct kcpserver_tstate_s
 {
-    kcp_options_t       options;
-    atomic_bool         stopping;
-    wid_t               workers_count;
-    kcpserver_worker_t *workers;
+    kcp_options_t         options;
+    atomic_bool           stopping;
+    wid_t                 workers_count;
+    kcpserver_carrier_t **carriers; // Per-worker lists include detached service drains.
 } kcpserver_tstate_t;
 
 typedef enum kcpserver_line_kind_e

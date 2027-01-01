@@ -78,10 +78,7 @@ void speedtestclientTunnelOnStart(tunnel_t *t)
                                                            NULL) != kWorkerMessageSubmitAccepted))
         {
             memoryFree(stream_id_ptr);
-            if (! atomicLoadRelaxed(&state->stopping))
-            {
-                startupFailureRecord(1);
-            }
+            startupFailureRecord(1);
             return;
         }
     }

@@ -332,7 +332,7 @@ input_result_t ptcTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
     ptc_tstate_t *state                = tunnelGetState(t);
     const bool    recalculate_checksum = packettunnelTakeChecksumRequest(buf);
 
-    if (UNLIKELY(atomicLoadRelaxed(&state->stopping)))
+    if (UNLIKELY(! ptcTunnelAccepting(t)))
     {
         lineReuseBuffer(l, buf);
         return kInputReady;
@@ -402,8 +402,7 @@ input_result_t ptcTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input)
 void ptcTunnelUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
 {
     assert(lineIsOnCurrentWorker(l) && tunnelchainIsWorkerPacketLine(tunnelGetChain(t), l));
-    ptc_tstate_t *state = tunnelGetState(t);
-    if (UNLIKELY(atomicLoadRelaxed(&state->stopping)))
+    if (UNLIKELY(! ptcTunnelAccepting(t)))
     {
         lineReuseBuffer(l, buf);
         return;
@@ -419,7 +418,7 @@ void ptcTunnelUpstreamPayloadAfterAffinity(tunnel_t *t, line_t *l, sbuf_t *buf)
     const bool        entered = wwLwipEngineEnter(engine, &previous);
     assert(entered);
     discard entered;
-    if (UNLIKELY(atomicLoadRelaxed(&state->stopping)))
+    if (UNLIKELY(! ptcTunnelAccepting(t)))
     {
         wwLwipEngineLeave(engine, previous);
         lineReuseBuffer(l, buf);
