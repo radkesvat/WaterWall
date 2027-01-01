@@ -207,14 +207,7 @@ void tlsclientTunnelstateDestroy(tlsclient_tstate_t *ts)
 {
     assert(ts != NULL);
 
-    if (ts->fragment_tunnel != NULL)
-    {
-        tunnelOwnedChildDestroy(ts->fragment_tunnel);
-        ts->fragment_tunnel = NULL;
-    }
-    cJSON_Delete(ts->fragment_settings);
-    ts->fragment_settings = NULL;
-    nodeClearChild(&ts->fragment_node);
+    nodeDestroyChildWithOwnedSettings(&ts->fragment_node);
 
     tlsclientFreeSslContextPool(&ts->threadlocal_ssl_contexts);
     tlsclientFreeSslContextPool(&ts->threadlocal_ech_grease_inner_ssl_contexts);

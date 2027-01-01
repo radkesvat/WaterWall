@@ -1,5 +1,4 @@
 #include "../../Internals/paired_pressure.h"
-#include "UserController/interface.h"
 #include "internal.h"
 
 /* Only the remote holds a link reference. Clear both links before
@@ -50,7 +49,7 @@ void vlessserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 
 void vlessserverTunnelstateDestroy(vlessserver_tstate_t *ts)
 {
-    usercontrollerDestroyChild(&ts->user_controller);
+    nodeDestroyChild(&ts->user_controller);
 
     for (uint32_t i = 0; i < ts->user_count; ++i)
     {

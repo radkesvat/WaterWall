@@ -2675,12 +2675,11 @@ static void testUdpSpliceCapabilities(void)
     combined_listener->hash_name = combined_listener->hash_type;
     combined_listener->next      = combined_connector->type;
     combined_listener->hash_next = combined_connector->hash_type;
-    node_t children[4];
-    require(nodeConfigureChild(&children[0], nodeTcpListenerGet(), combined_listener, ".tcp", settings) &&
-                nodeConfigureChild(&children[1], nodeUdpListenerGet(), combined_listener, ".udp", NULL) &&
-                nodeConfigureChild(&children[2], nodeTcpConnectorGet(), combined_connector, ".tcp", NULL) &&
-                nodeConfigureChild(&children[3], nodeUdpConnectorGet(), combined_connector, ".udp", NULL),
-            "combined wrapper child configuration");
+    node_t children[4]           = {0};
+    nodeConfigureChild(&children[0], nodeTcpListenerGet(), combined_listener, ".tcp", settings);
+    nodeConfigureChild(&children[1], nodeUdpListenerGet(), combined_listener, ".udp", NULL);
+    nodeConfigureChild(&children[2], nodeTcpConnectorGet(), combined_connector, ".tcp", NULL);
+    nodeConfigureChild(&children[3], nodeUdpConnectorGet(), combined_connector, ".udp", NULL);
     require(children[0].node_settings_json == settings, "child configuration did not borrow settings");
     for (size_t i = 0; i < ARRAY_SIZE(children); ++i)
         require(children[i].next == NULL && children[i].hash_next == 0,
@@ -2709,7 +2708,7 @@ static void testUdpSpliceCapabilities(void)
         }
     for (unsigned i = 0; i < 4; ++i)
     {
-        nodeClearChild(&children[i]);
+        nodeDestroyChild(&children[i]);
         require(children[i].name == NULL && children[i].next == NULL && children[i].type == NULL &&
                     children[i].hash_name == 0 && children[i].hash_next == 0 && children[i].node_settings_json == NULL,
                 "child cleanup did not clear owned identity and borrowed settings references");
@@ -2718,15 +2717,70 @@ static void testUdpSpliceCapabilities(void)
             "child cleanup changed borrowed settings");
     cJSON_Delete(settings);
 
-    node_t partial = {.type = stringDuplicate("partial")};
-    nodeClearChild(&partial);
-    require(partial.type == NULL, "partial child cleanup did not clear its type");
-    nodeClearChild(&partial);
-
     for (unsigned i = 0; i < ARRAY_SIZE(nodes); ++i)
         memoryFree(nodes[i].type);
 }
 #endif
+
+static unsigned private_child_destroys;
+
+static void destroyPrivateChild(tunnel_t *t, const ww_lifecycle_context_t *context)
+{
+    const node_t *node = tunnelGetNode(t);
+    require(context && context->scope == kWwLifecycleOwnedChildStop &&
+                context->close_policy == kWwLifecycleCloseAbortive,
+            "private child received the wrong lifecycle context");
+    require(node->instance == t && node->name && strcmp(node->name, "parent.helper") == 0 && node->type &&
+                strcmp(node->type, "Child") == 0,
+            "private child lost its descriptor before destruction");
+    require(cJSON_IsObject(node->node_json) &&
+                cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(node->node_settings_json, "enabled")),
+            "private child lost its settings before destruction");
+    ++private_child_destroys;
+    tunnelDestroy(t);
+}
+
+static tunnel_t *createPrivateChild(node_t *node)
+{
+    require(node->instance == NULL, "child descriptor already had an instance at construction");
+    tunnel_t *child = tunnelCreate(node, 0, 0);
+    require(child != NULL, "private child fixture allocation failed");
+    child->onDestroy = destroyPrivateChild;
+    return child;
+}
+
+static void testPrivateChildOwnership(void)
+{
+    node_t owner    = {.name = (char *) "parent", .node_json = cJSON_Parse("{\"settings\":{\"enabled\":true}}")};
+    cJSON *settings = cJSON_GetObjectItemCaseSensitive(owner.node_json, "settings");
+    require(settings != NULL, "private child settings fixture");
+    for (unsigned owned = 0; owned < 2; ++owned)
+    {
+        private_child_destroys = 0;
+        node_t child           = {0};
+        node_t descriptor      = {.type = stringDuplicate("Child"), .createHandle = createPrivateChild};
+        cJSON *input           = owned ? cJSON_Duplicate(settings, true) : settings;
+        nodeConfigureChild(&child, descriptor, &owner, ".helper", input);
+        require(child.node_json == owner.node_json && child.node_settings_json == input &&
+                    child.hash_name == calcHashBytes("parent.helper", strlen("parent.helper")),
+                "private child lost its identity or borrowed configuration");
+        require(nodemanagerCreateTunnelInstance(&child) && child.instance, "private child was not published");
+        void (*destroy)(node_t *) = owned ? nodeDestroyChildWithOwnedSettings : nodeDestroyChild;
+        destroy(&child);
+        require(! child.instance && ! child.type && ! child.name && ! child.node_json && ! child.node_settings_json,
+                "private child cleanup left a stale descriptor");
+        destroy(&child);
+        require(private_child_destroys == 1, "private child was not destroyed exactly once");
+        require(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(settings, "enabled")),
+                "private child cleanup released the owner's settings");
+    }
+    cJSON_Delete(owner.node_json);
+
+    node_t partial = {.type = stringDuplicate("partial")};
+    nodeDestroyChild(&partial);
+    require(partial.type == NULL, "partial child cleanup did not clear its type");
+    nodeDestroyChild(&partial);
+}
 
 static void testNodeManagerPreFinalizationChainCleanup(void)
 {
@@ -2844,6 +2898,7 @@ int main(void)
     }
 #endif
     GSTATE.splice_disabled = saved_splice_disabled;
+    testPrivateChildOwnership();
     testNodeManagerPreFinalizationChainCleanup();
 
     printf("ALL node_layer_validation unit tests passed successfully!\n");

@@ -480,23 +480,19 @@ typedef struct ipmanipulator_tstate_s
     uint32_t trick_first_sni_final_delay_ms;
     int      trick_first_sni_ttl;
 
-    node_t        internal_tls_client_node;
-    struct cJSON *internal_tls_client_settings;
-    tunnel_t     *internal_tls_client_tunnel;
+    node_t internal_tls_client_node;
 
     char     *trick_smuggle_sni_value;
     uint16_t  trick_smuggle_sni_value_len;
     uint32_t  trick_smuggle_sni_delay_ms;
     node_t   *trick_real_sni_upstream_node;
     tunnel_t *trick_real_sni_upstream_tunnel;
-    tunnel_t *trick_real_sni_tls_client_tunnel;
 
     char     *trick_overlap_sni_value;
     uint16_t  trick_overlap_sni_value_len;
     uint32_t  trick_overlap_sni_delay_ms;
     uint32_t  trick_overlap_sni_hold_timeout_ms;
     int       trick_overlap_sni_syn_ttl;
-    tunnel_t *trick_overlap_sni_tls_client_tunnel;
 
     char     *trick_synfin_sni_value;
     uint16_t  trick_synfin_sni_value_len;
@@ -511,7 +507,6 @@ typedef struct ipmanipulator_tstate_s
     bool      trick_synfin_sni_random_syn_sequence;
     bool      trick_synfin_sni_random_fin_sequence;
     bool      trick_synfin_sni_use_rst;
-    tunnel_t *trick_synfin_sni_tls_client_tunnel;
 
     char    *trick_ech_sni_value;
     uint16_t trick_ech_sni_value_len;
@@ -566,6 +561,15 @@ typedef struct ipmanipulator_tstate_s
     enum tcp_bit_action_dynamic_value down_tcp_bit_fin_action;
 
 } ipmanipulator_tstate_t;
+
+/* Only instances with a private TLS client install lifecycle forwarding hooks. */
+static inline tunnel_t *ipmanipulatorUnchainedTlsChild(const tunnel_t *t)
+{
+    const ipmanipulator_tstate_t *state = tunnelGetConstState(t);
+    tunnel_t                     *child = state->internal_tls_client_node.instance;
+    assert(child != NULL && tunnelGetChain(child) == NULL);
+    return child;
+}
 
 typedef struct ipmanipulator_lstate_s
 {

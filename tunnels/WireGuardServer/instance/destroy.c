@@ -1,20 +1,13 @@
 #include "WireGuardServer/structure.h"
 
-static void destroyChild(node_t *node, tunnel_t *child)
-{
-    if (child != NULL)
-        tunnelOwnedChildDestroy(child);
-    nodeClearChild(node);
-}
-
 void wireguardserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard   context;
     server_t *state = tunnelGetState(t);
     assert(atomicLoad(&state->dispatch.count) == 0 && atomicLoad(&state->ingress_count) == 0);
-    destroyChild(&state->ptc_node, state->ptc);
-    destroyChild(&state->binding_node, state->binder);
-    destroyChild(&state->controller_node, state->controller);
+    nodeDestroyChild(&state->ptc_node);
+    nodeDestroyChild(&state->binding_node);
+    nodeDestroyChild(&state->controller_node);
     while (state->binding_head != NULL)
         wireguardserverClearBinding(state, state->binding_head);
     binding_map_t_drop(&state->epochs);

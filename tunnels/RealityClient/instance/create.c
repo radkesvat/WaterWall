@@ -21,22 +21,14 @@ static bool initializeInternalTlsClient(tunnel_t *t, node_t *node)
 {
     realityclient_tstate_t *ts = tunnelGetState(t);
 
-    ts->tls_settings = cJSON_Duplicate(node->node_settings_json, true);
-
-    if (! nodeConfigureChild(&ts->tls_node, nodeTlsClientGet(), node, ".internal-tls-client", ts->tls_settings))
-    {
-        LOGF("RealityClient: failed to configure internal TlsClient");
-        return false;
-    }
-
-    ts->tls_tunnel = tlsclientTunnelCreate(&ts->tls_node);
-    if (ts->tls_tunnel == NULL)
+    nodeConfigureChild(&ts->tls_node, nodeTlsClientGet(), node, ".internal-tls-client", node->node_settings_json);
+    if (! nodemanagerCreateTunnelInstance(&ts->tls_node))
     {
         LOGF("RealityClient: failed to create internal TlsClient");
         return false;
     }
 
-    if (! tlsclientTunnelEnableHandshakeTakeover(ts->tls_tunnel, t, realityclientHandshakeReady))
+    if (! tlsclientTunnelEnableHandshakeTakeover(ts->tls_node.instance, t, realityclientHandshakeReady))
     {
         LOGF("RealityClient: internal TlsClient rejected handshake takeover configuration");
         return false;

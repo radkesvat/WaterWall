@@ -133,7 +133,7 @@ static void testConfigurationRefusals(void)
     require(! usercontrollerCreateChild(&child, owner, resolve), "unresolved auth node accepted");
     require(! child.type && ! child.name && ! child.instance && ! child.node_settings_json,
             "failed controller construction retained a partial child");
-    usercontrollerDestroyChild(&child);
+    nodeDestroyChild(&child);
     require(cJSON_HasObjectItem(server.node_settings_json, "auth-client-node-name"), "rollback lost borrowed settings");
     tunnelDestroy(owner);
     cJSON_Delete(server.node_settings_json);
@@ -294,7 +294,7 @@ static void testSavedMode(bool reverse, mode_source_t source, usercontroller_pay
     twfChainDestroy(chain);
     if (source == kCreatorMode)
     {
-        usercontrollerDestroyChild(&node);
+        nodeDestroyChild(&node);
         require(! node.instance && ! node.type && ! node.name && ! node.node_settings_json &&
                     cJSON_HasObjectItem(server.node_settings_json, "auth-client-node-name"),
                 "controller teardown retained the child or lost borrowed settings");

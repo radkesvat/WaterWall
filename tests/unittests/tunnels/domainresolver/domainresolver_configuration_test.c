@@ -223,7 +223,8 @@ int main(void)
         tunnel_t *resolver = createResolver(settings);
         require(resolver != NULL, "native resolver requires unavailable connector");
         domainresolver_tstate_t *ts = tunnelGetState(resolver);
-        require(ts->mode == kDomainResolverModeNative && ts->dns_connector == NULL && ts->dns_workers == NULL,
+        require(ts->mode == kDomainResolverModeNative && ts->dns_connector_node.instance == NULL &&
+                    ts->dns_workers == NULL,
                 "native construction created line transport state");
         require(ts->resolve && ts->strategy == GSTATE.domain_strategy,
                 "omitted flat fields lost enabled native/core defaults");
@@ -326,7 +327,7 @@ int main(void)
                     (dns_entries[i] == NULL ? ts->dns_next == NULL
                                             : ts->dns_next != NULL && strcmp(ts->dns_next, dns_entries[i]) == 0),
                 "omitted, same-next, or override DNS egress was not preserved");
-        require((ts->dns_head != NULL) == (ts->dns_next != NULL && strcmp(ts->dns_next, "app-out") != 0),
+        require((ts->dns_head_node.instance != NULL) == (ts->dns_next != NULL && strcmp(ts->dns_next, "app-out") != 0),
                 "only a distinct DNS branch should allocate a private head");
         require(strcmp(chain->node->next, "app-out") == 0, "DNS configuration changed the application next");
         require(strcmp(ts->dns_options.servers_csv, "127.0.0.1:5353,2001:db8::53,[::1]:5353") == 0,

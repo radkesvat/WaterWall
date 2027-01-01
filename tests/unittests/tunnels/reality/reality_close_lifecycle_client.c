@@ -8,6 +8,7 @@
  * private endpoint state, credentials fixture and managed line teardown.
  * CTest: waterwall.reality_close_lifecycle_unit
  */
+#include "RealityClient/interface.h"
 #include "RealityClient/structure.h"
 #include "tunnel_dispatch.h"
 #include "tunnel_flow_advanced.h"
@@ -22,6 +23,7 @@
 
 #include "TlsClient/structure.h"
 #include "fixtures/managed_lines.h"
+#include "fixtures/worker_registry_fixture.h"
 
 enum client_tls_fixture_e
 {
@@ -469,9 +471,14 @@ static void clientFixtureInitializeWithPoolSizes(client_lifecycle_fixture_t *fix
     fixture->prev      = tunnelCreate(NULL, sizeof(client_lifecycle_context_t *), 0);
     fixture->reality   = tunnelCreate(NULL, sizeof(realityclient_tstate_t), sizeof(realityclient_lstate_t));
     fixture->next      = tunnelCreate(NULL, sizeof(client_lifecycle_context_t *), 0);
-    fixture->tls       = tunnelCreate(NULL, sizeof(tlsclient_tstate_t), sizeof(tlsclient_lstate_t));
-    requireClient(fixture->prev != NULL && fixture->reality != NULL && fixture->next != NULL && fixture->tls != NULL,
+    requireClient(fixture->prev != NULL && fixture->reality != NULL && fixture->next != NULL,
                   "failed to create client lifecycle tunnels");
+    realityclient_tstate_t *ts = tunnelGetState(fixture->reality);
+    ts->algorithm              = kRealityV2AlgorithmChaCha20Poly1305;
+    ts->tls_node               = nodeTlsClientGet();
+    fixture->tls               = tunnelCreate(&ts->tls_node, sizeof(tlsclient_tstate_t), sizeof(tlsclient_lstate_t));
+    requireClient(fixture->tls != NULL, "failed to create private TLS fixture");
+    ts->tls_node.instance = fixture->tls;
     tunnelBind(fixture->prev, fixture->reality);
     tunnelBind(fixture->reality, fixture->tls);
     tunnelBind(fixture->tls, fixture->next);
@@ -511,9 +518,6 @@ static void clientFixtureInitializeWithPoolSizes(client_lifecycle_fixture_t *fix
     tunnelNextUpstreamInit(fixture->prev, fixture->line);
     requireClient(tunnelConsumerPaused(fixture->prev, fixture->line, true),
                   "Reality startup did not pause the application");
-    realityclient_tstate_t *ts = tunnelGetState(fixture->reality);
-    ts->algorithm              = kRealityV2AlgorithmChaCha20Poly1305;
-    ts->tls_tunnel             = fixture->tls;
     if (start == kClientFinishOnPause)
     {
         sbuf_t *nested = bufferpoolGetSmallBuffer(fixture->pool);
@@ -585,9 +589,8 @@ static void clientFixtureDestroy(client_lifecycle_fixture_t *fixture)
     wloopDestroy(&fixture->worker.loop);
     GSTATE.shortcut_loops = fixture->saved_loops;
     tunnelDestroy(fixture->prev);
-    tunnelDestroy(fixture->reality);
+    realityclientTunnelDestroy(fixture->reality, wwLifecycleStartupRollback());
     tunnelDestroy(fixture->next);
-    tunnelDestroy(fixture->tls);
 
     testWorkerUnbindWID();
     GSTATE.flag_initialized      = false;
@@ -1795,8 +1798,53 @@ static void testClientTruncatedRecord(void)
     clientFixtureDestroy(&fixture);
 }
 
+static void testClientPrivateTlsOwnership(void)
+{
+    testCaseSet("RealityClient private TLS settings and takeover rollback");
+    const uint32_t         saved_workers = GSTATE.workers_count;
+    test_worker_registry_t registry      = {0};
+    GSTATE.workers_count                 = 1;
+    testWorkerRegistryInstall(&registry);
+
+    node_t client    = nodeRealityClientGet();
+    client.name      = (char *) "client";
+    client.next      = (char *) "wire";
+    client.hash_name = calcHashBytes(client.name, stringLength(client.name));
+    client.hash_next = calcHashBytes(client.next, stringLength(client.next));
+    client.node_settings_json =
+        cJSON_Parse("{\"sni\":\"tls.integration.test\",\"verify\":false,\"password\":\"p\",\"kdf-iterations\":1,"
+                    "\"fragment\":{\"mode\":\"counter\",\"count\":1,\"cuts\":[[250,0,100]]}}");
+    requireClient(client.node_settings_json != NULL && nodemanagerCreateTunnelInstance(&client),
+                  "RealityClient with nested fragment helper failed to initialize");
+    const realityclient_tstate_t *ts = tunnelGetState(client.instance);
+    requireClient(ts->tls_node.instance != NULL && ts->tls_node.instance->node == &ts->tls_node &&
+                      ts->tls_node.node_settings_json == client.node_settings_json,
+                  "private TLS must borrow the client settings");
+    const tlsclient_tstate_t *tls      = tunnelGetState(ts->tls_node.instance);
+    const cJSON              *fragment = cJSON_GetObjectItemCaseSensitive(client.node_settings_json, "fragment");
+    requireClient(tls->fragment_node.instance != NULL && cJSON_IsObject(tls->fragment_node.node_settings_json) &&
+                      tls->fragment_node.node_settings_json != fragment,
+                  "private fragment helper must own its settings");
+    client.instance->onDestroy(client.instance, wwLifecycleStartupRollback());
+    client.instance = NULL;
+
+    /* A valid TLS delay refuses takeover after both private children exist. */
+    cJSON *shaping = cJSON_Parse("{\"scope\":{\"first-application-records\":1},"
+                                 "\"outcomes\":[{\"probability\":100,\"delay\":{\"probability\":100,\"ms\":1}}]}");
+    requireClient(shaping != NULL && cJSON_AddItemToObject(client.node_settings_json, "tls13-record-shaping", shaping),
+                  "could not add the TLS delay to the original client settings");
+    requireClient(! nodemanagerCreateTunnelInstance(&client) && client.instance == NULL,
+                  "failed TLS takeover published an instance");
+    cJSON_Delete(client.node_settings_json);
+    memoryFree(client.type);
+    testWorkerRegistryRestore(&registry);
+    GSTATE.workers_count = saved_workers;
+}
+
 void realityTestClientCloseLifecycle(void)
 {
+    testClientPrivateTlsOwnership();
+    testCaseSet("RealityClient close lifecycle");
     testClientTruncatedRecord();
     testClientTls12CoalescedWireBeforeReentrantReply();
     client_lifecycle_fixture_t fixture;

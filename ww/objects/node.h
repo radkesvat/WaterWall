@@ -4,6 +4,7 @@
  * Core node definition shared by node loading, chaining, and tunnel creation.
  */
 
+#include "cJSON.h"
 #include "global_state.h"
 #include "shiftbuffer.h"
 #include "tunnel.h"
@@ -312,24 +313,18 @@ static inline char *nodeMakeChildName(const node_t *node, const char *suffix)
     return stringConcat(base, suffix);
 }
 
-/* Adopt the template's owned type and create the child's name. Private links belong to topology description.
- * JSON, settings, and configuration references are borrowed. */
-static inline bool nodeConfigureChild(node_t *child, node_t template_node, const node_t *owner, const char *suffix,
-                                      struct cJSON *settings)
+/* Initialize a fresh private descriptor. Adopt the template's owned type
+ * (duplicate a registry type first) and create the child's name. The owner
+ * supplies the settings lifetime. Describe private links in onDescribe. */
+static inline void nodeConfigureChild(node_t *child, node_t template_node, const node_t *owner, const char *suffix,
+                                      cJSON *settings)
 {
     assert(child != NULL);
     assert(owner != NULL);
 
-    *child = template_node;
-
-    child->name = nodeMakeChildName(owner, suffix);
-    if (child->name == NULL)
-    {
-        return false;
-    }
-
-    child->hash_name = calcHashBytes(child->name, stringLength(child->name));
-
+    *child                     = template_node;
+    child->name                = nodeMakeChildName(owner, suffix);
+    child->hash_name           = calcHashBytes(child->name, stringLength(child->name));
     child->next                = NULL;
     child->hash_next           = 0;
     child->version             = owner->version;
@@ -337,16 +332,25 @@ static inline bool nodeConfigureChild(node_t *child, node_t template_node, const
     child->node_settings_json  = settings;
     child->node_manager_config = owner->node_manager_config;
     child->instance            = NULL;
-    return true;
 }
 
-/* Release a private child's owned metadata and reset the descriptor after its
- * tunnel has been destroyed. This also handles zeroed or partially set up children.
- * The owner manages the lifetime of the JSON, settings, and configuration. */
-static inline void nodeClearChild(node_t *child)
+/* The parent owns this descriptor and its strings. Keep the descriptor and
+ * borrowed settings intact through onDestroy. Also safe before construction,
+ * on rollback and for an empty descriptor. */
+static inline void nodeDestroyChild(node_t *child)
 {
     assert(child != NULL);
+    if (child->instance != NULL)
+        tunnelOwnedChildDestroy(child->instance);
     memoryFree(child->name);
     memoryFree(child->type);
     memoryZero(child, sizeof(*child));
+}
+
+/* Use only for a settings tree owned exclusively by this child. */
+static inline void nodeDestroyChildWithOwnedSettings(node_t *child)
+{
+    cJSON *settings = child->node_settings_json;
+    nodeDestroyChild(child);
+    cJSON_Delete(settings);
 }

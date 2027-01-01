@@ -51,8 +51,8 @@ static void fixtureSetup(tcpudpconnector_fixture_t *fixture)
     tunnelBind(fixture->tcp_entry, fixture->tcp_connector);
     tunnelBind(fixture->udp_entry, fixture->udp_connector);
     tcpudpconnector_tstate_t *ts = tunnelGetState(fixture->connector);
-    ts->tcp_connector            = fixture->tcp_connector;
-    ts->udp_connector            = fixture->udp_connector;
+    ts->tcp_node.instance        = fixture->tcp_connector;
+    ts->udp_node.instance        = fixture->udp_connector;
     ts->tcp_entry                = fixture->tcp_entry;
     ts->udp_entry                = fixture->udp_entry;
     tunnel_t *path[]             = {fixture->prev,

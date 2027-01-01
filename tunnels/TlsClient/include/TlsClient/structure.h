@@ -28,9 +28,7 @@ typedef struct tlsclient_tstate_s
     tlsclient_handshake_ready_fn handshake_ready;
     SSL_CTX                    **threadlocal_ssl_contexts;
     SSL_CTX                    **threadlocal_ech_grease_inner_ssl_contexts;
-    tunnel_t                    *fragment_tunnel;
     node_t                       fragment_node;
-    cJSON                       *fragment_settings;
 } tlsclient_tstate_t;
 
 typedef enum tlsclient_takeover_phase_e

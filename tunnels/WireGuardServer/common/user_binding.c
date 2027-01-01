@@ -5,7 +5,7 @@
 void wireguardserverBindingInit(tunnel_t *t, line_t *line)
 {
     server_t                                      *state    = *(server_t **) tunnelGetState(t);
-    const uint64_t                                 epoch    = ptcLineSourceEpoch(state->ptc, line);
+    const uint64_t                                 epoch    = ptcLineSourceEpoch(state->ptc_node.instance, line);
     uint8_t                                        key[32]  = {0};
     authenticationclient_wireguard_authorization_t expected = {0}, current = {0};
     bool                                           found = false;
@@ -42,5 +42,6 @@ void wireguardserverBindingInit(tunnel_t *t, line_t *line)
 usercontroller_payload_mode_t wireguardserverPayloadMode(tunnel_t *owner, line_t *line)
 {
     server_t *state = tunnelGetState(owner);
-    return ptcLineIsDatagram(state->ptc, line) ? kUserControllerPayloadDatagram : kUserControllerPayloadStream;
+    return ptcLineIsDatagram(state->ptc_node.instance, line) ? kUserControllerPayloadDatagram
+                                                             : kUserControllerPayloadStream;
 }

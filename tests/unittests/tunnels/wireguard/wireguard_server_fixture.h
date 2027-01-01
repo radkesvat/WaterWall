@@ -153,7 +153,12 @@ static void wgObserveStart(tunnel_t *t)
 }
 static void wgObserve(wg_server_fixture_t *f)
 {
-    tunnel_t *tunnels[] = {f->adapter, f->server, f->state->ptc, f->state->binder, f->state->controller, f->sink};
+    tunnel_t *tunnels[] = {f->adapter,
+                           f->server,
+                           f->state->ptc_node.instance,
+                           f->state->binding_node.instance,
+                           f->state->controller_node.instance,
+                           f->sink};
     for (unsigned i = 0; i < kWgFixtureTunnels; ++i)
     {
         tunnel_t *t         = tunnels[i];
@@ -313,10 +318,11 @@ static tunnel_t *wgServerFixtureConstruct(wg_server_fixture_t *f, const char *ex
     f->server_node.node_settings_json = cJSON_Parse(settings);
     ww_startup_context_t startup      = {0};
     wwStartupContextBegin(&startup);
-    f->server = f->server_node.createHandle(&f->server_node);
+    const bool created = nodemanagerCreateTunnelInstance(&f->server_node);
     discard wwStartupContextEnd(&startup);
-    f->server_node.instance = f->server;
-    if (f->server != NULL)
+    f->server = f->server_node.instance;
+    twfRequire(created == (f->server != NULL), "server construction published an inconsistent instance");
+    if (created)
         f->state = tunnelGetState(f->server);
     return f->server;
 }
@@ -359,9 +365,10 @@ static void wgServerFixtureSetupInOrder(wg_server_fixture_t *f, wid_t workers, c
                "pipeline assembly failed");
     f->chain = chains[0];
     twfRequire(f->chain->contains_packet_node && f->chain->tunnels.len == kWgFixtureTunnels &&
-                   f->adapter->next == f->server && f->server->next == f->state->ptc &&
-                   f->state->ptc->next == f->state->binder && f->state->binder->next == f->state->controller &&
-                   f->state->controller->next == f->sink,
+                   f->adapter->next == f->server && f->server->next == f->state->ptc_node.instance &&
+                   f->state->ptc_node.instance->next == f->state->binding_node.instance &&
+                   f->state->binding_node.instance->next == f->state->controller_node.instance &&
+                   f->state->controller_node.instance->next == f->sink,
                "connection pipeline did not resolve through its private helpers");
     twfRequire(tunnelchainFinalize(f->chain), "pipeline finalization failed");
     twfRequire(wwStartupSucceeded(wwStartupContextEnd(&startup)), "chain construction failed");

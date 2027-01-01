@@ -335,7 +335,7 @@ static void smugglesnitrickCleanupDelayedBuffer(line_t *l, sbuf_t *buf)
 sbuf_t *smugglesnitrickGenerateTlsClientHello(tunnel_t *t, line_t *l)
 {
     ipmanipulator_tstate_t *state = tunnelGetState(t);
-    return tlsclientTunnelGenerateClientHello(state->trick_real_sni_tls_client_tunnel,
+    return tlsclientTunnelGenerateClientHello(state->internal_tls_client_node.instance,
                                               l,
                                               (const uint8_t *) state->trick_smuggle_sni_value,
                                               state->trick_smuggle_sni_value_len);

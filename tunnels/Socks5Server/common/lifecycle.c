@@ -1,4 +1,3 @@
-#include "UserController/interface.h"
 #include "internal.h"
 
 #include "loggers/network_logger.h"
@@ -34,7 +33,7 @@ static void socks5serverDetachRemoteFromClient(socks5server_lstate_t *remote_ls)
 
 void socks5serverTunnelstateDestroy(socks5server_tstate_t *ts)
 {
-    usercontrollerDestroyChild(&ts->user_controller);
+    nodeDestroyChild(&ts->user_controller);
 
     if (ts->worker_associations != NULL)
     {

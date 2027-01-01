@@ -24,7 +24,6 @@ static unsigned established;
 static twf_worker_env_t env;
 static node_t           source_node, connector_node;
 static tunnel_chain_t  *chain;
-static tunnel_t        *connector;
 static line_t          *batch_target;
 static unsigned         source_finishes;
 
@@ -97,16 +96,15 @@ static tunnel_t *openFixture(bool combined, void (*on_est)(tunnel_t *, line_t *)
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
     tunnel_t *source = tunnelCreate(&source_node, 0, 0);
-    connector        = nodemanagerCreateTunnelInstance(&connector_node);
-    twfRequire(source != NULL && connector != NULL, "connector fixture construction failed");
+    twfRequire(source != NULL, "UDP source fixture construction failed");
+    twfRequire(nodemanagerCreateTunnelInstance(&connector_node), "connector fixture construction failed");
     source->fnEstD          = on_est;
     source->fnFinishD       = sourceFinish;
     source_node.instance    = source;
-    connector_node.instance = connector;
     source_node.hash_name   = calcHashBytes(source_node.name, stringLength(source_node.name));
     source_node.hash_next   = connector_node.hash_name =
         calcHashBytes(connector_node.name, stringLength(connector_node.name));
-    tunnel_t       *roots[] = {source, connector};
+    tunnel_t       *roots[] = {source, connector_node.instance};
     tunnel_chain_t *chains[ARRAY_SIZE(roots)];
     size_t          count = 0;
     twfRequire(topologyBuild(roots, ARRAY_SIZE(roots), 1, chains, &count) && count == 1,
@@ -151,7 +149,7 @@ static void closeFixture(tunnel_t *source, line_t *line)
         quiesceTunnels();
     for (uint16_t i = 0; i < chain->tunnels.len; ++i)
         chain->tunnels.tuns[i]->onWorkerStop(chain->tunnels.tuns[i], 0, context);
-    connector->onDestroy(connector, context);
+    connector_node.instance->onDestroy(connector_node.instance, context);
     tunnelDestroy(source);
     tunnelchainDestroy(chain);
     cJSON_Delete(connector_node.node_settings_json);
@@ -287,7 +285,7 @@ static void testFixedEndpoint(bool cancel)
                    bufferbudgetGetUsage(&ls->pending_budget).charge == kDomainResolverMaxPendingBytes,
                "UDP FIFO charged data beyond the retained buffer");
     settleLookup(line, ARES_SUCCESS, 0x7f000001U);
-    twfRequire(! lineTunnelIsAttached(line, connector) && ! writes && ! established,
+    twfRequire(! lineTunnelIsAttached(line, connector_node.instance) && ! writes && ! established,
                "connector Init ran in the DNS callback");
     if (cancel)
     {
@@ -301,13 +299,13 @@ static void testFixedEndpoint(bool cancel)
         twfRequire(! writes && established == 1 && ls->replay != NULL && ls->pending_source_hold &&
                        bufferqueueGetEntryCount(&ls->pending) == 1,
                    "connector Est did not leave the datagram with the resolver until feedback settled");
-        tunnelHoldUpstreamInput(connector, line);
+        tunnelHoldUpstreamInput(connector_node.instance, line);
         discard wloopProcessEvents(env.loop, 0);
         twfRequire(! writes && ls->pending_source_hold && bufferqueueGetEntryCount(&ls->pending) == 1 &&
                        tunnelRetryPending(source->next, line, true) && ! ls->replay &&
                        ! tunnelPayloadPending(line, true),
                    "resolver did not park a single writer at the held receiver");
-        tunnelReleaseUpstreamInput(connector, line);
+        tunnelReleaseUpstreamInput(connector_node.instance, line);
         pump();
         twfRequire(writes == 1 && bytes[0] == 'B' && addresses[0] == htonl(0x7f000001U) && ports[0] == 20001 &&
                        tunnelIsTransparentForLine(source->next, line),

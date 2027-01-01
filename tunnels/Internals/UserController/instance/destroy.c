@@ -2,13 +2,6 @@
 
 #include "loggers/network_logger.h"
 
-void usercontrollerDestroyChild(node_t *child)
-{
-    if (child->instance != NULL)
-        tunnelOwnedChildDestroy(child->instance);
-    nodeClearChild(child);
-}
-
 void usercontrollerTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard                  context;

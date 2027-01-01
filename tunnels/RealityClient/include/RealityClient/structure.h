@@ -9,9 +9,7 @@ typedef struct realityclient_tstate_s
     uint32_t algorithm;
     uint8_t  root_key[kRealityV2KeySize];
 
-    node_t    tls_node;
-    cJSON    *tls_settings;
-    tunnel_t *tls_tunnel;
+    node_t tls_node;
 } realityclient_tstate_t;
 
 typedef enum realityclient_phase_e

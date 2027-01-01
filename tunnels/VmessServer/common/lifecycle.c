@@ -1,5 +1,4 @@
 #include "../../Internals/paired_pressure.h"
-#include "UserController/interface.h"
 #include "auth.h"
 #include "internal.h"
 
@@ -162,7 +161,7 @@ void vmessserverTunnelstateDestroy(vmessserver_tstate_t *ts)
 {
     vmessserverAuthDestroy(ts->auth);
     vmessReplayDestroy(ts->replay);
-    usercontrollerDestroyChild(&ts->user_controller);
+    nodeDestroyChild(&ts->user_controller);
 
     for (uint32_t i = 0; i < ts->user_count; ++i)
     {

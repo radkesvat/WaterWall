@@ -187,7 +187,8 @@ sbuf_t *tlsclientTunnelGenerateClientHello(tunnel_t *instance, line_t *caller_li
 sbuf_t *tlsclientTunnelGenerateClientHello(tunnel_t *instance, line_t *caller_line, const uint8_t *hostname,
                                            uint32_t hostname_length)
 {
-    discard instance;
+    require(instance != NULL && instance->node->instance == instance && instance->chain == NULL,
+            "generation did not use the private TLS child");
     discard caller_line;
     discard hostname;
     discard hostname_length;
@@ -480,6 +481,10 @@ static tunnel_t *createTestTunnel(tunnel_t *normal, tunnel_t *real)
     real->fnPayloadU              = receiveReal;
     ipmanipulator_tstate_t *state = tunnelGetState(t);
 
+    node_t *child   = &state->internal_tls_client_node;
+    child->instance = tunnelCreate(child, 0, 0);
+    require(child->instance != NULL, "failed to allocate the TLS generator stub");
+
     atomicLogRateLimiterInitialize(&state->worker_mismatch_guidance_limiter);
     mutexInit(&state->tls_capture_mutex);
     state->tls_capture_slots_count = 16;
@@ -503,6 +508,8 @@ static tunnel_t *createTestTunnel(tunnel_t *normal, tunnel_t *real)
 
 static void destroyTestTunnel(tunnel_t *t)
 {
+    ipmanipulator_tstate_t *state = tunnelGetState(t);
+    nodeDestroyChild(&state->internal_tls_client_node);
     ipmanipulatorDestroyTlsCaptureState(t);
     firstsnitrickDestroyState(t);
     smugglesnitrickDestroyState(t);
@@ -1068,7 +1075,6 @@ static void testOverlapSniCompleteTranscriptOrdering(void)
     state->trick_overlap_sni_value_len         = 12;
     state->trick_overlap_sni_delay_ms          = 1;
     state->trick_overlap_sni_syn_ttl           = -1;
-    state->trick_overlap_sni_tls_client_tunnel = t;
     generated_hello_len                        = kGeneratedHelloLen;
 
     resetCounters();

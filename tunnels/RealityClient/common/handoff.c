@@ -90,7 +90,7 @@ static bool realityclientCompleteTls13Handoff(tunnel_t *t, line_t *l, stream_inp
         return false;
     }
 
-    if (! tlsclientTunnelCompleteTakeover(ts->tls_tunnel, l))
+    if (! tlsclientTunnelCompleteTakeover(ts->tls_node.instance, l))
     {
         LOGW("RealityClient: failed to complete authenticated TLS 1.3 takeover");
         realityclientCloseLineBidirectional(t, l);
@@ -158,7 +158,7 @@ bool realityclientProcessHandoffDownstream(tunnel_t *t, line_t *l, stream_input_
         }
 
         tlsclient_post_handshake_result_t consume_result =
-            tlsclientTunnelConsumePostHandshakeRecord(ts->tls_tunnel, l, record);
+            tlsclientTunnelConsumePostHandshakeRecord(ts->tls_node.instance, l, record);
         if (consume_result != kTlsClientPostHandshakeNeedMore)
         {
             realityclientCloseLineBidirectional(t, l);

@@ -1,5 +1,7 @@
 #include "structure.h"
 
+#include "FakeTcpHeaderCommon/faketcpheader_encryption.h"
+
 static void faketcpheaderserverDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard                       context;
@@ -11,7 +13,7 @@ static void faketcpheaderserverDestroy(tunnel_t *t, const ww_lifecycle_context_t
 static bool faketcpheaderserverDescribe(tunnel_t *t, topology_t *graph)
 {
     faketcpheaderserver_tstate_t *state = tunnelGetState(t);
-    return topologyBefore(graph, t, state->encryption.tunnel);
+    return topologyBefore(graph, t, state->encryption.instance);
 }
 
 tunnel_t *faketcpheaderserverCreate(node_t *node)

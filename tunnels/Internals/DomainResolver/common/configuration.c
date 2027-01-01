@@ -4,31 +4,23 @@
 
 static bool domainresolverCreateDirectConnector(tunnel_t *t)
 {
-    domainresolver_tstate_t *ts             = tunnelGetState(t);
-    node_t                   connector_node = nodelibraryLoadByTypeName("TcpUdpConnector");
-    if (connector_node.createHandle == NULL)
+    domainresolver_tstate_t *ts                 = tunnelGetState(t);
+    node_t                   connector_template = nodelibraryLoadByTypeName("TcpUdpConnector");
+    if (connector_template.createHandle == NULL)
     {
         LOGF("DomainResolver: direct mode requires the TcpUdpConnector node in this build");
         return false;
     }
 
     // Registry metadata is borrowed; private child metadata has owner lifetime.
-    connector_node.type        = stringDuplicate(connector_node.type);
-    ts->dns_connector_settings = cJSON_CreateObject();
-    cJSON_AddStringToObject(ts->dns_connector_settings, "address", "dest_context->address");
-    cJSON_AddStringToObject(ts->dns_connector_settings, "port", "dest_context->port");
-    if (! nodeConfigureChild(&ts->dns_connector_node,
-                             connector_node,
-                             t->node,
-                             ".dns-connector",
-                             ts->dns_connector_settings))
-        return false;
+    connector_template.type = stringDuplicate(connector_template.type);
 
-    /* These are fresh connector settings. In particular the connector's own
-     * resolver receives its existing native settings, never this node's mode. */
-    ts->dns_connector               = nodemanagerCreateTunnelInstance(&ts->dns_connector_node);
-    ts->dns_connector_node.instance = ts->dns_connector;
-    return ts->dns_connector != NULL;
+    // Fresh settings keep the connector's resolver in native mode and prevent recursion.
+    cJSON *settings = cJSON_CreateObject();
+    cJSON_AddStringToObject(settings, "address", "dest_context->address");
+    cJSON_AddStringToObject(settings, "port", "dest_context->port");
+    nodeConfigureChild(&ts->dns_connector_node, connector_template, t->node, ".dns-connector", settings);
+    return nodemanagerCreateTunnelInstance(&ts->dns_connector_node);
 }
 
 bool domainresolverConfigureTransport(tunnel_t *t, const cJSON *settings)
@@ -69,13 +61,11 @@ bool domainresolverConfigureTransport(tunnel_t *t, const cJSON *settings)
         return false;
     // A standalone resolver can name its ordinary next explicitly. Embedded
     // resolvers have no configured next, so a named branch always has its own head.
-    if (ts->mode == kDomainResolverModeDirect ||
-        (ts->dns_next != NULL && (t->node->next == NULL || strcmp(ts->dns_next, t->node->next) != 0)))
-    {
-        ts->dns_head = domainresolverCreateDnsHead(t);
-        if (ts->dns_head == NULL)
-            return false;
-    }
+    const bool needs_head =
+        ts->mode == kDomainResolverModeDirect ||
+        (ts->dns_next != NULL && (t->node->next == NULL || strcmp(ts->dns_next, t->node->next) != 0));
+    if (needs_head && ! domainresolverCreateDnsHead(t))
+        return false;
     ts->dns_workers_count = getWorkersCount();
     ts->dns_workers       = memoryCalloc(ts->dns_workers_count, sizeof(*ts->dns_workers));
     ts->dns_worker_closed = memoryCalloc(ts->dns_workers_count, sizeof(*ts->dns_worker_closed));

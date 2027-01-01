@@ -29,11 +29,11 @@ void realityclientHandshakeReady(tunnel_t *t, line_t *l)
     realityclient_lstate_t *ls = lineGetState(l, t);
     if (ls->phase != kRealityClientPhaseTlsHandshake)
         return;
-    if (! tlsclientTunnelGetHandshakeBinding(ts->tls_tunnel, l, &tls_binding))
+    if (! tlsclientTunnelGetHandshakeBinding(ts->tls_node.instance, l, &tls_binding))
     {
         LOGW("RealityClient: internal TLS handshake takeover failed");
         realityclientClearHandshakeTemporaries(&tls_binding, &reality_binding, &session_material);
-        tlsclientTunnelRejectTakeover(ts->tls_tunnel, l);
+        tlsclientTunnelRejectTakeover(ts->tls_node.instance, l);
         return;
     }
 
@@ -48,7 +48,7 @@ void realityclientHandshakeReady(tunnel_t *t, line_t *l)
     {
         LOGW("RealityClient: negotiated TLS session cannot initialize Reality v2");
         realityclientClearHandshakeTemporaries(&tls_binding, &reality_binding, &session_material);
-        tlsclientTunnelRejectTakeover(ts->tls_tunnel, l);
+        tlsclientTunnelRejectTakeover(ts->tls_node.instance, l);
         return;
     }
 
@@ -70,14 +70,15 @@ void realityclientHandshakeReady(tunnel_t *t, line_t *l)
     bool accepted          = false;
     if (ls->tls_version == kRealityV2Tls12)
     {
-        if (tlsclientTunnelDeinitAfterHandshake(ts->tls_tunnel, l, &pending_raw))
+        if (tlsclientTunnelDeinitAfterHandshake(ts->tls_node.instance, l, &pending_raw))
         {
             ls->phase = kRealityClientPhaseRealityActive;
             realityclientReleaseApplication(t, l);
             accepted = true;
         }
     }
-    else if (ls->tls_version == kRealityV2Tls13 && tlsclientTunnelBeginTakeoverDrain(ts->tls_tunnel, l, &pending_raw))
+    else if (ls->tls_version == kRealityV2Tls13 &&
+             tlsclientTunnelBeginTakeoverDrain(ts->tls_node.instance, l, &pending_raw))
     {
         ls->phase = kRealityClientPhaseTls13AwaitAck;
         accepted  = realityclientSendHandoffControl(t, l, kRealityV2RecordKindHandoffRequest);
@@ -88,7 +89,7 @@ void realityclientHandshakeReady(tunnel_t *t, line_t *l)
         LOGW("RealityClient: failed to begin authenticated takeover");
         if (pending_raw != NULL)
             lineReuseBuffer(l, pending_raw);
-        tlsclientTunnelRejectTakeover(ts->tls_tunnel, l);
+        tlsclientTunnelRejectTakeover(ts->tls_node.instance, l);
         return;
     }
     if (pending_raw != NULL)

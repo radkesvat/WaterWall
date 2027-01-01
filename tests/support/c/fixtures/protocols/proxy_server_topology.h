@@ -60,9 +60,7 @@ static void testProxyServerTopology(node_t server_node, TunnelDescribeFn describ
 
     tunnel_t             *server = roots[kServer];
     proxy_server_state_t *ts     = tunnelGetState(server);
-    twfRequire(
-        nodeConfigureChild(&ts->user_controller, nodeUserControllerGet(), &nodes[kServer], ".user-controller", NULL),
-        "controller descriptor");
+    nodeConfigureChild(&ts->user_controller, nodeUserControllerGet(), &nodes[kServer], ".user-controller", NULL);
     tunnel_t *controller = ts->user_controller.instance = tunnelCreate(&ts->user_controller, 0, 0);
     twfRequire(controller != NULL, "controller allocation");
     /* Only the server's fallback relation can narrow the helper's input to L4. */
@@ -118,7 +116,7 @@ static void testProxyServerTopology(node_t server_node, TunnelDescribeFn describ
 
     tunnelchainDestroy(chains[0]);
     tunnelDestroy(inlet);
-    usercontrollerDestroyChild(&ts->user_controller);
+    nodeDestroyChild(&ts->user_controller);
     for (unsigned i = 0; i < kRoots; ++i)
         tunnelDestroy(roots[i]);
     memoryFree(server_node.type);

@@ -49,9 +49,6 @@ typedef struct domainresolver_tstate_s
     char                                 *dns_next;
     node_t                                dns_head_node;
     node_t                                dns_connector_node;
-    cJSON                                *dns_connector_settings;
-    tunnel_t                             *dns_head;
-    tunnel_t                             *dns_connector;
     tunnel_t                             *dns_egress;
     domainresolver_transport_t          **dns_workers;
     bool                                 *dns_worker_closed;
@@ -147,7 +144,7 @@ void domainresolverUpdatePacketPressure(tunnel_t *t, line_t *l);
 
 bool      domainresolverConfigureTransport(tunnel_t *t, const cJSON *settings);
 tunnel_t *domainresolverDnsHeadOwner(tunnel_t *head);
-tunnel_t *domainresolverCreateDnsHead(tunnel_t *owner);
+bool      domainresolverCreateDnsHead(tunnel_t *owner);
 bool      domainresolverTunnelDescribe(tunnel_t *t, topology_t *graph);
 bool      domainresolverTunnelValidateTopology(const tunnel_t *t);
 void      domainresolverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);

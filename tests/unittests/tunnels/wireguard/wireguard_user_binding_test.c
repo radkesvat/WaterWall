@@ -149,7 +149,7 @@ static void existingTraffic(server_t *state, line_t *line)
     sbuf_t *packet = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
     sbufSetLength(packet, 19);
     sbufWriteZeros(packet, 19);
-    tunnelNextUpstreamPayload(state->ptc, line, packet);
+    tunnelNextUpstreamPayload(state->ptc_node.instance, line, packet);
 }
 node_t *__wrap_nodemanagerGetConfigNodeByName(node_manager_config_t *config, const char *name);
 node_t *__wrap_nodemanagerGetConfigNodeByName(node_manager_config_t *config, const char *name)
@@ -183,11 +183,11 @@ static void closeFixtureLine(tunnel_t *owner, line_t *line)
 }
 static line_t *prepareFixtureLine(server_t *state, const binding_t *binding, const char *source, bool datagram)
 {
-    line_t *line = twfObservedLine(state->ptc);
+    line_t *line = twfObservedLine(state->ptc_node.instance);
     addresscontextSetIpAddressPortProtocol(lineGetSourceAddressContext(line), source, 40000, datagram ? 17 : 6);
     addresscontextSetIpAddressPortProtocol(
         lineGetDestinationAddressContext(line), "203.0.113.1", 443, datagram ? 17 : 6);
-    ptc_lstate_t *metadata = lineGetState(line, state->ptc);
+    ptc_lstate_t *metadata = lineGetState(line, state->ptc_node.instance);
     metadata->kind         = datagram ? kPtcLineKindUdp : kPtcLineKindTcp;
     metadata->source_epoch = binding->epoch;
     return line;
@@ -195,7 +195,7 @@ static line_t *prepareFixtureLine(server_t *state, const binding_t *binding, con
 static line_t *openFixtureLine(server_t *state, const binding_t *binding, const char *source, bool datagram)
 {
     line_t *line = prepareFixtureLine(state, binding, source, datagram);
-    tunnelNextUpstreamInit(state->ptc, line);
+    tunnelNextUpstreamInit(state->ptc_node.instance, line);
     return line;
 }
 static void addAccount(users_t *users, uint64_t id, const char *password, const char *range, uint8_t key[32])
@@ -259,27 +259,32 @@ int main(void)
                                                             .authenticated = wireguardserverAuthenticated,
                                                             .output        = proofOutput}),
                "engine setup failed");
-    state->ptc                                   = tunnelCreate(NULL, 0, sizeof(ptc_lstate_t));
-    state->ptc->onLineCleanup                    = fixtureOwnedCleanup;
-    state->binder                                = tunnelCreate(NULL, sizeof(server_t *), 0);
-    *(server_t **) tunnelGetState(state->binder) = state;
-    state->binder->fnInitU                       = wireguardserverBindingInit;
-    node_t controller_node                       = nodeUserControllerGet();
-    controller_node.node_settings_json           = cJSON_Parse("{\"auth-client-node-name\":\"accounts\"}");
-    state->controller                            = controller_node.createHandle(&controller_node);
-    twfRequire(state->controller != NULL, "controller setup failed");
-    usercontrollerSetPayloadModeResolver(state->controller, server, wireguardserverPayloadMode);
-    state->controller->onPrepare(state->controller);
+    state->ptc_node.type     = stringDuplicate("FixturePtc");
+    state->ptc_node.instance = tunnelCreate(&state->ptc_node, 0, sizeof(ptc_lstate_t));
+    twfRequire(state->ptc_node.instance != NULL, "fixture line owner setup failed");
+    state->ptc_node.instance->onLineCleanup = fixtureOwnedCleanup;
+    state->binding_node.type                = stringDuplicate("WireGuardUserBinding");
+    state->binding_node.instance            = tunnelCreate(&state->binding_node, sizeof(server_t *), 0);
+    twfRequire(state->binding_node.instance != NULL, "binding helper setup failed");
+    *(server_t **) tunnelGetState(state->binding_node.instance) = state;
+    state->binding_node.instance->fnInitU                       = wireguardserverBindingInit;
+
+    cJSON *settings = cJSON_Parse("{\"auth-client-node-name\":\"accounts\"}");
+    nodeConfigureChild(&state->controller_node, nodeUserControllerGet(), &owner_node, ".users", settings);
+    twfRequire(nodemanagerCreateTunnelInstance(&state->controller_node), "controller setup failed");
+    usercontrollerSetPayloadModeResolver(state->controller_node.instance, server, wireguardserverPayloadMode);
+    state->controller_node.instance->onPrepare(state->controller_node.instance);
     tunnel_t *sink   = tunnelCreate(NULL, 0, 0);
     sink->fnInitU    = fixtureOpened;
     sink->fnFinishU  = fixtureFinished;
     sink->fnPayloadU = fixturePayload;
-    tunnelBind(state->ptc, state->binder);
-    tunnelBind(state->binder, state->controller);
-    tunnelBind(state->controller, sink);
+    tunnelBind(state->ptc_node.instance, state->binding_node.instance);
+    tunnelBind(state->binding_node.instance, state->controller_node.instance);
+    tunnelBind(state->controller_node.instance, sink);
     tunnel_t *adapter = tunnelCreate(NULL, 0, 0);
     tunnelBind(adapter, server);
-    tunnel_t       *path[]      = {adapter, server, state->ptc, state->binder, state->controller, sink};
+    tunnel_t *path[] = {
+        adapter, server, state->ptc_node.instance, state->binding_node.instance, state->controller_node.instance, sink};
     tunnel_chain_t *chain       = twfChainCreate(path, ARRAY_SIZE(path), true);
     state->receiving_generation = 2;
     twfRequire(wireguardserverCandidate(state, keys[0]) == NULL && peerLookupByPubkey(&state->engine, keys[0]) == NULL,
@@ -322,12 +327,12 @@ int main(void)
                    ! authenticationclientUserShouldClose(auth, lineGetCurrentUser(a), 0),
                "control rejection revoked an eligible established binding");
     line_t *blocked = delayed_tcp;
-    tunnelNextUpstreamInit(state->ptc, blocked);
+    tunnelNextUpstreamInit(state->ptc_node.instance, blocked);
     twfRequire(! lineIsAlive(blocked) && opened_count == 3 && account->runtime.active_cons_out == 2,
                "delayed TCP Init bypassed rejection or disturbed old reservations");
     twfReleaseObservedLine(blocked);
     blocked = delayed_udp;
-    tunnelNextUpstreamInit(state->ptc, blocked);
+    tunnelNextUpstreamInit(state->ptc_node.instance, blocked);
     twfRequire(! lineIsAlive(blocked) && opened_count == 3 && account->runtime.active_cons_out == 2,
                "UDP Init bypassed rejection or disturbed old reservations");
     twfReleaseObservedLine(blocked);
@@ -358,15 +363,15 @@ int main(void)
     line_t *spoof = openFixtureLine(state, second_binding, "10.50.0.5", true);
     twfRequire(! lineIsAlive(spoof) && opened_count == 3, "peer acquired another account through source spoofing");
     twfReleaseObservedLine(spoof);
-    closeFixtureLine(state->ptc, a);
+    closeFixtureLine(state->ptc_node.instance, a);
     twfRequire(account->runtime.ip_usage_count == 1, "closing one flow released the shared IP slot");
-    closeFixtureLine(state->ptc, b);
+    closeFixtureLine(state->ptc_node.instance, b);
     twfRequire(account->runtime.ip_usage_count == 0 && account->runtime.active_cons_out == 0,
                "last flow leaked reservations");
     line_t *replacement = openFixtureLine(state, first_binding, "10.50.0.6", false);
     twfRequire(lineIsAlive(replacement) && opened_count == 4, "released IP slot was not reusable");
-    closeFixtureLine(state->ptc, replacement);
-    closeFixtureLine(state->ptc, other);
+    closeFixtureLine(state->ptc_node.instance, replacement);
+    closeFixtureLine(state->ptc_node.instance, other);
     twfRequire(usersSetUserEnabled(&users, account, false), "disable failed");
     denied = openFixtureLine(state, first_binding, "10.50.0.5", true);
     twfRequire(! lineIsAlive(denied) && opened_count == 4 && account->runtime.active_cons_out == 0,
@@ -386,9 +391,9 @@ int main(void)
                "retired binding resurrected during rejection");
     twfChainDestroy(chain);
     tunnelDestroy(adapter);
-    state->controller->onDestroy(state->controller, wwLifecycleStartupRollback());
-    tunnelDestroy(state->ptc);
-    tunnelDestroy(state->binder);
+    nodeDestroyChild(&state->ptc_node);
+    nodeDestroyChild(&state->binding_node);
+    nodeDestroyChildWithOwnedSettings(&state->controller_node);
     tunnelDestroy(sink);
     while (state->binding_head != NULL)
         wireguardserverClearBinding(state, state->binding_head);
@@ -407,8 +412,6 @@ int main(void)
     mutexDestroy(&as->control_mutex);
     rwlockDestroy(&as->users_lock);
     tunnelDestroy(auth);
-    cJSON_Delete(controller_node.node_settings_json);
-    memoryFree(controller_node.type);
     memoryFree(authentication_node.type);
     memoryFree(owner_node.type);
     twfWorkerEnvTeardown(&environment);

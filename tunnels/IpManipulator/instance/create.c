@@ -187,75 +187,46 @@ static bool validateProtocolSwapNumber(const char *key, int protocol_number)
     return true;
 }
 
-static bool createInternalTlsClient(tunnel_t *t, node_t *owner, const char *sni, const char *name_suffix,
-                                    tunnel_t **role_tunnel)
+static bool createInternalTlsClient(tunnel_t *t, const char *sni, const char *name_suffix)
 {
     ipmanipulator_tstate_t *state = tunnelGetState(t);
+    node_t                 *child = &state->internal_tls_client_node;
 
-    assert(state->internal_tls_client_settings == NULL);
-    assert(state->internal_tls_client_tunnel == NULL);
-    assert(*role_tunnel == NULL);
-
-    state->internal_tls_client_settings = cJSON_CreateObject();
-    discard cJSON_AddStringToObject(state->internal_tls_client_settings, "sni", sni);
-    discard cJSON_AddBoolToObject(state->internal_tls_client_settings, "x25519mlkem768", false);
-
-    if (! nodeConfigureChild(&state->internal_tls_client_node,
-                             nodeTlsClientGet(),
-                             owner,
-                             name_suffix,
-                             state->internal_tls_client_settings))
-    {
-        LOGF("IpManipulator: failed to configure internal TlsClient child node");
-        return false;
-    }
-
-    state->internal_tls_client_node.flags |= kNodeFlagNoChain;
-    state->internal_tls_client_node.layer_group_next_node = kNodeLayerNone;
-    state->internal_tls_client_node.layer_group_prev_node = kNodeLayerNone;
-    state->internal_tls_client_tunnel                     = nodemanagerCreateTunnelInstance(&state->internal_tls_client_node);
-    if (state->internal_tls_client_tunnel == NULL)
+    cJSON *settings = cJSON_CreateObject();
+    cJSON_AddStringToObject(settings, "sni", sni);
+    cJSON_AddBoolToObject(settings, "x25519mlkem768", false);
+    nodeConfigureChild(child, nodeTlsClientGet(), t->node, name_suffix, settings);
+    child->flags |= kNodeFlagNoChain;
+    child->layer_group_next_node = kNodeLayerNone;
+    child->layer_group_prev_node = kNodeLayerNone;
+    if (! nodemanagerCreateTunnelInstance(child))
     {
         LOGF("IpManipulator: failed to create internal TlsClient child tunnel");
         return false;
     }
 
-    state->internal_tls_client_node.instance = state->internal_tls_client_tunnel;
-    *role_tunnel                             = state->internal_tls_client_tunnel;
+    // The generator stays outside the packet chain, so its owner drives every stage.
+    t->onPrepare        = ipmanipulatorOnPrepare;
+    t->onStart          = ipmanipulatorOnStart;
+    t->onQuiesceRequest = ipmanipulatorOnQuiesceRequest;
+    t->onWorkerQuiesce  = ipmanipulatorOnWorkerQuiesce;
+    t->onQuiesceWait    = ipmanipulatorOnQuiesceWait;
+    t->onWorkerStop     = ipmanipulatorOnWorkerStop;
+    t->onStop           = ipmanipulatorOnStop;
     return true;
 }
 
-static bool createConfiguredTlsClient(tunnel_t *t, node_t *node)
+static bool createConfiguredTlsClient(tunnel_t *t)
 {
-    ipmanipulator_tstate_t *state = tunnelGetState(t);
+    const ipmanipulator_tstate_t *state = tunnelGetConstState(t);
 
+    // Compatibility validation permits at most one of these modes.
     if (state->trick_smuggle_sni)
-    {
-        return createInternalTlsClient(t,
-                                       node,
-                                       state->trick_smuggle_sni_value,
-                                       ".smuggle-sni-tls-client",
-                                       &state->trick_real_sni_tls_client_tunnel);
-    }
-
+        return createInternalTlsClient(t, state->trick_smuggle_sni_value, ".smuggle-sni-tls-client");
     if (state->trick_overlap_sni)
-    {
-        return createInternalTlsClient(t,
-                                       node,
-                                       state->trick_overlap_sni_value,
-                                       ".overlap-sni-tls-client",
-                                       &state->trick_overlap_sni_tls_client_tunnel);
-    }
-
+        return createInternalTlsClient(t, state->trick_overlap_sni_value, ".overlap-sni-tls-client");
     if (state->trick_synfin_sni)
-    {
-        return createInternalTlsClient(t,
-                                       node,
-                                       state->trick_synfin_sni_value,
-                                       ".synfin-sni-tls-client",
-                                       &state->trick_synfin_sni_tls_client_tunnel);
-    }
-
+        return createInternalTlsClient(t, state->trick_synfin_sni_value, ".synfin-sni-tls-client");
     return true;
 }
 
@@ -317,13 +288,6 @@ tunnel_t *ipmanipulatorCreate(node_t *node)
     t->fnFinishD        = &ipmanipulatorFinishDown;
     t->fnPayloadU       = &ipmanipulatorUpstreamPayload;
     t->fnPayloadD       = &ipmanipulatorDownstreamPayload;
-    t->onPrepare        = &ipmanipulatorOnPrepare;
-    t->onStart          = &ipmanipulatorOnStart;
-    t->onQuiesceRequest = &ipmanipulatorOnQuiesceRequest;
-    t->onWorkerQuiesce  = &ipmanipulatorOnWorkerQuiesce;
-    t->onQuiesceWait    = &ipmanipulatorOnQuiesceWait;
-    t->onWorkerStop     = &ipmanipulatorOnWorkerStop;
-    t->onStop           = &ipmanipulatorOnStop;
     t->onDestroy        = &ipmanipulatorDestroy;
 
     ipmanipulator_tstate_t *state    = tunnelGetState(t);
@@ -990,7 +954,7 @@ tunnel_t *ipmanipulatorCreate(node_t *node)
     if (state->trick_real_sni_upstream_node != NULL || state->trick_real_fin_upstream_node != NULL)
         t->onDescribe = ipmanipulatorDescribe;
 
-    if (! createConfiguredTlsClient(t, node))
+    if (! createConfiguredTlsClient(t))
     {
         ipmanipulatorDestroy(t, wwLifecycleStartupRollback());
         return NULL;

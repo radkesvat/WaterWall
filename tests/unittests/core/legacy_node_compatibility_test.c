@@ -269,8 +269,9 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
                 node.layer_group_prev_node == (kNodeLayer3 | kNodeLayer4Stream) &&
                 node.layer_group_next_node == kNodeLayerNone,
             "external node and host disagree on terminal metadata");
-    tunnel_t *tunnel = nodemanagerCreateTunnelInstance(&node);
-    require(tunnel != NULL, "current external-node ABI tunnel construction failed");
+    require(nodemanagerCreateTunnelInstance(&node), "current external-node ABI tunnel construction failed");
+    tunnel_t *tunnel = node.instance;
+    require(tunnel != NULL && tunnelGetNode(tunnel) == &node, "external tunnel and descriptor disagree on ownership");
     lifecycle_node_fixture_snapshot_t snapshot;
     get_snapshot(&snapshot);
     require(tunnel->required_input_upstream == 19 && tunnel->required_input_downstream == 0 &&
@@ -443,6 +444,7 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
 #endif
     tunnel->onStop(tunnel, &context);
     tunnel->onDestroy(tunnel, &context);
+    node.instance = NULL;
 
     get_snapshot(&snapshot);
     require(snapshot.count == kLifecycleNodeFixtureStageCount, "lifecycle fixture did not receive every stage");

@@ -8,17 +8,12 @@
 
 typedef struct tcpudpconnector_tstate_s
 {
-    dns_policy_t dns_policy;
-    node_t       resolver_node;
-    tunnel_t    *resolver;
-    cJSON       *resolver_settings;
-    cJSON       *child_settings;
+    node_t    resolver_node;
     node_t    tcp_node;
     node_t    udp_node;
-    tunnel_t *tcp_connector;
-    tunnel_t *udp_connector;
-    tunnel_t    *tcp_entry;
-    tunnel_t    *udp_entry;
+    cJSON    *child_settings; // Both transport nodes borrow this copy until destruction.
+    tunnel_t *tcp_entry;
+    tunnel_t *udp_entry;
 } tcpudpconnector_tstate_t;
 
 enum
@@ -32,4 +27,3 @@ WW_EXPORT tunnel_t    *tcpudpconnectorTunnelCreate(node_t *node);
 
 bool tcpudpconnectorTunnelDescribe(tunnel_t *t, topology_t *graph);
 void tcpudpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l);
-void tcpudpconnectorTunnelstateDestroy(tcpudpconnector_tstate_t *ts);

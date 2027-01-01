@@ -490,7 +490,7 @@ static void synfinsnitrickScheduleHoldTimeout(tunnel_t *t, line_t *l, const ipma
 static sbuf_t *synfinsnitrickGenerateTlsClientHello(tunnel_t *t, line_t *l)
 {
     ipmanipulator_tstate_t *state = tunnelGetState(t);
-    return tlsclientTunnelGenerateClientHello(state->trick_synfin_sni_tls_client_tunnel,
+    return tlsclientTunnelGenerateClientHello(state->internal_tls_client_node.instance,
                                               l,
                                               (const uint8_t *) state->trick_synfin_sni_value,
                                               state->trick_synfin_sni_value_len);

@@ -7,26 +7,6 @@
 #include "tricks/smugglesni/trick.h"
 #include "tricks/synfinsni/trick.h"
 
-static void destroyInternalTlsClient(ipmanipulator_tstate_t *state)
-{
-    if (state->internal_tls_client_tunnel != NULL)
-    {
-        tunnelOwnedChildDestroy(state->internal_tls_client_tunnel);
-        state->internal_tls_client_tunnel = NULL;
-    }
-    if (state->internal_tls_client_settings != NULL)
-    {
-        cJSON_Delete(state->internal_tls_client_settings);
-        state->internal_tls_client_settings = NULL;
-    }
-
-    nodeClearChild(&state->internal_tls_client_node);
-
-    state->trick_real_sni_tls_client_tunnel    = NULL;
-    state->trick_overlap_sni_tls_client_tunnel = NULL;
-    state->trick_synfin_sni_tls_client_tunnel  = NULL;
-}
-
 void ipmanipulatorDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard                 context;
@@ -41,7 +21,7 @@ void ipmanipulatorDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
         packetAffinityDestroy(state->downstream_affinity);
     }
 
-    destroyInternalTlsClient(state);
+    nodeDestroyChildWithOwnedSettings(&state->internal_tls_client_node);
     firstsnitrickDestroyState(t);
     ipmanipulatorDestroyTlsCaptureState(t);
     overlapsnitrickDestroyState(t);

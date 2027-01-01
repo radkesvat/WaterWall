@@ -6,11 +6,11 @@
  * CTest: Shared header; see the including suite for execution.
  */
 static bool fail_child;
-tunnel_t   *__real_nodemanagerCreateTunnelInstance(node_t *child_node);
-tunnel_t   *__wrap_nodemanagerCreateTunnelInstance(node_t *child_node);
-tunnel_t   *__wrap_nodemanagerCreateTunnelInstance(node_t *child_node)
+bool        __real_nodemanagerCreateTunnelInstance(node_t *child_node);
+bool        __wrap_nodemanagerCreateTunnelInstance(node_t *child_node);
+bool        __wrap_nodemanagerCreateTunnelInstance(node_t *child_node)
 {
-    return fail_child ? NULL : __real_nodemanagerCreateTunnelInstance(child_node);
+    return ! fail_child && __real_nodemanagerCreateTunnelInstance(child_node);
 }
 /* Included only by the Linux DNS-wrapped fixture. All payload/close callbacks use
  * the exported resolver entry, with both state slots indexed on the same line. */

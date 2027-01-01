@@ -2,14 +2,7 @@
 
 #include "FakeTcpHeaderCommon/faketcpheader_wire.h"
 
-/* Optional private child; its descriptor is loaded through the node registry,
- * so unencrypted FakeTcpHeader does not require either Encryption module. */
-typedef struct faketcpheader_encryption_s
-{
-    node_t    node;
-    tunnel_t *tunnel;
-    cJSON    *settings;
-} faketcpheader_encryption_t;
-
-bool faketcpheaderEncryptionCreate(faketcpheader_encryption_t *child, node_t *owner, faketcpheader_wire_side_t side);
-void faketcpheaderEncryptionDestroy(faketcpheader_encryption_t *child);
+/* Resolve the optional module through the registry. On success or refusal,
+ * the owner calls faketcpheaderEncryptionDestroy to wipe and free the settings. */
+WW_MUST_USE bool faketcpheaderEncryptionCreate(node_t *child, const node_t *owner, faketcpheader_wire_side_t side);
+void             faketcpheaderEncryptionDestroy(node_t *child);

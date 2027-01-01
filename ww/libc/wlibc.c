@@ -105,9 +105,17 @@ char *stringReverse(char *str)
 
 char *stringConcat(const char *s1, const char *s2)
 {
-    char *result = memoryAllocate(stringLength(s1) + stringLength(s2) + 1); // +1 for the null-terminator
-    strcpy(result, s1);
-    strcat(result, s2);
+    const size_t first  = stringLength(s1);
+    const size_t second = stringLength(s2);
+    if (UNLIKELY(first >= SIZE_MAX - second))
+    {
+        // Core log paths are constructed before the loggers exist.
+        printError("stringConcat: combined string size is not representable\n");
+        abortProgramNow(1);
+    }
+    char *result = memoryAllocate(first + second + 1);
+    memoryCopy(result, s1, first);
+    memoryCopy(result + first, s2, second + 1);
     return result;
 }
 

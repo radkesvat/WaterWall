@@ -164,5 +164,5 @@ void wireguardserverRetireBinding(server_t *state, binding_t *binding)
     discard wireguardifRemovePeer(&state->engine, binding->peer->id);
     binding->peer = NULL;
     ptcRetireSourceRange(
-        state->ptc, &binding->authorization.network, &binding->authorization.mask, 0, retired, binding);
+        state->ptc_node.instance, &binding->authorization.network, &binding->authorization.mask, 0, retired, binding);
 }

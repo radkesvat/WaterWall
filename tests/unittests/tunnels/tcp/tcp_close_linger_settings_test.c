@@ -38,9 +38,10 @@ static tunnel_t *constructSetting(node_t *node, const char *name, const char *ne
 
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    node->instance                   = nodemanagerCreateTunnelInstance(node);
+    const bool                created = nodemanagerCreateTunnelInstance(node);
     const ww_startup_result_t result = wwStartupContextEnd(&startup);
-    twfRequire(node->instance == NULL || wwStartupSucceeded(result), "constructed node reported startup failure");
+    twfRequire(created == (node->instance != NULL), "constructor result disagrees with the node instance");
+    twfRequire(! created || wwStartupSucceeded(result), "constructed node reported startup failure");
     return node->instance;
 }
 
@@ -89,12 +90,12 @@ static void runSettingsCase(const char *value, bool accepted, bool linger_enable
 
         const tcpudplistener_tstate_t  *udp_listener_state  = tunnelGetState(udp_listener);
         const tcpudpconnector_tstate_t *udp_connector_state = tunnelGetState(udp_connector);
-        twfRequire(udp_listener_state->tcp_listener != NULL && udp_listener_state->udp_listener != NULL &&
-                       udp_connector_state->tcp_connector != NULL && udp_connector_state->udp_connector != NULL,
+        twfRequire(udp_listener_state->tcp_node.instance != NULL && udp_listener_state->udp_node.instance != NULL &&
+                       udp_connector_state->tcp_node.instance != NULL && udp_connector_state->udp_node.instance != NULL,
                    "combined constructor did not create both transport legs");
 
-        const tcplistener_tstate_t  *listener_child  = tunnelGetState(udp_listener_state->tcp_listener);
-        const tcpconnector_tstate_t *connector_child = tunnelGetState(udp_connector_state->tcp_connector);
+        const tcplistener_tstate_t  *listener_child  = tunnelGetState(udp_listener_state->tcp_node.instance);
+        const tcpconnector_tstate_t *connector_child = tunnelGetState(udp_connector_state->tcp_node.instance);
         twfRequire(listener_child->linger_on_normal_close == linger_enabled,
                    "combined listener TCP leg lost its setting");
         twfRequire(connector_child->linger_on_normal_close == linger_enabled,
@@ -122,8 +123,8 @@ static void runListenerNoDelaySettingsCase(const char *value, bool expected)
 
     const tcplistener_tstate_t    *listener_state = tunnelGetState(listener);
     const tcpudplistener_tstate_t *combined_state = tunnelGetState(combined_listener);
-    twfRequire(combined_state->tcp_listener != NULL, "combined listener did not create its TCP child");
-    const tcplistener_tstate_t *child_state = tunnelGetState(combined_state->tcp_listener);
+    twfRequire(combined_state->tcp_node.instance != NULL, "combined listener did not create its TCP child");
+    const tcplistener_tstate_t *child_state = tunnelGetState(combined_state->tcp_node.instance);
     twfRequire(listener_state->option_tcp_no_delay == expected, "TcpListener did not apply expected nodelay setting");
     twfRequire(child_state->option_tcp_no_delay == expected, "TcpUdpListener TCP child lost its nodelay setting");
 
@@ -152,9 +153,9 @@ static void runDiscardBudgetSettingsCase(const char *value, bool accepted, uint6
     {
         const tcpconnector_tstate_t    *connector_state = tunnelGetState(connector);
         const tcpudpconnector_tstate_t *combined_state  = tunnelGetState(udp_connector);
-        twfRequire(combined_state->tcp_connector != NULL && combined_state->udp_connector != NULL,
+        twfRequire(combined_state->tcp_node.instance != NULL && combined_state->udp_node.instance != NULL,
                    "combined budget fixture did not construct both transport legs");
-        const tcpconnector_tstate_t *child_state = tunnelGetState(combined_state->tcp_connector);
+        const tcpconnector_tstate_t *child_state = tunnelGetState(combined_state->tcp_node.instance);
         twfRequire(connector_state->destinations_count == 2 &&
                        connector_state->linger_max_discard_bytes == expected_budget &&
                        child_state->linger_max_discard_bytes == expected_budget,
@@ -165,6 +166,38 @@ static void runDiscardBudgetSettingsCase(const char *value, bool accepted, uint6
     socketmanagerDestroy();
     destroy(&udp_connector_node);
     destroy(&connector_node);
+}
+
+static void runCombinedBalanceModeCase(const char *mode, bool accepted)
+{
+    twfSetCase(accepted ? "combined connector shares one DNS provider"
+                        : "UDP balance-mode failure rolls back the provider and TCP child");
+    node_t      node      = nodeTcpUdpConnectorGet();
+    const char *settings  = "{\"address\":\"127.0.0.1\",\"port\":8000,\"dns-behaviour\":{\"resolve\":true,"
+                            "\"mode\":\"chain\",\"strategy\":\"prefer-ipv6\",\"servers\":[\"127.0.0.1:53\"],"
+                            "\"dns-next\":\"dns-out\"}}";
+    tunnel_t   *connector = constructSetting(&node, "combined-connector", NULL, settings, "balance-mode", mode);
+    twfRequire((connector != NULL) == accepted, "combined connector lost UDP balance-mode validation");
+    const cJSON *original = cJSON_GetObjectItemCaseSensitive(node.node_settings_json, "dns-behaviour");
+    twfRequire(cJSON_HasObjectItem(original, "dns-next"), "private child setup modified the owner's DNS policy");
+    if (accepted)
+    {
+        const tcpudpconnector_tstate_t *state = tunnelGetState(connector);
+        twfRequire(state->resolver_node.instance != NULL &&
+                       domainresolverTunnelStrategy(state->resolver_node.instance) == kDsPreferIpV6,
+                   "shared DNS provider lost the configured strategy");
+        const cJSON *filtered = cJSON_GetObjectItemCaseSensitive(state->tcp_node.node_settings_json, "dns-behaviour");
+        twfRequire(state->tcp_node.node_settings_json == state->udp_node.node_settings_json &&
+                       ! cJSON_HasObjectItem(filtered, "mode") && ! cJSON_HasObjectItem(filtered, "dns-next") &&
+                       ! cJSON_HasObjectItem(filtered, "servers"),
+                   "transport children did not share the filtered DNS policy");
+        tunnel_t *tcp = tcpconnectorTunnelGetEntryTunnel(state->tcp_node.instance);
+        tunnel_t *udp = udpconnectorTunnelGetEntryTunnel(state->udp_node.instance);
+        twfRequire(domainresolverTunnelStrategy(tcp) == kDsPreferIpV6 &&
+                       domainresolverTunnelStrategy(udp) == kDsPreferIpV6,
+                   "transport children lost the configured DNS strategy");
+    }
+    destroy(&node);
 }
 
 static void runOppositeSettingsCase(bool listener_lingers)
@@ -226,6 +259,8 @@ int main(void)
     runDiscardBudgetSettingsCase("\"1048576\"", false, 0);
     runDiscardBudgetSettingsCase("[]", false, 0);
     runDiscardBudgetSettingsCase("{}", false, 0);
+    runCombinedBalanceModeCase("\"connection\"", true);
+    runCombinedBalanceModeCase("\"invalid\"", false);
     runOppositeSettingsCase(true);
     runOppositeSettingsCase(false);
     twfWorkerEnvTeardown(&env);

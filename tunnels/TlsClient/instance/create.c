@@ -501,18 +501,14 @@ static bool createFragmenter(tunnel_t *t, node_t *node)
         return true;
 
     tlsclient_tstate_t *ts = tunnelGetState(t);
-    ts->fragment_settings  = cJSON_Duplicate(fragment, true);
-    if (! nodeConfigureChild(
-            &ts->fragment_node, nodeStreamFragmenterGet(), node, ".stream-fragmenter", ts->fragment_settings))
-        return false;
-    ts->fragment_tunnel = nodemanagerCreateTunnelInstance(&ts->fragment_node);
-    if (ts->fragment_tunnel == NULL)
+    nodeConfigureChild(
+        &ts->fragment_node, nodeStreamFragmenterGet(), node, ".stream-fragmenter", cJSON_Duplicate(fragment, true));
+    if (! nodemanagerCreateTunnelInstance(&ts->fragment_node))
     {
         LOGF("TlsClient: failed to construct fragment helper");
         return false;
     }
-    ts->fragment_node.instance = ts->fragment_tunnel;
-    t->onDescribe              = tlsclientTunnelDescribe;
+    t->onDescribe = tlsclientTunnelDescribe;
     return true;
 }
 

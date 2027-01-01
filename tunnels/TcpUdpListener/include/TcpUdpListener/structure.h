@@ -8,10 +8,8 @@
 
 typedef struct tcpudplistener_tstate_s
 {
-    node_t    tcp_node;
-    node_t    udp_node;
-    tunnel_t *tcp_listener;
-    tunnel_t *udp_listener;
+    node_t tcp_node;
+    node_t udp_node;
 } tcpudplistener_tstate_t;
 
 enum
@@ -29,5 +27,4 @@ void tcpudplistenerTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void tcpudplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l);
 input_result_t tcpudplistenerTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 
-void      tcpudplistenerValidateSource(line_t *l);
-void      tcpudplistenerTunnelstateDestroy(tcpudplistener_tstate_t *ts);
+void tcpudplistenerValidateSource(line_t *l);

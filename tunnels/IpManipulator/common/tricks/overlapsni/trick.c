@@ -400,7 +400,7 @@ static void overlapsnitrickScheduleHoldTimeout(tunnel_t *t, line_t *l, const ipm
 static sbuf_t *overlapsnitrickGenerateTlsClientHello(tunnel_t *t, line_t *l)
 {
     ipmanipulator_tstate_t *state = tunnelGetState(t);
-    return tlsclientTunnelGenerateClientHello(state->trick_overlap_sni_tls_client_tunnel,
+    return tlsclientTunnelGenerateClientHello(state->internal_tls_client_node.instance,
                                               l,
                                               (const uint8_t *) state->trick_overlap_sni_value,
                                               state->trick_overlap_sni_value_len);

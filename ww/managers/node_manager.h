@@ -70,8 +70,9 @@ node_t *nodemanagerNewNode(void);
  *
  * This API is only valid while NodeManager is loading the config's declared
  * nodes. A tunnel that owns an internal child node should keep that child
- * private, configure it with nodeConfigureChild(), and manage its tunnel
- * lifecycle itself. Internal children do not belong in the config node map.
+ * private. Configure it with nodeConfigureChild() and destroy it with
+ * nodeDestroyChild(). Finalized chains include their children in lifecycle
+ * traversal. Internal children do not belong in the config node map.
  *
  * @param cfg Node manager config.
  * @param node_json Node JSON object.
@@ -79,17 +80,16 @@ node_t *nodemanagerNewNode(void);
 void nodemanagerCreateNodeInstance(node_manager_config_t *cfg, cJSON *node_json);
 
 /**
- * @brief Construct one top-level or private child tunnel and validate its callback table.
+ * @brief Construct and validate the instance of a configured or private node.
  *
- * A constructor may return NULL for an ordinary allocation/configuration
- * failure. A non-NULL tunnel with a missing flow or lifecycle callback violates
- * the tunnel contract and terminates startup before topology description.
+ * Start with an empty instance. The constructor returns a tunnel or NULL.
+ * Only this function publishes the result, after validating the callback
+ * table. The owner handles descriptor cleanup on either result.
  *
  * @param node Node whose createHandle is invoked.
- * @return tunnel_t* Constructed, callback-complete tunnel, or NULL on normal
- *         construction failure.
+ * @return true when node->instance is ready, false when it remains NULL.
  */
-tunnel_t *nodemanagerCreateTunnelInstance(node_t *node);
+WW_MUST_USE bool nodemanagerCreateTunnelInstance(node_t *node);
 
 /**
  * @brief Build and finalize a parsed config without calling prepare/start hooks.

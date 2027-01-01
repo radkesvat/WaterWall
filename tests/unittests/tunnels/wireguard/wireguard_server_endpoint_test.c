@@ -238,6 +238,8 @@ static void testStaticPeerConfiguration(void)
     tunnel_t *server = wireguardserverTunnelCreate(&node);
     twfRequire(server != NULL, "disjoint static peers or nested ranges of one peer were rejected");
     server_t *state = tunnelGetState(server);
+    twfRequire(! state->ptc_node.instance && ! state->binding_node.instance && ! state->controller_node.instance,
+               "packet mode created a connection pipeline");
     twfRequireEqualU32(state->engine.padding_mtu, 9000, "packet-mode server padding MTU");
     wireguard_peer_t *last = peerLookupByPeerIndex(&state->engine, 256);
     twfRequire(last != NULL && last->context != NULL && state->engine.peer_count == 257,

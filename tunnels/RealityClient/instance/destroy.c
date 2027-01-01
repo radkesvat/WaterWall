@@ -2,12 +2,7 @@
 
 void realityclientTunnelstateDestroy(realityclient_tstate_t *ts)
 {
-    if (ts->tls_tunnel != NULL)
-    {
-        tunnelOwnedChildDestroy(ts->tls_tunnel);
-    }
-    cJSON_Delete(ts->tls_settings);
-    nodeClearChild(&ts->tls_node);
+    nodeDestroyChild(&ts->tls_node);
     memoryZero(ts->root_key, sizeof(ts->root_key));
     memoryZeroAligned32(ts, tunnelGetCorrectAlignedStateSize(sizeof(*ts)));
 }

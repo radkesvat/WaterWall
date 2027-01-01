@@ -1207,17 +1207,15 @@ static void testDedicatedHead(tunnel_t *application, const asyncdns_options_t *o
         calcHashBytes(source_node.next, stringLength(source_node.next));
     domainresolver_tstate_t *ts = tunnelGetState(resolver);
     ts->mode                    = kDomainResolverModeDirect;
-    ts->dns_head                = domainresolverCreateDnsHead(resolver);
-    twfRequire(ts->dns_head != NULL, "failed to create the DNS branch head");
+    twfRequire(domainresolverCreateDnsHead(resolver), "failed to create the DNS branch head");
     ts->dns_connector_node      = (node_t) {.type                  = stringDuplicate("FixtureDnsEgress"),
                                             .flags                 = kNodeFlagChainEnd,
                                             .layer_group           = kNodeLayer4,
                                             .layer_group_prev_node = kNodeLayer4,
                                             .layer_group_next_node = kNodeLayerNone};
-    ts->dns_connector           = tunnelCreate(&ts->dns_connector_node, 0, 0);
-    twfRequire(ts->dns_connector != NULL, "failed to create the DNS branch egress");
-    ts->dns_connector_node.instance = ts->dns_connector;
-    installEgress(ts->dns_connector);
+    ts->dns_connector_node.instance = tunnelCreate(&ts->dns_connector_node, 0, 0);
+    twfRequire(ts->dns_connector_node.instance != NULL, "failed to create the DNS branch egress");
+    installEgress(ts->dns_connector_node.instance);
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
     tunnel_t       *roots[] = {application, source};
@@ -1226,8 +1224,9 @@ static void testDedicatedHead(tunnel_t *application, const asyncdns_options_t *o
     twfRequire(topologyBuild(roots, ARRAY_SIZE(roots), 1, chains, &count) && count == 1,
                "DNS branch graph assembly failed");
     tunnel_chain_t *chain = chains[0];
-    twfRequire(ts->dns_egress == ts->dns_connector && ts->dns_egress->prev == ts->dns_head &&
-                   source->next == resolver && resolver->next == application,
+    twfRequire(ts->dns_egress == ts->dns_connector_node.instance &&
+                   ts->dns_egress->prev == ts->dns_head_node.instance && source->next == resolver &&
+                   resolver->next == application,
                "private DNS branch replaced the application path");
     twfRequire(chain == tunnelGetChain(resolver) && chain->tunnels.len == 5,
                "DNS head and egress were not inserted into the application chain");

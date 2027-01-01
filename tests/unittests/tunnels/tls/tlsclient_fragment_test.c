@@ -91,22 +91,19 @@ int __wrap_WW_BSSL_SSL_CTX_add_cert_compression_alg(SSL_CTX *ctx, uint16_t id, s
 static void childDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     twfRequire(child_count == 1, "child destroyed twice");
+    twfRequire(cJSON_IsObject(t->node->node_settings_json), "fragment settings released before child destruction");
     --child_count;
     tunnelDefaultOnDestroy(t, context);
 }
-tunnel_t *__real_nodemanagerCreateTunnelInstance(node_t *node);
-tunnel_t *__wrap_nodemanagerCreateTunnelInstance(node_t *node);
-tunnel_t *__wrap_nodemanagerCreateTunnelInstance(node_t *node)
+bool __real_nodemanagerCreateTunnelInstance(node_t *node);
+bool __wrap_nodemanagerCreateTunnelInstance(node_t *node);
+bool __wrap_nodemanagerCreateTunnelInstance(node_t *node)
 {
-    if (refuse_child)
-        return NULL;
-    tunnel_t *child = __real_nodemanagerCreateTunnelInstance(node);
-    if (child != NULL)
-    {
-        ++child_count;
-        child->onDestroy = childDestroy;
-    }
-    return child;
+    if (refuse_child || ! __real_nodemanagerCreateTunnelInstance(node))
+        return false;
+    ++child_count;
+    node->instance->onDestroy = childDestroy;
+    return true;
 }
 SSL_CTX *__real_WW_BSSL_SSL_CTX_new(const SSL_METHOD *method);
 SSL_CTX *__wrap_WW_BSSL_SSL_CTX_new(const SSL_METHOD *method);
@@ -227,7 +224,8 @@ static void openLine(const char *settings)
     tls                                            = create(settings);
     twfRequire(tls != NULL, "valid fragment settings rejected");
     tlsclient_tstate_t *ts = tunnelGetState(tls);
-    twfRequire(ts->fragment_tunnel != NULL, "fragment helper missing");
+    twfRequire(ts->fragment_node.instance != NULL && ts->fragment_node.instance->node == &ts->fragment_node,
+               "fragment helper missing or bound to the wrong descriptor");
     backend_node         = (node_t) {.name                  = (char *) "out",
                                      .type                  = (char *) "backend",
                                      .hash_name             = tls_node.hash_next,
@@ -269,7 +267,7 @@ static void openLine(const char *settings)
     wwStartupContextBegin(&startup);
     twfRequire(topologyBuild(roots, ARRAY_SIZE(roots), 1, chains, &count) && count == 1, "expanded chain construction");
     chain = chains[0];
-    twfRequire(chain->tunnels.len == 5 && previous->next == tls && tls->next == ts->fragment_tunnel &&
+    twfRequire(chain->tunnels.len == 5 && previous->next == tls && tls->next == ts->fragment_node.instance &&
                    tls->next->next == transport_helper && transport_helper->next == backend,
                "fragment or branch entry order");
     twfRequire(tunnelchainFinalize(chain), "chain finalization failed");
@@ -339,7 +337,7 @@ int main(void)
     stringNPrintf(json, sizeof(json), "%s}", prefix);
     tls = create(json);
     twfRequire(tls != NULL && tls->onDescribe == NULL &&
-                   ((tlsclient_tstate_t *) tunnelGetState(tls))->fragment_tunnel == NULL,
+                   ((tlsclient_tstate_t *) tunnelGetState(tls))->fragment_node.instance == NULL,
                "omission changed topology");
     destroy(tls);
 

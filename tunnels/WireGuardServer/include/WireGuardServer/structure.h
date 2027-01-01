@@ -110,7 +110,6 @@ struct server_s
     node_t                  *auth_node;
     tunnel_t                *auth;
     node_t                   ptc_node, binding_node, controller_node;
-    tunnel_t                *ptc, *binder, *controller;
 };
 
 /* Borrowed carrier lines and their owner-worker inventory. */

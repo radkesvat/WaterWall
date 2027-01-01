@@ -2,9 +2,9 @@
 
 #include "loggers/network_logger.h"
 
-bool faketcpheaderEncryptionCreate(faketcpheader_encryption_t *child, node_t *owner, faketcpheader_wire_side_t side)
+bool faketcpheaderEncryptionCreate(node_t *child, const node_t *owner, faketcpheader_wire_side_t side)
 {
-    assert(child != NULL && owner != NULL && child->tunnel == NULL && child->settings == NULL);
+    assert(child && owner && ! child->instance && ! child->type && ! child->node_settings_json);
     assert(side == kFakeTcpHeaderWireClient || side == kFakeTcpHeaderWireServer);
     const char *type       = side == kFakeTcpHeaderWireClient ? "EncryptionClient" : "EncryptionServer";
     node_t      descriptor = nodelibraryLoadByTypeName(type);
@@ -16,42 +16,28 @@ bool faketcpheaderEncryptionCreate(faketcpheader_encryption_t *child, node_t *ow
 
     /* Registry templates retain their strings. The private child owns its copy. */
     descriptor.type       = stringDuplicate(type);
-    const cJSON *password = cJSON_GetObjectItemCaseSensitive(owner->node_settings_json, "password");
-    assert(cJSON_IsString(password) && password->valuestring[0] != '\0');
-    child->settings = cJSON_CreateObject();
-    cJSON_AddBoolToObject(child->settings, "packet-mode", true);
-    cJSON_AddStringToObject(child->settings, "algorithm", "xchacha20-poly1305");
-    cJSON_AddStringToObject(child->settings, "password", password->valuestring);
-    if (! nodeConfigureChild(&child->node, descriptor, owner, ".encryption", child->settings))
-    {
-        return false;
-    }
-    child->tunnel = nodemanagerCreateTunnelInstance(&child->node);
-    if (child->tunnel == NULL)
+    const char *password =
+        cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(owner->node_settings_json, "password"));
+    assert(password && password[0] != '\0');
+    cJSON *settings = cJSON_CreateObject();
+    cJSON_AddBoolToObject(settings, "packet-mode", true);
+    cJSON_AddStringToObject(settings, "algorithm", "xchacha20-poly1305");
+    cJSON_AddStringToObject(settings, "password", password);
+    nodeConfigureChild(child, descriptor, owner, ".encryption", settings);
+    if (! nodemanagerCreateTunnelInstance(child))
     {
         LOGF("%s: failed to construct the packet encryption helper", owner->type);
         return false;
     }
-    child->node.instance = child->tunnel;
     return true;
 }
 
-void faketcpheaderEncryptionDestroy(faketcpheader_encryption_t *child)
+void faketcpheaderEncryptionDestroy(node_t *child)
 {
-    if (child->tunnel != NULL)
-    {
-        tunnelOwnedChildDestroy(child->tunnel);
-    }
-    if (child->settings != NULL)
-    {
-        cJSON *password = cJSON_GetObjectItemCaseSensitive(child->settings, "password");
-        if (cJSON_IsString(password))
-        {
-            memorySecureZero(password->valuestring, stringLength(password->valuestring));
-        }
-        cJSON_Delete(child->settings);
-    }
-    nodeClearChild(&child->node);
-    child->tunnel   = NULL;
-    child->settings = NULL;
+    cJSON *settings = child->node_settings_json;
+    nodeDestroyChild(child);
+    char *password = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(settings, "password"));
+    if (password)
+        memorySecureZero(password, stringLength(password));
+    cJSON_Delete(settings);
 }

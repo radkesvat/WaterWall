@@ -97,20 +97,19 @@ static const char *findMissingTunnelCallback(const tunnel_t *tunnel)
     return NULL;
 }
 
-tunnel_t *nodemanagerCreateTunnelInstance(node_t *node)
+bool nodemanagerCreateTunnelInstance(node_t *node)
 {
     if (node == NULL || node->createHandle == NULL)
     {
         LOGF("NodeManager: node instance construction received an invalid node or createHandle");
         startupFailureRecord(1);
-        return NULL;
+        return false;
     }
 
+    assert(node->instance == NULL);
     tunnel_t *tunnel = node->createHandle(node);
     if (tunnel == NULL)
-    {
-        return NULL;
-    }
+        return false;
 
     const char *missing_callback = findMissingTunnelCallback(tunnel);
     if (missing_callback != NULL)
@@ -121,10 +120,11 @@ tunnel_t *nodemanagerCreateTunnelInstance(node_t *node)
         nodeApiUnregister(tunnel);
         tunnelDestroy(tunnel);
         startupFailureRecord(1);
-        return NULL;
+        return false;
     }
 
-    return tunnel;
+    node->instance = tunnel;
+    return true;
 }
 
 /**
@@ -149,7 +149,7 @@ static int createTunnelInstances(node_manager_config_t *cfg, tunnel_t **t_array,
     c_foreach(p1, map_node_t, cfg->node_map)
     {
         node_t *n1 = p1.ref->second;
-        assert(n1 != NULL && n1->instance == NULL);
+        assert(n1 != NULL);
 
         if (index >= max_size)
         {
@@ -158,14 +158,14 @@ static int createTunnelInstances(node_manager_config_t *cfg, tunnel_t **t_array,
             return -1;
         }
 
-        t_array[index++] = n1->instance = nodemanagerCreateTunnelInstance(n1);
-        if (UNLIKELY(startupFailurePending() || n1->instance == NULL))
+        if (UNLIKELY(! nodemanagerCreateTunnelInstance(n1) || startupFailurePending()))
         {
             LOGF("NodeManager: node startup failure: node (\"%s\") create() returned NULL handle",
                  configPolicyDiagnostic(n1->name));
             startupFailureRecord(1);
             return -1;
         }
+        t_array[index++] = n1->instance;
     }
     return index;
 }

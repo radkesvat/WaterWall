@@ -19,7 +19,7 @@
 #include "wevent.h"
 
 static test_worker_registry_t g_test_worker_registry;
-static bool                   generate_test_hello;
+static const node_t          *expected_tls_child;
 static bool                   verify_unrequested_outputs;
 
 enum
@@ -140,14 +140,12 @@ void echsnitrickSetFlowPassthrough(tunnel_t *t, uint32_t src_addr, uint32_t dst_
 sbuf_t *tlsclientTunnelGenerateClientHello(tunnel_t *instance, line_t *caller_line, const uint8_t *hostname,
                                            uint32_t hostname_length)
 {
-    discard instance;
-    discard caller_line;
-    discard hostname;
-    discard hostname_length;
-    if (! generate_test_hello)
-    {
+    if (! expected_tls_child)
         return NULL;
-    }
+    require(instance && instance == expected_tls_child->instance && instance->node == expected_tls_child &&
+                ! instance->chain,
+            "expected the private TLS child");
+    require(lineIsOnCurrentWorker(caller_line) && hostname && hostname_length != 0, "invalid private TLS call");
     /* The generator boundary supplies opaque ClientHello bytes to this trick. */
     static const uint8_t generated[] = {0x16, 0x03, 0x03, 0x00, 0x00};
     sbuf_t              *buf         = sbufCreate(sizeof(generated));
@@ -468,7 +466,13 @@ static void testGeneratedRandomChecksumsRemainUnrequested(void)
     hello[59]         = 0;
     hello[60]         = 11;
     memoryCopy(hello + 61, "example.com", 11);
-    generate_test_hello        = true;
+    char hostname[]                   = "fixture.test";
+    state->trick_synfin_sni_value     = hostname;
+    state->trick_synfin_sni_value_len = sizeof(hostname) - 1;
+    node_t *child                     = &state->internal_tls_client_node;
+    child->instance                   = tunnelCreate(child, 0, 0);
+    require(child->instance != NULL, "failed to create the TLS generator stub");
+    expected_tls_child         = child;
     verify_unrequested_outputs = true;
     sendUpstream(&env, kInitialSequence + 1U, TCP_ACK, hello, 20);
     require(captured_packet_count == 2, "generated-checksum fixture did not retain the first TLS segment");
@@ -477,7 +481,8 @@ static void testGeneratedRandomChecksumsRemainUnrequested(void)
     for (unsigned i = 2; i < captured_packet_count; ++i)
         require(! captured_packets[i].checksum_requested, "generated output did not preserve explicit false intent");
     verify_unrequested_outputs = false;
-    generate_test_hello        = false;
+    expected_tls_child         = NULL;
+    nodeDestroyChild(child);
     destroyEnv(&env);
 }
 

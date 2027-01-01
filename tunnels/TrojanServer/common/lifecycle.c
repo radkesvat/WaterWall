@@ -1,4 +1,3 @@
-#include "UserController/interface.h"
 #include "internal.h"
 
 void trojanserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
@@ -16,7 +15,7 @@ void trojanserverCleanup(tunnel_t *t, line_t *l, line_cleanup_reason_t reason)
 
 void trojanserverTunnelstateDestroy(trojanserver_tstate_t *ts)
 {
-    usercontrollerDestroyChild(&ts->user_controller);
+    nodeDestroyChild(&ts->user_controller);
 
     for (uint32_t i = 0; i < ts->user_count; ++i)
     {

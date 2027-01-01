@@ -2935,9 +2935,11 @@ static void runDirectionalPair(direct_close_t mode)
     cJSON_AddNumberToObject(destination.node_settings_json, "port", backend < 0 ? 443 : ntohs(address.sin_port));
     if (mode == kDirectRefuseInit)
         cJSON_AddItemToObject(destination.node_settings_json, "dns-behaviour", cJSON_Parse("{\"resolve\":false}"));
-    tunnel_t *listener = source.instance = nodemanagerCreateTunnelInstance(&source);
-    tunnel_t *connector = destination.instance = nodemanagerCreateTunnelInstance(&destination);
-    twfRequire(listener != NULL && connector != NULL, "direct TCP construction failed");
+    twfRequire(nodemanagerCreateTunnelInstance(&source) && source.instance, "direct TCP listener construction failed");
+    twfRequire(nodemanagerCreateTunnelInstance(&destination) && destination.instance,
+               "direct TCP connector construction failed");
+    tunnel_t *listener  = source.instance;
+    tunnel_t *connector = destination.instance;
     // Observe the event where the listener normally consumes it.
     direct_est_calls      = 0;
     listener->fnEstD      = observeDirectEst;

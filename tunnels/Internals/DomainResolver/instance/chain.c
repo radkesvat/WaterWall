@@ -35,7 +35,7 @@ static input_result_t domainresolverDnsHeadPayload(tunnel_t *head, line_t *line,
     return kInputReady;
 }
 
-tunnel_t *domainresolverCreateDnsHead(tunnel_t *owner)
+bool domainresolverCreateDnsHead(tunnel_t *owner)
 {
     domainresolver_tstate_t *ts = tunnelGetState(owner);
     ts->dns_head_node           = (node_t) {
@@ -48,14 +48,14 @@ tunnel_t *domainresolverCreateDnsHead(tunnel_t *owner)
     };
     tunnel_t *head = tunnelCreate(&ts->dns_head_node, sizeof(domainresolver_dns_head_t), 0);
     if (head == NULL)
-        return NULL;
+        return false;
     ((domainresolver_dns_head_t *) tunnelGetState(head))->owner = owner;
     head->fnEstD                                                = domainresolverDnsHeadEst;
     head->onProtocolProgress                                    = domainresolverDnsHeadProgress;
     head->onLineCleanup                                         = domainresolverDnsHeadCleanup;
     head->fnPayloadD                                            = domainresolverDnsHeadPayload;
     ts->dns_head_node.instance                                  = head;
-    return head;
+    return true;
 }
 
 static bool domainresolverDnsEntrySupportsTransport(const tunnel_t *entry)
@@ -105,7 +105,8 @@ bool domainresolverDescribeEmbedded(topology_t *graph, tunnel_t *resolver, tunne
 
 static bool describeDnsEgress(tunnel_t *t, topology_t *graph, domainresolver_tstate_t *ts)
 {
-    if (ts->dns_head == NULL)
+    tunnel_t *head = ts->dns_head_node.instance;
+    if (head == NULL)
     {
         // Reuse the ordinary route. An embedded resolver enters its owner
         // directly, after the preparation helper that initiated this lookup.
@@ -131,7 +132,7 @@ static bool describeDnsEgress(tunnel_t *t, topology_t *graph, domainresolver_tst
         return domainresolverDnsEntrySupportsTransport(next) && topologyConnect(graph, t, next, &ts->dns_egress);
     }
 
-    tunnel_t *target = ts->dns_connector;
+    tunnel_t *target = ts->dns_connector_node.instance;
     if (ts->mode == kDomainResolverModeChain)
     {
         const node_t *node = nodemanagerGetConfigNodeByName(t->node->node_manager_config, ts->dns_next);
@@ -149,8 +150,8 @@ static bool describeDnsEgress(tunnel_t *t, topology_t *graph, domainresolver_tst
     }
 
     // Validate the DNS route separately from the application's solved layer.
-    return domainresolverDnsEntrySupportsTransport(target) && topologyDependency(graph, t, ts->dns_head) &&
-           topologyConnect(graph, ts->dns_head, target, &ts->dns_egress);
+    return domainresolverDnsEntrySupportsTransport(target) && topologyDependency(graph, t, head) &&
+           topologyConnect(graph, head, target, &ts->dns_egress);
 }
 
 bool domainresolverTunnelDescribe(tunnel_t *t, topology_t *graph)

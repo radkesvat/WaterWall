@@ -5,13 +5,10 @@
 bool domainresolverCreateChild(node_t *child, const node_t *owner, const dns_policy_t *policy)
 {
     assert(child->type == NULL && child->instance == NULL);
-    if (nodeConfigureChild(child, nodeDomainResolverGet(), owner, ".domain-resolver", NULL))
-    {
-        child->node_settings_json = dnsPolicyCreateResolverSettings(policy);
-        child->instance           = nodemanagerCreateTunnelInstance(child);
-        if (child->instance != NULL)
-            return true;
-    }
+    nodeConfigureChild(
+        child, nodeDomainResolverGet(), owner, ".domain-resolver", dnsPolicyCreateResolverSettings(policy));
+    if (nodemanagerCreateTunnelInstance(child))
+        return true;
 
     LOGF("%s: failed to create internal DomainResolver", configPolicyDiagnostic(owner->type ? owner->type : "Node"));
     domainresolverDestroyChild(child);

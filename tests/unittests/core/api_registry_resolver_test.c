@@ -106,7 +106,8 @@ static void testRejectedCallbackAndDestruction(void)
     node_t               node    = {.name = name_bad, .createHandle = rejectedCreate};
     ww_startup_context_t startup = {0};
     wwStartupContextBegin(&startup);
-    require(nodemanagerCreateTunnelInstance(&node) == NULL, "malformed callback table accepted");
+    require(! nodemanagerCreateTunnelInstance(&node), "malformed callback table accepted");
+    require(node.instance == NULL, "callback rejection left a destroyed instance on the descriptor");
     require(! wwStartupSucceeded(wwStartupContextEnd(&startup)), "callback rejection lost startup failure");
     require(! nodeApiHasRegistration(rejected_instance), "callback rejection retained a freed registration");
     node_t *owned_node   = nodemanagerNewNode();

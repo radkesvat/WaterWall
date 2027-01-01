@@ -6,21 +6,18 @@ bool usercontrollerCreateChild(node_t *child, tunnel_t *owner, usercontroller_pa
 {
     assert(child->type == NULL && child->instance == NULL);
     const node_t *node = tunnelGetNode(owner);
-    if (nodeConfigureChild(child, nodeUserControllerGet(), node, ".user-controller", node->node_settings_json))
+    nodeConfigureChild(child, nodeUserControllerGet(), node, ".user-controller", node->node_settings_json);
+    if (! nodemanagerCreateTunnelInstance(child))
     {
-        child->instance = nodemanagerCreateTunnelInstance(child);
-        if (child->instance != NULL)
-        {
-            usercontrollerSetPayloadModeResolver(child->instance, owner, resolver);
-            child->layer_group_prev_node = node->layer_group_next_node;
-            child->layer_group_next_node = node->layer_group_next_node;
-            return true;
-        }
+        LOGF("%s: failed to create internal UserController", configPolicyDiagnostic(node->type ? node->type : "Node"));
+        nodeDestroyChild(child);
+        return false;
     }
 
-    LOGF("%s: failed to create internal UserController", configPolicyDiagnostic(node->type ? node->type : "Node"));
-    usercontrollerDestroyChild(child);
-    return false;
+    usercontrollerSetPayloadModeResolver(child->instance, owner, resolver);
+    child->layer_group_prev_node = node->layer_group_next_node;
+    child->layer_group_next_node = node->layer_group_next_node;
+    return true;
 }
 
 bool usercontrollerDescribeOutput(topology_t *graph, tunnel_t *owner, tunnel_t *controller)

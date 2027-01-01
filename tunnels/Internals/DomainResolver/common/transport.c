@@ -609,9 +609,10 @@ domainresolver_transport_t *domainresolverTransportCreate(tunnel_t *owner, tunne
     assert(options != NULL && options->servers_csv != NULL);
     domainresolver_transport_t    *transport = memoryAllocate(sizeof(*transport));
     const domainresolver_tstate_t *ts        = tunnelGetState(owner);
+    tunnel_t                      *head      = ts->dns_head_node.instance;
     *transport                               = (domainresolver_transport_t) {
                                       .owner   = owner,
-                                      .creator = ts->dns_head != NULL ? ts->dns_head : owner,
+                                      .creator = head != NULL ? head : owner,
                                       .egress  = egress,
                                       .wid     = wid,
     };

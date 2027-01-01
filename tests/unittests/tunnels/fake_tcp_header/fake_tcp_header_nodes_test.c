@@ -587,15 +587,22 @@ static void encryptionChildDestroy(tunnel_t *t, const ww_lifecycle_context_t *co
     require(encryption_live == 1, "private helper destroyed more than once");
     --encryption_live;
     ++encryption_destroys;
-    require(tunnelGetNode(t)->node_settings_json == encryption_owned_settings,
-            "private settings were freed before helper destruction");
+    const node_t *child = tunnelGetNode(t);
+    require(child->instance == t && child->node_settings_json == encryption_owned_settings,
+            "private child descriptor was cleared before helper destruction");
+    const cJSON *settings = child->node_settings_json;
+    const char  *password = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(settings, "password"));
+    require(password && stringCompare(password, "private test secret") == 0,
+            "private password was wiped before helper destruction");
     tunnelDefaultOnDestroy(t, context);
 }
 
 static tunnel_t *encryptionChildCreate(node_t *node)
 {
     ++encryption_creates;
-    require(stringCompare(node->type, encryption_expected_type) == 0, "wrong Encryption orientation");
+    require(node->type && node->type != encryption_expected_type &&
+                stringCompare(node->type, encryption_expected_type) == 0,
+            "private helper borrowed the registry type or selected the wrong module");
     const cJSON *settings  = node->node_settings_json;
     const cJSON *algorithm = cJSON_GetObjectItemCaseSensitive(settings, "algorithm");
     const cJSON *password  = cJSON_GetObjectItemCaseSensitive(settings, "password");
@@ -631,7 +638,7 @@ node_t __wrap_nodelibraryLoadByTypeName(const char *name)
                      .layer_group_next_node = kNodeLayer3};
 }
 
-static faketcpheader_encryption_t *nodeEncryption(const node_case_t *c, tunnel_t *t)
+static node_t *nodeEncryption(const node_case_t *c, tunnel_t *t)
 {
     return c->get == nodeFakeTcpHeaderClientGet ? &((faketcpheaderclient_tstate_t *) tunnelGetState(t))->encryption
                                                 : &((faketcpheaderserver_tstate_t *) tunnelGetState(t))->encryption;
@@ -675,16 +682,18 @@ static void testEncryptionHelper(const node_case_t *c)
         require(owner.node_settings_json != NULL, "encrypted owner settings fixture");
         t = owner.createHandle(&owner);
         require(t != NULL && c->wire(t)->encryption_enabled, "password did not create an encrypted parent");
-        faketcpheader_encryption_t *child = nodeEncryption(c, t);
-        require(child->tunnel != NULL && child->node.instance == child->tunnel &&
-                    child->settings != owner.node_settings_json && child->node.node_settings_json == child->settings &&
-                    stringCompare(child->node.name, "fake.encryption") == 0,
+        node_t *child = nodeEncryption(c, t);
+        require(child->instance && tunnelGetNode(child->instance) == child &&
+                    child->node_settings_json != owner.node_settings_json &&
+                    child->node_settings_json == encryption_owned_settings &&
+                    stringCompare(child->name, "fake.encryption") == 0,
                 "private child metadata or settings ownership is wrong");
-        require(child->node.hash_next == 0 && child->node.next == NULL, "private child copied a configured edge");
+        require(child->hash_next == 0 && child->next == NULL, "private child copied a configured edge");
         cJSON_Delete(owner.node_settings_json);
         owner.node_settings_json = NULL;
-        require(stringCompare(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(child->settings, "password")),
-                              "private test secret") == 0,
+        const char *password =
+            cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(child->node_settings_json, "password"));
+        require(password && stringCompare(password, "private test secret") == 0,
                 "private settings borrowed the parent's password");
 
         node_t  previous_node               = {.type                  = (char *) (client ? "Previous" : carrier_neighbors[i]),
@@ -718,7 +727,7 @@ static void testEncryptionHelper(const node_case_t *c)
         tunnel_chain_t *chain = chains[0];
         require(chain->contains_packet_node, "private helper changed the packet layer");
         const bool      succeeded = wwStartupSucceeded(wwStartupContextEnd(&startup));
-        tunnel_t *const ordered[] = {previous, client ? t : child->tunnel, client ? child->tunnel : t, next};
+        tunnel_t *const ordered[] = {previous, client ? t : child->instance, client ? child->instance : t, next};
         require(succeeded && chain->tunnels.len == ARRAY_SIZE(ordered) &&
                     chain->sum_padding_left == 85 + carrier_node->required_padding_left,
                 "password helper or configured neighbor is missing from the chain or padding");
