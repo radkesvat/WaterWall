@@ -49,9 +49,8 @@ static void packetstostreamCloseWorkerOutputLine(tunnel_t *t, line_t *packet_lin
         packetstostreamResetOutputLineState(t, packet_line, ls);
 }
 
-void packetstostreamTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void packetstostreamTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
 
     packetstostream_tstate_t *ts = tunnelGetState(t);
@@ -74,9 +73,8 @@ void packetstostreamTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifec
     }
 }
 
-void packetstostreamTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void packetstostreamTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
 
     line_t *packet_line = packetstostreamGetWorkerPacketLineForStop(t, wid);

@@ -44,9 +44,9 @@ struct kcpclient_session_s
 
 WW_EXPORT tunnel_t *kcpclientTunnelCreate(node_t *node);
 
-void kcpclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void kcpclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void kcpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void kcpclientTunnelOnQuiesceRequest(tunnel_t *t);
+void kcpclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
+void kcpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 void kcpclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 
 void kcpclientProtocolProgress(tunnel_t *t, line_t *line);

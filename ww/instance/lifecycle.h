@@ -1,8 +1,5 @@
 #pragma once
 
-#include <stdbool.h>
-#include <stddef.h>
-
 typedef enum ww_lifecycle_scope_e
 {
     kWwLifecycleProcessShutdown = 0,
@@ -17,16 +14,13 @@ typedef enum ww_lifecycle_close_policy_e
     kWwLifecycleCloseAbortive
 } ww_lifecycle_close_policy_e;
 
+/* Supplied by the owner at destruction, including for an inactive instance.
+ * The preceding hooks release resources independently of this decision. */
 typedef struct ww_lifecycle_context_s
 {
     ww_lifecycle_scope_e        scope;
     ww_lifecycle_close_policy_e close_policy;
 } ww_lifecycle_context_t;
-
-static inline bool wwLifecycleIsProcessShutdown(const ww_lifecycle_context_t *context)
-{
-    return context != NULL && context->scope == kWwLifecycleProcessShutdown;
-}
 
 static inline const ww_lifecycle_context_t *wwLifecycleProcessShutdown(void)
 {

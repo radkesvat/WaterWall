@@ -90,7 +90,7 @@ static void probeStart(tunnel_t *tunnel)
 static void probeDestroy(tunnel_t *tunnel, const ww_lifecycle_context_t *context)
 {
     const ww_lifecycle_context_t *expected = fail_prepare ? wwLifecycleStartupRollback() : &kStopContext;
-    require(context->scope == expected->scope && context->close_policy == expected->close_policy,
+    require(context != NULL && context->scope == expected->scope && context->close_policy == expected->close_policy,
             "node destruction lost the owner's first Stop context or the rollback default");
     tunnelDestroy(tunnel);
 }
@@ -214,10 +214,13 @@ static void exerciseStartup(bool fail, unsigned stop, bool resolve_hint)
     if (stop != 0)
         require(stop_requested, "shutdown fixture did not request its stop");
     // The failed standalone fixture never started a producer and can be destroyed directly.
+    ww_lifecycle_context_t context = kStopContext;
     if (! fail)
     {
-        nodemanagerStop(&kStopContext);
-        nodemanagerStop(wwLifecycleStartupRollback());
+        nodemanagerStop(&context);
+        // Only the first value survives, even if the caller reuses its storage.
+        context = *wwLifecycleStartupRollback();
+        nodemanagerStop(&context);
     }
     nodemanagerDestroy();
     GSTATE.node_manager = NULL;

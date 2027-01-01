@@ -324,9 +324,9 @@ WW_EXPORT void         authenticationclientTunnelDestroy(tunnel_t *t, const ww_l
 WW_EXPORT tunnel_t    *authenticationclientTunnelCreate(node_t *node);
 
 void authenticationclientTunnelOnStart(tunnel_t *t);
-void authenticationclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void authenticationclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void authenticationclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void authenticationclientTunnelOnQuiesceRequest(tunnel_t *t);
+void authenticationclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
+void authenticationclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 
 void authenticationclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void authenticationclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);

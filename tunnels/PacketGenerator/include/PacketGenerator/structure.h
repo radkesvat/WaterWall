@@ -108,4 +108,4 @@ void packetgeneratorStopWorker(packetgenerator_worker_state_t *slot);
 void packetgeneratorWakeWorker(packetgenerator_worker_state_t *slot);
 void packetgeneratorStartWorker(void *worker_ptr, void *arg1, void *arg2, void *arg3);
 void packetgeneratorWorkerTimerCallback(wtimer_t *timer);
-void packetgeneratorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void packetgeneratorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);

@@ -83,9 +83,9 @@ WW_EXPORT tunnel_t    *usercontrollerTunnelCreate(node_t *node);
 
 void usercontrollerTunnelOnPrepare(tunnel_t *t);
 void usercontrollerTunnelOnStart(tunnel_t *t);
-void usercontrollerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void usercontrollerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void usercontrollerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void usercontrollerTunnelOnQuiesceRequest(tunnel_t *t);
+void usercontrollerTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
+void usercontrollerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
 
 void usercontrollerTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void usercontrollerTunnelDownstreamEst(tunnel_t *t, line_t *l);

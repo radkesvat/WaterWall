@@ -202,7 +202,7 @@ WW_EXPORT void         authenticationserverTunnelDestroy(tunnel_t *t, const ww_l
 WW_EXPORT tunnel_t    *authenticationserverTunnelCreate(node_t *node);
 
 void authenticationserverTunnelOnStart(tunnel_t *t);
-void authenticationserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void authenticationserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
 
 void authenticationserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void           authenticationserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);

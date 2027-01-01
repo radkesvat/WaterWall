@@ -2,11 +2,11 @@
 
 void authenticationclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
-    discard                        context;
+    assert(context != NULL);
     authenticationclient_tstate_t *ts = tunnelGetState(t);
 
     nodeApiUnregister(t);
-    authenticationclientLedgerDestroy(ts, wwLifecycleIsProcessShutdown(context));
+    authenticationclientLedgerDestroy(ts, context->scope == kWwLifecycleProcessShutdown);
 
     memoryFree(ts->pending_requests);
     cJSON_free(ts->pending_batch);

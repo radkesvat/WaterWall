@@ -569,9 +569,9 @@ static void teardown(void)
     for (unsigned i = 0; i < 2; ++i)
         if (clients[i] != NULL)
         {
-            authenticationclientTunnelOnQuiesceRequest(clients[i], wwLifecycleProcessShutdown());
-            authenticationclientTunnelOnWorkerQuiesce(clients[i], 0, wwLifecycleProcessShutdown());
-            authenticationclientTunnelOnWorkerStop(clients[i], 0, wwLifecycleProcessShutdown());
+            authenticationclientTunnelOnQuiesceRequest(clients[i]);
+            authenticationclientTunnelOnWorkerQuiesce(clients[i], 0);
+            authenticationclientTunnelOnWorkerStop(clients[i], 0);
         }
     workerMessagesCloseAdmission(&workers[0]);
     workerMessagesCleanupPending(&workers[0]);
@@ -2225,7 +2225,7 @@ static void testCachedAdmissionAndRejection(void)
     state(0)->continuity_error = true;
     require(! authenticationclientCanAuthenticate(clients[0]), "continuity error admitted cache");
     state(0)->continuity_error = false;
-    authenticationclientTunnelOnQuiesceRequest(clients[0], wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnQuiesceRequest(clients[0]);
     require(! authenticationclientCanAuthenticate(clients[0]), "stopping admitted cache");
     teardown();
 }
@@ -3805,13 +3805,13 @@ static void testSynchronousPagesYield(void)
     require(ts->staging.active && tunnelWakePending(&ts->progress_timer), "shutdown fixture has no deferred page");
     line_t *line = ts->control_line;
     lineRef(line);
-    authenticationclientTunnelOnQuiesceRequest(clients[0], wwLifecycleProcessShutdown());
-    authenticationclientTunnelOnWorkerQuiesce(clients[0], 0, wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnQuiesceRequest(clients[0]);
+    authenticationclientTunnelOnWorkerQuiesce(clients[0], 0);
     const unsigned before = page_requests;
     pump(100);
     require(page_requests == before && ! tunnelWakePending(&ts->progress_timer) && ! ts->users_loaded,
             "quiescence restarted a deferred page or published incomplete users");
-    authenticationclientTunnelOnWorkerStop(clients[0], 0, wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnWorkerStop(clients[0], 0);
     require(! lineIsAlive(line) && ts->control_line == NULL && ! ts->staging.active && ts->staging.users == NULL,
             "stop retained the deferred traversal or its owned control line");
     lineUnref(line);

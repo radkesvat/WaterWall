@@ -7,7 +7,7 @@
  * Checks: Missing and previous external-node ABI versions are rejected before calling nodeGet;
  * the current external node agrees on state layout, stream and packet input and admission. The
  * host checks normal pressure, cancels and rearms a producer retry and checks Finish, cleanup,
- * packet events and ordered lifecycle stages.
+ * packet events, lifecycle hooks on both owner workers and destruction after incomplete startup.
  * Limits: Platform/feature branches remain conditional. Component fixtures do not establish host-network
  * or application-throughput behavior.
  * CTest: waterwall.external_node_abi_v3_unit
@@ -18,7 +18,8 @@
 
 #define require(condition, message) TEST_REQUIRE(TEST_FAILURE_EXIT, condition, message)
 
-#include "fixtures/worker_registry_fixture.h"
+#include "fixtures/packet_workers.h"
+#include "fixtures/worker_shutdown.h"
 #include "lifecycle_node_abi_fixture.h"
 #include "managers/node_manager.h"
 #include "net/tunnel_flow_advanced.h"
@@ -52,14 +53,13 @@ typedef bool (*LifecycleLineIsAlive)(const line_t *);
 
 typedef struct worker_stage_driver_s
 {
-    tunnel_t                     *tunnel;
-    const ww_lifecycle_context_t *context;
-    wcond_mutex_t                 condition_mutex;
-    wcondvar_t                    condition;
-    unsigned int                  command;
-    unsigned int                  completed;
+    tunnel_t     *tunnel;
+    worker_t     *worker;
+    wcond_mutex_t condition_mutex;
+    wcondvar_t    condition;
+    unsigned int  command;
+    unsigned int  completed;
 } worker_stage_driver_t;
-
 
 static bool copyFile(const char *source, const char *destination)
 {
@@ -193,6 +193,23 @@ static void verifyRejectedLibrary(const char *path, const char *directory, const
     deleteLibrary(candidate);
 }
 
+static void runWorkerStage(tunnel_t *tunnel, worker_t *worker, unsigned int command)
+{
+    require(currentThreadOwnsWorker(worker->wid) && worker->loop && getCurrentWorkerLoop() == worker->loop,
+            "lifecycle thread does not own the registered worker and its loop");
+    if (command == 1)
+        twfBeginWorkerQuiesce(worker);
+    else
+        twfDrainWorkerDispatch(worker);
+
+    wloopEnterOperation();
+    if (command == 1)
+        tunnel->onWorkerQuiesce(tunnel, worker->wid);
+    else
+        tunnel->onWorkerStop(tunnel, worker->wid);
+    wloopLeaveOperation(worker->loop);
+}
+
 #ifdef OS_WIN
 static DWORD WINAPI workerStageThread(void *argument)
 #else
@@ -200,6 +217,8 @@ static void *workerStageThread(void *argument)
 #endif
 {
     worker_stage_driver_t *driver = argument;
+    worker_t              *worker = driver->worker;
+    workerBindCurrentThread(worker);
     for (unsigned int command = 1; command <= 2; ++command)
     {
         condmutexLock(&driver->condition_mutex);
@@ -209,20 +228,14 @@ static void *workerStageThread(void *argument)
         }
         condmutexUnlock(&driver->condition_mutex);
 
-        if (command == 1)
-        {
-            driver->tunnel->onWorkerQuiesce(driver->tunnel, 7, driver->context);
-        }
-        else
-        {
-            driver->tunnel->onWorkerStop(driver->tunnel, 7, driver->context);
-        }
+        runWorkerStage(driver->tunnel, worker, command);
 
         condmutexLock(&driver->condition_mutex);
         driver->completed = command;
         condvarBroadCast(&driver->condition);
         condmutexUnlock(&driver->condition_mutex);
     }
+    workerUnbindCurrentThread();
 #ifdef OS_WIN
     return 0;
 #else
@@ -232,6 +245,8 @@ static void *workerStageThread(void *argument)
 
 static void driveWorkerStage(worker_stage_driver_t *driver, unsigned int command)
 {
+    // Serialize the two owners so the module can record one deterministic trace.
+    runWorkerStage(driver->tunnel, getWorker(0), command);
     condmutexLock(&driver->condition_mutex);
     driver->command = command;
     condvarBroadCast(&driver->condition);
@@ -290,8 +305,10 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
                               .layer_group           = kNodeLayerAnything,
                               .layer_group_prev_node = kNodeLayerSameAsNext,
                               .layer_group_next_node = kNodeLayerSameAsPrev};
-    tunnel_t        owner  = {.node = &source, .lstate_size = kCpuLineCacheSize};
-    tunnel_chain_t *chain  = tunnelchainCreate(1);
+    twf_packet_workers_t workers;
+    twfPacketWorkersSetup(&workers);
+    tunnel_t        owner = {.node = &source, .lstate_size = kCpuLineCacheSize};
+    tunnel_chain_t *chain = tunnelchainCreate(getWorkersCount());
     // The host relay adds one dispatch slot without moving the terminal's relative protocol offset.
     tunnel_t *relay = tunnelCreate(&middle, 0, 0);
     require(relay != NULL, "failed to create a host relay");
@@ -306,11 +323,6 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     // Both layers remain possible. Exercise both callback paths on the same module instance.
     chain->contains_packet_node = true;
     require(tunnelchainFinalize(chain), "failed to finalize external fixture chain");
-    const wid_t saved_workers       = GSTATE.workers_count;
-    GSTATE.workers_count            = 1;
-    test_worker_registry_t registry = {0};
-    testWorkerRegistryInstallForDispatch(&registry);
-    testWorkerBindWID(0);
     line_t *packet = tunnelchainGetWorkerPacketLine(chain, 0);
     require(is_alive(packet), "external node missed the worker packet line's chain hold");
     const size_t state_at = lineStateOffset(chain->tunnels.len);
@@ -404,23 +416,8 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     require(snapshot.packet_finishes == 1 && is_alive(packet) && tunnelIsEnabledForLine(tunnel, packet) &&
                 snapshot.normal_cleanups == 1 && snapshot.abort_cleanups == 1,
             "packet Finish missed the external terminal or retired its worker packet line");
-    tunnelchainDestroy(chain);
-    tunnelDestroy(relay);
-    tunnel->prev  = NULL;
-    tunnel->next  = NULL;
-    tunnel->chain = NULL;
-    testWorkerUnbindWID();
-    testWorkerRegistryRestore(&registry);
-    GSTATE.workers_count = saved_workers;
 
-    const ww_lifecycle_context_t context = {
-        .scope        = kWwLifecycleProcessShutdown,
-        .close_policy = kWwLifecycleCloseGraceful,
-    };
-    worker_stage_driver_t driver = {
-        .tunnel  = tunnel,
-        .context = &context,
-    };
+    worker_stage_driver_t driver = {.tunnel = tunnel, .worker = getWorker(1)};
     condmutexInit(&driver.condition_mutex);
     condvarInit(&driver.condition);
 
@@ -432,9 +429,9 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
     require(pthread_create(&thread, NULL, workerStageThread, &driver) == 0, "failed to create lifecycle worker thread");
 #endif
 
-    tunnel->onQuiesceRequest(tunnel, &context);
+    tunnel->onQuiesceRequest(tunnel);
     driveWorkerStage(&driver, 1);
-    tunnel->onQuiesceWait(tunnel, &context);
+    tunnel->onQuiesceWait(tunnel);
     driveWorkerStage(&driver, 2);
 #ifdef OS_WIN
     require(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0, "failed to join lifecycle worker thread");
@@ -442,30 +439,53 @@ static void verifyExternalNodeAbiV3(const char *path, const char *directory)
 #else
     require(pthread_join(thread, NULL) == 0, "failed to join lifecycle worker thread");
 #endif
-    tunnel->onStop(tunnel, &context);
-    tunnel->onDestroy(tunnel, &context);
+    tunnel->onStop(tunnel);
+    twfPacketWorkersTeardown(&workers);
+    tunnel->onDestroy(tunnel, wwLifecycleProcessShutdown());
     node.instance = NULL;
+    tunnelDestroy(relay);
+    tunnelchainDestroy(chain);
 
     get_snapshot(&snapshot);
-    require(snapshot.count == kLifecycleNodeFixtureStageCount, "lifecycle fixture did not receive every stage");
-    for (unsigned int i = 0; i < kLifecycleNodeFixtureStageCount; ++i)
+    const uintptr_t main_thread = snapshot.events[0].thread;
+    const uintptr_t peer_thread = snapshot.events[2].thread;
+    require(main_thread != peer_thread, "worker 1 lifecycle hooks ran on the main thread");
+    const lifecycle_fixture_event_t expected[] = {
+        {kLifecycleFixtureQuiesceRequest, kInvalidWID, main_thread},
+        {kLifecycleFixtureWorkerQuiesce, 0, main_thread},
+        {kLifecycleFixtureWorkerQuiesce, 1, peer_thread},
+        {kLifecycleFixtureQuiesceWait, kInvalidWID, main_thread},
+        {kLifecycleFixtureWorkerStop, 0, main_thread},
+        {kLifecycleFixtureWorkerStop, 1, peer_thread},
+        {kLifecycleFixtureStop, kInvalidWID, main_thread},
+        {kLifecycleFixtureDestroy, kInvalidWID, main_thread},
+    };
+    require(snapshot.count == ARRAY_SIZE(expected), "lifecycle fixture did not receive every stage");
+    for (unsigned int i = 0; i < ARRAY_SIZE(expected); ++i)
     {
-        require(snapshot.stages[i] == i + 1, "lifecycle stages ran out of order");
-        require(snapshot.scopes[i] == kWwLifecycleProcessShutdown, "lifecycle scope was not propagated");
-        require(snapshot.close_policies[i] == kWwLifecycleCloseGraceful, "lifecycle close policy was not propagated");
+        require(snapshot.events[i].stage == expected[i].stage, "lifecycle stages ran out of order");
+        require(snapshot.events[i].wid == expected[i].wid, "lifecycle stage received the wrong worker id");
+        require(snapshot.events[i].thread == expected[i].thread, "lifecycle stage ran on the wrong thread");
     }
-    require(snapshot.worker_wids[0] == 7 && snapshot.worker_wids[1] == 7,
-            "worker lifecycle stages received the wrong worker id");
-    require(snapshot.thread_tokens[0] == snapshot.thread_tokens[2] &&
-                snapshot.thread_tokens[0] == snapshot.thread_tokens[4] &&
-                snapshot.thread_tokens[0] == snapshot.thread_tokens[5],
-            "main lifecycle stages did not share one thread");
-    require(snapshot.thread_tokens[1] == snapshot.thread_tokens[3] &&
-                snapshot.thread_tokens[1] != snapshot.thread_tokens[0],
-            "worker lifecycle stages did not run on one distinct owner thread");
+    require(snapshot.destroy_context.scope == kWwLifecycleProcessShutdown &&
+                snapshot.destroy_context.close_policy == kWwLifecycleCloseGraceful,
+            "external node lost the process shutdown context at destruction");
 
     contvarDestroy(&driver.condition);
     condmutexDestroy(&driver.condition_mutex);
+
+    // An inactive instance receives a rollback context without any stop callback.
+    reset();
+    require(nodemanagerCreateTunnelInstance(&node), "inactive external-node construction failed");
+    node.instance->onDestroy(node.instance, wwLifecycleStartupRollback());
+    node.instance = NULL;
+    get_snapshot(&snapshot);
+    require(snapshot.count == 1 && snapshot.events[0].stage == kLifecycleFixtureDestroy &&
+                snapshot.events[0].thread == main_thread &&
+                snapshot.destroy_context.scope == kWwLifecycleStartupRollback &&
+                snapshot.destroy_context.close_policy == kWwLifecycleCloseAbortive,
+            "external node lost the rollback context at destruction");
+
     nodelibraryCleanup();
     closeLibrary(handle);
     deleteLibrary(candidate);

@@ -246,12 +246,12 @@ static void openAuthenticated(authenticationclient_tstate_t *ts)
 static void teardown(void)
 {
     authenticationclient_tstate_t *ts = tunnelGetState(client);
-    authenticationclientTunnelOnQuiesceRequest(client, wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnQuiesceRequest(client);
     workerMessagesCloseAdmission(&env.worker);
     workerMessagesCleanupPending(&env.worker);
     twfRequire(! ts->reconnect_work_pending, "cancellation retained retry latch");
-    authenticationclientTunnelOnWorkerQuiesce(client, 0, wwLifecycleProcessShutdown());
-    authenticationclientTunnelOnWorkerStop(client, 0, wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnWorkerQuiesce(client, 0);
+    authenticationclientTunnelOnWorkerStop(client, 0);
     twfRequire(ts->control_line == NULL && ! tunnelWakePending(&ts->request_timer) && ts->reconnect_timer == NULL &&
                    ! tunnelWakePending(&ts->progress_timer) && ! tunnelWakePending(&ts->live.timer) &&
                    ts->live.rows == NULL && ! tunnelWakePending(&ts->live.continuation),
@@ -469,7 +469,7 @@ static void testRetryProgress(void)
 
     ts = setup();
     twfRequire(pthread_create(&threads[0], NULL, foreignRetry, NULL) == 0, "cancellation thread creation failed");
-    authenticationclientTunnelOnQuiesceRequest(client, wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnQuiesceRequest(client);
     workerMessagesCloseAdmission(&env.worker);
     pthread_join(threads[0], NULL);
     teardown();
@@ -685,7 +685,7 @@ static void testPendingCapacityProgress(void)
     twfRequire(! tunnelWakePending(&ts->progress_timer), "stale rollback correlation invented a continuation");
     authenticationclientScheduleSyncProgress(client);
     twfRequire(tunnelWakePending(&ts->progress_timer), "ordinary explicit pull was missing from runnable work");
-    authenticationclientTunnelOnQuiesceRequest(client, wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnQuiesceRequest(client);
     pump(1);
     twfRequire(sends == 0 && ! tunnelWakePending(&ts->progress_timer), "quiescence rearmed capacity continuation");
     teardown();

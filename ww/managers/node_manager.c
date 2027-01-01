@@ -56,7 +56,7 @@ typedef struct node_manager_config_s
 typedef enum
 {
     kNodeManagerBuilding = 0,
-    kNodeManagerStarted,
+    kNodeManagerStarting,
     kNodeManagerQuiesceRequested,
     kNodeManagerQuiesceWait,
     kNodeManagerStopped
@@ -66,7 +66,7 @@ typedef struct node_manager_s
 {
     vec_configs_t          configs;
     node_manager_phase_t   phase;
-    ww_lifecycle_context_t stop_context;
+    ww_lifecycle_context_t destroy_context;
 } node_manager_t;
 
 static node_manager_t *nodemanager_gstate;
@@ -928,7 +928,7 @@ static bool startupWasStopped(void)
 ww_startup_result_t nodemanagerStartConfigs(void)
 {
     assert(nodemanager_gstate->phase == kNodeManagerBuilding);
-    nodemanager_gstate->phase           = kNodeManagerStarted;
+    nodemanager_gstate->phase           = kNodeManagerStarting;
     ww_startup_context_t startup        = {0};
     wwStartupContextBegin(&startup);
     if (! validateApiTargetNames())
@@ -969,7 +969,7 @@ ww_startup_result_t nodemanagerStartConfigs(void)
     return wwStartupContextEnd(&startup);
 }
 
-static void runMainShutdownPass(node_manager_phase_t phase, const ww_lifecycle_context_t *context)
+static void runMainShutdownPass(node_manager_phase_t phase, const ww_lifecycle_context_t *destroy_context)
 {
     node_manager_t *manager = nodemanager_gstate;
     if (! manager || manager->phase >= phase)
@@ -977,7 +977,7 @@ static void runMainShutdownPass(node_manager_phase_t phase, const ww_lifecycle_c
 
     manager->phase = phase;
     if (phase == kNodeManagerStopped)
-        manager->stop_context = *context;
+        manager->destroy_context = *destroy_context;
 
     c_foreach(conf, vec_configs_t, manager->configs)
     {
@@ -991,94 +991,80 @@ static void runMainShutdownPass(node_manager_phase_t phase, const ww_lifecycle_c
                 tunnel_t *t    = tc->tunnels.tuns[i];
                 wloop_t  *loop = beginLifecycleCallback();
                 if (phase == kNodeManagerQuiesceRequested)
-                    t->onQuiesceRequest(t, context);
+                    t->onQuiesceRequest(t);
                 else if (phase == kNodeManagerQuiesceWait)
-                    t->onQuiesceWait(t, context);
+                    t->onQuiesceWait(t);
                 else
-                    t->onStop(t, context);
+                    t->onStop(t);
                 wloopLeaveOperation(loop);
             }
         }
     }
 }
 
-void nodemanagerQuiesceRequest(const ww_lifecycle_context_t *context)
+void nodemanagerQuiesceRequest(void)
 {
     nodeApiCloseAdmission();
-    runMainShutdownPass(kNodeManagerQuiesceRequested, context);
+    runMainShutdownPass(kNodeManagerQuiesceRequested, NULL);
 }
 
-void nodemanagerQuiesceWait(const ww_lifecycle_context_t *context)
+void nodemanagerQuiesceWait(void)
 {
-    runMainShutdownPass(kNodeManagerQuiesceWait, context);
+    runMainShutdownPass(kNodeManagerQuiesceWait, NULL);
 }
 
 void nodemanagerStop(const ww_lifecycle_context_t *context)
 {
+    assert(context != NULL);
     runMainShutdownPass(kNodeManagerStopped, context);
 }
 
-void nodemanagerQuiesceWorker(wid_t wid, const ww_lifecycle_context_t *context)
+typedef enum
+{
+    kNodeWorkerQuiesce,
+    kNodeWorkerStop
+} node_worker_pass_t;
+
+static void runWorkerShutdownPass(wid_t wid, node_worker_pass_t pass)
 {
     if (nodemanager_gstate == NULL)
-    {
         return;
-    }
     assert(currentThreadOwnsWorker(wid));
 
     c_foreach(conf, vec_configs_t, nodemanager_gstate->configs)
     {
         c_foreach(chain, vec_chains_t, (*conf.ref)->chains)
         {
-            tunnel_chain_t *tunnel_chain = *chain.ref;
-            if (! tunnel_chain->finalized)
+            tunnel_chain_t *tc = *chain.ref;
+            if (! tc->finalized)
                 continue;
-            for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
+            for (uint16_t i = 0; i < tc->tunnels.len; i++)
             {
-                tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
-                wloop_t  *loop   = beginLifecycleCallback();
-                tunnel->onWorkerQuiesce(tunnel, wid, context);
+                tunnel_t *t = tc->tunnels.tuns[i];
+                assert(t != NULL);
+                wloop_t *loop = beginLifecycleCallback();
+                if (pass == kNodeWorkerQuiesce)
+                    t->onWorkerQuiesce(t, wid);
+                else
+                    t->onWorkerStop(t, wid);
                 wloopLeaveOperation(loop);
             }
         }
     }
 }
 
-void nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context_t *context)
+void nodemanagerQuiesceWorker(wid_t wid)
 {
-    /*
-     * The worker has closed producer/message admission and SocketManager has
-     * drained its UDP sources. Other source owners may still await their hook:
-     * chain storage order does not guarantee callback topology order. Each hook
-     * drains its own lines without requiring borrowed sets to be empty. The event loop, tail adapters,
-     * tunnel state, and line/buffer pools are still alive throughout this pass.
-     */
-    if (nodemanager_gstate == NULL)
-    {
-        return;
-    }
+    runWorkerShutdownPass(wid, kNodeWorkerQuiesce);
+}
 
-    // Called from the worker tearing itself down, for its own slot only.
-    assert(currentThreadOwnsWorker(wid));
-
-    c_foreach(conf, vec_configs_t, nodemanager_gstate->configs)
-    {
-        c_foreach(chain, vec_chains_t, (*conf.ref)->chains)
-        {
-            tunnel_chain_t *tunnel_chain = *chain.ref;
-            if (! tunnel_chain->finalized)
-                continue;
-
-            for (uint16_t i = 0; i < tunnel_chain->tunnels.len; i++)
-            {
-                tunnel_t *tunnel = tunnel_chain->tunnels.tuns[i];
-                assert(tunnel != NULL);
-                wloop_t *loop = beginLifecycleCallback();
-                tunnel->onWorkerStop(tunnel, wid, context);
-                wloopLeaveOperation(loop);
-            }
-        }
-    }
+void nodemanagerStopWorkerResources(wid_t wid)
+{
+    /* The worker has closed admission and drained SocketManager's UDP sources.
+     * Storage order can put a borrower before its source. Each hook drains its
+     * own lines while the loop, tail adapters, tunnel state and pools are live.
+     * Its borrowed lines can remain until their owners run. */
+    runWorkerShutdownPass(wid, kNodeWorkerStop);
 }
 
 node_manager_t *nodemanagerCreate(void)
@@ -1110,7 +1096,7 @@ void nodemanagerDestroyNode(node_t *node)
     {
         const ww_lifecycle_context_t *context =
             nodemanager_gstate != NULL && nodemanager_gstate->phase == kNodeManagerStopped
-                ? &nodemanager_gstate->stop_context
+                ? &nodemanager_gstate->destroy_context
                 : wwLifecycleStartupRollback();
         nodeApiUnregister(t);
         wloop_t *loop = beginLifecycleCallback();

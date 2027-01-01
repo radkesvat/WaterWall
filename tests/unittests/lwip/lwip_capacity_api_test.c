@@ -307,7 +307,6 @@ int main(void)
     require(sendWorkerMessageForceQueueWithCleanup(0, runTests, NULL, NULL, NULL, NULL) == kWorkerMessageSubmitAccepted,
             "test callback admission failed");
     require(applicationShutdownCommitRuntime(), "runtime commit failed");
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
     require(wloopRun(getWorkerLoop(0)) == kWLoopRunQuiesced && completed, "test callback did not complete");
     nodeApiUnregister(&target);
     require(! nodeApiHasRegistration(&target) && nodeApiFind(&target, "stack-stats") == NULL,

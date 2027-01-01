@@ -200,10 +200,10 @@ static void halfTeardown(void)
     }
     require(masterpoolGetCheckedOut(hw.chain->masterpool_line_pool) == 0, "HalfDuplex worker lines leaked");
     twfChainDestroy(hw.chain);
-    pipetunnelDestroy(hw.wrapper, testShutdownContext());
+    pipetunnelDestroy(hw.wrapper, wwLifecycleProcessShutdown());
     if (hw.peer_wrapper != NULL)
     {
-        pipetunnelDestroy(hw.peer_wrapper, testShutdownContext());
+        pipetunnelDestroy(hw.peer_wrapper, wwLifecycleProcessShutdown());
         tunnelDestroy(hw.peer_prev);
     }
     tunnelDestroy(hw.prev);

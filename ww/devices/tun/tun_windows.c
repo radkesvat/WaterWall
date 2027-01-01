@@ -1602,7 +1602,7 @@ void tundeviceDestroy(tun_device_t *tdev)
         if (! tundeviceRevokeKillSwitch(tdev))
         {
             LOGE("TunDevice: could not revoke Windows kill-switch permission before closing the adapter");
-            applicationShutdownRecordFailure(1, kApplicationShutdownReasonSubsystemFailure);
+            applicationShutdownRecordSubsystemFailure();
         }
         WintunCloseAdapter(tdev->adapter_handle);
         tdev->adapter_handle = NULL;

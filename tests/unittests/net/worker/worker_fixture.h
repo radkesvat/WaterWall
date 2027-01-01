@@ -90,7 +90,6 @@ void                          testPipePausedReceiverReplay(void);
 void                          testHalfDuplexWorkers(void);
 void                          testConnectionStripeWorkers(void);
 void                          testHttpSplitWorkers(void);
-const ww_lifecycle_context_t *testShutdownContext(void);
 WTHREAD_ROUTINE(messagePoolForeignRoutine);
 void pipeTunnelAfterFastStopCheckTestSeam(tunnel_t *wrapper, line_t *source_line);
 void workerLoopBlockerCallback(void *worker_arg, void *arg1, void *arg2, void *arg3);

@@ -2,17 +2,15 @@
 
 #include "loggers/network_logger.h"
 
-void rawsocketOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void rawsocketOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard             context;
     rawsocket_tstate_t *state = tunnelGetState(t);
     if (state->capture_device != NULL)
         capturedeviceWorkerQuiesce(state->capture_device, wid);
 }
 
-void rawsocketOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+void rawsocketOnQuiesceRequest(tunnel_t *t)
 {
-    discard             context;
     rawsocket_tstate_t *state = tunnelGetState(t);
     if (state->capture_device != NULL && ! capturedeviceRequestStop(state->capture_device))
     {
@@ -24,9 +22,8 @@ void rawsocketOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *contex
     }
 }
 
-void rawsocketOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context)
+void rawsocketOnQuiesceWait(tunnel_t *t)
 {
-    discard             context;
     rawsocket_tstate_t *state = tunnelGetState(t);
     if (state->capture_device)
     {

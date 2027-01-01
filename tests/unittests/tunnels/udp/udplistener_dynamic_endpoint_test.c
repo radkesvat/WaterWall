@@ -17,6 +17,7 @@
 #include "fixtures/protocols/adapter_feedback.h"
 #include "fixtures/protocols/udp_splice_fixture.h"
 #include "fixtures/raw_line.h"
+#include "fixtures/worker_shutdown.h"
 #include "wloop_internal.h"
 
 #if defined(OS_LINUX)
@@ -88,6 +89,7 @@ typedef struct udplistener_test_fixture_s
     uint32_t                              accepted_init_calls;
     uint32_t                              accepted_payload_calls;
     uint32_t                              accepted_finish_calls;
+    uint32_t                              abort_calls;
     wid_t                                 accepted_init_wid;
     wid_t                                 accepted_payload_wid;
     wid_t                                 accepted_finish_wid;
@@ -114,6 +116,14 @@ static void acceptEndpointFinish(tunnel_t *t, line_t *l)
     {
         twfRequire(l == fixture->accepted_line, "UdpListener finished an unexpected dynamic endpoint line");
     }
+}
+
+static void recordEndpointAbort(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
+{
+    udplistener_test_fixture_t *fixture = *(udplistener_test_fixture_t **) tunnelGetState(t);
+    twfRequire(line == fixture->accepted_line && lineIsOnCurrentWorker(line) && reason == kLineCleanupAbort,
+               "expected forced cleanup on the dynamic endpoint owner");
+    ++fixture->abort_calls;
 }
 
 static void recordEndpointInit(tunnel_t *t, line_t *l)
@@ -184,17 +194,43 @@ static void setupFixture(udplistener_test_fixture_t *fixture)
     fixture->chain   = twfChainCreate(path, ARRAY_SIZE(path), false);
 }
 
+static void quiesceListenerWorker(tunnel_t *listener, worker_t *worker)
+{
+    twfBeginWorkerQuiesce(worker);
+    wloopEnterOperation();
+    udplistenerTunnelOnWorkerQuiesce(listener, worker->wid);
+    wloopLeaveOperation(worker->loop);
+}
+
+static void stopListenerWorker(tunnel_t *listener, worker_t *worker)
+{
+    twfDrainWorkerDispatch(worker);
+    wloopEnterOperation();
+    udplistenerTunnelOnWorkerStop(listener, worker->wid);
+    wloopLeaveOperation(worker->loop);
+    udplistener_tstate_t          *state    = tunnelGetState(listener);
+    udplistener_worker_registry_t *registry = &state->worker_registries[worker->wid];
+    twfRequire(udplistener_endpoint_map_t_is_empty(&registry->endpoints) && registry->idle_table == NULL,
+               "worker stop retained a dynamic endpoint or its idle table");
+}
+
+static void destroyStoppedFixture(udplistener_test_fixture_t *fixture)
+{
+    twfChainDestroy(fixture->chain);
+    tunnelDestroy(fixture->next);
+    udplistenerTunnelDestroy(fixture->listener, wwLifecycleProcessShutdown());
+    twfWorkerEnvTeardown(&fixture->env);
+}
+
 static void teardownFixture(udplistener_test_fixture_t *fixture)
 {
     udplistener_tstate_t *lts = tunnelGetState(fixture->listener);
     twfRequire(udplistener_endpoint_map_t_is_empty(&lts->worker_registries[0].endpoints),
                "dynamic endpoint survived close");
-    udplistenerTunnelOnWorkerQuiesce(fixture->listener, 0, wwLifecycleProcessShutdown());
-    udplistenerTunnelOnWorkerStop(fixture->listener, 0, wwLifecycleProcessShutdown());
-    twfChainDestroy(fixture->chain);
-    tunnelDestroy(fixture->next);
-    udplistenerTunnelDestroy(fixture->listener, wwLifecycleProcessShutdown());
-    twfWorkerEnvTeardown(&fixture->env);
+    udplistenerTunnelOnQuiesceRequest(fixture->listener);
+    quiesceListenerWorker(fixture->listener, &fixture->env.worker);
+    stopListenerWorker(fixture->listener, &fixture->env.worker);
+    destroyStoppedFixture(fixture);
 }
 
 static unsigned endpoint_loss_calls;
@@ -347,9 +383,9 @@ typedef struct udplistener_nonzero_worker_fixture_s
     uint32_t                              init_calls;
     uint32_t                              payload_calls;
     uint32_t                              finish_calls;
+    uint32_t                              abort_calls;
     wid_t                                 init_wid;
     wid_t                                 payload_wid;
-    wid_t                                 finish_wid;
 } udplistener_nonzero_worker_fixture_t;
 
 static void recordNonzeroWorkerEndpointInit(tunnel_t *t, line_t *l)
@@ -383,7 +419,14 @@ static void recordNonzeroWorkerEndpointFinish(tunnel_t *t, line_t *l)
     udplistener_nonzero_worker_fixture_t *fixture = *(udplistener_nonzero_worker_fixture_t **) tunnelGetState(t);
     twfRequire(l == fixture->line, "nonzero-worker Finish arrived on the wrong endpoint line");
     ++fixture->finish_calls;
-    fixture->finish_wid = getCurrentWorkerWID();
+}
+
+static void recordNonzeroWorkerEndpointAbort(tunnel_t *t, line_t *line, line_cleanup_reason_t reason)
+{
+    udplistener_nonzero_worker_fixture_t *fixture = *(udplistener_nonzero_worker_fixture_t **) tunnelGetState(t);
+    twfRequire(line == fixture->line && lineIsOnCurrentWorker(line) && reason == kLineCleanupAbort,
+               "expected forced cleanup on the nonzero endpoint owner");
+    ++fixture->abort_calls;
 }
 
 static void testDynamicEndpointNonzeroOwnerWorker(void)
@@ -402,6 +445,7 @@ static void testDynamicEndpointNonzeroOwnerWorker(void)
     fixture.next->fnInitU                                                   = recordNonzeroWorkerEndpointInit;
     fixture.next->fnPayloadU                                                = recordNonzeroWorkerEndpointPayload;
     fixture.next->fnFinishU                                                 = recordNonzeroWorkerEndpointFinish;
+    fixture.next->onLineCleanup                                             = recordNonzeroWorkerEndpointAbort;
     tunnelBind(fixture.listener, fixture.next);
 
     tunnel_t *path[] = {fixture.listener, fixture.next};
@@ -462,13 +506,15 @@ static void testDynamicEndpointNonzeroOwnerWorker(void)
     twfRequireEqualU32(fixture.payload_wid, 1, "nonzero-worker Payload ran on the wrong worker");
 
     lineRef(ep->line);
-    wio_t                       *endpoint_wio = ep->wio;
-    const int                    fd           = wioGetFD(endpoint_wio);
+    wio_t    *endpoint_wio = ep->wio;
+    const int fd           = wioGetFD(endpoint_wio);
     // Keep only the allocation so we can inspect callback detachment after quiescence.
     wioRef(endpoint_wio);
-    const ww_lifecycle_context_t context      = {0};
-    udplistenerTunnelOnQuiesceRequest(fixture.listener, &context);
-    udplistenerTunnelOnWorkerQuiesce(fixture.listener, 1, &context);
+    testWorkerBindWID(0);
+    udplistenerTunnelOnQuiesceRequest(fixture.listener);
+    quiesceListenerWorker(fixture.listener, &env.workers[0]);
+    testWorkerBindWID(1);
+    quiesceListenerWorker(fixture.listener, &env.workers[1]);
     ep = udplistenerFindDynamicEndpoint(fixture.listener, res.handle);
     twfRequire(ep != NULL && ep->state == kDynamicEndpointClosing && ep->wio == NULL,
                "worker quiesce did not retain a detached closing endpoint for drain");
@@ -480,17 +526,18 @@ static void testDynamicEndpointNonzeroOwnerWorker(void)
     wioUnref(endpoint_wio);
     twfRequireEqualU32(fixture.payload_calls, 1, "worker quiesce allowed a new endpoint payload callback");
 
-    udplistenerTunnelOnWorkerStop(fixture.listener, 1, &context);
+    stopListenerWorker(fixture.listener, &env.workers[1]);
     twfRequire(udplistenerFindDynamicEndpoint(fixture.listener, res.handle) == NULL,
                "nonzero-worker stop left a registry entry behind");
-    twfRequireEqualU32(fixture.finish_calls, 1, "nonzero-worker provider close did not emit one upstream Finish");
-    twfRequireEqualU32(fixture.finish_wid, 1, "nonzero-worker Finish ran on another worker");
+    twfRequireEqualU32(fixture.finish_calls, 0, "nonzero-worker shutdown sent upstream Finish");
+    twfRequireEqualU32(fixture.abort_calls, 1, "nonzero-worker shutdown did not abort the peer exactly once");
     twfReleaseObservedLine(fixture.line);
     twfRequireEqualU32(masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool),
                        0,
                        "nonzero-worker stop retained a provider-owned line");
 
     testWorkerBindWID(0);
+    stopListenerWorker(fixture.listener, &env.workers[0]);
     twfChainDestroy(fixture.chain);
     tunnelDestroy(fixture.next);
     udplistenerTunnelDestroy(fixture.listener, wwLifecycleProcessShutdown());
@@ -515,8 +562,7 @@ static void testDynamicEndpointAdmissionShutdown(void)
     bool ok = fixture.provider.open(fixture.provider.instance, 0, &req, &res);
     twfRequire(ok, "provider.open failed");
 
-    ww_lifecycle_context_t ctx = {0};
-    udplistenerTunnelOnQuiesceRequest(fixture.listener, &ctx);
+    udplistenerTunnelOnQuiesceRequest(fixture.listener);
 
     udplistener_dynamic_endpoint_open_result_t res2 = {0};
     bool                                       ok2  = fixture.provider.open(fixture.provider.instance, 0, &req, &res2);
@@ -524,8 +570,9 @@ static void testDynamicEndpointAdmissionShutdown(void)
     twfRequire(! fixture.provider.activate(fixture.provider.instance, res.handle),
                "provider.activate must fail when dynamic admission is closed");
 
-    udplistenerTunnelOnWorkerStop(fixture.listener, 0, &ctx);
-    teardownFixture(&fixture);
+    quiesceListenerWorker(fixture.listener, &fixture.env.worker);
+    stopListenerWorker(fixture.listener, &fixture.env.worker);
+    destroyStoppedFixture(&fixture);
 }
 
 static void testDynamicEndpointFailedActivationReclaimsPreparedEndpoint(void)
@@ -703,19 +750,28 @@ static void testDynamicEndpointInitCanCloseItselfReentrantly(unsigned terminatio
     if (termination == 1)
         tunnelCloseFrom(fixture.next, line);
     else if (termination == 2)
-        udplistenerTunnelOnWorkerQuiesce(fixture.listener, 0, wwLifecycleProcessShutdown());
+    {
+        // The read has returned. Close admission before the pending provider turn can run.
+        wloopBeginQuiesce(fixture.env.loop);
+    }
     wloopLeaveOperation(fixture.env.loop);
     if (termination == 2)
     {
-        wloopQuiesceNormalWork(fixture.env.loop);
-        udplistenerTunnelOnWorkerStop(fixture.listener, 0, wwLifecycleProcessShutdown());
+        twfRequire(tunnelNotifyPending(fixture.listener, line, false, kNotifyTurn),
+                   "provider close did not remain pending until worker quiescence");
+        udplistenerTunnelOnQuiesceRequest(fixture.listener);
+        quiesceListenerWorker(fixture.listener, &fixture.env.worker);
+        stopListenerWorker(fixture.listener, &fixture.env.worker);
     }
     twfRequireEqualU32(fixture.accepted_finish_calls,
                        termination == 0 ? 1 : 0,
                        "pending provider close duplicated, reflected or lost Finish");
     twfReleaseObservedLine(line);
 
-    teardownFixture(&fixture);
+    if (termination == 2)
+        destroyStoppedFixture(&fixture);
+    else
+        teardownFixture(&fixture);
 }
 
 static void testDynamicEndpointIngressPinningPauseAndFinish(void)
@@ -832,6 +888,7 @@ static void testDynamicEndpointWorkerShutdownDrainsLiveLine(void)
     twfSetCase("udplistener worker quiesce and stop drain a live dynamic endpoint exactly once");
     udplistener_test_fixture_t fixture;
     setupFixture(&fixture);
+    fixture.next->onLineCleanup = recordEndpointAbort;
 
     ip_addr_t peer_ip = {.type = IPADDR_TYPE_V4};
     twfRequire(ip4AddrAddressToNetwork("127.0.0.1", &peer_ip.u_addr.ip4) != 0, "failed to parse 127.0.0.1");
@@ -854,12 +911,11 @@ static void testDynamicEndpointWorkerShutdownDrainsLiveLine(void)
     twfRequire(ep->line != NULL, "live endpoint did not create a provider-owned client line");
 
     lineRef(ep->line);
-    wio_t                       *endpoint_wio = ep->wio;
-    const int                    fd           = wioGetFD(endpoint_wio);
+    wio_t    *endpoint_wio = ep->wio;
+    const int fd           = wioGetFD(endpoint_wio);
     wioRef(endpoint_wio);
-    const ww_lifecycle_context_t context      = {0};
-    udplistenerTunnelOnQuiesceRequest(fixture.listener, &context);
-    udplistenerTunnelOnWorkerQuiesce(fixture.listener, 0, &context);
+    udplistenerTunnelOnQuiesceRequest(fixture.listener);
+    quiesceListenerWorker(fixture.listener, &fixture.env.worker);
 
     ep = udplistenerFindDynamicEndpoint(fixture.listener, res.handle);
     twfRequire(ep != NULL && ep->state == kDynamicEndpointClosing && ep->wio == NULL,
@@ -874,17 +930,16 @@ static void testDynamicEndpointWorkerShutdownDrainsLiveLine(void)
         fixture.accepted_payload_calls, 1, "worker quiesce allowed another dynamic endpoint payload callback");
     twfRequireEqualU32(fixture.accepted_finish_calls, 0, "worker quiesce prematurely finished the provider-owned line");
 
-    udplistenerTunnelOnWorkerStop(fixture.listener, 0, &context);
-    twfRequireEqualU32(fixture.accepted_finish_calls,
-                       1,
-                       "provider lifecycle close did not send one upstream Finish to the next tunnel");
+    stopListenerWorker(fixture.listener, &fixture.env.worker);
+    twfRequireEqualU32(fixture.accepted_finish_calls, 0, "worker shutdown sent upstream Finish");
+    twfRequireEqualU32(fixture.abort_calls, 1, "worker shutdown did not abort the peer exactly once");
     twfRequire(udplistenerFindDynamicEndpoint(fixture.listener, res.handle) == NULL,
                "worker stop left a dynamic endpoint registry entry behind");
     twfReleaseObservedLine(fixture.accepted_line);
     twfRequireEqualU32(masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool),
                        0,
                        "worker stop retained a provider-owned client line");
-    teardownFixture(&fixture);
+    destroyStoppedFixture(&fixture);
 }
 
 static void illegalEndpointFinishBody(void *argument)

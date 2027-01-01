@@ -52,12 +52,11 @@ static void fixtureCreate(worker_t workers[2], wloop_t *loop)
     atomic_init(&workers[0].message_admission_open, true);
     mutexInit(&loop->custom_events_mutex);
     atomic_init(&loop->stop_requested, false);
-    loop->wakeup_pending    = true;
-    GSTATE                  = (ww_global_state_t) {0};
-    GSTATE.flag_initialized = true;
-    GSTATE.workers          = workers;
-    GSTATE.workers_count    = 1;
-    atomic_init(&GSTATE.workers_run_flag, false);
+    loop->wakeup_pending        = true;
+    GSTATE                      = (ww_global_state_t) {0};
+    GSTATE.flag_initialized     = true;
+    GSTATE.workers              = workers;
+    GSTATE.workers_count        = 1;
     GSTATE.application_shutdown = applicationShutdownCreate();
     require(GSTATE.application_shutdown != NULL, "could not create controller");
 }
@@ -146,7 +145,8 @@ static void testPresignaledStop(bool prior_failure)
     HANDLE stop  = eventCreate(true);
     HANDLE ready = eventCreate(false);
     require(waterwallLifecycleStart(inheritedCopy(stop), inheritedCopy(ready), 0), "pre-signaled setup failed");
-    require(applicationShutdownWasRequested() && ! applicationShutdownCommitRuntime(),
+    require(applicationShutdownWasRequested() && ! applicationShutdownCommitRuntime() &&
+                ! applicationShutdownRuntimeCommitted(),
             "pre-signaled stop allowed runtime commit");
     require(applicationShutdownGetExitCode() == (prior_failure ? 47 : 0), "stop replaced selected failure status");
     ww_lifecycle_context_t selected;
@@ -252,7 +252,6 @@ static void testReadiness(bool signal_failure)
     HANDLE ready = eventCreate(false);
     require(waterwallLifecycleStart(inheritedCopy(stop), inheritedCopy(ready), 0), "ready setup failed");
     require(applicationShutdownCommitRuntime(), "runtime commit refused");
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
     if (signal_failure)
         require(waterwallLifecycleTestDenyReadySignal(), "could not restrict the runtime readiness handle");
     waterwallLifecyclePublishReady();
@@ -260,8 +259,9 @@ static void testReadiness(bool signal_failure)
     {
         ww_lifecycle_context_t selected;
         require(WaitForSingleObject(ready, 0U) == WAIT_TIMEOUT, "failed notification published readiness");
-        require(applicationShutdownGetExitCode() == 1 && applicationShutdownGetSelectedContext(&selected) &&
-                    selected.scope == kWwLifecycleProcessShutdown && selected.close_policy == kWwLifecycleCloseGraceful,
+        require(applicationShutdownGetExitCode() == 1 && applicationShutdownRuntimeCommitted() &&
+                    applicationShutdownGetSelectedContext(&selected) && selected.scope == kWwLifecycleProcessShutdown &&
+                    selected.close_policy == kWwLifecycleCloseGraceful,
                 "readiness failure did not select nonzero process shutdown");
     }
     else
@@ -278,8 +278,7 @@ static void testReadiness(bool signal_failure)
 
 static void readyAfterPublication(void)
 {
-    require(applicationShutdownRuntimeCommitted() && atomicLoadExplicit(&GSTATE.workers_run_flag, memory_order_acquire),
-            "readiness callback preceded runtime commit or worker publication");
+    require(applicationShutdownRuntimeCommitted(), "readiness callback preceded runtime commit");
     waterwallLifecyclePublishReady();
     require(requestProgramShutdown(0), "could not stop integration child");
 }

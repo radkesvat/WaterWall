@@ -61,9 +61,8 @@ bool halfduplexclientBeginDrain(halfduplexclient_pair_t *pair, uint64_t deadline
     return true;
 }
 
-void halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid)
 {
-    discard                    context;
     halfduplexclient_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid));
     for (halfduplexclient_pair_t *pair = ts->pairs[wid]; pair != NULL; pair = pair->next)
@@ -73,9 +72,8 @@ void halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_co
     }
 }
 
-void halfduplexclientStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void halfduplexclientStopDrains(tunnel_t *t, wid_t wid)
 {
-    discard                    context;
     halfduplexclient_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid));
     while (ts->pairs[wid] != NULL)

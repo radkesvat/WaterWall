@@ -459,7 +459,7 @@ static void caseQueuedShutdown(wid_t workers, bool foreign, bool owner_first)
                "authenticated output did not queue");
     twfRequire(atomic_load(&f.state->dispatch.count) == 2 && atomic_load(&binding->ingress->references) == 4,
                "queued work did not retain exact ingress ownership");
-    nodemanagerQuiesceRequest(wwLifecycleProcessShutdown());
+    nodemanagerQuiesceRequest();
     if (foreign)
     {
         /* Detachment is an actual worker API. Its pending cleanup is explicitly
@@ -524,7 +524,7 @@ static void caseRetirementShutdown(wid_t workers, bool completion_pending)
                    "completion was not held behind the owner acknowledgments");
         wg_submit_hook = NULL;
     }
-    wgServerFixtureQuiesce(&f, wwLifecycleProcessShutdown());
+    wgServerFixtureQuiesce(&f);
     if (completion_pending)
     {
         pthread_t thread;
@@ -666,7 +666,7 @@ static void caseBusyOutput(bool inner, output_settlement_t settlement, bool bloc
         tunnelReleaseDownstreamInput(f.adapter, line);
     if (settlement == kStopBeforePublish)
     {
-        wgServerFixtureQuiesce(&f, wwLifecycleProcessShutdown());
+        wgServerFixtureQuiesce(&f);
         twfRequire(! atomicLoad(&f.state->dispatch.count) && ! atomicLoad(&f.state->dispatch.bytes),
                    "worker quiescence retained queued output reservations");
         if (blocked)

@@ -399,25 +399,22 @@ static void endpointCarrierFinish(tunnel_t *t, line_t *line)
     enetSessionAbort(session, kEnetSessionAborted);
 }
 
-static void endpointOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void endpointOnQuiesceRequest(tunnel_t *t)
 {
-    discard                 context;
     enet_endpoint_tstate_t *ts = tunnelGetState(t);
     atomicStoreRelaxed(&ts->stopping, true);
 }
 
-static void endpointOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void endpointOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard                 context;
     enet_endpoint_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
     for (enet_association_t *a = ts->associations[wid]; a != NULL; a = a->next)
         enetSessionQuiesce(a->session);
 }
 
-static void endpointOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void endpointOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard                 context;
     enet_endpoint_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
     /* Shutdown does not wait for graceful deadlines. Each abort removes its entry and closes both attached slots. */

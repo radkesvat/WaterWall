@@ -59,8 +59,8 @@ wtimer_t *__wrap_wtimerAdd(wloop_t *loop, wtimer_cb cb, uint32_t delay, uint32_t
 }
 u32_t __real_sys_now(void);
 u32_t __wrap_sys_now(void);
-void  __real_nodemanagerQuiesceWorker(wid_t owner, const ww_lifecycle_context_t *context);
-void  __wrap_nodemanagerQuiesceWorker(wid_t owner, const ww_lifecycle_context_t *context);
+void  __real_nodemanagerQuiesceWorker(wid_t owner);
+void  __wrap_nodemanagerQuiesceWorker(wid_t owner);
 void  __real_workerMessagesDestroyDetached(worker_message_queue_t *queue);
 void  __wrap_workerMessagesDestroyDetached(worker_message_queue_t *queue);
 
@@ -69,9 +69,9 @@ u32_t __wrap_sys_now(void)
     return __real_sys_now() + clock_offset;
 }
 
-void __wrap_nodemanagerQuiesceWorker(wid_t owner, const ww_lifecycle_context_t *context)
+void __wrap_nodemanagerQuiesceWorker(wid_t owner)
 {
-    __real_nodemanagerQuiesceWorker(owner, context);
+    __real_nodemanagerQuiesceWorker(owner);
 }
 void __wrap_workerMessagesDestroyDetached(worker_message_queue_t *queue)
 {
@@ -231,8 +231,7 @@ static void finish(wtimer_t *timer)
     }
     worker_t                       *worker = getWorker(probe->owner);
     worker_quiesce_request_result_e result =
-        probe->owner == 0 ? workerInstallApplicationQuiesceRequest(worker, wwLifecycleProcessShutdown())
-                          : workerRequestQuiesceResult(worker);
+        probe->owner == 0 ? workerInstallApplicationQuiesceRequest(worker) : workerRequestQuiesceResult(worker);
     CHECK(result != kWorkerQuiesceRequestUnavailable);
     CHECK(wloopQuiesceRequested(worker->loop) && ! wloopIsQuiescing(worker->loop));
     CHECK(wwLwipRuntimeGet(probe->owner) == probe->engine);
@@ -353,11 +352,11 @@ int main(void)
         CHECK(sendWorkerMessageForceQueueWithCleanup((wid_t) i, setup, NULL, &probes[i], NULL, NULL) ==
               kWorkerMessageSubmitAccepted);
     }
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+    CHECK(applicationShutdownCommitRuntime());
     CHECK(wloopRun(getWorkerLoop(0)) == kWLoopRunQuiesced);
     CHECK(wloopIsQuiescing(getWorkerLoop(0)));
     CHECK(wwLwipRuntimeGet(0) == NULL);
-    workerPerformQuiesce(getWorker(0), wwLifecycleProcessShutdown());
+    workerPerformQuiesce(getWorker(0));
     CHECK(wwLwipRuntimeGet(0) == NULL);
     /* Owner cleanup may leave admitted loopback storage behind the closed
      * timer gate. Removing the netif must release it without dispatching it. */
@@ -378,7 +377,7 @@ int main(void)
     CHECK(probes[0].engine != probes[1].engine);
     for (wid_t i = 0; i < 3; ++i)
         CHECK(workerRequestDrain(getWorker(i)));
-    workerPerformDrain(getWorker(0), wwLifecycleProcessShutdown());
+    workerPerformDrain(getWorker(0));
     for (wid_t i = 0; i < 3; ++i)
         CHECK(workerWaitForPhase(getWorker(i), kWorkerLifecycleDrained, 5000));
     for (wid_t i = 0; i < 3; ++i)

@@ -1,8 +1,7 @@
 #include "structure.h"
 
-void keepaliveclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void keepaliveclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
 
     keepaliveclient_tstate_t       *ts    = tunnelGetState(t);

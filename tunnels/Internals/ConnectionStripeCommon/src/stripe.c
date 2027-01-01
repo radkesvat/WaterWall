@@ -1231,9 +1231,8 @@ static void connectionstripeClientTransportEstablished(tunnel_t *t, line_t *line
     }
 }
 
-static void stripeWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void stripeWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard          context;
     stripe_worker_t *w = stripeWorker(t, wid);
     // WW has stopped line dispatch. The group still owns its clock and both loop wakes.
     if (w->timers)
@@ -1245,9 +1244,8 @@ static void stripeWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_conte
     }
 }
 
-static void stripeWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void stripeWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard          context;
     stripe_worker_t *w = stripeWorker(t, wid);
     while (w->head)
     {

@@ -2,9 +2,8 @@
 
 #include "loggers/network_logger.h"
 
-void preconnectserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void preconnectserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     preconnectserver_tstate_t *ts = tunnelGetState(t);
     if (ts->waiting_lines[wid] != NULL)
@@ -13,9 +12,8 @@ void preconnectserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_life
     }
 }
 
-void preconnectserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void preconnectserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     preconnectserver_tstate_t *ts    = tunnelGetState(t);
     local_idle_table_t        *table = ts->waiting_lines[wid];
@@ -29,9 +27,8 @@ void preconnectserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecyc
     }
 }
 
-void preconnectserverTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context)
+void preconnectserverTunnelOnStop(tunnel_t *t)
 {
-    discard                    context;
     preconnectserver_tstate_t *ts = tunnelGetState(t);
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {

@@ -2,16 +2,14 @@
 
 #include "loggers/network_logger.h"
 
-void udplistenerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+void udplistenerTunnelOnQuiesceRequest(tunnel_t *t)
 {
-    discard               context;
     udplistener_tstate_t *ts = tunnelGetState(t);
     atomicStoreExplicit(&ts->dynamic_admission_open, false, memory_order_release);
 }
 
-void udplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void udplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     if (! currentThreadOwnsWorker(wid))
     {
         LOGF("UdpListener: worker quiesce arrived outside worker %u", (unsigned int) wid);
@@ -36,9 +34,8 @@ void udplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle
     }
 }
 
-void udplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void udplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
     if (! currentThreadOwnsWorker(wid))
     {
         LOGF("UdpListener: worker stop arrived outside worker %u", (unsigned int) wid);

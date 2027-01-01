@@ -541,11 +541,11 @@ static void casePacketPacingAndFailure(bool upstream)
     timerInjectionReset(0);
     twfBeginWorkerQuiesce(&fixture.env.worker);
     twfRequire(opposite->packet.timer != NULL, "dispatcher canceled the packet pacing timer");
-    t->onWorkerQuiesce(t, 0, wwLifecycleStartupRollback());
+    t->onWorkerQuiesce(t, 0);
     twfRequire(! opposite->packet.timer && trafficshaperPending(opposite) == 1,
                "quiescence must cancel the packet timer and preserve the queue for Stop");
     twfDrainWorkerDispatch(&fixture.env.worker);
-    t->onWorkerStop(t, 0, wwLifecycleStartupRollback());
+    t->onWorkerStop(t, 0);
     twfRequireLineStateZeroed(line, t, "worker stop retained packet pacing state");
     twfRequire(lineIsAlive(line) && twfLineRefCount(line) == 1, "worker stop retired a packet line");
     fixtureTeardown(&fixture);
@@ -571,9 +571,9 @@ static void casePacketFinish(bool upstream)
     twfRequireEqualText(fixture.trace.seq, upstream ? "IeEuUF" : "IeEuUf", "packet callbacks reflected or reordered");
     twfRequireLineStateZeroed(packet, fixture.speedlimit, "packet Finish retained pacing state");
     twfBeginWorkerQuiesce(&fixture.env.worker);
-    fixture.speedlimit->onWorkerQuiesce(fixture.speedlimit, 0, wwLifecycleProcessShutdown());
+    fixture.speedlimit->onWorkerQuiesce(fixture.speedlimit, 0);
     twfDrainWorkerDispatch(&fixture.env.worker);
-    fixture.speedlimit->onWorkerStop(fixture.speedlimit, 0, wwLifecycleProcessShutdown());
+    fixture.speedlimit->onWorkerStop(fixture.speedlimit, 0);
     twfRequireLineStateZeroed(packet, fixture.speedlimit, "shutdown touched a finished packet slot");
     twfRequire(lineIsAlive(packet) && twfLineRefCount(packet) == 1, "Finish or Stop retired the shared packet line");
     timerInjectionReset(0);

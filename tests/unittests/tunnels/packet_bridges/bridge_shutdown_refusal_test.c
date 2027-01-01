@@ -144,14 +144,14 @@ static void finished(tunnel_t *t, line_t *line)
 #endif
 }
 
-void __real_nodemanagerStopWorkerResources(wid_t, const ww_lifecycle_context_t *);
-void __wrap_nodemanagerStopWorkerResources(wid_t, const ww_lifecycle_context_t *);
-void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context_t *context)
+void __real_nodemanagerStopWorkerResources(wid_t);
+void __wrap_nodemanagerStopWorkerResources(wid_t);
+void __wrap_nodemanagerStopWorkerResources(wid_t wid)
 {
 #if TEST_CONNECTION_TO_PACKETS
-    ctpTunnelOnWorkerStop(bridge, wid, context);
+    ctpTunnelOnWorkerStop(bridge, wid);
 #else
-    ptcTunnelOnWorkerStop(bridge, wid, context);
+    ptcTunnelOnWorkerStop(bridge, wid);
 #endif
     if (wid == kOwner)
     {
@@ -199,7 +199,7 @@ void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context
         ++owner_settlements;
     }
     require(lineIsAlive(tunnelchainGetWorkerPacketLine(chain, wid)), "owner drain destroyed a packet line");
-    __real_nodemanagerStopWorkerResources(wid, context);
+    __real_nodemanagerStopWorkerResources(wid);
 }
 
 static void ownerCallback(void *worker, void *a, void *b, void *c)
@@ -416,11 +416,10 @@ static void runScenario(bool accepted_success, bool udp, bool refuse)
     require(wwStartupSucceeded(createGlobalState(data)), "runtime startup failed");
     initTcpIpStack();
     setupBridge();
-    require(applicationShutdownCommitRuntime(), "runtime commit failed");
     require(sendWorkerMessageForceQueueWithCleanup(kOwner, ownerCallback, NULL, NULL, NULL, NULL) ==
                 kWorkerMessageSubmitAccepted,
             "owner callback admission failed");
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+    require(applicationShutdownCommitRuntime(), "runtime commit failed");
     require(pthread_mutex_lock(&pause_mutex) == 0, "coordinator pause lock failed");
     waitFor(&paused, "owner callback did not reach required submission");
     if (accepted_success)
@@ -436,11 +435,10 @@ static void runScenario(bool accepted_success, bool udp, bool refuse)
     {
         /* Close node admission while Init is in flight, before worker admission.
          * The borrowed state must remain until its source drains with Finish. */
-        ctpTunnelOnQuiesceRequest(bridge, wwLifecycleProcessShutdown());
+        ctpTunnelOnQuiesceRequest(bridge);
     }
 #endif
-    require(workerRequestQuiesceWithContext(getWorker(kOwner), wwLifecycleProcessShutdown()),
-            "production owner quiesce request was unavailable");
+    require(workerRequestQuiesce(getWorker(kOwner)), "production owner quiesce request was unavailable");
     require(atomicLoadExplicit(&getWorker(kOwner)->message_admission_open, memory_order_acquire),
             "request closed message admission during the admitted callback");
     if (refuse_submission)
@@ -457,13 +455,13 @@ static void runScenario(bool accepted_success, bool udp, bool refuse)
     const int expected = accepted_success ? 0 : 1;
     require(applicationShutdownGetExitCode() == expected, "terminal refusal changed the selected shutdown status");
 #if TEST_CONNECTION_TO_PACKETS
-    ctpTunnelOnQuiesceRequest(bridge, wwLifecycleProcessShutdown());
+    ctpTunnelOnQuiesceRequest(bridge);
 #else
-    ptcTunnelOnQuiesceRequest(bridge, wwLifecycleProcessShutdown());
+    ptcTunnelOnQuiesceRequest(bridge);
 #endif
     require(globalstateRunShutdownSequence(), "main thread did not claim the requested shutdown");
-    application_shutdown_snapshot_t final_status;
-    require(applicationShutdownBeginFinalizing(&final_status) && final_status.exit_code == expected,
+    int final_status;
+    require(applicationShutdownBeginFinalizing(&final_status) && final_status == expected,
             "owner drain changed the final shutdown status");
     require(submissions == 1 && owner_settlements == 1 && buffer_releases == (udp_init_scenario ? 0 : 1) &&
                 normal_line == NULL,
@@ -471,9 +469,9 @@ static void runScenario(bool accepted_success, bool udp, bool refuse)
     for (wid_t wid = 0; wid < 2; ++wid)
         require(lineIsAlive(tunnelchainGetWorkerPacketLine(chain, wid)), "shutdown destroyed a packet line");
 #if TEST_CONNECTION_TO_PACKETS
-    ctpTunnelOnStop(bridge, wwLifecycleProcessShutdown());
+    ctpDestroyLwipResources(bridge);
 #else
-    ptcTunnelOnStop(bridge, wwLifecycleProcessShutdown());
+    ptcDestroyLwipResources(bridge);
 #endif
     tunnelchainDestroy(chain);
 #if TEST_CONNECTION_TO_PACKETS

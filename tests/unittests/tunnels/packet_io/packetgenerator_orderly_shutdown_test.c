@@ -133,7 +133,7 @@ static void setElapsedSchedule(packetgenerator_tstate_t *state)
 
 static void fixtureTeardown(packetgenerator_fixture_t *fixture)
 {
-    packetgeneratorTunnelOnWorkerQuiesce(fixture->sender, 0, wwLifecycleProcessShutdown());
+    packetgeneratorTunnelOnWorkerQuiesce(fixture->sender, 0);
     twfRequire(! lineRunnableEventCount(fixture->packet_line), "packet dispatcher retained work");
     twfRequire(lineIsAlive(fixture->packet_line), "worker released its packet line");
     twfChainDestroy(fixture->chain);
@@ -309,7 +309,7 @@ static void casePauseAndResume(bool stop)
     tunnelPacketPrevDownstreamResume(fixture.next, fixture.packet_line);
     tunnelPacketPrevDownstreamResume(fixture.next, fixture.packet_line);
     if (stop)
-        packetgeneratorTunnelOnWorkerQuiesce(fixture.sender, 0, wwLifecycleProcessShutdown());
+        packetgeneratorTunnelOnWorkerQuiesce(fixture.sender, 0);
     discard wloopProcessEvents(fixture.env.loop, 0);
     twfRequireEqualU32(fixture.trace.next_payload, stop ? 1 : 2, "resume or quiescence lost its gate");
     twfRequireEqualU32(atomicLoadRelaxed(&state->completed_workers), stop ? 0 : 1, "wrong completion count");

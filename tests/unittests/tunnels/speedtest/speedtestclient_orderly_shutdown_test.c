@@ -211,7 +211,7 @@ static void drainWorker(speedtestclient_fixture_t *fixture, wid_t wid)
     const wid_t previous = tosSetCurrentWorker(wid);
     twfBeginWorkerQuiesce(getCurrentWorker());
     twfDrainWorkerDispatch(getCurrentWorker());
-    speedtestclientTunnelOnWorkerStop(fixture->speed, wid, wwLifecycleProcessShutdown());
+    speedtestclientTunnelOnWorkerStop(fixture->speed, wid);
     discard tosSetCurrentWorker(previous);
 }
 
@@ -303,7 +303,7 @@ static void caseWorkerStopDrainsOnlyItsPublishedSlots(void)
     publishLine(&fixture, 1, true);
     speedtestclient_tstate_t *state = tunnelGetState(fixture.speed);
     state->terminate_on_complete    = true;
-    speedtestclientTunnelOnQuiesceRequest(fixture.speed, wwLifecycleProcessShutdown());
+    speedtestclientTunnelOnQuiesceRequest(fixture.speed);
 
     drainWorker(&fixture, 0);
     twfRequire(state->owned_lines[0] == NULL, "worker 0 did not clear its slot before close");

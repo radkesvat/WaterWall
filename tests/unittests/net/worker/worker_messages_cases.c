@@ -689,7 +689,7 @@ static void postFromForeignThread(foreign_message_probe_t *probe)
 static void testCheckpointClosesMessageAdmission(void)
 {
     worker_t *worker = getWorker(0);
-    require(workerInstallApplicationQuiesceRequest(worker, testShutdownContext()) != kWorkerQuiesceRequestUnavailable,
+    require(workerInstallApplicationQuiesceRequest(worker) != kWorkerQuiesceRequestUnavailable,
             "checkpoint fixture could not publish its worker quiesce request");
     require(atomicLoadRelaxed(&worker->message_admission_open),
             "publishing the request closed message admission before the owner checkpoint");
@@ -812,7 +812,7 @@ static void localBatchStopper(void *worker_arg, void *arg1, void *arg2, void *ar
     discard                      arg3;
 
     ++probe->stopper_runs;
-    require(workerInstallApplicationQuiesceRequest(worker, testShutdownContext()) != kWorkerQuiesceRequestUnavailable,
+    require(workerInstallApplicationQuiesceRequest(worker) != kWorkerQuiesceRequestUnavailable,
             "final-batch stopper could not request worker quiescence");
     require(! wloopIsQuiescing(worker->loop), "stop request closed the currently admitted turn");
     require(sendWorkerMessageForceQueueWithCleanup(
@@ -847,7 +847,7 @@ static void testFinalBatchAndPendingCleanup(void)
 
     discard wloopProcessEvents(probe.worker->loop, 0);
     require(wloopIsQuiescing(probe.worker->loop), "the next owner checkpoint did not enter quiescence");
-    workerPerformQuiesce(probe.worker, testShutdownContext());
+    workerPerformQuiesce(probe.worker);
 #ifdef WW_WORKER_MESSAGE_LINK_WRAP
     atomicStoreExplicit(&g_fail_wakeup_post, false, memory_order_release);
 #endif

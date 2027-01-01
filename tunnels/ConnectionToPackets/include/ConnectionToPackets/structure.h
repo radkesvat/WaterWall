@@ -438,9 +438,8 @@ WW_EXPORT tunnel_t *ctpTunnelCreate(node_t *node);
 bool ctpTunnelDescribe(tunnel_t *t, topology_t *graph);
 void ctpTunnelOnPrepare(tunnel_t *t);
 void ctpTunnelOnStart(tunnel_t *t);
-void ctpTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void ctpTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
-void ctpTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void ctpTunnelOnQuiesceRequest(tunnel_t *t);
+void ctpTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 bool ctpLoadSettings(ctp_tstate_t *ts, const cJSON *settings);
 
 void ctpTunnelUpstreamInit(tunnel_t *t, line_t *l);

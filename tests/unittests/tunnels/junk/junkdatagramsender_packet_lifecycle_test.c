@@ -91,7 +91,7 @@ static void fixtureSetup(junk_fixture_t *fixture, bool packet_role)
 
 static void fixtureTeardown(junk_fixture_t *fixture)
 {
-    junkdatagramsenderTunnelOnWorkerStop(fixture->junk, 0, wwLifecycleStartupRollback());
+    junkdatagramsenderTunnelOnWorkerStop(fixture->junk, 0);
     if (fixture->line != NULL)
     {
         twfRequireLineStateZeroed(fixture->line, fixture->junk, "fixture cleanup found nonzero line state");

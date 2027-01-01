@@ -1,8 +1,7 @@
 #include "structure.h"
 
-void domainresolverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void domainresolverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard                  context;
     domainresolver_tstate_t *ts = tunnelGetState(t);
     if (ts->mode == kDomainResolverModeNative)
         return;
@@ -12,9 +11,8 @@ void domainresolverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecy
         domainresolverTransportQuiesce(ts->dns_workers[wid]);
 }
 
-void domainresolverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void domainresolverTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     // The chain owns the packet line and need not send Finish at Stop.
     // An unused slot or one already released by Finish is idle.

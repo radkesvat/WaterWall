@@ -340,12 +340,11 @@ enum resolver_finish_case
 
 static void stopResolver(line_t *packet, unsigned expected_cleanups)
 {
-    worker_t                     *worker  = getCurrentWorker();
-    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+    worker_t *worker = getCurrentWorker();
     twfBeginWorkerQuiesce(worker);
-    resolver->onWorkerQuiesce(resolver, worker->wid, context);
+    resolver->onWorkerQuiesce(resolver, worker->wid);
     twfDrainWorkerDispatch(worker);
-    resolver->onWorkerStop(resolver, worker->wid, context);
+    resolver->onWorkerStop(resolver, worker->wid);
     twfRequire(lineIsAlive(packet) && prepare_destroy_count == expected_cleanups,
                "resolver Stop missed or repeated packet preparation cleanup");
     twfRequireLineStateZeroed(packet, resolver, "resolver Stop left packet state in the worker line");

@@ -1,8 +1,7 @@
 #include "structure.h"
 
-void packetgeneratorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void packetgeneratorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
 
     packetgenerator_tstate_t *state = tunnelGetState(t);

@@ -1,6 +1,6 @@
 /*
  * Covers: line task scheduling.
- * Cases: testShutdownContext, testSuccessfulSubmissions, testSynchronousRefusals,
+ * Cases: testSuccessfulSubmissions, testSynchronousRefusals,
  * testLineDeathNullAndBufferedSettlement, testParticipantRetirement, testCancellationInTaskBatch,
  * testTransparentParticipant, testQuiescenceSettlement, testTeardownSettlement, testTaskDuringBacklog,
  * testTimerInstallAdmissionBoundary, testPendingTimerLoopDestruction, testDatagramTask, testCachedResult CTest:
@@ -92,22 +92,13 @@ typedef struct foreign_submit_s
     line_task_submit_result_e result;
 } foreign_submit_t;
 
-static const ww_lifecycle_context_t *testShutdownContext(void)
-{
-    static const ww_lifecycle_context_t context = {
-        .scope        = kWwLifecycleProcessShutdown,
-        .close_policy = kWwLifecycleCloseGraceful,
-    };
-    return &context;
-}
-
 static void teardownCurrentWorker(worker_t *worker)
 {
-    require(workerInstallApplicationQuiesceRequest(worker, testShutdownContext()) != kWorkerQuiesceRequestUnavailable,
+    require(workerInstallApplicationQuiesceRequest(worker) != kWorkerQuiesceRequestUnavailable,
             "failed to install worker-0 quiescence request");
-    workerPerformQuiesce(worker, testShutdownContext());
+    workerPerformQuiesce(worker);
     require(workerRequestDrain(worker), "failed to request worker-0 drain");
-    workerPerformDrain(worker, testShutdownContext());
+    workerPerformDrain(worker);
     require(workerRequestTeardown(worker), "failed to request worker-0 teardown");
     workerPerformTeardown(worker);
 }
@@ -172,7 +163,7 @@ static void testPublishedTimeout(void)
             require(sendWorkerMessageForceQueueWithCleanup(wid, observePublishedTimeout, NULL, &probe, NULL, NULL) ==
                         kWorkerMessageSubmitAccepted,
                     "timeout probe refused");
-        atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+        require(applicationShutdownCommitRuntime(), "runtime commit refused");
         const uint64_t end = getHRTimeUs() + 5000000;
         while (atomicLoadExplicit(&probe.returned, memory_order_acquire) < getWorkersCount())
         {
@@ -1282,9 +1273,9 @@ static void testQuiescenceSettlement(void)
                 atomicLoadU32Relaxed(&closing_line->allocation_refs) == refs + 1,
             "queued DNS answer did not take its own reference");
     worker_t *worker = getWorker(0);
-    require(workerInstallApplicationQuiesceRequest(worker, testShutdownContext()) != kWorkerQuiesceRequestUnavailable,
+    require(workerInstallApplicationQuiesceRequest(worker) != kWorkerQuiesceRequestUnavailable,
             "failed to request line-task quiescence");
-    workerPerformQuiesce(worker, testShutdownContext());
+    workerPerformQuiesce(worker);
     require(! atomicLoadRelaxed(&armed_probe.tasks) && atomicLoadU32Relaxed(&closing_line->allocation_refs) == refs,
             "quiescence delivered a queued DNS answer or leaked its reference");
     require(! wloopDeferPending(&worker->dispatch.wake) && lineIsAlive(closing_line) &&
@@ -1311,7 +1302,7 @@ static void testQuiescenceSettlement(void)
     lineReleaseUnregistered(armed_line);
     lineReleaseUnregistered(buffered_line);
     require(workerRequestDrain(worker), "failed to request queued line drain");
-    workerPerformDrain(worker, testShutdownContext());
+    workerPerformDrain(worker);
     require(! lineIsAlive(closing_line) && atomicLoadU32Relaxed(&closing_line->allocation_refs) == 1 &&
                 ! lineTunnelIsAttached(closing_line, relay) && lineRunnableEventCount(closing_line) == 0,
             "worker drain stranded a queued Finish");
@@ -1426,9 +1417,9 @@ static void testTimerInstallAdmissionBoundary(void)
     require(atomicLoadRelaxed(&probe.tasks) == 0 && atomicLoadRelaxed(&probe.cancellations) == 0,
             "armed final-turn timer settled before the owner entered quiescence");
     worker_t *worker = getWorker(0);
-    require(workerInstallApplicationQuiesceRequest(worker, testShutdownContext()) != kWorkerQuiesceRequestUnavailable,
-            "failed to install the timer-boundary worker quiesce context");
-    workerPerformQuiesce(worker, testShutdownContext());
+    require(workerInstallApplicationQuiesceRequest(worker) != kWorkerQuiesceRequestUnavailable,
+            "failed to request worker quiescence at the timer boundary");
+    workerPerformQuiesce(worker);
     requireCancelDisposition(
         &probe, kLineTaskCancelQuiesced, "final-turn timer did not settle during owner quiescence");
     // Owner quiescence also removes the fixture's DNS/system component timers.

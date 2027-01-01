@@ -47,7 +47,7 @@ void pipeTunnelAfterFastStopCheckTestSeam(tunnel_t *wrapper, line_t *source_line
     discard source_line;
     if (atomicExchangeExplicit(&g_pipe_stop_in_fast_check_seam, false, memory_order_acq_rel))
     {
-        wrapper->onQuiesceRequest(wrapper, testShutdownContext());
+        wrapper->onQuiesceRequest(wrapper);
     }
 }
 
@@ -273,7 +273,7 @@ static void pipeWorkerStopCall(void *worker, void *arg1, void *arg2, void *arg3)
 {
     discard arg2;
     discard arg3;
-    ((tunnel_t *) arg1)->onWorkerStop(arg1, ((worker_t *) worker)->wid, testShutdownContext());
+    ((tunnel_t *) arg1)->onWorkerStop(arg1, ((worker_t *) worker)->wid);
 }
 
 static void pipeTestOwnedFinish(tunnel_t *t, line_t *line)
@@ -537,7 +537,7 @@ void testPipePublicationIsLinearizedWithPreStop(void)
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0,
             "stop-winning pipe fixture retained its borrowed source line");
     twfChainDestroy(chain);
-    pipetunnelDestroy(pipe_tunnel, testShutdownContext());
+    pipetunnelDestroy(pipe_tunnel, wwLifecycleStartupRollback());
     tunnelDestroy(previous);
 
     previous = tunnelCreate(NULL, 0, 0);
@@ -561,7 +561,7 @@ void testPipePublicationIsLinearizedWithPreStop(void)
     require(chain->input_data_limit > kLinePayloadLimit, "pipe fixture lost its declared gather");
     pipe_tunnel->onStart(pipe_tunnel);
 
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+    require(applicationShutdownCommitRuntime(), "runtime commit refused");
     for (wid_t wid = 1; wid < getWorkersCount(); ++wid)
     {
         waitForAtomicBool(&getWorker(wid)->message_admission_open,
@@ -708,7 +708,7 @@ void testPipePublicationIsLinearizedWithPreStop(void)
     }
     require(atomicLoadExplicit(&g_pipe_init_count, memory_order_acquire) == 4,
             "worker-stop pair Init did not reach worker 1");
-    pipe_tunnel->onWorkerStop(pipe_tunnel, 0, testShutdownContext());
+    pipe_tunnel->onWorkerStop(pipe_tunnel, 0);
     /* Unlike production worker drain, this stop runs inside a normal
      * message batch. Abort cleanup publishes the final registry removal
      * only after the whole batch returns. Observe a successor batch. */
@@ -718,7 +718,7 @@ void testPipePublicationIsLinearizedWithPreStop(void)
     requirePipeLineStateZero(pipe_tunnel, worker_stop_source, "worker-stop retained borrowed line state");
     pipeReleaseObserved(worker_stop_source);
 
-    pipe_tunnel->onStop(pipe_tunnel, testShutdownContext());
+    pipe_tunnel->onStop(pipe_tunnel);
     requirePipeLineStateZero(pipe_tunnel, source, "pipe stop retained the borrowed line-state attachment");
     require(atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 3,
             "pipe stop did not finish the borrowed role exactly once");
@@ -731,7 +731,7 @@ void testPipePublicationIsLinearizedWithPreStop(void)
     require(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0,
             "pipe publication fixture retained a line after final borrowed release");
     twfChainDestroy(chain);
-    pipetunnelDestroy(pipe_tunnel, testShutdownContext());
+    pipetunnelDestroy(pipe_tunnel, wwLifecycleProcessShutdown());
     tunnelDestroy(previous);
 }
 
@@ -804,8 +804,8 @@ static void pipeMessageCaseSetup(pipe_message_case_fixture_t *fixture)
 
 static void pipeMessageCaseDrainAndDestroy(pipe_message_case_fixture_t *fixture)
 {
-    fixture->wrapper->onQuiesceRequest(fixture->wrapper, testShutdownContext());
-    fixture->wrapper->onWorkerStop(fixture->wrapper, 0, testShutdownContext());
+    fixture->wrapper->onQuiesceRequest(fixture->wrapper);
+    fixture->wrapper->onWorkerStop(fixture->wrapper, 0);
 
     pipeOnWorker(1, pipeWorkerStopCall, fixture->wrapper, NULL);
 
@@ -820,9 +820,9 @@ static void pipeMessageCaseDrainAndDestroy(pipe_message_case_fixture_t *fixture)
 
     /* Repeated stop is intentionally harmless after both authoritative worker
      * inventories have been drained. */
-    fixture->wrapper->onWorkerStop(fixture->wrapper, 0, testShutdownContext());
+    fixture->wrapper->onWorkerStop(fixture->wrapper, 0);
     twfChainDestroy(fixture->chain);
-    pipetunnelDestroy(fixture->wrapper, testShutdownContext());
+    pipetunnelDestroy(fixture->wrapper, wwLifecycleProcessShutdown());
     tunnelDestroy(fixture->previous);
 }
 
@@ -924,7 +924,7 @@ static void pipeRunAdmittedLateCase(bool upstream, bool finish)
         {
             tunnelNextUpstreamPayload(fixture.previous, fixture.borrowed, payload);
         }
-        fixture.wrapper->onQuiesceRequest(fixture.wrapper, testShutdownContext());
+        fixture.wrapper->onQuiesceRequest(fixture.wrapper);
         atomicStoreExplicit(&barrier.release, true, memory_order_release);
         waitForAtomicBool(&barrier.done, "pipe late-dispatch barrier did not release worker 1");
         if (! finish)
@@ -957,7 +957,7 @@ static void pipeRunAdmittedLateCase(bool upstream, bool finish)
         require(sendWorkerMessageForceQueueWithCleanup(1, pipeDownCallOnWorker, NULL, &call, NULL, NULL),
                 "failed to admit the downstream late-dispatch driver");
         waitForAtomicBool(&done, "downstream late-dispatch driver did not admit its pipe message");
-        fixture.wrapper->onQuiesceRequest(fixture.wrapper, testShutdownContext());
+        fixture.wrapper->onQuiesceRequest(fixture.wrapper);
         for (uint32_t attempt = 0; attempt < 5000 && (! finish ? atomicLoadRelaxed(&lifetime.releases) == 0
                                                                : atomicLoadRelaxed(&g_pipe_borrowed_finish_count) == 0);
              ++attempt)
@@ -1123,8 +1123,8 @@ static void pipeRunCanceledFinish(void)
      * pair and observer retain the now idle, retired companion. */
     pipeOnWorker(1, pipeFinishDownstreamSource, &fixture, pipeTestPayload(&lifetime));
     pipeReleaseObserved(fixture.owned);
-    fixture.wrapper->onQuiesceRequest(fixture.wrapper, testShutdownContext());
-    fixture.wrapper->onWorkerQuiesce(fixture.wrapper, 0, testShutdownContext());
+    fixture.wrapper->onQuiesceRequest(fixture.wrapper);
+    fixture.wrapper->onWorkerQuiesce(fixture.wrapper, 0);
     workerMessagesCleanupPending(getWorker(0));
     require(atomicLoadRelaxed(&lifetime.releases) == 1, "cancellation did not release the queued payload");
     require(atomicLoadRelaxed(&g_pipe_borrowed_payload_count) == 0 &&
@@ -1208,7 +1208,7 @@ static void pipeRunQueuedSourceClose(bool upstream)
     require(atomicLoadRelaxed(&lifetime.releases) == 1, "source-close payload was not released once");
     require(masterpoolGetCheckedOut(fixture.chain->masterpool_line_pool) == 0, "queued source close leaked lines");
     twfChainDestroy(fixture.chain);
-    pipetunnelDestroy(fixture.wrapper, testShutdownContext());
+    pipetunnelDestroy(fixture.wrapper, wwLifecycleProcessShutdown());
     tunnelDestroy(fixture.previous);
 }
 
@@ -1859,8 +1859,8 @@ static void pipeRunWindowRecords(bool cancel)
     pipeOnWorker(1, pipeSendWindowRecords, &fixture, cancel ? &fixture : NULL);
     if (cancel)
     {
-        fixture.wrapper->onQuiesceRequest(fixture.wrapper, testShutdownContext());
-        fixture.wrapper->onWorkerQuiesce(fixture.wrapper, 0, testShutdownContext());
+        fixture.wrapper->onQuiesceRequest(fixture.wrapper);
+        fixture.wrapper->onWorkerQuiesce(fixture.wrapper, 0);
         workerMessagesCleanupPending(getWorker(0));
     }
     else
@@ -2350,7 +2350,7 @@ static void pipeRunQuiescedInitialReplay(void)
 {
     pipe_message_case_fixture_t fixture;
     pipeMessageCaseSetup(&fixture);
-    fixture.wrapper->onQuiesceRequest(fixture.wrapper, testShutdownContext());
+    fixture.wrapper->onQuiesceRequest(fixture.wrapper);
 
     pipe_payload_lifetime_t replay;
     require(! pipeReplayUpstreamPayload(fixture.child, fixture.borrowed, pipeTestPayload(&replay)),
@@ -2370,7 +2370,7 @@ static input_result_t pipeQuiesceBeforeReplay(tunnel_t *child, line_t *line, inp
     require(pipeTo(child, line, 1), "quiescence fixture could not publish the pipe");
     /* A termination request can arrive between publication and replay.
      * The child still owns this frame, including on refusal. */
-    child->prev->onQuiesceRequest(child->prev, testShutdownContext());
+    child->prev->onQuiesceRequest(child->prev);
     require(! pipeReplayUpstreamPayload(child, line, buf), "terminal pipe admitted an active child's replay");
     require(lineCanStartWork(line, child), "wrapper closed its child inside replay");
     return kInputReady;
@@ -2580,8 +2580,8 @@ static void pipeRunCanceledInit(void)
     atomicStoreRelaxed(&g_pipe_creator_count, 0);
     pipe_unclaimed_returns = 0;
     pipeOnWorker(1, pipePublishReverse, &fixture, NULL);
-    fixture.wrapper->onQuiesceRequest(fixture.wrapper, testShutdownContext());
-    fixture.wrapper->onWorkerQuiesce(fixture.wrapper, 0, testShutdownContext());
+    fixture.wrapper->onQuiesceRequest(fixture.wrapper);
+    fixture.wrapper->onWorkerQuiesce(fixture.wrapper, 0);
     workerMessagesCleanupPending(getWorker(0));
     require(atomicLoadRelaxed(&g_pipe_creator_count) == 0 && atomicLoadRelaxed(&g_pipe_init_count) == 0 &&
                 atomicLoadRelaxed(&g_pipe_owned_finish_count) == 0 &&

@@ -102,5 +102,5 @@ void                     halfduplexclientEndPair(halfduplexclient_pair_t *pair, 
 bool                     halfduplexclientBeginDrain(halfduplexclient_pair_t *pair, uint64_t deadline);
 void                     halfduplexclientBindPair(halfduplexclient_pair_t *pair);
 void                     halfduplexclientSchedulePump(halfduplexclient_pair_t *pair);
-void                     halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void                     halfduplexclientStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void                     halfduplexclientQuiesceDrains(tunnel_t *t, wid_t wid);
+void                     halfduplexclientStopDrains(tunnel_t *t, wid_t wid);

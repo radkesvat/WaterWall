@@ -226,16 +226,15 @@ static void setup(est_fixture_t *f, uint32_t timeout_ms)
 
 static void quiesceServer(est_fixture_t *f)
 {
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    vmessserverAuthOnQuiesceRequest(f->node, context);
+    vmessserverAuthOnQuiesceRequest(f->node);
     twfBeginWorkerQuiesce(&f->env.worker);
-    vmessserverAuthOnWorkerQuiesce(f->node, 0, context);
+    vmessserverAuthOnWorkerQuiesce(f->node, 0);
 }
 
 static void drainServer(est_fixture_t *f)
 {
     twfDrainWorkerDispatch(&f->env.worker);
-    vmessserverAuthOnWorkerStop(f->node, 0, wwLifecycleStartupRollback());
+    vmessserverAuthOnWorkerStop(f->node, 0);
 }
 
 static void closeFixture(est_fixture_t *f)
@@ -1020,7 +1019,7 @@ static void authenticationShutdown(void)
     setup(&f, 1000);
     /* The coordinator can close shared authentication admission while this
      * worker can still deliver a normal Payload and orderly Finish. */
-    vmessserverAuthOnQuiesceRequest(f.node, wwLifecycleStartupRollback());
+    vmessserverAuthOnQuiesceRequest(f.node);
     sendBytes(&f, vector_request, sizeof(vector_request));
     twfRequire(! wloopIsQuiescing(f.env.loop) && ! lineIsAlive(f.line) && f.down_finish_count == 1 && ! f.init_count,
                "shared authentication stop did not reject the pending wire during an admitted turn");

@@ -16,22 +16,14 @@ void watchBufferDisposal(sbuf_t *buf, atomic_uint *counter)
 {
     watchWorkerBufferDisposalLocal(buf, counter);
 }
-const ww_lifecycle_context_t *testShutdownContext(void)
-{
-    static const ww_lifecycle_context_t context = {
-        .scope        = kWwLifecycleProcessShutdown,
-        .close_policy = kWwLifecycleCloseGraceful,
-    };
-    return &context;
-}
 
 void teardownCurrentWorker(worker_t *worker)
 {
-    require(workerInstallApplicationQuiesceRequest(worker, testShutdownContext()) != kWorkerQuiesceRequestUnavailable,
+    require(workerInstallApplicationQuiesceRequest(worker) != kWorkerQuiesceRequestUnavailable,
             "failed to install worker-0 application quiesce request");
-    workerPerformQuiesce(worker, testShutdownContext());
+    workerPerformQuiesce(worker);
     require(workerRequestDrain(worker), "failed to request current-worker drain");
-    workerPerformDrain(worker, testShutdownContext());
+    workerPerformDrain(worker);
     require(workerRequestTeardown(worker), "failed to request current-worker teardown");
     workerPerformTeardown(worker);
 }

@@ -160,7 +160,7 @@ static void quiesceClients(tunnel_t *const *clients, unsigned count)
     worker_t *worker = getCurrentWorker();
     twfBeginWorkerQuiesce(worker);
     for (unsigned i = 0; i < count; ++i)
-        keepaliveclientTunnelOnWorkerQuiesce(clients[i], worker->wid, wwLifecycleProcessShutdown());
+        keepaliveclientTunnelOnWorkerQuiesce(clients[i], worker->wid);
     twfDrainWorkerDispatch(worker);
 }
 

@@ -11,7 +11,7 @@ struct application_shutdown_s
     application_shutdown_phase_e  phase;
     application_shutdown_reason_e reason;
     int                           exit_code;
-    bool                          runtime_committed;
+    atomic_bool                   runtime_committed;
 };
 
 static application_shutdown_t *application_shutdown_gstate;
@@ -58,7 +58,8 @@ int applicationShutdownFatalStatusSnapshot(int fallback_exit_code)
  * is published the commit decision cannot change, even during rollback. */
 static const ww_lifecycle_context_t *shutdownContextLocked(const application_shutdown_t *controller)
 {
-    return controller->runtime_committed ? wwLifecycleProcessShutdown() : wwLifecycleStartupRollback();
+    return atomicLoadRelaxed(&controller->runtime_committed) ? wwLifecycleProcessShutdown()
+                                                             : wwLifecycleStartupRollback();
 }
 
 static void raiseExitStatusLocked(application_shutdown_t *controller, int exit_code)
@@ -105,10 +106,10 @@ void applicationShutdownAdvancePhase(application_shutdown_phase_e phase)
     mutexUnlock(&controller->mutex);
 }
 
-bool applicationShutdownBeginFinalizing(application_shutdown_snapshot_t *snapshot)
+bool applicationShutdownBeginFinalizing(int *exit_code)
 {
     application_shutdown_t *controller = application_shutdown_gstate;
-    if (controller == NULL || snapshot == NULL)
+    if (controller == NULL || exit_code == NULL)
     {
         return false;
     }
@@ -120,9 +121,7 @@ bool applicationShutdownBeginFinalizing(application_shutdown_snapshot_t *snapsho
         return false;
     }
     controller->phase         = kApplicationShutdownFinalizing;
-    snapshot->reason          = controller->reason;
-    snapshot->cleanup_context = *shutdownContextLocked(controller);
-    snapshot->exit_code       = controller->exit_code;
+    *exit_code                = controller->exit_code;
     mutexUnlock(&controller->mutex);
     return true;
 }
@@ -138,6 +137,7 @@ application_shutdown_t *applicationShutdownCreate(void)
         return NULL;
     }
 
+    atomic_init(&controller->runtime_committed, false);
     controller->phase           = kApplicationShutdownRunning;
     controller->reason          = kApplicationShutdownReasonNone;
     application_shutdown_gstate = controller;
@@ -193,8 +193,7 @@ static application_shutdown_request_result_e applicationShutdownRequestInternal(
     /* Shutdown lock order is controller, worker control_mutex, then loop
      * custom_events_mutex. Worker failure paths release control_mutex before
      * reporting into this controller. */
-    const worker_quiesce_request_result_e worker_result =
-        workerInstallApplicationQuiesceRequest(&WORKERS[0], shutdownContextLocked(controller));
+    const worker_quiesce_request_result_e worker_result = workerInstallApplicationQuiesceRequest(&WORKERS[0]);
     if (worker_result == kWorkerQuiesceRequestUnavailable)
     {
         mutexUnlock(&controller->mutex);
@@ -232,7 +231,8 @@ bool applicationShutdownCommitRuntime(void)
     const bool committed = controller->phase == kApplicationShutdownRunning;
     if (committed)
     {
-        controller->runtime_committed = true;
+        // Publish the initialized runtime to waiting workers before releasing the shutdown lock.
+        atomicStoreExplicit(&controller->runtime_committed, true, memory_order_release);
     }
     mutexUnlock(&controller->mutex);
     return committed;
@@ -258,21 +258,8 @@ bool applicationShutdownGetSelectedContext(ww_lifecycle_context_t *context)
 
 bool applicationShutdownRuntimeCommitted(void)
 {
-    application_shutdown_t *controller = application_shutdown_gstate;
-    if (controller == NULL)
-    {
-        return false;
-    }
-
-    mutexLock(&controller->mutex);
-    const bool committed = controller->runtime_committed;
-    mutexUnlock(&controller->mutex);
-    return committed;
-}
-
-bool applicationShutdownRequest(int exit_code, application_shutdown_reason_e reason)
-{
-    return applicationShutdownRequestTyped(exit_code, reason) != kApplicationShutdownRequestUnavailable;
+    const application_shutdown_t *controller = application_shutdown_gstate;
+    return controller != NULL && atomicLoadExplicit(&controller->runtime_committed, memory_order_acquire);
 }
 
 application_shutdown_request_result_e applicationShutdownRequestTyped(int                           exit_code,
@@ -291,9 +278,9 @@ application_shutdown_request_result_e applicationShutdownAcceptSignal(int signum
     return applicationShutdownRequestTyped(128 + signum, kApplicationShutdownReasonSignal);
 }
 
-void applicationShutdownRecordFailure(int exit_code, application_shutdown_reason_e reason)
+void applicationShutdownRecordSubsystemFailure(void)
 {
-    discard applicationShutdownRequestInternal(exit_code, reason, true);
+    discard applicationShutdownRequestTyped(1, kApplicationShutdownReasonSubsystemFailure);
 }
 
 application_shutdown_phase_e applicationShutdownGetPhase(void)
@@ -354,10 +341,10 @@ void applicationShutdownCoordinate(void)
     if (! globalstateRunShutdownSequence())
         return;
 
-    application_shutdown_snapshot_t snapshot;
-    if (! signalmanagerArbitrateFinalization(&snapshot))
+    int exit_code;
+    if (! signalmanagerArbitrateFinalization(&exit_code))
     {
         abortProgramNow(1);
     }
-    finishGlobalState(&snapshot);
+    finishGlobalState(exit_code);
 }

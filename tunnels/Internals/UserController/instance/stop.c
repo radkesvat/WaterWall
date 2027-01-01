@@ -1,15 +1,13 @@
 #include "structure.h"
 
-void usercontrollerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+void usercontrollerTunnelOnQuiesceRequest(tunnel_t *t)
 {
-    discard                  context;
     usercontroller_tstate_t *ts = tunnelGetState(t);
     atomicStoreExplicit(&ts->shaping_stopping, true, memory_order_release);
 }
 
-void usercontrollerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void usercontrollerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
 
     usercontroller_tstate_t *ts = tunnelGetState(t);
@@ -28,9 +26,8 @@ void usercontrollerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecy
     }
 }
 
-void usercontrollerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void usercontrollerTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     usercontroller_tstate_t *ts = tunnelGetState(t);
     if (ts->worker_states != NULL && wid < ts->worker_count)

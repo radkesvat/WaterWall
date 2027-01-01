@@ -62,8 +62,11 @@ static void runFirstEventCase(void)
     fixtureCreate(workers, &loop);
 
     require(signalmanagerTestDispatchWindowsConsoleEvent(CTRL_C_EVENT), "Ctrl+C was not handled");
-    require(applicationShutdownGetPhase() == kApplicationShutdownRequested,
+    require(applicationShutdownGetPhase() == kApplicationShutdownRequested &&
+                workerGetLifecycle(&workers[0]) == kWorkerLifecycleQuiesceRequested && wloopQuiesceRequested(&loop),
             "Ctrl+C did not publish a durable shutdown request");
+    require(! applicationShutdownCommitRuntime() && ! applicationShutdownRuntimeCommitted(),
+            "Ctrl+C during startup allowed worker dispatch");
     require(applicationShutdownGetReason() == kApplicationShutdownReasonSignal,
             "Ctrl+C did not preserve the signal request origin");
     require(applicationShutdownGetExitCode() == 130, "Ctrl+C published the wrong exit status");

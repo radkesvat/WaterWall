@@ -730,7 +730,7 @@ static void caseSplitShutdownSettlesDeferredClose(bool accepted)
                    lineIsAlive(fixture.upload_line) == accepted && lineIsAlive(fixture.download_line) == accepted,
                "quiescence did not cancel late split close admission");
 
-    httpTestStopWorker(fixture.http, wwLifecycleProcessShutdown());
+    httpTestStopWorker(fixture.http);
     twfRequireEqualText(fixture.trace.seq, "", "worker Stop emitted canceled final output");
     twfRequire(! wloopDeferPending(&fixture.worker.split_close_deferred) && ! twfComponentTimers(fixture.env.loop),
                "worker stop retained the split close continuation");
@@ -771,7 +771,7 @@ static void caseSplitClosesFinishTheirAdmittedSnapshot(void)
                    ! lineIsAlive(download),
                "the admitted split-close snapshot did not settle all of its lines");
 
-    httpTestStopWorker(fixture.http, wwLifecycleStartupRollback());
+    httpTestStopWorker(fixture.http);
     twfRequireEqualText(fixture.trace.seq, "PPPFPPPFFF", "abortive Stop repeated an already-settled split close");
     twfRequire(! lineIsAlive(upload) && ! lineIsAlive(download), "Stop retained the second split pair");
     twfReleaseObservedLine(upload);
@@ -786,7 +786,7 @@ static void caseSplitShutdownClosesActiveTrio(void)
     httpclient_split_fixture_t fixture;
     splitFixtureSetup(&fixture);
 
-    httpTestStopWorker(fixture.http, wwLifecycleProcessShutdown());
+    httpTestStopWorker(fixture.http);
     twfRequire(! lineIsAlive(fixture.main_line) && fixture.main_line->aborting && fixture.upload_line->aborting &&
                    fixture.download_line->aborting,
                "worker stop did not retire the whole split trio");
@@ -1442,7 +1442,7 @@ static void caseStartupOrdering(bool split, unsigned finish_at, split_startup_pr
                        "direct close interrupted an admitted write or duplicated the final chunk");
     }
 
-    httpTestStopWorker(base->http, wwLifecycleStartupRollback());
+    httpTestStopWorker(base->http);
     httpclient_tstate_t *ts = tunnelGetState(base->http);
     twfRequire(ts->workers[0].owned_lines == NULL && ! wloopDeferPending(&ts->workers[0].split_close_deferred) &&
                    list_empty(&ts->workers[0].split_closes),

@@ -27,8 +27,8 @@ tunnel_t *quicclientTunnelCreate(node_t *node)
         return NULL;
     }
 
-    t->onQuiesceRequest           = quicclientTunnelOnQuiesceRequest;
-    t->onWorkerStop               = quicclientTunnelOnWorkerStop;
+    t->onQuiesceRequest           = quicCloseAdmission;
+    t->onWorkerStop               = quicStopWorker;
     t->onDestroy                  = quicclientTunnelDestroy;
     t->separate_input_lines       = true;
     t->startup.copies_destination = true;

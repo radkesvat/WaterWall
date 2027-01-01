@@ -8,6 +8,7 @@
 #include "buffer_pool.h"
 #include "chain.h"
 #include "generic_pool.h"
+#include "lifecycle.h"
 #include "line_types.h"
 #include "loggers/log_rate_limiter.h"
 #include "shiftbuffer.h"
@@ -58,8 +59,10 @@ enum
 };
 
 typedef void (*TunnelStatusCb)(tunnel_t *);
-typedef void (*TunnelLifecycleCb)(tunnel_t *, const ww_lifecycle_context_t *context);
-typedef void (*TunnelWorkerLifecycleCb)(tunnel_t *, wid_t wid, const ww_lifecycle_context_t *context);
+typedef void (*TunnelWorkerLifecycleCb)(tunnel_t *, wid_t wid);
+/* Only destruction receives the owner's cleanup context. It is non-null and
+ * valid for the duration of this call, including after incomplete startup. */
+typedef void (*TunnelDestroyCb)(tunnel_t *, const ww_lifecycle_context_t *context);
 /* Optional startup hooks. Describe only this instance's special connections.
  * Validation sees the final solved and indexed topology and cannot change it. */
 typedef bool (*TunnelDescribeFn)(tunnel_t *, topology_t *);
@@ -175,19 +178,19 @@ struct tunnel_s
     // Activate producers after preparation has succeeded for every configuration.
     TunnelStatusCb onStart;
     // Main thread: close admission and request producer stop without blocking; preserve resources needed for drain.
-    TunnelLifecycleCb onQuiesceRequest;
+    TunnelStatusCb onQuiesceRequest;
     // Each owner worker: ordinary dispatch is closed and managed wakes are revoked.
     // Detach independent timers, watchers and callback sources before acknowledging quiescence.
     TunnelWorkerLifecycleCb onWorkerQuiesce;
     // Main thread, after all workers quiesce: join or detach external producers; preserve resources needed for drain.
-    TunnelLifecycleCb onQuiesceWait;
+    TunnelStatusCb onQuiesceWait;
     // Each owner worker: drain its source-owned and internally created normal lines while cleanup resources remain
     // live. Other nodes may not have drained yet; check borrowed registries only at onDestroy.
     TunnelWorkerLifecycleCb onWorkerStop;
     // Main thread, after all worker drains: release remaining shared resources; do not touch worker-affine handles.
-    TunnelLifecycleCb onStop;
+    TunnelStatusCb onStop;
     // Main thread: free remaining resources and the tunnel instance after callbacks, lines, and references are gone.
-    TunnelLifecycleCb onDestroy;
+    TunnelDestroyCb onDestroy;
 
     node_t                   *node;
     atomic_log_rate_limiter_t transport_refusal_log;
@@ -354,43 +357,10 @@ void tunnelPacketDefaultDownstreamPause(tunnel_t *self, line_t *line);
  */
 void tunnelPacketDefaultDownstreamResume(tunnel_t *self, line_t *line);
 
-/**
- * @brief Default function to prepare the tunnel.
- *
- * @param t Pointer to the tunnel.
- */
-void tunnelDefaultOnPrepare(tunnel_t *t);
-
-/**
- * @brief Default function to start the tunnel.
- *
- * @param t Pointer to the tunnel.
- */
-void tunnelDefaultOnStart(tunnel_t *t);
-/**
- * @brief Default function to stop the tunnel.
- *
- * @param t Pointer to the tunnel.
- */
-void tunnelDefaultOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void tunnelDefaultOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void tunnelDefaultOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context);
-void tunnelDefaultOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
-
-/**
- * @brief Default function to stop worker-local tunnel resources.
- *
- * @param t Tunnel instance.
- * @param wid Worker whose local resources are being stopped.
- */
-void tunnelDefaultOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+/** Release a tunnel with no additional destruction responsibilities. */
 void tunnelDefaultOnDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 
-void tunnelOwnedChildQuiesceRequest(tunnel_t *child);
-void tunnelOwnedChildWorkerQuiesce(tunnel_t *child, wid_t wid);
-void tunnelOwnedChildQuiesceWait(tunnel_t *child);
-void tunnelOwnedChildWorkerStop(tunnel_t *child, wid_t wid);
-void tunnelOwnedChildStop(tunnel_t *child);
+/** Destroy a private child with its own cleanup scope, even during parent rollback. */
 void tunnelOwnedChildDestroy(tunnel_t *child);
 
 /**

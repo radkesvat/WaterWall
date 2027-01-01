@@ -142,8 +142,8 @@ static void caseConcurrentCredit(bool shared)
         twfRequireLineStateZeroed(probe->line, shaper, "worker retained retired pacing state");
         twfReleaseObservedLine(probe->line);
         twfRequire(twfComponentTimers(env.loops[wid]) == 0, "worker retained a pacing timer");
-        shaper->onWorkerQuiesce(shaper, wid, wwLifecycleProcessShutdown());
-        shaper->onWorkerStop(shaper, wid, wwLifecycleProcessShutdown());
+        shaper->onWorkerQuiesce(shaper, wid);
+        shaper->onWorkerStop(shaper, wid);
     }
     twfRequireEqualU32(direct, shared ? 1 : kWorkers, "incorrect simultaneous credit grants");
     twfChainDestroy(chain);

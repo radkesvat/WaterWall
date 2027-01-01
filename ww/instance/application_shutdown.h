@@ -37,29 +37,25 @@ typedef enum application_shutdown_request_result_e
     kApplicationShutdownRequestAlreadyAccepted
 } application_shutdown_request_result_e;
 
-typedef struct application_shutdown_snapshot_s
-{
-    application_shutdown_reason_e reason;
-    ww_lifecycle_context_t        cleanup_context;
-    int                           exit_code;
-} application_shutdown_snapshot_t;
-
 typedef struct application_shutdown_s application_shutdown_t;
 
 application_shutdown_t *applicationShutdownCreate(void);
 void                    applicationShutdownDestroy(void);
 void                    applicationShutdownSet(application_shutdown_t *controller);
 
-bool applicationShutdownRequest(int exit_code, application_shutdown_reason_e reason);
 bool applicationShutdownRequestPreservingAcceptedStatus(int exit_code, application_shutdown_reason_e reason);
 application_shutdown_request_result_e applicationShutdownRequestTyped(int                           exit_code,
                                                                       application_shutdown_reason_e reason);
 application_shutdown_request_result_e applicationShutdownAcceptSignal(int signum);
-void applicationShutdownRecordFailure(int exit_code, application_shutdown_reason_e reason);
+void                                  applicationShutdownRecordSubsystemFailure(void);
+
+/* A successful commit releases the workers. The acquire query stays true
+ * throughout teardown and cannot decide whether a callback may run. */
 bool applicationShutdownCommitRuntime(void);
+bool applicationShutdownRuntimeCommitted(void);
+
 /* No context is selected until the first request succeeds, even after commit. */
 bool applicationShutdownGetSelectedContext(ww_lifecycle_context_t *context);
-bool applicationShutdownRuntimeCommitted(void);
 
 application_shutdown_phase_e  applicationShutdownGetPhase(void);
 application_shutdown_reason_e applicationShutdownGetReason(void);
@@ -71,7 +67,7 @@ bool                          applicationShutdownWasRequested(void);
 WW_MUST_USE bool applicationShutdownBeginCoordination(ww_lifecycle_context_t *context);
 /* Advance exactly one stage, from QuiescingWorkers through DestroyingWorkers. */
 void applicationShutdownAdvancePhase(application_shutdown_phase_e phase);
-bool applicationShutdownBeginFinalizing(application_shutdown_snapshot_t *snapshot);
+bool applicationShutdownBeginFinalizing(int *exit_code);
 void applicationShutdownFatalStatusEscalate(int exit_code);
 int  applicationShutdownFatalStatusSnapshot(int fallback_exit_code);
 void applicationShutdownCoordinate(void);

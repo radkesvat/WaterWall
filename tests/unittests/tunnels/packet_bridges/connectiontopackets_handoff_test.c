@@ -577,7 +577,7 @@ int main(void)
     twfRequire(ctpNetifOutput(&ctx.netif, &p, NULL) == ERR_OK, "detached output admission failed");
     wwLwipEngineLeave(engine, previous);
 
-    ctpTunnelOnQuiesceRequest(t, wwLifecycleProcessShutdown());
+    ctpTunnelOnQuiesceRequest(t);
     // Both directions share a full budget. Closed admission must refuse before reserving space.
     sbuf_t *late_input = bufferpoolGetSmallBuffer(env.worker.buffer_pool);
     sbufSetLength(late_input, 40);

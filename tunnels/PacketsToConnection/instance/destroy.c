@@ -32,7 +32,7 @@ void ptcTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard context;
     nodeApiUnregister(t);
-    ptcTunnelOnStop(t, context);
+    ptcDestroyLwipResources(t);
 
     ptc_tstate_t *state = tunnelGetState(t);
     packetAffinityDestroy(state->input_affinity);

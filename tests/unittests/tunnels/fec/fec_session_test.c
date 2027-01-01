@@ -233,14 +233,13 @@ static void teardown(void)
             "FEC timer survived line retirement");
     for (unsigned i = 0; i < fixture.emitted; ++i)
         bufferpoolReuseBuffer(getCurrentWorkerBufferPool(), fixture.wire[i]);
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
     twfChainDestroy(fixture.chain);
     for (unsigned i = 0; i < kNodes; ++i)
     {
         tunnel_t *t = fixture.tunnels[i];
         if (t == NULL)
             continue;
-        t->onDestroy(t, context);
+        t->onDestroy(t, wwLifecycleProcessShutdown());
     }
     for (unsigned i = 0; i < kNodes; ++i)
     {
@@ -1142,7 +1141,7 @@ static void caseStop(void)
     setup(true, two_one, two_one);
     sendDatagram(fixture.line, 1, 12);
     tunnel_t *server = fixture.tunnels[kServer];
-    server->onQuiesceRequest(server, wwLifecycleStartupRollback());
+    server->onQuiesceRequest(server);
     sendDatagram(fixture.line, 2, 12);
     advance(30);
     require(fixture.emitted == 1 && lineIsAlive(fixture.line) && fixture.timers == twfComponentTimers(getWorkerLoop(0)),
@@ -1150,7 +1149,7 @@ static void caseStop(void)
     teardown();
 }
 
-static void caseWorkerStop(const ww_lifecycle_context_t *context)
+static void caseWorkerStop(void)
 {
     testCaseSet("dispatcher quiescence cancels the FEC timer and writer before borrowed line drain");
     setup(true, two_one, two_one);
@@ -1161,7 +1160,7 @@ static void caseWorkerStop(const ww_lifecycle_context_t *context)
 
     // A worker request alone does not interrupt an admitted turn.
     wloopEnterOperation();
-    require(workerInstallApplicationQuiesceRequest(worker, context) != kWorkerQuiesceRequestUnavailable,
+    require(workerInstallApplicationQuiesceRequest(worker) != kWorkerQuiesceRequestUnavailable,
             "worker quiescence failed");
     sendDatagram(line, 1, 12);
     sendDatagram(line, 2, 12);
@@ -1173,15 +1172,15 @@ static void caseWorkerStop(const ww_lifecycle_context_t *context)
 
     // The test chain is outside the node manager. Deliver its request explicitly.
     for (unsigned i = kClient; i <= kServer; i += 2)
-        fixture.tunnels[i]->onQuiesceRequest(fixture.tunnels[i], context);
-    workerPerformQuiesce(worker, context);
+        fixture.tunnels[i]->onQuiesceRequest(fixture.tunnels[i]);
+    workerPerformQuiesce(worker);
     require(lineIsAlive(line) && ! fixture.emitted && ! tunnelRetryPending(server, line, false) &&
                 ! twfComponentTimers(worker->loop),
             "quiescence retained a writer or timer, emitted a datagram or destroyed the borrowed line");
     require(workerRequestDrain(worker), "worker drain refused");
-    workerPerformDrain(worker, context);
+    workerPerformDrain(worker);
     for (unsigned i = kClient; i <= kServer; i += 2)
-        fixture.tunnels[i]->onWorkerStop(fixture.tunnels[i], 0, context);
+        fixture.tunnels[i]->onWorkerStop(fixture.tunnels[i], 0);
     require(! lineIsAlive(line) && line->aborting && ! fixture.emitted, "worker drain lost the parked FEC input");
     teardown();
 }
@@ -1198,7 +1197,7 @@ int main(void)
     init.dns_logger_data.log_level      = off;
     require(wwStartupSucceeded(createGlobalState(init)), "worker startup failed");
     atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_release);
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+    require(applicationShutdownCommitRuntime(), "runtime commit failed");
     caseSettings();
     caseReplyRecovery();
     caseRecovery(false);
@@ -1245,8 +1244,7 @@ int main(void)
     caseTimerQueuedFinish();
     caseReentrantFinish();
     caseStop();
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    caseWorkerStop(context);
+    caseWorkerStop();
     require(workerRequestTeardown(getWorker(0)), "worker teardown refused");
     workerPerformTeardown(getWorker(0));
     destroyGlobalState();

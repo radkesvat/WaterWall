@@ -46,13 +46,13 @@ def main():
         (
             "applicationShutdownBeginCoordination(&context)",
             "signalmanagerRetireWakeup()",
-            "nodemanagerQuiesceRequest(&context)",
-            "workerRequestQuiesceWithContext(worker, &context)",
-            "workerPerformQuiesce(getWorker(0), &context)",
+            "nodemanagerQuiesceRequest()",
+            "workerRequestQuiesce(getWorker(wid))",
+            "workerPerformQuiesce(getWorker(0))",
             "globalstateRequireWorkerPhase(kWorkerLifecycleQuiesced)",
-            "nodemanagerQuiesceWait(&context)",
+            "nodemanagerQuiesceWait()",
             "workerRequestDrain(worker)",
-            "workerPerformDrain(getWorker(0), &context)",
+            "workerPerformDrain(getWorker(0))",
             "globalstateRequireWorkerPhase(kWorkerLifecycleDrained)",
             "nodemanagerStop(&context)",
             "workerRequestTeardown(worker)",
@@ -81,7 +81,7 @@ def main():
     worker_quiesce = function_body("ww/instance/worker.c", "workerPerformQuiesce")
     require_order(worker_quiesce,
                   ("wloopBeginQuiesce(worker->loop)", "tunnelDispatchQuiesce(worker)",
-                   "wwLwipRuntimeQuiesceWorker(worker->wid)", "nodemanagerQuiesceWorker(worker->wid, context)",
+                   "wwLwipRuntimeQuiesceWorker(worker->wid)", "nodemanagerQuiesceWorker(worker->wid)",
                    "workerMessagesCleanupPending(worker)", "wloopQuiesceNormalWork(worker->loop)",
                    "workerPublishLifecycle(worker, kWorkerLifecycleQuiesced)"),
                   "worker hooks require closed dispatch and all worker work must settle before acknowledgment")

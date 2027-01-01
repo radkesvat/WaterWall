@@ -1,27 +1,21 @@
 #include "structure.h"
 
-void wireguardclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+void wireguardclientTunnelOnQuiesceRequest(tunnel_t *t)
 {
-    discard context;
-
     wireguardclient_tstate_t *state = tunnelGetState(t);
     atomicStore(&state->dispatch.open, false);
 }
 
-void wireguardclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void wireguardclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
-
     wireguardclient_tstate_t *state = tunnelGetState(t);
     if (wid != 0)
         return;
     wtimerDeleteAndClear(&state->timer);
 }
 
-void wireguardclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void wireguardclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
-
     wireguardclient_tstate_t *state = tunnelGetState(t);
     if (wid != 0)
         return;

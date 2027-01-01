@@ -713,7 +713,7 @@ static void caseQueuedReceiveAfterQuiesceRequest(void)
     setup(&f);
     submit(1460);
     lineRef(f.line);
-    ptcTunnelOnQuiesceRequest(f.ptc, wwLifecycleProcessShutdown());
+    ptcTunnelOnQuiesceRequest(f.ptc);
     runTask();
     twfRequire(! f.inits && ! f.payloads && ! f.finishes, "PTC contacted its service after closing admission");
     twfRequire(! lineIsAlive(f.line), "refused delivery left the PTC line alive");

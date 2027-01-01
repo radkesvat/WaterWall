@@ -140,14 +140,13 @@ static void initUser(reverse_fixture_t *f)
 
 static void stopWorker(reverse_fixture_t *f)
 {
-    const ww_lifecycle_context_t *context          = wwLifecycleProcessShutdown();
-    const uint32_t                reverse_finishes = f->prev_trace.prev_finish;
-    const uint32_t                user_finishes    = f->next_trace.next_finish;
+    const uint32_t reverse_finishes = f->prev_trace.prev_finish;
+    const uint32_t user_finishes    = f->next_trace.next_finish;
     twfBeginWorkerQuiesce(&f->env.worker);
-    reverseserverQuiesceDrains(f->reverse, 0, context);
+    reverseserverQuiesceDrains(f->reverse, 0);
     twfRequire(twfComponentTimers(f->env.loop) == 0, "ReverseServer left a drain timer armed after worker Quiesce");
     twfDrainWorkerDispatch(&f->env.worker);
-    reverseserverStopDrains(f->reverse, 0, context);
+    reverseserverStopDrains(f->reverse, 0);
     twfRequire(f->prev_trace.prev_finish == reverse_finishes && f->next_trace.next_finish == user_finishes,
                "worker shutdown emitted an ordinary Finish");
 }

@@ -1,15 +1,13 @@
 #include "structure.h"
 
-void speedtestclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+void speedtestclientTunnelOnQuiesceRequest(tunnel_t *t)
 {
-    discard                   context;
     speedtestclient_tstate_t *state = tunnelGetState(t);
     atomicStoreRelaxed(&state->stopping, true);
 }
 
-void speedtestclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void speedtestclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
 
     speedtestclient_tstate_t *state         = tunnelGetState(t);

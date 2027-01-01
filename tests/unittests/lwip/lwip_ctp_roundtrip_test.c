@@ -51,15 +51,15 @@ static bool              udp_length_started[2];
 static uint64_t          udp_length_generation[2];
 static unsigned          return_packets[2][2], requested_returns[2][2];
 
-void __real_nodemanagerQuiesceWorker(wid_t, const ww_lifecycle_context_t *);
-void __wrap_nodemanagerQuiesceWorker(wid_t, const ww_lifecycle_context_t *);
-void __real_nodemanagerStopWorkerResources(wid_t, const ww_lifecycle_context_t *);
-void __wrap_nodemanagerStopWorkerResources(wid_t, const ww_lifecycle_context_t *);
+void __real_nodemanagerQuiesceWorker(wid_t);
+void __wrap_nodemanagerQuiesceWorker(wid_t);
+void __real_nodemanagerStopWorkerResources(wid_t);
+void __wrap_nodemanagerStopWorkerResources(wid_t);
 void __real_workerMessagesDestroyDetached(worker_message_queue_t *);
 void __wrap_workerMessagesDestroyDetached(worker_message_queue_t *);
-void __wrap_nodemanagerQuiesceWorker(wid_t wid, const ww_lifecycle_context_t *ctx)
+void __wrap_nodemanagerQuiesceWorker(wid_t wid)
 {
-    __real_nodemanagerQuiesceWorker(wid, ctx);
+    __real_nodemanagerQuiesceWorker(wid);
 }
 static void closeClient(wid_t wid, unsigned protocol)
 {
@@ -68,17 +68,17 @@ static void closeClient(wid_t wid, unsigned protocol)
     clients[wid][protocol] = NULL;
     tunnelCloseFrom(source, line);
 }
-void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context_t *ctx)
+void __wrap_nodemanagerStopWorkerResources(wid_t wid)
 {
     /* Exercise both legal node/source orders on the same live bridge. */
     if (wid == 0)
-        ctp->onWorkerStop(ctp, wid, ctx);
+        ctp->onWorkerStop(ctp, wid);
     if (clients[wid][1])
         closeClient(wid, 1);
     if (wid == 1)
-        ctp->onWorkerStop(ctp, wid, ctx);
-    ptc->onWorkerStop(ptc, wid, ctx);
-    __real_nodemanagerStopWorkerResources(wid, ctx);
+        ctp->onWorkerStop(ctp, wid);
+    ptc->onWorkerStop(ptc, wid);
+    __real_nodemanagerStopWorkerResources(wid);
 }
 void __wrap_workerMessagesDestroyDetached(worker_message_queue_t *queue)
 {
@@ -343,7 +343,7 @@ static void finishTimer(wtimer_t *timer)
         CHECK(wtimerReset(timer, 10));
         return;
     }
-    CHECK((wid == 0 ? workerInstallApplicationQuiesceRequest(getWorker(wid), wwLifecycleProcessShutdown())
+    CHECK((wid == 0 ? workerInstallApplicationQuiesceRequest(getWorker(wid))
                     : workerRequestQuiesceResult(getWorker(wid))) != kWorkerQuiesceRequestUnavailable);
 }
 static void openClients(wid_t wid)
@@ -469,11 +469,11 @@ int main(void)
         CHECK(sendWorkerMessageForceQueueWithCleanup(i, setup, NULL, NULL, NULL, NULL) == kWorkerMessageSubmitAccepted);
     ctp->onStart(ctp);
     CHECK(wwStartupSucceeded(wwStartupContextEnd(&startup)));
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+    CHECK(applicationShutdownCommitRuntime());
     CHECK(wloopRun(getWorkerLoop(0)) == kWLoopRunQuiesced);
-    ctp->onQuiesceRequest(ctp, wwLifecycleProcessShutdown());
-    ptc->onQuiesceRequest(ptc, wwLifecycleProcessShutdown());
-    workerPerformQuiesce(getWorker(0), wwLifecycleProcessShutdown());
+    ctp->onQuiesceRequest(ctp);
+    ptc->onQuiesceRequest(ptc);
+    workerPerformQuiesce(getWorker(0));
     CHECK(workerWaitForPhase(getWorker(1), kWorkerLifecycleQuiesced, 5000));
     CHECK(routed_other[0] > 0 && routed_other[1] > 0);
     for (unsigned proto = 0; proto < 2; ++proto)
@@ -483,14 +483,14 @@ int main(void)
         CHECK(requested > 0 && returned > requested);
     }
     CHECK(local_ports[0][0] != local_ports[1][0] && local_ports[0][1] != local_ports[1][1]);
-    ctp->onQuiesceWait(ctp, wwLifecycleProcessShutdown());
-    ptc->onQuiesceWait(ptc, wwLifecycleProcessShutdown());
+    ctp->onQuiesceWait(ctp);
+    ptc->onQuiesceWait(ptc);
     for (wid_t i = 0; i < 2; ++i)
         CHECK(workerRequestDrain(getWorker(i)));
-    workerPerformDrain(getWorker(0), wwLifecycleProcessShutdown());
+    workerPerformDrain(getWorker(0));
     CHECK(workerWaitForPhase(getWorker(1), kWorkerLifecycleDrained, 5000));
-    ctp->onStop(ctp, wwLifecycleProcessShutdown());
-    ptc->onStop(ptc, wwLifecycleProcessShutdown());
+    ctp->onStop(ctp);
+    ptc->onStop(ptc);
     for (wid_t i = 0; i < 2; ++i)
         CHECK(workerRequestTeardown(getWorker(i)));
     workerPerformTeardown(getWorker(0));

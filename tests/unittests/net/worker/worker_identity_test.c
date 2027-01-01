@@ -1,6 +1,6 @@
 /*
  * Covers: worker identity.
- * Cases: testShutdownContext, testUnregisteredDefaults, testWorkerWIDForLog,
+ * Cases: testUnregisteredDefaults, testWorkerWIDForLog,
  * testPlainAndNativeThreadsUnregistered, testWorkerBindingAndPredicates, testRebindingRejection,
  * testInvalidAccessorAssertion
  * CTest: waterwall.worker_identity_unit
@@ -23,15 +23,6 @@
 #include <windows.h>
 #define HAS_WIN32_THREAD 1
 #endif
-
-static const ww_lifecycle_context_t *testShutdownContext(void)
-{
-    static const ww_lifecycle_context_t context = {
-        .scope        = kWwLifecycleProcessShutdown,
-        .close_policy = kWwLifecycleCloseGraceful,
-    };
-    return &context;
-}
 
 static WTHREAD_ROUTINE(plainThreadRoutine)
 {
@@ -163,18 +154,29 @@ static void testWorkerBindingAndPredicates(void)
     // Re-bind back to worker 0 for teardown
     workerBindCurrentThread(getWorker(0));
 
-    for (unsigned int wid = 1; wid < getWorkersCount(); ++wid)
-    {
-        require(workerExitJoin(getWorker(wid)), "failed to stop a test worker");
-    }
+    // Neither a worker request for worker 0 nor a controller request for a peer may wake it.
+    worker_t *worker0 = getWorker(0);
+    worker_t *peer    = getWorker(1);
+    require(workerRequestQuiesceResult(worker0) == kWorkerQuiesceRequestUnavailable &&
+                workerInstallApplicationQuiesceRequest(peer) == kWorkerQuiesceRequestUnavailable &&
+                ! workerQuiesceRequested(worker0) && ! workerQuiesceRequested(peer) &&
+                ! wloopQuiesceRequested(worker0->loop) && ! wloopQuiesceRequested(peer->loop),
+            "a quiescence request reached the wrong worker");
+
+    // The peer must leave the startup wait and settle exactly once without a commit.
+    require(! applicationShutdownRuntimeCommitted() && workerRequestQuiesce(peer) &&
+                workerRequestQuiesceResult(peer) == kWorkerQuiesceRequestAlreadyAccepted,
+            "pre-commit quiescence did not coalesce");
+    require(workerExitJoin(peer), "failed to stop the peer before commit");
+    require(workerRequestQuiesceResult(peer) == kWorkerQuiesceRequestUnavailable,
+            "joined worker accepted another quiescence request");
 
     /* Worker 0 is bound here; release its resources before global teardown. */
-    worker_t *worker0 = getWorker(0);
-    require(workerInstallApplicationQuiesceRequest(worker0, testShutdownContext()) != kWorkerQuiesceRequestUnavailable,
+    require(workerInstallApplicationQuiesceRequest(worker0) != kWorkerQuiesceRequestUnavailable,
             "failed to install worker-0 application quiesce request");
-    workerPerformQuiesce(worker0, testShutdownContext());
+    workerPerformQuiesce(worker0);
     require(workerRequestDrain(worker0), "failed to request worker-0 drain");
-    workerPerformDrain(worker0, testShutdownContext());
+    workerPerformDrain(worker0);
     require(workerRequestTeardown(worker0), "failed to request worker-0 teardown");
     workerPerformTeardown(worker0);
     require(worker0->loop == NULL && currentThreadOwnsWorker(0), "loop detachment lost worker identity");

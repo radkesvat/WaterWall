@@ -389,12 +389,11 @@ static void requireRetired(void)
 
 static void fixtureTeardown(void)
 {
-    refill_fixture_t             *f       = fixture;
-    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    discard                       wloopRequestQuiesce(f->env.loop);
+    refill_fixture_t *f = fixture;
+    discard           wloopRequestQuiesce(f->env.loop);
     wloopBeginQuiesce(f->env.loop);
     tunnelDispatchQuiesce(&f->env.worker);
-    preconnectclientTunnelOnWorkerQuiesce(f->client, 0, context);
+    preconnectclientTunnelOnWorkerQuiesce(f->client, 0);
     while (f->pending_count != 0)
     {
         refill_message_t msg = popOpen();
@@ -403,13 +402,13 @@ static void fixtureTeardown(void)
     }
     wloopQuiesceNormalWork(f->env.loop);
     tunnelDispatchDrain(&f->env.worker);
-    preconnectclientTunnelOnWorkerStop(f->client, 0, context);
+    preconnectclientTunnelOnWorkerStop(f->client, 0);
     requireRetired();
     require(refill()->connecting_count == 0 && f->pending_count == 0 && refill()->retry_timer == NULL,
             "shutdown retained a retry reservation");
-    preconnectclientTunnelOnStop(f->client, context);
+    preconnectclientTunnelOnStop(f->client);
     twfChainDestroy(f->chain);
-    preconnectclientTunnelDestroy(f->client, context);
+    preconnectclientTunnelDestroy(f->client, wwLifecycleProcessShutdown());
     tunnelDestroy(f->prev);
     tunnelDestroy(f->next);
     fixture = NULL;
@@ -685,11 +684,10 @@ static void testRecoveryRefusals(void)
 
     // Owner quiescence cancels even an already pending deadline.
     wtimerTestMakePendingOneShot(refill()->retry_timer);
-    const unsigned                opens   = f.opens;
-    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+    const unsigned opens = f.opens;
     require(wloopRequestQuiesce(f.env.loop), "could not request shutdown");
     wloopBeginQuiesce(f.env.loop);
-    preconnectclientTunnelOnWorkerQuiesce(f.client, 0, context);
+    preconnectclientTunnelOnWorkerQuiesce(f.client, 0);
     preconnectclientRefill(f.client, 0);
     discard wloopProcessEvents(getWorkerLoop(0), 0);
     require(refill()->retry_timer == NULL && f.opens == opens, "quiescence allowed a retry to open");

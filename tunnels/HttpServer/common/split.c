@@ -453,9 +453,8 @@ static void splitCloseFromTransport(tunnel_t *t, line_t *l, bool finish_sender)
     splitCloseTransport(t, l, finish_sender);
 }
 
-void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard              context;
     httpserver_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->split_worker_count);
     httpserver_split_worker_t *worker = &ts->split_workers[wid];

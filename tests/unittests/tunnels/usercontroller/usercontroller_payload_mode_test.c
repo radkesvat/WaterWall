@@ -265,9 +265,8 @@ static void testSavedMode(bool reverse, mode_source_t source, usercontroller_pay
     if (packet)
     {
         // A shared worker packet line never carries a peer's identity.
-        const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-        usercontrollerTunnelOnWorkerQuiesce(controller, 0, context);
-        usercontrollerTunnelOnWorkerStop(controller, 0, context);
+        usercontrollerTunnelOnWorkerQuiesce(controller, 0);
+        usercontrollerTunnelOnWorkerStop(controller, 0);
         require(usercontrollerGetLineState(controller, line)->phase == kUserControllerClosed && prev_finishes == 0 &&
                     next_finishes == 0,
                 "worker stop failed to release packet state locally");
@@ -378,12 +377,11 @@ int main(void)
                 testRejectedDestination(reverse, protocols);
     }
     tunnelDestroy(auth_node.instance);
-    worker_t                     *worker  = getWorker(0);
-    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    require(workerInstallApplicationQuiesceRequest(worker, context) != kWorkerQuiesceRequestUnavailable, "quiesce");
-    workerPerformQuiesce(worker, context);
+    worker_t *worker = getWorker(0);
+    require(workerInstallApplicationQuiesceRequest(worker) != kWorkerQuiesceRequestUnavailable, "quiesce");
+    workerPerformQuiesce(worker);
     require(workerRequestDrain(worker), "request drain");
-    workerPerformDrain(worker, context);
+    workerPerformDrain(worker);
     require(workerRequestTeardown(worker), "request teardown");
     workerPerformTeardown(worker);
     destroyGlobalState();

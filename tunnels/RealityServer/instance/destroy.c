@@ -2,9 +2,8 @@
 
 #include "loggers/network_logger.h"
 
-void realityserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void realityserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard                 context;
     realityserver_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
     realityserver_worker_t *worker = &ts->workers[wid];

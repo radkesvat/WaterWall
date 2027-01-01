@@ -1,7 +1,6 @@
 #pragma once
 
 #include "async_dns.h"
-#include "lifecycle.h"
 #include "net/line_failure.h"
 #include "threadsafe_generic_pool.h"
 #include "watomic.h"
@@ -65,8 +64,8 @@ typedef struct tunnel_dispatch_s
 /**
  * @brief Worker lifecycle state, stored atomically and only ever advanced.
  *
- * Requests are published by the main coordinator. Acknowledgements are
- * published by the owner worker after the represented work is complete.
+ * The coordinator requests shutdown. A worker can also request local
+ * quiescence on loop failure. The owner acknowledges each completed stage.
  */
 typedef enum
 {
@@ -117,8 +116,6 @@ typedef struct worker_s
     wcondvar_t             control_condition;
     atomic_int             lifecycle;           // worker_lifecycle_e
     atomic_bool            teardown_started;    // One-shot claim. Only the lifecycle acknowledges completion.
-    ww_lifecycle_context_t lifecycle_context;
-    bool                   lifecycle_context_set;
     /*
      * The authoritative admission gate for every worker-message delivery
      * shape: inline, queued, and timed. It is closed before loop/queue
@@ -262,9 +259,9 @@ static inline wid_t getWID(void)
  * enters quiescence. Wait for kWorkerLifecycleQuiesced before releasing external
  * producers or reclaiming resources.
  *
- * @param worker Pointer to the worker structure.
- * The boolean wrappers return false only when the request is unavailable. Use
- * the typed result when immediate wake delivery matters diagnostically.
+ * Worker 0 accepts requests only through workerInstallApplicationQuiesceRequest()
+ * during controller handoff. Other workers use workerRequestQuiesce() or its
+ * typed form when immediate wake delivery matters.
  */
 typedef enum worker_quiesce_request_result_e
 {
@@ -275,12 +272,8 @@ typedef enum worker_quiesce_request_result_e
 } worker_quiesce_request_result_e;
 
 worker_quiesce_request_result_e workerRequestQuiesceResult(worker_t *worker);
-worker_quiesce_request_result_e workerRequestQuiesceWithContextResult(worker_t                     *worker,
-                                                                      const ww_lifecycle_context_t *context);
-worker_quiesce_request_result_e workerInstallApplicationQuiesceRequest(worker_t                     *worker,
-                                                                       const ww_lifecycle_context_t *context);
+worker_quiesce_request_result_e workerInstallApplicationQuiesceRequest(worker_t *worker);
 bool                            workerRequestQuiesce(worker_t *worker);
-bool workerRequestQuiesceWithContext(worker_t *worker, const ww_lifecycle_context_t *context);
 
 /**
  * @brief Whether this worker has been asked to stop.
@@ -301,8 +294,8 @@ bool workerWaitForPhase(worker_t *worker, worker_lifecycle_e phase, uint32_t tim
 worker_lifecycle_e workerGetLifecycle(const worker_t *worker);
 
 /** Owner-worker lifecycle stages. */
-void workerPerformQuiesce(worker_t *worker, const ww_lifecycle_context_t *context);
-void workerPerformDrain(worker_t *worker, const ww_lifecycle_context_t *context);
+void workerPerformQuiesce(worker_t *worker);
+void workerPerformDrain(worker_t *worker);
 void workerPerformTeardown(worker_t *worker);
 
 /** Destroy an event worker whose OS thread was never created. */

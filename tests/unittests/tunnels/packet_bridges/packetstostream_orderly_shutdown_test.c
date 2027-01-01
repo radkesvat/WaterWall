@@ -185,12 +185,12 @@ static void fixtureSetup(packetstostream_fixture_t *fixture, bool sensitive_mode
 static void fixtureTeardown(packetstostream_fixture_t *fixture)
 {
     twfBeginWorkerQuiesce(getWorker(0));
-    packetstostreamTunnelOnWorkerQuiesce(fixture->p2s, 0, wwLifecycleProcessShutdown());
+    packetstostreamTunnelOnWorkerQuiesce(fixture->p2s, 0);
     twfRequire(fixture->worker_timer_slot[0] == NULL && fixture->timeout_timer_slot[0] == NULL,
                "worker quiescence retained a sensitive-mode timer");
 
     twfDrainWorkerDispatch(getWorker(0));
-    packetstostreamTunnelOnWorkerStop(fixture->p2s, 0, wwLifecycleProcessShutdown());
+    packetstostreamTunnelOnWorkerStop(fixture->p2s, 0);
     twfRequireLineStateZeroed(fixture->packet_line, fixture->p2s, "the owner retained packet state");
     twfRequireNoLeakedBuffers();
     twfChainDestroy(fixture->chain);
@@ -1184,10 +1184,10 @@ static void casePausedRecreationAfterRefusedPost(bool stop_before_retry)
     {
         twfRequire(wloopRequestQuiesce(getWorkerLoop(0)), "failed to request worker stop");
         twfBeginWorkerQuiesce(getWorker(0));
-        packetstostreamTunnelOnWorkerQuiesce(fixture.p2s, 0, wwLifecycleProcessShutdown());
+        packetstostreamTunnelOnWorkerQuiesce(fixture.p2s, 0);
         twfRequire(! wloopDeferPending(&ls->recreate_retry), "worker Quiesce retained the retry");
         twfDrainWorkerDispatch(getWorker(0));
-        packetstostreamTunnelOnWorkerStop(fixture.p2s, 0, wwLifecycleProcessShutdown());
+        packetstostreamTunnelOnWorkerStop(fixture.p2s, 0);
     }
 
     discard wloopProcessEvents(getWorkerLoop(0), 0);
@@ -1226,9 +1226,9 @@ static void caseWorkerStopClosesOwnedOutputLine(void)
     twfBeginWorkerQuiesce(getWorker(0));
     twfRequire(! tunnelNotifyPending(fixture.p2s, fixture.stream_line, true, kNotifyPressure),
                "dispatcher left carrier pressure pending before worker quiesce");
-    packetstostreamTunnelOnWorkerQuiesce(fixture.p2s, 0, wwLifecycleProcessShutdown());
+    packetstostreamTunnelOnWorkerQuiesce(fixture.p2s, 0);
     twfDrainWorkerDispatch(getWorker(0));
-    packetstostreamTunnelOnWorkerStop(fixture.p2s, 0, wwLifecycleProcessShutdown());
+    packetstostreamTunnelOnWorkerStop(fixture.p2s, 0);
 
     tosRequireNoProcessApiCall();
     twfRequire(! lineIsAlive(fixture.stream_line) && ! fixture.trace.next_finish,
@@ -1308,7 +1308,7 @@ static void caseShutdownRefusesReplacement(void)
     tunnelNextUpstreamPayload(fixture.prev, fixture.packet_line, flowPacket('C'));
     twfRequire(ls->line == NULL, "final packet must not open a replacement during drain");
 
-    packetstostreamTunnelOnWorkerStop(fixture.p2s, 0, wwLifecycleProcessShutdown());
+    packetstostreamTunnelOnWorkerStop(fixture.p2s, 0);
     tunnelNextUpstreamPayload(fixture.prev, fixture.packet_line, flowPacket('D'));
     twfRequireLineStateZeroed(fixture.packet_line, fixture.p2s, "late packet recreated stopped parser state");
     twfRequire(lineIsAlive(fixture.packet_line), "normal stream Finish and Stop must preserve the packet line");
@@ -1397,7 +1397,7 @@ static void casePacketWorkerStopSettlesOwnerState(void)
         sbufSetLength(retained, 1);
         ls->record = retained;
 
-        packetstostreamTunnelOnWorkerStop(p2s, wid, wwLifecycleProcessShutdown());
+        packetstostreamTunnelOnWorkerStop(p2s, wid);
 
         twfRequireLineStateZeroed(line, p2s, "packet worker Stop left PacketsToStream state behind");
         twfRequire(lineIsAlive(line), "packet worker Stop destroyed the chain-owned packet line");
@@ -1514,7 +1514,7 @@ static void outOfRangeWorkerStopBody(void *argument)
     p2s->chain                  = chain;
 
     discard tosSetCurrentWorker(1);
-    packetstostreamTunnelOnWorkerStop(p2s, 1, wwLifecycleProcessShutdown());
+    packetstostreamTunnelOnWorkerStop(p2s, 1);
 }
 
 static void caseWorkerStopRejectsFinalizedOutOfRangeWorker(void)
@@ -1551,7 +1551,7 @@ static void streamOnlyFinalizedPacketGeometryBody(void *argument)
         return;
     }
 
-    packetstostreamTunnelOnWorkerStop(p2s, 0, wwLifecycleProcessShutdown());
+    packetstostreamTunnelOnWorkerStop(p2s, 0);
 }
 
 static void caseFinalizedStreamOnlyPacketGeometryAborts(void)

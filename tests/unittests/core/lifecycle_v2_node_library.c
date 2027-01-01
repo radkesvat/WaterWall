@@ -19,16 +19,6 @@
 #define FIXTURE_EXPORT __attribute__((visibility("default")))
 #endif
 
-enum lifecycle_fixture_stage_e
-{
-    kLifecycleFixtureQuiesceRequest = 1,
-    kLifecycleFixtureWorkerQuiesce,
-    kLifecycleFixtureQuiesceWait,
-    kLifecycleFixtureWorkerStop,
-    kLifecycleFixtureStop,
-    kLifecycleFixtureDestroy,
-};
-
 static lifecycle_node_fixture_snapshot_t snapshot;
 static lifecycle_node_fixture_host_t     host;
 
@@ -52,17 +42,11 @@ static uintptr_t currentThreadToken(void)
 #endif
 }
 
-static void recordStage(unsigned int stage, const ww_lifecycle_context_t *context)
+static void recordStage(enum lifecycle_fixture_stage_e stage, wid_t wid)
 {
     const unsigned int index = snapshot.count++;
-    if (index >= kLifecycleNodeFixtureStageCount)
-    {
-        return;
-    }
-    snapshot.stages[index]         = stage;
-    snapshot.scopes[index]         = context->scope;
-    snapshot.close_policies[index] = context->close_policy;
-    snapshot.thread_tokens[index]  = currentThreadToken();
+    if (index < ARRAY_SIZE(snapshot.events))
+        snapshot.events[index] = (lifecycle_fixture_event_t) {stage, wid, currentThreadToken()};
 }
 
 static void fixtureFlow(tunnel_t *t, line_t *line)
@@ -161,41 +145,40 @@ static void fixtureStatus(tunnel_t *t)
     discard t;
 }
 
-static void fixtureQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void fixtureQuiesceRequest(tunnel_t *t)
 {
     discard t;
-    recordStage(kLifecycleFixtureQuiesceRequest, context);
+    recordStage(kLifecycleFixtureQuiesceRequest, kInvalidWID);
 }
 
-static void fixtureWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void fixtureWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
     discard t;
-    snapshot.worker_wids[0] = wid;
-    recordStage(kLifecycleFixtureWorkerQuiesce, context);
+    recordStage(kLifecycleFixtureWorkerQuiesce, wid);
 }
 
-static void fixtureQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void fixtureQuiesceWait(tunnel_t *t)
 {
     discard t;
-    recordStage(kLifecycleFixtureQuiesceWait, context);
+    recordStage(kLifecycleFixtureQuiesceWait, kInvalidWID);
 }
 
-static void fixtureWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void fixtureWorkerStop(tunnel_t *t, wid_t wid)
 {
     discard t;
-    snapshot.worker_wids[1] = wid;
-    recordStage(kLifecycleFixtureWorkerStop, context);
+    recordStage(kLifecycleFixtureWorkerStop, wid);
 }
 
-static void fixtureStop(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void fixtureStop(tunnel_t *t)
 {
     discard t;
-    recordStage(kLifecycleFixtureStop, context);
+    recordStage(kLifecycleFixtureStop, kInvalidWID);
 }
 
 static void fixtureDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
-    recordStage(kLifecycleFixtureDestroy, context);
+    recordStage(kLifecycleFixtureDestroy, kInvalidWID);
+    snapshot.destroy_context = *context;
 #ifdef OS_WIN
     _aligned_free(t);
 #else

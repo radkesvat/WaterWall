@@ -347,11 +347,10 @@ static void setupFixtureMode(test_fixture_t *fixture, enum udpconnector_balance_
 
 static void drainFixtureWorker(test_fixture_t *fixture)
 {
-    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     twfBeginWorkerQuiesce(&fixture->env.worker);
-    fixture->connector->onWorkerQuiesce(fixture->connector, 0, context);
+    fixture->connector->onWorkerQuiesce(fixture->connector, 0);
     twfDrainWorkerDispatch(&fixture->env.worker);
-    fixture->connector->onWorkerStop(fixture->connector, 0, context);
+    fixture->connector->onWorkerStop(fixture->connector, 0);
 }
 
 static void destroyFixturePath(test_fixture_t *fixture)
@@ -845,27 +844,26 @@ static void testWorkerAndInstanceIsolation(void)
     twfRequire(fixtureWorker(&first)->head == lc && ! lc->next && ! fixtureWorker(&second)->head &&
                    weventGetLoop(lc->v4) == env.loops[1],
                "UDP line used a different worker's socket or idle list");
-    const ww_lifecycle_context_t *ctx = wwLifecycleProcessShutdown();
     closeFixtureLine(first.prev, c);
     twfBeginWorkerQuiesce(&env.workers[1]);
-    first.connector->onWorkerQuiesce(first.connector, 1, ctx);
-    second.connector->onWorkerQuiesce(second.connector, 1, ctx);
+    first.connector->onWorkerQuiesce(first.connector, 1);
+    second.connector->onWorkerQuiesce(second.connector, 1);
     discard tosSetCurrentWorker(0);
     twfBeginWorkerQuiesce(&env.workers[0]);
-    first.connector->onWorkerQuiesce(first.connector, 0, ctx);
-    second.connector->onWorkerQuiesce(second.connector, 0, ctx);
+    first.connector->onWorkerQuiesce(first.connector, 0);
+    second.connector->onWorkerQuiesce(second.connector, 0);
 
     discard tosSetCurrentWorker(1);
     twfDrainWorkerDispatch(&env.workers[1]);
-    first.connector->onWorkerStop(first.connector, 1, ctx);
-    second.connector->onWorkerStop(second.connector, 1, ctx);
+    first.connector->onWorkerStop(first.connector, 1);
+    second.connector->onWorkerStop(second.connector, 1);
     discard tosSetCurrentWorker(0);
     twfRequire(wioIsOpened(la->v4) && wioIsOpened(lb->v4), "worker stop closed foreign sockets");
     twfDrainWorkerDispatch(&env.workers[0]);
     closeFixtureLine(first.prev, a);
     closeFixtureLine(second.prev, b);
-    first.connector->onWorkerStop(first.connector, 0, ctx);
-    second.connector->onWorkerStop(second.connector, 0, ctx);
+    first.connector->onWorkerStop(first.connector, 0);
+    second.connector->onWorkerStop(second.connector, 0);
     destroyFixturePath(&first);
     destroyFixturePath(&second);
     tosWorkerEnvTeardown(&env);
@@ -1037,12 +1035,11 @@ static void testQuiesce(bool owner_first)
     line_t      *lines[2];
     for (unsigned i = 0; i < ARRAY_SIZE(lines); ++i)
         lines[i] = createAndInitLineIpv4(&f, "127.0.0.1", 22000 + i);
-    line_t                       *late        = prepareFixtureLine(&f, "127.0.0.1", 22002, false);
-    const size_t                  active_wios = masterpoolGetCheckedOut(f.env.wios_master);
-    const ww_lifecycle_context_t *ctx = wwLifecycleProcessShutdown();
+    line_t      *late        = prepareFixtureLine(&f, "127.0.0.1", 22002, false);
+    const size_t active_wios = masterpoolGetCheckedOut(f.env.wios_master);
     twfRequire(wloopRequestQuiesce(f.env.loop), "could not request shutdown");
     twfBeginWorkerQuiesce(&f.env.worker);
-    f.connector->onWorkerQuiesce(f.connector, 0, ctx);
+    f.connector->onWorkerQuiesce(f.connector, 0);
     for (unsigned i = 0; i < ARRAY_SIZE(lines); ++i)
     {
         udpconnector_lstate_t *ls = lineGetState(lines[i], f.connector);
@@ -1066,7 +1063,7 @@ static void testQuiesce(bool owner_first)
     if (owner_first)
         for (unsigned i = 0; i < ARRAY_SIZE(lines); ++i)
             tunnelCloseFrom(f.prev, lines[i]);
-    f.connector->onWorkerStop(f.connector, 0, ctx);
+    f.connector->onWorkerStop(f.connector, 0);
     twfRequire(! fixtureWorker(&f)->head && ! fixtureWorker(&f)->idle_table && ! f.finish_calls &&
                    wloopNTimers(f.env.loop) == 0 && masterpoolGetCheckedOut(f.env.wios_master) == before,
                "Stop left an inventory, timer, socket or successful Finish");

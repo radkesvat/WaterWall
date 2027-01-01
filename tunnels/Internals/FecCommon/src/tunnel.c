@@ -396,9 +396,8 @@ static void fecDecodeFinish(tunnel_t *t, line_t *line)
     finish(t, line, kSessionApplication);
 }
 
-static void fecQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void fecQuiesceRequest(tunnel_t *t)
 {
-    discard       context;
     fec_tunnel_t *ts = tunnelGetState(t);
     atomicStoreRelaxed(&ts->stopping, true);
 }

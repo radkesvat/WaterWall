@@ -178,8 +178,8 @@ static void perform(void *worker_arg, void *signal, void *argument, void *unused
         httpserver_split_worker_t *ws = &ts->split_workers[wid];
         require(list_empty(&ws->main_lines) && list_empty(&ws->pending_close) && list_empty(&ws->transports),
                 "HTTP retained an owner registration after split close");
-        hw.http->onWorkerStop(hw.http, wid, testShutdownContext());
-        hw.wrapper->onWorkerStop(hw.wrapper, wid, testShutdownContext());
+        hw.http->onWorkerStop(hw.http, wid);
+        hw.wrapper->onWorkerStop(hw.wrapper, wid);
         twfReleaseObservedLine(hw.halves[wid]);
         if (wid == hw.target)
             twfReleaseObservedLine(hw.main);
@@ -264,7 +264,7 @@ void testHttpSplitWorkers(void)
             require(strstr(hw.response, "\r\n\r\n5\r\nreply\r\n0\r\n\r\n") != NULL,
                     "split response lost chunk ordering");
             twfChainDestroy(chain);
-            pipetunnelDestroy(hw.wrapper, testShutdownContext());
+            pipetunnelDestroy(hw.wrapper, wwLifecycleProcessShutdown());
             tunnelDestroy(hw.owner);
             tunnelDestroy(hw.service);
             cJSON_Delete(descriptor.node_settings_json);

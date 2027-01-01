@@ -19,11 +19,10 @@ static void twfRuntimeSetup(void)
 static void twfRuntimeTeardown(void)
 {
     worker_t                     *worker  = getWorker(0);
-    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    twfRequire(workerInstallApplicationQuiesceRequest(worker, context) != kWorkerQuiesceRequestUnavailable, "quiesce");
-    workerPerformQuiesce(worker, context);
+    twfRequire(workerInstallApplicationQuiesceRequest(worker) != kWorkerQuiesceRequestUnavailable, "quiesce");
+    workerPerformQuiesce(worker);
     twfRequire(workerRequestDrain(worker), "request drain");
-    workerPerformDrain(worker, context);
+    workerPerformDrain(worker);
     twfRequire(workerRequestTeardown(worker), "request teardown");
     workerPerformTeardown(worker);
     destroyGlobalState();

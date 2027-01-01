@@ -708,7 +708,7 @@ static void caseUnmatchedDeparture(bool upload, bool owner_timeout)
     if (owner_timeout)
         finishOwnedTransport(fixture.prev, waiting);
     else
-        httpTestStopWorker(fixture.http, wwLifecycleProcessShutdown());
+        httpTestStopWorker(fixture.http);
     twfRequireEqualU32(fixture.prev_trace.prev_finish, 1, "wrong Finish path on unmatched close");
     twfReleaseObservedLine(waiting);
     fixtureTeardownSplitPairing(&fixture);
@@ -1275,7 +1275,7 @@ static void caseSplitCloseDuringShutdown(bool server_stops_first, bool timer_ref
             finishOwnedTransport(fixture.prev, capture.upload);
         }
     }
-    httpTestStopWorker(fixture.http, wwLifecycleProcessShutdown());
+    httpTestStopWorker(fixture.http);
 
     twfRequireEqualText(fixture.next_capture.events, "I", "shutdown reported a canceled service as complete");
     requireCallbacksOnLine(&fixture.next_capture, main, "shutdown used the wrong service line");

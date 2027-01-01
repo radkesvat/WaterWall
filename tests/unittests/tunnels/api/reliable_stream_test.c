@@ -256,7 +256,7 @@ int main(void)
     tunnel_chain_t *chain = twfChainCreate(tunnels, ARRAY_SIZE(tunnels), false);
     apiserverOnPrepare(api);
     nodeApiFreeze();
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+    require(applicationShutdownCommitRuntime(), "runtime commit failed");
     connection = twfObservedLine(source);
     addresscontextSetOnlyProtocol(lineGetDestinationAddressContext(connection), IP_PROTO_TCP);
     tunnelNextUpstreamInit(source, connection);
@@ -292,24 +292,23 @@ int main(void)
     }
     verifyResponse();
     nodeApiCloseAdmission();
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    apiserverOnQuiesceRequest(api, context);
-    client->onQuiesceRequest(client, context);
-    server->onQuiesceRequest(server, context);
-    require(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
+    apiserverOnQuiesceRequest(api);
+    client->onQuiesceRequest(client);
+    server->onQuiesceRequest(server);
+    require(workerInstallApplicationQuiesceRequest(getWorker(0)) != kWorkerQuiesceRequestUnavailable,
             "Worker zero quiescence request failed");
     twfBeginWorkerQuiesce(getWorker(0));
-    apiserverOnWorkerQuiesce(api, 0, context);
-    client->onWorkerQuiesce(client, 0, context);
-    server->onWorkerQuiesce(server, 0, context);
-    workerPerformQuiesce(getWorker(0), context);
+    apiserverOnWorkerQuiesce(api, 0);
+    client->onWorkerQuiesce(client, 0);
+    server->onWorkerQuiesce(server, 0);
+    workerPerformQuiesce(getWorker(0));
     require(workerRequestDrain(getWorker(0)), "Worker zero drain request failed");
-    workerPerformDrain(getWorker(0), context);
+    workerPerformDrain(getWorker(0));
     tunnelCloseFrom(source, connection);
     twfReleaseObservedLine(connection);
     connection = NULL;
-    client->onWorkerStop(client, 0, context);
-    server->onWorkerStop(server, 0, context);
+    client->onWorkerStop(client, 0);
+    server->onWorkerStop(server, 0);
     require(carrier && ! lineIsAlive(carrier), "Worker Stop kept an owned reliable transport alive");
     twfReleaseObservedLine(carrier);
     carrier = NULL;
@@ -323,7 +322,7 @@ int main(void)
             "Reliable API stream leaked sessions/jobs/reservations");
     twfChainDestroy(chain);
     for (size_t i = 0; i < ARRAY_SIZE(tunnels); ++i)
-        tunnels[i]->onDestroy(tunnels[i], context);
+        tunnels[i]->onDestroy(tunnels[i], wwLifecycleProcessShutdown());
     for (size_t i = 0; i < ARRAY_SIZE(nodes); ++i)
     {
         cJSON_Delete(nodes[i].node_settings_json);

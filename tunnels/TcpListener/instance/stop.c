@@ -1,15 +1,13 @@
 #include "structure.h"
 
-void tcplistenerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+void tcplistenerTunnelOnQuiesceRequest(tunnel_t *t)
 {
-    discard               context;
     tcplistener_tstate_t *ts = tunnelGetState(t);
     atomicStoreRelaxed(&ts->stopping, true);
 }
 
-void tcplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void tcplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     tcplistener_tstate_t *ts = tunnelGetState(t);
     assert(ts->idle_tables != NULL);
@@ -19,9 +17,8 @@ void tcplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle
     }
 }
 
-void tcplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void tcplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
 
     tcplistener_tstate_t *ts = tunnelGetState(t);

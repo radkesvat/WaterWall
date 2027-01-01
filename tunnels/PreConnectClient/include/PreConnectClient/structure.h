@@ -70,9 +70,9 @@ WW_EXPORT void      preconnectclientTunnelDestroy(tunnel_t *t, const ww_lifecycl
 WW_EXPORT tunnel_t *preconnectclientTunnelCreate(node_t *node);
 
 void preconnectclientTunnelOnStart(tunnel_t *t);
-void preconnectclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void preconnectclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void preconnectclientTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
+void preconnectclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
+void preconnectclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
+void preconnectclientTunnelOnStop(tunnel_t *t);
 
 void preconnectclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 input_result_t preconnectclientTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);

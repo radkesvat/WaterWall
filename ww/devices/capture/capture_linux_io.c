@@ -831,10 +831,9 @@ static bool captureReaderServicePass(capture_device_t *device)
     capture_reader_generation_t *generation = device->reader;
     if (generation == NULL)
         return true;
-    /* Before startup releases workers_run_flag, the coordinator remains the
-     * sole native reader even after activation messages were queued. Otherwise
-     * closed/quiesced admission plus detached watchers proves the handoff. */
-    assert(generation->coordinator_owned || ! atomicLoadExplicit(&GSTATE.workers_run_flag, memory_order_acquire));
+    /* Until runtime commit, queued worker activation cannot run. After commit
+     * the coordinator needs closed admission and detached watchers. */
+    assert(generation->coordinator_owned || ! applicationShutdownRuntimeCommitted());
     assert(atomicLoadRelaxed(&generation->attached) == 0);
     /* Bound the whole device's work, including malformed input and EINTR.
      * Round robin prevents an active queue from starving another queue. */
@@ -922,7 +921,7 @@ void captureReaderService(void *context)
         if (quiescenceGateIsClosedAndQuiesced(&generation->gate) &&
             atomicLoadExplicit(&generation->attached, memory_order_acquire) == 0)
             captureReaderTakeCoordinatorOwnership(generation);
-        else if (atomicLoadExplicit(&GSTATE.workers_run_flag, memory_order_acquire))
+        else if (applicationShutdownRuntimeCommitted())
             return;
     }
     discard captureReaderServicePass(device);

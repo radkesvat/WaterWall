@@ -11,9 +11,8 @@ static void stopReading(wio_t *io)
     }
 }
 
-void udpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void udpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     udpconnector_tstate_t *ts     = tunnelGetState(t);
     udpconnector_worker_t *worker = &ts->workers[wid];
@@ -27,9 +26,8 @@ void udpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycl
     }
 }
 
-void udpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void udpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     udpconnector_tstate_t *ts     = tunnelGetState(t);
     udpconnector_worker_t *worker = &ts->workers[wid];

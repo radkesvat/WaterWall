@@ -422,7 +422,6 @@ ww_startup_result_t createGlobalState(const ww_construction_data_t init_data)
     {
         asyncdnsOptionsSetDefaults(&GSTATE.dns_options);
     }
-    atomicStoreRelaxed(&GSTATE.workers_run_flag, false);
 
     if (UNLIKELY(! globalstateInitializeSecureRandom()))
     {
@@ -719,19 +718,18 @@ bool globalstateRunShutdownSequence(void)
         return false;
 
     signalmanagerRetireWakeup();
-    nodemanagerQuiesceRequest(&context);
+    nodemanagerQuiesceRequest();
     for (wid_t wid = 1; wid < getWorkersCount(); ++wid)
     {
-        worker_t *worker = getWorker(wid);
-        discard   workerRequestQuiesceWithContext(worker, &context);
+        discard workerRequestQuiesce(getWorker(wid));
     }
 
     applicationShutdownAdvancePhase(kApplicationShutdownQuiescingWorkers);
-    workerPerformQuiesce(getWorker(0), &context);
+    workerPerformQuiesce(getWorker(0));
     globalstateRequireWorkerPhase(kWorkerLifecycleQuiesced);
 
     applicationShutdownAdvancePhase(kApplicationShutdownQuiescingExternalProducers);
-    nodemanagerQuiesceWait(&context);
+    nodemanagerQuiesceWait();
 
     applicationShutdownAdvancePhase(kApplicationShutdownDrainingWorkers);
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
@@ -743,7 +741,7 @@ bool globalstateRunShutdownSequence(void)
             abortProgramNow(1);
         }
     }
-    workerPerformDrain(getWorker(0), &context);
+    workerPerformDrain(getWorker(0));
     globalstateRequireWorkerPhase(kWorkerLifecycleDrained);
 
     applicationShutdownAdvancePhase(kApplicationShutdownStoppingComponents);
@@ -813,9 +811,6 @@ void globalstateRunMainThreadWithStartupHooks(void (*before_commit)(void), void 
         abortProgramNow(1);
     }
 
-    // Publishes fully initialized global/worker state before spawned loops run.
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
-
     if (after_publication != NULL)
     {
         after_publication();
@@ -838,11 +833,9 @@ void runMainThread(void)
  * Runs on the main thread at the end of the shutdown sequence, once every other
  * worker has been stopped and joined.
  */
-void finishGlobalState(const application_shutdown_snapshot_t *snapshot)
+void finishGlobalState(int exit_code)
 {
     assert((uint64_t) getTID() == GSTATE.main_thread_id);
-    assert(snapshot != NULL);
-    const int exit_code = snapshot->exit_code;
     destroyGlobalState();
 
     exit(exit_code);

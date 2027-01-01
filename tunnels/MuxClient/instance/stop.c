@@ -2,9 +2,8 @@
 
 #include "loggers/network_logger.h"
 
-void muxclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void muxclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     muxclient_tstate_t *ts = tunnelGetState(t);
     if (UNLIKELY(wid >= ts->workers_count))
@@ -20,9 +19,8 @@ void muxclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     }
 }
 
-void muxclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void muxclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard             context;
     muxclient_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
     muxclient_worker_state_t *worker = &ts->worker_states[wid];

@@ -1042,9 +1042,8 @@ static bool pipetunnelDescribe(tunnel_t *t, topology_t *graph)
     return topologyAfter(graph, t, pipetunnelGetChild(t));
 }
 
-static void pipetunnelDefaultOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void pipetunnelDefaultOnQuiesceRequest(tunnel_t *t)
 {
-    discard             context;
     pipetunnel_state_t *state = pipeTunnelState(t);
 
     mutexLock(&state->pairs_lock);
@@ -1061,9 +1060,8 @@ static void pipetunnelDefaultOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_co
     mutexUnlock(&state->pairs_lock);
 }
 
-static void pipetunnelDefaultOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void pipetunnelDefaultOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard             context;
     pipetunnel_state_t *state = pipeTunnelState(t);
     mutexLock(&state->pairs_lock);
     for (pipe_pair_t *pair = state->pairs; pair != NULL; pair = pair->next)
@@ -1137,21 +1135,14 @@ static void pipeDrainWorker(tunnel_t *t, wid_t wid)
     }
 }
 
-static void pipetunnelDefaultOnStop(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void pipetunnelDefaultOnStop(tunnel_t *t)
 {
     pipetunnel_state_t *state = pipeTunnelState(t);
-    discard             context;
     if (state->pairs != NULL)
     {
         LOGF("PipeTunnel: final stop reached with live cross-worker pairs");
         abortProgramNow(1);
     }
-}
-
-static void pipetunnelDefaultOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
-{
-    discard context;
-    pipeDrainWorker(t, wid);
 }
 
 tunnel_t *pipetunnelCreate(tunnel_t *child)
@@ -1185,7 +1176,7 @@ tunnel_t *pipetunnelCreate(tunnel_t *child)
     pt->onQuiesceRequest   = &pipetunnelDefaultOnQuiesceRequest;
     pt->onStop             = &pipetunnelDefaultOnStop;
     pt->onWorkerQuiesce    = &pipetunnelDefaultOnWorkerQuiesce;
-    pt->onWorkerStop       = &pipetunnelDefaultOnWorkerStop;
+    pt->onWorkerStop       = &pipeDrainWorker;
     pt->onDestroy          = &pipetunnelDestroy;
     return pt;
 }

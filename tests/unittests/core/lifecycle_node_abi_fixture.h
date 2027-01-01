@@ -21,10 +21,22 @@ typedef struct
     void (*destroy)(sbuf_t *);
 } lifecycle_node_fixture_host_t;
 
-enum
+enum lifecycle_fixture_stage_e
 {
-    kLifecycleNodeFixtureStageCount = 6,
+    kLifecycleFixtureQuiesceRequest = 1,
+    kLifecycleFixtureWorkerQuiesce,
+    kLifecycleFixtureQuiesceWait,
+    kLifecycleFixtureWorkerStop,
+    kLifecycleFixtureStop,
+    kLifecycleFixtureDestroy,
 };
+
+typedef struct
+{
+    enum lifecycle_fixture_stage_e stage;
+    wid_t                          wid;
+    uintptr_t                      thread;
+} lifecycle_fixture_event_t;
 
 typedef struct lifecycle_node_fixture_snapshot_s
 {
@@ -39,9 +51,6 @@ typedef struct lifecycle_node_fixture_snapshot_s
     unsigned int                packet_pauses, packet_resumes, packet_finishes;
     bool                        init_admitted, finish_retiring, cleanup_retiring;
     unsigned int                count;
-    unsigned int                stages[kLifecycleNodeFixtureStageCount];
-    ww_lifecycle_scope_e        scopes[kLifecycleNodeFixtureStageCount];
-    ww_lifecycle_close_policy_e close_policies[kLifecycleNodeFixtureStageCount];
-    wid_t                       worker_wids[2];
-    uintptr_t                   thread_tokens[kLifecycleNodeFixtureStageCount];
+    lifecycle_fixture_event_t   events[8]; // Four main hooks and two hooks per worker.
+    ww_lifecycle_context_t      destroy_context;
 } lifecycle_node_fixture_snapshot_t;

@@ -164,8 +164,8 @@ int main(void)
     require(raw_create_count == 1 && raw_bring_up_count == 1,
             "write-only RawSocket did not start exactly one raw writer");
 
-    rawsocketOnQuiesceRequest(t, wwLifecycleProcessShutdown());
-    rawsocketOnQuiesceWait(t, wwLifecycleProcessShutdown());
+    rawsocketOnQuiesceRequest(t);
+    rawsocketOnQuiesceWait(t);
     require(capture_call_count == 0, "write-only RawSocket executed capture-device shutdown code");
     require(raw_stop_request_count == 1 && raw_bring_down_count == 1,
             "write-only RawSocket did not stop its raw writer cleanly");

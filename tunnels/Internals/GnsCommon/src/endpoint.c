@@ -481,32 +481,28 @@ static void endpointCarrierFinish(tunnel_t *t, line_t *line)
     gnsSessionAbort(session, kGnsSessionAborted);
 }
 
-static void endpointOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void endpointOnQuiesceRequest(tunnel_t *t)
 {
-    discard                context;
     gns_endpoint_tstate_t *ts = tunnelGetState(t);
     quiescenceGateClose(&ts->port_admission);
 }
 
-static void endpointOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void endpointOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard                context;
     gns_endpoint_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
     for (gns_association_t *a = ts->associations[wid]; a != NULL; a = a->next)
         gnsSessionQuiesce(a->session);
 }
 
-static void endpointOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void endpointOnQuiesceWait(tunnel_t *t)
 {
-    discard                context;
     gns_endpoint_tstate_t *ts = tunnelGetState(t);
     quiescenceGateWaitQuiesced(&ts->port_admission, quiescenceGateYieldThread, NULL);
 }
 
-static void endpointOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void endpointOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard                context;
     gns_endpoint_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
     /* Shutdown does not wait for graceful deadlines. Each abort removes its entry and closes both attached slots. */

@@ -258,9 +258,8 @@ void halfduplexserverBeginServiceClose(tunnel_t *t, line_t *main, uint64_t deadl
     closeDrainBeginAt(&ls->close_drain, NULL, serviceCloseExpired, deadline_ms);
 }
 
-void halfduplexserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void halfduplexserverQuiesceDrains(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     halfduplexserver_tstate_t *ts     = tunnelGetState(t);
     halfduplexserver_worker_t *worker = &ts->workers[wid];
@@ -277,9 +276,8 @@ void halfduplexserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_co
     }
 }
 
-void halfduplexserverStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void halfduplexserverStopDrains(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     halfduplexserver_tstate_t *ts     = tunnelGetState(t);
     halfduplexserver_worker_t *worker = &ts->workers[wid];

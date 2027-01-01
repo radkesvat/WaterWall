@@ -2,9 +2,8 @@
 
 #include "loggers/network_logger.h"
 
-void testerserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void testerserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard                context;
     tunnel_chain_t        *chain = tunnelGetChain(t);
     if (chain == NULL || ! chain->finalized)
     {

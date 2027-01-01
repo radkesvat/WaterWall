@@ -267,10 +267,9 @@ static void testQuiescenceFence(void)
 
     quiescenceGateClose(&admission);
     gnsRequire(! quiescenceGateIsClosedAndQuiesced(&admission), "the callback left admission before posting its wake");
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    gnsRequire(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
+    gnsRequire(workerInstallApplicationQuiesceRequest(getWorker(0)) != kWorkerQuiesceRequestUnavailable,
                "the worker refused quiescence");
-    workerPerformQuiesce(getWorker(0), context);
+    workerPerformQuiesce(getWorker(0));
     quiescenceGateWaitQuiesced(&admission, releaseRacingWake, NULL);
     threadJoin(thread);
     gnsRequire(during.accepted == 1 && wakes == 0, "an admitted wake ran during worker quiescence");

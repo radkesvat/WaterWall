@@ -24,7 +24,6 @@ static void requireRetired(line_t *line, tunnel_t *tunnel, const char *message)
 
 static void destroyPair(void)
 {
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
     for (size_t i = 0; i < active->count_packets; ++i)
     {
         bufferpoolReuseBuffer(getWorkerBufferPool(0), active->queue[i].buffer);
@@ -38,7 +37,7 @@ static void destroyPair(void)
     tunnel_t *tunnels[] = {active->source, active->client, active->wire, active->server, active->service};
     for (unsigned i = 0; i < ARRAY_SIZE(tunnels); ++i)
     {
-        tunnels[i]->onDestroy(tunnels[i], context);
+        tunnels[i]->onDestroy(tunnels[i], wwLifecycleProcessShutdown());
     }
     for (unsigned i = 0; i < ARRAY_SIZE(active->nodes); ++i)
     {
@@ -50,16 +49,14 @@ static void destroyPair(void)
 
 static void requestPairStop(void)
 {
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    active->client->onQuiesceRequest(active->client, context);
-    active->server->onQuiesceRequest(active->server, context);
+    active->client->onQuiesceRequest(active->client);
+    active->server->onQuiesceRequest(active->server);
 }
 
 static void waitForPairProducers(void)
 {
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    active->client->onQuiesceWait(active->client, context);
-    active->server->onQuiesceWait(active->server, context);
+    active->client->onQuiesceWait(active->client);
+    active->server->onQuiesceWait(active->server);
 }
 
 /* Ordinary cases share a running loop. Close the fixture's own lines and
@@ -89,26 +86,24 @@ static void teardown(void)
  * closing dispatch, while its raw service timers are still observable. */
 static void quiescePairWorker(void)
 {
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
     worker_t                     *worker  = getWorker(0);
-    twfRequire(workerInstallApplicationQuiesceRequest(worker, context) != kWorkerQuiesceRequestUnavailable,
+    twfRequire(workerInstallApplicationQuiesceRequest(worker) != kWorkerQuiesceRequestUnavailable,
                "worker quiescence request failed");
     twfBeginWorkerQuiesce(worker);
     twfRequire(list_empty(&worker->loop->deferred), "dispatcher retained a protocol continuation");
-    active->client->onWorkerQuiesce(active->client, 0, context);
-    active->server->onWorkerQuiesce(active->server, 0, context);
+    active->client->onWorkerQuiesce(active->client, 0);
+    active->server->onWorkerQuiesce(active->server, 0);
     twfRequire(twfComponentTimers(worker->loop) == timers_at_start, "quiescence left a session timer attached");
-    workerPerformQuiesce(worker, context);
+    workerPerformQuiesce(worker);
 }
 
 static void drainPairWorker(void)
 {
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
     waitForPairProducers();
     twfRequire(workerRequestDrain(getWorker(0)), "worker drain refused");
-    workerPerformDrain(getWorker(0), context);
-    active->client->onWorkerStop(active->client, 0, context);
-    active->server->onWorkerStop(active->server, 0, context);
+    workerPerformDrain(getWorker(0));
+    active->client->onWorkerStop(active->client, 0);
+    active->server->onWorkerStop(active->server, 0);
     twfRequire(! active->app_finishes && ! active->carrier_finishes && ! active->transport_finishes &&
                    ! active->service_finishes,
                "worker drain called a normal Finish handler");

@@ -607,7 +607,7 @@ static void deliverPacket(void *device, sbuf_t *buffer, wid_t wid)
     bufferpoolReuseBuffer(getWorkerBufferPool(wid), buffer);
 }
 
-static void fixtureSetup(void)
+static void fixtureSetupBeforeCommit(void)
 {
     memoryZero(&fixture, sizeof(fixture));
     fixture.command_release_fd = -1;
@@ -623,8 +623,7 @@ static void fixtureSetup(void)
     GSTATE.masterpool_buffer_pools_medium = fixture.medium;
     GSTATE.masterpool_buffer_pools_small  = fixture.small;
     GSTATE.workers_count                  = kWorkers;
-    atomicStoreRelaxed(&GSTATE.workers_run_flag, true);
-    GSTATE.ram_profile = 1;
+    GSTATE.ram_profile                    = 1;
     testWorkerRegistryInstall(&fixture.registry);
     GSTATE.shortcut_buffer_pools = fixture.pools;
     GSTATE.shortcut_loops        = fixture.loops;
@@ -643,6 +642,14 @@ static void fixtureSetup(void)
         GSTATE.workers[wid].wios_pool = fixture.wio_pools[wid];
     }
     testWorkerBindWID(0);
+    GSTATE.application_shutdown = applicationShutdownCreate();
+    require(GSTATE.application_shutdown != NULL, "capture controller setup failed");
+}
+
+static void fixtureSetup(void)
+{
+    fixtureSetupBeforeCommit();
+    require(applicationShutdownCommitRuntime(), "capture runtime commit failed");
 }
 
 static void fixtureTeardown(void)
@@ -658,10 +665,11 @@ static void fixtureTeardown(void)
         if (fixture.queues[wid].peer >= 0)
             close(fixture.queues[wid].peer);
     }
+    applicationShutdownDestroy();
+    GSTATE.application_shutdown = NULL;
     testWorkerUnbindWID();
     testWorkerRegistryRestore(&fixture.registry);
-    GSTATE.workers_count = 0;
-    atomicStoreRelaxed(&GSTATE.workers_run_flag, false);
+    GSTATE.workers_count                  = 0;
     GSTATE.shortcut_buffer_pools          = NULL;
     GSTATE.shortcut_loops                 = NULL;
     GSTATE.shortcut_wios_pools            = NULL;
@@ -1788,8 +1796,7 @@ static void testPreparedStorageBudget(void)
 
 static void testActiveStartupCommandService(bool limited_capacity)
 {
-    fixtureSetup();
-    atomicStoreRelaxed(&GSTATE.workers_run_flag, false);
+    fixtureSetupBeforeCommit();
     capture_device_t *device = createReader(1, limited_capacity ? 1 : 512);
     require(startReader(device), "startup service could not queue worker activation");
     const unsigned packets = 3;
@@ -1823,7 +1830,15 @@ static void testActiveStartupCommandService(bool limited_capacity)
                     fixture.verdicts[2] == NF_DROP,
                 "startup capacity refusal failed to retain its bounded native input");
 
-    atomicStoreRelaxed(&GSTATE.workers_run_flag, true);
+    /* The coordinator must yield at commit even if the worker has yet to
+     * install its watcher. */
+    const unsigned reads = fixture.queues[0].reads, posts = fixture.post_count;
+    require(applicationShutdownCommitRuntime(), "startup service runtime commit failed");
+    fixture.coordinator = true;
+    captureReaderService(device);
+    fixture.coordinator = false;
+    require(fixture.queues[0].reads == reads && fixture.post_count == posts,
+            "coordinator serviced a worker-owned queue after commit");
     runMessage(0);
     require(fixture.deliveries[1] == 0, "reader activation bypassed the already queued foreign delivery");
     runMessages();
@@ -2050,8 +2065,7 @@ static void testOpaqueRetryKeepsDestination(void)
 
 static void testCoordinatorFailureDiscardsOtherLane(void)
 {
-    fixtureSetup();
-    atomicStoreRelaxed(&GSTATE.workers_run_flag, false);
+    fixtureSetupBeforeCommit();
     capture_device_t *device = createReader(kWorkers, 1);
     holdOutputCredits(device->reader_session, 1);
     fixture.track_buffers = true;

@@ -25,9 +25,9 @@ enum
 WW_EXPORT void      preconnectserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t *preconnectserverTunnelCreate(node_t *node);
 
-void preconnectserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void preconnectserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void preconnectserverTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
+void preconnectserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
+void preconnectserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
+void preconnectserverTunnelOnStop(tunnel_t *t);
 
 void preconnectserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 input_result_t preconnectserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);

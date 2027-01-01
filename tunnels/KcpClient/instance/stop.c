@@ -2,16 +2,14 @@
 
 #include "loggers/network_logger.h"
 
-void kcpclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+void kcpclientTunnelOnQuiesceRequest(tunnel_t *t)
 {
-    discard             context;
     kcpclient_tstate_t *ts = tunnelGetState(t);
     atomicStoreRelaxed(&ts->stopping, true);
 }
 
-void kcpclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void kcpclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard             context;
     kcpclient_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
     assert(wloopIsQuiescing(getWorkerLoop(wid)));
@@ -19,9 +17,8 @@ void kcpclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
         kcpSessionDisarmTimer(s->engine);
 }
 
-void kcpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void kcpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard             context;
     kcpclient_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
     while (ts->sessions[wid] != NULL)

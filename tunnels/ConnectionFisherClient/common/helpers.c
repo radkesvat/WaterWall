@@ -213,9 +213,8 @@ void connectionfisherclientProgress(tunnel_t *t, line_t *line)
         connectionfisherclientScheduleUploadDrain(ls);
 }
 
-void connectionfisherclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void connectionfisherclientQuiesceDrains(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     connectionfisherclient_tstate_t *ts     = tunnelGetState(t);
     connectionfisherclient_worker_t *worker = &ts->workers[wid];
@@ -224,9 +223,8 @@ void connectionfisherclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecy
         closeDrainCancelTimer(drain);
 }
 
-void connectionfisherclientStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void connectionfisherclientStopDrains(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     connectionfisherclient_tstate_t *ts     = tunnelGetState(t);
     connectionfisherclient_worker_t *worker = &ts->workers[wid];

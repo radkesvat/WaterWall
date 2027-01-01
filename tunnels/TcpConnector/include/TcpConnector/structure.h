@@ -70,7 +70,7 @@ WW_EXPORT tunnel_t *tcpconnectorTunnelCreate(node_t *node);
 
 bool tcpconnectorTunnelDescribe(tunnel_t *t, topology_t *graph);
 void tcpconnectorTunnelOnStart(tunnel_t *t);
-void tcpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void tcpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 
 void           tcpconnectorTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void           tcpconnectorTunnelUpstreamFinish(tunnel_t *t, line_t *l);
@@ -82,4 +82,4 @@ local_idle_table_t *tcpconnectorTryEnsureLineIdleTable(tcpconnector_tstate_t *ts
 
 bool tcpconnectorApplyFreeBindRandomDestIp(address_context_t *dest_ctx, uint64_t outbound_ip_range);
 void tcpconnectorOnOutBoundConnected(wio_t *upstream_io);
-void tcpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void tcpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);

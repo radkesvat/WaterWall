@@ -93,7 +93,6 @@ typedef struct ww_global_state_s
     uint8_t              flag_openssl_initialized : 1;
     uint8_t              flag_libsodium_initialized : 1;
     uint8_t              flag_lwip_initialized : 1;
-    atomic_bool          workers_run_flag; // main thread sets this to true when it started its loop
 
     // Published by a TunDevice in system-route mode before worker traffic runs.
     // Outbound connector sockets use this to pin WaterWall's own egress to the
@@ -456,12 +455,8 @@ static inline wid_t getNextDistributionWID(void)
  */
 WW_EXPORT void runMainThread(void);
 
-/*!
- * @brief Exits the main thread.
- *
- * This function exits the main thread
- */
-WW_EXPORT void finishGlobalState(const application_shutdown_snapshot_t *snapshot);
+/** Destroy global resources and exit with the controller's frozen status. */
+WW_EXPORT void finishGlobalState(int exit_code);
 
 /* Main thread, outside dispatch. Claim an accepted request and run cleanup
  * through the application finalizer. Only the successful caller may proceed

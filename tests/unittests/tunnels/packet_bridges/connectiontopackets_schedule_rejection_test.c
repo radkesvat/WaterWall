@@ -207,8 +207,7 @@ static void casePacketInit(bool refuse_second)
         tosPumpWorker(&env, 0);
         twfRequire(trace.next_init == 1, "CTP missed or repeated the first worker's Init");
     }
-    const ww_lifecycle_context_t *context = refuse_second ? wwLifecycleStartupRollback() : wwLifecycleProcessShutdown();
-    ctpTunnelOnQuiesceRequest(ctp, context);
+    ctpTunnelOnQuiesceRequest(ctp);
     if (! refuse_second)
     {
         tosPumpWorker(&env, 1);
@@ -584,10 +583,10 @@ static void caseStopOrdering(bool node_first)
     sbufSetLength(buf, 19);
     tunnelNextUpstreamPayload(fixture.prev, fixture.line, buf);
     twfRequire(tunnelInputBytes(fixture.ctp, fixture.line, true) == 19, "pending setup failed");
-    ctpTunnelOnQuiesceRequest(fixture.ctp, wwLifecycleProcessShutdown());
+    ctpTunnelOnQuiesceRequest(fixture.ctp);
     if (node_first)
     {
-        ctpTunnelOnWorkerStop(fixture.ctp, 0, wwLifecycleProcessShutdown());
+        ctpTunnelOnWorkerStop(fixture.ctp, 0);
         twfRequire(ls->tcp_pcb == NULL && ls->tunnel == fixture.ctp, "node drain lost borrowed state");
         twfRequire(tunnelInputBytes(fixture.ctp, fixture.line, true) == 19,
                    "node drain released source-owned pending lifetime");
@@ -602,7 +601,7 @@ static void caseStopOrdering(bool node_first)
     lineUnref(fixture.line);
     fixture.line = NULL;
     if (! node_first)
-        ctpTunnelOnWorkerStop(fixture.ctp, 0, wwLifecycleProcessShutdown());
+        ctpTunnelOnWorkerStop(fixture.ctp, 0);
     twfRequireEqualU32(ctpTcpPcbUsed(), baseline, "stop order retained PCB");
     ctpFixtureTeardown(&fixture);
 }
@@ -941,7 +940,7 @@ static void caseUdpTasksAfterQuiesceRequest(void)
     ctp_lstate_t *ls = lineGetState(f.line, f.ctp);
     ls->connected    = true;
     lineRef(f.line);
-    ctpTunnelOnQuiesceRequest(f.ctp, wwLifecycleProcessShutdown());
+    ctpTunnelOnQuiesceRequest(f.ctp);
     runBridgeTask(f.ctp, f.line, ctpEstablishedTask);
     runBridgeDelivery(f.ctp, f.line, ctpDeliverPayloadTask, bufferpoolGetSmallBuffer(f.env.pool));
     twfRequire(! f.trace.prev_est && ! f.trace.prev_payload && lineCanStartWork(f.line, f.ctp),

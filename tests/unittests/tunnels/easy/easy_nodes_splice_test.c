@@ -244,11 +244,10 @@ int main(void)
         testBridgeSplice(splice);
     }
     worker_t                     *worker  = getWorker(0);
-    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    easyRequire(workerInstallApplicationQuiesceRequest(worker, context) != kWorkerQuiesceRequestUnavailable, "quiesce");
-    workerPerformQuiesce(worker, context);
+    easyRequire(workerInstallApplicationQuiesceRequest(worker) != kWorkerQuiesceRequestUnavailable, "quiesce");
+    workerPerformQuiesce(worker);
     easyRequire(workerRequestDrain(worker), "request drain");
-    workerPerformDrain(worker, context);
+    workerPerformDrain(worker);
     easyRequire(workerRequestTeardown(worker), "request teardown");
     workerPerformTeardown(worker);
     destroyGlobalState();

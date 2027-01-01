@@ -1,7 +1,6 @@
 add_library(QuicClient STATIC
   instance/create.c
   instance/node.c
-  instance/stop.c
   instance/destroy.c
 )
 target_include_directories(QuicClient PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -24,17 +24,16 @@ static inline void enetRuntimeStart(void)
     init.dns_logger_data.log_level      = log_off;
     enetRequire(wwStartupSucceeded(createGlobalState(init)), "worker runtime construction failed");
     atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_release);
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+    enetRequire(applicationShutdownCommitRuntime(), "runtime commit failed");
 }
 
 static inline void enetRuntimeStop(void)
 {
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    enetRequire(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
+    enetRequire(workerInstallApplicationQuiesceRequest(getWorker(0)) != kWorkerQuiesceRequestUnavailable,
                 "worker quiescence failed");
-    workerPerformQuiesce(getWorker(0), context);
+    workerPerformQuiesce(getWorker(0));
     enetRequire(workerRequestDrain(getWorker(0)), "worker drain refused");
-    workerPerformDrain(getWorker(0), context);
+    workerPerformDrain(getWorker(0));
     enetRequire(workerRequestTeardown(getWorker(0)), "worker teardown refused");
     workerPerformTeardown(getWorker(0));
     destroyGlobalState();

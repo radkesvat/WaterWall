@@ -1168,7 +1168,7 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
         else
         {
             if (settlement == 4)
-                ptcTunnelOnQuiesceRequest(fixture.ptc, wwLifecycleProcessShutdown());
+                ptcTunnelOnQuiesceRequest(fixture.ptc);
             output_callback(&fixture.env.worker, fixture.ptc, output_buffer, output_metadata);
             if (delayed)
             {
@@ -1177,7 +1177,7 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
                 if (settlement == 6)
                     epoch++;
                 if (settlement == 7)
-                    ptcTunnelOnQuiesceRequest(fixture.ptc, wwLifecycleProcessShutdown());
+                    ptcTunnelOnQuiesceRequest(fixture.ptc);
                 for (unsigned i = 0; i < 4; ++i)
                     discard wloopProcessEvents(fixture.env.loop, 0);
                 twfRequire(! wloopDeferPending(&route.output_wake) && route.output_count == 0 &&
@@ -1189,7 +1189,7 @@ static void casePacketOutput(bool certified, unsigned settlement, bool chained, 
     twfRequire(output_deliveries == ((certified || settlement == 0 || settlement == 5) ? 1 : 0),
                "wrong delivery count");
     twfRequireNoLeakedBuffers();
-    ptcTunnelOnQuiesceRequest(fixture.ptc, wwLifecycleProcessShutdown());
+    ptcTunnelOnQuiesceRequest(fixture.ptc);
     enterEngine();
     twfRequire(ptcNetifOutput(&netif, &head, NULL) == ERR_IF, "PTC accepted output after quiesce request");
     leaveEngine();

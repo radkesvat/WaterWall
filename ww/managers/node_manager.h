@@ -5,6 +5,7 @@
  */
 
 #include "cJSON.h"
+#include "lifecycle.h"
 #include "node_builder/config_file.h"
 #include "node_builder/node_library.h"
 #include "startup.h"
@@ -107,9 +108,12 @@ ww_startup_result_t nodemanagerStartConfigs(void);
  * Each pass runs once. Each worker separately quiesces its local resources
  * after its loop and dispatcher have closed ordinary admission.
  */
-void nodemanagerQuiesceRequest(const ww_lifecycle_context_t *context);
-void nodemanagerQuiesceWorker(wid_t wid, const ww_lifecycle_context_t *context);
-void nodemanagerQuiesceWait(const ww_lifecycle_context_t *context);
+void nodemanagerQuiesceRequest(void);
+void nodemanagerQuiesceWorker(wid_t wid);
+void nodemanagerQuiesceWait(void);
+
+/* The first Stop copies the owner's context for onDestroy. Instances
+ * destroyed before Stop use startup rollback. */
 void nodemanagerStop(const ww_lifecycle_context_t *context);
 
 /**
@@ -120,7 +124,7 @@ void nodemanagerStop(const ww_lifecycle_context_t *context);
  *
  * @param wid Worker whose local tunnel resources should be stopped.
  */
-void nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context_t *context);
+void nodemanagerStopWorkerResources(wid_t wid);
 
 /**
  * @brief Get global node manager state pointer.

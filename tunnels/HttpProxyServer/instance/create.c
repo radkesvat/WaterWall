@@ -40,6 +40,6 @@ tunnel_t *httpproxyserverTunnelCreate(node_t *node)
         t->onDescribe = httpproxyserverTunnelDescribe;
     return t;
 fail:
-    httpproxyserverTunnelDestroy(t, NULL);
+    httpproxyserverTunnelDestroy(t, wwLifecycleStartupRollback());
     return NULL;
 }

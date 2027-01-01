@@ -85,9 +85,8 @@ void speedlimitFinish(tunnel_t *tunnel, line_t *line, bool upstream)
         tunnelPrevDownstreamFinish(tunnel, line);
 }
 
-void speedlimitTunnelWorkerQuiesce(tunnel_t *tunnel, wid_t wid, const ww_lifecycle_context_t *context)
+void speedlimitTunnelWorkerQuiesce(tunnel_t *tunnel, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     // WW has canceled all normal pacing wakes. Only the packet line owns private timers.
     line_t *packet = tunnelchainGetWorkerPacketLine(tunnelGetChain(tunnel), wid);
@@ -100,9 +99,8 @@ void speedlimitTunnelWorkerQuiesce(tunnel_t *tunnel, wid_t wid, const ww_lifecyc
     trafficshaperQuiesce(&state->down);
 }
 
-void speedlimitTunnelWorkerStop(tunnel_t *tunnel, wid_t wid, const ww_lifecycle_context_t *context)
+void speedlimitTunnelWorkerStop(tunnel_t *tunnel, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     line_t *packet = tunnelchainGetWorkerPacketLine(tunnelGetChain(tunnel), wid);
     if (packet != NULL)

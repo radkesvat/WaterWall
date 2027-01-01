@@ -1,7 +1,7 @@
 /*
  * Covers: shutdown manager.
  * Cases: process shutdown scenarios, admission while owners are publishing,
- * worker exit before join, wake and spawn rollback, and finalization.
+ * worker exit before join, startup publication and rollback, and finalization.
  * CTest: waterwall.shutdown_manager_unit
  * Organization: Subprocess scenarios and handoff races share the coordinator event trace and crash-safe
  * status oracle. They stay together so admission, degraded handoff and finalization are checked against
@@ -26,6 +26,7 @@
  */
 
 #include "wloop_internal.h"
+#include "worker_messages.h"
 
 #include "test_assert.h"
 
@@ -55,7 +56,6 @@ typedef struct
     uint8_t  handoff_reported_failure;
     uint8_t  workers_stopped;
     uint8_t  lwip_stopped;
-    uint8_t  spontaneous_failure_context;
     uint8_t  spontaneous_failure_admission_closed;
     uint8_t  spontaneous_failure_reason;
 } shutdown_report_t;
@@ -75,6 +75,7 @@ typedef enum
     kScenarioAdmittedTimers,
     kScenarioExitBarrier,
     kScenarioSingleWorker,
+    kScenarioStopBeforeCommit,
     kScenarioPartialSpawn
 } scenario_t;
 
@@ -95,6 +96,7 @@ static uint8_t     probe_mutex_acquired;
 static uint8_t     unwind_target;
 static wthread_t   poster_thread;
 static bool        poster_thread_valid;
+static unsigned    canceled_startup_messages;
 
 typedef struct paused_timer_install_s
 {
@@ -268,11 +270,29 @@ int __wrap_close(int fd)
     return __real_close(fd);
 }
 
+static bool sameCleanup(ww_lifecycle_context_t actual, const ww_lifecycle_context_t *expected)
+{
+    return actual.scope == expected->scope && actual.close_policy == expected->close_policy;
+}
+
+static void requireSelectedCleanup(const ww_lifecycle_context_t *expected)
+{
+    ww_lifecycle_context_t context;
+    require(applicationShutdownGetSelectedContext(&context) && sameCleanup(context, expected),
+            "controller selected the wrong cleanup scope or close policy");
+}
+
 /* Late non-owning observer; all component and worker shutdown has completed. */
 static void reportingExitCallback(void *userdata, int signum)
 {
     discard userdata;
     discard signum;
+
+    const bool rollback = child_scenario == kScenarioPartialSpawn || child_scenario == kScenarioStopBeforeCommit;
+    require(applicationShutdownRuntimeCommitted() == ! rollback, "worker publication changed during shutdown");
+    requireSelectedCleanup(rollback ? wwLifecycleStartupRollback() : wwLifecycleProcessShutdown());
+    if (child_scenario == kScenarioStopBeforeCommit)
+        require(canceled_startup_messages == 1, "rollback did not cancel the accepted startup message exactly once");
 
     if (child_scenario == kScenarioDuplicateRequests)
     {
@@ -334,9 +354,6 @@ static void reportingExitCallback(void *userdata, int signum)
     if (child_scenario == kScenarioSpontaneousWorkerFailure)
     {
         worker_t *failed_worker = getWorker(1);
-        report.spontaneous_failure_context =
-            (uint8_t) (failed_worker->lifecycle_context_set &&
-                       failed_worker->lifecycle_context.scope == kWwLifecycleProcessShutdown);
         report.spontaneous_failure_admission_closed =
             (uint8_t) ! atomicLoadRelaxed(&failed_worker->message_admission_open);
         report.spontaneous_failure_reason =
@@ -376,6 +393,7 @@ static void firstRequestEventCB(wevent_t *ev)
 {
     discard ev;
 
+    require(applicationShutdownRuntimeCommitted(), "worker entered normal dispatch before runtime publication");
     discard waitForBool(&requesters_released, kWaitTimeoutMs);
     synchronizeRequesters();
 
@@ -635,6 +653,24 @@ static void joinPosterThread(void)
     }
 }
 
+static void unexpectedStartupMessage(void *worker, void *arg1, void *arg2, void *arg3)
+{
+    discard worker;
+    discard arg1;
+    discard arg2;
+    discard arg3;
+    require(false, "startup rollback dispatched a queued message");
+}
+
+static void cancelStartupMessage(void *arg1, void *arg2, void *arg3, worker_message_cancel_reason_e reason)
+{
+    discard arg1;
+    discard arg2;
+    discard arg3;
+    require(reason == kWorkerMessageCancelQuiesced, "startup work survived until final queue teardown");
+    ++canceled_startup_messages; // Read by the observer only after worker 1 joins.
+}
+
 static ww_construction_data_t childConstructionData(void)
 {
     static char child_log_level[] = "FATAL";
@@ -662,6 +698,7 @@ _Noreturn static void runChild(scenario_t scenario, int report_fd)
     if (scenario == kScenarioSingleWorker)
         data.workers_count = 1;
     const ww_startup_result_t startup = createGlobalState(data);
+    require(! applicationShutdownRuntimeCommitted(), "construction released workers before startup completed");
     if (scenario == kScenarioPartialSpawn)
     {
         // Worker 1 must still run owner cleanup. The failed slot and all
@@ -679,9 +716,9 @@ _Noreturn static void runChild(scenario_t scenario, int report_fd)
         registerAtExitCallBack(reportingExitCallback, NULL);
         require(signalmanagerArbitrateStartupFailure(startup.exit_code) != kApplicationShutdownRequestUnavailable,
                 "partial startup could not request rollback");
-        ww_lifecycle_context_t context;
-        require(applicationShutdownGetSelectedContext(&context) && context.scope == kWwLifecycleStartupRollback,
-                "spawn failure did not select startup rollback");
+        requireSelectedCleanup(wwLifecycleStartupRollback());
+        require(! applicationShutdownCommitRuntime() && ! applicationShutdownRuntimeCommitted(),
+                "partial startup released a spawned worker after rollback was requested");
         applicationShutdownCoordinate();
         _Exit(73);
     }
@@ -693,6 +730,16 @@ _Noreturn static void runChild(scenario_t scenario, int report_fd)
 
     switch (scenario)
     {
+    case kScenarioStopBeforeCommit:
+        // A queued startup message belongs to worker 1 even when startup never releases its loop.
+        require(sendWorkerMessageForceQueueWithCleanup(
+                    1, unexpectedStartupMessage, cancelStartupMessage, NULL, NULL, NULL) ==
+                    kWorkerMessageSubmitAccepted,
+                "worker refused the startup message");
+        require(requestProgramShutdown(0), "failed to request shutdown before runtime commit");
+        runMainThread();
+        _Exit(74);
+
     case kScenarioTwoWorkers:
     case kScenarioErrorThenSuccess:
     case kScenarioSuccessThenError:
@@ -922,9 +969,9 @@ static void testHandoffFailure(void)
 
 typedef struct finalization_race_s
 {
-    atomic_bool                     start;
-    application_shutdown_snapshot_t snapshot;
-    bool                            finalized;
+    atomic_bool start;
+    int         exit_code;
+    bool        finalized;
 } finalization_race_t;
 
 typedef struct request_race_s
@@ -1028,7 +1075,7 @@ static void *finalizeMain(void *userdata)
     {
         YIELD_THREAD();
     }
-    race->finalized = applicationShutdownBeginFinalizing(&race->snapshot);
+    race->finalized = applicationShutdownBeginFinalizing(&race->exit_code);
     return NULL;
 }
 
@@ -1049,18 +1096,16 @@ static void requirePhaseRejected(application_shutdown_phase_e phase)
             "the ordinary phase advance allowed an invalid shutdown transition");
 }
 
-static bool sameCleanup(ww_lifecycle_context_t actual, const ww_lifecycle_context_t *expected)
-{
-    return actual.scope == expected->scope && actual.close_policy == expected->close_policy;
-}
-
 static void claimShutdown(const ww_lifecycle_context_t *expected)
 {
     ww_lifecycle_context_t context;
-    require(applicationShutdownGetSelectedContext(&context) && sameCleanup(context, expected) &&
-                sameCleanup(getWorker(0)->lifecycle_context, expected),
-            "worker 0 and the request selected different cleanup");
+    requireSelectedCleanup(expected);
+    require(workerGetLifecycle(getWorker(0)) == kWorkerLifecycleQuiesceRequested &&
+                wloopQuiesceRequested(getWorker(0)->loop),
+            "accepted shutdown did not install worker 0's durable stop");
     require(! applicationShutdownCommitRuntime(), "runtime committed after an accepted request");
+    require(applicationShutdownRuntimeCommitted() == (expected->scope == kWwLifecycleProcessShutdown),
+            "a rejected commit changed worker publication");
     require(applicationShutdownBeginCoordination(&context) && sameCleanup(context, expected) &&
                 applicationShutdownGetPhase() == kApplicationShutdownClosingAdmissions,
             "claim did not start closing admissions with the selected cleanup");
@@ -1074,6 +1119,19 @@ static void advanceToWorkerDestruction(void)
     applicationShutdownAdvancePhase(kApplicationShutdownDrainingWorkers);
     applicationShutdownAdvancePhase(kApplicationShutdownStoppingComponents);
     applicationShutdownAdvancePhase(kApplicationShutdownDestroyingWorkers);
+}
+
+/* No loop thread runs in this handoff fixture. All racing callers have joined. */
+static void resetHandoffFixture(worker_t *worker)
+{
+    applicationShutdownDestroy();
+    atomicStoreRelaxed(&worker->lifecycle, kWorkerLifecycleInitialized);
+    atomicStoreRelaxed(&worker->message_admission_open, true);
+    atomicStoreRelaxed(&worker->loop->stop_requested, false);
+    worker->loop->wakeup_pending = false;
+    GSTATE.application_shutdown  = applicationShutdownCreate();
+    require(GSTATE.application_shutdown != NULL && ! applicationShutdownRuntimeCommitted(),
+            "could not recreate an uncommitted shutdown controller");
 }
 
 static void testDurableDegradedRequestAndFinalization(void)
@@ -1131,8 +1189,8 @@ static void testDurableDegradedRequestAndFinalization(void)
             "a repeated request replaced the first accepted reason");
     requirePhaseRejected(kApplicationShutdownClosingAdmissions);
     claimShutdown(wwLifecycleStartupRollback());
-    application_shutdown_snapshot_t snapshot;
-    require(! applicationShutdownBeginFinalizing(&snapshot), "result froze before worker destruction");
+    int exit_code;
+    require(! applicationShutdownBeginFinalizing(&exit_code), "result froze before worker destruction");
     requirePhaseRejected(kApplicationShutdownDrainingWorkers);
     advanceToWorkerDestruction();
     requirePhaseRejected(kApplicationShutdownStoppingComponents);
@@ -1152,41 +1210,22 @@ static void testDurableDegradedRequestAndFinalization(void)
             "failed to join finalization race threads");
 
     require(race.finalized, "the legal finalization transition was rejected");
-    require(race.snapshot.reason == kApplicationShutdownReasonProgrammatic,
+    require(applicationShutdownGetReason() == kApplicationShutdownReasonProgrammatic,
             "finalization changed the primary request reason");
-    require(sameCleanup(race.snapshot.cleanup_context, wwLifecycleStartupRollback()),
-            "finalization changed rollback scope or close policy");
-    require(race.snapshot.exit_code == 0 || race.snapshot.exit_code == 7,
-            "finalization captured an invalid exit status");
-    require(applicationShutdownGetExitCode() == race.snapshot.exit_code,
-            "status changed after the finalization snapshot froze it");
+    requireSelectedCleanup(wwLifecycleStartupRollback());
+    require(race.exit_code == 0 || race.exit_code == 7, "finalization captured an invalid exit status");
+    require(applicationShutdownGetExitCode() == race.exit_code, "status changed after finalization froze it");
 
-    applicationShutdownDestroy();
-
-    atomicStoreRelaxed(&workers[0].lifecycle, kWorkerLifecycleInitialized);
-    atomicStoreRelaxed(&workers[0].message_admission_open, true);
-    workers[0].lifecycle_context_set = false;
-    atomicStoreRelaxed(&loop.stop_requested, false);
-    loop.wakeup_pending         = false;
-    GSTATE.application_shutdown = applicationShutdownCreate();
-    require(GSTATE.application_shutdown != NULL, "failed to recreate the controller race fixture");
+    resetHandoffFixture(&workers[0]);
     require(applicationShutdownAcceptSignal(SIGTERM) == kApplicationShutdownRequestAcceptedWakeDegraded,
             "a pre-commit signal request was not accepted");
     require(applicationShutdownGetReason() == kApplicationShutdownReasonSignal,
             "a pre-commit signal changed its diagnostic origin");
-    require(applicationShutdownGetSelectedContext(&selected_context) &&
-                selected_context.scope == kWwLifecycleStartupRollback,
-            "a pre-commit signal did not select StartupRollback");
-    applicationShutdownDestroy();
+    requireSelectedCleanup(wwLifecycleStartupRollback());
 
-    atomicStoreRelaxed(&workers[0].lifecycle, kWorkerLifecycleInitialized);
-    atomicStoreRelaxed(&workers[0].message_admission_open, true);
-    workers[0].lifecycle_context_set = false;
-    atomicStoreRelaxed(&loop.stop_requested, false);
-    loop.wakeup_pending         = false;
-    GSTATE.application_shutdown = applicationShutdownCreate();
-    require(GSTATE.application_shutdown != NULL, "failed to recreate the post-commit controller fixture");
-    require(applicationShutdownCommitRuntime(), "the controller refused an uncontended runtime commit");
+    resetHandoffFixture(&workers[0]);
+    require(applicationShutdownCommitRuntime() && applicationShutdownRuntimeCommitted(),
+            "an uncontended runtime commit did not release workers");
     require(! applicationShutdownGetSelectedContext(&selected_context),
             "runtime commit alone selected a cleanup context");
 
@@ -1214,24 +1253,18 @@ static void testDurableDegradedRequestAndFinalization(void)
             "the raced controller did not preserve the first accepted reason");
     claimShutdown(wwLifecycleProcessShutdown());
     advanceToWorkerDestruction();
-    require(applicationShutdownBeginFinalizing(&snapshot) && snapshot.exit_code == 0 &&
-                sameCleanup(snapshot.cleanup_context, wwLifecycleProcessShutdown()) &&
-                snapshot.reason == request_races[accepted_index].reason,
+    require(applicationShutdownBeginFinalizing(&exit_code) && exit_code == 0 &&
+                applicationShutdownGetReason() == request_races[accepted_index].reason,
             "finalization lost the selected shutdown result");
-    applicationShutdownRecordFailure(7, kApplicationShutdownReasonWorkerFailure);
-    require(applicationShutdownGetExitCode() == 0 && applicationShutdownGetReason() == snapshot.reason &&
-                ! applicationShutdownBeginFinalizing(&snapshot) &&
+    requireSelectedCleanup(wwLifecycleProcessShutdown());
+    applicationShutdownRecordSubsystemFailure();
+    require(applicationShutdownGetExitCode() == 0 &&
+                applicationShutdownGetReason() == request_races[accepted_index].reason &&
+                ! applicationShutdownBeginFinalizing(&exit_code) &&
                 applicationShutdownGetPhase() == kApplicationShutdownFinalizing,
             "a late failure or second finalization changed a frozen success");
 
-    applicationShutdownDestroy();
-    atomicStoreRelaxed(&workers[0].lifecycle, kWorkerLifecycleInitialized);
-    atomicStoreRelaxed(&workers[0].message_admission_open, true);
-    workers[0].lifecycle_context_set = false;
-    atomicStoreRelaxed(&loop.stop_requested, false);
-    loop.wakeup_pending         = false;
-    GSTATE.application_shutdown = applicationShutdownCreate();
-    require(GSTATE.application_shutdown != NULL, "failed to recreate the publication-race controller fixture");
+    resetHandoffFixture(&workers[0]);
 
     publication_race_t publication_race;
     memoryZero(&publication_race, sizeof(publication_race));
@@ -1247,8 +1280,8 @@ static void testDurableDegradedRequestAndFinalization(void)
             "failed to start the first publication requester");
     require(waitForBool(&publication_race.paused, kWaitTimeoutMs),
             "the first publication requester did not reach the transaction seam");
-    require(workerGetLifecycle(&workers[0]) == kWorkerLifecycleQuiesceRequested && workers[0].lifecycle_context_set,
-            "worker 0 was not installed before request publication");
+    require(workerGetLifecycle(&workers[0]) == kWorkerLifecycleQuiesceRequested && wloopQuiesceRequested(&loop),
+            "worker 0 and its loop had no durable stop before request publication");
 
     require(pthread_create(&second_publication_thread, NULL, secondPublicationRequester, &publication_race) == 0,
             "failed to start the second publication requester");
@@ -1266,14 +1299,7 @@ static void testDurableDegradedRequestAndFinalization(void)
                 publication_race.second_result == kApplicationShutdownRequestAlreadyAccepted,
             "the serialized publication race returned invalid request results");
 
-    applicationShutdownDestroy();
-    atomicStoreRelaxed(&workers[0].lifecycle, kWorkerLifecycleInitialized);
-    atomicStoreRelaxed(&workers[0].message_admission_open, true);
-    workers[0].lifecycle_context_set = false;
-    atomicStoreRelaxed(&loop.stop_requested, false);
-    loop.wakeup_pending         = false;
-    GSTATE.application_shutdown = applicationShutdownCreate();
-    require(GSTATE.application_shutdown != NULL, "failed to recreate the commit-race controller fixture");
+    resetHandoffFixture(&workers[0]);
 
     commit_request_race_t commit_race;
     memoryZero(&commit_race, sizeof(commit_race));
@@ -1289,18 +1315,13 @@ static void testDurableDegradedRequestAndFinalization(void)
             "failed to join the commit/request race threads");
     require(commit_race.request_result == kApplicationShutdownRequestAcceptedWakeDegraded,
             "the commit/request race did not accept its first request");
-    require(applicationShutdownGetSelectedContext(&selected_context),
-            "the commit/request race did not select a lifecycle context");
-    if (commit_race.commit_result)
-    {
-        require(selected_context.scope == kWwLifecycleProcessShutdown,
-                "commit-winning request race did not select ProcessShutdown");
-    }
-    else
-    {
-        require(selected_context.scope == kWwLifecycleStartupRollback,
-                "request-winning commit race did not select StartupRollback");
-    }
+    require(applicationShutdownRuntimeCommitted() == commit_race.commit_result,
+            "commit/request race published a different result to workers");
+    applicationShutdownRecordSubsystemFailure();
+    require(applicationShutdownGetExitCode() == 1 &&
+                applicationShutdownGetReason() == kApplicationShutdownReasonProgrammatic,
+            "subsystem failure did not raise success while retaining the accepted origin");
+    requireSelectedCleanup(commit_race.commit_result ? wwLifecycleProcessShutdown() : wwLifecycleStartupRollback());
 
     applicationShutdownDestroy();
     contvarDestroy(&workers[0].control_condition);
@@ -1331,6 +1352,10 @@ int main(void)
     result = runScenario(kScenarioPartialSpawn);
     checkCommonInvariants(&result, "partial worker startup");
     expectExitStatus(&result, 1, "partial worker startup");
+
+    result = runScenario(kScenarioStopBeforeCommit);
+    checkCommonInvariants(&result, "pre-commit worker cancellation");
+    expectExitStatus(&result, 0, "pre-commit worker cancellation");
 
     // 2. A non-zero worker reports an error; cleanup still runs.
     result = runScenario(kScenarioWorkerError);
@@ -1379,8 +1404,6 @@ int main(void)
 
     result = runScenario(kScenarioSpontaneousWorkerFailure);
     checkCommonInvariants(&result, "spontaneous worker failure");
-    require(result.first.spontaneous_failure_context,
-            "spontaneous worker failure did not install ProcessShutdown context");
     require(result.first.spontaneous_failure_admission_closed, "spontaneous worker failure retained message admission");
     require(result.first.spontaneous_failure_reason, "spontaneous worker failure did not select WorkerFailure origin");
     expectExitStatus(&result, 1, "spontaneous worker failure");

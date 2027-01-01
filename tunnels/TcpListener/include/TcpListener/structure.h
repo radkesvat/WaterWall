@@ -36,9 +36,9 @@ WW_EXPORT void         tcplistenerTunnelDestroy(tunnel_t *t, const ww_lifecycle_
 WW_EXPORT tunnel_t    *tcplistenerTunnelCreate(node_t *node);
 
 void tcplistenerTunnelOnStart(tunnel_t *t);
-void tcplistenerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void tcplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void tcplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void tcplistenerTunnelOnQuiesceRequest(tunnel_t *t);
+void tcplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
+void tcplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 
 void tcplistenerTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void tcplistenerTunnelDownstreamFinish(tunnel_t *t, line_t *l);

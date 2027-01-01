@@ -125,10 +125,10 @@ static void fixtureTeardown(void)
 {
     wloopBeginQuiesce(getWorkerLoop(0));
     tunnelDispatchQuiesce(getWorker(0));
-    packetstostreamTunnelOnWorkerQuiesce(g_fixture.p2s, 0, wwLifecycleProcessShutdown());
+    packetstostreamTunnelOnWorkerQuiesce(g_fixture.p2s, 0);
     workerMessagesCleanupPending(getWorker(0));
     tunnelDispatchDrain(getWorker(0));
-    packetstostreamTunnelOnWorkerStop(g_fixture.p2s, 0, wwLifecycleProcessShutdown());
+    packetstostreamTunnelOnWorkerStop(g_fixture.p2s, 0);
     twfReleaseObservedLine(g_fixture.stream_line);
     twfChainDestroy(g_fixture.chain);
     tunnelDestroy(g_fixture.next);

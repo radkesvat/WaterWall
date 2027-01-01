@@ -2,6 +2,7 @@
 
 void preconnectclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
-    preconnectclientTunnelOnStop(t, context);
+    discard context;
+    preconnectclientTunnelOnStop(t);
     tunnelDestroy(t);
 }

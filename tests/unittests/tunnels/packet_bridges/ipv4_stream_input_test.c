@@ -319,7 +319,7 @@ static void fixtureTeardown(void)
     twfRequireLineStateZeroed(f.stream_line, f.bridge, "normal carrier retained node state after close");
     twfReleaseObservedLine(f.stream_line);
 #ifdef TEST_PACKETS_TO_STREAM
-    packetstostreamTunnelOnWorkerStop(f.bridge, 0, wwLifecycleProcessShutdown());
+    packetstostreamTunnelOnWorkerStop(f.bridge, 0);
 #else
     streamtopacketsOwnershipDestroy(f.bridge);
 #endif

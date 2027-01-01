@@ -2,28 +2,25 @@
 
 #include "loggers/network_logger.h"
 
-void tundeviceTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void tundeviceTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard             context;
     tundevice_tstate_t *state = tunnelGetState(t);
     if (state->tdev != NULL)
         tundeviceWorkerQuiesce(state->tdev, wid);
 }
 
-void tundeviceTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+void tundeviceTunnelOnQuiesceRequest(tunnel_t *t)
 {
-    discard             context;
     tundevice_tstate_t *state = tunnelGetState(t);
     if (state->tdev != NULL && ! tundeviceRequestStop(state->tdev))
     {
         LOGW("TunDevice: failed to wake the device reader during quiescence");
-        applicationShutdownRecordFailure(1, kApplicationShutdownReasonSubsystemFailure);
+        applicationShutdownRecordSubsystemFailure();
     }
 }
 
-void tundeviceTunnelOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context)
+void tundeviceTunnelOnQuiesceWait(tunnel_t *t)
 {
-    discard             context;
     tundevice_tstate_t *state = tunnelGetState(t);
     tun_device_t       *tdev  = state->tdev;
 
@@ -58,6 +55,6 @@ void tundeviceTunnelOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *con
     }
     if (state->policy_cleanup_failed)
     {
-        applicationShutdownRecordFailure(1, kApplicationShutdownReasonSubsystemFailure);
+        applicationShutdownRecordSubsystemFailure();
     }
 }

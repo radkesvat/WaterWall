@@ -99,8 +99,8 @@ input_result_t                    speedlimitReceive(tunnel_t *t, line_t *line, i
 void                              speedlimitLinestateInitialize(speedlimit_lstate_t *ls, tunnel_t *t, line_t *l);
 void                              speedlimitLinestateDestroy(tunnel_t *t, line_t *l, line_cleanup_reason_t reason);
 extern const traffic_shaper_ops_t speedlimitShaperOps;
-void speedlimitTunnelWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void speedlimitTunnelWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void                              speedlimitTunnelWorkerStop(tunnel_t *t, wid_t wid);
+void                              speedlimitTunnelWorkerQuiesce(tunnel_t *t, wid_t wid);
 
 uint64_t speedlimitPeekAvailableUnits(tunnel_t *t, line_t *l);
 size_t   speedlimitGrantBytes(tunnel_t *t, line_t *l, size_t requested_bytes, bool allow_partial);

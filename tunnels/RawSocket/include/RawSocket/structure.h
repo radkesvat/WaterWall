@@ -54,9 +54,9 @@ WW_EXPORT void         rawsocketDestroy(tunnel_t *t, const ww_lifecycle_context_
 WW_EXPORT tunnel_t    *rawsocketCreate(node_t *node);
 
 void rawsocketOnStart(tunnel_t *t);
-void rawsocketOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void rawsocketOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void rawsocketOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context);
+void rawsocketOnQuiesceRequest(tunnel_t *t);
+void rawsocketOnWorkerQuiesce(tunnel_t *t, wid_t wid);
+void rawsocketOnQuiesceWait(tunnel_t *t);
 
 void rawsocketOnIPPacketReceived(struct capture_device_s *cdev, void *userdata, sbuf_t *buf, wid_t wid);
 // bi-directional stream payload (upstream / downstream) to write to raw device

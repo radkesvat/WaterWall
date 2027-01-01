@@ -73,7 +73,7 @@ void connectionfisherclientCleanup(tunnel_t *t, line_t *line, line_cleanup_reaso
 
 void connectionfisherclientSendPing(tunnel_t *t, line_t *child);
 void connectionfisherclientScheduleUploadDrain(connectionfisherclient_lstate_t *child);
-void connectionfisherclientQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void connectionfisherclientStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void connectionfisherclientQuiesceDrains(tunnel_t *t, wid_t wid);
+void connectionfisherclientStopDrains(tunnel_t *t, wid_t wid);
 bool connectionfisherclientTransferWinner(tunnel_t *t, line_t *main);
 void connectionfisherclientReadReply(tunnel_t *t, line_t *child, stream_input_t *stream);

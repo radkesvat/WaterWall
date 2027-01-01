@@ -113,7 +113,7 @@ static void fixtureTeardown(testerserver_fixture_t *fixture)
 {
     tunnel_chain_t *chain = fixture->tester->chain;
     if (chain->contains_packet_node)
-        fixture->tester->onWorkerStop(fixture->tester, 0, wwLifecycleProcessShutdown());
+        fixture->tester->onWorkerStop(fixture->tester, 0);
     else
         twfReleaseObservedLine(fixture->line);
     twfChainDestroy(chain);
@@ -268,7 +268,7 @@ static void packetReplyTeardown(packet_reply_fixture_t *f)
     workerMessagesCloseAdmission(&f->env.workers[0]);
     twfBeginWorkerQuiesce(&f->env.workers[0]);
     twfDrainWorkerDispatch(&f->env.workers[0]);
-    f->tester->onWorkerStop(f->tester, 0, wwLifecycleProcessShutdown());
+    f->tester->onWorkerStop(f->tester, 0);
     twfRequirePacketHold(f->line);
     twfRequireLineStateZeroed(f->line, f->tester, "packet replies survived worker Stop");
     twfRequireNoLeakedBuffers();
@@ -711,7 +711,7 @@ static void casePacketFailureDuringResponse(void)
     twfRequire(ls->terminal_failure && ! ls->response_send_scheduled, "packet sender kept its task after failure");
     twfRequireEqualU32(bufferqueueGetEntryCount(&ls->response_queue), 1, "missing unsent reply at worker Stop");
     twfRequire(lineIsAlive(line) && trace.prev_finish == 0, "verdict closed the worker packet line");
-    testerserverTunnelOnWorkerStop(tester, 0, wwLifecycleProcessShutdown());
+    testerserverTunnelOnWorkerStop(tester, 0);
     twfRequireLineStateZeroed(line, tester, "worker Stop retained the failed response queue");
     twfRequireNoLeakedBuffers();
     testerserverTunnelDestroy(tester, wwLifecycleProcessShutdown());
@@ -790,7 +790,8 @@ static void abortAfterResponse(testerserver_borrowed_fixture_t *f, stream_end_e 
     if (end == kAbortAfterSuccess)
     {
         // A split carrier can be torn down before this worker reaches its loop checkpoint.
-        twfRequire(applicationShutdownRequest(0, kApplicationShutdownReasonProgrammatic),
+        twfRequire(applicationShutdownRequestTyped(0, kApplicationShutdownReasonProgrammatic) !=
+                       kApplicationShutdownRequestUnavailable,
                    "could not accept the verified client's shutdown request");
     }
     twfRequire(! wloopIsQuiescing(worker->loop), "the owner has already reached its checkpoint");
@@ -1336,7 +1337,7 @@ static void casePacketWorkerStopSettlesOwnerState(void)
         sbuf_t *retained = bufferpoolGetSmallBuffer(lineGetBufferPool(line));
         sbufSetLength(retained, 1);
         bufferqueuePushBack(&ls->response_queue, retained);
-        testerserverTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
+        testerserverTunnelOnWorkerStop(tester, wid);
 
         twfRequireLineStateZeroed(line, tester, "packet worker Stop left TesterServer state behind");
         twfRequirePacketHold(line);
@@ -1344,7 +1345,7 @@ static void casePacketWorkerStopSettlesOwnerState(void)
         /* Terminal scalar progress must be cleared even after pending work has settled. */
         ls->request_rx_index = 11;
         ls->packet_paused    = true;
-        testerserverTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
+        testerserverTunnelOnWorkerStop(tester, wid);
         twfRequireLineStateZeroed(line, tester, "packet worker Stop left terminal TesterServer scalars behind");
 
         discard tosSetCurrentWorker(previous_wid);
@@ -1454,20 +1455,20 @@ static void finalizedPacketGeometryAbortBody(void *argument)
     {
     case kTesterServerFinalizedGeometryMissingSlots:
         chain->packet_lines = NULL;
-        testerserverTunnelOnWorkerStop(tester, 0, wwLifecycleProcessShutdown());
+        testerserverTunnelOnWorkerStop(tester, 0);
         break;
     case kTesterServerFinalizedGeometryMissingPacketSlot:
-        testerserverTunnelOnWorkerStop(tester, 0, wwLifecycleProcessShutdown());
+        testerserverTunnelOnWorkerStop(tester, 0);
         break;
     case kTesterServerFinalizedGeometryOutOfRangeWorker:
-        testerserverTunnelOnWorkerStop(tester, kWorkerCount, wwLifecycleProcessShutdown());
+        testerserverTunnelOnWorkerStop(tester, kWorkerCount);
         break;
     case kTesterServerFinalizedGeometryWrongCurrentWorker: {
         line_t *line    = twfLineCreate(tester->lstate_size);
         line->wid       = 1;
         packet_lines[1] = line;
         discard tosSetCurrentWorker(0);
-        testerserverTunnelOnWorkerStop(tester, 1, wwLifecycleProcessShutdown());
+        testerserverTunnelOnWorkerStop(tester, 1);
         break;
     }
     case kTesterServerFinalizedGeometryPacketModeWithoutPacketTopology: {
@@ -1475,7 +1476,7 @@ static void finalizedPacketGeometryAbortBody(void *argument)
         line->wid                   = 0;
         packet_lines[0]             = line;
         chain->contains_packet_node = false;
-        testerserverTunnelOnWorkerStop(tester, 0, wwLifecycleProcessShutdown());
+        testerserverTunnelOnWorkerStop(tester, 0);
         break;
     }
     case kTesterServerFinalizedGeometryDestroyMissingSlots:
@@ -1595,7 +1596,7 @@ static void casePacketConsumerAffinity(bool enabled)
     for (wid_t wid = 0; wid < 2; ++wid)
     {
         testWorkerBindWID(wid);
-        testerserverTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
+        testerserverTunnelOnWorkerStop(tester, wid);
     }
     testerserverTunnelDestroy(tester, wwLifecycleProcessShutdown());
     tunnelDestroy(source);

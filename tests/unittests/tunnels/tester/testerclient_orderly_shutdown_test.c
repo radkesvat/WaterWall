@@ -170,7 +170,7 @@ static void drainWorker(tunnel_t *tester)
     worker_t *worker = getCurrentWorker();
     twfBeginWorkerQuiesce(worker);
     twfDrainWorkerDispatch(worker);
-    testerclientTunnelOnWorkerStop(tester, worker->wid, wwLifecycleProcessShutdown());
+    testerclientTunnelOnWorkerStop(tester, worker->wid);
 }
 
 static void fixtureTeardown(testerclient_fixture_t *fixture)
@@ -614,7 +614,7 @@ static void caseSynchronousEstPreservesPacketStartDelay(void)
         twfBeginWorkerQuiesce(getWorker(wid));
         twfDrainWorkerDispatch(getWorker(wid));
         twfRequireEqualU32(twfLineRefCount(packet_lines[wid]), 1, "canceled packet start retained line references");
-        tester->onWorkerStop(tester, wid, wwLifecycleProcessShutdown());
+        tester->onWorkerStop(tester, wid);
         twfRequirePacketHold(packet_lines[wid]);
         twfRequireLineStateZeroed(packet_lines[wid], tester, "worker Stop left delayed packet-start state alive");
     }
@@ -1336,7 +1336,7 @@ static void casePacketWorkerStopSettlesOwnerState(void)
         ls->packet_stateless_response_mask = UINT32_C(2047);
         ls->request_complete               = true;
         ls->response_complete              = true;
-        testerclientTunnelOnWorkerStop(tester, wid, wwLifecycleProcessShutdown());
+        testerclientTunnelOnWorkerStop(tester, wid);
         twfRequireLineStateZeroed(line, tester, "packet worker Stop left terminal TesterClient scalars behind");
 
         discard tosSetCurrentWorker(previous_wid);
@@ -1448,20 +1448,20 @@ static void finalizedPacketGeometryAbortBody(void *argument)
     {
     case kTesterClientFinalizedGeometryMissingSlots:
         chain->packet_lines = NULL;
-        testerclientTunnelOnWorkerStop(tester, 0, wwLifecycleProcessShutdown());
+        testerclientTunnelOnWorkerStop(tester, 0);
         break;
     case kTesterClientFinalizedGeometryMissingPacketSlot:
-        testerclientTunnelOnWorkerStop(tester, 0, wwLifecycleProcessShutdown());
+        testerclientTunnelOnWorkerStop(tester, 0);
         break;
     case kTesterClientFinalizedGeometryOutOfRangeWorker:
-        testerclientTunnelOnWorkerStop(tester, kWorkerCount, wwLifecycleProcessShutdown());
+        testerclientTunnelOnWorkerStop(tester, kWorkerCount);
         break;
     case kTesterClientFinalizedGeometryWrongCurrentWorker: {
         line_t *line    = twfLineCreate(tester->lstate_size);
         line->wid       = 1;
         packet_lines[1] = line;
         discard tosSetCurrentWorker(0);
-        testerclientTunnelOnWorkerStop(tester, 1, wwLifecycleProcessShutdown());
+        testerclientTunnelOnWorkerStop(tester, 1);
         break;
     }
     case kTesterClientFinalizedGeometryPacketModeWithoutPacketTopology: {
@@ -1469,7 +1469,7 @@ static void finalizedPacketGeometryAbortBody(void *argument)
         line->wid                   = 0;
         packet_lines[0]             = line;
         chain->contains_packet_node = false;
-        testerclientTunnelOnWorkerStop(tester, 0, wwLifecycleProcessShutdown());
+        testerclientTunnelOnWorkerStop(tester, 0);
         break;
     }
     case kTesterClientFinalizedGeometryDestroyMissingSlots:

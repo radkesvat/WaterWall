@@ -63,9 +63,8 @@ static void closeDrainExpired(close_drain_t *drain)
     cancelCloseDrain(drain, "close drain timed out");
 }
 
-void reverseserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void reverseserverQuiesceDrains(tunnel_t *t, wid_t wid)
 {
-    discard                 context;
     reverseserver_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid));
     discard wloopDeferCancel(getWorkerLoop(wid), &ts->workers[wid].retry_match);
@@ -76,9 +75,8 @@ void reverseserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_conte
     }
 }
 
-void reverseserverStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void reverseserverStopDrains(tunnel_t *t, wid_t wid)
 {
-    discard                 context;
     reverseserver_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid));
     reverseserver_worker_state_t *worker = &ts->workers[wid];

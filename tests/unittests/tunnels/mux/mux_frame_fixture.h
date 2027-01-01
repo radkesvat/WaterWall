@@ -255,7 +255,7 @@ static void frameDrain(mux_frame_fixture_t *f)
     for (mux_frame_observer_t *item = f->observers; item; item = item->next)
         if (lineIsAlive(item->line) && item->line->creator == f->prev)
             tunnelFailLine(f->prev, item->line);
-    f->mux->onWorkerStop(f->mux, 0, wwLifecycleProcessShutdown());
+    f->mux->onWorkerStop(f->mux, 0);
 }
 
 /* A second settings probe can share this worker. Destroy its already

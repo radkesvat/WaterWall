@@ -75,9 +75,9 @@ WW_EXPORT void         tundeviceTunnelDestroy(tunnel_t *t, const ww_lifecycle_co
 WW_EXPORT tunnel_t    *tundeviceTunnelCreate(node_t *node);
 
 void tundeviceTunnelOnStart(tunnel_t *t);
-void tundeviceTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void tundeviceTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void tundeviceTunnelOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context);
+void tundeviceTunnelOnQuiesceRequest(tunnel_t *t);
+void tundeviceTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
+void tundeviceTunnelOnQuiesceWait(tunnel_t *t);
 
 bool tundeviceLoadRouteSettings(tundevice_tstate_t *state, const cJSON *settings, bool *full_ipv4_route);
 #ifdef OS_WIN

@@ -2,9 +2,8 @@
 
 #include "loggers/network_logger.h"
 
-void muxserverTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context)
+void muxserverTunnelOnStop(tunnel_t *t)
 {
-    discard             context;
     muxserver_tstate_t *ts = tunnelGetState(t);
     if (UNLIKELY(atomicLoadRelaxed(&ts->live_children_count) != 0))
     {
@@ -14,9 +13,8 @@ void muxserverTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context)
     }
 }
 
-void muxserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void muxserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
 
     muxserver_tstate_t *ts = tunnelGetState(t);
@@ -33,9 +31,8 @@ void muxserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
     }
 }
 
-void muxserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void muxserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard             context;
     muxserver_tstate_t *ts = tunnelGetState(t);
     assert(currentThreadOwnsWorker(wid) && wid < ts->workers_count);
 

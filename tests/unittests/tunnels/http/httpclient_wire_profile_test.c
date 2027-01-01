@@ -372,7 +372,7 @@ static void caseOwnedTransportInitAfterWorkerStop(bool split)
     setupFixture(&f,
                  split ? "{\"host\":\"unit.test\",\"http-version\":1,\"http1-mode\":\"split\"}"
                        : "{\"host\":\"unit.test\",\"http-version\":2,\"stay-alive\":true}");
-    httpTestStopWorker(f.http, wwLifecycleProcessShutdown());
+    httpTestStopWorker(f.http);
     tunnelNextUpstreamInit(f.prev, f.line);
     httpclient_tstate_t *ts = tunnelGetState(f.http);
     twfRequire(lineCanStartWork(f.line, f.prev) && ! lineTunnelIsAttached(f.line, f.http) && ! f.carrier &&
@@ -1446,7 +1446,7 @@ static void caseHttp2ClosingAdmission(bool refuse)
                        lineHasCloseDeadline(f.line) && wloopQuiesceRequested(f.env.loop) &&
                        ! wloopIsQuiescing(f.env.loop),
                    "a stop request interrupted an admitted close");
-        httpTestStopWorker(f.http, wwLifecycleProcessShutdown());
+        httpTestStopWorker(f.http);
     }
     twfRequire(f.line->aborting && ! f.end_streams, "failed closing registration sent a stream ending");
     requireCarrierClosed(&f, 0);
@@ -1680,7 +1680,7 @@ static void caseHttp2ShutdownCancelsDrain(bool draining)
     setupBlockedUploadMode(&f, true);
     if (draining)
         finishApplication(&f);
-    httpTestStopWorker(f.http, wwLifecycleProcessShutdown());
+    httpTestStopWorker(f.http);
     requireCarrierClosed(&f, 0);
     twfRequire(! f.trace.prev_finish && f.line->aborting == ! draining && ! lineIsAlive(f.line),
                "shutdown reflected Finish toward a detached application or left an active application alive");
@@ -1725,7 +1725,7 @@ static void caseHttp2StayAliveShutdown(void)
     setupDetachedHttp2(&f);
     peerStartResponse(&f, true);
     twfRequire(lineIsAlive(f.carrier), "clean response END_STREAM prematurely closed the session");
-    httpTestStopWorker(f.http, wwLifecycleProcessShutdown());
+    httpTestStopWorker(f.http);
     requireCarrierClosed(&f, 0);
     twfRequire(f.trace.prev_finish == 0, "worker stop notified a detached application");
     teardown(&f);

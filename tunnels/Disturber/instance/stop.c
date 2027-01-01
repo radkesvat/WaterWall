@@ -2,9 +2,8 @@
 
 #include "loggers/network_logger.h"
 
-void disturberTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void disturberTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard         context;
     tunnel_chain_t *chain = tunnelGetChain(t);
 
     /* Worker-stop runs on this exact worker while its line and buffer pools are

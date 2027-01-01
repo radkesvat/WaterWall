@@ -136,7 +136,7 @@ static void releaseLine(tunnel_t *source, line_t *line)
 static void quiesceTunnels(void)
 {
     for (uint16_t i = 0; i < chain->tunnels.len; ++i)
-        chain->tunnels.tuns[i]->onWorkerQuiesce(chain->tunnels.tuns[i], 0, wwLifecycleProcessShutdown());
+        chain->tunnels.tuns[i]->onWorkerQuiesce(chain->tunnels.tuns[i], 0);
 }
 
 static void closeFixture(tunnel_t *source, line_t *line)
@@ -144,12 +144,11 @@ static void closeFixture(tunnel_t *source, line_t *line)
     control_draws = false;
     releaseLine(source, line);
     twfRequireEqualU32(masterpoolGetCheckedOut(chain->masterpool_line_pool), 0, "UDP source retained a line");
-    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     if (! wloopIsQuiescing(env.loop))
         quiesceTunnels();
     for (uint16_t i = 0; i < chain->tunnels.len; ++i)
-        chain->tunnels.tuns[i]->onWorkerStop(chain->tunnels.tuns[i], 0, context);
-    connector_node.instance->onDestroy(connector_node.instance, context);
+        chain->tunnels.tuns[i]->onWorkerStop(chain->tunnels.tuns[i], 0);
+    connector_node.instance->onDestroy(connector_node.instance, wwLifecycleProcessShutdown());
     tunnelDestroy(source);
     tunnelchainDestroy(chain);
     cJSON_Delete(connector_node.node_settings_json);

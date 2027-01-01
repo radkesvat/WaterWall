@@ -149,11 +149,6 @@ worker_message_submit_result_e __wrap_sendWorkerMessageForceQueueWithCleanup(wid
 
 #endif
 
-static const ww_lifecycle_context_t *shutdownContext(void)
-{
-    return wwLifecycleProcessShutdown();
-}
-
 static void nextInit(tunnel_t *next, line_t *line)
 {
     discard                  next;
@@ -470,7 +465,7 @@ static void quiesceFixture(reverseclient_fixture_t *fixture)
     discard wloopRequestQuiesce(getWorkerLoop(0));
     wloopBeginQuiesce(getWorkerLoop(0));
     tunnelDispatchQuiesce(getWorker(0));
-    reverseclientTunnelOnWorkerQuiesce(fixture->reverse, 0, shutdownContext());
+    reverseclientTunnelOnWorkerQuiesce(fixture->reverse, 0);
     const reverseclient_tstate_t *ts = tunnelGetState(fixture->reverse);
     require(ts->workers[0].refill.retry_timer == NULL, "retry timer survived worker quiescence");
     workerMessagesCleanupPending(getWorker(0));
@@ -480,7 +475,7 @@ static void quiesceFixture(reverseclient_fixture_t *fixture)
 
 static void drainFixture(reverseclient_fixture_t *fixture)
 {
-    reverseclientTunnelOnWorkerStop(fixture->reverse, 0, shutdownContext());
+    reverseclientTunnelOnWorkerStop(fixture->reverse, 0);
     const reverseclient_tstate_t *ts = tunnelGetState(fixture->reverse);
     require(ts->workers[0].spare_deadlines == NULL && reverseclientOwnedPairCount(fixture->reverse, 0) == 0,
             "ReverseClient worker drain retained a deadline table or owned pair");
@@ -496,12 +491,12 @@ static void quiesceAndDrain(reverseclient_fixture_t *fixture)
 
 static void fixtureTeardown(reverseclient_fixture_t *fixture)
 {
-    reverseclientTunnelOnStop(fixture->reverse, shutdownContext());
+    reverseclientTunnelOnStop(fixture->reverse);
     require(fixture->replacement_finishes == (fixture->replacement != NULL), "replacement did not retire on Stop");
     twfChainDestroy(fixture->chain);
     tunnelDestroy(fixture->reverse_bridge);
     tunnelDestroy(fixture->service_bridge);
-    reverseclientTunnelDestroy(fixture->reverse, shutdownContext());
+    reverseclientTunnelDestroy(fixture->reverse, wwLifecycleProcessShutdown());
     tunnelDestroy(fixture->prev);
     tunnelDestroy(fixture->next);
     if (fixture->relay)
@@ -556,14 +551,14 @@ static void testSettings(void)
     const reverseclient_tstate_t *ts = tunnelGetState(t);
     require(ts->minimum_unused == 4 && ts->unused_timeout_ms == 30000,
             "spare target depends on worker count or has the wrong default deadline");
-    reverseclientTunnelDestroy(t, shutdownContext());
+    reverseclientTunnelDestroy(t, wwLifecycleProcessShutdown());
 
     node.node_settings_json = cJSON_Parse("{\"minimum-unused\":12,\"unused-timeout-ms\":2147483647}");
     t                       = reverseclientTunnelCreate(&node);
     require(t != NULL, "valid spare settings refused");
     ts = tunnelGetState(t);
     require(ts->minimum_unused == 12 && ts->unused_timeout_ms == INT32_MAX, "explicit spare settings lost");
-    reverseclientTunnelDestroy(t, shutdownContext());
+    reverseclientTunnelDestroy(t, wwLifecycleProcessShutdown());
     cJSON_Delete(node.node_settings_json);
 }
 
@@ -1495,7 +1490,7 @@ static void testTransportFinishDuringActivation(activation_drain_t mode)
         if (mode == kActivationStop)
         {
             quiesceFixture(&fixture);
-            reverseclientTunnelOnWorkerStop(fixture.reverse, 0, shutdownContext());
+            reverseclientTunnelOnWorkerStop(fixture.reverse, 0);
         }
         else if (mode == kActivationExpired)
         {
@@ -1769,7 +1764,6 @@ static void testMultiworkerStartup(void)
     /* Production queues component starts before releasing event workers.
      * The queued commands now run concurrently on two actual owner threads. */
     require(applicationShutdownCommitRuntime(), "runtime commit failed");
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
 
     discard wloopProcessEvents(getWorkerLoop(0), 0);
     discard wloopProcessEvents(getWorkerLoop(0), 0);
@@ -1779,8 +1773,7 @@ static void testMultiworkerStartup(void)
 
     // Let the real worker return from its admitted turn before running either hook.
     worker_t *other = getWorker(1);
-    require(workerRequestQuiesceWithContext(other, shutdownContext()) &&
-                workerWaitForPhase(other, kWorkerLifecycleQuiesced, 5000),
+    require(workerRequestQuiesce(other) && workerWaitForPhase(other, kWorkerLifecycleQuiesced, 5000),
             "second worker did not finish its final callback turn");
     quiesceFixture(&fixture);
     require(workerRequestDrain(other) && workerWaitForPhase(other, kWorkerLifecycleDrained, 5000),
@@ -1796,19 +1789,16 @@ static void testMultiworkerStartup(void)
 
 static void teardownGlobalState(void)
 {
-    ww_lifecycle_context_t        selected;
-    const ww_lifecycle_context_t *context =
-        applicationShutdownGetSelectedContext(&selected) ? &selected : shutdownContext();
     worker_t *worker0 = getWorker(0);
     worker_t *worker1 = getWorker(1);
-    require(workerRequestQuiesceWithContext(worker1, context), "failed to request worker-1 quiesce");
-    require(workerInstallApplicationQuiesceRequest(worker0, context) != kWorkerQuiesceRequestUnavailable,
-            "failed to install worker-0 shutdown context");
-    workerPerformQuiesce(worker0, context);
+    require(workerRequestQuiesce(worker1), "failed to request worker-1 quiesce");
+    require(workerInstallApplicationQuiesceRequest(worker0) != kWorkerQuiesceRequestUnavailable,
+            "failed to request worker-0 quiescence");
+    workerPerformQuiesce(worker0);
     require(workerWaitForPhase(worker1, kWorkerLifecycleQuiesced, 5000), "worker 1 failed to quiesce");
     require(workerRequestDrain(worker0), "failed to request worker-0 drain");
     require(workerRequestDrain(worker1), "failed to request worker-1 drain");
-    workerPerformDrain(worker0, context);
+    workerPerformDrain(worker0);
     require(workerWaitForPhase(worker1, kWorkerLifecycleDrained, 5000), "worker 1 failed to drain");
     require(workerRequestTeardown(worker0), "failed to request worker-0 teardown");
     require(workerRequestTeardown(worker1), "failed to request worker-1 teardown");

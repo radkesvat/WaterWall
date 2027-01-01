@@ -1,15 +1,13 @@
 #include "WireGuardServer/structure.h"
 
-void wireguardserverTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+void wireguardserverTunnelOnQuiesceRequest(tunnel_t *t)
 {
-    discard   context;
     server_t *state = tunnelGetState(t);
     atomicStore(&state->dispatch.open, false);
 }
 
-void wireguardserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void wireguardserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard   context;
     server_t *state = tunnelGetState(t);
     // WW revoked the notifications. Discard our replies before the UDP source drains its ingress lines.
     if (state->ingress_heads != NULL)

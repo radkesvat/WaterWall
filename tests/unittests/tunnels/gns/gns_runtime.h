@@ -46,7 +46,7 @@ static inline void gnsTestRuntimeStart(void)
     init.dns_logger_data.log_level      = log_off;
     gnsRequire(wwStartupSucceeded(createGlobalState(init)), "worker runtime construction failed");
     atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_release);
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+    gnsRequire(applicationShutdownCommitRuntime(), "runtime commit failed");
     /* Check worker admission on the wake channel prepared by startup before GNS threads start posting. */
     gnsRequire(sendWorkerMessageForceQueueWithCleanup(
                    0, gnsTestFirstWake, gnsTestFirstWakeCancelled, NULL, NULL, NULL) == kWorkerMessageSubmitAccepted,
@@ -57,12 +57,11 @@ static inline void gnsTestRuntimeStart(void)
 
 static inline void gnsTestRuntimeStop(void)
 {
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    gnsRequire(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
+    gnsRequire(workerInstallApplicationQuiesceRequest(getWorker(0)) != kWorkerQuiesceRequestUnavailable,
                "worker quiescence failed");
-    workerPerformQuiesce(getWorker(0), context);
+    workerPerformQuiesce(getWorker(0));
     gnsRequire(workerRequestDrain(getWorker(0)), "worker drain refused");
-    workerPerformDrain(getWorker(0), context);
+    workerPerformDrain(getWorker(0));
     gnsRequire(workerRequestTeardown(getWorker(0)), "worker teardown refused");
     workerPerformTeardown(getWorker(0));
     destroyGlobalState();

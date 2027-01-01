@@ -125,8 +125,8 @@ WW_EXPORT void         udpconnectorTunnelDestroy(tunnel_t *t, const ww_lifecycle
 WW_EXPORT tunnel_t    *udpconnectorTunnelCreate(node_t *node);
 
 bool udpconnectorTunnelDescribe(tunnel_t *t, topology_t *graph);
-void udpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void udpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void udpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
+void udpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 
 bool udpconnectorPrepareTargets(tunnel_t *connector, line_t *line, udpconnector_domain_resolver_lstate_t *prepared);
 void udpconnectorReleaseTargets(udpconnector_domain_resolver_lstate_t *prepared);

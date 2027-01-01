@@ -57,7 +57,7 @@ enum
 WW_EXPORT void         muxclientTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *muxclientTunnelCreate(node_t *node);
 
-void muxclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void     muxclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 void     muxclientArmKeepalive(tunnel_t *t, muxclient_lstate_t *parent);
 void     muxclientDisarmKeepalive(muxclient_lstate_t *parent);
 void     muxclientAcknowledgePong(muxclient_parent_state_t *state);
@@ -82,4 +82,4 @@ void muxclientCloseIdleExhaustedParent(muxclient_lstate_t *parent);
 void muxclientCloseParent(tunnel_t *t, line_t *parent_l);
 
 void muxclientRegisterParent(muxclient_tstate_t *ts, muxclient_lstate_t *ls);
-void muxclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void muxclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);

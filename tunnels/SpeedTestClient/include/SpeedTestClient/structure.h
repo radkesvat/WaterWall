@@ -145,8 +145,8 @@ WW_EXPORT tunnel_t    *speedtestclientTunnelCreate(node_t *node);
 
 void speedtestclientTunnelOnPrepare(tunnel_t *t);
 void speedtestclientTunnelOnStart(tunnel_t *t);
-void speedtestclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void speedtestclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void speedtestclientTunnelOnQuiesceRequest(tunnel_t *t);
+void speedtestclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 
 void speedtestclientTunnelDownstreamEst(tunnel_t *t, line_t *l);
 void speedtestclientTunnelDownstreamFinish(tunnel_t *t, line_t *l);

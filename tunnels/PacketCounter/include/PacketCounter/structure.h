@@ -39,7 +39,7 @@ WW_EXPORT tunnel_t *packetcounterTunnelCreate(node_t *node);
 
 void packetcounterTunnelOnPrepare(tunnel_t *t);
 void packetcounterTunnelOnStart(tunnel_t *t);
-void packetcounterTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
+void packetcounterTunnelOnStop(tunnel_t *t);
 
 input_result_t packetcounterTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);
 input_result_t packetcounterTunnelDownstreamPayload(tunnel_t *t, line_t *l, input_t *input);

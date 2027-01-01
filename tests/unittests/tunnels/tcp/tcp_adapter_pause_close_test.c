@@ -966,12 +966,12 @@ static void runCloseLingerCase(bool queued_output, bool stopping)
         wloopRequestQuiesce(fixture.env.loop);
         wloopBeginQuiesce(fixture.env.loop);
 #ifdef TCP_PAUSE_TEST_LISTENER
-        tcplistenerTunnelOnQuiesceRequest(adapter, wwLifecycleProcessShutdown());
-        tcplistenerTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
-        tcplistenerTunnelOnWorkerStop(adapter, 0, wwLifecycleProcessShutdown());
+        tcplistenerTunnelOnQuiesceRequest(adapter);
+        tcplistenerTunnelOnWorkerQuiesce(adapter, 0);
+        tcplistenerTunnelOnWorkerStop(adapter, 0);
 #else
-        tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
-        tcpconnectorTunnelOnWorkerStop(adapter, 0, wwLifecycleProcessShutdown());
+        tcpconnectorTunnelOnWorkerQuiesce(adapter, 0);
+        tcpconnectorTunnelOnWorkerStop(adapter, 0);
 #endif
         twfRequire(fixture.tables[0] == NULL && fcntl(fd, F_GETFD) == -1 && errno == EBADF,
                    "worker stop retained detached socket or idle table");
@@ -1151,8 +1151,8 @@ static void runCloseDiscardFlushCase(discard_flush_finish_t completion)
     {
         wloopRequestQuiesce(fixture.env.loop);
         wloopBeginQuiesce(fixture.env.loop);
-        tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
-        tcpconnectorTunnelOnWorkerStop(adapter, 0, wwLifecycleProcessShutdown());
+        tcpconnectorTunnelOnWorkerQuiesce(adapter, 0);
+        tcpconnectorTunnelOnWorkerStop(adapter, 0);
         twfRequire(fixture.tables[0] == NULL, "worker stop retained the budget-exhausted drain table");
     }
     else
@@ -1269,10 +1269,10 @@ static void runCloseLingerAdmissionCase(void)
     wloopRequestQuiesce(fixture.env.loop);
     wloopBeginQuiesce(fixture.env.loop);
 #ifdef TCP_PAUSE_TEST_LISTENER
-    tcplistenerTunnelOnQuiesceRequest(adapter, wwLifecycleProcessShutdown());
-    tcplistenerTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
+    tcplistenerTunnelOnQuiesceRequest(adapter);
+    tcplistenerTunnelOnWorkerQuiesce(adapter, 0);
 #else
-    tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
+    tcpconnectorTunnelOnWorkerQuiesce(adapter, 0);
 #endif
     finishLine(fixture.line);
     twfRequire(! lineIsAlive(fixture.line) && progressSocketClosed(&fixture) &&
@@ -1880,23 +1880,23 @@ static void runIdleEnd(bool stop)
     if (stop)
     {
 #ifdef TCP_PAUSE_TEST_LISTENER
-        tcplistenerTunnelOnQuiesceRequest(adapter, wwLifecycleProcessShutdown());
+        tcplistenerTunnelOnQuiesceRequest(adapter);
 #endif
         wloopBeginQuiesce(fixture.env.loop);
         tunnelDispatchQuiesce(&fixture.env.worker);
 #ifdef TCP_PAUSE_TEST_LISTENER
-        tcplistenerTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
+        tcplistenerTunnelOnWorkerQuiesce(adapter, 0);
 #else
-        tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleProcessShutdown());
+        tcpconnectorTunnelOnWorkerQuiesce(adapter, 0);
 #endif
         wloopQuiesceNormalWork(fixture.env.loop);
         tunnelDispatchDrain(&fixture.env.worker);
         twfRequire(lineIsAlive(fixture.line) && localidletableGetItemCount(fixture.tables[0]) == 1,
                    "idle socket did not reach the adapter's own inventory drain");
 #ifdef TCP_PAUSE_TEST_LISTENER
-        tcplistenerTunnelOnWorkerStop(adapter, 0, wwLifecycleProcessShutdown());
+        tcplistenerTunnelOnWorkerStop(adapter, 0);
 #else
-        tcpconnectorTunnelOnWorkerStop(adapter, 0, wwLifecycleProcessShutdown());
+        tcpconnectorTunnelOnWorkerStop(adapter, 0);
 #endif
         twfRequire(fixture.tables[0] == NULL, "worker stop retained the TCP idle table");
     }
@@ -2481,10 +2481,10 @@ static void runLateInitCase(void)
         if (stage < 3)
         {
             wloopRequestQuiesce(env.loop);
-            tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleOwnedChildStop());
+            tcpconnectorTunnelOnWorkerQuiesce(adapter, 0);
             wloopQuiesceNormalWork(env.loop);
             if (stage == 0)
-                tcpconnectorTunnelOnWorkerStop(adapter, 0, wwLifecycleOwnedChildStop());
+                tcpconnectorTunnelOnWorkerStop(adapter, 0);
         }
         else if (stage == 3)
             idle_timer_action = kIdleTimerRefuse;
@@ -2527,9 +2527,9 @@ static void runLateInitCase(void)
         twfRequire(created_connect_fd < 0 || (fcntl(created_connect_fd, F_GETFD) == -1 && errno == EBADF),
                    "late Init retained its transient connector descriptor");
         twfReleaseObservedLine(line);
-        tcpconnectorTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleOwnedChildStop());
+        tcpconnectorTunnelOnWorkerQuiesce(adapter, 0);
         wloopQuiesceNormalWork(env.loop);
-        tcpconnectorTunnelOnWorkerStop(adapter, 0, wwLifecycleOwnedChildStop());
+        tcpconnectorTunnelOnWorkerStop(adapter, 0);
         twfRequire(tables[0] == NULL && wloopNTimers(env.loop) == 0 && late_init_finishes == expected_finishes,
                    "connector Stop retained a timer or repeated borrowed Finish");
         twfChainDestroy(chain);
@@ -3063,10 +3063,10 @@ static void runDirectionalPair(direct_close_t mode)
             {
                 wloopBeginQuiesce(env.loop);
                 tunnelDispatchQuiesce(&env.worker);
-                listener->onWorkerQuiesce(listener, 0, wwLifecycleOwnedChildStop());
+                listener->onWorkerQuiesce(listener, 0);
                 wloopQuiesceNormalWork(env.loop);
                 tunnelDispatchDrain(&env.worker);
-                listener->onWorkerStop(listener, 0, wwLifecycleOwnedChildStop());
+                listener->onWorkerStop(listener, 0);
             }
             twfRequire(! lineIsAlive(line) && twfLineRefCount(line) == 2, "pending DNS reference lost at close");
             lineUnref(connector_dns_line);
@@ -3092,8 +3092,8 @@ checked:
     discard wloopProcessEvents(env.loop, 0);
     twfRequire(masterpoolGetCheckedOut(chain->masterpool_line_pool) == 0, "direct TCP line did not recycle");
     close(sockets[1]);
-    connector->onWorkerStop(connector, 0, wwLifecycleOwnedChildStop());
-    listener->onWorkerStop(listener, 0, wwLifecycleOwnedChildStop());
+    connector->onWorkerStop(connector, 0);
+    listener->onWorkerStop(listener, 0);
     socketmanagerDestroy();
     connector->onDestroy(connector, wwLifecycleStartupRollback());
     listener->onDestroy(listener, wwLifecycleStartupRollback());
@@ -3161,10 +3161,10 @@ static void acceptAbortedCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_
 static void drainAcceptedLines(twf_worker_env_t *env)
 {
     tunnelDispatchQuiesce(&env->worker);
-    tcplistenerTunnelOnWorkerQuiesce(adapter, 0, wwLifecycleOwnedChildStop());
+    tcplistenerTunnelOnWorkerQuiesce(adapter, 0);
     wloopQuiesceNormalWork(env->loop);
     tunnelDispatchDrain(&env->worker);
-    tcplistenerTunnelOnWorkerStop(adapter, 0, wwLifecycleOwnedChildStop());
+    tcplistenerTunnelOnWorkerStop(adapter, 0);
 }
 
 static void runAcceptedAdmissionCase(void)
@@ -3210,7 +3210,7 @@ static void runAcceptedAdmissionCase(void)
         accepted_finishes          = 0;
 
         if (stage == kIdleTimerNormal)
-            tcplistenerTunnelOnQuiesceRequest(adapter, wwLifecycleOwnedChildStop());
+            tcplistenerTunnelOnQuiesceRequest(adapter);
         idle_timer_action = stage;
         twfRequire(wloopPostEvent(env.loop, &event) && wloopProcessEvents(env.loop, 0) >= 0, "dispatch accept");
         twfRequire(idle_timer_action == kIdleTimerNormal && accepted_results_destroyed == 1,
@@ -3357,7 +3357,7 @@ static void runAcceptedInitPauseCase(bool ipv6, twf_adapter_entry_t entry, accep
             twfRequire(tunnelConsumerPaused(adapter, expected_line, true) && ! (io->events & WW_READ) &&
                            wloopRequestQuiesce(env.loop),
                        "listener ignored the initial hold before Stop");
-            tcplistenerTunnelOnQuiesceRequest(adapter, wwLifecycleOwnedChildStop());
+            tcplistenerTunnelOnQuiesceRequest(adapter);
             wloopBeginQuiesce(env.loop);
             drainAcceptedLines(&env);
         }

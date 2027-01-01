@@ -197,8 +197,8 @@ static void closeUpload(bool aborted, size_t charged, unsigned grants, const cha
     authTestControllerCheckReleased(upload.auth);
     if (settings->policy_listener.owner)
     {
-        usercontrollerTunnelOnQuiesceRequest(upload.controller, wwLifecycleProcessShutdown());
-        usercontrollerTunnelOnWorkerQuiesce(upload.controller, 0, wwLifecycleProcessShutdown());
+        usercontrollerTunnelOnQuiesceRequest(upload.controller);
+        usercontrollerTunnelOnWorkerQuiesce(upload.controller, 0);
         for (wid_t wid = 0; wid < settings->worker_count; ++wid)
             require(! atomicLoadU64(&settings->worker_states[wid].recheck_id), "upload retained policy work");
     }

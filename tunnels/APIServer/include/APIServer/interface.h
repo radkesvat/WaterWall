@@ -6,8 +6,8 @@ node_t    nodeAPIServerGet(void);
 tunnel_t *apiserverTunnelCreate(node_t *node);
 
 void apiserverOnPrepare(tunnel_t *t);
-void apiserverOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void apiserverOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void apiserverOnQuiesceRequest(tunnel_t *t);
+void apiserverOnWorkerQuiesce(tunnel_t *t, wid_t wid);
 void apiserverDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 
 void apiserverUpstreamInit(tunnel_t *t, line_t *line);

@@ -289,9 +289,8 @@ WW_EXPORT void      ptcTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *
 WW_EXPORT tunnel_t *ptcTunnelCreate(node_t *node);
 
 void ptcTunnelOnStart(tunnel_t *t);
-void ptcTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void ptcTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
-void ptcTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void ptcTunnelOnQuiesceRequest(tunnel_t *t);
+void ptcTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 
 void ptcTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void ptcTunnelUpstreamFinish(tunnel_t *t, line_t *l);

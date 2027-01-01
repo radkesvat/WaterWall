@@ -246,7 +246,7 @@ void httpclientCloseDetachedApplication(tunnel_t *t, line_t *application);
 void httpclientApplicationFinish(tunnel_t *t, line_t *application);
 void httpclientOwnedLineRegister(httpclient_lstate_t *ls);
 void httpclientOwnedLineUnlink(httpclient_lstate_t *ls);
-void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 bool httpclientCloseDrainAllowed(httpclient_lstate_t *ls);
 void httpclientPeerClose(httpclient_lstate_t *ls);
 void httpclientFinishInput(httpclient_lstate_t *ls);

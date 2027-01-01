@@ -1717,21 +1717,19 @@ static void shutdownCase(void)
                 tunnelWakePending(&state()->deadline),
             "expected a pending job, parser continuation and deadline");
 
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
     nodeApiCloseAdmission();
-    api->onQuiesceRequest(api, context);
-    require(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
-            "quiesce");
+    api->onQuiesceRequest(api);
+    require(workerInstallApplicationQuiesceRequest(getWorker(0)) != kWorkerQuiesceRequestUnavailable, "quiesce");
     twfBeginWorkerQuiesce(getWorker(0));
     require(! tunnelWakePending(&state()->continuation) && ! tunnelWakePending(&state()->deadline) &&
                 list_empty(&getWorkerLoop(0)->deferred) && twfComponentTimers(getWorkerLoop(0)) == timer_baseline,
             "dispatcher retained session wakes before worker quiesce");
-    api->onWorkerQuiesce(api, 0, context);
+    api->onWorkerQuiesce(api, 0);
     require(! state()->job && lineIsAlive(line) && state()->input_fragments,
             "quiescence kept the job or released borrowed input before owner cleanup");
-    workerPerformQuiesce(getWorker(0), context);
+    workerPerformQuiesce(getWorker(0));
     require(workerRequestDrain(getWorker(0)), "drain request");
-    workerPerformDrain(getWorker(0), context);
+    workerPerformDrain(getWorker(0));
     releaseLine(line);
     require(calls == 0 && captured_size == 0, "quiesced API work delivered");
     destroyFixture();

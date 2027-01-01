@@ -1041,10 +1041,10 @@ static void testQuiesce(bool up)
                    "expected a waiting writer or a pacing wake with retained input");
         twfBeginWorkerQuiesce(&env.worker);
         twfRequire(timer() == NULL && ! tunnelRetryPending(node, line, up), "dispatcher left a pacing wake or retry");
-        node->onWorkerQuiesce(node, 0, wwLifecycleProcessShutdown());
+        node->onWorkerQuiesce(node, 0);
         twfRequire(pendingBytes() == 8, "quiescence lost retained input before drain");
         twfDrainWorkerDispatch(&env.worker);
-        node->onWorkerStop(node, 0, wwLifecycleProcessShutdown());
+        node->onWorkerStop(node, 0);
         twfRequire(! lineIsAlive(line) && line->aborting && ! lineInputCost(line, up).charge && ! payloads &&
                        ! finishes,
                    "dispatcher drain kept paced input or sent output during shutdown");
@@ -1133,9 +1133,9 @@ static void testWorkerPacketStop(void)
     speedlimit_lstate_t *packet_state = lineGetState(packet, node);
     twfRequire(trafficshaperPending(&packet_state->up) == 1, "packet output was not retained");
     twfBeginWorkerQuiesce(&env.worker);
-    node->onWorkerQuiesce(node, 0, wwLifecycleProcessShutdown());
+    node->onWorkerQuiesce(node, 0);
     twfDrainWorkerDispatch(&env.worker);
-    node->onWorkerStop(node, 0, wwLifecycleProcessShutdown());
+    node->onWorkerStop(node, 0);
     twfRequireLineStateZeroed(packet, node, "worker stop must release the packet state");
     twfRequirePacketHold(packet);
     twfRequire(lineCanStartWork(line, node) && state()->line == line && ! finishes,

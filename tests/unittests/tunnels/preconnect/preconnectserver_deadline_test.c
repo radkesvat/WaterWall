@@ -192,20 +192,19 @@ static void ownerClose(void)
 
 static void teardown(void)
 {
-    deadline_fixture_t           *f       = fixture;
-    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
+    deadline_fixture_t *f = fixture;
     twfBeginWorkerQuiesce(&f->env.worker);
-    preconnectserverTunnelOnWorkerQuiesce(f->server, 0, context);
+    preconnectserverTunnelOnWorkerQuiesce(f->server, 0);
     twfDrainWorkerDispatch(&f->env.worker);
     if (lineIsAlive(f->line))
         ownerClose();
-    preconnectserverTunnelOnWorkerStop(f->server, 0, context);
+    preconnectserverTunnelOnWorkerStop(f->server, 0);
     require(state()->waiting_lines[0] == NULL && lineState()->l == NULL && ! lineIsAlive(f->line),
             "server retained its waiting deadline or borrowed state");
     twfReleaseObservedLine(f->line);
-    preconnectserverTunnelOnStop(f->server, context);
+    preconnectserverTunnelOnStop(f->server);
     twfChainDestroy(f->chain);
-    preconnectserverTunnelDestroy(f->server, context);
+    preconnectserverTunnelDestroy(f->server, wwLifecycleProcessShutdown());
     tunnelDestroy(f->prev);
     tunnelDestroy(f->next);
     fixture = NULL;
@@ -336,13 +335,12 @@ static void testServerDrainsBeforeOwner(void)
 {
     deadline_fixture_t f;
     setup(&f);
-    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     require(wloopRequestQuiesce(f.env.loop), "could not request server stop");
     twfBeginWorkerQuiesce(&f.env.worker);
-    preconnectserverTunnelOnWorkerQuiesce(f.server, 0, context);
+    preconnectserverTunnelOnWorkerQuiesce(f.server, 0);
     twfDrainWorkerDispatch(&f.env.worker);
     require(localidletableTestIsQuiesced(state()->waiting_lines[0]), "waiting timer survived quiescence");
-    preconnectserverTunnelOnWorkerStop(f.server, 0, context);
+    preconnectserverTunnelOnWorkerStop(f.server, 0);
     require(! lineIsAlive(f.line) && lineState()->idle_handle == NULL && state()->waiting_lines[0] == NULL &&
                 f.prev_finish == 0 && f.next_init == 0,
             "server drain did not settle the waiting line through its owner");
@@ -375,14 +373,13 @@ static void testLateFirstPayload(bool quiescing)
     require(wloopRequestQuiesce(f.env.loop), "could not request stop before payload");
     if (quiescing)
     {
-        const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
         twfBeginWorkerQuiesce(&f.env.worker);
-        preconnectserverTunnelOnWorkerQuiesce(f.server, 0, context);
+        preconnectserverTunnelOnWorkerQuiesce(f.server, 0);
         sendFirst();
         require(lineIsAlive(f.line) && lineState()->idle_handle != NULL && ! f.next_init && ! f.next_payload,
                 "quiescence allowed a waiting line to open the backend");
         twfDrainWorkerDispatch(&f.env.worker);
-        preconnectserverTunnelOnWorkerStop(f.server, 0, context);
+        preconnectserverTunnelOnWorkerStop(f.server, 0);
         require(! lineIsAlive(f.line) && lineState()->idle_handle == NULL && f.prev_finish == 0 && f.next_init == 0,
                 "worker drain did not finish its waiting line through the owner");
     }

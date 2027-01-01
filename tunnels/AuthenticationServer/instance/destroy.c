@@ -5,6 +5,7 @@
 
 void authenticationserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
+    assert(context != NULL);
     authenticationserver_tstate_t *ts = tunnelGetState(t);
 
     nodeApiUnregister(t);
@@ -14,7 +15,7 @@ void authenticationserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t
     authenticationserverAuditDestroy(ts->audit);
     ts->audit = NULL;
 
-    if (UNLIKELY(ts->database_loaded && (context == NULL || context->scope != kWwLifecycleStartupRollback) &&
+    if (UNLIKELY(ts->database_loaded && context->scope != kWwLifecycleStartupRollback &&
                  ! authenticationserverSaveDatabaseForReason(ts, kAuthenticationServerSaveShutdown)))
     {
         LOGW("AuthenticationServer: final users database save failed during destroy");

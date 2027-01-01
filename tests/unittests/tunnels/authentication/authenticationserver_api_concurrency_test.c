@@ -676,17 +676,31 @@ int main(void)
     twfRequire(after_shutdown_recovery != NULL && strcmp(after_shutdown_recovery, retained_recovery) == 0,
                "final missing-primary save changed recovery backup");
     memoryFree(after_shutdown_recovery);
-    memoryFree(retained_recovery);
     char *persisted = readFile(primary);
     twfRequire(persisted != NULL && strstr(persisted, "normal-shutdown-persisted") != NULL,
                "normal process shutdown did not persist runtime changes");
+    nodeApiRegistryDestroy();
+
+    /* Only a managed checkpoint can load with a nonempty journal. Try to
+     * reopen the saved database with a corrupt journal and verify that
+     * rollback preserves every file after the primary has loaded. */
+    nodeApiRegistryInitialize();
+    char wal[1024];
+    snprintf(wal, sizeof(wal), "%s.wal", primary);
+    file = fopen(wal, "wb");
+    twfRequire(file && fputs("invalid", file) >= 0 && fclose(file) == 0, "journal corruption setup failed");
+    twfRequire(authenticationserverTunnelCreate(&node) == NULL && registrations == 3 && unregisters == 5,
+               "invalid journal did not roll back before API registration");
+    requireRecoveryFilesUnchanged(primary, backup, persisted, retained_recovery);
+    char *rejected = readFile(wal);
+    twfRequire(rejected && strcmp(rejected, "invalid") == 0, "rollback rewrote the rejected journal");
+    memoryFree(rejected);
+    memoryFree(retained_recovery);
     memoryFree(persisted);
     nodeApiRegistryDestroy();
     cJSON_Delete(settings);
     twfWorkerEnvTeardown(&env);
     userTestRuntimeCleanup();
-    char wal[1024];
-    snprintf(wal, sizeof(wal), "%s.wal", primary);
     twfRequire(remove(wal) == 0, "journal cleanup failed");
     snprintf(wal, sizeof(wal), "%s.wal.lock", primary);
     twfRequire(remove(wal) == 0, "journal lock cleanup failed");

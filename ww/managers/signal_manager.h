@@ -109,7 +109,7 @@ void signalmanagerConsumePendingShutdownSignal(void);
 void signalmanagerRetireWakeup(void);
 
 /** Coordinator only. Accept the last pending signal and freeze the shutdown result. */
-bool signalmanagerArbitrateFinalization(application_shutdown_snapshot_t *snapshot);
+bool signalmanagerArbitrateFinalization(int *exit_code);
 
 /**
  * @brief Arbitrate a startup failure against any already-pending graceful signal.

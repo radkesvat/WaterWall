@@ -147,7 +147,7 @@ static void idleFixtureTeardown(muxserver_idle_fixture_t *fixture)
 {
     muxTestDrainWorker(fixture->mux, &fixture->env.worker);
     closeIdleParent(fixture);
-    muxserverTunnelOnWorkerStop(fixture->mux, 0, wwLifecycleProcessShutdown());
+    muxserverTunnelOnWorkerStop(fixture->mux, 0);
     muxserver_tstate_t *ts = tunnelGetState(fixture->mux);
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->live_children_count), 0, "idle fixture retained a live-child reservation");
@@ -646,7 +646,7 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
         closeIdleParent(&fixture);
     if (order == 2)
         tunnelCloseFrom(fixture.next, children[2]);
-    muxserverTunnelOnWorkerStop(fixture.mux, 0, wwLifecycleProcessShutdown());
+    muxserverTunnelOnWorkerStop(fixture.mux, 0);
     for (unsigned i = 0; i < 4; ++i)
     {
         twfRequire(! lineIsAlive(children[i]), "worker drain retained an owned child");
@@ -673,7 +673,7 @@ static void caseShutdownFullInventory(unsigned order, unsigned reentrant)
     muxReactiveWorkerCheck(&ts->worker_states[0].reactive);
     twfRequireEqualU32(fixture.trace.len, 0, "shutdown emitted ordinary flow");
     twfRequireEqualU32(fixture.aborts, 4, "shutdown lost or repeated child Abort");
-    muxserverTunnelOnWorkerStop(fixture.mux, 0, wwLifecycleProcessShutdown());
+    muxserverTunnelOnWorkerStop(fixture.mux, 0);
     idleFixtureTeardown(&fixture);
 }
 
@@ -743,11 +743,11 @@ static void caseWorkerDrainIsLocal(void)
     {
         testWorkerBindWID(wid);
         twfBeginWorkerQuiesce(&workers[wid]);
-        muxserverTunnelOnWorkerQuiesce(mux, wid, wwLifecycleProcessShutdown());
+        muxserverTunnelOnWorkerQuiesce(mux, wid);
     }
     testWorkerBindWID(0);
     twfDrainWorkerDispatch(&workers[0]);
-    muxserverTunnelOnWorkerStop(mux, 0, wwLifecycleProcessShutdown());
+    muxserverTunnelOnWorkerStop(mux, 0);
     twfRequire(! lineIsAlive(children[0]) && lineIsAlive(children[1]), "worker 0 drained another worker's child");
     twfRequireEqualU32(
         (uint32_t) atomicLoadRelaxed(&ts->live_children_count), 1, "worker 0 changed worker 1's reservation");
@@ -756,7 +756,7 @@ static void caseWorkerDrainIsLocal(void)
         testWorkerBindWID(wid);
         if (wid == 1)
             twfDrainWorkerDispatch(&workers[wid]);
-        muxserverTunnelOnWorkerStop(mux, wid, wwLifecycleProcessShutdown());
+        muxserverTunnelOnWorkerStop(mux, wid);
         twfRequire(! lineIsAlive(children[wid]), "worker drain retained a child");
         twfReleaseObservedLine(children[wid]);
         tunnelCloseFrom(prev, parents[wid]);
@@ -765,7 +765,7 @@ static void caseWorkerDrainIsLocal(void)
     testWorkerBindWID(0);
     twfChainDestroy(chain);
     tunnelDestroy(prev);
-    muxserverTunnelOnStop(mux, wwLifecycleProcessShutdown());
+    muxserverTunnelOnStop(mux);
     tunnelDestroy(mux);
     tunnelDestroy(next);
     wloopDestroy(&second_loop);

@@ -594,8 +594,8 @@ static void caseSourceFinishDrainsUpload(source_close_case_t scenario)
     }
     else if (scenario == kUploadDrainWorkerStop)
     {
-        halfduplexclientQuiesceDrains(r.client, 0, NULL);
-        halfduplexclientStopDrains(r.client, 0, NULL);
+        halfduplexclientQuiesceDrains(r.client, 0);
+        halfduplexclientStopDrains(r.client, 0);
     }
     else if (scenario < kUploadDrainDeadline)
     {
@@ -942,8 +942,8 @@ static void caseSynchronousSiblingCloseSurvivesReentrantMainFinish(void)
     memoryZero(&r, sizeof(r));
     r.mode = 17;
     runtimeSetup();
-    halfduplexclientQuiesceDrains(r.client, 0, NULL);
-    halfduplexclientStopDrains(r.client, 0, NULL);
+    halfduplexclientQuiesceDrains(r.client, 0);
+    halfduplexclientStopDrains(r.client, 0);
     twfRequire(r.owner_aborts == 1 && r.upload_aborts == 1 && r.download_aborts == 1 && ! r.owner_lost,
                "forced worker stop emitted ordinary callbacks or failed to clean up siblings");
     runtimeTeardown();
@@ -961,8 +961,8 @@ static void caseDelayedPressure(bool stop)
     tunnelReleaseInput(r.next, r.upload, true);
     if (stop)
     {
-        halfduplexclientQuiesceDrains(r.client, 0, NULL);
-        halfduplexclientStopDrains(r.client, 0, NULL);
+        halfduplexclientQuiesceDrains(r.client, 0);
+        halfduplexclientStopDrains(r.client, 0);
         runtimeTurn();
         twfRequire(! r.upload_callbacks && ! lineIsAlive(r.main), "worker Stop allowed a late replay");
     }

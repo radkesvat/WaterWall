@@ -321,7 +321,6 @@ int main(void)
     wrapper->onStart(wrapper);
     server->onStart(server);
     require(applicationShutdownCommitRuntime(), "runtime commit failed");
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
 
     testBufferedMigration(13, kTunnelPayloadHandoffBytes);
     testBufferedMigration(kTunnelPayloadHandoffBytes, kTunnelPayloadHandoffBytes);

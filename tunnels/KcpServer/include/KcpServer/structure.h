@@ -65,9 +65,9 @@ struct kcpserver_carrier_s
 
 WW_EXPORT tunnel_t    *kcpserverTunnelCreate(node_t *node);
 void                   kcpserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
-void                   kcpserverTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void                   kcpserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void                   kcpserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void                   kcpserverTunnelOnQuiesceRequest(tunnel_t *t);
+void                   kcpserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
+void                   kcpserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 void                   kcpserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void                   kcpserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);
 input_result_t         kcpserverTunnelUpstreamPayload(tunnel_t *t, line_t *l, input_t *input);

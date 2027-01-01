@@ -111,5 +111,5 @@ bool reverseserverRetainPayload(tunnel_t *t, line_t *line, sbuf_t *buf);
 void reverseserverCloseLine(tunnel_t *t, line_t *line);
 void reverseserverFinishHalf(tunnel_t *t, line_t *line);
 void reverseserverPumpClose(tunnel_t *t, line_t *line);
-void reverseserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void reverseserverStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void reverseserverQuiesceDrains(tunnel_t *t, wid_t wid);
+void reverseserverStopDrains(tunnel_t *t, wid_t wid);

@@ -102,9 +102,9 @@ WW_EXPORT void         reverseclientTunnelDestroy(tunnel_t *t, const ww_lifecycl
 WW_EXPORT tunnel_t    *reverseclientTunnelCreate(node_t *node);
 
 void reverseclientTunnelOnStart(tunnel_t *t);
-void reverseclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void reverseclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void reverseclientTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
+void reverseclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
+void reverseclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
+void reverseclientTunnelOnStop(tunnel_t *t);
 void reverseclientVerifyDrained(const reverseclient_tstate_t *ts);
 
 void reverseclientTunnelUpstreamInit(tunnel_t *t, line_t *l);

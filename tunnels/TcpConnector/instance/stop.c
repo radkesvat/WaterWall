@@ -1,8 +1,7 @@
 #include "structure.h"
 
-void tcpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void tcpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     tcpconnector_tstate_t *ts = tunnelGetState(t);
     assert(ts->idle_tables != NULL);
@@ -12,9 +11,8 @@ void tcpconnectorTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycl
     }
 }
 
-void tcpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void tcpconnectorTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
 
     tcpconnector_tstate_t *ts = tunnelGetState(t);

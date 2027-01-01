@@ -76,7 +76,7 @@ enum
 WW_EXPORT void      testerserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t *testerserverTunnelCreate(node_t *node);
 
-void testerserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void testerserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 
 void           testerserverTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void           testerserverTunnelUpstreamFinish(tunnel_t *t, line_t *l);

@@ -79,11 +79,11 @@ static void caseWorkerOneTimerFailure(void)
     twfRequire(fixture.worker_states[0].sweep_timer != NULL, "a failed worker must not delete another worker's timer");
 
     wid_t previous = tosSetCurrentWorker(0);
-    usercontrollerTunnelOnWorkerQuiesce(fixture.tunnel, 0, wwLifecycleProcessShutdown());
+    usercontrollerTunnelOnWorkerQuiesce(fixture.tunnel, 0);
     twfRequire(fixture.worker_states[0].sweep_timer == NULL, "worker quiesce must delete its published timer");
 
     discard tosSetCurrentWorker(1);
-    usercontrollerTunnelOnWorkerQuiesce(fixture.tunnel, 1, wwLifecycleProcessShutdown());
+    usercontrollerTunnelOnWorkerQuiesce(fixture.tunnel, 1);
     twfRequire(fixture.worker_states[1].sweep_timer == NULL, "a missing timer must remain safe during quiesce");
     discard tosSetCurrentWorker(previous);
 

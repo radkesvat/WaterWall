@@ -1260,9 +1260,9 @@ static void testDedicatedHead(tunnel_t *application, const asyncdns_options_t *o
             errno == ECONNREFUSED && ! observed_line && ! transport->sockets->line && transport->sockets->refs == 1,
         "late connect opened a private DNS line or left its socket retained");
     twfRequire(dnsTransportClose(handle, transport) == 0, "could not close rejected virtual handle");
-    domainresolverTunnelOnWorkerQuiesce(resolver, 0, wwLifecycleProcessShutdown());
+    domainresolverTunnelOnWorkerQuiesce(resolver, 0);
     twfDrainWorkerDispatch(getCurrentWorker());
-    domainresolverTunnelOnWorkerStop(resolver, 0, wwLifecycleProcessShutdown());
+    domainresolverTunnelOnWorkerStop(resolver, 0);
     // The source can still own a line when the provider's Stop hook has finished.
     twfRequire(
         lineCanStartWork(waiter, source) &&

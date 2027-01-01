@@ -84,7 +84,7 @@ tunnel_t *ptcTunnelCreate(node_t *node)
 
     t->onStart          = &ptcTunnelOnStart;
     t->onQuiesceRequest = &ptcTunnelOnQuiesceRequest;
-    t->onStop           = &ptcTunnelOnStop;
+    t->onStop           = &ptcDestroyLwipResources;
     t->onWorkerStop     = &ptcTunnelOnWorkerStop;
     t->onDestroy        = &ptcTunnelDestroy;
 

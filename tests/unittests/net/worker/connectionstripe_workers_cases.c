@@ -196,9 +196,9 @@ static void stripeWorkerDrain(void *worker_arg, void *arg1, void *arg2, void *ar
     worker_t *worker = worker_arg;
     discard   arg2;
     discard   arg3;
-    sw.server->onWorkerQuiesce(sw.server, worker->wid, testShutdownContext());
-    sw.server->onWorkerStop(sw.server, worker->wid, testShutdownContext());
-    sw.wrapper->onWorkerStop(sw.wrapper, worker->wid, testShutdownContext());
+    sw.server->onWorkerQuiesce(sw.server, worker->wid);
+    sw.server->onWorkerStop(sw.server, worker->wid);
+    sw.wrapper->onWorkerStop(sw.wrapper, worker->wid);
     atomicStoreExplicit((atomic_bool *) arg1, true, memory_order_release);
 }
 
@@ -300,7 +300,7 @@ void testConnectionStripeWorkers(void)
                         lineUnref(observed[i]);
                     }
                     twfChainDestroy(sw.chain);
-                    pipetunnelDestroy(sw.wrapper, testShutdownContext());
+                    pipetunnelDestroy(sw.wrapper, wwLifecycleProcessShutdown());
                     tunnelDestroy(sw.transport);
                     tunnelDestroy(sw.backend);
                 }

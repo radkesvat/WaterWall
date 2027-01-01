@@ -340,7 +340,7 @@ int main(void)
     exhaustedBudget();
     twfRequire(! ts->database_dirty && ts->store.stats_revision == 0 && ts->store.config_revision == 1,
                "live samples mutated durable account state");
-    authenticationserverTunnelOnWorkerQuiesce(server, 0, wwLifecycleStartupRollback());
+    authenticationserverTunnelOnWorkerQuiesce(server, 0);
     twfRequire(ts->live_timer == NULL, "measurement timer remained armed");
     authenticationserverSessionsDestroy(ts);
     twfRequire(ts->live_bytes == 0, "measurement storage leaked at shutdown");

@@ -9,8 +9,8 @@ void      wireguardserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t
 bool      wireguardserverTunnelDescribe(tunnel_t *t, topology_t *graph);
 void      wireguardserverTunnelOnPrepare(tunnel_t *t);
 void      wireguardserverTunnelOnStart(tunnel_t *t);
-void      wireguardserverTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void      wireguardserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void      wireguardserverTunnelOnQuiesceRequest(tunnel_t *t);
+void      wireguardserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
 
 void wireguardserverTunnelUpstreamInit(tunnel_t *t, line_t *line);
 input_result_t wireguardserverTunnelUpstreamPayload(tunnel_t *t, line_t *line, input_t *input);

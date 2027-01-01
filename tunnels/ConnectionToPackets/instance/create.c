@@ -24,7 +24,7 @@ static void initializeTunnelCallbacks(tunnel_t *t)
     t->onPrepare        = &ctpTunnelOnPrepare;
     t->onStart          = &ctpTunnelOnStart;
     t->onQuiesceRequest = &ctpTunnelOnQuiesceRequest;
-    t->onStop           = &ctpTunnelOnStop;
+    t->onStop           = &ctpDestroyLwipResources;
     t->onWorkerStop     = &ctpTunnelOnWorkerStop;
     t->onDestroy        = &ctpTunnelDestroy;
 }

@@ -426,25 +426,26 @@ application_shutdown_request_result_e signalmanagerArbitrateStartupFailure(int e
 }
 #endif
 
-bool signalmanagerArbitrateFinalization(application_shutdown_snapshot_t *snapshot)
+bool signalmanagerArbitrateFinalization(int *exit_code)
 {
 #if defined(OS_WIN)
     // Console requests already serialize with finalization on the controller mutex.
-    return applicationShutdownBeginFinalizing(snapshot);
+    return applicationShutdownBeginFinalizing(exit_code);
 #else
     sigset_t previous;
     if (! signalmanagerBlockGracefulSet(&previous))
         return false;
     discard    acceptPendingSignal();
-    const bool frozen = applicationShutdownBeginFinalizing(snapshot);
-    signalmanagerRestoreSignalMask(&previous, frozen ? snapshot->exit_code : 1);
+    const bool frozen = applicationShutdownBeginFinalizing(exit_code);
+    signalmanagerRestoreSignalMask(&previous, frozen ? *exit_code : 1);
     return frozen;
 #endif
 }
 
 bool requestProgramShutdown(int exit_code)
 {
-    return applicationShutdownRequest(exit_code, kApplicationShutdownReasonProgrammatic);
+    return applicationShutdownRequestTyped(exit_code, kApplicationShutdownReasonProgrammatic) !=
+           kApplicationShutdownRequestUnavailable;
 }
 
 bool signalmanagerRequestShutdownPreservingAcceptedStatus(int exit_code)

@@ -102,7 +102,7 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
 
     twfBeginWorkerQuiesce(&env.worker);
     localidletableQuiesce(idle_table);
-    muxclientTunnelOnWorkerQuiesce(mux, 0, wwLifecycleProcessShutdown());
+    muxclientTunnelOnWorkerQuiesce(mux, 0);
     twfDrainWorkerDispatch(&env.worker);
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
     twfRequire(socket.idle_tables[0] == NULL, "SocketManager retained the drained UdpListener inventory");
@@ -114,10 +114,10 @@ static void caseUdpSourceDrainsBeforeMuxWorkerStop(uint8_t mode)
     socketmanagerDrainUdpSocketForWorker(&socket, 0);
     twfRequireEqualU32(trace.prev_finish, 0, "repeated SocketManager drain emitted another source Finish");
 
-    muxclientTunnelOnWorkerStop(mux, 0, wwLifecycleProcessShutdown());
+    muxclientTunnelOnWorkerStop(mux, 0);
     twfRequire(! lineIsAlive(parent), "Mux worker stop left its zero-child internal parent alive");
     twfRequireEqualU32(trace.next_finish, 0, "shutdown sent Finish from an aborted parent");
-    muxclientTunnelOnWorkerStop(mux, 0, wwLifecycleProcessShutdown());
+    muxclientTunnelOnWorkerStop(mux, 0);
     twfRequireEqualU32(trace.next_finish, 0, "repeated Mux worker stop reclosed its internal parent");
 
     twfRequireLineStateZeroed(child, udp, "UdpListener state survived source-owner drain");

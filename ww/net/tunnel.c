@@ -138,79 +138,21 @@ void tunnelPacketDefaultDownstreamResume(tunnel_t *self, line_t *line)
     tunnelPacketPrevDownstreamResume(self, line);
 }
 
-// Default function to prepare the tunnel
-void tunnelDefaultOnPrepare(tunnel_t *t)
+static void tunnelDefaultStatus(tunnel_t *t)
 {
     discard t;
 }
 
-// Default function to start the tunnel
-void tunnelDefaultOnStart(tunnel_t *t)
-{
-    discard t;
-}
-
-void tunnelDefaultOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
-{
-    discard t;
-    discard context;
-}
-
-void tunnelDefaultOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void tunnelDefaultWorkerLifecycle(tunnel_t *t, wid_t wid)
 {
     discard t;
     discard wid;
-    discard context;
-}
-
-void tunnelDefaultOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context)
-{
-    discard t;
-    discard context;
-}
-
-void tunnelDefaultOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
-{
-    discard t;
-    discard wid;
-    discard context;
-}
-
-void tunnelDefaultOnStop(tunnel_t *t, const ww_lifecycle_context_t *context)
-{
-    discard t;
-    discard context;
 }
 
 void tunnelDefaultOnDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard context;
     tunnelDestroy(t);
-}
-
-void tunnelOwnedChildQuiesceRequest(tunnel_t *child)
-{
-    child->onQuiesceRequest(child, wwLifecycleOwnedChildStop());
-}
-
-void tunnelOwnedChildWorkerQuiesce(tunnel_t *child, wid_t wid)
-{
-    child->onWorkerQuiesce(child, wid, wwLifecycleOwnedChildStop());
-}
-
-void tunnelOwnedChildQuiesceWait(tunnel_t *child)
-{
-    child->onQuiesceWait(child, wwLifecycleOwnedChildStop());
-}
-
-void tunnelOwnedChildWorkerStop(tunnel_t *child, wid_t wid)
-{
-    child->onWorkerStop(child, wid, wwLifecycleOwnedChildStop());
-}
-
-void tunnelOwnedChildStop(tunnel_t *child)
-{
-    child->onStop(child, wwLifecycleOwnedChildStop());
 }
 
 void tunnelOwnedChildDestroy(tunnel_t *child)
@@ -261,13 +203,13 @@ tunnel_t *tunnelCreate(node_t *node, size_t tstate_size, size_t lstate_size)
                               .fnPacketPauseD   = &tunnelPacketDefaultDownstreamPause,
                               .fnPacketResumeU  = &tunnelPacketDefaultUpstreamResume,
                               .fnPacketResumeD  = &tunnelPacketDefaultDownstreamResume,
-                              .onPrepare        = &tunnelDefaultOnPrepare,
-                              .onStart          = &tunnelDefaultOnStart,
-                              .onQuiesceRequest = &tunnelDefaultOnQuiesceRequest,
-                              .onWorkerQuiesce  = &tunnelDefaultOnWorkerQuiesce,
-                              .onQuiesceWait    = &tunnelDefaultOnQuiesceWait,
-                              .onWorkerStop     = &tunnelDefaultOnWorkerStop,
-                              .onStop           = &tunnelDefaultOnStop,
+                              .onPrepare        = &tunnelDefaultStatus,
+                              .onStart          = &tunnelDefaultStatus,
+                              .onQuiesceRequest = &tunnelDefaultStatus,
+                              .onWorkerQuiesce  = &tunnelDefaultWorkerLifecycle,
+                              .onQuiesceWait    = &tunnelDefaultStatus,
+                              .onWorkerStop     = &tunnelDefaultWorkerLifecycle,
+                              .onStop           = &tunnelDefaultStatus,
                               .onDestroy        = &tunnelDefaultOnDestroy,
                               .tstate_size      = aligned_tstate_size,
                               .lstate_size      = aligned_lstate_size,

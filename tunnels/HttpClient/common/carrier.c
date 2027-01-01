@@ -133,12 +133,11 @@ void httpclientCarrierStart(tunnel_t *t, line_t *application)
     httpclientStartTransport(t, carrier);
 }
 
-void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void httpclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
     assert(currentThreadOwnsWorker(wid));
     httpclient_tstate_t       *ts       = tunnelGetState(t);
     httpclient_worker_state_t *ws       = &ts->workers[wid];
-    discard                    context;
     /* WW has canceled all continuations. Idle carriers and split wires
      * still belong to this worker and must not start another drain. */
     while (ws->owned_lines != NULL)

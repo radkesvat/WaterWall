@@ -332,7 +332,7 @@ static void teardown(void)
     if (lineCanStartWork(f.owner_line, f.prev))
         tunnelCloseFrom(f.prev, f.owner_line);
     httpTestSettle(f.env.loop);
-    httpTestStopWorker(f.http, wwLifecycleStartupRollback());
+    httpTestStopWorker(f.http);
 #ifdef TEST_HTTP_CLIENT
     memoryFree(ts->workers);
 #else

@@ -89,9 +89,9 @@ void udplistenerProgress(tunnel_t *t, line_t *line);
 WW_EXPORT void         udplistenerTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *udplistenerTunnelCreate(node_t *node);
 
-void udplistenerTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context);
-void udplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void udplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void udplistenerTunnelOnQuiesceRequest(tunnel_t *t);
+void udplistenerTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
+void udplistenerTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 
 void udplistenerTunnelDownstreamInit(tunnel_t *t, line_t *l);
 void udplistenerTunnelDownstreamEst(tunnel_t *t, line_t *l);

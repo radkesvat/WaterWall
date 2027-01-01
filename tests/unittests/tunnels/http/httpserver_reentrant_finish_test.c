@@ -281,7 +281,7 @@ static void fixtureStartDirect(httpserver_fixture_t *fixture)
 static void fixtureTeardown(httpserver_fixture_t *fixture)
 {
     if (lineIsAlive(fixture->line))
-        httpTestStopWorker(fixture->http, wwLifecycleStartupRollback());
+        httpTestStopWorker(fixture->http);
     twfRequireNoLeakedBuffers();
     twfRequire(twfComponentTimers(fixture->env.loop) == 0, "HttpServer retained a drain timer after cleanup");
     twfReleaseObservedLine(fixture->line);
@@ -437,7 +437,7 @@ static void caseCapableInitRefusesStoppedWorker(void)
     httpserver_fixture_t fixture;
     fixtureSetup(&fixture);
     fixturePrepareCapable(&fixture, kHttpVersionModeHttp2);
-    httpTestStopWorker(fixture.http, wwLifecycleStartupRollback());
+    httpTestStopWorker(fixture.http);
     tunnelNextUpstreamInit(fixture.prev, fixture.line);
     httpserver_tstate_t *ts = tunnelGetState(fixture.http);
     twfRequire(lineCanStartWork(fixture.line, fixture.prev) && ! lineTunnelIsAttached(fixture.line, fixture.http) &&
@@ -512,7 +512,7 @@ static void caseUnacceptedWireStop(http_version_mode_t mode)
     httpserver_tstate_t *ts = tunnelGetState(fixture.http);
     twfRequire(! fixture.service && ! fixture.trace.next_init && ! list_empty(&ts->split_workers[0].transports),
                "incomplete wire lost its inventory entry or exposed service");
-    httpTestStopWorker(fixture.http, wwLifecycleProcessShutdown());
+    httpTestStopWorker(fixture.http);
     twfRequire(! lineIsAlive(fixture.line) && list_empty(&ts->split_workers[0].transports) &&
                    ! fixture.trace.next_finish && ! fixture.trace.prev_finish,
                "Stop left an unaccepted wire or notified an absent service");

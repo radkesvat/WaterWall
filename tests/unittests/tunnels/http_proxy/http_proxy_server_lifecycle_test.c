@@ -1371,8 +1371,8 @@ static void runSuite(uint32_t large_size, uint32_t splice_limit)
     runServerBufferCases(chain);
     workerShutdown(chain);
     twfChainDestroy(chain);
-    httpproxyserverTunnelDestroy(proxy, NULL);
-    httpproxyserverTunnelDestroy(local_proxy, NULL);
+    httpproxyserverTunnelDestroy(proxy, wwLifecycleProcessShutdown());
+    httpproxyserverTunnelDestroy(local_proxy, wwLifecycleProcessShutdown());
     tunnelDestroy(entry);
     tunnelDestroy(prev);
     tunnelDestroy(next);

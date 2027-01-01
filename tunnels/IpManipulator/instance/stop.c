@@ -1,31 +1,31 @@
 #include "structure.h"
 
-void ipmanipulatorOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+void ipmanipulatorOnQuiesceRequest(tunnel_t *t)
 {
-    discard context;
-    tunnelOwnedChildQuiesceRequest(ipmanipulatorUnchainedTlsChild(t));
+    tunnel_t *child = ipmanipulatorUnchainedTlsChild(t);
+    child->onQuiesceRequest(child);
 }
 
-void ipmanipulatorOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void ipmanipulatorOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
-    tunnelOwnedChildWorkerQuiesce(ipmanipulatorUnchainedTlsChild(t), wid);
+    tunnel_t *child = ipmanipulatorUnchainedTlsChild(t);
+    child->onWorkerQuiesce(child, wid);
 }
 
-void ipmanipulatorOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context)
+void ipmanipulatorOnQuiesceWait(tunnel_t *t)
 {
-    discard context;
-    tunnelOwnedChildQuiesceWait(ipmanipulatorUnchainedTlsChild(t));
+    tunnel_t *child = ipmanipulatorUnchainedTlsChild(t);
+    child->onQuiesceWait(child);
 }
 
-void ipmanipulatorOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void ipmanipulatorOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
-    tunnelOwnedChildWorkerStop(ipmanipulatorUnchainedTlsChild(t), wid);
+    tunnel_t *child = ipmanipulatorUnchainedTlsChild(t);
+    child->onWorkerStop(child, wid);
 }
 
-void ipmanipulatorOnStop(tunnel_t *t, const ww_lifecycle_context_t *context)
+void ipmanipulatorOnStop(tunnel_t *t)
 {
-    discard context;
-    tunnelOwnedChildStop(ipmanipulatorUnchainedTlsChild(t));
+    tunnel_t *child = ipmanipulatorUnchainedTlsChild(t);
+    child->onStop(child);
 }

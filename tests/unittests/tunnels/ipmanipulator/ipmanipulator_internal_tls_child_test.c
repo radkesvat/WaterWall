@@ -54,9 +54,9 @@ static void requirePrivateChild(tunnel_t *t, const char *expected_name, const ch
             "structured child settings did not preserve the exact SNI");
 }
 
-static const node_t     *observed;
-static TunnelLifecycleCb destroyChild;
-static unsigned          visits;
+static const node_t   *observed;
+static TunnelDestroyCb destroyChild;
+static unsigned        visits;
 
 static void requireOneVisit(const char *stage)
 {
@@ -70,22 +70,18 @@ static void observeChild(tunnel_t *t)
     ++visits;
 }
 
-static void observeShutdown(tunnel_t *t, const ww_lifecycle_context_t *context)
-{
-    require(context->scope == kWwLifecycleOwnedChildStop && context->close_policy == kWwLifecycleCloseAbortive,
-            "TLS helper received the parent's shutdown context");
-    observeChild(t);
-}
-
-static void observeWorker(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void observeWorker(tunnel_t *t, wid_t wid)
 {
     require(currentThreadOwnsWorker(wid), "TLS child received the wrong worker ID");
-    observeShutdown(t, context);
+    observeChild(t);
 }
 
 static void observeDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
-    observeShutdown(t, context);
+    observeChild(t);
+    require(context && context->scope == kWwLifecycleOwnedChildStop &&
+                context->close_policy == kWwLifecycleCloseAbortive,
+            "TLS helper received the parent's shutdown context");
     require(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(observed->node_settings_json, "sni")),
             "TLS settings released before child destruction");
     destroyChild(t, context);
@@ -109,11 +105,11 @@ static void testLifecycle(tunnel_t *owner, tunnel_t *plain)
     tunnel_t *child         = observed->instance;
     child->onPrepare        = observeChild;
     child->onStart          = observeChild;
-    child->onQuiesceRequest = observeShutdown;
+    child->onQuiesceRequest = observeChild;
     child->onWorkerQuiesce  = observeWorker;
-    child->onQuiesceWait    = observeShutdown;
+    child->onQuiesceWait    = observeChild;
     child->onWorkerStop     = observeWorker;
-    child->onStop           = observeShutdown;
+    child->onStop           = observeChild;
     destroyChild            = child->onDestroy;
     child->onDestroy        = observeDestroy;
 
@@ -124,32 +120,32 @@ static void testLifecycle(tunnel_t *owner, tunnel_t *plain)
     owner->onStart(owner);
     plain->onStart(plain);
     requireOneVisit("TLS start count");
-    owner->onQuiesceRequest(owner, context);
-    plain->onQuiesceRequest(plain, context);
+    owner->onQuiesceRequest(owner);
+    plain->onQuiesceRequest(plain);
     requireOneVisit("TLS quiesce request count");
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
         testWorkerBindWID(wid);
         twfBeginWorkerQuiesce(getWorker(wid));
-        owner->onWorkerQuiesce(owner, wid, context);
-        plain->onWorkerQuiesce(plain, wid, context);
+        owner->onWorkerQuiesce(owner, wid);
+        plain->onWorkerQuiesce(plain, wid);
         requireOneVisit("TLS worker quiesce count");
     }
     testWorkerBindWID(0);
-    owner->onQuiesceWait(owner, context);
-    plain->onQuiesceWait(plain, context);
+    owner->onQuiesceWait(owner);
+    plain->onQuiesceWait(plain);
     requireOneVisit("TLS quiesce wait count");
     for (wid_t wid = 0; wid < getWorkersCount(); ++wid)
     {
         testWorkerBindWID(wid);
         twfDrainWorkerDispatch(getWorker(wid));
-        owner->onWorkerStop(owner, wid, context);
-        plain->onWorkerStop(plain, wid, context);
+        owner->onWorkerStop(owner, wid);
+        plain->onWorkerStop(plain, wid);
         requireOneVisit("TLS worker stop count");
     }
     testWorkerBindWID(0);
-    owner->onStop(owner, context);
-    plain->onStop(plain, context);
+    owner->onStop(owner);
+    plain->onStop(plain);
     requireOneVisit("TLS stop count");
     twfChainDestroy(chain);
     destroyManipulator(owner->node, context);

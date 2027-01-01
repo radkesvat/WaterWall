@@ -30,7 +30,6 @@ static unsigned int clear_calls;
 static unsigned int bring_down_calls;
 static unsigned int script_calls;
 static unsigned int failure_calls;
-static int          selected_exit;
 static bool         dns_set_ok;
 static bool         dns_clear_ok;
 static bool         dns_cancelled;
@@ -130,14 +129,9 @@ static bool fakeBringDown(tun_device_t *device)
     return bring_down_ok;
 }
 
-static void fakeRecordFailure(int code, application_shutdown_reason_e reason)
+static void fakeRecordSubsystemFailure(void)
 {
-    require(code != 0 && reason == kApplicationShutdownReasonSubsystemFailure, "bad cleanup failure");
     ++failure_calls;
-    if (selected_exit == 0)
-    {
-        selected_exit = code;
-    }
 }
 
 static tun_device_t *fakeCreate(const char *name, bool offload, bool multi_queue_requested, uint16_t mtu,
@@ -244,10 +238,10 @@ void tundeviceOnIPPacketReceived(tun_device_t *device, void *userdata, sbuf_t *b
 #define tundeviceDnsNeedsCleanup           fakeLinuxDnsNeedsCleanup
 #define tundeviceLastCommandOutcomeUnknown fakeLinuxCommandUnknown
 #define tundeviceBringDown                 fakeBringDown
-#define applicationShutdownRecordFailure   fakeRecordFailure
 #define tundeviceCreate                    fakeCreate
 #define tundeviceCreateOwned(name, offload, multi_queue_requested, mtu, userdata, cb, policy, opaque_mode, ownership)  \
     fakeCreate(name, offload, multi_queue_requested, mtu, userdata, cb, policy, opaque_mode)
+#define applicationShutdownRecordSubsystemFailure fakeRecordSubsystemFailure
 #ifdef OS_WIN
 #define tundeviceRegisterKillSwitch    fakeRegisterKillSwitch
 #define tundeviceRevokeKillSwitch      fakeRevokeKillSwitch
@@ -273,7 +267,6 @@ static void resetProbe(void)
     add_failures                                                                    = 0;
     route_outcome_unknown                                                           = false;
     delete_unknowns = last_deleted = 0;
-    selected_exit                  = 0;
     dns_set_ok = dns_clear_ok = bring_down_ok = dns_helper_started = true;
     dns_cancelled = partial_dns = false;
     last_offload_requested = last_multi_queue_requested = false;
@@ -398,8 +391,8 @@ static void testProtectedAdapterLifecycle(bool owner, bool authorize, bool route
     require(grants == (owner ? 1U : 0U) && adds[0] == (! owner || authorize ? 1U : 0U), "incorrect TUN grant");
     require(revocations == (owner && authorize && ! route_ok ? 1U : 0U), "startup rollback grant settlement");
 
-    tundeviceTunnelOnQuiesceWait(tunnel, wwLifecycleProcessShutdown());
-    tundeviceTunnelOnQuiesceWait(tunnel, wwLifecycleProcessShutdown());
+    tundeviceTunnelOnQuiesceWait(tunnel);
+    tundeviceTunnelOnQuiesceWait(tunnel);
     require(! registered && revocations == (owner && authorize ? 1U : 0U), "repeat cleanup changed grant ownership");
     tunnelDestroy(tunnel);
 }
@@ -549,18 +542,17 @@ static void testOwnerCleanup(void)
     state->pre_down_pending                                    = true;
     dns_clear_ok = bring_down_ok = false;
     delete_failures              = 5;
-    selected_exit                = 47;
-    tundeviceTunnelOnQuiesceWait(tunnel, wwLifecycleProcessShutdown());
+    tundeviceTunnelOnQuiesceWait(tunnel);
     require(clear_calls == 1 && bring_down_calls == 1 && deletes[1] == 1, "one failure prevented independent cleanup");
-    require(failure_calls == 1 && selected_exit == 47, "cleanup replaced first failure");
+    require(failure_calls == 1, "the owner did not report a single subsystem failure");
     dns_clear_ok = bring_down_ok = true;
     delete_failures              = 0;
-    tundeviceTunnelOnQuiesceWait(tunnel, wwLifecycleProcessShutdown());
+    tundeviceTunnelOnQuiesceWait(tunnel);
     require(script_calls == 1 && state->system_routes_installed == 0 && ! state->dns_servers_installed,
             "repeated stop did not preserve cleanup ownership");
-    selected_exit = 0;
-    tundeviceTunnelOnQuiesceWait(tunnel, wwLifecycleProcessShutdown());
-    require(selected_exit == 1, "earlier cleanup failure lost after later successful cleanup");
+    failure_calls = 0;
+    tundeviceTunnelOnQuiesceWait(tunnel);
+    require(failure_calls == 1, "the owner lost the earlier cleanup failure after a successful retry");
     tunnelDestroy(tunnel);
 }
 
@@ -607,7 +599,7 @@ static void testStartupRollback(bool gso_requested, bool cancelled, bool cleanup
     require(state->dns_servers_installed == (helper_started && ! cleanup_ok) && failure_calls == 0,
             "startup cleanup lost ownership or claimed controller");
     dns_clear_ok = true;
-    tundeviceTunnelOnQuiesceWait(tunnel, wwLifecycleStartupRollback());
+    tundeviceTunnelOnQuiesceWait(tunnel);
     require(script_calls == 0 && ! state->dns_servers_installed, "rollback ran script or failed retry");
     tunnelDestroy(tunnel);
 }

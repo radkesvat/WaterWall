@@ -411,7 +411,7 @@ static void closeLine(void)
         sourceClose();
     twfReleaseObservedLine(line);
     twfChainDestroy(chain);
-    httpproxyclientTunnelDestroy(proxy, NULL);
+    httpproxyclientTunnelDestroy(proxy, wwLifecycleProcessShutdown());
     tunnelDestroy(prev);
     tunnelDestroy(next);
 

@@ -189,7 +189,7 @@ enum
 WW_EXPORT void         realityserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *realityserverTunnelCreate(node_t *node);
 
-void    realityserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void    realityserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 void    realityserverRetireVisitor(tunnel_t *t, line_t *frontend);
 void    realityserverProtocolProgress(tunnel_t *t, line_t *line);
 line_t *realityserverFrontend(tunnel_t *t, line_t *source);

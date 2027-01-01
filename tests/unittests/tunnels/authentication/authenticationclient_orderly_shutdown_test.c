@@ -276,15 +276,15 @@ static void caseWorkerStopClosesPublishedControlLineExactlyOnce(void)
     authenticationclient_tstate_t *ts = tunnelGetState(fixture.client);
     ts->control_line                  = line;
     tunnelNextUpstreamInit(fixture.client, line);
-    authenticationclientTunnelOnQuiesceRequest(fixture.client, wwLifecycleProcessShutdown());
-    authenticationclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
-    authenticationclientTunnelOnWorkerStop(fixture.client, 0, wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnQuiesceRequest(fixture.client);
+    authenticationclientTunnelOnWorkerQuiesce(fixture.client, 0);
+    authenticationclientTunnelOnWorkerStop(fixture.client, 0);
 
     twfRequire(ts->control_line == NULL, "worker stop retained the control-line inventory slot");
     twfRequire(! lineIsAlive(line), "worker stop left the owned control line logically alive");
     twfRequireEqualU32(fixture.trace.next_finish, 1, "worker stop did not finish the control line exactly once");
 
-    authenticationclientTunnelOnWorkerStop(fixture.client, 0, wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnWorkerStop(fixture.client, 0);
     twfRequireEqualU32(fixture.trace.next_finish, 1, "repeated worker stop finished the control line twice");
 
     twfReleaseObservedLine(line);
@@ -322,12 +322,12 @@ static void caseCatchupProgressTimer(bool refuse)
         tosRequireNoProcessApiCall();
     }
 
-    authenticationclientTunnelOnQuiesceRequest(fixture.client, wwLifecycleProcessShutdown());
-    authenticationclientTunnelOnWorkerQuiesce(fixture.client, 0, wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnQuiesceRequest(fixture.client);
+    authenticationclientTunnelOnWorkerQuiesce(fixture.client, 0);
     twfRequire(! tunnelWakePending(&ts->progress_timer), "quiescence retained catch-up callback root");
     authenticationclientScheduleSyncProgress(fixture.client);
     twfRequire(! tunnelWakePending(&ts->progress_timer), "quiescence rearmed catch-up");
-    authenticationclientTunnelOnWorkerStop(fixture.client, 0, wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnWorkerStop(fixture.client, 0);
     twfReleaseObservedLine(line);
     twfChainDestroy(chain);
     fixtureTeardown(&fixture);

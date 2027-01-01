@@ -860,9 +860,9 @@ int main(void)
                    lineRunnableEventCount(replacement) != 0,
                "queued Resume did not wait for outstanding feedback");
     wireguardDeviceDestroy(&remote_engine);
-    client->onQuiesceRequest(client, wwLifecycleProcessShutdown());
+    client->onQuiesceRequest(client);
     twfBeginWorkerQuiesce(getCurrentWorker());
-    client->onWorkerQuiesce(client, 0, wwLifecycleProcessShutdown());
+    client->onWorkerQuiesce(client, 0);
     twfRequire(! tunnelNotifyPending(client, replacement, true, kNotifyWritable | kNotifyDelivery),
                "quiescence retained a carrier continuation");
     twfRequire(! state->engine.callbacks.output(state, bufferpoolGetSmallBuffer(environment.pools[0]), NULL, NULL, 0) &&
@@ -872,10 +872,10 @@ int main(void)
     twfRequire(carrier_receives == 2, "quiesced carrier admitted new input");
     lineRef(replacement);
     twfDrainWorkerDispatch(getCurrentWorker());
-    client->onWorkerStop(client, 0, wwLifecycleProcessShutdown());
+    client->onWorkerStop(client, 0);
     twfRequire(! lineIsAlive(replacement) && state->carrier == NULL, "worker drain retained a live normal line");
     twfReleaseObservedLine(replacement);
-    client->onWorkerStop(client, 0, wwLifecycleProcessShutdown());
+    client->onWorkerStop(client, 0);
     twfChainDestroy(chain);
     client->onDestroy(client, wwLifecycleProcessShutdown());
     tunnelDestroy(sink);

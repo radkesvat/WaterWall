@@ -63,17 +63,17 @@ static unsigned          routeChildCount(interface_route_context_t *route);
 static void              udpLengthMatrix(fixture_t *fixture, line_t *packet_line);
 static input_result_t    emit(tunnel_t *t, line_t *line, input_t *input);
 
-void __real_nodemanagerQuiesceWorker(wid_t, const ww_lifecycle_context_t *);
-void __wrap_nodemanagerQuiesceWorker(wid_t, const ww_lifecycle_context_t *);
-void __real_nodemanagerStopWorkerResources(wid_t, const ww_lifecycle_context_t *);
-void __wrap_nodemanagerStopWorkerResources(wid_t, const ww_lifecycle_context_t *);
+void __real_nodemanagerQuiesceWorker(wid_t);
+void __wrap_nodemanagerQuiesceWorker(wid_t);
+void __real_nodemanagerStopWorkerResources(wid_t);
+void __wrap_nodemanagerStopWorkerResources(wid_t);
 void __real_workerMessagesDestroyDetached(worker_message_queue_t *);
 void __wrap_workerMessagesDestroyDetached(worker_message_queue_t *);
-void __wrap_nodemanagerQuiesceWorker(wid_t wid, const ww_lifecycle_context_t *context)
+void __wrap_nodemanagerQuiesceWorker(wid_t wid)
 {
-    __real_nodemanagerQuiesceWorker(wid, context);
+    __real_nodemanagerQuiesceWorker(wid);
 }
-void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context_t *context)
+void __wrap_nodemanagerStopWorkerResources(wid_t wid)
 {
     for (unsigned i = 0; i < 2; ++i)
     {
@@ -86,7 +86,7 @@ void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context
         const uint8_t     index      = netif_get_index(&route->netif);
         const uint32_t    generation = route->netif.generation;
         ww_lwip_engine_t *engine     = route->engine;
-        ptcTunnelOnWorkerStop(fixtures[i].ptc, wid, context);
+        ptcTunnelOnWorkerStop(fixtures[i].ptc, wid);
         CHECK(lineIsAlive(tunnelchainGetWorkerPacketLine(fixtures[i].chain, wid)));
         ww_lwip_engine_t *previous;
         CHECK(wwLwipEngineEnter(engine, &previous));
@@ -94,7 +94,7 @@ void __wrap_nodemanagerStopWorkerResources(wid_t wid, const ww_lifecycle_context
             CHECK(pcb->netif_idx != index || pcb->netif_generation != generation);
         wwLwipEngineLeave(engine, previous);
     }
-    __real_nodemanagerStopWorkerResources(wid, context);
+    __real_nodemanagerStopWorkerResources(wid);
 }
 void __wrap_workerMessagesDestroyDetached(worker_message_queue_t *queue)
 {
@@ -525,7 +525,7 @@ static void finishTimer(wtimer_t *timer)
         packetAffinityForwardTagged(state->input_affinity, line, stale, 1);
         CHECK(p->init == before && ownedLineCount(fixtures[0].ptc, wid) == 0);
         p->undelivered_udp[0] = 0;
-        CHECK((wid == 0 ? workerInstallApplicationQuiesceRequest(getWorker(wid), wwLifecycleProcessShutdown())
+        CHECK((wid == 0 ? workerInstallApplicationQuiesceRequest(getWorker(wid))
                         : workerRequestQuiesceResult(getWorker(wid))) != kWorkerQuiesceRequestUnavailable);
         return;
     }
@@ -567,7 +567,7 @@ static void finishTimer(wtimer_t *timer)
     CHECK(wtimerReset(timer, 10));
     return;
 #endif
-    CHECK((wid == 0 ? workerInstallApplicationQuiesceRequest(getWorker(wid), wwLifecycleProcessShutdown())
+    CHECK((wid == 0 ? workerInstallApplicationQuiesceRequest(getWorker(wid))
                     : workerRequestQuiesceResult(getWorker(wid))) != kWorkerQuiesceRequestUnavailable);
 }
 
@@ -809,21 +809,21 @@ int main(void)
     }
     for (wid_t i = 0; i < 2; ++i)
         CHECK(sendWorkerMessageForceQueueWithCleanup(i, setup, NULL, NULL, NULL, NULL) == kWorkerMessageSubmitAccepted);
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+    CHECK(applicationShutdownCommitRuntime());
     CHECK(wloopRun(getWorkerLoop(0)) == kWLoopRunQuiesced);
     for (unsigned i = 0; i < 2; ++i)
-        ptcTunnelOnQuiesceRequest(fixtures[i].ptc, wwLifecycleProcessShutdown());
-    workerPerformQuiesce(getWorker(0), wwLifecycleProcessShutdown());
+        ptcTunnelOnQuiesceRequest(fixtures[i].ptc);
+    workerPerformQuiesce(getWorker(0));
     CHECK(workerWaitForPhase(getWorker(1), kWorkerLifecycleQuiesced, 5000));
     for (wid_t i = 0; i < 2; ++i)
         CHECK(workerRequestDrain(getWorker(i)));
-    workerPerformDrain(getWorker(0), wwLifecycleProcessShutdown());
+    workerPerformDrain(getWorker(0));
     CHECK(workerWaitForPhase(getWorker(1), kWorkerLifecycleDrained, 5000));
     for (unsigned i = 0; i < 2; ++i)
     {
         ptc_tstate_t *s = tunnelGetState(fixtures[i].ptc);
         CHECK(s->drain_count == 0 && s->drain_bytes == 0);
-        ptcTunnelOnStop(fixtures[i].ptc, wwLifecycleProcessShutdown());
+        ptcDestroyLwipResources(fixtures[i].ptc);
     }
     for (wid_t i = 0; i < 2; ++i)
         CHECK(probes[i].finish == 0 && probes[i].aborts == 1);

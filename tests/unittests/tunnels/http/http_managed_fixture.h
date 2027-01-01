@@ -22,16 +22,16 @@ static inline line_t *httpTestLine(tunnel_t *owner)
 
 /* Stop runs after normal dispatch closes and the loop unlinks deferred closes.
  * A fixture can inspect the effects of dispatch drain before running Stop. */
-static inline void httpTestStopWorker(tunnel_t *http, const ww_lifecycle_context_t *context)
+static inline void httpTestStopWorker(tunnel_t *http)
 {
     worker_t *worker = getCurrentWorker();
     if (worker->dispatch.phase != kDispatchDraining)
     {
         twfBeginWorkerQuiesce(worker);
-        http->onWorkerQuiesce(http, worker->wid, context);
+        http->onWorkerQuiesce(http, worker->wid);
         twfDrainWorkerDispatch(worker);
     }
-    http->onWorkerStop(http, worker->wid, context);
+    http->onWorkerStop(http, worker->wid);
 }
 
 /* Vary charge independently of the payload by one padding alignment. */

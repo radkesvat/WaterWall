@@ -173,6 +173,7 @@ bool streamtopacketsOwnershipInitialize(streamtopackets_tstate_t *ts)
     return true;
 }
 
+// Refuse new candidates and promotions while queued worker messages settle.
 void streamtopacketsOwnershipStop(tunnel_t *t)
 {
     streamtopackets_tstate_t *ts = tunnelGetState(t);
@@ -412,8 +413,7 @@ static bool streamtopacketsEntryStillOwnsLocked(const streamtopackets_tstate_t  
  * on a candidate: that is what stops a line whose entry was detached during a
  * takeover from injecting traffic while its close task is still queued.
  *
- * Once onStop has run, promotion is refused entirely; active lines may still
- * drain.
+ * After onQuiesceRequest closes admission, only active lines may drain.
  *
  * Runs on @p l's own worker.
  */
@@ -462,10 +462,8 @@ uint64_t streamtopacketsAuthorizeLine(tunnel_t *t, line_t *l)
     if (UNLIKELY(ts->stopping))
     {
         /*
-         * onStop has begun tearing the instance down. An already-active line may
-         * keep draining through the branch above, but a candidate must not become
-         * an owner now: that would publish a new epoch and queue eviction work
-         * onto workers that are already shutting down.
+         * Promotion would publish a new epoch and queue eviction work on
+         * workers that are already shutting down.
          */
         rwlockWriteUnlock(&ts->lines_lock);
         LOGD("StreamToPackets: refusing to promote a stream line while stopping");

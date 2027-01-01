@@ -57,7 +57,7 @@ enum
 WW_EXPORT void         disturberTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *disturberTunnelCreate(node_t *node);
 
-void disturberTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void disturberTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 
 void disturberTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void disturberTunnelUpstreamFinish(tunnel_t *t, line_t *l);

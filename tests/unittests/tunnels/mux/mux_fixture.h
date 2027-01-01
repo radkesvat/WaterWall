@@ -11,7 +11,7 @@
 static inline void muxTestQuiesceWorker(tunnel_t *mux, worker_t *worker)
 {
     twfBeginWorkerQuiesce(worker);
-    mux->onWorkerQuiesce(mux, worker->wid, wwLifecycleProcessShutdown());
+    mux->onWorkerQuiesce(mux, worker->wid);
 }
 
 static inline void muxTestDrainWorker(tunnel_t *mux, worker_t *worker)
@@ -25,7 +25,7 @@ static inline void muxTestDrainWorker(tunnel_t *mux, worker_t *worker)
 static inline void muxTestStopWorker(tunnel_t *mux, worker_t *worker)
 {
     muxTestDrainWorker(mux, worker);
-    mux->onWorkerStop(mux, worker->wid, wwLifecycleProcessShutdown());
+    mux->onWorkerStop(mux, worker->wid);
 }
 
 /* Enter only from a fixture root. A wake can leave another dispatch

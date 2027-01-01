@@ -24,11 +24,6 @@ static unsigned int worker_post_callbacks;
 static unsigned int worker_post_cleanups;
 static bool         phase_order_failed;
 
-static const ww_lifecycle_context_t kShutdownContext = {
-    .scope        = kWwLifecycleProcessShutdown,
-    .close_policy = kWwLifecycleCloseGraceful,
-};
-
 static void workerPostCallback(void *worker_arg, void *arg1, void *arg2, void *arg3)
 {
     discard worker_arg;
@@ -47,19 +42,18 @@ static void workerPostCleanup(void *arg1, void *arg2, void *arg3, worker_message
     ++worker_post_cleanups;
 }
 
-static void tunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void tunnelOnQuiesceRequest(tunnel_t *t)
 {
     discard t;
-    require(context == &kShutdownContext, "quiesce request lost its lifecycle context");
+    require(! nodeApiAdmissionIsOpen(), "a tunnel quiesced while the API still admitted handlers");
     ++quiesce_request_calls;
     if (quiesce_request_calls == 1)
-        nodemanagerQuiesceRequest(context);
+        nodemanagerQuiesceRequest();
 }
 
-static void tunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void tunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
     discard t;
-    require(context == &kShutdownContext, "worker quiesce lost its lifecycle context");
     if (quiesce_request_calls != 2 || ! currentThreadOwnsWorker(wid))
     {
         phase_order_failed = true;
@@ -67,21 +61,21 @@ static void tunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_con
     ++worker_quiesce_calls;
 }
 
-static void tunnelOnQuiesceWait(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void tunnelOnQuiesceWait(tunnel_t *t)
 {
     discard t;
-    require(context == &kShutdownContext, "quiesce wait lost its lifecycle context");
     if (quiesce_request_calls != 2 || worker_quiesce_calls != 2)
     {
         phase_order_failed = true;
     }
     ++quiesce_wait_calls;
+    if (quiesce_wait_calls == 1)
+        nodemanagerQuiesceWait();
 }
 
-static void tunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void tunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
     discard t;
-    require(context == &kShutdownContext, "worker stop lost its lifecycle context");
     if (quiesce_wait_calls != 2 || ! currentThreadOwnsWorker(wid))
     {
         phase_order_failed = true;
@@ -93,15 +87,16 @@ static void tunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_contex
     ++worker_stop_calls;
 }
 
-static void tunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void tunnelOnStop(tunnel_t *t)
 {
     discard t;
-    require(context == &kShutdownContext, "final stop lost its lifecycle context");
     if (worker_stop_calls != 2)
     {
         phase_order_failed = true;
     }
     ++stop_calls;
+    if (stop_calls == 1)
+        nodemanagerStop(wwLifecycleStartupRollback());
 }
 
 static void tunnelFlow(tunnel_t *t, line_t *line)
@@ -123,17 +118,16 @@ static void tunnelStatus(tunnel_t *t)
     discard t;
 }
 
-static void tunnelLifecycle(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void destroyFixtureTunnel(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
     discard t;
     discard context;
 }
 
-static void tunnelWorkerLifecycle(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void tunnelWorkerLifecycle(tunnel_t *t, wid_t wid)
 {
     discard t;
     discard wid;
-    discard context;
 }
 
 static tunnel_t completeTunnel(void)
@@ -153,12 +147,12 @@ static tunnel_t completeTunnel(void)
         .fnPacketResumeD  = tunnelFlow,
         .onPrepare        = tunnelStatus,
         .onStart          = tunnelStatus,
-        .onQuiesceRequest = tunnelLifecycle,
+        .onQuiesceRequest = tunnelStatus,
         .onWorkerQuiesce  = tunnelWorkerLifecycle,
-        .onQuiesceWait    = tunnelLifecycle,
+        .onQuiesceWait    = tunnelStatus,
         .onWorkerStop     = tunnelWorkerLifecycle,
-        .onStop           = tunnelLifecycle,
-        .onDestroy        = tunnelLifecycle,
+        .onStop           = tunnelStatus,
+        .onDestroy        = destroyFixtureTunnel,
     };
 }
 
@@ -254,36 +248,37 @@ int main(void)
     testWorkerRegistryInstall(&g_test_worker_registry);
     testWorkerBindWID(0);
 
-    nodemanagerQuiesceRequest(&kShutdownContext);
-    nodemanagerQuiesceRequest(&kShutdownContext);
+    nodeApiFreeze();
+    require(nodeApiAdmissionIsOpen(), "fixture did not open API admission");
+    nodemanagerQuiesceRequest();
+    nodemanagerQuiesceRequest();
     require(quiesce_request_calls == 2, "quiesce request pass was not once-only");
 
-    nodemanagerQuiesceWorker(0, &kShutdownContext);
+    nodemanagerQuiesceWorker(0);
     require(worker_quiesce_calls == 2, "worker quiesce did not visit every tunnel");
 
-    nodemanagerQuiesceWait(&kShutdownContext);
-    nodemanagerQuiesceWait(&kShutdownContext);
+    nodemanagerQuiesceWait();
+    nodemanagerQuiesceWait();
     require(quiesce_wait_calls == 2, "quiesce wait pass was not once-only");
 
-    nodemanagerStopWorkerResources(0, &kShutdownContext);
+    nodemanagerStopWorkerResources(0);
     require(worker_stop_calls == 2, "worker drain did not visit every tunnel");
     require(worker_post_callbacks == 0, "worker drain re-admitted normal callbacks");
     require(worker_post_cleanups == 4, "worker drain refusal cleanup did not settle exactly once");
 
-    nodemanagerStop(&kShutdownContext);
+    nodemanagerStop(wwLifecycleProcessShutdown());
     nodemanagerStop(wwLifecycleStartupRollback());
-    nodemanagerQuiesceRequest(&kShutdownContext);
-    nodemanagerQuiesceWait(&kShutdownContext);
+    nodemanagerQuiesceRequest();
+    nodemanagerQuiesceWait();
     require(stop_calls == 2 && quiesce_request_calls == 2 && quiesce_wait_calls == 2,
             "a repeated pass ran hooks again after Stop");
     require(! phase_order_failed, "node lifecycle stages ran out of order or on the wrong worker");
 
+    vec_configs_t_clear(&manager->configs);
     dropConfig(first_cfg);
     dropConfig(pending_cfg);
     dropConfig(second_cfg);
-    vec_configs_t_drop(&manager->configs);
-    memoryFree(manager);
-    nodemanager_gstate = NULL;
+    nodemanagerDestroy();
 
     testWorkerUnbindWID();
     testWorkerRegistryRestore(&g_test_worker_registry);

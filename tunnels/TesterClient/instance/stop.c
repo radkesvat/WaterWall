@@ -2,9 +2,8 @@
 
 #include "loggers/network_logger.h"
 
-void testerclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void testerclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard                context;
     testerclient_tstate_t *ts = tunnelGetState(t);
 
     if (ts->packet_mode)

@@ -184,8 +184,8 @@ void waterwallLifecyclePublishReady(void)
     waterwallLifecycleCheckpoint();
     if (applicationShutdownWasRequested())
         return;
-    /* Runtime commit and worker publication have already happened. A failed
-     * notification is an orderly runtime failure, never startup rollback. */
+    /* Runtime commit already released the workers. A failed notification
+     * requests ordinary process shutdown. */
     if (! SetEvent(ready_event))
     {
         fprintf(stderr, "Lifecycle readiness notification failed: Windows error %lu\n", (unsigned long) GetLastError());

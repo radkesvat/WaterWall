@@ -97,7 +97,7 @@ WW_EXPORT tunnel_t    *testerclientTunnelCreate(node_t *node);
 void testerclientTunnelOnPrepare(tunnel_t *t);
 void testerclientStartLine(tunnel_t *t, line_t *l);
 void testerclientTunnelOnStart(tunnel_t *t);
-void testerclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void testerclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 
 void testerclientTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void testerclientTunnelUpstreamFinish(tunnel_t *t, line_t *l);

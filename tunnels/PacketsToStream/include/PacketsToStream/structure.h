@@ -53,8 +53,8 @@ WW_EXPORT void         packetstostreamTunnelDestroy(tunnel_t *t, const ww_lifecy
 WW_EXPORT tunnel_t    *packetstostreamTunnelCreate(node_t *node);
 
 void packetstostreamTunnelOnStart(tunnel_t *t);
-void packetstostreamTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void packetstostreamTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void packetstostreamTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
+void packetstostreamTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 
 void packetstostreamTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void packetstostreamTunnelUpstreamEst(tunnel_t *t, line_t *l);

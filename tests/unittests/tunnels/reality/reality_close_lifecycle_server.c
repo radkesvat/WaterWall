@@ -1102,7 +1102,6 @@ static void testServerVisitorAdmissionAndStop(void)
     requireServer(first != other_visitor && lineCanStartWork(first, fixture.reality) &&
                       lineCanStartWork(other_visitor, fixture.reality),
                   "visitor inventory overlap");
-    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     line_t *refused = twfObservedLine(fixture.prev);
     addresscontextSetTransportOffer(lineGetDestinationAddressContext(refused), kAddressContextTransportTcp);
     twfBeginWorkerQuiesce(&fixture.worker);
@@ -1111,8 +1110,8 @@ static void testServerVisitorAdmissionAndStop(void)
     TEST_EQUAL_TEXT(TEST_FAILURE_EXIT, fixture.context.events, "ii", "visitor admitted during quiescence");
 
     twfDrainWorkerDispatch(&fixture.worker);
-    realityserverTunnelOnWorkerStop(fixture.reality, 0, context);
-    realityserverTunnelOnWorkerStop(fixture.reality, 0, context);
+    realityserverTunnelOnWorkerStop(fixture.reality, 0);
+    realityserverTunnelOnWorkerStop(fixture.reality, 0);
     // The refused line never reached RealityServer. Its creator still owes cleanup.
     tunnelCloseFrom(fixture.prev, refused);
     twfReleaseObservedLine(refused);

@@ -84,7 +84,7 @@ static void workerPublishLifecycleLocked(worker_t *worker, worker_lifecycle_e ph
         (worker_lifecycle_e) atomicLoadExplicit(&worker->lifecycle, memory_order_relaxed);
     if (current < phase)
     {
-        // Publishes the lifecycle context installed before this phase.
+        // Publish the work completed before the new phase to all waiters.
         atomicStoreExplicit(&worker->lifecycle, (w_atomic_int_value_t) phase, memory_order_release);
         condvarBroadCast(&worker->control_condition);
     }
@@ -102,76 +102,44 @@ bool workerQuiesceRequested(const worker_t *worker)
     return worker != NULL && workerGetLifecycle(worker) >= kWorkerLifecycleQuiesceRequested;
 }
 
-static worker_quiesce_request_result_e workerRequestQuiesceInternal(worker_t                     *worker,
-                                                                    const ww_lifecycle_context_t *context,
-                                                                    bool application_controller)
+static worker_quiesce_request_result_e workerRequestQuiesceInternal(worker_t *worker)
 {
-    if (worker == NULL || context == NULL)
-    {
-        return kWorkerQuiesceRequestUnavailable;
-    }
-
-    if (worker->wid == 0 && ! application_controller)
-    {
-        return kWorkerQuiesceRequestUnavailable;
-    }
-
-    worker_lifecycle_e lifecycle;
     mutexLock(&worker->control_mutex);
-    lifecycle = workerGetLifecycle(worker);
+    const worker_lifecycle_e lifecycle = workerGetLifecycle(worker);
     if (lifecycle >= kWorkerLifecycleTeardownRequested || worker->loop == NULL)
     {
         mutexUnlock(&worker->control_mutex);
         return kWorkerQuiesceRequestUnavailable;
     }
-    const bool already_requested = lifecycle >= kWorkerLifecycleQuiesceRequested;
-    if (already_requested && (! worker->lifecycle_context_set || worker->lifecycle_context.scope != context->scope ||
-                              worker->lifecycle_context.close_policy != context->close_policy))
+    if (lifecycle >= kWorkerLifecycleQuiesceRequested)
     {
         mutexUnlock(&worker->control_mutex);
-        return kWorkerQuiesceRequestUnavailable;
-    }
-    if (! worker->lifecycle_context_set)
-    {
-        worker->lifecycle_context     = *context;
-        worker->lifecycle_context_set = true;
+        return kWorkerQuiesceRequestAlreadyAccepted;
     }
     workerPublishLifecycleLocked(worker, kWorkerLifecycleQuiesceRequested);
     /* A request wakes the owner without interrupting its current turn. The
      * owner closes message admission before entering quiescence. */
     const bool woken = wloopRequestQuiesce(worker->loop);
     mutexUnlock(&worker->control_mutex);
-    if (already_requested)
-    {
-        return kWorkerQuiesceRequestAlreadyAccepted;
-    }
     return woken ? kWorkerQuiesceRequestAcceptedWakeDelivered : kWorkerQuiesceRequestAcceptedWakeDegraded;
 }
 
-worker_quiesce_request_result_e workerRequestQuiesceWithContextResult(worker_t                     *worker,
-                                                                      const ww_lifecycle_context_t *context)
-{
-    return workerRequestQuiesceInternal(worker, context, false);
-}
-
-worker_quiesce_request_result_e workerInstallApplicationQuiesceRequest(worker_t                     *worker,
-                                                                       const ww_lifecycle_context_t *context)
+worker_quiesce_request_result_e workerInstallApplicationQuiesceRequest(worker_t *worker)
 {
     if (worker == NULL || worker->wid != 0)
     {
         return kWorkerQuiesceRequestUnavailable;
     }
-    return workerRequestQuiesceInternal(worker, context, true);
-}
-
-bool workerRequestQuiesceWithContext(worker_t *worker, const ww_lifecycle_context_t *context)
-{
-    return workerRequestQuiesceWithContextResult(worker, context) != kWorkerQuiesceRequestUnavailable;
+    return workerRequestQuiesceInternal(worker);
 }
 
 worker_quiesce_request_result_e workerRequestQuiesceResult(worker_t *worker)
 {
-    return workerRequestQuiesceWithContextResult(worker, wwLifecycleProcessShutdown());
+    if (worker == NULL || worker->wid == 0)
+    {
+        return kWorkerQuiesceRequestUnavailable;
+    }
+    return workerRequestQuiesceInternal(worker);
 }
 
 bool workerRequestQuiesce(worker_t *worker)
@@ -247,7 +215,7 @@ static void workerPublishLifecycle(worker_t *worker, worker_lifecycle_e phase)
     mutexUnlock(&worker->control_mutex);
 }
 
-void workerPerformQuiesce(worker_t *worker, const ww_lifecycle_context_t *context)
+void workerPerformQuiesce(worker_t *worker)
 {
     assert(worker != NULL);
     assert(currentThreadOwnsWorker(worker->wid));
@@ -267,7 +235,7 @@ void workerPerformQuiesce(worker_t *worker, const ww_lifecycle_context_t *contex
     }
     socketmanagerQuiesceWorker(worker->wid);
     wwLwipRuntimeQuiesceWorker(worker->wid);
-    nodemanagerQuiesceWorker(worker->wid, context);
+    nodemanagerQuiesceWorker(worker->wid);
     asyncdnsCleanup(&worker->dns_resolver);
     workerMessagesCleanupPending(worker);
     wloopQuiesceNormalWork(worker->loop);
@@ -275,7 +243,7 @@ void workerPerformQuiesce(worker_t *worker, const ww_lifecycle_context_t *contex
     workerPublishLifecycle(worker, kWorkerLifecycleQuiesced);
 }
 
-void workerPerformDrain(worker_t *worker, const ww_lifecycle_context_t *context)
+void workerPerformDrain(worker_t *worker)
 {
     assert(worker != NULL);
     assert(currentThreadOwnsWorker(worker->wid));
@@ -288,7 +256,7 @@ void workerPerformDrain(worker_t *worker, const ww_lifecycle_context_t *context)
 
     tunnelDispatchDrain(worker);
     socketmanagerDrainUdpIdleForWorker(worker->wid);
-    nodemanagerStopWorkerResources(worker->wid, context);
+    nodemanagerStopWorkerResources(worker->wid);
     workerPublishLifecycle(worker, kWorkerLifecycleDrained);
 }
 
@@ -517,20 +485,14 @@ void workerRun(worker_t *worker)
 
     workerPublishLifecycle(worker, kWorkerLifecycleRunning);
 
-    bool runtime_published = false;
-    // Acquires the fully initialized global and worker registries published by worker 0.
-    while (atomicLoadExplicit(&GSTATE.workers_run_flag, memory_order_acquire) == false)
+    // Commit publishes the registries. A worker stopped during startup must skip dispatch.
+    while (! applicationShutdownRuntimeCommitted() && ! workerQuiesceRequested(worker))
     {
-        if (UNLIKELY(workerQuiesceRequested(worker)))
-        {
-            break;
-        }
         wwSleepMS(10);
     }
-    runtime_published = atomicLoadExplicit(&GSTATE.workers_run_flag, memory_order_acquire);
 
     wloop_run_result_e loop_result = kWLoopRunQuiesced;
-    if (runtime_published && ! workerQuiesceRequested(worker))
+    if (! workerQuiesceRequested(worker))
     {
         loop_result = wloopRun(worker->loop);
     }
@@ -539,7 +501,7 @@ void workerRun(worker_t *worker)
         LOGF("Worker %d event loop exited with error %d", wid, loop_result);
         if (wid != 0)
         {
-            discard workerRequestQuiesceWithContextResult(worker, wwLifecycleProcessShutdown());
+            discard workerRequestQuiesce(worker);
         }
         if (applicationShutdownRequestTyped(1, kApplicationShutdownReasonWorkerFailure) ==
             kApplicationShutdownRequestUnavailable)
@@ -553,18 +515,9 @@ void workerRun(worker_t *worker)
         return;
     }
 
-    mutexLock(&worker->control_mutex);
-    if (! worker->lifecycle_context_set)
-    {
-        worker->lifecycle_context     = *wwLifecycleProcessShutdown();
-        worker->lifecycle_context_set = true;
-    }
-    const ww_lifecycle_context_t context = worker->lifecycle_context;
-    mutexUnlock(&worker->control_mutex);
-
-    workerPerformQuiesce(worker, &context);
+    workerPerformQuiesce(worker);
     workerWaitForPhaseIndefinite(worker, kWorkerLifecycleDrainRequested);
-    workerPerformDrain(worker, &context);
+    workerPerformDrain(worker);
     workerWaitForPhaseIndefinite(worker, kWorkerLifecycleTeardownRequested);
     workerPerformTeardown(worker);
 

@@ -421,17 +421,16 @@ static void initializeRuntime(bool publish_workers)
     require(nodeApiRegister(&target, &worker_zero_operation, 1), "test operation registration failed");
     nodeApiFreeze();
     if (publish_workers)
-        atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
+        require(applicationShutdownCommitRuntime(), "runtime commit failed");
 }
 
 static void stopWorkerZero(void)
 {
-    const ww_lifecycle_context_t *context = wwLifecycleStartupRollback();
-    require(workerInstallApplicationQuiesceRequest(getWorker(0), context) != kWorkerQuiesceRequestUnavailable,
+    require(workerInstallApplicationQuiesceRequest(getWorker(0)) != kWorkerQuiesceRequestUnavailable,
             "worker zero quiescence install failed");
-    workerPerformQuiesce(getWorker(0), context);
+    workerPerformQuiesce(getWorker(0));
     require(workerRequestDrain(getWorker(0)), "worker zero drain request failed");
-    workerPerformDrain(getWorker(0), context);
+    workerPerformDrain(getWorker(0));
     require(workerRequestTeardown(getWorker(0)), "worker zero teardown request failed");
     workerPerformTeardown(getWorker(0));
 }

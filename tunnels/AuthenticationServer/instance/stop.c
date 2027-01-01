@@ -2,9 +2,8 @@
 
 #include "loggers/network_logger.h"
 
-void authenticationserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void authenticationserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
 
     if (UNLIKELY(wid != 0))

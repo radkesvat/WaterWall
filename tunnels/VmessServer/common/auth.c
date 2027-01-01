@@ -837,18 +837,16 @@ void vmessserverRecordLineUser(line_t *line, vmessserver_lstate_t *ls)
         lineAddAuthenticatedCredentials(line, ls->auth_username, ls->auth_password);
 }
 
-void vmessserverAuthOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+void vmessserverAuthOnQuiesceRequest(tunnel_t *t)
 {
-    discard               context;
     vmessserver_tstate_t *ts = tunnelGetState(t);
     mutexLock(&ts->auth->mutex);
     ts->auth->stopping = true;
     mutexUnlock(&ts->auth->mutex);
 }
 
-void vmessserverAuthOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void vmessserverAuthOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     vmessserver_tstate_t *ts = tunnelGetState(t);
     wtimerDeleteAndClear(&ts->auth->workers[wid].timer);
@@ -856,9 +854,8 @@ void vmessserverAuthOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_c
         wtimerDeleteAndClear(&ts->auth->retry_timer);
 }
 
-void vmessserverAuthOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void vmessserverAuthOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     vmessserver_tstate_t      *ts     = tunnelGetState(t);
     vmessserver_auth_worker_t *worker = &ts->auth->workers[wid];

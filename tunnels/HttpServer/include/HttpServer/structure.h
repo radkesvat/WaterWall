@@ -292,7 +292,7 @@ line_t *httpserverUpstreamTargetLine(httpserver_lstate_t *ls, line_t *fallback);
 bool httpserverSplitIsEnabled(tunnel_t *t);
 void httpserverSplitInitWorkers(httpserver_tstate_t *ts);
 void httpserverSplitDestroyWorkers(httpserver_tstate_t *ts);
-void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void httpserverSplitWorkerStop(tunnel_t *t, wid_t wid);
 void httpserverSplitUpstreamInit(tunnel_t *t, line_t *l);
 void httpserverSplitUpstreamFinish(tunnel_t *t, line_t *l);
 void httpserverSplitDownstreamPayload(tunnel_t *t, line_t *l, sbuf_t *buf);

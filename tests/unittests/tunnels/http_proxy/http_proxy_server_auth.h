@@ -60,13 +60,13 @@ static void localConfiguration(void)
     hps_tstate_t *ts = tunnelGetState(t);
     require(ts->user_count == 3 && ! stringCompare(ts->users[0].password, "p:q"),
             "local settings did not own their credential copies");
-    httpproxyserverTunnelDestroy(t, NULL);
+    httpproxyserverTunnelDestroy(t, wwLifecycleStartupRollback());
     char component[257], json[1024];
     memorySet(component, 'x', 255);
     component[255] = 0;
     stringNPrintf(json, sizeof(json), "{\"users\":[{\"username\":\"%s\",\"password\":\"%s\"}]}", component, component);
     t = localConfig(json, true);
-    httpproxyserverTunnelDestroy(t, NULL);
+    httpproxyserverTunnelDestroy(t, wwLifecycleStartupRollback());
     component[255] = 'x';
     component[256] = 0;
     stringNPrintf(json, sizeof(json), "{\"users\":[{\"username\":\"%s\",\"password\":\"p\"}]}", component);

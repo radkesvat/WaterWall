@@ -699,17 +699,17 @@ static void teardown(void)
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     tunnel_t                     *members[] = {f.client, f.server_wrapper, f.server};
     for (unsigned i = 0; i < ARRAY_SIZE(members); ++i)
-        members[i]->onQuiesceRequest(members[i], context);
+        members[i]->onQuiesceRequest(members[i]);
     discard wloopRequestQuiesce(f.env.loop);
     twfBeginWorkerQuiesce(&f.env.worker);
     for (unsigned i = 0; i < ARRAY_SIZE(members); ++i)
-        members[i]->onWorkerQuiesce(members[i], 0, context);
+        members[i]->onWorkerQuiesce(members[i], 0);
     twfRequire(! wloopNTimers(f.env.loop), "Stripe left a deadline timer armed during quiescence");
     twfRequire(list_empty(&f.env.loop->deferred) && list_empty(&f.env.loop->deferred_ready),
                "Stripe left a pump or sibling notification for loop cleanup");
     twfDrainWorkerDispatch(&f.env.worker);
     for (unsigned i = 0; i < ARRAY_SIZE(members); ++i)
-        members[i]->onWorkerStop(members[i], 0, context);
+        members[i]->onWorkerStop(members[i], 0);
 
     // Fixture owners settle any remaining lines without dispatching more wire traffic.
     if (lineIsAlive(f.client_main))
@@ -731,7 +731,7 @@ static void teardown(void)
     }
     twfRequireNoLeakedBuffers();
     for (unsigned i = 0; i < ARRAY_SIZE(members); ++i)
-        members[i]->onStop(members[i], context);
+        members[i]->onStop(members[i]);
     twfChainDestroy(f.client_chain);
     twfChainDestroy(f.server_chain);
     f.client->onDestroy(f.client, context);

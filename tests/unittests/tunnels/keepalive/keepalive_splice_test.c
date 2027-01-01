@@ -372,7 +372,7 @@ static void setup(void)
 static void quiesceWorker(void)
 {
     twfBeginWorkerQuiesce(&env.worker);
-    node->onWorkerQuiesce(node, 0, wwLifecycleProcessShutdown());
+    node->onWorkerQuiesce(node, 0);
     twfDrainWorkerDispatch(&env.worker);
 }
 

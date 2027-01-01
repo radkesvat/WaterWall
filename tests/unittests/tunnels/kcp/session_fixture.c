@@ -392,9 +392,8 @@ static void serviceFinish(tunnel_t *t, line_t *line)
 
 static void requestPairShutdown(void)
 {
-    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    active->client->onQuiesceRequest(active->client, context);
-    active->server->onQuiesceRequest(active->server, context);
+    active->client->onQuiesceRequest(active->client);
+    active->server->onQuiesceRequest(active->server);
 }
 
 static void applicationCleanup(tunnel_t *self, line_t *line, line_cleanup_reason_t reason)
@@ -2551,29 +2550,27 @@ static unsigned startRuntime(void)
     require(wwStartupSucceeded(createGlobalState(init)), "worker runtime construction failed");
     atomicStoreExplicit(&getWorkerLoop(0)->status, WLOOP_STATUS_RUNNING, memory_order_release);
     require(applicationShutdownCommitRuntime(), "runtime commit failed");
-    atomicStoreExplicit(&GSTATE.workers_run_flag, true, memory_order_release);
     return twfComponentTimers(getWorkerLoop(0));
 }
 
 static void stopPair(unsigned timers_at_start, bool worker_first)
 {
-    const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
-    worker_t                     *worker  = getWorker(0);
-    require(workerInstallApplicationQuiesceRequest(worker, context) != kWorkerQuiesceRequestUnavailable,
+    worker_t *worker = getWorker(0);
+    require(workerInstallApplicationQuiesceRequest(worker) != kWorkerQuiesceRequestUnavailable,
             "worker quiescence request failed");
     if (! worker_first && ! active->nested_shutdown)
         requestPairShutdown();
     twfBeginWorkerQuiesce(worker);
-    active->client->onWorkerQuiesce(active->client, 0, context);
-    active->server->onWorkerQuiesce(active->server, 0, context);
+    active->client->onWorkerQuiesce(active->client, 0);
+    active->server->onWorkerQuiesce(active->server, 0);
     require(twfComponentTimers(worker->loop) == timers_at_start, "KCP timer survived worker quiescence");
-    workerPerformQuiesce(worker, context);
+    workerPerformQuiesce(worker);
     if (worker_first)
         requestPairShutdown();
     require(workerRequestDrain(worker), "worker drain refused");
-    workerPerformDrain(worker, context);
-    active->client->onWorkerStop(active->client, 0, context);
-    active->server->onWorkerStop(active->server, 0, context);
+    workerPerformDrain(worker);
+    active->client->onWorkerStop(active->client, 0);
+    active->server->onWorkerStop(active->server, 0);
 }
 
 static void finishRuntime(void)

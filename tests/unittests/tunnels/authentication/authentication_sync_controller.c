@@ -208,8 +208,8 @@ void authTestControllerDestroy(tunnel_t *controller)
     usercontroller_tstate_t *ts = tunnelGetState(controller);
     if (ts->policy_listener.owner != NULL)
     {
-        usercontrollerTunnelOnQuiesceRequest(controller, wwLifecycleProcessShutdown());
-        usercontrollerTunnelOnWorkerQuiesce(controller, 0, wwLifecycleProcessShutdown());
+        usercontrollerTunnelOnQuiesceRequest(controller);
+        usercontrollerTunnelOnWorkerQuiesce(controller, 0);
         for (wid_t wid = 0; wid < ts->worker_count; ++wid)
             require(atomicLoadU64(&ts->worker_states[wid].recheck_id) == 0, "worker cancellation retained a recheck");
     }
@@ -1155,8 +1155,8 @@ static void controllerDeferredStop(tunnel_t *auth)
     require(lineRunnableEventCount(line) == 2 && frames == 0, "missing grant at Stop");
     worker_t *worker = getCurrentWorker();
     tunnelDispatchQuiesce(worker);
-    usercontrollerTunnelOnQuiesceRequest(t, wwLifecycleProcessShutdown());
-    usercontrollerTunnelOnWorkerQuiesce(t, lineGetWID(line), wwLifecycleProcessShutdown());
+    usercontrollerTunnelOnQuiesceRequest(t);
+    usercontrollerTunnelOnWorkerQuiesce(t, lineGetWID(line));
     tunnelDispatchDrain(worker);
     user_handle_t handle = {.generation = authenticationclientUsersGeneration(auth), .user_id = 42};
     require(! lineIsAlive(line) && frames == 0 && controllerStats(auth).traffic.u == 0 &&
@@ -1399,8 +1399,8 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
                 ls->budget.used.bytes == allowance && ls->budget.used.charge == allowance * charge,
             "datagram overflow did not preserve bounded accepted FIFO");
     require(controllerStats(auth).traffic.u == 4, "overflow datagram charged quota");
-    usercontrollerTunnelOnQuiesceRequest(a, wwLifecycleProcessShutdown());
-    usercontrollerTunnelOnWorkerQuiesce(a, 0, wwLifecycleProcessShutdown());
+    usercontrollerTunnelOnQuiesceRequest(a);
+    usercontrollerTunnelOnWorkerQuiesce(a, 0);
     require(! tunnelWakePending(&ls->directions[0].shaper.pacing), "quiescence retained asynchronous roots");
     controllerClose(a, first);
     authTestControllerDestroy(a);
@@ -1489,8 +1489,8 @@ void authTestControllerBandwidthCases(tunnel_t *auth, void (*advance)(unsigned))
     require(wloopDeferPending(&ls->directions[0].shaper.pacing.deferred) &&
                 wloopDeferPending(&ls->directions[1].shaper.pacing.deferred),
             "both directions must track their admitted continuations");
-    usercontrollerTunnelOnQuiesceRequest(a, wwLifecycleProcessShutdown());
-    usercontrollerTunnelOnWorkerQuiesce(a, 0, wwLifecycleProcessShutdown());
+    usercontrollerTunnelOnQuiesceRequest(a);
+    usercontrollerTunnelOnWorkerQuiesce(a, 0);
     controllerClose(a, first);
     authTestControllerDestroy(a);
     advance(0); // Destruction must have removed both deferred callbacks.

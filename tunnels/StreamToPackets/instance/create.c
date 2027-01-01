@@ -76,7 +76,7 @@ tunnel_t *streamtopacketsTunnelCreate(node_t *node)
     t->fnPacketResumeD = &streamtopacketsTunnelDownstreamResume;
 
     t->onPrepare        = &streamtopacketsTunnelOnPrepare;
-    t->onQuiesceRequest = &streamtopacketsTunnelOnQuiesceRequest;
+    t->onQuiesceRequest = &streamtopacketsOwnershipStop;
     t->onDestroy        = &streamtopacketsTunnelDestroy;
 
     ts->packet_validation_level = kStreamToPacketsPacketValidationNone;

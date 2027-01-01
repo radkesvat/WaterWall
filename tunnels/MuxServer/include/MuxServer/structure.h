@@ -77,9 +77,9 @@ enum
 WW_EXPORT void         muxserverTunnelDestroy(tunnel_t *t, const ww_lifecycle_context_t *context);
 WW_EXPORT tunnel_t    *muxserverTunnelCreate(node_t *node);
 
-void muxserverTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context);
-void muxserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void muxserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void muxserverTunnelOnStop(tunnel_t *t);
+void muxserverTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid);
+void muxserverTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 
 void muxserverCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t reason);
 void muxserverTunnelUpstreamInit(tunnel_t *t, line_t *l);

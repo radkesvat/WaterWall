@@ -38,7 +38,7 @@ enum
 
 WW_EXPORT tunnel_t *junkdatagramsenderTunnelCreate(node_t *node);
 
-void junkdatagramsenderTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void junkdatagramsenderTunnelOnWorkerStop(tunnel_t *t, wid_t wid);
 
 void junkdatagramsenderTunnelUpstreamInit(tunnel_t *t, line_t *l);
 void junkdatagramsenderTunnelUpstreamFinish(tunnel_t *t, line_t *l);

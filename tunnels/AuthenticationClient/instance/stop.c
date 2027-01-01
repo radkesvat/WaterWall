@@ -2,9 +2,8 @@
 
 #include "loggers/network_logger.h"
 
-void authenticationclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+void authenticationclientTunnelOnQuiesceRequest(tunnel_t *t)
 {
-    discard                        context;
     authenticationclient_tstate_t *ts = tunnelGetState(t);
 
     mutexLock(&ts->control_mutex);
@@ -17,9 +16,8 @@ void authenticationclientTunnelOnQuiesceRequest(tunnel_t *t, const ww_lifecycle_
     }
 }
 
-void authenticationclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void authenticationclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
 
     if (UNLIKELY(wid != 0))
@@ -43,9 +41,8 @@ void authenticationclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_
     authenticationclientLiveClose(ts);
 }
 
-void authenticationclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void authenticationclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
     if (wid != 0)
     {

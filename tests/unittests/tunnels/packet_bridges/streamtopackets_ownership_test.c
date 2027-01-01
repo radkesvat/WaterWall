@@ -1844,9 +1844,9 @@ static void caseEvictionCloseFailureAbortsWhenShutdownIsRefused(void)
 }
 
 /*
- * onStop only refuses new registrations, which is not enough: a candidate that
- * registered a moment earlier could otherwise validate afterwards and start a
- * takeover, queueing close work onto workers that are already shutting down.
+ * The quiesce request must refuse new registrations and promotions. A
+ * candidate registered just before the request can still validate afterwards
+ * and would otherwise queue a takeover on workers that are shutting down.
  */
 static void caseStoppingRefusesPromotionButLetsOwnersDrain(void)
 {
@@ -1858,22 +1858,22 @@ static void caseStoppingRefusesPromotionButLetsOwnersDrain(void)
 
     validateLine(a1, 40000);
 
-    // Both registered before onStop, so only the promotion rule can reject them.
+    // Both registered before the request, so only the promotion rule can reject them.
     line_t *a2 = openStreamLine("10.0.0.1", 1);
     line_t *b1 = openStreamLine("10.0.0.9", 2);
 
-    streamtopacketsTunnelOnQuiesceRequest(g_fixture.s2p, wwLifecycleStartupRollback());
+    g_fixture.s2p->onQuiesceRequest(g_fixture.s2p);
     resetObservations();
 
     validateLine(a2, 40001);
-    twfRequire(! lineIsActive(a2), "a same-source candidate was promoted after onStop");
+    twfRequire(! lineIsActive(a2), "a same-source candidate was promoted after the quiesce request");
 
     const wid_t previous = tosSetCurrentWorker(2);
     feedPacket(b1, 0x0A00000AU, 41000, 0xC0000202U, 443);
     discard tosSetCurrentWorker(previous);
     pumpAllWorkers();
 
-    twfRequire(! lineIsActive(b1), "a second source took ownership after onStop");
+    twfRequire(! lineIsActive(b1), "a second source took ownership after the quiesce request");
     twfRequire(lineIsActive(a1), "an already-active line must keep draining while stopping");
     twfRequireEqualU32((uint32_t) lineGeneration(a1), 1, "a refused takeover must not change the generation");
     twfRequireEqualU32(g_prev_finish_count, 0, "a refused takeover must not close anything");
@@ -1885,7 +1885,7 @@ static void caseStoppingRefusesPromotionButLetsOwnersDrain(void)
     twfRequireEqualU32(g_prev_payload_count, 1, "the surviving owner stopped receiving return traffic");
     twfRequire(g_last_prev_line == a1, "return traffic left the still-owning line");
 
-    // A line arriving after onStop is refused outright and closed.
+    // A line arriving after the quiesce request is refused outright and closed.
     resetObservations();
     line_t     *late    = lineCreateOnWorker(3);
     const wid_t on_late = tosSetCurrentWorker(3);
@@ -1894,7 +1894,7 @@ static void caseStoppingRefusesPromotionButLetsOwnersDrain(void)
     tunnelNextUpstreamInit(g_fixture.prev, late);
     discard tosSetCurrentWorker(on_late);
 
-    twfRequire(! lineIsAlive(late), "a line refused after onStop must be dead");
+    twfRequire(! lineIsAlive(late), "a line refused after the quiesce request must be dead");
     twfRequireEqualU32(g_prev_finish_count, 1, "a refused registration must close its line");
     twfRequire(g_last_prev_finish_line == late, "the wrong line was closed after a refused registration");
     twfReleaseObservedLine(late);

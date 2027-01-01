@@ -364,12 +364,12 @@ static void teardown(void)
 {
     const ww_lifecycle_context_t *context = wwLifecycleProcessShutdown();
     twfBeginWorkerQuiesce(&pair->env.worker);
-    pair->client->onWorkerQuiesce(pair->client, 0, context);
-    pair->server->onWorkerQuiesce(pair->server, 0, context);
+    pair->client->onWorkerQuiesce(pair->client, 0);
+    pair->server->onWorkerQuiesce(pair->server, 0);
     twfDrainWorkerDispatch(&pair->env.worker);
-    pair->client->onWorkerStop(pair->client, 0, context);
-    pair->server->onWorkerStop(pair->server, 0, context);
-    pair->server->onStop(pair->server, context);
+    pair->client->onWorkerStop(pair->client, 0);
+    pair->server->onWorkerStop(pair->server, 0);
+    pair->server->onStop(pair->server);
     for (size_t i = 0; i < ARRAY_SIZE(pair->streams); ++i)
     {
         stream_t *s = &pair->streams[i];

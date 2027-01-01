@@ -172,5 +172,5 @@ void halfduplexserverCloseGroup(tunnel_t *actor, line_t *main, line_t *finished,
 bool halfduplexserverTakeDetachedUpload(tunnel_t *t, line_t *line, buffer_queue_t *queue);
 void halfduplexserverDetachWaitingUpload(tunnel_t *t, line_t *line);
 void halfduplexserverBeginServiceClose(tunnel_t *t, line_t *main, uint64_t deadline_ms);
-void halfduplexserverQuiesceDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
-void halfduplexserverStopDrains(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context);
+void halfduplexserverQuiesceDrains(tunnel_t *t, wid_t wid);
+void halfduplexserverStopDrains(tunnel_t *t, wid_t wid);

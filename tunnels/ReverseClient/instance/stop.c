@@ -2,9 +2,8 @@
 
 #include "loggers/network_logger.h"
 
-void reverseclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void reverseclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
 
     reverseclient_tstate_t       *ts     = tunnelGetState(t);
@@ -18,9 +17,8 @@ void reverseclientTunnelOnWorkerQuiesce(tunnel_t *t, wid_t wid, const ww_lifecyc
     }
 }
 
-void reverseclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+void reverseclientTunnelOnWorkerStop(tunnel_t *t, wid_t wid)
 {
-    discard context;
     assert(currentThreadOwnsWorker(wid));
 
     reverseclient_tstate_t       *ts     = tunnelGetState(t);
@@ -71,8 +69,7 @@ void reverseclientVerifyDrained(const reverseclient_tstate_t *ts)
     }
 }
 
-void reverseclientTunnelOnStop(tunnel_t *t, const ww_lifecycle_context_t *context)
+void reverseclientTunnelOnStop(tunnel_t *t)
 {
-    discard context;
     reverseclientVerifyDrained(tunnelGetState(t));
 }

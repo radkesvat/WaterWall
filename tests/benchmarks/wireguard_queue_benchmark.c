@@ -538,26 +538,26 @@ static void benchSetup(bench_env_t *env)
 static void benchTeardown(bench_env_t *env)
 {
     testWorkerBindWID(0);
-    env->client->onQuiesceRequest(env->client, wwLifecycleProcessShutdown());
+    env->client->onQuiesceRequest(env->client);
     for (wid_t wi = 0; wi < kBenchWorkers; ++wi)
     {
         testWorkerBindWID(wi);
         wloopBeginQuiesce(env->loops[wi]);
         tunnelDispatchQuiesce(&env->workers[wi]);
-        env->client->onWorkerQuiesce(env->client, wi, wwLifecycleProcessShutdown());
+        env->client->onWorkerQuiesce(env->client, wi);
         workerMessagesCleanupPending(&env->workers[wi]);
         wloopQuiesceNormalWork(env->loops[wi]);
     }
     testWorkerBindWID(0);
-    env->client->onQuiesceWait(env->client, wwLifecycleProcessShutdown());
+    env->client->onQuiesceWait(env->client);
     for (wid_t wi = 0; wi < kBenchWorkers; ++wi)
     {
         testWorkerBindWID(wi);
         tunnelDispatchDrain(&env->workers[wi]);
-        env->client->onWorkerStop(env->client, wi, wwLifecycleProcessShutdown());
+        env->client->onWorkerStop(env->client, wi);
     }
     testWorkerBindWID(0);
-    env->client->onStop(env->client, wwLifecycleProcessShutdown());
+    env->client->onStop(env->client);
     wireguardDeviceDestroy(&env->remote);
     if (env->handshake_response != NULL)
         reuseBuffer(env->handshake_response);

@@ -415,9 +415,9 @@ static void start(void)
 
 static void teardown(void)
 {
-    authenticationclientTunnelOnQuiesceRequest(client, wwLifecycleProcessShutdown());
-    authenticationclientTunnelOnWorkerQuiesce(client, 0, wwLifecycleProcessShutdown());
-    authenticationclientTunnelOnWorkerStop(client, 0, wwLifecycleProcessShutdown());
+    authenticationclientTunnelOnQuiesceRequest(client);
+    authenticationclientTunnelOnWorkerQuiesce(client, 0);
+    authenticationclientTunnelOnWorkerStop(client, 0);
     workerMessagesCloseAdmission(&worker);
     workerMessagesCleanupPending(&worker);
     drainOutput();

@@ -42,8 +42,9 @@ typedef struct wg_server_fixture_s
     sbuf_t                        *to_server[kWgFixtureQueue], *to_client[kWgFixtureQueue];
     unsigned                       server_count, client_count, opened, finished, delivered, ingress_finished;
     tunnel_t                      *observed[kWgFixtureTunnels];
-    TunnelLifecycleCb              saved_request[kWgFixtureTunnels], saved_wait[kWgFixtureTunnels];
-    TunnelLifecycleCb              saved_stop[kWgFixtureTunnels], saved_destroy[kWgFixtureTunnels];
+    TunnelStatusCb                 saved_request[kWgFixtureTunnels], saved_wait[kWgFixtureTunnels];
+    TunnelStatusCb                 saved_stop[kWgFixtureTunnels];
+    TunnelDestroyCb                saved_destroy[kWgFixtureTunnels];
     TunnelWorkerLifecycleCb        saved_quiesce[kWgFixtureTunnels], saved_drain[kWgFixtureTunnels];
     TunnelStatusCb                 saved_prepare[kWgFixtureTunnels], saved_start[kWgFixtureTunnels];
     unsigned                       stages[kWgFixtureTunnels][kWgFixtureStages];
@@ -100,38 +101,38 @@ static unsigned wgObservedIndex(tunnel_t *t)
     twfRequire(false, "unrecognized lifecycle participant");
     return 0;
 }
-static void wgObserveRequest(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void wgObserveRequest(tunnel_t *t)
 {
     const unsigned i = wgObservedIndex(t);
     ++wg_fixture->stages[i][0];
-    wg_fixture->saved_request[i](t, context);
+    wg_fixture->saved_request[i](t);
 }
-static void wgObserveQuiesce(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void wgObserveQuiesce(tunnel_t *t, wid_t wid)
 {
     const unsigned i = wgObservedIndex(t);
     ++wg_fixture->stages[i][1];
-    wg_fixture->saved_quiesce[i](t, wid, context);
+    wg_fixture->saved_quiesce[i](t, wid);
 }
-static void wgObserveWait(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void wgObserveWait(tunnel_t *t)
 {
     const unsigned i = wgObservedIndex(t);
     ++wg_fixture->stages[i][2];
-    wg_fixture->saved_wait[i](t, context);
+    wg_fixture->saved_wait[i](t);
 }
-static void wgObserveDrain(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void wgObserveDrain(tunnel_t *t, wid_t wid)
 {
     const unsigned i        = wgObservedIndex(t);
     const unsigned finished = wg_fixture->ingress_finished;
     ++wg_fixture->stages[i][3];
-    wg_fixture->saved_drain[i](t, wid, context);
+    wg_fixture->saved_drain[i](t, wid);
     if (t == wg_fixture->server)
         twfRequire(wg_fixture->ingress_finished == finished, "server Stop aborted a borrowed ingress");
 }
-static void wgObserveStop(tunnel_t *t, const ww_lifecycle_context_t *context)
+static void wgObserveStop(tunnel_t *t)
 {
     const unsigned i = wgObservedIndex(t);
     ++wg_fixture->stages[i][4];
-    wg_fixture->saved_stop[i](t, context);
+    wg_fixture->saved_stop[i](t);
 }
 static void wgObserveDestroy(tunnel_t *t, const ww_lifecycle_context_t *context)
 {
@@ -218,9 +219,8 @@ static void wgAdapterCleanup(tunnel_t *t, line_t *line, line_cleanup_reason_t re
     f->ingress[wid] = NULL;
     ++f->ingress_finished;
 }
-static void wgAdapterDrain(tunnel_t *t, wid_t wid, const ww_lifecycle_context_t *context)
+static void wgAdapterDrain(tunnel_t *t, wid_t wid)
 {
-    discard context;
     line_t *line = wg_fixture->ingress[wid];
     if (! line)
         return;
@@ -512,13 +512,14 @@ static void wgServerFixtureOpenUdp(wg_server_fixture_t *f)
     twfRequire(account->runtime.active_cons_out == 1 && account->runtime.ip_usage_count == 1,
                "real inner flow did not reserve its user and IP");
 }
-static void wgServerFixtureQuiesce(wg_server_fixture_t *f, const ww_lifecycle_context_t *context)
+static void wgServerFixtureQuiesce(wg_server_fixture_t *f)
 {
     if (f->quiesced)
         return;
     f->quiesced = true;
-    nodemanagerQuiesceRequest(context);
-    nodemanagerQuiesceRequest(context); /* Main passes are once-only. */
+    discard tosSetCurrentWorker(0);
+    nodemanagerQuiesceRequest();
+    nodemanagerQuiesceRequest(); /* Main passes are once-only. */
     for (wid_t wid = 0; wid < f->env.count; ++wid)
     {
         discard tosSetCurrentWorker(wid);
@@ -527,33 +528,38 @@ static void wgServerFixtureQuiesce(wg_server_fixture_t *f, const ww_lifecycle_co
         wloopBeginQuiesce(f->env.loops[wid]);
         tunnelDispatchQuiesce(&f->env.workers[wid]);
         wwLwipRuntimeQuiesceWorker(wid);
-        nodemanagerQuiesceWorker(wid, context);
+        nodemanagerQuiesceWorker(wid);
         workerMessagesCleanupPending(&f->env.workers[wid]);
         wloopQuiesceNormalWork(f->env.loops[wid]);
         twfRequire(f->env.loops[wid]->ntimers == 0, "quiescence retained or rearmed a timer root");
     }
-    nodemanagerQuiesceWait(context);
-    nodemanagerQuiesceWait(context);
     discard tosSetCurrentWorker(0);
+    nodemanagerQuiesceWait();
+    nodemanagerQuiesceWait();
 }
 static void wgServerFixtureClose(wg_server_fixture_t *f, const ww_lifecycle_context_t *context)
 {
     if (f->server != NULL)
     {
-        wgServerFixtureQuiesce(f, context);
+        wgServerFixtureQuiesce(f);
         for (wid_t wid = 0; wid < f->env.count; ++wid)
         {
             discard tosSetCurrentWorker(wid);
             tunnelDispatchDrain(&f->env.workers[wid]);
-            nodemanagerStopWorkerResources(wid, context);
+            nodemanagerStopWorkerResources(wid);
             twfRequire(lineIsAlive(tunnelchainGetWorkerPacketLine(f->chain, wid)),
                        "worker Stop destroyed a chain packet line");
             twfRequire(f->ingress[wid] == NULL, "ingress owner retained a normal line");
-            wwLwipRuntimeDestroyWorker(wid);
         }
         discard tosSetCurrentWorker(0);
         nodemanagerStop(context);
         nodemanagerStop(context);
+        for (wid_t wid = 0; wid < f->env.count; ++wid)
+        {
+            discard tosSetCurrentWorker(wid);
+            wwLwipRuntimeDestroyWorker(wid);
+        }
+        discard tosSetCurrentWorker(0);
         twfRequire(f->state->timer == NULL && atomic_load(&f->state->dispatch.count) == 0 &&
                        atomic_load(&f->state->dispatch.bytes) == 0 && atomic_load(&f->state->ingress_count) == 0,
                    "server destruction retained a timer, dispatch or ingress owner");

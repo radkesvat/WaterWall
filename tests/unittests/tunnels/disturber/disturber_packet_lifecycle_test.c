@@ -121,7 +121,7 @@ static void fixtureTeardown(disturber_fixture_t *fixture)
         }
 
         const wid_t previous_wid = tosSetCurrentWorker(wid);
-        disturberTunnelOnWorkerStop(fixture->disturber, wid, wwLifecycleProcessShutdown());
+        disturberTunnelOnWorkerStop(fixture->disturber, wid);
         twfRequire(lineIsAlive(line) && twfLineRefCount(line) == 1, "packet line not ready for chain teardown");
         twfRequireLineStateZeroed(line, fixture->disturber, "packet Stop retained Disturber state");
         discard tosSetCurrentWorker(previous_wid);
@@ -535,7 +535,7 @@ static void caseWorkerStopSettlesPacketStateOnOwnerWorker(void)
     twfRequire(((disturber_lstate_t *) lineGetState(line, fixture.disturber))->upstream.held_payload != NULL,
                "the owner-worker fixture did not retain an upstream payload");
 
-    disturberTunnelOnWorkerStop(fixture.disturber, 1, wwLifecycleProcessShutdown());
+    disturberTunnelOnWorkerStop(fixture.disturber, 1);
 
     twfRequireLineStateZeroed(line, fixture.disturber, "worker Stop left Disturber packet state behind");
     twfRequireEqualU32(
@@ -545,7 +545,7 @@ static void caseWorkerStopSettlesPacketStateOnOwnerWorker(void)
     tosRequireNoProcessApiCall();
 
     /* Idempotence is needed for a partially initialized packet slot. */
-    disturberTunnelOnWorkerStop(fixture.disturber, 1, wwLifecycleProcessShutdown());
+    disturberTunnelOnWorkerStop(fixture.disturber, 1);
     twfRequire(lineIsAlive(line), "a repeated worker Stop destroyed the packet line");
 
     discard tosSetCurrentWorker(previous_wid);
@@ -565,7 +565,7 @@ static void caseWorkerStopAllowsFinalizedStreamOnlySlot(void)
     fixture.chain->contains_packet_node = false;
     const wid_t previous_wid            = tosSetCurrentWorker(1);
 
-    disturberTunnelOnWorkerStop(fixture.disturber, 1, wwLifecycleProcessShutdown());
+    disturberTunnelOnWorkerStop(fixture.disturber, 1);
 
     discard tosSetCurrentWorker(previous_wid);
     fixture.packet_lines[1]             = saved_packet_line;
@@ -635,22 +635,22 @@ static void finalizedGeometryAbortBody(void *argument)
     {
     case kDisturberFinalizedGeometryMissingSlots:
         fixture.chain->packet_lines = NULL;
-        disturberTunnelOnWorkerStop(fixture.disturber, 0, wwLifecycleProcessShutdown());
+        disturberTunnelOnWorkerStop(fixture.disturber, 0);
         break;
     case kDisturberFinalizedGeometryMissingPacketSlot:
         fixture.packet_lines[0] = NULL;
-        disturberTunnelOnWorkerStop(fixture.disturber, 0, wwLifecycleProcessShutdown());
+        disturberTunnelOnWorkerStop(fixture.disturber, 0);
         break;
     case kDisturberFinalizedGeometryOutOfRangeWorker:
-        disturberTunnelOnWorkerStop(fixture.disturber, kDisturberTestWorkerCount, wwLifecycleProcessShutdown());
+        disturberTunnelOnWorkerStop(fixture.disturber, kDisturberTestWorkerCount);
         break;
     case kDisturberFinalizedGeometryWrongCurrentWorker:
         discard tosSetCurrentWorker(0);
-        disturberTunnelOnWorkerStop(fixture.disturber, 1, wwLifecycleProcessShutdown());
+        disturberTunnelOnWorkerStop(fixture.disturber, 1);
         break;
     case kDisturberFinalizedGeometryUnexpectedStreamOnlyPacketSlot:
         fixture.chain->contains_packet_node = false;
-        disturberTunnelOnWorkerStop(fixture.disturber, 0, wwLifecycleProcessShutdown());
+        disturberTunnelOnWorkerStop(fixture.disturber, 0);
         break;
     case kDisturberFinalizedGeometryPacketFinishMissingSlots:
         fixture.chain->packet_lines = NULL;

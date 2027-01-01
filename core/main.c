@@ -49,7 +49,7 @@ static void waterwallApplicationFinalize(void)
 #ifdef OS_WIN
     if (! tunWindowsDnsShutdown())
     {
-        applicationShutdownRecordFailure(1, kApplicationShutdownReasonSubsystemFailure);
+        applicationShutdownRecordSubsystemFailure();
     }
     tunWindowsDnsSetStartupStopEvent(NULL);
     wwWindowsKillSwitchClose();

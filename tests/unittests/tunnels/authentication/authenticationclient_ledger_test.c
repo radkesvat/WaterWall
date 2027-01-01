@@ -94,6 +94,25 @@ static void charge(user_t *user, uint64_t upload)
     discard userAccountTrafficScaled(user, upload, 0, 1000, authenticationclientLocalTimeMS(), NULL);
 }
 
+/* Only the destructor can capture these charges. No timer or report runs. */
+static void checkFinalFlush(const char *path)
+{
+    tunnel_t *client = resume(path);
+    charge(install(tunnelGetState(client), 7, 100), 3);
+    client->onDestroy(client, wwLifecycleStartupRollback());
+
+    client       = resume(path);
+    user_t *user = install(tunnelGetState(client), 7, 100);
+    require(user->stats.traffic.u == 100, "startup rollback flushed uncommitted usage");
+    charge(user, 7);
+    client->onDestroy(client, wwLifecycleProcessShutdown());
+
+    client = resume(path);
+    user   = install(tunnelGetState(client), 7, 100);
+    require(user->stats.traffic.u == 107, "process shutdown lost the last local usage");
+    client->onDestroy(client, wwLifecycleStartupRollback());
+}
+
 static void persistNewer(authenticationclient_tstate_t *ts)
 {
     rwlockWriteLock(&ts->users_lock);
@@ -411,6 +430,8 @@ int main(void)
     char path[256], lock[272];
     snprintf(path, sizeof(path), "%s/client.wal", directory);
     snprintf(lock, sizeof(lock), "%s.lock", path);
+    checkFinalFlush(path);
+    require(unlink(path) == 0, "could not reset the journal for recovery cases");
     restartAndReset(path);
     replacement(path);
     fairness();

@@ -20,7 +20,7 @@ static void testMessageAdmissionRacesWorkerTeardown(void)
 {
     /* Exercise a live target before the teardown-race cases permanently close
      * worker admission for workers 1 through 8. The pipe fixture finalizes all
-     * chain-owned pools before it publishes workers_run_flag, so worker startup
+     * chain-owned pools before committing the runtime, so worker startup
      * cannot race global allocation-padding construction. */
     testPipePublicationIsLinearizedWithPreStop();
     testPipePayloadFinishLateAndRefused();

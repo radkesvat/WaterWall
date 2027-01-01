@@ -619,7 +619,9 @@ static void runStartupFailureBoundaryCase(bool signal_before_boundary)
 
         ww_lifecycle_context_t context;
         require(applicationShutdownGetSelectedContext(&context), "startup arbitration did not select cleanup scope");
-        require(context.scope == kWwLifecycleStartupRollback, "startup arbitration selected runtime cleanup");
+        require(context.scope == kWwLifecycleStartupRollback && ! applicationShutdownCommitRuntime() &&
+                    ! applicationShutdownRuntimeCommitted(),
+                "startup arbitration released the workers instead of selecting rollback");
 
         if (signal_before_boundary)
         {
